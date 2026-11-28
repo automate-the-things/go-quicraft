@@ -79,6 +79,15 @@ flags. `TestClusterproof_CheckerReadersZero` runs the harness as a child
 with `-clusterproof.readers=0`, twice: the baseline must pass, and
 `-clusterproof.ack-before-commit` must fail on missing acknowledgements.
 
+CI's `clusterproof` job also runs `make test-clusterproof` in the toolchain
+image on every push to main, and on a pull request when a changed file
+matches `CLUSTERPROOF_PATTERN` (`pkg/internal/raft/`, `pkg/logdb/`,
+`pkg/internal/transport/`, `test/clusterproof/`). CI Gate requires it; it
+skips only on a docs-only pull request or when no changed file matches. A
+failed run uploads the harness log, with its seed and reproduce line, as the
+`clusterproof-log` artifact. `make integration-test-clusterproof-ci` runs the
+`test/buildgates` tests that pin this wiring, then the harness.
+
 ## Negative check
 
 `-clusterproof.ack-before-commit` makes the writers record a write as
