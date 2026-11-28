@@ -64,9 +64,9 @@ folder `docs/<feature>/` is the detail behind its row; where a row links an
 | v1.0.0-hardening | in progress | The remaining v1.0.0 hardening work as one row with one PR per module: review fixes on the multi-group host and on the Dragonboat compatibility layer, worked on the row branch. It closes when both land. | [#1150](../../issues/1150), [#1218](../../issues/1218) |
 | clusterproof-harness | shipped | A harness runs a three-replica cluster as separate OS processes with WAL fsync on, SIGKILLs a random replica for N cycles under concurrent writes and restarts it; every acknowledged write is present on every replica after each cycle and at the end, and reads are linearizable. `make test-clusterproof` runs it; a failure prints its seed (#1301, #1315). [README.md](clusterproof-harness/README.md) | [clusterproof-harness/](clusterproof-harness/) |
 | clusterproof-ci | shipped | CI runs the clusterproof harness on every push to main and on pull requests that touch raft, the log store, the transport or the harness; a lost acknowledged write fails the CI Gate and the run keeps the harness log (#1302, #1322). | [clusterproof-harness/](clusterproof-harness/) |
-| durable-by-default | in progress | With the default `HostConfig` and write mode a write is acknowledged only after a quorum has fsynced it; every setting that weakens durability is opt-in, named and documented, and a test fails if a default weakens it (#1303, #1309, #1321). [README.md](durable-by-default/README.md) | [durable-by-default/](durable-by-default/) |
+| durable-by-default | shipped | With the default `HostConfig` and write mode a write is acknowledged only after a quorum has fsynced it; every setting that weakens durability is opt-in, named and documented, and a test fails if a default weakens it (#1303, #1309, #1321). [README.md](durable-by-default/README.md) | [durable-by-default/](durable-by-default/) |
 
-Every feature is shipped except the standing `maintenance` row, the `v1.0.0-hardening` row and the `durable-by-default` row, which are in progress; no feature is planned or future.
+Every feature is shipped except the standing `maintenance` row and the `v1.0.0-hardening` row, which are in progress; no feature is planned or future.
 
 ## Interfaces
 
