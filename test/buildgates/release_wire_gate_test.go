@@ -108,6 +108,50 @@ func TestReleaseWireGateFetchesItsBaseline(t *testing.T) {
 					t.Errorf("VERSION = %q after a refused release, want %q", got, before)
 				}
 			})
+			// With no non-alpha v* tag on the remote there is no baseline to
+			// compare against. A tree that holds the wire layout golden has a
+			// wire format to protect, so the gate refuses rather than skips.
+			t.Run("no baseline with the golden is refused", func(t *testing.T) {
+				key, pub := newSigningKey(t)
+				const maintainer = "release@example.invalid"
+				f := newReleaseFixture(t, true)
+				f.signWith(maintainer, key, true, true)
+				signers := writeSigners(t, maintainer+" "+pub)
+				pushed := f.remoteRefs()
+				before := f.version()
+
+				out, err := f.make(tc.target, "VERSION="+tc.version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
+				if err == nil {
+					t.Fatalf("%s succeeded with no wire version baseline on the remote:\n%s", tc.target, out)
+				}
+				if !strings.Contains(out, "ERROR: "+fixtureRemote+" advertises no non-alpha v* release tag") ||
+					!strings.Contains(out, "pkg/proto/testdata/wire_layout.golden") ||
+					strings.Contains(out, "skipping the wire version gate") {
+					t.Errorf("%s was not refused by the missing wire version baseline:\n%s", tc.target, out)
+				}
+				if got := f.version(); got != before {
+					t.Errorf("VERSION = %q after a refused release, want %q", got, before)
+				}
+				if refs := f.remoteRefs(); refs != pushed {
+					t.Errorf("the remote changed after a refused release:\n%s\nwant:\n%s", refs, pushed)
+				}
+			})
+			// A tree without the golden has no wire layout to compare, so the
+			// gate is skipped.
+			t.Run("no baseline without the golden is skipped", func(t *testing.T) {
+				key, pub := newSigningKey(t)
+				const maintainer = "release@example.invalid"
+				f := newReleaseFixture(t, true)
+				f.signWith(maintainer, key, true, true)
+				signers := writeSigners(t, maintainer+" "+pub)
+				f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "rm", "-q", "pkg/proto/testdata/wire_layout.golden")
+				f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "drop the wire layout golden")
+
+				out, _ := f.make(tc.target, "VERSION="+tc.version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
+				if !strings.Contains(out, "skipping the wire version gate") || strings.Contains(out, "advertises no non-alpha v* release tag") {
+					t.Errorf("%s did not skip the wire version gate without the golden:\n%s", tc.target, out)
+				}
+			})
 			// A configured remote.<name>.fetch mapping still updates matching
 			// local refs when a refspec is named on the command line, unless
 			// the fetch passes --refmap=. A forced tag mapping must not
