@@ -594,6 +594,8 @@ func TestReleaseCandidateCutsAnRcTag(t *testing.T) {
 	f.signWith(maintainer, key, true, true)
 	signers := writeSigners(t, maintainer+" "+pub)
 
+	f.pushWireBaseline("v0.9.4")
+
 	const rc = "v0.9.5-rc.2"
 	appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n")
 	f.git("add", "CHANGELOG.md")
@@ -713,6 +715,7 @@ func TestReleaseRefusesALocalMainTheRemoteDoesNotHold(t *testing.T) {
 				f := newReleaseFixture(t, true)
 				f.signWith(maintainer, key, true, true)
 				signers := writeSigners(t, maintainer+" "+pub)
+				f.pushWireBaseline("v0.9.4")
 				if !emptyRemote {
 					f.git("push", "-q", f.remote, "refs/heads/main:refs/heads/main")
 				}

@@ -194,3 +194,14 @@ func TestReleaseWireGateFetchesItsBaseline(t *testing.T) {
 		})
 	}
 }
+
+// pushWireBaseline tags the fixture's HEAD as a non-alpha release, pushes
+// the tag to the fixture remote and deletes it locally, so the wire version
+// gate has a baseline (the unchanged golden) and a test that drives a
+// release past the gate does not trip its no-baseline refusal.
+func (f *releaseFixture) pushWireBaseline(tag string) {
+	f.t.Helper()
+	f.git("-c", "tag.gpgsign=false", "tag", tag)
+	f.git("push", "-q", fixtureRemote, "refs/tags/"+tag)
+	f.git("tag", "-d", tag)
+}
