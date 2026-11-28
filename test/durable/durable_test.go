@@ -72,7 +72,8 @@ type holdFS struct {
 	inHeld  atomic.Int64  // SaveStates carrying the held entry, in flight
 	waiting atomic.Int64  // Syncs of such a SaveState currently blocked
 	index   atomic.Uint64 // log index of the held entry, once seen
-	saved   atomic.Bool   // the SaveState carrying the held entry returned
+	fsynced atomic.Int64  // gated Syncs that were released and returned nil
+	saved   atomic.Bool   // a SaveState carrying the held entry returned nil after a gated fsync
 }
 
 func newHoldFS() *holdFS { return &holdFS{FS: waldb.DefaultFS()} }
@@ -122,16 +123,19 @@ func (h *holdFS) match(updates []logdb.Update) bool {
 	return false
 }
 
-func (h *holdFS) gate() {
+// gate blocks a Sync of the held entry's SaveState until unhold and reports
+// whether it did.
+func (h *holdFS) gate() bool {
 	h.mu.Lock()
 	held, release := h.held, h.release
 	h.mu.Unlock()
 	if !held || h.inHeld.Load() == 0 {
-		return
+		return false
 	}
 	h.waiting.Add(1)
 	<-release
 	h.waiting.Add(-1)
+	return true
 }
 
 // holdDB is the replica's WAL with the held-entry barrier: a SaveState that
@@ -146,10 +150,16 @@ func (d *holdDB) SaveState(updates []logdb.Update) error {
 	if !d.fs.match(updates) {
 		return d.DB.SaveState(updates)
 	}
+	before := d.fs.fsynced.Load()
 	d.fs.inHeld.Add(1)
 	err := d.DB.SaveState(updates)
 	d.fs.inHeld.Add(-1)
-	d.fs.saved.Store(true)
+	// saved records that this SaveState made the entry durable: it returned
+	// nil after one of its gated fsyncs was released and completed. It is
+	// stored before SaveState returns, so before the replica can ack.
+	if err == nil && d.fs.fsynced.Load() > before {
+		d.fs.saved.Store(true)
+	}
 	return err
 }
 
@@ -175,8 +185,12 @@ type holdFile struct {
 }
 
 func (f *holdFile) Sync() error {
-	f.fs.gate()
-	return f.File.Sync()
+	gated := f.fs.gate()
+	err := f.File.Sync()
+	if gated && err == nil {
+		f.fs.fsynced.Add(1)
+	}
+	return err
 }
 
 // countSM counts applied entries; the test needs only that a write applies.
