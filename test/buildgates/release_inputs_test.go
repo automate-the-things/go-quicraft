@@ -719,6 +719,10 @@ func TestReleaseRefusesALocalMainTheRemoteDoesNotHold(t *testing.T) {
 				if !emptyRemote {
 					f.git("push", "-q", f.remote, "refs/heads/main:refs/heads/main")
 				}
+				// Newer git updates the remote-tracking ref on a push when
+				// the remote has a fetch mapping. Drop it, so the check
+				// below sees only what the recipe's fetch writes.
+				f.git("update-ref", "-d", "refs/remotes/"+fixtureRemote+"/main")
 				// The commit the remote does not hold. It is one the release
 				// needs (the candidate's CHANGELOG heading) or a harmless
 				// change, so every other guard passes on it.
