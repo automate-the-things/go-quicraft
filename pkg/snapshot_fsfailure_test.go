@@ -53,7 +53,10 @@ type faultySnapshotFS struct {
 }
 
 func (f faultySnapshotFS) Open(name string) (snapshotFile, error) {
-	if f.failOpen {
+	// failOpen targets snapshot files: StartShard's lookup of a pending
+	// RemoveData intent also opens through this filesystem, and must still
+	// see that none exists.
+	if f.failOpen && filepath.Base(filepath.Dir(name)) != removeDataIntentDir {
 		return nil, errTestOpenFailed
 	}
 	inner, err := f.osSnapshotFS.Open(name)

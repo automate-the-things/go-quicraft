@@ -12095,7 +12095,8 @@ func (h *Host) SyncRequestSnapshot(ctx context.Context, shardID uint64, opt Snap
 // replica that was not retired is never touched. The shard must be
 // stopped on this host before calling RemoveData, and the stop must have
 // returned: a replica whose StopShard is still unloading it is refused with
-// ErrShardNotStopped, and the caller retries. This is used to clean up
+// ErrShardNotReady while the node is loaded and ErrShardNotStopped while it
+// is closing, and the caller retries. This is used to clean up
 // persistent state after a node has been permanently removed from a shard; a
 // replica that is to rejoin does so under a new replica ID, as Raft requires.
 //

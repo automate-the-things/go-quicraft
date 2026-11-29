@@ -15,6 +15,7 @@
 package quicraft
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -129,26 +130,23 @@ func TestHostIDPersistMalformedFile(t *testing.T) {
 				t.Fatalf("write %s: %v", p, err)
 			}
 
-			id := newHostIDPersistHost(t, dir, "")
-			if id == tc.content {
-				t.Fatalf("ID() = %q, the malformed file content", id)
+			// A malformed host ID file is refused, not regenerated: a new
+			// ID would silently change the host's identity.
+			cfg := testHostConfig(t)
+			cfg.NodeHostDir = dir
+			h, err := NewHost(cfg, WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
+			if err == nil {
+				_ = h.Close()
+				t.Fatalf("NewHost accepted the malformed host ID file %q", tc.content)
 			}
-			if !lowerHex32.MatchString(id) {
-				t.Fatalf("ID() = %q, want 32 lowercase hex characters", id)
+			var hie *HostInitError
+			if !errors.As(err, &hie) || hie.Field != "host_id" {
+				t.Fatalf("NewHost = %v (%T), want a *HostInitError for host_id", err, err)
 			}
 			stored, perm := readHostIDFile(t, dir)
-			if stored != id {
-				t.Fatalf("host.id = %q, want the regenerated ID %q", stored, id)
-			}
-			// The malformed file was written 0644; os.WriteFile applies its
-			// mode only when it creates a file, so a regenerated ID must
-			// still end up 0600 rather than inheriting the old mode.
-			if perm != 0o600 {
-				t.Fatalf("regenerated host.id mode = %04o, want 0600", perm)
-			}
-
-			if again := newHostIDPersistHost(t, dir, ""); again != id {
-				t.Fatalf("ID() after restart = %q, want the regenerated ID %q", again, id)
+			if stored != tc.content || perm != 0o644 {
+				t.Fatalf("host.id = %q mode %04o after the refusal, want it untouched (%q, 0644)",
+					stored, perm, tc.content)
 			}
 		})
 	}

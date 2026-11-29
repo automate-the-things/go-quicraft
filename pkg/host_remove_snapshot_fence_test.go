@@ -84,8 +84,8 @@ func TestRemoveData_RefusedUntilStoppingReplicaUnloads(t *testing.T) {
 		runtime.Gosched()
 	}
 
-	if err := h.RemoveData(1, 1); !errors.Is(err, ErrShardNotStopped) {
-		t.Fatalf("RemoveData while the stopping replica's snapshot writer runs = %v, want ErrShardNotStopped", err)
+	if err := h.RemoveData(1, 1); !errors.Is(err, ErrShardNotReady) {
+		t.Fatalf("RemoveData while the stopping replica's snapshot writer runs = %v, want ErrShardNotReady", err)
 	}
 
 	// The writer publishes, then releases the lease; the unload completes.
