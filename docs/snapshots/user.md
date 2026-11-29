@@ -136,7 +136,7 @@ replica you are operating on.
 ## Re-key a snapshot
 
 ```go
-epoch, fileSize, err := quicraft.ReencryptSnapshotFile(srcPath, dstPath,
+epoch, fileSize, err := quicraft.ReencryptSnapshotFileSized(srcPath, dstPath,
     shardID, replicaID, index, srcBarrier, dstBarrier)
 ```
 
@@ -169,7 +169,7 @@ snapFn := func(shardID, replicaID uint64, snap logdb.Snapshot) (uint64, uint64, 
     if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
         return 0, 0, fmt.Errorf("snapshot %s is outside %s", snap.Filepath, srcNodeDir)
     }
-    return quicraft.ReencryptSnapshotFile(
+    return quicraft.ReencryptSnapshotFileSized(
         filepath.Join(snap.Filepath, "snapshot.dat"),
         filepath.Join(dstNodeDir, rel, "snapshot.dat"),
         shardID, replicaID, snap.Index, srcBarrier, dstBarrier)
@@ -184,7 +184,7 @@ source and destination roots.
 Handle this case specifically:
 
 ```go
-epoch, fileSize, err := quicraft.ReencryptSnapshotFile(srcPath, dstPath,
+epoch, fileSize, err := quicraft.ReencryptSnapshotFileSized(srcPath, dstPath,
     shardID, replicaID, index, srcBarrier, dstBarrier)
 if err != nil {
     var cnd *quicraft.SnapshotCommittedNotDurableError

@@ -1075,8 +1075,13 @@ context, or none where one was present, fails authentication.
 
 ```go
 func ReencryptSnapshotFile(srcPath, dstPath string, shardID, replicaID, index uint64,
+    srcBarrier, dstBarrier Barrier) (epoch uint64, err error)
+func ReencryptSnapshotFileSized(srcPath, dstPath string, shardID, replicaID, index uint64,
     srcBarrier, dstBarrier Barrier) (epoch, fileSize uint64, err error)
 ```
+
+`ReencryptSnapshotFile` is `ReencryptSnapshotFileSized` without `fileSize`;
+everything below applies to both.
 
 Re-keys a snapshot data file: every frame is decrypted under `srcBarrier` and
 re-encrypted under `dstBarrier`, streamed through an in-memory pipe so the
@@ -1090,7 +1095,8 @@ protects every frame. It is 0 for a plaintext destination; a sealed destination
 always writes at least a terminal frame, so even an empty source yields a real
 epoch.
 
-It also returns `fileSize`, the destination data file's length as written.
+`ReencryptSnapshotFileSized` also returns `fileSize`, the destination data
+file's length as written.
 Re-encryption changes the length whenever the framing differs (plaintext to
 encrypted, encrypted to plaintext, or a different nonce size), so record
 `fileSize`, not the source's length, as the snapshot's `FileSize`. A

@@ -364,7 +364,7 @@ replicas are not exposed by this one's key):
    an empty directory with `waldb.ReencryptSized(srcDir, oldBarrier, dstDir,
    newBarrier, snapFn, opts...)`, passing the options the node normally opens
    its WAL with and a `snapFn` that returns the `(epoch, fileSize, err)` of
-   `quicraft.ReencryptSnapshotFile` for each snapshot, so the migrated record
+   `quicraft.ReencryptSnapshotFileSized` for each snapshot, so the migrated record
    carries the re-encrypted file's size ([log storage](../log-storage/user.md),
    [snapshots](../snapshots/user.md)).
 3. Verify the destination, swap it into place, persist the new barrier's

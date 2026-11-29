@@ -40,6 +40,8 @@ func WithImportMemberIdentities(identities map[uint64]string) ImportOption
 
 // Re-encryption (barrier migration)
 func ReencryptSnapshotFile(srcPath, dstPath string, shardID, replicaID, index uint64,
+    srcBarrier, dstBarrier Barrier) (epoch uint64, err error)
+func ReencryptSnapshotFileSized(srcPath, dstPath string, shardID, replicaID, index uint64,
     srcBarrier, dstBarrier Barrier) (epoch, fileSize uint64, err error)
 ```
 
@@ -205,7 +207,7 @@ committed but not yet durable: the rename succeeded, so `dstPath` already holds
 the migrated artifact sealed at `Epoch`, and only the directory fsync that makes
 the rename survive a crash failed.
 
-It exists because the `(epoch, fileSize, err)` triple `ReencryptSnapshotFile`
+It exists because the `(epoch, fileSize, err)` triple `ReencryptSnapshotFileSized`
 returns cannot carry this case on its own: the usual
 `if err != nil { return 0, 0, err }` drops exactly the epoch and size it
 delivers.
