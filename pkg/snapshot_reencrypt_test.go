@@ -247,6 +247,41 @@ func TestReencryptSnapshotFile_PlaintextSides(t *testing.T) {
 	}
 }
 
+// TestReencryptSnapshotFile_WrapperMatchesSized pins the v1.0.0-rc.1
+// signature: ReencryptSnapshotFile returns (epoch, err) and reports the same
+// epoch ReencryptSnapshotFileSized does for the same migration.
+func TestReencryptSnapshotFile_WrapperMatchesSized(t *testing.T) {
+	bar := createTestBarrier(t)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "plain.dat")
+	if err := os.WriteFile(src, snapshotPlaintext(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sizedDst := filepath.Join(dir, "sized.dat")
+	sizedEpoch, fileSize, err := ReencryptSnapshotFileSized(src, sizedDst,
+		testSnapShardID, testSnapReplicaID, testSnapIndex, nil, bar)
+	if err != nil {
+		t.Fatalf("ReencryptSnapshotFileSized: %v", err)
+	}
+	wrapDst := filepath.Join(dir, "wrapped.dat")
+	epoch, err := ReencryptSnapshotFile(src, wrapDst,
+		testSnapShardID, testSnapReplicaID, testSnapIndex, nil, bar)
+	if err != nil {
+		t.Fatalf("ReencryptSnapshotFile: %v", err)
+	}
+	if epoch == 0 || epoch != sizedEpoch {
+		t.Fatalf("ReencryptSnapshotFile epoch = %d, want ReencryptSnapshotFileSized's %d (non-zero)",
+			epoch, sizedEpoch)
+	}
+	info, err := os.Stat(wrapDst)
+	if err != nil {
+		t.Fatalf("stat wrapped destination: %v", err)
+	}
+	if uint64(info.Size()) != fileSize {
+		t.Fatalf("wrapped destination size = %d, want the sized call's %d", info.Size(), fileSize)
+	}
+}
+
 // TestReencryptSnapshotFile_RefusesCorruptSource pins that a source
 // snapshot.dat whose bytes no longer match its snapshot.meta is refused before
 // a fresh snapshot.meta is stamped beside the destination. A same-length bit
