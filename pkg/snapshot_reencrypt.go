@@ -130,6 +130,20 @@ func snapshotFrameEpochs(src io.ReadSeeker) ([]uint64, error) {
 }
 
 // ReencryptSnapshotFile re-encrypts the snapshot data file at srcPath into
+// dstPath and returns the destination's minimum at-rest epoch. It is
+// ReencryptSnapshotFileSized without the destination's length; a caller that
+// records the migrated snapshot's FileSize (waldb.ReencryptSized) calls
+// ReencryptSnapshotFileSized instead. Every guarantee, error and epoch rule
+// documented there applies here, including recording a non-zero epoch
+// returned beside an error.
+func ReencryptSnapshotFile(srcPath, dstPath string, shardID, replicaID, index uint64,
+	srcBarrier, dstBarrier Barrier) (epoch uint64, err error) {
+	epoch, _, err = ReencryptSnapshotFileSized(srcPath, dstPath, shardID, replicaID, index,
+		srcBarrier, dstBarrier)
+	return epoch, err
+}
+
+// ReencryptSnapshotFileSized re-encrypts the snapshot data file at srcPath into
 // dstPath: every frame is decrypted under srcBarrier and re-encrypted under
 // dstBarrier, streamed through an in-memory pipe so a large snapshot never
 // loads fully into memory and its plaintext never lands on disk. The write is
@@ -186,7 +200,7 @@ func snapshotFrameEpochs(src io.ReadSeeker) ([]uint64, error) {
 // are required, not optional: snapshot frames are bound to their position
 // through the AEAD context AAD (see engine.NewSnapshotAAD) and there is no
 // weaker fallback for a caller that omits them.
-func ReencryptSnapshotFile(srcPath, dstPath string, shardID, replicaID, index uint64,
+func ReencryptSnapshotFileSized(srcPath, dstPath string, shardID, replicaID, index uint64,
 	srcBarrier, dstBarrier Barrier) (epoch, fileSize uint64, err error) {
 	return reencryptSnapshotFileSized(osSnapshotFS{}, srcPath, dstPath,
 		shardID, replicaID, index, srcBarrier, dstBarrier)

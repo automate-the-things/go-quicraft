@@ -149,7 +149,7 @@ func TestReencryptSnapshotFile_RekeyAcrossBarriers(t *testing.T) {
 	writeEncryptedSnapshotFile(t, barA, srcPath, plain)
 
 	dstPath := filepath.Join(dir, "dst", "snapshot.dat")
-	epoch, _, err := ReencryptSnapshotFile(srcPath, dstPath, testSnapShardID, testSnapReplicaID, testSnapIndex, barA, barB)
+	epoch, err := ReencryptSnapshotFile(srcPath, dstPath, testSnapShardID, testSnapReplicaID, testSnapIndex, barA, barB)
 	if err != nil {
 		t.Fatalf("ReencryptSnapshotFile: %v", err)
 	}
@@ -212,7 +212,7 @@ func TestReencryptSnapshotFile_PlaintextSides(t *testing.T) {
 		t.Fatal(err)
 	}
 	keyedDst := filepath.Join(dir, "keyed.dat")
-	epoch, fileSize, err := ReencryptSnapshotFile(plainSrc, keyedDst, testSnapShardID, testSnapReplicaID, testSnapIndex, nil, bar)
+	epoch, fileSize, err := ReencryptSnapshotFileSized(plainSrc, keyedDst, testSnapShardID, testSnapReplicaID, testSnapIndex, nil, bar)
 	if err != nil {
 		t.Fatalf("plaintext->keyed: %v", err)
 	}
@@ -313,7 +313,7 @@ func TestReencryptSnapshotFile_RefusesCorruptSource(t *testing.T) {
 
 	// Control: the intact source migrates and gets a destination record.
 	okDst := filepath.Join(dir, "ok", "snapshot.dat")
-	if _, _, err := ReencryptSnapshotFile(srcPath, okDst, testSnapShardID, testSnapReplicaID, testSnapIndex, nil, nil); err != nil {
+	if _, err := ReencryptSnapshotFile(srcPath, okDst, testSnapShardID, testSnapReplicaID, testSnapIndex, nil, nil); err != nil {
 		t.Fatalf("intact source: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "ok", "snapshot.meta")); err != nil {
@@ -325,7 +325,7 @@ func TestReencryptSnapshotFile_RefusesCorruptSource(t *testing.T) {
 
 	dstDir := filepath.Join(dir, "dst")
 	dstPath := filepath.Join(dstDir, "snapshot.dat")
-	_, _, err = ReencryptSnapshotFile(srcPath, dstPath, testSnapShardID, testSnapReplicaID, testSnapIndex, nil, nil)
+	_, err = ReencryptSnapshotFile(srcPath, dstPath, testSnapShardID, testSnapReplicaID, testSnapIndex, nil, nil)
 	if !errors.Is(err, ErrSnapshotCorrupt) {
 		t.Fatalf("corrupt source: err = %v, want ErrSnapshotCorrupt", err)
 	}
@@ -374,7 +374,7 @@ func TestReencryptSnapshotFile_RefusesUncleanDestination(t *testing.T) {
 	// Concatenated, not filepath.Join: Join would clean the spelling away.
 	sep := string(filepath.Separator)
 	dstPath := filepath.Join(base, "a", "link") + sep + ".." + sep + "dst" + sep + "snapshot.dat"
-	_, _, err = ReencryptSnapshotFile(srcPath, dstPath, testSnapShardID, testSnapReplicaID, testSnapIndex, nil, nil)
+	_, err = ReencryptSnapshotFile(srcPath, dstPath, testSnapShardID, testSnapReplicaID, testSnapIndex, nil, nil)
 	var destErr *SnapshotDestinationError
 	if !errors.As(err, &destErr) || !errors.Is(err, fs.ErrInvalid) {
 		t.Fatalf("err = %v, want a SnapshotDestinationError wrapping fs.ErrInvalid", err)
@@ -426,7 +426,7 @@ func TestReencryptSnapshotFile_RefusesUncleanSource(t *testing.T) {
 	sep := string(filepath.Separator)
 	srcPath := filepath.Join(base, "a", "link") + sep + ".." + sep + "snapshot.dat"
 	dstDir := filepath.Join(base, "dst")
-	_, _, err = ReencryptSnapshotFile(srcPath, filepath.Join(dstDir, "snapshot.dat"),
+	_, err = ReencryptSnapshotFile(srcPath, filepath.Join(dstDir, "snapshot.dat"),
 		testSnapShardID, testSnapReplicaID, testSnapIndex, nil, nil)
 	var destErr *SnapshotDestinationError
 	if !errors.As(err, &destErr) || !errors.Is(err, fs.ErrInvalid) || destErr.Path != srcPath {
@@ -501,7 +501,7 @@ func TestReencryptSnapshotFile_PinsSourceEpochs(t *testing.T) {
 
 	rec := &pinRecordingBarrier{Barrier: barA}
 	dstPath := filepath.Join(dir, "dst", "snapshot.dat")
-	if _, _, err := ReencryptSnapshotFile(srcPath, dstPath, testSnapShardID, testSnapReplicaID, testSnapIndex, rec, barB); err != nil {
+	if _, err := ReencryptSnapshotFile(srcPath, dstPath, testSnapShardID, testSnapReplicaID, testSnapIndex, rec, barB); err != nil {
 		t.Fatalf("ReencryptSnapshotFile: %v", err)
 	}
 
@@ -598,7 +598,7 @@ func TestReencryptSnapshotFile_CreatesNestedDestination(t *testing.T) {
 	writeEncryptedSnapshotFile(t, bar, srcPath, plain)
 
 	dstPath := filepath.Join(dir, "a", "b", "c", "snapshot.dat")
-	if _, _, err := ReencryptSnapshotFile(srcPath, dstPath, testSnapShardID, testSnapReplicaID, testSnapIndex, bar, nil); err != nil {
+	if _, err := ReencryptSnapshotFile(srcPath, dstPath, testSnapShardID, testSnapReplicaID, testSnapIndex, bar, nil); err != nil {
 		t.Fatalf("ReencryptSnapshotFile into nested destination: %v", err)
 	}
 	if got := mustRead(t, dstPath); !bytes.Equal(got, plain) {
@@ -635,7 +635,7 @@ func TestReencryptSnapshotFile_SealedBarrierFailsClosed(t *testing.T) {
 		if err := barA.Seal(); err != nil {
 			t.Fatalf("Seal: %v", err)
 		}
-		if _, _, err := ReencryptSnapshotFile(srcPath, dstPath, testSnapShardID, testSnapReplicaID, testSnapIndex, barA, barB); !errors.Is(err, ErrSnapshotBarrierSealed) {
+		if _, err := ReencryptSnapshotFile(srcPath, dstPath, testSnapShardID, testSnapReplicaID, testSnapIndex, barA, barB); !errors.Is(err, ErrSnapshotBarrierSealed) {
 			t.Fatalf("error = %v, want ErrSnapshotBarrierSealed (a sealed source "+
 				"must not have its ciphertext copied out as plaintext)", err)
 		}
@@ -651,7 +651,7 @@ func TestReencryptSnapshotFile_SealedBarrierFailsClosed(t *testing.T) {
 		if err := barB.Seal(); err != nil {
 			t.Fatalf("Seal: %v", err)
 		}
-		if _, _, err := ReencryptSnapshotFile(srcPath, dstPath, testSnapShardID, testSnapReplicaID, testSnapIndex, barA, barB); !errors.Is(err, ErrSnapshotBarrierSealed) {
+		if _, err := ReencryptSnapshotFile(srcPath, dstPath, testSnapShardID, testSnapReplicaID, testSnapIndex, barA, barB); !errors.Is(err, ErrSnapshotBarrierSealed) {
 			t.Fatalf("error = %v, want ErrSnapshotBarrierSealed (a sealed "+
 				"destination must not durably write plaintext)", err)
 		}
@@ -665,7 +665,7 @@ func TestReencryptSnapshotFile_SealedBarrierFailsClosed(t *testing.T) {
 	t.Run("nil destination still writes plaintext", func(t *testing.T) {
 		barA := createTestBarrier(t)
 		srcPath, dstPath := newSrc(t, barA)
-		epoch, fileSize, err := ReencryptSnapshotFile(srcPath, dstPath, testSnapShardID, testSnapReplicaID, testSnapIndex, barA, nil)
+		epoch, fileSize, err := ReencryptSnapshotFileSized(srcPath, dstPath, testSnapShardID, testSnapReplicaID, testSnapIndex, barA, nil)
 		if err != nil {
 			t.Fatalf("ReencryptSnapshotFile: %v", err)
 		}

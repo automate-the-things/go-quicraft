@@ -198,7 +198,7 @@ func rekeyRunbookSnapFn(nodeDir, newNode string, src, dst Barrier, calls *int) w
 		if relErr != nil || strings.HasPrefix(rel, "..") {
 			return 0, 0, fmt.Errorf("snapshot %s is outside the node directory", snap.Filepath)
 		}
-		return ReencryptSnapshotFile(filepath.Join(snap.Filepath, "snapshot.dat"),
+		return ReencryptSnapshotFileSized(filepath.Join(snap.Filepath, "snapshot.dat"),
 			filepath.Join(newNode, rel, "snapshot.dat"), sid, rid, snap.Index, src, dst)
 	}
 }
