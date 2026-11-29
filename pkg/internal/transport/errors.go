@@ -38,6 +38,12 @@ var (
 	// MaxFrameSize (16MB).
 	ErrFrameTooLarge = errors.New("transport: frame exceeds max size")
 
+	// ErrUnknownFrameFlags is returned when a frame header sets a flag bit
+	// outside the defined set (FlagCompressed, FlagSnapshot). The body of
+	// such a frame would be parsed under a meaning the sender did not
+	// intend, so the frame is refused rather than misread.
+	ErrUnknownFrameFlags = errors.New("transport: frame header sets undefined flag bits")
+
 	// ErrPeerIdentityMismatch is returned when the peer certificate SAN
 	// does not match the expected node address from the registry.
 	ErrPeerIdentityMismatch = errors.New("transport: peer identity mismatch")
@@ -395,6 +401,29 @@ type DialError struct {
 // Presented is empty when the peer offered no verified leaf.
 type DialIdentityError struct {
 	Presented string
+}
+
+// FrameVersionError is ValidateFrameHeaderWindow's refusal of a frame whose
+// version byte is not a member of the local frame window. It names the
+// version found and the window it was read against.
+//
+// errors.Is(err, ErrUnsupportedVersion) is true.
+type FrameVersionError struct {
+	// Found is the frame version byte the peer sent.
+	Found byte
+	// Current and Previous are the local frame window.
+	Current, Previous byte
+}
+
+// Error names both sides' versions.
+func (e *FrameVersionError) Error() string {
+	return fmt.Sprintf("transport: frame version %d is outside the local frame window {current %d, previous %d}: %v",
+		e.Found, e.Current, e.Previous, ErrUnsupportedVersion)
+}
+
+// Is reports whether target is ErrUnsupportedVersion.
+func (e *FrameVersionError) Is(target error) bool {
+	return target == ErrUnsupportedVersion
 }
 
 // Error returns a human-readable description of the refusal.

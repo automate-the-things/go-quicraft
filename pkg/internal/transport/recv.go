@@ -113,10 +113,7 @@ func (tr *ipConnTracker) tryAcquire(ip string) bool {
 	return true
 }
 
-// release decrements the count for the given IP. The caller must have
-// previously called tryAcquire successfully for the same IP. When the
-// count reaches zero, the entry is removed from the map to prevent
-// unbounded growth from transient connections.
+// release decrements ip's count after a successful tryAcquire and removes the entry at zero.
 func (tr *ipConnTracker) release(ip string) {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
@@ -525,12 +522,7 @@ func (t *QUICTransport) handleStream(inboundConn *quic.Conn, stream *quic.Stream
 			return
 		}
 
-		// Read the next frame header. A clean idle gap on a LIVE connection is
-		// NOT a failure: replication streams sit idle between bursts while the
-		// connection is kept alive by heartbeats. Abandoning such a stream here
-		// would leave the leader writing into a stream this receiver no longer
-		// drains — the post-idle replication stall. readFrameHeaderResilient
-		// returns errStreamIdle in that case so we keep the stream open.
+		// A clean idle gap on a live connection returns errStreamIdle and keeps the stream open.
 		length, flags, err := t.readFrameHeaderResilient(inboundConn, stream, idleTimeout, frameReadActiveTimeout)
 		if err != nil {
 			if errors.Is(err, errStreamIdle) {
@@ -543,12 +535,7 @@ func (t *QUICTransport) handleStream(inboundConn *quic.Conn, stream *quic.Stream
 			return
 		}
 
-		// The connection carried a frame, so it is not idle. Stamped on the
-		// frame rather than on stream acceptance because a sender reuses one
-		// cached stream across bursts: a busy connection can accept no new
-		// stream for hours, and reaping it would be a self-inflicted outage.
-		// errStreamIdle above deliberately does NOT reach here — a stream
-		// waiting at a clean frame boundary produced no traffic.
+		// A frame arrived, so the connection is active; stamped per frame because streams are reused.
 		activity.touch(time.Now())
 
 		// A frame has begun arriving: complete its body (and any back-to-back
@@ -694,6 +681,29 @@ func (t *QUICTransport) recordProtocolViolation(msg string, conn *quic.Conn, err
 	)
 }
 
+// reportWireVersionRefused hands a frame or batch refused for its version
+// (*FrameVersionError, *proto.BatchVersionError) to Config.OnWireVersionRefused.
+// Any other error, or a nil callback, is ignored. The callback runs on the
+// calling goroutine under recover, not on the shared diagnostic queue: a
+// queue full of other diagnostics, or one held by a blocked log handler,
+// would drop or delay the refusal record. The callback must therefore be
+// bounded and non-blocking, and hand any log line to supervise.LogContained
+// itself; a panic in it is contained and never reaches the receive path.
+func (t *QUICTransport) reportWireVersionRefused(conn *quic.Conn, err error) {
+	cb := t.cfg.OnWireVersionRefused
+	if cb == nil {
+		return
+	}
+	var frameErr *FrameVersionError
+	var batchErr *proto.BatchVersionError
+	if !errors.As(err, &frameErr) && !errors.As(err, &batchErr) {
+		return
+	}
+	remote := remoteAddrOf(conn)
+	defer func() { _ = recover() }()
+	cb(remote, err)
+}
+
 // isProtocolViolation reports whether err indicates a peer that is speaking a
 // protocol this node cannot accept, as opposed to a transient transport error.
 func isProtocolViolation(err error) bool {
@@ -704,7 +714,8 @@ func isProtocolViolation(err error) bool {
 		errors.Is(err, ErrBufferTooSmall),
 		errors.Is(err, ErrPeerIdentityMismatch),
 		errors.Is(err, ErrDecompressedSizeLimitExceeded),
-		errors.Is(err, ErrDecompressionMismatch):
+		errors.Is(err, ErrDecompressionMismatch),
+		errors.Is(err, ErrUnknownFrameFlags):
 		return true
 	// The decoder sentinels a malformed batch actually returns. Without them a
 	// peer sending unparseable frames tears streams down with no counter and
@@ -775,6 +786,7 @@ func (t *QUICTransport) readFrameHeaderResilient(conn *quic.Conn, stream *quic.S
 	}
 
 	if verr := ValidateFrameHeaderWindow(header[:], t.cfg.Wire); verr != nil {
+		t.reportWireVersionRefused(conn, verr)
 		return 0, FlagNone, verr
 	}
 	return binary.BigEndian.Uint32(header[4:8]), FrameFlags(header[3]), nil
@@ -998,6 +1010,7 @@ func (t *QUICTransport) handleMessageFrame(inboundConn *quic.Conn, stream io.Rea
 
 	batch := batchPool.Get().(*proto.MessageBatch)
 	if _, err := batch.UnmarshalFromWindow(payload, t.cfg.Wire.Proto); err != nil {
+		t.reportWireVersionRefused(inboundConn, err)
 		batch.Reset()
 		batchPool.Put(batch)
 		if buf != nil {
@@ -1446,8 +1459,7 @@ func (t *QUICTransport) reserveMsgRecvBudget(n int64) bool {
 	return true
 }
 
-// releaseMsgRecvBudget returns n previously-reserved bytes to the aggregate
-// message-receive memory budget.
+// releaseMsgRecvBudget returns n reserved bytes to the aggregate receive budget.
 func (t *QUICTransport) releaseMsgRecvBudget(n int64) {
 	t.msgRecvBudget.Add(n)
 }

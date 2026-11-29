@@ -158,6 +158,13 @@ var (
 	// denial-of-service against every subsequent start — no passphrase needed.
 	ErrTooManyKnownEpochs = errors.New("quicraft/seal: sealed root key names too many known epochs")
 
+	// ErrKnownEpochsExhausted is returned by Rotate when the known-epoch set
+	// already names MaxKnownEpochs epochs. One more would persist a blob that
+	// SetSealedRootKey refuses with ErrTooManyKnownEpochs, so the rotation is
+	// refused before anything is derived or persisted. Call PurgeEpochsBefore
+	// with the minimum live epoch to make room.
+	ErrKnownEpochsExhausted = errors.New("quicraft/seal: known-epoch set is at MaxKnownEpochs; call PurgeEpochsBefore before rotating")
+
 	// ErrKnownEpochAboveCurrent is returned when SetSealedRootKey receives a
 	// sealed key whose KnownEpochs contains an epoch greater than its Epoch.
 	// Epochs only ever advance, and the blob records the highest one reached,
@@ -196,8 +203,9 @@ var (
 		"quicraft/seal: AEAD invocation budget for the current epoch is unrecoverable and the epoch cannot rotate")
 
 	// ErrFIPSUnavailable is returned by BarrierConfig.Validate when
-	// RequireFIPS is set but FIPSEnabled() is false — the binary was not built
-	// with the FIPS 140-3 module and GOFIPS140 is unset. Without this the two
+	// RequireFIPS is set but the FIPS 140-3 module is not active
+	// (crypto/fips140.Enabled() is false). GOFIPS140 in the run-time
+	// environment does not count. Without this the two
 	// states "FIPS not requested" and "FIPS requested but unavailable" are
 	// indistinguishable and the second fails open.
 	ErrFIPSUnavailable = errors.New("quicraft/seal: RequireFIPS is set but the FIPS 140-3 module is not active")

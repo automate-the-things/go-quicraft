@@ -15,7 +15,11 @@
 package quicraft
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1244,9 +1248,7 @@ func TestHostMessageHandler_HandleSnapshot_MetadataWriteError(t *testing.T) {
 	handler := &hostMessageHandler{engine: eng, host: h}
 	authorizeSnapshotPath(t, eng, h, 7, 4, 1)
 
-	// Fail the metadata write. The receive stages in a directory of its own,
-	// so a blocker planted at the canonical path no longer intercepts it — the
-	// failure is injected at the filesystem instead.
+	// Fail the metadata write at the filesystem, since the receive stages in its own directory.
 	node := handler.engine.GetNode(7)
 	cfs := newCrashFS(node.SnapshotDir(), cfg.NodeHostDir)
 	h.fsys = cfs
@@ -1625,9 +1627,7 @@ func TestHandleSnapshot_RejectsInconsistentCount(t *testing.T) {
 	assertNoSnapshotDir(t, handler, 1, 1, 100)
 }
 
-// TestHandleSnapshot_RejectsIdentityMismatch verifies that a chunk whose
-// identity/metadata (here Term) differs from chunk 0 is rejected. This is
-// the core BUG C fix: chunks[0] is no longer blindly trusted for the set.
+// TestHandleSnapshot_RejectsIdentityMismatch: a chunk whose metadata (here Term) differs from chunk 0 is rejected.
 func TestHandleSnapshot_RejectsIdentityMismatch(t *testing.T) {
 	handler, _ := newSnapshotHandler(t)
 
@@ -2004,12 +2004,7 @@ func TestHostMessageHandler_RejectsRemovedSender(t *testing.T) {
 	}
 }
 
-// TestHostMessageHandler_AcceptsSenderNamedByTheOperatorAnchor pins the third
-// source of the sender binding for an ESTABLISHED replica: it was down while
-// replica 8 was added and elected, so neither its committed configuration nor
-// its log names 8. Its operator restarted it with a Config.MemberIdentities
-// that does, and on that — bound to 8's identity — 8's heartbeats are admitted
-// and the replica catches up without a wipe.
+// TestHostMessageHandler_AcceptsSenderNamedByTheOperatorAnchor: a replica restarted with Config.MemberIdentities naming the new leader admits its heartbeats.
 func TestHostMessageHandler_AcceptsSenderNamedByTheOperatorAnchor(t *testing.T) {
 	const leaderAddr = "127.0.0.1:5008"
 	const leaderID = "spki:8888888888888888888888888888888888888888888888888888888888888888"
@@ -2279,5 +2274,146 @@ func TestHostMessageHandler_PendingRemovalRefusesTheMemberByEveryName(t *testing
 	var authErr *UnauthorizedMessageError
 	if err := handler.HandleSnapshot(chunks, certCoveringAs(memberID, memberAddr)); !errors.As(err, &authErr) {
 		t.Fatalf("HandleSnapshot from a member with a pending removal = %v, want *UnauthorizedMessageError", err)
+	}
+}
+
+// recvRefusalState reports the receive-refusal cache's entries and the count
+// its accounting holds for them: the map's length is its count, so they agree
+// by construction; the test keeps both so a separate counter cannot return.
+func recvRefusalState(h *hostMessageHandler) (entries, counted int) {
+	h.recvMu.Lock()
+	defer h.recvMu.Unlock()
+	for range h.recvRefusals {
+		entries++
+	}
+	return entries, len(h.recvRefusals)
+}
+
+// recvRefusalOf returns the receive refusal recorded for remote, or nil.
+func recvRefusalOf(h *hostMessageHandler, remote string) *WireVersionMismatchError {
+	h.recvMu.Lock()
+	defer h.recvMu.Unlock()
+	return h.recvRefusals[remote]
+}
+
+// frameRefusal is a transport refusal of a peer sending frame version v.
+func frameRefusal(v int) error {
+	return &transport.FrameVersionError{Found: byte(v), Current: 1, Previous: 1}
+}
+
+// TestRefuseReceivedWireVersion_ConcurrentBoundAndAccounting drives the
+// receive-refusal cache from many goroutines at once, as concurrent streams
+// and connections do, with distinct and repeated remotes and changing
+// versions. The cache must never hold more than maxRecvRefusals entries, and
+// its accounting must match what it holds.
+func TestRefuseReceivedWireVersion_ConcurrentBoundAndAccounting(t *testing.T) {
+	awaitContainedDiagnostics(t)
+	installDefaultLogger(t, slog.NewTextHandler(io.Discard, nil))
+	defer awaitContainedDiagnostics(t)
+
+	handler := &hostMessageHandler{}
+	const (
+		goroutines = 16
+		calls      = 4000
+		pool       = 2 * maxRecvRefusals
+	)
+	var wg sync.WaitGroup
+	var over atomic.Int64
+	for g := range goroutines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range calls {
+				idx := (g*7919 + i*31) % pool
+				handler.refuseReceivedWireVersion(
+					fmt.Sprintf("10.2.%d.%d:1", idx/256, idx%256),
+					frameRefusal(2+(g+i)%3))
+				if i%64 == 0 {
+					if n, _ := recvRefusalState(handler); n > maxRecvRefusals {
+						over.Store(int64(n))
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if n := over.Load(); n > 0 {
+		t.Fatalf("cache held %d entries during the run, bound is %d", n, maxRecvRefusals)
+	}
+	entries, counted := recvRefusalState(handler)
+	if entries > maxRecvRefusals {
+		t.Fatalf("cache holds %d entries, bound is %d", entries, maxRecvRefusals)
+	}
+	if counted != entries {
+		t.Fatalf("cache accounts %d entries but holds %d", counted, entries)
+	}
+}
+
+// refusalLogCounter counts refusal log lines per (remote, peer frame version).
+type refusalLogCounter struct {
+	mu    sync.Mutex
+	lines map[string]int
+}
+
+func (c *refusalLogCounter) Enabled(context.Context, slog.Level) bool { return true }
+
+func (c *refusalLogCounter) Handle(_ context.Context, r slog.Record) error {
+	r.Attrs(func(a slog.Attr) bool {
+		if w, ok := a.Value.Any().(*WireVersionMismatchError); ok && a.Key == "error" {
+			c.mu.Lock()
+			c.lines[fmt.Sprintf("%s/%d", w.Source, w.PeerFrameVersion)]++
+			c.mu.Unlock()
+		}
+		return true
+	})
+	return nil
+}
+
+func (c *refusalLogCounter) WithAttrs([]slog.Attr) slog.Handler { return c }
+
+func (c *refusalLogCounter) WithGroup(string) slog.Handler { return c }
+
+// TestRefuseReceivedWireVersion_ConcurrentLogsOncePerVersion has many
+// goroutines report the same remotes at once, phase after phase of a changed
+// peer version: each (remote, version) is logged exactly once.
+func TestRefuseReceivedWireVersion_ConcurrentLogsOncePerVersion(t *testing.T) {
+	awaitContainedDiagnostics(t)
+	counter := &refusalLogCounter{lines: make(map[string]int)}
+	installDefaultLogger(t, counter)
+
+	handler := &hostMessageHandler{}
+	const (
+		goroutines = 16
+		remotes    = 32
+	)
+	for version := 2; version <= 9; version++ {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for g := range goroutines {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for r := range remotes {
+					idx := (r + g) % remotes
+					handler.refuseReceivedWireVersion(
+						fmt.Sprintf("10.3.0.%d:1", idx), frameRefusal(version))
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		awaitContainedDiagnostics(t)
+	}
+
+	counter.mu.Lock()
+	defer counter.mu.Unlock()
+	for version := 2; version <= 9; version++ {
+		for r := range remotes {
+			key := fmt.Sprintf("10.3.0.%d:1/%d", r, version)
+			if n := counter.lines[key]; n != 1 {
+				t.Errorf("%s logged %d times, want 1", key, n)
+			}
+		}
 	}
 }

@@ -3,21 +3,21 @@ module github.com/jeremyhahn/go-quicraft/test/performance/quicraft
 go 1.27.4
 
 require (
-	github.com/jeremyhahn/go-quicraft v0.0.0
-	github.com/jeremyhahn/go-quicraft/test/performance v0.0.0
+	github.com/jeremyhahn/go-quicraft v0.24.3-alpha
+	github.com/jeremyhahn/go-quicraft/test/performance v0.24.3-alpha
 )
 
 require (
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/golang/snappy v1.0.0 // indirect
-	github.com/jeremyhahn/go-enclave v0.11.1-alpha // indirect
+	github.com/jeremyhahn/go-enclave v0.12.0-alpha // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/prometheus/client_golang v1.25.0 // indirect
 	github.com/prometheus/client_model v0.6.3 // indirect
 	github.com/prometheus/common v0.72.0 // indirect
 	github.com/prometheus/procfs v0.22.0 // indirect
-	github.com/quic-go/quic-go v0.65.0 // indirect
+	github.com/quic-go/quic-go v0.66.0 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/net v0.62.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect

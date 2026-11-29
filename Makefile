@@ -7,7 +7,6 @@
 MODULE        := github.com/jeremyhahn/go-quicraft
 BINARY        := go-quicraft
 BUILD_DIR     := build
-DOCKER_DIR    := .devcontainer
 COVER_DIR     := $(BUILD_DIR)/coverage
 
 # Version injection.
@@ -135,17 +134,13 @@ COVERAGE_THRESHOLD ?= 91
 COVER_MIN     := $(COVERAGE_THRESHOLD)
 
 # Docker
-DOCKER_IMAGE  := go-quicraft-dev
-DOCKER_INT_IMAGE := go-quicraft-integration
 # The docker-* images are tagged per checkout (host and directory), so two
 # checkouts sharing a daemon -- including a remote one reached through
 # DOCKER_HOST -- never build over each other's images. Derived, hence override.
 override DOCKER_TAG := checkout-$(shell printf '%s:%s' "$$(uname -n)" "$$(pwd)" | cksum | cut -d' ' -f1)
 # The one file that holds module credentials for the project forge (format:
 # .devcontainer/.env.example). Gitignored and excluded from every build context.
-MODULE_ENV_FILE := $(CURDIR)/$(DOCKER_DIR)/.env
-COMPOSE_FILE  := $(DOCKER_DIR)/docker-compose.yml
-INT_COMPOSE   := $(DOCKER_DIR)/docker-compose.integration.yml
+MODULE_ENV_FILE := $(CURDIR)/.devcontainer/.env
 
 # Package paths
 PKG_PROTO       := ./pkg/proto/...
@@ -176,6 +171,13 @@ PKG_CRYPTO      := ./pkg/crypto/...
 
 # Integration test paths
 INT_TEST_DIR    := ./test/integration
+# The SIGKILL acknowledged-write harness (#1301): integration-tagged, run by
+# every integration target and shard beside INT_TEST_DIR.
+CLUSTERPROOF_DIR := ./test/clusterproof
+# The durable-by-default quorum-fsync test (#1309): integration-tagged, run by
+# every integration target and shard beside INT_TEST_DIR.
+DURABLE_DIR     := ./test/durable
+IT_TEST_DIRS    := $(INT_TEST_DIR) $(CLUSTERPROOF_DIR) $(DURABLE_DIR)
 
 # Performance comparison paths
 PERF_DIR        := ./test/performance
@@ -312,6 +314,28 @@ test-batch:
 test-crypto:
 	$(call run-tests,$(PKG_CRYPTO))
 
+# test-clusterproof: three replica processes, a random one SIGKILLed and
+# restarted per cycle under concurrent writes; every acknowledged write must
+# be on every replica (#1301). Flags via CLUSTERPROOF_ARGS, e.g.
+# CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'.
+.PHONY: test-clusterproof
+test-clusterproof:
+	$(GOTEST) -tags=integration -timeout=600s $(CLUSTERPROOF_DIR)/... $(if $(CLUSTERPROOF_ARGS),-args $(CLUSTERPROOF_ARGS))
+
+# integration-test-clusterproof-harness: the SPEC row's feature target; the
+# harness runs its replicas as host processes, so it needs no container.
+.PHONY: integration-test-clusterproof-harness
+integration-test-clusterproof-harness: test-clusterproof
+
+# integration-test-clusterproof-ci: the clusterproof-ci SPEC row's feature
+# target (#1302): the ci.yml wiring tests (path scope, push to main, the kept
+# harness log) and then the harness itself, whose ack-before-commit check
+# proves a lost acknowledged write fails the run. Host processes, no container.
+.PHONY: integration-test-clusterproof-ci
+integration-test-clusterproof-ci:
+	$(GOTEST) -timeout=120s -run '^TestClusterproofCI|^TestCIGateTiersMatchTheJobs$$' ./test/buildgates/
+	$(MAKE) test-clusterproof
+
 # ============================================================================
 # Integration tests (always run in devcontainer)
 # ============================================================================
@@ -333,23 +357,19 @@ integration-test: docker-build-it
 	exit $$status
 
 .PHONY: integration-test-raft
-integration-test-raft:
-	@echo "==> Building integration container..."
-	@docker compose -f $(COMPOSE_FILE) build --quiet integration
-	@echo "==> Running raft integration tests..."
-	docker compose -f $(COMPOSE_FILE) run --rm integration make _integration-test-raft
+integration-test-raft: docker-build-it
+	@echo "==> Running raft integration tests in $(IT_IMAGE)..."
+	@$(call IT_SUITE_RUN,600s,$(INT_TEST_DIR)/raft/...)
 
 .PHONY: integration-test-host
-integration-test-host:
-	@echo "==> Building integration container..."
-	@docker compose -f $(COMPOSE_FILE) build --quiet integration
-	@echo "==> Running host integration tests..."
-	docker compose -f $(COMPOSE_FILE) run --rm integration make _integration-test-host
+integration-test-host: docker-build-it
+	@echo "==> Running host integration tests in $(IT_IMAGE)..."
+	@$(call IT_SUITE_RUN,600s,$(INT_TEST_DIR)/host/...)
 
 .PHONY: integration-test-e2e
-integration-test-e2e:
-	docker compose -f $(INT_COMPOSE) up --build --abort-on-container-exit --exit-code-from test-runner
-	docker compose -f $(INT_COMPOSE) down -v
+integration-test-e2e: docker-build-it
+	@echo "==> Running e2e integration tests in $(IT_IMAGE)..."
+	@$(call IT_SUITE_RUN,600s,$(INT_TEST_DIR)/e2e/...)
 
 # Internal targets, run inside the devcontainer.
 
@@ -358,7 +378,7 @@ integration-test-e2e:
 .PHONY: _integration-test
 _integration-test:
 	# 900s: -p 1 shares one deadline and linearizability alone takes ~305s.
-	$(GOTEST) -tags=integration -timeout=900s -p 1 $(INT_TEST_DIR)/...
+	$(GOTEST) -tags=integration -timeout=900s -p 1 $(INT_TEST_DIR)/... $(CLUSTERPROOF_DIR)/... $(DURABLE_DIR)/...
 
 .PHONY: _integration-test-raft
 _integration-test-raft:
@@ -373,11 +393,9 @@ _integration-test-e2e:
 	$(GOTEST) -tags=integration $(INT_TEST_DIR)/e2e/...
 
 .PHONY: integration-test-linearizability
-integration-test-linearizability:
-	@echo "==> Building integration container..."
-	@docker compose -f $(COMPOSE_FILE) build --quiet integration
-	@echo "==> Running linearizability tests..."
-	docker compose -f $(COMPOSE_FILE) run --rm integration make _integration-test-linearizability
+integration-test-linearizability: docker-build-it
+	@echo "==> Running linearizability tests in $(IT_IMAGE)..."
+	@$(call IT_SUITE_RUN,600s,$(INT_TEST_DIR)/linearizability/...)
 
 .PHONY: _integration-test-linearizability
 _integration-test-linearizability:
@@ -390,7 +408,7 @@ _integration-test-linearizability:
 # deadline.
 .PHONY: ci-integration
 ci-integration:
-	$(GO) test -race -count=1 -tags=integration -timeout=1800s -p 1 $(INT_TEST_DIR)/...
+	$(GO) test -race -count=1 -tags=integration -timeout=1800s -p 1 $(INT_TEST_DIR)/... $(CLUSTERPROOF_DIR)/... $(DURABLE_DIR)/...
 
 # Network partitions between live replicas. Needs the quicraft_netfault tag,
 # which compiles the transport's send-path drop hook in. Every test asserts
@@ -955,13 +973,13 @@ shard-packages:
 	printf '%s\n' "$$pkgs"
 
 # it-shard-packages prints shard SHARD of SHARDS of the integration packages
-# (every directory under INT_TEST_DIR with a test file), one per line, for
+# (every directory under IT_TEST_DIRS with a test file), one per line, for
 # ci.yml's integration shards to pass as IT_PKGS. It reads the tree, not go
 # list, so the runner needs no Go toolchain: the suite runs in the image.
 .PHONY: it-shard-packages
 it-shard-packages:
 	@$(check_shard); \
-	dirs=$$(find $(INT_TEST_DIR) -name '*_test.go' -printf '%h\n' | LC_ALL=C sort -u | while read -r d; do printf '%s %s\n' "$$d" "$$d"; done); \
+	dirs=$$(find $(IT_TEST_DIRS) -name '*_test.go' -printf '%h\n' | LC_ALL=C sort -u | while read -r d; do printf '%s %s\n' "$$d" "$$d"; done); \
 	pkgs=$$(printf '%s\n' "$$dirs" | $(shard_deal)); \
 	if [ -z "$$pkgs" ]; then echo "FAIL: $@: shard $(SHARD) of $(SHARDS) holds no package"; exit 1; fi; \
 	printf '%s\n' "$$pkgs"
@@ -1122,7 +1140,7 @@ ci: fmt no-mutants check-tool-versions vet lint lint-gates security build test
 .PHONY: check-tool-versions
 check-tool-versions: check-lint-toolchain
 	@pins=$$(git grep -hoE 'golangci-lint(@|.* )v[0-9]+\.[0-9]+\.[0-9]+' -- \
-		.github .devcontainer Makefile | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -u); \
+		.github build/docker/devcontainer Makefile | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -u); \
 	count=$$(printf '%s\n' "$$pins" | grep -c . || true); \
 	if [ "$$count" -lt 1 ]; then \
 		echo "FAIL: found no golangci-lint version pins at all."; \
@@ -1132,7 +1150,7 @@ check-tool-versions: check-lint-toolchain
 	if [ "$$pins" != "$(GOLANGCI_VERSION)" ]; then \
 		echo "FAIL: golangci-lint pins disagree with GOLANGCI_VERSION=$(GOLANGCI_VERSION):"; \
 		git grep -nE 'golangci-lint(@|.* )v[0-9]+\.[0-9]+\.[0-9]+' -- \
-			.github .devcontainer Makefile; \
+			.github build/docker/devcontainer Makefile; \
 		echo ""; \
 		echo "Every literal pin must equal GOLANGCI_VERSION. A developer or a"; \
 		echo "container linting on a different version gates on a different rule"; \
@@ -1507,7 +1525,7 @@ modverify:
 # the PR base or the push's before) a lag fails only on a go.mod line the
 # change adds or bumps; -vuln fails a vulnerable version of a go.mod
 # requirement. deps-bump moves every failing requirement to latest; the
-# daily deps-bump.yml PR carries it.
+# daily bump PR from scans.yml carries it.
 DEPS_CHECK_MODULES ?= . contrib/dragonboat test/performance test/performance/dragonboat test/performance/etcd test/performance/quicraft
 
 deps-check:
@@ -1665,8 +1683,6 @@ install-lint:
 # the build.
 comma := ,
 DOCKER_SECRET_ARGS = $(if $(wildcard $(MODULE_ENV_FILE)),--secret id=gomodauth$(comma)src=$(MODULE_ENV_FILE))
-# Internal: the same file as the container's run-time environment.
-DOCKER_ENV_ARGS = $(if $(wildcard $(MODULE_ENV_FILE)),--env-file $(MODULE_ENV_FILE))
 # Internal: the secret mount needs BuildKit; the legacy builder rejects it.
 REQUIRE_BUILDX = @docker buildx version >/dev/null 2>&1 || { \
 	echo "docker buildx is required: the devcontainer Dockerfiles mount module"; \
@@ -1705,8 +1721,17 @@ IT_PROJECT ?= go-quicraft-it-$(DOCKER_TAG)
 # command, -race and serialized packages (see _integration-test). IT_PKGS is
 # the package scope; ci.yml's integration shards pass a slice of it
 # (`make it-shard-packages`).
-IT_PKGS    ?= $(INT_TEST_DIR)/...
+IT_PKGS    ?= $(INT_TEST_DIR)/... $(CLUSTERPROOF_DIR)/... $(DURABLE_DIR)/...
 IT_CMD     ?= go test -race -count=1 -tags=integration$(if $(strip $(GO_BUILD_TAGS)),$(comma)$(GO_TAGS_CSV)) -timeout=1800s -p 1 $(IT_PKGS)
+# One suite in the integration image (integration-test-raft and friends): the
+# image carries no make, so the target passes the go test command itself.
+# $(call IT_SUITE_RUN,<timeout>,<packages>) runs it under the hardened compose
+# service and tears the project down with its volumes however the run ends.
+IT_SUITE_COMPOSE = GO_QUICRAFT_IT_IMAGE='$(IT_IMAGE)' docker compose -f $(DEVCONTAINER_COMPOSE) -p '$(IT_PROJECT)'
+IT_SUITE_RUN = status=0; \
+	$(IT_SUITE_COMPOSE) run --rm integration go test -race -count=1 -tags=integration$(if $(strip $(GO_BUILD_TAGS)),$(comma)$(GO_TAGS_CSV)) -timeout=$(1) $(2) || status=$$?; \
+	$(IT_SUITE_COMPOSE) down --volumes >/dev/null 2>&1 || true; \
+	exit $$status
 # WAL-sync mode (#1164): the linearizability suite and the e2e Partition
 # cases again with QUICRAFT_IT_WAL_SYNC=1, so every host fdatasyncs its WAL
 # before an ack as production does (the harnesses' default skips it). Only the
@@ -1728,6 +1753,15 @@ IT_WALSYNC_RUN = \
 	$(if $(IT_WALSYNC_E2E),[ $$status -ne 0 ] || echo "==> WAL-sync mode: $(IT_WALSYNC_E2E) -run Partition"; \
 	[ $$status -ne 0 ] || $(IT_WALSYNC_COMPOSE) -run 'Partition' $(IT_WALSYNC_E2E) || status=$$?;)
 
+# durable-by-default (#1303, #1309): a three-replica shard with the default
+# HostConfig and write mode, two followers' WAL fsync held; the write is
+# acknowledged only once one of them fsyncs. Same hardened compose service
+# and teardown as integration-test-raft.
+.PHONY: integration-test-durable-by-default
+integration-test-durable-by-default: docker-build-it
+	@echo "==> Running durable-by-default integration tests in $(IT_IMAGE)..."
+	@$(call IT_SUITE_RUN,600s,./test/durable/...)
+
 .PHONY: integration-test-walsync
 integration-test-walsync: $(if $(strip $(IT_WALSYNC_LIN)$(IT_WALSYNC_E2E)),docker-build-it)
 	@$(if $(strip $(IT_WALSYNC_LIN)$(IT_WALSYNC_E2E)),status=0; $(IT_WALSYNC_RUN) \
@@ -1743,8 +1777,11 @@ DEVCONTAINER_BUILD = docker buildx build --load $(DOCKER_SECRET_ARGS) \
 	$(if $(GO_BUILD_PROXY),--build-arg "GO_BUILD_PROXY=$(GO_BUILD_PROXY)") \
 	-f $(DEVCONTAINER_DIR)/Dockerfile
 
-# The make target docker-make runs inside the dev image.
+# The make target docker-make runs inside the toolchain image, and the
+# container network it runs on (bridge: the default ci target downloads
+# modules and advisories; none: an offline run such as DOCKER_MAKE_TARGET=test).
 DOCKER_MAKE_TARGET ?= ci
+DOCKER_MAKE_NETWORK ?= bridge
 
 # Builds both devcontainer images: toolchain, tagged by content, and integration.
 .PHONY: docker-build
@@ -1792,28 +1829,21 @@ toolchain-image:
 it-image:
 	@echo go-quicraft-ci-it:$(IT_TAG)
 
-# The legacy dev image (.devcontainer/Dockerfile.dev), which docker-make runs.
-.PHONY: docker-build-dev
-docker-build-dev:
-	$(REQUIRE_BUILDX)
-	docker buildx build --load $(DOCKER_SECRET_ARGS) -t $(DOCKER_IMAGE):$(DOCKER_TAG) -f $(DOCKER_DIR)/Dockerfile.dev .
-
-.PHONY: docker-build-integration
-docker-build-integration:
-	$(REQUIRE_BUILDX)
-	docker buildx build --load $(DOCKER_SECRET_ARGS) -t $(DOCKER_INT_IMAGE):$(DOCKER_TAG) -f $(DOCKER_DIR)/Dockerfile .
-
-# Runs `make $(DOCKER_MAKE_TARGET)` in a freshly built dev image:
-#   make docker-make DOCKER_MAKE_TARGET=test
+# Runs `make $(DOCKER_MAKE_TARGET)` in the toolchain image against a copy of
+# the checkout (scripts/in-toolchain-image.sh), so nothing is bind-mounted and
+# it honours DOCKER_HOST. The container runs on DOCKER_MAKE_NETWORK (default
+# bridge, which the ci target's lint and security downloads need); pass
+# DOCKER_MAKE_NETWORK=none for an offline run.
+#   make docker-make DOCKER_MAKE_NETWORK=none DOCKER_MAKE_TARGET=test
 #   DOCKER_HOST=ssh://user@bench-host.example make docker-make
 .PHONY: docker-make
-docker-make: docker-build-dev
-	docker run --rm --network host --cap-add NET_ADMIN $(DOCKER_ENV_ARGS) $(DOCKER_IMAGE):$(DOCKER_TAG) make $(DOCKER_MAKE_TARGET)
+docker-make: docker-build-toolchain
+	IN_IMAGE_NETWORK='$(DOCKER_MAKE_NETWORK)' scripts/in-toolchain-image.sh '$(TOOLCHAIN_IMAGE)' make $(DOCKER_MAKE_TARGET)
 
 # Removes the images the docker-build* targets made for this checkout.
 .PHONY: docker-clean
 docker-clean:
-	@for image in $(TOOLCHAIN_IMAGE) $(IT_IMAGE) $(DOCKER_IMAGE):$(DOCKER_TAG) $(DOCKER_INT_IMAGE):$(DOCKER_TAG); do \
+	@for image in $(TOOLCHAIN_IMAGE) $(IT_IMAGE); do \
 		if docker image inspect "$$image" >/dev/null 2>&1; then docker image rm "$$image"; fi; \
 	done
 
@@ -1828,18 +1858,24 @@ docker-run: docker-build-toolchain
 		docker compose -f $(DEVCONTAINER_COMPOSE) -p go-quicraft-tc-$(DOCKER_TAG) \
 		run --rm toolchain sh -c '$(CMD)'
 
-# The legacy devcontainer shell (.devcontainer/docker-compose.yml).
+# An interactive shell in the toolchain image (compose service `shell`, the
+# checkout bind-mounted, the network on): modules come from the baked cache,
+# then the public proxy into /tmp, so `make lint` works across the nested
+# modules. CI never runs it.
 .PHONY: docker-shell
-docker-shell:
-	docker compose -f $(COMPOSE_FILE) run --rm devcontainer
+docker-shell: docker-build-toolchain
+	GO_QUICRAFT_TOOLCHAIN_TAG=$(TOOLCHAIN_TAG) GO_QUICRAFT_UID=$$(id -u) GO_QUICRAFT_GID=$$(id -g) \
+		docker compose -f $(DEVCONTAINER_COMPOSE) -p go-quicraft-tc-$(DOCKER_TAG) \
+		run --rm shell sh
 
 .PHONY: docker-test
 docker-test:
-	docker compose -f $(COMPOSE_FILE) run --rm devcontainer make test
+	$(MAKE) docker-run CMD='make test'
 
+# Removes what an interrupted integration-test* run left of its compose project.
 .PHONY: docker-integration-down
 docker-integration-down:
-	docker compose -f $(INT_COMPOSE) down -v
+	GO_QUICRAFT_IT_IMAGE='$(IT_IMAGE)' docker compose -f $(DEVCONTAINER_COMPOSE) -p '$(IT_PROJECT)' down --volumes
 
 # ============================================================================
 # Help
@@ -1865,9 +1901,10 @@ help:
 	@echo "Integration Tests (run in devcontainer automatically):"
 	@echo "  integration-test            Run all integration tests in devcontainer"
 	@echo "  integration-test-walsync    Linearizability + e2e Partition with WAL fsync on"
+	@echo "  integration-test-durable-by-default  Default config acks only after quorum fsync"
 	@echo "  integration-test-raft       Run raft integration tests in devcontainer"
 	@echo "  integration-test-host       Run Host API tests in devcontainer"
-	@echo "  integration-test-e2e        Run E2E multi-node cluster tests (Docker Compose)"
+	@echo "  integration-test-e2e        Run E2E multi-node cluster tests in devcontainer"
 	@echo "  integration-test-linearizability  Run porcupine linearizability tests in devcontainer"
 	@echo ""
 	@echo "Fuzz Testing:"
@@ -1978,13 +2015,12 @@ help:
 	@echo "  docker-build                   Build the devcontainer toolchain and integration images"
 	@echo "  docker-run CMD='make lint'     Run CMD in the toolchain image, checkout bind-mounted"
 	@echo "  toolchain-image                Print the toolchain image tag (content-hashed)"
-	@echo "  docker-build-dev               Build the legacy dev image (Dockerfile.dev)"
-	@echo "  docker-build-integration       Build the legacy integration image (.devcontainer/Dockerfile)"
-	@echo "  docker-make                    Run make DOCKER_MAKE_TARGET (default ci) in a fresh"
-	@echo "                                 dev image; honours DOCKER_HOST for a remote daemon"
+	@echo "  docker-make                    Run make DOCKER_MAKE_TARGET (default ci) in the"
+	@echo "                                 toolchain image; honours DOCKER_HOST for a remote daemon;"
+	@echo "                                 DOCKER_MAKE_NETWORK=none (default bridge) runs it offline"
 	@echo "  docker-clean                   Remove this checkout's docker-build* images"
-	@echo "  docker-shell                   Run the legacy devcontainer shell"
-	@echo "  docker-test                    Run unit tests in devcontainer"
+	@echo "  docker-shell                   Open a networked shell in the toolchain image (modules via the public proxy)"
+	@echo "  docker-test                    Run make test in the toolchain image"
 	@echo "  docker-integration-down        Stop and clean integration containers"
 
 # Builds never resolve through a workspace; this ignores stray go.work files.
@@ -2052,6 +2088,15 @@ export GOWORK=off
 # REL_FORM, so every guard applies to all three.
 # release.yml publishes a tag with no alpha/beta/rc suffix as a full release.
 #
+# Before VERSION is written, the recipe fetches $$REL_REMOTE's main into
+# FETCH_HEAD and refuses unless the local main is that same commit, so the
+# atomic push can only publish the release commit on top of a main the remote
+# already holds; a local commit that never landed through a PR (and never
+# passed its CI) is refused, not published and tagged. A failed fetch refuses:
+# an unreachable remote is not a matching main. The fetch passes --refmap=
+# (empty) and turns pruning off, as release-wire-gate's fetches do, so a
+# configured remote.<name>.fetch mapping cannot move or delete a local ref.
+#
 # The write, verify, push and read-back steps run as one shell, so the object
 # IDs resolved after the writes are the ones verified, pushed and compared.
 #
@@ -2090,6 +2135,18 @@ esac
 @ver="## [$${REL_VERSION#v}]"; awk -v ver="$$ver" 'index($$0, ver) == 1 { f = 1 } END { exit f ? 0 : 1 }' CHANGELOG.md || { echo "ERROR: CHANGELOG.md has no \"$$ver\" section heading. Matched LITERALLY and anchored at the line start, at least as strictly as .github/workflows/release.yml matches it -- an unanchored prose mention does not count, and neither does a near-miss heading"; exit 1; }
 @$(release-contrib-pin) contrib/dragonboat/go.mod >/dev/null || { echo "ERROR: contrib/dragonboat/go.mod does not hold exactly one 'require github.com/jeremyhahn/go-quicraft <version>' line. The release commit pins it to $$REL_VERSION so the contrib/dragonboat/$$REL_VERSION tag is importable; nothing has been written."; exit 1; }
 @! git rev-parse -q --verify "refs/tags/contrib/dragonboat/$$REL_VERSION" >/dev/null || { echo "ERROR: tag contrib/dragonboat/$$REL_VERSION already exists locally"; exit 1; }
+@! git rev-parse -q --verify "refs/tags/test/performance/$$REL_VERSION" >/dev/null || { echo "ERROR: tag test/performance/$$REL_VERSION already exists locally"; exit 1; }
+@for t in "test/performance/$$REL_VERSION" "contrib/dragonboat/$$REL_VERSION"; do \
+  rc=0; git ls-remote --exit-code --tags "$$REL_REMOTE" "refs/tags/$$t" >/dev/null 2>&1 || rc=$$?; \
+  case "$$rc" in \
+    0) echo "ERROR: tag $$t already exists on $$REL_REMOTE (the release would fail at the push AFTER committing VERSION and tagging $$REL_VERSION)"; exit 1 ;; \
+    2) : ;; \
+    *) echo "ERROR: could not reach $$REL_REMOTE to check whether tag $$t exists. Refusing to continue: an unreachable remote is not an absent tag"; exit 1 ;; \
+  esac; \
+done
+@git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --no-prune --no-prune-tags "$$REL_REMOTE" refs/heads/main || { echo "ERROR: could not fetch main from $$REL_REMOTE to compare it with the local main. Refusing to continue: an unreachable remote is not a matching main. Nothing has been written."; exit 1; }; \
+local_main="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" && remote_main="$$(git rev-parse --verify -q 'FETCH_HEAD^{commit}')" || { echo "ERROR: could not resolve the local main or the main fetched from $$REL_REMOTE. Nothing has been written."; exit 1; }; \
+test "$$local_main" = "$$remote_main" || { echo "ERROR: the local main $$local_main is not $$REL_REMOTE's main $$remote_main. A release is cut from the main the remote holds, which landed through a PR and passed its CI; publishing a local commit the remote does not hold would put it on main untested. Bring the local main to $$REL_REMOTE's main and run the release again. Nothing has been written."; exit 1; }
 @url="$$(git remote get-url "$$REL_REMOTE")" && base="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" || { echo "ERROR: could not resolve $$REL_REMOTE's URL or main before writing anything"; exit 1; }; \
 relgit() { printf '%s\n' "$$REL_GIT $$*"; $$REL_GIT "$$@"; }; \
 cmod=contrib/dragonboat/go.mod; \
@@ -2138,6 +2195,35 @@ test $$rc -eq 0 || { echo "ERROR: RELEASE_GIT reported a successful push, but $$
 echo "Released $$REL_VERSION (signed, annotated; root, test/performance and contrib/dragonboat tags pushed atomically and read back from $$url)"
 endef
 
+# release-wire-gate runs scripts/check-wire-version.sh against the newest
+# non-alpha v* tag the release remote $$REL_REMOTE advertises, before release
+# and release-candidate write anything. The remote's v* tags are fetched into
+# refs/release-baseline/ and the baseline is chosen from that namespace only,
+# so a local-only tag (even one sorting higher) is never the baseline, and a
+# --no-tags or single-branch clone does not skip the gate. Both fetches turn
+# tag pruning off (fetch.pruneTags / remote.<name>.pruneTags would otherwise
+# add refs/tags/*:refs/tags/* and delete local-only tags); only
+# refs/release-baseline/ is pruned. Both fetches also pass --refmap= (empty):
+# a refspec named on the command line does not stop git applying the
+# configured remote.<name>.fetch mappings to matching local refs, so a
+# configured +refs/tags/*:refs/tags/* would otherwise force-overwrite a
+# clashing local v* tag before the clash check below. The chosen tag is
+# then fetched explicitly into refs/tags/ without force: a clashing local tag
+# refuses. A failed fetch refuses: an unreachable remote is not an absent
+# baseline. When the release remote advertises no non-alpha v* tag the gate
+# fails closed if the tree holds pkg/proto/testdata/wire_layout.golden (it
+# has a wire layout to protect), and is skipped only when that golden is
+# absent. An empty or unresolved $$REL_REMOTE is left to
+# release-body, which refuses it.
+release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1; then \
+	git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --prune --no-prune-tags "$$REL_REMOTE" '+refs/tags/v*:refs/release-baseline/v*' || { echo "ERROR: could not fetch tags from $$REL_REMOTE to choose the wire version baseline. Refusing to continue: an unreachable remote is not an absent baseline. Nothing has been written."; exit 1; }; \
+	tag="$$(git for-each-ref --sort=-v:refname --format='%(refname:lstrip=2)' refs/release-baseline/ | grep -v -- '-alpha$$' | head -n 1)"; \
+	if [ -z "$$tag" ] && [ -e pkg/proto/testdata/wire_layout.golden ]; then echo "ERROR: $$REL_REMOTE advertises no non-alpha v* release tag to use as the wire version baseline, but this tree holds pkg/proto/testdata/wire_layout.golden, so it has a wire layout to protect. Refusing to continue: push the baseline release tag to $$REL_REMOTE first. Nothing has been written."; exit 1; \
+	elif [ -z "$$tag" ]; then echo "check-wire-version: no non-alpha v* release tag yet; skipping the wire version gate"; \
+	else git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --no-prune --no-prune-tags "$$REL_REMOTE" "refs/tags/$$tag:refs/tags/$$tag" || { echo "ERROR: could not fetch the wire version baseline tag $$tag from $$REL_REMOTE into refs/tags/$$tag (a local tag of that name that differs from the remote's refuses). Nothing has been written."; exit 1; }; \
+	bash scripts/check-wire-version.sh "$$tag"; fi; \
+	fi
+
 release-alpha: export override REL_VERSION := $(if $(filter command line,$(origin VERSION)),$(value VERSION),)
 release-alpha: export override REL_REMOTE  := $(value RELEASE_REMOTE)
 release-alpha: export override REL_GIT     := $(value RELEASE_GIT)
@@ -2157,6 +2243,7 @@ release: export override REL_TARGET  := release
 release: export override REL_FORM    := vX.Y.Z
 release: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$
 release:
+	$(release-wire-gate)
 	$(release-body)
 
 # release-candidate cuts a release candidate, vX.Y.Z-rc.N (release-versioning.md
@@ -2171,6 +2258,7 @@ release-candidate: export override REL_TARGET  := release-candidate
 release-candidate: export override REL_FORM    := vX.Y.Z-rc.N
 release-candidate: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$$
 release-candidate:
+	$(release-wire-gate)
 	$(release-body)
 
 deps-latest:

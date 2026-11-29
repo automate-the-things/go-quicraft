@@ -9,10 +9,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
 
-// oversizeEnvelopeTail is the number of bytes oversizeEnvelopeBarrier adds to
-// every sealed record on top of the real envelope. It is far above
-// maxCiphertextExpansion, so a record pre-fitted near the end of a segment by
-// reserveLanding no longer fits once sealed.
+// oversizeEnvelopeTail is the extra bytes oversizeEnvelopeBarrier adds per record, well above maxCiphertextExpansion.
 const oversizeEnvelopeTail = 2048
 
 // oversizeEnvelopeBarrier models a delegated encryptor whose envelope exceeds
@@ -30,6 +27,17 @@ func (b oversizeEnvelopeBarrier) EncryptWithContext(dst, plaintext, contextAAD [
 		return nil, err
 	}
 	return append(ct, make([]byte, oversizeEnvelopeTail)...), nil
+}
+
+// EncryptWithEpochPinnedContext is the seal writeRecord uses when the barrier
+// can pin a seal epoch; it carries the same oversize envelope, or the promoted
+// method would seal a normal-sized record and the overflow path would never run.
+func (b oversizeEnvelopeBarrier) EncryptWithEpochPinnedContext(dst, plaintext, contextAAD []byte) ([]byte, uint64, error) {
+	ct, epoch, err := b.Barrier.EncryptWithEpochPinnedContext(dst, plaintext, contextAAD)
+	if err != nil {
+		return nil, 0, err
+	}
+	return append(ct, make([]byte, oversizeEnvelopeTail)...), epoch, nil
 }
 
 func (b oversizeEnvelopeBarrier) DecryptWithContext(dst, ciphertext, contextAAD []byte) ([]byte, error) {

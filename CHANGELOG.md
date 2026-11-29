@@ -7,8 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Transport (#1241): removing a dead outbound connection is now compare-and-delete against the connection the caller observed, and only that connection's streams are evicted. A caller that saw a connection fail after a concurrent sender had already re-dialed no longer drops the live replacement from the pool unclosed (where it held a peer inbound slot until stop) or closes the replacement's fresh streams.
+- Snapshot recovery on a basic `sm.StateMachine` (#1238) now excludes `Lookup`, `NALookup` and `GetHash`, as `Apply` already does, so a state machine without its own locking no longer sees a read run beside the recovery that replaces its state. Locking on the concurrent and on-disk tiers is unchanged.
+- `BarrierConfig.RequireFIPS` now requires the FIPS 140-3 module to be active (`crypto/fips140.Enabled()`); a `GOFIPS140` value in the run-time environment no longer satisfies it, and `Validate`/`NewBarrier` return `ErrFIPSUnavailable`. KDF and cipher restrictions still honour `GOFIPS140`.
+- Snapshot recovery (#1249): recovery from a snapshot record without a file path now reads only the snapshot directory at the recorded index and refuses with `ErrSnapshotNotFound` when that directory is missing, instead of restoring from the newest directory on disk. No wire or format change.
+
+## [1.0.0-rc.1] - 2026-11-25
+
+### Added
+
+- Raft wire version window (#1218): `Host.WireWindow()` reports the host's `{current, previous}` window (`proto.DefaultWireWindow()` is the compile-time read). The Raft layer refuses every message from a peer outside the window, before the inbox, elections and the leader-exec router, as a `*WireVersionMismatchError` that matches `proto.ErrUnsupportedVersion`, logged once per peer per change. From v1.0.0-rc.1 every release that changes the wire layout bumps `WireVersion`; `make release` and `make release-candidate` enforce it with `scripts/check-wire-version.sh` against `pkg/proto/testdata/wire_layout.golden`.
+
 ### Changed
 
+- Revocation checking (#1258): with enforcement on (`AllowSoftFail` false) in the CRL, Both and Any modes, a peer certificate whose issuer is not in the trusted bundle is refused with an error wrapping `ErrNoIssuerCertificate`, unless an issuer-agnostic or administrative entry already lists its serial as revoked. Soft-fail behaviour is unchanged.
+- `QueryRaftLog` now honours the seal barrier and returns `ErrBarrierSealed`; it also returns `ErrShardPaused` for a paused shard and `ErrClosed` for a stopping one, as `QueryLocalNode` does.
 - Membership adds (#1192): `RequestAddNode`, `RequestAddObserver`, `RequestAddWitness`, their `WithIdentity` and `Sync` forms compare a non-zero `configChangeIndex` on the leader's worker as well as in the Host, so a change that commits between the two checks is refused with `*StaleConfigChangeError` (`errors.Is` `ErrStaleConfigChange`) and nothing enters the log. A new variadic `ConfigChangeOption`, `WithBoundConfigChangeIndex()`, binds an add with index 0 to the initial configuration; without it, 0 still skips the check. The binding holds until the entry reaches the leader's validation, including after the caller's deadline expires, and a bound add that reaches a replica that is no longer the leader is refused with `ErrStaleConfigChange` instead of being forwarded. No wire or format change.
 - CI: ci-template v1.28.0 (`make deps-check` runs on every pull request, a docs-only PR included, as `make lint` does).
 - CI: ci-template v1.29.2. The integration image's tag hashes the Alpine package index checksum (`scripts/apk-index-sum.sh`, `APK_INDEX_SUM`), and its build re-runs `apk upgrade` when that checksum moves, so a new Alpine package release, a CVE fix among them, rebuilds the image. `make lint-gates` runs without `-k`: the first failing gate ends the step.
@@ -17,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI: ci-template v1.34.1. No Go module proxy list ends in `direct` (`ci.yml`, `nightly.yml`, the devcontainer Dockerfile, `scripts/in-toolchain-image.sh`), so a module the proxy cannot serve fails the build instead of being fetched from its origin.
 - Dependencies: go-enclave v0.11.0-alpha (was v0.10.0-alpha), in the root module, `contrib/dragonboat` and `test/performance/quicraft`. Its additions (a Linux `memfd_secret` backend and `Sealed.OpenIn`) need no change here.
 - Dependencies: go-enclave v0.11.1-alpha (was v0.11.0-alpha), in the same three modules. It is the v0.11.0-alpha commit tagged again, so no code changes; go.sum carries the checksums the public module proxy serves.
+- Dependencies: go-enclave v0.12.0-alpha (was v0.11.1-alpha), in the same three modules. No API this repository calls changed.
 - API: `ReencryptSnapshotFile` returns `(epoch, fileSize, err)`: `fileSize` is the destination data file's length, which re-encryption changes whenever the framing differs. `waldb.ReencryptSized` takes a `SnapshotReencryptSizedFunc` hook returning both and records them as the migrated snapshot's `Epoch` and `FileSize`, so a Host starts the shard on a plaintext-to-encrypted re-key. The re-key runbook (`docs/seal-barrier/user.md`) uses it.
 - `ReencryptSnapshotFile` refuses a source or destination path that is not clean (`filepath.Clean` changes it) with a `*SnapshotDestinationError` matching `fs.ErrInvalid`, before anything is written.
 - `RemoveData` refuses a replica whose `StopShard` has not yet returned with `*ShardNotStoppedError`, and a replica whose bootstrap and snapshot records name different `DataDir` trees with an error matching `ErrInvalidOperation`, before anything is retired, deleted or recorded. `Close` waits for a `RemoveData` in progress; one started after `Close` began returns `ErrClosed`.

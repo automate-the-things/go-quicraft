@@ -16,6 +16,8 @@ package raft
 
 import (
 	"bytes"
+	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -140,17 +142,7 @@ func TestInitialMembershipRoundTrip(t *testing.T) {
 	}
 }
 
-// TestJoiningClearsWhenBootstrapEntryApplied is the Stage-4 property: a joiner
-// that started with empty membership ends its joining window the moment it
-// applies the bootstrap membership entry the leader replicates to it. Before
-// config-in-log the window could only be closed by a snapshot, so a joiner
-// caught up by replication alone stayed joining permanently.
-//
-// The window gates CAMPAIGNING (a replica holding an incomplete configuration
-// must not self-elect on a quorum of one) and the configuration test in
-// handleVoteRequest. It is no longer an authorization bypass: per-shard
-// authorization is a removed-tombstone deny-list that needs no bypass. See
-// Peer.IsRemoved.
+// TestJoiningClearsWhenBootstrapEntryApplied verifies a joiner's window closes when it applies the bootstrap entry.
 func TestJoiningClearsWhenBootstrapEntryApplied(t *testing.T) {
 	// Replica 4 joins a {1,2,3} cluster: it starts knowing no members.
 	p := newTestPeer(t, testConfigWithID(1, 4), proto.State{}, proto.Membership{})
@@ -191,11 +183,7 @@ func TestJoiningClearsWhenBootstrapEntryApplied(t *testing.T) {
 	}
 }
 
-// TestJoiningDoesNotClearBeforeLeaderIsKnown pins that a joiner following a leader that was ADDED AFTER the initial bootstrap must NOT
-// clear the auth bypass merely from learning the founding membership. If
-// replication delivers the bootstrap entry in an earlier batch than that
-// leader's AddNode, clearing on "knows any member" would then reject the current
-// leader's next append and strand the joiner forever.
+// TestJoiningDoesNotClearBeforeLeaderIsKnown verifies a joiner whose leader was added later stays joining after the bootstrap entry.
 func TestJoiningDoesNotClearBeforeLeaderIsKnown(t *testing.T) {
 	// Replica 6 joins a cluster whose founding members are {1,2,3}. The CURRENT
 	// leader is replica 5 — added after bootstrap, so NOT in the index-1 entry.
@@ -469,4 +457,110 @@ func TestInitialMembershipOutsideBootstrapIndexIsRefused(t *testing.T) {
 		t.Fatalf("the founding entry at the bootstrap index was refused "+
 			"(applied=%v err=%v)", applied, err)
 	}
+}
+
+// TestReconstructMembership_UnsupportedWireVersionIsFatal pins that recovery
+// reaches the runtime commit path's decision for a committed wire-version
+// switch this build cannot read: fatal, not silently skipped. Every other
+// deterministic refusal is still skipped, as at runtime.
+func TestReconstructMembership_UnsupportedWireVersionIsFatal(t *testing.T) {
+	founding, err := BuildInitialMembershipEntry(proto.Membership{
+		Addresses: map[uint64]string{1: "a", 2: "b", 3: "c"},
+	})
+	if err != nil {
+		t.Fatalf("BuildInitialMembershipEntry: %v", err)
+	}
+	foundingOnly, err := ReconstructMembership([]proto.Entry{founding})
+	if err != nil {
+		t.Fatalf("ReconstructMembership(founding): %v", err)
+	}
+
+	t.Run("wire version outside window", func(t *testing.T) {
+		entries := []proto.Entry{founding, {
+			Index: 2, Term: 1, Type: proto.EntryConfigChange,
+			Cmd: marshalConfigChange(t, proto.ConfigChange{
+				Type: proto.UpdateWireVersion, WireVersion: proto.WireVersion + 1,
+			}),
+		}}
+		got, err := ReconstructMembership(entries)
+		if !errors.Is(err, proto.ErrUnsupportedVersion) {
+			t.Fatalf("got err %v, want ErrUnsupportedVersion: the runtime path "+
+				"faults the shard on this entry, so recovery must too", err)
+		}
+		if errors.Is(err, ErrCorruptConfigEntry) {
+			t.Fatalf("err %v matches ErrCorruptConfigEntry: the entry decodes", err)
+		}
+		if !reflect.DeepEqual(got, proto.Membership{}) {
+			t.Fatalf("got membership %+v alongside the error, want the zero value", got)
+		}
+	})
+
+	// #1248: the out-of-window change arrives after an accepted change, so the
+	// fold has already moved past the founding membership when it faults.
+	t.Run("wire version outside window after accepted change", func(t *testing.T) {
+		addNode := configChangeEntry(t, 2, proto.ConfigChange{
+			Type: proto.AddNode, ReplicaID: 4, Address: "d",
+		})
+		wire := configChangeEntry(t, 3, proto.ConfigChange{
+			Type: proto.UpdateWireVersion, WireVersion: proto.WireVersion + 1,
+		})
+
+		// Precondition: the AddNode is accepted by the recovery fold.
+		before, err := ReconstructMembership([]proto.Entry{founding, addNode})
+		if err != nil {
+			t.Fatalf("ReconstructMembership(founding, AddNode): %v", err)
+		}
+		if _, ok := before.Addresses[4]; !ok {
+			t.Fatalf("precondition: AddNode was not accepted, membership %+v", before)
+		}
+
+		entries := []proto.Entry{founding, addNode, wire}
+		got, err := ReconstructMembership(entries)
+		if !errors.Is(err, proto.ErrUnsupportedVersion) {
+			t.Fatalf("got err %v, want ErrUnsupportedVersion: the runtime path "+
+				"faults the shard on this entry, so recovery must too", err)
+		}
+		if errors.Is(err, ErrCorruptConfigEntry) {
+			t.Fatalf("err %v matches ErrCorruptConfigEntry: the entry decodes", err)
+		}
+		if !reflect.DeepEqual(got, proto.Membership{}) {
+			t.Fatalf("got membership %+v alongside the error, want the zero value", got)
+		}
+
+		// Runtime parity: the commit path folds the same entries to the same
+		// decision — founding and AddNode applied, the wire change fatal.
+		p := newTestPeer(t, testConfigWithID(1, 1), proto.State{}, proto.Membership{
+			Addresses: map[uint64]string{1: "a", 2: "b", 3: "c"},
+		})
+		for _, e := range entries[:2] {
+			if applied, err := p.applyMembershipEntry(e); !applied || err != nil {
+				t.Fatalf("runtime refused entry %d (applied=%v err=%v), recovery accepted it",
+					e.Index, applied, err)
+			}
+		}
+		applied, err := p.applyMembershipEntry(wire)
+		if applied || !errors.Is(err, proto.ErrUnsupportedVersion) {
+			t.Fatalf("runtime on the wire change: applied=%v err=%v, want the "+
+				"ErrUnsupportedVersion recovery returned", applied, err)
+		}
+		if errors.Is(err, ErrCorruptConfigEntry) {
+			t.Fatalf("runtime err %v matches ErrCorruptConfigEntry, recovery's does not", err)
+		}
+	})
+
+	t.Run("ordinary refusal is skipped", func(t *testing.T) {
+		entries := []proto.Entry{founding, {
+			Index: 2, Term: 1, Type: proto.EntryConfigChange,
+			Cmd: marshalConfigChange(t, proto.ConfigChange{
+				Type: proto.RemoveNode, ReplicaID: 98,
+			}),
+		}}
+		got, err := ReconstructMembership(entries)
+		if err != nil {
+			t.Fatalf("removing a non-member must be skipped, got err %v", err)
+		}
+		if !reflect.DeepEqual(got, foundingOnly) {
+			t.Fatalf("got membership %+v, want the founding membership %+v", got, foundingOnly)
+		}
+	})
 }

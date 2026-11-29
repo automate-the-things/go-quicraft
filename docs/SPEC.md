@@ -21,6 +21,10 @@ It embeds go-enclave (Layer 0) as a library, and go-qrdb embeds it as the one co
 - **Never:** Shamir custody, the ceremony, recovery/rekey/root token, peer discovery or cluster formation (go-qrdb); the caller hands `StartShard` the member set.
 - **Never:** hardware and cloud sealing strategies (go-xkms).
 - **Never:** an implicit default sealing strategy or a strategy ranking; selection is always explicit at barrier setup.
+- **Never (decided, not planned):** tracing or a health endpoint; not provided, because `context.Context` is threaded through the public API, so an embedder carries its own spans, and `Host.HealthCheck()` returns a value that the embedder serves (no OpenTelemetry integration, no metrics server). Source: [observability/architecture.md](observability/architecture.md#what-this-feature-deliberately-does-not-do).
+- **Never (decided, not planned):** joint consensus; rejected for one membership change at a time, because joint consensus needs two quorums live at once, a second configuration in flight and a state machine with more states to get wrong, while one-at-a-time reaches the same configurations by composition at the cost of more round trips on a rare operation. Source: [membership-changes/architecture.md](membership-changes/architecture.md#rejected-joint-consensus).
+- **Never (decided, not planned):** a snapshot backup and retention policy; not provided, because which exported snapshots to keep, and where, belongs to the layer that owns the data directory; `ExportSnapshot` and `ImportSnapshot` are the mechanism. Source: [snapshots/architecture.md](snapshots/architecture.md).
+- **Never (decided, not planned):** client sessions on on-disk state machines; rejected and refused with `ErrSessionsUnsupportedOnDisk`, because the session table travels only in the snapshot stream, and a disk state machine that reports a non-zero applied index from `Open` skips that recovery on restart, so the replica would come up with no sessions and answer `SESSION_EXPIRED` for entries its peers apply; make commands idempotent and propose them without a session. Source: [client-sessions/architecture.md](client-sessions/architecture.md#rejected-sessions-on-disk-state-machines).
 
 ## Features
 
@@ -56,21 +60,13 @@ folder `docs/<feature>/` is the detail behind its row; where a row links an
 | contrib-dragonboat | shipped | A Dragonboat API compatibility layer over the `Host`, in its own module under `contrib/dragonboat/`. | [multi-group-host/](multi-group-host/) (architecture.md, Package structure) |
 | testing | shipped | The test infrastructure: suite organisation, build tags, fault injectors, fuzzing, linearizability verification, coverage gates and benchmark regression. [overview.md](testing/overview.md) | [testing/](testing/) |
 | release | shipped | Public releasability: what may be published from this tree, the development-tooling exclusion list and the `test/releasability` gate; the release recipe (`make release-candidate`, `make release-alpha`). [public-releasability.md](release/public-releasability.md) | [release/](release/) |
-| maintenance | in progress | A standing row (owner ruling 1234) for dependency updates and CI configuration: dependency bumps, automated and manual, and CI workflow changes, template adoptions included, are worked on one row branch and land as PRs from it. It stays open and gates no release. | [#1202](../../issues/1202) |
+| maintenance | in progress | A standing row (owner ruling 1234) for dependency updates and CI configuration: dependency bumps, automated and manual, and CI workflow changes, template adoptions included, are worked on one row branch and land as PRs from it. It stays open and gates no release. | [#1202](../../issues/1202), [#1250](../../issues/1250) |
+| v1.0.0-hardening | in progress | The remaining v1.0.0 hardening work as one row with one PR per module: review fixes on the multi-group host and on the Dragonboat compatibility layer, worked on the row branch. It closes when both land. | [#1150](../../issues/1150), [#1218](../../issues/1218) |
+| clusterproof-harness | shipped | A harness runs a three-replica cluster as separate OS processes with WAL fsync on, SIGKILLs a random replica for N cycles under concurrent writes and restarts it; every acknowledged write is present on every replica after each cycle and at the end, and reads are linearizable. `make test-clusterproof` runs it; a failure prints its seed (#1301, #1315). [README.md](clusterproof-harness/README.md) | [clusterproof-harness/](clusterproof-harness/) |
+| clusterproof-ci | shipped | CI runs the clusterproof harness on every push to main and on pull requests that touch raft, the log store, the transport or the harness; a lost acknowledged write fails the CI Gate and the run keeps the harness log (#1302, #1322). | [clusterproof-harness/](clusterproof-harness/) |
+| durable-by-default | shipped | With the default `HostConfig` and write mode a write is acknowledged only after a quorum has fsynced it; every setting that weakens durability is opt-in, named and documented, and a test fails if a default weakens it (#1303, #1309, #1321). [README.md](durable-by-default/README.md) | [durable-by-default/](durable-by-default/) |
 
-Every feature is shipped except the standing `maintenance` row, which stays in progress; no feature is planned or future.
-
-## Decisions
-
-Non-goals, decided and not planned. Each row is a scope decision, not a missing
-feature; its reason is the one the cited architecture document gives.
-
-| Non-goal | Decision | Reason | Source |
-|---|---|---|---|
-| Tracing and a health endpoint | Not provided | `context.Context` is threaded through the public API, so an embedder carries its own spans; `Host.HealthCheck()` returns a value, and serving it is the embedder's job. No OpenTelemetry integration, no metrics server. | [observability/architecture.md](observability/architecture.md#what-this-feature-deliberately-does-not-do) |
-| Joint consensus | Rejected: one membership change at a time | Joint consensus needs two quorums live at once, a second configuration in flight, and a state machine with more states to get wrong; one-at-a-time reaches the same configurations by composition, at the cost of more round trips on a rare operation. | [membership-changes/architecture.md](membership-changes/architecture.md#rejected-joint-consensus) |
-| Snapshot backup and retention policy | Not provided | Which exported snapshots to keep, and where, belongs to the layer that owns the data directory; `ExportSnapshot` and `ImportSnapshot` are the mechanism. | [snapshots/architecture.md](snapshots/architecture.md) |
-| Client sessions on on-disk state machines | Rejected: refused with `ErrSessionsUnsupportedOnDisk` | The session table travels only in the snapshot stream; a disk state machine that reports a non-zero applied index from `Open` skips that recovery on restart, so the replica would come up with no sessions and answer `SESSION_EXPIRED` for entries its peers apply. Make commands idempotent and propose them without a session. | [client-sessions/architecture.md](client-sessions/architecture.md#rejected-sessions-on-disk-state-machines) |
+Every feature is shipped except the standing `maintenance` row and the `v1.0.0-hardening` row, which are in progress; no feature is planned or future.
 
 ## Interfaces
 

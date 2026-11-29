@@ -207,6 +207,18 @@ type releaseFixture struct {
 	dir     string // the checkout make runs in
 	remote  string // bare repository registered as fixtureRemote; "" when none
 	release string // the next patch version; CHANGELOG.md has a heading for it
+	// published is the remote's ls-remote output after pushMain last ran:
+	// what a refused release must leave there unchanged.
+	published string
+}
+
+// pushMain publishes the local main to the remote, as landing it through a
+// PR would: a release is cut from a main the remote already holds, and the
+// recipe refuses any other (#1251).
+func (f *releaseFixture) pushMain() {
+	f.t.Helper()
+	f.git("push", "-q", "--force", f.remote, "refs/heads/main:refs/heads/main")
+	f.published = f.remoteRefs()
 }
 
 // newReleaseFixture builds the fixture. With withRemote it also registers a bare
@@ -222,13 +234,16 @@ func newReleaseFixture(t *testing.T, withRemote bool) *releaseFixture {
 	f := &releaseFixture{t: t, dir: t.TempDir()}
 	// The Makefile includes the tool pin file, so it comes along.
 	// contrib/dragonboat/go.mod comes along because the release commit pins
-	// its requirement of the parent.
-	for _, sub := range []string{"scripts", "contrib/dragonboat"} {
+	// its requirement of the parent. Once a non-alpha release tag exists the
+	// release and release-candidate targets run the wire version gate, so
+	// scripts/check-wire-version.sh and the wire layout golden it compares
+	// come along too.
+	for _, sub := range []string{"scripts", "contrib/dragonboat", "pkg/proto/testdata"} {
 		if err := os.MkdirAll(filepath.Join(f.dir, sub), 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", sub, err)
 		}
 	}
-	for _, name := range []string{"Makefile", "VERSION", "CHANGELOG.md", "scripts/tool-pins.sh", "contrib/dragonboat/go.mod"} {
+	for _, name := range []string{"Makefile", "VERSION", "CHANGELOG.md", "scripts/tool-pins.sh", "contrib/dragonboat/go.mod", "scripts/check-wire-version.sh", "pkg/proto/testdata/wire_layout.golden"} {
 		writeFile(t, filepath.Join(f.dir, name), readFile(t, filepath.Join(repoRoot, name)), 0o644)
 	}
 	f.release = bumpPatch("v" + strings.TrimSpace(f.version()))
@@ -314,6 +329,7 @@ func (f *releaseFixture) make(target string, vars ...string) (string, error) {
 // releaseAlpha runs release-alpha for f.release against fixtureRemote.
 func (f *releaseFixture) releaseAlpha(vars ...string) (string, error) {
 	f.t.Helper()
+	f.pushMain()
 	return f.make("release-alpha", append([]string{"VERSION=" + f.release, "RELEASE_REMOTE=" + fixtureRemote}, vars...)...)
 }
 
@@ -333,8 +349,8 @@ func (f *releaseFixture) remoteRefs() string {
 // cannot be retracted.
 func (f *releaseFixture) requireNothingPublished() {
 	f.t.Helper()
-	if refs := f.remoteRefs(); refs != "" {
-		f.t.Fatalf("a REFUSED release published refs to the remote:\n%s", refs)
+	if refs := f.remoteRefs(); refs != f.published {
+		f.t.Fatalf("a REFUSED release published refs to the remote:\n%s\nbefore the release it held:\n%s", refs, f.published)
 	}
 }
 
@@ -578,12 +594,15 @@ func TestReleaseCandidateCutsAnRcTag(t *testing.T) {
 	f.signWith(maintainer, key, true, true)
 	signers := writeSigners(t, maintainer+" "+pub)
 
+	f.pushWireBaseline("v0.9.4")
+
 	const rc = "v0.9.5-rc.2"
 	appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n")
 	f.git("add", "CHANGELOG.md")
 	f.git("commit", "-qm", "changelog for the candidate")
 
 	run := func(version string) (string, error) {
+		f.pushMain()
 		return f.make("release-candidate", "VERSION="+version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
 	}
 
@@ -611,6 +630,136 @@ func TestReleaseCandidateCutsAnRcTag(t *testing.T) {
 	// The same candidate cannot be cut twice.
 	if out, err := run(rc); err == nil || !strings.Contains(out, "already exists") {
 		t.Errorf("a second %s was not refused as a duplicate (err=%v):\n%s", rc, err, out)
+	}
+}
+
+// TestReleaseRefusesAnExistingLockstepTag plants one of the lockstep tags the
+// release creates beside the root tag (test/performance/<version> and
+// contrib/dragonboat/<version>), locally or on the remote alone, in a fixture
+// that would otherwise cut and publish the release. The recipe must refuse
+// before VERSION is written: a refusal at `tag -a` or at the push would leave
+// a release commit and root tag behind that the next run refuses as its own
+// duplicate.
+func TestReleaseRefusesAnExistingLockstepTag(t *testing.T) {
+	const maintainer = "release@example.invalid"
+	key, pub := newSigningKey(t)
+	signers := writeSigners(t, maintainer+" "+pub)
+
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		remote bool // planted on the remote only, not in the checkout
+	}{
+		{"local test/performance", "test/performance/", false},
+		{"remote test/performance", "test/performance/", true},
+		{"remote contrib/dragonboat", "contrib/dragonboat/", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newReleaseFixture(t, true)
+			tag := tc.prefix + f.release
+			f.git("tag", tag)
+			if tc.remote {
+				f.git("push", "-q", fixtureRemote, "refs/tags/"+tag)
+				f.git("tag", "-d", tag)
+			}
+			f.signWith(maintainer, key, true, true)
+			f.pushMain() // releaseAlpha pushes main first; the snapshot below must include it
+			versionBefore := f.version()
+			headBefore := f.git("rev-parse", "HEAD")
+			refsBefore := f.remoteRefs()
+
+			out, err := f.releaseAlpha("RELEASE_ALLOWED_SIGNERS=" + signers)
+			if err == nil {
+				t.Fatalf("release-alpha SUCCEEDED with %s already present:\n%s", tag, out)
+			}
+			if !strings.Contains(out, "already exists") || !strings.Contains(out, tag) {
+				t.Errorf("the refusal does not name %s as already existing:\n%s", tag, out)
+			}
+			if got := f.version(); got != versionBefore {
+				t.Errorf("a refused release rewrote VERSION: %q -> %q", versionBefore, got)
+			}
+			if got := f.git("rev-parse", "HEAD"); got != headBefore {
+				t.Errorf("a refused release moved HEAD: %s -> %s", strings.TrimSpace(headBefore), strings.TrimSpace(got))
+			}
+			if strings.TrimSpace(f.git("tag", "-l", f.release)) != "" {
+				t.Errorf("a refused release created the root tag %s", f.release)
+			}
+			if got := f.remoteRefs(); got != refsBefore {
+				t.Errorf("a refused release changed the remote:\nbefore:\n%s\nafter:\n%s", refsBefore, got)
+			}
+		})
+	}
+}
+
+// TestReleaseRefusesALocalMainTheRemoteDoesNotHold cuts a release from a local
+// main one commit ahead of the release remote's main (#1251). The recipe
+// checked only that the release commit sits on the local main, so the atomic
+// push published the unpushed commit, which never passed a PR's CI, to main
+// and tagged it. It must refuse before VERSION is written, and a remote with
+// no main to compare against refuses too. The fetch that reads the remote's
+// main must not move a remote-tracking ref either.
+func TestReleaseRefusesALocalMainTheRemoteDoesNotHold(t *testing.T) {
+	const maintainer = "release@example.invalid"
+	key, pub := newSigningKey(t)
+
+	for _, tc := range []struct{ target, version, heading string }{
+		{"release-alpha", "", ""},
+		{"release-candidate", "v0.9.5-rc.2", "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n"},
+	} {
+		for _, emptyRemote := range []bool{false, true} {
+			name := tc.target + "/ahead"
+			if emptyRemote {
+				name = tc.target + "/remote-without-main"
+			}
+			t.Run(name, func(t *testing.T) {
+				f := newReleaseFixture(t, true)
+				f.signWith(maintainer, key, true, true)
+				signers := writeSigners(t, maintainer+" "+pub)
+				f.pushWireBaseline("v0.9.4")
+				if !emptyRemote {
+					f.git("push", "-q", f.remote, "refs/heads/main:refs/heads/main")
+				}
+				// The commit the remote does not hold. It is one the release
+				// needs (the candidate's CHANGELOG heading) or a harmless
+				// change, so every other guard passes on it.
+				if tc.heading != "" {
+					appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), tc.heading)
+				} else {
+					appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), "\n")
+				}
+				f.git("add", "CHANGELOG.md")
+				f.git("commit", "-qm", "local only, never pushed")
+				f.published = f.remoteRefs()
+				versionBefore := f.version()
+				localMain := strings.TrimSpace(f.git("rev-parse", "refs/heads/main"))
+
+				version := tc.version
+				if version == "" {
+					version = f.release
+				}
+				out, err := f.make(tc.target, "VERSION="+version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
+				if err == nil {
+					t.Fatalf("%s SUCCEEDED from a local main %s does not hold:\n%s\nremote:\n%s", tc.target, fixtureRemote, out, f.remoteRefs())
+				}
+				want := "is not " + fixtureRemote + "'s main"
+				if emptyRemote {
+					want = "could not fetch main from " + fixtureRemote
+				}
+				if !strings.Contains(out, want) || !strings.Contains(out, "Nothing has been written") {
+					t.Errorf("refused, but not by the remote main check (want %q):\n%s", want, out)
+				}
+				if got := f.version(); got != versionBefore {
+					t.Errorf("a REFUSED release rewrote VERSION: %q -> %q", versionBefore, got)
+				}
+				if got := strings.TrimSpace(f.git("rev-parse", "refs/heads/main")); got != localMain {
+					t.Errorf("a REFUSED release moved local main: %s -> %s", localMain, got)
+				}
+				if out, err := exec.CommandContext(t.Context(), "git", "-C", f.dir, "rev-parse", "--verify", "-q", "refs/remotes/"+fixtureRemote+"/main").CombinedOutput(); err == nil {
+					t.Errorf("the remote main fetch wrote refs/remotes/%s/main (%s); it must pass --refmap= and touch only FETCH_HEAD", fixtureRemote, strings.TrimSpace(string(out)))
+				}
+				f.requireNothingPublished()
+			})
+		}
 	}
 }
 

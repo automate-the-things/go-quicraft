@@ -349,7 +349,18 @@ func TestConcurrentPropose_ProposalToStoppedFormerLeader(t *testing.T) {
 	}) {
 		t.Fatalf("only %d of %d probes were queued on the paused proposer", len(probes), orphans)
 	}
+	// Stop the leader as a crash would, without a hand-off. The regression
+	// needs the orphans forwarded to the stopped leader: the proposer must
+	// still name it once its host is gone. A Close that had already handed
+	// leadership off would send them to the new leader and test nothing.
+	leader.skipCloseHandoff.Store(true)
 	c.closeHost(t, leader)
+	if info, err := proposer.ShardInfo(concurrentProposeShard); err != nil {
+		t.Fatalf("proposer ShardInfo: %v", err)
+	} else if info.LeaderID != leaderID {
+		t.Fatalf("after replica %d stopped the proposer names leader %d, not the stopped one: the orphans would not be forwarded to it",
+			leaderID, info.LeaderID)
+	}
 	proposer.engine.ResumeNode(pnode)
 	// No replacement can be elected yet, so the resumed proposer hands a
 	// probe to raft while it still names the stopped leader, and raft

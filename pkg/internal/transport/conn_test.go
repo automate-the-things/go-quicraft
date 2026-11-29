@@ -119,7 +119,7 @@ func TestRemoveConnection(t *testing.T) {
 	defer cleanup()
 
 	target := t2.Addr().String()
-	_, err := t1.getConnection(target, "")
+	conn, err := t1.getConnection(target, "")
 	if err != nil {
 		t.Fatalf("getConnection failed: %v", err)
 	}
@@ -128,7 +128,7 @@ func TestRemoveConnection(t *testing.T) {
 		t.Fatalf("expected 1 connection, got %d", t1.ConnectionCount())
 	}
 
-	t1.removeConnection(target)
+	t1.removeConnection(target, conn)
 
 	if t1.ConnectionCount() != 0 {
 		t.Fatalf("expected 0 connections after removal, got %d", t1.ConnectionCount())
@@ -1171,7 +1171,7 @@ func TestGetStreamReturnesFreshStreamAfterEviction(t *testing.T) {
 
 	// Remove the connection and evict all streams, simulating the race
 	// where another goroutine evicts between stream read and conn read.
-	t1.removeConnection(target)
+	t1.removeConnection(target, conn)
 	t1.evictStreamsForTarget(target)
 
 	// Now getStream should detect the stale stream and fall through to
@@ -1227,7 +1227,7 @@ func TestGetStreamFreshStreamUnderConcurrentEviction(t *testing.T) {
 			t1.connMu.RUnlock()
 			if ok {
 				c.CloseWithError(0, "concurrent eviction test")
-				t1.removeConnection(target)
+				t1.removeConnection(target, c)
 				t1.evictStreamsForTarget(target)
 			}
 			// Paces the churn on purpose: one eviction per millisecond
@@ -2206,7 +2206,7 @@ func TestGetStream_SlowPathStaleDedup(t *testing.T) {
 	// Remove the connection from the pool but leave streams in the shards.
 	// This simulates the race: another goroutine cached a stream on a
 	// now-dead connection.
-	t1.removeConnection(t2Addr)
+	t1.removeConnection(t2Addr, dead)
 
 	// Restart t2 on the same address so the retry can succeed.
 	t2b, err := NewQUICTransport(Config{
@@ -2586,7 +2586,7 @@ func TestGetStream_StaleStreamInShardDedupRetry(t *testing.T) {
 	// in the shard map. This is the key setup: getStream slow path will
 	// find this stale stream during dedup, detect no connection in conns,
 	// and trigger the retry path.
-	t1.removeConnection(t2Addr)
+	t1.removeConnection(t2Addr, dead)
 	// Also evict all streams, then re-inject just the stale one.
 	t1.evictStreamsForTarget(t2Addr)
 
@@ -3003,7 +3003,10 @@ func TestGetStream_StaleDedup_ConnRemovedDuringSlowPath(t *testing.T) {
 			defer wg.Done()
 			// Repeatedly remove the connection.
 			for i := 0; i < 100; i++ {
-				t1.removeConnection(t2Addr)
+				t1.connMu.RLock()
+				pooled := t1.conns[t2Addr]
+				t1.connMu.RUnlock()
+				t1.removeConnection(t2Addr, pooled)
 			}
 		}()
 
@@ -3430,7 +3433,7 @@ func TestCloseTargetRefusesDuringSnapshotTransfer(t *testing.T) {
 		t.Fatal("send queue retired despite the snapshot veto")
 	}
 
-	// Transfer completes: the teardown is no longer vetoed.
+	// The transfer completes; teardown is no longer vetoed.
 	t1.snapshotTracker.Done()
 
 	if !t1.CloseTarget(target) {
@@ -3582,19 +3585,7 @@ func TestIdleInboundConnectionIsReclaimed(t *testing.T) {
 		func() bool { return inboundConnCount(t2) == 0 })
 }
 
-// TestInboundActivityStampKeepsBusyConnectionAlive pins the stamp that makes
-// the idle sweep safe.
-//
-// The stamp is taken on every FRAME, not once at admission and not on stream
-// acceptance, and that distinction is the whole difference between a reclaim
-// policy and an outage: a sender caches and reuses one stream across bursts, so
-// a connection carrying continuous replication traffic accepts no new stream
-// for as long as the burst lasts, and an admission-only stamp ages out under it.
-//
-// The connection's record is backdated past the idle bound before the traffic
-// is sent, so only a stamp taken on the ARRIVING FRAME can save it. Without the
-// backdating the admission stamp alone keeps the connection alive and the test
-// passes against no per-frame stamp at all.
+// TestInboundActivityStampKeepsBusyConnectionAlive verifies traffic refreshes the inbound activity stamp.
 func TestInboundActivityStampKeepsBusyConnectionAlive(t *testing.T) {
 	t1, t2, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()

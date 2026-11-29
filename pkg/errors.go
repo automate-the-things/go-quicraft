@@ -25,6 +25,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/rsm"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
 
@@ -1347,6 +1348,71 @@ func (e *InvalidMemberError) Is(target error) bool {
 var ErrNonVotingRoleInMembers = errors.New(
 	"quicraft: a witness or observer cannot be bootstrapped through the initial members map")
 
+// WireVersionMismatchError is the Raft layer's refusal of a peer whose
+// advertised wire versions cannot interoperate with this host's window
+// (Host.WireWindow): the batch's BinVer is not a member of the window, or the
+// peer's MaxBinVer is below the window's Previous, so the peer could not read
+// what this host sends. Every message of such a batch is dropped before the
+// shard inbox, raft step, elections and the leader-exec router. The refusal
+// lasts only while the peer's values stay outside the window: a peer that
+// comes back inside it is accepted again with no restart.
+//
+// errors.Is(err, proto.ErrUnsupportedVersion) is true.
+type WireVersionMismatchError struct {
+	// ShardID is the shard the refused messages were addressed to.
+	ShardID uint64
+	// From is the replica ID of the sender whose messages were refused.
+	From uint64
+	// PeerBinVer is the wire version the peer stamped on the batch.
+	PeerBinVer uint64
+	// PeerMaxBinVer is the newest wire version the peer advertises it reads.
+	PeerMaxBinVer uint64
+	// HasPeerMaxBinVer is true when PeerMaxBinVer was read from the peer's
+	// batch header; a payload too short to carry it leaves it false, and
+	// Error then names no maximum.
+	HasPeerMaxBinVer bool
+	// Local is this host's wire window.
+	Local proto.WireWindow
+
+	// Source is the remote address of the connection the refused traffic
+	// arrived on, set when the transport refused it before the batch was
+	// parsed; ShardID and From are then zero.
+	Source string
+	// Frame is true when the refusal was of the frame header's version, not
+	// the batch's; the three fields below are then set.
+	Frame bool
+	// PeerFrameVersion is the frame version the peer sent.
+	PeerFrameVersion uint8
+	// LocalFrameCurrent is the current version of this host's frame window.
+	LocalFrameCurrent uint8
+	// LocalFramePrevious is the previous version of this host's frame window.
+	LocalFramePrevious uint8
+}
+
+// Error names both sides' versions.
+func (e *WireVersionMismatchError) Error() string {
+	if e.Frame {
+		return fmt.Sprintf("quicraft: peer %s speaks frame version %d, "+
+			"outside this host's frame window {current %d, previous %d}",
+			e.Source, e.PeerFrameVersion, e.LocalFrameCurrent, e.LocalFramePrevious)
+	}
+	speaks := fmt.Sprintf("speaks wire version %d", e.PeerBinVer)
+	if e.HasPeerMaxBinVer {
+		speaks += fmt.Sprintf(" (reads up to %d)", e.PeerMaxBinVer)
+	}
+	if e.Source != "" && e.ShardID == 0 && e.From == 0 {
+		return fmt.Sprintf("quicraft: peer %s %s, outside this host's wire window {current %d, previous %d}",
+			e.Source, speaks, e.Local.Current, e.Local.Previous)
+	}
+	return fmt.Sprintf("quicraft: shard %d replica %d %s, outside this host's wire window {current %d, previous %d}",
+		e.ShardID, e.From, speaks, e.Local.Current, e.Local.Previous)
+}
+
+// Is reports whether target is proto.ErrUnsupportedVersion.
+func (e *WireVersionMismatchError) Is(target error) bool {
+	return target == proto.ErrUnsupportedVersion
+}
+
 // NonVotingRoleInMembersError is returned by Host.StartShard when the local
 // replica is configured as a witness (Config.IsWitness) or an observer
 // (Config.IsObserver) and also appears in the initial members map.
@@ -1760,9 +1826,10 @@ var temporaryErrors = [...]error{
 // the wrong replica (ErrNotLeader), a leader that has not yet committed in
 // its term (ErrReadIndexNotReady), a leader-executed request that found no
 // leader or leadership moving (ErrNoLeader, ErrLeadershipChanged), a
-// single-flight slot that is already taken (ErrSnapshotInProgress), and an
+// single-flight slot that is already taken (ErrSnapshotInProgress), an
 // operation that has to wait for one already in flight to finish
-// (ErrImportInProgress, ErrTransferInProgress, ErrSessionBusy).
+// (ErrImportInProgress, ErrTransferInProgress, ErrSessionBusy), and a shard
+// paused for a runtime seal that ResumeShard ends (ErrShardPaused).
 //
 // EVERY other error is reported as permanent, including errors this package
 // did not produce. That default is deliberate: retrying a permanent failure
@@ -1821,6 +1888,11 @@ func (e *MaybeAppliedError) Error() string {
 
 // Unwrap returns the wrapped error.
 func (e *MaybeAppliedError) Unwrap() error { return e.Err }
+
+// MaybeApplied always returns true. It is a structural marker that lets
+// packages which cannot import this one (pkg/batch) recognise a
+// MaybeAppliedError via errors.As on an interface{ MaybeApplied() bool }.
+func (e *MaybeAppliedError) MaybeApplied() bool { return true }
 
 // MaybeApplied reports whether err's request had been delivered to Raft before
 // it failed, so the entry may still commit and apply.

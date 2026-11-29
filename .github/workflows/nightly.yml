@@ -1,4 +1,9 @@
-# nightly-template: v1.9 (customized)
+# nightly-template: v1.12 (customized)
+# v1.12: a timeout-minutes on the trivy job, so a hung run ends itself.
+# v1.11: the GO_BUILD_PROXY chain has no trailing `direct` (no direct fetch,
+# anywhere).
+# v1.10: CI_IMAGE_NAMESPACE is the repository Actions variable of that name;
+# no namespace is written here.
 # v1.9 (2026-10-31, Company Agent m1804, ci-template v1.30 fix 2): a
 # `lint-sweeps` job runs the repository's `make -k lint-sweeps` in its
 # toolchain image, nightly and on dispatch only, when the Makefile (or a
@@ -30,6 +35,10 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '5 5 * * *'
+
+# Read-only by default; a job that writes grants its own scope (trivy's SARIF upload).
+permissions:
+  contents: read
 
 env:
   # Must match ci.yml's pin.
@@ -138,7 +147,7 @@ jobs:
 
       - name: Upload Trivy SARIF
         if: always() && github.server_url == 'https://github.com'
-        uses: github/codeql-action/upload-sarif@6f5948dfacef28e207b48d0905cf90c03365536d # v3
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v3
         with:
           sarif_file: trivy-results.sarif
           category: trivy-fs
@@ -180,7 +189,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
 

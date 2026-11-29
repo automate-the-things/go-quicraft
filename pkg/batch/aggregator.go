@@ -199,15 +199,18 @@ type aggregatorMetrics struct {
 //
 // Delivery semantics: AT-LEAST-ONCE. The aggregator proposes a raw encoded
 // batch with no client session, so it has no at-most-once path. A flush that
-// fails with FlushError.Indeterminate set (proposer timeout or cancellation)
-// may nonetheless commit and apply; retrying such a batch applies every
+// fails with FlushError.Indeterminate set (proposer timeout or cancellation,
+// or the proposer reported the proposal may already be applied
+// (quicraft.MaybeApplied)) may nonetheless commit and apply; retrying such a batch applies every
 // command in it a second time. Callers needing exactly-once semantics must
 // make their commands idempotent or propose through a session instead.
 //
 // Thread safety: Submit may be called concurrently from multiple
 // goroutines. The aggregator manages its own background flush loop, which
-// flushes each shard's batch concurrently so one slow shard cannot stall
-// the others.
+// hands each shard's batch to a per-shard worker and returns to the queue
+// without waiting, so one slow shard cannot stall the others. Each shard has
+// at most one flush in flight; later batches for a busy shard are held and
+// proposed in order after it.
 type Aggregator struct {
 	cfg      Config
 	proposer Proposer
@@ -242,10 +245,41 @@ type Aggregator struct {
 	// otherwise hang).
 	flushDone chan struct{}
 
+	// Per-shard flush workers - protected by shardMu. A shard has a key in
+	// shardHeld exactly while its worker runs; the value holds, in arrival
+	// order, the batches flushed for that shard while its current propose is
+	// still in flight. shardWG counts running workers; flushLoop waits on it
+	// before it returns, so flushDone still means nothing more will flush.
+	shardMu   sync.Mutex
+	shardHeld map[uint64][][]*proposal
+	shardWG   sync.WaitGroup
+	// shardPending counts, per shard, the proposals admitted by submit whose
+	// result flushShard has not yet delivered: queued, in the current batch,
+	// held behind a busy shard, or in flight. submit refuses a shard already
+	// at QueueSize, so a shard whose propose stalls hits QueueFullError
+	// instead of accumulating held batches without bound, while every other
+	// shard keeps its own budget within the aggregate bound (totalPending).
+	// Protected by shardMu.
+	shardPending map[uint64]int
+	// totalPending is the sum of shardPending over every shard. flushLoop
+	// keeps draining the shared queue into held batches, so a per-shard
+	// limit alone would let a quorum outage across many shards accumulate
+	// QueueSize proposals per stalled shard. submit also refuses once
+	// totalPending reaches pendingLimit (QueueSize plus one batch), which
+	// bounds outstanding proposals in aggregate. Protected by shardMu.
+	totalPending int
+	pendingLimit int
+
 	// Metrics.
 	metrics     *aggregatorMetrics
 	metricsOnce sync.Once
 }
+
+// maybeAppliedMarker matches a proposer error that reports the proposal may
+// already be applied (*quicraft.MaybeAppliedError). It is matched
+// structurally because pkg/batch must not import the root package: the
+// root package's tests import pkg/batch.
+type maybeAppliedMarker interface{ MaybeApplied() bool }
 
 // NewAggregator creates a batch aggregator that groups proposals and
 // flushes them through the given Proposer. It starts a background
@@ -258,12 +292,14 @@ func NewAggregator(proposer Proposer, opts ...Option) (*Aggregator, error) {
 	}
 
 	a := &Aggregator{
-		cfg:       DefaultConfig(),
-		proposer:  proposer,
-		logger:    slog.Default(),
-		registry:  prometheus.DefaultRegisterer,
-		closeChan: make(chan struct{}),
-		flushDone: make(chan struct{}),
+		cfg:          DefaultConfig(),
+		proposer:     proposer,
+		logger:       slog.Default(),
+		registry:     prometheus.DefaultRegisterer,
+		closeChan:    make(chan struct{}),
+		flushDone:    make(chan struct{}),
+		shardHeld:    make(map[uint64][][]*proposal),
+		shardPending: make(map[uint64]int),
 	}
 	a.lifetimeCtx, a.lifetimeCancel = context.WithCancel(context.Background())
 
@@ -272,6 +308,7 @@ func NewAggregator(proposer Proposer, opts ...Option) (*Aggregator, error) {
 	}
 
 	a.queue = make(chan *proposal, a.cfg.QueueSize)
+	a.pendingLimit = a.cfg.QueueSize + a.cfg.MaxBatchSize
 	a.currentBatch = make([]*proposal, 0, a.cfg.MaxBatchSize)
 
 	a.initMetrics()
@@ -346,14 +383,37 @@ func (a *Aggregator) submit(ctx context.Context, shardID uint64, data []byte) er
 		resultCh: make(chan error, 1),
 	}
 
+	a.shardMu.Lock()
+	if a.shardPending[shardID] >= a.cfg.QueueSize || a.totalPending >= a.pendingLimit {
+		a.shardMu.Unlock()
+		return &QueueFullError{QueueSize: a.cfg.QueueSize}
+	}
+	a.shardPending[shardID]++
+	a.totalPending++
+	a.shardMu.Unlock()
+
 	select {
 	case a.queue <- p:
 		a.metrics.queueDepth.Set(float64(len(a.queue)))
 	default:
+		a.releasePending(shardID, 1)
 		return &QueueFullError{QueueSize: a.cfg.QueueSize}
 	}
 
 	return a.awaitResult(ctx, p)
+}
+
+// releasePending returns n admitted proposals of shardID to the shard's
+// budget, deleting the key once the shard has none outstanding.
+func (a *Aggregator) releasePending(shardID uint64, n int) {
+	a.shardMu.Lock()
+	a.totalPending -= n
+	if left := a.shardPending[shardID] - n; left > 0 {
+		a.shardPending[shardID] = left
+	} else {
+		delete(a.shardPending, shardID)
+	}
+	a.shardMu.Unlock()
 }
 
 // awaitResult blocks until p's batch reports a result, the caller's context
@@ -403,12 +463,15 @@ func (a *Aggregator) awaitResult(ctx context.Context, p *proposal) error {
 			return err
 		case <-ctx.Done():
 			// Same drain-first rule as above: a result already delivered beats
-			// the context error it tied with.
+			// the context error it tied with. Otherwise INDETERMINATE, as in
+			// the first branch: the proposal is in the queue or currentBatch,
+			// and flushLoop's close branch drains and proposes it, so the
+			// batch may still commit.
 			select {
 			case err := <-p.resultCh:
 				return err
 			default:
-				return ctx.Err()
+				return &FlushError{ShardID: p.shardID, Err: ctx.Err(), Indeterminate: true}
 			}
 		case <-a.flushDone:
 			select {
@@ -430,7 +493,8 @@ func (a *Aggregator) BatchLen() int {
 }
 
 // Close signals the aggregator to stop accepting new proposals, flushes
-// any remaining batched proposals, and waits for all goroutines to exit.
+// any remaining batched proposals, and waits for all goroutines to exit,
+// including every shard flush still in flight or held.
 // Close is safe to call multiple times; subsequent calls are no-ops.
 func (a *Aggregator) Close() error {
 	a.closeOnce.Do(func() {
@@ -448,7 +512,9 @@ func (a *Aggregator) Close() error {
 
 // flushLoop is the background goroutine that dequeues proposals, adds
 // them to the current batch, and triggers flushes on size threshold or
-// timer expiry.
+// timer expiry. A flush only dispatches to the shard workers, so the loop
+// never waits on a propose; on close it drains the queue, flushes, and waits
+// for the shard workers before it returns.
 func (a *Aggregator) flushLoop() {
 	defer a.wg.Done()
 	// Signal Submit's close-path waiters that no further flushing will occur.
@@ -490,6 +556,10 @@ func (a *Aggregator) flushLoop() {
 			if hasPending {
 				a.flush(flushReasonClose)
 			}
+			// Wait for every shard worker, in-flight and held batches alike,
+			// before returning: the deferred close of flushDone tells
+			// Submit's close-path waiters that nothing more will be flushed.
+			a.shardWG.Wait()
 			return
 		}
 	}
@@ -546,9 +616,10 @@ func (a *Aggregator) drainQueue() {
 	}
 }
 
-// flush takes ownership of the current batch under the lock, encodes all
-// proposals as a length-prefixed batch, submits the batch to the proposer,
-// and distributes the result to all waiting callers.
+// flush takes ownership of the current batch under the lock, groups it by
+// shard, and hands each shard's batch to that shard's worker (see
+// dispatchShard), which proposes it through flushShard and delivers the
+// result to its callers. flush does not wait for any propose.
 func (a *Aggregator) flush(reason string) {
 	a.mu.Lock()
 	batch := a.currentBatch
@@ -568,25 +639,53 @@ func (a *Aggregator) flush(reason string) {
 		shardBatches[p.shardID] = append(shardBatches[p.shardID], p)
 	}
 
-	// Flush every shard concurrently. Flushing them in sequence on the single
-	// flushLoop goroutine lets one slow or leaderless shard block every other
-	// shard's flush for the full proposal timeout, backing the queue up to
-	// QueueSize and producing QueueFullError for unrelated shards.
-	if len(shardBatches) == 1 {
-		for shardID, shardProposals := range shardBatches {
-			a.flushShard(shardID, shardProposals)
-		}
+	// Hand each shard's batch to that shard's worker and return without
+	// waiting. Waiting here, even for concurrent flushes, keeps flushLoop off
+	// the queue until the slowest shard's propose returns, so one slow or
+	// leaderless shard stalls every other shard for up to ProposeTimeout,
+	// backing the queue up to QueueSize and producing QueueFullError for
+	// unrelated shards.
+	for shardID, shardProposals := range shardBatches {
+		a.dispatchShard(shardID, shardProposals)
+	}
+}
+
+// dispatchShard gives one shard's batch to that shard's flush worker. If the
+// shard has no worker running, one is started for the batch; otherwise the
+// batch is held, as flushed, behind the batches already waiting, so a shard
+// has at most one propose in flight and its batches are proposed in order.
+func (a *Aggregator) dispatchShard(shardID uint64, proposals []*proposal) {
+	a.shardMu.Lock()
+	if held, busy := a.shardHeld[shardID]; busy {
+		a.shardHeld[shardID] = append(held, proposals)
+		a.shardMu.Unlock()
 		return
 	}
-	var wg sync.WaitGroup
-	wg.Add(len(shardBatches))
-	for shardID, shardProposals := range shardBatches {
-		go func() {
-			defer wg.Done()
-			a.flushShard(shardID, shardProposals)
-		}()
+	a.shardHeld[shardID] = nil
+	a.shardWG.Add(1)
+	a.shardMu.Unlock()
+	go a.shardWorker(shardID, proposals)
+}
+
+// shardWorker flushes proposals for shardID, then each batch held for the
+// shard in arrival order, and exits when nothing more is held.
+func (a *Aggregator) shardWorker(shardID uint64, proposals []*proposal) {
+	defer a.shardWG.Done()
+	for {
+		a.flushShard(shardID, proposals)
+
+		a.shardMu.Lock()
+		held := a.shardHeld[shardID]
+		if len(held) == 0 {
+			delete(a.shardHeld, shardID)
+			a.shardMu.Unlock()
+			return
+		}
+		proposals = held[0]
+		held[0] = nil
+		a.shardHeld[shardID] = held[1:]
+		a.shardMu.Unlock()
 	}
-	wg.Wait()
 }
 
 // flushShard encodes and submits a batch of proposals for a single shard,
@@ -603,6 +702,18 @@ func (a *Aggregator) flushShard(shardID uint64, proposals []*proposal) {
 	// replica applied it. Encode only the survivors.
 	live := a.rejectAbandoned(shardID, proposals)
 	batchLen := len(live)
+
+	// Every proposal of the batch receives exactly one result: the abandoned
+	// ones above, the live ones through finish. Each returns its slot in the
+	// shard's admission budget BEFORE its caller is woken, so a caller that
+	// resubmits at once is not refused for a slot it already gave back.
+	a.releasePending(shardID, len(proposals)-batchLen)
+	finish := func(err error) {
+		a.releasePending(shardID, batchLen)
+		for _, p := range live {
+			p.resultCh <- err
+		}
+	}
 	if batchLen == 0 {
 		// Nobody is left to receive a result, and proposing anyway would
 		// replicate a batch whose outcome no one observes while occupying the
@@ -630,9 +741,7 @@ func (a *Aggregator) flushShard(shardID uint64, proposals []*proposal) {
 			slog.String("error", encErr.Error()),
 		)
 		flushErr := &FlushError{ShardID: shardID, Err: encErr, Indeterminate: false}
-		for _, p := range live {
-			p.resultCh <- flushErr
-		}
+		finish(flushErr)
 		return
 	}
 
@@ -643,9 +752,7 @@ func (a *Aggregator) flushShard(shardID uint64, proposals []*proposal) {
 	if !ok {
 		a.metrics.batchesTotal.WithLabelValues(shardLabel, "failed").Inc()
 		flushErr := &FlushError{ShardID: shardID, Err: context.Canceled, Indeterminate: false}
-		for _, p := range live {
-			p.resultCh <- flushErr
-		}
+		finish(flushErr)
 		return
 	}
 	defer cancel()
@@ -661,10 +768,16 @@ func (a *Aggregator) flushShard(shardID uint64, proposals []*proposal) {
 		// the entry may already be replicated and will apply. Reporting it as
 		// a definite failure would tell the caller a committed write failed,
 		// and a blind retry would duplicate the whole batch. Flag the outcome
-		// as indeterminate so the caller can distinguish the two.
+		// as indeterminate so the caller can distinguish the two. The same
+		// holds when the proposer reports the proposal may already be applied
+		// (quicraft.MaybeApplied): the host wraps every failure after hand-off
+		// to Raft (leader change, shard stop, persist failure) that way, often
+		// around an error that is not a context error.
+		var m maybeAppliedMarker
 		indeterminate := errors.Is(err, context.DeadlineExceeded) ||
 			errors.Is(err, context.Canceled) ||
-			ctx.Err() != nil
+			ctx.Err() != nil ||
+			(errors.As(err, &m) && m.MaybeApplied())
 		a.metrics.batchesTotal.WithLabelValues(shardLabel, "failed").Inc()
 		a.logger.Warn("batch flush failed",
 			slog.Uint64("shard_id", shardID),
@@ -673,17 +786,13 @@ func (a *Aggregator) flushShard(shardID uint64, proposals []*proposal) {
 			slog.String("error", err.Error()),
 		)
 		flushErr := &FlushError{ShardID: shardID, Err: err, Indeterminate: indeterminate}
-		for _, p := range live {
-			p.resultCh <- flushErr
-		}
+		finish(flushErr)
 		return
 	}
 
 	a.metrics.batchesTotal.WithLabelValues(shardLabel, "success").Inc()
 
-	for _, p := range live {
-		p.resultCh <- nil
-	}
+	finish(nil)
 }
 
 // rejectAbandoned returns the proposals whose callers are still waiting, and
@@ -702,40 +811,7 @@ func (a *Aggregator) rejectAbandoned(shardID uint64, proposals []*proposal) []*p
 	return live
 }
 
-// proposeContext returns the context a batch's SyncPropose runs under, a
-// cancel func the caller must invoke, and whether the batch should be
-// proposed at all.
-//
-// It reports false when EVERY proposal context is already done. That case used
-// to fall back to context.Background(), which is unbounded: Host.SyncPropose
-// selects on the result channel and ctx.Done(), so with a Background context
-// neither arm can ever fire and the propose blocks forever. It blocks on the
-// SINGLE flush goroutine, so the aggregator then stops flushing entirely —
-// the queue fills, every later Submit returns QueueFullError, and Close hangs
-// on wg.Wait with nothing left to release it. The trigger is worse than
-// incidental: all contexts being cancelled at once is what mass caller
-// cancellation looks like, which is what quorum loss produces, which is
-// precisely when the propose cannot complete. There is also no caller left to
-// receive the result, so the batch is dropped rather than proposed blind.
-//
-// The returned context is NEVER a caller's context, and is never derived from
-// one. A batch is shared by callers who know nothing of each other, so
-// adopting one of them made an arbitrary submitter — whichever landed in the
-// batch first — govern all the rest: a 200ms caller aborted a 30s caller's
-// propose after 200ms of its budget (and an at-least-once retry then
-// duplicated the WHOLE batch), while a caller supplying an hour-long deadline
-// bypassed ProposeTimeout entirely and parked the single flush goroutine for
-// the hour, which is precisely the wedge described above.
-//
-// The parent is instead the aggregator's own lifetime context, and the
-// deadline is min(latest live caller deadline, now+ProposeTimeout):
-//
-//   - the ProposeTimeout ceiling always applies, so no caller can leave the
-//     flush goroutine parked past it;
-//   - taking the LATEST rather than the earliest caller deadline means no
-//     caller is cut short of the budget it asked for — a caller that has
-//     already timed out is simply no longer waiting, and the batch it shares
-//     is still owed to everyone else.
+// proposeContext returns a child of the aggregator's lifetime context with deadline min(latest live caller deadline, now+ProposeTimeout), and false when every caller is gone.
 func (a *Aggregator) proposeContext(proposals []*proposal) (context.Context, context.CancelFunc, bool) {
 	deadline := time.Now().Add(a.cfg.ProposeTimeout)
 	var latest time.Time
