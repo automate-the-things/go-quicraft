@@ -201,14 +201,12 @@ jobs:
         if: github.server_url == 'https://github.com'
         run: |
           set -euo pipefail
-          go install github.com/securego/gosec/v2/cmd/gosec@v2.29.0
+          make install-gosec
           go install golang.org/x/vuln/cmd/govulncheck@v1.8.0
 
-      # Keep this exclude list identical to ci.yml's security job and to
-      # GOSEC_EXCLUDE in the Makefile; see ci.yml for the per-rule
-      # justifications.
+      # Runs `make gosec`, writing gosec.sarif and printing findings as text.
       - name: Run gosec
-        run: gosec -fmt=sarif -out=gosec.sarif -exclude=G103,G104,G115,G301,G304,G306,G404 -exclude-dir=test -exclude-dir=examples -exclude-dir=contrib -severity=medium -confidence=medium ./...
+        run: make gosec GOSEC='gosec -fmt=sarif -out=gosec.sarif -stdout -verbose=text'
 
       - name: Upload gosec SARIF
         if: always() && github.server_url == 'https://github.com'
