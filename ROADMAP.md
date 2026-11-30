@@ -45,14 +45,13 @@ The Raft library of the one-product stack: multi-group Raft consensus over QUIC.
 - **shard-pause** — `Host.PauseShard`/`ResumeShard`: a paused shard accepts no proposals, reads or applies, keeps its state and resumes after unseal, so go-qrdb can seal a node at runtime without the shard failing — [0.22.0-alpha](../../releases/tag/v0.22.0-alpha) — done
 - **heartbeat-under-fsync** — a follower answers a leader's Heartbeat during an in-flight WAL fsync when the step left its hard state and log unchanged, so CheckQuorum does not depose a leader through a bounded fsync stall; a HeartbeatResp never acknowledges a non-durable index — [0.24.0-alpha](../../releases/tag/v0.24.0-alpha), [#390](../../issues/390) — done
 - **pq-key-exchange** — the handshake offers a post-quantum hybrid first: X25519MLKEM768 then SecP256r1MLKEM768 in the non-FIPS build, SecP256r1MLKEM768 in the FIPS build (the fips140 module accepts it under `only`); P-256 stays the shared classical group (owner ruling 2026-10-17, queue 49 option A) — [0.24.0-alpha](../../releases/tag/v0.24.0-alpha), [#412](../../issues/412) — done
+- **v1.0.0-hardening** — the v1.0.0 hardening work as one row and one PR: review fixes on the multi-group host and on the Dragonboat compatibility layer (owner approved 2026-11-30) — [#1150](../../issues/1150) — done
 
 ## Now
 
 - **maintenance** — standing row (owner ruling 1234): dependency updates and CI configuration land from one row branch; it carries no milestone and gates no release — [#1202](../../issues/1202) — in progress
 
-- **v1.0.0-hardening** — the remaining v1.0.0 hardening work, one PR per module from one row branch — [#1150](../../issues/1150) — in progress
-
-No other feature in progress. Open in the `v1.0.0 bar` milestone: [#1150](../../issues/1150).
+No other feature in progress.
 
 ## Next
 
