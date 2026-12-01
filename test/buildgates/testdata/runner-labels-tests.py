@@ -78,13 +78,24 @@ the step does; nothing reaches the network.
      for it are the hosted default. The v1.49 preflight form is (c) for a
      fork's head only; every job of this repository's ci.yml, evaluated with
      the lint's own reader, runs on ubuntu-latest for a fork's pull request
-     on github.com, while a same-repository pull request keeps preflight's
-     pool default.
+     on github.com, while a same-repository pull request keeps the selection
+     pool default (v1.64: preflight is hosted; the other jobs the selection's).
   K. ci-template v1.53: code-review.yml's guard jobs may take the
      self-hosted pool for a same-repository head only; a fork's head, another
      label and another workflow stay (c).
   L. With the variable unset, preflight takes the pool only for a push to
      main and a same-repository pull request; every other event is hosted.
+  M. ci-template v1.63: ci.yml's preflight runs-on may take [self-hosted,
+     linux, x64, <CI_MAIN_RUNNER_LABEL>] on a push to refs/heads/main when
+     CI_MAIN_RUNNER_LABEL and CI_MAIN_RUNNER_LABEL_DOCKER are both non-empty.
+     The lint checks it in two more states, both set, with
+     CI_PREFLIGHT_RUNS_ON unset and set, where the main label passes on a
+     push to main alone. The v1.63 form passes; a form that reaches the main
+     label without the push-to-main condition (no condition, the event
+     alone, the ref alone, a pull request only) is (c); the docker label,
+     the form on another job and the form outside ci.yml are (c). M0 reads
+     the v1.63 form on every event. Since v1.64 this repository's preflight
+     runs on ubuntu-latest, so these cases use synthetic workflows.
 
 Run: python3 -I test/buildgates/testdata/runner-labels-tests.py
 """
@@ -385,9 +396,18 @@ PRE_UNGUARDED = ("${{ github.server_url == 'https://github.com' && fromJSON(vars
 PRE = PRE_UNGUARDED.replace("&& fromJSON(vars.", "&& ((github.event_name == 'push' && github.ref == 'refs/heads/main') || "
                             "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) "
                             "&& fromJSON(vars.")
+# v1.63: the main-only clause before the v1.52 form.
+MAIN_COND = "github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+MAIN_CLAUSE = ("github.server_url == 'https://github.com' && " + MAIN_COND
+               + "vars.CI_MAIN_RUNNER_LABEL && vars.CI_MAIN_RUNNER_LABEL_DOCKER && "
+               "fromJSON(format('[\"self-hosted\",\"linux\",\"x64\",\"{0}\"]', vars.CI_MAIN_RUNNER_LABEL)) || ")
+PRE63 = "${{ " + MAIN_CLAUSE + PRE[len("${{ "):]
 PRE_TEXT = (WORKFLOWS / "ci.yml").read_text()
-if PRE_TEXT.count(f"    runs-on: {PRE}   # v1.52\n") != 1:
-    fatal("ci.yml's preflight runs-on is not the form part F tests, exactly once")
+# v1.64: preflight's runs-on is the literal ubuntu-latest; parts F and M keep
+# testing the v1.49-v1.63 expressions against synthetic workflows.
+PRE64_LINE = "    runs-on: ubuntu-latest   # v1.64\n"
+if PRE_TEXT.count(PRE64_LINE) != 1:
+    fatal("ci.yml's preflight runs-on is not the v1.64 ubuntu-latest form, exactly once")
 case("F1 ci.yml: preflight's runs-on passes, unset and set to the fallback",
      {"ci.yml": wf(PR_ON, job(PRE, name="preflight"))}, 0, ["OK:"])
 case("F2 the same runs-on on another ci.yml job fails (c): the variable is preflight's alone",
@@ -519,7 +539,7 @@ case("J2 ci.yml: the v1.52 preflight runs-on passes under pull_request and pull_
                    job(PRE, name="preflight"))}, 0, ["OK:"])
 CI_TEXT = WORKFLOW.read_text()
 case("J3 this repository's ci.yml with preflight's v1.49 runs-on fails (c), for the fork alone",
-     {"ci.yml": CI_TEXT.replace(f"    runs-on: {PRE}   # v1.52\n", f"    runs-on: {PRE_UNGUARDED}   # v1.49\n")}, 1,
+     {"ci.yml": CI_TEXT.replace(PRE64_LINE, f"    runs-on: {PRE_UNGUARDED}   # v1.49\n")}, 1,
      ["ci.yml:preflight: (c)", FORK_PR_NOTE], ["ci.yml:lint:", "ci.yml:image:", "ci.yml:ci-gate:"])
 case("J4 a selection job that routes a fork's head to the pool itself fails (c) under pull_request",
      {"ci.yml": wf(PR_ON, job("${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && "
@@ -545,7 +565,7 @@ def every_job(head):
                         ro = ns["body"](lines, k, inline)
                         if ns["names_release"](ro):
                             continue
-                        sels = ("unset", "set") if name == "preflight" else ("default", "overflow")
+                        sels = ns["PRE_SELS"] if name == "preflight" else ("default", "overflow")
                         got[name] = {sel: ns["runs_on_labels"](ro, "pull_request", "refs/pull/1/merge", head, sel)
                                      for sel in sels}
     return got
@@ -572,8 +592,10 @@ def selection_case(label, head, want):
 
 selection_case("J5 this repository's ci.yml: every job runs on ubuntu-latest for a fork's pull request on github.com",
                "fork/r", lambda n, sel, l: l == ["ubuntu-latest"])
-selection_case("J6 this repository's ci.yml: a same-repository pull request keeps the pool default and overflow",
-               "o/r", lambda n, sel, l: l == (["ubuntu-latest"] if sel in ("set", "default") or n not in SELECTION_JOBS else
+# v1.64: preflight is ubuntu-latest in every state; the other jobs read the
+# selection's outputs, self-hosted only under CI_RUNNER_POOL=balanced.
+selection_case("J6 this repository's ci.yml: a same-repository pull request: preflight hosted, the rest the selection's default and overflow",
+               "o/r", lambda n, sel, l: l == (["ubuntu-latest"] if n == "preflight" or sel in ("set", "main-set", "default") or n not in SELECTION_JOBS else
                                              ["self-hosted", "linux", "x64", "bigdisk"] if n in ("preflight", "ci-gate", "row")
                                              else ["self-hosted", "linux", "x64", "bigdisk-docker"]))
 
@@ -597,10 +619,10 @@ case("K4 code-review.yml: another self-hosted label for a same-repository head f
 
 # L. preflight takes the self-hosted pool only for a push to main
 # and a same-repository pull request; with the variable unset every other event is hosted.
-def preflight_labels(event, ref, head):
+def preflight_labels(event, ref, head, sel="unset"):
     ns = {}
     exec(SCRIPT.split("\nfiles = sorted(", 1)[0], ns)
-    return ns["runs_on_labels"](PRE, event, ref, head, "unset")
+    return ns["runs_on_labels"](PRE63, event, ref, head, sel)
 
 
 for label, event, ref, head, want in (
@@ -615,6 +637,58 @@ for label, event, ref, head, want in (
     if not ok:
         FAILS += 1
         print(f"  got {got}")
+
+# M0 (v1.63): the v1.63 form with both main-only labels set reaches the
+# main label on a push to main alone; every other event keeps its v1.52 result.
+MAINL = ["self-hosted", "linux", "x64", "main-label"]
+for label, event, ref, head, unset, fallback in (
+        ("a push to main", "push", "refs/heads/main", "", MAINL, MAINL),
+        ("a same-repository pull request", "pull_request", "refs/pull/1/merge", "o/r",
+         ["self-hosted", "linux", "x64", "bigdisk"], ["ubuntu-latest"]),
+        ("a same-repository pull request on refs/heads/main", "pull_request", "refs/heads/main", "o/r",
+         ["self-hosted", "linux", "x64", "bigdisk"], ["ubuntu-latest"]),
+        ("a fork's pull request", "pull_request", "refs/pull/1/merge", "fork/r", ["ubuntu-latest"], ["ubuntu-latest"]),
+        ("a same-repository pull_request_target", "pull_request_target", "refs/heads/main", "o/r", ["ubuntu-latest"], ["ubuntu-latest"]),
+        ("a schedule", "schedule", "refs/heads/main", "", ["ubuntu-latest"], ["ubuntu-latest"]),
+        ("a workflow_dispatch on main", "workflow_dispatch", "refs/heads/main", "", ["ubuntu-latest"], ["ubuntu-latest"]),
+        ("a push of another branch", "push", "refs/heads/feature", "", ["ubuntu-latest"], ["ubuntu-latest"])):
+    for sel, want in (("main", unset), ("main-set", fallback)):
+        got = preflight_labels(event, ref, head, sel)
+        ok = got == want
+        print(f"{'PASS' if ok else 'FAIL'}: M0 preflight, main-only labels set ({sel}), {label}: {want}")
+        if not ok:
+            FAILS += 1
+            print(f"  got {got}")
+
+# M. main-only runner labels on a push to main (v1.63)
+PRT_PR_ON = PR_ON.replace("on:\n", "on:\n  pull_request_target:\n    branches: [main]\n")
+case("M1 ci.yml: the v1.63 preflight runs-on passes in all four states, pull_request and pull_request_target",
+     {"ci.yml": wf(PRT_PR_ON, job(PRE63, name="preflight"))}, 0, ["OK:"])
+case("M2 this repository's ci.yml passes with the v1.64 ubuntu-latest preflight",
+     {"ci.yml": CI_TEXT}, 0, ["OK:"])
+MAIN_SET_NOTE = "CI_MAIN_RUNNER_LABEL and CI_MAIN_RUNNER_LABEL_DOCKER set, CI_PREFLIGHT_RUNS_ON unset"
+case("M3 the main label without the push-to-main condition fails (c): a pull request reaches it",
+     {"ci.yml": wf(PR_ON, job(PRE63.replace(MAIN_COND, ""), name="preflight"))}, 1,
+     ["ci.yml:preflight: (c)", f"pull_request (refs/pull/1/merge, {MAIN_SET_NOTE}): self-hosted, linux, x64, main-label"])
+case("M4 the event check without the ref check fails (c): a push of another branch reaches it",
+     {"ci.yml": wf(PR_ON, job(PRE63.replace(" && github.ref == 'refs/heads/main' && vars.", " && vars.", 1), name="preflight"))}, 1,
+     ["ci.yml:preflight: (c)", f"push (refs/heads/feature, {MAIN_SET_NOTE}): self-hosted, linux, x64, main-label"],
+     ["pull_request (refs/pull/1/merge, CI_MAIN"])
+case("M5 the ref check without the event check fails (c): a schedule or dispatch on main reaches it",
+     {"ci.yml": wf(PR_ON, job(PRE63.replace("github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.",
+                                            "github.ref == 'refs/heads/main' && vars.", 1), name="preflight"))}, 1,
+     ["ci.yml:preflight: (c)", f"schedule (refs/heads/main, {MAIN_SET_NOTE}): self-hosted, linux, x64, main-label"])
+case("M6 the main label under a pull request only fails (c)",
+     {"ci.yml": wf(PR_ON, job(PRE63.replace(MAIN_COND, "github.event_name == 'pull_request' && "), name="preflight"))}, 1,
+     ["ci.yml:preflight: (c)", f"pull_request (refs/pull/1/merge, {MAIN_SET_NOTE}): self-hosted, linux, x64, main-label"])
+case("M7 the docker label on preflight's main path fails (c)",
+     {"ci.yml": wf(PR_ON, job(PRE63.replace("vars.CI_MAIN_RUNNER_LABEL)) ||", "vars.CI_MAIN_RUNNER_LABEL_DOCKER)) ||"),
+                              name="preflight"))}, 1,
+     ["ci.yml:preflight: (c)", f"push (refs/heads/main, {MAIN_SET_NOTE}): self-hosted, linux, x64, main-label-docker"])
+case("M8 the same runs-on on another ci.yml job fails (c): the main-only labels are preflight's alone",
+     {"ci.yml": wf(PR_ON, job(PRE63, name="lint"))}, 1, ["ci.yml:lint: (c)"])
+case("M9 the same runs-on outside ci.yml fails (c)",
+     {"batch.yml": wf(PR_ON, job(PRE63, name="preflight"))}, 1, ["batch.yml:preflight: (c)"])
 
 print(f"{'ALL PASS' if not FAILS else f'{FAILS} FAILED'}")
 sys.exit(1 if FAILS else 0)
