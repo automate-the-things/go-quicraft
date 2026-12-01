@@ -34,6 +34,10 @@ type gateTwinScript struct {
 	fail    string // the fail() definition
 	twin    string // `twin=` through the checks before the failed re-review block
 	verdict string // `verdict=$(get_all ...` through its `case "$verdict"` esac
+	// The gate's own verdict_of() and lineage() definitions, which its
+	// APPROVED branch calls on GitHub (v5.14.2).
+	verdictOf string
+	lineage   string
 }
 
 // sliceFrom returns lines[i:] up to and including the first line (after i)
@@ -77,6 +81,15 @@ func extractGateTwin(t *testing.T) gateTwinScript {
 		switch {
 		case s.fail == "" && strings.HasPrefix(ts, "fail() {"):
 			s.fail = ts
+		case s.verdictOf == "" && strings.HasPrefix(ts, "verdict_of() {"),
+			s.lineage == "" && strings.HasPrefix(ts, "lineage() {"):
+			indent := l[:len(l)-len(strings.TrimLeft(l, " "))]
+			body, _ := sliceFrom(lines, i, func(f string) bool { return f == indent+"}" }, true)
+			if strings.HasPrefix(ts, "verdict_of") {
+				s.verdictOf = body
+			} else {
+				s.lineage = body
+			}
 		case s.fail != "" && s.twin == "" && ts == "twin=":
 			s.twin, _ = sliceFrom(lines, i, func(f string) bool {
 				return strings.HasPrefix(strings.TrimSpace(f), `# LOCAL (security): P1 "Preserve failed re-reviews`)
@@ -100,6 +113,9 @@ func extractGateTwin(t *testing.T) gateTwinScript {
 	}
 	if s.verdict == "" {
 		t.Fatal(`code-review.yml: gate job has no verdict=$(get_all ...) block through its case "$verdict" esac`)
+	}
+	if s.verdictOf == "" || s.lineage == "" {
+		t.Fatal("code-review.yml: gate job has no verdict_of() or lineage() definition")
 	}
 	return s
 }
@@ -170,6 +186,9 @@ func runGateTwin(t *testing.T, s gateTwinScript, c gateTwinCase) (int, string) {
 	stub.WriteString("get() { answer \"$1\"; }\n")
 	stub.WriteString("get_all() { answer \"$1\"; }\n")
 	stub.WriteString("live_base_guard() { :; }\n")
+	// The review-attempt read is covered by the v5.14.2 template tests; here
+	// no other run has reviewed the head.
+	stub.WriteString("attempts() { echo none; }\n")
 
 	script := strings.Join([]string{
 		"set -euo pipefail",
@@ -185,6 +204,8 @@ func runGateTwin(t *testing.T, s gateTwinScript, c gateTwinCase) (int, string) {
 		"REVIEW_SKIP=",
 		s.fail,
 		stub.String(),
+		s.verdictOf,
+		s.lineage,
 		s.twin,
 		s.verdict,
 		"",
