@@ -49,6 +49,11 @@ also fails a case whose curl command line carries the token.
      empty or any value but `balanced` gives the hosted default for every
      job with a ::notice and no call, on push, pull request and merge_group;
      `balanced` is the v1.63 selection, unchanged (every case above sets it).
+     ci-template v1.66: under `balanced`, a merge_group
+     run on refs/heads/gh-readonly-queue/* is balanced like a
+     same-repository pull request (V6, V8), never takes the main-only label
+     (V9); merge_group off a queue ref and other non-PR events stay hosted
+     (V10, V11).
   O. ci-template v1.62 overflow (2026-11-27): a public
      repository whose oldest queued bigdisk or bigdisk-docker job waited
      more than WAIT_LIMIT (600 s) goes hosted when the hosted pool has a
@@ -388,7 +393,8 @@ case("F14 off github.com with both set: no call, the forge labels kept",
      [], HOSTED, HOSTED, ["not github.com"], ["main-pool"], calls=0, server="https://forge.example", **BOTH)
 
 # G. an event the self-hosted runners refuse (their job-started hook takes a
-# push to main and a same-repository pull request only): hosted, no call,
+# push to main and a same-repository pull request; v1.66,
+# adds a merge_group run on its queue ref, see part V): hosted, no call,
 # even where self-hosted would win.
 for label, event, ref in (("a schedule", "schedule", "refs/heads/main"),
                           ("a workflow_dispatch on main", "workflow_dispatch", "refs/heads/main"),
@@ -437,9 +443,24 @@ case("V4 CI_RUNNER_POOL another value (selfhosted): hosted",
      pool(h=9), HOSTED, HOSTED, [V64], calls=0, pool="selfhosted")
 case("V5 CI_RUNNER_POOL unset, main labels set: hosted, the main labels unread",
      pool(h=9), HOSTED, HOSTED, [V64], calls=0, pool=None, ml="m1", mld="m1-docker")
-case("V6 CI_RUNNER_POOL=balanced, merge_group: hosted by the v1.63 event case",
-     pool(h=0, s1=9), HOSTED, HOSTED, [], [V64], pool="balanced", event="merge_group",
-     ref="refs/heads/gh-readonly-queue/main/pr-1-0123456789abcdef0123456789abcdef01234567")
+# v1.66: under `balanced`, a merge_group run on
+# its queue ref is balanced like a same-repository pull request.
+QREF = "refs/heads/gh-readonly-queue/main/pr-1-0123456789abcdef0123456789abcdef01234567"
+case("V6 CI_RUNNER_POOL=balanced, merge_group, self-hosted use lower: self-hosted (v1.66)",
+     pool(h=9, s1=0), SELF, SELF_D, ["run on the Dells"], [V64, "not a push to main"], pool="balanced",
+     event="merge_group", ref=QREF)
+case("V8 CI_RUNNER_POOL=balanced, merge_group, hosted use lower: hosted by the balance, not the event case",
+     pool(h=2, s1=5), HOSTED, HOSTED, ["hosted 2 of CI_HOSTED_SHARE=10"], [V64, "not a push to main"],
+     pool="balanced", event="merge_group", ref=QREF)
+case("V9 CI_RUNNER_POOL=balanced, merge_group with main labels set: balanced, never the main-only label",
+     pool(h=9, s1=0), SELF, SELF_D, ["run on the Dells"], ["m1", V64], pool="balanced",
+     event="merge_group", ref=QREF, ml="m1", mld="m1-docker")
+case("V10 CI_RUNNER_POOL=balanced, merge_group off a queue ref: hosted by the event case",
+     pool(h=9, s1=0), HOSTED, HOSTED, ["not a push to main, a pull request or a merge queue run"], [V64],
+     calls=0, pool="balanced", event="merge_group", ref="refs/heads/main")
+case("V11 CI_RUNNER_POOL=balanced, schedule: hosted by the event case",
+     pool(h=9, s1=0), HOSTED, HOSTED, ["not a push to main, a pull request or a merge queue run"], [V64],
+     calls=0, pool="balanced", event="schedule", ref="refs/heads/main")
 case("V7 CI_RUNNER_POOL=balanced, push to main, self-hosted use lower: self-hosted (v1.63 unchanged)",
      pool(h=9, s1=0), SELF, SELF_D, [], [V64], pool="balanced")
 

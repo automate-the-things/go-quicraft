@@ -1,4 +1,21 @@
-# ci-template: v1.65 balanced preflight + hosted by default, on v1.65 (customized)
+# ci-template: v1.66 balanced preflight + hosted by default, on v1.66 (customized)
+# v1.66 (2026-12-01, handbook issue 172; the v1.65 defect): under
+# CI_RUNNER_POOL=balanced, preflight no longer takes the main-only label. A
+# push to main with CI_MAIN_RUNNER_LABEL and CI_MAIN_RUNNER_LABEL_DOCKER both
+# non-empty runs preflight on ubuntu-latest. v1.63-v1.65 spliced the raw
+# label into preflight's runs-on before the selection step (which runs
+# inside preflight) validated it, so an invalid value could stall preflight,
+# add labels or fail fromJSON; the runs-on now tests only that both are
+# non-empty and never reads the value. The selection step still validates
+# both, and the later jobs take the main-only runners through its outputs.
+# Also v1.66: under `balanced`, a merge_group run on
+# refs/heads/gh-readonly-queue/* is placed like a same-repository pull
+# request, in preflight's runs-on and in the selection step; a queue entry is
+# never a fork head. A fork's pull request and every other non-PR event stay
+# hosted, and without `balanced` merge_group is hosted as in v1.64.
+# test/buildgates/testdata/runner-labels-tests.py (L7, N1b),
+# runner-select-tests.py V6, V8 and V9 and merge-queue-tests.py M7 hold the
+# cases.
 # v1.65 (2026-12-01, handbook issue #159, the v1.64 defect: a balanced
 # repository's preflight waited in the hosted queue): when the repository
 # variable CI_RUNNER_POOL is `balanced`, preflight takes the v1.63 runs-on
@@ -37,7 +54,7 @@
 # job waited past WAIT_LIMIT (600 s) goes hosted when hosted has a free slot.
 # v1.61: each push to main gets its own concurrency group, main-push-<sha>, so a later push no longer cancels an earlier commit's run.
 # v1.60: a selection tie goes self-hosted; preflight and the selection go self-hosted only on a push to main or a same-repository pull request (the rule landed in #1207).
-# LOCAL against v1.65 (kept on purpose):
+# LOCAL against v1.66 (kept on purpose):
 # - The `Runner labels` unset-variable exemption also skips a pull_request
 #   fork head (a fork pull request never reaches the pool), beside the
 #   `not fork_target` term, even in a workflow without the pull_request
@@ -815,7 +832,32 @@ jobs:
     # ten-second preflight. A merge_group run and every other event still
     # take ubuntu-latest there. Without `balanced`, ubuntu-latest on every
     # event, as in v1.64.
-    runs-on: ${{ vars.CI_RUNNER_POOL == 'balanced' && (github.server_url == 'https://github.com' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CI_MAIN_RUNNER_LABEL && vars.CI_MAIN_RUNNER_LABEL_DOCKER && fromJSON(format('["self-hosted","linux","x64","{0}"]', vars.CI_MAIN_RUNNER_LABEL)) || github.server_url == 'https://github.com' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.CI_PREFLIGHT_RUNS_ON || '["self-hosted","linux","x64","bigdisk"]') || 'ubuntu-latest') || 'ubuntu-latest' }}   # v1.65
+    # v1.66 (handbook issue 172; the
+    # v1.65 defect): under `balanced`, a push
+    # to main with CI_MAIN_RUNNER_LABEL and CI_MAIN_RUNNER_LABEL_DOCKER both
+    # non-empty takes ubuntu-latest, a known runner that no pull request job
+    # shares, so the run still keeps off the pull request pools (v1.63's
+    # intent). v1.63-v1.65 spliced the raw CI_MAIN_RUNNER_LABEL into
+    # format('["self-hosted","linux","x64","{0}"]', ...) here, and the
+    # pattern check ^[a-z0-9][a-z0-9-]{0,38}$ in `Balanced runner pool
+    # (ruling 1137)` runs inside this job, after its runner is picked: the
+    # v1.63 note that the selection step warns on an invalid value was untrue
+    # for preflight itself. An invalid value made preflight wait for a runner
+    # that does not exist, add labels (a `"` in the value), or fail fromJSON.
+    # This runs-on no longer reads the label's value, only that both are
+    # non-empty, so the set case cannot fall through to bigdisk. The
+    # selection step still validates both and the later jobs still take the
+    # main-only runners through its outputs. Every other case is v1.65's:
+    # bigdisk or CI_PREFLIGHT_RUNS_ON for a push to main without the main
+    # labels and a same-repository pull request, ubuntu-latest for a fork's
+    # pull request and every other event, and ubuntu-latest on
+    # every event without `balanced`.
+    # Also v1.66: under `balanced`, a
+    # merge_group run is placed like a trusted same-repository pull request:
+    # bigdisk or CI_PREFLIGHT_RUNS_ON. A queue entry is always a ref of this
+    # repository (refs/heads/gh-readonly-queue/...), never a fork head. A
+    # fork's pull request and every other non-PR event stay on ubuntu-latest.
+    runs-on: ${{ vars.CI_RUNNER_POOL == 'balanced' && (github.server_url == 'https://github.com' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CI_MAIN_RUNNER_LABEL && vars.CI_MAIN_RUNNER_LABEL_DOCKER && 'ubuntu-latest' || github.server_url == 'https://github.com' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'merge_group') && fromJSON(vars.CI_PREFLIGHT_RUNS_ON || '["self-hosted","linux","x64","bigdisk"]') || 'ubuntu-latest') || 'ubuntu-latest' }}   # v1.66
     # v1.26: a draft PR runs no CI; every job that needs this one skips with it.
     if: ${{ !github.event.pull_request.draft }}
     timeout-minutes: 10       # v1.34: the three jobs had 5 each
@@ -1002,6 +1044,10 @@ jobs:
       # outputs [self-hosted, linux, x64, <each label>] with a ::notice.
       # Unset or empty is v1.62; an invalid value is v1.62 with a ::warning.
       # Every other event is unchanged. Tests: runner-select-tests.py part F.
+      # v1.66: under `balanced`, a merge_group
+      # run on refs/heads/gh-readonly-queue/* is balanced like a
+      # same-repository pull request; any other non-PR event stays hosted.
+      # Tests: runner-select-tests.py part V (V6, V8, V9).
       - name: Balanced runner pool (ruling 1137)
         id: runner
         env:
@@ -1056,11 +1102,15 @@ jobs:
                 exit 0
               fi ;;
           esac
-          # The self-hosted runners refuse every event but a push to main and a pull request.
+          # The self-hosted runners take a push to main, a pull request and
+          # (v1.66) a merge_group run on its queue ref,
+          # balanced below like a same-repository pull request: a queue ref
+          # is this repository's, never a fork head. Every other event stays
+          # hosted.
           case "$EVENT:$REF" in
-            push:refs/heads/main | pull_request:*) ;;
+            push:refs/heads/main | pull_request:* | merge_group:refs/heads/gh-readonly-queue/*) ;;
             *)
-              echo "::notice::runner selection: event $EVENT on $REF is not a push to main or a pull request, which the self-hosted runners refuse; every job of this run takes the GitHub-hosted default, ubuntu-latest"
+              echo "::notice::runner selection: event $EVENT on $REF is not a push to main, a pull request or a merge queue run, which the self-hosted runners refuse; every job of this run takes the GitHub-hosted default, ubuntu-latest"
               emit "$HOSTED" "$HOSTED"
               exit 0 ;;
           esac
@@ -1239,6 +1289,8 @@ jobs:
       # vars.CI_MAIN_RUNNER_LABEL, is also checked with both main-only labels
       # set; [self-hosted, linux, x64, <CI_MAIN_RUNNER_LABEL>] passes there on
       # a push to refs/heads/main alone, never under a pull request.
+      # v1.66: the template's preflight no longer takes it (ubuntu-latest
+      # there); the lint still accepts it as above.
       # Its tests: test/buildgates/testdata/runner-labels-tests.py (the Runner template tests step runs them).
       - name: Runner labels
         run: |
@@ -2042,6 +2094,7 @@ jobs:
           python3 -I test/buildgates/testdata/code-review-v51215-tests.py .github/workflows/code-review.yml
           python3 -I test/buildgates/testdata/code-review-v5141-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.1 merge-queue re-arm cases
           python3 -I test/buildgates/testdata/code-review-v5142-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.2 attempt-reader cases
+          python3 -I test/buildgates/testdata/code-review-v5143-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.3 cancelled-while-queued attempt cases
 
       - name: Is every changed file docs or markdown?
         id: diff
