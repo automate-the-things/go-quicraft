@@ -71,11 +71,16 @@ def main():
     pre = re.search(r"\n  preflight:\n(.*?)\n  [a-z]", text, re.S)
     # v1.65: ubuntu-latest unless CI_RUNNER_POOL is balanced; balanced, the v1.63
     # expression, which names no merge_group, so a queue run stays hosted
-    # (runner-labels-tests.py part L evaluates it event by event).
-    ro = pre and re.search(r"\n    runs-on: \$\{\{ vars\.CI_RUNNER_POOL == 'balanced' && \((.*)\) \|\| 'ubuntu-latest' \}\}   # v1\.65\n",
+    # (runner-labels-tests.py part L evaluates it event by event). v1.66: the
+    # same, with ubuntu-latest for a push to main with the main-only labels set,
+    # and merge_group named once, beside the same-repository
+    # pull request, so a balanced queue run is placed as that pull request is.
+    ro = pre and re.search(r"\n    runs-on: \$\{\{ vars\.CI_RUNNER_POOL == 'balanced' && \((.*)\) \|\| 'ubuntu-latest' \}\}   # v1\.66\n",
                            pre.group(1))
-    check(ro is not None and "merge_group" not in ro.group(1) and ro.group(1).endswith("|| 'ubuntu-latest'"),
-          "M7 preflight runs on ubuntu-latest on every event without CI_RUNNER_POOL=balanced, and on merge_group always")
+    check(ro is not None and ro.group(1).count("merge_group") == 1
+          and "github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'merge_group')" in ro.group(1)
+          and ro.group(1).endswith("|| 'ubuntu-latest'"),
+          "M7 preflight runs on ubuntu-latest on every event without CI_RUNNER_POOL=balanced; balanced, merge_group is placed as a same-repository pull request")
     code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
     check(code.count("vars.CI_PREFLIGHT_RUNS_ON") == 1 and ro is not None and "vars.CI_PREFLIGHT_RUNS_ON" in ro.group(1),
           "M8 CI_PREFLIGHT_RUNS_ON is read again, only in preflight's balanced branch")
