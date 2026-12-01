@@ -205,8 +205,10 @@ const fullTierEnv = fullTierIf
 const guardRun = `needs.preflight.outputs.verdict == 'run'`
 
 // gateIf is ci-gate's condition (ci-template v1.29.3): always(), except that a
-// busy schedule run skips the gate so it never posts a green nightly.
-const gateIf = `${{ (startsWith(github.event_name, 'pull_request') && always() || !cancelled()) && (github.event_name != 'schedule' || needs.preflight.outputs.verdict != 'busy') }}`
+// busy schedule run skips the gate so it never posts a green nightly. v1.64: a
+// merge_group run keeps always() as a pull request does, so a cancelled queue
+// run posts a failing gate, never a skip the queue could read as passed.
+const gateIf = `${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && always() || !cancelled()) && (github.event_name != 'schedule' || needs.preflight.outputs.verdict != 'busy') }}`
 
 // outsideGate is the job ci-gate does not need (ci-template v1.30):
 // publish-images runs on a push to main alone, after the gate's verdict

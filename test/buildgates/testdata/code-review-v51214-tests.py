@@ -280,6 +280,10 @@ class Expr:
 
     def call(self, name, args):
         n = name.lower()
+        # v5.13.0: the codex job's `if:` reads !cancelled(); no simulated run is cancelled.
+        if n == "cancelled":
+            self.used_status = True
+            return False
         if n == "always":
             self.used_status = True
             return True
@@ -356,10 +360,28 @@ def context(action, labels, code, row, label=None, draft=False, trusted="true"):
                       "review": {"outputs": {"agent": ""}}}}
 
 
+def guard_if(review):
+    """v5.13.0: the guard step's `if:` (v5.9.4's job conditions), or None."""
+    m = re.search(r"\n      - name: Check the container, the request, the head and any standing verdict\n"
+                  r"(?:        [^\n]*\n|\s*\n)*?        if: >-\n((?:          [^\n]*\n)+)", review)
+    return " ".join(line.strip() for line in m.group(1).splitlines()) if m else None
+
+
 def review_runs(src, ctx):
-    cond = key(job(src, "review"), "if")
-    v, _ = evaluate(cond, ctx)
-    return truthy(v)
+    review = job(src, "review")
+    v, _ = evaluate(key(review, "if"), ctx)
+    if not truthy(v):
+        return False
+    # v5.13.0: on GitHub the job runs on every non-draft event of a head in
+    # this repository (it is the gate too); the review itself is the guard
+    # step, whose `if:` reads this job's scope steps, else the scope job's
+    # outputs. The scope steps' outputs are the scope job's here.
+    cond = guard_if(review)
+    if cond is None:
+        return True
+    outs = ((ctx.get("needs") or {}).get("scope") or {}).get("outputs") or {}
+    gctx = dict(ctx, env={"FORGE": "github"}, steps={"code": {"outputs": outs}, "scope": {"outputs": outs}})
+    return truthy(evaluate(cond, gctx)[0])
 
 
 def gate_routes(names, labels, verdict, author=TRUSTED, fork=False):
@@ -458,7 +480,9 @@ def main():
         rc, out, _, o = run_fake(pre + snippet + "echo WENT_ON\n", [], dict(base_env, CODE=code))
         went = "WENT_ON" in out
         check(rc == 0 and o == want and went == (not nocode), f"R2 CODE={code!r} author {author} fork={fork}: no-code approval={nocode} (got {o}, {went})")
-    env_ok = "          CODE: ${{ needs.scope.outputs.code }}\n" in review
+    # v5.13.0: on GitHub the codex job's own scope step answers first.
+    env_ok = ("          CODE: ${{ needs.scope.outputs.code }}\n" in review
+              or "          CODE: ${{ steps.code.outputs.code || needs.scope.outputs.code }}\n" in review)
     check(env_ok, "R3 the guard reads the scope job's code output")
 
     # B

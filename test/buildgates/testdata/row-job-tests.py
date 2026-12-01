@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """ci.yml v1.55: the Row job (one SPEC row per pull request).
 
 The Tenant Agent's 12:47Z order (2026-11-22, ruling 1136): a pull request
