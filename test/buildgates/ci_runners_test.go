@@ -55,13 +55,16 @@ var credentialJob = struct{ file, job string }{"code-review.yml", "review"}
 // hostedOnlyWorkflows are the workflows in which no job is waived.
 var hostedOnlyWorkflows = []string{"ci.yml", "release.yml"}
 
-// The ci-template v1.54 runs-on expressions. Preflight reads the repository
-// variable CI_PREFLIGHT_RUNS_ON and keeps a fork's head on hostedRunner; the
-// image jobs and CI Gate read the runs-on JSON that preflight's runner
+// The ci-template v1.54 runs-on expressions, preflight's as of v1.65.
+// Preflight is hostedRunner unless the repository variable CI_RUNNER_POOL is
+// `balanced`; then it takes the v1.63 expression: the main-only label on a
+// push to main, otherwise CI_PREFLIGHT_RUNS_ON or bigdisk for a push to main
+// and a same-repository pull request, so a fork's head stays on hostedRunner.
+// The image jobs and CI Gate read the runs-on JSON that preflight's runner
 // selection step writes, hostedRunner unless it picks the self-hosted pool.
 // The preflight step `Runner labels (ruling 633)` checks what each can pick.
 const (
-	preflightRunsOn = `${{ github.server_url == 'https://github.com' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.CI_PREFLIGHT_RUNS_ON || '["self-hosted","linux","x64","bigdisk"]') || 'ubuntu-latest' }}`
+	preflightRunsOn = `${{ vars.CI_RUNNER_POOL == 'balanced' && (github.server_url == 'https://github.com' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CI_MAIN_RUNNER_LABEL && vars.CI_MAIN_RUNNER_LABEL_DOCKER && fromJSON(format('["self-hosted","linux","x64","{0}"]', vars.CI_MAIN_RUNNER_LABEL)) || github.server_url == 'https://github.com' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.CI_PREFLIGHT_RUNS_ON || '["self-hosted","linux","x64","bigdisk"]') || 'ubuntu-latest') || 'ubuntu-latest' }}`
 	dockerRunsOn    = `${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}`
 	gateRunsOn      = `${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner || '"ubuntu-latest"') || 'ci-gate' }}`
 )

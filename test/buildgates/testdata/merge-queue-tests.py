@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for ci-template v1.64 (2026-12-01): the merge queue and
+"""Tests for ci-template v1.64 and later (2026-12-01): the merge queue and
 GitHub-hosted runners by default. ci.yml takes the merge_group trigger; a
 queue run is the full pull request gate set, CI Gate reports on the queue
 ref under always(), each queue entry has its own concurrency group (no
@@ -45,7 +45,8 @@ def evaluate(expr, ctx):
 
 def main():
     text = open(CI).read()
-    check(text.startswith("# ci-template: v1.64 "), "M0 the header names v1.64")
+    hv = re.match(r"# ci-template: v1\.(\d+) ", text)
+    check(hv is not None and int(hv.group(1)) >= 64, "M0 the header names v1.64 or later")
 
     on = re.search(r"\non:\n(.*?)\n(?=\S)", text, re.S)
     check(on is not None and "\n  merge_group:\n    types: [checks_requested]" in on.group(1),
@@ -69,11 +70,16 @@ def main():
           "M6 CI_FULL_TIER is true on merge_group: the full gate set")
 
     pre = re.search(r"\n  preflight:\n(.*?)\n  [a-z]", text, re.S)
-    check(pre is not None and "\n    runs-on: ubuntu-latest   # v1.64\n" in pre.group(1),
-          "M7 preflight runs on ubuntu-latest on every event")
+    # v1.65: ubuntu-latest unless CI_RUNNER_POOL is balanced; balanced, the v1.63
+    # expression, which names no merge_group, so a queue run stays hosted
+    # (runner-labels-tests.py part L evaluates it event by event).
+    ro = pre and re.search(r"\n    runs-on: \$\{\{ vars\.CI_RUNNER_POOL == 'balanced' && \((.*)\) \|\| 'ubuntu-latest' \}\}   # v1\.65\n",
+                           pre.group(1))
+    check(ro is not None and "merge_group" not in ro.group(1) and ro.group(1).endswith("|| 'ubuntu-latest'"),
+          "M7 preflight runs on ubuntu-latest on every event without CI_RUNNER_POOL=balanced, and on merge_group always")
     code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
-    check("vars.CI_PREFLIGHT_RUNS_ON" not in code,
-          "M8 CI_PREFLIGHT_RUNS_ON is no longer read")
+    check(code.count("vars.CI_PREFLIGHT_RUNS_ON") == 1 and ro is not None and "vars.CI_PREFLIGHT_RUNS_ON" in ro.group(1),
+          "M8 CI_PREFLIGHT_RUNS_ON is read again, only in preflight's balanced branch")
 
     gate = re.search(r"\n  ci-gate:\n(?:.*\n)*?    if: \$\{\{ (.*) \}\}\n", text)
     check(gate is not None, "M9 the ci-gate if: is found")
