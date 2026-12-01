@@ -2041,6 +2041,7 @@ jobs:
           python3 -I test/buildgates/testdata/code-review-v51214-tests.py .github/workflows/code-review.yml
           python3 -I test/buildgates/testdata/code-review-v51215-tests.py .github/workflows/code-review.yml
           python3 -I test/buildgates/testdata/code-review-v5141-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.1 merge-queue re-arm cases
+          python3 -I test/buildgates/testdata/code-review-v5142-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.2 attempt-reader cases
 
       - name: Is every changed file docs or markdown?
         id: diff
