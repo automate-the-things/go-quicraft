@@ -79,6 +79,17 @@ lint = lint[:re.compile(r"\n  [a-z][\w-]*:\n").search(lint, 1).start()]
 check("- name: govulncheck (go.mod or go.sum changed, v1.74)" in lint, "G0 the step is in the lint job")
 
 
+# LOCAL (go-quicraft): the diff step also reads DOCS_TESTED_PATTERN (#1250),
+# CLUSTERPROOF_PATTERN (#1302) and the v1.76 INTEGRATION_PATTERN from the
+# workflow env; the scenarios take this repository's values from ci.yml.
+LOCAL_PATTERNS = {}
+for _name in ("DOCS_TESTED_PATTERN", "CLUSTERPROOF_PATTERN", "INTEGRATION_PATTERN"):
+    _m = re.search(r"\n  " + _name + r": '([^'\n]*)'\n", TEXT)
+    check(_m is not None, "G0 ci.yml sets " + _name + " in the workflow env")
+    if _m:
+        LOCAL_PATTERNS[_name] = _m.group(1)
+
+
 def git(d, *a):
     subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
 
@@ -107,7 +118,8 @@ def scenario(files, event="pull_request", full="false", bad_base=False):
         out = os.path.join(d, "out")
         env = dict(os.environ, BASE=("0" * 40 if bad_base else base), HEAD=head, EVENT=event,
                    CI_FULL_LABEL=full, GITHUB_OUTPUT=out,
-                   DOCS_ONLY_PATTERN=r"(\.md$|^docs/)", LINT_GATES_PATTERN=r"^scripts/")
+                   DOCS_ONLY_PATTERN=r"(\.md$|^docs/)", LINT_GATES_PATTERN=r"^scripts/",
+                   **LOCAL_PATTERNS)
         r = subprocess.run(["bash", "-c", SCRIPT], cwd=d, env=env, capture_output=True, text=True)
         o = dict(l.split("=", 1) for l in open(out).read().split()) if os.path.exists(out) else {}
         return r.returncode, o
