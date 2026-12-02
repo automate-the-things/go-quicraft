@@ -151,14 +151,15 @@ def main():
     gate = re.search(r"\n  ci-gate:\n(?:.*\n)*?    if: \$\{\{ (.*) \}\}\n", text)
     check(gate is not None, "M9 the ci-gate if: is found")
     if gate:
-        expr = gate.group(1).replace("needs.preflight.outputs.verdict", "github.verdict")
+        expr = (gate.group(1).replace("needs.preflight.outputs.verdict", "github.verdict")
+                .replace("needs.preflight.outputs.hold", "github.hold").replace("needs.preflight.result", "github.presult"))
         for ev in ("merge_group", "pull_request"):
             for cancelled in (False, True):
                 e = expr.replace("always()", "True").replace("cancelled()", repr(cancelled))
-                got = evaluate(e, {"event_name": ev, "verdict": "run"})
+                got = evaluate(e, {"event_name": ev, "verdict": "run", "hold": "", "presult": "success"})
                 check(bool(got), f"M10 CI Gate runs on {ev}, cancelled={cancelled}, so it never reads as a skip")
         e = expr.replace("always()", "True").replace("cancelled()", "True")
-        check(not evaluate(e, {"event_name": "push", "verdict": "run"}), "M11 a cancelled push run keeps !cancelled()")
+        check(not evaluate(e, {"event_name": "push", "verdict": "run", "hold": "", "presult": "success"}), "M11 a cancelled push run keeps !cancelled()")
 
     sel = re.search(r'if \[ "\$\{POOL:-\}" != balanced \]; then\n(.*?)\n *fi\n', text, re.S)
     check(sel is not None and 'emit "$HOSTED" "$HOSTED"' in sel.group(1) and "exit 0" in sel.group(1),
@@ -208,8 +209,17 @@ def main():
           and "        if: ${{ github.event_name == 'pull_request' }}\n" in steps[0][1],
           "M19 preflight's first step is the hold step, on pull_request only")
     later = steps[2:]
-    check(len(later) >= 4 and all("if: ${{ steps.guard.outputs.verdict != 'held' }}" in s[1] for s in later),
+    # v1.75: a step may add a condition after the held check (`&& ...`).
+    check(len(later) >= 4 and all(re.search(r"if: \$\{\{ steps\.guard\.outputs\.verdict != 'held'(?: && [^\n]*?)? \}\}", s[1]) for s in later),
           "M20 every preflight step after the guard skips on a held run")
+    # LOCAL (go-quicraft): the step is named `Runner labels` here.
+    names = [s[0] for s in steps]
+    rl = [s[1] for s in steps if s[0] == "Runner labels"]
+    check("Is every changed file docs or markdown?" in names and "Runner labels" in names
+          and names.index("Is every changed file docs or markdown?") < names.index("Runner labels")
+          and len(rl) == 1 and "steps.diff.outputs.workflows != 'false'" in rl[0]
+          and 'echo "workflows=$workflows"\n          } >> "$GITHUB_OUTPUT"' in text,
+          "M20b v1.75: the runner-label lint follows the diff step and skips only when no workflow file changed")
     check('elif [ "$EVENT" = pull_request ] && [ -n "$HOLD" ]; then' in text and text.count("verdict=held") == 1,
           "M20a the guard sets held on a pull_request only")
     # automerge.yml is published, but a checkout without it (a fork that
