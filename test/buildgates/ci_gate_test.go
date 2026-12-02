@@ -190,7 +190,8 @@ const nightlyIf = `github.event_name == 'schedule' || github.event_name == 'work
 const notDraft = `!github.event.pull_request.draft`
 
 // notHeld skips a job on a run preflight held (ci-template v1.67), whose CI
-// Gate passes as HELD before it checks any job.
+// Gate reports HELD in its own step before it checks any job (v1.70: a pass
+// only under the merge queue).
 const notHeld = `needs.preflight.outputs.verdict != 'held'`
 
 // draftFullTierIf is fullTierIf with the v1.26 draft guard.
