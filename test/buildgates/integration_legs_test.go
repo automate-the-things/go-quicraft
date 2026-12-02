@@ -1,6 +1,8 @@
 package buildgates
 
 import (
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -68,12 +70,16 @@ func TestIntegrationRunsInParallelLegs(t *testing.T) {
 		}
 	}
 	legs := map[string]string{}
+	incs := map[string]map[string]string{}
 	for _, inc := range it.Strategy.Matrix.Include {
 		legs[inc["shard"]] = inc["walsync"]
+		incs[inc["shard"]] = inc
 	}
+	checkLinSplit(t, incs["walsync-lin-a"], incs["walsync-lin-b"])
 	for leg, pkgs := range map[string]string{
-		"walsync-lin": "./test/integration/linearizability/...",
-		"walsync-e2e": "./test/integration/e2e",
+		"walsync-lin-a": "./test/integration/linearizability/...",
+		"walsync-lin-b": "./test/integration/linearizability/...",
+		"walsync-e2e":   "./test/integration/e2e",
 	} {
 		if legs[leg] != pkgs {
 			t.Errorf("integration matrix leg %s runs WAL-sync on %q, want %q", leg, legs[leg], pkgs)
@@ -93,6 +99,12 @@ func TestIntegrationRunsInParallelLegs(t *testing.T) {
 	if env["WALSYNC_PKGS"] != "${{ matrix.walsync }}" {
 		t.Errorf("the run step's WALSYNC_PKGS is %q, want the matrix value through env", env["WALSYNC_PKGS"])
 	}
+	if env["IT_RUN"] != "${{ matrix.walsync_run }}" || env["IT_SKIP"] != "${{ matrix.walsync_skip }}" {
+		t.Errorf("the run step's IT_RUN/IT_SKIP are %q/%q, want the matrix walsync_run/walsync_skip through env", env["IT_RUN"], env["IT_SKIP"])
+	}
+	if !regexp.MustCompile(`(?m)^\s*make integration-test-walsync .*IT_RUN="\$IT_RUN" IT_SKIP="\$IT_SKIP"`).MatchString(run) {
+		t.Error(`the WAL-sync legs do not pass IT_RUN="$IT_RUN" IT_SKIP="$IT_SKIP" to make integration-test-walsync`)
+	}
 	if !regexp.MustCompile(`(?m)^\s*make integration-test-walsync .*IT_PKGS="\$WALSYNC_PKGS"`).MatchString(run) {
 		t.Error("the WAL-sync legs do not run make integration-test-walsync on $WALSYNC_PKGS")
 	}
@@ -107,5 +119,63 @@ func TestIntegrationRunsInParallelLegs(t *testing.T) {
 	}
 	if !strings.Contains(mk, "$(if $(filter 1,$(IT_WALSYNC)),if [ $$status -eq 0 ]; then :; $(IT_WALSYNC_RUN) fi;)") {
 		t.Error("integration-test does not gate IT_WALSYNC_RUN on IT_WALSYNC")
+	}
+	if !strings.Contains(mk, "IT_WALSYNC_FILTER = $(if $(strip $(IT_RUN)), -run '$(IT_RUN)')$(if $(strip $(IT_SKIP)), -skip '$(IT_SKIP)')") {
+		t.Error("the Makefile's IT_WALSYNC_FILTER no longer turns IT_RUN/IT_SKIP into -run/-skip")
+	}
+	if !strings.Contains(mk, "$(IT_WALSYNC_COMPOSE)$(IT_WALSYNC_FILTER) $(IT_WALSYNC_LIN)") {
+		t.Error("the linearizability WAL-sync pass does not apply IT_WALSYNC_FILTER")
+	}
+}
+
+// linPkgDir is the package the walsync-lin-a and walsync-lin-b legs split.
+const linPkgDir = "../integration/linearizability"
+
+// checkLinSplit pins that the two linearizability WAL-sync legs partition the
+// package's tests: leg a runs -run R, leg b runs -skip R with the same R, so
+// every top-level test, a new one included, runs in exactly one leg. R must
+// select some but not all of the package's tests, so neither leg is empty.
+func checkLinSplit(t *testing.T, a, b map[string]string) {
+	t.Helper()
+	if a == nil || b == nil {
+		t.Fatal("the integration matrix lacks the walsync-lin-a or walsync-lin-b leg")
+	}
+	re := a["walsync_run"]
+	if re == "" || a["walsync_skip"] != "" {
+		t.Fatalf("walsync-lin-a has walsync_run %q, walsync_skip %q: want a -run regex and no -skip", re, a["walsync_skip"])
+	}
+	if b["walsync_skip"] != re || b["walsync_run"] != "" {
+		t.Fatalf("walsync-lin-b has walsync_skip %q, walsync_run %q: want -skip %q (leg a's regex) and no -run, so the legs are complements",
+			b["walsync_skip"], b["walsync_run"], re)
+	}
+	if !strings.HasPrefix(re, "^") || strings.Contains(re, "/") {
+		t.Fatalf("the split regex %q must be anchored with ^ and name top-level tests only (no /)", re)
+	}
+	rx, err := regexp.Compile(re)
+	if err != nil {
+		t.Fatalf("the split regex %q does not compile: %v", re, err)
+	}
+
+	entries, err := os.ReadDir(linPkgDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", linPkgDir, err)
+	}
+	testFunc := regexp.MustCompile(`(?m)^func (Test\w*)\(t \*testing\.T\)`)
+	var inA, inB []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		src := readRepoFile(t, filepath.Join(linPkgDir, e.Name()))
+		for _, m := range testFunc.FindAllStringSubmatch(src, -1) {
+			if rx.MatchString(m[1]) {
+				inA = append(inA, m[1])
+			} else {
+				inB = append(inB, m[1])
+			}
+		}
+	}
+	if len(inA) == 0 || len(inB) == 0 {
+		t.Errorf("the split regex %q leaves a leg empty: leg a %v, leg b %v", re, inA, inB)
 	}
 }
