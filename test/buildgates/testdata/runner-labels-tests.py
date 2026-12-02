@@ -432,8 +432,11 @@ SAME_PR = "(github.event_name == 'pull_request' && github.event.pull_request.hea
 PRE66 = PRE65.replace(MAIN_FMT, "'ubuntu-latest' || ").replace(
     SAME_PR, SAME_PR[:-1] + " || github.event_name == 'merge_group')")
 PRE66_LINE = f"    runs-on: {PRE66}   # v1.66\n"
-if PRE_TEXT.count(PRE66_LINE) != 1:
-    fatal("ci.yml's preflight runs-on is not the v1.66 form (the main-only clause ubuntu-latest and merge_group placed as a same-repository pull request, under balanced), exactly once")
+# v1.76: the template's preflight runs on ubuntu-latest; PRE66 stays as a
+# synthetic case for parts F, K and L.
+PRE76_LINE = "    runs-on: ubuntu-latest   # v1.76\n"
+if PRE_TEXT.count(PRE76_LINE) != 1:
+    fatal("ci.yml's preflight runs-on is not the v1.76 form (ubuntu-latest), exactly once")
 if "vars.CI_MAIN_RUNNER_LABEL)" in PRE66 or "format(" in PRE66:
     fatal("the v1.66 form still reads CI_MAIN_RUNNER_LABEL's value")
 case("F1 ci.yml: preflight's runs-on passes, unset and set to the fallback",
@@ -567,7 +570,7 @@ case("J2 ci.yml: the v1.52 preflight runs-on passes under pull_request and pull_
                    job(PRE, name="preflight"))}, 0, ["OK:"])
 CI_TEXT = WORKFLOW.read_text()
 case("J3 this repository's ci.yml with preflight's v1.49 runs-on fails (c), for the fork alone",
-     {"ci.yml": CI_TEXT.replace(PRE66_LINE, f"    runs-on: {PRE_UNGUARDED}   # v1.49\n")}, 1,
+     {"ci.yml": CI_TEXT.replace(PRE76_LINE, f"    runs-on: {PRE_UNGUARDED}   # v1.49\n")}, 1,
      ["ci.yml:preflight: (c)", FORK_PR_NOTE], ["ci.yml:lint:", "ci.yml:image:", "ci.yml:ci-gate:"])
 case("J4 a selection job that routes a fork's head to the pool itself fails (c) under pull_request",
      {"ci.yml": wf(PR_ON, job("${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && "
@@ -625,7 +628,7 @@ selection_case("J5 this repository's ci.yml: every job runs on ubuntu-latest for
 # pull request only with the pool balanced and CI_PREFLIGHT_RUNS_ON unset
 # (v1.66 unchanged: the main-only labels change a push to main alone).
 selection_case("J6 this repository's ci.yml: a same-repository pull request: preflight bigdisk only when balanced, the rest the selection's default and overflow",
-               "o/r", lambda n, sel, l: l == (["ubuntu-latest"] if (n == "preflight" and sel not in ("bal-unset", "bal-main"))
+               "o/r", lambda n, sel, l: l == (["ubuntu-latest"] if n == "preflight"   # v1.76: ubuntu-latest in every state
                                              or sel in ("set", "main-set", "default") or n not in SELECTION_JOBS else
                                              ["self-hosted", "linux", "x64", "bigdisk"] if n in ("preflight", "ci-gate", "row")
                                              else ["self-hosted", "linux", "x64", "bigdisk-docker"]))
@@ -777,11 +780,11 @@ L_EVENTS = (("push to main", "push", "refs/heads/main", None),
             ("workflow_dispatch on main", "workflow_dispatch", "refs/heads/main", None),
             ("push of another branch", "push", "refs/heads/feature", None),
             ("same-repository pull_request_target", "pull_request_target", "refs/heads/main", "o/r"))
-L_WANT = {  # balanced; every other cell, bal-main and bal-main-set's push to main (v1.66) included, is ubuntu-latest
-    ("bal-unset", "push to main"): BIG, ("bal-unset", "same-repository pull_request"): BIG,
-    ("bal-main", "same-repository pull_request"): BIG,
-    ("bal-unset", "merge_group"): BIG, ("bal-main", "merge_group"): BIG,
-}
+# v1.76: the template's preflight is
+# ubuntu-latest in every state for every event; the v1.66 balanced table
+# (bigdisk for bal-unset/bal-main pushes, same-repository PRs and merge_group)
+# is withdrawn.
+L_WANT = {}
 L_BAD = []
 for sel in NS["PRE_SELS"]:
     for label, ev, ref, head in L_EVENTS:
@@ -790,8 +793,7 @@ for sel in NS["PRE_SELS"]:
         if got != want:
             L_BAD.append(f"{sel}, {label}: {got}, wanted {want}")
 L_OK = PRE_RO is not None and len(NS["PRE_SELS"]) == 8 and not L_BAD
-print(f"{'PASS' if L_OK else 'FAIL'}: N6 this repository's preflight: hosted on every event with CI_RUNNER_POOL unset; "
-      f"balanced, bigdisk where v1.65 had it and ubuntu-latest for a push to main with the main-only labels set; merge_group as a same-repository pull request, hosted without balanced")
+print(f"{'PASS' if L_OK else 'FAIL'}: N6 this repository's preflight (v1.76): ubuntu-latest on every event in every CI_RUNNER_POOL and CI_PREFLIGHT_RUNS_ON state")
 if not L_OK:
     FAILS += 1
     print("  " + "; ".join(L_BAD or ["preflight's runs-on not read"]))
@@ -819,7 +821,7 @@ try:
                 if got is None or (val and any(val in g for g in got)):
                     L7_BAD.append(f"{val!r}, {sel}, {label}: {got}")
                 if sel in ("bal-main", "bal-main-set") and label == "push to main":
-                    want = (BIG if sel == "bal-main" else HOSTED) if val == "" else HOSTED
+                    want = HOSTED   # v1.76: ubuntu-latest in every state
                     if got != want:
                         L7_BAD.append(f"{val!r}, {sel}, push to main: {got}, wanted {want}")
                 if label != "push to main" and got != L_WANT.get((sel, label), HOSTED):
@@ -835,7 +837,7 @@ finally:
     NS["MAIN_SET"].update(SAVED)
 L7_OK = PRE_RO is not None and not L7_BAD and seen
 print(f"{'PASS' if L7_OK else 'FAIL'}: L7 a hostile CI_MAIN_RUNNER_LABEL ({', '.join(repr(v) for v in HOSTILE)}) never reaches "
-      f"preflight's labels; a push to main is ubuntu-latest when it is set, and the v1.65 form would have spliced it")
+      f"preflight's labels; a push to main is ubuntu-latest (v1.76), and the v1.65 form would have spliced it")
 if not L7_OK:
     FAILS += 1
     print("  " + "; ".join(L7_BAD or [f"the v1.65 form gave {old} for 'x\",\"gpu': the check does not see the defect"]))

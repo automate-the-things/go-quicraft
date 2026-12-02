@@ -116,21 +116,37 @@ def main():
           "M6 CI_FULL_TIER is true on merge_group: the full gate set")
 
     pre = re.search(r"\n  preflight:\n(.*?)\n  [a-z]", text, re.S)
-    # v1.65: ubuntu-latest unless CI_RUNNER_POOL is balanced; balanced, the v1.63
-    # expression, which names no merge_group, so a queue run stays hosted
-    # (runner-labels-tests.py part L evaluates it event by event). v1.66: the
-    # same, with ubuntu-latest for a push to main with the main-only labels set,
-    # and merge_group named once, beside the same-repository
-    # pull request, so a balanced queue run is placed as that pull request is.
-    ro = pre and re.search(r"\n    runs-on: \$\{\{ vars\.CI_RUNNER_POOL == 'balanced' && \((.*)\) \|\| 'ubuntu-latest' \}\}   # v1\.66\n",
-                           pre.group(1))
-    check(ro is not None and ro.group(1).count("merge_group") == 1
-          and "github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'merge_group')" in ro.group(1)
-          and ro.group(1).endswith("|| 'ubuntu-latest'"),
-          "M7 preflight runs on ubuntu-latest on every event without CI_RUNNER_POOL=balanced; balanced, merge_group is placed as a same-repository pull request")
+    # v1.76: preflight runs on
+    # ubuntu-latest on every event; the v1.65/v1.66 balanced placement is
+    # withdrawn, so no form of it and no CI_PREFLIGHT_RUNS_ON read is left.
+    ro = pre and re.findall(r"\n    runs-on: (.*)\n", pre.group(1))
+    check(ro == ["ubuntu-latest   # v1.76"],
+          f"M7 preflight runs on ubuntu-latest on every event, merge_group included: {ro}")
     code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
-    check(code.count("vars.CI_PREFLIGHT_RUNS_ON") == 1 and ro is not None and "vars.CI_PREFLIGHT_RUNS_ON" in ro.group(1),
-          "M8 CI_PREFLIGHT_RUNS_ON is read again, only in preflight's balanced branch")
+    check("vars.CI_PREFLIGHT_RUNS_ON" not in code,
+          "M8 CI_PREFLIGHT_RUNS_ON is read nowhere (CI_RUNNER_POOL stays in the selection step for the later jobs)")
+
+    # v1.76: a ci:full PR runs Integration only when a changed
+    # file matches INTEGRATION_PATTERN; the output is false on no other event.
+    # LOCAL (go-quicraft): INTEGRATION_PATTERN is narrowed to the paths the
+    # integration suites cover (ci.yml's CUSTOMIZE), so M24 checks that it is
+    # set, matches a Go source, go.mod and the harness, and misses docs.
+    integ = re.search(r"\n  integration:\n(?:.*\n)*?    if: \$\{\{ (.*) \}\}\n", text)
+    out = pre and "integration_paths: ${{ steps.diff.outputs.integration_paths }}" in pre.group(1)
+    ip = re.findall(r"\n  INTEGRATION_PATTERN: '([^']*)'\n", text)
+    ip_ok = len(ip) == 1 and all(re.search(ip[0], f) for f in (
+        "pkg/raft.go", "go.mod", "contrib/dragonboat/go.sum", "test/integration/e2e/testdata/x.json",
+        "Makefile", "build/docker/devcontainer/compose.yaml", ".github/workflows/ci.yml")) \
+        and not any(re.search(ip[0], f) for f in ("README.md", "docs/guide.md", "CHANGELOG.md"))
+    check(integ is not None and integ.group(1).endswith("&& needs.preflight.outputs.integration_paths != 'false'") and out
+          and ip_ok,
+          f"M24 integration needs preflight's integration_paths, and INTEGRATION_PATTERN covers the integration inputs, not docs: {ip}")
+    diff = pre and re.search(r"integration_paths=true\n(.*?)\n          fi\n          if \[", pre.group(1), re.S)
+    check(diff is not None and diff.group(1).lstrip().startswith('if [ "$EVENT" = pull_request ] && [ "$CI_FULL_LABEL" = true ]; then')
+          and diff.group(1).count("integration_paths=false") == 1,
+          "M24a integration_paths turns false only on a ci:full pull_request whose read, non-empty diff misses the pattern")
+    check('elif [ "$3" = full ] && [ "${PULL}" = true ] && [ "${INTEGRATION_SEL}" != true ]; then' in text,
+          "M24b CI Gate passes a skipped full job only on a pull request without integration paths")
 
     gate = re.search(r"\n  ci-gate:\n(?:.*\n)*?    if: \$\{\{ (.*) \}\}\n", text)
     check(gate is not None, "M9 the ci-gate if: is found")
@@ -154,9 +170,18 @@ def main():
     # LOCAL (#1302, #1250): the diff step starts every run docs_only=false and
     # clusterproof=true and narrows them only inside the pull_request branch, so
     # a merge_group run keeps both: the full gate set, clusterproof included.
-    diff = re.search(r"\n          docs_only=false lint_gates=true\n"
-                     r"          clusterproof=true[^\n]*\n"
+    # v1.76: clusterproof=true now precedes the template's v1.76 comment and
+    # its `docs_only=false lint_gates=true integration_paths=true` line, and
+    # the ci:full-only integration_paths branch sets neither output.
+    diff = re.search(r"\n          clusterproof=true[^\n]*\n"
+                     r"(?:          #[^\n]*\n)*"
+                     r"          docs_only=false lint_gates=true integration_paths=true\n"
+                     r"          if \[ \"\$EVENT\" = pull_request \] && \[ \"\$CI_FULL_LABEL\" = true \]; then\n"
+                     r"(?:            [^\n]*\n)*?"
+                     r"          fi\n"
                      r"          if \[ \"\$EVENT\" = pull_request \] && \[ \"\$CI_FULL_LABEL\" != true \]; then\n", text)
+    check(diff is not None and "docs_only=true" not in diff.group(0) and "clusterproof=false" not in diff.group(0),
+          "M15 LOCAL: the ci:full integration_paths branch narrows neither docs_only nor clusterproof")
     check(diff is not None, "M15 LOCAL: a queue run keeps docs_only=false and clusterproof=true (narrowed on pull_request only)")
 
     # v1.67: the tier split.

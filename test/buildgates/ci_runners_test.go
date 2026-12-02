@@ -55,13 +55,12 @@ var credentialJob = struct{ file, job string }{"code-review.yml", "review"}
 // hostedOnlyWorkflows are the workflows in which no job is waived.
 var hostedOnlyWorkflows = []string{"ci.yml", "release.yml"}
 
-// The ci-template v1.54 runs-on expressions, preflight's as of v1.66.
-// Preflight is hostedRunner unless the repository variable CI_RUNNER_POOL is
-// `balanced`; then it takes the v1.66 expression: hostedRunner on a push to
-// main when the main-only labels are set (preflight's selection step then
-// sends the other jobs to them), otherwise CI_PREFLIGHT_RUNS_ON or bigdisk for
-// a push to main, a same-repository pull request and a merge-queue build, so
-// a fork's head stays on hostedRunner.
+// The ci-template v1.54 runs-on expressions. preflightRunsOn is the
+// withdrawn v1.66 preflight expression (CI_RUNNER_POOL=balanced placing a
+// push to main, a same-repository pull request and a merge-queue build on
+// CI_PREFLIGHT_RUNS_ON or bigdisk); since ci-template v1.76 preflight runs on
+// hostedRunner on every event, so the expression is kept only as a
+// regression a mutation puts back.
 // The image jobs and CI Gate read the runs-on JSON that preflight's runner
 // selection step writes, hostedRunner unless it picks the self-hosted pool.
 // The preflight step `Runner labels (ruling 633)` checks what each can pick.
@@ -72,10 +71,9 @@ const (
 )
 
 // ciRunnerSelection maps each ci.yml job the template gives a runner
-// selection to its runs-on expression; every other ci.yml job runs on
-// hostedRunner.
+// selection to its runs-on expression; every other ci.yml job, preflight
+// included since ci-template v1.76, runs on hostedRunner.
 var ciRunnerSelection = map[string]string{
-	"preflight":          preflightRunsOn,
 	"lint":               dockerRunsOn,
 	"image":              dockerRunsOn,
 	"unit":               dockerRunsOn,
@@ -283,6 +281,7 @@ func TestRunnerProblems(t *testing.T) {
 		{"another job's selection", ci("lint", gateRunsOn), "ci.yml job lint runs on an expression"},
 		{"preflight's expression on another job", ci("ci-gate", preflightRunsOn), "ci.yml job ci-gate runs on an expression"},
 		{"a selection with another overflow label", ci("image", strings.Replace(dockerRunsOn, "'bigdisk'", "'release'", 1)), "ci.yml job image runs on an expression"},
+		{"preflight's withdrawn v1.66 balanced expression put back", ci("preflight", preflightRunsOn), "ci.yml job preflight runs on an expression"},
 		{"preflight's fork clause dropped", ci("preflight", strings.Replace(preflightRunsOn, "((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'merge_group') && ", "", 1)), "ci.yml job preflight runs on an expression"},
 		{"a waived selection", ci("lint", dockerRunsOn+"  "+selfHostedWaiver+"oversize: measured 40 GB of disk"), "ci.yml job lint carries a self-hosted waiver"},
 		{"a selection job put back on the hosted runner is allowed", ci("lint", hostedRunner), ""},

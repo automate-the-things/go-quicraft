@@ -205,6 +205,12 @@ const docsOnlySkip = `needs.preflight.outputs.docs_only != 'true'`
 // docs-only skip.
 const guardedFullTierIf = draftFullTierIf + ` && ` + guardRun + ` && ` + docsOnlySkip
 
+// integrationFullTierIf is the integration job's condition as of ci-template
+// v1.76: guardedFullTierIf, and on a ci:full pull request a changed file
+// matching INTEGRATION_PATTERN (preflight's integration_paths, never false
+// off a pull request).
+const integrationFullTierIf = guardedFullTierIf + ` && needs.preflight.outputs.integration_paths != 'false'`
+
 // draftGateFail is the line that makes ci-gate fail on a draft, so no skipped
 // draft run reads as passed.
 const draftGateFail = `if [ "${DRAFT}" = true ]; then`
@@ -325,7 +331,7 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 		cond, hasIf := jobCondition(job)
 		switch tiers[j] {
 		case "full":
-			if cond != fullTierIf && cond != draftFullTierIf && cond != guardedFullTierIf {
+			if cond != fullTierIf && cond != draftFullTierIf && cond != guardedFullTierIf && cond != integrationFullTierIf {
 				t.Errorf("job %q is tagged full in %s but lacks `if: ${{ %s }}` (or its v1.26 draft-guarded form, with the verdict and docs-only terms)", j, gateJobName, fullTierIf)
 			}
 		case "nightly":
