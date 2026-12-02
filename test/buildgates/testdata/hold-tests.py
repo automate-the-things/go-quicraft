@@ -273,7 +273,12 @@ def main():
     rc, out = run_gate({"preflight": "success"}, "run", "true")
     check(rc != 0 and "HELD" not in out, f"C9 a run verdict with every job skipped does not pass as HELD: rc={rc}")
 
-    restart_cases(open(AUTOMERGE).read())
+    # automerge.yml is export-ignored: a published export has none, and its
+    # restart cases (R0-R21) run only where the file is present.
+    if os.path.exists(AUTOMERGE):
+        restart_cases(open(AUTOMERGE).read())
+    else:
+        print("skip R0-R21: .github/workflows/automerge.yml is absent (a published export)")
 
 
 FAKE_GH = r"""#!/bin/bash
