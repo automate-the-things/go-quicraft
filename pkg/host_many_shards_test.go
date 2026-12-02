@@ -127,9 +127,24 @@ func manyShardsRecord(ctx context.Context, t *testing.T, h *Host, shardID uint64
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	v, err := h.SyncRead(ctx, shardID, nil)
-	if err != nil {
-		t.Fatalf("SyncRead(%d): %v", shardID, err)
+	// A leader known right after a restart may not have committed an entry
+	// in its term yet; its read index clears on its own, so retry the
+	// temporary errors until the context ends.
+	var v any
+	var err error
+	for {
+		v, err = h.SyncRead(ctx, shardID, nil)
+		if err == nil {
+			break
+		}
+		if !Temporary(err) {
+			t.Fatalf("SyncRead(%d): %v", shardID, err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("SyncRead(%d): context ended (%v); last error: %v", shardID, ctx.Err(), err)
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 	rec, ok := v.([]manyShardsApplied)
 	if !ok {
