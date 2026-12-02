@@ -561,6 +561,14 @@ def gate_routes(files=ROLLOUT, events=BY_TENANT, reviews=OK_REVIEWS, rv_code=200
             ["/pulls/7", 200, json.dumps(pr)]]
 
 
+def final_read_hold(routes, hold=True, reads=3):
+    # LOCAL (go-quicraft): the live PR reads before config_only's final one see no hold; that final read (and any
+    # later) carries needs-owner when hold is set.
+    last = live_pr(labels=("ci", "code-review", "task:ready") + (("needs-owner",) if hold else ()))
+    return [r for r in routes if r[0] != "/pulls/7"] + [
+        ["/pulls/7", "seq", [[200, json.dumps(live_pr())]] * (reads - 1) + [[200, json.dumps(last)]]]]
+
+
 def section_g(src, env):
     rjob = job(src, "review")
     genv = dict(env, REVIEWER=REVIEWER, EVENT_SHA=HEAD, BASE_SHA=BASE, BASE_REF="main", GITHUB_RUN_ID="77",
@@ -597,6 +605,13 @@ def section_g(src, env):
                   f"G2 {name} gate: {what}: the normal path, which fails without a Codex approval (rc={rc})")
         rc, out, reqs, _ = run_fake(script, gate_routes(pr=live_pr(labels=("ci", "needs-owner"))), genv)
         check(rc == 3 and "on hold (needs-owner)" in out, f"G3 {name} gate: a config-only PR under needs-owner is held (rc={rc})")
+        # LOCAL (go-quicraft): needs-owner added after the gate's hold check, seen only by config_only's final live read.
+        rc, out, reqs, _ = run_fake(script, final_read_hold(gate_routes()), genv)
+        check(rc != 0 and "config-only change" not in out and "on hold (needs-owner)" not in out,
+              f"G5 {name} gate: needs-owner only on the final live read: no config-only exemption (rc={rc}, {tail(out, -200)})")
+        rc, out, reqs, _ = run_fake(script, final_read_hold(gate_routes(), hold=False), genv)
+        check(rc == 0 and f"config-only change, approved by {TENANT}" in out,
+              f"G5 {name} gate: the same reads without the hold still exempt (rc={rc}, {tail(out, -200)})")
         rc, out, reqs, _ = run_fake(script, gate_routes(reviews=[review(REVIEWER)], events=[labeled(APP, "ci")]),
                                     dict(genv, HEAD_REF="row/12-x"))
         check(rc == 0 and "config-only change" not in out and f"{REVIEWER} approved {HEAD}" in out,
@@ -617,6 +632,13 @@ def section_q(src, env):
               f"Q2 the queue job, {what}: needs the Codex approval, fails (rc={rc})")
     rc, out, reqs, _ = run_fake(q, gate_routes(pr=live_pr(labels=("ci", "needs-owner"))), qenv)
     check(rc == 3 and "needs-owner" in out, f"Q3 the queue job holds a config-only PR under needs-owner (rc={rc})")
+    # LOCAL (go-quicraft): needs-owner seen only by config_only's final live read (the job's 2nd PR read).
+    rc, out, reqs, _ = run_fake(q, final_read_hold(gate_routes(), reads=2), qenv)
+    check(rc != 0 and "config-only change" not in out,
+          f"Q4 the queue job, needs-owner only on the final live read: no config-only exemption (rc={rc}, {tail(out, -200)})")
+    rc, out, reqs, _ = run_fake(q, final_read_hold(gate_routes(), hold=False, reads=2), qenv)
+    check(rc == 0 and f"config-only change, approved by {TENANT}" in out,
+          f"Q4 the queue job, the same reads without the hold still exempt (rc={rc}, {tail(out, -200)})")
 
 
 def section_u(src, v, ev):

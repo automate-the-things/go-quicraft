@@ -5258,8 +5258,9 @@ jobs:
                   jq -sr --arg h "$2" "{pr: .[0], reviews: .[1], head: \$h} | $CONFIG_ONLY_APPROVER" 2>/dev/null) || return 1
             [ -n "$who" ] && [ "$who" != null ] || return 1
             live=$(co_get "/pulls/$1") || return 1
+            # LOCAL (go-quicraft): a needs-owner hold on this final live read refuses the exemption.
             printf '%s\n%s\n%s\n' "$live" "$files" "$tl" |
-              jq -se --arg h "$2" "{pr: .[0], files: .[1], events: .[2]} | .pr.head.sha == \$h and ($CONFIG_ONLY_PR) == true" >/dev/null 2>&1 ||
+              jq -se --arg h "$2" "{pr: .[0], files: .[1], events: .[2]} | .pr.head.sha == \$h and ($CONFIG_ONLY_PR) == true and ([.pr.labels[]?.name] | index(\"needs-owner\")) == null" >/dev/null 2>&1 ||
               return 1
             printf '%s\n' "$who"
           }
@@ -6593,8 +6594,9 @@ jobs:
                   jq -sr --arg h "$2" "{pr: .[0], reviews: .[1], head: \$h} | $CONFIG_ONLY_APPROVER" 2>/dev/null) || return 1
             [ -n "$who" ] && [ "$who" != null ] || return 1
             live=$(co_get "/pulls/$1") || return 1
+            # LOCAL (go-quicraft): a needs-owner hold on this final live read refuses the exemption.
             printf '%s\n%s\n%s\n' "$live" "$files" "$tl" |
-              jq -se --arg h "$2" "{pr: .[0], files: .[1], events: .[2]} | .pr.head.sha == \$h and ($CONFIG_ONLY_PR) == true" >/dev/null 2>&1 ||
+              jq -se --arg h "$2" "{pr: .[0], files: .[1], events: .[2]} | .pr.head.sha == \$h and ($CONFIG_ONLY_PR) == true and ([.pr.labels[]?.name] | index(\"needs-owner\")) == null" >/dev/null 2>&1 ||
               return 1
             printf '%s\n' "$who"
           }
@@ -7271,8 +7273,9 @@ jobs:
                   jq -sr --arg h "$2" "{pr: .[0], reviews: .[1], head: \$h} | $CONFIG_ONLY_APPROVER" 2>/dev/null) || return 1
             [ -n "$who" ] && [ "$who" != null ] || return 1
             live=$(co_get "/pulls/$1") || return 1
+            # LOCAL (go-quicraft): a needs-owner hold on this final live read refuses the exemption.
             printf '%s\n%s\n%s\n' "$live" "$files" "$tl" |
-              jq -se --arg h "$2" "{pr: .[0], files: .[1], events: .[2]} | .pr.head.sha == \$h and ($CONFIG_ONLY_PR) == true" >/dev/null 2>&1 ||
+              jq -se --arg h "$2" "{pr: .[0], files: .[1], events: .[2]} | .pr.head.sha == \$h and ($CONFIG_ONLY_PR) == true and ([.pr.labels[]?.name] | index(\"needs-owner\")) == null" >/dev/null 2>&1 ||
               return 1
             printf '%s\n' "$who"
           }
