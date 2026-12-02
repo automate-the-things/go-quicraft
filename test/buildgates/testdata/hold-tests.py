@@ -30,6 +30,9 @@ steps themselves under bash:
           owner hold failed once needs-owner is removed (hold, remove,
           resume); a run in flight, green or failed for another reason, a
           PR labelled again and a moved head are left alone.
+  K13-K23 LOCAL (go-quicraft): a label removed while that run is still in
+          flight: the run's own completion (automerge subscribes to Code
+          Review) re-runs it when the hold is gone, and only then.
 """
 import json
 import os
@@ -409,7 +412,7 @@ HOLD_MSG = "is labelled needs-owner, a hold"
 
 
 def review_restart_cases(am):
-    """K0-K12 (LOCAL (go-quicraft)): restart-held re-runs the Code Review run
+    """K0-K23 (LOCAL (go-quicraft)): restart-held re-runs the Code Review run
     the owner hold failed when needs-owner is removed (hold -> remove -> resume)."""
     name = "Re-run the head's hold-failed Code Review run"
     script = step_script(am, name)
@@ -420,8 +423,9 @@ def review_restart_cases(am):
     step_if = re.search(r"\n      - name: " + re.escape(name) + r"\n        if: (.*)\n", am)
     check(job is not None and "github.event.action == 'unlabeled' &&\n       github.event.label.name == 'needs-owner'" in job.group(1)
           and "actions: write" in job.group(1) and "checks: read" in job.group(1)
-          and step_if is not None and step_if.group(1) == "github.event_name == 'pull_request_target'",
-          "K1 the step runs only on the unlabeled event of needs-owner, with actions: write and checks: read")
+          and step_if is not None
+          and step_if.group(1) == "github.event_name == 'pull_request_target' || github.event.workflow_run.name == 'Code Review'",
+          "K1 the step runs on the unlabeled event of needs-owner and a Code Review completion, with actions: write and checks: read")
     cr = open(CODE_REVIEW).read()
     oh = re.search(r"owner_hold\(\) \{.*?\n          \}\n", cr, re.S)
     check(oh is not None and HOLD_MSG in oh.group(0) and "exit 1" in oh.group(0),
@@ -472,6 +476,50 @@ def review_restart_cases(am):
           f"K11 a refused re-run of a run already re-running is no warning: {out[-300:]}")
     check(not any(c.startswith("POST") and "/cancel" in c for c in calls) and "cancel" not in script,
           "K12 the restart cancels nothing")
+
+    # K13-K23: needs-owner removed while the hold-failed run is still running.
+    on = re.search(r"\n  workflow_run:\n(?:    #.*\n)*    workflows: \[(.*)\]\n    types: \[completed\]\n", am)
+    check(on is not None and [w.strip() for w in on.group(1).split(",")] == ["CI", "Docs", "Code Review"],
+          "K13 automerge subscribes to Code Review completions next to CI and Docs")
+    check(job is not None
+          and "github.event_name == 'workflow_run' && github.event.workflow_run.name == 'Code Review' &&\n"
+              "       github.event.workflow_run.event == 'pull_request_target' &&\n"
+              "       github.event.workflow_run.conclusion == 'failure'))" in job.group(1),
+          "K14 a failed pull_request_target Code Review run reaches restart-held")
+    ci_if = re.search(r"\n      - name: Re-run the head's held CI run\n(?:        #.*\n)*        if: (.*)\n", am)
+    check(ci_if is not None
+          and ci_if.group(1) == "github.event_name == 'pull_request_target' || github.event.workflow_run.name == 'CI'",
+          "K15 a Code Review completion never reaches the CI restart step")
+    merge_if = re.search(r"\n  merge:\n(.*?)\n    runs-on:", am, re.S)
+    check(merge_if is not None
+          and "(github.event_name != 'workflow_run' || github.event.workflow_run.name != 'Code Review') &&" in merge_if.group(1),
+          "K16 a Code Review completion starts no merge sweep")
+
+    def completed(status="completed", conclusion="failure", attempt=1, labels=(), msg=HOLD_MSG):
+        r = routes(msg=msg, pr=live_pr(list(labels)))
+        r[("GET", run_api)] = [(200, {"id": 200, "status": status, "conclusion": conclusion, "run_attempt": attempt}),
+                               (200, {"status": "completed"})]
+        return r
+
+    out, calls = run_restart(script, "pull_request_target", routes(status="in_progress", conclusion=None))
+    check(not reran(calls) and "its completion restarts it" in out,
+          f"K17 needs-owner removed while the run is in progress: no re-run, its completion is left to: {out[-300:]}")
+    out, calls = run_restart(script, "workflow_run", completed(), run_id="200")
+    check(reran(calls) and "re-running hold-failed Code Review run 200" in out
+          and not any(list_api in c for c in calls),
+          f"K18 that run's completion with needs-owner gone is re-run: {out[-300:]}")
+    out, calls = run_restart(script, "workflow_run", completed(labels=["needs-owner"]), run_id="200")
+    check(not reran(calls) and "label needs-owner" in out,
+          f"K19 a completion while the PR still carries needs-owner is not re-run: {out[-300:]}")
+    out, calls = run_restart(script, "workflow_run", completed(msg="found a P1"), run_id="200")
+    check(not reran(calls) and "did not fail on the hold" in out,
+          f"K20 a completion that failed for another reason is not re-run: {out[-300:]}")
+    out, calls = run_restart(script, "workflow_run", completed(status="queued", conclusion=None), run_id="200")
+    check(not reran(calls) and "already re-run" in out, f"K21 a completed run already re-run is not re-run again: {out[-300:]}")
+    out, calls = run_restart(script, "workflow_run", completed(attempt=3), run_id="200")
+    check(not reran(calls) and "attempt 3" in out, f"K22 the completion path stops at the third attempt: {out[-300:]}")
+    out, calls = run_restart(script, "workflow_run", completed(), pr="", run_id="200")
+    check(not reran(calls) and "names no pull request" in out, f"K23 a run naming no PR restarts nothing: {out[-300:]}")
 
 if __name__ == "__main__":
     main()

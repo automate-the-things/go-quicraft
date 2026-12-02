@@ -170,7 +170,9 @@ on:
     types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
   workflow_run:
     # The repository's CI workflow; the documentation repos call theirs Docs.
-    workflows: [CI, Docs]
+    # LOCAL (go-quicraft): and Code Review, whose completion restart-held reads
+    # when needs-owner came off while the hold-failed run was still running.
+    workflows: [CI, Docs, Code Review]
     types: [completed]
   # v10: every 30 minutes, not 10. Across the fleet the 10-minute sweep made
   # most of the Actions queue and starved CI (dept-software#59); PR events and
@@ -207,6 +209,7 @@ jobs:
     # A red train must still be seen, to drop its newest PR.
     if: >-
       github.server_url != 'https://github.com' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.name != 'Code Review') &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' ||
        startsWith(github.event.workflow_run.head_branch, 'merge-train/'))
     runs-on: ubuntu-latest
@@ -903,7 +906,11 @@ jobs:
       ) || (
        github.event_name == 'workflow_run' && github.event.workflow_run.name == 'CI' &&
        github.event.workflow_run.event == 'pull_request' &&
-       (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')))
+       (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')
+      ) || (
+       github.event_name == 'workflow_run' && github.event.workflow_run.name == 'Code Review' &&
+       github.event.workflow_run.event == 'pull_request_target' &&
+       github.event.workflow_run.conclusion == 'failure'))
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -912,6 +919,8 @@ jobs:
       pull-requests: read     # v13.6: the live PR decides
     steps:
       - name: Re-run the head's held CI run
+        # LOCAL (go-quicraft): a Code Review completion is the next step's.
+        if: github.event_name == 'pull_request_target' || github.event.workflow_run.name == 'CI'
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -998,33 +1007,61 @@ jobs:
       # On that event the head's newest Code Review run is re-run when it
       # ended failed on the hold (a failed job's annotation names it), the
       # PR is open on that head and no longer labelled needs-owner. A run
-      # queued, in progress, green or failed for another reason is left alone;
+      # still queued or in progress then is left to its completion: the
+      # failed Code Review run's workflow_run event takes that run through
+      # the same checks, so a label removed mid-run still restarts it. A run
+      # green, failed for another reason, still labelled, or already re-run
+      # is left alone, and the completion path stops at the third attempt;
       # nothing is cancelled.
       - name: Re-run the head's hold-failed Code Review run
-        if: github.event_name == 'pull_request_target'
+        if: github.event_name == 'pull_request_target' || github.event.workflow_run.name == 'Code Review'
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          MAX_ATTEMPT: '3'
         run: |
           set -uo pipefail
-          why="needs-owner removed from #$PR"
           by_hand="re-run Code Review by hand"
-          if ! run=$(gh api "repos/$REPOSITORY/actions/workflows/code-review.yml/runs?event=pull_request_target&head_sha=$HEAD_SHA&per_page=1" \
-                      --jq '.workflow_runs[0] // {} | "\(.id // "-") \(.status // "-") \(.conclusion // "-")"'); then
-            echo "::warning::the Code Review runs of $HEAD_SHA could not be read; $by_hand"
-            exit 0
+          fields='"\(.id // "-") \(.status // "-") \(.conclusion // "-") \(.run_attempt // 1)"'
+          if [ "$EVENT" = workflow_run ]; then
+            why="Code Review run $RUN_ID completed"
+            if [ -z "${PR:-}" ]; then
+              echo "$why: it names no pull request in this repository; nothing to restart"; exit 0
+            fi
+            if ! run=$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID" --jq "$fields"); then
+              echo "::warning::Code Review run $RUN_ID could not be read; $by_hand"
+              exit 0
+            fi
+          else
+            why="needs-owner removed from #$PR"
+            if ! run=$(gh api "repos/$REPOSITORY/actions/workflows/code-review.yml/runs?event=pull_request_target&head_sha=$HEAD_SHA&per_page=1" \
+                        --jq ".workflow_runs[0] // {} | $fields"); then
+              echo "::warning::the Code Review runs of $HEAD_SHA could not be read; $by_hand"
+              exit 0
+            fi
           fi
-          read -r id status conclusion <<<"$run"
+          read -r id status conclusion attempt <<<"$run"
           if [ "$id" = - ]; then
             echo "$why: no Code Review run on $HEAD_SHA, nothing to restart"; exit 0
           fi
           if [ "$status" != completed ]; then
-            echo "$why: Code Review run $id is $status; nothing to restart"; exit 0
+            if [ "$EVENT" = workflow_run ]; then
+              echo "$why: it is $status again (already re-run); nothing to restart"
+            else
+              echo "$why: Code Review run $id is $status; if it fails on the hold, its completion restarts it"
+            fi
+            exit 0
           fi
           if [ "$conclusion" != failure ]; then
             echo "$why: Code Review run $id ended $conclusion; nothing to restart"; exit 0
+          fi
+          if [ "$EVENT" = workflow_run ] && [ "$attempt" -ge "$MAX_ATTEMPT" ]; then
+            echo "::warning::$why: Code Review run $id failed on attempt $attempt; it is not re-run again ($by_hand)"
+            exit 0
           fi
           if ! failed=$(gh api "repos/$REPOSITORY/actions/runs/$id/jobs?per_page=100" \
                           --jq '[.jobs[] | select(.conclusion == "failure") | .id] | map(tostring) | join(" ")'); then
