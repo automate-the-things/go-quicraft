@@ -130,8 +130,9 @@ jobs:
               # v13.7: GitHub leaves pull_requests empty for a fork's PR and
               # at times for its own; the PR is the one open PR whose head is
               # this run's branch at this run's commit.
-              if ! prs=$(gh api --paginate "repos/$REPOSITORY/pulls?state=open&per_page=100" \
-                           --jq '.[] | select(.head.sha == env.HEAD_SHA and .head.ref == env.HEAD_BRANCH) | .number'); then
+              # LOCAL (go-quicraft): standalone jq with --arg, since gh's embedded jq need not see the process environment.
+              if ! prs=$(gh api --paginate "repos/$REPOSITORY/pulls?state=open&per_page=100" |
+                           jq -r --arg sha "$HEAD_SHA" --arg ref "$HEAD_BRANCH" '.[] | select(.head.sha == $sha and .head.ref == $ref) | .number'); then
                 echo "::warning::$why: the open pull requests could not be read; push or re-run CI by hand"
                 exit 0
               fi
