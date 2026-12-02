@@ -82,7 +82,13 @@ later = method == "GET" and urllib.parse.parse_qs(q).get("page", ["1"])[0] != "1
 key = method + " " + path
 if key not in routes and not later:
     key = method + " " + bare
-if key in routes:
+if key in routes and isinstance(routes[key], dict):
+    # {"seq": [[code, resp], ...]}: the n-th call of this exact request gets
+    # the n-th answer, the last one from then on.
+    seq = routes[key]["seq"]
+    n = sum(1 for l in open(LOG).read().splitlines() if l == "%s %s" % (method, path))
+    code, resp = seq[min(n, len(seq)) - 1]
+elif key in routes:
     code, resp = routes[key]
 elif later:
     code, resp = 200, []
@@ -221,6 +227,41 @@ check("C1 land() abandons the train when one of its PRs is held",
       and "abandoning merge-train/1-a: PR 5 is held (label %s)" % label in out
       and "POST /pulls/9/merge" not in calls and "PATCH /pulls/9" in calls,
       "rc=%d\n%s\n%s" % (rc, out, "\n".join(calls)))
+
+# D. the pre-squash re-check re-applies the review requirement: a
+# code-review label added, or the approval dismissed, after the sweep
+# collected the PR stops the squash; nothing changed merges as before.
+def approval(dismissed=False):
+    return {"id": 1, "user": {"login": "rev"}, "state": "APPROVED", "commit_id": "h5",
+            "stale": False, "dismissed": dismissed}
+
+
+CR = [{"name": "code-review"}]
+REVIEWS = "GET /pulls/5/reviews?limit=50&page=1"
+cases = [
+    # name, labels route, reviews route, merges, expected line
+    ("D1 code-review added after collection, no approval: not squashed",
+     {"seq": [[200, []], [200, []], [200, CR]]}, [200, []], False,
+     "PR 5 is not ready (code-review: no current approval on h5); not merging"),
+    ("D2 approval dismissed after collection: not squashed",
+     [200, CR], {"seq": [[200, [approval()]], [200, [approval(dismissed=True)]]]}, False,
+     "PR 5 is not ready (code-review: no current approval on h5); not merging"),
+    ("D3 label and approval unchanged: squashed as before",
+     [200, CR], [200, [approval()]], True, "merged PR 5"),
+    ("D4 the reviews cannot be read at the re-check: not squashed (fail closed)",
+     [200, CR], {"seq": [[200, [approval()]], [500, {}]]}, False,
+     "PR 5 is not ready (its reviews could not be read); not merging"),
+]
+for name, labels, reviews, merges, line in cases:
+    routes = dict(BASE)
+    routes.update(ready_routes(5, "m1", []))
+    routes["GET /issues/5/labels"] = labels
+    routes[REVIEWS] = reviews
+    routes["GET /pulls?state=open&limit=50&page=1"] = [200, [pr(5, "m1")]]
+    rc, out, calls = run(routes, SCRIPT, {"EVENT": "schedule", "PR_FROM_EVENT": ""})
+    merged = "POST /pulls/5/merge" in calls
+    check(name, rc == 0 and merged == merges and line in out,
+          "rc=%d\n%s\n%s" % (rc, out, "\n".join(calls)))
 
 if FAILS:
     print("FAILED: " + ", ".join(FAILS))

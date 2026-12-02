@@ -333,6 +333,23 @@ jobs:
             done
             return 1
           }
+          # LOCAL (go-quicraft): review_recheck pr head -> "ready", or why not.
+          # The readiness pass's own test (has_label, review_verdict) on the
+          # live PR; run in $( ), so a failed read prints no "ready" (fail closed).
+          review_recheck() {
+            local pr=$1 head=$2 author verdict
+            code=$(api GET "/pulls/$pr")
+            [ "$code" = "200" ] || { echo "PR $pr could not be read (HTTP $code)"; return 0; }
+            [ "$(jq -r '.head.sha' /tmp/api.json)" = "$head" ] || { echo "its head moved from $head"; return 0; }
+            author=$(jq -r '.user.login | ascii_downcase' /tmp/api.json)
+            has_label || { echo ready; return 0; }
+            verdict=$(review_verdict) || { echo "its reviews could not be read"; return 0; }
+            case "$verdict" in
+              approved*) echo ready ;;
+              changes)   echo "code-review: changes requested on $head" ;;
+              *)         echo "code-review: no current approval on $head" ;;
+            esac
+          }
           behind() { # pr -> LOCAL (go-quicraft): TRAINS off reports, never trains
             echo "PR $1 is ready but behind $TRAIN_BASE: merge $TRAIN_BASE into the branch"
           }
@@ -455,6 +472,11 @@ jobs:
           merge_or_update() { # pr head base held: a PR behind TRAIN_BASE waits for a train
             # LOCAL (go-quicraft): the hold is read again just before the merge.
             if why=$(held_by "$1"); then echo "PR $1 is held ($why); not merging"; return 0; fi
+            # LOCAL (go-quicraft): the review requirement is read again too: a
+            # code-review label added, or an approval dismissed, after the PR
+            # was collected must not let it merge without a current approval.
+            why=$(review_recheck "$1" "$2")
+            [ "$why" = ready ] || { echo "PR $1 is not ready (${why:-its labels or reviews could not be read}); not merging"; return 0; }
             code=$(squash "$1" "$2")
             case "$code" in
               200|201|204) echo "merged PR $1 ($2) into $3; branch deleted" ;;
