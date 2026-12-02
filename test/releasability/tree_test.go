@@ -36,7 +36,6 @@ var (
 	gitattributesEntries = []string{
 		".github/workflows/revert-red-main.yml export-ignore",
 		".github/workflows/code-review.yml export-ignore",
-		".github/workflows/automerge.yml export-ignore",
 		"/.release-allowed-signers export-ignore",
 	}
 	dockerignoreEntries = []string{

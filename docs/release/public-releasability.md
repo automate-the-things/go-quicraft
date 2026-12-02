@@ -53,24 +53,26 @@ and each such line carries an inline waiver.
 
 ## What is published
 
-Every tracked file is published except four:
+Every tracked file is published except three:
 
 | Path | What it is |
 |---|---|
 | `.github/workflows/revert-red-main.yml` | The private forge's red-main revert driver: part of its SDLC, not the CI template |
 | `.github/workflows/code-review.yml` | The private forge's pull-request review on its own runners (company template, verbatim): part of its SDLC, not the CI template |
-| `.github/workflows/automerge.yml` | The private forge's merge of a ready pull request against its approver list (company template, verbatim): part of its SDLC, not the CI template |
 | `.release-allowed-signers` | The private repository's release trust anchor: the internal principal and its public key |
 
-Nothing a public reader runs calls or reads the three workflows. `make
+Nothing a public reader runs calls or reads the two workflows. `make
 release-alpha` reads the trust anchor from the checkout it runs in by default; a
 maintainer releasing from an export names their own allowed-signers file with
-`RELEASE_ALLOWED_SIGNERS` (Releasing, in `CONTRIBUTING.md`). The four are
+`RELEASE_ALLOWED_SIGNERS` (Releasing, in `CONTRIBUTING.md`). The three are
 `privateWorkflowFiles` in `test/releasability/manifest_test.go`, exact paths.
 
 `CLAUDE.md`, `AGENTS.md` and `.claude/` are no longer tracked. `.serena/` and
 every other workflow under `.github/workflows` are published as they are and
-scanned like everything else.
+scanned like everything else. That includes `.github/workflows/automerge.yml`:
+its restart-held job is the only path that restarts a held CI run when
+`needs-owner` is removed, because `ci.yml` has no `unlabeled` trigger, and it
+reads its approvers, logins and token from repository variables and secrets.
 So they are neutralised the same way as the rest of the tree: no internal host,
 repository number or domain. `.github/dependabot.yml` is published too: it is a
 github.com service file, inert on the private forge.

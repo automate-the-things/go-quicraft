@@ -187,8 +187,8 @@ def main():
           "M20 every preflight step after the guard skips on a held run")
     check('elif [ "$EVENT" = pull_request ] && [ -n "$HOLD" ]; then' in text and text.count("verdict=held") == 1,
           "M20a the guard sets held on a pull_request only")
-    # automerge.yml is export-ignored: a published export has none, and its
-    # checks (M21-M22c) run only where the file is present.
+    # automerge.yml is published, but a checkout without it (a fork that
+    # dropped it) still runs the rest: its checks (M21-M22c) run only where the file is present.
     if os.path.exists(AUTOMERGE):
         automerge_checks()
     else:

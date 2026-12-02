@@ -273,8 +273,8 @@ def main():
     rc, out = run_gate({"preflight": "success"}, "run", "true")
     check(rc != 0 and "HELD" not in out, f"C9 a run verdict with every job skipped does not pass as HELD: rc={rc}")
 
-    # automerge.yml is export-ignored: a published export has none, and its
-    # restart cases (R0-R21) run only where the file is present.
+    # automerge.yml is published, but a checkout without it (a fork that
+    # dropped it) still runs the rest: its restart cases (R0-R21) run only where the file is present.
     if os.path.exists(AUTOMERGE):
         restart_cases(open(AUTOMERGE).read())
     else:
