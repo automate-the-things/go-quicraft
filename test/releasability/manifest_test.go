@@ -35,6 +35,7 @@ const exportIgnoreAttr = "export-ignore"
 var privateWorkflowFiles = []string{
 	".github/workflows/revert-red-main.yml",
 	".github/workflows/code-review.yml",
+	".github/workflows/automerge.yml",
 	".release-allowed-signers",
 }
 

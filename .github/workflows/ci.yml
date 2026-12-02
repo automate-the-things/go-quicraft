@@ -115,11 +115,13 @@
 # v1.61: each push to main gets its own concurrency group, main-push-<sha>, so a later push no longer cancels an earlier commit's run.
 # v1.60: a selection tie goes self-hosted; preflight and the selection go self-hosted only on a push to main or a same-repository pull request (the rule landed in #1207).
 # LOCAL against v1.67 (kept on purpose):
-# - The CUSTOMIZE jobs netfault, errfs, zero-rtt, cross-arch, modules,
-#   contrib-dragonboat and fips, and the LOCAL clusterproof job, keep their
-#   v1.66 `if:` (every non-draft pull request but a docs-only one; CI Gate
-#   checks them as `code`, clusterproof as `clusterproof`). Only the
-#   template's integration job moves to the v1.67 full tier.
+# - The CUSTOMIZE full-tier suites (netfault, errfs, zero-rtt, cross-arch,
+#   modules, contrib-dragonboat, fips) copied CI_FULL_TIER's expression, so
+#   they take the v1.67 one, as integration does (netfault,
+#   contrib-dragonboat and fips also need integration): a pull_request runs
+#   them only with ci:full, and CI Gate checks them as `full`. The LOCAL
+#   clusterproof job keeps its v1.66 `if:` and its `clusterproof` tier: it
+#   runs on a pull request whose files match CLUSTERPROOF_PATTERN (#1302).
 # - The `Runner labels` unset-variable exemption also skips a pull_request
 #   fork head (a fork pull request never reaches the pool), beside the
 #   `not fork_target` term, even in a workflow without the pull_request
@@ -690,8 +692,9 @@
 # >>> CUSTOMIZE (go-quicraft)
 # go-quicraft runs the v1.24 tiers. The pr tier (preflight, image)
 # runs on every event. The full tier (integration, netfault, errfs, zero-rtt,
-# cross-arch, modules, contrib-dragonboat, fips) runs on push to main,
-# nightly, on workflow_dispatch and on a PR labelled ci:full; its jobs carry
+# cross-arch, modules, contrib-dragonboat, fips) runs on push to main, on
+# the merge queue (v1.67), nightly, on workflow_dispatch and on a PR labelled
+# ci:full; its jobs carry
 # CI_FULL_TIER's expression as `if:`. Soak and fuzz-seeds are nightly: the
 # schedule and workflow_dispatch only (m751 (e)). A docs-only PR still runs
 # the releasability scan of the tracked tree (the image job's CUSTOMIZE step
@@ -3376,9 +3379,10 @@ jobs:
     name: Network partitions [build tag quicraft_netfault, toolchain image]
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as integration
     # v1.26: never on a draft PR. v1.29.3, v1.30: only on the schedule
-    # guard's `run`. v1.41 (ruling 742 (2)): every PR, as main; a docs-only
-    # PR skips it, and CI Gate reads it as `code`.
-    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
+    # guard's `run`. v1.67: CI_FULL_TIER's expression, the full tier (a
+    # pull_request only with ci:full); a docs-only PR skips it, and CI Gate
+    # reads it as `full`.
+    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
     needs: [image, integration, preflight]
     timeout-minutes: 90      # hosted runner: a cold toolchain image build, then the suite (6 h cap)
     env:
@@ -3538,10 +3542,11 @@ jobs:
     name: ErrorFS injection [build tag quicraft_errfs, toolchain image]
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as integration
     # v1.26: never on a draft PR. v1.29.3, v1.30: only on the schedule
-    # guard's `run`. v1.41 (ruling 742 (2)): every PR, as main; a docs-only
-    # PR skips it, and CI Gate reads it as `code`.
+    # guard's `run`. v1.67: CI_FULL_TIER's expression, the full tier (a
+    # pull_request only with ci:full); a docs-only PR skips it, and CI Gate
+    # reads it as `full`.
     needs: [preflight]
-    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
+    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
     timeout-minutes: 60      # hosted runner: a cold toolchain image build, then the suite (6 h cap)
     env:
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
@@ -3607,10 +3612,11 @@ jobs:
     name: 0-RTT replay policy [no -race, toolchain image]
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as integration
     # v1.26: never on a draft PR. v1.29.3, v1.30: only on the schedule
-    # guard's `run`. v1.41 (ruling 742 (2)): every PR, as main; a docs-only
-    # PR skips it, and CI Gate reads it as `code`.
+    # guard's `run`. v1.67: CI_FULL_TIER's expression, the full tier (a
+    # pull_request only with ci:full); a docs-only PR skips it, and CI Gate
+    # reads it as `full`.
     needs: [preflight]
-    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
+    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
     timeout-minutes: 60      # hosted runner: a cold toolchain image build, then the suite (6 h cap)
     env:
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
@@ -3749,10 +3755,11 @@ jobs:
     name: Cross-architecture build (${{ matrix.goos }}/${{ matrix.goarch }}, toolchain image)
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as integration
     # v1.26: never on a draft PR. v1.29.3, v1.30: only on the schedule
-    # guard's `run`. v1.41 (ruling 742 (2)): every PR, as main; a docs-only
-    # PR skips it, and CI Gate reads it as `code`.
+    # guard's `run`. v1.67: CI_FULL_TIER's expression, the full tier (a
+    # pull_request only with ci:full); a docs-only PR skips it, and CI Gate
+    # reads it as `full`.
     needs: [preflight]
-    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
+    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
     timeout-minutes: 60      # hosted runner: a cold toolchain image build, then the builds (6 h cap)
     strategy:
       fail-fast: false
@@ -3834,10 +3841,11 @@ jobs:
     name: Nested module build, vet and test [toolchain image]
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as integration
     # v1.26: never on a draft PR. v1.29.3, v1.30: only on the schedule
-    # guard's `run`. v1.41 (ruling 742 (2)): every PR, as main; a docs-only
-    # PR skips it, and CI Gate reads it as `code`.
+    # guard's `run`. v1.67: CI_FULL_TIER's expression, the full tier (a
+    # pull_request only with ci:full); a docs-only PR skips it, and CI Gate
+    # reads it as `full`.
     needs: [preflight]
-    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
+    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
     timeout-minutes: 60      # hosted runner: a cold toolchain image build, then the modules (6 h cap)
     env:
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
@@ -3906,9 +3914,10 @@ jobs:
     name: contrib/dragonboat [unit + integration, toolchain image]
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as integration
     # v1.26: never on a draft PR. v1.29.3, v1.30: only on the schedule
-    # guard's `run`. v1.41 (ruling 742 (2)): every PR, as main; a docs-only
-    # PR skips it, and CI Gate reads it as `code`.
-    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
+    # guard's `run`. v1.67: CI_FULL_TIER's expression, the full tier (a
+    # pull_request only with ci:full); a docs-only PR skips it, and CI Gate
+    # reads it as `full`.
+    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
     needs: [integration, preflight]
     timeout-minutes: 60      # hosted runner: a cold toolchain image build, then the suite (6 h cap)
     env:
@@ -3987,9 +3996,10 @@ jobs:
     name: FIPS [toolchain image]
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as integration
     # v1.26: never on a draft PR. v1.29.3, v1.30: only on the schedule
-    # guard's `run`. v1.41 (ruling 742 (2)): every PR, as main; a docs-only
-    # PR skips it, and CI Gate reads it as `code`.
-    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
+    # guard's `run`. v1.67: CI_FULL_TIER's expression, the full tier (a
+    # pull_request only with ci:full); a docs-only PR skips it, and CI Gate
+    # reads it as `full`.
+    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
     needs: [integration, preflight]
     timeout-minutes: 120     # hosted runner: a cold toolchain image build, then the unsharded fips140=only run (6 h cap)
     env:
@@ -4091,8 +4101,12 @@ jobs:
   # runs: no repository code, no token beyond github.token (contents: read).
   signatures:
     name: Signatures
+    # v1.67 (LOCAL): skips with a held run, so the held run is Preflight and
+    # CI Gate alone and automerge v13.4's `Restart a held CI run` re-runs it
+    # when the hold label comes off.
+    needs: [preflight]
     runs-on: ubuntu-latest
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -4345,15 +4359,15 @@ jobs:
           check soak        "${{ needs.soak.result }}" nightly
           check signatures  "${{ needs.signatures.result }}" pr
           # >>> CUSTOMIZE (go-quicraft)
-          check netfault    "${{ needs.netfault.result }}" code
+          check netfault    "${{ needs.netfault.result }}" full
           # LOCAL (#1302): path-scoped on a pull request.
           check clusterproof "${{ needs.clusterproof.result }}" clusterproof
-          check errfs       "${{ needs.errfs.result }}" code
-          check zero-rtt    "${{ needs.zero-rtt.result }}" code
+          check errfs       "${{ needs.errfs.result }}" full
+          check zero-rtt    "${{ needs.zero-rtt.result }}" full
           check fuzz-seeds  "${{ needs.fuzz-seeds.result }}" nightly
-          check cross-arch  "${{ needs.cross-arch.result }}" code
-          check modules     "${{ needs.modules.result }}" code
-          check contrib-dragonboat "${{ needs.contrib-dragonboat.result }}" code
-          check fips        "${{ needs.fips.result }}" code
+          check cross-arch  "${{ needs.cross-arch.result }}" full
+          check modules     "${{ needs.modules.result }}" full
+          check contrib-dragonboat "${{ needs.contrib-dragonboat.result }}" full
+          check fips        "${{ needs.fips.result }}" full
           # <<< CUSTOMIZE
           exit $BAD

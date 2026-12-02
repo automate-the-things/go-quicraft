@@ -181,13 +181,17 @@ const fullLabelEnv = `contains(github.event.pull_request.labels.*.name, 'ci:full
 
 // pullIf is the Row job's condition (ci-template v1.55, v1.67): a non-draft
 // pull request whose run preflight did not hold. CI Gate checks it as `pull`.
-const pullIf = `github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held'`
+const pullIf = `github.event_name == 'pull_request' && ` + notDraft + ` && ` + notHeld
 
 // nightlyIf is the condition every nightly job carries: schedule and workflow_dispatch only.
 const nightlyIf = `github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'`
 
 // notDraft is the guard that runs no CI for a draft pull request.
 const notDraft = `!github.event.pull_request.draft`
+
+// notHeld skips a job on a run preflight held (ci-template v1.67), whose CI
+// Gate passes as HELD before it checks any job.
+const notHeld = `needs.preflight.outputs.verdict != 'held'`
 
 // draftFullTierIf is fullTierIf with the v1.26 draft guard.
 const draftFullTierIf = fullTierIf + ` && ` + notDraft
@@ -351,8 +355,8 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 			}
 		case "pr":
 			// The v1.26 draft guard, with the schedule guard's verdict, is the
-			// one `if:` a PR-tier job may carry.
-			if hasIf && cond != "" && cond != notDraft {
+			// one `if:` a PR-tier job may carry; v1.67 adds the held skip.
+			if hasIf && cond != "" && cond != notDraft && cond != notDraft+" && "+notHeld {
 				t.Errorf("job %q is PR tier but carries a job-level `if:`; a PR-tier job "+
 					"must run on every event, and %s fails it when skipped", j, gateJobName)
 			}
