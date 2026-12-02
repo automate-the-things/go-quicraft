@@ -3147,7 +3147,7 @@ jobs:
   # Hosted runners: the suite is dealt over IT_SHARDS shards by test-file
   # size (`make it-shard-packages`), each its own compose stack (IT_PROJECT
   # carries the shard) under the same 8g integration cap (compose.yaml).
-  # The WAL-sync pass (#1164) runs as two legs of its own (walsync-lin,
+  # The WAL-sync pass (#1164) runs as legs of its own (walsync-lin-a/-b,
   # walsync-e2e) beside the package shards, not after them in each shard.
   integration:
     name: Integration [integration image, ${{ matrix.shard }}]
@@ -3173,8 +3173,15 @@ jobs:
         walsync: ['']
         include:
           # WAL-sync mode (#1164) as its own legs beside the package shards.
-          - shard: walsync-lin
+          # The linearizability pass is split in two legs on one regex: leg a
+          # runs the soak and kill-restart tests (-run), leg b every other
+          # test (-skip of the same regex), so no test is left unrun.
+          - shard: walsync-lin-a
             walsync: ./test/integration/linearizability/...
+            walsync_run: '^Test(Soak|KillRestart)_'
+          - shard: walsync-lin-b
+            walsync: ./test/integration/linearizability/...
+            walsync_skip: '^Test(Soak|KillRestart)_'
           - shard: walsync-e2e
             walsync: ./test/integration/e2e
     env:
@@ -3292,10 +3299,12 @@ jobs:
         if: ${{ success() && (runner.environment == 'github-hosted' || steps.it-history.outcome == 'success') }}
         env:
           WALSYNC_PKGS: ${{ matrix.walsync }}
+          IT_RUN: ${{ matrix.walsync_run }}
+          IT_SKIP: ${{ matrix.walsync_skip }}
         run: |
           if [ -n "$WALSYNC_PKGS" ]; then
-            echo "integration WAL-sync leg $SHARD: $WALSYNC_PKGS"
-            make integration-test-walsync MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_PROJECT="$IT_PROJECT" IT_IMAGE="$IT_IMAGE" GO_BUILD_TAGS="$GO_BUILD_TAGS" IT_PKGS="$WALSYNC_PKGS"
+            echo "integration WAL-sync leg $SHARD: $WALSYNC_PKGS${IT_RUN:+ -run $IT_RUN}${IT_SKIP:+ -skip $IT_SKIP}"
+            make integration-test-walsync MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_PROJECT="$IT_PROJECT" IT_IMAGE="$IT_IMAGE" GO_BUILD_TAGS="$GO_BUILD_TAGS" IT_PKGS="$WALSYNC_PKGS" IT_RUN="$IT_RUN" IT_SKIP="$IT_SKIP"
           else
             pkgs=$(make -s it-shard-packages SHARD="$SHARD" SHARDS="$IT_SHARDS" | tr '\n' ' ')
             [ -n "${pkgs// /}" ] || { echo "FAIL: integration shard $SHARD of $IT_SHARDS has no packages"; exit 1; }
