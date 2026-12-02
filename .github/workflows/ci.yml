@@ -1614,20 +1614,11 @@ jobs:
           # v1.76: integration_paths is false only on a ci:full PR whose
           # changed files all miss INTEGRATION_PATTERN; any doubt (the diff
           # unread or empty) runs Integration.
-          docs_only=false lint_gates=true gomod=false integration_paths=true
+          docs_only=false lint_gates=true integration_paths=true
           if [ "$EVENT" = pull_request ] && [ "$CI_FULL_LABEL" = true ]; then
             if files=$(git diff --name-only --no-renames "$BASE...$HEAD") && [ -n "$files" ]; then
               printf '%s\n' "$files" | grep -qE "$INTEGRATION_PATTERN" || integration_paths=false
               printf '%s\n' "$files"
-            fi
-          fi
-          # v1.74: gomod is true on a PR whose diff changes a go.mod or go.sum,
-          # ci:full or not, and on a PR whose diff cannot be read.
-          if [ "$EVENT" = pull_request ]; then
-            if ! names=$(git diff --name-only --no-renames "$BASE...$HEAD"); then
-              gomod=true
-            elif printf '%s\n' "$names" | grep -qE '(^|/)go\.(mod|sum)$'; then
-              gomod=true
             fi
           fi
           if [ "$EVENT" = pull_request ] && [ "$CI_FULL_LABEL" != true ]; then
@@ -1640,6 +1631,17 @@ jobs:
               printf '%s\n' "$files" | grep -qE "$LINT_GATES_PATTERN" || lint_gates=false
               printf '%s\n' "$files" | grep -qE "$CLUSTERPROOF_PATTERN" || clusterproof=false   # LOCAL (#1302)
               printf '%s\n' "$files"
+            fi
+          fi
+          # v1.74: gomod is true on a PR whose diff changes a go.mod or go.sum,
+          # ci:full or not, and on a PR whose diff cannot be read. It follows
+          # the ci:full and non-ci:full blocks, which stay adjacent (M15).
+          gomod=false
+          if [ "$EVENT" = pull_request ]; then
+            if ! names=$(git diff --name-only --no-renames "$BASE...$HEAD"); then
+              gomod=true
+            elif printf '%s\n' "$names" | grep -qE '(^|/)go\.(mod|sum)$'; then
+              gomod=true
             fi
           fi
           # v1.75: workflows is false only on a pull_request run whose diff
