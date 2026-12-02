@@ -163,6 +163,20 @@ on:
 permissions:
   contents: read
 
+# LOCAL (go-quicraft): one source, for both jobs, of the hold labels (ci.yml
+# Preflight's `Hold a pull request run` HOLD_LABELS, which a buildgates test
+# pins this to; restart-held's `if:` cannot read env and repeats the list,
+# pinned by the same test) and of the held-run predicate: Preflight and CI
+# Gate succeeded and every other job skipped, so the run built, tested and
+# signed nothing. Input: a run's jobs response ({"jobs": [...]}).
+env:
+  HOLD_LABELS: 'needs-coordinator do-not-finish needs-owner'
+  HELD_RUN_JQ: |
+    .jobs
+    | (map(select(.name | startswith("Preflight"))) | length > 0 and all(.conclusion == "success"))
+      and (map(select(.name == "CI Gate")) | length > 0 and all(.conclusion == "success"))
+      and (map(select((.name | startswith("Preflight") | not) and .name != "CI Gate")) | all(.conclusion == "skipped"))
+
 # Runs queue rather than cancel, so a train is never cut off mid-landing where
 # concurrency is honoured. Gitea may not honour it: see train() for the races.
 concurrency:
@@ -278,6 +292,33 @@ jobs:
             code=$(api GET "/issues/$pr/labels")
             [ "$code" = "200" ] || die "cannot read the labels of PR $pr (HTTP $code)"
             jq -e 'any(.[]; .name == "code-review")' /tmp/api.json >/dev/null
+          }
+          # LOCAL (go-quicraft): a CI Gate that passed as HELD ran no build,
+          # tests or signatures, so its success is not a green CI. Prints why
+          # $pr on $head is held (a hold label, or the head's ci.yml run was
+          # held), or why that cannot be ruled out; prints nothing when it is
+          # not held. A draft never gets here: check() refuses it first.
+          held_reason() {
+            local code l run_id held
+            code=$(api GET "/issues/$pr/labels")
+            [ "$code" = "200" ] || { echo "its labels could not be read (HTTP $code)"; return 0; }
+            for l in $HOLD_LABELS; do
+              if jq -e --arg l "$l" 'any(.[]?; .name == $l)' /tmp/api.json >/dev/null; then
+                echo "it carries the hold label $l"; return 0
+              fi
+            done
+            code=$(api GET "/actions/runs?event=pull_request&head_sha=$head")
+            [ "$code" = "200" ] || { echo "the CI runs of $head could not be read (HTTP $code)"; return 0; }
+            run_id=$(jq -r '[.workflow_runs[]? | select((.path // "") | test("(^|/)ci\\.yml(@|$)"))][0].id // empty' /tmp/api.json) || run_id=
+            [ -n "$run_id" ] || { echo "no ci.yml run was found on $head"; return 0; }
+            code=$(api GET "/actions/runs/$run_id/jobs?limit=100")
+            [ "$code" = "200" ] || { echo "the jobs of CI run $run_id could not be read (HTTP $code)"; return 0; }
+            held=$(jq "$HELD_RUN_JQ" /tmp/api.json) || held=unread
+            case "$held" in
+              false) ;;
+              true) echo "CI run $run_id was held: its CI Gate passed with no build, tests or signatures" ;;
+              *) echo "the jobs of CI run $run_id could not be judged" ;;
+            esac
           }
           review_verdict() { # -> "approved <logins>" | changes | waiting, for $head
             paged "/pulls/$pr/reviews" /tmp/reviews.json
@@ -464,6 +505,12 @@ jobs:
             [ "$state" = "success" ] || {
               echo "CI is not green on $head yet; CI finishing will run this again."
               exit 0; }
+            # LOCAL (go-quicraft): a held CI Gate's success is not green.
+            why=$(held_reason)
+            if [ -n "$why" ]; then
+              echo "PR $pr is held on $head: $why; not merging"
+              exit 0
+            fi
 
             # Read now, after CI, so neither the label nor the reviews can
             # change between the check and the merge call unseen.
@@ -804,7 +851,9 @@ jobs:
   # Preflight and CI Gate successful and every other job skipped. A refused
   # run (CI Gate failed) and a run that ran its jobs are left alone.
   restart-held:
-    timeout-minutes: 5
+    # LOCAL (go-quicraft): 20, not 5: the step waits up to 15 minutes for a
+    # run still in progress.
+    timeout-minutes: 20
     name: Restart a held CI run
     if: >-
       github.server_url == 'https://github.com' &&
@@ -821,6 +870,9 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           LABEL: ${{ github.event.label.name }}
+          # LOCAL (go-quicraft): poll period and limit for a run not completed.
+          POLL_S: '20'
+          WAIT_MAX_S: '900'
         run: |
           set -uo pipefail
           if ! run=$(gh api "repos/$REPOSITORY/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=1" \
@@ -832,13 +884,20 @@ jobs:
           if [ -z "${id:-}" ]; then
             echo "$LABEL removed: no CI run on $HEAD_SHA, nothing to restart"; exit 0
           fi
-          if [ "$status" != completed ]; then
-            echo "$LABEL removed: CI run $id is $status, not held; nothing to restart"; exit 0
-          fi
-          if ! held=$(gh api "repos/$REPOSITORY/actions/runs/$id/jobs?per_page=100" --jq '.jobs
-                | (map(select(.name | startswith("Preflight"))) | length > 0 and all(.conclusion == "success"))
-                  and (map(select(.name == "CI Gate")) | length > 0 and all(.conclusion == "success"))
-                  and (map(select((.name | startswith("Preflight") | not) and .name != "CI Gate")) | all(.conclusion == "skipped"))'); then
+          # LOCAL (go-quicraft): a run still queued or in progress when the
+          # label goes may yet end held (its Preflight read the label): wait
+          # for it, then judge it with the workflow's HELD_RUN_JQ.
+          waited=0
+          while [ "$status" != completed ]; do
+            if [ "$waited" -ge "$WAIT_MAX_S" ]; then
+              echo "::warning::$LABEL removed: CI run $id on $HEAD_SHA is still $status after $((WAIT_MAX_S / 60)) minutes; re-run it by hand if it ends held"
+              exit 0
+            fi
+            sleep "$POLL_S"
+            waited=$((waited + POLL_S))
+            status=$(gh api "repos/$REPOSITORY/actions/runs/$id" --jq '.status // ""') || status="unreadable"
+          done
+          if ! held=$(gh api "repos/$REPOSITORY/actions/runs/$id/jobs?per_page=100" --jq "$HELD_RUN_JQ"); then
             echo "::warning::the jobs of CI run $id could not be read; push or re-run CI by hand"
             exit 0
           fi
