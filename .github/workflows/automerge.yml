@@ -1,0 +1,219 @@
+# automerge v13.7: restarts a pull_request CI run that ci.yml's preflight held
+# (ci-template v1.67 and later) once the hold has cleared. That is its only
+# job. It merges nothing: on GitHub the Main ruleset and GitHub's squash
+# auto-merge merge a PR (sdlc.md §3). The file name and the workflow name
+# `Auto Merge` stay, so the rollout replaces the file in place and status
+# filters that name the workflow keep matching.
+#
+# Triggers, all events and none scheduled: a needs-owner label removed
+# (pull_request_target `unlabeled`) and a CI run completed (workflow_run). A
+# draft marked ready and a push that resolves a conflict start a CI run of
+# their own (ci.yml `ready_for_review` and `synchronize`). The job runs on
+# github.com only, from the base branch's definition, checks out nothing and
+# runs no PR code. It reads no secret and no repository variable.
+#
+# automerge v13.7 (2026-12-01, the Codex review of the ci-template rollout
+# PRs, and the owner's retirement of the private-forge merge path): (a) the
+# private-forge `merge` job is removed with everything only it used: the
+# `*/30` schedule, the merge-train sweep and its timeout, the approver
+# variables (AUTOMERGE_APPROVERS, AUTOMERGE_APPROVERS_ONLY), AGENT_LOGIN,
+# AGENT_DOMAIN, CI_MERGE_QUEUE and the AGENT_TOKEN secret; the `Docs`
+# workflow_run and every pull_request_target type but `unlabeled` went with
+# it. (b) `Restart a held CI run` re-runs a held run only when it is the
+# newest pull_request CI run on its head SHA. Marking a draft ready starts a
+# fresh run; v13.6's completion path then re-ran the older held run, which
+# cancelled the fresh one through the shared concurrency group and replayed
+# its draft payload, so CI Gate failed. Both paths now list the head's CI
+# runs immediately before the re-run and do nothing when a newer one exists,
+# queued, in progress or completed. (c) A completed run whose
+# `pull_requests` is empty (a fork's PR, or GitHub omitting it) no longer
+# stops the restart: the PR is the one open PR whose head is the run's branch
+# at the run's commit; none or several is a notice and no re-run.
+# testdata/hold-tests.py R0-R21a run the step against a fake gh;
+# merge-queue-tests.py M22-M23 read the triggers and jobs.
+# automerge v13.6 (2026-12-01, the Codex review of go-xkms PR #2518): when
+# needs-owner was removed while the held run was still queued or running,
+# nothing restarted it. The job also runs on workflow_run: a completed
+# pull_request CI run is re-run when it was held and the live PR no longer
+# holds it (open, the same head, not a draft, mergeable_state not dirty, no
+# needs-owner). The completion path stops at the third attempt. Each
+# workflow_run run has a concurrency group of its own, so completions never
+# cancel each other's pending runs. The job reads the PR
+# (`pull-requests: read`).
+# automerge v13.5 (2026-12-01, ships with ci-template v1.69): the restart
+# answers needs-owner only.
+# automerge v13.4 (2026-12-01, ships with ci-template v1.67): `Restart a held
+# CI run` re-runs a PR head's held CI run when its hold label is removed.
+name: Auto Merge
+
+on:
+  # Never `pull_request`: a PR could rewrite the job. pull_request_target runs
+  # the base branch's definition; this job never checks out the PR.
+  pull_request_target:
+    types: [unlabeled]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: read
+
+# Each PR's label events share a group, and each completed CI run has its
+# own: GitHub keeps one pending run per group and cancels the older, which
+# would drop a held run's restart.
+concurrency:
+  group: automerge-${{ github.event.pull_request.number || format('ci-run-{0}', github.event.workflow_run.id) }}
+  cancel-in-progress: false
+
+jobs:
+  # v13.4 (ci-template v1.67): a CI run that preflight held for a hold label
+  # starts again when the label comes off. ci.yml takes no `unlabeled` type:
+  # every label removal would start a run that cancels the PR's run in
+  # progress and posts a CI Gate over it. This job re-runs only a held run:
+  # completed, with Preflight successful, every job but Preflight and CI Gate
+  # skipped, and CI Gate's `Report a held run (v1.70)` step run (v13.6; it
+  # fails a held run without the merge queue). A refused run (that step
+  # skipped) and a run that ran its jobs are left alone.
+  # v13.6 (the Codex review of go-xkms #2518): it runs on two events. When
+  # needs-owner is removed, it takes the latest pull_request CI run on the
+  # PR's head; a run still queued or running is left to the second event.
+  # When a pull_request CI run completes, it takes that run. Either way it
+  # re-runs the run only when the live PR no longer holds it: open, the same
+  # head, not a draft, mergeable_state not dirty, no needs-owner. A re-run
+  # that ends held again (a hold that came back) stops there, and the
+  # completion path stops at the third attempt in any case.
+  # v13.7: on either event it re-runs the run only when it is the newest
+  # pull_request CI run on its head, and a completed run that names no PR
+  # takes the one open PR whose head is that run's branch and commit.
+  restart-held:
+    timeout-minutes: 5
+    name: Restart a held CI run
+    if: >-
+      github.server_url == 'https://github.com' && (
+      (github.event_name == 'pull_request_target' && github.event.action == 'unlabeled' &&
+       github.event.label.name == 'needs-owner'
+      ) || (
+       github.event_name == 'workflow_run' && github.event.workflow_run.name == 'CI' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')))
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read     # v13.6: the live PR decides
+    steps:
+      - name: Re-run the head's held CI run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+          # v13.7: read through env only, to find the PR when the run names none.
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          # ci.yml's HOLD_LABELS (ci-template v1.69): the labels that hold a run.
+          HOLD_LABELS: 'needs-owner'
+          # v13.6: the completion path re-runs a run below this attempt only.
+          MAX_ATTEMPT: '3'
+        run: |
+          set -uo pipefail
+          # v13.7: the newest pull_request CI run on $HEAD_SHA, or "" when it
+          # has none; fails when the runs cannot be read.
+          latest() {
+            gh api "repos/$REPOSITORY/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=100" \
+              --jq '[.workflow_runs[]?.id] | max // ""'
+          }
+          if [ "$EVENT" = workflow_run ]; then
+            why="CI run $RUN_ID completed"
+            if [ -z "${PR:-}" ]; then
+              # v13.7: GitHub leaves pull_requests empty for a fork's PR and
+              # at times for its own; the PR is the one open PR whose head is
+              # this run's branch at this run's commit.
+              # LOCAL (go-quicraft): standalone jq with --arg, since gh's embedded jq need not see the process environment.
+              if ! prs=$(gh api --paginate "repos/$REPOSITORY/pulls?state=open&per_page=100" |
+                           jq -r --arg sha "$HEAD_SHA" --arg ref "$HEAD_BRANCH" '.[] | select(.head.sha == $sha and .head.ref == $ref) | .number'); then
+                echo "::warning::$why: the open pull requests could not be read; push or re-run CI by hand"
+                exit 0
+              fi
+              count=$(grep -c . <<<"$prs")
+              if [ "$count" != 1 ]; then
+                echo "::notice::$why: it names no pull request and $count open pull requests have head $HEAD_BRANCH at $HEAD_SHA; nothing to restart"
+                exit 0
+              fi
+              PR=$prs
+              why="$why (#$PR, resolved by its head)"
+            fi
+            id=$RUN_ID
+          else
+            why="needs-owner removed from #$PR"
+            if ! id=$(latest); then
+              echo "::warning::the CI runs of $HEAD_SHA could not be read; push or re-run CI by hand"
+              exit 0
+            fi
+            if [ -z "$id" ]; then
+              echo "$why: no CI run on $HEAD_SHA, nothing to restart"; exit 0
+            fi
+          fi
+          if ! run=$(gh api "repos/$REPOSITORY/actions/runs/$id" --jq '"\(.status) \(.run_attempt)"'); then
+            echo "::warning::CI run $id could not be read; push or re-run CI by hand"
+            exit 0
+          fi
+          read -r status attempt <<<"$run"
+          if [ "$status" != completed ]; then
+            if [ "$EVENT" = workflow_run ]; then
+              echo "$why: it is $status again (already re-run); nothing to restart"
+            else
+              echo "$why: CI run $id is $status; if it ends held, its completion restarts it"
+            fi
+            exit 0
+          fi
+          if ! held=$(gh api "repos/$REPOSITORY/actions/runs/$id/jobs?per_page=100" --jq '.jobs
+                | (map(select(.name | startswith("Preflight"))) | length > 0 and all(.conclusion == "success"))
+                  and (map(select(.name == "CI Gate")) | length > 0 and all([.steps[]? | select(.name == "Report a held run (v1.70)") | .conclusion] | any(. == "success" or . == "failure")))
+                  and (map(select((.name | startswith("Preflight") | not) and .name != "CI Gate")) | all(.conclusion == "skipped"))'); then
+            echo "::warning::the jobs of CI run $id could not be read; push or re-run CI by hand"
+            exit 0
+          fi
+          if [ "$held" != true ]; then
+            echo "$why: CI run $id was not held; nothing to restart"; exit 0
+          fi
+          if [ "$EVENT" = workflow_run ] && [ "$attempt" -ge "$MAX_ATTEMPT" ]; then
+            echo "::warning::$why: held CI run $id ended held on attempt $attempt; it is not re-run again (push or re-run CI by hand)"
+            exit 0
+          fi
+          if ! live=$(gh api "repos/$REPOSITORY/pulls/$PR" \
+                        --jq '"\(.state) \(.head.sha) \(.draft) \(.mergeable_state // "unknown") \([.labels[]?.name] | join(","))"'); then
+            echo "::warning::PR #$PR could not be read; push or re-run CI by hand"
+            exit 0
+          fi
+          read -r state head draft mstate labels <<<"$live"
+          hold=
+          if [ "$state" != open ]; then hold="${hold:+$hold, }$state"; fi
+          if [ "$head" != "$HEAD_SHA" ]; then hold="${hold:+$hold, }head moved to $head (its own run)"; fi
+          if [ "$draft" = true ]; then hold="${hold:+$hold, }draft"; fi
+          if [ "$mstate" = dirty ]; then hold="${hold:+$hold, }conflicts with the base"; fi
+          for l in $HOLD_LABELS; do
+            if tr ',' '\n' <<<"${labels:-}" | grep -qxF -- "$l"; then hold="${hold:+$hold, }label $l"; fi
+          done
+          if [ -n "$hold" ]; then
+            echo "$why: held CI run $id is not restarted: $hold"; exit 0
+          fi
+          # v13.7: only the newest run on the head is re-run. A newer run
+          # (ready_for_review, a push, a dispatch) is the head's own; re-running
+          # the older one would cancel it through the concurrency group and
+          # replay the older payload.
+          if ! newest=$(latest); then
+            echo "::warning::the CI runs of $HEAD_SHA could not be read; push or re-run CI by hand"
+            exit 0
+          fi
+          if [ "$newest" != "$id" ]; then
+            echo "$why: CI run ${newest:-?} is newer than held CI run $id on $HEAD_SHA; nothing to restart"; exit 0
+          fi
+          if gh api -X POST "repos/$REPOSITORY/actions/runs/$id/rerun" >/dev/null; then
+            echo "$why: re-running held CI run $id on $HEAD_SHA"
+          elif now=$(gh api "repos/$REPOSITORY/actions/runs/$id" --jq '.status') && [ "$now" != completed ]; then
+            echo "$why: CI run $id is $now (already re-run); nothing to restart"
+          else
+            echo "::warning::CI run $id could not be re-run; push or re-run CI by hand"
+          fi

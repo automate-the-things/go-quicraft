@@ -5,6 +5,14 @@ ref under always(), each queue entry has its own concurrency group (no
 ejection by a later entry), and every job runs hosted unless the repository
 sets CI_RUNNER_POOL=balanced:
 
+v1.67 (the Tenant Agent's order 2026-12-01 18:17Z): a pull_request run is the
+fast tier and the merge_group run the full tier (M15-M17), a pull_request run
+is held by preflight (M18-M20), and automerge re-runs a held run when a hold
+label comes off (M22). automerge v13.6 also restarts a held run on its CI run's
+completion, each such run in its own concurrency group (M22c), and v13.7
+re-runs only the newest CI run on the head (M22d), with no schedule and no
+job that merges (M23).
+
   python3 -I test/buildgates/testdata/merge-queue-tests.py
 
 LOCAL: this copy lives in test/buildgates/testdata and reads the repository's
@@ -19,6 +27,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 # LOCAL: the repository's workflow, three levels up from this directory.
 CI = os.path.join(HERE, "..", "..", "..", ".github", "workflows", "ci.yml")
+AUTOMERGE = os.path.join(HERE, "..", "..", "..", ".github", "workflows", "automerge.yml")
 failures = []
 QREF = "refs/heads/gh-readonly-queue/main/pr-{n}-{sha}"
 
@@ -31,8 +40,10 @@ def check(cond, msg):
 
 def evaluate(expr, ctx):
     """&& / || select a value as Python's and / or do; == compares."""
+    py = re.sub(r"contains\(github\.event\.pull_request\.labels\.\*\.name, '([^']*)'\)",
+                lambda m: repr(m.group(1) in ctx.get("labels", ())), expr)
     py = re.sub(r"format\('([^']*)', github\.([a-z_]+)\)",
-                lambda m: repr(m.group(1).replace("{0}", ctx[m.group(2)])), expr)
+                lambda m: repr(m.group(1).replace("{0}", ctx[m.group(2)])), py)
     py = re.sub(r"startsWith\(github\.([a-z_]+), '([^']*)'\)",
                 lambda m: repr(ctx[m.group(1)].startswith(m.group(2))), py)
     py = re.sub(r"(github|vars)\.([A-Za-z_]+) (==|!=) '([^']*)'",
@@ -40,6 +51,42 @@ def evaluate(expr, ctx):
     py = re.sub(r"(github|vars)\.([A-Za-z_]+)", lambda m: repr(ctx.get(m.group(2), "")), py)
     py = py.replace("&&", " and ").replace("||", " or ").replace("!", " not ")
     return eval(py, {"__builtins__": {}})
+
+
+def automerge_checks():
+    """M22-M23c: automerge.yml's restart-held job (v13.7: its only job)."""
+    am = open(AUTOMERGE).read()
+    # M21 (v13.4's update_branch under CI_MERGE_QUEUE) went with the merge job in v13.7.
+    rj = re.search(r"\n  restart-held:\n(.*)", am, re.S)
+    check(rj is not None and "github.server_url == 'https://github.com'" in rj.group(1)
+          and "github.event.action == 'unlabeled'" in rj.group(1)
+          and "github.event.label.name == 'needs-owner'\n" in rj.group(1)
+          and "actions/runs/$id/rerun" in rj.group(1),
+          "M22 automerge re-runs a held run when needs-owner is removed, on github.com only")
+    check(rj is not None and "needs-coordinator" not in rj.group(1) and "do-not-finish" not in rj.group(1),
+          "M22a v13.5: no abolished label restarts a held run")
+    check(rj is not None and "github.event_name == 'workflow_run' && github.event.workflow_run.name == 'CI'" in rj.group(1)
+          and "github.event.workflow_run.event == 'pull_request'" in rj.group(1)
+          and "format('ci-run-{0}', github.event.workflow_run.id)" in am,
+          "M22c v13.6: a completed pull_request CI run reaches the restart, in a concurrency group of its own")
+    check(re.match(r"# automerge v13\.7\b", am) is not None and rj is not None
+          and "HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}" in rj.group(1)
+          and rj.group(1).index('newest=$(latest)') < rj.group(1).index("actions/runs/$id/rerun"),
+          "M22d v13.7: the restart lists the head's CI runs before any re-run and reads the run's branch through env")
+    # M23 v13.7: event-only, one job, and nothing in it merges.
+    on = re.search(r"\non:\n((?:  [^\n]*\n|\s*\n)*)", am)
+    triggers = re.findall(r"^  ([a-z_]+):", on.group(1), re.M) if on else None
+    check(triggers == ["pull_request_target", "workflow_run"],
+          f"M23 automerge's triggers are pull_request_target and workflow_run only: {triggers}")
+    check(not re.search(r"^\s*(schedule|cron)\s*:", am, re.M) and "'*/" not in am,
+          "M23a automerge has no schedule trigger and no cron")
+    jobs_block = am[am.index("\njobs:\n"):] if "\njobs:\n" in am else ""
+    job_ids = re.findall(r"^  ([a-z][a-z0-9_-]*):\s*$", jobs_block, re.M)
+    check(job_ids == ["restart-held"], f"M23b automerge has one job, restart-held: {job_ids}")
+    merges = [m for m in (r"/merge\b", r"\bgh pr merge\b", r"enablePullRequestAutoMerge", r"\bgit (?:push|merge)\b",
+                          r"/update\?style=", r"secrets\.", r"contents: write", r"pull-requests: write")
+              if re.search(m, am)]
+    check(not merges, f"M23c no job in automerge merges, pushes, arms auto-merge, writes contents or PRs, or reads a secret: {merges}")
 
 
 def main():
@@ -111,6 +158,43 @@ def main():
                      r"          clusterproof=true[^\n]*\n"
                      r"          if \[ \"\$EVENT\" = pull_request \] && \[ \"\$CI_FULL_LABEL\" != true \]; then\n", text)
     check(diff is not None, "M15 LOCAL: a queue run keeps docs_only=false and clusterproof=true (narrowed on pull_request only)")
+
+    # v1.67: the tier split.
+    if tier:
+        t = lambda **kw: evaluate(tier.group(1), kw)
+        check(t(event_name="pull_request", ref="refs/pull/1/merge") is False,
+              "M15 CI_FULL_TIER is false on a pull_request: the fast tier")
+        check(t(event_name="pull_request", ref="refs/pull/1/merge", labels=("ci:full",)) is True,
+              "M16 CI_FULL_TIER is true on a pull_request labelled ci:full")
+        full = [t(event_name="merge_group", ref=QREF.format(n=1, sha="a" * 40)),
+                t(event_name="push", ref="refs/heads/main"), t(event_name="schedule", ref="refs/heads/main"),
+                t(event_name="workflow_dispatch", ref="refs/heads/main")]
+        check(all(x is True for x in full) and t(event_name="workflow_dispatch", ref="refs/heads/x") is False,
+              "M17 CI_FULL_TIER is true on merge_group, a push to main, a schedule run and a dispatch on main; false on a dispatch off main")
+    integ = re.search(r"\n  integration:\n(?:.*\n)*?    if: \$\{\{ (.*) \}\}\n", text)
+    check(tier is not None and integ is not None and integ.group(1).startswith(tier.group(1) + " && "),
+          "M15a the integration job's if: begins with CI_FULL_TIER's expression")
+    check('check integration "${{ needs.integration.result }}" full' in text, "M15b CI Gate reads integration as full")
+    # v1.67: held runs.
+    check(pre is not None and not re.search(r"\n    if: ", pre.group(1).split("    steps:\n")[0]),
+          "M18 preflight has no job-level if:, so a draft reaches the hold step")
+    steps = re.findall(r"\n      - (?:name: ([^\n]*)|uses: [^\n]*)\n((?:        [^\n]*\n)*)", pre.group(1) + "\n") if pre else []
+    check(bool(steps) and steps[0][0] == "Hold a pull request run (v1.67)"
+          and "        if: ${{ github.event_name == 'pull_request' }}\n" in steps[0][1],
+          "M19 preflight's first step is the hold step, on pull_request only")
+    later = steps[2:]
+    check(len(later) >= 4 and all("if: ${{ steps.guard.outputs.verdict != 'held' }}" in s[1] for s in later),
+          "M20 every preflight step after the guard skips on a held run")
+    check('elif [ "$EVENT" = pull_request ] && [ -n "$HOLD" ]; then' in text and text.count("verdict=held") == 1,
+          "M20a the guard sets held on a pull_request only")
+    # automerge.yml is published, but a checkout without it (a fork that
+    # dropped it) still runs the rest: its checks (M21-M22c) run only where the file is present.
+    if os.path.exists(AUTOMERGE):
+        automerge_checks()
+    else:
+        print("skip M22-M23c: .github/workflows/automerge.yml is absent (a published export)")
+    hl = re.findall(r"\n          HOLD_LABELS: '([^']*)'", text)
+    check(hl == ["needs-owner"], f"M22b v1.69: the hold step's HOLD_LABELS is needs-owner only: {hl}")
 
     print(f"{'ALL PASS' if not failures else f'{len(failures)} FAILED'}")
     sys.exit(1 if failures else 0)

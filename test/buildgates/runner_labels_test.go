@@ -52,7 +52,9 @@ func TestRunnerLabelsStepRejects(t *testing.T) {
 // TestPreflightRunsTheRunnerTemplateTests pins the mandatory preflight step
 // that runs both template test scripts with python3 on every CI run: the Go
 // wrappers above skip where python3 is absent, so this step is what makes the
-// scripts a required check.
+// scripts a required check. Its one condition is the ci-template v1.67 held
+// run (heldSkip), whose checkout is skipped and whose CI Gate reports it as
+// HELD (v1.70: a pass only under the merge queue).
 func TestPreflightRunsTheRunnerTemplateTests(t *testing.T) {
 	raw, err := os.ReadFile(ciWorkflowPath)
 	if err != nil {
@@ -76,10 +78,15 @@ func TestPreflightRunsTheRunnerTemplateTests(t *testing.T) {
 	if j := strings.Index(block, "\n      - "); j >= 0 {
 		block = block[:j]
 	}
-	if strings.Contains(block, "if:") || strings.Contains(block, "continue-on-error") {
-		t.Errorf("the Runner template tests step must run unconditionally; got:\n%s", block)
+	const heldSkip = "        if: ${{ steps.guard.outputs.verdict != 'held' }}   # v1.67\n"
+	if !strings.HasPrefix(block, heldSkip) {
+		t.Errorf("the Runner template tests step must start with %q; got:\n%s", strings.TrimSpace(heldSkip), block)
 	}
-	for _, script := range []string{runnerLabelsTests, runnerSelectTests, rowJobTests} {
+	if strings.Count(block, "if:") != 1 || strings.Contains(block, "continue-on-error") {
+		t.Errorf("the Runner template tests step must run on every run but a held one; got:\n%s", block)
+	}
+	for _, script := range []string{runnerLabelsTests, runnerSelectTests, rowJobTests, "testdata/code-review-v5144-tests.py", "testdata/code-review-v5145-tests.py",
+		"testdata/code-review-v5147-tests.py", "testdata/hold-tests.py", "testdata/ci-gate-cancel-tests.py"} {
 		want := "python3 -I test/buildgates/" + script
 		if !strings.Contains(block, want) {
 			t.Errorf("the Runner template tests step does not run %q", want)

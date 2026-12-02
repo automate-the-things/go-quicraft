@@ -60,6 +60,12 @@ also fails a case whose curl command line carries the token.
      free slot, even where self-hosted would win on use; a shorter wait, a
      private repository (or none read), a full hosted pool, and old jobs
      that are in progress rather than queued keep the v1.60 choice.
+  Q. ci-template v1.67, changed by v1.68: on a
+     merge_group run CI_QUEUE_RUNNER_LABEL replaces the pool label in every
+     self-hosted list ([..., label] and [..., label-docker] for the
+     host-Docker list); a push to main never takes it and keeps its main-only
+     or pool lists; unset, empty or invalid changes nothing; a pull request,
+     a fork and a hosted selection never take it.
 
 Run: python3 -I software/templates/github-actions/testdata/runner-select-tests.py
 """
@@ -150,7 +156,7 @@ def jobs(*js, total=None):
 
 
 def run(resp, server="https://github.com", hs="10", c1="10", c2="10", event="push", head="", ref="refs/heads/main", private="false",
-        ml="", mld="", pool="balanced"):
+        ml="", mld="", pool="balanced", ql=None):
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
         (d / "bin").mkdir()
@@ -173,6 +179,8 @@ def run(resp, server="https://github.com", hs="10", c1="10", c2="10", event="pus
         }
         if pool is not None:
             env["POOL"] = pool
+        if ql is not None:
+            env["QL"] = ql
         p = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", str(d / "step.sh")],
                            env=env, capture_output=True, text=True, timeout=60)
         outs = dict(l.split("=", 1) for l in (d / "out").read_text().splitlines() if "=" in l)
@@ -463,6 +471,60 @@ case("V11 CI_RUNNER_POOL=balanced, schedule: hosted by the event case",
      calls=0, pool="balanced", event="schedule", ref="refs/heads/main")
 case("V7 CI_RUNNER_POOL=balanced, push to main, self-hosted use lower: self-hosted (v1.63 unchanged)",
      pool(h=9, s1=0), SELF, SELF_D, [], [V64], pool="balanced")
+
+# Q. v1.67 (Tenant Agent order 2026-12-01 19:03Z) as changed by v1.68:
+# on a merge_group run, CI_QUEUE_RUNNER_LABEL replaces
+# the pool label in every self-hosted list (<label>-docker for the host-Docker
+# list, bigdisk-docker, which Integration reads); a push to main never takes
+# it; unset or empty changes nothing; a pull request never takes it.
+V68 = "ci-template v1.68"
+QSELF = '["self-hosted","linux","x64","merge-queue"]'
+QSELF_D = '["self-hosted","linux","x64","merge-queue-docker"]'
+case("Q1 merge_group, CI_QUEUE_RUNNER_LABEL set: runner is exactly [self-hosted, linux, x64, merge-queue], with a notice",
+     pool(h=9, s1=0), QSELF, QSELF_D, ["queue runner label merge-queue", "merge-queue-docker", V68],
+     ["ci-template v1.67"], event="merge_group", ref=QREF, ql="merge-queue")
+case("Q1b merge_group, label set: the host-Docker list (runner_docker, Integration's) is exactly merge-queue-docker, no bigdisk",
+     pool(h=9, s1=0), QSELF, '["self-hosted","linux","x64","merge-queue-docker"]', [], ['"bigdisk'],
+     event="merge_group", ref=QREF, ql="merge-queue")
+case("Q1c merge_group, another label: replaced by that label and its -docker form",
+     pool(h=9, s1=0), '["self-hosted","linux","x64","q2"]', '["self-hosted","linux","x64","q2-docker"]',
+     ["queue runner label q2"], event="merge_group", ref=QREF, ql="q2")
+case("Q2 merge_group, CI_QUEUE_RUNNER_LABEL unset: unchanged",
+     pool(h=9, s1=0), SELF, SELF_D, [], [V68], event="merge_group", ref=QREF)
+case("Q3 merge_group, CI_QUEUE_RUNNER_LABEL empty: unchanged",
+     pool(h=9, s1=0), SELF, SELF_D, [], [V68], event="merge_group", ref=QREF, ql="")
+case("Q4 push to main, CI_QUEUE_RUNNER_LABEL set: the pool lists, no queue label (v1.68)",
+     pool(h=9, s1=0), SELF, SELF_D, ["run on the Dells"], [V68, "merge-queue"], ql="merge-queue")
+case("Q5 push to main, CI_QUEUE_RUNNER_LABEL unset: unchanged",
+     pool(h=9, s1=0), SELF, SELF_D, [], [V68])
+case("Q6 push to main, CI_QUEUE_RUNNER_LABEL empty: unchanged",
+     pool(h=9, s1=0), SELF, SELF_D, [], [V68], ql="")
+case("Q7 pull request, CI_QUEUE_RUNNER_LABEL set: never taken",
+     pool(h=9, s1=0), SELF, SELF_D, [], [V68, "merge-queue"], event="pull_request", head="o/r",
+     ref="refs/pull/1/merge", ql="merge-queue")
+case("Q8 pull request, CI_QUEUE_RUNNER_LABEL unset: unchanged",
+     pool(h=9, s1=0), SELF, SELF_D, [], [V68], event="pull_request", head="o/r", ref="refs/pull/1/merge")
+case("Q9 merge_group, label set, hosted by the balance: hosted, no label, no notice",
+     pool(h=2, s1=5), HOSTED, HOSTED, [], [V68], event="merge_group", ref=QREF, ql="merge-queue")
+case("Q10 merge_group, label set, CI_RUNNER_POOL unset: hosted, no label",
+     pool(h=9), HOSTED, HOSTED, [], [V68, "merge-queue"], calls=0, pool=None, event="merge_group", ref=QREF, ql="merge-queue")
+case("Q11 push to main with the main-only labels and the queue label: the main-only lists unchanged, no queue label (v1.68)",
+     pool(h=9), '["self-hosted","linux","x64","m1"]', '["self-hosted","linux","x64","m1-docker"]',
+     ["main-only runners"], [V68, "merge-queue"], calls=0, ml="m1", mld="m1-docker", ql="merge-queue")
+case("Q11b push to main with the main-only labels, queue label unset: the main-only lists (v1.63)",
+     pool(h=9), '["self-hosted","linux","x64","m1"]', '["self-hosted","linux","x64","m1-docker"]',
+     ["main-only runners"], [V68], calls=0, ml="m1", mld="m1-docker")
+case("Q12 merge_group, an invalid CI_QUEUE_RUNNER_LABEL: unchanged, with a warning",
+     pool(h=9, s1=0), SELF, SELF_D, ["is not a runner label", V68], ["queue runner label"], event="merge_group", ref=QREF, ql='bad","x')
+case("Q12b push to main, an invalid CI_QUEUE_RUNNER_LABEL: unchanged, never read, no warning",
+     pool(h=9, s1=0), SELF, SELF_D, [], ["CI_QUEUE_RUNNER_LABEL", V68], ql='bad","x')
+case("Q13 a fork's pull request, label set: hosted, no label",
+     pool(h=9), HOSTED, HOSTED, [], [V68], calls=0, event="pull_request", head="f/r", ref="refs/pull/1/merge", ql="merge-queue")
+case("Q14 off github.com, label set: no selection, no label",
+     pool(h=9), HOSTED, HOSTED, [], [V68], calls=0, server="https://forge.example", event="merge_group", ref=QREF, ql="merge-queue")
+case("Q15 merge_group with the main labels and the queue label: queue lists only, never the main-only label",
+     pool(h=9, s1=0), QSELF, QSELF_D, ["queue runner label merge-queue"], ['"m1'], event="merge_group", ref=QREF,
+     ml="m1", mld="m1-docker", ql="merge-queue")
 
 print(f"{'ALL PASS' if not FAILS else f'{FAILS} FAILED'}")
 sys.exit(1 if FAILS else 0)

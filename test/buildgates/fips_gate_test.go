@@ -49,9 +49,9 @@ import (
 var (
 	makefilePath = filepath.Join("..", "..", "Makefile")
 
-	// The FIPS job runs in ci.yml's full tier (#293; ci-template v1.41): every
-	// event, a non-draft pull request included, but a refused dispatch; a
-	// docs-only PR skips it. CI Gate checks it as `code`.
+	// The FIPS job runs in ci.yml's full tier (#293; ci-template v1.67): the
+	// merge queue, a push to main, a schedule run, a dispatch on main and a
+	// pull request labelled ci:full. CI Gate checks it as `full`.
 	fipsWorkflow = filepath.Join("..", "..", ".github", "workflows", "ci.yml")
 
 	// fipsModePattern captures the GODEBUG=fips140 mode as a WHOLE WORD. The

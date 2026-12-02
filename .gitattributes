@@ -10,9 +10,12 @@
 #
 # The private forge's own workflows stay out. They are not the CI template:
 # they drive only the private forge's SDLC -- opening its revert PR when a
-# merge turns main red (revert-red-main) and running its pull-request review on its own runners
-# (code-review, the company template verbatim) -- and nothing a public reader
-# runs calls or reads them.
+# merge turns main red (revert-red-main) and running its pull-request review
+# on its own runners (code-review, the company template verbatim) -- and
+# nothing a public reader runs calls or reads them. automerge.yml is
+# published: its restart-held job is the only path that restarts a held CI
+# run when needs-owner is removed (ci.yml has no unlabeled trigger), and it
+# reads its approvers, logins and token from repository variables and secrets.
 .github/workflows/revert-red-main.yml export-ignore
 .github/workflows/code-review.yml export-ignore
 
