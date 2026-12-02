@@ -26,6 +26,10 @@ steps themselves under bash:
           included; the unlabeled path leaves a run in flight to it; runs
           that were not held, a refused run, a PR still held, a moved head,
           the attempt limit and a re-run race.
+  K0-K12  LOCAL (go-quicraft): the same job re-runs the Code Review run the
+          owner hold failed once needs-owner is removed (hold, remove,
+          resume); a run in flight, green or failed for another reason, a
+          PR labelled again and a moved head are left alone.
 """
 import json
 import os
@@ -272,6 +276,7 @@ def main():
     check(rc != 0 and "HELD" not in out, f"C9 a run verdict with every job skipped does not pass as HELD: rc={rc}")
 
     restart_cases(open(AUTOMERGE).read())
+    review_restart_cases(open(AUTOMERGE).read())
 
 
 FAKE_GH = r"""#!/bin/bash
@@ -397,6 +402,76 @@ def restart_cases(am):
           f"R14 both paths racing: a refused re-run of a run already re-running is no warning: {out[-300:]}")
     out, calls = run_restart(script, "pull_request_target", {("GET", list_api): [(200, {"workflow_runs": []})]})
     check(not reran(calls) and "no CI run" in out, f"R15 needs-owner removed with no CI run on the head restarts nothing: {out[-300:]}")
+
+
+CODE_REVIEW = os.path.join(HERE, "..", "..", "..", ".github", "workflows", "code-review.yml")
+HOLD_MSG = "is labelled needs-owner, a hold"
+
+
+def review_restart_cases(am):
+    """K0-K12 (LOCAL (go-quicraft)): restart-held re-runs the Code Review run
+    the owner hold failed when needs-owner is removed (hold -> remove -> resume)."""
+    name = "Re-run the head's hold-failed Code Review run"
+    script = step_script(am, name)
+    check(script is not None and "${{" not in script, "K0 the Code Review restart step's script is found and reads only env")
+    if script is None:
+        return
+    job = re.search(r"\n  restart-held:\n(.*?)\n    steps:\n", am, re.S)
+    step_if = re.search(r"\n      - name: " + re.escape(name) + r"\n        if: (.*)\n", am)
+    check(job is not None and "github.event.action == 'unlabeled' &&\n       github.event.label.name == 'needs-owner'" in job.group(1)
+          and "actions: write" in job.group(1) and "checks: read" in job.group(1)
+          and step_if is not None and step_if.group(1) == "github.event_name == 'pull_request_target'",
+          "K1 the step runs only on the unlabeled event of needs-owner, with actions: write and checks: read")
+    cr = open(CODE_REVIEW).read()
+    oh = re.search(r"owner_hold\(\) \{.*?\n          \}\n", cr, re.S)
+    check(oh is not None and HOLD_MSG in oh.group(0) and "exit 1" in oh.group(0),
+          "K2 code-review.yml's owner_hold fails the run with the message the restart matches")
+    check("unlabeled" not in re.search(r"\n  pull_request_target:\n    types: \[(.*)\]", cr).group(1),
+          "K3 code-review.yml does not run on unlabeled (the restart is what resumes it)")
+
+    list_api = f"repos/{REPO}/actions/workflows/code-review.yml/runs"
+    run_api = f"repos/{REPO}/actions/runs/200"
+    rerun = ("POST", run_api + "/rerun")
+
+    def routes(status="completed", conclusion="failure", msg=HOLD_MSG, pr=None, runs=None):
+        return {("GET", list_api): [(200, {"workflow_runs": runs if runs is not None else
+                                           [{"id": 200, "status": status, "conclusion": conclusion}]})],
+                ("GET", run_api + "/jobs"): [(200, {"jobs": [{"id": 11, "conclusion": "success"},
+                                                             {"id": 12, "conclusion": "failure"}]})],
+                ("GET", f"repos/{REPO}/check-runs/12/annotations"): [(200, [
+                    {"message": "Process completed with exit code 1."},
+                    {"message": f"PR 7 {msg}: codex reviews no round"}])],
+                ("GET", f"repos/{REPO}/pulls/7"): [(200, pr if pr is not None else live_pr())],
+                ("GET", run_api): [(200, {"status": "completed"})],
+                rerun: [(200, {})]}
+
+    def reran(calls):
+        return f"POST {run_api}/rerun" in calls
+
+    out, calls = run_restart(script, "pull_request_target", routes())
+    check(reran(calls) and "re-running hold-failed Code Review run 200" in out,
+          f"K4 needs-owner removed: the Code Review run the hold failed is re-run: {out[-300:]}")
+    for status in ("queued", "in_progress"):
+        out, calls = run_restart(script, "pull_request_target", routes(status=status, conclusion=None))
+        check(not reran(calls) and f"is {status}" in out, f"K5 a Code Review run {status} is not re-run: {out[-300:]}")
+    out, calls = run_restart(script, "pull_request_target", routes(conclusion="success"))
+    check(not reran(calls) and "ended success" in out, f"K6 a green Code Review run is not re-run: {out[-300:]}")
+    out, calls = run_restart(script, "pull_request_target", routes(msg="found a P1"))
+    check(not reran(calls) and "did not fail on the hold" in out, f"K7 a run that failed for another reason is not re-run: {out[-300:]}")
+    out, calls = run_restart(script, "pull_request_target", routes(pr=live_pr(["needs-owner"])))
+    check(not reran(calls) and "label needs-owner" in out, f"K8 a PR labelled needs-owner again is not re-run: {out[-300:]}")
+    out, calls = run_restart(script, "pull_request_target", routes(pr=live_pr(head="b" * 40)))
+    check(not reran(calls) and "head moved" in out, f"K9 a moved head is not re-run: {out[-300:]}")
+    out, calls = run_restart(script, "pull_request_target", routes(runs=[]))
+    check(not reran(calls) and "no Code Review run" in out, f"K10 no Code Review run on the head restarts nothing: {out[-300:]}")
+    r = routes()
+    r[rerun] = [(403, {})]
+    r[("GET", run_api)] = [(200, {"status": "queued"})]
+    out, calls = run_restart(script, "pull_request_target", r)
+    check(reran(calls) and "already re-run" in out and "::warning::" not in out,
+          f"K11 a refused re-run of a run already re-running is no warning: {out[-300:]}")
+    check(not any(c.startswith("POST") and "/cancel" in c for c in calls) and "cancel" not in script,
+          "K12 the restart cancels nothing")
 
 if __name__ == "__main__":
     main()

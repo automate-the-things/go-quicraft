@@ -907,6 +907,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: write
+      checks: read            # LOCAL (go-quicraft): a Code Review job's annotations name the hold
       contents: read
       pull-requests: read     # v13.6: the live PR decides
     steps:
@@ -990,4 +991,75 @@ jobs:
             echo "$why: CI run $id is $now (already re-run); nothing to restart"
           else
             echo "::warning::CI run $id could not be re-run; push or re-run CI by hand"
+          fi
+      # LOCAL (go-quicraft): code-review.yml's owner_hold fails the Code Review
+      # run while the PR carries needs-owner, and code-review.yml does not run
+      # on `unlabeled`, so taking the label off left its required check red.
+      # On that event the head's newest Code Review run is re-run when it
+      # ended failed on the hold (a failed job's annotation names it), the
+      # PR is open on that head and no longer labelled needs-owner. A run
+      # queued, in progress, green or failed for another reason is left alone;
+      # nothing is cancelled.
+      - name: Re-run the head's hold-failed Code Review run
+        if: github.event_name == 'pull_request_target'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          why="needs-owner removed from #$PR"
+          by_hand="re-run Code Review by hand"
+          if ! run=$(gh api "repos/$REPOSITORY/actions/workflows/code-review.yml/runs?event=pull_request_target&head_sha=$HEAD_SHA&per_page=1" \
+                      --jq '.workflow_runs[0] // {} | "\(.id // "-") \(.status // "-") \(.conclusion // "-")"'); then
+            echo "::warning::the Code Review runs of $HEAD_SHA could not be read; $by_hand"
+            exit 0
+          fi
+          read -r id status conclusion <<<"$run"
+          if [ "$id" = - ]; then
+            echo "$why: no Code Review run on $HEAD_SHA, nothing to restart"; exit 0
+          fi
+          if [ "$status" != completed ]; then
+            echo "$why: Code Review run $id is $status; nothing to restart"; exit 0
+          fi
+          if [ "$conclusion" != failure ]; then
+            echo "$why: Code Review run $id ended $conclusion; nothing to restart"; exit 0
+          fi
+          if ! failed=$(gh api "repos/$REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+                          --jq '[.jobs[] | select(.conclusion == "failure") | .id] | map(tostring) | join(" ")'); then
+            echo "::warning::the jobs of Code Review run $id could not be read; $by_hand"
+            exit 0
+          fi
+          held=
+          for j in $failed; do
+            if ! n=$(gh api "repos/$REPOSITORY/check-runs/$j/annotations?per_page=100" \
+                       --jq '[.[] | select((.message // "") | contains("is labelled needs-owner, a hold"))] | length'); then
+              echo "::warning::the annotations of Code Review job $j could not be read; $by_hand"
+              exit 0
+            fi
+            if [ "$n" -gt 0 ]; then held=$j; break; fi
+          done
+          if [ -z "$held" ]; then
+            echo "$why: Code Review run $id did not fail on the hold; nothing to restart"; exit 0
+          fi
+          if ! live=$(gh api "repos/$REPOSITORY/pulls/$PR" \
+                        --jq '"\(.state) \(.head.sha) \([.labels[]?.name] | index("needs-owner") != null)"'); then
+            echo "::warning::PR #$PR could not be read; $by_hand"
+            exit 0
+          fi
+          read -r state head owner <<<"$live"
+          hold=
+          if [ "$state" != open ]; then hold="${hold:+$hold, }$state"; fi
+          if [ "$head" != "$HEAD_SHA" ]; then hold="${hold:+$hold, }head moved to $head (its own run)"; fi
+          if [ "$owner" = true ]; then hold="${hold:+$hold, }label needs-owner"; fi
+          if [ -n "$hold" ]; then
+            echo "$why: hold-failed Code Review run $id is not restarted: $hold"; exit 0
+          fi
+          if gh api -X POST "repos/$REPOSITORY/actions/runs/$id/rerun" >/dev/null; then
+            echo "$why: re-running hold-failed Code Review run $id on $HEAD_SHA"
+          elif now=$(gh api "repos/$REPOSITORY/actions/runs/$id" --jq '.status') && [ "$now" != completed ]; then
+            echo "$why: Code Review run $id is $now (already re-run); nothing to restart"
+          else
+            echo "::warning::Code Review run $id could not be re-run; $by_hand"
           fi
