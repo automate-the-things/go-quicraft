@@ -194,6 +194,12 @@ concurrency:
   group: automerge-${{ github.event.pull_request.number || github.server_url == 'https://github.com' && github.event_name == 'workflow_run' && format('ci-run-{0}', github.event.workflow_run.id) || 'sweep' }}
   cancel-in-progress: false
 
+# LOCAL (go-quicraft): ci.yml's HOLD_LABELS (ci-template v1.69), the one
+# list both jobs read: a PR carrying one of these (or a draft) is never
+# merged, trained or restarted.
+env:
+  HOLD_LABELS: 'needs-owner'
+
 jobs:
   merge:
     timeout-minutes: 10
@@ -224,6 +230,11 @@ jobs:
           # update_branch then merges nothing into a PR.
           CI_MERGE_QUEUE: ${{ vars.CI_MERGE_QUEUE }}
           TRAIN_BASE: main
+          # LOCAL (go-quicraft): merge trains are off here. A train commit is
+          # unsigned and a train PR cannot pass the code-review gate, so a
+          # ready PR behind main is reported ("behind main: merge main into
+          # the branch") and never trained: no train commit, no merge-train/* PR.
+          TRAINS: 'off'
           # A train with no CI result after this long is rebuilt.
           TRAIN_TIMEOUT_MIN: '120'
           # Gitea answers "try again later" while it re-tests a PR after main moved.
@@ -303,6 +314,24 @@ jobs:
             code=$(api GET "/issues/$pr/labels")
             [ "$code" = "200" ] || die "cannot read the labels of PR $pr (HTTP $code)"
             jq -e 'any(.[]; .name == "code-review")' /tmp/api.json >/dev/null
+          }
+          # LOCAL (go-quicraft): ci.yml's hold. held_by pr -> 0 and why when
+          # the live PR is a draft or carries a HOLD_LABELS label; a failed
+          # read holds too (fail closed).
+          held_by() {
+            local l
+            code=$(api GET "/pulls/$1")
+            [ "$code" = "200" ] || { echo "PR $1 could not be read (HTTP $code)"; return 0; }
+            [ "$(jq -r '.draft' /tmp/api.json)" != "true" ] || { echo "draft"; return 0; }
+            code=$(api GET "/issues/$1/labels")
+            [ "$code" = "200" ] || { echo "the labels of PR $1 could not be read (HTTP $code)"; return 0; }
+            for l in $HOLD_LABELS; do
+              jq -e --arg l "$l" 'any(.[]; .name == $l)' /tmp/api.json >/dev/null && { echo "label $l"; return 0; }
+            done
+            return 1
+          }
+          behind() { # pr -> LOCAL (go-quicraft): TRAINS off reports, never trains
+            echo "PR $1 is ready but behind $TRAIN_BASE: merge $TRAIN_BASE into the branch"
           }
           review_verdict() { # -> "approved <logins>" | changes | waiting, for $head
             paged "/pulls/$pr/reviews" /tmp/reviews.json
@@ -421,12 +450,16 @@ jobs:
             echo "PR $1 was behind $2: merged $2 into it; CI re-runs on the new head and merges it when green$note."
           }
           merge_or_update() { # pr head base held: a PR behind TRAIN_BASE waits for a train
+            # LOCAL (go-quicraft): the hold is read again just before the merge.
+            if why=$(held_by "$1"); then echo "PR $1 is held ($why); not merging"; return 0; fi
             code=$(squash "$1" "$2")
             case "$code" in
               200|201|204) echo "merged PR $1 ($2) into $3; branch deleted" ;;
               *)
                 if [ "$code" = "405" ] && grep -q 'behind the base branch' /tmp/api.json; then
-                  if [ "$3" = "$TRAIN_BASE" ]; then
+                  if [ "$3" = "$TRAIN_BASE" ] && [ "${TRAINS:-on}" = off ]; then
+                    behind "$1"   # LOCAL (go-quicraft)
+                  elif [ "$3" = "$TRAIN_BASE" ]; then
                     echo "PR $1 fell behind $3; the next sweep puts it on a merge train"
                   else
                     update_branch "$1" "$3" "$4"
@@ -492,6 +525,8 @@ jobs:
 
             # Read now, after CI, so neither the label nor the reviews can
             # change between the check and the merge call unseen.
+            # LOCAL (go-quicraft): a draft or a HOLD_LABELS label is not ready.
+            if why=$(held_by "$pr"); then echo "PR $pr is held ($why); not merging"; exit 0; fi
             held=0
             if has_label; then
               held=1
@@ -614,6 +649,11 @@ jobs:
               { abandon "$t_name" "PR #$t_pr is no longer this train at $t_sha"; return 0; }
             [ "$(tip "$TRAIN_BASE")" = "$base_tip" ] || { abandon "$t_name" "$TRAIN_BASE moved since it was built"; return 0; }
             train_tree_ok "$t_name" "$t_sha" || { abandon "$t_name" "its tree is not $TRAIN_BASE plus its PRs"; return 0; }
+            # LOCAL (go-quicraft): every train PR's live hold, just before landing;
+            # a held PR drops the train (the next sweep builds it without it).
+            while read -r n _; do
+              if why=$(held_by "$n"); then abandon "$t_name" "PR $n is held ($why)"; return 0; fi
+            done < /tmp/train_prs
 
             titles=$(while read -r n _; do jq -r '.title' "/tmp/pr-$n.json"; done < /tmp/train_prs | paste -sd';' | sed 's/;/; /g')
             title="merge train: $titles"
@@ -791,8 +831,10 @@ jobs:
                 trains
                 if [ "$base" != "$TRAIN_BASE" ]; then
                   merge_or_update "$pr" "$head" "$base" "$held"
-                elif [ "$mbase" = "$(tip "$base")" ] && [ "$(jq 'length' /tmp/trains.json)" = "0" ]; then
+                elif [ "$mbase" = "$(tip "$base")" ] && { [ "${TRAINS:-on}" = off ] || [ "$(jq 'length' /tmp/trains.json)" = "0" ]; }; then
                   merge_or_update "$pr" "$head" "$base" "$held"
+                elif [ "${TRAINS:-on}" = off ]; then
+                  behind "$pr"   # LOCAL (go-quicraft)
                 else
                   echo "PR $pr is ready but behind $base or a train is in flight; the next sweep puts it on a merge train"
                 fi
@@ -816,7 +858,21 @@ jobs:
                   echo "$pr $head $mbase $held" >> /tmp/cands
                 fi
               done < /tmp/ready
-              train ;;
+              # LOCAL (go-quicraft): TRAINS off merges a PR on main's tip and
+              # reports one behind it; no train is built, landed or opened.
+              if [ "${TRAINS:-on}" = off ]; then
+                tip_now=$(tip "$TRAIN_BASE")
+                while read -r pr head mbase held; do
+                  if [ "$mbase" = "$tip_now" ]; then
+                    guard merge_or_update "$pr" "$head" "$TRAIN_BASE" "$held"
+                    tip_now=$(tip "$TRAIN_BASE")
+                  else
+                    behind "$pr"
+                  fi
+                done < /tmp/cands
+              else
+                train
+              fi ;;
             *) die "unexpected event $EVENT" ;;
           esac
           exit "$failed"
@@ -862,8 +918,7 @@ jobs:
           PR: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
           RUN_ID: ${{ github.event.workflow_run.id }}
-          # ci.yml's HOLD_LABELS (ci-template v1.69): the labels that hold a run.
-          HOLD_LABELS: 'needs-owner'
+          # HOLD_LABELS: the workflow's env (LOCAL (go-quicraft): one list).
           # v13.6: the completion path re-runs a run below this attempt only.
           MAX_ATTEMPT: '3'
         run: |
