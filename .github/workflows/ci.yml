@@ -1,4 +1,15 @@
-# ci-template: v1.77 toolchain image on ghcr.io, on v1.77 (customized)
+# ci-template: v1.77 toolchain image on ghcr.io, with v1.72 main proof and v1.74 govulncheck on go.mod change (customized)
+# v1.74 (2026-12-02, ruling 1744 item 409): trivy and govulncheck stay off
+# the PR run (scans.yml runs them on main), with one exception: a
+# pull_request run whose diff changes a go.mod or go.sum runs govulncheck in
+# the lint job, step `govulncheck (go.mod or go.sum changed, v1.74)`, with
+# the network (IN_IMAGE_NETWORK=bridge) for the vulnerability database.
+# Preflight's diff step sets the new output `gomod`: true on such a PR, and
+# true on any PR whose diff cannot be read; false on every other event. On
+# such a PR the gate is not hermetic; every other PR stays hermetic. CodeQL
+# runs from codeql.yml on a push to main and once a week, never on a pull
+# request. gitleaks and gosec stay on the PR.
+# test/buildgates/testdata/gomod-govulncheck-tests.py G0-G9 hold the cases.
 # v1.77 (2026-12-02): the toolchain image cache on github.com, with no new
 # credential. The new workflow toolchain-image.yml (v1, ships beside this
 # file) runs on a push to main and a dispatch on main only: it builds the
@@ -1056,6 +1067,7 @@ jobs:
       docs_only: ${{ steps.diff.outputs.docs_only }}
       lint_gates: ${{ steps.diff.outputs.lint_gates }}   # v1.30
       clusterproof: ${{ steps.diff.outputs.clusterproof }}   # LOCAL (#1302)
+      gomod: ${{ steps.diff.outputs.gomod }}             # v1.74: the PR changes a go.mod or go.sum
       integration_paths: ${{ steps.diff.outputs.integration_paths }}   # v1.76
       verdict: ${{ steps.guard.outputs.verdict }}
       proof: ${{ steps.guard.outputs.proof }}   # v1.30
@@ -1602,11 +1614,20 @@ jobs:
           # v1.76: integration_paths is false only on a ci:full PR whose
           # changed files all miss INTEGRATION_PATTERN; any doubt (the diff
           # unread or empty) runs Integration.
-          docs_only=false lint_gates=true integration_paths=true
+          docs_only=false lint_gates=true gomod=false integration_paths=true
           if [ "$EVENT" = pull_request ] && [ "$CI_FULL_LABEL" = true ]; then
             if files=$(git diff --name-only --no-renames "$BASE...$HEAD") && [ -n "$files" ]; then
               printf '%s\n' "$files" | grep -qE "$INTEGRATION_PATTERN" || integration_paths=false
               printf '%s\n' "$files"
+            fi
+          fi
+          # v1.74: gomod is true on a PR whose diff changes a go.mod or go.sum,
+          # ci:full or not, and on a PR whose diff cannot be read.
+          if [ "$EVENT" = pull_request ]; then
+            if ! names=$(git diff --name-only --no-renames "$BASE...$HEAD"); then
+              gomod=true
+            elif printf '%s\n' "$names" | grep -qE '(^|/)go\.(mod|sum)$'; then
+              gomod=true
             fi
           fi
           if [ "$EVENT" = pull_request ] && [ "$CI_FULL_LABEL" != true ]; then
@@ -1629,11 +1650,12 @@ jobs:
           if [ "$EVENT" = pull_request ] && wf=$(git diff --name-only --no-renames "$BASE...$HEAD") && [ -n "$wf" ]; then
             printf '%s\n' "$wf" | grep -q '^\.github/workflows/' || workflows=false
           fi
-          echo "docs only: $docs_only; lint-gates: $lint_gates; clusterproof: $clusterproof; workflows changed: $workflows"
+          echo "docs only: $docs_only; lint-gates: $lint_gates; clusterproof: $clusterproof; workflows changed: $workflows; go.mod or go.sum changed: $gomod"
           echo "integration paths: $integration_paths"
           # LOCAL (#1302): one redirect for the outputs (clusterproof added).
           {
             echo "docs_only=$docs_only"
+            echo "gomod=$gomod"
             echo "integration_paths=$integration_paths"
             echo "lint_gates=$lint_gates"
             echo "clusterproof=$clusterproof"
@@ -2494,6 +2516,7 @@ jobs:
           python3 -I test/buildgates/testdata/hold-tests.py   # LOCAL: the v1.69/v1.70 held runs and automerge v13.7's restart
           python3 -I test/buildgates/testdata/ci-gate-cancel-tests.py   # LOCAL: CI Gate's condition and held step (G13-G17)
           python3 -I test/buildgates/testdata/main-proof-tests.py .github/workflows/ci.yml   # v1.72: the merge_group proof (P1-P11)
+          python3 -I test/buildgates/testdata/gomod-govulncheck-tests.py .github/workflows/ci.yml   # v1.74: govulncheck on a go.mod or go.sum change (G0-G9)
 
       - name: No direct go-objstore import outside the storage seam
         if: ${{ steps.guard.outputs.verdict != 'held' }}   # v1.67
@@ -2725,6 +2748,20 @@ jobs:
       - name: make gosec
         if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && needs.preflight.outputs.docs_only != 'true' }}
         run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "make gosec GO_BUILD_TAGS='$GO_BUILD_TAGS'"
+
+      # v1.74 (ruling 1744, item 409): govulncheck runs on a pull request
+      # only when its diff changes a go.mod or go.sum (preflight output
+      # `gomod`), so a requirement change is checked before it merges; the
+      # nightly scans.yml covers main. It reads the vulnerability database,
+      # so the stage gets the network. gosec and govulncheck read the tag
+      # list with commas (devops.md §8).
+      - name: govulncheck (go.mod or go.sum changed, v1.74)
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && github.event_name == 'pull_request' && needs.preflight.outputs.gomod == 'true' }}
+        env:
+          IN_IMAGE_NETWORK: bridge
+        run: |
+          tags=$(printf '%s' "$GO_BUILD_TAGS" | tr -s ' ' ',')
+          scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "govulncheck -tags '$tags' ./..."
 
       # v1.42 (ruling 742 (1)): `Base commit for deps-check (ruling 640)` and
       # `make deps-check` left this job. deps-check reads the module proxy and
