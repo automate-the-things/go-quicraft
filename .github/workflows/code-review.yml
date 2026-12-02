@@ -1277,7 +1277,9 @@ env:
   # and Y-6 (secrets, permissions, write scopes, id-token, environment:). An added or removed scalar list item
   # (`- main`) whose block key, the nearest key line above it in the hunk, matches it, or that has no such key line
   # in the hunk, does too.
-  CONFIG_ONLY_DENY: 'pull_request_target|workflow_run|workflow_call|issue_comment|repository_dispatch|<<\s*:|(^\s*-\s+|:\s+|[{,\[]\s*)[&*][A-Za-z0-9_-]|^\s*.?(on|push|pull_request|pull_request_review|pull_request_review_comment|workflow_dispatch|schedule|merge_group|release|issues|check_run|check_suite|status|deployment|deployment_status|create|delete|registry_package|types|branches|branches-ignore|tags|tags-ignore|paths|paths-ignore).?\s*:|secrets|permissions|write-all|:\s*.?write([^A-Za-z0-9_-]|$)|id-token|environment\s*:|cron\s*:'
+  # LOCAL (go-quicraft): environment and cron match when the key is single- or double-quoted too
+  # (`"environment": production`), as the trigger keys' optional character around them already does.
+  CONFIG_ONLY_DENY: 'pull_request_target|workflow_run|workflow_call|issue_comment|repository_dispatch|<<\s*:|(^\s*-\s+|:\s+|[{,\[]\s*)[&*][A-Za-z0-9_-]|^\s*.?(on|push|pull_request|pull_request_review|pull_request_review_comment|workflow_dispatch|schedule|merge_group|release|issues|check_run|check_suite|status|deployment|deployment_status|create|delete|registry_package|types|branches|branches-ignore|tags|tags-ignore|paths|paths-ignore).?\s*:|secrets|permissions|write-all|:\s*.?write([^A-Za-z0-9_-]|$)|id-token|environment["\x27]?\s*:|cron["\x27]?\s*:'
   # v5.14.7: paths a change is never no-code for, though NON_CODE_PATHS covers them (letter case ignored; read with
   # CONFIG_ONLY_EXCLUDE): every workflow file, composite actions, workflow scripts, the signer registry, CODEOWNERS
   # and release configuration. A trusted author's change of one needs a review like code.
