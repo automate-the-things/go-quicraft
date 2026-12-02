@@ -168,17 +168,20 @@ func TestCIGateRunsEvenWhenADependencyFails(t *testing.T) {
 	}
 }
 
-// fullTierIf is the condition every full-tier job carries, the workflow's CI_FULL_TIER expression.
-const fullTierIf = `github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump'`
+// fullTierIf is the condition every full-tier job carries, the workflow's
+// CI_FULL_TIER expression (ci-template v1.67): every event but a
+// workflow_dispatch off main and off ci/deps-bump, and a pull request only
+// when it is labelled ci:full. The merge_group run is the full tier.
+const fullTierIf = `(github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || ` + fullLabelEnv + `)`
 
 // fullLabelEnv is the workflow's CI_FULL_LABEL (ci-template v1.41): `ci:full`
-// on a pull request selects no tier; it only turns off the docs-only and
-// lint-gates path scopes.
+// on a pull request turns off the docs-only and lint-gates path scopes and,
+// since v1.67, selects the full tier (fullTierIf reads it too).
 const fullLabelEnv = `contains(github.event.pull_request.labels.*.name, 'ci:full')`
 
-// pullIf is the Row job's condition (ci-template v1.55): a non-draft pull
-// request only. CI Gate checks it as `pull`.
-const pullIf = `github.event_name == 'pull_request' && !github.event.pull_request.draft`
+// pullIf is the Row job's condition (ci-template v1.55, v1.67): a non-draft
+// pull request whose run preflight did not hold. CI Gate checks it as `pull`.
+const pullIf = `github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held'`
 
 // nightlyIf is the condition every nightly job carries: schedule and workflow_dispatch only.
 const nightlyIf = `github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'`
@@ -187,16 +190,24 @@ const nightlyIf = `github.event_name == 'schedule' || github.event_name == 'work
 const notDraft = `!github.event.pull_request.draft`
 
 // draftFullTierIf is fullTierIf with the v1.26 draft guard.
-const draftFullTierIf = `(` + fullTierIf + `) && ` + notDraft
+const draftFullTierIf = fullTierIf + ` && ` + notDraft
+
+// docsOnlySkip is the term a job carries to skip on a docs-only pull request.
+const docsOnlySkip = `needs.preflight.outputs.docs_only != 'true'`
+
+// guardedFullTierIf is the integration job's condition (ci-template v1.67):
+// the full tier with the draft guard, the schedule guard's verdict and the
+// docs-only skip.
+const guardedFullTierIf = draftFullTierIf + ` && ` + guardRun + ` && ` + docsOnlySkip
 
 // draftGateFail is the line that makes ci-gate fail on a draft, so no skipped
 // draft run reads as passed.
 const draftGateFail = `if [ "${DRAFT}" = true ]; then`
 
 // fullTierEnv is the workflow's CI_FULL_TIER (ci-template v1.30 fix 5,
-// v1.41): the full tier is every event, a pull request included, but a
-// workflow_dispatch off main and off ci/deps-bump; the schedule guard refuses
-// such a dispatch, so its full-tier jobs skip on the verdict.
+// v1.67): the full tier is every event but a workflow_dispatch off main and
+// off ci/deps-bump, and a pull request only with ci:full; the schedule guard
+// refuses such a dispatch, so its full-tier jobs skip on the verdict.
 const fullTierEnv = fullTierIf
 
 // guardRun is the schedule guard's verdict (ci-template v1.29.3, v1.30): every
@@ -206,9 +217,11 @@ const guardRun = `needs.preflight.outputs.verdict == 'run'`
 
 // gateIf is ci-gate's condition (ci-template v1.29.3): always(), except that a
 // busy schedule run skips the gate so it never posts a green nightly. v1.64: a
-// merge_group run keeps always() as a pull request does, so a cancelled queue
-// run posts a failing gate, never a skip the queue could read as passed.
-const gateIf = `${{ ((startsWith(github.event_name, 'pull_request') || github.event_name == 'merge_group') && always() || !cancelled()) && (github.event_name != 'schedule' || needs.preflight.outputs.verdict != 'busy') }}`
+// merge_group run keeps always(), so a cancelled queue run posts a failing
+// gate, never a skip the queue could read as passed. v1.67: with the
+// repository variable CI_MERGE_QUEUE `true`, a pull request takes
+// !cancelled(); the merge_group run, which guards main, keeps always().
+const gateIf = `${{ ((github.event_name == 'merge_group' || (startsWith(github.event_name, 'pull_request') && vars.CI_MERGE_QUEUE != 'true')) && always() || !cancelled()) && (github.event_name != 'schedule' || needs.preflight.outputs.verdict != 'busy') }}`
 
 // outsideGate is the job ci-gate does not need (ci-template v1.30):
 // publish-images runs on a push to main alone, after the gate's verdict
@@ -254,13 +267,6 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 	if !strings.Contains(body, `if [ "$EVENT" = pull_request ] && [ "$CI_FULL_LABEL" != true ]; then`) {
 		t.Errorf("the changed-files step does not turn the path scopes off on CI_FULL_LABEL (ci-template v1.41)")
 	}
-	// ci:full selects no tier, so no job's if: reads it.
-	for _, j := range ciJobs(t, body) {
-		job := regexp.MustCompile(`(?m)^  ` + regexp.QuoteMeta(j) + `:\n(?:(?:    |      |\n).*\n)*`).FindString(body)
-		if cond, _ := jobCondition(job); strings.Contains(cond, "ci:full") {
-			t.Errorf("job %q's `if:` reads the ci:full label; a pull request runs the full tier without it (ci-template v1.41)", j)
-		}
-	}
 	if !strings.Contains(body, "FULL_TIER: ${{ env.CI_FULL_TIER }}") {
 		t.Errorf("%s's FULL_TIER is not ${{ env.CI_FULL_TIER }}", gateJobName)
 	}
@@ -280,8 +286,16 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 	}
 
 	tiers := map[string]string{}
-	for _, c := range regexp.MustCompile(`(?m)^\s+check\s+(\S+)\s+"[^"]*"\s*(\S*)\s*$`).FindAllStringSubmatch(body, -1) {
+	for _, c := range regexp.MustCompile(`(?m)^\s+check\s+(\S+)\s+"[^"]*"\s*(\S*)\s*(?:#.*)?$`).FindAllStringSubmatch(body, -1) {
 		tiers[c[1]] = c[2]
+	}
+	// ci:full selects the full tier on a pull request (v1.67), so only a job
+	// CI Gate checks as `full` may read it in its if:.
+	for _, j := range ciJobs(t, body) {
+		job := regexp.MustCompile(`(?m)^  ` + regexp.QuoteMeta(j) + `:\n(?:(?:    |      |\n).*\n)*`).FindString(body)
+		if cond, _ := jobCondition(job); strings.Contains(cond, "ci:full") && tiers[j] != "full" {
+			t.Errorf("job %q's `if:` reads the ci:full label but %s checks it as %q, not full (ci-template v1.67)", j, gateJobName, tiers[j])
+		}
 	}
 	// lint-gates is path-scoped on a pull request.
 	if tiers["lint-gates"] != "scoped" {
@@ -306,8 +320,8 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 		cond, hasIf := jobCondition(job)
 		switch tiers[j] {
 		case "full":
-			if cond != "("+fullTierIf+")" && cond != fullTierIf && cond != draftFullTierIf {
-				t.Errorf("job %q is tagged full in %s but lacks `if: ${{ %s }}` (or its v1.26 draft-guarded form)", j, gateJobName, fullTierIf)
+			if cond != fullTierIf && cond != draftFullTierIf && cond != guardedFullTierIf {
+				t.Errorf("job %q is tagged full in %s but lacks `if: ${{ %s }}` (or its v1.26 draft-guarded form, with the verdict and docs-only terms)", j, gateJobName, fullTierIf)
 			}
 		case "nightly":
 			if cond != "("+nightlyIf+")" && cond != nightlyIf {
