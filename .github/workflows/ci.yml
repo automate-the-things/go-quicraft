@@ -1000,7 +1000,11 @@ jobs:
       # (mergeable_state `dirty`) or carries a hold label. On github.com the
       # live PR is read from the API, so a re-run after a hold label comes off
       # (automerge's `Restart a held CI run`) sees the label gone; `unknown`
-      # is read again, twice, 5 s apart. A reply that is not 200 leaves the
+      # is read again, twice, 5 s apart. LOCAL (go-quicraft): off github.com
+      # the live PR's draft and labels are read from the Gitea API with the
+      # job token too (Gitea has no mergeable_state, so no conflict check);
+      # there the clear path is: remove the label, then re-run CI. A reply
+      # that is not 200 leaves the
       # event payload's draft and labels and no conflict check: any doubt
       # runs the tier. It checks nothing out and runs no repository code.
       # merge_group, push, schedule and workflow_dispatch are never held.
@@ -1014,27 +1018,32 @@ jobs:
           EV_DRAFT: ${{ github.event.pull_request.draft }}
           EV_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           HOLD_LABELS: 'needs-owner'   # v1.69: needs-owner only
+          # LOCAL (go-quicraft): the same PR on the Gitea API (off github.com).
+          GITEA_PR_API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}
         run: |
           set -uo pipefail
           draft=$EV_DRAFT state=
           labels=$(jq -r '.[]?' <<<"$EV_LABELS" 2>/dev/null) || labels=
-          if [ "$SERVER" = https://github.com ]; then
-            for try in 1 2 3; do
-              code=$(curl -sS --max-time 30 -o "$RUNNER_TEMP/pr.json" -w '%{http_code}' \
-                -H @<(printf 'Authorization: Bearer %s\n' "$JOB_TOKEN") \
-                -H 'Accept: application/vnd.github+json' "$PR_API") || code="curl exit $?"
-              if [ "$code" != 200 ]; then
-                echo "::warning::the PR read got HTTP $code: the event payload's draft and labels decide, and no conflict check is made"
-                state=
-                break
-              fi
-              draft=$(jq -r '.draft' "$RUNNER_TEMP/pr.json")
-              labels=$(jq -r '.labels[]?.name' "$RUNNER_TEMP/pr.json")
-              state=$(jq -r '.mergeable_state // "unknown"' "$RUNNER_TEMP/pr.json")
-              [ "$state" = unknown ] || break
-              [ "$try" = 3 ] || sleep 5
-            done
-          fi
+          # LOCAL (go-quicraft): the live PR is read on Gitea as well, with the
+          # job token, so a re-run after the label comes off is not held again.
+          api=$PR_API scheme=Bearer
+          if [ "$SERVER" != https://github.com ]; then api=$GITEA_PR_API scheme=token; fi
+          for try in 1 2 3; do
+            code=$(curl -sS --max-time 30 -o "$RUNNER_TEMP/pr.json" -w '%{http_code}' \
+              -H @<(printf 'Authorization: %s %s\n' "$scheme" "$JOB_TOKEN") \
+              -H 'Accept: application/vnd.github+json' "$api") || code="curl exit $?"
+            if [ "$code" != 200 ]; then
+              echo "::warning::the PR read got HTTP $code: the event payload's draft and labels decide, and no conflict check is made"
+              state=
+              break
+            fi
+            draft=$(jq -r --arg d "$draft" 'if .draft == null then $d else .draft end' "$RUNNER_TEMP/pr.json")
+            labels=$(jq -r '.labels[]?.name' "$RUNNER_TEMP/pr.json")
+            [ "$SERVER" = https://github.com ] || break   # Gitea: no mergeable_state
+            state=$(jq -r '.mergeable_state // "unknown"' "$RUNNER_TEMP/pr.json")
+            [ "$state" = unknown ] || break
+            [ "$try" = 3 ] || sleep 5
+          done
           reason=
           if [ "$draft" = true ]; then reason="draft"; fi
           if [ "$state" = dirty ]; then reason="${reason:+$reason, }conflicts with the base (mergeable_state dirty)"; fi

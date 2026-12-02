@@ -41,6 +41,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CI = os.path.join(HERE, "..", "..", "..", ".github", "workflows", "ci.yml")
 AUTOMERGE = os.path.join(HERE, "..", "..", "..", ".github", "workflows", "automerge.yml")
 failures = []
+URLS = []  # LOCAL (go-quicraft): the URLs the last run_hold read
 
 
 def check(cond, msg):
@@ -70,6 +71,7 @@ def step_env(text, name, key):
 FAKE_CURL = r"""#!/bin/bash
 # Answers the PR read: writes the next canned reply to -o and prints its code.
 out=
+for a; do :; done; printf '%s\n' "$a" >> "$FAKE_DIR/urls"   # LOCAL (go-quicraft): the URL read
 while [ $# -gt 0 ]; do
   case "$1" in -o) out=$2; shift 2;; *) shift;; esac
 done
@@ -105,10 +107,14 @@ def run_hold(script, hold_labels, server="https://github.com", ev_draft="false",
                "SERVER": server, "PR_API": "https://api.github.com/repos/o/r/pulls/1",
                "JOB_TOKEN": "placeholder",
                "EV_DRAFT": ev_draft, "EV_LABELS": json.dumps(list(ev_labels)),
-               "HOLD_LABELS": hold_labels}
+               "HOLD_LABELS": hold_labels,
+               # LOCAL (go-quicraft): the Gitea read's URL.
+               "GITEA_PR_API": "https://gitea.example/api/v1/repos/o/r/pulls/1"}
         r = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
         o = open(out).read()
         calls = int(open(os.path.join(d, "calls")).read()) if os.path.exists(os.path.join(d, "calls")) else 0
+        urls = os.path.join(d, "urls")
+        URLS[:] = open(urls).read().split() if os.path.exists(urls) else []
     m = re.search(r"^reason=(.*)$", o, re.M)
     return (m.group(1) if m else None), r.stdout + r.stderr, calls
 
@@ -143,13 +149,29 @@ def main():
     hl = step_env(text, "Hold a pull request run (v1.67)", "HOLD_LABELS")
     check(hl == "needs-owner", f"H0 HOLD_LABELS is needs-owner only (v1.69): {hl!r}")
 
-    # Off github.com: the event payload decides; no PR read.
-    reason, out, calls = run_hold(hold, hl, server="https://gitea.example", ev_labels=["needs-owner"])
-    check(reason == "label needs-owner" and calls == 0, f"H1 off github.com a needs-owner label in the payload holds, with no PR read: {reason!r} calls={calls}")
-    reason, out, calls = run_hold(hold, hl, server="https://gitea.example", ev_labels=["do-not-finish", "needs-coordinator"])
+    # LOCAL (go-quicraft): off github.com the live PR is read from the Gitea
+    # API with the job token, so removing the label and re-running CI clears
+    # the hold; a failed read falls back to the event payload.
+    g = "https://gitea.example"
+    gurl = "https://gitea.example/api/v1/repos/o/r/pulls/1"
+    reason, out, calls = run_hold(hold, hl, server=g, replies=[(200, pr(["needs-owner"]))])
+    check(reason == "label needs-owner" and calls == 1 and URLS == [gurl],
+          f"H1 off github.com a needs-owner label on the live PR (Gitea API) holds: {reason!r} calls={calls} urls={URLS}")
+    reason, out, calls = run_hold(hold, hl, server=g, ev_labels=["needs-owner"], replies=[(200, pr([]))])
+    check(reason == "" and calls == 1, f"H1b off github.com a label removed before the re-run holds nothing (live labels win): {reason!r} calls={calls}")
+    reason, out, calls = run_hold(hold, hl, server=g, replies=[(200, pr(["do-not-finish", "needs-coordinator"]))])
     check(reason == "", f"H2 the abolished labels do-not-finish and needs-coordinator hold nothing: {reason!r}")
-    reason, out, calls = run_hold(hold, hl, server="https://gitea.example", ev_draft="true")
+    reason, out, calls = run_hold(hold, hl, server=g, replies=[(200, pr(draft=True))])
     check(reason == "draft", f"H3 a draft is held: {reason!r}")
+    reason, out, calls = run_hold(hold, hl, server=g, replies=[(200, pr(state="unknown"))])
+    check(reason == "" and calls == 1, f"H3b Gitea has no mergeable_state: one read, no conflict check: {reason!r} calls={calls}")
+    reason, out, calls = run_hold(hold, hl, server=g, ev_labels=["needs-owner"], replies=[(500, {})])
+    check(reason == "label needs-owner" and "HTTP 500" in out and calls == 1,
+          f"H3c off github.com a failed read falls back to the payload's labels: {reason!r} calls={calls}")
+    reason, out, calls = run_hold(hold, hl, server=g, ev_draft="true", replies=[(200, {"labels": []})])
+    check(reason == "draft", f"H3d a Gitea reply without draft keeps the payload's draft: {reason!r}")
+    reason, out, calls = run_hold(hold, hl, replies=[(200, pr())])
+    check(URLS == ["https://api.github.com/repos/o/r/pulls/1"], f"H3e on github.com the read goes to PR_API: {URLS}")
 
     # On github.com: the live PR decides.
     reason, out, calls = run_hold(hold, hl, replies=[(200, pr(["needs-owner"]))])
