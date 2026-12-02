@@ -345,6 +345,13 @@ def section_p(env):
         ("Y-6 ci.yml adds a quoted cron key", {"files": [f(".github/workflows/ci.yml", patch=hunk("        \"cron\": '0 0 * * *'"))]}, False),
         ("Y-6 a list item under a quoted environment parent key", {"files": [f(".github/workflows/ci.yml", patch="@@ -3,3 +3,4 @@\n    \"environment\":\n      - production\n+      - staging\n")]}, False),
         ("Y-6 a list item under a single-quoted environment parent key", {"files": [f(".github/workflows/ci.yml", patch="@@ -3,3 +3,4 @@\n    'environment':\n      - production\n+      - staging\n")]}, False),
+        # LOCAL (go-quicraft): a changed line under a denied ancestor key, at any depth, refuses.
+        ("Y-6 a mapping child changed under environment:", {"files": [f(".github/workflows/ci.yml", patch="@@ -3,3 +3,3 @@\n  deploy:\n    environment:\n-      name: production\n+      name: unprotected\n")]}, False),
+        ("Y-6 a deeper descendant changed under environment:", {"files": [f(".github/workflows/ci.yml", patch="@@ -3,4 +3,4 @@\n    environment:\n      name:\n-        url: https://a.example\n+        url: https://b.example\n")]}, False),
+        ("Y-6 a mapping child changed under a quoted environment parent", {"files": [f(".github/workflows/ci.yml", patch="@@ -3,3 +3,3 @@\n    \"environment\":\n-      name: production\n+      name: unprotected\n")]}, False),
+        ("Y-6 a mapping child removed under permissions:", {"files": [f(".github/workflows/ci.yml", patch="@@ -3,3 +3,2 @@\n    permissions:\n-      contents: read\n      checks: none\n")]}, False),
+        ("Y-6 a list item's child changed under environment:", {"files": [f(".github/workflows/ci.yml", patch="@@ -3,3 +3,3 @@\n    environment:\n      - name: a\n-        url: x\n+        url: y\n")]}, False),
+        ("a sibling key after an environment block is not its child", {"files": [f(".github/workflows/ci.yml", patch="@@ -3,4 +3,4 @@\n     environment: release\n-    timeout-minutes: 10\n+    timeout-minutes: 15\n")]}, True),
         ("Y-6 in capitals", {"files": [f(".github/workflows/ci.yml", patch=hunk("        X: ${{ SECRETS.TOKEN }}"))]}, False),
         ("Y-5 a workflow with no patch (too large)", {"files": [f(".github/workflows/ci.yml")]}, False),
         ("Y-4 a workflow added", {"files": [f(".github/workflows/new.yml", "added", patch=hunk("      - run: true"))]}, False),
