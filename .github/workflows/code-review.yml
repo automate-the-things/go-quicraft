@@ -5248,6 +5248,10 @@ jobs:
             local files tl reviews who live
             { [ "$FORGE" = github ] && [ -n "${CONFIG_ONLY_PR:-}" ] && [ -n "${CONFIG_ONLY_APPROVER:-}" ] &&
               [[ $1 =~ ^[0-9]+$ ]] && [[ $2 =~ ^[0-9a-f]{40}$ ]]; } || return 1
+            # LOCAL (go-quicraft): the base (sha and ref) the files are classified against, re-checked on the final live read.
+            local base bref
+            base=$(jq -er '.base.sha | select(type == "string" and test("^[0-9a-f]{40}$"))' <<<"$3" 2>/dev/null) || return 1
+            bref=$(jq -er '.base.ref | select(type == "string" and . != "")' <<<"$3" 2>/dev/null) || return 1
             files=$(co_all "/pulls/$1/files?") || return 1
             tl=$(co_all "/issues/$1/timeline?") || return 1
             reviews=$(co_all "/pulls/$1/reviews?") || return 1
@@ -5258,9 +5262,10 @@ jobs:
                   jq -sr --arg h "$2" "{pr: .[0], reviews: .[1], head: \$h} | $CONFIG_ONLY_APPROVER" 2>/dev/null) || return 1
             [ -n "$who" ] && [ "$who" != null ] || return 1
             live=$(co_get "/pulls/$1") || return 1
-            # LOCAL (go-quicraft): a needs-owner hold on this final live read refuses the exemption.
+            # LOCAL (go-quicraft): a needs-owner hold on this final live read refuses the exemption, and so does a base
+            # (sha or ref) other than the one the files were classified against: a retarget after the file lookup.
             printf '%s\n%s\n%s\n' "$live" "$files" "$tl" |
-              jq -se --arg h "$2" "{pr: .[0], files: .[1], events: .[2]} | .pr.head.sha == \$h and ($CONFIG_ONLY_PR) == true and ([.pr.labels[]?.name] | index(\"needs-owner\")) == null" >/dev/null 2>&1 ||
+              jq -se --arg h "$2" --arg b "$base" --arg r "$bref" "{pr: .[0], files: .[1], events: .[2]} | .pr.head.sha == \$h and .pr.base.sha == \$b and .pr.base.ref == \$r and ($CONFIG_ONLY_PR) == true and ([.pr.labels[]?.name] | index(\"needs-owner\")) == null" >/dev/null 2>&1 ||
               return 1
             printf '%s\n' "$who"
           }
@@ -6584,6 +6589,10 @@ jobs:
             local files tl reviews who live
             { [ "$FORGE" = github ] && [ -n "${CONFIG_ONLY_PR:-}" ] && [ -n "${CONFIG_ONLY_APPROVER:-}" ] &&
               [[ $1 =~ ^[0-9]+$ ]] && [[ $2 =~ ^[0-9a-f]{40}$ ]]; } || return 1
+            # LOCAL (go-quicraft): the base (sha and ref) the files are classified against, re-checked on the final live read.
+            local base bref
+            base=$(jq -er '.base.sha | select(type == "string" and test("^[0-9a-f]{40}$"))' <<<"$3" 2>/dev/null) || return 1
+            bref=$(jq -er '.base.ref | select(type == "string" and . != "")' <<<"$3" 2>/dev/null) || return 1
             files=$(co_all "/pulls/$1/files?") || return 1
             tl=$(co_all "/issues/$1/timeline?") || return 1
             reviews=$(co_all "/pulls/$1/reviews?") || return 1
@@ -6594,9 +6603,10 @@ jobs:
                   jq -sr --arg h "$2" "{pr: .[0], reviews: .[1], head: \$h} | $CONFIG_ONLY_APPROVER" 2>/dev/null) || return 1
             [ -n "$who" ] && [ "$who" != null ] || return 1
             live=$(co_get "/pulls/$1") || return 1
-            # LOCAL (go-quicraft): a needs-owner hold on this final live read refuses the exemption.
+            # LOCAL (go-quicraft): a needs-owner hold on this final live read refuses the exemption, and so does a base
+            # (sha or ref) other than the one the files were classified against: a retarget after the file lookup.
             printf '%s\n%s\n%s\n' "$live" "$files" "$tl" |
-              jq -se --arg h "$2" "{pr: .[0], files: .[1], events: .[2]} | .pr.head.sha == \$h and ($CONFIG_ONLY_PR) == true and ([.pr.labels[]?.name] | index(\"needs-owner\")) == null" >/dev/null 2>&1 ||
+              jq -se --arg h "$2" --arg b "$base" --arg r "$bref" "{pr: .[0], files: .[1], events: .[2]} | .pr.head.sha == \$h and .pr.base.sha == \$b and .pr.base.ref == \$r and ($CONFIG_ONLY_PR) == true and ([.pr.labels[]?.name] | index(\"needs-owner\")) == null" >/dev/null 2>&1 ||
               return 1
             printf '%s\n' "$who"
           }
@@ -7263,6 +7273,10 @@ jobs:
             local files tl reviews who live
             { [ "$FORGE" = github ] && [ -n "${CONFIG_ONLY_PR:-}" ] && [ -n "${CONFIG_ONLY_APPROVER:-}" ] &&
               [[ $1 =~ ^[0-9]+$ ]] && [[ $2 =~ ^[0-9a-f]{40}$ ]]; } || return 1
+            # LOCAL (go-quicraft): the base (sha and ref) the files are classified against, re-checked on the final live read.
+            local base bref
+            base=$(jq -er '.base.sha | select(type == "string" and test("^[0-9a-f]{40}$"))' <<<"$3" 2>/dev/null) || return 1
+            bref=$(jq -er '.base.ref | select(type == "string" and . != "")' <<<"$3" 2>/dev/null) || return 1
             files=$(co_all "/pulls/$1/files?") || return 1
             tl=$(co_all "/issues/$1/timeline?") || return 1
             reviews=$(co_all "/pulls/$1/reviews?") || return 1
@@ -7273,9 +7287,10 @@ jobs:
                   jq -sr --arg h "$2" "{pr: .[0], reviews: .[1], head: \$h} | $CONFIG_ONLY_APPROVER" 2>/dev/null) || return 1
             [ -n "$who" ] && [ "$who" != null ] || return 1
             live=$(co_get "/pulls/$1") || return 1
-            # LOCAL (go-quicraft): a needs-owner hold on this final live read refuses the exemption.
+            # LOCAL (go-quicraft): a needs-owner hold on this final live read refuses the exemption, and so does a base
+            # (sha or ref) other than the one the files were classified against: a retarget after the file lookup.
             printf '%s\n%s\n%s\n' "$live" "$files" "$tl" |
-              jq -se --arg h "$2" "{pr: .[0], files: .[1], events: .[2]} | .pr.head.sha == \$h and ($CONFIG_ONLY_PR) == true and ([.pr.labels[]?.name] | index(\"needs-owner\")) == null" >/dev/null 2>&1 ||
+              jq -se --arg h "$2" --arg b "$base" --arg r "$bref" "{pr: .[0], files: .[1], events: .[2]} | .pr.head.sha == \$h and .pr.base.sha == \$b and .pr.base.ref == \$r and ($CONFIG_ONLY_PR) == true and ([.pr.labels[]?.name] | index(\"needs-owner\")) == null" >/dev/null 2>&1 ||
               return 1
             printf '%s\n' "$who"
           }

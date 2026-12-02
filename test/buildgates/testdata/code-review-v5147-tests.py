@@ -196,10 +196,10 @@ def run_fake(script, routes, env_extra):
 
 # --- fixtures -------------------------------------------------------------
 
-def live_pr(author=APP, fork=False, labels=("ci", "code-review", "task:ready"), head=HEAD, state="open"):
+def live_pr(author=APP, fork=False, labels=("ci", "code-review", "task:ready"), head=HEAD, state="open", base=BASE, base_ref="main"):
     return {"number": 7, "state": state, "draft": False,
             "head": {"sha": head, "ref": "ci/template-v5147", "repo": {"full_name": "x/r" if fork else REPO}},
-            "base": {"ref": "main", "sha": BASE, "repo": {"full_name": REPO}},
+            "base": {"ref": base_ref, "sha": base, "repo": {"full_name": REPO}},
             "user": {"login": author, "id": 4242}, "labels": [{"name": l} for l in labels], "commits": 1}
 
 
@@ -561,10 +561,10 @@ def gate_routes(files=ROLLOUT, events=BY_TENANT, reviews=OK_REVIEWS, rv_code=200
             ["/pulls/7", 200, json.dumps(pr)]]
 
 
-def final_read_hold(routes, hold=True, reads=3):
+def final_read_hold(routes, hold=True, reads=3, **last_kw):
     # LOCAL (go-quicraft): the live PR reads before config_only's final one see no hold; that final read (and any
-    # later) carries needs-owner when hold is set.
-    last = live_pr(labels=("ci", "code-review", "task:ready") + (("needs-owner",) if hold else ()))
+    # later) carries needs-owner when hold is set, and any other field given in last_kw (a retargeted base).
+    last = live_pr(labels=("ci", "code-review", "task:ready") + (("needs-owner",) if hold else ()), **last_kw)
     return [r for r in routes if r[0] != "/pulls/7"] + [
         ["/pulls/7", "seq", [[200, json.dumps(live_pr())]] * (reads - 1) + [[200, json.dumps(last)]]]]
 
@@ -612,6 +612,11 @@ def section_g(src, env):
         rc, out, reqs, _ = run_fake(script, final_read_hold(gate_routes(), hold=False), genv)
         check(rc == 0 and f"config-only change, approved by {TENANT}" in out,
               f"G5 {name} gate: the same reads without the hold still exempt (rc={rc}, {tail(out, -200)})")
+        # LOCAL (go-quicraft): a retarget after the file lookup, seen only by config_only's final live read.
+        for what, kw in (("a new base sha", {"base": OLD}), ("a new base ref", {"base_ref": "release"})):
+            rc, out, reqs, _ = run_fake(script, final_read_hold(gate_routes(), hold=False, **kw), genv)
+            check(rc != 0 and "config-only change" not in out,
+                  f"G6 {name} gate: {what} only on the final live read: no config-only exemption (rc={rc}, {tail(out, -200)})")
         rc, out, reqs, _ = run_fake(script, gate_routes(reviews=[review(REVIEWER)], events=[labeled(APP, "ci")]),
                                     dict(genv, HEAD_REF="row/12-x"))
         check(rc == 0 and "config-only change" not in out and f"{REVIEWER} approved {HEAD}" in out,
@@ -639,6 +644,11 @@ def section_q(src, env):
     rc, out, reqs, _ = run_fake(q, final_read_hold(gate_routes(), hold=False, reads=2), qenv)
     check(rc == 0 and f"config-only change, approved by {TENANT}" in out,
           f"Q4 the queue job, the same reads without the hold still exempt (rc={rc}, {tail(out, -200)})")
+    # LOCAL (go-quicraft): a retarget after the file lookup, seen only by config_only's final live read.
+    for what, kw in (("a new base sha", {"base": OLD}), ("a new base ref", {"base_ref": "release"})):
+        rc, out, reqs, _ = run_fake(q, final_read_hold(gate_routes(), hold=False, reads=2, **kw), qenv)
+        check(rc != 0 and "config-only change" not in out,
+              f"Q5 the queue job, {what} only on the final live read: no config-only exemption (rc={rc}, {tail(out, -200)})")
 
 
 def section_u(src, v, ev):
