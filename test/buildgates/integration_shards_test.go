@@ -73,7 +73,7 @@ func TestIntegrationShardsCoverEveryPackageOnce(t *testing.T) {
 
 	shardOf := map[string]int{}
 	for s := 0; s < n; s++ {
-		cmd := exec.Command("make", "-s", "--no-print-directory", "it-shard-packages",
+		cmd := exec.CommandContext(t.Context(), "make", "-s", "--no-print-directory", "it-shard-packages",
 			"SHARD="+strconv.Itoa(s), "SHARDS="+strconv.Itoa(n))
 		cmd.Dir = repoRoot
 		out, err := cmd.CombinedOutput()
