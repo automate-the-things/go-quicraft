@@ -7,10 +7,11 @@ sets CI_RUNNER_POOL=balanced:
 
 v1.67 (the Tenant Agent's order 2026-12-01 18:17Z): a pull_request run is the
 fast tier and the merge_group run the full tier (M15-M17), a pull_request run
-is held by preflight (M18-M20), and automerge v13.4 merges nothing into a PR
-under CI_MERGE_QUEUE and re-runs a held run when a hold label comes off
-(M21-M22). automerge v13.6 also restarts a held run on its CI run's
-completion, each such run in its own concurrency group (M22c).
+is held by preflight (M18-M20), and automerge re-runs a held run when a hold
+label comes off (M22). automerge v13.6 also restarts a held run on its CI run's
+completion, each such run in its own concurrency group (M22c), and v13.7
+re-runs only the newest CI run on the head (M22d), with no schedule and no
+job that merges (M23).
 
   python3 -I test/buildgates/testdata/merge-queue-tests.py
 
@@ -53,12 +54,9 @@ def evaluate(expr, ctx):
 
 
 def automerge_checks():
-    """M21-M22c: automerge.yml's update_branch and restart-held job."""
+    """M22-M23c: automerge.yml's restart-held job (v13.7: its only job)."""
     am = open(AUTOMERGE).read()
-    ub = re.search(r"update_branch\(\) \{.*?\n          \}\n", am, re.S)
-    check(ub is not None and ub.group(0).index('"${CI_MERGE_QUEUE:-}" = true') < ub.group(0).index("/update?style=merge")
-          and "CI_MERGE_QUEUE: ${{ vars.CI_MERGE_QUEUE }}" in am,
-          "M21 automerge's update_branch returns before any merge when CI_MERGE_QUEUE is true")
+    # M21 (v13.4's update_branch under CI_MERGE_QUEUE) went with the merge job in v13.7.
     rj = re.search(r"\n  restart-held:\n(.*)", am, re.S)
     check(rj is not None and "github.server_url == 'https://github.com'" in rj.group(1)
           and "github.event.action == 'unlabeled'" in rj.group(1)
@@ -71,6 +69,24 @@ def automerge_checks():
           and "github.event.workflow_run.event == 'pull_request'" in rj.group(1)
           and "format('ci-run-{0}', github.event.workflow_run.id)" in am,
           "M22c v13.6: a completed pull_request CI run reaches the restart, in a concurrency group of its own")
+    check(re.match(r"# automerge v13\.7\b", am) is not None and rj is not None
+          and "HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}" in rj.group(1)
+          and rj.group(1).index('newest=$(latest)') < rj.group(1).index("actions/runs/$id/rerun"),
+          "M22d v13.7: the restart lists the head's CI runs before any re-run and reads the run's branch through env")
+    # M23 v13.7: event-only, one job, and nothing in it merges.
+    on = re.search(r"\non:\n((?:  [^\n]*\n|\s*\n)*)", am)
+    triggers = re.findall(r"^  ([a-z_]+):", on.group(1), re.M) if on else None
+    check(triggers == ["pull_request_target", "workflow_run"],
+          f"M23 automerge's triggers are pull_request_target and workflow_run only: {triggers}")
+    check(not re.search(r"^\s*(schedule|cron)\s*:", am, re.M) and "'*/" not in am,
+          "M23a automerge has no schedule trigger and no cron")
+    jobs_block = am[am.index("\njobs:\n"):] if "\njobs:\n" in am else ""
+    job_ids = re.findall(r"^  ([a-z][a-z0-9_-]*):\s*$", jobs_block, re.M)
+    check(job_ids == ["restart-held"], f"M23b automerge has one job, restart-held: {job_ids}")
+    merges = [m for m in (r"/merge\b", r"\bgh pr merge\b", r"enablePullRequestAutoMerge", r"\bgit (?:push|merge)\b",
+                          r"/update\?style=", r"secrets\.", r"contents: write", r"pull-requests: write")
+              if re.search(m, am)]
+    check(not merges, f"M23c no job in automerge merges, pushes, arms auto-merge, writes contents or PRs, or reads a secret: {merges}")
 
 
 def main():
@@ -176,7 +192,7 @@ def main():
     if os.path.exists(AUTOMERGE):
         automerge_checks()
     else:
-        print("skip M21-M22c: .github/workflows/automerge.yml is absent (a published export)")
+        print("skip M22-M23c: .github/workflows/automerge.yml is absent (a published export)")
     hl = re.findall(r"\n          HOLD_LABELS: '([^']*)'", text)
     check(hl == ["needs-owner"], f"M22b v1.69: the hold step's HOLD_LABELS is needs-owner only: {hl}")
 

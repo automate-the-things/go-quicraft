@@ -92,12 +92,12 @@
 # request never takes it, and a hosted selection is unchanged. Preflight's
 # own runs-on is unchanged: v1.66 removed every variable value from it.
 # test/buildgates/testdata/runner-select-tests.py part Q holds the cases.
-# go-quicraft (handbook 9272cac, 61df783, 02f7a05): automerge.yml v13.6 is
-# carried verbatim with code-review.yml v5.14.5 (handbook a2d7cf9). The LOCAL
-# `Runner labels` and `Runner template tests` preflight steps take the held
-# `if:` like the template's steps (a held run checks nothing out); the
-# template tests step also runs hold-tests.py, ci-gate-cancel-tests.py,
-# code-review-v5145-tests.py and automerge-approvers-tests.py.
+# go-quicraft (handbook 9272cac, 61df783, 02f7a05, 2af6671): automerge.yml
+# v13.7 is carried verbatim with code-review.yml v5.14.8 (handbook 1849e56).
+# The LOCAL `Runner labels` and `Runner template tests` preflight steps take
+# the held `if:` like the template's steps (a held run checks nothing out);
+# the template tests step also runs hold-tests.py, ci-gate-cancel-tests.py,
+# code-review-v5145-tests.py and code-review-v5147-tests.py.
 # test/buildgates pins the held preflight, the v1.67 tier and the gate.
 # v1.66 (2026-12-01, handbook issue 172; the v1.65 defect): under
 # CI_RUNNER_POOL=balanced, preflight no longer takes the main-only label. A
@@ -2324,9 +2324,8 @@ jobs:
           python3 -I test/buildgates/testdata/code-review-v5143-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.3 cancelled-while-queued attempt cases
           python3 -I test/buildgates/testdata/code-review-v5144-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.4 no-park and Dependabot cases
           python3 -I test/buildgates/testdata/code-review-v5145-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.5 five-round and gate-cause cases
-          python3 -I test/buildgates/testdata/automerge-approvers-tests.py   # LOCAL: automerge's approver-list check
-          python3 -I test/buildgates/testdata/hold-tests.py   # LOCAL: the v1.69/v1.70 held runs and automerge v13.6's restart
-          python3 -I test/buildgates/testdata/automerge-local-tests.py   # LOCAL: automerge's hold and trains-off paths
+          python3 -I test/buildgates/testdata/code-review-v5147-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.7 config-only and needs-owner restart cases
+          python3 -I test/buildgates/testdata/hold-tests.py   # LOCAL: the v1.69/v1.70 held runs and automerge v13.7's restart
           python3 -I test/buildgates/testdata/ci-gate-cancel-tests.py   # LOCAL: CI Gate's condition and held step (G13-G17)
 
       - name: Is every changed file docs or markdown?

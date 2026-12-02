@@ -331,7 +331,7 @@ def section_d(src):
     for tool in ("jq", "bash", "grep", "python3"):
         if shutil.which(tool) is None:
             fatal(f"{tool} is not on PATH")
-    env = {k: env_value(src, k) for k in ("NON_CODE_PATHS", "ROW_BRANCH", "TRUSTED_AUTHORS", "TRUSTED_PR",
+    env = {k: env_value(src, k) for k in ("NON_CODE_PATHS", "REVIEWED_PATHS", "CONFIG_ONLY_EXCLUDE", "ROW_BRANCH", "TRUSTED_AUTHORS", "TRUSTED_PR",
                                           "DEPENDENCY_BOT", "DEPENDENCY_PATHS", "DEPENDENCY_UPDATE",
                                           "DEPENDENCY_BOT_ID", "DEPENDENCY_COMMITTER", "DEPENDENCY_COMMITTER_ID")}
     check(env["DEPENDENCY_BOT"] == BOT and env["DEPENDENCY_BOT_ID"] == str(BOT_ID)
@@ -412,6 +412,7 @@ def section_d(src):
             # LOCAL (security): this repository's NON_CODE_PATHS counts a
             # workflow file as code, so the uses: bump keeps code=true; the
             # dependency exemption (deps=true) still holds.
+            # v5.14.7: a workflow file is never no-code, so code=true; the update is still deps=true.
             ("dependabot, package files and a uses: bump", [f("package.json"), f(".github/workflows/ci.yml", BUMP)],
              BOT, "true", "true"),
             ("dependabot, go.mod and main.go", DEPS_OK + [f("main.go")], BOT, "false", "true"),
