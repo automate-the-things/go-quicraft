@@ -2326,6 +2326,7 @@ jobs:
           python3 -I test/buildgates/testdata/code-review-v5145-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.5 five-round and gate-cause cases
           python3 -I test/buildgates/testdata/automerge-approvers-tests.py   # LOCAL: automerge's approver-list check
           python3 -I test/buildgates/testdata/hold-tests.py   # LOCAL: the v1.69/v1.70 held runs and automerge v13.6's restart
+          python3 -I test/buildgates/testdata/automerge-local-tests.py   # LOCAL: automerge's hold and trains-off paths
           python3 -I test/buildgates/testdata/ci-gate-cancel-tests.py   # LOCAL: CI Gate's condition and held step (G13-G17)
 
       - name: Is every changed file docs or markdown?

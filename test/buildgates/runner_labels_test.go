@@ -86,7 +86,7 @@ func TestPreflightRunsTheRunnerTemplateTests(t *testing.T) {
 		t.Errorf("the Runner template tests step must run on every run but a held one; got:\n%s", block)
 	}
 	for _, script := range []string{runnerLabelsTests, runnerSelectTests, rowJobTests, "testdata/code-review-v5144-tests.py", "testdata/code-review-v5145-tests.py",
-		"testdata/automerge-approvers-tests.py", "testdata/hold-tests.py", "testdata/ci-gate-cancel-tests.py"} {
+		"testdata/automerge-approvers-tests.py", "testdata/hold-tests.py", "testdata/automerge-local-tests.py", "testdata/ci-gate-cancel-tests.py"} {
 		want := "python3 -I test/buildgates/" + script
 		if !strings.Contains(block, want) {
 			t.Errorf("the Runner template tests step does not run %q", want)

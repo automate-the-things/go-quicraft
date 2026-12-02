@@ -7,5 +7,6 @@ import "testing"
 // builds no train and reports a PR behind main, and land() drops a train whose
 // PR is held.
 func TestAutomergeLocalHoldAndTrainsOff(t *testing.T) {
+	requirePrivateWorkflowFile(t, ".github/workflows/automerge.yml")
 	runTemplateTests(t, "testdata/automerge-local-tests.py")
 }

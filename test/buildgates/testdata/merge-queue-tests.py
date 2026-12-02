@@ -52,6 +52,27 @@ def evaluate(expr, ctx):
     return eval(py, {"__builtins__": {}})
 
 
+def automerge_checks():
+    """M21-M22c: automerge.yml's update_branch and restart-held job."""
+    am = open(AUTOMERGE).read()
+    ub = re.search(r"update_branch\(\) \{.*?\n          \}\n", am, re.S)
+    check(ub is not None and ub.group(0).index('"${CI_MERGE_QUEUE:-}" = true') < ub.group(0).index("/update?style=merge")
+          and "CI_MERGE_QUEUE: ${{ vars.CI_MERGE_QUEUE }}" in am,
+          "M21 automerge's update_branch returns before any merge when CI_MERGE_QUEUE is true")
+    rj = re.search(r"\n  restart-held:\n(.*)", am, re.S)
+    check(rj is not None and "github.server_url == 'https://github.com'" in rj.group(1)
+          and "github.event.action == 'unlabeled'" in rj.group(1)
+          and "github.event.label.name == 'needs-owner'\n" in rj.group(1)
+          and "actions/runs/$id/rerun" in rj.group(1),
+          "M22 automerge re-runs a held run when needs-owner is removed, on github.com only")
+    check(rj is not None and "needs-coordinator" not in rj.group(1) and "do-not-finish" not in rj.group(1),
+          "M22a v13.5: no abolished label restarts a held run")
+    check(rj is not None and "github.event_name == 'workflow_run' && github.event.workflow_run.name == 'CI'" in rj.group(1)
+          and "github.event.workflow_run.event == 'pull_request'" in rj.group(1)
+          and "format('ci-run-{0}', github.event.workflow_run.id)" in am,
+          "M22c v13.6: a completed pull_request CI run reaches the restart, in a concurrency group of its own")
+
+
 def main():
     text = open(CI).read()
     hv = re.match(r"# ci-template: v1\.(\d+) ", text)
@@ -150,23 +171,12 @@ def main():
           "M20 every preflight step after the guard skips on a held run")
     check('elif [ "$EVENT" = pull_request ] && [ -n "$HOLD" ]; then' in text and text.count("verdict=held") == 1,
           "M20a the guard sets held on a pull_request only")
-    am = open(AUTOMERGE).read()
-    ub = re.search(r"update_branch\(\) \{.*?\n          \}\n", am, re.S)
-    check(ub is not None and ub.group(0).index('"${CI_MERGE_QUEUE:-}" = true') < ub.group(0).index("/update?style=merge")
-          and "CI_MERGE_QUEUE: ${{ vars.CI_MERGE_QUEUE }}" in am,
-          "M21 automerge's update_branch returns before any merge when CI_MERGE_QUEUE is true")
-    rj = re.search(r"\n  restart-held:\n(.*)", am, re.S)
-    check(rj is not None and "github.server_url == 'https://github.com'" in rj.group(1)
-          and "github.event.action == 'unlabeled'" in rj.group(1)
-          and "github.event.label.name == 'needs-owner'\n" in rj.group(1)
-          and "actions/runs/$id/rerun" in rj.group(1),
-          "M22 automerge re-runs a held run when needs-owner is removed, on github.com only")
-    check(rj is not None and "needs-coordinator" not in rj.group(1) and "do-not-finish" not in rj.group(1),
-          "M22a v13.5: no abolished label restarts a held run")
-    check(rj is not None and "github.event_name == 'workflow_run' && github.event.workflow_run.name == 'CI'" in rj.group(1)
-          and "github.event.workflow_run.event == 'pull_request'" in rj.group(1)
-          and "format('ci-run-{0}', github.event.workflow_run.id)" in am,
-          "M22c v13.6: a completed pull_request CI run reaches the restart, in a concurrency group of its own")
+    # automerge.yml is export-ignored: a published export has none, and its
+    # checks (M21-M22c) run only where the file is present.
+    if os.path.exists(AUTOMERGE):
+        automerge_checks()
+    else:
+        print("skip M21-M22c: .github/workflows/automerge.yml is absent (a published export)")
     hl = re.findall(r"\n          HOLD_LABELS: '([^']*)'", text)
     check(hl == ["needs-owner"], f"M22b v1.69: the hold step's HOLD_LABELS is needs-owner only: {hl}")
 
