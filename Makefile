@@ -1740,7 +1740,7 @@ IT_SUITE_RUN = status=0; \
 # packages of that pair that are in IT_PKGS run, and nothing when neither is.
 # integration-test runs it after IT_CMD succeeds, under the same teardown,
 # unless IT_WALSYNC=0; the target integration-test-walsync runs it alone.
-# ci.yml's package shards pass IT_WALSYNC=0 and its walsync-lin and
+# ci.yml's package shards pass IT_WALSYNC=0 and its walsync-lin-a/-b and
 # walsync-e2e legs run integration-test-walsync. Host side: the image has no
 # make.
 IT_WALSYNC_ALL     = $(filter $(INT_TEST_DIR)/...,$(IT_PKGS))
@@ -1749,11 +1749,18 @@ IT_WALSYNC_E2E     = $(if $(IT_WALSYNC_ALL)$(filter $(INT_TEST_DIR)/e2e $(INT_TE
 IT_WALSYNC_TEST    = go test -race -count=1 -tags=integration$(if $(strip $(GO_BUILD_TAGS)),$(comma)$(GO_TAGS_CSV)) -timeout=1800s -p 1
 IT_WALSYNC_COMPOSE = GO_QUICRAFT_IT_IMAGE='$(IT_IMAGE)' docker compose -f $(DEVCONTAINER_COMPOSE) -p '$(IT_PROJECT)' \
 	run --rm -e QUICRAFT_IT_WAL_SYNC=1 integration $(IT_WALSYNC_TEST)
+# IT_RUN and IT_SKIP, when set, become the linearizability pass's -run and
+# -skip (the e2e pass keeps its own -run 'Partition'). ci.yml splits the
+# walsync-lin pass in two legs with them: leg a runs IT_RUN, leg b skips the
+# same regex, so a new test always lands in one leg. Empty runs every test.
+IT_RUN ?=
+IT_SKIP ?=
+IT_WALSYNC_FILTER = $(if $(strip $(IT_RUN)), -run '$(IT_RUN)')$(if $(strip $(IT_SKIP)), -skip '$(IT_SKIP)')
 # A shell fragment, each command ended by `;`: it leaves the first failure's
 # exit code in $$status and runs nothing after a failure.
 IT_WALSYNC_RUN = \
 	$(if $(IT_WALSYNC_LIN),echo "==> WAL-sync mode: $(IT_WALSYNC_LIN)"; \
-	$(IT_WALSYNC_COMPOSE) $(IT_WALSYNC_LIN) || status=$$?;) \
+	$(IT_WALSYNC_COMPOSE)$(IT_WALSYNC_FILTER) $(IT_WALSYNC_LIN) || status=$$?;) \
 	$(if $(IT_WALSYNC_E2E),[ $$status -ne 0 ] || echo "==> WAL-sync mode: $(IT_WALSYNC_E2E) -run Partition"; \
 	[ $$status -ne 0 ] || $(IT_WALSYNC_COMPOSE) -run 'Partition' $(IT_WALSYNC_E2E) || status=$$?;)
 
