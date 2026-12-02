@@ -30,8 +30,9 @@ round, and removing `needs-owner` restarts the review.
   U. `unlabeled`: the trigger takes it; its run is alone in its run-id
      group; the removal of `needs-owner` runs the codex job under the
      required name and its guard as a fresh request (a review starts), a
-     fork head's scope and gate run; any other removal starts no job and
-     no skipped job carries the required name; on a head Codex already
+     fork head's scope and gate run; any other removal (LOCAL
+     (go-quicraft)) runs the gate under the required name and starts no
+     review, the codex job in its gate group; on a head Codex already
      approved, the guard ends skip=reviewed (no new round) and the gate
      passes.
 
@@ -701,10 +702,21 @@ def section_u(src, v, ev):
         for fork in (False, True):
             for server in (v.GH, v.GITEA):
                 ran, folded, did, names = outcome(label, ready, fork=fork, server=server)
-                idle = not any(ran[j] for j in ("supersede", "scope", "review", "review-opencode", "gate", "queue"))
-                check(idle and REQUIRED not in names.values(),
-                      f"U4 {label} removed ({'fork' if fork else 'same repository'}, {'GitHub' if server == v.GH else 'Gitea'}): "
-                      f"no job runs and no skipped job is named {REQUIRED} ({ran}, {names})")
+                # LOCAL (go-quicraft): the removal runs the gate under the
+                # required name, as an unrelated `labeled` event does, and
+                # starts no review (#1341 round 17).
+                where = f"({'fork' if fork else 'same repository'}, {'GitHub' if server == v.GH else 'Gitea'})"
+                if server == v.GH and not fork:
+                    check(ran["review"] and names["review"] == REQUIRED and did and not folded["review"] and folded["gate"],
+                          f"U4 {label} removed {where}: the codex job runs as {REQUIRED} in gate mode, no review ({ran}, {folded}, {names})")
+                    ctx = v.context("unlabeled", False, ready, label=label)
+                    ctx["github"]["event_name"] = "pull_request_target"
+                    gexpr = once(r"\n    concurrency:\n      group: >-\n(.*?)\n      cancel-in-progress:", job(src, "review"), "the review job's group")
+                    grp = ev["evaluate"](" ".join(gexpr.split()), ctx)[0]
+                    check(str(grp).startswith("code-review-gate-codex-"), f"U4 {label} removed {where}: the gate group (got {grp!r})")
+                else:
+                    check(ran["gate"] and names["gate"] == REQUIRED and not ran["review"] and not ran["review-opencode"],
+                          f"U4 {label} removed {where}: the gate job runs as {REQUIRED}, no review ({ran}, {names})")
 
     # U5: the guard reads the removal as a fresh request on the live head.
     guard = run_script(step(job(src, "review"), GUARD))

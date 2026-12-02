@@ -2139,11 +2139,13 @@ jobs:
     # v5.13.0 (header): on GitHub, for a head in this repository, this job is
     # the gate too and carries the required context; on Gitea, and for a fork
     # head (which never runs it), it keeps its name.
+    # LOCAL (go-quicraft): every `unlabeled` event keeps the required name: a
+    # removal other than `needs-owner` runs the gate steps only, as an
+    # unrelated `labeled` event does, so the newest suite carries the context.
     name: >-
       ${{ github.server_url == 'https://github.com'
       && github.event.pull_request.draft != true
       && github.event.pull_request.head.repo.full_name == github.repository
-      && (github.event.action != 'unlabeled' || github.event.label.name == 'needs-owner')
       && 'Code Review (codex)' || 'Codex review' }}
     # v5.12.1: after InfoSec's guard; a change it clears takes no round.
     needs: scope
@@ -2179,11 +2181,15 @@ jobs:
     # v5.14.7: an `unlabeled` event only when `needs-owner` comes off; any
     # other removal skips this job under the name `Codex review`, never the
     # required name (above).
+    # LOCAL (go-quicraft): on GitHub every removal runs this job under the
+    # required name; one other than `needs-owner` runs the gate steps only
+    # (the guard step's `if:`). On Gitea the gate job carries the context.
     if: >-
       !cancelled()
       && github.event.pull_request.draft != true
       && github.event.pull_request.head.repo.full_name == github.repository
-      && (github.event.action != 'unlabeled' || github.event.label.name == 'needs-owner')
+      && (github.server_url == 'https://github.com'
+      || github.event.action != 'unlabeled' || github.event.label.name == 'needs-owner')
       && (github.server_url == 'https://github.com'
       || (needs.scope.result == 'success'
       && github.event.pull_request.draft != true
@@ -2233,10 +2239,13 @@ jobs:
     # LOCAL (security): an `edited` event runs the gate steps only (see
     # `on:`), so it takes the gate group too and never waits behind, or
     # replaces, a pending requested review.
+    # LOCAL (go-quicraft): an `unlabeled` event other than `needs-owner` runs
+    # the gate steps only, so it takes the gate group too.
     concurrency:
       group: >-
         ${{ format('code-review-{0}{1}-{2}',
         github.server_url == 'https://github.com' && (github.event.action == 'edited'
+        || (github.event.action == 'unlabeled' && github.event.label.name != 'needs-owner')
         || (github.event.action == 'labeled'
         && github.event.label.name != 'code-review' && github.event.label.name != 'task:ready'
         && !startsWith(github.event.label.name, 'agent:') && !startsWith(github.event.label.name, 'model:')
@@ -2866,9 +2875,12 @@ jobs:
         # LOCAL (security): never on `edited` (only the gate runs on it), and
         # no scope-skip test here: a change the gate needs reviewed is never
         # skipped (the review job's `if:`).
+        # LOCAL (go-quicraft): an `unlabeled` event only when `needs-owner`
+        # comes off; any other removal runs the gate steps only.
         if: >-
           github.event.pull_request.state == 'open'
           && github.event.action != 'edited'
+          && (github.event.action != 'unlabeled' || github.event.label.name == 'needs-owner')
           && (github.event.action != 'labeled'
           || github.event.label.name == 'code-review'
           || github.event.label.name == 'task:ready'
@@ -6353,10 +6365,10 @@ jobs:
     # v5.14.0 (header): never on merge_group, where the `queue` job carries
     # the required name; a merge_group event has no pull_request, so the
     # fork clause alone would read it as a fork head.
+    # LOCAL (go-quicraft): every `unlabeled` event keeps the required name.
     name: >-
       ${{ github.event_name != 'merge_group'
       && github.event.pull_request.draft != true
-      && (github.event.action != 'unlabeled' || github.event.label.name == 'needs-owner')
       && (github.server_url != 'https://github.com'
       || github.event.pull_request.head.repo.full_name != github.repository)
       && 'Code Review (codex)' || 'Code Review (not requested)' }}
@@ -6368,10 +6380,11 @@ jobs:
     # for a head in this repository on GitHub the codex job's gate steps
     # run on `edited` instead (the review job's `if:`).
     # v5.14.7: an `unlabeled` event only when `needs-owner` comes off.
+    # LOCAL (go-quicraft): every `unlabeled` event, as an unrelated `labeled`
+    # one: the gate reads the standing verdict and keeps the required context.
     if: >-
       always() && github.event_name != 'merge_group'
       && github.event.pull_request.draft != true
-      && (github.event.action != 'unlabeled' || github.event.label.name == 'needs-owner')
       && (github.server_url != 'https://github.com'
       || github.event.pull_request.head.repo.full_name != github.repository)
     # v5.12.2: one gate per head. A newer event's gate cancels an older one,
