@@ -351,7 +351,7 @@ integration-test: docker-build-it
 	@status=0; \
 	GO_QUICRAFT_IT_IMAGE='$(IT_IMAGE)' docker compose -f $(DEVCONTAINER_COMPOSE) -p '$(IT_PROJECT)' \
 		run --rm integration $(IT_CMD) || status=$$?; \
-	if [ $$status -eq 0 ]; then :; $(IT_WALSYNC_RUN) fi; \
+	$(if $(filter 1,$(IT_WALSYNC)),if [ $$status -eq 0 ]; then :; $(IT_WALSYNC_RUN) fi;) \
 	GO_QUICRAFT_IT_IMAGE='$(IT_IMAGE)' docker compose -f $(DEVCONTAINER_COMPOSE) -p '$(IT_PROJECT)' \
 		down --volumes >/dev/null 2>&1 || true; \
 	exit $$status
@@ -1723,6 +1723,8 @@ IT_PROJECT ?= go-quicraft-it-$(DOCKER_TAG)
 # (`make it-shard-packages`).
 IT_PKGS    ?= $(INT_TEST_DIR)/... $(CLUSTERPROOF_DIR)/... $(DURABLE_DIR)/...
 IT_CMD     ?= go test -race -count=1 -tags=integration$(if $(strip $(GO_BUILD_TAGS)),$(comma)$(GO_TAGS_CSV)) -timeout=1800s -p 1 $(IT_PKGS)
+# IT_WALSYNC=0 leaves the WAL-sync pass out of integration-test (ci.yml runs it as its own legs).
+IT_WALSYNC ?= 1
 # One suite in the integration image (integration-test-raft and friends): the
 # image carries no make, so the target passes the go test command itself.
 # $(call IT_SUITE_RUN,<timeout>,<packages>) runs it under the hardened compose
@@ -1735,10 +1737,12 @@ IT_SUITE_RUN = status=0; \
 # WAL-sync mode (#1164): the linearizability suite and the e2e Partition
 # cases again with QUICRAFT_IT_WAL_SYNC=1, so every host fdatasyncs its WAL
 # before an ack as production does (the harnesses' default skips it). Only the
-# packages of that pair that are in IT_PKGS run, and nothing when neither is,
-# so each ci.yml integration shard runs the ones it holds. integration-test
-# runs it after IT_CMD succeeds, under the same teardown; the target
-# integration-test-walsync runs it alone. Host side: the image has no make.
+# packages of that pair that are in IT_PKGS run, and nothing when neither is.
+# integration-test runs it after IT_CMD succeeds, under the same teardown,
+# unless IT_WALSYNC=0; the target integration-test-walsync runs it alone.
+# ci.yml's package shards pass IT_WALSYNC=0 and its walsync-lin and
+# walsync-e2e legs run integration-test-walsync. Host side: the image has no
+# make.
 IT_WALSYNC_ALL     = $(filter $(INT_TEST_DIR)/...,$(IT_PKGS))
 IT_WALSYNC_LIN     = $(if $(IT_WALSYNC_ALL)$(filter $(INT_TEST_DIR)/linearizability $(INT_TEST_DIR)/linearizability/...,$(IT_PKGS)),$(INT_TEST_DIR)/linearizability/...)
 IT_WALSYNC_E2E     = $(if $(IT_WALSYNC_ALL)$(filter $(INT_TEST_DIR)/e2e $(INT_TEST_DIR)/e2e/...,$(IT_PKGS)),$(INT_TEST_DIR)/e2e)

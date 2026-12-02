@@ -3147,8 +3147,10 @@ jobs:
   # Hosted runners: the suite is dealt over IT_SHARDS shards by test-file
   # size (`make it-shard-packages`), each its own compose stack (IT_PROJECT
   # carries the shard) under the same 8g integration cap (compose.yaml).
+  # The WAL-sync pass (#1164) runs as two legs of its own (walsync-lin,
+  # walsync-e2e) beside the package shards, not after them in each shard.
   integration:
-    name: Integration [integration image, shard ${{ matrix.shard }}/2]
+    name: Integration [integration image, ${{ matrix.shard }}]
     # v1.26: never on a draft PR, ci:full or not. v1.29.3: on a schedule run,
     # only on the schedule guard's `run`. v1.30: only on `run` on every event
     # (a proven main push and a refused run skip it).
@@ -3160,16 +3162,21 @@ jobs:
     if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # v1.48
     # >>> CUSTOMIZE (go-quicraft)
-    # Behind the image job: it was the other multi-node QUIC load on a shared
-    # runner host. Kept so a forge whose ubuntu-latest runners share a host
-    # still serializes them; on hosted runners it costs wall time only.
-    needs: [image, preflight]
+    # Only preflight (ci-template v1.34): the job builds the integration image itself when absent.
+    needs: [preflight]
     # <<< CUSTOMIZE
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1]   # 0..IT_SHARDS-1
+        shard: ['0', '1']   # 0..IT_SHARDS-1, the package shards
+        walsync: ['']
+        include:
+          # WAL-sync mode (#1164) as its own legs beside the package shards.
+          - shard: walsync-lin
+            walsync: ./test/integration/linearizability/...
+          - shard: walsync-e2e
+            walsync: ./test/integration/e2e
     env:
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
       IT_PROJECT: ${{ github.event.repository.name }}-ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
@@ -3283,11 +3290,18 @@ jobs:
       # builds nothing.
       - name: make integration-test (integration image)
         if: ${{ success() && (runner.environment == 'github-hosted' || steps.it-history.outcome == 'success') }}
+        env:
+          WALSYNC_PKGS: ${{ matrix.walsync }}
         run: |
-          pkgs=$(make -s it-shard-packages SHARD="$SHARD" SHARDS="$IT_SHARDS" | tr '\n' ' ')
-          [ -n "${pkgs// /}" ] || { echo "FAIL: integration shard $SHARD of $IT_SHARDS has no packages"; exit 1; }
-          echo "integration shard $SHARD of $IT_SHARDS: $pkgs"
-          make integration-test MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_PROJECT="$IT_PROJECT" IT_IMAGE="$IT_IMAGE" GO_BUILD_TAGS="$GO_BUILD_TAGS" IT_PKGS="$pkgs"
+          if [ -n "$WALSYNC_PKGS" ]; then
+            echo "integration WAL-sync leg $SHARD: $WALSYNC_PKGS"
+            make integration-test-walsync MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_PROJECT="$IT_PROJECT" IT_IMAGE="$IT_IMAGE" GO_BUILD_TAGS="$GO_BUILD_TAGS" IT_PKGS="$WALSYNC_PKGS"
+          else
+            pkgs=$(make -s it-shard-packages SHARD="$SHARD" SHARDS="$IT_SHARDS" | tr '\n' ' ')
+            [ -n "${pkgs// /}" ] || { echo "FAIL: integration shard $SHARD of $IT_SHARDS has no packages"; exit 1; }
+            echo "integration shard $SHARD of $IT_SHARDS: $pkgs"
+            make integration-test MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_PROJECT="$IT_PROJECT" IT_IMAGE="$IT_IMAGE" GO_BUILD_TAGS="$GO_BUILD_TAGS" IT_PKGS="$pkgs" IT_WALSYNC=0
+          fi
 
       - name: Tear down
         if: always()
@@ -3447,7 +3461,7 @@ jobs:
     # pull_request only with ci:full); a docs-only PR skips it, and CI Gate
     # reads it as `full`.
     if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
-    needs: [image, integration, preflight]
+    needs: [image, preflight]
     timeout-minutes: 90      # hosted runner: a cold toolchain image build, then the suite (6 h cap)
     env:
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
@@ -3982,7 +3996,7 @@ jobs:
     # pull_request only with ci:full); a docs-only PR skips it, and CI Gate
     # reads it as `full`.
     if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
-    needs: [integration, preflight]
+    needs: [preflight]
     timeout-minutes: 60      # hosted runner: a cold toolchain image build, then the suite (6 h cap)
     env:
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
@@ -4064,7 +4078,7 @@ jobs:
     # pull_request only with ci:full); a docs-only PR skips it, and CI Gate
     # reads it as `full`.
     if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
-    needs: [integration, preflight]
+    needs: [preflight]
     timeout-minutes: 120     # hosted runner: a cold toolchain image build, then the unsharded fips140=only run (6 h cap)
     env:
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
