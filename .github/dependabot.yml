@@ -78,25 +78,44 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
 
   # --- Docker base images (devcontainer + benchmark containers) ---
+  # One grouped PR per directory and week, as for the modules above.
   - package-ecosystem: docker
     directory: "/build/docker/devcontainer"
     schedule:
       interval: weekly
+    groups:
+      docker-images:
+        patterns: ["*"]
   - package-ecosystem: docker
     directory: "/test/performance/quicraft"
     schedule:
       interval: weekly
+    groups:
+      docker-images:
+        patterns: ["*"]
   - package-ecosystem: docker
     directory: "/test/performance/dragonboat"
     schedule:
       interval: weekly
+    groups:
+      docker-images:
+        patterns: ["*"]
   - package-ecosystem: docker
     directory: "/test/performance/etcd"
     schedule:
       interval: weekly
+    groups:
+      docker-images:
+        patterns: ["*"]
   - package-ecosystem: docker
     directory: "/test/performance/openraft"
     schedule:
       interval: weekly
+    groups:
+      docker-images:
+        patterns: ["*"]
