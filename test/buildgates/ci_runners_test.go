@@ -91,6 +91,9 @@ var ciRunnerSelection = map[string]string{
 	// ci-template v1.78: ubuntu-latest on github.com on every event (python3
 	// on the runner); `batch` only off github.com.
 	"template-harness": "${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
+	// ci-template v1.80: gitleaks scans the pull request diff on a hosted
+	// runner on github.com, as template-harness; `batch` only off it.
+	"gitleaks": "${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
 }
 
 // workflowJob is one job of a workflow and its runs-on node.
