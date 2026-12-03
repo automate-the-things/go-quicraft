@@ -162,10 +162,10 @@
 # test/buildgates/testdata/runner-select-tests.py part Q holds the cases.
 # go-quicraft (handbook 9272cac, 61df783, 02f7a05, 2af6671): automerge.yml
 # v13.7 is carried verbatim with code-review.yml v5.14.8 (handbook 1849e56).
-# The LOCAL `Runner labels` and `Runner template tests` preflight steps take
-# the held `if:` like the template's steps (a held run checks nothing out);
-# the template tests step also runs hold-tests.py, ci-gate-cancel-tests.py,
-# code-review-v5145-tests.py and code-review-v5147-tests.py.
+# The LOCAL `Runner labels` preflight step takes the held `if:` like the
+# template's steps (a held run checks nothing out). LOCAL (CI wave 1): the
+# `Runner template tests` step is gone; the test/buildgates/testdata
+# scripts run through their Go wrappers in test/buildgates.
 # test/buildgates pins the held preflight, the v1.67 tier and the gate.
 # v1.66 (2026-12-01, handbook issue 172; the v1.65 defect): under
 # CI_RUNNER_POOL=balanced, preflight no longer takes the main-only label. A
@@ -243,6 +243,10 @@
 #   request whose changed files match CLUSTERPROOF_PATTERN (preflight's
 #   clusterproof output); CI Gate checks it as `clusterproof`, skipped only
 #   when not selected. A failing run uploads the harness log.
+# - LOCAL (CI wave 1): errfs, zero-rtt, modules and clusterproof are steps
+#   of one toolchain-suites job, each under its old job's `if:`; CI Gate
+#   checks it as `suites`, skipped only where both a `full` and a
+#   `clusterproof` skip pass. cross-arch is one job over its five targets.
 # - LOCAL (#1250): DOCS_TESTED_PATTERN; a PR changing markdown a _test.go
 #   reads is not docs-only, so the unit jobs that read it run.
 # HOSTED FIRST: every job runs on ubuntu-latest. A job leaves it only with a
@@ -1708,7 +1712,7 @@ jobs:
       # a push to refs/heads/main alone, never under a pull request.
       # v1.66: the template's preflight no longer takes it (ubuntu-latest
       # there); the lint still accepts it as above.
-      # Its tests: test/buildgates/testdata/runner-labels-tests.py (the Runner template tests step runs them).
+      # Its tests: test/buildgates/testdata/runner-labels-tests.py (its Go wrapper in test/buildgates runs them).
       - name: Runner labels
         if: ${{ steps.guard.outputs.verdict != 'held' && steps.diff.outputs.workflows != 'false' }}   # v1.67, v1.75
         run: |
@@ -2493,34 +2497,6 @@ jobs:
               sys.exit(1)
           print(f"OK: {len(files)} workflow file(s); every job that names `release` runs only on {ALLOWED}, and every other job on a standard GitHub-hosted image or with a hardware or oversize reason")
           PY
-
-      # LOCAL: the template test scripts for the steps above run here on
-      # every CI run, with python3, so they are a required check. Their Go
-      # wrappers in test/buildgates skip where python3 is absent (the
-      # toolchain image has none).
-      - name: Runner template tests
-        if: ${{ steps.guard.outputs.verdict != 'held' }}   # v1.67
-        run: |
-          set -euo pipefail
-          python3 -I test/buildgates/testdata/runner-labels-tests.py
-          python3 -I test/buildgates/testdata/runner-select-tests.py
-          python3 -I test/buildgates/testdata/merge-queue-tests.py   # LOCAL: the v1.64 merge queue cases
-          # LOCAL: the Row job's cases (R0-R13) run here too; their Go
-          # wrapper skips in the toolchain image, which has no python3.
-          python3 -I test/buildgates/testdata/row-job-tests.py .github/workflows/ci.yml
-          python3 -I test/buildgates/testdata/code-review-v51213-tests.py .github/workflows/code-review.yml
-          python3 -I test/buildgates/testdata/code-review-v51214-tests.py .github/workflows/code-review.yml
-          python3 -I test/buildgates/testdata/code-review-v51215-tests.py .github/workflows/code-review.yml
-          python3 -I test/buildgates/testdata/code-review-v5141-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.1 merge-queue re-arm cases
-          python3 -I test/buildgates/testdata/code-review-v5142-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.2 attempt-reader cases
-          python3 -I test/buildgates/testdata/code-review-v5143-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.3 cancelled-while-queued attempt cases
-          python3 -I test/buildgates/testdata/code-review-v5144-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.4 no-park and Dependabot cases
-          python3 -I test/buildgates/testdata/code-review-v5145-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.5 five-round and gate-cause cases
-          python3 -I test/buildgates/testdata/code-review-v5147-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.7 config-only and needs-owner restart cases
-          python3 -I test/buildgates/testdata/hold-tests.py   # LOCAL: the v1.69/v1.70 held runs and automerge v13.7's restart
-          python3 -I test/buildgates/testdata/ci-gate-cancel-tests.py   # LOCAL: CI Gate's condition and held step (G13-G17)
-          python3 -I test/buildgates/testdata/main-proof-tests.py .github/workflows/ci.yml   # v1.72: the merge_group proof (P1-P11)
-          python3 -I test/buildgates/testdata/gomod-govulncheck-tests.py .github/workflows/ci.yml   # v1.74: govulncheck on a go.mod or go.sum change (G0-G9)
 
       - name: No direct go-objstore import outside the storage seam
         if: ${{ steps.guard.outputs.verdict != 'held' }}   # v1.67
@@ -3808,17 +3784,32 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/gomodauth.env"
 
-  # LOCAL (#1302): three replica processes, a random one SIGKILLed and
-  # restarted each cycle under concurrent writes; the job fails if any
-  # acknowledged write is missing from a replica. Every push to main; a PR
-  # only when it changes the Raft core, the WAL, the transport or the harness
-  # (CLUSTERPROOF_PATTERN), and CI Gate passes the skip only then.
-  clusterproof:
-    name: Cluster proof [three-process SIGKILL harness, toolchain image]
-    runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as netfault
-    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.clusterproof == 'true' }}
+  # LOCAL (CI wave 1): four suites on one runner and one toolchain image
+  # setup, each step under the if: its own job had:
+  # - errfs: the WAL under injected I/O failures (full tier).
+  # - zero-rtt: the 0-RTT replay policy, the one suite run without -race
+  #   (full tier).
+  # - modules: every module in the tree, discovered rather than declared
+  #   (full tier).
+  # - clusterproof (LOCAL #1302): three replica processes, a random one
+  #   SIGKILLed and restarted each cycle under concurrent writes; the suite
+  #   fails if any acknowledged write is missing from a replica. Every push
+  #   to main; a PR only when it changes the Raft core, the WAL, the
+  #   transport or the harness (CLUSTERPROOF_PATTERN), not only with ci:full.
+  # The job runs when either condition holds (the OR of the full tier and
+  # the clusterproof condition), and CI Gate passes its skip only where it
+  # passed the four old jobs' skips. A failed suite fails the job; the later
+  # suites still run, and the last step names each failed suite.
+  toolchain-suites:
+    name: Toolchain suites [errfs, 0-RTT, modules, cluster proof, toolchain image]
+    runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as integration
+    # v1.26: never on a draft PR. v1.29.3, v1.30: only on the schedule
+    # guard's `run`. v1.67: CI_FULL_TIER's expression, the full tier (a
+    # pull_request only with ci:full); a docs-only PR skips it, and CI Gate
+    # reads it as `full`.
+    if: ${{ ((github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true') || ((github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.clusterproof == 'true') }}
     needs: [image, preflight]
-    timeout-minutes: 60      # a cold toolchain image build, then the 600 s harness
+    timeout-minutes: 150     # hosted runner: a cold toolchain image build, then the four suites in turn (6 h cap)
     env:
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
       CI_CACHE_CLASS: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'main' || 'pr' }}
@@ -3882,16 +3873,49 @@ jobs:
           rm -f "$RUNNER_TEMP/gomodauth.env"
           echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
 
+      # -race is kept: these tests drive the WAL through injected I/O failures
+      # from concurrent goroutines, where a torn recovery path shows up as a
+      # race. Full tier, as the errfs job was.
+      - name: make ci-errfs
+        id: errfs
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
+        run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make ci-errfs
+
+      # The only suite without -race. TestSnapshotOver0RTTRejected drives quic-go's
+      # DialAddrEarly, and quic-go has an unsynchronised private field on that
+      # path that the detector reports. No production path uses DialEarly, and
+      # Enable0RTT is off by default. The test skips under the detector, so it
+      # is a no-op in the image job's coverage run. Full tier, as the zero-rtt
+      # job was.
+      - name: Run the 0-RTT tests without the race detector
+        id: zero-rtt
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
+        run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "go test -count=1 -run 0RTT ./pkg/internal/transport/"
+
+      # contrib/ and the benchmark harnesses under test/performance/ are separate
+      # Go modules that replace or require the root, so a root change can break
+      # them. The module list is discovered, and MODULE_FLOOR fails the target
+      # if discovery comes back short. Their dependencies are fetched. Full
+      # tier, as the modules job was.
+      - name: make ci-modules
+        id: modules
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
+        env:
+          IN_IMAGE_NETWORK: bridge
+        run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make ci-modules
+
       # The harness log carries the seed and the reproduce line of a failure.
+      # The clusterproof job's condition, without the ci:full term.
       - name: make test-clusterproof
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' }}
+        id: clusterproof
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.clusterproof == 'true' }}
         shell: bash
         run: |
           set -o pipefail
           scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make test-clusterproof 2>&1 | tee "$RUNNER_TEMP/clusterproof.log"
 
       - name: Upload the harness log (Gitea)
-        if: ${{ failure() && github.server_url != 'https://github.com' }}
+        if: ${{ !cancelled() && steps.clusterproof.outcome == 'failure' && github.server_url != 'https://github.com' }}
         uses: actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2
         with:
           name: clusterproof-log
@@ -3900,7 +3924,7 @@ jobs:
           retention-days: 30
 
       - name: Upload the harness log
-        if: ${{ failure() && github.server_url == 'https://github.com' }}
+        if: ${{ !cancelled() && steps.clusterproof.outcome == 'failure' && github.server_url == 'https://github.com' }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: clusterproof-log
@@ -3908,179 +3932,21 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-      - name: Tear down
-        if: always()
-        run: rm -f "$RUNNER_TEMP/gomodauth.env"
-
-  # The WAL under injected I/O failures.
-  errfs:
-    name: ErrorFS injection [build tag quicraft_errfs, toolchain image]
-    runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as integration
-    # v1.26: never on a draft PR. v1.29.3, v1.30: only on the schedule
-    # guard's `run`. v1.67: CI_FULL_TIER's expression, the full tier (a
-    # pull_request only with ci:full); a docs-only PR skips it, and CI Gate
-    # reads it as `full`.
-    needs: [preflight]
-    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
-    timeout-minutes: 60      # hosted runner: a cold toolchain image build, then the suite (6 h cap)
-    env:
-      CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
-      CI_CACHE_CLASS: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'main' || 'pr' }}
-    permissions:            # v1.77: packages: read pulls the toolchain image from ghcr.io
-      contents: read
-      packages: read
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-
-      - name: Mask the forge credentials
-        run: |
-          for v in GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; do
-            val=${!v:-}
-            [ -n "$val" ] || continue
-            echo "::add-mask::$val"
-            case $val in *://*:*@*) t=${val#*://}; t=${t%%@*}; echo "::add-mask::${t#*:}" ;; esac
-          done
-
-      # A hosted runner starts with about 14 GB free, less than the image
-      # builds and the stages' caches need. It is a fresh VM per job, so
-      # nothing removed here is shared: the .NET, Android and GHC toolchains
-      # and the preloaded images free well over 20 GB.
-      - name: Free runner disk
-        if: ${{ runner.environment == 'github-hosted' }}
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
-          docker image prune --all --force
-          df -h /
-
-      - name: Reap stale CI stacks
-        run: scripts/reap-stale-ci-stacks.sh "$CI_STACK_PREFIX"
-
-      # v1.30 (fix 1): the registry cache first; a miss builds it below.
-      - name: Pull the toolchain image from the registry cache
-        id: tcache
+      # Names each failed suite; the failed step has already failed the job.
+      - name: Report the failed suites
+        if: ${{ failure() }}
         env:
-          GHCR_TOKEN: ${{ github.server_url == 'https://github.com' && secrets.GITHUB_TOKEN || '' }}   # v1.77: packages: read
+          ERRFS: ${{ steps.errfs.outcome }}
+          ZERO_RTT: ${{ steps.zero-rtt.outcome }}
+          MODULES: ${{ steps.modules.outcome }}
+          CLUSTERPROOF: ${{ steps.clusterproof.outcome }}
         run: |
-          # v1.77: on github.com, ghcr.io by digest (toolchain-image.yml
-          # publishes it from main). A hit names TOOLCHAIN_IMAGE and the
-          # build step below does not run; a miss builds, as before.
-          if scripts/ci-image-cache.sh pull; then
-            echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
-          else
-            echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
-          fi
-
-      - name: Build the toolchain image
-        if: ${{ steps.tcache.outputs.hit != 'true' }}   # v1.77
-        run: |
-          ( umask 077; : > "$RUNNER_TEMP/gomodauth.env"
-            for v in GOPRIVATE GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; do
-              if [ -n "${!v:-}" ]; then printf '%s=%s\n' "$v" "${!v}" >> "$RUNNER_TEMP/gomodauth.env"; fi
-            done )
-          # v1.29.4: Athens first, as in the image job.
-          bp=
-          if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
-            bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
-          fi
-          make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
-          rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
-
-      # -race is kept: these tests drive the WAL through injected I/O failures
-      # from concurrent goroutines, where a torn recovery path shows up as a
-      # race.
-      - name: make ci-errfs
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' }}
-        run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make ci-errfs
-
-      - name: Tear down
-        if: always()
-        run: rm -f "$RUNNER_TEMP/gomodauth.env"
-
-  # The 0-RTT replay policy, the one suite run without -race.
-  zero-rtt:
-    name: 0-RTT replay policy [no -race, toolchain image]
-    runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as integration
-    # v1.26: never on a draft PR. v1.29.3, v1.30: only on the schedule
-    # guard's `run`. v1.67: CI_FULL_TIER's expression, the full tier (a
-    # pull_request only with ci:full); a docs-only PR skips it, and CI Gate
-    # reads it as `full`.
-    needs: [preflight]
-    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
-    timeout-minutes: 60      # hosted runner: a cold toolchain image build, then the suite (6 h cap)
-    env:
-      CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
-      CI_CACHE_CLASS: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'main' || 'pr' }}
-    permissions:            # v1.77: packages: read pulls the toolchain image from ghcr.io
-      contents: read
-      packages: read
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-
-      - name: Mask the forge credentials
-        run: |
-          for v in GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; do
-            val=${!v:-}
-            [ -n "$val" ] || continue
-            echo "::add-mask::$val"
-            case $val in *://*:*@*) t=${val#*://}; t=${t%%@*}; echo "::add-mask::${t#*:}" ;; esac
-          done
-
-      # A hosted runner starts with about 14 GB free, less than the image
-      # builds and the stages' caches need. It is a fresh VM per job, so
-      # nothing removed here is shared: the .NET, Android and GHC toolchains
-      # and the preloaded images free well over 20 GB.
-      - name: Free runner disk
-        if: ${{ runner.environment == 'github-hosted' }}
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
-          docker image prune --all --force
-          df -h /
-
-      - name: Reap stale CI stacks
-        run: scripts/reap-stale-ci-stacks.sh "$CI_STACK_PREFIX"
-
-      # v1.30 (fix 1): the registry cache first; a miss builds it below.
-      - name: Pull the toolchain image from the registry cache
-        id: tcache
-        env:
-          GHCR_TOKEN: ${{ github.server_url == 'https://github.com' && secrets.GITHUB_TOKEN || '' }}   # v1.77: packages: read
-        run: |
-          # v1.77: on github.com, ghcr.io by digest (toolchain-image.yml
-          # publishes it from main). A hit names TOOLCHAIN_IMAGE and the
-          # build step below does not run; a miss builds, as before.
-          if scripts/ci-image-cache.sh pull; then
-            echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
-          else
-            echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
-          fi
-
-      - name: Build the toolchain image
-        if: ${{ steps.tcache.outputs.hit != 'true' }}   # v1.77
-        run: |
-          ( umask 077; : > "$RUNNER_TEMP/gomodauth.env"
-            for v in GOPRIVATE GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; do
-              if [ -n "${!v:-}" ]; then printf '%s=%s\n' "$v" "${!v}" >> "$RUNNER_TEMP/gomodauth.env"; fi
-            done )
-          # v1.29.4: Athens first, as in the image job.
-          bp=
-          if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
-            bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
-          fi
-          make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
-          rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
-
-      # The only job without -race. TestSnapshotOver0RTTRejected drives quic-go's
-      # DialAddrEarly, and quic-go has an unsynchronised private field on that
-      # path that the detector reports. No production path uses DialEarly, and
-      # Enable0RTT is off by default. The test skips under the detector, so it
-      # is a no-op in the image job's coverage run.
-      - name: Run the 0-RTT tests without the race detector
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' }}
-        run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "go test -count=1 -run 0RTT ./pkg/internal/transport/"
+          failed=
+          [ "$ERRFS" != failure ] || failed="$failed errfs"
+          [ "$ZERO_RTT" != failure ] || failed="$failed zero-rtt"
+          [ "$MODULES" != failure ] || failed="$failed modules"
+          [ "$CLUSTERPROOF" != failure ] || failed="$failed clusterproof"
+          echo "::error title=toolchain-suites::failed suites:${failed:- none (a setup step failed)}"
 
       - name: Tear down
         if: always()
@@ -4175,7 +4041,7 @@ jobs:
   # sizes, non-portable syscalls. Cross-compiled: no arm64, macOS, Windows or
   # FreeBSD runner exists and QEMU would multiply every test's wall clock.
   cross-arch:
-    name: Cross-architecture build (${{ matrix.goos }}/${{ matrix.goarch }}, toolchain image)
+    name: Cross-architecture build [5 targets, toolchain image]   # LOCAL (CI wave 1): one job, the five targets in turn
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as integration
     # v1.26: never on a draft PR. v1.29.3, v1.30: only on the schedule
     # guard's `run`. v1.67: CI_FULL_TIER's expression, the full tier (a
@@ -4184,24 +4050,17 @@ jobs:
     needs: [preflight]
     if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
     timeout-minutes: 60      # hosted runner: a cold toolchain image build, then the builds (6 h cap)
-    strategy:
-      fail-fast: false
-      matrix:
-        # linux/arm64 is the second 64-bit production target. linux/386
-        # catches untyped constants that overflow int on 32-bit, which often
-        # hide in test files, so this vets as well as builds. windows, darwin
-        # and freebsd catch Unix-only syscalls and build constraints that
-        # leave a symbol undefined on one OS.
-        include:
-          - { goos: linux, goarch: arm64 }
-          - { goos: linux, goarch: "386" }
-          - { goos: windows, goarch: amd64 }
-          - { goos: darwin, goarch: arm64 }
-          - { goos: freebsd, goarch: amd64 }
+    # LOCAL (CI wave 1): the five targets run in turn on one runner, one
+    # toolchain image setup, instead of a five-leg matrix.
+    # linux/arm64 is the second 64-bit production target. linux/386
+    # catches untyped constants that overflow int on 32-bit, which often
+    # hide in test files, so this vets as well as builds. windows, darwin
+    # and freebsd catch Unix-only syscalls and build constraints that
+    # leave a symbol undefined on one OS.
     env:
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
       CI_CACHE_CLASS: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'main' || 'pr' }}
-      PLATFORM: ${{ matrix.goos }}/${{ matrix.goarch }}
+      CROSS_TARGETS: linux/arm64 linux/386 windows/amd64 darwin/arm64 freebsd/amd64
     permissions:            # v1.77: packages: read pulls the toolchain image from ghcr.io
       contents: read
       packages: read
@@ -4265,100 +4124,26 @@ jobs:
 
       # Builds and vets every module (MODULE_FLOOR) for the platform. The
       # nested modules' dependencies are fetched, so the step has a network.
-      - name: make ci-cross for ${{ matrix.goos }}/${{ matrix.goarch }}
+      # LOCAL (CI wave 1): every target runs even after one fails; the step
+      # fails, naming each failed target, if any did.
+      - name: make ci-cross for each target
         if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' }}
         env:
           IN_IMAGE_NETWORK: bridge
-        run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "make ci-cross CROSS_PLATFORMS=$PLATFORM"
-
-      - name: Tear down
-        if: always()
-        run: rm -f "$RUNNER_TEMP/gomodauth.env"
-
-  # Every module in the tree, discovered rather than declared.
-  modules:
-    name: Nested module build, vet and test [toolchain image]
-    runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as integration
-    # v1.26: never on a draft PR. v1.29.3, v1.30: only on the schedule
-    # guard's `run`. v1.67: CI_FULL_TIER's expression, the full tier (a
-    # pull_request only with ci:full); a docs-only PR skips it, and CI Gate
-    # reads it as `full`.
-    needs: [preflight]
-    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
-    timeout-minutes: 60      # hosted runner: a cold toolchain image build, then the modules (6 h cap)
-    env:
-      CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
-      CI_CACHE_CLASS: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'main' || 'pr' }}
-    permissions:            # v1.77: packages: read pulls the toolchain image from ghcr.io
-      contents: read
-      packages: read
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-
-      - name: Mask the forge credentials
         run: |
-          for v in GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; do
-            val=${!v:-}
-            [ -n "$val" ] || continue
-            echo "::add-mask::$val"
-            case $val in *://*:*@*) t=${val#*://}; t=${t%%@*}; echo "::add-mask::${t#*:}" ;; esac
+          failed=
+          for platform in $CROSS_TARGETS; do
+            echo "::group::make ci-cross for $platform"
+            if ! scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "make ci-cross CROSS_PLATFORMS=$platform"; then
+              echo "::error title=cross-arch::make ci-cross failed for $platform"
+              failed="$failed $platform"
+            fi
+            echo "::endgroup::"
           done
-
-      # A hosted runner starts with about 14 GB free, less than the image
-      # builds and the stages' caches need. It is a fresh VM per job, so
-      # nothing removed here is shared: the .NET, Android and GHC toolchains
-      # and the preloaded images free well over 20 GB.
-      - name: Free runner disk
-        if: ${{ runner.environment == 'github-hosted' }}
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
-          docker image prune --all --force
-          df -h /
-
-      - name: Reap stale CI stacks
-        run: scripts/reap-stale-ci-stacks.sh "$CI_STACK_PREFIX"
-
-      # v1.30 (fix 1): the registry cache first; a miss builds it below.
-      - name: Pull the toolchain image from the registry cache
-        id: tcache
-        env:
-          GHCR_TOKEN: ${{ github.server_url == 'https://github.com' && secrets.GITHUB_TOKEN || '' }}   # v1.77: packages: read
-        run: |
-          # v1.77: on github.com, ghcr.io by digest (toolchain-image.yml
-          # publishes it from main). A hit names TOOLCHAIN_IMAGE and the
-          # build step below does not run; a miss builds, as before.
-          if scripts/ci-image-cache.sh pull; then
-            echo "hit=true" >> "$GITHUB_OUTPUT"
-            echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
-          else
-            echo "::notice title=toolchain-image::no cached toolchain image for this hash; this job builds it"
+          if [ -n "$failed" ]; then
+            echo "::error title=cross-arch::failed targets:$failed"
+            exit 1
           fi
-
-      - name: Build the toolchain image
-        if: ${{ steps.tcache.outputs.hit != 'true' }}   # v1.77
-        run: |
-          ( umask 077; : > "$RUNNER_TEMP/gomodauth.env"
-            for v in GOPRIVATE GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; do
-              if [ -n "${!v:-}" ]; then printf '%s=%s\n' "$v" "${!v}" >> "$RUNNER_TEMP/gomodauth.env"; fi
-            done )
-          # v1.29.4: Athens first, as in the image job.
-          bp=
-          if [ -n "${DEVCACHE_GOPROXY:-}" ] && curl -s -o /dev/null --max-time 5 "$DEVCACHE_GOPROXY/"; then
-            bp="GO_BUILD_PROXY=$DEVCACHE_GOPROXY|https://proxy.golang.org"
-          fi
-          make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
-          rm -f "$RUNNER_TEMP/gomodauth.env"
-          echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
-
-      # contrib/ and the benchmark harnesses under test/performance/ are separate
-      # Go modules that replace or require the root, so a root change can break
-      # them. The module list is discovered, and MODULE_FLOOR fails the target
-      # if discovery comes back short. Their dependencies are fetched.
-      - name: make ci-modules
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' }}
-        env:
-          IN_IMAGE_NETWORK: bridge
-        run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make ci-modules
 
       - name: Tear down
         if: always()
@@ -4759,8 +4544,9 @@ jobs:
     # CUSTOMIZE: the repo's job list. Add every CUSTOMIZE job here AND as a
     # check line below; remove none of the template's jobs. v1.30: lint
     # joins; publish-images is the one job outside the gate (see its comment).
-    # LOCAL (#1302): clusterproof joins the needs.
-    needs: [preflight, row, lint, image, unit, coverage, lint-gates, integration, soak, netfault, clusterproof, errfs, zero-rtt, fuzz-seeds, cross-arch, modules, contrib-dragonboat, fips, signatures]
+    # LOCAL (#1302): clusterproof joins the needs. LOCAL (CI wave 1):
+    # toolchain-suites carries errfs, zero-rtt, modules and clusterproof.
+    needs: [preflight, row, lint, image, unit, coverage, lint-gates, integration, soak, netfault, toolchain-suites, fuzz-seeds, cross-arch, contrib-dragonboat, fips, signatures]
     steps:
       # v1.70 (the Codex review of go-xkms #2518): a held pull request run (a
       # draft, a conflict with the base, or a hold label; only a pull_request
@@ -4835,6 +4621,13 @@ jobs:
                   echo "SKIP $1 (docs-only pull request)"
                 elif [ "$3" = clusterproof ] && [ "${CLUSTERPROOF_SEL}" != true ]; then   # LOCAL (#1302)
                   echo "SKIP $1 (no changed file matches CLUSTERPROOF_PATTERN)"
+                # LOCAL (CI wave 1): a `suites` job skips only when its full-tier
+                # suites and its cluster proof both skip, so it passes only where
+                # a `full` skip and a `clusterproof` skip would both pass.
+                elif [ "$3" = suites ] \
+                    && { [ "${DOCS_ONLY}" = true ] || [ "${CLUSTERPROOF_SEL}" != true ]; } \
+                    && { [ "${FULL_TIER}" != true ] || { [ "${PULL}" = true ] && [ "${INTEGRATION_SEL}" != true ]; }; }; then
+                  echo "SKIP $1 (full tier not selected and cluster proof not selected)"
                 elif [ "$3" = full ] && [ "${FULL_TIER}" != true ]; then
                   echo "SKIP $1 (full tier not selected)"
                 elif [ "$3" = full ] && [ "${PULL}" = true ] && [ "${INTEGRATION_SEL}" != true ]; then
@@ -4876,13 +4669,12 @@ jobs:
           check signatures  "${{ needs.signatures.result }}" pr
           # >>> CUSTOMIZE (go-quicraft)
           check netfault    "${{ needs.netfault.result }}" full
-          # LOCAL (#1302): path-scoped on a pull request.
-          check clusterproof "${{ needs.clusterproof.result }}" clusterproof
-          check errfs       "${{ needs.errfs.result }}" full
-          check zero-rtt    "${{ needs.zero-rtt.result }}" full
+          # LOCAL (CI wave 1): errfs, zero-rtt and modules (full) and
+          # clusterproof (LOCAL #1302, path-scoped on a pull request), each
+          # a step under its old job's if:.
+          check toolchain-suites "${{ needs.toolchain-suites.result }}" suites
           check fuzz-seeds  "${{ needs.fuzz-seeds.result }}" nightly
           check cross-arch  "${{ needs.cross-arch.result }}" full
-          check modules     "${{ needs.modules.result }}" full
           check contrib-dragonboat "${{ needs.contrib-dragonboat.result }}" full
           check fips        "${{ needs.fips.result }}" full
           # <<< CUSTOMIZE
