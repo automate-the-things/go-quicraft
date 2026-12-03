@@ -784,7 +784,7 @@ func writeRemovalMarker(syncDir func(string) error, dir, path string) error {
 	if err := syncDir(parent); err != nil {
 		return &RemovalMarkerError{Op: "sync", Path: parent, Err: err}
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return &RemovalMarkerError{Op: "create", Path: path, Err: err}
 	}
