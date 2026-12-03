@@ -304,7 +304,9 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 	// CI Gate checks as `full` may read it in its if:.
 	for _, j := range ciJobs(t, body) {
 		job := regexp.MustCompile(`(?m)^  ` + regexp.QuoteMeta(j) + `:\n(?:(?:    |      |\n).*\n)*`).FindString(body)
-		if cond, _ := jobCondition(job); strings.Contains(cond, "ci:full") && tiers[j] != "full" {
+		// LOCAL (CI wave 1): a `suites` job's if: is a full-tier half OR a
+		// clusterproof half (the suites case below).
+		if cond, _ := jobCondition(job); strings.Contains(cond, "ci:full") && tiers[j] != "full" && tiers[j] != "suites" {
 			t.Errorf("job %q's `if:` reads the ci:full label but %s checks it as %q, not full (ci-template v1.67)", j, gateJobName, tiers[j])
 		}
 	}
@@ -312,12 +314,23 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 	if tiers["lint-gates"] != "scoped" {
 		t.Errorf("%s checks lint-gates as %q; want scoped (ci-template v1.30)", gateJobName, tiers["lint-gates"])
 	}
-	// LOCAL (#1302): the chaos harness is a required, path-scoped job.
-	if tiers["clusterproof"] != "clusterproof" {
-		t.Errorf("%s checks clusterproof as %q; want clusterproof (#1302)", gateJobName, tiers["clusterproof"])
+	// LOCAL (#1302): the chaos harness is a required, path-scoped suite.
+	// LOCAL (CI wave 1): it is a step of toolchain-suites, checked as
+	// `suites`, with errfs, zero-rtt and modules; none of the four old jobs
+	// is left.
+	if tiers["toolchain-suites"] != "suites" {
+		t.Errorf("%s checks toolchain-suites as %q; want suites (CI wave 1)", gateJobName, tiers["toolchain-suites"])
 	}
-	if !regexp.MustCompile(`(?m)^    needs: \[[^\]]*\bclusterproof\b[^\]]*\]$`).MatchString(body) {
-		t.Errorf("no job needs clusterproof; %s must (#1302)", gateJobName)
+	if !regexp.MustCompile(`(?m)^    needs: \[[^\]]*\btoolchain-suites\b[^\]]*\]$`).MatchString(body) {
+		t.Errorf("no job needs toolchain-suites; %s must (CI wave 1)", gateJobName)
+	}
+	for _, old := range []string{"clusterproof", "errfs", "zero-rtt", "modules"} {
+		if _, ok := tiers[old]; ok {
+			t.Errorf("%s still checks %s; CI wave 1 merged it into toolchain-suites", gateJobName, old)
+		}
+		if regexp.MustCompile(`(?m)^  ` + regexp.QuoteMeta(old) + `:\n`).MatchString(body) {
+			t.Errorf("ci.yml still has a %s job; CI wave 1 merged it into toolchain-suites", old)
+		}
 	}
 	if !strings.Contains(body, "make test-clusterproof") {
 		t.Errorf("ci.yml does not run make test-clusterproof (#1302)")
@@ -355,6 +368,27 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 				!strings.Contains(cond, "needs.preflight.outputs.docs_only != 'true'") {
 				t.Errorf("job %q is tagged clusterproof in %s but its `if:` does not test clusterproof and docs_only", j, gateJobName)
 			}
+		case "suites":
+			// LOCAL (CI wave 1): the job runs on a full-tier half OR the
+			// clusterproof half, and each suite step carries its own half.
+			full, cp, ok := splitSuitesCondition(cond)
+			if !ok {
+				t.Errorf("job %q is tagged suites in %s but its `if:` is not `(<full tier>) || (<clusterproof>)`: %q", j, gateJobName, cond)
+				break
+			}
+			if full != fullTierIf && full != draftFullTierIf && full != guardedFullTierIf && full != integrationFullTierIf {
+				t.Errorf("job %q's full-tier half %q is not the full-tier condition", j, full)
+			}
+			if !strings.Contains(cp, "needs.preflight.outputs.clusterproof == 'true'") ||
+				!strings.Contains(cp, "needs.preflight.outputs.docs_only != 'true'") || strings.Contains(cp, "ci:full") {
+				t.Errorf("job %q's clusterproof half %q does not test clusterproof and docs_only, or reads ci:full", j, cp)
+			}
+			for id, half := range map[string]string{"errfs": full, "zero-rtt": full, "modules": full, "clusterproof": cp} {
+				want := "        id: " + id + "\n        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && " + half + " }}\n"
+				if !strings.Contains(job, want) {
+					t.Errorf("job %q has no %s step under its old job's condition; want:\n%s", j, id, want)
+				}
+			}
 		case "pull":
 			// The Row job runs on a non-draft pull request only.
 			if cond != pullIf {
@@ -368,10 +402,21 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 					"must run on every event, and %s fails it when skipped", j, gateJobName)
 			}
 		default:
-			t.Errorf("job %q's check line in %s has tier %q; want `pr`, `code`, `scoped`, `full`, `pull` or `nightly`",
+			t.Errorf("job %q's check line in %s has tier %q; want `pr`, `code`, `scoped`, `full`, `suites`, `pull` or `nightly`",
 				j, gateJobName, tiers[j])
 		}
 	}
+}
+
+// splitSuitesCondition splits a `suites` job's `(<full>) || (<clusterproof>)`
+// condition (LOCAL, CI wave 1) into its two halves.
+func splitSuitesCondition(cond string) (full, cp string, ok bool) {
+	const sep = ") || ("
+	if !strings.HasPrefix(cond, "(") || !strings.HasSuffix(cond, ")") || strings.Count(cond, sep) != 1 {
+		return "", "", false
+	}
+	full, cp, _ = strings.Cut(cond[1:len(cond)-1], sep)
+	return full, cp, true
 }
 
 // missing returns the elements of want that are absent from got.
