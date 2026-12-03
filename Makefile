@@ -1614,7 +1614,7 @@ security-sarif: check-trivy
 # with no single quotes, so remote-tools can embed it in its ssh command.
 GOSEC_INSTALL = ( d="$$(mktemp -d)" && cd "$$d" && export GOWORK=off && \
 	$(1) mod init gosec-build && \
-	$(1) get github.com/securego/gosec/v2/cmd/gosec@$(GOSEC_VERSION) golang.org/x/tools@$(XTOOLS_VERSION) && \
+	$(1) get github.com/securego/gosec/v2/cmd/gosec@$(GOSEC_VERSION) golang.org/x/tools@$(XTOOLS_VERSION) golang.org/x/net@$(XNET_VERSION) && \
 	$(1) install github.com/securego/gosec/v2/cmd/gosec; \
 	rc=$$?; cd / && rm -rf "$$d"; exit $$rc )
 
