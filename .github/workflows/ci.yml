@@ -1,4 +1,23 @@
-# ci-template: v1.77 toolchain image on ghcr.io, with v1.72 main proof and v1.74 govulncheck on go.mod change (customized)
+# ci-template: v1.78 template harness job, with v1.77 toolchain image on ghcr.io, v1.72 main proof and v1.74 govulncheck on go.mod change (customized)
+# v1.78 (2026-12-03, DS-11247, Tenant Agent order 04:47Z): the template's
+# harness scripts (testdata/*-tests.py, run through the repository's Go
+# wrappers) get a job of their own, `template-harness`, on a hosted
+# ubuntu-latest runner with python3. The toolchain image has no python3 and
+# gets none, so inside it every wrapper skipped and no CI run executed the
+# scripts. The job installs Go from go.mod with actions/setup-go and runs
+# `go test -count=1 -v` with the new CUSTOMIZE value TEMPLATE_HARNESS_TEST
+# (the wrapper package and -run pattern; `none` when the repository has no
+# wrapper; empty fails) and with CI_REQUIRE_PYTHON3=1. Under that flag a
+# wrapper that finds no python3 fails instead of skipping (t.Fatalf in place
+# of t.Skipf; README.md, "Template harness wrappers"). The job also fails
+# when python3 is missing on the runner, when the output still reports a
+# python3 skip (a wrapper that does not read the flag yet), and when the
+# pattern matched no test. It runs where the image job runs (verdict `run`,
+# not docs-only) and CI Gate checks it as `code`. The other jobs still run
+# the wrappers in the toolchain image, where they skip as before, so nothing
+# runs twice. testdata/template-harness-tests.py holds the cases. A
+# repository adopts v1.78 in one CI-file PR that sets TEMPLATE_HARNESS_TEST
+# and makes its wrappers read CI_REQUIRE_PYTHON3.
 # v1.74 (2026-12-02, ruling 1744 item 409): trivy and govulncheck stay off
 # the PR run (scans.yml runs them on main), with one exception: a
 # pull_request run whose diff changes a go.mod or go.sum runs govulncheck in
@@ -249,11 +268,6 @@
 #   `clusterproof` skip pass. cross-arch is one job over its five targets.
 # - LOCAL (#1250): DOCS_TESTED_PATTERN; a PR changing markdown a _test.go
 #   reads is not docs-only, so the unit jobs that read it run.
-# - LOCAL (template harness): the template-harness job runs the template
-#   harness scripts (TestRunnerTemplateScripts) on a hosted ubuntu-latest
-#   runner, whose python3 the toolchain image lacks, with
-#   QUICRAFT_REQUIRE_PYTHON3=1 so a missing python3 fails instead of
-#   skipping. CI Gate checks it as `pr`.
 # HOSTED FIRST: every job runs on ubuntu-latest. A job leaves it only with a
 # waiver on its runs-on line that names its category and a reason:
 # `# self-hosted: hardware: <reason>` (the job needs specific hardware), or
@@ -943,6 +957,15 @@ env:
   # `./pkg/labstrings -run '^TestTheTrackedTreeIsPubliclyReleasable$'`).
   # Empty means the repository has none.
   RELEASABILITY_TEST: "./test/releasability/..."   # CUSTOMIZE (go-quicraft): the package make coverage runs it in
+  # v1.78 (DS-11247): the `go test` arguments of the repository's template
+  # harness wrappers, the Go tests that run testdata/*-tests.py with python3:
+  # the package and a -run pattern (for example
+  # `./test/buildgates -run 'TemplateScripts|RunnerLabels|RunnerSelect'`).
+  # The template-harness job runs them on a hosted runner with
+  # CI_REQUIRE_PYTHON3=1. CUSTOMIZE: `none` when the repository has no
+  # wrapper; empty fails the job, so an upgrade cannot drop the harness
+  # silently.
+  TEMPLATE_HARNESS_TEST: "./test/buildgates -run 'TemplateScripts|RunnerLabels|RunnerSelect|RowJob'"   # CUSTOMIZE (go-quicraft): every python3 wrapper
   # #621 (Company Agent m1923 (e)): every stage sidecar gets 8g
   # (scripts/in-toolchain-image.sh), on every server. A hosted runner has
   # 16 GB, so one 8g sidecar per job fits with room for the runner; the
@@ -4406,34 +4429,6 @@ jobs:
         # logic against fixture repositories.
         run: bash scripts/check-signature-window.sh
 
-  # LOCAL (template harness): the template harness scripts under
-  # test/buildgates/testdata need python3, which the toolchain image does not
-  # carry, so TestRunnerTemplateScripts skips there. This hosted job has
-  # python3 and sets QUICRAFT_REQUIRE_PYTHON3=1, so the test fails rather than
-  # skip when python3 is missing. It skips with a held run, as signatures does.
-  template-harness:
-    name: Template harness [python3, hosted]
-    needs: [preflight]
-    runs-on: ubuntu-latest
-    if: ${{ !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held' }}
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: Run the template harness scripts
-        env:
-          QUICRAFT_REQUIRE_PYTHON3: "1"
-        run: |
-          python3 --version
-          go test -count=1 -run '^TestRunnerTemplateScripts$' -v ./test/buildgates/
-
   # v1.55 (2026-11-22, the Tenant Agent's 12:47Z order, owner: every piece of
   # work corresponds to a SPEC row, ruling 1136): the Row job. A pull request
   # whose head branch is `row/<n>-*` passes when issue #n is named on the
@@ -4533,6 +4528,85 @@ jobs:
           sys.exit(1)
           PY
 
+  # v1.78 (DS-11247, Tenant Agent order 2026-12-03 04:47Z): the template's
+  # harness scripts, through the repository's Go wrappers, on a hosted
+  # ubuntu-latest runner, which has python3. The toolchain image has none
+  # and gets none, so the wrappers skip there; CI_REQUIRE_PYTHON3=1 turns
+  # that skip into a failure here. Off github.com it runs on `batch`. It
+  # runs where the image job runs and CI Gate checks it as `code`.
+  template-harness:
+    name: Template Harness [hosted, python3]
+    needs: [preflight]
+    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}   # v1.78: hosted on every event, python3 on the runner
+    if: ${{ needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
+    timeout-minutes: 15       # CUSTOMIZE: ceil(1.5 x this job's 72-hour p95), ci-standard.md §12
+    permissions:
+      contents: read
+    env:
+      CI_REQUIRE_PYTHON3: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # As in every job that builds: the forge credentials, then the LAN
+      # addresses, are masked before the first build step. On a hosted
+      # runner both find nothing to mask; off github.com the job is on a pool.
+      - name: Mask the forge credentials
+        run: |
+          for v in GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; do
+            val=${!v:-}
+            [ -n "$val" ] || continue
+            echo "::add-mask::$val"
+            case $val in *://*:*@*) t=${val#*://}; t=${t%%@*}; echo "::add-mask::${t#*:}" ;; esac
+          done
+
+      - name: Mask the LAN addresses
+        env:
+          # As in the other jobs (v1.53): the guarded secret, empty on a
+          # GitHub-hosted runner, so a pool host masks the registry name.
+          CI_IMAGE_REGISTRY: ${{ runner.environment != 'github-hosted' && secrets.CI_IMAGE_REGISTRY || '' }}
+        run: scripts/ci-mask-lan.sh
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache: ${{ runner.environment != 'self-hosted' }}
+
+      - name: Template harness (python3 required)
+        run: |
+          set -u
+          if [ -z "${TEMPLATE_HARNESS_TEST}" ]; then
+            echo "::error::TEMPLATE_HARNESS_TEST is empty: set it to the template harness wrappers' go test arguments (package and -run pattern), or to none when the repository has no wrapper (ci-template v1.78)"
+            exit 1
+          fi
+          if [ "${TEMPLATE_HARNESS_TEST}" = none ]; then
+            echo "Template harness: none in this repository (TEMPLATE_HARNESS_TEST=none)"
+            exit 0
+          fi
+          if ! command -v python3 >/dev/null 2>&1; then
+            echo "::error::python3 is not on this runner; the template harness scripts need it and CI_REQUIRE_PYTHON3=1 allows no skip"
+            exit 1
+          fi
+          python3 --version
+          log="${RUNNER_TEMP:-/tmp}/template-harness.log"
+          set -o pipefail
+          rc=0
+          eval "go test -count=1 -v ${TEMPLATE_HARNESS_TEST}" 2>&1 | tee "$log" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::the template harness failed (go test exit $rc)"
+            exit 1
+          fi
+          if grep -qiE 'python3? (not found|missing|is not|absent)|no python3' "$log"; then
+            echo "::error::a template harness wrapper skipped for want of python3 although CI_REQUIRE_PYTHON3=1; make it read the flag (t.Fatalf in place of t.Skipf, ci-template v1.78)"
+            exit 1
+          fi
+          if grep -q 'no tests to run' "$log" || ! grep -q '^--- PASS' "$log"; then
+            echo "::error::TEMPLATE_HARNESS_TEST ran no test; its -run pattern matches no wrapper"
+            exit 1
+          fi
+          echo "Template harness: $(grep -c '^--- PASS' "$log") wrapper test(s) passed with python3"
+
   # The single required check (devops.md §1). Every job above must appear in
   # BOTH the needs list and the results check — a gate that can pass vacuously
   # is worse than no gate. Do not use join(needs.*.result); it evaluates empty
@@ -4579,8 +4653,7 @@ jobs:
     # joins; publish-images is the one job outside the gate (see its comment).
     # LOCAL (#1302): clusterproof joins the needs. LOCAL (CI wave 1):
     # toolchain-suites carries errfs, zero-rtt, modules and clusterproof.
-    # LOCAL (template harness): template-harness joins the needs.
-    needs: [preflight, row, lint, image, unit, coverage, lint-gates, integration, soak, netfault, toolchain-suites, fuzz-seeds, cross-arch, contrib-dragonboat, fips, signatures, template-harness]
+    needs: [preflight, row, lint, image, unit, coverage, lint-gates, integration, soak, netfault, toolchain-suites, fuzz-seeds, cross-arch, contrib-dragonboat, fips, signatures, template-harness]   # v1.78 template-harness
     steps:
       # v1.70 (the Codex review of go-xkms #2518): a held pull request run (a
       # draft, a conflict with the base, or a hold label; only a pull_request
@@ -4701,6 +4774,7 @@ jobs:
           check integration "${{ needs.integration.result }}" full   # v1.67: the full tier
           check soak        "${{ needs.soak.result }}" nightly
           check signatures  "${{ needs.signatures.result }}" pr
+          check template-harness "${{ needs.template-harness.result }}" code   # v1.78
           # >>> CUSTOMIZE (go-quicraft)
           check netfault    "${{ needs.netfault.result }}" full
           # LOCAL (CI wave 1): errfs, zero-rtt and modules (full) and
@@ -4711,7 +4785,5 @@ jobs:
           check cross-arch  "${{ needs.cross-arch.result }}" full
           check contrib-dragonboat "${{ needs.contrib-dragonboat.result }}" full
           check fips        "${{ needs.fips.result }}" full
-          # LOCAL (template harness): hosted python3, every run but a held one.
-          check template-harness "${{ needs.template-harness.result }}" pr
           # <<< CUSTOMIZE
           exit $BAD
