@@ -198,8 +198,20 @@ func TestRemoveReadd_RemovedReplicaStopsServingAndItsIDCannotBeAddedBack(t *test
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if err := lh.SyncRequestRemoveNode(ctx, removeReaddShard, removed, 0); err != nil {
-		t.Fatalf("SyncRequestRemoveNode(%d): %v", removed, err)
+	// Leadership can move between the leader lookup and the request (an
+	// election under load): a not-leader answer means the request was not
+	// proposed, so re-resolve the current leader and ask it instead.
+	accepter := leaderID
+	for {
+		err := lh.SyncRequestRemoveNode(ctx, removeReaddShard, removed, 0)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, ErrNotLeader) || ctx.Err() != nil {
+			t.Fatalf("SyncRequestRemoveNode(%d) on leader %d: %v", removed, accepter, err)
+		}
+		t.Logf("SyncRequestRemoveNode(%d) on %d: %v; re-resolving the leader", removed, accepter, err)
+		accepter, lh = c.leader()
 	}
 
 	m := c.membership(ctx)
@@ -213,8 +225,9 @@ func TestRemoveReadd_RemovedReplicaStopsServingAndItsIDCannotBeAddedBack(t *test
 		t.Fatalf("membership has %d voters after the removal, want 2: %v", len(m.Nodes), m.Nodes)
 	}
 	// The linearizable read applied everything up to the removal on the
-	// leader; the removed replica may apply at most that far.
-	removalApplied := c.mustLastApplied(leaderID)
+	// leader that accepted it; the removed replica may apply at most that
+	// far.
+	removalApplied := c.mustLastApplied(accepter)
 
 	for i := range 3 {
 		c.propose(fmt.Sprintf("between-%d", i))

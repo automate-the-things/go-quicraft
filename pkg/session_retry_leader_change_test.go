@@ -17,6 +17,7 @@ package quicraft
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -199,19 +200,54 @@ func (c *sessionRetryCluster) awaitApplied(leader int, want uint64) {
 // on: the next call on the session reuses the same series.
 func proposeOnce(t *testing.T, h *Host, session *Session, cmd []byte) RequestResult {
 	t.Helper()
+	r, err := tryProposeOnce(h, session, cmd)
+	if err != nil {
+		t.Fatalf("ProposeWithSession: %v", err)
+	}
+	return r
+}
+
+// tryProposeOnce proposes cmd on h with session and waits up to five
+// seconds for its result; a refused proposal or a missing result is the
+// returned error.
+func tryProposeOnce(h *Host, session *Session, cmd []byte) (RequestResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	rs, err := h.ProposeWithSession(ctx, session, cmd)
 	if err != nil {
-		t.Fatalf("ProposeWithSession: %v", err)
+		return RequestResult{}, err
 	}
 	defer rs.Release()
 	select {
 	case r := <-rs.ResultC():
-		return r
+		return r, nil
 	case <-ctx.Done():
-		t.Fatalf("ProposeWithSession: no result: %v", ctx.Err())
-		return RequestResult{}
+		return RequestResult{}, fmt.Errorf("no result: %w", ctx.Err())
+	}
+}
+
+// proposeOnLeader proposes cmd with session on replica idx, the leader a
+// transfer just produced. Under load an election can take leadership from
+// it before the proposal arrives, which answers ErrNotLeader: the proposal
+// was not accepted there, and a session proposal is idempotent, so it is
+// proposed again on the replica that leads now (bounded). It returns the
+// result and the replica that answered it.
+func (c *sessionRetryCluster) proposeOnLeader(idx int, session *Session, cmd []byte) (RequestResult, int) {
+	c.t.Helper()
+	const attempts = 5
+	for attempt := 1; ; attempt++ {
+		r, err := tryProposeOnce(c.nodes[idx].host, session, cmd)
+		if err == nil && !errors.Is(r.Err, ErrNotLeader) {
+			return r, idx
+		}
+		if err != nil && !errors.Is(err, ErrNotLeader) {
+			c.t.Fatalf("ProposeWithSession on replica %d: %v", idx+1, err)
+		}
+		if attempt == attempts {
+			c.t.Fatalf("ProposeWithSession on replica %d: not leader after %d attempts: %v %v", idx+1, attempts, err, r.Err)
+		}
+		c.t.Logf("ProposeWithSession on replica %d: not leader (%v %v); retrying on the current leader", idx+1, err, r.Err)
+		idx = c.leader()
 	}
 }
 
@@ -266,7 +302,7 @@ func TestSessionRetry_LeaderChangeAppliesOnce(t *testing.T) {
 	if session.SeriesID() != series {
 		t.Fatalf("series moved from %d to %d without ProposalCompleted", series, session.SeriesID())
 	}
-	retry := proposeOnce(t, c.nodes[next].host, session, []byte("once"))
+	retry, next := c.proposeOnLeader(next, session, []byte("once"))
 	if retry.Err != nil {
 		t.Fatalf("retry on the new leader: %v", retry.Err)
 	}
@@ -322,7 +358,7 @@ func TestSessionRetry_BelowRespondedToIsSessionExpired(t *testing.T) {
 	// retransmission of the first request is.
 	stale := NewSession(retryShard, session.ClientID())
 	stale.PrepareForPropose()
-	r := proposeOnce(t, c.nodes[next].host, stale, []byte("one"))
+	r, next := c.proposeOnLeader(next, stale, []byte("one"))
 	var expired *SessionExpiredError
 	if !errors.As(r.Err, &expired) {
 		t.Fatalf("below-watermark retry: err = %v (value %d), want *SessionExpiredError", r.Err, r.Value)

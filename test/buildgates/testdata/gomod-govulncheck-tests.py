@@ -1,14 +1,19 @@
-"""ci.yml v1.74: govulncheck on a pull request that changes go.mod or go.sum.
+"""ci.yml v1.74 `gomod` output; v1.80 govulncheck placement (nightly scans).
 
 Owner decision ruling 1744, Tenant Agent order 17:34Z item 409. The
 preflight step `Is every changed file docs or markdown?` sets the output
-`gomod`; the lint job's step `govulncheck (go.mod or go.sum changed, v1.74)`
-runs only when it is true on a pull_request run. The step's script is read
-out of ci.yml and run under bash against a temporary git repository:
+`gomod`. v1.74 ran govulncheck in the lint job when it was true on a
+pull_request run; v1.80 (Tenant Agent order 2026-12-03 15:33Z) moved
+govulncheck, with gosec, out of the pull request pipeline to scans.yml,
+which nightly.yml calls on main, and which runs `make security` (gosec,
+govulncheck, go mod verify, trivy fs). preflight still exports `gomod`.
+The diff step's script is read out of ci.yml and run under bash against a
+temporary git repository:
 
-  G0  the shape: preflight exports `gomod`; the lint step reads it, runs on
-      pull_request only, has the network, and runs govulncheck with the tag
-      list in commas.
+  G0  the shape: preflight exports `gomod`; no ci.yml step runs govulncheck
+      or `make gosec` (v1.80); scans.yml runs `make security`, the Makefile's
+      security target runs govulncheck and gosec, and nightly.yml calls
+      scans.yml.
   G1  a PR that changes go.mod: gomod=true.
   G2  a PR that changes go.sum only: gomod=true.
   G3  a PR that changes a nested module's go.mod (sdk/go/go.mod): gomod=true.
@@ -66,17 +71,32 @@ def run_script(block):
 
 DIFF = step_block("Is every changed file docs or markdown?")
 SCRIPT = run_script(DIFF)
-VULN = step_block("govulncheck (go.mod or go.sum changed, v1.74)")
+WF = os.path.dirname(os.path.abspath(YML))
+
+
+def read(p):
+    try:
+        return open(p).read()
+    except OSError:
+        return ""
+
+
+SCANS = read(os.path.join(WF, "scans.yml"))
+NIGHTLY = read(os.path.join(WF, "nightly.yml"))
+MAKEFILE = read(os.path.join(WF, "..", "..", "Makefile"))
 
 # G0: shape.
 check("gomod: ${{ steps.diff.outputs.gomod }}" in TEXT, "G0 preflight exports gomod")
-check("github.event_name == 'pull_request'" in VULN and "needs.preflight.outputs.gomod == 'true'" in VULN,
-      "G0 the lint step runs on a pull_request run with gomod true only")
-check("IN_IMAGE_NETWORK: bridge" in VULN, "G0 the lint step has the network")
-check("tr -s ' ' ','" in VULN and "govulncheck -tags" in VULN, "G0 govulncheck reads the tag list with commas")
-lint = TEXT[TEXT.find("\n  lint:\n"):]
-lint = lint[:re.compile(r"\n  [a-z][\w-]*:\n").search(lint, 1).start()]
-check("- name: govulncheck (go.mod or go.sum changed, v1.74)" in lint, "G0 the step is in the lint job")
+check(re.search(r"\n\s+- name: govulncheck", TEXT) is None and "govulncheck -tags" not in TEXT,
+      "G0 no ci.yml step runs govulncheck (v1.80: nightly scans.yml)")
+check(re.search(r"\n\s+- name: make gosec\n", TEXT) is None, "G0 no ci.yml step runs make gosec (v1.80)")
+check("\"make security GO_BUILD_TAGS=" in SCANS, "G0 scans.yml runs make security")
+_deps = re.search(r"(?m)^security:([^\n#]*)", MAKEFILE)
+_vuln = re.search(r"(?m)^vuln:[^\n]*\n((?:\t[^\n]*\n)*)", MAKEFILE)
+check(_deps is not None and {"gosec", "vuln"} <= set(_deps.group(1).split())
+      and _vuln is not None and "GOVULNCHECK" in _vuln.group(1).upper(),
+      "G0 make security runs gosec and vuln, and vuln runs govulncheck")
+check(re.search(r"\n\s+uses: \./\.github/workflows/scans\.yml", NIGHTLY) is not None, "G0 nightly.yml calls scans.yml")
 
 
 # LOCAL (go-quicraft): the diff step also reads DOCS_TESTED_PATTERN (#1250),

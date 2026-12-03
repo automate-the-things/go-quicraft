@@ -1,4 +1,12 @@
-# nightly-template: v1.12 (customized)
+# nightly-template: v1.13 (customized)
+# v1.13 (2026-12-03, Tenant Agent order 15:33Z, ci-template v1.80): a `scans`
+# job calls the reusable scans.yml on the schedule and on workflow_dispatch,
+# on `main` only, on github.com only. scans.yml has no cron of its own, so
+# the bump and the nightly security scan (`make security` and `trivy image`,
+# moved off the pull request pipeline in ci.yml v1.80) run once a night from
+# here. The job grants the union of the permissions scans.yml's jobs
+# request; a called workflow cannot raise them. The trivy job below is
+# unchanged.
 # v1.12: a timeout-minutes on the trivy job, so a hung run ends itself.
 # v1.11: the GO_BUILD_PROXY chain has no trailing `direct` (no direct fetch,
 # anywhere).
@@ -112,6 +120,20 @@ jobs:
       - name: Tear down
         if: always()
         run: rm -f "$RUNNER_TEMP/gomodauth.env"
+
+  # v1.13: the reusable scans.yml (the nightly security scan and its ONE
+  # `security` issue, then the deps bump and its ONE PR). A called workflow
+  # sees this run's event and ref, so its own main-only guards hold.
+  scans:
+    name: Scans
+    if: ${{ github.server_url == 'https://github.com' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    permissions:
+      contents: write       # the bump branch, its commit and the merged branch's deletion
+      pull-requests: write  # the bump PR, its labels and its branch update
+      issues: write         # the `security` issue
+      actions: write        # dispatches ci.yml on ci/deps-bump
+      packages: read        # the scans job's toolchain image
+    uses: ./.github/workflows/scans.yml
 
   trivy:
     timeout-minutes: 60
