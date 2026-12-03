@@ -191,7 +191,7 @@ jobs:
             command -v "$t" >/dev/null 2>&1 || { echo "FAIL $t: not in the runner image"; rc=1; }
           done
           [ "$rc" -eq 0 ] || { echo "The runner image is missing a baked tool."; exit 1; }
-          check gosec        v2.29.0 "$(modver gosec)"
+          check gosec        v2.30.0 "$(modver gosec)"
           check govulncheck  v1.8.0  "$(modver govulncheck)"
           exit $rc
 
