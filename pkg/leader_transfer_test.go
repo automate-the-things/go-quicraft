@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -342,11 +343,28 @@ func TestLeaderTransfer_MovesLeadershipAndKeepsEveryAcknowledgedWrite(t *testing
 			byTerm[w.term]++
 		}
 	}
-	// Every barriered term, including every term before the last transfer,
-	// has an acknowledged write from each proposer.
-	for _, tm := range terms {
-		if byTerm[tm] < transferProposers {
-			t.Errorf("term %d: %d acknowledged writes, want at least %d", tm, byTerm[tm], transferProposers)
+	// Every leadership period, including every period before the last
+	// transfer, has an acknowledged write from each proposer. A period runs
+	// from the term its barrier saw to the term the next transfer produced:
+	// under load an election can move a period's writes to a later term
+	// than the barriered one (term 2 elected, term 3 serving), so the check
+	// is per window and not per hard-coded term.
+	for i, lo := range terms {
+		hi := uint64(math.MaxUint64)
+		if i+1 < len(terms) {
+			hi = terms[i+1]
+		}
+		for g := range transferProposers {
+			found := false
+			for _, w := range acked[g] {
+				if w.term >= lo && w.term < hi {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("proposer %d: no acknowledged write in terms [%d, %d)", g, lo, hi)
+			}
 		}
 	}
 	t.Logf("%d transfers, %d acknowledged proposals, by term %v", transfers, total, byTerm)
