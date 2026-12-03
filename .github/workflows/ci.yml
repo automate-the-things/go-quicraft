@@ -249,6 +249,11 @@
 #   `clusterproof` skip pass. cross-arch is one job over its five targets.
 # - LOCAL (#1250): DOCS_TESTED_PATTERN; a PR changing markdown a _test.go
 #   reads is not docs-only, so the unit jobs that read it run.
+# - LOCAL (template harness): the template-harness job runs the template
+#   harness scripts (TestRunnerTemplateScripts) on a hosted ubuntu-latest
+#   runner, whose python3 the toolchain image lacks, with
+#   QUICRAFT_REQUIRE_PYTHON3=1 so a missing python3 fails instead of
+#   skipping. CI Gate checks it as `pr`.
 # HOSTED FIRST: every job runs on ubuntu-latest. A job leaves it only with a
 # waiver on its runs-on line that names its category and a reason:
 # `# self-hosted: hardware: <reason>` (the job needs specific hardware), or
@@ -4401,6 +4406,34 @@ jobs:
         # logic against fixture repositories.
         run: bash scripts/check-signature-window.sh
 
+  # LOCAL (template harness): the template harness scripts under
+  # test/buildgates/testdata need python3, which the toolchain image does not
+  # carry, so TestRunnerTemplateScripts skips there. This hosted job has
+  # python3 and sets QUICRAFT_REQUIRE_PYTHON3=1, so the test fails rather than
+  # skip when python3 is missing. It skips with a held run, as signatures does.
+  template-harness:
+    name: Template harness [python3, hosted]
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    if: ${{ !github.event.pull_request.draft && needs.preflight.outputs.verdict != 'held' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run the template harness scripts
+        env:
+          QUICRAFT_REQUIRE_PYTHON3: "1"
+        run: |
+          python3 --version
+          go test -count=1 -run '^TestRunnerTemplateScripts$' -v ./test/buildgates/
+
   # v1.55 (2026-11-22, the Tenant Agent's 12:47Z order, owner: every piece of
   # work corresponds to a SPEC row, ruling 1136): the Row job. A pull request
   # whose head branch is `row/<n>-*` passes when issue #n is named on the
@@ -4546,7 +4579,8 @@ jobs:
     # joins; publish-images is the one job outside the gate (see its comment).
     # LOCAL (#1302): clusterproof joins the needs. LOCAL (CI wave 1):
     # toolchain-suites carries errfs, zero-rtt, modules and clusterproof.
-    needs: [preflight, row, lint, image, unit, coverage, lint-gates, integration, soak, netfault, toolchain-suites, fuzz-seeds, cross-arch, contrib-dragonboat, fips, signatures]
+    # LOCAL (template harness): template-harness joins the needs.
+    needs: [preflight, row, lint, image, unit, coverage, lint-gates, integration, soak, netfault, toolchain-suites, fuzz-seeds, cross-arch, contrib-dragonboat, fips, signatures, template-harness]
     steps:
       # v1.70 (the Codex review of go-xkms #2518): a held pull request run (a
       # draft, a conflict with the base, or a hold label; only a pull_request
@@ -4677,5 +4711,7 @@ jobs:
           check cross-arch  "${{ needs.cross-arch.result }}" full
           check contrib-dragonboat "${{ needs.contrib-dragonboat.result }}" full
           check fips        "${{ needs.fips.result }}" full
+          # LOCAL (template harness): hosted python3, every run but a held one.
+          check template-harness "${{ needs.template-harness.result }}" pr
           # <<< CUSTOMIZE
           exit $BAD

@@ -81,7 +81,9 @@ func TestPreflightHasNoRunnerTemplateTestsStep(t *testing.T) {
 // TestRunnerTemplateScripts runs, with the arguments the removed preflight
 // Runner template tests step gave them, the template test scripts that have
 // no Go wrapper of their own (runner-labels, runner-select and row-job have
-// theirs). It skips where python3 is absent.
+// theirs). It skips where python3 is absent, unless QUICRAFT_REQUIRE_PYTHON3=1
+// is set: then a missing python3 fails the test. ci.yml's template-harness job
+// sets it on a hosted runner, so CI never passes on a skip.
 func TestRunnerTemplateScripts(t *testing.T) {
 	const ci = "../../.github/workflows/ci.yml"
 	const cr = "../../.github/workflows/code-review.yml"
@@ -103,6 +105,9 @@ func TestRunnerTemplateScripts(t *testing.T) {
 	}
 	py, err := exec.LookPath("python3")
 	if err != nil {
+		if os.Getenv("QUICRAFT_REQUIRE_PYTHON3") == "1" {
+			t.Fatal("python3 not found and QUICRAFT_REQUIRE_PYTHON3=1: the template test scripts need it")
+		}
 		t.Skip("python3 not found; the template test scripts need it")
 	}
 	for _, c := range cases {
@@ -113,5 +118,33 @@ func TestRunnerTemplateScripts(t *testing.T) {
 				t.Fatalf("%s: err %v, want exit 0; output:\n%s", c[0], err, out)
 			}
 		})
+	}
+}
+
+// TestTemplateHarnessJobRequiresPython3 pins ci.yml's template-harness job:
+// it runs TestRunnerTemplateScripts on a hosted ubuntu-latest runner with
+// QUICRAFT_REQUIRE_PYTHON3=1, so the scripts never pass CI on a skip, and CI
+// Gate needs it.
+func TestTemplateHarnessJobRequiresPython3(t *testing.T) {
+	raw, err := os.ReadFile(ciWorkflowPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", ciWorkflowPath, err)
+	}
+	body := string(raw)
+	job := regexp.MustCompile(`(?m)^  template-harness:\n(?:(?:    |      |\n).*\n)*`).FindString(body)
+	if job == "" {
+		t.Fatalf("%s has no template-harness job", ciWorkflowPath)
+	}
+	for _, want := range []string{
+		"\n    runs-on: ubuntu-latest\n",
+		"\n          QUICRAFT_REQUIRE_PYTHON3: \"1\"\n",
+		"go test -count=1 -run '^TestRunnerTemplateScripts$'",
+	} {
+		if !strings.Contains(job, want) {
+			t.Errorf("ci.yml's template-harness job lacks %q", want)
+		}
+	}
+	if !regexp.MustCompile(`(?m)^    needs: \[[^\]]*\btemplate-harness\b[^\]]*\]$`).MatchString(body) {
+		t.Errorf("no job needs template-harness; %s must", gateJobName)
 	}
 }
