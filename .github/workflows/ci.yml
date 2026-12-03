@@ -1,4 +1,19 @@
-# ci-template: v1.78 template harness job, with v1.77 toolchain image on ghcr.io, v1.72 main proof and v1.74 govulncheck on go.mod change (customized)
+# ci-template: v1.79 two-way runner overflow, with v1.78 template harness job, v1.77 toolchain image on ghcr.io, v1.72 main proof and v1.74 govulncheck on go.mod change (customized)
+# v1.79 (2026-12-03, Tenant Agent order 05:45Z, owner: both pools full):
+# two-way overflow in `Balanced runner pool (ruling 1137)`, ahead of every
+# other choice, for a public repository on a pull request, a push to main
+# or a merge queue run that balances. A backlog is a queued job of this
+# repository that has waited more than OW (90 s): HW for hosted, W1/W2 for
+# bigdisk/bigdisk-docker. Self-hosted backlogged and hosted not: the run
+# goes hosted, whatever CI_HOSTED_SHARE says, because a hosted job that
+# does not queue shows the account's hosted pool has room. Hosted
+# backlogged and self-hosted not (and under C1 and C2): the run goes
+# self-hosted. Both or neither backlogged: the v1.62 choice, unchanged. The
+# per-repository shares stop capping a run while the other pool is
+# backlogged, so no per-tick retarget of the variables is needed. A private
+# repository keeps the v1.62 choice (no hosted spend). Jobs already queued
+# keep their label; the rule places each new run. testdata/runner-select-tests.py
+# part W holds the cases.
 # v1.78 (2026-12-03, DS-11247, Tenant Agent order 04:47Z): the template's
 # harness scripts (testdata/*-tests.py, run through the repository's Go
 # wrappers) get a job of their own, `template-harness`, on a hosted
@@ -1402,6 +1417,7 @@ jobs:
           HS: ${{ vars.CI_HOSTED_SHARE }}
           PRIVATE: ${{ github.event.repository.private }}
           WAIT_LIMIT: 600
+          OW: 90                                              # v1.79 two-way overflow
           C1: ${{ vars.CI_SELF_HOSTED_BIGDISK }}
           C2: ${{ vars.CI_SELF_HOSTED_BIGDISK_DOCKER }}
           POOL: ${{ vars.CI_RUNNER_POOL }}                    # v1.64
@@ -1576,7 +1592,8 @@ jobs:
           # self-hosted (both kinds) ones; W1, W2: the seconds the oldest
           # queued bigdisk and bigdisk-docker job has waited (0 for none,
           # v1.62). A job of this run is not counted.
-          read -r H S1 S2 HQ SQ W1 W2 < <(jq -rs --argjson run "$RUN_ID" --argjson now "$(date -u +%s)" '
+          # v1.79: HW, the seconds the oldest queued hosted job has waited.
+          read -r H S1 S2 HQ SQ W1 W2 HW < <(jq -rs --argjson run "$RUN_ID" --argjson now "$(date -u +%s)" '
               [.[] | select(.run_id != $run and (.status == "queued" or .status == "in_progress"))
                    | (.labels // []) as $l
                    | {q: (.status == "queued"),
@@ -1591,16 +1608,28 @@ jobs:
               [n(.p == "h"), n(.p == "s1"), n(.p == "s2"), n(.p == "h" and .q),
                n((.p == "s1" or .p == "s2") and .q),
                ([$j[] | select(.p == "s1" and .q) | .w] | max // 0),
-               ([$j[] | select(.p == "s2" and .q) | .w] | max // 0)]
+               ([$j[] | select(.p == "s2" and .q) | .w] | max // 0),
+               ([$j[] | select(.p == "h" and .q) | .w] | max // 0)]
               | map(tostring) | join(" ")' "$RUNNER_TEMP/sel-jobs.jsonl") || hosted "the job list could not be counted"
-          [ -n "${W2:-}" ] || hosted "the job list could not be counted"
+          [ -n "${HW:-}" ] || hosted "the job list could not be counted"
           echo "this repository: hosted $H of CI_HOSTED_SHARE=$HS ($HQ queued); bigdisk $S1 of CI_SELF_HOSTED_BIGDISK=$C1, bigdisk-docker $S2 of CI_SELF_HOSTED_BIGDISK_DOCKER=$C2 ($SQ self-hosted queued); oldest queued bigdisk ${W1}s, bigdisk-docker ${W2}s"
           # v1.59: a short listing is a lower bound; still choose.
           [ -z "$SHORT" ] || echo "::notice::runner selection: the listing returned fewer entries than its total ($SHORT); the counts are a lower bound and the choice below uses them (ci-template v1.59)"
           pick=hosted hfull=0 sfull=0
           [ "$H" -lt "$HS" ] || hfull=1
           { [ "$S1" -lt "$C1" ] && [ "$S2" -lt "$C2" ]; } || sfull=1
-          if [ "$hfull" = 1 ] && [ "$sfull" = 1 ]; then
+          # v1.79 two-way overflow: a backlog is a queued job of this
+          # repository older than OW seconds. Public repositories only.
+          [[ "${OW:-}" =~ ^[0-9]{1,6}$ ]] || OW=90
+          hback=0 sback=0
+          [ "$HW" -gt "$OW" ] && hback=1
+          { [ "$W1" -gt "$OW" ] || [ "$W2" -gt "$OW" ]; } && sback=1
+          if [ "${PRIVATE:-}" = false ] && [ "$sback" = 1 ] && [ "$hback" = 0 ]; then
+            why="two-way overflow (v1.79), self-hosted backlogged: the oldest queued self-hosted job waited past ${OW}s (bigdisk ${W1}s, bigdisk-docker ${W2}s) and no hosted job waits past it (oldest ${HW}s; hosted $H, CI_HOSTED_SHARE $HS)"
+          elif [ "${PRIVATE:-}" = false ] && [ "$hback" = 1 ] && [ "$sback" = 0 ] && [ "$sfull" = 0 ]; then
+            pick=self
+            why="two-way overflow (v1.79), hosted backlogged: the oldest queued hosted job waited ${HW}s, past ${OW}s, and no self-hosted job waits past it (bigdisk $S1 of $C1, bigdisk-docker $S2 of $C2)"
+          elif [ "$hfull" = 1 ] && [ "$sfull" = 1 ]; then
             [ "$SQ" -le "$HQ" ] && pick=self
             why="both pools full: hosted $HQ queued, self-hosted $SQ queued"
           elif [ "$hfull" = 1 ]; then
