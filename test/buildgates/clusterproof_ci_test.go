@@ -34,9 +34,14 @@ var clusterproofScopes = []string{
 
 func clusterproofJob(t *testing.T, body string) string {
 	t.Helper()
-	job := regexp.MustCompile(`(?m)^  clusterproof:\n(?:(?:    |\n).*\n)*`).FindString(body)
+	// LOCAL (CI wave 1): the cluster proof is the clusterproof step of the
+	// toolchain-suites job.
+	job := regexp.MustCompile(`(?m)^  toolchain-suites:\n(?:(?:    |\n).*\n)*`).FindString(body)
 	if job == "" {
-		t.Fatalf("%s has no clusterproof job (#1302)", ciWorkflowPath)
+		t.Fatalf("%s has no toolchain-suites job, which runs the cluster proof (#1302)", ciWorkflowPath)
+	}
+	if !strings.Contains(job, "      - name: make test-clusterproof\n        id: clusterproof\n") {
+		t.Fatalf("%s's toolchain-suites job has no clusterproof step (#1302)", ciWorkflowPath)
 	}
 	return job
 }
@@ -135,7 +140,7 @@ func TestClusterproofCIKeepsTheHarnessLog(t *testing.T) {
 		}
 	}
 
-	uploads := regexp.MustCompile(`(?m)^      - name: Upload the harness log.*\n        if: \$\{\{ failure\(\) && github\.server_url (==|!=) 'https://github\.com' \}\}\n        uses: actions/upload-artifact@[0-9a-f]{40} # v\S+\n        with:\n          name: clusterproof-log\n          path: \$\{\{ runner\.temp \}\}/clusterproof\.log\n`).FindAllStringSubmatch(job, -1)
+	uploads := regexp.MustCompile(`(?m)^      - name: Upload the harness log.*\n        if: \$\{\{ !cancelled\(\) && steps\.clusterproof\.outcome == 'failure' && github\.server_url (==|!=) 'https://github\.com' \}\}\n        uses: actions/upload-artifact@[0-9a-f]{40} # v\S+\n        with:\n          name: clusterproof-log\n          path: \$\{\{ runner\.temp \}\}/clusterproof\.log\n`).FindAllStringSubmatch(job, -1)
 	forges := map[string]bool{}
 	for _, u := range uploads {
 		forges[u[1]] = true
