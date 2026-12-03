@@ -628,8 +628,10 @@ selection_case("J5 this repository's ci.yml: every job runs on ubuntu-latest for
 # CI_RUNNER_POOL=balanced. v1.65: preflight is bigdisk for a same-repository
 # pull request only with the pool balanced and CI_PREFLIGHT_RUNS_ON unset
 # (v1.66 unchanged: the main-only labels change a push to main alone).
-selection_case("J6 this repository's ci.yml: a same-repository pull request: preflight bigdisk only when balanced, the rest the selection's default and overflow",
-               "o/r", lambda n, sel, l: l == (["ubuntu-latest"] if n == "preflight"   # v1.76: ubuntu-latest in every state
+# v1.78 (DS-11247): template-harness is hosted in every state, as preflight
+# (the template's H6).
+selection_case("J6 this repository's ci.yml: a same-repository pull request: preflight and template-harness ubuntu-latest (v1.76, v1.78), the rest the selection's default and overflow",
+               "o/r", lambda n, sel, l: l == (["ubuntu-latest"] if n in ("preflight", "template-harness")   # v1.76, v1.78: ubuntu-latest in every state
                                              or sel in ("set", "main-set", "default") or n not in SELECTION_JOBS else
                                              ["self-hosted", "linux", "x64", "bigdisk"] if n in ("preflight", "ci-gate", "row")
                                              else ["self-hosted", "linux", "x64", "bigdisk-docker"]))
