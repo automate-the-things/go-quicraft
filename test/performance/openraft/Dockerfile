@@ -1,6 +1,6 @@
 # OpenRaft benchmark image, built from the repository root by make perf-run.
 
-FROM rust:latest AS builder
+FROM rust:1.100-bookworm AS builder
 
 WORKDIR /src
 
