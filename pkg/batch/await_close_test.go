@@ -18,6 +18,40 @@ type heldProposer struct {
 	once    sync.Once
 }
 
+// triggeredDeadlineContext is a context with a deadline that expires only
+// when the test calls expire: Done closes and Err returns
+// context.DeadlineExceeded, exactly as a real deadline expiry would, but at
+// a point the test chooses instead of a wall-clock instant.
+type triggeredDeadlineContext struct {
+	context.Context
+	deadline time.Time
+	done     chan struct{}
+	once     sync.Once
+}
+
+func newTriggeredDeadlineContext(d time.Duration) *triggeredDeadlineContext {
+	return &triggeredDeadlineContext{
+		Context:  context.Background(),
+		deadline: time.Now().Add(d),
+		done:     make(chan struct{}),
+	}
+}
+
+func (c *triggeredDeadlineContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func (c *triggeredDeadlineContext) Done() <-chan struct{} { return c.done }
+
+func (c *triggeredDeadlineContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *triggeredDeadlineContext) expire() { c.once.Do(func() { close(c.done) }) }
+
 func (p *heldProposer) SyncPropose(_ context.Context, _ uint64, _ []byte) error {
 	p.once.Do(func() { close(p.entered) })
 	<-p.release
@@ -46,8 +80,12 @@ func TestSubmit_CloseThenDeadlineIsIndeterminate(t *testing.T) {
 		t.Fatalf("NewAggregator failed: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
+	// The caller's deadline must expire only after the final flush has
+	// entered SyncPropose: a wall-clock timeout can fire first on a loaded
+	// runner, and the flush then rejects the abandoned proposal without
+	// proposing it.
+	ctx := newTriggeredDeadlineContext(time.Hour)
+	defer ctx.expire()
 
 	const shardID = 7
 	resultCh := make(chan error, 1)
@@ -78,6 +116,7 @@ func TestSubmit_CloseThenDeadlineIsIndeterminate(t *testing.T) {
 	}
 
 	// The caller's deadline expires while the final flush is in flight.
+	ctx.expire()
 	var submitErr error
 	select {
 	case submitErr = <-resultCh:
