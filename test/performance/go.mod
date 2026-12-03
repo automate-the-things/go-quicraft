@@ -9,6 +9,6 @@ go 1.27.4
 // MVS reads go-quicraft's whole requirement list, not just the stdlib-only
 // package imported, so this raises version floors in every module that
 // requires this one.
-require github.com/jeremyhahn/go-quicraft v0.24.3-alpha
+require github.com/jeremyhahn/go-quicraft v1.0.0-rc.2
 
 replace github.com/jeremyhahn/go-quicraft => ../..
