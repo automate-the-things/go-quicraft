@@ -246,13 +246,35 @@ func jobCondition(job string) (string, bool) {
 	if m == nil {
 		return "", false
 	}
-	c := strings.TrimSuffix(m[1], " && "+guardRun)
+	c := m[1]
+	// LOCAL (v1.80): a job that needs image runs on image's success, or on
+	// its skip when the merge queue proof proved image; the tier condition
+	// is the parenthesised rest.
+	if rest, ok := strings.CutPrefix(c, imageProvenPrefix+"("); ok && strings.HasSuffix(rest, ")") {
+		c = rest[:len(rest)-1]
+	}
+	// v1.80: a merge_group run skips a job a green pull_request run of the
+	// same tree proved; CI Gate passes that skip only on the proof
+	// (mqproven), so the term does not change the job's tier.
+	c = mqSkipTerm.ReplaceAllString(c, "")
+	c = strings.TrimSuffix(c, " && "+guardRun)
 	c = strings.TrimPrefix(c, guardRun+" && ")
 	if c == guardRun {
 		c = ""
 	}
 	return c, true
 }
+
+// mqSkipTerm is the v1.80 merge queue proof term a job ANDs onto its `if:`.
+var mqSkipTerm = regexp.MustCompile(` && !contains\(needs\.preflight\.outputs\.mq_skip, ',[a-z-]+,'\)`)
+
+// imageProvenPrefix opens the `if:` of a job that needs image (LOCAL v1.80):
+// it runs when image succeeded or was skipped as proven by the merge queue.
+const imageProvenPrefix = `!cancelled() && (needs.image.result == 'success' || (needs.image.result == 'skipped' && contains(needs.preflight.outputs.mq_skip, ',image,'))) && `
+
+// diffIf is the v1.80 gitleaks job's condition (CI Gate tier `diff`), with
+// the schedule guard's verdict and the merge queue proof term removed.
+const diffIf = `(github.event_name == 'pull_request' || github.event_name == 'merge_group') && ` + notDraft
 
 // TestCIGateTiersMatchTheJobs pins the three tiers to the gate.
 //
@@ -321,7 +343,7 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 	if tiers["toolchain-suites"] != "suites" {
 		t.Errorf("%s checks toolchain-suites as %q; want suites (CI wave 1)", gateJobName, tiers["toolchain-suites"])
 	}
-	if !regexp.MustCompile(`(?m)^    needs: \[[^\]]*\btoolchain-suites\b[^\]]*\]$`).MatchString(body) {
+	if !regexp.MustCompile(`(?m)^    needs: \[[^\]]*\btoolchain-suites\b[^\]]*\](?:\s+#.*)?$`).MatchString(body) {
 		t.Errorf("no job needs toolchain-suites; %s must (CI wave 1)", gateJobName)
 	}
 	for _, old := range []string{"clusterproof", "errfs", "zero-rtt", "modules"} {
@@ -401,8 +423,14 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 				t.Errorf("job %q is PR tier but carries a job-level `if:`; a PR-tier job "+
 					"must run on every event, and %s fails it when skipped", j, gateJobName)
 			}
+		case "diff":
+			// v1.80: gitleaks scans the diff of a non-draft pull_request or
+			// merge_group run only; CI Gate passes its skip on any other event.
+			if cond != diffIf {
+				t.Errorf("job %q is tagged diff in %s but lacks `if: ${{ %s }}`", j, gateJobName, diffIf)
+			}
 		default:
-			t.Errorf("job %q's check line in %s has tier %q; want `pr`, `code`, `scoped`, `full`, `suites`, `pull` or `nightly`",
+			t.Errorf("job %q's check line in %s has tier %q; want `pr`, `code`, `scoped`, `full`, `suites`, `pull`, `diff` or `nightly`",
 				j, gateJobName, tiers[j])
 		}
 	}
