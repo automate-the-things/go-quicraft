@@ -19,6 +19,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -171,11 +172,35 @@ func TestFailShardOnCorruptConfig_ReportsATypedError(t *testing.T) {
 func awaitContainedDiagnostics(t *testing.T) {
 	t.Helper()
 	drained := make(chan struct{})
-	supervise.LogContained(func() { close(drained) })
-	select {
-	case <-drained:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the contained-diagnostics queue did not drain")
+	var once sync.Once
+	sentinel := func() { once.Do(func() { close(drained) }) }
+	// LogContained never blocks: a record submitted while the queue holds
+	// DiagnosticQueueCapacity records is dropped and counted. A test that
+	// floods the worker (thousands of refusals) leaves the queue full, and a
+	// sentinel dropped then never runs, so the wait would time out on a
+	// queue that drains in milliseconds. A rise in DiagnosticsDropped across
+	// the submit means the sentinel may be the dropped record: submit it
+	// again once the worker has made room. Every copy closes drained once.
+	submit := func() bool {
+		before := supervise.DiagnosticsDropped()
+		supervise.LogContained(sentinel)
+		return supervise.DiagnosticsDropped() == before
+	}
+	accepted := submit()
+	retry := time.NewTicker(10 * time.Millisecond)
+	defer retry.Stop()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case <-drained:
+			return
+		case <-retry.C:
+			if !accepted {
+				accepted = submit()
+			}
+		case <-deadline:
+			t.Fatal("the contained-diagnostics queue did not drain")
+		}
 	}
 }
 
