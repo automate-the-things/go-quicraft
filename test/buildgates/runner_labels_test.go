@@ -35,8 +35,12 @@ func runTemplateTests(t *testing.T, script string) {
 	py, err := exec.LookPath("python3")
 	if err != nil {
 		// LOCAL (CI wave 1): the preflight Runner template tests step is
-		// gone (TestPreflightHasNoRunnerTemplateTestsStep); a host without
-		// python3 skips here.
+		// gone (TestPreflightHasNoRunnerTemplateTestsStep). ci-template
+		// v1.78: the template-harness job sets CI_REQUIRE_PYTHON3=1, under
+		// which a missing python3 fails; elsewhere it skips.
+		if os.Getenv("CI_REQUIRE_PYTHON3") == "1" {
+			t.Fatalf("python3 not found and CI_REQUIRE_PYTHON3=1: %s must run (ci-template v1.78)", script)
+		}
 		t.Skipf("python3 not found; %s needs it", script)
 	}
 	out, err := exec.CommandContext(t.Context(), py, "-I", script).CombinedOutput()
@@ -81,9 +85,10 @@ func TestPreflightHasNoRunnerTemplateTestsStep(t *testing.T) {
 // TestRunnerTemplateScripts runs, with the arguments the removed preflight
 // Runner template tests step gave them, the template test scripts that have
 // no Go wrapper of their own (runner-labels, runner-select and row-job have
-// theirs). It skips where python3 is absent, unless QUICRAFT_REQUIRE_PYTHON3=1
-// is set: then a missing python3 fails the test. ci.yml's template-harness job
-// sets it on a hosted runner, so CI never passes on a skip.
+// theirs). It skips where python3 is absent, unless CI_REQUIRE_PYTHON3=1 is
+// set: then a missing python3 fails the test (ci-template v1.78). ci.yml's
+// template-harness job sets it on a hosted runner, so CI never passes on a
+// skip.
 func TestRunnerTemplateScripts(t *testing.T) {
 	const ci = "../../.github/workflows/ci.yml"
 	const cr = "../../.github/workflows/code-review.yml"
@@ -102,13 +107,16 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/ci-gate-cancel-tests.py"},
 		{"testdata/main-proof-tests.py", ci},
 		{"testdata/gomod-govulncheck-tests.py", ci},
+		{"testdata/template-harness-tests.py", ci},
+		{"testdata/toolchain-image-tests.py", ci},
 	}
+	const script = "the template test scripts"
 	py, err := exec.LookPath("python3")
 	if err != nil {
-		if os.Getenv("QUICRAFT_REQUIRE_PYTHON3") == "1" {
-			t.Fatal("python3 not found and QUICRAFT_REQUIRE_PYTHON3=1: the template test scripts need it")
+		if os.Getenv("CI_REQUIRE_PYTHON3") == "1" {
+			t.Fatalf("python3 not found and CI_REQUIRE_PYTHON3=1: %s must run (ci-template v1.78)", script)
 		}
-		t.Skip("python3 not found; the template test scripts need it")
+		t.Skipf("python3 not found; %s needs it", script)
 	}
 	for _, c := range cases {
 		t.Run(c[0], func(t *testing.T) {
@@ -122,9 +130,10 @@ func TestRunnerTemplateScripts(t *testing.T) {
 }
 
 // TestTemplateHarnessJobRequiresPython3 pins ci.yml's template-harness job:
-// it runs TestRunnerTemplateScripts on a hosted ubuntu-latest runner with
-// QUICRAFT_REQUIRE_PYTHON3=1, so the scripts never pass CI on a skip, and CI
-// Gate needs it.
+// ci-template v1.78's job on a hosted ubuntu-latest runner with
+// CI_REQUIRE_PYTHON3=1, running every python3 wrapper through
+// TEMPLATE_HARNESS_TEST, so the scripts never pass CI on a skip; CI Gate needs
+// it and checks it as code.
 func TestTemplateHarnessJobRequiresPython3(t *testing.T) {
 	raw, err := os.ReadFile(ciWorkflowPath)
 	if err != nil {
@@ -133,18 +142,27 @@ func TestTemplateHarnessJobRequiresPython3(t *testing.T) {
 	body := string(raw)
 	job := regexp.MustCompile(`(?m)^  template-harness:\n(?:(?:    |      |\n).*\n)*`).FindString(body)
 	if job == "" {
-		t.Fatalf("%s has no template-harness job", ciWorkflowPath)
+		t.Fatalf("%s has no template-harness job (ci-template v1.78)", ciWorkflowPath)
 	}
 	for _, want := range []string{
-		"\n    runs-on: ubuntu-latest\n",
-		"\n          QUICRAFT_REQUIRE_PYTHON3: \"1\"\n",
-		"go test -count=1 -run '^TestRunnerTemplateScripts$'",
+		"\n    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
+		"\n      CI_REQUIRE_PYTHON3: '1'\n",
+		`eval "go test -count=1 -v ${TEMPLATE_HARNESS_TEST}"`,
 	} {
 		if !strings.Contains(job, want) {
 			t.Errorf("ci.yml's template-harness job lacks %q", want)
 		}
 	}
-	if !regexp.MustCompile(`(?m)^    needs: \[[^\]]*\btemplate-harness\b[^\]]*\]$`).MatchString(body) {
+	const harness = `  TEMPLATE_HARNESS_TEST: "./test/buildgates -run 'TemplateScripts|RunnerLabels|RunnerSelect|RowJob'"`
+	if !regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(harness)).MatchString(body) {
+		t.Errorf("%s's TEMPLATE_HARNESS_TEST is not %s", ciWorkflowPath, harness)
+	}
+	// The ci-gate needs line ends in a `# v1.78 ...` comment, so it is not
+	// anchored on `\]$`.
+	if !regexp.MustCompile(`(?m)^    needs: \[[^\]]*\btemplate-harness\b[^\]]*\]`).MatchString(body) {
 		t.Errorf("no job needs template-harness; %s must", gateJobName)
+	}
+	if !regexp.MustCompile(`(?m)^          check template-harness "\$\{\{ needs\.template-harness\.result \}\}" code\b`).MatchString(body) {
+		t.Errorf("%s does not check template-harness as code", gateJobName)
 	}
 }
