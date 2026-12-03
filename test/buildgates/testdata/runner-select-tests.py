@@ -60,6 +60,13 @@ also fails a case whose curl command line carries the token.
      free slot, even where self-hosted would win on use; a shorter wait, a
      private repository (or none read), a full hosted pool, and old jobs
      that are in progress rather than queued keep the v1.60 choice.
+  W. ci-template v1.79 two-way overflow (Tenant Agent order 05:45Z 12-03):
+     in a public repository a queued self-hosted job older than OW (90 s)
+     with no hosted job queued that long sends the run hosted whatever
+     CI_HOSTED_SHARE says (O1, O2, O6, O9, W8); a queued hosted job older
+     than OW with no self-hosted backlog sends it self-hosted under C1/C2
+     (W1, W9); both or neither backlogged, a private repository, or the
+     self-hosted caps reached keep the earlier choice (W2-W7, O3-O5).
   Q. ci-template v1.67, changed by v1.68: on a
      merge_group run CI_QUEUE_RUNNER_LABEL replaces the pool label in every
      self-hosted list ([..., label] and [..., label-docker] for the
@@ -175,7 +182,7 @@ def run(resp, server="https://github.com", hs="10", c1="10", c2="10", event="pus
             "SERVER": server, "API": "https://api.github.com/repos/o/r/actions", "RUN_ID": "100",
             "JOB_TOKEN": TOKEN, "HS": hs, "C1": c1, "C2": c2,
             "EVENT": event, "HEAD_REPO": head, "REPO": "o/r", "REF": ref,
-            "PRIVATE": private, "WAIT_LIMIT": "600", "ML": ml, "MLD": mld,
+            "PRIVATE": private, "WAIT_LIMIT": "600", "OW": "90", "ML": ml, "MLD": mld,
         }
         if pool is not None:
             env["POOL"] = pool
@@ -418,25 +425,49 @@ case("G3 a push to main still balances", WIN, SELF, SELF_D, ["run on the Dells"]
 # O. v1.62 overflow: base pool(h=5, s2=2) picks self-hosted on use.
 OLD_D = [jobj(101, "queued", SH, age=900)]
 OLD_1 = [jobj(101, "queued", B1, age=900)]
-case("O1 public, a bigdisk-docker job queued 900 s, hosted 5 of 10: hosted",
+V79 = "two-way overflow (v1.79), self-hosted backlogged"
+case("O1 public, a bigdisk-docker job queued 900 s, hosted 5 of 10: hosted (v1.79 now places it)",
      pool(h=5, s2=2, extra=OLD_D), HOSTED, HOSTED,
-     ["overflow: the oldest queued self-hosted job waited past 600s", "bigdisk-docker 9", "(5 of 10)", "ci-template v1.62"], ["::warning::"])
+     [V79, "bigdisk-docker 9", "hosted 5, CI_HOSTED_SHARE 10"], ["::warning::"])
 case("O2 public, a bigdisk job queued 900 s: hosted",
-     pool(h=5, s2=2, extra=OLD_1), HOSTED, HOSTED, ["overflow:", "oldest queued bigdisk 9"])
-case("O3 public, the oldest queued job waited 500 s: self-hosted",
-     pool(h=5, s2=2, extra=[jobj(101, "queued", SH, age=500)]), SELF, SELF_D, ["run on the Dells"], ["overflow:"])
+     pool(h=5, s2=2, extra=OLD_1), HOSTED, HOSTED, [V79, "oldest queued bigdisk 9"])
+case("O3 public, the oldest queued job waited 60 s (under OW 90 s): self-hosted",
+     pool(h=5, s2=2, extra=[jobj(101, "queued", SH, age=60)]), SELF, SELF_D, ["run on the Dells"], ["overflow"])
 case("O4 private repository, 900 s wait: self-hosted (no spend)",
-     pool(h=5, s2=2, extra=OLD_D), SELF, SELF_D, ["run on the Dells"], ["overflow:"], private="true")
+     pool(h=5, s2=2, extra=OLD_D), SELF, SELF_D, ["run on the Dells"], ["overflow"], private="true")
 case("O5 visibility not read (PRIVATE empty), 900 s wait: self-hosted",
-     pool(h=5, s2=2, extra=OLD_D), SELF, SELF_D, ["run on the Dells"], ["overflow:"], private="")
-case("O6 hosted full (10 of 10), 900 s wait: self-hosted",
-     pool(h=10, s2=2, extra=OLD_D), SELF, SELF_D, ["the hosted pool is full (10 of 10)"], ["overflow:"])
+     pool(h=5, s2=2, extra=OLD_D), SELF, SELF_D, ["run on the Dells"], ["overflow"], private="")
+case("O6 hosted share used (10 of 10) but no hosted job queued, 900 s self-hosted wait: hosted (v1.79)",
+     pool(h=10, s2=2, extra=OLD_D), HOSTED, HOSTED, [V79, "hosted 10, CI_HOSTED_SHARE 10"])
 case("O7 an old in-progress self-hosted job is no wait: self-hosted",
-     pool(h=5, s2=1, extra=[jobj(101, "in_progress", SH, age=3600)]), SELF, SELF_D, ["oldest queued bigdisk 0s, bigdisk-docker 0s"], ["overflow:"])
+     pool(h=5, s2=1, extra=[jobj(101, "in_progress", SH, age=3600)]), SELF, SELF_D, ["oldest queued bigdisk 0s, bigdisk-docker 0s"], ["overflow"])
 case("O8 an old queued hosted job is no self-hosted wait: self-hosted",
-     pool(h=5, s2=2, extra=[jobj(101, "queued", U, age=3600)]), SELF, SELF_D, ["bigdisk-docker 0s"], ["overflow:"])
+     pool(h=5, s2=2, extra=[jobj(101, "queued", U, age=3600)]), SELF, SELF_D, ["bigdisk-docker 0s"], ["overflow:", V79])
 case("O9 a created_at with fractional seconds is read",
-     pool(h=5, s2=2, extra=[dict(jobj(101, "queued", SH), created_at=iso(900)[:-1] + ".250Z")]), HOSTED, HOSTED, ["overflow:"])
+     pool(h=5, s2=2, extra=[dict(jobj(101, "queued", SH), created_at=iso(900)[:-1] + ".250Z")]), HOSTED, HOSTED, [V79])
+
+# W. v1.79 two-way overflow (Tenant Agent order 05:45Z 12-03): a backlog is a
+# queued job of this repository older than OW (90 s).
+HB = "two-way overflow (v1.79), hosted backlogged"
+OLD_H = [jobj(101, "queued", U, age=120)]
+case("W1 hosted backlogged (120 s), self-hosted free, hosted use lower: self-hosted",
+     pool(h=1, s2=5, extra=OLD_H), SELF, SELF_D, [HB, "waited 120s"], ["::warning::"])
+case("W2 hosted backlogged, bigdisk at C1: no flip, the self-hosted pool is full: hosted",
+     pool(h=1, s1=10, extra=OLD_H), HOSTED, HOSTED, ["the self-hosted pool is full"], [HB])
+case("W3 both backlogged (hosted 120 s, self-hosted 900 s), hosted 5 of 10: the v1.62 choice",
+     pool(h=5, s2=2, extra=OLD_H + OLD_D), HOSTED, HOSTED, ["overflow: the oldest queued self-hosted job waited past 600s"], [HB, V79])
+case("W4 both backlogged, both full: shorter queue (hosted 1 queued, self-hosted 1 queued) self-hosted",
+     pool(h=9, s1=10, extra=OLD_H + OLD_1), SELF, SELF_D, ["both pools full"], [HB, V79])
+case("W5 private repository, self-hosted backlogged, self-hosted use lower: no v1.79, self-hosted",
+     pool(h=5, s2=1, extra=OLD_D), SELF, SELF_D, ["run on the Dells"], [V79, "overflow:"], private="true")
+case("W6 private repository, hosted backlogged, hosted use higher: no v1.79, hosted (v1.62 balance)",
+     pool(h=1, s2=5, extra=OLD_H), HOSTED, HOSTED, ["use hosted"], [HB], private="true")
+case("W7 a hosted wait under OW (80 s) is no backlog",
+     pool(h=1, s2=5, extra=[jobj(101, "queued", U, age=80)]), HOSTED, HOSTED, ["use hosted"], [HB])
+case("W8 go-qrdb 05:43Z shape: hosted 124 over its share 30, bigdisk-docker 9 of 9 with jobs queued 300 s, no hosted queue: hosted",
+     pool(h=124, s2=9, s2q=0, extra=[jobj(101, "queued", SH, age=300) for _ in range(5)]), HOSTED, HOSTED, [V79], hs="30", c2="9")
+case("W9 hosted backlogged, self-hosted use higher: self-hosted all the same",
+     pool(h=2, s1=8, s2=8, extra=OLD_H), SELF, SELF_D, [HB])
 
 # V. v1.64 (owner direction 12-01): hosted unless CI_RUNNER_POOL is `balanced`.
 V64 = "ci-template v1.64"
