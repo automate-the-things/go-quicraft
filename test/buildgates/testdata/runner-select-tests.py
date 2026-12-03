@@ -198,7 +198,8 @@ def case(label, resp, runner, docker, want=(), not_want=(), calls=None, **kw):
     global FAILS
     rc, out, outs, log = run(resp, **kw)
     ok = (rc == 0 and outs.get("runner") == runner and outs.get("runner_docker") == docker
-          and all(w in out for w in want) and not any(w in out for w in not_want)
+          and all((w.search(out) if isinstance(w, re.Pattern) else w in out) for w in want)
+          and not any(w in out for w in not_want)
           and (calls is None or len(log) == calls) and TOKEN not in out)
     print(f"{'PASS' if ok else 'FAIL'}: {label}")
     if not ok:
@@ -450,8 +451,11 @@ case("O9 a created_at with fractional seconds is read",
 # queued job of this repository older than OW (90 s).
 HB = "two-way overflow (v1.79), hosted backlogged"
 OLD_H = [jobj(101, "queued", U, age=120)]
+# The step reports the age against its own clock, which reads a second or
+# more after the fixture stamps it, so W1 accepts 120 s to 129 s.
+WAITED_120 = re.compile(r"waited 12[0-9]s")
 case("W1 hosted backlogged (120 s), self-hosted free, hosted use lower: self-hosted",
-     pool(h=1, s2=5, extra=OLD_H), SELF, SELF_D, [HB, "waited 120s"], ["::warning::"])
+     pool(h=1, s2=5, extra=OLD_H), SELF, SELF_D, [HB, WAITED_120], ["::warning::"])
 case("W2 hosted backlogged, bigdisk at C1: no flip, the self-hosted pool is full: hosted",
      pool(h=1, s1=10, extra=OLD_H), HOSTED, HOSTED, ["the self-hosted pool is full"], [HB])
 case("W3 both backlogged (hosted 120 s, self-hosted 900 s), hosted 5 of 10: the v1.62 choice",
