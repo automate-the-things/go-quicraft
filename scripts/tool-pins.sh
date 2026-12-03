@@ -19,21 +19,23 @@ GO_IMAGE=golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45bee
 GOLANGCI_VERSION=v2.14.0
 # The workflow linter `make lint` runs over .github/workflows.
 ACTIONLINT_VERSION=v1.7.12
-GOSEC_VERSION=v2.29.0
+GOSEC_VERSION=v2.30.0
 # gosec is built against this x/tools: the v0.49.0 its go.mod names cannot read
 # the export data (version 5) Go 1.27 writes, so every import fails to type-check.
 XTOOLS_VERSION=v0.52.0
+# gosec v2.30.0 names golang.org/x/net v0.61.0 (CVE-2026-78661); its build module raises it.
+XNET_VERSION=v0.62.0
 GOVULNCHECK_VERSION=v1.8.0
 # The editor's language server: only the devcontainer's dev stage installs it.
 GOPLS_VERSION=v0.24.0
 
 # trivy: a release archive, checked against these digests (upstream's
 # trivy_<version>_checksums.txt) before it is unpacked.
-TRIVY_VERSION=v0.75.0
-TRIVY_SHA256_LINUX_AMD64=c6e65abddb348e25f10549df887045629cf28cc72453cd1c63acb717316b3f3f
-TRIVY_SHA256_LINUX_ARM64=a1ee9f6ffb7d112b64ff726a2a0717c21175c1114361391f4a132956751a13b3
+TRIVY_VERSION=v0.77.0
+TRIVY_SHA256_LINUX_AMD64=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+TRIVY_SHA256_LINUX_ARM64=fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595
 # The same two archives by release-asset id, the fallback when the release
 # download URL fails: api.github.com/repos/aquasecurity/trivy/releases/assets/<id>.
 # The digests above still check whatever either URL returns.
-TRIVY_ASSET_ID_LINUX_AMD64=603335432
-TRIVY_ASSET_ID_LINUX_ARM64=603335583
+TRIVY_ASSET_ID_LINUX_AMD64=816999499
+TRIVY_ASSET_ID_LINUX_ARM64=816999478

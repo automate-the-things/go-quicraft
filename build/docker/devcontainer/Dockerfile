@@ -63,7 +63,7 @@ RUN set -eu; \
     retry go install "github.com/rhysd/actionlint/cmd/actionlint@${ACTIONLINT_VERSION}"; \
     ( d="$(mktemp -d)"; cd "$d"; \
       go mod init gosec-build; \
-      retry go get "github.com/securego/gosec/v2/cmd/gosec@${GOSEC_VERSION}" "golang.org/x/tools@${XTOOLS_VERSION}"; \
+      retry go get "github.com/securego/gosec/v2/cmd/gosec@${GOSEC_VERSION}" "golang.org/x/tools@${XTOOLS_VERSION}" "golang.org/x/net@${XNET_VERSION}"; \
       retry go install github.com/securego/gosec/v2/cmd/gosec; \
       cd /; rm -rf "$d" ); \
     retry go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"; \
