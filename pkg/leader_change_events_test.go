@@ -221,10 +221,14 @@ func (c *leaderEventsCluster) awaitLastUpdate(ctx context.Context, t *testing.T,
 // a three-Host cluster with RequestLeaderTransfer and checks the events each
 // Host's EventListener receives against their documentation.
 func TestLeaderChangeEvents_TransferFiresDocumentedEvents(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
 	c := newLeaderEventsCluster(t)
 	et := c.electionTimeout()
+	// Each transfer attempt may wait 10 election timeouts for the request
+	// and as long again for agreement; -race on a loaded runner stretches
+	// both, so the budget scales with the election timeout.
+	const attempts = 5
+	ctx, cancel := context.WithTimeout(context.Background(), max(60*time.Second, 2*attempts*20*et))
+	defer cancel()
 
 	// (a) Once the cluster agrees on L at T, every Host's most recent
 	// OnLeaderUpdated names L and T.
@@ -233,19 +237,37 @@ func TestLeaderChangeEvents_TransferFiresDocumentedEvents(t *testing.T) {
 
 	baseLost := make([]int, len(c.recs))
 	baseCampaign := make([]int, len(c.recs))
-	for i, rec := range c.recs {
-		baseLost[i], baseCampaign[i] = rec.counts()
+	var target, newTerm uint64
+	// (b) Transfer to the follower after L. Under -race load a heartbeat
+	// can arrive late enough that a replica times out while the transfer
+	// is in flight: the election it starts supersedes the transfer and may
+	// elect another replica. That is Raft as specified, not a transfer
+	// bug, so a superseded transfer is requested again of whichever
+	// replica leads now, with the event baselines taken afresh.
+	for attempt := 1; ; attempt++ {
+		for i, rec := range c.recs {
+			baseLost[i], baseCampaign[i] = rec.counts()
+		}
+		target = leaderID%uint64(len(c.hosts)) + 1
+		tctx, tcancel := context.WithTimeout(ctx, 10*et)
+		err := c.hosts[leaderID-1].RequestLeaderTransfer(tctx, leaderEventsShard, target)
+		tcancel()
+		if err != nil {
+			t.Fatalf("RequestLeaderTransfer from %d to %d at term %d: %v", leaderID, target, fromTerm, err)
+		}
+		var newLeader uint64
+		newLeader, newTerm = c.agreedLeader(ctx, t, func(_, tm uint64) bool { return tm > fromTerm })
+		if newLeader == target {
+			break
+		}
+		if attempt == attempts {
+			t.Fatalf("transfer to %d: superseded by an election %d times (last: leader %d term %d)", target, attempts, newLeader, newTerm)
+		}
+		t.Logf("transfer to %d: an election superseded the request to leader %d at term %d (now leader %d term %d); retrying",
+			target, leaderID, fromTerm, newLeader, newTerm)
+		leaderID, fromTerm = newLeader, newTerm
+		c.awaitLastUpdate(ctx, t, leaderID, func(tm uint64) bool { return tm == fromTerm })
 	}
-
-	// (b) Transfer to the follower after L.
-	target := leaderID%uint64(len(c.hosts)) + 1
-	tctx, tcancel := context.WithTimeout(ctx, 10*et)
-	err := c.hosts[leaderID-1].RequestLeaderTransfer(tctx, leaderEventsShard, target)
-	tcancel()
-	if err != nil {
-		t.Fatalf("RequestLeaderTransfer from %d to %d at term %d: %v", leaderID, target, fromTerm, err)
-	}
-	_, newTerm := c.agreedLeader(ctx, t, func(id, tm uint64) bool { return id == target && tm > fromTerm })
 	c.awaitLastUpdate(ctx, t, target, func(tm uint64) bool { return tm > fromTerm })
 
 	oldRec := c.recs[leaderID-1]
