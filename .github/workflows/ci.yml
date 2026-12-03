@@ -1,4 +1,15 @@
-# ci-template: v1.77 toolchain image on ghcr.io, on v1.77 (customized)
+# ci-template: v1.77 toolchain image on ghcr.io, with v1.72 main proof and v1.74 govulncheck on go.mod change (customized)
+# v1.74 (2026-12-02, ruling 1744 item 409): trivy and govulncheck stay off
+# the PR run (scans.yml runs them on main), with one exception: a
+# pull_request run whose diff changes a go.mod or go.sum runs govulncheck in
+# the lint job, step `govulncheck (go.mod or go.sum changed, v1.74)`, with
+# the network (IN_IMAGE_NETWORK=bridge) for the vulnerability database.
+# Preflight's diff step sets the new output `gomod`: true on such a PR, and
+# true on any PR whose diff cannot be read; false on every other event. On
+# such a PR the gate is not hermetic; every other PR stays hermetic. CodeQL
+# runs from codeql.yml on a push to main and once a week, never on a pull
+# request. gitleaks and gosec stay on the PR.
+# test/buildgates/testdata/gomod-govulncheck-tests.py G0-G9 hold the cases.
 # v1.77 (2026-12-02): the toolchain image cache on github.com, with no new
 # credential. The new workflow toolchain-image.yml (v1, ships beside this
 # file) runs on a push to main and a dispatch on main only: it builds the
@@ -44,6 +55,18 @@
 # CI_PREFLIGHT_RUNS_ON fallback are withdrawn from preflight. The
 # `Runner labels (ruling 633)` lint is unchanged. testdata/merge-queue-tests.py
 # M7, M8 and M24 hold the cases.
+# v1.72 (2026-12-02, ruling 1744 item 405): a push to main on github.com
+# skips its test jobs when a green merge_group run exists for the same
+# commit. The schedule guard's v1.30 tree proof was forge-only; on
+# github.com it now reads this workflow's successful merge_group runs on the
+# push's SHA (the merge queue moves main to the commit its run tested) and
+# takes the newest whose CI Gate and Integration jobs all succeeded. Verdict
+# `proven` skips the test jobs, and CI Gate passes on the skips as before.
+# Any read that fails, or no such run, leaves `run`: the full tier runs
+# (fail open). The schedule run is never proven, so main's full tier still
+# runs on it. LOCAL (go-quicraft): the schedule is weekly (`0 5 * * 4`), not
+# the template's nightly `0 4 * * *`. test/buildgates/testdata/
+# main-proof-tests.py P1-P11 run the guard.
 # v1.70 (2026-12-01, the Codex review of go-xkms PR #2518, P1 on v1.67's
 # CI Gate): a held run passed CI Gate whatever CI_MERGE_QUEUE said, so where
 # main requires no merge queue an approved PR carrying a hold could merge
@@ -965,7 +988,9 @@ jobs:
   # and whose Integration job succeeded (a ci:full PR run, a dispatch on main,
   # an earlier main run); the guard records its id as `proof`, every bigdisk
   # job skips and CI Gate reads the skips as passed. A proof it cannot read
-  # leaves `run`: the full tier runs. A schedule run never gets `proven`,
+  # leaves `run`: the full tier runs. v1.72: on github.com the proof is the newest
+  # successful merge_group run on the push's own commit whose CI Gate and
+  # Integration jobs succeeded. A schedule run never gets `proven`,
   # because its security stages read fresh vulnerability databases.
   # Architecture gate (v1.20; go-xkms arch-gates).
   # go-objstore owns every blob backend (docs/00), and a repo reaches it only
@@ -1044,6 +1069,7 @@ jobs:
       docs_only: ${{ steps.diff.outputs.docs_only }}
       lint_gates: ${{ steps.diff.outputs.lint_gates }}   # v1.30
       clusterproof: ${{ steps.diff.outputs.clusterproof }}   # LOCAL (#1302)
+      gomod: ${{ steps.diff.outputs.gomod }}             # v1.74: the PR changes a go.mod or go.sum
       integration_paths: ${{ steps.diff.outputs.integration_paths }}   # v1.76
       verdict: ${{ steps.guard.outputs.verdict }}
       proof: ${{ steps.guard.outputs.proof }}   # v1.30
@@ -1127,6 +1153,10 @@ jobs:
           # This workflow's own file: the route counts its runs only.
           RUNS_API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/workflows/ci.yml/runs
           REPO_API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+          # v1.72 (ruling 1744 item 405): github.com's REST API, for the
+          # merge_group proof of a push to main.
+          GH_RUNS_API: ${{ github.api_url }}/repos/${{ github.repository }}/actions/workflows/ci.yml/runs
+          GH_REPO_API: ${{ github.api_url }}/repos/${{ github.repository }}
           JOB_TOKEN: ${{ github.token }}
           # v1.30: a push to main reads the tree proof with it as well.
           # v1.49: off github.com only. On github.com the guard never reads it
@@ -1187,6 +1217,30 @@ jobs:
             done < <(jq -r '.workflow_runs[]? | "\(.id) \(.head_sha)"' "$RUNNER_TEMP/ok.json")
             echo "tree $tree: no green full-tier run among the last 20 successful runs"
           }
+          # v1.72 (ruling 1744 item 405): mgproof <token>, on github.com: sets
+          # PROOF to the id of the newest successful merge_group run of this
+          # workflow on this very commit whose CI Gate and Integration jobs
+          # all succeeded (at least one of each). The merge queue moves main
+          # to the commit its merge_group run tested, so a push run's SHA is
+          # that run's head_sha. It returns 1 when a reply is not 200 or has
+          # no run list, and 0 with PROOF empty when no run proves the commit.
+          mgproof() {
+            local id
+            PROOF=
+            get "$1" "$GH_RUNS_API?event=merge_group&head_sha=$SHA&status=success&per_page=20" "$RUNNER_TEMP/mg.json" || return 1
+            jq -e '.workflow_runs | type == "array"' "$RUNNER_TEMP/mg.json" >/dev/null || return 1
+            while read -r id; do
+              get "$1" "$GH_REPO_API/actions/runs/$id/jobs?per_page=100" "$RUNNER_TEMP/j.json" || return 1
+              if jq -e '(.jobs | map(select(.name == "CI Gate")) | length > 0 and all(.conclusion == "success"))
+                        and (.jobs | map(select(.name | startswith("Integration"))) | length > 0 and all(.conclusion == "success"))' \
+                   "$RUNNER_TEMP/j.json" >/dev/null; then
+                PROOF=$id
+                echo "commit $SHA: merge_group run $id has a green CI Gate and full tier"
+                return 0
+              fi
+            done < <(jq -r '[.workflow_runs[] | select(.event == "merge_group" and .head_sha == env.SHA and .conclusion == "success") | .id] | sort | reverse | .[]' "$RUNNER_TEMP/mg.json")
+            echo "commit $SHA: no successful merge_group run with a green CI Gate and full tier"
+          }
           verdict=run N=0 PROOF=
           # v1.30 (fixes 3 and 5): the refusals come first.
           if [ "$EVENT" = workflow_dispatch ] && [ "$REF" != refs/heads/main ] && [ "$REF" != refs/heads/ci/deps-bump ]; then
@@ -1218,14 +1272,25 @@ jobs:
             verdict=busy
             echo "::notice::$N push run(s) of this workflow on main in flight: this schedule run skips its bigdisk jobs, and CI Gate posts skipped"
           fi
-          # v1.30 (fix 2): the tree proof, on a push to main on the forge only.
-          if [ "$verdict" = run ] && [ "$EVENT" = push ] && [ "$REF" = refs/heads/main ] && [ "$SERVER" != https://github.com ]; then
-            if { [ -n "$JOB_TOKEN" ] && proof "$JOB_TOKEN"; } || { [ -n "$BOT" ] && proof "$BOT"; }; then
+          # v1.30 (fix 2): the tree proof, on a push to main on the forge.
+          # v1.72 (ruling 1744 item 405): on github.com too, where the proof
+          # is a green merge_group run on the same commit (mgproof). A proof
+          # that cannot be read leaves `run`: the full tier runs. A schedule
+          # run (the nightly full run) is never proven.
+          if [ "$verdict" = run ] && [ "$EVENT" = push ] && [ "$REF" = refs/heads/main ]; then
+            read_ok=no
+            if [ "$SERVER" = https://github.com ]; then
+              [ -n "$JOB_TOKEN" ] && mgproof "$JOB_TOKEN" && read_ok=yes
+            else
+              { { [ -n "$JOB_TOKEN" ] && proof "$JOB_TOKEN"; } || { [ -n "$BOT" ] && proof "$BOT"; }; } && read_ok=yes
+            fi
+            if [ "$read_ok" = yes ]; then
               if [ -n "$PROOF" ]; then
                 verdict=proven
-                echo "::notice::this tree already has a green full tier in run $PROOF: the bigdisk jobs skip, and CI Gate passes on it"
+                echo "::notice::this commit already has a green full tier in run $PROOF: the test jobs skip, and CI Gate passes on it"
               fi
             else
+              PROOF=
               echo "::warning::the tree proof could not be read: the full tier runs"
             fi
           fi
@@ -1570,6 +1635,17 @@ jobs:
               printf '%s\n' "$files"
             fi
           fi
+          # v1.74: gomod is true on a PR whose diff changes a go.mod or go.sum,
+          # ci:full or not, and on a PR whose diff cannot be read. It follows
+          # the ci:full and non-ci:full blocks, which stay adjacent (M15).
+          gomod=false
+          if [ "$EVENT" = pull_request ]; then
+            if ! names=$(git diff --name-only --no-renames "$BASE...$HEAD"); then
+              gomod=true
+            elif printf '%s\n' "$names" | grep -qE '(^|/)go\.(mod|sum)$'; then
+              gomod=true
+            fi
+          fi
           # v1.75: workflows is false only on a pull_request run whose diff
           # reads and changes no file under .github/workflows/; any doubt,
           # and every other event, is true. `Runner labels` runs only when
@@ -1578,11 +1654,12 @@ jobs:
           if [ "$EVENT" = pull_request ] && wf=$(git diff --name-only --no-renames "$BASE...$HEAD") && [ -n "$wf" ]; then
             printf '%s\n' "$wf" | grep -q '^\.github/workflows/' || workflows=false
           fi
-          echo "docs only: $docs_only; lint-gates: $lint_gates; clusterproof: $clusterproof; workflows changed: $workflows"
+          echo "docs only: $docs_only; lint-gates: $lint_gates; clusterproof: $clusterproof; workflows changed: $workflows; go.mod or go.sum changed: $gomod"
           echo "integration paths: $integration_paths"
           # LOCAL (#1302): one redirect for the outputs (clusterproof added).
           {
             echo "docs_only=$docs_only"
+            echo "gomod=$gomod"
             echo "integration_paths=$integration_paths"
             echo "lint_gates=$lint_gates"
             echo "clusterproof=$clusterproof"
@@ -2442,6 +2519,8 @@ jobs:
           python3 -I test/buildgates/testdata/code-review-v5147-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.7 config-only and needs-owner restart cases
           python3 -I test/buildgates/testdata/hold-tests.py   # LOCAL: the v1.69/v1.70 held runs and automerge v13.7's restart
           python3 -I test/buildgates/testdata/ci-gate-cancel-tests.py   # LOCAL: CI Gate's condition and held step (G13-G17)
+          python3 -I test/buildgates/testdata/main-proof-tests.py .github/workflows/ci.yml   # v1.72: the merge_group proof (P1-P11)
+          python3 -I test/buildgates/testdata/gomod-govulncheck-tests.py .github/workflows/ci.yml   # v1.74: govulncheck on a go.mod or go.sum change (G0-G9)
 
       - name: No direct go-objstore import outside the storage seam
         if: ${{ steps.guard.outputs.verdict != 'held' }}   # v1.67
@@ -2673,6 +2752,20 @@ jobs:
       - name: make gosec
         if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && needs.preflight.outputs.docs_only != 'true' }}
         run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "make gosec GO_BUILD_TAGS='$GO_BUILD_TAGS'"
+
+      # v1.74 (ruling 1744, item 409): govulncheck runs on a pull request
+      # only when its diff changes a go.mod or go.sum (preflight output
+      # `gomod`), so a requirement change is checked before it merges; the
+      # nightly scans.yml covers main. It reads the vulnerability database,
+      # so the stage gets the network. gosec and govulncheck read the tag
+      # list with commas (devops.md §8).
+      - name: govulncheck (go.mod or go.sum changed, v1.74)
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && github.event_name == 'pull_request' && needs.preflight.outputs.gomod == 'true' }}
+        env:
+          IN_IMAGE_NETWORK: bridge
+        run: |
+          tags=$(printf '%s' "$GO_BUILD_TAGS" | tr -s ' ' ',')
+          scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "govulncheck -tags '$tags' ./..."
 
       # v1.42 (ruling 742 (1)): `Base commit for deps-check (ruling 640)` and
       # `make deps-check` left this job. deps-check reads the module proxy and
