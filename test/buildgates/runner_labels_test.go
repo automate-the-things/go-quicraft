@@ -157,8 +157,8 @@ func TestTemplateHarnessJobRequiresPython3(t *testing.T) {
 	if !regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(harness)).MatchString(body) {
 		t.Errorf("%s's TEMPLATE_HARNESS_TEST is not %s", ciWorkflowPath, harness)
 	}
-	// The ci-gate needs line ends in a `# v1.78 ...` comment, so it is not
-	// anchored on `\]$`.
+	// Not anchored on `\]$`: the template's ci-gate needs line ends in a
+	// comment.
 	if !regexp.MustCompile(`(?m)^    needs: \[[^\]]*\btemplate-harness\b[^\]]*\]`).MatchString(body) {
 		t.Errorf("no job needs template-harness; %s must", gateJobName)
 	}

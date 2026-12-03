@@ -88,6 +88,9 @@ var ciRunnerSelection = map[string]string{
 	"fips":               dockerRunsOn,
 	"row":                gateRunsOn,
 	"ci-gate":            gateRunsOn,
+	// ci-template v1.78: ubuntu-latest on github.com on every event (python3
+	// on the runner); `batch` only off github.com.
+	"template-harness": "${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}",
 }
 
 // workflowJob is one job of a workflow and its runs-on node.
