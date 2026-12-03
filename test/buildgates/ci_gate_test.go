@@ -205,6 +205,12 @@ const docsOnlySkip = `needs.preflight.outputs.docs_only != 'true'`
 // docs-only skip.
 const guardedFullTierIf = draftFullTierIf + ` && ` + guardRun + ` && ` + docsOnlySkip
 
+// integrationFullTierIf is the integration job's condition as of ci-template
+// v1.76: guardedFullTierIf, and on a ci:full pull request a changed file
+// matching INTEGRATION_PATTERN (preflight's integration_paths, never false
+// off a pull request).
+const integrationFullTierIf = guardedFullTierIf + ` && needs.preflight.outputs.integration_paths != 'false'`
+
 // draftGateFail is the line that makes ci-gate fail on a draft, so no skipped
 // draft run reads as passed.
 const draftGateFail = `if [ "${DRAFT}" = true ]; then`
@@ -226,7 +232,7 @@ const guardRun = `needs.preflight.outputs.verdict == 'run'`
 // gate, never a skip the queue could read as passed. v1.67: with the
 // repository variable CI_MERGE_QUEUE `true`, a pull request takes
 // !cancelled(); the merge_group run, which guards main, keeps always().
-const gateIf = `${{ ((github.event_name == 'merge_group' || (startsWith(github.event_name, 'pull_request') && vars.CI_MERGE_QUEUE != 'true')) && always() || !cancelled()) && (github.event_name != 'schedule' || needs.preflight.outputs.verdict != 'busy') }}`
+const gateIf = `${{ ((github.event_name == 'merge_group' || (startsWith(github.event_name, 'pull_request') && vars.CI_MERGE_QUEUE != 'true')) && always() || !cancelled()) && (github.event_name != 'schedule' || needs.preflight.outputs.verdict != 'busy') && !(github.event_name == 'pull_request' && vars.CI_MERGE_QUEUE == 'true' && needs.preflight.result == 'success' && needs.preflight.outputs.verdict == 'held' && startsWith(needs.preflight.outputs.hold, 'draft')) }}`
 
 // outsideGate is the job ci-gate does not need (ci-template v1.30):
 // publish-images runs on a push to main alone, after the gate's verdict
@@ -325,7 +331,7 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 		cond, hasIf := jobCondition(job)
 		switch tiers[j] {
 		case "full":
-			if cond != fullTierIf && cond != draftFullTierIf && cond != guardedFullTierIf {
+			if cond != fullTierIf && cond != draftFullTierIf && cond != guardedFullTierIf && cond != integrationFullTierIf {
 				t.Errorf("job %q is tagged full in %s but lacks `if: ${{ %s }}` (or its v1.26 draft-guarded form, with the verdict and docs-only terms)", j, gateJobName, fullTierIf)
 			}
 		case "nightly":

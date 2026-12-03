@@ -18,6 +18,10 @@ step, `Report a held run (v1.70)`, which passes only under CI_MERGE_QUEUE
 `true` (G13) and fails otherwise (G16); `Fail closed on any non-success`
 runs only when it skipped and fails a held verdict that reaches it (G14,
 G15, G17).
+v1.73: under the merge queue a draft pull request's run skips CI Gate (G18);
+with no merge queue it still runs it, and so fails (G19); a held run that is
+not a draft still runs it (G20); a draft verdict from a failed preflight, a
+merge_group run or a run that is not held still runs it (G21).
 
   python3 -I software/templates/github-actions/testdata/ci-gate-cancel-tests.py
 """
@@ -43,18 +47,21 @@ def gate_if(text):
     return m.group(1) if m else None
 
 
-def evaluate(expr, event, cancelled, verdict="run", queue=False):
+def evaluate(expr, event, cancelled, verdict="run", queue=False, hold="", preflight="success"):
     """A small evaluator for the gate's expression: status functions, event
-    tests and the preflight verdict, with GitHub's && / || / ! precedence."""
+    tests, the preflight verdict, hold reason and result, with GitHub's
+    && / || / ! precedence."""
     py = expr
+    py = py.replace("startsWith(needs.preflight.outputs.hold, 'draft')", repr(hold.startswith("draft")))
+    py = re.sub(r"needs\.preflight\.result (==|!=) '([a-z]+)'", lambda m: repr((preflight == m.group(2)) == (m.group(1) == "==")), py)
     py = py.replace("startsWith(github.event_name, 'pull_request')", repr(event.startswith("pull_request")))
     py = py.replace("always()", "True").replace("!cancelled()", repr(not cancelled)).replace("cancelled()", repr(cancelled))
     py = py.replace("success()", repr(not cancelled)).replace("failure()", "False")
     py = re.sub(r"github\.event_name (==|!=) '([a-z_]+)'", lambda m: repr((event == m.group(2)) == (m.group(1) == "==")), py)
     py = re.sub(r"vars\.CI_MERGE_QUEUE (==|!=) '([a-z]+)'", lambda m: repr(((("true" if queue else "") == m.group(2)) == (m.group(1) == "=="))), py)
     py = re.sub(r"needs\.preflight\.outputs\.verdict (==|!=) '([a-z]+)'", lambda m: repr((verdict == m.group(2)) == (m.group(1) == "==")), py)
-    py = py.replace("&&", " and ").replace("||", " or ")
-    check(re.fullmatch(r"[\sTrueFalsandor()]*", py) is not None, f"the gate's if: has a term the evaluator does not know: {py}")
+    py = py.replace("&&", " and ").replace("||", " or ").replace("!(", " not (")
+    check(re.fullmatch(r"[\sTrueFalsandort()]*", py) is not None, f"the gate's if: has a term the evaluator does not know: {py}")
     return eval(py, {"__builtins__": {}})
 
 
@@ -146,6 +153,23 @@ def cases(text, quiet=False):
         check(evaluate(expr, ev, cancelled=False, queue=True), f"G11 with CI_MERGE_QUEUE a {ev} run skips CI Gate")
     for q in (False, True):
         check(evaluate(expr, "merge_group", cancelled=True, queue=q), f"G12 a cancelled merge_group run skips CI Gate (queue={q})")
+    # v1.73: under the merge queue a draft's held run skips CI Gate; nothing else does.
+    for c in (False, True):
+        check(not evaluate(expr, "pull_request", cancelled=c, verdict="held", queue=True, hold="draft"),
+              f"G18 under the merge queue a draft pull request run (cancelled={c}) still runs CI Gate")
+        check(not evaluate(expr, "pull_request", cancelled=c, verdict="held", queue=True, hold="draft, label needs-owner"),
+              f"G18 under the merge queue a draft with a hold label (cancelled={c}) still runs CI Gate")
+        check(evaluate(expr, "pull_request", cancelled=c, verdict="held", queue=False, hold="draft"),
+              f"G19 with no merge queue a draft pull request run (cancelled={c}) skips CI Gate, which a required check reads as passed")
+    for h in ("label needs-owner", "conflicts with the base (mergeable_state dirty)"):
+        check(evaluate(expr, "pull_request", cancelled=False, verdict="held", queue=True, hold=h),
+              f"G20 a held run that is not a draft ({h}) skips CI Gate")
+    check(evaluate(expr, "pull_request", cancelled=False, verdict="held", queue=True, hold="draft", preflight="failure"),
+          "G21 a draft verdict from a failed preflight skips CI Gate")
+    check(evaluate(expr, "pull_request", cancelled=False, verdict="run", queue=True, hold="draft"),
+          "G21 a run that preflight did not hold skips CI Gate")
+    check(evaluate(expr, "merge_group", cancelled=False, verdict="held", queue=True, hold="draft"),
+          "G21 a merge_group run skips CI Gate on a draft reason")
 
 
 ci = open(CI).read()
@@ -160,7 +184,9 @@ check(caught, "the mutation 'cancelled reads as OK' passes the PR gate checks")
 # Mutations: the v1.52 gate (always() on every event) and a gate on
 # !cancelled() everywhere must each fail.
 for name, mut in (("always() on every event", "always() && (github.event_name != 'schedule' || needs.preflight.outputs.verdict != 'busy')"),
-                  ("!cancelled() on every event", "!cancelled() && (github.event_name != 'schedule' || needs.preflight.outputs.verdict != 'busy')")):
+                  ("!cancelled() on every event", "!cancelled() && (github.event_name != 'schedule' || needs.preflight.outputs.verdict != 'busy')"),
+                  ("v1.70 gate (no draft skip)", "((github.event_name == 'merge_group' || (startsWith(github.event_name, 'pull_request') && vars.CI_MERGE_QUEUE != 'true')) && always() || !cancelled()) && (github.event_name != 'schedule' || needs.preflight.outputs.verdict != 'busy')"),
+                  ("draft skip without the queue", "((github.event_name == 'merge_group' || (startsWith(github.event_name, 'pull_request') && vars.CI_MERGE_QUEUE != 'true')) && always() || !cancelled()) && (github.event_name != 'schedule' || needs.preflight.outputs.verdict != 'busy') && !(github.event_name == 'pull_request' && needs.preflight.result == 'success' && needs.preflight.outputs.verdict == 'held' && startsWith(needs.preflight.outputs.hold, 'draft'))")):
     before = len(failures)
     expr = gate_if(ci)
     cases(ci.replace("if: ${{ " + expr + " }}", "if: ${{ " + mut + " }}", 1) if expr else ci)
