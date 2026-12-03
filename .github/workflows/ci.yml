@@ -4175,7 +4175,7 @@ jobs:
   # sizes, non-portable syscalls. Cross-compiled: no arm64, macOS, Windows or
   # FreeBSD runner exists and QEMU would multiply every test's wall clock.
   cross-arch:
-    name: Cross-architecture build (${{ matrix.goos }}/${{ matrix.goarch }}, toolchain image)
+    name: Cross-architecture build [5 targets, toolchain image]   # LOCAL (CI wave 1): one job, the five targets in turn
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as integration
     # v1.26: never on a draft PR. v1.29.3, v1.30: only on the schedule
     # guard's `run`. v1.67: CI_FULL_TIER's expression, the full tier (a
@@ -4184,24 +4184,17 @@ jobs:
     needs: [preflight]
     if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' }}
     timeout-minutes: 60      # hosted runner: a cold toolchain image build, then the builds (6 h cap)
-    strategy:
-      fail-fast: false
-      matrix:
-        # linux/arm64 is the second 64-bit production target. linux/386
-        # catches untyped constants that overflow int on 32-bit, which often
-        # hide in test files, so this vets as well as builds. windows, darwin
-        # and freebsd catch Unix-only syscalls and build constraints that
-        # leave a symbol undefined on one OS.
-        include:
-          - { goos: linux, goarch: arm64 }
-          - { goos: linux, goarch: "386" }
-          - { goos: windows, goarch: amd64 }
-          - { goos: darwin, goarch: arm64 }
-          - { goos: freebsd, goarch: amd64 }
+    # LOCAL (CI wave 1): the five targets run in turn on one runner, one
+    # toolchain image setup, instead of a five-leg matrix.
+    # linux/arm64 is the second 64-bit production target. linux/386
+    # catches untyped constants that overflow int on 32-bit, which often
+    # hide in test files, so this vets as well as builds. windows, darwin
+    # and freebsd catch Unix-only syscalls and build constraints that
+    # leave a symbol undefined on one OS.
     env:
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
       CI_CACHE_CLASS: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'main' || 'pr' }}
-      PLATFORM: ${{ matrix.goos }}/${{ matrix.goarch }}
+      CROSS_TARGETS: linux/arm64 linux/386 windows/amd64 darwin/arm64 freebsd/amd64
     permissions:            # v1.77: packages: read pulls the toolchain image from ghcr.io
       contents: read
       packages: read
@@ -4265,11 +4258,26 @@ jobs:
 
       # Builds and vets every module (MODULE_FLOOR) for the platform. The
       # nested modules' dependencies are fetched, so the step has a network.
-      - name: make ci-cross for ${{ matrix.goos }}/${{ matrix.goarch }}
+      # LOCAL (CI wave 1): every target runs even after one fails; the step
+      # fails, naming each failed target, if any did.
+      - name: make ci-cross for each target
         if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' }}
         env:
           IN_IMAGE_NETWORK: bridge
-        run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "make ci-cross CROSS_PLATFORMS=$PLATFORM"
+        run: |
+          failed=
+          for platform in $CROSS_TARGETS; do
+            echo "::group::make ci-cross for $platform"
+            if ! scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "make ci-cross CROSS_PLATFORMS=$platform"; then
+              echo "::error title=cross-arch::make ci-cross failed for $platform"
+              failed="$failed $platform"
+            fi
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error title=cross-arch::failed targets:$failed"
+            exit 1
+          fi
 
       - name: Tear down
         if: always()
