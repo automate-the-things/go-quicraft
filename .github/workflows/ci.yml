@@ -162,10 +162,10 @@
 # test/buildgates/testdata/runner-select-tests.py part Q holds the cases.
 # go-quicraft (handbook 9272cac, 61df783, 02f7a05, 2af6671): automerge.yml
 # v13.7 is carried verbatim with code-review.yml v5.14.8 (handbook 1849e56).
-# The LOCAL `Runner labels` and `Runner template tests` preflight steps take
-# the held `if:` like the template's steps (a held run checks nothing out);
-# the template tests step also runs hold-tests.py, ci-gate-cancel-tests.py,
-# code-review-v5145-tests.py and code-review-v5147-tests.py.
+# The LOCAL `Runner labels` preflight step takes the held `if:` like the
+# template's steps (a held run checks nothing out). LOCAL (CI wave 1): the
+# `Runner template tests` step is gone; the test/buildgates/testdata
+# scripts run through their Go wrappers in test/buildgates.
 # test/buildgates pins the held preflight, the v1.67 tier and the gate.
 # v1.66 (2026-12-01, handbook issue 172; the v1.65 defect): under
 # CI_RUNNER_POOL=balanced, preflight no longer takes the main-only label. A
@@ -1712,7 +1712,7 @@ jobs:
       # a push to refs/heads/main alone, never under a pull request.
       # v1.66: the template's preflight no longer takes it (ubuntu-latest
       # there); the lint still accepts it as above.
-      # Its tests: test/buildgates/testdata/runner-labels-tests.py (the Runner template tests step runs them).
+      # Its tests: test/buildgates/testdata/runner-labels-tests.py (its Go wrapper in test/buildgates runs them).
       - name: Runner labels
         if: ${{ steps.guard.outputs.verdict != 'held' && steps.diff.outputs.workflows != 'false' }}   # v1.67, v1.75
         run: |
@@ -2497,34 +2497,6 @@ jobs:
               sys.exit(1)
           print(f"OK: {len(files)} workflow file(s); every job that names `release` runs only on {ALLOWED}, and every other job on a standard GitHub-hosted image or with a hardware or oversize reason")
           PY
-
-      # LOCAL: the template test scripts for the steps above run here on
-      # every CI run, with python3, so they are a required check. Their Go
-      # wrappers in test/buildgates skip where python3 is absent (the
-      # toolchain image has none).
-      - name: Runner template tests
-        if: ${{ steps.guard.outputs.verdict != 'held' }}   # v1.67
-        run: |
-          set -euo pipefail
-          python3 -I test/buildgates/testdata/runner-labels-tests.py
-          python3 -I test/buildgates/testdata/runner-select-tests.py
-          python3 -I test/buildgates/testdata/merge-queue-tests.py   # LOCAL: the v1.64 merge queue cases
-          # LOCAL: the Row job's cases (R0-R13) run here too; their Go
-          # wrapper skips in the toolchain image, which has no python3.
-          python3 -I test/buildgates/testdata/row-job-tests.py .github/workflows/ci.yml
-          python3 -I test/buildgates/testdata/code-review-v51213-tests.py .github/workflows/code-review.yml
-          python3 -I test/buildgates/testdata/code-review-v51214-tests.py .github/workflows/code-review.yml
-          python3 -I test/buildgates/testdata/code-review-v51215-tests.py .github/workflows/code-review.yml
-          python3 -I test/buildgates/testdata/code-review-v5141-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.1 merge-queue re-arm cases
-          python3 -I test/buildgates/testdata/code-review-v5142-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.2 attempt-reader cases
-          python3 -I test/buildgates/testdata/code-review-v5143-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.3 cancelled-while-queued attempt cases
-          python3 -I test/buildgates/testdata/code-review-v5144-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.4 no-park and Dependabot cases
-          python3 -I test/buildgates/testdata/code-review-v5145-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.5 five-round and gate-cause cases
-          python3 -I test/buildgates/testdata/code-review-v5147-tests.py .github/workflows/code-review.yml   # LOCAL: the v5.14.7 config-only and needs-owner restart cases
-          python3 -I test/buildgates/testdata/hold-tests.py   # LOCAL: the v1.69/v1.70 held runs and automerge v13.7's restart
-          python3 -I test/buildgates/testdata/ci-gate-cancel-tests.py   # LOCAL: CI Gate's condition and held step (G13-G17)
-          python3 -I test/buildgates/testdata/main-proof-tests.py .github/workflows/ci.yml   # v1.72: the merge_group proof (P1-P11)
-          python3 -I test/buildgates/testdata/gomod-govulncheck-tests.py .github/workflows/ci.yml   # v1.74: govulncheck on a go.mod or go.sum change (G0-G9)
 
       - name: No direct go-objstore import outside the storage seam
         if: ${{ steps.guard.outputs.verdict != 'held' }}   # v1.67
