@@ -82,11 +82,8 @@ var ciRunnerSelection = map[string]string{
 	"integration":        dockerRunsOn,
 	"soak":               dockerRunsOn,
 	"netfault":           dockerRunsOn,
-	"clusterproof":       dockerRunsOn, // LOCAL (#1302)
-	"errfs":              dockerRunsOn,
-	"zero-rtt":           dockerRunsOn,
+	"toolchain-suites":   dockerRunsOn, // LOCAL (CI wave 1): errfs, zero-rtt, modules, clusterproof (#1302)
 	"cross-arch":         dockerRunsOn,
-	"modules":            dockerRunsOn,
 	"contrib-dragonboat": dockerRunsOn,
 	"fips":               dockerRunsOn,
 	"row":                gateRunsOn,
