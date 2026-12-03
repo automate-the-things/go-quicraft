@@ -279,7 +279,7 @@
 # review runners. Each job frees the runner's
 # preinstalled toolchains before it builds an image. The -race unit suite is
 # four `unit` shards (`make coverage-shard`) joined by the `coverage` job
-# (`make coverage-merge`, the threshold); integration is two shards
+# (`make coverage-merge`, the threshold); integration is three shards
 # (`make it-shard-packages`, IT_PKGS) under the unchanged 8g compose cap.
 # FIPS stays one job: it is short, and test/buildgates pins its steps.
 # Timeouts are sized for a cold image build on a 4-core runner. CI Gate
@@ -924,8 +924,10 @@ env:
   # sized for a large runner; a 4-core hosted runner is slower.
   COVER_TIMEOUT: 30m
   # CUSTOMIZE: the number of integration shards; the integration job's matrix
-  # lists 0..IT_SHARDS-1 (`make it-shard-packages`).
-  IT_SHARDS: 2
+  # lists 0..IT_SHARDS-1 (`make it-shard-packages`). Three, so the two
+  # heaviest packages after e2e (linearizability, host) run on separate
+  # shards: on two they shared one, the leg that ran twice as long as the other.
+  IT_SHARDS: 3
 
 jobs:
   # v1.34: one preflight job instead of three.
@@ -3330,7 +3332,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ['0', '1']   # 0..IT_SHARDS-1, the package shards
+        shard: ['0', '1', '2']   # 0..IT_SHARDS-1, the package shards
         walsync: ['']
         include:
           # WAL-sync mode (#1164) as its own legs beside the package shards.
