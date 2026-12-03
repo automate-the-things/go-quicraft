@@ -3,8 +3,8 @@ module github.com/jeremyhahn/go-quicraft/test/performance/quicraft
 go 1.27.4
 
 require (
-	github.com/jeremyhahn/go-quicraft v0.24.3-alpha
-	github.com/jeremyhahn/go-quicraft/test/performance v0.24.3-alpha
+	github.com/jeremyhahn/go-quicraft v1.0.0-rc.2
+	github.com/jeremyhahn/go-quicraft/test/performance v1.0.0-rc.2
 )
 
 require (
