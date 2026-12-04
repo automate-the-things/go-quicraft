@@ -20,12 +20,6 @@ import (
 	"testing"
 )
 
-// TestShardsNameFailuresWithGotestsum pins that the integration shards run
-// under gotestsum --format=testname, so every failing test is named in the job
-// log, and that no target re-runs a failed test: an automatic rerun would turn
-// an intermittent race into a green run and hide it. gotestsum is pinned as a
-// go.mod tool, so the images bake it with the module cache and
-// `go tool gotestsum` works offline.
 // gotestsumModfile is the tools module that pins gotestsum, apart from the
 // library module; gotestsumVersion is the version it pins.
 const (
@@ -33,6 +27,13 @@ const (
 	gotestsumVersion = "v1.13.0"
 )
 
+// TestShardsNameFailuresWithGotestsum pins that the integration shards run
+// under gotestsum --format=testname, so every failing test is named in the job
+// log, and that no target re-runs a failed test: an automatic rerun would turn
+// an intermittent race into a green run and hide it. gotestsum is pinned as a
+// tool of its own module (gotestsumModfile), so the images bake it with the
+// module cache and `go tool -modfile=...` works offline, while the library
+// go.mod passes none of its dependencies on to downstream modules.
 func TestShardsNameFailuresWithGotestsum(t *testing.T) {
 	// The library module names no gotestsum: a `tool` line there raises the
 	// minimums of gotestsum's dependencies (x/mod, x/tools, x/text) for every
@@ -82,10 +83,8 @@ func TestShardsNameFailuresWithGotestsum(t *testing.T) {
 	}
 
 	gotestsum := expand(makefileAssign(t, makefile, "GOTESTSUM"))
-	for _, want := range []string{toolCmd} {
-		if !strings.Contains(gotestsum, want) {
-			t.Errorf("GOTESTSUM = %q, missing %q", gotestsum, want)
-		}
+	if !strings.Contains(gotestsum, toolCmd) {
+		t.Errorf("GOTESTSUM = %q, missing %q", gotestsum, toolCmd)
 	}
 
 	itCmd := expand(makefileAssign(t, makefile, "IT_CMD"))
