@@ -381,8 +381,7 @@ func TestTagGuardIsAdjacentToPublication(t *testing.T) {
 // that could never fire. Running the logic is the difference between checking
 // that a control is present and checking that it works.
 func TestTagMovementGuardLogic(t *testing.T) {
-	dir := t.TempDir()
-	remote := filepath.Join(t.TempDir(), "remote.git")
+	dir, remote, env := newTagGuardRepos(t)
 
 	run := func(name string, args ...string) string {
 		t.Helper()
@@ -390,6 +389,7 @@ func TestTagMovementGuardLogic(t *testing.T) {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, name, args...)
 		cmd.Dir = dir
+		cmd.Env = env
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("%s %v: %v\n%s", name, args, err, out)
@@ -397,17 +397,9 @@ func TestTagMovementGuardLogic(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 
-	initCtx, initCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer initCancel()
-	bare := exec.CommandContext(initCtx, "git", "init", "-q", "--bare", remote)
-	bare.Dir = filepath.Dir(remote)
-	if out, err := bare.CombinedOutput(); err != nil {
-		t.Fatalf("git init --bare: %v\n%s", err, out)
-	}
 	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("a"), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	run("git", "init", "-q", "-b", "main", ".")
 	run("git", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "add", ".")
 	run("git", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "one")
 	approved := run("git", "rev-parse", "HEAD")
@@ -470,5 +462,82 @@ func TestTagMovementGuardLogic(t *testing.T) {
 	if got := resolve(); got != "" {
 		t.Fatalf("a deleted tag resolved to %q; the guard must fail on a missing tag "+
 			"rather than publish", got)
+	}
+}
+
+// newTagGuardRepos builds the bare remote and the work tree that
+// TestTagMovementGuardLogic drives, both under one t.TempDir() so the test
+// has a single cleanup.
+func newTagGuardRepos(t *testing.T) (work, remote string, env []string) {
+	t.Helper()
+	base := t.TempDir()
+	work = filepath.Join(base, "work")
+	remote = filepath.Join(base, "remote.git")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatalf("mkdir work: %v", err)
+	}
+	// Isolate git from host config: an empty global file, no system file.
+	globalCfg := filepath.Join(base, "gitconfig")
+	if err := os.WriteFile(globalCfg, nil, 0o644); err != nil {
+		t.Fatalf("write gitconfig: %v", err)
+	}
+	env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+globalCfg)
+	tagGuardGit(t, base, env, "init", "-q", "--bare", remote)
+	tagGuardGit(t, work, env, "init", "-q", "-b", "main", ".")
+	// No background gc or maintenance on either side: a detached gc left
+	// writing into objects/pack loses the race with t.TempDir cleanup.
+	for _, repo := range []string{remote, work} {
+		for _, kv := range [][2]string{
+			{"receive.autogc", "false"},
+			{"gc.auto", "0"},
+			{"gc.autoDetach", "false"},
+			{"maintenance.auto", "false"},
+		} {
+			tagGuardGit(t, base, env, "-C", repo, "config", kv[0], kv[1])
+		}
+	}
+	return work, remote, env
+}
+
+// tagGuardGit runs git in dir with env and returns its trimmed output.
+func tagGuardGit(t *testing.T, dir string, env []string, args ...string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// TestTagMovementGuardRemoteHasNoBackgroundGC pins the fix for a merge-queue
+// flake: receive-pack's detached auto gc kept writing into the bare remote's
+// objects/pack after the last push, and t.TempDir's RemoveAll lost the race
+// ("directory not empty"). The remote and the work tree must have every
+// background gc/maintenance path switched off.
+func TestTagMovementGuardRemoteHasNoBackgroundGC(t *testing.T) {
+	_, remote, env := newTagGuardRepos(t)
+	get := func(key string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "git", "-C", remote, "config", "--get", key)
+		cmd.Env = env
+		out, _ := cmd.Output()
+		return strings.TrimSpace(string(out))
+	}
+	for key, want := range map[string]string{
+		"receive.autogc":   "false",
+		"gc.auto":          "0",
+		"gc.autoDetach":    "false",
+		"maintenance.auto": "false",
+	} {
+		if got := get(key); got != want {
+			t.Errorf("remote %s = %q, want %q: a background gc can race t.TempDir cleanup", key, got, want)
+		}
 	}
 }
