@@ -186,3 +186,15 @@ jobs:
           name: fuzz-crashers-${{ strategy.job-index }}
           path: pkg/**/testdata/fuzz/**
           if-no-files-found: ignore
+
+  # fuzz-template v3 (ci-template v1.81): the workflow's ONE failure issue,
+  # opened or updated by a failed run on main and closed by a green one.
+  failure-issue:
+    name: Failure issue
+    needs: [fuzz]
+    if: ${{ always() && github.server_url == 'https://github.com' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    permissions:
+      issues: write
+    uses: ./.github/workflows/failure-issue.yml
+    with:
+      needs: ${{ toJSON(needs) }}

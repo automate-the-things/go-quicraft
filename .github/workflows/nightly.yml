@@ -1,4 +1,15 @@
-# nightly-template: v1.13 (customized)
+# nightly-template: v1.14 — the known-red and long-horizon jobs, off the push path.
+# v1.14 (2026-12-04, Tenant Agent order 12:40Z, ci-template v1.81): a
+# failed job is never silent. The new `failure-issue` job needs every other
+# job and, on every schedule or dispatch run on main on github.com, calls
+# failure-issue.yml v1: a failed run opens or updates the workflow's ONE
+# issue, listing the failed jobs, labelled `main-fix` and `task:ready`, on
+# the milestone "Dev complete"; the next green run closes it. `scans`
+# (scans.yml's deps bump and security scan) passes the scan and `security`
+# issues it wrote as its output `issue` (scans.yml v1.1.1), and the failure
+# issue links them instead of opening a second one. `issues: write` is on
+# that job only. nightly.yml has no concurrency group, so nothing cancels a
+# nightly run.
 # v1.13 (2026-12-03, Tenant Agent order 15:33Z, ci-template v1.80): a `scans`
 # job calls the reusable scans.yml on the schedule and on workflow_dispatch,
 # on `main` only, on github.com only. scans.yml has no cron of its own, so
@@ -225,3 +236,16 @@ jobs:
       # carries a documented pin comment.
       - name: Every direct dependency on its current release
         run: make deps-check
+
+  # v1.14 (ci-template v1.81): the workflow's ONE failure issue, listing the
+  # failed jobs, opened or updated by a failed run and closed by a green one;
+  # never on a pull request.
+  failure-issue:
+    name: Failure issue
+    needs: [lint-sweeps, scans, trivy, deps]
+    if: ${{ always() && github.server_url == 'https://github.com' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    permissions:
+      issues: write
+    uses: ./.github/workflows/failure-issue.yml
+    with:
+      needs: ${{ toJSON(needs) }}
