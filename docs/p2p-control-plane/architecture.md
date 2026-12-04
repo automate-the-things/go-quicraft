@@ -161,6 +161,22 @@ that the code matches the model.
 
 ## Prerequisites
 
+Every prerequisite is a shipped row of [SPEC.md](../SPEC.md), by its exact name.
+
+| Row | Why the new rows need it |
+|---|---|
+| `membership-changes` | the protocol `formal-model` describes: one change at a time, applied on commit, the `configChangeIndex` replay guard, witnesses in the voting set, identity binding, replica retirement |
+| `compatibility` | the `{current, previous}` wire window from v1.0.0 that lets a cell upgrade one node at a time; the discriminator rules any new persisted state follows |
+| `raft-consensus` | election, replication and ReadIndex, whose safety the fault model states; the ordered vote reply that rollback detection extends across restarts |
+| `lease-read` | a lease is only safe while no member can vote twice in a term, so the fault model states what rollback does to it |
+| `log-storage` | the WAL recovery checks the fault model cites for torn writes, damaged acknowledged data and fsync failure; the retired-replica registry |
+| `durable-by-default` | a write is acknowledged only after a quorum fsynced it, the base the "no acknowledged write lost" guarantee stands on |
+| `snapshots` | membership travels inside snapshots, so the model covers a configuration installed from one |
+| `quic-transport` | mutual TLS and the node identity a member is authenticated by |
+| `multi-group-host` | `StartShard` from an explicit member map, and `Host.HealthCheck()`, where a detected rollback is reported |
+| `clusterproof-harness` | the crash-and-restart harness that checks the code against the fault model |
+| `testing` | the fault injectors and linearizability checks the fault model's tests extend |
+
 ## Non-goals
 
 ## Open questions for the owner
