@@ -15,7 +15,9 @@
 package buildgates
 
 import (
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -106,5 +108,28 @@ func TestShardsNameFailuresWithGotestsum(t *testing.T) {
 	recipe := strings.Join(makeRecipe(t, makefile, "coverage-shard"), "\n")
 	if !strings.Contains(recipe, "-coverprofile=$(call cover_shard_profile,$(SHARD))") {
 		t.Errorf("coverage-shard no longer writes its shard profile:\n%s", recipe)
+	}
+}
+
+// TestGotestsumToolsModuleNotInModuleDirs pins that the per-module loops
+// (lint, vet, cross-build, module tests) skip the gotestsum tools module: it
+// holds a go.mod and no Go source, so golangci-lint stops there with "no go
+// files to analyze".
+func TestGotestsumToolsModuleNotInModuleDirs(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), "make", "-s", "--no-print-directory",
+		"--eval", "print-module-dirs-for-test: ; @printf '%s\\n' $(MODULE_DIRS)",
+		"print-module-dirs-for-test")
+	cmd.Dir = repoRoot
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("make: %v\n%s", err, out)
+	}
+	dirs := strings.Fields(string(out))
+	toolsDir := "./" + filepath.ToSlash(filepath.Dir(gotestsumModfile))
+	if slices.Contains(dirs, toolsDir) {
+		t.Errorf("MODULE_DIRS lists %s, a tools-only module with no Go source: %v", toolsDir, dirs)
+	}
+	if !slices.Contains(dirs, ".") {
+		t.Errorf("MODULE_DIRS does not list the root module: %v", dirs)
 	}
 }
