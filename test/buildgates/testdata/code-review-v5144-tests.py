@@ -286,7 +286,7 @@ def section_r(src):
           f"R5 the latest verdict on the head dismissed at the limit: not reviewed again, no stop ({rc}, {o})")
 
     # owner_hold: needs-owner stays a hold and hands nothing on.
-    hold = once(r"\n(          owner_hold\(\) \{\n.*?\n          \}\n)", src, "owner_hold")
+    hold = once(r"\n(          owner_hold\(\) \{\n.*?\n          \}\n)", job(src, "review"), "the codex job's owner_hold")
     hold = "\n".join(l[10:] for l in hold.split("\n")) + "\n"
     for names, want_rc in ((["code-review", "needs-owner"], 1), (["code-review", "needs-coordinator"], 0),
                            (["do-not-finish"], 0)):
@@ -409,9 +409,6 @@ def section_d(src):
     cenv = dict(env, HEAD_REF="dependabot/go_modules/x-1.2.3")
     for what, files, author, want_deps, want_code in (
             ("dependabot, go.mod and go.sum", DEPS_OK, BOT, "true", "true"),
-            # LOCAL (security): this repository's NON_CODE_PATHS counts a
-            # workflow file as code, so the uses: bump keeps code=true; the
-            # dependency exemption (deps=true) still holds.
             # v5.14.7: a workflow file is never no-code, so code=true; the update is still deps=true.
             ("dependabot, package files and a uses: bump", [f("package.json"), f(".github/workflows/ci.yml", BUMP)],
              BOT, "true", "true"),
