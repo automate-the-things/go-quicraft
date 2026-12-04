@@ -108,6 +108,57 @@ so rather than inventing them.
 
 ## Rejected alternatives
 
+### Rejected: a BFT protocol
+
+Consensus stays Raft. A Byzantine fault tolerant protocol would need `3f + 1`
+members to tolerate `f` faulty ones instead of `2f + 1`, a signature or MAC on
+every vote and every replicated entry, and a second consensus engine beside the
+one go-qrdb embeds, which the SPEC's one-engine-per-deployment boundary
+forbids. The fault it buys tolerance for, a member that runs modified code and
+lies in protocol messages, is not the fault this page plans for: operators are
+assumed hostile to availability, and what an operator can do to availability
+(stop, wipe, restore an old disk, starve) is a crash, an omission or a
+rollback, each of which Raft plus rollback detection covers without a new
+protocol. Members are already authenticated by mutual TLS and bound to a
+committed node identity (`membership-changes`), so a stranger cannot join or
+speak for a member.
+
+### Rejected: joint consensus
+
+Membership change stays one change at a time, and the formal model covers that
+protocol only. Joint consensus was already rejected: it needs two quorums live
+at once, a second configuration in flight and a state machine with more states
+to get wrong, while one-at-a-time reaches the same configurations by
+composition at the cost of more round trips on a rare operation. Sources:
+[SPEC.md](../SPEC.md) (Boundaries, "Never (decided, not planned): joint
+consensus") and
+[membership-changes/architecture.md](../membership-changes/architecture.md#rejected-joint-consensus).
+
+### Rejected: trusting the disk without rollback detection
+
+Raft's safety rests on two pieces of persisted state never going backwards: a
+replica's term and vote, and the entries it acknowledged. A vote reply is held
+until the vote is durable because "sending a vote response before the vote is
+durable is how a crash produces two leaders in one term"
+([raft-consensus/architecture.md](../raft-consensus/architecture.md)). A data
+directory restored from an older copy has the same effect after the fact: the
+replica forgets a vote it gave and can vote again in that term, and forgets
+entries it acknowledged, so a committed entry can lose its majority. WAL
+recovery does not catch this. It separates an interrupted write from damage to
+acknowledged data (`ErrAcknowledgedDataLost`) and stops on an fsync failure
+(`ErrDBPoisoned`), but an older copy that was itself written cleanly passes
+every check it makes ([log-storage/architecture.md](../log-storage/architecture.md)).
+With operators able to restore old disks, trusting the disk is trusting the
+operator, which this page does not.
+
+### Rejected: testing in place of a formal model
+
+The `clusterproof-harness` and the `testing` row's fault injectors and
+linearizability checks sample executions; they cannot show that a property
+holds for every interleaving of membership changes, crashes and rollbacks. The
+model is what states the property for all of them; the tests stay, and check
+that the code matches the model.
+
 ## Prerequisites
 
 ## Non-goals
