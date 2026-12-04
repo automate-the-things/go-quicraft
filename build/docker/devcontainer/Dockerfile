@@ -169,9 +169,12 @@ COPY --chown=root:root go.mod go.sum ./
 COPY --chown=root:root pkg ./pkg
 COPY --chown=root:root test ./test
 # Compile the suites here, so a broken build fails the image, and leave their
-# packages in the cache for the run.
+# packages in the cache for the run. IT_CMD runs the suites under
+# `go tool gotestsum` (go.mod tool directive): build it here too, so the
+# offline run finds the tool in the cache.
 RUN set -eu; \
     go vet -tags=integration ./test/integration/...; \
+    go tool gotestsum --version >/dev/null; \
     chmod -R a+rwX /gocache
 ENV HOME=/home/dev
 USER dev:dev
