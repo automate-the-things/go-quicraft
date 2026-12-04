@@ -108,7 +108,8 @@ override GO_DIRECTIVE := $(shell awk '$$1=="go"{print $$2; exit}' go.mod 2>/dev/
 # `git ls-files` is not used because remote-% ships the tree without .git.
 # The same discovery as the CI jobs that loop over modules. Recursive (`=`) so
 # only the targets that use it pay for the walk.
-MODULE_DIRS    = $(shell find . -mindepth 1 -type d \( -name '.*' -o -name '_*' -o -name testdata \) -prune \
+# ./tools is pruned: its modules pin build tools and hold no Go source to lint or build.
+MODULE_DIRS    = $(shell find . -mindepth 1 -type d \( -name '.*' -o -name '_*' -o -name testdata -o -path ./tools \) -prune \
 			-o -name go.mod -printf '%h\n' | sort)
 # The platforms the cross-arch CI job builds and vets every module for.
 CROSS_PLATFORMS := linux/arm64 linux/386 windows/amd64 darwin/arm64 freebsd/amd64
