@@ -199,3 +199,39 @@ Every prerequisite is a shipped row of [SPEC.md](../SPEC.md), by its exact name.
   are written in a separate change.
 
 ## Open questions for the owner
+
+Each of these is a decision the repository does not settle. None is answered
+here.
+
+1. **The rollback-detection anchor.** What does a replica compare its data
+   directory against to know it is the newest copy: a monotonic counter in
+   hardware below go-quicraft, a value its peers hold for it (a quorum read of
+   its own last term, vote and acknowledged index on restart), a value the
+   embedder supplies at `StartShard`, or a combination?
+2. **Behaviour on detection.** Does a replica that detects a rollback refuse to
+   start, start as a non-voting member until it has caught up past the term it
+   may have voted in, or retire its replica ID as `RemoveData` does today?
+3. **A rollback the anchor cannot see.** If the anchor itself can be rolled
+   back with the disk (for example a value kept on the same disk), is the fault
+   model allowed to say "detected only when at least one peer remembers", and
+   how many replicas of one cell may be rolled back at once before the
+   guarantee no longer holds?
+4. **The model checker and notation for `formal-model`.** Which notation and
+   checker, and does the check run in CI on every change to the membership
+   code, nightly, or by hand at release?
+5. **The model's scope.** Does `formal-model` cover only one-at-a-time change
+   and the election and commit rules, or also witnesses, observers promoted in
+   place, replica retirement, lease reads and leadership transfer?
+6. **The availability bound under hostile operators.** What does go-quicraft
+   state for availability: nothing beyond "a majority of the voting set,
+   witnesses included, must be up and unrolled-back", or a stated bound in
+   terms of members per operator?
+7. **Persisted state and the wire window.** If rollback detection persists new
+   state or adds a message, is it introduced before v1.0.0 under the in-place
+   pin, or after v1.0.0 under the `{current, previous}` window?
+8. **Row placement.** Are `fault-model` and `formal-model` their own rows with
+   their own feature folders, or one row, and does `fault-model` absorb the
+   fault statements now spread across `log-storage`, `durable-by-default` and
+   `raft-consensus`?
+9. **The other repositories' rows.** What are the row names in go-qrdb,
+   go-quicbaas and go-trusted-platform for each seam in this page?
