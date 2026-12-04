@@ -91,7 +91,7 @@ def automerge_checks():
 
 def main():
     text = open(CI).read()
-    hv = re.match(r"# ci-template: v1\.(\d+) ", text)
+    hv = re.match(r"# ci-template: v1\.(\d+)(?:\.\d+)? ", text)
     check(hv is not None and int(hv.group(1)) >= 64, "M0 the header names v1.64 or later")
 
     on = re.search(r"\non:\n(.*?)\n(?=\S)", text, re.S)

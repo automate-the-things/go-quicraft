@@ -56,7 +56,7 @@ unpinned = [u for u in uses if not re.search(r"@[0-9a-f]{40}$", u) and not u.sta
 check(not unpinned, f"T10 every action in ci.yml and toolchain-image.yml is pinned by a full SHA: {unpinned}")
 
 # ---- ci.yml -----------------------------------------------------------------
-check(re.match(r"# ci-template: v1\.(\d+) ", CI) is not None and int(re.match(r"# ci-template: v1\.(\d+) ", CI)[1]) >= 77, "C1 line 1 is v1.77 or later")
+check(re.match(r"# ci-template: v1\.(\d+)(?:\.\d+)? ", CI) is not None and int(re.match(r"# ci-template: v1\.(\d+)(?:\.\d+)? ", CI)[1]) >= 77, "C1 line 1 is v1.77 or later")
 check(code(CI).count("packages: write") == 0, "C2 ci.yml writes no package")
 for name in ("lint", "image", "lint-gates"):
     body = job(CI, name)
