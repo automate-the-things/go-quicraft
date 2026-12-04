@@ -1683,11 +1683,26 @@ install-lint:
 # the build.
 comma := ,
 DOCKER_SECRET_ARGS = $(if $(wildcard $(MODULE_ENV_FILE)),--secret id=gomodauth$(comma)src=$(MODULE_ENV_FILE))
+# Internal: the BuildKit builder the devcontainer builds run on. On a
+# self-hosted CI runner (RUNNER_ENVIRONMENT=self-hosted) it is a
+# docker-container builder whose BuildKit container runs under the host's
+# ci.slice cgroup, so image builds are held to the CI share of the host like
+# the jobs themselves, not run in the daemon outside it. Elsewhere it is
+# empty: the default builder. Set BUILDX_BUILDER to choose another; an empty
+# value keeps the default builder.
+BUILDX_BUILDER ?= $(if $(filter self-hosted,$(RUNNER_ENVIRONMENT)),go-quicraft-ci)
+BUILDX_CGROUP_PARENT ?= ci.slice
 # Internal: the secret mount needs BuildKit; the legacy builder rejects it.
+# With BUILDX_BUILDER set, the builder is created when the host lacks it. Two
+# jobs can race to create it; the loser re-inspects and uses the winner's.
 REQUIRE_BUILDX = @docker buildx version >/dev/null 2>&1 || { \
 	echo "docker buildx is required: the devcontainer Dockerfiles mount module"; \
 	echo "credentials as a BuildKit secret. Install the docker-buildx plugin."; \
-	exit 1; }
+	exit 1; }$(if $(strip $(BUILDX_BUILDER)),; \
+	docker buildx inspect '$(BUILDX_BUILDER)' >/dev/null 2>&1 || \
+	docker buildx create --name '$(BUILDX_BUILDER)' --driver docker-container \
+		--driver-opt 'cgroup-parent=$(BUILDX_CGROUP_PARENT)' >/dev/null || \
+	docker buildx inspect '$(BUILDX_BUILDER)' >/dev/null)
 
 # The devcontainer (handbook devcontainer.md): one Dockerfile whose toolchain
 # stage runs every CI stage but integration, and whose integration stage runs
@@ -1783,7 +1798,7 @@ integration-test-walsync: $(if $(strip $(IT_WALSYNC_LIN)$(IT_WALSYNC_E2E)),docke
 # GO_BUILD_PROXY, when set in the caller's environment, replaces the public
 # module proxy for the build-time fetches. Quoted: CI passes a `|`-separated
 # list (ci-template v1.29.5), which unquoted is a shell pipe.
-DEVCONTAINER_BUILD = docker buildx build --load $(DOCKER_SECRET_ARGS) \
+DEVCONTAINER_BUILD = docker buildx build$(if $(strip $(BUILDX_BUILDER)), --builder '$(BUILDX_BUILDER)') --load $(DOCKER_SECRET_ARGS) \
 	--build-arg GO_IMAGE=$(GO_IMAGE) \
 	$(if $(GO_BUILD_PROXY),--build-arg "GO_BUILD_PROXY=$(GO_BUILD_PROXY)") \
 	-f $(DEVCONTAINER_DIR)/Dockerfile
