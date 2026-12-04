@@ -179,4 +179,23 @@ Every prerequisite is a shipped row of [SPEC.md](../SPEC.md), by its exact name.
 
 ## Non-goals
 
+- **No Byzantine tolerance.** A member that runs modified code and lies in
+  protocol messages is outside the fault model; consensus is Raft only.
+- **No availability promise against a hostile operator.** The guarantees are
+  safety guarantees. An operator who controls a majority of a cell's members can
+  stop it; the fault model states that, it does not prevent it.
+- **No joint consensus**, and so no multi-member change in one step.
+- **No peer discovery, cluster formation or automatic membership.** Those stay
+  go-qrdb's; nothing here adds or evicts a member on its own.
+- **No repair policy for a rolled-back node.** go-quicraft detects and refuses;
+  whether the cell repairs the node from peers or wipes it and rejoins it is
+  the embedder's decision.
+- **No model of the whole library.** `formal-model` covers membership change
+  and the election and commit rules it depends on, not the WAL layout, the
+  transport or the worker pipeline.
+- **No runtime surface for `formal-model`.** It is a design artifact and a
+  check, not code an embedder calls.
+- **No SPEC.md change in this page.** The `fault-model` and `formal-model` rows
+  are written in a separate change.
+
 ## Open questions for the owner
