@@ -43,17 +43,13 @@ LDFLAGS       := -X main.version=$(BUILD_VERSION) -X main.gitCommit=$(GIT_COMMIT
 export GOTOOLCHAIN := auto
 GO            := go
 GOTEST        := $(GO) test -race -count=1 -v
-# gotestsum (go.mod tool directive) runs a suite, names every failing test
-# (--format=testname) and re-runs a failed test by name, RERUN_FAILS times, when
-# no more than RERUN_FAILS_MAX tests failed: one flaky test re-runs, three or
-# more failures fail at once. A package that fails without a test name (a
-# panic in TestMain, a build failure, -timeout) is not re-run: gotestsum
-# reports the package and exits non-zero. Not used by coverage-shard: a rerun
-# repeats the go test arguments, so -coverprofile would be rewritten with the
-# rerun's profile alone (gotestsum v1.13.0 does not merge profiles).
-RERUN_FAILS     ?= 2
-RERUN_FAILS_MAX ?= 2
-GOTESTSUM       := $(GO) tool gotestsum --format=testname --rerun-fails=$(RERUN_FAILS) --rerun-fails-max-failures=$(RERUN_FAILS_MAX)
+# gotestsum (go.mod tool directive) runs a suite and names every failing test
+# (--format=testname), so a red job log says which test failed. A failed test
+# is never re-run: an automatic rerun would turn an intermittent race into a
+# green run and hide it. A package that fails without a test name (a panic in
+# TestMain, a build failure, -timeout) is reported by package; gotestsum exits
+# non-zero either way.
+GOTESTSUM     := $(GO) tool gotestsum --format=testname
 # The repo's build-tag set, space separated, as CI passes it to lint, build,
 # coverage, security and integration-test (handbook devcontainer.md §6). Empty:
 # no package of the default build is tag-gated; each tagged suite has its own
@@ -1734,9 +1730,9 @@ IT_PROJECT ?= go-quicraft-it-$(DOCKER_TAG)
 # (`make it-shard-packages`).
 IT_PKGS    ?= $(INT_TEST_DIR)/... $(CLUSTERPROOF_DIR)/... $(DURABLE_DIR)/...
 # The image has no make: IT_CMD calls `go tool gotestsum` itself (see
-# GOTESTSUM). No junit or json file: the container's root and /tmp are gone
-# when the run ends.
-IT_CMD     ?= go tool gotestsum --format=testname --rerun-fails=$(RERUN_FAILS) --rerun-fails-max-failures=$(RERUN_FAILS_MAX) --packages='$(IT_PKGS)' -- -race -count=1 -tags=integration$(if $(strip $(GO_BUILD_TAGS)),$(comma)$(GO_TAGS_CSV)) -timeout=1800s -p 1
+# GOTESTSUM), which names every failing test; a failure is never re-run. No
+# junit or json file: the container's root and /tmp are gone when the run ends.
+IT_CMD     ?= go tool gotestsum --format=testname --packages='$(IT_PKGS)' -- -race -count=1 -tags=integration$(if $(strip $(GO_BUILD_TAGS)),$(comma)$(GO_TAGS_CSV)) -timeout=1800s -p 1
 # IT_WALSYNC=0 leaves the WAL-sync pass out of integration-test (ci.yml runs it as its own legs).
 IT_WALSYNC ?= 1
 # One suite in the integration image (integration-test-raft and friends): the
