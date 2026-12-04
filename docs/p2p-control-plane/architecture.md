@@ -64,6 +64,48 @@ importing go-quicraft.
 
 ## The seam on both sides
 
+Each row below is provided here and reaches the top of the stack through two
+SDK edges: go-qrdb embeds go-quicraft and re-exports it, go-quicbaas re-exports
+go-qrdb's surface, and go-trusted-platform consumes it. The rows in the other
+repositories do not exist yet; where their names are not known the table says
+so rather than inventing them.
+
+### `fault-model` (new)
+
+| Side | Row | What crosses the seam |
+|---|---|---|
+| Provider (go-quicraft) | `fault-model` | the fault table; a typed refusal when a replica detects that its data directory was rolled back; the detection state in the value `Host.HealthCheck()` returns |
+| Embedder (go-qrdb) | to be named in Pass 2 | the refusal and health state, re-exported under go-qrdb's SDK; what a cell does with a rolled-back node (repair from peers or wipe and rejoin) |
+| Re-export (go-quicbaas) | to be named in Pass 2 | the same, re-exported |
+| Consumer (go-trusted-platform) | to be named in Pass 2 | the stated fault model, quoted as a product guarantee; the operator signal for a rolled-back node |
+
+### `formal-model` (new)
+
+| Side | Row | What crosses the seam |
+|---|---|---|
+| Provider (go-quicraft) | `formal-model` | the model, the properties it states, and the check that runs it; no runtime surface |
+| Embedder (go-qrdb) | to be named in Pass 2 | the properties go-qrdb relies on when it forms a cell and changes its members (one change at a time, each change named by the configuration index it follows) |
+| Re-export (go-quicbaas) | to be named in Pass 2 | none expected beyond citing the provider row; to be confirmed in Pass 2 |
+| Consumer (go-trusted-platform) | to be named in Pass 2 | the properties, quoted as a product guarantee |
+
+### `compatibility` (shipped; change only if rollback detection persists new state)
+
+| Side | Row | What crosses the seam |
+|---|---|---|
+| Provider (go-quicraft) | `compatibility` | unchanged policy: `{current, previous}` wire versions from v1.0.0. If rollback detection adds persisted state, that state gets its own discriminator under this row's rules |
+| Embedder (go-qrdb) | to be named in Pass 2 | the upgrade order for a cell, one node at a time inside the wire window |
+| Re-export (go-quicbaas) | to be named in Pass 2 | the same, re-exported |
+| Consumer (go-trusted-platform) | to be named in Pass 2 | the supported upgrade path |
+
+### `membership-changes` (shipped; no change proposed)
+
+| Side | Row | What crosses the seam |
+|---|---|---|
+| Provider (go-quicraft) | `membership-changes` | unchanged: the `RequestAdd*WithIdentity` requests, `RequestRemoveNode`, `*StaleConfigChangeError`, `*ReplicaRetiredError`. A change is proposed only if `formal-model` finds a defect |
+| Embedder (go-qrdb) | to be named in Pass 2 | discovery, quorum checks and the member map handed to `StartShard`, all go-qrdb's |
+| Re-export (go-quicbaas) | to be named in Pass 2 | the same, re-exported |
+| Consumer (go-trusted-platform) | to be named in Pass 2 | adding and removing cell members as a product operation |
+
 ## Rejected alternatives
 
 ## Prerequisites
