@@ -1683,26 +1683,33 @@ install-lint:
 # the build.
 comma := ,
 DOCKER_SECRET_ARGS = $(if $(wildcard $(MODULE_ENV_FILE)),--secret id=gomodauth$(comma)src=$(MODULE_ENV_FILE))
-# Internal: the BuildKit builder the devcontainer builds run on. On a
-# self-hosted CI runner (RUNNER_ENVIRONMENT=self-hosted) it is a
-# docker-container builder whose BuildKit container runs under the host's
-# ci.slice cgroup, so image builds are held to the CI share of the host like
-# the jobs themselves, not run in the daemon outside it. Elsewhere it is
-# empty: the default builder. Set BUILDX_BUILDER to choose another; an empty
-# value keeps the default builder.
-BUILDX_BUILDER ?= $(if $(filter self-hosted,$(RUNNER_ENVIRONMENT)),go-quicraft-ci)
+# Internal: on a self-hosted CI runner (RUNNER_ENVIRONMENT=self-hosted) every
+# devcontainer build runs on a docker-container BuildKit builder of its own,
+# whose BuildKit container runs under the host's ci.slice cgroup, so image
+# builds are held to the CI share of the host like the jobs themselves, not run
+# in the daemon outside it. Elsewhere the default builder builds.
+# BUILDX_PER_JOB=1 or BUILDX_PER_JOB= forces the choice.
+BUILDX_PER_JOB ?= $(filter self-hosted,$(RUNNER_ENVIRONMENT))
 BUILDX_CGROUP_PARENT ?= ci.slice
+# The BuildKit image the builder runs, pinned by digest.
+BUILDKIT_IMAGE := moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+# Internal: a shell fragment, ended by `;`, that creates the job's builder and
+# leaves its name in $$builder. The name is the job's (run, attempt, job id)
+# and the recipe shell's PID, so no two jobs, nor two builds of one job, share
+# one. An EXIT trap removes the builder and its state when the recipe's shell
+# exits, the build failed or not; INT and TERM exit through that trap, so a
+# cancelled job removes it too. Empty when BUILDX_PER_JOB is empty.
+BUILDX_SETUP = $(if $(strip $(BUILDX_PER_JOB)),builder="go-quicraft-ci-$${GITHUB_RUN_ID:-local}-$${GITHUB_RUN_ATTEMPT:-0}-$${GITHUB_JOB:-job}-$$$$"; \
+	trap 'docker buildx rm --force "$$builder" >/dev/null 2>&1 || true' EXIT; \
+	trap 'exit 130' INT; trap 'exit 143' TERM; \
+	docker buildx create --name "$$builder" --driver docker-container \
+		--driver-opt 'image=$(BUILDKIT_IMAGE)' \
+		--driver-opt 'cgroup-parent=$(BUILDX_CGROUP_PARENT)' >/dev/null || exit 1;)
 # Internal: the secret mount needs BuildKit; the legacy builder rejects it.
-# With BUILDX_BUILDER set, the builder is created when the host lacks it. Two
-# jobs can race to create it; the loser re-inspects and uses the winner's.
 REQUIRE_BUILDX = @docker buildx version >/dev/null 2>&1 || { \
 	echo "docker buildx is required: the devcontainer Dockerfiles mount module"; \
 	echo "credentials as a BuildKit secret. Install the docker-buildx plugin."; \
-	exit 1; }$(if $(strip $(BUILDX_BUILDER)),; \
-	docker buildx inspect '$(BUILDX_BUILDER)' >/dev/null 2>&1 || \
-	docker buildx create --name '$(BUILDX_BUILDER)' --driver docker-container \
-		--driver-opt 'cgroup-parent=$(BUILDX_CGROUP_PARENT)' >/dev/null || \
-	docker buildx inspect '$(BUILDX_BUILDER)' >/dev/null)
+	exit 1; }
 
 # The devcontainer (handbook devcontainer.md): one Dockerfile whose toolchain
 # stage runs every CI stage but integration, and whose integration stage runs
@@ -1798,7 +1805,7 @@ integration-test-walsync: $(if $(strip $(IT_WALSYNC_LIN)$(IT_WALSYNC_E2E)),docke
 # GO_BUILD_PROXY, when set in the caller's environment, replaces the public
 # module proxy for the build-time fetches. Quoted: CI passes a `|`-separated
 # list (ci-template v1.29.5), which unquoted is a shell pipe.
-DEVCONTAINER_BUILD = docker buildx build$(if $(strip $(BUILDX_BUILDER)), --builder '$(BUILDX_BUILDER)') --load $(DOCKER_SECRET_ARGS) \
+DEVCONTAINER_BUILD = docker buildx build$(if $(strip $(BUILDX_PER_JOB)), --builder "$$builder") --load $(DOCKER_SECRET_ARGS) \
 	--build-arg GO_IMAGE=$(GO_IMAGE) \
 	$(if $(GO_BUILD_PROXY),--build-arg "GO_BUILD_PROXY=$(GO_BUILD_PROXY)") \
 	-f $(DEVCONTAINER_DIR)/Dockerfile
@@ -1822,11 +1829,14 @@ docker-build-toolchain:
 	$(REQUIRE_BUILDX)
 	@if docker image inspect '$(TOOLCHAIN_IMAGE)' >/dev/null 2>&1; then \
 		echo "==> $(TOOLCHAIN_IMAGE) is already on the daemon"; \
-	elif ! $(DEVCONTAINER_BUILD) --target toolchain -t '$(TOOLCHAIN_IMAGE)' .; then \
-		if docker image inspect '$(TOOLCHAIN_IMAGE)' >/dev/null 2>&1; then \
-			echo "==> $(TOOLCHAIN_IMAGE) was built by a parallel job; using it"; \
-		else \
-			exit 1; \
+	else \
+		$(BUILDX_SETUP) \
+		if ! $(DEVCONTAINER_BUILD) --target toolchain -t '$(TOOLCHAIN_IMAGE)' .; then \
+			if docker image inspect '$(TOOLCHAIN_IMAGE)' >/dev/null 2>&1; then \
+				echo "==> $(TOOLCHAIN_IMAGE) was built by a parallel job; using it"; \
+			else \
+				exit 1; \
+			fi; \
 		fi; \
 	fi
 
@@ -1840,6 +1850,7 @@ docker-build-it:
 	@if docker image inspect '$(IT_IMAGE)' >/dev/null 2>&1; then \
 		echo "==> $(IT_IMAGE) is already on the daemon"; \
 	else \
+		$(BUILDX_SETUP) \
 		$(DEVCONTAINER_BUILD) --build-arg APK_INDEX_SUM=$(APK_INDEX_SUM) \
 			--target integration -t '$(IT_IMAGE)' .; \
 	fi
