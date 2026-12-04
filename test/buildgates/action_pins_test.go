@@ -381,8 +381,7 @@ func TestTagGuardIsAdjacentToPublication(t *testing.T) {
 // that could never fire. Running the logic is the difference between checking
 // that a control is present and checking that it works.
 func TestTagMovementGuardLogic(t *testing.T) {
-	dir := t.TempDir()
-	remote := filepath.Join(t.TempDir(), "remote.git")
+	dir, remote, env := newTagGuardRepos(t)
 
 	run := func(name string, args ...string) string {
 		t.Helper()
@@ -390,6 +389,7 @@ func TestTagMovementGuardLogic(t *testing.T) {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, name, args...)
 		cmd.Dir = dir
+		cmd.Env = env
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("%s %v: %v\n%s", name, args, err, out)
@@ -397,17 +397,9 @@ func TestTagMovementGuardLogic(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 
-	initCtx, initCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer initCancel()
-	bare := exec.CommandContext(initCtx, "git", "init", "-q", "--bare", remote)
-	bare.Dir = filepath.Dir(remote)
-	if out, err := bare.CombinedOutput(); err != nil {
-		t.Fatalf("git init --bare: %v\n%s", err, out)
-	}
 	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("a"), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	run("git", "init", "-q", "-b", "main", ".")
 	run("git", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "add", ".")
 	run("git", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "one")
 	approved := run("git", "rev-parse", "HEAD")
@@ -484,8 +476,26 @@ func newTagGuardRepos(t *testing.T) (work, remote string, env []string) {
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		t.Fatalf("mkdir work: %v", err)
 	}
-	env = os.Environ()
+	// Isolate git from host config: an empty global file, no system file.
+	globalCfg := filepath.Join(base, "gitconfig")
+	if err := os.WriteFile(globalCfg, nil, 0o644); err != nil {
+		t.Fatalf("write gitconfig: %v", err)
+	}
+	env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+globalCfg)
 	tagGuardGit(t, base, env, "init", "-q", "--bare", remote)
+	tagGuardGit(t, work, env, "init", "-q", "-b", "main", ".")
+	// No background gc or maintenance on either side: a detached gc left
+	// writing into objects/pack loses the race with t.TempDir cleanup.
+	for _, repo := range []string{remote, work} {
+		for _, kv := range [][2]string{
+			{"receive.autogc", "false"},
+			{"gc.auto", "0"},
+			{"gc.autoDetach", "false"},
+			{"maintenance.auto", "false"},
+		} {
+			tagGuardGit(t, base, env, "-C", repo, "config", kv[0], kv[1])
+		}
+	}
 	return work, remote, env
 }
 
