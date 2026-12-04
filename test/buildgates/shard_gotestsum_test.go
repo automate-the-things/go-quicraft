@@ -20,16 +20,13 @@ import (
 	"testing"
 )
 
-// TestShardsRerunFailedTestsWithGotestsum pins that the integration shards
-// run under gotestsum --rerun-fails: a failing test is named in the job log
-// and a single flaky test re-runs by name instead of failing the whole shard.
-// gotestsum is pinned as a go.mod tool, so the images bake it with the module
-// cache and `go tool gotestsum` works offline.
-//
-// coverage-shard is deliberately not on gotestsum: a rerun repeats the go test
-// arguments, -coverprofile included, so the pinned gotestsum (v1.13.0) would
-// overwrite the shard's profile with the rerun's alone.
-func TestShardsRerunFailedTestsWithGotestsum(t *testing.T) {
+// TestShardsNameFailuresWithGotestsum pins that the integration shards run
+// under gotestsum --format=testname, so every failing test is named in the job
+// log, and that no target re-runs a failed test: an automatic rerun would turn
+// an intermittent race into a green run and hide it. gotestsum is pinned as a
+// go.mod tool, so the images bake it with the module cache and
+// `go tool gotestsum` works offline.
+func TestShardsNameFailuresWithGotestsum(t *testing.T) {
 	gomod := readRepoFile(t, filepath.Join("..", "..", "go.mod"))
 	var pinned bool
 	for _, line := range strings.Split(gomod, "\n") {
@@ -44,10 +41,18 @@ func TestShardsRerunFailedTestsWithGotestsum(t *testing.T) {
 	}
 
 	makefile := readRepoFile(t, makefilePath)
-	rerunFlags := []string{"--format=testname", "--rerun-fails=", "--rerun-fails-max-failures="}
 
-	gotestsum := makefileAssign(t, makefile, "GOTESTSUM")
-	for _, want := range append([]string{"tool gotestsum"}, rerunFlags...) {
+	// A failed test is never re-run, by any target.
+	const forbidden = "--rerun-fails"
+	for i, line := range strings.Split(makefile, "\n") {
+		if strings.Contains(line, forbidden) {
+			t.Errorf("Makefile line %d re-runs failed tests (%q): a rerun hides "+
+				"intermittent races:\n%s", i+1, forbidden, line)
+		}
+	}
+
+	gotestsum := strings.ReplaceAll(makefileAssign(t, makefile, "GOTESTSUM"), "$(GO)", "go")
+	for _, want := range []string{"go tool gotestsum", "--format=testname"} {
 		if !strings.Contains(gotestsum, want) {
 			t.Errorf("GOTESTSUM = %q, missing %q", gotestsum, want)
 		}
@@ -56,9 +61,9 @@ func TestShardsRerunFailedTestsWithGotestsum(t *testing.T) {
 	itCmd := makefileAssign(t, makefile, "IT_CMD")
 	if strings.HasPrefix(itCmd, "go test") {
 		t.Errorf("IT_CMD = %q runs go test directly: a failure in the "+
-			"integration shards is neither named nor re-run", itCmd)
+			"integration shards is not named", itCmd)
 	}
-	for _, want := range append([]string{"go tool gotestsum", "--packages=", "-race", "-count=1", "-timeout=", "-p 1"}, rerunFlags...) {
+	for _, want := range []string{"go tool gotestsum", "--format=testname", "--packages=", "-race", "-count=1", "-timeout=", "-p 1"} {
 		if !strings.Contains(itCmd, want) {
 			t.Errorf("IT_CMD = %q, missing %q", itCmd, want)
 		}
