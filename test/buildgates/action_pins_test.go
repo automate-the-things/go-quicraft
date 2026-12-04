@@ -472,3 +472,62 @@ func TestTagMovementGuardLogic(t *testing.T) {
 			"rather than publish", got)
 	}
 }
+
+// newTagGuardRepos builds the bare remote and the work tree that
+// TestTagMovementGuardLogic drives, both under one t.TempDir() so the test
+// has a single cleanup.
+func newTagGuardRepos(t *testing.T) (work, remote string, env []string) {
+	t.Helper()
+	base := t.TempDir()
+	work = filepath.Join(base, "work")
+	remote = filepath.Join(base, "remote.git")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatalf("mkdir work: %v", err)
+	}
+	env = os.Environ()
+	tagGuardGit(t, base, env, "init", "-q", "--bare", remote)
+	return work, remote, env
+}
+
+// tagGuardGit runs git in dir with env and returns its trimmed output.
+func tagGuardGit(t *testing.T, dir string, env []string, args ...string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// TestTagMovementGuardRemoteHasNoBackgroundGC pins the fix for a merge-queue
+// flake: receive-pack's detached auto gc kept writing into the bare remote's
+// objects/pack after the last push, and t.TempDir's RemoveAll lost the race
+// ("directory not empty"). The remote and the work tree must have every
+// background gc/maintenance path switched off.
+func TestTagMovementGuardRemoteHasNoBackgroundGC(t *testing.T) {
+	_, remote, env := newTagGuardRepos(t)
+	get := func(key string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "git", "-C", remote, "config", "--get", key)
+		cmd.Env = env
+		out, _ := cmd.Output()
+		return strings.TrimSpace(string(out))
+	}
+	for key, want := range map[string]string{
+		"receive.autogc":   "false",
+		"gc.auto":          "0",
+		"gc.autoDetach":    "false",
+		"maintenance.auto": "false",
+	} {
+		if got := get(key); got != want {
+			t.Errorf("remote %s = %q, want %q: a background gc can race t.TempDir cleanup", key, got, want)
+		}
+	}
+}
