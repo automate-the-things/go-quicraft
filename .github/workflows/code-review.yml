@@ -1,4 +1,4 @@
-# code-review-template: v5.16.1 -- the code review in Gitea or GitHub CI for a pull request
+# code-review-template: v5.16.2 -- the code review in Gitea or GitHub CI for a pull request
 # that carries `code-review` and `task:ready`, routed by its labels through
 # route-labels (labels.md §2). Codex on the `codex` runner reviews every such
 # PR; the local model (the opencode job on the `qwen` runner) adds an
@@ -35,6 +35,16 @@
 #   CONFIG_APPROVERS          in the class during the template rollout, and
 #                             who may opt a PR in and approve it
 #   REVIEWED_PATHS            v5.14.7: paths never read as no-code
+#
+# v5.16.2 (2026-12-05, Tenant Agent order 20:52Z, owner order: the GPU host
+# is down): ONE SWITCH, REVIEW_GPU, TURNS THE LOCAL MODEL OFF. The
+# review-opencode job (pre-review and fallback) runs only when the
+# repository or organisation variable REVIEW_GPU is `on` (or `true`); unset
+# or anything else is off, so no job is queued on the `qwen` label while the
+# host is down, and setting it back to `on` restores v5.16.1 with no new
+# template. Off, a head Codex cannot review gets no approval: the codex job
+# stays red with the annotation that the head needs a Claude or Tenant
+# review. Nothing else changes. Tests: testdata/code-review-v5162-tests.py.
 #
 # v5.16.1 (2026-12-05, Tenant Agent order 13:34Z): THE FALLBACK FITS THE
 # MODEL SERVER'S CONTEXT. Every fallback review refused that day was refused
@@ -728,6 +738,9 @@ env:
   # Agent's App and the Software department's App. Empty on Gitea, where REVIEWER alone approves.
   REVIEW_APPROVERS: ${{ github.server_url == 'https://github.com' && (vars.REVIEW_APPROVERS || 'jeremyhahn,automatethethings-codex-review[bot],automatethethings-agent[bot],dept-software-agent[bot]') || '' }}
   TOKEN_FILE: /run/reviewer/token
+  # v5.16.2 (owner order 12-05): the local-model review switch, from the repository or organisation variable
+  # REVIEW_GPU; `on` or `true` is on, anything else (unset included) is off. The review-opencode job's `if:` reads it too.
+  REVIEW_GPU: ${{ (vars.REVIEW_GPU == 'on' || vars.REVIEW_GPU == 'true') && 'on' || 'off' }}
   # Documentation and configuration (an extended regex over a whole path); a PR changing only these is not code reviewed.
   # LOCAL (security): workflow and action files are code to the review gate; a .md/.yml/.yaml/.toml/.json
   # file is non-code only at the root, under a directory not starting with a dot, or directly in .github/.
@@ -2297,7 +2310,11 @@ jobs:
               touch "$WORK/verdict"
               exit 0
             fi
-            echo "::warning::Codex is unavailable: $1. The review-opencode job reviews this head in its place (v5.15.0)."
+            if [ "${REVIEW_GPU:-off}" = on ]; then
+              echo "::warning::Codex is unavailable: $1. The review-opencode job reviews this head in its place (v5.15.0)."
+            else
+              echo "::error::Codex is unavailable: $1. The GPU review is off (REVIEW_GPU), so $EVENT_SHA needs a Claude or Tenant review; no approval is filed (v5.16.2)."
+            fi
           }
           # codex_probe MODEL: after a failed review run, one minimal root call
           # in an empty directory with a fresh root-owned CODEX_HOME holding
@@ -4409,7 +4426,11 @@ jobs:
           # re-run over that verdict: Codex then reviews the head, or, still
           # unavailable, the guard ends skip=reviewed on the fallback approval.
           fallback=""
-          if [ -s "$WORK/codex-unavailable" ] && [ "$FORGE" = github ]; then
+          if [ -s "$WORK/codex-unavailable" ] && [ "${REVIEW_GPU:-off}" != on ]; then
+            # v5.16.2: the GPU review is off; no job reviews in Codex's place.
+            fallback="Codex is unavailable ($(head -c 300 "$WORK/codex-unavailable")). The GPU review is off (REVIEW_GPU), so this head needs a Claude or Tenant review; no approval is filed (code-review.yml v5.16.2)."
+            echo "::error::Code Review (codex): $fallback"
+          elif [ -s "$WORK/codex-unavailable" ] && [ "$FORGE" = github ]; then
             fallback="Codex is unavailable ($(head -c 300 "$WORK/codex-unavailable")). The local model reviews this head in its place (job Code Review (opencode), code-review.yml v5.15.0) and posts APPROVE or REQUEST_CHANGES as this reviewer. Re-run this check after that verdict: Codex then reviews the head, and while Codex is still unavailable it passes only on that approval."
             echo "::error::Code Review (codex): $fallback"
           fi
@@ -5298,6 +5319,7 @@ jobs:
       && github.event.action != 'edited'
       && !cancelled()
       && github.event.pull_request.head.repo.full_name == github.repository
+      && (vars.REVIEW_GPU == 'on' || vars.REVIEW_GPU == 'true')
       && ((needs.review.result == 'success' && needs.review.outputs.agent == 'opencode')
       || ((needs.review.result == 'success' || needs.review.result == 'failure')
       && needs.review.outputs.codex_ran == 'true')
