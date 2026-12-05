@@ -112,7 +112,8 @@ def ctx(server=GH, fork=False, result="success", agent="codex", ran="true", unav
           "head": {"repo": {"full_name": "fork/r" if fork else REPO}, "sha": "a" * 40}, "base": {"ref": "main"}}
     return {"github": {"server_url": server, "repository": REPO,
                        "event": {"action": "synchronize", "pull_request": pr}},
-            "vars": {"CODEX_REVIEWER": "review-codex[bot]", "OLLAMA_URL": "http://ollama.example:11434"},
+            "vars": {"CODEX_REVIEWER": "review-codex[bot]", "OLLAMA_URL": "http://ollama.example:11434",
+                     "REVIEW_GPU": "on"},  # v5.16.2: the switch on
             "needs": {"review": {"result": result, "outputs": {
                 "agent": agent, "model": "m", "codex_ran": ran, "codex_unavailable": unavailable, "round": "1"}}}}
 

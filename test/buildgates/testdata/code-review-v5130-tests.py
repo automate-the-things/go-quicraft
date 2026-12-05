@@ -185,7 +185,8 @@ def context(action, draft, labels, label=None, server=GH, fork=False, state="ope
     event = {"action": action, "pull_request": pr}
     if label is not None:
         event["label"] = {"name": label}
-    return {"github": {"server_url": server, "repository": REPO, "event": event},
+    # v5.16.2: these cases test the local-model review with its switch on (REVIEW_GPU).
+    return {"github": {"server_url": server, "repository": REPO, "event": event}, "vars": {"REVIEW_GPU": "on"},
             "needs": {"scope": {"outputs": {"skip": skip, "code": code, "row": row, "trusted": trusted}},
                       "review": {"outputs": {"agent": "opencode" if label == "agent:opencode" else ""}}}}
 
