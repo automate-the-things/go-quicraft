@@ -103,12 +103,14 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/code-review-v5144-tests.py", cr},
 		{"testdata/code-review-v5145-tests.py", cr},
 		{"testdata/code-review-v5147-tests.py", cr},
+		{"testdata/code-review-v5152-tests.py", cr},
 		{"testdata/hold-tests.py"},
 		{"testdata/ci-gate-cancel-tests.py"},
 		{"testdata/main-proof-tests.py", ci},
 		{"testdata/gomod-govulncheck-tests.py", ci},
 		{"testdata/template-harness-tests.py", ci},
 		{"testdata/toolchain-image-tests.py", ci},
+		{"testdata/ci-trigger-gate-name-tests.py", ci},
 	}
 	const script = "the template test scripts"
 	py, err := exec.LookPath("python3")
