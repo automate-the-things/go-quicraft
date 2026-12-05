@@ -384,8 +384,6 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      # Limit fuzz parallelism: too many workers starve the coordinator's shutdown RPC; the Makefile also limits -parallel.
-      max-parallel: 3
       matrix:
         package:
           - ./pkg/proto
@@ -431,7 +429,8 @@ jobs:
         run: |
           set -uo pipefail
           MODULE_FLOOR=6
-          MODULES="$(find . -mindepth 1 -type d \( -name '.*' -o -name '_*' -o -name testdata \) -prune -o -name go.mod -printf '%h\n' | sort)"
+          # ./tools holds tool-only modules with no packages; same prune as Makefile MODULE_DIRS.
+          MODULES="$(find . -mindepth 1 -type d \( -name '.*' -o -name '_*' -o -name testdata -o -path ./tools \) -prune -o -name go.mod -printf '%h\n' | sort)"
           COUNT="$(printf '%s\n' "${MODULES}" | grep -c . || true)"
           echo "Discovered ${COUNT} module(s):"
           printf '%s\n' "${MODULES}"

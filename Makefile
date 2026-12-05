@@ -43,6 +43,17 @@ LDFLAGS       := -X main.version=$(BUILD_VERSION) -X main.gitCommit=$(GIT_COMMIT
 export GOTOOLCHAIN := auto
 GO            := go
 GOTEST        := $(GO) test -race -count=1 -v
+# gotestsum runs a suite and names every failing test (--format=testname), so a
+# red job log says which test failed. A failed test is never re-run: an
+# automatic rerun would turn an intermittent race into a green run and hide it.
+# A package that fails without a test name (a panic in TestMain, a build
+# failure, -timeout) is reported by package; gotestsum exits non-zero either
+# way. It is pinned in its own tools module (tools/gotestsum/go.mod), not in the
+# library go.mod, whose tool line would raise gotestsum's dependency minimums
+# for every downstream module. GOTESTSUM_TOOL is the `go` arguments GOTESTSUM
+# and IT_CMD share, so the two cannot drift.
+GOTESTSUM_TOOL := tool -modfile=tools/gotestsum/go.mod gotestsum --format=testname
+GOTESTSUM     := $(GO) $(GOTESTSUM_TOOL)
 # The repo's build-tag set, space separated, as CI passes it to lint, build,
 # coverage, security and integration-test (handbook devcontainer.md §6). Empty:
 # no package of the default build is tag-gated; each tagged suite has its own
@@ -97,7 +108,8 @@ override GO_DIRECTIVE := $(shell awk '$$1=="go"{print $$2; exit}' go.mod 2>/dev/
 # `git ls-files` is not used because remote-% ships the tree without .git.
 # The same discovery as the CI jobs that loop over modules. Recursive (`=`) so
 # only the targets that use it pay for the walk.
-MODULE_DIRS    = $(shell find . -mindepth 1 -type d \( -name '.*' -o -name '_*' -o -name testdata \) -prune \
+# ./tools is pruned: its modules pin build tools and hold no Go source to lint or build.
+MODULE_DIRS    = $(shell find . -mindepth 1 -type d \( -name '.*' -o -name '_*' -o -name testdata -o -path ./tools \) -prune \
 			-o -name go.mod -printf '%h\n' | sort)
 # The platforms the cross-arch CI job builds and vets every module for.
 CROSS_PLATFORMS := linux/arm64 linux/386 windows/amd64 darwin/arm64 freebsd/amd64
@@ -1437,6 +1449,17 @@ api-check:
 # ubuntu-latest, so there is none). Its shell checks come from shellcheck, and
 # without shellcheck on PATH actionlint skips them and still passes, so a
 # missing shellcheck fails like a missing actionlint.
+#
+# actionlint v1.7.12 writes a run: script to shellcheck's stdin before it
+# starts shellcheck, so a script larger than a pipe buffer (64 KiB) blocks
+# it for ever: code-review.yml's ~68 KB harness script hung the Lint Gates
+# job until it was cancelled. The workflows in ACTIONLINT_NO_SHELLCHECK
+# (the vendored harness, shellchecked where it is maintained) are linted by
+# every other actionlint rule with shellcheck off; the rest with it on. Both
+# runs are bounded by ACTIONLINT_TIMEOUT so any later hang fails with a
+# message instead of running until CI cancels the job.
+ACTIONLINT_NO_SHELLCHECK ?= .github/workflows/code-review.yml
+ACTIONLINT_TIMEOUT ?= 300
 .PHONY: actionlint
 actionlint:
 	@bin='$(ACTIONLINT_BIN)'; \
@@ -1458,8 +1481,31 @@ actionlint:
 		echo "      run: script. Install shellcheck (apt install shellcheck)."; \
 		exit 1; \
 	fi; \
+	if ! command -v timeout >/dev/null 2>&1; then \
+		echo "FAIL: timeout (coreutils) is not on PATH; actionlint runs under it."; \
+		exit 1; \
+	fi; \
+	skip=' $(strip $(ACTIONLINT_NO_SHELLCHECK)) '; checked=''; unchecked=''; \
+	for f in .github/workflows/*.yml .github/workflows/*.yaml; do \
+		[ -f "$$f" ] || continue; \
+		case "$$skip" in *" $$f "*) unchecked="$$unchecked $$f";; *) checked="$$checked $$f";; esac; \
+	done; \
 	echo "==> actionlint $$have: .github/workflows"; \
-	"$$bin" && echo "Workflows pass actionlint"
+	rc=0; \
+	for mode in checked unchecked; do \
+		if [ "$$mode" = checked ]; then files=$$checked; set -- ; \
+		else files=$$unchecked; set -- -shellcheck=; fi; \
+		[ -n "$$files" ] || continue; \
+		[ "$$mode" = checked ] || echo "    shellcheck off (script over a pipe buffer):$$files"; \
+		timeout $(ACTIONLINT_TIMEOUT) "$$bin" "$$@" $$files </dev/null; s=$$?; \
+		if [ $$s -eq 124 ]; then \
+			echo "FAIL: actionlint did not finish within $(ACTIONLINT_TIMEOUT)s on:$$files"; \
+			echo "      It hangs when a run: script exceeds a pipe buffer (64 KiB);"; \
+			echo "      add that workflow to ACTIONLINT_NO_SHELLCHECK or shrink the script."; \
+		fi; \
+		[ $$s -eq 0 ] || rc=1; \
+	done; \
+	[ $$rc -eq 0 ] && echo "Workflows pass actionlint"
 
 .PHONY: vet
 vet:
@@ -1683,6 +1729,28 @@ install-lint:
 # the build.
 comma := ,
 DOCKER_SECRET_ARGS = $(if $(wildcard $(MODULE_ENV_FILE)),--secret id=gomodauth$(comma)src=$(MODULE_ENV_FILE))
+# Internal: on a self-hosted CI runner (RUNNER_ENVIRONMENT=self-hosted) every
+# devcontainer build runs on a docker-container BuildKit builder of its own,
+# whose BuildKit container runs under the host's ci.slice cgroup, so image
+# builds are held to the CI share of the host like the jobs themselves, not run
+# in the daemon outside it. Elsewhere the default builder builds.
+# BUILDX_PER_JOB=1 or BUILDX_PER_JOB= forces the choice.
+BUILDX_PER_JOB ?= $(filter self-hosted,$(RUNNER_ENVIRONMENT))
+BUILDX_CGROUP_PARENT ?= ci.slice
+# The BuildKit image the builder runs, pinned by digest.
+BUILDKIT_IMAGE := moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+# Internal: a shell fragment, ended by `;`, that creates the job's builder and
+# leaves its name in $$builder. The name is the job's (run, attempt, job id)
+# and the recipe shell's PID, so no two jobs, nor two builds of one job, share
+# one. An EXIT trap removes the builder and its state when the recipe's shell
+# exits, the build failed or not; INT and TERM exit through that trap, so a
+# cancelled job removes it too. Empty when BUILDX_PER_JOB is empty.
+BUILDX_SETUP = $(if $(strip $(BUILDX_PER_JOB)),builder="go-quicraft-ci-$${GITHUB_RUN_ID:-local}-$${GITHUB_RUN_ATTEMPT:-0}-$${GITHUB_JOB:-job}-$$$$"; \
+	trap 'docker buildx rm --force "$$builder" >/dev/null 2>&1 || true' EXIT; \
+	trap 'exit 130' INT; trap 'exit 143' TERM; \
+	docker buildx create --name "$$builder" --driver docker-container \
+		--driver-opt 'image=$(BUILDKIT_IMAGE)' \
+		--driver-opt 'cgroup-parent=$(BUILDX_CGROUP_PARENT)' >/dev/null || exit 1;)
 # Internal: the secret mount needs BuildKit; the legacy builder rejects it.
 REQUIRE_BUILDX = @docker buildx version >/dev/null 2>&1 || { \
 	echo "docker buildx is required: the devcontainer Dockerfiles mount module"; \
@@ -1722,7 +1790,11 @@ IT_PROJECT ?= go-quicraft-it-$(DOCKER_TAG)
 # the package scope; ci.yml's integration shards pass a slice of it
 # (`make it-shard-packages`).
 IT_PKGS    ?= $(INT_TEST_DIR)/... $(CLUSTERPROOF_DIR)/... $(DURABLE_DIR)/...
-IT_CMD     ?= go test -race -count=1 -tags=integration$(if $(strip $(GO_BUILD_TAGS)),$(comma)$(GO_TAGS_CSV)) -timeout=1800s -p 1 $(IT_PKGS)
+# The image has no make: make expands IT_CMD on the host into a plain
+# `go tool -modfile=tools/gotestsum/go.mod gotestsum ...` command line (see
+# GOTESTSUM_TOOL), which names every failing test; a failure is never re-run.
+# No junit or json file: the container's root and /tmp are gone when the run ends.
+IT_CMD     ?= go $(GOTESTSUM_TOOL) --packages='$(IT_PKGS)' -- -race -count=1 -tags=integration$(if $(strip $(GO_BUILD_TAGS)),$(comma)$(GO_TAGS_CSV)) -timeout=1800s -p 1
 # IT_WALSYNC=0 leaves the WAL-sync pass out of integration-test (ci.yml runs it as its own legs).
 IT_WALSYNC ?= 1
 # One suite in the integration image (integration-test-raft and friends): the
@@ -1783,7 +1855,7 @@ integration-test-walsync: $(if $(strip $(IT_WALSYNC_LIN)$(IT_WALSYNC_E2E)),docke
 # GO_BUILD_PROXY, when set in the caller's environment, replaces the public
 # module proxy for the build-time fetches. Quoted: CI passes a `|`-separated
 # list (ci-template v1.29.5), which unquoted is a shell pipe.
-DEVCONTAINER_BUILD = docker buildx build --load $(DOCKER_SECRET_ARGS) \
+DEVCONTAINER_BUILD = docker buildx build$(if $(strip $(BUILDX_PER_JOB)), --builder "$$builder") --load $(DOCKER_SECRET_ARGS) \
 	--build-arg GO_IMAGE=$(GO_IMAGE) \
 	$(if $(GO_BUILD_PROXY),--build-arg "GO_BUILD_PROXY=$(GO_BUILD_PROXY)") \
 	-f $(DEVCONTAINER_DIR)/Dockerfile
@@ -1807,11 +1879,14 @@ docker-build-toolchain:
 	$(REQUIRE_BUILDX)
 	@if docker image inspect '$(TOOLCHAIN_IMAGE)' >/dev/null 2>&1; then \
 		echo "==> $(TOOLCHAIN_IMAGE) is already on the daemon"; \
-	elif ! $(DEVCONTAINER_BUILD) --target toolchain -t '$(TOOLCHAIN_IMAGE)' .; then \
-		if docker image inspect '$(TOOLCHAIN_IMAGE)' >/dev/null 2>&1; then \
-			echo "==> $(TOOLCHAIN_IMAGE) was built by a parallel job; using it"; \
-		else \
-			exit 1; \
+	else \
+		$(BUILDX_SETUP) \
+		if ! $(DEVCONTAINER_BUILD) --target toolchain -t '$(TOOLCHAIN_IMAGE)' .; then \
+			if docker image inspect '$(TOOLCHAIN_IMAGE)' >/dev/null 2>&1; then \
+				echo "==> $(TOOLCHAIN_IMAGE) was built by a parallel job; using it"; \
+			else \
+				exit 1; \
+			fi; \
 		fi; \
 	fi
 
@@ -1825,6 +1900,7 @@ docker-build-it:
 	@if docker image inspect '$(IT_IMAGE)' >/dev/null 2>&1; then \
 		echo "==> $(IT_IMAGE) is already on the daemon"; \
 	else \
+		$(BUILDX_SETUP) \
 		$(DEVCONTAINER_BUILD) --build-arg APK_INDEX_SUM=$(APK_INDEX_SUM) \
 			--target integration -t '$(IT_IMAGE)' .; \
 	fi
