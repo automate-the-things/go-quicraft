@@ -15,32 +15,65 @@
 package buildgates
 
 import (
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+)
+
+// gotestsumModfile is the tools module that pins gotestsum, apart from the
+// library module; gotestsumVersion is the version it pins.
+const (
+	gotestsumModfile = "tools/gotestsum/go.mod"
+	gotestsumVersion = "v1.13.0"
 )
 
 // TestShardsNameFailuresWithGotestsum pins that the integration shards run
 // under gotestsum --format=testname, so every failing test is named in the job
 // log, and that no target re-runs a failed test: an automatic rerun would turn
 // an intermittent race into a green run and hide it. gotestsum is pinned as a
-// go.mod tool, so the images bake it with the module cache and
-// `go tool gotestsum` works offline.
+// tool of its own module (gotestsumModfile), so the images bake it with the
+// module cache and `go tool -modfile=...` works offline, while the library
+// go.mod passes none of its dependencies on to downstream modules.
 func TestShardsNameFailuresWithGotestsum(t *testing.T) {
+	// The library module names no gotestsum: a `tool` line there raises the
+	// minimums of gotestsum's dependencies (x/mod, x/tools, x/text) for every
+	// downstream module through MVS. gotestsum lives in its own tools module.
 	gomod := readRepoFile(t, filepath.Join("..", "..", "go.mod"))
-	var pinned bool
-	for _, line := range strings.Split(gomod, "\n") {
-		if strings.TrimSpace(line) == "tool gotest.tools/gotestsum" {
-			pinned = true
-			break
+	for i, line := range strings.Split(gomod, "\n") {
+		if strings.Contains(line, "gotestsum") {
+			t.Errorf("go.mod line %d names gotestsum (%q): it belongs in %s only",
+				i+1, strings.TrimSpace(line), gotestsumModfile)
 		}
 	}
+
+	toolsMod := readRepoFile(t, filepath.Join("..", "..", gotestsumModfile))
+	var tool, pinned bool
+	for _, line := range strings.Split(toolsMod, "\n") {
+		f := strings.Fields(strings.TrimPrefix(strings.TrimSpace(line), "require "))
+		switch {
+		case len(f) == 2 && f[0] == "tool" && f[1] == "gotest.tools/gotestsum":
+			tool = true
+		case len(f) >= 2 && f[0] == "gotest.tools/gotestsum" && f[1] == gotestsumVersion:
+			pinned = true
+		}
+	}
+	if !tool {
+		t.Errorf("%s has no `tool gotest.tools/gotestsum` line", gotestsumModfile)
+	}
 	if !pinned {
-		t.Errorf("go.mod has no `tool gotest.tools/gotestsum` line: the images " +
-			"would not bake gotestsum and `go tool gotestsum` fails offline")
+		t.Errorf("%s does not require gotest.tools/gotestsum %s", gotestsumModfile, gotestsumVersion)
 	}
 
 	makefile := readRepoFile(t, makefilePath)
+	// GOTESTSUM and IT_CMD share their tool prefix through one variable.
+	shared := makefileAssign(t, makefile, "GOTESTSUM_TOOL")
+	expand := func(v string) string {
+		v = strings.ReplaceAll(v, "$(GOTESTSUM_TOOL)", shared)
+		return strings.ReplaceAll(v, "$(GO)", "go")
+	}
+	toolCmd := "go tool -modfile=" + gotestsumModfile + " gotestsum --format=testname"
 
 	// A failed test is never re-run, by any target.
 	const forbidden = "--rerun-fails"
@@ -51,19 +84,17 @@ func TestShardsNameFailuresWithGotestsum(t *testing.T) {
 		}
 	}
 
-	gotestsum := strings.ReplaceAll(makefileAssign(t, makefile, "GOTESTSUM"), "$(GO)", "go")
-	for _, want := range []string{"go tool gotestsum", "--format=testname"} {
-		if !strings.Contains(gotestsum, want) {
-			t.Errorf("GOTESTSUM = %q, missing %q", gotestsum, want)
-		}
+	gotestsum := expand(makefileAssign(t, makefile, "GOTESTSUM"))
+	if !strings.Contains(gotestsum, toolCmd) {
+		t.Errorf("GOTESTSUM = %q, missing %q", gotestsum, toolCmd)
 	}
 
-	itCmd := makefileAssign(t, makefile, "IT_CMD")
+	itCmd := expand(makefileAssign(t, makefile, "IT_CMD"))
 	if strings.HasPrefix(itCmd, "go test") {
 		t.Errorf("IT_CMD = %q runs go test directly: a failure in the "+
 			"integration shards is not named", itCmd)
 	}
-	for _, want := range []string{"go tool gotestsum", "--format=testname", "--packages=", "-race", "-count=1", "-timeout=", "-p 1"} {
+	for _, want := range []string{toolCmd, "--packages=", "-race", "-count=1", "-timeout=", "-p 1"} {
 		if !strings.Contains(itCmd, want) {
 			t.Errorf("IT_CMD = %q, missing %q", itCmd, want)
 		}
@@ -77,5 +108,28 @@ func TestShardsNameFailuresWithGotestsum(t *testing.T) {
 	recipe := strings.Join(makeRecipe(t, makefile, "coverage-shard"), "\n")
 	if !strings.Contains(recipe, "-coverprofile=$(call cover_shard_profile,$(SHARD))") {
 		t.Errorf("coverage-shard no longer writes its shard profile:\n%s", recipe)
+	}
+}
+
+// TestGotestsumToolsModuleNotInModuleDirs pins that the per-module loops
+// (lint, vet, cross-build, module tests) skip the gotestsum tools module: it
+// holds a go.mod and no Go source, so golangci-lint stops there with "no go
+// files to analyze".
+func TestGotestsumToolsModuleNotInModuleDirs(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), "make", "-s", "--no-print-directory",
+		"--eval", "print-module-dirs-for-test: ; @printf '%s\\n' $(MODULE_DIRS)",
+		"print-module-dirs-for-test")
+	cmd.Dir = repoRoot
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("make: %v\n%s", err, out)
+	}
+	dirs := strings.Fields(string(out))
+	toolsDir := "./" + filepath.ToSlash(filepath.Dir(gotestsumModfile))
+	if slices.Contains(dirs, toolsDir) {
+		t.Errorf("MODULE_DIRS lists %s, a tools-only module with no Go source: %v", toolsDir, dirs)
+	}
+	if !slices.Contains(dirs, ".") {
+		t.Errorf("MODULE_DIRS does not list the root module: %v", dirs)
 	}
 }

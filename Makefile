@@ -43,13 +43,17 @@ LDFLAGS       := -X main.version=$(BUILD_VERSION) -X main.gitCommit=$(GIT_COMMIT
 export GOTOOLCHAIN := auto
 GO            := go
 GOTEST        := $(GO) test -race -count=1 -v
-# gotestsum (go.mod tool directive) runs a suite and names every failing test
-# (--format=testname), so a red job log says which test failed. A failed test
-# is never re-run: an automatic rerun would turn an intermittent race into a
-# green run and hide it. A package that fails without a test name (a panic in
-# TestMain, a build failure, -timeout) is reported by package; gotestsum exits
-# non-zero either way.
-GOTESTSUM     := $(GO) tool gotestsum --format=testname
+# gotestsum runs a suite and names every failing test (--format=testname), so a
+# red job log says which test failed. A failed test is never re-run: an
+# automatic rerun would turn an intermittent race into a green run and hide it.
+# A package that fails without a test name (a panic in TestMain, a build
+# failure, -timeout) is reported by package; gotestsum exits non-zero either
+# way. It is pinned in its own tools module (tools/gotestsum/go.mod), not in the
+# library go.mod, whose tool line would raise gotestsum's dependency minimums
+# for every downstream module. GOTESTSUM_TOOL is the `go` arguments GOTESTSUM
+# and IT_CMD share, so the two cannot drift.
+GOTESTSUM_TOOL := tool -modfile=tools/gotestsum/go.mod gotestsum --format=testname
+GOTESTSUM     := $(GO) $(GOTESTSUM_TOOL)
 # The repo's build-tag set, space separated, as CI passes it to lint, build,
 # coverage, security and integration-test (handbook devcontainer.md §6). Empty:
 # no package of the default build is tag-gated; each tagged suite has its own
@@ -104,7 +108,8 @@ override GO_DIRECTIVE := $(shell awk '$$1=="go"{print $$2; exit}' go.mod 2>/dev/
 # `git ls-files` is not used because remote-% ships the tree without .git.
 # The same discovery as the CI jobs that loop over modules. Recursive (`=`) so
 # only the targets that use it pay for the walk.
-MODULE_DIRS    = $(shell find . -mindepth 1 -type d \( -name '.*' -o -name '_*' -o -name testdata \) -prune \
+# ./tools is pruned: its modules pin build tools and hold no Go source to lint or build.
+MODULE_DIRS    = $(shell find . -mindepth 1 -type d \( -name '.*' -o -name '_*' -o -name testdata -o -path ./tools \) -prune \
 			-o -name go.mod -printf '%h\n' | sort)
 # The platforms the cross-arch CI job builds and vets every module for.
 CROSS_PLATFORMS := linux/arm64 linux/386 windows/amd64 darwin/arm64 freebsd/amd64
@@ -1751,10 +1756,11 @@ IT_PROJECT ?= go-quicraft-it-$(DOCKER_TAG)
 # the package scope; ci.yml's integration shards pass a slice of it
 # (`make it-shard-packages`).
 IT_PKGS    ?= $(INT_TEST_DIR)/... $(CLUSTERPROOF_DIR)/... $(DURABLE_DIR)/...
-# The image has no make: IT_CMD calls `go tool gotestsum` itself (see
-# GOTESTSUM), which names every failing test; a failure is never re-run. No
-# junit or json file: the container's root and /tmp are gone when the run ends.
-IT_CMD     ?= go tool gotestsum --format=testname --packages='$(IT_PKGS)' -- -race -count=1 -tags=integration$(if $(strip $(GO_BUILD_TAGS)),$(comma)$(GO_TAGS_CSV)) -timeout=1800s -p 1
+# The image has no make: make expands IT_CMD on the host into a plain
+# `go tool -modfile=tools/gotestsum/go.mod gotestsum ...` command line (see
+# GOTESTSUM_TOOL), which names every failing test; a failure is never re-run.
+# No junit or json file: the container's root and /tmp are gone when the run ends.
+IT_CMD     ?= go $(GOTESTSUM_TOOL) --packages='$(IT_PKGS)' -- -race -count=1 -tags=integration$(if $(strip $(GO_BUILD_TAGS)),$(comma)$(GO_TAGS_CSV)) -timeout=1800s -p 1
 # IT_WALSYNC=0 leaves the WAL-sync pass out of integration-test (ci.yml runs it as its own legs).
 IT_WALSYNC ?= 1
 # One suite in the integration image (integration-test-raft and friends): the

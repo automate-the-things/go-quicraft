@@ -119,6 +119,12 @@ RUN --mount=type=secret,id=gomodauth \
     fi; \
     go mod download
 RUN go mod verify
+# gotestsum is pinned in its own tools module (not the library go.mod); every
+# module it needs is on the public proxy, so no forge credentials.
+COPY tools/gotestsum/go.mod tools/gotestsum/go.sum ./tools/gotestsum/
+RUN set -eu; \
+    go -C tools/gotestsum mod download; \
+    go -C tools/gotestsum mod verify
 
 # ---------------------------------------------------------------------------
 FROM ${GO_IMAGE} AS base
@@ -168,13 +174,16 @@ WORKDIR /src
 COPY --chown=root:root go.mod go.sum ./
 COPY --chown=root:root pkg ./pkg
 COPY --chown=root:root test ./test
+COPY --chown=root:root tools/gotestsum/go.mod tools/gotestsum/go.sum ./tools/gotestsum/
+# IT_CMD runs the suites under `go tool -modfile=tools/gotestsum/go.mod
+# gotestsum` (the tools module's tool directive): build it the same way here,
+# so the offline run finds the tool in the cache. Its own RUN, before the
+# compile step, whose chmod opens its cache entries too.
+RUN go tool -modfile=tools/gotestsum/go.mod gotestsum --version >/dev/null
 # Compile the suites here, so a broken build fails the image, and leave their
-# packages in the cache for the run. IT_CMD runs the suites under
-# `go tool gotestsum` (go.mod tool directive): build it here too, so the
-# offline run finds the tool in the cache.
+# packages in the cache for the run.
 RUN set -eu; \
     go vet -tags=integration ./test/integration/...; \
-    go tool gotestsum --version >/dev/null; \
     chmod -R a+rwX /gocache
 ENV HOME=/home/dev
 USER dev:dev
