@@ -31,13 +31,17 @@ const (
 )
 
 type gateTwinScript struct {
-	fail    string // the fail() definition
-	twin    string // `twin=` through the checks before the failed re-review block
-	verdict string // `verdict=$(get_all ...` through its `case "$verdict"` esac
+	fail string // the fail() definition
+	twin string // `twin=` through the checks before the failed re-review block
+	// code-review v5.16.0: `author=$(jq ... <<<"$pr")` (the allowlisted
+	// verdict, approval_of) through its `case "$verdict"` esac.
+	verdict string
 	// The gate's own verdict_of() and lineage() definitions, which its
-	// APPROVED branch calls on GitHub (v5.14.2).
-	verdictOf string
-	lineage   string
+	// APPROVED branch calls on GitHub (v5.14.2), and approval_of(), which
+	// decides the verdict (v5.16.0, ruling 590).
+	verdictOf  string
+	lineage    string
+	approvalOf string
 }
 
 // sliceFrom returns lines[i:] up to and including the first line (after i)
@@ -82,19 +86,23 @@ func extractGateTwin(t *testing.T) gateTwinScript {
 		case s.fail == "" && strings.HasPrefix(ts, "fail() {"):
 			s.fail = ts
 		case s.verdictOf == "" && strings.HasPrefix(ts, "verdict_of() {"),
-			s.lineage == "" && strings.HasPrefix(ts, "lineage() {"):
+			s.lineage == "" && strings.HasPrefix(ts, "lineage() {"),
+			s.approvalOf == "" && strings.HasPrefix(ts, "approval_of() {"):
 			indent := l[:len(l)-len(strings.TrimLeft(l, " "))]
 			body, _ := sliceFrom(lines, i, func(f string) bool { return f == indent+"}" }, true)
-			if strings.HasPrefix(ts, "verdict_of") {
+			switch {
+			case strings.HasPrefix(ts, "verdict_of"):
 				s.verdictOf = body
-			} else {
+			case strings.HasPrefix(ts, "lineage"):
 				s.lineage = body
+			default:
+				s.approvalOf = body
 			}
 		case s.fail != "" && s.twin == "" && ts == "twin=":
 			s.twin, _ = sliceFrom(lines, i, func(f string) bool {
 				return strings.HasPrefix(strings.TrimSpace(f), `# LOCAL (security): P1 "Preserve failed re-reviews`)
 			}, false)
-		case s.twin != "" && s.verdict == "" && strings.HasPrefix(ts, `verdict=$(get_all "/pulls/$PR_NUM/reviews?"`):
+		case s.twin != "" && s.verdict == "" && strings.HasPrefix(ts, `author=$(jq -r '.user.login // empty' <<<"$pr")`):
 			indent := l[:len(l)-len(strings.TrimLeft(l, " "))]
 			seenCase := false
 			s.verdict, _ = sliceFrom(lines, i, func(f string) bool {
@@ -112,10 +120,10 @@ func extractGateTwin(t *testing.T) gateTwinScript {
 		t.Fatal("code-review.yml: gate job has no twin read ending at its live-base guard before the failed re-review block")
 	}
 	if s.verdict == "" {
-		t.Fatal(`code-review.yml: gate job has no verdict=$(get_all ...) block through its case "$verdict" esac`)
+		t.Fatal(`code-review.yml: gate job has no author=$(jq ... <<<"$pr") verdict block through its case "$verdict" esac`)
 	}
-	if s.verdictOf == "" || s.lineage == "" {
-		t.Fatal("code-review.yml: gate job has no verdict_of() or lineage() definition")
+	if s.verdictOf == "" || s.lineage == "" || s.approvalOf == "" {
+		t.Fatal("code-review.yml: gate job has no verdict_of(), lineage() or approval_of() definition")
 	}
 	return s
 }
@@ -202,10 +210,14 @@ func runGateTwin(t *testing.T, s gateTwinScript, c gateTwinCase) (int, string) {
 		"REVIEW_RESULT=skipped",
 		"SCOPE_RESULT=success",
 		"REVIEW_SKIP=",
+		// v5.16.0: the live PR the gate's holds read; approval_of takes its
+		// author, who is not the reviewer.
+		`pr='{"user":{"login":"pr-author"}}'`,
 		s.fail,
 		stub.String(),
 		s.verdictOf,
 		s.lineage,
+		s.approvalOf,
 		s.twin,
 		s.verdict,
 		"",
