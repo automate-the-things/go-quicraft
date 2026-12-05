@@ -265,19 +265,31 @@ func TestNodeHost_QueryTimeout_ZeroOrNegativeWaitsForLookup(t *testing.T) {
 		}
 		rs := completedReadIndex(t, nh, 1)
 		gate.block()
+		// released is closed before the gate opens, so a read that waited
+		// for the Lookup always observes it closed. Ordering, not a
+		// wall-clock bound, proves the read did not return early.
+		released := make(chan struct{})
+		start := time.Now()
 		go func() {
 			time.Sleep(300 * time.Millisecond)
+			close(released)
 			gate.open()
 		}()
-		got, took, err := callWithin(t, 5*time.Second, readLocal(nh, rs))
+		got, _, err := callWithin(t, 5*time.Second, readLocal(nh, rs))
+		elapsed := time.Since(start)
 		if err != nil {
 			t.Fatalf("SetQueryTimeout(%v): ReadLocalNode: %v", d, err)
 		}
 		if !bytes.Equal(got, want) {
 			t.Fatalf("SetQueryTimeout(%v): ReadLocalNode = %q, want %q", d, got, want)
 		}
-		if took < 300*time.Millisecond {
-			t.Fatalf("SetQueryTimeout(%v): ReadLocalNode returned after %v, before the Lookup was released", d, took)
+		select {
+		case <-released:
+		default:
+			t.Fatalf("SetQueryTimeout(%v): ReadLocalNode returned after %v, before the Lookup was released", d, elapsed)
+		}
+		if elapsed < 300*time.Millisecond {
+			t.Fatalf("SetQueryTimeout(%v): ReadLocalNode returned after %v, less than the 300ms release delay", d, elapsed)
 		}
 		select {
 		case <-gate.entered:

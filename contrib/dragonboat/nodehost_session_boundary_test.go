@@ -12,8 +12,13 @@ import (
 // respondedSession returns a tracked session on a running shard whose
 // current series has already been responded to (RespondedTo == SeriesID),
 // the state dragonboat's ValidForProposal refuses.
-func respondedSession(ctx context.Context, t *testing.T) (*NodeHost, *dbClient.Session) {
+// respondedSession runs its setup (host start, leader election,
+// SyncGetSession) under its own deadline, so a slow setup cannot use up
+// the deadline of the call under test.
+func respondedSession(t *testing.T) (*NodeHost, *dbClient.Session) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	nh := newTestNodeHost(t)
 	shardID := uint64(1)
 	startTestShard(t, nh, shardID, 1)
@@ -29,9 +34,9 @@ func respondedSession(ctx context.Context, t *testing.T) (*NodeHost, *dbClient.S
 }
 
 func TestSessionBoundary_SyncPropose_RespondedSeriesRefused(t *testing.T) {
+	nh, session := respondedSession(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	nh, session := respondedSession(ctx, t)
 
 	_, err := nh.SyncPropose(ctx, session, []byte("responded"))
 	if !errors.Is(err, ErrInvalidSession) {
@@ -40,9 +45,7 @@ func TestSessionBoundary_SyncPropose_RespondedSeriesRefused(t *testing.T) {
 }
 
 func TestSessionBoundary_Propose_RespondedSeriesRefused(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	nh, session := respondedSession(ctx, t)
+	nh, session := respondedSession(t)
 
 	rs, err := nh.Propose(session, []byte("responded"), 5*time.Second)
 	if rs != nil {
@@ -54,9 +57,9 @@ func TestSessionBoundary_Propose_RespondedSeriesRefused(t *testing.T) {
 }
 
 func TestSessionBoundary_SyncPropose_AdvancedSeriesAccepted(t *testing.T) {
+	nh, session := respondedSession(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	nh, session := respondedSession(ctx, t)
 
 	session.ProposalCompleted()
 	if _, err := nh.SyncPropose(ctx, session, []byte("advanced")); err != nil {
