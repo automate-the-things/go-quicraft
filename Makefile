@@ -1449,6 +1449,17 @@ api-check:
 # ubuntu-latest, so there is none). Its shell checks come from shellcheck, and
 # without shellcheck on PATH actionlint skips them and still passes, so a
 # missing shellcheck fails like a missing actionlint.
+#
+# actionlint v1.7.12 writes a run: script to shellcheck's stdin before it
+# starts shellcheck, so a script larger than a pipe buffer (64 KiB) blocks
+# it for ever: code-review.yml's ~68 KB harness script hung the Lint Gates
+# job until it was cancelled. The workflows in ACTIONLINT_NO_SHELLCHECK
+# (the vendored harness, shellchecked where it is maintained) are linted by
+# every other actionlint rule with shellcheck off; the rest with it on. Both
+# runs are bounded by ACTIONLINT_TIMEOUT so any later hang fails with a
+# message instead of running until CI cancels the job.
+ACTIONLINT_NO_SHELLCHECK ?= .github/workflows/code-review.yml
+ACTIONLINT_TIMEOUT ?= 300
 .PHONY: actionlint
 actionlint:
 	@bin='$(ACTIONLINT_BIN)'; \
@@ -1470,8 +1481,31 @@ actionlint:
 		echo "      run: script. Install shellcheck (apt install shellcheck)."; \
 		exit 1; \
 	fi; \
+	if ! command -v timeout >/dev/null 2>&1; then \
+		echo "FAIL: timeout (coreutils) is not on PATH; actionlint runs under it."; \
+		exit 1; \
+	fi; \
+	skip=' $(strip $(ACTIONLINT_NO_SHELLCHECK)) '; checked=''; unchecked=''; \
+	for f in .github/workflows/*.yml .github/workflows/*.yaml; do \
+		[ -f "$$f" ] || continue; \
+		case "$$skip" in *" $$f "*) unchecked="$$unchecked $$f";; *) checked="$$checked $$f";; esac; \
+	done; \
 	echo "==> actionlint $$have: .github/workflows"; \
-	"$$bin" && echo "Workflows pass actionlint"
+	rc=0; \
+	for mode in checked unchecked; do \
+		if [ "$$mode" = checked ]; then files=$$checked; set -- ; \
+		else files=$$unchecked; set -- -shellcheck=; fi; \
+		[ -n "$$files" ] || continue; \
+		[ "$$mode" = checked ] || echo "    shellcheck off (script over a pipe buffer):$$files"; \
+		timeout $(ACTIONLINT_TIMEOUT) "$$bin" "$$@" $$files </dev/null; s=$$?; \
+		if [ $$s -eq 124 ]; then \
+			echo "FAIL: actionlint did not finish within $(ACTIONLINT_TIMEOUT)s on:$$files"; \
+			echo "      It hangs when a run: script exceeds a pipe buffer (64 KiB);"; \
+			echo "      add that workflow to ACTIONLINT_NO_SHELLCHECK or shrink the script."; \
+		fi; \
+		[ $$s -eq 0 ] || rc=1; \
+	done; \
+	[ $$rc -eq 0 ] && echo "Workflows pass actionlint"
 
 .PHONY: vet
 vet:

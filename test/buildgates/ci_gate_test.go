@@ -236,8 +236,43 @@ const gateIf = `${{ ((github.event_name == 'merge_group' || (startsWith(github.e
 
 // outsideGate is the job ci-gate does not need (ci-template v1.30):
 // publish-images runs on a push to main alone, after the gate's verdict
-// matters, and gates nothing.
-var outsideGate = map[string]bool{"publish-images": true}
+// matters, and gates nothing. ci-template v1.81: failure-issue runs after
+// the gate (it needs ci-gate) to file an issue for a failed schedule run;
+// TestCIFailureIssueCallerShape holds it to its own rules.
+var outsideGate = map[string]bool{"publish-images": true, "failure-issue": true}
+
+// TestCIFailureIssueCallerShape keeps the failure-issue exemption to the
+// exact v1.81 caller: a schedule-only `uses:` of failure-issue.yml that
+// needs ci-gate and is never checked by it.
+func TestCIFailureIssueCallerShape(t *testing.T) {
+	raw, err := os.ReadFile(ciWorkflowPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", ciWorkflowPath, err)
+	}
+	body := string(raw)
+	job := regexp.MustCompile(`(?m)^  failure-issue:\n(?:(?:    |      |\n).*\n)*`).FindString(body)
+	if job == "" {
+		t.Fatalf("ci.yml has no failure-issue job (ci-template v1.81)")
+	}
+	for _, want := range []string{
+		"    if: ${{ always() && github.server_url == 'https://github.com' && github.event_name == 'schedule' }}\n",
+		"    uses: ./.github/workflows/failure-issue.yml\n",
+		"      gate-job: " + gateJobName + "\n",
+	} {
+		if !strings.Contains(job, want) {
+			t.Errorf("the failure-issue job lacks %q (ci-template v1.81)", strings.TrimSpace(want))
+		}
+	}
+	if !regexp.MustCompile(`(?m)^    needs: \[[^\]]*\b` + gateJobName + `\b[^\]]*\]$`).MatchString(job) {
+		t.Errorf("the failure-issue job does not need %s; it must run after the verdict", gateJobName)
+	}
+	if strings.Contains(job, "runs-on:") || strings.Contains(job, "steps:") {
+		t.Errorf("the failure-issue job is a `uses:` caller and carries no runs-on or steps")
+	}
+	if regexp.MustCompile(`(?m)^\s+check\s+failure-issue\s+"`).MatchString(body) {
+		t.Errorf("%s checks failure-issue, which runs after it", gateJobName)
+	}
+}
 
 // jobCondition is a job's `if:` expression with the schedule guard's verdict
 // removed, so the tier checks compare the condition the job had before it.

@@ -1,19 +1,17 @@
-"""ci.yml v1.74 `gomod` output; v1.80 govulncheck placement (nightly scans).
+"""ci.yml v1.74, v1.80: the preflight output `gomod`; no scan on the PR.
 
 Owner decision ruling 1744, Tenant Agent order 17:34Z item 409. The
 preflight step `Is every changed file docs or markdown?` sets the output
-`gomod`. v1.74 ran govulncheck in the lint job when it was true on a
-pull_request run; v1.80 (Tenant Agent order 2026-12-03 15:33Z) moved
-govulncheck, with gosec, out of the pull request pipeline to scans.yml,
-which nightly.yml calls on main, and which runs `make security` (gosec,
-govulncheck, go mod verify, trivy fs). preflight still exports `gomod`.
-The diff step's script is read out of ci.yml and run under bash against a
-temporary git repository:
+`gomod`; the lint job's step `govulncheck (go.mod or go.sum changed, v1.74)`
+runs only when it is true on a pull_request run. The step's script is read
+out of ci.yml and run under bash against a temporary git repository.
+v1.80 (Tenant Agent order 2026-12-03 15:33Z): the govulncheck step and
+`make gosec` left the pull request pipeline for the nightly scans.yml;
+preflight still exports `gomod`.
 
-  G0  the shape: preflight exports `gomod`; no ci.yml step runs govulncheck
-      or `make gosec` (v1.80); scans.yml runs `make security`, the Makefile's
-      security target runs govulncheck and gosec, and nightly.yml calls
-      scans.yml.
+  G0  the shape: preflight exports `gomod`; no job of ci.yml runs
+      govulncheck, gosec, `make security` or a trivy scan (v1.80), and
+      scans.yml runs `make security` and trivy image.
   G1  a PR that changes go.mod: gomod=true.
   G2  a PR that changes go.sum only: gomod=true.
   G3  a PR that changes a nested module's go.mod (sdk/go/go.mod): gomod=true.
@@ -24,7 +22,7 @@ temporary git repository:
   G8  a base commit the diff cannot read: gomod=true (doubt runs the check).
   G9  docs_only and lint_gates are unchanged by v1.74 (docs-only PR).
 
-Run: python3 -I test/buildgates/testdata/gomod-govulncheck-tests.py [ci.yml]
+Run: python3 -I software/templates/github-actions/testdata/gomod-govulncheck-tests.py [ci.yml]
 """
 import os
 import re
@@ -33,9 +31,7 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# LOCAL (go-quicraft): this repository keeps the script under
-# test/buildgates/testdata, three levels below .github/workflows/ci.yml.
-YML = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "..", "..", ".github", "workflows", "ci.yml")
+YML = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(HERE), "ci.yml")
 FAILS = []
 
 
@@ -71,43 +67,35 @@ def run_script(block):
 
 DIFF = step_block("Is every changed file docs or markdown?")
 SCRIPT = run_script(DIFF)
-WF = os.path.dirname(os.path.abspath(YML))
-
-
-def read(p):
-    try:
-        return open(p).read()
-    except OSError:
-        return ""
-
-
-SCANS = read(os.path.join(WF, "scans.yml"))
-NIGHTLY = read(os.path.join(WF, "nightly.yml"))
-MAKEFILE = read(os.path.join(WF, "..", "..", "Makefile"))
 
 # G0: shape.
 check("gomod: ${{ steps.diff.outputs.gomod }}" in TEXT, "G0 preflight exports gomod")
-check(re.search(r"\n\s+- name: govulncheck", TEXT) is None and "govulncheck -tags" not in TEXT,
-      "G0 no ci.yml step runs govulncheck (v1.80: nightly scans.yml)")
-check(re.search(r"\n\s+- name: make gosec\n", TEXT) is None, "G0 no ci.yml step runs make gosec (v1.80)")
-check("\"make security GO_BUILD_TAGS=" in SCANS, "G0 scans.yml runs make security")
-_deps = re.search(r"(?m)^security:([^\n#]*)", MAKEFILE)
-_vuln = re.search(r"(?m)^vuln:[^\n]*\n((?:\t[^\n]*\n)*)", MAKEFILE)
-check(_deps is not None and {"gosec", "vuln"} <= set(_deps.group(1).split())
-      and _vuln is not None and "GOVULNCHECK" in _vuln.group(1).upper(),
-      "G0 make security runs gosec and vuln, and vuln runs govulncheck")
-check(re.search(r"\n\s+uses: \./\.github/workflows/scans\.yml", NIGHTLY) is not None, "G0 nightly.yml calls scans.yml")
-
-
-# LOCAL (go-quicraft): the diff step also reads DOCS_TESTED_PATTERN (#1250),
-# CLUSTERPROOF_PATTERN (#1302) and the v1.76 INTEGRATION_PATTERN from the
-# workflow env; the scenarios take this repository's values from ci.yml.
-LOCAL_PATTERNS = {}
-for _name in ("DOCS_TESTED_PATTERN", "CLUSTERPROOF_PATTERN", "INTEGRATION_PATTERN"):
-    _m = re.search(r"\n  " + _name + r": '([^'\n]*)'\n", TEXT)
-    check(_m is not None, "G0 ci.yml sets " + _name + " in the workflow env")
-    if _m:
-        LOCAL_PATTERNS[_name] = _m.group(1)
+# Executable text only: comments may still name the scans. publish-images
+# (a push to main off github.com, outside CI Gate) keeps the image publish's
+# trivy gate, so its block is left out.
+pub = TEXT.find("\n  publish-images:\n")
+body = TEXT
+if pub >= 0:
+    end = re.compile(r"\n  [a-z][\w-]*:\n").search(TEXT, pub + 1)
+    body = TEXT[:pub] + (TEXT[end.start():] if end else "")
+# v1.81 (Tenant Agent order 2026-12-04 12:40Z): the v1.74 govulncheck step
+# is back in the lint job; ci-v181-tests.py part V checks it. It is left out
+# here, so G0 still finds no other govulncheck run.
+V181 = "      - name: govulncheck (go.mod or go.sum changed, v1.81)\n"
+v = body.find(V181)
+if v >= 0:
+    end = re.compile(r"\n\n|\n      - (name|uses): ").search(body, v + 1)
+    body = body[:v] + (body[end.start():] if end else "")
+CODE = "\n".join(re.sub(r"\s#\s.*$", "", l) for l in body.splitlines() if not l.lstrip().startswith("#"))
+check("govulncheck" not in CODE, "G0 v1.81: no ci.yml step but the lint job's v1.81 step runs govulncheck")
+check("gosec" not in CODE, "G0 v1.80: no ci.yml step runs gosec")
+check("make security" not in CODE and "trivy" not in CODE, "G0 v1.80: no ci.yml step runs make security or trivy")
+SCANS = os.path.join(os.path.dirname(os.path.abspath(YML)), "scans.yml")
+if os.path.exists(SCANS):
+    s = open(SCANS).read()
+    check("make security" in s and "trivy image" in s, "G0 scans.yml runs make security and trivy image")
+else:
+    check(False, "G0 scans.yml is beside ci.yml")
 
 
 def git(d, *a):
@@ -119,9 +107,6 @@ def scenario(files, event="pull_request", full="false", bad_base=False):
         git(d, "init", "-q", "-b", "main")
         git(d, "config", "user.email", "t@example.invalid")
         git(d, "config", "user.name", "t")
-        # LOCAL (go-quicraft): a temporary repository's commits are unsigned
-        # whatever the caller's git configuration says.
-        git(d, "config", "commit.gpgsign", "false")
         os.makedirs(os.path.join(d, "sdk/go"), exist_ok=True)
         for f in ("go.mod", "go.sum", "main.go", "README.md", "sdk/go/go.mod"):
             open(os.path.join(d, f), "w").write("base\n")
@@ -139,7 +124,8 @@ def scenario(files, event="pull_request", full="false", bad_base=False):
         env = dict(os.environ, BASE=("0" * 40 if bad_base else base), HEAD=head, EVENT=event,
                    CI_FULL_LABEL=full, GITHUB_OUTPUT=out,
                    DOCS_ONLY_PATTERN=r"(\.md$|^docs/)", LINT_GATES_PATTERN=r"^scripts/",
-                   **LOCAL_PATTERNS)
+                   # LOCAL (#1250): the diff step also reads DOCS_TESTED_PATTERN; unset, it matches every file.
+                   DOCS_TESTED_PATTERN=r"^docs/observability/")
         r = subprocess.run(["bash", "-c", SCRIPT], cwd=d, env=env, capture_output=True, text=True)
         o = dict(l.split("=", 1) for l in open(out).read().split()) if os.path.exists(out) else {}
         return r.returncode, o

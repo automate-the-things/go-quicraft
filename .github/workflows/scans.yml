@@ -1,4 +1,4 @@
-# scans-template: v1.1.0 (customized) — the scheduled scans on main and their
+# scans-template: v1.1.1 (customized) — the scheduled scans on main and their
 # ONE fix PR.
 # v1.1.0 (2026-12-03, Tenant Agent order 15:33Z; ci-template v1.80): every
 # security scan is off the pull request pipeline. ci.yml v1.80 drops
@@ -80,6 +80,11 @@ on:
   # cron that was here ('41 6 * * *') is gone, so the scans do not run twice
   # a night.
   workflow_call:
+    # v1.1.1: the issue this run wrote, for failure-issue.yml.
+    outputs:
+      issue:
+        description: 'the scan or security issue number this run wrote'
+        value: ${{ jobs.scans.outputs.issue }}
   workflow_dispatch:
 
 permissions:
@@ -104,6 +109,8 @@ jobs:
     if: ${{ github.server_url == 'https://github.com' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    outputs:
+      issue: ${{ steps.scan-issue.outputs.number }}   # v1.1.1
     permissions:
       contents: read
       issues: write   # the one `security` issue for a finding, and its label
@@ -186,6 +193,7 @@ jobs:
       # no finding. v1.1.0: the issue carries the `security` label, created
       # here when the repository lacks it.
       - name: Open, update or close the scan issue
+        id: scan-issue
         if: ${{ !cancelled() && steps.scans.outcome == 'success' }}
         env:
           FIRED: ${{ steps.scans.outputs.fired }}
@@ -218,6 +226,7 @@ jobs:
             gh api "repos/$REPO/issues/$issue/labels" -f 'labels[]=security' >/dev/null || true
             echo "updated #$issue"
           fi
+          echo "number=$issue" >> "$GITHUB_OUTPUT"   # v1.1.1
 
       # A finding fails the run, after the issue is open, so it is seen and
       # fixed. This is not CI: no PR and no main commit status reads it.
