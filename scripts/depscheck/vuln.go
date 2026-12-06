@@ -42,16 +42,21 @@ func (g govulncheck) Scan(dir string) (map[string][]advisory, error) {
 	if goPath == "" {
 		goPath = "go"
 	}
-	run, err := scanDir(goPath, g.tags, dir)
+	run, found, err := packageDir(goPath, g.tags, dir)
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"-scan", "module", "-format", "json"}
-	if g.tags != "" {
-		args = append(args, "-tags", g.tags)
+	var tools []string
+	if !found {
+		directives, err := readGoMod(dir)
+		if err != nil {
+			return nil, err
+		}
+		tools = toolPaths(directives)
 	}
+	args := scanArgs(g.tags, tools)
 	var stdout, stderr bytes.Buffer
-	cmd := exec.CommandContext(context.Background(), path, args...) //#nosec G204 -- the scanner and the tags come from the Makefile
+	cmd := exec.CommandContext(context.Background(), path, args...) //#nosec G204 -- the scanner and the tags come from the Makefile, the tool paths from go.mod
 	cmd.Dir = run
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -228,20 +233,55 @@ func vulnFindings(dir string, hits map[string][]advisory, required map[string]bo
 // testdata and the directories go ignores. A module with no such
 // package is scanned at its root, which fails: a module whose every file is
 // behind a build tag names that tag in -vuln-tags. Tags do not change what a
-// module scan reports, which is the go.mod build list.
+// module scan reports, which is the go.mod build list. A module with no such
+// package but with tool directives (tools/gotestsum) is scanned at its root
+// as a package scan of its tool packages: see scanArgs.
 func scanDir(goPath, tags, dir string) (string, error) {
+	run, _, err := packageDir(goPath, tags, dir)
+	return run, err
+}
+
+// packageDir is scanDir that also reports whether a package directory was
+// found (false: dir itself is returned because the module has no package).
+func packageDir(goPath, tags, dir string) (string, bool, error) {
 	args := []string{"list", "-e"}
 	if tags != "" {
 		args = append(args, "-tags", tags)
 	}
 	out, err := goCommand{path: goPath}.run(dir, append(args, "-f", "{{if .GoFiles}}{{.Dir}}{{end}}", "./...")...)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	for _, line := range strings.Split(string(out), "\n") {
 		if line = strings.TrimSpace(line); line != "" {
-			return line, nil
+			return line, true, nil
 		}
 	}
-	return dir, nil
+	return dir, false, nil
+}
+
+// scanArgs returns the govulncheck arguments: a module scan when tools is
+// empty, else a package scan of the tool packages, which is how a module
+// that holds only tool directives is scanned.
+func scanArgs(tags string, tools []string) []string {
+	mode := "module"
+	if len(tools) > 0 {
+		mode = "package"
+	}
+	args := []string{"-scan", mode, "-format", "json"}
+	if tags != "" {
+		args = append(args, "-tags", tags)
+	}
+	return append(args, tools...)
+}
+
+// toolPaths returns the package paths of the tool directives, in go.mod order.
+func toolPaths(directives []directive) []string {
+	var tools []string
+	for _, d := range directives {
+		if d.Kind == kindTool {
+			tools = append(tools, d.Path)
+		}
+	}
+	return tools
 }
