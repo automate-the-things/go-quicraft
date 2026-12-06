@@ -23,8 +23,9 @@ GOSEC_VERSION=v2.30.0
 # gosec is built against this x/tools: the v0.49.0 its go.mod names cannot read
 # the export data (version 5) Go 1.27 writes, so every import fails to type-check.
 XTOOLS_VERSION=v0.52.0
-# gosec v2.30.0 names golang.org/x/net v0.61.0 (CVE-2026-78661); its build module raises it.
-XNET_VERSION=v0.62.0
+# gosec v2.30.0 names golang.org/x/net v0.61.0 (CVE-2026-78661); its build module raises it
+# to the version go.mod requires.
+XNET_VERSION=v0.63.0
 GOVULNCHECK_VERSION=v1.10.0
 # The editor's language server: only the devcontainer's dev stage installs it.
 GOPLS_VERSION=v0.24.0
