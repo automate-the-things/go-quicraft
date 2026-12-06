@@ -16,7 +16,7 @@ GO_IMAGE=golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45bee
 
 # The golangci-lint version. Every literal pin in the CI workflows and
 # devcontainer Dockerfiles must match it (check-tool-versions enforces this).
-GOLANGCI_VERSION=v2.14.0
+GOLANGCI_VERSION=v2.15.0
 # The workflow linter `make lint` runs over .github/workflows.
 ACTIONLINT_VERSION=v1.7.12
 GOSEC_VERSION=v2.30.0
