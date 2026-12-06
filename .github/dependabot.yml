@@ -63,6 +63,15 @@ updates:
       go-dependencies:
         patterns: ["*"]
 
+  - package-ecosystem: gomod
+    directory: "/tools/gotestsum"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      go-dependencies:
+        patterns: ["*"]
+
   # --- Rust (openraft benchmark) ---
   - package-ecosystem: cargo
     directory: "/test/performance/openraft"
