@@ -57,6 +57,7 @@ func TestParseGoMod(t *testing.T) {
 		{Kind: kindRequire, Line: 19, Path: "example.com/quoted", Version: "v0.1.0"},
 		{Kind: kindRequire, Line: 22, Path: "example.com/single", Version: "v0.9.0"},
 		{Kind: kindReplace, Line: 24, Path: "example.com/one", Version: "v1.0.0", NewPath: "example.com/one", NewVersion: "v1.0.1"},
+		{Kind: kindTool, Line: 27, Path: "example.com/tool"},
 	}
 	assert.Equal(t, want, got)
 }
