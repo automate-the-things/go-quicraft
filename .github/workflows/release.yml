@@ -192,7 +192,7 @@ jobs:
           done
           [ "$rc" -eq 0 ] || { echo "The runner image is missing a baked tool."; exit 1; }
           check gosec        v2.30.0 "$(modver gosec)"
-          check govulncheck  v1.8.0  "$(modver govulncheck)"
+          check govulncheck  v1.10.0  "$(modver govulncheck)"
           exit $rc
 
       # GitHub-hosted runners bake none of these tools, so install them at the
@@ -202,7 +202,7 @@ jobs:
         run: |
           set -euo pipefail
           make install-gosec
-          go install golang.org/x/vuln/cmd/govulncheck@v1.8.0
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
 
       # Runs `make gosec`, writing gosec.sarif and printing findings as text.
       - name: Run gosec
