@@ -17,8 +17,13 @@ RUN cargo build --release 2>&1
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim
 
-RUN apt-get update && \
+# APT_PROXY is the runner's apt cache, when it has one; the setting is removed
+# in the same layer so it never stays in the image.
+ARG APT_PROXY
+RUN if [ -n "$APT_PROXY" ]; then echo "Acquire::http::Proxy \"$APT_PROXY\";" > /etc/apt/apt.conf.d/01proxy; fi && \
+    apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
+    rm -f /etc/apt/apt.conf.d/01proxy && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/target/release/openraft-bench /usr/local/bin/openraft-bench

@@ -447,6 +447,12 @@ func buildImage(ctx context.Context, image, dockerfile, root string) error {
 	} else {
 		fmt.Println("  module credentials: none; github.com/jeremyhahn/* resolves from the public proxy only")
 	}
+	// A runner with an apt cache names it here; off the runners it is unset
+	// and the build fetches packages directly, as it always has.
+	if proxy := os.Getenv("DEVCACHE_APT_PROXY"); proxy != "" {
+		args = append(args, "--build-arg", "APT_PROXY="+proxy)
+		fmt.Println("  apt cache: via the runner's proxy")
+	}
 	cmd := exec.CommandContext(ctx, "docker", append(args, root)...)
 	cmd.Env = env
 	cmd.Stdout = os.Stdout
