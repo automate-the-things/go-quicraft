@@ -716,8 +716,10 @@ def section_u(src, v, ev):
 
     # U5: the guard reads the removal as a fresh request on the live head.
     guard = run_script(step(job(src, "review"), GUARD))
-    lab = once(r'\n(case "\$\{EVENT_ACTION\}:\$\{EVENT_LABEL\}" in\n.*?\nesac\n)', guard, "the guard's label case")
+    lab = once(r'\n(case "\$\{EVENT_ACTION\}:\$\{EVENT_LABEL\}" in\n  labeled:code-review\|.*?\nesac\n)', guard, "the guard's label case")
     again = once(r'\n(again=""\ncase "\$\{agent\}:\$\{EVENT_ACTION\}:\$\{EVENT_LABEL\}" in\n.*?\nesac\n)', guard, "the guard's reuse case")
+    # v5.18.0: the event case after the carry; only ready_for_review and the code-review label go on to a round.
+    ready = once(r'\n(case "\$\{EVENT_ACTION\}:\$\{EVENT_LABEL\}" in\n  ready_for_review:\*\|.*?\nesac\n)', guard, "the guard's v5.18.0 event case")
     stubs = ("set -euo pipefail\ndie() { echo \"die: $*\"; exit 9; }\nowner_hold() { :; }\n"
              "reusable() { echo ok; }\nagent=codex\nlabels='[]'\n"
              # LOCAL (go-quicraft): the reuse reads the change's review key and the
@@ -726,15 +728,16 @@ def section_u(src, v, ev):
              "WORK=$(pwd)\n")
     approved = json.dumps([{"state": "APPROVED", "id": 1, "submitted_at": "2026-12-02T02:00:00Z", "body": MARKER}])  # LOCAL (go-quicraft)
     for mine, want in ((approved, "reviewed"), ("[]", None)):
-        rc, out, _, o = run_fake(stubs + "mine=" + shlex.quote(mine) + "\n" + lab + again + "echo REVIEWS\n", [],
+        rc, out, _, o = run_fake(stubs + "mine=" + shlex.quote(mine) + "\n" + lab + again + ready + "echo REVIEWS\n", [],
                                  {"EVENT_ACTION": "unlabeled", "EVENT_LABEL": "needs-owner", "EVENT_SHA": HEAD, "REVIEWER": REVIEWER,
                                   "BASE_SHA": BASE, "BASE_REF": "main", "GITHUB_RUN_ID": "77", "DIFF": DIFF})  # LOCAL (go-quicraft)
         if want:
             check(rc == 0 and o.get("skip") == "reviewed" and "REVIEWS" not in out,
                   f"U5 needs-owner removed on a head Codex approved: the guard ends skip=reviewed, no new round ({rc}, {o})")
         else:
-            check(rc == 0 and "skip" not in o and "REVIEWS" in out,
-                  f"U5 needs-owner removed on an unreviewed head: the guard goes on to review it ({rc}, {o}, {tail(out, -200)})")
+            # v5.18.0 (owner order 12-06): a label removal starts no round.
+            check(rc == 0 and o.get("skip") == "not-ready" and "REVIEWS" not in out,
+                  f"U5 needs-owner removed on an unreviewed head: no round, skip=not-ready (v5.18.0) ({rc}, {o}, {tail(out, -200)})")
     # And the gate passes on that standing approval (no config-only, the review step ended skip=reviewed).
     env = env_of(src)
     genv = dict(env, REVIEWER=REVIEWER, EVENT_SHA=HEAD, BASE_SHA=BASE, BASE_REF="main", GITHUB_RUN_ID="77",

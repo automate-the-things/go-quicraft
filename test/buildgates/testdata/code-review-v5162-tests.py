@@ -13,6 +13,11 @@ organisation variable REVIEW_GPU, off by default.
   C  the unavailable comment: off -> names the Claude or Tenant review; the
      step files no review (comments only)
 
+From v5.17.0 (owner ruling 1856) Codex-unavailable always hands the head to
+code-review-claude.yml, whatever REVIEW_GPU says, and the local model never
+stands in; U and C then check that replacement (V, E and J stand unchanged).
+The v5.17.0 behaviour itself is tested in code-review-v5170p1-tests.py.
+
 Run: python3 -I software/templates/github-actions/testdata/code-review-v5162-tests.py [code-review.yml]
 """
 import os
@@ -96,6 +101,34 @@ def run_unavailable(cu, gpu, approved):
         return r.returncode, r.stdout + r.stderr, out.read_text(), pathlib.Path(d, "codex-unavailable").read_text()
 
 
+def v517(src):
+    return re.match(r"# code-review-template: v5\.(1[7-9]|[2-9]\d)\.\d+ --", src) is not None
+
+
+def section_u17(review):
+    cu = fn(review, "codex_unavailable")
+    for gpu in ("off", "on"):
+        rc, o, gho, why = run_unavailable(cu, gpu, True)
+        check(rc == 0 and "RETURNED" in o and "code-review-claude.yml" in o,
+              f"U1 v5.17.0 {gpu}: the annotation names the Claude review (code-review-claude.yml)")
+        check("review-opencode job reviews this head" not in o and "fallback approval" not in o,
+              f"U2 v5.17.0 {gpu}: no local-model review or GPU approval stands in")
+        check("unavailable=true" in gho and "skip=" not in gho and "usage limit" in why,
+              f"U3 v5.17.0 {gpu}: unavailable=true is set, no skip, the reason is kept (the job stays red)")
+
+
+def section_c17(review):
+    step = once(r"\n(          marker=\"<!-- codex-review:error head=\$EVENT_SHA -->\".*?> \"\$WORK/comment\.json\"\n)",
+                "\n" + review, "the unavailable comment step")
+    check("REVIEW_GPU" not in step, "C1 v5.17.0: the comment does not depend on the switch")
+    check("code-review-claude.yml" in step and "local model reviews this head" not in step,
+          "C2 v5.17.0: the comment names the Claude review, no local-model claim")
+    tail = review.split('marker="<!-- codex-review:error head=$EVENT_SHA -->"', 1)[1]
+    tail = re.split(r"\n      - name: ", tail, maxsplit=1)[0]
+    check("/reviews" not in tail and "APPROVE" not in tail.replace("APPROVE or REQUEST_CHANGES", ""),
+          "C4 the unavailable step files no review")
+
+
 def section_u(review):
     cu = fn(review, "codex_unavailable")
     rc, o, gho, why = run_unavailable(cu, "off", False)
@@ -132,8 +165,12 @@ def main():
     section_e(src)
     section_j(job(src, "review-opencode"))
     review = job(src, "review")
-    section_u(review)
-    section_c(review)
+    if v517(src):
+        section_u17(review)
+        section_c17(review)
+    else:
+        section_u(review)
+        section_c(review)
     print(f"{'ALL PASS (code-review v5.16.2)' if not FAILS else f'{len(FAILS)} FAILED'}")
     sys.exit(1 if FAILS else 0)
 

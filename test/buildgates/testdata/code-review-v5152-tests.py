@@ -119,16 +119,18 @@ def section_g(src, v, ev):
     for label in OTHER:
         g = ev["evaluate"](gexpr, unlabeled(v, label))[0]
         check(g == f"code-review-gate-codex-7-{SHA}", f"G1 GitHub, {label} removed: the gate-codex group (got {g!r})")
+    # v5.18.0 (owner order 12-06): a removal starts no round, so needs-owner's is in the gate-codex group too.
     g = ev["evaluate"](gexpr, unlabeled(v, "needs-owner"))[0]
-    check(g == f"code-review-7-{SHA}", f"G2 GitHub, needs-owner removed: the review's group (got {g!r})")
+    check(g == f"code-review-gate-codex-7-{SHA}", f"G2 GitHub, needs-owner removed: the gate-codex group (v5.18.0) (got {g!r})")
     for label in ("dept:software", "needs-owner"):
         g = ev["evaluate"](gexpr, unlabeled(v, label, server=v.GITEA))[0]
         check(g == f"code-review-7-{SHA}", f"G3 Gitea, {label} removed: the review's group, as before (got {g!r})")
+    # v5.18.0: only ready_for_review and the code-review label request a round; a push is in the gate-codex group.
     for action, label, want in (("labeled", "dept:software", "gate-codex-"), ("labeled", "code-review", ""),
-                                ("synchronize", None, "")):
+                                ("ready_for_review", None, ""), ("synchronize", None, "gate-codex-")):
         ctx = v.context(action, False, READY, label=label)
         g = ev["evaluate"](gexpr, ctx)[0]
-        check(g == f"code-review-{want}7-{SHA}", f"G4 GitHub {action} {label or ''}: group unchanged (got {g!r})")
+        check(g == f"code-review-{want}7-{SHA}", f"G4 GitHub {action} {label or ''}: group (v5.18.0) (got {g!r})")
 
 
 def section_s(src, v, ev):

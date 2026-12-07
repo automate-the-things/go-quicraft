@@ -1,0 +1,143 @@
+# code-review-on-ci-template: v1.1.0 -- re-run a pull request's Codex review when its CI completes green
+#
+# v1.0.0 (code-review.yml v5.17.0, owner ruling 1856: frontier calls once
+# per head on a green gate; B3): code-review.yml reads CI Gate once before a
+# Codex review and,
+# when it is not green, ends red with `[ci-gate]` in the guard's error and
+# spends nothing. This workflow starts that review when the gate turns
+# green, so no PR is left red with nothing to restart it:
+#
+#   - `on: workflow_run` of the CI workflow, completed with success. A
+#     workflow_run workflow always runs from the default branch, so a PR
+#     cannot change it.
+#   - It reads CI Gate on the head itself, and only the GitHub Actions
+#     app's check run counts (ci_gate_state, as code-review.yml's lib.sh):
+#     another App cannot post a green that starts a review.
+#   - For each open PR whose head is that commit, the newest Code Review
+#     run of that PR on that head (its run-name) that still has something
+#     to do, and in it the job holding the guard step. v1.1.0
+#     (code-review.yml v5.18.0): a later run that started no round (a
+#     label, a push event's twin) no longer hides the run that waited for
+#     CI Gate; the ten newest runs are read, newest first. It re-runs the failed jobs of that run only when the
+#     guard failed with `[ci-gate]` and the run has completed; it waits (at
+#     most RERUN_WAIT) while the run is still finishing, and leaves alone a
+#     run whose guard passed, has not run yet (it reads the gate itself),
+#     or failed for another reason. At most RERUN_MAX_ATTEMPT attempts.
+#
+# No checkout and no repository code: API calls only, with the job token.
+# GitHub only (Gitea has no workflow_run; its guard does not gate on CI).
+# Tests: testdata/code-review-v5170p1-tests.py.
+name: Code Review on CI
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: code-review-on-ci-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    name: Re-run the Codex review held for CI
+    if: >-
+      github.server_url == 'https://github.com'
+      && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+      pull-requests: read
+    env:
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      GH_TOKEN: ${{ github.token }}
+      API: ${{ github.api_url }}/repos/${{ github.repository }}
+      GUARD_STEP: Check the container, the request, the head and any standing verdict
+      RERUN_WAIT: 1800
+      RERUN_MAX_ATTEMPT: 5
+      POLL: 30
+    steps:
+      - name: Re-run the Code Review runs that waited for CI Gate
+        run: |
+          set -euo pipefail
+          die() { echo "::error::$*" >&2; exit 1; }
+          gha() { # path -> body; dies unless 2xx
+            curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "$API$1"
+          }
+          # Only the GitHub Actions app's CI Gate counts (code-review.yml lib.sh).
+          ci_gate_state() {
+            jq -r '[.check_runs[]? | select(.name == "CI Gate" and .app.slug? == "github-actions")]
+                   | if length == 0 then "none" elif any(.[]; .status != "completed") then "pending"
+                     elif all(.[]; .conclusion == "success") then "success" else "failure" end'
+          }
+          # decide job.json annotations.txt run.json -> done, wait, rerun or capped
+          decide() {
+            local js gs gc rs ra
+            js=$(jq -r '.status // "none"' "$1")
+            gs=$(jq -r --arg g "$GUARD_STEP" '[.steps[]? | select(.name == $g)][0].status // "none"' "$1")
+            gc=$(jq -r --arg g "$GUARD_STEP" '[.steps[]? | select(.name == $g)][0].conclusion // "none"' "$1")
+            rs=$(jq -r '.status // "none"' "$3")
+            ra=$(jq -r '.run_attempt // 1' "$3")
+            if [ "$gs" = none ]; then
+              # Not reached yet: it reads the (green) gate itself.
+              if [ "$js" = in_progress ]; then echo wait; else echo 'done'; fi
+              return 0
+            fi
+            [ "$gs" = completed ] || { echo wait; return 0; }
+            if [ "$gc" != failure ] || ! grep -qF '[ci-gate]' "$2"; then echo 'done'; return 0; fi
+            [ "$rs" = completed ] || { echo wait; return 0; }
+            if [ "$ra" -ge "$RERUN_MAX_ATTEMPT" ]; then echo capped; else echo rerun; fi
+          }
+          [[ $HEAD_SHA =~ ^[0-9a-f]{40}$ ]] || die "the workflow_run head '$HEAD_SHA' is not a commit sha"
+          [[ $RERUN_WAIT =~ ^[0-9]+$ && $POLL =~ ^[1-9][0-9]*$ && $RERUN_MAX_ATTEMPT =~ ^[1-9][0-9]*$ ]] ||
+            die "RERUN_WAIT, POLL and RERUN_MAX_ATTEMPT must be counts"
+          ci=$(gha "/commits/$HEAD_SHA/check-runs?check_name=CI%20Gate&filter=latest&per_page=100" | ci_gate_state)
+          [ "$ci" = success ] || { echo "CI Gate (GitHub Actions) on $HEAD_SHA is $ci; nothing to re-run."; exit 0; }
+          prs=$(gha "/commits/$HEAD_SHA/pulls?per_page=100" |
+            jq -r --arg s "$HEAD_SHA" '.[] | select(.state == "open" and .head.sha == $s) | .number')
+          [ -n "$prs" ] || { echo "No open PR has head $HEAD_SHA."; exit 0; }
+          W=$(mktemp -d); bad=0
+          for pr in $prs; do
+            [[ $pr =~ ^[1-9][0-9]*$ ]] || die "bad PR number '$pr'"
+            deadline=$(( $(date +%s) + RERUN_WAIT ))
+            while :; do
+              gha "/actions/workflows/code-review.yml/runs?head_sha=$HEAD_SHA&per_page=100" |
+                jq --arg t "Code Review: PR #$pr into " '[.workflow_runs[]? | select((.display_title // "") | startswith($t))]
+                  | sort_by(.run_number) | reverse | .[:10]' > "$W/runs.json"
+              n=$(jq -r 'length' "$W/runs.json")
+              [ "$n" -gt 0 ] || { echo "PR #$pr: no Code Review run on $HEAD_SHA."; break; }
+              # v1.1.0: newest first, the first run that is not done.
+              d='done'; id=""
+              for (( i = 0; i < n; i++ )); do
+                jq --argjson i "$i" '.[$i]' "$W/runs.json" > "$W/run.json"
+                id=$(jq -r '.id // empty' "$W/run.json")
+                [[ $id =~ ^[1-9][0-9]*$ ]] || die "bad run id '$id'"
+                gha "/actions/runs/$id/jobs?filter=latest&per_page=100" |
+                  jq --arg g "$GUARD_STEP" '[.jobs[]? | select(any(.steps[]?; .name == $g))][0] // {}' > "$W/job.json"
+                job=$(jq -r '.id // empty' "$W/job.json")
+                : > "$W/ann.txt"
+                [ -z "$job" ] || gha "/check-runs/$job/annotations?per_page=100" | jq -r '.[]?.message // empty' > "$W/ann.txt"
+                d=$(decide "$W/job.json" "$W/ann.txt" "$W/run.json")
+                [ "$d" = 'done' ] || break
+              done
+              case "$d" in
+                rerun)
+                  curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+                    "$API/actions/runs/$id/rerun-failed-jobs" >/dev/null || die "cannot re-run run $id"
+                  echo "PR #$pr: re-ran the failed jobs of run $id (CI Gate green on $HEAD_SHA)."; break ;;
+                capped) echo "::error::PR #$pr: run $id is at attempt $RERUN_MAX_ATTEMPT; re-run it by hand."; bad=1; break ;;
+                'done') echo "PR #$pr: no Code Review run on $HEAD_SHA waits for CI Gate."; break ;;
+              esac
+              if [ "$(date +%s)" -ge "$deadline" ]; then
+                echo "::error::PR #$pr: run $id still finishing after ${RERUN_WAIT}s; re-run its failed jobs by hand."; bad=1; break
+              fi
+              sleep "$POLL"
+            done
+          done
+          exit "$bad"

@@ -106,9 +106,15 @@ def section_v(src):
           "V2 the header has the v5.16.1 entry and names this suite")
 
 
+# v5.17.0 (owner order 12-05 (4)): the limits are the chunk sizes, no longer
+# a refusal; fallback_fits is gone (code-review-v5170-tests.py N).
+V517 = False
+
+
 def section_l(oc):
-    check(env_int(oc, "FALLBACK_MAX_DIFF_BYTES") == 196608, "L1 FALLBACK_MAX_DIFF_BYTES is 196608")
-    check(env_int(oc, "FALLBACK_MAX_FILES_BYTES") == 16384, "L2 FALLBACK_MAX_FILES_BYTES is 16384")
+    d, f = ("GPU_CHUNK_BYTES", "GPU_CHUNK_FILES_BYTES") if V517 else ("FALLBACK_MAX_DIFF_BYTES", "FALLBACK_MAX_FILES_BYTES")
+    check(env_int(oc, d) == 196608, f"L1 {d} is 196608")
+    check(env_int(oc, f) == 16384, f"L2 {f} is 16384")
     check(env_int(oc, "SERVE_TRIES") == 3, "L3 SERVE_TRIES is 3")
     check(env_int(oc, "SERVE_WAIT") == 20, "L4 SERVE_WAIT is 20")
 
@@ -116,6 +122,9 @@ def section_l(oc):
 def section_m(oc):
     code = "\n".join(l for l in oc.split("\n") if not l.lstrip().startswith("#"))
     check("64k" not in code, "M1 no line of the opencode job's code names a 64k-token context")
+    if V517:
+        print("skip M2-M3 (v5.17.0: no size refusal)")
+        return
     ff = fn(oc, "fallback_fits")
     check(ff.count("one model slot's context") == 2, "M2 both size refusals name the model slot's context")
     check(ff.count("failing closed, nothing is posted") >= 4, "M3 every refusal still fails closed")
@@ -151,6 +160,9 @@ def section_r(oc):
 
 
 def section_z(oc):
+    if V517:
+        print("skip Z (v5.17.0: no size refusal; code-review-v5170-tests.py N)")
+        return
     ff = fn(oc, "fallback_fits")
     lim_d, lim_f = env_int(oc, "FALLBACK_MAX_DIFF_BYTES"), env_int(oc, "FALLBACK_MAX_FILES_BYTES")
     small = "diff --git a/x.go b/x.go\n+ok\n"
@@ -186,6 +198,8 @@ def main():
         fatal(f"no workflow at {WORKFLOW}")
     src = WORKFLOW.read_text()
     oc = job(src, "review-opencode")
+    global V517
+    V517 = re.match(r"# code-review-template: v5\.(1[7-9]|[2-9]\d)\.\d+ ", src) is not None
     section_v(src)
     section_l(oc)
     section_m(oc)

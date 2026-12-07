@@ -118,6 +118,18 @@ def ctx(server=GH, fork=False, result="success", agent="codex", ran="true", unav
                 "agent": agent, "model": "m", "codex_ran": ran, "codex_unavailable": unavailable, "round": "1"}}}}
 
 
+def V517(src):
+    """v5.17.0 moved the fallback out of review-opencode: the GPU reviews
+    first and code-review-claude.yml files the fallback verdict. Sections C, E,
+    T, P, Z and H are superseded by code-review-v5170-tests.py (Z's size
+    refusal is removed by the owner order) and apply only below it."""
+    return re.match(r"# code-review-template: v5\.(1[7-9]|[2-9]\d)\.\d+ ", src) is not None
+
+
+def skip(ok, what):
+    print("skip " + what + " (v5.17.0: code-review-v5170-tests.py)")
+
+
 def runs(ev, cond, c):
     return ev["truthy"](ev["evaluate"](cond, c, True)[0])
 
@@ -150,19 +162,22 @@ def section_a_f_b(src, ev):
     check(re.search(r"\n    runs-on: qwen  # CUSTOMIZE: [^\n]*# self-hosted: ", "\n" + oc) is not None,
           "F3 review-opencode stays on `runs-on: qwen` with its CUSTOMIZE and self-hosted waivers")
     check(re.search(r"\$\{\{\s*secrets\.", oc) is None, "F4 review-opencode reads no secret")
+    v517 = V517(src)
 
-    mode = once(r"\n      MODE: ([^\n]*)", "\n" + oc, "MODE")
+    if v517:
+        print("skip B1-B4 (v5.17.0: no MODE; the GPU runs first and the fallback is review-claude-post, code-review-v5170-tests.py)")
+    mode = "" if v517 else once(r"\n      MODE: ([^\n]*)", "\n" + oc, "MODE")
     want = {("success", "false", GH): "prereview", ("success", "true", GH): "prereview",
             ("failure", "false", GH): "prereview", ("failure", "true", GH): "fallback",
             ("failure", "true", GITEA): "prereview", ("cancelled", "true", GH): "prereview"}
     bad = [(k, value(ev, mode, ctx(result=k[0], unavailable=k[1], server=k[2])))
-           for k in want if value(ev, mode, ctx(result=k[0], unavailable=k[1], server=k[2])) != want[k]]
+           for k in want if not v517 and value(ev, mode, ctx(result=k[0], unavailable=k[1], server=k[2])) != want[k]]
     check(not bad, f"B1 MODE is fallback only for a red codex job with codex_unavailable on GitHub ({bad})")
-    check(runs(ev, cond, ctx(result="failure", ran="false", unavailable="true")),
+    (check if not v517 else skip)(runs(ev, cond, ctx(result="failure", ran="false", unavailable="true")),
           "B2 a red codex job with Codex unavailable runs the fallback even when codex never ran")
-    check(not runs(ev, cond, ctx(result="failure", ran="false", unavailable="false")),
+    (check if not v517 else skip)(not runs(ev, cond, ctx(result="failure", ran="false", unavailable="false")),
           "B3 a red codex job that never ran Codex, and is not unavailable, runs nothing")
-    check(not runs(ev, cond, ctx(result="failure", ran="false", unavailable="true", server=GITEA)),
+    (check if not v517 else skip)(not runs(ev, cond, ctx(result="failure", ran="false", unavailable="true", server=GITEA)),
           "B4 Gitea has no fallback")
 
     rv = job(src, "review")
@@ -176,6 +191,9 @@ def section_a_f_b(src, ev):
     calls = re.findall(r"unavailable_text ([^;\n|&]*)", rv)
     check(calls and all("codex.log" not in c and "findings" not in c for c in calls),
           f"B7 the unavailability text is read only from root logs, never codex.log ({calls})")
+    if v517:
+        print("skip B8-B9 (v5.17.0: the fallback post is review-claude-post's, code-review-v5170-tests.py P)")
+        return
     post = step(oc, "Post the opencode review")
     fb = post[post.find("# FALLBACK"):]
     check(fb.find("standing=$(decided") >= 0 and fb.find("standing=$(decided") < fb.find('api POST "/pulls/$PR_NUM/reviews"'),
@@ -484,7 +502,7 @@ def section_k(src, ev):
 
 def section_x(src):
     rv = job(src, "review")
-    m = once(r"\[ \"\$FORGE\" = github \] &&\n\s+! jq -e '([^\n]*)' <<<\"\$mine\" >/dev/null; then\n\s+: > \"\$WORK/fallback-approved\"",
+    m = once(r"\[ \"\$FORGE\" = github \] (?:&& \[ \"\$\{frontier:-1\}\" = 1 \] )?&&\n\s+! jq -e '([^\n]*)' <<<\"\$mine\" >/dev/null; then\n\s+(?:: > \"\$WORK/fallback-approved\"|why=\"it is a GPU approval)",
              rv, "the fallback-approval test")
     sha = "a" * 40
     fb = {"state": "APPROVED", "body": f"<!-- codex-review:verdict head={sha} round=2 -->\n<!-- opencode-review:verdict head={sha} -->\n## Fallback review: APPROVED\n"}
@@ -500,7 +518,8 @@ def section_x(src):
         check((r.returncode == 0) == codex_has,
               f"X1 {name}: {'reused (skip=reviewed)' if codex_has else 'Codex reviews the head'} (jq rc={r.returncode})")
     cu = fn(rv, "codex_unavailable")
-    for has_fb in (True, False):
+    v5170 = '"$WORK/fallback-approved"' not in src
+    for has_fb in ((False,) if v5170 else (True, False)):
         with tempfile.TemporaryDirectory() as d:
             if has_fb:
                 pathlib.Path(d, "fallback-approved").touch()
@@ -513,8 +532,11 @@ def section_x(src):
         else:
             check("RETURNED" in out and "skip=" not in o and "unavailable=true" in o,
                   "X3 Codex unavailable on any other head: unchanged (the caller dies, the fallback runs)")
+    if v5170:
+        print("skip X2 Codex unavailable on a fallback-approved head: the approval stands (v5.17.0, B4: no GPU approval stands in; code-review-v5170p1-tests.py C2, C4)")
+        print("skip X4 the posting step posts nothing on a fallback-approved head (v5.17.0, B4: the path is gone; code-review-v5170p1-tests.py C1)")
     post = step(rv, "Post the verdict")
-    check(post.find('[ -e "$WORK/fallback-approved" ] && [ -s "$WORK/codex-unavailable" ]') < post.find('if [ "$NOCODE" = true ]; then'),
+    v5170 or check(post.find('[ -e "$WORK/fallback-approved" ] && [ -s "$WORK/codex-unavailable" ]') < post.find('if [ "$NOCODE" = true ]; then'),
           "X4 the posting step posts nothing when the review step found Codex unavailable on a fallback-approved head")
     head = src.split("\njobs:\n")[0]
     entry = head[head.find("\n# v5.15.0 ("):head.find("\n# v5.14.8 (")]
@@ -529,15 +551,13 @@ def main():
     ev = load_ev()
     section_v(src)
     section_a_f_b(src, ev)
-    section_c(src)
-    section_e(src)
-    section_o(src)
-    section_u(src)
-    section_t(src)
-    section_p(src)
-    section_z(src)
-    section_r(src)
-    section_h(src)
+    later = V517(src)
+    for name, sec in (("C", section_c), ("E", section_e), ("O", section_o), ("U", section_u), ("T", section_t),
+                      ("P", section_p), ("Z", section_z), ("R", section_r), ("H", section_h)):
+        if later and name in "CETPZH":
+            print(f"skip section {name} (v5.17.0: code-review-v5170-tests.py)")
+        else:
+            sec(src)
     section_k(src, ev)
     section_x(src)
     print(f"{'ALL PASS (code-review v5.15.0)' if not FAILS else f'{len(FAILS)} FAILED'}")
