@@ -608,3 +608,102 @@ func TestBuildImageKeepsTheTokenOffTheCommandLine(t *testing.T) {
 		t.Fatalf("a build without credentials carried a payload: %q", got)
 	}
 }
+
+// TestBuildImagePassesTheAptProxy stands a shell script in for docker and
+// checks that a runner's apt cache reaches the build as the APT_PROXY build
+// arg, and that a build with no cache passes no such arg at all.
+func TestBuildImagePassesTheAptProxy(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skipf("no shell to stand in for docker: %v", err)
+	}
+	bin := t.TempDir()
+	argv := filepath.Join(bin, "argv")
+	fake := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argv + "\n"
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv(moduleAuthEnv, "")
+	for _, k := range moduleAuthVars {
+		t.Setenv(k, "")
+	}
+
+	const proxy = "http://apt-cache.example:3142"
+	t.Setenv("DEVCACHE_APT_PROXY", proxy)
+	if err := buildImage(t.Context(), "quicraft-bench-quicraft", "quicraft/Dockerfile", "/repo"); err != nil {
+		t.Fatalf("buildImage: %v", err)
+	}
+	args, _ := os.ReadFile(argv)
+	if !strings.Contains(string(args), "--build-arg\nAPT_PROXY="+proxy+"\n") {
+		t.Fatalf("the apt proxy was not passed as a build arg:\n%s", args)
+	}
+	if !strings.HasSuffix(string(args), "\n/repo\n") {
+		t.Fatalf("the build context is not the last argument:\n%s", args)
+	}
+
+	t.Setenv("DEVCACHE_APT_PROXY", "")
+	if err := buildImage(t.Context(), "quicraft-bench-etcd", "etcd/Dockerfile", "/repo"); err != nil {
+		t.Fatalf("buildImage without an apt proxy: %v", err)
+	}
+	args, _ = os.ReadFile(argv)
+	if strings.Contains(string(args), "APT_PROXY") {
+		t.Fatalf("a build with no apt proxy passed one:\n%s", args)
+	}
+}
+
+// TestDockerfilesTakeTheAptProxy reads every benchmark Dockerfile and checks
+// that each RUN calling apt-get declares ARG APT_PROXY earlier in its stage,
+// points apt at it in the same RUN, and removes that setting before the layer
+// ends, so the proxy never stays in the image.
+func TestDockerfilesTakeTheAptProxy(t *testing.T) {
+	for _, sys := range knownSystems {
+		t.Run(sys, func(t *testing.T) {
+			path := filepath.Join("..", "..", sys, "Dockerfile")
+			body, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read %s: %v", path, err)
+			}
+			// Fold continuation lines so each instruction is one string.
+			var instrs []string
+			var cur strings.Builder
+			for _, line := range strings.Split(string(body), "\n") {
+				trimmed := strings.TrimSpace(line)
+				if cur.Len() == 0 && (trimmed == "" || strings.HasPrefix(trimmed, "#")) {
+					continue
+				}
+				if strings.HasSuffix(trimmed, "\\") {
+					cur.WriteString(strings.TrimSuffix(trimmed, "\\") + " ")
+					continue
+				}
+				cur.WriteString(trimmed)
+				instrs = append(instrs, cur.String())
+				cur.Reset()
+			}
+
+			aptRuns := 0
+			argInStage := false
+			for _, in := range instrs {
+				switch {
+				case strings.HasPrefix(in, "FROM "):
+					argInStage = false
+				case in == "ARG APT_PROXY" || strings.HasPrefix(in, "ARG APT_PROXY="):
+					argInStage = true
+				case strings.HasPrefix(in, "RUN ") && strings.Contains(in, "apt-get"):
+					aptRuns++
+					if !argInStage {
+						t.Errorf("%s: RUN calls apt-get with no ARG APT_PROXY before it in its stage:\n%s", path, in)
+					}
+					if !strings.Contains(in, `Acquire::http::Proxy \"$APT_PROXY\"`) {
+						t.Errorf("%s: RUN calls apt-get without setting Acquire::http::Proxy from $APT_PROXY:\n%s", path, in)
+					}
+					if !strings.Contains(in, "rm -f /etc/apt/apt.conf.d/01proxy") {
+						t.Errorf("%s: RUN leaves the apt proxy setting in the image:\n%s", path, in)
+					}
+				}
+			}
+			if aptRuns == 0 {
+				t.Fatalf("%s: no RUN calls apt-get; the check would pass vacuously", path)
+			}
+		})
+	}
+}
