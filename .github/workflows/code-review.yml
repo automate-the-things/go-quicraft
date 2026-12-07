@@ -3603,7 +3603,7 @@ jobs:
           install -m 0600 -o 1000 -g 1000 "$CODEX_COPY" "$CODEX_JOB_HOME/auth.json"
           echo "codex gets a per-job login without the refresh token, valid until $(date -u -d "@$exp" +%FT%TZ)."
 
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.guard.outputs.requested == 'true' && steps.guard.outputs.skip == '' && steps.guard.outputs.nocode != 'true'
         with:
           ref: ${{ github.event.pull_request.head.sha }}
@@ -4602,7 +4602,7 @@ jobs:
       # v5.17.0 (owner order 12-05 (5)): the usage line, for the fleet rollup.
       - name: Keep the Codex review's usage line
         if: always() && github.server_url == 'https://github.com' && steps.post.outcome == 'success'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: review-usage-codex-${{ github.run_id }}-${{ github.run_attempt }}
           path: /tmp/review-usage-codex/usage.txt
@@ -5863,7 +5863,7 @@ jobs:
           echo "draft=$(jq -r '.draft // false' <<<"$pr")" >> "$GITHUB_OUTPUT"
           echo "Reviewing $EVENT_SHA as $REVIEWER with $MODEL ($(opencode --version))."
 
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.guard.outputs.requested == 'true' && steps.guard.outputs.skip == ''
         with:
           ref: ${{ github.event.pull_request.head.sha }}
@@ -6186,7 +6186,7 @@ jobs:
       # v5.17.0 (owner order 12-05 (5)): the usage line, for the fleet rollup.
       - name: Keep the review's usage line
         if: always() && github.server_url == 'https://github.com' && steps.guard.outputs.requested == 'true'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: review-usage-gpu-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.USAGE_DIR }}/usage.txt
