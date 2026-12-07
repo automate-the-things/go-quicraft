@@ -341,7 +341,9 @@ SITES = (
      'if [ "$head" != "$EVENT_SHA" ]', "skip=draft"),
     # v5.15.0: the post step branches on MODE right after its draft check.
     ("review-opencode", 'posting nothing."; touch "$WORK/verdict"; exit 0\n          fi\n',
-     'if [ "$MODE" = prereview ]; then', None),
+     ('if [ "$MODE" = prereview ]; then',
+      # v5.17.0: no MODE; the post reads the verdict next.
+      'event=$(cat "$WORK/event" 2>/dev/null || true)'), None),
 )
 
 
@@ -351,7 +353,7 @@ def draft_line(text, before, after):
     if i < 0:
         return None
     rest = text[i + len(before):]
-    j = rest.find(after)
+    j = next((k for k in (rest.find(a) for a in ((after,) if isinstance(after, str) else after)) if k >= 0), -1)
     if j < 0:
         return None
     lines = [l.strip() for l in rest[:j].splitlines() if l.strip() and not l.strip().startswith("#")]
