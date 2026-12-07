@@ -8,6 +8,7 @@ import (
 const (
 	kindRequire = "require"
 	kindReplace = "replace"
+	kindTool    = "tool"
 )
 
 // directive is one require or replace line of a go.mod file.
@@ -115,6 +116,11 @@ func parseDirective(file string, lineNo int, text, kind string, args []string) (
 		if len(right) == 2 {
 			d.NewVersion = right[1]
 		}
+	case kindTool:
+		if len(args) != 1 {
+			return d, false, bad
+		}
+		d.Path = args[0]
 	default:
 		return d, false, nil
 	}

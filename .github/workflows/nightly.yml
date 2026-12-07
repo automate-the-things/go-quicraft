@@ -229,7 +229,7 @@ jobs:
       # deps-check runs govulncheck on every module, and GitHub-hosted runners
       # bake none of the analysis tools. Same pin as scripts/tool-pins.sh.
       - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@v1.8.0
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
 
       # The same `make deps-check` a developer runs. It walks every go.mod in
       # the tree and exempts a lagging module only when its require line

@@ -12,20 +12,21 @@
 # checksum database verifies the module they are built from.
 
 # The Go toolchain: the version go.mod names, pinned by index digest.
-GO_IMAGE=golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf
+GO_IMAGE=golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
 
 # The golangci-lint version. Every literal pin in the CI workflows and
 # devcontainer Dockerfiles must match it (check-tool-versions enforces this).
-GOLANGCI_VERSION=v2.14.0
+GOLANGCI_VERSION=v2.15.0
 # The workflow linter `make lint` runs over .github/workflows.
 ACTIONLINT_VERSION=v1.7.12
 GOSEC_VERSION=v2.30.0
 # gosec is built against this x/tools: the v0.49.0 its go.mod names cannot read
 # the export data (version 5) Go 1.27 writes, so every import fails to type-check.
 XTOOLS_VERSION=v0.52.0
-# gosec v2.30.0 names golang.org/x/net v0.61.0 (CVE-2026-78661); its build module raises it.
-XNET_VERSION=v0.62.0
-GOVULNCHECK_VERSION=v1.8.0
+# gosec v2.30.0 names golang.org/x/net v0.61.0 (CVE-2026-78661); its build module raises it
+# to the version go.mod requires.
+XNET_VERSION=v0.63.0
+GOVULNCHECK_VERSION=v1.10.0
 # The editor's language server: only the devcontainer's dev stage installs it.
 GOPLS_VERSION=v0.24.0
 
