@@ -1,4 +1,4 @@
-# automerge v13.7: restarts a pull_request CI run that ci.yml's preflight held
+# automerge v13.8: restarts a pull_request CI run that ci.yml's preflight held
 # (ci-template v1.67 and later) once the hold has cleared. That is its only
 # job. It merges nothing: on GitHub the Main ruleset and GitHub's squash
 # auto-merge merge a PR (sdlc.md §3). The file name and the workflow name
@@ -11,6 +11,10 @@
 # their own (ci.yml `ready_for_review` and `synchronize`). The job runs on
 # github.com only, from the base branch's definition, checks out nothing and
 # runs no PR code. It reads no secret and no repository variable.
+#
+# automerge v13.8 (2026-12-05): a completed run that names no PR and matches no
+# open PR now posts its notice instead of failing. `grep -c` exits 1 on zero
+# matches, which ended the step under the runner's `bash -e`.
 #
 # automerge v13.7 (2026-12-01, the Codex review of the ci-template rollout
 # PRs, and the owner's retirement of the private-forge merge path): (a) the
@@ -136,7 +140,10 @@ jobs:
                 echo "::warning::$why: the open pull requests could not be read; push or re-run CI by hand"
                 exit 0
               fi
-              count=$(grep -c . <<<"$prs")
+              # v13.8: grep -c exits 1 when it counts 0 lines, and the step runs
+              # under bash -e: a run that matches no open PR failed the job
+              # before its notice.
+              count=$(grep -c . <<<"$prs" || true)
               if [ "$count" != 1 ]; then
                 echo "::notice::$why: it names no pull request and $count open pull requests have head $HEAD_BRANCH at $HEAD_SHA; nothing to restart"
                 exit 0
