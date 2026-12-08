@@ -601,8 +601,10 @@ func TestBuildImageKeepsTheTokenOffTheCommandLine(t *testing.T) {
 		t.Fatalf("buildImage without credentials: %v", err)
 	}
 	args, _ = os.ReadFile(argv)
-	if strings.Contains(string(args), "--secret") {
-		t.Fatalf("a build without credentials asked for a secret:\n%s", args)
+	// Only the credentials secret is checked: the runner's apt cache, when
+	// DEVCACHE_APT_PROXY is set, is a secret of its own.
+	if strings.Contains(string(args), "id=gomodauth") {
+		t.Fatalf("a build without credentials asked for the credentials secret:\n%s", args)
 	}
 	if got, _ := os.ReadFile(payload); len(got) != 0 {
 		t.Fatalf("a build without credentials carried a payload: %q", got)
@@ -610,8 +612,9 @@ func TestBuildImageKeepsTheTokenOffTheCommandLine(t *testing.T) {
 }
 
 // TestBuildImagePassesTheAptProxy stands a shell script in for docker and
-// checks that a runner's apt cache reaches the build as the APT_PROXY build
-// arg, and that a build with no cache passes no such arg at all.
+// checks that a runner's apt cache reaches the build as the apt_proxy BuildKit
+// secret read from DEVCACHE_APT_PROXY, never as a build arg or a value on the
+// command line, and that a build with no cache asks for no such secret.
 func TestBuildImagePassesTheAptProxy(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skipf("no shell to stand in for docker: %v", err)
@@ -661,9 +664,10 @@ func TestBuildImagePassesTheAptProxy(t *testing.T) {
 }
 
 // TestDockerfilesTakeTheAptProxy reads every benchmark Dockerfile and checks
-// that each RUN calling apt-get declares ARG APT_PROXY earlier in its stage,
-// points apt at it in the same RUN, and removes that setting before the layer
-// ends, so the proxy never stays in the image.
+// that no proxy is declared as an ARG (the image history records build args),
+// that each RUN calling apt-get mounts the apt_proxy BuildKit secret and points
+// apt at /run/secrets/apt_proxy in that same RUN, and that it removes that
+// setting before the layer ends, so the proxy never stays in the image.
 func TestDockerfilesTakeTheAptProxy(t *testing.T) {
 	for _, sys := range knownSystems {
 		t.Run(sys, func(t *testing.T) {

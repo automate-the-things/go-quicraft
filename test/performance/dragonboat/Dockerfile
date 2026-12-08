@@ -21,10 +21,11 @@ RUN CGO_ENABLED=1 go test -tags=benchmark -c -o /build/benchmark.test .
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim
 
-# APT_PROXY is the runner's apt cache, when it has one; the setting is removed
+# The runner's apt cache, when it has one, arrives as a BuildKit secret for
+# this RUN only, so it never enters the image history; the setting is removed
 # in the same layer so it never stays in the image.
-ARG APT_PROXY
-RUN if [ -n "$APT_PROXY" ]; then echo "Acquire::http::Proxy \"$APT_PROXY\";" > /etc/apt/apt.conf.d/01proxy; fi && \
+RUN --mount=type=secret,id=apt_proxy \
+    if [ -s /run/secrets/apt_proxy ]; then echo "Acquire::http::Proxy \"$(cat /run/secrets/apt_proxy)\";" > /etc/apt/apt.conf.d/01proxy; fi && \
     apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
     rm -f /etc/apt/apt.conf.d/01proxy && \
