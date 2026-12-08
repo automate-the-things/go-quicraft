@@ -4458,6 +4458,15 @@ jobs:
             echo "PR $PR_NUM is a draft; the factory arms it when it is marked ready."
             exit 0
           fi
+          # LOCAL (#1202, ruling 1877): a Dependabot PR (author dependabot[bot]
+          # or a dependabot/ head branch) needs no review, so an approval here
+          # would land it with nobody involved. It is never armed, queued or
+          # merged here; its branch lands through the maintenance row.
+          if [ "$(jq -r '.user.login // empty' <<<"$pr")" = 'dependabot[bot]' ] ||
+             [[ "$(jq -r '.head.ref // empty' <<<"$pr")" == dependabot/* ]]; then
+            echo "PR $PR_NUM is a Dependabot PR; the review never arms, queues or merges it (ruling 1877): its branch lands through the row."
+            exit 0
+          fi
           # v5.12.16: a hold label is never armed or merged here, whatever
           # GitHub reads. v5.14.4 (owner decision 12-01): `needs-owner` is the
           # only hold; no other label holds anything.
