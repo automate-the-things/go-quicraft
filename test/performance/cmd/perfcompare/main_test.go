@@ -634,8 +634,17 @@ func TestBuildImagePassesTheAptProxy(t *testing.T) {
 		t.Fatalf("buildImage: %v", err)
 	}
 	args, _ := os.ReadFile(argv)
-	if !strings.Contains(string(args), "--build-arg\nAPT_PROXY="+proxy+"\n") {
-		t.Fatalf("the apt proxy was not passed as a build arg:\n%s", args)
+	// The proxy reaches the build as a BuildKit secret read from the
+	// environment, so neither its name as a build arg nor its value is
+	// in the argv (and so in the image history).
+	if !strings.Contains(string(args), "--secret\nid=apt_proxy,env=DEVCACHE_APT_PROXY\n") {
+		t.Fatalf("the apt proxy was not passed as a build secret:\n%s", args)
+	}
+	if strings.Contains(string(args), "--build-arg") {
+		t.Fatalf("the build passed a build arg:\n%s", args)
+	}
+	if strings.Contains(string(args), "APT_PROXY=") || strings.Contains(string(args), proxy) {
+		t.Fatalf("the apt proxy value is in the docker argv:\n%s", args)
 	}
 	if !strings.HasSuffix(string(args), "\n/repo\n") {
 		t.Fatalf("the build context is not the last argument:\n%s", args)
@@ -646,7 +655,7 @@ func TestBuildImagePassesTheAptProxy(t *testing.T) {
 		t.Fatalf("buildImage without an apt proxy: %v", err)
 	}
 	args, _ = os.ReadFile(argv)
-	if strings.Contains(string(args), "APT_PROXY") {
+	if strings.Contains(string(args), "apt_proxy") || strings.Contains(string(args), "APT_PROXY") {
 		t.Fatalf("a build with no apt proxy passed one:\n%s", args)
 	}
 }
@@ -681,20 +690,20 @@ func TestDockerfilesTakeTheAptProxy(t *testing.T) {
 			}
 
 			aptRuns := 0
-			argInStage := false
 			for _, in := range instrs {
 				switch {
-				case strings.HasPrefix(in, "FROM "):
-					argInStage = false
-				case in == "ARG APT_PROXY" || strings.HasPrefix(in, "ARG APT_PROXY="):
-					argInStage = true
+				case strings.HasPrefix(in, "ARG ") && strings.Contains(strings.ToUpper(in), "PROXY"):
+					t.Errorf("%s: a proxy is declared as a build arg, which the image history records:\n%s", path, in)
 				case strings.HasPrefix(in, "RUN ") && strings.Contains(in, "apt-get"):
 					aptRuns++
-					if !argInStage {
-						t.Errorf("%s: RUN calls apt-get with no ARG APT_PROXY before it in its stage:\n%s", path, in)
+					if !strings.HasPrefix(in, "RUN --mount=type=secret,id=apt_proxy ") {
+						t.Errorf("%s: RUN calls apt-get without mounting the apt_proxy secret:\n%s", path, in)
 					}
-					if !strings.Contains(in, `Acquire::http::Proxy \"$APT_PROXY\"`) {
-						t.Errorf("%s: RUN calls apt-get without setting Acquire::http::Proxy from $APT_PROXY:\n%s", path, in)
+					if !strings.Contains(in, "/run/secrets/apt_proxy") {
+						t.Errorf("%s: RUN calls apt-get without reading /run/secrets/apt_proxy:\n%s", path, in)
+					}
+					if strings.Contains(in, "$APT_PROXY") {
+						t.Errorf("%s: RUN still reads the proxy from $APT_PROXY:\n%s", path, in)
 					}
 					if !strings.Contains(in, "rm -f /etc/apt/apt.conf.d/01proxy") {
 						t.Errorf("%s: RUN leaves the apt proxy setting in the image:\n%s", path, in)
