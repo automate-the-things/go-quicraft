@@ -224,7 +224,7 @@ jobs:
     name: Code Review (claude)
     needs: wait
     if: needs.wait.outputs.state == 'review'
-    runs-on: [self-hosted, linux, x64, claude]  # CUSTOMIZE: the Claude review pool's labels # self-hosted: hardware: Infra's dedicated Claude review pool, the one runner pool with the review executor's socket; ci.yml (ruling 1007) keeps credential: for codex
+    runs-on: claude  # CUSTOMIZE: the Claude review pool's label # self-hosted: hardware: Infra's dedicated Claude review pool, the one runner pool with the review executor's socket; ci.yml (ruling 1007) keeps credential: for codex
     permissions:
       contents: read
       pull-requests: read
@@ -390,7 +390,7 @@ jobs:
       && (needs.review-claude.outputs.verdict == 'APPROVE'
       || needs.review-claude.outputs.verdict == 'REQUEST_CHANGES'
       || needs.review-claude.outputs.verdict == 'none')
-    runs-on: [self-hosted, linux, x64, claude]  # CUSTOMIZE: the Claude review pool's labels # self-hosted: hardware: Infra's dedicated Claude review pool, where the reviewer token is mounted for this job; ci.yml (ruling 1007) keeps credential: for codex
+    runs-on: claude  # CUSTOMIZE: the Claude review pool's label # self-hosted: hardware: Infra's dedicated Claude review pool, where the reviewer token is mounted for this job; ci.yml (ruling 1007) keeps credential: for codex
     permissions: {}
     timeout-minutes: 10
     outputs:
