@@ -8,7 +8,10 @@ self-hosted-runner:
     # (workflows/code-review.yml): Codex reviews on `codex`, the advisory
     # opencode review on `qwen` (CUSTOMIZE). Only ci.yml's preflight job names
     # `bigdisk`, the self-hosted bigdisk pool, and only on github.com
-    # (ci-template v1.49). Every other job runs on GitHub-hosted ubuntu-latest.
+    # (ci-template v1.49). The fallback review (workflows/code-review-claude.yml)
+    # runs on `claude`, its dedicated review pool. Every other job runs on
+    # GitHub-hosted ubuntu-latest.
     - codex
     - qwen
     - bigdisk
+    - claude
