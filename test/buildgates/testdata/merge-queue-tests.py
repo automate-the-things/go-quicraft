@@ -69,7 +69,7 @@ def automerge_checks():
           and "github.event.workflow_run.event == 'pull_request'" in rj.group(1)
           and "format('ci-run-{0}', github.event.workflow_run.id)" in am,
           "M22c v13.6: a completed pull_request CI run reaches the restart, in a concurrency group of its own")
-    check(re.match(r"# automerge v13\.7\b", am) is not None and rj is not None
+    check(re.match(r"# automerge v13\.[7-9]\b", am) is not None and rj is not None
           and "HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}" in rj.group(1)
           and rj.group(1).index('newest=$(latest)') < rj.group(1).index("actions/runs/$id/rerun"),
           "M22d v13.7: the restart lists the head's CI runs before any re-run and reads the run's branch through env")
