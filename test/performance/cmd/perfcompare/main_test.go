@@ -601,10 +601,122 @@ func TestBuildImageKeepsTheTokenOffTheCommandLine(t *testing.T) {
 		t.Fatalf("buildImage without credentials: %v", err)
 	}
 	args, _ = os.ReadFile(argv)
-	if strings.Contains(string(args), "--secret") {
-		t.Fatalf("a build without credentials asked for a secret:\n%s", args)
+	// Only the credentials secret is checked: the runner's apt cache, when
+	// DEVCACHE_APT_PROXY is set, is a secret of its own.
+	if strings.Contains(string(args), "id=gomodauth") {
+		t.Fatalf("a build without credentials asked for the credentials secret:\n%s", args)
 	}
 	if got, _ := os.ReadFile(payload); len(got) != 0 {
 		t.Fatalf("a build without credentials carried a payload: %q", got)
+	}
+}
+
+// TestBuildImagePassesTheAptProxy stands a shell script in for docker and
+// checks that a runner's apt cache reaches the build as the apt_proxy BuildKit
+// secret read from DEVCACHE_APT_PROXY, never as a build arg or a value on the
+// command line, and that a build with no cache asks for no such secret.
+func TestBuildImagePassesTheAptProxy(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skipf("no shell to stand in for docker: %v", err)
+	}
+	bin := t.TempDir()
+	argv := filepath.Join(bin, "argv")
+	fake := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argv + "\n"
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv(moduleAuthEnv, "")
+	for _, k := range moduleAuthVars {
+		t.Setenv(k, "")
+	}
+
+	const proxy = "http://apt-cache.example:3142"
+	t.Setenv("DEVCACHE_APT_PROXY", proxy)
+	if err := buildImage(t.Context(), "quicraft-bench-quicraft", "quicraft/Dockerfile", "/repo"); err != nil {
+		t.Fatalf("buildImage: %v", err)
+	}
+	args, _ := os.ReadFile(argv)
+	// The proxy reaches the build as a BuildKit secret read from the
+	// environment, so neither its name as a build arg nor its value is
+	// in the argv (and so in the image history).
+	if !strings.Contains(string(args), "--secret\nid=apt_proxy,env=DEVCACHE_APT_PROXY\n") {
+		t.Fatalf("the apt proxy was not passed as a build secret:\n%s", args)
+	}
+	if strings.Contains(string(args), "--build-arg") {
+		t.Fatalf("the build passed a build arg:\n%s", args)
+	}
+	if strings.Contains(string(args), "APT_PROXY=") || strings.Contains(string(args), proxy) {
+		t.Fatalf("the apt proxy value is in the docker argv:\n%s", args)
+	}
+	if !strings.HasSuffix(string(args), "\n/repo\n") {
+		t.Fatalf("the build context is not the last argument:\n%s", args)
+	}
+
+	t.Setenv("DEVCACHE_APT_PROXY", "")
+	if err := buildImage(t.Context(), "quicraft-bench-etcd", "etcd/Dockerfile", "/repo"); err != nil {
+		t.Fatalf("buildImage without an apt proxy: %v", err)
+	}
+	args, _ = os.ReadFile(argv)
+	if strings.Contains(string(args), "apt_proxy") || strings.Contains(string(args), "APT_PROXY") {
+		t.Fatalf("a build with no apt proxy passed one:\n%s", args)
+	}
+}
+
+// TestDockerfilesTakeTheAptProxy reads every benchmark Dockerfile and checks
+// that no proxy is declared as an ARG (the image history records build args),
+// that each RUN calling apt-get mounts the apt_proxy BuildKit secret and points
+// apt at /run/secrets/apt_proxy in that same RUN, and that it removes that
+// setting before the layer ends, so the proxy never stays in the image.
+func TestDockerfilesTakeTheAptProxy(t *testing.T) {
+	for _, sys := range knownSystems {
+		t.Run(sys, func(t *testing.T) {
+			path := filepath.Join("..", "..", sys, "Dockerfile")
+			body, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read %s: %v", path, err)
+			}
+			// Fold continuation lines so each instruction is one string.
+			var instrs []string
+			var cur strings.Builder
+			for _, line := range strings.Split(string(body), "\n") {
+				trimmed := strings.TrimSpace(line)
+				if cur.Len() == 0 && (trimmed == "" || strings.HasPrefix(trimmed, "#")) {
+					continue
+				}
+				if strings.HasSuffix(trimmed, "\\") {
+					cur.WriteString(strings.TrimSuffix(trimmed, "\\") + " ")
+					continue
+				}
+				cur.WriteString(trimmed)
+				instrs = append(instrs, cur.String())
+				cur.Reset()
+			}
+
+			aptRuns := 0
+			for _, in := range instrs {
+				switch {
+				case strings.HasPrefix(in, "ARG ") && strings.Contains(strings.ToUpper(in), "PROXY"):
+					t.Errorf("%s: a proxy is declared as a build arg, which the image history records:\n%s", path, in)
+				case strings.HasPrefix(in, "RUN ") && strings.Contains(in, "apt-get"):
+					aptRuns++
+					if !strings.HasPrefix(in, "RUN --mount=type=secret,id=apt_proxy ") {
+						t.Errorf("%s: RUN calls apt-get without mounting the apt_proxy secret:\n%s", path, in)
+					}
+					if !strings.Contains(in, "/run/secrets/apt_proxy") {
+						t.Errorf("%s: RUN calls apt-get without reading /run/secrets/apt_proxy:\n%s", path, in)
+					}
+					if strings.Contains(in, "$APT_PROXY") {
+						t.Errorf("%s: RUN still reads the proxy from $APT_PROXY:\n%s", path, in)
+					}
+					if !strings.Contains(in, "rm -f /etc/apt/apt.conf.d/01proxy") {
+						t.Errorf("%s: RUN leaves the apt proxy setting in the image:\n%s", path, in)
+					}
+				}
+			}
+			if aptRuns == 0 {
+				t.Fatalf("%s: no RUN calls apt-get; the check would pass vacuously", path)
+			}
+		})
 	}
 }

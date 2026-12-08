@@ -447,6 +447,14 @@ func buildImage(ctx context.Context, image, dockerfile, root string) error {
 	} else {
 		fmt.Println("  module credentials: none; github.com/jeremyhahn/* resolves from the public proxy only")
 	}
+	// A runner with an apt cache names it here; off the runners it is unset
+	// and the build fetches packages directly, as it always has. It goes in
+	// as a BuildKit secret read from the environment (already in env), not
+	// a build arg, so the image history never records it.
+	if os.Getenv("DEVCACHE_APT_PROXY") != "" {
+		args = append(args, "--secret", "id=apt_proxy,env=DEVCACHE_APT_PROXY")
+		fmt.Println("  apt cache: via the runner's proxy")
+	}
 	cmd := exec.CommandContext(ctx, "docker", append(args, root)...)
 	cmd.Env = env
 	cmd.Stdout = os.Stdout

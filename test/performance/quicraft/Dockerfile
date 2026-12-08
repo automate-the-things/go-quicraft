@@ -20,7 +20,13 @@ RUN go test -c -tags=benchmark \
       -o /bench-quicraft .
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+# The runner's apt cache, when it has one, arrives as a BuildKit secret for
+# this RUN only, so it never enters the image history; the setting is removed
+# in the same layer so it never stays in the image.
+RUN --mount=type=secret,id=apt_proxy \
+    if [ -s /run/secrets/apt_proxy ]; then echo "Acquire::http::Proxy \"$(cat /run/secrets/apt_proxy)\";" > /etc/apt/apt.conf.d/01proxy; fi && \
+    apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
+    rm -f /etc/apt/apt.conf.d/01proxy && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /bench-quicraft /usr/local/bin/bench-quicraft
 
 # Host socket buffer limits are raised once for every engine by perfcompare
