@@ -22,6 +22,8 @@ with lib.sh's load_token and curl stubbed; nothing reaches the network.
      ends it the same way with no merge after it; nothing is ever read as
      "no queue".
   H. A hold label (v5.12.16) is still never armed, enqueued or merged.
+  D. LOCAL (#1202, ruling 1877): a Dependabot PR (author dependabot[bot] or a
+     dependabot/ head branch) is never armed, enqueued or merged.
 
 Run: python3 -I code-review-v5141-tests.py [workflow]
 """
@@ -92,10 +94,15 @@ BLOCK = "\n".join(l[10:] for l in _parts[1].split("\n")) + "\n"
 
 
 def run(arm=CLEAN, queue=NO_QUEUE, enqueue=ENQUEUED, merge=MERGED, labels=("code-review", "task:ready"),
-        base=None):
+        base=None, author=None, head_ref=None):
     pr = {"state": "open", "draft": False, "auto_merge": None, "node_id": "PR_7",
           "head": {"sha": SHA}, "labels": [{"name": n} for n in labels],
           "base": {"ref": "main", "repo": {"full_name": "own/repo"}} if base is None else base}
+    # LOCAL (#1202, ruling 1877): the PR's author and head branch, only when given.
+    if author is not None:
+        pr["user"] = {"login": author}
+    if head_ref is not None:
+        pr["head"]["ref"] = head_ref
     resp = {"pr": [200, pr], "arm": list(arm), "queue": list(queue), "enqueue": list(enqueue), "merge": list(merge)}
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
@@ -224,6 +231,24 @@ for hold in ("needs-owner",):  # v5.14.4: the only hold
     rc, out, log = run(queue=QUEUE, labels=("code-review", hold))
     check(rc == 0 and ops(log) == ["get"] and f"carries {hold}" in out,
           f"H1 {hold} under a queue: no arm, no queue read, no enqueue, no merge")
+
+# D
+# LOCAL (#1202, ruling 1877): a Dependabot PR is never armed, enqueued or
+# merged by the review, queue or none; its branch lands through the row.
+for name, kw in (("D1 author dependabot[bot], a dependabot/ branch",
+                  {"author": "dependabot[bot]", "head_ref": "dependabot/go_modules/x-1.2.3"}),
+                 ("D2 a dependabot/ branch, another author",
+                  {"author": "someone", "head_ref": "dependabot/github_actions/y-2"}),
+                 ("D3 author dependabot[bot], no head ref",
+                  {"author": "dependabot[bot]"})):
+    for label, q in (("a queue", QUEUE), ("no queue", NO_QUEUE)):
+        rc, out, log = run(queue=q, **kw)
+        check(rc == 0 and ops(log) == ["get"] and "Dependabot" in out,
+              f"{name}, {label}: no arm, no queue read, no enqueue, no merge")
+rc, out, log = run(queue=NO_QUEUE, author="someone", head_ref="row/1202-x")
+check(rc == 0 and ops(log) == ["get", "arm", "queue", "merge"] and "squash-merged" in out
+      and "Dependabot" not in out,
+      "D4 another author on a row branch still arms and merges, as N1")
 
 print(f"{'ALL PASS' if not FAILS else f'{len(FAILS)} FAILED'} (code-review v5.14.1)")
 sys.exit(1 if FAILS else 0)
