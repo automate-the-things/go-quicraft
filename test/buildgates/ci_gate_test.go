@@ -200,6 +200,18 @@ const draftFullTierIf = fullTierIf + ` && ` + notDraft
 // docsOnlySkip is the term a job carries to skip on a docs-only pull request.
 const docsOnlySkip = `needs.preflight.outputs.docs_only != 'true'`
 
+// codePathsSkip is the term a code job carries to skip on a pull request
+// under the merge queue whose diff misses CODE_PATTERN (ci-template v1.84.0).
+const codePathsSkip = `needs.preflight.outputs.code_paths != 'false'`
+
+// releasabilityAlone is the condition under which make coverage skips and the
+// lint job runs the releasability test alone (ci-template v1.26.1, v1.84.0).
+const releasabilityAlone = `(needs.preflight.outputs.docs_only == 'true' || needs.preflight.outputs.code_paths == 'false')`
+
+// codeSelGateSkip is CI Gate's one reading of CODE_SEL (ci-template v1.84.0):
+// a skipped code job passes on it only on a pull request.
+const codeSelGateSkip = `elif [ "$3" = code ] && [ "${PULL}" = true ] && [ "${CODE_SEL}" != true ]; then`
+
 // guardedFullTierIf is the integration job's condition (ci-template v1.67):
 // the full tier with the draft guard, the schedule guard's verdict and the
 // docs-only skip.
@@ -349,8 +361,21 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 	if !regexp.MustCompile(`(?m)^  RELEASABILITY_TEST: "\./test/releasability/\.\.\."`).MatchString(body) {
 		t.Errorf("the workflow's RELEASABILITY_TEST is not ./test/releasability/... (ci-template v1.26.1)")
 	}
-	if !strings.Contains(body, "env.RELEASABILITY_TEST != '' && needs.preflight.outputs.docs_only == 'true'") {
-		t.Errorf("no step runs RELEASABILITY_TEST on a docs-only PR (ci-template v1.26.1)")
+	// v1.84.0: a pull request whose diff misses CODE_PATTERN skips make
+	// coverage too, so it runs the releasability test alone as well.
+	if !strings.Contains(body, "env.RELEASABILITY_TEST != '' && "+releasabilityAlone) {
+		t.Errorf("no step runs RELEASABILITY_TEST on a docs-only PR or one that misses CODE_PATTERN (ci-template v1.26.1, v1.84.0)")
+	}
+	// v1.84.0: CI Gate passes a code job skipped on code_paths on a pull
+	// request only; on merge_group, push and schedule the skip fails.
+	if !strings.Contains(body, "CODE_SEL: ${{ "+codePathsSkip+" }}") {
+		t.Errorf("%s's CODE_SEL is not ${{ %s }} (ci-template v1.84.0)", gateJobName, codePathsSkip)
+	}
+	if !strings.Contains(body, "PULL: ${{ github.event_name == 'pull_request' }}") {
+		t.Errorf("%s's PULL is not ${{ github.event_name == 'pull_request' }} (ci-template v1.55)", gateJobName)
+	}
+	if got := regexp.MustCompile(`(?m)^.*\$\{CODE_SEL\}.*$`).FindAllString(body, -1); len(got) != 1 || strings.TrimSpace(got[0]) != codeSelGateSkip {
+		t.Errorf("%s must read CODE_SEL in one line, %q; it reads it in %q (ci-template v1.84.0)", gateJobName, codeSelGateSkip, got)
 	}
 
 	tiers := map[string]string{}
