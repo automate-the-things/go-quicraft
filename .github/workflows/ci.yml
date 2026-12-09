@@ -1246,6 +1246,7 @@ jobs:
       # event payload's draft and labels and no conflict check: any doubt
       # runs the tier. It checks nothing out and runs no repository code.
       # merge_group, push, schedule and workflow_dispatch are never held.
+      # v1.83.0: so is a run whose head carries a standing change request.
       - name: Hold a pull request run (v1.67)
         id: hold
         if: ${{ github.event_name == 'pull_request' }}
@@ -1256,6 +1257,11 @@ jobs:
           EV_DRAFT: ${{ github.event.pull_request.draft }}
           EV_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           HOLD_LABELS: 'needs-owner'   # v1.69: needs-owner only
+          # v1.83.0 (Tenant review F2): only these reviewers' change requests
+          # hold a run (code-review.yml's allowlist and the Codex reviewer);
+          # on a public repository any account can request changes.
+          REVIEW_APPROVERS: ${{ vars.REVIEW_APPROVERS || 'jeremyhahn,automatethethings-codex-review[bot],automatethethings-agent[bot],dept-software-agent[bot]' }}
+          CODEX_REVIEWER: ${{ vars.CODEX_REVIEWER }}
           # LOCAL (go-quicraft): the same PR on the Gitea API (off github.com).
           GITEA_PR_API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}
         run: |
@@ -1282,13 +1288,48 @@ jobs:
             [ "$state" = unknown ] || break
             [ "$try" = 3 ] || sleep 5
           done
+          # v1.83.0: a change request standing at the head holds the run
+          # until a new head arrives: each allowlisted reviewer's latest
+          # approve, change request or dismissal counts (REVIEW_APPROVERS and
+          # CODEX_REVIEWER; any other account's review is not read), and only
+          # one on this head. Any read that fails holds nothing (any doubt
+          # runs the tier). No PR read (off github.com, a failed read): no
+          # review read, and the step goes on under bash -e (Tenant review F1).
+          changereq= head=
+          if [ -n "$state" ]; then
+            head=$(jq -r '.head.sha // empty' "$RUNNER_TEMP/pr.json") || head=
+          fi
+          if [ -n "$head" ]; then
+            revs='[]' page=1
+            while :; do
+              code=$(curl -sS --max-time 30 -o "$RUNNER_TEMP/reviews.json" -w '%{http_code}' \
+                -H @<(printf 'Authorization: Bearer %s\n' "$JOB_TOKEN") \
+                -H 'Accept: application/vnd.github+json' "$PR_API/reviews?per_page=100&page=$page") || code="curl exit $?"
+              if [ "$code" != 200 ] || ! jq -e 'type == "array"' "$RUNNER_TEMP/reviews.json" >/dev/null 2>&1; then
+                echo "::warning::the review read got HTTP $code: no change-request check is made"
+                revs= && break
+              fi
+              [ "$(jq length "$RUNNER_TEMP/reviews.json")" -gt 0 ] || break
+              revs=$(jq -c --argjson a "$revs" '$a + .' "$RUNNER_TEMP/reviews.json")
+              page=$((page + 1))
+            done
+            if [ -n "$revs" ]; then
+              changereq=$(jq -r --arg h "$head" --arg l "${REVIEW_APPROVERS:-},${CODEX_REVIEWER:-}" '
+                ($l | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $ok
+                | [.[] | select((.user.login // "") as $u | any($ok[]; . == $u))
+                       | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED")]
+                | group_by(.user.id) | map(max_by(.submitted_at // "")) | map(select(.state == "CHANGES_REQUESTED" and .commit_id == $h))
+                | map(.user.login // "?") | join(" ")' <<<"$revs")
+            fi
+          fi
           reason=
           if [ "$draft" = true ]; then reason="draft"; fi
           if [ "$state" = dirty ]; then reason="${reason:+$reason, }conflicts with the base (mergeable_state dirty)"; fi
+          if [ -n "$changereq" ]; then reason="${reason:+$reason, }changes requested at the head by $changereq"; fi
           for l in $HOLD_LABELS; do
             if grep -qxF -- "$l" <<<"$labels"; then reason="${reason:+$reason, }label $l"; fi
           done
-          echo "draft: $draft; mergeable_state: ${state:-not read}; labels: $(tr '\n' ' ' <<<"$labels")"
+          echo "draft: $draft; mergeable_state: ${state:-not read}; changes requested at the head: ${changereq:-none}; labels: $(tr '\n' ' ' <<<"$labels")"
           if [ -n "$reason" ]; then echo "::notice::held: $reason; every job skips and CI Gate reports HELD"; fi
           echo "reason=$reason" >> "$GITHUB_OUTPUT"
 
