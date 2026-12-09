@@ -85,7 +85,7 @@ case "$method $path" in
   *) exit 98 ;;
   esac ;;
 "GET repos/$REPO/pulls")
-  cat > /dev/null
+  cat >> "$FAKE_LOG"
   move pulls
   if [ -n "${FAKE_PULLS_FAIL:-}" ]; then echo "pulls: failed" >&2; exit 1; fi
   echo 41 ;;
@@ -447,7 +447,17 @@ func TestDepsBumpRecovery(t *testing.T) {
 		require.Equal(t, 0, code, out)
 		assert.Equal(t, "41", opened["number"])
 		assert.Contains(t, out, "opened #41 at "+landed)
+		assert.Contains(t, f.calls(), "\"draft\": true", "the PR opens as a draft for the maintenance row")
+		assert.NotContains(t, f.calls(), "labels", "the PR takes no review labels")
 		assert.Equal(t, landed, f.branch())
+	})
+	t.Run("an open PR is not labelled", func(t *testing.T) {
+		f := newForge(t)
+		landWithoutPR(t, f)
+		code, out, opened := f.step(openPR, "PR=7", "EXPECT="+f.branch())
+		require.Equal(t, 0, code, out)
+		assert.Equal(t, "7", opened["number"])
+		assert.NotContains(t, f.calls(), "labels")
 	})
 	t.Run("a recovered branch takes this run's commit on its tip", func(t *testing.T) {
 		f := newForge(t)
