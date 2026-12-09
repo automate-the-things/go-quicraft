@@ -512,18 +512,21 @@ case("V7 CI_RUNNER_POOL=balanced, push to main, self-hosted use lower: self-host
 # the pool label in every self-hosted list (<label>-docker for the host-Docker
 # list, bigdisk-docker, which Integration reads); a push to main never takes
 # it; unset or empty changes nothing; a pull request never takes it.
+# v1.82 (Tenant Agent order 2026-12-09 03:34Z): the label is APPENDED to
+# each self-hosted list, beside the pool label, never in its place.
 V68 = "ci-template v1.68"
-QSELF = '["self-hosted","linux","x64","merge-queue"]'
-QSELF_D = '["self-hosted","linux","x64","merge-queue-docker"]'
-case("Q1 merge_group, CI_QUEUE_RUNNER_LABEL set: runner is exactly [self-hosted, linux, x64, merge-queue], with a notice",
-     pool(h=9, s1=0), QSELF, QSELF_D, ["queue runner label merge-queue", "merge-queue-docker", V68],
-     ["ci-template v1.67"], event="merge_group", ref=QREF, ql="merge-queue")
-case("Q1b merge_group, label set: the host-Docker list (runner_docker, Integration's) is exactly merge-queue-docker, no bigdisk",
-     pool(h=9, s1=0), QSELF, '["self-hosted","linux","x64","merge-queue-docker"]', [], ['"bigdisk'],
+V82 = "ci-template v1.82"
+QSELF = '["self-hosted","linux","x64","bigdisk","merge-queue"]'
+QSELF_D = '["self-hosted","linux","x64","bigdisk-docker","merge-queue"]'
+case("Q1 merge_group, CI_QUEUE_RUNNER_LABEL set: runner is exactly [self-hosted, linux, x64, bigdisk, merge-queue], with a notice (v1.82)",
+     pool(h=9, s1=0), QSELF, QSELF_D, ["queue runner label merge-queue", V82],
+     ["ci-template v1.67", V68, "merge-queue-docker"], event="merge_group", ref=QREF, ql="merge-queue")
+case("Q1b merge_group, label set: the host-Docker list (runner_docker, Integration's) is exactly [..., bigdisk-docker, merge-queue], no -docker queue label",
+     pool(h=9, s1=0), QSELF, '["self-hosted","linux","x64","bigdisk-docker","merge-queue"]', [], ["merge-queue-docker"],
      event="merge_group", ref=QREF, ql="merge-queue")
-case("Q1c merge_group, another label: replaced by that label and its -docker form",
-     pool(h=9, s1=0), '["self-hosted","linux","x64","q2"]', '["self-hosted","linux","x64","q2-docker"]',
-     ["queue runner label q2"], event="merge_group", ref=QREF, ql="q2")
+case("Q1c merge_group, another label: appended as given, beside each pool label",
+     pool(h=9, s1=0), '["self-hosted","linux","x64","bigdisk","q2"]', '["self-hosted","linux","x64","bigdisk-docker","q2"]',
+     ["queue runner label q2"], ["q2-docker"], event="merge_group", ref=QREF, ql="q2")
 case("Q2 merge_group, CI_QUEUE_RUNNER_LABEL unset: unchanged",
      pool(h=9, s1=0), SELF, SELF_D, [], [V68], event="merge_group", ref=QREF)
 case("Q3 merge_group, CI_QUEUE_RUNNER_LABEL empty: unchanged",
