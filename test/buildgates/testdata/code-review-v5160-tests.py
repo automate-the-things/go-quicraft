@@ -123,6 +123,23 @@ JOBS = jobs_of(SRC)
 ATTEMPT_JQ = attempt_jq(SRC)
 
 
+def head_env(src):
+    """The workflow-level env the head approval reads (HEAD_APPROVAL_JQ and its inputs)."""
+    out = {}
+    m = re.search(r"\n  HEAD_APPROVAL_JQ: \|\n((?:    [^\n]*\n|\n)+?)(?=  \S|\S)", src)
+    out["HEAD_APPROVAL_JQ"] = "".join(l[4:] + "\n" for l in m.group(1).split("\n")) if m else ""
+    for k in ("TENANT_APPROVER_ID", "SENSITIVE_PATHS", "SENSITIVE_WORDS", "SENSITIVE_PARTS"):
+        m = re.search(r"\n  " + k + r": '([^']*)'\n", src)
+        out[k] = m.group(1) if m else ""
+    # v5.19.0: no repository list here (code-review-v5190-tests.py tests the reader).
+    out["SENSITIVE_REPO_PATHS"] = ""
+    out["SENSITIVE_REPO_SH"] = "cr_repo_paths() { SENSITIVE_REPO_PATHS=; export SENSITIVE_REPO_PATHS; }"
+    return out
+
+
+HEAD_ENV = head_env(SRC)
+
+
 def scripts(src=SRC):
     j = jobs_of(src)
     return {"hosted gate": step_script(j.get("gate", ""), GATE),
@@ -264,7 +281,7 @@ def run_step(script, routes, env_extra):
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(d), "FAKE_ROUTER": str(d / "router.py"),
                "FAKE_ROUTES": str(d / "routes.json"), "FAKE_LOG": str(d / "log"), "FAKE_BASE": API,
                "FAKE_TOKEN": TOKEN, "GH_API_TOKEN": TOKEN, "REPO_API": API, "REVIEWER": REVIEWER,
-               "REVIEW_APPROVERS": DEFAULT, "CODEX_ATTEMPT_JQ": ATTEMPT_JQ, "FORGE": "github"}
+               "REVIEW_APPROVERS": DEFAULT, "CODEX_ATTEMPT_JQ": ATTEMPT_JQ, "FORGE": "github", **HEAD_ENV}
         env.update(env_extra)
         env = {k: v for k, v in env.items() if v is not None}
         p = subprocess.run(["bash", "--noprofile", "--norc", "-c", STUB + script], cwd=d, env=env,
@@ -273,7 +290,8 @@ def run_step(script, routes, env_extra):
 
 
 def pr_body(author=AUTHOR, labels=("code-review", "task:ready")):
-    b = {"number": 7, "state": "open", "draft": False, "head": {"sha": H, "repo": {"full_name": "o/r"}},
+    b = {"number": 7, "state": "open", "draft": False, "changed_files": 1,
+         "head": {"sha": H, "repo": {"full_name": "o/r"}},
          "base": {"ref": "main", "repo": {"full_name": "o/r"}}, "labels": [{"name": n} for n in labels]}
     if author is not None:
         b["user"] = {"login": author}
@@ -306,6 +324,8 @@ def routes_for(reviews, author=AUTHOR, attempts=(), twins=(), labels=("code-revi
     # A twin: its folded job reviewing the head.
     r += [[f"GET /actions/runs/{i}/jobs?*", 200, json.dumps(codex_job("review"))] for i in twins]
     r += [["GET /pulls/7", 200, json.dumps(pr_body(author, labels))],
+          ["GET /pulls/7/files?*page=1", 200, json.dumps([{"filename": "pkg/x.go"}])],
+          ["GET /pulls/7/files?*", 200, "[]"],
           ["GET /pulls/7/reviews?*page=1", 200, json.dumps(reviews)]]
     if page2 is not None:
         r.append(["GET /pulls/7/reviews?*page=2", 200, json.dumps(page2)])
@@ -512,7 +532,11 @@ def unchanged_parts(src):
     head = src.split("\njobs:\n", 1)[0]
     out["env CONFIG_ONLY_*"] = "".join(l + "\n" for l in head.split("\n") if l.startswith("  CONFIG_ONLY_"))
     for name, t in s.items():
-        out[f"{name}: the config-only reader"] = block(t, "THE CONFIG-ONLY READER", "# End of the config-only reader.")
+        r = block(t, "THE CONFIG-ONLY READER", "# End of the config-only reader.")
+        # v5.19.0 (Tenant review B1): the reader's one added line, the Tenant's approval on a
+        # sensitive path (code-review-v5190-tests.py), is the only change since aeaaa17.
+        out[f"{name}: the config-only reader"] = r and "".join(
+            l for l in r.splitlines(True) if not l.rstrip().endswith("# v5.19.0 B1"))
     for name in ("hosted gate", "folded gate step"):
         t = s[name]
         m = re.search(r"(?ms)^config=''\n.*?\n  exit 0\nfi\n", t or "")
@@ -592,8 +616,9 @@ def section_p():
         def decide(reviews, author=AUTHOR, approvers=DEFAULT, reviewer=REVIEWER):
             pre = 'set -euo pipefail\nfail() { echo "FAIL $*" >&2; exit 3; }\n'
             env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "REVIEWER": reviewer, "REVIEW_APPROVERS": approvers,
-                   "R": json.dumps(reviews), "A": author}
-            p = subprocess.run(["bash", "--noprofile", "--norc", "-c", pre + fn + 'approval_of "$R" "' + H + '" "$A"'],
+                   "R": json.dumps(reviews), "A": author, **HEAD_ENV}
+            p = subprocess.run(["bash", "--noprofile", "--norc", "-c",
+                                pre + fn + 'approval_of "$R" "' + H + '" "$A" \'["cmd/app/main.go"]\''],
                                env=env, capture_output=True, text=True, timeout=60)
             if p.returncode != 0:
                 return {"rc": p.returncode, "err": p.stderr.strip()}
@@ -697,6 +722,8 @@ def main():
             fatal(f"{tool} is not on PATH")
     if not ATTEMPT_JQ:
         fatal("the workflow env has no CODEX_ATTEMPT_JQ")
+    if not HEAD_ENV["HEAD_APPROVAL_JQ"]:
+        fatal("the workflow env has no HEAD_APPROVAL_JQ")
     section_v()
     section_h()
     section_b()

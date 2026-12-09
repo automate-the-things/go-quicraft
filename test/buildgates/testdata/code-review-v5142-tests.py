@@ -44,6 +44,26 @@ import tempfile
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOW = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
 SRC = WORKFLOW.read_text()
+
+
+# v5.19.0 (Tenant review B1): the head approval's env, HEAD_APPROVAL_JQ and
+# its inputs, read from the workflow; every approval_of reads it.
+def head_env(src):
+    out = {}
+    m = re.search(r"\n  HEAD_APPROVAL_JQ: \|\n((?:    [^\n]*\n|\n)+?)(?=  \S|\S)", src)
+    out["HEAD_APPROVAL_JQ"] = "".join(l[4:] + "\n" for l in m.group(1).split("\n")) if m else ""
+    for k in ("TENANT_APPROVER_ID", "SENSITIVE_PATHS", "SENSITIVE_WORDS", "SENSITIVE_PARTS"):
+        m = re.search(r"\n  " + k + r": '([^']*)'\n", src)
+        out[k] = m.group(1) if m else ""
+    # v5.19.0: no repository list here (code-review-v5190-tests.py tests the reader).
+    out["SENSITIVE_REPO_PATHS"] = ""
+    out["SENSITIVE_REPO_SH"] = "cr_repo_paths() { SENSITIVE_REPO_PATHS=; export SENSITIVE_REPO_PATHS; }"
+    return out
+
+
+HEAD_ENV = head_env(SRC)
+# The Tenant as GitHub's review API names it: its App's bot account, by id.
+TENANT_USER = {"login": "automatethethings-agent[bot]", "id": int(HEAD_ENV["TENANT_APPROVER_ID"] or 0), "type": "Bot"}
 TOKEN = "<fake-token-0123456789>"
 REVIEWER = "codex-bot"
 FOLDED = "Code Review (codex)"
@@ -265,8 +285,10 @@ def q_table(reviews, runs=None):
     """runs: {sha: [(run id, title, jobs body)]}."""
     # v5.16.0: the queue job reads the PR's author (approval_of), so the PR names one.
     t = {"/pulls/7": [200, {"state": "open", "draft": False, "base": {"ref": "main"}, "head": {"sha": H},
-                            "labels": [{"name": "task:ready"}], "user": {"login": "lane-author"}}],
-         "/actions/runs/99": [200, {"workflow_id": 5}]}
+                            "labels": [{"name": "task:ready"}], "user": {"login": "lane-author"}, "changed_files": 1}],
+         "/actions/runs/99": [200, {"workflow_id": 5}],
+         # v5.19.0 (B1): the changed files, no sensitive path.
+         "/pulls/7/files?per_page=100&page=1": [200, [{"filename": "cmd/app/main.go"}]]}
     pages = [reviews[i:i + 100] for i in range(0, len(reviews), 100)] + [[]]
     for i, page in enumerate(pages, 1):
         t[f"/pulls/7/reviews?per_page=100&page={i}"] = [200, page]
@@ -297,7 +319,7 @@ def q_run(table):
                "LOG": str(d / "log"), "GH_API_TOKEN": TOKEN, "REVIEWER": REVIEWER,
                "REPO_API": "https://api.github.com/repos/o/r",
                "QUEUE_REF": f"refs/heads/gh-readonly-queue/main/pr-7-{QS}", "QUEUE_BASE": "refs/heads/main",
-               "QUEUE_SHA": QS, "FAKE_TOKEN": TOKEN, "GITHUB_RUN_ID": "99", "CODEX_ATTEMPT_JQ": ATTEMPT_JQ}
+               "QUEUE_SHA": QS, "FAKE_TOKEN": TOKEN, "GITHUB_RUN_ID": "99", "CODEX_ATTEMPT_JQ": ATTEMPT_JQ, **HEAD_ENV}
         p = subprocess.run(["bash", "--noprofile", "--norc", "-e", str(d / "step.sh")], cwd=d, env=env,
                            capture_output=True, text=True, timeout=60)
         return p.returncode, p.stdout + p.stderr
@@ -437,7 +459,12 @@ def section_v():
     m = re.match(r"# code-review-template: v5\.(14\.(\d+)|(1[5-9]|[2-9]\d)\.\d+) ", SRC)
     check(m is not None and (m.group(2) is None or int(m.group(2)) >= 2), "V1 line 1 is v5.14.2 or later")
     head = SRC.split("\njobs:\n", 1)[0]
-    check("\n# v5.14.2 (" in head, "V2 the header has the v5.14.2 changelog entry")
+    # v5.19.0 moved the v5.14.2 entry to README.md's code-review.yml changelog.
+    _readme = HERE.parent / "README.md"
+    head += _readme.read_text().partition("\n## code-review.yml changelog\n")[2] if _readme.is_file() else ""
+    # LOCAL (go-quicraft): no README.md beside these suites; the entry is in the handbook's.
+    if _readme.is_file():
+        check("\n# v5.14.2 (" in head, "V2 the header has the v5.14.2 changelog entry")
     ev = (HERE / "code-review-v51213-tests.py").read_text()
     check('if n == "failure":' in ev, "E1 the evaluator knows failure()")
     check("S1 the evaluator knows every status function the template uses" in ev,

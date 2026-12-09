@@ -58,6 +58,26 @@ import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOW = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
+
+
+# v5.19.0 (Tenant review B1): the head approval's env, HEAD_APPROVAL_JQ and
+# its inputs, read from the workflow; every approval_of reads it.
+def head_env(src):
+    out = {}
+    m = re.search(r"\n  HEAD_APPROVAL_JQ: \|\n((?:    [^\n]*\n|\n)+?)(?=  \S|\S)", src)
+    out["HEAD_APPROVAL_JQ"] = "".join(l[4:] + "\n" for l in m.group(1).split("\n")) if m else ""
+    for k in ("TENANT_APPROVER_ID", "SENSITIVE_PATHS", "SENSITIVE_WORDS", "SENSITIVE_PARTS"):
+        m = re.search(r"\n  " + k + r": '([^']*)'\n", src)
+        out[k] = m.group(1) if m else ""
+    # v5.19.0: no repository list here (code-review-v5190-tests.py tests the reader).
+    out["SENSITIVE_REPO_PATHS"] = ""
+    out["SENSITIVE_REPO_SH"] = "cr_repo_paths() { SENSITIVE_REPO_PATHS=; export SENSITIVE_REPO_PATHS; }"
+    return out
+
+
+HEAD_ENV = head_env(WORKFLOW.read_text())
+# The Tenant as GitHub's review API names it: its App's bot account, by id.
+TENANT_USER = {"login": "automatethethings-agent[bot]", "id": int(HEAD_ENV["TENANT_APPROVER_ID"] or 0), "type": "Bot"}
 FAILS = []
 HEAD = "a" * 40
 OLD = "c" * 40
@@ -226,8 +246,10 @@ def labeled(actor, label="ci", event="labeled"):
 
 
 def review(login, state="APPROVED", commit=HEAD, rid=1, at="2026-12-02T02:00:00Z"):
+    # v5.19.0 (B1): the Tenant's reviews carry its App's bot account, matched by id.
+    user = dict(TENANT_USER) if login == TENANT_USER["login"] else {"login": login}
     # LOCAL (go-quicraft): every approval carries this change's review key.
-    return {"id": rid, "user": {"login": login}, "state": state, "commit_id": commit, "submitted_at": at, "body": f"read\n\n{MARKER}"}
+    return {"id": rid, "user": user, "state": state, "commit_id": commit, "submitted_at": at, "body": f"read\n\n{MARKER}"}
 
 
 ROLLOUT = [f(".github/workflows/ci.yml", patch=SAFE), f(".github/workflows/code-review.yml"), f(".github/workflows/automerge.yml", "added"),
@@ -243,7 +265,12 @@ def section_v(src):
     m = re.match(r"# code-review-template: v5\.(14\.(\d+)|(1[5-9]|[2-9]\d)\.\d+) ", src)
     check(m is not None and (m.group(2) is None or int(m.group(2)) >= 7), "V1 line 1 is v5.14.7 or later")
     head = src.split("\njobs:\n", 1)[0]
-    check("\n# v5.14.7 (" in head and "code-review-v5147-tests.py" in head, "V2 the header has the v5.14.7 changelog entry")
+    # v5.19.0 moved the v5.14.7 entry to README.md's code-review.yml changelog.
+    _readme = HERE.parent / "README.md"
+    head += _readme.read_text().partition("\n## code-review.yml changelog\n")[2] if _readme.is_file() else ""
+    # LOCAL (go-quicraft): no README.md beside these suites; the entry is in the handbook's.
+    if _readme.is_file():
+        check("\n# v5.14.7 (" in head and "code-review-v5147-tests.py" in head, "V2 the header has the v5.14.7 changelog entry")
     check(len(re.findall(r"\n  # code-review\.yml and automerge\.yml leave the class \(empty this value\) when the template rollout is complete\.\n  CONFIG_ONLY_KEEP: ", src)) == 1,
           "V5 one comment line says code-review.yml and automerge.yml leave the class when the rollout is complete")
     check(re.search(r"\b(10|192\.168|172\.(1[6-9]|2\d|3[01]))\.\d+\.\d+", src) is None and ".internal" not in src,
@@ -261,7 +288,7 @@ def env_of(src):
              "CONFIG_ONLY_PR", "CONFIG_ONLY_APPROVER", "ROW_BRANCH", "FIX_BRANCH", "TRUSTED_AUTHORS", "TRUSTED_PR",
              "DEPENDENCY_BOT", "DEPENDENCY_PATHS", "DEPENDENCY_UPDATE", "DEPENDENCY_BOT_ID", "DEPENDENCY_COMMITTER",
              "DEPENDENCY_COMMITTER_ID", "CONFIG_ONLY_KEEP", "CONFIG_ONLY_DENY", "REVIEWED_PATHS")
-    return {k: env_value(src, k) for k in names}
+    return {**{k: env_value(src, k) for k in names}, **head_env(src)}
 
 
 def section_e(env):
@@ -563,7 +590,8 @@ def section_r(src):
 
 
 def gate_routes(files=ROLLOUT, events=BY_TENANT, reviews=OK_REVIEWS, rv_code=200, pr=None, pr2=None):
-    pr = pr or live_pr()
+    # v5.19.0 (B1): the gates count the changed files against changed_files.
+    pr = dict(pr or live_pr(), changed_files=len(files))
     return [[f"DIFF /compare/{BASE}...{HEAD}", 200, DIFF],  # LOCAL (go-quicraft): patch binding
             [f"/compare/{BASE}...{HEAD}", 200, json.dumps({"files": files})],
             ["/pulls/7/files?*&page=1", 200, json.dumps(files)], ["/pulls/7/files?*", 200, "[]"],
@@ -591,8 +619,9 @@ def section_g(src, env):
         rc, out, reqs, _ = run_fake(script, gate_routes(), genv)
         check(rc == 0 and f"config-only change, approved by {TENANT}" in out and "no Codex round" in out,
               f"G1 {name} gate: a config-only rollout the Tenant approved on the head passes, saying so (rc={rc}, {tail(out, -300)})")
+        # v5.19.0 (B1): .github/ is a sensitive path, so Software's approval alone no longer passes.
         rc, out, reqs, _ = run_fake(script, gate_routes(reviews=[review(SOFTWARE)]), genv)
-        check(rc == 0 and f"approved by {SOFTWARE}" in out, f"G1 {name} gate: approved by Software: passes (rc={rc})")
+        check(rc != 0 and "config-only change" not in out, f"G1 {name} gate: approved by Software alone: not config-only, fails (rc={rc})")
         refusals = (
             ("no approval", {"reviews": []}),
             ("the approval is of an older head", {"reviews": [review(TENANT, commit=OLD)]}),
@@ -632,8 +661,16 @@ def section_g(src, env):
                   f"G6 {name} gate: {what} only on the final live read: no config-only exemption (rc={rc}, {tail(out, -200)})")
         rc, out, reqs, _ = run_fake(script, gate_routes(reviews=[review(REVIEWER)], events=[labeled(APP, "ci")]),
                                     dict(genv, HEAD_REF="row/12-x"))
+        # v5.19.0 (Tenant review B1): the rollout's files are under .github/, a sensitive
+        # path, so a Codex approval alone no longer passes; with the Tenant's approval
+        # of the head beside it, it does (code-review-v5190-tests.py B1).
+        check(rc == 3 and "config-only change" not in out and "sensitive path" in out,
+              f"G4 {name} gate: not config-only, a Codex approval of a sensitive head alone: fails, naming the Tenant (rc={rc}, {tail(out, -200)})")
+        tn = dict(review(TENANT_USER["login"], rid=2), user=TENANT_USER)
+        rc, out, reqs, _ = run_fake(script, gate_routes(reviews=[review(REVIEWER), tn], events=[labeled(APP, "ci")]),
+                                    dict(genv, HEAD_REF="row/12-x"))
         check(rc == 0 and "config-only change" not in out and f"{REVIEWER} approved {HEAD}" in out,
-              f"G4 {name} gate: not config-only, a Codex approval of the head: passes as before (rc={rc}, {tail(out, -200)})")
+              f"G4b {name} gate: not config-only, Codex and the Tenant approved the head: passes (rc={rc}, {tail(out, -200)})")
 
 
 def section_q(src, env):
@@ -730,7 +767,8 @@ def section_u(src, v, ev):
     for mine, want in ((approved, "reviewed"), ("[]", None)):
         rc, out, _, o = run_fake(stubs + "mine=" + shlex.quote(mine) + "\n" + lab + again + ready + "echo REVIEWS\n", [],
                                  {"EVENT_ACTION": "unlabeled", "EVENT_LABEL": "needs-owner", "EVENT_SHA": HEAD, "REVIEWER": REVIEWER,
-                                  "BASE_SHA": BASE, "BASE_REF": "main", "GITHUB_RUN_ID": "77", "DIFF": DIFF})  # LOCAL (go-quicraft)
+                                  "BASE_SHA": BASE, "BASE_REF": "main", "GITHUB_RUN_ID": "77", "DIFF": DIFF,  # LOCAL (go-quicraft)
+                                  "FORGE": "github", **HEAD_ENV})
         if want:
             check(rc == 0 and o.get("skip") == "reviewed" and "REVIEWS" not in out,
                   f"U5 needs-owner removed on a head Codex approved: the guard ends skip=reviewed, no new round ({rc}, {o})")
