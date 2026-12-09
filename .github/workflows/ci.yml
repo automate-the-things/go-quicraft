@@ -1295,7 +1295,7 @@ jobs:
           # one on this head. Any read that fails holds nothing (any doubt
           # runs the tier). No PR read (off github.com, a failed read): no
           # review read, and the step goes on under bash -e (Tenant review F1).
-          changereq= head=
+          changereq='' head=''
           if [ -n "$state" ]; then
             head=$(jq -r '.head.sha // empty' "$RUNNER_TEMP/pr.json") || head=
           fi
