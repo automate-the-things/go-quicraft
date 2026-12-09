@@ -61,6 +61,8 @@ jobs:
             build-mode: none
           - language: go
             build-mode: autobuild
+          - language: rust
+            build-mode: none
     runs-on: ubuntu-latest
     timeout-minutes: 60       # CUSTOMIZE: ceil(1.5 x this job's 72-hour p95)
     permissions:
