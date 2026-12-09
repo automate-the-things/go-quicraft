@@ -2145,12 +2145,7 @@ jobs:
                    | if length == 0 then "none" elif any(.[]; .status != "completed") then "pending"
                      elif all(.[]; .conclusion == "success") then "success" else "failure" end'
           }
-          # codex_probe MODEL: after a failed review run, one minimal root call
-          # in an empty directory with a fresh root-owned CODEX_HOME holding
-          # root's copy of the per-job login (no refresh token): the master is
-          # never read again once untrusted code is on disk. Its output goes
-          # to a root-only file, never to the log. 0 only when that output
-          # shows Codex unavailable.
+          # codex_probe MODEL: 0 only when a minimal root call shows Codex unavailable (CHANGELOG v5.17.0).
           codex_probe() {
             local d h rc=0
             d=$(mktemp -d) || return 1
@@ -2195,11 +2190,7 @@ jobs:
               *)   die "$1 $2 answered HTTP $code" ;;
             esac
           }
-          # The PR's change as a git diff, merge base to head, in file $1 (v5.9.8).
-          # A GET that never dies: it returns 1 when the forge gives no diff
-          # (GitHub refuses one over its size limit), and the caller goes on
-          # without it.
-          # The diff is pinned to $EVENT_SHA over $BASE_SHA (CHANGELOG v5.10.6, v5.10.9).
+          # The PR's diff in file $1; returns 1 when the forge gives none (CHANGELOG v5.9.8, v5.10.6, v5.10.9).
           pr_diff() {
             local code url
             [ "$FORGE" = github ] || return 1
@@ -2227,10 +2218,7 @@ jobs:
             done
             printf '%s\n' "$all"
           }
-          # The reviewer's own reviews of THIS head. PENDING is a draft visible
-          # to its author alone and is no verdict, and a dismissed review no
-          # longer stands (GitHub: state DISMISSED); neither is returned.
-          # GitHub's CHANGES_REQUESTED is returned as REQUEST_CHANGES.
+          # The reviewer's standing reviews of THIS head (no PENDING, no DISMISSED); CHANGES_REQUESTED -> REQUEST_CHANGES.
           my_verdicts() {
             local all
             all=$(api_all "/pulls/$PR_NUM/reviews?") || exit 1
@@ -2284,10 +2272,7 @@ jobs:
             echo "::error::PR $PR_NUM is labelled needs-owner, a hold: codex reviews no round and reuses no approval on it until a person takes the label off."
             exit 1
           }
-          # FAIL CLOSED on the credential: no token, no review, and no other
-          # token to fall back to. Read into $HDR (root, 0600); never echoed.
-          # GitHub (v5.9.0): the review-codex App's installation token, read
-          # again before each posting step because it lives one hour.
+          # FAIL CLOSED on the credential: the App token into $HDR (root, 0600), re-read per posting step (CHANGELOG v5.9.0).
           load_token() {
             local tok=""
             [ -r "$TOKEN_FILE" ] ||
@@ -2307,15 +2292,7 @@ jobs:
             unset tok
             chmod 600 "$HDR"
           }
-          # Run a command as uid 1000, the only identity that touches the
-          # checkout or runs codex. env -i: the job environment carries the
-          # runner's own tokens (ACTIONS_RUNTIME_TOKEN) and the paths of the
-          # files the runner reads back after the step; uid 1000 gets neither.
-          # The egress proxy the codex runner sets (HTTPS_PROXY, HTTP_PROXY)
-          # passes through: the job network is
-          # internal, so the proxy is codex's only way to the model API.
-          # NO_PROXY and no_proxy never reach uid 1000: a bypass list would let
-          # codex reach a listed host directly, around the allowlist and audit.
+          # Run as uid 1000 under env -i; only the egress proxy passes, never NO_PROXY (CHANGELOG-code-review.md).
           as_codex() {
             setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
               env -i PATH="$PATH" HOME=/home/node LANG=C.UTF-8 NO_COLOR=1 ${HTTPS_PROXY:+HTTPS_PROXY=$HTTPS_PROXY} ${HTTP_PROXY:+HTTP_PROXY=$HTTP_PROXY} ${https_proxy:+https_proxy=$https_proxy} ${http_proxy:+http_proxy=$http_proxy} \
@@ -2345,11 +2322,7 @@ jobs:
                      | gsub("-"; "+") | gsub("_"; "/") | . + ("=" * ((4 - length % 4) % 4))
                      | @base64d | fromjson | .exp | numbers | floor' "$1" 2>/dev/null
           }
-          # THE LOCK WAITS IN THE JOB'S BUDGET (v5.12.5, Tenant Agent ruling
-          # 1012). JOB_BUDGET is the review job's timeout-minutes in seconds.
-          # lock_wait NEED prints the seconds a flock on the review lock may
-          # wait: the budget left since $WORK/job-start, less the NEED seconds
-          # the job still uses once it holds the lock. No time left: die.
+          # lock_wait NEED: the review lock's flock wait inside JOB_BUDGET (CHANGELOG v5.12.5).
           JOB_BUDGET=$(( 75 * 60 ))
           [ "${FORGE:-}" != github ] || JOB_BUDGET=$(( JOB_BUDGET - 540 ))
           lock_wait() {
@@ -2376,10 +2349,7 @@ jobs:
           # FAIL CLOSED on the credential (lib.sh load_token).
           load_token
 
-          # The verdict is posted as whoever owns the token, and automerge
-          # accepts approvals from several logins. Refuse to review as anyone
-          # but the reviewer. GitHub's installation token cannot read /user;
-          # its identity is proved below, once the PR is known to be open.
+          # Refuse to review as anyone but the reviewer; the identity is proved below (CHANGELOG v5.9.0).
           if [ "$FORGE" != github ]; then
             me=$(api GET /user | jq -r '.login // empty')
             [ "$me" = "$REVIEWER" ] ||
@@ -2612,11 +2582,7 @@ jobs:
             echo ok
           }
 
-          # GITHUB IDENTITY (v5.9.0): a PENDING review, visible to its author
-          # alone and no verdict, names the token's login; it is deleted at
-          # once. Anyone but the reviewer is refused before codex runs. GitHub
-          # keeps one PENDING review per author: one left by a run that died
-          # here is the token's own, so it is read and deleted instead.
+          # GITHUB IDENTITY: a deleted PENDING review names the token's login (CHANGELOG v5.9.0).
           if [ "$FORGE" = github ]; then
             all=$(api_all "/pulls/$PR_NUM/reviews?")
             probe=$(jq -c '[ .[] | select(.state == "PENDING") ] | first // empty' <<<"$all")
@@ -2654,11 +2620,7 @@ jobs:
           r=$(jq -r '.[]' <<<"$labels" | route)
           read -r agent model effort provider <<<"$r"
           { echo "agent=$agent"; echo "model=$model"; echo "effort=$effort"; } >> "$GITHUB_OUTPUT"
-          # CODEX REVIEWS EVERY PR (owner ruling 2026-10-15): `agent:opencode`
-          # adds a local review and never replaces Codex, so the guard refuses
-          # an opencode-only route. codex then runs its catalog default at the
-          # PR's effort: the route of the labels without agent: and model:,
-          # which are the opencode job's.
+          # CODEX REVIEWS EVERY PR: agent:opencode adds a review, never replaces Codex (CHANGELOG-code-review.md).
           case "$agent:$provider" in
             codex:openai)
               codex_model=$model codex_effort=$effort
@@ -2744,11 +2706,7 @@ jobs:
               exit 0 ;;
           esac
 
-          # Already approved: this is the twin of an opened/labeled pair, a
-          # re-run, or an unrelated label. Do not review twice -- unless the
-          # label just added changes codex's route, which is what it is for.
-          # Under agent:opencode only effort: does; agent: and model: route
-          # the opencode job, which runs after this approval stands.
+          # Already approved: no second review unless the new label changes codex's route (CHANGELOG-code-review.md).
           again=""
           case "${agent}:${EVENT_ACTION}:${EVENT_LABEL}" in
             codex:labeled:agent:*|codex:labeled:model:*|*:labeled:effort:*)
@@ -2904,11 +2862,7 @@ jobs:
           # This reviewer's verdicts on every head of the PR, oldest first,
           # read from the marker the posting step writes:
           #   <!-- codex-review:verdict head=<sha> patch=<patch-id> ctx=<sha1> round=<n> -->
-          # A marker from v5.9.6 or before has head= alone; one from v5.10.1
-          # or before has no ctx=. v5.10.10: a round started on the
-          # owner-resume label adds resume=<the label addition's timeline
-          # id> after round=. A dismissed
-          # verdict still counts as a round; it no longer stands.
+          # Older markers lack patch=/ctx=; resume= follows round=; a dismissed one counts as a round (CHANGELOG v5.10.10).
           all=$(api_all "/pulls/$PR_NUM/reviews?")
           hist=$(jq -c --arg u "$REVIEWER" '
               [ .[] | select(.user.login == $u)
@@ -3141,11 +3095,7 @@ jobs:
               die "the Codex login $CODEX_MASTER/auth.json holds no ChatGPT access token"
             }
           }
-          # FRESHNESS: codex holds no refresh token, so the access token must
-          # outlive the job (timeout-minutes). Only root refreshes the master,
-          # under the per-host review lock, never inside the codex run. If the
-          # refresh path does not renew it, fail closed: never run codex with
-          # an expiring token.
+          # FRESHNESS: the access token must outlive the job; only root refreshes, else fail closed (CHANGELOG-code-review.md).
           need=$(( $(date +%s) + 75 * 60 ))
           copy_login
           exp=$(token_exp "$CODEX_COPY") || exp=""
@@ -3210,11 +3160,7 @@ jobs:
           total=0
           max_total=$(( 1024 * 1024 * 1024 ))
 
-          # get URL FILE -> the HTTP code; the body goes to FILE. Never dies.
-          # GitHub (v5.9.0): the API headers, and redirects followed over https
-          # (curl keeps the Authorization header to the API host only). This
-          # step reads only the base go.mod files through it: no module comes
-          # from a forge archive (v5.10.3). Further arguments go to curl.
+          # get URL FILE -> the HTTP code; body to FILE; never dies (CHANGELOG v5.9.0, v5.10.3).
           gh=()
           [ "$FORGE" != github ] ||
             gh=(-L --max-redirs 3 --proto-redir '=https' -H 'X-GitHub-Api-Version: 2022-11-28')
@@ -3270,10 +3216,7 @@ jobs:
             [ -n "$db" ] || { echo "sum.golang.org has no h1: line for it"; return 1; }
             echo "$db"
           }
-          # The module lines PR diff file $1 adds to a go.sum (v5.10.3): one
-          # "go.sum-path module version h1:hash" line each, from the hunks of
-          # a file whose new path ends in go.sum. A /go.mod line is left out,
-          # and so is a line the same file also removes word for word (moved).
+          # The go.sum module lines diff file $1 adds, moved lines left out (CHANGELOG v5.10.3).
           changed_sum_lines() {
             awk '/^diff --git / { hdr = 1; f = ""; next }
                  hdr && /^\+\+\+ / { f = substr($0, 5); sub(/^b\//, "", f); next }
@@ -3327,10 +3270,7 @@ jobs:
             exit 0
           fi
 
-          # THE BASE BRANCH'S public requires, per go.mod, read through the
-          # API, not git: a public module the base go.mod already requires at
-          # the same version is not fetched. v5.10.9: read at the event's base
-          # commit, $BASE_SHA, the base the key and the review use.
+          # THE BASE BRANCH'S public requires at $BASE_SHA, via the API: not fetched again (CHANGELOG v5.10.9).
           base_ref=$(api GET "/pulls/$PR_NUM" | jq -r '.base.ref // empty')
           [ -n "$base_ref" ] || die "could not read the base branch of PR $PR_NUM"
           [ "$base_ref" = "$BASE_REF" ] ||
@@ -3656,15 +3596,7 @@ jobs:
             fi
           } > "$WORK/prompt.md"
 
-          # Root opens the lock and the prompt; codex inherits them and drops
-          # to uid 1000. Exit codes: 75 the lock wait, 124 the timeout.
-          # UNTRUSTED OUTPUT: nothing codex prints may reach the runner's
-          # workflow-command parser (::set-env::, ::add-path:: and the rest
-          # would steer later root steps). Its stdout and stderr go to a
-          # root-owned file only, and workflow commands stay stopped under a
-          # random token until the codex process tree is gone.
-          # The lock's wait (v5.12.5), before workflow commands stop: codex's
-          # limit, its kill grace, and posting and cleanup.
+          # Exit 75 lock wait, 124 timeout; codex output to a root-only file, workflow commands stopped (CHANGELOG v5.12.5).
           codex_pass() { # PROMPT LIMIT DEST
           local prompt=$1 limit=$2 dest=$3 rc=0 wait_s stop t0
           rm -f "$OUT/findings.json"
@@ -3730,10 +3662,7 @@ jobs:
           }
           codex_pass "$WORK/prompt.md" "$limit" "$WORK/findings.json"
 
-          # INCOMPLETE IS NOT A FINDING (v5.12.15): changed files codex left
-          # unread get one more pass, on those files only, in the time the job
-          # has left (at most the first pass's limit, none under 600 s).
-          # Only paths of the change count, so the list is the diff's own.
+          # INCOMPLETE IS NOT A FINDING: one more pass on unread changed files in the time left (CHANGELOG v5.12.15).
           unread=$(jq -r '(.unread // [])[]' "$WORK/findings.json" | grep -Fxf <(printf '%s\n' "$files") || true)
           if [ -n "$unread" ]; then
             more=$(( $(cat "$WORK/job-start") + JOB_BUDGET - $(date +%s) - 30 - 440 ))
@@ -3834,18 +3763,12 @@ jobs:
             else
               event=APPROVED
             fi
-            # The marker (v5.9.8) carries the review key and the round, which
-            # the guard reads on the next head: head=<sha> patch=<patch-id>
-            # ctx=<sha1> round=<n> (ctx= since v5.10.2), then resume=<id> on a
-            # round the owner-resume label started (v5.10.10).
+            # The marker: head= patch= ctx= round= [resume=] (CHANGELOG v5.9.8, v5.10.2, v5.10.10).
             [[ $PATCH_ID =~ ^[0-9a-f]{40}$ ]] || PATCH_ID=""
             [[ $HUNK_CTX =~ ^[0-9a-f]{40}$ ]] && [ -n "$PATCH_ID" ] || HUNK_CTX=""
             [[ $ROUND =~ ^[0-9]+$ ]] || die "the guard gave no round number"
             [[ $LIMIT =~ ^[0-9]+$ ]] || die "the guard gave no round limit"
-            # v5.10.10 (Tenant Agent m2369, ruling 422): a round started on
-            # the owner-resume label records which addition it consumed, so the
-            # guard never takes that addition as fresh evidence again, even if
-            # the label does not come off below.
+            # v5.10.10: an owner-resume round records the label addition it consumed (CHANGELOG v5.10.10).
             resume=""
             if [ "$OWNER_RESUME" = label ]; then
               [[ $OWNER_RESUME_ID =~ ^[0-9]+$ ]] || die "the guard resumed on owner-resume but gave no timeline id for it"
@@ -3895,10 +3818,7 @@ jobs:
             die "a $REVIEWER REQUEST_CHANGES appeared on $EVENT_SHA during the review; not approving over it"
           fi
 
-          # Gitea's events are APPROVED / REQUEST_CHANGES. It answers an
-          # unknown event (APPROVE) with 200 and files a PENDING draft, so the
-          # state it records is checked, not the HTTP code. GitHub's events are
-          # APPROVE / REQUEST_CHANGES, recorded as APPROVED / CHANGES_REQUESTED.
+          # The recorded review state is checked, not the HTTP code (Gitea files unknown events as PENDING).
           send=$event want=$event
           if [ "$FORGE" = github ]; then
             case "$event" in
@@ -4074,14 +3994,7 @@ jobs:
           [ "$FORGE" != github ] || load_token
           marker="<!-- codex-review:error head=$EVENT_SHA -->"
           reason=$(cat "$WORK/error" 2>/dev/null || echo "see the Code Review job log")
-          # v5.17.0 (owner ruling 1856, phase 1): Codex unavailable (job
-          # output codex_unavailable). The fallback is the Claude review: this
-          # comment's second line is the marker code-review-claude.yml goes on
-          # (under $REVIEWER, this head and round, any tier; read through the
-          # API as data), and this step dispatches that workflow on the
-          # default branch (a re-run raises no pull_request_target event; a
-          # GITHUB_TOKEN workflow_dispatch does start a run). Its approval is
-          # reused when it re-runs this run; no GPU verdict stands in.
+          # v5.17.0: Codex unavailable -> line 2 is the Claude-review marker; dispatch code-review-claude.yml (CHANGELOG v5.17.0).
           fallback=""
           unavail=""
           if [ -s "$WORK/codex-unavailable" ] && [ "$FORGE" = github ]; then
