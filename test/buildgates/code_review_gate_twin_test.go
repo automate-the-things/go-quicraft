@@ -157,6 +157,8 @@ func gateTwinAnswers(c gateTwinCase) map[string]string {
 		list("queued"):                       runs("queued"),
 		list("in_progress"):                  runs("in_progress"),
 		"/pulls/" + gateTwinPR + "/reviews?": reviews,
+		// v5.19.0 (B1): the gate reads every changed path of the PR.
+		"/pulls/" + gateTwinPR + "/files?": `[{"filename":"README.md"}]`,
 	}
 	if c.twinState != "" {
 		a["/actions/runs/"+gateTwinRun+"/jobs?per_page=100"] = fmt.Sprintf(
