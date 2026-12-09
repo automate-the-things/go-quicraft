@@ -1,0 +1,97 @@
+# codeql-template: v1.2 — CodeQL on main, in the merge queue and weekly, never on a pull request.
+# v1.2 (2026-12-09, owner decision ruling 1878): CodeQL also runs in the
+# merge queue (`merge_group`, checks_requested), so a queued change is
+# scanned before it reaches main; the push to main, the weekly schedule and
+# the dispatch are unchanged, and there is still no pull_request trigger.
+# CodeQL stays out of CI Gate and is not a required check: a queue run's
+# finding goes to code scanning and never holds the queue. The concurrency
+# group is unchanged: on merge_group github.sha is the queue entry's own
+# merge commit, so each entry has its own group, and nothing cancels a run.
+# The failure-issue job still runs on the weekly schedule only.
+# v1.1 (2026-12-04, Tenant Agent order 12:40Z, ci-template v1.81): every
+# weekly (schedule) run calls failure-issue.yml v1 from the new
+# `failure-issue` job: a failed run opens or updates the workflow's ONE
+# issue, labelled `main-fix` and `task:ready`, on the milestone "Dev
+# complete", and the next green weekly run closes it. A push or dispatch run
+# writes none. The concurrency group is the event and the sha, and
+# cancel-in-progress is false: a push to main never cancels a run already in
+# progress, and nothing cancels the weekly scan (a cancelled scan would open
+# no issue). Before (in v1.81's first draft) the group was the ref with
+# cancel-in-progress true, so a push cancelled the weekly scan.
+# v1.0 (2026-12-02, owner decision ruling 1744, Tenant Agent order 17:34Z
+# item 409; ships with ci-template v1.74): CodeQL runs on a push to main and
+# once a week, so a pull request no longer waits on it. GitHub's default
+# setup runs CodeQL on every pull request too; a repository that adopts this
+# file turns default setup off (code scanning settings, "Advanced"), or both
+# run. CodeQL is not in CI Gate and is not a required check; a finding
+# appears in the repository's code scanning alerts. Third-party actions are
+# pinned by commit (devops.md §9). Copy it to .github/workflows/codeql.yml.
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  # v1.2 (ruling 1878): every merge queue entry, before it reaches main.
+  merge_group:
+    types: [checks_requested]
+  schedule:
+    - cron: '47 5 * * 1'   # CUSTOMIZE: the minute and hour, per repository; weekly
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# v1.1: keyed by event and sha, never cancelled. CodeQL has no pull_request
+# trigger, the only event that may cancel a run in progress. v1.2: a
+# merge_group run's sha is its queue entry's merge commit, one group each.
+concurrency:
+  group: codeql-${{ github.event_name }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  analyze:
+    # CUSTOMIZE (per repository): the languages GitHub's default setup
+    # scanned here; go builds with autobuild, the others need no build.
+    name: CodeQL (${{ matrix.language }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+          - language: go
+            build-mode: autobuild
+          - language: rust
+            build-mode: none
+    runs-on: ubuntu-latest
+    timeout-minutes: 60       # CUSTOMIZE: ceil(1.5 x this job's 72-hour p95)
+    permissions:
+      contents: read
+      security-events: write  # upload the results to code scanning
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@9f759ee644a3e7c15c1390abf49868036c00067b # v3.38.3
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@9f759ee644a3e7c15c1390abf49868036c00067b # v3.38.3
+        with:
+          category: /language:${{ matrix.language }}
+
+  # v1.1 (ci-template v1.81): the workflow's ONE failure issue, opened or
+  # updated by a failed weekly run and closed by a green one; never on a
+  # pull request.
+  failure-issue:
+    name: Failure issue
+    needs: [analyze]
+    if: ${{ always() && github.server_url == 'https://github.com' && github.event_name == 'schedule' }}
+    permissions:
+      issues: write
+    uses: ./.github/workflows/failure-issue.yml
+    with:
+      needs: ${{ toJSON(needs) }}
