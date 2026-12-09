@@ -1,4 +1,4 @@
-# code-review-template: v5.18.0 -- the code review in Gitea or GitHub CI for a pull request
+# code-review-template: v5.19.0 -- the code review in Gitea or GitHub CI for a pull request
 # that carries `code-review` and `task:ready`, routed by its labels through
 # route-labels (labels.md §2). Codex on the `codex` runner reviews every
 # such PR (v5.17.0, owner ruling 1856: the GPU host is out of the CI review
@@ -35,6 +35,36 @@
 #   CONFIG_APPROVERS          in the class during the template rollout, and
 #                             who may opt a PR in and approve it
 #   REVIEWED_PATHS            v5.14.7: paths never read as no-code
+#   SENSITIVE_PATHS,          v5.19.0 (the workflow env): the paths where
+#   SENSITIVE_WORDS           every approval reader requires the Tenant's
+#                             approval of the head too (extend only;
+#                             HEAD_APPROVAL_JQ)
+#
+# v5.19.0 (2026-12-09, Tenant Agent 02:09Z 12-09, owner rulings 1876 item
+# 492 and 1878): NO CODEX RUNNER, NO ENDLESS QUEUE. A hosted probe job
+# (`runner`, actions: read) reads the codex runner absent when a `codex` job
+# of this workflow has waited 600 s with no runner and none started or
+# ended on one in those 600 s (bounded reads; a failed read or a bound
+# reached reads present, the old behaviour). Absent, the codex job skips as
+# `Codex review` and the hosted `norunner` job carries `Code Review (codex)`:
+# the gate's base and needs-owner re-checks, then the head approval below.
+# With no approval, on a round
+# event, the review requested and CI Gate green, it cancels a twin waiting
+# for the runner, posts the unavailable marker once per head, dispatches
+# code-review-claude.yml (v1.2.0 reads this job's marker) and fails; the
+# Claude approval re-runs it. merge_group, fork heads and Gitea are
+# unchanged. Tests: testdata/code-review-v5190-tests.py.
+# THE HEAD APPROVAL (Tenant review B1-B4): HEAD_APPROVAL_JQ's
+# cr_head_approval decides for every reader (both gates' and the queue's
+# approval_of, norunner, and cr_gpu in the guard's reuse). B1: a sensitive
+# change passes only beside the Tenant's approval of THAT head (the bot
+# whose user.id is TENANT_APPROVER_ID; never by login). B2: sensitive is
+# SENSITIVE_PATHS, a segment's words in SENSITIVE_WORDS, a segment holding
+# a SENSITIVE_PARTS stem, the default branch's .github/sensitive-paths, or
+# a file list not read in full. B4: a GPU-marked approval approves nothing.
+# B3 is in code-review-claude.yml. Exemptions unchanged. Tests:
+# code-review-v5190-tests.py (B1-B4) with
+# testdata/code-review-v5190-paths.txt.
 #
 # v5.18.0 (2026-12-06, owner order): REVIEW ONLY WHAT IS READY. A new review
 # round starts on two events alone: the PR is marked ready for review
@@ -234,190 +264,6 @@
 # with a codex-review image carrying the new catalog and codex 0.172.0 or
 # later. Tests: testdata/code-review-v5146-tests.py (V3).
 #
-# v5.14.7 (owner-approved, ruling 443): A CONFIG-ONLY CHANGE NEEDS NO
-# CODEX ROUND, AND REMOVING `needs-owner` RESTARTS THE REVIEW.
-# (1) THE CONFIG-ONLY CLASS. A pull request is config-only when, read
-# from the live API with the job token: the forge is GitHub; its head is
-# in this repository; every changed path, old and new, matches
-# CONFIG_ONLY_PATHS and none matches CONFIG_ONLY_EXCLUDE (letter case
-# ignored) unless it is a CONFIG_ONLY_KEEP workflow; every other changed
-# workflow file is modified, not added, removed or renamed, and no added
-# or removed line of its patch (comment lines aside; an edited line is
-# both) matches CONFIG_ONLY_DENY (the InfoSec guard's Y-5 and Y-6: a
-# trigger or an `on:` filter key, a schedule, pull_request_target,
-# workflow_run, workflow_call, issue_comment, repository_dispatch, a YAML
-# anchor or alias, secrets, permissions, a write scope, id-token,
-# environment:), nor is a scalar list item under a block key that matches
-# it or under no key line in its hunk; a workflow file without a patch is
-# not config-only; it carries
-# CONFIG_LABEL (`ci`); and the latest `labeled` event in its timeline that
-# added that label was made by a CONFIG_APPROVERS login. Then the code step
-# outputs config=true and the guard does not run, so no Codex review
-# starts (the codex job still runs its API-only gate steps). Both gates
-# and the merge queue job pass such a PR (config_only, verbatim in the
-# three) only when, on the live head: an allow-listed approver who is not
-# the PR's author has an APPROVED review whose commit is the head, no
-# allow-listed approver's and no $REVIEWER's latest decisive review of the
-# head requests changes, and `needs-owner` is absent (the gate's holds).
-# The gate passes saying "config-only change, approved by <login>". To
-# pass one: read the diff, approve the head, then add `ci` (or take it
-# off and add it again), which starts a run whose gate reads the approval;
-# re-running the failed `Code Review (codex)` job also reads it. Anything
-# unread, a fork head, an excluded path or a missing condition is the
-# normal Codex path. What it protects: who can opt a PR in and approve it,
-# and the excluded paths. What it does not: anything the approver does
-# not read in the diff; a script or test under an included path runs in
-# CI like any other code. CUSTOMIZE: CONFIG_ONLY_PATHS (add the
-# repository's workflow testdata directory and its workflow pin tests by
-# path), CONFIG_ONLY_EXCLUDE, CONFIG_ONLY_KEEP, CONFIG_APPROVERS.
-# (3) NO-CODE NEVER COVERS A WORKFLOW OR RELEASE FILE. A path matching
-# REVIEWED_PATHS (any workflow file, composite actions, workflow scripts,
-# the signer registry, CODEOWNERS, release configuration) or
-# CONFIG_ONLY_EXCLUDE, letter case ignored, makes the change code in the
-# code step and both gates, though NON_CODE_PATHS covers it: a trusted
-# author's PR of such files is no longer approved without a review. It
-# needs a Codex approval on a row PR or the config-only approval (1). A
-# change InfoSec's guard clears (skip=true) still starts no Codex round;
-# it passes on the config-only approval.
-# (2) `needs-owner` REMOVED RESTARTS THE REVIEW. pull_request_target
-# takes `unlabeled`; only the removal of `needs-owner` starts a review
-# round (any other removal keeps `Code Review (codex)` as a gate, PR
-# #2518, v5.15.2), and it takes the path of a fresh request on the
-# live head: the guard reviews it when code-review and task:ready are on,
-# or reuses a standing approval of the head (skip=reviewed), and the gate
-# reads the verdict. Any other removal starts no review round (v5.14.7
-# started no job; v5.15.2 runs the required gate, header above); its run,
-# like a `labeled` run, is alone in its run-id group. Tests:
-# testdata/code-review-v5147-tests.py.
-#
-# v5.14.6 (2026-12-02, owner order and decisions of 12-02): GPT-6.2 AND
-# THE REVIEW TIER BY RULE (model-usage.md §4, Review tiers). (1) The
-# unlabelled default is gpt-6.2-sol at medium (was gpt-6.1-sol), from
-# route-labels over the catalog. (2) The guard picks a tier after the
-# route, with REVIEW_TIER (jq in the workflow env) over DEEP_REVIEW_PATHS
-# (security-review.md §1, one `<repository> <path>` per line), both
-# written for any review engine to read: a `model:` or `effort:` label of
-# codex's decides (agent:opencode's own model: label is not codex's),
-# except model:CODEX_DEEP_MODEL with no effort: label, which is deep; with
-# neither, the guard reads every changed file of the PR from the API, and a
-# list not read in full fails closed to deep; a changed or previous path on
-# the list is deep; REVIEW_LARGE_FILES (300) files or more is complex; else
-# default. Deep runs CODEX_DEEP_MODEL (gpt-6.2-astra) at high, complex the
-# routed model at high. The tier and its rule are guard outputs, printed in
-# the job log and stated in the posted review. The review step's large-head
-# rule reads REVIEW_LARGE_FILES. The codex-review image must carry the new
-# catalog and a codex CLI that lists gpt-6.2-sol and gpt-6.2-astra (0.172.0
-# or later; 0.160.1 does not). Tests: testdata/code-review-v5146-tests.py.
-#
-# v5.14.5 (2026-12-02, owner decisions of 12-01 and 12-02): FIVE ROUNDS,
-# NO `needs-coordinator`, AND THE GATE NAMES THE TRUE CAUSE. (1) The round
-# limit is 5 (was 2): codex reviews rounds 1 to 5 on any head, and once five
-# rounds are done an unchanged head with no standing approval ends
-# skip=round-limit, its verdict standing; a moved head is still a new round
-# by right (v5.12.12). The owner resume (owner-resume, or a person taking
-# needs-owner off after the latest verdict) is read at that limit. (2) No
-# code reads, applies or takes off `needs-coordinator`: the label no longer
-# raises the limit (COORDINATOR_TURNS is gone from the env and CUSTOMIZE),
-# no longer blocks the owner resume, and the posting step no longer takes it
-# off; `needs-owner` is the only hold. (3) A gate (both copies, verbatim)
-# that finds no verdict on the head names why, in order: the PR carries
-# task:in-progress (the review is skipped while claimed: take it off, then
-# re-apply task:ready); code-review or task:ready is missing (it names
-# which); a standing $REVIEWER rejection on another head has this head's
-# review key (skip=same-patch, computed from the compare diff as the guard
-# does: push a fix); this run's guard skip= reason (GUARD_SKIP, the review
-# job's new `skip` output for the hosted gate); else no review of the head
-# has reported (re-run it, or re-apply task:ready). A failed review job's
-# message names its guard's skip= reason. A branch that is not a row, fix
-# or revert branch keeps its message (not a SPEC row PR). Tests:
-# testdata/code-review-v5145-tests.py (and the modzip, v5.10.10, v5.12.1,
-# v5.12.2, v5.12.12 and v5.14.4 cases that pinned the old limit, the label
-# and the old message).
-#
-# v5.14.4 (2026-12-01, owner decisions of 12-01): REVIEWS ARE NEVER PARKED,
-# AND A DEPENDABOT DEPENDENCY UPDATE NEEDS NO ROUND. (1) The workflow sets
-# no label: the round limit (skip=round-limit) and `needs-owner`
-# (skip=needs-owner) no longer hand the PR to `needs-coordinator`, and the
-# hand-on step is gone. The limit only keeps codex off an unchanged head,
-# whose verdict stands; a moved head is a new round by right (v5.12.12).
-# `needs-owner` is the only hold (both gates, the queue job, the re-arm
-# step); `needs-coordinator` and `do-not-finish` hold nothing. (2) A PR
-# whose live author is DEPENDENCY_BOT (login and id), head in this
-# repository, every commit (pulls/<n>/commits, all pages, as many as the PR
-# counts) authored by DEPENDENCY_BOT (login, id) and committed and signed by
-# GitHub (DEPENDENCY_COMMITTER web-flow, verified, reason valid), and every
-# changed file (the API's list) in DEPENDENCY_PATHS or a workflow whose
-# changed lines only move `uses:` refs, a 40-hex pin staying one
-# (DEPENDENCY_UPDATE), is a no-review change: the code step outputs
-# deps=true, the guard (after the needs-owner hold) ends it like a trusted
-# no-code PR, the post step approves saying why, and both gates pass it
-# saying so. Anything else is a normal review; CI Gate stays
-# required. Tests: testdata/code-review-v5144-tests.py (and the modzip,
-# v5.10.10, v5.12.1, v5.12.11, v5.12.16, v5.14.0 and v5.14.1 cases that
-# pinned the old holds and the hand-on).
-#
-# v5.14.3 (2026-12-01, Tenant Agent order 13:43Z;
-# Codex round 2 on go-trusted-platform 2585): A REQUESTED REVIEW CANCELLED
-# BEFORE ITS GUARD STARTED IS A FAILED ATTEMPT. CODEX_ATTEMPT_JQ read a
-# completed folded job `Code Review (codex)` with no guard step as no
-# attempt, so a requested re-review whose job was cancelled while still
-# queued (no step ran) was invisible: the gates passed, and the guard
-# reused or carried, the earlier approval for the new request. Such a job
-# that ended cancelled, failure or timed_out is now failed (fail closed: a
-# job cancelled before any step cannot say whether a review was asked, so
-# a gate-only run cancelled while queued voids an approval as well; re-run
-# it, or request a review). Its `at` is the job's started_at, else its
-# created_at, else null (always after): the job is created for the request,
-# so it voids an approval posted before it and never one posted after it.
-# Unchanged: a skipped guard is no attempt; a job that ended skipped or
-# neutral with no steps is none; the gate-step rules. Its tests:
-# testdata/code-review-v5143-tests.py (and v5142's J11, which pinned the old
-# reading).
-#
-# v5.14.2 (2026-12-01, Tenant Agent order, ruling 443;
-# Codex's P1s on go-luks2 #529): THE ATTEMPT READERS KNOW THE FOLDED JOB,
-# AND THE QUEUE READS THEM. (P1-a) Since v5.13.0 a same-repository review
-# on GitHub runs in the folded job `Code Review (codex)` on the codex
-# runner, but the gates' twin read named the folded job by hand, the
-# handoff read only `Codex review`, and no reader looked at another run's
-# finished review: after an approval, a requested re-review that failed or
-# was cancelled without a verdict was invisible to a later gate-only run,
-# which passed on the earlier approval, and to the guard, which reused it
-# (skip=reviewed) or carried it to a same-patch head. CODEX_ATTEMPT_JQ (the
-# workflow env) is now the one reader of a run's jobs: it knows both job
-# names, and in the folded job it reads the review steps (guard to gate
-# step) apart from the gate steps. Both gates read every run of the PR on
-# the head through it: a review queued or running is a twin (as v5.12.6);
-# one that failed or was cancelled at or after the standing verdict voids
-# an approval (as v5.12.1 and v5.12.12 did for the run's own review). The
-# handoff reads it for a newer run that reviews. The guard checks the
-# approval it would reuse or carry (reusable) and reviews the head again,
-# as a new round, when a later review voided it. An approval carried from
-# another head (carried=<sha>) passes a gate only while its source's
-# approval stands, with the same attempt checks (its LINEAGE). (P1-b) The
-# merge queue's `queue` job read only the reviews endpoint; it now runs
-# both gates' attempt and lineage readers, verbatim, on the queued PR's
-# head (permission actions: read added). It stays on ubuntu-latest; the
-# self-hosted guard is unchanged. Recovery from a voided approval: re-run
-# the failed run (its jobs read as the latest attempt), or request a new
-# review. Each run's own review is still read through REVIEW_RESULT.
-# Supersede's busy check (folded job in progress) is unchanged: a gate-
-# only job left running costs nothing. The template's expression
-# evaluator (testdata/code-review-v51213-tests.py) evaluates failure() too.
-# Its tests: testdata/code-review-v5142-tests.py.
-#
-# v5.14.1 (2026-12-01, owner order: "Require merge queue" on every main
-# ruleset): THE RE-ARM STEP WORKS WITH AND WITHOUT A MERGE QUEUE. `Re-arm
-# auto-merge on the approved head` still arms squash auto-merge first
-# (under a queue GitHub then adds the PR to the queue once its required
-# checks pass). On GitHub's clean-status refusal it reads whether the base
-# branch has a merge queue, GraphQL repository.mergeQueue(branch:) non-null:
-# with one it calls enqueuePullRequest pinned to the approved head (a
-# queue refuses the direct merge); with none it squash-merges as before.
-# An unreadable or failed answer at any call is the step's warning, as
-# every other refusal is; it is never read as "no queue". No trigger, job,
-# name or permission changes. Its tests: testdata/code-review-v5141-tests.py.
-#
 # v5.13.0 (2026-11-30, order 21:20Z: 115 runs queued on
 # ubuntu-latest, Review scope 62, gate 48, Cancel superseded 20): A REVIEW
 # NEEDS NO HOSTED SLOT. On GitHub, for a head in this repository, the codex
@@ -446,113 +292,9 @@
 # copies of the scope step, the scope job's and the codex job's, and must
 # stay equal. Its tests: testdata/code-review-v5130-tests.py.
 #
-# v5.12.18 (2026-11-29, order 16:21Z (4): 48 superseded runs
-# queued on 11-29, old heads and duplicates): A WORKFLOW CONCURRENCY GROUP
-# FOR THE EVENTS THAT CHANGE OR REOPEN A HEAD. On GitHub, a `synchronize`,
-# `opened`, `reopened` or `ready_for_review` run is in one group per PR,
-# `code-review-pr-<n>`, with cancel-in-progress: a newer such run cancels
-# the PR's older one, queued or in progress, whatever its job. A `labeled`
-# run is in a group of its own (`code-review-run-<run_id>`), so v5.9.4's
-# hazard stays shut: no label (ci:full, dept:*) joins the PR's group, none
-# replaces or cancels a pending review, and v5.12.6's same-head twin (the
-# push's run plus the coordinator's re-added `code-review`) keeps both
-# runs. A Gitea run is in a group of its own too (Gitea cancels an older
-# head's runs on a push). The supersede job (v5.12.8) stays: it reaches a
-# `labeled` run on an older head, which the group does not. Where a cancel
-# is unsafe and why it is not taken: a `labeled` run (v5.9.4, v5.10.10).
-# There is no push trigger, so no main run is ever in the group. The
-# review job's and the gate's groups are unchanged. Its tests:
-# testdata/code-review-v51218-tests.py.
-#
-# v5.12.15: an incomplete review is not a finding: codex lists unread files in `unread`, one more pass reads them, and no verdict rests on them.
-# v5.12.14: only code is reviewed, only on a SPEC row PR; a trusted no-code PR is approved without Codex.
-# v5.12.13: drafts are not reviewed. The Codex and opencode guards and posts
-# read the live PR's draft flag, since a queued or re-run job's payload is
-# stale (testdata/code-review-v51213-tests.py).
-# v5.12.12 also (Codex's P1 on go-trusted-platform #2227 at c6c70f34): A
-# CANCELLED REVIEW IS NO REVIEW. The gate rejected an earlier approval only
-# when this run's review job failed; a cancelled re-review kept
-# REVIEW_RESULT=cancelled, the handoff re-ran its red gate, and that gate
-# reused the earlier approval, so auto-merge landed the head without the
-# requested review. The gate now fails closed on a cancelled review job as
-# on a failed one. testdata/code-review-v51212-tests.py part C.
-# v5.12.12 also (on trusted-firmware #821): the Review scope
-# job, API-only, takes a self-hosted bigdisk pool on github.com for a
-# same-repository head (a fork's head keeps ubuntu-latest), so a review no
-# longer waits behind the hosted queue. A repository adopts it with ci.yml
-# v1.53 or later, whose `Runner labels (ruling 633)` step accepts that line.
-# v5.12.12 (2026-11-21, rulings 1083 (5) and 1084 (1); Codex on
-# go-trusted-platform #2227, go-quicbaas #2662 and go-xkms #2323): TWO FIXES.
-# (1) THE GATE FAILS CLOSED WHILE A TWIN REVIEWS, APPROVAL OR NOT. The gate
-# line `[ "$verdict" = APPROVED ] || [ -z "$twin" ] || fail` let an approved
-# head pass while a requested re-review (an effort:, model: or agent: label)
-# was queued or in progress, so auto-merge could land the head before that
-# review reported. Now a twin's `Codex review` queued or in progress fails
-# the gate whatever the verdict; the twin's gate posts the head's check, and
-# its handoff (v5.12.7) re-runs this gate after a pass. After a requested
-# change the re-run reads REQUEST_CHANGES and fails.
-# (2) THE CANCEL READS EVERY PAGE. Cancel superseded runs listed each
-# status's runs with one request (per_page=100). The list is the workflow's,
-# every PR's runs, so under hosted load an older-head run of this PR past the
-# first 100 was never cancelled. It now reads page after page until a page
-# holds fewer than 100 runs, at most 10 pages. (3) A PUSHED FIX IS A NEW
-# ROUND BY RIGHT (ruling 1087 (3), owner order): the round limit stops only
-# a PR whose head has not moved since codex's latest verdict. A head that
-# differs from it is reviewed as the next round, past the limit, with no
-# owner-resume; needs-coordinator still goes on at the limit. 79 PRs sat at
-# the limit waiting on owner-resume. testdata/code-review-v51212-tests.py
-# part R holds the cases. Nothing else changes.
-#
-# v5.12.11 (2026-11-21, ruling 1079; Codex's two P1s on
-# go-trusted-platform #2227): FIVE FIXES.
-# (1) THE GUARD RUNS WHEREVER THE GATE RUNS. v5.12.10 ran the gate on every
-# non-draft event but left scope (InfoSec's guard) under the shared
-# condition, so on an unrelated label (dept:*, ci:full, task:in-progress, a
-# hold) scope was skipped, the gate read an empty SCOPE_SKIP, and a
-# CI-config-only change the guard had cleared lost its exemption: the
-# newest suite went red and no review could repair it, since the review
-# skips on skip=true. scope's `if:` is now the draft clause and the open
-# state: it runs on every non-draft event of an open PR, and the gate reads
-# this event's guard result. review and review-opencode keep the shared
-# condition, and review still skips on skip=true, so an unrelated label
-# still starts no review. A scope job that failed or was cancelled still
-# fails the gate closed (v5.12.2), and a skip other than `true` still
-# exempts no CI config. Cost: one short API-only scope job per unrelated
-# `labeled` event on a non-draft PR.
-# (2) THE HANDOFF WAITS FOR A NEWER RUN TO END. v5.12.7's handoff read each
-# newer run's status once, from the runs list, before reading its jobs: a
-# newer run still in progress (its gate red, or still running) was only a
-# warning and its gate was never re-run, so the newest required check
-# could stay red. The handoff now polls each newer run (GET the run, then
-# its jobs, every HANDOFF_POLL_S seconds) until the run is completed, then
-# re-runs a red gate as before (the gate job only, never a review). A
-# newer run whose own `Codex review` is queued or in progress is left to
-# its own gate, and so is a newer run whose gate has not started (gate
-# queued or waiting, or a queued run with no jobs yet): that gate reads
-# the approval itself, so a full hosted pool never turns this gate red or
-# holds its runner. Only a red gate in a run not yet completed is waited
-# for, and a gate still running is read again until it ends. The poll has
-# one bound for the step, HANDOFF_WAIT_S (300 s inside the gate's 600 s):
-# when it expires on a red gate the step FAILS with an ::error:: naming
-# the run, never a warning; on a gate still running it is a warning. An
-# API error stays a warning.
-# (3) A HOLD READ LIVE FAILS CLOSED. The gate's hold read (v5.12.1, after
-# the twin read) takes the labels from the live PR and now fails when the
-# PR answers no label list, instead of reading a missing list as no hold:
-# `needs-owner` or `needs-coordinator` on the PR refuses even a standing
-# approval of the head. The live hold is also read BEFORE the exemption
-# exit, so a hold refuses an exempt change too: a guard-cleared CI-only
-# PR (or a docs-only one) labelled needs-owner fails, where v5.12.1 to
-# v5.12.10 passed it.
-# (4) get_all FAILS ON A FAILED PAGE. Its callers run it inside `|| fail`,
-# where errexit is off, so a failed page request ended the listing as if
-# it were complete and a partial list (no reviews, say) passed on. A
-# failed page, or a page count that is not a number, now fails the call.
-# (5) A RETARGETED PR NEVER PASSES. The gate reads the live PR's base
-# before the no-review list and again with the hold labels: a base other
-# than this event's $BASE_REF fails, so a PR retargeted while the run
-# waited never passes on the old base's exempt diff or approval.
-# Tests: testdata/code-review-v51211-tests.py. Nothing else changes.
+# v5.12.18, v5.12.15 to v5.12.11 and v5.12.9 (LOCAL (go-quicraft): moved out to
+# keep the file under the size ceiling with this repository's LOCAL blocks): in
+# the handbook's README.md, code-review.yml changelog.
 #
 # v5.12.10 (2026-11-21, Codex's P1 on trusted-firmware #653): EVERY
 # NON-DRAFT SUITE CARRIES THE REQUIRED CONTEXT. v5.12.9 skipped the gate
@@ -575,42 +317,6 @@
 # approval in an unrelated label's run: fail closed. Cost: one short
 # hosted gate job per unrelated `labeled` event on a non-draft PR; a draft
 # still takes no runner. Nothing else changes.
-#
-# v5.12.9 (2026-11-21, CI-queue order, 07:2xZ): A RUN THAT
-# REQUESTS NO REVIEW TAKES NO RUNNER. go-trusted-platform had 148 runs
-# queued, 144 of them Code Review, for 54 PR heads: each new PR started
-# seven runs at one head within a second, one per pull_request_target
-# event (opened, then six `labeled`: code-review, dept:software and
-# task:ready, each twice), and every run took two hosted runners, the
-# scope job and the always() gate, even when its label requested nothing.
-# 64 of its 94 open PRs were drafts. GitHub cannot filter label names at
-# the trigger, so every job that takes a runner (scope, review,
-# review-opencode, gate) has one shared condition in its `if:`: not a
-# draft, and not a `labeled` event unless the label is code-review,
-# task:ready, agent:*, model:* or effort:* (the review job's own list,
-# verbatim; the review keeps its other conditions). `supersede` keeps
-# synchronize and reopened, and skips a draft too. A draft loses nothing:
-# `ready_for_review` (v5.10.12) starts its run at promotion.
-# The gate alone also runs on a `labeled` needs-owner or needs-coordinator
-# event on a non-draft head, so a hold added to an approved head re-runs
-# the gate, which fails on the hold: a held PR never auto-merges.
-# THE SKIPPED GATE IS NOT THE REQUIRED CHECK. A job its `if:` skips
-# reports success, and `Code Review (codex)` is the required context
-# (v5.11.0), so the gate's name is an expression: `Code Review (codex)`
-# exactly when the gate runs (the same condition), and `Code Review (not
-# requested)` when it is skipped. A skipped run never posts the required
-# name. (v5.12.10: the gate now runs on every non-draft event, so only
-# a draft's gate is skipped; the shared condition stands for scope,
-# review and review-opencode.) The by-name lookups still hold: the twin
-# read and the review's twin wait look for `Codex review` queued or in progress, which a skipped
-# run never has; the handoff re-runs only a newer gate named `Code Review
-# (codex)` that ended failure or cancelled, which a skipped gate never is;
-# `supersede` reads `Codex review` and `Code Review (opencode)` by name,
-# unchanged. Nothing else changes.
-#
-# Older changelog entries (v1 to v5.12.18) are in the handbook's
-# software/templates/github-actions/README.md, "code-review.yml changelog";
-# the entries below stay because the suites read them.
 #
 # v5.12.7 (2026-11-21, Codex's P1 on go-xkms #2327): THE TWIN HANDOFF
 # REACHES THE NEWEST SUITE. v5.12.6's gate fails at once when a twin
@@ -1010,6 +716,85 @@ env:
   # base go.mod files and codex's diff all start from its merge base with
   # $EVENT_SHA, so they read one change.
   BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  # v5.19.0 (B1, B2, B4): THE HEAD APPROVAL, one jq function for every check that passes a head on an
+  # approval (approval_of, the guard's reuse, norunner). Input {reviews, files: <paths, null if unread>};
+  # cr_head_approval(reviewer; approvers; head; author) gives {state, who, at | on, sensitive, paths, tenant}:
+  #   - ruling 590: the allowlist is the approvers and the reviewer, case ignored; each one's latest decisive
+  #     review (a dismissal is no verdict) stands. Any REQUEST_CHANGES wins; else an APPROVED of the head by
+  #     a login other than the author (not the reviewer first); else NONE.
+  #   - B4: a GPU fallback approval (cr_gpu) approves nothing.
+  #   - B1: a sensitive change (cr_sensitive; unread is sensitive) passes, here and in the config-only class,
+  #     only with cr_tenant_ok: the Tenant's (user.id TENANT_APPROVER_ID, Bot) latest decisive review
+  #     APPROVED on THIS head.
+  # cr_sensitive (B2): SENSITIVE_PATHS, or a segment whose words (split at non-alphanumerics and camelCase),
+  # one or two adjacent joined, match SENSITIVE_WORDS. Extend, never trim (testdata/code-review-v5190-paths.txt).
+  TENANT_APPROVER_ID: '353751782'
+  SENSITIVE_PATHS: '^\.github/|(^|/)scripts/factory/|(^|/)scripts/(lane-|pump|factory)[^/]*$'
+  SENSITIVE_WORDS: '[a-z0-9]*auth(?!or(?!i[sz]))[a-z0-9]*|perms?|polic(y|ies)|oidc|saml|jw[setk]s?|jose|sso|mfa|2fa|t?otp|fido2?|ctap2?|passkeys?|piv|yubikey|log[io]n|passw(or)?ds?|passphrases?|[a-z0-9]*creds?|credentials?|[a-z0-9]*secrets?|bearer|[a-z0-9]*token[a-z0-9]*|abac|acls?|iam|permissions?|pep|[a-z0-9]*crypt[a-z0-9]*|ciphers?|aead|aes|gcm|chacha20|rsa|ecdsa|ecdh|ed25519|x25519|hmac|hkdf|[a-z0-9]*kdf[a-z0-9]*|argon2[a-z]*|[a-z0-9]*kms[a-z0-9]*|hsm|pkcs[0-9]*|[a-z0-9]*tpm[a-z0-9]*|fips[0-9]*|x509[a-z0-9]*|pki|ca|tcg|[a-z0-9]*certs?|cert[a-z0-9]*|csr|acme|m?tls|ssl|[a-z0-9]*key(ring|store|chain|gen|wrap|slot|provider|source|input|ex|mgr|material|pair|share|custody)[a-z0-9]*|(vol|nil|priv|pub|private|public|recovery|master|root|api|sign|signing|wrap|wrapping|data|share|ca|cluster|kek|dek|ssh|host|disk|volume|session|encryption|seal|unseal|barrier|import|export|rotate|rotation)keys?|rekey[a-z0-9]*|kek|dek|[a-z0-9]*seal[a-z0-9]*|[a-z0-9]*barrier[a-z0-9]*|ceremon(y|ies)|enclaves?|attest[a-z0-9]*|luks2?|shamir|frost|dkg|sigstore|cosign|sign|signed|signers?|signing|signatures?|security|secure|privileges?|privileged|unsigned|gitsign|trust[a-z0-9]*|[a-z0-9]*escrow[a-z0-9]*|opaque|quantum|pqc|mlkem|mldsa|kyber|dilithium|slhdsa|sharestore|initgate|tenantgate|ratelimit|factors?|pinselect|webauthn|vault|roles?|rbac'
+  # B2: a segment holding a SENSITIVE_PARTS stem, or a path matching the default branch's .github/sensitive-paths
+  # (a regex a line; never the PR's copy; absent is none; unread fails), is sensitive too.
+  SENSITIVE_PARTS: 'auth(?!or(?!i[sz]))|crypt|cipher|secret|key|token|cred|pass|pw|otp|oath|kms|tpm|hsm|pkcs|x509|cert|tls|ssl|ssh|seal|barrier|attest|enclave|tee|tdx|sev|trustzone|trust|mem|harden|constanttime|wipe|tenant|kv|polic|perm|privilege|rbac|vault|kdf|argon|luks|shamir|frost|dkg|escrow|fido|ctap|webauthn|yubikey|saml|oidc|jwt|jose|acme|ceremon|quantum|mlkem|mldsa|kyber|dilithium|slhdsa|ratelimit|initgate|tenantgate|sharestore|pinselect|login|logon|hmac|hkdf|aead|chacha|ecdsa|ecdh|25519|fips|sigstore|cosign|gitsign|secur|signer|signing|signature|unsigned'
+  CR_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+  SENSITIVE_REPO_SH: |
+    cr_repo_paths() { # -> SENSITIVE_REPO_PATHS
+      local c
+      [ -n "$CR_DEFAULT_BRANCH" ] || return 1
+      c=$(curl -sS --proto '=http,https' --max-time 60 --retry 3 --retry-all-errors -o cr-sp.json -w '%{http_code}' "${hdr[@]}" \
+        "$REPO_API/contents/.github/sensitive-paths?ref=$(jq -rn --arg b "$CR_DEFAULT_BRANCH" '$b | @uri')") || return 1
+      case "$c" in
+        404) SENSITIVE_REPO_PATHS= ;;
+        200) SENSITIVE_REPO_PATHS=$(jq -r '.content | gsub("\\s"; "") | @base64d | split("\n")
+               | map(sub("#.*"; "") | gsub("^\\s+|\\s+$"; "") | select(. != "")) | join("|")' cr-sp.json) || return 1 ;;
+        *) return 1 ;;
+      esac
+      export SENSITIVE_REPO_PATHS
+    }
+  HEAD_APPROVAL_JQ: |
+    def cr_gpu: (.body // "") | test("^<!-- codex-review:verdict head=[0-9a-f]{40} round=[0-9]+ -->\n<!-- opencode-review:verdict head=");
+    def cr_sensitive: # [paths] -> the sensitive ones
+      (env.SENSITIVE_REPO_PATHS // error("the default branch's .github/sensitive-paths is unread")) as $r
+      | [ .[] | select(type != "string" or test(env.SENSITIVE_PATHS; "i") or ($r != "" and test($r; "i"))
+                     or any(split("/")[] | ascii_downcase; test(env.SENSITIVE_PARTS))
+                     or any(split("/")[] | gsub("(?<a>[a-z0-9])(?<b>[A-Z])"; "\(.a)_\(.b)") | ascii_downcase
+                            | [splits("[^a-z0-9]+") | select(length > 0)] as $t
+                            | $t[], (range(1; $t | length) as $i | $t[$i - 1] + $t[$i]);
+                            test("^(" + env.SENSITIVE_WORDS + ")$"))) ];
+    def cr_paths($n): # the API's changed files, counted against the PR's changed_files -> [paths] or null
+      if type == "array" and length == $n then [ .[] | .filename, (.previous_filename // empty) ] else null end;
+    def cr_last: sort_by(.submitted_at // "", .id) | last;
+    def cr_tenant_ok($s): # [reviews] -> the Tenant's latest decisive review approves $s (B1)
+      if (env.TENANT_APPROVER_ID // "" | test("^[1-9][0-9]*$")) then . else error("no TENANT_APPROVER_ID") end
+      | [ .[] | select(((.user.id // 0) | tostring) == env.TENANT_APPROVER_ID and .user.type == "Bot"
+                       and (.state | IN("APPROVED", "CHANGES_REQUESTED", "REQUEST_CHANGES", "DISMISSED"))) ]
+      | cr_last | (. != null and .state == "APPROVED" and .dismissed != true and .commit_id == $s);
+    def cr_head_approval($u; $l; $s; $a):
+      if (.reviews | type) != "array" then error("not a list") else . end
+      | if ((env.TENANT_APPROVER_ID // "") | test("^[1-9][0-9]*$")) and ((env.SENSITIVE_PATHS // "") != "")
+           and ((env.SENSITIVE_WORDS // "") != "") and ((env.SENSITIVE_PARTS // "") != "") then . else error("TENANT_APPROVER_ID or SENSITIVE_* is unset") end
+      | (if .files == null then ["(the changed files, not read in full)"]
+         elif (.files | type) == "array" then .files | cr_sensitive else error("the files are not a list") end) as $hit
+      | [ ($l | split(",")[]), $u | gsub("^\\s+|\\s+$"; "") | ascii_downcase | select(length > 0) ] as $ok
+      | ($u | ascii_downcase) as $cx | ($a | ascii_downcase) as $au
+      | [ .reviews[] | if type != "object" then error("a review is not an object") else . end
+                     | (if .state == "CHANGES_REQUESTED" then .state = "REQUEST_CHANGES" else . end)
+                     | (if .dismissed == true then .state = "DISMISSED" else . end)
+                     | select((.user.login? | type) == "string"
+                              and (.state == "APPROVED" or .state == "REQUEST_CHANGES" or .state == "DISMISSED")) ] as $all
+      | ($all | cr_tenant_ok($s)) as $tok
+      | { sensitive: ($hit | length > 0), paths: $hit[0:5], tenant: $tok } as $x
+      | [ $all[] | (.user.login | ascii_downcase) as $w | select(any($ok[]; . == $w)) ]
+      | group_by(.user.login | ascii_downcase) | map(cr_last)
+      | ([ .[] | select(.state == "REQUEST_CHANGES") ] | cr_last) as $rc
+      | ([ .[] | select(.state == "APPROVED" and .commit_id == $s and (.user.login | ascii_downcase) != $au
+                        and ((.user.login | ascii_downcase) != $cx or (cr_gpu | not))) ]
+         | sort_by((.user.login | ascii_downcase) == $cx, .submitted_at // "", .id) | first) as $ap
+      | if $rc != null then {state: "REQUEST_CHANGES", who: $rc.user.login,
+                             on: (if ($rc.commit_id | type) == "string" then $rc.commit_id else "an unread commit" end)} + $x
+        elif $ap == null then {state: "NONE", who: ""} + $x
+        elif $x.sensitive and ($tok | not) then
+          {state: "NONE", who: "", by: $ap.user.login,
+           why: "\($ap.user.login) approved \($s), but it touches a sensitive path (\($hit[0:5] | join(", "))): the Tenant (user id \(env.TENANT_APPROVER_ID)) must approve \($s) too (v5.19.0)"} + $x
+        else {state: "APPROVED", who: $ap.user.login, at: ($ap.submitted_at // "")} + $x end;
   # v5.14.2 (P1-a): THE REVIEW ATTEMPT READER, jq defs over one
   # run's jobs body (GET /actions/runs/<id>/jobs). Each reader of attempts
   # (the guard's carry and reuse, both gates, the queue job) runs these, so
@@ -1659,17 +1444,110 @@ jobs:
           echo "skip=$skip" >> "$GITHUB_OUTPUT"
           exit 0
 
+  # v5.19.0 (header): the codex runner probe. Its output picks the job that
+  # carries `Code Review (codex)`: the codex job (present) or `norunner`
+  # (absent). A failed read or a bound reached reads present.
+  runner:
+    name: Codex runner probe
+    if: >-
+      github.server_url == 'https://github.com'
+      && github.event_name != 'merge_group'
+      && github.event.pull_request.draft != true
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      codex_runner: ${{ steps.probe.outputs.codex_runner }}
+    env:
+      GH_API_TOKEN: ${{ github.token }}
+      NO_RUNNER_AFTER: '600'
+    steps:
+      # Absent: in this workflow's runs (the only one with `codex` jobs) a
+      # codex job has waited NO_RUNNER_AFTER s or more with no runner, AND no
+      # codex job is in progress on a runner or started or ended on one in
+      # that time. Bounds: 2 pages of 100 runs per active status, 2 pages of
+      # runs completed in 90 min (only those updated in the window opened),
+      # 60 job reads, 20 s a call, 150 s in all.
+      - name: Read whether a codex runner takes jobs
+        id: probe
+        run: |
+          set -uo pipefail
+          present() { echo "codex runner: present ($*)"; echo "codex_runner=present" >> "$GITHUB_OUTPUT"; exit 0; }
+          [[ ${NO_RUNNER_AFTER:-} =~ ^[1-9][0-9]*$ ]] || present "NO_RUNNER_AFTER is not a count"
+          hdr=(-H "Authorization: token $GH_API_TOKEN" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
+          fetch() {
+            local code
+            code=$(curl -sS --proto '=https' --max-time 20 --retry 2 --retry-all-errors \
+                     -o probe.json -w '%{http_code}' "${hdr[@]}" "$REPO_API$1") || return 1
+            case "$code" in 2??) cat probe.json ;; *) return 1 ;; esac
+          }
+          now=$(date -u +%s) reads=0 queued=''
+          wf=$(fetch "/actions/runs/$GITHUB_RUN_ID" | jq -r '.workflow_id // empty') || present "this run is unread"
+          [[ $wf =~ ^[0-9]+$ ]] || present "this run's workflow is unread"
+          jobs_of() { # run id -> st: started, queued or none
+            local body
+            reads=$((reads + 1))
+            [ "$reads" -le 60 ] || present "more than 60 runs to read"
+            [ "$SECONDS" -lt 150 ] || present "the 150 s bound"
+            body=$(fetch "/actions/runs/$1/jobs?per_page=100") || present "the jobs of run $1 are unread"
+            st=$(jq -r --argjson now "$now" --argjson age "$NO_RUNNER_AFTER" "$CODEX_ATTEMPT_JQ"'
+                [ cr_jobs | select(((.labels // []) | index("codex")) != null) ] as $c
+                | if any($c[]; (.runner_name // "") != ""
+                         and (.status == "in_progress"
+                              or ([.started_at, .completed_at] | map(cr_epoch // 0) | max) >= $now - $age))
+                  then "started"
+                  elif any($c[]; (.status == "queued" or .status == "waiting" or .status == "pending")
+                         and (.runner_name // "") == ""
+                         and ((.created_at | cr_epoch) // $now) <= $now - $age)
+                  then "queued" else "none" end' <<<"$body") || present "the jobs of run $1 are unread"
+          }
+          for s in queued in_progress waiting pending; do
+            for page in 1 2; do
+              body=$(fetch "/actions/workflows/$wf/runs?status=$s&per_page=100&page=$page") || present "the $s runs are unread"
+              ids=$(jq -r --argjson me "$GITHUB_RUN_ID" 'if (.workflow_runs | type) != "array" then error("no runs")
+                      else .workflow_runs[] | select(.id != $me) | .id end' <<<"$body") || present "the $s runs are unread"
+              for id in $ids; do
+                jobs_of "$id"
+                case "$st" in started) present "a codex job runs or ran in run $id" ;; queued) queued=${queued:-$id} ;; esac
+              done
+              [ "$(jq '.workflow_runs | length' <<<"$body")" -eq 100 ] || break
+              [ "$page" -lt 2 ] || present "more than 200 $s runs"
+            done
+          done
+          [ -n "$queued" ] || present "no codex job has waited ${NO_RUNNER_AFTER} s for a runner"
+          since=$(date -u -d "@$((now - 5400))" +%Y-%m-%dT%H:%M:%SZ) || present "no clock"
+          for page in 1 2; do
+            body=$(fetch "/actions/workflows/$wf/runs?status=completed&created=%3E%3D$since&per_page=100&page=$page") ||
+              present "the completed runs are unread"
+            ids=$(jq -r --argjson now "$now" --argjson age "$NO_RUNNER_AFTER" "$CODEX_ATTEMPT_JQ"'
+                    if (.workflow_runs | type) != "array" then error("no runs")
+                    else .workflow_runs[] | select(((.updated_at | cr_epoch) // $now) >= $now - $age) | .id end' <<<"$body") ||
+              present "the completed runs are unread"
+            for id in $ids; do
+              jobs_of "$id"
+              [ "$st" != started ] || present "a codex job ran in run $id within ${NO_RUNNER_AFTER} s"
+            done
+            [ "$(jq '.workflow_runs | length' <<<"$body")" -eq 100 ] || break
+            [ "$page" -lt 2 ] || present "more than 200 runs completed in 90 minutes"
+          done
+          echo "::warning::codex runner absent: a codex job (run $queued) has waited ${NO_RUNNER_AFTER} s or more and none started or ended in that time; Code Review (codex) passes on a Claude approval of the head (v5.19.0)."
+          echo "codex_runner=absent" >> "$GITHUB_OUTPUT"
+
   review:
     name: >-
       ${{ github.server_url == 'https://github.com'
       && github.event.pull_request.draft != true
       && github.event.pull_request.head.repo.full_name == github.repository
+      && needs.runner.outputs.codex_runner != 'absent'
       && 'Code Review (codex)' || 'Codex review' }}
-    needs: scope
+    needs: [scope, runner]
     if: >-
       !cancelled()
       && github.event.pull_request.draft != true
       && github.event.pull_request.head.repo.full_name == github.repository
+      && needs.runner.outputs.codex_runner != 'absent'
       && (github.server_url == 'https://github.com'
       || (needs.scope.result == 'success'
       && github.event.pull_request.draft != true
@@ -2805,10 +2683,13 @@ jobs:
                 # v5.13.0: a twin's `Code Review (codex)` job counts only
                 # while its guard runs or after it passed (a review in flight);
                 # one whose guard was skipped runs the gate steps alone.
+                # v5.19.0: and only on the codex runner (the label); the
+                # hosted `norunner` job holds the guard step's name too.
                 jrc=0
                 jq -e --arg t "$my_start" --argjson id "$id" --argjson me "$GITHUB_RUN_ID" '
                     any(.jobs[]?; (.name == "Codex review"
                                    or (.name == "Code Review (codex)"
+                                       and ((.labels // []) | index("codex")) != null
                                        and any(.steps[]?; .name == "Check the container, the request, the head and any standing verdict"
                                                           and (.status == "in_progress"
                                                                or (.status == "completed" and .conclusion == "success")))))
@@ -2847,7 +2728,8 @@ jobs:
                 echo "::error::$REVIEWER has REQUEST_CHANGES standing on $EVENT_SHA. Push a new head that addresses it."
                 exit 1
               fi
-              if jq -e 'any(.[]; .state == "APPROVED")' <<<"$mine" >/dev/null; then
+              # v5.19.0 (B4): never a GPU approval (cr_gpu, HEAD_APPROVAL_JQ).
+              if jq -e "$HEAD_APPROVAL_JQ"'any(.[]; .state == "APPROVED" and (cr_gpu | not))' <<<"$mine" >/dev/null; then
                 # v5.10.8: not past `needs-owner`, read live: the wait was long.
                 owner_hold
                 echo "$REVIEWER approved $EVENT_SHA in the twin run that came first, after a $twin_waited s wait. Not reviewing it twice."
@@ -3181,14 +3063,11 @@ jobs:
                 appr=$(jq -c '[ .[] | select(.state == "APPROVED") ] | sort_by(.submitted_at // "", .id) | last' <<<"$mine") ||
                   die "could not read the $REVIEWER approval of $EVENT_SHA"
                 why=$(reusable "$EVENT_SHA" "$appr") || exit 1
-                # v5.15.0 (owner ruling: Codex reviews every PR): an approval
-                # that is only the local model's fallback (its body opens with
-                # the codex verdict marker and then the opencode-review verdict
-                # marker, which Codex's own body never does) is not Codex's:
-                # Codex reviews the head. v5.17.0 (B4): nothing stands in if
-                # Codex is unavailable; Claude reviews it.
+                # v5.15.0: the local model's fallback approval (cr_gpu,
+                # HEAD_APPROVAL_JQ, v5.19.0 B4) is not Codex's: Codex reviews
+                # the head; if Codex is unavailable, Claude does (v5.17.0).
                 if [ "$why" = ok ] && [ "$FORGE" = github ] &&
-                   ! jq -e 'any(.[]; .state == "APPROVED" and ((.body // "") | test("^<!-- codex-review:verdict head=[0-9a-f]{40} round=[0-9]+ -->\n<!-- opencode-review:verdict head=") | not))' <<<"$mine" >/dev/null; then
+                   ! jq -e "$HEAD_APPROVAL_JQ"'any(.[]; .state == "APPROVED" and (cr_gpu | not))' <<<"$mine" >/dev/null; then
                   why="it is a GPU approval, never reused (v5.17.0, owner ruling 1856)"
                 fi
                 if [ "$why" = ok ]; then
@@ -4639,6 +4518,7 @@ jobs:
           hdr=(-H "Authorization: token $GH_API_TOKEN")
           [ "$FORGE" != github ] ||
             hdr+=(-H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
+          eval "$SENSITIVE_REPO_SH"; cr_repo_paths || fail "cannot read .github/sensitive-paths"
           get() { # path -> body; fails unless 2xx
             local code
             code=$(curl -sS --proto '=http,https' --max-time 60 --retry 3 --retry-all-errors \
@@ -4823,6 +4703,7 @@ jobs:
             who=$(printf '%s\n%s\n' "$3" "$reviews" |
                   jq -sr --arg h "$2" "{pr: .[0], reviews: .[1], head: \$h} | $CONFIG_ONLY_APPROVER" 2>/dev/null) || return 1
             [ -n "$who" ] && [ "$who" != null ] || return 1
+            printf '%s\n%s\n' "$files" "$reviews" | jq -se --arg h "$2" "$HEAD_APPROVAL_JQ"'(.[0] | [.[] | .filename, (.previous_filename // empty)] | cr_sensitive == []) or (.[1] | cr_tenant_ok($h))' >/dev/null 2>&1 || return 1 # v5.19.0 B1
             live=$(co_get "/pulls/$1") || return 1
             # LOCAL (go-quicraft): a needs-owner hold on this final live read refuses the exemption, and so does a base
             # (sha or ref) other than the one the files were classified against: a retarget after the file lookup.
@@ -5138,41 +5019,14 @@ jobs:
           }
           # v5.16.0 (owner ruling 590, sdlc.md): THE APPROVAL READER, verbatim
           # in both gates and the queue job. approval_of prints, as JSON,
-          # what decides head $2 among the reviews $1 of a PR authored by $3:
-          # the allowlist is REVIEW_APPROVERS (comma-separated; the job env)
-          # plus $REVIEWER, letter case ignored. Each allowlisted login's
-          # latest decisive review ACROSS ALL HEADS stands (APPROVED,
-          # REQUEST_CHANGES or DISMISSED, by submitted_at then id; GitHub's
-          # state DISMISSED, or a dismissed flag, is no verdict, so a
-          # dismissal never revives that login's earlier approval). Any of
-          # those a REQUEST_CHANGES, on any head (sdlc.md: an approval does
-          # not retire a finding from an earlier head):
-          # {"state":"REQUEST_CHANGES","who":<the latest to ask>,"on":<its
-          # commit>}; else an APPROVED of $2 by a login other than $3 (one
-          # other than $REVIEWER first): {"state":"APPROVED","who":<login>,
-          # "at":<its time>}; else {"state":"NONE","who":""}. A login outside
-          # the list (a lane App) never counts, and an approval of another
-          # head never passes; an author unread fails.
-          approval_of() { # reviews head author -> decision JSON
+          # what decides head $2 among the reviews $1 of a PR authored by $3
+          # whose changed paths are $4 (JSON; null when not read in full, which
+          # is sensitive). v5.19.0: cr_head_approval decides. An author unread fails.
+          approval_of() { # reviews head author paths -> decision JSON
             [ -n "$3" ] || fail "cannot read the author of the pull request on $2"
-            jq -c --arg u "$REVIEWER" --arg l "${REVIEW_APPROVERS:-}" --arg s "$2" --arg a "$3" '
-                if type != "array" then error("not a list") else . end
-                | [ ($l | split(",")[]), $u | gsub("^\\s+|\\s+$"; "") | ascii_downcase | select(length > 0) ] as $ok
-                | ($u | ascii_downcase) as $cx | ($a | ascii_downcase) as $au
-                | [ .[] | if type != "object" then error("a review is not an object") else . end
-                        | (if .state == "CHANGES_REQUESTED" then .state = "REQUEST_CHANGES" else . end)
-                        | (if .dismissed == true then .state = "DISMISSED" else . end)
-                        | select((.user.login? | type) == "string"
-                                 and (.state == "APPROVED" or .state == "REQUEST_CHANGES" or .state == "DISMISSED"))
-                        | (.user.login | ascii_downcase) as $w | select(any($ok[]; . == $w)) ]
-                | group_by(.user.login | ascii_downcase) | map(sort_by(.submitted_at // "", .id) | last)
-                | ([ .[] | select(.state == "REQUEST_CHANGES") ] | sort_by(.submitted_at // "", .id) | last) as $rc
-                | ([ .[] | select(.state == "APPROVED" and .commit_id == $s and (.user.login | ascii_downcase) != $au) ]
-                   | sort_by((.user.login | ascii_downcase) == $cx, .submitted_at // "", .id) | first) as $ap
-                | if $rc != null then {state: "REQUEST_CHANGES", who: $rc.user.login,
-                                       on: (if ($rc.commit_id | type) == "string" then $rc.commit_id else "an unread commit" end)}
-                  elif $ap != null then {state: "APPROVED", who: $ap.user.login, at: ($ap.submitted_at // "")}
-                  else {state: "NONE", who: ""} end' <<<"$1" ||
+            printf '%s\n%s\n' "$1" "${4:-null}" |
+              jq -sc --arg u "$REVIEWER" --arg l "${REVIEW_APPROVERS:-}" --arg s "$2" --arg a "$3" \
+                "$HEAD_APPROVAL_JQ"'{reviews: .[0], files: .[1]} | cr_head_approval($u; $l; $s; $a)' ||
               fail "cannot read the reviews of $2"
           }
 
@@ -5289,7 +5143,13 @@ jobs:
           # (approval_of), the author read from the live PR holds just read.
           author=$(jq -r '.user.login // empty' <<<"$pr") || fail "cannot read the author of PR $PR_NUM"
           reviews=$(get_all "/pulls/$PR_NUM/reviews?") || fail "cannot read the reviews of PR $PR_NUM"
-          decided=$(approval_of "$reviews" "$EVENT_SHA" "$author") || exit 3
+          # v5.19.0 (B1, B2): every changed path, counted against the live
+          # PR's changed_files (cr_paths: a list not read in full is null,
+          # sensitive), for the Tenant's part of the decision.
+          paths=$(get_all "/pulls/$PR_NUM/files?") || fail "cannot read the changed files of PR $PR_NUM"
+          paths=$(jq -c --argjson n "$(jq '.changed_files // -1' <<<"$pr")" "$HEAD_APPROVAL_JQ"'cr_paths($n)' <<<"$paths") ||
+            fail "cannot read the changed files of PR $PR_NUM"
+          decided=$(approval_of "$reviews" "$EVENT_SHA" "$author" "$paths") || exit 3
           verdict=$(jq -r '.state' <<<"$decided") || fail "cannot read the verdict on $EVENT_SHA"
           who=$(jq -r '.who' <<<"$decided") || fail "cannot read the verdict on $EVENT_SHA"
           # v5.12.6: not approved while a twin reviews the head: that run's
@@ -5342,6 +5202,8 @@ jobs:
             REQUEST_CHANGES) fail "$who requested changes on $(jq -r '.on' <<<"$decided"), standing on $EVENT_SHA: no approval releases it (ruling 590)" ;;
             *)
               # v5.14.5: the true cause, never a label the PR already carries.
+              why=$(jq -r '.why // empty' <<<"$decided") || fail "cannot read the verdict on $EVENT_SHA"
+              [ -z "$why" ] || fail "$why"
               why=$(unreviewed "$reviews") || exit 3
               fail "no $REVIEWER approval of $EVENT_SHA, and none by another allowlisted reviewer other than the author (REVIEW_APPROVERS, ruling 590): $why" ;;
           esac
@@ -6265,6 +6127,7 @@ jobs:
           hdr=(-H "Authorization: token $GH_API_TOKEN")
           [ "$FORGE" != github ] ||
             hdr+=(-H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
+          eval "$SENSITIVE_REPO_SH"; cr_repo_paths || fail "cannot read .github/sensitive-paths"
           get() { # path -> body; fails unless 2xx
             local code
             code=$(curl -sS --proto '=http,https' --max-time 60 --retry 3 --retry-all-errors \
@@ -6449,6 +6312,7 @@ jobs:
             who=$(printf '%s\n%s\n' "$3" "$reviews" |
                   jq -sr --arg h "$2" "{pr: .[0], reviews: .[1], head: \$h} | $CONFIG_ONLY_APPROVER" 2>/dev/null) || return 1
             [ -n "$who" ] && [ "$who" != null ] || return 1
+            printf '%s\n%s\n' "$files" "$reviews" | jq -se --arg h "$2" "$HEAD_APPROVAL_JQ"'(.[0] | [.[] | .filename, (.previous_filename // empty)] | cr_sensitive == []) or (.[1] | cr_tenant_ok($h))' >/dev/null 2>&1 || return 1 # v5.19.0 B1
             live=$(co_get "/pulls/$1") || return 1
             # LOCAL (go-quicraft): a needs-owner hold on this final live read refuses the exemption, and so does a base
             # (sha or ref) other than the one the files were classified against: a retarget after the file lookup.
@@ -6764,41 +6628,14 @@ jobs:
           }
           # v5.16.0 (owner ruling 590, sdlc.md): THE APPROVAL READER, verbatim
           # in both gates and the queue job. approval_of prints, as JSON,
-          # what decides head $2 among the reviews $1 of a PR authored by $3:
-          # the allowlist is REVIEW_APPROVERS (comma-separated; the job env)
-          # plus $REVIEWER, letter case ignored. Each allowlisted login's
-          # latest decisive review ACROSS ALL HEADS stands (APPROVED,
-          # REQUEST_CHANGES or DISMISSED, by submitted_at then id; GitHub's
-          # state DISMISSED, or a dismissed flag, is no verdict, so a
-          # dismissal never revives that login's earlier approval). Any of
-          # those a REQUEST_CHANGES, on any head (sdlc.md: an approval does
-          # not retire a finding from an earlier head):
-          # {"state":"REQUEST_CHANGES","who":<the latest to ask>,"on":<its
-          # commit>}; else an APPROVED of $2 by a login other than $3 (one
-          # other than $REVIEWER first): {"state":"APPROVED","who":<login>,
-          # "at":<its time>}; else {"state":"NONE","who":""}. A login outside
-          # the list (a lane App) never counts, and an approval of another
-          # head never passes; an author unread fails.
-          approval_of() { # reviews head author -> decision JSON
+          # what decides head $2 among the reviews $1 of a PR authored by $3
+          # whose changed paths are $4 (JSON; null when not read in full, which
+          # is sensitive). v5.19.0: cr_head_approval decides. An author unread fails.
+          approval_of() { # reviews head author paths -> decision JSON
             [ -n "$3" ] || fail "cannot read the author of the pull request on $2"
-            jq -c --arg u "$REVIEWER" --arg l "${REVIEW_APPROVERS:-}" --arg s "$2" --arg a "$3" '
-                if type != "array" then error("not a list") else . end
-                | [ ($l | split(",")[]), $u | gsub("^\\s+|\\s+$"; "") | ascii_downcase | select(length > 0) ] as $ok
-                | ($u | ascii_downcase) as $cx | ($a | ascii_downcase) as $au
-                | [ .[] | if type != "object" then error("a review is not an object") else . end
-                        | (if .state == "CHANGES_REQUESTED" then .state = "REQUEST_CHANGES" else . end)
-                        | (if .dismissed == true then .state = "DISMISSED" else . end)
-                        | select((.user.login? | type) == "string"
-                                 and (.state == "APPROVED" or .state == "REQUEST_CHANGES" or .state == "DISMISSED"))
-                        | (.user.login | ascii_downcase) as $w | select(any($ok[]; . == $w)) ]
-                | group_by(.user.login | ascii_downcase) | map(sort_by(.submitted_at // "", .id) | last)
-                | ([ .[] | select(.state == "REQUEST_CHANGES") ] | sort_by(.submitted_at // "", .id) | last) as $rc
-                | ([ .[] | select(.state == "APPROVED" and .commit_id == $s and (.user.login | ascii_downcase) != $au) ]
-                   | sort_by((.user.login | ascii_downcase) == $cx, .submitted_at // "", .id) | first) as $ap
-                | if $rc != null then {state: "REQUEST_CHANGES", who: $rc.user.login,
-                                       on: (if ($rc.commit_id | type) == "string" then $rc.commit_id else "an unread commit" end)}
-                  elif $ap != null then {state: "APPROVED", who: $ap.user.login, at: ($ap.submitted_at // "")}
-                  else {state: "NONE", who: ""} end' <<<"$1" ||
+            printf '%s\n%s\n' "$1" "${4:-null}" |
+              jq -sc --arg u "$REVIEWER" --arg l "${REVIEW_APPROVERS:-}" --arg s "$2" --arg a "$3" \
+                "$HEAD_APPROVAL_JQ"'{reviews: .[0], files: .[1]} | cr_head_approval($u; $l; $s; $a)' ||
               fail "cannot read the reviews of $2"
           }
 
@@ -6915,7 +6752,13 @@ jobs:
           # (approval_of), the author read from the live PR holds just read.
           author=$(jq -r '.user.login // empty' <<<"$pr") || fail "cannot read the author of PR $PR_NUM"
           reviews=$(get_all "/pulls/$PR_NUM/reviews?") || fail "cannot read the reviews of PR $PR_NUM"
-          decided=$(approval_of "$reviews" "$EVENT_SHA" "$author") || exit 3
+          # v5.19.0 (B1, B2): every changed path, counted against the live
+          # PR's changed_files (cr_paths: a list not read in full is null,
+          # sensitive), for the Tenant's part of the decision.
+          paths=$(get_all "/pulls/$PR_NUM/files?") || fail "cannot read the changed files of PR $PR_NUM"
+          paths=$(jq -c --argjson n "$(jq '.changed_files // -1' <<<"$pr")" "$HEAD_APPROVAL_JQ"'cr_paths($n)' <<<"$paths") ||
+            fail "cannot read the changed files of PR $PR_NUM"
+          decided=$(approval_of "$reviews" "$EVENT_SHA" "$author" "$paths") || exit 3
           verdict=$(jq -r '.state' <<<"$decided") || fail "cannot read the verdict on $EVENT_SHA"
           who=$(jq -r '.who' <<<"$decided") || fail "cannot read the verdict on $EVENT_SHA"
           # v5.12.6: not approved while a twin reviews the head: that run's
@@ -6968,6 +6811,8 @@ jobs:
             REQUEST_CHANGES) fail "$who requested changes on $(jq -r '.on' <<<"$decided"), standing on $EVENT_SHA: no approval releases it (ruling 590)" ;;
             *)
               # v5.14.5: the true cause, never a label the PR already carries.
+              why=$(jq -r '.why // empty' <<<"$decided") || fail "cannot read the verdict on $EVENT_SHA"
+              [ -z "$why" ] || fail "$why"
               why=$(unreviewed "$reviews") || exit 3
               fail "no $REVIEWER approval of $EVENT_SHA, and none by another allowlisted reviewer other than the author (REVIEW_APPROVERS, ruling 590): $why" ;;
           esac
@@ -7112,6 +6957,7 @@ jobs:
           [[ $QUEUE_REF == "refs/heads/gh-readonly-queue/$base/pr-"* ]] ||
             fail "the queue ref '$QUEUE_REF' is not on the queue base $base"
           hdr=(-H "Authorization: token $GH_API_TOKEN" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
+          eval "$SENSITIVE_REPO_SH"; cr_repo_paths || fail "cannot read .github/sensitive-paths"
           get() { # path -> body; fails unless 2xx
             local code
             code=$(curl -sS --proto '=https' --max-time 60 --retry 3 --retry-all-errors \
@@ -7176,6 +7022,7 @@ jobs:
             who=$(printf '%s\n%s\n' "$3" "$reviews" |
                   jq -sr --arg h "$2" "{pr: .[0], reviews: .[1], head: \$h} | $CONFIG_ONLY_APPROVER" 2>/dev/null) || return 1
             [ -n "$who" ] && [ "$who" != null ] || return 1
+            printf '%s\n%s\n' "$files" "$reviews" | jq -se --arg h "$2" "$HEAD_APPROVAL_JQ"'(.[0] | [.[] | .filename, (.previous_filename // empty)] | cr_sensitive == []) or (.[1] | cr_tenant_ok($h))' >/dev/null 2>&1 || return 1 # v5.19.0 B1
             live=$(co_get "/pulls/$1") || return 1
             # LOCAL (go-quicraft): a needs-owner hold on this final live read refuses the exemption, and so does a base
             # (sha or ref) other than the one the files were classified against: a retarget after the file lookup.
@@ -7283,52 +7130,33 @@ jobs:
           }
           # v5.16.0 (owner ruling 590, sdlc.md): THE APPROVAL READER, verbatim
           # in both gates and the queue job. approval_of prints, as JSON,
-          # what decides head $2 among the reviews $1 of a PR authored by $3:
-          # the allowlist is REVIEW_APPROVERS (comma-separated; the job env)
-          # plus $REVIEWER, letter case ignored. Each allowlisted login's
-          # latest decisive review ACROSS ALL HEADS stands (APPROVED,
-          # REQUEST_CHANGES or DISMISSED, by submitted_at then id; GitHub's
-          # state DISMISSED, or a dismissed flag, is no verdict, so a
-          # dismissal never revives that login's earlier approval). Any of
-          # those a REQUEST_CHANGES, on any head (sdlc.md: an approval does
-          # not retire a finding from an earlier head):
-          # {"state":"REQUEST_CHANGES","who":<the latest to ask>,"on":<its
-          # commit>}; else an APPROVED of $2 by a login other than $3 (one
-          # other than $REVIEWER first): {"state":"APPROVED","who":<login>,
-          # "at":<its time>}; else {"state":"NONE","who":""}. A login outside
-          # the list (a lane App) never counts, and an approval of another
-          # head never passes; an author unread fails.
-          approval_of() { # reviews head author -> decision JSON
+          # what decides head $2 among the reviews $1 of a PR authored by $3
+          # whose changed paths are $4 (JSON; null when not read in full, which
+          # is sensitive). v5.19.0: cr_head_approval decides. An author unread fails.
+          approval_of() { # reviews head author paths -> decision JSON
             [ -n "$3" ] || fail "cannot read the author of the pull request on $2"
-            jq -c --arg u "$REVIEWER" --arg l "${REVIEW_APPROVERS:-}" --arg s "$2" --arg a "$3" '
-                if type != "array" then error("not a list") else . end
-                | [ ($l | split(",")[]), $u | gsub("^\\s+|\\s+$"; "") | ascii_downcase | select(length > 0) ] as $ok
-                | ($u | ascii_downcase) as $cx | ($a | ascii_downcase) as $au
-                | [ .[] | if type != "object" then error("a review is not an object") else . end
-                        | (if .state == "CHANGES_REQUESTED" then .state = "REQUEST_CHANGES" else . end)
-                        | (if .dismissed == true then .state = "DISMISSED" else . end)
-                        | select((.user.login? | type) == "string"
-                                 and (.state == "APPROVED" or .state == "REQUEST_CHANGES" or .state == "DISMISSED"))
-                        | (.user.login | ascii_downcase) as $w | select(any($ok[]; . == $w)) ]
-                | group_by(.user.login | ascii_downcase) | map(sort_by(.submitted_at // "", .id) | last)
-                | ([ .[] | select(.state == "REQUEST_CHANGES") ] | sort_by(.submitted_at // "", .id) | last) as $rc
-                | ([ .[] | select(.state == "APPROVED" and .commit_id == $s and (.user.login | ascii_downcase) != $au) ]
-                   | sort_by((.user.login | ascii_downcase) == $cx, .submitted_at // "", .id) | first) as $ap
-                | if $rc != null then {state: "REQUEST_CHANGES", who: $rc.user.login,
-                                       on: (if ($rc.commit_id | type) == "string" then $rc.commit_id else "an unread commit" end)}
-                  elif $ap != null then {state: "APPROVED", who: $ap.user.login, at: ($ap.submitted_at // "")}
-                  else {state: "NONE", who: ""} end' <<<"$1" ||
+            printf '%s\n%s\n' "$1" "${4:-null}" |
+              jq -sc --arg u "$REVIEWER" --arg l "${REVIEW_APPROVERS:-}" --arg s "$2" --arg a "$3" \
+                "$HEAD_APPROVAL_JQ"'{reviews: .[0], files: .[1]} | cr_head_approval($u; $l; $s; $a)' ||
               fail "cannot read the reviews of $2"
           }
           # v5.16.0 (owner ruling 590): the allowlisted verdict on the head
           # (approval_of), the author read from the live PR above.
           author=$(jq -r '.user.login // empty' <<<"$pr") || fail "cannot read the author of PR $pr_num"
-          decided=$(approval_of "$all" "$head" "$author") || exit 3
+          # v5.19.0 (B1, B2): every changed path, counted against the PR's
+          # changed_files (cr_paths: not read in full is null, sensitive).
+          paths=$(co_all "/pulls/$pr_num/files?") || fail "cannot read the changed files of PR $pr_num"
+          paths=$(jq -c --argjson n "$(jq '.changed_files // -1' <<<"$pr")" "$HEAD_APPROVAL_JQ"'cr_paths($n)' <<<"$paths") ||
+            fail "cannot read the changed files of PR $pr_num"
+          decided=$(approval_of "$all" "$head" "$author" "$paths") || exit 3
           who=$(jq -r '.who' <<<"$decided") || fail "cannot read the verdict on $head"
           case "$(jq -r '.state' <<<"$decided")" in
             APPROVED) ;;
             REQUEST_CHANGES) fail "$who requested changes on $(jq -r '.on' <<<"$decided"), standing on $head (PR $pr_num): no approval releases it (ruling 590)" ;;
-            *) fail "no $REVIEWER approval of $head (PR $pr_num), and none by another allowlisted reviewer other than the author (REVIEW_APPROVERS, ruling 590)" ;;
+            *)
+              why=$(jq -r '.why // empty' <<<"$decided") || fail "cannot read the verdict on $head"
+              [ -z "$why" ] || fail "$why (PR $pr_num)"
+              fail "no $REVIEWER approval of $head (PR $pr_num), and none by another allowlisted reviewer other than the author (REVIEW_APPROVERS, ruling 590)" ;;
           esac
           # v5.16.0: the Codex checks (a non-empty body, no review of the head
           # live or failed since, the lineage) hold when the deciding approval
@@ -7358,3 +7186,167 @@ jobs:
             esac
           fi
           echo "$who approved $head, the head of PR $pr_num; queue commit $QUEUE_SHA passes Code Review (codex)."
+
+
+  # v5.19.0 (header): `Code Review (codex)` while the probe reads the codex
+  # runner absent. The name is the `if:` without !cancelled() (the gate's
+  # pattern), so a skipped job never carries the required name. It passes
+  # on $REVIEWER's approval of the head, and on a sensitive path on the
+  # Tenant's approval of the head as well. No concurrency group: a re-run
+  # never cancels a newer run's check.
+  norunner:
+    name: >-
+      ${{ github.server_url == 'https://github.com'
+      && github.event_name != 'merge_group'
+      && github.event.pull_request.draft != true
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && needs.runner.outputs.codex_runner == 'absent'
+      && 'Code Review (codex)' || 'Code Review (codex runner present)' }}
+    needs: runner
+    if: >-
+      !cancelled()
+      && github.server_url == 'https://github.com'
+      && github.event_name != 'merge_group'
+      && github.event.pull_request.draft != true
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && needs.runner.outputs.codex_runner == 'absent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read     # CI Gate, before the Claude review starts (v5.17.0 B3)
+      issues: write    # the unavailable marker comment
+      actions: write   # dispatch code-review-claude.yml; cancel a twin waiting for the runner
+    env:
+      GH_API_TOKEN: ${{ github.token }}
+      EVENT_ACTION: ${{ github.event.action }}
+      EVENT_LABEL: ${{ github.event.label.name }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      # The guard step's name: code-review-on-ci.yml re-runs this job after
+      # a `[ci-gate]` failure. Every other reader of it needs the codex label.
+      - name: Check the container, the request, the head and any standing verdict
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+          fail() { echo "::error::Code Review (codex): $*" >&2; exit 3; }
+          [ -n "$REVIEWER" ] || fail "CODEX_REVIEWER is not set for this repository"
+          [[ $EVENT_SHA =~ ^[0-9a-f]{40}$ && $PR_NUM =~ ^[0-9]+$ ]] || fail "the event names no pull request head"
+          hdr=(-H "Authorization: token $GH_API_TOKEN" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
+          api() { # method path [json-file] -> body; 1 unless 2xx
+            local code opt=()
+            if [ "$1" = GET ]; then opt=(--retry 3 --retry-all-errors); fi
+            if [ -n "${3:-}" ]; then opt+=(-H 'Content-Type: application/json' --data-binary "@$3"); fi
+            code=$(curl -sS --proto '=https' --max-time 60 "${opt[@]}" -o nr.json -w '%{http_code}' -X "$1" "${hdr[@]}" "$REPO_API$2") || return 1
+            case "$code" in 2??) cat nr.json ;; *) echo "::warning::$1 $2 answered HTTP $code" >&2; return 1 ;; esac
+          }
+          eval "$SENSITIVE_REPO_SH"; cr_repo_paths || fail "cannot read .github/sensitive-paths"
+          get() { api GET "$1" || fail "cannot read $1"; }
+          get_all() { # path ending in ? -> every page (at most 30) as one array
+            local p=1 all='[]' got n
+            while :; do
+              [ "$p" -le 30 ] || fail "$1 lists more than 30 pages"
+              got=$(get "$1per_page=100&page=$p")
+              n=$(jq 'if type == "array" then length else error("not a list") end' <<<"$got") || fail "$1 is not a list"
+              all=$(jq -c --argjson a "$all" '$a + .' <<<"$got")
+              [ "$n" -eq 100 ] || break
+              p=$((p + 1))
+            done
+            printf '%s\n' "$all"
+          }
+          # (a) The gate's re-checks (v5.12.11, v5.14.4) and the live head.
+          holds() {
+            pr=$(get "/pulls/$PR_NUM")
+            local base
+            base=$(jq -r '.base.ref // empty' <<<"$pr")
+            [ "$base" = "$BASE_REF" ] ||
+              fail "PR $PR_NUM was retargeted from $BASE_REF to ${base:-no base}; this run's change and verdict are not for its base"
+            jq -e '.labels | type == "array"' <<<"$pr" >/dev/null || fail "cannot read the labels of PR $PR_NUM"
+            ! jq -e 'any(.labels[]; .name == "needs-owner")' <<<"$pr" >/dev/null ||
+              fail "PR $PR_NUM is on hold (needs-owner): no approval of $EVENT_SHA passes until the label comes off (v5.12.1, v5.12.11)"
+            [ "$(jq -r '.head.sha // empty' <<<"$pr")" = "$EVENT_SHA" ] ||
+              fail "PR $PR_NUM moved off $EVENT_SHA; the run for its new head checks it"
+          }
+          holds
+          # (c) Every changed path, counted against the PR's changed_files
+          # (cr_paths: a list not read in full is null, which is sensitive).
+          paths=$(get_all "/pulls/$PR_NUM/files?")
+          paths=$(jq -c --argjson n "$(jq '.changed_files // -1' <<<"$pr")" "$HEAD_APPROVAL_JQ"'cr_paths($n)' <<<"$paths") ||
+            fail "cannot read the changed files of PR $PR_NUM"
+          holds
+          reviews=$(get_all "/pulls/$PR_NUM/reviews?")
+          author=$(jq -r '.user.login // empty' <<<"$pr")
+          [ -n "$author" ] || fail "cannot read the author of PR $PR_NUM"
+          # (b) THE HEAD APPROVAL (v5.19.0 B1, B4): cr_head_approval, as in
+          # the gates and the queue job.
+          decided=$(printf '%s\n%s\n' "$reviews" "$paths" |
+                    jq -sc --arg u "$REVIEWER" --arg l "${REVIEW_APPROVERS:-}" --arg s "$EVENT_SHA" --arg a "$author" \
+                      "$HEAD_APPROVAL_JQ"'{reviews: .[0], files: .[1]} | cr_head_approval($u; $l; $s; $a)') ||
+            fail "cannot read the reviews of PR $PR_NUM"
+          sensitive=$(jq -r 'if .sensitive then "yes" else "no" end' <<<"$decided")
+          case "$(jq -r '.state' <<<"$decided")" in
+            REQUEST_CHANGES) fail "$(jq -r '"\(.who) requested changes on \(.on)"' <<<"$decided"), and that verdict stands: push a change that addresses it" ;;
+            APPROVED)
+              echo "$(jq -r '.who' <<<"$decided") approved $EVENT_SHA (sensitive path: $sensitive); the codex runner is absent."
+              exit 0 ;;
+          esac
+          why=$(jq -r '.why // empty' <<<"$decided")
+          [ -z "$why" ] || fail "$why"
+          # (d) No approval: on a round event (v5.18.0), with the review
+          # requested and CI Gate green (v5.17.0 B3), start the Claude review
+          # and fail; its approval re-runs the failed jobs and this one passes.
+          case "$EVENT_ACTION:$EVENT_LABEL" in
+            ready_for_review:*|labeled:code-review) ;;
+            *) fail "$REVIEWER has not approved $EVENT_SHA, and this event starts no review round (v5.18.0): mark the PR ready for review or add code-review" ;;
+          esac
+          jq -e '[.labels[]?.name] | index("code-review") != null and index("task:ready") != null and index("task:in-progress") == null' <<<"$pr" >/dev/null ||
+            fail "$REVIEWER has not approved $EVENT_SHA, and no review is requested (code-review and task:ready, not task:in-progress)"
+          ci=$(get "/commits/$EVENT_SHA/check-runs?check_name=CI%20Gate&filter=latest&per_page=100" | jq -r '
+              [.check_runs[]? | select(.name == "CI Gate" and .app.slug? == "github-actions")]
+              | if length == 0 then "none" elif any(.[]; .status != "completed") then "pending"
+                elif all(.[]; .conclusion == "success") then "success" else "failure" end')
+          [ "$ci" = success ] ||
+            fail "[ci-gate] CI Gate on $EVENT_SHA is $ci: the Claude review starts when it is green; code-review-on-ci.yml re-runs this check then"
+          # A twin on this head whose codex job got a runner reviews it. One
+          # whose codex job waits for the absent runner is cancelled, or the
+          # Claude review would wait for it.
+          wf=$(get "/actions/runs/$GITHUB_RUN_ID" | jq -r '.workflow_id')
+          twins=$(get "/actions/workflows/$wf/runs?head_sha=$EVENT_SHA&per_page=100" |
+                  jq -r --argjson me "$GITHUB_RUN_ID" --arg t "Code Review: PR #$PR_NUM into $BASE_REF at $EVENT_SHA" \
+                    '.workflow_runs[] | select(.id != $me and .display_title == $t and .status != "completed") | .id')
+          for id in $twins; do
+            st=$(get "/actions/runs/$id/jobs?per_page=100" | jq -r '
+                [ .jobs[]? | select(((.labels // []) | index("codex")) != null and .status != "completed") ]
+                | if any(.[]; (.runner_name // "") != "") then "running" elif length > 0 then "waiting" else "none" end')
+            case "$st" in
+              running) fail "a codex runner took the review of $EVENT_SHA in run $id; its verdict decides" ;;
+              waiting) api POST "/actions/runs/$id/cancel" >/dev/null || echo "::warning::could not cancel run $id" ;;
+            esac
+          done
+          # The marker code-review-claude.yml reads, once per head; of two
+          # posted at once, the later is deleted.
+          m="<!-- codex-review:unavailable head=$EVENT_SHA "
+          mine() { get_all "/issues/$PR_NUM/comments?" | jq -r --arg u "$REVIEWER" --arg m "$m" \
+                     '.[] | select((.user.login == $u or .user.login == "github-actions[bot]") and ((.body // "") | contains($m))) | .id' | sort -n; }
+          # (the later duplicates: this job's login only)
+          ours() { get_all "/issues/$PR_NUM/comments?" | jq -r --arg m "$m" \
+                     '[ .[] | select((.body // "") | contains($m)) ] | sort_by(.id) | .[1:][] | select(.user.login == "github-actions[bot]") | .id'; }
+          seen=$(mine)
+          if [ -z "$seen" ]; then
+            round=1
+            if [ "$EVENT_ACTION" != labeled ]; then
+              round=$(jq -r --arg u "$REVIEWER" '[ .[] | select(.user.login == $u) | (.body // "")
+                        | capture("<!-- codex-review:verdict head=[0-9a-f]{40} round=(?<r>[0-9]+)")? | .r | tonumber ] | (max // 0) + 1' <<<"$reviews")
+            fi
+            jq -n --arg m "$m" --arg r "$round" --arg s "$EVENT_SHA" --arg t "$([ "$sensitive" = no ] || echo " A sensitive path: the Tenant must approve it too.")" '{body: (
+                "\($m)round=\($r) tier=deep -->\nNo codex runner has taken a job for 10 minutes, so Claude reviews `\($s)` in Codex'"'"'s place "
+                + "(code-review-claude.yml); its approval re-runs `Code Review (codex)`.\($t) (code-review.yml v5.19.0)")}' > nr-comment.json
+            api POST "/issues/$PR_NUM/comments" nr-comment.json >/dev/null || fail "cannot post the Codex-unavailable marker"
+            for id in $(ours); do api DELETE "/issues/comments/$id" >/dev/null || true; done
+          fi
+          [[ $DEFAULT_BRANCH =~ ^[A-Za-z0-9._/-]+$ ]] || fail "the repository names no default branch"
+          jq -n --arg r "$DEFAULT_BRANCH" --arg p "$PR_NUM" --arg h "$EVENT_SHA" '{ref: $r, inputs: {pr: $p, head: $h}}' > nr-dispatch.json
+          api POST "/actions/workflows/code-review-claude.yml/dispatches" nr-dispatch.json >/dev/null ||
+            fail "the codex runner is absent and starting the Claude review failed: run code-review-claude.yml with pr $PR_NUM and head $EVENT_SHA"
+          fail "the codex runner is absent and $REVIEWER has not approved $EVENT_SHA: Claude reviews it (code-review-claude.yml, started); its approval re-runs and passes this check (v5.19.0)"

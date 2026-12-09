@@ -502,8 +502,12 @@ def section_k(src, ev):
 
 def section_x(src):
     rv = job(src, "review")
-    m = once(r"\[ \"\$FORGE\" = github \] (?:&& \[ \"\$\{frontier:-1\}\" = 1 \] )?&&\n\s+! jq -e '([^\n]*)' <<<\"\$mine\" >/dev/null; then\n\s+(?:: > \"\$WORK/fallback-approved\"|why=\"it is a GPU approval)",
+    m = once(r"\[ \"\$FORGE\" = github \] (?:&& \[ \"\$\{frontier:-1\}\" = 1 \] )?&&\n\s+! jq -e (?:\"\$HEAD_APPROVAL_JQ\")?'([^\n]*)' <<<\"\$mine\" >/dev/null; then\n\s+(?:: > \"\$WORK/fallback-approved\"|why=\"it is a GPU approval)",
              rv, "the fallback-approval test")
+    # v5.19.0 (B4): the test is cr_gpu, from the head approval's jq library.
+    if '! jq -e "$HEAD_APPROVAL_JQ"' in rv:
+        lib = re.search(r"\n  HEAD_APPROVAL_JQ: \|\n((?:    [^\n]*\n|\n)+?)(?=  \S|\S)", src)
+        m = "".join(l[4:] + "\n" for l in lib.group(1).split("\n")) + m
     sha = "a" * 40
     fb = {"state": "APPROVED", "body": f"<!-- codex-review:verdict head={sha} round=2 -->\n<!-- opencode-review:verdict head={sha} -->\n## Fallback review: APPROVED\n"}
     cx = {"state": "APPROVED", "body": f"<!-- codex-review:verdict head={sha} patch={'b' * 40} round=1 -->\n## Codex review: Approve\n"}

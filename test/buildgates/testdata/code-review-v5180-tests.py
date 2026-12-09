@@ -34,6 +34,26 @@ HERE = pathlib.Path(__file__).resolve().parent
 # on-CI workflow is read beside it.
 WF_PATH = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
 WF = WF_PATH.read_text()
+
+
+# v5.19.0 (Tenant review B1): the head approval's env, HEAD_APPROVAL_JQ and
+# its inputs, read from the workflow; every approval_of reads it.
+def head_env(src):
+    out = {}
+    m = re.search(r"\n  HEAD_APPROVAL_JQ: \|\n((?:    [^\n]*\n|\n)+?)(?=  \S|\S)", src)
+    out["HEAD_APPROVAL_JQ"] = "".join(l[4:] + "\n" for l in m.group(1).split("\n")) if m else ""
+    for k in ("TENANT_APPROVER_ID", "SENSITIVE_PATHS", "SENSITIVE_WORDS", "SENSITIVE_PARTS"):
+        m = re.search(r"\n  " + k + r": '([^']*)'\n", src)
+        out[k] = m.group(1) if m else ""
+    # v5.19.0: no repository list here (code-review-v5190-tests.py tests the reader).
+    out["SENSITIVE_REPO_PATHS"] = ""
+    out["SENSITIVE_REPO_SH"] = "cr_repo_paths() { SENSITIVE_REPO_PATHS=; export SENSITIVE_REPO_PATHS; }"
+    return out
+
+
+HEAD_ENV = head_env(WF)
+# The Tenant as GitHub's review API names it: its App's bot account, by id.
+TENANT_USER = {"login": "automatethethings-agent[bot]", "id": int(HEAD_ENV["TENANT_APPROVER_ID"] or 0), "type": "Bot"}
 ONCI_PATH = WF_PATH.parent / "code-review-on-ci.yml"
 ONCI = ONCI_PATH.read_text() if ONCI_PATH.exists() else None
 
@@ -62,7 +82,7 @@ def run(action, label):
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "out")
         open(out, "w").close()
-        env = {"PATH": os.environ["PATH"], "EVENT_ACTION": action, "EVENT_LABEL": label,
+        env = {**HEAD_ENV, "PATH": os.environ["PATH"], "EVENT_ACTION": action, "EVENT_LABEL": label,
                "GITHUB_OUTPUT": out, "REVIEWER": "codex"}
         r = subprocess.run(["bash", "-euo", "pipefail", "-c", case + "echo PASSED\n"],
                            env=env, capture_output=True, text=True)
@@ -115,7 +135,7 @@ for action, label, mine, want in (
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "out")
         open(out, "w").close()
-        env = {"PATH": os.environ["PATH"], "EVENT_ACTION": action, "EVENT_LABEL": label, "EVENT_SHA": "c" * 40,
+        env = {**HEAD_ENV, "PATH": os.environ["PATH"], "EVENT_ACTION": action, "EVENT_LABEL": label, "EVENT_SHA": "c" * 40,
                "GITHUB_OUTPUT": out, "REVIEWER": "codex", "MINE": mine,
                "BASE_SHA": "b" * 40, "BASE_REF": "main", "GITHUB_RUN_ID": "77", "PR_NUM": "7", "DIFF": DIFF}  # LOCAL (go-quicraft)
         r = subprocess.run(["bash", "-euo", "pipefail", "-c", STUBS + lab + reuse + case + "echo ROUND\n"],
