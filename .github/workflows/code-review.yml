@@ -2894,7 +2894,7 @@ jobs:
             fi
           fi
 
-          # v5.18.0: REVIEW ONLY WHAT IS READY: a round starts only on ready_for_review or `code-review` added.
+          # v5.18.0 (owner order 12-06): REVIEW ONLY WHAT IS READY. A round starts only on ready_for_review or `code-review` added.
           case "${EVENT_ACTION}:${EVENT_LABEL}" in
             ready_for_review:*|labeled:code-review) ;;
             *)
