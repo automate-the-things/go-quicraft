@@ -243,7 +243,14 @@ for ref in $refs; do
   # Go prints the tag time as "2026-10-21 00:35:47.26 +0000 UTC"; date -d
   # takes it without the fraction and the zone name. A never-tagged image
   # reports the zero time, a large negative number.
-  tagged=$(dk image inspect -f '{{.Metadata.LastTagTime}}' "$ref" 2>/dev/null | sed -E 's/\.[0-9]+//; s/ [A-Z]+$//')
+  # B1: the inspect runs on its own, not in a pipeline, so a timed-out or
+  # failed call is seen here. An empty time given to date -d reads as
+  # today's midnight, which would make a fresh image look old and reap it.
+  if ! tagged=$(dk image inspect -f '{{.Metadata.LastTagTime}}' "$ref" 2>/dev/null) || [ -z "$tagged" ]; then
+    echo "keep  image $ref (docker image inspect gave no tag time)"
+    continue
+  fi
+  tagged=$(printf '%s\n' "$tagged" | sed -E 's/\.[0-9]+//; s/ [A-Z]+$//')
   tagged=$(date -d "$tagged" +%s 2>/dev/null) || tagged=
   case $tagged in ''|*[!0-9]*) ;; *) [ "$tagged" -le "$t" ] || t=$tagged ;; esac
   if [ $((now - t)) -lt "$image_min_age" ]; then
