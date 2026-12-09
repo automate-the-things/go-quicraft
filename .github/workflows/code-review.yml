@@ -2129,28 +2129,12 @@ jobs:
           CODEX_COPY=$WORK/codex-auth.json
           CODEX_JOB_HOME=$WORK/codex-home
           die() { echo "::error::$*" >&2; printf '%s\n' "$*" >> "$WORK/error"; exit 1; }
-          # v5.15.0 (owner order 12-04): CODEX UNAVAILABLE. Set only on
-          # positive evidence that root reads, never on anything the PR head
-          # or codex's review run can write: the login missing from the
-          # runner, a login with no access token, or the output of a root
-          # `codex exec` (the refresh call, or the probe below) naming a usage
-          # limit, HTTP 401 or a signed-out login. The step output
-          # unavailable=true becomes the job output codex_unavailable, on
-          # which the error step dispatches code-review-claude.yml to review
-          # this head in Codex's place (v5.17.0).
-          # Anything else (a lock timeout, a codex timeout, a bad answer) is
-          # an ordinary failure: no fallback.
-          # 401 only in an HTTP or status form (`HTTP 401`, `HTTP/1.1 401`,
-          # `status 401`, `"status":401`, `code 401`, `401 Unauthorized`),
-          # never a bare 401 anywhere in the text (security review of #210).
+          # v5.15.0: CODEX UNAVAILABLE on positive root evidence only (CHANGELOG-code-review.md).
           unavailable_text() { # FILE -> 0 when root's codex output shows Codex unavailable
             [ -s "$1" ] &&
               grep -Eiq 'usage[ _-]?limit|(http/[0-9.]+ |http[ :_-]?|(status|status ?code|code)[" :=_-]{0,3})401([^0-9]|$)|(^|[^0-9])401 unauthori[sz]ed|unauthori[sz]ed|not (logged|signed) in|(log|sign) ?in again|auth(entication)? (failed|failure|error|required)|token (is )?(expired|revoked|invalid)' "$1"
           }
-          # v5.17.0 (owner ruling 1856; B4): no approval stands in for Codex.
-          # The v5.15.0 fallback-approved path (a GPU approval standing while
-          # Codex was unavailable) is gone; the caller ends red and the error
-          # step dispatches the Claude review.
+          # v5.17.0 (B4): no approval stands in for Codex.
           codex_unavailable() { # REASON
             echo "unavailable=true" >> "$GITHUB_OUTPUT"
             printf '%s\n' "$1" > "$WORK/codex-unavailable"
@@ -2215,16 +2199,7 @@ jobs:
           # A GET that never dies: it returns 1 when the forge gives no diff
           # (GitHub refuses one over its size limit), and the caller goes on
           # without it.
-          # v5.10.6 (Tenant Agent m2331 (2), ruling 410): the diff is pinned
-          # to $EVENT_SHA, never the PR's live head: GitHub's compare of the
-          # event's base branch with $EVENT_SHA (three dots: merge base to
-          # $EVENT_SHA) in the diff media type, which a later push cannot
-          # change. Gitea has no range diff in its API: it returns 1 there,
-          # as does a base or head the URL cannot carry.
-          # v5.10.9 (Tenant Agent m2355 (1), ruling 418; Codex's P1 at
-          # xkey-android #119): the base is the event's base commit,
-          # $BASE_SHA, not the base branch as it is when this runs, so the
-          # key's diff is the one codex reviews (base_commit below).
+          # The diff is pinned to $EVENT_SHA over $BASE_SHA (CHANGELOG v5.10.6, v5.10.9).
           pr_diff() {
             local code url
             [ "$FORGE" = github ] || return 1
@@ -2472,28 +2447,8 @@ jobs:
           fi
           echo "requested=true" >> "$GITHUB_OUTPUT"
 
-          # TWIN WAIT (v5.9.7, GitHub; ahead of the identity probe since v5.10.1):
-          # every twin of a head runs, so one
-          # whose older twin's codex job is still reviewing this head waits
-          # for that verdict and then reads it below. Only an in-progress codex
-          # job is waited for: a queued one may be waiting for this runner.
-          # v5.10.9 (Tenant Agent m2355 (1), ruling 418; Codex's P1 at
-          # go-luks2 #436): "older" is not the lower run id, which let a
-          # lower-id twin whose job started later review beside a higher-id
-          # one. The twins are ordered by the key (codex job started_at, run
-          # id), the same for every twin that reads it: a run waits for any
-          # other run on $EVENT_SHA whose codex job is in progress with a key
-          # before its own. A run that finds none reads the runs once more
-          # after TWIN_SETTLE seconds, so a twin whose start the API showed
-          # late is still ordered, before this run takes the review.
-          # v5.10.10 (Tenant Agent m2369, ruling 422; Codex's P1 at go-luks2
-          # #436): a twin is a run of THIS pull request on $EVENT_SHA: its
-          # display_title (the workflow's run-name: PR, base, head) is this
-          # run's. Two PRs from one branch into different bases share the
-          # head sha, and the later one waited for the other's verdict, then
-          # read its own PR's and died with no verdict. The runs'
-          # pull_requests list is not read: it is not reliable for
-          # pull_request_target on a shared head.
+          # TWIN WAIT (GitHub): wait for an in-progress twin's codex verdict, then read it. Twins: runs of THIS PR
+          # on $EVENT_SHA, ordered by (codex job started_at, run id) (CHANGELOG v5.9.7, v5.10.9, v5.10.10).
           twin_waited=0
           if [ "$FORGE" = github ]; then
             printf 'Authorization: Bearer %s\n' "$ACTIONS_TOKEN" > "$WORK/gha.hdr"
@@ -2726,13 +2681,7 @@ jobs:
             codex_model=$dm
             echo "REVIEW_ROUTES.codex.model: codex drives $codex_model."
           fi
-          # v5.14.6: THE REVIEW TIER (model-usage.md §4, Review tiers; REVIEW_TIER over
-          # DEEP_REVIEW_PATHS). codex's routing labels are the live labels, less
-          # agent: and model: under agent:opencode (those are the opencode job's).
-          # With none of model: or effort:, the tier reads every changed file of
-          # the PR from the API; a list not read in full is null, and REVIEW_TIER
-          # fails it closed to the deep tier. deep runs CODEX_DEEP_MODEL at high,
-          # complex the routed model at high; labelled and default run as routed.
+          # THE REVIEW TIER (REVIEW_TIER over DEEP_REVIEW_PATHS); an unread file list fails closed to deep.
           changed_files() { # -> every changed file, [{filename, previous_filename, binary}]; 1 unless all were read
             local page=1 pages=30 size=per_page=100 code n all='[]' gh=()
             if [ "$FORGE" = github ]; then
@@ -2935,24 +2884,8 @@ jobs:
               fi ;;
           esac
 
-          # THE REVIEW KEY (v5.9.8, Tenant Agent m2179 (1)): the patch-id of
-          # the PR's change, merge base to head (`git patch-id --verbatim`, v5.10.1). A
-          # head that only merged main in (ruling 107) keeps it, so codex does
-          # not review the same change twice. No diff from the forge (GitHub
-          # refuses one over its size limit) leaves it empty: the head is the
-          # key, as before v5.9.8.
-          # v5.10.2 (Tenant Agent m2286 (3)): the patch-id leaves out the
-          # whole `@@` line, so the same edit moved elsewhere keeps it.
-          # hunk_ctx is the second half of the key: the sha1 of one
-          # "<path><TAB><@@ line>" line per hunk, in diff order. v5.10.4: the
-          # whole `@@` line, its line numbers with the function context, so
-          # an edit moved within a function, or in a file with no function
-          # context, changes it. Merging main in keeps it while the PR's
-          # lines stay where they were; a merge that moves them reviews again.
-          # v5.10.6 (Tenant Agent m2331 (2), ruling 410): pr_diff reads the
-          # change pinned to $EVENT_SHA (merge base to $EVENT_SHA), never the
-          # PR's live head, so the key is the reviewed commit's even when the
-          # head moves while this run waits; on Gitea the head is the key.
+          # THE REVIEW KEY: patch-id + hunk_ctx of the change pinned to $EVENT_SHA; no diff -> the head is the key
+          # (CHANGELOG v5.9.8-v5.10.6).
           patch_id=""
           hunk_ctx=""
           if pr_diff "$WORK/pr.diff"; then
@@ -2992,16 +2925,7 @@ jobs:
                         resume: (($m.a | capture("\\bresume=(?<i>[0-9]+)\\b") | .i) // "") } ]
               | sort_by(.id)' <<<"$all")
 
-          # SAME PATCH: the latest standing verdict on another head with this
-          # patch at these hunk lines (v5.10.2; the whole `@@` line since
-          # v5.10.4) carries to this head
-          # without a codex run. An approval is posted again on $EVENT_SHA (the
-          # confirm step and automerge read a verdict on the head); a rejection
-          # fails this run, as on its own head. The same patch at other lines
-          # is a moved edit: codex reviews it. A label just added to
-          # change the route reviews again (above).
-          # v5.10.7: `needs-owner` is read BEFORE the carry: a head that is
-          # the same patch as an earlier approval is not approved past it.
+          # SAME PATCH: a standing verdict on another head with this key carries here (CHANGELOG v5.10.2-v5.10.7).
           owner_hold "$labels"
           round=""
           if [ -n "$patch_id" ] && [ -n "$hunk_ctx" ] && [ -z "$again" ]; then
@@ -3060,12 +2984,7 @@ jobs:
             fi
           fi
 
-          # v5.18.0 (owner order 12-06): REVIEW ONLY WHAT IS READY. A new round
-          # starts on two events alone: the PR marked ready for review, or the
-          # `code-review` label added. Every other event (a push, an open or
-          # reopen, another label, any label removal) ends here with no round
-          # and no reviewer call; the standing verdict and the carried
-          # approval above are unchanged. A re-run replays its own event.
+          # v5.18.0: REVIEW ONLY WHAT IS READY: a round starts only on ready_for_review or `code-review` added.
           case "${EVENT_ACTION}:${EVENT_LABEL}" in
             ready_for_review:*|labeled:code-review) ;;
             *)
@@ -3086,34 +3005,11 @@ jobs:
           fi
           [[ $done_rounds =~ ^[0-9]+$ ]] || die "could not count the $REVIEWER rounds on PR $PR_NUM"
           latest=$(jq -r 'if length == 0 then "" elif (last | .stands) then last | .state else "DISMISSED" end' <<<"$hist")
-          # v5.12.12 (ruling 1087 (3)): A PUSHED FIX IS A NEW
-          # ROUND BY RIGHT. The round limit stops only a PR whose head has not
-          # moved since codex's latest verdict (a re-run, a label event on the
-          # same head). A head that differs from the latest verdict's head is
-          # reviewed as the next round, past the limit, with no owner-resume:
-          # 79 PRs sat at the limit with fixes pushed. A same-patch head never
-          # reaches here (the SAME PATCH carry above), so a rebase is not a
-          # new round. v5.14.4: no label goes on at the limit. The check is
-          # below the owner resume.
+          # A PUSHED FIX IS A NEW ROUND past the limit (CHANGELOG v5.12.12).
           last_head=$(jq -r 'if length == 0 then "" else (last | .head // "") end' <<<"$hist")
           head_moved=0
           if [ -n "$last_head" ] && [ "$last_head" != "$EVENT_SHA" ]; then head_moved=1; fi
-          # v5.10.10 (Tenant Agent m2369, ruling 422; Codex's P1 at go-qrdb
-          # #1436): A LEFTOVER OWNER-RESUME IS NOT EVIDENCE. A restarted
-          # round whose verdict was filed but whose label did not come off
-          # (a failed delete, a cancelled job) left it on, and a later cycle
-          # at the owner limit restarted the count on it. On every run that
-          # reaches here with `owner-resume` on, the guard dates the label's
-          # LATEST addition in the issue timeline (GitHub: a `labeled` event;
-          # Gitea: a `label` entry with body "1", an addition; body "" is a
-          # removal). The label is fresh only when that addition is after
-          # the latest verdict (any addition, with no verdict yet; both
-          # times are read as seconds since the epoch, Z or offset) and no
-          # verdict marker records its timeline id as resume=. A label that
-          # is not fresh, or one with an addition the timeline does not date,
-          # is a leftover: the guard takes it off, says so, and counts as if
-          # it were absent. A fresh label is never taken off here (v5.10.9):
-          # the posting step takes it off once the round's verdict is filed.
+          # A leftover `owner-resume` (not added after the latest verdict) is taken off, not evidence (CHANGELOG v5.10.10).
           resume_id=""
           if jq -e 'index("owner-resume") != null' <<<"$labels" >/dev/null; then
             timeline=$(api_all "/issues/$PR_NUM/timeline?")
@@ -3162,27 +3058,7 @@ jobs:
               *) die "could not decide whether the owner-resume label on PR $PR_NUM is fresh" ;;
             esac
           fi
-          # v5.10.7: THE OWNER RESUMES. A count at the round limit starts
-          # over on the owner's evidence, as re-adding `code-review` does
-          # (which anyone with label rights can do already).
-          # v5.10.8 (Tenant Agent m2349 (2), ruling 416; Codex's P1 on
-          # v5.10.7 at go-qrdb #1436): ONLY ON EVIDENCE. A relabel can lose a
-          # label, so `needs-owner` absent is not the owner. The count starts
-          # over on an `owner-resume` label, taken off once used (v5.10.9:
-          # after the post), or, on GitHub, when the issue timeline records
-          # `needs-owner` taken off after the latest verdict by a person: not
-          # a bot, not the reviewer, not an agent principal (a login that starts `agent-`). Otherwise
-          # the count stands (v5.14.4: and no label is set).
-          # v5.10.9 (Tenant Agent m2355 (1), ruling 418; Codex's P1 at go-qrdb
-          # #1436): the guard only READS `owner-resume`. It stays on until the
-          # posting step has filed the restarted round's verdict (its marker
-          # round=1 records the resume) and then takes it off, so a run that
-          # fails before that (the checkout, the login, codex, the post)
-          # leaves the evidence for the next run. v5.10.10: only a fresh
-          # label is evidence (above), and its marker records resume=.
-          # v5.14.5 (owner decision 12-01): the resume is read at the round
-          # limit (five rounds); no label but `needs-owner` and
-          # `owner-resume` takes part in it.
+          # THE OWNER RESUMES at the round limit only on evidence (CHANGELOG v5.10.7-v5.14.5).
           if [ "$done_rounds" -ge "$limit" ] && [ "$latest" != APPROVED ]; then
             resumed=""
             if [ -n "$resume_id" ]; then
@@ -3225,13 +3101,7 @@ jobs:
           { echo "round=$round"; echo "limit=$limit"; } >> "$GITHUB_OUTPUT"
           echo "Codex round $round of $limit on PR $PR_NUM."
 
-          # v5.17.0 B3 (owner ruling 1856: frontier calls once per head on a
-          # green gate): Codex is called only on a head whose CI Gate is
-          # green. Read once, never polled, and
-          # only the GitHub Actions app's CI Gate counts (lib.sh ci_gate_state).
-          # Not green ends red with [ci-gate] in the error, and
-          # code-review-on-ci.yml re-runs this job when the CI workflow
-          # completes green on this head.
+          # v5.17.0 B3: Codex only on a green CI Gate (lib.sh ci_gate_state); else red [ci-gate].
           if [ "$FORGE" = github ]; then
             ci=$(gha "/commits/$EVENT_SHA/check-runs?check_name=CI%20Gate&filter=latest&per_page=100" | ci_gate_state) ||
               die "cannot read CI Gate on $EVENT_SHA"
@@ -3429,12 +3299,7 @@ jobs:
             requires "$SRC/$f" | sed "s|^|$f |" >> "$WORK/deps.want"
             public_requires "$SRC/$f" "$f" >> "$WORK/deps.pubhead"
           done
-          # THE CHANGED go.sum LINES (v5.10.3, Tenant Agent m2295 (2)): a module
-          # line the change adds to or replaces in the go.sum beside one of
-          # those go.mod files is fetched too, whether or not a require changed
-          # (go-trusted-platform #1580 replaced three h1: lines at the same
-          # version). A first-party module joins the first-party loop, a public
-          # one the public loop after the bumps; each is checked like the rest.
+          # THE CHANGED go.sum LINES: modules whose go.sum lines change are fetched too (CHANGELOG v5.10.3).
           : > "$WORK/deps.pubsum"
           declare -A inmods=()
           for f in "${mods[@]}"; do inmods[$f]=1; done
@@ -3485,16 +3350,9 @@ jobs:
           done
           rm -f "$WORK/base.mod"
 
-          # THE PUBLIC MODULES the change adds or bumps (v5.8): a head require
-          # that is not in the same base go.mod at the same version, at most
-          # 20. Each is a module zip from the proxy, hashed as Go's h1: hash
-          # (golang.org/x/mod/sumdb/dirhash Hash1) and compared with the h1:
-          # line in the go.sum beside that go.mod before anything is unpacked.
-          # The unpack writes only regular files under module@version/, never
-          # a link, at most 512 MiB and 50000 files; it reports a fixed reason,
-          # never a name from the zip. The handbook's
-          # testdata/code-review-modzip-tests.py runs this heredoc and the loop
-          # below, found by their first and last lines; keep those lines.
+          # THE PUBLIC MODULES the change adds or bumps (at most 20): proxy zips checked against go.sum h1: before
+          # unpack (CHANGELOG v5.8). testdata/code-review-modzip-tests.py finds this heredoc and the loop below by
+          # their first and last lines; keep those lines.
           cat > "$WORK/modzip.py" <<'PY'
           import base64, hashlib, os, shutil, stat, sys, zipfile
 
@@ -3550,16 +3408,7 @@ jobs:
               sys.exit(1)
           PY
 
-          # THE FIRST-PARTY MODULES (v5.10.0, Tenant Agent m2268 (1)): every
-          # first-party require of the head's go.mod files is a module zip from
-          # proxy.golang.org, never a forge tag archive: a tag that moved after
-          # it was published is not the module the build uses. Its h1: line in
-          # the go.sum beside that go.mod must equal sum.golang.org's line for
-          # the module, and modzip.py checks the zip against it before anything
-          # is unpacked under $DEPS. A private module is not on the proxy, so it
-          # is listed as not fetched. A module is keyed by its go.sum h1: too
-          # (v5.10.3): a second go.sum with another hash for the same version
-          # is checked against sum.golang.org, not skipped.
+          # THE FIRST-PARTY MODULES: proxy zips whose go.sum h1: must equal sum.golang.org's (CHANGELOG v5.10.0, v5.10.3).
           declare -A firsts=()
           while read -r f m v; do
             sum="$SRC/${f%go.mod}go.sum"
