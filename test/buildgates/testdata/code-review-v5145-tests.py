@@ -43,6 +43,26 @@ import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOW = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
+
+
+# v5.19.0 (Tenant review B1): the head approval's env, HEAD_APPROVAL_JQ and
+# its inputs, read from the workflow; every approval_of reads it.
+def head_env(src):
+    out = {}
+    m = re.search(r"\n  HEAD_APPROVAL_JQ: \|\n((?:    [^\n]*\n|\n)+?)(?=  \S|\S)", src)
+    out["HEAD_APPROVAL_JQ"] = "".join(l[4:] + "\n" for l in m.group(1).split("\n")) if m else ""
+    for k in ("TENANT_APPROVER_ID", "SENSITIVE_PATHS", "SENSITIVE_WORDS", "SENSITIVE_PARTS"):
+        m = re.search(r"\n  " + k + r": '([^']*)'\n", src)
+        out[k] = m.group(1) if m else ""
+    # v5.19.0: no repository list here (code-review-v5190-tests.py tests the reader).
+    out["SENSITIVE_REPO_PATHS"] = ""
+    out["SENSITIVE_REPO_SH"] = "cr_repo_paths() { SENSITIVE_REPO_PATHS=; export SENSITIVE_REPO_PATHS; }"
+    return out
+
+
+HEAD_ENV = head_env(WORKFLOW.read_text())
+# The Tenant as GitHub's review API names it: its App's bot account, by id.
+TENANT_USER = {"login": "automatethethings-agent[bot]", "id": int(HEAD_ENV["TENANT_APPROVER_ID"] or 0), "type": "Bot"}
 FAILS = []
 HEAD = "a" * 40
 BASE = "b" * 40
@@ -187,7 +207,12 @@ def section_v(src):
     m = re.match(r"# code-review-template: v5\.(14\.(\d+)|(1[5-9]|[2-9]\d)\.\d+) ", src)
     check(m is not None and (m.group(2) is None or int(m.group(2)) >= 5), "V1 line 1 is v5.14.5 or later")
     head = src.split("\njobs:\n", 1)[0]
-    check("\n# v5.14.5 (" in head and "code-review-v5145-tests.py" in head, "V2 the header has the v5.14.5 changelog entry")
+    # v5.19.0 moved the v5.14.5 entry to README.md's code-review.yml changelog.
+    _readme = HERE.parent / "README.md"
+    head += _readme.read_text().partition("\n## code-review.yml changelog\n")[2] if _readme.is_file() else ""
+    # LOCAL (go-quicraft): no README.md beside these suites; the entry is in the handbook's.
+    if _readme.is_file():
+        check("\n# v5.14.5 (" in head and "code-review-v5145-tests.py" in head, "V2 the header has the v5.14.5 changelog entry")
 
 
 def round_block(src):
@@ -314,14 +339,14 @@ def section_g(src):
                 SCOPE_RESULT="success", REVIEW_RESULT="skipped", HEAD_REF="row/12-thing", GUARD_SKIP="",
                 # LOCAL (go-quicraft): the gates also read REVIEW_SKIP, the
                 # live-base guard's skip= reason (skip=retargeted); none here.
-                REVIEW_SKIP="")
+                REVIEW_SKIP="", **HEAD_ENV)
     P, X = review_key(DIFF)
     Po, Xo = review_key(DIFF_OTHER)
 
     def live_pr(labels):
         return {"state": "open", "draft": False, "head": {"sha": HEAD, "repo": {"full_name": REPO}},
                 "base": {"ref": "main", "repo": {"full_name": REPO}}, "user": {"login": "o-agent[bot]", "id": 4242},
-                "labels": [{"name": l} for l in labels], "commits": 1}
+                "labels": [{"name": l} for l in labels], "commits": 1, "changed_files": 1}
 
     def rv(rid, head, state, body="ok", dismissed=False):
         r = {"id": rid, "state": state, "commit_id": head, "user": {"login": REVIEWER},
@@ -332,7 +357,7 @@ def section_g(src):
 
     def gate(script, labels, reviews=(), diff=(200, DIFF), **over):
         files = [{"filename": "pkg/x.go", "status": "modified"}]
-        routes = [["DIFF /compare/*", diff[0], diff[1]], ["/pulls/7/files?*page=1*", 200, json.dumps(files)],
+        routes = [["DIFF /compare/*", diff[0], diff[1]], ["/pulls/7/files?*&page=1", 200, json.dumps(files)],
                   ["/pulls/7/files?*", 200, "[]"],
                   [f"/compare/{BASE}...{HEAD}", 200, json.dumps({"files": [{"filename": "pkg/x.go", "status": "modified"}]})],
                   ["/actions/runs/77", 200, json.dumps({"workflow_id": 5})],

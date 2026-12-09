@@ -42,6 +42,36 @@ type gateTwinScript struct {
 	verdictOf  string
 	lineage    string
 	approvalOf string
+	// code-review v5.19.0 (B1-B4): the workflow-level env the gate's jq
+	// reads, HEAD_APPROVAL_JQ, TENANT_APPROVER_ID and the SENSITIVE_*
+	// patterns its cr_sensitive uses, as NAME=value pairs.
+	env []string
+}
+
+// workflowEnv returns the workflow-level env entry name from code-review.yml
+// as NAME=value: a `|` block scalar (its lines less the block's 4-space
+// indent) or a single-quoted scalar.
+func workflowEnv(t *testing.T, lines []string, name string) string {
+	t.Helper()
+	for i, l := range lines {
+		switch {
+		case l == "  "+name+": |":
+			var b strings.Builder
+			for _, f := range lines[i+1:] {
+				if f != "" && !strings.HasPrefix(f, "    ") {
+					break
+				}
+				b.WriteString(strings.TrimPrefix(f, "    "))
+				b.WriteString("\n")
+			}
+			return name + "=" + strings.TrimRight(b.String(), "\n") + "\n"
+		case strings.HasPrefix(l, "  "+name+": '") && strings.HasSuffix(l, "'"):
+			v := strings.TrimSuffix(strings.TrimPrefix(l, "  "+name+": '"), "'")
+			return name + "=" + strings.ReplaceAll(v, "''", "'")
+		}
+	}
+	t.Fatalf("code-review.yml: no workflow-level env %s", name)
+	return ""
 }
 
 // sliceFrom returns lines[i:] up to and including the first line (after i)
@@ -79,6 +109,11 @@ func extractGateTwin(t *testing.T) gateTwinScript {
 		t.Fatal("code-review.yml: no gate: job")
 	}
 	var s gateTwinScript
+	for _, n := range []string{"HEAD_APPROVAL_JQ", "TENANT_APPROVER_ID", "SENSITIVE_PATHS", "SENSITIVE_WORDS", "SENSITIVE_PARTS"} {
+		s.env = append(s.env, workflowEnv(t, lines, n))
+	}
+	// The repository's own .github/sensitive-paths list: none here.
+	s.env = append(s.env, "SENSITIVE_REPO_PATHS=")
 	for i := gate; i < len(lines); i++ {
 		l := lines[i]
 		ts := strings.TrimSpace(l)
@@ -157,6 +192,8 @@ func gateTwinAnswers(c gateTwinCase) map[string]string {
 		list("queued"):                       runs("queued"),
 		list("in_progress"):                  runs("in_progress"),
 		"/pulls/" + gateTwinPR + "/reviews?": reviews,
+		// v5.19.0 (B1): the gate reads every changed path of the PR.
+		"/pulls/" + gateTwinPR + "/files?": `[{"filename":"README.md"}]`,
 	}
 	if c.twinState != "" {
 		a["/actions/runs/"+gateTwinRun+"/jobs?per_page=100"] = fmt.Sprintf(
@@ -211,8 +248,9 @@ func runGateTwin(t *testing.T, s gateTwinScript, c gateTwinCase) (int, string) {
 		"SCOPE_RESULT=success",
 		"REVIEW_SKIP=",
 		// v5.16.0: the live PR the gate's holds read; approval_of takes its
-		// author, who is not the reviewer.
-		`pr='{"user":{"login":"pr-author"}}'`,
+		// author, who is not the reviewer. v5.19.0 (B1): its changed_files
+		// counts the one stubbed /files entry, so the list is read in full.
+		`pr='{"user":{"login":"pr-author"},"changed_files":1}'`,
 		s.fail,
 		stub.String(),
 		s.verdictOf,
@@ -227,6 +265,7 @@ func runGateTwin(t *testing.T, s gateTwinScript, c gateTwinCase) (int, string) {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), bash, path)
+	cmd.Env = append(os.Environ(), s.env...)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	code := 0
