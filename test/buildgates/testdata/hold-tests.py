@@ -5,6 +5,9 @@ passes only under the merge queue), and of automerge v13.7's restart.
 merge-queue-tests.py M18 to M20 read the template's text. These run the
 steps themselves under bash:
 
+  H12-H26 (v1.83.0) a change request standing at the head, by REVIEW_APPROVERS
+          or CODEX_REVIEWER only, holds the run (H20-H26: Tenant review F2).
+  Every step runs under bash -e, as GitHub Actions runs it (Tenant review F1).
   H1-H11  preflight's `Hold a pull request run` step, with a fake curl on
           PATH that answers the PR read from a canned reply: the payload
           path off github.com, the live read on github.com, a failed read,
@@ -72,11 +75,21 @@ def step_env(text, name, key):
 
 FAKE_CURL = r"""#!/bin/bash
 # Answers the PR read: writes the next canned reply to -o and prints its code.
-out=
-for a; do :; done; printf '%s\n' "$a" >> "$FAKE_DIR/urls"   # LOCAL (go-quicraft): the URL read
+out= url=
 while [ $# -gt 0 ]; do
-  case "$1" in -o) out=$2; shift 2;; *) shift;; esac
+  case "$1" in -o) out=$2; shift 2;; -H|-w|--max-time) shift 2;; -*) shift;; *) url=$1; shift;; esac
 done
+# v1.83.0: a review read answers from rev.<page> (else rev: 200 []); it is
+# counted apart from the PR reads.
+case "$url" in
+  */reviews\?*)
+    page=${url##*page=}
+    echo "$url" >> "$FAKE_DIR/review-urls"
+    f="$FAKE_DIR/rev.$page"; [ -f "$f" ] || f="$FAKE_DIR/rev"
+    if [ -f "$f" ]; then code=$(head -1 "$f"); tail -n +2 "$f" > "${out:-/dev/null}"; else code=200; echo '[]' > "${out:-/dev/null}"; fi
+    printf '%s' "$code"; exit 0;;
+esac
+printf '%s\n' "$url" >> "$FAKE_DIR/urls"   # LOCAL (go-quicraft): the URL read
 n=$(cat "$FAKE_DIR/calls" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$FAKE_DIR/calls"
 f="$FAKE_DIR/reply.$n"; [ -f "$f" ] || f="$FAKE_DIR/reply"
 code=$(head -1 "$f"); tail -n +2 "$f" > "${out:-/dev/null}"
@@ -85,7 +98,8 @@ printf '%s' "$code"
 
 
 def run_hold(script, hold_labels, server="https://github.com", ev_draft="false",
-             ev_labels=(), replies=None):
+             ev_labels=(), replies=None, reviews=None, urls=None,
+             approvers="tenant[bot], owner", reviewer="codex-bot"):
     """Runs the hold step. replies: list of (code, body dict); the last one
     repeats. Returns (reason, output, curl calls)."""
     with tempfile.TemporaryDirectory() as d:
@@ -99,6 +113,9 @@ def run_hold(script, hold_labels, server="https://github.com", ev_draft="false",
         for i, (code, body) in enumerate(replies or [(200, {})], 1):
             with open(os.path.join(d, f"reply.{i}"), "w") as f:
                 f.write(f"{code}\n{json.dumps(body)}\n")
+        for page, (code, body) in (reviews or {}).items():
+            with open(os.path.join(d, f"rev.{page}" if page else "rev"), "w") as f:
+                f.write(f"{code}\n{json.dumps(body)}\n")
         last = (replies or [(200, {})])[-1]
         with open(os.path.join(d, "reply"), "w") as f:
             f.write(f"{last[0]}\n{json.dumps(last[1])}\n")
@@ -109,14 +126,18 @@ def run_hold(script, hold_labels, server="https://github.com", ev_draft="false",
                "SERVER": server, "PR_API": "https://api.github.com/repos/o/r/pulls/1",
                "JOB_TOKEN": "placeholder",
                "EV_DRAFT": ev_draft, "EV_LABELS": json.dumps(list(ev_labels)),
-               "HOLD_LABELS": hold_labels,
+               "HOLD_LABELS": hold_labels, "REVIEW_APPROVERS": approvers, "CODEX_REVIEWER": reviewer,
                # LOCAL (go-quicraft): the Gitea read's URL.
                "GITEA_PR_API": "https://gitea.example/api/v1/repos/o/r/pulls/1"}
-        r = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+        # Under bash -e, as GitHub Actions runs a step (Tenant review F1).
+        r = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
         o = open(out).read()
         calls = int(open(os.path.join(d, "calls")).read()) if os.path.exists(os.path.join(d, "calls")) else 0
-        urls = os.path.join(d, "urls")
-        URLS[:] = open(urls).read().split() if os.path.exists(urls) else []
+        uf = os.path.join(d, "urls")
+        URLS[:] = open(uf).read().split() if os.path.exists(uf) else []
+        ru = os.path.join(d, "review-urls")
+        if urls is not None:
+            urls.extend(open(ru).read().split() if os.path.exists(ru) else [])
     m = re.search(r"^reason=(.*)$", o, re.M)
     return (m.group(1) if m else None), r.stdout + r.stderr, calls
 
@@ -130,14 +151,21 @@ def run_guard(script, event, hold, server="https://github.com", head_ref="featur
                "GITHUB_OUTPUT": out, "HOLD": hold, "EVENT": event, "SERVER": server,
                "REF": ref, "HEAD_REF": head_ref, "SHA": "0" * 40, "RUNS_API": "", "REPO_API": "",
                "JOB_TOKEN": "", "BOT": ""}
-        r = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+        r = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
         o = open(out).read()
     m = re.search(r"^verdict=(.*)$", o, re.M)
     return (m.group(1) if m else None), r.stdout + r.stderr
 
 
+HEAD_SHA, OLD_SHA = "a" * 40, "b" * 40
+
+
 def pr(labels=(), draft=False, state="clean"):
-    return {"draft": draft, "labels": [{"name": n} for n in labels], "mergeable_state": state}
+    return {"draft": draft, "labels": [{"name": n} for n in labels], "mergeable_state": state, "head": {"sha": HEAD_SHA}}
+
+
+def rev(login, uid, state, sha=HEAD_SHA, at="2026-12-09T05:00:00Z"):
+    return {"user": {"login": login, "id": uid}, "state": state, "commit_id": sha, "submitted_at": at}
 
 
 def main():
@@ -193,6 +221,59 @@ def main():
     check(reason.startswith("conflicts") and calls == 2, f"H10 a second read that settles to dirty holds: {reason!r} calls={calls}")
     reason, out, calls = run_hold(hold, hl, replies=[(200, pr(["needs-owner-later", "x-needs-owner", "do-not-finish", "needs-coordinator"]))])
     check(reason == "", f"H11 only the exact label needs-owner holds: {reason!r}")
+
+    # v1.83.0: a change request standing at the head.
+    urls = []
+    reason, out, _ = run_hold(hold, hl, replies=[(200, pr())], reviews={1: (200, [rev("codex-bot", 1, "CHANGES_REQUESTED")])}, urls=urls)
+    check(reason == "changes requested at the head by codex-bot", f"H12 a change request at the head holds: {reason!r}")
+    check(urls and all(u.startswith("https://api.github.com/repos/o/r/pulls/1/reviews?per_page=100&page=") for u in urls)
+          and urls[-1].endswith("page=2"), f"H13 the reviews are read page by page to an empty page: {urls}")
+    reason, _, _ = run_hold(hold, hl, replies=[(200, pr())], reviews={1: (200, [rev("codex-bot", 1, "CHANGES_REQUESTED", sha=OLD_SHA)])})
+    check(reason == "", f"H14 a change request on an older head holds nothing (a new head arrived): {reason!r}")
+    reason, _, _ = run_hold(hold, hl, replies=[(200, pr())], reviews={1: (200, [
+        rev("codex-bot", 1, "CHANGES_REQUESTED", at="2026-12-09T05:00:00Z"),
+        rev("codex-bot", 1, "APPROVED", at="2026-12-09T05:10:00Z")])})
+    check(reason == "", f"H15 a later approval by the same reviewer lifts it: {reason!r}")
+    reason, _, _ = run_hold(hold, hl, replies=[(200, pr())], reviews={1: (200, [
+        rev("codex-bot", 1, "CHANGES_REQUESTED", at="2026-12-09T05:00:00Z"),
+        rev("codex-bot", 1, "DISMISSED", at="2026-12-09T05:10:00Z"),
+        rev("tenant[bot]", 2, "COMMENTED")])})
+    check(reason == "", f"H16 a dismissed change request holds nothing, nor does a comment: {reason!r}")
+    reason, _, _ = run_hold(hold, hl, replies=[(200, pr())], reviews={1: (200, [rev("tenant[bot]", 2, "APPROVED")]),
+                                                                       2: (200, [rev("codex-bot", 1, "CHANGES_REQUESTED")])})
+    check(reason == "changes requested at the head by codex-bot", f"H17 a change request on the second page holds: {reason!r}")
+    reason, out, _ = run_hold(hold, hl, replies=[(200, pr())], reviews={1: (502, {"message": "x"})})
+    check(reason == "" and "review read got HTTP 502" in out, f"H18 a failed review read holds nothing and warns: {reason!r}")
+    urls = []
+    reason, _, _ = run_hold(hold, hl, replies=[(200, pr(draft=True, state="dirty"))],
+                            reviews={1: (200, [rev("codex-bot", 1, "CHANGES_REQUESTED")])}, urls=urls)
+    check(reason == "draft, conflicts with the base (mergeable_state dirty), changes requested at the head by codex-bot",
+          f"H19 every reason is named: {reason!r}")
+    urls = []
+    run_hold(hold, hl, server="https://gitea.example", urls=urls)
+    run_hold(hold, hl, ev_labels=["needs-owner"], replies=[(500, {})], urls=urls)
+    check(urls == [], f"H19a off github.com, or with no PR read, no review read is made: {urls}")
+
+    # Tenant review F2: only REVIEW_APPROVERS and CODEX_REVIEWER hold.
+    reason, _, _ = run_hold(hold, hl, replies=[(200, pr())], reviews={1: (200, [rev("stranger", 9, "CHANGES_REQUESTED")])})
+    check(reason == "", f"H20 another account's change request holds nothing: {reason!r}")
+    reason, _, _ = run_hold(hold, hl, replies=[(200, pr())], reviews={1: (200, [rev("owner", 3, "CHANGES_REQUESTED"),
+                                                                                rev("stranger", 9, "CHANGES_REQUESTED")])})
+    check(reason == "changes requested at the head by owner", f"H21 an allowlisted approver's change request holds, named alone: {reason!r}")
+    reason, _, _ = run_hold(hold, hl, replies=[(200, pr())], approvers="",
+                            reviews={1: (200, [rev("codex-bot", 1, "CHANGES_REQUESTED"), rev("owner", 3, "CHANGES_REQUESTED")])})
+    check(reason == "changes requested at the head by codex-bot", f"H22 with no approver list the Codex reviewer alone counts: {reason!r}")
+    reason, _, _ = run_hold(hold, hl, replies=[(200, pr())], approvers="", reviewer="",
+                            reviews={1: (200, [rev("codex-bot", 1, "CHANGES_REQUESTED")])})
+    check(reason == "", f"H23 with neither set no change request holds: {reason!r}")
+    reason, _, _ = run_hold(hold, hl, replies=[(200, pr())], reviews={1: (200, [rev("tenant[bot]", 2, "CHANGES_REQUESTED")])})
+    check(reason == "changes requested at the head by tenant[bot]", f"H24 a list entry after a comma and a space counts: {reason!r}")
+    hm = re.search(r"\n      - name: Hold a pull request run \(v1\.67\)\n((?:        [^\n]*\n)*?)        run: \|", text)
+    henv = dict(re.findall(r"^          (CODEX_REVIEWER|REVIEW_APPROVERS): (.*)$", hm.group(1) if hm else "", re.M))
+    text_env = henv.get("CODEX_REVIEWER")
+    check(text_env == "${{ vars.CODEX_REVIEWER }}", f"H25 the step reads vars.CODEX_REVIEWER: {text_env!r}")
+    ra = henv.get("REVIEW_APPROVERS") or ""
+    check(ra.startswith("${{ vars.REVIEW_APPROVERS || 'jeremyhahn,"), f"H26 the step reads vars.REVIEW_APPROVERS with code-review.yml's default: {ra[:60]!r}")
 
     # The guard.
     v, out = run_guard(guard, "pull_request", "label needs-owner")
