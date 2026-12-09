@@ -657,7 +657,7 @@ check("B1 the config-only env is read", all(k in CFG for k in ("CONFIG_LABEL", "
 
 def config_only(copy, files, reviews):
     live = {"state": "open", "number": 7, "head": {"sha": SHA, "repo": {"full_name": "o/r"}},
-            "base": {"ref": "main", "repo": {"full_name": "o/r"}}, "user": {"login": "dev-agent"},
+            "base": {"ref": "main", "sha": "b" * 40, "repo": {"full_name": "o/r"}}, "user": {"login": "dev-agent"},
             "labels": [{"name": CFG.get("CONFIG_LABEL", "ci")}]}
     events = [{"event": "labeled", "label": {"name": CFG.get("CONFIG_LABEL", "ci")}, "actor": {"login": "jeremyhahn"}}]
     routes = {"GET /pulls/7/files": [200, files], "GET /issues/7/timeline": [200, events],
