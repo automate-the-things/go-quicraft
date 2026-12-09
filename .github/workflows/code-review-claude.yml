@@ -1,7 +1,7 @@
 # code-review-claude-template: v1.3.0 -- Claude reviews a pull request when the review route chooses Claude, or while Codex is unavailable
 #
 # v1.3.0 (code-review.yml v5.20.0; rulings 1898 and 1900; security review
-# of handbook #253 B1-B4): (1) THE ROUTE, FROM TRUSTED DATA ONLY. The wait
+# items B1-B4): (1) THE ROUTE, FROM TRUSTED DATA ONLY. The wait
 # job takes code-review.yml's codex-review:selected marker as well as the
 # unavailable one, refuses a marker edited after it was posted, and never
 # reads a value from a comment: it recomputes the model, effort and account
