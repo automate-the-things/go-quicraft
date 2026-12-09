@@ -1,4 +1,25 @@
-# ci-template: v1.83.1 — canonical CI for all first-party Go repos.
+# ci-template: v1.84.0 — canonical CI for all first-party Go repos.
+# v1.84.0 (2026-12-09, Tenant Agent order, ruling 1894: pull request runs
+# held most hosted slots while merge queue runs waited). Two path scopes, on
+# a pull request under the merge queue (CI_MERGE_QUEUE `true`) only; the
+# merge_group run, a push to main and a schedule run are unchanged and run
+# every job. (1) The new CUSTOMIZE value CODE_PATTERN and preflight output
+# `code_paths`: a pull request whose readable diff has no file matching it
+# skips the `code` jobs (image, template-harness, the build-tag assertion,
+# Integration, and a repository's own jobs that read code_paths) and runs
+# the releasability test in the lint job, as a docs-only PR does; CI Gate
+# reads those skips as passed. The default `.` matches every file, so a
+# repository changes nothing until it narrows the value (go-quicbaas: eight
+# of thirty pull request runs sampled were JavaScript lock-file bumps that
+# ran the whole Go tier, about 275 job-minutes each). A grep error or an
+# unreadable diff runs the jobs. (2) ci:full no longer turns the docs-only,
+# lint-gates and code scopes off under the queue: the label selects the full
+# tier for what the diff touches (go-xkms #2709, one docs plan file under
+# ci:full, ran 472 job-minutes). Without the queue a ci:full PR keeps every
+# scope off, as in v1.41, because its run is the last before main. A docs-only
+# PR or one that misses CODE_PATTERN sets integration_paths false, so a
+# ci:full PR's skipped Integration passes CI Gate as `full`.
+# testdata/ci-v184-tests.py holds the cases.
 # v1.83.1 (2026-12-09, Tenant Agent order 11:01Z: go-xkms merged nothing
 # for nine hours because the reaper step hit its 15-minute timeout and
 # failed CI Gate). Ships reap-stale-ci-stacks.sh v6: every docker call
@@ -1069,6 +1090,20 @@ env:
   LINT_GATES_PATTERN: '.'
   # LOCAL (#1302): a PR runs the clusterproof job only when a changed file
   # matches: the Raft core, the WAL, the transport or the harness itself.
+  # v1.84.0 (Tenant Agent order, ruling 1894): under the merge queue
+  # (CI_MERGE_QUEUE `true`) a pull request runs the `code` jobs (image, unit,
+  # coverage, template-harness, the build-tag assertion; Integration through
+  # integration_paths) only when a changed file matches this extended regex;
+  # the merge_group run, a push to main and a schedule run never read it.
+  # CUSTOMIZE (go-quicraft): every top-level code path (the dot files and
+  # directories, .github included, LICENSE, Makefile, VERSION, build/,
+  # contrib/, go.mod, go.sum, pkg/, scripts/, test/, tools/), the docs a test
+  # reads (DOCS_TESTED_PATTERN's docs/ paths), and any Go, C, proto, shell or
+  # make file and any Makefile or Dockerfile wherever it is. Left out: the
+  # rest of docs/, changelog.d/, assets/ and the root *.md files, which no
+  # code job reads (the releasability test, which reads every tracked file,
+  # runs in the lint job on such a PR). A new top-level code path is added here.
+  CODE_PATTERN: '^(\.|LICENSE$|Makefile$|VERSION$|build/|contrib/|go\.(mod|sum)$|pkg/|scripts/|test/|tools/|docs/observability/|docs/multi-group-host/api\.md$)|\.(go|mod|sum|c|h|s|proto|sh|mk)$|(^|/)(Makefile|Dockerfile[^/]*)$'
   CLUSTERPROOF_PATTERN: '^(pkg/internal/raft/|pkg/logdb/|pkg/internal/transport/|test/clusterproof/)'
   # v1.26.1 (Tenant Agent m1128 (9)): the repository's releasability test, which
   # a docs-only PR still runs because make coverage skips on it. CUSTOMIZE: the
@@ -1222,6 +1257,7 @@ jobs:
       lint_gates: ${{ steps.diff.outputs.lint_gates }}   # v1.30
       clusterproof: ${{ steps.diff.outputs.clusterproof }}   # LOCAL (#1302)
       gomod: ${{ steps.diff.outputs.gomod }}             # v1.74: the PR changes a go.mod or go.sum
+      code_paths: ${{ steps.diff.outputs.code_paths }}   # v1.84.0: false only on a PR under the merge queue that changes no CODE_PATTERN file
       integration_paths: ${{ steps.diff.outputs.integration_paths }}   # v1.76
       verdict: ${{ steps.guard.outputs.verdict }}
       proof: ${{ steps.guard.outputs.proof }}   # v1.30
@@ -1826,11 +1862,13 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
           EVENT: ${{ github.event_name }}
+          MERGE_QUEUE: ${{ vars.CI_MERGE_QUEUE }}   # v1.84.0
         run: |
           # v1.30: lint_gates is false only on a PR whose changed files all
           # miss LINT_GATES_PATTERN; any doubt runs the job. A ci:full
           # PR keeps both scopes off (CI_FULL_LABEL). v1.67: CI_FULL_TIER is
           # true on a PR only when it is labelled ci:full.
+          code_paths=true   # v1.84.0: see the block after gomod
           clusterproof=true   # LOCAL (#1302): off only on a PR whose files all miss CLUSTERPROOF_PATTERN
           # v1.76: integration_paths is false only on a ci:full PR whose
           # changed files all miss INTEGRATION_PATTERN; any doubt (the diff
@@ -1865,6 +1903,31 @@ jobs:
               gomod=true
             fi
           fi
+          # v1.84.0: under the merge queue (MERGE_QUEUE true) the docs-only
+          # and lint-gates scopes hold on a ci:full PR as well (the label
+          # selects the full tier for what the diff touches; the merge_group
+          # run is the full tier on every file), and code_paths is false only
+          # on a PR whose readable diff has no file matching CODE_PATTERN
+          # (grep's no-match, never its error). Without the queue a ci:full
+          # PR keeps every scope off, as in v1.41. A docs-only PR, or one with
+          # no code change, runs no Integration.
+          if [ "$EVENT" = pull_request ] && [ "$MERGE_QUEUE" = true ]; then
+            if files=$(git diff --name-only --no-renames "$BASE...$HEAD") && [ -n "$files" ]; then
+              if [ "$CI_FULL_LABEL" = true ]; then
+                if ! printf '%s\n' "$files" | grep -qvE "$DOCS_ONLY_PATTERN" &&
+                  ! printf '%s\n' "$files" | grep -qE "$DOCS_TESTED_PATTERN"; then
+                  docs_only=true
+                fi
+                printf '%s\n' "$files" | grep -qE "$LINT_GATES_PATTERN" || lint_gates=false
+              fi
+              rc=0
+              printf '%s\n' "$files" | grep -qE -- "${CODE_PATTERN:-.}" || rc=$?
+              [ "$rc" != 1 ] || code_paths=false
+            fi
+          fi
+          if [ "$docs_only" = true ] || [ "$code_paths" = false ]; then
+            integration_paths=false
+          fi
           # v1.75: workflows is false only on a pull_request run whose diff
           # reads and changes no file under .github/workflows/; any doubt,
           # and every other event, is true. `Runner labels` runs only when
@@ -1874,9 +1937,10 @@ jobs:
             printf '%s\n' "$wf" | grep -q '^\.github/workflows/' || workflows=false
           fi
           echo "docs only: $docs_only; lint-gates: $lint_gates; clusterproof: $clusterproof; workflows changed: $workflows; go.mod or go.sum changed: $gomod"
-          echo "integration paths: $integration_paths"
+          echo "integration paths: $integration_paths; code paths: $code_paths"
           # LOCAL (#1302): one redirect for the outputs (clusterproof added).
           {
+            echo "code_paths=$code_paths"
             echo "docs_only=$docs_only"
             echo "gomod=$gomod"
             echo "integration_paths=$integration_paths"
@@ -3029,7 +3093,7 @@ jobs:
       # it runs the releasability test alone; any other run gets it from make
       # coverage.
       - name: Releasability test (docs-only PR)
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && env.RELEASABILITY_TEST != '' && needs.preflight.outputs.docs_only == 'true' }}
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && env.RELEASABILITY_TEST != '' && (needs.preflight.outputs.docs_only == 'true' || needs.preflight.outputs.code_paths == 'false') }}   # v1.84.0: or a PR whose diff misses CODE_PATTERN
         run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "go test -count=1 -tags '$GO_BUILD_TAGS' $RELEASABILITY_TEST"
 
       # v1.9.2, now in the image: the declared tag set must select code. Each
@@ -3037,7 +3101,7 @@ jobs:
       # (tests included), it is misspelled or dead. Compares files, not
       # packages, and a tag may swap files (a `!foo` stub for a `foo` body).
       - name: Assert every build tag selects code
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && env.GO_BUILD_TAGS != '' && needs.preflight.outputs.docs_only != 'true' }}
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && env.GO_BUILD_TAGS != '' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.code_paths != 'false' }}   # v1.84.0
         run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "GO_BUILD_TAGS='$GO_BUILD_TAGS' sh scripts/assert-build-tags.sh"
 
       # v1.30 (fix 5) ran `make gosec` here on the PR tier; v1.42 brought it
@@ -3139,7 +3203,8 @@ jobs:
     # on every event only on `run` (not `refused`, not `proven`), and never
     # on a docs-only PR.
     # v1.80: a merge_group run skips it when a green PR run of the same tree proved it.
-    if: ${{ needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && !contains(needs.preflight.outputs.mq_skip, ',image,') }}
+    # v1.84.0: nor on a PR under the merge queue whose diff misses CODE_PATTERN.
+    if: ${{ needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.code_paths != 'false' && !contains(needs.preflight.outputs.mq_skip, ',image,') }}
     timeout-minutes: 120     # hosted runner: both image builds cold, build, security and trivy image (6 h cap)
     env:
       CI_IMAGE_NAMESPACE: ci-images   # v1.30
@@ -3342,7 +3407,8 @@ jobs:
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as integration
     needs: [preflight]
     # v1.80: a merge_group run skips it when a green PR run of the same tree proved it.
-    if: ${{ needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && !contains(needs.preflight.outputs.mq_skip, ',unit,') }}
+    # v1.84.0: nor on a PR under the merge queue whose diff misses CODE_PATTERN.
+    if: ${{ needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.code_paths != 'false' && !contains(needs.preflight.outputs.mq_skip, ',unit,') }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -3453,7 +3519,8 @@ jobs:
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # the preflight runner selection, as integration
     needs: [preflight, unit]
     # v1.80: a merge_group run skips it when a green PR run of the same tree proved it.
-    if: ${{ needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && !contains(needs.preflight.outputs.mq_skip, ',coverage,') }}
+    # v1.84.0: nor on a PR under the merge queue whose diff misses CODE_PATTERN.
+    if: ${{ needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.code_paths != 'false' && !contains(needs.preflight.outputs.mq_skip, ',coverage,') }}
     timeout-minutes: 60      # hosted runner: a cold toolchain image build, then the merge (6 h cap)
     env:
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
@@ -4757,7 +4824,8 @@ jobs:
     needs: [preflight]
     runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'batch' }}   # v1.78: hosted on every event, python3 on the runner
     # v1.80: a merge_group run skips it when a green PR run of the same tree proved it.
-    if: ${{ needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && !contains(needs.preflight.outputs.mq_skip, ',template-harness,') }}
+    # v1.84.0: nor on a PR under the merge queue whose diff misses CODE_PATTERN.
+    if: ${{ needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.code_paths != 'false' && !contains(needs.preflight.outputs.mq_skip, ',template-harness,') }}
     timeout-minutes: 15       # CUSTOMIZE: ceil(1.5 x this job's 72-hour p95), ci-standard.md §12
     permissions:
       contents: read
@@ -4988,6 +5056,9 @@ jobs:
           CLUSTERPROOF_SEL: ${{ needs.preflight.outputs.clusterproof != 'false' }}
           # v1.76: false only on a ci:full PR whose diff misses INTEGRATION_PATTERN.
           INTEGRATION_SEL: ${{ needs.preflight.outputs.integration_paths != 'false' }}
+          # v1.84.0: false only on a PR under the merge queue whose diff
+          # misses CODE_PATTERN (a `code` job skips on it).
+          CODE_SEL: ${{ needs.preflight.outputs.code_paths != 'false' }}
           # v1.55: the Row job runs on pull_request only (a `pull` job).
           PULL: ${{ github.event_name == 'pull_request' }}
           # v1.80: gitleaks runs on pull_request and merge_group (a `diff` job).
@@ -5026,6 +5097,8 @@ jobs:
                   echo "SKIP $1 (pull_request and merge_group only)"
                 elif [ "$3" = code ] && [ "${DOCS_ONLY}" = true ]; then
                   echo "SKIP $1 (docs-only pull request)"
+                elif [ "$3" = code ] && [ "${PULL}" = true ] && [ "${CODE_SEL}" != true ]; then
+                  echo "SKIP $1 (no changed file matches CODE_PATTERN; the merge queue runs it)"
                 elif [ "$3" = scoped ] && [ "${LINT_GATES_SEL}" != true ]; then
                   echo "SKIP $1 (no changed file matches LINT_GATES_PATTERN)"
                 elif [ "$3" = clusterproof ] && [ "${DOCS_ONLY}" = true ]; then   # LOCAL (#1302)
@@ -5042,7 +5115,7 @@ jobs:
                 elif [ "$3" = full ] && [ "${FULL_TIER}" != true ]; then
                   echo "SKIP $1 (full tier not selected)"
                 elif [ "$3" = full ] && [ "${PULL}" = true ] && [ "${INTEGRATION_SEL}" != true ]; then
-                  echo "SKIP $1 (no changed file matches INTEGRATION_PATTERN)"
+                  echo "SKIP $1 (no changed file matches INTEGRATION_PATTERN, or the diff is docs-only or misses CODE_PATTERN)"
                 elif [ "$3" = pull ] && [ "${PULL}" != true ]; then
                   echo "SKIP $1 (pull request only)"
                 elif [ "$3" = nightly ] && [ "${NIGHTLY}" != true ]; then
