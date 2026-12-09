@@ -133,8 +133,8 @@ reader needs to act. The text of each entry is as it was in the header.
 # with no allowlisted REQUEST_CHANGES, plus a green CI Gate. Both gates
 # (the hosted gate job and the codex job's gate step) and the queue job
 # now read the verdict through approval_of, verbatim in all three, with
-# the factory's semantics (claude-agents scripts/factory/lib.sh
-# head_review): the allowlist is REVIEW_APPROVERS (the job env:
+# the semantics of the job runner's shared shell library
+# (head_review): the allowlist is REVIEW_APPROVERS (the job env:
 # vars.REVIEW_APPROVERS, else the owner, the Codex review App, the Tenant
 # Agent's App and the Software department's App; nothing on Gitea, where
 # only $REVIEWER counts as before) plus $REVIEWER. Each allowlisted
@@ -1146,8 +1146,8 @@ reader needs to act. The text of each entry is as it was in the header.
 # recorded states are APPROVED and CHANGES_REQUESTED (DISMISSED when
 # dismissed); my_verdicts reads CHANGES_REQUESTED as REQUEST_CHANGES. Lists
 # page with per_page, issue comments included. Module sources come from
-# /contents (raw) and /tarball. The review-gate check stays review-request.sh's
-# (claude-agents #614). The opencode job stays Gitea-only for now: on GitHub
+# /contents (raw) and /tarball. The review-gate check stays review-request.sh's.
+# The opencode job stays Gitea-only for now: on GitHub
 # it does not start. The Gitea path is unchanged.
 #
 # v5.8.3 (2026-10-30, ruling 261(d)): a
@@ -1267,7 +1267,7 @@ reader needs to act. The text of each entry is as it was in the header.
 #     Gitea cancels the old head's runs on the push, and the old head's run
 #     stops skip=stale.
 #   - one review path per head: this workflow reviews a PR that carries
-#     task:ready, and review-request.sh refuses one (claude-agents), so the
+#     task:ready, and review-request.sh refuses one, so the
 #     two never review the same head.
 #
 # v5.2.1 (Tenant Agent m766): the qwen host and the Ollama address are no
@@ -1297,7 +1297,7 @@ reader needs to act. The text of each entry is as it was in the header.
 # a label that changes codex's route.
 #
 # v5: the codex job's guard routes the PR with
-# `route-labels --pr` (claude-agents scripts/route-labels, in the codex-review
+# `route-labels --pr` (the route-labels script, in the codex-review
 # image with the model catalog, model-usage.md §5) over the live labels, and
 # parses no label itself. A route error (two labels on one axis, an unknown
 # value, a pairing the agent cannot run, `agent:claude`) fails the job with
@@ -1330,7 +1330,7 @@ reader needs to act. The text of each entry is as it was in the header.
 # v2, changed from v1 (the trusted-firmware pilot):
 # - pull_request_target, so the workflow runs from the base branch and a PR
 #   cannot rewrite the job that holds the reviewer token.
-# - The job runs in the codex-review image (claude-agents/images/codex-review/),
+# - The job runs in the codex-review image,
 #   which carries the review prompt and the findings schema; nothing inline.
 # - codex runs as uid 1000 through setpriv with a scrubbed environment, under
 #   /root/.codex/.review.lock; the token and its header file are root-only.
