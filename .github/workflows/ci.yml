@@ -1,4 +1,11 @@
-# ci-template: v1.82.0 — canonical CI for all first-party Go repos.
+# ci-template: v1.83.1 — canonical CI for all first-party Go repos.
+# v1.83.1 (2026-12-09, Tenant Agent order 11:01Z: go-xkms merged nothing
+# for nine hours because the reaper step hit its 15-minute timeout and
+# failed CI Gate). Ships reap-stale-ci-stacks.sh v6: every docker call
+# runs under REAP_CMD_TIMEOUT seconds (default 30) and the reaper starts
+# nothing new, and stops waiting for the image lock, once REAP_BUDGET
+# seconds (default 300) have passed. A container it cannot inspect in time
+# is kept; it always exits 0. No workflow change: copy the reaper.
 # v1.82.0 (2026-12-09, Tenant Agent order 03:34Z: go-xkms merged nothing for
 # three hours while 31 jobs queued on bigdisk and bigdisk-docker, and its
 # merge queue runs waited behind pull request runs; three queue pools carry
