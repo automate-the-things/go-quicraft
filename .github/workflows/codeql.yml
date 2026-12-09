@@ -53,6 +53,14 @@ jobs:
     # CUSTOMIZE (per repository): the languages GitHub's default setup
     # scanned here; go builds with autobuild, the others need no build.
     name: CodeQL (${{ matrix.language }})
+    # LOCAL: GitHub refuses this workflow's results while the repository's
+    # CodeQL default setup is on ("analyses from advanced configurations
+    # cannot be processed when the default setup is enabled"), so every run
+    # failed on main. The analysis runs only once the repository variable
+    # CODEQL_ADVANCED is 'true', which is set when default setup is turned
+    # off in the code scanning settings. Until then default setup scans the
+    # repository and this job is skipped, not failed.
+    if: ${{ vars.CODEQL_ADVANCED == 'true' }}
     strategy:
       fail-fast: false
       matrix:
