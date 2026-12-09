@@ -72,6 +72,30 @@ bootstrap. The caller hands `StartShard` the member set. See
 +---------------------------------------------------------------------+
 ```
 
+## Place in the stack
+
+go-quicraft is Layer 1. It is a library with no binary and no client API: go-qrdb embeds it and is its only consumer, and every layer above reaches consensus through go-qrdb. The whole stack is drawn in go-trusted-platform's [Stack Architecture](https://github.com/automate-the-things/go-trusted-platform/blob/main/docs/unified-architecture.md).
+
+```mermaid
+flowchart TB
+    above["go-xkms · go-quicbaas · go-trusted-platform<br/>reach consensus only through go-qrdb"]
+    qr["go-qrdb (Layer 2)<br/>implements sm.StateMachine, supplies the member set"]
+    raft["go-quicraft (Layer 1)<br/>Host, shards, WAL, seal barrier"]
+    peer["other go-quicraft hosts"]
+    enc["go-enclave (Layer 0)<br/>root keys, DEKs, Shamir shares"]
+
+    above --> qr
+    qr -->|"embedded: NewHost, StartShard"| raft
+    raft <-->|"Raft over QUIC, mutual TLS"| peer
+    raft --> enc
+```
+
+| Mode | Status |
+|---|---|
+| Embedded in go-qrdb (`NewHost`, `pkg/sm` state machines, `seal.SealingStrategy`) | Built; the only integration |
+| Remote | None: replicas talk to each other over QUIC, and clients reach the cluster through go-qrdb's transports |
+| [P2P control plane](../p2p-control-plane/architecture.md) | Proposed, no SPEC row |
+
 ## Package structure
 
 Public API:
