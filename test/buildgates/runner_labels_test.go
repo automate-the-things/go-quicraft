@@ -115,6 +115,7 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/template-harness-tests.py", ci},
 		{"testdata/toolchain-image-tests.py", ci},
 		{"testdata/ci-trigger-gate-name-tests.py", ci},
+		{"testdata/ci-v184-tests.py", ci},
 	}
 	const script = "the template test scripts"
 	py, err := exec.LookPath("python3")
