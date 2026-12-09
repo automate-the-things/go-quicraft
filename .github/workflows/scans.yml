@@ -28,10 +28,10 @@
 #     finding closes that issue.
 #   - bump: the shared depscheck's `make deps-bump` in the toolchain image,
 #     verified with `make deps-check` (the full gate, no base) and
-#     `make build`; the go.mod and go.sum changes land as ONE commit on the
-#     fixed branch ci/deps-bump, with ONE pull request into main labelled
-#     `code-review` and `task:ready`, so the normal review and auto-merge
-#     land it.
+#     `make build`; LOCAL (#1202, ruling 1877): the go.mod and go.sum
+#     changes land as ONE commit on the fixed branch ci/deps-bump, with ONE
+#     draft pull request into main and no review labels, which the #1202
+#     maintenance row lands.
 #   - The commit is made by GitHub (GraphQL createCommitOnBranch), so it is
 #     signed and the Signatures check reads it as a `web-flow` commit.
 #   - With an open PR on the branch, the bump first calls
@@ -500,13 +500,14 @@ jobs:
           PR: ${{ steps.base.outputs.pr }}
           # This run's commit, or with none the recovered tip.
           EXPECT: ${{ env.HEAD_SHA || steps.base.outputs.sha }}
+        # LOCAL (#1202): ruling 1877; the PR opens as a draft with no code-review or task:ready label, for the maintenance row to land; upstream: the shared template change is requested. Dropped at the adoption that carries it.
         run: |
           set -euo pipefail
           if [ -z "$PR" ]; then
             # A PR opens on the branch by name, so the head is checked
             # before and read back after: a branch that moved from the
             # head this run made or recovered gets no PR, and a PR that
-            # opened on a moved head is closed before it is labelled.
+            # opened on a moved head is closed.
             tip=$(gh api "repos/$REPO/git/ref/heads/$BRANCH" --jq .object.sha)
             if [ "$tip" != "$EXPECT" ]; then
               echo "::error::$BRANCH is at $tip, not at $EXPECT: it moved; no PR opened, close or delete it by hand"
@@ -518,7 +519,7 @@ jobs:
             body=$(printf '%s\n\n%s\n' \
               'The daily dependency bump (scans.yml, bump job): every go.mod requirement behind its latest release, with no reason comment and past the 7-day window, moved to latest, then `make deps-check` and `make build` passed.' \
               "Changed: $changed")
-            PR=$(jq -n --arg t "$PR_TITLE" --arg h "$BRANCH" --arg b "$body" '{title: $t, head: $h, base: "main", body: $b}' | gh api "repos/$REPO/pulls" --input - --jq .number)
+            PR=$(jq -n --arg t "$PR_TITLE" --arg h "$BRANCH" --arg b "$body" '{title: $t, head: $h, base: "main", body: $b, draft: true}' | gh api "repos/$REPO/pulls" --input - --jq .number)
             head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
             if [ "$head" != "$EXPECT" ]; then
               gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null || true
@@ -527,7 +528,6 @@ jobs:
             fi
             echo "opened #$PR at $EXPECT"
           fi
-          gh api "repos/$REPO/issues/$PR/labels" -f 'labels[]=code-review' -f 'labels[]=task:ready' >/dev/null
           echo "number=$PR" >> "$GITHUB_OUTPUT"
 
       # A GITHUB_TOKEN push or PR starts no pull_request run.
