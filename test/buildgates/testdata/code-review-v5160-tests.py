@@ -48,6 +48,10 @@ import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOW = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
+# v5.20.0: the version history ships beside the workflow (CHANGELOG-code-review.md);
+# the header checks read the header and it, in that order.
+_CL = WORKFLOW.parent / "CHANGELOG-code-review.md"
+CHANGELOG = _CL.read_text().split("```text\n", 1)[-1].rsplit("```", 1)[0] if _CL.is_file() else ""
 SRC = WORKFLOW.read_text()
 BASE_COMMIT = "aeaaa17"
 REL = "software/templates/github-actions/code-review.yml"
@@ -453,7 +457,7 @@ def run_cases(prefix, script, env, extra=()):
 def section_v():
     m = re.match(r"# code-review-template: v5\.(1[6-9]|[2-9]\d)\.\d+ ", SRC)
     check(m is not None, "V1 line 1 is v5.16.0 or later")
-    head = SRC.split("\njobs:\n", 1)[0]
+    head = SRC.split("\njobs:\n", 1)[0] + "\n" + CHANGELOG
     entry = block(head, "# v5.16.0 (2026-12-05, Tenant Agent order 06:58Z", "# v5.15.2 (") or ""
     check(bool(entry), "V2 the header has the v5.16.0 changelog entry (2026-12-05, Tenant Agent order 06:58Z)")
     check("ruling 590" in entry and "sdlc.md" in entry and "code-review-v5160-tests.py" in entry,
@@ -495,7 +499,7 @@ def section_h():
     for name, job in (("gate", "gate"), ("queue", "queue")):
         check(re.search(r"\n      REVIEW_APPROVERS: \$\{\{", JOBS.get(job, "")) is not None,
               f"H5 the {name} job's env sets REVIEW_APPROVERS")
-    head = SRC.split("\njobs:\n", 1)[0]
+    head = SRC.split("\njobs:\n", 1)[0] + "\n" + CHANGELOG
     check(re.search(r"\n  REVIEW_APPROVERS: \$\{\{", head) is not None,
           "H6 the workflow env sets REVIEW_APPROVERS (the codex job's gate step)")
 
@@ -529,7 +533,7 @@ DIGESTS = {
 def unchanged_parts(src):
     s = scripts(src)
     out = {}
-    head = src.split("\njobs:\n", 1)[0]
+    head = src.split("\njobs:\n", 1)[0] + "\n" + CHANGELOG
     out["env CONFIG_ONLY_*"] = "".join(l + "\n" for l in head.split("\n") if l.startswith("  CONFIG_ONLY_"))
     for name, t in s.items():
         r = block(t, "THE CONFIG-ONLY READER", "# End of the config-only reader.")
@@ -581,7 +585,7 @@ def section_b():
 def section_x():
     v = load("code-review-v5130-tests")
     ev = v.load_ev(WORKFLOW)
-    head = SRC.split("\njobs:\n", 1)[0]
+    head = SRC.split("\njobs:\n", 1)[0] + "\n" + CHANGELOG
     exprs = {"workflow env": re.search(r"\n  REVIEW_APPROVERS: (\$\{\{.*\}\})\n", head),
              "gate job env": re.search(r"\n      REVIEW_APPROVERS: (\$\{\{.*\}\})\n", JOBS.get("gate", "")),
              "queue job env": re.search(r"\n      REVIEW_APPROVERS: (\$\{\{.*\}\})\n", JOBS.get("queue", ""))}

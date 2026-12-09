@@ -34,6 +34,10 @@ import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOW = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
+# v5.20.0: the version history ships beside the workflow (CHANGELOG-code-review.md);
+# the header checks read the header and it, in that order.
+_CL = WORKFLOW.parent / "CHANGELOG-code-review.md"
+CHANGELOG = _CL.read_text().split("```text\n", 1)[-1].rsplit("```", 1)[0] if _CL.is_file() else ""
 _ENV = WORKFLOW.read_text()
 
 
@@ -245,7 +249,7 @@ def main():
     DOCS = NON_CODE
 
     # S
-    check("\n# v5.12.7 (" in src, "S1 the header keeps the v5.12.7 entry")
+    check("\n# v5.12.7 (" in src + CHANGELOG, "S1 the header keeps the v5.12.7 entry")
     check(re.search(r"\n    permissions:\n(?:      [^\n]*\n)*?      actions: write\n", gate) is not None,
           "S2 the gate's permissions give actions: write")
     names = re.findall(r"\n      - name: ([^\n]*)", gate)
@@ -275,7 +279,7 @@ def main():
     # v5.12.11 (ruling 1079): a newer run still in progress is polled until
     # it ends, never only warned about; H6 is superseded by
     # code-review-v51211-tests.py and applies only below it.
-    v51211 = re.search(r"^# code-review-template: v5\.(?:12\.(?:1[1-9]|[2-9]\d)|1[3-9]\.|[6-9]\.)", src, re.M) is not None
+    v51211 = re.search(r"^# code-review-template: v5\.(?:12\.(?:1[1-9]|[2-9]\d)|1[3-9]\.|[2-9]\d\.|[6-9]\.)", src, re.M) is not None
     if v51211:
         print("skip H6 a red gate in a run still in progress (v5.12.11: code-review-v51211-tests.py)")
     else:

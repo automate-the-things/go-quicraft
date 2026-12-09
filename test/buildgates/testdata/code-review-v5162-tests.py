@@ -29,6 +29,10 @@ import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOW = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
+# v5.20.0: the version history ships beside the workflow (CHANGELOG-code-review.md);
+# the header checks read the header and it, in that order.
+_CL = WORKFLOW.parent / "CHANGELOG-code-review.md"
+CHANGELOG = _CL.read_text().split("```text\n", 1)[-1].rsplit("```", 1)[0] if _CL.is_file() else ""
 FAILS = []
 NEEDS = "needs a Claude or Tenant review"
 
@@ -63,29 +67,28 @@ def fn(text, name):
 def section_v(src):
     check(re.match(r"# code-review-template: v5\.(16\.([2-9]|\d\d+)|(1[7-9]|[2-9]\d)\.\d+) --", src) is not None,
           "V1 line 1 is v5.16.2 or later")
-    head = src.split("\njobs:\n", 1)[0]
+    head = src.split("\njobs:\n", 1)[0] + "\n" + CHANGELOG
     check("\n# v5.16.2 (2026-12-05, Tenant Agent order 20:52Z" in head and "code-review-v5162-tests.py" in head,
           "V2 the header has the v5.16.2 entry and names this suite")
 
 
 def section_e(src):
     env = once(r"\nenv:\n(.*?)\n(?:jobs|concurrency|permissions):", src, "the workflow env")
-    line = once(r"\n  REVIEW_GPU: ([^\n]+)", "\n" + env, "REVIEW_GPU in the workflow env")
-    check(line == "${{ (vars.REVIEW_GPU == 'on' || vars.REVIEW_GPU == 'true') && 'on' || 'off' }}",
-          "E1 REVIEW_GPU is on only for `on` or `true`, else off (unset included)")
+    # v5.20.0 (ruling 1900): the switch is the route; REVIEW_GPU is gone.
+    check("\n  REVIEW_GPU:" not in "\n" + env, "E1 v5.20.0: no REVIEW_GPU switch; only the route starts the GPU job")
 
 
 def section_j(oc):
     cond = once(r"\n    if: >-\n(.*?)\n    runs-on:", "\n" + oc, "review-opencode's if")
     lines = [l.strip() for l in cond.split("\n")]
-    check("&& (vars.REVIEW_GPU == 'on' || vars.REVIEW_GPU == 'true')" in lines,
-          "J1 review-opencode's if: ANDs the switch at the top level")
+    # v5.20.0: the switch, or a trusted, allowed `review:gpu` label on this PR (the runner job's gpu output).
+    sw = "&& needs.runner.outputs.gpu == 'true'"
+    check(sw in lines, "J1 review-opencode's if: ANDs the switch at the top level")
     # The switch line must sit between top-level && clauses, never inside an || group.
-    i = lines.index("&& (vars.REVIEW_GPU == 'on' || vars.REVIEW_GPU == 'true')") if \
-        "&& (vars.REVIEW_GPU == 'on' || vars.REVIEW_GPU == 'true')" in lines else -1
+    i = lines.index(sw) if sw in lines else -1
     before = " ".join(lines[:i])
     check(i > 0 and before.count("(") == before.count(")"), "J2 the switch is not nested in an || group")
-    check(oc.count("REVIEW_GPU") == 2, "J3 nothing else in the job reads the switch")
+    check("vars.REVIEW_GPU" not in oc, "J3 nothing in the job reads a REVIEW_GPU switch")
 
 
 def run_unavailable(cu, gpu, approved):
