@@ -379,18 +379,8 @@ env:
   CODEX_DEEP_MODEL: gpt-6.2-astra
   # v5.14.6: the changed-file count at which a head is reviewed at high effort (v5.6's large head).
   REVIEW_LARGE_FILES: '300'
-  # v5.14.6: THE REVIEW TIER (jq; input {labels: <the engine's routing labels>, files: <every changed file of
-  # the API's list, {filename, previous_filename}>, or null when the list could not be read in full, repo:
-  # <repository name>, deep_model: <the engine's deep-review model, or "">}; output {tier, rule}). In order
-  # (v5.20.0, #232: no label outranks a security path): a file list not read in full is deep (fails closed); a changed or previous path on
-  # DEEP_REVIEW_PATHS is deep; v5.17.0 (B1; it picks Codex's model and effort, never a reviewer): so is a repository with no entry of its own (fails closed), a
-  # binary or undiffable file (`binary: true`, or an entry that is not an object), and a changed or previous
-  # path the built-in `always` list matches (.github/ and other CI directories, Makefiles, Dockerfiles,
-  # CODEOWNERS, allowed_signers, release and signing config, keys, go.mod/go.sum and every lockfile, and
-  # CI, release, signing and dependency scripts), which DEEP_REVIEW_PATHS cannot remove; then a `model:` or
-  # `effort:` label decides (tier labelled), except `model:<deep_model>` with no `effort:` label (tier deep);
-  # REVIEW_LARGE_FILES files or more is complex; else default. `rule` says which,
-  # with a path or label reduced to [A-Za-z0-9._/@+:-]. A malformed DEEP_REVIEW_PATHS entry is an error.
+  # v5.14.6: THE REVIEW TIER (jq; input {labels, files, repo, deep_model}; output {tier, rule}).
+  # History: CHANGELOG-code-review.md.
   REVIEW_TIER: 'def clean: gsub("[^A-Za-z0-9._/@+:-]"; "?"); def always: test("(^|/)(\\.github|\\.gitea|\\.forgejo|\\.circleci|\\.devcontainer|ci)/|(^|/)(Makefile|GNUmakefile|[^/]*\\.mk|Dockerfile[^/]*|Containerfile[^/]*|[^/]*\\.dockerfile|compose\\.ya?ml|docker-compose[^/]*|CODEOWNERS|allowed_signers|\\.goreleaser[^/]*|go\\.(mod|sum|work|work\\.sum)|package(-lock)?\\.json|npm-shrinkwrap\\.json|yarn\\.lock|pnpm-lock\\.yaml|bun\\.lockb?|Cargo\\.(toml|lock)|Gemfile(\\.lock)?|poetry\\.lock|pyproject\\.toml|Pipfile(\\.lock)?|uv\\.lock|requirements[^/]*\\.txt|[^/]*\\.lock(file)?|[^/]*\\.gradle(\\.kts)?|gradle\\.properties|gradle-wrapper\\.(jar|properties)|gradlew(\\.bat)?|[^/]*\\.versions\\.toml|verification-metadata\\.xml|modules\\.txt|VERSION|\\.trivyignore|\\.gitleaks[^/]*|\\.golangci\\.ya?ml|[^/]*(release|signing|signers|cosign|sigstore|provenance|slsa)[^/]*\\.(ya?ml|json|toml|conf|cfg|env)|[^/]*\\.(pem|pub|asc|gpg|sig|crt|key))$|(^|/)(scripts|build|tools|hack)/([^/]+/)*[^/]*(ci|release|sign|publish|deploy|tag|pin|deps|install|image|verify|gate|lib)[^/]*$"); ([env.DEEP_REVIEW_PATHS | split("\n")[] | gsub("^\\s+|\\s+$"; "") | select(length > 0) | (capture("^(?<repo>[A-Za-z0-9._*-]+)\\s+(?<path>\\S+)$") // error("DEEP_REVIEW_PATHS: malformed entry: \(.)"))]) as $list | (env.REVIEW_LARGE_FILES | tonumber) as $large | .repo as $repo | (.deep_model // "") as $dm | [$list[] | select(.repo == "*" or .repo == $repo)] as $mine | [.labels[]? | select(type == "string" and (startswith("model:") or startswith("effort:")))] as $route | if (.files | type) != "array" or (.files | length) == 0 then {tier: "deep", rule: "the changed-file list could not be read in full, so the review fails closed to the deep tier"} elif all($list[]; .repo != $repo) then {tier: "deep", rule: "DEEP_REVIEW_PATHS names no path of \($repo | clean), so every change is security-sensitive (fails closed)"} else ([.files[] | . as $f | (if ($f | type) != "object" or $f.binary == true then {p: ($f.filename? // "?"), w: "a binary or undiffable file"} else empty end), ($f.filename?, ($f.previous_filename? // empty) | select(type == "string") | . as $p | (if always then {p: $p, w: "a security path (built in: CI, release, signing, ownership or dependency config)"} else empty end), ($mine[] | .path as $x | select($x == "**" or $x == $p or (($x | endswith("/")) and ($p | startswith($x)))) | {p: $p, w: "a security path (DEEP_REVIEW_PATHS: \(.repo) \(.path))"}))] | first) as $m | if $m != null then {tier: "deep", rule: "\($m.p | tostring | clean) is \($m.w)"} elif ($route | length) > 0 then (if ($dm | length) > 0 and ($route | index("model:" + $dm)) != null and all($route[]; startswith("effort:") | not) then {tier: "deep", rule: "the label model:\($dm | clean), at high effort"} else {tier: "labelled", rule: "the labels \($route | map(clean) | join(", "))"} end) elif (.files | length) >= $large then {tier: "complex", rule: "\(.files | length) changed files (\($large) or more)"} else {tier: "default", rule: "no model: or effort: label, no security path, fewer than \($large) changed files"} end end'
   # v5.17.0 (B4, a parser fix): THE GPU COMMENT (jq; input: every review of the PR, raw, dismissed ones
   # too; $u the reviewer, $s the head; output {} or {h, v, t, body, at, spent}): $u's latest
@@ -503,31 +493,8 @@ env:
           {state: "NONE", who: "", by: $ap.user.login,
            why: "\($ap.user.login) approved \($s), but it touches a sensitive path (\($hit[0:5] | join(", "))): the Tenant (user id \(env.TENANT_APPROVER_ID)) must approve \($s) too (v5.19.0)"} + $x
         else {state: "APPROVED", who: $ap.user.login, at: ($ap.submitted_at // "")} + $x end;
-  # v5.14.2 (P1-a): THE REVIEW ATTEMPT READER, jq defs over one
-  # run's jobs body (GET /actions/runs/<id>/jobs). Each reader of attempts
-  # (the guard's carry and reuse, both gates, the queue job) runs these, so
-  # every one knows both job names. A review attempt is the job
-  # `Codex review` (Gitea, a fork, a draft), or on GitHub the folded job
-  # `Code Review (codex)` on the codex runner (its labels hold `codex`;
-  # the hosted gate of the same name does not), and in it only the REVIEW
-  # steps, from the guard to the gate step; the gate steps are no review:
-  #   - a gate step that started: the review stage ended (done);
-  #   - a guard step that was skipped: no review was asked (none);
-  #   - a completed job whose guard ran but whose gate step never did:
-  #     a failed, cancelled or timed-out review (failed);
-  #   - v5.14.3: a completed job with no guard step, ended cancelled,
-  #     failure or timed_out (a requested re-review cancelled while still
-  #     queued: no step ran): failed, fail closed, as the run cannot say
-  #     whether a review was asked; ended skipped or neutral: none;
-  #   - a job still running, past a failed or cancelled step from the guard
-  #     on: failed; otherwise queued, waiting or reviewing (live).
-  # `at` is when the review began (the guard's start, else the job's, else,
-  # v5.14.3, the job's creation), in epoch seconds; GitHub writes step times
-  # with an offset. cr_failed($since) is a failed attempt that began at or
-  # after $since (an ISO time; null or unread is always after), so a failed
-  # re-review voids an approval posted before it, and never one posted after
-  # it. A job cancelled while queued was created for its request, so its
-  # `at` falls after an approval posted before that request.
+  # v5.14.2 (P1-a): THE REVIEW ATTEMPT READER, jq defs over one run's jobs body.
+  # History: CHANGELOG-code-review.md.
   # v5.20.0: THE REVIEW ROUTE (README.md, "Review routing"). REVIEW_ROUTE_JQ: input {labels, events (labeled
   # events, null if unread), author, author_id, same, default, routes, routes_repo}; a label counts only when its
   # latest `labeled` event's login, id and type are a REVIEW_LABELERS entry, or the PR's own TRUSTED_AUTHORS App on
@@ -751,19 +718,8 @@ jobs:
 
   scope:
     name: Review scope (InfoSec guard)
-    # v5.12.9 (header): THE SHARED CONDITION. No job that takes a runner
-    # runs on a draft, or on a `labeled` event whose label requests no
-    # review. It is the review job's label list, verbatim, in the `if:` of
-    # review and review-opencode.
-    # v5.12.11 (header, ruling 1079): not here. The gate runs on every
-    # non-draft event (v5.12.10) and reads this job's skip, so the guard
-    # runs on every non-draft event of an open PR, an unrelated label
-    # included; the review still skips on skip=true.
-    # v5.13.0 (header): on GitHub a fork head only; a head in this
-    # repository runs these steps in the codex job.
-    # v5.14.7 ran it on an `unlabeled` event only when `needs-owner` came
-    # off; since v5.15.2 (go-xkms #2518) every removal runs it, as an
-    # unrelated `labeled`. v5.20.0 (B2): and on the Claude route, for the gate.
+    # v5.12.9 (header): THE SHARED CONDITION.
+    # History: CHANGELOG-code-review.md.
     needs: runner
     if: >-
       !cancelled()
