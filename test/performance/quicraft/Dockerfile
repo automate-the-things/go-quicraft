@@ -3,10 +3,8 @@ WORKDIR /src
 COPY . .
 WORKDIR /src/test/performance/quicraft
 # go mod download keeps go.mod/go.sum verbatim; optional module credentials arrive as a BuildKit secret for this RUN only (see test/buildgates/module_download_test.go).
-RUN --mount=type=secret,id=gomodauth --mount=type=secret,id=goproxy \
+RUN --mount=type=secret,id=gomodauth \
     set -eu; \
-    GO_BUILD_PROXY="$(cat /run/secrets/goproxy 2>/dev/null || :)"; \
-    GOPROXY="${GO_BUILD_PROXY:-https://proxy.golang.org}"; export GOPROXY; \
     if [ -s /run/secrets/gomodauth ]; then \
       set -a; . /run/secrets/gomodauth; set +a; \
       echo "==> go mod download: Gitea module credentials mounted"; \

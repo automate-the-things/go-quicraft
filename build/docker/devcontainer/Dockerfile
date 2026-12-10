@@ -28,27 +28,24 @@
 # (scripts/in-toolchain-image.sh) instead of mounting it.
 
 ARG GO_IMAGE
-# Build-time module and tool downloads go through https://proxy.golang.org, or
-# the caller's proxy, which reaches each fetching RUN only as the BuildKit
-# secret goproxy (devcontainer.md §4): never a build argument or ENV, which
-# BuildKit records in the image history and config. No direct entry
-# (ci-template v1.34.1): a module the proxy cannot serve fails the build
-# instead of being fetched from its origin.
+# Build-time module and tool downloads go through this proxy (devcontainer.md
+# §4). The caller's environment supplies another; no tracked file does. No
+# direct entry (ci-template v1.34.1): a module the proxy cannot serve fails
+# the build instead of being fetched from its origin.
+ARG GO_BUILD_PROXY=https://proxy.golang.org
 
 # ---------------------------------------------------------------------------
 FROM ${GO_IMAGE} AS tools
+ARG GO_BUILD_PROXY
 ARG TARGETARCH
-ENV GOTOOLCHAIN=local CGO_ENABLED=0 GOBIN=/out
+ENV GOTOOLCHAIN=local CGO_ENABLED=0 GOPROXY=${GO_BUILD_PROXY} GOBIN=/out
 RUN apk add --no-cache curl tar
 COPY scripts/tool-pins.sh /tmp/tool-pins.sh
 # gosec builds in a throwaway module so x/tools can be raised to XTOOLS_VERSION
 # (see tool-pins.sh); the others build with the x/tools their go.mod names.
 # retry runs a module fetch up to three times, so one transient proxy error
 # does not fail the image build.
-RUN --mount=type=secret,id=goproxy \
-    set -eu; \
-    GO_BUILD_PROXY="$(cat /run/secrets/goproxy 2>/dev/null || :)"; \
-    GOPROXY="${GO_BUILD_PROXY:-https://proxy.golang.org}"; export GOPROXY; \
+RUN set -eu; \
     retry() { \
       n=1; \
       while :; do \
@@ -88,12 +85,10 @@ RUN --mount=type=secret,id=goproxy \
 # ---------------------------------------------------------------------------
 # The editor's language server, for the dev stage only.
 FROM ${GO_IMAGE} AS devtools
-ENV GOTOOLCHAIN=local CGO_ENABLED=0 GOBIN=/out
+ARG GO_BUILD_PROXY
+ENV GOTOOLCHAIN=local CGO_ENABLED=0 GOPROXY=${GO_BUILD_PROXY} GOBIN=/out
 COPY scripts/tool-pins.sh /tmp/tool-pins.sh
-RUN --mount=type=secret,id=goproxy \
-    set -eu; \
-    GO_BUILD_PROXY="$(cat /run/secrets/goproxy 2>/dev/null || :)"; \
-    GOPROXY="${GO_BUILD_PROXY:-https://proxy.golang.org}"; export GOPROXY; \
+RUN set -eu; \
     . /tmp/tool-pins.sh; \
     go install "golang.org/x/tools/gopls@${GOPLS_VERSION}"
 
@@ -101,7 +96,8 @@ RUN --mount=type=secret,id=goproxy \
 # github.com/jeremyhahn/* modules resolve from the forge through git, so this
 # stage has git and base does not.
 FROM ${GO_IMAGE} AS modules
-ENV GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOMODCACHE=/gomodcache
+ARG GO_BUILD_PROXY
+ENV GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOMODCACHE=/gomodcache GOPROXY=${GO_BUILD_PROXY}
 RUN apk add --no-cache git
 WORKDIR /src
 
@@ -113,10 +109,8 @@ WORKDIR /src
 # loudly. This RUN is byte-identical in every image that downloads such a
 # module (test/buildgates/module_download_test.go). Requires BuildKit.
 COPY go.mod go.sum* ./
-RUN --mount=type=secret,id=gomodauth --mount=type=secret,id=goproxy \
+RUN --mount=type=secret,id=gomodauth \
     set -eu; \
-    GO_BUILD_PROXY="$(cat /run/secrets/goproxy 2>/dev/null || :)"; \
-    GOPROXY="${GO_BUILD_PROXY:-https://proxy.golang.org}"; export GOPROXY; \
     if [ -s /run/secrets/gomodauth ]; then \
       set -a; . /run/secrets/gomodauth; set +a; \
       echo "==> go mod download: Gitea module credentials mounted"; \
@@ -128,10 +122,7 @@ RUN go mod verify
 # gotestsum is pinned in its own tools module (not the library go.mod); every
 # module it needs is on the public proxy, so no forge credentials.
 COPY tools/gotestsum/go.mod tools/gotestsum/go.sum ./tools/gotestsum/
-RUN --mount=type=secret,id=goproxy \
-    set -eu; \
-    GO_BUILD_PROXY="$(cat /run/secrets/goproxy 2>/dev/null || :)"; \
-    GOPROXY="${GO_BUILD_PROXY:-https://proxy.golang.org}"; export GOPROXY; \
+RUN set -eu; \
     go -C tools/gotestsum mod download; \
     go -C tools/gotestsum mod verify
 
