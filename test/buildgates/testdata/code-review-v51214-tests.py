@@ -130,6 +130,11 @@ if fmt:
 '''
 
 
+def cr_skip_sh():
+    m = re.search(r"\n  CR_SKIP_SH: \|\n((?:    [^\n]*\n|\n)+?)(?=  \S|\S)", WORKFLOW.read_text())
+    return "".join(l[4:] + "\n" for l in m.group(1).split("\n")) if m else ""
+
+
 def run_fake(script, routes, env_extra):
     with tempfile.TemporaryDirectory() as d:
         tmp = pathlib.Path(d)
@@ -145,7 +150,9 @@ def run_fake(script, routes, env_extra):
                "FAKE_ROUTES": json.dumps(routes), "FAKE_BASE": API, "FORGE": "github",
                "REPO_API": API, "PR_NUM": "7", "GITHUB_OUTPUT": str(outf), "GH_API_TOKEN": "fake",
                # v5.19.0: no repository list here (code-review-v5190-tests.py tests the reader).
-               "SENSITIVE_REPO_SH": "cr_repo_paths() { SENSITIVE_REPO_PATHS=; export SENSITIVE_REPO_PATHS; }"}
+               "SENSITIVE_REPO_SH": "cr_repo_paths() { SENSITIVE_REPO_PATHS=; export SENSITIVE_REPO_PATHS; }",
+               # v5.20.1: skip_cause, which both gates eval (CR_SKIP_SH in the workflow env).
+               "CR_SKIP_SH": cr_skip_sh()}
         env.update(env_extra)
         r = subprocess.run(["bash", "-c", script], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
         outputs = dict(l.split("=", 1) for l in outf.read_text().splitlines() if "=" in l)
