@@ -231,7 +231,7 @@ func buildxBuilderName(t *testing.T, env []string) string {
 // as success, and fails, printing docker's error, on any other failure.
 func TestBuildxReapScript(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not found")
+		t.Fatalf("bash is required to run %s: %v", buildxReapScript, err)
 	}
 	script, err := filepath.Abs(filepath.Join(repoRoot, buildxReapScript))
 	if err != nil {
