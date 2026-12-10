@@ -46,7 +46,7 @@ func TestDevcontainerBuildTakesTheModuleProxyAsASecret(t *testing.T) {
 	for _, target := range []string{"docker-build-toolchain", "docker-build-it"} {
 		_ = os.Remove(filepath.Join(dir, "args"))
 		_ = os.Remove(filepath.Join(dir, "env"))
-		cmd := exec.Command("make", "--no-print-directory", target, "GO_BUILD_PROXY="+value) // #nosec G204 -- fixed targets and a fixed value
+		cmd := exec.CommandContext(t.Context(), "make", "--no-print-directory", target, "GO_BUILD_PROXY="+value) // #nosec G204 -- fixed targets and a fixed value
 		cmd.Dir = repoRoot
 		cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "STUB_DIR="+dir)
 		out, err := cmd.CombinedOutput()
