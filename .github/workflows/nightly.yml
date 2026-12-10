@@ -128,6 +128,12 @@ jobs:
           IN_IMAGE_NETWORK: none   # CUSTOMIZE: bridge when a sweep needs the module proxy
         run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "make -k lint-sweeps"
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
       - name: Tear down
         if: always()
         run: rm -f "$RUNNER_TEMP/gomodauth.env"
