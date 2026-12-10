@@ -62,6 +62,13 @@ GO_BUILD_TAGS ?=
 space         := $(subst ,, )
 GO_TAGS_CSV    = $(subst $(space),$(comma),$(strip $(GO_BUILD_TAGS)))
 GO_TAGS_FLAG   = $(if $(strip $(GO_BUILD_TAGS)),-tags=$(GO_TAGS_CSV))
+# The packages a PR touches, space-separated patterns of the root module
+# (./pkg/proto/ ./pkg/internal/raft/...), as CI template v1.86.0 passes them.
+# test, coverage, coverage-shard, coverage-merge, shard-packages, lint and vet
+# run TEST_PKGS: those packages when set, every package (./...) when unset or
+# empty. Build, fuzz, netfault, bench and integration targets ignore it.
+GO_TEST_PKGS  ?=
+TEST_PKGS      = $(if $(strip $(GO_TEST_PKGS)),$(strip $(GO_TEST_PKGS)),./...)
 
 # GOFIPS140=v1.0.0 unpacks the frozen FIPS module into the module cache, which
 # the toolchain image bakes read-only with GOPROXY=off (devcontainer.md §4).
@@ -240,7 +247,7 @@ endef
 
 .PHONY: test
 test:
-	$(GOTEST) ./...
+	$(GOTEST) $(TEST_PKGS)
 
 .PHONY: test-proto
 test-proto:
@@ -948,7 +955,7 @@ coverage: | $(COVER_DIR)
 
 .PHONY: coverage-shard
 coverage-shard: | $(COVER_DIR)
-	@$(call shard_packages,$(GO_TAGS_FLAG),./...); \
+	@$(call shard_packages,$(GO_TAGS_FLAG),$(TEST_PKGS)); \
 	echo "==> coverage shard $(SHARD) of $(SHARDS): $$(printf '%s\n' "$$pkgs" | wc -l) packages"; \
 	$(GOTEST) $(GO_TAGS_FLAG) -timeout=$(COVER_TIMEOUT) -coverprofile=$(call cover_shard_profile,$(SHARD)) $$pkgs
 
@@ -971,12 +978,21 @@ coverage-merge: | $(COVER_DIR)
 		i=$$((i + 1)); \
 	done
 	$(call check-coverage,$(COVER_DIR)/total.out,total)
-	scripts/check-coverage-packages.sh $(COVER_DIR)/total.out $(COVER_MIN) github.com/jeremyhahn/go-quicraft/pkg
+	$(if $(strip $(GO_TEST_PKGS)),$(cover_pkg_gate_selected),$(cover_pkg_gate))
+
+# The per-package gate. The profile holds only the packages the shards ran, so
+# with GO_TEST_PKGS set it judges only those; a selection with nothing under
+# pkg/ has no package to judge and passes.
+cover_pkg_prefix = github.com/jeremyhahn/go-quicraft/pkg
+cover_pkg_gate = scripts/check-coverage-packages.sh $(COVER_DIR)/total.out $(COVER_MIN) $(cover_pkg_prefix)
+cover_pkg_gate_selected = @if grep -q '^$(cover_pkg_prefix)/' $(COVER_DIR)/total.out; then \
+		$(cover_pkg_gate); \
+	else echo "skip: GO_TEST_PKGS selects no package under $(cover_pkg_prefix)"; fi
 
 # shard-packages prints shard SHARD of SHARDS of SHARD_PKGS under the tags
 # SHARD_TAGS, one import path per line, for a workflow that runs go test
 # itself (batch.yml's race-full). It deals packages as coverage-shard does.
-SHARD_PKGS ?= ./...
+SHARD_PKGS ?= $(TEST_PKGS)
 SHARD_TAGS ?=
 
 .PHONY: shard-packages
@@ -1415,11 +1431,12 @@ ci-cross:
 lint: check-lint-toolchain
 	@rc=0; \
 	$(MAKE) --no-print-directory fmt || rc=1; \
-	$(GOVET) $(GO_TAGS_FLAG) ./... || rc=1; \
+	$(GOVET) $(GO_TAGS_FLAG) $(TEST_PKGS) || rc=1; \
 	for dir in $(MODULE_DIRS); do \
 		echo "==> $$dir"; \
+		if [ "$$dir" = . ]; then pkgs='$(TEST_PKGS)'; else pkgs=./...; fi; \
 		( cd "$$dir" && '$(GOLANGCI_BIN)' run --timeout=5m --config '$(CURDIR)/.golangci.yml' \
-			--build-tags benchmark$(if $(strip $(GO_BUILD_TAGS)),$(comma)$(GO_TAGS_CSV)) ./... ) || rc=1; \
+			--build-tags benchmark$(if $(strip $(GO_BUILD_TAGS)),$(comma)$(GO_TAGS_CSV)) $$pkgs ) || rc=1; \
 	done; \
 	exit $$rc
 
@@ -1509,7 +1526,7 @@ actionlint:
 
 .PHONY: vet
 vet:
-	$(GOVET) ./...
+	$(GOVET) $(TEST_PKGS)
 
 # ============================================================================
 # Mutation-marker guard
@@ -1860,12 +1877,16 @@ integration-test-walsync: $(if $(strip $(IT_WALSYNC_LIN)$(IT_WALSYNC_E2E)),docke
 		down --volumes >/dev/null 2>&1 || true; \
 	exit $$status,echo "==> WAL-sync mode: no linearizability or e2e package in IT_PKGS; nothing to run")
 # Internal: a devcontainer build of one stage. GO_IMAGE comes from the pin file;
-# GO_BUILD_PROXY, when set in the caller's environment, replaces the public
-# module proxy for the build-time fetches. Quoted: CI passes a `|`-separated
-# list (ci-template v1.29.5), which unquoted is a shell pipe.
+# GO_BUILD_PROXY, when set in the caller's environment or on the make line,
+# replaces the public module proxy for the build-time fetches. It reaches the
+# build only as the BuildKit secret goproxy, read from the exported variable,
+# never as a build argument: BuildKit records a build argument in the history
+# of every RUN in its scope (handbook devcontainer.md §4), and the value never
+# appears on the docker command line.
+export GO_BUILD_PROXY
 DEVCONTAINER_BUILD = docker buildx build$(if $(strip $(BUILDX_PER_JOB)), --builder "$$builder") --load $(DOCKER_SECRET_ARGS) \
 	--build-arg GO_IMAGE=$(GO_IMAGE) \
-	$(if $(GO_BUILD_PROXY),--build-arg "GO_BUILD_PROXY=$(GO_BUILD_PROXY)") \
+	$(if $(GO_BUILD_PROXY),--secret id=goproxy$(comma)env=GO_BUILD_PROXY) \
 	-f $(DEVCONTAINER_DIR)/Dockerfile
 
 # The make target docker-make runs inside the toolchain image, and the
