@@ -166,21 +166,32 @@ func integrationHistoryGateProblems(job string) []string {
 	return problems
 }
 
-// TestIntegrationImageHistoryRunsOnlyWhenBuilt checks ci.yml's image job: an
-// ordinary pull request builds only the toolchain image there, and the
-// integration-image history step must skip rather than fail the job.
+// TestIntegrationImageHistoryRunsOnlyWhenBuilt checks where ci.yml checks the
+// integration image (ci-template v1.85.0: in the integration-image job, only
+// when it built the image) and that the history gate's rule still reports a
+// step that runs when the build made only the toolchain image.
 func TestIntegrationImageHistoryRunsOnlyWhenBuilt(t *testing.T) {
 	raw, err := os.ReadFile(ciWorkflowPath)
 	if err != nil {
 		t.Fatalf("read %s: %v", ciWorkflowPath, err)
 	}
 	body := string(raw)
+	// ci-template v1.85.0: the image job builds the toolchain image alone;
+	// the integration-image job builds the integration image, only when
+	// ghcr.io holds none for its hash, and checks it only then (IT_BUILT).
 	job := regexp.MustCompile(`(?m)^  image:\n(?:(?:    |      |\n).*\n)*`).FindString(body)
-	if !strings.Contains(job, `scripts/ci-image-history.sh "$IT_IMAGE"`) || !strings.Contains(job, "target=docker-build-toolchain") {
-		t.Fatal("ci.yml's image job no longer has the toolchain-only build and the integration-image history step this test checks")
+	if job == "" || strings.Contains(job, "$IT_IMAGE") || strings.Contains(job, "make docker-build ") || strings.Contains(job, "target=docker-build") {
+		t.Error("ci.yml's image job still builds or checks the integration image; the integration-image job builds it once per run")
 	}
-	for _, p := range integrationHistoryGateProblems(job) {
-		t.Errorf("job \"image\": %s", p)
+	itJob := regexp.MustCompile(`(?m)^  integration-image:\n(?:(?:    |      |\n).*\n)*`).FindString(body)
+	var check string
+	for _, step := range strings.Split(itJob, "\n      - ") {
+		if strings.Contains(step, `scripts/ci-image-history.sh "$TOOLCHAIN_IMAGE" "$IT_IMAGE"`) {
+			check = step
+		}
+	}
+	if check == "" || !strings.Contains(check, "env.IT_BUILT == 'true'") || !strings.Contains(itJob, `echo "IT_BUILT=true" >> "$GITHUB_ENV"`) {
+		t.Errorf("the integration-image job does not check the integration image it built, and only that one:\n%s", check)
 	}
 
 	prTier := "  image:\n    steps:\n" +
