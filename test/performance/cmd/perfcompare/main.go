@@ -455,6 +455,14 @@ func buildImage(ctx context.Context, image, dockerfile, root string) error {
 		args = append(args, "--secret", "id=apt_proxy,env=DEVCACHE_APT_PROXY")
 		fmt.Println("  apt cache: via the runner's proxy")
 	}
+	// A caller's Go module proxy (GO_BUILD_PROXY, as the Makefile's
+	// devcontainer build takes it) goes in the same way, as the goproxy
+	// secret the quicraft Dockerfile reads; unset, that build falls back to
+	// https://proxy.golang.org.
+	if os.Getenv("GO_BUILD_PROXY") != "" {
+		args = append(args, "--secret", "id=goproxy,env=GO_BUILD_PROXY")
+		fmt.Println("  module proxy: via the caller's GO_BUILD_PROXY")
+	}
 	cmd := exec.CommandContext(ctx, "docker", append(args, root)...)
 	cmd.Env = env
 	cmd.Stdout = os.Stdout

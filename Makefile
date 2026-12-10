@@ -1869,12 +1869,16 @@ integration-test-walsync: $(if $(strip $(IT_WALSYNC_LIN)$(IT_WALSYNC_E2E)),docke
 		down --volumes >/dev/null 2>&1 || true; \
 	exit $$status,echo "==> WAL-sync mode: no linearizability or e2e package in IT_PKGS; nothing to run")
 # Internal: a devcontainer build of one stage. GO_IMAGE comes from the pin file;
-# GO_BUILD_PROXY, when set in the caller's environment, replaces the public
-# module proxy for the build-time fetches. Quoted: CI passes a `|`-separated
-# list (ci-template v1.29.5), which unquoted is a shell pipe.
+# GO_BUILD_PROXY, when set in the caller's environment or on the make line,
+# replaces the public module proxy for the build-time fetches. It reaches the
+# build only as the BuildKit secret goproxy, read from the exported variable,
+# never as a build argument: BuildKit records a build argument in the history
+# of every RUN in its scope (handbook devcontainer.md §4), and the value never
+# appears on the docker command line.
+export GO_BUILD_PROXY
 DEVCONTAINER_BUILD = docker buildx build$(if $(strip $(BUILDX_PER_JOB)), --builder "$$builder") --load $(DOCKER_SECRET_ARGS) \
 	--build-arg GO_IMAGE=$(GO_IMAGE) \
-	$(if $(GO_BUILD_PROXY),--build-arg "GO_BUILD_PROXY=$(GO_BUILD_PROXY)") \
+	$(if $(GO_BUILD_PROXY),--secret id=goproxy$(comma)env=GO_BUILD_PROXY) \
 	-f $(DEVCONTAINER_DIR)/Dockerfile
 
 # The make target docker-make runs inside the toolchain image, and the
