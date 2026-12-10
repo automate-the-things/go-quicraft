@@ -9,6 +9,21 @@ workflow. The workflow's own header keeps only the current version and what a
 reader needs to act. The text of each entry is as it was in the header.
 
 ```text
+# v5.20.1 (security re-review of #253, N1-N5; ruling 1900): THE
+# REVIEW CONTROL, HARDENED BEFORE ROLLOUT. N1: CLAUDE_DEEP_MODEL is a literal,
+# as CODEX_DEEP_MODEL is; no variable or label lowers the deep floor. N2, N3:
+# CR_FALLBACK_SH's cr_fallback is the one reader of Claude's fallback marker
+# (the route, norunner, code-review-claude.yml): an edited marker, or one not
+# bound by run=<id> to a default-branch code-review-claude.yml run for the
+# PR and head that ran when it was posted, is ignored and said in the status
+# comment. N5: norunner's marker names its run (run=<id>), the run that
+# carried the round, for code-review-claude.yml's fallback re-run. The
+# codex job's guard skip= paths say on the PR what happened and what
+# unblocks it (review-status:codex; skip_cause is CR_SKIP_SH, one definition
+# for both gates and the status step). The codex job gains issues: write for
+# that step alone, before any PR code is checked out. Tests:
+# code-review-v5200-tests.py (V, X). The v5.20.0 entry is in the changelog.
+#
 # v5.20.0 (owner order 12-09, rulings 1898 and 1900): LABELS AND VARIABLES
 # CHOOSE THE REVIEW, NO FILE CHANGE. The runner job's route step
 # (REVIEW_ROUTE_JQ) reads `review:`, `model:`, `effort:`, `account:` and

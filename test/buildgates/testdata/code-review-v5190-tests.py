@@ -100,7 +100,8 @@ m = re.search(r"^  SENSITIVE_REPO_SH: \|\n((?:^    .*\n|^\n)+)", WF, re.M)
 REPO_SH = "".join(line[4:] for line in m.group(1).splitlines(True)) if m else ""
 # v5.20.0: norunner reads the notice library, the tier, the floor and the scope job's outputs too.
 V520 = {}
-for k in ("CR_NOTICE_SH", "DEEP_REVIEW_PATHS", "CLAUDE_FLOOR_JQ"):
+# v5.20.1: and the fallback marker reader.
+for k in ("CR_NOTICE_SH", "DEEP_REVIEW_PATHS", "CLAUDE_FLOOR_JQ", "CR_FALLBACK_SH"):
     m = re.search(rf"^  {k}: \|\n((?:^    .*\n|^\n)+)", WF, re.M)
     if m:
         V520[k] = "".join(line[4:] for line in m.group(1).splitlines(True))
@@ -485,7 +486,8 @@ check("N a round event posts the marker and dispatches the Claude review, then f
 if len(p) == 2:
     body = json.loads(p[0]["d"])["body"]
     check("N the marker names the head, round 1, tier deep",
-          body.startswith(f"<!-- codex-review:unavailable head={SHA} round=1 tier=deep -->\n"), body)
+          # v5.20.1 (N5): and, after the tier, the run that carried the round.
+          re.match(rf"<!-- codex-review:unavailable head={SHA} round=1 tier=deep( run=[0-9]+)? -->\n", body) is not None, body)
     check("N the dispatch names the PR and head on the default branch",
           json.loads(p[1]["d"]) == {"ref": "main", "inputs": {"pr": "9", "head": SHA}}, p[1]["d"])
 marker = {"id": 1, "user": {"login": "github-actions[bot]"},
