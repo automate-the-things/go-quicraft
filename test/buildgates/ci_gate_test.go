@@ -251,7 +251,7 @@ const gateIf = `${{ ((github.event_name == 'merge_group' || (startsWith(github.e
 // matters, and gates nothing. ci-template v1.81: failure-issue runs after
 // the gate (it needs ci-gate) to file an issue for a failed schedule run;
 // TestCIFailureIssueCallerShape holds it to its own rules.
-var outsideGate = map[string]bool{"publish-images": true, "failure-issue": true}
+var outsideGate = map[string]bool{"publish-images": true, "failure-issue": true, "publish-integration-image": true}
 
 // TestCIFailureIssueCallerShape keeps the failure-issue exemption to the
 // exact v1.81 caller: a schedule-only `uses:` of failure-issue.yml that
@@ -294,6 +294,15 @@ func jobCondition(job string) (string, bool) {
 		return "", false
 	}
 	c := m[1]
+	// v1.85.0: the handover terms a job that needs toolchain carries, the
+	// integration-image job's merge queue pair and coverage's unit success
+	// do not change a job's tier.
+	c = strings.Replace(c, " && "+handoverTerms, "", 1)
+	c = strings.Replace(c, handoverTerms+" && ", "", 1)
+	c = strings.Replace(c, integrationImageMQSkip, "", 1)
+	c = strings.Replace(c, unitSucceeded, "", 1)
+	c = strings.Replace(c, takesIntegrationImage, "", 1)
+	c = strings.Replace(c, soakTakesIntegrationImage, "", 1)
 	// LOCAL (v1.80): a job that needs image runs on image's success, or on
 	// its skip when the merge queue proof proved image; the tier condition
 	// is the parenthesised rest.
@@ -317,6 +326,32 @@ var mqSkipTerm = regexp.MustCompile(` && !contains\(needs\.preflight\.outputs\.m
 
 // imageProvenPrefix opens the `if:` of a job that needs image (LOCAL v1.80):
 // it runs when image succeeded or was skipped as proven by the merge queue.
+// cancelFunc is GitHub Actions' status function that is true once a run is
+// canceled.
+const cancelFunc = "cancelled()"
+
+const (
+	// handoverTerms (ci-template v1.85.0, v1.85.1 adoption note (b)) are the
+	// terms every job that needs toolchain carries after its tier's terms;
+	// without them Actions skips the job whenever toolchain skips on a hit.
+	handoverTerms = "!" + cancelFunc + ` && needs.preflight.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.toolchain.result)`
+	// integrationImageMQSkip skips integration-image on a merge_group run
+	// only when a pull_request run proved both it and integration.
+	integrationImageMQSkip = ` && !(contains(needs.preflight.outputs.mq_skip, ',integration-image,') && contains(needs.preflight.outputs.mq_skip, ',integration,'))`
+	// unitSucceeded is coverage's own term: the handover terms' status
+	// function would run it after a skipped or failed unit leg.
+	unitSucceeded = ` && needs.unit.result == 'success'`
+	// takesIntegrationImage is integration's term (from the go-enclave
+	// canary): integration-image ran past a skipped toolchain job, so the
+	// legs name its success with a status function or Actions skips them.
+	takesIntegrationImage = " && !" + cancelFunc + ` && needs.preflight.result == 'success' && needs.integration-image.result == 'success'`
+	// soakTakesIntegrationImage is soak's, which follows integration too.
+	soakTakesIntegrationImage = " && !" + cancelFunc + ` && needs.preflight.result == 'success' && needs.integration.result == 'success' && needs.integration-image.result == 'success'`
+	// toolchainIf is the toolchain job's condition (CI Gate reads it `once`):
+	// github.com, the guard's run, a registry miss and hosted image jobs.
+	toolchainIf = `github.server_url == 'https://github.com' && ` + guardRun + ` && needs.preflight.outputs.toolchain_hit == 'false' && !contains(needs.preflight.outputs.runner_docker, 'self-hosted')`
+)
+
 const imageProvenPrefix = `!cancelled() && (needs.image.result == 'success' || (needs.image.result == 'skipped' && contains(needs.preflight.outputs.mq_skip, ',image,'))) && `
 
 // diffIf is the v1.80 gitleaks job's condition (CI Gate tier `diff`), with
@@ -471,6 +506,10 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 					t.Errorf("job %q has no %s step under its old job's condition; want:\n%s", j, id, want)
 				}
 			}
+		case "once":
+			if cond != toolchainIf {
+				t.Errorf("job %q is tagged once in %s but lacks `if: ${{ %s }}`", j, gateJobName, toolchainIf)
+			}
 		case "pull":
 			// The Row job runs on a non-draft pull request only.
 			if cond != pullIf {
@@ -490,7 +529,7 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 				t.Errorf("job %q is tagged diff in %s but lacks `if: ${{ %s }}`", j, gateJobName, diffIf)
 			}
 		default:
-			t.Errorf("job %q's check line in %s has tier %q; want `pr`, `code`, `scoped`, `full`, `suites`, `pull`, `diff` or `nightly`",
+			t.Errorf("job %q's check line in %s has tier %q; want `pr`, `code`, `scoped`, `full`, `suites`, `pull`, `diff`, `once` or `nightly`",
 				j, gateJobName, tiers[j])
 		}
 	}

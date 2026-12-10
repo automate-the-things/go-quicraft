@@ -1,4 +1,4 @@
-# failure-issue-template: v1 — ONE issue per failed workflow per repository,
+# failure-issue-template: v1.2 — ONE issue per failed workflow per repository,
 # closed by the workflow's next green run. Copy to
 # .github/workflows/failure-issue.yml.
 # v1 (2026-12-04, ci-template v1.81, Tenant Agent order 12:40Z; reworked on
@@ -50,6 +50,17 @@
 # pull_request, pull_request_target or merge_group run: the job's `if:` and
 # the step both refuse those events. It checks out nothing.
 # testdata/ci-v181-tests.py part F runs the step against a fake `gh`.
+# v1.1: the workflow-level permissions grant nothing, in block form
+# (`contents: none`, as code-review-claude.yml v1.1.2): v1's `contents: read`
+# asked for a scope no caller grants (callers give `issues: write` alone),
+# and GitHub refused the calling workflow at startup (go-quicbaas #3048).
+# v1.2: two optional inputs for a caller whose failure is not a red
+# workflow. `title` replaces the stable title `[failure-issue] <workflow>
+# failed on <ref>` (the issue is still found, updated and closed by it);
+# `labels` replaces `main-fix task:ready` (space-separated). ci-budget.yml
+# v1.1 passes `ci: budget exceeded`, and in report mode the label `ci`: a
+# budget breach in report mode is not a red main and must not hold feature
+# lanes the way `main-fix` does. Callers that pass neither are unchanged.
 name: Failure issue
 
 on:
@@ -63,8 +74,17 @@ on:
         description: 'a gate job listed only when no other needed job failed'
         type: string
         default: ''
+      title:
+        description: 'the issue title; empty: [failure-issue] <workflow> failed on <ref>'
+        type: string
+        default: ''
+      labels:
+        description: 'the issue labels, space-separated; empty: main-fix task:ready'
+        type: string
+        default: ''
 
-permissions: {}
+permissions:
+  contents: none
 
 jobs:
   issue:
@@ -88,7 +108,8 @@ jobs:
       NEEDS_JSON: ${{ inputs.needs }}
       GATE_JOB: ${{ inputs.gate-job }}
       MILESTONE_TITLE: Dev complete
-      ISSUE_LABELS: main-fix task:ready
+      ISSUE_TITLE: ${{ inputs.title }}
+      ISSUE_LABELS: ${{ inputs.labels || 'main-fix task:ready' }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Open, update or close the workflow's one failure issue
@@ -99,7 +120,7 @@ jobs:
               echo "refused: a $EVENT run never writes a failure issue"; exit 0 ;;
           esac
           summary=${GITHUB_STEP_SUMMARY:-/dev/null}
-          title="[failure-issue] $WORKFLOW failed on $REF_NAME"
+          title=${ISSUE_TITLE:-"[failure-issue] $WORKFLOW failed on $REF_NAME"}
           failed=$(jq -r 'to_entries[] | select(.value.result == "failure") | .key' <<<"$NEEDS_JSON" | sort)
           unfinished=$(jq -r 'to_entries[] | select(.value.result == "cancelled") | .key' <<<"$NEEDS_JSON" | sort)
           if [ -n "$GATE_JOB" ] && [ -n "$(grep -vxF -- "$GATE_JOB" <<<"$failed" || true)" ]; then

@@ -79,6 +79,7 @@ var ciRunnerSelection = map[string]string{
 	"unit":               dockerRunsOn,
 	"coverage":           dockerRunsOn,
 	"lint-gates":         dockerRunsOn,
+	"integration-image":  dockerRunsOn, // ci-template v1.85.0: wherever image runs
 	"integration":        dockerRunsOn,
 	"soak":               dockerRunsOn,
 	"netfault":           dockerRunsOn,
