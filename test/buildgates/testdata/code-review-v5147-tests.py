@@ -649,6 +649,18 @@ def section_g(src, env):
                   f"G2 {name} gate: {what}: the normal path, which fails without a Codex approval (rc={rc})")
         rc, out, reqs, _ = run_fake(script, gate_routes(pr=live_pr(labels=("ci", "needs-owner"))), genv)
         check(rc == 3 and "on hold (needs-owner)" in out, f"G3 {name} gate: a config-only PR under needs-owner is held (rc={rc})")
+        # LOCAL (go-quicraft): needs-owner added after the gate's hold check, seen only by config_only's final live read.
+        rc, out, reqs, _ = run_fake(script, final_read_hold(gate_routes()), genv)
+        check(rc != 0 and "config-only change" not in out and "on hold (needs-owner)" not in out,
+              f"G5 {name} gate: needs-owner only on the final live read: no config-only exemption (rc={rc}, {tail(out, -200)})")
+        rc, out, reqs, _ = run_fake(script, final_read_hold(gate_routes(), hold=False), genv)
+        check(rc == 0 and f"config-only change, approved by {TENANT}" in out,
+              f"G5 {name} gate: the same reads without the hold still exempt (rc={rc}, {tail(out, -200)})")
+        # LOCAL (go-quicraft): a retarget after the file lookup, seen only by config_only's final live read.
+        for what, kw in (("a new base sha", {"base": OLD}), ("a new base ref", {"base_ref": "release"})):
+            rc, out, reqs, _ = run_fake(script, final_read_hold(gate_routes(), hold=False, **kw), genv)
+            check(rc != 0 and "config-only change" not in out,
+                  f"G6 {name} gate: {what} only on the final live read: no config-only exemption (rc={rc}, {tail(out, -200)})")
         rc, out, reqs, _ = run_fake(script, gate_routes(reviews=[review(REVIEWER)], events=[labeled(APP, "ci")]),
                                     dict(genv, HEAD_REF="row/12-x"))
         # v5.19.0 (Tenant review B1): the rollout's files are under .github/, a sensitive
@@ -677,11 +689,24 @@ def section_q(src, env):
               f"Q2 the queue job, {what}: needs the Codex approval, fails (rc={rc})")
     rc, out, reqs, _ = run_fake(q, gate_routes(pr=live_pr(labels=("ci", "needs-owner"))), qenv)
     check(rc == 3 and "needs-owner" in out, f"Q3 the queue job holds a config-only PR under needs-owner (rc={rc})")
+    # LOCAL (go-quicraft): needs-owner seen only by config_only's final live read (the job's 2nd PR read).
+    rc, out, reqs, _ = run_fake(q, final_read_hold(gate_routes(), reads=2), qenv)
+    check(rc != 0 and "config-only change" not in out,
+          f"Q4 the queue job, needs-owner only on the final live read: no config-only exemption (rc={rc}, {tail(out, -200)})")
+    rc, out, reqs, _ = run_fake(q, final_read_hold(gate_routes(), hold=False, reads=2), qenv)
+    check(rc == 0 and f"config-only change, approved by {TENANT}" in out,
+          f"Q4 the queue job, the same reads without the hold still exempt (rc={rc}, {tail(out, -200)})")
+    # LOCAL (go-quicraft): a retarget after the file lookup, seen only by config_only's final live read.
+    for what, kw in (("a new base sha", {"base": OLD}), ("a new base ref", {"base_ref": "release"})):
+        rc, out, reqs, _ = run_fake(q, final_read_hold(gate_routes(), hold=False, reads=2, **kw), qenv)
+        check(rc != 0 and "config-only change" not in out,
+              f"Q5 the queue job, {what} only on the final live read: no config-only exemption (rc={rc}, {tail(out, -200)})")
 
 
 def section_u(src, v, ev):
     on = src.split("\non:\n", 1)[1].split("\n\n", 1)[0]
-    check("types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]" in on, "U1 pull_request_target takes unlabeled")
+    # LOCAL (go-quicraft): and `edited`, the retarget re-gate.
+    check("types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review, edited]" in on, "U1 pull_request_target takes unlabeled")
     expr = once(r"\nconcurrency:\n  group: (\$\{\{ [^\n]* \}\})\n", src, "the workflow concurrency group")
     for action, want in (("unlabeled", "code-review-run-1234"), ("labeled", "code-review-run-1234"), ("synchronize", "code-review-pr-7")):
         ctx = v.context(action, False, ("code-review",), label="needs-owner" if action != "synchronize" else None)

@@ -326,14 +326,14 @@ def job_name(text, ctx):
 
 CODE = ("main.go", "pkg/x/y.go", "src/a.c", "inc/a.h", "app/src/main/kotlin/A.kt", "web/a.ts", "tools/a.py",
         "scripts/a.sh", "Makefile", "build/docker/Dockerfile", "api/a.proto", "go.mod", "go.sum",
-        ".github/scripts/runner_labels.py", ".github/workflows/testdata/x-tests.py", "mk/host.mk", ".envrc")
+        ".github/scripts/runner_labels.py", ".github/workflows/testdata/x-tests.py", "mk/host.mk", ".envrc",
+        # LOCAL (security): workflow and action files run in CI, so they are code.
+        ".github/workflows/ci.yml", ".github/actions/x/action.yml")
 NON_CODE = ("README.md", "docs/a/b.png", "docs/x.txt", ".changelog/123.txt", "CHANGELOG.md", "CHANGELOG",
             "LICENSE", "LICENSE-APACHE", "ROADMAP.md", ".github/dependabot.yml",
             ".github/ISSUE_TEMPLATE/bug.md", ".github/CODEOWNERS", ".github/PULL_REQUEST_TEMPLATE.md",
             "deploy/values.yaml", "config.toml", "x/y.json", ".env.example", ".gitignore", "sub/.gitignore",
-            ".editorconfig", ".gitattributes", ".dockerignore", "pkg/changelog.d/1.md", ".github/actionlint.yaml",
-            # The template's NON_CODE_PATHS: a .yml file is non-code anywhere; CONFIG_ONLY_EXCLUDE keeps workflows reviewed.
-            ".github/workflows/ci.yml", ".github/actions/x/action.yml")
+            ".editorconfig", ".gitattributes", ".dockerignore", "pkg/changelog.d/1.md", ".github/actionlint.yaml")
 
 
 def files_page(names):

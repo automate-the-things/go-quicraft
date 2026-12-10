@@ -440,6 +440,16 @@ def run_cases(prefix, script, env, extra=()):
         check(False, f"{prefix}0 the step is there")
         return
     for label, reviews, kw, env_over, want, words in list(shared_cases()) + list(extra):
+        # LOCAL (go-quicraft): both gates (not the queue job) run this
+        # repository's P1 "Preserve failed re-reviews" check before the
+        # verdict. It fails the gate on any Codex review that failed after a
+        # Codex approval of the head, whoever else approved it: 14 fails with
+        # its words, and 15 fails where the template's passes on the Tenant's
+        # approval. Open for the owner (see the carrier's description).
+        if prefix in ("G", "F") and label.startswith(("14 ", "15 ")):
+            if label.startswith("15 "):
+                label = "15 (go-quicraft) a Codex approval with a failed review after it fails beside the Tenant's approval"
+            want, words = False, ["requested after its approval ended failure"]
         rc, out, reqs = run_step(script, routes_for(reviews, **kw), {**env, **env_over})
         ok = (rc == 0) == want and all(w in out for w in words) and TOKEN not in out
         check(ok, f"{prefix}{label} (rc {rc})", out)
@@ -504,9 +514,12 @@ def section_h():
 DIGESTS = {
     # go-quicraft: this copy's local lines, as on main before v5.16.0 (the template's is aea45941...).
     "env CONFIG_ONLY_*": "3d3ff8b8209d476f4bec11a6072598ca123bd59f235405e3910a6373d71a7996",
-    "hosted gate: the config-only reader": "f0c128e256f79f5986c2e2c6467bb6545f6a7927f6df2feacf62126426e9547a",
-    "folded gate step: the config-only reader": "f0c128e256f79f5986c2e2c6467bb6545f6a7927f6df2feacf62126426e9547a",
-    "queue job: the config-only reader": "f0c128e256f79f5986c2e2c6467bb6545f6a7927f6df2feacf62126426e9547a",
+    # go-quicraft: this copy's local lines, as on main before v5.16.0 (the template's is f0c128e2...).
+    "hosted gate: the config-only reader": "237f39dda8429629fd20632ef2bd71e9123911bf5c3e8f9fa5fe435d432084db",
+    # go-quicraft: this copy's local lines, as on main before v5.16.0 (the template's is f0c128e2...).
+    "folded gate step: the config-only reader": "237f39dda8429629fd20632ef2bd71e9123911bf5c3e8f9fa5fe435d432084db",
+    # go-quicraft: this copy's local lines, as on main before v5.16.0 (the template's is f0c128e2...).
+    "queue job: the config-only reader": "237f39dda8429629fd20632ef2bd71e9123911bf5c3e8f9fa5fe435d432084db",
     "hosted gate: the no-review exits": "d960a9492a3c2bb63aa440d08a46fd6c7e1595b269f65d76def80bedaf4b3679",
     "hosted gate: holds()": "7c5fe76be8e03f462a46cdfe49f400a306371aa8d79f14531e1a8edaa24bd82d",
     "hosted gate: the failed-review, scope and hold reads before the verdict":

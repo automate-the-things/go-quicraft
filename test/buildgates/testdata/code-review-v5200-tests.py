@@ -879,8 +879,9 @@ check("W the GPU review stays advisory: its job needs the route, and nothing rea
 check("W the runner job's one write scope is pull-requests: write, for the route step's notice (v5.20.2)",
       RUNNER.split("outputs:", 1)[0].count(": write") == 1 and "issues: write" not in RUNNER)
 size = len(WF.encode())
-check(f"W the workflow leaves room for a repository's local lines: {size} bytes, at most 450,000 (480,000 is GitHub's ceiling here)",
-      size <= 450_000)
+# LOCAL (go-quicraft): the complete released workflow plus this repository's three local security blocks, so 480,000 (as trusted-imx95).
+check(f"W the workflow stays under the ceiling with this repository's local lines: {size} bytes, at most 480,000",
+      size <= 480_000)
 check("W the changelog beside the workflow has the v5.20.3 entry first, then v5.20.2, v5.20.1 and v5.20.0",
       CHANGELOG.split("```text\n", 1)[-1].startswith("# v5.20.3 ") and "\n# v5.20.2 " in CHANGELOG and "\n# v5.20.1 " in CHANGELOG and "\n# v5.20.0 " in CHANGELOG)
 if HANDBOOK:
