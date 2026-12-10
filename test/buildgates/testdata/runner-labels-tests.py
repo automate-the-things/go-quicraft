@@ -606,6 +606,7 @@ def every_job(head):
 # and this repository's toolchain-image legs that take it as integration does.
 # Its other ci.yml jobs stay on ubuntu-latest on every event.
 SELECTION_JOBS = {"preflight", "row", "lint", "image", "lint-gates", "integration", "soak", "ci-gate",
+                  "integration-image",  # ci-template v1.85.0: wherever the image jobs run
                   "unit", "coverage", "netfault", "cross-arch",
                   "contrib-dragonboat", "fips",
                   "toolchain-suites"}  # LOCAL (CI wave 1): errfs, zero-rtt, modules and clusterproof (#1302)
