@@ -135,7 +135,7 @@ func extractGateTwin(t *testing.T) gateTwinScript {
 			}
 		case s.fail != "" && s.twin == "" && ts == "twin=":
 			s.twin, _ = sliceFrom(lines, i, func(f string) bool {
-				return strings.HasPrefix(strings.TrimSpace(f), `# LOCAL (security): P1 "Preserve failed re-reviews`)
+				return strings.HasPrefix(strings.TrimSpace(f), `# v5.14.2 (P1-a and P1-b): THE ATTEMPT AND LINEAGE READERS`)
 			}, false)
 		case s.twin != "" && s.verdict == "" && strings.HasPrefix(ts, `author=$(jq -r '.user.login // empty' <<<"$pr")`):
 			indent := l[:len(l)-len(strings.TrimLeft(l, " "))]
@@ -151,8 +151,8 @@ func extractGateTwin(t *testing.T) gateTwinScript {
 	if s.fail == "" {
 		t.Fatal("code-review.yml: gate job has no fail() definition")
 	}
-	if s.twin == "" || !strings.Contains(s.twin, "live_base_guard") {
-		t.Fatal("code-review.yml: gate job has no twin read ending at its live-base guard before the failed re-review block")
+	if s.twin == "" || !strings.Contains(s.twin, "twin=${twin:-$id}") {
+		t.Fatal("code-review.yml: gate job has no twin read ending before its attempt and lineage readers")
 	}
 	if s.verdict == "" {
 		t.Fatal(`code-review.yml: gate job has no author=$(jq ... <<<"$pr") verdict block through its case "$verdict" esac`)
