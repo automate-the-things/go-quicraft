@@ -52,8 +52,10 @@ func TestIntegrationRunsInParallelLegs(t *testing.T) {
 	}
 
 	it := job("integration")
-	if !slices.Equal(it.Needs, []string{"preflight"}) {
-		t.Errorf("integration needs %v, want [preflight]: it builds its image itself", it.Needs)
+	// ci-template v1.85.0: the legs take the run's one integration image,
+	// which the integration-image job builds (or resolves) once.
+	if !slices.Equal(it.Needs, []string{"preflight", "integration-image"}) {
+		t.Errorf("integration needs %v, want [preflight integration-image]: it takes the run's one integration image", it.Needs)
 	}
 	for _, name := range []string{"netfault", "fips", "contrib-dragonboat"} {
 		if slices.Contains(job(name).Needs, "integration") {

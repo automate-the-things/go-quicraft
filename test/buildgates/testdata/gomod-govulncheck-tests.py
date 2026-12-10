@@ -72,12 +72,14 @@ SCRIPT = run_script(DIFF)
 check("gomod: ${{ steps.diff.outputs.gomod }}" in TEXT, "G0 preflight exports gomod")
 # Executable text only: comments may still name the scans. publish-images
 # (a push to main off github.com, outside CI Gate) keeps the image publish's
-# trivy gate, so its block is left out.
-pub = TEXT.find("\n  publish-images:\n")
+# trivy gate, so its block is left out; so does publish-integration-image
+# (v1.85.0: a push or dispatch on main only, outside CI Gate).
 body = TEXT
-if pub >= 0:
-    end = re.compile(r"\n  [a-z][\w-]*:\n").search(TEXT, pub + 1)
-    body = TEXT[:pub] + (TEXT[end.start():] if end else "")
+for name in ("publish-images", "publish-integration-image"):
+    pub = body.find(f"\n  {name}:\n")
+    if pub >= 0:
+        end = re.compile(r"\n  [a-z][\w-]*:\n").search(body, pub + 1)
+        body = body[:pub] + (body[end.start():] if end else "")
 # v1.81 (Tenant Agent order 2026-12-04 12:40Z): the v1.74 govulncheck step
 # is back in the lint job; ci-v181-tests.py part V checks it. It is left out
 # here, so G0 still finds no other govulncheck run.

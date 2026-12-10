@@ -57,7 +57,12 @@ check(not unpinned, f"T10 every action in ci.yml and toolchain-image.yml is pinn
 
 # ---- ci.yml -----------------------------------------------------------------
 check(re.match(r"# ci-template: v1\.(\d+)(?:\.\d+)? ", CI) is not None and int(re.match(r"# ci-template: v1\.(\d+)(?:\.\d+)? ", CI)[1]) >= 77, "C1 line 1 is v1.77 or later")
-check(code(CI).count("packages: write") == 0, "C2 ci.yml writes no package")
+# v1.85.0: the one ci.yml job with packages: write is
+# publish-integration-image, and only a push or dispatch on main runs it.
+check(code(CI).count("packages: write") == 1 and "packages: write" in job(CI, "publish-integration-image")
+      and "github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')"
+      in re.search(r"\n    if: (.*)", job(CI, "publish-integration-image")).group(1),
+      "C2 ci.yml writes a package only in publish-integration-image, on main only")
 for name in ("lint", "image", "lint-gates"):
     body = job(CI, name)
     check(re.search(r"    permissions:.*\n      contents: read\n      packages: read\n", body) is not None,
@@ -77,9 +82,10 @@ check("github.server_url != 'https://github.com'" in pi and "RELEASE_RUNNER" not
       "C7 publish-images runs off github.com only")
 
 # ---- ci-image-cache.sh v5 ---------------------------------------------------
-check(CACHE.startswith("#!/usr/bin/env bash\n# ci-image-cache.sh v5 "), "S1 the script is v5")
+check(CACHE.startswith("#!/usr/bin/env bash\n# ci-image-cache.sh v6 "), "S1 the script is v6")
 check('https://github.com) ghcr "$@" ;;' in CACHE, "S2 github.com takes the ghcr.io path")
-g = CACHE[CACHE.index("ghcr() {"):CACHE.index("\n}\n", CACHE.index("ghcr() {"))]
+# v6: the github.com path is content_hash, ghcr_digest and ghcr.
+g = CACHE[CACHE.index("content_hash() {"):CACHE.index("\n}\n", CACHE.index("ghcr() {"))]
 check('docker pull -q "ghcr.io/$path@$digest"' in g, "S3 pull pulls by digest")
 check("make docker-build" not in g.split("publish)")[0], "S4 pull never builds")
 check("--password-stdin" in g and "-K -" in g, "S5 the token reaches docker and curl on stdin")
