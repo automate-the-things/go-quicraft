@@ -619,11 +619,11 @@ for name, text in (("runner", RUNNER), ("norunner", NORUNNER)):
           "github.event_name != 'merge_group'" in text
           and "github.event.pull_request.head.repo.full_name == github.repository" in text)
     check(f"W {name} reads no secret", "secrets." not in text)
-# v5.20.0: and the route reads the PR and writes its one notice comment.
-check("W the probe reads actions; the route reads pull requests and writes issues",
-      re.search(r"permissions:\n      actions: read\n      issues: write[^\n]*\n      pull-requests: read[^\n]*\n    outputs:", RUNNER) is not None)
-check("W norunner writes no contents or pull requests",
-      "contents: write" not in NORUNNER and "pull-requests: write" not in NORUNNER)
+# v5.20.0: and the route reads the PR and writes its one notice comment (v5.20.2: a PR comment needs pull-requests: write).
+check("W the probe reads actions; the route reads the pull request and writes its notice comment",
+      re.search(r"permissions:\n      actions: read\n      pull-requests: write[^\n]*\n    outputs:", RUNNER) is not None)
+check("W norunner writes no contents, and comments with pull-requests: write, not issues: write (v5.20.2)",
+      "contents: write" not in NORUNNER and "\n      pull-requests: write" in NORUNNER and "issues: write" not in NORUNNER)
 check("W the twin check needs the codex label", 'and ((.labels // []) | index("codex")) != null' in job("review"))
 check("W the workflow is v5.19.0 or later", re.match(r"# code-review-template: v5\.(19|[2-9]\d)\.\d+ ", WF) is not None, WF[:40])
 
@@ -631,7 +631,7 @@ check("C code-review-claude.yml is v1.2.1 or later", re.match(r"# code-review-cl
 FIN = job("finish", CLL)
 check("B5 the finish job posts a refused wait as the error comment",
       'success:refused) report "${WAIT_WHY:-' in FIN and 'gh_api POST "/issues/$PR_NUM/comments"' in FIN
-      and "needs.wait.outputs.state != 'stop'" not in FIN and re.search(r"permissions:\n      actions: write\n      issues: write\n", FIN) is not None)
+      and "needs.wait.outputs.state != 'stop'" not in FIN and re.search(r"permissions:\n      actions: write\n      pull-requests: write[^\n]*\n    timeout", FIN) is not None)
 check("B5 the wait job stays read-only", "write" not in re.search(r"permissions:\n((?:      .*\n)+)", WAIT_JOB).group(1))
 check("C the marker reader takes github-actions[bot]", 'github-actions[bot]' in CLL)
 check("C a github-actions[bot] marker needs a hosted Code Review (codex) job on the head",

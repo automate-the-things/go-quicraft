@@ -1,4 +1,4 @@
-# code-review-template: v5.20.1 -- the code review in Gitea or GitHub CI for a pull request
+# code-review-template: v5.20.3 -- the code review in Gitea or GitHub CI for a pull request
 # that carries `code-review` and `task:ready`, routed by its labels through
 # route-labels (labels.md §2). Codex on the `codex` runner reviews every
 # such PR (v5.17.0, owner ruling 1856: the GPU host is out of the CI review
@@ -40,8 +40,10 @@
 #                             approval of the head too (extend only;
 #                             HEAD_APPROVAL_JQ)
 #
-# v5.20.1 (security re-review, N1-N5; ruling 1900): the review control
-# hardened before rollout; see the changelog. Tests: code-review-v5200-tests.py.
+# v5.20.3 (ruling 1900, no silent failure): the codex status comment moves to
+# the API-only review-status job; the review job holds no scope that can
+# comment. Tests: code-review-v5200-tests.py (P, X). v5.20.2 and v5.20.1 are in
+# the changelog.
 #
 # CHANGELOG-code-review.md, beside this file (the handbook's
 # software/templates/github-actions/, a repository's .github/workflows/),
@@ -155,33 +157,20 @@ env:
   # pinned to a 40-hex commit stays pinned to one, as InfoSec's Y-7 asks). A file
   # without a patch, a commit list unread or over the limit, or anything else, is a normal review.
   DEPENDENCY_UPDATE: 'env.FORGE == "github" and (env.DEPENDENCY_BOT | length > 0) and (env.DEPENDENCY_PATHS | length > 0) and (.pr.user.login // "") == env.DEPENDENCY_BOT and ((.pr.user.id // 0) | tostring) == env.DEPENDENCY_BOT_ID and .pr.head.repo.full_name != null and .pr.head.repo.full_name == .pr.base.repo.full_name and (.commits | type == "array" and length > 0) and (.pr.commits | type == "number") and (.commits | length) == .pr.commits and (env.DEPENDENCY_BOT_ID | test("^[0-9]+$")) and (env.DEPENDENCY_COMMITTER_ID | test("^[0-9]+$")) and all(.commits[]; (.author.login? // "") == env.DEPENDENCY_BOT and ((.author.id? // 0) | tostring) == env.DEPENDENCY_BOT_ID and .author.type? == "Bot" and (.committer.login? // "") == env.DEPENDENCY_COMMITTER and ((.committer.id? // 0) | tostring) == env.DEPENDENCY_COMMITTER_ID and .commit.committer.email? == "noreply@github.com" and .commit.verification.verified? == true and .commit.verification.reason? == "valid") and (.files | type == "array" and length > 0) and all(.files[]; ([.filename, (.previous_filename // empty)] | all(type == "string" and test(env.DEPENDENCY_PATHS))) or (.status == "modified" and (.previous_filename == null) and (.filename | type == "string" and test("^\\.github/workflows/[^/]+\\.ya?ml$")) and (.patch | type == "string") and ([.patch | split("\n")[] | select(test("^[-+]"))] as $c | [$c[] | select(startswith("-")) | .[1:]] as $o | [$c[] | select(startswith("+")) | .[1:]] as $n | ($o | length) > 0 and ($o | length) == ($n | length) and all($c[]; test("^[-+]\\s*(-\\s+)?uses:\\s*[^\\s@#]+@[^\\s#]+\\s*(#.*)?$")) and all(range($o | length); ($o[.] | sub("@.*"; "")) == ($n[.] | sub("@.*"; "")) and (($o[.] | test("@[0-9a-f]{40}(\\s|$)") | not) or ($n[.] | test("@[0-9a-f]{40}(\\s|$)")))))))'
-  # v5.14.7 (ruling 443): THE CONFIG-ONLY CLASS (header). CUSTOMIZE the three regexes (extended, over a whole path
-  # or login). CONFIG_ONLY_PATHS: CI and SDLC configuration, plus changelog entries; add the repository's workflow
-  # testdata directory and each test that pins workflow text, by path (for example `test/ci/workflows/.+`).
-  # CONFIG_ONLY_EXCLUDE (letter case ignored): paths that always take a Codex round even when CONFIG_ONLY_PATHS covers
-  # them: review, automerge, release, publish, deploy (cd), signing and nightly workflows (InfoSec's PROTECTED and
-  # PROTECTED_WORDS), composite actions, scripts a workflow runs, the commit signer registry, CODEOWNERS and release
-  # configuration. CONFIG_ONLY_KEEP: workflows kept in the class although CONFIG_ONLY_EXCLUDE names them, and exempt
-  # from CONFIG_ONLY_DENY. CONFIG_APPROVERS: who may add CONFIG_LABEL and approve (the owner, the Tenant Agent's App,
-  # the Software department's App); an App may approve another App's config-only PR, never its own.
+  # v5.14.7 (ruling 443): THE CONFIG-ONLY CLASS. CUSTOMIZE the regexes: CONFIG_ONLY_PATHS (CI and SDLC config,
+  # changelog entries), CONFIG_ONLY_EXCLUDE (always a Codex round), CONFIG_ONLY_KEEP, CONFIG_APPROVERS (see the changelog).
   CONFIG_LABEL: 'ci'
   CONFIG_APPROVERS: '^(jeremyhahn|automatethethings-agent\[bot\]|dept-software-agent\[bot\])$'
   CONFIG_ONLY_PATHS: '^(\.github/.+|\.changelog/.+\.md|(.+/)?changelog\.d/[^/]+\.md)$'
   CONFIG_ONLY_EXCLUDE: '^(\.github/(workflows/([^/]*(review|automerge|release|publish|deploy|sign|nightly)[^/]*|cd([-_.][^/]*)?\.ya?ml)|actions/.+|scripts/.+|allowed_signers|CODEOWNERS)|(.+/)?\.goreleaser[^/]*|(.+/)?[^/]*release[^/]*\.(ya?ml|json|toml))$'
   # code-review.yml and automerge.yml leave the class (empty this value) when the template rollout is complete.
   CONFIG_ONLY_KEEP: '^\.github/workflows/(code-review|automerge)\.yml$'
-  # v5.14.7: an added or removed workflow line (comment lines aside; an edited line is both) that takes a config-only
-  # PR to the Codex review, letter case ignored: InfoSec's Y-5 (triggers and `on:` filter keys, schedules,
-  # pull_request_target, workflow_run, workflow_call, issue_comment, repository_dispatch, YAML anchors and aliases)
-  # and Y-6 (secrets, permissions, write scopes, id-token, environment:). An added or removed scalar list item
-  # (`- main`) whose block key, the nearest key line above it in the hunk, matches it, or that has no such key line
-  # in the hunk, does too.
+  # v5.14.7: a workflow line (comments aside) that takes a config-only PR to the Codex review: InfoSec's Y-5
+  # (triggers, schedules, anchors) and Y-6 (secrets, permissions, write scopes, environment:), case ignored.
   # LOCAL (go-quicraft): environment and cron match when the key is single- or double-quoted too
   # (`"environment": production`), as the trigger keys' optional character around them already does.
   CONFIG_ONLY_DENY: 'pull_request_target|workflow_run|workflow_call|issue_comment|repository_dispatch|<<\s*:|(^\s*-\s+|:\s+|[{,\[]\s*)[&*][A-Za-z0-9_-]|^\s*.?(on|push|pull_request|pull_request_review|pull_request_review_comment|workflow_dispatch|schedule|merge_group|release|issues|check_run|check_suite|status|deployment|deployment_status|create|delete|registry_package|types|branches|branches-ignore|tags|tags-ignore|paths|paths-ignore).?\s*:|secrets|permissions|write-all|:\s*.?write([^A-Za-z0-9_-]|$)|id-token|environment["\x27]?\s*:|cron["\x27]?\s*:'
-  # v5.14.7: paths a change is never no-code for, though NON_CODE_PATHS covers them (letter case ignored; read with
-  # CONFIG_ONLY_EXCLUDE): every workflow file, composite actions, workflow scripts, the signer registry, CODEOWNERS
-  # and release configuration. A trusted author's change of one needs a review like code.
+  # v5.14.7: paths never read as no-code (workflows, actions, scripts, signers, CODEOWNERS, release config).
   REVIEWED_PATHS: '^(\.(github|gitea)/workflows/.+|\.github/(actions|scripts)/.+|\.github/(allowed_signers|CODEOWNERS)|(.+/)?\.goreleaser[^/]*|(.+/)?[^/]*release[^/]*\.(ya?ml|json|toml))$'
   # v5.14.7: a config-only PR (jq, input {pr: <live PR>, files: <the API's changed files>, events: <its issue
   # timeline>}): GitHub, open, head in this repository, labelled CONFIG_LABEL, every old and new path in
@@ -194,20 +183,12 @@ env:
   # event adding CONFIG_LABEL made by a CONFIG_APPROVERS login. A list that is not a list, or anything else, is no
   # such PR.
   CONFIG_ONLY_PR: 'env.FORGE == "github" and (env.CONFIG_LABEL | length > 0) and (env.CONFIG_APPROVERS | length > 0) and (env.CONFIG_ONLY_PATHS | length > 0) and (.pr | type == "object") and .pr.state == "open" and .pr.head.repo.full_name != null and .pr.head.repo.full_name == .pr.base.repo.full_name and (.pr.labels | type == "array") and ([.pr.labels[].name] | index(env.CONFIG_LABEL)) != null and (.files | type == "array" and length > 0) and (env.CONFIG_ONLY_EXCLUDE | length > 0) and (env.CONFIG_ONLY_DENY | length > 0) and all(.files[]; [.filename, (.previous_filename // empty)] | all(.[]; type == "string" and test(env.CONFIG_ONLY_PATHS) and (((env.CONFIG_ONLY_KEEP | length) > 0 and test(env.CONFIG_ONLY_KEEP)) or (test(env.CONFIG_ONLY_EXCLUDE; "i") | not)))) and all(.files[]; ((env.CONFIG_ONLY_KEEP | length) > 0 and (.filename | type == "string" and test(env.CONFIG_ONLY_KEEP)) and (.previous_filename == null)) or ([.filename, (.previous_filename // empty)] | all(.[]; type == "string" and (test("^\\.github/workflows/[^/]+\\.ya?ml$"; "i") | not))) or (.status == "modified" and .previous_filename == null and (.patch | type == "string") and (.patch | split("\n") | reduce .[] as $l ({anc: [], bad: false}; ($l[0:1]) as $m | ($l[1:]) as $t | if $m == "@" then .anc = [] elif $m == "\\" or ($t | test("^\\s*(#|$)")) then . else ($t | match("^(\\s*-(\\s+|$))*\\s*") | .length) as $i | .anc |= map(select(.i < $i)) | (if ($m == "+" or $m == "-") and (($t | test(env.CONFIG_ONLY_DENY; "i")) or any(.anc[]; .t | test(env.CONFIG_ONLY_DENY; "i")) or (($t | test("^\\s*-\\s+([^:#]*|[\"\\x27].*)$")) and (.anc | length == 0))) then .bad = true else . end) | .anc += [{i: $i, t: $t}] end) | .bad | not))) and (.events | type == "array") and ([.events[] | select(type == "object" and .event == "labeled" and .label.name? == env.CONFIG_LABEL)] | last | ((.actor.login? // "") | test(env.CONFIG_APPROVERS)))'
-  # v5.14.7: the approver of a config-only PR's head (jq, input {pr, reviews: <every review>, head: <sha>}, output
-  # a login or ""): per reviewer, the latest decisive (APPROVED or CHANGES_REQUESTED), not dismissed review whose
-  # commit is the head; "" when any allow-listed approver's or $REVIEWER's requests changes, else the first
-  # allow-listed approver, not the PR's author nor $REVIEWER, whose is APPROVED.
+  # v5.14.7: the config-only head's approver (jq {pr, reviews, head} -> login or ""): no allow-listed or
+  # $REVIEWER REQUEST_CHANGES on the head, then the first allow-listed APPROVED non-author.
   CONFIG_ONLY_APPROVER: 'if (.reviews | type) != "array" or (env.CONFIG_APPROVERS | length) == 0 then error("unread") else (.pr.user.login // "") as $a | .head as $h | [.reviews[] | (if .state == "CHANGES_REQUESTED" then .state = "REQUEST_CHANGES" else . end) | select(.commit_id == $h and (.dismissed | not) and (.state == "APPROVED" or .state == "REQUEST_CHANGES") and ((.user.login? // null) | type == "string"))] | group_by(.user.login) | map(sort_by(.submitted_at // "", .id) | last) | if any(.[]; .state == "REQUEST_CHANGES" and (.user.login == (env.REVIEWER // "") or (.user.login | test(env.CONFIG_APPROVERS)))) then "" else ([.[] | select(.state == "APPROVED" and .user.login != $a and .user.login != (env.REVIEWER // "") and (.user.login | test(env.CONFIG_APPROVERS))) | .user.login] | sort | first // "") end end'
-  # v5.14.6: THE SECURITY PATHS (model-usage.md §4, Review tiers), from security-review.md §1: one entry per
-  # line, `<repository name> <path>`. The repository is a name (go-xkms) or `*` for every repository; the
-  # path is a directory prefix when it ends in `/`, `**` for every path of the repository, else one file.
-  # A review with no `model:` and no `effort:` label of codex's whose head adds, changes, deletes or
-  # renames such a path is a deep review (REVIEW_TIER). Change it with security-review.md §1. Any review
-  # engine reads this list and REVIEW_TIER, never a copy. v5.17.0 (B1): it ADDS to the built-in list in
-  # REVIEW_TIER (CI, release, signing, ownership and dependency files), which no entry can remove; a
-  # repository with no entry here is security-sensitive on every change (fails closed). Both are read from
-  # the base branch's workflow (pull_request_target), never the PR head's.
+  # v5.14.6: THE SECURITY PATHS, from security-review.md §1, one `<repository|*> <path>` a line (dir/, **, file):
+  # a change of one is a deep review (REVIEW_TIER). v5.17.0 (B1): it adds to REVIEW_TIER's built-in list; read
+  # from the base branch only.
   DEEP_REVIEW_PATHS: |
     go-quicraft pkg/seal/
     go-quicraft pkg/crypto/shamir/
@@ -375,18 +356,10 @@ env:
   # base go.mod files and codex's diff all start from its merge base with
   # $EVENT_SHA, so they read one change.
   BASE_SHA: ${{ github.event.pull_request.base.sha }}
-  # v5.19.0 (B1, B2, B4): THE HEAD APPROVAL, one jq function for every check that passes a head on an
-  # approval (approval_of, the guard's reuse, norunner). Input {reviews, files: <paths, null if unread>};
-  # cr_head_approval(reviewer; approvers; head; author) gives {state, who, at | on, sensitive, paths, tenant}:
-  #   - ruling 590: the allowlist is the approvers and the reviewer, case ignored; each one's latest decisive
-  #     review (a dismissal is no verdict) stands. Any REQUEST_CHANGES wins; else an APPROVED of the head by
-  #     a login other than the author (not the reviewer first); else NONE.
-  #   - B4: a GPU fallback approval (cr_gpu) approves nothing.
-  #   - B1: a sensitive change (cr_sensitive; unread is sensitive) passes, here and in the config-only class,
-  #     only with cr_tenant_ok: the Tenant's (user.id TENANT_APPROVER_ID, Bot) latest decisive review
-  #     APPROVED on THIS head.
-  # cr_sensitive (B2): SENSITIVE_PATHS, or a segment whose words (split at non-alphanumerics and camelCase),
-  # one or two adjacent joined, match SENSITIVE_WORDS. Extend, never trim (testdata/code-review-v5190-paths.txt).
+  # v5.19.0 (B1, B2, B4): THE HEAD APPROVAL, cr_head_approval, the one reader of a head's approval (approval_of,
+  # the guard's reuse, norunner): ruling 590's allowlist; B4 a GPU approval approves nothing; B1 a sensitive
+  # change (cr_sensitive, B2; unread is sensitive) passes only beside the Tenant's APPROVED of this head.
+  # Extend SENSITIVE_WORDS, never trim (testdata/code-review-v5190-paths.txt).
   TENANT_APPROVER_ID: '353751782'
   SENSITIVE_PATHS: '^\.github/|(^|/)scripts/factory/|(^|/)scripts/(lane-|pump|factory)[^/]*$'
   SENSITIVE_WORDS: '[a-z0-9]*auth(?!or(?!i[sz]))[a-z0-9]*|perms?|polic(y|ies)|oidc|saml|jw[setk]s?|jose|sso|mfa|2fa|t?otp|fido2?|ctap2?|passkeys?|piv|yubikey|log[io]n|passw(or)?ds?|passphrases?|[a-z0-9]*creds?|credentials?|[a-z0-9]*secrets?|bearer|[a-z0-9]*token[a-z0-9]*|abac|acls?|iam|permissions?|pep|[a-z0-9]*crypt[a-z0-9]*|ciphers?|aead|aes|gcm|chacha20|rsa|ecdsa|ecdh|ed25519|x25519|hmac|hkdf|[a-z0-9]*kdf[a-z0-9]*|argon2[a-z]*|[a-z0-9]*kms[a-z0-9]*|hsm|pkcs[0-9]*|[a-z0-9]*tpm[a-z0-9]*|fips[0-9]*|x509[a-z0-9]*|pki|ca|tcg|[a-z0-9]*certs?|cert[a-z0-9]*|csr|acme|m?tls|ssl|[a-z0-9]*key(ring|store|chain|gen|wrap|slot|provider|source|input|ex|mgr|material|pair|share|custody)[a-z0-9]*|(vol|nil|priv|pub|private|public|recovery|master|root|api|sign|signing|wrap|wrapping|data|share|ca|cluster|kek|dek|ssh|host|disk|volume|session|encryption|seal|unseal|barrier|import|export|rotate|rotation)keys?|rekey[a-z0-9]*|kek|dek|[a-z0-9]*seal[a-z0-9]*|[a-z0-9]*barrier[a-z0-9]*|ceremon(y|ies)|enclaves?|attest[a-z0-9]*|luks2?|shamir|frost|dkg|sigstore|cosign|sign|signed|signers?|signing|signatures?|security|secure|privileges?|privileged|unsigned|gitsign|trust[a-z0-9]*|[a-z0-9]*escrow[a-z0-9]*|opaque|quantum|pqc|mlkem|mldsa|kyber|dilithium|slhdsa|sharestore|initgate|tenantgate|ratelimit|factors?|pinselect|webauthn|vault|roles?|rbac'
@@ -542,10 +515,11 @@ env:
        effort: (if .tier == "deep" or .tier == "complex" or .sensitive == true then "high" else .effort end),
        account: (if .account == "token-4" then "" else .account end)}
   # v5.20.0 (ruling 1900, no silent failure): cr_notice KEY TEXT [edit-only]: one github-actions[bot] comment per PR and
-  # KEY (<!-- review-status:KEY -->), edited in place, `@` defused; the text goes to the step summary too. Never fails.
+  # KEY (<!-- review-status:KEY -->), edited in place, `@` defused; the text goes to the step summary too. Never fails;
+  # v5.20.2: a comment it cannot write is a warning and a summary line with the HTTP status.
   CR_NOTICE_SH: |
     cr_notice() {
-      local m="<!-- review-status:$1 -->" t id='' p=1 h=(-H "Authorization: token $GH_API_TOKEN" -H 'Accept: application/vnd.github+json')
+      local m="<!-- review-status:$1 -->" t id='' p=1 c h=(-H "Authorization: token $GH_API_TOKEN" -H 'Accept: application/vnd.github+json')
       t=${2//@/@$'​'}
       echo "$t" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
       while [ "$p" -le 10 ]; do
@@ -558,7 +532,14 @@ env:
       jq -n --arg b "$m"$'\n'"$t" '{body: $b}' > cr-n-body.json
       if [ -n "$id" ] && jq -e --slurpfile b cr-n-body.json --argjson i "$id" 'any(.[]; .id == $i and .body == $b[0].body)' cr-n.json >/dev/null; then return 0; fi
       if [ -n "$id" ]; then set -- PATCH "/issues/comments/$id"; else set -- POST "/issues/$PR_NUM/comments"; fi
-      curl -sS --proto '=https' --max-time 20 "${h[@]}" -o /dev/null -X "$1" --data-binary @cr-n-body.json "$REPO_API$2" || true
+      c=$(curl -sS --proto '=https' --max-time 20 "${h[@]}" -o cr-n-out.json -w '%{http_code}' -X "$1" --data-binary @cr-n-body.json "$REPO_API$2") || c=000
+      case "$c" in
+        2??) ;;
+        *) echo "::warning::the review status comment on PR $PR_NUM was not written: $1 $2 answered HTTP $c"
+           if [ "$c" = 403 ]; then c="$c: the job's token needs pull-requests: write"; fi
+           echo "(Not written on the pull request: HTTP $c.)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}" ;;
+      esac
+      return 0
     }
   # v5.20.1 (N2, N3): cr_fallback HEAD DEFAULT_BRANCH -> {fallback, notes}, the one reader of Claude's fallback marker (the
   # route, norunner, code-review-claude.yml). It counts only unedited, as github-actions[bot]'s `<!-- review-fallback head=HEAD
@@ -1267,8 +1248,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
-      issues: write         # v5.20.0: the route notice comment
-      pull-requests: read   # v5.20.0: the labels and their timeline
+      pull-requests: write  # v5.20.2: the labels, their timeline and the route notice comment (a PR comment: the issues scope gets HTTP 403)
     outputs:
       codex_runner: ${{ steps.probe.outputs.codex_runner }}
       route: ${{ steps.route.outputs.reviewer == 'claude' && 'claude' || steps.probe.outputs.codex_runner == 'absent' && 'claude' || 'codex' }}
@@ -1340,7 +1320,7 @@ jobs:
           jq -r '"reviewer=\(.reviewer)", "gpu=\(.gpu)", "keep=\(.keep | tojson)", "codex_model=\(.codex_model)",
                  "claude_model=\(.claude_model)", "claude_effort=\(.claude_effort)", "account=\(.account)"' <<<"$r" >> "$GITHUB_OUTPUT"
           line=$(jq -r '"Review route: \(.reviewer)" + (if .reviewer == "claude" then " (\(.claude_model), effort \(if .claude_effort == "" then "the executor'"'"'s" else .claude_effort end), account \(if .account == "" then "the pool'"'"'s pick" else .account end); a deep, complex or sensitive change is raised)" else "" end)
-                        + (if .gpu then ", and the advisory GPU review" else "" end) + " (code-review.yml v5.20.1)."' <<<"$r")
+                        + (if .gpu then ", and the advisory GPU review" else "" end) + " (code-review.yml v5.20.3)."' <<<"$r")
           echo "$line"; echo "$line" >> "$GITHUB_STEP_SUMMARY"
           jq -r '.notes[] | "::warning::Review route: \(.)"' <<<"$r"
           [ -n "$pr" ] || exit 0
@@ -1473,7 +1453,6 @@ jobs:
       contents: read
       actions: write
       checks: read
-      issues: write  # v5.20.1: the status step's review-status:codex comment, before any PR code is checked out
       pull-requests: read
     runs-on: codex  # lab-string-ok: the public label of the Codex review runner, read by the review tier only # self-hosted: credential: the reviewer token is mounted on this runner alone (ruling 999 question to the Tenant Agent)
     outputs:
@@ -1481,6 +1460,7 @@ jobs:
       model: ${{ steps.guard.outputs.model }}
       effort: ${{ steps.guard.outputs.effort }}
       skip: ${{ steps.guard.outputs.skip }}
+      guard: ${{ steps.guard.outcome }}  # v5.20.3: for the status job
       codex_unavailable: ${{ steps.guard.outputs.unavailable == 'true' || steps.codex.outputs.unavailable == 'true' }}
       codex_ran: ${{ steps.codex.outcome == 'success' || steps.codex.outcome == 'failure' }}
       round: ${{ steps.guard.outputs.round }}
@@ -3120,25 +3100,6 @@ jobs:
           install -d -m 0700 -o 1000 -g 1000 "$CODEX_JOB_HOME"
           install -m 0600 -o 1000 -g 1000 "$CODEX_COPY" "$CODEX_JOB_HOME/auth.json"
           echo "codex gets a per-job login without the refresh token, valid until $(date -u -d "@$exp" +%FT%TZ)."
-
-      # v5.20.1 (ruling 1900, no silent failure): a guard that ends with skip= says on the PR what happened and what
-      # unblocks it, in the one review-status:codex comment (edited in place; the same text on the same head is not rewritten).
-      - name: Say on the pull request why the head is not reviewed
-        if: "!cancelled() && env.FORGE == 'github' && steps.guard.outputs.skip != ''"
-        timeout-minutes: 2
-        working-directory: ${{ steps.clock.outputs.dir }}
-        env:
-          GH_API_TOKEN: ${{ github.token }}
-          GUARD_SKIP: ${{ steps.guard.outputs.skip }}
-          GUARD_OUTCOME: ${{ steps.guard.outcome }}
-        run: |
-          set -uo pipefail
-          eval "$CR_NOTICE_SH"; eval "$CR_SKIP_SH"
-          case "$GUARD_OUTCOME:$GUARD_SKIP" in
-            success:same-patch) t="$REVIEWER carried its approval of the same patch at the same lines to this head (skip=same-patch): nothing is needed" ;;
-            *) t=$(skip_cause "$GUARD_SKIP") ;;
-          esac
-          cr_notice codex "Codex review of \`$EVENT_SHA\`, no round run: $t (code-review.yml v5.20.1)"
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         if: steps.guard.outputs.requested == 'true' && steps.guard.outputs.skip == '' && steps.guard.outputs.nocode != 'true'
@@ -6437,6 +6398,40 @@ jobs:
             fi
           done <<<"$newer"
 
+  # v5.20.3 (ruling 1900): the review-status:codex comment, API only, no checkout, on any result of the review job.
+  review-status:
+    name: Codex review status
+    needs: review
+    if: >-
+      always()
+      && github.server_url == 'https://github.com'
+      && github.event_name != 'merge_group'
+      && needs.review.result != 'skipped'
+      && (needs.review.outputs.skip != ''
+          || ((needs.review.result == 'failure' || needs.review.result == 'cancelled') && needs.review.outputs.codex_ran != 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write  # the review-status:codex comment (a PR comment: the issues scope gets HTTP 403); no checkout here
+    steps:
+      - name: Say on the pull request why the head is not reviewed
+        env:
+          GH_API_TOKEN: ${{ github.token }}
+          GUARD_SKIP: ${{ needs.review.outputs.skip }}
+          GUARD_OUTCOME: ${{ needs.review.outputs.guard }}
+          REVIEW_RESULT: ${{ needs.review.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          cd "$RUNNER_TEMP"
+          eval "$CR_NOTICE_SH"; eval "$CR_SKIP_SH"
+          case "$GUARD_OUTCOME:$GUARD_SKIP" in
+            success:same-patch) t="$REVIEWER carried its approval of the same patch at the same lines to this head (skip=same-patch): nothing is needed" ;;
+            *:) t="the Codex review job ended ${REVIEW_RESULT:-unknown} before Codex ran, so there is no verdict: the run says why ($RUN_URL); add code-review again to retry" ;;
+            *) t=$(skip_cause "$GUARD_SKIP") ;;
+          esac
+          cr_notice codex "Codex review of \`$EVENT_SHA\`, no round run: $t (code-review.yml v5.20.3)"
+
   queue:
     name: >-
       ${{ github.event_name == 'merge_group'
@@ -6718,9 +6713,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write  # v5.20.2: the marker and the status comment (a PR comment: the issues scope gets HTTP 403); no checkout here
       checks: read     # CI Gate, before the Claude review starts (v5.17.0 B3)
-      issues: write    # the unavailable marker comment
       actions: write   # dispatch code-review-claude.yml; cancel a twin waiting for the runner
     env:
       GH_API_TOKEN: ${{ github.token }}
@@ -6742,7 +6736,7 @@ jobs:
           shopt -s inherit_errexit
           eval "$CR_NOTICE_SH"; eval "$CR_FALLBACK_SH"
           fbn=''  # v5.20.1 (N2, N3): the fallback markers cr_fallback ignored, said with the outcome
-          fail() { cr_notice claude "Claude review of \`$EVENT_SHA\`: $*$fbn (code-review.yml v5.20.1)"; echo "::error::Code Review (claude route): $*" >&2; exit 3; }
+          fail() { cr_notice claude "Claude review of \`$EVENT_SHA\`: $*$fbn (code-review.yml v5.20.3)"; echo "::error::Code Review (claude route): $*" >&2; exit 3; }
           [ -n "$REVIEWER" ] || fail "CODEX_REVIEWER is not set for this repository"
           [[ $EVENT_SHA =~ ^[0-9a-f]{40}$ && $PR_NUM =~ ^[0-9]+$ ]] || fail "the event names no pull request head"
           # B2: the scope job's decision (the reader the codex job folds in); the gate applies the rest.
@@ -6760,12 +6754,14 @@ jobs:
             cause=unavailable tail="tier=deep" because="no codex runner has taken a job for 10 minutes"
           fi
           hdr=(-H "Authorization: token $GH_API_TOKEN" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
-          api() { # method path [json-file] -> body; 1 unless 2xx
+          api() { # method path [json-file] -> body; 1 unless 2xx. v5.20.2: api_code and api_msg hold the answer.
             local code opt=()
+            api_code=000 api_msg='no answer'
             if [ "$1" = GET ]; then opt=(--retry 3 --retry-all-errors); fi
             if [ -n "${3:-}" ]; then opt+=(-H 'Content-Type: application/json' --data-binary "@$3"); fi
             code=$(curl -sS --proto '=https' --max-time 60 "${opt[@]}" -o nr.json -w '%{http_code}' -X "$1" "${hdr[@]}" "$REPO_API$2") || return 1
-            case "$code" in 2??) cat nr.json ;; *) echo "::warning::$1 $2 answered HTTP $code" >&2; return 1 ;; esac
+            api_code=$code api_msg=$(jq -j '.message? // empty' nr.json 2>/dev/null | head -c 200 | tr -c 'A-Za-z0-9 .,:;()/_-' ' ' || true)
+            case "$code" in 2??) cat nr.json ;; *) echo "::warning::$1 $2 answered HTTP $code${api_msg:+ ($api_msg)}" >&2; return 1 ;; esac
           }
           eval "$SENSITIVE_REPO_SH"; cr_repo_paths || fail "cannot read .github/sensitive-paths"
           get() { api GET "$1" || fail "cannot read $1"; }
@@ -6828,6 +6824,8 @@ jobs:
           # and fail; its approval re-runs the failed jobs and this one passes.
           case "$EVENT_ACTION:$EVENT_LABEL" in
             ready_for_review:*|labeled:code-review) ;;
+            # v5.20.2: the label that chose Claude starts no round itself; say so.
+            labeled:review:claude) fail "reviewer set to Claude; add code-review or mark ready to start a round ($REVIEWER has not approved it; the review:claude label alone starts none, v5.18.0)" ;;
             *) fail "$REVIEWER has not approved $EVENT_SHA, and this event starts no review round (v5.18.0): mark the PR ready for review or add code-review" ;;
           esac
           jq -e '[.labels[]?.name] | index("code-review") != null and index("task:ready") != null and index("task:in-progress") == null' <<<"$pr" >/dev/null ||
@@ -6888,13 +6886,18 @@ jobs:
             jq -n --arg m "$m" --arg r "$round" --arg s "$EVENT_SHA" --arg tl "$tail" --arg rl "$rl" --arg b "$because" \
                   --arg t "$([ "$sensitive" = no ] || echo " A sensitive path: the Tenant must approve it too.")" '{body: (
                 "\($m)round=\($r) \($tl) run=\(env.GITHUB_RUN_ID) -->\n\($rl)\nClaude reviews `\($s)` in Codex'"'"'s place because \($b) "
-                + "(code-review-claude.yml); its approval re-runs `Code Review (codex)`.\($t) (code-review.yml v5.20.1)")}' > nr-comment.json
-            api POST "/issues/$PR_NUM/comments" nr-comment.json >/dev/null || fail "cannot post the Codex-unavailable marker"
+                + "(code-review-claude.yml); its approval re-runs `Code Review (codex)`.\($t) (code-review.yml v5.20.3)")}' > nr-comment.json
+            # v5.20.2: a failed post says why (HTTP 403: this job's token may not comment on a pull request).
+            if ! api POST "/issues/$PR_NUM/comments" nr-comment.json >/dev/null; then
+              lacks="the answer is not a permission refusal: add code-review again"
+              if [ "$api_code" = 403 ]; then lacks="this job's token may not comment on a pull request: the norunner job needs pull-requests: write (the issues scope is refused)"; fi
+              fail "cannot post the Claude-route marker on PR $PR_NUM: HTTP $api_code${api_msg:+ ($api_msg)}, so no Claude review started; $lacks"
+            fi
             for id in $(ours); do api DELETE "/issues/comments/$id" >/dev/null || true; done
           fi
           [[ $DEFAULT_BRANCH =~ ^[A-Za-z0-9._/-]+$ ]] || fail "the repository names no default branch"
           jq -n --arg r "$DEFAULT_BRANCH" --arg p "$PR_NUM" --arg h "$EVENT_SHA" '{ref: $r, inputs: {pr: $p, head: $h}}' > nr-dispatch.json
           api POST "/actions/workflows/code-review-claude.yml/dispatches" nr-dispatch.json >/dev/null ||
             fail "Claude reviews ($because), and starting the Claude review failed: run code-review-claude.yml with pr $PR_NUM and head $EVENT_SHA"
-          cr_notice claude "Claude reviews \`$EVENT_SHA\` because $because (code-review-claude.yml, started); its approval re-runs and passes \`Code Review (codex)\`${fbn} (code-review.yml v5.20.1)"
+          cr_notice claude "Claude reviews \`$EVENT_SHA\` because $because (code-review-claude.yml, started); its approval re-runs and passes \`Code Review (codex)\`${fbn} (code-review.yml v5.20.3)"
           echo "::error::$REVIEWER has not approved $EVENT_SHA; Claude reviews it ($because)"; exit 3

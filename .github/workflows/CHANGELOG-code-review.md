@@ -9,6 +9,33 @@ workflow. The workflow's own header keeps only the current version and what a
 reader needs to act. The text of each entry is as it was in the header.
 
 ```text
+# v5.20.3 (ruling 1900, no silent pull request failure): THE CODEX STATUS
+# COMMENT LEAVES THE JOB THAT CHECKS OUT THE HEAD. The codex job's
+# review-status:codex comment moves to a new API-only job, review-status
+# (Codex review status): no checkout, pull-requests: write alone, the review
+# job's skip, guard outcome and result as its inputs, run on any result of
+# the review job, so a skip=, or a failed or cancelled review before Codex
+# ran, is said on the PR. The review job loses issues: write (GitHub refused
+# it the comment anyway: HTTP 403) and holds no scope that can comment.
+# Tests: code-review-v5200-tests.py (P, X). The v5.20.2 entry is in the
+# changelog.
+#
+# v5.20.2 (ruling 1900, no silent pull request failure; trusted-imx95
+# #748, run 48452252574): A PULL REQUEST COMMENT NEEDS pull-requests: write.
+# GitHub answers a job token holding issues: write and pull-requests: read
+# with HTTP 403 on POST /issues/<pull request>/comments, so norunner could
+# not post its marker (exit 3), no Claude review ever started, and every
+# review-status comment of the route and of norunner was lost unseen.
+# norunner and the runner job hold pull-requests: write in place of
+# issues: write; both only call the API and neither checks out the head
+# (the first checkout of PR code is the codex job's, whose token is
+# unchanged). cr_notice says on the job summary, and as a warning, when the
+# comment cannot be written, with the HTTP status. A failed marker post
+# fails with the status, GitHub's message and what the token lacks. A
+# review:claude label on an event that starts no round says "reviewer set
+# to Claude; add code-review or mark ready to start a round". Tests:
+# code-review-v5200-tests.py (P). The v5.20.1 entry is in the changelog.
+#
 # v5.20.1 (security re-review of #253, N1-N5; ruling 1900): THE
 # REVIEW CONTROL, HARDENED BEFORE ROLLOUT. N1: CLAUDE_DEEP_MODEL is a literal,
 # as CODEX_DEEP_MODEL is; no variable or label lowers the deep floor. N2, N3:

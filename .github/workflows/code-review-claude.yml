@@ -1,4 +1,14 @@
-# code-review-claude-template: v1.3.1 -- Claude reviews a pull request when the review route chooses Claude, or while Codex is unavailable
+# code-review-claude-template: v1.3.2 -- Claude reviews a pull request when the review route chooses Claude, or while Codex is unavailable
+#
+# v1.3.2 (code-review.yml v5.20.2; ruling 1900, no silent pull request
+# failure): THE FINISH JOB MAY COMMENT ON THE PULL REQUEST. GitHub answers a
+# job token holding issues: write and pull-requests: read with HTTP 403 on a
+# pull request comment (trusted-imx95 #747, run 48437446847: "could not post
+# the error comment"), so every status, error and fallback comment of the
+# finish job was lost, and a chosen Claude that was unavailable never fell
+# back to Codex. The finish job holds pull-requests: write in place of
+# issues: write; it calls the API only and never checks out the head.
+# Tests: testdata/code-review-v5200-tests.py (P).
 #
 # v1.3.1 (code-review.yml v5.20.1; security re-review of #253,
 # N1-N5): CLAUDE_DEEP_MODEL is the default branch's code-review.yml literal,
@@ -446,7 +456,7 @@ jobs:
           [[ $model =~ ^claude-[A-Za-z0-9._-]+$ ]] || unavailable "the route names no Claude model"
           # N4: token-4 is never used, whatever a variable says.
           [ "$account" != token-4 ] || refuse "the route names account token-4, which is never used"
-          echo "Claude reviews $EVENT_SHA (round $round; $cause; $model, effort $effort, account $account); CI Gate green (v1.3.1)."
+          echo "Claude reviews $EVENT_SHA (round $round; $cause; $model, effort $effort, account $account); CI Gate green (v1.3.2)."
           { echo "state=review"; echo "round=$round"; echo "base_sha=$base_sha"; echo "base_ref=$base_ref"
             echo "model=$model"; echo "effort=$effort"; echo "account=$account"; } >> "$GITHUB_OUTPUT"
 
@@ -654,8 +664,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: write
-      issues: write
-      pull-requests: read
+      pull-requests: write  # v1.3.2: the status, error and fallback comments (a PR comment: the issues scope gets HTTP 403)
     timeout-minutes: 10
     env:
       WAIT_RESULT: ${{ needs.wait.result }}
@@ -702,7 +711,7 @@ jobs:
           # v1.3.1 (N2, N3): the fallback markers the wait job ignored, said in the one Claude status comment (code-review.yml's).
           if [ -n "${WAIT_NOTES:-}" ]; then
             jq -n --arg s "$EVENT_SHA" --arg n "$WAIT_NOTES" --arg u "$RUN_URL" '{body: ("<!-- review-status:claude -->\nClaude review of `\($s)`: "
-                + ($n | gsub("@"; "@\u200b")) + ". [Claude run](\($u)) (code-review-claude.yml v1.3.1)")}' > "$W/status.json"
+                + ($n | gsub("@"; "@\u200b")) + ". [Claude run](\($u)) (code-review-claude.yml v1.3.2)")}' > "$W/status.json"
             upsert "<!-- review-status:claude -->" "$W/status.json"
           fi
           # One comment per head, edited by a later report on the same head.
@@ -717,7 +726,7 @@ jobs:
                 "\($m)\n\(if env.CAUSE == "selected" then "The review route chose Claude for" else "Codex was unavailable on" end) `\($s)`, and Claude gave no verdict: \($w).\n\n"
                 + "No approval is filed, so this pull request stays unreviewed and the required check `Code Review (codex)` stays red. "
                 + (if env.CAUSE == "selected" then "It needs a Tenant review, or Codex: replace `review:claude` with `review:codex` (or set REVIEW_DEFAULT to codex) and add `code-review` again."
-                   else "It needs a Tenant review, or a re-run of `Code Review (codex)` once Codex is available." end) + " [Claude run](\($u)) (code-review-claude.yml v1.3.1).")} end' > "$W/comment.json"
+                   else "It needs a Tenant review, or a re-run of `Code Review (codex)` once Codex is available." end) + " [Claude run](\($u)) (code-review-claude.yml v1.3.2).")} end' > "$W/comment.json"
             upsert "$marker" "$W/comment.json"
             if [ -n "${REPORT_TEXT:-}" ]; then exit 0; fi
             exit 1
@@ -747,7 +756,7 @@ jobs:
               id=""
             fi
             jq -n --arg s "$EVENT_SHA" --arg w "$why" --arg u "$RUN_URL" --arg i "$GITHUB_RUN_ID" --arg h "$how" '{body: ("<!-- review-fallback head=\($s) to=codex run=\($i) -->\n"
-                + "Claude could not review `\($s)`: \($w). Codex reviews it instead (the fallback, once per head; ruling 1900): \($h). [Claude run](\($u)) (code-review-claude.yml v1.3.1).")}' > "$W/fb.json"
+                + "Claude could not review `\($s)`: \($w). Codex reviews it instead (the fallback, once per head; ruling 1900): \($h). [Claude run](\($u)) (code-review-claude.yml v1.3.2).")}' > "$W/fb.json"
             gh_api POST "/issues/$PR_NUM/comments" "$W/fb.json" >/dev/null || report "Claude is unavailable ($1), and the fallback comment could not be posted"
             [ -n "$id" ] || report "Claude is unavailable ($1); Codex reviews the head instead, but no Code Review run that carried its round is named on the marker, so nothing was re-run: $how"
             gh_api POST "/actions/runs/$id/rerun" >/dev/null || report "Claude is unavailable ($1), and re-running Code Review run $id (the round's) for Codex failed: re-run it by hand, or add code-review again"
