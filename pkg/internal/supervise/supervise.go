@@ -66,17 +66,33 @@ const RestartDelay = 100 * time.Millisecond
 // ended abnormally is run again, and reports false, without waiting, once
 // stopC is closed: the worker is then not restarted.
 func AwaitRestart(stopC <-chan struct{}) bool {
+	return awaitRestart(stopC, newRealTimer)
+}
+
+// restartTimer starts the restart wait: it returns the channel that
+// fires when the delay elapses and the function that stops it.
+type restartTimer func(d time.Duration) (c <-chan time.Time, stop func() bool)
+
+// newRealTimer is the restartTimer AwaitRestart uses: a time.Timer.
+func newRealTimer(d time.Duration) (<-chan time.Time, func() bool) {
+	t := time.NewTimer(d)
+	return t.C, t.Stop
+}
+
+// awaitRestart is AwaitRestart with the timer as a parameter, the seam
+// tests use to decide when (or whether) the delay elapses.
+func awaitRestart(stopC <-chan struct{}, newTimer restartTimer) bool {
 	select {
 	case <-stopC:
 		return false
 	default:
 	}
-	t := time.NewTimer(RestartDelay)
-	defer t.Stop()
+	c, stop := newTimer(RestartDelay)
+	defer stop()
 	select {
 	case <-stopC:
 		return false
-	case <-t.C:
+	case <-c:
 		return true
 	}
 }

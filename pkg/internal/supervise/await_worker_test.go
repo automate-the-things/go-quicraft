@@ -107,15 +107,34 @@ func TestAwaitRestart_OpenStopWaitsRestartDelay(t *testing.T) {
 func TestAwaitRestart_StopDuringWaitReturnsFalse(t *testing.T) {
 	ctx := boundedContext(t)
 	stopC := make(chan struct{})
-	closer := time.AfterFunc(RestartDelay/4, func() { close(stopC) })
-	defer closer.Stop()
-	ok, elapsed := awaitRestartResult(ctx, t, stopC)
-	if ok {
-		t.Fatal("AwaitRestart with stopC closed during the wait returned true, want false")
+	// The fake timer never fires, so the only way out of the wait is
+	// stopC: the outcome cannot depend on scheduling. waiting closes
+	// once awaitRestart has started its wait, so stopC is closed
+	// during the wait, never before it.
+	waiting := make(chan struct{})
+	stopped := make(chan struct{})
+	var gotDelay time.Duration
+	fake := func(d time.Duration) (<-chan time.Time, func() bool) {
+		gotDelay = d
+		close(waiting)
+		return make(chan time.Time), func() bool { close(stopped); return true }
 	}
-	if elapsed >= RestartDelay {
-		t.Fatalf("AwaitRestart with stopC closed during the wait took %v, want under RestartDelay %v", elapsed, RestartDelay)
+	resC := make(chan bool, 1)
+	go func() { resC <- awaitRestart(stopC, fake) }()
+	awaitClosed(ctx, t, waiting, "awaitRestart to start its wait")
+	close(stopC)
+	select {
+	case ok := <-resC:
+		if ok {
+			t.Fatal("AwaitRestart with stopC closed during the wait returned true, want false")
+		}
+	case <-ctx.Done():
+		t.Fatalf("AwaitRestart did not return within %v of stopC closing during the wait", boundedWait)
 	}
+	if gotDelay != RestartDelay {
+		t.Fatalf("AwaitRestart waited on a timer of %v, want RestartDelay %v", gotDelay, RestartDelay)
+	}
+	awaitClosed(ctx, t, stopped, "awaitRestart to stop its timer")
 }
 
 // awaitWorkerIdle waits until w has given up its worker goroutine with an
