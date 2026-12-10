@@ -4486,11 +4486,14 @@ jobs:
     # v1.76: a ci:full PR also needs a changed file matching
     # INTEGRATION_PATTERN (preflight's integration_paths, never false off a PR).
     # v1.80: a merge_group run skips it when a green PR run of the same tree proved it.
-    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && !contains(needs.preflight.outputs.mq_skip, ',integration,') && needs.preflight.outputs.integration_paths != 'false' }}
+    if: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && !contains(needs.preflight.outputs.mq_skip, ',integration,') && needs.preflight.outputs.integration_paths != 'false' && !cancelled() && needs.preflight.result == 'success' && needs.integration-image.result == 'success' }}
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # v1.48
     # >>> CUSTOMIZE (go-quicraft)
     # Only preflight (ci-template v1.34): the job builds the integration image itself when absent.
     needs: [preflight, integration-image]   # v1.85.0: the run's one integration image
+    # v1.85.0: integration-image ran past a skipped toolchain job (a registry
+    # hit), and Actions skips a job whose needs chain holds a skip unless its
+    # if: has a status function, so it names integration-image's success.
     # <<< CUSTOMIZE
     timeout-minutes: 120
     strategy:
@@ -4714,7 +4717,9 @@ jobs:
   soak:
     name: Soak [integration image]
     # v1.30: a dispatch off main is refused, so soak runs only on `run`.
-    if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.preflight.outputs.verdict == 'run' }}
+    # v1.85.0: integration-image ran past a skipped toolchain job, so soak
+    # names its success (and integration's) with a status function.
+    if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.preflight.outputs.verdict == 'run' && !cancelled() && needs.preflight.result == 'success' && needs.integration.result == 'success' && needs.integration-image.result == 'success' }}
     runs-on: ${{ github.server_url == 'https://github.com' && fromJSON(needs.preflight.outputs.runner_docker) || 'bigdisk' }}   # v1.48
     # >>> CUSTOMIZE (go-quicraft)
     # Behind the integration job, as integration is behind the image job: one

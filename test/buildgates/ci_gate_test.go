@@ -301,6 +301,8 @@ func jobCondition(job string) (string, bool) {
 	c = strings.Replace(c, handoverTerms+" && ", "", 1)
 	c = strings.Replace(c, integrationImageMQSkip, "", 1)
 	c = strings.Replace(c, unitSucceeded, "", 1)
+	c = strings.Replace(c, takesIntegrationImage, "", 1)
+	c = strings.Replace(c, soakTakesIntegrationImage, "", 1)
 	// LOCAL (v1.80): a job that needs image runs on image's success, or on
 	// its skip when the merge queue proof proved image; the tier condition
 	// is the parenthesised rest.
@@ -339,6 +341,12 @@ const (
 	// unitSucceeded is coverage's own term: the handover terms' status
 	// function would run it after a skipped or failed unit leg.
 	unitSucceeded = ` && needs.unit.result == 'success'`
+	// takesIntegrationImage is integration's term (from the go-enclave
+	// canary): integration-image ran past a skipped toolchain job, so the
+	// legs name its success with a status function or Actions skips them.
+	takesIntegrationImage = " && !" + cancelFunc + ` && needs.preflight.result == 'success' && needs.integration-image.result == 'success'`
+	// soakTakesIntegrationImage is soak's, which follows integration too.
+	soakTakesIntegrationImage = " && !" + cancelFunc + ` && needs.preflight.result == 'success' && needs.integration.result == 'success' && needs.integration-image.result == 'success'`
 	// toolchainIf is the toolchain job's condition (CI Gate reads it `once`):
 	// github.com, the guard's run, a registry miss and hosted image jobs.
 	toolchainIf = `github.server_url == 'https://github.com' && ` + guardRun + ` && needs.preflight.outputs.toolchain_hit == 'false' && !contains(needs.preflight.outputs.runner_docker, 'self-hosted')`
