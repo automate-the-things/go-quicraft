@@ -3011,6 +3011,13 @@ jobs:
           make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
           rm -f "$RUNNER_TEMP/gomodauth.env"
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
+
       - name: Hand the toolchain image to the run's jobs
         id: save
         run: |
@@ -4538,6 +4545,13 @@ jobs:
           rm -f "$RUNNER_TEMP/gomodauth.env"
           echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
           echo "IT_BUILT=true" >> "$GITHUB_ENV"
+
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
 
       # Ruling 901: the images the job built carry no private address in
       # their history or config, on a pool runner.
