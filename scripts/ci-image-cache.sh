@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# ci-image-cache.sh v7 (ci-template v1.85.2): adds `hash`, so a pull request
+# restores main's Go cache entry in a repository whose local tag carries a
+# trust-class suffix; a ghcr.io publish retries a refused push (4 tries,
+# 30 s apart: CI_PUBLISH_TRIES, CI_PUBLISH_WAIT) and then fails naming the
+# package; every failure path exits with its own message (cfg is no longer
+# a function local the EXIT trap outlives).
 # ci-image-cache.sh v6 (ci-template v1.85.0, Tenant Agent order, rulings 1894
 # and 1901): an image is built at most once per run. On github.com:
 #   resolve [toolchain|it]  read-only: prints the digest reference of main's
@@ -12,6 +18,9 @@
 #                           lookup itself, as in v5. A handover that cannot
 #                           be taken fails, never builds.
 #   save toolchain|it <f>   writes the daemon's image to <f>, prints its id
+#   hash [toolchain|it]     v7 (ci-template v1.85.2): prints the content hash
+#                           alone (no trust-class suffix), the hosted Go
+#                           cache key's toolchain part; no daemon, no network
 #   publish [toolchain|it]  main only, as in v5; the integration image is
 #                           published as the run built it, never rebuilt
 # The ghcr.io tag is the CONTENT hash and the class `main`: `<hash>-main`,
@@ -130,7 +139,9 @@ ghcr_digest() {
 }
 
 ghcr() {
-  local cmd=${1:-} fam=toolchain local_tag repo path hash tag ref cfg digest want got
+  # cfg is script-level: the EXIT trap reads it after this function unwinds
+  # (v7; a local cfg ended every failure in `cfg: unbound variable`).
+  local cmd=${1:-} fam=toolchain local_tag repo path hash tag ref digest want got try
   [ $# -gt 0 ] && shift
   case ${1:-} in toolchain|it) fam=$1; shift ;; esac
   local_tag=$(make -s "$fam-image") || die "make -s $fam-image failed"
@@ -146,8 +157,12 @@ ghcr() {
   tag="$hash-main"
   ref="ghcr.io/$path:$tag"
   cfg=$(mktemp -d)
-  trap 'rm -f "$cfg/config.json"; rmdir "$cfg" 2>/dev/null || true' EXIT
+  trap 'rm -f "${cfg:-/nonexistent}/config.json"; rmdir "${cfg:-/nonexistent}" 2>/dev/null || true' EXIT
   case $cmd in
+    hash)
+      printf '%s\n' "$hash"
+      exit 0
+      ;;
     resolve)
       # v6: read-only. Prints ghcr.io/<path>@<digest> of main's tag for this
       # content hash and exits 0, or exits 1 on a miss (or no token, or an
@@ -273,7 +288,18 @@ ghcr() {
       scripts/ci-image-history.sh "$local_tag" \
         || die "$local_tag carries a private address in its history or config; refusing the push"
       docker tag "$local_tag" "$ref"
-      DOCKER_CONFIG=$cfg docker push -q "$ref" >/dev/null
+      # v7: ghcr.io at times denies the push that creates a new package and
+      # takes the same push a minute later (go-quicraft, trusted-imx95 and
+      # trusted-firmware on their first ci-it publish): a bounded retry,
+      # then a failure that says what to check.
+      try=1
+      until DOCKER_CONFIG=$cfg docker push -q "$ref" >/dev/null; do
+        [ "$try" -lt "${CI_PUBLISH_TRIES:-4}" ] \
+          || die "ghcr.io refused the push of $ref $try times; if the package ghcr.io/$path exists, an organization owner adds this repository with the Write role under the package's Manage Actions access"
+        echo "ci-image-cache: ghcr.io refused the push of $ref (attempt $try); retrying in ${CI_PUBLISH_WAIT:-30}s"
+        sleep "${CI_PUBLISH_WAIT:-30}"
+        try=$((try + 1))
+      done
       digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$ref" 2>/dev/null || echo unknown)
       docker image rm "$ref" >/dev/null 2>&1 || true
       echo "ci-image-cache: published $local_tag as $digest"
