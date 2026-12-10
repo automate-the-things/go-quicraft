@@ -3384,6 +3384,7 @@ jobs:
           CI_GO_CACHE_MAX_MB: 550   # LOCAL (go-quicraft): nine saving classes x 2 toolchain generations x 550 MB stay under 10 GB
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
+          sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
           find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
@@ -3712,6 +3713,7 @@ jobs:
           CI_GO_CACHE_MAX_MB: 550   # LOCAL (go-quicraft): nine saving classes x 2 toolchain generations x 550 MB stay under 10 GB
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
+          sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
           find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
@@ -3955,6 +3957,7 @@ jobs:
           CI_GO_CACHE_MAX_MB: 550   # LOCAL (go-quicraft): nine saving classes x 2 toolchain generations x 550 MB stay under 10 GB
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
+          sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
           find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
@@ -5330,6 +5333,7 @@ jobs:
           CI_GO_CACHE_MAX_MB: 550   # LOCAL (go-quicraft): nine saving classes x 2 toolchain generations x 550 MB stay under 10 GB
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
+          sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
           find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
@@ -5618,6 +5622,7 @@ jobs:
           CI_GO_CACHE_MAX_MB: 550   # LOCAL (go-quicraft): nine saving classes x 2 toolchain generations x 550 MB stay under 10 GB
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
+          sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
           find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
@@ -5816,6 +5821,7 @@ jobs:
           CI_GO_CACHE_MAX_MB: 550   # LOCAL (go-quicraft): nine saving classes x 2 toolchain generations x 550 MB stay under 10 GB
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
+          sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
           find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
@@ -6043,6 +6049,7 @@ jobs:
           CI_GO_CACHE_MAX_MB: 550   # LOCAL (go-quicraft): nine saving classes x 2 toolchain generations x 550 MB stay under 10 GB
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
+          sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
           find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
@@ -6255,6 +6262,7 @@ jobs:
           CI_GO_CACHE_MAX_MB: 550   # LOCAL (go-quicraft): nine saving classes x 2 toolchain generations x 550 MB stay under 10 GB
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
+          sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
           find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
@@ -6472,6 +6480,7 @@ jobs:
           CI_GO_CACHE_MAX_MB: 550   # LOCAL (go-quicraft): nine saving classes x 2 toolchain generations x 550 MB stay under 10 GB
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
+          sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
           find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
