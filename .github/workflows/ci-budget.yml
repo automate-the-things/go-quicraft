@@ -1,6 +1,6 @@
-# ci-budget-template: v1 — the CI time budget, measured after every green CI
+# ci-budget-template: v1.2 — the CI time budget, measured after every green CI
 # run. Copy to .github/workflows/ci-budget.yml, with ci-budget.py to
-# scripts/ci-budget.py. Requires failure-issue.yml v1.1 beside it.
+# scripts/ci-budget.py. Requires failure-issue.yml v1.2 beside it.
 #
 # v1: the budget of ci-standard.md §13 and ci-strategy.md §1. A pull
 # request's CI completes in under 30 minutes; the run's critical path
@@ -20,12 +20,35 @@
 #            commit). CI_BUDGET_MODE `report` (the default) concludes
 #            neutral over the limit and when the run could not be measured;
 #            `enforce` concludes failure. Within the limit it is success.
-#            On a merge queue or default-branch run the job then fails when
-#            the run is over the limit or could not be measured, so that
-#   failure-issue (failure-issue.yml) opens or updates the repository's ONE
-#            issue `[failure-issue] CI Budget failed on <default branch>`,
-#            and the next merge queue or default-branch run within the
-#            budget closes it. Pull request runs never touch the issue.
+#            On a merge queue or default-branch run it then judges the run
+#            and hands the verdict on as the job output `verdict`, in the
+#            form of toJSON(needs): `CI Budget` with the result success
+#            (within) or failure (over the limit or not measured). Under
+#            `report` the job ends successfully in all three cases (a
+#            warning over the limit or unmeasured); under `enforce` it fails
+#            on a breach, as before;
+#   failure-issue (failure-issue.yml) is called with that verdict and opens
+#            or updates the repository's ONE issue `ci: budget exceeded`
+#            on a breach, and the next merge queue or default-branch run
+#            within the budget closes it. A report job that ended before it
+#            judged (no verdict) passes its own result instead, so a broken
+#            report job is reported, never read as within. Pull request
+#            runs never touch the issue. Under `report` the issue is
+#            labelled `ci` (and task:ready): a budget breach in report mode
+#            is not a red main and holds no feature lane. Under `enforce` it
+#            is labelled `main-fix`, as a red main is.
+#
+# v1.1: the issue's title is `ci: budget exceeded`, not the CI-failure title
+# `[failure-issue] CI Budget failed on <branch>`, and its labels follow the
+# mode (failure-issue.yml v1.2's `title` and `labels` inputs).
+#
+# v1.2: report mode never fails a job. v1.1 failed the report job on a merge
+# queue or default-branch breach in either mode, because a failed job was
+# how failure-issue learned of it; a failed job on main's head commit reads
+# as a red main. The report job now hands failure-issue its verdict as an
+# output, so the issue is opened, updated and closed as before, and every
+# job ends successfully under `report` whether the run is within, over or
+# unmeasured. `enforce` is unchanged.
 #
 # Why it is safe for a pull request from a fork:
 #   - It runs on `workflow_run`, from the default branch's copy of this
@@ -127,6 +150,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       checks: write
+    outputs:
+      verdict: ${{ steps.judge.outputs.verdict }}
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -155,22 +180,34 @@ jobs:
               output: ({title: $p.title, summary: $p.summary} + (if $p.text then {text: $p.text} else {} end))}' \
             | gh api "repos/$REPO/check-runs" --input - --jq '"\(.name): \(.conclusion) \(.html_url)"'
 
-      # A merge queue or default-branch run over the limit, or not measured,
-      # fails here, in either mode, and failure-issue keeps its one issue.
-      - name: Fail on a merge queue or default-branch run over the budget
+      # A merge queue or default-branch run is judged here; failure-issue
+      # keeps its one issue from the verdict. A breach warns under report
+      # and fails the job only under enforce.
+      - name: Judge a merge queue or default-branch run against the budget
+        id: judge
         if: ${{ github.event.workflow_run.event != 'pull_request' }}
         run: |
           set -euo pipefail
           title=$(jq -r '.title // empty' <<<"${CHECK:-null}" 2>/dev/null || true)
           if [ "$MEASURED" != success ]; then
-            echo "::error::the $EVENT run was not measured: the measure job ended $MEASURED"
+            message="the $EVENT run was not measured: the measure job ended $MEASURED"
+          else
+            case "${STATUS:-2}" in
+              0) message= ;;
+              1) message="over the budget: $title" ;;
+              *) message="the $EVENT run could not be measured: $title" ;;
+            esac
+          fi
+          if [ -z "$message" ]; then result=success; else result=failure; fi
+          echo "verdict=$(jq -nc --arg r "$result" '{"CI Budget": {result: $r, outputs: {}}}')" >> "$GITHUB_OUTPUT"
+          if [ -z "$message" ]; then
+            echo "within the budget: $title"
+          elif [ "$BUDGET_MODE" = report ]; then
+            echo "::warning::$message"
+          else
+            echo "::error::$message"
             exit 1
           fi
-          case "${STATUS:-2}" in
-            0) echo "within the budget: $title" ;;
-            1) echo "::error::over the budget: $title"; exit 1 ;;
-            *) echo "::error::the $EVENT run could not be measured: $title"; exit 1 ;;
-          esac
 
   failure-issue:
     needs: [report]
@@ -179,4 +216,6 @@ jobs:
       issues: write
     uses: ./.github/workflows/failure-issue.yml
     with:
-      needs: ${{ toJSON(needs) }}
+      needs: ${{ needs.report.outputs.verdict || toJSON(needs) }}
+      title: 'ci: budget exceeded'
+      labels: ${{ vars.CI_BUDGET_MODE == 'enforce' && 'main-fix task:ready' || 'ci task:ready' }}
