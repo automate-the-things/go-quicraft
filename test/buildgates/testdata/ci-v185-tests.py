@@ -48,7 +48,12 @@ and run under bash with their inputs set.
       when main's published digest is that image, and otherwise untags it
       and pulls or builds.
   C4  pool runners: each docker job scopes GOCACHE, GOMODCACHE and
-      CI_HOST_CACHE to $CI_HOST_CACHE/<class>/.
+      CI_HOST_CACHE to $CI_HOST_CACHE/<class>/. v1.85.3, the host contract:
+      a class directory the runner mounts read-only (main/ and mq/ on a pr
+      pool) is never written and never fails the job: the job writes a
+      job-local directory and says so in one ::notice:: line; a pr job never
+      sees main/, and no job changes GOPROXY (an image build inherits it); only
+      a class outside pr, mq and main fails.
 
 Run: python3 -I testdata/ci-v185-tests.py [ci.yml]  (from test/buildgates)
 """
@@ -496,6 +501,58 @@ for name in ("lint", "image", "lint-gates", "integration-image", "integration", 
         got = open(os.path.join(d, "env")).read() if os.path.exists(os.path.join(d, "env")) else ""
         check(r.returncode == 0 and f"GOCACHE={d}/hc/mq/gocache" in got and f"GOMODCACHE={d}/hc/mq/gomod" in got
               and f"CI_HOST_CACHE={d}/hc/mq/host" in got, f"C4 {name}: an mq job's host caches are under <root>/mq/")
+    # v1.85.3: the host contract. A read-only class directory (a pr pool's
+    # main/ or mq/) gives a job-local write directory.
+    for klass in ("main", "mq"):
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.join(d, "hc")
+            for c in ("main", "mq", "pr"):
+                os.makedirs(os.path.join(root, c, "gomod", "cache", "download"))
+                for k in ("gocache", "host"):
+                    os.makedirs(os.path.join(root, c, k))
+            ro = [os.path.join(dp, x) for dp, dn, _ in os.walk(os.path.join(root, klass)) for x in dn] + [os.path.join(root, klass)]
+            for p in ro:
+                os.chmod(p, 0o555)
+            before = sorted(os.walk(os.path.join(root, klass)))
+            tmp = os.path.join(d, "rt")
+            os.makedirs(tmp)
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CI_HOST_CACHE": root, "CI_CACHE_CLASS": klass,
+                   "GITHUB_ENV": os.path.join(d, "env"), "RUNNER_TEMP": tmp, "GOPROXY": "https://proxy.golang.org,direct"}
+            r = subprocess.run(["bash", "-e", "-c", sc], env=env, capture_output=True, text=True)
+            got = open(os.path.join(d, "env")).read() if os.path.exists(os.path.join(d, "env")) else ""
+            after = sorted(os.walk(os.path.join(root, klass)))
+            for p in ro:
+                os.chmod(p, 0o755)
+            if os.geteuid() == 0:
+                check(True, f"C4 {name}: a read-only {klass}/ (skipped: root ignores directory modes)")
+                continue
+            l = os.path.join(tmp, f"ci-cache-{klass}")
+            check(r.returncode == 0 and "::error::" not in r.stdout + r.stderr, f"C4 {name}: a {klass} job on a runner whose {klass}/ is read-only succeeds (rc {r.returncode})")
+            check(f"GOCACHE={l}/gocache" in got and f"GOMODCACHE={l}/gomod" in got and f"CI_HOST_CACHE={l}/host" in got
+                  and os.path.isdir(os.path.join(l, "gocache")), f"C4 {name}: a read-only {klass}/ gives job-local write directories")
+            check("GOPROXY" not in got, f"C4 {name}: the {klass} job leaves GOPROXY alone (an image build inherits it)")
+            check(before == after, f"C4 {name}: nothing is written under the read-only {klass}/")
+            check(r.stdout.count("::notice::") == 1 and "read-only on this runner; the job runs with a job-local cache" in r.stdout,
+                  f"C4 {name}: one ::notice:: line names the read-only class directory")
+            others = [c for c in ("main", "mq", "pr") if c != klass]
+            check(not any(f"/hc/{c}" in got for c in others), f"C4 {name}: a {klass} job names no other class's directory")
+    with tempfile.TemporaryDirectory() as d:
+        root = os.path.join(d, "hc")
+        os.makedirs(os.path.join(root, "main", "gomod", "cache", "download"))
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CI_HOST_CACHE": root, "CI_CACHE_CLASS": "pr",
+               "GITHUB_ENV": os.path.join(d, "env"), "RUNNER_TEMP": os.path.join(d, "rt")}
+        r = subprocess.run(["bash", "-e", "-c", sc], env=env, capture_output=True, text=True)
+        got = open(os.path.join(d, "env")).read() if os.path.exists(os.path.join(d, "env")) else ""
+        check(r.returncode == 0 and f"GOCACHE={root}/pr/gocache" in got and "/hc/main" not in got
+              and os.listdir(os.path.join(root, "main")) == ["gomod"], f"C4 {name}: a pr job never reads or writes main/")
+    for bad in ("", "release", "../main"):
+        with tempfile.TemporaryDirectory() as d:
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CI_HOST_CACHE": os.path.join(d, "hc"), "CI_CACHE_CLASS": bad,
+                   "GITHUB_ENV": os.path.join(d, "env"), "RUNNER_TEMP": os.path.join(d, "rt")}
+            r = subprocess.run(["bash", "-e", "-c", sc], env=env, capture_output=True, text=True)
+            check(r.returncode == 1 and "::error::CI_CACHE_CLASS must be pr, mq or main" in r.stdout
+                  and not os.path.exists(os.path.join(d, "env")), f"C4 {name}: class {bad!r} fails before any write")
+check("is not writable; the host must provide" not in TEXT, "C4 no job fails because a class directory is read-only")
 
 print(f"ci-v185-tests: {len(FAILS)} failure(s)")
 sys.exit(1 if FAILS else 0)
