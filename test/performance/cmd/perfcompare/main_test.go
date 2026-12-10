@@ -663,6 +663,55 @@ func TestBuildImagePassesTheAptProxy(t *testing.T) {
 	}
 }
 
+// TestBuildImagePassesTheGoProxy stands a shell script in for docker and
+// checks that a caller's GO_BUILD_PROXY reaches the build as the goproxy
+// BuildKit secret read from the environment, never as a build arg or a value
+// on the command line, and that a build without one asks for no such secret.
+func TestBuildImagePassesTheGoProxy(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skipf("no shell to stand in for docker: %v", err)
+	}
+	bin := t.TempDir()
+	argv := filepath.Join(bin, "argv")
+	env := filepath.Join(bin, "env")
+	fake := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argv + "\nprintf '%s' \"${GO_BUILD_PROXY:-}\" > " + env + "\n"
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv(moduleAuthEnv, "")
+	for _, k := range moduleAuthVars {
+		t.Setenv(k, "")
+	}
+	t.Setenv("DEVCACHE_APT_PROXY", "")
+
+	const proxy = "http://module-cache.invalid:3000|https://proxy.golang.org"
+	t.Setenv("GO_BUILD_PROXY", proxy)
+	if err := buildImage(t.Context(), "quicraft-bench-quicraft", "quicraft/Dockerfile", "/repo"); err != nil {
+		t.Fatalf("buildImage: %v", err)
+	}
+	args, _ := os.ReadFile(argv)
+	if !strings.Contains(string(args), "--secret\nid=goproxy,env=GO_BUILD_PROXY\n") {
+		t.Fatalf("the module proxy was not passed as a build secret:\n%s", args)
+	}
+	if strings.Contains(string(args), "--build-arg") || strings.Contains(string(args), "GO_BUILD_PROXY=") ||
+		strings.Contains(string(args), "module-cache.invalid") {
+		t.Fatalf("the module proxy is in the docker argv:\n%s", args)
+	}
+	if got, _ := os.ReadFile(env); string(got) != proxy {
+		t.Fatalf("the goproxy secret's source holds %q, want %q", got, proxy)
+	}
+
+	t.Setenv("GO_BUILD_PROXY", "")
+	if err := buildImage(t.Context(), "quicraft-bench-etcd", "etcd/Dockerfile", "/repo"); err != nil {
+		t.Fatalf("buildImage without a module proxy: %v", err)
+	}
+	args, _ = os.ReadFile(argv)
+	if strings.Contains(string(args), "goproxy") {
+		t.Fatalf("a build with no module proxy asked for the goproxy secret:\n%s", args)
+	}
+}
+
 // TestDockerfilesTakeTheAptProxy reads every benchmark Dockerfile and checks
 // that no proxy is declared as an ARG (the image history records build args),
 // that each RUN calling apt-get mounts the apt_proxy BuildKit secret and points
