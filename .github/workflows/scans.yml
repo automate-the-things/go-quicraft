@@ -261,6 +261,9 @@ jobs:
       # main's tip when there is no open PR.
       - name: Find the base commit
         id: base
+        # LOCAL (#1416): the update-branch call takes the optional DEPS_BUMP_TOKEN secret, github.token when it is empty; upstream: the shared template change is requested. Dropped at the adoption that carries it.
+        env:
+          GH_TOKEN: ${{ secrets.DEPS_BUMP_TOKEN || github.token }}
         run: |
           set -euo pipefail
           owner=${REPO%%/*}
@@ -500,6 +503,8 @@ jobs:
           PR: ${{ steps.base.outputs.pr }}
           # This run's commit, or with none the recovered tip.
           EXPECT: ${{ env.HEAD_SHA || steps.base.outputs.sha }}
+          # LOCAL (#1416): the PR create and label calls take the optional DEPS_BUMP_TOKEN secret, github.token when it is empty; a 403 on the create names the two fixes. Upstream: the shared template change is requested. Dropped at the adoption that carries it.
+          GH_TOKEN: ${{ secrets.DEPS_BUMP_TOKEN || github.token }}
         # LOCAL (#1202): ruling 1877; the PR opens as a draft with no code-review or task:ready label, for the maintenance row to land; upstream: the shared template change is requested. Dropped at the adoption that carries it.
         run: |
           set -euo pipefail
@@ -519,7 +524,15 @@ jobs:
             body=$(printf '%s\n\n%s\n' \
               'The daily dependency bump (scans.yml, bump job): every go.mod requirement behind its latest release, with no reason comment and past the 7-day window, moved to latest, then `make deps-check` and `make build` passed.' \
               "Changed: $changed")
-            PR=$(jq -n --arg t "$PR_TITLE" --arg h "$BRANCH" --arg b "$body" '{title: $t, head: $h, base: "main", body: $b, draft: true}' | gh api "repos/$REPO/pulls" --input - --jq .number)
+            # LOCAL (#1416): a 403 here is the repository refusing PR creation by github.token.
+            err="$RUNNER_TEMP/pr-create.err"
+            if ! PR=$(jq -n --arg t "$PR_TITLE" --arg h "$BRANCH" --arg b "$body" '{title: $t, head: $h, base: "main", body: $b, draft: true}' | gh api "repos/$REPO/pulls" --input - --jq .number 2>"$err"); then
+              cat "$err" >&2
+              if grep -q 'HTTP 403' "$err"; then
+                echo "::error::creating the PR for $BRANCH returned 403: enable the repository setting \"Allow GitHub Actions to create and approve pull requests\" (Settings > Actions > General), or set the DEPS_BUMP_TOKEN repository secret to a token with pull-requests write"
+              fi
+              exit 1
+            fi
             head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
             if [ "$head" != "$EXPECT" ]; then
               gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null || true
