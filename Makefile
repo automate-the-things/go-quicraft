@@ -1743,10 +1743,18 @@ BUILDKIT_IMAGE := moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e8
 # leaves its name in $$builder. The name is the job's (run, attempt, job id)
 # and the recipe shell's PID, so no two jobs, nor two builds of one job, share
 # one. An EXIT trap removes the builder and its state when the recipe's shell
-# exits, the build failed or not; INT and TERM exit through that trap, so a
-# cancelled job removes it too. Empty when BUILDX_PER_JOB is empty.
-BUILDX_SETUP = $(if $(strip $(BUILDX_PER_JOB)),builder="go-quicraft-ci-$${GITHUB_RUN_ID:-local}-$${GITHUB_RUN_ATTEMPT:-0}-$${GITHUB_JOB:-job}-$$$$"; \
-	trap 'docker buildx rm --force "$$builder" >/dev/null 2>&1 || true' EXIT; \
+# exits, the build failed or not; INT and TERM exit through that trap. The
+# trap removes it with scripts/ci-buildx-reap.sh, which treats a builder
+# already gone as success and fails, printing docker's error, on any other
+# failure, so a builder left behind fails the target. A cancelled job's
+# process tree is killed before the trap runs, so each workflow job that
+# builds runs the script again from an `if: always()` Tear down step (#1418).
+# A matrix job's legs share GITHUB_JOB, so each sets BUILDX_LEG (its
+# strategy.job-index), which the name carries before the PID: one leg's
+# Tear down then reaps its own builders, never a sibling leg's mid-build.
+# Empty when BUILDX_PER_JOB is empty.
+BUILDX_SETUP = $(if $(strip $(BUILDX_PER_JOB)),builder="go-quicraft-ci-$${GITHUB_RUN_ID:-local}-$${GITHUB_RUN_ATTEMPT:-0}-$${GITHUB_JOB:-job}-$${BUILDX_LEG:+$${BUILDX_LEG}-}$$$$"; \
+	trap 'rc=$$?; "$(CURDIR)/scripts/ci-buildx-reap.sh" "$$builder" >/dev/null || { [ $$rc -ne 0 ] || rc=1; }; exit $$rc' EXIT; \
 	trap 'exit 130' INT; trap 'exit 143' TERM; \
 	docker buildx create --name "$$builder" --driver docker-container \
 		--driver-opt 'image=$(BUILDKIT_IMAGE)' \
