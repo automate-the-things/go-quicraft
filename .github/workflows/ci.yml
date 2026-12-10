@@ -3011,6 +3011,13 @@ jobs:
           make docker-build-toolchain ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
           rm -f "$RUNNER_TEMP/gomodauth.env"
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
+
       - name: Hand the toolchain image to the run's jobs
         id: save
         run: |
@@ -3107,6 +3114,12 @@ jobs:
           fi
           scripts/ci-image-cache.sh publish ${bp:+"$bp"} MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env"
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
       - name: Tear down
         if: always()
         run: rm -f "$RUNNER_TEMP/gomodauth.env"
@@ -3352,6 +3365,13 @@ jobs:
       # `make deps-check` left this job. deps-check reads the module proxy and
       # the vulnerability database, so its answer changes with no change to
       # the tree; scans.yml's bump runs its full gate on a schedule (ruling 640).
+
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
 
       # v1.85.0: the save, on main only (a push or a schedule; a pull request
       # or merge_group run never saves). The entry keeps only what this job
@@ -3674,6 +3694,13 @@ jobs:
       # finding. v1.80: gosec and govulncheck left the lint job for
       # scans.yml too.
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
+
       # v1.85.0: the save, on main only (a push or a schedule; a pull request
       # or merge_group run never saves). The entry keeps only what this job
       # used (files older than its start less two hours are dropped from this
@@ -3727,6 +3754,9 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3]   # 0..UNIT_SHARDS-1
     env:
+      # LOCAL (#1418): the legs share GITHUB_JOB; the leg's index keeps its
+      # BuildKit builder apart, so its reap leaves a sibling leg's alone.
+      BUILDX_LEG: ${{ strategy.job-index }}
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
       CI_CACHE_CLASS: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'main' || github.event_name == 'merge_group' && 'mq' || 'pr' }}   # v1.85.0: merge_group is `mq`
       SHARD: ${{ matrix.shard }}
@@ -3907,6 +3937,13 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
+
       # v1.85.0: the save, on main only (a push or a schedule; a pull request
       # or merge_group run never saves). The entry keeps only what this job
       # used (files older than its start less two hours are dropped from this
@@ -4085,6 +4122,12 @@ jobs:
         if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' }}
         run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "make coverage-merge SHARDS=$UNIT_SHARDS COVERAGE_THRESHOLD=$COVERAGE_THRESHOLD GO_BUILD_TAGS='$GO_BUILD_TAGS'"
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
       - name: Tear down
         if: always()
         run: rm -f "$RUNNER_TEMP/gomodauth.env"
@@ -4305,6 +4348,12 @@ jobs:
           IN_IMAGE_NETWORK: bridge   # CUSTOMIZE: bridge when a gate needs the module proxy or a network
         run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "make lint-gates GO_BUILD_TAGS='$GO_BUILD_TAGS'"
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
       - name: Tear down
         if: always()
         run: rm -f "$RUNNER_TEMP/gomodauth.env"
@@ -4497,6 +4546,13 @@ jobs:
           echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
           echo "IT_BUILT=true" >> "$GITHUB_ENV"
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
+
       # Ruling 901: the images the job built carry no private address in
       # their history or config, on a pool runner.
       - name: Check the images carry no private address
@@ -4581,6 +4637,9 @@ jobs:
           - shard: walsync-e2e
             walsync: ./test/integration/e2e
     env:
+      # LOCAL (#1418): the legs share GITHUB_JOB; the leg's index keeps its
+      # BuildKit builder apart, so its reap leaves a sibling leg's alone.
+      BUILDX_LEG: ${{ strategy.job-index }}
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
       IT_PROJECT: ${{ github.event.repository.name }}-ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
       SHARD: ${{ matrix.shard }}
@@ -4778,6 +4837,12 @@ jobs:
             make integration-test MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_PROJECT="$IT_PROJECT" IT_IMAGE="$IT_IMAGE" GO_BUILD_TAGS="$GO_BUILD_TAGS" IT_PKGS="$pkgs" IT_WALSYNC=0
           fi
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
       - name: Tear down
         if: always()
         run: |
@@ -5247,6 +5312,13 @@ jobs:
         if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' }}
         run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make ci-netfault
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
+
       # v1.85.0: the save, on main only (a push or a schedule; a pull request
       # or merge_group run never saves). The entry keeps only what this job
       # used (files older than its start less two hours are dropped from this
@@ -5528,6 +5600,13 @@ jobs:
           [ "$CLUSTERPROOF" != failure ] || failed="$failed clusterproof"
           echo "::error title=toolchain-suites::failed suites:${failed:- none (a setup step failed)}"
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
+
       # v1.85.0: the save, on main only (a push or a schedule; a pull request
       # or merge_group run never saves). The entry keeps only what this job
       # used (files older than its start less two hours are dropped from this
@@ -5718,6 +5797,13 @@ jobs:
       - name: make ci-fuzz-seeds
         if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' }}
         run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make ci-fuzz-seeds
+
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
 
       # v1.85.0: the save, on main only (a push or a schedule; a pull request
       # or merge_group run never saves). The entry keeps only what this job
@@ -5939,6 +6025,13 @@ jobs:
             exit 1
           fi
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
+
       # v1.85.0: the save, on main only (a push or a schedule; a pull request
       # or merge_group run never saves). The entry keeps only what this job
       # used (files older than its start less two hours are dropped from this
@@ -6143,6 +6236,13 @@ jobs:
         env:
           IN_IMAGE_NETWORK: bridge
         run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" "make -C contrib/dragonboat ci-integration"
+
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
 
       # v1.85.0: the save, on main only (a push or a schedule; a pull request
       # or merge_group run never saves). The entry keeps only what this job
@@ -6353,6 +6453,13 @@ jobs:
       - name: Exempt revocation tree, FIPS mode
         if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' }}
         run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make verify-fips-exempt
+
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
 
       # v1.85.0: the save, on main only (a push or a schedule; a pull request
       # or merge_group run never saves). The entry keeps only what this job

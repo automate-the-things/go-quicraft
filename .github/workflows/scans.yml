@@ -237,6 +237,12 @@ jobs:
           echo "::error title=scheduled scans::firing: $FIRED (see the Scans step log)"
           exit 1
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
       - name: Tear down
         if: always()
         run: rm -f "$RUNNER_TEMP/gomodauth.env" it-image.tar
@@ -548,6 +554,12 @@ jobs:
         if: ${{ steps.pr.outputs.number != '' }}
         run: gh api "repos/$REPO/actions/workflows/ci.yml/dispatches" -f ref="$BRANCH"
 
+      # LOCAL (#1418): a cancelled job is killed before BUILDX_SETUP's EXIT
+      # trap runs, which leaves the job's BuildKit builder and its state
+      # volume on the host; this step runs on a cancelled job too.
+      - name: Remove the job's BuildKit builders
+        if: always()
+        run: '[ ! -e scripts/ci-buildx-reap.sh ] || scripts/ci-buildx-reap.sh'
       - name: Tear down
         if: always()
         run: rm -f "$RUNNER_TEMP/gomodauth.env" "$RUNNER_TEMP/bump.b64" "$RUNNER_TEMP/bump.patch" "$RUNNER_TEMP/bump-additions.jsonl"
