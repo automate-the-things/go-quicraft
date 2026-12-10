@@ -217,7 +217,7 @@ func buildxBuilderName(t *testing.T, env []string) string {
 		t.Fatalf("BUILDX_SETUP sets no builder=\"...\":\n%s", setup)
 	}
 	assign := strings.ReplaceAll(m[1], "$$", "$")
-	cmd := exec.Command("bash", "-c", `builder="`+assign+`"; echo "$builder"`)
+	cmd := exec.CommandContext(t.Context(), "bash", "-c", `builder="`+assign+`"; echo "$builder"`)
 	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
@@ -237,7 +237,7 @@ func TestBuildxReapScript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command("bash", "-n", script).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(t.Context(), "bash", "-n", script).CombinedOutput(); err != nil {
 		t.Fatalf("bash -n %s: %v\n%s", script, err, out)
 	}
 
@@ -270,7 +270,7 @@ esac
 
 	run := func(ls string, args ...string) (string, []string, error) {
 		_ = os.Remove(log)
-		cmd := exec.Command(script, args...)
+		cmd := exec.CommandContext(t.Context(), script, args...)
 		cmd.Env = append(append([]string{}, base...), "FAKE_LS="+ls)
 		out, err := cmd.CombinedOutput()
 		raw, _ := os.ReadFile(log)
