@@ -438,7 +438,7 @@ check(cb.selection(FakeApi(), "o/m", [{"id": 9, "name": "Lint [x]", "conclusion"
 _bt = os.path.join(TOP, "ci-budget.yml") if _P.template else os.path.join(_P.root, ".github", "workflows", "ci-budget.yml")
 if os.path.isfile(_bt):
     bt = open(_bt).read()
-    check("checks: read" in bt and bt.startswith("# ci-budget-template: v1.3"), "A15 ci-budget.yml v1.3 may read annotations")
+    check("checks: read" in bt and re.match(r"# ci-budget-template: v1\.([3-9]|[1-9][0-9])[ .]", bt), "A15 ci-budget.yml v1.3 may read annotations")
 
 
 # A16: ci_data finds a repository's layout and reads its data file.
