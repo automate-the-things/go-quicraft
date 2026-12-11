@@ -161,11 +161,16 @@ def main():
         e = expr.replace("always()", "True").replace("cancelled()", "True")
         check(not evaluate(e, {"event_name": "push", "verdict": "run", "hold": "", "presult": "success"}), "M11 a cancelled push run keeps !cancelled()")
 
-    sel = re.search(r'if \[ "\$\{POOL:-\}" != balanced \]; then\n(.*?)\n *fi\n', text, re.S)
+    # v1.86.1 (owner order 12-11): CI_RUNNER_POOL is hosted, self-hosted or
+    # balanced; any other value fails preflight; hosted emits hosted and exits.
+    val = re.search(r'case "\$\{POOL:-\}" in\n *hosted \| self-hosted \| balanced\) ;;\n *\*\)\n(.*?);;\n *esac\n', text, re.S)
+    check(val is not None and "::error::" in val.group(1) and "exit 1" in val.group(1),
+          "M12a the selection fails on a CI_RUNNER_POOL that is not hosted, self-hosted or balanced")
+    sel = re.search(r'if \[ "\$POOL" = hosted \]; then\n(.*?)\n *fi\n', text, re.S)
     check(sel is not None and 'emit "$HOSTED" "$HOSTED"' in sel.group(1) and "exit 0" in sel.group(1),
-          "M12 the selection emits hosted and exits unless CI_RUNNER_POOL is balanced")
+          "M12 the selection emits hosted and exits when CI_RUNNER_POOL is hosted")
     check("POOL: ${{ vars.CI_RUNNER_POOL }}" in text, "M13 the selection reads vars.CI_RUNNER_POOL")
-    i_pool, i_fork = text.find('"${POOL:-}" != balanced'), text.find("v1.52", text.find('"${POOL:-}" != balanced'))
+    i_pool, i_fork = text.find('"$POOL" = hosted'), text.find("v1.52", text.find('"$POOL" = hosted'))
     check(0 < i_pool < i_fork, "M14 the hosted default comes before the v1.52 fork case")
 
     # LOCAL (#1302, #1250): the diff step starts every run docs_only=false and

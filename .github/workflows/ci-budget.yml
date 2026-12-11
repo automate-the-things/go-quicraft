@@ -1,4 +1,9 @@
-# ci-budget-template: v1.3 — the CI time budget, measured after every green CI
+# ci-budget-template: v1.4 — the CI time budget, measured after every green CI
+# v1.4 (owner order 12-11): under `report` no issue is opened, updated or
+# closed. The failure-issue job runs only when CI_BUDGET_MODE is `enforce`;
+# an over-budget run still shows in the `CI Budget` check (neutral), the
+# judge step's ::warning and the run summary. v1.1 to v1.3 commented on
+# `ci: budget exceeded` for every over-budget merge queue and main run.
 # run. Copy to .github/workflows/ci-budget.yml, with ci-budget.py to
 # scripts/ci-budget.py. Requires failure-issue.yml v1.2 beside it.
 #
@@ -27,7 +32,7 @@
 #            `report` the job ends successfully in all three cases (a
 #            warning over the limit or unmeasured); under `enforce` it fails
 #            on a breach, as before;
-#   failure-issue (failure-issue.yml) is called with that verdict and opens
+#   failure-issue (failure-issue.yml; v1.4: under `enforce` only) is called with that verdict and opens
 #            or updates the repository's ONE issue `ci: budget exceeded`
 #            on a breach, and the next merge queue or default-branch run
 #            within the budget closes it. A report job that ended before it
@@ -213,7 +218,8 @@ jobs:
 
   failure-issue:
     needs: [report]
-    if: ${{ always() && github.server_url == 'https://github.com' && needs.report.result != 'skipped' && github.event.workflow_run.event != 'pull_request' }}
+    # v1.4: enforce only; under report the check and the summary carry a breach.
+    if: ${{ always() && github.server_url == 'https://github.com' && needs.report.result != 'skipped' && github.event.workflow_run.event != 'pull_request' && vars.CI_BUDGET_MODE == 'enforce' }}
     permissions:
       issues: write
     uses: ./.github/workflows/failure-issue.yml
