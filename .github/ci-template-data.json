@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "comment": "go-quicraft's jobs for the ci-template tests (testdata/ci_data.py, ci-template v1.86.0): its own toolchain jobs unit (four coverage shards), coverage, netfault, toolchain-suites, fuzz-seeds, cross-arch, contrib-dragonboat and fips; soak follows integration's legs; lint runs the selector (make lint takes no GO_LINT_PKGS, so it answers full); the unit shards are handed no selection in this port (unit_selection false; the Makefile takes GO_TEST_PKGS since #1429).",
+  "consumers": [
+    "lint",
+    "image",
+    "lint-gates",
+    "integration-image",
+    "publish-integration-image",
+    "unit",
+    "coverage",
+    "netfault",
+    "toolchain-suites",
+    "fuzz-seeds",
+    "cross-arch",
+    "contrib-dragonboat",
+    "fips"
+  ],
+  "go_cache_saves": 9,
+  "class_jobs": [
+    "lint",
+    "image",
+    "lint-gates",
+    "integration-image",
+    "integration",
+    "soak",
+    "unit",
+    "coverage",
+    "netfault",
+    "toolchain-suites",
+    "fuzz-seeds",
+    "cross-arch",
+    "contrib-dragonboat",
+    "fips"
+  ],
+  "pool_jobs": [
+    "lint",
+    "image",
+    "lint-gates",
+    "integration-image",
+    "integration",
+    "soak",
+    "unit",
+    "coverage",
+    "netfault",
+    "toolchain-suites",
+    "fuzz-seeds",
+    "cross-arch",
+    "contrib-dragonboat",
+    "fips"
+  ],
+  "it_needs": {
+    "integration": [
+      "preflight",
+      "integration-image"
+    ],
+    "soak": [
+      "preflight",
+      "integration-image",
+      "integration"
+    ]
+  },
+  "aggregators": [
+    "ci-gate",
+    "failure-issue"
+  ],
+  "audit_exempt": [
+    "affected-audit",
+    "queue-sweep"
+  ],
+  "selector_jobs": [
+    "lint",
+    "integration-image"
+  ],
+  "go_scoped_jobs": [
+    "image",
+    "integration-image"
+  ],
+  "unit_job": "unit",
+  "it_family": true,
+  "unit_selection": false,
+  "soak": true,
+  "cache_classes": {
+    "lint": "lint",
+    "lint-gates": "lint",
+    "image": "unit",
+    "unit": "race",
+    "netfault": "netfault",
+    "toolchain-suites": "suites",
+    "fuzz-seeds": "fuzz",
+    "cross-arch": "cross",
+    "contrib-dragonboat": "dragonboat",
+    "fips": "fips"
+  }
+}

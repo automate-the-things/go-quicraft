@@ -220,8 +220,13 @@ const guardedFullTierIf = draftFullTierIf + ` && ` + guardRun + ` && ` + docsOnl
 // integrationFullTierIf is the integration job's condition as of ci-template
 // v1.76: guardedFullTierIf, and on a ci:full pull request a changed file
 // matching INTEGRATION_PATTERN (preflight's integration_paths, never false
-// off a pull request).
-const integrationFullTierIf = guardedFullTierIf + ` && needs.preflight.outputs.integration_paths != 'false'`
+// off a pull request). v1.86.0: and integration-image selected a shard
+// (it_shards is `[]` only on a scoped pull request that selected none).
+const integrationFullTierIf = guardedFullTierIf + ` && needs.integration-image.outputs.it_shards != '[]' && needs.preflight.outputs.integration_paths != 'false'`
+
+// integrationImageFullTierIf is integration-image's: the guarded full tier,
+// and (ci-template v1.86.0) code_paths and go_paths as the template's.
+const integrationImageFullTierIf = guardedFullTierIf + ` && ` + codePathsSkip + ` && needs.preflight.outputs.go_paths != 'false'`
 
 // draftGateFail is the line that makes ci-gate fail on a draft, so no skipped
 // draft run reads as passed.
@@ -251,7 +256,7 @@ const gateIf = `${{ ((github.event_name == 'merge_group' || (startsWith(github.e
 // matters, and gates nothing. ci-template v1.81: failure-issue runs after
 // the gate (it needs ci-gate) to file an issue for a failed schedule run;
 // TestCIFailureIssueCallerShape holds it to its own rules.
-var outsideGate = map[string]bool{"publish-images": true, "failure-issue": true, "publish-integration-image": true}
+var outsideGate = map[string]bool{"publish-images": true, "failure-issue": true, "publish-integration-image": true, "queue-sweep": true, "affected-audit": true}
 
 // TestCIFailureIssueCallerShape keeps the failure-issue exemption to the
 // exact v1.81 caller: a schedule-only `uses:` of failure-issue.yml that
@@ -461,7 +466,7 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 		cond, hasIf := jobCondition(job)
 		switch tiers[j] {
 		case "full":
-			if cond != fullTierIf && cond != draftFullTierIf && cond != guardedFullTierIf && cond != integrationFullTierIf {
+			if cond != fullTierIf && cond != draftFullTierIf && cond != guardedFullTierIf && cond != integrationFullTierIf && cond != integrationImageFullTierIf {
 				t.Errorf("job %q is tagged full in %s but lacks `if: ${{ %s }}` (or its v1.26 draft-guarded form, with the verdict and docs-only terms)", j, gateJobName, fullTierIf)
 			}
 		case "nightly":

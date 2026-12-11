@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# ci-image-cache.sh v8 (ci-template v1.85.3): `save` runs
+# scripts/ci-image-history.sh (v2) on the image before it writes the hand-off
+# file, as publish does before every push: a workflow artifact of a public
+# repository is a publication. Every image the script lets leave the runner,
+# by push or by artifact, is checked on every runner kind.
 # ci-image-cache.sh v7 (ci-template v1.85.2): adds `hash`, so a pull request
 # restores main's Go cache entry in a repository whose local tag carries a
 # trust-class suffix; a ghcr.io publish retries a refused push (4 tries,
@@ -255,6 +260,10 @@ ghcr() {
       # $local_tag to <file> for the run's other jobs and prints its id.
       [ -n "${1:-}" ] || die "usage: ci-image-cache.sh save toolchain|it <file>"
       got=$(docker image inspect -f '{{.Id}}' "$local_tag" 2>/dev/null) || die "the daemon holds no $local_tag to save"
+      # v8: a hand-off is a workflow artifact, which anyone who can read a
+      # public repository's runs can download: the image is checked first.
+      scripts/ci-image-history.sh "$local_tag" \
+        || die "$local_tag carries a private address, a runner-provided address or a credential in its history or config; refusing to save it"
       docker save -o "$1" "$local_tag" || die "docker save of $local_tag failed"
       printf '%s\n' "$got"
       exit 0

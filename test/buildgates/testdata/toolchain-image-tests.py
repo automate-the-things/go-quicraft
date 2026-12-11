@@ -82,7 +82,7 @@ check("github.server_url != 'https://github.com'" in pi and "RELEASE_RUNNER" not
       "C7 publish-images runs off github.com only")
 
 # ---- ci-image-cache.sh v5 ---------------------------------------------------
-check(CACHE.startswith("#!/usr/bin/env bash\n# ci-image-cache.sh v7 "), "S1 the script is v7")
+check(CACHE.startswith("#!/usr/bin/env bash\n# ci-image-cache.sh v8 "), "S1 the script is v8")
 check('https://github.com) ghcr "$@" ;;' in CACHE, "S2 github.com takes the ghcr.io path")
 # v6: the github.com path is content_hash, ghcr_digest and ghcr.
 g = CACHE[CACHE.index("content_hash() {"):CACHE.index("\n}\n", CACHE.index("ghcr() {"))]
