@@ -1,4 +1,4 @@
-# ci-budget-template: v1.2 — the CI time budget, measured after every green CI
+# ci-budget-template: v1.3 — the CI time budget, measured after every green CI
 # run. Copy to .github/workflows/ci-budget.yml, with ci-budget.py to
 # scripts/ci-budget.py. Requires failure-issue.yml v1.2 beside it.
 #
@@ -101,6 +101,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       actions: read
+      checks: read            # v1.3: the ci-scope annotations (affected-package selection)
       contents: read
     outputs:
       status: ${{ steps.measure.outputs.status }}
@@ -123,6 +124,7 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
           BUDGET_MINUTES: ${{ vars.CI_BUDGET_MINUTES || '30' }}
           BUDGET_MODE: ${{ vars.CI_BUDGET_MODE || 'report' }}
+          CI_BUDGET_SCOPE_JOBS: ${{ vars.CI_BUDGET_SCOPE_JOBS }}   # v1.3: name prefixes of the jobs that annotate ci-scope; unset = Lint, Devcontainer image
         run: |
           set -uo pipefail
           status=0

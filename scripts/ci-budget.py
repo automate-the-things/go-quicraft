@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""ci-budget.py v1: the CI time budget of one repository (ci-budget-template v1).
+"""ci-budget.py v1.3: the CI time budget of one repository (ci-budget-template v1.3).
+v1.3 (ci-template v1.86.0): a run that selected affected packages reports
+both numbers, the selection (tests N of M packages) beside the critical path,
+and says that the merge queue runs every package. Read from the `ci-scope`
+annotations of the Lint and Devcontainer image jobs (checks: read); a reply
+it cannot read leaves the line out and never changes the verdict.
 
 A pull request's CI completes in under 30 minutes. What a repository controls,
 and what this check enforces, is the run's critical path without waits: the
@@ -542,7 +547,30 @@ def measure_run(api, repo, run_id, limits):
         "split_next": split_next,
         "infra": {"wall_over_target": wall_over, "jobs_waiting_over": len(over_wait),
                   "report": bool(wall_over or over_wait)},
+        "selection": selection(api, repo, api_jobs),
     }
+
+
+# The jobs that annotate ci-scope: the template's, or the name prefixes in
+# CI_BUDGET_SCOPE_JOBS (comma separated) for a repository with its own.
+SCOPE_JOBS = tuple(p.strip() for p in os.environ.get("CI_BUDGET_SCOPE_JOBS", "").split(",") if p.strip()) or ("Lint [", "Devcontainer image [")
+
+
+def selection(api, repo, api_jobs):
+    """{job name: ci-scope message} for the jobs that select (v1.3)."""
+    out = {}
+    for aj in api_jobs:
+        name = aj.get("name") or ""
+        if not name.startswith(SCOPE_JOBS) or aj.get("conclusion") == "skipped" or not aj.get("id"):
+            continue
+        try:
+            anns = api.json(f"/repos/{repo}/check-runs/{aj['id']}/annotations?per_page=100")
+        except Exception:  # the selection line is information, never the verdict
+            continue
+        for a in anns if isinstance(anns, list) else []:
+            if a.get("title") == "ci-scope":
+                out[name] = (a.get("message") or "")[:300]
+    return out
 
 
 def unmeasurable_record(repo, run_id, reason):
@@ -623,6 +651,14 @@ def markdown(rec):
                f"{'Infrastructure' if rec['wait']['jobs_over'] else 'ok'} |")
     if rec["wall_note"]:
         out += ["", f"Wall: {_md(rec['wall_note'])}."]
+    sel = rec.get("selection") or {}
+    if sel:
+        parts = []
+        for name, msg in sorted(sel.items()):
+            m = re.match(r"scoped tests=(\d+)/(\d+)", msg)
+            parts.append(f"{_md(name)}: {m.group(1)} of {m.group(2)} packages" if m else f"{_md(name)}: every package")
+        out += ["", "Affected-package selection: " + "; ".join(parts)
+                + ". The merge queue runs every package with the full tag set."]
     out += ["", "Critical path: " + (" > ".join(f"{_md(p['name'])} ({_m(p['minutes'])})" for p in rec["critical_path"]) or "no job ran")]
     if rec["longest_jobs"]:
         out += ["", "| Longest jobs | Run | Wait | Slowest steps |", "|---|---|---|---|"]

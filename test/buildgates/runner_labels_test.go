@@ -43,7 +43,9 @@ func runTemplateTests(t *testing.T, script string) {
 		}
 		t.Skipf("python3 not found; %s needs it", script)
 	}
-	out, err := exec.CommandContext(t.Context(), py, "-I", script).CombinedOutput()
+	// -B: a script that imports a file beside it (ci_data.py) leaves no
+	// __pycache__ in the checkout.
+	out, err := exec.CommandContext(t.Context(), py, "-I", "-B", script).CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "ALL PASS") {
 		t.Fatalf("%s: err %v, want exit 0 and ALL PASS; output:\n%s", script, err, out)
 	}
@@ -117,6 +119,7 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		{"testdata/ci-trigger-gate-name-tests.py", ci},
 		{"testdata/ci-v184-tests.py", ci},
 		{"testdata/ci-v185-tests.py", ci},
+		{"testdata/ci-v186-tests.py", ci},
 	}
 	const script = "the template test scripts"
 	py, err := exec.LookPath("python3")
@@ -128,7 +131,9 @@ func TestRunnerTemplateScripts(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c[0], func(t *testing.T) {
-			args := append([]string{"-I"}, c...)
+			// -B: ci-v185-tests.py and ci-v186-tests.py import ci_data.py; no
+			// __pycache__ is left in the checkout.
+			args := append([]string{"-I", "-B"}, c...)
 			out, err := exec.CommandContext(t.Context(), py, args...).CombinedOutput()
 			if err != nil {
 				t.Fatalf("%s: err %v, want exit 0; output:\n%s", c[0], err, out)

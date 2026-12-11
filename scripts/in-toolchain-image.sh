@@ -4,7 +4,14 @@
 #   usage: scripts/in-toolchain-image.sh <image> <command...>
 #   e.g.   scripts/in-toolchain-image.sh go-quicraft-toolchain:abc make build
 #
-# in-toolchain-template: v7 (ci-template v1.85.0; v6 was v1.36; v5 was v1.34.1).
+# in-toolchain-template: v8 (ci-template v1.85.3; v7 was v1.85.0; v6 was v1.36; v5 was v1.34.1).
+# v8: a `pr` or `mq` volume that is nearly empty is seeded too, not only an
+#   empty one: each kind (gobuild, golangci, gomod) is copied from main's
+#   when the class's holds less than SEED_MIN_KIB (512 MiB) and less than a
+#   quarter of main's, so a volume a cancelled or failed first run left with
+#   a few files no longer runs cold (a go-quicbaas lint ran 29 minutes on an
+#   81 MiB pr volume). The quarter keeps a seeded volume from being copied
+#   again until main's grows fourfold.
 # v7 (Tenant Agent, ruling 1906 and the cache trust split):
 # - CI_CACHE_CLASS takes `mq` for a merge_group run beside `main` (a push or
 #   a schedule on main) and `pr` (everything else). A merge group is about
@@ -91,6 +98,9 @@
 # is <repo>-ci-), and is removed on every exit. IN_IMAGE_UID is the non-root
 # uid the command runs as (default 10001; devcontainer.md §5: any non-root uid).
 set -euo pipefail
+
+# v8: the size under which a pr or mq cache volume counts as nearly empty.
+SEED_MIN_KIB=524288
 
 if [ "$#" -lt 2 ]; then
   echo "usage: $0 <image> <command...>" >&2
@@ -211,11 +221,12 @@ if [ "$cache" = on ] && [ -n "${CI_GO_CACHE_DIR:-}" ]; then
 elif [ "$cache" = on ]; then
   vols="${prefix}cache-${class}"
   main="${prefix}cache-main"
-  # v7: a pr or mq volume that is still empty starts from main's (read-only
+  # v8: a pr or mq volume that is empty or nearly empty (under SEED_MIN_KIB
+  # and under a quarter of main's, by du -sk) starts from main's (read-only
   # here); main's is never mounted writable by another class.
   seed=
   if [ "$class" != main ]; then
-    seed="for k in gobuild golangci gomod; do [ -n \"\$(ls -A /c/\$k 2>/dev/null)\" ] || [ ! -d /m/\$k ] || cp -a /m/\$k/. /c/\$k/ 2>/dev/null || true; done; "
+    seed="for k in gobuild golangci gomod; do [ -d /m/\$k ] || continue; c=\$(du -sk /c/\$k 2>/dev/null | cut -f1); m=\$(du -sk /m/\$k 2>/dev/null | cut -f1); c=\${c:-0}; m=\${m:-0}; if [ -n \"\$(ls -A /c/\$k 2>/dev/null)\" ]; then [ \"\$c\" -lt $SEED_MIN_KIB ] && [ \$((c * 4)) -lt \"\$m\" ] || continue; fi; cp -a /m/\$k/. /c/\$k/ 2>/dev/null || true; done; "
   fi
   margs=()
   if [ -n "$seed" ]; then
