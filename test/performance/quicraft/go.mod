@@ -1,6 +1,6 @@
 module github.com/jeremyhahn/go-quicraft/test/performance/quicraft
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/jeremyhahn/go-quicraft v1.0.0-rc.2
