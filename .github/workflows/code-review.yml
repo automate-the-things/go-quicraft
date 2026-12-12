@@ -1515,6 +1515,7 @@ jobs:
       && 'Code Review (codex)' || 'Codex review' }}
     needs: [scope, runner]
     # Notes moved to CHANGELOG-code-review.md (v5.20.0, inline notes: review).
+    # LOCAL (go-quicraft): no scope-skip term here: every workflow-only change takes a review round (test/buildgates/code_review_scope_test.go).
     if: >-
       !cancelled()
       && github.event.pull_request.draft != true
@@ -1543,7 +1544,6 @@ jobs:
       || (contains(github.event.pull_request.labels.*.name, 'code-review')
       && contains(github.event.pull_request.labels.*.name, 'task:ready')
       && !contains(github.event.pull_request.labels.*.name, 'task:in-progress')
-      && needs.scope.outputs.skip != 'true'
       && (needs.scope.outputs.row == 'true' || needs.scope.outputs.code == 'false')))))
     # Notes moved to CHANGELOG-code-review.md (v5.20.0, inline notes: review).
     concurrency:
@@ -2148,6 +2148,7 @@ jobs:
 
       - name: Check the container, the request, the head and any standing verdict
         id: guard
+        # LOCAL (go-quicraft): no scope-skip term here: every workflow-only change takes a review (test/buildgates/code_review_scope_test.go).
         if: >-
           github.event.pull_request.state == 'open'
           && github.event.action != 'edited'
@@ -2164,7 +2165,6 @@ jobs:
           || (contains(github.event.pull_request.labels.*.name, 'code-review')
           && contains(github.event.pull_request.labels.*.name, 'task:ready')
           && !contains(github.event.pull_request.labels.*.name, 'task:in-progress')
-          && (steps.scope.outputs.skip || needs.scope.outputs.skip) != 'true'
           && (steps.code.outputs.config || needs.scope.outputs.config) != 'true'
           && ((steps.code.outputs.row || needs.scope.outputs.row) == 'true'
           || (steps.code.outputs.code || needs.scope.outputs.code) == 'false')))
