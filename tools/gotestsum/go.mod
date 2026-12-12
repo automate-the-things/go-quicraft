@@ -1,6 +1,6 @@
 module github.com/jeremyhahn/go-quicraft/tools/gotestsum
 
-go 1.27.4
+go 1.27.5
 
 tool gotest.tools/gotestsum
 
