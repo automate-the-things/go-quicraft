@@ -6960,6 +6960,8 @@ jobs:
   # added passes; when they cannot be read, the event's labels are used with
   # a ::warning. pull_request has no `labeled` type (v1.25.4), so a label
   # takes effect on the next push or a rerun of this job.
+  # LOCAL: a pull request dependabot[bot] opens is exempt (ROW_EXEMPT_AUTHORS):
+  # a dependency bump names no SPEC row; the login comes from the event.
   # LOCAL: a successful lookup replaces the event's labels, so a label
   # removed since the event no longer exempts the pull request (R13).
   # test/buildgates/testdata/row-job-tests.py holds the cases.
@@ -6976,6 +6978,7 @@ jobs:
     env:
       ROW_EXEMPT_LABELS: 'ci main-fix std'   # space-separated; CUSTOMIZE only by Tenant Agent order
       ROW_EXEMPT_BRANCHES: 'merge-train/'    # space-separated branch prefixes
+      ROW_EXEMPT_AUTHORS: 'dependabot[bot]'  # LOCAL: a dependency bump names no SPEC row; space-separated pull request author logins
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -6986,6 +6989,7 @@ jobs:
       - name: Row check (one SPEC row per pull request)
         env:
           HEAD_REF: ${{ github.head_ref }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}   # LOCAL: ROW_EXEMPT_AUTHORS
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EVENT_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           LABELS_URL: ${{ github.api_url }}/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/labels?per_page=100
@@ -7021,6 +7025,10 @@ jobs:
               if head.startswith(p):
                   print(f"Row: exempt branch prefix '{p}'; no row is required")
                   sys.exit(0)
+          author = os.environ.get("PR_AUTHOR", "")  # LOCAL: the pull request's author, read from the event
+          if author and author in set(os.environ.get("ROW_EXEMPT_AUTHORS", "").split()):  # LOCAL
+              print(f"Row: exempt author '{author}'; no row is required")  # LOCAL
+              sys.exit(0)  # LOCAL
           m = re.match(r"row/(\d+)-", head)
           if not m:
               print(f"::error::Row: head branch '{head}' is not row/<n>-* and the pull request carries none of the labels {' '.join(sorted(exempt))}; {rule}")
