@@ -43,6 +43,10 @@ import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOW = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
+# v5.20.0: the version history ships beside the workflow (CHANGELOG-code-review.md);
+# the header checks read the header and it, in that order.
+_CL = WORKFLOW.parent / "CHANGELOG-code-review.md"
+CHANGELOG = _CL.read_text().split("```text\n", 1)[-1].rsplit("```", 1)[0] if _CL.is_file() else ""
 
 
 # v5.19.0 (Tenant review B1): the head approval's env, HEAD_APPROVAL_JQ and
@@ -56,6 +60,9 @@ def head_env(src):
         out[k] = m.group(1) if m else ""
     # v5.19.0: no repository list here (code-review-v5190-tests.py tests the reader).
     out["SENSITIVE_REPO_PATHS"] = ""
+    # v5.20.1: skip_cause, which both gates eval (CR_SKIP_SH in the workflow env).
+    m = re.search(r"\n  CR_SKIP_SH: \|\n((?:    [^\n]*\n|\n)+?)(?=  \S|\S)", src)
+    out["CR_SKIP_SH"] = "".join(l[4:] + "\n" for l in m.group(1).split("\n")) if m else ""
     out["SENSITIVE_REPO_SH"] = "cr_repo_paths() { SENSITIVE_REPO_PATHS=; export SENSITIVE_REPO_PATHS; }"
     return out
 
@@ -206,13 +213,8 @@ def marker(head, p, x, rnd):
 def section_v(src):
     m = re.match(r"# code-review-template: v5\.(14\.(\d+)|(1[5-9]|[2-9]\d)\.\d+) ", src)
     check(m is not None and (m.group(2) is None or int(m.group(2)) >= 5), "V1 line 1 is v5.14.5 or later")
-    head = src.split("\njobs:\n", 1)[0]
-    # v5.19.0 moved the v5.14.5 entry to README.md's code-review.yml changelog.
-    _readme = HERE.parent / "README.md"
-    head += _readme.read_text().partition("\n## code-review.yml changelog\n")[2] if _readme.is_file() else ""
-    # LOCAL (go-quicraft): no README.md beside these suites; the entry is in the handbook's.
-    if _readme.is_file():
-        check("\n# v5.14.5 (" in head and "code-review-v5145-tests.py" in head, "V2 the header has the v5.14.5 changelog entry")
+    head = src.split("\njobs:\n", 1)[0] + "\n" + CHANGELOG
+    check("\n# v5.14.5 (" in head and "code-review-v5145-tests.py" in head, "V2 the header has the v5.14.5 changelog entry")
 
 
 def round_block(src):

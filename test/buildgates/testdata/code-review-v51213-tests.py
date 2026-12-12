@@ -324,8 +324,9 @@ def job_problems(src):
                 bad.append(f"a ready PR's {action} does not run {j}")
     ran = simulate(jobs, context("labeled", False, ("code-review", "task:ready", "agent:opencode"),
                                  "agent:opencode", GITEA, "opencode"), src)
-    if not ran.get("review-opencode"):
-        bad.append("a ready PR's labeled agent:opencode on Gitea does not run review-opencode")
+    # v5.20.0 (ruling 1900): no GPU job without the route; Gitea has no route.
+    if ran.get("review-opencode"):
+        bad.append("a ready PR's labeled agent:opencode on Gitea runs review-opencode (ruling 1900: no GPU job without the route)")
     return bad
 
 

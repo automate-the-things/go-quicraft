@@ -292,7 +292,9 @@ def main():
     # V
     check(re.match(r"# code-review-template: v5\.(1[3-9]|[2-9]\d)\.\d+ ", src) is not None, "V1 line 1 is v5.13.0 or later")
     head = src.split("\njobs:\n", 1)[0]
-    check("\n# v5.13.0 (2026-11-30, Tenant Agent order 21:20Z" in head, "V2 the header has the v5.13.0 entry")
+    # v5.20.0: the entry is in CHANGELOG-code-review.md, beside the workflow.
+    cl = workflow.parent / "CHANGELOG-code-review.md"
+    check("\n# v5.13.0 (2026-11-30, Tenant Agent order 21:20Z" in head + (cl.read_text() if cl.is_file() else ""), "V2 the header has the v5.13.0 entry")
 
     # L
     bad, n = layout_problems(ev, src)
@@ -324,7 +326,7 @@ def main():
           "L9 the codex job's if: never a draft, never a fork head, never in a cancelled run")
     ctx = context("labeled", False, ("code-review", "task:ready", "agent:opencode"), "agent:opencode", GITEA)
     ran = simulate(ev, jobs_of(src), ctx)
-    check(ran["review"] and ran["review-opencode"], "L10 agent:opencode on Gitea still runs review-opencode")
+    check(ran["review"] and not ran["review-opencode"], "L10 agent:opencode on Gitea runs the review, and no GPU job (ruling 1900)")
 
     # F
     for j, s in FOLDED:
