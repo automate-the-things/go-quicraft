@@ -3730,7 +3730,7 @@ jobs:
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
           sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
-          find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
+          find "$CI_GO_CACHE_DIR" -path "$CI_GO_CACHE_DIR/gomod" -prune -o -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -exec rm -f {} +   # LOCAL (#1442): never age-prune the module cache (gomod/); a partly pruned module dir looks complete to Go
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
             echo "::warning title=go-cache::the Go cache is $mb MB, over CI_GO_CACHE_MAX_MB ($CI_GO_CACHE_MAX_MB); not saved"
@@ -4070,7 +4070,7 @@ jobs:
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
           sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
-          find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
+          find "$CI_GO_CACHE_DIR" -path "$CI_GO_CACHE_DIR/gomod" -prune -o -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -exec rm -f {} +   # LOCAL (#1442): never age-prune the module cache (gomod/); a partly pruned module dir looks complete to Go
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
             echo "::warning title=go-cache::the Go cache is $mb MB, over CI_GO_CACHE_MAX_MB ($CI_GO_CACHE_MAX_MB); not saved"
@@ -4314,7 +4314,7 @@ jobs:
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
           sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
-          find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
+          find "$CI_GO_CACHE_DIR" -path "$CI_GO_CACHE_DIR/gomod" -prune -o -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -exec rm -f {} +   # LOCAL (#1442): never age-prune the module cache (gomod/); a partly pruned module dir looks complete to Go
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
             echo "::warning title=go-cache::the Go cache is $mb MB, over CI_GO_CACHE_MAX_MB ($CI_GO_CACHE_MAX_MB); not saved"
@@ -5719,7 +5719,7 @@ jobs:
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
           sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
-          find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
+          find "$CI_GO_CACHE_DIR" -path "$CI_GO_CACHE_DIR/gomod" -prune -o -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -exec rm -f {} +   # LOCAL (#1442): never age-prune the module cache (gomod/); a partly pruned module dir looks complete to Go
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
             echo "::warning title=go-cache::the Go cache is $mb MB, over CI_GO_CACHE_MAX_MB ($CI_GO_CACHE_MAX_MB); not saved"
@@ -6009,7 +6009,7 @@ jobs:
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
           sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
-          find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
+          find "$CI_GO_CACHE_DIR" -path "$CI_GO_CACHE_DIR/gomod" -prune -o -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -exec rm -f {} +   # LOCAL (#1442): never age-prune the module cache (gomod/); a partly pruned module dir looks complete to Go
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
             echo "::warning title=go-cache::the Go cache is $mb MB, over CI_GO_CACHE_MAX_MB ($CI_GO_CACHE_MAX_MB); not saved"
@@ -6209,7 +6209,7 @@ jobs:
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
           sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
-          find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
+          find "$CI_GO_CACHE_DIR" -path "$CI_GO_CACHE_DIR/gomod" -prune -o -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -exec rm -f {} +   # LOCAL (#1442): never age-prune the module cache (gomod/); a partly pruned module dir looks complete to Go
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
             echo "::warning title=go-cache::the Go cache is $mb MB, over CI_GO_CACHE_MAX_MB ($CI_GO_CACHE_MAX_MB); not saved"
@@ -6438,7 +6438,7 @@ jobs:
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
           sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
-          find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
+          find "$CI_GO_CACHE_DIR" -path "$CI_GO_CACHE_DIR/gomod" -prune -o -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -exec rm -f {} +   # LOCAL (#1442): never age-prune the module cache (gomod/); a partly pruned module dir looks complete to Go
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
             echo "::warning title=go-cache::the Go cache is $mb MB, over CI_GO_CACHE_MAX_MB ($CI_GO_CACHE_MAX_MB); not saved"
@@ -6652,7 +6652,7 @@ jobs:
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
           sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
-          find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
+          find "$CI_GO_CACHE_DIR" -path "$CI_GO_CACHE_DIR/gomod" -prune -o -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -exec rm -f {} +   # LOCAL (#1442): never age-prune the module cache (gomod/); a partly pruned module dir looks complete to Go
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
             echo "::warning title=go-cache::the Go cache is $mb MB, over CI_GO_CACHE_MAX_MB ($CI_GO_CACHE_MAX_MB); not saved"
@@ -6871,7 +6871,7 @@ jobs:
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$CI_GO_CACHE_DIR"
           sudo chmod -R u+w "$CI_GO_CACHE_DIR"   # LOCAL (#1432): Go stores module dirs read-only; find -delete needs write on the dir
-          find "$CI_GO_CACHE_DIR" -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -delete
+          find "$CI_GO_CACHE_DIR" -path "$CI_GO_CACHE_DIR/gomod" -prune -o -type f ! -newermt "@$((GO_CACHE_T0 - 7200))" -exec rm -f {} +   # LOCAL (#1442): never age-prune the module cache (gomod/); a partly pruned module dir looks complete to Go
           mb=$(du -sm "$CI_GO_CACHE_DIR" | cut -f1)
           if [ "$mb" -gt "$CI_GO_CACHE_MAX_MB" ]; then
             echo "::warning title=go-cache::the Go cache is $mb MB, over CI_GO_CACHE_MAX_MB ($CI_GO_CACHE_MAX_MB); not saved"
