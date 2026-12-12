@@ -27,6 +27,10 @@ import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOW = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
+# v5.20.0: the version history ships beside the workflow (CHANGELOG-code-review.md);
+# the header checks read the header and it, in that order.
+_CL = WORKFLOW.parent / "CHANGELOG-code-review.md"
+CHANGELOG = _CL.read_text().split("```text\n", 1)[-1].rsplit("```", 1)[0] if _CL.is_file() else ""
 README = HERE.parent / "README.md"
 CEILING = 480_000
 FAILS = []
@@ -101,7 +105,7 @@ SLEEP = "#!/bin/bash\necho \"$1\" >> \"$STUB/sleeps\"\n"
 def section_v(src):
     check(re.match(r"# code-review-template: v5\.(16\.([1-9]|\d\d+)|(1[7-9]|[2-9]\d)\.\d+) --", src) is not None,
           "V1 line 1 is v5.16.1 or later")
-    head = src.split("\njobs:\n", 1)[0]
+    head = src.split("\njobs:\n", 1)[0] + "\n" + CHANGELOG
     check("\n# v5.16.1 (2026-12-05, Tenant Agent order 13:34Z)" in head and "code-review-v5161-tests.py" in head,
           "V2 the header has the v5.16.1 entry and names this suite")
 
@@ -185,12 +189,10 @@ def section_z(oc):
 def section_s(src):
     size = len(src.encode())
     check(size <= CEILING, f"S1 the workflow is {size} bytes, at most {CEILING}")
-    if README.is_file() and HERE.parent.parts[-3:] == ("software", "templates", "github-actions"):
-        rd = README.read_text()
-        check("\n## code-review.yml changelog\n" in rd and "\n# v2, changed from v1 (the trusted-firmware pilot):" in rd,
-              "S2 README.md holds the moved changelog")
-    else:
-        print("skip S2: not the handbook's template directory (a repository's copy)")
+    # v5.20.0: the moved changelog is CHANGELOG-code-review.md, beside the workflow in the
+    # handbook and in a repository alike.
+    check("\n# v2, changed from v1 (the trusted-firmware pilot):" in CHANGELOG,
+          "S2 CHANGELOG-code-review.md beside the workflow holds the moved changelog")
 
 
 def main():

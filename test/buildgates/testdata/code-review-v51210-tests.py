@@ -40,6 +40,10 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOW = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
+# v5.20.0: the version history ships beside the workflow (CHANGELOG-code-review.md);
+# the header checks read the header and it, in that order.
+_CL = WORKFLOW.parent / "CHANGELOG-code-review.md"
+CHANGELOG = _CL.read_text().split("```text\n", 1)[-1].rsplit("```", 1)[0] if _CL.is_file() else ""
 _ENV = WORKFLOW.read_text()
 NON_CODE = re.search(r"\n  NON_CODE_PATHS: '([^']*)'\n", _ENV).group(1)
 ROW_BRANCH = re.search(r"\n  ROW_BRANCH: '([^']*)'\n", _ENV).group(1)
@@ -413,6 +417,9 @@ def main():
     # required check for an absent runner last.
     if re.search(r"^# code-review-template: v5\.(19|[2-9]\d)\.\d+\b", src, re.M) is not None:
         known = known[:2] + ["runner"] + known[2:] + ["norunner"]
+    # v5.20.3: the API-only status job of the codex review, before the queue job.
+    if re.search(r"^# code-review-template: v5\.(20\.([3-9]|\d\d)|2[1-9]\.\d+|[3-9]\d\.\d+)\b", src, re.M) is not None:
+        known.insert(known.index("queue"), "review-status")
     check(ids == known, f"S1 the jobs are the known ({ids})")
     # v5.13.0: the review job keeps v5.12.9's `if:` on Gitea, after
     # needs.scope.result; the hosted gate runs for a fork head or on Gitea.
@@ -426,7 +433,9 @@ def main():
     if v51211:
         print("skip S2 scope's if keeps v5.12.9's shared condition (v5.12.11: code-review-v51211-tests.py)")
     hosted = ("\n&& (github.server_url != 'https://github.com'"
-              "\n|| github.event.pull_request.head.repo.full_name != github.repository)") if v5130 else ""
+              "\n|| github.event.pull_request.head.repo.full_name != github.repository"
+              + ("\n|| needs.runner.outputs.route == 'claude')" if re.search(r"^# code-review-template: v5\.([2-9]\d)\.\d+\b", src, re.M) is not None else ")")) if v5130 else ""
+    # v5.20.0 (B2): and the Claude route, where the gate carries the required check.
     # v5.14.0: never on merge_group, ahead of the draft clause.
     mg = "github.event_name != 'merge_group'\n&& " if re.search(r"^# code-review-template: v5\.(1[4-9]|[2-9]\d)\.\d+\b", src, re.M) is not None else ""
     # v5.14.7 to v5.15.1: an `unlabeled` event ran the gate only when
@@ -445,7 +454,7 @@ def main():
           and "failure|cancelled) fail" in gate_steps
           and '"$REVIEW_RESULT" = skipped' not in gate_steps and '"$SCOPE_RESULT" = skipped' not in gate_steps,
           "S6 the verdict step fails only on a failed review or a failed/cancelled scope, never on a skip")
-    check("\n# v5.12.10 (2026-11-21" in src, "S7 the header has the v5.12.10 entry")
+    check("\n# v5.12.10 (2026-11-21" in src + CHANGELOG, "S7 the header has the v5.12.10 entry")
     sel = handoff_select(src)
     check('.name == "Code Review (codex)"' in sel, "S8 the handoff selects the gate by its required name")
 
