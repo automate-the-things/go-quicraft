@@ -1,6 +1,6 @@
 # Builds and runs the QuicRaft vs Dragonboat benchmark from the repository root, e.g. make perf-run PERF_PROFILE=<name> PERF_SYSTEMS=quicraft,dragonboat.
 
-FROM golang:1.27.4 AS builder
+FROM golang:1.27.5 AS builder
 
 WORKDIR /build
 
