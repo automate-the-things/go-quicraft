@@ -9,6 +9,24 @@ workflow. The workflow's own header keeps only the current version and what a
 reader needs to act. The text of each entry is as it was in the header.
 
 ```text
+# v5.20.5 (Tenant order): THE CODEX JOB RUNS ONLY ON A ROUND OR CARRY EVENT.
+# On GitHub the review job (the codex runner) runs only on ready_for_review,
+# synchronize (the same-patch carry), `labeled` code-review and `unlabeled`
+# needs-owner. Every other event runs the hosted scope job and gate alone,
+# the gate as `Code Review (codex)`, with the same rules and result. Who may
+# approve, the round limit and the verdict rules are unchanged. Tests:
+# code-review-v5200-tests.py (E).
+#
+# v5.20.4 (Tenant order): ON THE CLAUDE ROUTE, A MOVED HEAD IS RE-REVIEWED. The
+# norunner step drops $REVIEWER's change request filed on an older head before
+# cr_head_approval reads the reviews, so a push after that reviewer's change
+# request takes a new round on the current head, as on the Codex path.
+# $REVIEWER's change request on the current head, and any other approver's
+# change request on any head, still refuse a round until that login approves
+# or the review is dismissed. The gates and the queue job are unchanged.
+# Tests: code-review-v5200-tests.py (N). The v5.20.3 entry is in the
+# changelog.
+#
 # v5.20.3 (ruling 1900, no silent pull request failure): THE CODEX STATUS
 # COMMENT LEAVES THE JOB THAT CHECKS OUT THE HEAD. The codex job's
 # review-status:codex comment moves to a new API-only job, review-status
