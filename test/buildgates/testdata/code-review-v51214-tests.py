@@ -49,6 +49,17 @@ REPO = "o/r"
 NO_CODE_BODY = "No code changed; code review not required."
 
 
+def v5205(src):
+    """v5.20.5 (Tenant order): on GitHub the codex job runs only on a round or carry event."""
+    m = re.search(r"^# code-review-template: v5\.(\d+)\.(\d+)\b", src, re.M)
+    return m is not None and (int(m.group(1)), int(m.group(2))) >= (20, 5)
+
+
+NOROUND = ("\n|| !(github.event.action == 'ready_for_review' || github.event.action == 'synchronize'"
+           "\n|| (github.event.action == 'labeled' && github.event.label.name == 'code-review')"
+           "\n|| (github.event.action == 'unlabeled' && github.event.label.name == 'needs-owner')))")
+
+
 def fatal(msg):
     print(f"FATAL: {msg}")
     sys.exit(9)
@@ -460,7 +471,9 @@ def main():
 
     # J
     ready = ("code-review", "task:ready")
-    check(review_runs(src, context("opened", (), "false", "false")), "J1 a non-code PR runs the review job without labels")
+    # v5.20.5: on GitHub an opened event runs no codex job; ready_for_review stands in.
+    check(review_runs(src, context("ready_for_review" if v5205(src) else "opened", (), "false", "false")),
+          "J1 a non-code PR runs the review job without labels")
     check(not review_runs(src, context("opened", (), "false", "false", draft=True)), "J2 a non-code draft does not")
     check(not review_runs(src, context("opened", ready, "true", "false")), "J3 a code PR off a row branch does not")
     check(review_runs(src, context("synchronize", ready, "true", "true")), "J4 a labelled code row PR does")

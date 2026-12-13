@@ -70,6 +70,17 @@ HOLDS = ("needs-owner", "needs-coordinator")
 GATE = SHARED[:-1] + "".join(f"\n|| github.event.label.name == '{h}'" for h in HOLDS) + ")"
 
 
+def v5205(src):
+    """v5.20.5 (Tenant order): on GitHub the codex job runs only on a round or carry event."""
+    m = re.search(r"^# code-review-template: v5\.(\d+)\.(\d+)\b", src, re.M)
+    return m is not None and (int(m.group(1)), int(m.group(2))) >= (20, 5)
+
+
+NOROUND = ("\n|| !(github.event.action == 'ready_for_review' || github.event.action == 'synchronize'"
+           "\n|| (github.event.action == 'labeled' && github.event.label.name == 'code-review')"
+           "\n|| (github.event.action == 'unlabeled' && github.event.label.name == 'needs-owner')))")
+
+
 def fatal(msg):
     print(f"FATAL: {msg}")
     sys.exit(9)
@@ -436,6 +447,9 @@ def main():
               "\n|| github.event.pull_request.head.repo.full_name != github.repository"
               + ("\n|| needs.runner.outputs.route == 'claude')" if re.search(r"^# code-review-template: v5\.([2-9]\d)\.\d+\b", src, re.M) is not None else ")")) if v5130 else ""
     # v5.20.0 (B2): and the Claude route, where the gate carries the required check.
+    # v5.20.5: and, on GitHub, every event that is not a round or carry.
+    if v5205(src):
+        hosted = hosted[:-1] + NOROUND
     # v5.14.0: never on merge_group, ahead of the draft clause.
     mg = "github.event_name != 'merge_group'\n&& " if re.search(r"^# code-review-template: v5\.(1[4-9]|[2-9]\d)\.\d+\b", src, re.M) is not None else ""
     # v5.14.7 to v5.15.1: an `unlabeled` event ran the gate only when
@@ -491,7 +505,9 @@ def main():
     # P. The P1 scenario.
     r1 = context("opened", False, ("code-review", "task:ready"))
     ran1 = simulate(jobs, r1)
-    check(ran1["review"] and ran1["gate"], "P1 R1 (opened) reviews and gates")
+    # v5.20.5: an opened event starts no round (v5.18.0), so the hosted scope and gate carry it.
+    check((ran1["scope"] and ran1["gate"] and not ran1["review"]) if v5205(src) else (ran1["review"] and ran1["gate"]),
+          "P1 R1 (opened) reviews and gates" + (" (v5.20.5: the hosted scope and gate)" if v5205(src) else ""))
     # v5.15.2 (go-xkms PR #2518, Codex round 4 P1): R2 again as the removal of a
     # label other than needs-owner; the newest suite still carries the
     # required check, as for an unrelated `labeled` event.

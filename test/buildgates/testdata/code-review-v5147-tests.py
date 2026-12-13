@@ -737,6 +737,8 @@ def section_u(src, v, ev):
           f"U3 needs-owner removed on a fork head: the hosted scope job and gate run ({ran})")
     ran, folded, did, names = outcome("needs-owner", ready, server=v.GITEA)
     check(ran["scope"] and ran["review"] and ran["gate"], f"U3 needs-owner removed on Gitea: scope, review and gate run ({ran})")
+    m = re.search(r"^# code-review-template: v5\.(\d+)\.(\d+)\b", src, re.M)
+    v5205 = m is not None and (int(m.group(1)), int(m.group(2))) >= (20, 5)
     for label in ("ci", "dept:software", "task:in-progress", "code-review", "needs-coordinator", "agent:opencode"):
         for fork in (False, True):
             for server in (v.GH, v.GITEA):
@@ -745,7 +747,12 @@ def section_u(src, v, ev):
                 # required check as an API-only gate; only needs-owner
                 # starts a review round.
                 where = f"{label} removed ({'fork' if fork else 'same repository'}, {'GitHub' if server == v.GH else 'Gitea'})"
-                if server == v.GH and not fork:
+                if server == v.GH and not fork and v5205:
+                    # v5.20.5 (Tenant order): no codex job on an event that starts no
+                    # round or carry; the hosted gate alone carries the required check.
+                    check(not ran["review"] and ran["gate"] and names["gate"] == REQUIRED,
+                          f"U4 {where}: the hosted gate alone runs as {REQUIRED}, no codex job (v5.20.5) ({ran}, {names})")
+                elif server == v.GH and not fork:
                     check(ran["review"] and did and names["review"] == REQUIRED and folded["gate"] and not folded["review"]
                           and not ran["scope"] and not ran["gate"],
                           f"U4 {where}: the codex job runs as {REQUIRED} with the gate steps only, no guard or review ({ran}, {folded})")
