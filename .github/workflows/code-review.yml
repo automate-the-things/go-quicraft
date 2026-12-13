@@ -1,4 +1,4 @@
-# code-review-template: v5.20.3 -- the code review in Gitea or GitHub CI for a pull request
+# code-review-template: v5.20.5 -- the code review in Gitea or GitHub CI for a pull request
 # that carries `code-review` and `task:ready`, routed by its labels through
 # route-labels (labels.md §2). Codex on the `codex` runner reviews every
 # such PR (v5.17.0, owner ruling 1856: the GPU host is out of the CI review
@@ -40,16 +40,14 @@
 #                             approval of the head too (extend only;
 #                             HEAD_APPROVAL_JQ)
 #
-# v5.20.3 (ruling 1900, no silent pull request failure): THE CODEX STATUS
-# COMMENT LEAVES THE JOB THAT CHECKS OUT THE HEAD. The codex job's
-# review-status:codex comment moves to a new API-only job, review-status
-# (Codex review status): no checkout, pull-requests: write alone, the review
-# job's skip, guard outcome and result as its inputs, run on any result of
-# the review job, so a skip=, or a failed or cancelled review before Codex
-# ran, is said on the PR. The review job loses issues: write (GitHub refused
-# it the comment anyway: HTTP 403) and holds no scope that can comment.
-# Tests: code-review-v5200-tests.py (P, X). The v5.20.2 entry is in the
-# changelog.
+# v5.20.5 (Tenant order): THE CODEX JOB RUNS ONLY ON A ROUND OR CARRY EVENT.
+# On GitHub the review job (the codex runner) runs only on ready_for_review,
+# synchronize (the same-patch carry), `labeled` code-review and `unlabeled`
+# needs-owner. Every other event runs the hosted scope job and gate alone,
+# the gate as `Code Review (codex)`, with the same rules and result. Who may
+# approve, the round limit and the verdict rules are unchanged. Tests:
+# code-review-v5200-tests.py (E).
+# The v5.20.4 entry is in the changelog.
 #
 # CHANGELOG-code-review.md, beside this file (the handbook's
 # software/templates/github-actions/, a repository's .github/workflows/),
@@ -844,7 +842,10 @@ jobs:
       && github.event.pull_request.state == 'open'
       && (github.server_url != 'https://github.com'
       || github.event.pull_request.head.repo.full_name != github.repository
-      || needs.runner.outputs.route == 'claude')
+      || needs.runner.outputs.route == 'claude'
+      || !(github.event.action == 'ready_for_review' || github.event.action == 'synchronize'
+      || (github.event.action == 'labeled' && github.event.label.name == 'code-review')
+      || (github.event.action == 'unlabeled' && github.event.label.name == 'needs-owner')))
     runs-on: ubuntu-latest
     # The guard's python runs at most 240 s (its timeout -k 10 240).
     timeout-minutes: 10
@@ -1425,7 +1426,7 @@ jobs:
           jq -r '"reviewer=\(.reviewer)", "gpu=\(.gpu)", "keep=\(.keep | tojson)", "codex_model=\(.codex_model)",
                  "claude_model=\(.claude_model)", "claude_effort=\(.claude_effort)", "account=\(.account)"' <<<"$r" >> "$GITHUB_OUTPUT"
           line=$(jq -r '"Review route: \(.reviewer)" + (if .reviewer == "claude" then " (\(.claude_model), effort \(if .claude_effort == "" then "the executor'"'"'s" else .claude_effort end), account \(if .account == "" then "the pool'"'"'s pick" else .account end); a deep, complex or sensitive change is raised)" else "" end)
-                        + (if .gpu then ", and the advisory GPU review" else "" end) + " (code-review.yml v5.20.3)."' <<<"$r")
+                        + (if .gpu then ", and the advisory GPU review" else "" end) + " (code-review.yml v5.20.5)."' <<<"$r")
           echo "$line"; echo "$line" >> "$GITHUB_STEP_SUMMARY"
           jq -r '.notes[] | "::warning::Review route: \(.)"' <<<"$r"
           [ -n "$pr" ] || exit 0
@@ -1512,6 +1513,9 @@ jobs:
       && github.event.pull_request.draft != true
       && github.event.pull_request.head.repo.full_name == github.repository
       && needs.runner.outputs.route != 'claude'
+      && (github.event.action == 'ready_for_review' || github.event.action == 'synchronize'
+      || (github.event.action == 'labeled' && github.event.label.name == 'code-review')
+      || (github.event.action == 'unlabeled' && github.event.label.name == 'needs-owner'))
       && 'Code Review (codex)' || 'Codex review' }}
     needs: [scope, runner]
     # Notes moved to CHANGELOG-code-review.md (v5.20.0, inline notes: review).
@@ -1521,6 +1525,10 @@ jobs:
       && github.event.pull_request.draft != true
       && github.event.pull_request.head.repo.full_name == github.repository
       && needs.runner.outputs.route != 'claude'
+      && (github.server_url != 'https://github.com'
+      || github.event.action == 'ready_for_review' || github.event.action == 'synchronize'
+      || (github.event.action == 'labeled' && github.event.label.name == 'code-review')
+      || (github.event.action == 'unlabeled' && github.event.label.name == 'needs-owner'))
       && (github.server_url == 'https://github.com'
       || (needs.scope.result == 'success'
       && github.event.pull_request.draft != true
@@ -5912,7 +5920,10 @@ jobs:
       && github.event.pull_request.draft != true
       && (github.server_url != 'https://github.com'
       || github.event.pull_request.head.repo.full_name != github.repository
-      || needs.runner.outputs.route == 'claude')
+      || needs.runner.outputs.route == 'claude'
+      || !(github.event.action == 'ready_for_review' || github.event.action == 'synchronize'
+      || (github.event.action == 'labeled' && github.event.label.name == 'code-review')
+      || (github.event.action == 'unlabeled' && github.event.label.name == 'needs-owner')))
       && 'Code Review (codex)' || 'Code Review (not requested)' }}
     # v5.20.0 (B2): on the Claude route too, so the required check is this gate's rules exactly.
     needs: [scope, review, runner]
@@ -5924,7 +5935,10 @@ jobs:
       && github.event.pull_request.draft != true
       && (github.server_url != 'https://github.com'
       || github.event.pull_request.head.repo.full_name != github.repository
-      || needs.runner.outputs.route == 'claude')
+      || needs.runner.outputs.route == 'claude'
+      || !(github.event.action == 'ready_for_review' || github.event.action == 'synchronize'
+      || (github.event.action == 'labeled' && github.event.label.name == 'code-review')
+      || (github.event.action == 'unlabeled' && github.event.label.name == 'needs-owner')))
     # v5.12.2: one gate per head. A newer event's gate cancels an older one,
     # which no longer holds a hosted runner in the twin wait; the newest
     # gate's check is the head's `Code Review (codex)`.
@@ -6778,7 +6792,7 @@ jobs:
             *:) t="the Codex review job ended ${REVIEW_RESULT:-unknown} before Codex ran, so there is no verdict: the run says why ($RUN_URL); add code-review again to retry" ;;
             *) t=$(skip_cause "$GUARD_SKIP") ;;
           esac
-          cr_notice codex "Codex review of \`$EVENT_SHA\`, no round run: $t (code-review.yml v5.20.3)"
+          cr_notice codex "Codex review of \`$EVENT_SHA\`, no round run: $t (code-review.yml v5.20.5)"
 
   # v5.14.0 (header): THE MERGE QUEUE'S `Code Review (codex)`. merge_group
   # only; no review runs here. The queued PR's live state and its standing
@@ -7088,7 +7102,7 @@ jobs:
           shopt -s inherit_errexit
           eval "$CR_NOTICE_SH"; eval "$CR_FALLBACK_SH"
           fbn=''  # v5.20.1 (N2, N3): the fallback markers cr_fallback ignored, said with the outcome
-          fail() { cr_notice claude "Claude review of \`$EVENT_SHA\`: $*$fbn (code-review.yml v5.20.3)"; echo "::error::Code Review (claude route): $*" >&2; exit 3; }
+          fail() { cr_notice claude "Claude review of \`$EVENT_SHA\`: $*$fbn (code-review.yml v5.20.5)"; echo "::error::Code Review (claude route): $*" >&2; exit 3; }
           [ -n "$REVIEWER" ] || fail "CODEX_REVIEWER is not set for this repository"
           [[ $EVENT_SHA =~ ^[0-9a-f]{40}$ && $PR_NUM =~ ^[0-9]+$ ]] || fail "the event names no pull request head"
           # B2: the scope job's decision (the reader the codex job folds in); the gate applies the rest.
@@ -7154,6 +7168,11 @@ jobs:
             fail "cannot read the changed files of PR $PR_NUM"
           holds
           reviews=$(get_all "/pulls/$PR_NUM/reviews?")
+          # v5.20.4: $REVIEWER's change request on an older head is no bar here (its round re-reviews
+          # the head); one on this head, or any other approver's, stands until approved or dismissed.
+          reviews=$(jq -c --arg u "$REVIEWER" --arg s "$EVENT_SHA" '[ .[] | select(((.user.login? // "") | ascii_downcase) != ($u | ascii_downcase)
+                      or ((.state // "") | IN("CHANGES_REQUESTED", "REQUEST_CHANGES") | not) or .dismissed == true or .commit_id == $s) ]' <<<"$reviews") ||
+            fail "cannot read the reviews of PR $PR_NUM"
           author=$(jq -r '.user.login // empty' <<<"$pr")
           [ -n "$author" ] || fail "cannot read the author of PR $PR_NUM"
           # (b) THE HEAD APPROVAL (v5.19.0 B1, B4): cr_head_approval, as in
@@ -7238,7 +7257,7 @@ jobs:
             jq -n --arg m "$m" --arg r "$round" --arg s "$EVENT_SHA" --arg tl "$tail" --arg rl "$rl" --arg b "$because" \
                   --arg t "$([ "$sensitive" = no ] || echo " A sensitive path: the Tenant must approve it too.")" '{body: (
                 "\($m)round=\($r) \($tl) run=\(env.GITHUB_RUN_ID) -->\n\($rl)\nClaude reviews `\($s)` in Codex'"'"'s place because \($b) "
-                + "(code-review-claude.yml); its approval re-runs `Code Review (codex)`.\($t) (code-review.yml v5.20.3)")}' > nr-comment.json
+                + "(code-review-claude.yml); its approval re-runs `Code Review (codex)`.\($t) (code-review.yml v5.20.5)")}' > nr-comment.json
             # v5.20.2: a failed post says why (HTTP 403: this job's token may not comment on a pull request).
             if ! api POST "/issues/$PR_NUM/comments" nr-comment.json >/dev/null; then
               lacks="the answer is not a permission refusal: add code-review again"
@@ -7251,5 +7270,5 @@ jobs:
           jq -n --arg r "$DEFAULT_BRANCH" --arg p "$PR_NUM" --arg h "$EVENT_SHA" '{ref: $r, inputs: {pr: $p, head: $h}}' > nr-dispatch.json
           api POST "/actions/workflows/code-review-claude.yml/dispatches" nr-dispatch.json >/dev/null ||
             fail "Claude reviews ($because), and starting the Claude review failed: run code-review-claude.yml with pr $PR_NUM and head $EVENT_SHA"
-          cr_notice claude "Claude reviews \`$EVENT_SHA\` because $because (code-review-claude.yml, started); its approval re-runs and passes \`Code Review (codex)\`${fbn} (code-review.yml v5.20.3)"
+          cr_notice claude "Claude reviews \`$EVENT_SHA\` because $because (code-review-claude.yml, started); its approval re-runs and passes \`Code Review (codex)\`${fbn} (code-review.yml v5.20.5)"
           echo "::error::$REVIEWER has not approved $EVENT_SHA; Claude reviews it ($because)"; exit 3

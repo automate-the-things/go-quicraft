@@ -222,8 +222,20 @@ def names(ev, src, ctx):
     return out
 
 
+def v5205(src):
+    m = re.search(r"^# code-review-template: v5\.(\d+)\.(\d+)\b", src, re.M)
+    return m is not None and (int(m.group(1)), int(m.group(2))) >= (20, 5)
+
+
+def round_or_carry(action, lab):
+    """v5.20.5 (Tenant order): the events that run the codex job on GitHub."""
+    return (action in ("ready_for_review", "synchronize") or (action, lab) == ("labeled", "code-review")
+            or (action, lab) == ("unlabeled", "needs-owner"))
+
+
 def layout_problems(ev, src):
     jobs = jobs_of(src)
+    gated = v5205(src)
     bad, n = [], 0
     for server, fork, action, draft in itertools.product((GH, GITEA), (False, True), EVENTS, (False, True)):
         for base in ((), ("code-review", "task:ready")):
@@ -243,7 +255,11 @@ def layout_problems(ev, src):
                     bad.append(f"{tag}: {len(required)} jobs that run are named {REQUIRED} ({required})")
                 if fork and ran["review"]:
                     bad.append(f"{tag}: a fork head ran the codex job")
-                if server == GH and not fork:
+                if server == GH and not fork and gated and not round_or_carry(action, lab):
+                    # v5.20.5: no codex job; the hosted scope and gate carry it.
+                    if required != ["gate"] or not ran["scope"] or ran["review"] or ran["supersede"]:
+                        bad.append(f"{tag}: v5.20.5: not the hosted scope and gate alone (required={required}, ran={ran})")
+                elif server == GH and not fork:
                     hosted = [j for j in ("supersede", "scope", "gate") if ran[j]]
                     if required != ["review"] or hosted:
                         bad.append(f"{tag}: the codex job is not the gate alone (required={required}, hosted={hosted})")
@@ -255,7 +271,8 @@ def layout_problems(ev, src):
                         bad.append(f"{tag}: supersede ran={ran['supersede']}, want {sup}")
                 # v5.15.0: review-opencode runs on GitHub too (no server_url
                 # fence); never without the codex job, never for a fork head.
-                if ran["review-opencode"] and (fork or not ran["review"]):
+                # v5.20.5: the codex job no longer runs on every event that may start it.
+                if ran["review-opencode"] and (fork or not (ran["review"] or gated)):
                     bad.append(f"{tag}: review-opencode ran")
     return bad, n
 
@@ -303,6 +320,11 @@ def main():
                    f"({n} cases; {len(bad)} bad: {bad[:2]})")
     ctx = context("labeled", False, ("code-review", "task:ready", "dept:software"), "dept:software")
     nm = names(ev, src, ctx)
+    if v5205(src):
+        check(nm["review"] == "Codex review" and nm["gate"] == REQUIRED,
+              f"L2 GitHub, this repository, an unrelated label (v5.20.5): the hosted gate is {REQUIRED} ({nm})")
+        ctx = context("labeled", False, ("code-review", "task:ready"), "code-review")
+        nm = names(ev, src, ctx)
     check(nm["review"] == REQUIRED and nm["gate"] == NOT_REQUESTED,
           f"L2 GitHub, this repository: the codex job is {REQUIRED}, the skipped hosted gate {NOT_REQUESTED} ({nm})")
     ctx = context("opened", False, (), fork=True)
