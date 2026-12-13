@@ -33,6 +33,7 @@ jobs:
       approved_sha: ${{ steps.approved.outputs.sha }}
     steps:
       - name: Checkout
+        # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Go
@@ -101,6 +102,7 @@ jobs:
     needs: validate
     runs-on: ubuntu-latest
     steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -164,6 +166,7 @@ jobs:
       security-events: write
     runs-on: ubuntu-latest
     steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
 
@@ -229,6 +232,7 @@ jobs:
       security-events: write
     runs-on: ubuntu-latest
     steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Trivy scan (SARIF for code scanning)
@@ -279,6 +283,7 @@ jobs:
     needs: [validate, errfs, fuzz, modules]
     timeout-minutes: 45
     steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -300,6 +305,7 @@ jobs:
     needs: [validate, integration]
     timeout-minutes: 30
     steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -322,6 +328,7 @@ jobs:
     needs: validate
     timeout-minutes: 20
     steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -338,6 +345,7 @@ jobs:
     needs: validate
     timeout-minutes: 45
     steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -364,6 +372,7 @@ jobs:
     needs: validate
     timeout-minutes: 10
     steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -393,6 +402,7 @@ jobs:
           - ./pkg/logdb/waldb
           - ./pkg/seal
     steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -415,6 +425,7 @@ jobs:
     needs: validate
     timeout-minutes: 30
     steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -462,6 +473,7 @@ jobs:
     # Runs the same two suites as ci.yml's contrib-dragonboat job, on the
     # exact tree being tagged.
     steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -493,6 +505,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
+        # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
 
@@ -608,6 +621,7 @@ jobs:
       # This guard must stay immediately before the publish step, with no
       # executable step between: it only covers the window it precedes.
       - name: Create GitHub Release
+        # LOCAL (go-quicraft): softprops/action-gh-release v3.0.5 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ github.ref_name }}
