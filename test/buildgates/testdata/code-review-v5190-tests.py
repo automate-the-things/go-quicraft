@@ -613,7 +613,8 @@ check("W the review job yields its name and runs only when the probe does not re
 # v5.20.0 (B2): on the Claude route the hosted gate carries the required name; norunner never does.
 check("W norunner never carries the required name; the gate does on the Claude route",
       "Code Review (codex)'" not in NORUNNER and "\n    name: Code Review (claude route)\n" in NORUNNER
-      and "|| needs.runner.outputs.route == 'claude')\n      && 'Code Review (codex)' || 'Code Review (not requested)' }}" in job("gate"))
+      and re.search(r"\|\| needs\.runner\.outputs\.route == 'claude'(\n      \|\| !\(github\.event\.action == 'ready_for_review'[^}]*?)?\)\n"
+                    r"      && 'Code Review \(codex\)' \|\| 'Code Review \(not requested\)' }}", job("gate")) is not None)
 for name, text in (("runner", RUNNER), ("norunner", NORUNNER)):
     check(f"W {name} skips merge_group and fork heads",
           "github.event_name != 'merge_group'" in text

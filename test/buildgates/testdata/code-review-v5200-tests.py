@@ -1,7 +1,8 @@
 """Tests for code-review v5.20.0 and code-review-claude.yml v1.3.0 (owner order
 12-09: labels and variables choose the review, with no workflow change), and
 v5.20.1 / v1.3.1 (the security re-review of #253, N1-N5), and v5.20.2 / v1.3.2
-(ruling 1900: a pull request comment needs pull-requests: write).
+(ruling 1900: a pull request comment needs pull-requests: write), and v5.20.5
+(the codex job only on a round or carry event).
 
 Behavioural: REVIEW_ROUTE_JQ is read from the workflow env and run with jq;
 the runner job's route step, the codex guard's label filter, the norunner step
@@ -39,6 +40,11 @@ code-review-v5190-tests.py's stubbed curl (read from that file, not copied).
      what the token lacks, on the summary too; cr_notice says a comment it
      cannot write; a review:claude label on an event that starts no round
      says how to start one
+  E  v5.20.5: the review and gate jobs' if: and name:, evaluated per event:
+     the codex job only on ready_for_review, synchronize, labeled
+     code-review and unlabeled needs-owner; every other event the hosted
+     gate alone as `Code Review (codex)`; the Claude route, forks and Gitea
+     as before
   W  wiring: the jobs' conditions, GPU advisory only, versions, changelog,
      README and conventions
 
@@ -477,6 +483,31 @@ rc, log, p, notes = norunner(reviews=[review(REV, "APPROVED")])
 check("N one counted review per head: an approval of the head passes, nothing starts", rc == 0 and not p, log)
 rc, log, p, notes = norunner(reviews=[review(REV, "CHANGES_REQUESTED")])
 check("N a standing change request: red, no Claude review, said on the PR", rc == 3 and not p and notes and "requested changes" in notes[-1], log)
+# v5.20.4: the reviewer's change request on an older head does not bar a round on the moved head.
+OLD = "b" * 40
+
+
+def on(r, sha=OLD):
+    return dict(r, commit_id=sha)
+
+
+rc, log, p, notes = norunner(reviews=[on(review(REV, "CHANGES_REQUESTED"))])
+check("N v5.20.4 the reviewer's change request on an older head: a new Claude round starts on the moved head",
+      [c["p"] for c in p][-1:] == ["/actions/workflows/code-review-claude.yml/dispatches"], log[-400:] + str(notes))
+rc, log, p, notes = norunner(reviews=[on(review(REV.upper(), "CHANGES_REQUESTED"))])
+check("N v5.20.4 the reviewer's login matches whatever its case", [c["p"] for c in p][-1:] == ["/actions/workflows/code-review-claude.yml/dispatches"], log[-400:])
+rc, log, p, notes = norunner(reviews=[on(review(REV, "APPROVED", i=1)), on(review(REV, "CHANGES_REQUESTED", i=2), sha=SHA)])
+check("N v5.20.4 the reviewer's change request on this head still stands", rc == 3 and not p and notes and "requested changes" in notes[-1], log)
+rc, log, p, notes = norunner(reviews=[on(review("other-bot", "CHANGES_REQUESTED"))])
+check("N v5.20.4 another approver's change request on an older head still stands",
+      rc == 3 and not p and notes and "other-bot requested changes on " + OLD in notes[-1], log + str(notes))
+rc, log, p, notes = norunner(reviews=[on(review(REV, "CHANGES_REQUESTED", i=1)), on(review("other-bot", "CHANGES_REQUESTED", i=2))])
+check("N v5.20.4 with both on older heads, the other approver's change request still refuses the round",
+      rc == 3 and not p and notes and "other-bot requested changes" in notes[-1], log + str(notes))
+rc, log, p, notes = norunner(reviews=[on(review(REV, "CHANGES_REQUESTED", i=1)), review(REV, "APPROVED", i=2)])
+check("N v5.20.4 the reviewer's approval of the moved head passes, nothing starts", rc == 0 and not p, log)
+check("N v5.20.4 the gates and the queue job keep the unfiltered reader",
+      WF.count("v5.20.4: $REVIEWER's change request on an older head is no bar here") == 1)
 rc, log, p, notes = norunner(action="synchronize", label="")
 check("N a push starts no round (v5.18.0), said on the PR", rc == 3 and not p and notes and "starts no review round" in notes[-1], log)
 rc, log, p, _ = norunner(reviewer="codex")
@@ -860,8 +891,92 @@ rc, log, p, notes = norunner(action="labeled", label="effort:high")
 check("P another label starts no round, and says so as before", rc == 3 and not p and notes and "starts no review round" in notes[-1], log[-300:])
 check("P code-review-claude.yml's finish job still answers a comment it cannot post", 'could not post the comment $1 on PR $PR_NUM' in FIN)
 
+# ---- E: v5.20.5, the codex job only on a round or carry event ------------------------------
+def expr(jobtext, key):
+    m = re.search(rf"^    {key}: >-\n((?:^      .*\n)+)", jobtext, re.M)
+    t = " ".join(l.strip() for l in m.group(1).splitlines()) if m else ""
+    return t[3:-2].strip() if t.startswith("${{") else t
+
+
+def gh_eval(text, ctx):
+    """A GitHub expression of the forms these jobs use, evaluated against ctx."""
+    def look(path):
+        v = ctx
+        for part in path.split("."):
+            if part == "*":
+                continue
+            v = v.get(part, "") if isinstance(v, dict) else [x.get(part, "") for x in v] if isinstance(v, list) else ""
+        return v
+    toks = re.findall(r"'[^']*'|&&|\|\||==|!=|!|\(|\)|,|[A-Za-z_][A-Za-z0-9_.*:-]*", text)
+    out = []
+    for i, k in enumerate(toks):
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
+        if k == "&&": out.append(" and ")
+        elif k == "||": out.append(" or ")
+        elif k == "!": out.append(" not ")
+        elif k in ("==", "!=", "(", ")", ","): out.append(f" {k} ")
+        elif k.startswith("'"): out.append(repr(k[1:-1]))
+        elif nxt == "(" and k in ("always", "cancelled", "contains", "startsWith"): out.append(f"F_{k}")
+        else: out.append(repr(look(k)))
+    return eval("".join(out), {"F_always": lambda: True, "F_cancelled": lambda: False,
+                               "F_contains": lambda a, b: b in a, "F_startsWith": lambda a, b: str(a).startswith(b)})
+
+
+GATE = job("gate")
+E_EXPR = {k: expr(j, f) for k, j, f in (("review_if", REVIEW, "if"), ("review_name", REVIEW, "name"), ("scope_if", job("scope"), "if"),
+                                        ("gate_if", GATE, "if"), ("gate_name", GATE, "name"))}
+check("E the review and gate conditions and names are read", all(E_EXPR.values()), str(E_EXPR))
+
+
+def e_ctx(action, label="", server="https://github.com", route="codex", same=True, labels=("code-review", "task:ready")):
+    return {"github": {"server_url": server, "event_name": "pull_request_target", "repository": "o/r",
+                       "event": {"action": action, "label": {"name": label},
+                                 "pull_request": {"draft": False, "state": "open", "labels": [{"name": n} for n in labels],
+                                                  "head": {"repo": {"full_name": "o/r" if same else "x/r"}}}}},
+            "needs": {"runner": {"outputs": {"route": route}}, "review": {"result": "skipped"},
+                      "scope": {"result": "success", "outputs": {"code": "true", "trusted": "true", "skip": "", "row": "true"}}}}
+
+
+def e_jobs(ctx):
+    """The jobs the event runs and the check name each carries."""
+    ran = {}
+    if gh_eval(E_EXPR["review_if"], ctx):
+        ran["review"] = gh_eval(E_EXPR["review_name"], ctx)
+    if gh_eval(E_EXPR["gate_if"], ctx):
+        ran["gate"] = gh_eval(E_EXPR["gate_name"], ctx)
+    if gh_eval(E_EXPR["scope_if"], ctx) != ("gate" in ran):
+        ran["scope runs apart from the gate"] = True
+    return ran
+
+
+ROUND = [("ready_for_review", ""), ("synchronize", ""), ("labeled", "code-review"), ("unlabeled", "needs-owner")]
+OTHER = [("opened", ""), ("reopened", ""), ("labeled", "task:ready"), ("labeled", "effort:high"), ("labeled", "model:x"),
+         ("labeled", "agent:opencode"), ("labeled", "ci:full"), ("labeled", "needs-owner"), ("unlabeled", "code-review"),
+         ("unlabeled", "task:in-progress"), ("unlabeled", "ci:full")]
+for a, l in ROUND:
+    got = e_jobs(e_ctx(a, l))
+    check(f"E {a} {l or '-'}: the codex job runs as `Code Review (codex)`, the hosted gate does not",
+          got == {"review": "Code Review (codex)"}, str(got))
+for a, l in OTHER:
+    got = e_jobs(e_ctx(a, l))
+    check(f"E {a} {l or '-'}: only the hosted scope job and gate run, the gate as `Code Review (codex)`; no codex job",
+          got == {"gate": "Code Review (codex)"}, str(got))
+for a, l in ROUND + OTHER:
+    got = e_jobs(e_ctx(a, l, route="claude"))
+    check(f"E claude route, {a} {l or '-'}: the gate alone, as before", got == {"gate": "Code Review (codex)"}, str(got))
+    got = e_jobs(e_ctx(a, l, same=False))
+    check(f"E a fork's head, {a} {l or '-'}: the gate alone, as before", got == {"gate": "Code Review (codex)"}, str(got))
+# LOCAL (go-quicraft): this repo names the hosted runner; the template's server-conditional expression is refused by ci_runners_test.go.
+check("E the gate runs on GitHub's hosted runner", "runs-on: ubuntu-latest" in GATE)
+check("E Gitea: the gate still runs on every event", all("gate" in e_jobs(e_ctx(a, l, server="https://gitea.example")) for a, l in ROUND + OTHER))
+check("E Gitea: a labeled ci:full still runs no codex job, a labeled task:ready still may",
+      "review" not in e_jobs(e_ctx("labeled", "ci:full", server="https://gitea.example"))
+      and "review" in e_jobs(e_ctx("labeled", "task:ready", server="https://gitea.example")))
+check("E the gate's step is unchanged: a skipped review job still reads the standing verdict",
+      "skipped\n          # (no review asked by this event) still reads the standing verdict." in GATE)
+
 # ---- W: wiring and documentation ----------------------------------------------------------
-check("W code-review.yml is v5.20.3", WF.startswith("# code-review-template: v5.20.3 "), WF[:40])
+check("W code-review.yml is v5.20.5", WF.startswith("# code-review-template: v5.20.5 "), WF[:40])
 check("W code-review-claude.yml is v1.3.2", CLL.startswith("# code-review-claude-template: v1.3.2 "), CLL[:40])
 check("W the route step runs first and the probe is skipped on the route to Claude",
       RUNNER.index("id: route") < RUNNER.index("id: probe") and "        if: steps.route.outputs.reviewer != 'claude'\n" in RUNNER)
@@ -882,13 +997,13 @@ size = len(WF.encode())
 # LOCAL (go-quicraft): the complete released workflow plus this repository's three local security blocks, so 480,000 (as trusted-imx95).
 check(f"W the workflow stays under the ceiling with this repository's local lines: {size} bytes, at most 480,000",
       size <= 480_000)
-check("W the changelog beside the workflow has the v5.20.3 entry first, then v5.20.2, v5.20.1 and v5.20.0",
-      CHANGELOG.split("```text\n", 1)[-1].startswith("# v5.20.3 ") and "\n# v5.20.2 " in CHANGELOG and "\n# v5.20.1 " in CHANGELOG and "\n# v5.20.0 " in CHANGELOG)
+check("W the changelog beside the workflow has the v5.20.5 entry first, then v5.20.4, v5.20.3, v5.20.2, v5.20.1 and v5.20.0",
+      CHANGELOG.split("```text\n", 1)[-1].startswith("# v5.20.5 ") and "\n# v5.20.4 " in CHANGELOG and "\n# v5.20.3 " in CHANGELOG and "\n# v5.20.2 " in CHANGELOG and "\n# v5.20.1 " in CHANGELOG and "\n# v5.20.0 " in CHANGELOG)
 if HANDBOOK:
     root = HERE.parents[3]
     rd = (HERE.parent / "README.md").read_text()
-    check("W the README rows are v5.20.3 and v1.3.2 and it has the routing section",
-          "| `code-review.yml` | v5.20.3 |" in rd and "| `code-review-claude.yml` | v1.3.2 |" in rd
+    check("W the README rows are v5.20.5 and v1.3.2 and it has the routing section",
+          "| `code-review.yml` | v5.20.5 |" in rd and "| `code-review-claude.yml` | v1.3.2 |" in rd
           and "\n## Review routing\n" in rd and "CHANGELOG-code-review.md" in rd, "")
     check("V N6 the README's executor section requires runs of code-review-claude.yml on the default branch only",
           "(N6) the executor accepts a request only when its `run_id` is a run of" in rd)
