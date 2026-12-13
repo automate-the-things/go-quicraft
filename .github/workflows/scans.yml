@@ -121,6 +121,7 @@ jobs:
       CI_CACHE_CLASS: pr
       CI_IMAGE_NAMESPACE: ${{ vars.CI_IMAGE_NAMESPACE }}
     steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template scans-template v1.1.1, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -369,6 +370,7 @@ jobs:
             echo "recover=$recover"
           } >> "$GITHUB_OUTPUT"
 
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template scans-template v1.1.1, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.base.outputs.sha }}
