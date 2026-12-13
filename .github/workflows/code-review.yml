@@ -5945,7 +5945,8 @@ jobs:
     concurrency:
       group: ${{ format('code-review-gate-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) }}
       cancel-in-progress: true
-    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'bigdisk' }}
+    # LOCAL (go-quicraft): the gate runs on ubuntu-latest by name; the runner policy test (test/buildgates/ci_runners_test.go) refuses a runs-on expression that can pick a self-hosted label.
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
