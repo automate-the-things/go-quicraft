@@ -54,6 +54,7 @@ jobs:
       contents: read
       packages: write         # the push to ghcr.io, with GITHUB_TOKEN alone
     steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template toolchain-image v2 (ci-template v1.81), from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
