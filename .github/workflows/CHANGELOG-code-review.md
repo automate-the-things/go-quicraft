@@ -9,6 +9,16 @@ workflow. The workflow's own header keeps only the current version and what a
 reader needs to act. The text of each entry is as it was in the header.
 
 ```text
+# v5.20.6 (owner ruling 1993): THE BLOCKING SET IS A REPOSITORY VARIABLE.
+# REVIEW_BLOCKING (vars) names the priorities whose findings make the Codex
+# verdict REQUEST_CHANGES, space-separated; unset, it is `P0 P1`, as before.
+# Any token outside P0..P3, or a set without P0, is refused and `P0 P1` is in
+# force (fail closed). The verdict's last line states the set in force; with
+# `P0` it is "P0 requests changes; P1 is tracked as an issue and gates the
+# row; P2 and P3 are advisory". An APPROVED verdict that carries P1 findings
+# lists them in full and adds one line <!-- codex-review:tracked p1=<n> -->
+# for the pump to file them. Tests: code-review-v5206-tests.py.
+#
 # v5.20.5 (Tenant order): THE CODEX JOB RUNS ONLY ON A ROUND OR CARRY EVENT.
 # On GitHub the review job (the codex runner) runs only on ready_for_review,
 # synchronize (the same-patch carry), `labeled` code-review and `unlabeled`
