@@ -966,7 +966,8 @@ for a, l in ROUND + OTHER:
     check(f"E claude route, {a} {l or '-'}: the gate alone, as before", got == {"gate": "Code Review (codex)"}, str(got))
     got = e_jobs(e_ctx(a, l, same=False))
     check(f"E a fork's head, {a} {l or '-'}: the gate alone, as before", got == {"gate": "Code Review (codex)"}, str(got))
-check("E the gate runs on GitHub's hosted runner", "runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'bigdisk' }}" in GATE)
+# LOCAL (go-quicraft): this repo names the hosted runner; the template's server-conditional expression is refused by ci_runners_test.go.
+check("E the gate runs on GitHub's hosted runner", "runs-on: ubuntu-latest" in GATE)
 check("E Gitea: the gate still runs on every event", all("gate" in e_jobs(e_ctx(a, l, server="https://gitea.example")) for a, l in ROUND + OTHER))
 check("E Gitea: a labeled ci:full still runs no codex job, a labeled task:ready still may",
       "review" not in e_jobs(e_ctx("labeled", "ci:full", server="https://gitea.example"))
