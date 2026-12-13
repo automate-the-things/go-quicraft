@@ -79,6 +79,10 @@ also fails a case whose curl command line carries the token.
      host-Docker list); a push to main never takes it and keeps its main-only
      or pool lists; unset, empty or invalid changes nothing; a pull request,
      a fork and a hosted selection never take it.
+  H. Issue #1434: a self-hosted pick puts only the bigdisk list on the Dells;
+     runner_docker (every bigdisk-docker job) stays hosted, on a pull
+     request, a push and a merge_group run alike (the main-only lists of
+     v1.63 excepted). SELF_D and QSELF_D are the hosted default.
 
 Run: python3 -I software/templates/github-actions/testdata/runner-select-tests.py
 """
@@ -219,7 +223,9 @@ SH = ["self-hosted", "linux", "x64", "bigdisk-docker"]
 
 
 SELF = '["self-hosted","linux","x64","bigdisk"]'
-SELF_D = '["self-hosted","linux","x64","bigdisk-docker"]'
+# Issue #1434: a self-hosted pick never puts a bigdisk-docker job on the Dells
+# (14 to 52 minute waits on its 3 units): runner_docker stays hosted.
+SELF_D = HOSTED
 B1 = ["self-hosted", "linux", "x64", "bigdisk"]
 
 
@@ -529,15 +535,15 @@ case("V7 CI_RUNNER_POOL=balanced, push to main, hosted at its share: self-hosted
 V68 = "ci-template v1.68"
 V82 = "ci-template v1.82"
 QSELF = '["self-hosted","linux","x64","bigdisk","merge-queue"]'
-QSELF_D = '["self-hosted","linux","x64","bigdisk-docker","merge-queue"]'
+QSELF_D = HOSTED   # issue #1434
 case("Q1 merge_group, CI_QUEUE_RUNNER_LABEL set: runner is exactly [self-hosted, linux, x64, bigdisk, merge-queue], with a notice (v1.82)",
      pool(h=10, s1=0), QSELF, QSELF_D, ["queue runner label merge-queue", V82],
      ["ci-template v1.67", V68, "merge-queue-docker"], event="merge_group", ref=QREF, ql="merge-queue")
 case("Q1b merge_group, label set: the host-Docker list (runner_docker, Integration's) is exactly [..., bigdisk-docker, merge-queue], no -docker queue label",
-     pool(h=10, s1=0), QSELF, '["self-hosted","linux","x64","bigdisk-docker","merge-queue"]', [], ["merge-queue-docker"],
+     pool(h=10, s1=0), QSELF, HOSTED, [], ["merge-queue-docker"],
      event="merge_group", ref=QREF, ql="merge-queue")
 case("Q1c merge_group, another label: appended as given, beside each pool label",
-     pool(h=10, s1=0), '["self-hosted","linux","x64","bigdisk","q2"]', '["self-hosted","linux","x64","bigdisk-docker","q2"]',
+     pool(h=10, s1=0), '["self-hosted","linux","x64","bigdisk","q2"]', HOSTED,
      ["queue runner label q2"], ["q2-docker"], event="merge_group", ref=QREF, ql="q2")
 case("Q2 merge_group, CI_QUEUE_RUNNER_LABEL unset: unchanged",
      pool(h=10, s1=0), SELF, SELF_D, [], [V68], event="merge_group", ref=QREF)
@@ -575,6 +581,20 @@ case("Q14 off github.com, label set: no selection, no label",
 case("Q15 merge_group with the main labels and the queue label: queue lists only, never the main-only label",
      pool(h=10, s1=0), QSELF, QSELF_D, ["queue runner label merge-queue"], ['"m1'], event="merge_group", ref=QREF,
      ml="m1", mld="m1-docker", ql="merge-queue")
+
+# H. Issue #1434: the bigdisk-docker pool (3 units) kept PR and queue jobs 14
+#    to 52 minutes for 2 to 9 minutes of work. A self-hosted pick sends only
+#    the bigdisk list to the Dells; runner_docker (the unit shards, Lint,
+#    FIPS, Devcontainer, Integration) stays hosted, with the queue label
+#    never appended to it. The main-only lists (v1.63) are unchanged.
+H1434 = "bigdisk-docker jobs stay hosted (issue #1434)"
+case("H1 pull request, hosted full: bigdisk on the Dells, bigdisk-docker hosted",
+     pool(h=10), SELF, HOSTED, ["run on the Dells", H1434], event="pull_request", head="o/r", ref="refs/pull/1/merge")
+case("H2 merge_group with the queue label, both full: bigdisk + queue label, bigdisk-docker hosted",
+     pool(h=12, s1=12), QSELF, HOSTED, ["both pools full", H1434, "queue runner label merge-queue"], ["bigdisk-docker\",\"merge-queue"],
+     event="merge_group", ref=QREF, ql="merge-queue")
+case("H3 a hosted pick names no Dells and no #1434 notice",
+     pool(h=2), HOSTED, HOSTED, [HF], [H1434], event="pull_request", head="o/r", ref="refs/pull/1/merge")
 
 print(f"{'ALL PASS' if not FAILS else f'{FAILS} FAILED'}")
 sys.exit(1 if FAILS else 0)
