@@ -1,4 +1,8 @@
-# code-review-claude-template: v1.3.2 -- Claude reviews a pull request when the review route chooses Claude, or while Codex is unavailable
+# code-review-claude-template: v1.3.2 + v1.3.5 CI Gate -- Claude reviews a pull request when the review route chooses Claude, or while Codex is unavailable
+#
+# v1.3.5 (code-review.yml v5.20.7): the wait reads only the newest CI Gate
+# check run on the head, so a skipped or cancelled older run beside a green
+# re-run no longer holds the review. Tests: code-review-v5207-tests.py.
 #
 # v1.3.2 (code-review.yml v5.20.2; ruling 1900, no silent pull request
 # failure): THE FINISH JOB MAY COMMENT ON THE PULL REQUEST. GitHub answers a
@@ -388,8 +392,8 @@ jobs:
           # Only the GitHub Actions app's CI Gate counts (round 30 F5).
           ci=$(gha "/commits/$EVENT_SHA/check-runs?check_name=CI%20Gate&filter=latest&per_page=100" | jq -r '
               [.check_runs[]? | select(.name == "CI Gate" and .app.slug? == "github-actions")]
-              | if length == 0 then "none" elif any(.[]; .status != "completed") then "pending"
-                elif all(.[]; .conclusion == "success") then "success" else "failure" end') ||
+              | max_by(.id) | if . == null then "none" elif .status != "completed" then "pending"
+                elif .conclusion == "success" then "success" else "failure" end') ||
             die "cannot read CI Gate on $EVENT_SHA"
           [ "$ci" = success ] || stop "CI Gate on $EVENT_SHA is $ci, not green."
           base_sha=$(jq -r '.base.sha // empty' <<<"$pr") base_ref=$(jq -r '.base.ref // empty' <<<"$pr")

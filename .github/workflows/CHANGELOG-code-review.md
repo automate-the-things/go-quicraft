@@ -9,6 +9,15 @@ workflow. The workflow's own header keeps only the current version and what a
 reader needs to act. The text of each entry is as it was in the header.
 
 ```text
+# v5.20.7 (Tenant order): CI GATE IS ITS NEWEST CHECK RUN ON THE HEAD.
+# ci_gate_state (the lib, the norunner job, code-review-claude.yml's wait
+# and code-review-on-ci.yml) reads only the newest `CI Gate` check run of
+# GitHub Actions on the head (the highest id). A re-run adds a check run
+# and leaves the older one: an older skipped, cancelled or failed run
+# beside a newer green one is green, and a newer red or unfinished run
+# beside an older green one is not. No run is `none`, as before.
+# Tests: code-review-v5207-tests.py.
+#
 # v5.20.6 (owner ruling 1993): THE BLOCKING SET IS A REPOSITORY VARIABLE.
 # REVIEW_BLOCKING (vars) names the priorities whose findings make the Codex
 # verdict REQUEST_CHANGES, space-separated; unset, it is `P0 P1`, as before.

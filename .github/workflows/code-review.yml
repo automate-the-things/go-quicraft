@@ -1,4 +1,4 @@
-# code-review-template: v5.20.6 -- the code review in Gitea or GitHub CI for a pull request
+# code-review-template: v5.20.7 -- the code review in Gitea or GitHub CI for a pull request
 # that carries `code-review` and `task:ready`, routed by its labels through
 # route-labels (labels.md §2). Codex on the `codex` runner reviews every
 # such PR (v5.17.0, owner ruling 1856: the GPU host is out of the CI review
@@ -43,6 +43,10 @@
 #   SENSITIVE_WORDS           every approval reader requires the Tenant's
 #                             approval of the head too (extend only;
 #                             HEAD_APPROVAL_JQ)
+#
+# v5.20.7 (Tenant order): CI GATE IS ITS NEWEST CHECK RUN ON THE HEAD.
+# A skipped or cancelled older run no longer hides a green one. In
+# CHANGELOG-code-review.md (handbook code-review-v5207-tests.py).
 #
 # v5.20.6 (owner ruling 1993): THE BLOCKING SET IS vars.REVIEW_BLOCKING
 # (CUSTOMIZE). An APPROVED verdict with P1 findings outside it adds
@@ -1416,7 +1420,7 @@ jobs:
           jq -r '"reviewer=\(.reviewer)", "gpu=\(.gpu)", "keep=\(.keep | tojson)", "codex_model=\(.codex_model)",
                  "claude_model=\(.claude_model)", "claude_effort=\(.claude_effort)", "account=\(.account)"' <<<"$r" >> "$GITHUB_OUTPUT"
           line=$(jq -r '"Review route: \(.reviewer)" + (if .reviewer == "claude" then " (\(.claude_model), effort \(if .claude_effort == "" then "the executor'"'"'s" else .claude_effort end), account \(if .account == "" then "the pool'"'"'s pick" else .account end); a deep, complex or sensitive change is raised)" else "" end)
-                        + (if .gpu then ", and the advisory GPU review" else "" end) + " (code-review.yml v5.20.6)."' <<<"$r")
+                        + (if .gpu then ", and the advisory GPU review" else "" end) + " (code-review.yml v5.20.7)."' <<<"$r")
           echo "$line"; echo "$line" >> "$GITHUB_STEP_SUMMARY"
           jq -r '.notes[] | "::warning::Review route: \(.)"' <<<"$r"
           [ -n "$pr" ] || exit 0
@@ -2232,8 +2236,8 @@ jobs:
           }
           ci_gate_state() {
             jq -r '[.check_runs[]? | select(.name == "CI Gate" and .app.slug? == "github-actions")]
-                   | if length == 0 then "none" elif any(.[]; .status != "completed") then "pending"
-                     elif all(.[]; .conclusion == "success") then "success" else "failure" end'
+                   | max_by(.id) | if . == null then "none" elif .status != "completed" then "pending"
+                     elif .conclusion == "success" then "success" else "failure" end'
           }
           # codex_probe MODEL: after a failed review run, one minimal root call
           # in an empty directory with a fresh root-owned CODEX_HOME holding
@@ -6797,7 +6801,7 @@ jobs:
             *:) t="the Codex review job ended ${REVIEW_RESULT:-unknown} before Codex ran, so there is no verdict: the run says why ($RUN_URL); add code-review again to retry" ;;
             *) t=$(skip_cause "$GUARD_SKIP") ;;
           esac
-          cr_notice codex "Codex review of \`$EVENT_SHA\`, no round run: $t (code-review.yml v5.20.6)"
+          cr_notice codex "Codex review of \`$EVENT_SHA\`, no round run: $t (code-review.yml v5.20.7)"
 
   # v5.14.0 (header): THE MERGE QUEUE'S `Code Review (codex)`. merge_group
   # only; no review runs here. The queued PR's live state and its standing
@@ -7107,7 +7111,7 @@ jobs:
           shopt -s inherit_errexit
           eval "$CR_NOTICE_SH"; eval "$CR_FALLBACK_SH"
           fbn=''  # v5.20.1 (N2, N3): the fallback markers cr_fallback ignored, said with the outcome
-          fail() { cr_notice claude "Claude review of \`$EVENT_SHA\`: $*$fbn (code-review.yml v5.20.6)"; echo "::error::Code Review (claude route): $*" >&2; exit 3; }
+          fail() { cr_notice claude "Claude review of \`$EVENT_SHA\`: $*$fbn (code-review.yml v5.20.7)"; echo "::error::Code Review (claude route): $*" >&2; exit 3; }
           [ -n "$REVIEWER" ] || fail "CODEX_REVIEWER is not set for this repository"
           [[ $EVENT_SHA =~ ^[0-9a-f]{40}$ && $PR_NUM =~ ^[0-9]+$ ]] || fail "the event names no pull request head"
           # B2: the scope job's decision (the reader the codex job folds in); the gate applies the rest.
@@ -7208,8 +7212,8 @@ jobs:
             fail "$REVIEWER has not approved $EVENT_SHA, and no review is requested (code-review and task:ready, not task:in-progress)"
           ci=$(get "/commits/$EVENT_SHA/check-runs?check_name=CI%20Gate&filter=latest&per_page=100" | jq -r '
               [.check_runs[]? | select(.name == "CI Gate" and .app.slug? == "github-actions")]
-              | if length == 0 then "none" elif any(.[]; .status != "completed") then "pending"
-                elif all(.[]; .conclusion == "success") then "success" else "failure" end')
+              | max_by(.id) | if . == null then "none" elif .status != "completed" then "pending"
+                elif .conclusion == "success" then "success" else "failure" end')
           [ "$ci" = success ] ||
             fail "[ci-gate] CI Gate on $EVENT_SHA is $ci: the Claude review starts when it is green; code-review-on-ci.yml re-runs this check then"
           # A twin on this head whose codex job got a runner reviews it. One
@@ -7262,7 +7266,7 @@ jobs:
             jq -n --arg m "$m" --arg r "$round" --arg s "$EVENT_SHA" --arg tl "$tail" --arg rl "$rl" --arg b "$because" \
                   --arg t "$([ "$sensitive" = no ] || echo " A sensitive path: the Tenant must approve it too.")" '{body: (
                 "\($m)round=\($r) \($tl) run=\(env.GITHUB_RUN_ID) -->\n\($rl)\nClaude reviews `\($s)` in Codex'"'"'s place because \($b) "
-                + "(code-review-claude.yml); its approval re-runs `Code Review (codex)`.\($t) (code-review.yml v5.20.6)")}' > nr-comment.json
+                + "(code-review-claude.yml); its approval re-runs `Code Review (codex)`.\($t) (code-review.yml v5.20.7)")}' > nr-comment.json
             # v5.20.2: a failed post says why (HTTP 403: this job's token may not comment on a pull request).
             if ! api POST "/issues/$PR_NUM/comments" nr-comment.json >/dev/null; then
               lacks="the answer is not a permission refusal: add code-review again"
@@ -7275,5 +7279,5 @@ jobs:
           jq -n --arg r "$DEFAULT_BRANCH" --arg p "$PR_NUM" --arg h "$EVENT_SHA" '{ref: $r, inputs: {pr: $p, head: $h}}' > nr-dispatch.json
           api POST "/actions/workflows/code-review-claude.yml/dispatches" nr-dispatch.json >/dev/null ||
             fail "Claude reviews ($because), and starting the Claude review failed: run code-review-claude.yml with pr $PR_NUM and head $EVENT_SHA"
-          cr_notice claude "Claude reviews \`$EVENT_SHA\` because $because (code-review-claude.yml, started); its approval re-runs and passes \`Code Review (codex)\`${fbn} (code-review.yml v5.20.6)"
+          cr_notice claude "Claude reviews \`$EVENT_SHA\` because $because (code-review-claude.yml, started); its approval re-runs and passes \`Code Review (codex)\`${fbn} (code-review.yml v5.20.7)"
           echo "::error::$REVIEWER has not approved $EVENT_SHA; Claude reviews it ($because)"; exit 3
