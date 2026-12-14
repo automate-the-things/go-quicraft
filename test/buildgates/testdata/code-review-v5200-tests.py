@@ -976,7 +976,7 @@ check("E the gate's step is unchanged: a skipped review job still reads the stan
       "skipped\n          # (no review asked by this event) still reads the standing verdict." in GATE)
 
 # ---- W: wiring and documentation ----------------------------------------------------------
-check("W code-review.yml is v5.20.6", WF.startswith("# code-review-template: v5.20.6 "), WF[:40])
+check("W code-review.yml is v5.20.7", WF.startswith("# code-review-template: v5.20.7 "), WF[:40])
 check("W code-review-claude.yml is v1.3.2", CLL.startswith("# code-review-claude-template: v1.3.2 "), CLL[:40])
 check("W the route step runs first and the probe is skipped on the route to Claude",
       RUNNER.index("id: route") < RUNNER.index("id: probe") and "        if: steps.route.outputs.reviewer != 'claude'\n" in RUNNER)
@@ -997,8 +997,8 @@ size = len(WF.encode())
 # LOCAL (go-quicraft): the complete released workflow plus this repository's three local security blocks, so 480,000 (as trusted-imx95).
 check(f"W the workflow stays under the ceiling with this repository's local lines: {size} bytes, at most 480,000",
       size <= 480_000)
-check("W the changelog beside the workflow has the v5.20.6 entry first, then v5.20.5, v5.20.4, v5.20.3, v5.20.2, v5.20.1 and v5.20.0",
-      CHANGELOG.split("```text\n", 1)[-1].startswith("# v5.20.6 ") and "\n# v5.20.5 " in CHANGELOG and "\n# v5.20.4 " in CHANGELOG and "\n# v5.20.3 " in CHANGELOG and "\n# v5.20.2 " in CHANGELOG and "\n# v5.20.1 " in CHANGELOG and "\n# v5.20.0 " in CHANGELOG)
+check("W the changelog beside the workflow has the v5.20.7 entry first, then v5.20.6, v5.20.5, v5.20.4, v5.20.3, v5.20.2, v5.20.1 and v5.20.0",
+      CHANGELOG.split("```text\n", 1)[-1].startswith("# v5.20.7 ") and "\n# v5.20.6 " in CHANGELOG and "\n# v5.20.5 " in CHANGELOG and "\n# v5.20.4 " in CHANGELOG and "\n# v5.20.3 " in CHANGELOG and "\n# v5.20.2 " in CHANGELOG and "\n# v5.20.1 " in CHANGELOG and "\n# v5.20.0 " in CHANGELOG)
 if HANDBOOK:
     root = HERE.parents[3]
     rd = (HERE.parent / "README.md").read_text()

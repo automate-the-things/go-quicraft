@@ -1,4 +1,8 @@
-# code-review-on-ci-template: v1.1.0 -- re-run a pull request's Codex review when its CI completes green
+# code-review-on-ci-template: v1.1.0 + v1.1.2 CI Gate -- re-run a pull request's Codex review when its CI completes green
+#
+# v1.1.2 (code-review.yml v5.20.7): ci_gate_state reads only the newest
+# CI Gate check run on the head, so an older skipped or cancelled run
+# beside a green re-run no longer reads as failure.
 #
 # v1.0.0 (code-review.yml v5.17.0, owner ruling 1856: frontier calls once
 # per head on a green gate; B3): code-review.yml reads CI Gate once before a
@@ -73,8 +77,8 @@ jobs:
           # Only the GitHub Actions app's CI Gate counts (code-review.yml lib.sh).
           ci_gate_state() {
             jq -r '[.check_runs[]? | select(.name == "CI Gate" and .app.slug? == "github-actions")]
-                   | if length == 0 then "none" elif any(.[]; .status != "completed") then "pending"
-                     elif all(.[]; .conclusion == "success") then "success" else "failure" end'
+                   | max_by(.id) | if . == null then "none" elif .status != "completed" then "pending"
+                     elif .conclusion == "success" then "success" else "failure" end'
           }
           # decide job.json annotations.txt run.json -> done, wait, rerun or capped
           decide() {
