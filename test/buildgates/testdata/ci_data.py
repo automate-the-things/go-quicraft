@@ -1,4 +1,4 @@
-"""ci_data v1 (ci-template v1.86.0): where the CI files are, and the
+"""ci_data v1 (ci-template v1.86.1): where the CI files are, and the
 repository's DATA, for the template's tests, so a port copies the tests
 unchanged and writes data only.
 

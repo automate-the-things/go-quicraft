@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "comment": "go-quicraft's jobs for the ci-template tests (testdata/ci_data.py, ci-template v1.86.0): its own toolchain jobs unit (four coverage shards), coverage, netfault, toolchain-suites, fuzz-seeds, cross-arch, contrib-dragonboat and fips; soak follows integration's legs; lint runs the selector (make lint takes no GO_LINT_PKGS, so it answers full); the unit shards are handed no selection in this port (unit_selection false; the Makefile takes GO_TEST_PKGS since #1429).",
+  "comment": "go-quicraft's jobs for the ci-template tests (testdata/ci_data.py, ci-template v1.86.1): its own toolchain jobs unit (four coverage shards), coverage, netfault, toolchain-suites, fuzz-seeds, cross-arch, contrib-dragonboat and fips; soak follows integration's legs; lint runs the selector (make lint takes no GO_LINT_PKGS, so it answers full); the unit shards are handed no selection in this port (unit_selection false; the Makefile takes GO_TEST_PKGS since #1429).",
   "consumers": [
     "lint",
     "image",
