@@ -26,6 +26,9 @@ whose base commit holds the rows and whose head commit adds one more:
       longer returns: red (the live set replaces the event set).
   R14 (LOCAL) the event's labels hold an exempt label, the live labels lookup
       fails, and the row branch names no SPEC row: red (fail closed).
+  R15 (LOCAL) a pull request authored by dependabot[bot] on a non-row
+      branch, no label: green.
+  R16 (LOCAL) an author login that only resembles dependabot[bot]: red.
 
 Run: python3 -I test/buildgates/testdata/row-job-tests.py [ci.yml]
 """
@@ -78,6 +81,8 @@ def shape(text, job):
     check("ref: ${{ github.event.pull_request.base.sha }}" in job and "persist-credentials: false" in job,
           "R0 the base is checked out, with no persisted credentials")
     check("ROW_EXEMPT_LABELS: 'ci main-fix std'" in job, "R0 the exempt labels are an env value")
+    check("ROW_EXEMPT_AUTHORS: 'dependabot[bot]'" in job and "PR_AUTHOR: ${{ github.event.pull_request.user.login }}" in job,
+          "R0 (LOCAL) the exempt authors are an env value, the author read from the event")
     check(re.search(r"permissions:\n\s+contents: read\n\s+pull-requests: read\n", job) is not None,
           "R0 the job token is read-only")
     gate = text[text.find("\n  ci-gate:\n"):]
@@ -118,10 +123,11 @@ def repo(tmp):
     return r, base
 
 
-def run(body, cwd, head, base, labels="[]", url=""):
+def run(body, cwd, head, base, labels="[]", url="", author=""):
     env = {**ENV, "HEAD_REF": head, "BASE_SHA": base, "EVENT_LABELS": labels,
-           "LABELS_URL": url,
-           "ROW_EXEMPT_LABELS": "ci main-fix std", "ROW_EXEMPT_BRANCHES": "merge-train/"}
+           "LABELS_URL": url, "PR_AUTHOR": author,
+           "ROW_EXEMPT_LABELS": "ci main-fix std", "ROW_EXEMPT_BRANCHES": "merge-train/",
+           "ROW_EXEMPT_AUTHORS": "dependabot[bot]"}
     if url:
         env["JOB_" + "TOKEN"] = "placeholder"  # a dummy: only a local test server answers
     r = subprocess.run(["python3", "-I", "-"], input=body, cwd=cwd, env=env,
@@ -205,6 +211,11 @@ def main():
         check(rc == 1 and "::warning::Row: the live labels could not be read" in out and "exempt label" not in out
               and "::error::Row: issue #5" in out,
               f"R14 the live labels lookup fails: the event's exempt label is discarded, no SPEC row: red (rc {rc})")
+        rc, out = run(body, r, "dependabot/go_modules/x-1.2.3", base, author="dependabot[bot]")
+        check(rc == 0 and "exempt author 'dependabot[bot]'" in out, f"R15 a dependabot[bot] pull request: green (rc {rc})")
+        rc, out = run(body, r, "dependabot/go_modules/x-1.2.3", base, author="dependabot")
+        check(rc == 1 and "exempt author" not in out and "::error::Row: head branch" in out,
+              f"R16 a look-alike author login: red (rc {rc})")
     print(f"{'ALL PASS' if not FAILS else f'{len(FAILS)} FAILED'}")
     sys.exit(1 if FAILS else 0)
 
