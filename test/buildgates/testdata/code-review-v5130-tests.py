@@ -405,10 +405,10 @@ def main():
             (True, "a trusted non-code PR without labels", gctx("opened", (), code="false")),
             (False, "an unrelated label", gctx("labeled", ready + ("dept:software",), "dept:software")),
             (False, "a hold label", gctx("labeled", ready + ("needs-owner",), "needs-owner")),
-            (False, "no labels", gctx("synchronize", ())),
+            (True, "no labels (v5.21.0: none needed on GitHub)", gctx("synchronize", ())),
             (False, "task:in-progress", gctx("synchronize", ready + ("task:in-progress",))),
             (False, "scope skip=true", gctx("synchronize", ready, skip="true")),
-            (False, "a code PR off a row branch", gctx("synchronize", ready, row="false")),
+            (True, "a code PR off a row branch (v5.21.0)", gctx("synchronize", ready, row="false")),
             (False, "an untrusted non-code PR without labels", gctx("opened", (), code="false", trusted="false")),
             (False, "a closed PR", gctx("synchronize", ready, state="closed"))):
         check(guard_runs(ctx) == want, f"F9 the guard's if: {what} {'reviews' if want else 'requests no review'}")

@@ -93,15 +93,24 @@ ATTEMPT_JQ = "".join(line[4:] for line in m.group(1).splitlines(True)) if m else
 # The head approval's library and inputs (workflow env, B1).
 m = re.search(r"^  HEAD_APPROVAL_JQ: \|\n((?:^    .*\n|^\n)+)", WF, re.M)
 HEAD = {"HEAD_APPROVAL_JQ": "".join(line[4:] for line in m.group(1).splitlines(True)) if m else ""}
-for k in ("TENANT_APPROVER_ID", "SENSITIVE_PATHS", "SENSITIVE_WORDS", "SENSITIVE_PARTS"):
+for k in ("TENANT_APPROVER_ID", "SENSITIVE_PATHS", "SENSITIVE_WORDS", "SENSITIVE_PARTS",
+          "NON_CODE_PATHS", "REVIEWED_PATHS", "CONFIG_ONLY_EXCLUDE"):
     m = re.search(rf"^  {k}: '([^']*)'$", WF, re.M)
     HEAD[k] = m.group(1) if m else ""
+# v5.21.0 (second review, A): norunner runs cr_held (NOT_CODE_SH) before the head approval; the file facts are
+# stubbed (every path a regular file, every dependency change a version bump; code-review-v5210-tests.py runs them).
+m = re.search(r"^  NOT_CODE_SH: \|\n((?:^    .*\n|^\n)+)", WF, re.M)
+HEAD["CR_HELD"] = "[]"  # a direct approval_of reads no held dependency file; a step running cr_held sets its own
+HEAD["NOT_CODE_SH"] = ("".join(line[4:] for line in m.group(1).splitlines(True)) if m else "") + (
+    "cr_facts() { jq -c '[.[]? | objects | .filename, .previous_filename | strings] as $n | {modes: ($n | map({key: ., value: "
+    "{base: {mode: \"100644\"}, head: {mode: \"100644\"}}}) | from_entries), deps: ($n | map({key: ., value: \"pass\"}) "
+    "| from_entries)}' \"$1\" 2>/dev/null || echo null; }\ncr_gen_re() { :; }\n")
 m = re.search(r"^  SENSITIVE_REPO_SH: \|\n((?:^    .*\n|^\n)+)", WF, re.M)
 REPO_SH = "".join(line[4:] for line in m.group(1).splitlines(True)) if m else ""
 # v5.20.0: norunner reads the notice library, the tier, the floor and the scope job's outputs too.
 V520 = {}
 # v5.20.1: and the fallback marker reader.
-for k in ("CR_NOTICE_SH", "DEEP_REVIEW_PATHS", "CLAUDE_FLOOR_JQ", "CR_FALLBACK_SH"):
+for k in ("CR_NOTICE_SH", "DEEP_REVIEW_PATHS", "CLAUDE_FLOOR_JQ", "CR_FALLBACK_SH", "CR_STATUS_SH"):  # v5.21.0: and the status
     m = re.search(rf"^  {k}: \|\n((?:^    .*\n|^\n)+)", WF, re.M)
     if m:
         V520[k] = "".join(line[4:] for line in m.group(1).splitlines(True))
@@ -349,14 +358,15 @@ def posts(calls):
             return json.loads(c.get("d") or "{}").get("body", "").startswith("<!-- review-status:")
         except ValueError:
             return False
-    return [c for c in calls if c["m"] == "POST" and not note(c)]
+    return [c for c in calls if c["m"] == "POST" and not note(c) and "/statuses/" not in c["p"]]  # v5.21.0: nor the Code Review status
 
 
 # B1 (norunner): the head approval, as the gates and the queue job decide it.
 SENS = ("pkg/auth/x.go",)
 rc, log, _, calls = guard([review(REV, "APPROVED")])
 check("B1 norunner: a Codex approval of the head passes", rc == 0 and not posts(calls), log)
-rc, log, _, calls = guard([review(REV, "APPROVED", OLD)])
+# v5.21.0: a push is a round event, so an event that is not one (an edit) shows the approval alone.
+rc, log, _, calls = guard([review(REV, "APPROVED", OLD)], action="edited")
 check("B1 norunner: a Codex approval of another head does not pass", rc == 3 and not posts(calls), log)
 rc, log, _, calls = guard([review("other-bot", "APPROVED")])
 check("B1 norunner: an allowlisted approver's approval of the head passes", rc == 0 and not posts(calls), log)
@@ -472,10 +482,15 @@ check("N the needs-owner hold fails", rc == 3 and "needs-owner" in log, log)
 rc, log, _, _ = guard([review(REV, "APPROVED")], head={"sha": OLD})
 check("N a moved head fails", rc == 3 and "moved off" in log, log)
 
+# v5.21.0 (Tenant): a push starts the round, and no label is needed for one; an edit is no round event.
 rc, log, _, calls = guard([])
-check("N no approval on a push fails and starts nothing", rc == 3 and not posts(calls), log)
+check("N no approval on a push starts the round (v5.21.0)", rc == 3 and [c["p"] for c in posts(calls)] ==
+      ["/issues/9/comments", "/actions/workflows/code-review-claude.yml/dispatches"], log)
 rc, log, _, calls = guard([], action="ready_for_review", labels=[{"name": "task:ready"}])
-check("N no approval without code-review fails and starts nothing", rc == 3 and not posts(calls), log)
+check("N no approval without code-review starts the round (v5.21.0: no label needed)", rc == 3 and [c["p"] for c in posts(calls)] ==
+      ["/issues/9/comments", "/actions/workflows/code-review-claude.yml/dispatches"], log)
+rc, log, _, calls = guard([], action="edited")
+check("N no approval on an edit fails and starts nothing", rc == 3 and not posts(calls), log)
 rc, log, _, calls = guard([], action="ready_for_review", ci="failure")
 check("N CI Gate not green fails [ci-gate] and starts nothing", rc == 3 and "[ci-gate]" in log and not posts(calls), log)
 rc, log, _, calls = guard([], action="labeled", label="code-review")
@@ -538,8 +553,9 @@ def wait(runs, jobs=None, comments=(MARK,), siblings=None, timeline=None, **prk)
               "GET /commits/": [200, {"check_runs": [{"name": "CI Gate", "app": {"slug": "github-actions"},
                                                       "status": "completed", "conclusion": "success"}]}],
               "GET /actions/runs/": [200, {"jobs": [GUARD_JOB] if jobs is None else jobs}],
-              "GET /pulls?state=all&head=o%3Afeat&per_page=100&page=1": [200, sib],
-              "GET /pulls?state=all&head=o%3Afeat&per_page=100&page=2": [200, []]}
+              # code-review-claude.yml v1.3.6: B5 reads the OPEN PRs from the head branch only.
+              "GET /pulls?state=open&head=o%3Afeat&per_page=100&page=1": [200, [s for s in sib if s.get("state", "open") == "open"]],
+              "GET /pulls?state=open&head=o%3Afeat&per_page=100&page=2": [200, []]}
     tl = [[200, [{"event": "labeled"}, {"event": "review_requested"}]], [200, []]] if timeline is None else timeline
     for i, t in enumerate(tl, 1):
         routes[f"GET /issues/9/timeline?per_page=100&page={i}"] = t
@@ -580,12 +596,6 @@ for case, kw in (("a PR into another base", {"runs": [backing(display_title=f"Co
                  ("a second PR from the head branch into the same base (B5)",
                   {"runs": [backing()], "siblings": [{"number": 9, "base": {"ref": "main"}},
                                                      {"number": 10, "base": {"ref": "main"}}]}),
-                 ("a closed PR from the head branch into another base",
-                  {"runs": [backing()], "siblings": [{"number": 8, "base": {"ref": "dev"}, "state": "closed"},
-                                                     {"number": 9, "base": {"ref": "main"}}]}),
-                 ("a closed PR from the head branch into the same base (B5)",
-                  {"runs": [backing()], "siblings": [{"number": 8, "base": {"ref": "main"}, "state": "closed"},
-                                                     {"number": 9, "base": {"ref": "main"}}]}),
                  ("only another PR read from the head branch (B5)",
                   {"runs": [backing()], "siblings": [{"number": 10, "base": {"ref": "main"}}]}),
                  ("no PR read from the head branch", {"runs": [backing()], "siblings": []}),
@@ -597,6 +607,14 @@ for case, kw in (("a PR into another base", {"runs": [backing(display_title=f"Co
     st, log, _ = wait(**kw)
     check(f"B5 a github-actions[bot] marker beside {case} is refused, said for the PR",
           st == "refused" and "is github-actions[bot]'s" in log, f"{st} {log[-300:]}")
+# v1.3.6 (Tenant): B5 counts the OPEN PRs from the head branch; a closed one never blocks the open PR.
+for case, sib in (("a closed PR from the head branch into another base",
+                   [{"number": 8, "base": {"ref": "dev"}, "state": "closed"}, {"number": 9, "base": {"ref": "main"}}]),
+                  ("a closed PR from the head branch into the same base",
+                   [{"number": 8, "base": {"ref": "main"}, "state": "closed"}, {"number": 9, "base": {"ref": "main"}}])):
+    st, log, _ = wait([backing()], siblings=sib)
+    check(f"B5 a github-actions[bot] marker beside {case} is taken (v1.3.6: open PRs only)",
+          st == "unavailable", f"{st} {log[-300:]}")
 for case, tl in (("an unread first timeline page", [[502, {"message": "Bad Gateway"}]]),
                  ("an unread second timeline page", [[200, [{"event": "labeled"}]], [404, {"message": "Not Found"}]])):
     st, log, _ = wait([backing()], timeline=tl)

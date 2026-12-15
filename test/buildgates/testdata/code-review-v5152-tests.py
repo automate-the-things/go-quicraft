@@ -168,7 +168,8 @@ def section_s(src, v, ev):
     ctx = unlabeled(v, "needs-owner", labels=READY)
     check(holds(guard_if, ctx) and holds(gate_if, ctx), "S3 needs-owner removed from a ready PR: the guard runs (a review round)")
     ctx = unlabeled(v, "needs-owner", labels=("code-review",))
-    check(not holds(guard_if, ctx) and holds(gate_if, ctx), "S4 needs-owner removed, task:ready off: the gate steps only")
+    check(holds(guard_if, ctx) and holds(gate_if, ctx),
+          "S4 needs-owner removed, task:ready off: the guard runs too (v5.21.0: no label is required for a round on GitHub)")
 
 
 def section_r(src, v, ev):

@@ -109,7 +109,8 @@ func extractGateTwin(t *testing.T) gateTwinScript {
 		t.Fatal("code-review.yml: no gate: job")
 	}
 	var s gateTwinScript
-	for _, n := range []string{"HEAD_APPROVAL_JQ", "TENANT_APPROVER_ID", "SENSITIVE_PATHS", "SENSITIVE_WORDS", "SENSITIVE_PARTS"} {
+	for _, n := range []string{"HEAD_APPROVAL_JQ", "TENANT_APPROVER_ID", "SENSITIVE_PATHS", "SENSITIVE_WORDS", "SENSITIVE_PARTS",
+		"REVIEWED_PATHS", "CONFIG_ONLY_EXCLUDE", "NON_CODE_PATHS", "NOT_CODE_SH"} {
 		s.env = append(s.env, workflowEnv(t, lines, n))
 	}
 	// The repository's own .github/sensitive-paths list: none here.
