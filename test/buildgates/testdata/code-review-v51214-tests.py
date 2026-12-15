@@ -37,6 +37,15 @@ import subprocess
 import sys
 import tempfile
 
+# v5.21.0: cr_facts (the forge's trees and dependency blobs) and cr_gen_re (no generated file verified) are stubbed in this suite: every changed path is a
+# regular file at both commits and every dependency change a version bump. code-review-v5210-tests.py runs the
+# real one against a stub forge.
+CR_FACTS_STUB = r"""cr_facts() { jq -c '[.[]? | objects | .filename, .previous_filename | strings] as $n
+  | {modes: ($n | map({key: ., value: {base: {mode: "100644"}, head: {mode: "100644"}}}) | from_entries),
+     deps: ($n | map({key: ., value: "pass"}) | from_entries)}' "$1" 2>/dev/null || echo null; }
+cr_gen_re() { :; }
+"""
+
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOW = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
 FAILS = []
@@ -46,7 +55,9 @@ REVIEWER = "codex-reviewer[bot]"
 API = "https://api.github.test/repos/o/r"
 GH = "https://github.com"
 REPO = "o/r"
-NO_CODE_BODY = "No code changed; code review not required."
+# v5.21.0 (ruling 2029 (b)): the body the review App posts on a head with no code file.
+NO_CODE_BODY = ("No code changed (ruling 2029): CI and build files, generated files and documents are not reviewed; "
+                "CI Gate is green at $EVENT_SHA")
 
 
 def v5205(src):
@@ -132,6 +143,13 @@ for glob, c, b in json.loads(os.environ["FAKE_ROUTES"]):
     if fnmatch.fnmatchcase(path, glob):
         code, body = c, b
         break
+# v5.21.0: a change no model reviews passes on a green CI Gate; green unless a route says otherwise.
+# v5.21.0: the commit status Code Review (CR_STATUS_SH) is accepted unless a route says otherwise.
+if body == '{"message":"no route"}' and "/statuses/" in path:
+    code, body = 201, "{}"
+if body == '{"message":"no route"}' and "/check-runs?check_name=CI%20Gate" in path:
+    code, body = 200, json.dumps({"check_runs": [{"id": 1, "name": "CI Gate", "app": {"slug": "github-actions"},
+                                                  "status": "completed", "conclusion": "success"}]})
 if out:
     open(out, "w").write(body)
 else:
@@ -336,15 +354,20 @@ def job_name(text, ctx):
 # --- The cases --------------------------------------------------------------
 
 CODE = ("main.go", "pkg/x/y.go", "src/a.c", "inc/a.h", "app/src/main/kotlin/A.kt", "web/a.ts", "tools/a.py",
-        "scripts/a.sh", "Makefile", "build/docker/Dockerfile", "api/a.proto", "go.mod", "go.sum",
-        ".github/scripts/runner_labels.py", ".github/workflows/testdata/x-tests.py", "mk/host.mk", ".envrc",
-        # LOCAL (security): workflow and action files run in CI, so they are code.
-        ".github/workflows/ci.yml", ".github/actions/x/action.yml")
-NON_CODE = ("README.md", "docs/a/b.png", "docs/x.txt", ".changelog/123.txt", "CHANGELOG.md", "CHANGELOG",
-            "LICENSE", "LICENSE-APACHE", "ROADMAP.md", ".github/dependabot.yml",
+        "scripts/a.sh", "api/a.proto", ".envrc",
+        # v5.21.0: a filename rule is anchored to the whole basename (CHANGELOG.md, LICENSE, LICENSE.<x>): no tail.
+        "CHANGELOG", "LICENSE-APACHE",
+        # v5.21.0 (second review, C): json, yaml and toml are not code only at the root or under a named CI, build or
+        # docs entry.
+        "deploy/values.yaml", "x/y.json")
+# v5.21.0 (ruling 2029 (a)): CI and build files, dependency manifests and locks are not code.
+NON_CODE = ("README.md", "docs/a/b.png", "docs/x.txt", ".changelog/123.txt", "CHANGELOG.md",
+            "LICENSE", "LICENSE.APACHE", "ROADMAP.md", ".github/workflows/ci.yml", ".github/dependabot.yml",
             ".github/ISSUE_TEMPLATE/bug.md", ".github/CODEOWNERS", ".github/PULL_REQUEST_TEMPLATE.md",
-            "deploy/values.yaml", "config.toml", "x/y.json", ".env.example", ".gitignore", "sub/.gitignore",
-            ".editorconfig", ".gitattributes", ".dockerignore", "pkg/changelog.d/1.md", ".github/actionlint.yaml")
+            "config.toml", ".env.example", ".gitignore", "sub/.gitignore",
+            ".editorconfig", ".gitattributes", ".dockerignore", "pkg/changelog.d/1.md", ".github/actionlint.yaml",
+            "Makefile", "build/docker/Dockerfile", "go.mod", "go.sum", ".github/scripts/runner_labels.py",
+            ".github/workflows/testdata/x-tests.py", "mk/host.mk")
 
 
 def files_page(names):
@@ -417,6 +440,17 @@ def gate_routes(names, labels, verdict, author=TRUSTED, fork=False):
     ]
 
 
+def not_code_sh(src):
+    """v5.21.0: the workflow env NOT_CODE_SH (cr_not_code_re, cr_split), which the code steps eval."""
+    return env_block(src, "NOT_CODE_SH") + CR_FACTS_STUB
+
+
+def env_block(src, name):
+    """v5.21.0: a workflow-level `NAME: |` block (NOT_CODE_SH, CR_STATUS_SH), de-indented."""
+    m = re.search(r"\n  " + name + r": \|\n((?:    [^\n]*\n|\n)+?)(?=  \S|\S)", src)
+    return "".join(l[4:] + "\n" for l in m.group(1).split("\n")) if m else ""
+
+
 def main():
     for tool in ("jq", "bash", "grep"):
         if shutil.which(tool) is None:
@@ -425,8 +459,9 @@ def main():
     non_code = env_value(src, "NON_CODE_PATHS")
     row_branch = env_value(src, "ROW_BRANCH")
     base_env = {"NON_CODE_PATHS": non_code, "ROW_BRANCH": row_branch, "REVIEWED_PATHS": env_value(src, "REVIEWED_PATHS"),
-                "CONFIG_ONLY_EXCLUDE": env_value(src, "CONFIG_ONLY_EXCLUDE"),
-                "TRUSTED_AUTHORS": env_value(src, "TRUSTED_AUTHORS"), "TRUSTED_PR": env_value(src, "TRUSTED_PR")}
+                "CONFIG_ONLY_EXCLUDE": env_value(src, "CONFIG_ONLY_EXCLUDE"), "SENSITIVE_PATHS": env_value(src, "SENSITIVE_PATHS"),
+                "TRUSTED_AUTHORS": env_value(src, "TRUSTED_AUTHORS"), "TRUSTED_PR": env_value(src, "TRUSTED_PR"),
+                "NOT_CODE_SH": not_code_sh(src), "CR_STATUS_SH": env_block(src, "CR_STATUS_SH")}
 
     # P
     rx = re.compile(non_code)
@@ -477,7 +512,8 @@ def main():
     check(not review_runs(src, context("opened", (), "false", "false", draft=True)), "J2 a non-code draft does not")
     check(not review_runs(src, context("opened", ready, "true", "false")), "J3 a code PR off a row branch does not")
     check(review_runs(src, context("synchronize", ready, "true", "true")), "J4 a labelled code row PR does")
-    check(not review_runs(src, context("synchronize", (), "true", "true")), "J5 an unlabelled code row PR does not")
+    # v5.21.0 (Tenant): on GitHub a code head is reviewed with no label and on any branch.
+    check(review_runs(src, context("synchronize", (), "true", "true")), "J5 an unlabelled code row PR does too (v5.21.0)")
     check(not review_runs(src, context("opened", ready, "", "")), "J6 no scope answer: no review job")
     check(not review_runs(src, context("labeled", (), "false", "false", label="dept:software")),
           "J7 an unrelated label on a non-code PR runs no review job")
@@ -489,18 +525,19 @@ def main():
     # R
     review = job(src, "review")
     guard = run_script(step(review, "Check the container, the request, the head and any standing verdict"))
-    m = re.search(r"(# No code changed[^\n]*\nif \[ \"\$CODE\" = false \] && [^\n]*; then\n.*?\nfi\n)", guard, re.S)
+    # v5.21.0: the block also waits for a green CI Gate (GitHub) and holds a sensitive change (code-review-v5210-tests.py).
+    m = re.search(r"(if \[ \"\$CODE\" = false \] && [^\n]*; then\n.*?\nfi\n)", guard, re.S)
     block = m.group(1) if m else ""
     lab = guard.find("labels=$(jq -c '[.labels[]?.name]' <<<\"$pr\")")
     nc = guard.find("if [ \"$CODE\" = false ] && ")
-    ret = guard.find("skip=retargeted")
+    ret = guard.find("designed_exit retargeted")  # v5.21.0: the retargeted exit is a designed_exit
     check(block and 0 < ret < nc < lab, "R1 the guard's no-code branch sits after the live PR checks, before the label checks")
     snippet = block
     for code, author, fork, nocode in (("false", TRUSTED, False, True), ("true", TRUSTED, False, False), ("", TRUSTED, False, False),
                                        ("false", TRUSTED, True, False), ("false", "outsider", False, False)):
         want = {"requested": "true", "nocode": "true"} if nocode else {}
         pre = "set -euo pipefail\npr=" + shlex.quote(json.dumps(live_pr((), author, fork))) + "\n"
-        rc, out, _, o = run_fake(pre + snippet + "echo WENT_ON\n", [], dict(base_env, CODE=code))
+        rc, out, _, o = run_fake(pre + snippet + "echo WENT_ON\n", [], dict(base_env, CODE=code, FORGE="gitea"))
         went = "WENT_ON" in out
         check(rc == 0 and o == want and went == (not nocode), f"R2 CODE={code!r} author {author} fork={fork}: no-code approval={nocode} (got {o}, {went})")
     # v5.13.0: on GitHub the codex job's own scope step answers first.
@@ -528,12 +565,13 @@ def main():
     # LOCAL (security): .github/dependabot.yml for .github/workflows/ci.yml, which is code.
     for names in (["docs/a.md", ".github/dependabot.yml", "go.yaml"], ["LICENSE"]):
         rc, out, _, _ = run_fake(gate, gate_routes(names, (), None), dict(genv, HEAD_REF="feature/x"))
-        check(rc == 0 and "no code changed" in out, f"G1 non-code {names}: the gate passes without a review (rc={rc})")
+        check(rc == 0 and "are not code (ruling 2029" in out, f"G1 non-code {names}: the gate passes without a review (rc={rc})")
     # v5.14.7: a workflow file is never no-code (REVIEWED_PATHS).
     rc, out, _, _ = run_fake(gate, gate_routes(["docs/a.md", ".github/workflows/ci.yml"], (), None), dict(genv, HEAD_REF="feature/x"))
     check(rc == 3 and "no code changed" not in out, f"G1b docs and a workflow: not exempt, fails without a review (rc={rc})")
     rc, out, _, _ = run_fake(gate, gate_routes(["main.go"], ("code-review", "task:ready"), "APPROVED"), dict(genv, HEAD_REF="feature/x"))
-    check(rc == 3 and "not a SPEC row PR" in out, f"G2 code off a row branch: the gate fails and says why (rc={rc})")
+    check("at least one is code" in out and "not a SPEC row PR" not in out,
+          f"G2 code off a row branch: past to the verdict, no row check (v5.21.0) (rc={rc})")
     rc, out, _, _ = run_fake(gate, gate_routes(["main.go"], ("main-fix",), "APPROVED"), dict(genv, HEAD_REF="feature/x"))
     past = lambda out: "at least one is code" in out and "not a SPEC row PR" not in out
     check(past(out), f"G3 code under main-fix: past the row check to the verdict (rc={rc})")
@@ -551,7 +589,7 @@ def main():
         check("fork or an untrusted author" in out and "not a SPEC row PR" not in out,
               f"G9 non-code from {what}: the normal review path, no row rule (rc={rc})")
     rc, out, _, _ = run_fake(gate, gate_routes(["docs/a.md"], (), None, "jeremyhahn"), dict(genv, HEAD_REF="feature/x"))
-    check(rc == 0 and "no code changed" in out, f"G10 non-code from the owner, same repository: passes (rc={rc})")
+    check(rc == 0 and "are not code (ruling 2029" in out, f"G10 non-code from the owner, same repository: passes (rc={rc})")
     rc, out, _, _ = run_fake(gate, gate_routes(["docs/a.md"], (), None), dict(genv, HEAD_REF="feature/x", TRUSTED_PR=""))
     check(rc == 3, f"G11 an empty TRUSTED_PR trusts nobody (rc={rc})")
     rc, out, _, _ = run_fake(gate, [["/compare/*", 500, "{}"]], dict(genv, HEAD_REF="row/12-x"))

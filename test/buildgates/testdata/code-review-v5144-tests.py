@@ -38,6 +38,20 @@ import subprocess
 import sys
 import tempfile
 
+# v5.21.0: cr_facts (the forge's trees and dependency blobs) and cr_gen_re (no generated file verified) are stubbed in this suite: every changed path is a
+# regular file at both commits and every dependency change a version bump. code-review-v5210-tests.py runs the
+# real one against a stub forge.
+CR_FACTS_STUB = r"""cr_facts() { jq -c '[.[]? | objects | .filename, .previous_filename | strings] as $n
+  | {modes: ($n | map({key: ., value: {base: {mode: "100644"}, head: {mode: "100644"}}}) | from_entries),
+     deps: ($n | map({key: ., value: "pass"}) | from_entries)}' "$1" 2>/dev/null || echo null; }
+cr_gen_re() { :; }
+"""
+
+# designed_exit (v5.21.0): the template's own definition, read from code-review.yml.
+DESIGNED_EXIT = "\n".join(l[10:] for l in re.search(r"\n          designed_exit\(\) \{\n.*?\n          \}\n",
+    (pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parent.parent
+     / "code-review.yml").read_text(), re.S).group(0).strip("\n").split("\n")) + "\n"
+
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOW = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
 # v5.20.0: the version history ships beside the workflow (CHANGELOG-code-review.md);
@@ -122,6 +136,13 @@ for glob, c, b in json.loads(os.environ["FAKE_ROUTES"]):
     if fnmatch.fnmatchcase(path, glob):
         code, body = c, b
         break
+# v5.21.0: a change no model reviews passes on a green CI Gate; green unless a route says otherwise.
+# v5.21.0: the commit status Code Review (CR_STATUS_SH) is accepted unless a route says otherwise.
+if body == '{"message":"no route"}' and "/statuses/" in path:
+    code, body = 201, "{}"
+if body == '{"message":"no route"}' and "/check-runs?check_name=CI%20Gate" in path:
+    code, body = 200, json.dumps({"check_runs": [{"id": 1, "name": "CI Gate", "app": {"slug": "github-actions"},
+                                                  "status": "completed", "conclusion": "success"}]})
 if out:
     open(out, "w").write(body)
 else:
@@ -247,7 +268,7 @@ def run_rounds(block, hist, labels, sha):
         out_file = os.path.join(tmp, "out")
         open(out_file, "w").close()
         script = ("set -euo pipefail\n"
-                  "die() { echo \"die: $*\"; exit 9; }\n"
+                  "die() { echo \"die: $*\"; exit 9; }\n" + DESIGNED_EXIT +
                   "relabel() { echo \"relabel $*\" >> \"$WORK/relabels\"; }\n"
                   "api_all() { echo '[]'; }\n"
                   "api() { echo \"api called\"; exit 8; }\n" + block + "\n")
@@ -337,9 +358,12 @@ def section_d(src):
     for tool in ("jq", "bash", "grep", "python3"):
         if shutil.which(tool) is None:
             fatal(f"{tool} is not on PATH")
-    env = {k: env_value(src, k) for k in ("NON_CODE_PATHS", "REVIEWED_PATHS", "CONFIG_ONLY_EXCLUDE", "ROW_BRANCH", "TRUSTED_AUTHORS", "TRUSTED_PR",
+    env = {k: env_value(src, k) for k in ("NON_CODE_PATHS", "REVIEWED_PATHS", "CONFIG_ONLY_EXCLUDE", "SENSITIVE_PATHS", "ROW_BRANCH", "TRUSTED_AUTHORS", "TRUSTED_PR",
                                           "DEPENDENCY_BOT", "DEPENDENCY_PATHS", "DEPENDENCY_UPDATE",
                                           "DEPENDENCY_BOT_ID", "DEPENDENCY_COMMITTER", "DEPENDENCY_COMMITTER_ID")}
+    env["NOT_CODE_SH"] = not_code_sh(src)
+    env["CR_STATUS_SH"] = env_block(src, "CR_STATUS_SH")
+    env["CR_SKIP_SH"] = env_block(src, "CR_SKIP_SH")  # v5.21.0: a no-code head from an untrusted author reaches the verdict
     check(env["DEPENDENCY_BOT"] == BOT and env["DEPENDENCY_BOT_ID"] == str(BOT_ID)
           and env["DEPENDENCY_COMMITTER"] == "web-flow" and env["DEPENDENCY_COMMITTER_ID"] == str(WEB_FLOW_ID),
           "D0 DEPENDENCY_BOT is dependabot[bot] (id 49699333); its commits' committer is web-flow (id 19864447)")
@@ -414,12 +438,12 @@ def section_d(src):
     code = run_script(scope_step)
     cenv = dict(env, HEAD_REF="dependabot/go_modules/x-1.2.3")
     for what, files, author, want_deps, want_code in (
-            ("dependabot, go.mod and go.sum", DEPS_OK, BOT, "true", "true"),
-            # v5.14.7: a workflow file is never no-code, so code=true; the update is still deps=true.
+            # v5.21.0 (ruling 2029 (a)): manifests, locks and workflows are not code; the update is still deps=true.
+            ("dependabot, go.mod and go.sum", DEPS_OK, BOT, "true", "false"),
             ("dependabot, package files and a uses: bump", [f("package.json"), f(".github/workflows/ci.yml", BUMP)],
-             BOT, "true", "true"),
+             BOT, "true", "false"),
             ("dependabot, go.mod and main.go", DEPS_OK + [f("main.go")], BOT, "false", "true"),
-            ("a factory App, only go.mod", [f("go.mod")], "o-agent[bot]", "false", "true")):
+            ("a factory App, only go.mod", [f("go.mod")], "o-agent[bot]", "false", "false")):
         routes = [["/pulls/7/files?*&page=1", 200, json.dumps(files)], files_route([])] + commits_routes(ONE) + [
                   ["/pulls/7", 200, json.dumps(live_pr(author))]]
         rc, out, reqs, o = run_fake(code, routes, cenv)
@@ -467,7 +491,7 @@ def section_d(src):
     # D4: the post step's body.
     post = step(review, "Post the verdict")
     check("          DEPS: ${{ steps.guard.outputs.deps }}\n" in post
-          and "Dependency update by $DEPENDENCY_BOT" in post and "No code changed; code review not required." in post,
+          and "Dependency update by $DEPENDENCY_BOT" in post and "No code changed (ruling 2029): " in post,
           "D4 the post step approves a dependency update saying why, and a no-code PR as before")
 
     # D5: both gates, end to end.
@@ -493,14 +517,16 @@ def section_d(src):
         rc, out = gate(script, [f(".github/workflows/ci.yml", BUMP), f("web/package-lock.json")])
         check(rc == 0 and "dependency update" in out, f"D5 {name} gate: dependabot, an action bump and a lock: passes (rc={rc})")
         rc, out = gate(script, DEPS_OK + [f("main.go")])
-        check(rc == 3 and "dependency update" not in out and "not a SPEC row PR" in out,
-              f"D5 {name} gate: dependabot with a Go file: a normal review, which this branch never gets: fails (rc={rc})")
+        # v5.21.0 (Tenant): code on a Dependabot branch is reviewed like any code (no row-branch refusal).
+        check(rc == 3 and "dependency update" not in out and "not a SPEC row PR" not in out and "must approve" in out,
+              f"D5 {name} gate: dependabot with a Go file: a normal review, no approval yet: fails at the verdict (rc={rc})")
         rc, out = gate(script, [f(".github/workflows/ci.yml", RUN_LINE)])
         check(rc == 3 and "dependency update" not in out,
               f"D5 {name} gate: dependabot, a workflow `run:` change, no approval: not exempt, fails (rc={rc})")
+        # v5.21.0 (ruling 2029 (a), (b)): go.mod is not code, so a trusted author's head passes on a green CI Gate.
         rc, out = gate(script, [f("go.mod")], author="o-agent[bot]")
-        check(rc == 3 and "dependency update" not in out,
-              f"D5 {name} gate: a factory App with only go.mod, no approval: not exempt, fails (rc={rc})")
+        check(rc == 0 and "dependency update" not in out and "are not code (ruling 2029" in out,
+              f"D5 {name} gate: a factory App with only go.mod, no approval: not code, passes on a green CI Gate (rc={rc})")
         rc, out = gate(script, [f("go.mod")], commits=[cm(), cm("o-agent[bot]")])
         check(rc == 3 and "dependency update" not in out,
               f"D5 {name} gate: an agent's commit on the Dependabot branch, only go.mod: not exempt, fails (rc={rc})")
@@ -521,6 +547,17 @@ def section_d(src):
         rc, out = gate(script, DEPS_OK, labels=("needs-coordinator", "do-not-finish"))
         check(rc == 0 and "dependency update" in out,
               f"D5 {name} gate: dependabot with needs-coordinator and do-not-finish: no hold, passes (rc={rc})")
+
+
+def not_code_sh(src):
+    """v5.21.0: the workflow env NOT_CODE_SH (cr_not_code_re, cr_split), which the code steps eval."""
+    return env_block(src, "NOT_CODE_SH") + CR_FACTS_STUB
+
+
+def env_block(src, name):
+    """v5.21.0: a workflow-level `NAME: |` block (NOT_CODE_SH, CR_STATUS_SH), de-indented."""
+    m = re.search(r"\n  " + name + r": \|\n((?:    [^\n]*\n|\n)+?)(?=  \S|\S)", src)
+    return "".join(l[4:] + "\n" for l in m.group(1).split("\n")) if m else ""
 
 
 def main():

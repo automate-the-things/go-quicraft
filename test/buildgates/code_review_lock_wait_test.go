@@ -69,7 +69,7 @@ func extractLockWaitLib(t *testing.T) lockWaitLib {
 		switch {
 		case strings.Contains(m[1], "limit"):
 			lib.reviewArg = m[1]
-		default:
+		case lib.refresh == "":
 			lib.refresh = m[1]
 		}
 	}

@@ -1,8 +1,4 @@
-# code-review-on-ci-template: v1.1.0 + v1.1.2 CI Gate -- re-run a pull request's Codex review when its CI completes green
-#
-# v1.1.2 (code-review.yml v5.20.7): ci_gate_state reads only the newest
-# CI Gate check run on the head, so an older skipped or cancelled run
-# beside a green re-run no longer reads as failure.
+# code-review-on-ci-template: v1.1.3 -- re-run a pull request's Codex review when its CI completes green
 #
 # v1.0.0 (code-review.yml v5.17.0, owner ruling 1856: frontier calls once
 # per head on a green gate; B3): code-review.yml reads CI Gate once before a
@@ -28,9 +24,21 @@
 #     run whose guard passed, has not run yet (it reads the gate itself),
 #     or failed for another reason. At most RERUN_MAX_ATTEMPT attempts.
 #
+# v1.1.1 (F8): the job token is read by curl from a header file
+# (mode 0600, removed on exit), never from its command line.
+#
+# v1.1.2 (code-review.yml v5.20.7): ci_gate_state reads only the newest
+# CI Gate check run on the head, so an older skipped or cancelled run
+# beside a green re-run no longer reads as failure.
+#
+# v1.1.3 (code-review.yml v5.21.0, REVIEW_GATE=status): a guard that waited
+# for CI Gate under the status gate ends green with the notice
+# `review-round outcome=<why>: [ci-gate] ...`; that run, once completed, is
+# re-run whole (POST .../rerun), at most RERUN_MAX_ATTEMPT attempts.
+#
 # No checkout and no repository code: API calls only, with the job token.
 # GitHub only (Gitea has no workflow_run; its guard does not gate on CI).
-# Tests: testdata/code-review-v5170p1-tests.py.
+# Tests: testdata/code-review-v5170p1-tests.py, code-review-v5207-tests.py.
 name: Code Review on CI
 
 on:
@@ -70,8 +78,11 @@ jobs:
         run: |
           set -euo pipefail
           die() { echo "::error::$*" >&2; exit 1; }
+          HDR=$(umask 077; mktemp)
+          trap 'rm -f "$HDR"' EXIT
+          printf 'Authorization: Bearer %s\n' "$GH_TOKEN" > "$HDR"
           gha() { # path -> body; dies unless 2xx
-            curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" \
+            curl -fsS --retry 3 -H @"$HDR" \
               -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "$API$1"
           }
           # Only the GitHub Actions app's CI Gate counts (code-review.yml lib.sh).
@@ -94,6 +105,11 @@ jobs:
               return 0
             fi
             [ "$gs" = completed ] || { echo wait; return 0; }
+            if [ "$gc" = success ] && grep -qE 'review-round outcome=[a-z-]+: \[ci-gate\]' "$2"; then
+              [ "$rs" = completed ] || { echo wait; return 0; }
+              if [ "$ra" -ge "$RERUN_MAX_ATTEMPT" ]; then echo capped; else echo rerun-all; fi
+              return 0
+            fi
             if [ "$gc" != failure ] || ! grep -qF '[ci-gate]' "$2"; then echo 'done'; return 0; fi
             [ "$rs" = completed ] || { echo wait; return 0; }
             if [ "$ra" -ge "$RERUN_MAX_ATTEMPT" ]; then echo capped; else echo rerun; fi
@@ -132,9 +148,13 @@ jobs:
               done
               case "$d" in
                 rerun)
-                  curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+                  curl -fsS -X POST -H @"$HDR" -H 'Accept: application/vnd.github+json' \
                     "$API/actions/runs/$id/rerun-failed-jobs" >/dev/null || die "cannot re-run run $id"
                   echo "PR #$pr: re-ran the failed jobs of run $id (CI Gate green on $HEAD_SHA)."; break ;;
+                rerun-all)
+                  curl -fsS -X POST -H @"$HDR" -H 'Accept: application/vnd.github+json' \
+                    "$API/actions/runs/$id/rerun" >/dev/null || die "cannot re-run run $id"
+                  echo "PR #$pr: re-ran run $id, which waited for CI Gate under REVIEW_GATE=status (CI Gate green on $HEAD_SHA)."; break ;;
                 capped) echo "::error::PR #$pr: run $id is at attempt $RERUN_MAX_ATTEMPT; re-run it by hand."; bad=1; break ;;
                 'done') echo "PR #$pr: no Code Review run on $HEAD_SHA waits for CI Gate."; break ;;
               esac

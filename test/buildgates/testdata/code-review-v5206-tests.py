@@ -163,7 +163,7 @@ b = body(bad, [P2])
 check("M a bad value: the last line states P0 P1, the set in force", last(b) == "P0 and P1 request changes; P2 and P3 are advisory.", last(b))
 
 # ---- W: wiring and documentation ---------------------------------------------------------------
-check("W code-review.yml is v5.20.6 or a later v5.20", re.match(r"# code-review-template: v5\.20\.([6-9]|[1-9][0-9]) ", WF) is not None, WF[:40])
+check("W code-review.yml is v5.20.6 or later", re.match(r"# code-review-template: v5\.(20\.([6-9]|[1-9][0-9])|(2[1-9]|[3-9][0-9])\.[0-9]+) ", WF) is not None, WF[:40])
 check("W the post step reads REVIEW_BLOCKING from the repository variables, never a secret",
       "          REVIEW_BLOCKING: ${{ vars.REVIEW_BLOCKING }}\n" in ENV and "secrets.REVIEW_BLOCKING" not in WF)
 check("W blocking_set is called with the variable; the decision and the body use its set",
@@ -177,8 +177,8 @@ check("W the changelog has the v5.20.6 entry, before v5.20.5",
 if HANDBOOK:
     root = HERE.parents[3]
     rd = (HERE.parent / "README.md").read_text()
-    check("W the README row is v5.20.6 or a later v5.20 and names REVIEW_BLOCKING",
-          re.search(r"\| `code-review\.yml` \| v5\.20\.([6-9]|[1-9][0-9]) \|", rd) is not None and "REVIEW_BLOCKING" in rd)
+    check("W the README row is v5.20.6 or later and names REVIEW_BLOCKING",
+          re.search(r"\| `code-review\.yml` \| v5\.(20\.([6-9]|[1-9][0-9])|(2[1-9]|[3-9][0-9])\.[0-9]+) \|", rd) is not None and "REVIEW_BLOCKING" in rd)
     check("W docs-ci runs this suite", "code-review-v5206-tests.py" in (root / ".github/workflows/docs-ci.yml").read_text())
 
 print(f"\n{failed} failed")
