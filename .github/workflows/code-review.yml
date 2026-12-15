@@ -961,7 +961,7 @@ jobs:
           shopt -s inherit_errexit
           [ -n "$NON_CODE_PATHS" ] || { echo "::error::NON_CODE_PATHS is empty" >&2; exit 1; }
           # Fail closed: an empty list would make every not-code head non-sensitive.
-          [ -n "${REVIEWED_PATHS:-}" ] && [ -n "${CONFIG_ONLY_EXCLUDE:-}" ] ||
+          { [ -n "${REVIEWED_PATHS:-}" ] && [ -n "${CONFIG_ONLY_EXCLUDE:-}" ]; } ||
             { echo "::error::REVIEWED_PATHS or CONFIG_ONLY_EXCLUDE is empty" >&2; exit 1; }
           hdr=(-H "Authorization: token $GH_API_TOKEN")
           [ "$FORGE" != github ] ||
@@ -1780,7 +1780,7 @@ jobs:
           shopt -s inherit_errexit
           [ -n "$NON_CODE_PATHS" ] || { echo "::error::NON_CODE_PATHS is empty" >&2; exit 1; }
           # Fail closed: an empty list would make every not-code head non-sensitive.
-          [ -n "${REVIEWED_PATHS:-}" ] && [ -n "${CONFIG_ONLY_EXCLUDE:-}" ] ||
+          { [ -n "${REVIEWED_PATHS:-}" ] && [ -n "${CONFIG_ONLY_EXCLUDE:-}" ]; } ||
             { echo "::error::REVIEWED_PATHS or CONFIG_ONLY_EXCLUDE is empty" >&2; exit 1; }
           hdr=(-H "Authorization: token $GH_API_TOKEN")
           [ "$FORGE" != github ] ||
@@ -4804,7 +4804,7 @@ jobs:
             exit 0
           fi
           live_pr=$(get "/pulls/$PR_NUM") || fail "cannot read PR $PR_NUM"
-          live_labels=$(jq -r '.labels[]?.name' <<<"$live_pr") || fail "cannot read the labels of PR $PR_NUM"
+          jq -r '.labels[]?.name' <<<"$live_pr" >/dev/null || fail "cannot read the labels of PR $PR_NUM"
           # v5.21.0 (Tenant): a head that changes code is reviewed whatever its branch name or labels; whether it
           # names a SPEC row is ruling 2021's Row check, never a reason to refuse it here.
           if [ "$nocode" = 1 ]; then
@@ -6255,7 +6255,7 @@ jobs:
             exit 0
           fi
           live_pr=$(get "/pulls/$PR_NUM") || fail "cannot read PR $PR_NUM"
-          live_labels=$(jq -r '.labels[]?.name' <<<"$live_pr") || fail "cannot read the labels of PR $PR_NUM"
+          jq -r '.labels[]?.name' <<<"$live_pr" >/dev/null || fail "cannot read the labels of PR $PR_NUM"
           # v5.21.0 (Tenant): a head that changes code is reviewed whatever its branch name or labels; whether it
           # names a SPEC row is ruling 2021's Row check, never a reason to refuse it here.
           if [ "$nocode" = 1 ]; then

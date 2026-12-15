@@ -52,7 +52,8 @@ cr_gen_re() { :; }
 
 # designed_exit (v5.21.0): the template's own definition, read from code-review.yml.
 DESIGNED_EXIT = "\n".join(l[10:] for l in re.search(r"\n          designed_exit\(\) \{\n.*?\n          \}\n",
-    (pathlib.Path(__file__).resolve().parent.parent / "code-review.yml").read_text(), re.S).group(0).strip("\n").split("\n")) + "\n"
+    (pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parent.parent
+     / "code-review.yml").read_text(), re.S).group(0).strip("\n").split("\n")) + "\n"
 
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOW = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
