@@ -488,36 +488,17 @@ func (w *commitWorker) processBatch() {
 	// mode (logdb == nil), skip the conversion entirely to avoid
 	// allocating logdb.Entry slices and copying fields that will
 	// never be persisted.
-	var saveErr error
-	if w.logdb != nil {
-		w.logdbBuf, w.flatBuf = protoUpdatesToLogDBReuse(w.logdbBuf, w.flatBuf, w.batch)
-		for attempt := range saveStateMaxRetries {
-			saveErr = w.logdb.SaveState(w.logdbBuf)
-			if saveErr == nil {
-				break
-			}
-			// A sealed barrier will not unseal within the backoff, and a
-			// shard's refused hard state is refused again on any retry; the
-			// settling below handles both instead.
-			if w.isSealedSaveErr(saveErr) || isShardRefusal(saveErr) {
-				break
-			}
-			if attempt < saveStateMaxRetries-1 {
-				if cancelled := w.retryWait(attempt); cancelled {
-					// Shutdown fired during the retry backoff. The batch
-					// was never persisted, so its committed entries will
-					// never reach the apply worker. Clear commitPending
-					// and fail pending proposals for every node in the
-					// batch before returning, mirroring the saveErr
-					// cleanup path below. Without this, callers block
-					// until their context deadline and the nodes are left
-					// stuck with commitPending=true.
-					w.failBatchSaveState(saveErr)
-					observe()
-					return
-				}
-			}
-		}
+	cancelled, saveErr := w.saveBatch()
+	if cancelled {
+		// Shutdown fired during the retry backoff. The batch was never
+		// persisted, so its committed entries will never reach the apply
+		// worker. Clear commitPending and fail pending proposals for every
+		// node in the batch before returning, mirroring the saveErr cleanup
+		// path below. Without this, callers block until their context
+		// deadline and the nodes are left stuck with commitPending=true.
+		w.failBatchSaveState(saveErr)
+		observe()
+		return
 	}
 
 	if saveErr != nil {
@@ -600,6 +581,31 @@ func (w *commitWorker) processBatch() {
 	}
 	observe()
 	w.clearBatch()
+}
+
+// saveBatch writes the batch to LogDB, retrying a failed SaveState with the
+// backoff schedule. It never retries the sealed barrier's refusal, which no
+// retry clears before the unseal, nor a shard's refused hard state, which is
+// refused again on any retry; processBatch settles both. cancelled reports
+// that shutdown fired during a backoff, with saveErr the last failure. In
+// memory mode (logdb == nil) nothing is converted or persisted.
+func (w *commitWorker) saveBatch() (cancelled bool, saveErr error) {
+	if w.logdb == nil {
+		return false, nil
+	}
+	w.logdbBuf, w.flatBuf = protoUpdatesToLogDBReuse(w.logdbBuf, w.flatBuf, w.batch)
+	for attempt := range saveStateMaxRetries {
+		saveErr = w.logdb.SaveState(w.logdbBuf)
+		if saveErr == nil || w.isSealedSaveErr(saveErr) || isShardRefusal(saveErr) {
+			return false, saveErr
+		}
+		if attempt < saveStateMaxRetries-1 {
+			if w.retryWait(attempt) {
+				return true, saveErr
+			}
+		}
+	}
+	return false, saveErr
 }
 
 // commitBatchItem commits one persisted batch update to its owning node and

@@ -1352,13 +1352,13 @@ func assertRegression(t *testing.T, err error, shardID, replicaID uint64, stored
 	if !errors.Is(err, hardstate.ErrHardStateRegression) {
 		t.Fatalf("SaveState = %v, want ErrHardStateRegression", err)
 	}
-	var re *hardstate.HardStateRegressionError
+	var re *hardstate.RegressionError
 	if !errors.As(err, &re) {
-		t.Fatalf("SaveState = %T, want *HardStateRegressionError", err)
+		t.Fatalf("SaveState = %T, want *RegressionError", err)
 	}
-	want := hardstate.HardStateRegressionError{ShardID: shardID, ReplicaID: replicaID, Stored: stored, Refused: refused}
+	want := hardstate.RegressionError{ShardID: shardID, ReplicaID: replicaID, Stored: stored, Refused: refused}
 	if *re != want {
-		t.Fatalf("HardStateRegressionError = %+v, want %+v", *re, want)
+		t.Fatalf("RegressionError = %+v, want %+v", *re, want)
 	}
 }
 
