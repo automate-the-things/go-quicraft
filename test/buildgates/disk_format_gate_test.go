@@ -451,6 +451,65 @@ func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
 	})
 }
 
+// TestDiskFormatGate_RetainedOlderRecords pins that a release keeps reading
+// the older layouts the last release still read: directories that release
+// wrote can hold records it retained in those layouts, so every kept fixture
+// at the tag stays kept, unchanged, and decoded by a passing test, whether or
+// not the current fixture changed.
+func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
+	const (
+		prev    = "v1.0.0-rc.3"
+		version = "1.0.0-rc.4"
+	)
+	// released returns a repository whose tag prev keeps the rc.2 bytes and
+	// a test that decodes them.
+	released := func(t *testing.T) *diskGateRepo {
+		r := newDiskGateRepo(t)
+		r.change(true, readsKept)
+		r.git("-c", "tag.gpgsign=false", "tag", prev)
+		return r
+	}
+
+	t.Run("retained record still read passes", func(t *testing.T) {
+		r := released(t)
+		r.commit("no layout change")
+		if out, err := r.gateAt(prev, version); err != nil {
+			t.Fatalf("gate failed with the retained record still read: %v\n%s", err, out)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		drop func(r *diskGateRepo)
+	}{
+		{"older decoder dropped with its kept copy fails", func(r *diskGateRepo) {
+			r.git("rm", "-q", diskGateKept, "pkg/proto/golden_previous_test.go")
+			r.write("pkg/proto/codec.go", rejectsOldCodec)
+		}},
+		{"older decoder dropped, kept copy left fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/codec.go", rejectsOldCodec)
+		}},
+		{"test of the kept copy removed fails", func(r *diskGateRepo) {
+			r.git("rm", "-q", "pkg/proto/golden_previous_test.go")
+		}},
+		{"kept copy rewritten fails", func(r *diskGateRepo) {
+			r.write(diskGateKept, "new bytes\x00\x09")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := released(t)
+			tc.drop(r)
+			r.commit("drop the older layout")
+			out, err := r.gateAt(prev, version)
+			if err == nil {
+				t.Fatalf("gate passed with the %s record no longer read:\n%s", diskGateBaseline, out)
+			}
+			if !strings.Contains(out, diskGateKept) {
+				t.Errorf("failure does not name %s:\n%s", diskGateKept, out)
+			}
+		})
+	}
+}
+
 // wireOnlyFixtures are the pinned layouts only the wire gate guards: they are
 // never persisted.
 var wireOnlyFixtures = []string{
