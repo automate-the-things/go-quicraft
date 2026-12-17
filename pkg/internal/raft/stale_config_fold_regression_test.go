@@ -16,6 +16,7 @@ package raft
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -134,5 +135,126 @@ func TestStaleConfigRecovery_FoldedEntriesKeepMembership(t *testing.T) {
 					"the state machine", p.r.log.processed, tc.index)
 			}
 		})
+	}
+}
+
+
+// TestStaleConfigRecovery_ReplaySyncFailureReachesCommit pins that a voting-set
+// sync the campaign replay could not complete is not lost when the apply path
+// later delivers the folded entries: Peer.Commit reports it, and no campaign
+// runs on the voting maps it left stale.
+func TestStaleConfigRecovery_ReplaySyncFailureReachesCommit(t *testing.T) {
+	quietLogs(t)
+	base := make(map[uint64]string, maxVotingMembers)
+	for id := uint64(1); id <= uint64(maxVotingMembers); id++ {
+		base[id] = fmt.Sprintf("a%d", id)
+	}
+	over := []proto.ConfigChange{{
+		Type: proto.AddNode, ReplicaID: uint64(maxVotingMembers) + 1, Address: "a65",
+	}}
+	p := staleRestartPeer(t, 1, base, over)
+	if p.staleConfigThrough != 2 {
+		t.Fatalf("fixture: staleConfigThrough %d, want 2", p.staleConfigThrough)
+	}
+
+	if targets := tickToCampaign(t, p); len(targets) != 0 {
+		t.Fatalf("campaigned on voting maps the replay could not sync: solicited %d replicas",
+			len(targets))
+	}
+	if targets := tickToCampaign(t, p); len(targets) != 0 {
+		t.Fatalf("a later timeout campaigned on voting maps still stale: solicited %d replicas",
+			len(targets))
+	}
+
+	entries := p.logReader.(*testLogReader).entries
+	err := p.Commit(proto.Update{CommittedEntries: entries})
+	if !errors.Is(err, ErrTooManyVotingMembers) {
+		t.Fatalf("Peer.Commit = %v, want ErrTooManyVotingMembers: the replay's "+
+			"sync failure never reaches the engine", err)
+	}
+}
+
+// TestStaleConfigRecovery_FullRestoreRefoldsResentEntries pins that a full
+// snapshot restore ties the fold marker to the membership it installs: the
+// entries above the snapshot that a campaign had folded, discarded with the
+// replaced log, change the membership again when the leader resends and
+// commits them.
+func TestStaleConfigRecovery_FullRestoreRefoldsResentEntries(t *testing.T) {
+	quietLogs(t)
+	tail := []proto.ConfigChange{
+		{Type: proto.AddNode, ReplicaID: 4, Address: "a4"},
+		{Type: proto.AddNode, ReplicaID: 5, Address: "a5"},
+		{Type: proto.AddNode, ReplicaID: 6, Address: "a6"},
+		{Type: proto.AddNode, ReplicaID: 7, Address: "a7"},
+	}
+	p := staleRestartPeer(t, 1, map[uint64]string{1: "a1", 2: "a2", 3: "a3"}, tail)
+	lr := p.logReader.(*testLogReader)
+	lr.state.Commit = 1
+	p, err := NewPeer(testConfigWithID(1, 1), lr, nil)
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+
+	// The campaign folds the proven change at 4 above the commit index 1.
+	if targets := tickToCampaign(t, p); !slices.Equal(targets, []uint64{2, 3, 4, 5, 6}) {
+		t.Fatalf("fixture: solicited %v, want [2 3 4 5 6]", targets)
+	}
+	if p.configFoldedThrough != 4 {
+		t.Fatalf("fixture: configFoldedThrough %d, want 4", p.configFoldedThrough)
+	}
+
+	// A snapshot at 3, between the commit index and the fold, whose term does
+	// not match the local entry: raft takes the full-restore path.
+	term := p.r.term + 1
+	if err := p.Handle(proto.Message{
+		Type: proto.InstallSnapshot, Origin: proto.OriginLocal,
+		From: 2, To: 1, ShardID: 1, Term: term,
+		Snapshot: proto.Snapshot{
+			ShardID: 1, ReplicaID: 1, Index: 3, Term: term,
+			Membership: proto.Membership{
+				Addresses:      map[uint64]string{1: "a1", 2: "a2", 3: "a3", 4: "a4", 5: "a5"},
+				ConfigChangeID: 3,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Handle(InstallSnapshot): %v", err)
+	}
+	if p.r.log.committed != 3 || p.r.log.lastIndex() != 3 {
+		t.Fatalf("fixture: committed %d last %d after the restore, want 3 and 3",
+			p.r.log.committed, p.r.log.lastIndex())
+	}
+	if got := voterIDs(p); !slices.Equal(got, []uint64{1, 2, 3, 4, 5}) {
+		t.Fatalf("fixture: voters %v after the restore, want [1 2 3 4 5]", got)
+	}
+
+	// The leader resends and commits the entries the restore discarded.
+	resent := []proto.Entry{
+		{Index: 4, Term: term, Type: proto.EntryConfigChange, Cmd: marshalConfigChange(t, tail[2])},
+		{Index: 5, Term: term, Type: proto.EntryConfigChange, Cmd: marshalConfigChange(t, tail[3])},
+	}
+	if err := p.Handle(proto.Message{
+		Type: proto.Replicate, From: 2, To: 1, ShardID: 1, Term: term,
+		LogIndex: 3, LogTerm: term, Commit: 5, Entries: resent,
+	}); err != nil {
+		t.Fatalf("Handle(Replicate): %v", err)
+	}
+	for range 10 {
+		if !p.HasUpdate(0) {
+			break
+		}
+		update, err := p.GetUpdate(true, 0)
+		if err != nil {
+			t.Fatalf("GetUpdate: %v", err)
+		}
+		if err := p.Commit(update); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+	}
+	if p.r.log.processed != 5 {
+		t.Fatalf("fixture: processed %d, want 5", p.r.log.processed)
+	}
+	if got := voterIDs(p); !slices.Equal(got, []uint64{1, 2, 3, 4, 5, 6, 7}) {
+		t.Fatalf("voters %v after the resent entries commit, want [1 2 3 4 5 6 7]: "+
+			"the fold marker kept the discarded fold and skipped them", got)
 	}
 }
