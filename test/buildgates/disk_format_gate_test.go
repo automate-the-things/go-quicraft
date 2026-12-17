@@ -408,6 +408,10 @@ func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
 		{"alias to the same value is no bump", "\tpayloadTypeEntries byte = 0x0b\n", "\tentriesV1 byte = 0x0b\n\tpayloadTypeEntries = entriesV1\n", false},
 		{"value moved behind an unchanged alias is a bump", "\tentriesV1 byte = 0x0b\n\tpayloadTypeEntries = entriesV1\n", "\tentriesV1 byte = 0x0f\n\tpayloadTypeEntries = entriesV1\n", true},
 		{"literal value change is a bump", "\tpayloadTypeEntries byte = 0x0b // entries\n", "\tpayloadTypeEntries byte = 0x0f // entries\n", true},
+		{"string split by + is no bump", "\tpayloadTypeEntries = \"QRSNAP1\"\n", "\tpayloadTypeEntries = \"QR\" + \"SNAP1\"\n", false},
+		{"raw string of the same text is no bump", "\tpayloadTypeEntries = \"QR\" + \"SNAP1\"\n", "\tpayloadTypeEntries = `QRSNAP1` // magic\n", false},
+		{"later token of a + string changed is a bump", "\tpayloadTypeEntries = \"QR\" + \"SNAP1\"\n", "\tpayloadTypeEntries = \"QR\" + \"SNAP2\"\n", true},
+		{"string holding // changed is a bump", "\tpayloadTypeEntries = \"QR//A\"\n", "\tpayloadTypeEntries = \"QR//B\"\n", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newDiskGateRepo(t)
@@ -434,21 +438,32 @@ func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
 		})
 	}
 
-	t.Run("unevaluable discriminator fails", func(t *testing.T) {
-		r := newDiskGateRepo(t)
-		r.write(diskGateDiscriminator, head+"\tpayloadTypeEntries byte = undeclared\n)\n")
-		r.write(diskGateFixture, "new bytes\x00\x02")
-		r.write(diskGateKept, "old bytes\x00\x01")
-		r.write("pkg/proto/golden_previous_test.go", readsKept)
-		r.commit("change the entry layout")
-		out, err := r.gate(version)
-		if err == nil {
-			t.Fatalf("gate passed a discriminator it cannot evaluate:\n%s", out)
-		}
-		if !strings.Contains(out, "cannot evaluate") {
-			t.Errorf("failure does not say the discriminator cannot be evaluated:\n%s", out)
-		}
-	})
+	// A declaration the gate cannot evaluate as a whole is refused, never
+	// credited with the value of its first token.
+	for _, decl := range []string{
+		"\tpayloadTypeEntries byte = undeclared\n",
+		"\tpayloadTypeEntries = \"QR\" + suffix\n",
+		"\tpayloadTypeEntries = \"QR\" +\n\t\t\"SNAP1\"\n",
+		"\tpayloadTypeEntries = \"QR\\x00\"\n",
+		"\tpayloadTypeEntries = \"QR\" /* magic */\n",
+		"\tpayloadTypeEntries byte = 0x0b + 1\n",
+	} {
+		t.Run("unevaluable discriminator fails: "+strings.TrimSpace(decl), func(t *testing.T) {
+			r := newDiskGateRepo(t)
+			r.write(diskGateDiscriminator, head+decl+")\n")
+			r.write(diskGateFixture, "new bytes\x00\x02")
+			r.write(diskGateKept, "old bytes\x00\x01")
+			r.write("pkg/proto/golden_previous_test.go", readsKept)
+			r.commit("change the entry layout")
+			out, err := r.gate(version)
+			if err == nil {
+				t.Fatalf("gate passed a discriminator it cannot evaluate:\n%s", out)
+			}
+			if !strings.Contains(out, "cannot evaluate") {
+				t.Errorf("failure does not say the discriminator cannot be evaluated:\n%s", out)
+			}
+		})
+	}
 }
 
 // TestDiskFormatGate_RetainedOlderRecords pins that a release keeps reading

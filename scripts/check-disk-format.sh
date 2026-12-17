@@ -117,8 +117,39 @@ decl() {
 		grep -m 1 -E "^[[:space:]]*(const[[:space:]]+)?$3([[:space:]]+[A-Za-z0-9_.]+)?[[:space:]]*=([^=]|\$)" || true
 }
 
+# strval <rhs> prints s:<text> when <rhs>, the right-hand side of a
+# declaration, is one or more Go string literals joined by +, interpreted or
+# raw, without escapes, ending the line or followed by a // comment: "QRSNAP1",
+# "QR" + "SNAP1" and `QRSNAP1` are all s:QRSNAP1. It fails on anything else
+# (another operand, an escape, a /* comment, a literal continued on the next
+# line), so a value is never credited with only its first token.
+strval_dq='^"([^"\\]*)"(.*)$'
+strval_raw='^`([^`]*)`(.*)$'
+strval() {
+	local rhs=$1 out=''
+	while :; do
+		rhs=${rhs#"${rhs%%[![:space:]]*}"}
+		if [[ $rhs =~ $strval_dq ]] || [[ $rhs =~ $strval_raw ]]; then
+			out+=${BASH_REMATCH[1]}
+			rhs=${BASH_REMATCH[2]}
+		else
+			return 1
+		fi
+		rhs=${rhs#"${rhs%%[![:space:]]*}"}
+		if [[ $rhs == +* ]]; then
+			rhs=${rhs#+}
+		elif [ -z "$rhs" ] || [[ $rhs == //* ]]; then
+			printf 's:%s\n' "$out"
+			return 0
+		else
+			return 1
+		fi
+	done
+}
+
 # value <rev> <file> <identifier> prints the value <identifier> is declared
-# with in <file> at <rev>: n:<decimal> for an integer, s:<text> for a string.
+# with in <file> at <rev>: n:<decimal> for an integer, s:<text> for a string
+# (strval).
 # It is the value, not the source text, that a layout persists, so a comment
 # or another spelling of the same number (1, 0x01, 0o1, 0b1, 1_0) is the same
 # value, and an identifier declared as another one of the same file
@@ -132,9 +163,9 @@ value() {
 		[ -n "$line" ] || return 1
 		rhs=${line#*=}
 		rhs=${rhs#"${rhs%%[![:space:]]*}"}
-		if [[ $rhs =~ ^\"([^\"\\]*)\" ]]; then
-			printf 's:%s\n' "${BASH_REMATCH[1]}"
-			return 0
+		if [[ $rhs == [\"\`]* ]]; then
+			strval "$rhs"
+			return
 		fi
 		rhs=${rhs%%//*}
 		rhs=${rhs%"${rhs##*[![:space:]]}"}
