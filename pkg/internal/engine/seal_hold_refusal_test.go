@@ -490,6 +490,44 @@ func TestRefusalFor_WrapperKeepsWrappedKinds(t *testing.T) {
 	}
 }
 
+// TestRefusalFor_WrapperKeepsKindsInMixedBranch checks that the filter
+// descends through a single-error wrapper around a join that holds both an
+// error of the named shard's own and another shard's refusal: the own error
+// is kept whole, and the other refusal and its text are not carried.
+func TestRefusalFor_WrapperKeepsKindsInMixedBranch(t *testing.T) {
+	r2 := &testRefusal{shard: 2}
+	pe := fmt.Errorf("wal: %w", &os.PathError{Op: "write", Path: "/wal/seg", Err: syscall.ENOSPC})
+	mixed := fmt.Errorf("batch: %w", errors.Join(pe, r2))
+	w := &namingJoin{shard: 1, errs: []error{mixed}}
+	got := refusalFor(w, 1)
+	if got == nil {
+		t.Fatal("refusalFor(1) = nil, want shard 1's refusal")
+	}
+	if r, ok := got.(shardRefusal); !ok || r.RefusedShard() != 1 {
+		t.Fatalf("refusalFor(1) = %v (%T), want a refusal naming shard 1", got, got)
+	}
+	if !errors.Is(got, syscall.ENOSPC) {
+		t.Fatalf("refusalFor(1) = %v, want errors.Is ENOSPC", got)
+	}
+	var p *os.PathError
+	if !errors.As(got, &p) || p.Path != "/wal/seg" {
+		t.Fatalf("refusalFor(1) = %v, want errors.As *os.PathError", got)
+	}
+	if strings.Contains(got.Error(), r2.Error()) {
+		t.Fatalf("refusalFor(1).Error() = %q, carries shard 2's refusal", got.Error())
+	}
+	var tr *testRefusal
+	if errors.As(got, &tr) {
+		t.Fatalf("refusalFor(1) holds the refusal of shard %d", tr.shard)
+	}
+	if errors.Is(got, r2) {
+		t.Fatal("refusalFor(1) is shard 2's refusal")
+	}
+	if got := refusalFor(w, 2); got != r2 {
+		t.Fatalf("refusalFor(2) = %v, want shard 2's own refusal", got)
+	}
+}
+
 // isNamingJoin is a namingJoin with an Is method of its own.
 type isNamingJoin struct{ namingJoin }
 
