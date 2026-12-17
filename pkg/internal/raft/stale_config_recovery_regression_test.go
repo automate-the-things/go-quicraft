@@ -15,7 +15,9 @@
 package raft
 
 import (
+	"errors"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -342,5 +344,217 @@ func TestStaleConfigRecovery_StaleCommitIndexTimeoutNowCommitBeforeVotes(t *test
 	assertNoMinorityLeader(t, p, 3)
 	if targets := nextCampaignTargets(t, p); !slices.Equal(targets, []uint64{2, 3, 4}) {
 		t.Fatalf("second campaign solicited %v, want [2 3 4]", targets)
+	}
+}
+
+
+// ---------------------------------------------------------------------------
+// #1478 slice 2: the membership is a fold over a gapless prefix of the
+// committed log, and changes the log only proves committed count for a
+// campaign only
+// ---------------------------------------------------------------------------
+
+// foldLogPeer builds replica 1 recovered from the bootstrap base {1, 2, 3},
+// with log entries 1 to last and the given commit index. Index 1 is the
+// bootstrap entry, ccs names the config change an index carries, and every
+// other index is a plain entry.
+func foldLogPeer(t *testing.T, last, commit uint64,
+	ccs map[uint64]proto.ConfigChange) (*Peer, *rangeFailingLogReader) {
+	t.Helper()
+	base := map[uint64]string{1: "a1", 2: "a2", 3: "a3"}
+	bootstrap, err := BuildInitialMembershipEntry(proto.Membership{Addresses: base})
+	if err != nil {
+		t.Fatalf("BuildInitialMembershipEntry: %v", err)
+	}
+	entries := []proto.Entry{bootstrap}
+	for i := uint64(2); i <= last; i++ {
+		e := proto.Entry{Index: i, Term: 1, Type: proto.EntryNormal, Cmd: []byte("x")}
+		if cc, ok := ccs[i]; ok {
+			e.Type = proto.EntryConfigChange
+			e.Cmd = marshalConfigChange(t, cc)
+		}
+		entries = append(entries, e)
+	}
+	lr := &rangeFailingLogReader{
+		testLogReader: newTestLogReader(entries, proto.State{Term: 1, Commit: commit}),
+	}
+	lr.membership = proto.Membership{Addresses: maps(base)}
+	p, err := NewPeer(testConfigWithID(1, 1), lr, nil)
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+	return p, lr
+}
+
+// votingIDs returns the replicas raft's voting maps hold, self included.
+func votingIDs(p *Peer) []uint64 {
+	var ids []uint64
+	for id := range p.r.remotes {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// TestFold_CommitBatchNeverSkipsAGap pins that a commit batch above a window
+// the fold could not read leaves the window unfolded: no campaign runs on the
+// membership below it, and once the window reads the campaign asks the voters
+// it adds.
+func TestFold_CommitBatchNeverSkipsAGap(t *testing.T) {
+	quietLogs(t)
+	p, lr := foldLogPeer(t, 10, 10, map[uint64]proto.ConfigChange{
+		2: recoveryGrowthChanges[0], 3: recoveryGrowthChanges[1],
+	})
+	lr.failing = true
+	if _, err := p.SetProcessedIndex(5); err != nil {
+		t.Fatalf("SetProcessedIndex(5): %v; an unread window is no error", err)
+	}
+	if !p.UnfoldedConfig().Recorded() {
+		t.Fatal("SetProcessedIndex did not record the unread window")
+	}
+	if err := p.Commit(proto.Update{CommittedEntries: lr.entries[5:10]}); err != nil {
+		t.Fatalf("Commit(6..10): %v", err)
+	}
+	if got := voterIDs(p); !slices.Equal(got, []uint64{1, 2, 3}) {
+		t.Fatalf("membership %v after a batch above an unread window, want [1 2 3]", got)
+	}
+	if targets := tickToCampaign(t, p); len(targets) != 0 {
+		t.Fatalf("campaigned over an unread committed window: solicited %v", targets)
+	}
+	lr.failing = false
+	if targets := nextCampaignTargets(t, p); !slices.Equal(targets, []uint64{2, 3, 4, 5}) {
+		t.Fatalf("solicited %v once the window reads, want [2 3 4 5]", targets)
+	}
+}
+
+// TestFold_BootstrapEntryFoldedOnce pins that the bootstrap entry, folded
+// before a campaign, does not replace the membership again when the apply path
+// delivers it.
+func TestFold_BootstrapEntryFoldedOnce(t *testing.T) {
+	quietLogs(t)
+	p, lr := foldLogPeer(t, 2, 2, map[uint64]proto.ConfigChange{2: recoveryGrowthChanges[0]})
+	if targets := tickToCampaign(t, p); !slices.Equal(targets, []uint64{2, 3, 4}) {
+		t.Fatalf("solicited %v, want [2 3 4]", targets)
+	}
+	for i := range 2 {
+		if err := p.Commit(proto.Update{CommittedEntries: lr.entries[i : i+1]}); err != nil {
+			t.Fatalf("Commit(%d): %v", i+1, err)
+		}
+		if got := voterIDs(p); !slices.Equal(got, []uint64{1, 2, 3, 4}) {
+			t.Fatalf("voters %v after the apply path delivered entry %d, want [1 2 3 4]",
+				got, i+1)
+		}
+	}
+}
+
+// TestCampaignView_ReplacedTailLeavesNoTrace pins that a change the log only
+// proves committed counts for the campaign and nowhere else: the commit index
+// and the membership do not move, and once another leader replaces the tail
+// the voting maps hold only what the log now holds.
+func TestCampaignView_ReplacedTailLeavesNoTrace(t *testing.T) {
+	quietLogs(t)
+	p, _ := foldLogPeer(t, 6, 3, map[uint64]proto.ConfigChange{
+		4: recoveryGrowthChanges[0],
+		6: recoveryGrowthChanges[1],
+	})
+	if _, err := p.SetProcessedIndex(3); err != nil {
+		t.Fatalf("SetProcessedIndex(3): %v", err)
+	}
+	if targets := tickToCampaign(t, p); !slices.Equal(targets, []uint64{2, 3, 4}) {
+		t.Fatalf("solicited %v, want [2 3 4]: the change at 4 is proven by the one at 6", targets)
+	}
+	if p.r.log.committed != 3 {
+		t.Fatalf("commit index %d after the campaign, want 3", p.r.log.committed)
+	}
+	if got := voterIDs(p); !slices.Equal(got, []uint64{1, 2, 3}) {
+		t.Fatalf("membership %v after the campaign, want [1 2 3]: a proven change "+
+			"reached the membership", got)
+	}
+
+	term := p.r.term + 1
+	err := p.Handle(proto.Message{
+		Type: proto.Replicate, From: 2, To: 1, ShardID: 1, Term: term,
+		LogIndex: 3, LogTerm: 1, Commit: 3, Origin: proto.OriginRemote,
+		Entries: []proto.Entry{{
+			Index: 4, Term: term, Type: proto.EntryConfigChange,
+			Cmd: marshalConfigChange(t, proto.ConfigChange{
+				Type: proto.AddNode, ReplicaID: 6, Address: "a6",
+			}),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Handle(Replicate): %v", err)
+	}
+	if p.r.log.lastIndex() != 4 {
+		t.Fatalf("fixture: last index %d after the replacing append, want 4", p.r.log.lastIndex())
+	}
+	if got := votingIDs(p); !slices.Equal(got, []uint64{1, 2, 3}) {
+		t.Fatalf("voting maps %v after the tail was replaced, want [1 2 3]", got)
+	}
+	if got := voterIDs(p); !slices.Equal(got, []uint64{1, 2, 3}) {
+		t.Fatalf("membership %v after the tail was replaced, want [1 2 3]", got)
+	}
+	for _, m := range p.DrainMessages() {
+		if m.LogIndex > p.r.log.lastIndex() {
+			t.Fatalf("%v to %d names index %d, above the last index %d",
+				m.Type, m.To, m.LogIndex, p.r.log.lastIndex())
+		}
+	}
+}
+
+// TestCampaignView_KeptUntilCommitReachesIt pins that a batch committing
+// during the election, below the last change the campaign counted, changes
+// neither the voting maps nor the replicas asked.
+func TestCampaignView_KeptUntilCommitReachesIt(t *testing.T) {
+	quietLogs(t)
+	p, lr := foldLogPeer(t, 6, 1, map[uint64]proto.ConfigChange{
+		2: recoveryGrowthChanges[0],
+		4: recoveryGrowthChanges[1],
+		6: {Type: proto.AddNode, ReplicaID: 6, Address: "a6"},
+	})
+	if _, err := p.SetProcessedIndex(1); err != nil {
+		t.Fatalf("SetProcessedIndex(1): %v", err)
+	}
+	want := []uint64{2, 3, 4, 5}
+	if targets := tickToCampaign(t, p); !slices.Equal(targets, want) {
+		t.Fatalf("solicited %v, want %v", targets, want)
+	}
+	voting := votingIDs(p)
+	p.r.log.commitTo(3)
+	if err := p.Commit(proto.Update{CommittedEntries: lr.entries[1:3]}); err != nil {
+		t.Fatalf("Commit(2..3): %v", err)
+	}
+	if got := votingIDs(p); !slices.Equal(got, voting) {
+		t.Fatalf("voting maps %v after a batch below the counted changes, want %v", got, voting)
+	}
+	if targets := nextCampaignTargets(t, p); !slices.Equal(targets, want) {
+		t.Fatalf("solicited %v after a batch below the counted changes, want %v", targets, want)
+	}
+}
+
+// TestFoldFault_NoCampaignAtTheNextTimeout pins that a configuration fault
+// found before a campaign stays: no campaign at this timeout or the next, and
+// the fault reaches the engine through GetUpdate without a commit.
+func TestFoldFault_NoCampaignAtTheNextTimeout(t *testing.T) {
+	quietLogs(t)
+	base := make(map[uint64]string, maxVotingMembers)
+	for id := uint64(1); id <= uint64(maxVotingMembers); id++ {
+		base[id] = "a" + strconv.FormatUint(id, 10)
+	}
+	over := []proto.ConfigChange{{
+		Type: proto.AddNode, ReplicaID: uint64(maxVotingMembers) + 1, Address: "a65",
+	}}
+	p := staleRestartPeer(t, 1, base, over)
+	for i := range 2 {
+		if targets := tickToCampaign(t, p); len(targets) != 0 {
+			t.Fatalf("timeout %d campaigned after a configuration fault: solicited %d replicas",
+				i+1, len(targets))
+		}
+	}
+	if !p.HasUpdate(0) {
+		t.Fatal("HasUpdate false with a configuration fault stored")
+	}
+	if _, err := p.GetUpdate(true, 0); !errors.Is(err, ErrTooManyVotingMembers) {
+		t.Fatalf("GetUpdate = %v, want ErrTooManyVotingMembers", err)
 	}
 }
