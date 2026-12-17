@@ -30,7 +30,8 @@ import (
 // for the same replica in the same batch): a lower term, or in the same
 // term a change of a vote that is set. Raft never writes one; storing it
 // would let the replica vote twice in a term. The whole batch is refused
-// before anything is written. It is never checked at replay.
+// before anything is written. It is never checked at replay: replay merges
+// the records it finds (Merge).
 var ErrHardStateRegression = errors.New("logdb: hard state goes back")
 
 // RegressionError reports the replica whose hard state went back,
@@ -81,4 +82,28 @@ func CheckSuccessor(prev, next logdb.State) error {
 		return &RegressionError{Stored: prev, Refused: next}
 	}
 	return nil
+}
+
+
+// Merge returns the hard state replay restores when a record holding next
+// follows one or more records that rebuilt cur. Replay keeps the highest
+// term with the vote stored in that term, and the highest commit: a log an
+// earlier build wrote can hold a state that goes back after a newer one, and
+// restoring it would let the replica vote a second time in a term it voted
+// in. In the term it keeps, the first vote set stays; a later record of
+// that term may only set a vote where none was. VoteWindow, the lease time
+// the replica may still owe, keeps the highest value. holdsVote reports that
+// next alone carries the merged term and vote, so the record that wrote it
+// may stand for the state.
+func Merge(cur, next logdb.State) (merged logdb.State, holdsVote bool) {
+	merged = cur
+	switch {
+	case next.Term > cur.Term:
+		merged.Term, merged.Vote = next.Term, next.Vote
+	case next.Term == cur.Term && cur.Vote == 0:
+		merged.Vote = next.Vote
+	}
+	merged.Commit = max(cur.Commit, next.Commit)
+	merged.VoteWindow = max(cur.VoteWindow, next.VoteWindow)
+	return merged, next.Term == merged.Term && next.Vote == merged.Vote
 }

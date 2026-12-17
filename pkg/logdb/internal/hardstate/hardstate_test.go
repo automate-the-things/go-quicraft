@@ -65,3 +65,37 @@ func TestRegressionError_NamesShard(t *testing.T) {
 		t.Fatalf("Error() = %q, want the shard and replica named", msg)
 	}
 }
+
+
+func TestMerge(t *testing.T) {
+	cases := []struct {
+		name      string
+		cur, next logdb.State
+		want      logdb.State
+		holdsVote bool
+	}{
+		{"higher term wins", logdb.State{Term: 3, Vote: 1, Commit: 2}, logdb.State{Term: 5, Vote: 2, Commit: 1},
+			logdb.State{Term: 5, Vote: 2, Commit: 2}, true},
+		{"lower term keeps term and vote", logdb.State{Term: 5, Vote: 2, Commit: 4, VoteWindow: 7}, logdb.State{Term: 3, Vote: 1, Commit: 6, VoteWindow: 3},
+			logdb.State{Term: 5, Vote: 2, Commit: 6, VoteWindow: 7}, false},
+		{"vote set in the term", logdb.State{Term: 5}, logdb.State{Term: 5, Vote: 2},
+			logdb.State{Term: 5, Vote: 2}, true},
+		{"vote kept against a cleared one", logdb.State{Term: 5, Vote: 2}, logdb.State{Term: 5, Commit: 3},
+			logdb.State{Term: 5, Vote: 2, Commit: 3}, false},
+		{"first vote kept against another", logdb.State{Term: 5, Vote: 2}, logdb.State{Term: 5, Vote: 3},
+			logdb.State{Term: 5, Vote: 2}, false},
+		{"equal", logdb.State{Term: 5, Vote: 2, Commit: 4}, logdb.State{Term: 5, Vote: 2, Commit: 4},
+			logdb.State{Term: 5, Vote: 2, Commit: 4}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, holds := Merge(tc.cur, tc.next)
+			if got != tc.want || holds != tc.holdsVote {
+				t.Fatalf("Merge(%+v, %+v) = %+v, %v; want %+v, %v", tc.cur, tc.next, got, holds, tc.want, tc.holdsVote)
+			}
+			if err := CheckSuccessor(got, tc.next); tc.holdsVote && err != nil {
+				t.Fatalf("next %+v holds the merged vote but goes back from %+v: %v", tc.next, got, err)
+			}
+		})
+	}
+}
