@@ -268,12 +268,10 @@ func writeSealed(path string, k *seal.SealedRootKey) error {
 		return err
 	}
 	if _, err := f.Write(b); err != nil {
-		f.Close()
-		return err
+		return errors.Join(err, f.Close())
 	}
 	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
+		return errors.Join(err, f.Close())
 	}
 	if err := f.Close(); err != nil {
 		return err
@@ -285,8 +283,7 @@ func writeSealed(path string, k *seal.SealedRootKey) error {
 	if err != nil {
 		return err
 	}
-	defer d.Close()
-	return d.Sync()
+	return errors.Join(d.Sync(), d.Close())
 }
 
 func handler(h *quicraft.Host) http.Handler {
