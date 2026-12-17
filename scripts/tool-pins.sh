@@ -23,20 +23,15 @@ GOSEC_VERSION=v2.30.0
 # gosec is built against this x/tools: the v0.49.0 its go.mod names cannot read
 # the export data (version 5) Go 1.27 writes, so every import fails to type-check.
 XTOOLS_VERSION=v0.53.0
-# gosec v2.30.0 names golang.org/x/net v0.61.0 (CVE-2026-78661); its build module raises it
-# to the version go.mod requires.
-XNET_VERSION=v0.64.0
+# The golang.org/x/net that gosec and trivy are built with: gosec v2.30.0 names
+# v0.61.0 (CVE-2026-78661) and the trivy v0.77.0 release binary carries v0.62.0
+# (7 HIGH findings, fixed in v0.64.0); their build modules raise it to this.
+XNET_VERSION=v0.65.0
 GOVULNCHECK_VERSION=v1.10.0
 # The editor's language server: only the devcontainer's dev stage installs it.
 GOPLS_VERSION=v0.24.0
 
-# trivy: a release archive, checked against these digests (upstream's
-# trivy_<version>_checksums.txt) before it is unpacked.
+# trivy: the toolchain image builds it from source with GO_IMAGE's Go and
+# XNET_VERSION, because the release binary (x/net v0.62.0) fails the image's own
+# trivy gate. Hosts install the release (Makefile) at the same version.
 TRIVY_VERSION=v0.77.0
-TRIVY_SHA256_LINUX_AMD64=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
-TRIVY_SHA256_LINUX_ARM64=fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595
-# The same two archives by release-asset id, the fallback when the release
-# download URL fails: api.github.com/repos/aquasecurity/trivy/releases/assets/<id>.
-# The digests above still check whatever either URL returns.
-TRIVY_ASSET_ID_LINUX_AMD64=816999499
-TRIVY_ASSET_ID_LINUX_ARM64=816999478

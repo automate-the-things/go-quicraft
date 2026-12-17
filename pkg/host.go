@@ -35,6 +35,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
@@ -215,6 +216,9 @@ type hostOptions struct {
 	fsys              snapshotFS
 	// wire is the host's wire window; zero means transport.DefaultWireWindow.
 	wire transport.WireWindow
+	// nextWireWindow is set by WithNextWireWindow; NewHost refuses it
+	// outside a test binary.
+	nextWireWindow bool
 	// wireSwitchFault, when set, is consulted before each wire-version switch
 	// proposal and refuses it with the error it returns. Only tests set it.
 	wireSwitchFault func() error
@@ -386,6 +390,28 @@ func WithoutTransport() HostOption {
 func withWireWindow(w transport.WireWindow) HostOption {
 	return func(o *hostOptions) {
 		o.wire = w
+	}
+}
+
+// isTestBinary reports whether this process is a test binary. A variable so
+// a test can take the release-binary path of NewHost.
+var isTestBinary = testing.Testing
+
+// WithNextWireWindow starts the host on the wire window the next build will
+// run: current version WireVersion+1 with this build's version as previous,
+// for the batch and the frame header alike. It emulates the next release in
+// one process, so an embedder can test a mixed-version cluster and its
+// refusal of a peer outside the window. It is for tests only: NewHost
+// refuses it with *NextWireWindowOutsideTestError (errors.Is
+// ErrNextWireWindowOutsideTest) in a binary that is not a test binary.
+func WithNextWireWindow() HostOption {
+	return func(o *hostOptions) {
+		o.wire = transport.WireWindow{
+			Proto:         proto.WireWindow{Current: proto.WireVersion + 1, Previous: proto.WireVersion},
+			FrameCurrent:  transport.WireVersion + 1,
+			FramePrevious: transport.WireVersion,
+		}
+		o.nextWireWindow = true
 	}
 }
 
@@ -4024,6 +4050,12 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	options := &hostOptions{}
 	for _, opt := range opts {
 		opt(options)
+	}
+
+	// The next build's wire window exists for tests only. Checked before
+	// anything touches the disk, so a refused host leaves no directories.
+	if options.nextWireWindow && !isTestBinary() {
+		return nil, ErrNextWireWindowOutsideTest
 	}
 
 	// At-rest encryption is a decision the caller states, never one it
