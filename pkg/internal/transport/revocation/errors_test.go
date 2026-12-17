@@ -16,6 +16,7 @@ package revocation
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"strings"
@@ -166,6 +167,12 @@ func TestTypedErrorSentinelMatching(t *testing.T) {
 			err:  &OCSPResponseStaleError{Reason: "r"},
 			is:   []error{ErrOCSPResponseStale},
 			not:  []error{ErrOCSPStatusUnknown},
+		},
+		{
+			name: "no CRL for the issuer",
+			err:  fmt.Errorf("wrapped: %w", ErrNoCRLForIssuer),
+			is:   []error{ErrNoCRLForIssuer},
+			not:  []error{ErrCRLStale, ErrNoIssuerCertificate},
 		},
 	}
 
