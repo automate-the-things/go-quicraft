@@ -55,11 +55,33 @@ var (
 	// closed instead.
 	ErrCRLStale = errors.New("revocation: no fresh CRL loaded; revocation status unknown")
 
+	// ErrNoCRLForIssuer is returned (under enforcement) when CRL files are
+	// configured and the certificate's issuer resolved in the bundle, but
+	// none of the loaded CRLs is signed by that issuer. A serial absent from
+	// CRLs other issuers signed says nothing about this certificate, so its
+	// revocation status is unknown and enforcement fails closed. Load the
+	// issuer's own CRL file to admit its certificates.
+	ErrNoCRLForIssuer = errors.New("revocation: no loaded CRL is signed by the certificate's issuer; revocation status unknown")
+
 	// ErrCRLSignature is returned when a CRL's signature does not verify
 	// against the issuing CA certificate (or no issuer certificate is
 	// available to verify with). A forged or foreign CRL must never
 	// replace the revoked set: it could silently un-revoke certificates.
 	ErrCRLSignature = errors.New("revocation: CRL signature verification failed")
+
+	// ErrCRLUnhandledCriticalExtension is returned when a CRL, or one of its
+	// entries, carries a critical extension the checker does not handle,
+	// such as the Issuing Distribution Point of a partitioned CRL. The
+	// checker cannot honour what such an extension restricts, so the CRL is
+	// refused and never counts as coverage for its issuer.
+	ErrCRLUnhandledCriticalExtension = errors.New("revocation: CRL carries an unhandled critical extension")
+
+	// ErrCRLScopeExtension is returned when a CRL, or one of its entries,
+	// carries an extension that narrows what the CRL covers (a Delta CRL
+	// Indicator, an Issuing Distribution Point, a Certificate Issuer entry
+	// extension), critical or not. Such a CRL does not answer for every
+	// certificate of its issuer, so it never counts as coverage for it.
+	ErrCRLScopeExtension = errors.New("revocation: CRL scope is narrower than its issuer")
 
 	// ErrCRLExpired is returned when a CRL is past its NextUpdate time.
 	// A frozen CRL file would otherwise serve an ever-staler view of
@@ -99,6 +121,15 @@ var (
 	// future beyond the clock-skew allowance. A post-dated CRL proves
 	// nothing about the present, so the set is marked stale.
 	ErrCRLNotYetValid = errors.New("revocation: CRL ThisUpdate in the future; revocation status unknown")
+
+	// ErrCRLRemovalEntry is returned when a complete CRL carries an entry
+	// with the removeFromCRL reason, which RFC 5280 §5.3.1 permits only in
+	// a delta CRL. The CRL is malformed and refused.
+	ErrCRLRemovalEntry = errors.New("revocation: complete CRL carries a removeFromCRL entry")
+
+	// ErrCRLMalformedPEM is returned when a CRL file holds a CRL PEM block
+	// that does not decode (truncated framing, invalid base64).
+	ErrCRLMalformedPEM = errors.New("revocation: malformed CRL PEM block")
 )
 
 // OCSPStatusUnknownError is the typed error for an RFC 6960 "unknown"
@@ -257,6 +288,44 @@ func (e *CRLSignatureError) Is(target error) bool {
 // Unwrap returns the underlying error for errors.Is/As chain traversal.
 func (e *CRLSignatureError) Unwrap() error {
 	return e.Err
+}
+
+// CRLCriticalExtensionError is the typed error for CRLs that carry a
+// critical extension the checker does not handle. It includes the file path
+// and the dotted OID of the extension.
+type CRLCriticalExtensionError struct {
+	Path      string
+	Extension string
+}
+
+// Error returns a human-readable description of the refused extension.
+func (e *CRLCriticalExtensionError) Error() string {
+	return fmt.Sprintf("revocation: CRL %s carries unhandled critical extension %s", e.Path, e.Extension)
+}
+
+// Is reports whether target matches the sentinels
+// ErrCRLUnhandledCriticalExtension and ErrInvalidCRL.
+func (e *CRLCriticalExtensionError) Is(target error) bool {
+	return target == ErrCRLUnhandledCriticalExtension || target == ErrInvalidCRL
+}
+
+// CRLScopeExtensionError is the typed error for CRLs that carry an
+// extension narrowing their scope below every certificate of their issuer.
+// It includes the file path and the dotted OID of the extension.
+type CRLScopeExtensionError struct {
+	Path      string
+	Extension string
+}
+
+// Error returns a human-readable description of the refused extension.
+func (e *CRLScopeExtensionError) Error() string {
+	return fmt.Sprintf("revocation: CRL %s carries scope-limiting extension %s", e.Path, e.Extension)
+}
+
+// Is reports whether target matches the sentinels ErrCRLScopeExtension
+// and ErrInvalidCRL.
+func (e *CRLScopeExtensionError) Is(target error) bool {
+	return target == ErrCRLScopeExtension || target == ErrInvalidCRL
 }
 
 // CRLExpiredError is the typed error for CRLs past their NextUpdate time.

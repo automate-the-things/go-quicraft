@@ -31,6 +31,7 @@ import (
 	"sync/atomic"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/hardstate"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/logmem"
 )
 
@@ -95,6 +96,16 @@ type MemDB struct {
 	// byte count without a lock; totalEntryBytes is the sum over all of them.
 	counted         sync.Map // nodeKey -> *nodeData
 	totalEntryBytes atomic.Uint64
+	// batchLockHook, when set, is called by SaveState for each replica of
+	// its batch after it looked the replica's node up and before it locks
+	// it. Tests set it before any writer runs, to run another writer at that
+	// point; it is nil otherwise.
+	batchLockHook func(nodeKey)
+	// batchValidatedHook, when set, is called by SaveState once its whole
+	// batch is validated and before any of it is applied, with the batch's
+	// node locks held. Tests set it before any writer runs; it is nil
+	// otherwise.
+	batchValidatedHook func([]logdb.Update)
 }
 
 // beginWrite takes removalMu for reading and then checks the database is still
@@ -169,55 +180,118 @@ func (m *MemDB) SaveState(updates []logdb.Update) error {
 		return err
 	}
 	defer m.removalMu.RUnlock()
+	for {
+		retry, err := m.saveStateOnce(updates)
+		if !retry {
+			return err
+		}
+	}
+}
+
+// saveStateOnce checks and applies the batch under one hold of every node
+// lock it touches. It reports retry when another writer published a node for
+// a replica this batch found absent and validated against a node of its own:
+// the batch then starts again and validates against the published node.
+// A retry is bounded: on the second pass the node exists and is locked like
+// any other.
+func (m *MemDB) saveStateOnce(updates []logdb.Update) (retry bool, err error) {
+	// Lock every node the batch touches and hold the locks from the first
+	// check to the last apply. A check made under one hold and an apply made
+	// under another leave a gap in which a concurrent save can store a vote
+	// this batch never saw: both saves pass their check against the old
+	// state, and the later apply overwrites a vote the earlier save already
+	// reported stored.
+	held, created, err := m.lockBatchNodes(updates)
+	defer func() {
+		for _, nd := range held {
+			nd.mu.Unlock()
+		}
+	}()
+	if err != nil {
+		return false, err
+	}
 	// Validate the WHOLE batch before applying any of it. SaveState is
 	// specified to be atomic, and a floor violation found half-way through
 	// would otherwise leave the updates before it stored and the ones after it
 	// not — the caller's error return would then describe a batch that had
-	// partly happened.
+	// partly happened. A node this batch created is not published yet, so a
+	// refusal has nothing to undo; and it does not depend on that node being
+	// empty rather than another writer's: every check below refuses an
+	// update against an empty node only for what the batch itself holds.
 	for i := range updates {
 		u := &updates[i]
-		if m.retired(u.ShardID, u.ReplicaID) {
-			return logdb.ErrReplicaRetired
-		}
+		nd := held[nodeKey{shardID: u.ShardID, replicaID: u.ReplicaID}]
 		// A snapshot travels through SaveState as well as SaveSnapshot, and
 		// the protocol bound has to hold on both doors (see SaveSnapshot).
 		if u.Snapshot.Index > 0 {
 			if err := u.Snapshot.CheckBounds(); err != nil {
-				return err
+				return false, err
 			}
+		}
+		if err := checkHardState(updates, i, nd); err != nil {
+			return false, err
 		}
 		if len(u.Entries) == 0 {
 			continue
 		}
-		if nd := m.getNode(u.ShardID, u.ReplicaID); nd != nil {
-			nd.mu.RLock()
-			floor := nd.compactedTo
-			nd.mu.RUnlock()
-			if first := u.Entries[0].Index; first <= floor {
-				return &logdb.EntriesBelowCompactionFloorError{
-					ShardID:     u.ShardID,
-					ReplicaID:   u.ReplicaID,
-					FirstIndex:  first,
-					CompactedTo: floor,
-				}
+		if first := u.Entries[0].Index; first <= nd.compactedTo {
+			return false, &logdb.EntriesBelowCompactionFloorError{
+				ShardID:     u.ShardID,
+				ReplicaID:   u.ReplicaID,
+				FirstIndex:  first,
+				CompactedTo: nd.compactedTo,
 			}
 		}
 	}
-
+	if m.batchValidatedHook != nil {
+		m.batchValidatedHook(updates)
+	}
+	if !m.publishCreated(held, created) {
+		return true, nil
+	}
 	for i := range updates {
 		u := &updates[i]
-		// The error is the whole point of withNode: it reports that the node
-		// was unlinked (RemoveNodeData) between resolving it and taking its
-		// lock. Discarding it here would return nil to a caller whose batch was
-		// silently dropped — precisely the race withNode exists to close.
-		if err := m.withNode(u.ShardID, u.ReplicaID, func(nd *nodeData) error {
-			m.applyUpdate(nd, u)
-			return nil
-		}); err != nil {
-			return err
+		m.applyUpdate(held[nodeKey{shardID: u.ShardID, replicaID: u.ReplicaID}], u)
+	}
+	return false, nil
+}
+
+// checkHardState refuses updates[i]'s hard state if it goes back
+// (hardstate.CheckSuccessor) from the state it replaces: the state of an
+// earlier update for the same replica in the batch, else the stored one. An
+// all-zero state is no state and changes nothing, so it is not compared. nd
+// is the replica's node; the caller holds its lock.
+func checkHardState(updates []logdb.Update, i int, nd *nodeData) error {
+	u := &updates[i]
+	if u.State == (logdb.State{}) {
+		return nil
+	}
+	prev, ok := priorBatchState(updates, i)
+	if !ok {
+		prev, ok = nd.state, nd.hasState
+	}
+	if !ok || hardstate.CheckSuccessor(prev, u.State) == nil {
+		return nil
+	}
+	return &hardstate.RegressionError{
+		ShardID:   u.ShardID,
+		ReplicaID: u.ReplicaID,
+		Stored:    prev,
+		Refused:   u.State,
+	}
+}
+
+// priorBatchState returns the hard state of the last update before
+// updates[i] for the same replica that carries one.
+func priorBatchState(updates []logdb.Update, i int) (logdb.State, bool) {
+	u := &updates[i]
+	for j := i - 1; j >= 0; j-- {
+		p := &updates[j]
+		if p.ShardID == u.ShardID && p.ReplicaID == u.ReplicaID && p.State != (logdb.State{}) {
+			return p.State, true
 		}
 	}
-	return nil
+	return logdb.State{}, false
 }
 
 // withNode runs fn against a node's data under that node's own lock, having
@@ -272,6 +346,95 @@ func (m *MemDB) withNode(shardID, replicaID uint64, fn func(nd *nodeData) error)
 		nd.mu.Unlock()
 		return err
 	}
+}
+
+// lockBatchNodes locks the node of every replica the batch names, making a
+// new, unpublished node for one that does not exist yet, and returns them by
+// key with the keys it made a node for. The locks are taken in key order, so two batches that share nodes
+// can not each hold one the other waits for. On error the nodes locked so far
+// are still returned, and the caller unlocks them.
+func (m *MemDB) lockBatchNodes(updates []logdb.Update) (map[nodeKey]*nodeData, []nodeKey, error) {
+	keys := make([]nodeKey, 0, len(updates))
+	seen := make(map[nodeKey]struct{}, len(updates))
+	for i := range updates {
+		k := nodeKey{shardID: updates[i].ShardID, replicaID: updates[i].ReplicaID}
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			keys = append(keys, k)
+		}
+	}
+	sort.Slice(keys, func(a, b int) bool {
+		if keys[a].shardID != keys[b].shardID {
+			return keys[a].shardID < keys[b].shardID
+		}
+		return keys[a].replicaID < keys[b].replicaID
+	})
+	held := make(map[nodeKey]*nodeData, len(keys))
+	var created []nodeKey
+	for _, k := range keys {
+		for {
+			if m.retired(k.shardID, k.replicaID) {
+				return held, created, logdb.ErrReplicaRetired
+			}
+			nd := m.getNode(k.shardID, k.replicaID)
+			if m.batchLockHook != nil {
+				m.batchLockHook(k)
+			}
+			if nd == nil {
+				// Not in the map, and not put there until the batch is
+				// validated (publishCreated): no other writer can reach it,
+				// so a refused batch leaves nothing behind and deletes
+				// nothing another writer stored.
+				nd = &nodeData{}
+				nd.mu.Lock()
+				held[k] = nd
+				created = append(created, k)
+				break
+			}
+			nd.mu.Lock()
+			m.mu.RLock()
+			live := m.nodes[k] == nd
+			_, retired := m.removed[k]
+			m.mu.RUnlock()
+			if retired {
+				nd.mu.Unlock()
+				return held, created, logdb.ErrReplicaRetired
+			}
+			if !live {
+				nd.mu.Unlock()
+				continue
+			}
+			held[k] = nd
+			break
+		}
+	}
+	return held, created, nil
+}
+
+// publishCreated puts the nodes the batch made for absent replicas into the
+// map, once the batch is validated and before it is applied; the caller
+// still holds their locks, so no writer sees one before the batch is in it.
+// It publishes nothing and reports false when another writer published a
+// node for one of those replicas meanwhile: the batch was validated against
+// an empty node instead of that writer's and must run again. RemoveNodeData
+// can not retire one of them meanwhile: it waits for removalMu, which the
+// caller holds for reading.
+func (m *MemDB) publishCreated(held map[nodeKey]*nodeData, created []nodeKey) bool {
+	if len(created) == 0 {
+		return true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range created {
+		if m.nodes[k] != nil {
+			return false
+		}
+	}
+	for _, k := range created {
+		m.nodes[k] = held[k]
+		m.counted.Store(k, held[k])
+	}
+	return true
 }
 
 // applyUpdate applies a single Update to a node. Caller must hold nd.mu.Lock.
@@ -895,29 +1058,26 @@ func (m *MemDB) readNode(shardID, replicaID uint64) (*nodeData, error) {
 // getOrCreateNode returns the nodeData for the given key, creating it if
 // it does not exist.
 func (m *MemDB) getOrCreateNode(shardID, replicaID uint64) *nodeData {
-	key := nodeKey{shardID: shardID, replicaID: replicaID}
+	nd, _ := m.getOrCreateNodeReport(nodeKey{shardID: shardID, replicaID: replicaID})
+	return nd
+}
 
-	// Fast path: check under read lock.
+// getOrCreateNodeReport is getOrCreateNode that also reports whether it
+// created the node.
+func (m *MemDB) getOrCreateNodeReport(key nodeKey) (*nodeData, bool) {
 	m.mu.RLock()
 	nd := m.nodes[key]
 	m.mu.RUnlock()
-
 	if nd != nil {
-		return nd
+		return nd, false
 	}
-
-	// Slow path: create under write lock.
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	// Double-check after acquiring write lock.
-	nd = m.nodes[key]
-	if nd != nil {
-		return nd
+	if nd = m.nodes[key]; nd != nil {
+		return nd, false
 	}
-
 	nd = &nodeData{}
 	m.nodes[key] = nd
 	m.counted.Store(key, nd)
-	return nd
+	return nd, true
 }
