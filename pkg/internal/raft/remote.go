@@ -333,7 +333,6 @@ func (r *remote) tickSnapshotWait() bool {
 	return r.snapshotWaitTicks == 0
 }
 
-
 // armSnapshotProbe arms, on a peer whose snapshot wait just expired into
 // probe, a countdown of waitTicks leader ticks. The probe that follows a
 // snapshot checks the entry at the snapshot's index; a follower that refused
