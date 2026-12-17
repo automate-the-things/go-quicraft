@@ -20,7 +20,7 @@ func TestPreviousCandidate(t *testing.T) {
 	repo := t.TempDir()
 	git := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(t.Context(), "git", args...)
 		cmd.Dir = repo
 		cmd.Env = append(os.Environ(),
 			"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
@@ -57,7 +57,7 @@ func TestPreviousCandidate(t *testing.T) {
 		"v0.10.0-alpha": "v0.9.0-rc.1",
 		"v1.0.0-rc.1":   "v0.9.0-rc.1",
 	} {
-		cmd := exec.Command(script, tag)
+		cmd := exec.CommandContext(t.Context(), script, tag)
 		cmd.Dir = repo
 		out, err := cmd.Output()
 		if err != nil {
@@ -69,7 +69,7 @@ func TestPreviousCandidate(t *testing.T) {
 		}
 	}
 	for _, tag := range []string{"v0.9.0-rc.1", "v9.9.9", "main", "v1.0.0-rc.0"} {
-		cmd := exec.Command(script, tag)
+		cmd := exec.CommandContext(t.Context(), script, tag)
 		cmd.Dir = repo
 		if out, err := cmd.CombinedOutput(); err == nil {
 			t.Errorf("previous-candidate.sh %s passed with %q; want a failure", tag, out)
