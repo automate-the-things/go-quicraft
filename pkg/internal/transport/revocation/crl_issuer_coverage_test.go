@@ -409,3 +409,30 @@ func TestCRLIssuerCoverage_NewCRLPathNotReadUntilRestart(t *testing.T) {
 	}
 	requireVerdict(t, c, leafNew, false, nil)
 }
+
+// TestCRLIssuerCoverage_RestartAfterDropNeedsOldCRLRemoved pins the CA
+// rollover runbook's steps 3 and 4 (#1495): a checker restarted with the
+// NEW-only bundle while the CRL file still holds OLD's block cannot verify
+// OLD's CRL, so the whole set is stale and a healthy NEW leaf is refused.
+// Replacing the file with NEW's block alone reloads and admits the leaf.
+func TestCRLIssuerCoverage_RestartAfterDropNeedsOldCRLRemoved(t *testing.T) {
+	oldCA, newCA := newTestCA(t), newTestCA(t)
+	leafNew := newCA.issueLeaf(t, coverageLeafB)
+	dir := t.TempDir()
+	both := append(oldCA.createCRL(t), newCA.createCRL(t)...)
+	configured := writeCRLFile(t, dir, "ca.crl", both)
+
+	// A restart: a fresh checker with the NEW-only bundle, nothing retained.
+	c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{configured}}, newCA.cert)
+	if err := c.ReloadCRLs(); err == nil {
+		t.Fatal("ReloadCRLs with OLD's CRL and no OLD issuer = nil, want an error")
+	}
+	requireVerdict(t, c, leafNew, false, ErrCRLStale)
+
+	// Step 4: the file holds NEW's block alone.
+	writeCRLFile(t, dir, "ca.crl", newCA.createCRL(t))
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("ReloadCRLs with NEW's CRL alone: %v", err)
+	}
+	requireVerdict(t, c, leafNew, false, nil)
+}

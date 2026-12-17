@@ -65,11 +65,33 @@ nil, and after each step that the shard still commits.
    key, with the same SANs. Reload every node with that leaf, its key, and
    still `OLD + NEW`.
 3. **Drop the old CA.** Reload every node with its `NEW` leaf, its key, and
-   the bundle `NEW` alone.
+   the bundle `NEW` alone. In a mode that consults CRLs, leave `OLD`'s CRL
+   block in the file and keep it fresh: have `OLD` sign a new CRL before the
+   current one's `NextUpdate` and write it into the file as before. The
+   running node still verifies `OLD`'s CRL with the issuer it retained for
+   the connections it admitted under `OLD`, and an expired `OLD` CRL marks
+   the whole CRL set stale, which refuses every peer under enforcement. **Do
+   not restart a node between step 3 and step 4**: a restarted node has only
+   the `NEW` bundle and no retained `OLD` issuer, so it cannot verify `OLD`'s
+   CRL, rejects the file, marks the whole CRL set stale, and under
+   enforcement refuses healthy `NEW` peers.
+4. **Remove the old CRL** (modes that consult CRLs only). Let established
+   connections cycle as they normally do: a connection made before step 3
+   keeps working until it reconnects, and reconnects under `NEW`. Once the
+   connections admitted under `OLD` have drained, replace the CRL file
+   atomically with one that holds only `NEW`'s block: write the new file in
+   the same directory and rename it over the old path, so the poll never
+   reads a partial file. Wait for the node's next CRL poll to log
+   `CRL reloaded` for that path, with no `CRL reload failed` after it, before
+   restarting the node or moving on. A connection still admitted under `OLD`
+   at that point loses its `OLD` CRL coverage and is closed by the next
+   30-second sweep (`ErrNoCRLForIssuer`); its peer reconnects with its `NEW`
+   leaf. Only after this reload succeeds is a restart with the `NEW`-only
+   bundle safe.
 
-Then, to make every connection authenticate against `NEW`, let established
-connections cycle as they normally do. A connection made before step 3 keeps
-working until it reconnects.
+Without CRLs, the rollover ends at step 3: let established connections cycle
+as they normally do, and every connection authenticates against `NEW` once it
+has reconnected.
 
 `test/integration/host/ca_rollover_test.go` runs this procedure on a live
 3-node shard under continuous proposals.
@@ -80,6 +102,8 @@ working until it reconnects.
 |---|---|
 | Step 2 on a node before step 1 reached every peer | That node's new leaf is signed by `NEW`, which some peers do not yet trust. Its new connections to those peers are refused in both directions. If that splits enough nodes, the shard loses quorum once old connections drop. |
 | Step 3 on a node before step 2 reached every peer | That node no longer trusts `OLD`, but some peers still present `OLD` leaves. Its new connections to them are refused. |
+| Restart a node after step 3 with `OLD`'s CRL block still in its CRL file | The restarted node cannot verify `OLD`'s CRL without a retained `OLD` issuer. It rejects the file, marks the whole CRL set stale, and under enforcement refuses every peer, including healthy `NEW` peers. Finish step 4 first. |
+| `OLD`'s CRL left to expire between step 3 and step 4 | The expired CRL marks the whole CRL set stale, and under enforcement every peer is refused. Keep `OLD`'s CRL fresh until step 4 removes it. |
 | Step 3 skipped | The rollover is incomplete. Anything signed by `OLD`, including a compromised or retired `OLD`, is still trusted. |
 | Leaf re-issued for a new key | The reload is refused (`NodeIdentityChangedError`), and nothing changes. |
 | Leaf covering another member's host | The reload is refused (`SharedPeerCertificateError`), and nothing changes. |
