@@ -144,6 +144,18 @@ file or as another PEM block in a configured file. `CRLPaths` is fixed when
 the checker starts: `ReloadMTLS` does not add paths. A serial
 found on a loaded CRL is revoked in every mode, whatever the errors.
 
+A CRL is matched to its issuer by the exact DER bytes of its issuer name
+against the CA's subject plus its signature, the rule Go applies between a
+leaf and its CA. A CA reissued with a differently encoded subject needs a CRL
+signed under the new encoding; a CRL whose issuer name matches no CA in the
+bundle byte for byte fails the load with `ErrCRLSignature`. A CRL, or a CRL entry, carrying a critical
+extension the checker does not handle (an Issuing Distribution Point, as in a
+partitioned CRL, a Certificate Issuer entry, as in an indirect CRL, or a
+Delta CRL Indicator) fails the load with a `*CRLCriticalExtensionError`,
+which matches `ErrCRLUnhandledCriticalExtension` and `ErrInvalidCRL` under
+`errors.Is`. Either failure keeps the previous set and marks it stale, so the
+refused CRL never counts as its issuer's coverage.
+
 | `Mode` | CRL error under enforcement | With `AllowSoftFail` |
 |---|---|---|
 | `"crl"` | refused | admitted |

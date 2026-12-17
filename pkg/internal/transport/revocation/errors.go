@@ -69,6 +69,13 @@ var (
 	// replace the revoked set: it could silently un-revoke certificates.
 	ErrCRLSignature = errors.New("revocation: CRL signature verification failed")
 
+	// ErrCRLUnhandledCriticalExtension is returned when a CRL, or one of its
+	// entries, carries a critical extension the checker does not handle,
+	// such as the Issuing Distribution Point of a partitioned CRL. The
+	// checker cannot honour what such an extension restricts, so the CRL is
+	// refused and never counts as coverage for its issuer.
+	ErrCRLUnhandledCriticalExtension = errors.New("revocation: CRL carries an unhandled critical extension")
+
 	// ErrCRLExpired is returned when a CRL is past its NextUpdate time.
 	// A frozen CRL file would otherwise serve an ever-staler view of
 	// revocations indefinitely; expiry marks the set stale so
@@ -265,6 +272,25 @@ func (e *CRLSignatureError) Is(target error) bool {
 // Unwrap returns the underlying error for errors.Is/As chain traversal.
 func (e *CRLSignatureError) Unwrap() error {
 	return e.Err
+}
+
+// CRLCriticalExtensionError is the typed error for CRLs that carry a
+// critical extension the checker does not handle. It includes the file path
+// and the dotted OID of the extension.
+type CRLCriticalExtensionError struct {
+	Path      string
+	Extension string
+}
+
+// Error returns a human-readable description of the refused extension.
+func (e *CRLCriticalExtensionError) Error() string {
+	return fmt.Sprintf("revocation: CRL %s carries unhandled critical extension %s", e.Path, e.Extension)
+}
+
+// Is reports whether target matches the sentinels
+// ErrCRLUnhandledCriticalExtension and ErrInvalidCRL.
+func (e *CRLCriticalExtensionError) Is(target error) bool {
+	return target == ErrCRLUnhandledCriticalExtension || target == ErrInvalidCRL
 }
 
 // CRLExpiredError is the typed error for CRLs past their NextUpdate time.

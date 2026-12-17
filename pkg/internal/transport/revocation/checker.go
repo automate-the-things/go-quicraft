@@ -29,7 +29,6 @@ import (
 	"net/http"
 	"os"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -448,9 +447,9 @@ func (c *Checker) retainedSet() []*x509.Certificate {
 const anyIssuerScope = "*"
 
 // issuerScope returns a stable identifier for an issuing CA: the SHA-256 of
-// its canonical subject name (canonicalName, length-prefixed) followed by its
-// RawSubjectPublicKeyInfo, so two copies of a CA whose subjects differ only in
-// encoding share one scope, as hasSubject treats them as one issuer. X.509 serial numbers
+// the exact DER bytes of its subject name (length-prefixed) followed by its
+// RawSubjectPublicKeyInfo, the same name bytes hasSubject matches a leaf or
+// a CRL to the CA by. X.509 serial numbers
 // are unique only per ISSUER, so a bundle holding several intermediates can
 // legitimately contain two certificates with the same serial; keying
 // revocation records or cached OCSP verdicts on the serial alone lets one
@@ -458,7 +457,7 @@ const anyIssuerScope = "*"
 // the identity: it is an optional extension chosen by whoever issued the CA.
 func issuerScope(issuer *x509.Certificate) string {
 	h := sha256.New()
-	name := canonicalName(issuer.RawSubject)
+	name := issuer.RawSubject
 	var n [binary.MaxVarintLen64]byte
 	h.Write(n[:binary.PutUvarint(n[:], uint64(len(name)))])
 	h.Write(name)
@@ -539,91 +538,50 @@ func (c *Checker) crlIssuerFor(crl *x509.RevocationList) *x509.Certificate {
 // same-key CA first must neither strip a leaf of its own issuer's CRL nor
 // lend that CRL to the other CA.
 //
-// Names are compared under the X.509 distinguished-name matching rules
-// (RFC 5280 section 7.1), not byte for byte: a CRL or leaf whose issuer name
-// encodes the CA's subject with another string type (PrintableString versus
-// UTF8String), another letter case or other runs of white space names the
-// same CA.
+// Names are compared by their exact DER bytes, as Go's certificate chain
+// building compares RawIssuer with RawSubject: a CRL or leaf whose issuer
+// name encodes the CA's subject any other way names no configured CA. A CA
+// reissued with a differently encoded subject needs a CRL signed under the
+// new encoding.
 func hasSubject(rawIssuer []byte, candidate *x509.Certificate) bool {
-	if bytes.Equal(rawIssuer, candidate.RawSubject) {
-		return true
-	}
-	return bytes.Equal(canonicalName(rawIssuer), canonicalName(candidate.RawSubject))
+	return bytes.Equal(rawIssuer, candidate.RawSubject)
 }
 
-// rawAttribute is one AttributeTypeAndValue of a distinguished name with its
-// value left encoded.
-type rawAttribute struct {
-	Type  asn1.ObjectIdentifier
-	Value asn1.RawValue
-}
+// Extensions the CRL loader handles. A critical CRL or entry extension not
+// listed here is refused (see unhandledCriticalExtension).
+var (
+	// oidAuthorityKeyID and oidCRLNumber are the CRL extensions
+	// x509.ParseRevocationList decodes.
+	oidAuthorityKeyID = asn1.ObjectIdentifier{2, 5, 29, 35}
+	oidCRLNumber      = asn1.ObjectIdentifier{2, 5, 29, 20}
+	// oidReasonCode and oidInvalidityDate are informational entry
+	// extensions: every listed serial is revoked whatever its reason or
+	// invalidity date.
+	oidReasonCode     = asn1.ObjectIdentifier{2, 5, 29, 21}
+	oidInvalidityDate = asn1.ObjectIdentifier{2, 5, 29, 24}
+)
 
-// rawRDNSET is one RelativeDistinguishedName; the SET suffix makes
-// encoding/asn1 parse it as a SET OF.
-type rawRDNSET []rawAttribute
-
-// canonicalName returns a canonical form of the DER distinguished name der
-// such that two names match under RFC 5280 section 7.1 exactly when their
-// canonical forms are equal: each string value is decoded whatever its
-// string type, its white space is trimmed and collapsed and its letters
-// case-folded, and the attributes of a multi-valued RDN are sorted. A value
-// that is not a string is kept as its DER encoding. A name that does not
-// parse is returned unchanged, so it matches only itself byte for byte.
-func canonicalName(der []byte) []byte {
-	var seq []rawRDNSET
-	rest, err := asn1.Unmarshal(der, &seq)
-	if err != nil || len(rest) != 0 {
-		return der
-	}
-	var out []byte
-	out = binary.AppendUvarint(out, uint64(len(seq)))
-	for _, rdn := range seq {
-		attrs := make([][]byte, 0, len(rdn))
-		for _, attr := range rdn {
-			var a []byte
-			a = appendField(a, []byte(attr.Type.String()))
-			a = append(a, canonicalValue(attr.Value)...)
-			attrs = append(attrs, a)
-		}
-		slices.SortFunc(attrs, bytes.Compare)
-		out = binary.AppendUvarint(out, uint64(len(attrs)))
-		for _, a := range attrs {
-			out = appendField(out, a)
+// unhandledCriticalExtension returns the dotted OID of the first critical
+// extension of crl, or of one of its entries, that the checker does not
+// handle, or "" when there is none. Such an extension narrows or redirects
+// what the CRL covers (an Issuing Distribution Point partitions it, a
+// Certificate Issuer entry makes it indirect, a Delta CRL Indicator makes it
+// partial), and a CRL whose scope the checker cannot honour must not be
+// taken as complete for its issuer (RFC 5280 section 5.2 and 5.3).
+func unhandledCriticalExtension(crl *x509.RevocationList) string {
+	for _, ext := range crl.Extensions {
+		if ext.Critical && !ext.Id.Equal(oidAuthorityKeyID) && !ext.Id.Equal(oidCRLNumber) {
+			return ext.Id.String()
 		}
 	}
-	return out
-}
-
-// canonicalValue returns the canonical form of one attribute value: a kind
-// byte ('s' for a string, 'r' for anything else) and the length-prefixed
-// normalised string or DER encoding.
-func canonicalValue(v asn1.RawValue) []byte {
-	var str string
-	if v.Class == asn1.ClassUniversal && isDirectoryString(v.Tag) {
-		if rest, err := asn1.Unmarshal(v.FullBytes, &str); err == nil && len(rest) == 0 {
-			norm := strings.ToLower(strings.ToUpper(strings.Join(strings.Fields(str), " ")))
-			return appendField([]byte{'s'}, []byte(norm))
+	for _, entry := range crl.RevokedCertificateEntries {
+		for _, ext := range entry.Extensions {
+			if ext.Critical && !ext.Id.Equal(oidReasonCode) && !ext.Id.Equal(oidInvalidityDate) {
+				return ext.Id.String()
+			}
 		}
 	}
-	return appendField([]byte{'r'}, v.FullBytes)
-}
-
-// isDirectoryString reports whether tag is a string type encoding/asn1 can
-// decode into a Go string.
-func isDirectoryString(tag int) bool {
-	switch tag {
-	case asn1.TagPrintableString, asn1.TagUTF8String, asn1.TagIA5String,
-		asn1.TagT61String, asn1.TagBMPString, asn1.TagNumericString:
-		return true
-	}
-	return false
-}
-
-// appendField appends b to out prefixed by its length, so concatenated
-// fields cannot be confused with one another.
-func appendField(out, b []byte) []byte {
-	out = binary.AppendUvarint(out, uint64(len(b)))
-	return append(out, b...)
+	return ""
 }
 
 // Start performs the initial CRL load and begins the periodic CRL reload
@@ -753,6 +711,13 @@ func (c *Checker) ReloadCRLs() error {
 			if crlIssuer == nil {
 				c.markCRLStale()
 				return &CRLSignatureError{Path: path, Err: ErrCRLSignature}
+			}
+			// A critical extension the checker does not handle restricts
+			// what the CRL covers in a way it cannot honour; taking the CRL
+			// as complete for its issuer would pass revoked certificates.
+			if oid := unhandledCriticalExtension(crl); oid != "" {
+				c.markCRLStale()
+				return &CRLCriticalExtensionError{Path: path, Extension: oid}
 			}
 			// A post-dated CRL (CA clock skew, or a deliberately future-dated
 			// file) proves nothing about the present, so it is treated the same
