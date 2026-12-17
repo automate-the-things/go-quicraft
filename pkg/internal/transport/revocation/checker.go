@@ -848,18 +848,38 @@ func (c *Checker) IsRevokedUnder(cert *x509.Certificate, issuers []*x509.Certifi
 func (c *Checker) isRevoked(cert, issuer *x509.Certificate, verified bool) (bool, error) {
 	serial := cert.SerialNumber.Text(16)
 	if issuer == nil {
-		return c.unresolvedIssuerResult(c.dispatchMode(cert, nil, anyIssuerScope, serial))
+		return c.unresolvedIssuerResult(c.dispatchMode(cert, nil, revocationQuery{scope: anyIssuerScope, serial: serial}))
 	}
-	revoked, err := c.dispatchMode(cert, issuer, issuerScope(issuer), serial)
+	// Matched only by AuthorityKeyId (not verified): the candidate's
+	// signature does not verify the leaf, so a candidate without a loaded
+	// CRL does not make the issuer known. Its coverage error is dropped
+	// before the mode selects an error, so another source's error (an
+	// unavailable responder) still reaches the caller, and the answer is
+	// the unresolved issuer's, not ErrNoCRLForIssuer.
+	q := revocationQuery{scope: issuerScope(issuer), serial: serial, coverage: verified}
+	revoked, err := c.dispatchMode(cert, issuer, q)
 	if !verified {
-		// Matched only by AuthorityKeyId: the candidate's signature does
-		// not verify the leaf, so its CRL does not speak for the leaf, and
-		// a candidate without a loaded CRL does not make the issuer known:
-		// the answer is the unresolved issuer's, not ErrNoCRLForIssuer.
-		if errors.Is(err, ErrNoCRLForIssuer) {
-			err = nil
-		}
 		return c.unresolvedIssuerResult(revoked, err)
+	}
+	return revoked, err
+}
+
+// revocationQuery is the CRL lookup a mode policy runs for one leaf: the
+// issuer scope and serial to look up, and whether a missing CRL from that
+// issuer is reported (ErrNoCRLForIssuer). Coverage is reported only for an
+// issuer whose signature verifies the leaf.
+type revocationQuery struct {
+	scope    string
+	serial   string
+	coverage bool
+}
+
+// crlStatus runs checkCRLStatus for q, dropping ErrNoCRLForIssuer when q does
+// not report coverage.
+func (c *Checker) crlStatus(q revocationQuery) (bool, error) {
+	revoked, err := c.checkCRLStatus(q.scope, q.serial)
+	if !q.coverage && errors.Is(err, ErrNoCRLForIssuer) {
+		err = nil
 	}
 	return revoked, err
 }
@@ -869,16 +889,16 @@ func (c *Checker) isRevoked(cert, issuer *x509.Certificate, verified bool) (bool
 // a "not found" means when nothing was consulted, and inlining all four put
 // isRevoked over the cyclomatic limit without making any one policy easier
 // to read.
-func (c *Checker) dispatchMode(cert, issuer *x509.Certificate, scope, serial string) (bool, error) {
+func (c *Checker) dispatchMode(cert, issuer *x509.Certificate, q revocationQuery) (bool, error) {
 	switch c.cfg.Mode {
 	case ModeCRL:
-		return c.isRevokedCRL(scope, serial)
+		return c.isRevokedCRL(q)
 	case ModeOCSP:
-		return c.isRevokedOCSP(cert, issuer, scope, serial)
+		return c.isRevokedOCSP(cert, issuer, q.scope, q.serial)
 	case ModeBoth:
-		return c.isRevokedBoth(cert, issuer, scope, serial)
+		return c.isRevokedBoth(cert, issuer, q)
 	default: // ModeAny
-		return c.isRevokedAny(cert, issuer, scope, serial)
+		return c.isRevokedAny(cert, issuer, q)
 	}
 }
 
@@ -920,8 +940,8 @@ func (c *Checker) noSourceBackstop() error {
 }
 
 // isRevokedCRL consults CRL state only.
-func (c *Checker) isRevokedCRL(scope, serial string) (bool, error) {
-	revoked, crlErr := c.checkCRLStatus(scope, serial)
+func (c *Checker) isRevokedCRL(q revocationQuery) (bool, error) {
+	revoked, crlErr := c.crlStatus(q)
 	if revoked {
 		return true, nil
 	}
@@ -971,8 +991,8 @@ func (c *Checker) isRevokedOCSP(cert, issuer *x509.Certificate, scope, serial st
 // Requiring agreement of both sources would let a CRL-revoked certificate
 // slide through on a stale OCSP "good". Unknown status from either source is
 // per AllowSoftFail.
-func (c *Checker) isRevokedBoth(cert, issuer *x509.Certificate, scope, serial string) (bool, error) {
-	crlRevoked, crlErr := c.checkCRLStatus(scope, serial)
+func (c *Checker) isRevokedBoth(cert, issuer *x509.Certificate, q revocationQuery) (bool, error) {
+	crlRevoked, crlErr := c.crlStatus(q)
 	if crlRevoked {
 		return true, nil
 	}
@@ -999,8 +1019,8 @@ func (c *Checker) isRevokedBoth(cert, issuer *x509.Certificate, scope, serial st
 // responder. A good OCSP answer therefore does not admit a leaf over a CRL
 // error. With no responder it degenerates to the CRL policy, including the
 // missing-source backstop.
-func (c *Checker) isRevokedAny(cert, issuer *x509.Certificate, scope, serial string) (bool, error) {
-	crlRevoked, crlErr := c.checkCRLStatus(scope, serial)
+func (c *Checker) isRevokedAny(cert, issuer *x509.Certificate, q revocationQuery) (bool, error) {
+	crlRevoked, crlErr := c.crlStatus(q)
 	if crlRevoked {
 		return true, nil
 	}

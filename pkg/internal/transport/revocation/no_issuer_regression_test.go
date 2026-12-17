@@ -258,6 +258,44 @@ func TestIsRevokedUnder_AuthorityKeyIdOnlyMatchModeBoth(t *testing.T) {
 	}
 }
 
+
+// TestIsRevokedUnder_AuthorityKeyIdOnlyMatchModeBothOCSPError pins that
+// ModeBoth keeps the responder's error for a leaf whose issuer is found only
+// by key identifier when that candidate signed none of the loaded CRLs (#1495).
+// The candidate's missing CRL is not a coverage fault of a known issuer, so it
+// must not be selected over the OCSP error and then dropped, which left only
+// ErrNoIssuerCertificate.
+func TestIsRevokedUnder_AuthorityKeyIdOnlyMatchModeBothOCSPError(t *testing.T) {
+	skipOCSPUnderFIPS(t, true)
+	f := newNoIssuerFixture(t)
+	unlisted := newTestIntermediate(t, f.root)
+	leaf := issueLeafWithAKI(t, unlisted, noIssuerCleanSerial, f.root.cert.SubjectKeyId)
+	if leaf.CheckSignatureFrom(f.root.cert) == nil {
+		t.Fatal("setup: leaf must not verify against the root")
+	}
+	// The responder knows no serial, so every request fails.
+	failing := newSerialOCSPResponder(t, map[int64]*testCA{})
+	c := NewChecker(Config{
+		Mode:               ModeBoth,
+		CRLPaths:           []string{f.crlPath},
+		OCSPResponderURL:   failing.URL,
+		OCSPTimeoutSeconds: 5,
+	}, f.root.cert, f.intermediate.cert)
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("ReloadCRLs: %v", err)
+	}
+	revoked, err := c.IsRevokedUnder(leaf, []*x509.Certificate{f.root.cert})
+	if revoked {
+		t.Fatal("revoked = true, want false with an error")
+	}
+	if !errors.Is(err, ErrOCSPUnavailable) {
+		t.Fatalf("err = %v, want the responder's ErrOCSPUnavailable", err)
+	}
+	if errors.Is(err, ErrNoCRLForIssuer) {
+		t.Fatalf("an issuer matched only by key identifier reported %v", err)
+	}
+}
+
 // TestPruneRetainedIssuers_KeepsVerifiedRetainedIssuer checks that pruning
 // keeps a retained issuer while a live leaf depends on it, even when the
 // current bundle offers a candidate matched only by AuthorityKeyId.
