@@ -125,7 +125,6 @@ func TestLogMemory_MatchesHeldEntries(t *testing.T) {
 	})
 }
 
-
 // TestLogMemory_TotalSpansWALPartitions writes under shard IDs that waldb
 // places in different WAL partitions (shardID % 16), so TotalLogMemory must
 // sum every partition's figure, before and after the segments are replayed.
