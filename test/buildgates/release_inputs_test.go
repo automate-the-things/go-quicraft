@@ -607,8 +607,8 @@ func TestReleaseCandidateCutsAnRcTag(t *testing.T) {
 
 	f.pushUpgradeBaseline()
 
-	const rc = "v0.9.5-rc.2"
-	appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n")
+	const rc = "v1.9.5-rc.2"
+	appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), "\n## [1.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n")
 	f.git("add", "CHANGELOG.md")
 	f.git("commit", "-qm", "changelog for the candidate")
 
@@ -622,8 +622,8 @@ func TestReleaseCandidateCutsAnRcTag(t *testing.T) {
 	} else {
 		requireUpgradeFrom(t, out)
 	}
-	if got := f.version(); got != "0.9.5-rc.2\n" {
-		t.Errorf("VERSION = %q, want %q (unprefixed)", got, "0.9.5-rc.2\n")
+	if got := f.version(); got != "1.9.5-rc.2\n" {
+		t.Errorf("VERSION = %q, want %q (unprefixed)", got, "1.9.5-rc.2\n")
 	}
 	refs := f.remoteRefs()
 	for _, want := range []string{"refs/heads/main", "refs/tags/" + rc, "refs/tags/test/performance/" + rc, "refs/tags/contrib/dragonboat/" + rc} {

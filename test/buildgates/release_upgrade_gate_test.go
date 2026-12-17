@@ -64,7 +64,7 @@ func TestReleaseUpgradeGateFailureStopsTheCandidate(t *testing.T) {
 	}{
 		{"no earlier tag at another commit", "could not choose the release to upgrade from", func(f *releaseFixture) {
 			// The only candidate is at HEAD, the commit being released. The
-			// plain and alpha decoys at the commit before it are never chosen.
+			// alpha and wiped decoys at the commit before it are never chosen.
 			for _, decoy := range upgradeDecoys {
 				f.git("push", "-q", fixtureRemote, "HEAD~1:refs/tags/"+decoy)
 			}
@@ -88,7 +88,7 @@ func TestReleaseUpgradeGateFailureStopsTheCandidate(t *testing.T) {
 			f.git("commit", "-q", "--allow-empty", "-m", "the candidate")
 		}, nil},
 		{"signed tag pushed under another candidate's name", unauthenticated, func(f *releaseFixture) {
-			const older = "v0.9.3-rc.1"
+			const older = "v1.9.3-rc.1"
 			f.git("tag", "-s", "-m", older, older)
 			f.git("push", "-q", fixtureRemote, "refs/tags/"+older+":refs/tags/"+upgradeFromRC)
 			f.git("tag", "-d", older)
@@ -118,7 +118,7 @@ func TestReleaseUpgradeGateFailureStopsTheCandidate(t *testing.T) {
 			f := newReleaseFixture(t, true)
 			f.signWith(maintainer, key, true, true)
 			signers := writeSigners(t, maintainer+" "+pub)
-			appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n")
+			appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), "\n## [1.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n")
 			f.git("add", "CHANGELOG.md")
 			f.git("commit", "-qm", "changelog for the candidate")
 			tc.prep(f)
@@ -130,7 +130,7 @@ func TestReleaseUpgradeGateFailureStopsTheCandidate(t *testing.T) {
 			before := f.version()
 			head := f.git("rev-parse", "HEAD")
 
-			out, err := f.make("release-candidate", "VERSION=v0.9.5-rc.2", "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
+			out, err := f.make("release-candidate", "VERSION=v1.9.5-rc.2", "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
 			if err == nil {
 				t.Fatalf("release-candidate SUCCEEDED with the upgrade gate failing:\n%s\nremote:\n%s", out, f.remoteRefs())
 			}
@@ -159,12 +159,13 @@ func TestReleaseUpgradeGateFailureStopsTheCandidate(t *testing.T) {
 
 // upgradeFromRC is the release candidate pushUpgradeBaseline puts on the
 // fixture remote: the one make release-candidate's upgrade gate must choose
-// for v0.9.5-rc.2. upgradeDecoys order above it and below v0.9.5-rc.2 but are
-// not release candidates (#1512), so the gate must pass them over; v0.9.4 is
-// also the wire gate's baseline.
-const upgradeFromRC = "v0.9.4-rc.1"
+// for v1.9.5-rc.2, its base line. upgradeDecoys are never a base line
+// (#1512), so the gate must pass them over: an alpha that orders above it and
+// below v1.9.5-rc.2, and v1.0.0-rc.1, a candidate before the v1.0.0-rc.2
+// wipe.
+const upgradeFromRC = "v1.9.4-rc.1"
 
-var upgradeDecoys = []string{"v0.9.4", "v0.9.5-alpha"}
+var upgradeDecoys = []string{"v1.9.5-alpha", "v1.0.0-rc.1"}
 
 // pushUpgradeBaseline pushes upgradeFromRC, as an annotated tag signed with
 // the fixture's signing key (signWith first), and upgradeDecoys at the
@@ -192,7 +193,7 @@ func requireUpgradeFrom(t *testing.T, out string) {
 		t.Fatalf("release-candidate's upgrade gate did not report the release it upgrades from:\n%s", out)
 	}
 	if m[1] != upgradeFromRC {
-		t.Errorf("the upgrade gate chose %s, want %s; a plain or alpha decoy is never chosen:\n%s", m[1], upgradeFromRC, out)
+		t.Errorf("the upgrade gate chose %s, want %s; an alpha or wiped decoy is never chosen:\n%s", m[1], upgradeFromRC, out)
 	}
 	if want := "UPGRADE_FIXTURE_FROM=" + m[2] + "\n"; !strings.Contains(out, want) {
 		t.Errorf("make test-upgrade did not receive the verified commit of %s (want %q):\n%s", upgradeFromRC, want, out)

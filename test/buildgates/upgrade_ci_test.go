@@ -231,6 +231,7 @@ func TestReleasePublishNeedsUpgrade(t *testing.T) {
 			found = true
 			requireStepUpgradesFromRC(t, s.Run)
 			requireStepPassesAlpha(t, s.Run)
+			requireStepPassesBeforeTheWipe(t, s.Run)
 		}
 	}
 	if !found {
@@ -239,10 +240,11 @@ func TestReleasePublishNeedsUpgrade(t *testing.T) {
 }
 
 // requireStepUpgradesFromRC runs release.yml's upgrade step script for
-// v0.9.5-rc.2 in a throwaway repository that holds the earlier candidate
-// v0.9.4-rc.1 and, ordering above it, the plain and alpha decoys v0.9.4 and
-// v0.9.5-alpha (#1512). A stub make on PATH records UPGRADE_FROM and its
-// arguments: make test-upgrade must run once, from the rc.
+// v1.9.5-rc.2 in a throwaway repository that holds the earlier candidate
+// v1.9.4-rc.1, the final v1.9.4 after it and, ordering above both, the alpha
+// v1.9.5-alpha (#1512). A stub make on PATH records UPGRADE_FROM and its
+// arguments: make test-upgrade must run once, from the base line v1.9.4, the
+// newest earlier tag that is not an alpha.
 func requireStepUpgradesFromRC(t *testing.T, script string) {
 	t.Helper()
 	f := &releaseFixture{t: t, dir: t.TempDir()}
@@ -256,12 +258,12 @@ func requireStepUpgradesFromRC(t *testing.T, script string) {
 	}
 	f.git("init", "-q", "-b", "main", ".")
 	f.git("add", ".")
-	commit("earlier")
-	for _, tag := range []string{"v0.9.4-rc.1", "v0.9.4", "v0.9.5-alpha"} {
+	for _, tag := range []string{"v1.9.4-rc.1", "v1.9.4", "v1.9.5-alpha"} {
+		commit(tag)
 		f.git("tag", tag)
 	}
 	commit("candidate")
-	f.git("tag", "v0.9.5-rc.2")
+	f.git("tag", "v1.9.5-rc.2")
 
 	bin := t.TempDir()
 	record := filepath.Join(t.TempDir(), "make.log")
@@ -271,23 +273,23 @@ func requireStepUpgradesFromRC(t *testing.T, script string) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "bash", "-c", script)
 	cmd.Dir = f.dir
-	cmd.Env = append(isolatedEnv(), "TAG=v0.9.5-rc.2", "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cmd.Env = append(isolatedEnv(), "TAG=v1.9.5-rc.2", "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("release.yml's upgrade step failed for v0.9.5-rc.2: %v\n%s", err, out)
+		t.Fatalf("release.yml's upgrade step failed for v1.9.5-rc.2: %v\n%s", err, out)
 	}
-	if got, want := readFile(t, record), "v0.9.4-rc.1|test-upgrade\n"; got != want {
-		t.Errorf("release.yml's upgrade step ran make as %q (UPGRADE_FROM|args), want %q: it must upgrade from the earlier rc, never a plain or alpha decoy", got, want)
+	if got, want := readFile(t, record), "v1.9.4|test-upgrade\n"; got != want {
+		t.Errorf("release.yml's upgrade step ran make as %q (UPGRADE_FROM|args), want %q: it must upgrade from the base line, the newest earlier tag that is not an alpha", got, want)
 	}
 }
 
 // requireStepPassesAlpha runs release.yml's upgrade step script for alpha
 // tags (#1512): the alpha line does not support rolling upgrades, so the step
 // must succeed without running make, whether an earlier release candidate
-// exists (v0.9.6-alpha above v0.9.4-rc.1) or none does (v0.9.3-alpha, the
+// exists (v1.9.6-alpha above v1.9.4-rc.1) or none does (v0.9.3-alpha, the
 // case that blocked every alpha release).
 func requireStepPassesAlpha(t *testing.T, script string) {
 	t.Helper()
-	for _, tag := range []string{"v0.9.6-alpha", "v0.9.3-alpha"} {
+	for _, tag := range []string{"v1.9.6-alpha", "v0.9.3-alpha"} {
 		f := &releaseFixture{t: t, dir: t.TempDir()}
 		if err := os.MkdirAll(filepath.Join(f.dir, "test/upgrade"), 0o755); err != nil {
 			t.Fatal(err)
@@ -300,7 +302,7 @@ func requireStepPassesAlpha(t *testing.T, script string) {
 		f.git("init", "-q", "-b", "main", ".")
 		f.git("add", ".")
 		commit("earlier")
-		f.git("tag", "v0.9.4-rc.1")
+		f.git("tag", "v1.9.4-rc.1")
 		commit("alpha")
 		f.git("tag", tag)
 
@@ -319,6 +321,58 @@ func requireStepPassesAlpha(t *testing.T, script string) {
 		}
 		if _, err := os.Stat(record); err == nil {
 			t.Errorf("release.yml's upgrade step ran make for the alpha %s (%q); the alpha line does not support rolling upgrades", tag, readFile(t, record))
+		}
+	}
+}
+
+
+// requireStepPassesBeforeTheWipe runs release.yml's upgrade step script for
+// v1.0.0-rc.2 and v1.0.0-rc.1 with the earlier candidates v1.0.0-rc.1 and
+// v0.9.4 tagged (#1512): a target at or before v1.0.0-rc.2 has no base line,
+// because data directories written before it are wiped, not upgraded
+// (docs/compatibility/architecture.md). The step must say so and succeed
+// without running make.
+func requireStepPassesBeforeTheWipe(t *testing.T, script string) {
+	t.Helper()
+	for _, tag := range []string{"v1.0.0-rc.2", "v1.0.0-rc.1"} {
+		f := &releaseFixture{t: t, dir: t.TempDir()}
+		if err := os.MkdirAll(filepath.Join(f.dir, "test/upgrade"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(f.dir, "test/upgrade/previous-candidate.sh"),
+			readFile(t, filepath.Join(repoRoot, "test/upgrade/previous-candidate.sh")), 0o755)
+		commit := func(msg string) {
+			f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", msg)
+		}
+		f.git("init", "-q", "-b", "main", ".")
+		f.git("add", ".")
+		commit("v0.9.4")
+		f.git("tag", "v0.9.4")
+		if tag != "v1.0.0-rc.1" {
+			commit("v1.0.0-rc.1")
+			f.git("tag", "v1.0.0-rc.1")
+		}
+		commit("target")
+		f.git("tag", tag)
+
+		bin := t.TempDir()
+		record := filepath.Join(t.TempDir(), "make.log")
+		writeFile(t, filepath.Join(bin, "make"),
+			"#!/usr/bin/env bash\nprintf '%s|%s\\n' \"$UPGRADE_FROM\" \"$*\" >>\""+record+"\"\n", 0o755)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		cmd := exec.CommandContext(ctx, "bash", "-c", script)
+		cmd.Dir = f.dir
+		cmd.Env = append(isolatedEnv(), "TAG="+tag, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		cancel()
+		if err != nil {
+			t.Errorf("release.yml's upgrade step failed for %s, which has no base line: %v\n%s", tag, err, out)
+		}
+		if !strings.Contains(string(out), "no base line") {
+			t.Errorf("release.yml's upgrade step for %s did not say it has no base line:\n%s", tag, out)
+		}
+		if _, err := os.Stat(record); err == nil {
+			t.Errorf("release.yml's upgrade step ran make for %s (%q); a target at or before v1.0.0-rc.2 has no base line", tag, readFile(t, record))
 		}
 	}
 }
