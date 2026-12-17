@@ -1378,6 +1378,55 @@ func TestServeLeaderExec_AnswersFromItsOwnReplicaID(t *testing.T) {
 	}
 }
 
+// TestServeLeaderExec_HoldsRequestToItsOwnPayloadLimit: the leader holds a
+// remote request to its own payload limit, whatever limit the caller has. A
+// request one byte over is answered with the entry-too-large result and not
+// executed; one exactly at the limit is served.
+func TestServeLeaderExec_HoldsRequestToItsOwnPayloadLimit(t *testing.T) {
+	const limit = 1024
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"one byte over", limit + 1},
+		{"at limit", limit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newExecCluster(t)
+			var ran atomic.Int32
+			err := c.hosts[1].RegisterLeaderHandler(execShard, func(context.Context, uint64, []byte) ([]byte, error) {
+				ran.Add(1)
+				return []byte("ok"), nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.elect(1, 5, 1, 2, 3)
+			c.hosts[1].serveLeaderExec(&proto.Message{Type: proto.LeaderExec, ShardID: execShard, From: 2, To: 1,
+				Term: 5, Hint: 3, Entries: []proto.Entry{{Cmd: make([]byte, tc.size)}}})
+			m := c.expect(proto.LeaderExecResp, 1, 2, 5)
+			if tc.size > limit {
+				want := (&EntryTooLargeError{Size: uint64(tc.size), MaxSize: limit}).Error()
+				if !m.Reject || m.LogIndex != leaderExecHandlerFailed || m.Hint != 3 ||
+					len(m.Entries) != 1 || string(m.Entries[0].Cmd) != want {
+					t.Fatalf("answer Reject %v status %d Hint %d entries %d, want entry-too-large %q",
+						m.Reject, m.LogIndex, m.Hint, len(m.Entries), want)
+				}
+				if n := ran.Load(); n != 0 {
+					t.Fatalf("handler ran %d times, want 0", n)
+				}
+				return
+			}
+			if m.Reject || m.Hint != 3 || len(m.Entries) != 1 || string(m.Entries[0].Cmd) != "ok" {
+				t.Fatalf("answer Reject %v status %d Hint %d, want served", m.Reject, m.LogIndex, m.Hint)
+			}
+			if n := ran.Load(); n != 1 {
+				t.Fatalf("handler ran %d times, want 1", n)
+			}
+		})
+	}
+}
+
 // TestCompleteLeaderExec_AcceptsOnlyTheAnswerItAskedFor: an answer must come
 // from the replica the attempt went to, for its shard and term; it completes
 // the attempt once; an unknown refusal status is taken as "may have run".
