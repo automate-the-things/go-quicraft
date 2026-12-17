@@ -379,3 +379,48 @@ func TestDiskFormatGate_ReleaseWireGateRunsIt(t *testing.T) {
 		t.Error("release-wire-gate runs the disk gate before the wire gate")
 	}
 }
+
+// TestFormatVersioningDocsAgree pins that the architecture page and the
+// upgrade guide follow the one format versioning rule (#1505): neither pins
+// the wire version until v1.0.0 or the first stable release, and the upgrade
+// procedure keeps the data directories across a v1.0.0-rc.2 or later upgrade
+// from the release before it, citing the rule.
+func TestFormatVersioningDocsAgree(t *testing.T) {
+	for _, tc := range []struct{ doc, stale string }{
+		{"docs/compatibility/architecture.md", "every format version stays at its current value"},
+		{"docs/compatibility/architecture.md", "The pinning rule above ends when v1 ships"},
+	} {
+		if strings.Contains(readFile(t, filepath.Join(repoRoot, tc.doc)), tc.stale) {
+			t.Errorf("%s still says %q, against the format versioning rule", tc.doc, tc.stale)
+		}
+	}
+
+	arch := readFile(t, filepath.Join(repoRoot, "docs/compatibility/architecture.md"))
+	_, rule, ok := strings.Cut(arch, "\n## Format versioning\n")
+	if !ok {
+		t.Fatal("architecture.md has no Format versioning section")
+	}
+	rule, _, _ = strings.Cut(rule, "\n## ")
+	for _, want := range []string{"since v1.0.0-rc.1", "From v1.0.0-rc.2 on, the next candidate reads what the last one wrote", "keeps every node's data directories"} {
+		if !strings.Contains(rule, want) {
+			t.Errorf("the format versioning rule does not say %q", want)
+		}
+	}
+
+	user := readFile(t, filepath.Join(repoRoot, "docs/compatibility/user.md"))
+	_, steps, ok := strings.Cut(user, "Every upgrade is a whole-cluster cold upgrade:")
+	if !ok {
+		t.Fatal("user.md has no upgrade procedure")
+	}
+	steps, _, _ = strings.Cut(steps, "\n6. ")
+	_, keep, ok := strings.Cut(steps, "\n4. ")
+	if !ok {
+		t.Fatal("user.md's upgrade procedure has no step 4")
+	}
+	keep, _, _ = strings.Cut(keep, "\n5. ")
+	for _, want := range []string{"Keep the data directories", "v1.0.0-rc.2", "architecture.md#format-versioning"} {
+		if !strings.Contains(keep, want) {
+			t.Errorf("user.md step 4 does not say %q:\n%s", want, keep)
+		}
+	}
+}
