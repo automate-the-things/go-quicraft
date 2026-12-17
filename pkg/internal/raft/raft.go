@@ -4077,21 +4077,7 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 	r.leaderID = msg.From
 
 	ss := msg.Snapshot
-	// The term at the snapshot's index is read once (see below). At a
-	// committed index it is read only when that index is the last one: a
-	// snapshot there whose term cannot be read is installed like one above
-	// the commit index, since the state is the same, nothing stands above it,
-	// and the restore repairs the entry.
-	var (
-		ssTerm     uint64
-		ssTermErr  error
-		ssTermRead bool
-	)
-	if ss.Index <= r.log.committed && ss.Index == r.log.lastIndex() {
-		ssTerm, ssTermErr = r.log.term(ss.Index)
-		ssTermRead = true
-	}
-	if ss.Index <= r.log.committed && ssTermErr == nil {
+	if ss.Index <= r.log.committed {
 		// Snapshot is behind our committed index; reject it.
 		slog.Info("snapshot rejected, behind committed index",
 			"shard", r.shardID,
@@ -4131,7 +4117,7 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 	//     on above it (ErrSnapshotLogUnreadable). An unreadable term proves
 	//     no conflict. At exactly the last index nothing stands above the
 	//     snapshot, so the restore drops nothing and repairs the entry: the
-	//     snapshot is installed, also when that index is committed.
+	//     snapshot is installed.
 	//   - The term matches but another snapshot is waiting to be saved
 	//     (ErrSnapshotPending). Keeping the entries above it would advance
 	//     committed and processed past a snapshot the engine has not been
@@ -4145,10 +4131,7 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 	// below the last index.
 	matches := false
 	if ss.Index <= r.log.lastIndex() {
-		t, err := ssTerm, ssTermErr
-		if !ssTermRead {
-			t, err = r.log.term(ss.Index)
-		}
+		t, err := r.log.term(ss.Index)
 		switch {
 		case err != nil && ss.Index == r.log.lastIndex():
 			// Nothing above the snapshot: restore, as for another term.
