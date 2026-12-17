@@ -2545,9 +2545,12 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	//
 	// The Type must lie entirely within proto.EntryTypeMask: the bits above it
 	// (EntryCompressFlag) are the leader's to set after this check, never the
-	// proposer's. The payload is held to the shard's effective limit, the bound
-	// the host applies to a local proposal, so a forwarded proposal is
-	// validated as a local one is.
+	// proposer's. An application payload is held to the shard's effective
+	// limit, the bound the host applies to a local proposal, so a forwarded
+	// proposal is validated as a local one is. A membership change is not: its
+	// encoding is bounded by its own field limits, which
+	// validateProposedConfigChange enforces below, and an application limit
+	// must not make membership changes impossible.
 	for i := range msg.Entries {
 		typ := msg.Entries[i].Type
 		if typ&^proto.EntryTypeMask != 0 {
@@ -2556,7 +2559,7 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 		if _, ok := proposableEntryTypes[typ]; !ok {
 			return ErrReservedEntryType
 		}
-		if uint64(len(msg.Entries[i].Cmd)) > r.maxProposalPayload {
+		if typ != proto.EntryConfigChange && uint64(len(msg.Entries[i].Cmd)) > r.maxProposalPayload {
 			return ErrEntryTooLarge
 		}
 	}
