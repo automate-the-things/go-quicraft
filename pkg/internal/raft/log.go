@@ -108,6 +108,11 @@ type raftLog struct {
 	// truncated-away change no longer blocks proposals until the log regrows.
 	confChangeIndex uint64
 
+	// replacedFrom is the lowest index replaced or dropped (tryAppend's
+	// overwrite, restore) since the last takeReplaced; zero when none was.
+	// Peer.Handle reads it to drop a campaign view built on replaced entries.
+	replacedFrom uint64
+
 	// pendingAdds is every (replica, identity) a config-carrying entry IN THIS
 	// LOG admits, keyed by the entry's index. It is the PENDING configuration
 	// the receive gate consults for a sender the committed configuration does
@@ -963,6 +968,7 @@ func (l *raftLog) tryAppend(prevLogIndex, prevLogTerm uint64, ents []proto.Entry
 	if isOverwrite {
 		// Entries from conflictIdx on are gone; their replacements re-record what they admit.
 		l.dropPendingAbove(conflictIdx - 1)
+		l.noteReplaced(conflictIdx)
 		// The pending membership-change marker follows the replaced tail. It
 		// stays an upper bound: any config change still in the log sits at or
 		// below conflictIdx-1, and append below raises it again for a config
@@ -1150,6 +1156,24 @@ func (l *raftLog) restore(ss proto.Snapshot) {
 	// and every entry above it was just discarded. Nothing is pending.
 	l.confChangeIndex = 0
 	l.clearPendingAdds()
+	l.noteReplaced(ss.Index + 1)
+}
+
+// noteReplaced records that the entries from index on were replaced or
+// dropped. Only the lowest such index since the last takeReplaced is kept.
+func (l *raftLog) noteReplaced(index uint64) {
+	if l.replacedFrom == 0 || index < l.replacedFrom {
+		l.replacedFrom = index
+	}
+}
+
+// takeReplaced returns the lowest index replaced since the last call, or zero
+// when nothing was, and clears the record. Peer.Handle reads it after every
+// step to drop a campaign view that rested on replaced entries.
+func (l *raftLog) takeReplaced() uint64 {
+	from := l.replacedFrom
+	l.replacedFrom = 0
+	return from
 }
 
 // getConflictIndex finds where the given entries first conflict with the
