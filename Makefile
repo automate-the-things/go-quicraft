@@ -2410,6 +2410,25 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 	else echo "check-disk-format: no disk layout fixtures in this tree; skipping the disk format gate"; fi; fi; \
 	fi
 
+# release-upgrade-gate runs the two-build upgrade test (test-upgrade, #1512) in
+# release-candidate, after release-wire-gate and before release-body writes
+# VERSION or pushes anything. test/upgrade/previous-candidate.sh picks the
+# release to upgrade from among the release remote's tags as release-wire-gate
+# fetched them into refs/release-baseline/ (PREVIOUS_CANDIDATE_TAGS), never a
+# local-only tag: the newest vX.Y.Z, -rc.N or -alpha tag ordering below
+# $$REL_VERSION at a commit other than HEAD. The ref reaches test-upgrade as
+# environment data (UPGRADE_FROM), never as recipe text, and the sub-make runs
+# without MAKEFLAGS, so a caller's command-line UPGRADE_FROM cannot replace it.
+# No earlier tag, or a failing upgrade test, refuses; nothing skips the gate.
+# release.yml's upgrade job runs the same test again before Publish. An empty
+# or unresolved $$REL_REMOTE, or a $$REL_VERSION not of the target's form, is
+# left to release-body, which refuses it.
+release-upgrade-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 && printf '%s\n' "$$REL_VERSION" | grep -Eq -- "$$REL_PATTERN"; then \
+	from="$$(PREVIOUS_CANDIDATE_TAGS=refs/release-baseline bash test/upgrade/previous-candidate.sh "$$REL_VERSION" HEAD)" || { echo "ERROR: could not choose the release to upgrade from: $$REL_REMOTE advertises no release tag ordering below $$REL_VERSION at a commit other than HEAD. Refusing to continue: the upgrade test never skips. Nothing has been written."; exit 1; }; \
+	echo "release-upgrade-gate: upgrading from $$from ($$REL_REMOTE) to HEAD"; \
+	env -u MAKEFLAGS -u MFLAGS -u MAKEOVERRIDES UPGRADE_FROM="refs/release-baseline/$$from" $(MAKE) --no-print-directory test-upgrade || { echo "ERROR: the upgrade test from $$from failed. Refusing to continue. Nothing has been written."; exit 1; }; \
+	fi
+
 release-alpha: export override REL_VERSION := $(if $(filter command line,$(origin VERSION)),$(value VERSION),)
 release-alpha: export override REL_REMOTE  := $(value RELEASE_REMOTE)
 release-alpha: export override REL_GIT     := $(value RELEASE_GIT)
@@ -2445,6 +2464,7 @@ release-candidate: export override REL_FORM    := vX.Y.Z-rc.N
 release-candidate: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$$
 release-candidate:
 	$(release-wire-gate)
+	$(release-upgrade-gate)
 	$(release-body)
 
 deps-latest:
