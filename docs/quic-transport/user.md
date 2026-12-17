@@ -120,6 +120,30 @@ mode with no usable source refuses connections rather than treating them as
 unrevoked, in every mode including `"crl"`. That is the correct behaviour, and
 it will take your cluster down if the CRL file goes missing.
 
+Every CA in the bundle that issues peer leaves needs its CRL loaded, as its
+own file in `CRLPaths` or as another PEM block in a configured file. Under
+enforcement a leaf whose issuer signed none of the loaded CRLs is refused
+with `ErrNoCRLForIssuer`. A running node reads only the `CRLPaths` it started
+with, so a new path needs a restart; a new block in a configured file is
+read at the next poll. See
+[A CRL error per mode](api.md#a-crl-error-per-mode) for what each mode does.
+
+A CRL matches its CA by the exact bytes of its issuer name against the CA's
+subject, and by the CA's signature, as Go's chain building matches a leaf to
+its CA. A CA reissued with a subject that is equal but encoded differently
+(another string type, letter case or spacing) needs a CRL signed under the
+new encoding: a CRL under the old encoding does not cover the new CA, and
+fails the load with `ErrCRLSignature` once no CA in the bundle carries the
+old encoding.
+A CRL carrying a critical extension the checker does not handle, such as the
+Issuing Distribution Point of a partitioned CRL, is refused with
+`ErrCRLUnhandledCriticalExtension`. A delta CRL, a CRL with an Issuing
+Distribution Point, or an indirect CRL entry is refused with
+`ErrCRLScopeExtension` even when the extension is marked non-critical;
+publish one complete CRL per CA. A refused load keeps the previous set,
+marked stale, and adds every revocation a configured CA signed, so OCSP mode
+still refuses a certificate a CRL revokes.
+
 Validation rejects a configuration with no source at startup, so the common
 failure is a CRL that disappears later. If you ship CRLs separately from the
 binary, have them present before the process starts and keep them present.
