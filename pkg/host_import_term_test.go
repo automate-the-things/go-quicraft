@@ -418,6 +418,9 @@ func TestImportSnapshot_RefusedImportLeavesTheStoredState(t *testing.T) {
 	}{
 		{"term at the ceiling", func(hd *snapshotArtifactHeader) { hd.Term = math.MaxUint64 }, proto.ErrTermOutOfRange},
 		{"term at the bound", func(hd *snapshotArtifactHeader) { hd.Term = proto.MaxTerm }, proto.ErrTermOutOfRange},
+		// One below the bound passes CheckBounds, but a replica stored at
+		// that term campaigns at proto.MaxTerm, which every peer refuses.
+		{"term with no campaignable successor", func(hd *snapshotArtifactHeader) { hd.Term = proto.MaxTerm - 1 }, proto.ErrTermOutOfRange},
 		{"index at the bound", func(hd *snapshotArtifactHeader) { hd.Index = proto.MaxLogIndex }, proto.ErrLogIndexOutOfRange},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -512,5 +515,32 @@ func TestImportSnapshot_CrashBetweenTheTwoWritesOnTheWALStore(t *testing.T) {
 			}
 			importTermStartAlone(t, h, shardID)
 		})
+	}
+}
+
+// TestImportStoreSnapshotTerm_RefusesATermWithNoCampaignableSuccessor checks
+// the bound at the hard-state write itself, which the recorded-import retry
+// reaches too: a term whose successor is proto.MaxTerm or above is refused
+// and the stored state is left as it was (#1569).
+func TestImportStoreSnapshotTerm_RefusesATermWithNoCampaignableSuccessor(t *testing.T) {
+	const shardID uint64 = 44
+	h, db, _ := openImportTermWALHost(t, testHostConfig(t))
+	importTermStartAlone(t, h, shardID)
+	importTermStopAlone(t, h, shardID)
+	before := importTermReadState(t, db, shardID)
+
+	for _, term := range []uint64{proto.MaxTerm - 1, proto.MaxTerm, math.MaxUint64} {
+		if err := h.importStoreSnapshotTerm(shardID, 1, term); !errors.Is(err, proto.ErrTermOutOfRange) {
+			t.Fatalf("importStoreSnapshotTerm(%d) = %v, want ErrTermOutOfRange", term, err)
+		}
+		if after := importTermReadState(t, db, shardID); after != before {
+			t.Fatalf("the refused term %d changed the stored hard state from %+v to %+v", term, before, after)
+		}
+	}
+	if err := h.importStoreSnapshotTerm(shardID, 1, proto.MaxTerm-2); err != nil {
+		t.Fatalf("importStoreSnapshotTerm(MaxTerm-2) = %v, want nil", err)
+	}
+	if st := importTermReadState(t, db, shardID); st.Term != proto.MaxTerm-2 || st.Vote != 0 {
+		t.Fatalf("stored state %+v, want term %d and no vote", st, proto.MaxTerm-2)
 	}
 }

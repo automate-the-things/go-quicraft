@@ -10145,9 +10145,6 @@ func readImportFloorPending(fsys snapshotFS, dir string) ([]byte, error) {
 	return b, nil
 }
 
-// finishImportLogFloor advances the log floor and then clears the pending
-// marker. Only a failed floor advance is returned; once the floor is durable a
-// failed marker removal or directory fsync is logged and the import succeeds.
 // importStoreSnapshotTerm stores at least term, the imported snapshot's term, in
 // the replica's hard state, durably, before the import records the snapshot.
 //
@@ -10162,6 +10159,9 @@ func readImportFloorPending(fsys snapshotFS, dir string) ([]byte, error) {
 // to the term it was cast in, and the replica has cast none in the snapshot's
 // term. Commit and VoteWindow are kept.
 func (h *Host) importStoreSnapshotTerm(shardID, replicaID, term uint64) error {
+	if err := checkImportTermCampaignable(term); err != nil {
+		return err
+	}
 	state, _, err := h.logdb.ReadState(shardID, replicaID)
 	if err != nil && !errors.Is(err, logdb.ErrNoState) {
 		return err
@@ -10174,16 +10174,39 @@ func (h *Host) importStoreSnapshotTerm(shardID, replicaID, term uint64) error {
 	return h.logdb.SaveState([]logdb.Update{{ShardID: shardID, ReplicaID: replicaID, State: state}})
 }
 
+// checkImportTermCampaignable refuses an import term from which a restored
+// replica could never elect a leader. The import stores term in the hard
+// state, and a replica's first campaign asks for term+1; raft.step refuses a
+// term at or above proto.MaxTerm, so term+1 must lie below it. A snapshot at
+// proto.MaxTerm-1 passes CheckBounds, yet a multi-voter shard restored from it
+// would stay leaderless across restarts. The check runs before any write to
+// the hard state, on a fresh import and on the retry of a recorded one alike.
+func checkImportTermCampaignable(term uint64) error {
+	if term >= proto.MaxTerm-1 {
+		return &SnapshotArtifactError{
+			Reason: fmt.Sprintf("snapshot term %d leaves no term below %d a restored replica can campaign in",
+				term, proto.MaxTerm),
+			Err: proto.ErrTermOutOfRange,
+		}
+	}
+	return nil
+}
+
 // checkImportSnapshotRecordable refuses, before the import writes anything,
 // a snapshot the log store's SaveSnapshot would refuse: a position at or
 // above proto.MaxLogIndex / proto.MaxTerm, or a membership map larger than
 // the format holds. The import stores the snapshot's term in the hard state
 // before it records the snapshot, so a refusal that arrived only with the
 // second write would leave the first in place: a stored term the replica
-// cannot start with. term is the term the import records (already floored).
+// cannot start with. The term must also leave a successor term a restored
+// replica can campaign in (see checkImportTermCampaignable). term is the term
+// the import records (already floored).
 func checkImportSnapshotRecordable(shardID, replicaID, index, term uint64, m proto.Membership) error {
 	if err := (&proto.Snapshot{Index: index, Term: term}).CheckBounds(); err != nil {
 		return &SnapshotArtifactError{Reason: "snapshot position out of range", Err: err}
+	}
+	if err := checkImportTermCampaignable(term); err != nil {
+		return err
 	}
 	for _, n := range []int{
 		len(m.Addresses), len(m.Observers), len(m.Witnesses),
@@ -10200,6 +10223,9 @@ func checkImportSnapshotRecordable(shardID, replicaID, index, term uint64, m pro
 	return nil
 }
 
+// finishImportLogFloor advances the log floor and then clears the pending
+// marker. Only a failed floor advance is returned; once the floor is durable a
+// failed marker removal or directory fsync is logged and the import succeeds.
 func (h *Host) finishImportLogFloor(shardID, replicaID, index uint64, snapDir string) error {
 	if err := h.advanceImportLogFloor(shardID, replicaID, index); err != nil {
 		return err
