@@ -15,10 +15,13 @@
 package revocation
 
 import (
+	"bytes"
 	"crypto/fips140"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/pem"
 	"errors"
 	"io"
 	"math/big"
@@ -357,6 +360,129 @@ func TestCRLIssuerCoverage_SharedKeyIssuerChosenByName(t *testing.T) {
 	}
 	requireHandshakeAndEstablished(t, c, leafA, nil)
 	requireHandshakeAndEstablished(t, c, leafB, ErrNoCRLForIssuer)
+}
+
+
+// utf8Name returns the DER distinguished name with one RDN per attr, each
+// value encoded as a UTF8String, which Go's pkix.Name encoder never picks for
+// a printable value.
+func utf8Name(t *testing.T, attrs ...pkix.AttributeTypeAndValue) []byte {
+	t.Helper()
+	type rawATV struct {
+		Type  asn1.ObjectIdentifier
+		Value asn1.RawValue
+	}
+	type rawSET []rawATV
+	var seq []rawSET
+	for _, a := range attrs {
+		v := a.Value.(string)
+		seq = append(seq, rawSET{{Type: a.Type, Value: asn1.RawValue{Tag: asn1.TagUTF8String, Bytes: []byte(v)}}})
+	}
+	der, err := asn1.Marshal(seq)
+	if err != nil {
+		t.Fatalf("marshal name: %v", err)
+	}
+	return der
+}
+
+// crlUnderName returns a PEM CRL signed by ca's key whose issuer name is the
+// DER name rawIssuer rather than ca's own subject encoding.
+func crlUnderName(t *testing.T, ca *testCA, rawIssuer []byte, serials ...int64) []byte {
+	t.Helper()
+	issuer := *ca.cert
+	issuer.RawSubject = rawIssuer
+	var entries []x509.RevocationListEntry
+	for _, s := range serials {
+		entries = append(entries, x509.RevocationListEntry{SerialNumber: big.NewInt(s), RevocationTime: time.Now().Add(-time.Minute)})
+	}
+	der, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		RevokedCertificateEntries: entries,
+		Number:                    big.NewInt(1),
+		ThisUpdate:                time.Now().Add(-time.Minute),
+		NextUpdate:                time.Now().Add(time.Hour),
+	}, &issuer, ca.key)
+	if err != nil {
+		t.Fatalf("create CRL: %v", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: der})
+}
+
+// TestCRLIssuerCoverage_EquivalentIssuerEncoding pins that the CRL loader
+// matches the CRL issuer to the CA by X.509 distinguished-name rules
+// (RFC 5280 section 7.1): a CRL whose issuer encodes the CA's
+// PrintableString subject as a UTF8String, or differs only in letter case
+// and white space, loads and covers the CA's leaves, while a same-key CRL
+// under a distinct name is still refused.
+func TestCRLIssuerCoverage_EquivalentIssuerEncoding(t *testing.T) {
+	orgOID := asn1.ObjectIdentifier{2, 5, 4, 10}
+	for _, tc := range []struct {
+		name    string
+		org     string
+		matches bool
+	}{
+		{name: "utf8_same_value", org: "Test CA", matches: true},
+		{name: "utf8_case_and_space", org: "  test   ca ", matches: true},
+		{name: "utf8_distinct_name", org: "Other CA", matches: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ca := newTestCA(t)
+			leaf := ca.issueLeaf(t, coverageLeafA)
+			revoked := ca.issueLeaf(t, coverageRevokedA)
+			raw := utf8Name(t, pkix.AttributeTypeAndValue{Type: orgOID, Value: tc.org})
+			if bytes.Equal(raw, ca.cert.RawSubject) {
+				t.Fatal("setup: the CRL issuer name must differ from the CA subject byte for byte")
+			}
+			path := writeCRLFile(t, t.TempDir(), "ca.crl", crlUnderName(t, ca, raw, coverageRevokedA))
+			c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{path}}, ca.cert)
+			err := c.ReloadCRLs()
+			if !tc.matches {
+				if err == nil {
+					t.Fatal("ReloadCRLs accepted a CRL under a distinct issuer name")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ReloadCRLs: %v", err)
+			}
+			requireVerdict(t, c, leaf, false, nil)
+			requireVerdict(t, c, revoked, true, nil)
+		})
+	}
+}
+
+// TestCanonicalName pins the distinguished-name matching canonicalName
+// implements: attribute order inside a multi-valued RDN does not matter, RDN
+// order and count do, and a name that does not parse matches only itself.
+func TestCanonicalName(t *testing.T) {
+	cn := pkix.AttributeTypeAndValue{Type: asn1.ObjectIdentifier{2, 5, 4, 3}, Value: "node"}
+	org := pkix.AttributeTypeAndValue{Type: asn1.ObjectIdentifier{2, 5, 4, 10}, Value: "Org"}
+	marshal := func(seq pkix.RDNSequence) []byte {
+		der, err := asn1.Marshal(seq)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return der
+	}
+	multiA := marshal(pkix.RDNSequence{{cn, org}})
+	multiB := marshal(pkix.RDNSequence{{org, cn}})
+	split := marshal(pkix.RDNSequence{{cn}, {org}})
+	swapped := marshal(pkix.RDNSequence{{org}, {cn}})
+	if !bytes.Equal(canonicalName(multiA), canonicalName(multiB)) {
+		t.Fatal("multi-valued RDN attribute order changed the canonical name")
+	}
+	if bytes.Equal(canonicalName(multiA), canonicalName(split)) {
+		t.Fatal("one multi-valued RDN matched two single-valued RDNs")
+	}
+	if bytes.Equal(canonicalName(split), canonicalName(swapped)) {
+		t.Fatal("RDN order did not change the canonical name")
+	}
+	if !bytes.Equal(canonicalName(split), canonicalName(utf8Name(t, cn, org))) {
+		t.Fatal("UTF8String encoding changed the canonical name")
+	}
+	bad := []byte{0x30, 0x05, 0x01}
+	if !bytes.Equal(canonicalName(bad), bad) {
+		t.Fatal("an unparseable name was not kept as is")
+	}
 }
 
 // TestCRLIssuerCoverage_CrossSignedCopyAfterReload pins that coverage compares
