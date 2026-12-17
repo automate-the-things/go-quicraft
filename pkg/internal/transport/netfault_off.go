@@ -16,6 +16,8 @@
 
 package transport
 
+import "time"
+
 // netFaultEnabled is a compile-time constant so that every
 //
 //	if netFaultEnabled && netFaultDrop(...)
@@ -30,3 +32,15 @@ const netFaultEnabled = false
 // netFaultDrop is the no-op stand-in. It is never called in this build; it
 // exists so both variants type-check against the same call sites.
 func netFaultDrop(_, _, _ uint64) bool { return false }
+
+// netFaultAction mirrors the fields of the injector's decision so the send
+// path type-checks in both builds without importing test/netfault here.
+type netFaultAction struct {
+	Drop       bool
+	Delay      time.Duration
+	Duplicates int
+}
+
+// netFaultDecide is the no-op stand-in: the zero action, deliver once at once.
+// It is never called in this build.
+func netFaultDecide(_, _, _ uint64) netFaultAction { return netFaultAction{} }

@@ -197,6 +197,12 @@ CLUSTERPROOF_DIR := ./test/clusterproof
 # every integration target and shard beside INT_TEST_DIR.
 DURABLE_DIR     := ./test/durable
 IT_TEST_DIRS    := $(INT_TEST_DIR) $(CLUSTERPROOF_DIR) $(DURABLE_DIR)
+# The rolling-upgrade harness (#1465): integration-tagged, but run only by
+# test-upgrade, which builds the previous build first; not in IT_TEST_DIRS.
+UPGRADE_DIR     := ./test/upgrade
+# UPGRADE_FROM is the previous build test-upgrade upgrades from: a tag or a
+# commit. Empty picks the newest v*-rc.* tag not at HEAD.
+UPGRADE_FROM    ?=
 
 # Performance comparison paths
 PERF_DIR        := ./test/performance
@@ -354,6 +360,18 @@ integration-test-clusterproof-harness: test-clusterproof
 integration-test-clusterproof-ci:
 	$(GOTEST) -timeout=120s -run '^TestClusterproofCI|^TestCIGateTiersMatchTheJobs$$' ./test/buildgates/
 	$(MAKE) test-clusterproof
+
+# test-upgrade: builds the node program against UPGRADE_FROM and against this
+# tree, then restarts three replicas from the old build onto the new one over
+# the same directories under constant writes; every acknowledged write must
+# be on every replica (#1465). Fails, never skips, when UPGRADE_FROM does not
+# resolve (git fetch --tags first).
+.PHONY: test-upgrade
+test-upgrade:
+	@out=$$(mktemp -d) && trap 'rm -rf "$$out"' EXIT && \
+	envs=$$(./test/upgrade/build.sh "$(UPGRADE_FROM)" "$$out") && \
+	echo "$$envs" && \
+	env $$envs $(GOTEST) -tags=integration -timeout=1200s $(UPGRADE_DIR)/...
 
 # ============================================================================
 # Integration tests (always run in devcontainer)
