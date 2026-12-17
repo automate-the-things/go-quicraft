@@ -9078,9 +9078,9 @@ func WithImportMemberIdentities(identities map[uint64]string) ImportOption {
 func (h *Host) importRecoveredMembership(
 	shardID, replicaID uint64,
 	artifact proto.Membership,
-	opts []ImportOption,
+	iopts importOptions,
 ) (proto.Membership, error) {
-	ms, err := importMembershipFor(shardID, replicaID, artifact, opts, h.transport != nil)
+	ms, err := importMembershipFor(shardID, replicaID, artifact, iopts, h.transport != nil)
 	if err != nil {
 		return proto.Membership{}, err
 	}
@@ -9104,13 +9104,9 @@ func (h *Host) importRecoveredMembership(
 func importMembershipFor(
 	shardID, replicaID uint64,
 	artifact proto.Membership,
-	opts []ImportOption,
+	iopts importOptions,
 	requireIdentities bool,
 ) (proto.Membership, error) {
-	var iopts importOptions
-	for _, opt := range opts {
-		opt(&iopts)
-	}
 	ms, err := resolveImportMembership(shardID, replicaID, artifact, iopts)
 	if err != nil {
 		return proto.Membership{}, err
@@ -9505,7 +9501,15 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	// staged. A rejected override is an operator typo in a disaster-recovery
 	// runbook, and the operator should learn that without first having a
 	// partially written snapshot tree to reason about.
-	recoveredMembership, err := h.importRecoveredMembership(shardID, replicaID, header.Membership, opts)
+	// The options are resolved once, here, and this one value is what every
+	// step below reads: the member list the one-replica rule is asked of is
+	// then the list the import records.
+	var iopts importOptions
+	for _, opt := range opts {
+		opt(&iopts)
+	}
+
+	recoveredMembership, err := h.importRecoveredMembership(shardID, replicaID, header.Membership, iopts)
 	if err != nil {
 		return err
 	}
@@ -9538,8 +9542,17 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	// A new member list restarts one replica, which holds nothing past the
 	// snapshot. Asked before the recorded retry below, so a retry is held to
 	// the same rule, and before the first write, so a refusal leaves nothing.
-	if err := h.checkImportMemberList(shardID, replicaID, header.Index, opts); err != nil {
+	if err := h.checkImportMemberList(shardID, replicaID, header.Index, iopts); err != nil {
 		return err
+	}
+	if iopts.membershipSet {
+		// The library sees one host only, so the rule that matters most here
+		// is the operator's to keep: exactly one host restores this shard.
+		h.logger.Warn("quicraft: importing a new member list; exactly one host restores "+
+			"this shard: before retrying on another host, stop this one and remove its "+
+			"data for this shard (SyncRemoveData), and after the restore add the other "+
+			"survivors as new replicas",
+			"shard", shardID, "replica", replicaID)
 	}
 
 	// The retry of an import that recorded this very snapshot and then failed
@@ -9547,7 +9560,7 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	// in place; only the floor advance is left, and no later compaction would
 	// perform it, so the retry completes it instead of being refused below.
 	if done, err := h.completeRecordedImport(ctx, shardID, replicaID, header.Index, term,
-		header.OnDiskIndex, recoveredMembership, rawHeader, r, opts); err != nil || done {
+		header.OnDiskIndex, recoveredMembership, rawHeader, r, iopts); err != nil || done {
 		return err
 	}
 
@@ -9565,7 +9578,7 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 		return mapContextError(err)
 	}
 
-	snapBaseDir, snapDir, err := h.importSnapshotDir(shardID, replicaID, header.Index, opts)
+	snapBaseDir, snapDir, err := h.importSnapshotDir(shardID, replicaID, header.Index, iopts)
 	if err != nil {
 		return err
 	}
@@ -9974,11 +9987,7 @@ func (h *Host) checkImportAdvancesSnapshot(shardID, replicaID, index uint64) err
 // entries, and votes, the new configuration never agreed on. Both have the
 // same remedy, which the error names: remove the replica's data and import
 // under a new replica ID.
-func (h *Host) checkImportMemberList(shardID, replicaID, index uint64, opts []ImportOption) error {
-	var iopts importOptions
-	for _, opt := range opts {
-		opt(&iopts)
-	}
+func (h *Host) checkImportMemberList(shardID, replicaID, index uint64, iopts importOptions) error {
 	if !iopts.membershipSet {
 		return nil
 	}
@@ -10070,7 +10079,7 @@ func logdbMembershipEqual(a, b logdb.Membership) bool {
 // normal import path.
 func (h *Host) completeRecordedImport(ctx context.Context, shardID, replicaID, index, term,
 	onDiskIndex uint64, membership proto.Membership, rawHeader []byte, r io.Reader,
-	opts []ImportOption) (done bool, err error) {
+	iopts importOptions) (done bool, err error) {
 	snapDir, pending, err := h.importAwaitsLogFloor(shardID, replicaID, index, term, onDiskIndex,
 		protoMembershipToLogDB(membership))
 	if err != nil || pending == nil {
@@ -10082,15 +10091,11 @@ func (h *Host) completeRecordedImport(ctx context.Context, shardID, replicaID, i
 	// refuses it, rather than completing an import under a layout it never
 	// used. importSnapshotDir itself refuses a declaration that contradicts
 	// the bootstrap record, and one that is missing when there is none.
-	_, wantDir, err := h.importSnapshotDir(shardID, replicaID, index, opts)
+	_, wantDir, err := h.importSnapshotDir(shardID, replicaID, index, iopts)
 	if err != nil {
 		return true, err
 	}
 	if filepath.Clean(wantDir) != filepath.Clean(snapDir) {
-		var iopts importOptions
-		for _, opt := range opts {
-			opt(&iopts)
-		}
 		// No bootstrap record states the layout, so the recorded snapshot
 		// directory is the only record of it.
 		return true, &ImportDataDirMismatchError{
@@ -10308,11 +10313,7 @@ func (h *Host) finishImportLogFloor(shardID, replicaID, index uint64, snapDir st
 // The base is what engine.GCSnapshotDirs takes, and deriving it back out of the
 // destination path would re-hard-code the very layout this function exists to
 // keep in one place.
-func (h *Host) importSnapshotDir(shardID, replicaID, index uint64, opts []ImportOption) (baseDir, snapDir string, err error) {
-	var iopts importOptions
-	for _, opt := range opts {
-		opt(&iopts)
-	}
+func (h *Host) importSnapshotDir(shardID, replicaID, index uint64, iopts importOptions) (baseDir, snapDir string, err error) {
 	// The layout comes from what StartShard RECORDED, not from what the caller
 	// remembered to declare. resolveImportDataDir fails closed when it can
 	// prove neither.

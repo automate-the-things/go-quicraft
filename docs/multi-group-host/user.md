@@ -624,7 +624,9 @@ It restores the shard on one replica, under a new replica ID as the only
 member, and adds the others back one at a time; it can lose acknowledged
 writes, so read it in full first. An import with a new member list naming more
 than the importing replica, or on a replica whose log goes past the snapshot,
-is refused with `ErrImportMembershipUnsafe`.
+is refused with `ErrImportMembershipUnsafe`. Exactly one host restores: before
+trying again on another host, stop the first and remove its data for the shard
+(`SyncRemoveData`).
 
 ## Shut down
 
