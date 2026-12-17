@@ -113,8 +113,8 @@ format error is in [user.md](user.md#upgrade-path).
 - There is no deprecation window. A deprecated alias lives at most until the
   next minor version; `seal.ProtectedCredentials` was removed in 0.17.0 that
   way.
-- Every format version constant is pinned until 1.0
-  ([architecture.md](architecture.md#format-versions-are-pinned-until-the-first-production-release)).
+- Every format version constant follows the
+  [format versioning rule](architecture.md#format-versioning).
   None of them is exported for an embedder to compare against except
   `proto.WireVersion`.
 - `Membership.WireVersion` reports the shard's committed wire version (zero:
