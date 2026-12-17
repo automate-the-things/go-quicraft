@@ -559,24 +559,39 @@ var (
 	// invalidity date.
 	oidReasonCode     = asn1.ObjectIdentifier{2, 5, 29, 21}
 	oidInvalidityDate = asn1.ObjectIdentifier{2, 5, 29, 24}
+	// oidScopeDeltaCRLIndicator, oidScopeIssuingDistPoint and
+	// oidScopeCertificateIssuer change what a CRL covers: a delta CRL lists
+	// only changes since a base CRL, an Issuing Distribution Point partitions
+	// the issuer's certificates (or makes the CRL indirect), and a
+	// Certificate Issuer entry extension moves entries to another issuer.
+	// RFC 5280 requires them critical, but a signed CRL that marks one
+	// non-critical still narrows its scope, so they are refused whatever
+	// their criticality.
+	oidScopeDeltaCRLIndicator = asn1.ObjectIdentifier{2, 5, 29, 27}
+	oidScopeIssuingDistPoint  = asn1.ObjectIdentifier{2, 5, 29, 28}
+	oidScopeCertificateIssuer = asn1.ObjectIdentifier{2, 5, 29, 29}
 )
 
 // unhandledCriticalExtension returns the dotted OID of the first critical
 // extension of crl, or of one of its entries, that the checker does not
-// handle, or "" when there is none. Such an extension narrows or redirects
+// handle, or of the first scope-changing extension whatever its
+// criticality, or "" when there is none. Unrelated non-critical extensions
+// are ignored. Such an extension narrows or redirects
 // what the CRL covers (an Issuing Distribution Point partitions it, a
 // Certificate Issuer entry makes it indirect, a Delta CRL Indicator makes it
 // partial), and a CRL whose scope the checker cannot honour must not be
 // taken as complete for its issuer (RFC 5280 section 5.2 and 5.3).
 func unhandledCriticalExtension(crl *x509.RevocationList) string {
 	for _, ext := range crl.Extensions {
-		if ext.Critical && !ext.Id.Equal(oidAuthorityKeyID) && !ext.Id.Equal(oidCRLNumber) {
+		if ext.Id.Equal(oidScopeDeltaCRLIndicator) || ext.Id.Equal(oidScopeIssuingDistPoint) ||
+			(ext.Critical && !ext.Id.Equal(oidAuthorityKeyID) && !ext.Id.Equal(oidCRLNumber)) {
 			return ext.Id.String()
 		}
 	}
 	for _, entry := range crl.RevokedCertificateEntries {
 		for _, ext := range entry.Extensions {
-			if ext.Critical && !ext.Id.Equal(oidReasonCode) && !ext.Id.Equal(oidInvalidityDate) {
+			if ext.Id.Equal(oidScopeCertificateIssuer) ||
+				(ext.Critical && !ext.Id.Equal(oidReasonCode) && !ext.Id.Equal(oidInvalidityDate)) {
 				return ext.Id.String()
 			}
 		}

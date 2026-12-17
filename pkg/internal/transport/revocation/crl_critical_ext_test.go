@@ -32,6 +32,9 @@ var (
 	oidIssuingDistributionPoint = asn1.ObjectIdentifier{2, 5, 29, 28}
 	oidCertificateIssuer        = asn1.ObjectIdentifier{2, 5, 29, 29}
 	oidPrivateCRLExtension      = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 99999, 1}
+	oidDeltaCRLIndicator        = asn1.ObjectIdentifier{2, 5, 29, 27}
+	// deltaBaseNumber is a Delta CRL Indicator value: INTEGER 1.
+	deltaBaseNumber = []byte{0x02, 0x01, 0x01}
 	// idpOnlyUserCerts is an IssuingDistributionPoint with
 	// onlyContainsUserCerts TRUE: SEQUENCE { [1] TRUE }.
 	idpOnlyUserCerts = []byte{0x30, 0x03, 0x81, 0x01, 0xff}
@@ -145,4 +148,54 @@ func TestCRLCriticalExtension_NonCriticalLoads(t *testing.T) {
 	}
 	requireVerdict(t, c, leaf, false, nil)
 	requireVerdict(t, c, revoked, true, nil)
+}
+
+// TestCRLScopeExtension_RefusedWhenNonCritical pins #1533 finding 1: a
+// scope-changing extension (Delta CRL Indicator, Issuing Distribution Point,
+// Certificate Issuer entry extension) refuses the CRL even when its critical
+// bit is unset, so a delta or partitioned CRL never counts as complete
+// coverage for its issuer; a clean leaf of that issuer fails closed.
+func TestCRLScopeExtension_RefusedWhenNonCritical(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		crlExts   []pkix.Extension
+		entryExts []pkix.Extension
+		oid       string
+	}{
+		{
+			name:    "delta_crl_indicator",
+			crlExts: []pkix.Extension{{Id: oidDeltaCRLIndicator, Value: deltaBaseNumber}},
+			oid:     oidDeltaCRLIndicator.String(),
+		},
+		{
+			name:    "issuing_distribution_point",
+			crlExts: []pkix.Extension{{Id: oidIssuingDistributionPoint, Value: idpOnlyUserCerts}},
+			oid:     oidIssuingDistributionPoint.String(),
+		},
+		{
+			name:      "certificate_issuer_entry_extension",
+			entryExts: []pkix.Extension{{Id: oidCertificateIssuer, Value: []byte{0x30, 0x00}}},
+			oid:       oidCertificateIssuer.String(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ca := newTestCA(t)
+			leaf := ca.issueLeaf(t, coverageLeafA)
+			path := writeCRLFile(t, t.TempDir(), "ca.crl",
+				crlWithExtensions(t, ca, tc.crlExts, tc.entryExts, coverageRevokedA))
+			c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{path}}, ca.cert)
+			err := c.ReloadCRLs()
+			var extErr *CRLCriticalExtensionError
+			if !errors.As(err, &extErr) || extErr.Extension != tc.oid {
+				t.Fatalf("ReloadCRLs = %v, want CRLCriticalExtensionError for %s", err, tc.oid)
+			}
+			c.mu.RLock()
+			covered := c.crlSignedByLocked(issuerScope(ca.cert))
+			c.mu.RUnlock()
+			if covered {
+				t.Fatal("a scope-limited CRL counts as complete coverage for its signer")
+			}
+			requireVerdict(t, c, leaf, false, ErrCRLStale)
+		})
+	}
 }
