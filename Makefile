@@ -483,7 +483,7 @@ FAULT_LIN_PKGS := $(INT_TEST_DIR)/linearizability/...
 
 .PHONY: ci-fault-linearizability
 ci-fault-linearizability:
-	$(GO) test -race -count=1 -tags='integration quicraft_netfault' -timeout=1800s -p 1 \
+	$(GO) test -v -race -count=1 -tags='integration quicraft_netfault' -timeout=1800s -p 1 \
 		-run '^TestFaults_' $(FAULT_LIN_PKGS)
 
 # ============================================================================
