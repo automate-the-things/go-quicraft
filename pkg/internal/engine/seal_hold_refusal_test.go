@@ -655,6 +655,7 @@ func TestShardRefusal_WrapperOwnCauseNotResubmitted(t *testing.T) {
 			}
 		}
 	}
+	assertShardSaved(t, db.testLogDB, 3)
 }
 
 // A batch refused by one wrapper that names shard 1 and joins the refusals
@@ -701,4 +702,18 @@ func TestShardRefusal_NamingJoinNotResubmitted(t *testing.T) {
 			}
 		}
 	}
+	assertShardSaved(t, db.testLogDB, 3)
+}
+
+// assertShardSaved fails t unless db saved an update of shard id.
+func assertShardSaved(t *testing.T, db *testLogDB, id uint64) {
+	t.Helper()
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	for _, u := range db.saved {
+		if u.ShardID == id {
+			return
+		}
+	}
+	t.Fatalf("shard %d was not saved: %d update(s) saved", id, len(db.saved))
 }
