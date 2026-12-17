@@ -6,4 +6,5 @@
   snapshot's, so the entries it writes after the restore carry a higher term
   than the snapshot. A stored term that is already higher is kept; when the
   term is raised the stored vote is cleared, since no vote was cast in the
-  snapshot's term.
+  snapshot's term. An import made with an earlier build and not yet started is
+  done again with this build, on an empty directory.
