@@ -258,7 +258,6 @@ func TestIsRevokedUnder_AuthorityKeyIdOnlyMatchModeBoth(t *testing.T) {
 	}
 }
 
-
 // TestIsRevokedUnder_AuthorityKeyIdOnlyMatchModeBothOCSPError pins that
 // ModeBoth keeps the responder's error for a leaf whose issuer is found only
 // by key identifier when that candidate signed none of the loaded CRLs (#1495).

@@ -1019,6 +1019,11 @@ func (c *Checker) isRevokedBoth(cert, issuer *x509.Certificate, q revocationQuer
 // responder. A good OCSP answer therefore does not admit a leaf over a CRL
 // error. With no responder it degenerates to the CRL policy, including the
 // missing-source backstop.
+//
+// Once no source reports "revoked", ErrNoCRLForIssuer takes precedence over
+// an OCSP error: the missing CRL for a verified issuer is the configuration
+// fault an operator must see, and an unavailable responder must not hide it
+// from handshake and sweep diagnostics.
 func (c *Checker) isRevokedAny(cert, issuer *x509.Certificate, q revocationQuery) (bool, error) {
 	crlRevoked, crlErr := c.crlStatus(q)
 	if crlRevoked {
@@ -1033,6 +1038,9 @@ func (c *Checker) isRevokedAny(cert, issuer *x509.Certificate, q revocationQuery
 		return true, nil
 	}
 	if c.cfg.enforcing() {
+		if errors.Is(crlErr, ErrNoCRLForIssuer) {
+			return false, crlErr
+		}
 		if ocspErr != nil {
 			return false, ocspErr
 		}
