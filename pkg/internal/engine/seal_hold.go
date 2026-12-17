@@ -15,6 +15,7 @@
 package engine
 
 import (
+	"errors"
 	"log/slog"
 	"sync/atomic"
 	"time"
@@ -79,7 +80,24 @@ func (w *commitWorker) isSealedSaveErr(err error) bool {
 	return w.sealHold.IsSealed != nil && w.sealHold.IsSealed(err)
 }
 
+// shardRefusal is a SaveState error that refuses one shard's update for a
+// reason no retry changes: the store's hard-state regression error
+// (pkg/logdb/internal/hardstate) implements it. The batch is settled as a
+// sealed one is (holdSealedBatch): each update is written alone, the refused
+// shard fails and the rest are saved.
+type shardRefusal interface {
+	RefusedShard() uint64
+}
+
+// isShardRefusal reports that err refuses one shard's update.
+func isShardRefusal(err error) bool {
+	var r shardRefusal
+	return errors.As(err, &r)
+}
+
 // holdSealedBatch settles a batch whose SaveState the sealed barrier refused,
+// or a batch of more than one update in which the store refused one shard
+// (isShardRefusal),
 // and reports whether it kept any update that is now durable and must carry
 // on through the normal send/commit path.
 //
@@ -141,7 +159,7 @@ func (w *commitWorker) holdSealedBatch() bool {
 func (w *commitWorker) saveOne(u []logdb.Update) error {
 	var err error
 	for attempt := range saveStateMaxRetries {
-		if err = w.logdb.SaveState(u); err == nil || w.isSealedSaveErr(err) {
+		if err = w.logdb.SaveState(u); err == nil || w.isSealedSaveErr(err) || isShardRefusal(err) {
 			return err
 		}
 		if attempt < saveStateMaxRetries-1 {
