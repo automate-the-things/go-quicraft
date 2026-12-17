@@ -9502,6 +9502,15 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 		return err
 	}
 
+	// Refuse, before the first write, everything the log store would refuse
+	// to record. The hard state is written before the snapshot, so a refusal
+	// that came only from SaveSnapshot would leave the stored term raised to
+	// a value the replica cannot start with.
+	if err := checkImportSnapshotRecordable(shardID, replicaID, header.Index,
+		max(header.Term, 1), recoveredMembership); err != nil {
+		return err
+	}
+
 	// Serialise imports for this shard. Everything from here on reasons about
 	// the shard's recorded snapshot and its on-disk tree, and both are resolved
 	// from the artifact's index, so a second concurrent import of the same
@@ -10163,6 +10172,32 @@ func (h *Host) importStoreSnapshotTerm(shardID, replicaID, term uint64) error {
 	state.Term = term
 	state.Vote = 0
 	return h.logdb.SaveState([]logdb.Update{{ShardID: shardID, ReplicaID: replicaID, State: state}})
+}
+
+// checkImportSnapshotRecordable refuses, before the import writes anything,
+// a snapshot the log store's SaveSnapshot would refuse: a position at or
+// above proto.MaxLogIndex / proto.MaxTerm, or a membership map larger than
+// the format holds. The import stores the snapshot's term in the hard state
+// before it records the snapshot, so a refusal that arrived only with the
+// second write would leave the first in place: a stored term the replica
+// cannot start with. term is the term the import records (already floored).
+func checkImportSnapshotRecordable(shardID, replicaID, index, term uint64, m proto.Membership) error {
+	if err := (&proto.Snapshot{Index: index, Term: term}).CheckBounds(); err != nil {
+		return &SnapshotArtifactError{Reason: "snapshot position out of range", Err: err}
+	}
+	for _, n := range []int{
+		len(m.Addresses), len(m.Observers), len(m.Witnesses),
+		len(m.Removed), len(m.Identities), len(m.RemovedIdentities),
+	} {
+		if n > proto.MaxMembershipEntries {
+			return &ImportMembershipInvalidError{
+				ShardID: shardID, ReplicaID: replicaID,
+				Reason: fmt.Sprintf("a membership map has %d entries; the membership format "+
+					"accepts at most %d", n, proto.MaxMembershipEntries),
+			}
+		}
+	}
+	return nil
 }
 
 func (h *Host) finishImportLogFloor(shardID, replicaID, index uint64, snapDir string) error {
