@@ -230,6 +230,7 @@ func TestReleasePublishNeedsUpgrade(t *testing.T) {
 		if strings.Contains(s.Run, "test/upgrade/previous-candidate.sh") && strings.Contains(s.Run, "make test-upgrade") {
 			found = true
 			requireStepUpgradesFromRC(t, s.Run)
+			requireStepPassesAlpha(t, s.Run)
 		}
 	}
 	if !found {
@@ -276,5 +277,48 @@ func requireStepUpgradesFromRC(t *testing.T, script string) {
 	}
 	if got, want := readFile(t, record), "v0.9.4-rc.1|test-upgrade\n"; got != want {
 		t.Errorf("release.yml's upgrade step ran make as %q (UPGRADE_FROM|args), want %q: it must upgrade from the earlier rc, never a plain or alpha decoy", got, want)
+	}
+}
+
+// requireStepPassesAlpha runs release.yml's upgrade step script for alpha
+// tags (#1512): the alpha line does not support rolling upgrades, so the step
+// must succeed without running make, whether an earlier release candidate
+// exists (v0.9.6-alpha above v0.9.4-rc.1) or none does (v0.9.3-alpha, the
+// case that blocked every alpha release).
+func requireStepPassesAlpha(t *testing.T, script string) {
+	t.Helper()
+	for _, tag := range []string{"v0.9.6-alpha", "v0.9.3-alpha"} {
+		f := &releaseFixture{t: t, dir: t.TempDir()}
+		if err := os.MkdirAll(filepath.Join(f.dir, "test/upgrade"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(f.dir, "test/upgrade/previous-candidate.sh"),
+			readFile(t, filepath.Join(repoRoot, "test/upgrade/previous-candidate.sh")), 0o755)
+		commit := func(msg string) {
+			f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", msg)
+		}
+		f.git("init", "-q", "-b", "main", ".")
+		f.git("add", ".")
+		commit("earlier")
+		f.git("tag", "v0.9.4-rc.1")
+		commit("alpha")
+		f.git("tag", tag)
+
+		bin := t.TempDir()
+		record := filepath.Join(t.TempDir(), "make.log")
+		writeFile(t, filepath.Join(bin, "make"),
+			"#!/usr/bin/env bash\nprintf '%s|%s\\n' \"$UPGRADE_FROM\" \"$*\" >>\""+record+"\"\n", 0o755)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		cmd := exec.CommandContext(ctx, "bash", "-c", script)
+		cmd.Dir = f.dir
+		cmd.Env = append(isolatedEnv(), "TAG="+tag, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		cancel()
+		if err != nil {
+			t.Errorf("release.yml's upgrade step failed for the alpha %s, blocking its release: %v\n%s", tag, err, out)
+		}
+		if _, err := os.Stat(record); err == nil {
+			t.Errorf("release.yml's upgrade step ran make for the alpha %s (%q); the alpha line does not support rolling upgrades", tag, readFile(t, record))
+		}
 	}
 }
