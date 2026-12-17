@@ -147,3 +147,53 @@ func TestLeaderPropose_ConfigChangeNotHeldToPayloadLimit(t *testing.T) {
 		}
 	}
 }
+
+
+// TestLeaderPropose_InvalidEntryRefusedAlone pins that the leader refuses an
+// invalid entry alone: given a batch of three entries whose middle one carries
+// a Type bit outside proto.EntryTypeMask or a payload over the limit, it
+// appends the first and third, in order, and returns a
+// *ProposalEntriesRefusedError naming only the middle entry, with the
+// entry's own refusal, local or follower-forwarded.
+func TestLeaderPropose_InvalidEntryRefusedAlone(t *testing.T) {
+	const limit = 64
+	cases := []struct {
+		name string
+		bad  proto.Entry
+		want error
+	}{
+		{"reserved-type-bit", proto.Entry{Key: 2, Type: proto.EntryNormal | proto.EntryCompressFlag, Cmd: []byte("b")}, ErrReservedEntryType},
+		{"over-limit", proto.Entry{Key: 2, Type: proto.EntryNormal, Cmd: bytes.Repeat([]byte("b"), limit+1)}, ErrEntryTooLarge},
+	}
+	for _, remote := range []bool{false, true} {
+		for _, tc := range cases {
+			r := limitsLeader(t, limit, 0, config.NoCompression)
+			last := r.log.lastIndex()
+			err := r.step(limitsPropose(r, remote, []proto.Entry{
+				{Key: 1, Type: proto.EntryNormal, Cmd: []byte("a")},
+				tc.bad,
+				{Key: 3, Type: proto.EntryNormal, Cmd: []byte("c")},
+			}))
+			var refused *ProposalEntriesRefusedError
+			if !errors.As(err, &refused) {
+				t.Fatalf("remote=%v %s: step returned %v, want *ProposalEntriesRefusedError", remote, tc.name, err)
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("remote=%v %s: step returned %v, want it to wrap %v", remote, tc.name, err, tc.want)
+			}
+			if len(refused.Refused) != 1 || refused.Refused[0].Entry.Key != 2 || !errors.Is(refused.Refused[0].Err, tc.want) {
+				t.Fatalf("remote=%v %s: refused %+v, want only key 2 with %v", remote, tc.name, refused.Refused, tc.want)
+			}
+			if got := r.log.lastIndex(); got != last+2 {
+				t.Fatalf("remote=%v %s: lastIndex %d -> %d, want %d", remote, tc.name, last, got, last+2)
+			}
+			ents, err := r.log.entries(last+1, last+3, ^uint64(0))
+			if err != nil {
+				t.Fatalf("remote=%v %s: entries: %v", remote, tc.name, err)
+			}
+			if len(ents) != 2 || ents[0].Key != 1 || ents[1].Key != 3 {
+				t.Fatalf("remote=%v %s: appended %+v, want keys 1 and 3", remote, tc.name, ents)
+			}
+		}
+	}
+}
