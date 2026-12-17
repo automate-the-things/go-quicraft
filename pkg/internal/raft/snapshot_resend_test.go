@@ -1,0 +1,157 @@
+// Copyright 2026 Jeremy Hahn
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package raft
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+)
+
+// newResendLeader builds replica 2 of a three-voter shard, leading at term 3,
+// whose log holds entries 1 to 5 at term 2 and the term-opening entry 6, and
+// whose latest snapshot is at index 3.
+func newResendLeader(t *testing.T) (*raft, *testLogReader) {
+	t.Helper()
+	lr := newTestLogReader(makeEntries(1, 6, 2), proto.State{Term: 2, Commit: 5})
+	lr.membership = threeNodeMembership()
+	lr.snapshot = proto.Snapshot{Index: 3, Term: 2, Membership: threeNodeMembership()}
+	r, err := newRaft(raftTestCfgPreVote(1, 2, false), lr)
+	if err != nil {
+		t.Fatalf("newRaft: %v", err)
+	}
+	setTestLeaseClock(r)
+	electLeader(r)
+	if r.state != leader || r.term != 3 {
+		t.Fatalf("leader state %s term %d, want leader at term 3", r.state, r.term)
+	}
+	r.drainMessages()
+	return r, lr
+}
+
+// exchangeResend delivers every message between the leader (replica 2) and
+// the follower (replica 1) until both are quiet, standing in for the
+// transport: an InstallSnapshot is handed to the follower and its transfer
+// reported to the leader as done. It returns the index of each snapshot sent.
+func exchangeResend(t *testing.T, ld *raft, f *Peer) []uint64 {
+	t.Helper()
+	var sent []uint64
+	for range 100 {
+		lm := slices.Clone(ld.drainMessages())
+		fm := slices.Clone(f.r.drainMessages())
+		if len(lm) == 0 && len(fm) == 0 {
+			return sent
+		}
+		for _, m := range lm {
+			if m.To != 1 {
+				continue
+			}
+			if m.Type == proto.InstallSnapshot {
+				sent = append(sent, m.Snapshot.Index)
+				seq := m.Hint
+				m.Hint = 0
+				m.Origin = proto.OriginLocal
+				_ = f.Handle(m) // a refusal is part of the scenario
+				if err := ld.step(proto.Message{
+					Type: proto.SnapshotStatus, Origin: proto.OriginLocal,
+					From: 1, Term: ld.term, Hint: seq,
+				}); err != nil {
+					t.Fatalf("SnapshotStatus: %v", err)
+				}
+				continue
+			}
+			_ = f.Handle(m) // an append the follower cannot check is dropped
+		}
+		for _, m := range fm {
+			if m.To != 2 {
+				continue
+			}
+			if err := ld.step(m); err != nil {
+				t.Fatalf("leader step type %d: %v", m.Type, err)
+			}
+		}
+	}
+	t.Fatal("leader and follower never went quiet")
+	return nil
+}
+
+// TestSnapshotResend_RefusedSnapshotIsSentAgain pins that a follower that
+// refused a snapshot gets the leader's latest snapshot again. The follower
+// cannot read its term at 3, so it refuses the snapshot at 3 and drops the
+// probe that follows it, which checks the same entry; heartbeats are still
+// answered. The leader, once the probe has gone unanswered for the snapshot
+// retry interval, sends the latest snapshot it has, here at 5, which the
+// follower installs; replication then resumes.
+func TestSnapshotResend_RefusedSnapshotIsSentAgain(t *testing.T) {
+	ld, lr := newResendLeader(t)
+	f := newUnreadableTermPeer(t, makeEntries(1, 6, 2), 2, 3)
+
+	ld.sendSnapshot(1)
+	if sent := exchangeResend(t, ld, f); !slices.Equal(sent, []uint64{3}) {
+		t.Fatalf("snapshots sent %v, want [3]", sent)
+	}
+	if acks := ackedIndexes(f.r.msgs); len(acks) != 0 {
+		t.Fatalf("follower acknowledged %v after refusing the snapshot", acks)
+	}
+	// The leader compacts: its latest snapshot is now at 5.
+	lr.snapshot = proto.Snapshot{Index: 5, Term: 2, Membership: threeNodeMembership()}
+
+	var sent []uint64
+	ticks := 4*snapshotAckWaitMultiplier*ld.electionTimeout + 2*ld.electionTimeout
+	for range ticks {
+		tickLeader(ld)
+		sent = append(sent, exchangeResend(t, ld, f)...)
+		if ld.state != leader {
+			t.Fatalf("leader stepped down to %s", ld.state)
+		}
+	}
+	if len(sent) == 0 || sent[0] != 5 {
+		t.Fatalf("snapshots sent after the refusal %v, want the latest, at 5", sent)
+	}
+	rm := ld.remotes[1]
+	if rm.match < 6 || rm.state != remoteReplicate {
+		t.Fatalf("follower remote %s, want replicating with match >= 6", rm)
+	}
+	if last := f.r.log.lastIndex(); last != ld.log.lastIndex() {
+		t.Fatalf("follower log ends at %d, leader's at %d", last, ld.log.lastIndex())
+	}
+}
+
+// TestSnapshotResend_AnsweredProbeSendsNoSnapshot pins the other side: a
+// follower that answers the probe after a snapshot gets no snapshot again,
+// however long the leader runs.
+func TestSnapshotResend_AnsweredProbeSendsNoSnapshot(t *testing.T) {
+	ld, lr := newResendLeader(t)
+	f := newUnreadableTermPeer(t, makeEntries(1, 6, 2), 2)
+
+	ld.sendSnapshot(1)
+	if sent := exchangeResend(t, ld, f); !slices.Equal(sent, []uint64{3}) {
+		t.Fatalf("snapshots sent %v, want [3]", sent)
+	}
+	lr.snapshot = proto.Snapshot{Index: 5, Term: 2, Membership: threeNodeMembership()}
+
+	ticks := 4*snapshotAckWaitMultiplier*ld.electionTimeout + 2*ld.electionTimeout
+	for range ticks {
+		tickLeader(ld)
+		if sent := exchangeResend(t, ld, f); len(sent) != 0 {
+			t.Fatalf("snapshot sent again to a follower that answers: %v", sent)
+		}
+	}
+	rm := ld.remotes[1]
+	if rm.match < 6 || rm.state != remoteReplicate {
+		t.Fatalf("follower remote %s, want replicating with match >= 6", rm)
+	}
+}
