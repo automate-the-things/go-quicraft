@@ -231,11 +231,13 @@ in [`engineering.md`](engineering.md#error-types).
   `MessageBatch.UnmarshalFrom` and `SnapshotChunk.UnmarshalFrom`.
 - The `Membership` section version byte = 1, persisted-scoped, **exact match**.
   It is a separate namespace and must not be derived from `WireVersion`.
-- **Both are pinned at 1 until the first production release.** A layout change
-  is made in place, at version 1, with every consuming repository updated in the
-  same change. Two binaries from different pre-release commits may be mutually
-  unreadable while both stamp 1.
-- From the first production release: **bump `WireVersion` whenever any type
+- **Both follow the
+  [format versioning rule](../compatibility/architecture.md#format-versioning).**
+  Between releases a layout change is made in place, with every consuming
+  repository updated in the same change, so two binaries from different
+  unreleased commits may be mutually unreadable while both stamp the same
+  version.
+- From v1.0.0-rc.1: **bump `WireVersion` whenever any type
   reachable from `MessageBatch` or `SnapshotChunk` changes layout, including the
   embedded persisted ones.** It is a supremum, not a transport-only counter.
 - `Update` is in-process only and carries no version.

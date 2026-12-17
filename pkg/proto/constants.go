@@ -23,8 +23,8 @@
 //
 // # Compatibility contract: every format version is PINNED pre-release
 //
-// go-quicraft has not made a production release. Until it does, EVERY wire and
-// persisted format version in this repository is pinned at its current value.
+// go-quicraft has not released v1.0.0. Until it does, EVERY wire and persisted
+// format version in this repository is pinned at its current value.
 // Most sit at 1:
 // WireVersion, membershipFormatVersion, internal/transport.WireVersion,
 // logdb/waldb.membershipSectionVersion, logdb/waldb.walFormatVersion and
@@ -48,10 +48,11 @@
 // version mismatch that names itself. Rebuild every node and every consuming
 // repo from the same commit.
 //
-// The version numbers increment for the first time at the first production
-// release. From that point a bump means what it normally means: a decoder
-// that must be taught the old layout, a migration story, and a supported
-// window that widens rather than moves.
+// The persisted formats freeze at v1.0.0: from that release none changes in
+// place, and a persisted version increments only under the rule the
+// compatibility documents state. From that point a bump means what it
+// normally means: a decoder that must be taught the old layout, a migration
+// story, and a supported window that widens rather than moves.
 //
 // # The transport pin ends at v1.0.0-rc.1
 //
@@ -66,7 +67,7 @@
 // was recorded at, TestWireLayoutGolden fails when the two disagree, and
 // scripts/check-wire-version.sh fails a release whose fingerprint moved since
 // the last release while the version did not. The persisted formats stay
-// pinned as described above.
+// pinned as described above until v1.0.0, where they freeze.
 //
 // # Why the version byte stays
 //
@@ -137,7 +138,9 @@ import (
 // ErrUnsupportedVersion.
 //
 // It was pinned at 1 for the pre-release period, and the pin ends at
-// v1.0.0-rc.1: from that release onward, every release whose diff changes the
+// v1.0.0-rc.1, under the format versioning rule in
+// docs/compatibility/architecture.md: from that release onward, every release
+// whose diff changes the
 // layout of any type reachable from MessageBatch or SnapshotChunk bumps it
 // and sets PreviousWireVersion to the value it replaced. The release gate
 // (TestWireLayoutGolden and scripts/check-wire-version.sh) fails a release
