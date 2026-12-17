@@ -1597,7 +1597,9 @@ var ErrImportMembershipUnsafe = errors.New("quicraft: snapshot import with a new
 // a new replica ID as the only member, then add the other replicas back, with
 // new IDs, one at a time.
 type ImportMembershipUnsafeError struct {
-	ShardID   uint64
+	// ShardID is the shard the import was for.
+	ShardID uint64
+	// ReplicaID is the importing replica.
 	ReplicaID uint64
 	// Reason states which of the two rules the import broke.
 	Reason string
