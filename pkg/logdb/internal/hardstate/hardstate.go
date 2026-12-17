@@ -27,10 +27,11 @@ import (
 
 // ErrHardStateRegression is returned by SaveState when an update carries a
 // hard state that goes back from the one stored (or from an earlier update
-// for the same replica in the same batch): a lower term, in the same term a
-// change of a vote that is set, or a lower commit. Raft never writes one;
-// storing it would let the replica vote twice in a term, or forget a commit
-// it reported. The whole batch is refused
+// for the same replica in the same batch): a lower term, or in the same term a
+// change of a vote that is set. Raft never writes one; storing it would let
+// the replica vote twice in a term. The commit index is not compared: a lower
+// one is safe (Raft learns it again), and recovery saves one on purpose when
+// the stored commit is past the last entry. The whole batch is refused
 // before anything is written. It is never checked at replay: replay merges
 // the records it finds (Merge).
 var ErrHardStateRegression = errors.New("logdb: hard state goes back")
@@ -76,14 +77,12 @@ func (e *RegressionError) RefusedShard() uint64 {
 }
 
 // CheckSuccessor reports whether next may replace prev as a replica's hard
-// state. It refuses a lower term, in the same term any change of a vote
-// that is set (to none as well), and a lower commit. VoteWindow is not
-// compared. An equal state passes. The returned error is a
+// state. It refuses a lower term, and in the same term any change of a vote
+// that is set (to none as well). Commit and VoteWindow are not compared. An equal state passes. The returned error is a
 // *RegressionError with ShardID and ReplicaID zero; the store fills them in.
 func CheckSuccessor(prev, next logdb.State) error {
 	if next.Term < prev.Term ||
-		(next.Term == prev.Term && prev.Vote != 0 && next.Vote != prev.Vote) ||
-		next.Commit < prev.Commit {
+		(next.Term == prev.Term && prev.Vote != 0 && next.Vote != prev.Vote) {
 		return &RegressionError{Stored: prev, Refused: next}
 	}
 	return nil
@@ -91,22 +90,25 @@ func CheckSuccessor(prev, next logdb.State) error {
 
 // Merge returns the hard state replay restores when a record holding next
 // follows one or more records that rebuilt cur. Replay keeps the highest
-// term with the first vote cast in it, and the highest commit: a log an
-// earlier build wrote can hold a state that goes back after a newer one, and
-// restoring it would let the replica vote a second time in a term it voted
-// in. In the term it keeps, the first vote set stays; a later record of
-// that term may only set a vote where none was. VoteWindow, the lease time
-// the replica may still owe, is the last record's: a window that ran out
-// stays out.
+// term, and in that term the LAST record that names a vote: a log an earlier
+// build wrote can hold a state that goes back after a newer one. The last
+// vote, not the first, because the open writes the merged state as the new
+// last record, and compaction may then delete an older segment and keep a
+// conflicting one; the last vote is what every later open finds again.
+// SaveState refuses a change of vote inside a term (CheckSuccessor), so for
+// a log written since, last and only are the same. A record of the kept
+// term with no vote leaves the vote. Commit and VoteWindow are the last
+// record's: a lower commit is safe, Raft learns it again, and a window that
+// ran out stays out.
 func Merge(cur, next logdb.State) logdb.State {
 	merged := cur
 	switch {
 	case next.Term > cur.Term:
 		merged.Term, merged.Vote = next.Term, next.Vote
-	case next.Term == cur.Term && cur.Vote == 0:
+	case next.Term == cur.Term && next.Vote != 0:
 		merged.Vote = next.Vote
 	}
-	merged.Commit = max(cur.Commit, next.Commit)
+	merged.Commit = next.Commit
 	merged.VoteWindow = next.VoteWindow
 	return merged
 }
