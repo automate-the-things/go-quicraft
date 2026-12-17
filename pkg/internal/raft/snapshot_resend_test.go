@@ -223,3 +223,40 @@ func TestSnapshotResend_StaleRejectionKeepsRetryArmed(t *testing.T) {
 		t.Fatalf("snapshots sent after the stale rejection %v, want the latest, at 5", sent)
 	}
 }
+
+// TestSnapshotResend_QuiescedLeaderWaitsForAProbe pins that the retry timer
+// runs from the first probe sent after a snapshot, not from the expiry of the
+// snapshot wait: a quiesced leader that sends no probe sends no snapshot
+// again, and once a probe is sent and left unanswered for the interval it
+// sends the latest one.
+func TestSnapshotResend_QuiescedLeaderWaitsForAProbe(t *testing.T) {
+	ld, lr := newResendLeader(t)
+	// The follower is silent throughout; CheckQuorum would end the term.
+	ld.checkQuorum = false
+	rm := ld.remotes[1]
+	expireSnapshotWait(t, ld)
+	lr.snapshot = proto.Snapshot{Index: 5, Term: 2, Membership: threeNodeMembership()}
+	ld.quiesce.active = true
+
+	retry := snapshotAckWaitMultiplier * ld.electionTimeout
+	for range 2 * retry {
+		tickLeader(ld)
+		if sent := sentSnapshots(ld.drainMessages()); len(sent) != 0 {
+			t.Fatalf("quiesced leader sent snapshots %v with no probe sent", sent)
+		}
+	}
+	if rm.state != remoteProbe || rm.probeSent {
+		t.Fatalf("follower remote %s, want probe with no probe sent", rm)
+	}
+
+	ld.sendAppend(1) // the first probe after the snapshot
+	ld.drainMessages()
+	var sent []uint64
+	for range retry + 1 {
+		tickLeader(ld)
+		sent = append(sent, sentSnapshots(ld.drainMessages())...)
+	}
+	if !slices.Equal(sent, []uint64{5}) {
+		t.Fatalf("snapshots sent after an unanswered probe %v, want the latest, at 5", sent)
+	}
+}
