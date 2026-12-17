@@ -34,6 +34,8 @@ RELEASE_ALLOWED_SIGNERS ?= .release-allowed-signers
 RELEASE_REMOTE          ?= dev
 unexport VERSION RELEASE_REMOTE RELEASE_GIT RELEASE_ALLOWED_SIGNERS
 unexport BUILD_VERSION GIT_COMMIT BUILD_DATE
+# test-upgrade's UPGRADE_FROM is caller-supplied the same way (#1512).
+unexport UPGRADE_FROM
 override BUILD_VERSION := $(shell cat VERSION 2>/dev/null || echo "0.0.1-alpha")
 override GIT_COMMIT    := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 override BUILD_DATE    := $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -366,10 +368,14 @@ integration-test-clusterproof-ci:
 # the same directories under constant writes; every acknowledged write must
 # be on every replica (#1465). Fails, never skips, when UPGRADE_FROM does not
 # resolve (git fetch --tags first).
+# UPGRADE_FROM reaches the recipe as data: exported through $(value ...) and
+# read as the quoted shell variable UPGRADE_REF, never substituted into the
+# recipe text, so neither make nor the shell runs any part of it (#1512).
 .PHONY: test-upgrade
+test-upgrade: export override UPGRADE_REF := $(value UPGRADE_FROM)
 test-upgrade:
 	@out=$$(mktemp -d) && trap 'rm -rf "$$out"' EXIT && \
-	envs=$$(./test/upgrade/build.sh "$(UPGRADE_FROM)" "$$out") && \
+	envs=$$(./test/upgrade/build.sh "$$UPGRADE_REF" "$$out") && \
 	echo "$$envs" && \
 	env $$envs $(GOTEST) -tags=integration -timeout=1200s $(UPGRADE_DIR)/...
 

@@ -106,6 +106,16 @@ func (s *safeMetricsCollector) guard(op string, fn func()) {
 // broken metrics backend.
 func (s *safeMetricsCollector) PanicCount() uint64 { return s.panics.Load() }
 
+// SetLogMemorySource forwards to the inner collector when it implements
+// LogMemoryMetrics, under the same panic guard as every other method.
+func (s *safeMetricsCollector) SetLogMemorySource(total func() uint64) {
+	lm, ok := s.inner.(LogMemoryMetrics)
+	if !ok {
+		return
+	}
+	s.guard("SetLogMemorySource", func() { lm.SetLogMemorySource(total) })
+}
+
 // --- RaftMetrics ---
 
 // ObserveProposalLatency forwards to the wrapped collector, containing any panic.
