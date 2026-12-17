@@ -237,15 +237,26 @@ func newReleaseFixture(t *testing.T, withRemote bool) *releaseFixture {
 	// its requirement of the parent. Once a non-alpha release tag exists the
 	// release and release-candidate targets run the wire version gate, so
 	// scripts/check-wire-version.sh and the wire layout golden it compares
-	// come along too.
-	for _, sub := range []string{"scripts", "contrib/dragonboat", "pkg/proto/testdata"} {
+	// come along too. release-candidate also runs the two-build upgrade test
+	// (#1512): test/upgrade/previous-candidate.sh comes along, and the
+	// fixture's own go.mod, stub test/upgrade/build.sh and trivial passing
+	// test/upgrade package stand in for the node build, so a candidate whose
+	// selector finds an earlier tag passes the gate quickly.
+	for _, sub := range []string{"scripts", "contrib/dragonboat", "pkg/proto/testdata", "test/upgrade"} {
 		if err := os.MkdirAll(filepath.Join(f.dir, sub), 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", sub, err)
 		}
 	}
-	for _, name := range []string{"Makefile", "VERSION", "CHANGELOG.md", "scripts/tool-pins.sh", "contrib/dragonboat/go.mod", "scripts/check-wire-version.sh", "pkg/proto/testdata/wire_layout.golden"} {
+	for _, name := range []string{"Makefile", "VERSION", "CHANGELOG.md", "scripts/tool-pins.sh", "contrib/dragonboat/go.mod", "scripts/check-wire-version.sh", "pkg/proto/testdata/wire_layout.golden", "test/upgrade/previous-candidate.sh"} {
 		writeFile(t, filepath.Join(f.dir, name), readFile(t, filepath.Join(repoRoot, name)), 0o644)
 	}
+	writeFile(t, filepath.Join(f.dir, "go.mod"), "module example.invalid/fixture\n\ngo 1.21\n", 0o644)
+	writeFile(t, filepath.Join(f.dir, "test/upgrade/build.sh"),
+		"#!/usr/bin/env bash\n# Fixture stub: the upgrade source must resolve; no node is built.\n"+
+			"git rev-parse -q --verify \"$1^{commit}\" >/dev/null || { echo \"stub build.sh: $1 does not resolve\" >&2; exit 1; }\n"+
+			"echo UPGRADE_FIXTURE_FROM=\"$1\"\n", 0o755)
+	writeFile(t, filepath.Join(f.dir, "test/upgrade/fixture_test.go"),
+		"package upgrade\n\nimport \"testing\"\n\nfunc TestFixture(t *testing.T) {}\n", 0o644)
 	f.release = bumpPatch("v" + strings.TrimSpace(f.version()))
 	appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"),
 		"\n## ["+strings.TrimPrefix(f.release, "v")+"] - 2026-01-01\n\n- fixture\n")
