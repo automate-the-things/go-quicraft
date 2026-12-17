@@ -812,6 +812,16 @@ func (w *applyWorker) runShardApply(ch <-chan *applyItem) {
 				if err != nil {
 					// Fail-fast: an SM.Apply error is terminal. See the
 					// decompression path above for the safety rationale.
+					// Entries the state machine records as applied before
+					// the error are not failed: see appliedPrefix.
+					if n := appliedPrefix(node.sm, entries); n > 0 {
+						if w.callback != nil {
+							w.callback.OnApplied(node.shardID, entries[:n], results[:n])
+						}
+						node.lastApplied.Store(entries[n-1].Index)
+						node.lastAppliedTerm.Store(entries[n-1].Term)
+						entries = entries[n:]
+					}
 					w.failApply(node, entries, err)
 					return
 				}
@@ -876,6 +886,28 @@ func (w *applyWorker) runShardApply(ch <-chan *applyItem) {
 // rejected second. snappy.DecodedLen reads that declared length from the
 // frame header without allocating. maxSize <= 0 disables the limit, matching
 // raft.DecompressEntry.
+// appliedPrefix returns how many leading entries of a batch whose Apply
+// failed the state machine records as applied. rsm.StateMachine hands a batch
+// to the user state machine in sub-batches and records each one as applied
+// once its Update returns, so an Update error part-way through leaves the
+// entries before it applied, with their results, and its LastApplied naming
+// them. A snapshot of the failed shard is saved at that index, so the node's
+// applied markers must name them too, and their proposals are answered with
+// their results rather than failed. A state machine that does not report its
+// applied index has applied nothing of a failed batch.
+func appliedPrefix(a Applier, entries []proto.Entry) int {
+	la, ok := a.(interface{ LastApplied() uint64 })
+	if !ok {
+		return 0
+	}
+	applied := la.LastApplied()
+	n := 0
+	for n < len(entries) && entries[n].Index <= applied {
+		n++
+	}
+	return n
+}
+
 func checkDecompressedSize(entries []proto.Entry, maxSize int) error {
 	if maxSize <= 0 {
 		return nil
