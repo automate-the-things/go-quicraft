@@ -73,7 +73,7 @@ func TestForwardedProposal_PayloadLimit(t *testing.T) {
 	big := encodeKVPut("forwarded-big", strings.Repeat("a", 2*smallLimit))
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	//quicraft:direct-propose replica 1 is chosen as the forwarding follower above
-	_, err := forwarder.Propose(ctx, forwardedLimitShard, big)
+	_, err := forwarder.SyncPropose(ctx, forwardedLimitShard, big)
 	cancel()
 	if err == nil {
 		t.Fatalf("forwarded payload above the leader's limit was acknowledged")
