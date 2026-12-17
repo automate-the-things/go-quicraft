@@ -83,6 +83,11 @@ func TestTypedErrorMessagesCarryContext(t *testing.T) {
 			want: []string{"/etc/pki/forged.crl", "signature verification failed"},
 		},
 		{
+			name: "CRLCriticalExtensionError",
+			err:  &CRLCriticalExtensionError{Path: "/etc/pki/partitioned.crl", Extension: "2.5.29.28"},
+			want: []string{"/etc/pki/partitioned.crl", "critical extension", "2.5.29.28"},
+		},
+		{
 			name: "CRLExpiredError",
 			err:  &CRLExpiredError{Path: "/etc/pki/old.crl", NextUpdate: stamp},
 			want: []string{"/etc/pki/old.crl", "expired", rfc},
@@ -161,6 +166,12 @@ func TestTypedErrorSentinelMatching(t *testing.T) {
 			err:  &CRLParseError{Path: "/x", Err: errors.New("asn1 decode")},
 			is:   []error{ErrInvalidCRL},
 			not:  []error{ErrOCSPUnavailable},
+		},
+		{
+			name: "CRL with an unhandled critical extension",
+			err:  &CRLCriticalExtensionError{Path: "/x", Extension: "2.5.29.28"},
+			is:   []error{ErrCRLUnhandledCriticalExtension, ErrInvalidCRL},
+			not:  []error{ErrCRLSignature, ErrCRLStale},
 		},
 		{
 			name: "stale OCSP response",
