@@ -5,7 +5,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/hardstate"
@@ -77,14 +76,19 @@ func TestSaveStateConcurrentVotesOneWins(t *testing.T) {
 
 // TestSaveStateVotesValidatedTogetherOneWins forces the interleaving the
 // lock must exclude: the first save stops after its batch is validated and
-// before it is applied, and the second save, a vote for another candidate
-// in the same term, runs to the node lock. The second save must not be
-// validated until the first is applied, and is then refused.
+// before it is applied (batchValidatedHook), and the second save, a vote for
+// another candidate in the same term, runs to the node lock. The hook finds
+// the node lock still held, so the second save is validated only after the
+// first is applied, and is then refused. No step waits on a timer.
 func TestSaveStateVotesValidatedTogetherOneWins(t *testing.T) {
 	db := New()
 	defer db.Close()
 	if err := db.SaveState([]logdb.Update{{ShardID: 1, ReplicaID: 1, State: logdb.State{Term: 5}}}); err != nil {
 		t.Fatalf("seed: %v", err)
+	}
+	nd := db.getNode(1, 1)
+	if nd == nil {
+		t.Fatal("seeded node not found")
 	}
 	vote := func(candidate uint64) error {
 		return db.SaveState([]logdb.Update{{
@@ -93,7 +97,6 @@ func TestSaveStateVotesValidatedTogetherOneWins(t *testing.T) {
 	}
 	var firstValidated atomic.Bool
 	atLock := make(chan struct{}, 1)
-	secondValidated := make(chan struct{}, 1)
 	secondDone := make(chan struct{})
 	var secondErr error
 	db.batchLockHook = func(nodeKey) {
@@ -106,21 +109,20 @@ func TestSaveStateVotesValidatedTogetherOneWins(t *testing.T) {
 	}
 	db.batchValidatedHook = func([]logdb.Update) {
 		if !firstValidated.CompareAndSwap(false, true) {
-			select {
-			case secondValidated <- struct{}{}:
-			default:
-			}
 			return
 		}
 		go func() {
 			defer close(secondDone)
 			secondErr = vote(3)
 		}()
+		// The second save is at the node lock. This hook runs between the
+		// first save's validation and its apply: the node lock must still be
+		// held here, so the second save cannot be validated until the first
+		// is applied.
 		<-atLock
-		select {
-		case <-secondValidated:
-			t.Error("the second vote was validated before the first was applied")
-		case <-time.After(50 * time.Millisecond):
+		if nd.mu.TryLock() {
+			nd.mu.Unlock()
+			t.Error("the node lock is free between the first save's validation and its apply")
 		}
 	}
 
@@ -211,5 +213,30 @@ func TestSaveStateRefusedFirstSaveKeepsConcurrentWrite(t *testing.T) {
 				t.Fatalf("concurrent %s was told it stored, then lost it: %v", name, err)
 			}
 		})
+	}
+}
+
+
+// TestSaveStateRefusesLowerCommit checks that a hard state whose commit is
+// below the stored one is refused like a term or vote that goes back, and
+// leaves the stored state as it was.
+func TestSaveStateRefusesLowerCommit(t *testing.T) {
+	db := New()
+	defer db.Close()
+	stored := logdb.State{Term: 5, Vote: 2, Commit: 6}
+	if err := db.SaveState([]logdb.Update{{ShardID: 1, ReplicaID: 1, State: stored}}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	err := db.SaveState([]logdb.Update{{ShardID: 1, ReplicaID: 1, State: logdb.State{Term: 5, Vote: 2, Commit: 5}}})
+	var regression *hardstate.RegressionError
+	if !errors.As(err, &regression) {
+		t.Fatalf("commit lowered: got %v, want RegressionError", err)
+	}
+	st, _, err := db.ReadState(1, 1)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if st != stored {
+		t.Fatalf("stored state %+v after the refusal, want %+v", st, stored)
 	}
 }
