@@ -86,7 +86,7 @@ WireVersion` by **exact** equality, so a `Membership` layout change alters the
 transport bytes without altering the discriminator that is supposed to describe
 them: two dialects stamping one version number.
 
-**The rule, from the first production release onward: bump `WireVersion`
+**The rule, from v1.0.0-rc.1 onward: bump `WireVersion`
 whenever ANY type reachable from `MessageBatch` or `SnapshotChunk` changes
 layout, including the embedded persisted ones.** The transport number is the
 supremum of every layout version on the wire, never a number that tracks only
@@ -99,31 +99,41 @@ persisted byte alone. That asymmetry is why the compile-time assertion in
 retained precisely because it is what stops the two drifting apart at the bump
 that matters.
 
-## Pre-release pinning, and why the version byte stays anyway
+## Pinning before v1.0.0-rc.1, and why the version byte stays anyway
 
-go-quicraft has not made a production release. Until it does, **every** wire and
-persisted format version is pinned at its current value (1 for `WireVersion`,
-`membershipFormatVersion`, the transport frame header and the WAL's membership
-section version), and every decoder gates on exact equality.
+Before v1.0.0-rc.1, **every** wire and persisted format version was pinned at
+its value then (1 for `WireVersion`, `membershipFormatVersion`, the transport
+frame header and the WAL's membership section version), and every decoder
+gated on exact equality.
 
-A layout change during this period is made **in place, at version 1**, and the
-consuming repositories are updated in the same change. Development clusters are
-wiped and re-synced rather than migrated. There is no dual-read path, no
-migration window, and no legacy decode case, because there is no deployed data
-and no deployed peer whose bytes anyone has promised to keep reading.
+A layout change in that period was made **in place, at version 1**, and the
+consuming repositories were updated in the same change. Development clusters
+were wiped and re-synced rather than migrated. There was no dual-read path, no
+migration window, and no legacy decode case, because there was no deployed data
+and no deployed peer whose bytes anyone had promised to keep reading.
 
-The consequence is blunt and intended: **two binaries built from different
-pre-release commits may be mutually unreadable while both stamp version 1.**
-Mixing them, over the wire or over a data directory one of them wrote, is
+The consequence was blunt and intended: **two binaries built from different
+commits before v1.0.0-rc.1 may be mutually unreadable while both stamp version
+1.** Mixing them, over the wire or over a data directory one of them wrote, is
 unsupported, and the failure it produces is a decode error, not a version
-mismatch that names itself. Rebuild every node and every consuming repository
-from the same commit.
+mismatch that names itself. Data directories written by v1.0.0-rc.1 or any
+earlier build are wiped, not upgraded: v1.0.0-rc.2 does not open them.
+
+From v1.0.0-rc.1 the two namespaces follow two rules:
+
+- **Transport.** `WireVersion` bumps with every layout change of a type
+  reachable from `MessageBatch` or `SnapshotChunk` (the rule above).
+- **Disk.** From v1.0.0-rc.2 no disk layout changes in place: a layout change
+  bumps that format's version, and the new build decodes both the old and the
+  new number. Each candidate after v1.0.0-rc.2, and v1.0.0 after the last
+  candidate, therefore opens the data directories written by the candidate
+  before it; directories written by v1.0.0-rc.1 or earlier are wiped.
 
 Pinning the *value* is not the same as removing the *mechanism*. Every format
-still writes its version and still refuses anything that is not 1, for two
+still writes its version and still refuses any value it does not read, for two
 reasons:
 
-1. **It is what makes the 1.0 bump possible at all.** A format with no
+1. **It is what makes a bump possible at all.** A format with no
    discriminator cannot be superseded in band: a section with no version byte
    is byte-indistinguishable from one whose first field happens to start with
    the same value.
@@ -131,7 +141,7 @@ reasons:
    wrong bytes are rejected at the gate rather than interpreted at the wrong
    offsets.
 
-From the first production release the numbers mean what they normally mean: a
+From v1.0.0-rc.1 the numbers mean what they normally mean: a
 bump implies a decoder taught the old layout, a migration story, and a supported
 window that widens rather than moves.
 
