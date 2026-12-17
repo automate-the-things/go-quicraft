@@ -51,8 +51,11 @@ func TestProtoEntryToLogDB(t *testing.T) {
 }
 
 func TestProtoStateToLogDB(t *testing.T) {
-	ps := proto.State{Term: 10, Vote: 3, Commit: 99, VoteWindow: 2_000_000_000}
+	ps := proto.State{Term: 10, Vote: 3, Commit: 99, VoteWindow: 2_000_000_000, LogHold: 41}
 	ls := protoStateToLogDB(&ps)
+	if ls.LogHold != ps.LogHold {
+		t.Errorf("LogHold = %d, want %d: a restarted replica would forget the log it must reach", ls.LogHold, ps.LogHold)
+	}
 	if ls.VoteWindow != ps.VoteWindow {
 		t.Errorf("VoteWindow = %d, want %d: a restarted replica would not know the window it owes", ls.VoteWindow, ps.VoteWindow)
 	}

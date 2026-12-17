@@ -212,6 +212,30 @@ func TestGoldenRecordState(t *testing.T) {
 	checkReencoded(t, "record-state.bin", goldenWALRecord(t, payloadTypeState, saveGoldenState(got)))
 }
 
+// goldenWALStateLogHold is goldenWALState with a log hold set.
+func goldenWALStateLogHold() logdb.State {
+	st := goldenWALState()
+	st.LogHold = 41
+	return st
+}
+
+// TestGolden_StateRecordLogHold pins the hard-state record that carries the
+// log hold (payload type 0x0f, 56 bytes after the type byte).
+func TestGolden_StateRecordLogHold(t *testing.T) {
+	in := goldenWALStateLogHold()
+	raw := goldenWALRecord(t, 0x0f, saveGoldenState(in))
+	if len(raw) != 1+56 {
+		t.Fatalf("state record is %d bytes, want %d", len(raw), 1+56)
+	}
+	golden.Check(t, "record-state-loghold.bin", raw)
+
+	got, ok := replayGolden(t, "record-state-loghold.bin").states[goldenKey]
+	if !ok || got != in {
+		t.Fatalf("replayed state = %+v (present %v), want %+v", got, ok, in)
+	}
+	checkReencoded(t, "record-state-loghold.bin", goldenWALRecord(t, 0x0f, saveGoldenState(got)))
+}
+
 // TestGoldenRecordSnapshot pins the snapshot record (payload type 0x0e) and
 // its membership section.
 func TestGoldenRecordSnapshot(t *testing.T) {

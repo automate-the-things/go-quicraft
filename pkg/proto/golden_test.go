@@ -82,7 +82,7 @@ func goldenProtoCases() []struct {
 	}
 	m := goldenFullMembership()
 	s := goldenSnapshot()
-	st := State{Term: 7, Vote: 2, Commit: 40, VoteWindow: 1500000000}
+	st := State{Term: 7, Vote: 2, Commit: 40, VoteWindow: 1500000000, LogHold: 41}
 	sf := SnapshotFile{Filepath: "external/blob-1", FileSize: 512, FileID: 1, Metadata: []byte("meta")}
 	msg := Message{
 		Type: Replicate, From: 1, To: 2, ShardID: 3, ReplicaID: 2,
