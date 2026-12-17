@@ -119,9 +119,10 @@ func TestHost_Drain_InFlightSyncProposeThenClose(t *testing.T) {
 	waitForLeader(t, h, 1)
 
 	var (
-		drained    atomic.Bool  // set once Drain has returned
-		preOK      atomic.Int64 // successes from calls started before Drain returned
-		preRefused atomic.Int64 // ErrDraining from calls started before Drain returned
+		drained    atomic.Bool           // set once Drain has returned
+		drainedC   = make(chan struct{}) // closed right after drained is set
+		preOK      atomic.Int64          // successes from calls started before Drain returned
+		preRefused atomic.Int64          // ErrDraining from calls started before Drain returned
 		wg         sync.WaitGroup
 		mu         sync.Mutex
 		failures   []string
@@ -152,6 +153,15 @@ func TestHost_Drain_InFlightSyncProposeThenClose(t *testing.T) {
 					preOK.Add(1)
 				case errors.Is(err, ErrDraining):
 					preRefused.Add(1)
+					// The flag is up and is never cleared, so every later call
+					// is refused at once. Looping straight back would make 16
+					// goroutines spin until Drain returns and, with GOMAXPROCS
+					// 1 or 2 under -race, starve the engine goroutines that
+					// finish the in-flight proposals Drain waits for: Drain
+					// then took 300-990ms against a 500ms ShutdownTimeout,
+					// where without the spin it takes about 1ms. Wait for Drain
+					// to return, then make the one call that must be refused.
+					<-drainedC
 				default:
 					fail("worker %d: SyncPropose before Drain returned = %v, want success or ErrDraining", w, err)
 					return
@@ -166,6 +176,7 @@ func TestHost_Drain_InFlightSyncProposeThenClose(t *testing.T) {
 		if time.Now().After(deadline) {
 			drained.Store(true)
 			_ = h.Drain()
+			close(drainedC)
 			wg.Wait()
 			t.Fatalf("only %d proposals committed before Drain, want %d", preOK.Load(), minPreDrainOK)
 		}
@@ -176,6 +187,7 @@ func TestHost_Drain_InFlightSyncProposeThenClose(t *testing.T) {
 		t.Fatalf("Drain = %v, want nil: every in-flight proposal should finish within ShutdownTimeout", err)
 	}
 	drained.Store(true)
+	close(drainedC)
 
 	if !h.IsDraining() {
 		t.Fatal("IsDraining = false after Drain")
@@ -290,6 +302,14 @@ func TestHost_Drain_WaitsForHeldProposal(t *testing.T) {
 
 	hsm := newHoldingStateMachine()
 	cfg := testHostConfig(t)
+	// The test itself holds the proposal for blockedProbe (200ms) plus a
+	// SyncPropose call after Drain has started its ShutdownTimeout clock, so
+	// the default 500ms left Drain about 300ms for release, apply and
+	// completion. Under -race with -cpu 1,2 and a CPU burner the hold
+	// measured 200-280ms and release-to-return up to 73ms, and 2 of 400 runs
+	// went past 500ms. The budget bounds the wait for the held proposal, not
+	// the probe, so it is the test's own deadline.
+	cfg.ShutdownTimeout = deadline
 	h, err := NewHost(cfg, WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
 	if err != nil {
 		t.Fatalf("NewHost failed: %v", err)
