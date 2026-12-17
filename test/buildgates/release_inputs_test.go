@@ -605,7 +605,7 @@ func TestReleaseCandidateCutsAnRcTag(t *testing.T) {
 	f.signWith(maintainer, key, true, true)
 	signers := writeSigners(t, maintainer+" "+pub)
 
-	f.pushWireBaseline("v0.9.4")
+	f.pushUpgradeBaseline()
 
 	const rc = "v0.9.5-rc.2"
 	appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n")
@@ -619,6 +619,8 @@ func TestReleaseCandidateCutsAnRcTag(t *testing.T) {
 
 	if out, err := run(rc); err != nil {
 		t.Fatalf("release-candidate refused %s: %v\n%s", rc, err, out)
+	} else {
+		requireUpgradeFrom(t, out)
 	}
 	if got := f.version(); got != "0.9.5-rc.2\n" {
 		t.Errorf("VERSION = %q, want %q (unprefixed)", got, "0.9.5-rc.2\n")
@@ -726,7 +728,7 @@ func TestReleaseRefusesALocalMainTheRemoteDoesNotHold(t *testing.T) {
 				f := newReleaseFixture(t, true)
 				f.signWith(maintainer, key, true, true)
 				signers := writeSigners(t, maintainer+" "+pub)
-				f.pushWireBaseline("v0.9.4")
+				f.pushUpgradeBaseline()
 				if !emptyRemote {
 					f.git("push", "-q", f.remote, "refs/heads/main:refs/heads/main")
 				}
