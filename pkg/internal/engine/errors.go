@@ -146,6 +146,13 @@ var (
 	ErrSnapshotMembershipAhead = errors.New(
 		"engine: snapshot membership is ahead of the snapshot index")
 
+	// ErrSnapshotMembershipBehind is returned when a snapshot save is asked to
+	// record a membership whose fold of committed config changes has not yet
+	// reached the snapshot's own index. It is the sentinel form of
+	// *SnapshotMembershipBehindError.
+	ErrSnapshotMembershipBehind = errors.New(
+		"engine: snapshot membership is behind the snapshot index")
+
 	// ErrScratchNotUnlinked is returned when a snapshot decrypt scratch file
 	// could not be unlinked the moment it was created. It is the sentinel form
 	// of *ScratchUnlinkError. The recovery or send that asked for the scratch
@@ -451,6 +458,48 @@ func (e *SnapshotMembershipAheadError) Is(target error) bool {
 // true: nothing was written, and the apply frontier advances past the config
 // change as soon as this error releases the save's apply gate.
 func (e *SnapshotMembershipAheadError) Retryable() bool { return true }
+
+// SnapshotMembershipBehindError reports a snapshot save whose captured
+// membership had not yet folded every committed config change at or below the
+// snapshot's index.
+//
+// The membership is a fold over a gapless prefix of the committed log, and its
+// end is the peer's fold marker. The marker stops at the first entry the peer
+// could not read and stays there until a later commit batch, heartbeat or
+// campaign reads it, or the peer's next tick after this refusal does. A snapshot records the membership in effect at its index, so a membership
+// whose marker is below that index is not the one to record: the log below the
+// snapshot is compacted afterwards, and the unread changes could no longer be
+// folded.
+//
+// It is TRANSIENT: it lasts only until the fold reads the window, which the
+// peer attempts at its next tick after the refusal, and at the next heartbeat,
+// commit batch or campaign. The next snapshot trigger takes it.
+type SnapshotMembershipBehindError struct {
+	ShardID       uint64
+	ReplicaID     uint64
+	SnapshotIndex uint64
+	// FoldedThrough is the peer's fold marker: the highest log index through
+	// which every config change was offered to the membership.
+	FoldedThrough uint64
+}
+
+// Error returns a human-readable description of the frontier disagreement.
+func (e *SnapshotMembershipBehindError) Error() string {
+	return fmt.Sprintf(
+		"engine: snapshot for shard %d replica %d at index %d would record a membership "+
+			"folded only through index %d, below the snapshot",
+		e.ShardID, e.ReplicaID, e.SnapshotIndex, e.FoldedThrough)
+}
+
+// Is reports whether target matches the sentinel ErrSnapshotMembershipBehind.
+func (e *SnapshotMembershipBehindError) Is(target error) bool {
+	return target == ErrSnapshotMembershipBehind
+}
+
+// Retryable reports that the save may be re-requested unchanged. It is always
+// true: nothing was written, and the fold reads the unread window at the peer's
+// next tick.
+func (e *SnapshotMembershipBehindError) Retryable() bool { return true }
 
 // SnapshotSizeMismatchError reports a snapshot data file whose size on disk
 // disagrees with the FileSize its LogDB record claims. It carries both sizes,
