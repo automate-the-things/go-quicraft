@@ -244,12 +244,15 @@ func kvSpec() porcupine.NondeterministicModel {
 
 // opRecord is one client operation as observed from outside the cluster.
 type opRecord struct {
-	id          int
-	clientID    int
-	input       kvInput
-	output      kvOutput
-	callSeq     int64
-	returnSeq   int64
+	id        int
+	clientID  int
+	input     kvInput
+	output    kvOutput
+	callSeq   int64
+	returnSeq int64
+	// endSeq is the recorder's clock when the client stopped waiting on the
+	// operation, determinate or not; 0 while it is in flight.
+	endSeq      int64
 	determinate bool
 	err         error
 }
@@ -306,6 +309,21 @@ func (r *opRecorder) ackedSince(mark int64) (writes, reads int) {
 	return writes, reads
 }
 
+// activeBetween counts the operations, determinate or not, that a client
+// had in flight at some point between marks from and to: begun by to, and
+// not given up on by from.
+func (r *opRecorder) activeBetween(from, to int64) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, op := range r.ops {
+		if op.callSeq <= to && (op.endSeq == 0 || op.endSeq > from) {
+			n++
+		}
+	}
+	return n
+}
+
 // requireServedSince fails the test unless the cluster acknowledged at least
 // one write and one read that began after mark, so a failover test cannot
 // pass on traffic from before the recovery it is meant to exercise.
@@ -343,6 +361,7 @@ func (r *opRecorder) finish(rec *opRecord, output kvOutput) {
 	r.seq++
 	rec.output = output
 	rec.returnSeq = r.seq
+	rec.endSeq = r.seq
 	rec.determinate = true
 	r.done.Add(1)
 }
@@ -354,6 +373,7 @@ func (r *opRecorder) indeterminate(rec *opRecord, err error) {
 	defer r.mu.Unlock()
 	rec.err = err
 	rec.determinate = false
+	rec.endSeq = r.seq
 	if err == nil {
 		return
 	}
@@ -1041,6 +1061,37 @@ func clientWorker(
 	done <-chan struct{},
 ) {
 	deadline := time.Now().Add(duration)
+	driveClient(t, shardID, clientID, numKeys, recorder, done, clientDrive{
+		active: func() bool { return time.Now().Before(deadline) },
+		pick:   func() *quicraft.Host { return findAnyLiveHost(cluster, shardID) },
+		window: duration.String(),
+	})
+}
+
+// clientDrive is what varies between client workloads: how long a client
+// issues operations and which replica each attempt goes to.
+type clientDrive struct {
+	// active reports whether the client starts another attempt.
+	active func() bool
+	// pick returns the replica of the next attempt, or nil when none is live.
+	pick func() *quicraft.Host
+	// window names the active window in the wedge error.
+	window string
+	// mayStall skips the wedge check, for a client pinned to replicas a
+	// cut leaves without quorum.
+	mayStall bool
+}
+
+// driveClient is the client loop of clientWorker under a clientDrive.
+func driveClient(
+	t *testing.T,
+	shardID uint64,
+	clientID int,
+	numKeys int,
+	recorder *opRecorder,
+	done <-chan struct{},
+	d clientDrive,
+) {
 	opIdx := 0
 	attempt := 0
 	completed := 0
@@ -1051,12 +1102,12 @@ func clientWorker(
 	// is a wedge, not slow progress. The aggregate floor can be met by the
 	// other clients while one is stuck, so each client asserts for itself.
 	defer func() {
-		if completed == 0 && time.Now().After(deadline) {
-			t.Errorf("client %d completed no operations in %v", clientID, duration)
+		if completed == 0 && !d.mayStall && !d.active() {
+			t.Errorf("client %d completed no operations in %s", clientID, d.window)
 		}
 	}()
 
-	for time.Now().Before(deadline) {
+	for d.active() {
 		select {
 		case <-done:
 			return
@@ -1078,7 +1129,7 @@ func clientWorker(
 		// write-only history is linearizable no matter what the cluster does
 		// with the writes.
 		key := fmt.Sprintf("key-%d", (opIdx/2)%numKeys)
-		host := findAnyLiveHost(cluster, shardID)
+		host := d.pick()
 		if host == nil {
 			pause(10*time.Millisecond, done)
 			continue
