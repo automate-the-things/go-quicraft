@@ -351,3 +351,63 @@ func TestPlan_HealClearsEverything(t *testing.T) {
 		}
 	}
 }
+
+
+// TestSetSeedKeepsDeliveryObserver reseeds an installed link and then reports
+// its deliveries: the reseeded plan must still count reordering, not panic on
+// a missing observer.
+func TestSetSeedKeepsDeliveryObserver(t *testing.T) {
+	reset(t)
+	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond})
+	SetSeed(7)
+	first, second := Decide(1, 1, 2), Decide(1, 1, 2)
+	if first.Seq == 0 || second.Seq <= first.Seq {
+		t.Fatalf("Decide numbered the link's messages %d then %d, want increasing positions", first.Seq, second.Seq)
+	}
+	Delivered(1, 2, second.Seq)
+	Delivered(1, 2, first.Seq)
+	if got := Inversions(1, 2); got != 1 {
+		t.Fatalf("Inversions(1, 2) = %d after releasing the second message before the first, want 1", got)
+	}
+}
+
+// TestPartitionedCountsOnlyCutDrops checks that random link loss is counted
+// as a drop but not as a partition drop, and that a cut counts as both.
+func TestPartitionedCountsOnlyCutDrops(t *testing.T) {
+	reset(t)
+	SetLinkFaults(1, 2, LinkFaults{Loss: 1})
+	if a := Decide(1, 1, 2); !a.Drop {
+		t.Fatalf("a link with loss 1 delivered: %+v", a)
+	}
+	if c := Injected(); c.Dropped != 1 || c.Partitioned != 0 {
+		t.Fatalf("after one random loss Injected() = %+v, want 1 dropped and 0 partitioned", c)
+	}
+	Isolate(3)
+	Decide(1, 3, 1)
+	Decide(1, 1, 3)
+	if c := Injected(); c.Dropped != 3 || c.Partitioned != 2 {
+		t.Fatalf("after two drops by the cut Injected() = %+v, want 3 dropped and 2 partitioned", c)
+	}
+}
+
+// TestHeldCopiesOutliveHeal checks that a copy the transport holds back is
+// pending until its release is reported, through a Heal, so a caller can wait
+// for the network to drain.
+func TestHeldCopiesOutliveHeal(t *testing.T) {
+	reset(t)
+	before := Holds()
+	Hold()
+	Hold()
+	Heal()
+	if got := Pending(); got != 2 {
+		t.Fatalf("Pending() = %d after two holds and a Heal, want 2", got)
+	}
+	Settle()
+	Settle()
+	if got := Pending(); got != 0 {
+		t.Fatalf("Pending() = %d after both held copies settled, want 0", got)
+	}
+	if got := Holds() - before; got != 2 {
+		t.Fatalf("Holds() advanced by %d, want 2", got)
+	}
+}

@@ -1771,6 +1771,41 @@ func TestSend_DataQueueFull(t *testing.T) {
 	// Should not panic even if the queue is full.
 }
 
+
+// TestEnqueue_FullQueueReportsNotQueued fills a data send queue that cannot
+// drain and checks that enqueue then reports the message as not queued while
+// the transport runs: the netfault reorder count is taken only for messages
+// that entered the queue.
+func TestEnqueue_FullQueueReportsNotQueued(t *testing.T) {
+	handler := newTestHandler()
+	reg := registry.NewRegistry()
+	reg.Register(1, 2, "127.0.0.1:1")
+	tr, err := NewQUICTransport(Config{
+		ListenAddress: ":0",
+		DeploymentID:  42,
+		MTLSConfig:    testMTLSConfig(t),
+	}, handler, reg)
+	if err != nil {
+		t.Fatalf("NewQUICTransport failed: %v", err)
+	}
+	if err := tr.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer tr.Stop()
+
+	msg := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2}
+	for i := 0; i < 4*defaultSendQueueLen; i++ {
+		running, queued := tr.enqueue("127.0.0.1:1", msg, false)
+		if !running {
+			t.Fatalf("enqueue %d reported the transport stopped", i)
+		}
+		if !queued {
+			return
+		}
+	}
+	t.Fatalf("enqueue reported all %d messages queued on a queue of %d that cannot drain", 4*defaultSendQueueLen, defaultSendQueueLen)
+}
+
 // ---------------------------------------------------------------------------
 // Stop edge cases (quic.go:384)
 // ---------------------------------------------------------------------------
