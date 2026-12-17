@@ -102,9 +102,10 @@ type raftLog struct {
 	// releases automatically, with no log reads and therefore no way for a
 	// LogDB read error to latch the gate.
 	//
-	// An over-estimate (a config change that was later truncated away by a
-	// conflicting append) is likewise safe and transient: processed advances
-	// past the index as the log is applied.
+	// A conflicting append that truncates the tail lowers it to just below
+	// the conflict point (tryAppend): a config change still in the log sits
+	// at or below that index, so the bound stays an upper bound, and a
+	// truncated-away change no longer blocks proposals until the log regrows.
 	confChangeIndex uint64
 
 	// pendingAdds is every (replica, identity) a config-carrying entry IN THIS
@@ -949,6 +950,13 @@ func (l *raftLog) tryAppend(prevLogIndex, prevLogTerm uint64, ents []proto.Entry
 	if isOverwrite {
 		// Entries from conflictIdx on are gone; their replacements re-record what they admit.
 		l.dropPendingAbove(conflictIdx - 1)
+		// The pending membership-change marker follows the replaced tail. It
+		// stays an upper bound: any config change still in the log sits at or
+		// below conflictIdx-1, and append below raises it again for a config
+		// change among the replacements.
+		if l.confChangeIndex >= conflictIdx {
+			l.confChangeIndex = conflictIdx - 1
+		}
 	}
 	// Append from the conflict point onward.
 	offset := conflictIdx - ents[0].Index
