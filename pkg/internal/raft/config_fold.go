@@ -98,8 +98,8 @@ func (p *Peer) advanceConfigFold(to uint64, batch []proto.Entry) (bool, error) {
 	stalled := false
 	for low := p.configFoldedThrough + 1; low <= to && fault == nil && !stalled; low = p.configFoldedThrough + 1 {
 		entries, ok := p.configFoldEntries(low, to, batch)
-		p.configFoldReadFailed = !ok
 		if !ok {
+			p.configFoldReadFailed = true
 			complete = false
 			break
 		}
@@ -136,6 +136,11 @@ func (p *Peer) advanceConfigFold(to uint64, batch []proto.Entry) (bool, error) {
 			fault = err
 		}
 		p.clearJoiningIfKnown()
+	}
+	// Cleared only at processed: a pass that stopped below it, on a good
+	// read or a capped one, has not caught up with what Commit was given.
+	if p.configFoldedThrough >= p.r.log.processed {
+		p.configFoldReadFailed = false
 	}
 	p.configFoldedPub.Store(p.configFoldedThrough)
 	if p.view != nil && p.configFoldedThrough >= p.view.through {
@@ -180,7 +185,13 @@ func (p *Peer) configFoldEntries(low, to uint64, batch []proto.Entry) ([]proto.E
 // this replica may campaign at this timeout:
 //
 //  1. no stored configuration fault;
-//  2. the fold reaches the commit index;
+//  2. the fold reaches the commit index. It folds no further than the last
+//     index handed to Commit and finished there (log.processed), the one rule
+//     every fold path keeps: entries above it, in a batch in flight or not yet
+//     handed out, are folded by the Commit that takes them. While the commit
+//     index is above processed the voting set may need those entries, so the
+//     campaign is refused and tried again at a later timeout, after the
+//     Commit;
 //  3. the proof scan reads the whole tail above it;
 //  4. the campaign view, if the tail proves changes committed, is built.
 //
@@ -197,7 +208,7 @@ func (p *Peer) resolveStaleStartupConfig() bool {
 		)
 		return false
 	}
-	complete, err := p.advanceConfigFold(p.r.log.committed, nil)
+	complete, err := p.advanceConfigFold(p.r.log.processed, nil)
 	if err != nil {
 		p.log().Error("configuration tail holds an undecodable committed config entry: "+
 			"refusing to campaign on a configuration this replica cannot reconstruct",
@@ -217,6 +228,18 @@ func (p *Peer) resolveStaleStartupConfig() bool {
 			"folded_through", p.configFoldedThrough,
 			"stale_through", p.r.log.committed,
 			"config_change_id", p.membership.configChangeID,
+		)
+		return false
+	}
+	if p.r.log.committed > p.r.log.processed {
+		p.log().Warn("committed entries not yet through Commit: refusing to campaign "+
+			"against a voting set they may change",
+			"shard", p.shardID,
+			"replica", p.replicaID,
+			"folded_through", p.configFoldedThrough,
+			"processed", p.r.log.processed,
+			"committed", p.r.log.committed,
+			"batch_in_flight", p.commitInFlight,
 		)
 		return false
 	}
