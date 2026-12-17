@@ -47,6 +47,13 @@ const (
 // with the CA that issued it, and fails the request otherwise.
 func newSerialOCSPResponder(t *testing.T, cas map[int64]*testCA) *httptest.Server {
 	t.Helper()
+	return newSerialOCSPResponderRevoking(t, cas, nil)
+}
+
+// newSerialOCSPResponderRevoking is newSerialOCSPResponder, answering
+// "revoked" instead for every serial in revoked.
+func newSerialOCSPResponderRevoking(t *testing.T, cas map[int64]*testCA, revoked map[int64]bool) *httptest.Server {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -63,12 +70,18 @@ func newSerialOCSPResponder(t *testing.T, cas map[int64]*testCA) *httptest.Serve
 			http.Error(w, "unknown serial", http.StatusNotFound)
 			return
 		}
-		resp, err := ocsp.CreateResponse(ca.cert, ca.cert, ocsp.Response{
+		tmpl := ocsp.Response{
 			Status:       ocsp.Good,
 			SerialNumber: req.SerialNumber,
 			ThisUpdate:   time.Now().Add(-time.Minute),
 			NextUpdate:   time.Now().Add(time.Hour),
-		}, ca.key)
+		}
+		if revoked[req.SerialNumber.Int64()] {
+			tmpl.Status = ocsp.Revoked
+			tmpl.RevokedAt = time.Now().Add(-time.Minute)
+			tmpl.RevocationReason = ocsp.KeyCompromise
+		}
+		resp, err := ocsp.CreateResponse(ca.cert, ca.cert, tmpl, ca.key)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -243,6 +256,43 @@ func TestCRLIssuerCoverage_AnyResponderFailing(t *testing.T) {
 	}
 	c.AddRevokedSerial(revokedB.SerialNumber.Text(16))
 	requireVerdict(t, c, revokedB, true, nil)
+}
+
+
+// TestCRLIssuerCoverage_OCSPRevokedUncoveredIssuer pins that ModeBoth and
+// ModeAny still consult OCSP for a leaf whose issuer has no loaded CRL: a
+// revoked answer from the responder refuses the leaf with (true, nil) under
+// enforcement and under soft-fail alike, so a missing CRL never admits an
+// OCSP-revoked peer.
+func TestCRLIssuerCoverage_OCSPRevokedUncoveredIssuer(t *testing.T) {
+	for _, mode := range []Mode{ModeBoth, ModeAny} {
+		for _, softFail := range []bool{false, true} {
+			name := string(mode) + "/enforcing"
+			if softFail {
+				name = string(mode) + "/soft_fail"
+			}
+			t.Run(name, func(t *testing.T) {
+				skipOCSPUnderFIPS(t, true)
+				caA, caB := newTestCA(t), newTestCA(t)
+				leafB := caB.issueLeaf(t, coverageLeafB)
+				revokedB := caB.issueLeaf(t, coverageRevokedB)
+				aPath := writeCRLFile(t, t.TempDir(), "a.crl", caA.createCRL(t))
+				url := newSerialOCSPResponderRevoking(t,
+					map[int64]*testCA{coverageLeafB: caB, coverageRevokedB: caB},
+					map[int64]bool{coverageRevokedB: true}).URL
+				c := NewChecker(Config{Mode: mode, CRLPaths: []string{aPath}, OCSPResponderURL: url, AllowSoftFail: softFail}, caA.cert, caB.cert)
+				if err := c.ReloadCRLs(); err != nil {
+					t.Fatalf("ReloadCRLs: %v", err)
+				}
+				requireVerdict(t, c, revokedB, true, nil)
+				if softFail {
+					requireVerdict(t, c, leafB, false, nil)
+				} else {
+					requireVerdict(t, c, leafB, false, ErrNoCRLForIssuer)
+				}
+			})
+		}
+	}
 }
 
 // TestCRLIssuerCoverage_UnresolvedIssuer pins that a leaf whose issuer is not
