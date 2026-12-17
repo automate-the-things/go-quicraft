@@ -1578,6 +1578,35 @@ func (e *ImportMembershipInvalidError) Is(target error) bool {
 	return target == ErrImportMembershipInvalid
 }
 
+// ImportWireVersionError is returned by Host.ImportSnapshot when the
+// artifact's membership commits the shard to a wire version outside the
+// importing host's wire window (Host.WireWindow). The import is refused
+// before anything is staged: accepted, it would replace the shard's snapshot
+// and advance its log floor, and the next StartShard would then fail because
+// this build cannot rejoin a shard switched past its window.
+//
+// errors.Is(err, proto.ErrUnsupportedVersion) is true.
+type ImportWireVersionError struct {
+	ShardID   uint64
+	ReplicaID uint64
+	// WireVersion is the version the artifact's membership commits.
+	WireVersion uint64
+	// Local is the importing host's wire window.
+	Local proto.WireWindow
+}
+
+// Error names the artifact's version and the host's window.
+func (e *ImportWireVersionError) Error() string {
+	return fmt.Sprintf("quicraft: shard %d replica %d: snapshot import refused: the artifact "+
+		"commits wire version %d, outside this host's wire window {current %d, previous %d}",
+		e.ShardID, e.ReplicaID, e.WireVersion, e.Local.Current, e.Local.Previous)
+}
+
+// Is reports whether target is proto.ErrUnsupportedVersion.
+func (e *ImportWireVersionError) Is(target error) bool {
+	return target == proto.ErrUnsupportedVersion
+}
+
 // ErrImportDataDirMismatch is the sentinel for *ImportDataDirMismatchError.
 var ErrImportDataDirMismatch = errors.New("quicraft: snapshot import DataDir disagrees with the shard's recorded DataDir")
 

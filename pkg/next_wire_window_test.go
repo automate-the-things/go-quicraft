@@ -15,6 +15,8 @@
 package quicraft
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -25,6 +27,7 @@ import (
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
@@ -199,4 +202,72 @@ func TestWithNextWireWindow_PeerRefusedByName(t *testing.T) {
 	c.nodes = c.nodes[:2]
 	t.Cleanup(func() { h.Close() })
 	c.propose("after-refusal")
+}
+
+// Scenario: a snapshot artifact whose membership commits the next wire
+// version (exported by a shard of next-build hosts) is imported into a host on
+// this build's window. StartShard would refuse that shard, so the import
+// refuses it first, by name, before the snapshot is recorded or a snapshot
+// directory staged. The same artifact imports on a next-window host, and an
+// artifact on this build's version imports on this build's host.
+func TestImportSnapshot_RefusesWireVersionOutsideWindow(t *testing.T) {
+	newImportHost := func(opts ...HostOption) (*Host, *mockLogDB, config.HostConfig) {
+		cfg := testHostConfig(t)
+		db := newMockLogDB()
+		db.mu.Lock()
+		db.nodeInfos = []logdb.NodeInfo{{ShardID: 1, ReplicaID: 1}}
+		db.mu.Unlock()
+		h, err := NewHost(cfg, append([]HostOption{WithLogDB(db), WithoutTransport(),
+			WithoutEncryption()}, opts...)...)
+		if err != nil {
+			t.Fatalf("NewHost failed: %v", err)
+		}
+		t.Cleanup(func() { h.Close() })
+		return h, db, cfg
+	}
+	artifactAt := func(v uint64) []byte {
+		memb := proto.Membership{Addresses: map[uint64]string{1: "127.0.0.1:5000"}, WireVersion: v}
+		return buildSnapshotArtifact(t, 500, 7, 0, memb, []byte("payload"))
+	}
+	next := proto.WireVersion + 1
+
+	h, db, cfg := newImportHost()
+	err := h.ImportSnapshot(context.Background(), 1, bytes.NewReader(artifactAt(next)), WithImportDataDir(""))
+	if !errors.Is(err, proto.ErrUnsupportedVersion) {
+		t.Fatalf("ImportSnapshot of a next-version artifact = %v, want errors.Is ErrUnsupportedVersion", err)
+	}
+	var typed *ImportWireVersionError
+	if !errors.As(err, &typed) {
+		t.Fatalf("ImportSnapshot error = %T, want *ImportWireVersionError", err)
+	}
+	if typed.WireVersion != next || typed.Local != proto.DefaultWireWindow() ||
+		typed.ShardID != 1 || typed.ReplicaID != 1 {
+		t.Fatalf("refusal = %+v, want version %d against window %+v on shard 1 replica 1",
+			typed, next, proto.DefaultWireWindow())
+	}
+	if msg := err.Error(); !strings.Contains(msg, "wire version "+strconv.FormatUint(next, 10)) {
+		t.Fatalf("refusal %q does not name the artifact's version %d", msg, next)
+	}
+	db.mu.Lock()
+	_, saved := db.snapshots[mockNodeKey{1, 1}]
+	db.mu.Unlock()
+	if saved {
+		t.Fatal("a refused import recorded the snapshot")
+	}
+	if _, statErr := os.Stat(shardSnapshotBaseDir(cfg.NodeHostDir, "", 1)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("a refused import staged a snapshot directory (stat err %v)", statErr)
+	}
+
+	// This build's version imports on this build's host.
+	if err := h.ImportSnapshot(context.Background(), 1, bytes.NewReader(artifactAt(proto.WireVersion)),
+		WithImportDataDir("")); err != nil {
+		t.Fatalf("ImportSnapshot of a this-build artifact: %v", err)
+	}
+
+	// The next version imports on a next-window host.
+	nh, _, _ := newImportHost(WithNextWireWindow())
+	if err := nh.ImportSnapshot(context.Background(), 1, bytes.NewReader(artifactAt(next)),
+		WithImportDataDir("")); err != nil {
+		t.Fatalf("ImportSnapshot of a next-version artifact on a next-window host: %v", err)
+	}
 }

@@ -9019,6 +9019,43 @@ func WithImportMemberIdentities(identities map[uint64]string) ImportOption {
 //
 // Split out of ImportSnapshot only to keep that function under the cyclomatic
 // limit; it sits at the threshold and this was the branch that tipped it.
+// importRecoveredMembership resolves the membership an import records
+// (importMembershipFor) and refuses the two values this host could not run
+// the shard on afterwards:
+//
+//   - the importing replica's own committed identity must be this host's, for
+//     the same reason StartShard checks its own entry: a wrong value here is
+//     persisted and every peer refuses this replica afterwards, and
+//   - a committed wire version outside this host's wire window is refused with
+//     *ImportWireVersionError: StartShard refuses a shard switched past the
+//     window, so the import would replace the snapshot and advance the log
+//     floor of a shard that then never starts.
+func (h *Host) importRecoveredMembership(
+	shardID, replicaID uint64,
+	artifact proto.Membership,
+	opts []ImportOption,
+) (proto.Membership, error) {
+	ms, err := importMembershipFor(shardID, replicaID, artifact, opts, h.transport != nil)
+	if err != nil {
+		return proto.Membership{}, err
+	}
+	if own := h.NodeIdentity(); own != "" {
+		if self := ms.Identities[replicaID]; self != "" && self != own {
+			return proto.Membership{}, &ImportMembershipInvalidError{
+				ShardID: shardID, ReplicaID: replicaID,
+				Reason: "the importing replica's identity in the membership is not this " +
+					"host's (Host.NodeIdentity); peers would refuse every message it sends",
+			}
+		}
+	}
+	if v, w := ms.WireVersion, h.WireWindow(); v != 0 && !w.Accepts(v) {
+		return proto.Membership{}, &ImportWireVersionError{
+			ShardID: shardID, ReplicaID: replicaID, WireVersion: v, Local: w,
+		}
+	}
+	return ms, nil
+}
+
 func importMembershipFor(
 	shardID, replicaID uint64,
 	artifact proto.Membership,
@@ -9423,22 +9460,9 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	// staged. A rejected override is an operator typo in a disaster-recovery
 	// runbook, and the operator should learn that without first having a
 	// partially written snapshot tree to reason about.
-	recoveredMembership, err := importMembershipFor(shardID, replicaID, header.Membership, opts,
-		h.transport != nil)
+	recoveredMembership, err := h.importRecoveredMembership(shardID, replicaID, header.Membership, opts)
 	if err != nil {
 		return err
-	}
-	// The importing replica's own committed identity must be this host's, for
-	// the same reason StartShard checks its own entry: a wrong value here is
-	// persisted and every peer refuses this replica afterwards.
-	if own := h.NodeIdentity(); own != "" {
-		if self := recoveredMembership.Identities[replicaID]; self != "" && self != own {
-			return &ImportMembershipInvalidError{
-				ShardID: shardID, ReplicaID: replicaID,
-				Reason: "the importing replica's identity in the membership is not this " +
-					"host's (Host.NodeIdentity); peers would refuse every message it sends",
-			}
-		}
 	}
 
 	// Serialise imports for this shard. Everything from here on reasons about
