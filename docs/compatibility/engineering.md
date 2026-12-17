@@ -160,11 +160,6 @@ fatal recovery error (`ErrUnknownPayloadType`), because a stale layout would
 otherwise decode into plausible garbage. The ladder covers what is inside a
 chunk; the chunk framing is the `WALFORMAT` marker's job.
 
-A layout change before v1.0.0 retires the old byte with no dual read, with one
-exception: the rc.2 state record (`0x0d`) is dual-read, as a state that is not
-held, because the on-disk guarantee starts at rc.2 and a directory rc.2 wrote
-must keep opening.
-
 | Byte | Constant | Status on replay |
 |---|---|---|
 | `0x01` | retired | fatal: entry format without session fields |
@@ -179,12 +174,11 @@ must keep opening.
 | `0x0a` | retired | fatal: three-field session policy tail |
 | `0x0b` | `payloadTypeEntries` | current: 84-byte record header with five session fields (`Key`, `ClientID`, `SeriesID`, `RespondedTo`, `OwnerID`) |
 | `0x0c` | retired | fatal: policy tail without the committed `WireVersion` |
-| `0x0d` | `payloadTypeStateRC2` | rc.2 state record, read as not held (`LogHoldIndex`, `LogHoldTerm`, `LogHoldCause` all 0): `Term`, `Vote`, `Commit`, `VoteWindow` (48-byte record); never written |
+| `0x0d` | `payloadTypeState` | current: `Term`, `Vote`, `Commit`, `VoteWindow` (48-byte record) |
 | `0x0e` | `payloadTypeSnapshot` | current: artifact `Compression` in the fixed region, four-field session policy tail followed by the committed `WireVersion` |
-| `0x0f` | `payloadTypeState` | current: `Term`, `Vote`, `Commit`, `VoteWindow`, `LogHoldIndex`, `LogHoldTerm`, `LogHoldCause` (72-byte record; any other length is refused as truncated) |
 
 Retired bytes are left unallocated, not named, so `replayRecord`'s default case
-refuses them. The next layout change takes `0x10`.
+refuses them. The next layout change takes `0x0f`.
 
 Every fatal error names the remedy: restore from a snapshot, or re-sync from
 peers. With every version number pinned, the ladder is the only thing that
@@ -464,8 +458,7 @@ the owning package's `testdata/golden/`.
 | `WALFORMAT` marker | `writeWALFormat` | `readWALFormat` | `pkg/logdb/waldb/testdata/golden/walformat.bin` |
 | WAL chunk framing | `encodeRecord` | `decodeRecord` | `pkg/logdb/waldb/testdata/golden/chunk.bin` |
 | WAL entries record (`0x0b`) | `(*walShard).writeEntries` | `(*walShard).replayEntries` | `pkg/logdb/waldb/testdata/golden/record-entries.bin` |
-| WAL state record (`0x0f`) | `(*walShard).writeState` | `(*walShard).replayState` | `pkg/logdb/waldb/testdata/golden/record-state-loghold.bin` |
-| WAL rc.2 state record (`0x0d`), read only | rc.2 encoder kept in `golden_test.go` | `(*walShard).replayState` | `pkg/logdb/waldb/testdata/golden/record-state.bin` |
+| WAL state record (`0x0d`) | `(*walShard).writeState` | `(*walShard).replayState` | `pkg/logdb/waldb/testdata/golden/record-state.bin` |
 | WAL snapshot record (`0x0e`), with the `waldb` membership section | `(*walShard).writeSnapshot` | `(*walShard).replaySnapshot` | `pkg/logdb/waldb/testdata/golden/record-snapshot.bin` |
 | WAL bootstrap record (`0x04`) | `(*walShard).writeBootstrap` | `(*walShard).replayBootstrap` | `pkg/logdb/waldb/testdata/golden/record-bootstrap.bin` |
 | WAL compaction record (`0x05`) | `(*DB).RemoveEntriesTo` | `(*walShard).replayCompaction` | `pkg/logdb/waldb/testdata/golden/record-compact.bin` |

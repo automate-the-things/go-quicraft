@@ -8066,9 +8066,8 @@ func TestRecoverLogReader_WithPersistedState(t *testing.T) {
 	cfg := testHostConfig(t)
 	db := &recoveryLogDB{
 		mockLogDB: *newMockLogDB(),
-		state: logdb.State{Term: 5, Vote: 2, Commit: 100,
-			LogHoldIndex: 41, LogHoldTerm: 6, LogHoldCause: proto.LogHoldCauseAckMark},
-		hasState: true,
+		state:     logdb.State{Term: 5, Vote: 2, Commit: 100},
+		hasState:  true,
 		membership: logdb.Membership{
 			ConfigChangeID: 42,
 			Addresses:      map[uint64]string{1: "a:1", 2: "b:2"},
@@ -8106,11 +8105,6 @@ func TestRecoverLogReader_WithPersistedState(t *testing.T) {
 	state, membership := lr.NodeState()
 	if state.Term != 5 || state.Vote != 2 || state.Commit != 100 {
 		t.Errorf("state not restored: got %+v", state)
-	}
-	// The persisted log hold must reach Raft whole (#1499).
-	if state.LogHoldIndex != 41 || state.LogHoldTerm != 6 || state.LogHoldCause != proto.LogHoldCauseAckMark {
-		t.Errorf("log hold not restored: got index %d term %d cause %d, want 41 6 %d",
-			state.LogHoldIndex, state.LogHoldTerm, state.LogHoldCause, proto.LogHoldCauseAckMark)
 	}
 
 	// Verify membership was restored from ReadState (overrides snapshot membership).
