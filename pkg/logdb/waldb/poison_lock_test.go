@@ -155,3 +155,145 @@ func TestWriterRechecksPoisonAfterRegistryLock(t *testing.T) {
 		})
 	}
 }
+
+// heldDirSyncFS holds the Sync of the handle opened for dir, once armed, until
+// release is closed, and then fails it with err: a directory fsync that fails
+// after a retirement renamed its registry into place.
+type heldDirSyncFS struct {
+	FS
+	mu      sync.Mutex
+	dir     string
+	entered chan struct{}
+	release chan struct{}
+	err     error
+}
+
+func (f *heldDirSyncFS) Open(name string) (File, error) {
+	file, err := f.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	held := f.dir != "" && name == f.dir
+	if held {
+		f.dir = ""
+	}
+	f.mu.Unlock()
+	if held {
+		return &heldSyncFile{File: file, fs: f}, nil
+	}
+	return file, nil
+}
+
+type heldSyncFile struct {
+	File
+	fs *heldDirSyncFS
+}
+
+func (f *heldSyncFile) Sync() error {
+	close(f.fs.entered)
+	<-f.fs.release
+	return f.fs.err
+}
+
+// TestRetirementQueuedBehindDirSyncFailure covers a second retirement, of a
+// replica on another shard, that waits for the registry lock while the first
+// retirement's directory fsync fails after its rename. The first must poison
+// the DB before it releases the lock: otherwise the second passes its gate
+// and rewrites the registry from the in-memory set, which lacks the first
+// retirement, and a reopen no longer finds the first replica retired.
+func TestRetirementQueuedBehindDirSyncFailure(t *testing.T) {
+	dir := t.TempDir()
+	hfs := &heldDirSyncFS{FS: defaultFS(), entered: make(chan struct{}), release: make(chan struct{}), err: errors.New("injected directory fsync failure")}
+	db, err := Open(dir, WithFS(hfs), WithBlockSize(1024), WithMaxFileSize(64*1024))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+	first := logdb.NodeInfo{ShardID: 3, ReplicaID: 1}
+	second := logdb.NodeInfo{ShardID: 4, ReplicaID: 1}
+
+	// The second writer is queued on the registry lock once it has passed
+	// writeGate: the first writer passed it before taking the lock.
+	queued := awaitGate(db, gateEntry, 2)
+	hfs.mu.Lock()
+	hfs.dir = dir
+	hfs.mu.Unlock()
+
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- db.retireNodes([]logdb.NodeInfo{first}) }()
+	select {
+	case <-hfs.entered:
+	case err := <-firstDone:
+		t.Fatalf("first retirement returned %v before its directory fsync", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("first retirement did not reach its directory fsync")
+	}
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- db.retireNodes([]logdb.NodeInfo{second}) }()
+	select {
+	case <-queued:
+	case err := <-secondDone:
+		t.Fatalf("second retirement returned %v while the first held the registry lock", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("second retirement did not pass its write gate")
+	}
+	close(hfs.release)
+
+	for name, done := range map[string]chan error{"first": firstDone, "second": secondDone} {
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrDBPoisoned) && name == "second" {
+				t.Fatalf("second retirement behind a failed directory fsync: got %v, want ErrDBPoisoned", err)
+			}
+			if err == nil {
+				t.Fatalf("%s retirement succeeded", name)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s retirement did not return", name)
+		}
+	}
+	if err := db.Close(); err != nil && !errors.Is(err, ErrDBPoisoned) {
+		t.Fatalf("Close: %v", err)
+	}
+
+	db, err = Open(dir, WithBlockSize(1024), WithMaxFileSize(64*1024))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer db.Close()
+	removed, err := db.NodeRemoved(first.ShardID, first.ReplicaID)
+	if err != nil {
+		t.Fatalf("NodeRemoved: %v", err)
+	}
+	if !removed {
+		t.Fatal("the first retirement, renamed into place, is gone after a reopen")
+	}
+}
+
+// TestRetireGatedFailsPublishedUnderLock checks that a directory fsync that
+// fails after the rename is reported to failPublished while the registry's
+// write lock is still held, so the caller's poison flag is set before any
+// queued retirement can take the lock and pass its gate.
+func TestRetireGatedFailsPublishedUnderLock(t *testing.T) {
+	dir := t.TempDir()
+	ffs := &dirSyncFailFS{FS: defaultFS(), failDir: dir, syncErr: errors.New("injected directory fsync failure")}
+	r := &retiredRegistry{set: make(map[nodeKey]struct{})}
+	called := false
+	published, err := r.retireGated(nil, func(cause error) {
+		called = true
+		if r.writeMu.TryLock() {
+			r.writeMu.Unlock()
+			t.Error("failPublished ran after the registry's write lock was released")
+		}
+		if cause == nil {
+			t.Error("failPublished got a nil cause")
+		}
+	}, ffs, dir, []nodeKey{{ShardID: 3, ReplicaID: 1}}, false, nil)
+	if err == nil || !published {
+		t.Fatalf("retireGated = (%v, %v); want published with the fsync error", published, err)
+	}
+	if !called {
+		t.Fatal("failPublished was not called for a failed fsync after the rename")
+	}
+}

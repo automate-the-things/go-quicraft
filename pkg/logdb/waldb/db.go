@@ -4971,10 +4971,9 @@ func (db *DB) RemoveNodeData(shardID, replicaID uint64) error {
 		shard.dropNodeLocked(key)
 		shard.dataMu.Unlock()
 	}
-	if published, err := db.retired.retireGated(db.writeGateLocked, db.opts.fs, db.dir, []nodeKey{key}, db.opts.noSync, drop); err != nil {
-		if published {
-			db.poison(err)
-		}
+	// retireGated poisons the DB under the registry lock when the rename
+	// published and the directory fsync then failed.
+	if _, err := db.retired.retireGated(db.writeGateLocked, db.poison, db.opts.fs, db.dir, []nodeKey{key}, db.opts.noSync, drop); err != nil {
 		return err
 	}
 	shard.reclaimSegmentsLocked("RemoveNodeData", "shard_id", shardID, "replica_id", replicaID)
@@ -5066,10 +5065,9 @@ func (db *DB) retireNodes(nodes []logdb.NodeInfo) error {
 	for _, ni := range nodes {
 		keys = append(keys, nodeKey{ShardID: ni.ShardID, ReplicaID: ni.ReplicaID})
 	}
-	published, err := db.retired.retireGated(db.writeGateLocked, db.opts.fs, db.dir, keys, db.opts.noSync, nil)
-	if err != nil && published {
-		db.poison(err)
-	}
+	// retireGated poisons the DB under the registry lock when the rename
+	// published and the directory fsync then failed.
+	_, err := db.retired.retireGated(db.writeGateLocked, db.poison, db.opts.fs, db.dir, keys, db.opts.noSync, nil)
 	return err
 }
 
