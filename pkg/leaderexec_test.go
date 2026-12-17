@@ -1408,8 +1408,7 @@ func TestServeLeaderExec_HoldsRequestToItsOwnPayloadLimit(t *testing.T) {
 			if tc.size > limit {
 				// A refusal that says nothing ran: not the handler-failed
 				// status, whose public error reports an execution.
-				if !m.Reject || m.Hint != 3 || len(m.Entries) != 1 ||
-					m.LogIndex == leaderExecOK || m.LogIndex == leaderExecHandlerFailed {
+				if !m.Reject || m.Hint != 3 || len(m.Entries) != 1 || m.LogIndex != leaderExecTooLarge {
 					t.Fatalf("answer Reject %v status %d Hint %d entries %d, want a size refusal",
 						m.Reject, m.LogIndex, m.Hint, len(m.Entries))
 				}
