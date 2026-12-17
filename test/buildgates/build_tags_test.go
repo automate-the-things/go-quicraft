@@ -236,6 +236,42 @@ func TestNextWireCIScope(t *testing.T) {
 			t.Errorf("ci-nextwire's recipe lacks %q", want)
 		}
 	}
+	// A run that selects no test passes, so the recipe lists the tagged build
+	// first and fails unless every required test is in the list.
+	for _, want := range []string{
+		"-tags=quicraft_nextwire -list='^TestNextWire_' ./pkg/",
+		"for t in $(NEXTWIRE_TESTS); do",
+		`grep -qx "$$t" || {`,
+	} {
+		if !strings.Contains(target[1], want) {
+			t.Errorf("ci-nextwire's recipe lacks the test-count guard %q", want)
+		}
+	}
+	required := regexp.MustCompile(`(?m)^NEXTWIRE_TESTS := ((?:.*\\\n)*.*)$`).FindStringSubmatch(string(mk))
+	if required == nil {
+		t.Fatalf("Makefile sets no NEXTWIRE_TESTS")
+	}
+	src, err := os.ReadFile(filepath.Join(repoRoot, "pkg", "wireswitch_nextwire_test.go"))
+	if err != nil {
+		t.Fatalf("read the nextwire test: %v", err)
+	}
+	if !regexp.MustCompile(`(?m)^//go:build quicraft_nextwire$`).Match(src) {
+		t.Errorf("pkg/wireswitch_nextwire_test.go is not built by exactly -tags=quicraft_nextwire")
+	}
+	names := strings.Fields(strings.ReplaceAll(required[1], "\\", " "))
+	for _, want := range []string{
+		"TestNextWire_RollingUpgradeSwitchesOnlyOnceEveryReplicaRunsIt",
+		"TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts",
+	} {
+		if !slices.Contains(names, want) {
+			t.Errorf("NEXTWIRE_TESTS %q lacks %s", names, want)
+		}
+	}
+	for _, name := range names {
+		if !strings.Contains(string(src), "\nfunc "+name+"(t *testing.T) {") {
+			t.Errorf("NEXTWIRE_TESTS names %s, which pkg/wireswitch_nextwire_test.go does not define", name)
+		}
+	}
 
 	raw, err := os.ReadFile(ciWorkflowPath)
 	if err != nil {

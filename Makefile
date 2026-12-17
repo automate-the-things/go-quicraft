@@ -732,8 +732,18 @@ ci-errfs:
 # window restarted one at a time onto the next build's. CI runs it when a pull
 # request changes the transport, pkg/proto, pkg/wireswitch.go or the raft
 # package, and on the full tier; release.yml runs it as a gate (#1465).
+#
+# `go test` passes when a build constraint drops the file or -run matches
+# nothing, so, like run-tests, the tagged build is listed first and every test
+# in NEXTWIRE_TESTS must be in the list (docs/testing/infrastructure.md).
+NEXTWIRE_TESTS := TestNextWire_RollingUpgradeSwitchesOnlyOnceEveryReplicaRunsIt \
+	TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts
 .PHONY: ci-nextwire
 ci-nextwire:
+	@listing=$$($(GO) test -race -tags=quicraft_nextwire -list='^TestNextWire_' ./pkg/) || { printf '%s\n' "$$listing"; exit 1; }; \
+	for t in $(NEXTWIRE_TESTS); do \
+		printf '%s\n' "$$listing" | grep -qx "$$t" || { echo "FAIL: ci-nextwire: -tags=quicraft_nextwire -run '^TestNextWire_' does not select $$t"; exit 1; }; \
+	done
 	$(GO) test -race -count=1 -tags=quicraft_nextwire ./pkg/ -run '^TestNextWire_'
 
 # ============================================================================
