@@ -1,6 +1,6 @@
 ### Changed
 
-- A log store refuses a hard state that goes back (#1463): `SaveState` writes nothing of the batch when an update's state has a lower term than the one it replaces, or in the same term changes a vote that is set, and returns an error naming the refused shard and replica. The engine fails that shard alone and saves the rest of the batch; the refusal is not retried. Replay does not check the rule: a log whose history goes back opens as before.
+- A log store refuses a hard state that goes back (#1463): `SaveState` writes nothing of the batch when an update's state has a lower term than the one it replaces, or in the same term changes a vote that is set, and returns an error naming the refused shard and replica. The engine fails that shard alone and saves the rest of the batch; the refusal is not retried. On replay, waldb keeps the highest term with the vote stored in that term and the highest commit, whatever the order of the records, through compaction and restart.
 - memdb `SaveState` checks and applies a batch under one hold of each node's lock, so two saves that each vote in the same term can not both be stored (#1463).
 
 ### Fixed
