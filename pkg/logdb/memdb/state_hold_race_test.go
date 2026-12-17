@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/hardstate"
 )
 
 // TestSaveStateConcurrentVotesOneWins races two saves that each vote for a
@@ -48,7 +49,7 @@ func TestSaveStateConcurrentVotesOneWins(t *testing.T) {
 
 		won := -1
 		for w, err := range errs {
-			var regression *logdb.HardStateRegressionError
+			var regression *hardstate.HardStateRegressionError
 			switch {
 			case err == nil:
 				if won >= 0 {
@@ -131,7 +132,7 @@ func TestSaveStateRefusedFirstSaveKeepsConcurrentWrite(t *testing.T) {
 				{ShardID: shardID, ReplicaID: replicaID, State: logdb.State{Term: 5, Vote: 1}},
 				{ShardID: shardID, ReplicaID: replicaID, State: logdb.State{Term: 3}},
 			})
-			var regression *logdb.HardStateRegressionError
+			var regression *hardstate.HardStateRegressionError
 			if !errors.As(err, &regression) {
 				t.Fatalf("refused first save: got %v, want HardStateRegressionError", err)
 			}
