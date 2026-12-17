@@ -34,6 +34,7 @@ func TestUpgradeRefIsNotShellCode(t *testing.T) {
 		"backticks":            func(m string) string { return "`touch " + m + "`" },
 		"quote breakout":       func(m string) string { return `"; touch ` + m + `; echo "` },
 		"make function":        func(m string) string { return "$(shell touch " + m + ")" },
+		"option":               func(m string) string { return "--output=" + m },
 	} {
 		t.Run(name, func(t *testing.T) {
 			marker := filepath.Join(t.TempDir(), "ran")
