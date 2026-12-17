@@ -424,7 +424,9 @@ func TestImportSnapshot_RefusedImportLeavesTheStoredState(t *testing.T) {
 		// successor is the bound raft.step refuses.
 		{"term without a successor", func(hd *snapshotArtifactHeader) { hd.Term = proto.MaxTerm - 1 }, proto.ErrTermOutOfRange},
 		// The first term without the headroom a replica needs to campaign.
-		{"term at the import limit", func(hd *snapshotArtifactHeader) { hd.Term = proto.MaxTerm - importTermHeadroom }, proto.ErrTermOutOfRange},
+		// Written as the value, 1 << 20, so the test pins the number and not
+		// only the constant.
+		{"term at the import limit", func(hd *snapshotArtifactHeader) { hd.Term = proto.MaxTerm - (1 << 20) }, proto.ErrTermOutOfRange},
 		{"index at the bound", func(hd *snapshotArtifactHeader) { hd.Index = proto.MaxLogIndex }, proto.ErrLogIndexOutOfRange},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -466,7 +468,7 @@ func TestImportSnapshot_RefusedImportLeavesTheStoredState(t *testing.T) {
 // term.
 func TestImportSnapshot_AcceptsATermJustBelowTheImportLimit(t *testing.T) {
 	const shardID uint64 = 45
-	const term = proto.MaxTerm - importTermHeadroom - 1
+	const term = proto.MaxTerm - (1 << 20) - 1
 	artifact, _ := exportHighTermSnapshot(t, shardID)
 	good := reheaderArtifact(t, artifact, func(hd *snapshotArtifactHeader) { hd.Term = term })
 	hdr, _, err := readSnapshotArtifactHeader(bytes.NewReader(good))
