@@ -16,6 +16,94 @@ import (
 // diskGateScript is the release gate for the persisted disk layouts.
 const diskGateScript = "scripts/check-disk-format.sh"
 
+// diskGateHelper lists the compatibility tests the disk gate runs.
+const diskGateHelper = "scripts/disk-compat-tests.go"
+
+// diskGateCodec is the fixture package's production reader: Decode accepts
+// bytes that start with "old" or "new".
+const diskGateCodec = `package proto
+
+import (
+	"errors"
+	"strings"
+)
+
+func Decode(b []byte) (string, error) {
+	if s := string(b); strings.HasPrefix(s, "old") || strings.HasPrefix(s, "new") {
+		return s, nil
+	}
+	return "", errors.New("unknown layout")
+}
+`
+
+// Compatibility tests of the kept bytes, as the gate cases write them.
+const (
+	// readsKept feeds the kept bytes through Decode and checks the result.
+	readsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q", got)
+	}
+}
+`
+	// rejectsOldCodec is a production reader that no longer accepts the
+	// kept bytes.
+	rejectsOldCodec = `package proto
+
+import (
+	"errors"
+	"strings"
+)
+
+func Decode(b []byte) (string, error) {
+	if s := string(b); strings.HasPrefix(s, "new") {
+		return s, nil
+	}
+	return "", errors.New("unknown layout")
+}
+`
+	// commentOnly names the kept file in a comment only.
+	commentOnly = "package proto\n\n// reads testdata/golden/entry." + diskGateBaseline + ".bin\n"
+	// skipsKept names the kept file and Decode but skips.
+	skipsKept = `package proto
+
+import "testing"
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Skip("later")
+	_, _ = Decode([]byte("testdata/golden/entry.` + diskGateBaseline + `.bin"))
+}
+`
+	// readsKeptNoDecode reads the kept file but never calls the package.
+	readsKeptNoDecode = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	if _, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin"); err != nil {
+		t.Fatal(err)
+	}
+}
+`
+)
+
 // diskGateBaseline is the tag every disk gate fixture repository is cut at.
 const diskGateBaseline = "v1.0.0-rc.2"
 
@@ -38,8 +126,10 @@ func newDiskGateRepo(t *testing.T) *diskGateRepo {
 	t.Helper()
 	r := &diskGateRepo{t: t, dir: t.TempDir()}
 	r.write(diskGateScript, readFile(t, filepath.Join(repoRoot, diskGateScript)))
+	r.write(diskGateHelper, readFile(t, filepath.Join(repoRoot, diskGateHelper)))
+	r.write("go.mod", "module example.invalid/diskgate\n\ngo 1.22\n")
 	r.write(diskGateFixture, "old bytes\x00\x01")
-	r.write("pkg/proto/codec.go", "package proto\n")
+	r.write("pkg/proto/codec.go", diskGateCodec)
 	r.git("init", "-q", "-b", "main", ".")
 	r.commit("baseline")
 	r.git("-c", "tag.gpgsign=false", "tag", diskGateBaseline)
@@ -84,15 +174,15 @@ func (r *diskGateRepo) gate(version string) (string, error) {
 }
 
 // change rewrites the fixture; keep stores its old bytes under the kept name;
-// read adds a test in the owning package that reads the kept copy.
-func (r *diskGateRepo) change(keep, read bool) {
+// a non-empty test is written as a _test.go file of the owning package.
+func (r *diskGateRepo) change(keep bool, test string) {
 	r.t.Helper()
 	r.write(diskGateFixture, "new bytes\x00\x02")
 	if keep {
 		r.write(diskGateKept, "old bytes\x00\x01")
 	}
-	if read {
-		r.write("pkg/proto/golden_previous_test.go", "package proto\n\n// reads testdata/golden/entry."+diskGateBaseline+".bin\n")
+	if test != "" {
+		r.write("pkg/proto/golden_previous_test.go", test)
 	}
 	r.commit("change the entry layout")
 }
@@ -100,20 +190,29 @@ func (r *diskGateRepo) change(keep, read bool) {
 func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 	const version = "1.0.0-rc.3"
 	for _, tc := range []struct {
-		name       string
-		change     bool
-		keep, read bool
-		wantPass   bool
+		name     string
+		change   bool
+		keep     bool
+		test     string
+		codec    string
+		wantPass bool
 	}{
-		{"unchanged tree passes", false, false, false, true},
-		{"changed fixture without a kept copy fails", true, false, false, false},
-		{"kept copy read by no test fails", true, true, false, false},
-		{"kept copy read by a test passes", true, true, true, true},
+		{"unchanged tree passes", false, false, "", "", true},
+		{"changed fixture without a kept copy fails", true, false, "", "", false},
+		{"kept copy read by no test fails", true, true, "", "", false},
+		{"kept copy decoded and checked by a test passes", true, true, readsKept, "", true},
+		{"kept copy named only in a comment fails", true, true, commentOnly, "", false},
+		{"kept copy read without the package's reader fails", true, true, readsKeptNoDecode, "", false},
+		{"skipped compatibility test fails", true, true, skipsKept, "", false},
+		{"reader that rejects the kept copy fails", true, true, readsKept, rejectsOldCodec, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newDiskGateRepo(t)
+			if tc.codec != "" {
+				r.write("pkg/proto/codec.go", tc.codec)
+			}
 			if tc.change {
-				r.change(tc.keep, tc.read)
+				r.change(tc.keep, tc.test)
 			} else {
 				r.commit("no layout change")
 			}
@@ -134,7 +233,7 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 		r := newDiskGateRepo(t)
 		r.write(diskGateFixture, "new bytes\x00\x02")
 		r.write(diskGateKept, "not the old bytes")
-		r.write("pkg/proto/golden_previous_test.go", "package proto\n\n// reads testdata/golden/entry."+diskGateBaseline+".bin\n")
+		r.write("pkg/proto/golden_previous_test.go", readsKept)
 		r.commit("change the entry layout")
 		if out, err := r.gate(version); err == nil {
 			t.Fatalf("gate passed with a kept copy that is not the tag's bytes:\n%s", out)
@@ -174,7 +273,7 @@ func TestDiskFormatGate_FrozenFromV1(t *testing.T) {
 	} {
 		t.Run(tc.version, func(t *testing.T) {
 			r := newDiskGateRepo(t)
-			r.change(true, true)
+			r.change(true, readsKept)
 			out, err := r.gate(tc.version)
 			if tc.wantPass && err != nil {
 				t.Fatalf("gate failed for %s with the old bytes kept and read: %v\n%s", tc.version, err, out)
@@ -196,7 +295,7 @@ func TestDiskFormatGate_FrozenFromV1(t *testing.T) {
 	t.Run("version defaults to VERSION", func(t *testing.T) {
 		r := newDiskGateRepo(t)
 		r.write("VERSION", "1.0.0\n")
-		r.change(true, true)
+		r.change(true, readsKept)
 		cmd := exec.CommandContext(t.Context(), "bash", diskGateScript, diskGateBaseline)
 		cmd.Dir = r.dir
 		if out, err := cmd.CombinedOutput(); err == nil {
@@ -278,5 +377,50 @@ func TestDiskFormatGate_ReleaseWireGateRunsIt(t *testing.T) {
 	}
 	if disk[0] < wire[1] {
 		t.Error("release-wire-gate runs the disk gate before the wire gate")
+	}
+}
+
+// TestFormatVersioningDocsAgree pins that the architecture page and the
+// upgrade guide follow the one format versioning rule (#1505): neither pins
+// the wire version until v1.0.0 or the first stable release, and the upgrade
+// procedure keeps the data directories across a v1.0.0-rc.2 or later upgrade
+// from the release before it, citing the rule.
+func TestFormatVersioningDocsAgree(t *testing.T) {
+	for _, tc := range []struct{ doc, stale string }{
+		{"docs/compatibility/architecture.md", "every format version stays at its current value"},
+		{"docs/compatibility/architecture.md", "The pinning rule above ends when v1 ships"},
+	} {
+		if strings.Contains(readFile(t, filepath.Join(repoRoot, tc.doc)), tc.stale) {
+			t.Errorf("%s still says %q, against the format versioning rule", tc.doc, tc.stale)
+		}
+	}
+
+	arch := readFile(t, filepath.Join(repoRoot, "docs/compatibility/architecture.md"))
+	_, rule, ok := strings.Cut(arch, "\n## Format versioning\n")
+	if !ok {
+		t.Fatal("architecture.md has no Format versioning section")
+	}
+	rule, _, _ = strings.Cut(rule, "\n## ")
+	for _, want := range []string{"since v1.0.0-rc.1", "From v1.0.0-rc.2 on, the next candidate reads what the last one wrote", "keeps every node's data directories"} {
+		if !strings.Contains(rule, want) {
+			t.Errorf("the format versioning rule does not say %q", want)
+		}
+	}
+
+	user := readFile(t, filepath.Join(repoRoot, "docs/compatibility/user.md"))
+	_, steps, ok := strings.Cut(user, "Every upgrade is a whole-cluster cold upgrade:")
+	if !ok {
+		t.Fatal("user.md has no upgrade procedure")
+	}
+	steps, _, _ = strings.Cut(steps, "\n6. ")
+	_, keep, ok := strings.Cut(steps, "\n4. ")
+	if !ok {
+		t.Fatal("user.md's upgrade procedure has no step 4")
+	}
+	keep, _, _ = strings.Cut(keep, "\n5. ")
+	for _, want := range []string{"Keep the data directories", "v1.0.0-rc.2", "architecture.md#format-versioning"} {
+		if !strings.Contains(keep, want) {
+			t.Errorf("user.md step 4 does not say %q:\n%s", want, keep)
+		}
 	}
 }
