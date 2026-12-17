@@ -362,6 +362,14 @@ func (db *DB) writeGate() error {
 	return nil
 }
 
+// writeGateLocked is writeGate again, for a writer that passed writeGate and
+// then waited for a shard lock. The writer that held the lock meanwhile may
+// have poisoned the DB on an fsync failure, or Close may have run; nothing
+// is validated or appended after either.
+func (db *DB) writeGateLocked() error {
+	return db.writeGate()
+}
+
 // walShard is a single WAL directory shard. Each shard manages its own
 // segment file rotation, in-memory entry store, state, bootstrap, and
 // snapshot metadata.
@@ -3471,6 +3479,9 @@ func (db *DB) SaveState(updates []logdb.Update) error {
 			}
 		}
 	}()
+	if err := db.writeGateLocked(); err != nil {
+		return err
+	}
 
 	// Refuse the whole batch, before anything is written, if one Update names
 	// a retired replica or breaks a floor or bound (validateBatchLocked).
@@ -4644,6 +4655,9 @@ func (db *DB) RemoveEntriesTo(shardID, replicaID, index uint64) error {
 
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	if err := db.writeGateLocked(); err != nil {
+		return err
+	}
 	// A retired replica gets no further records.
 	if err := db.refuseRetired(key); err != nil {
 		return err
@@ -4733,6 +4747,9 @@ func (db *DB) Compact(shardID, _ uint64) error {
 	shard := db.getShard(shardID)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	if err := db.writeGateLocked(); err != nil {
+		return err
+	}
 
 	// The live-set survey reads indexes, metaSegments and committedSegmentHWM
 	// without dataMu: every mutator of those fields also holds shard.mu, which
@@ -4841,6 +4858,9 @@ func (db *DB) SaveSnapshot(shardID, replicaID uint64, snapshot logdb.Snapshot) e
 
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	if err := db.writeGateLocked(); err != nil {
+		return err
+	}
 	if err := db.refuseRetired(key); err != nil {
 		return err
 	}
@@ -4918,6 +4938,9 @@ func (db *DB) RemoveNodeData(shardID, replicaID uint64) error {
 	// finds the node retired (refuseRetired).
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	if err := db.writeGateLocked(); err != nil {
+		return err
+	}
 
 	drop := func() {
 		shard.dataMu.Lock()
@@ -5092,6 +5115,9 @@ func (db *DB) saveBootstrap(shardID, replicaID uint64, bootstrap logdb.Bootstrap
 
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	if err := db.writeGateLocked(); err != nil {
+		return err
+	}
 	if err := db.refuseRetired(key); err != nil {
 		return err
 	}
