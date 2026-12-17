@@ -169,6 +169,22 @@ func (m *MemDB) SaveState(updates []logdb.Update) error {
 		return err
 	}
 	defer m.removalMu.RUnlock()
+	// Lock every node the batch touches and hold the locks from the first
+	// check to the last apply. A check made under one hold and an apply made
+	// under another leave a gap in which a concurrent save can store a vote
+	// this batch never saw: both saves pass their check against the old
+	// state, and the later apply overwrites a vote the earlier save already
+	// reported stored.
+	held, created, err := m.lockBatchNodes(updates)
+	defer func() {
+		for _, nd := range held {
+			nd.mu.Unlock()
+		}
+	}()
+	if err != nil {
+		m.unlinkCreated(held, created)
+		return err
+	}
 	// Validate the WHOLE batch before applying any of it. SaveState is
 	// specified to be atomic, and a floor violation found half-way through
 	// would otherwise leave the updates before it stored and the ones after it
@@ -176,49 +192,36 @@ func (m *MemDB) SaveState(updates []logdb.Update) error {
 	// partly happened.
 	for i := range updates {
 		u := &updates[i]
-		if m.retired(u.ShardID, u.ReplicaID) {
-			return logdb.ErrReplicaRetired
-		}
+		nd := held[nodeKey{shardID: u.ShardID, replicaID: u.ReplicaID}]
 		// A snapshot travels through SaveState as well as SaveSnapshot, and
 		// the protocol bound has to hold on both doors (see SaveSnapshot).
 		if u.Snapshot.Index > 0 {
 			if err := u.Snapshot.CheckBounds(); err != nil {
+				m.unlinkCreated(held, created)
 				return err
 			}
 		}
-		if err := m.checkHardState(updates, i); err != nil {
+		if err := checkHardState(updates, i, nd); err != nil {
+			m.unlinkCreated(held, created)
 			return err
 		}
 		if len(u.Entries) == 0 {
 			continue
 		}
-		if nd := m.getNode(u.ShardID, u.ReplicaID); nd != nil {
-			nd.mu.RLock()
-			floor := nd.compactedTo
-			nd.mu.RUnlock()
-			if first := u.Entries[0].Index; first <= floor {
-				return &logdb.EntriesBelowCompactionFloorError{
-					ShardID:     u.ShardID,
-					ReplicaID:   u.ReplicaID,
-					FirstIndex:  first,
-					CompactedTo: floor,
-				}
+		if first := u.Entries[0].Index; first <= nd.compactedTo {
+			m.unlinkCreated(held, created)
+			return &logdb.EntriesBelowCompactionFloorError{
+				ShardID:     u.ShardID,
+				ReplicaID:   u.ReplicaID,
+				FirstIndex:  first,
+				CompactedTo: nd.compactedTo,
 			}
 		}
 	}
 
 	for i := range updates {
 		u := &updates[i]
-		// The error is the whole point of withNode: it reports that the node
-		// was unlinked (RemoveNodeData) between resolving it and taking its
-		// lock. Discarding it here would return nil to a caller whose batch was
-		// silently dropped — precisely the race withNode exists to close.
-		if err := m.withNode(u.ShardID, u.ReplicaID, func(nd *nodeData) error {
-			m.applyUpdate(nd, u)
-			return nil
-		}); err != nil {
-			return err
-		}
+		m.applyUpdate(held[nodeKey{shardID: u.ShardID, replicaID: u.ReplicaID}], u)
 	}
 	return nil
 }
@@ -226,19 +229,16 @@ func (m *MemDB) SaveState(updates []logdb.Update) error {
 // checkHardState refuses updates[i]'s hard state if it goes back
 // (logdb.State.CheckSuccessor) from the state it replaces: the state of an
 // earlier update for the same replica in the batch, else the stored one. An
-// all-zero state is no state and changes nothing, so it is not compared.
-func (m *MemDB) checkHardState(updates []logdb.Update, i int) error {
+// all-zero state is no state and changes nothing, so it is not compared. nd
+// is the replica's node; the caller holds its lock.
+func checkHardState(updates []logdb.Update, i int, nd *nodeData) error {
 	u := &updates[i]
 	if u.State == (logdb.State{}) {
 		return nil
 	}
 	prev, ok := priorBatchState(updates, i)
 	if !ok {
-		if nd := m.getNode(u.ShardID, u.ReplicaID); nd != nil {
-			nd.mu.RLock()
-			prev, ok = nd.state, nd.hasState
-			nd.mu.RUnlock()
-		}
+		prev, ok = nd.state, nd.hasState
 	}
 	if !ok || prev.CheckSuccessor(u.State) == nil {
 		return nil
@@ -315,6 +315,76 @@ func (m *MemDB) withNode(shardID, replicaID uint64, fn func(nd *nodeData) error)
 		err := fn(nd)
 		nd.mu.Unlock()
 		return err
+	}
+}
+
+// lockBatchNodes locks the node of every replica the batch names, creating a
+// node that does not exist yet, and returns them by key with the keys it
+// created. The locks are taken in key order, so two batches that share nodes
+// can not each hold one the other waits for. On error the nodes locked so far
+// are still returned, and the caller unlocks them.
+func (m *MemDB) lockBatchNodes(updates []logdb.Update) (map[nodeKey]*nodeData, []nodeKey, error) {
+	keys := make([]nodeKey, 0, len(updates))
+	seen := make(map[nodeKey]struct{}, len(updates))
+	for i := range updates {
+		k := nodeKey{shardID: updates[i].ShardID, replicaID: updates[i].ReplicaID}
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			keys = append(keys, k)
+		}
+	}
+	sort.Slice(keys, func(a, b int) bool {
+		if keys[a].shardID != keys[b].shardID {
+			return keys[a].shardID < keys[b].shardID
+		}
+		return keys[a].replicaID < keys[b].replicaID
+	})
+	held := make(map[nodeKey]*nodeData, len(keys))
+	var created []nodeKey
+	for _, k := range keys {
+		for {
+			if m.retired(k.shardID, k.replicaID) {
+				return held, created, logdb.ErrReplicaRetired
+			}
+			nd, made := m.getOrCreateNodeReport(k)
+			nd.mu.Lock()
+			m.mu.RLock()
+			live := m.nodes[k] == nd
+			_, retired := m.removed[k]
+			m.mu.RUnlock()
+			if retired {
+				nd.mu.Unlock()
+				return held, created, logdb.ErrReplicaRetired
+			}
+			if !live {
+				nd.mu.Unlock()
+				continue
+			}
+			held[k] = nd
+			if made {
+				created = append(created, k)
+			}
+			break
+		}
+	}
+	return held, created, nil
+}
+
+// unlinkCreated takes out of the map the nodes a refused SaveState created,
+// so a batch that stored nothing leaves no empty node behind. The caller still
+// holds their locks: a writer waiting on one finds it unlinked and resolves
+// the key again (withNode).
+func (m *MemDB) unlinkCreated(held map[nodeKey]*nodeData, created []nodeKey) {
+	if len(created) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range created {
+		if nd := held[k]; nd != nil && m.nodes[k] == nd {
+			delete(m.nodes, k)
+			m.counted.Delete(k)
+		}
 	}
 }
 
@@ -939,29 +1009,26 @@ func (m *MemDB) readNode(shardID, replicaID uint64) (*nodeData, error) {
 // getOrCreateNode returns the nodeData for the given key, creating it if
 // it does not exist.
 func (m *MemDB) getOrCreateNode(shardID, replicaID uint64) *nodeData {
-	key := nodeKey{shardID: shardID, replicaID: replicaID}
+	nd, _ := m.getOrCreateNodeReport(nodeKey{shardID: shardID, replicaID: replicaID})
+	return nd
+}
 
-	// Fast path: check under read lock.
+// getOrCreateNodeReport is getOrCreateNode that also reports whether it
+// created the node.
+func (m *MemDB) getOrCreateNodeReport(key nodeKey) (*nodeData, bool) {
 	m.mu.RLock()
 	nd := m.nodes[key]
 	m.mu.RUnlock()
-
 	if nd != nil {
-		return nd
+		return nd, false
 	}
-
-	// Slow path: create under write lock.
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	// Double-check after acquiring write lock.
-	nd = m.nodes[key]
-	if nd != nil {
-		return nd
+	if nd = m.nodes[key]; nd != nil {
+		return nd, false
 	}
-
 	nd = &nodeData{}
 	m.nodes[key] = nd
 	m.counted.Store(key, nd)
-	return nd
+	return nd, true
 }
