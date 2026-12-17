@@ -617,10 +617,28 @@ snapshot, a destination directory that already exists, and an artifact with a
 damaged or missing trailer. Artifacts exported by older builds have no trailer;
 export them again. An import made with an earlier build and not yet started is
 done again with this build on new replica storage, one that holds no snapshot
-record: bootstrap the shard there, stop it, and import the artifact as above.
-Emptying the old directory is not enough, since the replica's log store still
-records the earlier import. An import also refuses a snapshot whose term is
-one below `proto.MaxTerm`: a replica at that term could never campaign again.
+record. Emptying the old directory is not enough, since the replica's log store
+still records the earlier import. Do this only as an offline restore, isolated
+from every other replica of the shard:
+
+1. Make sure no replica of the shard can reach the new storage: no other
+   replica of the shard runs, or the host is started without a transport
+   (`WithoutTransport`) or on a network none of them can reach.
+2. Bootstrap the shard there, stop it, and import the artifact as above.
+3. Only then start it where its peers can reach it.
+
+A replica bootstrapped on new storage starts with no log and no hard state, so
+it does not remember the votes it cast before. Reachable by its peers under its
+old replica ID, it can vote before the import and help elect a second leader in
+a term it already voted in. Nothing refuses such a replica yet: the safeguard is
+the planned `lost-log-replica` row of the [specification](../SPEC.md). To
+replace a replica in a shard that is still running, do not restore it: change
+the membership instead. [Remove it for good](#remove-a-replica-for-good), then
+[join a new replica](#join-a-new-replica) with a new replica ID and key, which
+takes the shard's state from a live member.
+
+An import also refuses a snapshot whose term is one below `proto.MaxTerm`: a
+replica at that term could never campaign again.
 
 If a shard has permanently lost a majority of its voters, follow the
 [quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum).
