@@ -64,9 +64,9 @@ A whole-cluster cold upgrade works at every boundary:
    `Host.ExportSnapshot` that you have imported on a scratch host running the
    target version. `ExportSnapshot` exports the latest existing snapshot, which
    can omit acknowledged writes, so take a snapshot of each shard
-   (`Host.SyncRequestSnapshot`) after writes stop and before exporting; and the target refuses an artifact with
-   an older artifact layout, so an artifact that does not import on the target
-   is no restore point. Do not delete any directory until every shard has a
+   (`Host.SyncRequestSnapshot`) after writes stop and before exporting; and
+   the target refuses an artifact with an older artifact layout, so an
+   artifact that does not import on the target is no restore point. Do not delete any directory until every shard has a
    verified backup. If step 4 applies, a restore point is optional (see
    [Before upgrading](#before-upgrading)).
 2. Stop every node.
