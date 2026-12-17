@@ -68,6 +68,12 @@ type LogDB interface {
 	// batch is rejected without storing any of it. Those indexes are already
 	// deleted, so honouring the write would replace the live suffix above the
 	// floor with entries nothing can serve; see the sentinel's documentation.
+	//
+	// A stored hard state never goes back. An Update whose State has a lower
+	// term than the one it replaces, or in the same term changes a vote that
+	// is set, is refused, and the whole batch is rejected without storing any
+	// of it. The error names the refused shard. Replay does not check this, so
+	// a log whose history goes back still opens.
 	SaveState(updates []Update) error
 
 	// IterateEntries returns log entries in the range [low, high) for the
@@ -338,4 +344,21 @@ type AtRestProtectedLogDB interface {
 	// depend on the records currently stored: an empty encrypted store still
 	// reports AtRestBarrierEncrypted.
 	AtRestProtection() AtRestProtection
+}
+
+// LogMemoryReporter is an optional interface a LogDB implements to report how
+// many bytes of log entries it holds in memory. Each entry counts as
+// proto.Entry.Size (the fixed header plus the command payload), the measure the raft in-memory log and rate limiter use.
+//
+// Both methods read atomic counters and take no lock, so a caller never waits
+// behind a write or an fsync to read them. A LogDB that does not implement
+// the interface is treated as reporting 0.
+type LogMemoryReporter interface {
+	// LogMemory returns the bytes of the given replica's entries held in
+	// memory, or 0 when the store holds none for it.
+	LogMemory(shardID, replicaID uint64) uint64
+
+	// TotalLogMemory returns the bytes of every replica's entries held in
+	// memory.
+	TotalLogMemory() uint64
 }

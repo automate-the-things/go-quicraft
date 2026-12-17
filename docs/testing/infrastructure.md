@@ -83,8 +83,8 @@ shape.
 
 ### Network partition injection
 
-`test/netfault` drops messages between live replicas, behind the
-`quicraft_netfault` build tag.
+`test/netfault` drops, delays, duplicates and reorders messages between live
+replicas, behind the `quicraft_netfault` build tag.
 
 A process kill (`stopNode`) cannot build the most dangerous configuration in
 Raft: a live leader deposed by a quorum it can no longer reach. A killed node
@@ -98,15 +98,28 @@ primitive catches the same mutant in about a second.
 | `Isolate(replica)` / `Rejoin(replica)` | cuts one replica off in both directions without stopping it; it keeps its term, role and ticker |
 | `Partition(groupA, groupB)` | blocks both directions across a cut; each side stays internally connected |
 | `BlockLink(from, to)` / `HealLink(from, to)` | one directed edge, for asymmetric partitions |
-| `Heal()` | removes every fault; register it with `t.Cleanup`, because the state is process-global |
-| `BlockedCount()` | number of installed faults |
+| `SetSeed(seed)` / `Seed()` | sets the seed every link decision derives from and restarts the per-link sequences; log it to replay a schedule |
+| `SetLinkFaults(from, to, LinkFaults{Loss, Duplicate, Delay, Jitter})` | seeded loss, duplication and delay on one directed edge; a non-zero `Jitter` reorders messages on that edge; the zero `LinkFaults` removes the plan |
+| `Decide(shardID, from, to)` | the `Action` (drop, delay, duplicates) for the next message on an edge: a partition drop, else the edge's seeded plan; the transport calls it on every `Send` |
+| `Injected()` | `Counters` of messages dropped, delayed and duplicated since the last `Heal` |
+| `Heal()` | removes every fault, link plans, per-link sequences and counters; register it with `t.Cleanup`, because the state is process-global |
+| `BlockedCount()` | number of installed faults, link plans included |
 
 Drops apply on the sending side, which can express any directed cut, and they
 are silent: connections stay up and no error surfaces, as on a real network.
+A delayed message is enqueued from a timer after its deep copy, never by
+blocking `Send`, and is discarded if the transport has stopped; a duplicate is
+a second independent copy. `SendSnapshot` applies only partition drops.
+
+Each link decision is a pure function of (seed, from, to, n), where n counts
+the messages decided on that edge, so the same seed and the same per-edge send
+sequence give the same decisions whatever the goroutine timing. The seed fixes
+the fault schedule, not the timing: when a delayed message lands still depends
+on the scheduler and the network.
 
 Production cost is zero. `pkg/internal/transport/netfault_off.go` defines
 `netFaultEnabled` as a false constant, so the compiler removes every
-`if netFaultEnabled && netFaultDrop(...)` site, and only `netfault_on.go`,
+`if netFaultEnabled ...` site, and only `netfault_on.go`,
 itself behind the tag, imports `test/netfault`.
 
 Every netfault test asserts `netfault.BlockedCount()` is non-zero before it
