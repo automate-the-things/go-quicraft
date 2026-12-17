@@ -221,7 +221,6 @@ func TestShardRefusal_PiggybackFailsShard(t *testing.T) {
 	}
 }
 
-
 // joiningLogDB refuses a SaveState that carries a shard of refused or of
 // sealed with one cause per such shard, joined into one error: a
 // testRefusal naming the shard, errTestSealed, or both.

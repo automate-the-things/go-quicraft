@@ -59,25 +59,19 @@ type nodeKey struct {
 // zero ID as "none": segment IDs are 0-based, so segment 0 is a valid pin and
 // must be distinguishable from the absence of a record.
 //
-// Replay merges a node's State records (hardstate.Merge), so the state it
-// restores can take its term and vote, its commit and its vote window from
-// different records: state pins the latest record holding the term and
-// vote, stateCommit and stateWindow the latest holding the commit and the
-// vote window. A SaveState write holds all three and moves every pin to its
-// segment.
+// state pins the segment of a node's last State record, which holds the
+// whole state: replay merges a node's State records (hardstate.Merge), and
+// when the merge is not the last record the open writes it as one record
+// before the shard is used (persistMergedStates).
 type metaSegments struct {
-	state          uint64
-	stateCommit    uint64
-	stateWindow    uint64
-	snapshot       uint64
-	bootstrap      uint64
-	compact        uint64
-	hasState       bool
-	hasStateCommit bool
-	hasStateWindow bool
-	hasSnapshot    bool
-	hasBootstrap   bool
-	hasCompact     bool
+	state        uint64
+	snapshot     uint64
+	bootstrap    uint64
+	compact      uint64
+	hasState     bool
+	hasSnapshot  bool
+	hasBootstrap bool
+	hasCompact   bool
 }
 
 // WALBarrier is the encryption interface used by WAL segments. It mirrors
@@ -526,6 +520,11 @@ type walShard struct {
 	// Per-node hard state. Protected by dataMu.
 	states map[nodeKey]logdb.State
 
+	// replayLast holds, per node, the last State record replay read, so the
+	// open can tell whether the merged state in states is that record
+	// (persistMergedStates). Used only while the DB opens; nil afterwards.
+	replayLast map[nodeKey]logdb.State
+
 	// Per-node bootstrap info. Protected by dataMu.
 	bootstraps map[nodeKey]logdb.Bootstrap
 
@@ -950,6 +949,17 @@ func Open(dir string, opts ...Option) (*DB, error) {
 		shard.poison = db.poison
 		shard.diskMon = db.diskMon
 		db.shards[i] = shard
+	}
+	// Before anything can compact: a merged state not yet written is held
+	// only by the records it was merged from (persistMergedStates).
+	for i, shard := range db.shards {
+		if err := shard.persistMergedStates(db.retired.contains); err != nil {
+			for j := range db.shards {
+				db.shards[j].closeAfterFailedOpen()
+			}
+			releaseLock()
+			return nil, &DBOpenError{Dir: filepath.Join(dir, shardDirName(i)), Err: err}
+		}
 	}
 	db.purgeRetired()
 
@@ -1509,6 +1519,64 @@ func (s *walShard) recover() error {
 	}
 
 	return s.reconcileCompactionFloors()
+}
+
+// persistMergedStates writes, for every node whose replayed state is not
+// exactly its last State record, the merged state as one State record, and
+// syncs it, before the DB is returned. From then on the last record of every
+// node is its state, so one pin (metaSegments.state) keeps it, as for a
+// state SaveState wrote. A node retired reports true from retired and is
+// skipped: purgeRetired drops it next. A failure fails the open; the records
+// the state was merged from are still on disk and the next open merges them
+// again.
+//
+// Runs during Open, before the shard is reachable, so no other writer can
+// hold the shard; s.mu is taken for the write path's sake (applyTo).
+func (s *walShard) persistMergedStates(retired func(nodeKey) bool) error {
+	last := s.replayLast
+	s.replayLast = nil
+	keys := make([]nodeKey, 0, len(last))
+	for key, rec := range last {
+		if st, ok := s.states[key]; ok && st != rec && !retired(key) {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].ShardID != keys[j].ShardID {
+			return keys[i].ShardID < keys[j].ShardID
+		}
+		return keys[i].ReplicaID < keys[j].ReplicaID
+	})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var pending pendingMemUpdates
+	var cp shardCheckpoint
+	for _, key := range keys {
+		if err := s.writeState(key, key.ShardID, key.ReplicaID, s.states[key], &pending, &cp); err != nil {
+			s.releasePendingEpochs(&pending)
+			return err
+		}
+		slog.Warn("waldb: replay merged a hard state that went back; writing the merged state",
+			"shard_id", key.ShardID, "replica_id", key.ReplicaID,
+			"last_record", last[key], "state", s.states[key])
+	}
+	if err := s.syncSegment(); err != nil {
+		s.releasePendingEpochs(&pending)
+		return err
+	}
+	pending.applyTo(s)
+	return nil
+}
+
+// releasePendingEpochs releases the seal pins of a write that is not
+// applied (see applyTo).
+func (s *walShard) releasePendingEpochs(p *pendingMemUpdates) {
+	for i := range p.epochs {
+		s.releaseSealPin(&p.epochs[i])
+	}
 }
 
 // syncSegmentFile fdatasyncs a segment file by name. See recover.
@@ -2283,21 +2351,24 @@ func (s *walShard) replayState(data []byte, segID uint64) error {
 	voteWindow := binary.LittleEndian.Uint64(data[40:])
 
 	key := nodeKey{ShardID: shardID, ReplicaID: replicaID}
-	st := logdb.State{Term: term, Vote: vote, Commit: commit, VoteWindow: voteWindow}
-	rec := st
-	holdsVote := true
+	rec := logdb.State{Term: term, Vote: vote, Commit: commit, VoteWindow: voteWindow}
+	st := rec
 	if prev, ok := s.states[key]; ok {
 		// A log an earlier build wrote may hold a state that goes back after
-		// a newer one: keep the highest term with its vote, and the highest
-		// commit, never the last record alone.
-		st, holdsVote = hardstate.Merge(prev, st)
+		// a newer one: keep the highest term with the first vote cast in it,
+		// and the highest commit, never the last record alone.
+		st = hardstate.Merge(prev, rec)
 	}
 	s.states[key] = st
-	// Pin this segment for each part of the kept state the record holds, so
-	// post-recovery compaction does not delete the sole durable copy of it.
-	// A later record that goes back moves no pin for the part it lowers: its
-	// segment alone would replay the lower term.
-	s.setStateSegments(key, segID, holdsVote, rec.Commit == st.Commit, rec.VoteWindow == st.VoteWindow)
+	if s.replayLast == nil {
+		s.replayLast = make(map[nodeKey]logdb.State)
+	}
+	s.replayLast[key] = rec
+	// Pin the last record's segment. When the merged state is not that
+	// record, the open writes it as a new last record before the shard is
+	// used and the pin moves there (persistMergedStates); compaction cannot
+	// run before that.
+	s.setStateSegment(key, segID)
 	return nil
 }
 
@@ -5442,30 +5513,12 @@ var _ logdb.LogMemoryReporter = (*DB)(nil)
 // wins. Caller must hold s.mu and s.dataMu for writing, except on the
 // recover() path (see walShard).
 func (s *walShard) setStateSegment(key nodeKey, segID uint64) {
-	s.setStateSegments(key, segID, true, true, true)
-}
-
-// setStateSegments moves the pins of the parts of key's state that the
-// State record in segID holds: its term and vote, its commit, its vote
-// window (see metaSegments). Caller must hold s.mu and s.dataMu for
-// writing, except on the recover() path (see walShard).
-func (s *walShard) setStateSegments(key nodeKey, segID uint64, vote, commit, window bool) {
-	if !vote && !commit && !window {
-		return
-	}
 	if s.metaSegments == nil {
 		s.metaSegments = make(map[nodeKey]metaSegments)
 	}
 	m := s.metaSegments[key]
-	if vote {
-		m.state, m.hasState = segID, true
-	}
-	if commit {
-		m.stateCommit, m.hasStateCommit = segID, true
-	}
-	if window {
-		m.stateWindow, m.hasStateWindow = segID, true
-	}
+	m.state = segID
+	m.hasState = true
 	s.metaSegments[key] = m
 }
 
@@ -5526,14 +5579,6 @@ func (s *walShard) clearMetaSegmentPins(segID uint64) {
 			m.state = 0
 			m.hasState = false
 		}
-		if m.hasStateCommit && m.stateCommit == segID {
-			m.stateCommit = 0
-			m.hasStateCommit = false
-		}
-		if m.hasStateWindow && m.stateWindow == segID {
-			m.stateWindow = 0
-			m.hasStateWindow = false
-		}
 		if m.hasSnapshot && m.snapshot == segID {
 			m.snapshot = 0
 			m.hasSnapshot = false
@@ -5546,7 +5591,7 @@ func (s *walShard) clearMetaSegmentPins(segID uint64) {
 			m.compact = 0
 			m.hasCompact = false
 		}
-		if !m.hasState && !m.hasStateCommit && !m.hasStateWindow && !m.hasSnapshot && !m.hasBootstrap && !m.hasCompact {
+		if !m.hasState && !m.hasSnapshot && !m.hasBootstrap && !m.hasCompact {
 			delete(s.metaSegments, key)
 		} else {
 			s.metaSegments[key] = m
@@ -5575,12 +5620,6 @@ func (s *walShard) addMetaSegmentsToLive(liveSegments map[uint64]bool) {
 	for _, m := range s.metaSegments {
 		if m.hasState {
 			liveSegments[m.state] = true
-		}
-		if m.hasStateCommit {
-			liveSegments[m.stateCommit] = true
-		}
-		if m.hasStateWindow {
-			liveSegments[m.stateWindow] = true
 		}
 		if m.hasSnapshot {
 			liveSegments[m.snapshot] = true

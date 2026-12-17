@@ -216,7 +216,6 @@ func TestSaveStateRefusedFirstSaveKeepsConcurrentWrite(t *testing.T) {
 	}
 }
 
-
 // TestSaveStateRefusesLowerCommit checks that a hard state whose commit is
 // below the stored one is refused like a term or vote that goes back, and
 // leaves the stored state as it was.
