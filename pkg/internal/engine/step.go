@@ -1011,6 +1011,7 @@ func (w *stepWorker) enqueueForCommit(shardID uint64, node *Node, update proto.U
 		w.enqueuingNode = nil
 		return false
 	case <-w.stopC:
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		w.enqueuingNode = nil
 		return true
@@ -1422,6 +1423,7 @@ func (w *stepWorker) commitMemoryMode(node *Node, update proto.Update) bool {
 	case <-w.stopC:
 		// Shutdown drop: the entries are released here, not by a recovery.
 		w.memCommitted, w.memCommittedUpdate = nil, proto.Update{}
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		// Return the pooled committed-entries slice BEFORE the item:
 		// releaseApplyItem clears the update with a plain struct assignment, so
@@ -2098,6 +2100,7 @@ func (w *stepWorker) clearStepCommitPending() {
 		return
 	}
 	w.enqueuingNode = nil
+	discardCommitInFlight(node)
 	node.commitPending.Store(false)
 	if w.workSignal != nil {
 		w.workSignal.Notify(node.shardID)
