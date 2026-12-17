@@ -172,6 +172,11 @@ type ShardInfo struct {
 	// ShardNoLeader until ResumeShard; Term keeps its last published value.
 	Paused bool `json:"paused"`
 
+	// LogMemory is the bytes of this replica's log entries the log store
+	// holds in memory, as logdb.LogMemoryReporter reports them. It is 0 when
+	// the store does not report. Nothing is limited by it.
+	LogMemory uint64 `json:"log_memory"`
+
 	// Replicas reports how far each remote member has replicated, as this
 	// leader understands it: voters, observers (learners) and witnesses, each
 	// tagged with its Role. Callers that want voters only, for quorum or
