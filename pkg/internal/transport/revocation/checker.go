@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -852,7 +853,12 @@ func (c *Checker) isRevoked(cert, issuer *x509.Certificate, verified bool) (bool
 	revoked, err := c.dispatchMode(cert, issuer, issuerScope(issuer), serial)
 	if !verified {
 		// Matched only by AuthorityKeyId: the candidate's signature does
-		// not verify the leaf, so its CRL does not speak for the leaf.
+		// not verify the leaf, so its CRL does not speak for the leaf, and
+		// a candidate without a loaded CRL does not make the issuer known:
+		// the answer is the unresolved issuer's, not ErrNoCRLForIssuer.
+		if errors.Is(err, ErrNoCRLForIssuer) {
+			err = nil
+		}
 		return c.unresolvedIssuerResult(revoked, err)
 	}
 	return revoked, err
