@@ -139,7 +139,9 @@ connection rather than reporting "not revoked", in every mode including
 A CRL error means a not-found lookup cannot be trusted as "not revoked":
 `ErrCRLStale` (no fresh CRL is loaded) or `ErrNoCRLForIssuer` (CRL files are
 configured, but none of the loaded CRLs is signed by the leaf's issuer). Each
-issuer in the bundle that issues peer leaves needs its own CRL file. A serial
+issuer in the bundle that issues peer leaves needs its CRL loaded, as its own
+file or as another PEM block in a configured file. `CRLPaths` is fixed when
+the checker starts: `ReloadMTLS` does not add paths. A serial
 found on a loaded CRL is revoked in every mode, whatever the errors.
 
 | `Mode` | CRL error under enforcement | With `AllowSoftFail` |

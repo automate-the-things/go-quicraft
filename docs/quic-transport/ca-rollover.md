@@ -37,10 +37,13 @@ is step 2 on its own, using the current CA.
   session stays up while its leaf is good and is closed by the next 30-second
   sweep once its leaf is revoked. The dropped CA admits no new handshake. The
   checker releases it after the last such connection closes. In a mode that
-  consults CRLs, each issuer needs its own CRL file loaded: under enforcement
-  a leaf whose issuer signed none of the loaded CRLs is refused with
+  consults CRLs, each issuer needs its own CRL loaded: under enforcement a
+  leaf whose issuer signed none of the loaded CRLs is refused with
   `ErrNoCRLForIssuer`, and a live session of such a leaf is closed by the
-  next 30-second sweep.
+  next 30-second sweep. A running node reads only the `CRLPaths` it started
+  with: `ReloadMTLS` swaps the issuers, not the CRL paths, so a CRL written
+  to a new path is not read until the node restarts. A CRL file may hold
+  several PEM blocks, one per issuer.
 
 ## Procedure
 
@@ -49,11 +52,15 @@ Let `OLD` be the CA in use and `NEW` its replacement. Each step is applied to
 a step does not matter. Confirm after each node that `ReloadMTLS` returned
 nil, and after each step that the shard still commits.
 
-1. **Trust both.** Load `NEW`'s CRL file together with the bundle
-   `OLD + NEW`: add it to `CRLPaths`, then reload every node with its current
-   leaf and key and the CA bundle `OLD + NEW`. Without `NEW`'s CRL, a mode
-   that consults CRLs refuses `NEW`'s leaves under enforcement (see
-   Revocation above).
+1. **Trust both.** Reload every node with its current leaf and key and the
+   CA bundle `OLD + NEW`. In a mode that consults CRLs, then append `NEW`'s
+   signed CRL as a second PEM block to a CRL file the node already has in
+   `CRLPaths`, next to `OLD`'s. Wait for the node's next CRL poll
+   (`CheckInterval`) to log `CRL reloaded` for that file before step 2 starts.
+   Do not put `NEW`'s CRL at a new path: the running node does not read it,
+   and step 2 then refuses `NEW`'s leaves under enforcement (see Revocation
+   above). A new path takes effect only after a restart with it in
+   `CRLPaths`.
 2. **Rotate the leaves.** Have `NEW` issue a leaf for each node's **existing**
    key, with the same SANs. Reload every node with that leaf, its key, and
    still `OLD + NEW`.
