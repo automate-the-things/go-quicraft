@@ -101,33 +101,36 @@ func isShardRefusal(err error) bool {
 // refusalFor returns the shard refusal in err's tree that names shardID.
 // The tree is taken apart: a joined error (errors.Join, or a multiplexing
 // LogDB's) can refuse several shards, and each gets its own refusal, never
-// the joined error with the others' causes. It returns false when no
+// the joined error with the others' causes. It returns nil when no
 // refusal names shardID; a refusal that names no shard (zero, as a custom
 // LogDB may) names none.
-func refusalFor(err error, shardID uint64) (error, bool) {
+func refusalFor(err error, shardID uint64) error {
 	if err == nil || shardID == 0 {
-		return nil, false
+		return nil
 	}
 	if r, ok := err.(shardRefusal); ok {
-		return err, r.RefusedShard() == shardID
+		if r.RefusedShard() == shardID {
+			return err
+		}
+		return nil
 	}
 	switch u := err.(type) {
 	case interface{ Unwrap() []error }:
 		for _, c := range u.Unwrap() {
-			if r, ok := refusalFor(c, shardID); ok {
-				return r, true
+			if r := refusalFor(c, shardID); r != nil {
+				return r
 			}
 		}
 	case interface{ Unwrap() error }:
 		return refusalFor(u.Unwrap(), shardID)
 	}
-	return nil, false
+	return nil
 }
 
 // shardCause returns the cause a failed SaveState gives shardID: the
 // refusal in err that names it (refusalFor), else err.
 func shardCause(err error, shardID uint64) error {
-	if r, ok := refusalFor(err, shardID); ok {
+	if r := refusalFor(err, shardID); r != nil {
 		return r
 	}
 	return err
@@ -165,7 +168,7 @@ func (w *commitWorker) holdSealedBatch(batchErr error) bool {
 	// intact batch (takeOrderedMsgs reads it), then compact.
 	w.saveErrs = w.saveErrs[:0]
 	for i := range w.batch {
-		if cause, ok := refusalFor(batchErr, w.batch[i].ShardID); ok {
+		if cause := refusalFor(batchErr, w.batch[i].ShardID); cause != nil {
 			w.saveErrs = append(w.saveErrs, cause)
 			continue
 		}

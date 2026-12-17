@@ -934,6 +934,19 @@ func Open(dir string, opts ...Option) (*DB, error) {
 	}
 	db.retired = retired
 
+	if err := db.openShards(dir, o); err != nil {
+		releaseLock()
+		return nil, err
+	}
+	db.purgeRetired()
+
+	return db, nil
+}
+
+// openShards opens every WAL shard, then writes the merged state replay
+// found for each node before anything can compact. On a failure it closes
+// the shards it opened; the caller releases the directory lock.
+func (db *DB) openShards(dir string, o dbOptions) error {
 	for i := 0; i < DefaultShardCount; i++ {
 		shardDir := filepath.Join(dir, shardDirName(i))
 		shard, err := openWALShard(i, shardDir, o, o.barrier, o.metrics)
@@ -943,8 +956,7 @@ func Open(dir string, opts ...Option) (*DB, error) {
 			for j := 0; j < i; j++ {
 				db.shards[j].closeAfterFailedOpen()
 			}
-			releaseLock()
-			return nil, err
+			return err
 		}
 		shard.poison = db.poison
 		shard.diskMon = db.diskMon
@@ -957,13 +969,10 @@ func Open(dir string, opts ...Option) (*DB, error) {
 			for j := range db.shards {
 				db.shards[j].closeAfterFailedOpen()
 			}
-			releaseLock()
-			return nil, &DBOpenError{Dir: filepath.Join(dir, shardDirName(i)), Err: err}
+			return &DBOpenError{Dir: filepath.Join(dir, shardDirName(i)), Err: err}
 		}
 	}
-	db.purgeRetired()
-
-	return db, nil
+	return nil
 }
 
 // purgeRetired drops, from what replay rebuilt, every record of a replica the
