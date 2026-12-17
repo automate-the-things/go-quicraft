@@ -488,47 +488,30 @@ func (w *commitWorker) processBatch() {
 	// mode (logdb == nil), skip the conversion entirely to avoid
 	// allocating logdb.Entry slices and copying fields that will
 	// never be persisted.
-	var saveErr error
-	if w.logdb != nil {
-		w.logdbBuf, w.flatBuf = protoUpdatesToLogDBReuse(w.logdbBuf, w.flatBuf, w.batch)
-		for attempt := range saveStateMaxRetries {
-			saveErr = w.logdb.SaveState(w.logdbBuf)
-			if saveErr == nil {
-				break
-			}
-			// A sealed barrier will not unseal within the backoff; the
-			// hold below settles the batch instead.
-			if w.isSealedSaveErr(saveErr) {
-				break
-			}
-			if attempt < saveStateMaxRetries-1 {
-				if cancelled := w.retryWait(attempt); cancelled {
-					// Shutdown fired during the retry backoff. The batch
-					// was never persisted, so its committed entries will
-					// never reach the apply worker. Clear commitPending
-					// and fail pending proposals for every node in the
-					// batch before returning, mirroring the saveErr
-					// cleanup path below. Without this, callers block
-					// until their context deadline and the nodes are left
-					// stuck with commitPending=true.
-					w.failBatchSaveState(saveErr)
-					observe()
-					return
-				}
-			}
-		}
+	cancelled, saveErr := w.saveBatch()
+	if cancelled {
+		// Shutdown fired during the retry backoff. The batch was never
+		// persisted, so its committed entries will never reach the apply
+		// worker. Clear commitPending and fail pending proposals for every
+		// node in the batch before returning, mirroring the saveErr cleanup
+		// path below. Without this, callers block until their context
+		// deadline and the nodes are left stuck with commitPending=true.
+		w.failBatchSaveState(saveErr)
+		observe()
+		return
 	}
 
 	if saveErr != nil {
-		// A sealed refusal parks the refused shards and lets every update
-		// that persisted on its own carry on below (holdSealedBatch); any
-		// other failure fails the batch.
-		if !w.isSealedSaveErr(saveErr) {
+		// A sealed refusal parks the refused shards, and a shard refusal
+		// fails the refused shard; either way every update that persisted on
+		// its own carries on below (holdSealedBatch). Any other failure, or a
+		// shard refusal of a batch of one, fails the batch.
+		if !w.isSealedSaveErr(saveErr) && (!isShardRefusal(saveErr) || len(w.batch) == 1) {
 			w.failBatchSaveState(saveErr)
 			observe()
 			return
 		}
-		if !w.holdSealedBatch() {
+		if !w.holdSealedBatch(saveErr) {
 			w.batchUnpersisted = false
 			observe()
 			return
@@ -598,6 +581,31 @@ func (w *commitWorker) processBatch() {
 	}
 	observe()
 	w.clearBatch()
+}
+
+// saveBatch writes the batch to LogDB, retrying a failed SaveState with the
+// backoff schedule. It never retries the sealed barrier's refusal, which no
+// retry clears before the unseal, nor a shard's refused hard state, which is
+// refused again on any retry; processBatch settles both. cancelled reports
+// that shutdown fired during a backoff, with saveErr the last failure. In
+// memory mode (logdb == nil) nothing is converted or persisted.
+func (w *commitWorker) saveBatch() (cancelled bool, saveErr error) {
+	if w.logdb == nil {
+		return false, nil
+	}
+	w.logdbBuf, w.flatBuf = protoUpdatesToLogDBReuse(w.logdbBuf, w.flatBuf, w.batch)
+	for attempt := range saveStateMaxRetries {
+		saveErr = w.logdb.SaveState(w.logdbBuf)
+		if saveErr == nil || w.isSealedSaveErr(saveErr) || isShardRefusal(saveErr) {
+			return false, saveErr
+		}
+		if attempt < saveStateMaxRetries-1 {
+			if w.retryWait(attempt) {
+				return true, saveErr
+			}
+		}
+	}
+	return false, saveErr
 }
 
 // commitBatchItem commits one persisted batch update to its owning node and
@@ -950,10 +958,11 @@ func failBatchProposals(callback Callback, u proto.Update, err error) {
 // could acknowledge entries to the leader that were never persisted,
 // causing silent data loss on crash. Recovery is to unload and reload the
 // shard, reconstructing Raft state from the last consistent WAL
-// checkpoint.
+// checkpoint. Each shard fails with its own cause: the refusal in saveErr
+// that names it, else saveErr (shardCause).
 func (w *commitWorker) failBatchSaveState(saveErr error) {
 	for i, u := range w.batch {
-		w.failSaveState(w.batchNodes[i], u, saveErr)
+		w.failSaveState(w.batchNodes[i], u, shardCause(saveErr, u.ShardID))
 	}
 	w.clearBatch()
 }
@@ -1241,6 +1250,14 @@ func (w *commitWorker) executePiggyback(node *Node, piggyback proto.Update) bool
 			w.holdSealed(node, piggyback, w.orderedMsgSplitBuf)
 			return true
 		}
+		if saveErr != nil && isShardRefusal(saveErr) {
+			// The store refused this shard's hard state: no retry changes
+			// it, so the shard fails as a refused batch save does. Nothing
+			// is requeued and the step worker is not woken: the ordered
+			// messages are owed to the refused write and are dropped.
+			w.failSaveState(node, piggyback, shardCause(saveErr, piggyback.ShardID))
+			return true
+		}
 		if saveErr != nil {
 			// Terminal for this cycle, but SELF-HEALING — NOT a shard failure.
 			// The piggyback's entries were already fsynced by the batch that
@@ -1340,7 +1357,8 @@ func (w *commitWorker) executePiggyback(node *Node, piggyback proto.Update) bool
 // savePiggybackState persists the piggyback's hard state. It retries with the
 // same backoff schedule as the batch path — a transient fsync hiccup should
 // not give up on the first attempt — but never retries the sealed barrier's
-// refusal, which no retry can clear before the unseal.
+// refusal, which no retry can clear before the unseal, nor a refused hard
+// state (isShardRefusal), which no retry clears at all.
 func (w *commitWorker) savePiggybackState(piggyback *proto.Update) error {
 	stateUpdate := []logdb.Update{{
 		ShardID:   piggyback.ShardID,
@@ -1350,7 +1368,7 @@ func (w *commitWorker) savePiggybackState(piggyback *proto.Update) error {
 	var saveErr error
 	for attempt := range saveStateMaxRetries {
 		saveErr = w.logdb.SaveState(stateUpdate)
-		if saveErr == nil || w.isSealedSaveErr(saveErr) {
+		if saveErr == nil || w.isSealedSaveErr(saveErr) || isShardRefusal(saveErr) {
 			break
 		}
 		if attempt < saveStateMaxRetries-1 {
