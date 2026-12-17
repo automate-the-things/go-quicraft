@@ -373,6 +373,10 @@ func NewChecker(cfg Config, issuers ...*x509.Certificate) *Checker {
 // revocation status must stay checkable against the CA that issued them.
 // A retained issuer never resolves a new handshake (see IsRevokedUnder); it is
 // released by PruneRetainedIssuers once no live leaf needs it.
+// setIssuersPublishHook, when set by a test, runs inside SetIssuers just
+// before the issuer sets are published. It is nil in production.
+var setIssuersPublishHook func()
+
 func (c *Checker) SetIssuers(issuers ...*x509.Certificate) {
 	kept := make([]*x509.Certificate, 0, len(issuers))
 	for _, issuer := range issuers {
@@ -392,6 +396,9 @@ func (c *Checker) SetIssuers(issuers ...*x509.Certificate) {
 		}
 	}
 	c.issuers.Store(&kept)
+	if setIssuersPublishHook != nil {
+		setIssuersPublishHook()
+	}
 	c.retained.Store(&retained)
 }
 
