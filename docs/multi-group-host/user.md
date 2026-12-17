@@ -615,7 +615,8 @@ To restore onto a host:
 An import refuses an artifact that is not newer than the shard's current
 snapshot, a destination directory that already exists, and an artifact with a
 damaged or missing trailer. Artifacts exported by older builds have no trailer;
-export them again.
+export them again. An import made with an earlier build and not yet started is
+done again with this build, on an empty directory.
 
 If a shard has permanently lost a majority of its voters, follow the
 [quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum).
