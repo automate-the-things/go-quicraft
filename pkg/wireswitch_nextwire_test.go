@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -67,6 +68,10 @@ type nextWireCluster struct {
 	nodes  []*nextWireNode
 	ids    map[uint64]string
 	create func(shardID, replicaID uint64) interface{}
+
+	// afterRestart, when set, runs in rollingUpgrade once replica i is back
+	// on the next build, before the phase's checkpoint proposal.
+	afterRestart func(i int)
 
 	// mu guards every node's host field against the background writer; only
 	// the test goroutine writes it.
@@ -217,11 +222,22 @@ func TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts(t *testing.T) {
 		c.startShard(i)
 	}
 	w := c.startWriter()
+	// The writer must make progress after every restart, not only before the
+	// first: an upgrade that stalls writes until the end would pass otherwise.
+	c.afterRestart = func(i int) {
+		base := w.count()
+		if !waitUntil(20*time.Second, func() bool { return w.count() > base }) {
+			t.Fatalf("the writer had no write acknowledged after replica %d restarted on the next build (%d before)", i+1, base)
+		}
+	}
 	c.rollingUpgrade()
 	acked := w.stop()
 	if len(acked) == 0 {
 		t.Fatal("the writer had no write acknowledged during the upgrade")
 	}
+	// rollingUpgrade's checkpoint proposals were acknowledged too: every
+	// replica must hold them as well as the writer's keys.
+	acked = append(acked, "before", "mixed-0", "mixed-1", "after-0", "after-1", "after-2")
 	for i, n := range c.nodes {
 		var missing []string
 		if !waitUntil(30*time.Second, func() bool {
@@ -251,6 +267,9 @@ func (c *nextWireCluster) rollingUpgrade() {
 	previous := proto.WireVersion
 	for i := range 2 {
 		c.upgrade(i)
+		if c.afterRestart != nil {
+			c.afterRestart(i)
+		}
 		c.propose(fmt.Sprintf("mixed-%d", i))
 		// Kept: the absence of a switch in this window is the behaviour under test.
 		// Give an upgraded leader time to see every advertisement and, if it
@@ -266,6 +285,9 @@ func (c *nextWireCluster) rollingUpgrade() {
 	}
 
 	c.upgrade(2)
+	if c.afterRestart != nil {
+		c.afterRestart(2)
+	}
 	target := proto.WireVersion + 1
 	if !waitUntil(30*time.Second, func() bool {
 		v, ok := c.committed()
@@ -351,7 +373,16 @@ var _ sm.StateMachine = (*nextWireKeySM)(nil)
 type nextWireWriter struct {
 	done  chan struct{}
 	ended chan struct{}
+
+	mu    sync.Mutex // guards acked while the writer runs
 	acked []string
+}
+
+// count is the number of writes acknowledged so far.
+func (w *nextWireWriter) count() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.acked)
 }
 
 func (c *nextWireCluster) startWriter() *nextWireWriter {
@@ -382,7 +413,9 @@ func (c *nextWireCluster) startWriter() *nextWireWriter {
 				_, err = h.SyncPropose(ctx, nextWireShard, []byte(key))
 				cancel()
 				if err == nil {
+					w.mu.Lock()
 					w.acked = append(w.acked, key)
+					w.mu.Unlock()
 				}
 				break
 			}
@@ -396,5 +429,7 @@ func (c *nextWireCluster) startWriter() *nextWireWriter {
 func (w *nextWireWriter) stop() []string {
 	close(w.done)
 	<-w.ended
-	return w.acked
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.acked)
 }
