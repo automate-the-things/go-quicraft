@@ -1222,18 +1222,21 @@ func (r *raft) becomeLeader() error {
 	for _, rm := range r.remotes {
 		rm.match = 0
 		rm.becomeProbe()
+		rm.resetSnapshotProbe() // a retry belongs to the term that owed it
 		rm.next = lastIdx + 1
 		rm.setNotActive()
 	}
 	for _, rm := range r.observers {
 		rm.match = 0
 		rm.becomeProbe()
+		rm.resetSnapshotProbe() // a retry belongs to the term that owed it
 		rm.next = lastIdx + 1
 		rm.setNotActive()
 	}
 	for _, wm := range r.witnesses {
 		wm.match = 0
 		wm.becomeProbe()
+		wm.resetSnapshotProbe() // a retry belongs to the term that owed it
 		wm.next = lastIdx + 1
 		wm.setNotActive()
 	}
@@ -3097,9 +3100,13 @@ func (r *raft) sendAppend(to uint64) {
 		}
 		if rm.state == remoteProbe {
 			rm.probeSent = true
-			// The first probe after a snapshot's wait expired starts the
-			// retry timer (see remote.armSnapshotProbe).
-			rm.armSnapshotProbe(snapshotAckWaitMultiplier * r.electionTimeout)
+			// The first probe after a snapshot starts the retry timer (see
+			// remote.armSnapshotProbe).
+			last := prevLogIndex
+			if len(entries) > 0 {
+				last = entries[len(entries)-1].Index
+			}
+			rm.armSnapshotProbe(prevLogIndex, last, snapshotAckWaitMultiplier*r.electionTimeout)
 		}
 		return
 	}
@@ -3174,9 +3181,13 @@ func (r *raft) sendWitnessAppend(to uint64) {
 		}
 		if rm.state == remoteProbe {
 			rm.probeSent = true
-			// The first probe after a snapshot's wait expired starts the
-			// retry timer (see remote.armSnapshotProbe).
-			rm.armSnapshotProbe(snapshotAckWaitMultiplier * r.electionTimeout)
+			// The first probe after a snapshot starts the retry timer (see
+			// remote.armSnapshotProbe).
+			last := prevLogIndex
+			if len(entries) > 0 {
+				last = entries[len(entries)-1].Index
+			}
+			rm.armSnapshotProbe(prevLogIndex, last, snapshotAckWaitMultiplier*r.electionTimeout)
 		}
 		return
 	}
@@ -3536,14 +3547,13 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 		return nil
 	}
 
-	// Success. It answers the probe after a snapshot (see
-	// remote.armSnapshotProbe) only at or above the index that probe checks;
-	// one below it answers an earlier append, so it only records the match
-	// and leaves the probe outstanding and the retry timer armed.
-	answers := rm.answersSnapshotProbe(msg.LogIndex)
-	if answers {
-		rm.snapshotProbeAnswered()
-	}
+	// Success. While the retry after a snapshot is owed or armed (see
+	// remote.armSnapshotProbe), only an acknowledgement past the entry the
+	// probe checks, covering the entries it carried, disarms it; one that
+	// cannot be told from the answer to an earlier append (or to the
+	// snapshot) records the match only and leaves the probe outstanding and
+	// the retry timer armed (remote.snapshotProbeAck).
+	answers := rm.snapshotProbeAck(msg.LogIndex)
 	updated := rm.update(msg.LogIndex)
 	if answers {
 		rm.respondedTo()
@@ -4320,9 +4330,10 @@ func (r *raft) handleSnapshotStatus(msg proto.Message) error {
 // send — resumes. Called once per leader tick, before any quiesce
 // early-return.
 //
-// The first probe sent after an expired wait is watched for the same
-// interval: the peer is marked as owing the timer here (remote.oweSnapshotProbe)
-// and sendAppend / sendWitnessAppend arm it when that probe is sent
+// The first probe sent after a snapshot ends (its wait expired here, or the
+// follower acknowledged it) is watched for the same interval: leaving snapshot
+// marks the peer as owing the timer (remote.oweSnapshotProbe) and sendAppend /
+// sendWitnessAppend arm it when that probe is sent
 // (remote.armSnapshotProbe), so a quiesced leader that sends no probe sends no
 // snapshot again either. A follower that refused the snapshot because it
 // cannot read its term at the snapshot's index cannot answer that probe, and
@@ -4348,10 +4359,10 @@ func (r *raft) tickSnapshotWaits() {
 					"peer", id,
 					"snapshot_index", rm.snapshotIndex,
 				)
+				// becomeProbe owes the retry timer; it starts at the
+				// first probe sent, not here: a quiesced leader may send
+				// none.
 				rm.becomeProbe()
-				// The retry timer starts at the first probe sent, not
-				// here: a quiesced leader may send none.
-				rm.oweSnapshotProbe()
 			}
 		}
 	}
