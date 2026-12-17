@@ -237,15 +237,26 @@ func newReleaseFixture(t *testing.T, withRemote bool) *releaseFixture {
 	// its requirement of the parent. Once a non-alpha release tag exists the
 	// release and release-candidate targets run the wire version gate, so
 	// scripts/check-wire-version.sh and the wire layout golden it compares
-	// come along too.
-	for _, sub := range []string{"scripts", "contrib/dragonboat", "pkg/proto/testdata"} {
+	// come along too. release-candidate also runs the two-build upgrade test
+	// (#1512): test/upgrade/previous-candidate.sh comes along, and the
+	// fixture's own go.mod, stub test/upgrade/build.sh and trivial passing
+	// test/upgrade package stand in for the node build, so a candidate whose
+	// selector finds an earlier tag passes the gate quickly.
+	for _, sub := range []string{"scripts", "contrib/dragonboat", "pkg/proto/testdata", "test/upgrade"} {
 		if err := os.MkdirAll(filepath.Join(f.dir, sub), 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", sub, err)
 		}
 	}
-	for _, name := range []string{"Makefile", "VERSION", "CHANGELOG.md", "scripts/tool-pins.sh", "contrib/dragonboat/go.mod", "scripts/check-wire-version.sh", "pkg/proto/testdata/wire_layout.golden"} {
+	for _, name := range []string{"Makefile", "VERSION", "CHANGELOG.md", "scripts/tool-pins.sh", "contrib/dragonboat/go.mod", "scripts/check-wire-version.sh", "pkg/proto/testdata/wire_layout.golden", "test/upgrade/previous-candidate.sh"} {
 		writeFile(t, filepath.Join(f.dir, name), readFile(t, filepath.Join(repoRoot, name)), 0o644)
 	}
+	writeFile(t, filepath.Join(f.dir, "go.mod"), "module example.invalid/fixture\n\ngo 1.21\n", 0o644)
+	writeFile(t, filepath.Join(f.dir, "test/upgrade/build.sh"),
+		"#!/usr/bin/env bash\n# Fixture stub: the upgrade source must resolve; no node is built.\n"+
+			"git rev-parse -q --verify \"$1^{commit}\" >/dev/null || { echo \"stub build.sh: $1 does not resolve\" >&2; exit 1; }\n"+
+			"echo UPGRADE_FIXTURE_FROM=\"$1\"\n", 0o755)
+	writeFile(t, filepath.Join(f.dir, "test/upgrade/fixture_test.go"),
+		"package upgrade\n\nimport \"testing\"\n\nfunc TestFixture(t *testing.T) {}\n", 0o644)
 	f.release = bumpPatch("v" + strings.TrimSpace(f.version()))
 	appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"),
 		"\n## ["+strings.TrimPrefix(f.release, "v")+"] - 2026-01-01\n\n- fixture\n")
@@ -594,23 +605,27 @@ func TestReleaseCandidateCutsAnRcTag(t *testing.T) {
 	f.signWith(maintainer, key, true, true)
 	signers := writeSigners(t, maintainer+" "+pub)
 
-	f.pushWireBaseline("v0.9.4")
+	f.pushUpgradeBaseline()
 
-	const rc = "v0.9.5-rc.2"
-	appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n")
-	f.git("add", "CHANGELOG.md")
+	const rc = "v1.9.5-rc.2"
+	appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), "\n## [1.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n")
+	writeFile(t, filepath.Join(f.dir, "test/upgrade/fixture_test.go"), upgradeEnvProbe, 0o644)
+	f.git("add", "CHANGELOG.md", "test/upgrade/fixture_test.go")
 	f.git("commit", "-qm", "changelog for the candidate")
 
 	run := func(version string) (string, error) {
 		f.pushMain()
-		return f.make("release-candidate", "VERSION="+version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
+		return f.make("release-candidate", append([]string{"VERSION=" + version, "RELEASE_REMOTE=" + fixtureRemote, "RELEASE_ALLOWED_SIGNERS=" + signers}, upgradeLeaks...)...)
 	}
 
 	if out, err := run(rc); err != nil {
 		t.Fatalf("release-candidate refused %s: %v\n%s", rc, err, out)
+	} else {
+		requireUpgradeFrom(t, out)
+		requireUpgradeIsolated(t, f, out)
 	}
-	if got := f.version(); got != "0.9.5-rc.2\n" {
-		t.Errorf("VERSION = %q, want %q (unprefixed)", got, "0.9.5-rc.2\n")
+	if got := f.version(); got != "1.9.5-rc.2\n" {
+		t.Errorf("VERSION = %q, want %q (unprefixed)", got, "1.9.5-rc.2\n")
 	}
 	refs := f.remoteRefs()
 	for _, want := range []string{"refs/heads/main", "refs/tags/" + rc, "refs/tags/test/performance/" + rc, "refs/tags/contrib/dragonboat/" + rc} {
@@ -715,7 +730,7 @@ func TestReleaseRefusesALocalMainTheRemoteDoesNotHold(t *testing.T) {
 				f := newReleaseFixture(t, true)
 				f.signWith(maintainer, key, true, true)
 				signers := writeSigners(t, maintainer+" "+pub)
-				f.pushWireBaseline("v0.9.4")
+				f.pushUpgradeBaseline()
 				if !emptyRemote {
 					f.git("push", "-q", f.remote, "refs/heads/main:refs/heads/main")
 				}
