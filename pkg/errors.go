@@ -1413,6 +1413,27 @@ func (e *WireVersionMismatchError) Is(target error) bool {
 	return target == proto.ErrUnsupportedVersion
 }
 
+// ErrNextWireWindowOutsideTest is the sentinel for
+// NextWireWindowOutsideTestError. Use errors.Is to match.
+var ErrNextWireWindowOutsideTest = &NextWireWindowOutsideTestError{}
+
+// NextWireWindowOutsideTestError is returned by NewHost when
+// WithNextWireWindow is given in a binary that is not a test binary. The
+// option emulates the next build's wire window, which a release binary
+// never runs, so it is allowed only under `go test`.
+type NextWireWindowOutsideTestError struct{}
+
+// Error returns a human-readable description naming the option.
+func (e *NextWireWindowOutsideTestError) Error() string {
+	return "quicraft: WithNextWireWindow is allowed only in test binaries; it emulates the next build's wire window"
+}
+
+// Is reports whether target matches this error type.
+func (e *NextWireWindowOutsideTestError) Is(target error) bool {
+	_, ok := target.(*NextWireWindowOutsideTestError)
+	return ok
+}
+
 // NonVotingRoleInMembersError is returned by Host.StartShard when the local
 // replica is configured as a witness (Config.IsWitness) or an observer
 // (Config.IsObserver) and also appears in the initial members map.
@@ -1555,6 +1576,37 @@ func (e *ImportMembershipInvalidError) Error() string {
 // Is reports whether target matches the sentinel ErrImportMembershipInvalid.
 func (e *ImportMembershipInvalidError) Is(target error) bool {
 	return target == ErrImportMembershipInvalid
+}
+
+// ImportWireVersionError is returned by Host.ImportSnapshot when the
+// artifact's membership commits the shard to a wire version outside the
+// importing host's wire window (Host.WireWindow). The import is refused
+// before anything is staged: accepted, it would replace the shard's snapshot
+// and advance its log floor, and the next StartShard would then fail because
+// this build cannot rejoin a shard switched past its window.
+//
+// errors.Is(err, proto.ErrUnsupportedVersion) is true.
+type ImportWireVersionError struct {
+	// ShardID is the shard the refused import targets.
+	ShardID uint64
+	// ReplicaID is the replica the refused import targets.
+	ReplicaID uint64
+	// WireVersion is the version the artifact's membership commits.
+	WireVersion uint64
+	// Local is the importing host's wire window.
+	Local proto.WireWindow
+}
+
+// Error names the artifact's version and the host's window.
+func (e *ImportWireVersionError) Error() string {
+	return fmt.Sprintf("quicraft: shard %d replica %d: snapshot import refused: the artifact "+
+		"commits wire version %d, outside this host's wire window {current %d, previous %d}",
+		e.ShardID, e.ReplicaID, e.WireVersion, e.Local.Current, e.Local.Previous)
+}
+
+// Is reports whether target is proto.ErrUnsupportedVersion.
+func (e *ImportWireVersionError) Is(target error) bool {
+	return target == proto.ErrUnsupportedVersion
 }
 
 // ErrImportDataDirMismatch is the sentinel for *ImportDataDirMismatchError.

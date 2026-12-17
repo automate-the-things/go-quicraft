@@ -35,6 +35,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
@@ -215,6 +216,9 @@ type hostOptions struct {
 	fsys              snapshotFS
 	// wire is the host's wire window; zero means transport.DefaultWireWindow.
 	wire transport.WireWindow
+	// nextWireWindow is set by WithNextWireWindow; NewHost refuses it
+	// outside a test binary.
+	nextWireWindow bool
 	// wireSwitchFault, when set, is consulted before each wire-version switch
 	// proposal and refuses it with the error it returns. Only tests set it.
 	wireSwitchFault func() error
@@ -386,6 +390,28 @@ func WithoutTransport() HostOption {
 func withWireWindow(w transport.WireWindow) HostOption {
 	return func(o *hostOptions) {
 		o.wire = w
+	}
+}
+
+// isTestBinary reports whether this process is a test binary. A variable so
+// a test can take the release-binary path of NewHost.
+var isTestBinary = testing.Testing
+
+// WithNextWireWindow starts the host on the wire window the next build will
+// run: current version WireVersion+1 with this build's version as previous,
+// for the batch and the frame header alike. It emulates the next release in
+// one process, so an embedder can test a mixed-version cluster and its
+// refusal of a peer outside the window. It is for tests only: NewHost
+// refuses it with *NextWireWindowOutsideTestError (errors.Is
+// ErrNextWireWindowOutsideTest) in a binary that is not a test binary.
+func WithNextWireWindow() HostOption {
+	return func(o *hostOptions) {
+		o.wire = transport.WireWindow{
+			Proto:         proto.WireWindow{Current: proto.WireVersion + 1, Previous: proto.WireVersion},
+			FrameCurrent:  transport.WireVersion + 1,
+			FramePrevious: transport.WireVersion,
+		}
+		o.nextWireWindow = true
 	}
 }
 
@@ -4024,6 +4050,12 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	options := &hostOptions{}
 	for _, opt := range opts {
 		opt(options)
+	}
+
+	// The next build's wire window exists for tests only. Checked before
+	// anything touches the disk, so a refused host leaves no directories.
+	if options.nextWireWindow && !isTestBinary() {
+		return nil, ErrNextWireWindowOutsideTest
 	}
 
 	// At-rest encryption is a decision the caller states, never one it
@@ -8987,6 +9019,43 @@ func WithImportMemberIdentities(identities map[uint64]string) ImportOption {
 //
 // Split out of ImportSnapshot only to keep that function under the cyclomatic
 // limit; it sits at the threshold and this was the branch that tipped it.
+// importRecoveredMembership resolves the membership an import records
+// (importMembershipFor) and refuses the two values this host could not run
+// the shard on afterwards:
+//
+//   - the importing replica's own committed identity must be this host's, for
+//     the same reason StartShard checks its own entry: a wrong value here is
+//     persisted and every peer refuses this replica afterwards, and
+//   - a committed wire version outside this host's wire window is refused with
+//     *ImportWireVersionError: StartShard refuses a shard switched past the
+//     window, so the import would replace the snapshot and advance the log
+//     floor of a shard that then never starts.
+func (h *Host) importRecoveredMembership(
+	shardID, replicaID uint64,
+	artifact proto.Membership,
+	opts []ImportOption,
+) (proto.Membership, error) {
+	ms, err := importMembershipFor(shardID, replicaID, artifact, opts, h.transport != nil)
+	if err != nil {
+		return proto.Membership{}, err
+	}
+	if own := h.NodeIdentity(); own != "" {
+		if self := ms.Identities[replicaID]; self != "" && self != own {
+			return proto.Membership{}, &ImportMembershipInvalidError{
+				ShardID: shardID, ReplicaID: replicaID,
+				Reason: "the importing replica's identity in the membership is not this " +
+					"host's (Host.NodeIdentity); peers would refuse every message it sends",
+			}
+		}
+	}
+	if v, w := ms.WireVersion, h.WireWindow(); v != 0 && !w.Accepts(v) {
+		return proto.Membership{}, &ImportWireVersionError{
+			ShardID: shardID, ReplicaID: replicaID, WireVersion: v, Local: w,
+		}
+	}
+	return ms, nil
+}
+
 func importMembershipFor(
 	shardID, replicaID uint64,
 	artifact proto.Membership,
@@ -9391,22 +9460,9 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	// staged. A rejected override is an operator typo in a disaster-recovery
 	// runbook, and the operator should learn that without first having a
 	// partially written snapshot tree to reason about.
-	recoveredMembership, err := importMembershipFor(shardID, replicaID, header.Membership, opts,
-		h.transport != nil)
+	recoveredMembership, err := h.importRecoveredMembership(shardID, replicaID, header.Membership, opts)
 	if err != nil {
 		return err
-	}
-	// The importing replica's own committed identity must be this host's, for
-	// the same reason StartShard checks its own entry: a wrong value here is
-	// persisted and every peer refuses this replica afterwards.
-	if own := h.NodeIdentity(); own != "" {
-		if self := recoveredMembership.Identities[replicaID]; self != "" && self != own {
-			return &ImportMembershipInvalidError{
-				ShardID: shardID, ReplicaID: replicaID,
-				Reason: "the importing replica's identity in the membership is not this " +
-					"host's (Host.NodeIdentity); peers would refuse every message it sends",
-			}
-		}
 	}
 
 	// Serialise imports for this shard. Everything from here on reasons about

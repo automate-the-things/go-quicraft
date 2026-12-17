@@ -64,19 +64,41 @@ shim. Pin an exact version and upgrade deliberately.
 - A future v2+ line takes the `/v2` module path suffix; the release workflow
   refuses a v2+ tag without it.
 
-## Format versions are pinned until the first production release
+## Format versioning
 
-Every wire and persisted format version is pinned at its current value for the
-whole pre-release period: 1 for every version number except the exported
-artifact header and the sealed-state MAC, which are pinned at 2. Every decoder
-gates on exact equality.
+<a id="format-versions-are-pinned-until-the-first-production-release"></a>
 
-- A layout change is made in place. The number does not move.
+This is the one statement of the versioning rule for every wire and persisted
+format. Every other text links here instead of restating it.
+
+- **The wire version moves with its layout since v1.0.0-rc.1.** A release whose
+  diff changes the layout of any type reachable from `MessageBatch` or
+  `SnapshotChunk` bumps `proto.WireVersion` and sets `proto.PreviousWireVersion`
+  to the value it replaced. `scripts/check-wire-version.sh` refuses a release
+  whose wire layout moved while the version did not.
+- **Disk formats may change until v1.0.0 and are frozen by it.**
+  `scripts/check-disk-format.sh` compares the golden fixture of every persisted
+  layout ([the pinned layouts](engineering.md#pinned-layouts-and-their-golden-fixtures))
+  with the last release's; from v1.0.0 on, any change fails the release.
+- **Before v1.0.0, a changed disk layout keeps the old fixture.** The last
+  release's bytes stay beside the new fixture and a test reads them; the disk
+  gate refuses a change without both.
+- **From v1.0.0-rc.2 on, the next candidate reads what the last one wrote.**
+  The disk gate holds every candidate to it, so an operator upgrading from the
+  release immediately before keeps every node's data directories
+  ([upgrade path](user.md#upgrade-path)); only a skipped candidate, or a
+  release before v1.0.0-rc.2, can require a wipe, and its notes say so.
+
+Until v1.0.0 the persisted version numbers do not move: 1 for every version
+number except the exported artifact header and the sealed-state MAC, which are
+2. Every decoder gates on exact equality.
+
+- A disk layout change before v1.0.0 is made in place. The number does not
+  move.
 - Every consuming repository is updated in lockstep to read and write the new
   layout.
-- Development clusters are wiped and re-synced, never migrated. There is no
-  dual-read path and no legacy decode case, because no deployed data or peer is
-  promised to stay readable.
+- Data that no rule above keeps readable is not migrated: development clusters
+  holding it are wiped and re-synced.
 - When a layout change must stay detectable, the record's payload-type byte is
   retired and the next free byte allocated. A retired byte is never reallocated,
   so a stale record falls through to the standard `ErrUnknownPayloadType`.
@@ -84,16 +106,16 @@ gates on exact equality.
   every stale layout is the same.
 - A new message type extends the type range in place, as `LeaderExec` (28) and
   `LeaderExecResp` (29) did in 0.21.0-rc.1. It changes no version number.
-- Version numbers start incrementing at 1.0. From then a bump means a decoder
+- Persisted version numbers start incrementing at 1.0. From then a bump means a decoder
   that reads the old layout, a migration story, and a supported window.
 
-The consequence: **two binaries built from different pre-release commits may be
+The consequence: **two binaries built from different unreleased commits may be
 mutually unreadable while both stamp the same version.** Mixing them over the
 wire or over a data directory is unsupported, and the failure is a decode or
 recovery error rather than a version mismatch that names itself. Build every
 node, and every consuming repository, from the same commit.
 
-The version byte is kept even though its value never moves, because it is what
+The version byte is kept even while its value does not move, because it is what
 makes the 1.0 bump possible. A format with no in-band discriminator cannot be
 superseded, and refusing anything but the pinned value turns some commit skews
 into a clean refusal instead of fields read at the wrong offsets.
@@ -209,18 +231,19 @@ go-quicraft sits directly above go-enclave, so a break here starts the walk:
 
 ### Format versions start moving
 
-The pinning rule above ends when v1 ships. Until the first stable production
-v1 release, every format version stays at its current value, and none moves
-without the owner's explicit approval, asked for and granted each time
-([CLAUDE.md](../../CLAUDE.md)). The constants this governs are those in
-[engineering.md](engineering.md#version-discriminators): `proto.WireVersion`,
+When each version moves is the [format versioning](#format-versioning) rule;
+this section names the constants it governs, those in
+[engineering.md](engineering.md#version-discriminators). `proto.WireVersion`
+already moves: since v1.0.0-rc.1 a release that changes the wire layout bumps
+it, and the supremum rule ([above](#the-transport-version-is-a-supremum))
+applies to every such bump. The persisted version numbers stay at their
+current values until v1.0.0, and none moves without the owner's explicit
+approval, asked for and granted each time ([CLAUDE.md](../../CLAUDE.md)):
 `transport.WireVersion`, the `Membership` section version and `waldb`
 `membershipSectionVersion`, `walFormatVersion` (the `WALFORMAT` marker),
 `snapshotMetaVersion`, `snapshotArtifactVersion`, and the sealed root key
-versions and `sealedStateMACVersion`. After v1 the version numbers start
-incrementing, and the supremum rule for `proto.WireVersion`
-([above](#the-transport-version-is-a-supremum)) takes effect. The first
-post-1.0 bump of any of them is still the owner's to approve.
+versions and `sealedStateMACVersion`. After v1.0.0 they start incrementing;
+the first post-1.0 bump of any of them is still the owner's to approve.
 
 ### Migration discipline
 
@@ -461,7 +484,8 @@ The procedure is in [user.md](user.md#bootstrapping-and-growing-a-cluster).
 
 ## What this does not do
 
-- No rolling upgrade: a new node and an old node never exchange traffic.
+- No rolling upgrade before v1.0.0: a new node and an old node never exchange
+  traffic. Which data a new build reads is [Format versioning](#format-versioning).
 - No downgrade at any boundary.
 - No migration of a data directory, by any tool. `waldb.Reencrypt` changes the
   barrier a WAL is encrypted under; it is not a format migration.
