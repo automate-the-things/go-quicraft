@@ -210,3 +210,51 @@ func TestImportSnapshot_ArtifactMembershipIsNotAMemberList(t *testing.T) {
 		t.Fatalf("ImportSnapshot without WithImportMembership: %v", err)
 	}
 }
+
+// TestImportSnapshot_NewMemberListCheckedIsStored checks that the member list
+// the one-replica rule is asked of is the list the import records: the
+// options are resolved once, so an option that would yield a different list
+// on a later application cannot have one list checked and another stored.
+func TestImportSnapshot_NewMemberListCheckedIsStored(t *testing.T) {
+	f := newMemberListFixture(t, 1)
+	before := f.record(t)
+	one := map[uint64]string{memberListReplica: memberListAddr}
+	three := map[uint64]string{
+		memberListReplica: memberListAddr,
+		2:                 "127.0.0.1:5001",
+		3:                 "127.0.0.1:5002",
+	}
+	applied := 0
+	shifting := ImportOption(func(o *importOptions) {
+		applied++
+		list := one
+		if applied == 1 {
+			list = three
+		}
+		WithImportMembership(list)(o)
+	})
+
+	err := f.h.ImportSnapshot(context.Background(), memberListShard,
+		bytes.NewReader(memberListArtifact(t)), shifting)
+
+	if err != nil {
+		if !errors.Is(err, ErrImportMembershipUnsafe) {
+			t.Fatalf("ImportSnapshot = %v, want nil or ErrImportMembershipUnsafe", err)
+		}
+		if after := f.record(t); !reflect.DeepEqual(after, before) {
+			t.Fatalf("refused import wrote: %+v, was %+v", after, before)
+		}
+	} else {
+		ss, err := f.db.GetSnapshot(memberListShard, memberListReplica)
+		if err != nil {
+			t.Fatalf("GetSnapshot: %v", err)
+		}
+		if len(ss.Membership.Addresses) != 1 {
+			t.Fatalf("stored member list %v is not the one-replica list that was checked",
+				ss.Membership.Addresses)
+		}
+	}
+	if applied != 1 {
+		t.Fatalf("the import options were applied %d times, want once", applied)
+	}
+}
