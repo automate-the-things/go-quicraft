@@ -18,3 +18,8 @@
   replicas. The runbook states this rule before its procedure, and its last
   step names the identity of every member in each joining replica's
   `Config.MemberIdentities`.
+- host: a replica caught up by InstallSnapshot alone, with no entry past the
+  snapshot, answers linearizable reads (#1556). Recovering a snapshot now moves
+  the host's applied index to the snapshot's and completes the reads it
+  satisfies; before, `SyncGetShardMembership` and `SyncRead` on such a replica
+  waited to their deadline until the next entry applied.
