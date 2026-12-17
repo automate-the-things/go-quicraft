@@ -21,12 +21,6 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 )
 
-// plainLogStore hides every optional interface of the wrapped LogDB, so a
-// host over it has no LogMemoryReporter and installs no log-memory source.
-type plainLogStore struct {
-	logdb.LogDB
-}
-
 // TestHostClose_LogMemorySourceOwnedByInstallingHost: hosts sharing one
 // collector each clear only the log-memory source they installed.
 func TestHostClose_LogMemorySourceOwnedByInstallingHost(t *testing.T) {
