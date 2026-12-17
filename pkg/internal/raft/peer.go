@@ -258,18 +258,21 @@ type Peer struct {
 	// folds again once.
 	foldRequested atomic.Bool
 
-	// configFoldReadFailed is true while the fold's last read of the log
-	// failed and no later read has succeeded. A heartbeat folds again only
+	// configFoldReadFailed is set when a fold read of the log fails and
+	// cleared only when the fold marker reaches processed, so a good read
+	// that stops below it (a stall or a capped pass) keeps it set. A heartbeat folds again only
 	// then: a marker that merely trails the commit index until the next
 	// commit batch is not behind. Step worker only.
 	configFoldReadFailed bool
 
 	// commitInFlight is true from a GetUpdate or GetPiggybackUpdate that
 	// hands out committed entries until the Commit that takes them advances
-	// processed. The batch in flight starts at processed+1, so while it is set
-	// retryConfigFold folds no further than processed: the batch is folded by
-	// its own Commit. An update that is never committed leaves it set, which
-	// only keeps the retry at the delivered index.
+	// processed, or until the engine drops the update before Commit
+	// (DiscardCommitInFlight, where it clears commitPending). The batch in
+	// flight starts at processed+1. No fold path goes past processed whether
+	// it is set or not (retryConfigFold, resolveStaleStartupConfig): the batch
+	// is folded by its own Commit. The campaign gate reports it when it
+	// refuses a campaign whose voting set waits on that Commit.
 	commitInFlight bool
 }
 
@@ -653,22 +656,29 @@ func (p *Peer) RequestConfigFold() {
 	p.foldRequested.Store(true)
 }
 
-// retryConfigFold folds again up to the commit index, or while a batch is in
-// flight up to the index already delivered to Commit, when the fold marker is
-// below it, as the campaign gate does: one pass that stops at the first entry
-// it cannot read. Called from the step worker only, on a heartbeat after a
-// failed read (configFoldReadFailed) and on a requested Tick, so reads never overlap and a store that keeps failing costs
-// one read per heartbeat. A configuration fault found on the way is stored, so
-// the engine fails the shard.
+// DiscardCommitInFlight records that the update a GetUpdate or
+// GetPiggybackUpdate handed out will not reach Commit: the engine dropped it
+// (an unloaded or stopped incarnation, a failed save, a shutdown, a panic, a
+// sealed barrier). Its committed entries stay above processed and are offered
+// again by a later update. The engine calls it with node.raftMu held, where it
+// clears commitPending for that update.
+func (p *Peer) DiscardCommitInFlight() {
+	p.commitInFlight = false
+}
+
+// retryConfigFold folds again up to the last index handed to Commit and
+// finished there (log.processed), when the fold marker is below it: one pass
+// that stops at the first entry it cannot read. That is the one rule on every
+// fold path (this retry, the requested Tick, the campaign gate): entries above
+// processed, in a batch in flight or not yet handed out, are folded by the
+// Commit that takes them, so folding them here first would move the marker
+// past what the apply path has been given. Called from the step worker only,
+// on a heartbeat after a failed read (configFoldReadFailed) and on a
+// requested Tick, so reads never overlap and a store that keeps failing costs
+// one read per heartbeat. A configuration fault found on the way is stored,
+// so the engine fails the shard.
 func (p *Peer) retryConfigFold() {
-	// No further than the index already delivered to Commit while a batch is
-	// in flight: GetUpdate handed it out and Commit has not yet taken it, and
-	// it is folded by its own Commit. Folding it here first would move the
-	// marker past what the apply path has been given.
-	to := p.r.log.committed
-	if p.commitInFlight {
-		to = min(to, p.r.log.processed)
-	}
+	to := p.r.log.processed
 	if p.configFault != nil || p.configFoldedThrough >= to {
 		return
 	}
