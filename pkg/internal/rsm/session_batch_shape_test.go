@@ -262,3 +262,50 @@ func TestSessionBatchShape_RandomLogs(t *testing.T) {
 		checkRandomSessionLog(t, base+i)
 	}
 }
+
+// benchmarkSessionBatch applies batches of 64 client-session entries spread
+// over the given number of clients, each entry acknowledging its client's
+// previous series.
+func benchmarkSessionBatch(b *testing.B, clients uint64) {
+	const batch = 64
+	cs := newCountingSM()
+	rsm, err := NewStateMachine(1, 1, func(_, _ uint64) interface{} {
+		return cs
+	}, b.TempDir(), testPolicy(0, 0, 0), nil, false)
+	if err != nil {
+		b.Fatalf("NewStateMachine = %v", err)
+	}
+	defer rsm.Close()
+	index := uint64(0)
+	for c := uint64(1); c <= clients; c++ {
+		index++
+		if err := rsm.Apply([]proto.Entry{registerEntry(index, c)}, make([]sm.Result, 1)); err != nil {
+			b.Fatalf("register = %v", err)
+		}
+	}
+	cmd := makeCmd("k", "v")
+	series := make([]uint64, clients+1)
+	entries := make([]proto.Entry, batch)
+	results := make([]sm.Result, batch)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for n := 0; n < b.N; n++ {
+		for i := range entries {
+			c := 1 + uint64(i)%clients
+			series[c]++
+			index++
+			entries[i] = proto.Entry{Index: index, ClientID: c, SeriesID: series[c],
+				RespondedTo: series[c] - 1, Type: proto.EntryNormal, Cmd: cmd}
+		}
+		if err := rsm.Apply(entries, results); err != nil {
+			b.Fatalf("Apply = %v", err)
+		}
+	}
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batch), "ns/entry")
+}
+
+// BenchmarkSessionBatch_OneBusyClient: every entry of the batch is from one client.
+func BenchmarkSessionBatch_OneBusyClient(b *testing.B) { benchmarkSessionBatch(b, 1) }
+
+// BenchmarkSessionBatch_ManyClients: the batch spreads over 64 clients.
+func BenchmarkSessionBatch_ManyClients(b *testing.B) { benchmarkSessionBatch(b, 64) }
