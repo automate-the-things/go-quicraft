@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"sync"
 	"testing"
@@ -418,6 +419,9 @@ func TestImportSnapshot_RefusedImportLeavesTheStoredState(t *testing.T) {
 	}{
 		{"term at the ceiling", func(hd *snapshotArtifactHeader) { hd.Term = math.MaxUint64 }, proto.ErrTermOutOfRange},
 		{"term at the bound", func(hd *snapshotArtifactHeader) { hd.Term = proto.MaxTerm }, proto.ErrTermOutOfRange},
+		// The replica could adopt this term but never campaign from it: its
+		// successor is the bound raft.step refuses.
+		{"term without a successor", func(hd *snapshotArtifactHeader) { hd.Term = proto.MaxTerm - 1 }, proto.ErrTermOutOfRange},
 		{"index at the bound", func(hd *snapshotArtifactHeader) { hd.Index = proto.MaxLogIndex }, proto.ErrLogIndexOutOfRange},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -512,5 +516,115 @@ func TestImportSnapshot_CrashBetweenTheTwoWritesOnTheWALStore(t *testing.T) {
 			}
 			importTermStartAlone(t, h, shardID)
 		})
+	}
+}
+
+// TestImportSnapshot_RecordedRetryRefusesATermWithoutASuccessor seeds what an
+// earlier import of a snapshot at proto.MaxTerm-1 would have left: the snapshot
+// recorded with its floor advance pending. The retry of that artifact is
+// refused before it writes, as a first import of it is: the term it would store
+// is one the replica could never campaign from.
+func TestImportSnapshot_RecordedRetryRefusesATermWithoutASuccessor(t *testing.T) {
+	const shardID uint64 = 43
+	artifact, _ := exportHighTermSnapshot(t, shardID)
+	bad := reheaderArtifact(t, artifact, func(hd *snapshotArtifactHeader) { hd.Term = proto.MaxTerm - 1 })
+	hdr, _, err := readSnapshotArtifactHeader(bytes.NewReader(bad))
+	if err != nil {
+		t.Fatalf("readSnapshotArtifactHeader: %v", err)
+	}
+
+	h, db, _ := openImportTermWALHost(t, testHostConfig(t))
+	importTermStartAlone(t, h, shardID)
+	importTermStopAlone(t, h, shardID)
+
+	membership, err := h.importRecoveredMembership(shardID, 1, hdr.Membership, nil)
+	if err != nil {
+		t.Fatalf("importRecoveredMembership: %v", err)
+	}
+	_, dir, err := h.importSnapshotDir(shardID, 1, hdr.Index, nil)
+	if err != nil {
+		t.Fatalf("importSnapshotDir: %v", err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := writeImportFloorPending(h.snapshotFsys(), dir, bad[len(bad)-snapshotArtifactTrailerSize:]); err != nil {
+		t.Fatalf("writeImportFloorPending: %v", err)
+	}
+	if err := db.SaveSnapshot(shardID, 1, logdb.Snapshot{
+		Index:       hdr.Index,
+		Term:        proto.MaxTerm - 1,
+		Membership:  protoMembershipToLogDB(membership),
+		Filepath:    dir,
+		OnDiskIndex: hdr.OnDiskIndex,
+		Compression: hdr.Compression,
+	}); err != nil {
+		t.Fatalf("SaveSnapshot (seed): %v", err)
+	}
+
+	before := importTermReadState(t, db, shardID)
+	if err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(bad)); !errors.Is(err, proto.ErrTermOutOfRange) {
+		t.Fatalf("ImportSnapshot (recorded retry) = %v, want %v", err, proto.ErrTermOutOfRange)
+	}
+	if after := importTermReadState(t, db, shardID); after != before {
+		t.Fatalf("the refused retry changed the stored hard state from %+v to %+v", before, after)
+	}
+}
+
+// TestImportSnapshot_RecordedRetryStoresTheSnapshotTerm seeds what an import
+// made before the hard state took the snapshot's term leaves behind: the
+// snapshot recorded, its floor advance pending, and a stored term below the
+// snapshot's with a vote cast in it. The retry completes the import, and after
+// the WAL is reopened the stored term is the snapshot's and the vote is gone.
+func TestImportSnapshot_RecordedRetryStoresTheSnapshotTerm(t *testing.T) {
+	const shardID uint64 = 44
+	artifact, artifactTerm := exportHighTermSnapshot(t, shardID)
+
+	cfg := testHostConfig(t)
+	h, db, closeHost := openImportTermWALHost(t, cfg)
+	importTermStartAlone(t, h, shardID)
+	importTermStopAlone(t, h, shardID)
+	lowTerm := importTermReadState(t, db, shardID).Term
+	if lowTerm >= artifactTerm {
+		t.Fatalf("stored term %d is not below the artifact's %d: the test would prove nothing",
+			lowTerm, artifactTerm)
+	}
+
+	if err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact)); err != nil {
+		t.Fatalf("ImportSnapshot: %v", err)
+	}
+	ss, err := db.GetSnapshot(shardID, 1)
+	if err != nil {
+		t.Fatalf("GetSnapshot: %v", err)
+	}
+	// Put back the floor marker and the hard state an earlier build left.
+	if err := writeImportFloorPending(h.snapshotFsys(), ss.Filepath,
+		artifact[len(artifact)-snapshotArtifactTrailerSize:]); err != nil {
+		t.Fatalf("writeImportFloorPending: %v", err)
+	}
+	seeded := importTermReadState(t, db, shardID)
+	seeded.Term, seeded.Vote = lowTerm, 1
+	if err := db.SaveState([]logdb.Update{{ShardID: shardID, ReplicaID: 1, State: seeded}}); err != nil {
+		t.Fatalf("SaveState (seed): %v", err)
+	}
+	if st := importTermReadState(t, db, shardID); st.Term != lowTerm || st.Vote != 1 {
+		t.Fatalf("seeded hard state reads back as %+v, want term %d vote 1", st, lowTerm)
+	}
+
+	if err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact)); err != nil {
+		t.Fatalf("ImportSnapshot (recorded retry): %v", err)
+	}
+	closeHost()
+
+	h, db, _ = openImportTermWALHost(t, cfg)
+	st := importTermReadState(t, db, shardID)
+	if st.Term != ss.Term {
+		t.Fatalf("after the retry and a reopen the stored term is %d, want the snapshot's %d", st.Term, ss.Term)
+	}
+	if st.Vote != 0 {
+		t.Fatalf("after the retry and a reopen the stored vote is %d, want none: it was cast in term %d", st.Vote, lowTerm)
+	}
+	if pending, err := readImportFloorPending(h.snapshotFsys(), ss.Filepath); err != nil || pending != nil {
+		t.Fatalf("floor marker after the retry = %x, %v; want none", pending, err)
 	}
 }
