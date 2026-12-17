@@ -188,6 +188,35 @@ func TestIsRevokedUnder_AuthorityKeyIdOnlyMatchFailsClosed(t *testing.T) {
 	}
 }
 
+// TestIsRevokedUnder_AuthorityKeyIdOnlyMatchWithoutCandidateCRL pins that a
+// leaf whose issuer is found only by key identifier is reported with
+// ErrNoIssuerCertificate even when the candidate signed none of the loaded
+// CRLs: its issuer is unresolved, not a known issuer lacking a CRL.
+func TestIsRevokedUnder_AuthorityKeyIdOnlyMatchWithoutCandidateCRL(t *testing.T) {
+	f := newNoIssuerFixture(t)
+	unlisted := newTestIntermediate(t, f.root)
+	leaf := issueLeafWithAKI(t, unlisted, noIssuerCleanSerial, f.root.cert.SubjectKeyId)
+	if leaf.CheckSignatureFrom(f.root.cert) == nil {
+		t.Fatal("setup: leaf must not verify against the root")
+	}
+	rootOnly := []*x509.Certificate{f.root.cert}
+	for _, mode := range []Mode{ModeCRL, ModeAny} {
+		t.Run(string(mode), func(t *testing.T) {
+			c := NewChecker(Config{Mode: mode, CRLPaths: []string{f.crlPath}}, f.root.cert, f.intermediate.cert)
+			if err := c.ReloadCRLs(); err != nil {
+				t.Fatalf("ReloadCRLs: %v", err)
+			}
+			revoked, err := c.IsRevokedUnder(leaf, rootOnly)
+			if revoked || !errors.Is(err, ErrNoIssuerCertificate) {
+				t.Fatalf("IsRevokedUnder = (%v, %v), want ErrNoIssuerCertificate", revoked, err)
+			}
+			if errors.Is(err, ErrNoCRLForIssuer) {
+				t.Fatalf("an issuer matched only by key identifier reported %v", err)
+			}
+		})
+	}
+}
+
 // TestIsRevokedUnder_AuthorityKeyIdOnlyMatchModeBoth covers ModeBoth with both
 // legs answering: a fresh CRL without the serial and an OCSP "good" signed by
 // the key-identifier candidate. Neither leg speaks for a leaf the candidate
