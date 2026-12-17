@@ -2888,9 +2888,14 @@ func TestPeer_IsMember_ConcurrentReadDuringConfigChange(t *testing.T) {
 	p.syncLeaderID()
 
 	done := make(chan struct{})
-	// Start concurrent readers.
-	for i := 0; i < 8; i++ {
+	// Start concurrent readers. Each reports its first read, and the writer
+	// does not make its last change before every reader has read once.
+	const readers = 8
+	var read sync.WaitGroup
+	read.Add(readers)
+	for i := 0; i < readers; i++ {
 		go func() {
+			first := true
 			for {
 				select {
 				case <-done:
@@ -2901,6 +2906,10 @@ func TestPeer_IsMember_ConcurrentReadDuringConfigChange(t *testing.T) {
 					p.IsMember(3)
 					p.IsMember(999)
 					_ = p.GetMembership()
+					if first {
+						first = false
+						read.Done()
+					}
 				}
 			}
 		}()
@@ -2923,6 +2932,9 @@ func TestPeer_IsMember_ConcurrentReadDuringConfigChange(t *testing.T) {
 			Type:  proto.EntryConfigChange,
 			Cmd:   buf,
 		}}
+		if i == 19 {
+			read.Wait()
+		}
 		p.processConfigChanges(commitInLog(t, p, entries...))
 	}
 
@@ -3386,11 +3398,16 @@ func TestPeer_processConfigChanges_SkipsEmptyCmd(t *testing.T) {
 	ms := singleNodeMembership()
 	p := newTestPeer(t, cfg, proto.State{}, ms)
 
-	// An empty Cmd config change entry is skipped silently.
-	entries := []proto.Entry{
-		{Index: 2, Term: 1, Type: proto.EntryConfigChange, Cmd: nil},
+	// An empty Cmd config change entry is skipped silently. It is committed,
+	// so the fold offers it to the membership.
+	entries := commitInLog(t, p,
+		proto.Entry{Index: p.r.log.lastIndex() + 1, Term: 1, Type: proto.EntryConfigChange, Cmd: nil})
+	if err := p.processConfigChanges(entries); err != nil {
+		t.Fatalf("processConfigChanges: %v", err)
 	}
-	p.processConfigChanges(entries)
+	if got, want := p.configFoldedThrough, entries[0].Index; got != want {
+		t.Fatalf("fold marker %d, want %d: the empty entry was not offered", got, want)
+	}
 
 	// Membership should be unchanged (only replica 1 from initial setup).
 	m := p.GetMembership()
