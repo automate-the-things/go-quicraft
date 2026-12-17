@@ -66,7 +66,12 @@ func saveSized(t *testing.T, db logdb.LogDB, shardID, replicaID, start, count, t
 
 func TestLogMemory_MatchesHeldEntries(t *testing.T) {
 	const shardID = 7
-	replicas := []uint64{1, 2}
+	// otherShard maps to a different WAL partition than shardID (waldb
+	// partitions by shardID % 16), so TotalLogMemory must sum across
+	// partitions, not report one of them.
+	const otherShard = 8
+	type key struct{ shard, replica uint64 }
+	keys := []key{{shardID, 1}, {shardID, 2}, {otherShard, 1}}
 	forEachReopenableBackend(t, func(t *testing.T, r *reopener) {
 		check := func(step string) {
 			t.Helper()
@@ -75,11 +80,11 @@ func TestLogMemory_MatchesHeldEntries(t *testing.T) {
 				t.Fatalf("%T does not implement logdb.LogMemoryReporter", r.DB())
 			}
 			var total uint64
-			for _, rid := range replicas {
-				want := heldEntryBytes(t, r.DB(), shardID, rid)
+			for _, k := range keys {
+				want := heldEntryBytes(t, r.DB(), k.shard, k.replica)
 				total += want
-				if got := rep.LogMemory(shardID, rid); got != want {
-					t.Fatalf("%s: LogMemory(%d, %d) = %d, want %d", step, shardID, rid, got, want)
+				if got := rep.LogMemory(k.shard, k.replica); got != want {
+					t.Fatalf("%s: LogMemory(%d, %d) = %d, want %d", step, k.shard, k.replica, got, want)
 				}
 			}
 			if got := rep.TotalLogMemory(); got != total {
@@ -91,7 +96,13 @@ func TestLogMemory_MatchesHeldEntries(t *testing.T) {
 
 		saveSized(t, r.DB(), shardID, 1, 1, 10, 1, 100)
 		saveSized(t, r.DB(), shardID, 2, 1, 4, 1, 7)
+		saveSized(t, r.DB(), otherShard, 1, 1, 3, 1, 333)
 		check("append")
+		otherBytes := heldEntryBytes(t, r.DB(), otherShard, 1)
+		if otherBytes == 0 || r.DB().(logdb.LogMemoryReporter).TotalLogMemory() <=
+			heldEntryBytes(t, r.DB(), shardID, 1)+heldEntryBytes(t, r.DB(), shardID, 2) {
+			t.Fatal("TotalLogMemory leaves out the second partition's entries")
+		}
 		if r.DB().(logdb.LogMemoryReporter).LogMemory(shardID, 1) ==
 			r.DB().(logdb.LogMemoryReporter).TotalLogMemory() {
 			t.Fatal("per-replica and total figures do not differ")
@@ -111,6 +122,9 @@ func TestLogMemory_MatchesHeldEntries(t *testing.T) {
 
 		r.Reopen(t)
 		check("reopen")
+		if got := r.DB().(logdb.LogMemoryReporter).LogMemory(otherShard, 1); got != otherBytes {
+			t.Fatalf("LogMemory(%d, 1) after reopen = %d, want %d", otherShard, got, otherBytes)
+		}
 
 		if err := r.DB().RemoveNodeData(shardID, 1); err != nil {
 			t.Fatalf("RemoveNodeData: %v", err)
