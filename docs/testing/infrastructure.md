@@ -83,8 +83,8 @@ shape.
 
 ### Network partition injection
 
-`test/netfault` drops messages between live replicas, behind the
-`quicraft_netfault` build tag.
+`test/netfault` drops, delays, duplicates and reorders messages between live
+replicas, behind the `quicraft_netfault` build tag.
 
 A process kill (`stopNode`) cannot build the most dangerous configuration in
 Raft: a live leader deposed by a quorum it can no longer reach. A killed node
@@ -98,15 +98,28 @@ primitive catches the same mutant in about a second.
 | `Isolate(replica)` / `Rejoin(replica)` | cuts one replica off in both directions without stopping it; it keeps its term, role and ticker |
 | `Partition(groupA, groupB)` | blocks both directions across a cut; each side stays internally connected |
 | `BlockLink(from, to)` / `HealLink(from, to)` | one directed edge, for asymmetric partitions |
-| `Heal()` | removes every fault; register it with `t.Cleanup`, because the state is process-global |
-| `BlockedCount()` | number of installed faults |
+| `SetSeed(seed)` / `Seed()` | sets the seed every link decision derives from and restarts the per-link sequences; log it to replay a schedule |
+| `SetLinkFaults(from, to, LinkFaults{Loss, Duplicate, Delay, Jitter})` | seeded loss, duplication and delay on one directed edge; a non-zero `Jitter` reorders messages on that edge; the zero `LinkFaults` removes the plan |
+| `Decide(shardID, from, to)` | the `Action` (drop, delay, duplicates) for the next message on an edge: a partition drop, else the edge's seeded plan; the transport calls it on every `Send` |
+| `Injected()` | `Counters` of messages dropped, delayed and duplicated since the last `Heal` |
+| `Heal()` | removes every fault, link plans, per-link sequences and counters; register it with `t.Cleanup`, because the state is process-global |
+| `BlockedCount()` | number of installed faults, link plans included |
 
 Drops apply on the sending side, which can express any directed cut, and they
 are silent: connections stay up and no error surfaces, as on a real network.
+A delayed message is enqueued from a timer after its deep copy, never by
+blocking `Send`, and is discarded if the transport has stopped; a duplicate is
+a second independent copy. `SendSnapshot` applies only partition drops.
+
+Each link decision is a pure function of (seed, from, to, n), where n counts
+the messages decided on that edge, so the same seed and the same per-edge send
+sequence give the same decisions whatever the goroutine timing. The seed fixes
+the fault schedule, not the timing: when a delayed message lands still depends
+on the scheduler and the network.
 
 Production cost is zero. `pkg/internal/transport/netfault_off.go` defines
 `netFaultEnabled` as a false constant, so the compiler removes every
-`if netFaultEnabled && netFaultDrop(...)` site, and only `netfault_on.go`,
+`if netFaultEnabled ...` site, and only `netfault_on.go`,
 itself behind the tag, imports `test/netfault`.
 
 Every netfault test asserts `netfault.BlockedCount()` is non-zero before it
@@ -263,6 +276,50 @@ Porcupine verdict.
 election safety. `TestElectionSafety_SpentTermCannotBeWonTwice`, under
 `quicraft_netfault`, spends a term's votes on a candidate that cannot win and
 asserts nothing else wins that term.
+
+### Simulated cluster
+
+`pkg/internal/raft/cluster_sim_test.go` (untagged, `make test-raft`) drives
+three to seven real `Peer`s over an in-memory network from one seed: message
+loss, duplication and reordering, partitions, crashes, torn persists, withheld
+committed entries, membership changes and leadership transfer. It checks
+election safety at every delivered message and tick, and log matching,
+committed entries and state machine safety after every step. Each replica's
+store is checked, up or down, against the highest commit index it ever
+persisted, so a committed entry lost across a restart cannot hide behind a
+lower recovered commit index.
+
+A run has a seed and a gate mode: `gated` (the production stale configuration
+gate), `prefix` (the gate as before the `campaign-config-current` fix, #1473:
+the startup watermark is resolved but never raised) and `nogate` (no gate). A
+failure prints the seed, the mode, the step, the invariant and its replay
+command:
+
+```bash
+go test ./pkg/internal/raft -run 'TestClusterSim_Replay$' -sim.seed=1348 -sim.mode=prefix
+```
+
+The known seeds also replay one at a time as subtests:
+`-run 'TestClusterSim_KnownSeeds/seed=1348$'` (gated),
+`-run 'TestClusterSim_KnownSeedsFailWithoutTheCampaignConfigFix/seed=1348$'`
+(prefix) and `-run 'TestClusterSim_FindsTwoLeadersWithoutTheConfigGate/seed=1348$'`
+(nogate). `TestClusterSim_RandomSchedules/seed=N` covers seeds 1 to 16 only.
+
+Gated, every known seed must commit entries and a membership change, and its
+gate must meet a campaign whose log proves a config change committed above
+the watermark `NewPeer` armed; a gate that refused every campaign fails there.
+The negative control keeps the startup gate and undoes only #1473. Observed on
+2026-12-17, 4000 steps:
+
+| Seed | Failing step (prefix) | Invariant |
+|---|---|---|
+| 1348 | 2225 | election safety: replicas 4 and 3 both led term 9 |
+| 1376 | 2956 | election safety: replicas 1 and 3 both led term 8 |
+| 2817 | 1298 | election safety: replicas 3 and 2 both led term 6 |
+| 3020 | 2783 | election safety: replicas 1 and 4 both led term 6 |
+| 3575 | 2265 | election safety: replicas 7 and 3 both led term 4 |
+| 363 | 960 | committed entries durable: leader 2 of term 4 lacks committed index 25 |
+| 1021 | 785 | committed entries durable: leader 4 of term 3 lacks committed index 22 |
 
 ## Shared test packages
 
