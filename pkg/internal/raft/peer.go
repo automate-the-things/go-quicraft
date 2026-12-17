@@ -1104,25 +1104,7 @@ func (p *Peer) WireVersion() uint64 {
 // rather than the raft maps because it must be answerable BEFORE
 // syncRaftRemotes mutates them.
 func (p *Peer) membershipVotingBitCount(m *membership) int {
-	count := 0
-	for id := range m.addresses {
-		if id != p.replicaID {
-			count++
-		}
-	}
-	for id := range m.witnesses {
-		if id != p.replicaID {
-			count++
-		}
-	}
-	selfObserver := p.r.isObserver
-	if m.isMember(p.replicaID) {
-		selfObserver = m.isObserver(p.replicaID)
-	}
-	if !selfObserver {
-		count++
-	}
-	return count
+	return votingBitsFor(m.addresses, m.witnesses, m.observers, p.replicaID, p.r.isObserver)
 }
 
 // syncRaftRemotes synchronizes the raft state machine's remote tracking

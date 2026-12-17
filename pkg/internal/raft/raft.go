@@ -3823,26 +3823,36 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 // Snapshot handling
 // --------------------------------------------------------------------------
 
-// snapshotVotingBitCount returns how many ReadIndex ackBits positions the given
-// membership would consume on this replica. It deliberately mirrors the
-// arithmetic of rebuildRemotesFromMembership followed by rebuildReplicaToBit —
-// remotes are Addresses minus self, witnesses are Witnesses minus self, plus
-// one bit for self — rather than counting the maps directly, because the two
-// differ whenever the snapshot names a configuration this replica is not in,
-// and it is rebuildReplicaToBit's count that has to be bounded. Observers are
-// excluded for the same reason they are there: they get no bit.
-func snapshotVotingBitCount(m proto.Membership, self uint64) int {
-	// Self always occupies bit 0, whether or not the membership lists it.
-	count := 1
-	for id := range m.Addresses {
+// votingBitsFor returns how many ReadIndex ackBits positions a membership with
+// the given voters, witnesses and observers occupies on replica self, counted
+// before the raft maps are rebuilt from it: every voter and witness other than
+// self, plus self's own bit when it holds a vote (selfHoldsVotingBit). The role
+// is the one checkSelfRole derives: a listed observer holds no bit, a listed
+// voter or witness holds one, and a replica the membership does not list keeps
+// its current role, selfObserver. An observer of a full 64-voter shard
+// therefore occupies no position, whether the membership arrives in a
+// snapshot (handleSnapshot) or as an applied configuration
+// (Peer.membershipVotingBitCount).
+func votingBitsFor(addresses, witnesses, observers map[uint64]string, self uint64, selfObserver bool) int {
+	count := 0
+	for id := range addresses {
 		if id != self {
 			count++
 		}
 	}
-	for id := range m.Witnesses {
+	for id := range witnesses {
 		if id != self {
 			count++
 		}
+	}
+	_, listedVoter := addresses[self]
+	_, listedWitness := witnesses[self]
+	_, listedObserver := observers[self]
+	if listedVoter || listedWitness || listedObserver {
+		selfObserver = listedObserver
+	}
+	if !selfObserver {
+		count++
 	}
 	return count
 }
@@ -3933,7 +3943,8 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 			"error", err)
 		return err
 	}
-	if bits := snapshotVotingBitCount(msg.Snapshot.Membership, r.replicaID); bits > maxVotingMembers {
+	if bits := votingBitsFor(msg.Snapshot.Membership.Addresses, msg.Snapshot.Membership.Witnesses,
+		msg.Snapshot.Membership.Observers, r.replicaID, r.isObserver); bits > maxVotingMembers {
 		slog.Error("dropped install snapshot naming more voting members than the ReadIndex ackBits word can address",
 			"shard", r.shardID,
 			"replica", r.replicaID,
