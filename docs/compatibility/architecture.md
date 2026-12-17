@@ -41,7 +41,7 @@ anything, and many have broken the on-disk format.
 | Exported Go API (`pkg`, `pkg/config`, `pkg/sm`, `pkg/seal`, `pkg/logdb`, ...) | None between minor versions. Breaks are listed in the CHANGELOG under BREAKING. |
 | Run-time behaviour of an unchanged signature | None between minor versions. A change that compiles but alters what a caller observes (for example 0.21.0-rc.1's `ShardInfo.Replicas`) is listed under BREAKING too. |
 | On-disk formats (WAL chunk framing and records, snapshots, `snapshot.meta`, exported artifacts, sealed root key) | None between minor versions. A format break means wipe and re-sync; see [the upgrade path](user.md#upgrade-path). |
-| Wire format between nodes | Pinned and changed in place before v1.0.0-rc.1, so binaries from different commits before it may not interoperate; from v1.0.0-rc.1 `WireVersion` bumps with every layout change. Each gate already reads a closed `{current, previous}` set with one member; from the first release after v1.0.0 it spans one MINOR and a shard switches through its Raft log ([engineering.md](engineering.md#rolling-upgrade-what-v100-carries)). |
+| Wire format between nodes | Pinned and changed in place before v1.0.0-rc.1, so binaries from different commits before it may not interoperate; from v1.0.0-rc.1 `WireVersion` bumps with every layout change. From v1.0.0-rc.1 each gate reads the closed two-version window `{current, previous}`, so a release is rolled out one node at a time from the release before it and a shard switches through its Raft log ([engineering.md](engineering.md#rolling-upgrade-what-v100-carries), [user.md](user.md#upgrade-path)). |
 | Patch releases | No intentional API or format break. Read the CHANGELOG anyway. |
 
 There is no long-term-support line, no deprecation window and no compatibility
@@ -218,18 +218,24 @@ go-quicraft sits directly above go-enclave, so a break here starts the walk:
 
 ### Format versions start moving
 
-The pinning rule above ends when v1 ships. Until the first stable production
-v1 release, every format version stays at its current value, and none moves
-without the owner's explicit approval, asked for and granted each time
-([CLAUDE.md](../../CLAUDE.md)). The constants this governs are those in
+The pinning rule above ended at v1.0.0-rc.1, not at the stable v1.0.0: the
+rules of [Format versions were pinned until
+v1.0.0-rc.1](#format-versions-are-pinned-until-the-first-production-release)
+apply to every release candidate as well as to every stable release. From
+v1.0.0-rc.1, every release that changes the wire layout bumps
+`proto.WireVersion` under the supremum rule
+([above](#the-transport-version-is-a-supremum)), sets `PreviousWireVersion` to
+the value it replaced, and keeps that value in its read window; a release
+candidate is never shipped with a changed wire layout under an unchanged wire
+version. The constants this governs are those in
 [engineering.md](engineering.md#version-discriminators): `proto.WireVersion`,
 `transport.WireVersion`, the `Membership` section version and `waldb`
 `membershipSectionVersion`, `walFormatVersion` (the `WALFORMAT` marker),
 `snapshotMetaVersion`, `snapshotArtifactVersion`, and the sealed root key
-versions and `sealedStateMACVersion`. After v1 the version numbers start
-incrementing, and the supremum rule for `proto.WireVersion`
-([above](#the-transport-version-is-a-supremum)) takes effect. The first
-post-1.0 bump of any of them is still the owner's to approve.
+versions and `sealedStateMACVersion`. A disk discriminator moves only under the
+disk rule above: the new build reads the old layout. Every bump of any of them
+is still the owner's to approve, asked for and granted each time
+([CLAUDE.md](../../CLAUDE.md)).
 
 ### Migration discipline
 
