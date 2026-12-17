@@ -15,6 +15,7 @@
 package config
 
 import (
+	"errors"
 	"math"
 	"testing"
 )
@@ -70,6 +71,57 @@ func TestLogMemoryLimits_ZeroNoLimitAndFloor(t *testing.T) {
 			t.Fatalf("SnapshotLogBytes = %d, want the explicit 1234", c.SnapshotLogBytes)
 		}
 	})
+
+	// A SnapshotLogBytes at or above a set shard limit would let the shard
+	// fill and refuse the proposals whose apply triggers the snapshot that
+	// frees it, so Validate refuses it.
+	refusedCases := []struct {
+		name             string
+		snapshotLogBytes uint64
+	}{
+		{name: "equal to the limit", snapshotLogBytes: 64 << 20},
+		{name: "above the limit", snapshotLogBytes: 64<<20 + 1},
+	}
+	for _, tc := range refusedCases {
+		t.Run("shard/SnapshotLogBytes "+tc.name+" refused", func(t *testing.T) {
+			c := Config{ShardID: 1, ReplicaID: 1, MaxInMemLogSize: 64 << 20, SnapshotLogBytes: tc.snapshotLogBytes}
+			c.SetDefaults()
+			err := c.Validate()
+			var ve *ValidationError
+			if !errors.As(err, &ve) {
+				t.Fatalf("Validate(SnapshotLogBytes=%d) = %v, want *ValidationError", tc.snapshotLogBytes, err)
+			}
+			if ve.Field != "SnapshotLogBytes" {
+				t.Fatalf("ValidationError.Field = %q, want %q", ve.Field, "SnapshotLogBytes")
+			}
+		})
+	}
+
+	passCases := []struct {
+		name             string
+		limit            uint64
+		snapshotLogBytes uint64
+	}{
+		{name: "NoLimit with a set limit", limit: 64 << 20, snapshotLogBytes: NoLimit},
+		{name: "below the limit", limit: 64 << 20, snapshotLogBytes: 64<<20 - 1},
+		{name: "any value with limit 0", limit: 0, snapshotLogBytes: 1 << 40},
+		{name: "NoLimit with limit 0", limit: 0, snapshotLogBytes: NoLimit},
+		{name: "any value with limit NoLimit", limit: NoLimit, snapshotLogBytes: 1 << 40},
+		{name: "NoLimit with limit NoLimit", limit: NoLimit, snapshotLogBytes: NoLimit},
+	}
+	for _, tc := range passCases {
+		t.Run("shard/SnapshotLogBytes "+tc.name+" passes", func(t *testing.T) {
+			c := Config{ShardID: 1, ReplicaID: 1, MaxInMemLogSize: tc.limit, SnapshotLogBytes: tc.snapshotLogBytes}
+			c.SetDefaults()
+			if err := c.Validate(); err != nil {
+				t.Fatalf("Validate(MaxInMemLogSize=%d, SnapshotLogBytes=%d) = %v, want nil",
+					tc.limit, tc.snapshotLogBytes, err)
+			}
+			if c.SnapshotLogBytes != tc.snapshotLogBytes {
+				t.Fatalf("SnapshotLogBytes after SetDefaults = %d, want %d", c.SnapshotLogBytes, tc.snapshotLogBytes)
+			}
+		})
+	}
 
 	hostCases := []struct {
 		name  string
