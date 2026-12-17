@@ -618,7 +618,7 @@ func TestNextWireScanStatus(t *testing.T) {
 		t.Fatalf("%s sets no top-level NEXTWIRE_PATTERN", ciWorkflowPath)
 	}
 	status := func(path string) int {
-		err := exec.Command("grep", "-qzE", m[1], path).Run()
+		err := exec.CommandContext(t.Context(), "grep", "-qzE", m[1], path).Run()
 		var ee *exec.ExitError
 		switch {
 		case err == nil:
