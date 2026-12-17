@@ -78,27 +78,29 @@ format. Every other text links here instead of restating it.
   [The transport version is a supremum](#the-transport-version-is-a-supremum)).
   `scripts/check-wire-version.sh` refuses a release whose wire layout moved
   while the version did not.
-- **Disk formats were changed in place before v1.0.0-rc.1.** Data directories
-  written by v1.0.0-rc.1 or any earlier build are wiped, not upgraded.
-- **From v1.0.0-rc.1 a disk layout changes only when the new build reads the
-  old one.** No disk layout is changed in place from v1.0.0-rc.1. Directories
-  written by v1.0.0-rc.2 are the earliest the retention guarantee covers: from
-  then on, the next candidate reads what the last one wrote.
-- **Disk formats may change until v1.0.0 and are frozen by it.**
-  `scripts/check-disk-format.sh` compares the golden fixture of every persisted
-  layout ([the pinned layouts](engineering.md#pinned-layouts-and-their-golden-fixtures))
-  with the last release's; from v1.0.0 on, any change fails the release.
-- **Before v1.0.0, a changed disk layout keeps the old fixture.** The last
-  release's bytes stay beside the new fixture and a test reads them; the disk
-  gate refuses a change without both.
+- **Disk formats: one cutoff, at v1.0.0-rc.1.** Disk layouts were changed in
+  place up to v1.0.0-rc.2, and data directories written by v1.0.0-rc.1 or any
+  earlier build are wiped, not upgraded: v1.0.0-rc.2 does not open them.
+  Directories written by v1.0.0-rc.2 are the earliest the retention guarantee
+  covers. From then on each release opens the data directories of the release
+  before it, so after v1.0.0-rc.2 no disk layout is changed in place: a layout
+  changes only when the new build reads the old one, and from v1.0.0 it does
+  not change at all. `scripts/check-disk-format.sh` enforces this against the
+  golden fixture of every persisted layout
+  ([the pinned layouts](engineering.md#pinned-layouts-and-their-golden-fixtures)):
+  before v1.0.0 a changed fixture passes only when the last release's bytes
+  stay beside it and a test reads them, and from v1.0.0 any change fails the
+  release.
 
-Until v1.0.0 the persisted version numbers do not move: 1 for every version
-number except the exported artifact header and the sealed-state MAC, which are
-2. Every decoder gates on exact equality.
+The persisted version numbers are 1 for every version number except the
+exported artifact header and the sealed-state MAC, which are 2. Every decoder
+gates on exact equality with the values it reads.
 
-- Before v1.0.0-rc.1 a disk layout change was made in place: the number did not
-  move and the old layout was not read. From v1.0.0-rc.1 to v1.0.0 the number
-  still does not move, and the new build reads the old layout.
+- Up to v1.0.0-rc.2 a disk layout change was made in place: the number did not
+  move and the old layout was not read. After v1.0.0-rc.2 a disk layout change
+  must be one the new build tells apart from the old: it bumps that format's
+  version number, or, for a WAL record, retires the payload-type byte (below),
+  and the new decoder reads both the old and the new value.
 - Every consuming repository is updated in lockstep to read and write the new
   layout.
 - Data that no rule above keeps readable is not migrated: development clusters
@@ -111,8 +113,8 @@ number except the exported artifact header and the sealed-state MAC, which are
   every stale layout is the same.
 - A new message type extends the type range in place, as `LeaderExec` (28) and
   `LeaderExecResp` (29) did in 0.21.0-rc.1. It changes no version number.
-- Persisted version numbers start incrementing at 1.0. From then a bump means a decoder
-  that reads the old layout, a migration story, and a supported window.
+- From v1.0.0-rc.2 a persisted version bump means a decoder that reads the
+  old layout, a migration story, and a supported window.
 
 The consequence: **two binaries built from different commits before
 v1.0.0-rc.1, or from different unreleased commits, may be mutually unreadable
