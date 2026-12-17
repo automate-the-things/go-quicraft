@@ -420,7 +420,9 @@ existing payload type. The new layout takes the next free byte, and the old byte
 is retired: left unallocated and never reused. Replay refuses any byte that is
 not a current type with the standard `ErrUnknownPayloadType`, which is fatal to
 the open. There is no per-layout constant or per-layout error, because every
-stale layout has the same remedy: [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
+stale layout has the same remedy: after an upgrade over a boundary marked wipe,
+the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path). [Replacing the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)
+is only for one damaged node.
 
 The danger with a stale record is not that it fails to parse but that it
 parses. Offsets shift instead of running off the end, so an old record can pass
@@ -1037,9 +1039,9 @@ boot, where the discard would delete every segment written since.
 | `ErrBarrierContextUnresolved` | the barrier is sealed at `Open` | unseal it before opening |
 | `ErrBarrierContextBindingUnreportable` | the barrier lacks `ContextBindingResolved()` | add the method to the out-of-tree barrier; see [Compatibility](../compatibility/api.md#interface-requirements-for-embedders) |
 | `ErrBarrierContextUnsupported` | the barrier cannot bind caller context | use a context-capable barrier; there is no epoch-only fallback |
-| `ErrUnknownPayloadType` | a record's payload type is retired or unknown | most often a keyed WAL opened without its barrier: supply it. Otherwise the directory holds a stale layout: [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost). |
-| `ErrUnsupportedMembershipVersion` | a snapshot record's membership version is not 1 | build skew; [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
-| `ErrUnsupportedSnapshotCompression` | a snapshot record names an unknown compression | build skew; [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `ErrUnknownPayloadType` | a record's payload type is retired or unknown | most often a keyed WAL opened without its barrier: supply it. Otherwise the directory holds a stale layout: after an upgrade over a boundary marked wipe, take the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path); [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) only for one damaged node. |
+| `ErrUnsupportedMembershipVersion` | a snapshot record's membership version is not 1 | build skew; after an upgrade over a boundary marked wipe, the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path); [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) only for one damaged node |
+| `ErrUnsupportedSnapshotCompression` | a snapshot record names an unknown compression | build skew; after an upgrade over a boundary marked wipe, the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path); [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) only for one damaged node |
 
 These surface from `Open`. Three fail a running DB instead:
 

@@ -118,18 +118,13 @@ must do:
       artifact layout, so an artifact that does not import on the target is
       no restore point.
 
-   6. Keep the backup outside every directory step 5 empties: every node's
-      `WALDir` and `NodeHostDir`, and every shard's `Config.DataDir`, which
-      can be an external path anywhere on the node. Check it before step 5:
-      resolve the backup's path and each of those directories to absolute
-      paths with symbolic links followed (`realpath`), and confirm the
-      backup's path is none of them and lies beneath none of them. Then
-      confirm the copy at that location is the one verified in step 5 of
-      this list, for example by comparing its SHA-256 digest with the digest
-      taken when it was verified.
+   6. Store the backup where no node of the cluster mounts it: another
+      machine, or a disk taken off the node. Before step 5, fetch it from
+      there and compare its SHA-256 digest with the one taken when it was
+      verified.
 
    Do not delete any directory until every shard has a backup verified this
-   way and stored outside every directory step 5 empties. On the carry-over
+   way and stored off the cluster. On the carry-over
    and step-through routes a restore point is optional (see
    [Before upgrading](#before-upgrading)).
 2. Stop every node.
@@ -148,8 +143,8 @@ must do:
    v1.0.0-rc.2 from v1.0.0-rc.1 is a wipe and restore. On the step-through
    route, run steps 2 to 6 once for each candidate in turn.
 5. On the wipe-and-restore route, and only once step 1 has a verified backup
-   of every shard and has checked that each backup lies outside every
-   directory this step empties, wipe every node: delete its
+   of every shard stored off the cluster and checked against its digest,
+   wipe every node: delete its
    `WALDir` and `NodeHostDir` contents, including the `WALFORMAT` marker
    (segments left without it are refused with `ErrWALFormatMissing`), and the
    contents of every shard's `Config.DataDir` that lies outside them.
@@ -177,6 +172,9 @@ must do:
    3. Import the artifact, passing `WithImportDataDir` with that `DataDir`
       (`""` if it has none), as described in
       [Back up and restore](../multi-group-host/user.md#back-up-and-restore).
+
+   No peer remembers a replica's old ID or state here: the whole cluster is
+   empty, and the import sets the state on every replica of the shard.
 
    Run this sequence on scratch storage first, as step 1 requires, and wipe
    production only once it restores there.
@@ -252,9 +250,11 @@ Term and vote regress, so a quorum member upgraded in place can vote twice in
 one term. Do not upgrade such a node in place, and do not replace nodes one at
 a time: the boundary is a wipe, so the whole cluster takes the
 wipe-and-restore route of the [cold upgrade](#upgrade-path). Stop writes and
-take a verified backup of every shard on the old build, kept outside every
-directory the wipe empties; stop every node; start the upgraded build on
-empty directories; and import the backup.
+take a verified backup of every shard on the old build, stored off the
+cluster; stop every node; start the upgraded build on empty directories; and
+import the backup. A shard founded without member identities has none in its
+artifact, so import it with `WithImportMemberIdentities`, mapping each replica
+ID to the `Host.NodeIdentity()` value its node reports on the upgraded build.
 
 ### Releases before 0.6.0
 
