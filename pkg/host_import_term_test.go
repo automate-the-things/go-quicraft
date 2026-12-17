@@ -579,9 +579,15 @@ func TestImportSnapshot_RecordedRetryRefusesATermWithoutASuccessor(t *testing.T)
 func TestImportSnapshot_RecordedRetryStoresTheSnapshotTerm(t *testing.T) {
 	const shardID uint64 = 44
 	artifact, artifactTerm := exportHighTermSnapshot(t, shardID)
+	hdr, _, err := readSnapshotArtifactHeader(bytes.NewReader(artifact))
+	if err != nil {
+		t.Fatalf("readSnapshotArtifactHeader: %v", err)
+	}
 
 	cfg := testHostConfig(t)
 	h, db, closeHost := openImportTermWALHost(t, cfg)
+	// The replica elects itself: it votes for itself in lowTerm and stores
+	// that vote, as every replica does, before any import.
 	importTermStartAlone(t, h, shardID)
 	importTermStopAlone(t, h, shardID)
 	lowTerm := importTermReadState(t, db, shardID).Term
@@ -589,23 +595,41 @@ func TestImportSnapshot_RecordedRetryStoresTheSnapshotTerm(t *testing.T) {
 		t.Fatalf("stored term %d is not below the artifact's %d: the test would prove nothing",
 			lowTerm, artifactTerm)
 	}
+	if st := importTermReadState(t, db, shardID); st.Term != lowTerm || st.Vote != 1 {
+		t.Fatalf("hard state before the import reads back as %+v, want term %d vote 1", st, lowTerm)
+	}
 
-	if err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact)); err != nil {
-		t.Fatalf("ImportSnapshot: %v", err)
+	// What an earlier build left after a crash between its two writes: it
+	// recorded the snapshot, with the floor marker pending, before it stored
+	// the snapshot's term, so the hard state is still the replica's own.
+	membership, err := h.importRecoveredMembership(shardID, 1, hdr.Membership, nil)
+	if err != nil {
+		t.Fatalf("importRecoveredMembership: %v", err)
+	}
+	_, dir, err := h.importSnapshotDir(shardID, 1, hdr.Index, nil)
+	if err != nil {
+		t.Fatalf("importSnapshotDir: %v", err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := writeImportFloorPending(h.snapshotFsys(), dir,
+		artifact[len(artifact)-snapshotArtifactTrailerSize:]); err != nil {
+		t.Fatalf("writeImportFloorPending: %v", err)
+	}
+	if err := db.SaveSnapshot(shardID, 1, logdb.Snapshot{
+		Index:       hdr.Index,
+		Term:        artifactTerm,
+		Membership:  protoMembershipToLogDB(membership),
+		Filepath:    dir,
+		OnDiskIndex: hdr.OnDiskIndex,
+		Compression: hdr.Compression,
+	}); err != nil {
+		t.Fatalf("SaveSnapshot (seed): %v", err)
 	}
 	ss, err := db.GetSnapshot(shardID, 1)
 	if err != nil {
 		t.Fatalf("GetSnapshot: %v", err)
-	}
-	// Put back the floor marker and the hard state an earlier build left.
-	if err := writeImportFloorPending(h.snapshotFsys(), ss.Filepath,
-		artifact[len(artifact)-snapshotArtifactTrailerSize:]); err != nil {
-		t.Fatalf("writeImportFloorPending: %v", err)
-	}
-	seeded := importTermReadState(t, db, shardID)
-	seeded.Term, seeded.Vote = lowTerm, 1
-	if err := db.SaveState([]logdb.Update{{ShardID: shardID, ReplicaID: 1, State: seeded}}); err != nil {
-		t.Fatalf("SaveState (seed): %v", err)
 	}
 	if st := importTermReadState(t, db, shardID); st.Term != lowTerm || st.Vote != 1 {
 		t.Fatalf("seeded hard state reads back as %+v, want term %d vote 1", st, lowTerm)
