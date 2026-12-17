@@ -57,7 +57,7 @@ func (r *diskGateRepo) write(rel, content string) {
 
 func (r *diskGateRepo) git(args ...string) string {
 	r.t.Helper()
-	cmd := exec.Command("git", args...)
+	cmd := exec.CommandContext(r.t.Context(), "git", args...)
 	cmd.Dir = r.dir
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 	out, err := cmd.CombinedOutput()
@@ -76,7 +76,7 @@ func (r *diskGateRepo) commit(msg string) {
 // gate runs the disk gate against diskGateBaseline for the release version.
 func (r *diskGateRepo) gate(version string) (string, error) {
 	r.t.Helper()
-	cmd := exec.Command("bash", diskGateScript, diskGateBaseline, version)
+	cmd := exec.CommandContext(r.t.Context(), "bash", diskGateScript, diskGateBaseline, version)
 	cmd.Dir = r.dir
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 	out, err := cmd.CombinedOutput()
@@ -197,7 +197,7 @@ func TestDiskFormatGate_FrozenFromV1(t *testing.T) {
 		r := newDiskGateRepo(t)
 		r.write("VERSION", "1.0.0\n")
 		r.change(true, true)
-		cmd := exec.Command("bash", diskGateScript, diskGateBaseline)
+		cmd := exec.CommandContext(t.Context(), "bash", diskGateScript, diskGateBaseline)
 		cmd.Dir = r.dir
 		if out, err := cmd.CombinedOutput(); err == nil {
 			t.Fatalf("gate passed a changed layout with VERSION 1.0.0:\n%s", out)
@@ -238,7 +238,7 @@ func TestDiskFormatGate_ListMatchesPinnedLayouts(t *testing.T) {
 		t.Fatal("no disk fixtures parsed from engineering.md")
 	}
 
-	cmd := exec.Command("bash", diskGateScript, "--list")
+	cmd := exec.CommandContext(t.Context(), "bash", diskGateScript, "--list")
 	cmd.Dir = repoRoot
 	out, err := cmd.Output()
 	if err != nil {
