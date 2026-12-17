@@ -39,9 +39,10 @@ const (
 	MagicByte1 byte = 0x43
 
 	// WireVersion is the frame header's wire format version. Like every other
-	// format in this repository it is PINNED at 1 for the whole pre-release
-	// period: a layout change is made in place and every peer is rebuilt, so
-	// the number does not move for it. Receivers gate on EXACT equality; see
+	// format in this repository it was PINNED at 1 until v1.0.0-rc.1: a layout
+	// change was made in place and every peer was rebuilt. From v1.0.0-rc.1 it
+	// bumps with every frame layout change, as the transport version does.
+	// Receivers gate on EXACT equality; see
 	// ValidateFrameHeader and docs/compatibility/architecture.md.
 	WireVersion byte = 0x01
 
