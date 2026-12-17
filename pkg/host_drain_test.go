@@ -483,11 +483,12 @@ func TestHost_Drain_CompletionOnStaleZeroDoesNotReleaseDrain(t *testing.T) {
 	go func() { drainDone <- h.Drain() }()
 
 	waitUntil := time.Now().Add(deadline)
+	var drainC chan struct{}
 	for {
 		h.drainCMu.Lock()
-		created := h.drainC != nil
+		drainC = h.drainC
 		h.drainCMu.Unlock()
-		if created && h.IsDraining() {
+		if drainC != nil && h.IsDraining() {
 			break
 		}
 		select {
@@ -506,6 +507,15 @@ func TestHost_Drain_CompletionOnStaleZeroDoesNotReleaseDrain(t *testing.T) {
 	case <-completerDone:
 	case <-time.After(deadline):
 		t.Fatal("the held completion did not return after release")
+	}
+	// Check drainC itself, not only Drain's result: a scheduling delay could
+	// keep Drain from reporting an early close until after the probe below.
+	select {
+	case <-drainC:
+		t.Fatalf("drainC closed by the held completion while the second operation was pending "+
+			"(pendingOps = %d): it closed drainC on a count read before the draining flag",
+			h.pendingOps.Load())
+	default:
 	}
 
 	select {
