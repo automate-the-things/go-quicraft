@@ -108,8 +108,11 @@ func isShardRefusal(err error) bool {
 // names it, if one does, and every shard a refusal inside names is found.
 // A wrapper whose named shard no refusal inside names is that shard's cause
 // as it is, unless it also carries another shard's refusal: the shard then
-// gets an ownRefusal, which keeps the wrapper's own error kinds and none of
-// the other shards' refusals. It returns nil when no
+// gets an ownRefusal, which keeps whole every error in the wrapper's tree
+// that holds no other shard's refusal, and none of the other shards'
+// refusals. The wrapper itself is not carried: neither its own Is or As
+// method nor the errors on the path from it down to another shard's refusal
+// match against the ownRefusal. It returns nil when no
 // refusal names shardID; a refusal that names no shard (zero, as a custom
 // LogDB may) names none.
 func refusalFor(err error, shardID uint64) error {
@@ -135,11 +138,7 @@ func refusalFor(err error, shardID uint64) error {
 		// A wrapper that names shardID and carries other shards' refusals
 		// is not returned whole: shardID's cause would hold their content.
 		if kinds, other := ownKinds(err, shardID); other {
-			own := &ownRefusal{shard: shardID, kinds: kinds}
-			if m, ok := err.(interface{ Is(error) bool }); ok {
-				own.is = m.Is
-			}
-			return own
+			return &ownRefusal{shard: shardID, kinds: kinds}
 		}
 		return err
 	}
@@ -148,16 +147,22 @@ func refusalFor(err error, shardID uint64) error {
 
 // ownKinds takes apart the tree under a refusal wrapper that names shardID.
 // It reports whether the tree holds a refusal of another shard, and returns
-// the leaves outside every such refusal: the wrapper's own error kinds (its
-// sentinels), which the shard's own refusal keeps for errors.Is.
+// every error of the tree that holds no such refusal, each kept whole (a
+// wrapped *os.PathError stays one, with its own Is and As), descending only
+// into the errors whose tree holds another shard's refusal and skipping
+// those refusals themselves.
 func ownKinds(wrapper error, shardID uint64) (kinds []error, other bool) {
 	var walk func(error)
 	walk = func(e error) {
 		if e == nil {
 			return
 		}
-		if r, ok := e.(shardRefusal); ok && r.RefusedShard() != 0 && r.RefusedShard() != shardID {
+		if isOtherRefusal(e, shardID) {
 			other = true
+			return
+		}
+		if !holdsOtherRefusal(e, shardID) {
+			kinds = append(kinds, e)
 			return
 		}
 		switch u := e.(type) {
@@ -166,13 +171,7 @@ func ownKinds(wrapper error, shardID uint64) (kinds []error, other bool) {
 				walk(c)
 			}
 		case interface{ Unwrap() error }:
-			if c := u.Unwrap(); c != nil {
-				walk(c)
-			} else {
-				kinds = append(kinds, e)
-			}
-		default:
-			kinds = append(kinds, e)
+			walk(u.Unwrap())
 		}
 	}
 	switch u := wrapper.(type) {
@@ -186,14 +185,44 @@ func ownKinds(wrapper error, shardID uint64) (kinds []error, other bool) {
 	return kinds, other
 }
 
+// isOtherRefusal reports that e itself refuses a shard other than shardID.
+func isOtherRefusal(e error, shardID uint64) bool {
+	r, ok := e.(shardRefusal)
+	return ok && r.RefusedShard() != 0 && r.RefusedShard() != shardID
+}
+
+// holdsOtherRefusal reports that e's tree holds a refusal of a shard other
+// than shardID.
+func holdsOtherRefusal(e error, shardID uint64) bool {
+	if e == nil {
+		return false
+	}
+	if isOtherRefusal(e, shardID) {
+		return true
+	}
+	switch u := e.(type) {
+	case interface{ Unwrap() []error }:
+		for _, c := range u.Unwrap() {
+			if holdsOtherRefusal(c, shardID) {
+				return true
+			}
+		}
+	case interface{ Unwrap() error }:
+		return holdsOtherRefusal(u.Unwrap(), shardID)
+	}
+	return false
+}
+
 // ownRefusal is the refusal refusalFor gives a shard that a wrapper names
-// when the wrapper also carries other shards' refusals. It names the shard,
-// unwraps to the wrapper's own error kinds and matches what the wrapper's
-// own Is method matches, and holds nothing of the other shards' refusals.
+// when the wrapper also carries other shards' refusals. It names the shard
+// and unwraps to the errors of the wrapper's tree that hold no other shard's
+// refusal (ownKinds), each kept whole. It holds no reference to the wrapper:
+// the wrapper's own Is and As methods, and the errors on the path from it
+// down to another shard's refusal, are not carried, nor is anything of the
+// other shards' refusals.
 type ownRefusal struct {
 	shard uint64
 	kinds []error
-	is    func(error) bool
 }
 
 // Error implements the error interface.
@@ -215,20 +244,9 @@ func (e *ownRefusal) Error() string {
 // RefusedShard returns the shard whose update was refused.
 func (e *ownRefusal) RefusedShard() uint64 { return e.shard }
 
-// Unwrap returns the wrapper's own error kinds.
-func (e *ownRefusal) Unwrap() []error { return e.kinds }
-
-// Is reports what the wrapper's own Is method reports, except for another
+// Unwrap returns the errors of the wrapper's tree that hold no other
 // shard's refusal.
-func (e *ownRefusal) Is(target error) bool {
-	if e.is == nil {
-		return false
-	}
-	if r, ok := target.(shardRefusal); ok && r.RefusedShard() != e.shard {
-		return false
-	}
-	return e.is(target)
-}
+func (e *ownRefusal) Unwrap() []error { return e.kinds }
 
 // shardCause returns the cause a failed SaveState gives shardID: the
 // refusal in err that names it (refusalFor), else err.
