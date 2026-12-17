@@ -34,12 +34,14 @@
 #         <dir>/<name>.<last-release-tag>.bin (for example
 #         entry.v1.0.0-rc.2.bin), and a compatibility test of the owning
 #         package (the directory above testdata/) feeds them through the
-#         production reader and checks the decoded result: a func TestXxx
-#         that names the kept file in a string literal (a comment does not
-#         count) and calls a function or method the package declares outside
-#         its tests (scripts/disk-compat-tests.go finds them). The gate runs
-#         those tests on the working tree, which a release cuts from HEAD, and
-#         each must pass.
+#         production reader and checks the decoded result: a func TestXxx,
+#         or a subtest it starts with t.Run and a literal name, that starts
+#         no subtest of its own, names the kept file in a string literal (a
+#         comment does not count) and calls a function or method the package
+#         declares outside its tests (scripts/disk-compat-tests.go finds
+#         them). The gate runs those tests on the working tree, which a
+#         release cuts from HEAD, and each must report its own PASS: a
+#         parent passes when the subtest that decodes the kept bytes skips.
 #   - From v1.0.0-rc.2 on, every kept copy of a fixture at the tag
 #     (<dir>/<name>.<release>.bin) also stays kept, unchanged, and decoded by
 #     a passing compatibility test, whether or not the fixture changed: the
@@ -332,33 +334,36 @@ retained() {
 	done < <(git ls-tree --name-only "$tag" -- "$dir/")
 }
 
-# read_by_test <fixture> <kept> succeeds when a _test.go file of the owning
-# package names <kept> in a string literal and calls the package's reader
-# (scripts/disk-compat-tests.go), and every such test passes on the working
-# tree.
+# read_by_test <fixture> <kept> succeeds when a test of the owning package
+# that starts no subtest, or a subtest it starts under a literal name, names
+# <kept> in a string literal and calls the package's reader
+# (scripts/disk-compat-tests.go), and every such test reports its own PASS
+# line on the working tree. A parent's PASS is not enough: it passes when the
+# subtest that decodes <kept> skips.
 read_by_test() {
 	local f=$1 kept=$2
 	local pkg=${f%%/testdata/*}
-	local tests out t
+	local tests top out t
 	if ! tests=$(go run "$here/disk-compat-tests.go" "$pkg" "${kept##*/}"); then
 		echo "  $f: could not list the tests of $pkg" >&2
 		return 1
 	fi
 	if [ -z "$tests" ]; then
-		echo "  $f: no test in $pkg names $kept in a string literal and calls the package's reader" >&2
+		echo "  $f: no test in $pkg names $kept in a string literal and calls the package's reader in a test or literally named subtest that starts no subtest" >&2
 		return 1
 	fi
-	if ! out=$(go test -count=1 -v -run "^($(printf '%s\n' "$tests" | paste -s -d '|'))\$" "./$pkg" 2>&1); then
+	top=$(printf '%s\n' "$tests" | cut -d / -f 1 | sort -u | paste -s -d '|')
+	if ! out=$(go test -count=1 -v -run "^($top)\$" "./$pkg" 2>&1); then
 		echo "  $f: the test reading $kept failed:" >&2
 		printf '%s\n' "$out" | tail -n 20 >&2
 		return 1
 	fi
-	for t in $tests; do
-		if ! printf '%s\n' "$out" | grep -q -F -e "--- PASS: $t "; then
+	while IFS= read -r t; do
+		if ! printf '%s\n' "$out" | grep -q -F -e "--- PASS: $t ("; then
 			echo "  $f: $t, which reads $kept, did not pass (skipped or not run)" >&2
 			return 1
 		fi
-	done
+	done <<<"$tests"
 }
 
 changed=()

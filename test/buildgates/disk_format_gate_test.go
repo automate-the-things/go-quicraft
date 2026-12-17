@@ -88,6 +88,73 @@ func TestDecodesPrevious(t *testing.T) {
 	_, _ = Decode([]byte("testdata/golden/entry.` + diskGateBaseline + `.bin"))
 }
 `
+	// decodesInSubtest decodes and checks the kept bytes in a literally
+	// named subtest.
+	decodesInSubtest = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old layout", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Decode(b)
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
+	// subtestSkipsKept decodes the kept bytes in a literally named subtest
+	// that skips; the parent passes.
+	subtestSkipsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old layout", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+`
+	// tableSkipsKept names the kept file in a table and calls Decode in the
+	// parent too; the subtest of the kept row skips and the parent passes.
+	tableSkipsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	if _, err := Decode([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, file string }{
+		{"old layout", "testdata/golden/entry.` + diskGateBaseline + `.bin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Skip("later")
+			b, _ := os.ReadFile(tc.file)
+			if _, err := Decode(b); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+`
 	// readsKeptNoDecode reads the kept file but never calls the package.
 	readsKeptNoDecode = `package proto
 
@@ -230,6 +297,9 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 		{"kept copy named only in a comment fails", true, true, commentOnly, "", false},
 		{"kept copy read without the package's reader fails", true, true, readsKeptNoDecode, "", false},
 		{"skipped compatibility test fails", true, true, skipsKept, "", false},
+		{"kept copy decoded and checked in a named subtest passes", true, true, decodesInSubtest, "", true},
+		{"skipped decode subtest under a passing parent fails", true, true, subtestSkipsKept, "", false},
+		{"skipped table subtest under a passing parent fails", true, true, tableSkipsKept, "", false},
 		{"reader that rejects the kept copy fails", true, true, readsKept, rejectsOldCodec, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -505,6 +575,9 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}},
 		{"test of the kept copy removed fails", func(r *diskGateRepo) {
 			r.git("rm", "-q", "pkg/proto/golden_previous_test.go")
+		}},
+		{"decode subtest skipped under a passing parent fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", subtestSkipsKept)
 		}},
 		{"kept copy rewritten fails", func(r *diskGateRepo) {
 			r.write(diskGateKept, "new bytes\x00\x09")
