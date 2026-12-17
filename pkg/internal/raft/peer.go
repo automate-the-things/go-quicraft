@@ -1094,12 +1094,17 @@ func (p *Peer) WireVersion() uint64 {
 
 // membershipVotingBitCount returns how many ReadIndex ackBits positions the
 // peer's CURRENT membership would occupy once mirrored into the raft layer:
-// every voter and every witness other than this replica, plus self, which
-// rebuildReplicaToBit seats at bit 0 unconditionally. It counts the membership
-// rather than the raft maps because it must be answerable BEFORE syncRaftRemotes
-// mutates them.
+// every voter and every witness other than this replica, plus this replica's
+// own bit when it holds a vote. An observer holds none, so it does not count
+// itself: an observer of a full 64-voter shard occupies no position and must
+// not fail the shard. The self rule is raft.selfHoldsVotingBit applied to the
+// role m gives this replica, which is the role checkSelfRole derives from m:
+// a listed observer holds no bit, a listed voter or witness holds one, and a
+// replica m does not list keeps its current role. It counts the membership
+// rather than the raft maps because it must be answerable BEFORE
+// syncRaftRemotes mutates them.
 func (p *Peer) membershipVotingBitCount(m *membership) int {
-	count := 1
+	count := 0
 	for id := range m.addresses {
 		if id != p.replicaID {
 			count++
@@ -1109,6 +1114,13 @@ func (p *Peer) membershipVotingBitCount(m *membership) int {
 		if id != p.replicaID {
 			count++
 		}
+	}
+	selfObserver := p.r.isObserver
+	if m.isMember(p.replicaID) {
+		selfObserver = m.isObserver(p.replicaID)
+	}
+	if !selfObserver {
+		count++
 	}
 	return count
 }
