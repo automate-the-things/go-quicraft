@@ -167,6 +167,80 @@ func (c *removeDataCluster) waitHashMatch(i int, live []int) {
 	c.t.Fatalf("host %d never reached the leader's state: %s", i, lastErr)
 }
 
+// pollTick waits for one poll interval or for ctx to end, and fails the test
+// with what it was waiting for when ctx ends first.
+func (c *removeDataCluster) pollTick(ctx context.Context, what string, last error) {
+	c.t.Helper()
+	select {
+	case <-ctx.Done():
+		c.t.Fatalf("waiting for %s: %v (last error: %v)", what, ctx.Err(), last)
+	case <-time.After(10 * time.Millisecond):
+	}
+}
+
+// waitServing returns once a replica among live is leader and a proposal
+// through it commits, bounded by ctx rather than a fixed deadline: a loaded
+// machine can take far longer than one proposal timeout to elect a leader.
+func (c *removeDataCluster) waitServing(ctx context.Context, live []int) {
+	c.t.Helper()
+	var last error
+	for k := 0; ; k++ {
+		for _, i := range live {
+			id, ok, err := c.hosts[i].LeaderID(removeDataShard)
+			if err != nil || !ok || id == 0 {
+				continue
+			}
+			for _, j := range live {
+				if c.replicaOf(j) != id {
+					continue
+				}
+				actx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				_, err := c.hosts[j].SyncPropose(actx, removeDataShard, []byte(fmt.Sprintf("set:serving-%d=%d", k, k)))
+				cancel()
+				if err == nil {
+					return
+				}
+				last = err
+			}
+		}
+		c.pollTick(ctx, fmt.Sprintf("a leader serving proposals among %v", live), last)
+	}
+}
+
+// membershipOf reads host i's linearizable view of the shard's membership.
+func (c *removeDataCluster) membershipOf(ctx context.Context, i int) (*Membership, error) {
+	actx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return c.hosts[i].SyncGetShardMembership(actx, removeDataShard)
+}
+
+// waitRemovedEverywhere returns once every replica in live reads a
+// membership without id, with the read confirmed by the current leader: the
+// removal is then applied on the leader, so it holds no pending membership
+// change and a following add is not rejected for one.
+func (c *removeDataCluster) waitRemovedEverywhere(ctx context.Context, live []int, id uint64) {
+	c.t.Helper()
+	var last error
+	for {
+		done := true
+		for _, i := range append([]int{c.leader(live)}, live...) {
+			m, err := c.membershipOf(ctx, i)
+			if err != nil {
+				last, done = err, false
+				break
+			}
+			if _, ok := m.Nodes[id]; ok {
+				last, done = fmt.Errorf("host %d still lists replica %d", i, id), false
+				break
+			}
+		}
+		if done {
+			return
+		}
+		c.pollTick(ctx, fmt.Sprintf("replica %d removed on %v", id, live), last)
+	}
+}
+
 // waitAppliedMatch waits until host i has applied the leader's index. It is
 // waitHashMatch for a replica restarted from its own snapshot: the hashing
 // state machine keeps its digest out of its snapshot, so such a replica
@@ -231,7 +305,14 @@ func TestSyncRemoveData_RefusesRunningRemovesStoppedReplica(t *testing.T) {
 			t.Fatalf("StartShard[%d]: %v", i, err)
 		}
 	}
+	// Every wait below is bounded by the test's own context and ends on an
+	// event (a leader serving, a membership read), never on a fixed delay:
+	// under -race on a loaded machine the cluster can take far longer than
+	// one proposal timeout to elect its first leader.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
 	all := []int{0, 1, 2}
+	c.waitServing(ctx, all)
 	c.propose(all, "before", 10)
 
 	leader := c.leader(all)
@@ -303,11 +384,27 @@ func TestSyncRemoveData_RefusesRunningRemovesStoppedReplica(t *testing.T) {
 	// It rejoins under a new ID from the same address and data directory and
 	// catches up. The removed replica's key is tombstoned by the shard
 	// (raft.ErrRemovedMemberIdentity), so the host restarts with a new one.
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := c.hosts[c.leader(live)].SyncRequestRemoveNode(ctx, removeDataShard, fid, 0); err != nil {
-		t.Fatalf("SyncRequestRemoveNode(%d): %v", fid, err)
+	// A leadership move can refuse the removal (or leave its commit unknown),
+	// so it is retried until the current leader reads the replica gone.
+	for {
+		lead := c.leader(live)
+		err := c.hosts[lead].SyncRequestRemoveNode(ctx, removeDataShard, fid, 0)
+		if err == nil {
+			break
+		}
+		if m, mErr := c.membershipOf(ctx, lead); mErr == nil {
+			if _, ok := m.Nodes[fid]; !ok {
+				break
+			}
+		}
+		if (!errors.Is(err, ErrNotLeader) && !errors.Is(err, ErrRejected)) || ctx.Err() != nil {
+			t.Fatalf("SyncRequestRemoveNode(%d): %v", fid, err)
+		}
+		c.pollTick(ctx, fmt.Sprintf("removal of replica %d", fid), err)
 	}
+	// The add below is refused while the removal is a pending membership
+	// change: wait until it is applied on the leader and every live replica.
+	c.waitRemovedEverywhere(ctx, live, fid)
 	if err := fh.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -321,22 +418,27 @@ func TestSyncRemoveData_RefusesRunningRemovesStoppedReplica(t *testing.T) {
 	c.hosts[f] = fh
 	newID := uint64(4)
 	// The removal can move leadership while the add is in flight; a
-	// not-leader refusal may still commit, so retry until it is a member.
+	// not-leader refusal may still commit, and a new leader holds the
+	// removal as a pending change until it applies it (ErrRejected), so
+	// retry, after a membership read, until it is a member.
 	for {
-		lh := c.hosts[c.leader(live)]
-		err := lh.SyncRequestAddNodeWithIdentity(ctx, removeDataShard, newID, c.addrs[f], fh.NodeIdentity(), 0)
+		lead := c.leader(live)
+		err := c.hosts[lead].SyncRequestAddNodeWithIdentity(ctx, removeDataShard, newID, c.addrs[f], fh.NodeIdentity(), 0)
 		if err == nil {
 			break
 		}
-		if m, mErr := lh.SyncGetShardMembership(ctx, removeDataShard); mErr == nil {
+		if m, mErr := c.membershipOf(ctx, lead); mErr == nil {
 			if _, ok := m.Nodes[newID]; ok {
 				break
 			}
 		}
-		if !errors.Is(err, ErrNotLeader) || ctx.Err() != nil {
+		if (!errors.Is(err, ErrNotLeader) && !errors.Is(err, ErrRejected)) || ctx.Err() != nil {
 			t.Fatalf("SyncRequestAddNodeWithIdentity(%d): %v", newID, err)
 		}
-		time.Sleep(20 * time.Millisecond)
+		if errors.Is(err, ErrRejected) {
+			c.waitRemovedEverywhere(ctx, live, fid)
+		}
+		c.pollTick(ctx, fmt.Sprintf("add of replica %d", newID), err)
 	}
 	rejoin := testShardConfig(removeDataShard, newID)
 	rejoin.MemberIdentities = map[uint64]string{newID: fh.NodeIdentity()}
