@@ -227,6 +227,43 @@ func importTermRequireAnswered(ctx context.Context, t *testing.T, c *removeDataC
 	}
 }
 
+// importTermRequireAnsweredTerm reads the answered writes from the log store
+// of each surviving host and requires every one it finds to carry a term above
+// the imported snapshot's: a write committed at or below snapTerm would make a
+// replica holding only the snapshot look as current as the writes' holders.
+func importTermRequireAnsweredTerm(t *testing.T, c *removeDataCluster, live []int, snapTerm uint64) {
+	t.Helper()
+	found := 0
+	for _, i := range live {
+		replicaID := uint64(i + 1)
+		first, n, err := c.hosts[i].logdb.EntryRange(removeDataShard, replicaID)
+		if err != nil {
+			t.Fatalf("EntryRange[%d]: %v", i, err)
+		}
+		if n == 0 {
+			continue
+		}
+		ents, _, err := c.hosts[i].logdb.IterateEntries(nil, 0, removeDataShard, replicaID,
+			first, first+n, math.MaxUint64)
+		if err != nil {
+			t.Fatalf("IterateEntries[%d]: %v", i, err)
+		}
+		for _, e := range ents {
+			if !bytes.Contains(e.Cmd, []byte(importTermAckedPrefix)) {
+				continue
+			}
+			found++
+			if e.Term <= snapTerm {
+				t.Fatalf("host %d holds an answered write at index %d in term %d, want a term "+
+					"above the imported snapshot's %d", i, e.Index, e.Term, snapTerm)
+			}
+		}
+	}
+	if found == 0 {
+		t.Fatalf("no answered write is in the log store of hosts %v: the term check proves nothing", live)
+	}
+}
+
 // TestImportSnapshot_ImportedReplicasKeepAnsweredWrites restores one exported
 // snapshot as the runbook does: on one host, as the only member. It answers
 // writes alone, the other two hosts are added back one at a time, and the
@@ -248,6 +285,7 @@ func TestImportSnapshot_ImportedReplicasKeepAnsweredWrites(t *testing.T) {
 	importTermStop(t, c, 0)
 
 	importTermRequireAnswered(ctx, t, c, []int{1, 2}, keys, snapTerm)
+	importTermRequireAnsweredTerm(t, c, []int{1, 2}, snapTerm)
 }
 
 // TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites restores one
