@@ -244,34 +244,59 @@ func startCountingShard(t *testing.T, c *testCluster, shardID uint64) []*atomic.
 
 // isolateUntilSnapshot cuts node idx off, waits until the leader has applied
 // snapshotLead entries past it, rejoins it and waits until it has recovered
-// from a snapshot and caught up.
+// from a snapshot and caught up, isolating it again with a longer lead when
+// it caught up from the log instead.
 func isolateUntilSnapshot(t *testing.T, c *testCluster, shardID uint64, idx int, recoveries *atomic.Uint64) {
 	t.Helper()
 	replica := uint64(idx + 1)
 	before := recoveries.Load()
-	behind := shardApplied(c, idx, shardID)
-	netfault.Isolate(replica)
-	requireInstalled(t)
-	c.hostsMu.RLock()
-	nodes := len(c.hosts)
-	c.hostsMu.RUnlock()
-	requireCut(t, shardID, []int{idx}, otherNodes(nodes, []int{idx}))
-	t.Logf("isolated node[%d](replica=%d) at applied=%d", idx, replica, behind)
+	// The leader snapshots and compacts asynchronously, so running
+	// snapshotLead entries past the follower does not guarantee its next entry
+	// is gone: a short isolation can end before the compaction lands and the
+	// follower then catches up from the log. Such a round proves nothing, so
+	// it is repeated with a longer lead and hold; a follower that never
+	// recovers from a snapshot still fails the case.
+	const rounds = 4
+	for round := range rounds {
+		lead := uint64(snapshotLead) << round
+		hold := time.Duration(round+1) * 2 * time.Second
+		behind := shardApplied(c, idx, shardID)
+		netfault.Isolate(replica)
+		requireInstalled(t)
+		c.hostsMu.RLock()
+		nodes := len(c.hosts)
+		c.hostsMu.RUnlock()
+		requireCut(t, shardID, []int{idx}, otherNodes(nodes, []int{idx}))
+		start := time.Now()
+		t.Logf("round %d: isolated node[%d](replica=%d) at applied=%d until the leader is %d entries past it and %v passed",
+			round, idx, replica, behind, lead, hold)
 
-	waitForCondition(t, 60*time.Second, "leader runs past the isolated follower", func() bool {
-		l := c.findLeader(shardID)
-		return l >= 0 && l != idx && shardApplied(c, l, shardID) > behind+snapshotLead
-	})
-	netfault.Rejoin(replica)
-	t.Logf("rejoined node[%d]", idx)
+		waitForCondition(t, 60*time.Second, "leader runs past the isolated follower", func() bool {
+			l := c.findLeader(shardID)
+			return l >= 0 && l != idx && shardApplied(c, l, shardID) > behind+lead
+		})
+		if rest := hold - time.Since(start); rest > 0 {
+			sleepFor(rest)
+		}
+		netfault.Rejoin(replica)
+		t.Logf("round %d: rejoined node[%d] after %v", round, idx, time.Since(start))
 
-	waitForCondition(t, 60*time.Second, "isolated follower recovers from a snapshot", func() bool {
-		return recoveries.Load() > before
-	})
-	waitForCondition(t, 60*time.Second, "isolated follower catches up", func() bool {
-		l := c.findLeader(shardID)
-		return l >= 0 && shardApplied(c, idx, shardID)+snapshotLead/2 >= shardApplied(c, l, shardID)
-	})
+		caughtUp := func() bool {
+			l := c.findLeader(shardID)
+			return l >= 0 && shardApplied(c, idx, shardID)+snapshotLead/2 >= shardApplied(c, l, shardID)
+		}
+		waitForCondition(t, 60*time.Second, "isolated follower recovers from a snapshot or catches up", func() bool {
+			return recoveries.Load() > before || caughtUp()
+		})
+		// A recovery publishes the applied index as the count lands; let it.
+		sleepFor(500 * time.Millisecond)
+		if recoveries.Load() > before {
+			waitForCondition(t, 60*time.Second, "isolated follower catches up", caughtUp)
+			return
+		}
+		t.Logf("round %d: node[%d] caught up from the log without a snapshot; isolating it again", round, idx)
+	}
+	t.Fatalf("node[%d] did not recover from a snapshot in %d isolations", idx, rounds)
 }
 
 // transferLeadership moves leadership to node target, asking again every two
