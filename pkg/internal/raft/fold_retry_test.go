@@ -280,16 +280,13 @@ func TestFoldRetry_PiggybackDiscardedBeforeCommit(t *testing.T) {
 	if err := p.Commit(u); err != nil {
 		t.Fatalf("Commit: %v", err)
 	}
-	// The leader commits 4. The heartbeat retries the fold the failed read at
-	// restart left behind; 4 has not been handed to Commit.
+	// The leader commits 4 and a piggyback hands it out.
 	if err := p.Handle(proto.Message{
-		Type: proto.Heartbeat, ShardID: 1, From: 2, To: 1, Term: 1, Commit: 4,
-		Origin: proto.OriginRemote,
+		Type: proto.Replicate, ShardID: 1, From: 2, To: 1, Term: 1,
+		LogIndex: 4, LogTerm: 1, Commit: 4, Origin: proto.OriginRemote,
 	}); err != nil {
-		t.Fatalf("Handle(Heartbeat): %v", err)
+		t.Fatalf("Handle(Replicate): %v", err)
 	}
-	wantFoldAt3(t, p, "after a heartbeat with 4 committed and not yet delivered")
-
 	pb, err := p.GetPiggybackUpdate(0)
 	if err != nil {
 		t.Fatalf("GetPiggybackUpdate: %v", err)
@@ -297,14 +294,33 @@ func TestFoldRetry_PiggybackDiscardedBeforeCommit(t *testing.T) {
 	if n := len(pb.CommittedEntries); n == 0 || pb.CommittedEntries[n-1].Index != 4 {
 		t.Fatalf("fixture: piggyback entries %v, want a batch ending at 4", pb.CommittedEntries)
 	}
-	// The engine drops the piggyback before Commit.
+	// With the piggyback in flight neither a heartbeat nor a requested Tick
+	// folds past processed.
+	if err := p.Handle(proto.Message{
+		Type: proto.Heartbeat, ShardID: 1, From: 2, To: 1, Term: 1, Commit: 4,
+		Origin: proto.OriginRemote,
+	}); err != nil {
+		t.Fatalf("Handle(Heartbeat): %v", err)
+	}
+	wantFoldAt3(t, p, "after a heartbeat with the piggyback ending at 4 in flight")
+	p.RequestConfigFold()
+	p.Tick()
+	wantFoldAt3(t, p, "after a requested Tick with the piggyback ending at 4 in flight")
+
+	// The engine drops the piggyback before Commit: nothing is in flight, so
+	// the requested Tick folds to the commit index.
 	p.DiscardCommitInFlight()
 	if p.commitInFlight {
 		t.Fatal("commitInFlight still set after the piggyback batch was discarded")
 	}
 	p.RequestConfigFold()
 	p.Tick()
-	wantFoldAt3(t, p, "after a requested Tick with the discarded batch not re-delivered")
+	if got := p.ConfigFoldedThrough(); got != 4 {
+		t.Fatalf("fold marker %d after a requested Tick with the piggyback discarded, want 4", got)
+	}
+	if _, ok := p.GetMembership().Addresses[5]; !ok {
+		t.Fatal("the change at 4 did not reach the membership with nothing in flight")
+	}
 
 	commitBatchAt4(t, p)
 }
@@ -318,10 +334,6 @@ func TestFoldRetry_RequestedTickBetweenDeliveryAndCommit(t *testing.T) {
 	lr.failing = false
 
 	replicateChangeAt4(t, p, 4)
-	p.RequestConfigFold()
-	p.Tick()
-	wantFoldAt3(t, p, "after a requested Tick with 4 committed and not yet handed out")
-
 	u, err := p.GetUpdate(true, 0)
 	if err != nil {
 		t.Fatalf("GetUpdate: %v", err)
@@ -341,6 +353,69 @@ func TestFoldRetry_RequestedTickBetweenDeliveryAndCommit(t *testing.T) {
 	}
 	if _, ok := p.GetMembership().Addresses[5]; !ok {
 		t.Fatal("the change at 4 did not reach the membership at its Commit")
+	}
+}
+
+// TestFoldRetry_RequestedTickNothingInFlight: with nothing handed out, a
+// requested Tick folds to the commit index, as on main.
+func TestFoldRetry_RequestedTickNothingInFlight(t *testing.T) {
+	quietLogs(t)
+	p, lr := foldBehindPeer(t)
+	lr.failing = false
+
+	replicateChangeAt4(t, p, 4)
+	p.RequestConfigFold()
+	p.Tick()
+	if got := p.ConfigFoldedThrough(); got != 4 {
+		t.Fatalf("fold marker %d after a requested Tick with nothing in flight, want 4", got)
+	}
+	if _, ok := p.GetMembership().Addresses[5]; !ok {
+		t.Fatal("the change at 4 did not reach the membership with nothing in flight")
+	}
+	if p.configFoldReadFailed {
+		t.Fatal("read-failure flag still set once the fold reached the commit index")
+	}
+}
+
+// TestFoldRetry_CampaignFindsFaultAboveProcessed: an undecodable config
+// entry above processed, in a batch in flight, is found by the campaign
+// resolver's read-only check and stored, the fold stays at processed and the
+// campaign is refused.
+func TestFoldRetry_CampaignFindsFaultAboveProcessed(t *testing.T) {
+	quietLogs(t)
+	p, lr := foldBehindPeer(t)
+	lr.failing = false
+
+	if err := p.Handle(proto.Message{
+		Type: proto.Replicate, ShardID: 1, From: 2, To: 1, Term: 1,
+		LogIndex: 3, LogTerm: 1, Commit: 4, Origin: proto.OriginRemote,
+		Entries: []proto.Entry{{Index: 4, Term: 1, Type: proto.EntryConfigChange,
+			Cmd: []byte{0xff, 0xff, 0xff}}},
+	}); err != nil {
+		t.Fatalf("Handle(Replicate): %v", err)
+	}
+	u, err := p.GetUpdate(true, 0)
+	if err != nil {
+		t.Fatalf("GetUpdate: %v", err)
+	}
+	if n := len(u.CommittedEntries); n == 0 || u.CommittedEntries[n-1].Index != 4 {
+		t.Fatalf("fixture: committed entries %v, want a batch ending at 4", u.CommittedEntries)
+	}
+	if p.configFault != nil {
+		t.Fatalf("fixture: configuration fault %v stored before the election timeout", p.configFault)
+	}
+	term := p.r.term
+	if targets := tickToCampaign(t, p); len(targets) != 0 {
+		t.Fatalf("campaign solicited %v with a faulty config entry in flight, want none", targets)
+	}
+	if p.r.state != follower || p.r.term != term {
+		t.Fatalf("state %v term %d, want a follower at term %d", p.r.state, p.r.term, term)
+	}
+	if p.configFault == nil {
+		t.Fatal("the faulty config entry at 4 above processed was not stored as a configuration fault")
+	}
+	if got := p.ConfigFoldedThrough(); got != 3 {
+		t.Fatalf("fold marker %d, want 3: the read-only check moved the marker", got)
 	}
 }
 

@@ -259,21 +259,23 @@ type Peer struct {
 	foldRequested atomic.Bool
 
 	// configFoldReadFailed is set when a fold read of the log fails and
-	// cleared only when the fold marker reaches processed, so a good read
-	// that stops below it (a stall or a capped pass) keeps it set. A heartbeat folds again only
-	// then: a marker that merely trails the commit index until the next
-	// commit batch is not behind. Step worker only.
+	// cleared only when the fold marker reaches the fold target
+	// (configFoldTarget: processed while a batch is in flight, the commit
+	// index otherwise), so a good read that stops below it keeps it set. A
+	// heartbeat folds again only then. Step worker only.
 	configFoldReadFailed bool
 
 	// commitInFlight is true from a GetUpdate or GetPiggybackUpdate that
 	// hands out committed entries until the Commit that takes them advances
 	// processed, or until the engine drops the update before Commit
 	// (DiscardCommitInFlight, where it clears commitPending). The batch in
-	// flight starts at processed+1 and is folded by its own Commit. The
-	// heartbeat retry and the requested tick (retryConfigFold) never fold past
-	// processed; the campaign resolver (resolveStaleStartupConfig) stops at
-	// processed while it is set, checks the committed entries above read-only
-	// for a fault, and refuses the campaign until the batch ends.
+	// flight starts at processed+1 and is folded by its own Commit. While it
+	// is set every fold path outside Commit (the heartbeat retry and the
+	// requested tick in retryConfigFold, the campaign resolver in
+	// resolveStaleStartupConfig) stops at processed; with it clear they fold
+	// to the commit index (configFoldTarget). The campaign resolver also
+	// checks the committed entries above processed read-only for a fault and
+	// refuses the campaign until the batch ends.
 	commitInFlight bool
 }
 
@@ -667,19 +669,18 @@ func (p *Peer) DiscardCommitInFlight() {
 	p.commitInFlight = false
 }
 
-// retryConfigFold folds again up to the last index handed to Commit and
-// finished there (log.processed), when the fold marker is below it: one pass
-// that stops at the first entry it cannot read. That is the one rule on every
-// fold path (this retry, the requested Tick, the campaign gate): entries above
-// processed, in a batch in flight or not yet handed out, are folded by the
-// Commit that takes them, so folding them here first would move the marker
-// past what the apply path has been given. Called from the step worker only,
+// retryConfigFold folds again up to configFoldTarget, when the fold marker is
+// below it: one pass that stops at the first entry it cannot read. That is the
+// one rule on every fold path (this retry, the requested Tick, the campaign
+// gate): while a batch is in flight (commitInFlight) the fold stops at
+// log.processed, since the batch is folded by its own Commit; with nothing in
+// flight it folds to the commit index. Called from the step worker only,
 // on a heartbeat after a failed read (configFoldReadFailed) and on a
 // requested Tick, so reads never overlap and a store that keeps failing costs
 // one read per heartbeat. A configuration fault found on the way is stored,
 // so the engine fails the shard.
 func (p *Peer) retryConfigFold() {
-	to := p.r.log.processed
+	to := p.configFoldTarget()
 	if p.configFault != nil || p.configFoldedThrough >= to {
 		return
 	}

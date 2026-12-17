@@ -137,9 +137,9 @@ func (p *Peer) advanceConfigFold(to uint64, batch []proto.Entry) (bool, error) {
 		}
 		p.clearJoiningIfKnown()
 	}
-	// Cleared only at processed: a pass that stopped below it, on a good
-	// read or a capped one, has not caught up with what Commit was given.
-	if p.configFoldedThrough >= p.r.log.processed {
+	// Cleared only at the fold target (configFoldTarget): a pass that
+	// stopped below it, on a good read or a stalled one, has not caught up.
+	if p.configFoldedThrough >= p.configFoldTarget() {
 		p.configFoldReadFailed = false
 	}
 	p.configFoldedPub.Store(p.configFoldedThrough)
@@ -200,6 +200,21 @@ func (p *Peer) configFoldEntries(low, to uint64, batch []proto.Entry) ([]proto.E
 // Each step that fails refuses this campaign only; the caller tries again at
 // the next timeout. A fault found on the way is stored, so the engine fails
 // the shard without a commit.
+// configFoldTarget is the index every fold path outside Commit folds to (the
+// heartbeat retry, the requested Tick, the campaign resolver). While a batch
+// is in flight (commitInFlight: handed out, not yet through Commit or
+// discarded) it is log.processed, the last index handed to Commit and
+// finished there: the batch is folded by its own Commit, and folding it here
+// first would move the marker past what the apply path has been given. With
+// nothing in flight no entry above processed has been handed out, so it is
+// the commit index.
+func (p *Peer) configFoldTarget() uint64 {
+	if p.commitInFlight {
+		return p.r.log.processed
+	}
+	return p.r.log.committed
+}
+
 func (p *Peer) resolveStaleStartupConfig() bool {
 	if p.configFault != nil {
 		p.log().Error("configuration fault: refusing to campaign on a voting set "+
@@ -210,11 +225,7 @@ func (p *Peer) resolveStaleStartupConfig() bool {
 		)
 		return false
 	}
-	to := p.r.log.committed
-	if p.commitInFlight {
-		to = p.r.log.processed
-	}
-	complete, err := p.advanceConfigFold(to, nil)
+	complete, err := p.advanceConfigFold(p.configFoldTarget(), nil)
 	if err != nil {
 		p.log().Error("configuration tail holds an undecodable committed config entry: "+
 			"refusing to campaign on a configuration this replica cannot reconstruct",
