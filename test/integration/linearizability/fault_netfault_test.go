@@ -56,6 +56,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"os"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -187,18 +188,56 @@ func shardApplied(c *testCluster, idx int, shardID uint64) uint64 {
 	return info.LastApplied
 }
 
-// recoveryCountingSM counts the snapshot recoveries of one replica's state
+// recoveryCounter records the snapshot recoveries of one replica's state
 // machine, the evidence that a snapshot-recovery case recovered from one.
-type recoveryCountingSM struct {
-	*kvStateMachine
-	recoveries *atomic.Uint64
+// Every recovery takes a start number when it begins; lastOK holds the
+// highest start number of a recovery that succeeded, so a case can tell a
+// recovery that began after a point (its start number is above started read
+// at that point) from one that began earlier and finished late.
+type recoveryCounter struct {
+	started atomic.Uint64
+	lastOK  atomic.Uint64
 }
 
-// RecoverFromSnapshot recovers the wrapped machine and counts a success.
+// begin numbers a recovery as it starts.
+func (c *recoveryCounter) begin() uint64 {
+	return c.started.Add(1)
+}
+
+// succeeded records that the recovery numbered n succeeded.
+func (c *recoveryCounter) succeeded(n uint64) {
+	for {
+		cur := c.lastOK.Load()
+		if n <= cur || c.lastOK.CompareAndSwap(cur, n) {
+			return
+		}
+	}
+}
+
+// mark returns the start number of the latest recovery begun so far.
+func (c *recoveryCounter) mark() uint64 {
+	return c.started.Load()
+}
+
+// recoveredSince reports whether a recovery that began after mark succeeded.
+func (c *recoveryCounter) recoveredSince(mark uint64) bool {
+	return c.lastOK.Load() > mark
+}
+
+// recoveryCountingSM counts the snapshot recoveries of one replica's state
+// machine in a recoveryCounter.
+type recoveryCountingSM struct {
+	*kvStateMachine
+	recoveries *recoveryCounter
+}
+
+// RecoverFromSnapshot numbers the recovery as it starts, recovers the wrapped
+// machine and records a success under that number.
 func (r *recoveryCountingSM) RecoverFromSnapshot(ctx context.Context, rd io.Reader, stopper <-chan struct{}) error {
+	n := r.recoveries.begin()
 	err := r.kvStateMachine.RecoverFromSnapshot(ctx, rd, stopper)
 	if err == nil {
-		r.recoveries.Add(1)
+		r.recoveries.succeeded(n)
 	}
 	return err
 }
@@ -218,16 +257,16 @@ func snapshotShardConfig(shardID, replicaID uint64) config.Config {
 // startCountingShard starts the shard on every founder with snapshotShardConfig
 // and state machines that count their snapshot recoveries, indexed by node.
 // It is startShardWithConfig with the create function wrapped.
-func startCountingShard(t *testing.T, c *testCluster, shardID uint64) []*atomic.Uint64 {
+func startCountingShard(t *testing.T, c *testCluster, shardID uint64) []*recoveryCounter {
 	t.Helper()
 	members := c.members()
 	trackers := make([]*smTracker, len(c.hosts))
-	counts := make([]*atomic.Uint64, len(c.hosts))
+	counts := make([]*recoveryCounter, len(c.hosts))
 	for i, h := range c.hosts {
 		replicaID := uint64(i + 1)
 		inner, tracker := kvCreateFunc()
 		trackers[i] = tracker
-		counts[i] = new(atomic.Uint64)
+		counts[i] = new(recoveryCounter)
 		n := counts[i]
 		createFn := func(sid, rid uint64) interface{} {
 			return &recoveryCountingSM{kvStateMachine: inner(sid, rid).(*kvStateMachine), recoveries: n}
@@ -246,10 +285,9 @@ func startCountingShard(t *testing.T, c *testCluster, shardID uint64) []*atomic.
 // snapshotLead entries past it, rejoins it and waits until it has recovered
 // from a snapshot and caught up, isolating it again with a longer lead when
 // it caught up from the log instead.
-func isolateUntilSnapshot(t *testing.T, c *testCluster, shardID uint64, idx int, recoveries *atomic.Uint64) {
+func isolateUntilSnapshot(t *testing.T, c *testCluster, shardID uint64, idx int, recoveries *recoveryCounter) {
 	t.Helper()
 	replica := uint64(idx + 1)
-	before := recoveries.Load()
 	// The leader snapshots and compacts asynchronously, so running
 	// snapshotLead entries past the follower does not guarantee its next entry
 	// is gone: a short isolation can end before the compaction lands and the
@@ -279,6 +317,10 @@ func isolateUntilSnapshot(t *testing.T, c *testCluster, shardID uint64, idx int,
 			sleepFor(rest)
 		}
 		netfault.Rejoin(replica)
+		// Only a recovery that starts after the rejoin counts: the transport
+		// drops every snapshot to a cut follower, so one begun before the
+		// rejoin would mean the isolation leaked.
+		before := recoveries.mark()
 		t.Logf("round %d: rejoined node[%d] after %v", round, idx, time.Since(start))
 
 		caughtUp := func() bool {
@@ -286,11 +328,11 @@ func isolateUntilSnapshot(t *testing.T, c *testCluster, shardID uint64, idx int,
 			return l >= 0 && shardApplied(c, idx, shardID)+snapshotLead/2 >= shardApplied(c, l, shardID)
 		}
 		waitForCondition(t, 60*time.Second, "isolated follower recovers from a snapshot or catches up", func() bool {
-			return recoveries.Load() > before || caughtUp()
+			return recoveries.recoveredSince(before) || caughtUp()
 		})
 		// A recovery publishes the applied index as the count lands; let it.
 		sleepFor(500 * time.Millisecond)
-		if recoveries.Load() > before {
+		if recoveries.recoveredSince(before) {
 			waitForCondition(t, 60*time.Second, "isolated follower catches up", caughtUp)
 			return
 		}
@@ -559,9 +601,12 @@ func (w *faultWorkload) phase(name string, sides ...[]int) func() {
 	}
 }
 
-// readBack reads every key from node idx, each read recorded in the history
-// under a client id no worker uses, so the checker validates the state that
-// node holds. It fails unless at least one read completed.
+// readBack reads from node idx every key the cluster acknowledged a put for
+// and every warmup key, each read recorded in the history under a client id
+// no worker uses, so the checker validates the state that node holds. Each
+// key must be served once with success; a read that fails or times out is
+// retried against the same node up to readBackAttempts times, after which the
+// case fails naming the key and the node.
 func (w *faultWorkload) readBack(idx int) {
 	w.t.Helper()
 	c := w.cluster
@@ -569,16 +614,50 @@ func (w *faultWorkload) readBack(idx int) {
 	host := c.hosts[idx]
 	c.hostsMu.RUnlock()
 	clientID := int(w.readers.Add(1))
-	served := 0
-	for k := range w.numKeys {
-		if w.get(clientID, idx, host, fmt.Sprintf("key-%d", k)) == nil {
-			served++
+	keys := w.ackedKeys()
+	for _, key := range keys {
+		var err error
+		for attempt := 1; attempt <= readBackAttempts; attempt++ {
+			if err = w.get(clientID, idx, host, key); err == nil {
+				break
+			}
+			w.t.Logf("node[%d] read-back of %s attempt %d of %d failed: %v", idx, key, attempt, readBackAttempts, err)
+		}
+		if err != nil {
+			w.t.Fatalf("node[%d] did not serve a read of %s in %d attempts: %v", idx, key, readBackAttempts, err)
 		}
 	}
-	w.t.Logf("node[%d] served %d of %d read-backs", idx, served, w.numKeys)
-	if served == 0 {
-		w.t.Fatalf("node[%d] served none of %d reads of its state: nothing it holds was checked", idx, w.numKeys)
+	w.t.Logf("node[%d] served a read-back of each of %d acknowledged keys", idx, len(keys))
+}
+
+// readBackAttempts bounds the reads readBack sends one node for one key
+// before the case fails: a read that times out or fails is retried against
+// the same node, since the node under test must serve it.
+const readBackAttempts = 5
+
+// warmupKeys are the keys warmupCluster writes before the workload starts.
+var warmupKeys = []string{"warmup-0", "warmup-1", "warmup-2"}
+
+// ackedKeys returns, sorted, every key the recorder holds an acknowledged put
+// for, together with the keys warmupCluster wrote.
+func (w *faultWorkload) ackedKeys() []string {
+	seen := make(map[string]struct{})
+	for _, k := range warmupKeys {
+		seen[k] = struct{}{}
 	}
+	w.recorder.mu.Lock()
+	for _, op := range w.recorder.ops {
+		if op.determinate && op.input.Op == "put" {
+			seen[op.input.Key] = struct{}{}
+		}
+	}
+	w.recorder.mu.Unlock()
+	keys := make([]string, 0, len(seen))
+	for k := range seen {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // stop keeps the clients running for faultObserveWindow after the last fault
@@ -617,14 +696,18 @@ func (w *faultWorkload) stop(minRun time.Duration) {
 // inFlight counts the operations in flight at some point of the window
 // (begin, end]: called by end and not returned by begin (an operation that
 // never returned is in flight to the end of the history), sent to a node of
-// nodes, or to any node when nodes is nil. Call it only after the clients
-// stopped.
+// nodes, or to any node when nodes is nil. A call that failed or timed out
+// ends where it returned, not at the end of the history: the model keeps it
+// open, but it cannot have spanned a phase that began after it returned.
+// Call it only after the clients stopped.
 func (w *faultWorkload) inFlight(begin, end int64, nodes []int) int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.recorder.mu.Lock()
+	defer w.recorder.mu.Unlock()
 	n := 0
 	for _, op := range w.ops {
-		if op.rec.callSeq > end || (op.rec.determinate && op.rec.returnSeq <= begin) {
+		if op.rec.callSeq > end || (op.rec.endSeq != 0 && op.rec.endSeq <= begin) {
 			continue
 		}
 		if nodes == nil || containsNode(nodes, op.node) {
