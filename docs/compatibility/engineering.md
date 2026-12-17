@@ -474,6 +474,7 @@ the owning package's `testdata/golden/`.
 | `snapshot.meta` | `engine.MarshalSnapshotMeta` | `engine.ParseSnapshotMeta` | `pkg/internal/engine/testdata/golden/snapshot-meta.bin` |
 | at-rest snapshot frame context (`QRSNAP1`) | `(*SnapshotAAD).Frame` | rebuilt by the reader and authenticated | `pkg/internal/engine/testdata/golden/snapshot-frame-aad.bin` |
 | exported artifact (`QRSNAP01` header, payload, `QRSNTRLR` trailer) | `marshalSnapshotArtifactHeader`, `snapshotArtifactTrailer.marshal` | `readSnapshotArtifactHeader`, `parseSnapshotArtifactTrailer` | `pkg/testdata/golden/export-artifact.bin` |
+| `NodeHostDir/host.identity` (`QRHOSTID`) | `marshalHostIdentity` | `parseHostIdentity`, read on every start by `checkHostIdentity` | `pkg/testdata/golden/host-identity.bin` |
 | barrier ciphertext frame (epoch, algorithm, nonce, ciphertext and tag) | `(*Barrier).encryptLocked` | `(*Barrier).decryptLocked` | `pkg/seal/testdata/golden/barrier-frame.bin` |
 | sealed root key ciphertext (salt, nonce, wrapped key and tag) | `(*SoftwareStrategy).sealedFromCipher` | `(*SoftwareStrategy).UnsealRootKey` | `pkg/seal/testdata/golden/sealed-root-key.bin` |
 | sealed state MAC (version 2) | `sealedStateMAC` | `verifySealedStateMAC` | `pkg/seal/testdata/golden/sealed-state-mac.bin` |
