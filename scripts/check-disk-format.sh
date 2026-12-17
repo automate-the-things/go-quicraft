@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # check-disk-format.sh <last-release-tag> [release-version]
-# check-disk-format.sh --list | --discriminators
+# check-disk-format.sh --list | --discriminators | --values
 #
 # Release gate for the persisted disk layouts, as check-wire-version.sh is the
 # gate for the wire layout. Every layout a later build must read from disk is
@@ -25,7 +25,10 @@
 #     old one. A changed or removed fixture passes only with both:
 #       - a version bump: a discriminator of the layout (its version number,
 #         magic or WAL payload-type byte, listed in discriminators below)
-#         is declared differently at HEAD than at the tag; and
+#         has a different value at HEAD than at the tag. The value is
+#         evaluated, not the source text: a comment or another spelling of
+#         the same number is no bump, and a value moved behind an unchanged
+#         alias is one (see value below); and
 #       - the tag's bytes kept and decoded: the old bytes of
 #         <dir>/<name>.bin are kept, unchanged, at
 #         <dir>/<name>.<last-release-tag>.bin (for example
@@ -37,11 +40,18 @@
 #         its tests (scripts/disk-compat-tests.go finds them). The gate runs
 #         those tests on the working tree, which a release cuts from HEAD, and
 #         each must pass.
-#     This rule lives in bumped and kept_and_read below and nowhere else.
+#   - From v1.0.0-rc.2 on, every kept copy of a fixture at the tag
+#     (<dir>/<name>.<release>.bin) also stays kept, unchanged, and decoded by
+#     a passing compatibility test, whether or not the fixture changed: the
+#     tag read those older layouts, and the directories it wrote can still
+#     hold records in them.
+#     This rule lives in bumped, kept_and_read and retained below and nowhere
+#     else.
 #
 # A fixture absent at the tag is a new layout and has nothing to compare.
 # --list prints the fixture list, one path per line.
 # --discriminators prints "<fixture> <file> <identifier>", one per line.
+# --values prints "<fixture> <file> <identifier> <value>" at HEAD, one per line.
 set -euo pipefail
 
 fixtures=(
@@ -100,6 +110,58 @@ pkg/seal/testdata/golden/sealed-root-key.bin pkg/seal/barrier.go HKDFV2
 pkg/seal/testdata/golden/sealed-state-mac.bin pkg/seal/barrier.go sealedStateMACVersion
 '
 
+# decl <rev> <file> <identifier> prints the line of <file> at <rev> that
+# declares <identifier>, or nothing.
+decl() {
+	git show "$1:$2" 2>/dev/null |
+		grep -m 1 -E "^[[:space:]]*(const[[:space:]]+)?$3([[:space:]]+[A-Za-z0-9_.]+)?[[:space:]]*=([^=]|\$)" || true
+}
+
+# value <rev> <file> <identifier> prints the value <identifier> is declared
+# with in <file> at <rev>: n:<decimal> for an integer, s:<text> for a string.
+# It is the value, not the source text, that a layout persists, so a comment
+# or another spelling of the same number (1, 0x01, 0o1, 0b1, 1_0) is the same
+# value, and an identifier declared as another one of the same file
+# (membershipFormatVersion = membershipV1) has the value of the one it names,
+# as does a conversion (byte(0x0b)). It fails, printing nothing, on a
+# declaration it cannot evaluate (iota, an expression, another package).
+value() {
+	local rev=$1 file=$2 id=$3 depth=0 line rhs
+	while :; do
+		line=$(decl "$rev" "$file" "$id")
+		[ -n "$line" ] || return 1
+		rhs=${line#*=}
+		rhs=${rhs#"${rhs%%[![:space:]]*}"}
+		if [[ $rhs =~ ^\"([^\"\\]*)\" ]]; then
+			printf 's:%s\n' "${BASH_REMATCH[1]}"
+			return 0
+		fi
+		rhs=${rhs%%//*}
+		rhs=${rhs%"${rhs##*[![:space:]]}"}
+		while [[ $rhs =~ ^[A-Za-z_][A-Za-z0-9_]*\((.*)\)$ ]]; do
+			rhs=${BASH_REMATCH[1]}
+		done
+		if [[ $rhs =~ ^0[xX]([0-9a-fA-F_]+)$ ]]; then
+			printf 'n:%d\n' "$((16#${BASH_REMATCH[1]//_/}))"
+			return 0
+		elif [[ $rhs =~ ^0[oO]([0-7_]+)$ ]] || [[ $rhs =~ ^0([0-7_]+)$ ]]; then
+			printf 'n:%d\n' "$((8#${BASH_REMATCH[1]//_/}))"
+			return 0
+		elif [[ $rhs =~ ^0[bB]([01_]+)$ ]]; then
+			printf 'n:%d\n' "$((2#${BASH_REMATCH[1]//_/}))"
+			return 0
+		elif [[ $rhs =~ ^([0-9][0-9_]*)$ ]]; then
+			printf 'n:%d\n' "$((10#${BASH_REMATCH[1]//_/}))"
+			return 0
+		elif [[ $rhs =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [ $depth -lt 8 ]; then
+			id=$rhs
+			depth=$((depth + 1))
+		else
+			return 1
+		fi
+	done
+}
+
 if [ "${1:-}" = "--list" ] && [ $# -eq 1 ]; then
 	printf '%s\n' "${fixtures[@]}"
 	exit 0
@@ -108,8 +170,21 @@ if [ "${1:-}" = "--discriminators" ] && [ $# -eq 1 ]; then
 	printf '%s\n' "$discriminators" | grep -v '^$'
 	exit 0
 fi
+if [ "${1:-}" = "--values" ] && [ $# -eq 1 ]; then
+	rc=0
+	while read -r fx file id; do
+		[ -n "$fx" ] || continue
+		if v=$(value HEAD "$file" "$id"); then
+			echo "$fx $file $id $v"
+		else
+			echo "check-disk-format: cannot evaluate $id in $file at HEAD" >&2
+			rc=1
+		fi
+	done <<<"$discriminators"
+	exit $rc
+fi
 if [ $# -lt 1 ] || [ $# -gt 2 ] || [ -z "$1" ]; then
-	echo "usage: $0 <last-release-tag> [release-version] | --list | --discriminators" >&2
+	echo "usage: $0 <last-release-tag> [release-version] | --list | --discriminators | --values" >&2
 	exit 2
 fi
 tag=$1
@@ -154,50 +229,85 @@ versioned() {
 	[[ $pre =~ ^-rc\.([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -ge 2 ]
 }
 
-# decl <rev> <file> <identifier> prints the line of <file> at <rev> that
-# declares <identifier>, blanks squeezed, or nothing.
-decl() {
-	git show "$1:$2" 2>/dev/null |
-		grep -m 1 -E "^[[:space:]]*(const[[:space:]]+)?$3([[:space:]]+[A-Za-z0-9_.]+)?[[:space:]]*=" |
-		tr -s '[:space:]' ' ' || true
-}
-
-# bumped <fixture> succeeds when a discriminator of <fixture> is declared
-# differently at HEAD than at the tag. A discriminator HEAD does not declare
-# is a stale table and fails the gate.
+# bumped <fixture> succeeds when a discriminator of <fixture> has a different
+# value at HEAD than at the tag (see value). A discriminator HEAD does not
+# declare is a stale table and fails the gate, as does one the gate cannot
+# evaluate; one the tag does not declare is new, and counts as moved.
 bumped() {
-	local f=$1 fx file id now moved=0 found=0
+	local f=$1 fx file id now old moved=0 found=0
 	while read -r fx file id; do
 		[ "$fx" = "$f" ] || continue
 		found=1
-		now=$(decl HEAD "$file" "$id")
-		if [ -z "$now" ]; then
+		if [ -z "$(decl HEAD "$file" "$id")" ]; then
 			echo "  $f: $file declares no $id at HEAD; fix the discriminators table" >&2
 			return 1
 		fi
-		[ "$now" = "$(decl "$tag" "$file" "$id")" ] || moved=1
+		if ! now=$(value HEAD "$file" "$id"); then
+			echo "  $f: cannot evaluate $id in $file at HEAD; declare it as an integer or string literal, or as another constant of that file" >&2
+			return 1
+		fi
+		if [ -z "$(decl "$tag" "$file" "$id")" ]; then
+			moved=1
+			continue
+		fi
+		if ! old=$(value "$tag" "$file" "$id"); then
+			echo "  $f: cannot evaluate $id in $file at $tag" >&2
+			return 1
+		fi
+		[ "$now" = "$old" ] || moved=1
 	done <<<"$discriminators"
 	if [ $found -eq 0 ]; then
 		echo "  $f: no discriminator listed; add it to the discriminators table" >&2
 		return 1
 	fi
 	if [ $moved -eq 0 ]; then
-		echo "  $f: changed without a version bump: no discriminator of it moved since $tag" >&2
+		echo "  $f: changed without a version bump: no discriminator of it has a new value since $tag" >&2
 		return 1
 	fi
 }
 
 # kept_and_read <fixture> <old-blob> succeeds when HEAD keeps the tag's bytes
 # of <fixture> beside it under the naming convention in the header and a
-# _test.go file of the owning package names the kept file.
+# passing test of the owning package decodes them (read_by_test).
 kept_and_read() {
 	local f=$1 old=$2
 	local kept=${f%.bin}.$tag.bin
-	local pkg=${f%%/testdata/*}
 	if [ "$(blob HEAD "$kept")" != "$old" ]; then
 		echo "  $f: the $tag bytes are not kept at $kept" >&2
 		return 1
 	fi
+	read_by_test "$f" "$kept"
+}
+
+# retained <fixture> succeeds when every kept copy of <fixture> at the tag
+# (<dir>/<name>.<release>.bin) is kept unchanged at HEAD and still decoded by
+# a passing test (read_by_test). The tag read those older layouts, so the
+# directories it wrote can still hold records in them: it retains records it
+# never rewrote, and a release that drops their decoder cannot reopen those
+# directories, whether or not the current fixture changed.
+retained() {
+	local f=$1 dir=${1%/*} name=${1##*/} kept
+	name=${name%.bin}
+	while IFS= read -r kept; do
+		case ${kept##*/} in
+		"$name".v*.bin) ;;
+		*) continue ;;
+		esac
+		if [ "$(blob HEAD "$kept")" != "$(blob "$tag" "$kept")" ]; then
+			echo "  $f: $kept, an older layout $tag still read, is removed or changed at HEAD; directories $tag wrote can hold records in it" >&2
+			return 1
+		fi
+		read_by_test "$f" "$kept" || return 1
+	done < <(git ls-tree --name-only "$tag" -- "$dir/")
+}
+
+# read_by_test <fixture> <kept> succeeds when a _test.go file of the owning
+# package names <kept> in a string literal and calls the package's reader
+# (scripts/disk-compat-tests.go), and every such test passes on the working
+# tree.
+read_by_test() {
+	local f=$1 kept=$2
+	local pkg=${f%%/testdata/*}
 	local tests out t
 	if ! tests=$(go run "$here/disk-compat-tests.go" "$pkg" "${kept##*/}"); then
 		echo "  $f: could not list the tests of $pkg" >&2
@@ -227,16 +337,28 @@ for f in "${fixtures[@]}"; do
 	[ "$(blob HEAD "$f")" = "$old" ] || changed+=("$f")
 done
 
-if [ ${#changed[@]} -eq 0 ]; then
-	echo "check-disk-format: disk layouts unchanged since $tag"
-	exit 0
-fi
 if ! versioned; then
+	if [ ${#changed[@]} -eq 0 ]; then
+		echo "check-disk-format: disk layouts unchanged since $tag"
+		exit 0
+	fi
 	echo "check-disk-format: disk layouts changed in place since $tag, which is before v1.0.0-rc.2; directories it wrote are wiped, not opened (releasing $version):"
 	printf '  %s\n' "${changed[@]}"
 	exit 0
 fi
 rc=0
+for f in "${fixtures[@]}"; do
+	retained "$f" || rc=1
+done
+if [ $rc -ne 0 ]; then
+	echo "check-disk-format: an older disk layout $tag still read is no longer kept and decoded by a test." >&2
+	echo "Directories $tag wrote can hold records in it: keep its kept fixture and the test that decodes it (scripts/check-disk-format.sh header)." >&2
+	exit 1
+fi
+if [ ${#changed[@]} -eq 0 ]; then
+	echo "check-disk-format: disk layouts unchanged since $tag"
+	exit 0
+fi
 for f in "${changed[@]}"; do
 	bumped "$f" || rc=1
 	kept_and_read "$f" "$(blob "$tag" "$f")" || rc=1
