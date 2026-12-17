@@ -53,8 +53,11 @@ const (
 	// writes and a lagging replica must catch up from a snapshot.
 	snapshotEntries = 200
 	rttMillisecond  = 20
-	writers         = 4
-	readers         = 2
+	// isolationWait is how long an isolated replica runs before the peers'
+	// terms are compared: several election timeouts of 50 ticks.
+	isolationWait = 5 * time.Second
+	writers       = 4
+	readers       = 2
 )
 
 // The environment build.sh prints; `make test-upgrade` passes it.
@@ -114,9 +117,9 @@ type nodeSpec struct {
 	Encrypted       bool
 	SealedKeyFile   string
 	Passphrase      string
-	// ListenAddr, when set, is bound instead of RaftAddr: no peer knows it,
-	// so the replica gets no peer traffic (the isolated spec).
-	ListenAddr string `json:",omitempty"`
+	// Isolated starts the host without a transport: the replica neither
+	// sends to nor hears from a peer (the isolated spec).
+	Isolated bool `json:",omitempty"`
 }
 
 // snapStatus is the node's GET /snap answer.
@@ -135,8 +138,9 @@ type replica struct {
 	spec     nodeSpec
 	specPath string
 	logPath  string
-	// isolatedSpecPath is spec with a ListenAddr no peer knows: started on
-	// it, the replica serves only what it recovered from its directories.
+	// isolatedSpecPath is spec with Isolated set: started on it, the
+	// replica serves only what it recovered from its directories, and
+	// nothing it does reaches a peer.
 	isolatedSpecPath string
 	// logStart is the replica log's size when the current process started;
 	// its checkpoints are read from there.
@@ -314,7 +318,7 @@ func newHarness(t *testing.T, encrypted bool) *harness {
 		}
 		r.isolatedSpecPath = strings.TrimSuffix(r.specPath, ".json") + "-isolated.json"
 		isolated := r.spec
-		isolated.ListenAddr = netport.MustReserveUDP(t.Fatalf)
+		isolated.Isolated = true
 		for path, sp := range map[string]nodeSpec{r.specPath: r.spec, r.isolatedSpecPath: isolated} {
 			b, err := json.Marshal(sp)
 			if err != nil {
@@ -386,8 +390,8 @@ func (h *harness) start(r *replica, b build) {
 	h.startSpec(r, b, r.specPath, "")
 }
 
-// startIsolated starts r on build b on its isolated spec: it binds an
-// address no peer knows, so it gets no peer traffic.
+// startIsolated starts r on build b on its isolated spec: its host has no
+// transport, so it neither sends to nor hears from a peer.
 func (h *harness) startIsolated(r *replica, b build) {
 	h.t.Helper()
 	h.startSpec(r, b, r.isolatedSpecPath, ", isolated from its peers")
@@ -434,7 +438,7 @@ func (h *harness) waitCheckpoint(r *replica, name string) {
 		if time.Now().After(deadline) {
 			h.fatalf("replica %d (%s build) reached no checkpoint %s within %v", r.id+1, r.build.name, name, serveWait)
 		}
-		time.Sleep(time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -494,6 +498,73 @@ func (h *harness) waitLocal(r *replica, k, v, what string) {
 				what, r.id+1, r.build.name, got, found, err, k, serveWait, v)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// termStatus is the node's GET /term answer.
+type termStatus struct {
+	Leader uint64
+	Term   uint64
+	Valid  bool
+}
+
+// term reads r's view of the shard's leader and term.
+func (h *harness) term(r *replica) (termStatus, error) {
+	var st termStatus
+	code, b, err := h.do(http.MethodGet, r, "/term", nil)
+	if err != nil {
+		return st, err
+	}
+	if code != http.StatusOK {
+		return st, fmt.Errorf("term on replica %d: %d: %s", r.id+1, code, strings.TrimSpace(string(b)))
+	}
+	return st, json.Unmarshal(b, &st)
+}
+
+// peerTerms reads the term of every running replica other than r; each must
+// know a leader.
+func (h *harness) peerTerms(r *replica, what string) map[int]uint64 {
+	h.t.Helper()
+	terms := make(map[int]uint64)
+	for _, o := range h.reps {
+		if o == r || o.proc == nil || isDone(o.proc) {
+			continue
+		}
+		st, err := h.term(o)
+		if err != nil || !st.Valid {
+			h.fatalf("%s: replica %d (%s build) knows no leader (%+v, err=%v)", what, o.id+1, o.build.name, st, err)
+		}
+		terms[o.id] = st.Term
+	}
+	return terms
+}
+
+// assertIsolated checks, from the peers' side, that the isolated replica r
+// reached none of them and heard from none of them: after isolationWait,
+// several of r's election timeouts, every peer is still at the term it had
+// before r started (terms), so no campaign of r's reached one, and r does
+// not hold k, which the peers committed while r was stopped.
+func (h *harness) assertIsolated(r *replica, k string, terms map[int]uint64, what string) {
+	h.t.Helper()
+	time.Sleep(isolationWait)
+	select {
+	case <-r.proc.exited:
+		h.fatalf("%s: isolated replica %d exited: %v", what, r.id+1, r.proc.err)
+	default:
+	}
+	after := h.peerTerms(r, what)
+	for id, was := range terms {
+		if now, ok := after[id]; !ok || now != was {
+			h.fatalf("%s: replica %d's term moved from %d to %d while replica %d was isolated: the isolated replica reached a peer",
+				what, id+1, was, now, r.id+1)
+		}
+	}
+	got, found, err := h.local(r, k)
+	if err != nil {
+		h.fatalf("%s: local read of %s on isolated replica %d: %v", what, k, r.id+1, err)
+	}
+	if found {
+		h.fatalf("%s: isolated replica %d holds %s=%q, written while it was stopped: a peer reached it", what, r.id+1, k, got)
 	}
 }
 

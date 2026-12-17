@@ -41,8 +41,10 @@ func finish(h *harness) {
 
 // rollingUpgrade restarts each replica in turn on the new build over its
 // directories, under constant writes. Each first starts on the new build
-// isolated from its peers and must serve a write it applied before it
-// stopped, recovered from its own directories (#1512). With killed set,
+// isolated from its peers (no transport) and must serve a write it applied
+// before it stopped, recovered from its own directories, while the peers
+// show it reached none of them: their terms do not move and it lacks a
+// write they committed while it was stopped (#1512). With killed set,
 // every second replica is SIGKILLed instead of stopped, and the first is
 // SIGKILLed again on its first new-build start, once that process logs that
 // its host has opened the WAL, and must have died by that SIGKILL.
@@ -64,6 +66,12 @@ func rollingUpgrade(t *testing.T, encrypted, killed bool) {
 		} else {
 			h.shutdown(r)
 		}
+		// A write the peers commit while r is stopped, and their terms
+		// after it: the isolated r must hold neither the write nor have
+		// moved a term.
+		peer := h.reps[(i+1)%len(h.reps)]
+		ik, _ := h.readAfterStep(peer, "write while replica stopped in the "+step)
+		terms := h.peerTerms(r, step)
 		if killed && i == 0 {
 			h.startIsolated(r, newB)
 			h.killAtCheckpoint(r, "host-open")
@@ -73,6 +81,7 @@ func rollingUpgrade(t *testing.T, encrypted, killed bool) {
 		// what it recovered locally; only then does it rejoin.
 		h.startIsolated(r, newB)
 		h.waitLocal(r, mk, mv, step)
+		h.assertIsolated(r, ik, terms, step)
 		h.shutdown(r)
 		h.start(r, newB)
 		h.waitServing(r)
