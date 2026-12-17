@@ -137,9 +137,13 @@ func (p *Peer) advanceConfigFold(to uint64, batch []proto.Entry) (bool, error) {
 		}
 		p.clearJoiningIfKnown()
 	}
-	// Cleared only at the fold target (configFoldTarget): a pass that
-	// stopped below it, on a good read or a stalled one, has not caught up.
-	if p.configFoldedThrough >= p.configFoldTarget() {
+	// Cleared only once the marker reaches the commit index. A pass that
+	// stopped below the fold target (configFoldTarget), on a good read or a
+	// stalled one, has not caught up; and while a batch is in flight the
+	// target (processed) can sit below the index that failed. A fold reads
+	// no further than the commit index, so a marker at it has read the
+	// failed index, and it is never below the target.
+	if p.configFoldedThrough >= p.r.log.committed {
 		p.configFoldReadFailed = false
 	}
 	p.configFoldedPub.Store(p.configFoldedThrough)
