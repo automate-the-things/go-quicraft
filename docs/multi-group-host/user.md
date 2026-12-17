@@ -620,8 +620,13 @@ done again with this build, on an empty directory.
 
 If a shard has permanently lost a majority of its voters, follow the
 [quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum).
-It rewrites membership on import and can lose acknowledged writes, so read it in
-full first.
+It restores the shard on one replica, under a new replica ID as the only
+member, and adds the others back one at a time; it can lose acknowledged
+writes, so read it in full first. An import with a new member list naming more
+than the importing replica, or on a replica whose log goes past the snapshot,
+is refused with `ErrImportMembershipUnsafe`. Exactly one host restores: before
+trying again on another host, stop the first and remove its data for the shard
+(`SyncRemoveData`).
 
 ## Shut down
 
