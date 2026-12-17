@@ -3081,6 +3081,9 @@ func (r *raft) sendAppend(to uint64) {
 		}
 		if rm.state == remoteProbe {
 			rm.probeSent = true
+			// The first probe after a snapshot's wait expired starts the
+			// retry timer (see remote.armSnapshotProbe).
+			rm.armSnapshotProbe(snapshotAckWaitMultiplier * r.electionTimeout)
 		}
 		return
 	}
@@ -3155,6 +3158,9 @@ func (r *raft) sendWitnessAppend(to uint64) {
 		}
 		if rm.state == remoteProbe {
 			rm.probeSent = true
+			// The first probe after a snapshot's wait expired starts the
+			// retry timer (see remote.armSnapshotProbe).
+			rm.armSnapshotProbe(snapshotAckWaitMultiplier * r.electionTimeout)
 		}
 		return
 	}
@@ -3483,7 +3489,7 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 		if r.declineRemote(rm, msg.LogIndex, msg.Hint, msg.LogTerm) {
 			// An accepted rejection answers the probe after a snapshot (see
 			// remote.armSnapshotProbe); a stale one leaves the timer armed.
-			rm.snapshotProbeTicks = 0
+			rm.snapshotProbeAnswered()
 			if rm.state == remoteReplicate {
 				rm.becomeProbe()
 			}
@@ -3516,7 +3522,7 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 
 	// Success. It answers the probe after a snapshot (see
 	// remote.armSnapshotProbe).
-	rm.snapshotProbeTicks = 0
+	rm.snapshotProbeAnswered()
 	updated := rm.update(msg.LogIndex)
 	rm.respondedTo()
 
@@ -4308,13 +4314,15 @@ func (r *raft) handleSnapshotStatus(msg proto.Message) error {
 // send — resumes. Called once per leader tick, before any quiesce
 // early-return.
 //
-// The probe that follows an expired wait is watched for the same interval
-// (remote.armSnapshotProbe): a follower that refused the snapshot because it
+// The first probe sent after an expired wait is watched for the same
+// interval: the peer is marked as owing the timer here (remote.oweSnapshotProbe)
+// and sendAppend / sendWitnessAppend arm it when that probe is sent
+// (remote.armSnapshotProbe), so a quiesced leader that sends no probe sends no
+// snapshot again either. A follower that refused the snapshot because it
 // cannot read its term at the snapshot's index cannot answer that probe, and
 // heartbeats would re-send it for the rest of the term. Unanswered for the
 // interval, the leader sends its latest snapshot again.
 func (r *raft) tickSnapshotWaits() {
-	retry := snapshotAckWaitMultiplier * r.electionTimeout
 	expire := func(peers map[uint64]*remote) {
 		for id, rm := range peers {
 			if rm.tickSnapshotProbe() {
@@ -4335,7 +4343,9 @@ func (r *raft) tickSnapshotWaits() {
 					"snapshot_index", rm.snapshotIndex,
 				)
 				rm.becomeProbe()
-				rm.armSnapshotProbe(retry)
+				// The retry timer starts at the first probe sent, not
+				// here: a quiesced leader may send none.
+				rm.oweSnapshotProbe()
 			}
 		}
 	}
