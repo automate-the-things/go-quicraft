@@ -17,9 +17,12 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
@@ -454,6 +457,104 @@ func TestRefusalFor_WrapperOwnCause(t *testing.T) {
 	if got := refusalFor(alone, 3); got != error(alone) {
 		t.Fatalf("refusalFor(3) = %v, want the wrapper as it is", got)
 	}
+}
+
+
+// TestRefusalFor_WrapperKeepsWrappedKinds checks that a wrapper's named shard
+// keeps every error of the wrapper's tree that holds no other shard's
+// refusal whole: a wrapped *os.PathError around ENOSPC still matches
+// errors.Is and errors.As, and shard 2's refusal is not carried.
+func TestRefusalFor_WrapperKeepsWrappedKinds(t *testing.T) {
+	r2 := &testRefusal{shard: 2}
+	pe := fmt.Errorf("wal: %w", &os.PathError{Op: "write", Path: "/wal/seg", Err: syscall.ENOSPC})
+	w := &namingJoin{shard: 1, errs: []error{r2, pe}}
+	got := refusalFor(w, 1)
+	if got == nil {
+		t.Fatal("refusalFor(1) = nil, want shard 1's refusal")
+	}
+	if r, ok := got.(shardRefusal); !ok || r.RefusedShard() != 1 {
+		t.Fatalf("refusalFor(1) = %v (%T), want a refusal naming shard 1", got, got)
+	}
+	if !errors.Is(got, syscall.ENOSPC) {
+		t.Fatalf("refusalFor(1) = %v, want errors.Is ENOSPC", got)
+	}
+	var p *os.PathError
+	if !errors.As(got, &p) || p.Path != "/wal/seg" {
+		t.Fatalf("refusalFor(1) = %v, want errors.As *os.PathError", got)
+	}
+	if strings.Contains(got.Error(), r2.Error()) {
+		t.Fatalf("refusalFor(1).Error() = %q, carries shard 2's refusal", got.Error())
+	}
+	var tr *testRefusal
+	if errors.As(got, &tr) {
+		t.Fatalf("refusalFor(1) holds the refusal of shard %d", tr.shard)
+	}
+}
+
+// isNamingJoin is a namingJoin with an Is method of its own.
+type isNamingJoin struct{ namingJoin }
+
+var errTestIsKind = errors.New("test: is kind")
+
+// Is matches errTestIsKind.
+func (e *isNamingJoin) Is(target error) bool { return target == errTestIsKind }
+
+// TestRefusalFor_OwnRefusalHoldsNoWrapper checks that the refusal a wrapper's
+// named shard gets holds no reference to the wrapper or to another shard's
+// refusal, not even through a method value of the wrapper's Is.
+func TestRefusalFor_OwnRefusalHoldsNoWrapper(t *testing.T) {
+	r2 := &testRefusal{shard: 2}
+	w := &isNamingJoin{namingJoin{shard: 1, errs: []error{errTestRefusalKind, r2}}}
+	got := refusalFor(w, 1)
+	own, ok := got.(*ownRefusal)
+	if !ok {
+		t.Fatalf("refusalFor(1) = %v (%T), want an *ownRefusal", got, got)
+	}
+	if len(own.kinds) != 1 || own.kinds[0] != errTestRefusalKind {
+		t.Fatalf("ownRefusal kinds = %v, want only the wrapper's kind", own.kinds)
+	}
+	banned := map[uintptr]string{
+		reflect.ValueOf(w).Pointer():  "the wrapper",
+		reflect.ValueOf(r2).Pointer(): "shard 2's refusal",
+	}
+	seen := map[uintptr]bool{}
+	var walk func(v reflect.Value, path string)
+	walk = func(v reflect.Value, path string) {
+		switch v.Kind() {
+		case reflect.Func:
+			if !v.IsNil() {
+				t.Fatalf("%s is a func value, which may hold the wrapper", path)
+			}
+		case reflect.Interface:
+			if !v.IsNil() {
+				walk(v.Elem(), path)
+			}
+		case reflect.Pointer:
+			if v.IsNil() {
+				return
+			}
+			ptr := v.Pointer()
+			if what, bad := banned[ptr]; bad {
+				t.Fatalf("%s refers to %s", path, what)
+			}
+			if seen[ptr] {
+				return
+			}
+			seen[ptr] = true
+			walk(v.Elem(), path)
+		case reflect.Struct:
+			for i := range v.NumField() {
+				walk(v.Field(i), path+"."+v.Type().Field(i).Name)
+			}
+		case reflect.Slice, reflect.Array:
+			for i := range v.Len() {
+				walk(v.Index(i), path+"["+strconv.Itoa(i)+"]")
+			}
+		case reflect.Map:
+			t.Fatalf("%s is a map, not expected in an ownRefusal", path)
+		}
+	}
+	walk(reflect.ValueOf(own), "ownRefusal")
 }
 
 // A batch refused by a wrapper that names shard 1 and carries the refusal
