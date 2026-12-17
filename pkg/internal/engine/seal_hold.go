@@ -17,6 +17,7 @@ package engine
 import (
 	"errors"
 	"log/slog"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -131,11 +132,49 @@ func refusalFor(err error, shardID uint64) error {
 	if err == nil || shardID == 0 {
 		return nil
 	}
+	return (&refusalWalk{}).find(err, shardID, 0)
+}
+
+// maxAsDepth bounds how many As methods one path of a refusal walk follows:
+// an As may give a fresh error on every call, which no revisit guard can
+// tell from a new one.
+const maxAsDepth = 16
+
+// refusalWalk is one walk of the refusal paths of an error (refusalFor).
+// The error an As method fills a shardRefusal target with is walked as a
+// refusal tree of its own, as an Unwrap child is; no error is walked twice.
+type refusalWalk struct {
+	seen []error
+}
+
+// visit reports that e is to be walked: it is not nil and, if it is a
+// pointer, not walked before on this walk.
+func (v *refusalWalk) visit(e error) bool {
+	if e == nil {
+		return false
+	}
+	if reflect.TypeOf(e).Kind() == reflect.Pointer {
+		for _, s := range v.seen {
+			if s == e {
+				return false
+			}
+		}
+		v.seen = append(v.seen, e)
+	}
+	return true
+}
+
+// find returns the refusal in err's tree that names shardID (refusalFor).
+// depth is the number of As methods followed to reach err.
+func (v *refusalWalk) find(err error, shardID uint64, depth int) error {
+	if !v.visit(err) {
+		return nil
+	}
 	// Look inside first: a wrapper may name one shard and join the refusals
 	// of several, and the refusal deepest in the tree that names shardID is
 	// that shard's own cause.
 	for _, c := range unwrapAll(err) {
-		if r := refusalFor(c, shardID); r != nil {
+		if r := v.find(c, shardID, depth); r != nil {
 			return r
 		}
 	}
@@ -144,12 +183,19 @@ func refusalFor(err error, shardID uint64) error {
 		// is not returned whole: shardID's cause would hold their content.
 		return ownCause(err, shardID)
 	}
-	// A shard named through err's own As method is found as one named by a
-	// refusal in the tree is.
-	if r := exposedRefusal(err); r != nil && r.RefusedShard() == shardID {
-		if re, ok := r.(error); ok {
-			return ownCause(re, shardID)
-		}
+	if depth >= maxAsDepth {
+		return nil
+	}
+	// A refusal err's own As gives is a refusal tree of its own: the shard
+	// it names, or a refusal inside it names, is found as one in err's.
+	r := exposedRefusal(err)
+	if r == nil {
+		return nil
+	}
+	if re, ok := r.(error); ok {
+		return v.find(re, shardID, depth+1)
+	}
+	if r.RefusedShard() == shardID {
 		return &ownRefusal{shard: shardID}
 	}
 	return nil
@@ -194,12 +240,15 @@ func ownCause(r error, shardID uint64) error {
 
 // ownKinds takes apart the tree under a refusal wrapper that names shardID.
 // It reports whether the wrapper holds a refusal of another shard, in its
-// tree or through its own As, and returns every error of the tree that
-// holds no such refusal, each kept whole (a wrapped *os.PathError stays
-// one, with its own Is and As), descending only into the errors that hold
-// another shard's refusal and skipping those refusals themselves.
+// tree or in the refusal tree its own As gives, and returns every error of
+// its Unwrap tree that holds no such refusal, each kept whole (a wrapped
+// *os.PathError stays one, with its own Is and As), descending only into
+// the errors that hold another shard's refusal and skipping those refusals
+// themselves.
 func ownKinds(wrapper error, shardID uint64) (kinds []error, other bool) {
-	other = exposesOtherRefusal(wrapper, shardID)
+	v := &refusalWalk{}
+	v.visit(wrapper)
+	other = v.exposesOther(wrapper, shardID, 0)
 	var walk func(error)
 	walk = func(e error) {
 		if e == nil {
@@ -230,28 +279,44 @@ func isOtherRefusal(e error, shardID uint64) bool {
 	return ok && r.RefusedShard() != 0 && r.RefusedShard() != shardID
 }
 
-// exposesOtherRefusal reports that e's own As method fills a shardRefusal
-// target with a refusal of a shard other than shardID.
-func exposesOtherRefusal(e error, shardID uint64) bool {
-	r := exposedRefusal(e)
-	return r != nil && r.RefusedShard() != 0 && r.RefusedShard() != shardID
-}
-
 // holdsOtherRefusal reports that e holds a refusal of a shard other than
 // shardID on a path a LogDB names refusals through (refusalFor).
 func holdsOtherRefusal(e error, shardID uint64) bool {
-	if e == nil {
+	return (&refusalWalk{}).holdsOther(e, shardID, 0)
+}
+
+// holdsOther reports that e's refusal tree holds a refusal of a shard other
+// than shardID. depth is the number of As methods followed to reach e.
+func (v *refusalWalk) holdsOther(e error, shardID uint64, depth int) bool {
+	if !v.visit(e) {
 		return false
 	}
-	if isOtherRefusal(e, shardID) || exposesOtherRefusal(e, shardID) {
+	if isOtherRefusal(e, shardID) {
 		return true
 	}
 	for _, c := range unwrapAll(e) {
-		if holdsOtherRefusal(c, shardID) {
+		if v.holdsOther(c, shardID, depth) {
 			return true
 		}
 	}
-	return false
+	return v.exposesOther(e, shardID, depth)
+}
+
+// exposesOther reports that the refusal e's own As gives is, or holds, a
+// refusal of a shard other than shardID. Past maxAsDepth any refusal As
+// gives counts as one: the error is then not kept in another shard's cause.
+func (v *refusalWalk) exposesOther(e error, shardID uint64, depth int) bool {
+	r := exposedRefusal(e)
+	if r == nil {
+		return false
+	}
+	if depth >= maxAsDepth {
+		return true
+	}
+	if re, ok := r.(error); ok {
+		return v.holdsOther(re, shardID, depth+1)
+	}
+	return r.RefusedShard() != 0 && r.RefusedShard() != shardID
 }
 
 // ownRefusal is the refusal refusalFor gives a shard that a wrapper names

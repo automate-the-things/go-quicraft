@@ -1203,3 +1203,175 @@ func TestShardRefusal_ConcreteAsNotResubmitted(t *testing.T) {
 	}
 	assertShardSaved(t, db.testLogDB, 3)
 }
+
+// yieldAs fills a shardRefusal target, through its own As only, with
+// yield: it is no shardRefusal itself and has no Unwrap.
+type yieldAs struct{ yield shardRefusal }
+
+func (e *yieldAs) Error() string { return "test: as gives a refusal tree" }
+
+// As fills a shardRefusal target with yield.
+func (e *yieldAs) As(target any) bool {
+	if t, ok := target.(*shardRefusal); ok {
+		*t = e.yield
+		return true
+	}
+	return false
+}
+
+// asWrapperErr is a batch error naming shard 1 that joins a child whose As
+// gives a wrapper naming shard 2 around shard 3's refusal.
+func asWrapperErr(r3 error) error {
+	return fmt.Errorf("store: %w", &namingJoin{shard: 1, errs: []error{
+		errTestRefusalKind, &yieldAs{yield: &singleWrapper{shard: 2, err: r3}}}})
+}
+
+// The refusal an As gives is walked as a refusal tree (#1606): a wrapper
+// naming shard 2 that unwraps to shard 3's refusal gives shard 2 a cause
+// without shard 3's refusal, and shard 3 its own refusal.
+func TestRefusalFor_AsGivesRefusalTree(t *testing.T) {
+	r3 := &testRefusal{shard: 3}
+	err := asWrapperErr(r3)
+	if got := refusalFor(err, 3); got != error(r3) {
+		t.Fatalf("refusalFor(3) = %v (%T), want shard 3's own refusal", got, got)
+	}
+	got := refusalFor(err, 2)
+	if r, ok := got.(shardRefusal); !ok || r.RefusedShard() != 2 {
+		t.Fatalf("refusalFor(2) = %v (%T), want a refusal naming shard 2", got, got)
+	}
+	if shards := refusalShards(got); len(shards) != 0 {
+		t.Fatalf("refusalFor(2) = %v holds the refusals of shards %v", got, shards)
+	}
+	assertNoAsRefusalOf(t, got, 3)
+	got = refusalFor(err, 1)
+	if r, ok := got.(shardRefusal); !ok || r.RefusedShard() != 1 || !errors.Is(got, errTestRefusalKind) {
+		t.Fatalf("refusalFor(1) = %v (%T), want shard 1's refusal with its kind", got, got)
+	}
+	assertNoAsRefusalOf(t, got, 2)
+	assertNoAsRefusalOf(t, got, 3)
+}
+
+// selfAs is a refusal of shard whose As gives itself.
+type selfAs struct{ shard uint64 }
+
+func (e *selfAs) Error() string        { return "test: self-as refusal" }
+func (e *selfAs) RefusedShard() uint64 { return e.shard }
+func (e *selfAs) As(target any) bool {
+	if t, ok := target.(*shardRefusal); ok {
+		*t = e
+		return true
+	}
+	return false
+}
+
+// chainAs gives, through its As, a fresh chainAs naming no shard on every
+// call: an endless chain no revisit guard sees.
+type chainAs struct{ n int }
+
+func (e *chainAs) Error() string        { return "test: chain-as refusal" }
+func (e *chainAs) RefusedShard() uint64 { return 0 }
+func (e *chainAs) As(target any) bool {
+	if t, ok := target.(*shardRefusal); ok {
+		*t = &chainAs{n: e.n + 1}
+		return true
+	}
+	return false
+}
+
+// A refusal walk ends on an As that gives its own error and on an As that
+// gives a fresh error every call; an endless As chain under a wrapper that
+// names shard 1 is not kept in shard 1's cause.
+func TestRefusalFor_AsCycleEnds(t *testing.T) {
+	self := &selfAs{shard: 1}
+	if got := refusalFor(fmt.Errorf("store: %w", self), 1); got != error(self) {
+		t.Fatalf("refusalFor(1) = %v (%T), want the self-as refusal as it is", got, got)
+	}
+	if got := refusalFor(&chainAs{}, 1); got != nil {
+		t.Fatalf("refusalFor(1) = %v, want nil", got)
+	}
+	chain := &chainAs{}
+	got := refusalFor(&namingJoin{shard: 1, errs: []error{errTestRefusalKind, chain}}, 1)
+	own, ok := got.(*ownRefusal)
+	if !ok || !errors.Is(got, errTestRefusalKind) {
+		t.Fatalf("refusalFor(1) = %v (%T), want an *ownRefusal with the wrapper's kind", got, got)
+	}
+	for _, k := range own.kinds {
+		if k == error(chain) {
+			t.Fatal("shard 1's cause keeps the endless As chain")
+		}
+	}
+}
+
+// asWrapperLogDB refuses every batch that carries shard 1 with asWrapperErr
+// and counts the SaveState calls that carry each shard.
+type asWrapperLogDB struct {
+	*testLogDB
+	mu    sync.Mutex
+	calls map[uint64]int
+}
+
+func (db *asWrapperLogDB) SaveState(updates []logdb.Update) error {
+	db.mu.Lock()
+	for _, u := range updates {
+		db.calls[u.ShardID]++
+	}
+	db.mu.Unlock()
+	for _, u := range updates {
+		if u.ShardID == 1 {
+			return asWrapperErr(&testRefusal{shard: 3})
+		}
+	}
+	return db.testLogDB.SaveState(updates)
+}
+
+// A batch refused by an error whose child's As gives a wrapper naming
+// shard 2 around shard 3's refusal (#1606): shards 1, 2 and 3 fail, each
+// with a refusal naming it and none of another shard's, none is submitted
+// again, and shard 4 is saved.
+func TestShardRefusal_AsGivesRefusalTreeNotResubmitted(t *testing.T) {
+	db := &asWrapperLogDB{testLogDB: newTestLogDB(), calls: make(map[uint64]int)}
+	w := newRealWALWorker(t, db, nil)
+	shards := []uint64{1, 2, 3, 4}
+	nodes := make([]*Node, 0, len(shards))
+	updates := make([]proto.Update, 0, len(shards))
+	for _, id := range shards {
+		n, u := newLeaderNode(t, id)
+		nodes = append(nodes, n)
+		updates = append(updates, u)
+	}
+
+	w.process(nodes, updates)
+
+	for i, id := range shards {
+		if want := id != 4; nodes[i].IsFailed() != want {
+			t.Fatalf("shard %d failed=%v, want %v", id, nodes[i].IsFailed(), want)
+		}
+	}
+	db.mu.Lock()
+	calls := fmt.Sprint(db.calls)
+	refused := db.calls[1] + db.calls[2] + db.calls[3]
+	db.mu.Unlock()
+	if refused != 3 {
+		t.Fatalf("SaveState calls per shard %s, want shards 1-3 only in the refused batch", calls)
+	}
+	w.cb.mu.Lock()
+	failed := append([]shardFailedCall(nil), w.cb.shardFailedCalls...)
+	w.cb.mu.Unlock()
+	if len(failed) != 3 {
+		t.Fatalf("failed shards %v, want shards 1, 2 and 3", failed)
+	}
+	for _, c := range failed {
+		var r shardRefusal
+		if !errors.As(c.err, &r) || r.RefusedShard() != c.shardID {
+			t.Fatalf("shard %d failed with %v, want a refusal naming it", c.shardID, c.err)
+		}
+		var want []uint64
+		if c.shardID == 3 {
+			want = []uint64{3}
+		}
+		if got := fmt.Sprint(refusalShards(c.err)); got != fmt.Sprint(want) {
+			t.Fatalf("shard %d failed with the refusals of shards %s, want %v: %v", c.shardID, got, want, c.err)
+		}
+	}
+	assertShardSaved(t, db.testLogDB, 4)
+}
