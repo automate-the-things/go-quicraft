@@ -3389,6 +3389,9 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 		return nil
 	}
 	rm.setActive()
+	// The peer answers appends: the probe after a snapshot was answered
+	// (see remote.armSnapshotProbe).
+	rm.snapshotProbeTicks = 0
 
 	if msg.Reject {
 		slog.Debug("append entries rejected",
@@ -4195,9 +4198,26 @@ func (r *raft) handleSnapshotStatus(msg proto.Message) error {
 // back to probe so the normal retry path — including a fresh snapshot
 // send — resumes. Called once per leader tick, before any quiesce
 // early-return.
+//
+// The probe that follows an expired wait is watched for the same interval
+// (remote.armSnapshotProbe): a follower that refused the snapshot because it
+// cannot read its term at the snapshot's index cannot answer that probe, and
+// heartbeats would re-send it for the rest of the term. Unanswered for the
+// interval, the leader sends its latest snapshot again.
 func (r *raft) tickSnapshotWaits() {
+	retry := snapshotAckWaitMultiplier * r.electionTimeout
 	expire := func(peers map[uint64]*remote) {
 		for id, rm := range peers {
+			if rm.tickSnapshotProbe() {
+				slog.Warn("probe after a snapshot unanswered, sending the latest snapshot",
+					"shard", r.shardID,
+					"replica", r.replicaID,
+					"peer", id,
+					"next", rm.next,
+				)
+				r.sendSnapshot(id)
+				continue
+			}
 			if rm.tickSnapshotWait() {
 				slog.Warn("snapshot ack timed out, falling back to probe",
 					"shard", r.shardID,
@@ -4206,6 +4226,7 @@ func (r *raft) tickSnapshotWaits() {
 					"snapshot_index", rm.snapshotIndex,
 				)
 				rm.becomeProbe()
+				rm.armSnapshotProbe(retry)
 			}
 		}
 	}
