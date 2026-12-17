@@ -95,6 +95,16 @@ func isShardRefusal(err error) bool {
 	return errors.As(err, &r)
 }
 
+// refusedShard returns the shard err refuses, and false when err is no
+// shard refusal or names no shard (zero, as a custom LogDB may).
+func refusedShard(err error) (uint64, bool) {
+	var r shardRefusal
+	if !errors.As(err, &r) || r.RefusedShard() == 0 {
+		return 0, false
+	}
+	return r.RefusedShard(), true
+}
+
 // holdSealedBatch settles a batch whose SaveState the sealed barrier refused,
 // or a batch of more than one update in which the store refused one shard
 // (isShardRefusal),
@@ -108,7 +118,12 @@ func isShardRefusal(err error) bool {
 // others on the worker. The batch is therefore re-written one update at a
 // time: the updates that persist go on, the ones refused as sealed are
 // parked, and any other failure fails that shard alone, as before.
-func (w *commitWorker) holdSealedBatch() bool {
+//
+// A shard refusal that names its shard (refusedShard) takes that shard out
+// first: it fails without being submitted again, and only the rest is
+// written one update at a time. One that names none writes every update once
+// on its own, so only the refused one fails.
+func (w *commitWorker) holdSealedBatch(batchErr error) bool {
 	if len(w.batch) == 1 {
 		node, u := w.batchNodes[0], w.batch[0]
 		w.batchNodes[0] = nil
@@ -120,7 +135,12 @@ func (w *commitWorker) holdSealedBatch() bool {
 	// Write every update first, then settle the refused ones against the
 	// intact batch (takeOrderedMsgs reads it), then compact.
 	w.saveErrs = w.saveErrs[:0]
+	named, isNamed := refusedShard(batchErr)
 	for i := range w.batch {
+		if isNamed && w.batch[i].ShardID == named {
+			w.saveErrs = append(w.saveErrs, batchErr)
+			continue
+		}
 		w.saveErrs = append(w.saveErrs, w.saveOne(w.logdbBuf[i:i+1]))
 	}
 	for i, err := range w.saveErrs {

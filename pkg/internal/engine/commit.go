@@ -511,7 +511,7 @@ func (w *commitWorker) processBatch() {
 			observe()
 			return
 		}
-		if !w.holdSealedBatch() {
+		if !w.holdSealedBatch(saveErr) {
 			w.batchUnpersisted = false
 			observe()
 			return
@@ -1247,6 +1247,14 @@ func (w *commitWorker) executePiggyback(node *Node, piggyback proto.Update) bool
 			// only by this hard state reaches it — so holdSealed requeues it
 			// with the rewind, as the failure path below does.
 			w.holdSealed(node, piggyback, w.orderedMsgSplitBuf)
+			return true
+		}
+		if saveErr != nil && isShardRefusal(saveErr) {
+			// The store refused this shard's hard state: no retry changes
+			// it, so the shard fails as a refused batch save does. Nothing
+			// is requeued and the step worker is not woken: the ordered
+			// messages are owed to the refused write and are dropped.
+			w.failSaveState(node, piggyback, saveErr)
 			return true
 		}
 		if saveErr != nil {
