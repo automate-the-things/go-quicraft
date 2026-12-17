@@ -239,17 +239,14 @@ func TestCRLParse_MalformedPEMBlockFailsReload(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		build func(good, dropped []byte) []byte
-		// goodDecodes is false when the broken framing swallows the
-		// good block too (pem.Decode skips to the next END line).
-		goodDecodes bool
 	}{
-		{name: "truncated_last", goodDecodes: true, build: func(good, dropped []byte) []byte {
+		{name: "truncated_last", build: func(good, dropped []byte) []byte {
 			return append(append([]byte{}, good...), dropped[:len(dropped)/2]...)
 		}},
 		{name: "truncated_first", build: func(good, dropped []byte) []byte {
 			return append(append([]byte{}, dropped[:len(dropped)/2]...), good...)
 		}},
-		{name: "invalid_base64_first", goodDecodes: true, build: func(good, dropped []byte) []byte {
+		{name: "invalid_base64_first", build: func(good, dropped []byte) []byte {
 			bad := bytes.Replace(dropped, []byte("\n"), []byte("\n*"), 2)
 			return append(bad, good...)
 		}},
@@ -279,9 +276,7 @@ func TestCRLParse_MalformedPEMBlockFailsReload(t *testing.T) {
 				t.Fatal("a file with a malformed CRL PEM block left the set current")
 			}
 			requireRevoked(t, c, earlier, true)
-			if tc.goodDecodes {
-				requireRevoked(t, c, decoded, true)
-			}
+			requireRevoked(t, c, decoded, true)
 		})
 	}
 }
