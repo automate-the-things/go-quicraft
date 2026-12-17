@@ -51,6 +51,10 @@ func newRemoveDataClusterWith(t *testing.T, perHost func(i int, cfg config.HostC
 	for i := range 3 {
 		addr := netport.MustReserveUDP(t.Fatalf)
 		cfg := testHostConfig(t)
+		// testHostConfig's 1 ms RTT gives a ~10 ms election timeout, which
+		// churns elections on a loaded 2-CPU -race runner. Use the RTT the
+		// other multi-host cluster tests use.
+		cfg.RTTMillisecond = 10
 		cfg.RaftAddress = addr
 		cfg.ListenAddress = addr
 		cfg.TransportConfig.MTLSConfig = leaves[i]
@@ -186,10 +190,18 @@ func (c *removeDataCluster) waitRemovedEverywhere(ctx context.Context, live []in
 // reports as leader, polling until one does or ctx ends.
 func (c *removeDataCluster) leaderCtx(ctx context.Context, live []int) int {
 	c.t.Helper()
+	var last error
 	for {
 		for _, i := range live {
 			id, ok, err := c.hosts[i].LeaderID(removeDataShard)
-			if err != nil || !ok || id == 0 {
+			if err != nil {
+				last = fmt.Errorf("host %d LeaderID: %w", i, err)
+				continue
+			}
+			if !ok || id == 0 {
+				if last == nil {
+					last = fmt.Errorf("host %d knows no leader", i)
+				}
 				continue
 			}
 			for _, j := range live {
@@ -197,8 +209,9 @@ func (c *removeDataCluster) leaderCtx(ctx context.Context, live []int) int {
 					return j
 				}
 			}
+			last = fmt.Errorf("host %d reports leader %d, not among hosts %v", i, id, live)
 		}
-		c.pollTick(ctx, fmt.Sprintf("a leader among hosts %v", live), nil)
+		c.pollTick(ctx, fmt.Sprintf("a leader among hosts %v", live), last)
 	}
 }
 
