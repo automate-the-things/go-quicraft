@@ -309,9 +309,11 @@ func applyCommittedBeforeVotes(t *testing.T, p *Peer) {
 	if err := p.Commit(update); err != nil {
 		t.Fatalf("Commit: %v", err)
 	}
-	if got := voterIDs(p); !slices.Equal(got, []uint64{1, 2, 3, 4}) {
-		t.Fatalf("voters %v after applying committed entries, want [1 2 3 4]: "+
-			"a committed entry at or below the fold changed the membership", got)
+	// The proven change at 4 lives in the campaign view until the commit index
+	// reaches it, so the voting maps hold it and GetMembership does not yet.
+	if got := votingIDs(p); !slices.Equal(got, []uint64{1, 2, 3, 4}) {
+		t.Fatalf("voting set %v after applying committed entries, want [1 2 3 4]: "+
+			"a committed entry at or below the fold changed the voting maps", got)
 	}
 	if p.configFoldedThrough < foldedBefore {
 		t.Fatalf("configFoldedThrough moved backward: %d, was %d",
@@ -387,7 +389,7 @@ func foldLogPeer(t *testing.T, last, commit uint64,
 
 // votingIDs returns the replicas raft's voting maps hold, self included.
 func votingIDs(p *Peer) []uint64 {
-	var ids []uint64
+	ids := []uint64{p.replicaID}
 	for id := range p.r.remotes {
 		ids = append(ids, id)
 	}
@@ -449,9 +451,21 @@ func TestFold_BootstrapEntryFoldedOnce(t *testing.T) {
 // TestCampaignView_ReplacedTailLeavesNoTrace pins that a change the log only
 // proves committed counts for the campaign and nowhere else: the commit index
 // and the membership do not move, and once another leader replaces the tail
-// the voting maps hold only what the log now holds.
+// the voting maps and the membership hold only what the log now holds.
+//
+// Within one configuration history no leader can replace the change at 4: the
+// change at 6 proves it committed, and a committed entry is never overwritten.
+// The history that does replace it is the quorum-loss runbook. The survivors
+// import a snapshot at index 3 with a new membership; the import removes the
+// log only up to the imported index, and the exporting survivor, replica 1
+// here, imports nothing because its own index is refused. It keeps its old
+// tail, in which the change at 6 proves the change at 4 committed by the OLD
+// voters. The new voters elect leader 2 without that tail, and it replicates
+// its own entry 4. That is the state this test drives.
 func TestCampaignView_ReplacedTailLeavesNoTrace(t *testing.T) {
 	quietLogs(t)
+	// Replica 1 after the import: its log 1-6, commit index 3, the old tail
+	// above it unchanged.
 	p, _ := foldLogPeer(t, 6, 3, map[uint64]proto.ConfigChange{
 		4: recoveryGrowthChanges[0],
 		6: recoveryGrowthChanges[1],
@@ -469,7 +483,11 @@ func TestCampaignView_ReplacedTailLeavesNoTrace(t *testing.T) {
 		t.Fatalf("membership %v after the campaign, want [1 2 3]: a proven change "+
 			"reached the membership", got)
 	}
+	if got := votingIDs(p); !slices.Equal(got, []uint64{1, 2, 3, 4}) {
+		t.Fatalf("fixture: voting maps %v during the campaign, want [1 2 3 4]", got)
+	}
 
+	// Leader 2 of the new voters replicates its own entry 4 over the old tail.
 	term := p.r.term + 1
 	err := p.Handle(proto.Message{
 		Type: proto.Replicate, From: 2, To: 1, ShardID: 1, Term: term,
@@ -498,6 +516,36 @@ func TestCampaignView_ReplacedTailLeavesNoTrace(t *testing.T) {
 			t.Fatalf("%v to %d names index %d, above the last index %d",
 				m.Type, m.To, m.LogIndex, p.r.log.lastIndex())
 		}
+	}
+
+	// Leader 2 commits its entry 4. The fold applies it, and nothing of the
+	// old tail: neither replica 4 nor replica 5 appears anywhere.
+	if err := p.Handle(proto.Message{
+		Type: proto.Replicate, From: 2, To: 1, ShardID: 1, Term: term,
+		LogIndex: 4, LogTerm: term, Commit: 4, Origin: proto.OriginRemote,
+	}); err != nil {
+		t.Fatalf("Handle(Replicate commit 4): %v", err)
+	}
+	for range 10 {
+		if !p.HasUpdate(0) {
+			break
+		}
+		update, err := p.GetUpdate(true, 0)
+		if err != nil {
+			t.Fatalf("GetUpdate: %v", err)
+		}
+		if err := p.Commit(update); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+	}
+	if p.configFoldedThrough != 4 {
+		t.Fatalf("fold marker %d after the new entry 4 committed, want 4", p.configFoldedThrough)
+	}
+	if got := voterIDs(p); !slices.Equal(got, []uint64{1, 2, 3, 6}) {
+		t.Fatalf("membership %v after the new entry 4 committed, want [1 2 3 6]", got)
+	}
+	if got := votingIDs(p); !slices.Equal(got, []uint64{1, 2, 3, 6}) {
+		t.Fatalf("voting maps %v after the new entry 4 committed, want [1 2 3 6]", got)
 	}
 }
 
