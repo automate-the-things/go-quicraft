@@ -175,9 +175,16 @@ func (r *diskGateRepo) commit(msg string) {
 }
 
 // gate runs the disk gate against diskGateBaseline for the release version.
+// gate runs the disk gate against diskGateBaseline for the release version.
 func (r *diskGateRepo) gate(version string) (string, error) {
 	r.t.Helper()
-	cmd := exec.CommandContext(r.t.Context(), "bash", diskGateScript, diskGateBaseline, version)
+	return r.gateAt(diskGateBaseline, version)
+}
+
+// gateAt runs the disk gate against tag for the release version.
+func (r *diskGateRepo) gateAt(tag, version string) (string, error) {
+	r.t.Helper()
+	cmd := exec.CommandContext(r.t.Context(), "bash", diskGateScript, tag, version)
 	cmd.Dir = r.dir
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 	out, err := cmd.CombinedOutput()
@@ -384,6 +391,125 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 	}
 }
 
+// TestDiskFormatGate_ComparesEvaluatedDiscriminators pins that the version
+// bump is a change of the discriminator's value, the byte that is persisted,
+// and not of its source text: a comment or a change of numeric form is no
+// bump, and a value moved behind an unchanged alias is one.
+func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
+	const version = "1.0.0-rc.3"
+	const head = "package waldb\n\nconst (\n\tpayloadTypeState byte = 0x0d\n"
+	for _, tc := range []struct {
+		name, tagDecl, headDecl string
+		wantBump                bool
+	}{
+		{"comment edit is no bump", "\tpayloadTypeEntries byte = 0x0b\n", "\tpayloadTypeEntries byte = 0x0b // entries\n", false},
+		{"hexadecimal to decimal is no bump", "\tpayloadTypeEntries byte = 0x0b\n", "\tpayloadTypeEntries byte = 11\n", false},
+		{"1 to 0x01 is no bump", "\tpayloadTypeEntries byte = 1\n", "\tpayloadTypeEntries byte = 0x01\n", false},
+		{"alias to the same value is no bump", "\tpayloadTypeEntries byte = 0x0b\n", "\tentriesV1 byte = 0x0b\n\tpayloadTypeEntries = entriesV1\n", false},
+		{"value moved behind an unchanged alias is a bump", "\tentriesV1 byte = 0x0b\n\tpayloadTypeEntries = entriesV1\n", "\tentriesV1 byte = 0x0f\n\tpayloadTypeEntries = entriesV1\n", true},
+		{"literal value change is a bump", "\tpayloadTypeEntries byte = 0x0b // entries\n", "\tpayloadTypeEntries byte = 0x0f // entries\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newDiskGateRepo(t)
+			r.write(diskGateDiscriminator, head+tc.tagDecl+")\n")
+			r.commit("declare the discriminator")
+			r.git("-c", "tag.gpgsign=false", "tag", "-f", diskGateBaseline)
+			r.write(diskGateDiscriminator, head+tc.headDecl+")\n")
+			r.write(diskGateFixture, "new bytes\x00\x02")
+			r.write(diskGateKept, "old bytes\x00\x01")
+			r.write("pkg/proto/golden_previous_test.go", readsKept)
+			r.commit("change the entry layout")
+			out, err := r.gate(version)
+			if tc.wantBump && err != nil {
+				t.Fatalf("gate failed, want the value change counted as a bump: %v\n%s", err, out)
+			}
+			if !tc.wantBump {
+				if err == nil {
+					t.Fatalf("gate passed, want no bump counted:\n%s", out)
+				}
+				if !strings.Contains(out, "without a version bump") {
+					t.Errorf("failure does not name the missing version bump:\n%s", out)
+				}
+			}
+		})
+	}
+
+	t.Run("unevaluable discriminator fails", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.write(diskGateDiscriminator, head+"\tpayloadTypeEntries byte = undeclared\n)\n")
+		r.write(diskGateFixture, "new bytes\x00\x02")
+		r.write(diskGateKept, "old bytes\x00\x01")
+		r.write("pkg/proto/golden_previous_test.go", readsKept)
+		r.commit("change the entry layout")
+		out, err := r.gate(version)
+		if err == nil {
+			t.Fatalf("gate passed a discriminator it cannot evaluate:\n%s", out)
+		}
+		if !strings.Contains(out, "cannot evaluate") {
+			t.Errorf("failure does not say the discriminator cannot be evaluated:\n%s", out)
+		}
+	})
+}
+
+// TestDiskFormatGate_RetainedOlderRecords pins that a release keeps reading
+// the older layouts the last release still read: directories that release
+// wrote can hold records it retained in those layouts, so every kept fixture
+// at the tag stays kept, unchanged, and decoded by a passing test, whether or
+// not the current fixture changed.
+func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
+	const (
+		prev    = "v1.0.0-rc.3"
+		version = "1.0.0-rc.4"
+	)
+	// released returns a repository whose tag prev keeps the rc.2 bytes and
+	// a test that decodes them.
+	released := func(t *testing.T) *diskGateRepo {
+		r := newDiskGateRepo(t)
+		r.change(true, readsKept)
+		r.git("-c", "tag.gpgsign=false", "tag", prev)
+		return r
+	}
+
+	t.Run("retained record still read passes", func(t *testing.T) {
+		r := released(t)
+		r.commit("no layout change")
+		if out, err := r.gateAt(prev, version); err != nil {
+			t.Fatalf("gate failed with the retained record still read: %v\n%s", err, out)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		drop func(r *diskGateRepo)
+	}{
+		{"older decoder dropped with its kept copy fails", func(r *diskGateRepo) {
+			r.git("rm", "-q", diskGateKept, "pkg/proto/golden_previous_test.go")
+			r.write("pkg/proto/codec.go", rejectsOldCodec)
+		}},
+		{"older decoder dropped, kept copy left fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/codec.go", rejectsOldCodec)
+		}},
+		{"test of the kept copy removed fails", func(r *diskGateRepo) {
+			r.git("rm", "-q", "pkg/proto/golden_previous_test.go")
+		}},
+		{"kept copy rewritten fails", func(r *diskGateRepo) {
+			r.write(diskGateKept, "new bytes\x00\x09")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := released(t)
+			tc.drop(r)
+			r.commit("drop the older layout")
+			out, err := r.gateAt(prev, version)
+			if err == nil {
+				t.Fatalf("gate passed with the %s record no longer read:\n%s", diskGateBaseline, out)
+			}
+			if !strings.Contains(out, diskGateKept) {
+				t.Errorf("failure does not name %s:\n%s", diskGateKept, out)
+			}
+		})
+	}
+}
+
 // wireOnlyFixtures are the pinned layouts only the wire gate guards: they are
 // never persisted.
 var wireOnlyFixtures = []string{
@@ -466,6 +592,21 @@ func TestDiskFormatGate_DiscriminatorsDeclared(t *testing.T) {
 	for _, f := range strings.Fields(run("--list")) {
 		if !covered[f] {
 			t.Errorf("%s has no discriminator in the gate's table", f)
+		}
+	}
+
+	// The bump check compares evaluated values, so every discriminator must
+	// evaluate at HEAD: an integer (n:<decimal>) or a string (s:<text>).
+	declared := strings.Split(strings.TrimSpace(run("--discriminators")), "\n")
+	values := strings.Split(strings.TrimSpace(run("--values")), "\n")
+	if len(values) != len(declared) {
+		t.Fatalf("--values prints %d lines, --discriminators %d", len(values), len(declared))
+	}
+	value := regexp.MustCompile(`^(n:[0-9]+|s:\S+)$`)
+	for i, line := range values {
+		f := strings.Fields(line)
+		if len(f) != 4 || strings.Join(f[:3], " ") != declared[i] || !value.MatchString(f[3]) {
+			t.Errorf("--values line %q does not evaluate %q", line, declared[i])
 		}
 	}
 }
