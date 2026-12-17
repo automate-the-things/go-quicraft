@@ -317,8 +317,13 @@ type Checker struct {
 	// issuerMu serializes the writers of issuers and retained, which read
 	// one set to compute the other, and ReloadCRLs, so a CRL signer cannot
 	// be pruned between its verification and its record in crlSigners.
-	// Readers take the atomics lock-free. Lock order: issuerMu before mu.
-	issuerMu       sync.Mutex
+	// ReloadCRLs takes it only once every CRL file is read, so a read in
+	// progress never holds up an issuer update. Readers take the atomics
+	// lock-free. Lock order: reloadMu before issuerMu before mu.
+	issuerMu sync.Mutex
+	// reloadMu serializes whole reloads, file reads included, so a reload
+	// never commits over a later one. Only ReloadCRLs takes it.
+	reloadMu       sync.Mutex
 	cfg            Config
 	httpClient     *http.Client
 	started        atomic.Bool
@@ -623,7 +628,11 @@ func scopeExtension(crl *x509.RevocationList) string {
 
 // Start performs the initial CRL load and begins the periodic CRL reload
 // goroutine. Idempotent: only the first call has any effect; subsequent
-// calls return without starting a second reload goroutine.
+// calls return without starting a second reload goroutine. Start returns
+// only once the first load has, and no start timeout applies: a read that
+// does not return holds Start for as long as the reader (os.ReadFile, or
+// Config.ReadCRLFile) does. Such a read holds no lock that an issuer update
+// or Stop takes.
 func (c *Checker) Start() {
 	if !c.started.CompareAndSwap(false, true) {
 		return
@@ -693,22 +702,9 @@ func (c *Checker) ReloadCRLs() error {
 		return nil
 	}
 
-	c.issuerMu.Lock()
-	defer c.issuerMu.Unlock()
+	c.reloadMu.Lock()
+	defer c.reloadMu.Unlock()
 
-	newSet := make(map[string]struct{})
-	newHashes := make(map[string][32]byte)
-	now := time.Now()
-	var reloaded []reloadedCRL
-	var signers []*x509.Certificate
-	// signed collects the entries of every CRL whose signature verified,
-	// that is not post-dated, and whose entries are attributable to its
-	// signer (see attributableRevocations), including CRLs refused for
-	// expiry, for a narrowed scope or as malformed: each entry is a CA's
-	// definitive refusal, kept when the reload fails (see
-	// keepSignedLocked). Whole-issuer coverage is tracked apart, by the
-	// CRLs acceptCRL accepts.
-	signed := make(map[string]struct{})
 	var firstErr error
 	fail := func(err error) {
 		if firstErr == nil {
@@ -722,46 +718,29 @@ func (c *Checker) ReloadCRLs() error {
 		}
 	}
 
-	readFile := c.cfg.ReadCRLFile
-	if readFile == nil {
-		readFile = os.ReadFile
-	}
-	for _, path := range c.cfg.CRLPaths {
-		data, err := readFile(path)
-		if err != nil {
-			// Stale first, then the diagnostic, contained: a log handler
-			// that panicked or called runtime.Goexit before the mark left
-			// the set current — revocation fail-open.
-			c.markCRLStale()
-			supervise.LogContained(func() {
-				slog.Warn("CRL file read failed; keeping previous revocation set",
-					"path", path, "error", err)
-			})
-			fail(&CRLReadError{Path: path, Err: err})
-			continue
-		}
+	// Every file is read and parsed before issuerMu is taken: a read can
+	// take arbitrarily long, and issuerMu holds up issuer updates.
+	files, newHashes := c.readCRLFiles(fail)
+	// The time that decides whether a CRL is current is taken once the
+	// last read has returned: a CRL that expired during a read is expired.
+	now := time.Now()
 
-		hash := sha256.Sum256(data)
-		newHashes[path] = hash
+	c.issuerMu.Lock()
+	defer c.issuerMu.Unlock()
 
-		// Parse PEM-encoded CRL blocks.
-		// An unparsable block fails the file, but the blocks that did parse
-		// are still checked below: their verified revocations are kept.
-		crls, parseErr := parseCRLs(data)
-		if parseErr != nil {
-			fail(&CRLParseError{Path: path, Err: parseErr})
-		}
-		// A configured CRL file that yields zero CRL blocks must NOT commit a
-		// fresh empty revoked set: swapping a real CRL for an unrelated PEM
-		// (or a truncated file) would otherwise un-revoke everything and mark
-		// the set current, defeating fail-closed enforcement.
-		if len(crls) == 0 {
-			if parseErr == nil {
-				fail(&CRLEmptyError{Path: path})
-			}
-			continue
-		}
-
+	newSet := make(map[string]struct{})
+	var reloaded []reloadedCRL
+	var signers []*x509.Certificate
+	// signed collects the entries of every CRL whose signature verified,
+	// that is not post-dated, and whose entries are attributable to its
+	// signer (see attributableRevocations), including CRLs refused for
+	// expiry, for a narrowed scope or as malformed: each entry is a CA's
+	// definitive refusal, kept when the reload fails (see
+	// keepSignedLocked). Whole-issuer coverage is tracked apart, by the
+	// CRLs acceptCRL accepts.
+	signed := make(map[string]struct{})
+	for _, f := range files {
+		path, hash, crls := f.path, f.hash, f.crls
 		serialCount := 0
 		for _, crl := range crls {
 			crlIssuer, keys, ok := c.acceptCRL(path, crl, now, signed, fail)
@@ -812,6 +791,66 @@ func (c *Checker) ReloadCRLs() error {
 		})
 	}
 	return nil
+}
+
+// crlFile is one configured CRL file a reload read: its content hash and
+// the CRL blocks that parsed.
+type crlFile struct {
+	path string
+	hash [32]byte
+	crls []*x509.RevocationList
+}
+
+// readCRLFiles reads and parses every configured CRL file, in order,
+// reporting each read, parse or empty-file failure through fail as it is
+// found. It takes no lock: ReloadCRLs calls it before issuerMu. The files
+// that yielded at least one CRL block are returned with the hash of every
+// file read.
+func (c *Checker) readCRLFiles(fail func(error)) ([]crlFile, map[string][32]byte) {
+	readFile := c.cfg.ReadCRLFile
+	if readFile == nil {
+		readFile = os.ReadFile
+	}
+	var files []crlFile
+	hashes := make(map[string][32]byte)
+	for _, path := range c.cfg.CRLPaths {
+		data, err := readFile(path)
+		if err != nil {
+			// Stale first, then the diagnostic, contained: a log handler
+			// that panicked or called runtime.Goexit before the mark left
+			// the set current — revocation fail-open.
+			c.markCRLStale()
+			supervise.LogContained(func() {
+				slog.Warn("CRL file read failed; keeping previous revocation set",
+					"path", path, "error", err)
+			})
+			fail(&CRLReadError{Path: path, Err: err})
+			continue
+		}
+
+		hash := sha256.Sum256(data)
+		hashes[path] = hash
+
+		// Parse PEM-encoded CRL blocks.
+		// An unparsable block fails the file, but the blocks that did parse
+		// are still checked by ReloadCRLs: their verified revocations are kept.
+		crls, parseErr := parseCRLs(data)
+		if parseErr != nil {
+			fail(&CRLParseError{Path: path, Err: parseErr})
+		}
+		// A configured CRL file that yields zero CRL blocks must NOT commit a
+		// fresh empty revoked set: swapping a real CRL for an unrelated PEM
+		// (or a truncated file) would otherwise un-revoke everything and mark
+		// the set current, defeating fail-closed enforcement.
+		if len(crls) == 0 {
+			if parseErr == nil {
+				fail(&CRLEmptyError{Path: path})
+			}
+			continue
+		}
+		files = append(files, crlFile{path: path, hash: hash, crls: crls})
+	}
+	return files, hashes
 }
 
 // acceptCRL runs the issuer, scope and freshness checks on one CRL block of
@@ -938,21 +977,21 @@ func parseCRLs(data []byte) ([]*x509.RevocationList, error) {
 	// the others: pem.Decode on the whole file would let a cut-off block
 	// run on into the next one and drop that valid block with it. A
 	// begin line that does not yield one well-framed CRL block fails the
-	// file, the same as a block whose DER does not parse.
-	for start := bytes.Index(data, crlPEMBegin); start >= 0; {
+	// file, the same as a block whose DER does not parse. Only a begin
+	// line counts, as in the PEM rule: a marker that does not start a
+	// line is text.
+	for start := crlBeginLine(data, 0); start >= 0; {
 		segment := data[start:]
-		next := bytes.Index(segment[len(crlPEMBegin):], crlPEMBegin)
+		next := crlBeginLine(data, start+len(crlPEMBegin))
 		if next >= 0 {
-			segment = segment[:len(crlPEMBegin)+next]
-			start += len(crlPEMBegin) + next
-		} else {
-			start = -1
+			segment = data[start:next]
 		}
-		block, _ := pem.Decode(segment)
-		if block == nil || block.Type != crlPEMType {
-			if firstErr == nil {
-				firstErr = ErrCRLMalformedPEM
-			}
+		start = next
+		block, malformed := decodeCRLSegment(segment)
+		if malformed && firstErr == nil {
+			firstErr = ErrCRLMalformedPEM
+		}
+		if block == nil {
 			continue
 		}
 		crl, err := x509.ParseRevocationList(block.Bytes)
@@ -965,6 +1004,46 @@ func parseCRLs(data []byte) ([]*x509.RevocationList, error) {
 		crls = append(crls, crl)
 	}
 	return crls, firstErr
+}
+
+// decodeCRLSegment decodes the CRL block of segment, which runs from one
+// CRL begin line to the next. malformed is true when the begin line does
+// not frame one well-formed CRL block. A cut-off block with no line break
+// after it runs on into the block that follows: the file has failed
+// already, but the first marker after the cut that frames a CRL block is
+// still decoded, so a complete CRL behind a cut-off one keeps its
+// revocations. A marker counts at another place than a line start only
+// here, inside a segment that has already failed.
+func decodeCRLSegment(segment []byte) (block *pem.Block, malformed bool) {
+	for {
+		b, _ := pem.Decode(segment)
+		if b != nil && b.Type == crlPEMType {
+			return b, malformed
+		}
+		malformed = true
+		i := bytes.Index(segment[len(crlPEMBegin):], crlPEMBegin)
+		if i < 0 {
+			return nil, true
+		}
+		segment = segment[len(crlPEMBegin)+i:]
+	}
+}
+
+// crlBeginLine returns the offset of the first CRL begin marker in data at
+// or after from that starts a line (at offset 0 or after a newline), or -1.
+func crlBeginLine(data []byte, from int) int {
+	for from <= len(data) {
+		i := bytes.Index(data[from:], crlPEMBegin)
+		if i < 0 {
+			return -1
+		}
+		i += from
+		if i == 0 || data[i-1] == '\n' {
+			return i
+		}
+		from = i + 1
+	}
+	return -1
 }
 
 // crlPEMType is the PEM block type of a CRL; crlPEMBegin is its begin line.
