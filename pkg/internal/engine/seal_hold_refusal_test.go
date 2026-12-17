@@ -15,6 +15,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -217,5 +218,121 @@ func TestShardRefusal_PiggybackFailsShard(t *testing.T) {
 		if m.Type == proto.RequestVoteResp {
 			t.Fatal("the vote owed to the refused write was requeued")
 		}
+	}
+}
+
+
+// joiningLogDB refuses a SaveState that carries a shard of refused or of
+// sealed with one cause per such shard, joined into one error: a
+// testRefusal naming the shard, errTestSealed, or both.
+type joiningLogDB struct {
+	*testLogDB
+	refused, sealed map[uint64]bool
+}
+
+func (db *joiningLogDB) SaveState(updates []logdb.Update) error {
+	var errs []error
+	for _, u := range updates {
+		if db.refused[u.ShardID] {
+			errs = append(errs, fmt.Errorf("shard %d: %w", u.ShardID, &testRefusal{shard: u.ShardID}))
+		}
+		if db.sealed[u.ShardID] {
+			errs = append(errs, fmt.Errorf("shard %d: %w", u.ShardID, errTestSealed))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("store: %w", errors.Join(errs...))
+	}
+	return db.testLogDB.SaveState(updates)
+}
+
+// refusalShards returns the shards named by every testRefusal in err's
+// tree, joined errors included.
+func refusalShards(err error) []uint64 {
+	var out []uint64
+	var walk func(error)
+	walk = func(e error) {
+		if r, ok := e.(*testRefusal); ok {
+			out = append(out, r.shard)
+		}
+		switch u := e.(type) {
+		case interface{ Unwrap() []error }:
+			for _, c := range u.Unwrap() {
+				walk(c)
+			}
+		case interface{ Unwrap() error }:
+			if c := u.Unwrap(); c != nil {
+				walk(c)
+			}
+		}
+	}
+	walk(err)
+	return out
+}
+
+// A joined SaveState error is taken apart: each refused shard fails with its
+// own refusal and with no other shard's cause, a refusal is never read as
+// sealed even when a sealed refusal is joined to it, and a shard refused
+// only as sealed is held.
+func TestShardRefusal_JoinedError(t *testing.T) {
+	tests := []struct {
+		name            string
+		shards          []uint64
+		refused, sealed map[uint64]bool
+		wantHeld        map[uint64]bool
+	}{
+		{name: "two refusals", shards: []uint64{1, 2, 3},
+			refused: map[uint64]bool{1: true, 2: true}},
+		{name: "refusal and sealed", shards: []uint64{1, 2},
+			refused: map[uint64]bool{1: true}, sealed: map[uint64]bool{2: true},
+			wantHeld: map[uint64]bool{2: true}},
+		{name: "batch of one refused and sealed", shards: []uint64{1},
+			refused: map[uint64]bool{1: true}, sealed: map[uint64]bool{1: true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := &joiningLogDB{testLogDB: newTestLogDB(), refused: tt.refused, sealed: tt.sealed}
+			w := newRealWALWorker(t, db, nil)
+			w.cw.sealHold = SealHold{
+				IsSealed:  func(err error) bool { return errors.Is(err, errTestSealed) },
+				UnsealedC: func(uint64) <-chan struct{} { return make(chan struct{}) },
+			}
+			nodes := make([]*Node, 0, len(tt.shards))
+			updates := make([]proto.Update, 0, len(tt.shards))
+			for _, id := range tt.shards {
+				n, u := newLeaderNode(t, id)
+				nodes = append(nodes, n)
+				updates = append(updates, u)
+			}
+
+			w.process(nodes, updates)
+
+			for i, id := range tt.shards {
+				n := nodes[i]
+				if n.IsFailed() != tt.refused[id] {
+					t.Fatalf("shard %d failed=%v, want %v", id, n.IsFailed(), tt.refused[id])
+				}
+				if n.sealHeld.Load() != tt.wantHeld[id] {
+					t.Fatalf("shard %d held as sealed=%v, want %v", id, n.sealHeld.Load(), tt.wantHeld[id])
+				}
+			}
+			w.cb.mu.Lock()
+			calls := append([]shardFailedCall(nil), w.cb.shardFailedCalls...)
+			w.cb.mu.Unlock()
+			if len(calls) != len(tt.refused) {
+				t.Fatalf("%d shard(s) failed, want %d", len(calls), len(tt.refused))
+			}
+			for _, c := range calls {
+				if got := fmt.Sprint(refusalShards(c.err)); got != fmt.Sprint([]uint64{c.shardID}) {
+					t.Fatalf("shard %d failed with the refusals of shards %s, want its own alone: %v", c.shardID, got, c.err)
+				}
+				if errors.Is(c.err, errTestSealed) {
+					t.Fatalf("shard %d failed with a sealed cause joined to its refusal: %v", c.shardID, c.err)
+				}
+			}
+			if n := w.retries.Load(); n != 0 {
+				t.Fatalf("the refusals were retried %d time(s), want none", n)
+			}
+		})
 	}
 }
