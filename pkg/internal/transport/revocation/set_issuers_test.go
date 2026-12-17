@@ -146,31 +146,46 @@ func TestSetIssuers_EarlyCRLCheckSeesOneIssuerSnapshot(t *testing.T) {
 		t.Fatalf("parse CRL: %v", err)
 	}
 
-	c := NewChecker(Config{Mode: ModeCRL}, oldCA.cert, newCA.cert)
+	// The old CA is the only trusted issuer; the update makes the new CA
+	// trusted and moves the old one to the retained set.
+	c := NewChecker(Config{Mode: ModeCRL}, oldCA.cert)
+	lookup := func() error {
+		return c.checkCRLSignatures("old.crl", []*x509.RevocationList{crl})
+	}
+	if err := lookup(); err != nil {
+		t.Fatalf("CRL signature check before the update failed: %v", err)
+	}
+
+	// The hook runs after every store of the issuer sets, with issuerMu
+	// still held: the lookup it makes, from another goroutine as a
+	// concurrent reload would, sees every state the update publishes,
+	// including any between two stores of a split publication.
+	var published int
 	var failures []error
-	ran := false
 	setIssuersPublishHook = func() {
-		ran = true
-		if err := c.checkCRLSignatures("old.crl", []*x509.RevocationList{crl}); err != nil {
+		published++
+		res := make(chan error, 1)
+		go func() { res <- lookup() }()
+		if err := <-res; err != nil {
 			failures = append(failures, err)
 		}
 	}
 	t.Cleanup(func() { setIssuersPublishHook = nil })
 
 	c.SetIssuers(newCA.cert)
-	if !ran {
-		t.Fatal("the publish hook did not run")
-	}
-	if len(failures) != 0 {
-		t.Fatalf("CRL signature check during the reload failed: %v", failures)
-	}
-	failures = nil
 	setIssuersPublishHook = nil
-	if err := c.checkCRLSignatures("old.crl", []*x509.RevocationList{crl}); err != nil {
-		failures = append(failures, err)
-	}
 	if len(failures) != 0 {
-		t.Fatalf("CRL signature check after the reload failed: %v", failures)
+		t.Fatalf("CRL signature check during the update failed: %v", failures)
+	}
+	if published != 1 {
+		t.Fatalf("SetIssuers published the issuer sets %d times, want 1", published)
+	}
+	if err := lookup(); err != nil {
+		t.Fatalf("CRL signature check after the update failed: %v", err)
+	}
+	sets := c.issuerSnapshot()
+	if !containsCert(sets.trusted, newCA.cert) || !containsCert(sets.retained, oldCA.cert) {
+		t.Fatal("the update did not trust the new CA and retain the old one")
 	}
 }
 
