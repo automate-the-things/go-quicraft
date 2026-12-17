@@ -45,8 +45,8 @@ v1.0.0-rc.2 or later keeps its data directories. v1.0.0 opens the directories
 of the last candidate in the same way. A candidate that changes a disk layout
 bumps that format's version and reads the old one; no disk layout is changed
 in place from v1.0.0-rc.2. The guarantee covers one step: to skip a
-candidate, upgrade through each skipped candidate in turn (a cold upgrade
-each, steps 2 to 6 below), or treat the upgrade as a wipe (step 5).
+candidate, step through each skipped candidate in turn, or take the
+wipe-and-restore route (both below).
 
 Before v1.0.0-rc.1 the wire format was exact-match: two binaries built from
 different commits before it, or from different unreleased commits, may be
@@ -56,31 +56,66 @@ such builds is not supported: a new node and an old node never exchange
 traffic, so a node that starts on the new build cannot re-sync from peers
 still on the old one.
 
-A whole-cluster cold upgrade works at every boundary:
+A whole-cluster cold upgrade works at every boundary. Choose its route first,
+before you stop writes or any node, because the route decides what step 1
+must do:
 
-1. If step 5 applies (the directories will be wiped), first stop all writes
-   to the cluster, then take a backup of every shard and verify it restores:
-   an application-level backup taken after writes stopped, or an artifact from
-   `Host.ExportSnapshot` that you have imported on a scratch host running the
-   target version. `ExportSnapshot` exports the latest existing snapshot, which
-   can omit acknowledged writes, so take a snapshot of each shard
-   (`Host.SyncRequestSnapshot`) after writes stop and before exporting; and
-   the target refuses an artifact with an older artifact layout, so an
-   artifact that does not import on the target is no restore point. Do not delete any directory until every shard has a
-   verified backup. If step 4 applies, a restore point is optional (see
-   [Before upgrading](#before-upgrading)).
+- **Carry over**: the data directories were written by v1.0.0-rc.2 or a later
+  candidate, and the target is the release right after it (the next
+  candidate, or v1.0.0 from the last candidate). Every node keeps its data
+  directories.
+- **Step through**: the directories were written by v1.0.0-rc.2 or a later
+  candidate and the target skips a candidate. Take the carry-over route once
+  for each candidate in turn, oldest first; every node keeps its data
+  directories at each step.
+- **Wipe and restore**: every other upgrade. That is any upgrade from data
+  directories written by v1.0.0-rc.1 or an earlier build (every upgrade from
+  v1.0.0-rc.1 to v1.0.0-rc.2 included), and an upgrade that skips a candidate
+  without stepping through it (skip and restore). Every node is wiped and
+  every shard is restored from a backup verified in step 1.
+
+1. On the wipe-and-restore route, take a verified backup of every shard
+   before any node stops. Stopping writes does not bring a lagging replica up
+   to date, and a snapshot covers only what its replica has applied, so for
+   each shard:
+   1. Stop all writes to the cluster.
+   2. Establish the shard's committed index: on the shard's leader
+      (`Host.LeaderID`), read `Host.DiagRaftState(shardID).Committed`. With
+      writes stopped it covers every acknowledged write.
+   3. Wait until the backup source, the replica you back up from, has applied
+      through it: its `Host.ShardInfo(shardID).LastApplied` is at or above
+      the committed index.
+   4. Take the backup from that replica: an application-level backup, or a
+      snapshot (`Host.SyncRequestSnapshot`, whose returned index must be at
+      or above the committed index) exported with `Host.ExportSnapshot`.
+      `ExportSnapshot` exports the latest existing snapshot, which can omit
+      acknowledged writes, so take the snapshot after the wait and export
+      after it.
+   5. Verify the backup restores and covers the committed index: restore it
+      on a scratch host running the target version (import the artifact as
+      described in
+      [Back up and restore](../multi-group-host/user.md#back-up-and-restore)),
+      start the shard there, and check its `ShardInfo.LastApplied` is at or
+      above the committed index. The target refuses an artifact with an older
+      artifact layout, so an artifact that does not import on the target is
+      no restore point.
+
+   Do not delete any directory until every shard has a backup verified this
+   way. On the carry-over and step-through routes a restore point is
+   optional (see [Before upgrading](#before-upgrading)).
 2. Stop every node.
 3. Replace the binary on every node, and rebuild every consuming repository,
    from one commit.
-4. If the data directories were written by v1.0.0-rc.2 or a later candidate
-   and you upgrade to the release right after it (the next candidate, or
-   v1.0.0 from the last candidate), they carry over (see also the
-   [notes by release](#upgrade-notes-by-release)): skip to step 6. If you
-   skip a candidate, run steps 2 to 6 once for each candidate in between, or
-   treat the upgrade as step 5.
-5. If the data directories were written by v1.0.0-rc.1 or an earlier build
-   (this includes every upgrade from v1.0.0-rc.1 to v1.0.0-rc.2), and only
-   once step 1 has a verified backup of every shard, wipe every node: delete its
+4. Keep the data directories, and skip to step 6, on the carry-over route:
+   the directories were written by v1.0.0-rc.2 or a later candidate and the
+   target is the release right after it. From v1.0.0-rc.2 each candidate
+   reads what the one before it wrote, whether or not a disk layout changed,
+   and the release gate refuses a candidate that does not
+   ([format versioning](architecture.md#format-versioning); see also the
+   [notes by release](#upgrade-notes-by-release)). On the step-through route,
+   run steps 2 to 6 once for each candidate in turn.
+5. On the wipe-and-restore route, and only once step 1 has a verified backup
+   of every shard, wipe every node: delete its
    `WALDir` and `NodeHostDir` contents, including the `WALFORMAT` marker
    (segments left without it are refused with `ErrWALFormatMissing`). Keep the
    sealed root key unless the release notes list an encryption break. Then
@@ -94,10 +129,16 @@ A whole-cluster cold upgrade works at every boundary:
 `waldb.Reencrypt` re-serialises every record for a barrier migration; it is not
 a format migration tool.
 
-From v1.0.0-rc.1 the wire upgrade path is the acknowledged policy in
+The rolling wire upgrade is the acknowledged policy in
 [architecture.md, From v1.0.0](architecture.md#from-v100); this page does not
-restate it. In short: a release that moves the wire version can be rolled
-out one node at a time from the release before it. Until every member of a
+restate it. It applies only where the data directories carry over: from a
+release of v1.0.0-rc.2 or later to the release right after it (the
+carry-over route above). The upgrade from v1.0.0-rc.1 to v1.0.0-rc.2, and
+every upgrade from an earlier build, is a whole-cluster wipe and restore,
+never a rolling upgrade: v1.0.0-rc.2 does not open the old directories, so a
+node restarted on it cannot rejoin with its data. On a carry-over boundary, a
+release that moves the wire version can be rolled out one node at a time from
+the release before it. Until every member of a
 shard runs the new release the shard keeps sending the old version; once
 they all do, the shard's leader commits the switch on its own and
 `Membership.WireVersion` reports the new value. Nothing needs to be called.
