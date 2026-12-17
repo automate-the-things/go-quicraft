@@ -3854,27 +3854,57 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 	// Per Raft Figure 13: if existing log entry has same index and
 	// term as snapshot's last included entry, retain following entries.
 	//
-	// The matching branch is additionally gated on the log holding NO
-	// pending (not yet persisted) snapshot. GetUpdate ships that pending
-	// snapshot to the engine, which registers it with the LogReader and
-	// recovers the state machine from it; it is cleared only by the
-	// engine's persistence ack (commitUpdate -> savedSnapshot). Taking the
-	// matching branch while one is pending fast-forwards committed AND
-	// processed past a snapshot the engine has not been told about yet, so
-	// the next GetUpdate emits the now-SUPERSEDED pending snapshot: the
-	// LogReader's tracked range is rewound behind the apply frontier (or
-	// ApplySnapshot rejects it as out of date, failing the shard in
-	// Peer.Commit), and the entries in (pending.Index, ss.Index] are never
-	// emitted for apply. A pending snapshot is always at or below committed
-	// (restore sets committed to its index), and ss.Index is above committed
-	// here, so this snapshot is strictly newer: restoring from it keeps the
-	// pending snapshot monotonic and the engine always sees the newest one.
-	// The restore discards entries retained above ss.Index, but while a
-	// snapshot is pending nothing above it has been persisted or
-	// acknowledged (Peer.Commit persists entries and clears the pending
-	// snapshot in the same cycle), so the leader simply re-sends them.
-	if t, err := r.log.term(ss.Index); err == nil && t == ss.Term &&
-		r.log.pendingSnapshot() == nil {
+	// The log keeps what it may have acknowledged. Entries above the commit
+	// index may already have been acknowledged to the leader and counted
+	// toward a quorum, so a restore, which drops them, is taken only when it
+	// is proven harmless:
+	//
+	//   - the log ends at or below the snapshot's index: nothing above it is
+	//     lost;
+	//   - the log holds another term at that index, read successfully: a
+	//     committed entry differs from ours, so nothing above ours is
+	//     committed.
+	//
+	// Two cases are refused with an error instead: no acknowledgement is
+	// sent and nothing is recorded, the receive path discards the snapshot
+	// and the leader sends it again later.
+	//
+	//   - The term at the snapshot's index cannot be read
+	//     (ErrSnapshotLogUnreadable). An unreadable term proves no conflict.
+	//   - The term matches but another snapshot is waiting to be saved
+	//     (ErrSnapshotPending). Keeping the entries above it would advance
+	//     committed and processed past a snapshot the engine has not been
+	//     handed yet, so the next GetUpdate would emit a superseded snapshot;
+	//     restoring would drop entries this replica has already
+	//     acknowledged. By the time the leader resends, the pending snapshot
+	//     is saved and the matching branch applies.
+	if ss.Index <= r.log.lastIndex() {
+		t, err := r.log.term(ss.Index)
+		if err != nil {
+			slog.Warn("snapshot refused, the log's term at the snapshot index cannot be read",
+				"shard", r.shardID,
+				"replica", r.replicaID,
+				"from", msg.From,
+				"snapshot_index", ss.Index,
+				"snapshot_term", ss.Term,
+				"last_index", r.log.lastIndex(),
+				"error", err,
+			)
+			return fmt.Errorf("%w: %w", ErrSnapshotLogUnreadable, err)
+		}
+		if t == ss.Term && r.log.pendingSnapshot() != nil {
+			slog.Info("snapshot refused, another snapshot is waiting to be saved",
+				"shard", r.shardID,
+				"replica", r.replicaID,
+				"from", msg.From,
+				"snapshot_index", ss.Index,
+				"snapshot_term", ss.Term,
+				"pending_index", r.log.pendingSnapshot().Index,
+			)
+			return ErrSnapshotPending
+		}
+	}
+	if t, err := r.log.term(ss.Index); err == nil && t == ss.Term {
 		// Log matches at snapshot point; advance commit AND the
 		// processed marker. The engine restores the state machine from
 		// the received snapshot (HandleSnapshot requests SM recovery for

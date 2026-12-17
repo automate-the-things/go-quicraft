@@ -1167,10 +1167,17 @@ func (l *raftLog) getConflictIndex(entries []proto.Entry) (uint64, error) {
 				// persisted, so it cannot conflict. Skip it.
 				continue
 			}
-			// logdb.ErrUnavailable: entry is beyond our log. This is the
-			// first genuinely new entry that needs to be appended.
-			// Report it as a conflict so tryAppend appends from here.
-			return entries[i].Index, nil
+			if entries[i].Index > l.lastIndex() {
+				// Entry is beyond our log. This is the first genuinely new
+				// entry that needs to be appended. Report it as a conflict
+				// so tryAppend appends from here.
+				return entries[i].Index, nil
+			}
+			// Inside the log, a term that cannot be read proves no
+			// conflict: truncating here could drop entries already
+			// acknowledged. Return the error; handleAppend drops the
+			// message without an answer and the leader retries.
+			return 0, err
 		}
 		if t != entries[i].Term {
 			return entries[i].Index, nil
