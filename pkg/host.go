@@ -3581,10 +3581,13 @@ type Host struct {
 	// warning fires once per shard instead of once per snapshot operation.
 	barrierFallbackWarned sync.Map // map[uint64]struct{}
 	metrics               MetricsCollector
-	engine                *engine.Engine
-	registry              *registry.Registry
-	sender                engine.MessageSender
-	transport             *transport.QUICTransport // nil when transport is disabled
+	// logMemSrc is the log-memory source this host installed on metrics,
+	// nil when the collector or the LogDB does not report log memory.
+	logMemSrc *logMemorySource
+	engine    *engine.Engine
+	registry  *registry.Registry
+	sender    engine.MessageSender
+	transport *transport.QUICTransport // nil when transport is disabled
 	// msgHandler is the handler installed on transport, nil without one.
 	msgHandler *hostMessageHandler
 	// dirLock is the exclusive lock on NodeHostDir (hostLockFileName),
@@ -4440,10 +4443,16 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	// Report the log store's in-memory entry bytes before the engine and the
 	// listener start: the collector is embedder code, and a callback that
 	// panics or calls runtime.Goexit here ends NewHost with nothing started
-	// that no host could close. The deferred cleanup releases the WAL and
-	// the directory lock; a later startup failure detaches the source, so a
-	// failed NewHost never leaves the collector holding its closed log store.
-	// Close detaches it.
+	// that no host could close. The cleanup is deferred before the setter
+	// runs, and it runs on a panic or a runtime.Goexit too: a failed NewHost
+	// revokes the source it handed the collector, so a collector that kept
+	// the callback can neither reach the failed host's log store nor read
+	// its bytes. Close detaches it.
+	defer func() {
+		if !started {
+			h.detachLogMemorySource()
+		}
+	}()
 	h.attachLogMemorySource()
 
 	// Start the engine worker pipeline.
@@ -4462,7 +4471,6 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 			if stopErr := tr.Stop(); stopErr != nil {
 				logger.Debug("transport stop failed after start error", "error", stopErr)
 			}
-			h.detachLogMemorySource()
 			return nil, &HostInitError{Field: "transport_start", Err: startErr}
 		}
 		// A RaftAddress with port 0 asked for a kernel-assigned port: the
@@ -4530,26 +4538,99 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	return h, nil
 }
 
+// logMemorySource is the revocable log-memory callback one host hands its
+// metrics collector. The collector may keep the callback for as long as it
+// likes: once the host revokes it, it reads 0 and no longer references the
+// host's log store.
+type logMemorySource struct {
+	rep atomic.Pointer[logdb.LogMemoryReporter]
+}
+
+// total reads the log store's in-memory entry bytes, 0 once revoked.
+func (s *logMemorySource) total() uint64 {
+	rep := s.rep.Load()
+	if rep == nil {
+		return 0
+	}
+	return (*rep).TotalLogMemory()
+}
+
+// revoke drops the log store: the callback reads 0 from now on.
+func (s *logMemorySource) revoke() { s.rep.Store(nil) }
+
+// logMemoryOwners records, for each collector that can be a map key, the
+// source last installed on it. Several hosts may share one collector; only
+// the host whose source the collector holds clears it, so closing an older
+// host never zeroes the gauge of the newer one. logMemoryOwnersMu is held
+// across the collector call too, so the record and the collector's source
+// change in the same order.
+var (
+	logMemoryOwnersMu sync.Mutex
+	logMemoryOwners   = map[any]*logMemorySource{}
+)
+
+// logMemoryOwnerKey returns the key under which the collector's owner is
+// recorded: the embedder's collector inside the panic guard, if it can be a
+// map key; ok is false otherwise.
+func logMemoryOwnerKey(c MetricsCollector) (key any, ok bool) {
+	var k any = c
+	if safe, isSafe := c.(*safeMetricsCollector); isSafe {
+		k = safe.inner
+	}
+	if k == nil || !reflect.ValueOf(k).Comparable() {
+		return nil, false
+	}
+	return k, true
+}
+
 // attachLogMemorySource points the collector's log-memory gauge at the log
-// store when both support it.
+// store when both support it. The host records its source before the
+// collector sees it, so cleanup can revoke a source whose install was
+// interrupted by a panic or a runtime.Goexit.
 func (h *Host) attachLogMemorySource() {
 	lm, ok := h.metrics.(LogMemoryMetrics)
 	if !ok {
 		return
 	}
-	if rep, ok := h.logdb.(logdb.LogMemoryReporter); ok {
-		lm.SetLogMemorySource(rep.TotalLogMemory)
+	rep, ok := h.logdb.(logdb.LogMemoryReporter)
+	if !ok {
+		return
 	}
+	src := &logMemorySource{}
+	src.rep.Store(&rep)
+	h.logMemSrc = src
+	logMemoryOwnersMu.Lock()
+	defer logMemoryOwnersMu.Unlock()
+	if key, keyed := logMemoryOwnerKey(h.metrics); keyed {
+		logMemoryOwners[key] = src
+	}
+	lm.SetLogMemorySource(src.total)
 }
 
-// detachLogMemorySource clears the collector's log-memory source, so a closed
-// host reports no bytes and the collector no longer references its log store.
-// A callback that panics or calls runtime.Goexit ends only itself.
+// detachLogMemorySource revokes the host's log-memory source, so a closed or
+// failed host reports no bytes and the collector no longer reaches its log
+// store, whether or not the collector kept the callback. It clears the
+// collector's source only while the collector still holds this host's: a
+// host never clears a source another host installed, and a host that
+// installed none clears nothing. A callback that panics or calls
+// runtime.Goexit ends only itself.
 func (h *Host) detachLogMemorySource() {
+	src := h.logMemSrc
+	if src == nil {
+		return
+	}
+	src.revoke()
 	lm, ok := h.metrics.(LogMemoryMetrics)
 	if !ok {
 		return
 	}
+	logMemoryOwnersMu.Lock()
+	defer logMemoryOwnersMu.Unlock()
+	key, keyed := logMemoryOwnerKey(h.metrics)
+	if !keyed || logMemoryOwners[key] != src {
+		return
+	}
+	delete(logMemoryOwners, key)
 	// The collector is embedder code running inside Close's stopOnce: a
 	// panic guard cannot stop a runtime.Goexit from ending this goroutine
 	// before the LogDB, the barriers and the directory lock are released,

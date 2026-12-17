@@ -244,6 +244,57 @@ func TestHostClose_DetachesLogMemorySource(t *testing.T) {
 	}
 }
 
+// plainLogStore is a log store that does not report log memory.
+type plainLogStore struct {
+	logdb.LogDB
+}
+
+// TestHostClose_SharedCollectorKeepsOtherHostsSource: hosts sharing one
+// collector each clear only the source they installed. Closing an older host,
+// or a host whose LogDB reports no log memory, leaves the gauge on the host
+// whose source the collector holds.
+func TestHostClose_SharedCollectorKeepsOtherHostsSource(t *testing.T) {
+	if _, ok := any(plainLogStore{}).(logdb.LogMemoryReporter); ok {
+		t.Fatal("plainLogStore reports log memory: the test proves nothing")
+	}
+	prom := NewPrometheusMetricsCollector()
+	open := func(store logdb.LogDB) *Host {
+		t.Helper()
+		h, err := NewHost(testHostConfig(t), WithLogDB(store), WithoutTransport(), WithoutEncryption(), WithMetrics(prom))
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		return h
+	}
+	older := open(&fixedLogMemoryStore{LogDB: memdb.New(), total: 1111})
+	newer := open(&fixedLogMemoryStore{LogDB: memdb.New(), total: 2222})
+	if got := logMemoryGauge(t, prom); got != 2222 {
+		t.Fatalf("gauge = %d, want the newer host's 2222", got)
+	}
+
+	plain := open(plainLogStore{LogDB: memdb.New()})
+	if err := plain.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := logMemoryGauge(t, prom); got != 2222 {
+		t.Fatalf("gauge after closing a host that installed no source = %d, want 2222", got)
+	}
+
+	if err := older.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := logMemoryGauge(t, prom); got != 2222 {
+		t.Fatalf("gauge after closing the older host = %d, want the newer host's 2222", got)
+	}
+
+	if err := newer.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := logMemoryGauge(t, prom); got != 0 {
+		t.Fatalf("gauge after closing the newer host = %d, want 0", got)
+	}
+}
+
 // fixedLogMemoryStore is a log store whose in-memory byte count is fixed and
 // survives Close, so a gauge reading 0 proves its source was released.
 type fixedLogMemoryStore struct {
