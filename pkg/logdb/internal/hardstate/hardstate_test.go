@@ -66,7 +66,6 @@ func TestRegressionError_NamesShard(t *testing.T) {
 	}
 }
 
-
 func TestMerge(t *testing.T) {
 	cases := []struct {
 		name      string
