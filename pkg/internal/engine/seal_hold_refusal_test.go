@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -353,6 +354,11 @@ func (e *namingJoin) Unwrap() []error      { return e.errs }
 type namingJoinLogDB struct {
 	*testLogDB
 	refused map[uint64]bool
+	// name, when set, is the shard the wrapper names instead of the first
+	// refused one, and kind, when set, is joined first as the wrapper's
+	// own error kind.
+	name uint64
+	kind error
 
 	callsMu sync.Mutex
 	calls   [][]uint64
@@ -375,6 +381,12 @@ func (db *namingJoinLogDB) SaveState(updates []logdb.Update) error {
 	db.calls = append(db.calls, shards)
 	db.callsMu.Unlock()
 	if len(errs) > 0 {
+		if db.name != 0 {
+			named = db.name
+		}
+		if db.kind != nil {
+			errs = append([]error{db.kind}, errs...)
+		}
 		return fmt.Errorf("store: %w", &namingJoin{shard: named, errs: errs})
 	}
 	return db.testLogDB.SaveState(updates)
@@ -395,11 +407,106 @@ func TestRefusalFor_NamingJoin(t *testing.T) {
 	if got := refusalFor(err, 3); got != nil {
 		t.Fatalf("refusalFor(3) = %v, want nil", got)
 	}
-	// A wrapper that names a shard none of its causes names is that
-	// shard's cause.
+	// A wrapper that names a shard none of its causes names, and carries
+	// another shard's refusal, gives that shard a refusal of its own.
 	lone := &namingJoin{shard: 4, errs: []error{r2}}
-	if got := refusalFor(lone, 4); got != lone {
-		t.Fatalf("refusalFor(4) = %v, want the wrapper", got)
+	if got := refusalFor(lone, 4); got == nil || got == error(lone) || errors.Is(got, r2) {
+		t.Fatalf("refusalFor(4) = %v, want a refusal of shard 4's own", got)
+	}
+}
+
+// errTestRefusalKind is the error kind a test refusal wrapper carries, as
+// the store's regression error carries its sentinel.
+var errTestRefusalKind = errors.New("test: refusal kind")
+
+// A wrapper that names shard 1 and carries shard 2's refusal: shard 1 gets
+// a refusal that names it, keeps the wrapper's kind and holds nothing of
+// shard 2's; shard 2 gets its own; a wrapper that carries no other shard's
+// refusal is returned as it is.
+func TestRefusalFor_WrapperOwnCause(t *testing.T) {
+	r2 := &testRefusal{shard: 2}
+	w := fmt.Errorf("store: %w", &namingJoin{shard: 1, errs: []error{errTestRefusalKind, r2}})
+	got := refusalFor(w, 1)
+	if got == nil {
+		t.Fatal("refusalFor(1) = nil, want shard 1's refusal")
+	}
+	r, ok := got.(shardRefusal)
+	if !ok || r.RefusedShard() != 1 {
+		t.Fatalf("refusalFor(1) = %v (%T), want a refusal naming shard 1", got, got)
+	}
+	if !errors.Is(got, errTestRefusalKind) {
+		t.Fatalf("refusalFor(1) = %v, want errors.Is the wrapper's kind", got)
+	}
+	if strings.Contains(got.Error(), r2.Error()) {
+		t.Fatalf("refusalFor(1).Error() = %q, carries shard 2's refusal", got.Error())
+	}
+	var tr *testRefusal
+	if errors.As(got, &tr) {
+		t.Fatalf("refusalFor(1) holds the refusal of shard %d", tr.shard)
+	}
+	if errors.Is(got, r2) {
+		t.Fatal("refusalFor(1) is shard 2's refusal")
+	}
+	if got := refusalFor(w, 2); got != r2 {
+		t.Fatalf("refusalFor(2) = %v, want shard 2's own refusal", got)
+	}
+	alone := &namingJoin{shard: 3, errs: []error{errTestRefusalKind}}
+	if got := refusalFor(alone, 3); got != error(alone) {
+		t.Fatalf("refusalFor(3) = %v, want the wrapper as it is", got)
+	}
+}
+
+// A batch refused by a wrapper that names shard 1 and carries the refusal
+// of shard 2: each fails with its own cause, neither is submitted again,
+// and shard 3 is saved.
+func TestShardRefusal_WrapperOwnCauseNotResubmitted(t *testing.T) {
+	db := &namingJoinLogDB{testLogDB: newTestLogDB(), refused: map[uint64]bool{2: true}, name: 1, kind: errTestRefusalKind}
+	w := newRealWALWorker(t, db, nil)
+	shards := []uint64{1, 2, 3}
+	nodes := make([]*Node, 0, len(shards))
+	updates := make([]proto.Update, 0, len(shards))
+	for _, id := range shards {
+		n, u := newLeaderNode(t, id)
+		nodes = append(nodes, n)
+		updates = append(updates, u)
+	}
+
+	w.process(nodes, updates)
+
+	for i, id := range shards {
+		if want := id != 3; nodes[i].IsFailed() != want {
+			t.Fatalf("shard %d failed=%v, want %v", id, nodes[i].IsFailed(), want)
+		}
+	}
+	w.cb.mu.Lock()
+	calls := append([]shardFailedCall(nil), w.cb.shardFailedCalls...)
+	w.cb.mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("%d shard(s) failed, want 2", len(calls))
+	}
+	for _, c := range calls {
+		var r shardRefusal
+		if !errors.As(c.err, &r) || r.RefusedShard() != c.shardID {
+			t.Fatalf("shard %d failed with %v, want a refusal naming it", c.shardID, c.err)
+		}
+		var want []uint64
+		if c.shardID == 2 {
+			want = []uint64{2}
+		}
+		if got := fmt.Sprint(refusalShards(c.err)); got != fmt.Sprint(want) {
+			t.Fatalf("shard %d failed with the refusals of shards %s, want %v: %v", c.shardID, got, want, c.err)
+		}
+	}
+	db.callsMu.Lock()
+	saveCalls := append([][]uint64(nil), db.calls...)
+	db.callsMu.Unlock()
+	log := fmt.Sprint(saveCalls)
+	for _, call := range saveCalls[1:] {
+		for _, id := range call {
+			if id != 3 {
+				t.Fatalf("shard %d was submitted again after its refusal: calls %s", id, log)
+			}
+		}
 	}
 }
 
