@@ -81,6 +81,10 @@ type spec struct {
 	Encrypted     bool
 	SealedKeyFile string
 	Passphrase    string
+	// ListenAddr, when set, is the address the host binds instead of
+	// RaftAddr. No peer knows it, so no peer traffic reaches the replica:
+	// what it serves through /local it recovered from its own directories.
+	ListenAddr string
 }
 
 // snapStatus is the process's snapshot record: the index of its latest
@@ -127,7 +131,7 @@ func main() {
 		WALDir:          sp.WALDir,
 		NodeHostDir:     sp.NodeHostDir,
 		RaftAddress:     sp.RaftAddr,
-		ListenAddress:   sp.RaftAddr,
+		ListenAddress:   listenAddr(sp),
 		RTTMillisecond:  sp.RTTMillisecond,
 		DeploymentID:    1,
 		NumWorkers:      1,
@@ -151,6 +155,9 @@ func main() {
 	if err != nil {
 		die("NewHost: %v", err)
 	}
+	// The harness SIGKILLs a replica on this line to interrupt its recovery
+	// after the host has opened its WAL and directories.
+	checkpoint("host-open")
 	sc := config.Config{
 		ShardID:      shardID,
 		ReplicaID:    sp.ReplicaID,
@@ -164,6 +171,7 @@ func main() {
 	if err := h.StartShard(sp.Members, false, sm.NewCreateFunc(newKV), sc); err != nil {
 		die("StartShard: %v", err)
 	}
+	checkpoint("shard-started")
 
 	// The harness is the only client: a replica it left behind exits.
 	parent := os.Getppid()
@@ -191,6 +199,21 @@ func main() {
 	}
 	srv := &http.Server{Handler: handler(h), ReadHeaderTimeout: 5 * time.Second}
 	die("serve: %v", srv.Serve(ln))
+}
+
+// listenAddr is the address the host binds: ListenAddr when the harness
+// isolates the replica from its peers, else RaftAddr.
+func listenAddr(sp spec) string {
+	if sp.ListenAddr != "" {
+		return sp.ListenAddr
+	}
+	return sp.RaftAddr
+}
+
+// checkpoint reports a step of the start-up to the harness, which reads the
+// replica's log for it.
+func checkpoint(name string) {
+	fmt.Fprintf(os.Stderr, "upgrade node: checkpoint %s\n", name)
 }
 
 // loadMTLS reads the replica's CA, certificate and key files.
@@ -302,6 +325,27 @@ func handler(h *quicraft.Host) http.Handler {
 	})
 	mux.HandleFunc("GET /get", func(w http.ResponseWriter, r *http.Request) {
 		out, err := proposer.TryReadWith(proposer.Pinned(h), shardID, r.URL.Query().Get("k"), nodeOpTimeout, quicraft.Temporary)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		res, ok := out.(lookupResult)
+		if !ok {
+			http.Error(w, fmt.Sprintf("read answered %T", out), http.StatusInternalServerError)
+			return
+		}
+		if !res.Found {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(res.Value))
+	})
+	// /local reads the replica's own state machine, without a leader or a
+	// quorum: on an isolated replica, only what it recovered locally.
+	mux.HandleFunc("GET /local", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), nodeOpTimeout)
+		defer cancel()
+		out, err := h.StaleRead(ctx, shardID, r.URL.Query().Get("k"))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
