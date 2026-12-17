@@ -154,8 +154,8 @@ func TestShardLimit_LogsBelowTwoFrames(t *testing.T) {
 	for _, line := range out.lines() {
 		var rec struct {
 			Msg       string `json:"msg"`
-			ShardID   uint64 `json:"shard_id"`
-			ReplicaID uint64 `json:"replica_id"`
+			ShardID   uint64 `json:"shard"`
+			ReplicaID uint64 `json:"replica"`
 			Limit     uint64 `json:"limit"`
 		}
 		if json.Unmarshal(line, &rec) != nil || rec.Msg != shardLimitBelowTwoFramesMsg {

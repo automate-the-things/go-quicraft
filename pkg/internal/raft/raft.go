@@ -747,6 +747,7 @@ func newRaft(cfg config.Config, logdb LogReader) (*raft, error) {
 	// with the raftLog local variable 'rl'.
 	if cfg.MaxInMemLogSize > 0 && cfg.MaxInMemLogSize != config.NoLimit {
 		r.rl = server.NewInMemRateLimiter(cfg.MaxInMemLogSize)
+		r.rl.SetReportInterval(uint64(r.electionTimeout))
 		r.log.inmem.rl = r.rl
 	}
 
@@ -1183,6 +1184,9 @@ func (r *raft) becomeLeader() error {
 	// limiting during the new term.
 	if r.rl != nil {
 		r.rl.Reset()
+		// Count the unapplied entries this node still holds, whatever an
+		// earlier term's accounting left behind.
+		r.rl.Set(getEntrySliceInMemSize(r.log.inmem.entries))
 	}
 
 	// Reset lease tracking. The lease must be earned through the first
@@ -2489,6 +2493,12 @@ var proposableEntryTypes = map[uint64]struct{}{
 func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	if r.transferTarget != noNode {
 		return ErrTransferInProgress
+	}
+	// A forwarded proposal is checked against this leader's limits, not
+	// only the forwarding follower's. A membership change always passes: an
+	// operator must be able to remove a dead replica from a full shard.
+	if isForwardedPropose(msg) && r.logMemoryFull() && !hasConfigChange(msg.Entries) {
+		return ErrLogMemoryFull
 	}
 	// The log stops growing at the admission bound. A leader whose log would
 	// pass proto.MaxLogIndex with this batch — unreachable by running,
@@ -4057,7 +4067,7 @@ func (r *raft) sendRateLimitMessage() {
 	r.send(proto.Message{
 		Type: proto.RateLimit,
 		To:   r.leaderID,
-		Hint: r.rl.Get(),
+		Hint: r.rl.HeldBytes(),
 	})
 }
 
@@ -4077,6 +4087,32 @@ func (r *raft) rateLimited() bool {
 		return false
 	}
 	return r.rl.RateLimited()
+}
+
+// logMemoryFull reports whether the shard or the host log memory limiter
+// is limited.
+func (r *raft) logMemoryFull() bool {
+	if r.rateLimited() {
+		return true
+	}
+	g := r.log.inmem.globalRL
+	return g != nil && g.RateLimited()
+}
+
+// isForwardedPropose reports whether a Propose came from another replica
+// over the wire rather than from this process.
+func isForwardedPropose(msg proto.Message) bool {
+	return !msg.Origin.IsLocal()
+}
+
+// hasConfigChange reports whether any entry is a membership change.
+func hasConfigChange(entries []proto.Entry) bool {
+	for i := range entries {
+		if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
+			return true
+		}
+	}
+	return false
 }
 
 // --------------------------------------------------------------------------

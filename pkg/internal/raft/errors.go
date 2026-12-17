@@ -31,6 +31,10 @@ var (
 	// is already in progress.
 	ErrTransferInProgress = errors.New("raft: leadership transfer in progress")
 
+	// ErrLogMemoryFull is returned when a leader refuses a forwarded
+	// proposal because its shard or host log memory limit is reached.
+	ErrLogMemoryFull = errors.New("raft: log memory limit reached")
+
 	// ErrNodeNotFound is returned when the target node is not in the
 	// current cluster membership.
 	ErrNodeNotFound = errors.New("raft: target node not found in membership")
