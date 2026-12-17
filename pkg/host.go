@@ -8968,9 +8968,9 @@ type importOptions struct {
 	identities    map[uint64]string
 }
 
-// WithImportMembership REPLACES the membership carried by the artifact with the
-// one given, so a shard whose quorum is permanently lost can be reconstituted
-// from the replicas that survive.
+// WithImportMembership REPLACES the membership carried by the artifact with a
+// new member list naming only the importing replica, so a shard whose quorum
+// is permanently lost can be restarted from the best replica that survives.
 //
 // # When this is the only option left
 //
@@ -8982,10 +8982,22 @@ type importOptions struct {
 // configuration. Without this option the data is intact on disk and permanently
 // unreachable.
 //
-// The recovery is: stop every surviving replica, export a snapshot from the most
-// up-to-date one, and import it on each survivor with the same membership map
-// naming only the survivors. Each then restarts into a configuration whose
-// quorum it can actually form.
+// # The recovery
+//
+// Stop every surviving replica and export a snapshot from the most up-to-date
+// one. Import it on a host holding no data for the shard, under a NEW replica
+// ID, with a member list naming only that replica. Start it, check the data,
+// then add the other replicas back with new IDs one at a time (RequestAddNode),
+// each on a host whose old data for the shard has been removed; each catches up
+// from the restored replica.
+//
+// The import refuses, with *ImportMembershipUnsafeError and before anything is
+// written, a member list naming more than the importing replica, and an
+// importing replica whose log goes past the snapshot. Two replicas restarted
+// from one list can each elect under it with different logs, and a replica
+// whose log runs past the snapshot keeps entries and votes the new
+// configuration never agreed on. The remedy for both is the one above: remove
+// the replica's data and import under a new replica ID.
 //
 // # This is unsafe, and deliberately so
 //
@@ -8995,31 +9007,20 @@ type importOptions struct {
 // silently lost, which is a Leader Completeness violation performed on purpose.
 // It is the correct trade only when the alternative is losing the shard
 // entirely, and only when the operator has established that the excluded
-// replicas are permanently gone rather than merely unreachable — a partitioned
-// replica that returns to a configuration it was written out of will be told it
-// is not a member, while still holding entries the new configuration never saw.
-//
-// Every surviving replica must be given the SAME map. Importing different
-// memberships on different survivors creates two configurations that each
-// believe they are authoritative, which is split-brain by construction.
+// replicas are permanently gone rather than merely unreachable. A survivor that
+// is not the import's source must not be started under its old replica ID
+// again: its data is removed and it rejoins under a new one.
 //
 // # What it replaces
 //
-// The map is the complete new VOTING membership: replicaID to raft address.
-// Observers and witnesses from the artifact are dropped, because a
-// disaster-recovery configuration should name exactly the replicas the operator
-// has verified. Shard POLICY carried by the artifact — session limits, witness
-// policy — is preserved; it is not membership.
+// The map is the complete new VOTING membership: the importing replica's ID to
+// its raft address. Observers and witnesses from the artifact are dropped.
+// Shard POLICY carried by the artifact — session limits, witness policy — is
+// preserved; it is not membership.
 //
-// The importing replica must appear in the map. Importing a configuration that
-// excludes the very replica doing the import produces a replica that cannot
-// participate in the shard it just restored, which is never what was meant.
-//
-// Identities travel separately (WithImportMemberIdentities). A survivor the
-// artifact already holds an identity for keeps it; a survivor it does not —
-// a replica that moved to a new keypair as part of the recovery — must be
-// given one, because on a host with a transport every member of the restored
-// configuration must have an identity or the import is refused.
+// Identities travel separately (WithImportMemberIdentities). On a host with a
+// transport the importing replica must have an identity, and it must be this
+// host's (Host.NodeIdentity), or the import is refused.
 func WithImportMembership(members map[uint64]string) ImportOption {
 	return func(o *importOptions) {
 		// Copy: the caller's map must not be able to change under the import,
@@ -9527,6 +9528,13 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	// record must all describe this snapshot identically.
 	term := max(header.Term, 1)
 
+	// A new member list restarts one replica, which holds nothing past the
+	// snapshot. Asked before the recorded retry below, so a retry is held to
+	// the same rule, and before the first write, so a refusal leaves nothing.
+	if err := h.checkImportMemberList(shardID, replicaID, header.Index, opts); err != nil {
+		return err
+	}
+
 	// The retry of an import that recorded this very snapshot and then failed
 	// while advancing the log floor. The snapshot and its directory are already
 	// in place; only the floor advance is left, and no later compaction would
@@ -9945,6 +9953,50 @@ func (h *Host) checkImportAdvancesSnapshot(shardID, replicaID, index uint64) err
 		Index:     index,
 		Recorded:  existing.Index,
 	}
+}
+
+// checkImportMemberList refuses, before anything is written, an import whose
+// new member list (WithImportMembership) could not be restarted safely: a list
+// naming more than the importing replica, or an importing replica whose log
+// goes past the snapshot. An import that keeps the artifact's membership is
+// not a new member list and is not asked.
+//
+// A rewritten list is safe for exactly one replica holding nothing the
+// snapshot does not. Two replicas restarted from one list can each elect
+// under it while holding different logs, and entries past the snapshot are
+// entries, and votes, the new configuration never agreed on. Both have the
+// same remedy, which the error names: remove the replica's data and import
+// under a new replica ID.
+func (h *Host) checkImportMemberList(shardID, replicaID, index uint64, opts []ImportOption) error {
+	var iopts importOptions
+	for _, opt := range opts {
+		opt(&iopts)
+	}
+	if !iopts.membershipSet {
+		return nil
+	}
+	if n := len(iopts.membership); n > 1 {
+		return &ImportMembershipUnsafeError{
+			ShardID: shardID, ReplicaID: replicaID,
+			Reason: fmt.Sprintf("the member list names %d replicas; a new member list "+
+				"restarts one replica, as the only member", n),
+		}
+	}
+	first, count, err := h.logdb.EntryRange(shardID, replicaID)
+	if err != nil {
+		return err
+	}
+	if count > 0 {
+		if last := first + count - 1; last > index {
+			return &ImportMembershipUnsafeError{
+				ShardID: shardID, ReplicaID: replicaID,
+				Reason: fmt.Sprintf("the replica's log ends at index %d, past the snapshot's "+
+					"index %d; those entries were never part of the new configuration",
+					last, index),
+			}
+		}
+	}
+	return nil
 }
 
 // importAwaitsLogFloor reports whether an import of the snapshot (index, term,
