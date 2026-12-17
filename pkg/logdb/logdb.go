@@ -72,8 +72,10 @@ type LogDB interface {
 	// A stored hard state never goes back. An Update whose State has a lower
 	// term than the one it replaces, or in the same term changes a vote that
 	// is set, is refused, and the whole batch is rejected without storing any
-	// of it. The error names the refused shard. Replay does not check this, so
-	// a log whose history goes back still opens.
+	// of it. The error names the refused shard. A wrapper that returns its own
+	// error shows every refused shard through a RefusedShard method or
+	// through Unwrap, so the engine still finds each one. Replay does not
+	// check this, so a log whose history goes back still opens.
 	SaveState(updates []Update) error
 
 	// IterateEntries returns log entries in the range [low, high) for the
