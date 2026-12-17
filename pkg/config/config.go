@@ -869,9 +869,9 @@ func (c *Config) validateSizeLimits() error {
 	if c.MaxEntrySize == 0 {
 		return newValidationError("MaxEntrySize", "must be > 0")
 	}
-	// MaxEntrySize doubles as the decompression ceiling on the apply path,
-	// so an operator-raised value above the protocol maximum would let a
-	// small compressed entry expand to an arbitrary size in memory.
+	// MaxEntrySize bounds proposals only; proto.MaxEntrySize bounds
+	// apply-path decompression, the same on every replica. A value above
+	// the protocol maximum would admit proposals no replica can carry.
 	if c.MaxEntrySize > uint64(proto.MaxEntrySize) {
 		return &MaxEntrySizeExceededError{
 			Configured:      c.MaxEntrySize,
