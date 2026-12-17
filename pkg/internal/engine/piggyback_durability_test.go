@@ -366,3 +366,72 @@ func TestPiggyback_FailedStatePersistKeepsStateUnacknowledged(t *testing.T) {
 			"want term 2 vote 3", after.State)
 	}
 }
+
+// TestPiggyback_DroppedBatchClearsCommitInFlight: a piggyback batch the
+// commit worker drops before Peer.Commit (here a failed state persist) is no
+// longer in flight, so a requested fold folds to the commit index again
+// instead of stopping at processed for a Commit that never comes. Refs #1478.
+func TestPiggyback_DroppedBatchClearsCommitInFlight(t *testing.T) {
+	ldb := newTestLogDB()
+	sender := newTestSender()
+	cw, _ := newPiggybackCommitWorker(t, ldb, sender)
+
+	peer, lr := newPiggybackFollower(t, ldb, 1, 1)
+	cfg := config.Config{ShardID: 1, ReplicaID: 1}
+	cfg.SetDefaults()
+	node := NewNode(peer, newTestApplier(newTestSM()), lr, cfg, nil, "", nil)
+
+	replicateTo(t, peer, 0, 0, 0, []proto.Entry{
+		{Index: 1, Term: 1, Cmd: []byte("a")},
+		{Index: 2, Term: 1, Cmd: []byte("b")},
+		{Index: 3, Term: 1, Cmd: []byte("c")},
+	})
+	saveCycle, err := peer.GetUpdate(true, 0)
+	if err != nil {
+		t.Fatalf("GetUpdate (cycle 1): %v", err)
+	}
+	node.commitPending.Store(true)
+	cw.batch = append(cw.batch[:0], saveCycle)
+	cw.batchNodes = []*Node{node}
+	cw.processBatch()
+
+	node.commitPending.Store(true)
+	replicateTo(t, peer, 3, 1, 3, nil)
+	// A vote changes the hard state, so the piggyback has state to persist.
+	if err := peer.Handle(proto.Message{
+		Type: proto.RequestVote, ShardID: 1, From: 3, To: 1, Term: 2,
+		LogIndex: 3, LogTerm: 1, Hint: 3,
+	}); err != nil {
+		t.Fatalf("Handle(RequestVote): %v", err)
+	}
+
+	piggyback, err := peer.GetPiggybackUpdate(node.lastApplied.Load())
+	if err != nil {
+		t.Fatalf("GetPiggybackUpdate: %v", err)
+	}
+	if n := len(piggyback.CommittedEntries); n == 0 || piggyback.CommittedEntries[n-1].Index != 3 {
+		t.Fatalf("fixture: piggyback entries %v, want a batch ending at 3",
+			piggyback.CommittedEntries)
+	}
+	// With the batch in flight a requested fold stops below it.
+	peer.RequestConfigFold()
+	peer.Tick()
+	if got := peer.ConfigFoldedThrough(); got >= 3 {
+		t.Fatalf("fixture: fold marker %d with the batch ending at 3 in flight, want below 3", got)
+	}
+
+	ldb.setSaveError(errors.New("piggyback state persist failed"))
+	if !cw.executePiggyback(node, piggyback) {
+		t.Fatal("executePiggyback reported shutdown")
+	}
+	if node.commitPending.Load() {
+		t.Fatal("fixture: commitPending still set after the dropped piggyback")
+	}
+
+	peer.RequestConfigFold()
+	peer.Tick()
+	if got := peer.ConfigFoldedThrough(); got != 3 {
+		t.Fatalf("fold marker %d after a requested fold with the dropped piggyback "+
+			"batch, want 3: the batch is still counted in flight", got)
+	}
+}
