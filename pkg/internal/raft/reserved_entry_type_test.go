@@ -174,7 +174,6 @@ func TestReservedEntryType_ProposableTypesAccepted(t *testing.T) {
 	}
 }
 
-
 // TestReservedEntryType_BitsOutsideTypeMaskRefused pins that the leader
 // accepts a proposed Type only within proto.EntryTypeMask: the bits above it
 // are the leader's to set after validation, so a Propose that already carries

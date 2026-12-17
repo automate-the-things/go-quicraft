@@ -580,6 +580,12 @@ type raft struct {
 	// the leader compresses Cmd payloads in handleLeaderPropose.
 	entryCompression bool
 
+	// maxProposalPayload is the largest Cmd, in bytes, the leader appends
+	// from a Propose: the shard's effective payload limit (see
+	// proposalPayloadLimit), the same bound the host applies to a local
+	// proposal.
+	maxProposalPayload uint64
+
 	// rl is the per-shard in-memory rate limiter. Nil when rate limiting
 	// is disabled (MaxInMemLogSize == 0).
 	rl *server.InMemRateLimiter
@@ -686,6 +692,7 @@ func newRaft(cfg config.Config, logdb LogReader) (*raft, error) {
 		heartbeatTimeout:      int(cfg.HeartbeatRTT),
 		maxReplicationPayload: cfg.MaxApplyEntrySize,
 		entryCompression:      cfg.EntryCompressionType == config.Snappy,
+		maxProposalPayload:    proposalPayloadLimit(cfg.MaxProposalPayloadSize, cfg.MaxEntrySize),
 		remotes:               make(map[uint64]*remote),
 		observers:             make(map[uint64]*remote),
 		witnesses:             make(map[uint64]*remote),
@@ -2481,6 +2488,23 @@ func (r *raft) resetVotes() {
 // the check so a follower-forwarded proposal is held to the same bound.
 var ErrEntryTooLarge = errors.New("raft: proposed entry exceeds the payload limit")
 
+// proposalPayloadLimit returns the effective payload limit for a proposal:
+// min(maxProposal, maxEntry) when both are set, whichever one is set
+// otherwise, and proto.MaxEntrySize when neither is. It is the bound the host
+// applies on the node that takes the client call.
+func proposalPayloadLimit(maxProposal, maxEntry uint64) uint64 {
+	switch {
+	case maxProposal > 0 && maxEntry > 0:
+		return min(maxProposal, maxEntry)
+	case maxProposal > 0:
+		return maxProposal
+	case maxEntry > 0:
+		return maxEntry
+	default:
+		return uint64(proto.MaxEntrySize)
+	}
+}
+
 // proposableEntryTypes is the allow-list of masked entry types a Propose may
 // carry. Only these three originate from legitimate Host-side construction:
 // EntryNormal (data), EntryConfigChange (membership), and EntryEncodedEntry
@@ -2518,9 +2542,22 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	// legitimate config change with ErrPendingConfigChange, and an EntryMetadata
 	// would land a payload-less entry in the durable log. Reject the whole batch
 	// up front; this runs alongside the two-pass config-change validation below.
+	//
+	// The Type must lie entirely within proto.EntryTypeMask: the bits above it
+	// (EntryCompressFlag) are the leader's to set after this check, never the
+	// proposer's. The payload is held to the shard's effective limit, the bound
+	// the host applies to a local proposal, so a forwarded proposal is
+	// validated as a local one is.
 	for i := range msg.Entries {
-		if _, ok := proposableEntryTypes[msg.Entries[i].Type&proto.EntryTypeMask]; !ok {
+		typ := msg.Entries[i].Type
+		if typ&^proto.EntryTypeMask != 0 {
 			return ErrReservedEntryType
+		}
+		if _, ok := proposableEntryTypes[typ]; !ok {
+			return ErrReservedEntryType
+		}
+		if uint64(len(msg.Entries[i].Cmd)) > r.maxProposalPayload {
+			return ErrEntryTooLarge
 		}
 	}
 
