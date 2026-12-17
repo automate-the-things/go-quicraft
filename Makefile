@@ -728,6 +728,14 @@ errfs-waldb:
 ci-errfs:
 	$(GO) test -race -count=1 $(ERRFS_TAGS) $(ERRFS_PKGS)
 
+# The mixed-version (rolling upgrade) test: three hosts on this build's wire
+# window restarted one at a time onto the next build's. CI runs it when a pull
+# request changes the transport, pkg/proto, pkg/wireswitch.go or the raft
+# package, and on the full tier; release.yml runs it as a gate (#1465).
+.PHONY: ci-nextwire
+ci-nextwire:
+	$(GO) test -race -count=1 -tags=quicraft_nextwire ./pkg/ -run '^TestNextWire_'
+
 # ============================================================================
 # Performance Comparison Benchmarks
 # ============================================================================
@@ -1252,9 +1260,9 @@ check-lint-toolchain:
 # ============================================================================
 
 .PHONY: ci-full
-ci-full: ci ci-modules ci-cross ci-errfs ci-fuzz-seeds ci-fuzz-mutation ci-integration ci-netfault \
+ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutation ci-integration ci-netfault \
         build-fips verify-fips verify-fips-exempt
-	@echo "Full CI pipeline passed (untagged + integration + netfault + errfs + fuzz seeds + fuzz mutation + all modules on every platform + FIPS)"
+	@echo "Full CI pipeline passed (untagged + integration + netfault + errfs + nextwire + fuzz seeds + fuzz mutation + all modules on every platform + FIPS)"
 
 # ============================================================================
 # Heavyweight test offload to a remote build host
@@ -2089,6 +2097,7 @@ help:
 	@echo "                         This is what .github/workflows/ci.yml runs."
 	@echo "  ci-integration         Integration suite on the host (-tags=integration, -p 1)"
 	@echo "  ci-errfs               ErrorFS fault injection (-tags=quicraft_errfs)"
+	@echo "  ci-nextwire            Mixed-version upgrade test (-tags=quicraft_nextwire)"
 	@echo "  ci-fuzz-seeds          Every fuzz target vs its seeds + committed corpus"
 	@echo "  ci-modules             Build and vet every go.mod in the tree"
 	@echo "  ci-cross               Build and vet every module for each of CROSS_PLATFORMS"
