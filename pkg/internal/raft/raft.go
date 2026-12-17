@@ -601,9 +601,11 @@ type raft struct {
 	// onCampaign is called when an election starts. Set by Peer. Nil-safe.
 	onCampaign func(shardID, replicaID, term uint64)
 
-	// resolveStaleConfig folds the committed configuration tail this replica
-	// recovered with into the membership and reports whether the configuration
-	// is now current. Set by NewPeer; see Peer.resolveStaleStartupConfig.
+	// resolveStaleConfig folds the committed configuration up to the commit
+	// index, builds the campaign view from the changes the log proves
+	// committed above it, and reports whether this replica may campaign. It
+	// never raises the commit index. Set by NewPeer; see
+	// Peer.resolveStaleStartupConfig.
 	//
 	// It is NIL on a bare raft, which is the correct answer there rather than a
 	// missing check: membership under config-in-log is owned by the Peer, and a
