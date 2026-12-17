@@ -774,7 +774,14 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 	// entry was admitted.
 	flush := func(upTo int) error {
 		if len(smEntries) > 0 {
-			if err := s.flushSubBatch(entries, results, smEntries, smResults, indexMap); err != nil {
+			err := s.flushSubBatch(entries, results, smEntries, smResults, indexMap)
+			// The scratch buffers outlive this call: drop their references
+			// to the commands and results, so an applied sub-batch's
+			// payloads are not kept alive while the engine decodes the next
+			// part of its batch.
+			clear(smEntries)
+			clear(smResults)
+			if err != nil {
 				if first := indexMap[0]; first > 0 {
 					s.advanceLastApplied(entries[first-1].Index)
 				}
