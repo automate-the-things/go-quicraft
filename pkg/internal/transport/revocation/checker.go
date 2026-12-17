@@ -474,8 +474,9 @@ func (c *Checker) scopeFor(leaf *x509.Certificate) string {
 }
 
 // issuerFor selects the configured CA that issued leaf: the candidate whose
-// key verifies the leaf's signature, falling back to an AuthorityKeyId match
-// when the signature check is inconclusive (e.g. an unsupported algorithm).
+// subject is the leaf's issuer name and whose key verifies the leaf's
+// signature, falling back to an AuthorityKeyId match when the signature check
+// is inconclusive (e.g. an unsupported algorithm).
 // Returns nil when no candidate qualifies; callers fail closed.
 func (c *Checker) issuerFor(leaf *x509.Certificate) *x509.Certificate {
 	return matchIssuer(leaf, c.issuerSet())
@@ -494,7 +495,7 @@ func matchIssuer(leaf *x509.Certificate, set []*x509.Certificate) *x509.Certific
 // returned with verified false.
 func resolveIssuer(leaf *x509.Certificate, set []*x509.Certificate) (*x509.Certificate, bool) {
 	for _, candidate := range set {
-		if leaf.CheckSignatureFrom(candidate) == nil {
+		if hasSubject(leaf.RawIssuer, candidate) && leaf.CheckSignatureFrom(candidate) == nil {
 			return candidate, true
 		}
 	}
@@ -508,17 +509,28 @@ func resolveIssuer(leaf *x509.Certificate, set []*x509.Certificate) (*x509.Certi
 	return nil, false
 }
 
-// crlIssuerFor selects the configured CA that signed crl, or nil when none
-// of the candidates verify it.
+// crlIssuerFor selects the configured CA that signed crl: the candidate whose
+// subject is the CRL's issuer name and whose key verifies it, or nil when
+// none qualifies.
 func (c *Checker) crlIssuerFor(crl *x509.RevocationList) *x509.Certificate {
 	for _, set := range [][]*x509.Certificate{c.issuerSet(), c.retainedSet()} {
 		for _, candidate := range set {
-			if crl.CheckSignatureFrom(candidate) == nil {
+			if hasSubject(crl.RawIssuer, candidate) && crl.CheckSignatureFrom(candidate) == nil {
 				return candidate
 			}
 		}
 	}
 	return nil
+}
+
+// hasSubject reports whether candidate's subject is the issuer name rawIssuer.
+// A signature check alone cannot tell apart two CAs that share a key, and
+// issuerScope keys revocation state by subject and key together, so the
+// issuer of a leaf or a CRL is chosen by both: a bundle that lists a
+// same-key CA first must neither strip a leaf of its own issuer's CRL nor
+// lend that CRL to the other CA.
+func hasSubject(rawIssuer []byte, candidate *x509.Certificate) bool {
+	return bytes.Equal(rawIssuer, candidate.RawSubject)
 }
 
 // Start performs the initial CRL load and begins the periodic CRL reload
