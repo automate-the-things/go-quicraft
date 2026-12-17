@@ -11080,6 +11080,19 @@ func (h *Host) addPendingOp() {
 	h.pendingOps.Add(1)
 }
 
+// completePendingOpHook, when set, runs in completePendingOp after its CAS
+// has taken one from pendingOps and before it reads the draining flag. Tests
+// set it to hold a completion between those two steps; it is nil in
+// production, costing one atomic load per completion.
+var completePendingOpHook atomic.Pointer[func()]
+
+// runCompletePendingOpHook runs completePendingOpHook if one is set.
+func runCompletePendingOpHook() {
+	if hook := completePendingOpHook.Load(); hook != nil {
+		(*hook)()
+	}
+}
+
 // completePendingOp decrements the outstanding pending operations counter.
 // When the counter reaches 0 and the host is draining, the drain
 // notification channel is closed to unblock Drain().
@@ -11097,6 +11110,7 @@ func (h *Host) completePendingOp() {
 			return
 		}
 		if h.pendingOps.CompareAndSwap(current, current-1) {
+			runCompletePendingOpHook()
 			if current-1 <= 0 && h.draining.Load() {
 				h.drainCMu.Lock()
 				if h.drainC != nil {

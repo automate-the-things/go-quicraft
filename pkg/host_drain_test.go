@@ -121,6 +121,7 @@ func TestHost_Drain_InFlightSyncProposeThenClose(t *testing.T) {
 	var (
 		drained    atomic.Bool           // set once Drain has returned
 		drainedC   = make(chan struct{}) // closed right after drained is set
+		drainOnce  sync.Once             // closes drainedC
 		preOK      atomic.Int64          // successes from calls started before Drain returned
 		preRefused atomic.Int64          // ErrDraining from calls started before Drain returned
 		wg         sync.WaitGroup
@@ -131,6 +132,26 @@ func TestHost_Drain_InFlightSyncProposeThenClose(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		failures = append(failures, fmt.Sprintf(format, args...))
+	}
+	// markDrained records that Drain has returned and wakes every worker
+	// waiting on drainedC.
+	markDrained := func() {
+		drained.Store(true)
+		drainOnce.Do(func() { close(drainedC) })
+	}
+	// releaseWorkers is the early-exit path: it marks Drain returned so no
+	// worker stays blocked on drainedC, and waits for the workers within
+	// perCallDeadline plus a second. It reports whether they all returned.
+	releaseWorkers := func() bool {
+		markDrained()
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+			return true
+		case <-time.After(perCallDeadline + time.Second):
+			return false
+		}
 	}
 
 	for w := 0; w < workers; w++ {
@@ -174,20 +195,22 @@ func TestHost_Drain_InFlightSyncProposeThenClose(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for preOK.Load() < minPreDrainOK {
 		if time.Now().After(deadline) {
-			drained.Store(true)
 			_ = h.Drain()
-			close(drainedC)
-			wg.Wait()
+			if !releaseWorkers() {
+				t.Error("workers did not finish after Drain")
+			}
 			t.Fatalf("only %d proposals committed before Drain, want %d", preOK.Load(), minPreDrainOK)
 		}
 		runtime.Gosched()
 	}
 
 	if err := h.Drain(); err != nil {
+		if !releaseWorkers() {
+			t.Error("workers did not finish after Drain failed")
+		}
 		t.Fatalf("Drain = %v, want nil: every in-flight proposal should finish within ShutdownTimeout", err)
 	}
-	drained.Store(true)
-	close(drainedC)
+	markDrained()
 
 	if !h.IsDraining() {
 		t.Fatal("IsDraining = false after Drain")
@@ -385,5 +408,121 @@ func TestHost_Drain_WaitsForHeldProposal(t *testing.T) {
 		}
 	case <-time.After(deadline):
 		t.Fatal("held SyncPropose did not return after Drain")
+	}
+}
+
+// TestHost_Drain_CompletionOnStaleZeroDoesNotReleaseDrain holds a completion
+// between its CAS, which took pendingOps from 1 to 0, and its draining check.
+// Meanwhile a new operation is admitted (pendingOps 1) and Drain starts and
+// waits on drainC. When the held completion resumes it must not close drainC
+// on the zero it read before the flag went up: Drain stays blocked until the
+// second operation completes, and only then returns nil (#1084).
+func TestHost_Drain_CompletionOnStaleZeroDoesNotReleaseDrain(t *testing.T) {
+	const (
+		deadline     = 5 * time.Second
+		blockedProbe = 200 * time.Millisecond
+	)
+
+	cfg := testHostConfig(t)
+	cfg.ShutdownTimeout = deadline
+	h, err := NewHost(cfg, WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost failed: %v", err)
+	}
+	newBoundedCloser(t, h, deadline)
+
+	// The hook holds only the first completion that reaches it.
+	parked := make(chan struct{})
+	release := make(chan struct{})
+	var holdOnce, releaseOnce sync.Once
+	releaseHeld := func() { releaseOnce.Do(func() { close(release) }) }
+	hook := func() {
+		holdOnce.Do(func() {
+			close(parked)
+			<-release
+		})
+	}
+	completePendingOpHook.Store(&hook)
+	// Cleanups run last-registered first: the second op is completed, then
+	// the held completion released, then the hook cleared, then the host
+	// closed.
+	t.Cleanup(func() { completePendingOpHook.Store(nil) })
+	t.Cleanup(releaseHeld)
+
+	if err := h.admitPendingOp(); err != nil {
+		t.Fatalf("admitPendingOp (first) = %v, want nil", err)
+	}
+	completerDone := make(chan struct{})
+	go func() {
+		h.completePendingOp()
+		close(completerDone)
+	}()
+	select {
+	case <-parked:
+	case <-time.After(deadline):
+		t.Fatal("the first completion never reached the hook")
+	}
+	if n := h.pendingOps.Load(); n != 0 {
+		t.Fatalf("pendingOps = %d with the first completion parked after its CAS, want 0", n)
+	}
+
+	if err := h.admitPendingOp(); err != nil {
+		t.Fatalf("admitPendingOp (second) = %v, want nil", err)
+	}
+	var secondOnce sync.Once
+	completeSecond := func() { secondOnce.Do(h.completePendingOp) }
+	t.Cleanup(completeSecond)
+
+	drainDone := make(chan error, 1)
+	go func() { drainDone <- h.Drain() }()
+
+	waitUntil := time.Now().Add(deadline)
+	for {
+		h.drainCMu.Lock()
+		created := h.drainC != nil
+		h.drainCMu.Unlock()
+		if created && h.IsDraining() {
+			break
+		}
+		select {
+		case err := <-drainDone:
+			t.Fatalf("Drain returned %v with the second operation pending", err)
+		default:
+		}
+		if time.Now().After(waitUntil) {
+			t.Fatal("Drain never created drainC")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	releaseHeld()
+	select {
+	case <-completerDone:
+	case <-time.After(deadline):
+		t.Fatal("the held completion did not return after release")
+	}
+
+	select {
+	case err := <-drainDone:
+		t.Fatalf("Drain returned %v while the second operation was pending (pendingOps = %d): "+
+			"a completion closed drainC on a count read before the draining flag",
+			err, h.pendingOps.Load())
+	case <-time.After(blockedProbe):
+	}
+	if n := h.pendingOps.Load(); n != 1 {
+		t.Fatalf("pendingOps = %d while Drain waits on the second operation, want 1", n)
+	}
+
+	completeSecond()
+	select {
+	case err := <-drainDone:
+		if err != nil {
+			t.Fatalf("Drain = %v, want nil once the second operation completed", err)
+		}
+	case <-time.After(deadline):
+		t.Fatal("Drain did not return after the second operation completed")
+	}
+	if n := h.pendingOps.Load(); n != 0 {
+		t.Errorf("pendingOps = %d after Drain returned nil, want 0", n)
 	}
 }
