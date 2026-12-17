@@ -44,9 +44,15 @@ Every upgrade is a whole-cluster cold upgrade:
 2. Stop every node.
 3. Replace the binary on every node, and rebuild every consuming repository,
    from one commit.
-4. If the [notes by release](#upgrade-notes-by-release) say data directories
-   carry over, skip to step 6.
-5. If the target changes an on-disk format, wipe every node: delete its
+4. Keep the data directories, and skip to step 6, when the target is
+   v1.0.0-rc.2 or later and you upgrade from the release immediately before
+   it: from v1.0.0-rc.2 each candidate reads what the one before it wrote,
+   whether or not a disk layout changed, and the release gate refuses a
+   candidate that does not ([format versioning](architecture.md#format-versioning)).
+   Otherwise keep them, and skip to step 6, when the
+   [notes by release](#upgrade-notes-by-release) say data directories carry
+   over.
+5. Otherwise, when the target changes an on-disk format, wipe every node: delete its
    `WALDir` and `NodeHostDir` contents, including the `WALFORMAT` marker
    (segments left without it are refused with `ErrWALFormatMissing`). Keep the
    sealed root key unless the release notes list an encryption break. Then
