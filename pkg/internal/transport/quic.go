@@ -1086,6 +1086,9 @@ func (t *QUICTransport) Send(msgs []proto.Message) {
 			}
 			continue
 		}
+		if netFaultEnabled && fault.Seq > 0 {
+			netFaultDelivered(msg.From, msg.To, fault.Seq)
+		}
 		if !t.enqueueToTarget(addr, msg, debugOn) {
 			return // transport stopped
 		}
@@ -1140,6 +1143,7 @@ func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault ne
 			copyMessageRefs(&m)
 		}
 		if fault.Delay <= 0 {
+			netFaultDelivered(m.From, m.To, fault.Seq)
 			if !t.enqueueToTarget(addr, m, debugOn) {
 				return false
 			}
@@ -1149,6 +1153,7 @@ func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault ne
 			if t.stopped.Load() {
 				return
 			}
+			netFaultDelivered(m.From, m.To, fault.Seq)
 			t.enqueueToTarget(addr, m, debugOn)
 		})
 	}

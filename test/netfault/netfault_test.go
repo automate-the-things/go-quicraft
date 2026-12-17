@@ -351,3 +351,65 @@ func TestPlan_HealClearsEverything(t *testing.T) {
 		}
 	}
 }
+
+// TestCounters_CutIsSeparateFromLoss pins the attribution a fault case needs
+// to prove its partition dropped traffic: a cut's drops count as Cut and a
+// link's seeded loss as Lost, and Dropped is their sum. Without it a lossy
+// link plan alone would satisfy a "the partition dropped something" check.
+func TestCounters_CutIsSeparateFromLoss(t *testing.T) {
+	reset(t)
+	SetSeed(7)
+	SetLinkFaults(1, 2, LinkFaults{Loss: 1})
+	for range 5 {
+		Decide(1, 1, 2)
+	}
+	if c := Injected(); c.Lost != 5 || c.Cut != 0 || c.Dropped != 5 {
+		t.Fatalf("after 5 lost messages Injected() = %+v, want Lost=5 Cut=0 Dropped=5", c)
+	}
+	Partition([]uint64{1}, []uint64{3})
+	for range 3 {
+		Decide(1, 3, 1)
+	}
+	if c := Injected(); c.Lost != 5 || c.Cut != 3 || c.Dropped != 8 {
+		t.Fatalf("after 3 cut messages Injected() = %+v, want Lost=5 Cut=3 Dropped=8", c)
+	}
+	Heal()
+	if c := Injected(); c != (Counters{}) {
+		t.Fatalf("Injected() = %+v after Heal, want zero", c)
+	}
+}
+
+// TestDelivered_CountsOnlyObservedOvertakes pins the reorder evidence: a
+// message enqueued after a later message of its link counts, in-order
+// delivery and a duplicate's repeated Seq do not, and an unplanned link or a
+// zero Seq is ignored.
+func TestDelivered_CountsOnlyObservedOvertakes(t *testing.T) {
+	reset(t)
+	SetSeed(11)
+	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond})
+	var seqs []uint64
+	for range 4 {
+		a := Decide(1, 1, 2)
+		if a.Seq == 0 {
+			t.Fatalf("a delivered message on a planned link has Seq 0: %+v", a)
+		}
+		seqs = append(seqs, a.Seq)
+	}
+	if a := Decide(1, 2, 1); a.Seq != 0 {
+		t.Fatalf("an unplanned link numbered a message: %+v", a)
+	}
+
+	Delivered(1, 2, seqs[0])
+	Delivered(1, 2, seqs[1])
+	Delivered(1, 2, seqs[1]) // duplicate copy
+	Delivered(2, 1, seqs[0]) // unplanned link
+	Delivered(1, 2, 0)
+	if got := Injected().Reordered; got != 0 {
+		t.Fatalf("in-order delivery counted %d reorders, want 0", got)
+	}
+	Delivered(1, 2, seqs[3])
+	Delivered(1, 2, seqs[2]) // overtaken by seqs[3]
+	if got := Injected().Reordered; got != 1 {
+		t.Fatalf("one overtaken message counted %d reorders, want 1", got)
+	}
+}

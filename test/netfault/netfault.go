@@ -109,12 +109,27 @@ type Action struct {
 	Delay time.Duration
 	// Duplicates is the number of extra copies to deliver.
 	Duplicates int
+	// Seq is the message's 1-based position on a link carrying a
+	// SetLinkFaults plan, 0 on any other link or for a dropped message. The
+	// transport reports it to Delivered when it enqueues the message, which
+	// is how an overtaking message is observed.
+	Seq uint64
 }
 
 // Counters reports the faults applied since the last Heal.
 type Counters struct {
-	// Dropped counts messages Decide dropped, by partition or by loss.
+	// Dropped counts messages Decide dropped, by partition or by loss:
+	// Cut plus Lost.
 	Dropped uint64
+	// Cut counts messages dropped by a partition (BlockLink, Isolate,
+	// Partition), so a test can tell a cut that dropped traffic from link
+	// loss that did.
+	Cut uint64
+	// Lost counts messages dropped by a link's seeded Loss.
+	Lost uint64
+	// Reordered counts messages Delivered saw enqueued after a later message
+	// of the same link: an observed overtake, not a scheduled one.
+	Reordered uint64
 	// Delayed counts messages Decide delayed.
 	Delayed uint64
 	// Duplicated counts extra copies Decide asked for.
@@ -127,6 +142,14 @@ type Counters struct {
 type linkPlan struct {
 	faults LinkFaults
 	seq    *atomic.Uint64
+	// delivered is the highest Seq Delivered has seen on this link. It lives
+	// and restarts with seq.
+	delivered *atomic.Uint64
+}
+
+// newLinkPlan returns a plan whose message sequence starts from the top.
+func newLinkPlan(f LinkFaults) *linkPlan {
+	return &linkPlan{faults: f, seq: new(atomic.Uint64), delivered: new(atomic.Uint64)}
 }
 
 var (
@@ -138,8 +161,11 @@ var (
 
 	// Injected-fault counters, reset by Heal.
 	dropped    atomic.Uint64
+	cut        atomic.Uint64
+	lost       atomic.Uint64
 	delayed    atomic.Uint64
 	duplicated atomic.Uint64
+	reordered  atomic.Uint64
 )
 
 // Drop reports whether a message must be dropped. The transport calls this on
@@ -239,8 +265,11 @@ func Heal() {
 	defer mu.Unlock()
 	cur.Store(nil)
 	dropped.Store(0)
+	cut.Store(0)
+	lost.Store(0)
 	delayed.Store(0)
 	duplicated.Store(0)
+	reordered.Store(0)
 }
 
 // BlockedCount reports how many faults are currently installed — directed edges
@@ -266,7 +295,7 @@ func SetSeed(seed int64) {
 	mutate(func(s *state) {
 		s.seed = seed
 		for k, p := range s.links {
-			s.links[k] = &linkPlan{faults: p.faults, seq: new(atomic.Uint64)}
+			s.links[k] = newLinkPlan(p.faults)
 		}
 	})
 }
@@ -294,11 +323,11 @@ func SetLinkFaults(from, to uint64, f LinkFaults) {
 			delete(s.links, l)
 			return
 		}
-		seq := new(atomic.Uint64)
+		np := newLinkPlan(f)
 		if p, ok := s.links[l]; ok {
-			seq = p.seq
+			np.seq, np.delivered = p.seq, p.delivered
 		}
-		s.links[l] = &linkPlan{faults: f, seq: seq}
+		s.links[l] = np
 	})
 }
 
@@ -316,8 +345,12 @@ func Decide(shardID, from, to uint64) Action {
 	var a Action
 	if Drop(shardID, from, to) {
 		a.Drop = true
+		cut.Add(1)
 	} else if p, ok := s.links[link{from: from, to: to}]; ok {
 		a = p.decide(s.seed, from, to)
+		if a.Drop {
+			lost.Add(1)
+		}
 	}
 	switch {
 	case a.Drop:
@@ -337,8 +370,41 @@ func Decide(shardID, from, to uint64) Action {
 func Injected() Counters {
 	return Counters{
 		Dropped:    dropped.Load(),
+		Cut:        cut.Load(),
+		Lost:       lost.Load(),
 		Delayed:    delayed.Load(),
 		Duplicated: duplicated.Load(),
+		Reordered:  reordered.Load(),
+	}
+}
+
+// Delivered records that the message Decide numbered seq on from->to was
+// enqueued for sending, and counts it as Reordered when a later message of
+// the link was enqueued before it. The transport calls it for every message
+// with a non-zero Seq, delayed or not, right before enqueueing it; a copy of
+// a duplicated message repeats its Seq and is not an overtake. A link whose
+// plan was cleared or restarted since the decision is ignored.
+func Delivered(from, to, seq uint64) {
+	if seq == 0 {
+		return
+	}
+	s := cur.Load()
+	if s == nil {
+		return
+	}
+	p, ok := s.links[link{from: from, to: to}]
+	if !ok || seq > p.seq.Load() {
+		return
+	}
+	for {
+		hi := p.delivered.Load()
+		if seq < hi {
+			reordered.Add(1)
+			return
+		}
+		if seq == hi || p.delivered.CompareAndSwap(hi, seq) {
+			return
+		}
 	}
 }
 
@@ -357,7 +423,7 @@ func (p *linkPlan) decide(seed int64, from, to uint64) Action {
 	if f.Loss > 0 && unit(draw(seed, from, to, n, saltLoss)) < f.Loss {
 		return Action{Drop: true}
 	}
-	a := Action{Delay: f.Delay}
+	a := Action{Delay: f.Delay, Seq: n + 1}
 	if f.Jitter > 0 {
 		a.Delay += time.Duration(draw(seed, from, to, n, saltJitter) % uint64(f.Jitter))
 	}

@@ -42,3 +42,9 @@ type netFaultAction = netfault.Action
 func netFaultDecide(shardID, from, to uint64) netFaultAction {
 	return netfault.Decide(shardID, from, to)
 }
+
+// netFaultDelivered tells the injector a message it numbered is being
+// enqueued, so it can observe one message overtaking another on a link.
+func netFaultDelivered(from, to, seq uint64) {
+	netfault.Delivered(from, to, seq)
+}
