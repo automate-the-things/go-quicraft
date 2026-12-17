@@ -4392,14 +4392,6 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 		dirLock:            dirLock,
 	}
 
-	// Report the log store's in-memory entry bytes as a metric when both the
-	// store and the collector support it.
-	if lm, ok := h.metrics.(LogMemoryMetrics); ok {
-		if rep, ok := h.logdb.(logdb.LogMemoryReporter); ok {
-			lm.SetLogMemorySource(rep.TotalLogMemory)
-		}
-	}
-
 	// Wire the host into the message handler so HandleSnapshot can
 	// access host configuration (snapshot dirs, logdb) for received
 	// snapshot processing.
@@ -4492,8 +4484,36 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 		"transport", transportMode,
 	)
 
+	// Report the log store's in-memory entry bytes as a metric only once
+	// startup can no longer fail: the collector (and the caller's registry)
+	// outlives the host, so a source installed before a failed startup would
+	// keep the never-returned host's LogDB reachable. Close detaches it.
+	h.setLogMemorySource(true)
+
 	started = true
 	return h, nil
+}
+
+// setLogMemorySource attaches (attach true) or detaches the log store's
+// TotalLogMemory as the collector's log-memory source, when both the store
+// and the collector support it. The collector belongs to the caller and can
+// outlive the host, so Close detaches the source: otherwise the collector
+// would keep the closed LogDB, and every entry it still holds, reachable and
+// go on reporting its bytes.
+func (h *Host) setLogMemorySource(attach bool) {
+	lm, ok := h.metrics.(LogMemoryMetrics)
+	if !ok {
+		return
+	}
+	rep, ok := h.logdb.(logdb.LogMemoryReporter)
+	if !ok {
+		return
+	}
+	if attach {
+		lm.SetLogMemorySource(rep.TotalLogMemory)
+		return
+	}
+	lm.SetLogMemorySource(nil)
 }
 
 // copyIdentityMap returns a deep copy of a replicaID -> node identity map,
@@ -10722,6 +10742,10 @@ func (h *Host) Close() error {
 		h.admitMu.Lock()
 		h.admitMu.Unlock() //nolint:staticcheck // empty critical section is the admission barrier
 		h.removeDataWG.Wait()
+
+		// Detach the collector's log-memory source before the LogDB closes,
+		// so the caller-owned collector no longer reaches the closed store.
+		h.setLogMemorySource(false)
 
 		// Close LogDB.
 		if h.logdb != nil {

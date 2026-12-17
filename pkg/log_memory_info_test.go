@@ -16,6 +16,9 @@ package quicraft
 
 import (
 	"context"
+	"errors"
+	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,33 +48,114 @@ func logMemoryGauge(t *testing.T, c *PrometheusMetricsCollector) uint64 {
 }
 
 func TestShardInfo_LogMemoryReportsHeldEntries(t *testing.T) {
+	setups := []struct {
+		name string
+		wrap func(*PrometheusMetricsCollector) MetricsCollector
+	}{
+		{"prometheus", func(p *PrometheusMetricsCollector) MetricsCollector { return p }},
+		// The documented WithMetrics(NewSampledMetricsCollector(prom, ...))
+		// setup: the source must pass through the sampler to Prometheus.
+		{"sampled", func(p *PrometheusMetricsCollector) MetricsCollector { return NewSampledMetricsCollector(p, 100) }},
+	}
+	for _, tc := range setups {
+		t.Run(tc.name, func(t *testing.T) {
+			prom := NewPrometheusMetricsCollector()
+			h := newMetricsLifecycleHost(t, tc.wrap(prom))
+			const shardID = 91
+			startLifecycleShard(t, h, shardID)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if _, err := h.SyncPropose(ctx, shardID, make([]byte, 512)); err != nil {
+				t.Fatalf("SyncPropose: %v", err)
+			}
+
+			info, err := h.ShardInfo(shardID)
+			if err != nil {
+				t.Fatalf("ShardInfo: %v", err)
+			}
+			if info.LogMemory < 512+68 {
+				t.Fatalf("ShardInfo.LogMemory = %d, want at least %d", info.LogMemory, 512+68)
+			}
+			rep, ok := h.logdb.(logdb.LogMemoryReporter)
+			if !ok {
+				t.Fatalf("%T does not implement logdb.LogMemoryReporter", h.logdb)
+			}
+			if want := rep.LogMemory(shardID, 1); info.LogMemory != want {
+				t.Fatalf("ShardInfo.LogMemory = %d, store reports %d", info.LogMemory, want)
+			}
+			if got, want := logMemoryGauge(t, prom), rep.TotalLogMemory(); got != want || got == 0 {
+				t.Fatalf("quicraft_logdb_memory_bytes = %d, store total %d", got, want)
+			}
+		})
+	}
+}
+
+// TestHostClose_DetachesLogMemorySource checks that the caller-owned
+// collector stops reaching the LogDB once the host closes: the gauge drops
+// to 0 and the collector holds no source.
+func TestHostClose_DetachesLogMemorySource(t *testing.T) {
 	prom := NewPrometheusMetricsCollector()
 	h := newMetricsLifecycleHost(t, prom)
-	const shardID = 91
+	const shardID = 92
 	startLifecycleShard(t, h, shardID)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := h.SyncPropose(ctx, shardID, make([]byte, 512)); err != nil {
+	if _, err := h.SyncPropose(ctx, shardID, make([]byte, 256)); err != nil {
 		t.Fatalf("SyncPropose: %v", err)
 	}
+	if logMemoryGauge(t, prom) == 0 {
+		t.Fatal("gauge = 0 while the store holds entries")
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if prom.logMemorySource.Load() != nil {
+		t.Fatal("collector still holds the closed host's log-memory source")
+	}
+	if got := logMemoryGauge(t, prom); got != 0 {
+		t.Fatalf("gauge after Close = %d, want 0", got)
+	}
+}
 
-	info, err := h.ShardInfo(shardID)
+// recordingLogMemoryCollector records whether SetLogMemorySource was ever
+// given a non-nil source.
+type recordingLogMemoryCollector struct {
+	NoOpMetricsCollector
+	attached atomic.Bool
+}
+
+func (c *recordingLogMemoryCollector) SetLogMemorySource(total func() uint64) {
+	if total != nil {
+		c.attached.Store(true)
+	}
+}
+
+// TestNewHost_FailedStartupLeavesNoLogMemorySource checks that a NewHost that
+// fails at transport start never hands its LogDB to the caller's collector.
+func TestNewHost_FailedStartupLeavesNoLogMemorySource(t *testing.T) {
+	// Hold a UDP port so the transport cannot bind it.
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("ShardInfo: %v", err)
+		t.Fatalf("ListenPacket: %v", err)
 	}
-	if info.LogMemory < 512+68 {
-		t.Fatalf("ShardInfo.LogMemory = %d, want at least %d", info.LogMemory, 512+68)
+	defer pc.Close()
+
+	cfg := testTransportHostConfig(t)
+	cfg.ListenAddress = pc.LocalAddr().String()
+	cfg.RaftAddress = cfg.ListenAddress
+	rc := &recordingLogMemoryCollector{}
+	h, err := NewHost(cfg, WithMemoryLogDB(), WithoutEncryption(), WithMetrics(rc))
+	if err == nil {
+		h.Close()
+		t.Fatal("NewHost started on a port already in use")
 	}
-	rep, ok := h.logdb.(logdb.LogMemoryReporter)
-	if !ok {
-		t.Fatalf("%T does not implement logdb.LogMemoryReporter", h.logdb)
+	var hie *HostInitError
+	if !errors.As(err, &hie) || hie.Field != "transport_start" {
+		t.Fatalf("NewHost = %v, want HostInitError{Field: transport_start}", err)
 	}
-	if want := rep.LogMemory(shardID, 1); info.LogMemory != want {
-		t.Fatalf("ShardInfo.LogMemory = %d, store reports %d", info.LogMemory, want)
-	}
-	if got, want := logMemoryGauge(t, prom), rep.TotalLogMemory(); got != want || got == 0 {
-		t.Fatalf("quicraft_logdb_memory_bytes = %d, store total %d", got, want)
+	if rc.attached.Load() {
+		t.Fatal("failed NewHost installed its LogDB as the collector's log-memory source")
 	}
 }
 
@@ -111,6 +195,14 @@ func TestSafeMetricsCollector_ForwardsSetLogMemorySource(t *testing.T) {
 	lm.SetLogMemorySource(func() uint64 { return 777 })
 	if got := logMemoryGauge(t, prom); got != 777 {
 		t.Fatalf("gauge through the wrapper = %d, want 777", got)
+	}
+
+	// Through the sampler, as WithMetrics(NewSampledMetricsCollector(...))
+	// wires it.
+	sampled := newSafeMetricsCollector(NewSampledMetricsCollector(prom, 10))
+	sampled.(LogMemoryMetrics).SetLogMemorySource(func() uint64 { return 888 })
+	if got := logMemoryGauge(t, prom); got != 888 {
+		t.Fatalf("gauge through the sampled wrapper = %d, want 888", got)
 	}
 
 	// An inner collector without the interface: the forward is a no-op.
