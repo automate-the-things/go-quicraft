@@ -1419,6 +1419,17 @@ func proposeOnce(host *quicraft.Host, session *quicraft.Session, cmd []byte) (sm
 // (required for ReadIndex per PhD 6.4).
 func warmupCluster(t *testing.T, cluster *testCluster, shardID uint64) {
 	t.Helper()
+	warmupRecorded(t, cluster, shardID, nil)
+}
+
+// warmupClientID is the client id the warmup operations are recorded under,
+// one no workload client uses.
+const warmupClientID = 1 << 20
+
+// warmupRecorded is warmupCluster recording its puts and its read in rec,
+// when rec is not nil, so the checker sees the state the workload starts from.
+func warmupRecorded(t *testing.T, cluster *testCluster, shardID uint64, rec *opRecorder) {
+	t.Helper()
 
 	if cluster.findLeader(shardID) < 0 {
 		t.Fatal("no leader found for warmup")
@@ -1430,9 +1441,16 @@ func warmupCluster(t *testing.T, cluster *testCluster, shardID uint64) {
 	// is exactly when leadership is most likely to move.
 	for i := range 3 {
 		key := fmt.Sprintf("warmup-%d", i)
+		var op *opRecord
+		if rec != nil {
+			op = rec.begin(warmupClientID, kvInput{Op: "put", Key: key, Value: "ok"})
+		}
 		result := proposeToLeader(t, cluster, shardID, encodeKVPut(key, "ok"), defaultTimeout)
 		if result.Value != uint64(len("ok")) {
 			t.Fatalf("warmup proposal %d returned Value=%d, want %d", i, result.Value, len("ok"))
+		}
+		if rec != nil {
+			rec.finish(op, kvOutput{Value: "ok", Ok: true})
 		}
 	}
 
@@ -1446,10 +1464,17 @@ func warmupCluster(t *testing.T, cluster *testCluster, shardID uint64) {
 	// the same gap the proposals above closed, only narrower: this helper runs
 	// at the start of nearly every test in this package, immediately after an
 	// election, which is exactly when leadership is most likely to move.
+	var op *opRecord
+	if rec != nil {
+		op = rec.begin(warmupClientID, kvInput{Op: "get", Key: "warmup-0"})
+	}
 	result := proposer.Read(t, cluster.leaderHost, shardID, encodeKVGet("warmup-0"), defaultTimeout)
 	val, ok := result.(string)
 	if !ok || val != "ok" {
 		t.Fatalf("warmup read returned unexpected value: %v", result)
+	}
+	if rec != nil {
+		rec.finish(op, kvOutput{Value: val})
 	}
 }
 

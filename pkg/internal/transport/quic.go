@@ -1092,6 +1092,9 @@ func (t *QUICTransport) Send(msgs []proto.Message) {
 		if !t.enqueueToTarget(addr, msg, debugOn) {
 			return // transport stopped
 		}
+		if netFaultEnabled {
+			netFaultDelivered(msg.From, msg.To, fault)
+		}
 	}
 }
 
@@ -1135,7 +1138,9 @@ func copyMessageRefs(msg *proto.Message) {
 // per message are what reorder messages on one link. enqueueToTarget is safe
 // from a timer goroutine: it never blocks, re-checks the stopped flag under
 // the send-queue lock, and send-queue channels are never closed. It returns
-// false only when the transport stopped before an immediate enqueue.
+// false only when the transport stopped before an immediate enqueue. Each
+// enqueued copy is reported to the injector, which counts the copies released
+// out of their link's send order.
 func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault netFaultAction, debugOn bool) bool {
 	for c := 0; c <= fault.Duplicates; c++ {
 		m := msg
@@ -1146,13 +1151,16 @@ func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault ne
 			if !t.enqueueToTarget(addr, m, debugOn) {
 				return false
 			}
+			netFaultDelivered(m.From, m.To, fault)
 			continue
 		}
 		time.AfterFunc(fault.Delay, func() {
 			if t.stopped.Load() {
 				return
 			}
-			t.enqueueToTarget(addr, m, debugOn)
+			if t.enqueueToTarget(addr, m, debugOn) {
+				netFaultDelivered(m.From, m.To, fault)
+			}
 		})
 	}
 	return true

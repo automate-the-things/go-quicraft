@@ -149,6 +149,28 @@ func requireInstalled(t *testing.T) {
 	}
 }
 
+// requireInversion fails unless the transport released, on at least one
+// directed link among replicas 1..n, a message after one sent later on that
+// link had been released: the jitter reordered what the link delivered, not
+// only what the plan said. Read it before the plans are cleared.
+func requireInversion(t *testing.T, n uint64) {
+	t.Helper()
+	var total uint64
+	for from := uint64(1); from <= n; from++ {
+		for to := uint64(1); to <= n; to++ {
+			if from == to {
+				continue
+			}
+			inv := netfault.Inversions(from, to)
+			t.Logf("link %d->%d: %d messages released out of send order", from, to, inv)
+			total += inv
+		}
+	}
+	if total == 0 {
+		t.Fatalf("no link released a message out of its send order: the reorder fault did not happen")
+	}
+}
+
 // requireInjected fails unless the injector dropped messages and, when
 // linkFaults is set, delayed and duplicated them too.
 func requireInjected(t *testing.T, linkFaults bool) {
@@ -284,9 +306,13 @@ func startCountingShard(t *testing.T, c *testCluster, shardID uint64) []*recover
 // isolateUntilSnapshot cuts node idx off, waits until the leader has applied
 // snapshotLead entries past it, rejoins it and waits until it has recovered
 // from a snapshot and caught up, isolating it again with a longer lead when
-// it caught up from the log instead.
-func isolateUntilSnapshot(t *testing.T, c *testCluster, shardID uint64, idx int, recoveries *recoveryCounter) {
+// it caught up from the log instead. Each round is its own observation window
+// of w, from the cut to the rejoin: a phase that must hold operations sent to
+// the isolated node and to the rest, and the drops the injector counted within
+// it, which must be above zero.
+func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx int, recoveries *recoveryCounter) {
 	t.Helper()
+	c := w.cluster
 	replica := uint64(idx + 1)
 	// The leader snapshots and compacts asynchronously, so running
 	// snapshotLead entries past the follower does not guarantee its next entry
@@ -299,12 +325,15 @@ func isolateUntilSnapshot(t *testing.T, c *testCluster, shardID uint64, idx int,
 		lead := uint64(snapshotLead) << round
 		hold := time.Duration(round+1) * 2 * time.Second
 		behind := shardApplied(c, idx, shardID)
-		netfault.Isolate(replica)
-		requireInstalled(t)
 		c.hostsMu.RLock()
 		nodes := len(c.hosts)
 		c.hostsMu.RUnlock()
-		requireCut(t, shardID, []int{idx}, otherNodes(nodes, []int{idx}))
+		rest := otherNodes(nodes, []int{idx})
+		end := w.phase(fmt.Sprintf("isolation round %d of node[%d]", round, idx), []int{idx}, rest)
+		dropped := netfault.Injected().Dropped
+		netfault.Isolate(replica)
+		requireInstalled(t)
+		requireCut(t, shardID, []int{idx}, rest)
 		start := time.Now()
 		t.Logf("round %d: isolated node[%d](replica=%d) at applied=%d until the leader is %d entries past it and %v passed",
 			round, idx, replica, behind, lead, hold)
@@ -316,12 +345,17 @@ func isolateUntilSnapshot(t *testing.T, c *testCluster, shardID uint64, idx int,
 		if rest := hold - time.Since(start); rest > 0 {
 			sleepFor(rest)
 		}
+		roundDropped := netfault.Injected().Dropped - dropped
 		netfault.Rejoin(replica)
+		end()
+		if roundDropped == 0 {
+			t.Fatalf("round %d: netfault dropped no message while node[%d] was isolated", round, idx)
+		}
 		// Only a recovery that starts after the rejoin counts: the transport
 		// drops every snapshot to a cut follower, so one begun before the
 		// rejoin would mean the isolation leaked.
 		before := recoveries.mark()
-		t.Logf("round %d: rejoined node[%d] after %v", round, idx, time.Since(start))
+		t.Logf("round %d: rejoined node[%d] after %v; %d messages dropped in the round", round, idx, time.Since(start), roundDropped)
 
 		caughtUp := func() bool {
 			l := c.findLeader(shardID)
@@ -379,6 +413,11 @@ func sleepFor(d time.Duration) {
 // fault is over.
 const faultObserveWindow = 3 * time.Second
 
+// faultDrain is how long stop waits after clearing the fault plans before it
+// opens the observation window: longer than any delay plus jitter a case
+// draws, so every copy a plan delayed has been released by then.
+const faultDrain = 200 * time.Millisecond
+
 // cutMargin is how far, in applied entries, the side of a cut that holds a
 // quorum must run past everything applied when the cut went in before the
 // case checks that none of it reached the side cut off.
@@ -417,7 +456,10 @@ type faultPhase struct {
 // faultWorkload is the client load of a fault case. The workers of runClients
 // stop at a fixed deadline, so a fault phase that ran late could happen after
 // the history stopped growing; these run until stop, which waits out
-// faultObserveWindow after the last fault. Each attempt goes to a chosen node,
+// faultObserveWindow after the last fault. halt, registered with t.Cleanup when
+// the workload starts, is the only way the workers stop: it cancels their
+// context and joins every one, so a case that fails part-way leaves no client
+// running against a closed cluster. Each attempt goes to a chosen node,
 // not to the leader: client i sends the first attempt of an operation to node
 // i mod n and each retry to the next live node, so both sides of a cut and a
 // recovered follower serve operations, and the history records which node
@@ -429,7 +471,9 @@ type faultWorkload struct {
 	numKeys  int
 	recorder *opRecorder
 	start    time.Time
-	done     chan struct{}
+	ctx      context.Context
+	cancel   context.CancelFunc
+	halted   sync.Once
 	wg       sync.WaitGroup
 	readers  atomic.Int64
 
@@ -438,9 +482,12 @@ type faultWorkload struct {
 	phases []faultPhase
 }
 
-// startFaultWorkload starts numClients workers on keys key-0..key-numKeys-1.
+// startFaultWorkload starts numClients workers on keys key-0..key-numKeys-1
+// and registers halt with t.Cleanup. Register the cluster's close with
+// t.Cleanup before calling it, so the workers stop before the cluster closes.
 func startFaultWorkload(t *testing.T, c *testCluster, shardID uint64, numClients, numKeys int, recorder *opRecorder) *faultWorkload {
 	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
 	w := &faultWorkload{
 		t:        t,
 		cluster:  c,
@@ -448,14 +495,24 @@ func startFaultWorkload(t *testing.T, c *testCluster, shardID uint64, numClients
 		numKeys:  numKeys,
 		recorder: recorder,
 		start:    time.Now(),
-		done:     make(chan struct{}),
+		ctx:      ctx,
+		cancel:   cancel,
 	}
+	t.Cleanup(w.halt)
 	w.readers.Store(int64(numClients))
 	for i := range numClients {
 		w.wg.Add(1)
 		go w.client(i)
 	}
 	return w
+}
+
+// halt cancels the workers' context and waits for every worker to return. It
+// is the workload's one stop function: stop calls it, and t.Cleanup calls it
+// when a case ends early. Calls after the first only wait.
+func (w *faultWorkload) halt() {
+	w.halted.Do(w.cancel)
+	w.wg.Wait()
 }
 
 // client runs alternating puts and gets on the same key, as clientWorker does,
@@ -472,12 +529,12 @@ func (w *faultWorkload) client(clientID int) {
 	}()
 	for {
 		select {
-		case <-w.done:
+		case <-w.ctx.Done():
 			return
 		default:
 		}
 		if wait := time.Until(nextOp); wait > 0 {
-			pause(wait, w.done)
+			pause(wait, w.ctx.Done())
 			continue
 		}
 		nextOp = time.Now().Add(minOpInterval + rand.N(minOpInterval))
@@ -485,7 +542,7 @@ func (w *faultWorkload) client(clientID int) {
 		key := fmt.Sprintf("key-%d", (opIdx/2)%w.numKeys)
 		node, host := w.target(clientID + attempt)
 		if host == nil {
-			pause(10*time.Millisecond, w.done)
+			pause(10*time.Millisecond, w.ctx.Done())
 			continue
 		}
 		var err error
@@ -497,7 +554,7 @@ func (w *faultWorkload) client(clientID int) {
 		}
 		if err != nil {
 			attempt++
-			pause(pacer.wait(err), w.done)
+			pause(pacer.wait(err), w.ctx.Done())
 			if attempt >= maxAttemptsPerOp {
 				opIdx++
 				attempt = 0
@@ -601,8 +658,8 @@ func (w *faultWorkload) phase(name string, sides ...[]int) func() {
 	}
 }
 
-// readBack reads from node idx every key the cluster acknowledged a put for
-// and every warmup key, each read recorded in the history under a client id
+// readBack reads from node idx every key the cluster acknowledged a put for,
+// the recorded warmup puts included, each read recorded in the history under a client id
 // no worker uses, so the checker validates the state that node holds. Each
 // key must be served once with success; a read that fails or times out is
 // retried against the same node up to readBackAttempts times, after which the
@@ -635,16 +692,10 @@ func (w *faultWorkload) readBack(idx int) {
 // the same node, since the node under test must serve it.
 const readBackAttempts = 5
 
-// warmupKeys are the keys warmupCluster writes before the workload starts.
-var warmupKeys = []string{"warmup-0", "warmup-1", "warmup-2"}
-
 // ackedKeys returns, sorted, every key the recorder holds an acknowledged put
-// for, together with the keys warmupCluster wrote.
+// for, the warmup keys among them: the cases record their warmup.
 func (w *faultWorkload) ackedKeys() []string {
 	seen := make(map[string]struct{})
-	for _, k := range warmupKeys {
-		seen[k] = struct{}{}
-	}
 	w.recorder.mu.Lock()
 	for _, op := range w.recorder.ops {
 		if op.determinate && op.input.Op == "put" {
@@ -660,20 +711,32 @@ func (w *faultWorkload) ackedKeys() []string {
 	return keys
 }
 
-// stop keeps the clients running for faultObserveWindow after the last fault
-// and until minRun has passed since they started, stops them, and fails the
-// case unless every phase's window holds operations on each of its sides and
-// the cluster acknowledged a write and a read after the last fault.
-func (w *faultWorkload) stop(minRun time.Duration) {
+// stop keeps the faults and the clients running until minRun less
+// faultObserveWindow has passed since the clients started, then reads the
+// fault counters (requireInjected; linkFaults as there), clears every fault
+// plan and partition and lets the delayed copies drain, and only then opens
+// the observation window: faultObserveWindow of a healed network, which must
+// see no fault decided and must hold an acknowledged write and read. It then
+// halts the clients and fails the case unless every phase's window holds
+// operations on each of its sides.
+func (w *faultWorkload) stop(minRun time.Duration, linkFaults bool) {
 	w.t.Helper()
-	observed := w.recorder.mark()
-	sleepFor(faultObserveWindow)
-	if rest := minRun - time.Since(w.start); rest > 0 {
+	if rest := minRun - faultObserveWindow - time.Since(w.start); rest > 0 {
 		sleepFor(rest)
 	}
-	close(w.done)
-	w.wg.Wait()
+	requireInjected(w.t, linkFaults)
+	netfault.Heal()
+	if got := netfault.BlockedCount(); got != 0 {
+		w.t.Fatalf("netfault.BlockedCount() = %d after Heal: a fault plan survived", got)
+	}
+	sleepFor(faultDrain)
+	observed := w.recorder.mark()
+	sleepFor(faultObserveWindow)
+	w.halt()
 	w.t.Logf("clients ran %v", time.Since(w.start))
+	if c := netfault.Injected(); c != (netfault.Counters{}) {
+		w.t.Errorf("netfault applied faults during the observation window: %+v", c)
+	}
 
 	w.mu.Lock()
 	phases := w.phases
@@ -690,7 +753,7 @@ func (w *faultWorkload) stop(minRun time.Duration) {
 			}
 		}
 	}
-	requireServedSince(w.t, w.recorder, observed, "the last fault")
+	requireServedSince(w.t, w.recorder, observed, "the faults were cleared")
 }
 
 // inFlight counts the operations in flight at some point of the window
@@ -851,13 +914,13 @@ func TestFaults_Partitions(t *testing.T) {
 	}
 
 	cluster := newTestCluster(t, numNodes)
-	defer cluster.close()
+	t.Cleanup(cluster.close)
 	cluster.startShard(shardID)
 	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 	startLeaderTermGuard(t, cluster, shardID)
-	warmupCluster(t, cluster, shardID)
-
 	recorder := &opRecorder{}
+	warmupRecorded(t, cluster, shardID, recorder)
+
 	w := startFaultWorkload(t, cluster, shardID, numClients, numKeys, recorder)
 
 	for p, ph := range plan {
@@ -912,8 +975,7 @@ func TestFaults_Partitions(t *testing.T) {
 		cluster.waitForClusterLeader(shardID, failoverTimeout)
 	}
 
-	w.stop(testDur)
-	requireInjected(t, false)
+	w.stop(testDur, false)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/2))
 }
 
@@ -932,19 +994,21 @@ func TestFaults_LossDelayReorder(t *testing.T) {
 	rng := startFaults(t)
 
 	cluster := newTestCluster(t, numNodes)
-	defer cluster.close()
+	t.Cleanup(cluster.close)
 	cluster.startShard(shardID)
 	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 	startLeaderTermGuard(t, cluster, shardID)
-	warmupCluster(t, cluster, shardID)
+	recorder := &opRecorder{}
+	warmupRecorded(t, cluster, shardID, recorder)
 
 	faultEveryLink(t, rng, numNodes, 0.10, 0.10, 3*time.Millisecond, 15*time.Millisecond)
 
-	recorder := &opRecorder{}
 	w := startFaultWorkload(t, cluster, shardID, numClients, numKeys, recorder)
-	w.stop(testDur)
-
-	requireInjected(t, true)
+	// The plans stay on every link until the observation window, so the
+	// inversions are read while they stand: stop clears them.
+	sleepFor(testDur - faultObserveWindow)
+	requireInversion(t, numNodes)
+	w.stop(testDur, true)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur))
 }
 
@@ -963,11 +1027,12 @@ func TestFaults_MembershipChurn(t *testing.T) {
 	rng := startFaults(t)
 
 	cluster := newTestCluster(t, numNodes)
-	defer cluster.close()
+	t.Cleanup(cluster.close)
 	cluster.startShard(shardID)
 	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 	startLeaderTermGuard(t, cluster, shardID)
-	warmupCluster(t, cluster, shardID)
+	recorder := &opRecorder{}
+	warmupRecorded(t, cluster, shardID, recorder)
 
 	// numNodes+1 covers the replica added below.
 	faultEveryLink(t, rng, numNodes+1, 0.05, 0.05, 2*time.Millisecond, 10*time.Millisecond)
@@ -976,7 +1041,6 @@ func TestFaults_MembershipChurn(t *testing.T) {
 	removeDraw := rng.IntN(1 << 30)
 	t.Logf("plan: add after %v, remove after %v, removal draw %d", addAfter, removeAfter, removeDraw)
 
-	recorder := &opRecorder{}
 	w := startFaultWorkload(t, cluster, shardID, numClients, numKeys, recorder)
 
 	sleepFor(addAfter)
@@ -1000,8 +1064,7 @@ func TestFaults_MembershipChurn(t *testing.T) {
 	cluster.waitForClusterLeader(shardID, failoverTimeout)
 	end()
 
-	w.stop(testDur)
-	requireInjected(t, true)
+	w.stop(testDur, true)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur-4*time.Second))
 }
 
@@ -1023,31 +1086,27 @@ func TestFaults_SnapshotRecovery(t *testing.T) {
 	rng := startFaults(t)
 
 	cluster := newTestCluster(t, numNodes)
-	defer cluster.close()
+	t.Cleanup(cluster.close)
 	recoveries := startCountingShard(t, cluster, shardID)
 	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 	startLeaderTermGuard(t, cluster, shardID)
-	warmupCluster(t, cluster, shardID)
+	recorder := &opRecorder{}
+	warmupRecorded(t, cluster, shardID, recorder)
 
 	faultEveryLink(t, rng, numNodes, 0, 0.05, 2*time.Millisecond, 8*time.Millisecond)
 	isolateDraw := rng.IntN(1 << 30)
 	t.Logf("plan: isolation draw %d", isolateDraw)
 
-	recorder := &opRecorder{}
 	w := startFaultWorkload(t, cluster, shardID, numClients, numKeys, recorder)
 
 	sleepFor(time.Second)
 	idx := pickFollower(t, cluster, shardID, numNodes, isolateDraw)
-	end := w.phase(fmt.Sprintf("isolate node[%d] into snapshot recovery", idx),
-		[]int{idx}, otherNodes(numNodes, []int{idx}))
-	isolateUntilSnapshot(t, cluster, shardID, idx, recoveries[idx])
-	end()
-	end = w.phase(fmt.Sprintf("read back node[%d]", idx), []int{idx})
+	isolateUntilSnapshot(t, w, shardID, idx, recoveries[idx])
+	end := w.phase(fmt.Sprintf("read back node[%d]", idx), []int{idx})
 	w.readBack(idx)
 	end()
 
-	w.stop(testDur)
-	requireInjected(t, true)
+	w.stop(testDur, true)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/2))
 }
 
@@ -1067,11 +1126,12 @@ func TestFaults_LeadershipTransfer(t *testing.T) {
 	rng := startFaults(t)
 
 	cluster := newTestCluster(t, numNodes)
-	defer cluster.close()
+	t.Cleanup(cluster.close)
 	cluster.startShard(shardID)
 	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 	startLeaderTermGuard(t, cluster, shardID)
-	warmupCluster(t, cluster, shardID)
+	recorder := &opRecorder{}
+	warmupRecorded(t, cluster, shardID, recorder)
 
 	faultEveryLink(t, rng, numNodes, 0.03, 0.05, 2*time.Millisecond, 10*time.Millisecond)
 	draws := make([]int, transfers)
@@ -1080,7 +1140,6 @@ func TestFaults_LeadershipTransfer(t *testing.T) {
 	}
 	t.Logf("plan: transfer draws %v", draws)
 
-	recorder := &opRecorder{}
 	w := startFaultWorkload(t, cluster, shardID, numClients, numKeys, recorder)
 
 	for _, draw := range draws {
@@ -1091,8 +1150,7 @@ func TestFaults_LeadershipTransfer(t *testing.T) {
 		end()
 	}
 
-	w.stop(testDur)
-	requireInjected(t, true)
+	w.stop(testDur, true)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/2))
 }
 
@@ -1116,11 +1174,12 @@ func TestFaults_AllAtOnce(t *testing.T) {
 	rng := startFaults(t)
 
 	cluster := newTestCluster(t, numNodes)
-	defer cluster.close()
+	t.Cleanup(cluster.close)
 	recoveries := startCountingShard(t, cluster, shardID)
 	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 	startLeaderTermGuard(t, cluster, shardID)
-	warmupCluster(t, cluster, shardID)
+	recorder := &opRecorder{}
+	warmupRecorded(t, cluster, shardID, recorder)
 
 	faultEveryLink(t, rng, numNodes+1, 0.03, 0.05, 2*time.Millisecond, 8*time.Millisecond)
 	// Every choice is drawn before the cluster is observed.
@@ -1132,17 +1191,13 @@ func TestFaults_AllAtOnce(t *testing.T) {
 	t.Logf("plan: isolation draw %d, transfer draw %d, partition order %v held at least %v, removal draw %d",
 		isolateDraw, transferDraw, perm, hold, removeDraw)
 
-	recorder := &opRecorder{}
 	w := startFaultWorkload(t, cluster, shardID, numClients, numKeys, recorder)
 
 	// Snapshot recovery of a seeded follower, then its state read back.
 	sleepFor(time.Second)
 	isolated := pickFollower(t, cluster, shardID, numNodes, isolateDraw)
-	end := w.phase(fmt.Sprintf("isolate node[%d] into snapshot recovery", isolated),
-		[]int{isolated}, otherNodes(numNodes, []int{isolated}))
-	isolateUntilSnapshot(t, cluster, shardID, isolated, recoveries[isolated])
-	end()
-	end = w.phase(fmt.Sprintf("read back node[%d]", isolated), []int{isolated})
+	isolateUntilSnapshot(t, w, shardID, isolated, recoveries[isolated])
+	end := w.phase(fmt.Sprintf("read back node[%d]", isolated), []int{isolated})
 	w.readBack(isolated)
 	end()
 
@@ -1185,7 +1240,6 @@ func TestFaults_AllAtOnce(t *testing.T) {
 	cluster.waitForClusterLeader(shardID, failoverTimeout)
 	end()
 
-	w.stop(testDur)
-	requireInjected(t, true)
+	w.stop(testDur, true)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/4))
 }

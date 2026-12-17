@@ -42,3 +42,9 @@ type netFaultAction = netfault.Action
 func netFaultDecide(shardID, from, to uint64) netFaultAction {
 	return netfault.Decide(shardID, from, to)
 }
+
+// netFaultDelivered tells the injector the transport released a copy of the
+// message fault numbered on the link from->to, so it can count reordering.
+func netFaultDelivered(from, to uint64, fault netFaultAction) {
+	netfault.Delivered(from, to, fault.Seq)
+}

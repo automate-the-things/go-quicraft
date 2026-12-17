@@ -109,6 +109,10 @@ type Action struct {
 	Delay time.Duration
 	// Duplicates is the number of extra copies to deliver.
 	Duplicates int
+	// Seq is the message's 1-based position in its link's send order, or 0
+	// when the link carries no plan. The transport hands it back to Delivered
+	// as it releases each copy, so Inversions can count reordering.
+	Seq uint64
 }
 
 // Counters reports the faults applied since the last Heal.
@@ -127,6 +131,28 @@ type Counters struct {
 type linkPlan struct {
 	faults LinkFaults
 	seq    *atomic.Uint64
+	order  *deliveryOrder
+}
+
+// deliveryOrder records the order in which a link's transport released its
+// messages: the highest send position released so far and the number of
+// releases that came after a later-sent message's.
+type deliveryOrder struct {
+	mu         sync.Mutex
+	high       uint64
+	inversions uint64
+}
+
+// release records that the message at send position seq was released.
+// Copies of one message share seq and are not inversions of each other.
+func (o *deliveryOrder) release(seq uint64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if seq < o.high {
+		o.inversions++
+		return
+	}
+	o.high = seq
 }
 
 var (
@@ -294,11 +320,11 @@ func SetLinkFaults(from, to uint64, f LinkFaults) {
 			delete(s.links, l)
 			return
 		}
-		seq := new(atomic.Uint64)
+		seq, order := new(atomic.Uint64), new(deliveryOrder)
 		if p, ok := s.links[l]; ok {
-			seq = p.seq
+			seq, order = p.seq, p.order
 		}
-		s.links[l] = &linkPlan{faults: f, seq: seq}
+		s.links[l] = &linkPlan{faults: f, seq: seq, order: order}
 	})
 }
 
@@ -342,6 +368,40 @@ func Injected() Counters {
 	}
 }
 
+// Delivered records that the transport released a copy of the message Decide
+// numbered seq on the link from->to. A zero seq (no plan on the link) and a
+// link whose plan was cleared are ignored.
+func Delivered(from, to, seq uint64) {
+	if seq == 0 {
+		return
+	}
+	s := cur.Load()
+	if s == nil {
+		return
+	}
+	if p, ok := s.links[link{from: from, to: to}]; ok {
+		p.order.release(seq)
+	}
+}
+
+// Inversions returns how many copies the transport released on the link
+// from->to after a message sent later on that link had been released: the
+// reordering the link's jitter caused, as delivered, not as planned. It is 0
+// for a link without a plan.
+func Inversions(from, to uint64) uint64 {
+	s := cur.Load()
+	if s == nil {
+		return 0
+	}
+	p, ok := s.links[link{from: from, to: to}]
+	if !ok {
+		return 0
+	}
+	p.order.mu.Lock()
+	defer p.order.mu.Unlock()
+	return p.order.inversions
+}
+
 // Draw salts keep the loss, duplicate and jitter draws of one message
 // independent.
 const (
@@ -357,7 +417,7 @@ func (p *linkPlan) decide(seed int64, from, to uint64) Action {
 	if f.Loss > 0 && unit(draw(seed, from, to, n, saltLoss)) < f.Loss {
 		return Action{Drop: true}
 	}
-	a := Action{Delay: f.Delay}
+	a := Action{Delay: f.Delay, Seq: n + 1}
 	if f.Jitter > 0 {
 		a.Delay += time.Duration(draw(seed, from, to, n, saltJitter) % uint64(f.Jitter))
 	}
