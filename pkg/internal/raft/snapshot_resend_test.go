@@ -224,6 +224,44 @@ func TestSnapshotResend_StaleRejectionKeepsRetryArmed(t *testing.T) {
 	}
 }
 
+// TestSnapshotResend_StaleAckKeepsRetryArmed pins that an acknowledgement
+// below the index the probe after a snapshot checks does not answer that
+// probe: the peer stays in probe with the probe outstanding, and the latest
+// snapshot is still sent when the retry timer expires.
+func TestSnapshotResend_StaleAckKeepsRetryArmed(t *testing.T) {
+	ld, lr := newResendLeader(t)
+	rm := ld.remotes[1]
+	expireSnapshotWait(t, ld)
+	ld.sendAppend(1) // the probe after the snapshot
+	if !rm.probeSent {
+		t.Fatalf("follower remote %s, want a probe sent", rm)
+	}
+	ld.drainMessages()
+	lr.snapshot = proto.Snapshot{Index: 5, Term: 2, Membership: threeNodeMembership()}
+
+	// An acknowledgement of an index below the one the probe checks: it
+	// answers an earlier append, not the probe.
+	stale := proto.Message{
+		Type: proto.ReplicateResp, From: 1, To: 2, Term: ld.term,
+		LogIndex: rm.next - 2,
+	}
+	if err := ld.step(stale); err != nil {
+		t.Fatalf("stale acknowledgement: %v", err)
+	}
+	if rm.state != remoteProbe || !rm.probeSent {
+		t.Fatalf("follower remote %s after a stale acknowledgement, want the probe still outstanding", rm)
+	}
+
+	var sent []uint64
+	for range snapshotAckWaitMultiplier*ld.electionTimeout + 1 {
+		ld.tickSnapshotWaits()
+		sent = append(sent, sentSnapshots(ld.drainMessages())...)
+	}
+	if !slices.Equal(sent, []uint64{5}) {
+		t.Fatalf("snapshots sent after the stale acknowledgement %v, want the latest, at 5", sent)
+	}
+}
+
 // TestSnapshotResend_QuiescedLeaderWaitsForAProbe pins that the retry timer
 // runs from the first probe sent after a snapshot, not from the expiry of the
 // snapshot wait: a quiesced leader that sends no probe sends no snapshot
