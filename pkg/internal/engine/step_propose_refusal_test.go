@@ -202,3 +202,74 @@ func TestStepWorker_PartialRefusalSettledOnPanic(t *testing.T) {
 		sw.commitProposeBuf = sw.commitProposeBuf[:0]
 	}
 }
+
+// TestStepWorker_WholeRefusalSettledOnPanic pins that a refusal of the whole
+// batch is recorded with its error before the refusal is logged: when the
+// worker exits abnormally there, recovery refuses the batch with raft's own
+// error, not ErrDropped, on both the plain and the commitPending path.
+func TestStepWorker_WholeRefusalSettledOnPanic(t *testing.T) {
+	for _, pipelined := range []bool{false, true} {
+		sender := newTestSender()
+		ws := NewWorkSignal(1)
+		commitC := make(chan *commitItem, 16)
+		stopC := make(chan struct{})
+		cb := newTestCallback()
+		sw := newStepWorker(0, time.Millisecond, sender, ws, commitC, cb, stopC, nil)
+
+		// A follower with no leader refuses every proposal.
+		peer, lr := newTestPeer(t, 1, 1)
+		cfg := config.Config{ShardID: 1, ReplicaID: 1}
+		cfg.SetDefaults()
+		node := NewNode(peer, nil, lr, cfg, nil, "", nil)
+		sw.loadNode(node)
+
+		node.DeliverProposal([]proto.Entry{{Key: 101, Cmd: []byte("a")}})
+		node.DeliverProposal([]proto.Entry{{Key: 102, Cmd: []byte("b")}})
+
+		prev := slog.Default()
+		prevW, prevFlags, prevPrefix := log.Writer(), log.Flags(), log.Prefix()
+		slog.SetDefault(slog.New(panicOnMessageHandler{prefix: "batched proposal failed"}))
+		panicked := func() (p any) {
+			defer func() { p = recover() }()
+			if pipelined {
+				batch, id := node.DrainProposalBatch(sw.commitProposeBuf)
+				sw.commitProposeBuf = batch
+				sw.commitProposeBatch = id
+				sw.inFlight = stepInFlight{node: node, proposals: sw.commitProposeBuf}
+				sw.runCommitPendingPhase2(1, node, nil)
+			} else {
+				sw.drainAndHandleProposals(1, node)
+			}
+			return nil
+		}()
+		slog.SetDefault(prev)
+		log.SetOutput(prevW)
+		log.SetFlags(prevFlags)
+		log.SetPrefix(prevPrefix)
+		if panicked == nil {
+			t.Fatalf("pipelined=%v: the refusal warning did not panic", pipelined)
+		}
+		if n := cb.proposalRejectedCount.Load(); n != 0 {
+			t.Fatalf("pipelined=%v: OnProposalRejected fired %d times before recovery", pipelined, n)
+		}
+		sw.settleInFlight(errors.New("worker panic"))
+
+		if n := len(cb.proposalFailedCalls); n != 0 {
+			t.Fatalf("pipelined=%v: OnProposalFailed fired %d times for a batch raft refused", pipelined, n)
+		}
+		var keys []uint64
+		for _, call := range cb.proposalRejectedCalls {
+			var notLeader *raft.NotLeaderError
+			if !errors.As(call.err, &notLeader) {
+				t.Fatalf("pipelined=%v: refusal %v, want raft's *NotLeaderError", pipelined, call.err)
+			}
+			for _, e := range call.entries {
+				keys = append(keys, e.Key)
+			}
+		}
+		if len(keys) != 2 || keys[0] != 101 || keys[1] != 102 {
+			t.Fatalf("pipelined=%v: refused keys %v, want [101 102]", pipelined, keys)
+		}
+		sw.commitProposeBuf = sw.commitProposeBuf[:0]
+	}
+}
