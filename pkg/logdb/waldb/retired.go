@@ -184,8 +184,22 @@ func (r *retiredRegistry) keys() []nodeKey {
 
 // retire durably adds keys to the registry in dir in one rewrite, skipping keys already retired.
 func (r *retiredRegistry) retire(filesystem FS, dir string, keys []nodeKey, noSync bool, apply func()) (published bool, err error) {
+	return r.retireGated(nil, filesystem, dir, keys, noSync, apply)
+}
+
+// retireGated is retire with gate checked once the registry's write lock is
+// held, before anything is written. A writer waits for that lock behind
+// another removal, and the removal that held it may have poisoned the DB on
+// a failed directory fsync: the gate refuses the waiting writer then, so it
+// publishes nothing on a fail-stopped DB. A nil gate checks nothing.
+func (r *retiredRegistry) retireGated(gate func() error, filesystem FS, dir string, keys []nodeKey, noSync bool, apply func()) (published bool, err error) {
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
+	if gate != nil {
+		if err := gate(); err != nil {
+			return false, err
+		}
+	}
 	var fresh []nodeKey
 	seen := make(map[nodeKey]struct{}, len(keys))
 	for _, k := range keys {
