@@ -258,7 +258,7 @@ decisions most deployments need to make:
 
 | Setting | Default | Decide |
 |---|---|---|
-| `RTTMillisecond` | 200 | your network's round trip: 1 to 5 on a LAN |
+| `RTTMillisecond` | 200 | your network's round trip, but keep the election timeout (`ElectionRTT` × `RTTMillisecond`) at 100 ms or more on a small or loaded host |
 | `ElectionRTT` / `HeartbeatRTT` | 10 / 1 | election timeout and heartbeat in RTT multiples; minimum `ElectionRTT` is 5 |
 | `MaxTotalInMemLogSize` | 0 (off) | set it, or one client can grow memory until the process dies |
 | `MaxInMemLogSize` | 0 (off) | per-shard backpressure |
@@ -268,6 +268,16 @@ decisions most deployments need to make:
 | `SessionExpiryEntries` | 100000 | idle-session expiry, in applied entries. `config.SessionExpiryDisabled` turns it off |
 | `MaxTotalSessions` / `MaxSessionsPerOwner` | 16384 / 128 | session caps. Fixed when the shard is created |
 | `NoSyncWAL` | false | never in production: it gives up Raft's durability guarantee |
+
+The election timeout must exceed, with margin, the worst scheduling or GC
+pause the host can see. With `RTTMillisecond` 1 and the default `ElectionRTT`
+of 10, a 10 ms timeout, a loaded 2-CPU host was measured scheduling campaigns
+10 to 30 ms apart: leaders lost quorum within milliseconds, the term climbed
+into the hundreds in 30 s, and nothing committed. On a small or loaded host
+(few CPUs, CPU-bound neighbours, containers with CPU quotas) keep the election
+timeout at 100 ms or more. With the default `ElectionRTT`, that means
+`RTTMillisecond` 10 or more, even on a LAN whose real round trip is 1 ms. A
+low `RTTMillisecond` pays off only on a host with idle CPUs.
 
 Witness policy and the four session settings (`SessionExpiryEntries`,
 `MaxTotalSessions`, `MaxResponsesPerSession` and `MaxSessionsPerOwner`) are

@@ -1413,6 +1413,27 @@ func (e *WireVersionMismatchError) Is(target error) bool {
 	return target == proto.ErrUnsupportedVersion
 }
 
+// ErrNextWireWindowOutsideTest is the sentinel for
+// NextWireWindowOutsideTestError. Use errors.Is to match.
+var ErrNextWireWindowOutsideTest = &NextWireWindowOutsideTestError{}
+
+// NextWireWindowOutsideTestError is returned by NewHost when
+// WithNextWireWindow is given in a binary that is not a test binary. The
+// option emulates the next build's wire window, which a release binary
+// never runs, so it is allowed only under `go test`.
+type NextWireWindowOutsideTestError struct{}
+
+// Error returns a human-readable description naming the option.
+func (e *NextWireWindowOutsideTestError) Error() string {
+	return "quicraft: WithNextWireWindow is allowed only in test binaries; it emulates the next build's wire window"
+}
+
+// Is reports whether target matches this error type.
+func (e *NextWireWindowOutsideTestError) Is(target error) bool {
+	_, ok := target.(*NextWireWindowOutsideTestError)
+	return ok
+}
+
 // NonVotingRoleInMembersError is returned by Host.StartShard when the local
 // replica is configured as a witness (Config.IsWitness) or an observer
 // (Config.IsObserver) and also appears in the initial members map.
