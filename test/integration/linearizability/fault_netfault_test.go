@@ -305,11 +305,12 @@ func startCountingShard(t *testing.T, c *testCluster, shardID uint64) []*recover
 
 // isolateUntilSnapshot cuts node idx off, waits until the leader has applied
 // snapshotLead entries past it, rejoins it and waits until it has recovered
-// from a snapshot and caught up, isolating it again with a longer lead when
-// it caught up from the log instead. Each round is its own observation window
-// of w, from the cut to the rejoin: a phase that must hold operations sent to
-// the isolated node and to the rest, and the drops the injector counted within
-// it, which must be above zero.
+// from a snapshot transferred after the rejoin and caught up, isolating it
+// again with a longer lead when it caught up from the log instead. Each round
+// is its own fault window of w, from the cut to the rejoin, served by the
+// rest; the drops the injector counted within it must be above zero, and the
+// isolated node's applied index, read once more as the cut ends, must still be
+// behind the leader's.
 func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx int, recoveries *recoveryCounter) {
 	t.Helper()
 	c := w.cluster
@@ -329,7 +330,7 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		nodes := len(c.hosts)
 		c.hostsMu.RUnlock()
 		rest := otherNodes(nodes, []int{idx})
-		end := w.phase(fmt.Sprintf("isolation round %d of node[%d]", round, idx), []int{idx}, rest)
+		end := w.phase(fmt.Sprintf("isolation round %d of node[%d]", round, idx), rest, []int{idx})
 		dropped := netfault.Injected().Partitioned
 		netfault.Isolate(replica)
 		requireInstalled(t)
@@ -345,34 +346,49 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		if rest := hold - time.Since(start); rest > 0 {
 			sleepFor(rest)
 		}
-		roundDropped := netfault.Injected().Partitioned - dropped
-		// The baseline is taken while the follower is still cut off, so a
-		// recovery the rejoin starts at once is counted. The transport drops
-		// every snapshot to a cut follower, so none can begin before it.
-		before := recoveries.mark()
-		netfault.Rejoin(replica)
+		// The window closes before the rejoin starts.
 		end()
+		roundDropped := netfault.Injected().Partitioned - dropped
 		if roundDropped == 0 {
 			t.Fatalf("round %d: the isolation of node[%d] dropped no message", round, idx)
 		}
-		t.Logf("round %d: rejoined node[%d] after %v; %d messages dropped in the round", round, idx, time.Since(start), roundDropped)
-
 		caughtUp := func() bool {
 			l := c.findLeader(shardID)
 			return l >= 0 && shardApplied(c, idx, shardID)+snapshotLead/2 >= shardApplied(c, l, shardID)
 		}
+		// The applied index read once more at the end of the cut: the node
+		// must still be behind, or the cut held nothing back.
+		if caughtUp() {
+			t.Fatalf("round %d: node[%d] applied %d by the end of its isolation, not behind the leader: the cut held nothing back",
+				round, idx, shardApplied(c, idx, shardID))
+		}
+		atEnd := shardApplied(c, idx, shardID)
+		// Both baselines are taken while the node is still cut off: the
+		// transport refuses a snapshot stream to a cut node before it counts
+		// one, so only a transfer the rejoin started is above them.
+		streams := netfault.SnapshotStreams(replica)
+		before := recoveries.mark()
+		netfault.Rejoin(replica)
+		t.Logf("round %d: rejoined node[%d] after %v at applied=%d; %d messages dropped, %d snapshot streams to it before the rejoin",
+			round, idx, time.Since(start), atEnd, roundDropped, streams)
+
+		transferred := func() bool {
+			return netfault.SnapshotStreams(replica) > streams && recoveries.recoveredSince(before)
+		}
 		waitForCondition(t, 60*time.Second, "isolated follower recovers from a snapshot or catches up", func() bool {
-			return recoveries.recoveredSince(before) || caughtUp()
+			return transferred() || caughtUp()
 		})
 		// A recovery publishes the applied index as the count lands; let it.
 		sleepFor(500 * time.Millisecond)
-		if recoveries.recoveredSince(before) {
+		if transferred() {
+			t.Logf("round %d: node[%d] recovered from a snapshot sent after the rejoin (%d streams since)",
+				round, idx, netfault.SnapshotStreams(replica)-streams)
 			waitForCondition(t, 60*time.Second, "isolated follower catches up", caughtUp)
 			return
 		}
-		t.Logf("round %d: node[%d] caught up from the log without a snapshot; isolating it again", round, idx)
+		t.Logf("round %d: node[%d] caught up without a snapshot sent after the rejoin; isolating it again", round, idx)
 	}
-	t.Fatalf("node[%d] did not recover from a snapshot in %d isolations", idx, rounds)
+	t.Fatalf("node[%d] did not recover from a snapshot sent after a rejoin in %d isolations", idx, rounds)
 }
 
 // transferLeadership moves leadership to node target, asking again every two

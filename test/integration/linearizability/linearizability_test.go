@@ -750,6 +750,16 @@ func formatPartition(part []porcupine.Event) string {
 	return sb.String()
 }
 
+// pruneHistory applies the checker's two exact reductions in the order
+// checkLinearizability applies them, returning the history the checker
+// decides and the number of puts and gets each dropped. A case that counts
+// operations "after the checker has pruned the history" counts in its result.
+func pruneHistory(events []porcupine.Event) (pruned []porcupine.Event, puts, gets int) {
+	pruned, puts = pruneNeverReadIndeterminatePuts(events)
+	pruned, gets = pruneIndeterminateGets(pruned)
+	return pruned, puts, gets
+}
+
 // pruneNeverReadIndeterminatePuts drops every indeterminate PUT whose value no
 // determinate GET in the same partition ever returned. It is an EXACT
 // reduction: the pruned history is linearizable iff the original is.
@@ -910,12 +920,11 @@ func checkLinearizability(t *testing.T, recorder *opRecorder, floor opsFloor) {
 			reads, floor.reads, leaderGapSummary(t))
 	}
 
-	events, pruned := pruneNeverReadIndeterminatePuts(recorder.events())
+	events, pruned, prunedGets := pruneHistory(recorder.events())
 	if pruned > 0 {
 		t.Logf("pruned %d indeterminate put(s) whose value no get ever returned; "+
 			"see pruneNeverReadIndeterminatePuts for why that cannot change the verdict", pruned)
 	}
-	events, prunedGets := pruneIndeterminateGets(events)
 	if prunedGets > 0 {
 		t.Logf("pruned %d indeterminate get(s) that never returned; "+
 			"see pruneIndeterminateGets for why that cannot change the verdict", prunedGets)
