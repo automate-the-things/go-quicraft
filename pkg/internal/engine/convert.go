@@ -51,6 +51,7 @@ func protoStateToLogDB(s *proto.State) logdb.State {
 		Vote:       s.Vote,
 		Commit:     s.Commit,
 		VoteWindow: s.VoteWindow,
+		LogHold:    s.LogHold,
 	}
 }
 

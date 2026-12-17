@@ -16,6 +16,7 @@ package waldb
 
 import (
 	"bytes"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -92,6 +93,33 @@ func saveGoldenEntries(entries []logdb.Entry) func(*DB) error {
 
 func saveGoldenState(st logdb.State) func(*DB) error {
 	return func(db *DB) error { return db.SaveNodeState(goldenKey.ShardID, goldenKey.ReplicaID, st) }
+}
+
+// encodeStateRecordRC2 is the rc.2 hard-state encoder (payload type 0x0d),
+// kept so the rc.2 fixture is still produced and pinned byte for byte. The
+// current writer never emits this layout; replay still reads it.
+func encodeStateRecordRC2(shardID, replicaID uint64, st logdb.State) []byte {
+	buf := make([]byte, 1+stateRecordSizeRC2)
+	buf[0] = payloadTypeStateRC2
+	binary.LittleEndian.PutUint64(buf[1:], shardID)
+	binary.LittleEndian.PutUint64(buf[9:], replicaID)
+	binary.LittleEndian.PutUint64(buf[17:], st.Term)
+	binary.LittleEndian.PutUint64(buf[25:], st.Vote)
+	binary.LittleEndian.PutUint64(buf[33:], st.Commit)
+	binary.LittleEndian.PutUint64(buf[41:], st.VoteWindow)
+	return buf
+}
+
+// saveGoldenStateRC2 writes st as an rc.2 record through the shard's record
+// writer, the path the rc.2 SaveNodeState took.
+func saveGoldenStateRC2(st logdb.State) func(*DB) error {
+	return func(db *DB) error {
+		shard := db.getShard(goldenKey.ShardID)
+		shard.mu.Lock()
+		defer shard.mu.Unlock()
+		_, err := shard.writeRecord(encodeStateRecordRC2(goldenKey.ShardID, goldenKey.ReplicaID, st))
+		return err
+	}
 }
 
 func saveGoldenSnapshot(s logdb.Snapshot) func(*DB) error {
@@ -203,13 +231,16 @@ func TestGoldenRecordEntries(t *testing.T) {
 // TestGoldenRecordState pins the hard-state record (payload type 0x0d).
 func TestGoldenRecordState(t *testing.T) {
 	in := goldenWALState()
-	golden.Check(t, "record-state.bin", goldenWALRecord(t, payloadTypeState, saveGoldenState(in)))
+	golden.Check(t, "record-state.bin", goldenWALRecord(t, payloadTypeStateRC2, saveGoldenStateRC2(in)))
 
 	got, ok := replayGolden(t, "record-state.bin").states[goldenKey]
 	if !ok || got != in {
 		t.Fatalf("replayed state = %+v (present %v), want %+v", got, ok, in)
 	}
-	checkReencoded(t, "record-state.bin", goldenWALRecord(t, payloadTypeState, saveGoldenState(got)))
+	if got.LogHold != 0 {
+		t.Fatalf("rc.2 state replayed with LogHold %d, want 0 (no hold)", got.LogHold)
+	}
+	checkReencoded(t, "record-state.bin", goldenWALRecord(t, payloadTypeStateRC2, saveGoldenStateRC2(got)))
 }
 
 // goldenWALStateLogHold is goldenWALState with a log hold set.

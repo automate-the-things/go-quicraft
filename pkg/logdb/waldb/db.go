@@ -1844,9 +1844,14 @@ const (
 	// Reallocating one of these bytes would make a stale record indistinguishable
 	// from a current one, which is exactly how the 0x07 and 0x0a collisions
 	// happened. Take the next free value instead.
+	// payloadTypeStateRC2 is the rc.2 hard-state format: Term, Vote, Commit
+	// and the vote window, without the log hold (stateRecordSizeRC2). It is
+	// read only. A directory written by rc.2 still opens, and its state
+	// replays with LogHold 0 (no hold); the next save writes payloadTypeState.
+	payloadTypeStateRC2 byte = 0x0d
 	// payloadTypeState is the current hard-state format, which carries the
-	// vote window after Term, Vote and Commit (stateRecordSize).
-	payloadTypeState     byte = 0x0d
+	// log hold after the vote window (stateRecordSize).
+	payloadTypeState     byte = 0x0f
 	payloadTypeBootstrap byte = 0x04
 	payloadTypeCompact   byte = 0x05
 	// payloadTypeEntries is the current entry format (84-byte header --
@@ -1900,7 +1905,13 @@ func (s *walShard) replayRecord(rec []byte, segID uint64) (skipped int, reason s
 		// State record lets an OLDER state win last-writer-wins replay,
 		// regressing Term/Vote and allowing a double vote in one term
 		// (Election Safety violation).
-		if rerr := s.replayState(data, segID); rerr != nil {
+		if rerr := s.replayState(data, segID, stateRecordSize); rerr != nil {
+			return 0, "", rerr
+		}
+	case payloadTypeStateRC2:
+		// The rc.2 layout, fatal on a bad length for the same reason. It
+		// carries no log hold, so it replays as LogHold 0.
+		if rerr := s.replayState(data, segID, stateRecordSizeRC2); rerr != nil {
 			return 0, "", rerr
 		}
 	case payloadTypeSnapshot:
@@ -2079,15 +2090,22 @@ func (s *walShard) replayEntries(data []byte, segID uint64) error {
 	return nil
 }
 
-// State encoding layout: [ShardID:8][ReplicaID:8][Term:8][Vote:8][Commit:8][VoteWindow:8]
-const stateRecordSize = 8 + 8 + 8 + 8 + 8 + 8 // 48 bytes
+// State encoding layout (payloadTypeState):
+// [ShardID:8][ReplicaID:8][Term:8][Vote:8][Commit:8][VoteWindow:8][LogHold:8]
+const stateRecordSize = 8 + 8 + 8 + 8 + 8 + 8 + 8 // 56 bytes
 
-// replayState rebuilds per-node hard state. The record is fixed-width, so
-// any other length is corruption and returns ErrTruncatedStateRecord.
-func (s *walShard) replayState(data []byte, segID uint64) error {
-	if len(data) != stateRecordSize {
+// rc.2 state encoding layout (payloadTypeStateRC2), read only:
+// [ShardID:8][ReplicaID:8][Term:8][Vote:8][Commit:8][VoteWindow:8]
+const stateRecordSizeRC2 = 8 + 8 + 8 + 8 + 8 + 8 // 48 bytes
+
+// replayState rebuilds per-node hard state. The record is fixed-width at
+// size, the length its payload type names, so any other length is corruption
+// and returns ErrTruncatedStateRecord. Only the current layout carries the log
+// hold; the rc.2 layout replays as LogHold 0.
+func (s *walShard) replayState(data []byte, segID uint64, size int) error {
+	if len(data) != size {
 		slog.Error("waldb: malformed state record during replay",
-			"segment_id", segID, "length", len(data), "expected", stateRecordSize)
+			"segment_id", segID, "length", len(data), "expected", size)
 		return ErrTruncatedStateRecord
 	}
 	shardID := binary.LittleEndian.Uint64(data[0:])
@@ -2096,9 +2114,13 @@ func (s *walShard) replayState(data []byte, segID uint64) error {
 	vote := binary.LittleEndian.Uint64(data[24:])
 	commit := binary.LittleEndian.Uint64(data[32:])
 	voteWindow := binary.LittleEndian.Uint64(data[40:])
+	var logHold uint64
+	if size == stateRecordSize {
+		logHold = binary.LittleEndian.Uint64(data[48:])
+	}
 
 	key := nodeKey{ShardID: shardID, ReplicaID: replicaID}
-	s.states[key] = logdb.State{Term: term, Vote: vote, Commit: commit, VoteWindow: voteWindow}
+	s.states[key] = logdb.State{Term: term, Vote: vote, Commit: commit, VoteWindow: voteWindow, LogHold: logHold}
 	// Pin the segment so post-recovery compaction does not delete the sole
 	// durable copy of this state. Segments replay in ascending ID order, so
 	// the last replayed wins — matching last-writer-wins at write time.
@@ -4134,6 +4156,7 @@ func (s *walShard) writeState(key nodeKey, shardID, replicaID uint64, state logd
 	binary.LittleEndian.PutUint64(buf[25:], state.Vote)
 	binary.LittleEndian.PutUint64(buf[33:], state.Commit)
 	binary.LittleEndian.PutUint64(buf[41:], state.VoteWindow)
+	binary.LittleEndian.PutUint64(buf[49:], state.LogHold)
 
 	landing, err := s.writeRecord(buf[:1+stateRecordSize])
 	if err != nil {
