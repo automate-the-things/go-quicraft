@@ -260,3 +260,87 @@ func TestSnapshotResend_QuiescedLeaderWaitsForAProbe(t *testing.T) {
 		t.Fatalf("snapshots sent after an unanswered probe %v, want the latest, at 5", sent)
 	}
 }
+
+// TestSnapshotResend_LostAnswerTimesOut pins the real time-out: the answer to
+// a snapshot is lost (no status report and no follower response reach the
+// leader), the snapshot wait expires into probe, the retry timer runs, and
+// the probe is then answered. No snapshot is sent again and the follower
+// ends replicating with the leader's last index.
+func TestSnapshotResend_LostAnswerTimesOut(t *testing.T) {
+	ld, _ := newResendLeader(t)
+	// The follower is silent through the wait; CheckQuorum would end the term.
+	ld.checkQuorum = false
+	f := newUnreadableTermPeer(t, makeEntries(1, 6, 2), 2)
+	rm := ld.remotes[1]
+
+	ld.sendSnapshot(1)
+	sent := 0
+	for _, m := range ld.drainMessages() {
+		if m.To != 1 || m.Type != proto.InstallSnapshot {
+			continue
+		}
+		sent++
+		m.Hint = 0
+		m.Origin = proto.OriginLocal
+		if err := f.Handle(m); err != nil {
+			t.Fatalf("follower InstallSnapshot: %v", err)
+		}
+	}
+	if sent != 1 {
+		t.Fatalf("snapshots sent %d, want 1", sent)
+	}
+	f.r.drainMessages() // the answer is lost
+
+	// Nothing reaches the leader until the snapshot wait expires.
+	for i := 0; rm.state == remoteSnapshot; i++ {
+		if i > snapshotTransferTicks {
+			t.Fatalf("follower remote %s, the snapshot wait never expired", rm)
+		}
+		tickLeader(ld)
+		ld.drainMessages()
+	}
+	if rm.state != remoteProbe {
+		t.Fatalf("follower remote %s after the wait expired, want probe", rm)
+	}
+
+	// The follower hears the leader again and answers heartbeats, but its
+	// answers to the probe are lost until the retry timer runs.
+	retry := snapshotAckWaitMultiplier * ld.electionTimeout
+	for i := 0; rm.snapshotProbeTicks == 0 || rm.snapshotProbeTicks == retry; i++ {
+		if i > retry {
+			t.Fatalf("follower remote %s, the retry timer never ran", rm)
+		}
+		tickLeader(ld)
+		for _, m := range ld.drainMessages() {
+			if m.To != 1 {
+				continue
+			}
+			if m.Type == proto.InstallSnapshot {
+				t.Fatalf("snapshot at %d sent again while the timer runs", m.Snapshot.Index)
+			}
+			_ = f.Handle(m)
+		}
+		for _, m := range f.r.drainMessages() {
+			if m.To != 2 || m.Type != proto.HeartbeatResp {
+				continue
+			}
+			if err := ld.step(m); err != nil {
+				t.Fatalf("leader step heartbeat response: %v", err)
+			}
+		}
+	}
+
+	// The probe is answered.
+	for range 2 * ld.electionTimeout {
+		tickLeader(ld)
+		if sent := exchangeResend(t, ld, f); len(sent) != 0 {
+			t.Fatalf("snapshot sent again after the probe was answered: %v", sent)
+		}
+	}
+	if rm.state != remoteReplicate || rm.match != ld.log.lastIndex() {
+		t.Fatalf("follower remote %s, want replicating with match %d", rm, ld.log.lastIndex())
+	}
+	if last := f.r.log.lastIndex(); last != ld.log.lastIndex() {
+		t.Fatalf("follower log ends at %d, leader's at %d", last, ld.log.lastIndex())
+	}
+}
