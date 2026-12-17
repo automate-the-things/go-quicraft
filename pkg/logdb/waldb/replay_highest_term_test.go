@@ -15,8 +15,11 @@
 package waldb
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
@@ -42,20 +45,24 @@ func writeRawStateRecord(t *testing.T, db *DB, shardID, replicaID uint64, st log
 	binary.LittleEndian.PutUint64(buf[25:], st.Vote)
 	binary.LittleEndian.PutUint64(buf[33:], st.Commit)
 	binary.LittleEndian.PutUint64(buf[41:], st.VoteWindow)
-	if _, err := shard.writeRecord(buf[:1+stateRecordSize]); err != nil {
+	landing, err := shard.writeRecord(buf[:1+stateRecordSize])
+	if err != nil {
 		t.Fatalf("writeRecord(state): %v", err)
 	}
 	if err := shard.syncSegment(); err != nil {
 		t.Fatalf("syncSegment: %v", err)
 	}
+	// Commit the landing so its seal pin, if a barrier took one, is the
+	// shard's and is released when the shard closes.
+	shard.commitEpoch(landing)
 	if err := shard.rotateSegment(); err != nil {
 		t.Fatalf("rotateSegment(post): %v", err)
 	}
 }
 
 // TestReplayKeepsHighestTermVote opens a log that holds a term-5 vote
-// followed by a term-3 state. Replay restores the term-5 vote and the
-// highest commit with the last record's hold window, so a vote for another
+// followed by a term-3 state. Replay restores the term-5 vote with the last
+// record's commit and hold window, so a vote for another
 // candidate in term 5 is refused, and the state survives a compaction and a
 // second restart.
 func TestReplayKeepsHighestTermVote(t *testing.T) {
@@ -74,7 +81,7 @@ func TestReplayKeepsHighestTermVote(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// The hold window is the last record's.
+	// The commit and the hold window are the last record's.
 	want := logdb.State{Term: 5, Vote: 2, Commit: 6, VoteWindow: 3}
 	for round := 0; round < 2; round++ {
 		db, err = Open(dir, opts...)
@@ -104,8 +111,9 @@ func TestReplayKeepsHighestTermVote(t *testing.T) {
 }
 
 // openReplayRounds opens dir twice. Each round checks the replayed state is
-// want, that a commit below want's and a second vote in want's term are
-// refused, then compacts and closes, so the second round replays what the
+// want, that a second vote in want's term is refused and a commit below
+// want's is not (the commit index is not guarded), then saves want again,
+// compacts and closes, so the second round replays what the
 // first round's compaction kept.
 func openReplayRounds(t *testing.T, dir string, opts []Option, want logdb.State) {
 	t.Helper()
@@ -128,8 +136,11 @@ func openReplayRounds(t *testing.T, dir string, opts []Option, want logdb.State)
 		}
 		lower := want
 		lower.Commit = want.Commit - 1
-		if err := db.SaveNodeState(1, 1, lower); !errors.Is(err, hardstate.ErrHardStateRegression) {
-			t.Fatalf("round %d: commit lowered to %d = %v, want ErrHardStateRegression", round, lower.Commit, err)
+		if err := db.SaveNodeState(1, 1, lower); err != nil {
+			t.Fatalf("round %d: commit lowered to %d = %v, want nil", round, lower.Commit, err)
+		}
+		if err := db.SaveNodeState(1, 1, want); err != nil {
+			t.Fatalf("round %d: commit raised back to %d = %v, want nil", round, want.Commit, err)
 		}
 		if err := db.Compact(1, 1); err != nil {
 			t.Fatalf("Compact round %d: %v", round, err)
@@ -143,10 +154,9 @@ func openReplayRounds(t *testing.T, dir string, opts []Option, want logdb.State)
 // TestReplayThreeSegmentHistory opens a log of three state records in
 // three segments, (term, vote, commit) = (5,2,4) (5,3,6) (5,2,5), the
 // second a vote change in term 5 that a build without the SaveState check
-// could have written. Replay keeps vote 2, the first cast in term 5, and
-// commit 6, and writes them as one record before the shard opens: after a
-// compaction keeps only the last record's segment, a reopen still gives
-// vote 2 and commit 6.
+// could have written. Replay keeps vote 2, the last named in term 5, and
+// commit 5, the last record's; the last record is the state, so a
+// compaction that keeps only its segment gives the same on a reopen.
 func TestReplayThreeSegmentHistory(t *testing.T) {
 	dir := t.TempDir()
 	opts := []Option{WithNoSync(true), WithBlockSize(1024), WithMaxFileSize(64 * 1024)}
@@ -160,7 +170,7 @@ func TestReplayThreeSegmentHistory(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	openReplayRounds(t, dir, opts, logdb.State{Term: 5, Vote: 2, Commit: 6})
+	openReplayRounds(t, dir, opts, logdb.State{Term: 5, Vote: 2, Commit: 5})
 }
 
 // TestReplayExpiredHoldWindowStaysExpired opens a log whose last state
@@ -230,5 +240,161 @@ func TestReplayLastRecordIsTheState(t *testing.T) {
 		if err := db.Close(); err != nil {
 			t.Fatalf("Close round %d: %v", round, err)
 		}
+	}
+}
+
+// writeStateSegment writes st for replica (1, 1) as a raw state record in a
+// segment of its own and returns that segment's ID. With otherEntries the
+// segment also holds live entries of shard 1+DefaultShardCount, which maps
+// to the same WAL shard, so compaction keeps it.
+func writeStateSegment(t *testing.T, db *DB, st logdb.State, otherEntries bool) uint64 {
+	t.Helper()
+	shard := db.getShard(1)
+	shard.mu.Lock()
+	if err := shard.rotateSegment(); err != nil {
+		shard.mu.Unlock()
+		t.Fatalf("rotateSegment(pre): %v", err)
+	}
+	segID := shard.activeSegmentID
+	buf := shard.getMarshalBuf(1 + stateRecordSize)
+	buf[0] = payloadTypeState
+	binary.LittleEndian.PutUint64(buf[1:], 1)
+	binary.LittleEndian.PutUint64(buf[9:], 1)
+	binary.LittleEndian.PutUint64(buf[17:], st.Term)
+	binary.LittleEndian.PutUint64(buf[25:], st.Vote)
+	binary.LittleEndian.PutUint64(buf[33:], st.Commit)
+	binary.LittleEndian.PutUint64(buf[41:], st.VoteWindow)
+	landing, err := shard.writeRecord(buf[:1+stateRecordSize])
+	if err != nil {
+		shard.mu.Unlock()
+		t.Fatalf("writeRecord(state): %v", err)
+	}
+	if err := shard.syncSegment(); err != nil {
+		shard.mu.Unlock()
+		t.Fatalf("syncSegment: %v", err)
+	}
+	shard.commitEpoch(landing)
+	shard.mu.Unlock()
+	if otherEntries {
+		entries := []logdb.Entry{{Index: 1, Term: 1, Type: 1}, {Index: 2, Term: 1, Type: 1}}
+		if err := db.SaveEntries(1+DefaultShardCount, 1, entries); err != nil {
+			t.Fatalf("SaveEntries(other shard): %v", err)
+		}
+	}
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if shard.activeSegmentID != segID {
+		t.Fatalf("state segment %d rotated to %d before the other shard's entries", segID, shard.activeSegmentID)
+	}
+	if err := shard.rotateSegment(); err != nil {
+		t.Fatalf("rotateSegment(post): %v", err)
+	}
+	return segID
+}
+
+// TestReplayVoteStableAcrossCompaction opens a log with two state records of
+// term 5 naming different votes: segment A holds (5, vote 2) alone, segment
+// B holds (5, vote 3) and live entries of another shard. Replay keeps the
+// last vote; the open writes nothing when the last record is the state, and
+// compaction may delete A while it keeps B. The vote must be the same after
+// every open and compaction, in both orders of the two segments: had replay
+// kept the first vote and written it as a new record, deleting A would leave
+// B's vote first, and the next open would restore another vote in term 5.
+func TestReplayVoteStableAcrossCompaction(t *testing.T) {
+	a := logdb.State{Term: 5, Vote: 2, Commit: 3}
+	b := logdb.State{Term: 5, Vote: 3, Commit: 4}
+	for _, order := range []string{"A then B", "B then A"} {
+		t.Run(order, func(t *testing.T) {
+			dir := t.TempDir()
+			opts := []Option{WithNoSync(true), WithBlockSize(1024), WithMaxFileSize(64 * 1024)}
+			db, err := Open(dir, opts...)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			var segA uint64
+			var want logdb.State
+			if order == "A then B" {
+				segA = writeStateSegment(t, db, a, false)
+				writeStateSegment(t, db, b, true)
+				want = b
+			} else {
+				writeStateSegment(t, db, b, true)
+				segA = writeStateSegment(t, db, a, false)
+				want = a
+			}
+			shardDir := db.getShard(1).dir
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			for round := 0; round < 3; round++ {
+				db, err = Open(dir, opts...)
+				if err != nil {
+					t.Fatalf("Open round %d: %v", round, err)
+				}
+				got, err := db.GetState(1, 1)
+				if err != nil {
+					t.Fatalf("GetState round %d: %v", round, err)
+				}
+				if got.Term != want.Term || got.Vote != want.Vote {
+					t.Fatalf("round %d: replayed term %d vote %d, want term %d vote %d",
+						round, got.Term, got.Vote, want.Term, want.Vote)
+				}
+				if err := db.Compact(1, 1); err != nil {
+					t.Fatalf("Compact round %d: %v", round, err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatalf("Close round %d: %v", round, err)
+				}
+				_, statErr := os.Stat(filepath.Join(shardDir, segmentFilename(segA)))
+				if order == "A then B" && round == 0 && !os.IsNotExist(statErr) {
+					t.Fatalf("compaction kept segment A (%v); the test needs it deleted", statErr)
+				}
+			}
+		})
+	}
+}
+
+// TestFailedOpenReleasesMergedStatePins covers an open that fails after an
+// earlier shard wrote its merged state (persistMergedStates): that write
+// took a seal pin on epoch 1, and the cleanup the failed open runs on every
+// shard (closeAfterFailedOpen) must release it, or the barrier can never
+// purge epoch 1 while the process lives.
+func TestFailedOpenReleasesMergedStatePins(t *testing.T) {
+	ctx := context.Background()
+	barrier := newTestBarrier(t)
+	dir := t.TempDir()
+	opts := []Option{WithBlockSize(1024), WithMaxFileSize(64 * 1024), WithBarrier(barrier)}
+	db, err := Open(dir, opts...)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	writeRawStateRecord(t, db, 1, 1, logdb.State{Term: 5, Vote: 2, Commit: 4})
+	writeRawStateRecord(t, db, 1, 1, logdb.State{Term: 3, Vote: 1, Commit: 6})
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	db, err = Open(dir, opts...)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	shard := db.getShard(1)
+	shard.dataMu.RLock()
+	_, pinned := shard.pinnedEpochs[1]
+	shard.dataMu.RUnlock()
+	if !pinned {
+		t.Fatal("fixture: the merged state the open wrote holds no seal pin on epoch 1")
+	}
+	rotateBarrierTo(t, db, 2)
+	if n, err := barrier.PurgeEpochsBefore(ctx, 2); err != nil || n != 0 {
+		t.Fatalf("PurgeEpochsBefore(2) before the cleanup = %d, %v; want 0 while the pin is held", n, err)
+	}
+	// What openShards does when a later shard fails.
+	for i := range db.shards {
+		db.shards[i].closeAfterFailedOpen()
+	}
+	if n, err := barrier.PurgeEpochsBefore(ctx, 2); err != nil || n != 1 {
+		t.Fatalf("PurgeEpochsBefore(2) after the failed-open cleanup = %d, %v; want 1: the pin leaked", n, err)
 	}
 }

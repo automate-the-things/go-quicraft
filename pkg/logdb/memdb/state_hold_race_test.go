@@ -216,26 +216,25 @@ func TestSaveStateRefusedFirstSaveKeepsConcurrentWrite(t *testing.T) {
 	}
 }
 
-// TestSaveStateRefusesLowerCommit checks that a hard state whose commit is
-// below the stored one is refused like a term or vote that goes back, and
-// leaves the stored state as it was.
-func TestSaveStateRefusesLowerCommit(t *testing.T) {
+// TestSaveStateTakesLowerCommit checks that a hard state whose commit is
+// below the stored one is saved: only term and vote are guarded, and the
+// recovery clamp saves a lower commit on purpose.
+func TestSaveStateTakesLowerCommit(t *testing.T) {
 	db := New()
 	defer db.Close()
 	stored := logdb.State{Term: 5, Vote: 2, Commit: 6}
 	if err := db.SaveState([]logdb.Update{{ShardID: 1, ReplicaID: 1, State: stored}}); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	err := db.SaveState([]logdb.Update{{ShardID: 1, ReplicaID: 1, State: logdb.State{Term: 5, Vote: 2, Commit: 5}}})
-	var regression *hardstate.RegressionError
-	if !errors.As(err, &regression) {
-		t.Fatalf("commit lowered: got %v, want RegressionError", err)
+	lower := logdb.State{Term: 5, Vote: 2, Commit: 5}
+	if err := db.SaveState([]logdb.Update{{ShardID: 1, ReplicaID: 1, State: lower}}); err != nil {
+		t.Fatalf("commit lowered: got %v, want nil", err)
 	}
 	st, _, err := db.ReadState(1, 1)
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
-	if st != stored {
-		t.Fatalf("stored state %+v after the refusal, want %+v", st, stored)
+	if st != lower {
+		t.Fatalf("stored state %+v, want %+v", st, lower)
 	}
 }

@@ -36,8 +36,11 @@ func TestCheckSuccessor(t *testing.T) {
 		{"vote cleared in the term", logdb.State{Term: 3, Vote: 1}, logdb.State{Term: 3}, true},
 		{"vote window not compared", logdb.State{Term: 3, Vote: 1, Commit: 9, VoteWindow: 7}, logdb.State{Term: 3, Vote: 1, Commit: 9}, false},
 		{"commit raised", logdb.State{Term: 3, Vote: 1, Commit: 4}, logdb.State{Term: 3, Vote: 1, Commit: 9}, false},
-		{"commit lowered", logdb.State{Term: 3, Vote: 1, Commit: 9}, logdb.State{Term: 3, Vote: 1, Commit: 4}, true},
-		{"commit lowered in a higher term", logdb.State{Term: 3, Vote: 1, Commit: 9}, logdb.State{Term: 4, Commit: 4}, true},
+		// The commit index is not guarded: the recovery clamp saves a lower
+		// one on purpose, and Raft learns it again.
+		{"commit lowered", logdb.State{Term: 3, Vote: 1, Commit: 9}, logdb.State{Term: 3, Vote: 1, Commit: 4}, false},
+		{"commit lowered in a higher term", logdb.State{Term: 3, Vote: 1, Commit: 9}, logdb.State{Term: 4, Commit: 4}, false},
+		{"commit lowered with a vote change", logdb.State{Term: 3, Vote: 1, Commit: 9}, logdb.State{Term: 3, Vote: 2, Commit: 4}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -83,15 +86,21 @@ func TestMerge(t *testing.T) {
 		want      logdb.State
 	}{
 		{"higher term wins", logdb.State{Term: 3, Vote: 1, Commit: 2}, logdb.State{Term: 5, Vote: 2, Commit: 1},
-			logdb.State{Term: 5, Vote: 2, Commit: 2}},
+			logdb.State{Term: 5, Vote: 2, Commit: 1}},
 		{"lower term keeps term and vote", logdb.State{Term: 5, Vote: 2, Commit: 4, VoteWindow: 7}, logdb.State{Term: 3, Vote: 1, Commit: 6, VoteWindow: 3},
 			logdb.State{Term: 5, Vote: 2, Commit: 6, VoteWindow: 3}},
 		{"vote set in the term", logdb.State{Term: 5}, logdb.State{Term: 5, Vote: 2},
 			logdb.State{Term: 5, Vote: 2}},
 		{"vote kept against a cleared one", logdb.State{Term: 5, Vote: 2}, logdb.State{Term: 5, Commit: 3},
 			logdb.State{Term: 5, Vote: 2, Commit: 3}},
-		{"first vote kept against another", logdb.State{Term: 5, Vote: 2}, logdb.State{Term: 5, Vote: 3},
+		{"last vote in the term wins", logdb.State{Term: 5, Vote: 2}, logdb.State{Term: 5, Vote: 3},
+			logdb.State{Term: 5, Vote: 3}},
+		{"(5,2) then (5,no vote) keeps vote 2", logdb.State{Term: 5, Vote: 2, Commit: 7}, logdb.State{Term: 5, Commit: 4},
+			logdb.State{Term: 5, Vote: 2, Commit: 4}},
+		{"(5,2) then (3,1) keeps term 5 vote 2", logdb.State{Term: 5, Vote: 2}, logdb.State{Term: 3, Vote: 1},
 			logdb.State{Term: 5, Vote: 2}},
+		{"commit is the last record's", logdb.State{Term: 5, Vote: 2, Commit: 10}, logdb.State{Term: 5, Vote: 2, Commit: 5},
+			logdb.State{Term: 5, Vote: 2, Commit: 5}},
 		{"equal", logdb.State{Term: 5, Vote: 2, Commit: 4}, logdb.State{Term: 5, Vote: 2, Commit: 4},
 			logdb.State{Term: 5, Vote: 2, Commit: 4}},
 		// The hold window is the last record's: a window that ran out stays
@@ -99,7 +108,7 @@ func TestMerge(t *testing.T) {
 		{"expired window stays expired", logdb.State{Term: 5, Vote: 2, Commit: 4, VoteWindow: 7}, logdb.State{Term: 5, Vote: 2, Commit: 4},
 			logdb.State{Term: 5, Vote: 2, Commit: 4}},
 		{"three records", logdb.State{Term: 5, Vote: 2, Commit: 6, VoteWindow: 9}, logdb.State{Term: 5, Vote: 2, Commit: 5, VoteWindow: 1},
-			logdb.State{Term: 5, Vote: 2, Commit: 6, VoteWindow: 1}},
+			logdb.State{Term: 5, Vote: 2, Commit: 5, VoteWindow: 1}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
