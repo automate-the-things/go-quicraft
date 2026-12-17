@@ -17,6 +17,7 @@ package transport
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"log/slog"
@@ -153,6 +154,9 @@ type QUICTransport struct {
 	udpConn  *net.UDPConn
 	quicTr   *quic.Transport
 	listener *quic.Listener
+	// listen, when set, is called by Start in place of quicTr.Listen, with
+	// the same arguments. Only tests set it, before Start.
+	listen func(*quic.Transport, *tls.Config, *quic.Config) (*quic.Listener, error)
 
 	connMu sync.RWMutex
 	conns  map[string]*quic.Conn
@@ -709,7 +713,11 @@ func (t *QUICTransport) Start() error {
 	}
 
 	serverTLS := t.listenerTLS()
-	listener, err := t.quicTr.Listen(serverTLS, t.quicCfg)
+	listen := t.listen
+	if listen == nil {
+		listen = (*quic.Transport).Listen
+	}
+	listener, err := listen(t.quicTr, serverTLS, t.quicCfg)
 	if err != nil {
 		if t.revocationChecker != nil {
 			t.revocationChecker.Stop()
