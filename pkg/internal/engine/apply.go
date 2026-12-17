@@ -967,26 +967,37 @@ func checkDecompressedSize(entries []proto.Entry, maxSize int) error {
 	return nil
 }
 
-// decodedPart returns the longest prefix of entries whose payloads, once
-// decoded, total at most limit bytes, and never fewer than one entry. A
-// compressed entry counts its declared decoded length, read from the frame
-// header without decoding; any other entry counts its payload length.
-// limit <= 0 returns every entry.
+// decodedPart returns the longest prefix of entries such that the decoded
+// payloads resident while it is applied total at most limit bytes, and never
+// fewer than one entry. Resident are the prefix's payloads once decoded and
+// the uncompressed commands of the rest of entries, which are held whether or
+// not they are in the part. A compressed entry counts its declared decoded
+// length, read from the frame header without decoding; any other entry counts
+// its payload length. limit <= 0 returns every entry. Payloads of parts
+// already applied are not counted: the caller releases them, and so must the
+// Applier (rsm.StateMachine clears its scratch entries after each Update).
 func decodedPart(entries []proto.Entry, limit int) ([]proto.Entry, error) {
 	if limit <= 0 {
 		return entries, nil
 	}
+	// Uncompressed commands are decoded payloads already resident, in the
+	// part and in the suffix alike: moving one into the part adds nothing.
+	// A compressed entry adds its decoded length once it joins the part.
 	total := 0
 	for i := range entries {
-		n := len(entries[i].Cmd)
-		if entries[i].Type&proto.EntryCompressFlag != 0 {
-			d, err := snappy.DecodedLen(entries[i].Cmd)
-			if err != nil {
-				return nil, &raft.DecompressError{Err: err}
-			}
-			n = d
+		if entries[i].Type&proto.EntryCompressFlag == 0 {
+			total += len(entries[i].Cmd)
 		}
-		total += n
+	}
+	for i := range entries {
+		if entries[i].Type&proto.EntryCompressFlag == 0 {
+			continue
+		}
+		d, err := snappy.DecodedLen(entries[i].Cmd)
+		if err != nil {
+			return nil, &raft.DecompressError{Err: err}
+		}
+		total += d
 		if total > limit && i > 0 {
 			return entries[:i], nil
 		}
