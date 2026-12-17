@@ -13,6 +13,7 @@
 //	GET  /all          a linearizable read of the whole state, as JSON
 //	GET  /snap         this process's snapshot record, as JSON
 //	POST /snapshot     requests a snapshot and answers its index
+//	GET  /term         this replica's view of the leader and term, as JSON
 //	GET  /version      the commit this binary was built from (buildRef)
 //
 // SIGTERM closes the Host and exits 0; the harness SIGKILLs it otherwise.
@@ -81,10 +82,10 @@ type spec struct {
 	Encrypted     bool
 	SealedKeyFile string
 	Passphrase    string
-	// ListenAddr, when set, is the address the host binds instead of
-	// RaftAddr. No peer knows it, so no peer traffic reaches the replica:
-	// what it serves through /local it recovered from its own directories.
-	ListenAddr string
+	// Isolated starts the host without a transport: the replica neither
+	// sends to nor hears from a peer, so what it serves through /local it
+	// recovered from its own directories, and no peer sees its campaigns.
+	Isolated bool
 }
 
 // snapStatus is the process's snapshot record: the index of its latest
@@ -131,7 +132,7 @@ func main() {
 		WALDir:          sp.WALDir,
 		NodeHostDir:     sp.NodeHostDir,
 		RaftAddress:     sp.RaftAddr,
-		ListenAddress:   listenAddr(sp),
+		ListenAddress:   sp.RaftAddr,
 		RTTMillisecond:  sp.RTTMillisecond,
 		DeploymentID:    1,
 		NumWorkers:      1,
@@ -143,15 +144,18 @@ func main() {
 			OnLogDBCompacted:  func(i config.EventShardInfo) { compacted.Store(i.Index) },
 		},
 	}
-	opt := quicraft.WithoutEncryption()
+	opts := []quicraft.HostOption{quicraft.WithoutEncryption()}
 	if sp.Encrypted {
 		b, err := openBarrier(sp)
 		if err != nil {
 			die("barrier: %v", err)
 		}
-		opt = quicraft.WithBarrier(b)
+		opts[0] = quicraft.WithBarrier(b)
 	}
-	h, err := quicraft.NewHost(cfg, opt)
+	if sp.Isolated {
+		opts = append(opts, quicraft.WithoutTransport())
+	}
+	h, err := quicraft.NewHost(cfg, opts...)
 	if err != nil {
 		die("NewHost: %v", err)
 	}
@@ -199,15 +203,6 @@ func main() {
 	}
 	srv := &http.Server{Handler: handler(h), ReadHeaderTimeout: 5 * time.Second}
 	die("serve: %v", srv.Serve(ln))
-}
-
-// listenAddr is the address the host binds: ListenAddr when the harness
-// isolates the replica from its peers, else RaftAddr.
-func listenAddr(sp spec) string {
-	if sp.ListenAddr != "" {
-		return sp.ListenAddr
-	}
-	return sp.RaftAddr
 }
 
 // checkpoint reports a step of the start-up to the harness, which reads the
@@ -309,6 +304,13 @@ func writeSealed(path string, k *seal.SealedRootKey) error {
 	return errors.Join(d.Sync(), d.Close())
 }
 
+// termStatus is the GET /term answer.
+type termStatus struct {
+	Leader uint64
+	Term   uint64
+	Valid  bool
+}
+
 func handler(h *quicraft.Host) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /put", func(w http.ResponseWriter, r *http.Request) {
@@ -392,6 +394,15 @@ func handler(h *quicraft.Host) http.Handler {
 			return
 		}
 		_, _ = w.Write([]byte(strconv.FormatUint(idx, 10)))
+	})
+	// /term is the replica's own view of the shard's leader and term.
+	mux.HandleFunc("GET /term", func(w http.ResponseWriter, _ *http.Request) {
+		leader, term, valid, err := h.LeaderIDAndTerm(shardID)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		writeJSON(w, termStatus{Leader: leader, Term: term, Valid: valid})
 	})
 	mux.HandleFunc("GET /version", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(buildRef))
