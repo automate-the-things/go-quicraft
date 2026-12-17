@@ -32,8 +32,10 @@ refused, not misparsed. There is no per-connection negotiation: a shard sends
 the version its membership committed, which moves only by the switch in
 [Rolling upgrade](#rolling-upgrade-what-v100-carries).
 
-Under the pinning policy a `BinVer` match does not mean two binaries agree on
-the bytes. A rolling upgrade across a pre-release layout change does not work
+Between releases a `BinVer` match does not mean two binaries agree on the
+bytes: the version moves only at a release
+([Format versioning](architecture.md#format-versioning)). A rolling upgrade
+across an unreleased layout change does not work
 and does not announce itself: nodes from different commits fail to decode each
 other's batches or, for a length-preserving change, disagree about what a field
 means. A message type one side does not know (`LeaderExec` and
@@ -285,6 +287,10 @@ barrier unsealed, or `StampSealedStateMACWithRootKey(rootKey, deploymentID,
 sealed)` when only the root key is in hand.
 
 ## Rolling upgrade: what v1.0.0 carries
+
+Which formats may change before v1.0.0, and what a release candidate must read,
+is the rule in [Format versioning](architecture.md#format-versioning). This
+section is what a v1.0 node carries for the upgrade after it.
 
 [Architecture question 3](architecture.md#open-questions-for-the-owner) binds
 a rolling upgrade across one MINOR by a fixed window and a switch committed

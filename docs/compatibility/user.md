@@ -26,10 +26,12 @@ are what they are is in [architecture.md](architecture.md).
 
 ## Upgrade path
 
-Before v1.0.0 there is none beyond wipe and re-sync. Nothing in the codebase
-migrates an old data directory, and legacy formats fail closed.
+Before v1.0.0, which data directories a new build opens is set by the
+[format versioning rule](architecture.md#format-versioning); beyond it there is
+no upgrade path but wipe and re-sync. Nothing in the codebase migrates an old
+data directory, and legacy formats fail closed.
 
-The wire format is exact-match: two binaries built from different pre-release
+The wire format is exact-match: two binaries built from different unreleased
 commits may be mutually unreadable while both stamp the same version, so nothing
 refuses the skew for you. A rolling upgrade is therefore not supported, at any
 boundary: a new node and an old node never exchange traffic, so a node that
@@ -145,8 +147,9 @@ it accepts by version and then misreads.
 
 ## From v1.0.0
 
-Everything above describes the pre-release policy. The policy from the first
-stable release, with the answer to each open question, is in
+Everything above describes the pre-release policy, under the
+[format versioning rule](architecture.md#format-versioning). The policy from
+the first stable release, with the answer to each open question, is in
 [architecture.md](architecture.md#from-v100). It is acknowledged
 (#404); until v1.0.0 ships, plan an upgrade as described above.
 

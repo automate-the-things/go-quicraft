@@ -197,6 +197,12 @@ CLUSTERPROOF_DIR := ./test/clusterproof
 # every integration target and shard beside INT_TEST_DIR.
 DURABLE_DIR     := ./test/durable
 IT_TEST_DIRS    := $(INT_TEST_DIR) $(CLUSTERPROOF_DIR) $(DURABLE_DIR)
+# The rolling-upgrade harness (#1465): integration-tagged, but run only by
+# test-upgrade, which builds the previous build first; not in IT_TEST_DIRS.
+UPGRADE_DIR     := ./test/upgrade
+# UPGRADE_FROM is the previous build test-upgrade upgrades from: a tag or a
+# commit. Empty picks the newest v*-rc.* tag not at HEAD.
+UPGRADE_FROM    ?=
 
 # Performance comparison paths
 PERF_DIR        := ./test/performance
@@ -354,6 +360,18 @@ integration-test-clusterproof-harness: test-clusterproof
 integration-test-clusterproof-ci:
 	$(GOTEST) -timeout=120s -run '^TestClusterproofCI|^TestCIGateTiersMatchTheJobs$$' ./test/buildgates/
 	$(MAKE) test-clusterproof
+
+# test-upgrade: builds the node program against UPGRADE_FROM and against this
+# tree, then restarts three replicas from the old build onto the new one over
+# the same directories under constant writes; every acknowledged write must
+# be on every replica (#1465). Fails, never skips, when UPGRADE_FROM does not
+# resolve (git fetch --tags first).
+.PHONY: test-upgrade
+test-upgrade:
+	@out=$$(mktemp -d) && trap 'rm -rf "$$out"' EXIT && \
+	envs=$$(./test/upgrade/build.sh "$(UPGRADE_FROM)" "$$out") && \
+	echo "$$envs" && \
+	env $$envs $(GOTEST) -tags=integration -timeout=1200s $(UPGRADE_DIR)/...
 
 # ============================================================================
 # Integration tests (always run in devcontainer)
@@ -2311,9 +2329,12 @@ test $$rc -eq 0 || { echo "ERROR: RELEASE_GIT reported a successful push, but $$
 echo "Released $$REL_VERSION (signed, annotated; root, test/performance and contrib/dragonboat tags pushed atomically and read back from $$url)"
 endef
 
-# release-wire-gate runs scripts/check-wire-version.sh against the newest
-# non-alpha v* tag the release remote $$REL_REMOTE advertises, before release
-# and release-candidate write anything. The remote's v* tags are fetched into
+# release-wire-gate runs scripts/check-wire-version.sh and then
+# scripts/check-disk-format.sh (the persisted disk layouts, judged for the
+# version being released, $$REL_VERSION) against the newest non-alpha v* tag
+# the release remote $$REL_REMOTE advertises, before release and
+# release-candidate write anything. The disk gate is skipped only in a tree
+# holding neither the script nor pkg/proto/testdata/golden/. The remote's v* tags are fetched into
 # refs/release-baseline/ and the baseline is chosen from that namespace only,
 # so a local-only tag (even one sorting higher) is never the baseline, and a
 # --no-tags or single-branch clone does not skip the gate. Both fetches turn
@@ -2337,7 +2358,9 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 	if [ -z "$$tag" ] && [ -e pkg/proto/testdata/wire_layout.golden ]; then echo "ERROR: $$REL_REMOTE advertises no non-alpha v* release tag to use as the wire version baseline, but this tree holds pkg/proto/testdata/wire_layout.golden, so it has a wire layout to protect. Refusing to continue: push the baseline release tag to $$REL_REMOTE first. Nothing has been written."; exit 1; \
 	elif [ -z "$$tag" ]; then echo "check-wire-version: no non-alpha v* release tag yet; skipping the wire version gate"; \
 	else git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --no-prune --no-prune-tags "$$REL_REMOTE" "refs/tags/$$tag:refs/tags/$$tag" || { echo "ERROR: could not fetch the wire version baseline tag $$tag from $$REL_REMOTE into refs/tags/$$tag (a local tag of that name that differs from the remote's refuses). Nothing has been written."; exit 1; }; \
-	bash scripts/check-wire-version.sh "$$tag"; fi; \
+	bash scripts/check-wire-version.sh "$$tag"; \
+	if [ -e scripts/check-disk-format.sh ] || [ -d pkg/proto/testdata/golden ]; then bash scripts/check-disk-format.sh "$$tag" "$$REL_VERSION"; \
+	else echo "check-disk-format: no disk layout fixtures in this tree; skipping the disk format gate"; fi; fi; \
 	fi
 
 release-alpha: export override REL_VERSION := $(if $(filter command line,$(origin VERSION)),$(value VERSION),)
