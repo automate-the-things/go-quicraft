@@ -95,13 +95,22 @@ func (p *Peer) advanceConfigFold(to uint64, batch []proto.Entry) (bool, error) {
 	}
 	changed := false
 	var fault error
-	for low := p.configFoldedThrough + 1; low <= to && fault == nil; low = p.configFoldedThrough + 1 {
+	stalled := false
+	for low := p.configFoldedThrough + 1; low <= to && fault == nil && !stalled; low = p.configFoldedThrough + 1 {
 		entries, ok := p.configFoldEntries(low, to, batch)
 		if !ok {
 			complete = false
 			break
 		}
 		for i := range entries {
+			if entries[i].Index != p.configFoldedThrough+1 {
+				// A reader that answers out of order is a gap, not an
+				// answer: folding it would skip or repeat entries, and a
+				// marker that does not move would never end this loop.
+				complete = false
+				stalled = true
+				break
+			}
 			m, applied, err := p.applyConfigEntry(p.membership, entries[i])
 			if err != nil {
 				// Stop at the faulty entry, not past it: everything above it
