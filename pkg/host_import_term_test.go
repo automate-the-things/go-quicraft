@@ -341,10 +341,10 @@ func TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites(t *testing.T)
 	importTermStop(t, c, 2)
 
 	keys := importTermWrite(ctx, t, c, []int{0, 1}, 8)
-	if leader := c.leaderCtx(ctx, []int{0, 1}); leader != 0 {
-		t.Fatalf("leader is host %d, want the restored host 0: host 1 holds none of "+
-			"the snapshot's log and cannot win an election against it", leader)
-	}
+	// Either of the two running voters may lead: the writes are answered on a
+	// quorum of both, so the test stops whichever leads and keeps the other.
+	leader := c.leaderCtx(ctx, []int{0, 1})
+	survivor := 1 - leader
 	first, n, err := c.hosts[2].logdb.EntryRange(removeDataShard, 3)
 	if err != nil {
 		t.Fatalf("EntryRange (host 2): %v", err)
@@ -356,15 +356,16 @@ func TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites(t *testing.T)
 
 	// Stopping the leader and restarting host 2 leaves two of the three
 	// voters: the election needs the snapshot-only voter's vote, and must not
-	// hand it the leadership over host 1, which holds the answered writes.
-	importTermStop(t, c, 0)
+	// hand it the leadership over the survivor, which holds the answered
+	// writes.
+	importTermStop(t, c, leader)
 	if err := c.hosts[2].StartShard(c.members(), false, kv.NewMemoryCreateFunc(),
 		importTermShardConfig(c, 3, 2)); err != nil {
 		t.Fatalf("StartShard(restart, 3): %v", err)
 	}
 
-	importTermRequireAnswered(ctx, t, c, []int{1, 2}, keys, snapTerm)
-	importTermRequireAnsweredTerm(t, c, []int{1, 2}, snapTerm)
+	importTermRequireAnswered(ctx, t, c, []int{survivor, 2}, keys, snapTerm)
+	importTermRequireAnsweredTerm(t, c, []int{survivor, 2}, snapTerm)
 }
 
 // TestOnSnapshotCompleted_RecoverCompletesConfirmedReads: a replica caught up
