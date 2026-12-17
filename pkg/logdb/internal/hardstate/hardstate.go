@@ -84,7 +84,6 @@ func CheckSuccessor(prev, next logdb.State) error {
 	return nil
 }
 
-
 // Merge returns the hard state replay restores when a record holding next
 // follows one or more records that rebuilt cur. Replay keeps the highest
 // term with the vote stored in that term, and the highest commit: a log an
