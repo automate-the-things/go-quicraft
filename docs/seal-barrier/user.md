@@ -373,9 +373,10 @@ replicas are not exposed by this one's key):
    by either key; treat them by your own backup policy.
 4. Start the host with the new barrier.
 
-Rather than re-encrypting, you can wipe the node and let it re-sync from its
-peers under a freshly initialised barrier; the old key then protects nothing
-the node still holds.
+Rather than re-encrypting, you can replace the node's replicas under new
+replica IDs on empty storage with a freshly initialised barrier
+([Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost));
+the old key then protects nothing the node still holds.
 
 Re-wrapping the sealed root key (a passphrase change, a rekey, a new share
 split) protects the blob against future theft but does not change the root key,

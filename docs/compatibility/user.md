@@ -237,8 +237,10 @@ opened by 0.13.0-alpha or later is **not refused**: the marker passes, every
 chunk fails the new CRC, which reads as a torn first batch, and recovery
 truncates the segment to zero and opens with an empty log and no hard state.
 Term and vote regress, so a quorum member upgraded in place can vote twice in
-one term. Stop the node, wipe its WAL and NodeHost directories, upgrade and
-re-sync from peers, one replica at a time.
+one term. Do not upgrade such a node in place: one node at a time, remove its
+replicas from their shards and add them back under new replica IDs on the
+upgraded build with empty WAL and NodeHost directories
+([Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)).
 
 ### Releases before 0.6.0
 
@@ -255,7 +257,7 @@ Changes from 0.4.0 that compile but fail at run time on a jump from 0.3.x:
 
 | Symptom | Meaning | Remedy |
 |---|---|---|
-| `ErrSealedStateUnauthenticated` on first unseal | the sealed root key predates the state MAC, or carries a version-1 tag | wipe and reseal: initialize a fresh barrier and re-sync the node's data from peers |
+| `ErrSealedStateUnauthenticated` on first unseal | the sealed root key predates the state MAC, or carries a version-1 tag | initialize a fresh barrier on empty storage and [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrSessionsUnsupportedOnDisk` | client sessions on an `sm.DiskStateMachine` shard; the session table lives only in the snapshot stream, which an on-disk state machine never recovers from on restart | use no-op sessions (`Host.NoOPSession`) and idempotent operations |
 | `ErrKDFNotFIPSApproved` on unseal | an Argon2id-wrapped blob under FIPS mode | unseal once with FIPS off, re-seal with `NewSoftwareStrategyFIPS` (PBKDF2-SHA256) |
 
@@ -316,15 +318,15 @@ enforces it, and disagreement diverges the state machine silently.
 
 | Symptom at start | Cause | Remedy |
 |---|---|---|
-| `ErrWALFormatMissing` | segments from a build older than the marker, or a marker deleted while segments were kept | wipe the WAL directory and re-sync |
-| `ErrWALFormatUnsupportedVersion` | the directory was written by a build with another WAL format | wipe and re-sync |
-| `ErrUnknownPayloadType` | an encrypted WAL opened with no barrier, or records from an older layout | open with the barrier; otherwise wipe and re-sync |
+| `ErrWALFormatMissing` | segments from a build older than the marker, or a marker deleted while segments were kept | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `ErrWALFormatUnsupportedVersion` | the directory was written by a build with another WAL format | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `ErrUnknownPayloadType` | an encrypted WAL opened with no barrier, or records from an older layout | open with the barrier; otherwise [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrKDFUnsupportedVersion` on unseal | the passphrase-sealed root key carries no KDF version byte in its metadata, or one naming no known KDF | wipe and reseal |
 | `ErrStrategyMismatch` on unseal | the passphrase-sealed root key's `Strategy` field is empty or names another strategy | wipe and reseal |
-| `ErrTruncatedBootstrapRecord` | a WAL bootstrap record ends at the address map without the `DataDir` field | wipe the WAL directory and re-sync |
+| `ErrTruncatedBootstrapRecord` | a WAL bootstrap record ends at the address map without the `DataDir` field | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrDirLocked` | another host, in this process or another, holds `host.lock` in `NodeHostDir` or `LOCK` in the WAL directory | stop the other opener; give each host its own directories |
-| `ErrHostIdentityMismatch` | `NodeHostDir/host.identity` records another `DeploymentID` | start with the recorded `DeploymentID`, or wipe the directory if it belongs to another cluster |
-| `waldb.ErrCompactionFloorsMalformed` | the WAL directory's `COMPACTED` file is damaged | wipe the WAL directory and re-sync |
+| `ErrHostIdentityMismatch` | `NodeHostDir/host.identity` records another `DeploymentID` | start with the recorded `DeploymentID`, or, if the directory belongs to another cluster, [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `waldb.ErrCompactionFloorsMalformed` | the WAL directory's `COMPACTED` file is damaged | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrSessionPolicyMismatch` (from `StartShard`, or `OnShardFailed` on a joiner) | the replica's session settings disagree with the policy its shard committed | start the replica with the shard's values |
 | `*SnapshotArtifactError` on import | the artifact has no trailer, or was damaged | export it again with a current build |
 | every message from a member dropped as `missing_identity` | the data was written by a build that did not require identities, or by a host without a transport | wipe and re-sync from a cluster founded with `Config.MemberIdentities` |
