@@ -141,6 +141,17 @@ const (
 	// no special case: the apply path's trigger is a >= comparison against a
 	// threshold no applied index can reach.
 	SnapshotsDisabled uint64 = math.MaxUint64
+
+	// NoLimit removes a log memory limit. Assign it to
+	// Config.MaxInMemLogSize or HostConfig.MaxTotalInMemLogSize; leaving
+	// either field zero selects its default instead, following
+	// SnapshotsDisabled — an unset field cannot mean both "I did not choose"
+	// and "never limit this".
+	//
+	// Choosing it means accepting that the in-memory log, and with it the
+	// process's memory, can grow without bound while followers lag or
+	// snapshots fall behind. No rate limiter is created for it.
+	NoLimit uint64 = math.MaxUint64
 )
 
 // Bounds Validate places on a non-zero Config.MaxClockDrift. Below the floor
@@ -383,8 +394,16 @@ type Config struct {
 	CompactionOverhead uint64
 
 	// MaxInMemLogSize is the maximum in-memory Raft log size in bytes
-	// before rate limiting. Default: 0 (disabled).
+	// before rate limiting. Zero selects DefaultMaxInMemLogSize, which is
+	// currently 0 (disabled). Assign NoLimit for no limit. A set limit has
+	// no minimum.
 	MaxInMemLogSize uint64
+
+	// SnapshotLogBytes is the in-memory log size in bytes at which the shard
+	// requests a snapshot so the log can be compacted and its memory freed.
+	// Zero selects the default: half of MaxInMemLogSize when that limit is
+	// set, otherwise 0 (off). Nothing reads it yet.
+	SnapshotLogBytes uint64
 
 	// MaxProposalPayloadSize is the maximum size of a single proposal payload
 	// in bytes. Proposals exceeding this limit are rejected at Propose() with
@@ -720,6 +739,14 @@ func (c *Config) SetDefaults() {
 	// has to be asked for — see SessionExpiryDisabled.
 	if c.SessionExpiryEntries == 0 {
 		c.SessionExpiryEntries = DefaultSessionExpiryEntries
+	}
+	if c.MaxInMemLogSize == 0 {
+		c.MaxInMemLogSize = DefaultMaxInMemLogSize
+	}
+	// The snapshot trigger follows the per-shard limit: half of it when the
+	// limit is set, off when the limit is off (0) or removed (NoLimit).
+	if c.SnapshotLogBytes == 0 && c.MaxInMemLogSize != 0 && c.MaxInMemLogSize != NoLimit {
+		c.SnapshotLogBytes = c.MaxInMemLogSize / 2
 	}
 }
 

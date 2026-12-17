@@ -424,7 +424,9 @@ type HostConfig struct {
 
 	// MaxTotalInMemLogSize is the maximum total in-memory log size across
 	// all shards. When exceeded, the global rate limiter rejects new
-	// proposals with ErrSystemBusy. Default: 0 (disabled).
+	// proposals with ErrSystemBusy. Zero selects
+	// DefaultMaxTotalInMemLogSize, which is currently 0 (disabled). Assign
+	// NoLimit for no limit.
 	MaxTotalInMemLogSize uint64
 
 	// AllowZeroDeploymentID permits DeploymentID=0. Intended for
@@ -488,6 +490,9 @@ func (hc *HostConfig) SetDefaults() {
 	}
 	if hc.ShutdownTimeout == 0 {
 		hc.ShutdownTimeout = DefaultShutdownTimeout
+	}
+	if hc.MaxTotalInMemLogSize == 0 {
+		hc.MaxTotalInMemLogSize = DefaultMaxTotalInMemLogSize
 	}
 	hc.TransportConfig.SetDefaults()
 	hc.LogConfig.SetDefaults()
