@@ -101,6 +101,11 @@ type MemDB struct {
 	// it. Tests set it before any writer runs, to run another writer at that
 	// point; it is nil otherwise.
 	batchLockHook func(nodeKey)
+	// batchValidatedHook, when set, is called by SaveState once its whole
+	// batch is validated and before any of it is applied, with the batch's
+	// node locks held. Tests set it before any writer runs; it is nil
+	// otherwise.
+	batchValidatedHook func([]logdb.Update)
 }
 
 // beginWrite takes removalMu for reading and then checks the database is still
@@ -237,6 +242,9 @@ func (m *MemDB) saveStateOnce(updates []logdb.Update) (retry bool, err error) {
 				CompactedTo: nd.compactedTo,
 			}
 		}
+	}
+	if m.batchValidatedHook != nil {
+		m.batchValidatedHook(updates)
 	}
 	if !m.publishCreated(held, created) {
 		return true, nil

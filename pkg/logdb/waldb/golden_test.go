@@ -23,6 +23,7 @@ import (
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/golden"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/hardstate"
 )
 
 // The golden WAL inputs. Every map holds at most one entry: the bootstrap
@@ -125,21 +126,29 @@ func replayGolden(t *testing.T, name string) *walShard {
 	return s
 }
 
-// TestReplayHardStateGoingBackStillOpens pins that the hard-state guard
-// runs on SaveState only: a log whose state records go back replays as it
-// always did, the last record winning.
-func TestReplayHardStateGoingBackStillOpens(t *testing.T) {
+// TestReplayHardStateKeepsHighestTerm pins the replay merge: state records
+// whose history goes back still open, and replay keeps the highest term
+// with the vote stored in that term, and the highest commit, whatever order
+// the records come in.
+func TestReplayHardStateKeepsHighestTerm(t *testing.T) {
 	high := logdb.State{Term: 5, Vote: 2, Commit: 4}
 	low := logdb.State{Term: 3, Vote: 1, Commit: 2}
+	sameTermNoVote := logdb.State{Term: 5, Commit: 6}
 	s := newReplayShard()
-	for _, st := range []logdb.State{high, low} {
+	for _, st := range []logdb.State{high, low, sameTermNoVote} {
 		rec := goldenWALRecord(t, payloadTypeState, saveGoldenState(st))
 		if skipped, reason, err := s.replayRecord(rec, 1); err != nil || skipped != 0 {
 			t.Fatalf("replayRecord(%+v) = skipped %d (%s), %v", st, skipped, reason, err)
 		}
 	}
-	if got := s.states[goldenKey]; got != low {
-		t.Fatalf("replayed state = %+v, want the last record %+v", got, low)
+	want := logdb.State{Term: 5, Vote: 2, Commit: 6}
+	if got := s.states[goldenKey]; got != want {
+		t.Fatalf("replayed state = %+v, want %+v", got, want)
+	}
+	// A vote request for term 5 from replica 3 goes back from the replayed
+	// state and is refused.
+	if err := hardstate.CheckSuccessor(s.states[goldenKey], logdb.State{Term: 5, Vote: 3, Commit: 6}); err == nil {
+		t.Fatal("second vote in term 5 passed the check against the replayed state")
 	}
 }
 
