@@ -402,7 +402,12 @@ type Config struct {
 	// SnapshotLogBytes is the in-memory log size in bytes at which the shard
 	// requests a snapshot so the log can be compacted and its memory freed.
 	// Zero selects the default: half of MaxInMemLogSize when that limit is
-	// set, otherwise 0 (off). Nothing reads it yet.
+	// set, otherwise 0 (off). NoLimit turns the byte trigger off, as
+	// SnapshotsDisabled does for SnapshotEntries. When MaxInMemLogSize is
+	// set (neither 0 nor NoLimit), Validate requires NoLimit or a value
+	// below it: a trigger at or above the limit would leave a full shard
+	// refusing the proposals whose apply triggers the snapshot that frees
+	// it. Nothing reads it yet.
 	SnapshotLogBytes uint64
 
 	// MaxProposalPayloadSize is the maximum size of a single proposal payload
@@ -883,6 +888,12 @@ func (c *Config) validateTiming() error {
 func (c *Config) validateSizeLimits() error {
 	if c.SnapshotEntries > 0 && c.SnapshotEntries <= c.CompactionOverhead {
 		return newValidationError("SnapshotEntries", "must be > CompactionOverhead when non-zero")
+	}
+	// A byte trigger at or above a set shard log limit is never reached
+	// before the shard refuses proposals, so the log could not be freed.
+	if c.MaxInMemLogSize != 0 && c.MaxInMemLogSize != NoLimit &&
+		c.SnapshotLogBytes != NoLimit && c.SnapshotLogBytes >= c.MaxInMemLogSize {
+		return newValidationError("SnapshotLogBytes", "must be < MaxInMemLogSize")
 	}
 	if c.MaxProposalPayloadSize == 0 {
 		return newValidationError("MaxProposalPayloadSize", "must be > 0")
