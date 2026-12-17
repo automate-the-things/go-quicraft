@@ -214,7 +214,6 @@ func TestShardIDIsNotConsulted(t *testing.T) {
 	}
 }
 
-
 // planRun installs one seeded plan and returns the first n decisions on the
 // directed link from->to. Between them it also decides on the reverse link, so
 // a run proves the decisions of one link do not depend on traffic on another.
