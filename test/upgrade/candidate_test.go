@@ -95,7 +95,6 @@ func TestPreviousCandidate(t *testing.T) {
 		args []string
 	}{
 		{"no earlier tag", []string{"v0.9.0-rc.1"}},
-		{"only a plain tag earlier", []string{"v0.9.0"}},
 		{"no earlier tag at another commit", []string{"v0.9.1", "HEAD~10"}},
 		{"unknown tag", []string{"v9.9.9"}},
 		{"non-release name", []string{"main"}},
@@ -142,9 +141,14 @@ func TestPreviousCandidate(t *testing.T) {
 			}
 		})
 	}
+	// Plain and -alpha tags alone give no candidate: the selector fails.
+	for _, tag := range []string{"v0.9.0", "v0.10.0-alpha", "v0.10.0", "v1.0.0-alpha", "v1.0.0"} {
+		git("update-ref", "refs/plain-only/"+tag, "refs/tags/"+tag)
+	}
 	for _, tc := range []struct{ name, ns string }{
 		{"namespace outside refs", "release-baseline"},
 		{"empty namespace", "refs/none"},
+		{"only plain and alpha tags", "refs/plain-only"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got, err := runIn(tc.ns, "v1.1.0-rc.1", "HEAD"); err == nil {
