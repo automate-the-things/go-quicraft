@@ -366,13 +366,21 @@ Procedure:
    `StartShard(nil, true, create, cfg)`, where `cfg.MemberIdentities` names the
    identity of every replica already a member plus the new one, and wait until its membership lists
    the new member before adding the next. Each catches up from the restored
-   replica. Replacements for the lost hosts are added the same way.
+   replica. Replacements for the lost hosts are added the same way. The joiner's
+   `cfg.ReplicaID` is the new replica ID. This code is the body of
+   `rejoinReplica` in `pkg/host_rejoin_example_test.go`, which
+   `TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID` runs:
 
    ```go
    members[9] = joiner.NodeIdentity() // members: replica ID -> identity of every member
-   err := leader.SyncRequestAddNodeWithIdentity(ctx, 7, 9, "node9.example.com:63100", members[9], 0)
+   if err := leader.SyncRequestAddNodeWithIdentity(ctx, shardID, 9, joinerAddr, members[9], 0); err != nil {
+       return err
+   }
+   cfg.ReplicaID = 9
    cfg.MemberIdentities = maps.Clone(members)
-   err = joiner.StartShard(nil, true, create, cfg)
+   if err := joiner.StartShard(nil, true, create, cfg); err != nil {
+       return err
+   }
    ```
 
 `TestE2E_QuorumLossRunbook` (`test/integration/e2e`) walks these steps on a

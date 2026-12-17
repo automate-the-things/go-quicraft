@@ -17,7 +17,8 @@
   for the shard (`SyncRemoveData`); the other survivors then join as new
   replicas. The runbook states this rule before its procedure, and its last
   step names the identity of every member in each joining replica's
-  `Config.MemberIdentities`.
+  `Config.MemberIdentities` and its new replica ID in `Config.ReplicaID`; a
+  test runs that example's code.
 - host: a replica caught up by InstallSnapshot alone, with no entry past the
   snapshot, answers linearizable reads (#1556). Recovering a snapshot now moves
   the host's applied index to the snapshot's and completes the reads it
