@@ -17,6 +17,7 @@ package raft
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -2472,6 +2473,13 @@ func (r *raft) resetVotes() {
 // --------------------------------------------------------------------------
 // Log replication
 // --------------------------------------------------------------------------
+
+// ErrEntryTooLarge is returned by the leader for a proposed entry whose
+// payload exceeds the shard's effective payload limit (see
+// proposalPayloadLimit). The host refuses the same payload on the node that
+// takes the client call with its own EntryTooLargeError; the leader repeats
+// the check so a follower-forwarded proposal is held to the same bound.
+var ErrEntryTooLarge = errors.New("raft: proposed entry exceeds the payload limit")
 
 // proposableEntryTypes is the allow-list of masked entry types a Propose may
 // carry. Only these three originate from legitimate Host-side construction:

@@ -146,9 +146,8 @@ func TestReservedEntryType_BatchRefusedWhole(t *testing.T) {
 }
 
 // TestReservedEntryType_ProposableTypesAccepted is the positive control:
-// EntryNormal, EntryConfigChange with a valid encoded change, EntryEncodedEntry
-// and an EntryNormal carrying the compression flag above EntryTypeMask are
-// each appended, local or follower-forwarded.
+// EntryNormal, EntryConfigChange with a valid encoded change and
+// EntryEncodedEntry are each appended, local or follower-forwarded.
 func TestReservedEntryType_ProposableTypesAccepted(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
@@ -160,9 +159,6 @@ func TestReservedEntryType_ProposableTypesAccepted(t *testing.T) {
 			return proto.Entry{Type: proto.EntryConfigChange, Cmd: reservedTypeConfigChange(ctx, t)}
 		}},
 		{"encoded", func() proto.Entry { return proto.Entry{Type: proto.EntryEncodedEntry, Cmd: []byte("e")} }},
-		{"normal-compress-flag", func() proto.Entry {
-			return proto.Entry{Type: proto.EntryNormal | proto.EntryCompressFlag, Cmd: []byte("z")}
-		}},
 	}
 	for _, remote := range []bool{false, true} {
 		for _, tc := range cases {
@@ -173,6 +169,41 @@ func TestReservedEntryType_ProposableTypesAccepted(t *testing.T) {
 			}
 			if got := r.log.lastIndex(); got != last+1 {
 				t.Fatalf("remote=%v %s: lastIndex %d -> %d, want %d", remote, tc.name, last, got, last+1)
+			}
+		}
+	}
+}
+
+
+// TestReservedEntryType_BitsOutsideTypeMaskRefused pins that the leader
+// accepts a proposed Type only within proto.EntryTypeMask: the bits above it
+// are the leader's to set after validation, so a Propose that already carries
+// one is refused whole with ErrReservedEntryType, local or follower-forwarded,
+// and nothing is appended.
+func TestReservedEntryType_BitsOutsideTypeMaskRefused(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		typ  uint64
+	}{
+		{"normal-compress-flag", proto.EntryNormal | proto.EntryCompressFlag},
+		{"encoded-compress-flag", proto.EntryEncodedEntry | proto.EntryCompressFlag},
+		{"normal-high-bit", proto.EntryNormal | 1<<63},
+	}
+	for _, remote := range []bool{false, true} {
+		for _, tc := range cases {
+			r := reservedTypeLeader(ctx, t)
+			before := takeReservedTypeSnapshot(ctx, t, r)
+			err := r.step(reservedTypePropose(ctx, t, r, remote, []proto.Entry{
+				{Type: proto.EntryNormal, Cmd: []byte("a")},
+				{Type: tc.typ, Cmd: []byte("z")},
+			}))
+			if !errors.Is(err, ErrReservedEntryType) {
+				t.Fatalf("remote=%v %s: step returned %v, want ErrReservedEntryType", remote, tc.name, err)
+			}
+			if after := takeReservedTypeSnapshot(ctx, t, r); after != before {
+				t.Fatalf("remote=%v %s: leader state moved %+v -> %+v on a refused batch",
+					remote, tc.name, before, after)
 			}
 		}
 	}
