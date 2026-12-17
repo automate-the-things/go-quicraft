@@ -78,11 +78,9 @@ pub struct TlsMaterial {
     pub connector: TlsConnector,
 }
 
-/// Generate a self-signed CA and a node certificate signed by that CA.
-/// The same cert is used for both server and client auth (mutual TLS),
-/// matching the mTLS configuration of QuicRaft, Dragonboat, and etcd.
-/// No files are written to disk.
-pub fn generate_tls_material() -> TlsMaterial {
+/// Generate a self-signed CA and a node certificate signed by that CA, both
+/// ECDSA P-256 (#1490), returning the CA, the node certificate and its key.
+fn generate_certificates() -> (rcgen::Certificate, rcgen::Certificate, KeyPair) {
     // ── CA ──────────────────────────────────────────────────────────────────
     let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .expect("CA key generation failed");
@@ -101,8 +99,17 @@ pub fn generate_tls_material() -> TlsMaterial {
         .subject_alt_names
         .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     let node_cert = node_params
-        .signed_by(&node_key, &ca_cert, &ca_key)
+        .signed_by(&node_key, &rcgen::Issuer::from_params(&ca_params, &ca_key))
         .expect("node cert signing failed");
+    (ca_cert, node_cert, node_key)
+}
+
+/// Generate a self-signed CA and a node certificate signed by that CA.
+/// The same cert is used for both server and client auth (mutual TLS),
+/// matching the mTLS configuration of QuicRaft, Dragonboat, and etcd.
+/// No files are written to disk.
+pub fn generate_tls_material() -> TlsMaterial {
+    let (ca_cert, node_cert, node_key) = generate_certificates();
 
     // Convert DER bytes into rustls types.
     let cert_der = CertificateDer::from(node_cert.der().to_vec());
@@ -454,8 +461,119 @@ where
     }
 }
 
+
+// ── tests ─────────────────────────────────────────────────────────────────────
+
 #[cfg(test)]
 mod tests {
+    //! #1506: the generated CA and node certificates are ECDSA P-256 (read from
+    //! the DER, not from the rcgen call), and the generated configuration
+    //! completes a TLS 1.3 mutual-auth handshake over loopback.
+
+    use super::*;
+    use tokio_rustls::rustls::ProtocolVersion;
+
+    /// id-ecPublicKey, 1.2.840.10045.2.1, DER-encoded OID contents.
+    const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+    /// prime256v1 (secp256r1, P-256), 1.2.840.10045.3.1.7.
+    const OID_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+
+    /// One DER TLV: tag, contents and the bytes after it.
+    fn tlv(der: &[u8]) -> (u8, &[u8], &[u8]) {
+        assert!(der.len() >= 2, "truncated DER");
+        let tag = der[0];
+        let (len, hdr) = match der[1] {
+            n if n < 0x80 => (n as usize, 2),
+            n => {
+                let k = (n & 0x7f) as usize;
+                assert!((1..=4).contains(&k) && der.len() >= 2 + k, "bad DER length");
+                let len = der[2..2 + k].iter().fold(0usize, |a, b| (a << 8) | *b as usize);
+                (len, 2 + k)
+            }
+        };
+        assert!(der.len() >= hdr + len, "DER value runs past its buffer");
+        (tag, &der[hdr..hdr + len], &der[hdr + len..])
+    }
+
+    /// The SubjectPublicKeyInfo algorithm's (algorithm OID, parameters OID).
+    fn spki_algorithm(cert: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let (tag, cert_body, _) = tlv(cert);
+        assert_eq!(tag, 0x30, "Certificate is not a SEQUENCE");
+        let (tag, mut tbs, _) = tlv(cert_body);
+        assert_eq!(tag, 0x30, "TBSCertificate is not a SEQUENCE");
+        // [0] version (optional), serialNumber, signature, issuer, validity,
+        // subject, then subjectPublicKeyInfo.
+        if tbs[0] == 0xa0 {
+            tbs = tlv(tbs).2;
+        }
+        for _ in 0..5 {
+            tbs = tlv(tbs).2;
+        }
+        let (tag, spki, _) = tlv(tbs);
+        assert_eq!(tag, 0x30, "SubjectPublicKeyInfo is not a SEQUENCE");
+        let (tag, alg, _) = tlv(spki);
+        assert_eq!(tag, 0x30, "AlgorithmIdentifier is not a SEQUENCE");
+        let (tag, alg_oid, rest) = tlv(alg);
+        assert_eq!(tag, 0x06, "algorithm is not an OID");
+        let (tag, params, _) = tlv(rest);
+        assert_eq!(tag, 0x06, "EC parameters are not a named-curve OID");
+        (alg_oid.to_vec(), params.to_vec())
+    }
+
+    fn assert_p256(name: &str, cert: &[u8]) {
+        let (alg, curve) = spki_algorithm(cert);
+        assert_eq!(alg, OID_EC_PUBLIC_KEY, "{name} key is not an EC public key");
+        assert_eq!(curve, OID_P256, "{name} key curve is not P-256");
+    }
+
+    #[test]
+    fn generated_certificates_are_p256() {
+        let (ca, node, _) = generate_certificates();
+        assert_p256("CA", ca.der());
+        assert_p256("node", node.der());
+    }
+
+    #[tokio::test]
+    async fn loopback_mutual_tls13_handshake() {
+        let tls = generate_tls_material();
+        let acceptor = TlsAcceptor::from(tls.server_config.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut stream = acceptor.accept(tcp).await.expect("server handshake");
+            let mut buf = [0u8; 4];
+            stream.read_exact(&mut buf).await.expect("server read");
+            stream.write_all(b"pong").await.expect("server write");
+            stream.flush().await.expect("server flush");
+            let conn = stream.get_ref().1;
+            (
+                buf,
+                conn.protocol_version(),
+                conn.peer_certificates().map(|c| c.len()).unwrap_or(0),
+            )
+        });
+
+        let tcp = TcpStream::connect(addr).await.expect("connect");
+        let name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
+        let mut stream = tls.connector.connect(name, tcp).await.expect("client handshake");
+        stream.write_all(b"ping").await.expect("client write");
+        stream.flush().await.expect("client flush");
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).await.expect("client read");
+        assert_eq!(&buf, b"pong");
+        assert_eq!(stream.get_ref().1.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+
+        let (got, server_version, client_certs) = server.await.expect("server task");
+        assert_eq!(&got, b"ping");
+        assert_eq!(server_version, Some(ProtocolVersion::TLSv1_3));
+        assert!(client_certs > 0, "server saw no client certificate");
+    }
+}
+
+#[cfg(test)]
+mod p256_chain_tests {
     use super::*;
 
     /// DER of the namedCurve OID prime256v1 (1.2.840.10045.3.1.7).
