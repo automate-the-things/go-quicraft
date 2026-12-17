@@ -310,10 +310,9 @@ func (p *Peer) scanConfigFaultAbove(through uint64) error {
 	m := p.newMembership(p.membership.snapshot().toProto())
 	for low := p.configFoldedThrough + 1; low <= through; {
 		entries, err := p.r.log.entries(low, through+1, p.r.maxReplicationPayload)
-		if err != nil {
-			return nil //nolint:nilerr // a read that stops short is not a configuration fault
-		}
-		if len(entries) == 0 || entries[0].Index != low {
+		// A read that stops short is not a configuration fault.
+		readable := err == nil && len(entries) > 0 && entries[0].Index == low
+		if !readable {
 			return nil
 		}
 		for i := range entries {
