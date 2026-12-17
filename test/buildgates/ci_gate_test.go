@@ -490,6 +490,12 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 				!strings.Contains(cond, "needs.preflight.outputs.docs_only != 'true'") {
 				t.Errorf("job %q is tagged clusterproof in %s but its `if:` does not test clusterproof and docs_only", j, gateJobName)
 			}
+		case "openraft":
+			// LOCAL (#1506): the openraft-tls job skips on a pull request
+			// when no changed file matches OPENRAFT_PATTERN.
+			if !strings.Contains(cond, "needs.preflight.outputs.openraft == 'true'") {
+				t.Errorf("job %q is tagged openraft in %s but its `if:` does not test openraft", j, gateJobName)
+			}
 		case "suites":
 			// LOCAL (CI wave 1): the job runs on a full-tier half OR the
 			// clusterproof half, and each suite step carries its own half.
