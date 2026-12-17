@@ -2811,22 +2811,18 @@ func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) error {
 var ErrBoundConfigChangeNotLeader = fmt.Errorf("%w: bound config change proposed on a replica that is not the leader", ErrStaleConfigChange)
 
 // takeBoundConfigChanges consumes the binding of every bound config change
-// entry in entries (see takeBoundConfigChange) and reports whether any was
-// bound. A binding is kept while its entry can still reach the leader's
+// entry in entries (see takeBoundConfigChange). A binding is kept while its entry can still reach the leader's
 // validation, so every path on which a taken entry is NOT validated -- a
 // refused Propose, or one this replica would forward -- consumes it here.
-func (r *raft) takeBoundConfigChanges(entries []proto.Entry) bool {
+func (r *raft) takeBoundConfigChanges(entries []proto.Entry) {
 	if r.takeBoundConfigChange == nil {
-		return false
+		return
 	}
-	found := false
 	for i := range entries {
-		if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange &&
-			entries[i].Key != 0 && r.takeBoundConfigChange(entries[i].Key) {
-			found = true
+		if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange && entries[i].Key != 0 {
+			r.takeBoundConfigChange(entries[i].Key)
 		}
 	}
-	return found
 }
 
 // refuseBoundConfigChanges consumes the binding of every bound config change
