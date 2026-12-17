@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -269,6 +270,9 @@ type importCrashLogDB struct {
 	crashAt int
 	writes  int
 	crashed bool
+	// floor makes the import's log floor advance (RemoveEntriesTo) the
+	// first write that does not happen, whatever its count.
+	floor bool
 }
 
 // arm makes the crashAt-th import write (1-based) the first one that does not
@@ -276,7 +280,16 @@ type importCrashLogDB struct {
 func (d *importCrashLogDB) arm(crashAt int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.armed, d.crashAt, d.writes, d.crashed = true, crashAt, 0, false
+	d.armed, d.crashAt, d.writes, d.crashed, d.floor = true, crashAt, 0, false, false
+}
+
+// armFloor makes the import's log floor advance the first write that does
+// not happen: the process stops after the import's earlier writes and before
+// the floor moves, so the floor-pending marker stays behind.
+func (d *importCrashLogDB) armFloor() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.armed, d.crashAt, d.writes, d.crashed, d.floor = true, 0, 0, false, true
 }
 
 func (d *importCrashLogDB) take() bool {
@@ -308,6 +321,17 @@ func (d *importCrashLogDB) SaveSnapshot(shardID, replicaID uint64, ss logdb.Snap
 		return errImportTermCrash
 	}
 	return d.LogDB.SaveSnapshot(shardID, replicaID, ss)
+}
+
+func (d *importCrashLogDB) RemoveEntriesTo(shardID, replicaID, index uint64) error {
+	d.mu.Lock()
+	if d.armed && (d.floor || d.crashed) {
+		d.crashed = true
+		d.mu.Unlock()
+		return errImportTermCrash
+	}
+	d.mu.Unlock()
+	return d.LogDB.RemoveEntriesTo(shardID, replicaID, index)
 }
 
 // openImportTermWALHost opens a host on the WAL log store in cfg.WALDir, the
@@ -576,6 +600,9 @@ func TestImportSnapshot_RecordedRetryRefusesATermWithoutASuccessor(t *testing.T)
 // snapshot recorded, its floor advance pending, and a stored term below the
 // snapshot's with a vote cast in it. The retry completes the import, and after
 // the WAL is reopened the stored term is the snapshot's and the vote is gone.
+// The floor is left pending by an interrupted import, and the retry itself is
+// interrupted before the floor advance: the WAL as that crash left it, read
+// without a clean close, already holds the raised term and no vote.
 func TestImportSnapshot_RecordedRetryStoresTheSnapshotTerm(t *testing.T) {
 	const shardID uint64 = 44
 	artifact, artifactTerm := exportHighTermSnapshot(t, shardID)
@@ -590,18 +617,23 @@ func TestImportSnapshot_RecordedRetryStoresTheSnapshotTerm(t *testing.T) {
 			lowTerm, artifactTerm)
 	}
 
-	if err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact)); err != nil {
-		t.Fatalf("ImportSnapshot: %v", err)
+	// A genuinely pending floor: the import records its snapshot and the
+	// process stops before the floor advance, so the marker is the one the
+	// import itself wrote and the floor has not moved.
+	db.armFloor()
+	if err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact)); !errors.Is(err, errImportTermCrash) {
+		t.Fatalf("ImportSnapshot with a crash at the floor advance = %v, want the crash", err)
 	}
+	db.arm(0)
 	ss, err := db.GetSnapshot(shardID, 1)
 	if err != nil {
 		t.Fatalf("GetSnapshot: %v", err)
 	}
-	// Put back the floor marker and the hard state an earlier build left.
-	if err := writeImportFloorPending(h.snapshotFsys(), ss.Filepath,
-		artifact[len(artifact)-snapshotArtifactTrailerSize:]); err != nil {
-		t.Fatalf("writeImportFloorPending: %v", err)
+	if pending, err := readImportFloorPending(h.snapshotFsys(), ss.Filepath); err != nil || pending == nil {
+		t.Fatalf("floor marker after the interrupted import = %x, %v; want it pending", pending, err)
 	}
+	// Put back the hard state an earlier build left: it recorded the snapshot
+	// without raising the term, and a vote was cast in the old term.
 	seeded := importTermReadState(t, db, shardID)
 	seeded.Term, seeded.Vote = lowTerm, 1
 	if err := db.SaveState([]logdb.Update{{ShardID: shardID, ReplicaID: 1, State: seeded}}); err != nil {
@@ -611,20 +643,50 @@ func TestImportSnapshot_RecordedRetryStoresTheSnapshotTerm(t *testing.T) {
 		t.Fatalf("seeded hard state reads back as %+v, want term %d vote 1", st, lowTerm)
 	}
 
-	if err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact)); err != nil {
-		t.Fatalf("ImportSnapshot (recorded retry): %v", err)
+	// The recorded retry is interrupted too, at its floor advance. What is on
+	// disk at that moment, with no flush or sync from a clean close, must
+	// already hold the raised term and no vote: were the term written after
+	// the floor or the marker removal, a crash here would leave the old term,
+	// and the next retry would be refused as out of date.
+	db.armFloor()
+	if err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact)); !errors.Is(err, errImportTermCrash) {
+		t.Fatalf("ImportSnapshot (recorded retry) with a crash at the floor advance = %v, want the crash", err)
+	}
+	crashed := filepath.Join(t.TempDir(), "wal")
+	if err := os.CopyFS(crashed, os.DirFS(cfg.WALDir)); err != nil {
+		t.Fatalf("copy the WAL as the crash left it: %v", err)
+	}
+	if pending, err := readImportFloorPending(h.snapshotFsys(), ss.Filepath); err != nil || pending == nil {
+		t.Fatalf("floor marker after the interrupted retry = %x, %v; want it still pending", pending, err)
+	}
+	wal, err := waldb.Open(crashed)
+	if err != nil {
+		t.Fatalf("waldb.Open (as the crash left it): %v", err)
+	}
+	st := importTermReadState(t, wal, shardID)
+	if err := wal.Close(); err != nil {
+		t.Fatalf("Close (as the crash left it): %v", err)
+	}
+	if st.Term != ss.Term {
+		t.Fatalf("after a crash before the floor advance the stored term is %d, want the snapshot's %d",
+			st.Term, ss.Term)
+	}
+	if st.Vote != 0 {
+		t.Fatalf("after a crash before the floor advance the stored vote is %d, want none: "+
+			"it was cast in term %d", st.Vote, lowTerm)
 	}
 	closeHost()
 
-	h, db, _ = openImportTermWALHost(t, cfg)
-	st := importTermReadState(t, db, shardID)
-	if st.Term != ss.Term {
-		t.Fatalf("after the retry and a reopen the stored term is %d, want the snapshot's %d", st.Term, ss.Term)
-	}
-	if st.Vote != 0 {
-		t.Fatalf("after the retry and a reopen the stored vote is %d, want none: it was cast in term %d", st.Vote, lowTerm)
+	// The next retry completes the floor and clears the marker.
+	h, db, closeHost = openImportTermWALHost(t, cfg)
+	if err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact)); err != nil {
+		t.Fatalf("ImportSnapshot (retry after the crash): %v", err)
 	}
 	if pending, err := readImportFloorPending(h.snapshotFsys(), ss.Filepath); err != nil || pending != nil {
-		t.Fatalf("floor marker after the retry = %x, %v; want none", pending, err)
+		t.Fatalf("floor marker after the completed retry = %x, %v; want none", pending, err)
 	}
+	if st := importTermReadState(t, db, shardID); st.Term != ss.Term || st.Vote != 0 {
+		t.Fatalf("after the completed retry the hard state is %+v, want term %d and no vote", st, ss.Term)
+	}
+	closeHost()
 }
