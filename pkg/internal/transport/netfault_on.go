@@ -43,15 +43,18 @@ func netFaultDecide(shardID, from, to uint64) netFaultAction {
 	return netfault.Decide(shardID, from, to)
 }
 
-// netFaultDelivered tells the injector a copy of the message fault numbered
-// on the link from->to entered the link's send queue, so it can count
-// reordering.
-func netFaultDelivered(from, to uint64, fault netFaultAction) {
-	netfault.Delivered(from, to, fault.Seq)
-}
+// netFaultSent registers with the injector that the message it numbered seq
+// on the link from->to, keyed key by netFaultKey, is on its way, so the
+// receiver's report can be matched to its send position.
+func netFaultSent(from, to, key, seq uint64) { netfault.Sent(from, to, key, seq) }
 
-// netFaultHold tells the injector a copy is held on a timer.
-func netFaultHold() { netfault.Hold() }
+// netFaultReceived tells the injector the receiver of the link from->to took
+// a message keyed key, so it can count reordering as received.
+func netFaultReceived(from, to, key uint64) { netfault.Received(from, to, key) }
 
 // netFaultSettle tells the injector the timer of a held copy fired.
 func netFaultSettle() { netfault.Settle() }
+
+// netFaultSnapshotStarted tells the injector a snapshot stream from->to
+// started.
+func netFaultSnapshotStarted(from, to uint64) { netfault.SnapshotStarted(from, to) }

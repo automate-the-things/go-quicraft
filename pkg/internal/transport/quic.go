@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"hash/fnv"
 	"log/slog"
 	"net"
 	"runtime/debug"
@@ -230,11 +231,7 @@ type QUICTransport struct {
 	// sendQueuesMu protects the sendQueues map. Reads (fast path in Send)
 	// use RLock; writes (queue creation for new targets) use Lock.
 	sendQueuesMu sync.RWMutex
-	// netFaultMu serializes the fault-injected enqueues (integration builds
-	// only; see netfault_on.go) with their report to the injector, so the
-	// injector sees a link's messages in the order its send queue took them.
-	netFaultMu sync.Mutex
-	sendQueues map[string]*sendQueue
+	sendQueues   map[string]*sendQueue
 
 	snapshotRecv *snapshotReceiver
 
@@ -608,6 +605,12 @@ func NewQUICTransport(
 
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 
+	// In an integration build the receive side reports each message it
+	// hands over to the injector (netFaultObserver); in a normal build this
+	// is compiled away.
+	if netFaultEnabled && handler != nil {
+		handler = netFaultObserver{MessageHandler: handler}
+	}
 	t := &QUICTransport{
 		cfg:             cfg,
 		handler:         handler,
@@ -1083,27 +1086,27 @@ func (t *QUICTransport) Send(msgs []proto.Message) {
 			continue
 		}
 		// Injected network fault (integration builds only). Decided once the
-		// target resolved, so every delayed copy the injector decides is held
-		// by netFaultDeliver with no exit in between, and a drop is silent:
-		// the connection stays up and no error is reported, exactly as a
-		// lossy or partitioned network behaves. In a normal build
-		// netFaultEnabled is a false constant and this whole branch is
-		// compiled away.
+		// target resolved, so every delayed copy the injector decides (and
+		// registers as held) is put on a timer by netFaultDeliver with no
+		// exit in between, and a drop is silent: the connection stays up and
+		// no error is reported, exactly as a lossy or partitioned network
+		// behaves. A message the plan numbered is registered under its
+		// content key, so the receiver's report places it in send order;
+		// heartbeats travel a priority queue and are not tracked. In a
+		// normal build netFaultEnabled is a false constant and this whole
+		// branch is compiled away.
 		var fault netFaultAction
 		if netFaultEnabled {
 			fault = netFaultDecide(msg.ShardID, msg.From, msg.To)
 			if fault.Drop {
 				continue
 			}
+			if fault.Seq != 0 && !isHeartbeatMessage(msg.Type) {
+				netFaultSent(msg.From, msg.To, netFaultKey(&msg), fault.Seq)
+			}
 		}
 		if netFaultEnabled && (fault.Delay > 0 || fault.Duplicates > 0) {
 			if !t.netFaultDeliver(addr, msg, fault, debugOn) {
-				return // transport stopped
-			}
-			continue
-		}
-		if netFaultEnabled {
-			if !t.netFaultEnqueue(addr, msg, fault, debugOn, nil) {
 				return // transport stopped
 			}
 			continue
@@ -1154,61 +1157,92 @@ func copyMessageRefs(msg *proto.Message) {
 // per message are what reorder messages on one link. enqueueToTarget is safe
 // from a timer goroutine: it never blocks, re-checks the stopped flag under
 // the send-queue lock, and send-queue channels are never closed. It returns
-// false only when the transport stopped before an immediate enqueue. Each
-// copy goes through netFaultEnqueue, so the injector counts the reordering
-// the send queue received. A delayed copy is reported held when its timer is
-// set and settled when it fires, whatever then becomes of it, so a test can
-// wait until no copy decided under a fault plan is still on a timer.
+// false only when the transport stopped before an immediate enqueue. The
+// injector registered every delayed copy as held when it decided it; each
+// one is settled when its timer fires, whatever then becomes of it, so a test
+// can wait until no copy decided under a fault plan is still on a timer.
 func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault netFaultAction, debugOn bool) bool {
-	// The copies of one message share its send position: only the first to
-	// enter the queue reports it, so a late duplicate is not counted as a
-	// distinct message released out of send order.
-	reported := new(atomic.Bool)
 	for c := 0; c <= fault.Duplicates; c++ {
 		m := msg
 		if c > 0 {
 			copyMessageRefs(&m)
 		}
 		if fault.Delay <= 0 {
-			if !t.netFaultEnqueue(addr, m, fault, debugOn, reported) {
+			if !t.enqueueToTarget(addr, m, debugOn) {
 				return false
 			}
 			continue
 		}
-		netFaultHold()
 		time.AfterFunc(fault.Delay, func() {
-			defer netFaultSettle()
+			defer netFaultSettleCopy()
 			if t.stopped.Load() {
 				return
 			}
-			t.netFaultEnqueue(addr, m, fault, debugOn, reported)
+			t.enqueueToTarget(addr, m, debugOn)
 		})
 	}
 	return true
 }
 
-// netFaultEnqueue enqueues msg and, if it entered the link's data send queue,
-// reports its send position to the injector while netFaultMu is still held:
-// the injector then sees the link's messages in the order the queue took them
-// and counts as reordering only an inversion that happened there. A message
-// dropped on a full queue is not reported, and neither is a heartbeat, which
-// travels a separate priority queue. It returns false only when the
-// transport has stopped. reported is shared by the copies of one message:
-// only the first copy queued reports it, so the injector sees each distinct
-// message once; nil reports every queued message.
-func (t *QUICTransport) netFaultEnqueue(addr string, msg proto.Message, fault netFaultAction, debugOn bool, reported *atomic.Bool) bool {
-	t.netFaultMu.Lock()
-	defer t.netFaultMu.Unlock()
-	running, queued := t.enqueue(addr, msg, debugOn)
-	if queued && !isHeartbeatMessage(msg.Type) && (reported == nil || reported.CompareAndSwap(false, true)) {
-		netFaultReport(msg.From, msg.To, fault)
-	}
-	return running
+// netFaultSettleCopy is how netFaultDeliver settles a held copy:
+// netFaultSettle, which a test replaces to count the settles.
+var netFaultSettleCopy = netFaultSettle
+
+// netFaultReceive is how netFaultObserver reports a received message:
+// netFaultReceived, which a test replaces to count the reports.
+var netFaultReceive = netFaultReceived
+
+// netFaultObserver wraps the message handler in integration builds (see
+// NewQUICTransport) and reports to the injector, before handing the batch
+// on, every message it receives except heartbeats, under the key its sender
+// registered: the injector judges reordering by the order the receiver took
+// the messages in, not by the order a send queue took them.
+type netFaultObserver struct {
+	MessageHandler
 }
 
-// netFaultReport is where netFaultEnqueue reports a message's send position:
-// netFaultDelivered, which a test replaces to count the reports.
-var netFaultReport = netFaultDelivered
+// HandleMessage reports each non-heartbeat message of batch to the injector
+// and passes the batch to the wrapped handler.
+func (o netFaultObserver) HandleMessage(batch proto.MessageBatch, peer PeerAuth) error {
+	for i := range batch.Requests {
+		m := &batch.Requests[i]
+		if !isHeartbeatMessage(m.Type) {
+			netFaultReceive(m.From, m.To, netFaultKey(m))
+		}
+	}
+	return o.MessageHandler.HandleMessage(batch, peer)
+}
+
+// netFaultKey hashes what the wire carries of m, so the sender and the
+// receiver of one message compute the same key. Origin never crosses the
+// wire and is left out.
+func netFaultKey(m *proto.Message) uint64 {
+	h := fnv.New64a()
+	var b [8]byte
+	word := func(v uint64) {
+		binary.LittleEndian.PutUint64(b[:], v)
+		_, _ = h.Write(b[:])
+	}
+	reject := uint64(0)
+	if m.Reject {
+		reject = 1
+	}
+	for _, v := range [...]uint64{
+		m.Type, m.From, m.To, m.ShardID, m.ReplicaID, m.Term, m.LogTerm, m.LogIndex,
+		m.Commit, reject, m.Hint, m.Snapshot.Index, m.Snapshot.Term, uint64(len(m.Entries)),
+	} {
+		word(v)
+	}
+	for i := range m.Entries {
+		e := &m.Entries[i]
+		word(e.Index)
+		word(e.Term)
+		word(e.Type)
+		word(uint64(len(e.Cmd)))
+		_, _ = h.Write(e.Cmd)
+	}
+	return h.Sum64()
+}
 
 // debugEnabled reports whether the default logger would emit a Debug record.
 // The variadic slog.Debug form builds its []any and boxes every value at the
@@ -2028,6 +2062,9 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	if err != nil {
 		return err
 	}
+	if netFaultEnabled {
+		netFaultSnapshotStarted(first.From, first.ReplicaID)
+	}
 
 	// A snapshot is the whole state machine: it goes only over a connection
 	// to the replica it is for (see sendToTarget).
@@ -2244,6 +2281,9 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 	target, err := t.reg.Resolve(meta.ShardID, meta.ReplicaID)
 	if err != nil {
 		return err
+	}
+	if netFaultEnabled {
+		netFaultSnapshotStarted(meta.From, meta.ReplicaID)
 	}
 
 	// A snapshot is the whole state machine: it goes only over a connection
