@@ -19,11 +19,14 @@ import (
 	"testing"
 )
 
-// TestLogMemoryLimits_ZeroAndNoLimit pins the setting rules of the two
-// log memory limits: 0 selects the default (still off), NoLimit means no
-// limit, and a set limit has no minimum. SnapshotLogBytes defaults to half a set per-shard limit and stays off when
-// the per-shard limit is off.
-func TestLogMemoryLimits_ZeroAndNoLimit(t *testing.T) {
+// TestLogMemoryLimits_ZeroNoLimitAndFloor pins the setting rules of the
+// two log memory limits: 0 selects the default (still off), NoLimit means
+// no limit, and a set shard limit has no floor in Validate: a limit below
+// two maximum frames is accepted, because contrib/dragonboat accepts any
+// limit above one entry header and its tests run with 129 bytes and 10 MiB.
+// SnapshotLogBytes defaults to half a set per-shard limit and stays off
+// when the per-shard limit is off.
+func TestLogMemoryLimits_ZeroNoLimitAndFloor(t *testing.T) {
 	if NoLimit != math.MaxUint64 {
 		t.Fatalf("NoLimit = %d, want math.MaxUint64", uint64(NoLimit))
 	}
