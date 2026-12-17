@@ -1289,8 +1289,10 @@ env:
   CLUSTERPROOF_PATTERN: '^(pkg/internal/raft/|pkg/logdb/|pkg/internal/transport/|test/clusterproof/)'
   # LOCAL (#1465): a PR runs the mixed-version test (make ci-nextwire) only
   # when a changed file matches: the transport, the wire protocol, the wire
-  # switch or the Raft core.
-  NEXTWIRE_PATTERN: '^(pkg/internal/transport/|pkg/proto/|pkg/wireswitch(_nextwire)?(_test)?\.go|pkg/internal/raft/)'
+  # switch (with pkg/messagehandler.go, which feeds it the peers' version
+  # advertisements, and pkg/host.go, which sets its window and retries) or
+  # the Raft core.
+  NEXTWIRE_PATTERN: '^(pkg/internal/transport/|pkg/proto/|pkg/wireswitch(_nextwire)?(_test)?\.go|pkg/(messagehandler|host)\.go|pkg/internal/raft/)'
   # v1.26.1 (Tenant Agent m1128 (9)): the repository's releasability test, which
   # a docs-only PR still runs because make coverage skips on it. CUSTOMIZE: the
   # `go test` arguments, package and -run pattern (for example
