@@ -93,7 +93,7 @@ func TestStepWorker_InvalidEntryRefusedAlone(t *testing.T) {
 			t.Fatalf("pipelined=%v: OnProposalFailed fired %d times", pipelined, got)
 		}
 
-		for i := 0; i < 4 && !(committed[101] && committed[103]); i++ {
+		for i := 0; i < 4 && (!committed[101] || !committed[103]); i++ {
 			cycle()
 		}
 		if !committed[101] || !committed[103] || committed[102] {
