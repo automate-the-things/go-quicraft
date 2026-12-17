@@ -40,7 +40,13 @@
 #         its tests (scripts/disk-compat-tests.go finds them). The gate runs
 #         those tests on the working tree, which a release cuts from HEAD, and
 #         each must pass.
-#     This rule lives in bumped and kept_and_read below and nowhere else.
+#   - From v1.0.0-rc.2 on, every kept copy of a fixture at the tag
+#     (<dir>/<name>.<release>.bin) also stays kept, unchanged, and decoded by
+#     a passing compatibility test, whether or not the fixture changed: the
+#     tag read those older layouts, and the directories it wrote can still
+#     hold records in them.
+#     This rule lives in bumped, kept_and_read and retained below and nowhere
+#     else.
 #
 # A fixture absent at the tag is a new layout and has nothing to compare.
 # --list prints the fixture list, one path per line.
@@ -262,15 +268,46 @@ bumped() {
 
 # kept_and_read <fixture> <old-blob> succeeds when HEAD keeps the tag's bytes
 # of <fixture> beside it under the naming convention in the header and a
-# _test.go file of the owning package names the kept file.
+# passing test of the owning package decodes them (read_by_test).
 kept_and_read() {
 	local f=$1 old=$2
 	local kept=${f%.bin}.$tag.bin
-	local pkg=${f%%/testdata/*}
 	if [ "$(blob HEAD "$kept")" != "$old" ]; then
 		echo "  $f: the $tag bytes are not kept at $kept" >&2
 		return 1
 	fi
+	read_by_test "$f" "$kept"
+}
+
+# retained <fixture> succeeds when every kept copy of <fixture> at the tag
+# (<dir>/<name>.<release>.bin) is kept unchanged at HEAD and still decoded by
+# a passing test (read_by_test). The tag read those older layouts, so the
+# directories it wrote can still hold records in them: it retains records it
+# never rewrote, and a release that drops their decoder cannot reopen those
+# directories, whether or not the current fixture changed.
+retained() {
+	local f=$1 dir=${1%/*} name=${1##*/} kept
+	name=${name%.bin}
+	while IFS= read -r kept; do
+		case ${kept##*/} in
+		"$name".v*.bin) ;;
+		*) continue ;;
+		esac
+		if [ "$(blob HEAD "$kept")" != "$(blob "$tag" "$kept")" ]; then
+			echo "  $f: $kept, an older layout $tag still read, is removed or changed at HEAD; directories $tag wrote can hold records in it" >&2
+			return 1
+		fi
+		read_by_test "$f" "$kept" || return 1
+	done < <(git ls-tree --name-only "$tag" -- "$dir/")
+}
+
+# read_by_test <fixture> <kept> succeeds when a _test.go file of the owning
+# package names <kept> in a string literal and calls the package's reader
+# (scripts/disk-compat-tests.go), and every such test passes on the working
+# tree.
+read_by_test() {
+	local f=$1 kept=$2
+	local pkg=${f%%/testdata/*}
 	local tests out t
 	if ! tests=$(go run "$here/disk-compat-tests.go" "$pkg" "${kept##*/}"); then
 		echo "  $f: could not list the tests of $pkg" >&2
@@ -300,16 +337,28 @@ for f in "${fixtures[@]}"; do
 	[ "$(blob HEAD "$f")" = "$old" ] || changed+=("$f")
 done
 
-if [ ${#changed[@]} -eq 0 ]; then
-	echo "check-disk-format: disk layouts unchanged since $tag"
-	exit 0
-fi
 if ! versioned; then
+	if [ ${#changed[@]} -eq 0 ]; then
+		echo "check-disk-format: disk layouts unchanged since $tag"
+		exit 0
+	fi
 	echo "check-disk-format: disk layouts changed in place since $tag, which is before v1.0.0-rc.2; directories it wrote are wiped, not opened (releasing $version):"
 	printf '  %s\n' "${changed[@]}"
 	exit 0
 fi
 rc=0
+for f in "${fixtures[@]}"; do
+	retained "$f" || rc=1
+done
+if [ $rc -ne 0 ]; then
+	echo "check-disk-format: an older disk layout $tag still read is no longer kept and decoded by a test." >&2
+	echo "Directories $tag wrote can hold records in it: keep its kept fixture and the test that decodes it (scripts/check-disk-format.sh header)." >&2
+	exit 1
+fi
+if [ ${#changed[@]} -eq 0 ]; then
+	echo "check-disk-format: disk layouts unchanged since $tag"
+	exit 0
+fi
 for f in "${changed[@]}"; do
 	bumped "$f" || rc=1
 	kept_and_read "$f" "$(blob "$tag" "$f")" || rc=1
