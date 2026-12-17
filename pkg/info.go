@@ -185,6 +185,12 @@ type ShardInfo struct {
 	// line and to nothing else — not to an operator dashboard, not to an
 	// alerting rule, not to a pre-upgrade safety check.
 	Replicas []ReplicaProgress `json:"replicas,omitempty"`
+
+	// LogMemory is the bytes of this replica's Raft log entries the log store
+	// holds in memory, counted as raft counts an entry (header plus command).
+	// It is 0 when the store does not report its memory
+	// (logdb.LogMemoryReporter).
+	LogMemory uint64 `json:"log_memory"`
 }
 
 // ReplicaRole is a remote member's role in a shard, as reported in

@@ -36,6 +36,7 @@ import (
 // Compile-time interface assertions.
 var _ logdb.LogDB = (*MemDB)(nil)
 var _ logdb.AtRestProtectedLogDB = (*MemDB)(nil)
+var _ logdb.LogMemoryReporter = (*MemDB)(nil)
 
 // entryOverheadBytes is the fixed per-entry byte overhead charged against the
 // IterateEntries maxSize budget. It is pinned to logdb.EntryOverheadBytes so
@@ -66,6 +67,9 @@ type nodeData struct {
 	// retrying an ErrUnavailable range forever. waldb keeps the same floor
 	// durably; this mirrors it.
 	compactedTo uint64
+	// entryBytes is the logdb.EntryMemSize sum of entries. Written under mu
+	// (or with removalMu held for writing), read without it (LogMemory).
+	entryBytes atomic.Uint64
 }
 
 // MemDB is an in-memory implementation of logdb.LogDB.
@@ -85,6 +89,8 @@ type MemDB struct {
 	mu        sync.RWMutex
 	nodes     map[nodeKey]*nodeData
 	removed   map[nodeKey]struct{} // retired by RemoveNodeData; see NodeRemoved
+	// entryBytes is the sum of every node's entryBytes (TotalLogMemory).
+	entryBytes atomic.Uint64
 }
 
 // beginWrite takes removalMu for reading and then checks the database is still
@@ -144,6 +150,7 @@ func (m *MemDB) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.nodes = make(map[nodeKey]*nodeData)
+	m.entryBytes.Store(0)
 	return nil
 }
 
@@ -288,7 +295,14 @@ func (m *MemDB) applyUpdate(nd *nodeData, u *logdb.Update) {
 
 	// Append or overwrite entries.
 	if len(u.Entries) > 0 {
+		// The suffix the merge replaces leaves the count with it.
+		firstNew := u.Entries[0].Index
+		cut := sort.Search(len(nd.entries), func(i int) bool {
+			return nd.entries[i].Index >= firstNew
+		})
+		dropped := entrySliceMemSize(nd.entries[cut:])
 		nd.entries = mergeEntries(nd.entries, u.Entries)
+		m.moveEntryBytes(nd, entrySliceMemSize(u.Entries), dropped)
 	}
 }
 
@@ -383,6 +397,44 @@ func appendCopied(dst, incoming []logdb.Entry) []logdb.Entry {
 		dst = append(dst, e)
 	}
 	return dst
+}
+
+// entrySliceMemSize returns the logdb.EntryMemSize sum of entries.
+func entrySliceMemSize(entries []logdb.Entry) uint64 {
+	var n uint64
+	for i := range entries {
+		n += logdb.EntryMemSize(&entries[i])
+	}
+	return n
+}
+
+// moveEntryBytes adds added and removes dropped from the node's and the
+// database's entry byte counts. Caller holds nd.mu for writing.
+func (m *MemDB) moveEntryBytes(nd *nodeData, added, dropped uint64) {
+	nd.entryBytes.Add(added - dropped)
+	m.entryBytes.Add(added - dropped)
+}
+
+// LogMemory returns the bytes of entries held for one replica
+// (logdb.LogMemoryReporter). It takes no node lock.
+func (m *MemDB) LogMemory(shardID, replicaID uint64) uint64 {
+	if m.closed.Load() {
+		return 0
+	}
+	nd := m.getNode(shardID, replicaID)
+	if nd == nil {
+		return 0
+	}
+	return nd.entryBytes.Load()
+}
+
+// TotalLogMemory returns the bytes of entries held for every replica
+// (logdb.LogMemoryReporter).
+func (m *MemDB) TotalLogMemory() uint64 {
+	if m.closed.Load() {
+		return 0
+	}
+	return m.entryBytes.Load()
 }
 
 // IterateEntries returns log entries in the range [low, high) for the given
@@ -585,6 +637,7 @@ func (m *MemDB) RemoveEntriesTo(shardID uint64, replicaID uint64, index uint64) 
 	}
 
 	// Compact: copy remaining entries to a new slice to release old memory.
+	m.moveEntryBytes(nd, 0, entrySliceMemSize(nd.entries[:cutIdx]))
 	remaining := len(nd.entries) - cutIdx
 	if remaining == 0 {
 		nd.entries = nil
@@ -706,6 +759,11 @@ func (m *MemDB) RemoveNodeData(shardID uint64, replicaID uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	// No writer runs while removalMu is held for writing, so the node's
+	// count cannot move under this read.
+	if nd := m.nodes[key]; nd != nil {
+		m.entryBytes.Add(-nd.entryBytes.Load())
+	}
 	delete(m.nodes, key)
 	m.removed[key] = struct{}{}
 	return nil

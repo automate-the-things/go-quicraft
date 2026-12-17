@@ -12853,7 +12853,17 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 		ConfigChangeIndex:    ns.configChangeIndex.Load(),
 		Paused:               paused,
 		Replicas:             h.replicaProgress(ns.shardID),
+		LogMemory:            h.logMemory(ns.shardID, ns.replicaID),
 	}
+}
+
+// logMemory returns the bytes of one replica's log entries the log store
+// holds in memory, or 0 when the store does not report them.
+func (h *Host) logMemory(shardID, replicaID uint64) uint64 {
+	if rep, ok := h.logdb.(logdb.LogMemoryReporter); ok {
+		return rep.LogMemory(shardID, replicaID)
+	}
+	return 0
 }
 
 // shardIsObserver reports whether this replica is currently a non-voting

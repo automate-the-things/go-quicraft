@@ -465,6 +465,15 @@ type walShard struct {
 	// provides fast reads without parsing WAL records. Protected by dataMu.
 	entries map[nodeKey]map[uint64]logdb.Entry
 
+	// entryBytes is the logdb.EntryMemSize sum of each node's entries, moved
+	// with every write to entries (putEntryLocked, deleteEntryLocked,
+	// dropNodeLocked). Protected by dataMu; nil until the first entry.
+	entryBytes map[nodeKey]uint64
+
+	// totalEntryBytes is the sum of entryBytes, read without a lock
+	// (DB.TotalLogMemory).
+	totalEntryBytes atomic.Uint64
+
 	// Per-node hard state. Protected by dataMu.
 	states map[nodeKey]logdb.State
 
@@ -946,6 +955,8 @@ func (s *walShard) dropNodeLocked(key nodeKey) bool {
 	_, hasPins := s.metaSegments[key]
 	found := hasIndex || hasState || hasBootstrap || hasSnapshot || hasFloor || hasPins
 	delete(s.indexes, key)
+	s.totalEntryBytes.Add(-s.entryBytes[key])
+	delete(s.entryBytes, key)
 	delete(s.entries, key)
 	delete(s.states, key)
 	delete(s.bootstraps, key)
@@ -953,6 +964,39 @@ func (s *walShard) dropNodeLocked(key nodeKey) bool {
 	delete(s.compactedTo, key)
 	delete(s.metaSegments, key)
 	return found
+}
+
+// putEntryLocked stores e in nodeEntries, the entry map of key, and moves the
+// node's byte count by the difference with any entry it replaces. Caller
+// holds s.dataMu for writing.
+func (s *walShard) putEntryLocked(key nodeKey, nodeEntries map[uint64]logdb.Entry, e logdb.Entry) {
+	var dropped uint64
+	if old, ok := nodeEntries[e.Index]; ok {
+		dropped = logdb.EntryMemSize(&old)
+	}
+	nodeEntries[e.Index] = e
+	s.moveEntryBytesLocked(key, logdb.EntryMemSize(&e), dropped)
+}
+
+// deleteEntryLocked removes index from nodeEntries, the entry map of key, and
+// its bytes from the node's count. Caller holds s.dataMu for writing.
+func (s *walShard) deleteEntryLocked(key nodeKey, nodeEntries map[uint64]logdb.Entry, index uint64) {
+	old, ok := nodeEntries[index]
+	if !ok {
+		return
+	}
+	delete(nodeEntries, index)
+	s.moveEntryBytesLocked(key, 0, logdb.EntryMemSize(&old))
+}
+
+// moveEntryBytesLocked adds added and removes dropped from key's byte count
+// and the shard total. Caller holds s.dataMu for writing.
+func (s *walShard) moveEntryBytesLocked(key nodeKey, added, dropped uint64) {
+	if s.entryBytes == nil {
+		s.entryBytes = make(map[nodeKey]uint64)
+	}
+	s.entryBytes[key] += added - dropped
+	s.totalEntryBytes.Add(added - dropped)
 }
 
 // validateBatchLocked refuses a SaveState batch, whole and before anything is
@@ -2050,7 +2094,7 @@ func (s *walShard) replayEntries(data []byte, segID uint64) error {
 			batchStarted = true
 		}
 		lastRaftIndex = raftIndex
-		nodeEntries[raftIndex] = logdb.Entry{
+		s.putEntryLocked(key, nodeEntries, logdb.Entry{
 			Index:       raftIndex,
 			Term:        term,
 			Type:        entryType,
@@ -2060,7 +2104,7 @@ func (s *walShard) replayEntries(data []byte, segID uint64) error {
 			RespondedTo: respondedTo,
 			OwnerID:     ownerID,
 			Cmd:         cmd,
-		}
+		})
 
 		pos += totalSize
 	}
@@ -2072,7 +2116,7 @@ func (s *walShard) replayEntries(data []byte, segID uint64) error {
 		nodeEntries := s.entries[batchKey]
 		for k := range nodeEntries {
 			if k > lastRaftIndex {
-				delete(nodeEntries, k)
+				s.deleteEntryLocked(batchKey, nodeEntries, k)
 			}
 		}
 	}
@@ -2647,7 +2691,7 @@ func (s *walShard) replayCompaction(data []byte, segID uint64) error {
 	if nodeEntries, ok := s.entries[key]; ok {
 		for raftIdx := range nodeEntries {
 			if raftIdx <= compactedTo {
-				delete(nodeEntries, raftIdx)
+				s.deleteEntryLocked(key, nodeEntries, raftIdx)
 			}
 		}
 	}
@@ -3536,13 +3580,13 @@ func (p *pendingMemUpdates) applyTo(s *walShard) {
 		firstIdx := eu.entries[0].Index
 		_, overwrite := nodeEntries[firstIdx]
 		for j := range eu.entries {
-			nodeEntries[eu.entries[j].Index] = eu.entries[j]
+			s.putEntryLocked(eu.key, nodeEntries, eu.entries[j])
 		}
 		if overwrite {
 			lastIdx := eu.entries[len(eu.entries)-1].Index
 			for k := range nodeEntries {
 				if k > lastIdx {
-					delete(nodeEntries, k)
+					s.deleteEntryLocked(eu.key, nodeEntries, k)
 				}
 			}
 		}
@@ -4579,7 +4623,7 @@ func (db *DB) RemoveEntriesTo(shardID, replicaID, index uint64) error {
 	if nodeEntries, ok := shard.entries[key]; ok {
 		for raftIdx := range nodeEntries {
 			if raftIdx <= index {
-				delete(nodeEntries, raftIdx)
+				shard.deleteEntryLocked(key, nodeEntries, raftIdx)
 			}
 		}
 	}
@@ -5128,6 +5172,32 @@ func (db *DB) MinLiveEpoch() (uint64, error) {
 	return globalMin, nil
 }
 
+// LogMemory returns the bytes of entries held in memory for one replica
+// (logdb.LogMemoryReporter). It takes dataMu for reading only, which is never
+// held across I/O, so it never waits on an fsync. A closed DB reports 0.
+func (db *DB) LogMemory(shardID, replicaID uint64) uint64 {
+	if db.closed.Load() {
+		return 0
+	}
+	shard := db.getShard(shardID)
+	shard.dataMu.RLock()
+	defer shard.dataMu.RUnlock()
+	return shard.entryBytes[nodeKey{ShardID: shardID, ReplicaID: replicaID}]
+}
+
+// TotalLogMemory returns the bytes of entries held in memory for every
+// replica (logdb.LogMemoryReporter). It takes no lock. A closed DB reports 0.
+func (db *DB) TotalLogMemory() uint64 {
+	if db.closed.Load() {
+		return 0
+	}
+	var total uint64
+	for i := 0; i < DefaultShardCount; i++ {
+		total += db.shards[i].totalEntryBytes.Load()
+	}
+	return total
+}
+
 // MinLiveEpochForBarrier returns the minimum barrier encryption epoch across
 // all live WAL records in this DB, but only when the given barrier handle is
 // the SAME barrier this DB was opened with. A waldb.DB encrypts every record
@@ -5221,6 +5291,7 @@ func (db *DB) AtRestProtection() logdb.AtRestProtection {
 
 // Compile-time interface checks.
 var _ logdb.EpochAwareLogDB = (*DB)(nil)
+var _ logdb.LogMemoryReporter = (*DB)(nil)
 var _ logdb.PerBarrierEpochAwareLogDB = (*DB)(nil)
 var _ logdb.AtRestProtectedLogDB = (*DB)(nil)
 

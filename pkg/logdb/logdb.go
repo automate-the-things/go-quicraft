@@ -156,6 +156,36 @@ type LogDB interface {
 	Close() error
 }
 
+// LogMemoryReporter is an optional interface a LogDB implements to report the
+// bytes of Raft log entries it holds in memory. A store that keeps every
+// uncompacted entry on the heap (waldb, memdb) counts them here so a host can
+// bound its log memory by bytes; the reported value is the store's share, not
+// the entries raft has yet to apply, which raft counts on its own.
+//
+// Both values are running counters, moved on every path that stores or drops
+// an entry (append, overwrite, compaction, replay and node removal), and each
+// entry is counted at EntryMemSize, the size raft charges the same entry. A
+// read never waits on a write's fsync. A closed store reports 0.
+//
+// Callers use a type assertion to check for support.
+type LogMemoryReporter interface {
+	// LogMemory returns the bytes of entries held for one replica.
+	LogMemory(shardID, replicaID uint64) uint64
+	// TotalLogMemory returns the bytes of entries held for every replica.
+	TotalLogMemory() uint64
+}
+
+// entryMemHeaderBytes is the fixed part of EntryMemSize: eight 8-byte fields
+// and a 4-byte command length, the header proto.Entry.Size counts.
+const entryMemHeaderBytes = 8*8 + 4
+
+// EntryMemSize returns the bytes LogMemoryReporter counts for e. It equals
+// proto.Entry.Size for the same entry, so the store's share and raft's
+// unapplied share are counted in one unit.
+func EntryMemSize(e *Entry) uint64 {
+	return entryMemHeaderBytes + uint64(len(e.Cmd))
+}
+
 // EpochAwareLogDB is an optional interface that LogDB implementations may
 // support to expose the minimum barrier encryption epoch across all live
 // WAL records. This is used by the snapshot pool to prevent premature
