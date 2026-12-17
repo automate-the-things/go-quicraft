@@ -41,13 +41,17 @@ directories written by v1.0.0-rc.1.
 Directories written by v1.0.0-rc.2 are the earliest the retention guarantee
 covers. From v1.0.0-rc.3 on, each candidate opens the data directories written
 by the candidate before it, so an upgrade from a previous candidate that is
-v1.0.0-rc.2 or later keeps its data directories. A candidate that changes a
-disk layout reads the old one; no disk layout is changed in place from
-v1.0.0-rc.2.
+v1.0.0-rc.2 or later keeps its data directories. v1.0.0 opens the directories
+of the last candidate in the same way. A candidate that changes a disk layout
+bumps that format's version and reads the old one; no disk layout is changed
+in place from v1.0.0-rc.2. The guarantee covers one step: to skip a
+candidate, upgrade through each skipped candidate in turn (a cold upgrade
+each, steps 2 to 6 below), or treat the upgrade as a wipe (step 5).
 
 Before v1.0.0-rc.1 the wire format was exact-match: two binaries built from
-different commits before it, or from different unreleased commits, may be mutually unreadable while both stamp the
-same version, so nothing refuses the skew for you. A rolling upgrade between
+different commits before it, or from different unreleased commits, may be
+mutually unreadable while both stamp the same version, so nothing refuses the
+skew for you. A rolling upgrade between
 such builds is not supported: a new node and an old node never exchange
 traffic, so a node that starts on the new build cannot re-sync from peers
 still on the old one.
@@ -59,8 +63,8 @@ A whole-cluster cold upgrade works at every boundary:
    an application-level backup taken after writes stopped, or an artifact from
    `Host.ExportSnapshot` that you have imported on a scratch host running the
    target version. `ExportSnapshot` exports the latest existing snapshot, which
-   can omit acknowledged writes, so take a snapshot of each shard (`Host.SyncRequestSnapshot`) after
-   writes stop and before exporting; and the target refuses an artifact with
+   can omit acknowledged writes, so take a snapshot of each shard
+   (`Host.SyncRequestSnapshot`) after writes stop and before exporting; and the target refuses an artifact with
    an older artifact layout, so an artifact that does not import on the target
    is no restore point. Do not delete any directory until every shard has a
    verified backup. If step 4 applies, a restore point is optional (see
@@ -69,8 +73,11 @@ A whole-cluster cold upgrade works at every boundary:
 3. Replace the binary on every node, and rebuild every consuming repository,
    from one commit.
 4. If the data directories were written by v1.0.0-rc.2 or a later candidate
-   and you upgrade to the candidate after it (never from v1.0.0-rc.1), they carry over (see also the
-   [notes by release](#upgrade-notes-by-release)): skip to step 6.
+   and you upgrade to the release right after it (the next candidate, or
+   v1.0.0 from the last candidate), they carry over (see also the
+   [notes by release](#upgrade-notes-by-release)): skip to step 6. If you
+   skip a candidate, run steps 2 to 6 once for each candidate in between, or
+   treat the upgrade as step 5.
 5. If the data directories were written by v1.0.0-rc.1 or an earlier build
    (this includes every upgrade from v1.0.0-rc.1 to v1.0.0-rc.2), and only
    once step 1 has a verified backup of every shard, wipe every node: delete its
@@ -116,7 +123,8 @@ this table summarises them.
 | Target | Data directories | What changes for an embedder |
 |---|---|---|
 | **Unreleased** | **wipe**, and replace every node's binary together (#456): `proto.Membership` fixed region grew 57 → 65 bytes in place (`WireVersion`), in the index-1 entry, config-change entries, snapshots and exported artifacts; `ConfigChange` gained `WireVersion` (fixed portion 60 bytes); the WAL snapshot record moved `0x0c` → `0x0e` (`0x0c` retired, replay fails with `ErrUnknownPayloadType`); `MessageBatch` header grew 24 → 32 bytes (`MaxBinVer`). An artifact exported by an earlier build is refused or misread: do not import it. New files `host.lock` and `host.identity` in `NodeHostDir` (#446), `LOCK` and `COMPACTED` in the WAL directory (#446, #452). | API freeze (#445): `pkg/crypto` is deleted (use `pkg/seal`); `shamir.Share`, `Split`, `Combine`, `CombineUnverified` and `IntegrityError` are removed (use `ProtectedShare`, `SplitProtected` or `SplitBytes`, `CombineProtected` or `CombineBytes`) and `VerifyShare` takes `*ProtectedShare`; `waldb.Options.MaxBatchSize` and `EventListener.OnCampaignSkipped` are removed; `Host.DiagPipelineState`, `DiagRaftState`, `DiagRemotes` and `DiagShardGates` return typed structs; `Config.MaxSessionsPerClient` is `MaxResponsesPerSession`; `SyncRequestDeleteNode` is `SyncRequestRemoveNode`; the `Get` prefix is dropped from the `Host` accessors (`GetLeaderID` is `LeaderID`, `GetNoOPSession` is `NoOPSession`, and so on). go-enclave is v0.9.0-alpha (#396): `*enclave.Memory` is gone (use `enclave.ByteAccess`), `*enclave.Sealed`, `*enclave.Sealer` and `*enclave.Allocator` are the interfaces `enclave.Sealed`, `enclave.Sealer` and `enclave.Allocator`, and `Freeze` is the `enclave.Freezer` capability reached with `enclave.As`. Run-time breaks: a second opener of a data directory fails with `ErrDirLocked`, and a start under another `DeploymentID` with `ErrHostIdentityMismatch` (#446); a replica whose session settings disagree with the shard's committed policy is refused with `ErrSessionPolicyMismatch` (#451). A passphrase-sealed root key with no KDF version byte in its metadata, or an unknown one, is refused with `ErrKDFUnsupportedVersion` instead of unsealing under the strategy's own KDF, and one with an empty `Strategy` field with `ErrStrategyMismatch`: wipe and reseal (#469, #473). A WAL bootstrap record without the `DataDir` field is refused with `ErrTruncatedBootstrapRecord`: wipe and re-sync (#473). `logdb.Bootstrap.DataDirRecorded` and `waldb.ErrBootstrapDataDirProvenance` are removed, and a third-party LogDB backend must persist `DataDir` in every bootstrap record (#482). Added `Host.ReloadMTLS` (#453) and the `UpdateWireVersion` config change (type 5, #456). |
-| **1.0.0-rc.1** | **wipe**: data directories from before v1.0.0-rc.1, and those written by v1.0.0-rc.1 itself, are wiped and re-synced, not carried over. The upgrade guarantee starts at v1.0.0-rc.2: from it, each candidate opens the data directories of the candidate before it (see [Upgrade path](#upgrade-path)). | The wire and disk formats are cut once at this candidate; from it, every release that changes the wire layout bumps the wire version. |
+| **1.0.0-rc.2** | **wipe**: v1.0.0-rc.2 does not open data directories written by v1.0.0-rc.1 or any earlier build; they are wiped and re-synced. Directories v1.0.0-rc.2 writes are the first the upgrade guarantee covers: each later candidate, and v1.0.0, opens the data directories of the candidate before it (see [Upgrade path](#upgrade-path)). | From v1.0.0-rc.2 no disk layout changes in place; a layout change bumps that format's version with a decoder for the old one. |
+| **1.0.0-rc.1** | **wipe**: data directories from any earlier build are wiped and re-synced, not carried over. | The wire and disk formats are cut once at this candidate; from it, every release that changes the wire layout bumps the wire version. |
 | **0.21.0-rc.2** | carry over from 0.21.0-rc.1; no format changed | Run-time break: while a shard's barrier is sealed, `Propose`, `ProposeWithSession`, the session calls, the membership changes, `ReadIndex`/`SyncRead`, `StaleRead`, `FollowerRead`, `StaleReadBuf`, `RequestSnapshot` and `ExecuteOnLeader` return `ErrBarrierSealed` up front, so a health, seal-status or unseal path that reads a shard under the sealed barrier must use `Host.IsSealed()`, `Host.HealthCheck()` and the unseal material instead. Added `Config.MaxClockDrift`. |
 | **0.21.0-rc.1** | carry over from 0.20.0; no format changed | Run-time break: `ShardInfo.Replicas` on the leader now lists observers and witnesses as well as voters, each with a `ReplicaProgress.Role` (`ReplicaRoleVoter`, `ReplicaRoleObserver`, `ReplicaRoleWitness`). Code doing quorum or health arithmetic over it must filter on `Role`. `Host.ExecuteOnLeader` adds message types `LeaderExec` (28) and `LeaderExecResp` (29), which a 0.20.0 node does not know: replace every node before calling it. |
 | **0.20.0** | carry over from 0.19.0; no format changed | go-enclave is v0.8.0-alpha: `MemoryEnclave.Open`, `OpenString` and `NewMemoryEnclaveFromString` are gone (read inside `WithBytes`; construct with `NewMemoryEnclave`), `EqualTo` returns `(bool, error)` and `SealedEnclave.Destroy` returns an error. `shamir.ProtectedShare.Value` is removed: read the value inside `WithValue`. `WithShardBarriers` now combines with `WithoutEncryption`, so `ErrAtRestEncryptionConflict` is only `WithoutEncryption` with `WithBarrier`; `StartShard` refuses a sealed per-shard barrier with `ErrBarrierSealed`. |
