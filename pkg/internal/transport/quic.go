@@ -2173,6 +2173,14 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 
 	snapStart := time.Now()
 
+	// A partition that let snapshots through would not be a partition: a
+	// follower cut off from its leader must fall behind, which is the whole
+	// point of the catch-up tests. Reported as a stream error rather than a
+	// silent success so the sender retries, which is what an interrupted
+	// transfer looks like. Compiled away in a normal build.
+	if netFaultEnabled && netFaultDrop(meta.ShardID, meta.From, meta.ReplicaID) {
+		return ErrStreamClosed
+	}
 	target, err := t.reg.Resolve(meta.ShardID, meta.ReplicaID)
 	if err != nil {
 		return err

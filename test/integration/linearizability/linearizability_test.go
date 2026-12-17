@@ -244,12 +244,17 @@ func kvSpec() porcupine.NondeterministicModel {
 
 // opRecord is one client operation as observed from outside the cluster.
 type opRecord struct {
-	id          int
-	clientID    int
-	input       kvInput
-	output      kvOutput
-	callSeq     int64
-	returnSeq   int64
+	id        int
+	clientID  int
+	input     kvInput
+	output    kvOutput
+	callSeq   int64
+	returnSeq int64
+	// endSeq stamps when the call returned to the client, determinate or
+	// not; zero while it has not returned. events() ignores it: an
+	// indeterminate call stays open to the end of the history for the model,
+	// but a fault phase that began after it returned did not span it.
+	endSeq      int64
 	determinate bool
 	err         error
 }
@@ -343,15 +348,19 @@ func (r *opRecorder) finish(rec *opRecord, output kvOutput) {
 	r.seq++
 	rec.output = output
 	rec.returnSeq = r.seq
+	rec.endSeq = r.seq
 	rec.determinate = true
 	r.done.Add(1)
 }
 
 // indeterminate records an operation whose outcome is unknown. The record
-// stays in the history; events() emits its return at the very end.
+// stays in the history; events() emits its return at the very end, while
+// endSeq records when the call actually returned to the client.
 func (r *opRecorder) indeterminate(rec *opRecord, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.seq++
+	rec.endSeq = r.seq
 	rec.err = err
 	rec.determinate = false
 	if err == nil {
