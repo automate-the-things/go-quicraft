@@ -362,8 +362,10 @@ jobs:
   # rolling-upgrade-proof), through the same Makefile target as ci.yml, from
   # the release candidate before the tag being released. previous-candidate.sh
   # names it from the tags, so the checkout fetches them all (fetch-depth 0);
-  # it fails when there is none, so the gate never skips. The tag reaches the
-  # shell and make only as environment data.
+  # it fails when there is none, so the gate never skips for a candidate or a
+  # full release. An -alpha tag passes the job without the test: the alpha
+  # line does not support rolling upgrades. The tag reaches the shell and make
+  # only as environment data.
   upgrade:
     name: Gate - rolling upgrade from the previous release candidate
     runs-on: ubuntu-latest
@@ -389,6 +391,14 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # The alpha line does not support rolling upgrades: an alpha
+          # release has no candidate to upgrade from and is not blocked on
+          # one. Release candidates and full releases never skip.
+          case "$TAG" in
+            *-alpha)
+              echo "$TAG is an alpha release; the alpha line does not support rolling upgrades, so there is no upgrade to test"
+              exit 0 ;;
+          esac
           UPGRADE_FROM="$(test/upgrade/previous-candidate.sh "$TAG")"
           export UPGRADE_FROM
           echo "Upgrading from $UPGRADE_FROM to $TAG"

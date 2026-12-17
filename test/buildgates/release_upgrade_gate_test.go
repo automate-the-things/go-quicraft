@@ -32,7 +32,7 @@ func TestReleaseUpgradeGateRunsBeforeReleaseBody(t *testing.T) {
 	if def == "" {
 		t.Fatal("Makefile defines no release-upgrade-gate")
 	}
-	for _, need := range []string{"test/upgrade/previous-candidate.sh", "PREVIOUS_CANDIDATE_TAGS=refs/release-baseline", "test-upgrade", "Nothing has been written"} {
+	for _, need := range []string{"test/upgrade/previous-candidate.sh", "PREVIOUS_CANDIDATE_TAGS=refs/release-baseline", "test-upgrade", "verify-tag", "quicraft-release-upgrade-tested", "Nothing has been written"} {
 		if !strings.Contains(def, need) {
 			t.Errorf("release-upgrade-gate does not contain %q:\n%s", need, def)
 		}
@@ -180,19 +180,21 @@ func (f *releaseFixture) pushUpgradeBaseline() {
 	}
 }
 
-// requireUpgradeFrom checks, in the output of make release-candidate, the ref
-// the upgrade gate handed make test-upgrade: the fixture's stub
-// test/upgrade/build.sh prints it as UPGRADE_FIXTURE_FROM=<ref>. It must be
-// upgradeFromRC in the release remote's fetched tags, never a decoy.
+// requireUpgradeFrom checks, in the output of make release-candidate, the
+// release the upgrade gate chose and what it handed make test-upgrade: the
+// fixture's stub test/upgrade/build.sh prints it as UPGRADE_FIXTURE_FROM=<ref>.
+// The gate must choose upgradeFromRC from the release remote's fetched tags,
+// never a decoy, and hand on only the commit its verified tag names.
 func requireUpgradeFrom(t *testing.T, out string) {
 	t.Helper()
-	want := "UPGRADE_FIXTURE_FROM=refs/release-baseline/" + upgradeFromRC + "\n"
-	if !strings.Contains(out, want) {
-		t.Errorf("make test-upgrade did not receive refs/release-baseline/%s (want %q):\n%s", upgradeFromRC, want, out)
+	m := regexp.MustCompile(`release-upgrade-gate: upgrading from (\S+) \(([0-9a-f]{40,64}), signed tag verified`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("release-candidate's upgrade gate did not report the release it upgrades from:\n%s", out)
 	}
-	for _, decoy := range upgradeDecoys {
-		if strings.Contains(out, "UPGRADE_FIXTURE_FROM=refs/release-baseline/"+decoy+"\n") {
-			t.Errorf("make test-upgrade received the decoy %s, which is not a release candidate:\n%s", decoy, out)
-		}
+	if m[1] != upgradeFromRC {
+		t.Errorf("the upgrade gate chose %s, want %s; a plain or alpha decoy is never chosen:\n%s", m[1], upgradeFromRC, out)
+	}
+	if want := "UPGRADE_FIXTURE_FROM=" + m[2] + "\n"; !strings.Contains(out, want) {
+		t.Errorf("make test-upgrade did not receive the verified commit of %s (want %q):\n%s", upgradeFromRC, want, out)
 	}
 }

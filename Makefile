@@ -2278,6 +2278,9 @@ export GOWORK=off
 # (empty) and turns pruning off, as release-wire-gate's fetches do, so a
 # configured remote.<name>.fetch mapping cannot move or delete a local ref.
 #
+# In release-candidate (REL_UPGRADE_GATE), the release commit is written only
+# on top of the main commit release-upgrade-gate recorded as tested.
+#
 # The write, verify, push and read-back steps run as one shell, so the object
 # IDs resolved after the writes are the ones verified, pushed and compared.
 #
@@ -2330,6 +2333,7 @@ local_main="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" && remote_
 test "$$local_main" = "$$remote_main" || { echo "ERROR: the local main $$local_main is not $$REL_REMOTE's main $$remote_main. A release is cut from the main the remote holds, which landed through a PR and passed its CI; publishing a local commit the remote does not hold would put it on main untested. Bring the local main to $$REL_REMOTE's main and run the release again. Nothing has been written."; exit 1; }
 @url="$$(git remote get-url "$$REL_REMOTE")" && base="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" || { echo "ERROR: could not resolve $$REL_REMOTE's URL or main before writing anything"; exit 1; }; \
 relgit() { printf '%s\n' "$$REL_GIT $$*"; $$REL_GIT "$$@"; }; \
+if [ -n "$$REL_UPGRADE_GATE" ]; then tested="$$(cat "$$(git rev-parse --git-path quicraft-release-upgrade-tested)" 2>/dev/null)"; test -n "$$tested" && test "$$base" = "$$tested" || { echo "ERROR: main $$base is not the commit the upgrade gate tested ($${tested:-none recorded}). Refusing to publish a commit the upgrade test did not pass on. Nothing has been written."; exit 1; }; fi; \
 cmod=contrib/dragonboat/go.mod; \
 printf '%s\n' "$${REL_VERSION#v}" > VERSION || exit 1; \
 $(release-contrib-pin) "$$cmod" > "$$cmod.release" && mv "$$cmod.release" "$$cmod" || { rm -f "$$cmod.release"; echo "ERROR: could not pin $$cmod to $$REL_VERSION. Nothing has been committed. Reset with: git checkout -- VERSION $$cmod"; exit 1; }; \
@@ -2415,18 +2419,46 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 # VERSION or pushes anything. test/upgrade/previous-candidate.sh picks the
 # release to upgrade from among the release remote's tags as release-wire-gate
 # fetched them into refs/release-baseline/ (PREVIOUS_CANDIDATE_TAGS), never a
-# local-only tag: the newest vX.Y.Z, -rc.N or -alpha tag ordering below
-# $$REL_VERSION at a commit other than HEAD. The ref reaches test-upgrade as
-# environment data (UPGRADE_FROM), never as recipe text, and the sub-make runs
-# without MAKEFLAGS, so a caller's command-line UPGRADE_FROM cannot replace it.
-# No earlier tag, or a failing upgrade test, refuses; nothing skips the gate.
-# release.yml's upgrade job runs the same test again before Publish. An empty
-# or unresolved $$REL_REMOTE, or a $$REL_VERSION not of the target's form, is
-# left to release-body, which refuses it.
+# local-only tag: the newest vX.Y.Z-rc.N tag ordering below $$REL_VERSION at a
+# commit other than HEAD. No earlier tag, or a failing upgrade test, refuses;
+# nothing skips the gate. release.yml's upgrade job runs the same test again
+# before Publish. An empty or unresolved $$REL_REMOTE, or a $$REL_VERSION not
+# of the target's form, is left to release-body, which refuses it.
+#
+# The test builds and runs the chosen release, so it is authenticated first,
+# as release-body authenticates its own tags: it must be an annotated tag
+# object of a commit, named $$from inside the object (a signed tag pushed
+# under another candidate's name refuses), whose tagger is a principal in
+# $$REL_SIGNERS and whose SSH signature verifies against a key that file lists
+# for that principal alone (OpenPGP and X.509 verification disabled). Only the
+# commit the verified tag object names reaches test-upgrade, as environment
+# data (UPGRADE_FROM), never as recipe text; the sub-make runs without
+# MAKEFLAGS, so a caller's command-line UPGRADE_FROM cannot replace it.
+#
+# The test builds the new side from the working tree, so the gate runs only on
+# a clean main and records the commit it tested in the git directory
+# (quicraft-release-upgrade-tested). It refuses if main, the branch or the
+# tree changed while the test ran, and release-body (REL_UPGRADE_GATE) writes
+# the release commit only on top of that recorded commit, so the candidate
+# published is the commit the upgrade test passed on.
 release-upgrade-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 && printf '%s\n' "$$REL_VERSION" | grep -Eq -- "$$REL_PATTERN"; then \
+	tested_file="$$(git rev-parse --git-path quicraft-release-upgrade-tested)" && rm -f "$$tested_file" || { echo "ERROR: could not clear the upgrade gate's record of the tested commit. Nothing has been written."; exit 1; }; \
+	test "$$(git rev-parse --abbrev-ref HEAD)" = main && test -z "$$(git status --porcelain)" || { echo "ERROR: the upgrade test runs on a clean main, the commit the release publishes; you are on $$(git rev-parse --abbrev-ref HEAD) or the working tree is not clean. Nothing has been written."; exit 1; }; \
+	tested="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" || { echo "ERROR: could not resolve main before the upgrade test. Nothing has been written."; exit 1; }; \
 	from="$$(PREVIOUS_CANDIDATE_TAGS=refs/release-baseline bash test/upgrade/previous-candidate.sh "$$REL_VERSION" HEAD)" || { echo "ERROR: could not choose the release to upgrade from: $$REL_REMOTE advertises no release tag ordering below $$REL_VERSION at a commit other than HEAD. Refusing to continue: the upgrade test never skips. Nothing has been written."; exit 1; }; \
-	echo "release-upgrade-gate: upgrading from $$from ($$REL_REMOTE) to HEAD"; \
-	env -u MAKEFLAGS -u MFLAGS -u MAKEOVERRIDES UPGRADE_FROM="refs/release-baseline/$$from" $(MAKE) --no-print-directory test-upgrade || { echo "ERROR: the upgrade test from $$from failed. Refusing to continue. Nothing has been written."; exit 1; }; \
+	test -f "$$REL_SIGNERS" && test -r "$$REL_SIGNERS" || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the allowed-signers file $$REL_SIGNERS is missing or unreadable. Refusing to build or run it. Nothing has been written."; exit 1; }; \
+	tagobj="$$(git rev-parse --verify -q "refs/release-baseline/$$from")" && test "$$(git cat-file -t "$$tagobj")" = tag || { echo "ERROR: could not authenticate the release to upgrade from, $$from: $$REL_REMOTE's tag is not an annotated tag object, so it carries no signature. Refusing to build or run it. Nothing has been written."; exit 1; }; \
+	git cat-file tag "$$tagobj" | awk -v n="tag $$from" 'NR == 2 { b = ($$0 == "type commit") } NR == 3 { c = ($$0 == n) } END { exit !(b && c) }' || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the tag object $$tagobj is not a tag of a commit named $$from. Refusing to build or run it. Nothing has been written."; exit 1; }; \
+	tagger="$$(git for-each-ref --format='%(taggeremail)' "refs/release-baseline/$$from" | tr -d '<>')"; \
+	pinned="$$(mktemp)" || exit 1; trap 'rm -f "$$pinned"' EXIT; \
+	awk -v who="$$tagger" '/^[[:space:]]*(\#|$$)/ { next } { n = split($$1, p, ","); for (i = 1; i <= n; i++) if (p[i] == who) { print; next } }' "$$REL_SIGNERS" > "$$pinned" || exit 1; \
+	test -n "$$tagger" && test -s "$$pinned" || { echo "ERROR: could not authenticate the release to upgrade from, $$from: its tagger <$$tagger> is not a principal in $$REL_SIGNERS. Refusing to build or run it. Nothing has been written."; exit 1; }; \
+	git -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false -c gpg.ssh.allowedSignersFile="$$pinned" verify-tag "$$tagobj" >/dev/null 2>&1 || { echo "ERROR: could not authenticate the release to upgrade from, $$from: its signature does not verify against a key $$REL_SIGNERS lists for <$$tagger>. Refusing to build or run it. Nothing has been written."; exit 1; }; \
+	fromcommit="$$(git rev-parse --verify -q "$$tagobj^{commit}")" || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the verified tag does not peel to a commit. Nothing has been written."; exit 1; }; \
+	echo "release-upgrade-gate: upgrading from $$from ($$fromcommit, signed tag verified against $$REL_SIGNERS) to main ($$tested)"; \
+	env -u MAKEFLAGS -u MFLAGS -u MAKEOVERRIDES UPGRADE_FROM="$$fromcommit" $(MAKE) --no-print-directory test-upgrade || { echo "ERROR: the upgrade test from $$from failed. Refusing to continue. Nothing has been written."; exit 1; }; \
+	test "$$(git rev-parse --abbrev-ref HEAD)" = main && test "$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" = "$$tested" && test -z "$$(git status --porcelain)" || { echo "ERROR: main, the branch or the working tree changed while the upgrade test ran: main is $$(git rev-parse --verify -q 'refs/heads/main^{commit}'), not the commit the upgrade gate tested ($$tested). Refusing to continue. Nothing has been written."; exit 1; }; \
+	printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; \
 	fi
 
 release-alpha: export override REL_VERSION := $(if $(filter command line,$(origin VERSION)),$(value VERSION),)
@@ -2462,6 +2494,7 @@ release-candidate: export override REL_SIGNERS := $(value RELEASE_ALLOWED_SIGNER
 release-candidate: export override REL_TARGET  := release-candidate
 release-candidate: export override REL_FORM    := vX.Y.Z-rc.N
 release-candidate: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$$
+release-candidate: export override REL_UPGRADE_GATE := 1
 release-candidate:
 	$(release-wire-gate)
 	$(release-upgrade-gate)

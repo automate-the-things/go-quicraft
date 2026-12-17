@@ -4,8 +4,13 @@
   (`make test-upgrade`) after the wire gate and before it writes VERSION or
   pushes anything, upgrading from the release remote's previous release
   candidate; a failing selector or upgrade test refuses and nothing is written.
-  The release workflow's upgrade job runs the same test again before it
-  publishes.
+  The candidate it upgrades from is authenticated before it is built or run:
+  an annotated tag of that name, signed by a key `RELEASE_ALLOWED_SIGNERS`
+  lists for its tagger. The gate runs on a clean main and the release commit
+  is written only on top of the commit it tested. The release workflow's
+  upgrade job runs the same test again before it publishes; an `-alpha` tag
+  passes it without the test, since the alpha line does not support rolling
+  upgrades.
 - ci: `test/upgrade/previous-candidate.sh <tag> [<commit>]` names the release
   candidate to upgrade from: the newest earlier `vX.Y.Z-rc.N` tag in semver
   precedence (not text order) at another commit. Plain `vX.Y.Z` and
