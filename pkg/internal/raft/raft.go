@@ -596,7 +596,7 @@ type raft struct {
 
 	// resolveStaleConfig folds the committed configuration tail this replica
 	// recovered with into the membership and reports whether the configuration
-	// is now current. Set by NewPeer; see Peer.staleConfigThrough.
+	// is now current. Set by NewPeer; see Peer.resolveStaleStartupConfig.
 	//
 	// It is NIL on a bare raft, which is the correct answer there rather than a
 	// missing check: membership under config-in-log is owned by the Peer, and a
