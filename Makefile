@@ -2311,9 +2311,12 @@ test $$rc -eq 0 || { echo "ERROR: RELEASE_GIT reported a successful push, but $$
 echo "Released $$REL_VERSION (signed, annotated; root, test/performance and contrib/dragonboat tags pushed atomically and read back from $$url)"
 endef
 
-# release-wire-gate runs scripts/check-wire-version.sh against the newest
-# non-alpha v* tag the release remote $$REL_REMOTE advertises, before release
-# and release-candidate write anything. The remote's v* tags are fetched into
+# release-wire-gate runs scripts/check-wire-version.sh and then
+# scripts/check-disk-format.sh (the persisted disk layouts, judged for the
+# version being released, $$REL_VERSION) against the newest non-alpha v* tag
+# the release remote $$REL_REMOTE advertises, before release and
+# release-candidate write anything. The disk gate is skipped only in a tree
+# holding neither the script nor pkg/proto/testdata/golden/. The remote's v* tags are fetched into
 # refs/release-baseline/ and the baseline is chosen from that namespace only,
 # so a local-only tag (even one sorting higher) is never the baseline, and a
 # --no-tags or single-branch clone does not skip the gate. Both fetches turn
@@ -2337,7 +2340,9 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 	if [ -z "$$tag" ] && [ -e pkg/proto/testdata/wire_layout.golden ]; then echo "ERROR: $$REL_REMOTE advertises no non-alpha v* release tag to use as the wire version baseline, but this tree holds pkg/proto/testdata/wire_layout.golden, so it has a wire layout to protect. Refusing to continue: push the baseline release tag to $$REL_REMOTE first. Nothing has been written."; exit 1; \
 	elif [ -z "$$tag" ]; then echo "check-wire-version: no non-alpha v* release tag yet; skipping the wire version gate"; \
 	else git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --no-prune --no-prune-tags "$$REL_REMOTE" "refs/tags/$$tag:refs/tags/$$tag" || { echo "ERROR: could not fetch the wire version baseline tag $$tag from $$REL_REMOTE into refs/tags/$$tag (a local tag of that name that differs from the remote's refuses). Nothing has been written."; exit 1; }; \
-	bash scripts/check-wire-version.sh "$$tag"; fi; \
+	bash scripts/check-wire-version.sh "$$tag"; \
+	if [ -e scripts/check-disk-format.sh ] || [ -d pkg/proto/testdata/golden ]; then bash scripts/check-disk-format.sh "$$tag" "$$REL_VERSION"; \
+	else echo "check-disk-format: no disk layout fixtures in this tree; skipping the disk format gate"; fi; fi; \
 	fi
 
 release-alpha: export override REL_VERSION := $(if $(filter command line,$(origin VERSION)),$(value VERSION),)
