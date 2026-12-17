@@ -490,6 +490,12 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 				!strings.Contains(cond, "needs.preflight.outputs.docs_only != 'true'") {
 				t.Errorf("job %q is tagged clusterproof in %s but its `if:` does not test clusterproof and docs_only", j, gateJobName)
 			}
+		case "openraft":
+			// LOCAL (#1506): the openraft-tls job skips on a pull request
+			// when no changed file matches OPENRAFT_PATTERN.
+			if !strings.Contains(cond, "needs.preflight.outputs.openraft == 'true'") {
+				t.Errorf("job %q is tagged openraft in %s but its `if:` does not test openraft", j, gateJobName)
+			}
 		case "suites":
 			// LOCAL (CI wave 1): the job runs on a full-tier half OR the
 			// clusterproof half, and each suite step carries its own half.
@@ -505,7 +511,16 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 				!strings.Contains(cp, "needs.preflight.outputs.docs_only != 'true'") || strings.Contains(cp, "ci:full") {
 				t.Errorf("job %q's clusterproof half %q does not test clusterproof and docs_only, or reads ci:full", j, cp)
 			}
-			for id, half := range map[string]string{"errfs": full, "zero-rtt": full, "modules": full, "clusterproof": cp} {
+			// LOCAL (#1465): the path half selects on clusterproof or
+			// nextwire; the clusterproof step keeps the clusterproof term
+			// alone, and the nextwire step runs on the full tier or the
+			// nextwire term.
+			if !strings.Contains(cp, pathSuitesSelection) {
+				t.Errorf("job %q's path half %q does not select on %s (#1465)", j, cp, pathSuitesSelection)
+			}
+			cpStep := strings.Replace(cp, pathSuitesSelection, "needs.preflight.outputs.clusterproof == 'true'", 1)
+			nwStep := "(" + full + ") || (" + strings.Replace(cp, pathSuitesSelection, "needs.preflight.outputs.nextwire == 'true'", 1) + ")"
+			for id, half := range map[string]string{"errfs": full, "zero-rtt": full, "modules": full, "clusterproof": cpStep, "nextwire": nwStep} {
 				want := "        id: " + id + "\n        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && " + half + " }}\n"
 				if !strings.Contains(job, want) {
 					t.Errorf("job %q has no %s step under its old job's condition; want:\n%s", j, id, want)
@@ -542,6 +557,10 @@ func TestCIGateTiersMatchTheJobs(t *testing.T) {
 
 // splitSuitesCondition splits a `suites` job's `(<full>) || (<clusterproof>)`
 // condition (LOCAL, CI wave 1) into its two halves.
+// pathSuitesSelection is the toolchain-suites path half's selection term:
+// the cluster proof's paths or the mixed-version test's (LOCAL #1465).
+const pathSuitesSelection = "(needs.preflight.outputs.clusterproof == 'true' || needs.preflight.outputs.nextwire == 'true')"
+
 func splitSuitesCondition(cond string) (full, cp string, ok bool) {
 	const sep = ") || ("
 	if !strings.HasPrefix(cond, "(") || !strings.HasSuffix(cond, ")") || strings.Count(cond, sep) != 1 {
