@@ -18,6 +18,7 @@ import (
 	"crypto/fips140"
 	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"io"
 	"math/big"
@@ -252,5 +253,104 @@ func TestCRLIssuerCoverage_CrossSignedIssuer(t *testing.T) {
 		t.Fatalf("ReloadCRLs: %v", err)
 	}
 	requireVerdict(t, c, leafB, false, nil)
+	requireVerdict(t, c, revokedB, true, nil)
+}
+
+// sameKeyCA returns a self-signed CA under a subject name distinct from
+// base's but holding base's key, so a signature check alone cannot tell
+// which of the two issued a certificate or a CRL.
+func sameKeyCA(t *testing.T, base *testCA, org string) *testCA {
+	t.Helper()
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(3),
+		Subject:               pkix.Name{Organization: []string{org}},
+		NotBefore:             time.Now().Add(-time.Minute),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &base.key.PublicKey, base.key)
+	if err != nil {
+		t.Fatalf("create same-key CA: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse same-key CA: %v", err)
+	}
+	return &testCA{key: base.key, cert: cert}
+}
+
+// requireHandshakeAndEstablished asserts the same verdict from both the
+// handshake lookup under the checker's trusted set and the established-session
+// lookup the sweep runs.
+func requireHandshakeAndEstablished(t *testing.T, c *Checker, leaf *x509.Certificate, wantErr error) {
+	t.Helper()
+	for name, check := range map[string]func(*x509.Certificate) (bool, error){
+		"IsRevokedUnder":       func(l *x509.Certificate) (bool, error) { return c.IsRevokedUnder(l, c.issuerSet()) },
+		"IsRevokedEstablished": c.IsRevokedEstablished,
+	} {
+		revoked, err := check(leaf)
+		if revoked {
+			t.Fatalf("%s(serial %x): revoked = true, want false (err %v)", name, leaf.SerialNumber, err)
+		}
+		switch {
+		case wantErr == nil && err != nil:
+			t.Fatalf("%s(serial %x): unexpected error %v", name, leaf.SerialNumber, err)
+		case wantErr != nil && !errors.Is(err, wantErr):
+			t.Fatalf("%s(serial %x): error = %v, want %v", name, leaf.SerialNumber, err, wantErr)
+		}
+	}
+}
+
+// TestCRLIssuerCoverage_SharedKeyIssuerChosenByName pins that the issuer of a
+// leaf and the signer of a CRL are chosen by subject name and key together.
+// Two CAs that share a key but not a name must not stand in for each other:
+// reordering the bundle so the other CA comes first neither strips a healthy
+// leaf of its issuer's CRL coverage nor lends that CRL to the other CA.
+func TestCRLIssuerCoverage_SharedKeyIssuerChosenByName(t *testing.T) {
+	caA := newTestCA(t)
+	caB := sameKeyCA(t, caA, "Shared Key CA")
+	leafA := caA.issueLeaf(t, coverageLeafA)
+	leafB := caB.issueLeaf(t, coverageLeafB)
+	if leafA.CheckSignatureFrom(caB.cert) != nil {
+		t.Fatal("setup: B's key must verify A's leaf")
+	}
+	aPath := writeCRLFile(t, t.TempDir(), "a.crl", caA.createCRL(t))
+	c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{aPath}}, caA.cert)
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("ReloadCRLs: %v", err)
+	}
+	requireHandshakeAndEstablished(t, c, leafA, nil)
+
+	c.SetIssuers(caB.cert, caA.cert)
+	requireHandshakeAndEstablished(t, c, leafA, nil)
+	requireHandshakeAndEstablished(t, c, leafB, ErrNoCRLForIssuer)
+
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("ReloadCRLs after the bundle reorder: %v", err)
+	}
+	requireHandshakeAndEstablished(t, c, leafA, nil)
+	requireHandshakeAndEstablished(t, c, leafB, ErrNoCRLForIssuer)
+}
+
+// TestCRLIssuerCoverage_CrossSignedCopyAfterReload pins that coverage compares
+// issuers by subject and key, not by identity: the CRL signer is recorded as
+// B's self-signed certificate, and a later bundle that holds only a
+// cross-signed copy of B still covers B's leaves.
+func TestCRLIssuerCoverage_CrossSignedCopyAfterReload(t *testing.T) {
+	caA, caB := newTestCA(t), newTestCA(t)
+	crossB := crossSigned(t, caB, caA)
+	leafB := caB.issueLeaf(t, coverageLeafB)
+	revokedB := caB.issueLeaf(t, coverageRevokedB)
+	dir := t.TempDir()
+	aPath := writeCRLFile(t, dir, "a.crl", caA.createCRL(t))
+	bPath := writeCRLFile(t, dir, "b.crl", caB.createCRL(t, coverageRevokedB))
+	c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{aPath, bPath}}, caA.cert, caB.cert)
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("ReloadCRLs: %v", err)
+	}
+	c.SetIssuers(caA.cert, crossB)
+	requireHandshakeAndEstablished(t, c, leafB, nil)
 	requireVerdict(t, c, revokedB, true, nil)
 }
