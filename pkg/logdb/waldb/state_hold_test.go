@@ -55,13 +55,17 @@ func TestReplay_RC2StateRecordReadsAsNoHold(t *testing.T) {
 
 	db := openStateHoldWAL(t, dir)
 	want := goldenWALState()
-	want.LogHold = 0
-	if got := readGoldenNodeState(t, db); got != want {
+	want.LogHoldIndex, want.LogHoldTerm, want.LogHoldCause = 0, 0, 0
+	got := readGoldenNodeState(t, db)
+	if got != want {
 		t.Fatalf("rc.2 state replayed as %+v, want %+v", got, want)
+	}
+	if got.LogHoldIndex != 0 || got.LogHoldTerm != 0 || got.LogHoldCause != 0 {
+		t.Fatalf("rc.2 state replayed with a log hold %+v, want none", got)
 	}
 
 	held := want
-	held.LogHold = 41
+	held.LogHoldIndex, held.LogHoldTerm, held.LogHoldCause = 41, 6, 2
 	if err := db.SaveNodeState(goldenKey.ShardID, goldenKey.ReplicaID, held); err != nil {
 		t.Fatalf("SaveNodeState: %v", err)
 	}
@@ -81,8 +85,9 @@ func TestReplay_RC2StateRecordReadsAsNoHold(t *testing.T) {
 }
 
 // TestReplay_StateRecordWrongSizeRefused checks that each state payload type
-// accepts only its own length: a 48-byte 0x0f record and a 56-byte 0x0d
-// record are both corruption.
+// accepts only its own length: a 0x0f record of 48 bytes (rc.2 length) or
+// 56 bytes (its earlier one-field form), and a 0x0d record of 56 or 72 bytes,
+// are all corruption.
 func TestReplay_StateRecordWrongSizeRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -90,7 +95,9 @@ func TestReplay_StateRecordWrongSizeRefused(t *testing.T) {
 		size int
 	}{
 		{"current type with rc.2 length", 0x0f, 48},
-		{"rc.2 type with current length", 0x0d, 56},
+		{"current type with single-field hold length", 0x0f, 56},
+		{"rc.2 type with single-field hold length", 0x0d, 56},
+		{"rc.2 type with current length", 0x0d, 72},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := make([]byte, 1+tc.size)

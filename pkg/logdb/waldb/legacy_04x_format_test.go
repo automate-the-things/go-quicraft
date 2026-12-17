@@ -426,7 +426,7 @@ func TestPayloadTypesAreThePublishedBytes(t *testing.T) {
 		// moved to 0x0d, retired below. WALs written before are refused with
 		// ErrUnknownPayloadType and re-synced from peers (pre-v1 rule).
 		// rc.2 wrote 0x0d; it stays published and readable (as no log hold)
-		// beside 0x0f, the record that gained LogHold.
+		// beside 0x0f, the record that gained the log hold.
 		{"payloadTypeStateRC2", payloadTypeStateRC2, 0x0d},
 		{"payloadTypeState", payloadTypeState, 0x0f},
 		{"payloadTypeBootstrap", payloadTypeBootstrap, 0x04},

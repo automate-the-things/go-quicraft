@@ -637,8 +637,9 @@ func (lr *LogReader) PersistBootstrap(entries []proto.Entry, state proto.State) 
 		if err := lr.logdb.SaveState([]Update{{
 			ShardID:   lr.shardID,
 			ReplicaID: lr.replicaID,
-			State:     State{Term: state.Term, Vote: state.Vote, Commit: state.Commit, VoteWindow: state.VoteWindow, LogHold: state.LogHold},
-			Entries:   dbEntries,
+			State: State{Term: state.Term, Vote: state.Vote, Commit: state.Commit, VoteWindow: state.VoteWindow,
+				LogHoldIndex: state.LogHoldIndex, LogHoldTerm: state.LogHoldTerm, LogHoldCause: state.LogHoldCause},
+			Entries: dbEntries,
 		}}); err != nil {
 			return err
 		}

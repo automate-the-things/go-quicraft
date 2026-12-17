@@ -237,8 +237,8 @@ func TestGoldenRecordState(t *testing.T) {
 	if !ok || got != in {
 		t.Fatalf("replayed state = %+v (present %v), want %+v", got, ok, in)
 	}
-	if got.LogHold != 0 {
-		t.Fatalf("rc.2 state replayed with LogHold %d, want 0 (no hold)", got.LogHold)
+	if got.LogHoldIndex != 0 || got.LogHoldTerm != 0 || got.LogHoldCause != 0 {
+		t.Fatalf("rc.2 state replayed with a log hold %+v, want none", got)
 	}
 	checkReencoded(t, "record-state.bin", goldenWALRecord(t, payloadTypeStateRC2, saveGoldenStateRC2(got)))
 }
@@ -246,17 +246,20 @@ func TestGoldenRecordState(t *testing.T) {
 // goldenWALStateLogHold is goldenWALState with a log hold set.
 func goldenWALStateLogHold() logdb.State {
 	st := goldenWALState()
-	st.LogHold = 41
+	st.LogHoldIndex = 41
+	st.LogHoldTerm = 6
+	st.LogHoldCause = 2
 	return st
 }
 
 // TestGolden_StateRecordLogHold pins the hard-state record that carries the
-// log hold (payload type 0x0f, 56 bytes after the type byte).
+// log hold (payload type 0x0f, 72 bytes after the type byte), with its
+// index, term and cause all set.
 func TestGolden_StateRecordLogHold(t *testing.T) {
 	in := goldenWALStateLogHold()
 	raw := goldenWALRecord(t, 0x0f, saveGoldenState(in))
-	if len(raw) != 1+56 {
-		t.Fatalf("state record is %d bytes, want %d", len(raw), 1+56)
+	if len(raw) != 1+72 {
+		t.Fatalf("state record is %d bytes, want %d", len(raw), 1+72)
 	}
 	golden.Check(t, "record-state-loghold.bin", raw)
 
