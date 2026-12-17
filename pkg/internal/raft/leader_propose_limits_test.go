@@ -228,7 +228,6 @@ func TestLeaderPropose_ConfigChangeTrailingBytesRefused(t *testing.T) {
 	}
 }
 
-
 // TestLeaderPropose_ConfigChangeTrailingBytesSizeChecked pins that a
 // membership command is exempt from the payload limit only when the
 // propose-time decoder consumes all of it: one with trailing bytes is held
