@@ -1218,8 +1218,9 @@ func TestConformanceCompactPreservesEverythingAboveTheFloor(t *testing.T) {
 
 // TestConformanceHardStateNeverGoesBack pins the hard-state guard: a stored
 // state refuses a successor with a lower term, and in the same term any
-// change of a vote that is set, to none as well, and a lower commit. The
-// vote window is not compared. The refusal leaves the stored state as it was.
+// change of a vote that is set, to none as well. The commit index and the
+// vote window are not compared: a lower commit is saved (the recovery clamp
+// saves one on purpose). The refusal leaves the stored state as it was.
 func TestConformanceHardStateNeverGoesBack(t *testing.T) {
 	const replicaID = uint64(1)
 	seed := logdb.State{Term: 5, Vote: 2, Commit: 7}
@@ -1231,8 +1232,7 @@ func TestConformanceHardStateNeverGoesBack(t *testing.T) {
 		{"lower term", logdb.State{Term: 4, Vote: 2, Commit: 7}},
 		{"vote 2 to 3", logdb.State{Term: 5, Vote: 3, Commit: 7}},
 		{"vote 2 to none", logdb.State{Term: 5, Vote: 0, Commit: 7}},
-		{"commit lowered", logdb.State{Term: 5, Vote: 2, Commit: 6}},
-		{"commit lowered in a higher term", logdb.State{Term: 6, Commit: 6}},
+		{"vote changed with a lower commit", logdb.State{Term: 5, Vote: 3, Commit: 6}},
 	}
 	for i, tc := range refused {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1278,6 +1278,8 @@ func TestConformanceHardStateNeverGoesBack(t *testing.T) {
 				{Term: 5, Vote: 2, Commit: 1},                // equal
 				{Term: 5, Vote: 2, Commit: 1, VoteWindow: 9}, // the vote window is not compared
 				{Term: 6, Vote: 0, Commit: 3},                // higher term without a vote
+				{Term: 6, Vote: 0, Commit: 2},                // commit lowered
+				{Term: 7, Vote: 1, Commit: 0},                // commit lowered in a higher term
 			}
 			for _, st := range steps {
 				if err := db.SaveState([]logdb.Update{{ShardID: shardID, ReplicaID: replicaID, State: st}}); err != nil {

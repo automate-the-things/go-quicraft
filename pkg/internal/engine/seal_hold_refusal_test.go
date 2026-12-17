@@ -335,3 +335,116 @@ func TestShardRefusal_JoinedError(t *testing.T) {
 		})
 	}
 }
+
+// namingJoin is a refusal that names one shard and joins the refusals of
+// several, as a LogDB wrapper may: its own RefusedShard is the first shard,
+// its Unwrap the joined causes.
+type namingJoin struct {
+	shard uint64
+	errs  []error
+}
+
+func (e *namingJoin) Error() string        { return errors.Join(e.errs...).Error() }
+func (e *namingJoin) RefusedShard() uint64 { return e.shard }
+func (e *namingJoin) Unwrap() []error      { return e.errs }
+
+// namingJoinLogDB refuses a batch that carries a refused shard with one
+// namingJoin naming the first refused shard, and records every call.
+type namingJoinLogDB struct {
+	*testLogDB
+	refused map[uint64]bool
+
+	callsMu sync.Mutex
+	calls   [][]uint64
+}
+
+func (db *namingJoinLogDB) SaveState(updates []logdb.Update) error {
+	shards := make([]uint64, 0, len(updates))
+	var errs []error
+	var named uint64
+	for _, u := range updates {
+		shards = append(shards, u.ShardID)
+		if db.refused[u.ShardID] {
+			if named == 0 {
+				named = u.ShardID
+			}
+			errs = append(errs, &testRefusal{shard: u.ShardID})
+		}
+	}
+	db.callsMu.Lock()
+	db.calls = append(db.calls, shards)
+	db.callsMu.Unlock()
+	if len(errs) > 0 {
+		return fmt.Errorf("store: %w", &namingJoin{shard: named, errs: errs})
+	}
+	return db.testLogDB.SaveState(updates)
+}
+
+// refusalFor looks through a refusal that names one shard but joins the
+// refusals of several: each shard gets its own refusal, and a shard named
+// only inside the wrapper is found too.
+func TestRefusalFor_NamingJoin(t *testing.T) {
+	r1, r2 := &testRefusal{shard: 1}, &testRefusal{shard: 2}
+	err := fmt.Errorf("store: %w", &namingJoin{shard: 1, errs: []error{r1, r2}})
+	if got := refusalFor(err, 1); got != r1 {
+		t.Fatalf("refusalFor(1) = %v, want shard 1's own refusal", got)
+	}
+	if got := refusalFor(err, 2); got != r2 {
+		t.Fatalf("refusalFor(2) = %v, want shard 2's own refusal", got)
+	}
+	if got := refusalFor(err, 3); got != nil {
+		t.Fatalf("refusalFor(3) = %v, want nil", got)
+	}
+	// A wrapper that names a shard none of its causes names is that
+	// shard's cause.
+	lone := &namingJoin{shard: 4, errs: []error{r2}}
+	if got := refusalFor(lone, 4); got != lone {
+		t.Fatalf("refusalFor(4) = %v, want the wrapper", got)
+	}
+}
+
+// A batch refused by one wrapper that names shard 1 and joins the refusals
+// of shards 1 and 2: both fail, each with its own refusal, neither is
+// submitted again, and shard 3 is saved.
+func TestShardRefusal_NamingJoinNotResubmitted(t *testing.T) {
+	db := &namingJoinLogDB{testLogDB: newTestLogDB(), refused: map[uint64]bool{1: true, 2: true}}
+	w := newRealWALWorker(t, db, nil)
+	shards := []uint64{1, 2, 3}
+	nodes := make([]*Node, 0, len(shards))
+	updates := make([]proto.Update, 0, len(shards))
+	for _, id := range shards {
+		n, u := newLeaderNode(t, id)
+		nodes = append(nodes, n)
+		updates = append(updates, u)
+	}
+
+	w.process(nodes, updates)
+
+	for i, id := range shards {
+		if want := id != 3; nodes[i].IsFailed() != want {
+			t.Fatalf("shard %d failed=%v, want %v", id, nodes[i].IsFailed(), want)
+		}
+	}
+	w.cb.mu.Lock()
+	calls := append([]shardFailedCall(nil), w.cb.shardFailedCalls...)
+	w.cb.mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("%d shard(s) failed, want 2", len(calls))
+	}
+	for _, c := range calls {
+		if got := fmt.Sprint(refusalShards(c.err)); got != fmt.Sprint([]uint64{c.shardID}) {
+			t.Fatalf("shard %d failed with the refusals of shards %s, want its own alone: %v", c.shardID, got, c.err)
+		}
+	}
+	db.callsMu.Lock()
+	saveCalls := append([][]uint64(nil), db.calls...)
+	db.callsMu.Unlock()
+	log := fmt.Sprint(saveCalls)
+	for _, call := range saveCalls[1:] {
+		for _, id := range call {
+			if id != 3 {
+				t.Fatalf("shard %d was submitted again after its refusal: calls %s", id, log)
+			}
+		}
+	}
+}
