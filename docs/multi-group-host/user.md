@@ -615,8 +615,25 @@ To restore onto a host:
 An import refuses an artifact that is not newer than the shard's current
 snapshot, a destination directory that already exists, and an artifact with a
 damaged or missing trailer. Artifacts exported by older builds have no trailer;
-export them again. An import made with an earlier build and not yet started is
-done again with this build, on an empty directory.
+export them again.
+
+An import stores the snapshot's term in the replica's hard state; earlier
+builds did not. A replica imported with an earlier build and not yet started
+must be imported again with this build, and an emptied snapshot directory is
+not enough: the completed import left a snapshot record in the replica's log
+store, so the same artifact is refused with `ImportSnapshotOutOfDateError`, and
+removing the files can leave `StartShard` pointing at a snapshot that is gone.
+Instead:
+
+1. Stop the replica and prepare fresh storage for it: an empty `WALDir` (or
+   log store) and an empty `Config.DataDir`, so no snapshot record survives.
+2. Bootstrap the replica on that storage: `StartShard` with the shard's
+   members and the same `Config.DataDir`, then stop the shard.
+3. Import the artifact with this build and start the shard, as above.
+
+An import from an earlier build that failed before it finished, and that the
+same artifact retries, needs none of this: the retry with this build completes
+it and stores the term.
 
 If a shard has permanently lost a majority of its voters, follow the
 [quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum).
