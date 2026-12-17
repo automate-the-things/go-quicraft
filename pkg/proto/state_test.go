@@ -21,8 +21,8 @@ import (
 
 func TestStateSize(t *testing.T) {
 	s := State{}
-	if s.Size() != 40 {
-		t.Fatalf("Size: got %d, want 40", s.Size())
+	if s.Size() != 56 {
+		t.Fatalf("Size: got %d, want 56", s.Size())
 	}
 }
 
@@ -37,7 +37,9 @@ func TestStateIsEmpty(t *testing.T) {
 		{"vote set", State{Vote: 1}, false},
 		{"commit set", State{Commit: 1}, false},
 		{"vote window set", State{VoteWindow: 1}, false},
-		{"log hold set", State{LogHold: 1}, false},
+		{"log hold index set", State{LogHoldIndex: 1}, false},
+		{"log hold term set", State{LogHoldTerm: 1}, false},
+		{"log hold cause set", State{LogHoldCause: 1}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -67,7 +69,7 @@ func TestStateBufferTooSmallUnmarshal(t *testing.T) {
 }
 
 func TestStateReset(t *testing.T) {
-	s := State{Term: 10, Vote: 3, Commit: 50, VoteWindow: 7, LogHold: 41}
+	s := State{Term: 10, Vote: 3, Commit: 50, VoteWindow: 7, LogHoldIndex: 41, LogHoldTerm: 6, LogHoldCause: 2}
 	s.Reset()
 	if s != (State{}) {
 		t.Fatal("Reset did not clear all fields")

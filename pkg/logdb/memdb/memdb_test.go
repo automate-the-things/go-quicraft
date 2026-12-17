@@ -103,7 +103,8 @@ func TestSaveStateCarriesLogHold(t *testing.T) {
 	db := New()
 
 	for _, hold := range []uint64{41, ^uint64(0)} {
-		state := logdb.State{Term: 5, Vote: 2, Commit: 100, VoteWindow: 7, LogHold: hold}
+		state := logdb.State{Term: 5, Vote: 2, Commit: 100, VoteWindow: 7,
+			LogHoldIndex: hold, LogHoldTerm: 4, LogHoldCause: 3}
 		if err := db.SaveState([]logdb.Update{{ShardID: 1, ReplicaID: 1, State: state}}); err != nil {
 			t.Fatalf("SaveState() error: %v", err)
 		}

@@ -172,9 +172,9 @@ chunk; the chunk framing is the `WALFORMAT` marker's job.
 | `0x0a` | retired | fatal: three-field session policy tail |
 | `0x0b` | `payloadTypeEntries` | current: 84-byte record header with five session fields (`Key`, `ClientID`, `SeriesID`, `RespondedTo`, `OwnerID`) |
 | `0x0c` | retired | fatal: policy tail without the committed `WireVersion` |
-| `0x0d` | `payloadTypeStateRC2` | rc.2 state record, read as `LogHold` 0: `Term`, `Vote`, `Commit`, `VoteWindow` (48-byte record); never written |
+| `0x0d` | `payloadTypeStateRC2` | rc.2 state record, read as not held (`LogHoldIndex`, `LogHoldTerm`, `LogHoldCause` all 0): `Term`, `Vote`, `Commit`, `VoteWindow` (48-byte record); never written |
 | `0x0e` | `payloadTypeSnapshot` | current: artifact `Compression` in the fixed region, four-field session policy tail followed by the committed `WireVersion` |
-| `0x0f` | `payloadTypeState` | current: `Term`, `Vote`, `Commit`, `VoteWindow`, `LogHold` (56-byte record) |
+| `0x0f` | `payloadTypeState` | current: `Term`, `Vote`, `Commit`, `VoteWindow`, `LogHoldIndex`, `LogHoldTerm`, `LogHoldCause` (72-byte record; any other length is refused as truncated) |
 
 Retired bytes are left unallocated, not named, so `replayRecord`'s default case
 refuses them. The next layout change takes `0x10`.
