@@ -30,6 +30,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/fsutil"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/hardstate"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/logmem"
 )
 
@@ -1128,7 +1129,7 @@ func (db *DB) validateBatchLocked(updates []logdb.Update) error {
 }
 
 // checkHardStateLocked refuses updates[i]'s hard state if it goes back
-// (logdb.State.CheckSuccessor) from the state it replaces: the state of an
+// (hardstate.CheckSuccessor) from the state it replaces: the state of an
 // earlier update for the same replica in the batch, else the stored one. An
 // all-zero state is no state and changes nothing, so it is not compared. The
 // check runs on SaveState only, never at replay, so a log whose history goes
@@ -1145,10 +1146,10 @@ func (db *DB) checkHardStateLocked(updates []logdb.Update, i int) error {
 		prev, ok = shard.states[nodeKey{ShardID: u.ShardID, ReplicaID: u.ReplicaID}]
 		shard.dataMu.RUnlock()
 	}
-	if !ok || prev.CheckSuccessor(u.State) == nil {
+	if !ok || hardstate.CheckSuccessor(prev, u.State) == nil {
 		return nil
 	}
-	return &logdb.HardStateRegressionError{
+	return &hardstate.HardStateRegressionError{
 		ShardID:   u.ShardID,
 		ReplicaID: u.ReplicaID,
 		Stored:    prev,

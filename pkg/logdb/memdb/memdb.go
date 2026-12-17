@@ -31,6 +31,7 @@ import (
 	"sync/atomic"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/hardstate"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/logmem"
 )
 
@@ -248,7 +249,7 @@ func (m *MemDB) saveStateOnce(updates []logdb.Update) (retry bool, err error) {
 }
 
 // checkHardState refuses updates[i]'s hard state if it goes back
-// (logdb.State.CheckSuccessor) from the state it replaces: the state of an
+// (hardstate.CheckSuccessor) from the state it replaces: the state of an
 // earlier update for the same replica in the batch, else the stored one. An
 // all-zero state is no state and changes nothing, so it is not compared. nd
 // is the replica's node; the caller holds its lock.
@@ -261,10 +262,10 @@ func checkHardState(updates []logdb.Update, i int, nd *nodeData) error {
 	if !ok {
 		prev, ok = nd.state, nd.hasState
 	}
-	if !ok || prev.CheckSuccessor(u.State) == nil {
+	if !ok || hardstate.CheckSuccessor(prev, u.State) == nil {
 		return nil
 	}
-	return &logdb.HardStateRegressionError{
+	return &hardstate.HardStateRegressionError{
 		ShardID:   u.ShardID,
 		ReplicaID: u.ReplicaID,
 		Stored:    prev,

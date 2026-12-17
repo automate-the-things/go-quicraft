@@ -26,6 +26,7 @@ import (
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/hardstate"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
 )
@@ -1348,14 +1349,14 @@ func assertRefusedBatchAbsent(t *testing.T, where string, db logdb.LogDB, goodSh
 // replica, stored and refused state included.
 func assertRegression(t *testing.T, err error, shardID, replicaID uint64, stored, refused logdb.State) {
 	t.Helper()
-	if !errors.Is(err, logdb.ErrHardStateRegression) {
+	if !errors.Is(err, hardstate.ErrHardStateRegression) {
 		t.Fatalf("SaveState = %v, want ErrHardStateRegression", err)
 	}
-	var re *logdb.HardStateRegressionError
+	var re *hardstate.HardStateRegressionError
 	if !errors.As(err, &re) {
 		t.Fatalf("SaveState = %T, want *HardStateRegressionError", err)
 	}
-	want := logdb.HardStateRegressionError{ShardID: shardID, ReplicaID: replicaID, Stored: stored, Refused: refused}
+	want := hardstate.HardStateRegressionError{ShardID: shardID, ReplicaID: replicaID, Stored: stored, Refused: refused}
 	if *re != want {
 		t.Fatalf("HardStateRegressionError = %+v, want %+v", *re, want)
 	}
