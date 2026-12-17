@@ -174,6 +174,9 @@ func (m *MemDB) SaveState(updates []logdb.Update) error {
 				return err
 			}
 		}
+		if err := m.checkHardState(updates, i); err != nil {
+			return err
+		}
 		if len(u.Entries) == 0 {
 			continue
 		}
@@ -206,6 +209,47 @@ func (m *MemDB) SaveState(updates []logdb.Update) error {
 		}
 	}
 	return nil
+}
+
+// checkHardState refuses updates[i]'s hard state if it goes back
+// (logdb.State.CheckSuccessor) from the state it replaces: the state of an
+// earlier update for the same replica in the batch, else the stored one. An
+// all-zero state is no state and changes nothing, so it is not compared.
+func (m *MemDB) checkHardState(updates []logdb.Update, i int) error {
+	u := &updates[i]
+	if u.State == (logdb.State{}) {
+		return nil
+	}
+	prev, ok := priorBatchState(updates, i)
+	if !ok {
+		if nd := m.getNode(u.ShardID, u.ReplicaID); nd != nil {
+			nd.mu.RLock()
+			prev, ok = nd.state, nd.hasState
+			nd.mu.RUnlock()
+		}
+	}
+	if !ok || prev.CheckSuccessor(u.State) == nil {
+		return nil
+	}
+	return &logdb.HardStateRegressionError{
+		ShardID:   u.ShardID,
+		ReplicaID: u.ReplicaID,
+		Stored:    prev,
+		Refused:   u.State,
+	}
+}
+
+// priorBatchState returns the hard state of the last update before
+// updates[i] for the same replica that carries one.
+func priorBatchState(updates []logdb.Update, i int) (logdb.State, bool) {
+	u := &updates[i]
+	for j := i - 1; j >= 0; j-- {
+		p := &updates[j]
+		if p.ShardID == u.ShardID && p.ReplicaID == u.ReplicaID && p.State != (logdb.State{}) {
+			return p.State, true
+		}
+	}
+	return logdb.State{}, false
 }
 
 // withNode runs fn against a node's data under that node's own lock, having
