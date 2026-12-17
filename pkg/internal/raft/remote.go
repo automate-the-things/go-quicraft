@@ -94,6 +94,11 @@ type remote struct {
 	// the leader is waiting for a response. Only meaningful when
 	// state is remoteProbe.
 	probeSent bool
+
+	// snapshotProbeTicks is the countdown armed when a snapshot's wait
+	// expires into probe (see armSnapshotProbe). Only meaningful when state
+	// is remoteProbe; zero means none is armed.
+	snapshotProbeTicks int
 }
 
 // newRemote creates a new remote tracker for a follower. The peer starts
@@ -127,6 +132,7 @@ func (r *remote) becomeReplicate() {
 	r.snapshotIndex = 0
 	r.snapshotSeq = 0
 	r.snapshotWaitTicks = 0
+	r.snapshotProbeTicks = 0
 	r.probeSent = false
 	r.inflights.reset()
 }
@@ -152,6 +158,7 @@ func (r *remote) becomeProbe() {
 	r.snapshotIndex = 0
 	r.snapshotSeq = 0
 	r.snapshotWaitTicks = 0
+	r.snapshotProbeTicks = 0
 	r.probeSent = false
 	r.inflights.reset()
 }
@@ -187,6 +194,7 @@ func (r *remote) becomeSnapshot(snapshotIndex, seq uint64) {
 	// runs through tickSnapshotWaits -> becomeProbe, which re-derives
 	// next = max(match+1, snapshotIndex+1) and resumes the normal retry path.
 	r.snapshotWaitTicks = snapshotTransferTicks
+	r.snapshotProbeTicks = 0
 	r.probeSent = false
 	r.inflights.reset()
 }
@@ -323,6 +331,30 @@ func (r *remote) tickSnapshotWait() bool {
 	}
 	r.snapshotWaitTicks--
 	return r.snapshotWaitTicks == 0
+}
+
+
+// armSnapshotProbe arms, on a peer whose snapshot wait just expired into
+// probe, a countdown of waitTicks leader ticks. The probe that follows a
+// snapshot checks the entry at the snapshot's index; a follower that refused
+// the snapshot because it cannot read its term there cannot answer that
+// probe either, and heartbeats keep re-sending it. If no append response
+// arrives before the countdown expires (tickSnapshotProbe), the leader sends
+// its latest snapshot again. Any append response, or leaving probe, disarms
+// it. Same clamp rationale as snapshotDone.
+func (r *remote) armSnapshotProbe(waitTicks int) {
+	r.snapshotProbeTicks = max(1, waitTicks)
+}
+
+// tickSnapshotProbe advances the countdown armed by armSnapshotProbe by one
+// leader tick. Returns true when it expires with the peer still in probe,
+// meaning the probe after a snapshot went unanswered.
+func (r *remote) tickSnapshotProbe() bool {
+	if r.state != remoteProbe || r.snapshotProbeTicks == 0 {
+		return false
+	}
+	r.snapshotProbeTicks--
+	return r.snapshotProbeTicks == 0
 }
 
 // isActive returns whether the peer is considered active (has responded
