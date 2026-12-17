@@ -17,7 +17,9 @@ package revocation
 import (
 	"encoding/pem"
 	"errors"
+	"os"
 	"testing"
+	"time"
 )
 
 // crlCurrentNow reports whether the checker's CRL set is marked current.
@@ -49,5 +51,57 @@ func TestCRLParse_FileWithUnparsableBlockKeepsValidBlocks(t *testing.T) {
 	}
 	if revoked, err := c.IsRevoked(leaf); !revoked {
 		t.Fatalf("IsRevoked = (%v, %v), want the valid block's revocation kept", revoked, err)
+	}
+}
+
+// TestCRLReload_EnforcingMarksNotCurrentAtFirstFailure pins that, under
+// enforcement, a reload marks the set not current as soon as one file
+// fails, while a later file is still being read. The injected reader holds
+// the read of the later file until the test has looked at the set.
+func TestCRLReload_EnforcingMarksNotCurrentAtFirstFailure(t *testing.T) {
+	ca := newTestCA(t)
+	dir := t.TempDir()
+	pathA := writeCRLFile(t, dir, "a.crl", ca.createCRL(t))
+	pathB := writeCRLFile(t, dir, "b.crl", ca.createCRL(t))
+	reading := make(chan struct{})
+	release := make(chan struct{})
+	var block bool
+	readCRL := func(path string) ([]byte, error) {
+		if block && path == pathB {
+			close(reading)
+			<-release
+		}
+		return os.ReadFile(path)
+	}
+	c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{pathA, pathB}, ReadCRLFile: readCRL}, ca.cert)
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("first ReloadCRLs: %v", err)
+	}
+	if !crlCurrentNow(c) {
+		t.Fatal("set not current after a clean load")
+	}
+
+	// The first file no longer holds a CRL; the read of the second one
+	// returns only once the test releases it.
+	writeCRLFile(t, dir, "a.crl", ca.pem)
+	block = true
+	done := make(chan error, 1)
+	go func() { done <- c.ReloadCRLs() }()
+
+	select {
+	case <-reading:
+	case err := <-done:
+		t.Fatalf("ReloadCRLs returned before reading the second file: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("ReloadCRLs never read the second file")
+	}
+	stillCurrent := crlCurrentNow(c)
+	close(release)
+
+	if err := <-done; !errors.Is(err, ErrNoCRLInFile) {
+		t.Fatalf("ReloadCRLs = %v, want ErrNoCRLInFile", err)
+	}
+	if stillCurrent {
+		t.Fatal("the set stayed current while a later file was read after a failure")
 	}
 }

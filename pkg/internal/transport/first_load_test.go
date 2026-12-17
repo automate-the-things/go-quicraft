@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build unix
-
 package transport
 
 import (
@@ -22,7 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"syscall"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,9 +56,25 @@ func TestStart_PeerConnectingDuringFirstCRLLoadIsJudgedByIt(t *testing.T) {
 	)
 	ca := newReloadCA(t, "a")
 	crlPath := filepath.Join(t.TempDir(), "a.crl")
-	if err := syscall.Mkfifo(crlPath, 0o600); err != nil {
-		t.Fatalf("mkfifo: %v", err)
+	writeReloadCRL(t, crlPath, ca, 1, revokedSerial)
+	// The first read of the CRL file is held until the test releases it;
+	// later reloads read the file at once.
+	reading := make(chan struct{})
+	release := make(chan struct{})
+	var firstRead sync.Once
+	readCRL := func(path string) ([]byte, error) {
+		firstRead.Do(func() {
+			close(reading)
+			<-release
+		})
+		return os.ReadFile(path)
 	}
+	released := false
+	t.Cleanup(func() {
+		if !released {
+			close(release)
+		}
+	})
 	addr := freeUDPAddr(t)
 	verdicts := make(chan string, 16)
 	tr, err := NewQUICTransport(Config{
@@ -71,6 +85,7 @@ func TestStart_PeerConnectingDuringFirstCRLLoadIsJudgedByIt(t *testing.T) {
 			Mode:          revocation.ModeCRL,
 			CRLPaths:      []string{crlPath},
 			AllowSoftFail: true,
+			ReadCRLFile:   readCRL,
 			OnCertRevoked: func(serial string) {
 				select {
 				case verdicts <- serial:
@@ -86,10 +101,14 @@ func TestStart_PeerConnectingDuringFirstCRLLoadIsJudgedByIt(t *testing.T) {
 	started := make(chan error, 1)
 	go func() { started <- tr.Start() }()
 
-	// Opening the FIFO for writing returns only once Start has opened it
-	// for reading; the read then blocks until every writer closes. From
-	// here until the release below, the first load is in progress.
-	writer := openFIFOWriter(t, crlPath, started)
+	// From here until the release below, the first load is in progress.
+	select {
+	case <-reading:
+	case err := <-started:
+		t.Fatalf("Start returned before reading the CRL: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start never read the CRL")
+	}
 
 	type dialResult struct {
 		conn *quic.Conn
@@ -127,19 +146,12 @@ func TestStart_PeerConnectingDuringFirstCRLLoadIsJudgedByIt(t *testing.T) {
 	default:
 	}
 
-	writeReloadCRL(t, crlPath, ca, 1, revokedSerial)
-	if err := writer.Close(); err != nil {
-		t.Fatalf("close FIFO writer: %v", err)
-	}
+	released = true
+	close(release)
 	if err := <-started; err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	t.Cleanup(func() { _ = tr.Stop() })
-	// Later reloads read a regular file, not the pipe.
-	if err := os.Remove(crlPath); err != nil {
-		t.Fatalf("remove: %v", err)
-	}
-	writeReloadCRL(t, crlPath, ca, 1, revokedSerial)
 
 	// The server judged the revoked peer by the loaded CRL.
 	revokedHex := strconv.FormatInt(revokedSerial, 16)
@@ -182,28 +194,3 @@ func TestStart_PeerConnectingDuringFirstCRLLoadIsJudgedByIt(t *testing.T) {
 // openFIFOWriter opens the FIFO at path for writing, which returns once a
 // reader has opened it. It fails the test if Start returns first or the
 // reader never comes.
-func openFIFOWriter(t *testing.T, path string, started <-chan error) *os.File {
-	t.Helper()
-	opened := make(chan *os.File, 1)
-	failed := make(chan error, 1)
-	go func() {
-		f, err := os.OpenFile(path, os.O_WRONLY, 0)
-		if err != nil {
-			failed <- err
-			return
-		}
-		opened <- f
-	}()
-	select {
-	case f := <-opened:
-		t.Cleanup(func() { _ = f.Close() })
-		return f
-	case err := <-failed:
-		t.Fatalf("open FIFO for writing: %v", err)
-	case err := <-started:
-		t.Fatalf("Start returned before reading the CRL: %v", err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("Start never opened the CRL for reading")
-	}
-	return nil
-}

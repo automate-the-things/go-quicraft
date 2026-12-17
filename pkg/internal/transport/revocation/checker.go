@@ -183,6 +183,11 @@ type Config struct {
 	// during a TLS handshake. The serial number is passed as a lowercase
 	// hex string. May be nil.
 	OnCertRevoked func(serial string)
+
+	// ReadCRLFile reads one of CRLPaths. Nil means os.ReadFile. It lets
+	// an embedding supply the bytes from elsewhere, and a test hold a
+	// read in progress on any platform.
+	ReadCRLFile func(path string) ([]byte, error)
 }
 
 // enforcing reports whether a revocation status that cannot be determined
@@ -717,8 +722,12 @@ func (c *Checker) ReloadCRLs() error {
 		}
 	}
 
+	readFile := c.cfg.ReadCRLFile
+	if readFile == nil {
+		readFile = os.ReadFile
+	}
 	for _, path := range c.cfg.CRLPaths {
-		data, err := os.ReadFile(path)
+		data, err := readFile(path)
 		if err != nil {
 			// Stale first, then the diagnostic, contained: a log handler
 			// that panicked or called runtime.Goexit before the mark left
