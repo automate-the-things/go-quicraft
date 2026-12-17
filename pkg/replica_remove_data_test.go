@@ -222,18 +222,62 @@ func (c *removeDataCluster) leaderCtx(ctx context.Context, live []int) int {
 func (c *removeDataCluster) commitCtx(ctx context.Context, live []int, cmd []byte) {
 	c.t.Helper()
 	for {
+		// The leader is chosen before the attempt's deadline starts, so a
+		// slow election does not use up the proposal's own bound.
+		l := c.leaderCtx(ctx, live)
 		actx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		_, err := c.hosts[c.leaderCtx(ctx, live)].SyncPropose(actx, removeDataShard, cmd)
-		attemptExpired := actx.Err() != nil && ctx.Err() == nil
+		_, err := c.hosts[l].SyncPropose(actx, removeDataShard, cmd)
 		cancel()
 		if err == nil {
 			return
 		}
-		if !attemptExpired && !errors.Is(err, ErrNotLeader) &&
-			!errors.Is(err, ErrRejected) && !errors.Is(err, ErrDropped) {
+		if !attemptRetryable(ctx, err) {
 			c.t.Fatalf("replicas %v stopped serving: propose %q: %v", live, cmd, err)
 		}
 		c.pollTick(ctx, fmt.Sprintf("commit of %q on %v", cmd, live), err)
+	}
+}
+
+// attemptRetryable reports whether err, returned by one bounded attempt,
+// may be retried: a leadership move (ErrNotLeader, ErrDropped), a refusal
+// (ErrRejected), or the attempt's own deadline (ErrTimeout or
+// context.DeadlineExceeded) while the parent ctx is still live.
+func attemptRetryable(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	return errors.Is(err, ErrNotLeader) || errors.Is(err, ErrRejected) ||
+		errors.Is(err, ErrDropped) || errors.Is(err, ErrTimeout) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+// changeMembership runs op, a membership change requested through the
+// current leader, until it succeeds or the current leader's membership
+// satisfies done. Each attempt has its own deadline, started after the
+// leader is chosen. An error leaves the change's outcome unknown (it may
+// still commit), so membership is read through the leader of that moment
+// before the attempt is retried; onRejected, when set, runs after a refusal.
+func (c *removeDataCluster) changeMembership(ctx context.Context, live []int, what string,
+	op func(actx context.Context, lead int) error, done func(*Membership) bool, onRejected func()) {
+	c.t.Helper()
+	for {
+		lead := c.leaderCtx(ctx, live)
+		actx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := op(actx, lead)
+		cancel()
+		if err == nil {
+			return
+		}
+		if m, mErr := c.membershipOf(ctx, c.leaderCtx(ctx, live)); mErr == nil && done(m) {
+			return
+		}
+		if !attemptRetryable(ctx, err) {
+			c.t.Fatalf("%s: %v", what, err)
+		}
+		if onRejected != nil && errors.Is(err, ErrRejected) {
+			onRejected()
+		}
+		c.pollTick(ctx, what, err)
 	}
 }
 
@@ -389,22 +433,11 @@ func TestSyncRemoveData_RefusesRunningRemovesStoppedReplica(t *testing.T) {
 	// (raft.ErrRemovedMemberIdentity), so the host restarts with a new one.
 	// A leadership move can refuse the removal (or leave its commit unknown),
 	// so it is retried until the current leader reads the replica gone.
-	for {
-		lead := c.leaderCtx(ctx, live)
-		err := c.hosts[lead].SyncRequestRemoveNode(ctx, removeDataShard, fid, 0)
-		if err == nil {
-			break
-		}
-		if m, mErr := c.membershipOf(ctx, lead); mErr == nil {
-			if _, ok := m.Nodes[fid]; !ok {
-				break
-			}
-		}
-		if (!errors.Is(err, ErrNotLeader) && !errors.Is(err, ErrRejected)) || ctx.Err() != nil {
-			t.Fatalf("SyncRequestRemoveNode(%d): %v", fid, err)
-		}
-		c.pollTick(ctx, fmt.Sprintf("removal of replica %d", fid), err)
-	}
+	c.changeMembership(ctx, live, fmt.Sprintf("SyncRequestRemoveNode(%d)", fid),
+		func(actx context.Context, lead int) error {
+			return c.hosts[lead].SyncRequestRemoveNode(actx, removeDataShard, fid, 0)
+		},
+		func(m *Membership) bool { _, ok := m.Nodes[fid]; return !ok }, nil)
 	// The add below is refused while the removal is a pending membership
 	// change: wait until it is applied on the leader and every live replica.
 	c.waitRemovedEverywhere(ctx, live, fid)
@@ -424,25 +457,12 @@ func TestSyncRemoveData_RefusesRunningRemovesStoppedReplica(t *testing.T) {
 	// not-leader refusal may still commit, and a new leader holds the
 	// removal as a pending change until it applies it (ErrRejected), so
 	// retry, after a membership read, until it is a member.
-	for {
-		lead := c.leaderCtx(ctx, live)
-		err := c.hosts[lead].SyncRequestAddNodeWithIdentity(ctx, removeDataShard, newID, c.addrs[f], fh.NodeIdentity(), 0)
-		if err == nil {
-			break
-		}
-		if m, mErr := c.membershipOf(ctx, lead); mErr == nil {
-			if _, ok := m.Nodes[newID]; ok {
-				break
-			}
-		}
-		if (!errors.Is(err, ErrNotLeader) && !errors.Is(err, ErrRejected)) || ctx.Err() != nil {
-			t.Fatalf("SyncRequestAddNodeWithIdentity(%d): %v", newID, err)
-		}
-		if errors.Is(err, ErrRejected) {
-			c.waitRemovedEverywhere(ctx, live, fid)
-		}
-		c.pollTick(ctx, fmt.Sprintf("add of replica %d", newID), err)
-	}
+	c.changeMembership(ctx, live, fmt.Sprintf("SyncRequestAddNodeWithIdentity(%d)", newID),
+		func(actx context.Context, lead int) error {
+			return c.hosts[lead].SyncRequestAddNodeWithIdentity(actx, removeDataShard, newID, c.addrs[f], fh.NodeIdentity(), 0)
+		},
+		func(m *Membership) bool { _, ok := m.Nodes[newID]; return ok },
+		func() { c.waitRemovedEverywhere(ctx, live, fid) })
 	rejoin := testShardConfig(removeDataShard, newID)
 	rejoin.MemberIdentities = map[uint64]string{newID: fh.NodeIdentity()}
 	for _, i := range live {
