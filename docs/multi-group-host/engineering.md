@@ -314,11 +314,29 @@ Procedure:
    advanced replica is lost.
 2. **Export a snapshot from it while its shard is still loaded.**
    `ExportSnapshot` refuses a stopped shard with `ErrShardNotFound`. It exports
-   the latest snapshot recorded in LogDB, not the log after it, so request a
-   snapshot on it first (`RequestSnapshot`; a snapshot is local and needs no
-   quorum) for the artifact to hold everything it has applied.
+   the latest snapshot recorded in LogDB, not the log after it, so take a
+   snapshot on it first (a snapshot is local and needs no quorum) and **wait for
+   it to finish**: `RequestSnapshot` is asynchronous, and an export started
+   while its save is still running succeeds with the older snapshot already
+   recorded. Step 6 deletes this replica's log, which may hold acknowledged
+   writes that older artifact lacks. Use `SyncRequestSnapshot` (retry it on
+   `ErrSnapshotInProgress`, an automatic snapshot already running), and check
+   that the index it returns covers the replica's applied index before
+   exporting; if it does not, take another snapshot:
 
    ```go
+   snapIndex, err := host.SyncRequestSnapshot(ctx, 7, quicraft.SnapshotOption{})
+   if err != nil {
+       return err
+   }
+   info, err := host.ShardInfo(7)
+   if err != nil {
+       return err
+   }
+   if snapIndex < info.LastApplied {
+       return fmt.Errorf("snapshot %d does not cover applied index %d: take another",
+           snapIndex, info.LastApplied)
+   }
    f, err := os.Create("/var/backups/shard-7.artifact")
    if err != nil {
        return err
@@ -361,7 +379,8 @@ Procedure:
    back (`SyncRead`) and confirm it is what the shard should hold before anything
    else joins.
 6. **Add the other replicas back with new IDs, one at a time.** On each
-   survivor's host, remove the old replica's data (`SyncRemoveData` with its old
+   survivor's host, and only once the artifact from step 2 covers the exporter's
+   applied index, remove the old replica's data (`SyncRemoveData` with its old
    replica ID). Add it through the leader with `SyncRequestAddNodeWithIdentity`
    under a replica ID the shard has never used, start it with
    `StartShard(nil, true, create, cfg)`, where `cfg.MemberIdentities` names the
