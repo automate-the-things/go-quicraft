@@ -281,6 +281,132 @@ func TestRestore_UnreadableTermAtLogEndRestores(t *testing.T) {
 	})
 }
 
+// TestSnapshotProbe_UnansweredFallsBackToLatestSnapshot drives a leader and
+// a follower whose term at the snapshot index cannot be read. The follower
+// refuses the snapshot and drops every probe naming that index unanswered,
+// while it still answers heartbeats. Within snapshotProbeLimit heartbeat
+// responses the leader stops probing and sends its latest snapshot, which
+// lies beyond the follower's tail; the follower installs it and the leader
+// sees the acknowledgement.
+func TestSnapshotProbe_UnansweredFallsBackToLatestSnapshot(t *testing.T) {
+	cfg := testConfig()
+	cfg.ReplicaID = 2
+	cfg.PreVote = config.BoolPtr(false)
+	llr := newTestLogReader(makeEntries(1, 10, 2), proto.State{Term: 2, Commit: 8})
+	llr.membership = threeNodeMembership()
+	llr.snapshot = proto.Snapshot{Index: 3, Term: 2, Membership: threeNodeMembership()}
+	lp, err := NewPeer(cfg, llr, nil)
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+	setTestLeaseClock(lp.r)
+	electLeader(lp.r)
+	lr := lp.r
+	if lr.state != leader {
+		t.Fatalf("replica 2 is %s, want leader", lr.state)
+	}
+
+	follower := newUnreadableTermPeer(t, makeEntries(1, 6, 2), 2, 3)
+
+	// toFollower returns and clears the leader's messages to replica 1.
+	toFollower := func() []proto.Message {
+		var out []proto.Message
+		for _, m := range lr.msgs {
+			if m.To == 1 {
+				out = append(out, m)
+			}
+		}
+		lr.msgs = nil
+		return out
+	}
+	deliverSnapshot := func(m proto.Message) error {
+		msg := installSnapshotMsg(m.Snapshot)
+		msg.Term = lr.term
+		follower.r.msgs = nil
+		return follower.Handle(msg)
+	}
+
+	// The follower refuses the snapshot at 3: its log holds 4 and 5 above
+	// the unreadable term.
+	rm := lr.remotes[1]
+	lr.msgs = nil
+	lr.sendSnapshot(1)
+	msgs := toFollower()
+	if len(msgs) != 1 || msgs[0].Type != proto.InstallSnapshot || msgs[0].Snapshot.Index != 3 {
+		t.Fatalf("leader sent %+v, want one InstallSnapshot at 3", msgs)
+	}
+	if err := deliverSnapshot(msgs[0]); !errors.Is(err, ErrSnapshotLogUnreadable) {
+		t.Fatalf("InstallSnapshot at 3: err = %v, want %v", err, ErrSnapshotLogUnreadable)
+	}
+	if acks := ackedIndexes(follower.r.msgs); len(acks) != 0 {
+		t.Fatalf("refused snapshot was acknowledged: %v", acks)
+	}
+
+	// The transfer reports success; the ack never comes and the wait
+	// expires into a probe at the snapshot's index.
+	if err := lr.handleSnapshotStatus(proto.Message{Type: proto.SnapshotStatus, From: 1, Hint: rm.snapshotSeq}); err != nil {
+		t.Fatalf("SnapshotStatus: %v", err)
+	}
+	for i := 0; rm.state == remoteSnapshot; i++ {
+		if i > 10000 {
+			t.Fatal("snapshot wait never expired")
+		}
+		lr.tickSnapshotWaits()
+	}
+	if rm.state != remoteProbe || rm.next != 4 {
+		t.Fatalf("remote after the wait = %s, want Probe with next 4", rm)
+	}
+
+	// The leader compacts past the follower's tail: its latest snapshot is 7.
+	llr.snapshot = proto.Snapshot{Index: 7, Term: 2, Membership: threeNodeMembership()}
+
+	var latest *proto.Message
+	for hb := 1; hb <= snapshotProbeLimit+1 && latest == nil; hb++ {
+		if err := lr.step(proto.Message{Type: proto.HeartbeatResp, From: 1, To: 2, Term: lr.term}); err != nil {
+			t.Fatalf("heartbeat response %d: %v", hb, err)
+		}
+		for _, m := range toFollower() {
+			switch m.Type {
+			case proto.InstallSnapshot:
+				latest = &m
+			case proto.Replicate:
+				if m.LogIndex != 3 {
+					t.Fatalf("probe names %d, want 3", m.LogIndex)
+				}
+				m.From, m.ShardID, m.Term = 2, 1, lr.term
+				follower.r.msgs = nil
+				if err := follower.Handle(m); !errors.Is(err, errTestTermRead) {
+					t.Fatalf("probe at the unreadable term: err = %v, want %v", err, errTestTermRead)
+				}
+				if len(follower.r.msgs) != 0 {
+					t.Fatalf("probe at the unreadable term was answered: %+v", follower.r.msgs)
+				}
+			}
+		}
+	}
+	if latest == nil {
+		t.Fatalf("leader still probes after %d unanswered heartbeat rounds: %s", snapshotProbeLimit+1, rm)
+	}
+	if latest.Snapshot.Index != 7 {
+		t.Fatalf("fallback snapshot at %d, want the latest, 7", latest.Snapshot.Index)
+	}
+
+	// The follower's log ends at 5, below the snapshot: it installs it.
+	if err := deliverSnapshot(*latest); err != nil {
+		t.Fatalf("InstallSnapshot at 7: %v", err)
+	}
+	acks := ackedIndexes(follower.r.msgs)
+	if len(acks) != 1 || acks[0] != 7 {
+		t.Fatalf("acknowledgements = %v, want [7]", acks)
+	}
+	if err := lr.step(proto.Message{Type: proto.ReplicateResp, From: 1, To: 2, Term: lr.term, LogIndex: 7}); err != nil {
+		t.Fatalf("ReplicateResp: %v", err)
+	}
+	if rm.match != 7 {
+		t.Fatalf("leader's match for the follower = %d, want 7", rm.match)
+	}
+}
+
 // nthTermReader is a testLogReader that, once armed, counts every Term
 // lookup and fails the failAt-th one (counting from 1; 0 fails none) with an
 // error other than compacted or unavailable. calls is the number of lookups
