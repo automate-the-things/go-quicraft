@@ -1,0 +1,3 @@
+### Changed
+
+- The linearizability-under-netfault cases (`make ci-fault-linearizability`) now prove the faults they claim (Refs #1535): clients run until the last fault has healed plus an observation window, and a case fails unless operations began in every fault phase; each attempt goes to a chosen replica, so both sides of a cut and a recovered follower serve operations, and the recovered follower's state is read back into the checked history; a partition must hold the cut-off side behind entries the quorum committed after the cut; every schedule choice is drawn from the seed before the cluster is observed, and a cut whose endpoint is the live leader logs it. The target runs `go test -v`, so a passing run keeps its seed and history lines.
