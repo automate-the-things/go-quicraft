@@ -3134,12 +3134,18 @@ func TestPeer_Handle_InstallSnapshot_MatchAdoptsNewerMembership(t *testing.T) {
 }
 
 func TestPeer_Handle_InstallSnapshot_MatchRetainsMembership(t *testing.T) {
-	// When a snapshot matches (same index+term in the log) and its
-	// membership is NOT strictly newer (equal ConfigChangeID here), the
-	// local membership wins: an equal ID means the same configuration, and
-	// a locally-higher ID means config changes were already applied above
-	// the snapshot index. A strictly newer snapshot IS adopted — see
-	// TestPeer_Handle_InstallSnapshot_MatchAdoptsNewerMembership.
+	// When a snapshot matches (same index+term in the log), the entries above
+	// it are kept and the snapshot's membership is adopted, with the fold
+	// marker at the snapshot's index. The snapshot's membership is the
+	// shard's membership at its index; this log holds no config change
+	// through 10, so it is the same 3-node membership the replica has, and
+	// nothing the kept entries 11-12 hold is folded until they commit.
+	//
+	// The test used to give the snapshot a DIFFERENT membership with the same
+	// ConfigChangeID and expect the local one to win. No shard can hold two
+	// memberships with one ConfigChangeID, so that case is gone: an adopted
+	// snapshot always rebases the fold (TestPeer_Handle_InstallSnapshot_
+	// MatchAdoptsNewerMembership covers a newer one).
 	cfg := testConfig()
 	cfg.PreVote = config.BoolPtr(false)
 	initialMs := proto.Membership{
@@ -3157,9 +3163,8 @@ func TestPeer_Handle_InstallSnapshot_MatchRetainsMembership(t *testing.T) {
 		p.r.log.inmem.merge([]proto.Entry{{Index: i, Term: 2}})
 	}
 
-	// Install a snapshot at index 10 with term 2 (matches) but with
-	// a DIFFERENT membership (only 2 nodes). Since the log matches,
-	// entries 11-12 are retained and membership should NOT be overwritten.
+	// Install a snapshot at index 10 with term 2 (matches), carrying the
+	// shard's membership at that index.
 	snap := proto.Snapshot{
 		Index: 10,
 		Term:  2,
@@ -3167,7 +3172,7 @@ func TestPeer_Handle_InstallSnapshot_MatchRetainsMembership(t *testing.T) {
 			Addresses: map[uint64]string{
 				1: "addr1",
 				2: "addr2",
-				// Node 3 is missing from snapshot membership.
+				3: "addr3",
 			},
 		},
 	}
@@ -3189,15 +3194,18 @@ func TestPeer_Handle_InstallSnapshot_MatchRetainsMembership(t *testing.T) {
 		t.Fatalf("expected lastIndex >= 12, got %d", p.r.log.lastIndex())
 	}
 
-	// The peer's membership should retain the original 3-node membership,
-	// NOT the snapshot's 2-node membership.
+	// The peer's membership is the snapshot's, and the fold resumes above it.
 	m := p.GetMembership()
 	if len(m.Addresses) != 3 {
-		t.Fatalf("expected 3 members (original retained), got %d: %v",
+		t.Fatalf("expected 3 members, got %d: %v",
 			len(m.Addresses), m.Addresses)
 	}
 	if _, ok := m.Addresses[3]; !ok {
-		t.Fatal("expected node 3 to still be in membership (retained entries may have config changes)")
+		t.Fatal("expected node 3 in the adopted membership")
+	}
+	if p.configFoldedThrough != 10 {
+		t.Fatalf("fold marker %d after adopting a snapshot at 10, want 10",
+			p.configFoldedThrough)
 	}
 }
 
