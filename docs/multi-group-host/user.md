@@ -616,7 +616,11 @@ An import refuses an artifact that is not newer than the shard's current
 snapshot, a destination directory that already exists, and an artifact with a
 damaged or missing trailer. Artifacts exported by older builds have no trailer;
 export them again. An import made with an earlier build and not yet started is
-done again with this build, on an empty directory.
+done again with this build on new replica storage, one that holds no snapshot
+record: bootstrap the shard there, stop it, and import the artifact as above.
+Emptying the old directory is not enough, since the replica's log store still
+records the earlier import. An import also refuses a snapshot whose term is
+one below `proto.MaxTerm`: a replica at that term could never campaign again.
 
 If a shard has permanently lost a majority of its voters, follow the
 [quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum).
