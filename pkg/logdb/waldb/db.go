@@ -30,6 +30,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/fsutil"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/logmem"
 )
 
 // DefaultShardCount is the number of WAL directory shards used to reduce
@@ -464,6 +465,12 @@ type walShard struct {
 	// Per-node entry data store. The WAL provides durability; this map
 	// provides fast reads without parsing WAL records. Protected by dataMu.
 	entries map[nodeKey]map[uint64]logdb.Entry
+
+	// entryBytes counts, per node, the bytes of the entries in entries
+	// (nodeKey -> *atomic.Uint64); totalEntryBytes is their sum. Written under
+	// dataMu, read without it.
+	entryBytes      sync.Map
+	totalEntryBytes atomic.Uint64
 
 	// Per-node hard state. Protected by dataMu.
 	states map[nodeKey]logdb.State
@@ -946,6 +953,9 @@ func (s *walShard) dropNodeLocked(key nodeKey) bool {
 	_, hasPins := s.metaSegments[key]
 	found := hasIndex || hasState || hasBootstrap || hasSnapshot || hasFloor || hasPins
 	delete(s.indexes, key)
+	if v, ok := s.entryBytes.LoadAndDelete(key); ok {
+		s.totalEntryBytes.Add(-v.(*atomic.Uint64).Load())
+	}
 	delete(s.entries, key)
 	delete(s.states, key)
 	delete(s.bootstraps, key)
@@ -953,6 +963,83 @@ func (s *walShard) dropNodeLocked(key nodeKey) bool {
 	delete(s.compactedTo, key)
 	delete(s.metaSegments, key)
 	return found
+}
+
+// entryCounter returns key's byte counter, creating it on first use.
+func (s *walShard) entryCounter(key nodeKey) *atomic.Uint64 {
+	if v, ok := s.entryBytes.Load(key); ok {
+		return v.(*atomic.Uint64)
+	}
+	v, _ := s.entryBytes.LoadOrStore(key, new(atomic.Uint64))
+	return v.(*atomic.Uint64)
+}
+
+// putEntry stores e in nodeEntries and moves key's byte count by the
+// difference from the entry it replaces, if any. Caller holds dataMu.
+func (s *walShard) putEntry(key nodeKey, nodeEntries map[uint64]logdb.Entry, e logdb.Entry) {
+	add := logmem.EntrySize(&e)
+	if old, ok := nodeEntries[e.Index]; ok {
+		add -= logmem.EntrySize(&old)
+	}
+	nodeEntries[e.Index] = e
+	s.entryCounter(key).Add(add)
+	s.totalEntryBytes.Add(add)
+}
+
+// dropEntry removes index from nodeEntries and its bytes from key's count.
+// Caller holds dataMu.
+func (s *walShard) dropEntry(key nodeKey, nodeEntries map[uint64]logdb.Entry, index uint64) {
+	old, ok := nodeEntries[index]
+	if !ok {
+		return
+	}
+	delete(nodeEntries, index)
+	sz := logmem.EntrySize(&old)
+	s.entryCounter(key).Add(-sz)
+	s.totalEntryBytes.Add(-sz)
+}
+
+// recountEntryBytes sets every byte count from the entries held. Recovery
+// calls it after steps that delete entries without going through dropEntry.
+// Caller holds dataMu or has the shard to itself.
+func (s *walShard) recountEntryBytes() {
+	s.entryBytes.Range(func(k, v any) bool {
+		if _, ok := s.entries[k.(nodeKey)]; !ok {
+			v.(*atomic.Uint64).Store(0)
+		}
+		return true
+	})
+	var total uint64
+	for key, nodeEntries := range s.entries {
+		var n uint64
+		for _, e := range nodeEntries {
+			n += logmem.EntrySize(&e)
+		}
+		s.entryCounter(key).Store(n)
+		total += n
+	}
+	s.totalEntryBytes.Store(total)
+}
+
+// LogMemory returns the bytes of the entries held in memory for the replica.
+func (db *DB) LogMemory(shardID, replicaID uint64) uint64 {
+	v, ok := db.getShard(shardID).entryBytes.Load(nodeKey{ShardID: shardID, ReplicaID: replicaID})
+	if !ok {
+		return 0
+	}
+	return v.(*atomic.Uint64).Load()
+}
+
+// TotalLogMemory returns the bytes of the entries held in memory for every
+// replica.
+func (db *DB) TotalLogMemory() uint64 {
+	var total uint64
+	for _, s := range db.shards {
+		if s != nil {
+			total += s.totalEntryBytes.Load()
+		}
+	}
+	return total
 }
 
 // validateBatchLocked refuses a SaveState batch, whole and before anything is
@@ -1430,6 +1517,7 @@ func (s *walShard) reconcileCompactionFloors() error {
 	// The durable floor file first: it is the proof, and a floor it restores
 	// leaves no missing prefix for the snapshot rule below to consider.
 	s.applyDurableFloors()
+	s.recountEntryBytes()
 	for key, idx := range s.indexes {
 		first, _, count := idx.Bounds()
 		if count == 0 {
@@ -2096,7 +2184,7 @@ func (s *walShard) replayEntries(data []byte, segID uint64) error {
 			batchStarted = true
 		}
 		lastRaftIndex = raftIndex
-		nodeEntries[raftIndex] = logdb.Entry{
+		s.putEntry(key, nodeEntries, logdb.Entry{
 			Index:       raftIndex,
 			Term:        term,
 			Type:        entryType,
@@ -2106,7 +2194,7 @@ func (s *walShard) replayEntries(data []byte, segID uint64) error {
 			RespondedTo: respondedTo,
 			OwnerID:     ownerID,
 			Cmd:         cmd,
-		}
+		})
 
 		pos += totalSize
 	}
@@ -2118,7 +2206,7 @@ func (s *walShard) replayEntries(data []byte, segID uint64) error {
 		nodeEntries := s.entries[batchKey]
 		for k := range nodeEntries {
 			if k > lastRaftIndex {
-				delete(nodeEntries, k)
+				s.dropEntry(batchKey, nodeEntries, k)
 			}
 		}
 	}
@@ -2693,7 +2781,7 @@ func (s *walShard) replayCompaction(data []byte, segID uint64) error {
 	if nodeEntries, ok := s.entries[key]; ok {
 		for raftIdx := range nodeEntries {
 			if raftIdx <= compactedTo {
-				delete(nodeEntries, raftIdx)
+				s.dropEntry(key, nodeEntries, raftIdx)
 			}
 		}
 	}
@@ -3582,13 +3670,13 @@ func (p *pendingMemUpdates) applyTo(s *walShard) {
 		firstIdx := eu.entries[0].Index
 		_, overwrite := nodeEntries[firstIdx]
 		for j := range eu.entries {
-			nodeEntries[eu.entries[j].Index] = eu.entries[j]
+			s.putEntry(eu.key, nodeEntries, eu.entries[j])
 		}
 		if overwrite {
 			lastIdx := eu.entries[len(eu.entries)-1].Index
 			for k := range nodeEntries {
 				if k > lastIdx {
-					delete(nodeEntries, k)
+					s.dropEntry(eu.key, nodeEntries, k)
 				}
 			}
 		}
@@ -4625,7 +4713,7 @@ func (db *DB) RemoveEntriesTo(shardID, replicaID, index uint64) error {
 	if nodeEntries, ok := shard.entries[key]; ok {
 		for raftIdx := range nodeEntries {
 			if raftIdx <= index {
-				delete(nodeEntries, raftIdx)
+				shard.dropEntry(key, nodeEntries, raftIdx)
 			}
 		}
 	}
@@ -5269,6 +5357,8 @@ func (db *DB) AtRestProtection() logdb.AtRestProtection {
 var _ logdb.EpochAwareLogDB = (*DB)(nil)
 var _ logdb.PerBarrierEpochAwareLogDB = (*DB)(nil)
 var _ logdb.AtRestProtectedLogDB = (*DB)(nil)
+
+var _ logdb.LogMemoryReporter = (*DB)(nil)
 
 // setStateSegment records segID as the segment holding the latest durable
 // State record for key. Last write wins. Caller must hold s.mu and

@@ -28,6 +28,8 @@ import (
 // Compile-time interface compliance check.
 var _ MetricsCollector = (*PrometheusMetricsCollector)(nil)
 
+var _ LogMemoryMetrics = (*PrometheusMetricsCollector)(nil)
+
 // latencyBuckets defines histogram buckets for latency observations in seconds.
 // Range: 100us to 10s covering microsecond-level fast-path through slow I/O.
 var latencyBuckets = []float64{
@@ -80,6 +82,10 @@ type PrometheusMetricsCollector struct {
 	// Expose this via promhttp.HandlerFor(collector.Registry, ...) to
 	// serve metrics on an HTTP endpoint.
 	Registry *prometheus.Registry
+
+	// logMemorySource reports the log store's in-memory entry bytes for
+	// quicraft_logdb_memory_bytes; nil until SetLogMemorySource.
+	logMemorySource atomic.Pointer[func() uint64]
 
 	// EnablePerMessageMetrics enables detailed per-shard/target/type
 	// message metrics. This is expensive and should only be enabled
@@ -506,9 +512,35 @@ func NewPrometheusMetricsCollectorWithConfig(cfg config.MetricsConfig) *Promethe
 		)
 	}
 
+	collectors = append(collectors, prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Namespace: "quicraft",
+			Subsystem: "logdb",
+			Name:      "memory_bytes",
+			Help:      "Bytes of log entries the log store holds in memory, across all shards.",
+		},
+		func() float64 {
+			src := c.logMemorySource.Load()
+			if src == nil {
+				return 0
+			}
+			return float64((*src)())
+		},
+	))
+
 	reg.MustRegister(collectors...)
 
 	return c
+}
+
+// SetLogMemorySource sets the function quicraft_logdb_memory_bytes reads at
+// scrape time. It implements LogMemoryMetrics.
+func (c *PrometheusMetricsCollector) SetLogMemorySource(total func() uint64) {
+	if total == nil {
+		c.logMemorySource.Store(nil)
+		return
+	}
+	c.logMemorySource.Store(&total)
 }
 
 // ---------------------------------------------------------------------------
@@ -946,6 +978,15 @@ func NewSampledMetricsCollector(inner MetricsCollector, sampleRate uint64) *Samp
 	return &SampledMetricsCollector{
 		MetricsCollector: inner,
 		SampleRate:       sampleRate,
+	}
+}
+
+// SetLogMemorySource forwards to the wrapped collector when it implements
+// LogMemoryMetrics. The gauge is read at scrape time, not observed, so it is
+// never sampled. It implements LogMemoryMetrics.
+func (s *SampledMetricsCollector) SetLogMemorySource(total func() uint64) {
+	if lm, ok := s.MetricsCollector.(LogMemoryMetrics); ok {
+		lm.SetLogMemorySource(total)
 	}
 }
 
