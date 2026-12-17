@@ -1505,13 +1505,20 @@ func stepFollower(r *raft, msg proto.Message) error {
 		return r.handleReadIndexResp(msg)
 	case proto.Propose:
 		// Checked before the no-leader refusal so the binding is consumed
-		// either way, and before forwarding, which would drop it.
-		if r.takeBoundConfigChanges(msg.Entries) {
-			return ErrBoundConfigChangeNotLeader
-		}
+		// either way, and before forwarding, which would drop it. A bound
+		// change is refused for its own entry; the others go on.
+		var notLeader error
 		if r.leaderID == noLeader {
-			return &NotLeaderError{LeaderID: 0}
+			notLeader = &NotLeaderError{LeaderID: 0}
 		}
+		entries, refused := r.refuseBoundConfigChanges(msg.Entries, notLeader)
+		if refused != nil && len(entries) == 0 {
+			return refused
+		}
+		if notLeader != nil {
+			return notLeader
+		}
+		msg.Entries = entries
 		// Client activity: exit quiesce so the election timer runs at
 		// normal speed while proposals are in flight.
 		r.recordActivity()
@@ -1533,13 +1540,16 @@ func stepFollower(r *raft, msg proto.Message) error {
 		// own iteration. The entry structs are copied; Cmd is shared, which is safe
 		// because the queue only ever overwrites the Entry structs it owns and
 		// never mutates the caller's command bytes.
-		if len(msg.Entries) > 0 {
+		if len(msg.Entries) > 0 && refused == nil {
 			forwarded := make([]proto.Entry, len(msg.Entries))
 			copy(forwarded, msg.Entries)
 			msg.Entries = forwarded
 		}
 		msg.To = r.leaderID
 		r.send(msg)
+		if refused != nil {
+			return refused
+		}
 		return nil
 	default:
 		return nil
@@ -1593,8 +1603,11 @@ func stepCandidate(r *raft, msg proto.Message) error {
 		r.stepDownToFollower(msg)
 		return r.handleSnapshot(msg)
 	case proto.Propose, proto.ReadIndex:
-		if msg.Type == proto.Propose && r.takeBoundConfigChanges(msg.Entries) {
-			return ErrBoundConfigChangeNotLeader
+		if msg.Type == proto.Propose {
+			notLeader := &NotLeaderError{LeaderID: 0}
+			if _, refused := r.refuseBoundConfigChanges(msg.Entries, notLeader); refused != nil {
+				return refused
+			}
 		}
 		// A campaigning replica knows no leader, so it refuses both client
 		// request types the way handleFollowerReadIndex and stepFollower's
@@ -2814,6 +2827,52 @@ func (r *raft) takeBoundConfigChanges(entries []proto.Entry) bool {
 		}
 	}
 	return found
+}
+
+// refuseBoundConfigChanges consumes the binding of every bound config change
+// in entries, as takeBoundConfigChanges does, and refuses each such entry
+// alone with ErrBoundConfigChangeNotLeader: a non-leader must not forward
+// it, but its neighbours in the batch are independent proposals. It returns
+// the entries left to forward, in order, and the refusal, nil when none was
+// bound. With rest non-nil (no leader to forward to) and an entry bound,
+// every other entry is refused too, with rest, so each proposer is told
+// its own reason. The left entries are a fresh slice when any was refused.
+func (r *raft) refuseBoundConfigChanges(entries []proto.Entry, rest error) ([]proto.Entry, *ProposalEntriesRefusedError) {
+	if r.takeBoundConfigChange == nil {
+		return entries, nil
+	}
+	var refused *ProposalEntriesRefusedError
+	left := entries
+	for i := range entries {
+		e := &entries[i]
+		if e.Type&proto.EntryTypeMask == proto.EntryConfigChange &&
+			e.Key != 0 && r.takeBoundConfigChange(e.Key) {
+			if refused == nil {
+				refused = &ProposalEntriesRefusedError{}
+				left = append(make([]proto.Entry, 0, len(entries)-1), entries[:i]...)
+			}
+			refused.Refused = append(refused.Refused, RefusedEntry{Entry: *e, Pos: i, Err: ErrBoundConfigChangeNotLeader})
+			continue
+		}
+		if refused != nil {
+			left = append(left, *e)
+		}
+	}
+	if refused == nil || rest == nil {
+		return left, refused
+	}
+	all := make([]RefusedEntry, 0, len(entries))
+	next := 0
+	for i := range entries {
+		if next < len(refused.Refused) && refused.Refused[next].Pos == i {
+			all = append(all, refused.Refused[next])
+			next++
+			continue
+		}
+		all = append(all, RefusedEntry{Entry: entries[i], Pos: i, Err: rest})
+	}
+	refused.Refused = all
+	return nil, refused
 }
 
 // validateConfigChangePolicy enforces this node's WitnessConfig policy
