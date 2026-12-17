@@ -105,4 +105,47 @@ func TestPreviousCandidate(t *testing.T) {
 			}
 		})
 	}
+
+	// PREVIOUS_CANDIDATE_TAGS reads the tags from another namespace (make
+	// release-candidate's refs/release-baseline, the release remote's
+	// tags) and ignores refs/tags, so a local-only tag is never chosen.
+	for _, tag := range []string{"v0.9.0", "v0.10.0-rc.10", "v0.10.0"} {
+		git("update-ref", "refs/release-baseline/"+tag, "refs/tags/"+tag)
+	}
+	runIn := func(ns string, args ...string) (string, error) {
+		cmd := exec.CommandContext(t.Context(), script, args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(), "PREVIOUS_CANDIDATE_TAGS="+ns)
+		out, err := cmd.Output()
+		return strings.TrimSpace(string(out)), err
+	}
+	for _, tc := range []struct {
+		name, ns string
+		args     []string
+		want     string
+	}{
+		{"namespace skips local-only tags", "refs/release-baseline", []string{"v1.1.0-rc.1", "HEAD"}, "v0.10.0"},
+		{"namespace with a trailing slash", "refs/release-baseline/", []string{"v1.1.0-rc.1", "HEAD"}, "v0.10.0"},
+		{"namespace holds the tag", "refs/release-baseline", []string{"v0.10.0"}, "v0.10.0-rc.10"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := runIn(tc.ns, tc.args...)
+			if err != nil {
+				t.Fatalf("PREVIOUS_CANDIDATE_TAGS=%s previous-candidate.sh %v: %v", tc.ns, tc.args, err)
+			}
+			if got != tc.want {
+				t.Errorf("PREVIOUS_CANDIDATE_TAGS=%s previous-candidate.sh %v = %s, want %s", tc.ns, tc.args, got, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct{ name, ns string }{
+		{"namespace outside refs", "release-baseline"},
+		{"empty namespace", "refs/none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := runIn(tc.ns, "v1.1.0-rc.1", "HEAD"); err == nil {
+				t.Errorf("PREVIOUS_CANDIDATE_TAGS=%s passed with %q; want a failure", tc.ns, got)
+			}
+		})
+	}
 }
