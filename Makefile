@@ -752,6 +752,34 @@ errfs-waldb:
 ci-errfs:
 	$(GO) test -race -count=1 $(ERRFS_TAGS) $(ERRFS_PKGS)
 
+# The mixed-version (rolling upgrade) test: three hosts on this build's wire
+# window restarted one at a time onto the next build's. CI runs it when a pull
+# request changes the transport, pkg/proto, pkg/wireswitch.go or the raft
+# package, and on the full tier; release.yml runs it as a gate (#1465).
+.PHONY: ci-nextwire
+#
+# `go test` passes when -run matches nothing (a dropped tag, a renamed test),
+# so the tagged build lists its selection first and every required test must
+# be in it; then the run counts the passes (docs/testing/infrastructure.md).
+NEXTWIRE_TESTS := TestNextWire_RollingUpgradeSwitchesOnlyOnceEveryReplicaRunsIt \
+	TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts
+.PHONY: ci-nextwire
+ci-nextwire:
+	@listing=$$($(GO) test -race -tags=quicraft_nextwire -list='^TestNextWire_' ./pkg/) || { printf '%s\n' "$$listing"; exit 1; }; \
+	for t in $(NEXTWIRE_TESTS); do \
+		if ! printf '%s\n' "$$listing" | grep -qx "$$t"; then \
+			echo "FAIL: -tags=quicraft_nextwire ./pkg/ does not discover $$t"; exit 1; \
+		fi; \
+	done
+	@out=$$($(GO) test -race -count=1 -v -tags=quicraft_nextwire ./pkg/ -run '^TestNextWire_' 2>&1); rc=$$?; \
+	printf '%s\n' "$$out" | grep -E '^(--- |ok|FAIL|PASS)'; \
+	[ $$rc -eq 0 ] || { printf '%s\n' "$$out" | tail -n 200; exit $$rc; }; \
+	for t in $(NEXTWIRE_TESTS); do \
+		if ! printf '%s\n' "$$out" | grep -qx -- "--- PASS: $$t ([0-9.]*s)"; then \
+			echo "FAIL: $$t did not pass under -tags=quicraft_nextwire"; exit 1; \
+		fi; \
+	done
+
 # ============================================================================
 # Performance Comparison Benchmarks
 # ============================================================================
@@ -1276,9 +1304,9 @@ check-lint-toolchain:
 # ============================================================================
 
 .PHONY: ci-full
-ci-full: ci ci-modules ci-cross ci-errfs ci-fuzz-seeds ci-fuzz-mutation ci-integration ci-netfault \
+ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutation ci-integration ci-netfault \
         build-fips verify-fips verify-fips-exempt
-	@echo "Full CI pipeline passed (untagged + integration + netfault + errfs + fuzz seeds + fuzz mutation + all modules on every platform + FIPS)"
+	@echo "Full CI pipeline passed (untagged + integration + netfault + errfs + nextwire + fuzz seeds + fuzz mutation + all modules on every platform + FIPS)"
 
 # ============================================================================
 # Heavyweight test offload to a remote build host
@@ -2113,6 +2141,7 @@ help:
 	@echo "                         This is what .github/workflows/ci.yml runs."
 	@echo "  ci-integration         Integration suite on the host (-tags=integration, -p 1)"
 	@echo "  ci-errfs               ErrorFS fault injection (-tags=quicraft_errfs)"
+	@echo "  ci-nextwire            Mixed-version upgrade test (-tags=quicraft_nextwire)"
 	@echo "  ci-fuzz-seeds          Every fuzz target vs its seeds + committed corpus"
 	@echo "  ci-modules             Build and vet every go.mod in the tree"
 	@echo "  ci-cross               Build and vet every module for each of CROSS_PLATFORMS"
@@ -2364,8 +2393,8 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 	if [ -z "$$tag" ] && [ -e pkg/proto/testdata/wire_layout.golden ]; then echo "ERROR: $$REL_REMOTE advertises no non-alpha v* release tag to use as the wire version baseline, but this tree holds pkg/proto/testdata/wire_layout.golden, so it has a wire layout to protect. Refusing to continue: push the baseline release tag to $$REL_REMOTE first. Nothing has been written."; exit 1; \
 	elif [ -z "$$tag" ]; then echo "check-wire-version: no non-alpha v* release tag yet; skipping the wire version gate"; \
 	else git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --no-prune --no-prune-tags "$$REL_REMOTE" "refs/tags/$$tag:refs/tags/$$tag" || { echo "ERROR: could not fetch the wire version baseline tag $$tag from $$REL_REMOTE into refs/tags/$$tag (a local tag of that name that differs from the remote's refuses). Nothing has been written."; exit 1; }; \
-	bash scripts/check-wire-version.sh "$$tag"; \
-	if [ -e scripts/check-disk-format.sh ] || [ -d pkg/proto/testdata/golden ]; then bash scripts/check-disk-format.sh "$$tag" "$$REL_VERSION"; \
+	bash scripts/check-wire-version.sh "$$tag" || exit 1; \
+	if [ -e scripts/check-disk-format.sh ] || [ -d pkg/proto/testdata/golden ]; then bash scripts/check-disk-format.sh "$$tag" "$$REL_VERSION" || exit 1; \
 	else echo "check-disk-format: no disk layout fixtures in this tree; skipping the disk format gate"; fi; fi; \
 	fi
 

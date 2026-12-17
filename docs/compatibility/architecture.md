@@ -84,6 +84,10 @@ format. Every other text links here instead of restating it.
   release's bytes stay beside the new fixture and a test reads them; the disk
   gate refuses a change without both.
 - **From v1.0.0-rc.2 on, the next candidate reads what the last one wrote.**
+  The disk gate holds every candidate to it, so an operator upgrading from the
+  release immediately before keeps every node's data directories
+  ([upgrade path](user.md#upgrade-path)); only a skipped candidate, or a
+  release before v1.0.0-rc.2, can require a wipe, and its notes say so.
 
 Until v1.0.0 the persisted version numbers do not move: 1 for every version
 number except the exported artifact header and the sealed-state MAC, which are
@@ -227,18 +231,19 @@ go-quicraft sits directly above go-enclave, so a break here starts the walk:
 
 ### Format versions start moving
 
-The pinning rule above ends when v1 ships. Until the first stable production
-v1 release, every format version stays at its current value, and none moves
-without the owner's explicit approval, asked for and granted each time
-([CLAUDE.md](../../CLAUDE.md)). The constants this governs are those in
-[engineering.md](engineering.md#version-discriminators): `proto.WireVersion`,
+When each version moves is the [format versioning](#format-versioning) rule;
+this section names the constants it governs, those in
+[engineering.md](engineering.md#version-discriminators). `proto.WireVersion`
+already moves: since v1.0.0-rc.1 a release that changes the wire layout bumps
+it, and the supremum rule ([above](#the-transport-version-is-a-supremum))
+applies to every such bump. The persisted version numbers stay at their
+current values until v1.0.0, and none moves without the owner's explicit
+approval, asked for and granted each time ([CLAUDE.md](../../CLAUDE.md)):
 `transport.WireVersion`, the `Membership` section version and `waldb`
 `membershipSectionVersion`, `walFormatVersion` (the `WALFORMAT` marker),
 `snapshotMetaVersion`, `snapshotArtifactVersion`, and the sealed root key
-versions and `sealedStateMACVersion`. After v1 the version numbers start
-incrementing, and the supremum rule for `proto.WireVersion`
-([above](#the-transport-version-is-a-supremum)) takes effect. The first
-post-1.0 bump of any of them is still the owner's to approve.
+versions and `sealedStateMACVersion`. After v1.0.0 they start incrementing;
+the first post-1.0 bump of any of them is still the owner's to approve.
 
 ### Migration discipline
 
