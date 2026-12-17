@@ -28,9 +28,13 @@ are what they are is in [architecture.md](architecture.md).
 
 ## Upgrade path
 
+Which data directories a new build opens is set by the
+[format versioning rule](architecture.md#format-versioning); beyond it there is
+no upgrade path but wipe and re-sync. Nothing in the codebase migrates an old
+data directory, and legacy formats fail closed.
+
 Data directories written by v1.0.0-rc.1 or any earlier build are wiped and
-re-synced: nothing in the codebase migrates them, and their legacy formats
-fail closed. This is the one exception to the retention guarantee, and it
+re-synced. This is the one exception to the retention guarantee, and it
 includes the upgrade from v1.0.0-rc.1 to v1.0.0-rc.2: v1.0.0-rc.2 does not open
 directories written by v1.0.0-rc.1.
 
@@ -42,7 +46,7 @@ disk layout reads the old one; no disk layout is changed in place from
 v1.0.0-rc.2.
 
 Before v1.0.0-rc.1 the wire format was exact-match: two binaries built from
-different commits before it may be mutually unreadable while both stamp the
+different commits before it, or from different unreleased commits, may be mutually unreadable while both stamp the
 same version, so nothing refuses the skew for you. A rolling upgrade between
 such builds is not supported: a new node and an old node never exchange
 traffic, so a node that starts on the new build cannot re-sync from peers
@@ -170,8 +174,9 @@ it accepts by version and then misreads.
 
 ## From v1.0.0
 
-Everything above describes the pre-release policy. The policy from the first
-stable release, with the answer to each open question, is in
+Everything above describes the pre-release policy, under the
+[format versioning rule](architecture.md#format-versioning). The policy from
+the first stable release, with the answer to each open question, is in
 [architecture.md](architecture.md#from-v100). It is acknowledged
 (#404); until v1.0.0 ships, plan an upgrade as described above.
 
