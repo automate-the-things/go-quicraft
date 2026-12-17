@@ -8,3 +8,9 @@
   replica whose committed entries are withheld during a snapshot recovery, or
   which restarted with a stale commit index, folds those changes first.
   Uncommitted log content still never blocks an election.
+- raft: a committed entry at or below the index the membership has already
+  been folded through, the bootstrap entry included, no longer changes the
+  membership again when it is applied; it still reaches the state machine
+  unchanged. A pre-campaign proof scan stopped by a log read error now
+  refuses the campaign for that timeout and retries on the next, instead of
+  counting as no later config change found (Refs #1478).
