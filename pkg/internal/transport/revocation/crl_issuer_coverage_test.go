@@ -354,3 +354,33 @@ func TestCRLIssuerCoverage_CrossSignedCopyAfterReload(t *testing.T) {
 	requireHandshakeAndEstablished(t, c, leafB, nil)
 	requireVerdict(t, c, revokedB, true, nil)
 }
+
+// TestCRLIssuerCoverage_NewCRLPathNotReadUntilRestart pins the behaviour the
+// CA rollover runbook relies on: a running checker reads only the CRL paths
+// it started with. Trusting a new CA (what ReloadMTLS does) and writing its
+// CRL to a second path leaves the new CA uncovered after a CRL poll; adding
+// the new CA's CRL as a second PEM block in the configured file covers it.
+func TestCRLIssuerCoverage_NewCRLPathNotReadUntilRestart(t *testing.T) {
+	oldCA, newCA := newTestCA(t), newTestCA(t)
+	leafNew := newCA.issueLeaf(t, coverageLeafB)
+	dir := t.TempDir()
+	configured := writeCRLFile(t, dir, "ca.crl", oldCA.createCRL(t))
+	c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{configured}}, oldCA.cert)
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("ReloadCRLs: %v", err)
+	}
+
+	writeCRLFile(t, dir, "new.crl", newCA.createCRL(t))
+	c.SetIssuers(oldCA.cert, newCA.cert)
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("ReloadCRLs with the new CRL at a second path: %v", err)
+	}
+	requireVerdict(t, c, leafNew, false, ErrNoCRLForIssuer)
+
+	both := append(oldCA.createCRL(t), newCA.createCRL(t)...)
+	writeCRLFile(t, dir, "ca.crl", both)
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("ReloadCRLs with both CRLs in the configured file: %v", err)
+	}
+	requireVerdict(t, c, leafNew, false, nil)
+}
