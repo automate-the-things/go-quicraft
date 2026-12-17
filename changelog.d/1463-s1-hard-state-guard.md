@@ -5,4 +5,5 @@
 
 ### Fixed
 
-- A waldb writer that passed the write gate and then waited for a shard lock now checks the poison flag again under the lock, and refuses with `ErrDBPoisoned` if a writer before it poisoned the DB (#1463).
+- A waldb writer that passed the write gate and then waited for a shard lock or the retired-replica registry lock now checks the poison flag again under the lock, and refuses with `ErrDBPoisoned` if a writer before it poisoned the DB (#1463).
+- memdb `SaveState` publishes the node of a replica that does not exist yet only after the batch is validated, so a refused first save no longer deletes what another writer stored for that replica meanwhile (#1463).
