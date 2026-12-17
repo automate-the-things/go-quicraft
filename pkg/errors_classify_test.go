@@ -161,6 +161,7 @@ func sentinelTable() []sentinelClassification {
 		{"ErrNonVotingRoleInMembers", ErrNonVotingRoleInMembers, false},
 		{"ErrImportLayoutUnknown", ErrImportLayoutUnknown, false},
 		{"ErrImportMembershipInvalid", ErrImportMembershipInvalid, false},
+		{"ErrImportRestartFromOneReplica", ErrImportRestartFromOneReplica, false},
 		{"ErrImportDataDirMismatch", ErrImportDataDirMismatch, false},
 		{"ErrImportSnapshotDirExists", ErrImportSnapshotDirExists, false},
 
