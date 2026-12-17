@@ -3,6 +3,7 @@ package memdb
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
@@ -69,5 +70,78 @@ func TestSaveStateConcurrentVotesOneWins(t *testing.T) {
 		if want := uint64(won + 2); st.Vote != want {
 			t.Fatalf("round %d: stored vote %d, want %d (the save that succeeded)", r, st.Vote, want)
 		}
+	}
+}
+
+
+// TestSaveStateRefusedFirstSaveKeepsConcurrentWrite runs a second writer on a
+// replica that does not exist yet while SaveState is between looking the
+// replica up and locking its node, and then refuses SaveState's batch, the
+// replica's first save. The refusal must leave the store as the second
+// writer left it: what that writer stored and was told it stored must still
+// be there, and neither writer may lose it to the other's cleanup.
+func TestSaveStateRefusedFirstSaveKeepsConcurrentWrite(t *testing.T) {
+	writers := map[string]func(db *MemDB, shardID, replicaID uint64) error{
+		"SaveBootstrap": func(db *MemDB, shardID, replicaID uint64) error {
+			return db.SaveBootstrap(shardID, replicaID, logdb.Bootstrap{Join: true})
+		},
+		"SaveState": func(db *MemDB, shardID, replicaID uint64) error {
+			return db.SaveState([]logdb.Update{{
+				ShardID: shardID, ReplicaID: replicaID,
+				State:   logdb.State{Term: 7, Vote: 2},
+				Entries: []logdb.Entry{{Index: 1, Term: 7}},
+			}})
+		},
+	}
+	stored := map[string]func(db *MemDB, shardID, replicaID uint64) error{
+		"SaveBootstrap": func(db *MemDB, shardID, replicaID uint64) error {
+			_, ok, err := db.GetBootstrap(shardID, replicaID)
+			if err == nil && !ok {
+				err = errors.New("stored bootstrap lost")
+			}
+			return err
+		},
+		"SaveState": func(db *MemDB, shardID, replicaID uint64) error {
+			st, _, err := db.ReadState(shardID, replicaID)
+			if err == nil && st.Term != 7 {
+				err = errors.New("stored hard state lost")
+			}
+			return err
+		},
+	}
+	for name, write := range writers {
+		t.Run(name, func(t *testing.T) {
+			const shardID, replicaID = 9, 4
+			db := New()
+			defer db.Close()
+			// The hook fires again in the second writer when it is a
+			// SaveState, and in a retry: only its first call runs the writer.
+			var fired atomic.Bool
+			var otherErr error
+			db.batchLockHook = func(k nodeKey) {
+				if k != (nodeKey{shardID: shardID, replicaID: replicaID}) || !fired.CompareAndSwap(false, true) {
+					return
+				}
+				done := make(chan error, 1)
+				go func() { done <- write(db, shardID, replicaID) }()
+				otherErr = <-done
+			}
+			// The second update regresses the term of the first: the whole
+			// batch is refused.
+			err := db.SaveState([]logdb.Update{
+				{ShardID: shardID, ReplicaID: replicaID, State: logdb.State{Term: 5, Vote: 1}},
+				{ShardID: shardID, ReplicaID: replicaID, State: logdb.State{Term: 3}},
+			})
+			var regression *logdb.HardStateRegressionError
+			if !errors.As(err, &regression) {
+				t.Fatalf("refused first save: got %v, want HardStateRegressionError", err)
+			}
+			if otherErr != nil {
+				t.Fatalf("concurrent %s: %v", name, otherErr)
+			}
+			if err := stored[name](db, shardID, replicaID); err != nil {
+				t.Fatalf("concurrent %s was told it stored, then lost it: %v", name, err)
+			}
+		})
 	}
 }

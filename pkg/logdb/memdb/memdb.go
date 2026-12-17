@@ -95,6 +95,11 @@ type MemDB struct {
 	// byte count without a lock; totalEntryBytes is the sum over all of them.
 	counted         sync.Map // nodeKey -> *nodeData
 	totalEntryBytes atomic.Uint64
+	// batchLockHook, when set, is called by SaveState for each replica of
+	// its batch after it looked the replica's node up and before it locks
+	// it. Tests set it before any writer runs, to run another writer at that
+	// point; it is nil otherwise.
+	batchLockHook func(nodeKey)
 }
 
 // beginWrite takes removalMu for reading and then checks the database is still
@@ -347,6 +352,9 @@ func (m *MemDB) lockBatchNodes(updates []logdb.Update) (map[nodeKey]*nodeData, [
 				return held, created, logdb.ErrReplicaRetired
 			}
 			nd, made := m.getOrCreateNodeReport(k)
+			if m.batchLockHook != nil {
+				m.batchLockHook(k)
+			}
 			nd.mu.Lock()
 			m.mu.RLock()
 			live := m.nodes[k] == nd
