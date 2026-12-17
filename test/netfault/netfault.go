@@ -274,6 +274,10 @@ func Heal() {
 	mu.Lock()
 	defer mu.Unlock()
 	cur.Store(nil)
+	// Wait out every Decide that read the old plan, so its counts land
+	// before they are cleared and DecidedHolds covers its copies.
+	decideMu.Lock()
+	defer decideMu.Unlock()
 	dropped.Store(0)
 	partitioned.Store(0)
 	delayed.Store(0)
@@ -346,6 +350,8 @@ func SetLinkFaults(from, to uint64, f LinkFaults) {
 //
 // shardID is ignored, as in Drop.
 func Decide(shardID, from, to uint64) Action {
+	decideMu.RLock()
+	defer decideMu.RUnlock()
 	s := cur.Load()
 	if s == nil {
 		return Action{}
@@ -363,6 +369,7 @@ func Decide(shardID, from, to uint64) Action {
 	default:
 		if a.Delay > 0 {
 			delayed.Add(1)
+			decidedHolds.Add(uint64(1 + a.Duplicates))
 		}
 		if a.Duplicates > 0 {
 			duplicated.Add(uint64(a.Duplicates))
@@ -441,6 +448,34 @@ func Pending() int64 {
 // two reads.
 func Holds() uint64 {
 	return holds.Load()
+}
+
+// decideMu orders Decide against Heal: Decide holds it shared while it reads
+// the plan and counts its decision, and Heal takes it once it has cleared the
+// plan, so every decision made under the old plan is counted when Heal returns.
+var decideMu sync.RWMutex
+
+// decidedHolds counts the delayed copies Decide asked for over the life of the
+// process. Heal does not reset it: it is matched against holds (see Settled).
+var decidedHolds atomic.Uint64
+
+// DecidedHolds reports how many delayed copies Decide has asked for since the
+// process started: one per delayed message and one per extra copy of it.
+func DecidedHolds() uint64 {
+	return decidedHolds.Load()
+}
+
+// Settled reports whether every delayed copy Decide asked for has been
+// registered with Hold and has settled. The transport holds a delayed copy
+// after Decide returns, so Pending alone can read zero while a copy decided
+// under a fault plan is not yet on a timer; Settled waits for its Hold too.
+// After Heal returns no copy can be decided any more, so once Settled holds no
+// faulted copy can still reach a send queue. It relies on every delayed
+// decision being held, as the transport does; a test that calls Decide by
+// hand with a delay must not rely on it afterwards.
+func Settled() bool {
+	decided := decidedHolds.Load()
+	return holds.Load() >= decided && held.Load() == 0
 }
 
 // Draw salts keep the loss, duplicate and jitter draws of one message

@@ -1064,19 +1064,6 @@ func (t *QUICTransport) Send(msgs []proto.Message) {
 
 	for i := range msgs {
 		msg := msgs[i] // copy the message value (shallow)
-		// Injected network fault (integration builds only). Decided before
-		// the deep copies below so a dropped message costs nothing, and a drop
-		// is silent: the connection stays up and no error is reported,
-		// exactly as a lossy or partitioned network behaves. In a normal build
-		// netFaultEnabled is a false constant and this whole branch is
-		// compiled away.
-		var fault netFaultAction
-		if netFaultEnabled {
-			fault = netFaultDecide(msg.ShardID, msg.From, msg.To)
-			if fault.Drop {
-				continue
-			}
-		}
 		copyMessageRefs(&msg)
 		addr, err := t.reg.Resolve(msg.ShardID, msg.To)
 		if err != nil {
@@ -1095,6 +1082,20 @@ func (t *QUICTransport) Send(msgs []proto.Message) {
 			}
 			continue
 		}
+		// Injected network fault (integration builds only). Decided once the
+		// target resolved, so every delayed copy the injector decides is held
+		// by netFaultDeliver with no exit in between, and a drop is silent:
+		// the connection stays up and no error is reported, exactly as a
+		// lossy or partitioned network behaves. In a normal build
+		// netFaultEnabled is a false constant and this whole branch is
+		// compiled away.
+		var fault netFaultAction
+		if netFaultEnabled {
+			fault = netFaultDecide(msg.ShardID, msg.From, msg.To)
+			if fault.Drop {
+				continue
+			}
+		}
 		if netFaultEnabled && (fault.Delay > 0 || fault.Duplicates > 0) {
 			if !t.netFaultDeliver(addr, msg, fault, debugOn) {
 				return // transport stopped
@@ -1102,7 +1103,7 @@ func (t *QUICTransport) Send(msgs []proto.Message) {
 			continue
 		}
 		if netFaultEnabled {
-			if !t.netFaultEnqueue(addr, msg, fault, debugOn) {
+			if !t.netFaultEnqueue(addr, msg, fault, debugOn, nil) {
 				return // transport stopped
 			}
 			continue
@@ -1159,13 +1160,17 @@ func copyMessageRefs(msg *proto.Message) {
 // set and settled when it fires, whatever then becomes of it, so a test can
 // wait until no copy decided under a fault plan is still on a timer.
 func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault netFaultAction, debugOn bool) bool {
+	// The copies of one message share its send position: only the first to
+	// enter the queue reports it, so a late duplicate is not counted as a
+	// distinct message released out of send order.
+	reported := new(atomic.Bool)
 	for c := 0; c <= fault.Duplicates; c++ {
 		m := msg
 		if c > 0 {
 			copyMessageRefs(&m)
 		}
 		if fault.Delay <= 0 {
-			if !t.netFaultEnqueue(addr, m, fault, debugOn) {
+			if !t.netFaultEnqueue(addr, m, fault, debugOn, reported) {
 				return false
 			}
 			continue
@@ -1176,7 +1181,7 @@ func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault ne
 			if t.stopped.Load() {
 				return
 			}
-			t.netFaultEnqueue(addr, m, fault, debugOn)
+			t.netFaultEnqueue(addr, m, fault, debugOn, reported)
 		})
 	}
 	return true
@@ -1188,16 +1193,22 @@ func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault ne
 // and counts as reordering only an inversion that happened there. A message
 // dropped on a full queue is not reported, and neither is a heartbeat, which
 // travels a separate priority queue. It returns false only when the
-// transport has stopped.
-func (t *QUICTransport) netFaultEnqueue(addr string, msg proto.Message, fault netFaultAction, debugOn bool) bool {
+// transport has stopped. reported is shared by the copies of one message:
+// only the first copy queued reports it, so the injector sees each distinct
+// message once; nil reports every queued message.
+func (t *QUICTransport) netFaultEnqueue(addr string, msg proto.Message, fault netFaultAction, debugOn bool, reported *atomic.Bool) bool {
 	t.netFaultMu.Lock()
 	defer t.netFaultMu.Unlock()
 	running, queued := t.enqueue(addr, msg, debugOn)
-	if queued && !isHeartbeatMessage(msg.Type) {
-		netFaultDelivered(msg.From, msg.To, fault)
+	if queued && !isHeartbeatMessage(msg.Type) && (reported == nil || reported.CompareAndSwap(false, true)) {
+		netFaultReport(msg.From, msg.To, fault)
 	}
 	return running
 }
+
+// netFaultReport is where netFaultEnqueue reports a message's send position:
+// netFaultDelivered, which a test replaces to count the reports.
+var netFaultReport = netFaultDelivered
 
 // debugEnabled reports whether the default logger would emit a Debug record.
 // The variadic slog.Debug form builds its []any and boxes every value at the
