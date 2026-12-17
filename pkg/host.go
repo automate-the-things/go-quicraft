@@ -4537,19 +4537,71 @@ func (h *Host) attachLogMemorySource() {
 	if !ok {
 		return
 	}
-	if rep, ok := h.logdb.(logdb.LogMemoryReporter); ok {
-		lm.SetLogMemorySource(rep.TotalLogMemory)
+	rep, ok := h.logdb.(logdb.LogMemoryReporter)
+	if !ok {
+		return
+	}
+	key, tracked := logMemoryOwnerKey(h.metrics)
+	logMemoryOwners.mu.Lock()
+	defer logMemoryOwners.mu.Unlock()
+	lm.SetLogMemorySource(rep.TotalLogMemory)
+	// Recorded only once the collector took the source: a callback that
+	// panics or calls runtime.Goexit leaves no owner entry behind.
+	if tracked {
+		logMemoryOwners.byCollector[key] = h
 	}
 }
 
-// detachLogMemorySource clears the collector's log-memory source, so a closed
-// host reports no bytes and the collector no longer references its log store.
+// logMemoryOwners records, per collector, the host whose source the
+// collector's log-memory gauge holds, so a closing host clears only its own.
+// Hosts sharing one collector each install their source on start; the last
+// one to install owns it.
+var logMemoryOwners = struct {
+	mu          sync.Mutex
+	byCollector map[any]*Host
+}{byCollector: make(map[any]*Host)}
+
+// logMemoryOwnerKey returns the key identifying the collector m reports to.
+// Each host wraps the embedder's collector in its own safeMetricsCollector,
+// so the key is the wrapped collector, which hosts sharing it have in
+// common. A collector whose value cannot be a map key falls back to the
+// host's own wrapper: such a host then clears only a source it installed.
+func logMemoryOwnerKey(m MetricsCollector) (any, bool) {
+	var k any = m
+	if s, ok := m.(*safeMetricsCollector); ok && s != nil {
+		k = s.inner
+	}
+	if v := reflect.ValueOf(k); v.IsValid() && v.Comparable() {
+		return k, true
+	}
+	if v := reflect.ValueOf(m); v.IsValid() && v.Comparable() {
+		return m, true
+	}
+	return nil, false
+}
+
+// detachLogMemorySource clears the collector's log-memory source when this
+// host installed the one it holds, so a closed host reports no bytes and the
+// collector no longer references its log store, while a host sharing the
+// collector keeps the source it installed later.
 // A callback that panics or calls runtime.Goexit ends only itself.
 func (h *Host) detachLogMemorySource() {
 	lm, ok := h.metrics.(LogMemoryMetrics)
 	if !ok {
 		return
 	}
+	key, tracked := logMemoryOwnerKey(h.metrics)
+	if !tracked {
+		return
+	}
+	logMemoryOwners.mu.Lock()
+	defer logMemoryOwners.mu.Unlock()
+	// Another host sharing the collector installed its source after this
+	// one, or this host installed none: the gauge is not this host's.
+	if logMemoryOwners.byCollector[key] != h {
+		return
+	}
+	delete(logMemoryOwners.byCollector, key)
 	// The collector is embedder code running inside Close's stopOnce: a
 	// panic guard cannot stop a runtime.Goexit from ending this goroutine
 	// before the LogDB, the barriers and the directory lock are released,
