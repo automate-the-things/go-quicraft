@@ -2674,6 +2674,9 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	// leaves it stuck true.
 	entries := msg.Entries
 	var refused *ProposalEntriesRefusedError
+	// Per-entry diagnostics are written after the loop, when every refused
+	// binding in the batch has been released (validateProposedConfigChange).
+	var diags []func()
 	foundCC := false
 	for i := range msg.Entries {
 		err := r.proposedEntryError(&msg.Entries[i])
@@ -2682,16 +2685,21 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 			case r.pendingConfigChange || foundCC:
 				err = ErrPendingConfigChange
 			default:
-				err = r.validateProposedConfigChange(msg.Entries[i].Key, msg.Entries[i].Cmd)
+				var diag func()
+				diag, err = r.validateProposedConfigChange(msg.Entries[i].Key, msg.Entries[i].Cmd)
+				if diag != nil {
+					diags = append(diags, diag)
+				}
 			}
 			if err == nil {
 				foundCC = true
 			}
 		}
 		if err != nil {
-			// The refusal is recorded here, before the log line below: a
-			// refused config change releases its binding now, so a panic at
-			// that line cannot leave it held.
+			// The refusal is recorded here, before any log line: a refused
+			// config change releases its binding now, and every line for the
+			// batch is written after the loop, so a panic at one cannot leave
+			// this binding or a later entry's held.
 			r.takeBoundConfigChanges(msg.Entries[i : i+1])
 			if refused == nil {
 				refused = &ProposalEntriesRefusedError{}
@@ -2703,6 +2711,9 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 		if refused != nil {
 			entries = append(entries, msg.Entries[i])
 		}
+	}
+	for _, diag := range diags {
+		diag()
 	}
 	if refused != nil {
 		slog.Warn("proposed entries refused",
@@ -2773,41 +2784,46 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 // fields that failed to parse — so admitting it would put an unvalidated
 // membership change into the durable log of every replica. Rejecting costs a legitimate
 // client nothing: it never produces bytes that do not decode.
-func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) error {
+func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) (func(), error) {
 	// The binding is taken before anything else: every return below is a
 	// refusal or a validation, and a refused entry's binding must be released
 	// before any log line is written, so nothing that line does can strand it.
+	// The diagnostic is returned, not written: the caller writes it once the
+	// whole batch is classified, so a handler at this line cannot observe or
+	// strand the binding of a later entry either.
 	bound := r.takeBoundConfigChange != nil && key != 0 && r.takeBoundConfigChange(key)
 	var cc proto.ConfigChange
 	n, err := cc.UnmarshalFrom(cmd)
 	if err != nil {
-		slog.Warn("rejected config change with an undecodable payload at propose time",
-			"shard", r.shardID,
-			"replica", r.replicaID,
-			"error", err,
-		)
-		return ErrConfigChangeUnmarshal
+		return func() {
+			slog.Warn("rejected config change with an undecodable payload at propose time",
+				"shard", r.shardID,
+				"replica", r.replicaID,
+				"error", err,
+			)
+		}, ErrConfigChangeUnmarshal
 	}
 	// The whole command must be the encoding. proposedEntryError exempts a
 	// membership change from the application payload limit because its
 	// fields are bounded, and Raft appends the entire Cmd: bytes past the
 	// decoded change would enter the log unchecked, up to the wire ceiling.
 	if n != len(cmd) {
-		slog.Warn("rejected config change with trailing bytes at propose time",
-			"shard", r.shardID,
-			"replica", r.replicaID,
-			"decoded", n,
-			"length", len(cmd),
-		)
-		return ErrConfigChangeUnmarshal
+		return func() {
+			slog.Warn("rejected config change with trailing bytes at propose time",
+				"shard", r.shardID,
+				"replica", r.replicaID,
+				"decoded", n,
+				"length", len(cmd),
+			)
+		}, ErrConfigChangeUnmarshal
 	}
 	if bound {
 		cc.MustMatchConfigChangeID = true
 	}
 	if r.validateConfigChange != nil {
-		return r.validateConfigChange(cc)
+		return nil, r.validateConfigChange(cc)
 	}
-	return r.validateConfigChangePolicy(cc)
+	return nil, r.validateConfigChangePolicy(cc)
 }
 
 // ErrBoundConfigChangeNotLeader refuses, on a replica that is not the leader,

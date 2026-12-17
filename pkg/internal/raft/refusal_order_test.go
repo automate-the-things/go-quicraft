@@ -262,3 +262,48 @@ func TestPeerHandle_MixedBatchRefusesOnlyInvalidChange(t *testing.T) {
 		t.Fatalf("committed %d, control %d", p.r.log.committed, control.r.log.committed)
 	}
 }
+
+// TestPeerHandle_TwoRefusedChangesReleasedBeforeWarn: with two bound,
+// malformed config changes in one batch, both bindings are released before
+// any per-entry diagnostic is written. A handler that watches both keys sees
+// no line while either is held, and a panic at the first warning leaves
+// neither held.
+func TestPeerHandle_TwoRefusedChangesReleasedBeforeWarn(t *testing.T) {
+	batch := func(t *testing.T) []proto.Entry {
+		undecodable := proto.Entry{Type: proto.EntryConfigChange, Key: 61, Cmd: []byte{0xff, 0xff, 0xff}}
+		trailing := refusalOrderCC(t, 62, proto.ConfigChange{Type: proto.AddNode, ReplicaID: 7, Address: "addr7"})
+		trailing.Cmd = append(trailing.Cmd, 0)
+		return []proto.Entry{undecodable, trailing}
+	}
+	tc := refusalOrderCase{name: "two_malformed", batch: batch}
+	keys := []uint64{61, 62}
+	for _, panics := range []bool{false, true} {
+		p := refusalOrderPeer(t, tc)
+		h := &refusalOrderHandler{p: p, watch: keys, panics: panics}
+		slog.SetDefault(slog.New(h))
+
+		panicked := func() (got bool) {
+			defer func() {
+				if v := recover(); v != nil {
+					if _, ok := v.(refusalOrderPanic); !ok {
+						panic(v)
+					}
+					got = true
+				}
+			}()
+			_ = p.Handle(refusalOrderPropose(batch(t)...))
+			return false
+		}()
+		if panics && !panicked {
+			t.Fatal("fixture: the refusal wrote no Warn line")
+		}
+		if len(h.held) != 0 {
+			t.Fatalf("panics=%v: log lines written while a refused binding was held: %q", panics, h.held)
+		}
+		for _, k := range keys {
+			if _, ok := p.boundConfigChanges.Load(k); ok {
+				t.Fatalf("panics=%v: refused binding %d still held after Handle", panics, k)
+			}
+		}
+	}
+}
