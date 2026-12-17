@@ -1,8 +1,12 @@
 package buildgates
 
 import (
+	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -102,7 +106,7 @@ func TestReleaseUpgradeGateFailureStopsTheCandidate(t *testing.T) {
 				"package upgrade\n\nimport (\n\t\"os/exec\"\n\t\"testing\"\n)\n\n"+
 					"func TestFixture(t *testing.T) {\n"+
 					"\tfor _, args := range [][]string{{\"fetch\", \"-q\", \"--no-tags\", \""+fixtureRemote+"\", \"main\"}, {\"merge\", \"-q\", \"--ff-only\", \"FETCH_HEAD\"}} {\n"+
-					"\t\tif out, err := exec.Command(\"git\", append([]string{\"-C\", \"../..\"}, args...)...).CombinedOutput(); err != nil {\n"+
+					"\t\tif out, err := exec.Command(\"git\", append([]string{\"-C\", "+strconv.Quote(f.dir)+"}, args...)...).CombinedOutput(); err != nil {\n"+
 					"\t\t\tt.Fatalf(\"git %v: %v\\n%s\", args, err, out)\n\t\t}\n\t}\n}\n", 0o644)
 			f.git("add", ".")
 			f.git("commit", "-qm", "the tested commit")
@@ -153,6 +157,7 @@ func TestReleaseUpgradeGateFailureStopsTheCandidate(t *testing.T) {
 			if refs := f.remoteRefs(); refs != pushed {
 				t.Errorf("the remote changed after a refused candidate:\n%s\nwant:\n%s", refs, pushed)
 			}
+			requireNoUpgradeWorktree(t, f)
 		})
 	}
 }
@@ -198,4 +203,58 @@ func requireUpgradeFrom(t *testing.T, out string) {
 	if want := "UPGRADE_FIXTURE_FROM=" + m[2] + "\n"; !strings.Contains(out, want) {
 		t.Errorf("make test-upgrade did not receive the verified commit of %s (want %q):\n%s", upgradeFromRC, want, out)
 	}
+}
+
+// upgradeEnvProbe is a fixture test/upgrade test that fails when a credential
+// of the caller's environment (upgradeLeaks) reaches the upgrade harness, and
+// logs the directory it runs in as UPGRADE_FIXTURE_DIR=<dir> (#1512).
+const upgradeEnvProbe = "package upgrade\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\n" +
+	"func TestFixture(t *testing.T) {\n" +
+	"\tfor _, k := range []string{\"GITHUB_TOKEN\", \"GH_TOKEN\", \"SSH_AUTH_SOCK\", \"FIXTURE_SECRET\"} {\n" +
+	"\t\tif v, ok := os.LookupEnv(k); ok {\n\t\t\tt.Fatalf(\"%s=%q reached the upgrade harness\", k, v)\n\t\t}\n\t}\n" +
+	"\twd, err := os.Getwd()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n" +
+	"\tt.Logf(\"UPGRADE_FIXTURE_DIR=%s\", wd)\n}\n"
+
+// upgradeLeaks are credentials make release-candidate's caller holds; none may
+// reach the upgrade harness, which runs under env -i with a short list.
+var upgradeLeaks = []string{"GITHUB_TOKEN=fixture-token", "GH_TOKEN=fixture-token", "SSH_AUTH_SOCK=/nonexistent/fixture-agent", "FIXTURE_SECRET=fixture"}
+
+// requireUpgradeIsolated checks, in the output of a make release-candidate
+// whose fixture runs upgradeEnvProbe, that the upgrade harness ran in a
+// temporary worktree of the tested commit, never the live checkout, and that
+// the worktree is gone once the gate ends.
+func requireUpgradeIsolated(t *testing.T, f *releaseFixture, out string) {
+	t.Helper()
+	m := regexp.MustCompile(`UPGRADE_FIXTURE_DIR=(\S+)`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("the upgrade harness did not run the fixture's probe:\n%s", out)
+	}
+	dir := m[1]
+	for _, live := range []string{f.dir, evalSymlinks(t, f.dir)} {
+		if dir == live || strings.HasPrefix(dir, live+string(filepath.Separator)) {
+			t.Errorf("the upgrade harness ran in the live checkout %s, not a temporary worktree of the tested commit", dir)
+		}
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the upgrade gate left its worktree %s behind (stat: %v)", dir, err)
+	}
+	requireNoUpgradeWorktree(t, f)
+}
+
+// requireNoUpgradeWorktree fails when the fixture repository still lists a
+// worktree besides the live checkout: the gate removes its own on every exit.
+func requireNoUpgradeWorktree(t *testing.T, f *releaseFixture) {
+	t.Helper()
+	if list := f.git("worktree", "list", "--porcelain"); strings.Count(list, "worktree ") != 1 {
+		t.Errorf("the upgrade gate left a worktree registered:\n%s", list)
+	}
+}
+
+func evalSymlinks(t *testing.T, p string) string {
+	t.Helper()
+	r, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }

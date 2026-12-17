@@ -609,18 +609,20 @@ func TestReleaseCandidateCutsAnRcTag(t *testing.T) {
 
 	const rc = "v1.9.5-rc.2"
 	appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), "\n## [1.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n")
-	f.git("add", "CHANGELOG.md")
+	writeFile(t, filepath.Join(f.dir, "test/upgrade/fixture_test.go"), upgradeEnvProbe, 0o644)
+	f.git("add", "CHANGELOG.md", "test/upgrade/fixture_test.go")
 	f.git("commit", "-qm", "changelog for the candidate")
 
 	run := func(version string) (string, error) {
 		f.pushMain()
-		return f.make("release-candidate", "VERSION="+version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
+		return f.make("release-candidate", append([]string{"VERSION=" + version, "RELEASE_REMOTE=" + fixtureRemote, "RELEASE_ALLOWED_SIGNERS=" + signers}, upgradeLeaks...)...)
 	}
 
 	if out, err := run(rc); err != nil {
 		t.Fatalf("release-candidate refused %s: %v\n%s", rc, err, out)
 	} else {
 		requireUpgradeFrom(t, out)
+		requireUpgradeIsolated(t, f, out)
 	}
 	if got := f.version(); got != "1.9.5-rc.2\n" {
 		t.Errorf("VERSION = %q, want %q (unprefixed)", got, "1.9.5-rc.2\n")
