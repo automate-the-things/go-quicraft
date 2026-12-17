@@ -477,6 +477,9 @@ func TestRefusalFor_WrapperKeepsWrappedKinds(t *testing.T) {
 	if !errors.Is(got, syscall.ENOSPC) {
 		t.Fatalf("refusalFor(1) = %v, want errors.Is ENOSPC", got)
 	}
+	if !errors.Is(got, pe) {
+		t.Fatalf("refusalFor(1) = %v, want errors.Is the wrapped error itself", got)
+	}
 	var p *os.PathError
 	if !errors.As(got, &p) || p.Path != "/wal/seg" {
 		t.Fatalf("refusalFor(1) = %v, want errors.As *os.PathError", got)
@@ -508,6 +511,9 @@ func TestRefusalFor_WrapperKeepsKindsInMixedBranch(t *testing.T) {
 	}
 	if !errors.Is(got, syscall.ENOSPC) {
 		t.Fatalf("refusalFor(1) = %v, want errors.Is ENOSPC", got)
+	}
+	if !errors.Is(got, pe) {
+		t.Fatalf("refusalFor(1) = %v, want errors.Is the wrapped error itself", got)
 	}
 	var p *os.PathError
 	if !errors.As(got, &p) || p.Path != "/wal/seg" {
@@ -549,6 +555,9 @@ func TestRefusalFor_OwnRefusalHoldsNoWrapper(t *testing.T) {
 	}
 	if len(own.kinds) != 1 || own.kinds[0] != errTestRefusalKind {
 		t.Fatalf("ownRefusal kinds = %v, want only the wrapper's kind", own.kinds)
+	}
+	if errors.Is(got, errTestIsKind) {
+		t.Fatal("refusalFor(1) matches errTestIsKind, which only the wrapper's Is matches")
 	}
 	banned := map[uintptr]string{
 		reflect.ValueOf(w).Pointer():  "the wrapper",
