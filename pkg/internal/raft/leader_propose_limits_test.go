@@ -209,7 +209,8 @@ func TestLeaderPropose_InvalidEntryRefusedAlone(t *testing.T) {
 // with ErrConfigChangeUnmarshal, local or follower-forwarded, and nothing is
 // appended.
 func TestLeaderPropose_ConfigChangeTrailingBytesRefused(t *testing.T) {
-	const limit = 63
+	// The limit admits the whole command, so the decoder alone refuses it.
+	const limit = 1 << 20
 	for _, remote := range []bool{false, true} {
 		r := limitsLeader(t, limit, 0, config.NoCompression)
 		cmd := append(testConfigChangeCmd(4), bytes.Repeat([]byte("x"), 4096)...)
@@ -223,6 +224,33 @@ func TestLeaderPropose_ConfigChangeTrailingBytesRefused(t *testing.T) {
 		}
 		if r.pendingConfigChange {
 			t.Fatalf("remote=%v: a refused config change armed pendingConfigChange", remote)
+		}
+	}
+}
+
+// TestLeaderPropose_ConfigChangeTrailingBytesSizeChecked pins that a
+// membership command is exempt from the payload limit only when the
+// propose-time decoder consumes all of it: one with trailing bytes is held
+// to the limit like an application entry, pending change or not.
+func TestLeaderPropose_ConfigChangeTrailingBytesSizeChecked(t *testing.T) {
+	const limit = 63
+	for _, remote := range []bool{false, true} {
+		for _, pending := range []bool{false, true} {
+			r := limitsLeader(t, limit, 0, config.NoCompression)
+			if pending {
+				if err := r.step(limitsPropose(r, remote, []proto.Entry{{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(5)}})); err != nil {
+					t.Fatalf("remote=%v: first config change refused: %v", remote, err)
+				}
+			}
+			cmd := append(testConfigChangeCmd(4), bytes.Repeat([]byte("x"), 4096)...)
+			last := r.log.lastIndex()
+			err := r.step(limitsPropose(r, remote, []proto.Entry{{Key: 1, Type: proto.EntryConfigChange, Cmd: cmd}}))
+			if !errors.Is(err, ErrEntryTooLarge) {
+				t.Fatalf("remote=%v pending=%v: step returned %v, want ErrEntryTooLarge", remote, pending, err)
+			}
+			if got := r.log.lastIndex(); got != last {
+				t.Fatalf("remote=%v pending=%v: lastIndex %d -> %d, want unchanged", remote, pending, last, got)
+			}
 		}
 	}
 }

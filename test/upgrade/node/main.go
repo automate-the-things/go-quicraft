@@ -4,7 +4,7 @@
 // directories. It may therefore import only the standard library and packages
 // that exist, with the APIs used here, at the previous candidate.
 //
-// It reads a JSON spec (the path is its only argument), starts a Host with the
+// It reads a JSON spec from stdin, starts a Host with the
 // WAL fsyncing every write, starts the shard, and serves the harness over
 // HTTP:
 //
@@ -111,10 +111,10 @@ func die(format string, args ...any) {
 }
 
 func main() {
-	if len(os.Args) != 2 {
-		die("usage: node <spec.json>")
+	if len(os.Args) != 1 {
+		die("usage: node < spec.json")
 	}
-	raw, err := os.ReadFile(os.Args[1])
+	raw, err := io.ReadAll(os.Stdin)
 	if err != nil {
 		die("read spec: %v", err)
 	}
