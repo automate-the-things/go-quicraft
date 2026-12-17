@@ -32,10 +32,16 @@ var releaseWorkflowFile = filepath.Join(repoRoot, ".github", "workflows", "relea
 var buildTagSkipDirs = []string{".git", "contrib", "test/performance"}
 
 var (
-	quicraftTagRe = regexp.MustCompile(`\bquicraft_[A-Za-z0-9_]+\b`)
-	makeVarDefRe  = regexp.MustCompile(`^(?:export\s+|override\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:::=|:=|\?=|\+=|=)\s*(.*)$`)
-	makeVarRefRe  = regexp.MustCompile(`\$[({]([A-Za-z_][A-Za-z0-9_]*)[)}]`)
-	tagsArgRe     = regexp.MustCompile(`-tags[= ]+(?:'([^']*)'|"([^"]*)"|([^\s'"]+))`)
+	quicraftTagRe   = regexp.MustCompile(`\bquicraft_[A-Za-z0-9_]+\b`)
+	makeVarDefRe    = regexp.MustCompile(`^(?:export\s+|override\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:::=|:=|\?=|\+=|=)\s*(.*)$`)
+	makeVarRefRe    = regexp.MustCompile(`\$[({]([A-Za-z_][A-Za-z0-9_]*)[)}]`)
+	makeDefineRe    = regexp.MustCompile(`^define\s+([A-Za-z_][A-Za-z0-9_-]*)\s*$`)
+	makeCallRe      = regexp.MustCompile(`\$\(call ([A-Za-z_][A-Za-z0-9_-]*)[,)]`)
+	makeRuleRe      = regexp.MustCompile(`^([A-Za-z0-9_./%-]+(?:[ \t]+[A-Za-z0-9_./%-]+)*)[ \t]*::?(?:[ \t]+(.*))?$`)
+	workflowMakeRe  = regexp.MustCompile(`\bmake[ \t]+(?:-[^\s]+[ \t]+)*([A-Za-z0-9_.-]+)`)
+	shellCmdSplitRe = regexp.MustCompile(`&&|\|\||;|\n|\$\$\(|\$\(shell |[ \t]\|[ \t]|\{[ \t]`)
+	shellAssignRe   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+	tagsArgRe       = regexp.MustCompile(`-tags[= ]+(?:'([^']*)'|"([^"]*)"|([^\s'"]+))`)
 )
 
 // treeBuildTags returns every quicraft_* tag named in a //go:build line of a
@@ -87,32 +93,82 @@ func treeBuildTags(root string) (map[string]string, error) {
 	return tags, err
 }
 
-// makefileRunTags returns every tag a Makefile recipe passes to -tags, with
-// the recipe's variables expanded, so a tag reaches a recipe either as a
-// literal or through a variable such as FUZZ_TAGS or ERRFS_TAGS.
-func makefileRunTags(makefile string) (map[string]bool, error) {
-	raw, err := os.ReadFile(makefile)
+// makefileRunTags returns every tag that a go command in root's Makefile
+// passes to -tags, counting only recipes CI runs: the targets a workflow under
+// root/.github/workflows runs with make, and what they reach through
+// prerequisites, $(MAKE) and $(call). Variables are expanded, so a tag reaches
+// a recipe either as a literal or through a variable such as FUZZ_TAGS. A tag
+// in an echo, or in a target no workflow reaches, does not count.
+func makefileRunTags(root string) (map[string]bool, error) {
+	raw, err := os.ReadFile(filepath.Join(root, "Makefile"))
 	if err != nil {
 		return nil, err
 	}
 	// Join continued lines; a recipe's continuation keeps its leading tab.
 	text := strings.ReplaceAll(string(raw), "\\\n", " ")
 	vars := map[string][]string{}
-	var recipes []string
+	type rule struct {
+		prereqs []string
+		recipe  []string
+	}
+	rules := map[string]*rule{}
+	var current []*rule
+	var define string
+	var defineBody []string
 	for _, line := range strings.Split(text, "\n") {
+		if define != "" {
+			if strings.TrimSpace(line) == "endef" {
+				vars[define] = append(vars[define], strings.Join(defineBody, "\n"))
+				define, defineBody = "", nil
+			} else {
+				defineBody = append(defineBody, line)
+			}
+			continue
+		}
+		if m := makeDefineRe.FindStringSubmatch(line); m != nil {
+			define = m[1]
+			continue
+		}
 		if strings.HasPrefix(line, "\t") {
 			if l := strings.TrimSpace(line); l != "" && !strings.HasPrefix(l, "#") {
-				recipes = append(recipes, l)
+				for _, r := range current {
+					r.recipe = append(r.recipe, l)
+				}
 			}
+			continue
+		}
+		if t := strings.TrimSpace(line); t == "" || strings.HasPrefix(t, "#") {
 			continue
 		}
 		if m := makeVarDefRe.FindStringSubmatch(line); m != nil {
 			vars[m[1]] = append(vars[m[1]], m[2])
+			current = nil
+			continue
+		}
+		current = nil
+		if m := makeRuleRe.FindStringSubmatch(line); m != nil {
+			prereqs := m[2]
+			if i := strings.Index(prereqs, ";"); i >= 0 {
+				prereqs = prereqs[:i]
+			}
+			for _, name := range strings.Fields(m[1]) {
+				r := rules[name]
+				if r == nil {
+					r = &rule{}
+					rules[name] = r
+				}
+				r.prereqs = append(r.prereqs, prereqs)
+				current = append(current, r)
+			}
 		}
 	}
 	expand := func(s string) string {
+		s = strings.ReplaceAll(s, "$(MAKE)", "make")
 		for range 16 {
-			next := makeVarRefRe.ReplaceAllStringFunc(s, func(ref string) string {
+			next := makeCallRe.ReplaceAllStringFunc(s, func(ref string) string {
+				return strings.Join(vars[makeCallRe.FindStringSubmatch(ref)[1]], "\n")
+			})
+			next = makeVarRefRe.ReplaceAllStringFunc(next, func(ref string) string {
 				return strings.Join(vars[makeVarRefRe.FindStringSubmatch(ref)[1]], " ")
 			})
 			if next == s {
@@ -122,15 +178,80 @@ func makefileRunTags(makefile string) (map[string]bool, error) {
 		}
 		return s
 	}
+
+	// The roots: every target a workflow runs with make.
+	workflows, err := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.yml"))
+	if err != nil {
+		return nil, err
+	}
+	var queue []string
+	for _, wf := range workflows {
+		body, err := os.ReadFile(wf)
+		if err != nil {
+			return nil, err
+		}
+		for _, line := range strings.Split(string(body), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "#") {
+				continue
+			}
+			for _, m := range workflowMakeRe.FindAllStringSubmatch(line, -1) {
+				queue = append(queue, m[1])
+			}
+		}
+	}
+
+	// Walk prerequisites and recursive make calls; count -tags only on a go
+	// command of a reached recipe, never on an echo or a target CI never runs.
+	reached := map[string]bool{}
 	run := map[string]bool{}
-	for _, r := range recipes {
-		for _, m := range tagsArgRe.FindAllStringSubmatch(expand(r), -1) {
-			for _, tag := range strings.FieldsFunc(m[1]+m[2]+m[3], func(c rune) bool { return c == ' ' || c == ',' }) {
-				run[tag] = true
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		r := rules[name]
+		if r == nil || reached[name] {
+			continue
+		}
+		reached[name] = true
+		for _, p := range r.prereqs {
+			queue = append(queue, strings.Fields(strings.ReplaceAll(expand(p), "|", " "))...)
+		}
+		for _, line := range r.recipe {
+			for _, cmd := range shellCmdSplitRe.Split(expand(line), -1) {
+				words := commandWords(cmd)
+				switch {
+				case len(words) > 1 && words[0] == "make":
+					queue = append(queue, words[1:]...)
+				case len(words) > 1 && filepath.Base(words[0]) == "go" && slices.Contains([]string{"test", "build", "vet", "run"}, words[1]):
+					for _, m := range tagsArgRe.FindAllStringSubmatch(cmd, -1) {
+						for _, tag := range strings.FieldsFunc(m[1]+m[2]+m[3], func(c rune) bool { return c == ' ' || c == ',' }) {
+							run[tag] = true
+						}
+					}
+				}
 			}
 		}
 	}
 	return run, nil
+}
+
+// commandWords returns a shell command's words from the command name on: the
+// recipe prefixes @, - and +, environment assignments and the wrappers that
+// run their argument are dropped.
+func commandWords(cmd string) []string {
+	words := strings.Fields(cmd)
+	for len(words) > 0 {
+		w := strings.TrimLeft(words[0], "@-+")
+		switch {
+		case w == "":
+			words = words[1:]
+		case shellAssignRe.MatchString(w), slices.Contains([]string{"if", "then", "else", "do", "!", "env", "exec", "time", "command"}, w):
+			words = words[1:]
+		default:
+			words[0] = w
+			return words
+		}
+	}
+	return nil
 }
 
 // untargetedBuildTags names every quicraft_* tag under root that no recipe
@@ -140,7 +261,7 @@ func untargetedBuildTags(root string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	run, err := makefileRunTags(filepath.Join(root, "Makefile"))
+	run, err := makefileRunTags(root)
 	if err != nil {
 		return nil, err
 	}
@@ -183,6 +304,7 @@ func TestEveryBuildTagIsRunByATarget(t *testing.T) {
 		write("pkg/a_test.go", "//go:build quicraft_newtag\n\npackage pkg\n")
 		write("contrib/x/b_test.go", "//go:build quicraft_contribonly\n\npackage x\n")
 		write("pkg/testdata/c.go", "//go:build quicraft_fixtureonly\n\npackage testdata\n")
+		write(".github/workflows/ci.yml", "jobs:\n  t:\n    steps:\n      # make dev-new is for people only\n      - run: make test\n      - run: scripts/in-image.sh \"$IMG\" make -k ci-new\n")
 		write("Makefile", "GO ?= go\n\n.PHONY: test\ntest:\n\t$(GO) test -tags=quicraft_other ./...\n")
 
 		got, err := untargetedBuildTags(root)
@@ -200,6 +322,33 @@ func TestEveryBuildTagIsRunByATarget(t *testing.T) {
 		write("Makefile", "ci-new:\n\tgo test -race -tags='integration quicraft_newtag' ./pkg/...\n")
 		if got, err := untargetedBuildTags(root); err != nil || len(got) != 0 {
 			t.Fatalf("with a literal target, untargeted tags = %q (err %v), want none", got, err)
+		}
+
+		// A tag counts only on a go command CI reaches.
+		for name, mk := range map[string]string{
+			"uncalled target":     "test:\n\tgo test ./...\ndev-new:\n\tgo test -tags=quicraft_newtag ./pkg/...\n",
+			"help recipe":         "test:\n\t@echo \"  dev-new   (go test -tags=quicraft_newtag)\"\n\t@printf '%s\\n' '-tags=quicraft_newtag'\n",
+			"help through a var":  "NEW := go test -tags=quicraft_newtag\ntest:\n\t@echo \"run $(NEW)\"\n",
+			"comment in a recipe": "test:\n\t# go test -tags=quicraft_newtag ./pkg/...\n\tgo test ./...\n",
+		} {
+			write("Makefile", mk)
+			got, err := untargetedBuildTags(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := []string{"quicraft_newtag (pkg/a_test.go)"}; !slices.Equal(got, want) {
+				t.Errorf("%s: untargeted tags = %q, want %q", name, got, want)
+			}
+		}
+		for name, mk := range map[string]string{
+			"prerequisite": "test: ci-new\n\tgo test ./...\nci-new2:\nx:\nci-new:\n\t@cd pkg && CGO_ENABLED=1 go test -tags=quicraft_newtag ./...\n",
+			"$(MAKE)":      "test:\n\t$(MAKE) dev-new\ndev-new:\n\tgo test -tags=quicraft_newtag ./pkg/...\n",
+			"$(call)":      "define run\n\t@listing=$$(go test -tags=quicraft_newtag -list=. $(1)) || exit 1\nendef\ntest:\n\t$(call run,./pkg/...)\n",
+		} {
+			write("Makefile", mk)
+			if got, err := untargetedBuildTags(root); err != nil || len(got) != 0 {
+				t.Errorf("%s: untargeted tags = %q (err %v), want none", name, got, err)
+			}
 		}
 	})
 }
