@@ -16,6 +16,7 @@ package revocation
 
 import (
 	"crypto/x509"
+	"encoding/pem"
 	"sync"
 	"testing"
 )
@@ -125,4 +126,48 @@ func TestSetIssuers_ConcurrentWithLookups(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+// TestSetIssuers_EarlyCRLCheckSeesOneIssuerSnapshot pins that the trusted and
+// retained issuer sets are published and read as one value: a CRL signature
+// check that runs while SetIssuers publishes a reload dropping the CRL's CA
+// still finds that CA in one of the two sets.
+func TestSetIssuers_EarlyCRLCheckSeesOneIssuerSnapshot(t *testing.T) {
+	oldCA := newTestCA(t)
+	newCA := newTestCA(t)
+	block, _ := pem.Decode(oldCA.createCRL(t, 30))
+	if block == nil {
+		t.Fatal("decode CRL PEM")
+	}
+	crl, err := x509.ParseRevocationList(block.Bytes)
+	if err != nil {
+		t.Fatalf("parse CRL: %v", err)
+	}
+
+	c := NewChecker(Config{Mode: ModeCRL}, oldCA.cert, newCA.cert)
+	var failures []error
+	ran := false
+	setIssuersPublishHook = func() {
+		ran = true
+		c.checkCRLSignatures("old.crl", []*x509.RevocationList{crl}, func(err error) {
+			failures = append(failures, err)
+		})
+	}
+	t.Cleanup(func() { setIssuersPublishHook = nil })
+
+	c.SetIssuers(newCA.cert)
+	if !ran {
+		t.Fatal("the publish hook did not run")
+	}
+	if len(failures) != 0 {
+		t.Fatalf("CRL signature check during the reload failed: %v", failures)
+	}
+	failures = nil
+	setIssuersPublishHook = nil
+	c.checkCRLSignatures("old.crl", []*x509.RevocationList{crl}, func(err error) {
+		failures = append(failures, err)
+	})
+	if len(failures) != 0 {
+		t.Fatalf("CRL signature check after the reload failed: %v", failures)
+	}
 }

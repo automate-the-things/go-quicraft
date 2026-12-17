@@ -15,6 +15,7 @@
 package revocation
 
 import (
+	"bytes"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"math/big"
@@ -129,14 +130,26 @@ func TestCRLKind_CoverageAndEntries(t *testing.T) {
 			covered: false, kept: true, earlierKept: true,
 		},
 		{
-			// A cut-off CRL block ahead of a complete one.
+			// A cut-off CRL block ahead of a complete one that starts a
+			// line of its own.
 			name: "malformed_pem",
 			crl: func(t *testing.T, ca *testCA) []byte {
 				good := buildCRL(t, ca, x509.RevocationList{RevokedCertificateEntries: listed(), Number: big.NewInt(2)})
-				cut := buildCRL(t, ca, x509.RevocationList{Number: big.NewInt(3)})
-				return append(append([]byte{}, cut[:len(cut)/2]...), good...)
+				return append(cutCRLBlock(t, ca, true), good...)
 			},
 			covered: false, kept: true, earlierKept: true,
+		},
+		{
+			// A cut-off CRL block whose last line runs on into the begin
+			// marker of a complete one: that marker does not start a
+			// line, so it is text inside the cut-off block, and the
+			// complete CRL after it is not taken.
+			name: "marker_after_cut_block",
+			crl: func(t *testing.T, ca *testCA) []byte {
+				good := buildCRL(t, ca, x509.RevocationList{RevokedCertificateEntries: listed(), Number: big.NewInt(2)})
+				return append(cutCRLBlock(t, ca, false), good...)
+			},
+			covered: false, kept: false, earlierKept: true,
 		},
 		{
 			// A CRL begin marker that does not start a line is text, as
@@ -180,4 +193,21 @@ func TestCRLKind_CoverageAndEntries(t *testing.T) {
 			requireRevoked(t, c, earlier, tc.earlierKept)
 		})
 	}
+}
+
+// cutCRLBlock returns a signed CRL block cut off about half way, at the end
+// of a line: with that line's newline when atLineEnd, so that what follows
+// starts a line, and without it otherwise, so that what follows runs on
+// the cut-off block's last line.
+func cutCRLBlock(t *testing.T, ca *testCA, atLineEnd bool) []byte {
+	t.Helper()
+	full := buildCRL(t, ca, x509.RevocationList{Number: big.NewInt(3)})
+	end := bytes.LastIndexByte(full[:len(full)/2], '\n')
+	if end <= 0 {
+		t.Fatal("CRL block has no line end in its first half")
+	}
+	if atLineEnd {
+		end++
+	}
+	return append([]byte{}, full[:end]...)
 }

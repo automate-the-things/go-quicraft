@@ -244,7 +244,9 @@ func TestCRLParse_MalformedPEMBlockFailsReload(t *testing.T) {
 			return append(append([]byte{}, good...), dropped[:len(dropped)/2]...)
 		}},
 		{name: "truncated_first", build: func(good, dropped []byte) []byte {
-			return append(append([]byte{}, dropped[:len(dropped)/2]...), good...)
+			// Cut at a line end, so that the complete block starts a line.
+			cut := bytes.LastIndexByte(dropped[:len(dropped)/2], '\n') + 1
+			return append(append([]byte{}, dropped[:cut]...), good...)
 		}},
 		{name: "invalid_base64_first", build: func(good, dropped []byte) []byte {
 			bad := bytes.Replace(dropped, []byte("\n"), []byte("\n*"), 2)
