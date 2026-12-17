@@ -58,6 +58,15 @@ import subprocess
 import sys
 import tempfile
 
+# v5.21.0: cr_facts (the forge's trees and dependency blobs) and cr_gen_re (no generated file verified) are stubbed in this suite: every changed path is a
+# regular file at both commits and every dependency change a version bump. code-review-v5210-tests.py runs the
+# real one against a stub forge.
+CR_FACTS_STUB = r"""cr_facts() { jq -c '[.[]? | objects | .filename, .previous_filename | strings] as $n
+  | {modes: ($n | map({key: ., value: {base: {mode: "100644"}, head: {mode: "100644"}}}) | from_entries),
+     deps: ($n | map({key: ., value: "pass"}) | from_entries)}' "$1" 2>/dev/null || echo null; }
+cr_gen_re() { :; }
+"""
+
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOW = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
 WF = WORKFLOW.read_text()
@@ -111,9 +120,11 @@ ENV = {"REVIEW_ROUTE_JQ": ROUTE_JQ, "CONFIG_APPROVERS": env_str("CONFIG_APPROVER
        "SENSITIVE_REPO_SH": env_block("SENSITIVE_REPO_SH"), "CR_DEFAULT_BRANCH": "main",
        "CR_NOTICE_SH": env_block("CR_NOTICE_SH"), "CLAUDE_FLOOR_JQ": env_block("CLAUDE_FLOOR_JQ"),
        "DEEP_REVIEW_PATHS": env_block("DEEP_REVIEW_PATHS"), "REVIEW_TIER": env_str("REVIEW_TIER").replace("''", "'"),
-       "CR_FALLBACK_SH": env_block("CR_FALLBACK_SH"), "CR_SKIP_SH": env_block("CR_SKIP_SH"), "CLAUDE_DEEP_MODEL": env_plain("CLAUDE_DEEP_MODEL"),
+       "CR_FALLBACK_SH": env_block("CR_FALLBACK_SH"), "CR_SKIP_SH": env_block("CR_SKIP_SH"),
+       "CR_STATUS_SH": env_block("CR_STATUS_SH"), "NOT_CODE_SH": env_block("NOT_CODE_SH") + CR_FACTS_STUB, "CLAUDE_DEEP_MODEL": env_plain("CLAUDE_DEEP_MODEL"),
        **{k: env_str(k) for k in ("TENANT_APPROVER_ID", "SENSITIVE_PATHS", "SENSITIVE_WORDS", "SENSITIVE_PARTS",
-                                  "REVIEW_LABELERS", "REVIEW_LARGE_FILES")}}
+                                  "REVIEW_LABELERS", "REVIEW_LARGE_FILES", "NON_CODE_PATHS", "REVIEWED_PATHS",
+                                  "CONFIG_ONLY_EXCLUDE")}}
 check("W the route, the head approval and the labeller lists are read from the workflow env",
       all(ENV.values()), ", ".join(k for k, v in ENV.items() if not v))
 RUNNER, NORUNNER, REVIEW, OPENCODE = job("runner"), job("norunner"), job("review"), job("review-opencode")
@@ -436,7 +447,7 @@ def norunner(reviews=(), files=("cmd/main.go",), reviewer="claude", effort="", m
            "SCOPE_RESULT": scope_result, "SCOPE": json.dumps(scope or SCOPE_ROW), "GITHUB_REPOSITORY": repo,
            **(env_extra or {})}
     rc, log, _, calls = run(GUARD, rt, env)
-    posts = [c for c in calls if c["m"] in ("POST", "PATCH")]
+    posts = [c for c in calls if c["m"] in ("POST", "PATCH") and "/statuses/" not in c["p"]]  # the Code Review status: the S checks
     notes = [json.loads(c["d"])["body"] for c in posts if c["d"] and json.loads(c["d"]).get("body", "").startswith("<!-- review-status:claude -->")]
     other = [c for c in posts if not (c["d"] and json.loads(c["d"]).get("body", "").startswith("<!-- review-status:"))]
     return rc, log, other, notes
@@ -455,13 +466,15 @@ check("N the marker and its route line (off a security path, the labels' choice 
       body.startswith(f"<!-- codex-review:selected head={SHA} round=1 reviewer=claude run=500 -->\n"
                       "<!-- review-route model=claude-sonnet-5-5 effort=- account=token-2 tier=default -->\n"), body)
 # B1: a deep path is reviewed deep on the Claude route: the deep model at high effort, whatever the labels say.
-for case, files, repo in (("go.mod", ("go.mod",), "o/go-luks2"), ("a Makefile", ("Makefile",), "o/go-luks2"),
-                          ("a ci/ file", ("ci/run.sh",), "o/go-luks2"),
-                          ("a repository with no DEEP_REVIEW_PATHS entry", ("cmd/main.go",), "o/no-such-repo")):
+for case, files, repo in (("a code file under pkg/luks2/", ("pkg/luks2/x.go",), "o/go-luks2"),
+                          ("a code file under internal/kdf/", ("internal/kdf/k.go",), "o/go-luks2")):
     rc, log, p, _ = norunner(files=files, repo=repo, effort="low", model="claude-sonnet-5-5")
     body = marker(p)
     check(f"B1 {case} with effort:low and a cheaper model: the deep model at high effort",
           "model=claude-opus-5-5 effort=high account=token-2 tier=deep" in body, body or log[-300:])
+rc, log, p, _ = norunner(files=("cmd/main.go",), repo="o/no-such-repo", effort="low", model="claude-sonnet-5-5")
+check("B1 ruling 2029 (d): a repository with no DEEP_REVIEW_PATHS entry is not deep", marker(p) and "tier=deep" not in marker(p),
+      marker(p) or log[-300:])
 rc, log, p, _ = norunner(files=tuple(f"cmd/f{i}.go" for i in range(300)), effort="low")
 check("B1 a complex change (300 files): high effort", "effort=high" in marker(p) and "tier=complex" in marker(p), marker(p) or log[-300:])
 rc, log, p, _ = norunner(files=("pkg/auth/login.go",), effort="medium")
@@ -469,8 +482,8 @@ check("N a sensitive path: high effort, and the Tenant must approve too",
       "effort=high" in marker(p) and "the Tenant must approve" in marker(p), marker(p) or log[-300:])
 # B2: the scope job's decision.
 rc, log, p, notes = norunner(scope=dict(SCOPE_ROW, row="false"))
-check("B2 a code change off a SPEC row branch: no Claude review, red, said on the PR",
-      rc == 3 and not p and notes and "not a SPEC row PR" in notes[-1], log)
+check("B2 a code change off a SPEC row branch: reviewed all the same (v5.21.0: a head that changes code is always reviewed)",
+      [c["p"] for c in p][-1:] == ["/actions/workflows/code-review-claude.yml/dispatches"], log)
 for case, sc in (("a docs-only change by a factory App", dict(SCOPE_ROW, code="false")), ("a config-only change", dict(SCOPE_ROW, config="true")),
                  ("a dependency update", dict(SCOPE_ROW, deps="true")), ("an InfoSec-cleared CI change", dict(SCOPE_ROW, skip="true"))):
     rc, log, p, notes = norunner(scope=sc)
@@ -509,7 +522,7 @@ check("N v5.20.4 the reviewer's approval of the moved head passes, nothing start
 check("N v5.20.4 the gates and the queue job keep the unfiltered reader",
       WF.count("v5.20.4: $REVIEWER's change request on an older head is no bar here") == 1)
 rc, log, p, notes = norunner(action="synchronize", label="")
-check("N a push starts no round (v5.18.0), said on the PR", rc == 3 and not p and notes and "starts no review round" in notes[-1], log)
+check("N a push starts the round (v5.21.0: no label is required)", [c["p"] for c in p][-1:] == ["/actions/workflows/code-review-claude.yml/dispatches"], log)
 rc, log, p, _ = norunner(reviewer="codex")
 check("N codex with no runner: the fallback chain, said on the PR (the unavailable marker)",
       marker(p).startswith(f"<!-- codex-review:unavailable head={SHA} round=1 tier=deep run=500 -->\n<!-- review-route model=")
@@ -567,12 +580,14 @@ check("C B3: the marker's route line is never read (an edit to it changes nothin
       (o.get("model"), o.get("effort"), o.get("account")) == ("claude-sonnet-5-5", "high", "token-5"), str(o))
 o, log = wait([mk(edited=True)], labels=LABS, events=EVS)
 check("C B3: an edited marker is refused, and said on the PR", o.get("state") == "refused" and "edited" in o.get("why", ""), str(o))
+o, log = wait([mk(cause="unavailable", edited=True)], labels=LABS, events=EVS)
+check("C B3: an edited unavailable marker (the fallback) is refused, and said on the PR", o.get("state") == "refused" and "edited" in o.get("why", ""), str(o))
 o, log = wait([mk()], labels=("review:claude", "account:token-4"), events=[ev("review:claude", OWNER), ev("account:token-4", OWNER)],
               routes=dict(ROUTES, claude=dict(ROUTES["claude"], accounts=["token-4", "token-5"])))
 check("C N4: token-4 is never sent to the executor", o.get("state") == "review" and o.get("account") == "-", str(o) + log[-300:])
 o, log = wait([mk()], labels=("review:claude", "account:token-9"), events=[ev("review:claude", OWNER), ev("account:token-9", OWNER)])
 check("C B3: an account off the allowlist is not sent", o.get("account") == "-", str(o))
-o, log = wait([mk()], files=("go.mod",), labels=("review:claude", "effort:low", "model:claude-sonnet-5-5"),
+o, log = wait([mk()], files=("pkg/luks2/x.go",), labels=("review:claude", "effort:low", "model:claude-sonnet-5-5"),
               events=[ev("review:claude", OWNER), ev("effort:low", OWNER), ev("model:claude-sonnet-5-5", OWNER)],
               routes=dict(ROUTES, claude=dict(ROUTES["claude"], efforts=["low", "high"])))
 check("C B1/B3: a deep path: the deep model at high effort, whatever the labels say",
@@ -629,7 +644,7 @@ check("V N1 neither workflow reads a CLAUDE_DEEP_MODEL variable", "vars.CLAUDE_D
 check("V N1 the wait job reads CLAUDE_DEEP_MODEL from the default branch's code-review.yml",
       re.search(r"for k in [^;]*\bCLAUDE_DEEP_MODEL\b[^;]*; do", WAIT) is not None)
 DEEPL = ("review:claude", "model:claude-sonnet-5-5")
-o, log = wait([mk()], files=("go.mod",), labels=DEEPL, events=[ev(l, OWNER) for l in DEEPL],
+o, log = wait([mk()], files=("pkg/luks2/x.go",), labels=DEEPL, events=[ev(l, OWNER) for l in DEEPL],
               env={"CLAUDE_DEEP_MODEL": "claude-haiku-4-5"})
 check("V N1 a deep path with CLAUDE_DEEP_MODEL set to a cheaper model in the environment: still claude-opus-5-5 at high",
       (o.get("state"), o.get("model"), o.get("effort")) == ("review", "claude-opus-5-5", "high"), str(o) + log[-300:])
@@ -644,7 +659,7 @@ rc, log, p, notes = norunner(reviewer="codex", comments=[FBE | {"id": 3}], extra
 check("V N2 norunner ignores an edited fallback marker (no wedge: Claude is dispatched) and says so",
       rc == 3 and [c["p"] for c in p][-1:] == ["/actions/workflows/code-review-claude.yml/dispatches"]
       and notes and "fallback comment 3 was edited" in notes[-1], log[-400:] + str(notes))
-o, log = wait([mk(), FBE | {"id": 2}], extra=crun("o/go-luks2"))
+o, log = wait([mk(), FBE | {"id": 2}], labels=("review:claude",), events=[ev("review:claude", OWNER)], extra=crun("o/go-luks2"))
 check("V N2 the wait job ignores an edited fallback marker (Claude reviews) and hands the note to the finish job",
       o.get("state") == "review" and "fallback comment 2 was edited" in o.get("notes", ""), str(o) + log[-300:])
 
@@ -674,7 +689,7 @@ check("V N3 an unread run: no fallback is read, and the note says the comments a
 rc, log, p, notes = norunner(reviewer="codex", comments=[FB | {"id": 3, "body": f"<!-- review-fallback head={SHA} to=codex -->\nx"}])
 check("V N3 norunner ignores an unbound fallback marker and says so", rc == 3 and notes and "names no Claude run" in notes[-1]
       and [c["p"] for c in p][-1:] == ["/actions/workflows/code-review-claude.yml/dispatches"], log[-300:])
-o, log = wait([mk(), FB | {"id": 2}], extra=crun("o/go-luks2", head_branch="feat"))
+o, log = wait([mk(), FB | {"id": 2}], labels=("review:claude",), events=[ev("review:claude", OWNER)], extra=crun("o/go-luks2", head_branch="feat"))
 check("V N3 the wait job ignores an unbound fallback marker", o.get("state") == "review" and "fallback comment 2" in o.get("notes", ""), str(o))
 check("V N3 the fallback comment names its own run", 'to=codex run=\\($i) -->' in CLL and '--arg i "$GITHUB_RUN_ID"' in CLL)
 check("V N3 one reader of the fallback marker: cr_fallback in the route, norunner and the wait job",
@@ -700,7 +715,7 @@ def claude_step(rt, lag_rt=None):
         so.bind(sp)
         lag = os.path.join(d, "lag.json")
         json.dump(lag_rt or {}, open(lag, "w"))
-        script = ('sleep() { if [ -s "$LAG" ] && [ "$(cat "$LAG")" != "{}" ]; then cp "$LAG" "$ROUTES"; fi; }\n' + CLAUDE_STEP)
+        script = ('sleep() { if [ "$1" = 15 ] && [ -s "$LAG" ] && [ "$(cat "$LAG")" != "{}" ]; then cp "$LAG" "$ROUTES"; fi; }\n' + CLAUDE_STEP)
         global CURL
         keep, CURL = CURL, CURL_EX
         try:
@@ -782,7 +797,8 @@ check("V N5 norunner's marker names the run that carried the round", f"reviewer=
 # fallback comment, and the route's notes post <!-- review-status:route -->.
 nr_fails = re.findall(r'\bfail "', GUARD)
 check(f"X norunner: every refusal ({len(nr_fails)}) goes through fail(), which posts the status comment",
-      len(nr_fails) >= 15 and re.search(r'fail\(\) \{ cr_notice claude ', GUARD) is not None and "exit 3" in GUARD.split("fail() {", 1)[1].split("}", 1)[0])
+      len(nr_fails) >= 15 and re.search(r'fail\(\) \{\s+cr_notice claude ', GUARD) is not None
+      and "exit 3" in GUARD.split("fail() {", 1)[1].split("\n          }", 1)[0])
 check("X norunner: the dispatch itself is said on the PR", 'cr_notice claude "Claude reviews' in GUARD)
 for st in ("stop", "unavailable", "refused"):
     check(f"X the finish job answers the wait job's {st} on the PR", f"success:{st})" in FIN)
@@ -858,7 +874,7 @@ check("P the codex status comment is posted by a job that never checks out code,
 pm = perms(REVIEW)
 check("P the review job, which checks out the head, holds no scope that can comment (no issues: or pull-requests: write)",
       "uses: actions/checkout@" in REVIEW and pm.get("issues") is None and pm.get("pull-requests") == "read"
-      and all(v != "write" for k, v in pm.items() if k != "actions"), str(pm))
+      and all(v != "write" for k, v in pm.items() if k not in ("actions", "statuses")), str(pm))  # statuses: the Code Review status
 for res in ("failure", "cancelled"):
     rc, log, w = status("", "", result=res)
     b = json.loads(w[0]["d"])["body"] if w and w[0]["d"] else ""
@@ -890,6 +906,51 @@ check("P a review:claude label on an event that starts no round: said on the PR,
 rc, log, p, notes = norunner(action="labeled", label="effort:high")
 check("P another label starts no round, and says so as before", rc == 3 and not p and notes and "starts no review round" in notes[-1], log[-300:])
 check("P code-review-claude.yml's finish job still answers a comment it cannot post", 'could not post the comment $1 on PR $PR_NUM' in FIN)
+
+# ---- T: v1.3.3, the two trust lists may come from variables ----------------------------
+# A repository whose public-text gate keeps logins out of tracked files sets the two lists from its variables;
+# the wait step read literals only and refused it ("has no TRUSTED_AUTHORS"). Carried from #254.
+LIT = {k: env_str(k) for k in ("TRUSTED_AUTHORS", "REVIEW_LABELERS")}
+
+
+def from_vars(keys, expr="${{{{ vars.{k} }}}}"):
+    t = WF
+    for k in keys:
+        t, n = re.subn(rf"^  {k}: .*$", lambda _m, k=k: f"  {k}: " + expr.format(k=k), t, count=1, flags=re.M)
+        check(f"T the fixture sets {k} in the workflow env", n == 1)
+    return {"GET /contents/.github/workflows/code-review.yml": [200, {"content": __import__("base64").b64encode(t.encode()).decode()}]}
+
+
+VARS = {"VARS_TRUSTED_AUTHORS": LIT["TRUSTED_AUTHORS"], "VARS_REVIEW_LABELERS": LIT["REVIEW_LABELERS"]}
+o, log = wait([mk()], labels=LABS, events=EVS, extra=from_vars(LIT), env=VARS)
+check("T both lists from their variables: the route is recomputed as from the literals",
+      (o.get("state"), o.get("model"), o.get("effort"), o.get("account")) == ("review", "claude-sonnet-5-5", "high", "token-5"),
+      str(o) + log[-400:])
+o, log = wait([mk()], labels=LABS, events=EVS, extra=from_vars(["REVIEW_LABELERS"]),
+              env={"VARS_REVIEW_LABELERS": f"{MALLORY}:1:User", "REVIEW_DEFAULT": "claude"})
+check("T the variable is the list the route reads: a labeller only the literal named is not trusted",
+      o.get("state") == "review" and o.get("model") == "claude-opus-5-5" and o.get("account") == "-", str(o) + log[-400:])
+o, log = wait([mk()], labels=LABS, events=EVS, extra=from_vars(["REVIEW_LABELERS"]),
+              env={"VARS_REVIEW_LABELERS": f"{MALLORY}:1:User"})
+check("T ... and with REVIEW_DEFAULT unset the untrusted review:claude label starts no Claude round",
+      o.get("state") == "stop" and "the review route chooses codex" in o.get("why", ""), str(o) + log[-400:])
+for k in LIT:
+    o, log = wait([mk()], labels=LABS, events=EVS, extra=from_vars(LIT), env=dict(VARS, **{"VARS_" + k: ""}))
+    check(f"T {k} from an empty variable fails closed (the step's own env literal is never read)",
+          o.get("state") == "unavailable" and f"takes {k} from vars.{k}, which is empty" in o.get("why", ""), str(o))
+o, log = wait([mk()], extra=from_vars(["TRUSTED_AUTHORS"], "${{{{ vars.{k} || '.*' }}}}"), env=VARS)
+check("T any other expression is refused as before", o.get("state") == "unavailable"
+      and "has no TRUSTED_AUTHORS" in o.get("why", ""), str(o))
+for k, val in (("CLAUDE_DEEP_MODEL", "claude-haiku-4-5"), ("TENANT_APPROVER_ID", "1")):
+    o, log = wait([mk()], extra=from_vars([k]), env=dict(VARS, **{"VARS_" + k: val}))
+    check(f"T {k} from a variable is still refused (only the two trust lists; N1)",
+          o.get("state") == "unavailable" and f"has no {k}" in o.get("why", ""), str(o))
+check("T the wait step passes exactly the two trust-list variables, and no CLAUDE_DEEP_MODEL variable",
+      WJ.count("          VARS_TRUSTED_AUTHORS: ${{ vars.TRUSTED_AUTHORS }}\n") == 1
+      and WJ.count("          VARS_REVIEW_LABELERS: ${{ vars.REVIEW_LABELERS }}\n") == 1
+      and len(re.findall(r"\bVARS_[A-Z_]+:", CLL)) == 2 and "vars.CLAUDE_DEEP_MODEL" not in CLL)
+check("T the key list keeps CLAUDE_DEEP_MODEL and CR_FALLBACK_SH",
+      re.search(r"for k in [^;]*\bCLAUDE_DEEP_MODEL\b[^;]*\bCR_FALLBACK_SH\b[^;]*; do", WAIT) is not None)
 
 # ---- E: v5.20.5, the codex job only on a round or carry event ------------------------------
 def expr(jobtext, key):
@@ -972,12 +1033,13 @@ check("E Gitea: the gate still runs on every event", all("gate" in e_jobs(e_ctx(
 check("E Gitea: a labeled ci:full still runs no codex job, a labeled task:ready still may",
       "review" not in e_jobs(e_ctx("labeled", "ci:full", server="https://gitea.example"))
       and "review" in e_jobs(e_ctx("labeled", "task:ready", server="https://gitea.example")))
-check("E the gate's step is unchanged: a skipped review job still reads the standing verdict",
-      "skipped\n          # (no review asked by this event) still reads the standing verdict." in GATE)
+_rr = re.search(r'case "\$REVIEW_RESULT" in\n((?:            [^\n]*\n)+?)          esac', GATE)
+check("E the gate's step is unchanged: a skipped review job still reads the standing verdict (only failure and cancelled refuse)",
+      _rr is not None and re.findall(r"^            ([a-z|]+)\)", _rr.group(1), re.M) == ["failure", "cancelled"], _rr and _rr.group(1))
 
 # ---- W: wiring and documentation ----------------------------------------------------------
-check("W code-review.yml is v5.20.6", WF.startswith("# code-review-template: v5.20.6 "), WF[:40])
-check("W code-review-claude.yml is v1.3.2", CLL.startswith("# code-review-claude-template: v1.3.2 "), CLL[:40])
+check("W code-review.yml is v5.21.0", WF.startswith("# code-review-template: v5.21.0 "), WF[:40])
+check("W code-review-claude.yml is v1.3.6", CLL.startswith("# code-review-claude-template: v1.3.6 "), CLL[:40])
 check("W the route step runs first and the probe is skipped on the route to Claude",
       RUNNER.index("id: route") < RUNNER.index("id: probe") and "        if: steps.route.outputs.reviewer != 'claude'\n" in RUNNER)
 check("W route is claude when chosen or when the runner is absent",
@@ -997,13 +1059,13 @@ size = len(WF.encode())
 # LOCAL (go-quicraft): the complete released workflow plus this repository's three local security blocks, so 480,000 (as trusted-imx95).
 check(f"W the workflow stays under the ceiling with this repository's local lines: {size} bytes, at most 480,000",
       size <= 480_000)
-check("W the changelog beside the workflow has the v5.20.6 entry first, then v5.20.5, v5.20.4, v5.20.3, v5.20.2, v5.20.1 and v5.20.0",
-      CHANGELOG.split("```text\n", 1)[-1].startswith("# v5.20.6 ") and "\n# v5.20.5 " in CHANGELOG and "\n# v5.20.4 " in CHANGELOG and "\n# v5.20.3 " in CHANGELOG and "\n# v5.20.2 " in CHANGELOG and "\n# v5.20.1 " in CHANGELOG and "\n# v5.20.0 " in CHANGELOG)
+check("W the changelog beside the workflow has the v5.21.0 entry first, then v5.20.8, v5.20.7, v5.20.6, v5.20.5, v5.20.4, v5.20.3, v5.20.2, v5.20.1 and v5.20.0",
+      CHANGELOG.split("```text\n", 1)[-1].startswith("# v5.21.0 ") and "\n# v5.20.8 " in CHANGELOG and "\n# v5.20.7 " in CHANGELOG and "\n# v5.20.6 " in CHANGELOG and "\n# v5.20.5 " in CHANGELOG and "\n# v5.20.4 " in CHANGELOG and "\n# v5.20.3 " in CHANGELOG and "\n# v5.20.2 " in CHANGELOG and "\n# v5.20.1 " in CHANGELOG and "\n# v5.20.0 " in CHANGELOG)
 if HANDBOOK:
     root = HERE.parents[3]
     rd = (HERE.parent / "README.md").read_text()
-    check("W the README rows are v5.20.6 and v1.3.2 and it has the routing section",
-          "| `code-review.yml` | v5.20.6 |" in rd and "| `code-review-claude.yml` | v1.3.2 |" in rd
+    check("W the README rows are v5.21.0 and v1.3.6 and it has the routing section",
+          "| `code-review.yml` | v5.21.0 |" in rd and "| `code-review-claude.yml` | v1.3.6 |" in rd
           and "\n## Review routing\n" in rd and "CHANGELOG-code-review.md" in rd, "")
     check("V N6 the README's executor section requires runs of code-review-claude.yml on the default branch only",
           "(N6) the executor accepts a request only when its `run_id` is a run of" in rd)

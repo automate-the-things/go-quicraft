@@ -210,9 +210,35 @@ func (m *Manager) IsRegistered(clientID uint64) bool {
 //     PhD Figure 6.1 step 3, the caller should treat this the same as
 //     SESSION_EXPIRED.
 func (m *Manager) CheckDuplicate(clientID, seriesID, index uint64) (sm.Result, bool, error) {
+	sess, result, found, err := m.cachedResponse(clientID, seriesID, index)
+	if err != nil {
+		return sm.Result{}, false, err
+	}
+	if found {
+		sess.touchIndex(index)
+		return result, true, nil
+	}
+	return sm.Result{}, false, nil
+}
+
+// IsCachedDuplicate reports whether CheckDuplicate would answer the entry
+// from the response cache. Unlike CheckDuplicate it changes nothing, so the
+// apply path can ask it before deciding whether entries ahead of this one
+// must be applied first: a cached answer moves the session's last-active
+// index, and nothing may change the session table while entries before it
+// are still waiting for the user state machine.
+func (m *Manager) IsCachedDuplicate(clientID, seriesID, index uint64) bool {
+	_, _, found, err := m.cachedResponse(clientID, seriesID, index)
+	return err == nil && found
+}
+
+// cachedResponse is the read-only part of CheckDuplicate: it returns the
+// client's session and its cached response for seriesID, if any, or the
+// error CheckDuplicate returns.
+func (m *Manager) cachedResponse(clientID, seriesID, index uint64) (*clientSession, sm.Result, bool, error) {
 	sess, exists := m.sessions[clientID]
 	if !exists {
-		return sm.Result{}, false, ErrSessionNotFound
+		return nil, sm.Result{}, false, ErrSessionNotFound
 	}
 	// An entry BELOW the index that created this incarnation belongs to a
 	// PREVIOUS incarnation of the same clientID: the session expired and the
@@ -227,20 +253,16 @@ func (m *Manager) CheckDuplicate(clientID, seriesID, index uint64) (sm.Result, b
 	// Raft PhD Figure 6.1 step 3 prescribes. The comparison is index-based, so
 	// it is deterministic and replicated for free.
 	if index < sess.registeredIndex {
-		return sm.Result{}, false, ErrSessionNotFound
+		return nil, sm.Result{}, false, ErrSessionNotFound
 	}
 	// If seriesID <= respondedTo, the client has already acknowledged
 	// this result and the cached response was evicted. Re-applying would
 	// violate at-most-once semantics.
 	if seriesID <= sess.respondedTo {
-		return sm.Result{}, false, ErrResponseEvicted
+		return nil, sm.Result{}, false, ErrResponseEvicted
 	}
 	result, found := sess.responses[seriesID]
-	if found {
-		sess.touchIndex(index)
-		return result, true, nil
-	}
-	return sm.Result{}, false, nil
+	return sess, result, found, nil
 }
 
 // CanRecord reports whether a new (non-duplicate) result for the given

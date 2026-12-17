@@ -194,8 +194,12 @@ def section_a_f_b(src, ev):
           "B5 the codex job's output codex_unavailable reads only the guard's and the codex step's `unavailable`")
     writes = [m.start() for m in re.finditer(r'echo "unavailable=true"', rv)]
     fn = rv.find("codex_unavailable() {")
-    check(len(writes) == 1 and fn >= 0 and 0 < writes[0] - fn < 200,
-          f"B6 `unavailable=true` is written only inside codex_unavailable() ({len(writes)} writes)")
+    # v5.21.0: and by the two handoffs to Claude (guards 2, 4 and 5: handoff() and the codex step's budget check),
+    # each beside the reason it records in $WORK/codex-unavailable.
+    hf = rv.find("handoff() {")
+    reasoned = all("codex-unavailable" in rv[max(0, w - 200):w + 200] for w in writes)
+    check(len(writes) == 3 and fn >= 0 and 0 < writes[0] - fn < 200 and hf >= 0 and 0 < writes[1] - hf < 200 and reasoned,
+          f"B6 `unavailable=true` is written only inside codex_unavailable(), handoff() and the budget handoff, each with its reason ({len(writes)} writes)")
     calls = re.findall(r"unavailable_text ([^;\n|&]*)", rv)
     check(calls and all("codex.log" not in c and "findings" not in c for c in calls),
           f"B7 the unavailability text is read only from root logs, never codex.log ({calls})")

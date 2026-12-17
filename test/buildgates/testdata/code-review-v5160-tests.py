@@ -46,6 +46,15 @@ import subprocess
 import sys
 import tempfile
 
+# v5.21.0: cr_facts (the forge's trees and dependency blobs) and cr_gen_re (no generated file verified) are stubbed in this suite: every changed path is a
+# regular file at both commits and every dependency change a version bump. code-review-v5210-tests.py runs the
+# real one against a stub forge.
+CR_FACTS_STUB = r"""cr_facts() { jq -c '[.[]? | objects | .filename, .previous_filename | strings] as $n
+  | {modes: ($n | map({key: ., value: {base: {mode: "100644"}, head: {mode: "100644"}}}) | from_entries),
+     deps: ($n | map({key: ., value: "pass"}) | from_entries)}' "$1" 2>/dev/null || echo null; }
+cr_gen_re() { :; }
+"""
+
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOW = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "code-review.yml"
 # v5.20.0: the version history ships beside the workflow (CHANGELOG-code-review.md);
@@ -140,7 +149,18 @@ def head_env(src):
     # v5.20.1: skip_cause, which both gates eval (CR_SKIP_SH in the workflow env).
     m = re.search(r"\n  CR_SKIP_SH: \|\n((?:    [^\n]*\n|\n)+?)(?=  \S|\S)", src)
     out["CR_SKIP_SH"] = "".join(l[4:] + "\n" for l in m.group(1).split("\n")) if m else ""
+    # v5.21.0: the not-code split (NOT_CODE_SH, eval'd by the code steps and both gates); the commit status
+    # `Code Review` is stubbed here (code-review-v5210-tests.py runs the real one).
+    m = re.search(r"\n  NOT_CODE_SH: \|\n((?:    [^\n]*\n|\n)+?)(?=  \S|\S)", src)
+    out["NOT_CODE_SH"] = ("".join(l[4:] + "\n" for l in m.group(1).split("\n")) if m else "") + CR_FACTS_STUB
+    out["CR_STATUS_SH"] = "cr_status() { :; }; cr_gate_trap() { :; }"
     out["SENSITIVE_REPO_SH"] = "cr_repo_paths() { SENSITIVE_REPO_PATHS=; export SENSITIVE_REPO_PATHS; }"
+    # v5.21.0 (second review, A): cr_held, which every approval site runs, and cr_sensitive read these.
+    for k in ("NON_CODE_PATHS", "REVIEWED_PATHS", "CONFIG_ONLY_EXCLUDE"):
+        m = re.search(r"\n  " + k + r": '([^']*)'\n", src)
+        out[k] = m.group(1) if m else ""
+    # A direct cr_head_approval reads no held dependency file; a step that runs cr_held sets its own.
+    out["CR_HELD"] = "[]"
     return out
 
 
@@ -268,6 +288,13 @@ for glob, c, b in json.load(open(os.environ["FAKE_ROUTES"])):
     if fnmatch.fnmatchcase(req, glob):
         code, body = c, b
         break
+# v5.21.0: a change no model reviews passes on a green CI Gate; green unless a route says otherwise.
+# v5.21.0: the commit status Code Review (CR_STATUS_SH) is accepted unless a route says otherwise.
+if body == '{"message":"no route"}' and "/statuses/" in path:
+    code, body = 201, "{}"
+if body == '{"message":"no route"}' and "/check-runs?check_name=CI%20Gate" in path:
+    code, body = 200, json.dumps({"check_runs": [{"id": 1, "name": "CI Gate", "app": {"slug": "github-actions"},
+                                                  "status": "completed", "conclusion": "success"}]})
 if out:
     open(out, "w").write(body)
 else:
@@ -509,28 +536,45 @@ def section_h():
 
 # --- B --------------------------------------------------------------------
 
-# sha256 of the joined unchanged parts at aeaaa17, used when the commit is
+# sha256 of the joined unchanged parts at aeaaa17 (after v5210_undo), used when the commit is
 # not in this checkout (a shallow clone). Recompute with `git show`.
 DIGESTS = {
     # go-quicraft: this copy's local lines, as on main before v5.16.0 (the template's is aea45941...).
     "env CONFIG_ONLY_*": "3d3ff8b8209d476f4bec11a6072598ca123bd59f235405e3910a6373d71a7996",
-    # go-quicraft: this copy's local lines, as on main before v5.16.0 (the template's is f0c128e2...).
-    "hosted gate: the config-only reader": "237f39dda8429629fd20632ef2bd71e9123911bf5c3e8f9fa5fe435d432084db",
-    # go-quicraft: this copy's local lines, as on main before v5.16.0 (the template's is f0c128e2...).
-    "folded gate step: the config-only reader": "237f39dda8429629fd20632ef2bd71e9123911bf5c3e8f9fa5fe435d432084db",
-    # go-quicraft: this copy's local lines, as on main before v5.16.0 (the template's is f0c128e2...).
-    "queue job: the config-only reader": "237f39dda8429629fd20632ef2bd71e9123911bf5c3e8f9fa5fe435d432084db",
+    # go-quicraft: this copy's local lines, as on main before v5.16.0 (the template's is d0cdcb58...).
+    "hosted gate: the config-only reader": "ad7bb16eb6a87303324b7e61e7a8208bc8a52013937e7f8ccc550368dbe6394e",
+    # go-quicraft: this copy's local lines, as on main before v5.16.0 (the template's is d0cdcb58...).
+    "folded gate step: the config-only reader": "ad7bb16eb6a87303324b7e61e7a8208bc8a52013937e7f8ccc550368dbe6394e",
+    # go-quicraft: this copy's local lines, as on main before v5.16.0 (the template's is d0cdcb58...).
+    "queue job: the config-only reader": "ad7bb16eb6a87303324b7e61e7a8208bc8a52013937e7f8ccc550368dbe6394e",
     "hosted gate: the no-review exits": "d960a9492a3c2bb63aa440d08a46fd6c7e1595b269f65d76def80bedaf4b3679",
     "hosted gate: holds()": "7c5fe76be8e03f462a46cdfe49f400a306371aa8d79f14531e1a8edaa24bd82d",
     "hosted gate: the failed-review, scope and hold reads before the verdict":
-        "a0f89cee838e888ce6bdbc70c666e6c0c64e7e1a5f66ad6ab554ca8ba0dfa29f",
+        "8ccba9f8a1d7adafd839de69806b5d2f401874679b1bb2e672cefd0dab34402c",
     "folded gate step: the no-review exits": "d960a9492a3c2bb63aa440d08a46fd6c7e1595b269f65d76def80bedaf4b3679",
     "folded gate step: holds()": "7c5fe76be8e03f462a46cdfe49f400a306371aa8d79f14531e1a8edaa24bd82d",
     "folded gate step: the failed-review, scope and hold reads before the verdict":
-        "a0f89cee838e888ce6bdbc70c666e6c0c64e7e1a5f66ad6ab554ca8ba0dfa29f",
-    "queue job: the hold": "55cacbcd16b448cdbb5b0b33d5a33b40a2439d3a6f815622e4650571662582ed",
-    "queue job: the config-only exit": "7fe01a62b7906c5d67ca702d5440c9828d67b8d25f01c49e8bbda94a8d620965",
+        "8ccba9f8a1d7adafd839de69806b5d2f401874679b1bb2e672cefd0dab34402c",
+    "queue job: the hold": "8ddbfbfbef11e7ad0daa961f39a004e113a8c5dea4d477d35857c898e5d1a5c0",
+    "queue job: the config-only exit": "5677135cc20eb03e1ff846cd44869be14ceba6a995487ea850b8e0b332580006",
 }
+
+
+def v5210_undo(k, v):
+    """The named v5.21.0 changes taken out again, so B1 still pins everything else: Y-6 names `statuses`
+    (decision 16), the comment-only lines (shortened for the size ceiling), and the no-review exits'
+    green-CI Gate read and their message (ruling 2029 (b))."""
+    if not v:
+        return v
+    if k == "env CONFIG_ONLY_*":
+        return v.replace("|permissions|statuses|write-all|", "|permissions|write-all|", 1)
+    v = "".join(l for l in v.splitlines(True) if not l.lstrip().startswith("#"))
+    if k.endswith("the no-review exits"):
+        v = re.sub(r"(?ms)^  if \[ -z \"\$config\" \] && \[ \"\$FORGE\" = github \]; then\n    ci=\$\(get .*?\n  fi\n", "", v, count=1)
+        v = v.replace("All $n changed files are not code (ruling 2029: CI and build files, generated files and documents): "
+                      "no code review is required; CI Gate is green.",
+                      "All $n changed files are documentation or configuration: no code changed, so no code review is required.")
+    return v
 
 
 def unchanged_parts(src):
@@ -574,9 +618,10 @@ def section_b():
             check(False, f"B1 {k}: found")
             continue
         if old is not None:
-            check(old.get(k) == v, f"B1 {k}: byte for byte as at {BASE_COMMIT}")
+            check(v5210_undo(k, old.get(k)) == v5210_undo(k, v),
+                  f"B1 {k}: byte for byte as at {BASE_COMMIT}, but for v5.21.0's named changes")
         elif k in DIGESTS:
-            check(hashlib.sha256(v.encode()).hexdigest() == DIGESTS[k], f"B1 {k}: digest as at {BASE_COMMIT}")
+            check(hashlib.sha256(v5210_undo(k, v).encode()).hexdigest() == DIGESTS[k], f"B1 {k}: digest as at {BASE_COMMIT}")
         else:
             check(False, f"B1 {k}: {BASE_COMMIT} unreadable and no digest")
     if old is None:
