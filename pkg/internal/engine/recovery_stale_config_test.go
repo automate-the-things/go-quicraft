@@ -128,7 +128,6 @@ func TestRecovering_CommittedGrowthWithheldIsNotCampaignedAgainst(t *testing.T) 
 	}
 }
 
-
 // TestFoldFault_FailsTheShardWithoutACommit: a configuration fault found
 // before a campaign fails the shard through the step worker. Nothing is
 // committed and no commit batch is built by hand: the replica only ticks.
