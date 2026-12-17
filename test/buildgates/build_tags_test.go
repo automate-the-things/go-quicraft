@@ -245,6 +245,46 @@ func goInvocationTags(line string) []string {
 
 // workflowMakeTargets returns every target a workflow under root's
 // .github/workflows runs with make, outside comment lines, sorted.
+// workflowRunKey matches a step's run key: the indentation up to the key
+// (with a list item's "- "), and the value on the key's line.
+var workflowRunKey = regexp.MustCompile(`^(\s*(?:-\s+)?)run:(?:\s+(.*))?$`)
+
+// workflowRunLines returns the shell a workflow's steps execute: the value
+// of an inline run: key, or the lines of a run: | or run: > block (those
+// indented deeper than the key), less shell comment lines. A step's name,
+// a with: input or any other key is not executed and is not returned
+// (#1516).
+func workflowRunLines(body string) []string {
+	var out []string
+	block := -1 // the run key's column while inside its block scalar
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if block >= 0 {
+			if trimmed == "" {
+				continue
+			}
+			if len(line)-len(strings.TrimLeft(line, " ")) > block {
+				if !strings.HasPrefix(trimmed, "#") {
+					out = append(out, line)
+				}
+				continue
+			}
+			block = -1
+		}
+		m := workflowRunKey.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		value := strings.TrimSpace(m[2])
+		if value == "" || strings.HasPrefix(value, "|") || strings.HasPrefix(value, ">") {
+			block = len(m[1])
+			continue
+		}
+		out = append(out, value)
+	}
+	return out
+}
+
 func workflowMakeTargets(root string) ([]string, error) {
 	files, err := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.y*ml"))
 	if err != nil {
@@ -256,10 +296,7 @@ func workflowMakeTargets(root string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, line := range strings.Split(string(raw), "\n") {
-			if strings.HasPrefix(strings.TrimSpace(line), "#") {
-				continue
-			}
+		for _, line := range workflowRunLines(string(raw)) {
 			for _, m := range workflowMake.FindAllStringSubmatch(line, -1) {
 				for _, t := range strings.Fields(m[1]) {
 					seen[t] = true
@@ -383,7 +420,9 @@ func TestEveryBuildTagIsRunByATarget(t *testing.T) {
 		write("pkg/a_test.go", "//go:build quicraft_uncalled\n\npackage pkg\n")
 		write("pkg/b_test.go", "//go:build quicraft_echoed\n\npackage pkg\n")
 		write("pkg/c_test.go", "//go:build quicraft_commented\n\npackage pkg\n")
-		write(".github/workflows/ci.yml", "jobs:\n  t:\n    steps:\n      # - run: make local-only\n      - run: make ci help\n")
+		write(".github/workflows/ci.yml", "jobs:\n  t:\n    steps:\n      # - run: make local-only\n      - run: make ci help\n"+
+			"      - name: make local-only\n        run: |\n          # make local-only\n          echo done\n"+
+			"      - uses: some/action@v1\n        with:\n          args: make local-only\n")
 		write("Makefile", "GO ?= go\n\n"+
 			"ci:\n\t$(GO) test ./...\n\t@echo \"next: go test -tags=quicraft_echoed ./pkg/\"\n"+
 			"help:\n\t@printf '%s\\n' \"local-only  go test -tags=quicraft_uncalled\"\n"+
@@ -393,12 +432,14 @@ func TestEveryBuildTagIsRunByATarget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// local-only is named in a comment, a step's name, a run block's
+		// shell comment and an action input: none runs it.
 		want := []string{"quicraft_commented (pkg/c_test.go)", "quicraft_echoed (pkg/b_test.go)", "quicraft_uncalled (pkg/a_test.go)"}
 		if !slices.Equal(got, want) {
 			t.Fatalf("untargeted tags = %q, want %q", got, want)
 		}
 
-		write(".github/workflows/ci.yml", "jobs:\n  t:\n    steps:\n      - run: scripts/in-image.sh \"$IMG\" make ci local-only\n")
+		write(".github/workflows/ci.yml", "jobs:\n  t:\n    steps:\n      - name: tests\n        run: |\n          set -e\n          scripts/in-image.sh \"$IMG\" make ci local-only\n")
 		got, err = untargetedBuildTags(root)
 		if err != nil {
 			t.Fatal(err)
