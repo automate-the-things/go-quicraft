@@ -16,6 +16,7 @@ package raft
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
@@ -238,5 +239,185 @@ func TestRestore_ShortLogStillRestores(t *testing.T) {
 	}
 	if acks := ackedIndexes(p.r.msgs); len(acks) != 1 || acks[0] != 4 {
 		t.Fatalf("acknowledgements = %v, want [4]", acks)
+	}
+}
+
+// nthTermReader is a testLogReader that, once armed, counts every Term
+// lookup and fails the failAt-th one (counting from 1; 0 fails none) with an
+// error other than compacted or unavailable. calls is the number of lookups
+// made since arming.
+type nthTermReader struct {
+	*testLogReader
+	armed  bool
+	failAt int
+	calls  int
+}
+
+func (lr *nthTermReader) Term(index uint64) (uint64, error) {
+	if lr.armed {
+		lr.calls++
+		if lr.calls == lr.failAt {
+			return 0, errTestTermRead
+		}
+	}
+	return lr.testLogReader.Term(index)
+}
+
+// newNthTermPeer builds the peer newUnreadableTermPeer builds, over a reader
+// that fails the failAt-th term lookup once armed. The reader is returned
+// unarmed.
+func newNthTermPeer(t *testing.T, entries []proto.Entry, commit uint64, failAt int) (*Peer, *nthTermReader) {
+	t.Helper()
+	cfg := testConfig()
+	cfg.PreVote = config.BoolPtr(false)
+	base := newTestLogReader(entries, proto.State{Term: 2, Commit: commit})
+	base.membership = threeNodeMembership()
+	lr := &nthTermReader{testLogReader: base, failAt: failAt}
+	p, err := NewPeer(cfg, lr, nil)
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+	setTestLeaseClock(p.r)
+	p.r.becomeFollower(2, 2)
+	return p, lr
+}
+
+// matchingSnapshotLookups runs the matching install snapshot with no failed
+// lookup and returns how many term lookups the path made.
+func matchingSnapshotLookups(t *testing.T) int {
+	t.Helper()
+	p, lr := newNthTermPeer(t, makeEntries(1, 6, 2), 2, 0)
+	lr.armed = true
+	if err := p.Handle(installSnapshotMsg(proto.Snapshot{Index: 3, Term: 2, Membership: threeNodeMembership()})); err != nil {
+		t.Fatalf("InstallSnapshot with every lookup answered: %v", err)
+	}
+	if last := p.r.log.lastIndex(); last != 5 {
+		t.Fatalf("matching snapshot left the log ending at %d, want 5", last)
+	}
+	if lr.calls == 0 {
+		t.Fatal("the install snapshot path made no term lookup")
+	}
+	return lr.calls
+}
+
+// checkSnapshotKeepsEntries checks the outcome of the matching install
+// snapshot (log 1..5 at term 2, snapshot at 3 term 2) when one lookup failed:
+// the log is never restored, and the snapshot is either refused unanswered or
+// accepted with the entries above it kept.
+func checkSnapshotKeepsEntries(t *testing.T, p *Peer, err error) {
+	t.Helper()
+	if last := p.r.log.lastIndex(); last != 5 {
+		t.Fatalf("log ends at %d after the snapshot, want 5: entries this replica acknowledged were dropped", last)
+	}
+	if ss := p.r.log.pendingSnapshot(); ss != nil {
+		t.Fatalf("snapshot %d restored over a log whose term at the snapshot index matches", ss.Index)
+	}
+	acks := ackedIndexes(p.r.msgs)
+	if err != nil {
+		if !errors.Is(err, errTestTermRead) {
+			t.Fatalf("InstallSnapshot: err = %v, want the storage fault", err)
+		}
+		if len(acks) != 0 {
+			t.Fatalf("refused snapshot was acknowledged: %v", acks)
+		}
+		return
+	}
+	if len(acks) != 1 || acks[0] != 3 {
+		t.Fatalf("acknowledgements = %v, want [3]", acks)
+	}
+}
+
+// TestRestore_SecondTermReadFailsKeepsEntries drives a store that answers
+// the first term lookup and fails the second. The install snapshot path may
+// read the term at the snapshot index once; a second read whose failure is
+// taken as a mismatch would restore and drop acknowledged entries.
+func TestRestore_SecondTermReadFailsKeepsEntries(t *testing.T) {
+	p, lr := newNthTermPeer(t, makeEntries(1, 6, 2), 2, 2)
+	lr.armed = true
+	err := p.Handle(installSnapshotMsg(proto.Snapshot{Index: 3, Term: 2, Membership: threeNodeMembership()}))
+	checkSnapshotKeepsEntries(t, p, err)
+}
+
+// TestRestore_NthTermReadFailsKeepsEntries fails each term lookup the
+// install snapshot path makes in turn, so a read added later is caught too.
+func TestRestore_NthTermReadFailsKeepsEntries(t *testing.T) {
+	n := matchingSnapshotLookups(t)
+	for failAt := 1; failAt <= n+1; failAt++ {
+		t.Run(fmt.Sprintf("fail lookup %d of %d", failAt, n), func(t *testing.T) {
+			p, lr := newNthTermPeer(t, makeEntries(1, 6, 2), 2, failAt)
+			lr.armed = true
+			err := p.Handle(installSnapshotMsg(proto.Snapshot{Index: 3, Term: 2, Membership: threeNodeMembership()}))
+			checkSnapshotKeepsEntries(t, p, err)
+		})
+	}
+}
+
+// TestAppend_NthTermReadFailsNeverAnswersFalsely fails each term lookup the
+// replicate path makes in turn. A failed lookup proves neither a match nor a
+// mismatch: the log is never truncated, a read that fails before the
+// previous entry's term is known drops the message unanswered, and a
+// rejection is sent only for a mismatch read successfully.
+func TestAppend_NthTermReadFailsNeverAnswersFalsely(t *testing.T) {
+	cases := []struct {
+		name    string
+		prevTrm uint64
+		// mismatch is true when the log holds another term at the previous
+		// index, so the answer is a rejection.
+		mismatch bool
+	}{
+		{"previous entry matches", 2, false},
+		{"previous entry differs", 1, true},
+	}
+	replicate := func(prevTerm uint64) proto.Message {
+		return proto.Message{
+			Type:     proto.Replicate,
+			From:     2,
+			To:       1,
+			ShardID:  1,
+			Term:     2,
+			LogIndex: 5,
+			LogTerm:  prevTerm,
+			Commit:   2,
+			Entries:  makeEntries(6, 8, 2),
+		}
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, lr := newNthTermPeer(t, makeEntries(1, 11, 2), 2, 0)
+			lr.armed = true
+			if err := p.Handle(replicate(tc.prevTrm)); err != nil {
+				t.Fatalf("Replicate with every lookup answered: %v", err)
+			}
+			n := lr.calls
+			if n == 0 {
+				t.Fatal("the replicate path made no term lookup")
+			}
+			for failAt := 1; failAt <= n+1; failAt++ {
+				t.Run(fmt.Sprintf("fail lookup %d of %d", failAt, n), func(t *testing.T) {
+					p, lr := newNthTermPeer(t, makeEntries(1, 11, 2), 2, failAt)
+					lr.armed = true
+					err := p.Handle(replicate(tc.prevTrm))
+					if last := p.r.log.lastIndex(); last != 10 {
+						t.Fatalf("log ends at %d after the append, want 10", last)
+					}
+					if err != nil {
+						if !errors.Is(err, errTestTermRead) {
+							t.Fatalf("Replicate: err = %v, want the storage fault", err)
+						}
+						if len(p.r.msgs) != 0 {
+							t.Fatalf("append over an unreadable term was answered: %+v", p.r.msgs)
+						}
+						return
+					}
+					if len(p.r.msgs) != 1 || p.r.msgs[0].Type != proto.ReplicateResp {
+						t.Fatalf("answers = %+v, want one ReplicateResp", p.r.msgs)
+					}
+					if got := p.r.msgs[0].Reject; got != tc.mismatch {
+						t.Fatalf("Reject = %v, want %v: a failed lookup was taken as a %s",
+							got, tc.mismatch, map[bool]string{true: "match", false: "mismatch"}[tc.mismatch])
+					}
+				})
+			}
+		})
 	}
 }
