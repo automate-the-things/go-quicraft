@@ -68,22 +68,26 @@ func TestReadsDoNotBlockOnFsync(t *testing.T) {
 	defer func() { _ = db.Close() }()
 
 	// Seed a node so there is something to read back.
+	seed := logdb.Entry{Index: 1, Term: 1, Cmd: []byte("seed")}
 	if err := db.SaveState([]logdb.Update{{
 		ShardID: 1, ReplicaID: 1,
 		State:   logdb.State{Term: 1, Vote: 1, Commit: 1},
-		Entries: []logdb.Entry{{Index: 1, Term: 1, Cmd: []byte("seed")}},
+		Entries: []logdb.Entry{seed},
 	}}); err != nil {
 		t.Fatalf("seed SaveState failed: %v", err)
 	}
 
-	// The log-memory figures before the stalled batch: both reporters must
-	// still return them while the batch is inside fsync, and the batch's
-	// entry bytes once it commits.
-	preReplica, preTotal := db.LogMemory(1, 1), db.TotalLogMemory()
-	if preReplica == 0 || preTotal != preReplica {
-		t.Fatalf("seeded LogMemory = %d, TotalLogMemory = %d: want equal and non-zero", preReplica, preTotal)
+	// The log-memory reporters' pre-write counts. Only shard 1 holds entries,
+	// so the total equals the node's count.
+	preBytes := logmem.EntrySize(&seed)
+	if got := db.LogMemory(1, 1); got != preBytes {
+		t.Fatalf("LogMemory after seed = %d, want %d", got, preBytes)
+	}
+	if got := db.TotalLogMemory(); got != preBytes {
+		t.Fatalf("TotalLogMemory after seed = %d, want %d", got, preBytes)
 	}
 	blocked := logdb.Entry{Index: 2, Term: 2, Cmd: []byte("blocked")}
+	postBytes := preBytes + logmem.EntrySize(&blocked)
 
 	// Arm the stall and start a batch that will park inside fsync.
 	slow.armed.Store(true)
@@ -105,14 +109,14 @@ func TestReadsDoNotBlockOnFsync(t *testing.T) {
 	// The writer is now inside fsync holding shard.mu. Every reader must
 	// still complete. Before the lock split these calls blocked until the
 	// fsync returned.
+	// The log-memory reporters are read in the same goroutine: a reporter that
+	// took the writer mutex would stall here until the fsync returned.
+	var memDuring, totalDuring uint64
 	readDone := make(chan struct{})
-	var duringReplica, duringTotal uint64
 	go func() {
 		defer close(readDone)
-		// The log-memory reporters must neither wait on the writer's
-		// segment mutex nor count the batch's staged entries.
-		duringReplica = db.LogMemory(1, 1)
-		duringTotal = db.TotalLogMemory()
+		memDuring = db.LogMemory(1, 1)
+		totalDuring = db.TotalLogMemory()
 		if _, _, err := db.ReadState(1, 1); err != nil {
 			t.Errorf("ReadState during fsync: %v", err)
 		}
@@ -153,10 +157,15 @@ func TestReadsDoNotBlockOnFsync(t *testing.T) {
 		t.Errorf("state.Commit = %d during an unfinished fsync, want 1 — reads "+
 			"must not observe a batch before it is durable", state.Commit)
 	}
-	if duringReplica != preReplica || duringTotal != preTotal {
-		t.Errorf("during fsync LogMemory = %d, TotalLogMemory = %d, want the "+
-			"pre-write %d and %d — the reporters must not count a batch before "+
-			"it is durable", duringReplica, duringTotal, preReplica, preTotal)
+	// Nor may the log-memory reporters count the staged entry before the
+	// batch commits.
+	if memDuring != preBytes {
+		t.Errorf("LogMemory = %d during an unfinished fsync, want the pre-write "+
+			"count %d", memDuring, preBytes)
+	}
+	if totalDuring != preBytes {
+		t.Errorf("TotalLogMemory = %d during an unfinished fsync, want the "+
+			"pre-write count %d", totalDuring, preBytes)
 	}
 
 	close(slow.release)
@@ -172,12 +181,11 @@ func TestReadsDoNotBlockOnFsync(t *testing.T) {
 	if state.Commit != 2 {
 		t.Errorf("state.Commit = %d after commit, want 2", state.Commit)
 	}
-	want := preReplica + logmem.EntrySize(&blocked)
-	if got := db.LogMemory(1, 1); got != want {
-		t.Errorf("LogMemory after commit = %d, want %d", got, want)
+	if got := db.LogMemory(1, 1); got != postBytes {
+		t.Errorf("LogMemory after commit = %d, want %d", got, postBytes)
 	}
-	if got := db.TotalLogMemory(); got != want {
-		t.Errorf("TotalLogMemory after commit = %d, want %d", got, want)
+	if got := db.TotalLogMemory(); got != postBytes {
+		t.Errorf("TotalLogMemory after commit = %d, want %d", got, postBytes)
 	}
 }
 

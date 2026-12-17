@@ -11230,6 +11230,19 @@ func (h *Host) addPendingOp() {
 	h.pendingOps.Add(1)
 }
 
+// completePendingOpHook, when set, runs in completePendingOp after its CAS
+// has taken one from pendingOps and before it reads the draining flag. Tests
+// set it to hold a completion between those two steps; it is nil in
+// production, costing one atomic load per completion.
+var completePendingOpHook atomic.Pointer[func()]
+
+// runCompletePendingOpHook runs completePendingOpHook if one is set.
+func runCompletePendingOpHook() {
+	if hook := completePendingOpHook.Load(); hook != nil {
+		(*hook)()
+	}
+}
+
 // completePendingOp decrements the outstanding pending operations counter.
 // When the counter reaches 0 and the host is draining, the drain
 // notification channel is closed to unblock Drain().
@@ -11247,17 +11260,9 @@ func (h *Host) completePendingOp() {
 			return
 		}
 		if h.pendingOps.CompareAndSwap(current, current-1) {
+			runCompletePendingOpHook()
 			if current-1 <= 0 && h.draining.Load() {
-				h.drainCMu.Lock()
-				if h.drainC != nil {
-					select {
-					case <-h.drainC:
-						// Already closed.
-					default:
-						close(h.drainC)
-					}
-				}
-				h.drainCMu.Unlock()
+				h.releaseDrainIfIdle()
 			}
 			return
 		}
@@ -11265,6 +11270,36 @@ func (h *Host) completePendingOp() {
 		// under extreme contention from concurrent completePendingOp
 		// callers.
 		runtime.Gosched()
+	}
+}
+
+// releaseDrainIfIdle closes drainC when no operation is pending. A completion
+// calls it after its CAS reached zero and it then saw the draining flag, but
+// that zero may predate the flag: between the CAS and the flag check a new
+// operation can be admitted and Drain can start waiting for it, and closing
+// drainC on the old zero would let Drain return nil with that operation
+// pending (#1084). So pendingOps is read again here under admitMu.RLock: the
+// flag is raised under admitMu.Lock and admissions check it under RLock, so
+// once the flag is seen no further operation can be counted, and a read
+// taken under the lock after it is final. If it is above zero, the
+// completion of a still-pending operation closes drainC instead.
+//
+// Callers must not hold admitMu or drainCMu.
+func (h *Host) releaseDrainIfIdle() {
+	h.admitMu.RLock()
+	defer h.admitMu.RUnlock()
+	if h.pendingOps.Load() > 0 {
+		return
+	}
+	h.drainCMu.Lock()
+	defer h.drainCMu.Unlock()
+	if h.drainC != nil {
+		select {
+		case <-h.drainC:
+			// Already closed.
+		default:
+			close(h.drainC)
+		}
 	}
 }
 

@@ -119,7 +119,10 @@ pub async fn prepare_cluster(n: usize) -> PreparedCluster {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("TcpListener::bind failed");
-        let addr = listener.local_addr().expect("local_addr failed").to_string();
+        let addr = listener
+            .local_addr()
+            .expect("local_addr failed")
+            .to_string();
         addr_map.insert((i + 1) as u64, addr);
         listeners.push(listener);
     }
@@ -295,7 +298,6 @@ async fn wait_for_leader(nodes: &[Arc<Raft<TypeConfig>>]) -> usize {
         .await
         .expect("cluster failed to elect a leader within 10 seconds")
 }
-
 
 // ── tests ─────────────────────────────────────────────────────────────────────
 
