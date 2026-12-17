@@ -76,6 +76,13 @@ var (
 	// refused and never counts as coverage for its issuer.
 	ErrCRLUnhandledCriticalExtension = errors.New("revocation: CRL carries an unhandled critical extension")
 
+	// ErrCRLScopeExtension is returned when a CRL, or one of its entries,
+	// carries an extension that narrows what the CRL covers (a Delta CRL
+	// Indicator, an Issuing Distribution Point, a Certificate Issuer entry
+	// extension), critical or not. Such a CRL does not answer for every
+	// certificate of its issuer, so it never counts as coverage for it.
+	ErrCRLScopeExtension = errors.New("revocation: CRL scope is narrower than its issuer")
+
 	// ErrCRLExpired is returned when a CRL is past its NextUpdate time.
 	// A frozen CRL file would otherwise serve an ever-staler view of
 	// revocations indefinitely; expiry marks the set stale so
@@ -291,6 +298,25 @@ func (e *CRLCriticalExtensionError) Error() string {
 // ErrCRLUnhandledCriticalExtension and ErrInvalidCRL.
 func (e *CRLCriticalExtensionError) Is(target error) bool {
 	return target == ErrCRLUnhandledCriticalExtension || target == ErrInvalidCRL
+}
+
+// CRLScopeExtensionError is the typed error for CRLs that carry an
+// extension narrowing their scope below every certificate of their issuer.
+// It includes the file path and the dotted OID of the extension.
+type CRLScopeExtensionError struct {
+	Path      string
+	Extension string
+}
+
+// Error returns a human-readable description of the refused extension.
+func (e *CRLScopeExtensionError) Error() string {
+	return fmt.Sprintf("revocation: CRL %s carries scope-limiting extension %s", e.Path, e.Extension)
+}
+
+// Is reports whether target matches the sentinels ErrCRLScopeExtension
+// and ErrInvalidCRL.
+func (e *CRLScopeExtensionError) Is(target error) bool {
+	return target == ErrCRLScopeExtension || target == ErrInvalidCRL
 }
 
 // CRLExpiredError is the typed error for CRLs past their NextUpdate time.

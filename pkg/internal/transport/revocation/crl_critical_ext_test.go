@@ -93,6 +93,8 @@ func TestCRLCriticalExtension_Refused(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			caA := newTestCA(t)
 			caB := newTestCA(t)
+			leafA := caA.issueLeaf(t, coverageLeafA)
+			revokedA := caA.issueLeaf(t, coverageRevokedA)
 			leafB := caB.issueLeaf(t, coverageLeafB)
 			dir := t.TempDir()
 			path := writeCRLFile(t, dir, "ca.crl", caA.createCRL(t, coverageRevokedA))
@@ -124,6 +126,11 @@ func TestCRLCriticalExtension_Refused(t *testing.T) {
 			if revoked, err := c.IsRevoked(leafB); revoked || err == nil {
 				t.Fatalf("IsRevoked after a refused CRL = (%v, %v), want a fail-closed error", revoked, err)
 			}
+			// The refusal marks the previous set stale: a clean leaf of
+			// CA A, covered by the earlier load, is no longer admitted,
+			// and a serial the earlier CRL revoked stays revoked.
+			requireVerdict(t, c, leafA, false, ErrCRLStale)
+			requireVerdict(t, c, revokedA, true, nil)
 		})
 	}
 }

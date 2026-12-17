@@ -88,6 +88,11 @@ func TestTypedErrorMessagesCarryContext(t *testing.T) {
 			want: []string{"/etc/pki/partitioned.crl", "critical extension", "2.5.29.28"},
 		},
 		{
+			name: "CRLScopeExtensionError",
+			err:  &CRLScopeExtensionError{Path: "/etc/pki/delta.crl", Extension: "2.5.29.27"},
+			want: []string{"/etc/pki/delta.crl", "scope-limiting extension", "2.5.29.27"},
+		},
+		{
 			name: "CRLExpiredError",
 			err:  &CRLExpiredError{Path: "/etc/pki/old.crl", NextUpdate: stamp},
 			want: []string{"/etc/pki/old.crl", "expired", rfc},
@@ -172,6 +177,12 @@ func TestTypedErrorSentinelMatching(t *testing.T) {
 			err:  &CRLCriticalExtensionError{Path: "/x", Extension: "2.5.29.28"},
 			is:   []error{ErrCRLUnhandledCriticalExtension, ErrInvalidCRL},
 			not:  []error{ErrCRLSignature, ErrCRLStale},
+		},
+		{
+			name: "CRL with a scope-limiting extension",
+			err:  &CRLScopeExtensionError{Path: "/x", Extension: "2.5.29.27"},
+			is:   []error{ErrCRLScopeExtension, ErrInvalidCRL},
+			not:  []error{ErrCRLUnhandledCriticalExtension, ErrCRLStale},
 		},
 		{
 			name: "stale OCSP response",
