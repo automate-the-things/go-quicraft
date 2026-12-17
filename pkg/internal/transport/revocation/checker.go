@@ -259,14 +259,6 @@ type ocspCacheEntry struct {
 	expiresAt   time.Time
 }
 
-// Checker performs certificate revocation checking using CRL files and/or
-// OCSP responders. CRL files are periodically reloaded from disk using
-// content-hash change detection for hot-reload support. OCSP responses
-// are cached with configurable TTL to avoid per-handshake HTTP calls.
-//
-// Checker is safe for concurrent use by multiple goroutines. The TLS
-// handshake path (IsRevoked) uses read locks and atomic cache lookups
-// to minimize contention with the background CRL reload goroutine.
 // issuerSets is one publication of the Checker's issuer sets. trusted holds
 // every candidate issuing CA parsed from the configured CA bundle: a
 // deployment with a root plus one or more issuing intermediates presents
@@ -283,6 +275,14 @@ type issuerSets struct {
 	retained []*x509.Certificate
 }
 
+// Checker performs certificate revocation checking using CRL files and/or
+// OCSP responders. CRL files are periodically reloaded from disk using
+// content-hash change detection for hot-reload support. OCSP responses
+// are cached with configurable TTL to avoid per-handshake HTTP calls.
+//
+// Checker is safe for concurrent use by multiple goroutines. The TLS
+// handshake path (IsRevoked) uses read locks and atomic cache lookups
+// to minimize contention with the background CRL reload goroutine.
 type Checker struct {
 	// mu protects revokedSet, adminRevoked, crlHashes, and crlCurrent.
 	mu         sync.RWMutex
@@ -364,6 +364,10 @@ func NewChecker(cfg Config, issuers ...*x509.Certificate) *Checker {
 	return c
 }
 
+// setIssuersPublishHook, when set by a test, runs inside SetIssuers just
+// before the issuer sets are published. It is nil in production.
+var setIssuersPublishHook func()
+
 // SetIssuers replaces the candidate issuing CAs the checker selects from
 // when it builds OCSP requests and verifies CRL signatures. The transport
 // calls it when the CA bundle is reloaded, so a CRL or OCSP responder of a
@@ -375,10 +379,6 @@ func NewChecker(cfg Config, issuers ...*x509.Certificate) *Checker {
 // revocation status must stay checkable against the CA that issued them.
 // A retained issuer never resolves a new handshake (see IsRevokedUnder); it is
 // released by PruneRetainedIssuers once no live leaf needs it.
-// setIssuersPublishHook, when set by a test, runs inside SetIssuers just
-// before the issuer sets are published. It is nil in production.
-var setIssuersPublishHook func()
-
 func (c *Checker) SetIssuers(issuers ...*x509.Certificate) {
 	kept := make([]*x509.Certificate, 0, len(issuers))
 	for _, issuer := range issuers {
