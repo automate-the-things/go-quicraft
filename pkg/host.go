@@ -4424,14 +4424,6 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 		dirLock:            dirLock,
 	}
 
-	// Report the log store's in-memory entry bytes as a metric when both the
-	// store and the collector support it.
-	if lm, ok := h.metrics.(LogMemoryMetrics); ok {
-		if rep, ok := h.logdb.(logdb.LogMemoryReporter); ok {
-			lm.SetLogMemorySource(rep.TotalLogMemory)
-		}
-	}
-
 	// Wire the host into the message handler so HandleSnapshot can
 	// access host configuration (snapshot dirs, logdb) for received
 	// snapshot processing.
@@ -4524,8 +4516,33 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 		"transport", transportMode,
 	)
 
+	// Report the log store's in-memory entry bytes only now that nothing in
+	// startup can fail: a failed NewHost never hands the collector a source
+	// that would keep its closed log store reachable. Close detaches it.
+	h.attachLogMemorySource()
+
 	started = true
 	return h, nil
+}
+
+// attachLogMemorySource points the collector's log-memory gauge at the log
+// store when both support it.
+func (h *Host) attachLogMemorySource() {
+	lm, ok := h.metrics.(LogMemoryMetrics)
+	if !ok {
+		return
+	}
+	if rep, ok := h.logdb.(logdb.LogMemoryReporter); ok {
+		lm.SetLogMemorySource(rep.TotalLogMemory)
+	}
+}
+
+// detachLogMemorySource clears the collector's log-memory source, so a closed
+// host reports no bytes and the collector no longer references its log store.
+func (h *Host) detachLogMemorySource() {
+	if lm, ok := h.metrics.(LogMemoryMetrics); ok {
+		lm.SetLogMemorySource(nil)
+	}
 }
 
 // copyIdentityMap returns a deep copy of a replicaID -> node identity map,
@@ -10755,7 +10772,8 @@ func (h *Host) Close() error {
 		h.admitMu.Unlock() //nolint:staticcheck // empty critical section is the admission barrier
 		h.removeDataWG.Wait()
 
-		// Close LogDB.
+		// Close LogDB, after detaching it from the metrics collector.
+		h.detachLogMemorySource()
 		if h.logdb != nil {
 			if err := h.logdb.Close(); err != nil {
 				closeErr = errors.Join(closeErr, err)
