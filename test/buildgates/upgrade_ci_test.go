@@ -28,11 +28,14 @@ type upgradeWorkflow struct {
 	Jobs map[string]struct {
 		If    string `yaml:"if"`
 		Steps []struct {
-			ID   string            `yaml:"id"`
-			Name string            `yaml:"name"`
-			If   string            `yaml:"if"`
-			Env  map[string]string `yaml:"env"`
-			Run  string            `yaml:"run"`
+			ID             string            `yaml:"id"`
+			Name           string            `yaml:"name"`
+			Uses           string            `yaml:"uses"`
+			With           map[string]any    `yaml:"with"`
+			If             string            `yaml:"if"`
+			Env            map[string]string `yaml:"env"`
+			Run            string            `yaml:"run"`
+			TimeoutMinutes int               `yaml:"timeout-minutes"`
 		} `yaml:"steps"`
 	} `yaml:"jobs"`
 }
@@ -95,5 +98,74 @@ func TestUpgradeRunsInCI(t *testing.T) {
 	}
 	if report != "${{ steps.upgrade.outcome }}" {
 		t.Errorf("the failed-suites report does not name the upgrade step (UPGRADE=%q)", report)
+	}
+}
+
+// imageCredentialVars are the forge credential variables
+// scripts/in-toolchain-image.sh passes into a bridge stage by name.
+var imageCredentialVars = []string{"GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"}
+
+// TestUpgradeStageCarriesNoCredential: make test-upgrade runs this tree's
+// code in the toolchain image with a network, so no forge credential may
+// reach that container (#1512). The image gets the checkout as a tar of the
+// workspace and only the variables in-toolchain-image.sh names, so the
+// toolchain-suites checkout persists no credentials, the upgrade step blanks
+// every credential variable the script passes through (it skips an empty
+// one), names no secret or token, and the script passes no other one.
+func TestUpgradeStageCarriesNoCredential(t *testing.T) {
+	job, ok := parseUpgradeWorkflow(t, "ci.yml").Jobs["toolchain-suites"]
+	if !ok {
+		t.Fatalf("ci.yml has no toolchain-suites job")
+	}
+	checkouts, found := 0, false
+	for _, s := range job.Steps {
+		if strings.HasPrefix(s.Uses, "actions/checkout@") {
+			checkouts++
+			if v, ok := s.With["persist-credentials"].(bool); !ok || v {
+				t.Errorf("the toolchain-suites checkout does not set persist-credentials: false (with: %v)", s.With)
+			}
+		}
+		if s.ID != "upgrade" {
+			continue
+		}
+		found = true
+		for _, v := range imageCredentialVars {
+			got, set := s.Env[v]
+			if !set || got != "" {
+				t.Errorf("the upgrade step does not blank %s (env: %v)", v, s.Env)
+			}
+		}
+		for k, v := range s.Env {
+			if strings.Contains(v, "secrets.") || strings.Contains(v, "github.token") {
+				t.Errorf("the upgrade step's env %s names a credential: %q", k, v)
+			}
+		}
+		if s.TimeoutMinutes < 1200/60+5 {
+			t.Errorf("the upgrade step's timeout-minutes %d does not cover two builds and the 1200 s test", s.TimeoutMinutes)
+		}
+	}
+	if checkouts == 0 {
+		t.Errorf("toolchain-suites has no checkout step")
+	}
+	if !found {
+		t.Fatalf("toolchain-suites has no `upgrade` step")
+	}
+
+	raw, err := os.ReadFile("../../scripts/in-toolchain-image.sh")
+	if err != nil {
+		t.Fatalf("read in-toolchain-image.sh: %v", err)
+	}
+	m := regexp.MustCompile(`(?m)^  for v in ([^;]+); do\s*\n\s*if \[ -n "\$\{!v:-\}" \]; then args\+=\(--env "\$v"\); fi`).FindSubmatch(raw)
+	if m == nil {
+		t.Fatalf("in-toolchain-image.sh: no bridge pass-through loop found; re-check which variables reach the container")
+	}
+	allowed := map[string]bool{"GOPRIVATE": true, "TRIVY_DB_REPOSITORY": true, "TRIVY_JAVA_DB_REPOSITORY": true, "TRIVY_INSECURE": true}
+	for _, v := range imageCredentialVars {
+		allowed[v] = true
+	}
+	for _, v := range strings.Fields(strings.ReplaceAll(string(m[1]), "\\", " ")) {
+		if !allowed[v] {
+			t.Errorf("in-toolchain-image.sh passes %s into a bridge stage; blank it in the upgrade step and list it here", v)
+		}
 	}
 }

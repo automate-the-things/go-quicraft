@@ -5789,6 +5789,8 @@ jobs:
     if: ${{ !cancelled() && (needs.image.result == 'success' || (needs.image.result == 'skipped' && contains(needs.preflight.outputs.mq_skip, ',image,'))) && (((github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true') || ((github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.clusterproof == 'true')) && !cancelled() && needs.preflight.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.toolchain.result) }}
     needs: [image, preflight, toolchain]   # v1.85.0: the run's one toolchain image
     timeout-minutes: 150     # hosted runner: a cold toolchain image build, then the four suites in turn (6 h cap)
+    # LOCAL (#1512): the clusterproof suite (10 min) and the upgrade step (its
+    # own 30 min bound: two builds and the 1200 s test) fit inside the 150.
     env:
       CI_STACK_PREFIX: ${{ github.event.repository.name }}-ci-
       CI_CACHE_CLASS: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'main' || github.event_name == 'merge_group' && 'mq' || 'pr' }}   # v1.85.0: merge_group is `mq`
@@ -5796,7 +5798,11 @@ jobs:
       contents: read
       packages: read
     steps:
+      # LOCAL (#1512): the checkout keeps no credentials, so the tree copied
+      # into a toolchain-image stage carries none (the upgrade step below).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Mask the forge credentials
         run: |
@@ -6000,8 +6006,11 @@ jobs:
       # rolling-upgrade-proof) on the clusterproof condition, whose pattern
       # covers the transport, the wire types and the version switch. The old
       # build is the newest v*-rc.* tag not at HEAD; the tags are fetched on
-      # the runner, where the checkout's credentials are, and the old tree's
-      # modules are downloaded in the image (bridge network).
+      # the runner. The checkout is shallow (fetch-depth 1), so the tag fetch
+      # is too: build.sh needs only the tagged commit's tree. The old tree's
+      # modules are downloaded in the image (bridge network), so the stage
+      # carries no forge credential: the checkout persists none and the step
+      # blanks the variables in-toolchain-image.sh would pass through.
       - name: Fetch the release candidate tags
         id: upgrade-tags
         if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.clusterproof == 'true' }}
@@ -6009,8 +6018,12 @@ jobs:
       - name: make test-upgrade
         id: upgrade
         if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.clusterproof == 'true' }}
+        timeout-minutes: 30
         env:
           IN_IMAGE_NETWORK: bridge
+          GIT_CONFIG_COUNT: ''
+          GIT_CONFIG_KEY_0: ''
+          GIT_CONFIG_VALUE_0: ''
         run: scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make test-upgrade
 
       # Names each failed suite; the failed step has already failed the job.
