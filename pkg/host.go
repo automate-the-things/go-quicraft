@@ -10145,9 +10145,6 @@ func readImportFloorPending(fsys snapshotFS, dir string) ([]byte, error) {
 	return b, nil
 }
 
-// finishImportLogFloor advances the log floor and then clears the pending
-// marker. Only a failed floor advance is returned; once the floor is durable a
-// failed marker removal or directory fsync is logged and the import succeeds.
 // importStoreSnapshotTerm stores at least term, the imported snapshot's term, in
 // the replica's hard state, durably, before the import records the snapshot.
 //
@@ -10181,9 +10178,23 @@ func (h *Host) importStoreSnapshotTerm(shardID, replicaID, term uint64) error {
 // before it records the snapshot, so a refusal that arrived only with the
 // second write would leave the first in place: a stored term the replica
 // cannot start with. term is the term the import records (already floored).
+//
+// It also refuses a term with no usable successor. proto.MaxTerm is the bound
+// raft.step checks (raft's maxAdoptableTerm): a campaign from proto.MaxTerm-1
+// reaches it and every peer drops it, so a replica that stores that term can
+// never elect again. The log store would record such a snapshot; the import
+// does not. The retry of a recorded import passes through here too, before it
+// writes the term.
 func checkImportSnapshotRecordable(shardID, replicaID, index, term uint64, m proto.Membership) error {
 	if err := (&proto.Snapshot{Index: index, Term: term}).CheckBounds(); err != nil {
 		return &SnapshotArtifactError{Reason: "snapshot position out of range", Err: err}
+	}
+	if term >= proto.MaxTerm-1 {
+		return &SnapshotArtifactError{
+			Reason: fmt.Sprintf("snapshot term %d has no term a replica can campaign from "+
+				"(campaign terms stop below %d)", term, proto.MaxTerm),
+			Err: proto.ErrTermOutOfRange,
+		}
 	}
 	for _, n := range []int{
 		len(m.Addresses), len(m.Observers), len(m.Witnesses),
@@ -10200,6 +10211,9 @@ func checkImportSnapshotRecordable(shardID, replicaID, index, term uint64, m pro
 	return nil
 }
 
+// finishImportLogFloor advances the log floor and then clears the pending
+// marker. Only a failed floor advance is returned; once the floor is durable a
+// failed marker removal or directory fsync is logged and the import succeeds.
 func (h *Host) finishImportLogFloor(shardID, replicaID, index uint64, snapDir string) error {
 	if err := h.advanceImportLogFloor(shardID, replicaID, index); err != nil {
 		return err
