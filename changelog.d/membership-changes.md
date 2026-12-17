@@ -14,3 +14,7 @@
   unchanged. A pre-campaign proof scan stopped by a log read error now
   refuses the campaign for that timeout and retries on the next, instead of
   counting as no later config change found (Refs #1478).
+- raft: a voting-set sync that fails during a pre-campaign replay now fails
+  the shard through Peer.Commit and blocks campaigns meanwhile, and a full
+  snapshot restore resets the fold marker so resent membership changes above
+  the snapshot apply again (Refs #1502).

@@ -277,11 +277,22 @@ type Peer struct {
 	// Seeded from the recovered base's ConfigChangeID, which is by definition the
 	// last config change that base already accounts for.
 	//
-	// It never moves backward, and a committed entry at or below it never
-	// changes the membership again when the apply path delivers it: the fold
-	// already accounts for it, and re-offering it (the bootstrap entry above
-	// all, which replaces the membership) would undo what was folded since.
+	// It moves backward only on a full snapshot restore, to the snapshot's
+	// index: the restore replaces the log and installs the snapshot's
+	// membership, so a fold above it no longer describes the membership held.
+	// The committed frontier that fold proved is kept in staleConfigThrough.
+	// A committed entry at or below it never changes the membership again when
+	// the apply path delivers it: the fold already accounts for it, and
+	// re-offering it (the bootstrap entry above all, which replaces the
+	// membership) would undo what was folded since.
 	configFoldedThrough uint64
+
+	// remotesSyncErr is the error of the last syncRaftRemotes, nil once a sync
+	// succeeds. A non-nil value means raft's voting maps lag the membership:
+	// the campaign gate refuses every campaign, and Peer.Commit reports it for
+	// committed entries a campaign replay folded ahead of the apply path, so
+	// the engine fails the shard as it would had the commit path folded them.
+	remotesSyncErr error
 }
 
 // NewPeer creates a new Peer for the given shard configuration and log
@@ -386,6 +397,15 @@ func NewPeer(cfg config.Config, logReader LogReader, globalRL *server.RateLimite
 // operator, and refusing to campaign on an unknowable voting set is the
 // fail-closed answer).
 func (p *Peer) resolveStaleStartupConfig() bool {
+	if p.remotesSyncErr != nil {
+		p.log().Error("voting maps lag the membership: refusing to campaign "+
+			"on a voting set raft could not mirror",
+			"shard", p.shardID,
+			"replica", p.replicaID,
+			"error", p.remotesSyncErr,
+		)
+		return false
+	}
 	if !p.raiseStaleConfigWatermark() {
 		p.log().Warn("configuration proof scan incomplete: refusing to campaign "+
 			"against a possibly superseded voting set",
@@ -1139,7 +1159,19 @@ func (p *Peer) Handle(msg proto.Message) error {
 			// snapshot's index, so the fold marker moves with it. Without this the
 			// on-demand fold would re-scan a window the snapshot already answered —
 			// or, worse for a compacted log, report it unread.
-			if ss.Index > p.configFoldedThrough {
+			//
+			// A full restore ties the marker to the snapshot exactly, lowering it
+			// when a campaign folded past ss.Index: that fold described a log the
+			// restore discarded, and the entries the leader resends above ss.Index
+			// must change the membership again. The frontier the fold proved
+			// committed stays in staleConfigThrough, so no campaign runs until
+			// those entries are folded again.
+			if restored {
+				if p.configFoldedThrough > ss.Index && p.configFoldedThrough > p.staleConfigThrough {
+					p.staleConfigThrough = p.configFoldedThrough
+				}
+				p.configFoldedThrough = ss.Index
+			} else if ss.Index > p.configFoldedThrough {
 				p.configFoldedThrough = ss.Index
 			}
 			// Publish immutable snapshot for concurrent readers.
@@ -1441,6 +1473,12 @@ func (p *Peer) membershipVotingBitCount() int {
 // entry there would make replicas diverge. Failing the shard is the honest
 // response to a committed entry this build cannot represent.
 func (p *Peer) syncRaftRemotes() error {
+	p.remotesSyncErr = p.syncRaftRemotesOnce()
+	return p.remotesSyncErr
+}
+
+// syncRaftRemotesOnce is syncRaftRemotes without the remotesSyncErr record.
+func (p *Peer) syncRaftRemotesOnce() error {
 	if n := p.membershipVotingBitCount(); n > maxVotingMembers {
 		slog.Error("shard membership exceeds the ReadIndex ackBits word: failing the shard rather than mirroring a voting set that cannot be tracked",
 			"shard", p.shardID,
@@ -1740,7 +1778,12 @@ func (p *Peer) processConfigChanges(entries []proto.Entry) error {
 		// Already folded: the membership accounts for this entry, so offering
 		// it again can only move the configuration backward. The bootstrap
 		// entry at index 1 would REPLACE the membership wholesale.
+		// A replay whose sync failed left the voting maps stale: sync again,
+		// so the failure reaches the engine through Peer.Commit.
 		if entries[i].Index <= p.configFoldedThrough {
+			if p.remotesSyncErr != nil {
+				needsSync = true
+			}
 			continue
 		}
 		applied, err := p.applyMembershipEntry(entries[i])

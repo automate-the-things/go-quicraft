@@ -138,7 +138,6 @@ func TestStaleConfigRecovery_FoldedEntriesKeepMembership(t *testing.T) {
 	}
 }
 
-
 // TestStaleConfigRecovery_ReplaySyncFailureReachesCommit pins that a voting-set
 // sync the campaign replay could not complete is not lost when the apply path
 // later delivers the folded entries: Peer.Commit reports it, and no campaign
