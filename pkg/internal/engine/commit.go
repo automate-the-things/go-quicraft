@@ -496,9 +496,10 @@ func (w *commitWorker) processBatch() {
 			if saveErr == nil {
 				break
 			}
-			// A sealed barrier will not unseal within the backoff; the
-			// hold below settles the batch instead.
-			if w.isSealedSaveErr(saveErr) {
+			// A sealed barrier will not unseal within the backoff, and a
+			// shard's refused hard state is refused again on any retry; the
+			// settling below handles both instead.
+			if w.isSealedSaveErr(saveErr) || isShardRefusal(saveErr) {
 				break
 			}
 			if attempt < saveStateMaxRetries-1 {
@@ -520,10 +521,11 @@ func (w *commitWorker) processBatch() {
 	}
 
 	if saveErr != nil {
-		// A sealed refusal parks the refused shards and lets every update
-		// that persisted on its own carry on below (holdSealedBatch); any
-		// other failure fails the batch.
-		if !w.isSealedSaveErr(saveErr) {
+		// A sealed refusal parks the refused shards, and a shard refusal
+		// fails the refused shard; either way every update that persisted on
+		// its own carries on below (holdSealedBatch). Any other failure, or a
+		// shard refusal of a batch of one, fails the batch.
+		if !w.isSealedSaveErr(saveErr) && (!isShardRefusal(saveErr) || len(w.batch) == 1) {
 			w.failBatchSaveState(saveErr)
 			observe()
 			return
@@ -1340,7 +1342,8 @@ func (w *commitWorker) executePiggyback(node *Node, piggyback proto.Update) bool
 // savePiggybackState persists the piggyback's hard state. It retries with the
 // same backoff schedule as the batch path — a transient fsync hiccup should
 // not give up on the first attempt — but never retries the sealed barrier's
-// refusal, which no retry can clear before the unseal.
+// refusal, which no retry can clear before the unseal, nor a refused hard
+// state (isShardRefusal), which no retry clears at all.
 func (w *commitWorker) savePiggybackState(piggyback *proto.Update) error {
 	stateUpdate := []logdb.Update{{
 		ShardID:   piggyback.ShardID,
@@ -1350,7 +1353,7 @@ func (w *commitWorker) savePiggybackState(piggyback *proto.Update) error {
 	var saveErr error
 	for attempt := range saveStateMaxRetries {
 		saveErr = w.logdb.SaveState(stateUpdate)
-		if saveErr == nil || w.isSealedSaveErr(saveErr) {
+		if saveErr == nil || w.isSealedSaveErr(saveErr) || isShardRefusal(saveErr) {
 			break
 		}
 		if attempt < saveStateMaxRetries-1 {
