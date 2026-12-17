@@ -442,8 +442,8 @@ func TestSnapshotMembershipAtVotingCapIsAccepted(t *testing.T) {
 		for id := uint64(1); id <= uint64(maxVotingMembers); id++ {
 			addrs[id] = fmt.Sprintf("addr%d", id)
 		}
-		if got := snapshotVotingBitCount(proto.Membership{Addresses: addrs}, 1); got != maxVotingMembers {
-			t.Fatalf("snapshotVotingBitCount = %d, want %d", got, maxVotingMembers)
+		if got := votingBitsFor(addrs, nil, nil, 1, false); got != maxVotingMembers {
+			t.Fatalf("votingBitsFor = %d, want %d", got, maxVotingMembers)
 		}
 
 		err := r.step(proto.Message{
@@ -481,8 +481,8 @@ func TestSnapshotMembershipAtVotingCapIsAccepted(t *testing.T) {
 		if len(addrs) != maxVotingMembers {
 			t.Fatalf("fixture: %d addresses, want %d", len(addrs), maxVotingMembers)
 		}
-		if got := snapshotVotingBitCount(proto.Membership{Addresses: addrs}, 1); got != maxVotingMembers+1 {
-			t.Fatalf("snapshotVotingBitCount = %d, want %d: self is seated at "+
+		if got := votingBitsFor(addrs, nil, nil, 1, false); got != maxVotingMembers+1 {
+			t.Fatalf("votingBitsFor = %d, want %d: self is seated at "+
 				"bit 0 whether or not the configuration lists it",
 				got, maxVotingMembers+1)
 		}
@@ -519,8 +519,8 @@ func TestSnapshotMembershipAtVotingCapIsAccepted(t *testing.T) {
 			wits[id] = fmt.Sprintf("wit%d", id)
 		}
 		m := proto.Membership{Addresses: addrs, Witnesses: wits}
-		if got := snapshotVotingBitCount(m, 1); got != 80 {
-			t.Fatalf("snapshotVotingBitCount = %d, want 80 (39 remotes + 40 "+
+		if got := votingBitsFor(m.Addresses, m.Witnesses, m.Observers, 1, false); got != 80 {
+			t.Fatalf("votingBitsFor = %d, want 80 (39 remotes + 40 "+
 				"witnesses + self)", got)
 		}
 

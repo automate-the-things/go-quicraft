@@ -252,6 +252,25 @@ type Peer struct {
 	// membership first and this second; a reader loads this first and the
 	// membership second, so the membership it reads is at least this new.
 	configFoldedPub atomic.Uint64
+
+	// foldRequested is set by the snapshot pool when it refuses a save because
+	// the fold is behind (RequestConfigFold), and taken by the next Tick, which
+	// folds again once.
+	foldRequested atomic.Bool
+
+	// configFoldReadFailed is true while the fold's last read of the log
+	// failed and no later read has succeeded. A heartbeat folds again only
+	// then: a marker that merely trails the commit index until the next
+	// commit batch is not behind. Step worker only.
+	configFoldReadFailed bool
+
+	// commitInFlight is true from a GetUpdate or GetPiggybackUpdate that
+	// hands out committed entries until the Commit that takes them advances
+	// processed. The batch in flight starts at processed+1, so while it is set
+	// retryConfigFold folds no further than processed: the batch is folded by
+	// its own Commit. An update that is never committed leaves it set, which
+	// only keeps the retry at the delivered index.
+	commitInFlight bool
 }
 
 // NewPeer creates a new Peer for the given shard configuration and log
@@ -617,8 +636,50 @@ func (p *Peer) Tick() {
 	// no vote traffic, so the owed window it lowers reaches the hard state
 	// (voteHeldDown). A no-op once the hold-down is over.
 	p.r.voteHeldDown()
+	if p.foldRequested.Swap(false) {
+		p.retryConfigFold()
+	}
 	p.r.tickFunc(p.r)
 	p.syncLeaderID()
+}
+
+// RequestConfigFold asks the step worker to fold the committed config entries
+// again at its next Tick. The snapshot pool calls it when it refuses a save
+// because the fold marker is below the snapshot's index: a fold that stopped at
+// a failed read otherwise waits for a commit batch, a heartbeat or a campaign,
+// and a shard with no new entry and no leader traffic gets none of them. Safe
+// from any goroutine; requests before the next Tick are one request.
+func (p *Peer) RequestConfigFold() {
+	p.foldRequested.Store(true)
+}
+
+// retryConfigFold folds again up to the commit index, or while a batch is in
+// flight up to the index already delivered to Commit, when the fold marker is
+// below it, as the campaign gate does: one pass that stops at the first entry
+// it cannot read. Called from the step worker only, on a heartbeat after a
+// failed read (configFoldReadFailed) and on a requested Tick, so reads never overlap and a store that keeps failing costs
+// one read per heartbeat. A configuration fault found on the way is stored, so
+// the engine fails the shard.
+func (p *Peer) retryConfigFold() {
+	// No further than the index already delivered to Commit while a batch is
+	// in flight: GetUpdate handed it out and Commit has not yet taken it, and
+	// it is folded by its own Commit. Folding it here first would move the
+	// marker past what the apply path has been given.
+	to := p.r.log.committed
+	if p.commitInFlight {
+		to = min(to, p.r.log.processed)
+	}
+	if p.configFault != nil || p.configFoldedThrough >= to {
+		return
+	}
+	if _, err := p.advanceConfigFold(to, nil); err != nil {
+		p.log().Error("configuration fold retry found a configuration fault",
+			"shard", p.shardID,
+			"replica", p.replicaID,
+			"folded_through", p.configFoldedThrough,
+			"error", err,
+		)
+	}
 }
 
 // DrainMessages extracts and returns all pending outbound messages
@@ -862,6 +923,12 @@ func (p *Peer) Handle(msg proto.Message) error {
 	if syncErr := p.dropViewOnReplacedLog(); syncErr != nil && err == nil {
 		err = syncErr
 	}
+	// A heartbeat is the leader's periodic contact. A follower whose fold
+	// stopped at a failed read, at restart or in a commit batch, reads again
+	// here, so it does not wait for a new entry to fold the committed window.
+	if msg.Type == proto.Heartbeat && err == nil && p.configFoldReadFailed {
+		p.retryConfigFold()
+	}
 	p.syncLeaderID()
 	return err
 }
@@ -1104,25 +1171,7 @@ func (p *Peer) WireVersion() uint64 {
 // rather than the raft maps because it must be answerable BEFORE
 // syncRaftRemotes mutates them.
 func (p *Peer) membershipVotingBitCount(m *membership) int {
-	count := 0
-	for id := range m.addresses {
-		if id != p.replicaID {
-			count++
-		}
-	}
-	for id := range m.witnesses {
-		if id != p.replicaID {
-			count++
-		}
-	}
-	selfObserver := p.r.isObserver
-	if m.isMember(p.replicaID) {
-		selfObserver = m.isObserver(p.replicaID)
-	}
-	if !selfObserver {
-		count++
-	}
-	return count
+	return votingBitsFor(m.addresses, m.witnesses, m.observers, p.replicaID, p.r.isObserver)
 }
 
 // syncRaftRemotes synchronizes the raft state machine's remote tracking
@@ -1638,6 +1687,7 @@ func (p *Peer) GetUpdate(moreEntriesToApply bool, lastApplied uint64) (proto.Upd
 		if len(committedEntries) > 0 {
 			update.CommittedEntries = committedEntries
 			update.SetCommittedEntriesPooled(pooled)
+			p.commitInFlight = true
 		}
 	}
 
@@ -1777,6 +1827,7 @@ func (p *Peer) GetPiggybackUpdate(lastApplied uint64) (proto.Update, error) {
 	if len(committedEntries) == 0 {
 		return proto.Update{}, nil
 	}
+	p.commitInFlight = true
 	hs := p.r.hardState()
 	if hs.Commit > saved {
 		hs.Commit = saved
@@ -1904,6 +1955,7 @@ func (p *Peer) Commit(update proto.Update) error {
 	if len(update.CommittedEntries) > 0 {
 		lastProcessed := update.CommittedEntries[len(update.CommittedEntries)-1].Index
 		p.r.log.appliedTo(lastProcessed)
+		p.commitInFlight = false
 
 		// Apply committed config changes to membership and sync raft
 		// remotes. This is THE point where membership takes effect

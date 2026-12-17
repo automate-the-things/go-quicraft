@@ -98,6 +98,7 @@ func (p *Peer) advanceConfigFold(to uint64, batch []proto.Entry) (bool, error) {
 	stalled := false
 	for low := p.configFoldedThrough + 1; low <= to && fault == nil && !stalled; low = p.configFoldedThrough + 1 {
 		entries, ok := p.configFoldEntries(low, to, batch)
+		p.configFoldReadFailed = !ok
 		if !ok {
 			complete = false
 			break

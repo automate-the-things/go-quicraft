@@ -3535,7 +3535,7 @@ func translateSnapshotError(err error) error {
 	if errors.Is(err, engine.ErrSnapshotMembershipBehind) {
 		// The save was refused because the membership fold had not yet read
 		// every committed config change at or below the snapshot's index. The
-		// next commit batch or campaign reads the window, so it clears on its
+		// peer's next tick reads the window, so it clears on its
 		// own, like the case above. A retry takes the snapshot.
 		return ErrAborted
 	}

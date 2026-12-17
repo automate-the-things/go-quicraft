@@ -492,12 +492,7 @@ func TestCampaignView_ReplacedTailLeavesNoTrace(t *testing.T) {
 	err := p.Handle(proto.Message{
 		Type: proto.Replicate, From: 2, To: 1, ShardID: 1, Term: term,
 		LogIndex: 3, LogTerm: 1, Commit: 3, Origin: proto.OriginRemote,
-		Entries: []proto.Entry{{
-			Index: 4, Term: term, Type: proto.EntryConfigChange,
-			Cmd: marshalConfigChange(t, proto.ConfigChange{
-				Type: proto.AddNode, ReplicaID: 6, Address: "a6",
-			}),
-		}},
+		Entries: []proto.Entry{{Index: 4, Term: term, Type: proto.EntryNormal}},
 	})
 	if err != nil {
 		t.Fatalf("Handle(Replicate): %v", err)
@@ -518,34 +513,70 @@ func TestCampaignView_ReplacedTailLeavesNoTrace(t *testing.T) {
 		}
 	}
 
-	// Leader 2 commits its entry 4. The fold applies it, and nothing of the
-	// old tail: neither replica 4 nor replica 5 appears anywhere.
+	// Leader 2 commits its entry 4: the fold reaches it, and nothing of the
+	// old tail reaches the membership or the voting maps.
+	commitAll := func() {
+		t.Helper()
+		for range 10 {
+			if !p.HasUpdate(0) {
+				return
+			}
+			update, err := p.GetUpdate(true, 0)
+			if err != nil {
+				t.Fatalf("GetUpdate: %v", err)
+			}
+			if err := p.Commit(update); err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+		}
+	}
 	if err := p.Handle(proto.Message{
 		Type: proto.Replicate, From: 2, To: 1, ShardID: 1, Term: term,
 		LogIndex: 4, LogTerm: term, Commit: 4, Origin: proto.OriginRemote,
 	}); err != nil {
 		t.Fatalf("Handle(Replicate commit 4): %v", err)
 	}
-	for range 10 {
-		if !p.HasUpdate(0) {
-			break
-		}
-		update, err := p.GetUpdate(true, 0)
-		if err != nil {
-			t.Fatalf("GetUpdate: %v", err)
-		}
-		if err := p.Commit(update); err != nil {
-			t.Fatalf("Commit: %v", err)
-		}
-	}
+	commitAll()
 	if p.configFoldedThrough != 4 {
 		t.Fatalf("fold marker %d after the new entry 4 committed, want 4", p.configFoldedThrough)
 	}
-	if got := voterIDs(p); !slices.Equal(got, []uint64{1, 2, 3, 6}) {
-		t.Fatalf("membership %v after the new entry 4 committed, want [1 2 3 6]", got)
+	if got := voterIDs(p); !slices.Equal(got, []uint64{1, 2, 3}) {
+		t.Fatalf("membership %v after the new entry 4 committed, want [1 2 3]", got)
 	}
+	if got := votingIDs(p); !slices.Equal(got, []uint64{1, 2, 3}) {
+		t.Fatalf("voting maps %v after the new entry 4 committed, want [1 2 3]", got)
+	}
+
+	// Leader 2 then adds voter 6 at index 6, where the old tail held the change
+	// that proved its change at 4, and commits it. The fold applies it, and
+	// nothing of the old tail: neither replica 4 nor replica 5 appears anywhere.
+	if err := p.Handle(proto.Message{
+		Type: proto.Replicate, From: 2, To: 1, ShardID: 1, Term: term,
+		LogIndex: 4, LogTerm: term, Commit: 6, Origin: proto.OriginRemote,
+		Entries: []proto.Entry{
+			{Index: 5, Term: term, Type: proto.EntryNormal},
+			{Index: 6, Term: term, Type: proto.EntryConfigChange,
+				Cmd: marshalConfigChange(t, proto.ConfigChange{
+					Type: proto.AddNode, ReplicaID: 6, Address: "a6",
+				})},
+		},
+	}); err != nil {
+		t.Fatalf("Handle(Replicate 5-6, commit 6): %v", err)
+	}
+	commitAll()
+	if p.configFoldedThrough != 6 {
+		t.Fatalf("fold marker %d after the new entry 6 committed, want 6", p.configFoldedThrough)
+	}
+	if got := voterIDs(p); !slices.Equal(got, []uint64{1, 2, 3, 6}) {
+		t.Fatalf("membership %v after the new entry 6 committed, want [1 2 3 6]", got)
+	}
+	// The voting maps before another election, and the replicas that
+	// election asks.
 	if got := votingIDs(p); !slices.Equal(got, []uint64{1, 2, 3, 6}) {
-		t.Fatalf("voting maps %v after the new entry 4 committed, want [1 2 3 6]", got)
+		t.Fatalf("voting maps %v after the new entry 6 committed, want [1 2 3 6]", got)
+	}
+	if targets := tickToCampaign(t, p); !slices.Equal(targets, []uint64{2, 3, 6}) {
+		t.Fatalf("solicited %v in the next election, want [2 3 6]", targets)
 	}
 }
 
