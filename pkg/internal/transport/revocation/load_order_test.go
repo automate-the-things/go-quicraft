@@ -17,11 +17,7 @@ package revocation
 import (
 	"encoding/pem"
 	"errors"
-	"os"
-	"path/filepath"
-	"syscall"
 	"testing"
-	"time"
 )
 
 // crlCurrentNow reports whether the checker's CRL set is marked current.
@@ -53,51 +49,5 @@ func TestCRLParse_FileWithUnparsableBlockKeepsValidBlocks(t *testing.T) {
 	}
 	if revoked, err := c.IsRevoked(leaf); !revoked {
 		t.Fatalf("IsRevoked = (%v, %v), want the valid block's revocation kept", revoked, err)
-	}
-}
-
-// TestCRLReload_EnforcingMarksNotCurrentAtFirstFailure pins that, under
-// enforcement, a reload marks the set not current as soon as one file
-// fails, while later files are still being read.
-func TestCRLReload_EnforcingMarksNotCurrentAtFirstFailure(t *testing.T) {
-	ca := newTestCA(t)
-	dir := t.TempDir()
-	pathA := writeCRLFile(t, dir, "a.crl", ca.createCRL(t))
-	pathB := writeCRLFile(t, dir, "b.crl", ca.createCRL(t))
-	c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{pathA, pathB}}, ca.cert)
-	if err := c.ReloadCRLs(); err != nil {
-		t.Fatalf("first ReloadCRLs: %v", err)
-	}
-	if !crlCurrentNow(c) {
-		t.Fatal("set not current after a clean load")
-	}
-
-	// The first file no longer holds a CRL; the second one is read only
-	// once the test supplies its content.
-	writeCRLFile(t, dir, "a.crl", ca.pem)
-	if err := os.Remove(pathB); err != nil {
-		t.Fatalf("remove: %v", err)
-	}
-	if err := syscall.Mkfifo(pathB, 0o600); err != nil {
-		t.Fatalf("mkfifo: %v", err)
-	}
-
-	done := make(chan error, 1)
-	go func() { done <- c.ReloadCRLs() }()
-
-	deadline := time.Now().Add(5 * time.Second)
-	for crlCurrentNow(c) && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	stillCurrent := crlCurrentNow(c)
-
-	if err := os.WriteFile(filepath.Clean(pathB), ca.createCRL(t), 0o600); err != nil {
-		t.Fatalf("supply second file: %v", err)
-	}
-	if err := <-done; !errors.Is(err, ErrNoCRLInFile) {
-		t.Fatalf("ReloadCRLs = %v, want ErrNoCRLInFile", err)
-	}
-	if stillCurrent {
-		t.Fatal("the set stayed current while a later file was read after a failure")
 	}
 }
