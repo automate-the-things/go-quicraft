@@ -8989,10 +8989,12 @@ type importOptions struct {
 // configuration. Without this option the data is intact on disk and permanently
 // unreachable.
 //
-// The recovery is: stop every surviving replica, export a snapshot from the most
-// up-to-date one, and import it on each survivor with the same membership map
-// naming only the survivors. Each then restarts into a configuration whose
-// quorum it can actually form.
+// The recovery is: export a snapshot from the most up-to-date survivor, stop
+// every surviving replica, and import it on another host with a map naming only
+// the importing replica, under a replica ID the shard has never used. That
+// replica restarts alone and elects itself; the other replicas are then added
+// back with new IDs, one at a time, each after its old replica's data is
+// removed.
 //
 // # This is unsafe, and deliberately so
 //
@@ -9006,13 +9008,16 @@ type importOptions struct {
 // replica that returns to a configuration it was written out of will be told it
 // is not a member, while still holding entries the new configuration never saw.
 //
-// Every surviving replica must be given the SAME map. Importing different
-// memberships on different survivors creates two configurations that each
-// believe they are authoritative, which is split-brain by construction.
+// The shard restarts from ONE replica. A map naming any other replica, or an
+// importing replica whose log reaches past the snapshot, is refused with
+// *ImportRestartFromOneReplicaError before anything is written: replicas each
+// holding their own log next to the same snapshot could elect one that holds
+// only the snapshot over writes the shard answered.
 //
 // # What it replaces
 //
-// The map is the complete new VOTING membership: replicaID to raft address.
+// The map is the complete new VOTING membership: the importing replica's ID to
+// its raft address.
 // Observers and witnesses from the artifact are dropped, because a
 // disaster-recovery configuration should name exactly the replicas the operator
 // has verified. Shard POLICY carried by the artifact — session limits, witness
@@ -9022,9 +9027,9 @@ type importOptions struct {
 // excludes the very replica doing the import produces a replica that cannot
 // participate in the shard it just restored, which is never what was meant.
 //
-// Identities travel separately (WithImportMemberIdentities). A survivor the
-// artifact already holds an identity for keeps it; a survivor it does not —
-// a replica that moved to a new keypair as part of the recovery — must be
+// Identities travel separately (WithImportMemberIdentities). A member the
+// artifact already holds an identity for keeps it; a member it does not —
+// a new replica ID, or a replica that moved to a new keypair — must be
 // given one, because on a host with a transport every member of the restored
 // configuration must have an identity or the import is refused.
 func WithImportMembership(members map[uint64]string) ImportOption {
