@@ -598,7 +598,8 @@ func (w *stepWorker) processReady() {
 		// is owed a hard-state write that GetUpdate has already optimistically
 		// marked as done (it advanced prevState at extraction). If the
 		// goroutine unwinds in between, discardExtractedUpdate takes that
-		// claim back. See Peer.InvalidatePersistedState.
+		// claim back and ends the batch GetUpdate marked in flight. See
+		// Peer.InvalidatePersistedState and Peer.DiscardCommitInFlight.
 		w.extractedNode = node
 		// The read states GetUpdate took from the Peer exist nowhere else
 		// until OnReadyToRead delivers them (processCallbacks clears this).
@@ -2108,7 +2109,8 @@ func (w *stepWorker) clearStepCommitPending() {
 }
 
 // discardExtractedUpdate withdraws the durability claim GetUpdate made on
-// behalf of an update that the panic just destroyed.
+// behalf of an update that the panic just destroyed, and ends the commit batch
+// GetUpdate marked in flight for it (Peer.DiscardCommitInFlight).
 //
 // GetUpdate advances prevState when it hands an update out, not when the engine
 // persists it. If the update never reaches SaveState, prevState is left
@@ -2133,6 +2135,11 @@ func (w *stepWorker) discardExtractedUpdate() {
 	}
 	w.extractedNode = nil
 	node.peer.InvalidatePersistedState()
+	// The destroyed update's committed entries never reach Peer.Commit
+	// either: the batch it marked in flight ends here, or every later fold
+	// stops short of it. Every raftMu hold on this goroutine is deferred, so
+	// the unwind has released it.
+	discardCommitInFlight(node)
 	if w.workSignal != nil {
 		w.workSignal.Notify(node.shardID)
 	}
