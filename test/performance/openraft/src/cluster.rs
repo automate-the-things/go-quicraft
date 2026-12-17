@@ -295,3 +295,100 @@ async fn wait_for_leader(nodes: &[Arc<Raft<TypeConfig>>]) -> usize {
         .await
         .expect("cluster failed to elect a leader within 10 seconds")
 }
+
+
+// ── tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    //! #1461: a three-node cluster elects a leader over the harness's mutual
+    //! TLS with the locked rcgen, and every node serves a P-256 certificate.
+    //! rcgen 0.14.11 made `KeyPair::generate()` P-384; the timed election's
+    //! vote RPCs handshake inside the timer, so a P-384 key would change what
+    //! OpenRaft's election results measure against the P-256 etcd and
+    //! Dragonboat harnesses.
+
+    use super::*;
+    use openraft::network::RPCOption;
+    use openraft::network::RaftNetwork;
+    use openraft::network::RaftNetworkFactory;
+    use openraft::raft::VoteRequest;
+    use openraft::BasicNode;
+    use openraft::Vote;
+    use tokio::net::TcpStream;
+    use tokio_rustls::rustls::pki_types::ServerName;
+
+    /// DER of the namedCurve OID prime256v1 (1.2.840.10045.3.1.7).
+    const P256_CURVE_OID: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    /// DER of the namedCurve OID secp384r1 (1.3.132.0.34).
+    const P384_CURVE_OID: &[u8] = &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn three_node_election_over_p256_mutual_tls() {
+        let prepared = prepare_cluster(3).await;
+        // Node 1's peer addresses and the client connector its vote RPCs use.
+        let state = Arc::clone(&prepared.nodes[0].network.state);
+        assert_eq!(state.peers.len(), 2, "node 1 has two peers");
+
+        // A three-node leader needs a peer's vote, sent over mutual TLS.
+        let cluster = start_cluster(prepared).await;
+        let leader_id = (cluster.leader_idx + 1) as u64;
+        let agree = async {
+            loop {
+                let all = cluster.nodes.iter().all(|n| {
+                    let m = n.metrics().borrow().clone();
+                    m.current_leader == Some(leader_id) && m.current_term >= 1
+                });
+                if all {
+                    return;
+                }
+                tokio::time::sleep(LEADER_POLL_INTERVAL).await;
+            }
+        };
+        timeout(Duration::from_secs(10), agree)
+            .await
+            .expect("the three nodes did not agree on one leader within 10 seconds");
+
+        for (id, addr) in state.peers.iter() {
+            // The certificate the peer presents in the handshake is P-256.
+            let tcp = TcpStream::connect(addr).await.expect("connect");
+            let name = ServerName::try_from("localhost").expect("server name");
+            let tls = state
+                .connector
+                .connect(name, tcp)
+                .await
+                .expect("TLS handshake with a peer");
+            let certs = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .expect("peer presented no certificate");
+            assert_eq!(certs.len(), 1, "node {id}: one certificate presented");
+            let der: &[u8] = certs[0].as_ref();
+            assert!(contains(der, P256_CURVE_OID), "node {id}: key is not P-256");
+            assert!(!contains(der, P384_CURVE_OID), "node {id}: key is P-384");
+            drop(tls);
+
+            // A vote RPC over the harness's own transport completes: the peer
+            // accepted node 1's client certificate (mutual TLS).
+            let mut factory = TlsNetworkFactory {
+                state: Arc::clone(&state),
+            };
+            let mut conn = factory.new_client(*id, &BasicNode::new(addr)).await;
+            let resp = conn
+                .vote(
+                    VoteRequest::new(Vote::new(0, 1), None),
+                    RPCOption::new(Duration::from_secs(5)),
+                )
+                .await
+                .expect("vote RPC over mutual TLS");
+            assert!(!resp.vote_granted, "node {id} granted a stale term-0 vote");
+        }
+
+        cluster.shutdown().await;
+    }
+}
