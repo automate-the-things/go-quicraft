@@ -138,7 +138,7 @@ func NewEngine(cfg config.HostConfig, ldb logdb.LogDB, sender MessageSender, bar
 	}
 
 	var globalRL *server.RateLimiter
-	if cfg.MaxTotalInMemLogSize > 0 {
+	if cfg.MaxTotalInMemLogSize > 0 && cfg.MaxTotalInMemLogSize != config.NoLimit {
 		globalRL = server.NewRateLimiter(cfg.MaxTotalInMemLogSize)
 	}
 
