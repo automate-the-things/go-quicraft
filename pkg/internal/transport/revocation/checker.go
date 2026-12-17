@@ -696,10 +696,13 @@ func (c *Checker) ReloadCRLs() error {
 	now := time.Now()
 	var reloaded []reloadedCRL
 	var signers []*x509.Certificate
-	// signed collects the entries of every CRL whose signature verified and
-	// whose scope is its signer's whole population, including CRLs refused
-	// for freshness: each is a CA's definitive refusal, kept when the reload
-	// fails (see keepSignedLocked). A CRL refused for its scope adds nothing.
+	// signed collects the entries of every CRL whose signature verified,
+	// that is not post-dated, and whose entries are attributable to its
+	// signer (see attributableRevocations), including CRLs refused for
+	// expiry, for a narrowed scope or as malformed: each entry is a CA's
+	// definitive refusal, kept when the reload fails (see
+	// keepSignedLocked). Whole-issuer coverage is tracked apart, by the
+	// CRLs acceptCRL accepts.
 	signed := make(map[string]struct{})
 	var firstErr error
 	fail := func(err error) {
@@ -828,6 +831,30 @@ func (c *Checker) acceptCRL(path string, crl *x509.RevocationList, now time.Time
 	// revoke a same-serial certificate issued by a different
 	// intermediate in the same bundle.
 	scope := issuerScope(crlIssuer)
+	// A post-dated CRL (CA clock skew, or a deliberately future-dated
+	// file) proves nothing about the present, so it is treated the same
+	// as an expired one, and none of its entries is taken as a
+	// revocation: the check comes before any entry is collected.
+	if crl.ThisUpdate.IsZero() || now.Add(revocationClockSkew).Before(crl.ThisUpdate) {
+		fail(&CRLNotYetValidError{Path: path, ThisUpdate: crl.ThisUpdate})
+		return nil, nil, false
+	}
+	// Positive revocations are tracked apart from whole-issuer coverage:
+	// an entry whose issuer and applicability are verified is the CA's
+	// definitive refusal of that certificate even when the CRL covers
+	// less than every certificate of its issuer (a direct partitioned
+	// CRL, a delta CRL) or is refused below. Such entries are kept when
+	// the reload fails (see keepSignedLocked); coverage is not.
+	for _, k := range attributableRevocations(scope, crl) {
+		signed[k] = struct{}{}
+	}
+	// removeFromCRL is permitted only in a delta CRL (RFC 5280 §5.3.1).
+	// A complete CRL carrying one is malformed; taking it would clear
+	// that serial's earlier revocation.
+	if !hasExtension(crl, oidDeltaCRLIndicator) && hasRemovalEntry(crl) {
+		fail(&CRLParseError{Path: path, Err: ErrCRLRemovalEntry})
+		return nil, nil, false
+	}
 	// A critical extension the checker does not handle restricts
 	// what the CRL covers in a way it cannot honour; taking the CRL
 	// as complete for its issuer would pass revoked certificates.
@@ -843,25 +870,13 @@ func (c *Checker) acceptCRL(path string, crl *x509.RevocationList, now time.Time
 		fail(&CRLScopeExtensionError{Path: path, Extension: oid})
 		return nil, nil, false
 	}
-	// Only a CRL whose scope is its signer's whole population gets
-	// this far; its entries are revocations whatever its freshness.
-	keys := revokedKeys(scope, crl)
-	for _, k := range keys {
-		signed[k] = struct{}{}
-	}
-	// A post-dated CRL (CA clock skew, or a deliberately future-dated
-	// file) proves nothing about the present, so it is treated the same
-	// as an expired one.
-	if crl.ThisUpdate.IsZero() || now.Add(revocationClockSkew).Before(crl.ThisUpdate) {
-		fail(&CRLNotYetValidError{Path: path, ThisUpdate: crl.ThisUpdate})
-		return nil, nil, false
-	}
-	// A CRL past NextUpdate marks the set stale; the old revoked set is kept.
+	// A CRL past NextUpdate marks the set stale; the old revoked set is
+	// kept, with this CRL's revocations added to it.
 	if !crl.NextUpdate.IsZero() && now.After(crl.NextUpdate.Add(revocationClockSkew)) {
 		fail(&CRLExpiredError{Path: path, NextUpdate: crl.NextUpdate})
 		return nil, nil, false
 	}
-	return crlIssuer, keys, true
+	return crlIssuer, revokedKeys(scope, crl), true
 }
 
 // reloadedCRL names a CRL file whose content a reload found changed, for the
@@ -910,6 +925,7 @@ func (c *Checker) keepSignedLocked(signed map[string]struct{}) {
 func parseCRLs(data []byte) ([]*x509.RevocationList, error) {
 	var crls []*x509.RevocationList
 	var firstErr error
+	decoded := 0
 	rest := data
 	for {
 		var block *pem.Block
@@ -917,9 +933,10 @@ func parseCRLs(data []byte) ([]*x509.RevocationList, error) {
 		if block == nil {
 			break
 		}
-		if block.Type != "X509 CRL" {
+		if block.Type != crlPEMType {
 			continue
 		}
+		decoded++
 		crl, err := x509.ParseRevocationList(block.Bytes)
 		if err != nil {
 			if firstErr == nil {
@@ -929,8 +946,20 @@ func parseCRLs(data []byte) ([]*x509.RevocationList, error) {
 		}
 		crls = append(crls, crl)
 	}
+	// pem.Decode skips a block whose framing or base64 is broken and
+	// carries on with the next one, so a truncated CRL block would be
+	// dropped without a trace. Every CRL begin line must have yielded a
+	// decoded block.
+	if firstErr == nil && bytes.Count(data, crlPEMBegin) != decoded {
+		firstErr = ErrCRLMalformedPEM
+	}
 	return crls, firstErr
 }
+
+// crlPEMType is the PEM block type of a CRL; crlPEMBegin is its begin line.
+const crlPEMType = "X509 CRL"
+
+var crlPEMBegin = []byte("-----BEGIN " + crlPEMType + "-----")
 
 // reasonRemoveFromCRL is the CRLReason removeFromCRL (RFC 5280 §5.3.1).
 const reasonRemoveFromCRL = 8
@@ -947,6 +976,112 @@ func revokedKeys(scope string, crl *x509.RevocationList) []string {
 		keys = append(keys, scopedSerial(scope, entry.SerialNumber.Text(16)))
 	}
 	return keys
+}
+
+// hasExtension reports whether the CRL carries the extension id.
+func hasExtension(crl *x509.RevocationList, id asn1.ObjectIdentifier) bool {
+	for _, ext := range crl.Extensions {
+		if ext.Id.Equal(id) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasRemovalEntry reports whether any entry of the CRL has the
+// removeFromCRL reason.
+func hasRemovalEntry(crl *x509.RevocationList) bool {
+	for _, entry := range crl.RevokedCertificateEntries {
+		if entry.ReasonCode == reasonRemoveFromCRL {
+			return true
+		}
+	}
+	return false
+}
+
+// attributableRevocations returns the scoped serials of the CRL's entries
+// that are revocations of certificates of the CRL's signer, whatever the
+// CRL's coverage: nil when the CRL is indirect (an entry names another
+// issuer, or the Issuing Distribution Point says indirectCRL), lists
+// attribute certificates, carries a critical CRL extension the checker
+// cannot interpret, or has an Issuing Distribution Point it cannot parse.
+// An entry with removeFromCRL or with an unhandled critical entry
+// extension is not a revocation and is left out.
+func attributableRevocations(scope string, crl *x509.RevocationList) []string {
+	for _, ext := range crl.Extensions {
+		switch {
+		case ext.Id.Equal(oidIssuingDistributionPoint):
+			if !directIDP(ext.Value) {
+				return nil
+			}
+		case ext.Id.Equal(oidAuthorityKeyID), ext.Id.Equal(oidCRLNumber), ext.Id.Equal(oidDeltaCRLIndicator):
+		default:
+			if ext.Critical {
+				return nil
+			}
+		}
+	}
+	keys := make([]string, 0, len(crl.RevokedCertificateEntries))
+	for _, entry := range crl.RevokedCertificateEntries {
+		usable := entry.ReasonCode != reasonRemoveFromCRL
+		for _, ext := range entry.Extensions {
+			if ext.Id.Equal(oidCertificateIssuer) {
+				return nil
+			}
+			if ext.Critical && !ext.Id.Equal(oidReasonCode) && !ext.Id.Equal(oidInvalidityDate) {
+				usable = false
+			}
+		}
+		if usable {
+			keys = append(keys, scopedSerial(scope, entry.SerialNumber.Text(16)))
+		}
+	}
+	return keys
+}
+
+// directIDP reports whether an Issuing Distribution Point extension value
+// parses and leaves its CRL's entries revocations of public-key
+// certificates issued by the CRL's signer: neither indirectCRL nor
+// onlyContainsAttributeCerts is set, and no field is unknown.
+//
+//	IssuingDistributionPoint ::= SEQUENCE {
+//	    distributionPoint          [0] DistributionPointName OPTIONAL,
+//	    onlyContainsUserCerts      [1] BOOLEAN DEFAULT FALSE,
+//	    onlyContainsCACerts        [2] BOOLEAN DEFAULT FALSE,
+//	    onlySomeReasons            [3] ReasonFlags OPTIONAL,
+//	    indirectCRL                [4] BOOLEAN DEFAULT FALSE,
+//	    onlyContainsAttributeCerts [5] BOOLEAN DEFAULT FALSE }
+func directIDP(der []byte) bool {
+	var seq asn1.RawValue
+	rest, err := asn1.Unmarshal(der, &seq)
+	if err != nil || len(rest) != 0 || seq.Class != asn1.ClassUniversal ||
+		seq.Tag != asn1.TagSequence || !seq.IsCompound {
+		return false
+	}
+	in := seq.Bytes
+	for len(in) > 0 {
+		var field asn1.RawValue
+		in, err = asn1.Unmarshal(in, &field)
+		if err != nil || field.Class != asn1.ClassContextSpecific {
+			return false
+		}
+		switch field.Tag {
+		case 0, 3:
+			// The distribution point and the reasons narrow which
+			// certificates or reasons the CRL covers; a listed entry
+			// is still a revocation by the signer.
+		case 1, 2, 4, 5:
+			if field.IsCompound || len(field.Bytes) != 1 {
+				return false
+			}
+			if field.Bytes[0] != 0 && (field.Tag == 4 || field.Tag == 5) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // AddRevokedSerial programmatically adds a serial number to the revoked
