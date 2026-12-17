@@ -412,9 +412,11 @@ type Config struct {
 	// a tighter user-facing limit while keeping MaxEntrySize at the
 	// transport default.
 	//
-	// MaxEntrySize is also the decompression ceiling on the apply path, so
-	// it may not exceed proto.MaxEntrySize (8 MB); Validate rejects larger
-	// values with *MaxEntrySizeExceededError.
+	// MaxEntrySize is a propose-time limit only: the apply path bounds
+	// decompression by proto.MaxEntrySize, the same on every replica, so a
+	// replica configured smaller than the leader still applies every
+	// committed entry. It may not exceed proto.MaxEntrySize (8 MB); Validate
+	// rejects larger values with *MaxEntrySizeExceededError.
 	//
 	// Default: 8 MB.
 	MaxEntrySize uint64
