@@ -11,6 +11,8 @@ This threat model describes the product design. The release notes for your versi
 - **Guarded key memory.** Epoch keys are held in locked, guarded memory, not in ordinary heap memory.
 - **FIPS-approved key exchange.** When FIPS mode is active, nodes offer only FIPS-approved key-exchange groups.
 - **Crash-consistent replicated log.** Committed entries survive the loss of any minority of nodes, under standard Raft safety.
+- **Durable term and vote that never go back.** The log store refuses a hard state whose term is lower than the stored one, or that changes a vote already cast in the same term, and the group stops rather than continue on it. Replay of the write-ahead log keeps the highest term, the last vote in that term and the commit index of the last record. Importing a snapshot makes at least the snapshot's term durable before the import returns.
+- **Membership derived from the committed log.** Each group folds its membership only from committed entries, in log order with no gaps. A node whose membership has not caught up with its commit index does not campaign, and a configuration entry it cannot decode stops the group instead of being skipped.
 - **Secret-sharing primitives.** The library provides GF(256) Shamir `Split` and `Combine`, a share splitter and a share accumulator. Embedders build their unseal ceremonies on these.
 
 ## Scope
@@ -44,7 +46,7 @@ This threat model describes the product design. The release notes for your versi
 
 ### Trust boundaries
 
-1. **Node to node:** QUIC with TLS 1.3 and mutual authentication.
+1. **Node to node:** QUIC with TLS 1.3 and mutual authentication, with certificate revocation checked against the CRLs the embedder loads.
 2. **Process to disk:** the write-ahead log and the log store, encrypted under the barrier.
 3. **Embedder to library:** in-process. The library trusts the barrier, certificates and state machine that the embedder supplies.
 
@@ -52,17 +54,18 @@ This threat model describes the product design. The release notes for your versi
 
 - The QUIC listener of each Raft host.
 - Snapshot receive.
+- Snapshot import by the embedder (`Host.ImportSnapshot`).
 - The membership-change API, which only the embedder calls.
-- Replay of the write-ahead log at start.
+- Replay of the write-ahead log at start, which restores the hard state by the rule above.
 
 ## Threats
 
 | ID | STRIDE | Threat | How the product mitigates it | Residual risk | What the operator must do |
 |---|---|---|---|---|---|
-| T1 | Spoofing | A host that is not a member joins the cluster or votes, using a certificate from the cluster's CA. | Mutual TLS, and each member is authorised by the SHA-256 of its certificate's public key. | — | Use a dedicated CA, or a dedicated intermediate, for cluster node certificates. Issue them through go-xkms, after attestation. Keep the cluster listener on a private network. |
-| T2 | Tampering | A compromised member injects or rewrites log entries. | Raft safety holds with a majority of honest members. A certificate is not proof of membership: a node joins only when the embedder adds it to the membership with its identity. | **By design**, Raft does not tolerate Byzantine faults, so a compromised member can corrupt the replicated state. | Admit a node only after platform attestation (go-trusted-platform). Monitor node integrity. Remove a suspect node from membership at once. |
+| T1 | Spoofing | A host that is not a member joins the cluster or votes, using a certificate from the cluster's CA. | Mutual TLS, and each member is authorised by the SHA-256 of its certificate's public key. When revocation checking is enforced, a peer is refused if its certificate is revoked or if no loaded CRL was signed by its issuer, and live sessions are re-checked and closed. A CRL is matched to its CA by issuer name and signature, and a CRL whose form the checker does not support is refused at load. | — | Load a current CRL for every issuer the cluster trusts before you enforce revocation checking. Use a dedicated CA, or a dedicated intermediate, for cluster node certificates. Issue them through go-xkms, after attestation. Keep the cluster listener on a private network. |
+| T2 | Tampering | A compromised member injects or rewrites log entries. | Raft safety holds with a majority of honest members. A certificate is not proof of membership: a node joins only when the embedder adds it to the membership with its identity. Membership is folded only from committed entries, so an uncommitted configuration entry never changes who votes. | **By design**, Raft does not tolerate Byzantine faults, so a compromised member can corrupt the replicated state. | Admit a node only after platform attestation (go-trusted-platform). Monitor node integrity. Remove a suspect node from membership at once. |
 | T3 | Information disclosure | The write-ahead log or the log store is read from a stolen disk or backup. | Both are encrypted with AES-GCM under the embedder's barrier, and epoch keys rotate. | Data is only as safe as the barrier's unseal secret. | Always configure a barrier. Use full-disk encryption as defence in depth. Protect the unseal material (see go-qrdb). |
-| T4 | Tampering | Records at rest are swapped, truncated or rolled back. | Each record is authenticated with AEAD. | Never restart a node from an older disk image. Remove it from membership and add it as a new replica. | Never restart a node from an older disk image. Remove it from membership and add it as a new replica. |
+| T4 | Tampering | Records at rest are swapped, truncated or rolled back. | Each record is authenticated with AEAD. The log store refuses a hard state whose term goes back, or that changes a vote already cast in that term, and the group stops. A snapshot import makes the snapshot's term durable before it returns. | A whole older disk image replays to an older state that is consistent in itself, which these checks cannot tell from the current one. | Never restart a node from an older disk image. Remove it from membership and add it as a new replica. |
 | T5 | Information disclosure | AES-GCM nonce reuse under one epoch key. | Epoch-based key rotation. | — | Leave epoch rotation enabled. |
 | T6 | Information disclosure | A snapshot is exposed in transfer or at rest. | TLS in transfer. | — | Use full-disk encryption on nodes. |
 | T7 | Denial of service | Election storms, amplification or oversized messages from a peer or an on-path host. | QUIC address validation limits amplification. | A peer that has authenticated can still cause elections, so availability depends on honest members. | Firewall the Raft listener so only cluster members can reach it. |
