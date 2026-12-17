@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 )
 
 // logMemoryGauge reads quicraft_logdb_memory_bytes from the collector's
@@ -50,12 +51,20 @@ func TestShardInfo_LogMemoryReportsHeldEntries(t *testing.T) {
 	prom := NewPrometheusMetricsCollector()
 	h := newMetricsLifecycleHost(t, prom)
 	const shardID = 91
+	// A second replica on the host holds more bytes, so the host total
+	// differs from the replica's own and ShardInfo cannot pass by
+	// reporting the total.
+	const otherShardID = 95
 	startLifecycleShard(t, h, shardID)
+	startLifecycleShard(t, h, otherShardID)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if _, err := h.SyncPropose(ctx, shardID, make([]byte, 512)); err != nil {
 		t.Fatalf("SyncPropose: %v", err)
+	}
+	if _, err := h.SyncPropose(ctx, otherShardID, make([]byte, 2048)); err != nil {
+		t.Fatalf("SyncPropose (shard %d): %v", otherShardID, err)
 	}
 
 	info, err := h.ShardInfo(shardID)
@@ -71,6 +80,14 @@ func TestShardInfo_LogMemoryReportsHeldEntries(t *testing.T) {
 	}
 	if want := rep.LogMemory(shardID, 1); info.LogMemory != want {
 		t.Fatalf("ShardInfo.LogMemory = %d, store reports %d", info.LogMemory, want)
+	}
+	other := rep.LogMemory(otherShardID, 1)
+	if other == 0 {
+		t.Fatalf("store reports 0 bytes for shard %d", otherShardID)
+	}
+	if total := rep.TotalLogMemory(); info.LogMemory >= total || info.LogMemory+other > total {
+		t.Fatalf("ShardInfo.LogMemory = %d, shard %d holds %d, host total %d: want the replica's own bytes",
+			info.LogMemory, otherShardID, other, total)
 	}
 	if got, want := logMemoryGauge(t, prom), rep.TotalLogMemory(); got != want || got == 0 {
 		t.Fatalf("quicraft_logdb_memory_bytes = %d, store total %d", got, want)
@@ -205,25 +222,38 @@ func TestHostClose_DetachesLogMemorySource(t *testing.T) {
 		t.Fatalf("after Close the collector still holds the host's source (%d calls)", n)
 	}
 
+	// The Prometheus gauge, over a store whose total stays non-zero after
+	// Close: the gauge reads 0 only if Close released the host's callback.
 	prom := NewPrometheusMetricsCollector()
-	h2 := newMetricsLifecycleHost(t, prom)
-	const shardID = 93
-	startLifecycleShard(t, h2, shardID)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if _, err := h2.SyncPropose(ctx, shardID, make([]byte, 128)); err != nil {
-		t.Fatalf("SyncPropose: %v", err)
+	store := &fixedLogMemoryStore{LogDB: memdb.New(), total: 4242}
+	h2, err := NewHost(testHostConfig(t), WithLogDB(store), WithoutTransport(), WithoutEncryption(), WithMetrics(prom))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
 	}
-	if logMemoryGauge(t, prom) == 0 {
-		t.Fatal("gauge of a running host with entries = 0")
+	if got := logMemoryGauge(t, prom); got != 4242 {
+		t.Fatalf("gauge of a running host = %d, want 4242", got)
 	}
 	if err := h2.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	if store.TotalLogMemory() == 0 {
+		t.Fatal("the fixed store's total dropped to 0: the assertion below would prove nothing")
+	}
 	if got := logMemoryGauge(t, prom); got != 0 {
-		t.Fatalf("gauge of a closed host = %d, want 0", got)
+		t.Fatalf("gauge of a closed host = %d, want 0: the collector still reads the host's store", got)
 	}
 }
+
+// fixedLogMemoryStore is a log store whose in-memory byte count is fixed and
+// survives Close, so a gauge reading 0 proves its source was released.
+type fixedLogMemoryStore struct {
+	logdb.LogDB
+	total uint64
+}
+
+func (s *fixedLogMemoryStore) LogMemory(uint64, uint64) uint64 { return 0 }
+
+func (s *fixedLogMemoryStore) TotalLogMemory() uint64 { return s.total }
 
 // goexitDetachCollector calls runtime.Goexit when the host detaches its
 // log-memory source, which no panic guard can recover.
