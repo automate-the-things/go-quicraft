@@ -202,6 +202,10 @@ func (f *heldSyncFile) Sync() error {
 // the DB before it releases the lock: otherwise the second passes its gate
 // and rewrites the registry from the in-memory set, which lacks the first
 // retirement, and a reopen no longer finds the first replica retired.
+// queuedWait bounds how long the held poison step waits for a queued
+// retirement that, with the fix, cannot run until the step returns.
+const queuedWait = 500 * time.Millisecond
+
 func TestRetirementQueuedBehindDirSyncFailure(t *testing.T) {
 	dir := t.TempDir()
 	hfs := &heldDirSyncFS{FS: defaultFS(), entered: make(chan struct{}), release: make(chan struct{}), err: errors.New("injected directory fsync failure")}
@@ -216,6 +220,22 @@ func TestRetirementQueuedBehindDirSyncFailure(t *testing.T) {
 	// The second writer is queued on the registry lock once it has passed
 	// writeGate: the first writer passed it before taking the lock.
 	queued := awaitGate(db, gateEntry, 2)
+	// The poison step is held until the second retirement has returned, or
+	// has waited queuedWait without returning. Fixed, poison runs under the
+	// registry lock, so the second cannot run until the step returns and is
+	// then refused. Were poison called after the lock is released, the
+	// second would take the lock, see no poison, and publish while the step
+	// is held: it returns, and the check below fails.
+	secondFinished := make(chan struct{})
+	var holdOnce sync.Once
+	db.poisonHook = func(error) {
+		holdOnce.Do(func() {
+			select {
+			case <-secondFinished:
+			case <-time.After(queuedWait):
+			}
+		})
+	}
 	hfs.mu.Lock()
 	hfs.dir = dir
 	hfs.mu.Unlock()
@@ -230,7 +250,10 @@ func TestRetirementQueuedBehindDirSyncFailure(t *testing.T) {
 		t.Fatal("first retirement did not reach its directory fsync")
 	}
 	secondDone := make(chan error, 1)
-	go func() { secondDone <- db.retireNodes([]logdb.NodeInfo{second}) }()
+	go func() {
+		secondDone <- db.retireNodes([]logdb.NodeInfo{second})
+		close(secondFinished)
+	}()
 	select {
 	case <-queued:
 	case err := <-secondDone:
