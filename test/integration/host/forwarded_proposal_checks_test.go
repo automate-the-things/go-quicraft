@@ -95,3 +95,58 @@ func TestForwardedProposal_PayloadLimit(t *testing.T) {
 		}
 	}
 }
+
+// TestForwardedProposal_SmallerFollowerLimitApplies pins that the limit that
+// decides the apply path is the same on every replica. Replica 1, configured
+// with the default limits, leads; replicas 2 and 3 have a smaller local
+// MaxEntrySize, all with Snappy entry compression. The leader accepts a
+// compressible payload above the followers' local limit; it commits, every
+// replica applies it, and no replica reports a failed shard.
+func TestForwardedProposal_SmallerFollowerLimitApplies(t *testing.T) {
+	const smallLimit = 64 * 1024
+
+	cluster := newTestCluster(t, 3)
+	defer cluster.close()
+
+	trackers := cluster.startShardWithConfig(forwardedLimitShard, func(shardID, replicaID uint64) config.Config {
+		cfg := testShardConfig(shardID, replicaID)
+		cfg.EntryCompressionType = config.Snappy
+		if replicaID != 1 {
+			cfg.MaxProposalPayloadSize = smallLimit
+			cfg.MaxEntrySize = smallLimit
+		}
+		return cfg
+	})
+	if leaderIdx := cluster.waitForClusterLeader(forwardedLimitShard, leaderElectionTimeout); leaderIdx != 0 {
+		transferLeadershipTo(t, cluster, forwardedLimitShard, 0, failoverTimeout)
+	}
+	proposeAndWait(t, cluster, trackers, forwardedLimitShard, "warmup", "ok")
+
+	leader := cluster.hosts[0]
+	waitForCondition(t, failoverTimeout, "replica 1 leads", func() bool {
+		info, err := leader.ShardInfo(forwardedLimitShard)
+		return err == nil && info.IsLeader
+	})
+
+	value := strings.Repeat("a", 2*smallLimit)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	//quicraft:direct-propose replica 1 is chosen as the large-limit leader above
+	_, err := leader.SyncPropose(ctx, forwardedLimitShard, encodeKVPut("leader-big", value))
+	cancel()
+	if err != nil {
+		t.Fatalf("leader refused a payload within its own limit: %v", err)
+	}
+	waitForReplication(t, cluster, trackers, forwardedLimitShard, "leader-big", value, defaultTimeout)
+
+	proposeAndWait(t, cluster, trackers, forwardedLimitShard, "after", "ok")
+	waitForReplication(t, cluster, trackers, forwardedLimitShard, "after", "ok", defaultTimeout)
+	for i, h := range cluster.hosts {
+		info, err := h.ShardInfo(forwardedLimitShard)
+		if err != nil {
+			t.Fatalf("ShardInfo[%d]: %v", i, err)
+		}
+		if info.Health == quicraft.ShardError {
+			t.Fatalf("replica %d reports a failed shard", i+1)
+		}
+	}
+}
