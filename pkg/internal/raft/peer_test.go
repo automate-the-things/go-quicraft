@@ -4329,6 +4329,16 @@ func TestPeer_RateLimited_FalseWhenDisabled(t *testing.T) {
 	}
 }
 
+func TestPeer_RateLimited_NoLimitCreatesNoLimiter(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxInMemLogSize = config.NoLimit
+	p := newTestPeer(t, cfg, proto.State{}, singleNodeMembership())
+
+	if p.RateLimiter() != nil {
+		t.Error("expected no rate limiter when MaxInMemLogSize is config.NoLimit")
+	}
+}
+
 func TestPeer_RateLimited_TrueWhenOverLimit(t *testing.T) {
 	cfg := testConfig()
 	cfg.MaxInMemLogSize = 100 // Enable rate limiting with small limit.

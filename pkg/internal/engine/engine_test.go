@@ -376,6 +376,7 @@ func TestEngine_GlobalRateLimiter(t *testing.T) {
 	}{
 		{"enabled when MaxTotalInMemLogSize > 0", 4 * 1024 * 1024 * 1024, false},
 		{"disabled when MaxTotalInMemLogSize is 0", 0, true},
+		{"disabled when MaxTotalInMemLogSize is NoLimit", config.NoLimit, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

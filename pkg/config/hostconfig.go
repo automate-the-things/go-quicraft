@@ -423,8 +423,10 @@ type HostConfig struct {
 	NoSyncWAL bool
 
 	// MaxTotalInMemLogSize is the maximum total in-memory log size across
-	// all shards. When exceeded, the global rate limiter rejects new
-	// proposals with ErrSystemBusy. Default: 0 (disabled).
+	// all shards in bytes. When exceeded, the global rate limiter rejects new
+	// proposals with ErrSystemBusy. Default: 0 (no limit). NoLimit also means
+	// no limit. A non-zero limit below LogMemoryLimitFloor is accepted with a
+	// warning. Read the effective limit with LogMemoryLimit.
 	MaxTotalInMemLogSize uint64
 
 	// AllowZeroDeploymentID permits DeploymentID=0. Intended for
@@ -554,8 +556,20 @@ func (hc *HostConfig) Validate() error {
 	if hc.NoSyncWAL && !isTestBinary() {
 		return ErrNoSyncWALOutsideTest
 	}
+	if limit := hc.LogMemoryLimit(); limit > 0 {
+		warnSmallLogMemoryLimit("MaxTotalInMemLogSize", limit)
+	}
 	hc.warnDisabledSafetyFlags()
 	return nil
+}
+
+// LogMemoryLimit returns the host's total log memory limit in bytes, 0 for
+// none.
+func (hc *HostConfig) LogMemoryLimit() uint64 {
+	if hc.MaxTotalInMemLogSize == NoLimit {
+		return 0
+	}
+	return hc.MaxTotalInMemLogSize
 }
 
 // warnDisabledSafetyFlags emits warnings for host settings that trade a

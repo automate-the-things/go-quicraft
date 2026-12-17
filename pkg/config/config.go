@@ -141,6 +141,19 @@ const (
 	// no special case: the apply path's trigger is a >= comparison against a
 	// threshold no applied index can reach.
 	SnapshotsDisabled uint64 = math.MaxUint64
+
+	// NoLimit removes a byte limit on log memory. Assign it to
+	// Config.MaxInMemLogSize, Config.SnapshotLogBytes or
+	// HostConfig.MaxTotalInMemLogSize. It follows SnapshotsDisabled: an unset
+	// field is left to the default, and "no limit" has to be asked for.
+	NoLimit uint64 = math.MaxUint64
+
+	// LogMemoryLimitFloor is the smallest log memory limit Validate accepts
+	// without a warning: two maximum replication frames. A smaller limit is
+	// full after one large entry, so the shard refuses proposals and asks for
+	// a snapshot after almost every write. It is accepted, not refused, because
+	// the Dragonboat adapter's contract admits any limit that holds one entry.
+	LogMemoryLimitFloor uint64 = 2 * MaxReplicationPayloadBytes
 )
 
 // Bounds Validate places on a non-zero Config.MaxClockDrift. Below the floor
@@ -382,9 +395,20 @@ type Config struct {
 	// compaction for follower catch-up. Default: 5000.
 	CompactionOverhead uint64
 
-	// MaxInMemLogSize is the maximum in-memory Raft log size in bytes
-	// before rate limiting. Default: 0 (disabled).
+	// MaxInMemLogSize is the maximum in-memory Raft log size of this shard in
+	// bytes; past it new proposals are refused with a *BusyError. Default: 0
+	// (no limit). NoLimit also means no limit. A non-zero limit below
+	// LogMemoryLimitFloor is accepted with a warning. Read the effective
+	// limit with LogMemoryLimit.
 	MaxInMemLogSize uint64
+
+	// SnapshotLogBytes is the log size in bytes that requests a snapshot of
+	// this shard, beside SnapshotEntries. 0 selects half of MaxInMemLogSize
+	// (none while the shard has no limit); NoLimit turns the byte trigger
+	// off. With a shard limit it must be below MaxInMemLogSize, or a full
+	// shard refuses the proposals whose apply would take its snapshot. Read
+	// the effective value with SnapshotLogBytesLimit.
+	SnapshotLogBytes uint64
 
 	// MaxProposalPayloadSize is the maximum size of a single proposal payload
 	// in bytes. Proposals exceeding this limit are rejected at Propose() with
@@ -855,6 +879,12 @@ func (c *Config) validateSizeLimits() error {
 	if c.SnapshotEntries > 0 && c.SnapshotEntries <= c.CompactionOverhead {
 		return newValidationError("SnapshotEntries", "must be > CompactionOverhead when non-zero")
 	}
+	if limit := c.LogMemoryLimit(); limit > 0 {
+		if c.SnapshotLogBytes != NoLimit && c.SnapshotLogBytes >= limit {
+			return newValidationError("SnapshotLogBytes", "must be < MaxInMemLogSize")
+		}
+		warnSmallLogMemoryLimit("MaxInMemLogSize", limit)
+	}
 	if c.MaxProposalPayloadSize == 0 {
 		return newValidationError("MaxProposalPayloadSize", "must be > 0")
 	}
@@ -886,6 +916,39 @@ func (c *Config) validateSizeLimits() error {
 		}
 	}
 	return nil
+}
+
+// LogMemoryLimit returns the shard's log memory limit in bytes, 0 for none.
+func (c *Config) LogMemoryLimit() uint64 {
+	if c.MaxInMemLogSize == NoLimit {
+		return 0
+	}
+	return c.MaxInMemLogSize
+}
+
+// SnapshotLogBytesLimit returns the log size in bytes that requests a
+// snapshot, 0 for none: SnapshotLogBytes when set, else half of the shard's
+// log memory limit.
+func (c *Config) SnapshotLogBytesLimit() uint64 {
+	switch c.SnapshotLogBytes {
+	case NoLimit:
+		return 0
+	case 0:
+		return c.LogMemoryLimit() / 2
+	}
+	return c.SnapshotLogBytes
+}
+
+// warnSmallLogMemoryLimit logs a warning when a log memory limit is below
+// LogMemoryLimitFloor.
+func warnSmallLogMemoryLimit(field string, limit uint64) {
+	if limit < LogMemoryLimitFloor {
+		slog.Warn("log memory limit is below two maximum frames: one large entry fills it",
+			"field", field,
+			"limit", limit,
+			"floor", LogMemoryLimitFloor,
+		)
+	}
 }
 
 func (c *Config) validateSessions() error {
