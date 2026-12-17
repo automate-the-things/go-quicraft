@@ -717,3 +717,82 @@ func assertShardSaved(t *testing.T, db *testLogDB, id uint64) {
 	}
 	t.Fatalf("shard %d was not saved: %d update(s) saved", id, len(db.saved))
 }
+
+// singleWrapper is a refusal wrapper with a single Unwrap() error, as a
+// LogDB wrapper may return: it names one shard and wraps err.
+type singleWrapper struct {
+	shard uint64
+	err   error
+}
+
+func (e *singleWrapper) Error() string        { return "wrapper: " + e.err.Error() }
+func (e *singleWrapper) RefusedShard() uint64 { return e.shard }
+func (e *singleWrapper) Unwrap() error        { return e.err }
+
+// singleSaveLogDB refuses every batch of more than one update with a
+// refusal that names no shard, so each update is written again on its own,
+// and fails the single save of a shard in errs with that error.
+type singleSaveLogDB struct {
+	*testLogDB
+	errs map[uint64]error
+}
+
+func (db *singleSaveLogDB) SaveState(updates []logdb.Update) error {
+	if len(updates) > 1 {
+		return fmt.Errorf("store: %w", &testRefusal{})
+	}
+	if err := db.errs[updates[0].ShardID]; err != nil {
+		return err
+	}
+	return db.testLogDB.SaveState(updates)
+}
+
+// The error of an individual save is taken apart as a batch refusal is: a
+// named wrapper with a single Unwrap around a join of a sealed cause and
+// another shard's refusal fails its shard with its own cause, carrying none
+// of the other shard's refusal.
+func TestShardRefusal_SingleSaveWrapperOwnCause(t *testing.T) {
+	wrapper := &singleWrapper{shard: 1, err: errors.Join(
+		fmt.Errorf("shard 1: %w", errTestSealed), &testRefusal{shard: 2})}
+	db := &singleSaveLogDB{testLogDB: newTestLogDB(), errs: map[uint64]error{1: wrapper}}
+	w := newRealWALWorker(t, db, nil)
+	w.cw.sealHold = SealHold{
+		IsSealed:  func(err error) bool { return errors.Is(err, errTestSealed) },
+		UnsealedC: func(uint64) <-chan struct{} { return make(chan struct{}) },
+	}
+	shards := []uint64{1, 2, 3}
+	nodes := make([]*Node, 0, len(shards))
+	updates := make([]proto.Update, 0, len(shards))
+	for _, id := range shards {
+		n, u := newLeaderNode(t, id)
+		nodes = append(nodes, n)
+		updates = append(updates, u)
+	}
+
+	w.process(nodes, updates)
+
+	for i, id := range shards {
+		if want := id == 1; nodes[i].IsFailed() != want {
+			t.Fatalf("shard %d failed=%v, want %v", id, nodes[i].IsFailed(), want)
+		}
+		if nodes[i].sealHeld.Load() {
+			t.Fatalf("shard %d held as sealed, want its refusal to fail it", id)
+		}
+	}
+	w.cb.mu.Lock()
+	calls := append([]shardFailedCall(nil), w.cb.shardFailedCalls...)
+	w.cb.mu.Unlock()
+	if len(calls) != 1 || calls[0].shardID != 1 {
+		t.Fatalf("failed shards %v, want shard 1 alone", calls)
+	}
+	cause := calls[0].err
+	var r shardRefusal
+	if !errors.As(cause, &r) || r.RefusedShard() != 1 {
+		t.Fatalf("shard 1 failed with %v, want a refusal naming it", cause)
+	}
+	if got := refusalShards(cause); len(got) != 0 {
+		t.Fatalf("shard 1 failed with the refusals of shards %v, want none of another shard's: %v", got, cause)
+	}
+	assertShardSaved(t, db.testLogDB, 2)
+	assertShardSaved(t, db.testLogDB, 3)
+}
