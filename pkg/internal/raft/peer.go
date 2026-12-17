@@ -201,7 +201,9 @@ type Peer struct {
 
 	// staleConfigThrough is the commit index this replica RECOVERED with, held
 	// until every committed config change at or below it has been folded into
-	// membership. Zero means the configuration is current.
+	// membership. Zero means the configuration is current. The campaign gates
+	// raise it to whatever the log later proves committed before they consult
+	// it (raiseStaleConfigWatermark, #1459).
 	//
 	// It exists because membership is config-in-log and is reconstructed
 	// ASYNCHRONOUSLY. A restart recovers only a BASE configuration — the
@@ -379,6 +381,7 @@ func NewPeer(cfg config.Config, logReader LogReader, globalRL *server.RateLimite
 // operator, and refusing to campaign on an unknowable voting set is the
 // fail-closed answer).
 func (p *Peer) resolveStaleStartupConfig() bool {
+	p.raiseStaleConfigWatermark()
 	if p.staleConfigThrough == 0 {
 		return true
 	}
@@ -407,6 +410,61 @@ func (p *Peer) resolveStaleStartupConfig() bool {
 	}
 	p.staleConfigThrough = 0
 	return true
+}
+
+// raiseStaleConfigWatermark keeps staleConfigThrough current after
+// construction (#1459). NewPeer arms it from the RECOVERED commit index only,
+// but a replica can later hold a voting set older than what its own log proves
+// committed:
+//
+//   - the commit index advances while committed entries are withheld from the
+//     apply path (the engine's holdEntries during a snapshot recovery), so
+//     processConfigChanges never folds them;
+//   - a restart that kept the entries but lost the state record recovers a
+//     stale commit index below config changes that are in fact committed.
+//
+// Two facts prove an index committed: the local commit index, and a config
+// change followed by a LATER config change in this log (a leader admits a
+// config change only once every earlier one has applied, and log matching
+// carries that prefix into this log). Anything above both is uncommitted and
+// never raises the watermark, so uncommitted content never blocks an election.
+//
+// It is called only from the campaign gates, where the shard is already
+// leaderless, so the bounded read of the uncommitted tail is paid only there.
+func (p *Peer) raiseStaleConfigWatermark() {
+	l := p.r.log
+	through := max(l.committed, p.provenCommittedConfigIndex())
+	if through > p.configFoldedThrough && through > p.staleConfigThrough {
+		p.staleConfigThrough = through
+	}
+}
+
+// provenCommittedConfigIndex returns the highest index of a config change in
+// this log above the commit index that a later config change in the same log
+// proves committed, or zero when there is none. A read failure ends the scan
+// with what it found: it can only under-report, which leaves the uncommitted
+// side of the decision where it was and blocks nothing.
+func (p *Peer) provenCommittedConfigIndex() uint64 {
+	l := p.r.log
+	low := max(l.committed, p.configFoldedThrough) + 1
+	if first := l.firstIndex(); low < first {
+		low = first
+	}
+	last := l.lastIndex()
+	var prev, latest uint64
+	for low <= last {
+		entries, err := l.entries(low, last+1, p.r.maxReplicationPayload)
+		if err != nil || len(entries) == 0 {
+			break
+		}
+		for i := range entries {
+			if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
+				prev, latest = latest, entries[i].Index
+			}
+		}
+		low = entries[len(entries)-1].Index + 1
+	}
+	return prev
 }
 
 // pendingConfig is one published view of raftLog.pendingAdds: the adds above
