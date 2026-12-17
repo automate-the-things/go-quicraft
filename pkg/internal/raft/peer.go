@@ -1224,7 +1224,11 @@ func (p *Peer) syncRaftRemotes() error {
 }
 
 // syncRaftRemotesTo mirrors m into raft's voting maps; see syncRaftRemotes.
-func (p *Peer) syncRaftRemotesTo(m *membership) error {
+// checkVotingCapacity returns ErrTooManyVotingMembers when m names more
+// voting members than the ReadIndex ackBits word can address. It is the one
+// capacity check of the fold: the mirror into raft (syncRaftRemotesTo) and the
+// read-only scan above processed (scanConfigFaultAbove) both call it.
+func (p *Peer) checkVotingCapacity(m *membership) error {
 	if n := p.membershipVotingBitCount(m); n > maxVotingMembers {
 		slog.Error("shard membership exceeds the ReadIndex ackBits word: failing the shard rather than mirroring a voting set that cannot be tracked",
 			"shard", p.shardID,
@@ -1234,6 +1238,13 @@ func (p *Peer) syncRaftRemotesTo(m *membership) error {
 			"voters", len(m.addresses),
 			"witnesses", len(m.witnesses))
 		return ErrTooManyVotingMembers
+	}
+	return nil
+}
+
+func (p *Peer) syncRaftRemotesTo(m *membership) error {
+	if err := p.checkVotingCapacity(m); err != nil {
+		return err
 	}
 	nextIdx := p.r.log.lastIndex() + 1
 

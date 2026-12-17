@@ -320,6 +320,12 @@ func (p *Peer) scanConfigFaultAbove(through uint64) error {
 				return nil
 			}
 			next, _, err := p.applyConfigEntry(m, entries[i])
+			if err == nil {
+				// The fold finds an oversized voting set when it mirrors
+				// the membership; the scan mirrors nothing, so it asks the
+				// same capacity check directly.
+				err = p.checkVotingCapacity(next)
+			}
 			if err != nil {
 				p.storeConfigFault(err)
 				return err
