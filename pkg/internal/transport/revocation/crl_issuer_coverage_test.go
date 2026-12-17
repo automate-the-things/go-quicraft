@@ -258,7 +258,6 @@ func TestCRLIssuerCoverage_AnyResponderFailing(t *testing.T) {
 	requireVerdict(t, c, revokedB, true, nil)
 }
 
-
 // TestCRLIssuerCoverage_OCSPRevokedUncoveredIssuer pins that ModeBoth and
 // ModeAny still consult OCSP for a leaf whose issuer has no loaded CRL: a
 // revoked answer from the responder refuses the leaf with (true, nil) under
@@ -411,7 +410,6 @@ func TestCRLIssuerCoverage_SharedKeyIssuerChosenByName(t *testing.T) {
 	requireHandshakeAndEstablished(t, c, leafA, nil)
 	requireHandshakeAndEstablished(t, c, leafB, ErrNoCRLForIssuer)
 }
-
 
 // utf8Name returns the DER distinguished name with one RDN per attr, each
 // value encoded as a UTF8String, which Go's pkix.Name encoder never picks for
