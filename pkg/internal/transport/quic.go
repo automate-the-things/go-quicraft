@@ -2141,6 +2141,12 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 			return ErrStreamClosed
 		default:
 		}
+		// A cut installed mid-transfer stops the stream at the next chunk,
+		// as a partition would: a transfer that began before the cut must
+		// not finish through it. Compiled away in a normal build.
+		if netFaultEnabled && netFaultDrop(first.ShardID, first.From, first.ReplicaID) {
+			return ErrStreamClosed
+		}
 		// Copy the chunk by value so stamping DeploymentID does not mutate
 		// the caller's backing array. SendSnapshotStreaming already operates
 		// on a by-value copy via its emit callback.
@@ -2360,6 +2366,12 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 		case <-t.stopC:
 			return ErrStreamClosed
 		default:
+		}
+		// A cut installed mid-transfer stops the stream at the next chunk,
+		// as a partition would: a transfer that began before the cut must
+		// not finish through it. Compiled away in a normal build.
+		if netFaultEnabled && netFaultDrop(meta.ShardID, meta.From, meta.ReplicaID) {
+			return ErrStreamClosed
 		}
 		chunk.DeploymentID = t.cfg.DeploymentID
 		chunk.BinVer = binVer
