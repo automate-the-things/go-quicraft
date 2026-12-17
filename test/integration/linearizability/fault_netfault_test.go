@@ -36,8 +36,8 @@
 // The clients (faultWorkload) run until the last fault has healed and
 // faultObserveWindow after it, send each operation to a chosen replica rather
 // than the leader, so both sides of a cut and a recovered follower serve
-// operations, and the case fails unless operations began in every fault phase
-// and on every side of each cut.
+// operations, and the case fails unless operations were in flight in every
+// fault phase and on every side of each cut.
 //
 // Every case asserts its faults happened (netfault.BlockedCount and
 // netfault.Injected), because every netfault call is inert in a build without
@@ -348,6 +348,12 @@ const cutMargin = 50
 // it was held back by the cut.
 const cutCatchUp = time.Second
 
+// faultReadTimeout bounds one read attempt. A follower's forwarded ReadIndex
+// lost on a lossy link is bounded only by the context, so the full readTimeout
+// would idle a client for seconds per lost message; a timed-out read is
+// recorded as indeterminate and retried on the next node.
+const faultReadTimeout = 2 * time.Second
+
 // errFaultResult marks an attempt whose result the state machine could not
 // have produced; the attempt is recorded as a violation.
 var errFaultResult = errors.New("state machine returned an unexpected result")
@@ -515,7 +521,7 @@ func (w *faultWorkload) put(clientID, node int, host *quicraft.Host, key, value 
 func (w *faultWorkload) get(clientID, node int, host *quicraft.Host, key string) error {
 	rec := w.recorder.begin(clientID, kvInput{Op: "get", Key: key})
 	w.track(node, rec)
-	ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), faultReadTimeout)
 	//quicraft:direct-read the chosen node on purpose: the read must be served
 	// by the replica the case targets, so a transparent re-resolve would erase
 	// what it checks
@@ -540,8 +546,8 @@ func (w *faultWorkload) get(clientID, node int, host *quicraft.Host, key string)
 }
 
 // phase opens the recorder window of a fault and returns the function that
-// closes it. stop fails the case unless an operation began within the window
-// and, for each of sides, one was sent to a node of that side.
+// closes it. stop fails the case unless an operation was in flight within the
+// window and, for each of sides, one sent to a node of that side was.
 func (w *faultWorkload) phase(name string, sides ...[]int) func() {
 	begin := w.recorder.mark()
 	w.t.Logf("phase %q begins", name)
@@ -594,28 +600,31 @@ func (w *faultWorkload) stop(minRun time.Duration) {
 	phases := w.phases
 	w.mu.Unlock()
 	for _, p := range phases {
-		calls := w.calledIn(p.begin, p.end, nil)
-		w.t.Logf("phase %q: %d operations began", p.name, calls)
+		calls := w.inFlight(p.begin, p.end, nil)
+		w.t.Logf("phase %q: %d operations in flight", p.name, calls)
 		if calls == 0 {
-			w.t.Errorf("no operation began during phase %q: the history does not span it", p.name)
+			w.t.Errorf("no operation was in flight during phase %q: the history does not span it", p.name)
 		}
 		for _, side := range p.sides {
-			if got := w.calledIn(p.begin, p.end, side); got == 0 {
-				w.t.Errorf("no operation was sent to nodes %v during phase %q", side, p.name)
+			if got := w.inFlight(p.begin, p.end, side); got == 0 {
+				w.t.Errorf("no operation sent to nodes %v was in flight during phase %q", side, p.name)
 			}
 		}
 	}
 	requireServedSince(w.t, w.recorder, observed, "the last fault")
 }
 
-// calledIn counts the operations that began after begin and by end, sent to
-// a node of nodes, or to any node when nodes is nil.
-func (w *faultWorkload) calledIn(begin, end int64, nodes []int) int {
+// inFlight counts the operations in flight at some point of the window
+// (begin, end]: called by end and not returned by begin (an operation that
+// never returned is in flight to the end of the history), sent to a node of
+// nodes, or to any node when nodes is nil. Call it only after the clients
+// stopped.
+func (w *faultWorkload) inFlight(begin, end int64, nodes []int) int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	n := 0
 	for _, op := range w.ops {
-		if op.rec.callSeq <= begin || op.rec.callSeq > end {
+		if op.rec.callSeq > end || (op.rec.determinate && op.rec.returnSeq <= begin) {
 			continue
 		}
 		if nodes == nil || containsNode(nodes, op.node) {
