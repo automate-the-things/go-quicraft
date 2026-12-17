@@ -1053,7 +1053,7 @@ func (w *stepWorker) drainAndHandleProposals(shardID uint64, node *Node) {
 		// them. Notify the host so it can complete those proposals with the
 		// error instead of leaving callers blocked until their context
 		// deadline. Entries raft appended stay handed off.
-		w.inFlight.handed = proposalsPartlyAppended(batch, err)
+		w.inFlight.recordProposeRefusal(err)
 		slog.Warn("batched proposal failed",
 			"shard_id", shardID,
 			"replica_id", node.ReplicaID(),
@@ -1806,7 +1806,7 @@ func (w *stepWorker) commitPendingPhase2Locked(
 				// The refusal is definite for every entry it names (see
 				// rejectRefusedProposals); entries raft appended stay
 				// handed off.
-				w.inFlight.handed = proposalsPartlyAppended(w.commitProposeBuf, err)
+				w.inFlight.recordProposeRefusal(err)
 				slog.Warn("batched proposal failed (commitPending)",
 					"shard_id", shardID,
 					"replica_id", node.ReplicaID(),
@@ -1939,20 +1939,50 @@ type stepInFlight struct {
 	node *Node
 	// proposals is the batch taken from the proposal queue; handed reports
 	// whether Peer.Handle was entered with it (HandOffProposals succeeded).
+	// Once raft refuses part of the batch, proposals holds only the entries
+	// raft appended (see recordProposeRefusal).
 	proposals []proto.Entry
 	handed    bool
+	// refused are the entries of the batch raft refused definitely, each
+	// with its own error: never appended, so never maybe-applied.
+	refused []raft.RefusedEntry
+	// refusal is the error raft refused the whole batch with, when it did:
+	// proposals are then not handed off and are refused with it.
+	refusal error
 	// readKeys are ReadIndex keys drained and not yet given to Peer.Handle.
 	readKeys []uint64
 	// readStates were taken from the Peer and not yet delivered.
 	readStates []proto.ReadyToRead
 }
 
-// proposalsPartlyAppended reports whether raft appended some of batch despite
-// refusing the Propose with err: a *raft.ProposalEntriesRefusedError naming
-// fewer entries than the batch holds. Any other error refused the whole batch.
-func proposalsPartlyAppended(batch []proto.Entry, err error) bool {
+// recordProposeRefusal records, in the in-flight batch, what raft's refusal
+// err of the Propose decided, before any logging or callback runs: a
+// *raft.ProposalEntriesRefusedError splits the batch into the entries raft
+// refused definitely (refused, each with its own error) and those it
+// appended (proposals, still handed off); any other error refused the whole
+// batch, which is then no longer handed off and is recorded with err. An
+// abnormal exit after this point (settleInFlight) refuses the refused
+// entries definitely, each with its own error, and fails only the appended
+// ones maybe-applied.
+func (f *stepInFlight) recordProposeRefusal(err error) {
 	var refused *raft.ProposalEntriesRefusedError
-	return errors.As(err, &refused) && len(refused.Refused) < len(batch)
+	if !errors.As(err, &refused) {
+		f.handed = false
+		f.refusal = err
+		return
+	}
+	appended := make([]proto.Entry, 0, len(f.proposals))
+	next := 0
+	for i := range f.proposals {
+		if next < len(refused.Refused) && refused.Refused[next].Pos == i {
+			next++
+			continue
+		}
+		appended = append(appended, f.proposals[i])
+	}
+	f.proposals = appended
+	f.refused = refused.Refused
+	f.handed = len(appended) > 0
 }
 
 // rejectRefusedProposals completes, through OnProposalRejected, the local
@@ -1978,7 +2008,10 @@ func (w *stepWorker) rejectRefusedProposals(shardID uint64, batch []proto.Entry,
 // of it is lost silently. A proposal batch Peer.Handle never received is
 // refused definitely (OnProposalRejected): it is not marked handed off, so
 // the host's drains agree. One Peer.Handle had begun may have been appended,
-// so it is failed maybe-applied with cause (OnProposalFailed). ReadIndex keys and read
+// so it is failed maybe-applied with cause (OnProposalFailed), except the
+// entries raft refused definitely (recordProposeRefusal), which are refused
+// with their own errors, and a batch raft refused whole, which is refused
+// with raft's error. ReadIndex keys and read
 // states are failed: a read has no side effect, and its caller may retry.
 // handOffRefusal is the definite refusal for a drained proposal batch whose
 // hand-off a closed queue refused: the shard halted (ErrShardFailed, the same
@@ -1998,11 +2031,18 @@ func (w *stepWorker) settleInFlight(cause error) {
 		return
 	}
 	shardID := f.node.shardID
+	for i := range f.refused {
+		w.callback.OnProposalRejected(shardID, []proto.Entry{f.refused[i].Entry}, f.refused[i].Err)
+	}
 	if len(f.proposals) > 0 {
 		if f.handed {
 			w.callback.OnProposalFailed(shardID, f.proposals, cause)
 		} else {
-			w.callback.OnProposalRejected(shardID, f.proposals, ErrDropped)
+			refusal := f.refusal
+			if refusal == nil {
+				refusal = ErrDropped
+			}
+			w.callback.OnProposalRejected(shardID, f.proposals, refusal)
 		}
 	}
 	keys := make([]uint64, 0, len(f.readKeys)+len(f.readStates))

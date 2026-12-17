@@ -159,7 +159,8 @@ func TestIsRevokedUnder_AuthorityKeyIdOnlyMatchFailsClosed(t *testing.T) {
 	if leaf.CheckSignatureFrom(f.root.cert) == nil {
 		t.Fatal("setup: leaf must not verify against the root")
 	}
-	rootCRL := writeCRLFile(t, t.TempDir(), "root.crl.pem", f.root.createCRL(t, noIssuerRevokedSerial))
+	// The root has no CRL loaded: a key-identifier-only match must not turn
+	// that into ErrNoCRLForIssuer, since the root does not verify the leaf.
 	rootOnly := []*x509.Certificate{f.root.cert}
 	for _, mode := range noIssuerCRLModes {
 		if mode == ModeBoth {
@@ -169,7 +170,7 @@ func TestIsRevokedUnder_AuthorityKeyIdOnlyMatchFailsClosed(t *testing.T) {
 		t.Run(string(mode), func(t *testing.T) {
 			c := NewChecker(Config{
 				Mode:     mode,
-				CRLPaths: []string{f.crlPath, rootCRL},
+				CRLPaths: []string{f.crlPath},
 			}, f.root.cert, f.intermediate.cert)
 			if err := c.ReloadCRLs(); err != nil {
 				t.Fatalf("ReloadCRLs: %v", err)
@@ -183,6 +184,35 @@ func TestIsRevokedUnder_AuthorityKeyIdOnlyMatchFailsClosed(t *testing.T) {
 			}
 			if !errors.Is(err, ErrNoIssuerCertificate) {
 				t.Fatalf("err = %v, want one wrapping ErrNoIssuerCertificate", err)
+			}
+		})
+	}
+}
+
+// TestIsRevokedUnder_AuthorityKeyIdOnlyMatchWithoutCandidateCRL pins that a
+// leaf whose issuer is found only by key identifier is reported with
+// ErrNoIssuerCertificate even when the candidate signed none of the loaded
+// CRLs: its issuer is unresolved, not a known issuer lacking a CRL.
+func TestIsRevokedUnder_AuthorityKeyIdOnlyMatchWithoutCandidateCRL(t *testing.T) {
+	f := newNoIssuerFixture(t)
+	unlisted := newTestIntermediate(t, f.root)
+	leaf := issueLeafWithAKI(t, unlisted, noIssuerCleanSerial, f.root.cert.SubjectKeyId)
+	if leaf.CheckSignatureFrom(f.root.cert) == nil {
+		t.Fatal("setup: leaf must not verify against the root")
+	}
+	rootOnly := []*x509.Certificate{f.root.cert}
+	for _, mode := range []Mode{ModeCRL, ModeAny} {
+		t.Run(string(mode), func(t *testing.T) {
+			c := NewChecker(Config{Mode: mode, CRLPaths: []string{f.crlPath}}, f.root.cert, f.intermediate.cert)
+			if err := c.ReloadCRLs(); err != nil {
+				t.Fatalf("ReloadCRLs: %v", err)
+			}
+			revoked, err := c.IsRevokedUnder(leaf, rootOnly)
+			if revoked || !errors.Is(err, ErrNoIssuerCertificate) {
+				t.Fatalf("IsRevokedUnder = (%v, %v), want ErrNoIssuerCertificate", revoked, err)
+			}
+			if errors.Is(err, ErrNoCRLForIssuer) {
+				t.Fatalf("an issuer matched only by key identifier reported %v", err)
 			}
 		})
 	}
@@ -226,6 +256,43 @@ func TestIsRevokedUnder_AuthorityKeyIdOnlyMatchModeBoth(t *testing.T) {
 				t.Fatalf("err = %v, want one wrapping ErrNoIssuerCertificate", err)
 			}
 		})
+	}
+}
+
+// TestIsRevokedUnder_AuthorityKeyIdOnlyMatchModeBothOCSPError pins that
+// ModeBoth keeps the responder's error for a leaf whose issuer is found only
+// by key identifier when that candidate signed none of the loaded CRLs (#1495).
+// The candidate's missing CRL is not a coverage fault of a known issuer, so it
+// must not be selected over the OCSP error and then dropped, which left only
+// ErrNoIssuerCertificate.
+func TestIsRevokedUnder_AuthorityKeyIdOnlyMatchModeBothOCSPError(t *testing.T) {
+	skipOCSPUnderFIPS(t, true)
+	f := newNoIssuerFixture(t)
+	unlisted := newTestIntermediate(t, f.root)
+	leaf := issueLeafWithAKI(t, unlisted, noIssuerCleanSerial, f.root.cert.SubjectKeyId)
+	if leaf.CheckSignatureFrom(f.root.cert) == nil {
+		t.Fatal("setup: leaf must not verify against the root")
+	}
+	// The responder knows no serial, so every request fails.
+	failing := newSerialOCSPResponder(t, map[int64]*testCA{})
+	c := NewChecker(Config{
+		Mode:               ModeBoth,
+		CRLPaths:           []string{f.crlPath},
+		OCSPResponderURL:   failing.URL,
+		OCSPTimeoutSeconds: 5,
+	}, f.root.cert, f.intermediate.cert)
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("ReloadCRLs: %v", err)
+	}
+	revoked, err := c.IsRevokedUnder(leaf, []*x509.Certificate{f.root.cert})
+	if revoked {
+		t.Fatal("revoked = true, want false with an error")
+	}
+	if !errors.Is(err, ErrOCSPUnavailable) {
+		t.Fatalf("err = %v, want the responder's ErrOCSPUnavailable", err)
+	}
+	if errors.Is(err, ErrNoCRLForIssuer) {
+		t.Fatalf("an issuer matched only by key identifier reported %v", err)
 	}
 }
 
