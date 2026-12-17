@@ -2133,6 +2133,13 @@ func (w *stepWorker) discardExtractedUpdate() {
 	}
 	w.extractedNode = nil
 	node.peer.InvalidatePersistedState()
+	// GetUpdate marked the update's committed entries in flight. The update
+	// is gone, and when the exit came before enqueueForCommit recorded the
+	// node there is no hand-off for clearStepCommitPending to undo: without
+	// this the fold paths and the campaign gate keep waiting on a batch that
+	// will never reach Commit. No newer update exists to be confused with:
+	// only this goroutine extracts, and it is unwinding.
+	discardCommitInFlight(node)
 	if w.workSignal != nil {
 		w.workSignal.Notify(node.shardID)
 	}
