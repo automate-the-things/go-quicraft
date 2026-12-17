@@ -21,6 +21,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"math/big"
 	"net/http"
@@ -400,5 +401,70 @@ func TestOCSPDelegatedResponderMustBeAuthorized(t *testing.T) {
 				t.Fatalf("IsRevoked error = %v, want it treated as status unavailable (fail closed)", err)
 			}
 		})
+	}
+}
+
+// TestCRLScopeLimited_AddsNoRevocations pins that a CRL refused for its
+// scope (a delta CRL, an Issuing Distribution Point, an indirect entry)
+// contributes no entry to the live revoked set.
+func TestCRLScopeLimited_AddsNoRevocations(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		crlExts   []pkix.Extension
+		entryExts []pkix.Extension
+	}{
+		{name: "delta_crl_indicator", crlExts: []pkix.Extension{{Id: oidDeltaCRLIndicator, Value: []byte{0x02, 0x01, 0x01}}}},
+		{name: "issuing_distribution_point", crlExts: []pkix.Extension{{Id: oidIssuingDistributionPoint, Value: idpOnlyUserCerts}}},
+		{name: "certificate_issuer_entry_extension", entryExts: []pkix.Extension{{Id: oidCertificateIssuer, Value: []byte{0x30, 0x00}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ca := newTestCA(t)
+			path := writeCRLFile(t, t.TempDir(), "ca.crl",
+				crlWithExtensions(t, ca, tc.crlExts, tc.entryExts, coverageRevokedA))
+			c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{path}}, ca.cert)
+
+			if err := c.ReloadCRLs(); !errors.Is(err, ErrCRLScopeExtension) {
+				t.Fatalf("ReloadCRLs = %v, want ErrCRLScopeExtension", err)
+			}
+			if n := c.RevokedCount(); n != 0 {
+				t.Fatalf("RevokedCount = %d after a refused CRL, want 0", n)
+			}
+		})
+	}
+}
+
+// TestCRLRemoveFromCRLEntry_NeverRevokes pins that a CRL entry whose reason
+// is removeFromCRL is never taken as a revocation.
+func TestCRLRemoveFromCRLEntry_NeverRevokes(t *testing.T) {
+	const (
+		removedSerial = 0x31
+		revokedSerial = 0x32
+		removeFromCRL = 8
+	)
+	ca := newTestCA(t)
+	removed := ca.issueLeaf(t, removedSerial)
+	revoked := ca.issueLeaf(t, revokedSerial)
+	der, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		RevokedCertificateEntries: []x509.RevocationListEntry{
+			{SerialNumber: big.NewInt(removedSerial), RevocationTime: time.Now().Add(-time.Minute), ReasonCode: removeFromCRL},
+			{SerialNumber: big.NewInt(revokedSerial), RevocationTime: time.Now().Add(-time.Minute)},
+		},
+		Number:     big.NewInt(1),
+		ThisUpdate: time.Now().Add(-time.Minute),
+		NextUpdate: time.Now().Add(time.Hour),
+	}, ca.cert, ca.key)
+	if err != nil {
+		t.Fatalf("create CRL: %v", err)
+	}
+	path := writeCRLFile(t, t.TempDir(), "ca.crl", pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: der}))
+	c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{path}}, ca.cert)
+
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("ReloadCRLs: %v", err)
+	}
+	requireVerdict(t, c, removed, false, nil)
+	requireVerdict(t, c, revoked, true, nil)
+	if n := c.RevokedCount(); n != 1 {
+		t.Fatalf("RevokedCount = %d, want 1", n)
 	}
 }
