@@ -4,6 +4,8 @@ package upgrade
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -44,12 +46,20 @@ func finish(h *harness) {
 // directories, under constant writes. With killed set, every second replica
 // is SIGKILLed instead of stopped, and the first is SIGKILLed again right
 // after its first start on the new build.
+// rollingUpgrade restarts each replica in turn on the new build over its
+// directories, under constant writes. Before each restart the replica holds
+// a marker write; its first start on the new build hears no peer and must
+// serve the marker from its own directories before it rejoins. With killed
+// set, every second replica is SIGKILLed instead of stopped, and the first
+// is SIGKILLed on the new build once its WAL is open, before that check.
 func rollingUpgrade(t *testing.T, encrypted, killed bool) {
 	oldB, newB := builds(t)
 	h := newHarness(t, encrypted)
 	startOld(h, oldB)
 	for i, r := range h.reps {
+		step := fmt.Sprintf("upgrade of replica %d", r.id+1)
 		ids := dirIDs(t, r)
+		mk, mv := h.markLocal(r, step)
 		before := h.puts.Load()
 		how := "stopped"
 		if killed && i%2 == 1 {
@@ -58,22 +68,20 @@ func rollingUpgrade(t *testing.T, encrypted, killed bool) {
 		} else {
 			h.shutdown(r)
 		}
-		h.start(r, newB)
 		if killed && i == 0 {
-			time.Sleep(150 * time.Millisecond)
-			h.kill(r)
-			h.start(r, newB)
-			how += ", then SIGKILLed right after its first start on the new build"
+			h.crashAfterWALOpen(r, newB, step)
+			how += ", SIGKILLed on the new build once its WAL was open"
 		}
+		h.recoverIsolated(r, newB, mk, mv, step)
+		h.start(r, newB)
 		h.waitServing(r)
 		if got := dirIDs(t, r); got != ids {
 			h.fatalf("replica %d came back on other directories: %s, was %s", r.id+1, got, ids)
 		}
-		step := fmt.Sprintf("upgrade of replica %d", r.id+1)
 		h.readAfterStep(r, step)
 		h.waitAcks(10, "after the "+step)
 		n := h.converge(step)
-		t.Logf("%s: %s, restarted on the new build over %s; %d writes acknowledged during the step; all %d acknowledged writes on every replica",
+		t.Logf("%s: %s, recovered its marker on the new build with no peer, restarted over %s; %d writes acknowledged during the step; all %d acknowledged writes on every replica",
 			step, how, ids, h.puts.Load()-before, n)
 	}
 	for _, r := range h.reps {
@@ -155,4 +163,40 @@ func TestUpgrade_SnapshotAcrossBuilds(t *testing.T) {
 		h.converge("upgrade of replica 2")
 		finish(h)
 	})
+}
+
+// TestUpgrade_IsolatedStartSeesALostDirectory: the no-peer start the rolling
+// upgrade makes before a replica rejoins tells recovered state from state
+// the cluster would resend. A replica whose directories were emptied in
+// place serves, with no peer, without its acknowledged marker.
+func TestUpgrade_IsolatedStartSeesALostDirectory(t *testing.T) {
+	_, newB := builds(t)
+	h := newHarness(t, false)
+	startOld(h, newB)
+	r := h.reps[0]
+	step := "emptied replica 1"
+	k, v := h.markLocal(r, step)
+	h.shutdown(r)
+	for _, d := range []string{r.spec.WALDir, r.spec.NodeHostDir} {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if err := os.RemoveAll(filepath.Join(d, e.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	h.startSpec(r, newB, r.isolatedSpecPath)
+	// Long enough for a replica that kept its state to have applied it.
+	got, found, err := h.waitLocal(r, k, v, 10*time.Second, step)
+	if err != nil {
+		h.fatalf("%s: no answer from the emptied replica with no peer: %v", step, err)
+	}
+	if found {
+		h.fatalf("%s: the emptied replica, with no peer, served the marker %s=%q: the isolated start does not isolate it", step, k, got)
+	}
+	h.shutdown(r)
+	h.stopClients()
 }
