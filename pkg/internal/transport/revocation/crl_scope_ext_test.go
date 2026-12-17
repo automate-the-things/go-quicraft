@@ -16,13 +16,9 @@ package revocation
 
 import (
 	"crypto/x509/pkix"
-	"encoding/asn1"
 	"errors"
 	"testing"
 )
-
-// oidDeltaCRLIndicator marks a delta CRL (RFC 5280 section 5.2.4).
-var oidDeltaCRLIndicator = asn1.ObjectIdentifier{2, 5, 29, 27}
 
 // TestCRLScopeExtension_RefusedWhateverCriticality pins that a CRL whose
 // scope is narrower than every certificate of its issuer (a delta CRL, a

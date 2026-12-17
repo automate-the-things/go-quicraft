@@ -137,7 +137,12 @@ fails the load with `ErrCRLSignature` once no CA in the bundle carries the
 old encoding.
 A CRL carrying a critical extension the checker does not handle, such as the
 Issuing Distribution Point of a partitioned CRL, is refused with
-`ErrCRLUnhandledCriticalExtension`; publish one complete CRL per CA.
+`ErrCRLUnhandledCriticalExtension`. A delta CRL, a CRL with an Issuing
+Distribution Point, or an indirect CRL entry is refused with
+`ErrCRLScopeExtension` even when the extension is marked non-critical;
+publish one complete CRL per CA. A refused load keeps the previous set,
+marked stale, and adds every revocation a configured CA signed, so OCSP mode
+still refuses a certificate a CRL revokes.
 
 Validation rejects a configuration with no source at startup, so the common
 failure is a CRL that disappears later. If you ship CRLs separately from the

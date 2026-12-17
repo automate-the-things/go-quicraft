@@ -15,4 +15,10 @@
   handle, such as the Issuing Distribution Point of a partitioned CRL, is now
   refused at load with the new `*CRLCriticalExtensionError`
   (`ErrCRLUnhandledCriticalExtension`) and never counts as its issuer's
-  coverage (#1475). Publish one complete CRL per CA.
+  coverage (#1475). A delta CRL, a CRL with an Issuing Distribution Point,
+  or a CRL with an indirect entry is refused with the new
+  `*CRLScopeExtensionError` (`ErrCRLScopeExtension`) whatever the
+  extension's critical bit. Publish one complete CRL per CA.
+- A failed CRL reload keeps every revocation a configured CA signed, so in
+  OCSP mode a refused CRL at startup no longer drops the revocations of the
+  other configured CRLs (#1475).
