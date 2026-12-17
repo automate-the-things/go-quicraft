@@ -2517,6 +2517,67 @@ var proposableEntryTypes = map[uint64]struct{}{
 	proto.EntryEncodedEntry: {},
 }
 
+// RefusedEntry is one entry of a proposal batch the leader refused alone,
+// with the reason: ErrReservedEntryType or ErrEntryTooLarge.
+type RefusedEntry struct {
+	Entry proto.Entry
+	Err   error
+}
+
+// ProposalEntriesRefusedError reports the entries of a proposal batch the
+// leader refused one by one. Each invalid entry (a Type outside
+// proto.EntryTypeMask or the proposable types, or an application payload
+// over the shard's limit) is refused alone; the batch's other entries were
+// appended, in order, unless Refused holds every entry. errors.Is matches
+// each entry's own refusal.
+//
+// The refusal reaches a local proposer only: a follower-forwarded Propose
+// has no reply message, so the leader logs the refusal and the forwarding
+// caller sees its own deadline expire.
+type ProposalEntriesRefusedError struct {
+	Refused []RefusedEntry
+}
+
+// Error implements error.
+func (e *ProposalEntriesRefusedError) Error() string {
+	if len(e.Refused) == 1 {
+		return e.Refused[0].Err.Error()
+	}
+	return fmt.Sprintf("raft: %d proposed entries refused; first: %v", len(e.Refused), e.Refused[0].Err)
+}
+
+// Unwrap returns each refused entry's error, so errors.Is matches them.
+func (e *ProposalEntriesRefusedError) Unwrap() []error {
+	errs := make([]error, len(e.Refused))
+	for i := range e.Refused {
+		errs[i] = e.Refused[i].Err
+	}
+	return errs
+}
+
+// proposedEntryError returns why the leader refuses e alone, or nil.
+//
+// The Type must lie entirely within proto.EntryTypeMask: the bits above it
+// (EntryCompressFlag) are the leader's to set after this check, never the
+// proposer's. An application payload is held to the shard's effective
+// limit, the bound the host applies to a local proposal, so a forwarded
+// proposal is validated as a local one is. A membership change is not: its
+// encoding is bounded by its own field limits, which
+// validateProposedConfigChange enforces, and an application limit must not
+// make membership changes impossible.
+func (r *raft) proposedEntryError(e *proto.Entry) error {
+	if e.Type&^proto.EntryTypeMask != 0 {
+		return ErrReservedEntryType
+	}
+	if _, ok := proposableEntryTypes[e.Type]; !ok {
+		return ErrReservedEntryType
+	}
+	if e.Type != proto.EntryConfigChange && uint64(len(e.Cmd)) > r.maxProposalPayload {
+		return ErrEntryTooLarge
+	}
+	return nil
+}
+
 // handleLeaderPropose handles a proposal on the leader.
 func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	if r.transferTarget != noNode {
@@ -2535,32 +2596,45 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 		return proto.ErrLogIndexOutOfRange
 	}
 
-	// Sanitize entry types before any state mutation. The leader assigns
+	// Sanitize each entry before any state mutation. The leader assigns
 	// Term/Index but never inspected Type, so a follower-forwarded wire Propose
 	// could smuggle a reserved type into the log: an injected
 	// EntryInitialMembership keeps hasConfigChangeToApply true and wedges every
 	// legitimate config change with ErrPendingConfigChange, and an EntryMetadata
-	// would land a payload-less entry in the durable log. Reject the whole batch
-	// up front; this runs alongside the two-pass config-change validation below.
+	// would land a payload-less entry in the durable log (see
+	// proposedEntryError for the checks).
 	//
-	// The Type must lie entirely within proto.EntryTypeMask: the bits above it
-	// (EntryCompressFlag) are the leader's to set after this check, never the
-	// proposer's. An application payload is held to the shard's effective
-	// limit, the bound the host applies to a local proposal, so a forwarded
-	// proposal is validated as a local one is. A membership change is not: its
-	// encoding is bounded by its own field limits, which
-	// validateProposedConfigChange enforces below, and an application limit
-	// must not make membership changes impossible.
+	// An invalid entry is refused alone: the batch is the engine's coalescing
+	// of independent proposals, and one caller's bad entry must not fail its
+	// neighbours. The others go on, in order, into a fresh slice (the caller's
+	// is left as it was), and the refusal names the refused entries so a
+	// local proposer is completed with its own error. A forwarded proposer
+	// is not told: there is no reply message, and its caller sees its deadline.
+	entries := msg.Entries
+	var refused *ProposalEntriesRefusedError
 	for i := range msg.Entries {
-		typ := msg.Entries[i].Type
-		if typ&^proto.EntryTypeMask != 0 {
-			return ErrReservedEntryType
+		if err := r.proposedEntryError(&msg.Entries[i]); err != nil {
+			if refused == nil {
+				refused = &ProposalEntriesRefusedError{}
+				entries = append(make([]proto.Entry, 0, len(msg.Entries)-1), msg.Entries[:i]...)
+			}
+			refused.Refused = append(refused.Refused, RefusedEntry{Entry: msg.Entries[i], Err: err})
+			continue
 		}
-		if _, ok := proposableEntryTypes[typ]; !ok {
-			return ErrReservedEntryType
+		if refused != nil {
+			entries = append(entries, msg.Entries[i])
 		}
-		if typ != proto.EntryConfigChange && uint64(len(msg.Entries[i].Cmd)) > r.maxProposalPayload {
-			return ErrEntryTooLarge
+	}
+	if refused != nil {
+		slog.Warn("proposed entries refused",
+			"shard", r.shardID,
+			"from", msg.From,
+			"refused", len(refused.Refused),
+			"appended", len(entries),
+			"error", refused.Refused[0].Err,
+		)
+		if len(entries) == 0 {
+			return refused
 		}
 	}
 
@@ -2590,8 +2664,8 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	// the rejected batch would leave pendingConfigChange permanently stuck
 	// true, blocking all future config change proposals on this leader.
 	foundCC := false
-	for i := range msg.Entries {
-		if msg.Entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
+	for i := range entries {
+		if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
 			if r.pendingConfigChange || foundCC {
 				return ErrPendingConfigChange
 			}
@@ -2602,7 +2676,7 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 			// validated against a laxer policy. This is the last gate before the
 			// change enters the log; the committed-replay path never re-checks
 			// (determinism), so anything admitted here is applied shard-wide.
-			if err := r.validateProposedConfigChange(msg.Entries[i].Key, msg.Entries[i].Cmd); err != nil {
+			if err := r.validateProposedConfigChange(entries[i].Key, entries[i].Cmd); err != nil {
 				return err
 			}
 			foundCC = true
@@ -2613,7 +2687,6 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 		r.pendingConfigChange = true
 	}
 
-	entries := msg.Entries
 	for i := range entries {
 		entries[i].Term = r.term
 		entries[i].Index = r.log.lastIndex() + uint64(i) + 1
@@ -2643,6 +2716,9 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	r.broadcastAppend()
 	// Leader also counts its own entries as matched.
 	r.tryCommit()
+	if refused != nil {
+		return refused
+	}
 	return nil
 }
 
