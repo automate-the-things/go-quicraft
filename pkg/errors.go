@@ -1587,7 +1587,9 @@ func (e *ImportMembershipInvalidError) Is(target error) bool {
 //
 // errors.Is(err, proto.ErrUnsupportedVersion) is true.
 type ImportWireVersionError struct {
-	ShardID   uint64
+	// ShardID is the shard the refused import targets.
+	ShardID uint64
+	// ReplicaID is the replica the refused import targets.
 	ReplicaID uint64
 	// WireVersion is the version the artifact's membership commits.
 	WireVersion uint64
