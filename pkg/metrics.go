@@ -185,10 +185,12 @@ type MetricsCollector interface {
 // calls SetLogMemorySource once when the LogDB implements
 // logdb.LogMemoryReporter; the collector calls total whenever it reads the
 // value, so total must be cheap and safe for concurrent use. A closed or
-// failed host revokes its callback, which then reads 0 and no longer
-// references the host's log store, and calls SetLogMemorySource(nil) only
-// while the collector still holds that host's callback: when hosts share a
-// collector, the gauge follows the host that installed its source last.
+// failed host revokes its source, which then reads 0 and no longer
+// references the host's log store; the host never calls
+// SetLogMemorySource(nil). When hosts share a collector, the collector is
+// handed a callback that reads the newest host still running, so closing an
+// older host leaves the gauge on the newer one and closing the last one makes
+// it read 0.
 type LogMemoryMetrics interface {
 	// SetLogMemorySource sets the function the collector calls to read the
 	// total bytes of log entries the log store holds in memory.

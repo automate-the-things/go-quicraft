@@ -211,15 +211,23 @@ func (r *logMemorySourceRecorder) last() (func() uint64, int) {
 // store reachable through the metrics collector, and its gauge must read 0.
 func TestHostClose_DetachesLogMemorySource(t *testing.T) {
 	rec := &logMemorySourceRecorder{}
-	h := newMetricsLifecycleHost(t, rec)
-	if src, _ := rec.last(); src == nil {
-		t.Fatal("a running host installed no log-memory source")
+	h, err := NewHost(testHostConfig(t), WithLogDB(&fixedLogMemoryStore{LogDB: memdb.New(), total: 4242}), WithoutTransport(), WithoutEncryption(), WithMetrics(rec))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
 	}
+	if src, _ := rec.last(); src == nil || src() != 4242 {
+		t.Fatal("a running host installed no log-memory source reading its store")
+	}
+	_, n := rec.last()
 	if err := h.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if src, n := rec.last(); src != nil {
-		t.Fatalf("after Close the collector still holds the host's source (%d calls)", n)
+	src, _ := rec.last()
+	if got := src(); got != 0 {
+		t.Fatalf("after Close the collector's source reads %d, want 0", got)
+	}
+	if _, after := rec.last(); after != n {
+		t.Fatalf("Close called the collector's setter (%d calls, want %d): a clear can land after a newer host's install", after, n)
 	}
 
 	// The Prometheus gauge, over a store whose total stays non-zero after

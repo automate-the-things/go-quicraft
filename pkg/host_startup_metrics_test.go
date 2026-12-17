@@ -80,8 +80,9 @@ func engineGoroutines() int {
 // returned, so nothing can close what NewHost started: the source must be
 // installed before the engine and the QUIC listener start, leaving no bound
 // listener and no engine workers behind. The collector saved the callback
-// before it exited: the failed host revokes it, so the gauge reads 0 over a
-// store whose total stays non-zero.
+// before it exited: the failed host never joined the collector's live
+// sources and revokes its own, so the gauge reads 0 over a store whose total
+// stays non-zero, and the host never calls the collector to clear it.
 func TestNewHost_LogMemoryAttachGoexitLeavesNothingRunning(t *testing.T) {
 	cfg := testTransportHostConfig(t)
 	probe, err := (&net.ListenConfig{}).ListenPacket(t.Context(), "udp", "127.0.0.1:0")
@@ -126,8 +127,8 @@ func TestNewHost_LogMemoryAttachGoexitLeavesNothingRunning(t *testing.T) {
 	if got := src(); got != 0 {
 		t.Fatalf("the source a failed NewHost left with the collector reads %d, want 0", got)
 	}
-	if !cleared {
-		t.Fatal("the failed NewHost did not clear the collector's source it owned")
+	if cleared {
+		t.Fatal("the failed NewHost called the collector to clear its source: a clear can land after a newer host's install")
 	}
 	if store.TotalLogMemory() == 0 {
 		t.Fatal("the fixed store's total dropped to 0: the assertion above would prove nothing")

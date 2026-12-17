@@ -4559,34 +4559,96 @@ func (s *logMemorySource) total() uint64 {
 func (s *logMemorySource) revoke() { s.rep.Store(nil) }
 
 // logMemoryOwners records, for each collector that can be a map key, the
-// source last installed on it. Several hosts may share one collector; only
-// the host whose source the collector holds clears it, so closing an older
-// host never zeroes the gauge of the newer one. logMemoryOwnersMu is held
-// across the collector call too, so the record and the collector's source
-// change in the same order.
+// live sources installed on it, oldest first. Several hosts may share one
+// collector. Such a collector is handed logMemoryOwnerTotal for its key, so
+// it always reads the newest live source; a host that closes or fails takes
+// out only its own source, so it never zeroes the gauge of a host still
+// running, and the host never calls the collector to clear it. The lock
+// guards only the map: no embedder code (collector or log store) runs under
+// it, so a callback that closes or opens another host cannot deadlock on it.
 var (
 	logMemoryOwnersMu sync.Mutex
-	logMemoryOwners   = map[any]*logMemorySource{}
+	logMemoryOwners   = map[any][]*logMemorySource{}
 )
 
-// logMemoryOwnerKey returns the key under which the collector's owner is
-// recorded: the embedder's collector inside the panic guard, if it can be a
-// map key; ok is false otherwise.
+// logMemoryOwnerKey returns the key under which the collector's owners are
+// recorded: the collector that stores the callback, found by unwrapping the
+// panic guard and SampledMetricsCollector, which only forward it, if it can
+// be a map key; ok is false otherwise.
 func logMemoryOwnerKey(c MetricsCollector) (key any, ok bool) {
-	var k any = c
-	if safe, isSafe := c.(*safeMetricsCollector); isSafe {
-		k = safe.inner
+	for {
+		switch w := c.(type) {
+		case *safeMetricsCollector:
+			if w == nil {
+				return nil, false
+			}
+			c = w.inner
+			continue
+		case *SampledMetricsCollector:
+			if w == nil {
+				return nil, false
+			}
+			c = w.MetricsCollector
+			continue
+		}
+		break
 	}
-	if k == nil || !reflect.ValueOf(k).Comparable() {
+	if c == nil || !reflect.ValueOf(c).Comparable() {
 		return nil, false
 	}
-	return k, true
+	return c, true
+}
+
+// logMemoryOwnerTotal reads the newest live source recorded under key, 0
+// when none is. The source is read outside the lock.
+func logMemoryOwnerTotal(key any) uint64 {
+	logMemoryOwnersMu.Lock()
+	var src *logMemorySource
+	if owners := logMemoryOwners[key]; len(owners) > 0 {
+		src = owners[len(owners)-1]
+	}
+	logMemoryOwnersMu.Unlock()
+	if src == nil {
+		return 0
+	}
+	return src.total()
+}
+
+// addLogMemoryOwner records src as the newest live source under key.
+func addLogMemoryOwner(key any, src *logMemorySource) {
+	logMemoryOwnersMu.Lock()
+	defer logMemoryOwnersMu.Unlock()
+	logMemoryOwners[key] = append(logMemoryOwners[key], src)
+}
+
+// removeLogMemoryOwner takes src out of the live sources under key, if it is
+// there; the key is forgotten once it has none.
+func removeLogMemoryOwner(key any, src *logMemorySource) {
+	logMemoryOwnersMu.Lock()
+	defer logMemoryOwnersMu.Unlock()
+	owners := logMemoryOwners[key]
+	for i, o := range owners {
+		if o != src {
+			continue
+		}
+		owners = append(owners[:i:i], owners[i+1:]...)
+		if len(owners) == 0 {
+			delete(logMemoryOwners, key)
+		} else {
+			logMemoryOwners[key] = owners
+		}
+		return
+	}
 }
 
 // attachLogMemorySource points the collector's log-memory gauge at the log
-// store when both support it. The host records its source before the
-// collector sees it, so cleanup can revoke a source whose install was
-// interrupted by a panic or a runtime.Goexit.
+// store when both support it. The host records its source on itself before
+// the collector sees anything, so cleanup can revoke a source whose install
+// was interrupted by a panic or a runtime.Goexit. A collector that can be a
+// map key gets a callback reading its newest live source, and the host's
+// source joins those only once the collector's setter has returned: a
+// setter that never returns leaves the gauge on the hosts already running.
+// The setter runs with no lock held.
 func (h *Host) attachLogMemorySource() {
 	lm, ok := h.metrics.(LogMemoryMetrics)
 	if !ok {
@@ -4599,43 +4661,32 @@ func (h *Host) attachLogMemorySource() {
 	src := &logMemorySource{}
 	src.rep.Store(&rep)
 	h.logMemSrc = src
-	logMemoryOwnersMu.Lock()
-	defer logMemoryOwnersMu.Unlock()
-	if key, keyed := logMemoryOwnerKey(h.metrics); keyed {
-		logMemoryOwners[key] = src
+	key, keyed := logMemoryOwnerKey(h.metrics)
+	if !keyed {
+		lm.SetLogMemorySource(src.total)
+		return
 	}
-	lm.SetLogMemorySource(src.total)
+	lm.SetLogMemorySource(func() uint64 { return logMemoryOwnerTotal(key) })
+	addLogMemoryOwner(key, src)
 }
 
 // detachLogMemorySource revokes the host's log-memory source, so a closed or
 // failed host reports no bytes and the collector no longer reaches its log
-// store, whether or not the collector kept the callback. It clears the
-// collector's source only while the collector still holds this host's: a
-// host never clears a source another host installed, and a host that
-// installed none clears nothing. A callback that panics or calls
-// runtime.Goexit ends only itself.
+// store, whether or not the collector kept the callback, and takes it out of
+// the collector's live sources, so the gauge falls back to the newest host
+// still running, or 0. It calls no embedder code: the collector is never
+// asked to clear its callback, which could otherwise land after a newer
+// host's install, or end Close's goroutine with a runtime.Goexit before the
+// LogDB, the barriers and the directory lock are released.
 func (h *Host) detachLogMemorySource() {
 	src := h.logMemSrc
 	if src == nil {
 		return
 	}
 	src.revoke()
-	lm, ok := h.metrics.(LogMemoryMetrics)
-	if !ok {
-		return
+	if key, keyed := logMemoryOwnerKey(h.metrics); keyed {
+		removeLogMemoryOwner(key, src)
 	}
-	logMemoryOwnersMu.Lock()
-	defer logMemoryOwnersMu.Unlock()
-	key, keyed := logMemoryOwnerKey(h.metrics)
-	if !keyed || logMemoryOwners[key] != src {
-		return
-	}
-	delete(logMemoryOwners, key)
-	// The collector is embedder code running inside Close's stopOnce: a
-	// panic guard cannot stop a runtime.Goexit from ending this goroutine
-	// before the LogDB, the barriers and the directory lock are released,
-	// so the call runs isolated.
-	supervise.RunEach(1, func(int) { lm.SetLogMemorySource(nil) })
 }
 
 // copyIdentityMap returns a deep copy of a replicaID -> node identity map,
