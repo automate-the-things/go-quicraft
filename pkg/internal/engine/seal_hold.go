@@ -293,7 +293,9 @@ func (w *commitWorker) holdSealedBatch(batchErr error) bool {
 			w.saveErrs = append(w.saveErrs, cause)
 			continue
 		}
-		w.saveErrs = append(w.saveErrs, w.saveOne(w.logdbBuf[i:i+1]))
+		// An individual save's error is taken apart as the batch's is: the
+		// shard's own cause decides hold or fail (shardCause).
+		w.saveErrs = append(w.saveErrs, shardCause(w.saveOne(w.logdbBuf[i:i+1]), w.batch[i].ShardID))
 	}
 	for i, err := range w.saveErrs {
 		if err == nil {
