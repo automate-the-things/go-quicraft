@@ -460,13 +460,25 @@ NETFAULT_PKGS := $(INT_TEST_DIR)/e2e/... $(INT_TEST_DIR)/host/...
 ci-netfault:
 	@missing=""; \
 	for d in $$(grep -rl --include='*_test.go' '^//go:build.*quicraft_netfault' $(INT_TEST_DIR) | xargs -r -n1 dirname | sort -u); do \
-		case " $(NETFAULT_PKGS) " in *" $$d/... "*) ;; *) missing="$$missing $$d" ;; esac; \
+		case " $(NETFAULT_PKGS) $(FAULT_LIN_PKGS) " in *" $$d/... "*) ;; *) missing="$$missing $$d" ;; esac; \
 	done; \
 	if [ -n "$$missing" ]; then \
 		echo "FAIL: quicraft_netfault tests in packages missing from NETFAULT_PKGS:$$missing"; exit 1; \
 	fi
 	$(GO) test -race -count=1 -tags='integration quicraft_netfault' -timeout=1800s -p 1 \
 		$(NETFAULT_PKGS)
+
+# Linearizability under live faults (docs/plans/1466.md slice 3): loss, delay,
+# duplication, reordering and partitions between live replicas, with
+# membership churn, snapshot recovery and leadership transfer. Real-time
+# faults, so not in the pull-request gate: ci-netfault leaves this package to
+# this target. Replay a failure with QUICRAFT_FAULT_SEED=<logged seed>.
+FAULT_LIN_PKGS := $(INT_TEST_DIR)/linearizability/...
+
+.PHONY: ci-fault-linearizability
+ci-fault-linearizability:
+	$(GO) test -race -count=1 -tags='integration quicraft_netfault' -timeout=1800s -p 1 \
+		-run '^TestFaults_' $(FAULT_LIN_PKGS)
 
 # ============================================================================
 # Benchmarks
