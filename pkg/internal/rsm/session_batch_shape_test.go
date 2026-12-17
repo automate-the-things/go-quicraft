@@ -301,6 +301,10 @@ func benchmarkSessionBatch(b *testing.B, clients uint64) {
 			b.Fatalf("Apply = %v", err)
 		}
 	}
+	b.StopTimer()
+	if want := b.N * batch; cs.total != want {
+		b.Fatalf("user SM applied %d entries, want %d", cs.total, want)
+	}
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batch), "ns/entry")
 }
 
