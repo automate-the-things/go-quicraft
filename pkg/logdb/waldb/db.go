@@ -3306,6 +3306,16 @@ func (db *DB) Name() string {
 //     success, so nothing in the batch was acknowledged, and CRC32-framed
 //     records make a torn write detectable on recovery.
 func (db *DB) SaveState(updates []logdb.Update) error {
+	return db.saveState(updates, false)
+}
+
+// saveState is SaveState. In a Raft Update an all-zero State means "no hard
+// state in this update", so SaveState writes no state record for it.
+// explicitState marks the State of every update as written on purpose,
+// zero or not: SaveNodeState sets it, so that saving logdb.State{} over a
+// stored state (a log hold being cleared, say) replaces it rather than
+// leaving the old record in place (#1499).
+func (db *DB) saveState(updates []logdb.Update, explicitState bool) error {
 	if err := db.writeGate(); err != nil {
 		return err
 	}
@@ -3402,7 +3412,7 @@ func (db *DB) SaveState(updates []logdb.Update) error {
 		}
 
 		shard.batchMode = true
-		err := shard.saveUpdate(u, &pending[shardIdx], &checkpoints[shardIdx])
+		err := shard.saveUpdate(u, explicitState, &pending[shardIdx], &checkpoints[shardIdx])
 		shard.batchMode = false
 		if err != nil {
 			return db.rollbackBatch(&checkpoints, &pending, err)
@@ -3864,7 +3874,7 @@ func syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, dirtyCount
 // The checkpoint parameter is captured lazily for shards that had no active
 // segment at the start of the batch (lazy shards). After ensureActiveSegment
 // creates the segment, the checkpoint is captured before any data is written.
-func (s *walShard) saveUpdate(u *logdb.Update, pending *pendingMemUpdates, cp *shardCheckpoint) error {
+func (s *walShard) saveUpdate(u *logdb.Update, explicitState bool, pending *pendingMemUpdates, cp *shardCheckpoint) error {
 	key := nodeKey{ShardID: u.ShardID, ReplicaID: u.ReplicaID}
 
 	// Write entries.
@@ -3874,8 +3884,9 @@ func (s *walShard) saveUpdate(u *logdb.Update, pending *pendingMemUpdates, cp *s
 		}
 	}
 
-	// Write hard state if non-zero.
-	if u.State != (logdb.State{}) {
+	// Write hard state if non-zero, or if the caller wrote it explicitly
+	// (SaveNodeState): an explicit all-zero state replaces the stored one.
+	if explicitState || u.State != (logdb.State{}) {
 		if err := s.writeState(key, u.ShardID, u.ReplicaID, u.State, pending, cp); err != nil {
 			return err
 		}
@@ -5090,11 +5101,11 @@ func (db *DB) SaveNodeState(shardID, replicaID uint64, state logdb.State) error 
 		return err
 	}
 
-	return db.SaveState([]logdb.Update{{
+	return db.saveState([]logdb.Update{{
 		ShardID:   shardID,
 		ReplicaID: replicaID,
 		State:     state,
-	}})
+	}}, true)
 }
 
 // GetState returns the hard state for a node.
