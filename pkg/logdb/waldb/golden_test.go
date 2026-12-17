@@ -125,6 +125,24 @@ func replayGolden(t *testing.T, name string) *walShard {
 	return s
 }
 
+// TestReplayHardStateGoingBackStillOpens pins that the hard-state guard
+// runs on SaveState only: a log whose state records go back replays as it
+// always did, the last record winning.
+func TestReplayHardStateGoingBackStillOpens(t *testing.T) {
+	high := logdb.State{Term: 5, Vote: 2, Commit: 4}
+	low := logdb.State{Term: 3, Vote: 1, Commit: 2}
+	s := newReplayShard()
+	for _, st := range []logdb.State{high, low} {
+		rec := goldenWALRecord(t, payloadTypeState, saveGoldenState(st))
+		if skipped, reason, err := s.replayRecord(rec, 1); err != nil || skipped != 0 {
+			t.Fatalf("replayRecord(%+v) = skipped %d (%s), %v", st, skipped, reason, err)
+		}
+	}
+	if got := s.states[goldenKey]; got != low {
+		t.Fatalf("replayed state = %+v, want the last record %+v", got, low)
+	}
+}
+
 func checkReencoded(t *testing.T, name string, got []byte) {
 	t.Helper()
 	if raw := golden.Load(t, name); !bytes.Equal(got, raw) {

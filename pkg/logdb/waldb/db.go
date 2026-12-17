@@ -957,8 +957,9 @@ func (s *walShard) dropNodeLocked(key nodeKey) bool {
 
 // validateBatchLocked refuses a SaveState batch, whole and before anything is
 // written, that names a retired replica (refuseRetiredBatch), carries a
-// snapshot outside the protocol bounds, or carries entries at or below its
-// node's compaction floor. Caller holds every touched shard's mu.
+// snapshot outside the protocol bounds, carries a hard state that goes back
+// (checkHardStateLocked), or carries entries at or below its node's
+// compaction floor. Caller holds every touched shard's mu.
 //
 // Entries at or below the floor name indexes that are already deleted, and
 // storing them would truncate-and-append over the LIVE suffix above the floor
@@ -983,6 +984,9 @@ func (db *DB) validateBatchLocked(updates []logdb.Update) error {
 				return err
 			}
 		}
+		if err := db.checkHardStateLocked(updates, i); err != nil {
+			return err
+		}
 		if len(u.Entries) == 0 {
 			continue
 		}
@@ -1002,6 +1006,48 @@ func (db *DB) validateBatchLocked(updates []logdb.Update) error {
 		}
 	}
 	return nil
+}
+
+// checkHardStateLocked refuses updates[i]'s hard state if it goes back
+// (logdb.State.CheckSuccessor) from the state it replaces: the state of an
+// earlier update for the same replica in the batch, else the stored one. An
+// all-zero state is no state and changes nothing, so it is not compared. The
+// check runs on SaveState only, never at replay, so a log whose history goes
+// back still opens. Caller holds every touched shard's mu.
+func (db *DB) checkHardStateLocked(updates []logdb.Update, i int) error {
+	u := &updates[i]
+	if u.State == (logdb.State{}) {
+		return nil
+	}
+	prev, ok := priorBatchState(updates, i)
+	if !ok {
+		shard := db.getShard(u.ShardID)
+		shard.dataMu.RLock()
+		prev, ok = shard.states[nodeKey{ShardID: u.ShardID, ReplicaID: u.ReplicaID}]
+		shard.dataMu.RUnlock()
+	}
+	if !ok || prev.CheckSuccessor(u.State) == nil {
+		return nil
+	}
+	return &logdb.HardStateRegressionError{
+		ShardID:   u.ShardID,
+		ReplicaID: u.ReplicaID,
+		Stored:    prev,
+		Refused:   u.State,
+	}
+}
+
+// priorBatchState returns the hard state of the last update before
+// updates[i] for the same replica that carries one.
+func priorBatchState(updates []logdb.Update, i int) (logdb.State, bool) {
+	u := &updates[i]
+	for j := i - 1; j >= 0; j-- {
+		p := &updates[j]
+		if p.ShardID == u.ShardID && p.ReplicaID == u.ReplicaID && p.State != (logdb.State{}) {
+			return p.State, true
+		}
+	}
+	return logdb.State{}, false
 }
 
 // refuseRetiredBatch applies refuseRetired to every Update of a batch, so a

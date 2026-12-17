@@ -72,6 +72,18 @@ type State struct {
 	VoteWindow uint64
 }
 
+// CheckSuccessor reports whether next may replace s as a replica's hard
+// state. It refuses a lower term, and in the same term any change of a vote
+// that is set, to none as well. Commit and VoteWindow are not compared. An
+// equal state passes. The returned error is a *HardStateRegressionError with
+// ShardID and ReplicaID zero; the store fills them in.
+func (s State) CheckSuccessor(next State) error {
+	if next.Term < s.Term || (next.Term == s.Term && s.Vote != 0 && next.Vote != s.Vote) {
+		return &HardStateRegressionError{Stored: s, Refused: next}
+	}
+	return nil
+}
+
 // Membership represents a Raft cluster membership configuration.
 type Membership struct {
 	// ConfigChangeID is the log index of the configuration change

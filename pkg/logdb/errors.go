@@ -110,3 +110,40 @@ func (e *EntriesBelowCompactionFloorError) Error() string {
 func (e *EntriesBelowCompactionFloorError) Unwrap() error {
 	return ErrEntriesBelowCompactionFloor
 }
+
+// ErrHardStateRegression is returned by SaveState when an update carries a
+// hard state that goes back from the one stored (or from an earlier update
+// for the same replica in the same batch): a lower term, or in the same
+// term a change of a vote that is set. Raft never writes one; storing it
+// would let the replica vote twice in a term. The whole batch is refused
+// before anything is written. It is never checked at replay.
+var ErrHardStateRegression = errors.New("logdb: hard state goes back")
+
+// HardStateRegressionError reports the replica whose hard state went back,
+// with the stored and the refused state. It wraps ErrHardStateRegression.
+type HardStateRegressionError struct {
+	// ShardID and ReplicaID identify the node whose write was refused.
+	ShardID   uint64
+	ReplicaID uint64
+	// Stored is the state the refused one is compared with: the stored
+	// state, or an earlier state for the same replica in the same batch.
+	Stored State
+	// Refused is the state that was refused.
+	Refused State
+}
+
+// Error implements the error interface.
+func (e *HardStateRegressionError) Error() string {
+	return ErrHardStateRegression.Error() +
+		" (shard " + strconv.FormatUint(e.ShardID, 10) +
+		", replica " + strconv.FormatUint(e.ReplicaID, 10) +
+		", stored term " + strconv.FormatUint(e.Stored.Term, 10) +
+		" vote " + strconv.FormatUint(e.Stored.Vote, 10) +
+		", refused term " + strconv.FormatUint(e.Refused.Term, 10) +
+		" vote " + strconv.FormatUint(e.Refused.Vote, 10) + ")"
+}
+
+// Unwrap returns the sentinel so errors.Is holds against it.
+func (e *HardStateRegressionError) Unwrap() error {
+	return ErrHardStateRegression
+}
