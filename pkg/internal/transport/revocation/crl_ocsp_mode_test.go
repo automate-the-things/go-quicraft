@@ -22,15 +22,14 @@ import (
 
 // TestCRLRefusedLoad_OCSPModeKeepsCRLRevocations pins that, in OCSP mode
 // with configured CRL files, a first load (as after a restart) that refuses
-// one CRL still keeps every revocation a CA signed: the entries of the other,
-// valid CRL and those of the refused one. OCSP mode consults the loaded
+// one CRL still keeps the revocations of the other, valid CRL, and takes
+// none from the CRL refused for its scope. OCSP mode consults the loaded
 // entries before the responder, so dropping them would let a responder
 // admit a certificate the CRL revokes.
 func TestCRLRefusedLoad_OCSPModeKeepsCRLRevocations(t *testing.T) {
 	caA := newTestCA(t)
 	caB := newTestCA(t)
 	revokedA := caA.issueLeaf(t, coverageRevokedA)
-	revokedB := caB.issueLeaf(t, coverageRevokedB)
 	dir := t.TempDir()
 	pathA := writeCRLFile(t, dir, "a.crl", caA.createCRL(t, coverageRevokedA))
 	pathB := writeCRLFile(t, dir, "b.crl", crlWithExtensions(t, caB,
@@ -42,12 +41,16 @@ func TestCRLRefusedLoad_OCSPModeKeepsCRLRevocations(t *testing.T) {
 		t.Fatalf("ReloadCRLs = %v, want ErrInvalidCRL", err)
 	}
 	requireVerdict(t, c, revokedA, true, nil)
-	requireVerdict(t, c, revokedB, true, nil)
+	if n := c.RevokedCount(); n != 1 {
+		t.Fatalf("RevokedCount = %d, want only the valid CRL's entry", n)
+	}
 
 	// A later failed reload keeps them too.
 	if err := c.ReloadCRLs(); !errors.Is(err, ErrInvalidCRL) {
 		t.Fatalf("second ReloadCRLs = %v, want ErrInvalidCRL", err)
 	}
 	requireVerdict(t, c, revokedA, true, nil)
-	requireVerdict(t, c, revokedB, true, nil)
+	if n := c.RevokedCount(); n != 1 {
+		t.Fatalf("RevokedCount = %d, want only the valid CRL's entry", n)
+	}
 }
