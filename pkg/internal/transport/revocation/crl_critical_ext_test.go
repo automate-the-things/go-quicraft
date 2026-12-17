@@ -29,9 +29,7 @@ import (
 
 // Extension OIDs and values used to build CRLs the checker must refuse.
 var (
-	oidIssuingDistributionPoint = asn1.ObjectIdentifier{2, 5, 29, 28}
-	oidCertificateIssuer        = asn1.ObjectIdentifier{2, 5, 29, 29}
-	oidPrivateCRLExtension      = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 99999, 1}
+	oidPrivateCRLExtension = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 99999, 1}
 	// idpOnlyUserCerts is an IssuingDistributionPoint with
 	// onlyContainsUserCerts TRUE: SEQUENCE { [1] TRUE }.
 	idpOnlyUserCerts = []byte{0x30, 0x03, 0x81, 0x01, 0xff}
