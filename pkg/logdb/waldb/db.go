@@ -336,6 +336,10 @@ type DB struct {
 	closed atomic.Bool
 	// poisoned fail-stops the DB after an fsync failure; every later write gets ErrDBPoisoned until a restart recovers.
 	poisoned atomic.Bool
+	// gateHook, when set, is called each time a writer passes writeGate or
+	// writeGateLocked. Tests set it before any writer runs, to learn that a
+	// writer is past a gate without sleeping; it is nil otherwise.
+	gateHook func(gateStage)
 }
 
 // poison marks the DB fail-stopped after an fsync failure. Idempotent;
@@ -353,21 +357,41 @@ func (db *DB) poison(cause error) {
 // writeGate returns the error that must abort a write operation: ErrClosed
 // when the DB is closed, ErrDBPoisoned after a fail-stop.
 func (db *DB) writeGate() error {
+	return db.gate(gateEntry)
+}
+
+// writeGateLocked is writeGate again, for a writer that passed writeGate and
+// then waited for a lock: a shard's lock, or the retired-replica registry's.
+// The writer that held the lock meanwhile may have poisoned the DB on an
+// fsync failure, or Close may have run; nothing is validated, appended or
+// published after either.
+func (db *DB) writeGateLocked() error {
+	return db.gate(gateLocked)
+}
+
+// gateStage names which of the two write gates a writer passed.
+type gateStage uint8
+
+const (
+	// gateEntry is writeGate, checked before a writer takes any lock.
+	gateEntry gateStage = iota
+	// gateLocked is writeGateLocked, checked after a writer took a lock.
+	gateLocked
+)
+
+// gate checks the closed and poisoned flags and, when both are clear, tells
+// gateHook which gate the writer passed.
+func (db *DB) gate(stage gateStage) error {
 	if db.closed.Load() {
 		return logdb.ErrClosed
 	}
 	if db.poisoned.Load() {
 		return ErrDBPoisoned
 	}
+	if db.gateHook != nil {
+		db.gateHook(stage)
+	}
 	return nil
-}
-
-// writeGateLocked is writeGate again, for a writer that passed writeGate and
-// then waited for a shard lock. The writer that held the lock meanwhile may
-// have poisoned the DB on an fsync failure, or Close may have run; nothing
-// is validated or appended after either.
-func (db *DB) writeGateLocked() error {
-	return db.writeGate()
 }
 
 // walShard is a single WAL directory shard. Each shard manages its own
