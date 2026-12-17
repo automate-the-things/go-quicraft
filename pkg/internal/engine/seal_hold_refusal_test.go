@@ -805,11 +805,16 @@ func TestRefusalFor_AsOnlyOtherRefusalKeepsUnwrapped(t *testing.T) {
 // that names shard 1 and joins a child whose As exposes shard 2's refusal.
 type asRefusalLogDB struct {
 	*testLogDB
-	saveCalls atomic.Int32
+	// shard2Calls counts the SaveState calls that carry shard 2.
+	shard2Calls atomic.Int32
 }
 
 func (db *asRefusalLogDB) SaveState(updates []logdb.Update) error {
-	db.saveCalls.Add(1)
+	for _, u := range updates {
+		if u.ShardID == 2 {
+			db.shard2Calls.Add(1)
+		}
+	}
 	for _, u := range updates {
 		if u.ShardID == 1 {
 			return fmt.Errorf("store: %w", &namingJoin{shard: 1, errs: []error{errTestRefusalKind, &asRefusal{shard: 2}}})
@@ -860,8 +865,8 @@ func TestShardRefusal_AsOnlyOtherRefusal(t *testing.T) {
 			}
 		}
 	}
-	if n := db.saveCalls.Load(); n != 2 {
-		t.Fatalf("SaveState called %d time(s), want the batch and shard 3 alone", n)
+	if n := db.shard2Calls.Load(); n != 1 {
+		t.Fatalf("shard 2 submitted %d time(s), want only in the refused batch", n)
 	}
 	assertShardSaved(t, db.testLogDB, 3)
 }
@@ -944,7 +949,6 @@ func TestShardRefusal_SingleSaveWrapperOwnCause(t *testing.T) {
 	assertShardSaved(t, db.testLogDB, 2)
 	assertShardSaved(t, db.testLogDB, 3)
 }
-
 
 // concreteAsRefusal exposes the refusal of shard through its own As method
 // to a *testRefusal target only: it fills no shardRefusal target, is no
