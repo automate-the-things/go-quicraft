@@ -306,6 +306,18 @@ type Checker struct {
 	// while it is here: pruning it would leave the next ReloadCRLs unable to
 	// verify a still-configured CRL and mark the whole set stale.
 	crlSigners []*x509.Certificate
+	// pendingMu guards pendingSigners. The early signature check holds it
+	// from its issuer snapshot to its record, and PruneRetainedIssuers from
+	// its read of pendingSigners to its store, so a sweep either completes
+	// before the snapshot or sees the record. Lock order: issuerMu before
+	// pendingMu before mu.
+	pendingMu sync.Mutex
+	// pendingSigners holds the issuers the early signature check of the
+	// reload in progress verified a CRL against. PruneRetainedIssuers keeps
+	// a retained issuer while it is here, so the sweep never prunes a
+	// signer between the early check and the final one under issuerMu.
+	// ReloadCRLs clears it when it returns.
+	pendingSigners []*x509.Certificate
 
 	// ocspMu protects ocspCache.
 	ocspMu    sync.RWMutex
@@ -427,13 +439,16 @@ func (c *Checker) PruneRetainedIssuers(live []*x509.Certificate) {
 			needed = append(needed, issuer)
 		}
 	}
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
 	c.mu.RLock()
-	for _, signer := range c.crlSigners {
+	signers := slices.Concat(c.crlSigners, c.pendingSigners)
+	c.mu.RUnlock()
+	for _, signer := range signers {
 		if containsCert(cur.retained, signer) && !containsCert(needed, signer) {
 			needed = append(needed, signer)
 		}
 	}
-	c.mu.RUnlock()
 	c.issuers.Store(&issuerSets{trusted: cur.trusted, retained: needed})
 }
 
@@ -721,6 +736,11 @@ func (c *Checker) ReloadCRLs() error {
 
 	c.reloadMu.Lock()
 	defer c.reloadMu.Unlock()
+	defer func() {
+		c.pendingMu.Lock()
+		c.pendingSigners = nil
+		c.pendingMu.Unlock()
+	}()
 
 	var firstErr error
 	fail := func(err error) {
@@ -866,10 +886,15 @@ func (c *Checker) readCRLFiles(fail func(error)) ([]crlFile, map[string][32]byte
 			continue
 		}
 		// The signature is checked here too, as soon as the file is read:
-		// a CRL no configured issuer signed fails the reload before a
-		// later file is read. acceptCRL checks it again under issuerMu,
-		// against the issuers the reload commits with.
-		c.checkCRLSignatures(path, crls, fail)
+		// under enforcement a CRL no configured issuer signed marks the set
+		// stale before a later file is read. Its error is not the reload's:
+		// acceptCRL checks every CRL again under issuerMu, against the
+		// issuers the reload commits with, and only that check refuses it.
+		c.checkCRLSignatures(path, crls, func(error) {
+			if c.cfg.enforcing() {
+				c.markCRLStale()
+			}
+		})
 		files = append(files, crlFile{path: path, hash: hash, crls: crls})
 	}
 	return files, hashes
@@ -877,17 +902,25 @@ func (c *Checker) readCRLFiles(fail func(error)) ([]crlFile, map[string][32]byte
 
 // checkCRLSignatures fails the reload when no issuer certificate is
 // configured or when a CRL of the file at path verifies against none of
-// them. It takes no lock: the issuer sets are read atomically.
+// them. The issuer sets are read atomically, and each issuer a CRL verified
+// against is recorded in pendingSigners under the same pendingMu hold, so
+// the sweep keeps it until the reload's final check.
 func (c *Checker) checkCRLSignatures(path string, crls []*x509.RevocationList, fail func(error)) {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
 	sets := c.issuerSnapshot()
 	if sets.empty() {
 		fail(&CRLSignatureError{Path: path, Err: ErrNoIssuerCertificate})
 		return
 	}
 	for _, crl := range crls {
-		if sets.crlIssuer(crl) == nil {
+		issuer := sets.crlIssuer(crl)
+		if issuer == nil {
 			fail(&CRLSignatureError{Path: path, Err: ErrCRLSignature})
 			return
+		}
+		if !containsCert(c.pendingSigners, issuer) {
+			c.pendingSigners = append(c.pendingSigners, issuer)
 		}
 	}
 }
