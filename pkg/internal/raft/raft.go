@@ -2518,10 +2518,13 @@ var proposableEntryTypes = map[uint64]struct{}{
 }
 
 // RefusedEntry is one entry of a proposal batch the leader refused alone,
-// with the reason: ErrReservedEntryType or ErrEntryTooLarge.
+// with the reason: ErrReservedEntryType, ErrEntryTooLarge,
+// ErrPendingConfigChange or the membership change's validation error.
 type RefusedEntry struct {
 	Entry proto.Entry
-	Err   error
+	// Pos is the entry's position in the proposed batch.
+	Pos int
+	Err error
 }
 
 // ProposalEntriesRefusedError reports the entries of a proposal batch the
@@ -2596,6 +2599,23 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 		return proto.ErrLogIndexOutOfRange
 	}
 
+	// Re-evaluate the arming becomeLeader did. It is a CONSERVATIVE bound
+	// (see raftLog.confChangeIndex): on a restart every recovered entry is
+	// assumed to be a possible unapplied config change, and that assumption
+	// has to be released as the tail is applied — otherwise a leader elected
+	// straight after a restart would reject every membership change for the
+	// whole term. Re-reading the bound is O(1), so this runs unconditionally.
+	//
+	// UNCONDITIONALLY, not `if r.pendingConfigChange` — the guarded form could
+	// only ever RELAX the flag, never restore it. Peer.Commit clears the flag
+	// for every committed EntryConfigChange it applies without asking whether a
+	// LATER config change is still unapplied, so a catch-up batch containing an
+	// earlier change cleared it while one was genuinely outstanding, and nothing
+	// repaired it. The bound (confChangeIndex > processed) is a complete
+	// standalone test, raised by l.append on both the propose and the
+	// follower-append path; the boolean only ever contributed false negatives.
+	r.pendingConfigChange = r.hasConfigChangeToApply()
+
 	// Sanitize each entry before any state mutation. The leader assigns
 	// Term/Index but never inspected Type, so a follower-forwarded wire Propose
 	// could smuggle a reserved type into the log: an injected
@@ -2610,15 +2630,41 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	// is left as it was), and the refusal names the refused entries so a
 	// local proposer is completed with its own error. A forwarded proposer
 	// is not told: there is no reply message, and its caller sees its deadline.
+	//
+	// A membership change is refused the same way. Per PhD thesis 4.1 one
+	// change is in flight at a time: a change while one is pending, or a
+	// second change in the batch, is refused with ErrPendingConfigChange, and
+	// a change that fails membership validation with its own error. The
+	// Host API pre-validates on the node the client contacted, but a
+	// follower-forwarded Propose reaches this leader with no validation at
+	// all, and a differently-configured contact node may have validated
+	// against a laxer policy. This is the last gate before the change enters
+	// the log; the committed-replay path never re-checks (determinism), so
+	// anything admitted here is applied shard-wide. pendingConfigChange is
+	// armed only after the whole batch is judged, so a refused batch never
+	// leaves it stuck true.
 	entries := msg.Entries
 	var refused *ProposalEntriesRefusedError
+	foundCC := false
 	for i := range msg.Entries {
-		if err := r.proposedEntryError(&msg.Entries[i]); err != nil {
+		err := r.proposedEntryError(&msg.Entries[i])
+		if err == nil && msg.Entries[i].Type == proto.EntryConfigChange {
+			switch {
+			case r.pendingConfigChange || foundCC:
+				err = ErrPendingConfigChange
+			default:
+				err = r.validateProposedConfigChange(msg.Entries[i].Key, msg.Entries[i].Cmd)
+			}
+			if err == nil {
+				foundCC = true
+			}
+		}
+		if err != nil {
 			if refused == nil {
 				refused = &ProposalEntriesRefusedError{}
 				entries = append(make([]proto.Entry, 0, len(msg.Entries)-1), msg.Entries[:i]...)
 			}
-			refused.Refused = append(refused.Refused, RefusedEntry{Entry: msg.Entries[i], Err: err})
+			refused.Refused = append(refused.Refused, RefusedEntry{Entry: msg.Entries[i], Pos: i, Err: err})
 			continue
 		}
 		if refused != nil {
@@ -2640,48 +2686,6 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 
 	r.recordActivity()
 
-	// Re-evaluate the arming becomeLeader did. It is a CONSERVATIVE bound
-	// (see raftLog.confChangeIndex): on a restart every recovered entry is
-	// assumed to be a possible unapplied config change, and that assumption
-	// has to be released as the tail is applied — otherwise a leader elected
-	// straight after a restart would reject every membership change for the
-	// whole term. Re-reading the bound is O(1), so this runs unconditionally.
-	//
-	// UNCONDITIONALLY, not `if r.pendingConfigChange` — the guarded form could
-	// only ever RELAX the flag, never restore it. Peer.Commit clears the flag
-	// for every committed EntryConfigChange it applies without asking whether a
-	// LATER config change is still unapplied, so a catch-up batch containing an
-	// earlier change cleared it while one was genuinely outstanding, and nothing
-	// repaired it. The bound (confChangeIndex > processed) is a complete
-	// standalone test, raised by l.append on both the propose and the
-	// follower-append path; the boolean only ever contributed false negatives.
-	r.pendingConfigChange = r.hasConfigChangeToApply()
-
-	// Per PhD thesis 4.1: reject config change if one is already pending.
-	// Validate the entire batch before mutating state. If a batch contains
-	// two config changes, the first would set pendingConfigChange=true and
-	// the second would trigger rejection. Without this two-pass approach,
-	// the rejected batch would leave pendingConfigChange permanently stuck
-	// true, blocking all future config change proposals on this leader.
-	foundCC := false
-	for i := range entries {
-		if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
-			if r.pendingConfigChange || foundCC {
-				return ErrPendingConfigChange
-			}
-			// Leader-side membership validation before append. The Host API
-			// pre-validates on the node the client contacted, but a
-			// follower-forwarded Propose reaches this leader with no validation
-			// at all, and a differently-configured contact node may have
-			// validated against a laxer policy. This is the last gate before the
-			// change enters the log; the committed-replay path never re-checks
-			// (determinism), so anything admitted here is applied shard-wide.
-			if err := r.validateProposedConfigChange(entries[i].Key, entries[i].Cmd); err != nil {
-				return err
-			}
-			foundCC = true
-		}
-	}
 	// All entries validated — safe to mutate state.
 	if foundCC {
 		r.pendingConfigChange = true
@@ -2738,11 +2742,25 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 // client nothing: it never produces bytes that do not decode.
 func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) error {
 	var cc proto.ConfigChange
-	if _, err := cc.UnmarshalFrom(cmd); err != nil {
+	n, err := cc.UnmarshalFrom(cmd)
+	if err != nil {
 		slog.Warn("rejected config change with an undecodable payload at propose time",
 			"shard", r.shardID,
 			"replica", r.replicaID,
 			"error", err,
+		)
+		return ErrConfigChangeUnmarshal
+	}
+	// The whole command must be the encoding. proposedEntryError exempts a
+	// membership change from the application payload limit because its
+	// fields are bounded, and Raft appends the entire Cmd: bytes past the
+	// decoded change would enter the log unchecked, up to the wire ceiling.
+	if n != len(cmd) {
+		slog.Warn("rejected config change with trailing bytes at propose time",
+			"shard", r.shardID,
+			"replica", r.replicaID,
+			"decoded", n,
+			"length", len(cmd),
 		)
 		return ErrConfigChangeUnmarshal
 	}
