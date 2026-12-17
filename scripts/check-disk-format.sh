@@ -40,6 +40,7 @@ fixtures=(
 	pkg/logdb/waldb/testdata/golden/chunk.bin
 	pkg/logdb/waldb/testdata/golden/record-entries.bin
 	pkg/logdb/waldb/testdata/golden/record-state.bin
+	pkg/logdb/waldb/testdata/golden/record-state-loghold.bin
 	pkg/logdb/waldb/testdata/golden/record-snapshot.bin
 	pkg/logdb/waldb/testdata/golden/record-bootstrap.bin
 	pkg/logdb/waldb/testdata/golden/record-compact.bin
