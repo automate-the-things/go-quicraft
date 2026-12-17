@@ -105,3 +105,29 @@ func TestCRLReload_EnforcingMarksNotCurrentAtFirstFailure(t *testing.T) {
 		t.Fatal("the set stayed current while a later file was read after a failure")
 	}
 }
+
+// TestCRLReload_CurrencyJudgedAfterLastRead pins that the time a reload
+// judges a CRL's validity by is taken once the last file read has
+// returned: a CRL that passes its NextUpdate while it is being read makes
+// the reload fail and leaves the set not current.
+func TestCRLReload_CurrencyJudgedAfterLastRead(t *testing.T) {
+	ca := newTestCA(t)
+	expiresAt := time.Now().Add(3 * time.Second)
+	data := ca.createCRLWithWindow(t, time.Now().Add(-time.Hour), expiresAt.Add(-revocationClockSkew))
+	path := writeCRLFile(t, t.TempDir(), "ca.crl", data)
+	// The read returns only once the CRL is past its NextUpdate.
+	readCRL := func(p string) ([]byte, error) {
+		time.Sleep(time.Until(expiresAt) + 50*time.Millisecond)
+		return os.ReadFile(p)
+	}
+	c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{path}, ReadCRLFile: readCRL}, ca.cert)
+
+	err := c.ReloadCRLs()
+	var expired *CRLExpiredError
+	if !errors.As(err, &expired) || expired.Path != path {
+		t.Fatalf("ReloadCRLs = %v, want CRLExpiredError for %q", err, path)
+	}
+	if crlCurrentNow(c) {
+		t.Fatal("a CRL past its NextUpdate when its read returned left the set current")
+	}
+}

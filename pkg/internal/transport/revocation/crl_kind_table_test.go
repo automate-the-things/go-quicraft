@@ -138,6 +138,16 @@ func TestCRLKind_CoverageAndEntries(t *testing.T) {
 			},
 			covered: false, kept: true, earlierKept: true,
 		},
+		{
+			// A CRL begin marker that does not start a line is text, as
+			// in the PEM rule; the complete CRL after it is taken.
+			name: "marker_mid_line",
+			crl: func(t *testing.T, ca *testCA) []byte {
+				good := buildCRL(t, ca, x509.RevocationList{RevokedCertificateEntries: listed(), Number: big.NewInt(2)})
+				return append([]byte("note: -----BEGIN X509 CRL-----\n"), good...)
+			},
+			covered: true, kept: true, earlierKept: false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ca := newTestCA(t)
