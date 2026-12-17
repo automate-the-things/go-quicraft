@@ -471,9 +471,25 @@ finally:
 
 # ------------------------------------------------------------------ W1-W6 ----
 
+def load_ci():
+    """ci.yml, parsed. LOCAL (go-quicraft #1512): with no PyYAML on the host
+    the workflow is read from CI_WORKFLOW_JSON, the same file parsed by the Go
+    caller (test/buildgates TestRunnerTemplateScripts); with neither, the
+    ImportError still fails the run."""
+    try:
+        import yaml  # the runner's PyYAML, as the other wiring tests
+    except ImportError:
+        path = os.environ.get("CI_WORKFLOW_JSON")
+        if not path:
+            raise
+        with open(path) as f:
+            return json.load(f)
+    with open(CI) as f:
+        return yaml.safe_load(f)
+
+
 def wiring():
-    import yaml  # the runner's PyYAML, as the other wiring tests
-    wf = yaml.safe_load(open(CI))
+    wf = load_ci()
     jobs = wf["jobs"]
     text = open(CI).read()
     for j in _D["selector_jobs"]:
@@ -546,8 +562,7 @@ def wiring():
 
 
 def step_run(job, name):
-    import yaml
-    wf = yaml.safe_load(open(CI))
+    wf = load_ci()
     for st in wf["jobs"][job]["steps"]:
         if st.get("name") == name:
             return st["run"]
