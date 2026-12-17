@@ -325,7 +325,6 @@ func requireStepPassesAlpha(t *testing.T, script string) {
 	}
 }
 
-
 // requireStepPassesBeforeTheWipe runs release.yml's upgrade step script for
 // v1.0.0-rc.2 and v1.0.0-rc.1 with the earlier candidates v1.0.0-rc.1 and
 // v0.9.4 tagged (#1512): a target at or before v1.0.0-rc.2 has no base line,

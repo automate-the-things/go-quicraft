@@ -1,21 +1,27 @@
 #!/usr/bin/env bash
-# previous-candidate.sh <tag> [<commit>]: prints the release candidate a
-# release of <tag> upgrades from, in make release-candidate's upgrade gate
-# and in release.yml's upgrade job (#1512): the newest vX.Y.Z-rc.N tag that
-# orders below <tag> and is at another commit. Plain vX.Y.Z and vX.Y.Z-alpha
-# tags are never chosen; <tag> itself may be of any of the three kinds.
+# previous-candidate.sh <tag> [<commit>]: prints the base line a release of
+# <tag> upgrades from, in make release-candidate's upgrade gate and in
+# release.yml's upgrade job (#1512): the newest release tag that orders below
+# <tag>, is not an alpha (a vX.Y.Z-rc.N candidate or a vX.Y.Z final) and is at
+# another commit. v1.0.1 upgrades from v1.0.0, v1.0.0 from its last candidate,
+# v1.0.0-rc.3 from v1.0.0-rc.2.
 #
 # Order is semver precedence on the numeric key, never on tag text:
-# vX.Y.Z-alpha < vX.Y.Z-rc.N < vX.Y.Z, and rc.9 < rc.10. So the previous
-# candidate of v1.2.0-rc.3 is v1.2.0-rc.2 (or an older rc if rc.2 is at the
-# same commit), of v1.2.0 it is the newest v1.2.0-rc.N, and of v1.2.0-alpha
-# it is the newest v1.1.x-rc.N. When the tag <tag> does not exist yet (make
-# release-candidate runs the gate before it makes the tag), <commit> is
-# where it will be. No such tag fails: the gate never skips.
+# vX.Y.Z-alpha < vX.Y.Z-rc.N < vX.Y.Z, and rc.9 < rc.10. When the tag <tag>
+# does not exist yet (make release-candidate runs the gate before it makes
+# the tag), <commit> is where it will be.
 #
-# A malformed tag is refused, never compared or skipped: an rc-shaped tag
-# that does not peel to a commit (a tag on a tree or blob), or <tag> or an
-# rc-shaped tag with a numeric field longer than nine digits, exits non-zero
+# Two kinds of target have no base line: a target at or before v1.0.0-rc.2,
+# because data directories written up to v1.0.0-rc.1 are wiped, not upgraded
+# (docs/compatibility/architecture.md, the disk-format line), and an alpha,
+# because the alpha line does not support rolling upgrades. For those the
+# script says so on stderr, prints nothing and exits 0. A tag before
+# v1.0.0-rc.2 is never a base line either. Any other target with no base line
+# fails: the gate never skips.
+#
+# A malformed tag is refused, never compared or skipped: a candidate- or
+# final-shaped tag that does not peel to a commit (a tag on a tree or blob),
+# or <tag> or a candidate- or final-shaped tag with a numeric field longer than nine digits, exits non-zero
 # with an error naming it.
 #
 # PREVIOUS_CANDIDATE_TAGS names the ref namespace the tags are read from
@@ -63,6 +69,11 @@ key() {
 	printf '%09d %09d %09d %d %09d\n' "$((10#${BASH_REMATCH[1]}))" "$((10#${BASH_REMATCH[2]}))" "$((10#${BASH_REMATCH[3]}))" "$kind" "$((10#$n))"
 }
 
+# The wipe boundary: nothing at or before it has a base line, and nothing
+# before it is one.
+wipe=v1.0.0-rc.2
+floor=$(key "$wipe" r)
+
 want=$(key "$tag" apr) || exit 1
 [ -n "$want" ] || fail "$tag is not a release tag (vX.Y.Z, vX.Y.Z-rc.N or vX.Y.Z-alpha)"
 if git rev-parse -q --verify "$ns/$tag" >/dev/null 2>&1; then
@@ -72,17 +83,28 @@ else
 	at=$(git rev-parse -q --verify "$2^{commit}" 2>/dev/null) || fail "no tag $tag here and no commit $2"
 fi
 
+read -r _ _ _ wantkind _ <<<"$want"
+if [ "$wantkind" = 0 ]; then
+	echo "test/upgrade/previous-candidate.sh: $tag has no base line: the alpha line does not support rolling upgrades, so there is no upgrade to test" >&2
+	exit 0
+fi
+if ! [[ $want > $floor ]]; then
+	echo "test/upgrade/previous-candidate.sh: $tag has no base line: it is at or before $wipe, and data directories written before $wipe are wiped, not upgraded (docs/compatibility/architecture.md), so there is no upgrade to test" >&2
+	exit 0
+fi
+
 best= bestkey=
 for cand in $(git for-each-ref --format='%(refname)' "$ns/"); do
 	cand=${cand#"$ns/"}
-	k=$(key "$cand" r) || exit 1
+	k=$(key "$cand" rp) || exit 1
 	[ -n "$k" ] || continue
 	c=$(git rev-parse -q --verify "$ns/$cand^{commit}" 2>/dev/null) || fail "tag $cand does not peel to a commit; refusing it"
 	[[ $k < $want ]] || continue
+	[[ $k < $floor ]] && continue
 	[ "$c" != "$at" ] || continue
 	if [ -z "$best" ] || [[ $k > $bestkey ]]; then
 		best=$cand bestkey=$k
 	fi
 done
-[ -n "$best" ] || fail "no vX.Y.Z-rc.N tag orders below $tag at another commit; fetch the tags (fetch-depth: 0)"
+[ -n "$best" ] || fail "no base line for $tag: no vX.Y.Z-rc.N or vX.Y.Z tag from $wipe on orders below it at another commit; fetch the tags (fetch-depth: 0)"
 echo "$best"

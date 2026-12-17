@@ -2419,9 +2419,12 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 # VERSION or pushes anything. test/upgrade/previous-candidate.sh picks the
 # release to upgrade from among the release remote's tags as release-wire-gate
 # fetched them into refs/release-baseline/ (PREVIOUS_CANDIDATE_TAGS), never a
-# local-only tag: the newest vX.Y.Z-rc.N tag ordering below $$REL_VERSION at a
-# commit other than HEAD. No earlier tag, or a failing upgrade test, refuses;
-# nothing skips the gate. release.yml's upgrade job runs the same test again
+# local-only tag: the base line, the newest release tag that is not an alpha
+# ordering below $$REL_VERSION at a commit other than HEAD. A $$REL_VERSION at
+# or before v1.0.0-rc.2 has no base line (the disk formats' wipe boundary,
+# docs/compatibility/architecture.md): the selector says so, and the gate
+# records the commit and passes without the test. Any other $$REL_VERSION with
+# no base line, or a failing upgrade test, refuses. release.yml's upgrade job runs the same test again
 # before Publish. An empty or unresolved $$REL_REMOTE, or a $$REL_VERSION not
 # of the target's form, is left to release-body, which refuses it.
 #
@@ -2445,7 +2448,8 @@ release-upgrade-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_R
 	tested_file="$$(git rev-parse --git-path quicraft-release-upgrade-tested)" && rm -f "$$tested_file" || { echo "ERROR: could not clear the upgrade gate's record of the tested commit. Nothing has been written."; exit 1; }; \
 	test "$$(git rev-parse --abbrev-ref HEAD)" = main && test -z "$$(git status --porcelain)" || { echo "ERROR: the upgrade test runs on a clean main, the commit the release publishes; you are on $$(git rev-parse --abbrev-ref HEAD) or the working tree is not clean. Nothing has been written."; exit 1; }; \
 	tested="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" || { echo "ERROR: could not resolve main before the upgrade test. Nothing has been written."; exit 1; }; \
-	from="$$(PREVIOUS_CANDIDATE_TAGS=refs/release-baseline bash test/upgrade/previous-candidate.sh "$$REL_VERSION" HEAD)" || { echo "ERROR: could not choose the release to upgrade from: $$REL_REMOTE advertises no release tag ordering below $$REL_VERSION at a commit other than HEAD. Refusing to continue: the upgrade test never skips. Nothing has been written."; exit 1; }; \
+	from="$$(PREVIOUS_CANDIDATE_TAGS=refs/release-baseline bash test/upgrade/previous-candidate.sh "$$REL_VERSION" HEAD)" || { echo "ERROR: could not choose the release to upgrade from: $$REL_REMOTE advertises no base line for $$REL_VERSION (a candidate or final from v1.0.0-rc.2 on, ordering below it, at a commit other than HEAD). Refusing to continue: the upgrade test never skips. Nothing has been written."; exit 1; }; \
+	if test -z "$$from"; then echo "release-upgrade-gate: $$REL_VERSION has no base line, so there is no upgrade to test; recording main ($$tested)"; printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; exit 0; fi; \
 	test -f "$$REL_SIGNERS" && test -r "$$REL_SIGNERS" || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the allowed-signers file $$REL_SIGNERS is missing or unreadable. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	tagobj="$$(git rev-parse --verify -q "refs/release-baseline/$$from")" && test "$$(git cat-file -t "$$tagobj")" = tag || { echo "ERROR: could not authenticate the release to upgrade from, $$from: $$REL_REMOTE's tag is not an annotated tag object, so it carries no signature. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	git cat-file tag "$$tagobj" | awk -v n="tag $$from" 'NR == 2 { b = ($$0 == "type commit") } NR == 3 { c = ($$0 == n) } END { exit !(b && c) }' || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the tag object $$tagobj is not a tag of a commit named $$from. Refusing to build or run it. Nothing has been written."; exit 1; }; \
