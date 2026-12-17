@@ -917,7 +917,20 @@ func (l *raftLog) isUpToDate(lastIndex, lastTerm uint64) (upToDate, readable boo
 // detection encounters a compacted or unavailable entry, returns the error
 // so the caller can drop the message (the leader will retransmit).
 func (l *raftLog) tryAppend(prevLogIndex, prevLogTerm uint64, ents []proto.Entry) (lastIndex uint64, ok bool, truncated bool, err error) {
-	if !l.matchTerm(prevLogIndex, prevLogTerm) {
+	// The previous entry's term is read once. Above the end of the log there
+	// is no entry, and a compacted entry sits at or below the commit index:
+	// both are an ordinary rejection. Inside the log, a term that cannot be
+	// read proves neither a match nor a mismatch, so it is neither
+	// acknowledged nor rejected: the error is returned, handleAppend drops
+	// the message without an answer and the leader retries.
+	prevTerm, err := l.term(prevLogIndex)
+	if err != nil {
+		if prevLogIndex > l.lastIndex() || errors.Is(err, logdb.ErrCompacted) {
+			return 0, false, false, nil
+		}
+		return 0, false, false, err
+	}
+	if prevTerm != prevLogTerm {
 		return 0, false, false, nil
 	}
 	// Reject non-contiguous batches before any log mutation: the offset
@@ -1173,8 +1186,6 @@ func (l *raftLog) takeReplaced() uint64 {
 // a transient artifact (e.g., stale retransmission after leader change
 // within the same inbox drain batch, or a concurrent term cache miss)
 // and must not be treated as a real conflict.
-//
-//nolint:unparam // Error is always nil but signature kept for consistency with tryAppend
 func (l *raftLog) getConflictIndex(entries []proto.Entry) (uint64, error) {
 	for i := range entries {
 		// Committed entries cannot conflict. The Raft safety property
@@ -1191,10 +1202,17 @@ func (l *raftLog) getConflictIndex(entries []proto.Entry) (uint64, error) {
 				// persisted, so it cannot conflict. Skip it.
 				continue
 			}
-			// logdb.ErrUnavailable: entry is beyond our log. This is the
-			// first genuinely new entry that needs to be appended.
-			// Report it as a conflict so tryAppend appends from here.
-			return entries[i].Index, nil
+			if entries[i].Index > l.lastIndex() {
+				// Entry is beyond our log. This is the first genuinely new
+				// entry that needs to be appended. Report it as a conflict
+				// so tryAppend appends from here.
+				return entries[i].Index, nil
+			}
+			// Inside the log, a term that cannot be read proves no
+			// conflict: truncating here could drop entries already
+			// acknowledged. Return the error; handleAppend drops the
+			// message without an answer and the leader retries.
+			return 0, err
 		}
 		if t != entries[i].Term {
 			return entries[i].Index, nil

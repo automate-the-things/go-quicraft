@@ -1378,6 +1378,135 @@ func TestServeLeaderExec_AnswersFromItsOwnReplicaID(t *testing.T) {
 	}
 }
 
+// TestServeLeaderExec_HoldsRequestToItsOwnPayloadLimit: the leader holds a
+// remote request to its own payload limit, whatever limit the caller has. A
+// request one byte over is answered with the entry-too-large result and not
+// executed; one exactly at the limit is served.
+func TestServeLeaderExec_HoldsRequestToItsOwnPayloadLimit(t *testing.T) {
+	const limit = 1024
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"one byte over", limit + 1},
+		{"at limit", limit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newExecCluster(t)
+			var ran atomic.Int32
+			err := c.hosts[1].RegisterLeaderHandler(execShard, func(context.Context, uint64, []byte) ([]byte, error) {
+				ran.Add(1)
+				return []byte("ok"), nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.elect(1, 5, 1, 2, 3)
+			c.hosts[1].serveLeaderExec(&proto.Message{Type: proto.LeaderExec, ShardID: execShard, From: 2, To: 1,
+				Term: 5, Hint: 3, Entries: []proto.Entry{{Cmd: make([]byte, tc.size)}}})
+			m := c.expect(proto.LeaderExecResp, 1, 2, 5)
+			if tc.size > limit {
+				// A refusal that says nothing ran: not the handler-failed
+				// status, whose public error reports an execution.
+				if !m.Reject || m.Hint != 3 || len(m.Entries) != 1 || m.LogIndex != leaderExecTooLarge {
+					t.Fatalf("answer Reject %v status %d Hint %d entries %d, want a size refusal",
+						m.Reject, m.LogIndex, m.Hint, len(m.Entries))
+				}
+				verdict, known := leaderExecVerdicts[m.LogIndex]
+				if !known || verdict.fail == nil {
+					t.Fatalf("status %d is not a terminal refusal", m.LogIndex)
+				}
+				err := verdict.fail(execShard, 1, 5, m.Entries[0].Cmd)
+				var tooLarge *EntryTooLargeError
+				if !errors.As(err, &tooLarge) || tooLarge.Size != uint64(tc.size) || tooLarge.MaxSize != limit {
+					t.Fatalf("refusal = %#v, want *EntryTooLargeError{%d, %d}", err, tc.size, limit)
+				}
+				var failed *LeaderHandlerError
+				if errors.As(err, &failed) {
+					t.Fatalf("refusal = %#v, a *LeaderHandlerError reports an execution", err)
+				}
+				if n := ran.Load(); n != 0 {
+					t.Fatalf("handler ran %d times, want 0", n)
+				}
+				return
+			}
+			if m.Reject || m.Hint != 3 || len(m.Entries) != 1 || string(m.Entries[0].Cmd) != "ok" {
+				t.Fatalf("answer Reject %v status %d Hint %d, want served", m.Reject, m.LogIndex, m.Hint)
+			}
+			if n := ran.Load(); n != 1 {
+				t.Fatalf("handler ran %d times, want 1", n)
+			}
+		})
+	}
+}
+
+// setExecLimit sets replica id's payload limit for the shard.
+func (c *execCluster) setExecLimit(id, maxEntry uint64) {
+	c.t.Helper()
+	v, ok := c.hosts[id].nodes.Load(execShard)
+	if !ok {
+		c.t.Fatalf("replica %d holds no shard %d", id, execShard)
+	}
+	v.(*nodeState).cfg.MaxEntrySize = maxEntry
+}
+
+// TestExecuteOnLeader_LeaderPayloadLimitRefusalSaysNothingRan: a request
+// that fits the caller's limit but not the leader's reaches the caller as
+// *EntryTooLargeError naming the leader's limit, not as a handler failure,
+// and the handler never runs.
+func TestExecuteOnLeader_LeaderPayloadLimitRefusalSaysNothingRan(t *testing.T) {
+	c := newExecCluster(t)
+	c.serve(nil)
+	c.setExecLimit(2, 4096)
+	c.elect(1, 5, 1, 2, 3)
+
+	req := strings.Repeat("r", 1025)
+	res := c.execute(context.Background(), 2, req)
+	c.deliver(c.expect(proto.LeaderExec, 2, 1, 5))
+	c.deliver(c.expect(proto.LeaderExecResp, 1, 2, 5))
+	err := c.result(res).err
+	var tooLarge *EntryTooLargeError
+	if !errors.As(err, &tooLarge) || tooLarge.Size != 1025 || tooLarge.MaxSize != 1024 {
+		t.Fatalf("err = %#v, want *EntryTooLargeError{1025, 1024}", err)
+	}
+	var failed *LeaderHandlerError
+	if errors.As(err, &failed) {
+		t.Fatalf("err = %#v, a *LeaderHandlerError reports an execution", err)
+	}
+	c.wantRuns(map[uint64][]uint64{})
+}
+
+// TestExecuteOnLeader_FormerLeaderWithSmallerLimitDoesNotEndTheRequest: the
+// caller's view still names a former leader whose payload limit is smaller
+// than the request. The former leader answers as not leading, before judging
+// the size, and the caller takes the request to the current leader, whose
+// limit it fits.
+func TestExecuteOnLeader_FormerLeaderWithSmallerLimitDoesNotEndTheRequest(t *testing.T) {
+	c := newExecCluster(t)
+	c.serve(nil)
+	c.setExecLimit(2, 4096)
+	c.setExecLimit(3, 4096)
+	c.elect(1, 5, 1, 2, 3)
+	c.raft(1, 3, 6)
+
+	req := strings.Repeat("r", 1025)
+	res := c.execute(context.Background(), 2, req)
+	c.deliver(c.expect(proto.LeaderExec, 2, 1, 5))
+	refusal := c.expect(proto.LeaderExecResp, 1, 2, 5)
+	if !refusal.Reject || refusal.LogIndex != leaderExecNotLeader {
+		t.Fatalf("former leader answered Reject %v status %d, want status %d",
+			refusal.Reject, refusal.LogIndex, leaderExecNotLeader)
+	}
+	c.deliver(refusal)
+	c.wantRuns(map[uint64][]uint64{})
+
+	c.elect(3, 6, 2, 3)
+	c.deliver(c.expect(proto.LeaderExec, 2, 3, 6))
+	c.deliver(c.expect(proto.LeaderExecResp, 3, 2, 6))
+	wantReply(t, c.result(res), "3@6:"+req)
+	c.wantRuns(map[uint64][]uint64{6: {3}})
+}
+
 // TestCompleteLeaderExec_AcceptsOnlyTheAnswerItAskedFor: an answer must come
 // from the replica the attempt went to, for its shard and term; it completes
 // the attempt once; an unknown refusal status is taken as "may have run".

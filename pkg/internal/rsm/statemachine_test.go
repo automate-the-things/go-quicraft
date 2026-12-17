@@ -1295,6 +1295,78 @@ func TestApply_AllocationTracking(t *testing.T) {
 	})
 }
 
+// failAfterSM is aliasingSM whose Update fails once it has been called ok
+// times.
+type failAfterSM struct {
+	aliasingSM
+	ok    int
+	calls int
+}
+
+func (f *failAfterSM) Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error {
+	f.calls++
+	if f.calls > f.ok {
+		return errors.New("update failed")
+	}
+	return f.aliasingSM.Update(ctx, entries, results)
+}
+
+// TestApply_ScratchBuffersReleaseCommands checks that the reused scratch
+// buffers hold no reference to a command or a result once Apply returns,
+// whether Update succeeded or failed. A retained reference would keep an
+// applied part's decoded payloads alive while the engine decodes the next
+// part of a batch, past its decoded-payload bound.
+func TestApply_ScratchBuffersReleaseCommands(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		zeroCopy bool
+		ok       int
+	}{
+		{"copy", false, 2},
+		{"zero copy", true, 2},
+		{"update error", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := &failAfterSM{ok: tc.ok}
+			createFn := sm.NewCreateFunc(func(shardID, replicaID uint64) sm.StateMachine {
+				return user
+			})
+			rsm, err := NewStateMachine(1, 1, createFn, t.TempDir(), testPolicy(100, 100, 0), nil, tc.zeroCopy)
+			if err != nil {
+				t.Fatalf("NewStateMachine = %v", err)
+			}
+			defer rsm.Close()
+
+			// The first Apply grows the scratch buffers; the second reuses
+			// them, and fails in the update error case.
+			var entries []proto.Entry
+			for call := 1; call <= 2; call++ {
+				entries = make([]proto.Entry, 8)
+				for i := range entries {
+					entries[i] = proto.Entry{Index: uint64(8*(call-1) + i + 1), Cmd: makeCmd("k", "v")}
+				}
+				err = rsm.Apply(entries, make([]sm.Result, len(entries)))
+				if wantErr := call > tc.ok; (err != nil) != wantErr {
+					t.Fatalf("Apply %d = %v, want error %v", call, err, wantErr)
+				}
+			}
+			if cap(rsm.smEntryBuf) < len(entries) {
+				t.Fatalf("smEntryBuf cap = %d, want >= %d", cap(rsm.smEntryBuf), len(entries))
+			}
+			for i, e := range rsm.smEntryBuf[:cap(rsm.smEntryBuf)] {
+				if e.Cmd != nil {
+					t.Fatalf("smEntryBuf[%d] still references its command", i)
+				}
+			}
+			for i, r := range rsm.smResultBuf[:cap(rsm.smResultBuf)] {
+				if r.Data != nil {
+					t.Fatalf("smResultBuf[%d] still references its result data", i)
+				}
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Config change entries - recognized by type but not processed as session ops
 // ---------------------------------------------------------------------------
