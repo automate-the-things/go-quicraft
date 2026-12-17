@@ -10178,6 +10178,12 @@ func (h *Host) importStoreSnapshotTerm(shardID, replicaID, term uint64) error {
 	return h.logdb.SaveState([]logdb.Update{{ShardID: shardID, ReplicaID: replicaID, State: state}})
 }
 
+// importTermHeadroom is how many terms an imported snapshot's term must stay
+// below proto.MaxTerm. raft.step refuses a message at or above proto.MaxTerm,
+// so a replica that imports a snapshot must keep room to campaign many times
+// (each campaign takes a new term) before it reaches that bound.
+const importTermHeadroom = 1 << 20
+
 // checkImportSnapshotRecordable refuses, before the import writes anything,
 // a snapshot the log store's SaveSnapshot would refuse: a position at or
 // above proto.MaxLogIndex / proto.MaxTerm, or a membership map larger than
@@ -10186,20 +10192,21 @@ func (h *Host) importStoreSnapshotTerm(shardID, replicaID, term uint64) error {
 // second write would leave the first in place: a stored term the replica
 // cannot start with. term is the term the import records (already floored).
 //
-// It also refuses a term with no usable successor. proto.MaxTerm is the bound
-// raft.step checks (raft's maxAdoptableTerm): a campaign from proto.MaxTerm-1
-// reaches it and every peer drops it, so a replica that stores that term can
-// never elect again. The log store would record such a snapshot; the import
-// does not. The retry of a recorded import passes through here too, before it
-// writes the term.
+// It also refuses a term within importTermHeadroom of proto.MaxTerm, the bound
+// raft.step checks (raft's maxAdoptableTerm): a replica that stored such a
+// term would have too few campaigns left before every peer drops its
+// messages. The log store would record such a snapshot; the import does not.
+// The retry of a recorded import passes through here too, before it writes
+// the term.
 func checkImportSnapshotRecordable(shardID, replicaID, index, term uint64, m proto.Membership) error {
 	if err := (&proto.Snapshot{Index: index, Term: term}).CheckBounds(); err != nil {
 		return &SnapshotArtifactError{Reason: "snapshot position out of range", Err: err}
 	}
-	if term >= proto.MaxTerm-1 {
+	if term >= proto.MaxTerm-importTermHeadroom {
 		return &SnapshotArtifactError{
-			Reason: fmt.Sprintf("snapshot term %d has no term a replica can campaign from "+
-				"(campaign terms stop below %d)", term, proto.MaxTerm),
+			Reason: fmt.Sprintf("snapshot term %d leaves fewer than %d campaign terms "+
+				"before %d; an import accepts a term below %d", term, importTermHeadroom,
+				proto.MaxTerm, proto.MaxTerm-importTermHeadroom),
 			Err: proto.ErrTermOutOfRange,
 		}
 	}

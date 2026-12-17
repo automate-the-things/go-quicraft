@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"reflect"
 	"slices"
 	"sync"
 	"testing"
@@ -422,6 +423,8 @@ func TestImportSnapshot_RefusedImportLeavesTheStoredState(t *testing.T) {
 		// The replica could adopt this term but never campaign from it: its
 		// successor is the bound raft.step refuses.
 		{"term without a successor", func(hd *snapshotArtifactHeader) { hd.Term = proto.MaxTerm - 1 }, proto.ErrTermOutOfRange},
+		// The first term without the headroom a replica needs to campaign.
+		{"term at the import limit", func(hd *snapshotArtifactHeader) { hd.Term = proto.MaxTerm - importTermHeadroom }, proto.ErrTermOutOfRange},
 		{"index at the bound", func(hd *snapshotArtifactHeader) { hd.Index = proto.MaxLogIndex }, proto.ErrLogIndexOutOfRange},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -455,6 +458,39 @@ func TestImportSnapshot_RefusedImportLeavesTheStoredState(t *testing.T) {
 		t.Fatalf("recorded snapshot at %d/%d, want %d/%d", ss.Index, ss.Term, hdr.Index, artifactTerm)
 	}
 	importTermStartAlone(t, h, shardID)
+}
+
+// TestImportSnapshot_AcceptsATermJustBelowTheImportLimit checks the other side
+// of the import term limit: a snapshot whose term is one below
+// proto.MaxTerm-importTermHeadroom is imported, and the replica stores that
+// term.
+func TestImportSnapshot_AcceptsATermJustBelowTheImportLimit(t *testing.T) {
+	const shardID uint64 = 45
+	const term = proto.MaxTerm - importTermHeadroom - 1
+	artifact, _ := exportHighTermSnapshot(t, shardID)
+	good := reheaderArtifact(t, artifact, func(hd *snapshotArtifactHeader) { hd.Term = term })
+	hdr, _, err := readSnapshotArtifactHeader(bytes.NewReader(good))
+	if err != nil {
+		t.Fatalf("readSnapshotArtifactHeader: %v", err)
+	}
+
+	h, db, _ := openImportTermWALHost(t, testHostConfig(t))
+	importTermStartAlone(t, h, shardID)
+	importTermStopAlone(t, h, shardID)
+
+	if err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(good)); err != nil {
+		t.Fatalf("ImportSnapshot (term %d, one below the limit): %v", term, err)
+	}
+	ss, err := db.GetSnapshot(shardID, 1)
+	if err != nil {
+		t.Fatalf("GetSnapshot after the import: %v", err)
+	}
+	if ss.Index != hdr.Index || ss.Term != term {
+		t.Fatalf("recorded snapshot at %d/%d, want %d/%d", ss.Index, ss.Term, hdr.Index, term)
+	}
+	if st := importTermReadState(t, db, shardID); st.Term != term {
+		t.Fatalf("stored term after the import is %d, want the snapshot's %d", st.Term, term)
+	}
 }
 
 // TestImportSnapshot_CrashBetweenTheTwoWritesOnTheWALStore walks a crash
@@ -562,12 +598,44 @@ func TestImportSnapshot_RecordedRetryRefusesATermWithoutASuccessor(t *testing.T)
 		t.Fatalf("SaveSnapshot (seed): %v", err)
 	}
 
+	readLog := func() (uint64, uint64, []logdb.Entry) {
+		t.Helper()
+		first, count, err := db.EntryRange(shardID, 1)
+		if err != nil {
+			t.Fatalf("EntryRange: %v", err)
+		}
+		if count == 0 {
+			return first, count, nil
+		}
+		entries, _, err := db.IterateEntries(nil, 0, shardID, 1, first, first+count, math.MaxUint64)
+		if err != nil {
+			t.Fatalf("IterateEntries: %v", err)
+		}
+		return first, count, entries
+	}
+	seededMarker := bad[len(bad)-snapshotArtifactTrailerSize:]
+
 	before := importTermReadState(t, db, shardID)
+	firstBefore, countBefore, entriesBefore := readLog()
+	if countBefore == 0 {
+		t.Fatal("the replica's log is empty before the retry: the log check would prove nothing")
+	}
 	if err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(bad)); !errors.Is(err, proto.ErrTermOutOfRange) {
 		t.Fatalf("ImportSnapshot (recorded retry) = %v, want %v", err, proto.ErrTermOutOfRange)
 	}
 	if after := importTermReadState(t, db, shardID); after != before {
 		t.Fatalf("the refused retry changed the stored hard state from %+v to %+v", before, after)
+	}
+	if pending, err := readImportFloorPending(h.snapshotFsys(), dir); err != nil || !bytes.Equal(pending, seededMarker) {
+		t.Fatalf("floor marker after the refused retry = %x, %v; want the seeded %x", pending, err, seededMarker)
+	}
+	firstAfter, countAfter, entriesAfter := readLog()
+	if firstAfter != firstBefore || countAfter != countBefore {
+		t.Fatalf("the refused retry changed the log range from (first %d, count %d) to (first %d, count %d)",
+			firstBefore, countBefore, firstAfter, countAfter)
+	}
+	if !reflect.DeepEqual(entriesAfter, entriesBefore) {
+		t.Fatalf("the refused retry changed the log entries from %+v to %+v", entriesBefore, entriesAfter)
 	}
 }
 
