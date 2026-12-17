@@ -940,7 +940,10 @@ func holdCut(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold
 // pickFollower waits for a leader and returns a live non-leader node below n,
 // chosen by draw, a value the case drew from its seed before observing the
 // cluster, so the number of draws does not depend on what it observed.
-// waitForJoin waits until the node added at idx runs the shard.
+// waitForJoin waits until the node added at idx runs the shard and has
+// applied cutMargin entries committed after it joined: the window of the
+// change spans operations the new membership committed, not only the
+// configuration change itself.
 func waitForJoin(t *testing.T, c *testCluster, shardID uint64, idx int) {
 	t.Helper()
 	waitForCondition(t, failoverTimeout, "new node joins", func() bool {
@@ -949,6 +952,28 @@ func waitForJoin(t *testing.T, c *testCluster, shardID uint64, idx int) {
 		c.hostsMu.RUnlock()
 		_, err := h.ShardInfo(shardID)
 		return err == nil
+	})
+	commitsPast(t, c, shardID, func() int { return idx })
+}
+
+// commitsPast waits until the node at returns has applied cutMargin
+// entries past the highest index any live node had applied when it was
+// called. The membership phases end with it so their windows hold the
+// operations the changed membership served.
+func commitsPast(t *testing.T, c *testCluster, shardID uint64, at func() int) {
+	t.Helper()
+	c.hostsMu.RLock()
+	n := len(c.hosts)
+	c.hostsMu.RUnlock()
+	var base uint64
+	for i := range n {
+		if !c.stopped[i].Load() {
+			base = max(base, shardApplied(c, i, shardID))
+		}
+	}
+	waitForCondition(t, 60*time.Second, "the changed membership commits past the change", func() bool {
+		i := at()
+		return i >= 0 && shardApplied(c, i, shardID) > base+cutMargin
 	})
 }
 
@@ -1135,6 +1160,7 @@ func TestFaults_MembershipChurn(t *testing.T) {
 	end = w.phase(fmt.Sprintf("remove node[%d]", removeIdx), nil, nil)
 	cluster.removeNode(removeIdx, shardID)
 	cluster.waitForClusterLeader(shardID, failoverTimeout)
+	commitsPast(t, cluster, shardID, func() int { return cluster.findLeader(shardID) })
 	end()
 
 	w.stop(testDur, lossyLinks)
@@ -1303,6 +1329,7 @@ func TestFaults_AllAtOnce(t *testing.T) {
 	end = w.phase(fmt.Sprintf("remove node[%d]", removeIdx), nil, nil)
 	cluster.removeNode(removeIdx, shardID)
 	cluster.waitForClusterLeader(shardID, failoverTimeout)
+	commitsPast(t, cluster, shardID, func() int { return cluster.findLeader(shardID) })
 	end()
 
 	// The link jitter must have reordered what a receiver got, as in
