@@ -113,3 +113,37 @@ func TestFoldRetry_HeartbeatFoldsAfterAFailedRead(t *testing.T) {
 		t.Fatalf("a heartbeat with the fold caught up made %d reads, want 0", lr.reads)
 	}
 }
+
+// TestFoldRetry_RequestFoldsOnceAtTheNextTick pins the snapshot pool's path: a
+// refused save asks for a fold, and the next Tick reads once, whatever the
+// store answers. Without a request a Tick reads nothing.
+func TestFoldRetry_RequestFoldsOnceAtTheNextTick(t *testing.T) {
+	quietLogs(t)
+	p, lr := foldBehindPeer(t)
+
+	lr.reads = 0
+	p.Tick()
+	if lr.reads != 0 {
+		t.Fatalf("a Tick without a request made %d reads, want 0", lr.reads)
+	}
+
+	// Two requests before the tick are one request; the store still fails.
+	p.RequestConfigFold()
+	p.RequestConfigFold()
+	p.Tick()
+	if lr.reads != 1 {
+		t.Fatalf("a requested Tick on a failing store made %d reads, want 1", lr.reads)
+	}
+	p.Tick()
+	if lr.reads != 1 {
+		t.Fatalf("a Tick after the request was taken made %d more reads, want 0", lr.reads-1)
+	}
+
+	// The store reads again; the next request folds through the commit index.
+	lr.failing = false
+	p.RequestConfigFold()
+	p.Tick()
+	if got := p.ConfigFoldedThrough(); got != 3 {
+		t.Fatalf("fold marker %d after a requested Tick on a readable store, want 3", got)
+	}
+}

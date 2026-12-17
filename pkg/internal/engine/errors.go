@@ -465,14 +465,15 @@ func (e *SnapshotMembershipAheadError) Retryable() bool { return true }
 //
 // The membership is a fold over a gapless prefix of the committed log, and its
 // end is the peer's fold marker. The marker stops at the first entry the peer
-// could not read and stays there until a later commit batch or campaign reads
-// it. A snapshot records the membership in effect at its index, so a membership
+// could not read and stays there until a later commit batch, heartbeat or
+// campaign reads it, or the peer's next tick after this refusal does. A snapshot records the membership in effect at its index, so a membership
 // whose marker is below that index is not the one to record: the log below the
 // snapshot is compacted afterwards, and the unread changes could no longer be
 // folded.
 //
 // It is TRANSIENT: it lasts only until the fold reads the window, which the
-// next commit batch or campaign attempts. The next snapshot trigger takes it.
+// peer attempts at its next tick after the refusal, and at the next heartbeat,
+// commit batch or campaign. The next snapshot trigger takes it.
 type SnapshotMembershipBehindError struct {
 	ShardID       uint64
 	ReplicaID     uint64
@@ -496,8 +497,8 @@ func (e *SnapshotMembershipBehindError) Is(target error) bool {
 }
 
 // Retryable reports that the save may be re-requested unchanged. It is always
-// true: nothing was written, and the fold reads the unread window at the next
-// commit batch or campaign.
+// true: nothing was written, and the fold reads the unread window at the peer's
+// next tick.
 func (e *SnapshotMembershipBehindError) Retryable() bool { return true }
 
 // SnapshotSizeMismatchError reports a snapshot data file whose size on disk

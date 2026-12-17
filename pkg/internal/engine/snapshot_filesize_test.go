@@ -367,7 +367,6 @@ func TestSaveSnapshot_RefusedWhileMembershipIsBehind(t *testing.T) {
 	}
 }
 
-
 // TestSaveSnapshot_RefusalFoldsAgainOnTheNextTick pins that a refused save
 // does not wait for a commit batch or a campaign that may never come: the
 // refusal asks the peer to fold again, the peer reads the window at its next

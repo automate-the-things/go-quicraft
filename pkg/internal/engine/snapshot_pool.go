@@ -1285,7 +1285,8 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 	// the committed log, and the fold marker is its end: every config change
 	// at or below it has been offered to the membership, nothing above it has.
 	// The marker stops at the first committed entry the peer could not read,
-	// and stays there until a later commit batch or campaign reads it. A
+	// and stays there until a later commit batch, heartbeat, requested tick or
+	// campaign reads it. A
 	// marker below snapshotIndex therefore means config changes at or below
 	// the snapshot's index may be missing from the captured membership, and
 	// the compaction that follows a save would remove the entries the fold
@@ -1293,8 +1294,12 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 	//
 	// Like the check above, it is TRANSIENT: the save is refused, nothing is
 	// written, and the next trigger takes it once the fold has read the
-	// window. A node with no peer has no fold and is not checked.
+	// window: the refusal asks the peer to fold again at its next tick. A node
+	// with no peer has no fold and is not checked.
 	if peer != nil && foldedThrough < snapshotIndex {
+		// The peer folds again at its next tick, so a retry does not wait for
+		// a commit batch or a campaign.
+		peer.RequestConfigFold()
 		return 0, LogCompaction{}, &SnapshotError{
 			ShardID:   req.shardID,
 			ReplicaID: req.replicaID,

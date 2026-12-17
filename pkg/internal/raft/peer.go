@@ -252,6 +252,11 @@ type Peer struct {
 	// membership first and this second; a reader loads this first and the
 	// membership second, so the membership it reads is at least this new.
 	configFoldedPub atomic.Uint64
+
+	// foldRequested is set by the snapshot pool when it refuses a save because
+	// the fold is behind (RequestConfigFold), and taken by the next Tick, which
+	// folds again once.
+	foldRequested atomic.Bool
 }
 
 // NewPeer creates a new Peer for the given shard configuration and log
@@ -617,8 +622,41 @@ func (p *Peer) Tick() {
 	// no vote traffic, so the owed window it lowers reaches the hard state
 	// (voteHeldDown). A no-op once the hold-down is over.
 	p.r.voteHeldDown()
+	if p.foldRequested.Swap(false) {
+		p.retryConfigFold()
+	}
 	p.r.tickFunc(p.r)
 	p.syncLeaderID()
+}
+
+// RequestConfigFold asks the step worker to fold the committed config entries
+// again at its next Tick. The snapshot pool calls it when it refuses a save
+// because the fold marker is below the snapshot's index: a fold that stopped at
+// a failed read otherwise waits for a commit batch, a heartbeat or a campaign,
+// and a shard with no new entry and no leader traffic gets none of them. Safe
+// from any goroutine; requests before the next Tick are one request.
+func (p *Peer) RequestConfigFold() {
+	p.foldRequested.Store(true)
+}
+
+// retryConfigFold folds again up to the commit index when the fold marker is
+// below it, as the campaign gate does: one pass that stops at the first entry
+// it cannot read. Called from the step worker only, on a heartbeat and on a
+// requested Tick, so reads never overlap and a store that keeps failing costs
+// one read per heartbeat. A configuration fault found on the way is stored, so
+// the engine fails the shard.
+func (p *Peer) retryConfigFold() {
+	if p.configFault != nil || p.configFoldedThrough >= p.r.log.committed {
+		return
+	}
+	if _, err := p.advanceConfigFold(p.r.log.committed, nil); err != nil {
+		p.log().Error("configuration fold retry found a configuration fault",
+			"shard", p.shardID,
+			"replica", p.replicaID,
+			"folded_through", p.configFoldedThrough,
+			"error", err,
+		)
+	}
 }
 
 // DrainMessages extracts and returns all pending outbound messages
@@ -861,6 +899,12 @@ func (p *Peer) Handle(msg proto.Message) error {
 	// rests on entries this replica no longer holds, and is dropped.
 	if syncErr := p.dropViewOnReplacedLog(); syncErr != nil && err == nil {
 		err = syncErr
+	}
+	// A heartbeat is the leader's periodic contact. A follower whose fold
+	// stopped at a failed read, at restart or in a commit batch, reads again
+	// here, so it does not wait for a new entry to fold the committed window.
+	if msg.Type == proto.Heartbeat && err == nil {
+		p.retryConfigFold()
 	}
 	p.syncLeaderID()
 	return err
