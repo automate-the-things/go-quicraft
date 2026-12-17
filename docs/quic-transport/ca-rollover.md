@@ -53,11 +53,20 @@ a step does not matter. Confirm after each node that `ReloadMTLS` returned
 nil, and after each step that the shard still commits.
 
 1. **Trust both.** Reload every node with its current leaf and key and the
-   CA bundle `OLD + NEW`. In a mode that consults CRLs, then append `NEW`'s
-   signed CRL as a second PEM block to a CRL file the node already has in
-   `CRLPaths`, next to `OLD`'s. Wait for the node's next CRL poll
-   (`CheckInterval`) to log `CRL reloaded` for that file before step 2 starts.
-   Do not put `NEW`'s CRL at a new path: the running node does not read it,
+   CA bundle `OLD + NEW`. In a mode that consults CRLs, then publish a CRL
+   file the node already has in `CRLPaths` with `NEW`'s signed CRL as a
+   second PEM block next to `OLD`'s, atomically as in step 4: write the
+   complete file in the same directory and rename it over the old path. Do
+   not append to the file in place: a poll that reads it mid-append parses
+   `OLD`'s complete block, skips `NEW`'s partial one, and still logs
+   `CRL reloaded`, because the file changed. Wait for the node's next CRL
+   poll (`CheckInterval`) to log `CRL reloaded` for that path, with no
+   `CRL reload failed` after it. That log names the file, not the issuers it
+   covered, so before step 2 starts also confirm that a `NEW`-issued peer is
+   admitted: open an mTLS connection to the node's transport address with a
+   spare leaf `NEW` issued for this check. A refusal with
+   `ErrNoCRLForIssuer` means `NEW`'s CRL has not loaded; republish the file
+   and wait for another poll. Do not put `NEW`'s CRL at a new path: the running node does not read it,
    and step 2 then refuses `NEW`'s leaves under enforcement (see Revocation
    above). A new path takes effect only after a restart with it in
    `CRLPaths`.
