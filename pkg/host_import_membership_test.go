@@ -128,7 +128,6 @@ func TestResolveImportMembership_ReconstitutesAfterQuorumLoss(t *testing.T) {
 	}
 }
 
-
 // TestResolveImportMembership_RefusesAMemberListNamingOthers pins that a new
 // member list restarts the shard from the importing replica alone (#1556):
 // a list naming any other replica is refused with the one typed error, which

@@ -9985,7 +9985,6 @@ func (h *Host) checkImportAdvancesSnapshot(shardID, replicaID, index uint64) err
 	}
 }
 
-
 // checkImportLogWithinSnapshot refuses an import with a new member list
 // (WithImportMembership) on a replica whose log reaches past the artifact's
 // index. Without a new member list the artifact restores the shard's own

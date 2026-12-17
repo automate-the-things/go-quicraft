@@ -227,7 +227,6 @@ func TestImportSnapshot_RefusesAMemberListNamingOthers(t *testing.T) {
 	}
 }
 
-
 // TestImportSnapshot_RefusesALogPastTheSnapshot pins that an import with a new
 // member list is refused, before it writes anything, on a replica whose log
 // reaches past the artifact (#1556): here the replica the artifact was
