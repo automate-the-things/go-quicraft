@@ -216,6 +216,7 @@ func (p *Peer) configFoldTarget() uint64 {
 }
 
 func (p *Peer) resolveStaleStartupConfig() bool {
+	p.campaignAwaitsBatch = false
 	if p.configFault != nil {
 		p.log().Error("configuration fault: refusing to campaign on a voting set "+
 			"this replica cannot reconstruct",
@@ -271,6 +272,7 @@ func (p *Peer) resolveStaleStartupConfig() bool {
 			"processed", p.r.log.processed,
 			"committed", p.r.log.committed,
 		)
+		p.campaignAwaitsBatch = p.commitInFlight
 		return false
 	}
 	proven, ok := p.provenCommittedConfigIndex()
