@@ -2435,11 +2435,16 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 # $$REL_SIGNERS and whose SSH signature verifies against a key that file lists
 # for that principal alone (OpenPGP and X.509 verification disabled). Only the
 # commit the verified tag object names reaches test-upgrade, as environment
-# data (UPGRADE_FROM), never as recipe text; the sub-make runs without
-# MAKEFLAGS, so a caller's command-line UPGRADE_FROM cannot replace it.
+# data (UPGRADE_FROM), never as recipe text.
 #
-# The test builds the new side from the working tree, so the gate runs only on
-# a clean main and records the commit it tested in the git directory
+# The gate runs only on a clean main and builds the new side from a temporary
+# git worktree of main's commit, never the live checkout, so a branch change
+# in between does not change what is built; a trap removes the worktree on
+# every exit, a failure included. The sub-make runs there under env -i with a
+# short list: PATH, a temporary HOME and TMPDIR, GOCACHE, GOMODCACHE and
+# UPGRADE_FROM. No token, SSH agent or MAKEFLAGS reaches it, so neither a
+# caller's credentials nor a command-line UPGRADE_FROM does. The gate records
+# the commit it tested in the git directory
 # (quicraft-release-upgrade-tested). It refuses if main, the branch or the
 # tree changed while the test ran, and release-body (REL_UPGRADE_GATE) writes
 # the release commit only on top of that recorded commit, so the candidate
@@ -2460,7 +2465,11 @@ release-upgrade-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_R
 	git -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false -c gpg.ssh.allowedSignersFile="$$pinned" verify-tag "$$tagobj" >/dev/null 2>&1 || { echo "ERROR: could not authenticate the release to upgrade from, $$from: its signature does not verify against a key $$REL_SIGNERS lists for <$$tagger>. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	fromcommit="$$(git rev-parse --verify -q "$$tagobj^{commit}")" || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the verified tag does not peel to a commit. Nothing has been written."; exit 1; }; \
 	echo "release-upgrade-gate: upgrading from $$from ($$fromcommit, signed tag verified against $$REL_SIGNERS) to main ($$tested)"; \
-	env -u MAKEFLAGS -u MFLAGS -u MAKEOVERRIDES UPGRADE_FROM="$$fromcommit" $(MAKE) --no-print-directory test-upgrade || { echo "ERROR: the upgrade test from $$from failed. Refusing to continue. Nothing has been written."; exit 1; }; \
+	work="$$(mktemp -d)" || { echo "ERROR: could not make the upgrade test's temporary directory. Nothing has been written."; exit 1; }; \
+	trap 'git worktree remove --force "$$work/tree" >/dev/null 2>&1; rm -rf "$$work"; rm -f "$$pinned"' EXIT; \
+	mkdir "$$work/home" "$$work/tmp" && git worktree add -q --detach "$$work/tree" "$$tested" || { echo "ERROR: could not make a worktree of the tested commit $$tested. Nothing has been written."; exit 1; }; \
+	gocache="$$($(GO) env GOCACHE)" && gomodcache="$$($(GO) env GOMODCACHE)" || { echo "ERROR: could not read the Go cache locations. Nothing has been written."; exit 1; }; \
+	( cd "$$work/tree" && env -i PATH="$$PATH" HOME="$$work/home" TMPDIR="$$work/tmp" GOCACHE="$$gocache" GOMODCACHE="$$gomodcache" UPGRADE_FROM="$$fromcommit" $(MAKE) --no-print-directory test-upgrade ) || { echo "ERROR: the upgrade test from $$from failed. Refusing to continue. Nothing has been written."; exit 1; }; \
 	test "$$(git rev-parse --abbrev-ref HEAD)" = main && test "$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" = "$$tested" && test -z "$$(git status --porcelain)" || { echo "ERROR: main, the branch or the working tree changed while the upgrade test ran: main is $$(git rev-parse --verify -q 'refs/heads/main^{commit}'), not the commit the upgrade gate tested ($$tested). Refusing to continue. Nothing has been written."; exit 1; }; \
 	printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; \
 	fi
