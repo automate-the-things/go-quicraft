@@ -341,7 +341,7 @@ func TestRestartStaleConfig_SingleMemberRestartStillElectsItself(t *testing.T) {
 	}
 	// Nothing here advances the processed marker: no engine, no state machine,
 	// no Commit. The gate has to resolve itself from the local log alone.
-	if p.staleConfigThrough == 0 {
+	if p.configStaleThrough() == 0 {
 		t.Fatal("fixture: the watermark must be ARMED (commit 40 above a base " +
 			"at ConfigChangeID 0), or this test does not exercise the gate")
 	}
@@ -357,7 +357,7 @@ func TestRestartStaleConfig_SingleMemberRestartStillElectsItself(t *testing.T) {
 			"(state %v, processed %d, committed %d, watermark %d). Nothing else "+
 			"can ever elect it: gating a campaign on apply progress, or on a "+
 			"caller that may never run, takes the shard down permanently",
-			p.r.state, p.r.log.processed, p.r.log.committed, p.staleConfigThrough)
+			p.r.state, p.r.log.processed, p.r.log.committed, p.configStaleThrough())
 	}
 }
 
@@ -379,7 +379,7 @@ func TestRestartStaleConfig_RestartWithNoConfigTailStillCampaigns(t *testing.T) 
 	if err != nil {
 		t.Fatalf("NewPeer: %v", err)
 	}
-	if p2.staleConfigThrough == 0 {
+	if p2.configStaleThrough() == 0 {
 		t.Fatal("fixture: the watermark must be armed")
 	}
 
@@ -387,7 +387,7 @@ func TestRestartStaleConfig_RestartWithNoConfigTailStillCampaigns(t *testing.T) 
 	if p2.r.state == follower {
 		t.Fatalf("a replica whose committed tail holds no config change at all "+
 			"was kept from campaigning (watermark %d, processed %d)",
-			p2.staleConfigThrough, p2.r.log.processed)
+			p2.configStaleThrough(), p2.r.log.processed)
 	}
 	if !slices.Equal(targets, []uint64{2, 3}) {
 		t.Fatalf("solicited %v, want [2 3]", targets)
@@ -404,18 +404,18 @@ func TestRestartStaleConfig_CommitPipelineResolvesWithoutReadingBack(t *testing.
 	p := staleRestartPeer(t, 1,
 		map[uint64]string{1: "a1", 2: "a2", 3: "a3"},
 		[]proto.ConfigChange{{Type: proto.AddNode, ReplicaID: 4, Address: "a4"}})
-	if p.staleConfigThrough != 2 {
-		t.Fatalf("fixture: watermark %d, want 2", p.staleConfigThrough)
+	if p.configStaleThrough() != 2 {
+		t.Fatalf("fixture: watermark %d, want 2", p.configStaleThrough())
 	}
 
 	lr := p.logReader.(*testLogReader)
 	p.processConfigChanges(lr.entries)
 
-	if p.staleConfigThrough != 0 {
+	if p.configStaleThrough() != 0 {
 		t.Fatalf("the commit pipeline delivered every entry through index %d "+
 			"and the watermark is still %d: every later election would re-read "+
 			"the whole committed tail off disk",
-			lr.entries[len(lr.entries)-1].Index, p.staleConfigThrough)
+			lr.entries[len(lr.entries)-1].Index, p.configStaleThrough())
 	}
 	if !p.membership.isVoter(4) {
 		t.Fatal("fixture: the commit path must have folded AddNode(4)")
@@ -520,13 +520,13 @@ func TestRestartStaleConfig_UnreadableTailSuppressesOnlyWhileUnreadable(t *testi
 	if p.r.state == follower {
 		t.Fatalf("the replica stayed suppressed after the read fault cleared "+
 			"(watermark %d): the gate latched instead of retrying",
-			p.staleConfigThrough)
+			p.configStaleThrough())
 	}
 	if !slices.Equal(targets, []uint64{2, 3, 4}) {
 		t.Fatalf("solicited %v, want [2 3 4]: the recovered tail added replica "+
 			"4 and the campaign must run against the resolved set", targets)
 	}
-	if p.staleConfigThrough != 0 {
-		t.Fatalf("watermark %d after a successful fold", p.staleConfigThrough)
+	if p.configStaleThrough() != 0 {
+		t.Fatalf("watermark %d after a successful fold", p.configStaleThrough())
 	}
 }

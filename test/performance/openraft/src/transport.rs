@@ -78,11 +78,9 @@ pub struct TlsMaterial {
     pub connector: TlsConnector,
 }
 
-/// Generate a self-signed CA and a node certificate signed by that CA.
-/// The same cert is used for both server and client auth (mutual TLS),
-/// matching the mTLS configuration of QuicRaft, Dragonboat, and etcd.
-/// No files are written to disk.
-pub fn generate_tls_material() -> TlsMaterial {
+/// Generate a self-signed CA and a node certificate signed by that CA, both
+/// ECDSA P-256 (#1490), returning the CA, the node certificate and its key.
+fn generate_certificates() -> (rcgen::Certificate, rcgen::Certificate, KeyPair) {
     // ── CA ──────────────────────────────────────────────────────────────────
     let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .expect("CA key generation failed");
@@ -101,8 +99,17 @@ pub fn generate_tls_material() -> TlsMaterial {
         .subject_alt_names
         .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     let node_cert = node_params
-        .signed_by(&node_key, &ca_cert, &ca_key)
+        .signed_by(&node_key, &rcgen::Issuer::from_params(&ca_params, &ca_key))
         .expect("node cert signing failed");
+    (ca_cert, node_cert, node_key)
+}
+
+/// Generate a self-signed CA and a node certificate signed by that CA.
+/// The same cert is used for both server and client auth (mutual TLS),
+/// matching the mTLS configuration of QuicRaft, Dragonboat, and etcd.
+/// No files are written to disk.
+pub fn generate_tls_material() -> TlsMaterial {
+    let (ca_cert, node_cert, node_key) = generate_certificates();
 
     // Convert DER bytes into rustls types.
     let cert_der = CertificateDer::from(node_cert.der().to_vec());
@@ -170,6 +177,7 @@ impl RaftNetworkFactory<C> for TlsNetworkFactory {
             addr,
             connector: self.state.connector.clone(),
             stream: None,
+            connecting: None,
         }
     }
 }
@@ -184,7 +192,21 @@ pub struct TlsNetworkConnection {
     addr: String,
     connector: TlsConnector,
     stream: Option<tokio_rustls::client::TlsStream<TcpStream>>,
+    /// A handshake in flight. OpenRaft bounds each replication RPC by
+    /// `heartbeat_interval` (5 ms) and drops the future on expiry; a mutual
+    /// TLS handshake that outlasts it would be cancelled on every heartbeat
+    /// and followers would never hear the leader (#1461). The handshake runs
+    /// in its own task, so a cancelled RPC leaves it to finish, and the next
+    /// RPC takes up the stream.
+    connecting: Option<tokio::task::JoinHandle<Result<TlsClientStream, WireError>>>,
 }
+
+type TlsClientStream = tokio_rustls::client::TlsStream<TcpStream>;
+
+/// Upper bound on one spawned TCP connect plus mutual TLS handshake. Far above
+/// a loopback handshake (well under a millisecond), so it never shapes a timed
+/// election; it only frees `connecting` when a peer stalls mid-handshake.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Internal wire-level error type returned by `rpc_call`.
 #[derive(Debug)]
@@ -199,11 +221,45 @@ impl std::fmt::Display for WireError {
 impl std::error::Error for WireError {}
 
 impl TlsNetworkConnection {
-    /// Establish a new TLS connection to the peer and cache it.
-    async fn connect(&mut self) -> Result<(), WireError> {
-        let tcp = TcpStream::connect(&self.addr)
+    /// Cache a TLS stream to the peer, starting a handshake task or awaiting
+    /// the one already in flight. Cancel-safe: if this future is dropped the
+    /// task keeps running and stays in `connecting` for the next call.
+    async fn ensure_connected(&mut self) -> Result<(), WireError> {
+        if self.stream.is_some() {
+            return Ok(());
+        }
+        if self.connecting.is_none() {
+            let addr = self.addr.clone();
+            let connector = self.connector.clone();
+            self.connecting = Some(tokio::spawn(async move {
+                // Bounded so a peer that accepts TCP but never finishes the
+                // handshake cannot hold every later RPC on this task.
+                tokio::time::timeout(HANDSHAKE_TIMEOUT, Self::connect(addr, connector))
+                    .await
+                    .unwrap_or_else(|_| {
+                        let msg = format!("TLS handshake timed out after {HANDSHAKE_TIMEOUT:?}");
+                        Err(WireError(msg))
+                    })
+            }));
+        }
+        let handle = self.connecting.as_mut().expect("handshake task was just set");
+        let joined = handle.await;
+        self.connecting = None;
+        match joined {
+            Ok(Ok(tls)) => {
+                self.stream = Some(tls);
+                Ok(())
+            }
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(WireError(format!("handshake task: {e}"))),
+        }
+    }
+
+    /// Open a TCP connection to `addr` and complete the mutual TLS handshake.
+    async fn connect(addr: String, connector: TlsConnector) -> Result<TlsClientStream, WireError> {
+        let tcp = TcpStream::connect(&addr)
             .await
-            .map_err(|e| WireError(format!("connect {}: {e}", self.addr)))?;
+            .map_err(|e| WireError(format!("connect {addr}: {e}")))?;
 
         tcp.set_nodelay(true)
             .map_err(|e| WireError(format!("set TCP_NODELAY: {e}")))?;
@@ -212,14 +268,10 @@ impl TlsNetworkConnection {
             .expect("'localhost' is always a valid server name")
             .to_owned();
 
-        let tls = self
-            .connector
+        connector
             .connect(server_name, tcp)
             .await
-            .map_err(|e| WireError(format!("TLS handshake: {e}")))?;
-
-        self.stream = Some(tls);
-        Ok(())
+            .map_err(|e| WireError(format!("TLS handshake: {e}")))
     }
 
     /// Send a length-prefixed bincode message over the given stream and read
@@ -260,9 +312,7 @@ impl TlsNetworkConnection {
     /// Send msg over the cached connection, reconnecting once; the stream is cached again only after a complete response, so a dropped future closes it.
     async fn rpc_call(&mut self, msg: &RpcMessage) -> Result<RpcResponse, WireError> {
         // Ensure we have a connection.
-        if self.stream.is_none() {
-            self.connect().await?;
-        }
+        self.ensure_connected().await?;
 
         // First attempt on the cached stream.
         let mut tls = self.stream.take().expect("stream was just established");
@@ -273,7 +323,7 @@ impl TlsNetworkConnection {
         // Connection is broken; it is dropped here. Reconnect and retry once.
         drop(tls);
 
-        self.connect().await?;
+        self.ensure_connected().await?;
         let mut tls = self.stream.take().expect("stream was just established");
         let resp = Self::send_recv(&mut tls, msg).await?;
         self.stream = Some(tls);
@@ -451,5 +501,204 @@ where
         if stream.flush().await.is_err() {
             break;
         }
+    }
+}
+
+
+// ── tests ─────────────────────────────────────────────────────────────────────
+
+/// Test-only DER reading for the generated certificates: the key algorithm and
+/// curve come from the SubjectPublicKeyInfo field and the issuer's algorithm
+/// from the Certificate's signatureAlgorithm field, never from a byte search.
+/// Shared by this file's tests and the cluster test.
+#[cfg(test)]
+pub(crate) mod cert_der {
+    /// id-ecPublicKey, 1.2.840.10045.2.1, DER-encoded OID contents.
+    const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+    /// prime256v1 (secp256r1, P-256), 1.2.840.10045.3.1.7.
+    const OID_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    /// ecdsa-with-SHA256, 1.2.840.10045.4.3.2: what a P-256 issuer signs with.
+    const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+
+    /// One DER TLV: tag, contents and the bytes after it.
+    fn tlv(der: &[u8]) -> (u8, &[u8], &[u8]) {
+        assert!(der.len() >= 2, "truncated DER");
+        let tag = der[0];
+        let (len, hdr) = match der[1] {
+            n if n < 0x80 => (n as usize, 2),
+            n => {
+                let k = (n & 0x7f) as usize;
+                assert!((1..=4).contains(&k) && der.len() >= 2 + k, "bad DER length");
+                let len = der[2..2 + k].iter().fold(0usize, |a, b| (a << 8) | *b as usize);
+                (len, 2 + k)
+            }
+        };
+        assert!(der.len() >= hdr + len, "DER value runs past its buffer");
+        (tag, &der[hdr..hdr + len], &der[hdr + len..])
+    }
+
+    /// The Certificate's (TBSCertificate contents, signatureAlgorithm OID).
+    fn certificate(cert: &[u8]) -> (&[u8], Vec<u8>) {
+        let (tag, cert_body, _) = tlv(cert);
+        assert_eq!(tag, 0x30, "Certificate is not a SEQUENCE");
+        let (tag, tbs, rest) = tlv(cert_body);
+        assert_eq!(tag, 0x30, "TBSCertificate is not a SEQUENCE");
+        let (tag, sig_alg, _) = tlv(rest);
+        assert_eq!(tag, 0x30, "signatureAlgorithm is not a SEQUENCE");
+        let (tag, sig_oid, _) = tlv(sig_alg);
+        assert_eq!(tag, 0x06, "signature algorithm is not an OID");
+        (tbs, sig_oid.to_vec())
+    }
+
+    /// The SubjectPublicKeyInfo algorithm's (algorithm OID, parameters OID).
+    fn spki_algorithm(mut tbs: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        // [0] version (optional), serialNumber, signature, issuer, validity,
+        // subject, then subjectPublicKeyInfo.
+        if tbs[0] == 0xa0 {
+            tbs = tlv(tbs).2;
+        }
+        for _ in 0..5 {
+            tbs = tlv(tbs).2;
+        }
+        let (tag, spki, _) = tlv(tbs);
+        assert_eq!(tag, 0x30, "SubjectPublicKeyInfo is not a SEQUENCE");
+        let (tag, alg, _) = tlv(spki);
+        assert_eq!(tag, 0x30, "AlgorithmIdentifier is not a SEQUENCE");
+        let (tag, alg_oid, rest) = tlv(alg);
+        assert_eq!(tag, 0x06, "algorithm is not an OID");
+        let (tag, params, _) = tlv(rest);
+        assert_eq!(tag, 0x06, "EC parameters are not a named-curve OID");
+        (alg_oid.to_vec(), params.to_vec())
+    }
+
+    /// The certificate's own key is an EC P-256 key and its issuer signed it
+    /// with ecdsa-with-SHA256 (a P-256 issuer key).
+    pub(crate) fn assert_p256(name: &str, cert: &[u8]) {
+        let (tbs, sig_alg) = certificate(cert);
+        let (alg, curve) = spki_algorithm(tbs);
+        assert_eq!(alg, OID_EC_PUBLIC_KEY, "{name}: key is not an EC public key");
+        assert_eq!(curve, OID_P256, "{name}: key curve is not P-256");
+        assert_eq!(sig_alg, OID_ECDSA_SHA256, "{name}: issuer signature is not ecdsa-with-SHA256");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! #1506: the generated CA and node certificates are ECDSA P-256 (read from
+    //! the DER, not from the rcgen call), and the generated configuration
+    //! completes a TLS 1.3 mutual-auth handshake over loopback.
+
+    use super::cert_der::assert_p256;
+    use super::*;
+    use tokio_rustls::rustls::ProtocolVersion;
+
+    #[test]
+    fn generated_certificates_are_p256() {
+        let (ca, node, _) = generate_certificates();
+        assert_p256("CA", ca.der());
+        assert_p256("node", node.der());
+    }
+
+    #[tokio::test]
+    async fn loopback_mutual_tls13_handshake() {
+        let tls = generate_tls_material();
+        let acceptor = TlsAcceptor::from(tls.server_config.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut stream = acceptor.accept(tcp).await.expect("server handshake");
+            let mut buf = [0u8; 4];
+            stream.read_exact(&mut buf).await.expect("server read");
+            stream.write_all(b"pong").await.expect("server write");
+            stream.flush().await.expect("server flush");
+            let conn = stream.get_ref().1;
+            (
+                buf,
+                conn.protocol_version(),
+                conn.peer_certificates().map(|c| c.len()).unwrap_or(0),
+            )
+        });
+
+        let tcp = TcpStream::connect(addr).await.expect("connect");
+        let name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
+        let mut stream = tls.connector.connect(name, tcp).await.expect("client handshake");
+        stream.write_all(b"ping").await.expect("client write");
+        stream.flush().await.expect("client flush");
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).await.expect("client read");
+        assert_eq!(&buf, b"pong");
+        assert_eq!(stream.get_ref().1.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+
+        let (got, server_version, client_certs) = server.await.expect("server task");
+        assert_eq!(&got, b"ping");
+        assert_eq!(server_version, Some(ProtocolVersion::TLSv1_3));
+        assert!(client_certs > 0, "server saw no client certificate");
+    }
+}
+
+#[cfg(test)]
+mod p256_chain_tests {
+    use super::cert_der::assert_p256;
+    use super::*;
+
+    /// The node certificate each side presents carries a P-256 key and is
+    /// signed by a P-256 CA (ecdsa-with-SHA256), and the mutual TLS handshake
+    /// the timed vote RPCs perform succeeds with it. rcgen 0.14.11 made
+    /// `KeyPair::generate()` P-384, so `generate_certificates` asks for P-256
+    /// by name; the etcd and Dragonboat harnesses use P-256.
+    fn assert_p256_chain(certs: &[Vec<u8>], side: &str) {
+        assert_eq!(certs.len(), 1, "{side}: one node certificate presented");
+        assert_p256(side, &certs[0]);
+    }
+
+    #[tokio::test]
+    async fn mutual_tls_handshake_uses_p256_keys() {
+        let tls = generate_tls_material();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let acceptor = TlsAcceptor::from(tls.server_config.clone());
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut stream = acceptor.accept(tcp).await.expect("server handshake");
+            let mut buf = [0u8; 1];
+            stream.read_exact(&mut buf).await.expect("server read");
+            stream.write_all(&buf).await.expect("server write");
+            stream.flush().await.expect("server flush");
+            let (_, conn) = stream.get_ref();
+            conn.peer_certificates()
+                .expect("server saw no client certificate")
+                .iter()
+                .map(|c| c.as_ref().to_vec())
+                .collect::<Vec<_>>()
+        });
+
+        let tcp = TcpStream::connect(addr).await.expect("connect");
+        let server_name = ServerName::try_from("localhost").expect("server name");
+        let mut stream = tls
+            .connector
+            .connect(server_name, tcp)
+            .await
+            .expect("client handshake");
+        stream.write_all(&[7]).await.expect("client write");
+        stream.flush().await.expect("client flush");
+        let mut buf = [0u8; 1];
+        stream.read_exact(&mut buf).await.expect("client read");
+        assert_eq!(buf, [7]);
+
+        let server_certs: Vec<Vec<u8>> = {
+            let (_, conn) = stream.get_ref();
+            conn.peer_certificates()
+                .expect("client saw no server certificate")
+                .iter()
+                .map(|c| c.as_ref().to_vec())
+                .collect()
+        };
+        let client_certs = server.await.expect("server task");
+
+        assert_p256_chain(&server_certs, "server");
+        assert_p256_chain(&client_certs, "client");
     }
 }

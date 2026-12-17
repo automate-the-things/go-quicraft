@@ -148,9 +148,11 @@ func runDecompressBoundBatch(ctx context.Context, t *testing.T, maxSize uint64, 
 
 func TestDecompressBound_ApplyWorker_BombFailsShard(t *testing.T) {
 	const maxSize = 1024
+	// The apply path bounds decompression by proto.MaxEntrySize, not the
+	// local MaxEntrySize, so the bomb declares more than the wire limit.
 	entries := []proto.Entry{{
 		Index: 6, Term: 1, Type: proto.EntryCompressFlag,
-		Cmd: declaredSnappyHeader(maxSize + 1),
+		Cmd: declaredSnappyHeader(int(proto.MaxEntrySize) + 1),
 	}}
 	node, rec, cb := runDecompressBoundBatch(context.Background(), t, maxSize, entries)
 

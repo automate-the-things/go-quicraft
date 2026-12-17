@@ -5,7 +5,6 @@ package upgrade
 import (
 	"fmt"
 	"testing"
-	"time"
 )
 
 // bothModes runs fn once without and once with at-rest encryption.
@@ -41,9 +40,14 @@ func finish(h *harness) {
 }
 
 // rollingUpgrade restarts each replica in turn on the new build over its
-// directories, under constant writes. With killed set, every second replica
-// is SIGKILLed instead of stopped, and the first is SIGKILLed again right
-// after its first start on the new build.
+// directories, under constant writes. Each first starts on the new build
+// isolated from its peers (no transport) and must serve a write it applied
+// before it stopped, recovered from its own directories, while the peers
+// show it reached none of them: their terms do not move and it lacks a
+// write they committed while it was stopped (#1512). With killed set,
+// every second replica is SIGKILLed instead of stopped, and the first is
+// SIGKILLed again on its first new-build start, once that process logs that
+// its host has opened the WAL, and must have died by that SIGKILL.
 func rollingUpgrade(t *testing.T, encrypted, killed bool) {
 	oldB, newB := builds(t)
 	h := newHarness(t, encrypted)
@@ -51,6 +55,10 @@ func rollingUpgrade(t *testing.T, encrypted, killed bool) {
 	for i, r := range h.reps {
 		ids := dirIDs(t, r)
 		before := h.puts.Load()
+		step := fmt.Sprintf("upgrade of replica %d", r.id+1)
+		// The marker is applied on r (a linearizable read on r saw it) before
+		// it stops; it must come back from r's own directories.
+		mk, mv := h.readAfterStep(r, "marker before the "+step)
 		how := "stopped"
 		if killed && i%2 == 1 {
 			h.kill(r)
@@ -58,22 +66,32 @@ func rollingUpgrade(t *testing.T, encrypted, killed bool) {
 		} else {
 			h.shutdown(r)
 		}
-		h.start(r, newB)
+		// A write the peers commit while r is stopped, and their terms
+		// after it: the isolated r must hold neither the write nor have
+		// moved a term.
+		peer := h.reps[(i+1)%len(h.reps)]
+		ik, _ := h.readAfterStep(peer, "write while replica stopped in the "+step)
+		terms := h.peerTerms(r, step)
 		if killed && i == 0 {
-			time.Sleep(150 * time.Millisecond)
-			h.kill(r)
-			h.start(r, newB)
-			how += ", then SIGKILLed right after its first start on the new build"
+			h.startIsolated(r, newB)
+			h.killAtCheckpoint(r, "host-open")
+			how += ", then SIGKILLed on the new build once its host had opened its WAL"
 		}
+		// Isolated from its peers, the new build must serve the marker from
+		// what it recovered locally; only then does it rejoin.
+		h.startIsolated(r, newB)
+		h.waitLocal(r, mk, mv, step)
+		h.assertIsolated(r, ik, terms, step)
+		h.shutdown(r)
+		h.start(r, newB)
 		h.waitServing(r)
 		if got := dirIDs(t, r); got != ids {
 			h.fatalf("replica %d came back on other directories: %s, was %s", r.id+1, got, ids)
 		}
-		step := fmt.Sprintf("upgrade of replica %d", r.id+1)
 		h.readAfterStep(r, step)
 		h.waitAcks(10, "after the "+step)
 		n := h.converge(step)
-		t.Logf("%s: %s, restarted on the new build over %s; %d writes acknowledged during the step; all %d acknowledged writes on every replica",
+		t.Logf("%s: %s, recovered its marker write on the new build isolated from its peers, restarted over %s; %d writes acknowledged during the step; all %d acknowledged writes on every replica",
 			step, how, ids, h.puts.Load()-before, n)
 	}
 	for _, r := range h.reps {
