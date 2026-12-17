@@ -443,9 +443,10 @@ func TestHost_Drain_CompletionOnStaleZeroDoesNotReleaseDrain(t *testing.T) {
 		})
 	}
 	completePendingOpHook.Store(&hook)
-	// Cleanups run last-registered first: the second op is completed, then
-	// the held completion released, then the hook cleared, then the host
-	// closed.
+	// Cleanups run last-registered first: the held completion is released
+	// and allowed to finish before the second op is completed (registered
+	// with the second op below; releaseHeld here covers a failure before
+	// it), then the hook cleared, then the host closed.
 	t.Cleanup(func() { completePendingOpHook.Store(nil) })
 	t.Cleanup(releaseHeld)
 
@@ -471,7 +472,17 @@ func TestHost_Drain_CompletionOnStaleZeroDoesNotReleaseDrain(t *testing.T) {
 	}
 	var secondOnce sync.Once
 	completeSecond := func() { secondOnce.Do(h.completePendingOp) }
-	t.Cleanup(completeSecond)
+	t.Cleanup(func() {
+		// The parked first completion goes first: completing the second
+		// while it is held would run them out of their order.
+		releaseHeld()
+		select {
+		case <-completerDone:
+		case <-time.After(deadline):
+			t.Error("cleanup: the held completion did not return after release")
+		}
+		completeSecond()
+	})
 
 	drainDone := make(chan error, 1)
 	go func() { drainDone <- h.Drain() }()
