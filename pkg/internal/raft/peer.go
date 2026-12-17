@@ -257,6 +257,12 @@ type Peer struct {
 	// the fold is behind (RequestConfigFold), and taken by the next Tick, which
 	// folds again once.
 	foldRequested atomic.Bool
+
+	// configFoldReadFailed is true while the fold's last read of the log
+	// failed and no later read has succeeded. A heartbeat folds again only
+	// then: a marker that merely trails the commit index until the next
+	// commit batch is not behind. Step worker only.
+	configFoldReadFailed bool
 }
 
 // NewPeer creates a new Peer for the given shard configuration and log
@@ -641,8 +647,8 @@ func (p *Peer) RequestConfigFold() {
 
 // retryConfigFold folds again up to the commit index when the fold marker is
 // below it, as the campaign gate does: one pass that stops at the first entry
-// it cannot read. Called from the step worker only, on a heartbeat and on a
-// requested Tick, so reads never overlap and a store that keeps failing costs
+// it cannot read. Called from the step worker only, on a heartbeat after a
+// failed read (configFoldReadFailed) and on a requested Tick, so reads never overlap and a store that keeps failing costs
 // one read per heartbeat. A configuration fault found on the way is stored, so
 // the engine fails the shard.
 func (p *Peer) retryConfigFold() {
@@ -903,7 +909,7 @@ func (p *Peer) Handle(msg proto.Message) error {
 	// A heartbeat is the leader's periodic contact. A follower whose fold
 	// stopped at a failed read, at restart or in a commit batch, reads again
 	// here, so it does not wait for a new entry to fold the committed window.
-	if msg.Type == proto.Heartbeat && err == nil {
+	if msg.Type == proto.Heartbeat && err == nil && p.configFoldReadFailed {
 		p.retryConfigFold()
 	}
 	p.syncLeaderID()
