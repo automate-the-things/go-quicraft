@@ -4055,7 +4055,7 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	// The next build's wire window exists for tests only. Checked before
 	// anything touches the disk, so a refused host leaves no directories.
 	if options.nextWireWindow && !isTestBinary() {
-		return nil, &NextWireWindowOutsideTestError{}
+		return nil, ErrNextWireWindowOutsideTest
 	}
 
 	// At-rest encryption is a decision the caller states, never one it
