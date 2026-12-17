@@ -1805,10 +1805,11 @@ func TestEnqueue_FullQueueReportsNotQueued(t *testing.T) {
 	t.Fatalf("enqueue reported all %d messages queued on a queue of %d that cannot drain", 4*defaultSendQueueLen, defaultSendQueueLen)
 }
 
-// TestNetFaultDeliver_ReportsEachMessageOnce checks that the copies of one
-// message report its send position once: a duplicate queued after a later
-// message must not read as a distinct message released out of send order.
-func TestNetFaultDeliver_ReportsEachMessageOnce(t *testing.T) {
+// TestNetFaultDeliver_SettlesEveryHeldCopy checks that netFaultDeliver
+// settles each delayed copy of a message once its timer fires, and settles
+// nothing for copies it enqueues at once: the injector registered the held
+// copies when it decided them, and a test waits for them to settle.
+func TestNetFaultDeliver_SettlesEveryHeldCopy(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
 	reg.Register(1, 2, "127.0.0.1:1")
@@ -1825,48 +1826,106 @@ func TestNetFaultDeliver_ReportsEachMessageOnce(t *testing.T) {
 	}
 	defer tr.Stop()
 
-	var mu sync.Mutex
-	reports := make(map[uint64]int)
-	prev := netFaultReport
-	netFaultReport = func(_, _ uint64, a netFaultAction) {
-		mu.Lock()
-		reports[a.Seq]++
-		mu.Unlock()
-	}
-	t.Cleanup(func() { netFaultReport = prev })
-	count := func(seq uint64) int {
-		mu.Lock()
-		defer mu.Unlock()
-		return reports[seq]
-	}
+	var settled atomic.Int64
+	prev := netFaultSettleCopy
+	netFaultSettleCopy = func() { settled.Add(1) }
+	t.Cleanup(func() { netFaultSettleCopy = prev })
 
 	msg := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2}
 	if !tr.netFaultDeliver("127.0.0.1:1", msg, netFaultAction{Duplicates: 2, Seq: 1}, false) {
 		t.Fatal("netFaultDeliver reported the transport stopped")
 	}
-	if got := count(1); got != 1 {
-		t.Fatalf("an undelayed message with two duplicates was reported %d times, want 1", got)
+	if got := settled.Load(); got != 0 {
+		t.Fatalf("an undelayed message with two duplicates settled %d copies, want 0", got)
 	}
 
 	if !tr.netFaultDeliver("127.0.0.1:1", msg, netFaultAction{Delay: time.Millisecond, Duplicates: 2, Seq: 2}, false) {
 		t.Fatal("netFaultDeliver reported the transport stopped")
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for count(2) == 0 && time.Now().Before(deadline) {
+	for settled.Load() < 3 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	// Every copy's timer fires within the delay; give the late ones time to
-	// report if they would.
+	// Give a copy settled twice time to show.
 	time.Sleep(100 * time.Millisecond)
-	if got := count(2); got != 1 {
-		t.Fatalf("a delayed message with two duplicates was reported %d times, want 1", got)
+	if got := settled.Load(); got != 3 {
+		t.Fatalf("a delayed message with two duplicates settled %d copies, want 3", got)
 	}
+}
 
-	if !tr.netFaultEnqueue("127.0.0.1:1", msg, netFaultAction{Seq: 3}, false, nil) {
-		t.Fatal("netFaultEnqueue reported the transport stopped")
+// TestNetFaultObserver_ReportsEachReceivedMessage checks that the receiving
+// side reports every message of a batch it hands to the handler, except
+// heartbeats, under the key its sender registered, and that the handler
+// still receives the whole batch.
+func TestNetFaultObserver_ReportsEachReceivedMessage(t *testing.T) {
+	type report struct{ from, to, key uint64 }
+	var mu sync.Mutex
+	var reports []report
+	prev := netFaultReceive
+	netFaultReceive = func(from, to, key uint64) {
+		mu.Lock()
+		reports = append(reports, report{from, to, key})
+		mu.Unlock()
 	}
-	if got := count(3); got != 1 {
-		t.Fatalf("a single message was reported %d times, want 1", got)
+	t.Cleanup(func() { netFaultReceive = prev })
+
+	handler := newTestHandler()
+	obs := netFaultObserver{MessageHandler: handler}
+	replicate := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 3, LogIndex: 7}
+	heartbeat := proto.Message{Type: proto.Heartbeat, ShardID: 1, From: 1, To: 2, Term: 3}
+	vote := proto.Message{Type: proto.RequestVote, ShardID: 1, From: 3, To: 2, Term: 4}
+	batch := proto.MessageBatch{Requests: []proto.Message{replicate, heartbeat, vote}}
+	if err := obs.HandleMessage(batch, PeerAuth{}); err != nil {
+		t.Fatalf("HandleMessage: %v", err)
+	}
+	if got := handler.getBatches(); len(got) != 1 || len(got[0].Requests) != 3 {
+		t.Fatalf("the handler received %d batches, want the one batch of 3 messages", len(got))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []report{
+		{1, 2, netFaultKey(&replicate)},
+		{3, 2, netFaultKey(&vote)},
+	}
+	if len(reports) != len(want) {
+		t.Fatalf("the observer reported %+v, want %+v", reports, want)
+	}
+	for i := range want {
+		if reports[i] != want[i] {
+			t.Fatalf("report %d = %+v, want %+v", i, reports[i], want[i])
+		}
+	}
+}
+
+// TestNetFaultKey_IdentifiesContent checks that the key a message is matched
+// by at the receiver depends on what the wire carries and on nothing else.
+func TestNetFaultKey_IdentifiesContent(t *testing.T) {
+	base := proto.Message{
+		Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 3, LogTerm: 2, LogIndex: 7, Commit: 6,
+		Entries: []proto.Entry{{Index: 8, Term: 3, Cmd: []byte("a")}},
+	}
+	k := netFaultKey(&base)
+	same := base
+	same.Entries = []proto.Entry{{Index: 8, Term: 3, Cmd: []byte("a")}}
+	same.Origin = 1
+	if got := netFaultKey(&same); got != k {
+		t.Fatalf("an equal message keyed %d, want %d", got, k)
+	}
+	for name, mutate := range map[string]func(*proto.Message){
+		"term":     func(m *proto.Message) { m.Term++ },
+		"index":    func(m *proto.Message) { m.LogIndex++ },
+		"commit":   func(m *proto.Message) { m.Commit++ },
+		"reject":   func(m *proto.Message) { m.Reject = true },
+		"entry":    func(m *proto.Message) { m.Entries = []proto.Entry{{Index: 8, Term: 3, Cmd: []byte("b")}} },
+		"entries":  func(m *proto.Message) { m.Entries = nil },
+		"from":     func(m *proto.Message) { m.From = 3 },
+		"snapshot": func(m *proto.Message) { m.Snapshot.Index = 5 },
+	} {
+		m := base
+		mutate(&m)
+		if netFaultKey(&m) == k {
+			t.Errorf("a message differing in %s keyed the same as the original", name)
+		}
 	}
 }
 
