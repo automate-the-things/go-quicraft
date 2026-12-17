@@ -115,3 +115,59 @@ func TestReplay_StateRecordWrongSizeRefused(t *testing.T) {
 		})
 	}
 }
+
+// TestSaveNodeState_ZeroStateClearsHold saves a hold-only state, clears it by
+// saving logdb.State{}, and reopens: the cleared state must be what reads
+// return, before and after the reopen (#1499).
+func TestSaveNodeState_ZeroStateClearsHold(t *testing.T) {
+	dir := t.TempDir()
+	db := openStateHoldWAL(t, dir)
+	held := logdb.State{LogHoldIndex: 41, LogHoldTerm: 6, LogHoldCause: 2}
+	if err := db.SaveNodeState(goldenKey.ShardID, goldenKey.ReplicaID, held); err != nil {
+		t.Fatalf("SaveNodeState(held): %v", err)
+	}
+	if got := readGoldenNodeState(t, db); got != held {
+		t.Fatalf("after set state = %+v, want %+v", got, held)
+	}
+	if err := db.SaveNodeState(goldenKey.ShardID, goldenKey.ReplicaID, logdb.State{}); err != nil {
+		t.Fatalf("SaveNodeState(zero): %v", err)
+	}
+	if got := readGoldenNodeState(t, db); got != (logdb.State{}) {
+		t.Fatalf("after clear state = %+v, want the zero state", got)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	db = openStateHoldWAL(t, dir)
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+	if got := readGoldenNodeState(t, db); got != (logdb.State{}) {
+		t.Fatalf("after reopen state = %+v, want the zero state", got)
+	}
+}
+
+// TestSaveState_ZeroStateInUpdateKeepsStoredState checks that SaveState
+// still treats an all-zero State as "no hard state in this update": the
+// stored state stays.
+func TestSaveState_ZeroStateInUpdateKeepsStoredState(t *testing.T) {
+	db := openStateHoldWAL(t, t.TempDir())
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+	held := logdb.State{Term: 3, Vote: 2, LogHoldIndex: 41, LogHoldTerm: 6, LogHoldCause: 2}
+	if err := db.SaveNodeState(goldenKey.ShardID, goldenKey.ReplicaID, held); err != nil {
+		t.Fatalf("SaveNodeState: %v", err)
+	}
+	if err := db.SaveState([]logdb.Update{{ShardID: goldenKey.ShardID, ReplicaID: goldenKey.ReplicaID}}); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+	if got := readGoldenNodeState(t, db); got != held {
+		t.Fatalf("state = %+v, want the stored %+v", got, held)
+	}
+}
