@@ -733,8 +733,28 @@ ci-errfs:
 # request changes the transport, pkg/proto, pkg/wireswitch.go or the raft
 # package, and on the full tier; release.yml runs it as a gate (#1465).
 .PHONY: ci-nextwire
+#
+# `go test` passes when -run matches nothing (a dropped tag, a renamed test),
+# so the tagged build lists its selection first and every required test must
+# be in it; then the run counts the passes (docs/testing/infrastructure.md).
+NEXTWIRE_TESTS := TestNextWire_RollingUpgradeSwitchesOnlyOnceEveryReplicaRunsIt \
+	TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts
+.PHONY: ci-nextwire
 ci-nextwire:
-	$(GO) test -race -count=1 -tags=quicraft_nextwire ./pkg/ -run '^TestNextWire_'
+	@listing=$$($(GO) test -race -tags=quicraft_nextwire -list='^TestNextWire_' ./pkg/) || { printf '%s\n' "$$listing"; exit 1; }; \
+	for t in $(NEXTWIRE_TESTS); do \
+		if ! printf '%s\n' "$$listing" | grep -qx "$$t"; then \
+			echo "FAIL: -tags=quicraft_nextwire ./pkg/ does not discover $$t"; exit 1; \
+		fi; \
+	done
+	@out=$$($(GO) test -race -count=1 -v -tags=quicraft_nextwire ./pkg/ -run '^TestNextWire_' 2>&1); rc=$$?; \
+	printf '%s\n' "$$out" | grep -E '^(--- |ok|FAIL|PASS)'; \
+	[ $$rc -eq 0 ] || { printf '%s\n' "$$out" | tail -n 200; exit $$rc; }; \
+	for t in $(NEXTWIRE_TESTS); do \
+		if ! printf '%s\n' "$$out" | grep -qx -- "--- PASS: $$t ([0-9.]*s)"; then \
+			echo "FAIL: $$t did not pass under -tags=quicraft_nextwire"; exit 1; \
+		fi; \
+	done
 
 # ============================================================================
 # Performance Comparison Benchmarks
