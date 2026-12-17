@@ -342,7 +342,7 @@ type AtRestProtectedLogDB interface {
 
 // LogMemoryReporter is an optional interface a LogDB implements to report how
 // many bytes of log entries it holds in memory. Each entry counts as
-// EntryMemorySize, the measure the raft in-memory log and rate limiter use.
+// proto.Entry.Size (the fixed header plus the command payload), the measure the raft in-memory log and rate limiter use.
 //
 // Both methods read atomic counters and take no lock, so a caller never waits
 // behind a write or an fsync to read them. A LogDB that does not implement
