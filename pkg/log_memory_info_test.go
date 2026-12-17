@@ -16,6 +16,7 @@ package quicraft
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -122,5 +123,103 @@ func TestSafeMetricsCollector_ForwardsSetLogMemorySource(t *testing.T) {
 	bad.SetLogMemorySource(func() uint64 { return 1 })
 	if bad.PanicCount() != 1 {
 		t.Fatalf("PanicCount = %d, want 1", bad.PanicCount())
+	}
+}
+
+// TestSampledMetricsCollector_ReportsLogMemory covers the documented setup
+// WithMetrics(NewSampledMetricsCollector(prom, n)): the sampling wrapper must
+// pass the log-memory source through, or quicraft_logdb_memory_bytes stays 0.
+func TestSampledMetricsCollector_ReportsLogMemory(t *testing.T) {
+	prom := NewPrometheusMetricsCollector()
+	sampled := NewSampledMetricsCollector(prom, 100)
+	var c MetricsCollector = sampled
+	lm, ok := c.(LogMemoryMetrics)
+	if !ok {
+		t.Fatalf("%T does not implement LogMemoryMetrics", sampled)
+	}
+	lm.SetLogMemorySource(func() uint64 { return 321 })
+	if got := logMemoryGauge(t, prom); got != 321 {
+		t.Fatalf("gauge through the sampling wrapper = %d, want 321", got)
+	}
+	lm.SetLogMemorySource(nil)
+	if got := logMemoryGauge(t, prom); got != 0 {
+		t.Fatalf("gauge after a nil source = %d, want 0", got)
+	}
+
+	// An inner collector without the interface: the forward is a no-op.
+	NewSampledMetricsCollector(&lifecycleCollector{}, 10).SetLogMemorySource(func() uint64 { return 1 })
+
+	// The host gauge, end to end, with the sampled collector installed.
+	h := newMetricsLifecycleHost(t, NewSampledMetricsCollector(prom, 100))
+	const shardID = 92
+	startLifecycleShard(t, h, shardID)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := h.SyncPropose(ctx, shardID, make([]byte, 256)); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
+	}
+	rep, ok := h.logdb.(logdb.LogMemoryReporter)
+	if !ok {
+		t.Fatalf("%T does not implement logdb.LogMemoryReporter", h.logdb)
+	}
+	if got, want := logMemoryGauge(t, prom), rep.TotalLogMemory(); got != want || got == 0 {
+		t.Fatalf("quicraft_logdb_memory_bytes (sampled) = %d, store total %d", got, want)
+	}
+}
+
+// logMemorySourceRecorder records every source the host hands it.
+type logMemorySourceRecorder struct {
+	NoOpMetricsCollector
+	mu      sync.Mutex
+	sources []func() uint64
+}
+
+func (r *logMemorySourceRecorder) SetLogMemorySource(total func() uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sources = append(r.sources, total)
+}
+
+func (r *logMemorySourceRecorder) last() (func() uint64, int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.sources) == 0 {
+		return nil, 0
+	}
+	return r.sources[len(r.sources)-1], len(r.sources)
+}
+
+// TestHostClose_DetachesLogMemorySource: a closed host must not keep its log
+// store reachable through the metrics collector, and its gauge must read 0.
+func TestHostClose_DetachesLogMemorySource(t *testing.T) {
+	rec := &logMemorySourceRecorder{}
+	h := newMetricsLifecycleHost(t, rec)
+	if src, _ := rec.last(); src == nil {
+		t.Fatal("a running host installed no log-memory source")
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if src, n := rec.last(); src != nil {
+		t.Fatalf("after Close the collector still holds the host's source (%d calls)", n)
+	}
+
+	prom := NewPrometheusMetricsCollector()
+	h2 := newMetricsLifecycleHost(t, prom)
+	const shardID = 93
+	startLifecycleShard(t, h2, shardID)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := h2.SyncPropose(ctx, shardID, make([]byte, 128)); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
+	}
+	if logMemoryGauge(t, prom) == 0 {
+		t.Fatal("gauge of a running host with entries = 0")
+	}
+	if err := h2.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := logMemoryGauge(t, prom); got != 0 {
+		t.Fatalf("gauge of a closed host = %d, want 0", got)
 	}
 }
