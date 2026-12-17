@@ -263,6 +263,14 @@ type Peer struct {
 	// then: a marker that merely trails the commit index until the next
 	// commit batch is not behind. Step worker only.
 	configFoldReadFailed bool
+
+	// commitInFlight is true from a GetUpdate or GetPiggybackUpdate that
+	// hands out committed entries until the Commit that takes them advances
+	// processed. The batch in flight starts at processed+1, so while it is set
+	// retryConfigFold folds no further than processed: the batch is folded by
+	// its own Commit. An update that is never committed leaves it set, which
+	// only keeps the retry at the delivered index.
+	commitInFlight bool
 }
 
 // NewPeer creates a new Peer for the given shard configuration and log
@@ -645,19 +653,22 @@ func (p *Peer) RequestConfigFold() {
 	p.foldRequested.Store(true)
 }
 
-// retryConfigFold folds again up to the index already delivered to Commit (the
-// processed marker, never above the commit index) when the fold marker is below
-// it, as the campaign gate does: one pass that stops at the first entry
+// retryConfigFold folds again up to the commit index, or while a batch is in
+// flight up to the index already delivered to Commit, when the fold marker is
+// below it, as the campaign gate does: one pass that stops at the first entry
 // it cannot read. Called from the step worker only, on a heartbeat after a
 // failed read (configFoldReadFailed) and on a requested Tick, so reads never overlap and a store that keeps failing costs
 // one read per heartbeat. A configuration fault found on the way is stored, so
 // the engine fails the shard.
 func (p *Peer) retryConfigFold() {
-	// No further than the index already delivered to Commit: a batch GetUpdate
-	// handed out and Commit has not yet taken is in flight, and is folded by
-	// its own Commit. Folding it here first would move the marker past what the
-	// apply path has been given.
-	to := min(p.r.log.committed, p.r.log.processed)
+	// No further than the index already delivered to Commit while a batch is
+	// in flight: GetUpdate handed it out and Commit has not yet taken it, and
+	// it is folded by its own Commit. Folding it here first would move the
+	// marker past what the apply path has been given.
+	to := p.r.log.committed
+	if p.commitInFlight {
+		to = min(to, p.r.log.processed)
+	}
 	if p.configFault != nil || p.configFoldedThrough >= to {
 		return
 	}
@@ -1676,6 +1687,7 @@ func (p *Peer) GetUpdate(moreEntriesToApply bool, lastApplied uint64) (proto.Upd
 		if len(committedEntries) > 0 {
 			update.CommittedEntries = committedEntries
 			update.SetCommittedEntriesPooled(pooled)
+			p.commitInFlight = true
 		}
 	}
 
@@ -1815,6 +1827,7 @@ func (p *Peer) GetPiggybackUpdate(lastApplied uint64) (proto.Update, error) {
 	if len(committedEntries) == 0 {
 		return proto.Update{}, nil
 	}
+	p.commitInFlight = true
 	hs := p.r.hardState()
 	if hs.Commit > saved {
 		hs.Commit = saved
@@ -1942,6 +1955,7 @@ func (p *Peer) Commit(update proto.Update) error {
 	if len(update.CommittedEntries) > 0 {
 		lastProcessed := update.CommittedEntries[len(update.CommittedEntries)-1].Index
 		p.r.log.appliedTo(lastProcessed)
+		p.commitInFlight = false
 
 		// Apply committed config changes to membership and sync raft
 		// remotes. This is THE point where membership takes effect
