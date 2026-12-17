@@ -147,6 +147,14 @@ func importTermAdd(ctx context.Context, t *testing.T, c *removeDataCluster, live
 				c.addrs[i], c.hosts[i].NodeIdentity(), 0)
 		},
 		func(m *Membership) bool { _, ok := m.Nodes[id]; return ok }, nil)
+	importTermJoin(ctx, t, c, live, i)
+}
+
+// importTermJoin starts host i's replica as a joiner and waits until every
+// replica in live, and the joiner, lists it.
+func importTermJoin(ctx context.Context, t *testing.T, c *removeDataCluster, live []int, i int) {
+	t.Helper()
+	id := uint64(i + 1)
 	if err := c.hosts[i].StartShard(nil, true, kv.NewMemoryCreateFunc(),
 		importTermShardConfig(c, id, i)); err != nil {
 		t.Fatalf("StartShard(join, %d): %v", id, err)
@@ -312,10 +320,41 @@ func TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites(t *testing.T)
 			"InstallSnapshot", snap.Index, err)
 	}
 
-	importTermAdd(ctx, t, c, []int{0, 1}, 2)
+	// Host 2 joins as a voter holding only a snapshot: the leader snapshots
+	// after the membership change names host 2 and before host 2 starts, so
+	// InstallSnapshot is all host 2 receives and no entry lies past it.
+	c.changeMembership(ctx, []int{0, 1}, "SyncRequestAddNodeWithIdentity(3)",
+		func(actx context.Context, lead int) error {
+			return c.hosts[lead].SyncRequestAddNodeWithIdentity(actx, removeDataShard, 3,
+				c.addrs[2], c.hosts[2].NodeIdentity(), 0)
+		},
+		func(m *Membership) bool { _, ok := m.Nodes[3]; return ok }, nil)
+	snapIndex, err := c.hosts[0].SyncRequestSnapshot(ctx, removeDataShard, SnapshotOption{})
+	if err != nil {
+		t.Fatalf("SyncRequestSnapshot (host 0): %v", err)
+	}
+	importTermJoin(ctx, t, c, []int{0, 1}, 2)
+	snap, err := c.hosts[2].logdb.GetSnapshot(removeDataShard, 3)
+	if err != nil || snap.Index < snapIndex {
+		t.Fatalf("host 2 holds snapshot index %d (err %v), want at least %d: it was not "+
+			"caught up by InstallSnapshot", snap.Index, err, snapIndex)
+	}
+	first, n, err := c.hosts[2].logdb.EntryRange(removeDataShard, 3)
+	if err != nil {
+		t.Fatalf("EntryRange (host 2): %v", err)
+	}
+	if n > 0 && first+n-1 > snap.Index {
+		t.Fatalf("host 2 holds entries %d..%d past its snapshot index %d: it is not a "+
+			"snapshot-only voter", first, first+n-1, snap.Index)
+	}
+
+	// Stopping the leader leaves two of the three voters: the election needs
+	// the snapshot-only voter's vote, and must not hand it the leadership
+	// over host 1, which holds the answered writes.
 	importTermStop(t, c, 0)
 
 	importTermRequireAnswered(ctx, t, c, []int{1, 2}, keys, snapTerm)
+	importTermRequireAnsweredTerm(t, c, []int{1, 2}, snapTerm)
 }
 
 // errImportTermCrash is what importCrashLogDB returns for a write the process
