@@ -30,6 +30,8 @@ var _ MetricsCollector = (*PrometheusMetricsCollector)(nil)
 
 var _ LogMemoryMetrics = (*PrometheusMetricsCollector)(nil)
 
+var _ LogMemoryMetrics = (*SampledMetricsCollector)(nil)
+
 // latencyBuckets defines histogram buckets for latency observations in seconds.
 // Range: 100us to 10s covering microsecond-level fast-path through slow I/O.
 var latencyBuckets = []float64{
@@ -978,6 +980,17 @@ func NewSampledMetricsCollector(inner MetricsCollector, sampleRate uint64) *Samp
 	return &SampledMetricsCollector{
 		MetricsCollector: inner,
 		SampleRate:       sampleRate,
+	}
+}
+
+// SetLogMemorySource forwards to the wrapped collector when it implements
+// LogMemoryMetrics, so the documented
+// WithMetrics(NewSampledMetricsCollector(prom, ...)) setup reports
+// quicraft_logdb_memory_bytes. The gauge is read at scrape time, so it is
+// never sampled. It implements LogMemoryMetrics.
+func (s *SampledMetricsCollector) SetLogMemorySource(total func() uint64) {
+	if lm, ok := s.MetricsCollector.(LogMemoryMetrics); ok {
+		lm.SetLogMemorySource(total)
 	}
 }
 
