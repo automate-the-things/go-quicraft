@@ -189,6 +189,12 @@ type MetricsCollector interface {
 // references the host's log store, and calls SetLogMemorySource(nil) only
 // while the collector still holds that host's callback: when hosts share a
 // collector, the gauge follows the host that installed its source last.
+// Hosts share a collector when they are handed the same one, whatever
+// sampling wrappers sit around it. A setter that panics or calls
+// runtime.Goexit installs nothing as far as the host can tell, and a setter
+// call that races another host's may be followed by one more that sets the
+// collector back to the source of the host that owns the gauge; no call is
+// made with a host lock held, so a setter may close another host.
 type LogMemoryMetrics interface {
 	// SetLogMemorySource sets the function the collector calls to read the
 	// total bytes of log entries the log store holds in memory.

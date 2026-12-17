@@ -4558,35 +4558,196 @@ func (s *logMemorySource) total() uint64 {
 // revoke drops the log store: the callback reads 0 from now on.
 func (s *logMemorySource) revoke() { s.rep.Store(nil) }
 
-// logMemoryOwners records, for each collector that can be a map key, the
-// source last installed on it. Several hosts may share one collector; only
-// the host whose source the collector holds clears it, so closing an older
-// host never zeroes the gauge of the newer one. logMemoryOwnersMu is held
-// across the collector call too, so the record and the collector's source
-// change in the same order.
-var (
-	logMemoryOwnersMu sync.Mutex
-	logMemoryOwners   = map[any]*logMemorySource{}
-)
+// logMemoryOwner records which host's source one collector's log-memory
+// gauge holds. Several hosts may share one collector; only the host whose
+// source the collector holds clears it, so closing an older host never
+// zeroes the gauge of a newer one.
+type logMemoryOwner struct {
+	// collector is the collector under every wrapper: logMemoryCollector.
+	collector any
+	// src is the source the collector holds, nil for none.
+	src *logMemorySource
+	// srcSeq is the decision that installed src, 0 once it was cleared.
+	srcSeq uint64
+	// seq numbers the decisions on this collector. A call that finds a
+	// later decision when it returns may have landed out of order with
+	// another host's, so the collector is set to src once more.
+	seq uint64
+	// calls counts the hosts with a collector call in flight; the record
+	// is dropped only when there are none and no source is held.
+	calls int
+}
 
-// logMemoryOwnerKey returns the key under which the collector's owner is
-// recorded: the embedder's collector inside the panic guard, if it can be a
-// map key; ok is false otherwise.
-func logMemoryOwnerKey(c MetricsCollector) (key any, ok bool) {
-	var k any = c
-	if safe, isSafe := c.(*safeMetricsCollector); isSafe {
-		k = safe.inner
+// logMemoryOwners holds one record per collector that holds, or is being
+// handed, a host's log-memory source. The lock guards the records only: the
+// collector is embedder code and is never called with it held, so a
+// collector that closes another host from its setter does not deadlock.
+var logMemoryOwners struct {
+	mu      sync.Mutex
+	records []*logMemoryOwner
+}
+
+// logMemoryReassertLimit bounds the calls a host makes to bring a collector
+// back to its recorded source while other hosts keep racing it.
+const logMemoryReassertLimit = 8
+
+// logMemoryCollector returns the collector under the panic guard and the
+// sampling wrappers: the one whose gauge a host's source ends up in, which
+// hosts sharing it have in common whatever wraps it.
+func logMemoryCollector(c MetricsCollector) any {
+	for {
+		switch w := c.(type) {
+		case *safeMetricsCollector:
+			if w == nil {
+				return nil
+			}
+			c = w.inner
+		case *SampledMetricsCollector:
+			if w == nil {
+				return nil
+			}
+			c = w.MetricsCollector
+		default:
+			if c == nil {
+				return nil
+			}
+			return c
+		}
 	}
-	if k == nil || !reflect.ValueOf(k).Comparable() {
-		return nil, false
+}
+
+// sameCollector reports whether a and b are one collector: equal when they
+// can be compared, else of one type over the same shared state, as copies of
+// one collector value are.
+func sameCollector(a, b any) bool {
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if !va.IsValid() || !vb.IsValid() {
+		return va.IsValid() == vb.IsValid()
 	}
-	return k, true
+	if va.Type() != vb.Type() {
+		return false
+	}
+	if va.Comparable() && vb.Comparable() {
+		return a == b
+	}
+	return sameState(va, vb)
+}
+
+// sameState compares a and b, of one type, field by field: references
+// (maps, slices, pointers, channels, functions) by what they point at,
+// everything else by value.
+func sameState(a, b reflect.Value) bool {
+	switch a.Kind() {
+	case reflect.Map, reflect.Pointer, reflect.Chan, reflect.Func, reflect.UnsafePointer:
+		return a.Pointer() == b.Pointer()
+	case reflect.Slice:
+		return a.Pointer() == b.Pointer() && a.Len() == b.Len()
+	case reflect.Interface:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() && b.IsNil()
+		}
+		ea, eb := a.Elem(), b.Elem()
+		return ea.Type() == eb.Type() && sameState(ea, eb)
+	case reflect.Struct:
+		for i := range a.NumField() {
+			if !sameState(a.Field(i), b.Field(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Array:
+		for i := range a.Len() {
+			if !sameState(a.Index(i), b.Index(i)) {
+				return false
+			}
+		}
+		return true
+	default:
+		return a.Equal(b)
+	}
+}
+
+// logMemoryRecordLocked returns the record of collector c, creating it when
+// create is set; nil when there is none. logMemoryOwners.mu is held.
+func logMemoryRecordLocked(c any, create bool) *logMemoryOwner {
+	for _, r := range logMemoryOwners.records {
+		if sameCollector(r.collector, c) {
+			return r
+		}
+	}
+	if !create {
+		return nil
+	}
+	r := &logMemoryOwner{collector: c}
+	logMemoryOwners.records = append(logMemoryOwners.records, r)
+	return r
+}
+
+// releaseLocked ends one host's collector call; the record goes once no
+// call is in flight and no source is held. logMemoryOwners.mu is held.
+func (r *logMemoryOwner) releaseLocked() {
+	r.calls--
+	if r.calls > 0 || r.src != nil {
+		return
+	}
+	if i := slices.Index(logMemoryOwners.records, r); i >= 0 {
+		logMemoryOwners.records = slices.Delete(logMemoryOwners.records, i, i+1)
+	}
+}
+
+// setLogMemorySource hands total to the collector and reports whether its
+// setter returned normally: one that panicked installed nothing the host
+// can count on.
+func setLogMemorySource(lm LogMemoryMetrics, total func() uint64) bool {
+	if safe, ok := lm.(*safeMetricsCollector); ok {
+		return safe.setLogMemorySource(total)
+	}
+	lm.SetLogMemorySource(total)
+	return true
+}
+
+// reassertLogMemorySource sets the collector to the source recorded for it,
+// again while another host's decision came in during the call, so the
+// collector ends on the recorded source whatever order racing calls landed
+// in. The caller holds a call on r, so r stays the collector's record.
+func reassertLogMemorySource(lm LogMemoryMetrics, r *logMemoryOwner) {
+	for range logMemoryReassertLimit {
+		if reassertLogMemorySourceOnce(lm, r) {
+			return
+		}
+	}
+}
+
+// reassertLogMemorySourceOnce makes one call of reassertLogMemorySource and
+// reports whether no other decision came in during it.
+func reassertLogMemorySourceOnce(lm LogMemoryMetrics, r *logMemoryOwner) (settled bool) {
+	logMemoryOwners.mu.Lock()
+	want := r.src
+	r.seq++
+	r.calls++
+	seq := r.seq
+	logMemoryOwners.mu.Unlock()
+	defer func() {
+		logMemoryOwners.mu.Lock()
+		settled = r.seq == seq
+		r.releaseLocked()
+		logMemoryOwners.mu.Unlock()
+	}()
+	var total func() uint64
+	if want != nil {
+		total = want.total
+	}
+	setLogMemorySource(lm, total)
+	return settled
 }
 
 // attachLogMemorySource points the collector's log-memory gauge at the log
-// store when both support it. The host records its source before the
+// store when both support it. The host keeps its source before the
 // collector sees it, so cleanup can revoke a source whose install was
-// interrupted by a panic or a runtime.Goexit.
+// interrupted by a panic or a runtime.Goexit. The host owns the gauge only
+// once the setter returned normally: after a panic, a runtime.Goexit, or a
+// call that raced another host's, the collector is set back to the source
+// recorded for it.
 func (h *Host) attachLogMemorySource() {
 	lm, ok := h.metrics.(LogMemoryMetrics)
 	if !ok {
@@ -4599,21 +4760,41 @@ func (h *Host) attachLogMemorySource() {
 	src := &logMemorySource{}
 	src.rep.Store(&rep)
 	h.logMemSrc = src
-	logMemoryOwnersMu.Lock()
-	defer logMemoryOwnersMu.Unlock()
-	if key, keyed := logMemoryOwnerKey(h.metrics); keyed {
-		logMemoryOwners[key] = src
-	}
-	lm.SetLogMemorySource(src.total)
+	coll := logMemoryCollector(h.metrics)
+	logMemoryOwners.mu.Lock()
+	r := logMemoryRecordLocked(coll, true)
+	r.seq++
+	r.calls++
+	seq := r.seq
+	logMemoryOwners.mu.Unlock()
+
+	installed := false
+	// Deferred, so it runs too when the setter ends this goroutine with
+	// runtime.Goexit; the correction call runs isolated for the same reason.
+	defer func() {
+		logMemoryOwners.mu.Lock()
+		if installed && seq > r.srcSeq {
+			r.src, r.srcSeq = src, seq
+		}
+		settled := installed && r.seq == seq
+		logMemoryOwners.mu.Unlock()
+		if !settled {
+			supervise.RunEach(1, func(int) { reassertLogMemorySource(lm, r) })
+		}
+		logMemoryOwners.mu.Lock()
+		r.releaseLocked()
+		logMemoryOwners.mu.Unlock()
+	}()
+	installed = setLogMemorySource(lm, src.total)
 }
 
 // detachLogMemorySource revokes the host's log-memory source, so a closed or
 // failed host reports no bytes and the collector no longer reaches its log
 // store, whether or not the collector kept the callback. It clears the
-// collector's source only while the collector still holds this host's: a
-// host never clears a source another host installed, and a host that
-// installed none clears nothing. A callback that panics or calls
-// runtime.Goexit ends only itself.
+// collector's source only while the collector holds this host's: a host
+// never clears a source another host installed, and a host that installed
+// none clears nothing. A callback that panics or calls runtime.Goexit ends
+// only itself.
 func (h *Host) detachLogMemorySource() {
 	src := h.logMemSrc
 	if src == nil {
@@ -4624,18 +4805,24 @@ func (h *Host) detachLogMemorySource() {
 	if !ok {
 		return
 	}
-	logMemoryOwnersMu.Lock()
-	defer logMemoryOwnersMu.Unlock()
-	key, keyed := logMemoryOwnerKey(h.metrics)
-	if !keyed || logMemoryOwners[key] != src {
+	coll := logMemoryCollector(h.metrics)
+	logMemoryOwners.mu.Lock()
+	r := logMemoryRecordLocked(coll, false)
+	if r == nil || r.src != src {
+		logMemoryOwners.mu.Unlock()
 		return
 	}
-	delete(logMemoryOwners, key)
+	r.src, r.srcSeq = nil, 0
+	r.calls++
+	logMemoryOwners.mu.Unlock()
 	// The collector is embedder code running inside Close's stopOnce: a
 	// panic guard cannot stop a runtime.Goexit from ending this goroutine
 	// before the LogDB, the barriers and the directory lock are released,
 	// so the call runs isolated.
-	supervise.RunEach(1, func(int) { lm.SetLogMemorySource(nil) })
+	supervise.RunEach(1, func(int) { reassertLogMemorySource(lm, r) })
+	logMemoryOwners.mu.Lock()
+	r.releaseLocked()
+	logMemoryOwners.mu.Unlock()
 }
 
 // copyIdentityMap returns a deep copy of a replicaID -> node identity map,
