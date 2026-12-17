@@ -947,6 +947,45 @@ func tickPeerToLeader(peer *raft.Peer) {
 	}
 }
 
+// newCommittedTestLogReader returns a log reader on the given membership
+// whose log holds Normal entries 1..applied at term 1, committed through
+// applied. A nil LogDB keeps the entries readable from the reader's cache.
+// A peer built on it folds its config through applied with
+// foldTestPeerThrough; a snapshot save at applied needs the fold there.
+func newCommittedTestLogReader(
+	t *testing.T, shardID, replicaID uint64, ms proto.Membership, applied uint64,
+) *logdb.LogReader {
+	t.Helper()
+	lr := logdb.NewLogReader(shardID, replicaID, nil)
+	if err := lr.ApplySnapshot(proto.Snapshot{Index: 0, Term: 0, Membership: ms}); err != nil {
+		t.Fatalf("ApplySnapshot: %v", err)
+	}
+	if applied == 0 {
+		return lr
+	}
+	entries := make([]proto.Entry, 0, applied)
+	for i := uint64(1); i <= applied; i++ {
+		entries = append(entries, proto.Entry{Index: i, Term: 1, Type: proto.EntryNormal})
+	}
+	if err := lr.Append(entries); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	lr.SetState(proto.State{Term: 1, Commit: applied})
+	return lr
+}
+
+// foldTestPeerThrough folds the peer's committed config through applied,
+// as the apply path does, and checks that the marker reached it.
+func foldTestPeerThrough(t *testing.T, peer *raft.Peer, applied uint64) {
+	t.Helper()
+	if _, err := peer.SetProcessedIndex(applied); err != nil {
+		t.Fatalf("SetProcessedIndex(%d): %v", applied, err)
+	}
+	if got := peer.ConfigFoldedThrough(); got != applied {
+		t.Fatalf("setup: fold marker %d after SetProcessedIndex(%d)", got, applied)
+	}
+}
+
 func TestStepWorker_Tick_InvokesPeerTick(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -3765,7 +3804,16 @@ func TestSaveSnapshot_FullPipeline(t *testing.T) {
 	cfg.SetDefaults()
 	ss := &largeSaveSnapshotter{data: []byte("test-snapshot-data")}
 
-	peer, lr := newTestPeer(t, 1, 1)
+	// The state machine stands at 42, so the log holds, commits and folds
+	// entries 1..42 as a running shard's would before a save at 42.
+	lr := newCommittedTestLogReader(t, 1, 1, proto.Membership{
+		Addresses: map[uint64]string{1: "localhost:0"},
+	}, 42)
+	peer, err := raft.NewPeer(cfg, lr, nil)
+	if err != nil {
+		t.Fatalf("failed to create peer: %v", err)
+	}
+	foldTestPeerThrough(t, peer, 42)
 	tickPeerToLeader(peer)
 
 	node := NewNode(peer, nil, lr, cfg, ss, snapDir, nil)

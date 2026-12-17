@@ -601,9 +601,11 @@ type raft struct {
 	// onCampaign is called when an election starts. Set by Peer. Nil-safe.
 	onCampaign func(shardID, replicaID, term uint64)
 
-	// resolveStaleConfig folds the committed configuration tail this replica
-	// recovered with into the membership and reports whether the configuration
-	// is now current. Set by NewPeer; see Peer.staleConfigThrough.
+	// resolveStaleConfig folds the committed configuration up to the commit
+	// index, builds the campaign view from the changes the log proves
+	// committed above it, and reports whether this replica may campaign. It
+	// never raises the commit index. Set by NewPeer; see
+	// Peer.resolveStaleStartupConfig.
 	//
 	// It is NIL on a bare raft, which is the correct answer there rather than a
 	// missing check: membership under config-in-log is owned by the Peer, and a
@@ -3839,26 +3841,36 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 // Snapshot handling
 // --------------------------------------------------------------------------
 
-// snapshotVotingBitCount returns how many ReadIndex ackBits positions the given
-// membership would consume on this replica. It deliberately mirrors the
-// arithmetic of rebuildRemotesFromMembership followed by rebuildReplicaToBit —
-// remotes are Addresses minus self, witnesses are Witnesses minus self, plus
-// one bit for self — rather than counting the maps directly, because the two
-// differ whenever the snapshot names a configuration this replica is not in,
-// and it is rebuildReplicaToBit's count that has to be bounded. Observers are
-// excluded for the same reason they are there: they get no bit.
-func snapshotVotingBitCount(m proto.Membership, self uint64) int {
-	// Self always occupies bit 0, whether or not the membership lists it.
-	count := 1
-	for id := range m.Addresses {
+// votingBitsFor returns how many ReadIndex ackBits positions a membership with
+// the given voters, witnesses and observers occupies on replica self, counted
+// before the raft maps are rebuilt from it: every voter and witness other than
+// self, plus self's own bit when it holds a vote (selfHoldsVotingBit). The role
+// is the one checkSelfRole derives: a listed observer holds no bit, a listed
+// voter or witness holds one, and a replica the membership does not list keeps
+// its current role, selfObserver. An observer of a full 64-voter shard
+// therefore occupies no position, whether the membership arrives in a
+// snapshot (handleSnapshot) or as an applied configuration
+// (Peer.membershipVotingBitCount).
+func votingBitsFor(addresses, witnesses, observers map[uint64]string, self uint64, selfObserver bool) int {
+	count := 0
+	for id := range addresses {
 		if id != self {
 			count++
 		}
 	}
-	for id := range m.Witnesses {
+	for id := range witnesses {
 		if id != self {
 			count++
 		}
+	}
+	_, listedVoter := addresses[self]
+	_, listedWitness := witnesses[self]
+	_, listedObserver := observers[self]
+	if listedVoter || listedWitness || listedObserver {
+		selfObserver = listedObserver
+	}
+	if !selfObserver {
+		count++
 	}
 	return count
 }
@@ -3949,7 +3961,8 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 			"error", err)
 		return err
 	}
-	if bits := snapshotVotingBitCount(msg.Snapshot.Membership, r.replicaID); bits > maxVotingMembers {
+	if bits := votingBitsFor(msg.Snapshot.Membership.Addresses, msg.Snapshot.Membership.Witnesses,
+		msg.Snapshot.Membership.Observers, r.replicaID, r.isObserver); bits > maxVotingMembers {
 		slog.Error("dropped install snapshot naming more voting members than the ReadIndex ackBits word can address",
 			"shard", r.shardID,
 			"replica", r.replicaID,
@@ -5405,13 +5418,27 @@ func (r *raft) invalidateLease() {
 }
 
 // votingBitCount returns how many ReadIndex ackBits positions this replica's
-// CURRENT voting set occupies: every remote, every witness, and self, which is
-// seated at bit 0 whether or not the configuration lists this replica.
+// CURRENT voting set occupies: every remote, every witness, and self while it
+// holds a voting bit (see selfHoldsVotingBit).
 // It is the exact quantity rebuildReplicaToBit is bounded by, factored out so
 // that the places which can GROW that set check the same number the place which
 // consumes it does.
 func (r *raft) votingBitCount() int {
-	return len(r.remotes) + len(r.witnesses) + 1
+	n := len(r.remotes) + len(r.witnesses)
+	if r.selfHoldsVotingBit() {
+		n++
+	}
+	return n
+}
+
+// selfHoldsVotingBit reports whether rebuildReplicaToBit seats this replica.
+// An observer holds no vote: it never leads, so it never collects ReadIndex
+// acks, and nothing ever acks into a bit of its own. Seating it anyway would
+// make an observer of a full 64-voter shard count 65 positions and fail a
+// shard whose voting set fits the word. Every other replica keeps bit 0, as
+// before: a leader always holds a vote, since setObserver steps a leader down.
+func (r *raft) selfHoldsVotingBit() bool {
+	return !r.isObserver
 }
 
 // rebuildReplicaToBit constructs the replicaToBit mapping from the current
@@ -5461,8 +5488,10 @@ func (r *raft) rebuildReplicaToBit() error {
 	prev := r.replicaToBit
 	r.replicaToBit = make(map[uint64]uint8, votingCount)
 	var bit uint8
-	r.replicaToBit[r.replicaID] = bit
-	bit++
+	if r.selfHoldsVotingBit() {
+		r.replicaToBit[r.replicaID] = bit
+		bit++
+	}
 	for id, rm := range r.remotes {
 		r.replicaToBit[id] = bit
 		bit++
@@ -5485,11 +5514,18 @@ func (r *raft) rebuildReplicaToBit() error {
 	// set of replicas satisfy the ReadIndex check — a stale-read hazard.
 	// Dropping recorded acks is safe: the pending heartbeat round keeps
 	// re-confirming and the entries simply take one more response each.
-	// Self is always bit 0, matching the creation-time self-ack.
-	selfMask := uint64(1) << r.replicaToBit[r.replicaID]
+	// Self is bit 0 while it holds a voting bit, matching the creation-time
+	// self-ack; a replica without one (an observer, which never leads) has no
+	// self-ack to keep.
+	var selfMask uint64
+	var selfAcks int
+	if pos, seated := r.replicaToBit[r.replicaID]; seated {
+		selfMask = uint64(1) << pos
+		selfAcks = 1
+	}
 	for i := range r.pendingReadIndex {
 		r.pendingReadIndex[i].ackBits = selfMask
-		r.pendingReadIndex[i].ackCount = 1
+		r.pendingReadIndex[i].ackCount = selfAcks
 	}
 	// Arm a fresh confirmation heartbeat round: responses to the previous
 	// round may have all arrived already (and were just discarded), and
