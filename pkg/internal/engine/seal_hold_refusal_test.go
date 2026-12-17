@@ -459,7 +459,6 @@ func TestRefusalFor_WrapperOwnCause(t *testing.T) {
 	}
 }
 
-
 // TestRefusalFor_WrapperKeepsWrappedKinds checks that a wrapper's named shard
 // keeps every error of the wrapper's tree that holds no other shard's
 // refusal whole: a wrapped *os.PathError around ENOSPC still matches
