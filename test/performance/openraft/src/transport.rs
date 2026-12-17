@@ -84,7 +84,8 @@ pub struct TlsMaterial {
 /// No files are written to disk.
 pub fn generate_tls_material() -> TlsMaterial {
     // ── CA ──────────────────────────────────────────────────────────────────
-    let ca_key = KeyPair::generate().expect("CA key generation failed");
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .expect("CA key generation failed");
     let mut ca_params =
         rcgen::CertificateParams::new(vec!["bench-ca".to_string()]).expect("CA params failed");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -92,7 +93,8 @@ pub fn generate_tls_material() -> TlsMaterial {
 
     // ── end-entity (node) cert ───────────────────────────────────────────────
     // Used for both server and client auth (mutual TLS).
-    let node_key = KeyPair::generate().expect("node key generation failed");
+    let node_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .expect("node key generation failed");
     let mut node_params =
         rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("node params failed");
     node_params
