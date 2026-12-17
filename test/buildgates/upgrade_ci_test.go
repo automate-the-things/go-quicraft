@@ -17,6 +17,7 @@ package buildgates
 import (
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -167,5 +168,66 @@ func TestUpgradeStageCarriesNoCredential(t *testing.T) {
 		if !allowed[v] {
 			t.Errorf("in-toolchain-image.sh passes %s into a bridge stage; blank it in the upgrade step and list it here", v)
 		}
+	}
+}
+
+// releaseNeeds is the part of release.yml TestReleasePublishNeedsUpgrade
+// reads: each job's needs (a name or a list) and its run steps.
+type releaseNeeds struct {
+	Jobs map[string]struct {
+		Needs yaml.Node `yaml:"needs"`
+		Steps []struct {
+			Run string `yaml:"run"`
+		} `yaml:"steps"`
+	} `yaml:"jobs"`
+}
+
+// jobNeeds returns a job's needs whether written as one name or a list.
+func jobNeeds(t *testing.T, n yaml.Node) []string {
+	t.Helper()
+	var one string
+	if n.Kind == yaml.ScalarNode && n.Decode(&one) == nil {
+		return []string{one}
+	}
+	var list []string
+	if n.Kind != 0 {
+		if err := n.Decode(&list); err != nil {
+			t.Fatalf("decode needs: %v", err)
+		}
+	}
+	return list
+}
+
+// TestReleasePublishNeedsUpgrade: release.yml's Publish job (`release`)
+// needs the `upgrade` job, which needs validate and runs the two-build
+// upgrade test from the release previous-candidate.sh picks, so no release
+// publishes without it (#1512).
+func TestReleasePublishNeedsUpgrade(t *testing.T) {
+	var wf releaseNeeds
+	if err := yaml.Unmarshal(readWorkflow(t, "release.yml"), &wf); err != nil {
+		t.Fatalf("parse release.yml: %v", err)
+	}
+	release, ok := wf.Jobs["release"]
+	if !ok {
+		t.Fatalf("release.yml has no `release` (Publish) job")
+	}
+	if !slices.Contains(jobNeeds(t, release.Needs), "upgrade") {
+		t.Errorf("release.yml's Publish job needs %v, not `upgrade`: a release would publish without the upgrade test", jobNeeds(t, release.Needs))
+	}
+	upgrade, ok := wf.Jobs["upgrade"]
+	if !ok {
+		t.Fatalf("release.yml has no `upgrade` job")
+	}
+	if needs := jobNeeds(t, upgrade.Needs); !slices.Equal(needs, []string{"validate"}) {
+		t.Errorf("release.yml's upgrade job needs %v, want validate", needs)
+	}
+	found := false
+	for _, s := range upgrade.Steps {
+		if strings.Contains(s.Run, "test/upgrade/previous-candidate.sh") && strings.Contains(s.Run, "make test-upgrade") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("release.yml's upgrade job has no step running test/upgrade/previous-candidate.sh and make test-upgrade")
 	}
 }
