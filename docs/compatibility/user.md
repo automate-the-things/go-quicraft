@@ -78,10 +78,24 @@ must do:
    before any node stops. Stopping writes does not bring a lagging replica up
    to date, and a snapshot covers only what its replica has applied, so for
    each shard:
-   1. Stop all writes to the cluster.
-   2. Establish the shard's committed index: on the shard's leader
-      (`Host.LeaderID`), read `Host.DiagRaftState(shardID).Committed`. With
-      writes stopped it covers every acknowledged write.
+   1. Stop all writes to the cluster, and let the writers drain: every
+      proposal they made has returned, acknowledged or failed.
+   2. Establish the shard's committed index with a quorum-confirmed barrier:
+      call `Host.ReadIndex(ctx, shardID)` with a `ctx` that carries a deadline
+      (`context.WithTimeout`), wait for its result with
+      `RequestState.Result()`, which returns when the request completes or
+      that deadline passes, and `Release` the request state once you have
+      the result. Use the result only when `Result` returns no error: its
+      `Value` is then the read index, which the shard's leader confirms with a
+      quorum of the shard before it answers; on an error (`ErrTimeout`, no
+      leader) retry the barrier. That index is the committed index the backup
+      must cover. This works on the source binary of every route, v1.0.0-rc.1
+      included, which has no `RequestState.Wait`. Do not read it
+      from `Host.LeaderID` and `Host.DiagRaftState(shardID).Committed`: both
+      report the asking node's local state, and a partitioned former leader
+      reports a lower commit index after a majority has acknowledged newer
+      writes. Taken after the writers drained, the barrier covers every
+      acknowledged write.
    3. Wait until the backup source, the replica you back up from, has applied
       through it: its `Host.ShardInfo(shardID).LastApplied` is at or above
       the committed index.
@@ -91,12 +105,16 @@ must do:
       `ExportSnapshot` exports the latest existing snapshot, which can omit
       acknowledged writes, so take the snapshot after the wait and export
       after it.
-   5. Verify the backup restores and covers the committed index: restore it
-      on a scratch host running the target version (import the artifact as
-      described in
+   5. Verify the backup restores and covers the committed index: on scratch
+      storage with the target version, run the whole restore sequence of
+      step 5 below, from empty directories through the bootstrap of each
+      replica to the import of the artifact, with the scratch replicas'
+      `WALDir`, `NodeHostDir` and every `Config.DataDir` on scratch paths of
+      their own, never a production path or one the source replica uses
+      (see also
       [Back up and restore](../multi-group-host/user.md#back-up-and-restore)),
-      start the shard there, and check its `ShardInfo.LastApplied` is at or
-      above the committed index. The target refuses an artifact with an older
+      then start the shard there and check its `ShardInfo.LastApplied` is at
+      or above the committed index. The target refuses an artifact with an older
       artifact layout, so an artifact that does not import on the target is
       no restore point.
 
@@ -108,21 +126,48 @@ must do:
    from one commit.
 4. Keep the data directories, and skip to step 6, on the carry-over route:
    the directories were written by v1.0.0-rc.2 or a later candidate and the
-   target is the release right after it. From v1.0.0-rc.2 each candidate
-   reads what the one before it wrote, whether or not a disk layout changed,
-   and the release gate refuses a candidate that does not
+   target is the release right after the one that wrote them. The cutoff is
+   the version that wrote the directories, not the target: a candidate reads
+   the directories its predecessor wrote, whether or not a disk layout
+   changed, only when that predecessor is v1.0.0-rc.2 or later, and the
+   release gate refuses a candidate that does not
    ([format versioning](architecture.md#format-versioning); see also the
-   [notes by release](#upgrade-notes-by-release)). On the step-through route,
-   run steps 2 to 6 once for each candidate in turn.
+   [notes by release](#upgrade-notes-by-release)). Directories written by
+   v1.0.0-rc.1 or an earlier build are never opened, so the upgrade to
+   v1.0.0-rc.2 from v1.0.0-rc.1 is a wipe and restore. On the step-through
+   route, run steps 2 to 6 once for each candidate in turn.
 5. On the wipe-and-restore route, and only once step 1 has a verified backup
    of every shard, wipe every node: delete its
    `WALDir` and `NodeHostDir` contents, including the `WALFORMAT` marker
-   (segments left without it are refused with `ErrWALFormatMissing`). Keep the
+   (segments left without it are refused with `ErrWALFormatMissing`), and the
+   contents of every shard's `Config.DataDir` that lies outside them.
+   `Config.DataDir` can put a shard's snapshots and on-disk state anywhere,
+   and the import refuses to lay a snapshot over a directory that already
+   exists (`ImportSnapshotDirExistsError`), so a `DataDir` left in place fails
+   the restore after the WAL is gone. Alternatively, restore each shard into
+   a fresh, empty `DataDir` path and start it with that path from then on.
+   Check every one of these directories is empty before the restore. Keep the
    sealed root key unless the release notes list an encryption break. Then
    restore each shard from the backup verified in step 1: the
    application-level backup, or the verified artifact imported on every
-   replica of the shard as described in
-   [Back up and restore](../multi-group-host/user.md#back-up-and-restore).
+   replica of the shard. A wiped node cannot import yet: `ImportSnapshot`
+   looks the replica up in the LogDB before it reads the artifact, and on an
+   empty store it returns `ErrShardNotFound`, with or without
+   `WithImportDataDir`. So on each destination, first bootstrap the replica:
+   1. `StartShard` it as the shard was first started: the replica ID it had
+      on that node before the wipe, the shard's initial members and member
+      identities, and the same `Config`, above all the same `Config.DataDir`
+      (or the fresh path chosen above, used from now on), which fixes where
+      the import lays out the snapshot.
+   2. `StopShard` it as soon as `StartShard` returns, before the next node is
+      bootstrapped. Bootstrap one node at a time so no quorum of the shard
+      runs and nothing commits before the import.
+   3. Import the artifact, passing `WithImportDataDir` with that `DataDir`
+      (`""` if it has none), as described in
+      [Back up and restore](../multi-group-host/user.md#back-up-and-restore).
+
+   Run this sequence on scratch storage first, as step 1 requires, and wipe
+   production only once it restores there.
 6. Start every node, and wait for `ShardInfo.Health` to leave `recovering` and
    `LastApplied` to catch up before the cluster takes traffic.
 

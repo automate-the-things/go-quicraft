@@ -88,6 +88,73 @@ func TestDecodesPrevious(t *testing.T) {
 	_, _ = Decode([]byte("testdata/golden/entry.` + diskGateBaseline + `.bin"))
 }
 `
+	// decodesInSubtest decodes and checks the kept bytes in a literally
+	// named subtest.
+	decodesInSubtest = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old layout", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Decode(b)
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
+	// subtestSkipsKept decodes the kept bytes in a literally named subtest
+	// that skips; the parent passes.
+	subtestSkipsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old layout", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+`
+	// tableSkipsKept names the kept file in a table and calls Decode in the
+	// parent too; the subtest of the kept row skips and the parent passes.
+	tableSkipsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	if _, err := Decode([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, file string }{
+		{"old layout", "testdata/golden/entry.` + diskGateBaseline + `.bin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Skip("later")
+			b, _ := os.ReadFile(tc.file)
+			if _, err := Decode(b); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+`
 	// readsKeptNoDecode reads the kept file but never calls the package.
 	readsKeptNoDecode = `package proto
 
@@ -175,9 +242,16 @@ func (r *diskGateRepo) commit(msg string) {
 }
 
 // gate runs the disk gate against diskGateBaseline for the release version.
+// gate runs the disk gate against diskGateBaseline for the release version.
 func (r *diskGateRepo) gate(version string) (string, error) {
 	r.t.Helper()
-	cmd := exec.CommandContext(r.t.Context(), "bash", diskGateScript, diskGateBaseline, version)
+	return r.gateAt(diskGateBaseline, version)
+}
+
+// gateAt runs the disk gate against tag for the release version.
+func (r *diskGateRepo) gateAt(tag, version string) (string, error) {
+	r.t.Helper()
+	cmd := exec.CommandContext(r.t.Context(), "bash", diskGateScript, tag, version)
 	cmd.Dir = r.dir
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 	out, err := cmd.CombinedOutput()
@@ -223,6 +297,9 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 		{"kept copy named only in a comment fails", true, true, commentOnly, "", false},
 		{"kept copy read without the package's reader fails", true, true, readsKeptNoDecode, "", false},
 		{"skipped compatibility test fails", true, true, skipsKept, "", false},
+		{"kept copy decoded and checked in a named subtest passes", true, true, decodesInSubtest, "", true},
+		{"skipped decode subtest under a passing parent fails", true, true, subtestSkipsKept, "", false},
+		{"skipped table subtest under a passing parent fails", true, true, tableSkipsKept, "", false},
 		{"reader that rejects the kept copy fails", true, true, readsKept, rejectsOldCodec, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -384,6 +461,143 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 	}
 }
 
+// TestDiskFormatGate_ComparesEvaluatedDiscriminators pins that the version
+// bump is a change of the discriminator's value, the byte that is persisted,
+// and not of its source text: a comment or a change of numeric form is no
+// bump, and a value moved behind an unchanged alias is one.
+func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
+	const version = "1.0.0-rc.3"
+	const head = "package waldb\n\nconst (\n\tpayloadTypeState byte = 0x0d\n"
+	for _, tc := range []struct {
+		name, tagDecl, headDecl string
+		wantBump                bool
+	}{
+		{"comment edit is no bump", "\tpayloadTypeEntries byte = 0x0b\n", "\tpayloadTypeEntries byte = 0x0b // entries\n", false},
+		{"hexadecimal to decimal is no bump", "\tpayloadTypeEntries byte = 0x0b\n", "\tpayloadTypeEntries byte = 11\n", false},
+		{"1 to 0x01 is no bump", "\tpayloadTypeEntries byte = 1\n", "\tpayloadTypeEntries byte = 0x01\n", false},
+		{"alias to the same value is no bump", "\tpayloadTypeEntries byte = 0x0b\n", "\tentriesV1 byte = 0x0b\n\tpayloadTypeEntries = entriesV1\n", false},
+		{"value moved behind an unchanged alias is a bump", "\tentriesV1 byte = 0x0b\n\tpayloadTypeEntries = entriesV1\n", "\tentriesV1 byte = 0x0f\n\tpayloadTypeEntries = entriesV1\n", true},
+		{"literal value change is a bump", "\tpayloadTypeEntries byte = 0x0b // entries\n", "\tpayloadTypeEntries byte = 0x0f // entries\n", true},
+		{"string split by + is no bump", "\tpayloadTypeEntries = \"QRSNAP1\"\n", "\tpayloadTypeEntries = \"QR\" + \"SNAP1\"\n", false},
+		{"raw string of the same text is no bump", "\tpayloadTypeEntries = \"QR\" + \"SNAP1\"\n", "\tpayloadTypeEntries = `QRSNAP1` // magic\n", false},
+		{"later token of a + string changed is a bump", "\tpayloadTypeEntries = \"QR\" + \"SNAP1\"\n", "\tpayloadTypeEntries = \"QR\" + \"SNAP2\"\n", true},
+		{"string holding // changed is a bump", "\tpayloadTypeEntries = \"QR//A\"\n", "\tpayloadTypeEntries = \"QR//B\"\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newDiskGateRepo(t)
+			r.write(diskGateDiscriminator, head+tc.tagDecl+")\n")
+			r.commit("declare the discriminator")
+			r.git("-c", "tag.gpgsign=false", "tag", "-f", diskGateBaseline)
+			r.write(diskGateDiscriminator, head+tc.headDecl+")\n")
+			r.write(diskGateFixture, "new bytes\x00\x02")
+			r.write(diskGateKept, "old bytes\x00\x01")
+			r.write("pkg/proto/golden_previous_test.go", readsKept)
+			r.commit("change the entry layout")
+			out, err := r.gate(version)
+			if tc.wantBump && err != nil {
+				t.Fatalf("gate failed, want the value change counted as a bump: %v\n%s", err, out)
+			}
+			if !tc.wantBump {
+				if err == nil {
+					t.Fatalf("gate passed, want no bump counted:\n%s", out)
+				}
+				if !strings.Contains(out, "without a version bump") {
+					t.Errorf("failure does not name the missing version bump:\n%s", out)
+				}
+			}
+		})
+	}
+
+	// A declaration the gate cannot evaluate as a whole is refused, never
+	// credited with the value of its first token.
+	for _, decl := range []string{
+		"\tpayloadTypeEntries byte = undeclared\n",
+		"\tpayloadTypeEntries = \"QR\" + suffix\n",
+		"\tpayloadTypeEntries = \"QR\" +\n\t\t\"SNAP1\"\n",
+		"\tpayloadTypeEntries = \"QR\\x00\"\n",
+		"\tpayloadTypeEntries = \"QR\" /* magic */\n",
+		"\tpayloadTypeEntries byte = 0x0b + 1\n",
+	} {
+		t.Run("unevaluable discriminator fails: "+strings.TrimSpace(decl), func(t *testing.T) {
+			r := newDiskGateRepo(t)
+			r.write(diskGateDiscriminator, head+decl+")\n")
+			r.write(diskGateFixture, "new bytes\x00\x02")
+			r.write(diskGateKept, "old bytes\x00\x01")
+			r.write("pkg/proto/golden_previous_test.go", readsKept)
+			r.commit("change the entry layout")
+			out, err := r.gate(version)
+			if err == nil {
+				t.Fatalf("gate passed a discriminator it cannot evaluate:\n%s", out)
+			}
+			if !strings.Contains(out, "cannot evaluate") {
+				t.Errorf("failure does not say the discriminator cannot be evaluated:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestDiskFormatGate_RetainedOlderRecords pins that a release keeps reading
+// the older layouts the last release still read: directories that release
+// wrote can hold records it retained in those layouts, so every kept fixture
+// at the tag stays kept, unchanged, and decoded by a passing test, whether or
+// not the current fixture changed.
+func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
+	const (
+		prev    = "v1.0.0-rc.3"
+		version = "1.0.0-rc.4"
+	)
+	// released returns a repository whose tag prev keeps the rc.2 bytes and
+	// a test that decodes them.
+	released := func(t *testing.T) *diskGateRepo {
+		r := newDiskGateRepo(t)
+		r.change(true, readsKept)
+		r.git("-c", "tag.gpgsign=false", "tag", prev)
+		return r
+	}
+
+	t.Run("retained record still read passes", func(t *testing.T) {
+		r := released(t)
+		r.commit("no layout change")
+		if out, err := r.gateAt(prev, version); err != nil {
+			t.Fatalf("gate failed with the retained record still read: %v\n%s", err, out)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		drop func(r *diskGateRepo)
+	}{
+		{"older decoder dropped with its kept copy fails", func(r *diskGateRepo) {
+			r.git("rm", "-q", diskGateKept, "pkg/proto/golden_previous_test.go")
+			r.write("pkg/proto/codec.go", rejectsOldCodec)
+		}},
+		{"older decoder dropped, kept copy left fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/codec.go", rejectsOldCodec)
+		}},
+		{"test of the kept copy removed fails", func(r *diskGateRepo) {
+			r.git("rm", "-q", "pkg/proto/golden_previous_test.go")
+		}},
+		{"decode subtest skipped under a passing parent fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", subtestSkipsKept)
+		}},
+		{"kept copy rewritten fails", func(r *diskGateRepo) {
+			r.write(diskGateKept, "new bytes\x00\x09")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := released(t)
+			tc.drop(r)
+			r.commit("drop the older layout")
+			out, err := r.gateAt(prev, version)
+			if err == nil {
+				t.Fatalf("gate passed with the %s record no longer read:\n%s", diskGateBaseline, out)
+			}
+			if !strings.Contains(out, diskGateKept) {
+				t.Errorf("failure does not name %s:\n%s", diskGateKept, out)
+			}
+		})
+	}
+}
+
 // wireOnlyFixtures are the pinned layouts only the wire gate guards: they are
 // never persisted.
 var wireOnlyFixtures = []string{
@@ -468,6 +682,21 @@ func TestDiskFormatGate_DiscriminatorsDeclared(t *testing.T) {
 			t.Errorf("%s has no discriminator in the gate's table", f)
 		}
 	}
+
+	// The bump check compares evaluated values, so every discriminator must
+	// evaluate at HEAD: an integer (n:<decimal>) or a string (s:<text>).
+	declared := strings.Split(strings.TrimSpace(run("--discriminators")), "\n")
+	values := strings.Split(strings.TrimSpace(run("--values")), "\n")
+	if len(values) != len(declared) {
+		t.Fatalf("--values prints %d lines, --discriminators %d", len(values), len(declared))
+	}
+	value := regexp.MustCompile(`^(n:[0-9]+|s:\S+)$`)
+	for i, line := range values {
+		f := strings.Fields(line)
+		if len(f) != 4 || strings.Join(f[:3], " ") != declared[i] || !value.MatchString(f[3]) {
+			t.Errorf("--values line %q does not evaluate %q", line, declared[i])
+		}
+	}
 }
 
 // TestDiskFormatGate_ReleaseWireGateRunsIt pins that release-wire-gate runs
@@ -532,9 +761,27 @@ func TestFormatVersioningDocsAgree(t *testing.T) {
 		t.Fatal("user.md's upgrade procedure has no step 1")
 	}
 	backup, _, _ = strings.Cut(backup, "\n2. ")
-	for _, want := range []string{"committed index", "has applied", "covers the committed index"} {
+	// The barrier runs on the source binary, v1.0.0-rc.1 included, which
+	// has RequestState.Result but no Wait; the scratch restore must not
+	// share a DataDir with production or the source replica.
+	for _, want := range []string{"committed index", "has applied", "covers the committed index", "RequestState.Result()", "deadline", "`Release`", "no error", "every `Config.DataDir` on scratch paths"} {
 		if !strings.Contains(backup, want) {
 			t.Errorf("user.md step 1 does not say %q:\n%s", want, backup)
+		}
+	}
+	if strings.Contains(backup, "(`RequestState.Wait`)") {
+		t.Errorf("user.md step 1 waits with RequestState.Wait, which v1.0.0-rc.1 lacks:\n%s", backup)
+	}
+	_, wipe, ok := strings.Cut(steps, "\n5. ")
+	if !ok {
+		t.Fatal("user.md's upgrade procedure has no step 5")
+	}
+	// The wipe covers shard data a Config.DataDir keeps outside NodeHostDir,
+	// or the restore goes to a fresh path: a DataDir left in place fails the
+	// import after the WAL is gone.
+	for _, want := range []string{"`Config.DataDir` that lies outside them", "ImportSnapshotDirExistsError", "fresh, empty `DataDir`"} {
+		if !strings.Contains(wipe, want) {
+			t.Errorf("user.md step 5 does not say %q:\n%s", want, wipe)
 		}
 	}
 	_, keep, ok := strings.Cut(steps, "\n4. ")
