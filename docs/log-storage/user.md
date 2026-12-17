@@ -223,7 +223,12 @@ directory was written with. Change it back; the error names both values.
 `ErrWALFormatUnsupportedVersion`, or `ErrUnknownPayloadType` on open**: the
 directory was written by a build with a different on-disk layout. Until the
 first production release, layouts change in place without a migration, so this
-usually means two builds from different commits. Stop the node and replace each of the node's replicas under a new replica ID
+usually means two builds from different commits. After an upgrade across a
+boundary the [notes by release](../compatibility/user.md#upgrade-notes-by-release)
+mark as a wipe, wipe and restore the whole cluster by the
+[cold upgrade](../compatibility/user.md#upgrade-path), never one node at a
+time. For a single node whose directory was written elsewhere, stop the node
+and replace each of its replicas under a new replica ID
 ([Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)).
 If the WAL was encrypted, `ErrUnknownPayloadType` can also mean it
 was opened without its barrier: supply the barrier first.

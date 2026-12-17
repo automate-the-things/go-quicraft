@@ -599,8 +599,15 @@ demand and exports it to a file.
 
 To restore onto a host:
 
-1. Stop the shard on that host.
-2. Import the artifact. On a host where the shard has run before, the layout is
+1. Keep the artifact outside every directory the restore empties or writes:
+   the host's `WALDir` and `NodeHostDir`, and the shard's `Config.DataDir`,
+   which can be an external path. Resolve the artifact's path and each of
+   those directories with symbolic links followed (`realpath`) and confirm
+   the artifact's path is none of them and lies beneath none of them, then
+   confirm its contents are the copy you verified (for example by its
+   SHA-256 digest) before you empty anything.
+2. Stop the shard on that host.
+3. Import the artifact. On a host where the shard has run before, the layout is
    known:
 
    ```go
@@ -619,8 +626,8 @@ To restore onto a host:
    contradicts the shard's record fails with `ErrImportDataDirMismatch`. Both
    fail before anything is written. Keep each shard's `DataDir` with your
    restore procedure.
-3. `StartShard` with the same `Config.DataDir`.
-4. Confirm: `ShardInfo` shows `LastApplied` reaching the snapshot index and
+4. `StartShard` with the same `Config.DataDir`.
+5. Confirm: `ShardInfo` shows `LastApplied` reaching the snapshot index and
    `Health` leaving `recovering`.
 
 An import refuses an artifact that is not newer than the shard's current
@@ -676,7 +683,7 @@ limit, so a state machine that blocks in `Update` blocks shutdown.
 | `StartShard` fails with "was started with DataDir ..., refusing DataDir ..." | the replica's records place its data under another `Config.DataDir`; restart with the recorded one the error names |
 | `StartShard` returns `*ReplicaRetiredError` | `RemoveData` retired the ID; use a new replica ID |
 | `StartShard` returns `ErrImportInProgress` or `ErrShardNotReady` | an import, another start or a stop of the shard is running; retry |
-| `NewHost` fails opening the WAL with `ErrUnknownPayloadType` | usually an encrypted WAL opened without its barrier; otherwise data from an incompatible build: replace the replica under a new replica ID ([Replace a replica whose storage is lost](#replace-a-replica-whose-storage-is-lost)) |
+| `NewHost` fails opening the WAL with `ErrUnknownPayloadType` | usually an encrypted WAL opened without its barrier; otherwise data from an incompatible build: after an upgrade across a wipe boundary, wipe and restore the whole cluster ([Compatibility and upgrades](../compatibility/user.md#upgrade-path)); on a single node, replace the replica under a new replica ID ([Replace a replica whose storage is lost](#replace-a-replica-whose-storage-is-lost)) |
 | new replica never catches up, `unknown_member` drops on it | its `MemberIdentities` anchor does not name the replica sending to it; name the leader |
 | `ErrSystemBusy` or `*BusyError` from `Propose` | memory limits reached; back off and retry |
 | `ErrDropped` from `Propose` | the shard's proposal queue is full; back off and retry |

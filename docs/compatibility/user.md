@@ -118,9 +118,20 @@ must do:
       artifact layout, so an artifact that does not import on the target is
       no restore point.
 
+   6. Keep the backup outside every directory step 5 empties: every node's
+      `WALDir` and `NodeHostDir`, and every shard's `Config.DataDir`, which
+      can be an external path anywhere on the node. Check it before step 5:
+      resolve the backup's path and each of those directories to absolute
+      paths with symbolic links followed (`realpath`), and confirm the
+      backup's path is none of them and lies beneath none of them. Then
+      confirm the copy at that location is the one verified in step 5 of
+      this list, for example by comparing its SHA-256 digest with the digest
+      taken when it was verified.
+
    Do not delete any directory until every shard has a backup verified this
-   way. On the carry-over and step-through routes a restore point is
-   optional (see [Before upgrading](#before-upgrading)).
+   way and stored outside every directory step 5 empties. On the carry-over
+   and step-through routes a restore point is optional (see
+   [Before upgrading](#before-upgrading)).
 2. Stop every node.
 3. Replace the binary on every node, and rebuild every consuming repository,
    from one commit.
@@ -137,7 +148,8 @@ must do:
    v1.0.0-rc.2 from v1.0.0-rc.1 is a wipe and restore. On the step-through
    route, run steps 2 to 6 once for each candidate in turn.
 5. On the wipe-and-restore route, and only once step 1 has a verified backup
-   of every shard, wipe every node: delete its
+   of every shard and has checked that each backup lies outside every
+   directory this step empties, wipe every node: delete its
    `WALDir` and `NodeHostDir` contents, including the `WALFORMAT` marker
    (segments left without it are refused with `ErrWALFormatMissing`), and the
    contents of every shard's `Config.DataDir` that lies outside them.
@@ -237,10 +249,12 @@ opened by 0.13.0-alpha or later is **not refused**: the marker passes, every
 chunk fails the new CRC, which reads as a torn first batch, and recovery
 truncates the segment to zero and opens with an empty log and no hard state.
 Term and vote regress, so a quorum member upgraded in place can vote twice in
-one term. Do not upgrade such a node in place: one node at a time, remove its
-replicas from their shards and add them back under new replica IDs on the
-upgraded build with empty WAL and NodeHost directories
-([Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)).
+one term. Do not upgrade such a node in place, and do not replace nodes one at
+a time: the boundary is a wipe, so the whole cluster takes the
+wipe-and-restore route of the [cold upgrade](#upgrade-path). Stop writes and
+take a verified backup of every shard on the old build, kept outside every
+directory the wipe empties; stop every node; start the upgraded build on
+empty directories; and import the backup.
 
 ### Releases before 0.6.0
 
@@ -257,7 +271,7 @@ Changes from 0.4.0 that compile but fail at run time on a jump from 0.3.x:
 
 | Symptom | Meaning | Remedy |
 |---|---|---|
-| `ErrSealedStateUnauthenticated` on first unseal | the sealed root key predates the state MAC, or carries a version-1 tag | initialize a fresh barrier on empty storage and [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `ErrSealedStateUnauthenticated` on first unseal | the sealed root key predates the state MAC, or carries a version-1 tag | wipe and restore the whole cluster by the [cold upgrade](#upgrade-path), initializing a fresh barrier on every node's empty storage |
 | `ErrSessionsUnsupportedOnDisk` | client sessions on an `sm.DiskStateMachine` shard; the session table lives only in the snapshot stream, which an on-disk state machine never recovers from on restart | use no-op sessions (`Host.NoOPSession`) and idempotent operations |
 | `ErrKDFNotFIPSApproved` on unseal | an Argon2id-wrapped blob under FIPS mode | unseal once with FIPS off, re-seal with `NewSoftwareStrategyFIPS` (PBKDF2-SHA256) |
 
@@ -315,6 +329,12 @@ its own `Config`. Set `SessionExpiryEntries`, `MaxTotalSessions`,
 enforces it, and disagreement diverges the state machine silently.
 
 ## Troubleshooting
+
+When one of these errors follows an upgrade across a boundary the
+[notes by release](#upgrade-notes-by-release) mark as a wipe, the remedy is
+the whole-cluster wipe and restore of the [cold upgrade](#upgrade-path), never
+a replacement one node at a time. The remedies below are for a single node
+whose storage is damaged or was written elsewhere.
 
 | Symptom at start | Cause | Remedy |
 |---|---|---|
