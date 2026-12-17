@@ -331,6 +331,30 @@ func TestCRLIssuerCoverage_CrossSignedIssuer(t *testing.T) {
 	}
 	requireVerdict(t, c, leafB, false, nil)
 	requireVerdict(t, c, revokedB, true, nil)
+
+	// The handshake lookup gets its own parse of the same certificates, so
+	// the verdict cannot rest on the checker's copy being the one passed in.
+	bundle := []*x509.Certificate{reparsed(t, caA.cert), reparsed(t, crossB)}
+	if bundle[1] == crossB {
+		t.Fatal("setup: the lookup must use a distinct certificate value")
+	}
+	if revoked, err := c.IsRevokedUnder(leafB, bundle); revoked || err != nil {
+		t.Fatalf("IsRevokedUnder(clean B leaf) = (%v, %v), want (false, nil)", revoked, err)
+	}
+	if revoked, err := c.IsRevokedUnder(revokedB, bundle); !revoked || err != nil {
+		t.Fatalf("IsRevokedUnder(revoked B leaf) = (%v, %v), want (true, nil)", revoked, err)
+	}
+}
+
+// reparsed returns a separately parsed copy of cert: equal in value, distinct
+// in identity.
+func reparsed(t *testing.T, cert *x509.Certificate) *x509.Certificate {
+	t.Helper()
+	cp, err := x509.ParseCertificate(cert.Raw)
+	if err != nil {
+		t.Fatalf("reparse certificate: %v", err)
+	}
+	return cp
 }
 
 // sameKeyCA returns a self-signed CA under a subject name distinct from
