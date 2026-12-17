@@ -67,6 +67,19 @@ func TestObserverSnapshotOfFullShardIsAccepted(t *testing.T) {
 		if r.log.committed != 10 {
 			t.Fatalf("committed = %d, want 10: the snapshot was not applied", r.log.committed)
 		}
+		// A follower holds no ack map until it leads: build it here, so the
+		// check below reads a map built from this membership, not a nil one.
+		if err := r.rebuildReplicaToBit(); err != nil {
+			t.Fatalf("rebuildReplicaToBit over %d voters and an observer: %v", maxVotingMembers, err)
+		}
+		if len(r.replicaToBit) != maxVotingMembers {
+			t.Fatalf("ackBits map holds %d positions, want %d", len(r.replicaToBit), maxVotingMembers)
+		}
+		for id := uint64(1); id <= uint64(maxVotingMembers); id++ {
+			if _, seated := r.replicaToBit[id]; !seated {
+				t.Fatalf("voter %d was not seated in the ackBits map", id)
+			}
+		}
 		if _, seated := r.replicaToBit[self]; seated {
 			t.Fatal("the observer was seated in the ackBits map")
 		}
