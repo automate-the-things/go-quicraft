@@ -2660,6 +2660,10 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 			}
 		}
 		if err != nil {
+			// The refusal is recorded here, before the log line below: a
+			// refused config change releases its binding now, so a panic at
+			// that line cannot leave it held.
+			r.takeBoundConfigChanges(msg.Entries[i : i+1])
 			if refused == nil {
 				refused = &ProposalEntriesRefusedError{}
 				entries = append(make([]proto.Entry, 0, len(msg.Entries)-1), msg.Entries[:i]...)
@@ -2741,6 +2745,10 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 // membership change into the durable log of every replica. Rejecting costs a legitimate
 // client nothing: it never produces bytes that do not decode.
 func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) error {
+	// The binding is taken before anything else: every return below is a
+	// refusal or a validation, and a refused entry's binding must be released
+	// before any log line is written, so nothing that line does can strand it.
+	bound := r.takeBoundConfigChange != nil && key != 0 && r.takeBoundConfigChange(key)
 	var cc proto.ConfigChange
 	n, err := cc.UnmarshalFrom(cmd)
 	if err != nil {
@@ -2764,7 +2772,7 @@ func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) error {
 		)
 		return ErrConfigChangeUnmarshal
 	}
-	if r.takeBoundConfigChange != nil && key != 0 && r.takeBoundConfigChange(key) {
+	if bound {
 		cc.MustMatchConfigChangeID = true
 	}
 	if r.validateConfigChange != nil {
