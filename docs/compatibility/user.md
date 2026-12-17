@@ -12,8 +12,10 @@ are what they are is in [architecture.md](architecture.md).
 
 - Read the `BREAKING` section of every CHANGELOG entry between your version and
   the target, and the [notes by release](#upgrade-notes-by-release) below.
-- If you need a restore point, export a snapshot per shard
-  (`Host.ExportSnapshot(ctx, shardID, w)`) while still on the old version.
+- If the upgrade does not wipe, and you want a restore point, export a
+  snapshot per shard (`Host.ExportSnapshot(ctx, shardID, w)`) while still on
+  the old version. If it wipes, a verified backup of every shard is required,
+  not optional: see step 1 of the [cold upgrade](#upgrade-path).
   `ImportSnapshot` on a fresh disaster-recovery host requires
   `WithImportDataDir`; see
   [Back up and restore](../multi-group-host/user.md#back-up-and-restore).
@@ -28,12 +30,16 @@ are what they are is in [architecture.md](architecture.md).
 
 Data directories written by v1.0.0-rc.1 or any earlier build are wiped and
 re-synced: nothing in the codebase migrates them, and their legacy formats
-fail closed.
+fail closed. This is the one exception to the retention guarantee, and it
+includes the upgrade from v1.0.0-rc.1 to v1.0.0-rc.2: v1.0.0-rc.2 does not open
+directories written by v1.0.0-rc.1.
 
-From v1.0.0-rc.2, each candidate opens the data directories of the candidate
-before it, so an upgrade from the previous candidate keeps its data
-directories. A candidate that changes a disk layout reads the old one; no disk
-layout is changed in place from v1.0.0-rc.2.
+Directories written by v1.0.0-rc.2 are the earliest the retention guarantee
+covers. From v1.0.0-rc.3 on, each candidate opens the data directories written
+by the candidate before it, so an upgrade from a previous candidate that is
+v1.0.0-rc.2 or later keeps its data directories. A candidate that changes a
+disk layout reads the old one; no disk layout is changed in place from
+v1.0.0-rc.2.
 
 Before v1.0.0-rc.1 the wire format was exact-match: two binaries built from
 different commits before it may be mutually unreadable while both stamp the
@@ -44,24 +50,33 @@ still on the old one.
 
 A whole-cluster cold upgrade works at every boundary:
 
-1. If you need a restore point, export a snapshot per shard on the old version
-   (see [Before upgrading](#before-upgrading)).
+1. If step 5 applies (the directories will be wiped), first stop all writes
+   to the cluster, then take a backup of every shard and verify it restores:
+   an application-level backup taken after writes stopped, or an artifact from
+   `Host.ExportSnapshot` that you have imported on a scratch host running the
+   target version. `ExportSnapshot` exports the latest existing snapshot, which
+   can omit acknowledged writes, so take a snapshot of each shard (`Host.SyncRequestSnapshot`) after
+   writes stop and before exporting; and the target refuses an artifact with
+   an older artifact layout, so an artifact that does not import on the target
+   is no restore point. Do not delete any directory until every shard has a
+   verified backup. If step 4 applies, a restore point is optional (see
+   [Before upgrading](#before-upgrading)).
 2. Stop every node.
 3. Replace the binary on every node, and rebuild every consuming repository,
    from one commit.
 4. If the data directories were written by v1.0.0-rc.2 or a later candidate
-   and you upgrade to the candidate after it, they carry over (see also the
+   and you upgrade to the candidate after it (never from v1.0.0-rc.1), they carry over (see also the
    [notes by release](#upgrade-notes-by-release)): skip to step 6.
-5. If the data directories were written by v1.0.0-rc.1 or an earlier build,
-   wipe every node: delete its
+5. If the data directories were written by v1.0.0-rc.1 or an earlier build
+   (this includes every upgrade from v1.0.0-rc.1 to v1.0.0-rc.2), and only
+   once step 1 has a verified backup of every shard, wipe every node: delete its
    `WALDir` and `NodeHostDir` contents, including the `WALFORMAT` marker
    (segments left without it are refused with `ErrWALFormatMissing`). Keep the
    sealed root key unless the release notes list an encryption break. Then
-   restore each shard from an application-level backup, or import the
-   artifact exported in step 1 on every replica of the shard as described in
+   restore each shard from the backup verified in step 1: the
+   application-level backup, or the verified artifact imported on every
+   replica of the shard as described in
    [Back up and restore](../multi-group-host/user.md#back-up-and-restore).
-   Artifacts exported by a build with an older artifact layout are refused;
-   in that case the application-level backup is the only restore point.
 6. Start every node, and wait for `ShardInfo.Health` to leave `recovering` and
    `LastApplied` to catch up before the cluster takes traffic.
 
