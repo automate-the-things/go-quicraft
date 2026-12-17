@@ -328,6 +328,11 @@ type raft struct {
 	// exact attempt it describes (see remote.snapshotSeq).
 	snapshotSeq uint64
 
+	// snapshotProbes tracks, per peer, the probe a snapshot wait fell back
+	// to when it expired with no acknowledgement (tickSnapshotWaits). See
+	// snapshotProbe and checkSnapshotProbe.
+	snapshotProbes map[uint64]snapshotProbe
+
 	// maxWitnesses and requireFullReplicaMajority mirror the shard's
 	// REPLICATED witness policy (proto.Membership) for the leader-side
 	// propose-time policy check (validateConfigChangePolicy). Seeded from
@@ -1187,6 +1192,7 @@ func (r *raft) becomeLeader() error {
 	r.electionTick = 0
 	r.readIndexCtx = 0
 	r.readIndexBroadcastPending = false
+	r.snapshotProbes = nil
 
 	// Reset rate limiter state so stale followerSizes from a prior
 	// leadership tenure do not incorrectly trigger or suppress rate
@@ -3815,6 +3821,11 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 	// may never arrive, and a slot released without a message to fill it is
 	// window capacity silently leaked.
 	forceSend := false
+	if r.checkSnapshotProbe(msg.From, rm) {
+		// The peer is paused in remoteSnapshot after this: sendAppend
+		// below skips it.
+		r.sendSnapshot(msg.From)
+	}
 	switch {
 	case rm.state == remoteProbe:
 		rm.probeSent = false
@@ -4288,12 +4299,73 @@ func (r *raft) tickSnapshotWaits() {
 					"snapshot_index", rm.snapshotIndex,
 				)
 				rm.becomeProbe()
+				if rm.match < rm.next-1 {
+					// The probe names the snapshot's index, which the peer
+					// never acknowledged: watch it (checkSnapshotProbe).
+					if r.snapshotProbes == nil {
+						r.snapshotProbes = make(map[uint64]snapshotProbe)
+					}
+					r.snapshotProbes[id] = snapshotProbe{index: rm.next - 1}
+				}
 			}
 		}
 	}
 	expire(r.remotes)
 	expire(r.observers)
 	expire(r.witnesses)
+}
+
+// snapshotProbeLimit is how many heartbeat responses may find a post-snapshot
+// probe unanswered before the leader sends its latest snapshot instead.
+const snapshotProbeLimit = 3
+
+// snapshotProbe is a probe at the index of a snapshot the peer never
+// acknowledged, sent when the snapshot wait expired (tickSnapshotWaits).
+// unanswered counts the heartbeat responses that found it still unanswered.
+type snapshotProbe struct {
+	index      uint64
+	unanswered int
+}
+
+// checkSnapshotProbe is called on a heartbeat response from peer id. It
+// reports whether the peer's post-snapshot probe has gone unanswered on
+// snapshotProbeLimit heartbeat responses, in which case the caller sends
+// the latest snapshot.
+//
+// A follower that refused the snapshot at index S (its term at S cannot be
+// read, and it holds entries above S: handleSnapshot) drops every append
+// whose previous index is S without an answer for as long as the fault
+// lasts. The probe at S therefore never draws a response, while heartbeats
+// still do; without a bound the leader would probe S forever, even once it
+// holds a newer snapshot beyond the follower's tail that the follower could
+// install. The record is dropped as soon as the probe is answered or the
+// peer leaves that probe.
+func (r *raft) checkSnapshotProbe(id uint64, rm *remote) bool {
+	sp, ok := r.snapshotProbes[id]
+	if !ok {
+		return false
+	}
+	if rm.state != remoteProbe || rm.next-1 != sp.index || rm.match >= sp.index {
+		delete(r.snapshotProbes, id)
+		return false
+	}
+	if !rm.probeSent {
+		return false
+	}
+	sp.unanswered++
+	if sp.unanswered < snapshotProbeLimit {
+		r.snapshotProbes[id] = sp
+		return false
+	}
+	delete(r.snapshotProbes, id)
+	slog.Warn("post-snapshot probe unanswered, sending the latest snapshot",
+		"shard", r.shardID,
+		"replica", r.replicaID,
+		"peer", id,
+		"probe_index", sp.index,
+		"unanswered", sp.unanswered,
+	)
+	return true
 }
 
 // handleUnreachable processes an unreachable report on the leader.
