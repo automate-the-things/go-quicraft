@@ -341,11 +341,18 @@ type DB struct {
 	// writeGateLocked. Tests set it before any writer runs, to learn that a
 	// writer is past a gate without sleeping; it is nil otherwise.
 	gateHook func(gateStage)
+	// poisonHook, when set, is called by poison before it sets the flag.
+	// Tests set it before any writer runs, to hold the poison step and see
+	// what another writer does meanwhile; it is nil otherwise.
+	poisonHook func(cause error)
 }
 
 // poison marks the DB fail-stopped after an fsync failure. Idempotent;
 // the first call logs the cause at Error level.
 func (db *DB) poison(cause error) {
+	if db.poisonHook != nil {
+		db.poisonHook(cause)
+	}
 	if db.poisoned.CompareAndSwap(false, true) {
 		slog.Error("waldb: fsync failure — poisoning database (fail-stop); "+
 			"all further writes will be refused, restart required",
