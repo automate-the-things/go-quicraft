@@ -11,3 +11,9 @@
   shard has lost its majority, follow the quorum-loss runbook (#1553). This
   replaces the "on an empty directory" advice in the entry for the import term
   change.
+- docs: a wipe-and-restore upgrade keeps every verified backup outside every
+  directory it empties (the WAL and NodeHost directories and every shard's
+  `Config.DataDir`), checked by resolved path and digest before anything is
+  emptied. A boundary marked as a wipe, 0.13.0-alpha included, is crossed by
+  the whole-cluster cold upgrade, never by replacing nodes one at a time
+  (#1553).
