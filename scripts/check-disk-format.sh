@@ -124,15 +124,20 @@ decl() {
 # raw, without escapes, ending the line or followed by a // comment: "QRSNAP1",
 # "QR" + "SNAP1" and `QRSNAP1` are all s:QRSNAP1. It fails on anything else
 # (another operand, an escape, a /* comment, a literal continued on the next
-# line), so a value is never credited with only its first token.
+# line), so a value is never credited with only its first token. A raw
+# literal's value drops its carriage returns, as Go's does: `QR<CR>SNAP1` is
+# s:QRSNAP1.
 strval_dq='^"([^"\\]*)"(.*)$'
 strval_raw='^`([^`]*)`(.*)$'
 strval() {
 	local rhs=$1 out=''
 	while :; do
 		rhs=${rhs#"${rhs%%[![:space:]]*}"}
-		if [[ $rhs =~ $strval_dq ]] || [[ $rhs =~ $strval_raw ]]; then
+		if [[ $rhs =~ $strval_dq ]]; then
 			out+=${BASH_REMATCH[1]}
+			rhs=${BASH_REMATCH[2]}
+		elif [[ $rhs =~ $strval_raw ]]; then
+			out+=${BASH_REMATCH[1]//$'\r'/}
 			rhs=${BASH_REMATCH[2]}
 		else
 			return 1
