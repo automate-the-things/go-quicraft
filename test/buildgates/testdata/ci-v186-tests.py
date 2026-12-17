@@ -475,7 +475,14 @@ def load_ci():
     """ci.yml, parsed. LOCAL (go-quicraft #1512): with no PyYAML on the host
     the workflow is read from CI_WORKFLOW_JSON, the same file parsed by the Go
     caller (test/buildgates TestRunnerTemplateScripts); with neither, the
-    ImportError still fails the run."""
+    ImportError still fails the run.
+
+    json and os are this file's module-level imports. The two parsers differ:
+    PyYAML reads YAML 1.1 (the top-level `on:` key becomes True, yes/no and
+    off are booleans, 0755 is octal) while gopkg.in/yaml.v3 decoding into an
+    untyped value follows YAML 1.2's core schema (`on` stays the string
+    "on"). The callers read only jobs, steps, names and run text, which both
+    parse alike; a check of `on:` or of such scalars must not use this."""
     try:
         import yaml  # the runner's PyYAML, as the other wiring tests
     except ImportError:
