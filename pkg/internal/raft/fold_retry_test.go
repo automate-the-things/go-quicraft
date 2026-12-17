@@ -26,11 +26,18 @@ import (
 type countingFailingLogReader struct {
 	*rangeFailingLogReader
 	reads int
+	// skipSecond drops the second entry of every answered read, a reader
+	// that answers out of order: the fold stalls there without a failed read.
+	skipSecond bool
 }
 
 func (lr *countingFailingLogReader) GetRange(low, high, maxSize uint64) ([]proto.Entry, error) {
 	lr.reads++
-	return lr.rangeFailingLogReader.GetRange(low, high, maxSize)
+	entries, err := lr.rangeFailingLogReader.GetRange(low, high, maxSize)
+	if err == nil && lr.skipSecond && len(entries) > 1 {
+		entries = append(entries[:1:1], entries[2:]...)
+	}
+	return entries, err
 }
 
 // foldBehindPeer is a follower of leader 2 restarted over a committed log 1-3
@@ -203,6 +210,201 @@ func TestFoldRetry_HeartbeatBetweenDeliveryAndCommit(t *testing.T) {
 	}
 	if _, ok := p.GetMembership().Addresses[5]; !ok {
 		t.Fatal("the change at 4 did not reach the membership at its Commit")
+	}
+}
+
+// replicateChangeAt4 hands foldBehindPeer the config change at 4 (AddNode 5)
+// with the leader's commit index at commit.
+func replicateChangeAt4(t *testing.T, p *Peer, commit uint64) {
+	t.Helper()
+	if err := p.Handle(proto.Message{
+		Type: proto.Replicate, ShardID: 1, From: 2, To: 1, Term: 1,
+		LogIndex: 3, LogTerm: 1, Commit: commit, Origin: proto.OriginRemote,
+		Entries: []proto.Entry{{Index: 4, Term: 1, Type: proto.EntryConfigChange,
+			Cmd: marshalConfigChange(t, proto.ConfigChange{
+				Type: proto.AddNode, ReplicaID: 5, Address: "a5"})}},
+	}); err != nil {
+		t.Fatalf("Handle(Replicate): %v", err)
+	}
+}
+
+// wantFoldAt3 checks the marker sits at the index delivered to Commit (3) and
+// the change at 4 is not in the membership.
+func wantFoldAt3(t *testing.T, p *Peer, when string) {
+	t.Helper()
+	if got := p.ConfigFoldedThrough(); got != 3 {
+		t.Fatalf("fold marker %d %s, want 3: the fold passed the index delivered to Commit", got, when)
+	}
+	if _, ok := p.GetMembership().Addresses[5]; ok {
+		t.Fatalf("the change at 4 reached the membership %s, before its Commit", when)
+	}
+}
+
+// commitBatchAt4 takes the next update, which must carry the batch ending at
+// 4, commits it and checks the change at 4 is folded by that Commit.
+func commitBatchAt4(t *testing.T, p *Peer) {
+	t.Helper()
+	u, err := p.GetUpdate(true, 0)
+	if err != nil {
+		t.Fatalf("GetUpdate: %v", err)
+	}
+	if n := len(u.CommittedEntries); n == 0 || u.CommittedEntries[n-1].Index != 4 {
+		t.Fatalf("committed entries %v, want a batch ending at 4", u.CommittedEntries)
+	}
+	if err := p.Commit(u); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if got := p.ConfigFoldedThrough(); got != 4 {
+		t.Fatalf("fold marker %d after the batch's Commit, want 4", got)
+	}
+	if _, ok := p.GetMembership().Addresses[5]; !ok {
+		t.Fatal("the change at 4 did not reach the membership at its Commit")
+	}
+}
+
+// TestFoldRetry_PiggybackDiscardedBeforeCommit: a piggyback batch the engine
+// drops before Commit takes it is released with DiscardCommitInFlight; the
+// fold stays at the delivered index and the batch, offered again, is folded
+// once by its own Commit.
+func TestFoldRetry_PiggybackDiscardedBeforeCommit(t *testing.T) {
+	quietLogs(t)
+	p, lr := foldBehindPeer(t)
+	lr.failing = false
+
+	// Entry 4 arrives above the leader's commit index and is made durable.
+	replicateChangeAt4(t, p, 3)
+	u, err := p.GetUpdate(true, 0)
+	if err != nil {
+		t.Fatalf("GetUpdate: %v", err)
+	}
+	if err := p.Commit(u); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	// The leader commits 4. The heartbeat retries the fold the failed read at
+	// restart left behind; 4 has not been handed to Commit.
+	if err := p.Handle(proto.Message{
+		Type: proto.Heartbeat, ShardID: 1, From: 2, To: 1, Term: 1, Commit: 4,
+		Origin: proto.OriginRemote,
+	}); err != nil {
+		t.Fatalf("Handle(Heartbeat): %v", err)
+	}
+	wantFoldAt3(t, p, "after a heartbeat with 4 committed and not yet delivered")
+
+	pb, err := p.GetPiggybackUpdate(0)
+	if err != nil {
+		t.Fatalf("GetPiggybackUpdate: %v", err)
+	}
+	if n := len(pb.CommittedEntries); n == 0 || pb.CommittedEntries[n-1].Index != 4 {
+		t.Fatalf("fixture: piggyback entries %v, want a batch ending at 4", pb.CommittedEntries)
+	}
+	// The engine drops the piggyback before Commit.
+	p.DiscardCommitInFlight()
+	if p.commitInFlight {
+		t.Fatal("commitInFlight still set after the piggyback batch was discarded")
+	}
+	p.RequestConfigFold()
+	p.Tick()
+	wantFoldAt3(t, p, "after a requested Tick with the discarded batch not re-delivered")
+
+	commitBatchAt4(t, p)
+}
+
+// TestFoldRetry_RequestedTickBetweenDeliveryAndCommit: a requested Tick folds
+// no further than the index delivered to Commit, both before the batch is
+// handed out and while it is in flight.
+func TestFoldRetry_RequestedTickBetweenDeliveryAndCommit(t *testing.T) {
+	quietLogs(t)
+	p, lr := foldBehindPeer(t)
+	lr.failing = false
+
+	replicateChangeAt4(t, p, 4)
+	p.RequestConfigFold()
+	p.Tick()
+	wantFoldAt3(t, p, "after a requested Tick with 4 committed and not yet handed out")
+
+	u, err := p.GetUpdate(true, 0)
+	if err != nil {
+		t.Fatalf("GetUpdate: %v", err)
+	}
+	if n := len(u.CommittedEntries); n == 0 || u.CommittedEntries[n-1].Index != 4 {
+		t.Fatalf("fixture: committed entries %v, want a batch ending at 4", u.CommittedEntries)
+	}
+	p.RequestConfigFold()
+	p.Tick()
+	wantFoldAt3(t, p, "after a requested Tick with the batch ending at 4 in flight")
+
+	if err := p.Commit(u); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if got := p.ConfigFoldedThrough(); got != 4 {
+		t.Fatalf("fold marker %d after the batch's Commit, want 4", got)
+	}
+	if _, ok := p.GetMembership().Addresses[5]; !ok {
+		t.Fatal("the change at 4 did not reach the membership at its Commit")
+	}
+}
+
+// TestFoldRetry_CampaignBetweenDeliveryAndCommit: an election timeout with a
+// batch in flight starts no campaign and folds nothing past the delivered
+// index; once Commit took the batch, the next timeout campaigns.
+func TestFoldRetry_CampaignBetweenDeliveryAndCommit(t *testing.T) {
+	quietLogs(t)
+	p, lr := foldBehindPeer(t)
+	lr.failing = false
+
+	replicateChangeAt4(t, p, 4)
+	u, err := p.GetUpdate(true, 0)
+	if err != nil {
+		t.Fatalf("GetUpdate: %v", err)
+	}
+	if n := len(u.CommittedEntries); n == 0 || u.CommittedEntries[n-1].Index != 4 {
+		t.Fatalf("fixture: committed entries %v, want a batch ending at 4", u.CommittedEntries)
+	}
+	term := p.r.term
+	if targets := tickToCampaign(t, p); len(targets) != 0 {
+		t.Fatalf("campaign solicited %v with the batch ending at 4 in flight, want none", targets)
+	}
+	if p.r.state != follower || p.r.term != term {
+		t.Fatalf("state %v term %d after an election timeout with a batch in flight, "+
+			"want a follower at term %d", p.r.state, p.r.term, term)
+	}
+	wantFoldAt3(t, p, "after an election timeout with the batch ending at 4 in flight")
+
+	if err := p.Commit(u); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if got := p.ConfigFoldedThrough(); got != 4 {
+		t.Fatalf("fold marker %d after the batch's Commit, want 4", got)
+	}
+	if targets := tickToCampaign(t, p); len(targets) == 0 {
+		t.Fatal("no campaign at the election timeout after the batch's Commit")
+	}
+}
+
+// TestFoldRetry_ReadFailureFlagHeldBelowProcessed: a good read that stops
+// below the delivered index (a reader answering out of order) leaves the
+// read-failure flag set, so the next heartbeat still folds.
+func TestFoldRetry_ReadFailureFlagHeldBelowProcessed(t *testing.T) {
+	quietLogs(t)
+	p, lr := foldBehindPeer(t)
+	lr.failing = false
+	lr.skipSecond = true
+
+	heartbeat(t, p)
+	if got := p.ConfigFoldedThrough(); got != 1 {
+		t.Fatalf("fixture: fold marker %d after an out-of-order read, want 1", got)
+	}
+	if !p.configFoldReadFailed {
+		t.Fatal("a good read that stopped below the delivered index cleared the read-failure flag")
+	}
+
+	lr.skipSecond = false
+	heartbeat(t, p)
+	if got := p.ConfigFoldedThrough(); got != 3 {
+		t.Fatalf("fold marker %d after the next heartbeat on an in-order reader, want 3", got)
+	}
+	if p.configFoldReadFailed {
+		t.Fatal("read-failure flag still set once the fold reached the delivered index")
 	}
 }
 
