@@ -3,11 +3,18 @@ package quicraft
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm/kv"
 )
 
@@ -244,4 +251,266 @@ func TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites(t *testing.T)
 	importTermStart(t, c, 2)
 
 	importTermRequireAnswered(ctx, t, c, []int{1, 2}, keys, snapTerm)
+}
+
+// errImportTermCrash is what importCrashLogDB returns for a write the process
+// did not live to make.
+var errImportTermCrash = errors.New("test: the process stopped before this write")
+
+// importCrashLogDB stops taking an import's writes at a chosen point, the way
+// a process killed there would: once armed, it lets crashAt-1 of the import's
+// SaveState and SaveSnapshot calls through and refuses that one and every
+// one after it, so none of them leaves anything behind.
+type importCrashLogDB struct {
+	logdb.LogDB
+	mu      sync.Mutex
+	armed   bool
+	crashAt int
+	writes  int
+	crashed bool
+}
+
+// arm makes the crashAt-th import write (1-based) the first one that does not
+// happen.
+func (d *importCrashLogDB) arm(crashAt int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.armed, d.crashAt, d.writes, d.crashed = true, crashAt, 0, false
+}
+
+func (d *importCrashLogDB) take() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.armed {
+		return true
+	}
+	if d.crashed {
+		return false
+	}
+	d.writes++
+	if d.writes == d.crashAt {
+		d.crashed = true
+		return false
+	}
+	return true
+}
+
+func (d *importCrashLogDB) SaveState(updates []logdb.Update) error {
+	if !d.take() {
+		return errImportTermCrash
+	}
+	return d.LogDB.SaveState(updates)
+}
+
+func (d *importCrashLogDB) SaveSnapshot(shardID, replicaID uint64, ss logdb.Snapshot) error {
+	if !d.take() {
+		return errImportTermCrash
+	}
+	return d.LogDB.SaveSnapshot(shardID, replicaID, ss)
+}
+
+// openImportTermWALHost opens a host on the WAL log store in cfg.WALDir, the
+// store a production host runs on. The returned close function is safe to
+// call more than once and runs at the end of the test if the test does not
+// call it.
+func openImportTermWALHost(t *testing.T, cfg config.HostConfig) (*Host, *importCrashLogDB, func()) {
+	t.Helper()
+	wal, err := waldb.Open(cfg.WALDir)
+	if err != nil {
+		t.Fatalf("waldb.Open: %v", err)
+	}
+	db := &importCrashLogDB{LogDB: wal}
+	h, err := NewHost(cfg, WithLogDB(db), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		_ = wal.Close()
+		t.Fatalf("NewHost: %v", err)
+	}
+	var once sync.Once
+	closeHost := func() {
+		once.Do(func() {
+			if err := h.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		})
+	}
+	t.Cleanup(closeHost)
+	return h, db, closeHost
+}
+
+// importTermStartAlone starts the single-replica shard on h and waits for it
+// to elect itself.
+func importTermStartAlone(t *testing.T, h *Host, shardID uint64) {
+	t.Helper()
+	members := map[uint64]string{1: "127.0.0.1:5000"}
+	if err := h.StartShard(members, false, kv.NewMemoryCreateFunc(), testShardConfig(shardID, 1)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	waitForLeader(t, h, shardID)
+}
+
+// importTermStopAlone stops the shard importTermStartAlone started.
+func importTermStopAlone(t *testing.T, h *Host, shardID uint64) {
+	t.Helper()
+	if err := h.StopShard(shardID); err != nil {
+		t.Fatalf("StopShard: %v", err)
+	}
+}
+
+// reheaderArtifact returns artifact with its header changed by edit and its
+// trailer recomputed, so the artifact is intact and only the edited fields
+// are out of the ordinary.
+func reheaderArtifact(t *testing.T, artifact []byte, edit func(*snapshotArtifactHeader)) []byte {
+	t.Helper()
+	hdr, raw, err := readSnapshotArtifactHeader(bytes.NewReader(artifact))
+	if err != nil {
+		t.Fatalf("readSnapshotArtifactHeader: %v", err)
+	}
+	payload := artifact[len(raw) : len(artifact)-snapshotArtifactTrailerSize]
+	edit(&hdr)
+	newHeader, err := marshalSnapshotArtifactHeader(hdr)
+	if err != nil {
+		t.Fatalf("marshalSnapshotArtifactHeader: %v", err)
+	}
+	var buf bytes.Buffer
+	buf.Write(newHeader)
+	pw := newArtifactPayloadWriter(&buf, newHeader)
+	if _, err := pw.Write(payload); err != nil {
+		t.Fatalf("write artifact payload: %v", err)
+	}
+	buf.Write(pw.trailer())
+	return buf.Bytes()
+}
+
+// importTermReadState returns the replica's stored hard state.
+func importTermReadState(t *testing.T, db logdb.LogDB, shardID uint64) logdb.State {
+	t.Helper()
+	state, _, err := db.ReadState(shardID, 1)
+	if err != nil {
+		t.Fatalf("ReadState: %v", err)
+	}
+	return state
+}
+
+// TestImportSnapshot_RefusedImportLeavesTheStoredState pins that an import the
+// log store would refuse is refused before anything is written. The import
+// stores the snapshot's term in the hard state before it records the
+// snapshot; when the snapshot's position was only checked by that second
+// write, an artifact with term MaxUint64 was refused but left a stored term
+// the replica cannot start with. The refused import must leave the replica
+// exactly as it was, so StartShard succeeds, and a valid import afterwards
+// must still succeed.
+func TestImportSnapshot_RefusedImportLeavesTheStoredState(t *testing.T) {
+	const shardID uint64 = 41
+	artifact, artifactTerm := exportHighTermSnapshot(t, shardID)
+	hdr, _, err := readSnapshotArtifactHeader(bytes.NewReader(artifact))
+	if err != nil {
+		t.Fatalf("readSnapshotArtifactHeader: %v", err)
+	}
+
+	h, db, _ := openImportTermWALHost(t, testHostConfig(t))
+	importTermStartAlone(t, h, shardID)
+	importTermStopAlone(t, h, shardID)
+
+	for _, tc := range []struct {
+		name string
+		edit func(*snapshotArtifactHeader)
+		want error
+	}{
+		{"term at the ceiling", func(hd *snapshotArtifactHeader) { hd.Term = math.MaxUint64 }, proto.ErrTermOutOfRange},
+		{"term at the bound", func(hd *snapshotArtifactHeader) { hd.Term = proto.MaxTerm }, proto.ErrTermOutOfRange},
+		{"index at the bound", func(hd *snapshotArtifactHeader) { hd.Index = proto.MaxLogIndex }, proto.ErrLogIndexOutOfRange},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := importTermReadState(t, db, shardID)
+			bad := reheaderArtifact(t, artifact, tc.edit)
+			err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(bad))
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("ImportSnapshot = %v, want %v", err, tc.want)
+			}
+			if after := importTermReadState(t, db, shardID); after != before {
+				t.Fatalf("the refused import changed the stored hard state from %+v to %+v", before, after)
+			}
+			if _, err := db.GetSnapshot(shardID, 1); !errors.Is(err, logdb.ErrNoSnapshot) {
+				t.Fatalf("GetSnapshot after the refused import = %v, want ErrNoSnapshot", err)
+			}
+			// The replica starts with the state it had before the import.
+			importTermStartAlone(t, h, shardID)
+			importTermStopAlone(t, h, shardID)
+		})
+	}
+
+	// A valid import of the same snapshot still succeeds afterwards.
+	if err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact)); err != nil {
+		t.Fatalf("ImportSnapshot (valid retry): %v", err)
+	}
+	ss, err := db.GetSnapshot(shardID, 1)
+	if err != nil {
+		t.Fatalf("GetSnapshot after the valid import: %v", err)
+	}
+	if ss.Index != hdr.Index || ss.Term != artifactTerm {
+		t.Fatalf("recorded snapshot at %d/%d, want %d/%d", ss.Index, ss.Term, hdr.Index, artifactTerm)
+	}
+	importTermStartAlone(t, h, shardID)
+}
+
+// TestImportSnapshot_CrashBetweenTheTwoWritesOnTheWALStore walks a crash
+// across the import's two log store writes, the hard state that takes the
+// snapshot's term and the snapshot record, on the WAL store a production
+// host runs on, and restarts the host from what reached the disk. Whatever
+// the crash point, the snapshot is never recorded under a lower stored term
+// (raft would restore a snapshot newer than every term it remembers), the
+// retried import succeeds and the replica starts.
+func TestImportSnapshot_CrashBetweenTheTwoWritesOnTheWALStore(t *testing.T) {
+	const shardID uint64 = 42
+	artifact, artifactTerm := exportHighTermSnapshot(t, shardID)
+	hdr, _, err := readSnapshotArtifactHeader(bytes.NewReader(artifact))
+	if err != nil {
+		t.Fatalf("readSnapshotArtifactHeader: %v", err)
+	}
+
+	for _, crashAt := range []int{1, 2} {
+		t.Run(fmt.Sprintf("crash at write %d", crashAt), func(t *testing.T) {
+			cfg := testHostConfig(t)
+			h, db, closeHost := openImportTermWALHost(t, cfg)
+			importTermStartAlone(t, h, shardID)
+			importTermStopAlone(t, h, shardID)
+			if st := importTermReadState(t, db, shardID); st.Term >= artifactTerm {
+				t.Fatalf("stored term %d is not below the artifact's %d: the test would prove nothing",
+					st.Term, artifactTerm)
+			}
+
+			db.arm(crashAt)
+			if err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact)); !errors.Is(err, errImportTermCrash) {
+				t.Fatalf("ImportSnapshot with a crash at write %d = %v, want the crash", crashAt, err)
+			}
+			closeHost()
+
+			// Restart from what reached the disk.
+			h, db, _ = openImportTermWALHost(t, cfg)
+			state := importTermReadState(t, db, shardID)
+			if ss, err := db.GetSnapshot(shardID, 1); err == nil {
+				if state.Term < ss.Term {
+					t.Fatalf("after a crash at write %d the snapshot is recorded at term %d "+
+						"but the stored term is %d", crashAt, ss.Term, state.Term)
+				}
+			} else if !errors.Is(err, logdb.ErrNoSnapshot) {
+				t.Fatalf("GetSnapshot after the restart: %v", err)
+			}
+
+			if err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact)); err != nil {
+				t.Fatalf("ImportSnapshot (retry after the restart): %v", err)
+			}
+			ss, err := db.GetSnapshot(shardID, 1)
+			if err != nil {
+				t.Fatalf("GetSnapshot after the retry: %v", err)
+			}
+			if ss.Index != hdr.Index || ss.Term != artifactTerm {
+				t.Fatalf("recorded snapshot at %d/%d, want %d/%d", ss.Index, ss.Term, hdr.Index, artifactTerm)
+			}
+			if st := importTermReadState(t, db, shardID); st.Term < ss.Term {
+				t.Fatalf("after the retry the stored term %d is below the snapshot's %d", st.Term, ss.Term)
+			}
+			importTermStartAlone(t, h, shardID)
+		})
+	}
 }
