@@ -12,6 +12,7 @@ package upgrade
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -113,6 +114,9 @@ type nodeSpec struct {
 	Encrypted       bool
 	SealedKeyFile   string
 	Passphrase      string
+	// ListenAddr, when set, is bound instead of RaftAddr: no peer knows it,
+	// so the replica gets no peer traffic (the isolated spec).
+	ListenAddr string `json:",omitempty"`
 }
 
 // snapStatus is the node's GET /snap answer.
@@ -131,6 +135,12 @@ type replica struct {
 	spec     nodeSpec
 	specPath string
 	logPath  string
+	// isolatedSpecPath is spec with a ListenAddr no peer knows: started on
+	// it, the replica serves only what it recovered from its directories.
+	isolatedSpecPath string
+	// logStart is the replica log's size when the current process started;
+	// its checkpoints are read from there.
+	logStart int64
 	proc     *proc
 	build    build // the build of the current (or last) process
 }
@@ -302,12 +312,17 @@ func newHarness(t *testing.T, encrypted bool) *harness {
 			specPath: filepath.Join(dir, fmt.Sprintf("replica-%d.json", i+1)),
 			logPath:  filepath.Join(dir, fmt.Sprintf("replica-%d.log", i+1)),
 		}
-		b, err := json.Marshal(r.spec)
-		if err != nil {
-			t.Fatalf("encode spec: %v", err)
-		}
-		if err := os.WriteFile(r.specPath, b, 0o600); err != nil {
-			t.Fatalf("write spec: %v", err)
+		r.isolatedSpecPath = strings.TrimSuffix(r.specPath, ".json") + "-isolated.json"
+		isolated := r.spec
+		isolated.ListenAddr = netport.MustReserveUDP(t.Fatalf)
+		for path, sp := range map[string]nodeSpec{r.specPath: r.spec, r.isolatedSpecPath: isolated} {
+			b, err := json.Marshal(sp)
+			if err != nil {
+				t.Fatalf("encode spec: %v", err)
+			}
+			if err := os.WriteFile(path, b, 0o600); err != nil {
+				t.Fatalf("write spec: %v", err)
+			}
 		}
 		h.reps[i] = r
 	}
@@ -368,19 +383,118 @@ func probeIdentity(t *testing.T, files testpki.Files) string {
 // start runs replica r on build b; the caller waits for it to serve.
 func (h *harness) start(r *replica, b build) {
 	h.t.Helper()
+	h.startSpec(r, b, r.specPath, "")
+}
+
+// startIsolated starts r on build b on its isolated spec: it binds an
+// address no peer knows, so it gets no peer traffic.
+func (h *harness) startIsolated(r *replica, b build) {
+	h.t.Helper()
+	h.startSpec(r, b, r.isolatedSpecPath, ", isolated from its peers")
+}
+
+// startSpec starts r's node program of build b on the spec at specPath.
+func (h *harness) startSpec(r *replica, b build, specPath, how string) {
+	h.t.Helper()
 	logFile, err := os.OpenFile(r.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		h.t.Fatalf("open replica log: %v", err)
 	}
-	fmt.Fprintf(logFile, "=== harness: start on the %s build (%s)\n", b.name, b.ref)
-	cmd := exec.CommandContext(h.t.Context(), b.bin, r.specPath)
+	st, err := logFile.Stat()
+	if err != nil {
+		logFile.Close()
+		h.t.Fatalf("stat replica log: %v", err)
+	}
+	fmt.Fprintf(logFile, "=== harness: start on the %s build (%s)%s\n", b.name, b.ref, how)
+	cmd := exec.CommandContext(h.t.Context(), b.bin, specPath)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	p, err := startProc(cmd, logFile)
 	if err != nil {
 		logFile.Close()
 		h.t.Fatalf("start replica %d: %v", r.id+1, err)
 	}
-	r.proc, r.build = p, b
+	r.proc, r.build, r.logStart = p, b, st.Size()
+}
+
+// waitCheckpoint waits until r's current process logs checkpoint name.
+func (h *harness) waitCheckpoint(r *replica, name string) {
+	h.t.Helper()
+	want := []byte("upgrade node: checkpoint " + name + "\n")
+	deadline := time.Now().Add(serveWait)
+	for {
+		if b, err := os.ReadFile(r.logPath); err == nil && int64(len(b)) >= r.logStart &&
+			bytes.Contains(b[r.logStart:], want) {
+			return
+		}
+		select {
+		case <-r.proc.exited:
+			h.fatalf("replica %d (%s build) exited before checkpoint %s: %v", r.id+1, r.build.name, name, r.proc.err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			h.fatalf("replica %d (%s build) reached no checkpoint %s within %v", r.id+1, r.build.name, name, serveWait)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// killAtCheckpoint SIGKILLs r as soon as it logs checkpoint name, and
+// requires that the SIGKILL is what ended it.
+func (h *harness) killAtCheckpoint(r *replica, name string) {
+	h.t.Helper()
+	h.waitCheckpoint(r, name)
+	h.kill(r)
+	var ee *exec.ExitError
+	if !errors.As(r.proc.err, &ee) {
+		h.fatalf("replica %d (%s build) killed at checkpoint %s: exit %v, want SIGKILL", r.id+1, r.build.name, name, r.proc.err)
+	}
+	if ws, ok := ee.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
+		h.fatalf("replica %d (%s build) killed at checkpoint %s: %v, want SIGKILL", r.id+1, r.build.name, name, r.proc.err)
+	}
+}
+
+// local reads k from r's own state machine (GET /local), with no leader.
+func (h *harness) local(r *replica, k string) (string, bool, error) {
+	code, b, err := h.do(http.MethodGet, r, "/local", url.Values{"k": {k}})
+	if err != nil {
+		return "", false, err
+	}
+	switch code {
+	case http.StatusOK:
+		return string(b), true, nil
+	case http.StatusNotFound:
+		return "", false, nil
+	default:
+		return "", false, fmt.Errorf("local read of %s on replica %d: %d: %s", k, r.id+1, code, strings.TrimSpace(string(b)))
+	}
+}
+
+// waitLocal waits until r's own state machine holds k=v. On an isolated
+// replica that is a write it recovered from its own directories.
+func (h *harness) waitLocal(r *replica, k, v, what string) {
+	h.t.Helper()
+	deadline := time.Now().Add(serveWait)
+	var (
+		got   string
+		found bool
+		err   error
+	)
+	for {
+		select {
+		case <-r.proc.exited:
+			h.fatalf("%s: replica %d (%s build) exited: %v", what, r.id+1, r.build.name, r.proc.err)
+		default:
+		}
+		got, found, err = h.local(r, k)
+		if err == nil && found && got == v {
+			return
+		}
+		if time.Now().After(deadline) {
+			h.fatalf("%s: replica %d (%s build) holds (%q, found=%v, err=%v) for %s after %v, want %q recovered from its own directories",
+				what, r.id+1, r.build.name, got, found, err, k, serveWait, v)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // kill SIGKILLs replica r and waits for it to be gone.
@@ -614,9 +728,9 @@ func (h *harness) reader(n int) {
 
 // readAfterStep commits a fresh write through replica r and requires a
 // linearizable read of it on every replica to return it.
-func (h *harness) readAfterStep(r *replica, step string) {
+func (h *harness) readAfterStep(r *replica, step string) (k, v string) {
 	h.t.Helper()
-	k, v := fmt.Sprintf("step-%d", h.seq.Add(1)), strings.ReplaceAll(step, " ", "_")
+	k, v = fmt.Sprintf("step-%d", h.seq.Add(1)), strings.ReplaceAll(step, " ", "_")
 	deadline := time.Now().Add(serveWait)
 	for {
 		err := h.put(r, k, v)
@@ -650,6 +764,7 @@ func (h *harness) readAfterStep(r *replica, step string) {
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
+	return k, v
 }
 
 func isDone(p *proc) bool {
