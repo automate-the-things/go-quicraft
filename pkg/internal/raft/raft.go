@@ -2674,6 +2674,9 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	// leaves it stuck true.
 	entries := msg.Entries
 	var refused *ProposalEntriesRefusedError
+	// refusalLogs are the per-entry refusal lines, written only after the
+	// loop: by then every refused binding of the batch is released.
+	var refusalLogs []func()
 	foundCC := false
 	for i := range msg.Entries {
 		err := r.proposedEntryError(&msg.Entries[i])
@@ -2682,7 +2685,11 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 			case r.pendingConfigChange || foundCC:
 				err = ErrPendingConfigChange
 			default:
-				err = r.validateProposedConfigChange(msg.Entries[i].Key, msg.Entries[i].Cmd)
+				var logRefusal func()
+				logRefusal, err = r.validateProposedConfigChange(msg.Entries[i].Key, msg.Entries[i].Cmd)
+				if logRefusal != nil {
+					refusalLogs = append(refusalLogs, logRefusal)
+				}
 			}
 			if err == nil {
 				foundCC = true
@@ -2703,6 +2710,9 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 		if refused != nil {
 			entries = append(entries, msg.Entries[i])
 		}
+	}
+	for _, logRefusal := range refusalLogs {
+		logRefusal()
 	}
 	if refused != nil {
 		slog.Warn("proposed entries refused",
@@ -2773,41 +2783,49 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 // fields that failed to parse — so admitting it would put an unvalidated
 // membership change into the durable log of every replica. Rejecting costs a legitimate
 // client nothing: it never produces bytes that do not decode.
-func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) error {
+//
+// It writes no log line itself. A refusal it explains returns logRefusal,
+// which the caller runs only once the whole batch is classified and every
+// refused binding released, so a log handler that panics at that line
+// cannot strand the binding of a change later in the batch.
+func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) (logRefusal func(), err error) {
 	// The binding is taken before anything else: every return below is a
 	// refusal or a validation, and a refused entry's binding must be released
 	// before any log line is written, so nothing that line does can strand it.
 	bound := r.takeBoundConfigChange != nil && key != 0 && r.takeBoundConfigChange(key)
 	var cc proto.ConfigChange
-	n, err := cc.UnmarshalFrom(cmd)
-	if err != nil {
-		slog.Warn("rejected config change with an undecodable payload at propose time",
-			"shard", r.shardID,
-			"replica", r.replicaID,
-			"error", err,
-		)
-		return ErrConfigChangeUnmarshal
+	n, decodeErr := cc.UnmarshalFrom(cmd)
+	if decodeErr != nil {
+		return func() {
+			slog.Warn("rejected config change with an undecodable payload at propose time",
+				"shard", r.shardID,
+				"replica", r.replicaID,
+				"error", decodeErr,
+			)
+		}, ErrConfigChangeUnmarshal
 	}
 	// The whole command must be the encoding. proposedEntryError exempts a
 	// membership change from the application payload limit because its
 	// fields are bounded, and Raft appends the entire Cmd: bytes past the
 	// decoded change would enter the log unchecked, up to the wire ceiling.
 	if n != len(cmd) {
-		slog.Warn("rejected config change with trailing bytes at propose time",
-			"shard", r.shardID,
-			"replica", r.replicaID,
-			"decoded", n,
-			"length", len(cmd),
-		)
-		return ErrConfigChangeUnmarshal
+		length := len(cmd)
+		return func() {
+			slog.Warn("rejected config change with trailing bytes at propose time",
+				"shard", r.shardID,
+				"replica", r.replicaID,
+				"decoded", n,
+				"length", length,
+			)
+		}, ErrConfigChangeUnmarshal
 	}
 	if bound {
 		cc.MustMatchConfigChangeID = true
 	}
 	if r.validateConfigChange != nil {
-		return r.validateConfigChange(cc)
+		return nil, r.validateConfigChange(cc)
 	}
-	return r.validateConfigChangePolicy(cc)
+	return nil, r.validateConfigChangePolicy(cc)
 }
 
 // ErrBoundConfigChangeNotLeader refuses, on a replica that is not the leader,
