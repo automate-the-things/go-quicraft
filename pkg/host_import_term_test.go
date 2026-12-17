@@ -740,11 +740,11 @@ func TestImportSnapshot_RecordedRetryRefusesATermWithoutASuccessor(t *testing.T)
 	importTermStartAlone(t, h, shardID)
 	importTermStopAlone(t, h, shardID)
 
-	membership, err := h.importRecoveredMembership(shardID, 1, hdr.Membership, nil)
+	membership, err := h.importRecoveredMembership(shardID, 1, hdr.Membership, importOptions{})
 	if err != nil {
 		t.Fatalf("importRecoveredMembership: %v", err)
 	}
-	_, dir, err := h.importSnapshotDir(shardID, 1, hdr.Index, nil)
+	_, dir, err := h.importSnapshotDir(shardID, 1, hdr.Index, importOptions{})
 	if err != nil {
 		t.Fatalf("importSnapshotDir: %v", err)
 	}
@@ -837,11 +837,11 @@ func TestImportSnapshot_RecordedRetryStoresTheSnapshotTerm(t *testing.T) {
 	// What an earlier build left after a crash between its two writes: it
 	// recorded the snapshot, with the floor marker pending, before it stored
 	// the snapshot's term, so the hard state is still the replica's own.
-	membership, err := h.importRecoveredMembership(shardID, 1, hdr.Membership, nil)
+	membership, err := h.importRecoveredMembership(shardID, 1, hdr.Membership, importOptions{})
 	if err != nil {
 		t.Fatalf("importRecoveredMembership: %v", err)
 	}
-	_, dir, err := h.importSnapshotDir(shardID, 1, hdr.Index, nil)
+	_, dir, err := h.importSnapshotDir(shardID, 1, hdr.Index, importOptions{})
 	if err != nil {
 		t.Fatalf("importSnapshotDir: %v", err)
 	}
