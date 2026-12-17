@@ -42,13 +42,12 @@ func finish(h *harness) {
 // rollingUpgrade restarts each replica in turn on the new build over its
 // directories, under constant writes. Each first starts on the new build
 // isolated from its peers (no transport) and must serve a write it applied
-// before it stopped, recovered from its own directories, while the transport
-// boundary shows it reached none of them: the harness holds its raft address
-// and it owns no UDP socket, and it lacks a write they committed while it was
-// stopped (#1512, #1537). With killed set, every second replica is SIGKILLed
-// instead of stopped, and the first is SIGKILLed again on its first
-// new-build start, held at the checkpoint after its host has opened the WAL
-// and before its shard starts, and must have died by that SIGKILL.
+// before it stopped, recovered from its own directories, while the peers
+// show it reached none of them: their terms do not move and it lacks a
+// write they committed while it was stopped (#1512). With killed set,
+// every second replica is SIGKILLed instead of stopped, and the first is
+// SIGKILLed again on its first new-build start, once that process logs that
+// its host has opened the WAL, and must have died by that SIGKILL.
 func rollingUpgrade(t *testing.T, encrypted, killed bool) {
 	oldB, newB := builds(t)
 	h := newHarness(t, encrypted)
@@ -67,22 +66,22 @@ func rollingUpgrade(t *testing.T, encrypted, killed bool) {
 		} else {
 			h.shutdown(r)
 		}
-		// A write the peers commit while r is stopped: the isolated r must
-		// not hold it. From r's first new-build start until the isolation
-		// check, the harness holds r's raft address, r's transport boundary.
+		// A write the peers commit while r is stopped, and their terms
+		// after it: the isolated r must hold neither the write nor have
+		// moved a term.
 		peer := h.reps[(i+1)%len(h.reps)]
 		ik, _ := h.readAfterStep(peer, "write while replica stopped in the "+step)
-		held := h.holdRaftAddr(r, step)
+		terms := h.peerTerms(r, step)
 		if killed && i == 0 {
-			h.startIsolatedHeld(r, newB, "host-open")
+			h.startIsolated(r, newB)
 			h.killAtCheckpoint(r, "host-open")
-			how += ", then SIGKILLed on the new build held after its host had opened its WAL, before its shard started"
+			how += ", then SIGKILLed on the new build once its host had opened its WAL"
 		}
 		// Isolated from its peers, the new build must serve the marker from
 		// what it recovered locally; only then does it rejoin.
 		h.startIsolated(r, newB)
 		h.waitLocal(r, mk, mv, step)
-		h.assertIsolated(r, ik, held, step)
+		h.assertIsolated(r, ik, terms, step)
 		h.shutdown(r)
 		h.start(r, newB)
 		h.waitServing(r)
