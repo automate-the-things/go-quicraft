@@ -184,8 +184,29 @@ func (r *retiredRegistry) keys() []nodeKey {
 
 // retire durably adds keys to the registry in dir in one rewrite, skipping keys already retired.
 func (r *retiredRegistry) retire(filesystem FS, dir string, keys []nodeKey, noSync bool, apply func()) (published bool, err error) {
+	return r.retireGated(nil, nil, filesystem, dir, keys, noSync, apply)
+}
+
+// retireGated is retire with gate checked once the registry's write lock is
+// held, before anything is written. A writer waits for that lock behind
+// another removal, and the removal that held it may have poisoned the DB on
+// a failed directory fsync: the gate refuses the waiting writer then, so it
+// publishes nothing on a fail-stopped DB. A nil gate checks nothing.
+//
+// failPublished, when not nil, is called with the error of a directory fsync
+// that failed after the rename published the new registry, while the write
+// lock is still held: the caller poisons the DB there, so the gate of a
+// writer queued on the lock refuses it. Were the flag set after the lock was
+// released, that writer could pass the gate and rewrite the registry from the
+// in-memory set, which lacks this retirement, and a reopen would lose it.
+func (r *retiredRegistry) retireGated(gate func() error, failPublished func(error), filesystem FS, dir string, keys []nodeKey, noSync bool, apply func()) (published bool, err error) {
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
+	if gate != nil {
+		if err := gate(); err != nil {
+			return false, err
+		}
+	}
 	var fresh []nodeKey
 	seen := make(map[nodeKey]struct{}, len(keys))
 	for _, k := range keys {
@@ -211,6 +232,9 @@ func (r *retiredRegistry) retire(filesystem FS, dir string, keys []nodeKey, noSy
 	if !noSync {
 		// The rename is durable only once the directory it published into is.
 		if err := syncDirFS(filesystem, dir); err != nil {
+			if failPublished != nil {
+				failPublished(err)
+			}
 			return true, err
 		}
 	}

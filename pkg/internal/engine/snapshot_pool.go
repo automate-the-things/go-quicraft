@@ -1225,8 +1225,15 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 	// (once per record, after the gate released) let a config change committing
 	// mid-save give the two records DIFFERENT memberships. A node with no peer
 	// contributes empty membership, exactly as before.
+	//
+	// The fold marker is read BEFORE the membership. The peer publishes the
+	// membership first and the marker after it, so a marker read first never
+	// claims more than the membership read after it holds.
 	var membership proto.Membership
-	if peer := node.Peer(); peer != nil {
+	var foldedThrough uint64
+	peer := node.Peer()
+	if peer != nil {
+		foldedThrough = peer.ConfigFoldedThrough()
 		membership = peer.GetMembership()
 	}
 
@@ -1270,6 +1277,38 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 				ReplicaID:      req.replicaID,
 				SnapshotIndex:  snapshotIndex,
 				ConfigChangeID: membership.ConfigChangeID,
+			},
+		}
+	}
+
+	// The other direction. The membership is a fold over a gapless prefix of
+	// the committed log, and the fold marker is its end: every config change
+	// at or below it has been offered to the membership, nothing above it has.
+	// The marker stops at the first committed entry the peer could not read,
+	// and stays there until a later commit batch, heartbeat, requested tick or
+	// campaign reads it. A
+	// marker below snapshotIndex therefore means config changes at or below
+	// the snapshot's index may be missing from the captured membership, and
+	// the compaction that follows a save would remove the entries the fold
+	// still has to read.
+	//
+	// Like the check above, it is TRANSIENT: the save is refused, nothing is
+	// written, and the next trigger takes it once the fold has read the
+	// window: the refusal asks the peer to fold again at its next tick. A node
+	// with no peer has no fold and is not checked.
+	if peer != nil && foldedThrough < snapshotIndex {
+		// The peer folds again at its next tick, so a retry does not wait for
+		// a commit batch or a campaign.
+		peer.RequestConfigFold()
+		return 0, LogCompaction{}, &SnapshotError{
+			ShardID:   req.shardID,
+			ReplicaID: req.replicaID,
+			Save:      true,
+			Err: &SnapshotMembershipBehindError{
+				ShardID:       req.shardID,
+				ReplicaID:     req.replicaID,
+				SnapshotIndex: snapshotIndex,
+				FoldedThrough: foldedThrough,
 			},
 		}
 	}
