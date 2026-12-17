@@ -1300,29 +1300,48 @@ func TestConformanceHardStateNeverGoesBack(t *testing.T) {
 // state going back refuses the whole batch: the entries of a healthy replica
 // listed before it are not stored either.
 func TestConformanceHardStateRegressionRefusesTheWholeBatch(t *testing.T) {
-	forEachBackend(t, func(t *testing.T, db logdb.LogDB) {
+	forEachReopenableBackend(t, func(t *testing.T, r *reopener) {
 		const replicaID = uint64(1)
 		const goodShard, badShard = uint64(1), uint64(2)
 		seed := logdb.State{Term: 5, Vote: 2}
-		if err := db.SaveState([]logdb.Update{{ShardID: badShard, ReplicaID: replicaID, State: seed}}); err != nil {
+		if err := r.DB().SaveState([]logdb.Update{{ShardID: badShard, ReplicaID: replicaID, State: seed}}); err != nil {
 			t.Fatalf("SaveState(seed): %v", err)
 		}
 		next := logdb.State{Term: 4}
-		err := db.SaveState([]logdb.Update{
+		err := r.DB().SaveState([]logdb.Update{
 			{ShardID: goodShard, ReplicaID: replicaID,
 				Entries: []logdb.Entry{{Index: 1, Term: 1, Cmd: []byte("first")}}},
 			{ShardID: badShard, ReplicaID: replicaID, State: next},
 		})
 		assertRegression(t, err, badShard, replicaID, seed, next)
-		first, span, rerr := db.EntryRange(goodShard, replicaID)
-		if rerr != nil {
-			t.Fatalf("EntryRange(goodShard): %v", rerr)
-		}
-		if first != 0 || span != 0 {
-			t.Fatalf("the healthy replica holds [%d,%d] after a batch refused for a "+
-				"hard state going back: the refusal was applied per update", first, first+span-1)
-		}
+		assertRefusedBatchAbsent(t, "after the refusal", r.DB(), goodShard, badShard, replicaID, seed)
+		// A backend that wrote the refused batch to its log and only kept it
+		// out of memory would bring it back on the next open: check again
+		// after a close and reopen.
+		assertRefusedBatchAbsent(t, "after reopen", r.Reopen(t), goodShard, badShard, replicaID, seed)
 	})
+}
+
+// assertRefusedBatchAbsent checks that nothing of the batch refused in
+// TestConformanceHardStateRegressionRefusesTheWholeBatch is stored: the
+// healthy replica holds no entry and the other keeps its seed state.
+func assertRefusedBatchAbsent(t *testing.T, where string, db logdb.LogDB, goodShard, badShard, replicaID uint64, seed logdb.State) {
+	t.Helper()
+	first, span, err := db.EntryRange(goodShard, replicaID)
+	if err != nil {
+		t.Fatalf("EntryRange(goodShard) %s: %v", where, err)
+	}
+	if first != 0 || span != 0 {
+		t.Fatalf("the healthy replica holds [%d,%d] %s a batch refused for a "+
+			"hard state going back: the refusal was applied per update", first, first+span-1, where)
+	}
+	got, err := readHardState(db, badShard, replicaID)
+	if err != nil {
+		t.Fatalf("ReadState(badShard) %s: %v", where, err)
+	}
+	if got != seed {
+		t.Fatalf("hard state %s = %+v, want the seed %+v", where, got, seed)
+	}
 }
 
 // assertRegression checks err is the hard-state regression of the named
