@@ -26,13 +26,14 @@ are what they are is in [architecture.md](architecture.md).
 
 ## Upgrade path
 
-Data directories written before v1.0.0-rc.1 are wiped and re-synced: nothing
-in the codebase migrates them, and their legacy formats fail closed.
+Data directories written by v1.0.0-rc.1 or any earlier build are wiped and
+re-synced: nothing in the codebase migrates them, and their legacy formats
+fail closed.
 
 From v1.0.0-rc.2, each candidate opens the data directories of the candidate
 before it, so an upgrade from the previous candidate keeps its data
 directories. A candidate that changes a disk layout reads the old one; no disk
-layout is changed in place from v1.0.0-rc.1.
+layout is changed in place from v1.0.0-rc.2.
 
 Before v1.0.0-rc.1 the wire format was exact-match: two binaries built from
 different commits before it may be mutually unreadable while both stamp the
@@ -48,10 +49,11 @@ A whole-cluster cold upgrade works at every boundary:
 2. Stop every node.
 3. Replace the binary on every node, and rebuild every consuming repository,
    from one commit.
-4. If the data directories were written by v1.0.0-rc.1 or a later candidate
+4. If the data directories were written by v1.0.0-rc.2 or a later candidate
    and you upgrade to the candidate after it, they carry over (see also the
    [notes by release](#upgrade-notes-by-release)): skip to step 6.
-5. If the data directories were written before v1.0.0-rc.1, wipe every node: delete its
+5. If the data directories were written by v1.0.0-rc.1 or an earlier build,
+   wipe every node: delete its
    `WALDir` and `NodeHostDir` contents, including the `WALFORMAT` marker
    (segments left without it are refused with `ErrWALFormatMissing`). Keep the
    sealed root key unless the release notes list an encryption break. Then
