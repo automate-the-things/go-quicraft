@@ -375,6 +375,19 @@ func (r *remote) snapshotProbeAnswered() {
 	r.snapshotProbeTicks = 0
 }
 
+// answersSnapshotProbe reports whether a successful append response
+// acknowledging index answers the probe after a snapshot. That probe checks
+// the entry at next-1, and a follower that accepts it acknowledges at least
+// that index; an acknowledgement below it answers an earlier append, so it
+// must neither disarm the retry countdown (armSnapshotProbe) nor move the
+// peer to replicate. With no retry owed or armed every success answers.
+func (r *remote) answersSnapshotProbe(index uint64) bool {
+	if r.state != remoteProbe || (!r.snapshotProbeOwed && r.snapshotProbeTicks == 0) {
+		return true
+	}
+	return index+1 >= r.next
+}
+
 // tickSnapshotProbe advances the countdown armed by armSnapshotProbe by one
 // leader tick. Returns true when it expires with the peer still in probe,
 // meaning the probe after a snapshot went unanswered.

@@ -3521,10 +3521,17 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 	}
 
 	// Success. It answers the probe after a snapshot (see
-	// remote.armSnapshotProbe).
-	rm.snapshotProbeAnswered()
+	// remote.armSnapshotProbe) only at or above the index that probe checks;
+	// one below it answers an earlier append, so it only records the match
+	// and leaves the probe outstanding and the retry timer armed.
+	answers := rm.answersSnapshotProbe(msg.LogIndex)
+	if answers {
+		rm.snapshotProbeAnswered()
+	}
 	updated := rm.update(msg.LogIndex)
-	rm.respondedTo()
+	if answers {
+		rm.respondedTo()
+	}
 
 	// Log replication progress metrics for monitoring.
 	slog.Debug("replication progress",
