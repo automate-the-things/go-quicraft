@@ -114,6 +114,16 @@ const (
 	diskGateKept    = "pkg/proto/testdata/golden/entry." + diskGateBaseline + ".bin"
 )
 
+// diskGateDiscriminator is the file declaring the discriminator the gate's
+// table lists for diskGateFixture (the WAL entries payload-type byte); the
+// fixture repository declares it at diskGateDiscriminatorOld and a version
+// bump moves it to diskGateDiscriminatorNew.
+const (
+	diskGateDiscriminator    = "pkg/logdb/waldb/db.go"
+	diskGateDiscriminatorOld = "package waldb\n\nconst (\n\tpayloadTypeState byte = 0x0d\n\tpayloadTypeEntries byte = 0x0b\n)\n"
+	diskGateDiscriminatorNew = "package waldb\n\nconst (\n\tpayloadTypeState byte = 0x0d\n\tpayloadTypeEntries byte = 0x0f\n)\n"
+)
+
 // diskGateRepo is a throwaway git repository holding a copy of the disk gate
 // script, one fixture committed and tagged at diskGateBaseline, and a HEAD
 // commit on top.
@@ -130,6 +140,7 @@ func newDiskGateRepo(t *testing.T) *diskGateRepo {
 	r.write("go.mod", "module example.invalid/diskgate\n\ngo 1.22\n")
 	r.write(diskGateFixture, "old bytes\x00\x01")
 	r.write("pkg/proto/codec.go", diskGateCodec)
+	r.write(diskGateDiscriminator, diskGateDiscriminatorOld)
 	r.git("init", "-q", "-b", "main", ".")
 	r.commit("baseline")
 	r.git("-c", "tag.gpgsign=false", "tag", diskGateBaseline)
@@ -173,10 +184,18 @@ func (r *diskGateRepo) gate(version string) (string, error) {
 	return string(out), err
 }
 
-// change rewrites the fixture; keep stores its old bytes under the kept name;
-// a non-empty test is written as a _test.go file of the owning package.
+// bump moves the fixture's discriminator, the version bump the gate requires.
+func (r *diskGateRepo) bump() {
+	r.t.Helper()
+	r.write(diskGateDiscriminator, diskGateDiscriminatorNew)
+}
+
+// change rewrites the fixture and bumps its discriminator; keep stores its old
+// bytes under the kept name; a non-empty test is written as a _test.go file of
+// the owning package.
 func (r *diskGateRepo) change(keep bool, test string) {
 	r.t.Helper()
+	r.bump()
 	r.write(diskGateFixture, "new bytes\x00\x02")
 	if keep {
 		r.write(diskGateKept, "old bytes\x00\x01")
@@ -231,6 +250,7 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 
 	t.Run("kept copy with other bytes fails", func(t *testing.T) {
 		r := newDiskGateRepo(t)
+		r.bump()
 		r.write(diskGateFixture, "new bytes\x00\x02")
 		r.write(diskGateKept, "not the old bytes")
 		r.write("pkg/proto/golden_previous_test.go", readsKept)
@@ -242,10 +262,26 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 
 	t.Run("removed fixture without a kept copy fails", func(t *testing.T) {
 		r := newDiskGateRepo(t)
+		r.bump()
 		r.git("rm", "-q", diskGateFixture)
 		r.commit("drop the entry fixture")
 		if out, err := r.gate(version); err == nil {
 			t.Fatalf("gate passed with a removed fixture:\n%s", out)
+		}
+	})
+
+	t.Run("changed fixture kept and decoded without a version bump fails", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.write(diskGateFixture, "new bytes\x00\x02")
+		r.write(diskGateKept, "old bytes\x00\x01")
+		r.write("pkg/proto/golden_previous_test.go", readsKept)
+		r.commit("change the entry layout in place")
+		out, err := r.gate(version)
+		if err == nil {
+			t.Fatalf("gate passed a layout changed without a version bump:\n%s", out)
+		}
+		if !strings.Contains(out, "without a version bump") {
+			t.Errorf("failure does not name the missing version bump:\n%s", out)
 		}
 	})
 
@@ -258,33 +294,31 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 	})
 }
 
-func TestDiskFormatGate_FrozenFromV1(t *testing.T) {
-	for _, tc := range []struct {
-		version  string
-		wantPass bool
-	}{
-		{"1.0.0", false},
-		{"v1.0.0", false},
-		{"1.1.0", false},
-		{"1.0.1-rc.1", false},
-		{"2.0.0-rc.1", false},
-		{"1.0.0-rc.3", true},
-		{"0.9.5", true},
-	} {
-		t.Run(tc.version, func(t *testing.T) {
+// TestDiskFormatGate_VersionedFromRC2 pins the versioned layout rule: from a
+// v1.0.0-rc.2 or later tag, for every later release, a changed fixture passes
+// with a version bump and its old bytes kept and decoded, and fails without
+// the bump; against an earlier tag a layout changed in place passes.
+func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
+	for _, version := range []string{"1.0.0", "v1.0.0", "1.1.0", "1.0.1-rc.1", "2.0.0-rc.1", "1.0.0-rc.3"} {
+		t.Run(version, func(t *testing.T) {
 			r := newDiskGateRepo(t)
 			r.change(true, readsKept)
-			out, err := r.gate(tc.version)
-			if tc.wantPass && err != nil {
-				t.Fatalf("gate failed for %s with the old bytes kept and read: %v\n%s", tc.version, err, out)
+			if out, err := r.gate(version); err != nil {
+				t.Fatalf("gate failed for %s with a version bump and the old bytes kept and decoded: %v\n%s", version, err, out)
 			}
-			if !tc.wantPass && err == nil {
-				t.Fatalf("gate passed a changed disk layout for frozen version %s:\n%s", tc.version, out)
+
+			r = newDiskGateRepo(t)
+			r.write(diskGateFixture, "new bytes\x00\x02")
+			r.write(diskGateKept, "old bytes\x00\x01")
+			r.write("pkg/proto/golden_previous_test.go", readsKept)
+			r.commit("change the entry layout in place")
+			if out, err := r.gate(version); err == nil {
+				t.Fatalf("gate passed a layout changed in place for %s:\n%s", version, out)
 			}
 		})
 	}
 
-	t.Run("unchanged tree passes when frozen", func(t *testing.T) {
+	t.Run("unchanged tree passes", func(t *testing.T) {
 		r := newDiskGateRepo(t)
 		r.commit("no layout change")
 		if out, err := r.gate("1.0.0"); err != nil {
@@ -293,15 +327,61 @@ func TestDiskFormatGate_FrozenFromV1(t *testing.T) {
 	})
 
 	t.Run("version defaults to VERSION", func(t *testing.T) {
-		r := newDiskGateRepo(t)
-		r.write("VERSION", "1.0.0\n")
-		r.change(true, readsKept)
-		cmd := exec.CommandContext(t.Context(), "bash", diskGateScript, diskGateBaseline)
-		cmd.Dir = r.dir
-		if out, err := cmd.CombinedOutput(); err == nil {
-			t.Fatalf("gate passed a changed layout with VERSION 1.0.0:\n%s", out)
+		for _, tc := range []struct {
+			name     string
+			bump     bool
+			wantPass bool
+		}{{"with a version bump", true, true}, {"without a version bump", false, false}} {
+			r := newDiskGateRepo(t)
+			r.write("VERSION", "1.0.0\n")
+			if tc.bump {
+				r.bump()
+			}
+			r.write(diskGateFixture, "new bytes\x00\x02")
+			r.write(diskGateKept, "old bytes\x00\x01")
+			r.write("pkg/proto/golden_previous_test.go", readsKept)
+			r.commit("change the entry layout")
+			cmd := exec.CommandContext(t.Context(), "bash", diskGateScript, diskGateBaseline)
+			cmd.Dir = r.dir
+			cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+			out, err := cmd.CombinedOutput()
+			if tc.wantPass && err != nil {
+				t.Fatalf("%s: gate failed with VERSION 1.0.0: %v\n%s", tc.name, err, out)
+			}
+			if !tc.wantPass && err == nil {
+				t.Fatalf("%s: gate passed with VERSION 1.0.0:\n%s", tc.name, out)
+			}
 		}
 	})
+
+	t.Run("malformed release version is refused", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.commit("no layout change")
+		if out, err := r.gate("1.0"); err == nil {
+			t.Fatalf("gate accepted release version 1.0:\n%s", out)
+		}
+	})
+
+	// A tag before v1.0.0-rc.2 wrote directories that are wiped, so a layout
+	// changed in place against it, with nothing kept, passes.
+	for _, tag := range []string{"v1.0.0-rc.1", "v0.24.0-alpha", "v1.0.0-beta.1"} {
+		t.Run("in place since "+tag, func(t *testing.T) {
+			r := newDiskGateRepo(t)
+			r.git("-c", "tag.gpgsign=false", "tag", tag, diskGateBaseline)
+			r.write(diskGateFixture, "new bytes\x00\x02")
+			r.commit("change the entry layout in place")
+			cmd := exec.CommandContext(t.Context(), "bash", diskGateScript, tag, "1.0.0-rc.2")
+			cmd.Dir = r.dir
+			cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("gate refused an in-place change since %s: %v\n%s", tag, err, out)
+			}
+			if !strings.Contains(string(out), "changed in place") {
+				t.Errorf("gate does not report the in-place change:\n%s", out)
+			}
+		})
+	}
 }
 
 // wireOnlyFixtures are the pinned layouts only the wire gate guards: they are
@@ -352,6 +432,40 @@ func TestDiskFormatGate_ListMatchesPinnedLayouts(t *testing.T) {
 	for _, f := range got {
 		if _, err := os.Stat(filepath.Join(repoRoot, f)); err != nil {
 			t.Errorf("listed fixture %s: %v", f, err)
+		}
+	}
+}
+
+// TestDiskFormatGate_DiscriminatorsDeclared pins that every fixture the gate
+// lists has at least one discriminator in its table, and that each one is
+// declared in the file the table names, so the version-bump check compares a
+// real declaration.
+func TestDiskFormatGate_DiscriminatorsDeclared(t *testing.T) {
+	run := func(arg string) string {
+		cmd := exec.CommandContext(t.Context(), "bash", diskGateScript, arg)
+		cmd.Dir = repoRoot
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%s %s: %v", diskGateScript, arg, err)
+		}
+		return string(out)
+	}
+	covered := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(run("--discriminators")), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 3 {
+			t.Fatalf("malformed discriminator line %q", line)
+		}
+		covered[f[0]] = true
+		src := readFile(t, filepath.Join(repoRoot, f[1]))
+		decl := regexp.MustCompile(`(?m)^\s*(const\s+)?` + regexp.QuoteMeta(f[2]) + `(\s+[A-Za-z0-9_.]+)?\s*=`)
+		if !decl.MatchString(src) {
+			t.Errorf("%s: %s declares no %s", f[0], f[1], f[2])
+		}
+	}
+	for _, f := range strings.Fields(run("--list")) {
+		if !covered[f] {
+			t.Errorf("%s has no discriminator in the gate's table", f)
 		}
 	}
 }
