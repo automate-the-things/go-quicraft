@@ -27,9 +27,10 @@ import (
 var releaseWorkflowFile = filepath.Join(repoRoot, ".github", "workflows", "release.yml")
 
 // buildTagSkipDirs are the trees the tag gate does not scan, relative to the
-// root: separate modules with their own build, and the repository's own
-// metadata.
-var buildTagSkipDirs = []string{".git", "contrib", "test/performance"}
+// root: the repository's own metadata. The nested modules (contrib/...,
+// test/performance/...) are scanned: ci-modules runs their tests, so a tag
+// there needs a reached target that passes it like any other (#1516).
+var buildTagSkipDirs = []string{".git"}
 
 var (
 	quicraftTagRe = regexp.MustCompile(`\bquicraft_[A-Za-z0-9_]+\b`)
@@ -327,6 +328,7 @@ func TestEveryBuildTagIsRunByATarget(t *testing.T) {
 		}
 		write("pkg/a_test.go", "//go:build quicraft_newtag\n\npackage pkg\n")
 		write("contrib/x/b_test.go", "//go:build quicraft_contribonly\n\npackage x\n")
+		write("test/performance/y/p_test.go", "//go:build quicraft_perfonly\n\npackage y\n")
 		write("pkg/testdata/c.go", "//go:build quicraft_fixtureonly\n\npackage testdata\n")
 		write(".github/workflows/ci.yml", "jobs:\n  t:\n    steps:\n      - run: make test ci-new\n")
 		write("Makefile", "GO ?= go\n\n.PHONY: test\ntest:\n\t$(GO) test -tags=quicraft_other ./...\n")
@@ -335,8 +337,19 @@ func TestEveryBuildTagIsRunByATarget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := []string{"quicraft_newtag (pkg/a_test.go)"}; !slices.Equal(got, want) {
+		// The nested modules are scanned like the root module.
+		want := []string{
+			"quicraft_contribonly (contrib/x/b_test.go)",
+			"quicraft_newtag (pkg/a_test.go)",
+			"quicraft_perfonly (test/performance/y/p_test.go)",
+		}
+		if !slices.Equal(got, want) {
 			t.Fatalf("untargeted tags = %q, want %q", got, want)
+		}
+		for _, rel := range []string{"contrib/x/b_test.go", "test/performance/y/p_test.go"} {
+			if err := os.Remove(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+				t.Fatal(err)
+			}
 		}
 
 		write("Makefile", "GO ?= go\nNEW_TAGS := -tags=quicraft_newtag\nGONEW := $(GO) test $(NEW_TAGS)\n\n.PHONY: ci-new\nci-new:\n\t$(GONEW) \\\n\t\t./pkg/...\n")
