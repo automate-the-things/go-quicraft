@@ -347,6 +347,12 @@ func TestSaveSnapshot_RefusedWhileMembershipIsBehind(t *testing.T) {
 	if !behind.Retryable() {
 		t.Error("the condition clears once the fold reads the window; it must be retryable")
 	}
+	// The shape TestSnapshotFoldBehind_IsTemporary (package quicraft) maps to a
+	// Temporary public error: a save's *SnapshotError around it.
+	var snapErr *SnapshotError
+	if !errors.As(err, &snapErr) || !snapErr.Save {
+		t.Errorf("error = %v (%T), want a save's *SnapshotError", err, err)
+	}
 	if index != 0 {
 		t.Errorf("saveSnapshot returned index %d alongside the refusal", index)
 	}
