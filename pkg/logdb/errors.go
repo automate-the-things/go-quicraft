@@ -122,8 +122,9 @@ var ErrHardStateRegression = errors.New("logdb: hard state goes back")
 // HardStateRegressionError reports the replica whose hard state went back,
 // with the stored and the refused state. It wraps ErrHardStateRegression.
 type HardStateRegressionError struct {
-	// ShardID and ReplicaID identify the node whose write was refused.
-	ShardID   uint64
+	// ShardID is the shard whose write was refused.
+	ShardID uint64
+	// ReplicaID is the replica whose write was refused.
 	ReplicaID uint64
 	// Stored is the state the refused one is compared with: the stored
 	// state, or an earlier state for the same replica in the same batch.
