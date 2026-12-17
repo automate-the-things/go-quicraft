@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -86,55 +87,111 @@ func nextWireWindowHostConfig(leaf *config.MTLSConfig, addr string, t *testing.T
 	}
 }
 
-// Scenario: three hosts on WithNextWireWindow run one shard and commit the
-// switch to the next wire version. Replica 3 is then replaced, on its address
-// and leaf, by a host on this build's window. That host cannot read what the
-// shard now sends, and records a *WireVersionMismatchError that names the
-// sending peer and its version; the two next-build replicas keep committing.
+// Scenario: one shard over two hosts on WithNextWireWindow and one on this
+// build's window. Before the switch the mixed cluster replicates in both
+// directions: with one next-build host stopped, every commit needs the
+// next-build host and this build's host to hear each other. Replicas 2 and 3
+// are then restarted, on their addresses, leaves and data, as next-window
+// hosts, and the shard commits the switch to the next wire version. Replica 3
+// is then replaced, on fresh directories, by a host on this build's window. That host cannot read the
+// frames the shard now sends at the next frame version, and records a frame
+// *WireVersionMismatchError naming the sending peer and that version; the two
+// next-build replicas keep committing.
 func TestWithNextWireWindow_PeerRefusedByName(t *testing.T) {
 	ca := testpki.NewCA(t)
 	leaves := ca.Leaves(t, 3)
 	next := proto.WireWindow{Current: proto.WireVersion + 1, Previous: proto.WireVersion}
 
-	c := &wwCluster{t: t}
+	all := make([]*wwNode, 3)
 	t.Cleanup(func() {
-		for _, n := range c.nodes {
-			if n.host != nil {
+		for _, n := range all {
+			if n != nil && n.host != nil {
 				n.host.Close()
 			}
 		}
 	})
+	// Each replica keeps its directories across a restart: a voter restarted
+	// on wiped state could form a quorum with another and lose committed
+	// entries. Only the last replacement, of one replica, starts fresh.
+	cfgs := make([]config.HostConfig, 3)
+	for i := range cfgs {
+		cfgs[i] = nextWireWindowHostConfig(leaves[i], "127.0.0.1:0", t)
+	}
+	newHost := func(i int, addr string, nextWindow bool) *Host {
+		cfgs[i].RaftAddress, cfgs[i].ListenAddress = addr, addr
+		opts := []HostOption{WithoutEncryption()}
+		want := proto.DefaultWireWindow()
+		if nextWindow {
+			opts = append(opts, WithNextWireWindow())
+			want = next
+		}
+		h, err := NewHost(cfgs[i], opts...)
+		if err != nil {
+			t.Fatalf("NewHost[%d] (next window %v): %v", i, nextWindow, err)
+		}
+		if got := h.WireWindow(); got != want {
+			t.Fatalf("Host[%d].WireWindow() = %+v, want %+v", i, got, want)
+		}
+		return h
+	}
 	ids := make(map[uint64]string, 3)
 	for i := range 3 {
-		h, err := NewHost(nextWireWindowHostConfig(leaves[i], "127.0.0.1:0", t),
-			WithoutEncryption(), WithNextWireWindow())
-		if err != nil {
-			t.Fatalf("NewHost[%d]: %v", i, err)
-		}
-		if got := h.WireWindow(); got != next {
-			t.Fatalf("Host.WireWindow() = %+v, want the next window %+v", got, next)
-		}
-		c.nodes = append(c.nodes, &wwNode{addr: h.RaftAddress(), host: h})
+		h := newHost(i, "127.0.0.1:0", i < 2)
+		all[i] = &wwNode{addr: h.RaftAddress(), host: h}
 		ids[uint64(i+1)] = h.NodeIdentity()
 	}
 	members := make(map[uint64]string, 3)
-	for i, n := range c.nodes {
+	for i, n := range all {
 		members[uint64(i+1)] = n.addr
 	}
 	startShard := func(i int) {
 		scfg := testShardConfig(wwShard, uint64(i+1))
 		scfg.MemberIdentities = ids
-		if err := c.nodes[i].host.StartShard(members, false, testCreateFunc, scfg); err != nil {
+		if err := all[i].host.StartShard(members, false, testCreateFunc, scfg); err != nil {
 			t.Fatalf("StartShard[%d]: %v", i, err)
 		}
 	}
-	for i := range c.nodes {
+	restart := func(i int, nextWindow, fresh bool) *Host {
+		if all[i].host != nil {
+			all[i].host.Close()
+			all[i].host = nil
+		}
+		if fresh {
+			cfgs[i] = nextWireWindowHostConfig(leaves[i], all[i].addr, t)
+		}
+		all[i].host = newHost(i, all[i].addr, nextWindow)
+		startShard(i)
+		return all[i].host
+	}
+	for i := range all {
 		startShard(i)
 	}
-	c.propose("next-window")
+	c := &wwCluster{t: t, nodes: all}
 
+	// Before the switch: traffic across both windows, in both directions.
+	c.propose("mixed-window")
+	all[1].host.Close()
+	all[1].host = nil
+	c.nodes = []*wwNode{all[0], all[2]}
+	c.propose("mixed-window-needs-both")
+	for i, n := range c.nodes {
+		if r := n.host.msgHandler.receiveWireRefusal(); r != nil {
+			t.Fatalf("host %d refused mixed-window traffic before the switch: %v", i+1, r)
+		}
+		if eng := n.host.engine.GetNode(wwShard); eng != nil && eng.Peer() != nil &&
+			eng.Peer().WireVersion() == next.Current {
+			t.Fatalf("host %d switched to wire version %d while a member reads only %+v",
+				i+1, next.Current, proto.DefaultWireWindow())
+		}
+	}
+
+	// Every replica on the next window: the shard commits the switch.
+	restart(1, true, false)
+	restart(2, true, false)
+	c.nodes = all
+	c.propose("next-window")
 	if !waitUntil(30*time.Second, func() bool {
-		for _, n := range c.nodes {
+		for _, n := range all {
 			eng := n.host.engine.GetNode(wwShard)
 			if eng == nil || eng.Peer() == nil || eng.Peer().WireVersion() != next.Current {
 				return false
@@ -145,20 +202,8 @@ func TestWithNextWireWindow_PeerRefusedByName(t *testing.T) {
 		t.Fatalf("a shard of next-window hosts never committed wire version %d", next.Current)
 	}
 
-	// Replace replica 3 with a host on this build's window.
-	old := c.nodes[2]
-	old.host.Close()
-	old.host = nil
-	h, err := NewHost(nextWireWindowHostConfig(leaves[2], old.addr, t), WithoutEncryption())
-	if err != nil {
-		t.Fatalf("NewHost on this build's window: %v", err)
-	}
-	old.host = h
-	if got := h.WireWindow(); got != proto.DefaultWireWindow() {
-		t.Fatalf("Host.WireWindow() = %+v, want %+v", got, proto.DefaultWireWindow())
-	}
-	startShard(2)
-
+	// Replica 3 back on this build's window: the next-version frames are refused.
+	h := restart(2, false, true)
 	var refusal *WireVersionMismatchError
 	if !waitUntil(15*time.Second, func() bool {
 		refusal = h.msgHandler.receiveWireRefusal()
@@ -170,7 +215,19 @@ func TestWithNextWireWindow_PeerRefusedByName(t *testing.T) {
 	if !errors.Is(refusedErr, proto.ErrUnsupportedVersion) {
 		t.Fatalf("errors.Is(%v, ErrUnsupportedVersion) = false", refusedErr)
 	}
-	senders := []string{c.nodes[0].addr, c.nodes[1].addr}
+	if !refusal.Frame {
+		t.Fatalf("refusal %v is of the batch, want the frame: a switched shard sends the next "+
+			"frame version, which this build's frame window does not hold", refusal)
+	}
+	if refusal.PeerFrameVersion != transport.WireVersion+1 {
+		t.Fatalf("refused frame version %d, want the next build's %d",
+			refusal.PeerFrameVersion, transport.WireVersion+1)
+	}
+	if refusal.LocalFrameCurrent != transport.WireVersion || refusal.LocalFramePrevious != transport.PreviousWireVersion {
+		t.Fatalf("refusal names frame window {%d, %d}, want this build's {%d, %d}",
+			refusal.LocalFrameCurrent, refusal.LocalFramePrevious, transport.WireVersion, transport.PreviousWireVersion)
+	}
+	senders := []string{all[0].addr, all[1].addr}
 	if refusal.Source != senders[0] && refusal.Source != senders[1] {
 		t.Fatalf("refusal names source %q, want one of the next-build peers %v", refusal.Source, senders)
 	}
@@ -178,29 +235,12 @@ func TestWithNextWireWindow_PeerRefusedByName(t *testing.T) {
 	if !strings.Contains(msg, refusal.Source) {
 		t.Fatalf("refusal %q does not name the peer %s", msg, refusal.Source)
 	}
-	var peerVersion uint64
-	if refusal.Frame {
-		if refusal.PeerFrameVersion != transport.WireVersion+1 {
-			t.Fatalf("refused frame version %d, want the next build's %d",
-				refusal.PeerFrameVersion, transport.WireVersion+1)
-		}
-		peerVersion = uint64(refusal.PeerFrameVersion)
-	} else {
-		if refusal.PeerBinVer != next.Current {
-			t.Fatalf("refused batch version %d, want the next build's %d", refusal.PeerBinVer, next.Current)
-		}
-		if refusal.Local != proto.DefaultWireWindow() {
-			t.Fatalf("refusal names window %+v, want %+v", refusal.Local, proto.DefaultWireWindow())
-		}
-		peerVersion = refusal.PeerBinVer
-	}
-	if !strings.Contains(msg, strconv.FormatUint(peerVersion, 10)) {
-		t.Fatalf("refusal %q does not name the peer's version %d", msg, peerVersion)
+	if phrase := fmt.Sprintf("speaks frame version %d,", transport.WireVersion+1); !strings.Contains(msg, phrase) {
+		t.Fatalf("refusal %q does not name the peer's version (%q)", msg, phrase)
 	}
 
 	// The two next-build replicas are a quorum and keep committing.
-	c.nodes = c.nodes[:2]
-	t.Cleanup(func() { h.Close() })
+	c.nodes = all[:2]
 	c.propose("after-refusal")
 }
 
