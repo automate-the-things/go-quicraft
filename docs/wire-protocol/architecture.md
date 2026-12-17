@@ -116,16 +116,18 @@ The consequence was blunt and intended: **two binaries built from different
 commits before v1.0.0-rc.1 may be mutually unreadable while both stamp version
 1.** Mixing them, over the wire or over a data directory one of them wrote, is
 unsupported, and the failure it produces is a decode error, not a version
-mismatch that names itself. Data directories written before v1.0.0-rc.1 are
-wiped, not upgraded.
+mismatch that names itself. Data directories written by v1.0.0-rc.1 or any
+earlier build are wiped, not upgraded: v1.0.0-rc.2 does not open them.
 
 From v1.0.0-rc.1 the two namespaces follow two rules:
 
 - **Transport.** `WireVersion` bumps with every layout change of a type
   reachable from `MessageBatch` or `SnapshotChunk` (the rule above).
-- **Disk.** Every candidate from v1.0.0-rc.2 on opens the data directories of
-  the candidate before it. A disk layout therefore changes only when the new
-  build reads the old one; it is never changed in place.
+- **Disk.** From v1.0.0-rc.2 no disk layout changes in place: a layout change
+  bumps that format's version, and the new build decodes both the old and the
+  new number. Each candidate after v1.0.0-rc.2, and v1.0.0 after the last
+  candidate, therefore opens the data directories written by the candidate
+  before it; directories written by v1.0.0-rc.1 or earlier are wiped.
 
 Pinning the *value* is not the same as removing the *mechanism*. Every format
 still writes its version and still refuses any value it does not read, for two

@@ -78,27 +78,31 @@ format. Every other text links here instead of restating it.
   [The transport version is a supremum](#the-transport-version-is-a-supremum)).
   `scripts/check-wire-version.sh` refuses a release whose wire layout moved
   while the version did not.
-- **Disk formats were changed in place before v1.0.0-rc.1.** Data directories
-  written by v1.0.0-rc.1 or any earlier build are wiped, not upgraded.
-- **From v1.0.0-rc.1 a disk layout changes only when the new build reads the
-  old one.** No disk layout is changed in place from v1.0.0-rc.1. Directories
-  written by v1.0.0-rc.2 are the earliest the retention guarantee covers: from
-  then on, the next candidate reads what the last one wrote.
-- **Disk formats may change until v1.0.0 and are frozen by it.**
-  `scripts/check-disk-format.sh` compares the golden fixture of every persisted
-  layout ([the pinned layouts](engineering.md#pinned-layouts-and-their-golden-fixtures))
-  with the last release's; from v1.0.0 on, any change fails the release.
-- **Before v1.0.0, a changed disk layout keeps the old fixture.** The last
-  release's bytes stay beside the new fixture and a test reads them; the disk
-  gate refuses a change without both.
+- **Disk formats were changed in place up to and including v1.0.0-rc.1.**
+  Data directories written by v1.0.0-rc.1 or any earlier build are wiped, not
+  upgraded: v1.0.0-rc.2 does not open them.
+- **From v1.0.0-rc.2 no disk layout changes in place.** A layout change bumps
+  that format's version number, and the new build decodes both the old and the
+  new number, so each candidate after v1.0.0-rc.2, and v1.0.0 after the last
+  candidate, opens the data directories written by the candidate before it.
+  Directories written by v1.0.0-rc.2 are the earliest the retention guarantee
+  covers. The guarantee is one step: an upgrade that skips a candidate is
+  supported only by upgrading through each skipped candidate in turn.
+  `scripts/check-disk-format.sh` enforces the rule: it compares the golden
+  fixture of every persisted layout
+  ([the pinned layouts](engineering.md#pinned-layouts-and-their-golden-fixtures))
+  with the last release's, a changed layout keeps the last release's bytes
+  beside the new fixture with a test that reads them, and the gate refuses a
+  change without both.
 
-Until v1.0.0 the persisted version numbers do not move: 1 for every version
-number except the exported artifact header and the sealed-state MAC, which are
-2. Every decoder gates on exact equality.
+The persisted version numbers today are 1 for every format except the exported
+artifact header and the sealed-state MAC, which are 2. Every decoder refuses a
+number it does not read.
 
-- Before v1.0.0-rc.1 a disk layout change was made in place: the number did not
-  move and the old layout was not read. From v1.0.0-rc.1 to v1.0.0 the number
-  still does not move, and the new build reads the old layout.
+- Up to and including v1.0.0-rc.1 a disk layout change was made in place: the
+  number did not move and the old layout was not read. From v1.0.0-rc.2 a
+  layout change moves the number, and the decoder keeps reading the old number
+  with the old layout.
 - Every consuming repository is updated in lockstep to read and write the new
   layout.
 - Data that no rule above keeps readable is not migrated: development clusters
@@ -111,8 +115,9 @@ number except the exported artifact header and the sealed-state MAC, which are
   every stale layout is the same.
 - A new message type extends the type range in place, as `LeaderExec` (28) and
   `LeaderExecResp` (29) did in 0.21.0-rc.1. It changes no version number.
-- Persisted version numbers start incrementing at 1.0. From then a bump means a decoder
-  that reads the old layout, a migration story, and a supported window.
+- Persisted version numbers start incrementing at v1.0.0-rc.2. From then a
+  bump means a decoder that reads the old layout and a supported window that
+  widens rather than moves.
 
 The consequence: **two binaries built from different commits before
 v1.0.0-rc.1, or from different unreleased commits, may be mutually unreadable

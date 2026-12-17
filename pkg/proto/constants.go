@@ -44,16 +44,17 @@
 // version 1. Mixing them — over the wire, or over a data directory one of
 // them wrote — is unsupported, and the failure it produces is a decode
 // error, not a version mismatch that names itself. Data directories written
-// before v1.0.0-rc.1 are wiped, not upgraded.
+// by v1.0.0-rc.1 or any earlier build are wiped, not upgraded: v1.0.0-rc.2
+// does not open them.
 //
-// # Disk formats from v1.0.0-rc.1: the retained-directory rule
+// # Disk formats from v1.0.0-rc.2: the retained-directory rule
 //
-// Every candidate from v1.0.0-rc.2 on opens the data directories of the
-// candidate before it. From v1.0.0-rc.1 a persisted format therefore never
-// changes in place: its layout changes only when the new build reads the old
-// one, and a persisted version moves only under that rule. A bump means what
-// it normally means: a decoder taught the old layout, and a supported window
-// that widens rather than moves.
+// From v1.0.0-rc.2 a persisted format never changes in place: a layout
+// change bumps that format's version, and the new build decodes both the old
+// and the new number. Each candidate after v1.0.0-rc.2, and v1.0.0 after the
+// last candidate, therefore opens the data directories written by the
+// candidate before it. A bump means what it normally means: a decoder taught
+// the old layout, and a supported window that widens rather than moves.
 //
 // # The transport pin ends at v1.0.0-rc.1
 //
