@@ -13,6 +13,7 @@ The Raft library of the one-product stack: multi-group Raft consensus over QUIC.
 
 ## Milestones
 
+- [`v1.0.0 release candidate`](../../milestone/4): open; the final release candidate before v1.0.0, five planned rows ([#1459](../../issues/1459), [#1463](../../issues/1463), [#1464](../../issues/1464), [#1465](../../issues/1465), [#1466](../../issues/1466)).
 - `v1.0.0 bar`: the one open milestone; 1 open ([#427](../../issues/427), which waits on a go-enclave public release), 31 closed.
 - [`Dev complete`](../../milestone/11): closed.
 - [`Working fundamentally`](../../milestone/26): closed.
@@ -55,7 +56,13 @@ No other feature in progress.
 
 ## Next
 
-Nothing queued. The v1.0.0 bar is in [SPEC](docs/SPEC.md) Release criteria.
+The [`v1.0.0 release candidate`](../../milestone/4) rows, in order; code on each starts after its plan is on main and accepted:
+
+- **campaign-config-current** — a replica never campaigns with a voting set older than the membership changes its log proves committed — [#1459](../../issues/1459) — planned
+- **lost-log-replica** — a replica that restarts without acknowledged entries never helps elect a leader that lacks committed entries — [#1463](../../issues/1463) — planned
+- **log-memory-bounds** — a byte limit, on by default, on Raft log and send-queue memory; reaching it refuses proposals with `ErrSystemBusy` — [#1464](../../issues/1464) — planned
+- **rolling-upgrade-proof** — the two-build upgrade test gates transport, wire-type and version-switch changes and each release candidate — [#1465](../../issues/1465) — planned
+- **consensus-fault-evidence** — linearizability checked against live replicas under network faults, membership changes, snapshot recovery and transfer — [#1466](../../issues/1466) — planned
 
 ## Later
 
