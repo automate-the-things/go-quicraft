@@ -479,82 +479,51 @@ func crlUnderName(t *testing.T, ca *testCA, rawIssuer []byte, serials ...int64) 
 	return pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: der})
 }
 
-// TestCRLIssuerCoverage_EquivalentIssuerEncoding pins that the CRL loader
-// matches the CRL issuer to the CA by X.509 distinguished-name rules
-// (RFC 5280 section 7.1): a CRL whose issuer encodes the CA's
-// PrintableString subject as a UTF8String, or differs only in letter case
-// and white space, loads and covers the CA's leaves, while a same-key CRL
-// under a distinct name is still refused.
-func TestCRLIssuerCoverage_EquivalentIssuerEncoding(t *testing.T) {
+// TestCRLIssuerCoverage_ExactIssuerBytes pins that the CRL loader matches
+// the CRL issuer to the CA by the exact DER bytes of the name, as Go's chain
+// building does: a CRL signed by the CA's key whose issuer name encodes the
+// CA's PrintableString subject any other way (a UTF8String, another letter
+// case or other white space) is refused and covers nothing, while the CRL
+// under the CA's own subject bytes loads.
+func TestCRLIssuerCoverage_ExactIssuerBytes(t *testing.T) {
 	orgOID := asn1.ObjectIdentifier{2, 5, 4, 10}
 	for _, tc := range []struct {
-		name    string
-		org     string
-		matches bool
+		name string
+		org  string
 	}{
-		{name: "utf8_same_value", org: "Test CA", matches: true},
-		{name: "utf8_case_and_space", org: "  test   ca ", matches: true},
-		{name: "utf8_distinct_name", org: "Other CA", matches: false},
+		{name: "utf8_same_value", org: "Test CA"},
+		{name: "utf8_case_and_space", org: "  test   ca "},
+		{name: "utf8_distinct_name", org: "Other CA"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ca := newTestCA(t)
 			leaf := ca.issueLeaf(t, coverageLeafA)
-			revoked := ca.issueLeaf(t, coverageRevokedA)
 			raw := utf8Name(t, pkix.AttributeTypeAndValue{Type: orgOID, Value: tc.org})
 			if bytes.Equal(raw, ca.cert.RawSubject) {
 				t.Fatal("setup: the CRL issuer name must differ from the CA subject byte for byte")
 			}
 			path := writeCRLFile(t, t.TempDir(), "ca.crl", crlUnderName(t, ca, raw, coverageRevokedA))
 			c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{path}}, ca.cert)
-			err := c.ReloadCRLs()
-			if !tc.matches {
-				if err == nil {
-					t.Fatal("ReloadCRLs accepted a CRL under a distinct issuer name")
-				}
-				return
+			if err := c.ReloadCRLs(); !errors.Is(err, ErrCRLSignature) {
+				t.Fatalf("ReloadCRLs = %v, want ErrCRLSignature", err)
 			}
-			if err != nil {
-				t.Fatalf("ReloadCRLs: %v", err)
+			if revoked, err := c.IsRevoked(leaf); revoked || err == nil {
+				t.Fatalf("IsRevoked after a refused CRL = (%v, %v), want a fail-closed error", revoked, err)
 			}
-			requireVerdict(t, c, leaf, false, nil)
-			requireVerdict(t, c, revoked, true, nil)
 		})
 	}
-}
-
-// TestCanonicalName pins the distinguished-name matching canonicalName
-// implements: attribute order inside a multi-valued RDN does not matter, RDN
-// order and count do, and a name that does not parse matches only itself.
-func TestCanonicalName(t *testing.T) {
-	cn := pkix.AttributeTypeAndValue{Type: asn1.ObjectIdentifier{2, 5, 4, 3}, Value: "node"}
-	org := pkix.AttributeTypeAndValue{Type: asn1.ObjectIdentifier{2, 5, 4, 10}, Value: "Org"}
-	marshal := func(seq pkix.RDNSequence) []byte {
-		der, err := asn1.Marshal(seq)
-		if err != nil {
-			t.Fatalf("marshal: %v", err)
+	t.Run("ca_subject_bytes", func(t *testing.T) {
+		ca := newTestCA(t)
+		leaf := ca.issueLeaf(t, coverageLeafA)
+		revoked := ca.issueLeaf(t, coverageRevokedA)
+		path := writeCRLFile(t, t.TempDir(), "ca.crl", crlUnderName(t, ca, ca.cert.RawSubject, coverageRevokedA))
+		c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{path}}, ca.cert)
+		if err := c.ReloadCRLs(); err != nil {
+			t.Fatalf("ReloadCRLs: %v", err)
 		}
-		return der
-	}
-	multiA := marshal(pkix.RDNSequence{{cn, org}})
-	multiB := marshal(pkix.RDNSequence{{org, cn}})
-	split := marshal(pkix.RDNSequence{{cn}, {org}})
-	swapped := marshal(pkix.RDNSequence{{org}, {cn}})
-	if !bytes.Equal(canonicalName(multiA), canonicalName(multiB)) {
-		t.Fatal("multi-valued RDN attribute order changed the canonical name")
-	}
-	if bytes.Equal(canonicalName(multiA), canonicalName(split)) {
-		t.Fatal("one multi-valued RDN matched two single-valued RDNs")
-	}
-	if bytes.Equal(canonicalName(split), canonicalName(swapped)) {
-		t.Fatal("RDN order did not change the canonical name")
-	}
-	if !bytes.Equal(canonicalName(split), canonicalName(utf8Name(t, cn, org))) {
-		t.Fatal("UTF8String encoding changed the canonical name")
-	}
-	bad := []byte{0x30, 0x05, 0x01}
-	if !bytes.Equal(canonicalName(bad), bad) {
-		t.Fatal("an unparseable name was not kept as is")
-	}
+		requireVerdict(t, c, leaf, false, nil)
+		requireVerdict(t, c, revoked, true, nil)
+	})
 }
 
 // TestCRLIssuerCoverage_CrossSignedCopyAfterReload pins that coverage compares
