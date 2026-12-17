@@ -718,6 +718,143 @@ func assertShardSaved(t *testing.T, db *testLogDB, id uint64) {
 	t.Fatalf("shard %d was not saved: %d update(s) saved", id, len(db.saved))
 }
 
+// asRefusal exposes the refusal of shard through its own As method only: it
+// is no shardRefusal itself and the refusal is not in its Unwrap tree. err,
+// when set, is what it unwraps to.
+type asRefusal struct {
+	shard uint64
+	err   error
+}
+
+func (e *asRefusal) Error() string { return "test: as-only refusal" }
+func (e *asRefusal) Unwrap() error { return e.err }
+
+// As fills a shardRefusal or *testRefusal target with the refusal of shard.
+func (e *asRefusal) As(target any) bool {
+	switch t := target.(type) {
+	case *shardRefusal:
+		*t = &testRefusal{shard: e.shard}
+		return true
+	case **testRefusal:
+		*t = &testRefusal{shard: e.shard}
+		return true
+	}
+	return false
+}
+
+// assertNoAsRefusalOf fails when errors.As on err, or on any error an
+// ownRefusal keeps, yields a refusal naming shard.
+func assertNoAsRefusalOf(t *testing.T, err error, shard uint64) {
+	t.Helper()
+	check := []error{err}
+	if own, ok := err.(*ownRefusal); ok {
+		check = append(check, own.kinds...)
+	}
+	for _, e := range check {
+		var tr *testRefusal
+		if errors.As(e, &tr) && tr.shard == shard {
+			t.Fatalf("errors.As on %v yields the refusal of shard %d", e, shard)
+		}
+		var r shardRefusal
+		if errors.As(e, &r) && r.RefusedShard() == shard {
+			t.Fatalf("errors.As on %v yields a shardRefusal naming shard %d", e, shard)
+		}
+	}
+}
+
+// A wrapper that names shard 1 and joins shard 1's error with a child whose
+// own As exposes shard 2's refusal: shard 1 gets an ownRefusal, and
+// errors.As on it never reaches shard 2's refusal.
+func TestRefusalFor_AsOnlyOtherRefusal(t *testing.T) {
+	w := fmt.Errorf("store: %w", &namingJoin{shard: 1, errs: []error{errTestRefusalKind, &asRefusal{shard: 2}}})
+	got := refusalFor(w, 1)
+	own, ok := got.(*ownRefusal)
+	if !ok {
+		t.Fatalf("refusalFor(1) = %v (%T), want an *ownRefusal", got, got)
+	}
+	if own.shard != 1 || !errors.Is(got, errTestRefusalKind) {
+		t.Fatalf("refusalFor(1) = %v, want shard 1's refusal with its kind", got)
+	}
+	assertNoAsRefusalOf(t, got, 2)
+}
+
+// As above, but the custom-As child also unwraps to a plain error: that
+// error is kept, and the child is not.
+func TestRefusalFor_AsOnlyOtherRefusalKeepsUnwrapped(t *testing.T) {
+	plain := errors.New("test: plain under as")
+	child := &asRefusal{shard: 2, err: plain}
+	w := &namingJoin{shard: 1, errs: []error{errTestRefusalKind, child}}
+	got := refusalFor(w, 1)
+	own, ok := got.(*ownRefusal)
+	if !ok {
+		t.Fatalf("refusalFor(1) = %v (%T), want an *ownRefusal", got, got)
+	}
+	if !errors.Is(got, plain) {
+		t.Fatalf("refusalFor(1) = %v, want errors.Is the plain error under the As child", got)
+	}
+	for _, k := range own.kinds {
+		if k == error(child) {
+			t.Fatal("ownRefusal keeps the child whose As exposes shard 2's refusal")
+		}
+	}
+	assertNoAsRefusalOf(t, got, 2)
+}
+
+// asRefusalLogDB refuses every batch that carries shard 1 with a wrapper
+// that names shard 1 and joins a child whose As exposes shard 2's refusal.
+type asRefusalLogDB struct {
+	*testLogDB
+}
+
+func (db *asRefusalLogDB) SaveState(updates []logdb.Update) error {
+	for _, u := range updates {
+		if u.ShardID == 1 {
+			return fmt.Errorf("store: %w", &namingJoin{shard: 1, errs: []error{errTestRefusalKind, &asRefusal{shard: 2}}})
+		}
+	}
+	return db.testLogDB.SaveState(updates)
+}
+
+// A batch refused by a wrapper that names shard 1 and exposes shard 2's
+// refusal only through a child's As: shard 1 fails with its own cause,
+// which never yields shard 2's refusal, and shard 2 settles on its own.
+func TestShardRefusal_AsOnlyOtherRefusal(t *testing.T) {
+	db := &asRefusalLogDB{testLogDB: newTestLogDB()}
+	w := newRealWALWorker(t, db, nil)
+	shards := []uint64{1, 2, 3}
+	nodes := make([]*Node, 0, len(shards))
+	updates := make([]proto.Update, 0, len(shards))
+	for _, id := range shards {
+		n, u := newLeaderNode(t, id)
+		nodes = append(nodes, n)
+		updates = append(updates, u)
+	}
+
+	w.process(nodes, updates)
+
+	for i, id := range shards {
+		if want := id == 1; nodes[i].IsFailed() != want {
+			t.Fatalf("shard %d failed=%v, want %v", id, nodes[i].IsFailed(), want)
+		}
+	}
+	w.cb.mu.Lock()
+	calls := append([]shardFailedCall(nil), w.cb.shardFailedCalls...)
+	w.cb.mu.Unlock()
+	if len(calls) != 1 || calls[0].shardID != 1 {
+		t.Fatalf("failed shards %v, want shard 1 alone", calls)
+	}
+	var r shardRefusal
+	if !errors.As(calls[0].err, &r) || r.RefusedShard() != 1 {
+		t.Fatalf("shard 1 failed with %v, want a refusal naming it", calls[0].err)
+	}
+	var tr *testRefusal
+	if errors.As(calls[0].err, &tr) {
+		t.Fatalf("shard 1 failed with a cause that yields the refusal of shard %d: %v", tr.shard, calls[0].err)
+	}
+	assertShardSaved(t, db.testLogDB, 2)
+	assertShardSaved(t, db.testLogDB, 3)
+}
+
 // singleWrapper is a refusal wrapper with a single Unwrap() error, as a
 // LogDB wrapper may return: it names one shard and wraps err.
 type singleWrapper struct {
