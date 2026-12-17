@@ -15,72 +15,27 @@
 package quicraft
 
 import (
+	"bytes"
+	"log/slog"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 )
-
-// TestHostClose_LogMemorySourceOwnedByInstallingHost: hosts sharing one
-// collector each clear only the log-memory source they installed.
-func TestHostClose_LogMemorySourceOwnedByInstallingHost(t *testing.T) {
-	prom := NewPrometheusMetricsCollector()
-	newHost := func(store logdb.LogDB) *Host {
-		t.Helper()
-		h, err := NewHost(testHostConfig(t), WithLogDB(store), WithoutTransport(), WithoutEncryption(), WithMetrics(prom))
-		if err != nil {
-			t.Fatalf("NewHost: %v", err)
-		}
-		return h
-	}
-
-	older := newHost(&fixedLogMemoryStore{LogDB: memdb.New(), total: 1111})
-	newer := newHost(&fixedLogMemoryStore{LogDB: memdb.New(), total: 2222})
-	if got := logMemoryGauge(t, prom); got != 2222 {
-		t.Fatalf("gauge with two hosts = %d, want 2222 (the newer host's bytes)", got)
-	}
-
-	if err := older.Close(); err != nil {
-		t.Fatalf("Close older: %v", err)
-	}
-	if got := logMemoryGauge(t, prom); got != 2222 {
-		t.Fatalf("gauge after closing the older host = %d, want 2222: it cleared the newer host's source", got)
-	}
-
-	if _, ok := logdb.LogDB(&plainLogStore{}).(logdb.LogMemoryReporter); ok {
-		t.Fatal("plainLogStore implements LogMemoryReporter: the case below would prove nothing")
-	}
-	plain := newHost(&plainLogStore{LogDB: memdb.New()})
-	if got := logMemoryGauge(t, prom); got != 2222 {
-		t.Fatalf("gauge after a host without a reporter started = %d, want 2222", got)
-	}
-	if err := plain.Close(); err != nil {
-		t.Fatalf("Close plain: %v", err)
-	}
-	if got := logMemoryGauge(t, prom); got != 2222 {
-		t.Fatalf("gauge after closing a host without a reporter = %d, want 2222: it cleared a source it never installed", got)
-	}
-
-	if err := newer.Close(); err != nil {
-		t.Fatalf("Close newer: %v", err)
-	}
-	if got := logMemoryGauge(t, prom); got != 0 {
-		t.Fatalf("gauge after closing the owning host = %d, want 0", got)
-	}
-}
 
 // faultingLogMemoryCollector holds the log-memory source the host installs.
 // A fault set with failNextInstall runs at the next install, before the
 // source is stored; onSet runs on every call, before anything else.
 type faultingLogMemoryCollector struct {
 	NoOpMetricsCollector
-	mu    sync.Mutex
-	src   func() uint64
-	fault func()
-	onSet func(src func() uint64)
+	mu       sync.Mutex
+	src      func() uint64
+	fault    func()
+	onSet    func(src func() uint64)
+	installs int
 }
 
 func (c *faultingLogMemoryCollector) SetLogMemorySource(src func() uint64) {
@@ -89,6 +44,7 @@ func (c *faultingLogMemoryCollector) SetLogMemorySource(src func() uint64) {
 	var fault func()
 	if src != nil {
 		fault, c.fault = c.fault, nil
+		c.installs++
 	}
 	c.mu.Unlock()
 	if hook != nil {
@@ -106,6 +62,13 @@ func (c *faultingLogMemoryCollector) failNextInstall(fault func()) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.fault = fault
+}
+
+// installCount returns how many times a host handed the collector a source.
+func (c *faultingLogMemoryCollector) installCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.installs
 }
 
 // read returns the bytes the held source reports and whether one is held.
@@ -146,9 +109,9 @@ func within(t *testing.T, what string, fn func()) {
 	}
 }
 
-// TestLogMemorySource_CallbackClosingAnotherHostDoesNotDeadlock: the
-// collector is called outside the process-wide ownership lock, so a
-// collector whose install or clear closes another host does not deadlock.
+// TestLogMemorySource_CallbackClosingAnotherHostDoesNotDeadlock: no
+// collector call runs under the ownership lock, so a collector whose install
+// or clear closes another host does not deadlock.
 func TestLogMemorySource_CallbackClosingAnotherHostDoesNotDeadlock(t *testing.T) {
 	first := openLogMemoryHost(t, &faultingLogMemoryCollector{}, 1111)
 	second := openLogMemoryHost(t, &faultingLogMemoryCollector{}, 2222)
@@ -199,140 +162,146 @@ func TestLogMemorySource_CallbackClosingAnotherHostDoesNotDeadlock(t *testing.T)
 	}
 }
 
-// TestLogMemorySource_OwnerIsTheCollectorUnderWrappers: two sampling wrappers
-// of one Prometheus collector are one collector, so closing the older host
-// keeps the newer host's gauge.
-func TestLogMemorySource_OwnerIsTheCollectorUnderWrappers(t *testing.T) {
-	prom := NewPrometheusMetricsCollector()
-	older := openLogMemoryHost(t, NewSampledMetricsCollector(prom, 10), 1111)
-	newer := openLogMemoryHost(t, NewSampledMetricsCollector(prom, 10), 2222)
-	if got := logMemoryGauge(t, prom); got != 2222 {
-		t.Fatalf("gauge = %d, want the newer host's 2222", got)
-	}
-	if err := older.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if got := logMemoryGauge(t, prom); got != 2222 {
-		t.Fatalf("gauge after closing the older host = %d, want 2222: it cleared the newer host's source", got)
-	}
-	if err := newer.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if got := logMemoryGauge(t, prom); got != 0 {
-		t.Fatalf("gauge after closing the newer host = %d, want 0", got)
-	}
-}
-
-// sharedSlot is the state behind a collector passed by value.
-type sharedSlot struct {
+// lockedBuffer is a bytes.Buffer safe for a logger shared by goroutines.
+type lockedBuffer struct {
 	mu  sync.Mutex
-	src func() uint64
+	buf bytes.Buffer
 }
 
-// sliceValueCollector is a collector value that cannot be a map key: its
-// copies share one slot.
-type sliceValueCollector struct {
-	NoOpMetricsCollector
-	slot   *sharedSlot
-	labels []string
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
 }
 
-func (c sliceValueCollector) SetLogMemorySource(src func() uint64) {
-	c.slot.mu.Lock()
-	defer c.slot.mu.Unlock()
-	c.slot.src = src
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
-// TestLogMemorySource_NonComparableCollectorSharedByHosts: one collector
-// value that cannot be a map key, passed to two hosts, is one collector:
-// closing the older host keeps the newer host's source, and closing the
-// newer one clears it.
-func TestLogMemorySource_NonComparableCollectorSharedByHosts(t *testing.T) {
-	slot := &sharedSlot{}
-	c := sliceValueCollector{slot: slot, labels: []string{"a"}}
-	read := func() (uint64, bool) {
-		slot.mu.Lock()
-		src := slot.src
-		slot.mu.Unlock()
-		if src == nil {
-			return 0, false
-		}
-		return src(), true
+// noSourceWarning is the warning a host logs when another host on its
+// collector owns the gauge.
+const noSourceWarning = "host installs no log-memory source"
+
+// TestLogMemorySource_FirstHostOwnsTheGauge: the first host on a collector
+// owns the gauge until it closes; a later host installs nothing and logs that
+// once; closing the owner clears the gauge.
+func TestLogMemorySource_FirstHostOwnsTheGauge(t *testing.T) {
+	c := &faultingLogMemoryCollector{}
+	first := openLogMemoryHost(t, c, 1111)
+	var logs lockedBuffer
+	later, err := NewHost(testHostConfig(t), WithLogDB(&fixedLogMemoryStore{LogDB: memdb.New(), total: 2222}),
+		WithoutTransport(), WithoutEncryption(), WithMetrics(c),
+		WithLogger(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
 	}
-	older := openLogMemoryHost(t, c, 1111)
-	newer := openLogMemoryHost(t, c, 2222)
-	if err := older.Close(); err != nil {
+	if got, held := c.read(); !held || got != 1111 {
+		t.Fatalf("gauge with two hosts = %d (held %v), want the first host's 1111", got, held)
+	}
+	if n := c.installCount(); n != 1 {
+		t.Fatalf("installs = %d, want 1: the later host called the setter", n)
+	}
+	if n := strings.Count(logs.String(), noSourceWarning); n != 1 {
+		t.Fatalf("the later host logged the warning %d times, want once", n)
+	}
+	if err := later.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if got, held := read(); !held || got != 2222 {
-		t.Fatalf("after closing the older host the gauge = %d (held %v), want 2222", got, held)
+	if got, held := c.read(); !held || got != 1111 {
+		t.Fatalf("gauge after closing the later host = %d (held %v), want 1111", got, held)
 	}
-	if err := newer.Close(); err != nil {
+	if err := first.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if _, held := read(); held {
-		t.Fatal("after closing both hosts the collector still holds a source")
+	if got, _ := c.read(); got != 0 {
+		t.Fatalf("gauge after closing the owner = %d, want 0", got)
 	}
 }
 
-// TestLogMemorySource_PanickingInstallDoesNotTakeOwnership: a setter that
-// panicked installed nothing, so the host that held the gauge keeps it and
-// closing the failed installer leaves it alone.
-func TestLogMemorySource_PanickingInstallDoesNotTakeOwnership(t *testing.T) {
+// TestLogMemorySource_NoHandOverWhenTheOwnerCloses: closing the owner clears
+// the gauge, and a later host still open does not take it over.
+func TestLogMemorySource_NoHandOverWhenTheOwnerCloses(t *testing.T) {
 	c := &faultingLogMemoryCollector{}
 	owner := openLogMemoryHost(t, c, 1111)
-	c.failNextInstall(func() { panic("install refused") })
-	failed := openLogMemoryHost(t, c, 2222)
-	if got, held := c.read(); !held || got != 1111 {
-		t.Fatalf("after the panicking install the gauge = %d (held %v), want the owner's 1111", got, held)
-	}
-	if err := failed.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if got, held := c.read(); !held || got != 1111 {
-		t.Fatalf("after closing the host whose install panicked the gauge = %d (held %v), want 1111", got, held)
-	}
+	later := openLogMemoryHost(t, c, 2222)
 	if err := owner.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if _, held := c.read(); held {
 		t.Fatal("after closing the owner the collector still holds a source")
 	}
-}
-
-// TestLogMemorySource_GoexitInstallDoesNotTakeOwnership: an install that ends
-// in runtime.Goexit before it replaced the callback never becomes the owner:
-// the failed NewHost's cleanup leaves the owner's source in place.
-func TestLogMemorySource_GoexitInstallDoesNotTakeOwnership(t *testing.T) {
-	c := &faultingLogMemoryCollector{}
-	owner := openLogMemoryHost(t, c, 1111)
-	c.failNextInstall(runtime.Goexit)
-	done := make(chan bool, 1)
-	go func() {
-		returned := false
-		defer func() { done <- returned }()
-		h, err := NewHost(testHostConfig(t), WithLogDB(&fixedLogMemoryStore{LogDB: memdb.New(), total: 2222}),
-			WithoutTransport(), WithoutEncryption(), WithMetrics(c))
-		if err == nil {
-			h.Close()
-		}
-		returned = true
-	}()
-	select {
-	case returned := <-done:
-		if returned {
-			t.Fatal("NewHost returned although the install called runtime.Goexit")
-		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("NewHost did not finish")
+	if n := c.installCount(); n != 1 {
+		t.Fatalf("installs = %d, want 1: the later host took the gauge over", n)
 	}
-	if got, held := c.read(); !held || got != 1111 {
-		t.Fatalf("after the failed install the gauge = %d (held %v), want the owner's 1111", got, held)
-	}
-	if err := owner.Close(); err != nil {
+	if err := later.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if _, held := c.read(); held {
-		t.Fatal("after closing the owner the collector still holds a source")
+		t.Fatal("after closing both hosts the collector holds a source")
 	}
+	if n := c.installCount(); n != 1 {
+		t.Fatalf("installs = %d, want 1", n)
+	}
+}
+
+// TestLogMemorySource_FailedInstallIsNotTheOwner: an install that panics or
+// calls runtime.Goexit does not make the host the owner, so the next host on
+// that collector installs and owns the gauge.
+func TestLogMemorySource_FailedInstallIsNotTheOwner(t *testing.T) {
+	t.Run("panic", func(t *testing.T) {
+		c := &faultingLogMemoryCollector{}
+		c.failNextInstall(func() { panic("install refused") })
+		failed := openLogMemoryHost(t, c, 1111)
+		next := openLogMemoryHost(t, c, 2222)
+		if got, held := c.read(); !held || got != 2222 {
+			t.Fatalf("gauge = %d (held %v), want the next host's 2222", got, held)
+		}
+		if err := failed.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if got, held := c.read(); !held || got != 2222 {
+			t.Fatalf("gauge after closing the failed installer = %d (held %v), want 2222", got, held)
+		}
+		if err := next.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if _, held := c.read(); held {
+			t.Fatal("after closing the owner the collector still holds a source")
+		}
+	})
+	t.Run("goexit", func(t *testing.T) {
+		c := &faultingLogMemoryCollector{}
+		c.failNextInstall(runtime.Goexit)
+		done := make(chan bool, 1)
+		go func() {
+			returned := false
+			defer func() { done <- returned }()
+			h, err := NewHost(testHostConfig(t), WithLogDB(&fixedLogMemoryStore{LogDB: memdb.New(), total: 1111}),
+				WithoutTransport(), WithoutEncryption(), WithMetrics(c))
+			if err == nil {
+				h.Close()
+			}
+			returned = true
+		}()
+		select {
+		case returned := <-done:
+			if returned {
+				t.Fatal("NewHost returned although the install called runtime.Goexit")
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("NewHost did not finish")
+		}
+		next := openLogMemoryHost(t, c, 2222)
+		if got, held := c.read(); !held || got != 2222 {
+			t.Fatalf("gauge = %d (held %v), want the next host's 2222", got, held)
+		}
+		if err := next.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if _, held := c.read(); held {
+			t.Fatal("after closing the owner the collector still holds a source")
+		}
+	})
 }

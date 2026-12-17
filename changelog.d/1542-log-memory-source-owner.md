@@ -1,10 +1,8 @@
 ### Fixed
 
-- A host clears only the log-memory gauge source it installed (#1542): hosts
-  sharing one metrics collector no longer clear each other's
-  `quicraft_logdb_memory_bytes` source on `Close`, and a host whose LogDB
-  reports no log memory never clears the source of another host. Hosts
-  share a collector whatever sampling wrappers sit around it, including a
-  collector value that cannot be compared. A setter that panics or calls
-  `runtime.Goexit` leaves the gauge with the host that owned it, and no
-  setter is called with a host lock held, so a setter may close another host.
+- The first host to install its log-memory source on a metrics collector
+  owns the `quicraft_logdb_memory_bytes` gauge until it closes (#1542): a
+  later host on the same collector installs nothing and logs that once, and
+  closing the owner clears the gauge. An install that panics or calls
+  `runtime.Goexit` does not make the host the owner. A closed or failed
+  host's callback reads 0. Use one collector per host when the gauge matters.

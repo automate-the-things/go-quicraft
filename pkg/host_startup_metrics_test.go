@@ -30,29 +30,25 @@ import (
 // and the collector still holds the failed host's callback.
 type goexitAttachCollector struct {
 	NoOpMetricsCollector
-	mu      sync.Mutex
-	saved   func() uint64
-	cleared bool
+	mu    sync.Mutex
+	saved func() uint64
 }
 
 func (c *goexitAttachCollector) SetLogMemorySource(src func() uint64) {
-	c.mu.Lock()
 	if src == nil {
-		c.cleared = true
-		c.mu.Unlock()
 		return
 	}
+	c.mu.Lock()
 	c.saved = src
 	c.mu.Unlock()
 	runtime.Goexit()
 }
 
-// source returns the callback the host installed and whether the host
-// cleared the collector's source afterwards.
-func (c *goexitAttachCollector) source() (func() uint64, bool) {
+// source returns the callback the host installed.
+func (c *goexitAttachCollector) source() func() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.saved, c.cleared
+	return c.saved
 }
 
 // engineGoroutines counts the goroutines running code of the engine package.
@@ -119,15 +115,12 @@ func TestNewHost_LogMemoryAttachGoexitLeavesNothingRunning(t *testing.T) {
 
 	// The collector kept the failed host's callback; the host revoked it, so
 	// it no longer reads the failed host's log store.
-	src, cleared := collector.source()
+	src := collector.source()
 	if src == nil {
 		t.Fatal("the collector saved no log-memory source: the test proves nothing")
 	}
 	if got := src(); got != 0 {
 		t.Fatalf("the source a failed NewHost left with the collector reads %d, want 0", got)
-	}
-	if !cleared {
-		t.Fatal("the failed NewHost did not clear the collector's source it owned")
 	}
 	if store.TotalLogMemory() == 0 {
 		t.Fatal("the fixed store's total dropped to 0: the assertion above would prove nothing")
