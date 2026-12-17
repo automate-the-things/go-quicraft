@@ -311,19 +311,15 @@ func TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites(t *testing.T)
 	c := newRemoveDataClusterWith(t, nil)
 	importTermRestore(ctx, t, c, artifact)
 	importTermAdd(ctx, t, c, []int{0}, 1)
-	keys := importTermWrite(ctx, t, c, []int{0, 1}, 8)
-	if leader := c.leaderCtx(ctx, []int{0, 1}); leader != 0 {
-		t.Fatalf("leader is host %d, want the restored host 0: host 1 holds none of "+
-			"the snapshot's log and cannot win an election against it", leader)
-	}
 	if snap, err := c.hosts[1].logdb.GetSnapshot(removeDataShard, 2); err != nil || snap.Index == 0 {
 		t.Fatalf("host 1 holds no snapshot (index %d, err %v): it was not caught up by "+
 			"InstallSnapshot", snap.Index, err)
 	}
 
-	// Host 2 joins as a voter holding only a snapshot: the leader snapshots
-	// after the membership change names host 2 and before host 2 starts, so
-	// InstallSnapshot is all host 2 receives and no entry lies past it.
+	// Host 2 joins as a voter holding only a snapshot taken before the
+	// acknowledged writes: the leader snapshots after the membership change
+	// names host 2 and before host 2 starts, so InstallSnapshot is all host 2
+	// receives and no entry lies past it.
 	c.changeMembership(ctx, []int{0, 1}, "SyncRequestAddNodeWithIdentity(3)",
 		func(actx context.Context, lead int) error {
 			return c.hosts[lead].SyncRequestAddNodeWithIdentity(actx, removeDataShard, 3,
@@ -340,6 +336,15 @@ func TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites(t *testing.T)
 		t.Fatalf("host 2 holds snapshot index %d (err %v), want at least %d: it was not "+
 			"caught up by InstallSnapshot", snap.Index, err, snapIndex)
 	}
+	// Host 2 stops before the writes, so it holds only the snapshot when the
+	// election below needs its vote.
+	importTermStop(t, c, 2)
+
+	keys := importTermWrite(ctx, t, c, []int{0, 1}, 8)
+	if leader := c.leaderCtx(ctx, []int{0, 1}); leader != 0 {
+		t.Fatalf("leader is host %d, want the restored host 0: host 1 holds none of "+
+			"the snapshot's log and cannot win an election against it", leader)
+	}
 	first, n, err := c.hosts[2].logdb.EntryRange(removeDataShard, 3)
 	if err != nil {
 		t.Fatalf("EntryRange (host 2): %v", err)
@@ -349,10 +354,14 @@ func TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites(t *testing.T)
 			"snapshot-only voter", first, first+n-1, snap.Index)
 	}
 
-	// Stopping the leader leaves two of the three voters: the election needs
-	// the snapshot-only voter's vote, and must not hand it the leadership
-	// over host 1, which holds the answered writes.
+	// Stopping the leader and restarting host 2 leaves two of the three
+	// voters: the election needs the snapshot-only voter's vote, and must not
+	// hand it the leadership over host 1, which holds the answered writes.
 	importTermStop(t, c, 0)
+	if err := c.hosts[2].StartShard(c.members(), false, kv.NewMemoryCreateFunc(),
+		importTermShardConfig(c, 3, 2)); err != nil {
+		t.Fatalf("StartShard(restart, 3): %v", err)
+	}
 
 	importTermRequireAnswered(ctx, t, c, []int{1, 2}, keys, snapTerm)
 	importTermRequireAnsweredTerm(t, c, []int{1, 2}, snapTerm)
