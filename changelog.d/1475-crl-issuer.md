@@ -19,6 +19,14 @@
   or a CRL with an indirect entry is refused with the new
   `*CRLScopeExtensionError` (`ErrCRLScopeExtension`) whatever the
   extension's critical bit. Publish one complete CRL per CA.
-- A failed CRL reload keeps every revocation a configured CA signed, so in
-  OCSP mode a refused CRL at startup no longer drops the revocations of the
-  other configured CRLs (#1475).
+- A failed CRL reload keeps the revocations of every complete CRL a
+  configured CA signed, so in OCSP mode a refused CRL at startup no longer
+  drops the revocations of the other configured CRLs (#1475). A CRL refused
+  for its scope adds no revocation, and an entry with reason removeFromCRL
+  is never a revocation.
+- A CRL file with an unparsable block now counts as failed while its valid
+  blocks' revocations are kept (#1475).
+- Under enforcement, a CRL reload marks the revocation set not current at
+  its first failed file, not after the last file is read (#1475).
+- The transport's first CRL load now completes before its listener starts,
+  so every inbound handshake is judged against it (#1475).
