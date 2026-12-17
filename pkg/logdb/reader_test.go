@@ -3154,6 +3154,33 @@ func TestPersistBootstrap_RegistersNothingWhenTheDurableWriteFails(t *testing.T)
 	}
 }
 
+// TestPersistBootstrap_PersistsTheLogHold bootstraps with a nonzero log hold
+// and reads the state back from the LogDB: all three hold fields must be
+// stored, not only kept in the reader's cache (#1499).
+func TestPersistBootstrap_PersistsTheLogHold(t *testing.T) {
+	db := newMemLogDB()
+	lr := NewLogReader(1, 1, db)
+	in := proto.State{Term: 3, Vote: 1, Commit: 1, VoteWindow: 2,
+		LogHoldIndex: 41, LogHoldTerm: 6, LogHoldCause: proto.LogHoldCauseAckMark}
+	if err := lr.PersistBootstrap(
+		[]proto.Entry{{Index: 1, Term: 3, Type: 1, Cmd: []byte("initial-membership")}}, in,
+	); err != nil {
+		t.Fatalf("PersistBootstrap: %v", err)
+	}
+	got, _, err := db.ReadState(1, 1)
+	if err != nil {
+		t.Fatalf("ReadState: %v", err)
+	}
+	want := State{Term: 3, Vote: 1, Commit: 1, VoteWindow: 2,
+		LogHoldIndex: 41, LogHoldTerm: 6, LogHoldCause: proto.LogHoldCauseAckMark}
+	if got != want {
+		t.Fatalf("stored state = %+v, want %+v", got, want)
+	}
+	if st, _ := lr.NodeState(); st != in {
+		t.Fatalf("reader state = %+v, want %+v", st, in)
+	}
+}
+
 // TestLogReaderGetRangeCopyIsPrivate pins the contract Host.QueryRaftLog
 // relies on to read the log from an arbitrary goroutine: every returned Cmd is
 // the caller's own copy, so neither a later GetRange (which reuses the step
