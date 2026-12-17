@@ -502,8 +502,8 @@ func (p *Peer) publishMembership() {
 //
 // The error is returned rather than swallowed. This path cannot fault the shard
 // itself — it runs before the engine node exists — so the strongest thing it
-// can do alone is arm the staleness watermark and refuse to campaign, which it
-// does. But refusing to campaign is a LIVENESS answer to a SAFETY fact: the
+// can do alone is store the configuration fault, which refuses every campaign,
+// and it does. But refusing to campaign is a LIVENESS answer to a SAFETY fact: the
 // replica would come up on a configuration it knows is unreconstructable and
 // then serve reads and ack the leader from it, with one ERROR line as the only
 // signal. The commit path faults the shard for the identical bytes
@@ -513,8 +513,8 @@ func (p *Peer) publishMembership() {
 //
 // The INCOMPLETE-but-not-corrupt case is deliberately not an error: an unread
 // window is a window this replica may yet read (the commit pipeline, or
-// resolveStaleStartupConfig on demand), so it arms the watermark and nothing
-// more. Only "these committed bytes will never decode" is terminal.
+// resolveStaleStartupConfig on demand), so the fold marker stays at the gap,
+// UnfoldedConfig records it, and nothing more. Only "these committed bytes will never decode" is terminal.
 func (p *Peer) SetProcessedIndex(index uint64) (uint64, error) {
 	// The state machine marker is durable, but it is not authority over
 	// what COMMITTED. An on-disk SM whose lastApplied outruns the recovered
@@ -2605,8 +2605,9 @@ func (p *Peer) AppliedClamp() AppliedClamp {
 }
 
 // UnfoldedConfig describes SetProcessedIndex failing to fold the committed
-// config changes below the state machine's applied index, which arms the
-// staleness watermark so the replica will not campaign until they are folded.
+// config changes below the state machine's applied index. The fold marker
+// stays at the gap, and the replica will not campaign until the marker reaches
+// its commit index.
 // The zero value means the fold was complete.
 type UnfoldedConfig struct {
 	// Index is the applied index the fold had to reach.
