@@ -51,3 +51,39 @@ func TestRestore_UnreadableTermAtLastIndexRestores(t *testing.T) {
 		}
 	}
 }
+
+// TestRestore_UnreadableTermAtCommittedLastIndexRestores pins that a snapshot
+// at the last index of the log is installed when the term there cannot be
+// read, also when that index is committed: the state is the same, nothing
+// stands above it, and the entry is repaired. A committed index below the last
+// index whose term cannot be read is still refused: the log is kept.
+func TestRestore_UnreadableTermAtCommittedLastIndexRestores(t *testing.T) {
+	p := newUnreadableTermPeer(t, makeEntries(1, 6, 2), 5, 5)
+	snap := proto.Snapshot{Index: 5, Term: 2, Membership: threeNodeMembership()}
+	msg := installSnapshotMsg(snap)
+	msg.Term = 3
+	if err := p.Handle(msg); err != nil {
+		t.Fatalf("InstallSnapshot at the committed last index, term unreadable: %v", err)
+	}
+	if acks := ackedIndexes(p.r.msgs); len(acks) != 1 || acks[0] != 5 {
+		t.Fatalf("acknowledged %v, want [5]", acks)
+	}
+	if last, c := p.r.log.lastIndex(), p.r.log.committed; last != 5 || c != 5 {
+		t.Fatalf("log ends at %d committed %d, want 5 and 5", last, c)
+	}
+	if got, err := p.r.log.term(5); err != nil || got != 2 {
+		t.Fatalf("term at 5 = %d, %v; want the snapshot's term, readable", got, err)
+	}
+
+	below := newUnreadableTermPeer(t, makeEntries(1, 6, 2), 3, 3)
+	snap = proto.Snapshot{Index: 3, Term: 2, Membership: threeNodeMembership()}
+	msg = installSnapshotMsg(snap)
+	msg.Term = 3
+	_ = below.Handle(msg) // refused; the answer is today's
+	if last, c := below.r.log.lastIndex(), below.r.log.committed; last != 5 || c != 3 {
+		t.Fatalf("log ends at %d committed %d after a refused snapshot, want 5 and 3", last, c)
+	}
+	if _, err := below.r.log.term(3); err == nil {
+		t.Fatalf("term at 3 readable: the snapshot below the last index was installed")
+	}
+}
