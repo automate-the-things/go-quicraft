@@ -15,26 +15,17 @@
 package config
 
 import (
-	"errors"
 	"math"
 	"testing"
 )
 
-// TestLogMemoryLimits_ZeroNoLimitAndFloor pins the setting rules of the two
+// TestLogMemoryLimits_ZeroAndNoLimit pins the setting rules of the two
 // log memory limits: 0 selects the default (still off), NoLimit means no
-// limit, and a per-shard limit below two maximum transport frames is refused.
-// SnapshotLogBytes defaults to half a set per-shard limit and stays off when
+// limit, and a set limit has no minimum. SnapshotLogBytes defaults to half a set per-shard limit and stays off when
 // the per-shard limit is off.
-func TestLogMemoryLimits_ZeroNoLimitAndFloor(t *testing.T) {
+func TestLogMemoryLimits_ZeroAndNoLimit(t *testing.T) {
 	if NoLimit != math.MaxUint64 {
 		t.Fatalf("NoLimit = %d, want math.MaxUint64", uint64(NoLimit))
-	}
-	if MinMaxInMemLogSize != 2*uint64(DefaultMaxDecompressedSize) {
-		t.Fatalf("MinMaxInMemLogSize = %d, want two maximum frames (%d)",
-			MinMaxInMemLogSize, 2*uint64(DefaultMaxDecompressedSize))
-	}
-	if MinMaxInMemLogSize != 32*1024*1024 {
-		t.Fatalf("MinMaxInMemLogSize = %d, want 32 MiB", MinMaxInMemLogSize)
 	}
 	if DefaultMaxInMemLogSize != 0 || DefaultMaxTotalInMemLogSize != 0 {
 		t.Fatalf("defaults must stay off in this slice: shard=%d host=%d",
@@ -44,41 +35,19 @@ func TestLogMemoryLimits_ZeroNoLimitAndFloor(t *testing.T) {
 	shardCases := []struct {
 		name             string
 		limit            uint64
-		wantErr          bool
 		wantLimit        uint64
 		wantSnapshotLogB uint64
 	}{
 		{name: "zero passes and stays off", limit: 0, wantLimit: 0, wantSnapshotLogB: 0},
 		{name: "NoLimit passes", limit: NoLimit, wantLimit: NoLimit, wantSnapshotLogB: 0},
-		{name: "below floor refused", limit: MinMaxInMemLogSize - 1, wantErr: true},
-		{name: "one byte refused", limit: 1, wantErr: true},
-		{name: "floor passes", limit: MinMaxInMemLogSize, wantLimit: MinMaxInMemLogSize,
-			wantSnapshotLogB: MinMaxInMemLogSize / 2},
-		{name: "above floor passes", limit: 3 * MinMaxInMemLogSize, wantLimit: 3 * MinMaxInMemLogSize,
-			wantSnapshotLogB: 3 * MinMaxInMemLogSize / 2},
+		{name: "small limit passes", limit: 16 * 1024, wantLimit: 16 * 1024, wantSnapshotLogB: 8 * 1024},
+		{name: "large limit passes", limit: 64 << 20, wantLimit: 64 << 20, wantSnapshotLogB: 32 << 20},
 	}
 	for _, tc := range shardCases {
 		t.Run("shard/"+tc.name, func(t *testing.T) {
 			c := Config{ShardID: 1, ReplicaID: 1, MaxInMemLogSize: tc.limit}
 			c.SetDefaults()
 			err := c.Validate()
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("Validate(MaxInMemLogSize=%d) = nil, want error", tc.limit)
-				}
-				if !errors.Is(err, ErrMaxInMemLogSizeTooSmall) {
-					t.Fatalf("errors.Is(%v, ErrMaxInMemLogSizeTooSmall) = false", err)
-				}
-				var tooSmall *MaxInMemLogSizeTooSmallError
-				if !errors.As(err, &tooSmall) {
-					t.Fatalf("errors.As(%v, *MaxInMemLogSizeTooSmallError) = false", err)
-				}
-				if tooSmall.Configured != tc.limit || tooSmall.Minimum != MinMaxInMemLogSize {
-					t.Fatalf("error fields = {%d, %d}, want {%d, %d}",
-						tooSmall.Configured, tooSmall.Minimum, tc.limit, MinMaxInMemLogSize)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatalf("Validate(MaxInMemLogSize=%d) = %v, want nil", tc.limit, err)
 			}
@@ -92,7 +61,7 @@ func TestLogMemoryLimits_ZeroNoLimitAndFloor(t *testing.T) {
 	}
 
 	t.Run("shard/explicit SnapshotLogBytes kept", func(t *testing.T) {
-		c := Config{ShardID: 1, ReplicaID: 1, MaxInMemLogSize: MinMaxInMemLogSize, SnapshotLogBytes: 1234}
+		c := Config{ShardID: 1, ReplicaID: 1, MaxInMemLogSize: 64 << 20, SnapshotLogBytes: 1234}
 		c.SetDefaults()
 		if c.SnapshotLogBytes != 1234 {
 			t.Fatalf("SnapshotLogBytes = %d, want the explicit 1234", c.SnapshotLogBytes)
