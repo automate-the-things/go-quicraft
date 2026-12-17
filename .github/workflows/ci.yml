@@ -2133,7 +2133,16 @@ jobs:
               fi
               printf '%s\n' "$files" | grep -qE "$LINT_GATES_PATTERN" || lint_gates=false
               printf '%s\n' "$files" | grep -qE "$CLUSTERPROOF_PATTERN" || clusterproof=false   # LOCAL (#1302)
-              printf '%s\n' "$files" | grep -qE "$NEXTWIRE_PATTERN" || nextwire=false   # LOCAL (#1465)
+              # LOCAL (#1465): NUL-delimited names (git quotes a non-ASCII path
+              # in --name-only), and off only when a scan that read the diff
+              # found no match (grep 1); a failed read or scan keeps it on.
+              nw_files=$(mktemp)
+              if git diff -z --name-only --no-renames "$BASE...$HEAD" > "$nw_files" && [ -s "$nw_files" ]; then
+                nw_rc=0
+                tr '\0' '\n' < "$nw_files" | grep -qE "$NEXTWIRE_PATTERN" || nw_rc=$?
+                if [ "$nw_rc" -eq 1 ]; then nextwire=false; fi
+              fi
+              rm -f "$nw_files"
               printf '%s\n' "$files"
             fi
           fi

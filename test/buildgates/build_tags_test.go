@@ -478,7 +478,9 @@ func TestNextWireCIScope(t *testing.T) {
 	}
 	for _, want := range []string{
 		"nextwire=true",
-		`grep -qE "$NEXTWIRE_PATTERN" || nextwire=false`,
+		`git diff -z --name-only --no-renames "$BASE...$HEAD" > "$nw_files"`,
+		`tr '\0' '\n' < "$nw_files" | grep -qE "$NEXTWIRE_PATTERN" || nw_rc=$?`,
+		`if [ "$nw_rc" -eq 1 ]; then nextwire=false; fi`,
 		`echo "nextwire=$nextwire"`,
 		"nextwire: ${{ steps.diff.outputs.nextwire }}",
 		"NEXTWIRE_SEL: ${{ needs.preflight.outputs.nextwire != 'false' }}",
@@ -487,6 +489,10 @@ func TestNextWireCIScope(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("%s lacks %q", ciWorkflowPath, want)
 		}
+	}
+	// A quoted name or a failed scan must not turn the selection off.
+	if bad := `grep -qE "$NEXTWIRE_PATTERN" || nextwire=false`; strings.Contains(body, bad) {
+		t.Errorf("%s turns nextwire off on any grep failure: %q", ciWorkflowPath, bad)
 	}
 
 	job := clusterproofJob(t, body)
