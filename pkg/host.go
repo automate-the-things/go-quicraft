@@ -4539,10 +4539,17 @@ func (h *Host) attachLogMemorySource() {
 
 // detachLogMemorySource clears the collector's log-memory source, so a closed
 // host reports no bytes and the collector no longer references its log store.
+// A callback that panics or calls runtime.Goexit ends only itself.
 func (h *Host) detachLogMemorySource() {
-	if lm, ok := h.metrics.(LogMemoryMetrics); ok {
-		lm.SetLogMemorySource(nil)
+	lm, ok := h.metrics.(LogMemoryMetrics)
+	if !ok {
+		return
 	}
+	// The collector is embedder code running inside Close's stopOnce: a
+	// panic guard cannot stop a runtime.Goexit from ending this goroutine
+	// before the LogDB, the barriers and the directory lock are released,
+	// so the call runs isolated.
+	supervise.RunEach(1, func(int) { lm.SetLogMemorySource(nil) })
 }
 
 // copyIdentityMap returns a deep copy of a replicaID -> node identity map,

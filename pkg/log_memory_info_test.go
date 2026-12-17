@@ -16,6 +16,7 @@ package quicraft
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -221,5 +222,56 @@ func TestHostClose_DetachesLogMemorySource(t *testing.T) {
 	}
 	if got := logMemoryGauge(t, prom); got != 0 {
 		t.Fatalf("gauge of a closed host = %d, want 0", got)
+	}
+}
+
+// goexitDetachCollector calls runtime.Goexit when the host detaches its
+// log-memory source, which no panic guard can recover.
+type goexitDetachCollector struct {
+	NoOpMetricsCollector
+}
+
+func (goexitDetachCollector) SetLogMemorySource(src func() uint64) {
+	if src == nil {
+		runtime.Goexit()
+	}
+}
+
+// TestHostClose_DetachGoexitDoesNotAbortShutdown: a collector whose detach
+// callback calls runtime.Goexit must not end Close's goroutine inside
+// stopOnce, which would skip closing the LogDB, sealing the barriers and
+// releasing the host directory lock for good.
+func TestHostClose_DetachGoexitDoesNotAbortShutdown(t *testing.T) {
+	cfg := testHostConfig(t)
+	h, err := NewHost(cfg, WithMemoryLogDB(), WithoutTransport(), WithoutEncryption(), WithMetrics(goexitDetachCollector{}))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	done := make(chan bool, 1)
+	go func() {
+		returned := false
+		defer func() { done <- returned }()
+		if err := h.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+		returned = true
+	}()
+	select {
+	case returned := <-done:
+		if !returned {
+			t.Fatal("the detach callback's runtime.Goexit ended Close before it returned")
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Close did not finish")
+	}
+
+	// Shutdown ran to the end: the host directory lock is released, so a new
+	// host opens on the same directory.
+	h2, err := NewHost(cfg, WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost on the closed host's directory: %v", err)
+	}
+	if err := h2.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 }
