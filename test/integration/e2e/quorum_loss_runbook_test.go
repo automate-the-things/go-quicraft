@@ -104,11 +104,21 @@ func runQuorumLossRunbook(t *testing.T, numSurvivors int) {
 
 	// Step 2: export a snapshot from it while its shard is loaded.
 	// ExportSnapshot exports the latest snapshot recorded in LogDB, so one
-	// is taken first; a snapshot is local and needs no quorum.
-	requestSnapshotSync(t, exportHost, shardID)
+	// is taken first and awaited, and it must cover the exporter's applied
+	// index: an export racing an unfinished save ships an older snapshot, and
+	// step 6 deletes the log holding what that snapshot lacks.
+	snapIndex := requestSnapshotSync(t, exportHost, shardID)
+	exportInfo, err := exportHost.ShardInfo(shardID)
+	if err != nil {
+		t.Fatalf("ShardInfo on exporter node[%d]: %v", exporter, err)
+	}
+	if snapIndex < exportInfo.LastApplied || snapIndex < bestApplied {
+		t.Fatalf("snapshot index %d does not cover the exporter's applied index %d "+
+			"(%d at selection)", snapIndex, exportInfo.LastApplied, bestApplied)
+	}
 	var artifact bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
-	err := exportHost.ExportSnapshot(ctx, shardID, &artifact)
+	err = exportHost.ExportSnapshot(ctx, shardID, &artifact)
 	cancel()
 	if err != nil {
 		t.Fatalf("ExportSnapshot on node[%d]: %v", exporter, err)
