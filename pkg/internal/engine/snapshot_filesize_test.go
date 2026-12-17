@@ -366,3 +366,31 @@ func TestSaveSnapshot_RefusedWhileMembershipIsBehind(t *testing.T) {
 		t.Fatalf("saveSnapshot recorded index %d, want 100", index)
 	}
 }
+
+
+// TestSaveSnapshot_RefusalFoldsAgainOnTheNextTick pins that a refused save
+// does not wait for a commit batch or a campaign that may never come: the
+// refusal asks the peer to fold again, the peer reads the window at its next
+// tick, and the next save is taken with no new entry in the log.
+func TestSaveSnapshot_RefusalFoldsAgainOnTheNextTick(t *testing.T) {
+	pool, req, _ := newSaveFixtureUnfolded(t, 100, 40)
+	peer := req.node.Peer()
+	if got := peer.ConfigFoldedThrough(); got != 40 {
+		t.Fatalf("setup: fold marker %d, want 40 before the window is read", got)
+	}
+	if _, err := pool.saveSnapshot(req); !errors.Is(err, ErrSnapshotMembershipBehind) {
+		t.Fatalf("saveSnapshot = %v, want ErrSnapshotMembershipBehind", err)
+	}
+
+	peer.Tick()
+	if got := peer.ConfigFoldedThrough(); got != 100 {
+		t.Fatalf("fold marker %d after the tick that followed the refusal, want 100", got)
+	}
+	index, err := pool.saveSnapshot(req)
+	if err != nil {
+		t.Fatalf("saveSnapshot after the fold read the window: %v", err)
+	}
+	if index != 100 {
+		t.Fatalf("saveSnapshot recorded index %d, want 100", index)
+	}
+}
