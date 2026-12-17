@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/golang/snappy"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/rsm"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
@@ -279,6 +281,115 @@ func TestApplyDecodedBound_MixedBatchThroughRSM(t *testing.T) {
 			}
 			if la := node.lastApplied.Load(); la != entryCount {
 				t.Fatalf("lastApplied = %d, want %d", la, entryCount)
+			}
+		})
+	}
+}
+
+// failPartApplier applies every part handed to it until call failOn, which
+// fails without applying anything. failOn 0 never fails.
+type failPartApplier struct {
+	mu     sync.Mutex
+	failOn int
+	calls  int
+}
+
+var errPartApply = errors.New("part apply failed")
+
+func (a *failPartApplier) Apply(entries []proto.Entry, results []sm.Result) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.calls++
+	if a.calls == a.failOn {
+		return errPartApply
+	}
+	for i := range entries {
+		results[i] = sm.Result{Value: entries[i].Index}
+	}
+	return nil
+}
+
+// TestApplyDecodedBound_LaterPartFails checks a batch whose first part is
+// applied and whose second part fails, to apply or to decode: the first
+// part's proposals are answered with their results, only the unapplied
+// remainder is failed, the applied markers name the first part's last entry
+// and the shard is failed.
+func TestApplyDecodedBound_LaterPartFails(t *testing.T) {
+	const (
+		bound      = 32 * 1024
+		entrySize  = 10 * 1024
+		entryCount = 10
+		partLen    = 3 // entries of the first part: 3 * entrySize <= bound
+	)
+	for _, tc := range []struct {
+		name    string
+		failOn  int  // Apply call that fails, 0 for none
+		corrupt bool // the second part's first entry does not decode
+		wantErr error
+	}{
+		{name: "apply error", failOn: 2, wantErr: errPartApply},
+		{name: "decode error", corrupt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entries := make([]proto.Entry, entryCount)
+			for i := range entries {
+				payload := bytes.Repeat([]byte{byte('a' + i)}, entrySize)
+				entries[i] = proto.Entry{
+					Index: uint64(6 + i), Term: uint64(2 + i/2), Type: proto.EntryCompressFlag,
+					Cmd: snappy.Encode(nil, payload),
+				}
+			}
+			if tc.corrupt {
+				// A valid frame header declaring the decoded length, then a
+				// truncated body: the size checks pass, decoding fails.
+				enc := entries[partLen].Cmd
+				entries[partLen].Cmd = enc[:len(enc)/2]
+			}
+			lastOfPart := entries[partLen-1]
+
+			cb := newTestCallback()
+			app := &failPartApplier{failOn: tc.failOn}
+			node := runDecodedBatch(t, app, cb, bound, entries)
+
+			applied := cb.getAppliedCalls()
+			if len(applied) != 1 || len(applied[0].entries) != partLen {
+				t.Fatalf("OnApplied calls = %+v, want one call with the first %d entries", applied, partLen)
+			}
+			for i, e := range applied[0].entries {
+				if e.Index != uint64(6+i) || applied[0].results[i].Value != e.Index {
+					t.Fatalf("applied entry %d = index %d result %d, want index %d with its result",
+						i, e.Index, applied[0].results[i].Value, 6+i)
+				}
+			}
+			failed := cb.getProposalFailedCalls()
+			if len(failed) != 1 || len(failed[0].entries) != entryCount-partLen {
+				t.Fatalf("OnProposalFailed calls = %d, want one call with the %d unapplied entries",
+					len(failed), entryCount-partLen)
+			}
+			for i, e := range failed[0].entries {
+				if want := uint64(6 + partLen + i); e.Index != want {
+					t.Fatalf("failed entry %d has index %d, want %d", i, e.Index, want)
+				}
+			}
+			var applyErr *ApplyError
+			if !errors.As(failed[0].err, &applyErr) {
+				t.Fatalf("failure error = %v, want an *ApplyError", failed[0].err)
+			}
+			if tc.wantErr != nil && !errors.Is(applyErr.Err, tc.wantErr) {
+				t.Fatalf("failure cause = %v, want %v", applyErr.Err, tc.wantErr)
+			}
+			var decErr *raft.DecompressError
+			if tc.corrupt && !errors.As(applyErr.Err, &decErr) {
+				t.Fatalf("failure cause = %v, want a *raft.DecompressError", applyErr.Err)
+			}
+			if la, lt := node.lastApplied.Load(), node.lastAppliedTerm.Load(); la != lastOfPart.Index || lt != lastOfPart.Term {
+				t.Fatalf("applied markers = (%d, %d), want (%d, %d)", la, lt, lastOfPart.Index, lastOfPart.Term)
+			}
+			if !node.IsFailed() {
+				t.Fatal("shard must be failed after a later part fails")
+			}
+			if n := len(cb.getShardFailedCalls()); n != 1 {
+				t.Fatalf("OnShardFailed calls = %d, want 1", n)
 			}
 		})
 	}
