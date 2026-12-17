@@ -746,6 +746,96 @@ func TestOverCapConfigChangeSurfacesThroughPeerCommit(t *testing.T) {
 	}
 }
 
+// TestObserverJoinsShardAtVotingCap pins who holds a ReadIndex ackBits
+// position. Only voters and witnesses do: an observer holds no vote, never
+// leads and never collects acks, so it does not count itself. Counting it
+// anyway made an observer of a valid 64-voter shard count 65 positions and
+// fail the shard with ErrTooManyVotingMembers, both when it folded the entry
+// that added it and when it restarted on that configuration. The cap itself
+// is unchanged: a 65th voter is still refused with the same typed error.
+func TestObserverJoinsShardAtVotingCap(t *testing.T) {
+	const observerID = uint64(maxVotingMembers) + 1
+	voters := proto.Membership{Addresses: make(map[uint64]string, maxVotingMembers)}
+	for id := uint64(1); id <= uint64(maxVotingMembers); id++ {
+		voters.Addresses[id] = fmt.Sprintf("addr%d", id)
+	}
+
+	// The observer joins: it starts knowing no members and folds the
+	// committed bootstrap entry and the AddNonVoting that added it.
+	cfg := testConfigWithID(1, observerID)
+	cfg.IsObserver = true
+	p := newTestPeer(t, cfg, proto.State{}, proto.Membership{})
+	p.MarkJoining()
+	bootstrap, err := BuildInitialMembershipEntry(voters)
+	if err != nil {
+		t.Fatalf("build bootstrap entry: %v", err)
+	}
+	if err := p.processConfigChanges(commitInLog(t, p,
+		bootstrap,
+		configChangeEntry(t, 2, proto.ConfigChange{
+			Type: proto.AddNonVoting, ReplicaID: observerID, Address: "observer",
+		}),
+	)); err != nil {
+		t.Fatalf("an observer joining a %d-voter shard failed the shard: %v",
+			maxVotingMembers, err)
+	}
+	if !p.membership.isObserver(observerID) {
+		t.Fatal("fixture: the AddNonVoting for the observer did not apply")
+	}
+	if got := len(p.r.remotes); got != maxVotingMembers {
+		t.Fatalf("raft tracks %d voters, want %d", got, maxVotingMembers)
+	}
+	if got := p.r.votingBitCount(); got != maxVotingMembers {
+		t.Fatalf("votingBitCount = %d, want %d: the observer counted itself",
+			got, maxVotingMembers)
+	}
+	for range 10 {
+		if !p.HasUpdate(0) {
+			break
+		}
+		update, err := p.GetUpdate(true, 0)
+		if err != nil {
+			t.Fatalf("GetUpdate: %v", err)
+		}
+		if err := p.Commit(update); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+	}
+
+	// The observer restarts on that configuration. The local IsObserver hint
+	// is deliberately false: the role comes from the replicated membership.
+	recovered := proto.Membership{
+		Addresses: voters.Addresses,
+		Observers: map[uint64]string{observerID: "observer"},
+	}
+	restartCfg := testConfigWithID(1, observerID)
+	lr := newTestLogReader(nil, proto.State{})
+	lr.membership = recovered
+	restarted, err := NewPeer(restartCfg, lr, nil)
+	if err != nil {
+		t.Fatalf("an observer of a %d-voter shard could not restart: %v",
+			maxVotingMembers, err)
+	}
+	if !restarted.r.isObserver {
+		t.Fatal("fixture: the restarted replica did not take the observer role " +
+			"from the membership")
+	}
+
+	// A 65th voter is still refused, with the same typed error.
+	err = p.processConfigChanges(commitInLog(t, p,
+		configChangeEntry(t, p.r.log.lastIndex()+1, proto.ConfigChange{
+			Type: proto.AddNode, ReplicaID: observerID + 1, Address: "addr66",
+		}),
+	))
+	if !errors.Is(err, ErrTooManyVotingMembers) {
+		t.Fatalf("a committed 65th voter returned %v, want ErrTooManyVotingMembers", err)
+	}
+	if got := len(p.r.remotes); got != maxVotingMembers {
+		t.Fatalf("raft tracks %d voters after the refused 65th, want %d: the "+
+			"oversized voting set was mirrored", got, maxVotingMembers)
+	}
+}
+
 // TestBecomeLeaderDeclinesOverCapVotingSet pins the backstop directly.
 //
 // Every growth site now checks the bound, so this state is unreachable through

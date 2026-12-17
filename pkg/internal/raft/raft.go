@@ -5226,13 +5226,27 @@ func (r *raft) invalidateLease() {
 }
 
 // votingBitCount returns how many ReadIndex ackBits positions this replica's
-// CURRENT voting set occupies: every remote, every witness, and self, which is
-// seated at bit 0 whether or not the configuration lists this replica.
+// CURRENT voting set occupies: every remote, every witness, and self while it
+// holds a voting bit (see selfHoldsVotingBit).
 // It is the exact quantity rebuildReplicaToBit is bounded by, factored out so
 // that the places which can GROW that set check the same number the place which
 // consumes it does.
 func (r *raft) votingBitCount() int {
-	return len(r.remotes) + len(r.witnesses) + 1
+	n := len(r.remotes) + len(r.witnesses)
+	if r.selfHoldsVotingBit() {
+		n++
+	}
+	return n
+}
+
+// selfHoldsVotingBit reports whether rebuildReplicaToBit seats this replica.
+// An observer holds no vote: it never leads, so it never collects ReadIndex
+// acks, and nothing ever acks into a bit of its own. Seating it anyway would
+// make an observer of a full 64-voter shard count 65 positions and fail a
+// shard whose voting set fits the word. Every other replica keeps bit 0, as
+// before: a leader always holds a vote, since setObserver steps a leader down.
+func (r *raft) selfHoldsVotingBit() bool {
+	return !r.isObserver
 }
 
 // rebuildReplicaToBit constructs the replicaToBit mapping from the current
@@ -5282,8 +5296,10 @@ func (r *raft) rebuildReplicaToBit() error {
 	prev := r.replicaToBit
 	r.replicaToBit = make(map[uint64]uint8, votingCount)
 	var bit uint8
-	r.replicaToBit[r.replicaID] = bit
-	bit++
+	if r.selfHoldsVotingBit() {
+		r.replicaToBit[r.replicaID] = bit
+		bit++
+	}
 	for id, rm := range r.remotes {
 		r.replicaToBit[id] = bit
 		bit++
@@ -5306,11 +5322,18 @@ func (r *raft) rebuildReplicaToBit() error {
 	// set of replicas satisfy the ReadIndex check — a stale-read hazard.
 	// Dropping recorded acks is safe: the pending heartbeat round keeps
 	// re-confirming and the entries simply take one more response each.
-	// Self is always bit 0, matching the creation-time self-ack.
-	selfMask := uint64(1) << r.replicaToBit[r.replicaID]
+	// Self is bit 0 while it holds a voting bit, matching the creation-time
+	// self-ack; a replica without one (an observer, which never leads) has no
+	// self-ack to keep.
+	var selfMask uint64
+	var selfAcks int
+	if pos, seated := r.replicaToBit[r.replicaID]; seated {
+		selfMask = uint64(1) << pos
+		selfAcks = 1
+	}
 	for i := range r.pendingReadIndex {
 		r.pendingReadIndex[i].ackBits = selfMask
-		r.pendingReadIndex[i].ackCount = 1
+		r.pendingReadIndex[i].ackCount = selfAcks
 	}
 	// Arm a fresh confirmation heartbeat round: responses to the previous
 	// round may have all arrived already (and were just discarded), and
