@@ -18,20 +18,37 @@ import (
 	"net"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 )
 
-// goexitAttachCollector calls runtime.Goexit when the host installs its
-// log-memory source, so the install callback never returns normally.
+// goexitAttachCollector keeps the log-memory source the host installs and
+// then calls runtime.Goexit, so the install callback never returns normally
+// and the collector still holds the failed host's callback.
 type goexitAttachCollector struct {
 	NoOpMetricsCollector
+	mu    sync.Mutex
+	saved func() uint64
 }
 
-func (goexitAttachCollector) SetLogMemorySource(src func() uint64) {
-	if src != nil {
-		runtime.Goexit()
+func (c *goexitAttachCollector) SetLogMemorySource(src func() uint64) {
+	if src == nil {
+		return
 	}
+	c.mu.Lock()
+	c.saved = src
+	c.mu.Unlock()
+	runtime.Goexit()
+}
+
+// source returns the callback the host installed.
+func (c *goexitAttachCollector) source() func() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.saved
 }
 
 // engineGoroutines counts the goroutines running code of the engine package.
@@ -58,7 +75,9 @@ func engineGoroutines() int {
 // install callback calls runtime.Goexit ends NewHost's goroutine. No host is
 // returned, so nothing can close what NewHost started: the source must be
 // installed before the engine and the QUIC listener start, leaving no bound
-// listener and no engine workers behind.
+// listener and no engine workers behind. The collector saved the callback
+// before it exited: the failed host revokes it, so the gauge reads 0 over a
+// store whose total stays non-zero.
 func TestNewHost_LogMemoryAttachGoexitLeavesNothingRunning(t *testing.T) {
 	cfg := testTransportHostConfig(t)
 	probe, err := (&net.ListenConfig{}).ListenPacket(t.Context(), "udp", "127.0.0.1:0")
@@ -73,11 +92,13 @@ func TestNewHost_LogMemoryAttachGoexitLeavesNothingRunning(t *testing.T) {
 	cfg.RaftAddress = addr
 
 	before := engineGoroutines()
+	collector := &goexitAttachCollector{}
+	store := &fixedLogMemoryStore{LogDB: memdb.New(), total: 4242}
 	done := make(chan bool, 1)
 	go func() {
 		returned := false
 		defer func() { done <- returned }()
-		h, err := NewHost(cfg, WithMemoryLogDB(), WithoutEncryption(), WithMetrics(goexitAttachCollector{}))
+		h, err := NewHost(cfg, WithLogDB(store), WithoutEncryption(), WithMetrics(collector))
 		if err == nil {
 			h.Close()
 		}
@@ -90,6 +111,19 @@ func TestNewHost_LogMemoryAttachGoexitLeavesNothingRunning(t *testing.T) {
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("NewHost did not finish")
+	}
+
+	// The collector kept the failed host's callback; the host revoked it, so
+	// it no longer reads the failed host's log store.
+	src := collector.source()
+	if src == nil {
+		t.Fatal("the collector saved no log-memory source: the test proves nothing")
+	}
+	if got := src(); got != 0 {
+		t.Fatalf("the source a failed NewHost left with the collector reads %d, want 0", got)
+	}
+	if store.TotalLogMemory() == 0 {
+		t.Fatal("the fixed store's total dropped to 0: the assertion above would prove nothing")
 	}
 
 	// No listener is left bound: the same address can be listened on again.

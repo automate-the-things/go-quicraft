@@ -184,7 +184,12 @@ type MetricsCollector interface {
 // report the bytes of log entries the log store holds in memory. NewHost
 // calls SetLogMemorySource once when the LogDB implements
 // logdb.LogMemoryReporter; the collector calls total whenever it reads the
-// value, so total must be cheap and safe for concurrent use.
+// value, so total must be cheap and safe for concurrent use. A closed or
+// failed host revokes its callback, which then reads 0 and no longer
+// references the host's log store. The first host that installs its source
+// on a collector owns the gauge until it closes, and closing it clears the
+// gauge; a later host on the same collector installs nothing and logs that
+// once. Use one collector per host when the gauge matters.
 type LogMemoryMetrics interface {
 	// SetLogMemorySource sets the function the collector calls to read the
 	// total bytes of log entries the log store holds in memory.
