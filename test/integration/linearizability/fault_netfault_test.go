@@ -238,6 +238,13 @@ func shardApplied(c *testCluster, idx int, shardID uint64) uint64 {
 type recoveryCounter struct {
 	started atomic.Uint64
 	lastOK  atomic.Uint64
+	// ended counts the recoveries that returned, whatever their result.
+	ended atomic.Uint64
+}
+
+// idle reports whether every recovery that began has returned.
+func (c *recoveryCounter) idle() bool {
+	return c.ended.Load() == c.started.Load()
 }
 
 // begin numbers a recovery as it starts.
@@ -276,6 +283,7 @@ type recoveryCountingSM struct {
 // machine and records a success under that number.
 func (r *recoveryCountingSM) RecoverFromSnapshot(ctx context.Context, rd io.Reader, stopper <-chan struct{}) error {
 	n := r.recoveries.begin()
+	defer r.recoveries.ended.Add(1)
 	err := r.kvStateMachine.RecoverFromSnapshot(ctx, rd, stopper)
 	if err == nil {
 		r.recoveries.succeeded(n)
@@ -382,6 +390,11 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 				round, idx, shardApplied(c, idx, shardID))
 		}
 		atEnd := shardApplied(c, idx, shardID)
+		// A recovery still running on the cut node began from a snapshot
+		// received before the cut; it ends before the baselines, so it cannot
+		// be taken for a transfer the rejoin started. The transport stops a
+		// stream at the first chunk after the cut, so none is received now.
+		waitForCondition(t, 60*time.Second, "no snapshot recovery in flight on the cut node", recoveries.idle)
 		// Both baselines are taken while the node is still cut off: the
 		// transport refuses a snapshot stream to a cut node before it counts
 		// one, so only a transfer the rejoin started is above them.
@@ -639,7 +652,7 @@ func (w *faultWorkload) track(node int, rec *opRecord) {
 func (w *faultWorkload) put(clientID, node int, host *quicraft.Host, key, value string) error {
 	rec := w.recorder.begin(clientID, kvInput{Op: "put", Key: key, Value: value})
 	w.track(node, rec)
-	ctx, cancel := context.WithTimeout(context.Background(), proposeTimeout)
+	ctx, cancel := context.WithTimeout(w.ctx, proposeTimeout)
 	//quicraft:direct-propose the chosen node on purpose: the case sends each
 	// attempt to a given replica and records it, so a helper that re-resolved
 	// the leader would bypass the replicas the faults affect
@@ -664,7 +677,7 @@ func (w *faultWorkload) put(clientID, node int, host *quicraft.Host, key, value 
 func (w *faultWorkload) get(clientID, node int, host *quicraft.Host, key string) error {
 	rec := w.recorder.begin(clientID, kvInput{Op: "get", Key: key})
 	w.track(node, rec)
-	ctx, cancel := context.WithTimeout(context.Background(), faultReadTimeout)
+	ctx, cancel := context.WithTimeout(w.ctx, faultReadTimeout)
 	//quicraft:direct-read the chosen node on purpose: the read must be served
 	// by the replica the case targets, so a transparent re-resolve would erase
 	// what it checks
