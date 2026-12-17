@@ -101,19 +101,19 @@ func isShardRefusal(err error) bool {
 // refusalFor returns the shard refusal in err's tree that names shardID.
 // The tree is taken apart: a joined error (errors.Join, or a multiplexing
 // LogDB's) can refuse several shards, and each gets its own refusal, never
-// the joined error with the others' causes. It returns nil when no
+// the joined error with the others' causes. A refusal that wraps others is
+// looked through as well: the shard it names gets the refusal inside that
+// names it, if one does, and every shard a refusal inside names is found.
+// It returns nil when no
 // refusal names shardID; a refusal that names no shard (zero, as a custom
 // LogDB may) names none.
 func refusalFor(err error, shardID uint64) error {
 	if err == nil || shardID == 0 {
 		return nil
 	}
-	if r, ok := err.(shardRefusal); ok {
-		if r.RefusedShard() == shardID {
-			return err
-		}
-		return nil
-	}
+	// Look inside first: a wrapper may name one shard and join the refusals
+	// of several, and the refusal deepest in the tree that names shardID is
+	// that shard's own cause.
 	switch u := err.(type) {
 	case interface{ Unwrap() []error }:
 		for _, c := range u.Unwrap() {
@@ -122,7 +122,12 @@ func refusalFor(err error, shardID uint64) error {
 			}
 		}
 	case interface{ Unwrap() error }:
-		return refusalFor(u.Unwrap(), shardID)
+		if r := refusalFor(u.Unwrap(), shardID); r != nil {
+			return r
+		}
+	}
+	if r, ok := err.(shardRefusal); ok && r.RefusedShard() == shardID {
+		return err
 	}
 	return nil
 }

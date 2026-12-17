@@ -2364,8 +2364,8 @@ func (s *walShard) replayState(data []byte, segID uint64) error {
 	st := rec
 	if prev, ok := s.states[key]; ok {
 		// A log an earlier build wrote may hold a state that goes back after
-		// a newer one: keep the highest term with the first vote cast in it,
-		// and the highest commit, never the last record alone.
+		// a newer one: keep the highest term with the last vote named in
+		// it, and the last record's commit (hardstate.Merge).
 		st = hardstate.Merge(prev, rec)
 	}
 	s.states[key] = st
@@ -3400,7 +3400,18 @@ func (s *walShard) close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
-	// Release every seal pin the shard holds (see pinnedEpochs).
+	s.releaseHeldPins()
+	if s.activeSegment != nil {
+		err := s.activeSegment.Close()
+		s.activeSegment = nil
+		return err
+	}
+	return nil
+}
+
+// releaseHeldPins releases every seal pin the shard holds (see pinnedEpochs).
+// Caller holds s.mu, not s.dataMu.
+func (s *walShard) releaseHeldPins() {
 	s.dataMu.Lock()
 	held := make([]uint64, 0, len(s.pinnedEpochs))
 	for epoch := range s.pinnedEpochs {
@@ -3411,12 +3422,6 @@ func (s *walShard) close() error {
 	for _, epoch := range held {
 		s.pinner.DeregisterInFlightEpoch(epoch)
 	}
-	if s.activeSegment != nil {
-		err := s.activeSegment.Close()
-		s.activeSegment = nil
-		return err
-	}
-	return nil
 }
 
 // closeAfterFailedOpen closes a shard that was opened successfully as part of a
@@ -3446,6 +3451,9 @@ func (s *walShard) closeAfterFailedOpen() {
 	segID := s.openCreatedSegment
 
 	s.closed = true
+	// An earlier shard of this open may already hold seal pins: the merged
+	// states it wrote (persistMergedStates) took them.
+	s.releaseHeldPins()
 	if s.activeSegment != nil {
 		if err := s.activeSegment.Close(); err != nil {
 			slog.Debug("waldb: shard close failed during failed-open cleanup",
