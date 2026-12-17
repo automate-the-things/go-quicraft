@@ -122,3 +122,28 @@ func TestLeaderPropose_PayloadLimitUnset(t *testing.T) {
 		t.Fatalf("lastIndex %d -> %d, want %d", last, got, last+1)
 	}
 }
+
+// TestLeaderPropose_ConfigChangeNotHeldToPayloadLimit pins that the proposal
+// payload limit is an application limit: a membership change, which carries
+// its own field limits, is appended under a payload limit smaller than any
+// encoded ConfigChange, local or follower-forwarded.
+func TestLeaderPropose_ConfigChangeNotHeldToPayloadLimit(t *testing.T) {
+	const limit = 63
+	for _, remote := range []bool{false, true} {
+		r := limitsLeader(t, limit, 0, config.NoCompression)
+		cmd := testConfigChangeCmd(4)
+		if len(cmd) <= limit {
+			t.Fatalf("encoded config change is %d bytes, want more than %d", len(cmd), limit)
+		}
+		last := r.log.lastIndex()
+		if err := r.step(limitsPropose(r, remote, []proto.Entry{{Type: proto.EntryConfigChange, Cmd: cmd}})); err != nil {
+			t.Fatalf("remote=%v: config change refused: %v", remote, err)
+		}
+		if got := r.log.lastIndex(); got != last+1 {
+			t.Fatalf("remote=%v: lastIndex %d -> %d, want %d", remote, last, got, last+1)
+		}
+		if !r.pendingConfigChange {
+			t.Fatalf("remote=%v: appended config change did not arm pendingConfigChange", remote)
+		}
+	}
+}
