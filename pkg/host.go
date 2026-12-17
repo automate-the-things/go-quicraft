@@ -9677,6 +9677,12 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	// recoveredMembership was resolved before staging: the artifact's own,
 	// unless the operator is reconstituting a shard whose quorum is
 	// permanently lost.
+	//
+	// The hard state takes the snapshot's term first, so no crash point leaves
+	// the snapshot recorded under a lower stored term.
+	if termErr := h.importStoreSnapshotTerm(shardID, replicaID, term); termErr != nil {
+		return termErr
+	}
 	logdbSnap := logdb.Snapshot{
 		Index:       header.Index,
 		Term:        term,
@@ -10055,6 +10061,11 @@ func (h *Host) completeRecordedImport(ctx context.Context, shardID, replicaID, i
 		}
 		return true, &SnapshotArtifactError{Reason: "artifact differs from the recorded import it retries"}
 	}
+	// The recorded import stored the snapshot's term before the snapshot;
+	// storing it again is a no-op unless the record predates that step.
+	if err := h.importStoreSnapshotTerm(shardID, replicaID, term); err != nil {
+		return true, err
+	}
 	return true, h.finishImportLogFloor(shardID, replicaID, index, snapDir)
 }
 
@@ -10128,6 +10139,32 @@ func readImportFloorPending(fsys snapshotFS, dir string) ([]byte, error) {
 // finishImportLogFloor advances the log floor and then clears the pending
 // marker. Only a failed floor advance is returned; once the floor is durable a
 // failed marker removal or directory fsync is logged and the import succeeds.
+// importStoreSnapshotTerm stores at least term, the imported snapshot's term, in
+// the replica's hard state, durably, before the import records the snapshot.
+//
+// A replica's term is never below the term of anything in its log, the
+// snapshot included, and newRaft takes the term from the stored hard state
+// alone. Storing the snapshot's term here keeps every entry a restored shard
+// writes at a term above its snapshot's, which is what Raft's log comparison
+// relies on.
+//
+// A stored term at or above the snapshot's is kept as it is, so the term never
+// moves backwards. When the term is raised the vote is cleared: a vote belongs
+// to the term it was cast in, and the replica has cast none in the snapshot's
+// term. Commit and VoteWindow are kept.
+func (h *Host) importStoreSnapshotTerm(shardID, replicaID, term uint64) error {
+	state, _, err := h.logdb.ReadState(shardID, replicaID)
+	if err != nil && !errors.Is(err, logdb.ErrNoState) {
+		return err
+	}
+	if state.Term >= term {
+		return nil
+	}
+	state.Term = term
+	state.Vote = 0
+	return h.logdb.SaveState([]logdb.Update{{ShardID: shardID, ReplicaID: replicaID, State: state}})
+}
+
 func (h *Host) finishImportLogFloor(shardID, replicaID, index uint64, snapDir string) error {
 	if err := h.advanceImportLogFloor(shardID, replicaID, index); err != nil {
 		return err
