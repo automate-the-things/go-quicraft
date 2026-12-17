@@ -951,11 +951,13 @@ func TestShardRefusal_SingleSaveWrapperOwnCause(t *testing.T) {
 }
 
 // concreteAsRefusal exposes the refusal of shard through its own As method
-// to a *testRefusal target only: it fills no shardRefusal target, is no
-// shardRefusal itself, and the refusal is not in its Unwrap tree.
+// to a *testRefusal target only: it fills no shardRefusal target and is no
+// shardRefusal itself. As the LogDB contract requires (docs/SPEC.md, row
+// lost-log-replica), the refusal is in its Unwrap tree too.
 type concreteAsRefusal struct{ shard uint64 }
 
 func (e *concreteAsRefusal) Error() string { return "test: concrete-as refusal" }
+func (e *concreteAsRefusal) Unwrap() error { return &testRefusal{shard: e.shard} }
 
 // As fills a *testRefusal target with the refusal of shard.
 func (e *concreteAsRefusal) As(target any) bool {
@@ -967,7 +969,8 @@ func (e *concreteAsRefusal) As(target any) bool {
 }
 
 // concreteAsNamingJoin is a namingJoin whose own As fills a *testRefusal
-// target with the refusal of other.
+// target with the refusal of other; its errs carry that refusal too, as
+// the LogDB contract requires.
 type concreteAsNamingJoin struct {
 	namingJoin
 	other uint64
@@ -990,7 +993,7 @@ func TestRefusalFor_ConcreteAsOtherRefusal(t *testing.T) {
 		{name: "child", err: fmt.Errorf("store: %w",
 			&namingJoin{shard: 1, errs: []error{errTestRefusalKind, &concreteAsRefusal{shard: 2}}})},
 		{name: "wrapper", err: fmt.Errorf("store: %w",
-			&concreteAsNamingJoin{namingJoin: namingJoin{shard: 1, errs: []error{errTestRefusalKind}}, other: 2})},
+			&concreteAsNamingJoin{namingJoin: namingJoin{shard: 1, errs: []error{errTestRefusalKind, &testRefusal{shard: 2}}}, other: 2})},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1024,4 +1027,112 @@ func TestRefusalFor_AsNamedShard(t *testing.T) {
 	if got := refusalFor(err, 3); got != nil {
 		t.Fatalf("refusalFor(3) = %v, want nil", got)
 	}
+}
+
+// diagInfo is a local diagnostic a LogDB error exposes through its own As.
+type diagInfo struct{ segment string }
+
+func (d *diagInfo) Error() string { return "test: diagnostic " + d.segment }
+
+// diagAsError exposes a *diagInfo through its own As method and no shard
+// refusal: it is no refusal path, and a shard's cause keeps it whole.
+type diagAsError struct{ info diagInfo }
+
+func (e *diagAsError) Error() string { return "test: wal diagnostic " + e.info.segment }
+
+// As fills a *diagInfo target with the diagnostic.
+func (e *diagAsError) As(target any) bool {
+	if t, ok := target.(**diagInfo); ok {
+		*t = &e.info
+		return true
+	}
+	return false
+}
+
+// diagNamingJoin is a namingJoin whose own As exposes a *diagInfo only.
+type diagNamingJoin struct {
+	namingJoin
+	info diagInfo
+}
+
+// As fills a *diagInfo target with the diagnostic.
+func (e *diagNamingJoin) As(target any) bool {
+	return (&diagAsError{info: e.info}).As(target)
+}
+
+// An error whose own As exposes only a local diagnostic is no refusal path
+// (#1606): under a wrapper that names shard 1 and carries shard 2's
+// refusal, shard 1's cause keeps it whole, with its text, errors.Is and
+// errors.As; a standalone wrapper with such an As is returned as it is.
+func TestRefusalFor_DiagnosticAsKeptWhole(t *testing.T) {
+	diag := &diagAsError{info: diagInfo{segment: "seg-7"}}
+	w := fmt.Errorf("store: %w", &namingJoin{shard: 1, errs: []error{diag, &testRefusal{shard: 2}}})
+	got := refusalFor(w, 1)
+	if r, ok := got.(shardRefusal); !ok || r.RefusedShard() != 1 {
+		t.Fatalf("refusalFor(1) = %v (%T), want a refusal naming shard 1", got, got)
+	}
+	if !errors.Is(got, diag) {
+		t.Fatalf("refusalFor(1) = %v, want errors.Is the diagnostic error", got)
+	}
+	var info *diagInfo
+	if !errors.As(got, &info) || info.segment != "seg-7" {
+		t.Fatalf("refusalFor(1) = %v, want errors.As to yield the diagnostic", got)
+	}
+	if !strings.Contains(got.Error(), diag.Error()) {
+		t.Fatalf("refusalFor(1).Error() = %q, want the diagnostic's text", got.Error())
+	}
+	assertNoAsRefusalOf(t, got, 2)
+
+	alone := &diagNamingJoin{namingJoin: namingJoin{shard: 3, errs: []error{errTestRefusalKind}}, info: diagInfo{segment: "seg-9"}}
+	if got := refusalFor(fmt.Errorf("store: %w", alone), 3); got != error(alone) {
+		t.Fatalf("refusalFor(3) = %v (%T), want the wrapper as it is", got, got)
+	}
+}
+
+// diagRefusalLogDB refuses every batch that carries shard 1 with a wrapper
+// that names shard 1 and whose own As exposes only a diagnostic.
+type diagRefusalLogDB struct {
+	*testLogDB
+	refusal error
+}
+
+func (db *diagRefusalLogDB) SaveState(updates []logdb.Update) error {
+	for _, u := range updates {
+		if u.ShardID == 1 {
+			return fmt.Errorf("store: %w", db.refusal)
+		}
+	}
+	return db.testLogDB.SaveState(updates)
+}
+
+// A batch refused by a wrapper whose As exposes only a diagnostic (#1606):
+// shard 1 fails with that wrapper as its cause, kind and diagnostic intact,
+// and shard 2 is saved.
+func TestShardRefusal_DiagnosticAsCauseKept(t *testing.T) {
+	refusal := &diagNamingJoin{namingJoin: namingJoin{shard: 1, errs: []error{errTestRefusalKind}}, info: diagInfo{segment: "seg-3"}}
+	db := &diagRefusalLogDB{testLogDB: newTestLogDB(), refusal: refusal}
+	w := newRealWALWorker(t, db, nil)
+	nodeA, uA := newLeaderNode(t, 1)
+	nodeB, uB := newLeaderNode(t, 2)
+
+	w.process([]*Node{nodeA, nodeB}, []proto.Update{uA, uB})
+
+	if !nodeA.IsFailed() || nodeB.IsFailed() {
+		t.Fatalf("shard 1 failed=%v shard 2 failed=%v, want shard 1 alone", nodeA.IsFailed(), nodeB.IsFailed())
+	}
+	w.cb.mu.Lock()
+	calls := append([]shardFailedCall(nil), w.cb.shardFailedCalls...)
+	w.cb.mu.Unlock()
+	if len(calls) != 1 || calls[0].shardID != 1 {
+		t.Fatalf("failed shards %v, want shard 1 alone", calls)
+	}
+	var jr *diagNamingJoin
+	if !errors.As(calls[0].err, &jr) || jr != refusal {
+		t.Fatalf("shard 1 failed with %v, want the store's wrapper", calls[0].err)
+	}
+	var info *diagInfo
+	if !errors.As(calls[0].err, &info) || info.segment != "seg-3" || !errors.Is(calls[0].err, errTestRefusalKind) {
+		t.Fatalf("shard 1 failed with %v, want its kind and diagnostic", calls[0].err)
+	}
+	assertShardSaved(t, db.testLogDB, 2)
 }
