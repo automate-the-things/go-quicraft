@@ -221,26 +221,51 @@ func (c *removeDataCluster) leaderCtx(ctx context.Context, live []int) int {
 // other error fails the test.
 func (c *removeDataCluster) commitCtx(ctx context.Context, live []int, cmd []byte) {
 	c.t.Helper()
+	err := retryAttempts(ctx, 5*time.Second,
+		func() int { return c.leaderCtx(ctx, live) },
+		func(actx context.Context, l int) error {
+			_, err := c.hosts[l].SyncPropose(actx, removeDataShard, cmd)
+			return err
+		})
+	if err != nil {
+		c.t.Fatalf("replicas %v stopped serving: propose %q: %v", live, cmd, err)
+	}
+}
+
+// retryAttempts runs attempt until it returns nil, bounded by ctx. Each
+// attempt gets its own deadline of per, started after pick chooses the
+// replica it goes through, so a slow election does not use up the
+// attempt's bound and an attempt that outlived its bound is followed by
+// one with a fresh bound. It returns the first error attemptRetryable
+// refuses, or, once ctx ends, ctx's error wrapping the last attempt's.
+func retryAttempts(ctx context.Context, per time.Duration, pick func() int,
+	attempt func(actx context.Context, lead int) error) error {
 	for {
-		// The leader is chosen before the attempt's deadline starts, so a
-		// slow election does not use up the proposal's own bound.
-		l := c.leaderCtx(ctx, live)
-		actx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		_, err := c.hosts[l].SyncPropose(actx, removeDataShard, cmd)
+		lead := pick()
+		actx, cancel := context.WithTimeout(ctx, per)
+		err := attempt(actx, lead)
 		cancel()
 		if err == nil {
-			return
+			return nil
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("%w (last error: %w)", ctx.Err(), err)
 		}
 		if !attemptRetryable(ctx, err) {
-			c.t.Fatalf("replicas %v stopped serving: propose %q: %v", live, cmd, err)
+			return err
 		}
-		c.pollTick(ctx, fmt.Sprintf("commit of %q on %v", cmd, live), err)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w (last error: %w)", ctx.Err(), err)
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
 
 // attemptRetryable reports whether err, returned by one bounded attempt,
 // may be retried: a leadership move (ErrNotLeader, ErrDropped), a refusal
-// (ErrRejected), or the attempt's own deadline (ErrTimeout or
+// (ErrRejected), a read before a new leader committed in its term
+// (ErrReadIndexNotReady), or the attempt's own deadline (ErrTimeout or
 // context.DeadlineExceeded) while the parent ctx is still live.
 func attemptRetryable(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
@@ -248,36 +273,62 @@ func attemptRetryable(ctx context.Context, err error) bool {
 	}
 	return errors.Is(err, ErrNotLeader) || errors.Is(err, ErrRejected) ||
 		errors.Is(err, ErrDropped) || errors.Is(err, ErrTimeout) ||
+		errors.Is(err, ErrReadIndexNotReady) ||
 		errors.Is(err, context.DeadlineExceeded)
 }
 
+
+// leaderMembership reads the shard's membership through the leader of the
+// moment, bounded by ctx. A read that fails transiently (a leadership
+// move, ErrReadIndexNotReady during an election, or the read's own
+// deadline) is retried through a freshly selected leader; any other error
+// fails the test.
+func (c *removeDataCluster) leaderMembership(ctx context.Context, live []int) *Membership {
+	c.t.Helper()
+	var m *Membership
+	err := retryAttempts(ctx, 3*time.Second,
+		func() int { return c.leaderCtx(ctx, live) },
+		func(actx context.Context, lead int) error {
+			var err error
+			m, err = c.hosts[lead].SyncGetShardMembership(actx, removeDataShard)
+			return err
+		})
+	if err != nil {
+		c.t.Fatalf("membership read through the leader of %v: %v", live, err)
+	}
+	return m
+}
+
 // changeMembership runs op, a membership change requested through the
-// current leader, until it succeeds or the current leader's membership
-// satisfies done. Each attempt has its own deadline, started after the
-// leader is chosen. An error leaves the change's outcome unknown (it may
-// still commit), so membership is read through the leader of that moment
-// before the attempt is retried; onRejected, when set, runs after a refusal.
+// current leader, until the current leader's membership satisfies done.
+// Each attempt has its own deadline, started after the leader is chosen.
+// An error leaves the change's outcome unknown (it may still commit after
+// its deadline), so membership is read through the leader of that moment,
+// retrying a transient read failure, and op is resubmitted only after a
+// successful read shows the change is still needed. A resubmission can
+// then be refused for a change already made (ErrNodeAlreadyExists,
+// ErrNodeNotFound): it is settled by the same read. onRejected, when set,
+// runs after a refusal (ErrRejected) before the retry.
 func (c *removeDataCluster) changeMembership(ctx context.Context, live []int, what string,
 	op func(actx context.Context, lead int) error, done func(*Membership) bool, onRejected func()) {
 	c.t.Helper()
-	for {
-		lead := c.leaderCtx(ctx, live)
-		actx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := op(actx, lead)
-		cancel()
-		if err == nil {
-			return
-		}
-		if m, mErr := c.membershipOf(ctx, c.leaderCtx(ctx, live)); mErr == nil && done(m) {
-			return
-		}
-		if !attemptRetryable(ctx, err) {
-			c.t.Fatalf("%s: %v", what, err)
-		}
-		if onRejected != nil && errors.Is(err, ErrRejected) {
-			onRejected()
-		}
-		c.pollTick(ctx, what, err)
+	err := retryAttempts(ctx, 5*time.Second,
+		func() int { return c.leaderCtx(ctx, live) },
+		func(actx context.Context, lead int) error {
+			err := op(actx, lead)
+			if err == nil {
+				return nil
+			}
+			if done(c.leaderMembership(ctx, live)) {
+				return nil
+			}
+			if onRejected != nil && errors.Is(err, ErrRejected) && ctx.Err() == nil {
+				onRejected()
+			}
+			return err
+		})
+	if err != nil {
+		c.t.Fatalf("%s: %v", what, err)
 	}
 }
 
