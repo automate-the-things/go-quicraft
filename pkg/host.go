@@ -3532,6 +3532,13 @@ func translateSnapshotError(err error) error {
 		// means and why it classifies as Temporary. A retry takes the snapshot.
 		return ErrAborted
 	}
+	if errors.Is(err, engine.ErrSnapshotMembershipBehind) {
+		// The save was refused because the membership fold had not yet read
+		// every committed config change at or below the snapshot's index. The
+		// next commit batch or campaign reads the window, so it clears on its
+		// own, like the case above. A retry takes the snapshot.
+		return ErrAborted
+	}
 	var tooLarge *engine.SnapshotTooLargeError
 	if errors.As(err, &tooLarge) {
 		return &SnapshotTooLargeError{ShardID: tooLarge.ShardID, MaxSize: tooLarge.Limit}
