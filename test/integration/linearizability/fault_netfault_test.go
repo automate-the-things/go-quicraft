@@ -413,7 +413,6 @@ func sleepFor(d time.Duration) {
 // fault is over.
 const faultObserveWindow = 3 * time.Second
 
-
 // cutMargin is how far, in applied entries, the side of a cut that holds a
 // quorum must run past everything applied when the cut went in before the
 // case checks that none of it reached the side cut off.
