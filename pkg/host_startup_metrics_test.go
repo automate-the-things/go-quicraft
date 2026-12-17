@@ -61,7 +61,7 @@ func engineGoroutines() int {
 // listener and no engine workers behind.
 func TestNewHost_LogMemoryAttachGoexitLeavesNothingRunning(t *testing.T) {
 	cfg := testTransportHostConfig(t)
-	probe, err := net.ListenPacket("udp", "127.0.0.1:0")
+	probe, err := (&net.ListenConfig{}).ListenPacket(t.Context(), "udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("ListenPacket: %v", err)
 	}
@@ -93,7 +93,7 @@ func TestNewHost_LogMemoryAttachGoexitLeavesNothingRunning(t *testing.T) {
 	}
 
 	// No listener is left bound: the same address can be listened on again.
-	pc, err := net.ListenPacket("udp", addr)
+	pc, err := (&net.ListenConfig{}).ListenPacket(t.Context(), "udp", addr)
 	if err != nil {
 		t.Fatalf("the QUIC listener stayed bound after the failed NewHost: %v", err)
 	}
