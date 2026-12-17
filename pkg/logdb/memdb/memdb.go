@@ -301,10 +301,11 @@ func (m *MemDB) applyUpdate(nd *nodeData, u *logdb.Update) {
 	if len(u.Entries) > 0 {
 		firstNew := u.Entries[0].Index
 		var dropped, added uint64
-		for i := range nd.entries {
-			if nd.entries[i].Index >= firstNew {
-				dropped += logdb.EntryMemorySize(&nd.entries[i])
-			}
+		// The retained log is ascending, so only its suffix from firstNew is
+		// discarded: walk back from the tail instead of scanning every entry
+		// on each append.
+		for i := len(nd.entries) - 1; i >= 0 && nd.entries[i].Index >= firstNew; i-- {
+			dropped += logdb.EntryMemorySize(&nd.entries[i])
 		}
 		for i := range u.Entries {
 			added += logdb.EntryMemorySize(&u.Entries[i])
