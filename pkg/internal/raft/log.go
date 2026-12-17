@@ -1149,8 +1149,6 @@ func (l *raftLog) restore(ss proto.Snapshot) {
 // a transient artifact (e.g., stale retransmission after leader change
 // within the same inbox drain batch, or a concurrent term cache miss)
 // and must not be treated as a real conflict.
-//
-//nolint:unparam // Error is always nil but signature kept for consistency with tryAppend
 func (l *raftLog) getConflictIndex(entries []proto.Entry) (uint64, error) {
 	for i := range entries {
 		// Committed entries cannot conflict. The Raft safety property
