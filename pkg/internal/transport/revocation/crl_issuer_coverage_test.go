@@ -217,6 +217,31 @@ func TestCRLIssuerCoverage_OCSPModeUnaffected(t *testing.T) {
 	requireVerdict(t, c, leafB, false, nil)
 }
 
+// TestCRLIssuerCoverage_AnyResponderFailing pins that ModeAny reports
+// ErrNoCRLForIssuer for a verified issuer without a loaded CRL even when the
+// responder fails too (#1495): the missing CRL takes precedence over the OCSP
+// error, so diagnostics name it. A revoked verdict still wins over both.
+func TestCRLIssuerCoverage_AnyResponderFailing(t *testing.T) {
+	skipOCSPUnderFIPS(t, true)
+	caA, caB := newTestCA(t), newTestCA(t)
+	leafB := caB.issueLeaf(t, coverageLeafB)
+	revokedB := caB.issueLeaf(t, coverageRevokedB)
+	dir := t.TempDir()
+	aPath := writeCRLFile(t, dir, "a.crl", caA.createCRL(t))
+	// The responder knows no serial, so every request fails.
+	url := newSerialOCSPResponder(t, map[int64]*testCA{}).URL
+	c := NewChecker(Config{Mode: ModeAny, CRLPaths: []string{aPath}, OCSPResponderURL: url}, caA.cert, caB.cert)
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("ReloadCRLs: %v", err)
+	}
+	requireVerdict(t, c, leafB, false, ErrNoCRLForIssuer)
+	if _, err := c.IsRevoked(leafB); errors.Is(err, ErrOCSPUnavailable) {
+		t.Fatalf("err = %v, want ErrNoCRLForIssuer alone", err)
+	}
+	c.AddRevokedSerial(revokedB.SerialNumber.Text(16))
+	requireVerdict(t, c, revokedB, true, nil)
+}
+
 // TestCRLIssuerCoverage_UnresolvedIssuer pins that a leaf whose issuer is not
 // in the bundle keeps reporting ErrNoIssuerCertificate.
 func TestCRLIssuerCoverage_UnresolvedIssuer(t *testing.T) {
