@@ -51,12 +51,26 @@ type State struct {
 	// LogHoldTerm is the term of the leader's entry at LogHoldIndex. Zero
 	// when not held or when the target is not known yet.
 	LogHoldTerm uint64
-	// LogHoldCause records why the hold was set: 1 the commit index is
-	// above the log, 2 the log is below the acknowledged mark, 3 the data
-	// directory is empty, 4 a leader heartbeat named a commit above the log,
-	// 5 the acknowledged mark is missing. Zero when not held.
+	// LogHoldCause records why the hold was set, one of the LogHoldCause
+	// constants. Zero when not held.
 	LogHoldCause uint64
 }
+
+// LogHoldCause values for State.LogHoldCause. Zero means not held. The values
+// are on disk in the WAL state record, so they never change or get reused.
+const (
+	// LogHoldCauseCommitAboveLog: the commit index is above the log.
+	LogHoldCauseCommitAboveLog uint64 = 1
+	// LogHoldCauseAckMark: the log is below the acknowledged mark.
+	LogHoldCauseAckMark uint64 = 2
+	// LogHoldCauseEmptyDir: the data directory is empty.
+	LogHoldCauseEmptyDir uint64 = 3
+	// LogHoldCauseLeaderHeartbeat: a leader heartbeat named a commit above
+	// the log.
+	LogHoldCauseLeaderHeartbeat uint64 = 4
+	// LogHoldCauseMarkMissing: the acknowledged mark is missing.
+	LogHoldCauseMarkMissing uint64 = 5
+)
 
 // stateSize is the fixed wire format size: 7 uint64 fields = 56 bytes.
 const stateSize = 7 * 8 // 56 bytes
