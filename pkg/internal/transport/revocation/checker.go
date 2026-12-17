@@ -654,8 +654,13 @@ func (c *Checker) reloadLoop() {
 // manual refresh (e.g., from an admin API or signal handler).
 //
 // The reload is all-or-nothing: on ANY per-file failure (read, parse,
-// signature, or expiry) the previous revoked set and hashes are kept and
-// an error is returned. Replacing the full set with a partial one would
+// signature, scope extension, or expiry) the previous revoked set and hashes
+// are kept and an error is returned. The kept set also gains the entries of
+// the CRLs whose signatures verified before the failure (failReload): a
+// signed refusal is definitive, and a failed load at startup must not leave
+// a mode that ignores staleness with no refusals at all. A CRL refused for a
+// scope extension does not stop the load, so the other files' refusals are
+// kept too. Replacing the full set with a partial one would
 // silently un-revoke every certificate listed in the unreadable file — a
 // transiently missing file, permission change, or NFS blip must never
 // widen access. A failed reload also marks the set as stale (see
@@ -677,6 +682,7 @@ func (c *Checker) ReloadCRLs() error {
 	now := time.Now()
 	var reloaded []reloadedCRL
 	var signers []*x509.Certificate
+	var extErr error
 
 	for _, path := range c.cfg.CRLPaths {
 		data, err := os.ReadFile(path)
@@ -684,7 +690,7 @@ func (c *Checker) ReloadCRLs() error {
 			// Stale first, then the diagnostic, contained: a log handler
 			// that panicked or called runtime.Goexit before the mark left
 			// the set current — revocation fail-open.
-			c.markCRLStale()
+			c.failReload(newSet)
 			supervise.LogContained(func() {
 				slog.Warn("CRL file read failed; keeping previous revocation set",
 					"path", path, "error", err)
@@ -698,7 +704,7 @@ func (c *Checker) ReloadCRLs() error {
 		// Parse PEM-encoded CRL blocks.
 		crls, parseErr := parseCRLs(data)
 		if parseErr != nil {
-			c.markCRLStale()
+			c.failReload(newSet)
 			return &CRLParseError{Path: path, Err: parseErr}
 		}
 		// A configured CRL file that yields zero CRL blocks must NOT commit a
@@ -706,7 +712,7 @@ func (c *Checker) ReloadCRLs() error {
 		// (or a truncated file) would otherwise un-revoke everything and mark
 		// the set current, defeating fail-closed enforcement.
 		if len(crls) == 0 {
-			c.markCRLStale()
+			c.failReload(newSet)
 			return &CRLEmptyError{Path: path}
 		}
 
@@ -719,31 +725,39 @@ func (c *Checker) ReloadCRLs() error {
 			// the same way. Every bundle candidate is tried because an
 			// intermediate — not the root — signs the CRL in a two-tier PKI.
 			if len(c.issuerSet()) == 0 && len(c.retainedSet()) == 0 {
-				c.markCRLStale()
+				c.failReload(newSet)
 				return &CRLSignatureError{Path: path, Err: ErrNoIssuerCertificate}
 			}
 			crlIssuer := c.crlIssuerFor(crl)
 			if crlIssuer == nil {
-				c.markCRLStale()
+				c.failReload(newSet)
 				return &CRLSignatureError{Path: path, Err: ErrCRLSignature}
 			}
 			// A critical extension the checker does not handle restricts
 			// what the CRL covers in a way it cannot honour; taking the CRL
 			// as complete for its issuer would pass revoked certificates.
+			// Its entries are still definitive refusals signed by the issuer:
+			// they are kept (#1533), and the other files still load for
+			// theirs, so a mode that consults the revoked set without
+			// regard to staleness (OCSP) never loses a refusal the CRLs
+			// state. The reload then fails and the set goes stale.
 			if oid := unhandledCriticalExtension(crl); oid != "" {
-				c.markCRLStale()
-				return &CRLCriticalExtensionError{Path: path, Extension: oid}
+				addEntries(newSet, issuerScope(crlIssuer), crl)
+				if extErr == nil {
+					extErr = &CRLCriticalExtensionError{Path: path, Extension: oid}
+				}
+				continue
 			}
 			// A post-dated CRL (CA clock skew, or a deliberately future-dated
 			// file) proves nothing about the present, so it is treated the same
 			// as an expired one.
 			if crl.ThisUpdate.IsZero() || now.Add(revocationClockSkew).Before(crl.ThisUpdate) {
-				c.markCRLStale()
+				c.failReload(newSet)
 				return &CRLNotYetValidError{Path: path, ThisUpdate: crl.ThisUpdate}
 			}
 			// A CRL past NextUpdate marks the set stale; the old revoked set is kept.
 			if !crl.NextUpdate.IsZero() && now.After(crl.NextUpdate.Add(revocationClockSkew)) {
-				c.markCRLStale()
+				c.failReload(newSet)
 				return &CRLExpiredError{Path: path, NextUpdate: crl.NextUpdate}
 			}
 			// Scope every entry to the CA that actually signed this CRL: a
@@ -754,10 +768,7 @@ func (c *Checker) ReloadCRLs() error {
 			if !containsCert(signers, crlIssuer) {
 				signers = append(signers, crlIssuer)
 			}
-			for _, entry := range crl.RevokedCertificateEntries {
-				newSet[scopedSerial(scope, entry.SerialNumber.Text(16))] = struct{}{}
-				serialCount++
-			}
+			serialCount += addEntries(newSet, scope, crl)
 		}
 
 		// Log only when content changed, and only once the new set is
@@ -770,6 +781,10 @@ func (c *Checker) ReloadCRLs() error {
 		if !existed || oldHash != hash {
 			reloaded = append(reloaded, reloadedCRL{path: path, serials: serialCount})
 		}
+	}
+	if extErr != nil {
+		c.failReload(newSet)
+		return extErr
 	}
 
 	c.mu.Lock()
@@ -796,11 +811,36 @@ type reloadedCRL struct {
 	serials int
 }
 
-// markCRLStale records that the revoked set no longer reflects a fully successful load.
-func (c *Checker) markCRLStale() {
+// failReload records that the revoked set no longer reflects a fully
+// successful load, and adds to the kept set the entries of partial: the
+// revocations of CRLs whose signatures verified before the reload failed.
+// A listed serial is revoked whatever else the reload found, so keeping it
+// only narrows access; dropping it would let a mode that ignores staleness
+// (OCSP) admit a certificate a signed CRL refuses.
+func (c *Checker) failReload(partial map[string]struct{}) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.crlCurrent = false
-	c.mu.Unlock()
+	if len(partial) == 0 {
+		return
+	}
+	merged := make(map[string]struct{}, len(c.revokedSet)+len(partial))
+	for k := range c.revokedSet {
+		merged[k] = struct{}{}
+	}
+	for k := range partial {
+		merged[k] = struct{}{}
+	}
+	c.revokedSet = merged
+}
+
+// addEntries adds every entry of crl to set under scope and returns how many
+// it added.
+func addEntries(set map[string]struct{}, scope string, crl *x509.RevocationList) int {
+	for _, entry := range crl.RevokedCertificateEntries {
+		set[scopedSerial(scope, entry.SerialNumber.Text(16))] = struct{}{}
+	}
+	return len(crl.RevokedCertificateEntries)
 }
 
 // parseCRLs extracts parsed revocation lists from PEM-encoded CRL data.

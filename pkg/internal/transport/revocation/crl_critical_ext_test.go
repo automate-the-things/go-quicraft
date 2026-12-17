@@ -25,6 +25,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ocsp"
 )
 
 // Extension OIDs and values used to build CRLs the checker must refuse.
@@ -198,4 +200,43 @@ func TestCRLScopeExtension_RefusedWhenNonCritical(t *testing.T) {
 			requireVerdict(t, c, leaf, false, ErrCRLStale)
 		})
 	}
+}
+
+// TestCRLScopeExtensionRefusal_OCSPModeKeepsRefusals pins #1533 finding 2:
+// in OCSP mode with CRL paths configured, a startup load that refuses one
+// CRL for a scope extension keeps the signed refusals of that CRL and of the
+// other files, so a responder's "good" never admits a leaf a loaded CRL
+// lists as revoked.
+func TestCRLScopeExtensionRefusal_OCSPModeKeepsRefusals(t *testing.T) {
+	caA := newTestCA(t)
+	caB := newTestCA(t)
+	leafA := caA.issueLeaf(t, coverageLeafA)
+	revokedA := caA.issueLeaf(t, coverageRevokedA)
+	revokedB := caB.issueLeaf(t, coverageRevokedB)
+
+	server := newRoutingOCSPServer(t, []ocspIssuerRoute{
+		{keyHash: issuerKeyHashOf(t, leafA, caA.cert), ca: caA, status: ocsp.Good},
+		{keyHash: issuerKeyHashOf(t, revokedB, caB.cert), ca: caB, status: ocsp.Good},
+	})
+	defer server.Close()
+
+	dir := t.TempDir()
+	// The refused CRL comes first, so the valid file after it must still load.
+	pathB := writeCRLFile(t, dir, "b.crl", crlWithExtensions(t, caB,
+		[]pkix.Extension{{Id: oidIssuingDistributionPoint, Critical: true, Value: idpOnlyUserCerts}},
+		nil, coverageRevokedB))
+	pathA := writeCRLFile(t, dir, "a.crl", caA.createCRL(t, coverageRevokedA))
+	c := NewChecker(Config{
+		Mode:               ModeOCSP,
+		OCSPResponderURL:   server.URL,
+		OCSPTimeoutSeconds: 5,
+		CRLPaths:           []string{pathB, pathA},
+	}, caA.cert, caB.cert)
+	if err := c.ReloadCRLs(); !errors.Is(err, ErrCRLUnhandledCriticalExtension) {
+		t.Fatalf("ReloadCRLs = %v, want ErrCRLUnhandledCriticalExtension", err)
+	}
+
+	requireVerdict(t, c, revokedA, true, nil)
+	requireVerdict(t, c, revokedB, true, nil)
+	requireVerdict(t, c, leafA, false, nil)
 }
