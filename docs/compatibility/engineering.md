@@ -158,6 +158,11 @@ fatal recovery error (`ErrUnknownPayloadType`), because a stale layout would
 otherwise decode into plausible garbage. The ladder covers what is inside a
 chunk; the chunk framing is the `WALFORMAT` marker's job.
 
+A layout change before v1.0.0 retires the old byte with no dual read, with one
+exception: the rc.2 state record (`0x0d`) is dual-read, as a state that is not
+held, because the on-disk guarantee starts at rc.2 and a directory rc.2 wrote
+must keep opening.
+
 | Byte | Constant | Status on replay |
 |---|---|---|
 | `0x01` | retired | fatal: entry format without session fields |
