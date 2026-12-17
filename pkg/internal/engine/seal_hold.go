@@ -90,6 +90,12 @@ func (w *commitWorker) isSealedSaveErr(err error) bool {
 // (pkg/logdb/internal/hardstate) implements it. The batch is settled as a
 // sealed one is (holdSealedBatch): each update is written alone, the refused
 // shard fails and the rest are saved.
+//
+// A LogDB, and any wrapper of one, MUST name every shard a batch error
+// refuses through RefusedShard on an error in that error's Unwrap tree, or
+// on the error its own As fills a shardRefusal target with. A refusal it exposes otherwise, such as through an
+// As that fills only a target of a concrete type, names no shard to the
+// engine: that shard is written again on its own.
 type shardRefusal interface {
 	RefusedShard() uint64
 }
@@ -102,8 +108,8 @@ func isShardRefusal(err error) bool {
 
 // refusalFor returns the shard refusal in err's tree that names shardID.
 //
-// A LogDB names a refused shard on two paths only (docs/SPEC.md, row
-// lost-log-replica): an error in the Unwrap tree that implements
+// A LogDB names a refused shard on two paths only (the shardRefusal
+// contract): an error in the Unwrap tree that implements
 // RefusedShard, or the error an error's own As method fills a shardRefusal
 // target with. A refusal reached any other way, such as an As method that
 // fills only a target of a concrete type, is not seen, and an As method that

@@ -952,8 +952,7 @@ func TestShardRefusal_SingleSaveWrapperOwnCause(t *testing.T) {
 
 // concreteAsRefusal exposes the refusal of shard through its own As method
 // to a *testRefusal target only: it fills no shardRefusal target and is no
-// shardRefusal itself. As the LogDB contract requires (docs/SPEC.md, row
-// lost-log-replica), the refusal is in its Unwrap tree too.
+// shardRefusal itself. As the shardRefusal contract requires, the refusal is in its Unwrap tree too.
 type concreteAsRefusal struct{ shard uint64 }
 
 func (e *concreteAsRefusal) Error() string { return "test: concrete-as refusal" }
@@ -1135,4 +1134,72 @@ func TestShardRefusal_DiagnosticAsCauseKept(t *testing.T) {
 		t.Fatalf("shard 1 failed with %v, want its kind and diagnostic", calls[0].err)
 	}
 	assertShardSaved(t, db.testLogDB, 2)
+}
+
+// concreteAsLogDB refuses every batch that carries shard 1 with a wrapper
+// that names shard 1 and joins a child whose As exposes shard 2's refusal
+// to a concrete target, and whose Unwrap tree holds it as the LogDB
+// contract requires.
+type concreteAsLogDB struct {
+	*testLogDB
+	// shard2Calls counts the SaveState calls that carry shard 2.
+	shard2Calls atomic.Int32
+}
+
+func (db *concreteAsLogDB) SaveState(updates []logdb.Update) error {
+	for _, u := range updates {
+		if u.ShardID == 2 {
+			db.shard2Calls.Add(1)
+		}
+	}
+	for _, u := range updates {
+		if u.ShardID == 1 {
+			return fmt.Errorf("store: %w", &namingJoin{shard: 1, errs: []error{errTestRefusalKind, &concreteAsRefusal{shard: 2}}})
+		}
+	}
+	return db.testLogDB.SaveState(updates)
+}
+
+// A batch refused by a wrapper that names shard 1 and exposes shard 2's
+// refusal through a concrete-type As and its Unwrap tree (#1606): shard 2
+// fails with its own refusal and is not submitted again, shard 1's cause
+// never yields shard 2's refusal, and shard 3 is saved.
+func TestShardRefusal_ConcreteAsNotResubmitted(t *testing.T) {
+	db := &concreteAsLogDB{testLogDB: newTestLogDB()}
+	w := newRealWALWorker(t, db, nil)
+	shards := []uint64{1, 2, 3}
+	nodes := make([]*Node, 0, len(shards))
+	updates := make([]proto.Update, 0, len(shards))
+	for _, id := range shards {
+		n, u := newLeaderNode(t, id)
+		nodes = append(nodes, n)
+		updates = append(updates, u)
+	}
+
+	w.process(nodes, updates)
+
+	for i, id := range shards {
+		if want := id != 3; nodes[i].IsFailed() != want {
+			t.Fatalf("shard %d failed=%v, want %v", id, nodes[i].IsFailed(), want)
+		}
+	}
+	if n := db.shard2Calls.Load(); n != 1 {
+		t.Fatalf("shard 2 submitted %d time(s), want only in the refused batch", n)
+	}
+	w.cb.mu.Lock()
+	calls := append([]shardFailedCall(nil), w.cb.shardFailedCalls...)
+	w.cb.mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("failed shards %v, want shards 1 and 2", calls)
+	}
+	for _, c := range calls {
+		var r shardRefusal
+		if !errors.As(c.err, &r) || r.RefusedShard() != c.shardID {
+			t.Fatalf("shard %d failed with %v, want a refusal naming it", c.shardID, c.err)
+		}
+		if c.shardID == 1 {
+			assertNoAsRefusalOf(t, c.err, 2)
+		}
+	}
+	assertShardSaved(t, db.testLogDB, 3)
 }
