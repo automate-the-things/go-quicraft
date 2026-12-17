@@ -2660,6 +2660,7 @@ type ShardInfo struct {
     LastApplied          uint64            `json:"last_applied"`
     ConfigChangeIndex    uint64            `json:"config_change_index"`
     Paused               bool              `json:"paused"`
+    LogMemory            uint64            `json:"log_memory"`
     Replicas             []ReplicaProgress `json:"replicas,omitempty"`
 }
 ```
