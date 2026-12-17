@@ -124,3 +124,45 @@ func TestLogMemory_MatchesHeldEntries(t *testing.T) {
 		check("reopen after remove")
 	})
 }
+
+
+// TestLogMemory_TotalSpansWALPartitions writes under shard IDs that waldb
+// places in different WAL partitions (shardID % 16), so TotalLogMemory must
+// sum every partition's figure, before and after the segments are replayed.
+func TestLogMemory_TotalSpansWALPartitions(t *testing.T) {
+	type replica struct{ shardID, replicaID uint64 }
+	// 7, 8 and 13 fall in partitions 7, 8 and 13 of waldb's 16.
+	replicas := []replica{{7, 1}, {8, 1}, {13, 2}}
+	forEachReopenableBackend(t, func(t *testing.T, r *reopener) {
+		check := func(step string) {
+			t.Helper()
+			rep, ok := r.DB().(logdb.LogMemoryReporter)
+			if !ok {
+				t.Fatalf("%T does not implement logdb.LogMemoryReporter", r.DB())
+			}
+			var total uint64
+			for _, rp := range replicas {
+				want := heldEntryBytes(t, r.DB(), rp.shardID, rp.replicaID)
+				if want == 0 {
+					t.Fatalf("%s: shard %d holds no entries", step, rp.shardID)
+				}
+				total += want
+				if got := rep.LogMemory(rp.shardID, rp.replicaID); got != want {
+					t.Fatalf("%s: LogMemory(%d, %d) = %d, want %d",
+						step, rp.shardID, rp.replicaID, got, want)
+				}
+			}
+			if got := rep.TotalLogMemory(); got != total {
+				t.Fatalf("%s: TotalLogMemory = %d, want %d (sum over partitions)", step, got, total)
+			}
+		}
+
+		for i, rp := range replicas {
+			saveSized(t, r.DB(), rp.shardID, rp.replicaID, 1, uint64(3+i), 1, 40*(i+1))
+		}
+		check("append")
+
+		r.Reopen(t)
+		check("reopen")
+	})
+}
