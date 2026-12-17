@@ -13,6 +13,7 @@
 //	GET  /all          a linearizable read of the whole state, as JSON
 //	GET  /snap         this process's snapshot record, as JSON
 //	POST /snapshot     requests a snapshot and answers its index
+//	GET  /term         this replica's view of the leader and term, as JSON
 //	GET  /version      the commit this binary was built from (buildRef)
 //
 // SIGTERM closes the Host and exits 0; the harness SIGKILLs it otherwise.
@@ -81,6 +82,10 @@ type spec struct {
 	Encrypted     bool
 	SealedKeyFile string
 	Passphrase    string
+	// Isolated starts the host without a transport: the replica neither
+	// sends to nor hears from a peer, so what it serves through /local it
+	// recovered from its own directories, and no peer sees its campaigns.
+	Isolated bool
 }
 
 // snapStatus is the process's snapshot record: the index of its latest
@@ -139,18 +144,24 @@ func main() {
 			OnLogDBCompacted:  func(i config.EventShardInfo) { compacted.Store(i.Index) },
 		},
 	}
-	opt := quicraft.WithoutEncryption()
+	opts := []quicraft.HostOption{quicraft.WithoutEncryption()}
 	if sp.Encrypted {
 		b, err := openBarrier(sp)
 		if err != nil {
 			die("barrier: %v", err)
 		}
-		opt = quicraft.WithBarrier(b)
+		opts[0] = quicraft.WithBarrier(b)
 	}
-	h, err := quicraft.NewHost(cfg, opt)
+	if sp.Isolated {
+		opts = append(opts, quicraft.WithoutTransport())
+	}
+	h, err := quicraft.NewHost(cfg, opts...)
 	if err != nil {
 		die("NewHost: %v", err)
 	}
+	// The harness SIGKILLs a replica on this line to interrupt its recovery
+	// after the host has opened its WAL and directories.
+	checkpoint("host-open")
 	sc := config.Config{
 		ShardID:      shardID,
 		ReplicaID:    sp.ReplicaID,
@@ -164,6 +175,7 @@ func main() {
 	if err := h.StartShard(sp.Members, false, sm.NewCreateFunc(newKV), sc); err != nil {
 		die("StartShard: %v", err)
 	}
+	checkpoint("shard-started")
 
 	// The harness is the only client: a replica it left behind exits.
 	parent := os.Getppid()
@@ -191,6 +203,12 @@ func main() {
 	}
 	srv := &http.Server{Handler: handler(h), ReadHeaderTimeout: 5 * time.Second}
 	die("serve: %v", srv.Serve(ln))
+}
+
+// checkpoint reports a step of the start-up to the harness, which reads the
+// replica's log for it.
+func checkpoint(name string) {
+	fmt.Fprintf(os.Stderr, "upgrade node: checkpoint %s\n", name)
 }
 
 // loadMTLS reads the replica's CA, certificate and key files.
@@ -286,6 +304,13 @@ func writeSealed(path string, k *seal.SealedRootKey) error {
 	return errors.Join(d.Sync(), d.Close())
 }
 
+// termStatus is the GET /term answer.
+type termStatus struct {
+	Leader uint64
+	Term   uint64
+	Valid  bool
+}
+
 func handler(h *quicraft.Host) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /put", func(w http.ResponseWriter, r *http.Request) {
@@ -302,6 +327,27 @@ func handler(h *quicraft.Host) http.Handler {
 	})
 	mux.HandleFunc("GET /get", func(w http.ResponseWriter, r *http.Request) {
 		out, err := proposer.TryReadWith(proposer.Pinned(h), shardID, r.URL.Query().Get("k"), nodeOpTimeout, quicraft.Temporary)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		res, ok := out.(lookupResult)
+		if !ok {
+			http.Error(w, fmt.Sprintf("read answered %T", out), http.StatusInternalServerError)
+			return
+		}
+		if !res.Found {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(res.Value))
+	})
+	// /local reads the replica's own state machine, without a leader or a
+	// quorum: on an isolated replica, only what it recovered locally.
+	mux.HandleFunc("GET /local", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), nodeOpTimeout)
+		defer cancel()
+		out, err := h.StaleRead(ctx, shardID, r.URL.Query().Get("k"))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
@@ -348,6 +394,15 @@ func handler(h *quicraft.Host) http.Handler {
 			return
 		}
 		_, _ = w.Write([]byte(strconv.FormatUint(idx, 10)))
+	})
+	// /term is the replica's own view of the shard's leader and term.
+	mux.HandleFunc("GET /term", func(w http.ResponseWriter, _ *http.Request) {
+		leader, term, valid, err := h.LeaderIDAndTerm(shardID)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		writeJSON(w, termStatus{Leader: leader, Term: term, Valid: valid})
 	})
 	mux.HandleFunc("GET /version", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(buildRef))

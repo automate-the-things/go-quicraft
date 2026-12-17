@@ -16,6 +16,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -1047,20 +1048,19 @@ func (w *stepWorker) drainAndHandleProposals(shardID uint64, node *Node) {
 		Origin:  proto.OriginLocal,
 	})
 	if err != nil {
-		// Raft validates the whole batch before appending any of it, so
-		// the refusal is definite. Notify the host so it can complete
-		// pending proposals with the error instead of leaving callers
-		// blocked until their context deadline.
-		w.inFlight.handed = false
+		// The refusal is definite: raft refused the batch, or the entries
+		// named by a *raft.ProposalEntriesRefusedError, before appending
+		// them. Notify the host so it can complete those proposals with the
+		// error instead of leaving callers blocked until their context
+		// deadline. Entries raft appended stay handed off.
+		w.inFlight.handed = proposalsPartlyAppended(batch, err)
 		slog.Warn("batched proposal failed",
 			"shard_id", shardID,
 			"replica_id", node.ReplicaID(),
 			"num_entries", len(batch),
 			"error", err,
 		)
-		if w.callback != nil {
-			w.callback.OnProposalRejected(shardID, batch, err)
-		}
+		w.rejectRefusedProposals(shardID, batch, err)
 	}
 	w.inFlight = stepInFlight{}
 	// Observability last, outside the window: user code that exits
@@ -1633,10 +1633,10 @@ func (w *stepWorker) runCommitPendingPhase2(shardID uint64, node *Node, otherMsg
 	// Notify the host so it can complete pending proposals with the error
 	// instead of leaving callers blocked. Fired first among the post-unlock
 	// callbacks, preserving the order the locked version had. The refusal is
-	// definite: raft refused the batch before appending it, or the closed
-	// queue refused the hand-off.
-	if proposeErr != nil && w.callback != nil {
-		w.callback.OnProposalRejected(shardID, w.commitProposeBuf, proposeErr)
+	// definite: raft refused the batch, or the entries it names, before
+	// appending them, or the closed queue refused the hand-off.
+	if proposeErr != nil {
+		w.rejectRefusedProposals(shardID, w.commitProposeBuf, proposeErr)
 	}
 	// The proposals are raft's, or refused; the further read states and the
 	// refused reads are in flight until delivered below.
@@ -1803,9 +1803,10 @@ func (w *stepWorker) commitPendingPhase2Locked(
 				Entries: w.commitProposeBuf,
 				Origin:  proto.OriginLocal,
 			}); err != nil {
-				// Raft validates the whole batch before appending any of
-				// it, so the refusal is definite.
-				w.inFlight.handed = false
+				// The refusal is definite for every entry it names (see
+				// rejectRefusedProposals); entries raft appended stay
+				// handed off.
+				w.inFlight.handed = proposalsPartlyAppended(w.commitProposeBuf, err)
 				slog.Warn("batched proposal failed (commitPending)",
 					"shard_id", shardID,
 					"replica_id", node.ReplicaID(),
@@ -1944,6 +1945,33 @@ type stepInFlight struct {
 	readKeys []uint64
 	// readStates were taken from the Peer and not yet delivered.
 	readStates []proto.ReadyToRead
+}
+
+// proposalsPartlyAppended reports whether raft appended some of batch despite
+// refusing the Propose with err: a *raft.ProposalEntriesRefusedError naming
+// fewer entries than the batch holds. Any other error refused the whole batch.
+func proposalsPartlyAppended(batch []proto.Entry, err error) bool {
+	var refused *raft.ProposalEntriesRefusedError
+	return errors.As(err, &refused) && len(refused.Refused) < len(batch)
+}
+
+// rejectRefusedProposals completes, through OnProposalRejected, the local
+// proposals of batch that raft refused with err. A
+// *raft.ProposalEntriesRefusedError names the entries the leader refused
+// alone (the rest were appended and complete as they apply), and each is
+// completed with its own refusal; any other error refused the whole batch.
+func (w *stepWorker) rejectRefusedProposals(shardID uint64, batch []proto.Entry, err error) {
+	if w.callback == nil {
+		return
+	}
+	var refused *raft.ProposalEntriesRefusedError
+	if !errors.As(err, &refused) {
+		w.callback.OnProposalRejected(shardID, batch, err)
+		return
+	}
+	for i := range refused.Refused {
+		w.callback.OnProposalRejected(shardID, []proto.Entry{refused.Refused[i].Entry}, refused.Refused[i].Err)
+	}
 }
 
 // settleInFlight resolves what an abnormal exit left in w.inFlight, so none
