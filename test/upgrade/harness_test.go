@@ -397,7 +397,7 @@ func (h *harness) startIsolated(r *replica, b build) {
 	h.startSpec(r, b, r.isolatedSpecPath, ", isolated from its peers")
 }
 
-// startSpec starts r's node program of build b on the spec at specPath.
+// startSpec starts r's node program of build b, handing it the spec at specPath on stdin.
 func (h *harness) startSpec(r *replica, b build, specPath, how string) {
 	h.t.Helper()
 	logFile, err := os.OpenFile(r.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -409,8 +409,14 @@ func (h *harness) startSpec(r *replica, b build, specPath, how string) {
 		logFile.Close()
 		h.t.Fatalf("stat replica log: %v", err)
 	}
+	spec, err := os.ReadFile(specPath)
+	if err != nil {
+		logFile.Close()
+		h.t.Fatalf("read replica spec: %v", err)
+	}
 	fmt.Fprintf(logFile, "=== harness: start on the %s build (%s)%s\n", b.name, b.ref, how)
-	cmd := exec.CommandContext(h.t.Context(), b.bin, specPath)
+	cmd := exec.CommandContext(h.t.Context(), b.bin)
+	cmd.Stdin = bytes.NewReader(spec)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	p, err := startProc(cmd, logFile)
 	if err != nil {

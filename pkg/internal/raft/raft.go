@@ -601,9 +601,11 @@ type raft struct {
 	// onCampaign is called when an election starts. Set by Peer. Nil-safe.
 	onCampaign func(shardID, replicaID, term uint64)
 
-	// resolveStaleConfig folds the committed configuration tail this replica
-	// recovered with into the membership and reports whether the configuration
-	// is now current. Set by NewPeer; see Peer.staleConfigThrough.
+	// resolveStaleConfig folds the committed configuration up to the commit
+	// index, builds the campaign view from the changes the log proves
+	// committed above it, and reports whether this replica may campaign. It
+	// never raises the commit index. Set by NewPeer; see
+	// Peer.resolveStaleStartupConfig.
 	//
 	// It is NIL on a bare raft, which is the correct answer there rather than a
 	// missing check: membership under config-in-log is owned by the Peer, and a
@@ -1505,13 +1507,20 @@ func stepFollower(r *raft, msg proto.Message) error {
 		return r.handleReadIndexResp(msg)
 	case proto.Propose:
 		// Checked before the no-leader refusal so the binding is consumed
-		// either way, and before forwarding, which would drop it.
-		if r.takeBoundConfigChanges(msg.Entries) {
-			return ErrBoundConfigChangeNotLeader
-		}
+		// either way, and before forwarding, which would drop it. A bound
+		// change is refused for its own entry; the others go on.
+		var notLeader error
 		if r.leaderID == noLeader {
-			return &NotLeaderError{LeaderID: 0}
+			notLeader = &NotLeaderError{LeaderID: 0}
 		}
+		entries, refused := r.refuseBoundConfigChanges(msg.Entries, notLeader)
+		if refused != nil && len(entries) == 0 {
+			return refused
+		}
+		if notLeader != nil {
+			return notLeader
+		}
+		msg.Entries = entries
 		// Client activity: exit quiesce so the election timer runs at
 		// normal speed while proposals are in flight.
 		r.recordActivity()
@@ -1533,13 +1542,16 @@ func stepFollower(r *raft, msg proto.Message) error {
 		// own iteration. The entry structs are copied; Cmd is shared, which is safe
 		// because the queue only ever overwrites the Entry structs it owns and
 		// never mutates the caller's command bytes.
-		if len(msg.Entries) > 0 {
+		if len(msg.Entries) > 0 && refused == nil {
 			forwarded := make([]proto.Entry, len(msg.Entries))
 			copy(forwarded, msg.Entries)
 			msg.Entries = forwarded
 		}
 		msg.To = r.leaderID
 		r.send(msg)
+		if refused != nil {
+			return refused
+		}
 		return nil
 	default:
 		return nil
@@ -1593,8 +1605,11 @@ func stepCandidate(r *raft, msg proto.Message) error {
 		r.stepDownToFollower(msg)
 		return r.handleSnapshot(msg)
 	case proto.Propose, proto.ReadIndex:
-		if msg.Type == proto.Propose && r.takeBoundConfigChanges(msg.Entries) {
-			return ErrBoundConfigChangeNotLeader
+		if msg.Type == proto.Propose {
+			notLeader := &NotLeaderError{LeaderID: 0}
+			if _, refused := r.refuseBoundConfigChanges(msg.Entries, notLeader); refused != nil {
+				return refused
+			}
 		}
 		// A campaigning replica knows no leader, so it refuses both client
 		// request types the way handleFollowerReadIndex and stepFollower's
@@ -2518,10 +2533,13 @@ var proposableEntryTypes = map[uint64]struct{}{
 }
 
 // RefusedEntry is one entry of a proposal batch the leader refused alone,
-// with the reason: ErrReservedEntryType or ErrEntryTooLarge.
+// with the reason: ErrReservedEntryType, ErrEntryTooLarge,
+// ErrPendingConfigChange or the membership change's validation error.
 type RefusedEntry struct {
 	Entry proto.Entry
-	Err   error
+	// Pos is the entry's position in the proposed batch.
+	Pos int
+	Err error
 }
 
 // ProposalEntriesRefusedError reports the entries of a proposal batch the
@@ -2561,10 +2579,11 @@ func (e *ProposalEntriesRefusedError) Unwrap() []error {
 // (EntryCompressFlag) are the leader's to set after this check, never the
 // proposer's. An application payload is held to the shard's effective
 // limit, the bound the host applies to a local proposal, so a forwarded
-// proposal is validated as a local one is. A membership change is not: its
-// encoding is bounded by its own field limits, which
-// validateProposedConfigChange enforces, and an application limit must not
-// make membership changes impossible.
+// proposal is validated as a local one is. A membership change the decoder
+// consumes whole is not: its encoding is bounded by its own field limits,
+// which validateProposedConfigChange enforces, and an application limit
+// must not make membership changes impossible. One with bytes past the
+// decoded change is held to the limit (see wholeConfigChange).
 func (r *raft) proposedEntryError(e *proto.Entry) error {
 	if e.Type&^proto.EntryTypeMask != 0 {
 		return ErrReservedEntryType
@@ -2572,10 +2591,23 @@ func (r *raft) proposedEntryError(e *proto.Entry) error {
 	if _, ok := proposableEntryTypes[e.Type]; !ok {
 		return ErrReservedEntryType
 	}
-	if e.Type != proto.EntryConfigChange && uint64(len(e.Cmd)) > r.maxProposalPayload {
+	if uint64(len(e.Cmd)) > r.maxProposalPayload && !wholeConfigChange(e) {
 		return ErrEntryTooLarge
 	}
 	return nil
+}
+
+// wholeConfigChange reports whether e is a membership change whose command
+// the propose-time decoder consumes entirely. Only such a change is exempt
+// from the application payload limit: its fields are bounded, and bytes past
+// the decoded change would otherwise enter the log unchecked.
+func wholeConfigChange(e *proto.Entry) bool {
+	if e.Type != proto.EntryConfigChange {
+		return false
+	}
+	var cc proto.ConfigChange
+	n, err := cc.UnmarshalFrom(e.Cmd)
+	return err == nil && n == len(e.Cmd)
 }
 
 // handleLeaderPropose handles a proposal on the leader.
@@ -2596,6 +2628,23 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 		return proto.ErrLogIndexOutOfRange
 	}
 
+	// Re-evaluate the arming becomeLeader did. It is a CONSERVATIVE bound
+	// (see raftLog.confChangeIndex): on a restart every recovered entry is
+	// assumed to be a possible unapplied config change, and that assumption
+	// has to be released as the tail is applied — otherwise a leader elected
+	// straight after a restart would reject every membership change for the
+	// whole term. Re-reading the bound is O(1), so this runs unconditionally.
+	//
+	// UNCONDITIONALLY, not `if r.pendingConfigChange` — the guarded form could
+	// only ever RELAX the flag, never restore it. Peer.Commit clears the flag
+	// for every committed EntryConfigChange it applies without asking whether a
+	// LATER config change is still unapplied, so a catch-up batch containing an
+	// earlier change cleared it while one was genuinely outstanding, and nothing
+	// repaired it. The bound (confChangeIndex > processed) is a complete
+	// standalone test, raised by l.append on both the propose and the
+	// follower-append path; the boolean only ever contributed false negatives.
+	r.pendingConfigChange = r.hasConfigChangeToApply()
+
 	// Sanitize each entry before any state mutation. The leader assigns
 	// Term/Index but never inspected Type, so a follower-forwarded wire Propose
 	// could smuggle a reserved type into the log: an injected
@@ -2610,15 +2659,41 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	// is left as it was), and the refusal names the refused entries so a
 	// local proposer is completed with its own error. A forwarded proposer
 	// is not told: there is no reply message, and its caller sees its deadline.
+	//
+	// A membership change is refused the same way. Per PhD thesis 4.1 one
+	// change is in flight at a time: a change while one is pending, or a
+	// second change in the batch, is refused with ErrPendingConfigChange, and
+	// a change that fails membership validation with its own error. The
+	// Host API pre-validates on the node the client contacted, but a
+	// follower-forwarded Propose reaches this leader with no validation at
+	// all, and a differently-configured contact node may have validated
+	// against a laxer policy. This is the last gate before the change enters
+	// the log; the committed-replay path never re-checks (determinism), so
+	// anything admitted here is applied shard-wide. pendingConfigChange is
+	// armed only after the whole batch is judged, so a refused batch never
+	// leaves it stuck true.
 	entries := msg.Entries
 	var refused *ProposalEntriesRefusedError
+	foundCC := false
 	for i := range msg.Entries {
-		if err := r.proposedEntryError(&msg.Entries[i]); err != nil {
+		err := r.proposedEntryError(&msg.Entries[i])
+		if err == nil && msg.Entries[i].Type == proto.EntryConfigChange {
+			switch {
+			case r.pendingConfigChange || foundCC:
+				err = ErrPendingConfigChange
+			default:
+				err = r.validateProposedConfigChange(msg.Entries[i].Key, msg.Entries[i].Cmd)
+			}
+			if err == nil {
+				foundCC = true
+			}
+		}
+		if err != nil {
 			if refused == nil {
 				refused = &ProposalEntriesRefusedError{}
 				entries = append(make([]proto.Entry, 0, len(msg.Entries)-1), msg.Entries[:i]...)
 			}
-			refused.Refused = append(refused.Refused, RefusedEntry{Entry: msg.Entries[i], Err: err})
+			refused.Refused = append(refused.Refused, RefusedEntry{Entry: msg.Entries[i], Pos: i, Err: err})
 			continue
 		}
 		if refused != nil {
@@ -2640,48 +2715,6 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 
 	r.recordActivity()
 
-	// Re-evaluate the arming becomeLeader did. It is a CONSERVATIVE bound
-	// (see raftLog.confChangeIndex): on a restart every recovered entry is
-	// assumed to be a possible unapplied config change, and that assumption
-	// has to be released as the tail is applied — otherwise a leader elected
-	// straight after a restart would reject every membership change for the
-	// whole term. Re-reading the bound is O(1), so this runs unconditionally.
-	//
-	// UNCONDITIONALLY, not `if r.pendingConfigChange` — the guarded form could
-	// only ever RELAX the flag, never restore it. Peer.Commit clears the flag
-	// for every committed EntryConfigChange it applies without asking whether a
-	// LATER config change is still unapplied, so a catch-up batch containing an
-	// earlier change cleared it while one was genuinely outstanding, and nothing
-	// repaired it. The bound (confChangeIndex > processed) is a complete
-	// standalone test, raised by l.append on both the propose and the
-	// follower-append path; the boolean only ever contributed false negatives.
-	r.pendingConfigChange = r.hasConfigChangeToApply()
-
-	// Per PhD thesis 4.1: reject config change if one is already pending.
-	// Validate the entire batch before mutating state. If a batch contains
-	// two config changes, the first would set pendingConfigChange=true and
-	// the second would trigger rejection. Without this two-pass approach,
-	// the rejected batch would leave pendingConfigChange permanently stuck
-	// true, blocking all future config change proposals on this leader.
-	foundCC := false
-	for i := range entries {
-		if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
-			if r.pendingConfigChange || foundCC {
-				return ErrPendingConfigChange
-			}
-			// Leader-side membership validation before append. The Host API
-			// pre-validates on the node the client contacted, but a
-			// follower-forwarded Propose reaches this leader with no validation
-			// at all, and a differently-configured contact node may have
-			// validated against a laxer policy. This is the last gate before the
-			// change enters the log; the committed-replay path never re-checks
-			// (determinism), so anything admitted here is applied shard-wide.
-			if err := r.validateProposedConfigChange(entries[i].Key, entries[i].Cmd); err != nil {
-				return err
-			}
-			foundCC = true
-		}
-	}
 	// All entries validated — safe to mutate state.
 	if foundCC {
 		r.pendingConfigChange = true
@@ -2738,11 +2771,25 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 // client nothing: it never produces bytes that do not decode.
 func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) error {
 	var cc proto.ConfigChange
-	if _, err := cc.UnmarshalFrom(cmd); err != nil {
+	n, err := cc.UnmarshalFrom(cmd)
+	if err != nil {
 		slog.Warn("rejected config change with an undecodable payload at propose time",
 			"shard", r.shardID,
 			"replica", r.replicaID,
 			"error", err,
+		)
+		return ErrConfigChangeUnmarshal
+	}
+	// The whole command must be the encoding. proposedEntryError exempts a
+	// membership change from the application payload limit because its
+	// fields are bounded, and Raft appends the entire Cmd: bytes past the
+	// decoded change would enter the log unchecked, up to the wire ceiling.
+	if n != len(cmd) {
+		slog.Warn("rejected config change with trailing bytes at propose time",
+			"shard", r.shardID,
+			"replica", r.replicaID,
+			"decoded", n,
+			"length", len(cmd),
 		)
 		return ErrConfigChangeUnmarshal
 	}
@@ -2766,22 +2813,64 @@ func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) error {
 var ErrBoundConfigChangeNotLeader = fmt.Errorf("%w: bound config change proposed on a replica that is not the leader", ErrStaleConfigChange)
 
 // takeBoundConfigChanges consumes the binding of every bound config change
-// entry in entries (see takeBoundConfigChange) and reports whether any was
-// bound. A binding is kept while its entry can still reach the leader's
+// entry in entries (see takeBoundConfigChange). A binding is kept while its entry can still reach the leader's
 // validation, so every path on which a taken entry is NOT validated -- a
 // refused Propose, or one this replica would forward -- consumes it here.
-func (r *raft) takeBoundConfigChanges(entries []proto.Entry) bool {
+func (r *raft) takeBoundConfigChanges(entries []proto.Entry) {
 	if r.takeBoundConfigChange == nil {
-		return false
+		return
 	}
-	found := false
 	for i := range entries {
-		if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange &&
-			entries[i].Key != 0 && r.takeBoundConfigChange(entries[i].Key) {
-			found = true
+		if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange && entries[i].Key != 0 {
+			r.takeBoundConfigChange(entries[i].Key)
 		}
 	}
-	return found
+}
+
+// refuseBoundConfigChanges consumes the binding of every bound config change
+// in entries, as takeBoundConfigChanges does, and refuses each such entry
+// alone with ErrBoundConfigChangeNotLeader: a non-leader must not forward
+// it, but its neighbours in the batch are independent proposals. It returns
+// the entries left to forward, in order, and the refusal, nil when none was
+// bound. With rest non-nil (no leader to forward to) and an entry bound,
+// every other entry is refused too, with rest, so each proposer is told
+// its own reason. The left entries are a fresh slice when any was refused.
+func (r *raft) refuseBoundConfigChanges(entries []proto.Entry, rest error) ([]proto.Entry, *ProposalEntriesRefusedError) {
+	if r.takeBoundConfigChange == nil {
+		return entries, nil
+	}
+	var refused *ProposalEntriesRefusedError
+	left := entries
+	for i := range entries {
+		e := &entries[i]
+		if e.Type&proto.EntryTypeMask == proto.EntryConfigChange &&
+			e.Key != 0 && r.takeBoundConfigChange(e.Key) {
+			if refused == nil {
+				refused = &ProposalEntriesRefusedError{}
+				left = append(make([]proto.Entry, 0, len(entries)-1), entries[:i]...)
+			}
+			refused.Refused = append(refused.Refused, RefusedEntry{Entry: *e, Pos: i, Err: ErrBoundConfigChangeNotLeader})
+			continue
+		}
+		if refused != nil {
+			left = append(left, *e)
+		}
+	}
+	if refused == nil || rest == nil {
+		return left, refused
+	}
+	all := make([]RefusedEntry, 0, len(entries))
+	next := 0
+	for i := range entries {
+		if next < len(refused.Refused) && refused.Refused[next].Pos == i {
+			all = append(all, refused.Refused[next])
+			next++
+			continue
+		}
+		all = append(all, RefusedEntry{Entry: entries[i], Pos: i, Err: rest})
+	}
+	refused.Refused = all
+	return nil, refused
 }
 
 // validateConfigChangePolicy enforces this node's WitnessConfig policy
@@ -3821,26 +3910,36 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 // Snapshot handling
 // --------------------------------------------------------------------------
 
-// snapshotVotingBitCount returns how many ReadIndex ackBits positions the given
-// membership would consume on this replica. It deliberately mirrors the
-// arithmetic of rebuildRemotesFromMembership followed by rebuildReplicaToBit —
-// remotes are Addresses minus self, witnesses are Witnesses minus self, plus
-// one bit for self — rather than counting the maps directly, because the two
-// differ whenever the snapshot names a configuration this replica is not in,
-// and it is rebuildReplicaToBit's count that has to be bounded. Observers are
-// excluded for the same reason they are there: they get no bit.
-func snapshotVotingBitCount(m proto.Membership, self uint64) int {
-	// Self always occupies bit 0, whether or not the membership lists it.
-	count := 1
-	for id := range m.Addresses {
+// votingBitsFor returns how many ReadIndex ackBits positions a membership with
+// the given voters, witnesses and observers occupies on replica self, counted
+// before the raft maps are rebuilt from it: every voter and witness other than
+// self, plus self's own bit when it holds a vote (selfHoldsVotingBit). The role
+// is the one checkSelfRole derives: a listed observer holds no bit, a listed
+// voter or witness holds one, and a replica the membership does not list keeps
+// its current role, selfObserver. An observer of a full 64-voter shard
+// therefore occupies no position, whether the membership arrives in a
+// snapshot (handleSnapshot) or as an applied configuration
+// (Peer.membershipVotingBitCount).
+func votingBitsFor(addresses, witnesses, observers map[uint64]string, self uint64, selfObserver bool) int {
+	count := 0
+	for id := range addresses {
 		if id != self {
 			count++
 		}
 	}
-	for id := range m.Witnesses {
+	for id := range witnesses {
 		if id != self {
 			count++
 		}
+	}
+	_, listedVoter := addresses[self]
+	_, listedWitness := witnesses[self]
+	_, listedObserver := observers[self]
+	if listedVoter || listedWitness || listedObserver {
+		selfObserver = listedObserver
+	}
+	if !selfObserver {
+		count++
 	}
 	return count
 }
@@ -3931,7 +4030,8 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 			"error", err)
 		return err
 	}
-	if bits := snapshotVotingBitCount(msg.Snapshot.Membership, r.replicaID); bits > maxVotingMembers {
+	if bits := votingBitsFor(msg.Snapshot.Membership.Addresses, msg.Snapshot.Membership.Witnesses,
+		msg.Snapshot.Membership.Observers, r.replicaID, r.isObserver); bits > maxVotingMembers {
 		slog.Error("dropped install snapshot naming more voting members than the ReadIndex ackBits word can address",
 			"shard", r.shardID,
 			"replica", r.replicaID,
@@ -5387,13 +5487,27 @@ func (r *raft) invalidateLease() {
 }
 
 // votingBitCount returns how many ReadIndex ackBits positions this replica's
-// CURRENT voting set occupies: every remote, every witness, and self, which is
-// seated at bit 0 whether or not the configuration lists this replica.
+// CURRENT voting set occupies: every remote, every witness, and self while it
+// holds a voting bit (see selfHoldsVotingBit).
 // It is the exact quantity rebuildReplicaToBit is bounded by, factored out so
 // that the places which can GROW that set check the same number the place which
 // consumes it does.
 func (r *raft) votingBitCount() int {
-	return len(r.remotes) + len(r.witnesses) + 1
+	n := len(r.remotes) + len(r.witnesses)
+	if r.selfHoldsVotingBit() {
+		n++
+	}
+	return n
+}
+
+// selfHoldsVotingBit reports whether rebuildReplicaToBit seats this replica.
+// An observer holds no vote: it never leads, so it never collects ReadIndex
+// acks, and nothing ever acks into a bit of its own. Seating it anyway would
+// make an observer of a full 64-voter shard count 65 positions and fail a
+// shard whose voting set fits the word. Every other replica keeps bit 0, as
+// before: a leader always holds a vote, since setObserver steps a leader down.
+func (r *raft) selfHoldsVotingBit() bool {
+	return !r.isObserver
 }
 
 // rebuildReplicaToBit constructs the replicaToBit mapping from the current
@@ -5443,8 +5557,10 @@ func (r *raft) rebuildReplicaToBit() error {
 	prev := r.replicaToBit
 	r.replicaToBit = make(map[uint64]uint8, votingCount)
 	var bit uint8
-	r.replicaToBit[r.replicaID] = bit
-	bit++
+	if r.selfHoldsVotingBit() {
+		r.replicaToBit[r.replicaID] = bit
+		bit++
+	}
 	for id, rm := range r.remotes {
 		r.replicaToBit[id] = bit
 		bit++
@@ -5467,11 +5583,18 @@ func (r *raft) rebuildReplicaToBit() error {
 	// set of replicas satisfy the ReadIndex check — a stale-read hazard.
 	// Dropping recorded acks is safe: the pending heartbeat round keeps
 	// re-confirming and the entries simply take one more response each.
-	// Self is always bit 0, matching the creation-time self-ack.
-	selfMask := uint64(1) << r.replicaToBit[r.replicaID]
+	// Self is bit 0 while it holds a voting bit, matching the creation-time
+	// self-ack; a replica without one (an observer, which never leads) has no
+	// self-ack to keep.
+	var selfMask uint64
+	var selfAcks int
+	if pos, seated := r.replicaToBit[r.replicaID]; seated {
+		selfMask = uint64(1) << pos
+		selfAcks = 1
+	}
 	for i := range r.pendingReadIndex {
 		r.pendingReadIndex[i].ackBits = selfMask
-		r.pendingReadIndex[i].ackCount = 1
+		r.pendingReadIndex[i].ackCount = selfAcks
 	}
 	// Arm a fresh confirmation heartbeat round: responses to the previous
 	// round may have all arrived already (and were just discarded), and
