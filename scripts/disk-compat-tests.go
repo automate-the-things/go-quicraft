@@ -6,14 +6,20 @@
 // disk-compat-tests.go <package-dir> <kept-file-name>
 //
 // Helper of scripts/check-disk-format.sh, run with go run. It prints, one per
-// line, the name of every test function in <package-dir>'s _test.go files
-// that can be the compatibility test of a kept fixture: a func TestXxx whose
-// body holds <kept-file-name> inside a string literal (a comment does not
-// count) and calls a function or method the package declares in a non-test
-// file (the production reader the kept bytes are fed through). The gate then
-// runs exactly those tests and requires each to pass; that the test checks
-// the decoded result is the test's own assertion, which a passing run
-// proves it made. Exit status 2 means the package could not be parsed.
+// line, the full name (as go test -v reports it) of every test in
+// <package-dir>'s _test.go files that can be the compatibility test of a kept
+// fixture: a func TestXxx, or a subtest it starts with t.Run and a string
+// literal name ("TestXxx/old_layout"), whose own statements (outside any
+// function literal) hold <kept-file-name> inside a string literal (a comment
+// does not count) and call a function or method the package declares in a
+// non-test file (the production reader the kept bytes are fed through), and
+// that starts no subtest of its own. A test that starts subtests passes when
+// they skip, so only a leaf can prove the decode ran: the kept bytes fed
+// through a table into subtests with computed names are found by no test.
+// The gate then runs exactly those tests and requires each one's own PASS
+// line; that the test checks the decoded result is the test's own assertion,
+// which a passing run proves it made. Exit status 2 means the package could
+// not be parsed.
 package main
 
 import (
@@ -26,6 +32,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 func main() {
@@ -74,9 +81,7 @@ func compatTests(dir, kept string) ([]string, error) {
 			if !ok || fn.Recv != nil || fn.Body == nil || !isTestName(fn.Name.Name) {
 				continue
 			}
-			if namesKept(fn.Body, kept) && callsProduction(fn.Body, production) {
-				names = append(names, fn.Name.Name)
-			}
+			names = append(names, decodingTests(fn.Name.Name, fn.Body, kept, production)...)
 		}
 	}
 	sort.Strings(names)
@@ -93,33 +98,62 @@ func isTestName(name string) bool {
 	return rest == "" || !(rest[0] >= 'a' && rest[0] <= 'z')
 }
 
-func namesKept(body *ast.BlockStmt, kept string) bool {
-	found := false
+// decodingTests returns name when body, the body of the test or subtest
+// name, is a leaf that decodes kept itself (see the file comment), and the
+// decoding tests of every subtest body starts with a string literal name.
+func decodingTests(name string, body *ast.BlockStmt, kept string, production map[string]bool) []string {
+	var names []string
+	namesKept, callsProduction, startsSubtest := false, false, false
 	ast.Inspect(body, func(n ast.Node) bool {
-		if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-			if s, err := strconv.Unquote(lit.Value); err == nil && strings.Contains(s, kept) {
-				found = true
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.BasicLit:
+			if n.Kind == token.STRING {
+				if s, err := strconv.Unquote(n.Value); err == nil && strings.Contains(s, kept) {
+					namesKept = true
+				}
+			}
+		case *ast.CallExpr:
+			if sel, ok := n.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Run" && len(n.Args) == 2 {
+				startsSubtest = true
+				lit, okName := n.Args[0].(*ast.BasicLit)
+				fn, okFn := n.Args[1].(*ast.FuncLit)
+				if okName && okFn && lit.Kind == token.STRING {
+					if sub, err := strconv.Unquote(lit.Value); err == nil {
+						names = append(names, decodingTests(name+"/"+subtestName(sub), fn.Body, kept, production)...)
+					}
+				}
+			}
+			switch fun := n.Fun.(type) {
+			case *ast.Ident:
+				callsProduction = callsProduction || production[fun.Name]
+			case *ast.SelectorExpr:
+				callsProduction = callsProduction || production[fun.Sel.Name]
 			}
 		}
-		return !found
+		return true
 	})
-	return found
+	if namesKept && callsProduction && !startsSubtest {
+		names = append(names, name)
+	}
+	return names
 }
 
-func callsProduction(body *ast.BlockStmt, production map[string]bool) bool {
-	found := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return !found
+// subtestName rewrites a t.Run name as package testing reports it: a space
+// becomes an underscore and a rune that is not printable is quoted.
+func subtestName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case unicode.IsSpace(r):
+			b.WriteRune('_')
+		case !strconv.IsPrint(r):
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+		default:
+			b.WriteRune(r)
 		}
-		switch fun := call.Fun.(type) {
-		case *ast.Ident:
-			found = found || production[fun.Name]
-		case *ast.SelectorExpr:
-			found = found || production[fun.Sel.Name]
-		}
-		return !found
-	})
-	return found
+	}
+	return b.String()
 }

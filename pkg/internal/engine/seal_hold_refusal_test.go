@@ -1,0 +1,450 @@
+// Copyright 2026 Jeremy Hahn
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package engine
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"sync"
+	"testing"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+)
+
+// testRefusal is a store's refusal of one shard's update. shard is the
+// shard it names; zero names none, as a custom LogDB may.
+type testRefusal struct{ shard uint64 }
+
+func (e *testRefusal) Error() string {
+	return "test: hard state refused for shard " + strconv.FormatUint(e.shard, 10)
+}
+
+func (e *testRefusal) RefusedShard() uint64 { return e.shard }
+
+// refusingLogDB refuses every SaveState that carries refusedShard and
+// records the shards of every SaveState call.
+type refusingLogDB struct {
+	*testLogDB
+	refusedShard uint64
+	named        bool
+
+	callsMu sync.Mutex
+	calls   [][]uint64
+}
+
+func (db *refusingLogDB) SaveState(updates []logdb.Update) error {
+	shards := make([]uint64, 0, len(updates))
+	refuse := false
+	for _, u := range updates {
+		shards = append(shards, u.ShardID)
+		refuse = refuse || u.ShardID == db.refusedShard
+	}
+	db.callsMu.Lock()
+	db.calls = append(db.calls, shards)
+	db.callsMu.Unlock()
+	if refuse {
+		named := uint64(0)
+		if db.named {
+			named = db.refusedShard
+		}
+		return fmt.Errorf("store: %w", &testRefusal{shard: named})
+	}
+	return db.testLogDB.SaveState(updates)
+}
+
+func (db *refusingLogDB) savedShards() map[uint64]int {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	out := make(map[uint64]int)
+	for _, u := range db.saved {
+		out[u.ShardID]++
+	}
+	return out
+}
+
+func (db *refusingLogDB) callLog() string {
+	db.callsMu.Lock()
+	defer db.callsMu.Unlock()
+	return fmt.Sprint(db.calls)
+}
+
+// A batch refusal that names its shard takes that shard out: it fails and
+// is not submitted again, and the rest is saved. A refusal that names no
+// shard saves each update once on its own, and only the refused one fails.
+// The last call is shard 2's piggyback save of the commit its batch reached.
+func TestShardRefusal_Batch(t *testing.T) {
+	tests := []struct {
+		name      string
+		named     bool
+		wantCalls string
+	}{
+		{name: "named shard", named: true, wantCalls: "[[1 2] [2] [2]]"},
+		{name: "no shard named", named: false, wantCalls: "[[1 2] [1] [2] [2]]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := &refusingLogDB{testLogDB: newTestLogDB(), refusedShard: 1, named: tt.named}
+			w := newRealWALWorker(t, db, nil)
+			nodeA, uA := newLeaderNode(t, 1)
+			nodeB, uB := newLeaderNode(t, 2)
+
+			w.process([]*Node{nodeA, nodeB}, []proto.Update{uA, uB})
+
+			if got := db.callLog(); got != tt.wantCalls {
+				t.Fatalf("SaveState calls %s, want %s", got, tt.wantCalls)
+			}
+			if !nodeA.IsFailed() || nodeA.commitPending.Load() {
+				t.Fatalf("refused shard failed=%v commitPending=%v, want failed and released",
+					nodeA.IsFailed(), nodeA.commitPending.Load())
+			}
+			if nodeB.IsFailed() {
+				t.Fatal("shard 2 failed with shard 1's refusal")
+			}
+			if n := w.cb.shardFailedCount.Load(); n != 1 {
+				t.Fatalf("%d shard(s) failed, want 1", n)
+			}
+			if n := w.retries.Load(); n != 0 {
+				t.Fatalf("the refusal was retried %d time(s), want none", n)
+			}
+			saved := db.savedShards()
+			if saved[1] != 0 || saved[2] != 2 {
+				t.Fatalf("saved updates per shard %v, want shard 2's batch and piggyback, shard 1 never", saved)
+			}
+		})
+	}
+}
+
+// A refusal of the piggyback's hard state fails the shard as a refused
+// batch save does: one attempt, no ordered message sent or requeued,
+// nothing forwarded to apply.
+func TestShardRefusal_PiggybackFailsShard(t *testing.T) {
+	ldb := newTestLogDB()
+	sender := newTestSender()
+	cw, applyC := newPiggybackCommitWorker(t, ldb, sender)
+	var retries int
+	cw.retryHookForTest = func(int) { retries++ }
+
+	peer, lr := newPiggybackFollower(t, ldb, 1, 1)
+	cfg := config.Config{ShardID: 1, ReplicaID: 1}
+	cfg.SetDefaults()
+	node := NewNode(peer, newTestApplier(newTestSM()), lr, cfg, nil, "", nil)
+
+	// Entries 1-3 durable, then committed, and a vote granted at term 2:
+	// the piggyback carries committed entries, the hard state and an
+	// ordered RequestVoteResp.
+	replicateTo(t, peer, 0, 0, 0, []proto.Entry{
+		{Index: 1, Term: 1, Cmd: []byte("a")},
+		{Index: 2, Term: 1, Cmd: []byte("b")},
+		{Index: 3, Term: 1, Cmd: []byte("c")},
+	})
+	saveCycle, err := peer.GetUpdate(true, 0)
+	if err != nil {
+		t.Fatalf("GetUpdate (cycle 1): %v", err)
+	}
+	node.commitPending.Store(true)
+	cw.batch = append(cw.batch[:0], saveCycle)
+	cw.batchNodes = []*Node{node}
+	cw.processBatch()
+	node.commitPending.Store(true)
+	replicateTo(t, peer, 3, 1, 3, nil)
+	if err := peer.Handle(proto.Message{
+		Type: proto.RequestVote, ShardID: 1, From: 3, To: 1,
+		Term: 2, LogIndex: 3, LogTerm: 1, Hint: 3,
+	}); err != nil {
+		t.Fatalf("Handle(RequestVote): %v", err)
+	}
+	piggyback, err := peer.GetPiggybackUpdate(node.lastApplied.Load())
+	if err != nil {
+		t.Fatalf("GetPiggybackUpdate: %v", err)
+	}
+	if len(piggyback.CommittedEntries) == 0 || piggyback.State.Vote != 3 {
+		t.Fatalf("fixture: piggyback committed=%d state=%+v, want entries and vote 3",
+			len(piggyback.CommittedEntries), piggyback.State)
+	}
+
+	refusing := &refusingLogDB{testLogDB: ldb, refusedShard: 1, named: true}
+	cw.logdb = refusing
+	savedBefore := ldb.saveCount.Load()
+	sentBefore := len(sender.sentMessages())
+
+	if !cw.executePiggyback(node, piggyback) {
+		t.Fatal("executePiggyback reported shutdown")
+	}
+	if !node.IsFailed() || node.commitPending.Load() {
+		t.Fatalf("refused piggyback: failed=%v commitPending=%v, want failed and released",
+			node.IsFailed(), node.commitPending.Load())
+	}
+	if got := refusing.callLog(); got != "[[1]]" {
+		t.Fatalf("SaveState calls %s, want one attempt", got)
+	}
+	if retries != 0 {
+		t.Fatalf("the refusal was retried %d time(s), want none", retries)
+	}
+	if ldb.saveCount.Load() != savedBefore {
+		t.Fatal("the refused piggyback hard state reached the store")
+	}
+	for _, m := range sender.sentMessages()[sentBefore:] {
+		if !proto.IsFreeOrderMessage(m.Type) {
+			t.Fatalf("ordered %v left the replica after the refusal", m.Type)
+		}
+	}
+	select {
+	case ai := <-applyC:
+		t.Fatalf("refused piggyback forwarded %d entries to apply", len(ai.update.CommittedEntries))
+	default:
+	}
+	// The shard is latched: the step worker never offers it again, so the
+	// withheld vote must not be handed back to the peer either.
+	again, err := peer.GetUpdate(true, node.lastApplied.Load())
+	if err != nil {
+		t.Fatalf("GetUpdate: %v", err)
+	}
+	for _, m := range again.Messages {
+		if m.Type == proto.RequestVoteResp {
+			t.Fatal("the vote owed to the refused write was requeued")
+		}
+	}
+}
+
+// joiningLogDB refuses a SaveState that carries a shard of refused or of
+// sealed with one cause per such shard, joined into one error: a
+// testRefusal naming the shard, errTestSealed, or both.
+type joiningLogDB struct {
+	*testLogDB
+	refused, sealed map[uint64]bool
+}
+
+func (db *joiningLogDB) SaveState(updates []logdb.Update) error {
+	var errs []error
+	for _, u := range updates {
+		if db.refused[u.ShardID] {
+			errs = append(errs, fmt.Errorf("shard %d: %w", u.ShardID, &testRefusal{shard: u.ShardID}))
+		}
+		if db.sealed[u.ShardID] {
+			errs = append(errs, fmt.Errorf("shard %d: %w", u.ShardID, errTestSealed))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("store: %w", errors.Join(errs...))
+	}
+	return db.testLogDB.SaveState(updates)
+}
+
+// refusalShards returns the shards named by every testRefusal in err's
+// tree, joined errors included.
+func refusalShards(err error) []uint64 {
+	var out []uint64
+	var walk func(error)
+	walk = func(e error) {
+		if r, ok := e.(*testRefusal); ok {
+			out = append(out, r.shard)
+		}
+		switch u := e.(type) {
+		case interface{ Unwrap() []error }:
+			for _, c := range u.Unwrap() {
+				walk(c)
+			}
+		case interface{ Unwrap() error }:
+			if c := u.Unwrap(); c != nil {
+				walk(c)
+			}
+		}
+	}
+	walk(err)
+	return out
+}
+
+// A joined SaveState error is taken apart: each refused shard fails with its
+// own refusal and with no other shard's cause, a refusal is never read as
+// sealed even when a sealed refusal is joined to it, and a shard refused
+// only as sealed is held.
+func TestShardRefusal_JoinedError(t *testing.T) {
+	tests := []struct {
+		name            string
+		shards          []uint64
+		refused, sealed map[uint64]bool
+		wantHeld        map[uint64]bool
+	}{
+		{name: "two refusals", shards: []uint64{1, 2, 3},
+			refused: map[uint64]bool{1: true, 2: true}},
+		{name: "refusal and sealed", shards: []uint64{1, 2},
+			refused: map[uint64]bool{1: true}, sealed: map[uint64]bool{2: true},
+			wantHeld: map[uint64]bool{2: true}},
+		{name: "batch of one refused and sealed", shards: []uint64{1},
+			refused: map[uint64]bool{1: true}, sealed: map[uint64]bool{1: true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := &joiningLogDB{testLogDB: newTestLogDB(), refused: tt.refused, sealed: tt.sealed}
+			w := newRealWALWorker(t, db, nil)
+			w.cw.sealHold = SealHold{
+				IsSealed:  func(err error) bool { return errors.Is(err, errTestSealed) },
+				UnsealedC: func(uint64) <-chan struct{} { return make(chan struct{}) },
+			}
+			nodes := make([]*Node, 0, len(tt.shards))
+			updates := make([]proto.Update, 0, len(tt.shards))
+			for _, id := range tt.shards {
+				n, u := newLeaderNode(t, id)
+				nodes = append(nodes, n)
+				updates = append(updates, u)
+			}
+
+			w.process(nodes, updates)
+
+			for i, id := range tt.shards {
+				n := nodes[i]
+				if n.IsFailed() != tt.refused[id] {
+					t.Fatalf("shard %d failed=%v, want %v", id, n.IsFailed(), tt.refused[id])
+				}
+				if n.sealHeld.Load() != tt.wantHeld[id] {
+					t.Fatalf("shard %d held as sealed=%v, want %v", id, n.sealHeld.Load(), tt.wantHeld[id])
+				}
+			}
+			w.cb.mu.Lock()
+			calls := append([]shardFailedCall(nil), w.cb.shardFailedCalls...)
+			w.cb.mu.Unlock()
+			if len(calls) != len(tt.refused) {
+				t.Fatalf("%d shard(s) failed, want %d", len(calls), len(tt.refused))
+			}
+			for _, c := range calls {
+				if got := fmt.Sprint(refusalShards(c.err)); got != fmt.Sprint([]uint64{c.shardID}) {
+					t.Fatalf("shard %d failed with the refusals of shards %s, want its own alone: %v", c.shardID, got, c.err)
+				}
+				if errors.Is(c.err, errTestSealed) {
+					t.Fatalf("shard %d failed with a sealed cause joined to its refusal: %v", c.shardID, c.err)
+				}
+			}
+			if n := w.retries.Load(); n != 0 {
+				t.Fatalf("the refusals were retried %d time(s), want none", n)
+			}
+		})
+	}
+}
+
+// namingJoin is a refusal that names one shard and joins the refusals of
+// several, as a LogDB wrapper may: its own RefusedShard is the first shard,
+// its Unwrap the joined causes.
+type namingJoin struct {
+	shard uint64
+	errs  []error
+}
+
+func (e *namingJoin) Error() string        { return errors.Join(e.errs...).Error() }
+func (e *namingJoin) RefusedShard() uint64 { return e.shard }
+func (e *namingJoin) Unwrap() []error      { return e.errs }
+
+// namingJoinLogDB refuses a batch that carries a refused shard with one
+// namingJoin naming the first refused shard, and records every call.
+type namingJoinLogDB struct {
+	*testLogDB
+	refused map[uint64]bool
+
+	callsMu sync.Mutex
+	calls   [][]uint64
+}
+
+func (db *namingJoinLogDB) SaveState(updates []logdb.Update) error {
+	shards := make([]uint64, 0, len(updates))
+	var errs []error
+	var named uint64
+	for _, u := range updates {
+		shards = append(shards, u.ShardID)
+		if db.refused[u.ShardID] {
+			if named == 0 {
+				named = u.ShardID
+			}
+			errs = append(errs, &testRefusal{shard: u.ShardID})
+		}
+	}
+	db.callsMu.Lock()
+	db.calls = append(db.calls, shards)
+	db.callsMu.Unlock()
+	if len(errs) > 0 {
+		return fmt.Errorf("store: %w", &namingJoin{shard: named, errs: errs})
+	}
+	return db.testLogDB.SaveState(updates)
+}
+
+// refusalFor looks through a refusal that names one shard but joins the
+// refusals of several: each shard gets its own refusal, and a shard named
+// only inside the wrapper is found too.
+func TestRefusalFor_NamingJoin(t *testing.T) {
+	r1, r2 := &testRefusal{shard: 1}, &testRefusal{shard: 2}
+	err := fmt.Errorf("store: %w", &namingJoin{shard: 1, errs: []error{r1, r2}})
+	if got := refusalFor(err, 1); got != r1 {
+		t.Fatalf("refusalFor(1) = %v, want shard 1's own refusal", got)
+	}
+	if got := refusalFor(err, 2); got != r2 {
+		t.Fatalf("refusalFor(2) = %v, want shard 2's own refusal", got)
+	}
+	if got := refusalFor(err, 3); got != nil {
+		t.Fatalf("refusalFor(3) = %v, want nil", got)
+	}
+	// A wrapper that names a shard none of its causes names is that
+	// shard's cause.
+	lone := &namingJoin{shard: 4, errs: []error{r2}}
+	if got := refusalFor(lone, 4); got != lone {
+		t.Fatalf("refusalFor(4) = %v, want the wrapper", got)
+	}
+}
+
+// A batch refused by one wrapper that names shard 1 and joins the refusals
+// of shards 1 and 2: both fail, each with its own refusal, neither is
+// submitted again, and shard 3 is saved.
+func TestShardRefusal_NamingJoinNotResubmitted(t *testing.T) {
+	db := &namingJoinLogDB{testLogDB: newTestLogDB(), refused: map[uint64]bool{1: true, 2: true}}
+	w := newRealWALWorker(t, db, nil)
+	shards := []uint64{1, 2, 3}
+	nodes := make([]*Node, 0, len(shards))
+	updates := make([]proto.Update, 0, len(shards))
+	for _, id := range shards {
+		n, u := newLeaderNode(t, id)
+		nodes = append(nodes, n)
+		updates = append(updates, u)
+	}
+
+	w.process(nodes, updates)
+
+	for i, id := range shards {
+		if want := id != 3; nodes[i].IsFailed() != want {
+			t.Fatalf("shard %d failed=%v, want %v", id, nodes[i].IsFailed(), want)
+		}
+	}
+	w.cb.mu.Lock()
+	calls := append([]shardFailedCall(nil), w.cb.shardFailedCalls...)
+	w.cb.mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("%d shard(s) failed, want 2", len(calls))
+	}
+	for _, c := range calls {
+		if got := fmt.Sprint(refusalShards(c.err)); got != fmt.Sprint([]uint64{c.shardID}) {
+			t.Fatalf("shard %d failed with the refusals of shards %s, want its own alone: %v", c.shardID, got, c.err)
+		}
+	}
+	db.callsMu.Lock()
+	saveCalls := append([][]uint64(nil), db.calls...)
+	db.callsMu.Unlock()
+	log := fmt.Sprint(saveCalls)
+	for _, call := range saveCalls[1:] {
+		for _, id := range call {
+			if id != 3 {
+				t.Fatalf("shard %d was submitted again after its refusal: calls %s", id, log)
+			}
+		}
+	}
+}

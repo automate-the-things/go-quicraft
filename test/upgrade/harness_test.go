@@ -406,8 +406,9 @@ func (h *harness) startIsolatedHeld(r *replica, b build, hold string) {
 	h.startSpec(r, b, r.isolatedSpecPath, ", isolated from its peers, held at checkpoint "+hold, hold)
 }
 
-// startSpec starts r's node program of build b on the spec at specPath; a
-// non-empty hold names the checkpoint the process blocks at (holdEnv).
+// startSpec starts r's node program of build b, handing it the spec at
+// specPath on stdin; a non-empty hold names the checkpoint the process
+// blocks at (holdEnv).
 func (h *harness) startSpec(r *replica, b build, specPath, how, hold string) {
 	h.t.Helper()
 	logFile, err := os.OpenFile(r.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -419,8 +420,14 @@ func (h *harness) startSpec(r *replica, b build, specPath, how, hold string) {
 		logFile.Close()
 		h.t.Fatalf("stat replica log: %v", err)
 	}
+	spec, err := os.ReadFile(specPath)
+	if err != nil {
+		logFile.Close()
+		h.t.Fatalf("read replica spec: %v", err)
+	}
 	fmt.Fprintf(logFile, "=== harness: start on the %s build (%s)%s\n", b.name, b.ref, how)
-	cmd := exec.CommandContext(h.t.Context(), b.bin, specPath)
+	cmd := exec.CommandContext(h.t.Context(), b.bin)
+	cmd.Stdin = bytes.NewReader(spec)
 	cmd.Env = append(os.Environ(), holdEnv+"="+hold)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	p, err := startProc(cmd, logFile)

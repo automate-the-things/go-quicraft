@@ -181,14 +181,36 @@ func TestVerifySnapshotFileSize(t *testing.T) {
 // from the APPLY frontier and its membership from the COMMIT frontier, and this
 // is what lets a test drive them apart the way a config change committed but
 // not yet applied does in production.
+//
+// The log holds entries 1 to lastApplied, all committed, and the peer has
+// folded them, as the engine's restart path does through SetProcessedIndex:
+// the fold marker is then at lastApplied.
 func newSaveFixtureWithMembership(
+	t *testing.T, lastApplied, configChangeID uint64,
+) (*snapshotPool, snapshotRequest, *snapshotTestSnapshotter) {
+	t.Helper()
+	pool, req, ss := newSaveFixtureUnfolded(t, lastApplied, configChangeID)
+	if _, err := req.node.Peer().SetProcessedIndex(lastApplied); err != nil {
+		t.Fatalf("SetProcessedIndex(%d): %v", lastApplied, err)
+	}
+	if got := req.node.Peer().ConfigFoldedThrough(); got != lastApplied {
+		t.Fatalf("setup: fold marker %d after SetProcessedIndex(%d)", got, lastApplied)
+	}
+	return pool, req, ss
+}
+
+// newSaveFixtureUnfolded is newSaveFixtureWithMembership before the peer has
+// folded its committed log: the fold marker stays at the start base, at most
+// configChangeID.
+func newSaveFixtureUnfolded(
 	t *testing.T, lastApplied, configChangeID uint64,
 ) (*snapshotPool, snapshotRequest, *snapshotTestSnapshotter) {
 	t.Helper()
 	const shardID, replicaID = uint64(31), uint64(1)
 
-	ldb := newTestLogDB()
-	lr := logdb.NewLogReader(shardID, replicaID, ldb)
+	// A nil LogDB keeps the appended entries readable from the reader's
+	// cache, so the fold can read the committed window.
+	lr := logdb.NewLogReader(shardID, replicaID, nil)
 	if err := lr.ApplySnapshot(proto.Snapshot{
 		Index: 0,
 		Term:  0,
@@ -202,6 +224,16 @@ func newSaveFixtureWithMembership(
 		},
 	}); err != nil {
 		t.Fatalf("ApplySnapshot: %v", err)
+	}
+	if lastApplied > 0 {
+		entries := make([]proto.Entry, 0, lastApplied)
+		for i := uint64(1); i <= lastApplied; i++ {
+			entries = append(entries, proto.Entry{Index: i, Term: 1, Type: proto.EntryNormal})
+		}
+		if err := lr.Append(entries); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+		lr.SetState(proto.State{Term: 1, Commit: lastApplied})
 	}
 
 	cfg := config.Config{ShardID: shardID, ReplicaID: replicaID}
@@ -281,5 +313,89 @@ func TestSaveSnapshot_AcceptsAMembershipAtOrBelowTheSnapshotIndex(t *testing.T) 
 			t.Fatalf("saveSnapshot with ConfigChangeID %d recorded index %d, want 100",
 				configChangeID, index)
 		}
+	}
+}
+
+// TestSaveSnapshot_RefusedWhileMembershipIsBehind guards the other frontier.
+// The membership is a fold over a gapless prefix of the committed log, and the
+// fold marker is its end. While the marker is below the snapshot's index, the
+// captured membership may lack committed config changes at or below that
+// index, and the compaction after the save would remove the entries the fold
+// has yet to read. The save is refused, and it succeeds once the fold has read
+// the window.
+func TestSaveSnapshot_RefusedWhileMembershipIsBehind(t *testing.T) {
+	pool, req, _ := newSaveFixtureUnfolded(t, 100, 40)
+	if got := req.node.Peer().ConfigFoldedThrough(); got != 40 {
+		t.Fatalf("setup: fold marker %d, want 40 before the window is read", got)
+	}
+
+	index, err := pool.saveSnapshot(req)
+	if err == nil {
+		t.Fatalf("saveSnapshot recorded index %d with a membership folded only "+
+			"through index 40", index)
+	}
+	if !errors.Is(err, ErrSnapshotMembershipBehind) {
+		t.Fatalf("saveSnapshot = %v, want ErrSnapshotMembershipBehind", err)
+	}
+	var behind *SnapshotMembershipBehindError
+	if !errors.As(err, &behind) {
+		t.Fatalf("error = %T, want *SnapshotMembershipBehindError", err)
+	}
+	if behind.SnapshotIndex != 100 || behind.FoldedThrough != 40 {
+		t.Errorf("error = %+v, want SnapshotIndex 100 and FoldedThrough 40", behind)
+	}
+	if !behind.Retryable() {
+		t.Error("the condition clears once the fold reads the window; it must be retryable")
+	}
+	// The shape TestSnapshotFoldBehind_IsTemporary (package quicraft) maps to a
+	// Temporary public error: a save's *SnapshotError around it.
+	var snapErr *SnapshotError
+	if !errors.As(err, &snapErr) || !snapErr.Save {
+		t.Errorf("error = %v (%T), want a save's *SnapshotError", err, err)
+	}
+	if index != 0 {
+		t.Errorf("saveSnapshot returned index %d alongside the refusal", index)
+	}
+
+	// The fold reads the window; the next save is taken.
+	if _, err := req.node.Peer().SetProcessedIndex(100); err != nil {
+		t.Fatalf("SetProcessedIndex(100): %v", err)
+	}
+	if got := req.node.Peer().ConfigFoldedThrough(); got != 100 {
+		t.Fatalf("fold marker %d after the window was read, want 100", got)
+	}
+	index, err = pool.saveSnapshot(req)
+	if err != nil {
+		t.Fatalf("saveSnapshot after the window was read: %v", err)
+	}
+	if index != 100 {
+		t.Fatalf("saveSnapshot recorded index %d, want 100", index)
+	}
+}
+
+// TestSaveSnapshot_RefusalFoldsAgainOnTheNextTick pins that a refused save
+// does not wait for a commit batch or a campaign that may never come: the
+// refusal asks the peer to fold again, the peer reads the window at its next
+// tick, and the next save is taken with no new entry in the log.
+func TestSaveSnapshot_RefusalFoldsAgainOnTheNextTick(t *testing.T) {
+	pool, req, _ := newSaveFixtureUnfolded(t, 100, 40)
+	peer := req.node.Peer()
+	if got := peer.ConfigFoldedThrough(); got != 40 {
+		t.Fatalf("setup: fold marker %d, want 40 before the window is read", got)
+	}
+	if _, err := pool.saveSnapshot(req); !errors.Is(err, ErrSnapshotMembershipBehind) {
+		t.Fatalf("saveSnapshot = %v, want ErrSnapshotMembershipBehind", err)
+	}
+
+	peer.Tick()
+	if got := peer.ConfigFoldedThrough(); got != 100 {
+		t.Fatalf("fold marker %d after the tick that followed the refusal, want 100", got)
+	}
+	index, err := pool.saveSnapshot(req)
+	if err != nil {
+		t.Fatalf("saveSnapshot after the fold read the window: %v", err)
+	}
+	if index != 100 {
+		t.Fatalf("saveSnapshot recorded index %d, want 100", index)
 	}
 }

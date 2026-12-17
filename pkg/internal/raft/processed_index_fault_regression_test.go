@@ -97,7 +97,7 @@ func TestSetProcessedIndex_ReportsACorruptCommittedConfigEntry(t *testing.T) {
 		t.Fatalf("applied = %d, want 31: the clamped index must still be reported "+
 			"so the caller's markers agree with raft's", applied)
 	}
-	if p.staleConfigThrough == 0 {
+	if p.configStaleThrough() == 0 {
 		t.Fatal("the staleness watermark was cleared over an unreadable window: a " +
 			"caller that ignores the error must still get the campaign suppression")
 	}
@@ -106,7 +106,7 @@ func TestSetProcessedIndex_ReportsACorruptCommittedConfigEntry(t *testing.T) {
 	}
 	// Recorded for the Host to log on its own logger (Peer.UnfoldedConfig).
 	if c := p.UnfoldedConfig(); !c.Recorded() || c.Index != 31 ||
-		c.StaleThrough != p.staleConfigThrough || !errors.Is(c.Err, ErrCorruptConfigEntry) {
+		c.StaleThrough != p.configStaleThrough() || !errors.Is(c.Err, ErrCorruptConfigEntry) {
 		t.Fatalf("UnfoldedConfig = %+v, want a recorded fold to 31 carrying ErrCorruptConfigEntry", c)
 	}
 }
