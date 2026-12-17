@@ -420,6 +420,47 @@ func TestOnSnapshotCompleted_RecoverCompletesConfirmedReads(t *testing.T) {
 	}
 }
 
+// TestOnSnapshotCompleted_RecoverDoesNotLowerRacingApply: the snapshot pool
+// wakes the step worker before it reports a recover, so OnApplied can advance
+// the applied index past the snapshot while the recover callback runs. The
+// recover compares and stores under pendingReadsMu: an apply that lands while
+// the callback waits for the lock is never overwritten by the older snapshot
+// index.
+func TestOnSnapshotCompleted_RecoverDoesNotLowerRacingApply(t *testing.T) {
+	h, err := NewHost(testHostConfig(t), WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc,
+		testShardConfig(1, 1)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	waitForLeader(t, h, 1)
+	ns := testLoadNode(h, 1)
+	ns.lastApplied.Store(3)
+
+	cb := &hostEngineCallback{h: h}
+	// Hold the lock OnApplied stores under, so the recover reaches it with
+	// the applied index still below the snapshot, then apply past the
+	// snapshot before releasing it.
+	ns.pendingReadsMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cb.OnSnapshotCompleted(1, 46, engine.SnapshotRecover, nil)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	ns.lastApplied.Store(50)
+	ns.pendingReadsMu.Unlock()
+	<-done
+
+	if got := ns.lastApplied.Load(); got != 50 {
+		t.Fatalf("lastApplied = %d after recovering snapshot 46 under an apply at 50, "+
+			"want 50 kept: the recover moved the applied index backward", got)
+	}
+}
+
 // errImportTermCrash is what importCrashLogDB returns for a write the process
 // did not live to make.
 var errImportTermCrash = errors.New("test: the process stopped before this write")
