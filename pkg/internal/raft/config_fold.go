@@ -188,14 +188,25 @@ func (p *Peer) resolveStaleStartupConfig() bool {
 		return false
 	}
 	complete, err := p.advanceConfigFold(p.r.log.committed, nil)
-	if err != nil || !complete {
-		p.log().Warn("configuration fold behind the commit index: refusing to campaign "+
-			"against a possibly superseded voting set",
+	if err != nil {
+		p.log().Error("configuration tail holds an undecodable committed config entry: "+
+			"refusing to campaign on a configuration this replica cannot reconstruct",
 			"shard", p.shardID,
 			"replica", p.replicaID,
 			"folded_through", p.configFoldedThrough,
-			"committed", p.r.log.committed,
+			"stale_through", p.r.log.committed,
 			"error", err,
+		)
+		return false
+	}
+	if !complete {
+		p.log().Warn("configuration tail unresolved: refusing to campaign against a "+
+			"possibly superseded voting set",
+			"shard", p.shardID,
+			"replica", p.replicaID,
+			"folded_through", p.configFoldedThrough,
+			"stale_through", p.r.log.committed,
+			"config_change_id", p.membership.configChangeID,
 		)
 		return false
 	}

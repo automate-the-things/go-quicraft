@@ -59,8 +59,8 @@ func recoveringPeerWithCommittedGrowth(t *testing.T) *Peer {
 	// Startup completed normally: the bootstrap entry is folded and the
 	// startup watermark resolved.
 	p.processConfigChanges(p.logReader.(*testLogReader).entries)
-	if p.staleConfigThrough != 0 {
-		t.Fatalf("fixture: startup watermark %d, want resolved", p.staleConfigThrough)
+	if p.configStaleThrough() != 0 {
+		t.Fatalf("fixture: startup watermark %d, want resolved", p.configStaleThrough())
 	}
 
 	var entries []proto.Entry
