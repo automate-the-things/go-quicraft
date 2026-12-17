@@ -449,6 +449,47 @@ func TestFold_OutOfOrderReadIsAGap(t *testing.T) {
 	}
 }
 
+
+// TestFold_ReadFailureFlagHeldUntilFailedIndexRead: a read that failed above
+// the processed index, with nothing in flight, leaves the flag set while a
+// batch is then in flight. The campaign gate's fold pass reaches its target,
+// the processed index, without reading the failed index, and must not clear
+// the flag: the next heartbeat after the batch is dropped still reads it.
+func TestFold_ReadFailureFlagHeldUntilFailedIndexRead(t *testing.T) {
+	quietLogs(t)
+	p, lr := foldBehindPeer(t)
+	// The marker stands at 1 and the processed index with it; the read of 2
+	// fails with nothing in flight, so the target is the commit index 3.
+	p.configFoldedThrough = 1
+	p.configFoldReadFailed = false
+	p.r.log.processed = 1
+	p.retryConfigFold()
+	if got := p.ConfigFoldedThrough(); got != 1 || !p.configFoldReadFailed {
+		t.Fatalf("fixture: marker %d flag %v after the failed read of 2, want 1 true",
+			got, p.configFoldReadFailed)
+	}
+
+	// A batch is handed out: the target drops to the processed index, 1.
+	p.commitInFlight = true
+	lr.failing = false
+	// What the campaign gate does at an election timeout.
+	if _, err := p.advanceConfigFold(p.configFoldTarget(), nil); err != nil {
+		t.Fatalf("advanceConfigFold: %v", err)
+	}
+	if !p.configFoldReadFailed {
+		t.Fatal("a fold pass that never read the failed index 2 cleared the read-failure flag")
+	}
+
+	p.DiscardCommitInFlight()
+	heartbeat(t, p)
+	if got := p.ConfigFoldedThrough(); got != 3 {
+		t.Fatalf("fold marker %d after the heartbeat once the batch was dropped, want 3", got)
+	}
+	if p.configFoldReadFailed {
+		t.Fatal("read-failure flag still set once the fold read the failed index")
+	}
+}
+
 // TestConfigFold_Seeds replays the seeds of FuzzConfigFold on every ordinary
 // test run.
 func TestConfigFold_Seeds(t *testing.T) {
