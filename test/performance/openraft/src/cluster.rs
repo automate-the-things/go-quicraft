@@ -306,7 +306,8 @@ mod tests {
     //! rcgen 0.14.11 made `KeyPair::generate()` P-384; the timed election's
     //! vote RPCs handshake inside the timer, so a P-384 key would change what
     //! OpenRaft's election results measure against the P-256 etcd and
-    //! Dragonboat harnesses.
+    //! Dragonboat harnesses. #1565: an RPC cancelled while its handshake is
+    //! held leaves that handshake, on the same TCP connection, to the next RPC.
 
     use super::*;
     use openraft::network::RPCOption;
@@ -315,7 +316,10 @@ mod tests {
     use openraft::raft::VoteRequest;
     use openraft::BasicNode;
     use openraft::Vote;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use tokio::net::TcpStream;
+    use tokio::sync::Semaphore;
     use tokio_rustls::rustls::pki_types::ServerName;
 
     use crate::transport::cert_der::assert_p256;
@@ -379,6 +383,82 @@ mod tests {
                 .expect("vote RPC over mutual TLS");
             assert!(!resp.vote_granted, "node {id} granted a stale term-0 vote");
         }
+
+        // #1565: an RPC cancelled mid-handshake leaves the handshake to the
+        // next RPC on the same client. A proxy in front of one peer holds the
+        // handshake until the first RPC's 5 ms budget (the heartbeat interval
+        // OpenRaft bounds replication RPCs by) has expired, so a loopback
+        // handshake cannot beat the budget and hide a discarded handshake.
+        let (id, addr) = state
+            .peers
+            .iter()
+            .next()
+            .map(|(i, a)| (*i, a.clone()))
+            .expect("node 1 has a peer");
+        let proxy = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy.local_addr().expect("proxy addr").to_string();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        // No permits until the first RPC has timed out.
+        let release = Arc::new(Semaphore::new(0));
+        let proxy_task = {
+            let accepted = Arc::clone(&accepted);
+            let release = Arc::clone(&release);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut inbound, _)) = proxy.accept().await else {
+                        return;
+                    };
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    let release = Arc::clone(&release);
+                    let addr = addr.clone();
+                    tokio::spawn(async move {
+                        let _permit = release.acquire().await.expect("release semaphore");
+                        let mut outbound = TcpStream::connect(&addr).await.expect("connect peer");
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    });
+                }
+            })
+        };
+
+        let mut peers = BTreeMap::new();
+        peers.insert(id, proxy_addr.clone());
+        let mut factory = TlsNetworkFactory {
+            state: Arc::new(TlsNetworkState {
+                peers,
+                connector: state.connector.clone(),
+            }),
+        };
+        let mut conn = factory.new_client(id, &BasicNode::new(&proxy_addr)).await;
+        let budget = Duration::from_millis(5);
+        let first = timeout(
+            budget,
+            conn.vote(VoteRequest::new(Vote::new(0, 1), None), RPCOption::new(budget)),
+        )
+        .await;
+        assert!(first.is_err(), "the first RPC finished while the proxy held its handshake");
+
+        release.add_permits(16);
+        let resp = timeout(
+            Duration::from_secs(5),
+            conn.vote(
+                VoteRequest::new(Vote::new(0, 1), None),
+                RPCOption::new(Duration::from_secs(5)),
+            ),
+        )
+        .await
+        .expect("the second RPC did not finish within 5 seconds")
+        .expect("the second RPC failed after the held handshake was released");
+        assert!(!resp.vote_granted, "node {id} granted a stale term-0 vote");
+        // Every connection the client opened went through the proxy's accept,
+        // so one accept means the second RPC used the first RPC's handshake
+        // over the original TCP connection, not a new one.
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "the cancelled RPC's handshake was discarded and a new connection opened"
+        );
+        drop(conn);
+        proxy_task.abort();
 
         cluster.shutdown().await;
     }
