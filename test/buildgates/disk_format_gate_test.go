@@ -515,18 +515,28 @@ func TestFormatVersioningDocsAgree(t *testing.T) {
 		t.Fatal("architecture.md has no Format versioning section")
 	}
 	rule, _, _ = strings.Cut(rule, "\n## ")
-	for _, want := range []string{"since v1.0.0-rc.1", "From v1.0.0-rc.2 on, the next candidate reads what the last one wrote", "keeps every node's data directories"} {
+	for _, want := range []string{"since v1.0.0-rc.1", "From v1.0.0-rc.2 on, the next candidate reads what the last one wrote", "keeps every node's data directories", "version bump", "decodes them"} {
 		if !strings.Contains(rule, want) {
 			t.Errorf("the format versioning rule does not say %q", want)
 		}
 	}
 
 	user := readFile(t, filepath.Join(repoRoot, "docs/compatibility/user.md"))
-	_, steps, ok := strings.Cut(user, "Every upgrade is a whole-cluster cold upgrade:")
+	_, steps, ok := strings.Cut(user, "A whole-cluster cold upgrade works at every boundary.")
 	if !ok {
 		t.Fatal("user.md has no upgrade procedure")
 	}
 	steps, _, _ = strings.Cut(steps, "\n6. ")
+	_, backup, ok := strings.Cut(steps, "\n1. ")
+	if !ok {
+		t.Fatal("user.md's upgrade procedure has no step 1")
+	}
+	backup, _, _ = strings.Cut(backup, "\n2. ")
+	for _, want := range []string{"committed index", "has applied", "covers the committed index"} {
+		if !strings.Contains(backup, want) {
+			t.Errorf("user.md step 1 does not say %q:\n%s", want, backup)
+		}
+	}
 	_, keep, ok := strings.Cut(steps, "\n4. ")
 	if !ok {
 		t.Fatal("user.md's upgrade procedure has no step 4")

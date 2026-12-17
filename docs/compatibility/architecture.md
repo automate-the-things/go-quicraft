@@ -41,7 +41,7 @@ anything, and many have broken the on-disk format.
 | Exported Go API (`pkg`, `pkg/config`, `pkg/sm`, `pkg/seal`, `pkg/logdb`, ...) | None between minor versions. Breaks are listed in the CHANGELOG under BREAKING. |
 | Run-time behaviour of an unchanged signature | None between minor versions. A change that compiles but alters what a caller observes (for example 0.21.0-rc.1's `ShardInfo.Replicas`) is listed under BREAKING too. |
 | On-disk formats (WAL chunk framing and records, snapshots, `snapshot.meta`, exported artifacts, sealed root key) | None between minor versions. A format break means wipe and re-sync; see [the upgrade path](user.md#upgrade-path). |
-| Wire format between nodes | Pinned and changed in place before v1.0.0-rc.1, so binaries from different commits before it may not interoperate; from v1.0.0-rc.1 `WireVersion` bumps with every layout change. From v1.0.0-rc.1 each gate reads the closed two-version window `{current, previous}`, so a release is rolled out one node at a time from the release before it and a shard switches through its Raft log ([engineering.md](engineering.md#rolling-upgrade-what-v100-carries), [user.md](user.md#upgrade-path)). |
+| Wire format between nodes | Pinned and changed in place before v1.0.0-rc.1, so binaries from different commits before it may not interoperate; from v1.0.0-rc.1 `WireVersion` bumps with every layout change. From v1.0.0-rc.1 each gate reads the closed two-version window `{current, previous}`. Where the data directories carry over, from a release of v1.0.0-rc.2 or later to the release right after it, a release is rolled out one node at a time from the release before it and a shard switches through its Raft log; the upgrade from v1.0.0-rc.1 to v1.0.0-rc.2 wipes every data directory, so it is a whole-cluster cold upgrade, not a rolling one ([engineering.md](engineering.md#rolling-upgrade-what-v100-carries), [user.md](user.md#upgrade-path)). |
 | Patch releases | No intentional API or format break. Read the CHANGELOG anyway. |
 
 There is no long-term-support line, no deprecation window and no compatibility
@@ -81,19 +81,27 @@ format. Every other text links here instead of restating it.
 - **Disk formats were changed in place up to and including v1.0.0-rc.1.**
   Data directories written by v1.0.0-rc.1 or any earlier build are wiped, not
   upgraded: v1.0.0-rc.2 does not open them.
-- **From v1.0.0-rc.2 no disk layout changes in place.** A layout change bumps
-  that format's version number, and the new build decodes both the old and the
-  new number, so each candidate after v1.0.0-rc.2, and v1.0.0 after the last
-  candidate, opens the data directories written by the candidate before it.
-  Directories written by v1.0.0-rc.2 are the earliest the retention guarantee
-  covers. The guarantee is one step: an upgrade that skips a candidate is
-  supported only by upgrading through each skipped candidate in turn.
-  `scripts/check-disk-format.sh` enforces the rule: it compares the golden
-  fixture of every persisted layout
+- **From v1.0.0-rc.2 on, the next candidate reads what the last one wrote.**
+  No disk layout changes in place: a layout change bumps that format's
+  version (its version number, magic or WAL payload-type byte), and the new
+  build decodes both the old and the new layout, so each candidate after
+  v1.0.0-rc.2, v1.0.0 after the last candidate, and every release after
+  v1.0.0 opens the data directories written by the release before it. An
+  operator upgrading from the release immediately before
+  keeps every node's data directories ([upgrade path](user.md#upgrade-path)). Directories
+  written by v1.0.0-rc.2 are the earliest the retention guarantee covers. The
+  guarantee is one step: an upgrade that skips a candidate is supported only
+  by upgrading through each skipped candidate in turn.
+- **The disk gate enforces exactly this rule.** `scripts/check-disk-format.sh`
+  compares the golden fixture of every persisted layout
   ([the pinned layouts](engineering.md#pinned-layouts-and-their-golden-fixtures))
-  with the last release's, a changed layout keeps the last release's bytes
-  beside the new fixture with a test that reads them, and the gate refuses a
-  change without both.
+  with the last release's. Against a v1.0.0-rc.2 or later tag, a changed
+  fixture passes only with both a version bump (a discriminator the gate
+  lists for that layout is declared differently than at the tag) and the
+  tag's bytes kept beside the new fixture with a test that decodes them
+  through the production reader; the gate refuses a change without both, at
+  every release, v1.0.0 and later included. Against an earlier tag it
+  reports an in-place change and passes, since those directories are wiped.
 
 The persisted version numbers today are 1 for every format except the exported
 artifact header and the sealed-state MAC, which are 2. Every decoder refuses a
@@ -490,7 +498,7 @@ The procedure is in [user.md](user.md#bootstrapping-and-growing-a-cluster).
 
 | Alternative | Why not |
 |---|---|
-| Bump a version number on every pre-release layout change | v1 would ship at an arbitrary high version recording layout churn no deployment ever depended on. |
+| Bump a version number on every layout change before v1.0.0-rc.2 | v1 would ship at an arbitrary high version recording layout churn no deployment ever depended on. |
 | A migration or dual-read path for each old layout | No pre-release data is promised to stay readable, and every migration is code that has to stay correct for a layout nobody runs. Wipe and re-sync is the one remedy. |
 | A named constant or error type per retired layout | A maintenance burden with no payoff, since every stale layout has the same remedy. One standard error (`ErrUnknownPayloadType`) is the whole contract. |
 | One format version for everything | A transport-only change would make a node unable to replay its own log. |
@@ -500,8 +508,13 @@ The procedure is in [user.md](user.md#bootstrapping-and-growing-a-cluster).
 
 ## What this does not do
 
-- No rolling upgrade before v1.0.0: a new node and an old node never exchange
-  traffic. Which data a new build reads is [Format versioning](#format-versioning).
+- No rolling upgrade across a boundary where the data directories do not
+  carry over: up to and including the upgrade from v1.0.0-rc.1 to
+  v1.0.0-rc.2, a new node and an old node never exchange traffic, and the
+  upgrade is a whole-cluster wipe and restore. From v1.0.0-rc.2, an upgrade to
+  the release right after the running one may be rolled out one node at a
+  time ([Stability guarantee](#stability-guarantee)). Which data a new build
+  reads is [Format versioning](#format-versioning).
 - No downgrade at any boundary.
 - No migration of a data directory, by any tool. `waldb.Reencrypt` changes the
   barrier a WAL is encrypted under; it is not a format migration.
