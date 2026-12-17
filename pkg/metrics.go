@@ -186,6 +186,8 @@ type MetricsCollector interface {
 // logdb.LogMemoryReporter; the collector calls total whenever it reads the
 // value, so total must be cheap and safe for concurrent use.
 type LogMemoryMetrics interface {
+	// SetLogMemorySource sets the function the collector calls to read the
+	// total bytes of log entries the log store holds in memory.
 	SetLogMemorySource(total func() uint64)
 }
 
