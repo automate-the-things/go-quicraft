@@ -6,8 +6,9 @@
   followed it unanswered, sends the latest snapshot again (#1502).
 - A stale append rejection no longer disarms the leader's snapshot retry
   timer; only an accepted answer to the probe does (#1502).
-- A follower installs a snapshot at its last log index whose term cannot be
-  read also when that index is committed (#1502).
+- An append acknowledgement below the index the probe after a snapshot
+  checks no longer disarms the snapshot retry timer or moves the follower
+  to replicate (#1502).
 - The snapshot retry timer starts at the first probe sent after the snapshot
   wait expires, so a quiesced leader that sends no probe sends no snapshot
   again (#1502).
