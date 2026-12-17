@@ -19,9 +19,10 @@ import (
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/logmem"
 )
 
-// heldEntryBytes sums logdb.EntryMemorySize over every entry the store
+// heldEntryBytes sums logmem.EntrySize over every entry the store
 // returns for the replica: the figure LogMemory must report.
 func heldEntryBytes(t *testing.T, db logdb.LogDB, shardID, replicaID uint64) uint64 {
 	t.Helper()
@@ -42,8 +43,8 @@ func heldEntryBytes(t *testing.T, db logdb.LogDB, shardID, replicaID uint64) uin
 	var sum uint64
 	for i := range got {
 		sum += 68 + uint64(len(got[i].Cmd))
-		if s := logdb.EntryMemorySize(&got[i]); s != 68+uint64(len(got[i].Cmd)) {
-			t.Fatalf("EntryMemorySize = %d, want %d", s, 68+len(got[i].Cmd))
+		if s := logmem.EntrySize(&got[i]); s != 68+uint64(len(got[i].Cmd)) {
+			t.Fatalf("logmem.EntrySize = %d, want %d", s, 68+len(got[i].Cmd))
 		}
 	}
 	return sum

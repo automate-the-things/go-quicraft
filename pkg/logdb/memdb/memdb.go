@@ -31,6 +31,7 @@ import (
 	"sync/atomic"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/logmem"
 )
 
 // Compile-time interface assertions.
@@ -305,10 +306,10 @@ func (m *MemDB) applyUpdate(nd *nodeData, u *logdb.Update) {
 		// discarded: walk back from the tail instead of scanning every entry
 		// on each append.
 		for i := len(nd.entries) - 1; i >= 0 && nd.entries[i].Index >= firstNew; i-- {
-			dropped += logdb.EntryMemorySize(&nd.entries[i])
+			dropped += logmem.EntrySize(&nd.entries[i])
 		}
 		for i := range u.Entries {
-			added += logdb.EntryMemorySize(&u.Entries[i])
+			added += logmem.EntrySize(&u.Entries[i])
 		}
 		nd.entries = mergeEntries(nd.entries, u.Entries)
 		m.adjustEntryBytes(nd, added, dropped)
@@ -640,7 +641,7 @@ func (m *MemDB) RemoveEntriesTo(shardID uint64, replicaID uint64, index uint64) 
 	}
 	var dropped uint64
 	for i := 0; i < cutIdx; i++ {
-		dropped += logdb.EntryMemorySize(&nd.entries[i])
+		dropped += logmem.EntrySize(&nd.entries[i])
 	}
 	m.adjustEntryBytes(nd, 0, dropped)
 	compacted := make([]logdb.Entry, remaining)

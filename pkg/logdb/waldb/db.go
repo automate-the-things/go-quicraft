@@ -30,6 +30,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/fsutil"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/logmem"
 )
 
 // DefaultShardCount is the number of WAL directory shards used to reduce
@@ -976,9 +977,9 @@ func (s *walShard) entryCounter(key nodeKey) *atomic.Uint64 {
 // putEntry stores e in nodeEntries and moves key's byte count by the
 // difference from the entry it replaces, if any. Caller holds dataMu.
 func (s *walShard) putEntry(key nodeKey, nodeEntries map[uint64]logdb.Entry, e logdb.Entry) {
-	add := logdb.EntryMemorySize(&e)
+	add := logmem.EntrySize(&e)
 	if old, ok := nodeEntries[e.Index]; ok {
-		add -= logdb.EntryMemorySize(&old)
+		add -= logmem.EntrySize(&old)
 	}
 	nodeEntries[e.Index] = e
 	s.entryCounter(key).Add(add)
@@ -993,7 +994,7 @@ func (s *walShard) dropEntry(key nodeKey, nodeEntries map[uint64]logdb.Entry, in
 		return
 	}
 	delete(nodeEntries, index)
-	sz := logdb.EntryMemorySize(&old)
+	sz := logmem.EntrySize(&old)
 	s.entryCounter(key).Add(-sz)
 	s.totalEntryBytes.Add(-sz)
 }
@@ -1012,7 +1013,7 @@ func (s *walShard) recountEntryBytes() {
 	for key, nodeEntries := range s.entries {
 		var n uint64
 		for _, e := range nodeEntries {
-			n += logdb.EntryMemorySize(&e)
+			n += logmem.EntrySize(&e)
 		}
 		s.entryCounter(key).Store(n)
 		total += n
