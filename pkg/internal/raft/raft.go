@@ -3468,9 +3468,6 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 		return nil
 	}
 	rm.setActive()
-	// The peer answers appends: the probe after a snapshot was answered
-	// (see remote.armSnapshotProbe).
-	rm.snapshotProbeTicks = 0
 
 	if msg.Reject {
 		slog.Debug("append entries rejected",
@@ -3484,6 +3481,9 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 		// When the follower includes a conflicting term (LogTerm > 0),
 		// the leader can skip entire terms rather than one index per RTT.
 		if r.declineRemote(rm, msg.LogIndex, msg.Hint, msg.LogTerm) {
+			// An accepted rejection answers the probe after a snapshot (see
+			// remote.armSnapshotProbe); a stale one leaves the timer armed.
+			rm.snapshotProbeTicks = 0
 			if rm.state == remoteReplicate {
 				rm.becomeProbe()
 			}
@@ -3514,7 +3514,9 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 		return nil
 	}
 
-	// Success.
+	// Success. It answers the probe after a snapshot (see
+	// remote.armSnapshotProbe).
+	rm.snapshotProbeTicks = 0
 	updated := rm.update(msg.LogIndex)
 	rm.respondedTo()
 

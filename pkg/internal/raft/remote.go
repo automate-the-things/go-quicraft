@@ -339,8 +339,9 @@ func (r *remote) tickSnapshotWait() bool {
 // the snapshot because it cannot read its term there cannot answer that
 // probe either, and heartbeats keep re-sending it. If no append response
 // arrives before the countdown expires (tickSnapshotProbe), the leader sends
-// its latest snapshot again. Any append response, or leaving probe, disarms
-// it. Same clamp rationale as snapshotDone.
+// its latest snapshot again. An accepted answer to the probe (a success, or
+// a rejection declineRemote accepts), or leaving probe, disarms it; a stale
+// rejection does not. Same clamp rationale as snapshotDone.
 func (r *remote) armSnapshotProbe(waitTicks int) {
 	r.snapshotProbeTicks = max(1, waitTicks)
 }
