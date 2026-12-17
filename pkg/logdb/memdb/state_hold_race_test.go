@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/hardstate"
@@ -71,6 +72,73 @@ func TestSaveStateConcurrentVotesOneWins(t *testing.T) {
 		if want := uint64(won + 2); st.Vote != want {
 			t.Fatalf("round %d: stored vote %d, want %d (the save that succeeded)", r, st.Vote, want)
 		}
+	}
+}
+
+// TestSaveStateVotesValidatedTogetherOneWins forces the interleaving the
+// lock must exclude: the first save stops after its batch is validated and
+// before it is applied, and the second save, a vote for another candidate
+// in the same term, runs to the node lock. The second save must not be
+// validated until the first is applied, and is then refused.
+func TestSaveStateVotesValidatedTogetherOneWins(t *testing.T) {
+	db := New()
+	defer db.Close()
+	if err := db.SaveState([]logdb.Update{{ShardID: 1, ReplicaID: 1, State: logdb.State{Term: 5}}}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	vote := func(candidate uint64) error {
+		return db.SaveState([]logdb.Update{{
+			ShardID: 1, ReplicaID: 1, State: logdb.State{Term: 5, Vote: candidate},
+		}})
+	}
+	var firstValidated atomic.Bool
+	atLock := make(chan struct{}, 1)
+	secondValidated := make(chan struct{}, 1)
+	secondDone := make(chan struct{})
+	var secondErr error
+	db.batchLockHook = func(nodeKey) {
+		if firstValidated.Load() {
+			select {
+			case atLock <- struct{}{}:
+			default:
+			}
+		}
+	}
+	db.batchValidatedHook = func([]logdb.Update) {
+		if !firstValidated.CompareAndSwap(false, true) {
+			select {
+			case secondValidated <- struct{}{}:
+			default:
+			}
+			return
+		}
+		go func() {
+			defer close(secondDone)
+			secondErr = vote(3)
+		}()
+		<-atLock
+		select {
+		case <-secondValidated:
+			t.Error("the second vote was validated before the first was applied")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	firstErr := vote(2)
+	<-secondDone
+	if firstErr != nil {
+		t.Fatalf("first vote: %v", firstErr)
+	}
+	var regression *hardstate.RegressionError
+	if !errors.As(secondErr, &regression) {
+		t.Fatalf("second vote in term 5: got %v, want RegressionError", secondErr)
+	}
+	st, _, err := db.ReadState(1, 1)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if st.Vote != 2 {
+		t.Fatalf("stored vote %d, want 2 (the save that succeeded)", st.Vote)
 	}
 }
 
