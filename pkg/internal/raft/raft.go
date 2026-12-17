@@ -4085,7 +4085,8 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 	// is proven harmless:
 	//
 	//   - the log ends at or below the snapshot's index: nothing above it is
-	//     lost;
+	//     lost, even when the term of the log's last entry, at the
+	//     snapshot's index, cannot be read;
 	//   - the log holds another term at that index, read successfully: a
 	//     committed entry differs from ours, so nothing above ours is
 	//     committed.
@@ -4094,8 +4095,9 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 	// sent and nothing is recorded, the receive path discards the snapshot
 	// and the leader sends it again later.
 	//
-	//   - The term at the snapshot's index cannot be read
-	//     (ErrSnapshotLogUnreadable). An unreadable term proves no conflict.
+	//   - The term at the snapshot's index cannot be read and the log holds
+	//     entries above it (ErrSnapshotLogUnreadable). An unreadable term
+	//     proves no conflict.
 	//   - The term matches but another snapshot is waiting to be saved
 	//     (ErrSnapshotPending). Keeping the entries above it would advance
 	//     committed and processed past a snapshot the engine has not been
@@ -4109,7 +4111,20 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 	matches := false
 	if ss.Index <= r.log.lastIndex() {
 		t, err := r.log.term(ss.Index)
-		if err != nil {
+		switch {
+		case err != nil && ss.Index == r.log.lastIndex():
+			// The unreadable entry is the log's last: the snapshot covers
+			// the whole local log, so there is no suffix a restore could
+			// drop, and the restore repairs the unreadable tail.
+			slog.Warn("snapshot restores over an unreadable term at the log's end",
+				"shard", r.shardID,
+				"replica", r.replicaID,
+				"from", msg.From,
+				"snapshot_index", ss.Index,
+				"snapshot_term", ss.Term,
+				"error", err,
+			)
+		case err != nil:
 			slog.Warn("snapshot refused, the log's term at the snapshot index cannot be read",
 				"shard", r.shardID,
 				"replica", r.replicaID,
@@ -4120,8 +4135,9 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 				"error", err,
 			)
 			return fmt.Errorf("%w: %w", ErrSnapshotLogUnreadable, err)
+		default:
+			matches = t == ss.Term
 		}
-		matches = t == ss.Term
 		if matches && r.log.pendingSnapshot() != nil {
 			slog.Info("snapshot refused, another snapshot is waiting to be saved",
 				"shard", r.shardID,
