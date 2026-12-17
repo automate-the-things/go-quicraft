@@ -129,6 +129,29 @@ func TestDecodesPrevious(t *testing.T) {
 	})
 }
 `
+
+	// siblingShadowsKept starts, before the subtest that decodes the kept bytes
+	// and skips, a passing sibling whose name testing reports the same way, so the
+	// decoder runs as "old_layout#01" and the sibling's PASS line is the one named
+	// "old_layout".
+	siblingShadowsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old_layout", func(t *testing.T) {})
+	t.Run("old layout", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+`
 	// tableSkipsKept names the kept file in a table and calls Decode in the
 	// parent too; the subtest of the kept row skips and the parent passes.
 	tableSkipsKept = `package proto
@@ -578,6 +601,9 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}},
 		{"decode subtest skipped under a passing parent fails", func(r *diskGateRepo) {
 			r.write("pkg/proto/golden_previous_test.go", subtestSkipsKept)
+		}},
+		{"decode subtest skipped behind a passing sibling of the same name fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", siblingShadowsKept)
 		}},
 		{"kept copy rewritten fails", func(r *diskGateRepo) {
 			r.write(diskGateKept, "new bytes\x00\x09")
