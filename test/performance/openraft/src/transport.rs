@@ -453,3 +453,89 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DER of the namedCurve OID prime256v1 (1.2.840.10045.3.1.7).
+    const P256_CURVE_OID: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    /// DER of the namedCurve OID secp384r1 (1.3.132.0.34).
+    const P384_CURVE_OID: &[u8] = &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
+    /// DER of ecdsa-with-SHA256 (1.2.840.10045.4.3.2): a P-256 CA signs with it.
+    const ECDSA_SHA256_OID: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+    /// DER of ecdsa-with-SHA384 (1.2.840.10045.4.3.3): a P-384 CA signs with it.
+    const ECDSA_SHA384_OID: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// The node certificate each side presents carries a P-256 key and is
+    /// signed by a P-256 CA (ecdsa-with-SHA256), and the mutual TLS handshake
+    /// the timed vote RPCs perform succeeds with it. rcgen 0.14.11 made
+    /// `KeyPair::generate()` P-384; the etcd and Dragonboat harnesses use P-256.
+    fn assert_p256_chain(certs: &[Vec<u8>], side: &str) {
+        assert_eq!(certs.len(), 1, "{side}: one node certificate presented");
+        let der = &certs[0];
+        assert!(contains(der, P256_CURVE_OID), "{side}: node key is not P-256");
+        assert!(!contains(der, P384_CURVE_OID), "{side}: node key is P-384");
+        assert!(
+            contains(der, ECDSA_SHA256_OID),
+            "{side}: CA signature is not ecdsa-with-SHA256"
+        );
+        assert!(
+            !contains(der, ECDSA_SHA384_OID),
+            "{side}: CA signature is ecdsa-with-SHA384 (P-384 CA)"
+        );
+    }
+
+    #[tokio::test]
+    async fn mutual_tls_handshake_uses_p256_keys() {
+        let tls = generate_tls_material();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let acceptor = TlsAcceptor::from(tls.server_config.clone());
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut stream = acceptor.accept(tcp).await.expect("server handshake");
+            let mut buf = [0u8; 1];
+            stream.read_exact(&mut buf).await.expect("server read");
+            stream.write_all(&buf).await.expect("server write");
+            stream.flush().await.expect("server flush");
+            let (_, conn) = stream.get_ref();
+            conn.peer_certificates()
+                .expect("server saw no client certificate")
+                .iter()
+                .map(|c| c.as_ref().to_vec())
+                .collect::<Vec<_>>()
+        });
+
+        let tcp = TcpStream::connect(addr).await.expect("connect");
+        let server_name = ServerName::try_from("localhost").expect("server name");
+        let mut stream = tls
+            .connector
+            .connect(server_name, tcp)
+            .await
+            .expect("client handshake");
+        stream.write_all(&[7]).await.expect("client write");
+        stream.flush().await.expect("client flush");
+        let mut buf = [0u8; 1];
+        stream.read_exact(&mut buf).await.expect("client read");
+        assert_eq!(buf, [7]);
+
+        let server_certs: Vec<Vec<u8>> = {
+            let (_, conn) = stream.get_ref();
+            conn.peer_certificates()
+                .expect("client saw no server certificate")
+                .iter()
+                .map(|c| c.as_ref().to_vec())
+                .collect()
+        };
+        let client_certs = server.await.expect("server task");
+
+        assert_p256_chain(&server_certs, "server");
+        assert_p256_chain(&client_certs, "client");
+    }
+}
