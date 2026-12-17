@@ -415,7 +415,10 @@ leader-exec router and never reach Raft. They reuse the fixed fields:
 Refusal statuses: 1 not leader in that term, or shard stopped or failed (not
 executed), 2 deposed, or shard stopped or failed, while executing (term spent), 3 no handler registered (sent only by the
 ready leader of that term), 4 handler failed (text in `Cmd`), 5 busy (not
-executed). A caller treats an unknown status as 2, and discards any answer,
+executed), 6 shard paused and 7 barrier sealed (both not executed), 8 request
+over the leader's payload limit (not executed; sent only by the ready leader
+of that term; `Cmd` is the request size and the limit, 8 bytes each,
+big-endian). A caller treats an unknown status as 2, and discards any answer,
 whatever its status, for a term older than the latest it has seen. Adding
 the two types extended the type range in place; no format version moved.
 

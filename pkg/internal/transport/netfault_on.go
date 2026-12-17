@@ -32,3 +32,13 @@ const netFaultEnabled = true
 func netFaultDrop(shardID, from, to uint64) bool {
 	return netfault.Drop(shardID, from, to)
 }
+
+// netFaultAction is the injector's decision for one outbound message: drop,
+// delay, or extra copies.
+type netFaultAction = netfault.Action
+
+// netFaultDecide forwards to the injector's seeded per-link plan, which
+// includes the partition drop netFaultDrop reports.
+func netFaultDecide(shardID, from, to uint64) netFaultAction {
+	return netfault.Decide(shardID, from, to)
+}
