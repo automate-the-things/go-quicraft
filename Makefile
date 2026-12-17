@@ -33,6 +33,9 @@ RELEASE_GIT             ?= git
 RELEASE_ALLOWED_SIGNERS ?= .release-allowed-signers
 RELEASE_REMOTE          ?= dev
 unexport VERSION RELEASE_REMOTE RELEASE_GIT RELEASE_ALLOWED_SIGNERS
+# UPGRADE_FROM (test-upgrade's previous build) likewise reaches its recipe only
+# as UPGRADE_REF (#1512).
+unexport UPGRADE_FROM
 unexport BUILD_VERSION GIT_COMMIT BUILD_DATE
 override BUILD_VERSION := $(shell cat VERSION 2>/dev/null || echo "0.0.1-alpha")
 override GIT_COMMIT    := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
@@ -365,11 +368,14 @@ integration-test-clusterproof-ci:
 # tree, then restarts three replicas from the old build onto the new one over
 # the same directories under constant writes; every acknowledged write must
 # be on every replica (#1465). Fails, never skips, when UPGRADE_FROM does not
-# resolve (git fetch --tags first).
+# resolve (git fetch --tags first). The ref reaches the recipe as the
+# literal environment variable UPGRADE_REF, never as recipe text, so shell
+# syntax in it is not run (#1512).
 .PHONY: test-upgrade
+test-upgrade: export override UPGRADE_REF := $(value UPGRADE_FROM)
 test-upgrade:
 	@out=$$(mktemp -d) && trap 'rm -rf "$$out"' EXIT && \
-	envs=$$(./test/upgrade/build.sh "$(UPGRADE_FROM)" "$$out") && \
+	envs=$$(./test/upgrade/build.sh "$$UPGRADE_REF" "$$out") && \
 	echo "$$envs" && \
 	env $$envs $(GOTEST) -tags=integration -timeout=1200s $(UPGRADE_DIR)/...
 
