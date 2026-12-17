@@ -4392,6 +4392,14 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 		dirLock:            dirLock,
 	}
 
+	// Report the log store's in-memory entry bytes as a metric when both the
+	// store and the collector support it.
+	if lm, ok := h.metrics.(LogMemoryMetrics); ok {
+		if rep, ok := h.logdb.(logdb.LogMemoryReporter); ok {
+			lm.SetLogMemorySource(rep.TotalLogMemory)
+		}
+	}
+
 	// Wire the host into the message handler so HandleSnapshot can
 	// access host configuration (snapshot dirs, logdb) for received
 	// snapshot processing.
@@ -12835,6 +12843,10 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 		leaderID, isLeader = 0, false
 	}
 	lastApplied := ns.lastApplied.Load()
+	var logMemory uint64
+	if rep, ok := h.logdb.(logdb.LogMemoryReporter); ok {
+		logMemory = rep.LogMemory(ns.shardID, ns.replicaID)
+	}
 
 	return &ShardInfo{
 		ShardID:              ns.shardID,
@@ -12847,6 +12859,7 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 		StateMachineType:     ns.smType,
 		StateMachineTypeName: proto.StateMachineTypeName(ns.smType),
 		Pending:              pending,
+		LogMemory:            logMemory,
 		Nodes:                nodesCopy,
 		Health:               h.shardHealth(ns, leaderID, lastApplied),
 		LastApplied:          lastApplied,

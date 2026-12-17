@@ -180,6 +180,15 @@ type MetricsCollector interface {
 	UnregisterShard(shardID uint64)
 }
 
+// LogMemoryMetrics is an optional interface a MetricsCollector implements to
+// report the bytes of log entries the log store holds in memory. NewHost
+// calls SetLogMemorySource once when the LogDB implements
+// logdb.LogMemoryReporter; the collector calls total whenever it reads the
+// value, so total must be cheap and safe for concurrent use.
+type LogMemoryMetrics interface {
+	SetLogMemorySource(total func() uint64)
+}
+
 // NoOpMetricsCollector is a MetricsCollector where all methods are no-ops.
 // Embed this struct and override only the methods you care about to avoid
 // implementing the full interface.
