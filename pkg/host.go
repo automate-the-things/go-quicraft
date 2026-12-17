@@ -2876,6 +2876,17 @@ func (c *hostEngineCallback) OnSnapshotCompleted(shardID uint64, index uint64, o
 	// entries in hand, so compacting them afterwards loses nothing.
 	if err == nil && op == engine.SnapshotRecover {
 		c.reconcileMembershipFromPeer(shardID, ns)
+		// The recovered state machine reflects index, and nothing else
+		// may move the applied index: a replica caught up by
+		// InstallSnapshot alone has no entry past the snapshot, so
+		// OnApplied never fires and a read confirmed at or below index
+		// (SyncGetShardMembership's fence) would wait to its deadline.
+		// The engine does not apply entries while it recovers a
+		// snapshot, so the check and the store do not race OnApplied;
+		// an older snapshot never lowers the applied index.
+		if index > ns.lastApplied.Load() {
+			c.completeAppliedReads(ns, shardID, index)
+		}
 	}
 
 	// Fire event listener callbacks — dispatched, never inline: see
