@@ -784,13 +784,23 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 			continue
 		}
 
-		// A session entry of a client with an entry in the current sub-batch
-		// is checked only after that entry has been applied and recorded: see
-		// pending.
-		if _, ok := pending[entry.ClientID]; ok &&
-			(entry.IsSessionManaged() || entry.IsNewSessionRequest() || entry.IsEndOfSessionRequest()) {
-			if err := flush(i); err != nil {
-				return err
+		// Flush the admitted sub-batch first when this entry would be
+		// checked against the session state of an entry still in it (a
+		// session entry of a pending client: see pending), or would change
+		// the session table (registration, removal, a cached retry that
+		// moves its session's last-active index). Every change to the table
+		// then happens with the entries before it applied, so when an Update
+		// fails, nothing after the failing entry has touched the table and
+		// the replica holds exactly what one entry per call leaves.
+		if len(smEntries) > 0 {
+			_, isPending := pending[entry.ClientID]
+			mustFlush := entry.IsNewSessionRequest() || entry.IsEndOfSessionRequest() ||
+				(entry.IsSessionManaged() && (isPending ||
+					s.sessions.IsCachedDuplicate(entry.ClientID, entry.SeriesID, entry.Index)))
+			if mustFlush {
+				if err := flush(i); err != nil {
+					return err
+				}
 			}
 		}
 
