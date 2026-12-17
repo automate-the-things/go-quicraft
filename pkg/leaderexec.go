@@ -714,6 +714,13 @@ func (h *Host) serveLeaderExec(msg *proto.Message) {
 	reply := func(out leaderExecOutcome) {
 		h.replyLeaderExec(ns.shardID, ns.replicaID, caller, term, id, out)
 	}
+	// The request is held to this replica's own payload limit, as a local
+	// caller's is in ExecuteOnLeader: the caller's limit may differ.
+	if limit := effectiveMaxPayload(ns.cfg.MaxProposalPayloadSize, ns.cfg.MaxEntrySize); uint64(len(msg.Entries[0].Cmd)) > limit {
+		failure := (&EntryTooLargeError{Size: uint64(len(msg.Entries[0].Cmd)), MaxSize: limit}).Error()
+		reply(leaderExecOutcome{status: leaderExecHandlerFailed, payload: []byte(failure)})
+		return
+	}
 	if !r.acquire() {
 		reply(leaderExecOutcome{status: leaderExecBusy})
 		return
