@@ -107,8 +107,8 @@ func TestRaft_BoundConfigChangeNotForwarded(t *testing.T) {
 // TestRaft_BoundConfigChangeRefusedAlone pins that a bound config change in
 // a batch on a non-leader is refused for its own entry: the batch's other
 // entries, an unbound change among them, are forwarded to the leader in
-// order and appended there, and with no leader known each is refused with
-// its own error.
+// order and appended there, and with no leader known, or while campaigning,
+// each is refused with its own error.
 func TestRaft_BoundConfigChangeRefusedAlone(t *testing.T) {
 	members := map[uint64]string{1: "a1", 2: "a2", 3: "a3"}
 	r1 := newTestRaftWithMembers(1, members)
@@ -182,5 +182,40 @@ func TestRaft_BoundConfigChangeRefusedAlone(t *testing.T) {
 	}
 	if got := r2.log.lastIndex(); got != lastBefore+3 {
 		t.Fatalf("leader log at %d after the forwarded entries, want %d", got, lastBefore+3)
+	}
+
+	// Campaigning: a candidate knows no leader, so every entry is refused
+	// with its own error, the binding is consumed, and nothing is forwarded
+	// or appended.
+	r1.becomeCandidate()
+	if r1.state != candidate {
+		t.Fatalf("replica 1 state = %v, want candidate", r1.state)
+	}
+	r1.msgs = nil
+	candLast := r1.log.lastIndex()
+	b.bind(boundKey)
+	err = r1.step(batch())
+	refused = nil
+	if !errors.As(err, &refused) || len(refused.Refused) != 4 {
+		t.Fatalf("candidate: step returned %v, want a *ProposalEntriesRefusedError naming all 4 entries", err)
+	}
+	for i, got := range refused.Refused {
+		var notLeader *NotLeaderError
+		ok := errors.As(got.Err, &notLeader)
+		if i == 2 {
+			ok = errors.Is(got.Err, ErrBoundConfigChangeNotLeader)
+		}
+		if got.Pos != i || !ok {
+			t.Fatalf("candidate: refused[%d] = pos %d %v", i, got.Pos, got.Err)
+		}
+	}
+	if b.bound(boundKey) {
+		t.Fatal("candidate: refused bound config change left its binding behind")
+	}
+	if fwd := collectMessages(r1, proto.Propose); len(fwd) != 0 {
+		t.Fatalf("candidate: forwarded %d Propose messages, want none", len(fwd))
+	}
+	if got := r1.log.lastIndex(); got != candLast {
+		t.Fatalf("candidate: log grew from %d to %d", candLast, got)
 	}
 }
