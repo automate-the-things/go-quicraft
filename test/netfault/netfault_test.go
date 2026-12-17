@@ -23,6 +23,7 @@ package netfault
 import (
 	"sync"
 	"testing"
+	"time"
 )
 
 // reset returns the injector to its pristine state. Every test starts from it,
@@ -209,6 +210,144 @@ func TestShardIDIsNotConsulted(t *testing.T) {
 		if !Drop(shard, 1, 2) {
 			t.Errorf("edge 1->2 was not dropped for shard %d; the cut is "+
 				"per-shard rather than per-node", shard)
+		}
+	}
+}
+
+// planRun installs one seeded plan and returns the first n decisions on the
+// directed link from->to. Between them it also decides on the reverse link, so
+// a run proves the decisions of one link do not depend on traffic on another.
+func planRun(seed int64, f LinkFaults, from, to uint64, n int) []Action {
+	Heal()
+	SetSeed(seed)
+	SetLinkFaults(from, to, f)
+	SetLinkFaults(to, from, f)
+	out := make([]Action, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, Decide(1, from, to))
+		if i%3 == 0 {
+			Decide(1, to, from)
+		}
+	}
+	return out
+}
+
+// TestPlan_SameSeedSameFaults pins what makes a fault run worth reporting:
+// the seed alone fixes every decision on a link. Two runs with one seed must
+// agree decision for decision, and a different seed must give a different
+// schedule, or the printed seed reproduces nothing.
+func TestPlan_SameSeedSameFaults(t *testing.T) {
+	reset(t)
+	seed := time.Now().UnixNano()
+	t.Logf("netfault seed %d", seed)
+	f := LinkFaults{Loss: 0.2, Duplicate: 0.2, Delay: time.Millisecond, Jitter: 5 * time.Millisecond}
+
+	first := planRun(seed, f, 1, 2, 300)
+	c := Injected()
+	if c.Dropped == 0 || c.Delayed == 0 || c.Duplicated == 0 {
+		t.Fatalf("Injected() = %+v after 300 faulted decisions, want every counter non-zero", c)
+	}
+	second := planRun(seed, f, 1, 2, 300)
+	for i := range first {
+		if first[i] != second[i] {
+			t.Fatalf("seed %d: decision %d differs between runs: %+v vs %+v", seed, i, first[i], second[i])
+		}
+	}
+
+	other := seed + 1
+	t.Logf("netfault seed %d (second seed)", other)
+	third := planRun(other, f, 1, 2, 300)
+	same := true
+	for i := range first {
+		if first[i] != third[i] {
+			same = false
+			break
+		}
+	}
+	if same {
+		t.Fatalf("seeds %d and %d gave the identical schedule", seed, other)
+	}
+}
+
+// TestPlan_DelayReordersOneLink pins reordering: per-message delays on one
+// directed link must let a later message overtake an earlier one, while every
+// other link, including the reverse direction, sees no fault at all.
+func TestPlan_DelayReordersOneLink(t *testing.T) {
+	reset(t)
+	seed := time.Now().UnixNano()
+	t.Logf("netfault seed %d", seed)
+	SetSeed(seed)
+	const base, jitter = time.Millisecond, 10 * time.Millisecond
+	SetLinkFaults(1, 2, LinkFaults{Delay: base, Jitter: jitter})
+	if got := BlockedCount(); got != 1 {
+		t.Fatalf("BlockedCount() = %d after one SetLinkFaults, want 1", got)
+	}
+
+	const n, gap = 200, 100 * time.Microsecond
+	arrival := make([]time.Duration, n)
+	for i := 0; i < n; i++ {
+		a := Decide(1, 1, 2)
+		if a.Drop || a.Duplicates != 0 {
+			t.Fatalf("decision %d = %+v; a delay-only link dropped or duplicated", i, a)
+		}
+		if a.Delay < base || a.Delay >= base+jitter {
+			t.Fatalf("decision %d delay %v outside [%v, %v)", i, a.Delay, base, base+jitter)
+		}
+		arrival[i] = time.Duration(i)*gap + a.Delay
+	}
+	reordered := false
+	for i := 1; i < n && !reordered; i++ {
+		for j := 0; j < i; j++ {
+			if arrival[i] < arrival[j] {
+				reordered = true
+				break
+			}
+		}
+	}
+	if !reordered {
+		t.Fatal("no later message overtook an earlier one on the delayed link")
+	}
+	if got := Injected().Delayed; got != n {
+		t.Fatalf("Injected().Delayed = %d, want %d", got, n)
+	}
+
+	for _, l := range [][2]uint64{{2, 1}, {1, 3}, {3, 1}, {2, 3}, {3, 2}} {
+		if a := Decide(1, l[0], l[1]); a != (Action{}) {
+			t.Errorf("link %d->%d got %+v; only 1->2 carries faults", l[0], l[1], a)
+		}
+	}
+}
+
+// TestPlan_HealClearsEverything pins cleanup: the state is process-global, so
+// Heal must remove link faults, partitions, the per-link sequence and the
+// counters, or one test's schedule leaks into the next.
+func TestPlan_HealClearsEverything(t *testing.T) {
+	reset(t)
+	seed := time.Now().UnixNano()
+	t.Logf("netfault seed %d", seed)
+	f := LinkFaults{Loss: 0.3, Duplicate: 0.3, Delay: time.Millisecond, Jitter: time.Millisecond}
+	before := planRun(seed, f, 1, 2, 50)
+	BlockLink(2, 3)
+	Isolate(4)
+
+	Heal()
+	for _, l := range [][2]uint64{{1, 2}, {2, 1}, {2, 3}, {4, 1}, {1, 4}} {
+		if a := Decide(1, l[0], l[1]); a != (Action{}) {
+			t.Errorf("after Heal link %d->%d got %+v, want the zero action", l[0], l[1], a)
+		}
+	}
+	if got := BlockedCount(); got != 0 {
+		t.Errorf("BlockedCount() = %d after Heal, want 0", got)
+	}
+	if c := Injected(); c != (Counters{}) {
+		t.Errorf("Injected() = %+v after Heal, want zero", c)
+	}
+
+	// The per-link sequence restarts too: the same seed replays from the top.
+	after := planRun(seed, f, 1, 2, 50)
+	for i := range before {
+		if before[i] != after[i] {
+			t.Fatalf("decision %d after Heal = %+v, want %+v", i, after[i], before[i])
 		}
 	}
 }
