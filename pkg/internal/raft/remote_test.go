@@ -449,3 +449,88 @@ func TestTickSnapshotWaitNotArmed(t *testing.T) {
 		t.Fatal("countdown must not fire outside snapshot state")
 	}
 }
+
+// TestRemoteSnapshotRetryTable pins the retry owed after a snapshot and its
+// timer across the remote states: every path from the snapshot wait into
+// probe owes the retry, the first probe sent arms the timer and records the
+// last entry it carried, and only an answer covering that entry settles the
+// retry; an older answer moves match and leaves it running.
+func TestRemoteSnapshotRetryTable(t *testing.T) {
+	const wait = 4
+	inSnapshot := func(r *remote) {
+		r.becomeSnapshot(10, 1)
+	}
+	owed := func(r *remote) {
+		r.becomeSnapshot(10, 1)
+		r.snapshotDone(1)
+		r.tickSnapshotWait()
+		r.becomeProbe()
+	}
+	armed := func(r *remote) {
+		owed(r)
+		r.armSnapshotProbe(wait, 13)
+	}
+	answer := func(index uint64) func(*remote) {
+		return func(r *remote) {
+			answers := r.answersSnapshotProbe(index)
+			if answers {
+				r.snapshotProbeAnswered()
+			}
+			r.update(index)
+			if answers {
+				r.respondedTo()
+			}
+		}
+	}
+	tests := []struct {
+		name      string
+		setup     func(*remote)
+		event     func(*remote)
+		wantState remoteState
+		wantOwed  bool
+		wantTicks int
+		wantMatch uint64
+	}{
+		{"snapshot wait expiry", func(r *remote) { r.becomeSnapshot(10, 1); r.snapshotDone(1) },
+			func(r *remote) {
+				if r.tickSnapshotWait() {
+					r.becomeProbe()
+				}
+			}, remoteProbe, true, 0, 0},
+		{"snapshot acknowledgement", inSnapshot,
+			func(r *remote) { r.update(10); r.respondedTo() }, remoteProbe, true, 0, 10},
+		{"snapshot acknowledgement after the transfer", func(r *remote) { r.becomeSnapshot(10, 1); r.snapshotDone(wait) },
+			func(r *remote) { r.update(12); r.respondedTo() }, remoteProbe, true, 0, 12},
+		{"first probe arms the timer", owed,
+			func(r *remote) { r.armSnapshotProbe(wait, 13) }, remoteProbe, false, wait, 0},
+		{"later probe leaves the timer", armed,
+			func(r *remote) { r.tickSnapshotProbe(); r.armSnapshotProbe(wait, 14) }, remoteProbe, false, wait - 1, 0},
+		{"probe with no retry owed", func(r *remote) { r.becomeProbe() },
+			func(r *remote) { r.armSnapshotProbe(wait, 13) }, remoteProbe, false, 0, 0},
+		{"timer runs", armed, func(r *remote) { r.tickSnapshotProbe() }, remoteProbe, false, wait - 1, 0},
+		{"answer covering the probe's entries", armed, answer(13), remoteReplicate, false, 0, 13},
+		{"answer to the checked entry only", armed, answer(10), remoteProbe, false, wait, 10},
+		{"answer older than the probe", armed, answer(8), remoteProbe, false, wait, 8},
+		{"owed answer at the checked entry", owed, answer(10), remoteReplicate, false, 0, 10},
+		{"owed answer older than the probe", owed, answer(8), remoteProbe, true, 0, 8},
+		{"probe from replicate owes nothing", func(r *remote) { r.becomeReplicate() },
+			func(r *remote) { r.becomeProbe() }, remoteProbe, false, 0, 0},
+		{"leaving probe clears the retry", armed,
+			func(r *remote) { r.becomeReplicate() }, remoteReplicate, false, 0, 0},
+		{"a new snapshot clears the retry", armed,
+			func(r *remote) { r.becomeSnapshot(20, 2) }, remoteSnapshot, false, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newRemote(1, 8)
+			tt.setup(r)
+			tt.event(r)
+			if r.state != tt.wantState || r.snapshotProbeOwed != tt.wantOwed ||
+				r.snapshotProbeTicks != tt.wantTicks || r.match != tt.wantMatch {
+				t.Fatalf("state %v owed %v ticks %d match %d, want %v %v %d %d",
+					r.state, r.snapshotProbeOwed, r.snapshotProbeTicks, r.match,
+					tt.wantState, tt.wantOwed, tt.wantTicks, tt.wantMatch)
+			}
+		})
+	}
+}
