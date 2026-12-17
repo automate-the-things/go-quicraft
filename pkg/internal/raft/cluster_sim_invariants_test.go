@@ -139,12 +139,20 @@ func (h *simHistory) checkElectionSafety(views []simReplicaView) error {
 		if !v.Leader {
 			continue
 		}
-		if prev, ok := h.leaders[v.Term]; ok && prev != v.ID {
-			return violation(invElectionSafety,
-				"replicas %d and %d both led term %d", prev, v.ID, v.Term)
+		if err := h.recordLeader(v.ID, v.Term); err != nil {
+			return err
 		}
-		h.leaders[v.Term] = v.ID
 	}
+	return nil
+}
+
+// recordLeader records that a replica led a term. The simulation calls it the
+// moment a replica becomes leader, not only from the views of a step.
+func (h *simHistory) recordLeader(id, term uint64) error {
+	if prev, ok := h.leaders[term]; ok && prev != id {
+		return violation(invElectionSafety, "replicas %d and %d both led term %d", prev, id, term)
+	}
+	h.leaders[term] = id
 	return nil
 }
 
@@ -232,6 +240,28 @@ func (h *simHistory) checkCommitted(views []simReplicaView) error {
 					"leader %d of term %d holds %+v at committed index %d, "+
 						"committed as %+v", v.ID, v.Term, e, idx, rec)
 			}
+		}
+	}
+	return nil
+}
+
+// checkDurable checks one replica's durable store, whether the replica is up
+// or down: it still holds every entry through the highest commit index it ever
+// persisted, each equal to what was committed there. The live views alone
+// cannot see a store that lost such an entry: recovery then starts from a
+// lower commit index, and a follower never reports the lost index committed.
+func (h *simHistory) checkDurable(v simReplicaView) error {
+	for idx := max(v.FirstIndex, 1); idx <= v.Committed; idx++ {
+		e, held := v.entryAt(idx)
+		if !held {
+			return violation(invCommittedDurable,
+				"replica %d lost durable committed index %d: its store holds %d entries from %d",
+				v.ID, idx, len(v.Log), v.FirstIndex)
+		}
+		if rec, ok := h.committed[idx]; ok && rec != e {
+			return violation(invCommittedDurable,
+				"replica %d stores %+v at durable committed index %d, committed as %+v",
+				v.ID, e, idx, rec)
 		}
 	}
 	return nil

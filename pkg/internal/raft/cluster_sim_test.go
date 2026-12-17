@@ -16,6 +16,7 @@ package raft
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	mathrand "math/rand"
 	"slices"
@@ -36,15 +37,18 @@ import (
 // being persisted, hold committed entries back as a snapshot recovery does,
 // change membership, transfer leadership, cut or heal the network. After
 // every step simHistory (cluster_sim_invariants_test.go) checks election
-// safety, log matching, durable committed entries and state machine safety.
+// safety, log matching, durable committed entries and state machine safety;
+// a replica that becomes leader is recorded the moment it does, and each
+// store is checked against the highest commit index it ever persisted.
 //
 // The step adversarial fuzzer drives a bare raft, which has no Peer and so
 // applies no membership; this simulation exists to reach the membership paths
 // (config-in-log folding, the stale configuration gate) it cannot.
 //
-// Replay: every run is a pure function of its seed. A failure names the seed,
-// the step and the invariant; `go test -run 'TestClusterSim_RandomSchedules/seed=N'`
-// replays it, and the seed belongs in simKnownSeeds.
+// Replay: every run is a pure function of its seed and its gate mode. A
+// failure names the seed, the mode, the step, the invariant and the command
+// that replays it (TestClusterSim_Replay with -sim.seed and -sim.mode); a seed
+// it finds belongs in simKnownSeeds.
 //
 // Determinism needs two things the production code leaves to chance: each
 // Peer's election jitter PRNG is reseeded from the run's seed, and every batch
@@ -99,6 +103,11 @@ type simReplica struct {
 	restarts    int64
 	view        simReplicaView
 	viewStale   bool
+	// durableCommit is the highest commit index the store has ever persisted,
+	// across crashes and restarts. Every entry through it is committed, and
+	// the store must keep holding it whatever recovery makes of it.
+	durableCommit uint64
+	storeStale    bool // the store changed since observe last checked it
 }
 
 // simStep is one kind of step and its weight in the schedule.
@@ -144,27 +153,51 @@ var simSchedule = []simStep{
 	{stepPartition, 2},
 }
 
+// simMode names the stale configuration gate a run's Peers carry. The modes
+// other than simGated are test-only hooks on the simulation's Peers, never a
+// production flag; they exist so the negative controls can show the
+// invariants see what the gate prevents.
+type simMode string
+
+const (
+	// simGated runs the production gate (resolveStaleStartupConfig).
+	simGated simMode = "gated"
+	// simPreFix runs the gate as it was before the campaign-config-current
+	// fix (#1473): the startup watermark NewPeer arms is resolved, but never
+	// raised to what the log later proves committed.
+	simPreFix simMode = "prefix"
+	// simNoGate removes the gate altogether, the startup half included.
+	simNoGate simMode = "nogate"
+)
+
+// simModes are the modes a replay accepts.
+var simModes = []simMode{simGated, simPreFix, simNoGate}
+
 // simOptions are the knobs a test sets on one run.
 type simOptions struct {
 	steps int
-	// withoutConfigGate is the test-only hook that removes the stale
-	// configuration gate (#1459) from every Peer, so the Finds test can show
-	// the invariants see the split brain it exists to prevent. It touches only
-	// the simulation's Peers, never a production flag.
-	withoutConfigGate bool
+	mode  simMode // "" is simGated
 }
 
 // simFailure is a run that broke an invariant, or whose Peer failed.
 type simFailure struct {
 	seed  int64
+	mode  simMode
 	step  int
 	err   error
 	trace []string
 }
 
 func (f *simFailure) Error() string {
-	return fmt.Sprintf("seed=%d step=%d: %v\nlast steps:\n  %s",
-		f.seed, f.step, f.err, strings.Join(f.trace, "\n  "))
+	return fmt.Sprintf("seed=%d mode=%s step=%d: %v\nreplay: %s\nlast steps:\n  %s",
+		f.seed, f.mode, f.step, f.err, simReplayCommand(f.seed, f.mode),
+		strings.Join(f.trace, "\n  "))
+}
+
+// simReplayCommand is the command that replays one seed in one mode.
+func simReplayCommand(seed int64, mode simMode) string {
+	return fmt.Sprintf("go test ./pkg/internal/raft -run 'TestClusterSim_Replay$' -sim.seed=%d -sim.mode=%s",
+		seed, mode)
 }
 
 func (f *simFailure) Unwrap() error { return f.err }
@@ -183,6 +216,19 @@ type clusterSim struct {
 	proposed int
 	step     int
 	trace    []string
+	// gate counts what the stale configuration gate saw.
+	gate simGateStats
+}
+
+// simGateStats counts the campaigns the stale configuration gate was asked
+// about. stale counts those where the log proved a config change committed
+// above both the fold and the watermark NewPeer armed: the condition the
+// campaign-config-current fix (#1473) raises the watermark for, and the one a
+// gate from before it would wave through.
+type simGateStats struct {
+	consulted int
+	stale     int
+	refused   int
 }
 
 // newClusterSim builds a pool of three to seven replicas. The first three to
@@ -211,7 +257,7 @@ func newClusterSim(seed int64, opts simOptions) (*clusterSim, error) {
 		st := &simStore{testLogReader: *newTestLogReader(
 			[]proto.Entry{bootstrap}, proto.State{Term: 1, Commit: 1})}
 		st.membership = proto.Membership{Addresses: maps(base)}
-		r := &simReplica{id: id, store: st}
+		r := &simReplica{id: id, store: st, durableCommit: st.state.Commit}
 		if err := s.start(r); err != nil {
 			return nil, err
 		}
@@ -230,14 +276,61 @@ func (s *clusterSim) start(r *simReplica) error {
 	}
 	p.r.rng = mathrand.New(mathrand.NewSource(s.seed*1_000_003 + int64(r.id)*7919 + r.restarts))
 	p.r.resetElectionTimeout()
-	if s.opts.withoutConfigGate {
+	switch s.opts.mode {
+	case "", simGated:
+		s.opts.mode = simGated
+	case simPreFix:
+		p.r.resolveStaleConfig = preFixResolver(p)
+	case simNoGate:
 		p.r.resolveStaleConfig = nil
+	default:
+		return fmt.Errorf("unknown simulation mode %q", s.opts.mode)
+	}
+	if resolve := p.r.resolveStaleConfig; resolve != nil {
+		p.r.resolveStaleConfig = s.watchGate(p, resolve)
 	}
 	r.peer = p
 	r.hold = false
 	r.lastApplied = 0
 	r.viewStale = true
 	return nil
+}
+
+// preFixResolver is resolveStaleStartupConfig as it was before the
+// campaign-config-current fix (#1473): it resolves the watermark NewPeer armed
+// from the recovered commit index and never raises it. The negative control
+// runs it so its failure isolates that fix, with the older startup gate
+// intact.
+func preFixResolver(p *Peer) func() bool {
+	return func() bool {
+		if p.staleConfigThrough == 0 {
+			return true
+		}
+		complete, err := p.replayConfigChangesFrom(p.configFoldedThrough+1, p.staleConfigThrough)
+		if err != nil || !complete {
+			return false
+		}
+		p.staleConfigThrough = 0
+		return true
+	}
+}
+
+// watchGate wraps a Peer's stale configuration gate to count, in s.gate, the
+// campaigns it was asked about, those that met the condition the
+// campaign-config-current fix covers, and those it refused.
+func (s *clusterSim) watchGate(p *Peer, resolve func() bool) func() bool {
+	return func() bool {
+		s.gate.consulted++
+		proven := max(p.r.log.committed, p.provenCommittedConfigIndex())
+		if proven > p.configFoldedThrough && proven > p.staleConfigThrough {
+			s.gate.stale++
+		}
+		ok := resolve()
+		if !ok {
+			s.gate.refused++
+		}
+		return ok
+	}
 }
 
 // run executes the schedule and returns the first failure, or nil.
@@ -257,7 +350,7 @@ func (s *clusterSim) run() error {
 }
 
 func (s *clusterSim) fail(err error) error {
-	return &simFailure{seed: s.seed, step: s.step, err: err, trace: slices.Clone(s.trace)}
+	return &simFailure{seed: s.seed, mode: s.opts.mode, step: s.step, err: err, trace: slices.Clone(s.trace)}
 }
 
 func (s *clusterSim) note(format string, args ...any) {
@@ -314,7 +407,7 @@ func (s *clusterSim) leaders() []*simReplica {
 func (s *clusterSim) doStep(kind string) error {
 	switch kind {
 	case stepDeliver:
-		s.deliver()
+		return s.deliver()
 	case stepDrop:
 		if len(s.net) > 0 {
 			i := s.rng.Intn(len(s.net))
@@ -336,7 +429,7 @@ func (s *clusterSim) doStep(kind string) error {
 			s.net = slices.Insert(s.net, 0, m)
 		}
 	case stepTick:
-		s.tick()
+		return s.tick()
 	case stepPersist:
 		return s.persistOne()
 	case stepCrash:
@@ -369,21 +462,26 @@ func (s *clusterSim) doStep(kind string) error {
 
 // deliver hands the one to six oldest messages in flight to their
 // destinations.
-func (s *clusterSim) deliver() {
+func (s *clusterSim) deliver() error {
 	for n := 1 + s.rng.Intn(6); n > 0 && len(s.net) > 0; n-- {
-		s.deliverOne()
+		if err := s.deliverOne(); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // deliverOne hands the oldest message in flight to its destination. A message
-// to a crashed replica, or across the cut, is lost.
-func (s *clusterSim) deliverOne() {
+// to a crashed replica, or across the cut, is lost. A replica the message
+// makes leader is recorded at once: a later message of the same step can
+// depose it before observe looks.
+func (s *clusterSim) deliverOne() error {
 	m := s.net[0]
 	s.net = s.net[1:]
 	r := s.replica(m.To)
 	if r == nil || r.peer == nil || (s.side != nil && s.side[m.From] != s.side[m.To]) {
 		s.note("lost %s", simMsgString(m))
-		return
+		return nil
 	}
 	s.note("deliver %s", simMsgString(m))
 	// A refused message (an unknown sender, a stale term) is the receiver's
@@ -391,6 +489,16 @@ func (s *clusterSim) deliverOne() {
 	_ = r.peer.Handle(m)
 	r.viewStale = true
 	s.sendFreeOrder(r)
+	return s.recordLeader(r)
+}
+
+// recordLeader records a live replica that leads into the election history,
+// which fails on a second leader of the same term.
+func (s *clusterSim) recordLeader(r *simReplica) error {
+	if r.peer == nil || !r.peer.IsLeader() {
+		return nil
+	}
+	return s.history.recordLeader(r.id, r.peer.r.term)
 }
 
 func (s *clusterSim) replica(id uint64) *simReplica {
@@ -403,7 +511,7 @@ func (s *clusterSim) replica(id uint64) *simReplica {
 // tick advances one logical clock tick on every live replica, each skipping
 // it with a small chance so clocks drift apart. The engine drains free-order
 // messages right after a tick (step.go), and so does this.
-func (s *clusterSim) tick() {
+func (s *clusterSim) tick() error {
 	s.note("tick")
 	for _, r := range s.live() {
 		if s.rng.Intn(8) == 0 {
@@ -412,7 +520,11 @@ func (s *clusterSim) tick() {
 		r.peer.Tick()
 		r.viewStale = true
 		s.sendFreeOrder(r)
+		if err := s.recordLeader(r); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func (s *clusterSim) sendFreeOrder(r *simReplica) {
@@ -489,6 +601,7 @@ func (s *clusterSim) cycle(r *simReplica, tear bool) error {
 		if err := r.store.Append(u.EntriesToSave[:keep]); err != nil {
 			return err
 		}
+		s.stored(r)
 		s.note("tear %d: %d of %d entries durable, state durable %v",
 			r.id, keep, n, r.store.state == u.State)
 		s.crash(r)
@@ -505,6 +618,7 @@ func (s *clusterSim) cycle(r *simReplica, tear bool) error {
 	if err := r.store.Append(u.EntriesToSave); err != nil {
 		return err
 	}
+	s.stored(r)
 	s.send(u.Messages)
 	if err := p.Commit(u); err != nil {
 		return fmt.Errorf("replica %d Commit: %w", r.id, err)
@@ -516,6 +630,13 @@ func (s *clusterSim) cycle(r *simReplica, tear bool) error {
 		r.lastApplied = u.CommittedEntries[n-1].Index
 	}
 	return nil
+}
+
+// stored notes that a replica's store changed: its durable commit index may
+// have risen, and observe checks the store again.
+func (s *clusterSim) stored(r *simReplica) {
+	r.durableCommit = max(r.durableCommit, r.store.state.Commit)
+	r.storeStale = true
 }
 
 // crash discards everything the replica held only in memory.
@@ -649,6 +770,15 @@ func (s *clusterSim) partition() {
 func (s *clusterSim) observe() error {
 	views := make([]simReplicaView, 0, len(s.replicas))
 	for _, r := range s.replicas {
+		// The store is checked up or down: a committed entry it loses while
+		// the replica is down must not hide behind a lower recovered commit
+		// index after the restart.
+		if r.storeStale {
+			if err := s.history.checkDurable(durableViewOf(r)); err != nil {
+				return err
+			}
+			r.storeStale = false
+		}
 		if r.peer == nil {
 			continue
 		}
@@ -694,6 +824,21 @@ func viewOf(r *simReplica) (simReplicaView, error) {
 	return v, nil
 }
 
+// durableViewOf is a replica's durable store as a view: the log it holds and
+// the highest commit index it ever persisted.
+func durableViewOf(r *simReplica) simReplicaView {
+	v := simReplicaView{ID: r.id, Committed: r.durableCommit}
+	if len(r.store.entries) == 0 {
+		return v
+	}
+	v.FirstIndex = r.store.entries[0].Index
+	v.Log = make([]simEntry, len(r.store.entries))
+	for i := range r.store.entries {
+		v.Log[i] = simEntryOf(r.store.entries[i])
+	}
+	return v
+}
+
 func simMsgString(m proto.Message) string {
 	return fmt.Sprintf("%v %d->%d term %d idx %d/%d commit %d n=%d reject=%v",
 		m.Type, m.From, m.To, m.Term, m.LogIndex, m.LogTerm, m.Commit, len(m.Entries), m.Reject)
@@ -709,48 +854,128 @@ const (
 )
 
 // simKnownSeeds are seeds kept as regression cases; with the gate in place
-// every one must run clean. Each reproduces #1459: it breaks an invariant both
-// with the stale configuration gate removed and with the gate as it was before
-// #1459 (raised only at construction). The first five break election safety
-// (two leaders in one term); the rest lose a committed entry from a later
-// leader.
+// every one must run clean, commit a membership change and reach the
+// condition the campaign-config-current fix (#1473) covers. Each reproduces
+// #1459: it breaks an invariant both with the stale configuration gate removed
+// and with the gate as it was before the fix (TestClusterSim_KnownSeeds*
+// below). The first five break election safety with the gate removed.
 var simKnownSeeds = []int64{1348, 1376, 2817, 3020, 3575, 363, 1021}
 
 // simTwoLeaderSeeds are the known seeds that break election safety with the
 // stale configuration gate removed.
 var simTwoLeaderSeeds = simKnownSeeds[:5]
 
-func runSim(t *testing.T, seed int64, opts simOptions) error {
+// Flags of TestClusterSim_Replay, the one entry point that replays any seed in
+// any mode (simReplayCommand prints it on every failure).
+var (
+	simSeedFlag  = flag.Int64("sim.seed", 0, "TestClusterSim_Replay: the seed to replay (0 skips the test)")
+	simModeFlag  = flag.String("sim.mode", string(simGated), "TestClusterSim_Replay: gated, prefix or nogate")
+	simStepsFlag = flag.Int("sim.steps", simSteps, "TestClusterSim_Replay: the number of steps")
+)
+
+func runSim(t *testing.T, seed int64, opts simOptions) (*clusterSim, error) {
 	t.Helper()
 	s, err := newClusterSim(seed, opts)
 	if err != nil {
 		t.Fatalf("seed=%d: %v", seed, err)
 	}
 	err = s.run()
-	t.Logf("seed=%d replicas=%d steps=%d committed=%d applied=%d terms=%d",
-		seed, len(s.replicas), opts.steps, s.history.maxCommitted,
-		len(s.history.applied), len(s.history.leaders))
-	return err
+	t.Logf("seed=%d mode=%s replicas=%d steps=%d committed=%d config changes=%d applied=%d terms=%d "+
+		"gate consulted=%d stale=%d refused=%d",
+		seed, s.opts.mode, len(s.replicas), opts.steps, s.history.maxCommitted,
+		s.committedConfigChanges(), len(s.history.applied), len(s.history.leaders),
+		s.gate.consulted, s.gate.stale, s.gate.refused)
+	return s, err
+}
+
+// committedConfigChanges counts the config changes committed after the
+// bootstrap entry.
+func (s *clusterSim) committedConfigChanges() int {
+	n := 0
+	for idx, e := range s.history.committed {
+		if idx > 1 && e.Type&proto.EntryTypeMask == proto.EntryConfigChange {
+			n++
+		}
+	}
+	return n
+}
+
+// requireSimFailure requires a run to break an invariant, not to fail on a
+// Peer error, and returns the invariant.
+func requireSimFailure(t *testing.T, seed int64, mode simMode, err error) *simViolation {
+	t.Helper()
+	var v *simViolation
+	if !errors.As(err, &v) {
+		t.Fatalf("seed=%d mode=%s: want an invariant violation, got %v", seed, mode, err)
+	}
+	return v
 }
 
 func TestClusterSim_RandomSchedules(t *testing.T) {
 	quietLogs(t)
 	for seed := int64(1); seed <= simRandomSeeds; seed++ {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-			if err := runSim(t, seed, simOptions{steps: simSteps}); err != nil {
+			if _, err := runSim(t, seed, simOptions{steps: simSteps}); err != nil {
 				t.Fatal(err)
 			}
 		})
 	}
 }
 
+// TestClusterSim_KnownSeeds runs the regression seeds with the gate in place.
+// Running clean is not enough: a gate that refused every campaign would leave
+// the cluster on its bootstrap configuration and break nothing. Each seed must
+// commit entries and a membership change, and its gate must meet the
+// condition the campaign-config-current fix covers, a campaign whose log
+// proves a config change committed above the watermark NewPeer armed.
 func TestClusterSim_KnownSeeds(t *testing.T) {
 	quietLogs(t)
 	for _, seed := range simKnownSeeds {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-			if err := runSim(t, seed, simOptions{steps: simSteps}); err != nil {
+			s, err := runSim(t, seed, simOptions{steps: simSteps})
+			if err != nil {
 				t.Fatal(err)
 			}
+			if s.history.maxCommitted < 2 || len(s.history.applied) < 2 {
+				t.Fatalf("seed=%d: no progress: committed through %d, applied %d entries",
+					seed, s.history.maxCommitted, len(s.history.applied))
+			}
+			if s.committedConfigChanges() == 0 {
+				t.Fatalf("seed=%d: no membership change committed", seed)
+			}
+			if s.gate.stale == 0 {
+				t.Fatalf("seed=%d: no campaign met the stale configuration condition "+
+					"(gate consulted %d times): the seed no longer covers #1459", seed, s.gate.consulted)
+			}
+		})
+	}
+}
+
+// TestClusterSim_KnownSeedsFailWithoutTheCampaignConfigFix is the negative
+// control the consensus-fault-evidence acceptance names: it undoes only the
+// campaign-config-current fix (#1473), keeping the startup gate that predates
+// it (preFixResolver), and requires every known seed to break an invariant:
+// the two-leader seeds election safety, the others a committed entry that a
+// later leader lacks.
+// Each seed is a subtest, so one replays alone with
+// -run 'TestClusterSim_KnownSeedsFailWithoutTheCampaignConfigFix/seed=N$'.
+func TestClusterSim_KnownSeedsFailWithoutTheCampaignConfigFix(t *testing.T) {
+	quietLogs(t)
+	for _, seed := range simKnownSeeds {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			_, err := runSim(t, seed, simOptions{steps: simSteps, mode: simPreFix})
+			v := requireSimFailure(t, seed, simPreFix, err)
+			want := invCommittedDurable
+			if slices.Contains(simTwoLeaderSeeds, seed) {
+				want = invElectionSafety
+			}
+			if v.Invariant != want {
+				t.Fatalf("seed=%d without the campaign-config-current fix: want an %q violation, got %v",
+					seed, want, v)
+			}
+			var f *simFailure
+			errors.As(err, &f)
+			t.Logf("seed=%d step=%d without the campaign-config-current fix: %v", seed, f.step, v)
 		})
 	}
 }
@@ -762,12 +987,136 @@ func TestClusterSim_KnownSeeds(t *testing.T) {
 func TestClusterSim_FindsTwoLeadersWithoutTheConfigGate(t *testing.T) {
 	quietLogs(t)
 	for _, seed := range simTwoLeaderSeeds {
-		err := runSim(t, seed, simOptions{steps: simSteps, withoutConfigGate: true})
-		var v *simViolation
-		if !errors.As(err, &v) || v.Invariant != invElectionSafety {
-			t.Fatalf("seed=%d without the config gate: want an %q violation, got %v",
-				seed, invElectionSafety, err)
-		}
-		t.Logf("seed=%d without the config gate: %v", seed, v)
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			_, err := runSim(t, seed, simOptions{steps: simSteps, mode: simNoGate})
+			v := requireSimFailure(t, seed, simNoGate, err)
+			if v.Invariant != invElectionSafety {
+				t.Fatalf("seed=%d without the config gate: want an %q violation, got %v",
+					seed, invElectionSafety, v)
+			}
+			t.Logf("seed=%d without the config gate: %v", seed, v)
+		})
 	}
+}
+
+// TestClusterSim_Replay replays one seed in one mode:
+//
+//	go test ./pkg/internal/raft -run 'TestClusterSim_Replay$' -sim.seed=N -sim.mode=gated|prefix|nogate
+//
+// It fails on any failure of the run, whatever the mode, and prints the run's
+// trace; without -sim.seed it skips.
+func TestClusterSim_Replay(t *testing.T) {
+	if *simSeedFlag == 0 {
+		t.Skip("no -sim.seed given")
+	}
+	mode := simMode(*simModeFlag)
+	if !slices.Contains(simModes, mode) {
+		t.Fatalf("-sim.mode=%s: want one of %v", mode, simModes)
+	}
+	quietLogs(t)
+	if _, err := runSim(t, *simSeedFlag, simOptions{steps: *simStepsFlag, mode: mode}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClusterSim_FailureNamesItsReplayCommand(t *testing.T) {
+	f := &simFailure{seed: 1348, mode: simPreFix, step: 7, err: errors.New("boom")}
+	want := "-run 'TestClusterSim_Replay$' -sim.seed=1348 -sim.mode=prefix"
+	if !strings.Contains(f.Error(), want) {
+		t.Fatalf("failure %q does not name its replay command %q", f.Error(), want)
+	}
+}
+
+// TestClusterSim_RecordsALeaderTheSameStepDeposes delivers, in one batch, the
+// votes that make replica 1 leader of a term another replica already led and
+// a later-term heartbeat that deposes it at once. Only a check at each
+// delivered message sees the second leader: by the end of the batch replica 1
+// is a follower again.
+func TestClusterSim_RecordsALeaderTheSameStepDeposes(t *testing.T) {
+	quietLogs(t)
+	s, err := newClusterSim(1, simOptions{steps: simSteps})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1 := s.replicas[0]
+	r1.peer.r.becomeCandidate()
+	term := r1.peer.r.term
+	r1.peer.r.drainMessages()
+	s.history.leaders[term] = 2 // replica 2 led this term earlier in the run
+	var others []uint64
+	for id := range r1.peer.GetMembership().Addresses {
+		if id != 1 {
+			others = append(others, id)
+		}
+	}
+	slices.Sort(others)
+	for _, id := range others {
+		s.net = append(s.net, proto.Message{Type: proto.RequestVoteResp, ShardID: 1,
+			From: id, To: 1, Term: term})
+	}
+	s.net = append(s.net, proto.Message{Type: proto.Heartbeat, ShardID: 1,
+		From: others[1], To: 1, Term: term + 1})
+
+	var first error
+	for len(s.net) > 0 {
+		if err := s.deliverOne(); err != nil && first == nil {
+			first = err
+		}
+	}
+	if r1.peer.IsLeader() || r1.peer.r.term != term+1 {
+		t.Fatalf("fixture: replica 1 must end the batch a follower at term %d, is leader=%v at term %d",
+			term+1, r1.peer.IsLeader(), r1.peer.r.term)
+	}
+	requireViolation(t, first, invElectionSafety)
+}
+
+// TestClusterSim_FindsACommittedEntryDroppedAcrossARestart drops the tail of
+// a crashed follower's durable committed prefix, state record included, and
+// restarts it. Recovery then starts from the lower commit index, so the
+// restarted follower's live view looks consistent; only the durable record
+// the simulation keeps across the crash shows the loss.
+func TestClusterSim_FindsACommittedEntryDroppedAcrossARestart(t *testing.T) {
+	quietLogs(t)
+	s, err := newClusterSim(1, simOptions{steps: simSteps})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.observe(); err != nil {
+		t.Fatal(err)
+	}
+	var f *simReplica
+	for s.step = 1; f == nil; s.step++ {
+		if s.step > simSteps {
+			t.Fatal("fixture: no follower persisted a commit index above 2")
+		}
+		if err := s.doStep(s.pickStep()); err != nil {
+			t.Fatal(s.fail(err))
+		}
+		if err := s.observe(); err != nil {
+			t.Fatal(s.fail(err))
+		}
+		for _, r := range s.live() {
+			if !r.peer.IsLeader() && r.durableCommit > 2 &&
+				uint64(len(r.store.entries)) >= r.durableCommit {
+				f = r
+				break
+			}
+		}
+	}
+	lost := f.durableCommit
+	s.crash(f)
+	f.store.entries = slices.Clone(f.store.entries[:lost-1])
+	f.store.state.Commit = lost - 1
+	f.storeStale = true
+	if err := s.start(f); err != nil {
+		t.Fatal(err)
+	}
+	v, err := viewOf(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.history.checkCommitted([]simReplicaView{v}); err != nil {
+		t.Fatalf("fixture: the restarted follower's live view already shows the loss: %v", err)
+	}
+	requireViolation(t, s.observe(), invCommittedDurable)
 }
