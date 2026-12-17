@@ -472,12 +472,14 @@ ci-netfault:
 # duplication, reordering and partitions between live replicas, with
 # membership churn, snapshot recovery and leadership transfer. Real-time
 # faults, so not in the pull-request gate: ci-netfault leaves this package to
-# this target. Replay a failure with QUICRAFT_FAULT_SEED=<logged seed>.
+# this target. Replay a failure with QUICRAFT_FAULT_SEED=<logged seed>. -v
+# keeps the seed and fault schedule of a passing run in the log: without it
+# go test prints nothing of a package that passes.
 FAULT_LIN_PKGS := $(INT_TEST_DIR)/linearizability/...
 
 .PHONY: ci-fault-linearizability
 ci-fault-linearizability:
-	$(GO) test -race -count=1 -tags='integration quicraft_netfault' -timeout=1800s -p 1 \
+	$(GO) test -v -race -count=1 -tags='integration quicraft_netfault' -timeout=1800s -p 1 \
 		-run '^TestFaults_' $(FAULT_LIN_PKGS)
 
 # ============================================================================
