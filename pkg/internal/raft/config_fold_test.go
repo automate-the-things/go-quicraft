@@ -449,7 +449,6 @@ func TestFold_OutOfOrderReadIsAGap(t *testing.T) {
 	}
 }
 
-
 // TestFold_ReadFailureFlagHeldUntilFailedIndexRead: a read that failed above
 // the processed index, with nothing in flight, leaves the flag set while a
 // batch is then in flight. The campaign gate's fold pass reaches its target,
