@@ -2543,3 +2543,81 @@ func TestQueryOCSPTruncatedResponseBody(t *testing.T) {
 		t.Fatalf("IsRevoked error = %v, want ErrOCSPUnavailable", err)
 	}
 }
+
+
+// TestReloadCRLs_SweepDoesNotPruneBetweenSignatureChecks forces the split
+// load: the reader of the second file runs the sweep after the first file's
+// early signature check verified it against a retained issuer, and before
+// the final check under issuerMu. The sweep must keep that issuer, so the
+// reload commits.
+func TestReloadCRLs_SweepDoesNotPruneBetweenSignatureChecks(t *testing.T) {
+	oldCA := newTestCA(t)
+	newCA := newTestCA(t)
+	files := map[string][]byte{
+		"old.crl": oldCA.createCRL(t, 41),
+		"new.crl": newCA.createCRL(t, 42),
+	}
+	var c *Checker
+	swept := false
+	c = NewChecker(Config{
+		Mode:     ModeCRL,
+		CRLPaths: []string{"old.crl", "new.crl"},
+		ReadCRLFile: func(path string) ([]byte, error) {
+			if path == "new.crl" {
+				swept = true
+				c.PruneRetainedIssuers(nil)
+			}
+			return files[path], nil
+		},
+	}, oldCA.cert)
+	c.SetIssuers(newCA.cert)
+
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("ReloadCRLs with a sweep between the signature checks = %v, want nil", err)
+	}
+	if !swept {
+		t.Fatal("the sweep did not run between the two signature checks")
+	}
+	if got := c.retainedSet(); len(got) != 1 || !got[0].Equal(oldCA.cert) {
+		t.Fatalf("retained after the reload = %d entries, want the old CA alone", len(got))
+	}
+}
+
+// TestReloadCRLs_EarlySignatureErrorClearedByFinalCheck checks that a CRL the
+// early check could not verify, because the bundle naming its signer was
+// published while a later file was read, does not fail the reload once the
+// final check under the new bundle passes for every list.
+func TestReloadCRLs_EarlySignatureErrorClearedByFinalCheck(t *testing.T) {
+	oldCA := newTestCA(t)
+	newCA := newTestCA(t)
+	files := map[string][]byte{
+		"new.crl": newCA.createCRL(t, 43),
+		"old.crl": oldCA.createCRL(t, 44),
+	}
+	var c *Checker
+	published := false
+	c = NewChecker(Config{
+		Mode:     ModeCRL,
+		CRLPaths: []string{"new.crl", "old.crl"},
+		ReadCRLFile: func(path string) ([]byte, error) {
+			if path == "old.crl" {
+				published = true
+				c.SetIssuers(oldCA.cert, newCA.cert)
+			}
+			return files[path], nil
+		},
+	}, oldCA.cert)
+
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("ReloadCRLs after the bundle naming the signer was published = %v, want nil", err)
+	}
+	if !published {
+		t.Fatal("the new bundle was not published between the two signature checks")
+	}
+	c.mu.RLock()
+	current := c.crlCurrent
+	c.mu.RUnlock()
+	if !current {
+		t.Fatal("the set is stale after a reload whose final checks all passed")
+	}
+}
