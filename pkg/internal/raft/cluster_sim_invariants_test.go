@@ -100,19 +100,24 @@ func violation(invariant, format string, args ...any) error {
 
 // simHistory accumulates what a run has shown so far.
 type simHistory struct {
-	leaders      map[uint64]uint64   // term -> the replica seen leading it
-	committed    map[uint64]simEntry // index -> the entry committed there
-	maxCommitted uint64
-	applied      map[uint64]simEntry // index -> the entry applied there
-	appliedBy    map[uint64]uint64   // index -> the replica that applied it first
+	leaders   map[uint64]uint64   // term -> the replica seen leading it
+	committed map[uint64]simEntry // index -> the entry committed there
+	// committedSeen is, per committed index, the term of the replica that
+	// first reported it committed. The entry was committed in that term or an
+	// earlier one, so every leader of that term or a later one must hold it.
+	committedSeen map[uint64]uint64
+	maxCommitted  uint64
+	applied       map[uint64]simEntry // index -> the entry applied there
+	appliedBy     map[uint64]uint64   // index -> the replica that applied it first
 }
 
 func newSimHistory() *simHistory {
 	return &simHistory{
-		leaders:   make(map[uint64]uint64),
-		committed: make(map[uint64]simEntry),
-		applied:   make(map[uint64]simEntry),
-		appliedBy: make(map[uint64]uint64),
+		leaders:       make(map[uint64]uint64),
+		committed:     make(map[uint64]simEntry),
+		committedSeen: make(map[uint64]uint64),
+		applied:       make(map[uint64]simEntry),
+		appliedBy:     make(map[uint64]uint64),
 	}
 }
 
@@ -199,10 +204,13 @@ func (h *simHistory) checkCommitted(views []simReplicaView) error {
 				continue
 			}
 			h.committed[idx] = e
+			h.committedSeen[idx] = v.Term
 			h.maxCommitted = max(h.maxCommitted, idx)
 		}
 	}
-	// Leader completeness: every leader holds every committed entry.
+	// Leader completeness: a leader holds every entry committed in its term or
+	// an earlier one. A deposed leader that has not yet heard of a later term
+	// may lack what that later term committed.
 	for i := range views {
 		v := &views[i]
 		if !v.Leader {
@@ -210,7 +218,7 @@ func (h *simHistory) checkCommitted(views []simReplicaView) error {
 		}
 		for idx := max(v.FirstIndex, 1); idx <= h.maxCommitted; idx++ {
 			rec, ok := h.committed[idx]
-			if !ok {
+			if !ok || h.committedSeen[idx] > v.Term {
 				continue
 			}
 			e, held := v.entryAt(idx)
@@ -357,6 +365,16 @@ func TestClusterSim_InvariantReportsCommittedEntryLostByLeader(t *testing.T) {
 	}
 	err = h.observe([]simReplicaView{testView(2, 2, true, 1, 1, 2)})
 	requireViolation(t, err, invCommittedDurable)
+
+	// A deposed leader of an older term need not hold what a later term
+	// committed.
+	h = newSimHistory()
+	if err := h.observe([]simReplicaView{testView(1, 5, true, 3, 1, 1, 5)}); err != nil {
+		t.Fatalf("first step: %v", err)
+	}
+	if err := h.observe([]simReplicaView{testView(2, 4, true, 1, 1, 1)}); err != nil {
+		t.Fatalf("stale leader of an older term reported: %v", err)
+	}
 }
 
 func TestClusterSim_InvariantReportsDifferentAppliedEntry(t *testing.T) {
