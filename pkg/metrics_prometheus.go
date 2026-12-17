@@ -981,6 +981,15 @@ func NewSampledMetricsCollector(inner MetricsCollector, sampleRate uint64) *Samp
 	}
 }
 
+// SetLogMemorySource forwards to the wrapped collector when it implements
+// LogMemoryMetrics. The gauge is read at scrape time, not observed, so it is
+// never sampled. It implements LogMemoryMetrics.
+func (s *SampledMetricsCollector) SetLogMemorySource(total func() uint64) {
+	if lm, ok := s.MetricsCollector.(LogMemoryMetrics); ok {
+		lm.SetLogMemorySource(total)
+	}
+}
+
 // shouldSample advances the given metric's own counter and reports whether
 // this observation is the one in SampleRate that gets recorded.
 func (s *SampledMetricsCollector) shouldSample(counter *atomic.Uint64) bool {
