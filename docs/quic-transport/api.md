@@ -134,6 +134,26 @@ pool. Replacing a CA is the [CA rollover runbook](ca-rollover.md).
 connection rather than reporting "not revoked", in every mode including
 `"crl"`.
 
+#### A CRL error per mode
+
+A CRL error means a not-found lookup cannot be trusted as "not revoked":
+`ErrCRLStale` (no fresh CRL is loaded) or `ErrNoCRLForIssuer` (CRL files are
+configured, but none of the loaded CRLs is signed by the leaf's issuer). Each
+issuer in the bundle that issues peer leaves needs its own CRL file. A serial
+found on a loaded CRL is revoked in every mode, whatever the errors.
+
+| `Mode` | CRL error under enforcement | With `AllowSoftFail` |
+|---|---|---|
+| `"crl"` | refused | admitted |
+| `"both"` | refused | admitted unless OCSP says revoked |
+| `"any"`, no responder | refused | admitted |
+| `"any"`, with a responder | refused, even when OCSP answers good | admitted unless OCSP says revoked |
+| `"ocsp"` | not consulted | not consulted |
+
+A refused handshake fails; a live connection whose leaf is refused is closed
+by the next 30-second check with `QUICErrRevoked`. A leaf whose issuer is not
+in the bundle at all is refused with `ErrNoIssuerCertificate` instead.
+
 The check is installed as `VerifyConnection`, so resumed sessions are checked
 too, and live connections are re-checked every 30 seconds.
 

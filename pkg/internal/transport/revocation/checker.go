@@ -39,19 +39,26 @@ import (
 type Mode string
 
 const (
-	// ModeCRL checks only CRL files.
+	// ModeCRL checks only CRL files. Under enforcement a CRL error refuses
+	// the certificate: no fresh CRL loaded (ErrCRLStale), or no loaded CRL
+	// signed by the certificate's issuer (ErrNoCRLForIssuer).
 	ModeCRL Mode = "crl"
 
-	// ModeOCSP checks only OCSP responders.
+	// ModeOCSP checks only OCSP responders. CRL files do not decide its
+	// verdict, so a CRL error never applies.
 	ModeOCSP Mode = "ocsp"
 
 	// ModeBoth consults both CRL and OCSP; a certificate reported revoked
 	// by EITHER source is treated as revoked. (Requiring both sources to
 	// agree would let a CRL-revoked certificate with a stale OCSP "good"
-	// pass — the weakest possible composition.)
+	// pass — the weakest possible composition.) Under enforcement a CRL
+	// error or an OCSP error refuses the certificate.
 	ModeBoth Mode = "both"
 
 	// ModeAny passes if either CRL or OCSP confirms revocation (default).
+	// Under enforcement a CRL error refuses the certificate, with or
+	// without a responder: a good OCSP answer does not admit a certificate
+	// over a CRL error.
 	ModeAny Mode = "any"
 )
 
@@ -969,9 +976,11 @@ func (c *Checker) isRevokedBoth(cert, issuer *x509.Certificate, scope, serial st
 // isRevokedAny consults whichever sources are configured.
 //
 // With a responder configured, unknown from either source fails closed under
-// enforcement: a revocation could be hiding behind the stale CRL or the
-// unreachable responder. With no responder it degenerates to the CRL policy,
-// including the missing-source backstop.
+// enforcement: a revocation could be hiding behind the stale CRL, the CRL
+// the leaf's issuer did not supply (ErrNoCRLForIssuer), or the unreachable
+// responder. A good OCSP answer therefore does not admit a leaf over a CRL
+// error. With no responder it degenerates to the CRL policy, including the
+// missing-source backstop.
 func (c *Checker) isRevokedAny(cert, issuer *x509.Certificate, scope, serial string) (bool, error) {
 	crlRevoked, crlErr := c.checkCRLStatus(scope, serial)
 	if crlRevoked {
@@ -1013,28 +1022,56 @@ func (c *Checker) isRevokedCRLTail(crlErr error) (bool, error) {
 
 // checkCRLStatus tests whether the serial is in the revoked set. The
 // second return value is non-nil when a not-found result cannot be
-// trusted as "not revoked": CRL paths are configured but no fresh,
-// fully-successful load is in effect (initial load pending, or the most
-// recent reload failed). A found (revoked) result is always trustworthy,
-// even from a stale set. Enforcement policy is applied by the caller.
-// The lookup consults the leaf's own issuer scope and the issuer-agnostic
-// scope used by AddRevokedSerial.
+// trusted as "not revoked":
+//   - ErrCRLStale: CRL paths are configured but no fresh, fully-successful
+//     load is in effect (initial load pending, or the most recent reload
+//     failed).
+//   - ErrNoCRLForIssuer: the set is current, but none of the loaded CRLs is
+//     signed by the leaf's resolved issuer, so the lookup could not have
+//     found an entry for it. Issuers are compared by subject and key
+//     (issuerScope), so a cross-signed copy of the signer matches. An
+//     unresolved issuer (anyIssuerScope) is left to the caller, which
+//     reports ErrNoIssuerCertificate.
+//
+// A found (revoked) result is always trustworthy, even from a stale set.
+// Enforcement policy is applied by the caller, which gives both errors the
+// same treatment. The lookup consults the leaf's own issuer scope and the
+// issuer-agnostic scope used by AddRevokedSerial.
 func (c *Checker) checkCRLStatus(scope, serial string) (bool, error) {
 	c.mu.RLock()
 	revoked := c.revokedLocked(scope, serial)
 	current := c.crlCurrent
+	covered := scope == anyIssuerScope || c.crlSignedByLocked(scope)
 	c.mu.RUnlock()
 	if revoked {
 		// Found in the set: revoked, whether the set came from CRL files
 		// or a programmatic AddRevokedSerial, and even when stale.
 		return true, nil
 	}
-	// Staleness only applies when CRL files are configured; a checker
-	// used purely programmatically (no paths) has nothing to go stale.
-	if len(c.cfg.CRLPaths) > 0 && !current {
+	// Staleness and coverage only apply when CRL files are configured; a
+	// checker used purely programmatically (no paths) has nothing to go
+	// stale and no CRL signer to match.
+	if len(c.cfg.CRLPaths) == 0 {
+		return false, nil
+	}
+	if !current {
 		return false, ErrCRLStale
 	}
+	if !covered {
+		return false, ErrNoCRLForIssuer
+	}
 	return false, nil
+}
+
+// crlSignedByLocked reports whether one of the loaded CRLs is signed by the
+// issuer with the given scope. The caller holds c.mu.
+func (c *Checker) crlSignedByLocked(scope string) bool {
+	for _, signer := range c.crlSigners {
+		if issuerScope(signer) == scope {
+			return true
+		}
+	}
+	return false
 }
 
 // checkOCSP queries the OCSP responder for the certificate's revocation
