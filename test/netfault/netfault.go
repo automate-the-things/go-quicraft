@@ -45,11 +45,25 @@
 // The blocked set is published as a whole through an atomic.Pointer, so the
 // send path reads it without a lock and a test may flip a partition while
 // traffic is in flight.
+//
+// # Seeded link faults
+//
+// Beyond partitions, a directed link can carry loss, delay and duplication
+// (SetLinkFaults). Reordering follows from per-message delays on one link: a
+// later message drawn a shorter delay overtakes an earlier one. Every decision
+// is derived from (seed, from, to, n), where n counts the messages decided on
+// that link, so the same seed and the same per-link send sequence give the
+// same decisions regardless of goroutine timing. The seed fixes the fault
+// schedule, not the timing: when a delayed message lands still depends on the
+// scheduler and the network. Injected reports how many faults were applied, so
+// a suite can assert its faults happened.
 package netfault
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // link identifies one directed edge between two replicas.
@@ -65,6 +79,54 @@ type state struct {
 	blocked map[link]struct{}
 	// isolated holds replicas cut off in BOTH directions from everyone.
 	isolated map[uint64]struct{}
+	// links holds the seeded loss/delay/duplicate plan of each faulted edge.
+	links map[link]*linkPlan
+	// seed is the value every link decision is derived from.
+	seed int64
+}
+
+// LinkFaults is the fault plan of one directed link. The zero value injects
+// nothing.
+type LinkFaults struct {
+	// Loss is the probability, in [0, 1], that a message is dropped.
+	Loss float64
+	// Duplicate is the probability, in [0, 1], that a delivered message is
+	// delivered twice.
+	Duplicate float64
+	// Delay is the fixed delay added to every delivered message.
+	Delay time.Duration
+	// Jitter adds a further delay drawn uniformly from [0, Jitter) per
+	// message. A non-zero Jitter reorders messages on the link.
+	Jitter time.Duration
+}
+
+// Action is the decision for one outbound message. The zero value delivers it
+// once, at once.
+type Action struct {
+	// Drop discards the message silently.
+	Drop bool
+	// Delay holds the message back before it is enqueued.
+	Delay time.Duration
+	// Duplicates is the number of extra copies to deliver.
+	Duplicates int
+}
+
+// Counters reports the faults applied since the last Heal.
+type Counters struct {
+	// Dropped counts messages Decide dropped, by partition or by loss.
+	Dropped uint64
+	// Delayed counts messages Decide delayed.
+	Delayed uint64
+	// Duplicated counts extra copies Decide asked for.
+	Duplicated uint64
+}
+
+// linkPlan is one faulted edge: its plan and the number of messages decided
+// on it. The sequence is shared by every published state until the plan is
+// cleared, so a mutation elsewhere does not restart it.
+type linkPlan struct {
+	faults LinkFaults
+	seq    *atomic.Uint64
 }
 
 var (
@@ -73,6 +135,11 @@ var (
 	// cur is nil until the first mutator runs, which keeps the send path at a
 	// single nil check for suites that never inject.
 	cur atomic.Pointer[state]
+
+	// Injected-fault counters, reset by Heal.
+	dropped    atomic.Uint64
+	delayed    atomic.Uint64
+	duplicated atomic.Uint64
 )
 
 // Drop reports whether a message must be dropped. The transport calls this on
@@ -105,6 +172,7 @@ func mutate(fn func(*state)) {
 	next := &state{
 		blocked:  make(map[link]struct{}),
 		isolated: make(map[uint64]struct{}),
+		links:    make(map[link]*linkPlan),
 	}
 	if c := cur.Load(); c != nil {
 		for k := range c.blocked {
@@ -113,6 +181,10 @@ func mutate(fn func(*state)) {
 		for k := range c.isolated {
 			next.isolated[k] = struct{}{}
 		}
+		for k, p := range c.links {
+			next.links[k] = p
+		}
+		next.seed = c.seed
 	}
 	fn(next)
 	cur.Store(next)
@@ -166,10 +238,13 @@ func Heal() {
 	mu.Lock()
 	defer mu.Unlock()
 	cur.Store(nil)
+	dropped.Store(0)
+	delayed.Store(0)
+	duplicated.Store(0)
 }
 
 // BlockedCount reports how many faults are currently installed — directed edges
-// plus isolated replicas.
+// plus isolated replicas plus links carrying a SetLinkFaults plan.
 //
 // It exists so a test can assert its own fault setup took effect rather than
 // silently exercising a healthy cluster. That is not hypothetical: a partition
@@ -181,5 +256,136 @@ func BlockedCount() int {
 	if s == nil {
 		return 0
 	}
-	return len(s.blocked) + len(s.isolated)
+	return len(s.blocked) + len(s.isolated) + len(s.links)
+}
+
+// SetSeed sets the seed every link decision is derived from and restarts the
+// per-link message sequences, so the schedule replays from its first message.
+// Log the seed: it is the only thing needed to replay a fault schedule.
+func SetSeed(seed int64) {
+	mutate(func(s *state) {
+		s.seed = seed
+		for k, p := range s.links {
+			s.links[k] = &linkPlan{faults: p.faults, seq: new(atomic.Uint64)}
+		}
+	})
+}
+
+// Seed returns the seed set by SetSeed, or 0.
+func Seed() int64 {
+	if s := cur.Load(); s != nil {
+		return s.seed
+	}
+	return 0
+}
+
+// SetLinkFaults installs the loss/delay/duplicate plan of the directed link
+// from->to, replacing any earlier plan of that link but keeping its message
+// sequence. The zero LinkFaults removes the plan. It panics on a probability
+// outside [0, 1] or a negative duration: a mistyped plan must not quietly
+// test a healthy network.
+func SetLinkFaults(from, to uint64, f LinkFaults) {
+	if f.Loss < 0 || f.Loss > 1 || f.Duplicate < 0 || f.Duplicate > 1 || f.Delay < 0 || f.Jitter < 0 {
+		panic(fmt.Sprintf("netfault: invalid LinkFaults %+v", f))
+	}
+	l := link{from: from, to: to}
+	mutate(func(s *state) {
+		if f == (LinkFaults{}) {
+			delete(s.links, l)
+			return
+		}
+		seq := new(atomic.Uint64)
+		if p, ok := s.links[l]; ok {
+			seq = p.seq
+		}
+		s.links[l] = &linkPlan{faults: f, seq: seq}
+	})
+}
+
+// Decide returns the action for one outbound message on from->to. A partition
+// (BlockLink, Isolate, Partition) drops it as Drop does; otherwise the link's
+// seeded plan decides. The n-th call for a faulted link always yields the
+// same action for the same seed. Every fault returned is counted (Injected).
+//
+// shardID is ignored, as in Drop.
+func Decide(shardID, from, to uint64) Action {
+	s := cur.Load()
+	if s == nil {
+		return Action{}
+	}
+	var a Action
+	if Drop(shardID, from, to) {
+		a.Drop = true
+	} else if p, ok := s.links[link{from: from, to: to}]; ok {
+		a = p.decide(s.seed, from, to)
+	}
+	switch {
+	case a.Drop:
+		dropped.Add(1)
+	default:
+		if a.Delay > 0 {
+			delayed.Add(1)
+		}
+		if a.Duplicates > 0 {
+			duplicated.Add(uint64(a.Duplicates))
+		}
+	}
+	return a
+}
+
+// Injected returns the faults Decide applied since the last Heal.
+func Injected() Counters {
+	return Counters{
+		Dropped:    dropped.Load(),
+		Delayed:    delayed.Load(),
+		Duplicated: duplicated.Load(),
+	}
+}
+
+// Draw salts keep the loss, duplicate and jitter draws of one message
+// independent.
+const (
+	saltLoss uint64 = iota + 1
+	saltDuplicate
+	saltJitter
+)
+
+// decide draws the n-th message's action on this link.
+func (p *linkPlan) decide(seed int64, from, to uint64) Action {
+	n := p.seq.Add(1) - 1
+	f := p.faults
+	if f.Loss > 0 && unit(draw(seed, from, to, n, saltLoss)) < f.Loss {
+		return Action{Drop: true}
+	}
+	a := Action{Delay: f.Delay}
+	if f.Jitter > 0 {
+		a.Delay += time.Duration(draw(seed, from, to, n, saltJitter) % uint64(f.Jitter))
+	}
+	if f.Duplicate > 0 && unit(draw(seed, from, to, n, saltDuplicate)) < f.Duplicate {
+		a.Duplicates = 1
+	}
+	return a
+}
+
+// draw hashes (seed, from, to, n, salt) to 64 pseudo-random bits with
+// splitmix64 rounds. A pure function of its inputs, so no shared generator
+// state couples the links or the goroutines that send on them.
+func draw(seed int64, from, to, n, salt uint64) uint64 {
+	h := mix(uint64(seed) ^ salt)
+	h = mix(h ^ from)
+	h = mix(h ^ to)
+	return mix(h ^ n)
+}
+
+// mix is the splitmix64 finaliser.
+func mix(x uint64) uint64 {
+	x += 0x9e3779b97f4a7c15
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	return x ^ (x >> 31)
+}
+
+// unit maps 64 bits to a float64 in [0, 1).
+func unit(x uint64) float64 {
+	return float64(x>>11) / (1 << 53)
 }

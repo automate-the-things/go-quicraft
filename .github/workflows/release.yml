@@ -339,6 +339,25 @@ jobs:
       - name: Run errfs suite
         run: go test -race -count=1 -tags=quicraft_errfs ./test/errfs/...
 
+  # LOCAL (#1465): the mixed-version upgrade test (quicraft_nextwire), through
+  # the same Makefile target as ci.yml.
+  nextwire:
+    name: Gate - mixed-version upgrade
+    runs-on: ubuntu-latest
+    needs: validate
+    timeout-minutes: 20
+    steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: ${{ runner.environment != 'self-hosted' }}
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Run the mixed-version upgrade test
+        run: make ci-nextwire
+
   fips:
     name: Gate - FIPS [GODEBUG=fips140=only]
     runs-on: ubuntu-latest
@@ -501,7 +520,7 @@ jobs:
       # Creates the GitHub release and uploads its assets.
       contents: write
     # Nothing publishes until every gate above is green.
-    needs: [validate, lint, security, trivy, integration, netfault, errfs, fips, zero-rtt, fuzz, modules, contrib-dragonboat]
+    needs: [validate, lint, security, trivy, integration, netfault, errfs, nextwire, fips, zero-rtt, fuzz, modules, contrib-dragonboat]
     timeout-minutes: 30
     steps:
       - name: Checkout
