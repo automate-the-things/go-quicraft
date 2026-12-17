@@ -761,9 +761,27 @@ func TestFormatVersioningDocsAgree(t *testing.T) {
 		t.Fatal("user.md's upgrade procedure has no step 1")
 	}
 	backup, _, _ = strings.Cut(backup, "\n2. ")
-	for _, want := range []string{"committed index", "has applied", "covers the committed index"} {
+	// The barrier runs on the source binary, v1.0.0-rc.1 included, which
+	// has RequestState.Result but no Wait; the scratch restore must not
+	// share a DataDir with production or the source replica.
+	for _, want := range []string{"committed index", "has applied", "covers the committed index", "RequestState.Result()", "deadline", "`Release`", "no error", "every `Config.DataDir` on scratch paths"} {
 		if !strings.Contains(backup, want) {
 			t.Errorf("user.md step 1 does not say %q:\n%s", want, backup)
+		}
+	}
+	if strings.Contains(backup, "(`RequestState.Wait`)") {
+		t.Errorf("user.md step 1 waits with RequestState.Wait, which v1.0.0-rc.1 lacks:\n%s", backup)
+	}
+	_, wipe, ok := strings.Cut(steps, "\n5. ")
+	if !ok {
+		t.Fatal("user.md's upgrade procedure has no step 5")
+	}
+	// The wipe covers shard data a Config.DataDir keeps outside NodeHostDir,
+	// or the restore goes to a fresh path: a DataDir left in place fails the
+	// import after the WAL is gone.
+	for _, want := range []string{"`Config.DataDir` that lies outside them", "ImportSnapshotDirExistsError", "fresh, empty `DataDir`"} {
+		if !strings.Contains(wipe, want) {
+			t.Errorf("user.md step 5 does not say %q:\n%s", want, wipe)
 		}
 	}
 	_, keep, ok := strings.Cut(steps, "\n4. ")
