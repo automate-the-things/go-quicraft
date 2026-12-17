@@ -155,3 +155,71 @@ func TestSnapshotResend_AnsweredProbeSendsNoSnapshot(t *testing.T) {
 		t.Fatalf("follower remote %s, want replicating with match >= 6", rm)
 	}
 }
+
+// expireSnapshotWait sends replica 1 the leader's snapshot and runs the
+// leader's snapshot countdowns, with no status report and no answer, until
+// the snapshot wait expires into probe. It drops every message sent.
+func expireSnapshotWait(t *testing.T, ld *raft) {
+	t.Helper()
+	rm := ld.remotes[1]
+	ld.sendSnapshot(1)
+	ld.drainMessages()
+	if rm.state != remoteSnapshot {
+		t.Fatalf("follower remote %s after sendSnapshot, want snapshot", rm)
+	}
+	for range snapshotTransferTicks + 1 {
+		ld.tickSnapshotWaits()
+		ld.drainMessages()
+		if rm.state == remoteProbe {
+			return
+		}
+	}
+	t.Fatalf("follower remote %s, the snapshot wait never expired", rm)
+}
+
+// sentSnapshots returns the index of each snapshot in msgs sent to replica 1.
+func sentSnapshots(msgs []proto.Message) []uint64 {
+	var sent []uint64
+	for _, m := range msgs {
+		if m.To == 1 && m.Type == proto.InstallSnapshot {
+			sent = append(sent, m.Snapshot.Index)
+		}
+	}
+	return sent
+}
+
+// TestSnapshotResend_StaleRejectionKeepsRetryArmed pins that a rejection the
+// leader does not accept as the answer to the probe after a snapshot leaves
+// the retry timer armed: the latest snapshot is still sent when it expires.
+func TestSnapshotResend_StaleRejectionKeepsRetryArmed(t *testing.T) {
+	ld, lr := newResendLeader(t)
+	rm := ld.remotes[1]
+	expireSnapshotWait(t, ld)
+	ld.sendAppend(1) // the probe after the snapshot
+	if !rm.probeSent {
+		t.Fatalf("follower remote %s, want a probe sent", rm)
+	}
+	ld.drainMessages()
+	lr.snapshot = proto.Snapshot{Index: 5, Term: 2, Membership: threeNodeMembership()}
+
+	// A rejection of an index the probe did not check: stale.
+	stale := proto.Message{
+		Type: proto.ReplicateResp, From: 1, To: 2, Term: ld.term,
+		Reject: true, LogIndex: rm.next - 2, Hint: 1, LogTerm: 2,
+	}
+	if err := ld.step(stale); err != nil {
+		t.Fatalf("stale rejection: %v", err)
+	}
+	if rm.state != remoteProbe || !rm.probeSent {
+		t.Fatalf("follower remote %s after a stale rejection, want the probe still outstanding", rm)
+	}
+
+	var sent []uint64
+	for range snapshotAckWaitMultiplier*ld.electionTimeout + 1 {
+		ld.tickSnapshotWaits()
+		sent = append(sent, sentSnapshots(ld.drainMessages())...)
+	}
+	if !slices.Equal(sent, []uint64{5}) {
+		t.Fatalf("snapshots sent after the stale rejection %v, want the latest, at 5", sent)
+	}
+}
