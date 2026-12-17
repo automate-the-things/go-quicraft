@@ -69,6 +69,11 @@ type nextWireCluster struct {
 	ids    map[uint64]string
 	create func(shardID, replicaID uint64) interface{}
 
+	// whileDown, when set, runs in upgrade after replica i's old host is
+	// closed and before its replacement opens: the surviving quorum serves
+	// alone.
+	whileDown func(i int)
+
 	// afterRestart, when set, runs in rollingUpgrade once replica i is back
 	// on the next build, before the phase's checkpoint proposal.
 	afterRestart func(i int)
@@ -151,6 +156,9 @@ func (c *nextWireCluster) upgrade(i int) {
 	n.host = nil
 	c.mu.Unlock()
 	old.Close()
+	if c.whileDown != nil {
+		c.whileDown(i)
+	}
 	h, err := NewHost(nextWireHostConfig(n), WithoutEncryption(), withWireWindow(nextBuildWire()))
 	if err != nil {
 		c.t.Fatalf("upgrade NewHost[%d]: %v", i, err)
@@ -177,6 +185,39 @@ func (c *nextWireCluster) committed() (uint64, bool) {
 		v = got
 	}
 	return v, true
+}
+
+// leader is the index of the replica that reports itself leader, or -1.
+func (c *nextWireCluster) leader() int {
+	for i, n := range c.nodes {
+		if info, err := n.host.ShardInfo(nextWireShard); err == nil && info.IsLeader {
+			return i
+		}
+	}
+	return -1
+}
+
+// leadOn moves leadership to replica i, asking whichever replica leads to
+// transfer it, until replica i reports itself leader.
+func (c *nextWireCluster) leadOn(i int) {
+	c.t.Helper()
+	var lastErr error
+	if waitUntil(20*time.Second, func() bool {
+		l := c.leader()
+		if l == i {
+			return true
+		}
+		if l >= 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			lastErr = c.nodes[l].host.RequestLeaderTransfer(ctx, nextWireShard, uint64(i+1))
+			cancel()
+			time.Sleep(50 * time.Millisecond)
+		}
+		return c.leader() == i
+	}) {
+		return
+	}
+	c.t.Fatalf("replica %d never took leadership (leader %d): %v", i+1, c.leader()+1, lastErr)
 }
 
 // propose commits one entry through whichever replica leads, retrying across
@@ -222,6 +263,15 @@ func TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts(t *testing.T) {
 		c.startShard(i)
 	}
 	w := c.startWriter()
+	// The surviving quorum must acknowledge writes while each replica is
+	// down, not only once it is back: an upgrade that stalls writes for the
+	// whole restart would pass otherwise.
+	c.whileDown = func(i int) {
+		base := w.count()
+		if !waitUntil(20*time.Second, func() bool { return w.count() > base }) {
+			t.Fatalf("the writer had no write acknowledged while replica %d was down (%d before)", i+1, base)
+		}
+	}
 	// The writer must make progress after every restart, not only before the
 	// first: an upgrade that stalls writes until the end would pass otherwise.
 	c.afterRestart = func(i int) {
@@ -270,12 +320,20 @@ func (c *nextWireCluster) rollingUpgrade() {
 		if c.afterRestart != nil {
 			c.afterRestart(i)
 		}
+		// An upgraded replica must lead while an old one is still present:
+		// only an upgraded leader can propose the switch, so only then does
+		// the window exercise the guard that refuses it early.
+		c.leadOn(i)
 		c.propose(fmt.Sprintf("mixed-%d", i))
 		// Kept: the absence of a switch in this window is the behaviour under test.
 		// Give an upgraded leader time to see every advertisement and, if it
 		// wrongly would, propose: a switch while a replica runs the old build
 		// would cut it off.
 		time.Sleep(3 * wireSwitchRetryInterval)
+		if l := c.leader(); l < 0 || l > i {
+			t.Fatalf("after upgrading %d of 3, leadership left the upgraded replicas during the window (leader %d)",
+				i+1, l+1)
+		}
 		for j, n := range c.nodes {
 			if v := n.host.engine.GetNode(nextWireShard).Peer().WireVersion(); v != previous {
 				t.Fatalf("after upgrading %d of 3, replica %d committed WireVersion %d, want %d",
@@ -371,8 +429,9 @@ var _ sm.StateMachine = (*nextWireKeySM)(nil)
 // nextWireWriter proposes unique keys through whichever replica leads until
 // stopped, and keeps the ones the cluster acknowledged.
 type nextWireWriter struct {
-	done  chan struct{}
-	ended chan struct{}
+	done     chan struct{}
+	ended    chan struct{}
+	stopOnce sync.Once
 
 	mu    sync.Mutex // guards acked while the writer runs
 	acked []string
@@ -385,8 +444,13 @@ func (w *nextWireWriter) count() int {
 	return len(w.acked)
 }
 
+// startWriter starts the writer and registers its stop and join with the
+// test's cleanup, so a test that fails mid-upgrade does not leave it polling
+// the hosts. The cleanup runs before the hosts close (cleanups run last
+// registered first).
 func (c *nextWireCluster) startWriter() *nextWireWriter {
 	w := &nextWireWriter{done: make(chan struct{}), ended: make(chan struct{})}
+	c.t.Cleanup(func() { w.stop() })
 	go func() {
 		defer close(w.ended)
 		for seq := 0; ; seq++ {
@@ -425,9 +489,10 @@ func (c *nextWireCluster) startWriter() *nextWireWriter {
 	return w
 }
 
-// stop ends the writer and returns the acknowledged keys.
+// stop ends the writer, waits for it to return and returns the acknowledged
+// keys. It is safe to call more than once.
 func (w *nextWireWriter) stop() []string {
-	close(w.done)
+	w.stopOnce.Do(func() { close(w.done) })
 	<-w.ended
 	w.mu.Lock()
 	defer w.mu.Unlock()
