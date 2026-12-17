@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -355,6 +356,57 @@ func TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites(t *testing.T)
 
 	importTermRequireAnswered(ctx, t, c, []int{1, 2}, keys, snapTerm)
 	importTermRequireAnsweredTerm(t, c, []int{1, 2}, snapTerm)
+}
+
+// TestOnSnapshotCompleted_RecoverCompletesConfirmedReads: a replica caught up
+// by InstallSnapshot alone, with no entry past the snapshot, never fires
+// OnApplied, so the recovered snapshot is the only event that moves its
+// applied index. A read confirmed at the snapshot's index must complete when
+// the snapshot is recovered, and a recover must never lower the applied index.
+func TestOnSnapshotCompleted_RecoverCompletesConfirmedReads(t *testing.T) {
+	h, err := NewHost(testHostConfig(t), WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc,
+		testShardConfig(1, 1)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	waitForLeader(t, h, 1)
+	ns := testLoadNode(h, 1)
+	ns.lastApplied.Store(3)
+
+	rs := newRequestState(NewRequestStatePool(), 100, time.Time{}, true)
+	ns.pendingReadsMu.Lock()
+	ns.pendingReads[100] = &pendingRead{rs: rs, readIndex: 46, confirmed: true}
+	ns.pendingReadsMu.Unlock()
+
+	cb := &hostEngineCallback{h: h}
+	cb.OnSnapshotCompleted(1, 46, engine.SnapshotRecover, nil)
+
+	if got := ns.lastApplied.Load(); got != 46 {
+		t.Fatalf("lastApplied = %d after recovering snapshot 46, want 46", got)
+	}
+	select {
+	case result := <-rs.ResultC():
+		if result.Err != nil || result.Value != 46 {
+			t.Fatalf("read result = (%d, %v), want (46, nil)", result.Value, result.Err)
+		}
+	default:
+		t.Fatal("a read confirmed at the recovered snapshot's index is still pending: " +
+			"a snapshot-only replica never answers it")
+	}
+	rs.Release()
+
+	cb.OnSnapshotCompleted(1, 20, engine.SnapshotRecover, nil)
+	if got := ns.lastApplied.Load(); got != 46 {
+		t.Fatalf("lastApplied = %d after recovering an older snapshot 20, want 46 kept", got)
+	}
+	cb.OnSnapshotCompleted(1, 60, engine.SnapshotRecover, errors.New("restore failed"))
+	if got := ns.lastApplied.Load(); got != 46 {
+		t.Fatalf("lastApplied = %d after a failed recover, want 46 kept", got)
+	}
 }
 
 // errImportTermCrash is what importCrashLogDB returns for a write the process
