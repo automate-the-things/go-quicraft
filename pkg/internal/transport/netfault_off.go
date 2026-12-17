@@ -46,11 +46,15 @@ type netFaultAction struct {
 // It is never called in this build.
 func netFaultDecide(_, _, _ uint64) netFaultAction { return netFaultAction{} }
 
-// netFaultDelivered is the no-op stand-in. It is never called in this build.
-func netFaultDelivered(_, _ uint64, _ netFaultAction) {}
+// netFaultSent is the no-op stand-in. It is never called in this build.
+func netFaultSent(_, _, _, _ uint64) {}
 
-// netFaultHold is the no-op stand-in. It is never called in this build.
-func netFaultHold() {}
+// netFaultReceived is the no-op stand-in. It is never called in this build.
+func netFaultReceived(_, _, _ uint64) {}
 
 // netFaultSettle is the no-op stand-in. It is never called in this build.
 func netFaultSettle() {}
+
+// netFaultSnapshotStarted is the no-op stand-in. It is never called in this
+// build.
+func netFaultSnapshotStarted(_, _ uint64) {}

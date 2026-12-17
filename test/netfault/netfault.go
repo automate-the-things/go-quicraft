@@ -56,11 +56,13 @@
 // same decisions regardless of goroutine timing. The seed fixes the fault
 // schedule, not the timing: when a delayed message lands still depends on the
 // scheduler and the network. Injected reports how many faults were applied, so
-// a suite can assert its faults happened.
+// a suite can assert its faults happened, and Inversions how many messages
+// the receiving transport took out of their send order.
 package netfault
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -110,8 +112,9 @@ type Action struct {
 	// Duplicates is the number of extra copies to deliver.
 	Duplicates int
 	// Seq is the message's 1-based position in its link's send order, or 0
-	// when the link carries no plan. The transport hands it back to Delivered
-	// as it releases each copy, so Inversions can count reordering.
+	// when the link carries no plan. The transport registers it with Sent
+	// under the message's content key, and the receiving transport reports
+	// the key to Received, so Inversions counts reordering as received.
 	Seq uint64
 }
 
@@ -122,6 +125,9 @@ type Counters struct {
 	// Partitioned counts the messages among Dropped that a blocked link or an
 	// isolated replica dropped: the partition's drops, without random loss.
 	Partitioned uint64
+	// Lost counts the messages among Dropped that a link's random loss
+	// dropped, without the partition's drops.
+	Lost uint64
 	// Delayed counts messages Decide delayed.
 	Delayed uint64
 	// Duplicated counts extra copies Decide asked for.
@@ -137,20 +143,53 @@ type linkPlan struct {
 	order  *deliveryOrder
 }
 
-// deliveryOrder records the order in which a link's transport released its
-// messages: the highest send position released so far and the number of
-// releases that came after a later-sent message's.
+// deliveryOrder records the order in which a link's receiver took its
+// messages. The sender registers each message's send position under its
+// content key (sent); the receiver reports the key of each message it takes
+// (received). Only the first reception of a registered message counts: it
+// takes the lowest send position still waiting under that key, so a later
+// copy of a message already received matches nothing, and distinct messages
+// with equal content are taken in send order, which can hide but never invent
+// an inversion. An inversion is a first reception whose send position is
+// below the highest one received before it.
 type deliveryOrder struct {
 	mu         sync.Mutex
+	waiting    map[uint64][]uint64
 	high       uint64
 	inversions uint64
 }
 
-// release records that the message at send position seq was released.
-// Copies of one message share seq and are not inversions of each other.
-func (o *deliveryOrder) release(seq uint64) {
+// sent registers that the message at send position seq, with content key key,
+// is on its way. Concurrent senders on one link may register out of order, so
+// each key's positions are kept sorted.
+func (o *deliveryOrder) sent(key, seq uint64) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if o.waiting == nil {
+		o.waiting = make(map[uint64][]uint64)
+	}
+	q := o.waiting[key]
+	i := sort.Search(len(q), func(i int) bool { return q[i] > seq })
+	q = append(q, 0)
+	copy(q[i+1:], q[i:])
+	q[i] = seq
+	o.waiting[key] = q
+}
+
+// received records that the receiver took a message with content key key.
+func (o *deliveryOrder) received(key uint64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	q := o.waiting[key]
+	if len(q) == 0 {
+		return
+	}
+	seq := q[0]
+	if len(q) == 1 {
+		delete(o.waiting, key)
+	} else {
+		o.waiting[key] = q[1:]
+	}
 	if seq < o.high {
 		o.inversions++
 		return
@@ -169,13 +208,30 @@ var (
 	dropped atomic.Uint64
 	// partitioned counts the drops a cut made, without random loss.
 	partitioned atomic.Uint64
-	// held is the number of copies the transport holds back and has not yet
-	// released; holds counts every copy ever held. Heal resets neither: a
-	// copy held before a Heal is still in flight after it.
+	// lost counts the drops random link loss made, without the cut's.
+	lost atomic.Uint64
+	// held is the number of delayed copies Decide asked for whose timer has
+	// not yet been reported settled; holds counts every delayed copy ever
+	// asked for. Decide registers both under decideMu, with the decision.
+	// Heal resets neither: a copy held before a Heal is still in flight
+	// after it.
 	held       atomic.Int64
 	holds      atomic.Uint64
 	delayed    atomic.Uint64
 	duplicated atomic.Uint64
+
+	// decideMu is the one lock over a decision and the registration of the
+	// work it leaves outstanding: Decide holds it shared while it reads the
+	// plan, counts the fault and registers the delayed copies as held, and
+	// Heal holds it exclusively while it clears the plan and the counters,
+	// so no decision made under the old plan is counted or registered once
+	// Heal returns.
+	decideMu sync.RWMutex
+
+	// streamsMu guards streams, the snapshot streams started to each
+	// replica over the life of the process.
+	streamsMu sync.Mutex
+	streams   = make(map[uint64]uint64)
 )
 
 // Drop reports whether a message must be dropped. The transport calls this on
@@ -273,13 +329,12 @@ func Partition(groupA, groupB []uint64) {
 func Heal() {
 	mu.Lock()
 	defer mu.Unlock()
-	cur.Store(nil)
-	// Wait out every Decide that read the old plan, so its counts land
-	// before they are cleared and DecidedHolds covers its copies.
 	decideMu.Lock()
 	defer decideMu.Unlock()
+	cur.Store(nil)
 	dropped.Store(0)
 	partitioned.Store(0)
+	lost.Store(0)
 	delayed.Store(0)
 	duplicated.Store(0)
 }
@@ -346,7 +401,9 @@ func SetLinkFaults(from, to uint64, f LinkFaults) {
 // Decide returns the action for one outbound message on from->to. A partition
 // (BlockLink, Isolate, Partition) drops it as Drop does; otherwise the link's
 // seeded plan decides. The n-th call for a faulted link always yields the
-// same action for the same seed. Every fault returned is counted (Injected).
+// same action for the same seed. Every fault returned is counted (Injected),
+// and every delayed copy is registered as held (Pending) before Decide
+// returns: the transport must Settle each one when its timer fires.
 //
 // shardID is ignored, as in Drop.
 func Decide(shardID, from, to uint64) Action {
@@ -362,6 +419,9 @@ func Decide(shardID, from, to uint64) Action {
 		partitioned.Add(1)
 	} else if p, ok := s.links[link{from: from, to: to}]; ok {
 		a = p.decide(s.seed, from, to)
+		if a.Drop {
+			lost.Add(1)
+		}
 	}
 	switch {
 	case a.Drop:
@@ -369,7 +429,9 @@ func Decide(shardID, from, to uint64) Action {
 	default:
 		if a.Delay > 0 {
 			delayed.Add(1)
-			decidedHolds.Add(uint64(1 + a.Duplicates))
+			copies := 1 + a.Duplicates
+			holds.Add(uint64(copies))
+			held.Add(int64(copies))
 		}
 		if a.Duplicates > 0 {
 			duplicated.Add(uint64(a.Duplicates))
@@ -383,39 +445,50 @@ func Injected() Counters {
 	return Counters{
 		Dropped:     dropped.Load(),
 		Partitioned: partitioned.Load(),
+		Lost:        lost.Load(),
 		Delayed:     delayed.Load(),
 		Duplicated:  duplicated.Load(),
 	}
 }
 
-// Delivered records that a copy of the message Decide numbered seq on the
-// link from->to entered the link's send queue; the transport reports copies
-// in the order the queue took them. A zero seq (no plan on the link) and a
-// link whose plan was cleared are ignored.
-func Delivered(from, to, seq uint64) {
+// Sent registers that the message Decide numbered seq on the link from->to,
+// whose content the sender keyed key, is on its way to the receiver. A zero
+// seq (no plan on the link) and a link whose plan was cleared are ignored.
+func Sent(from, to, key, seq uint64) {
 	if seq == 0 {
 		return
 	}
-	s := cur.Load()
-	if s == nil {
-		return
-	}
-	if p, ok := s.links[link{from: from, to: to}]; ok {
-		p.order.release(seq)
+	if p := planOf(from, to); p != nil {
+		p.order.sent(key, seq)
 	}
 }
 
-// Inversions returns how many copies entered the send queue of the link
-// from->to after a message sent later on that link had entered it: the
-// reordering the link's jitter caused, as delivered, not as planned. It is 0
-// for a link without a plan.
-func Inversions(from, to uint64) uint64 {
+// Received records that the receiver of the link from->to took a message
+// whose content keys to key. Only the first reception of a registered message
+// counts toward Inversions; a reception that matches no registered message (a
+// later copy, a message sent without a plan) is ignored.
+func Received(from, to, key uint64) {
+	if p := planOf(from, to); p != nil {
+		p.order.received(key)
+	}
+}
+
+// planOf returns the installed plan of the link from->to, or nil.
+func planOf(from, to uint64) *linkPlan {
 	s := cur.Load()
 	if s == nil {
-		return 0
+		return nil
 	}
-	p, ok := s.links[link{from: from, to: to}]
-	if !ok {
+	return s.links[link{from: from, to: to}]
+}
+
+// Inversions returns how many distinct messages the receiver of the link
+// from->to first took after a message sent later on that link: the reordering
+// the link's jitter caused, as received, not as planned or as queued. It is 0
+// for a link without a plan.
+func Inversions(from, to uint64) uint64 {
+	p := planOf(from, to)
+	if p == nil {
 		return 0
 	}
 	p.order.mu.Lock()
@@ -423,59 +496,43 @@ func Inversions(from, to uint64) uint64 {
 	return p.order.inversions
 }
 
-// Hold records that the transport holds a copy back, on a timer, before it
-// enqueues it. Every Hold is matched by one Settle when the timer fires.
-func Hold() {
-	holds.Add(1)
-	held.Add(1)
-}
-
-// Settle records that the timer of a held copy fired, whether the transport
-// then enqueued the copy or discarded it.
+// Settle records that the timer of a delayed copy Decide registered fired,
+// whether the transport then enqueued the copy or discarded it.
 func Settle() {
 	held.Add(-1)
 }
 
-// Pending returns the number of held copies not yet settled. A caller that
-// has healed the network waits for it to reach zero: from then on no copy
-// decided under a fault plan can still reach a send queue.
+// Pending returns the number of delayed copies Decide asked for whose timers
+// have not settled. Decide registers a copy before it returns, so after Heal
+// returns no copy can be added; a caller that has healed the network waits
+// for Pending to reach zero, and from then on no copy decided under a fault
+// plan can still reach a send queue.
 func Pending() int64 {
 	return held.Load()
 }
 
-// Holds returns the number of copies ever held. It never decreases and Heal
-// does not reset it, so a caller can tell whether any copy was held between
-// two reads.
+// Holds returns the number of delayed copies ever asked for. It never
+// decreases and Heal does not reset it, so a caller can tell whether any copy
+// was held between two reads.
 func Holds() uint64 {
 	return holds.Load()
 }
 
-// decideMu orders Decide against Heal: Decide holds it shared while it reads
-// the plan and counts its decision, and Heal takes it once it has cleared the
-// plan, so every decision made under the old plan is counted when Heal returns.
-var decideMu sync.RWMutex
-
-// decidedHolds counts the delayed copies Decide asked for over the life of the
-// process. Heal does not reset it: it is matched against holds (see Settled).
-var decidedHolds atomic.Uint64
-
-// DecidedHolds reports how many delayed copies Decide has asked for since the
-// process started: one per delayed message and one per extra copy of it.
-func DecidedHolds() uint64 {
-	return decidedHolds.Load()
+// SnapshotStarted records that a snapshot stream from replica from to
+// replica to got past the partition check and started.
+func SnapshotStarted(_, to uint64) {
+	streamsMu.Lock()
+	streams[to]++
+	streamsMu.Unlock()
 }
 
-// Settled reports whether every delayed copy Decide asked for has been
-// registered with Hold and has settled. The transport holds a delayed copy
-// after Decide returns, so Pending alone can read zero while a copy decided
-// under a fault plan is not yet on a timer; Settled waits for its Hold too.
-// After Heal returns no copy can be decided any more, so once Settled holds no
-// faulted copy can still reach a send queue. It relies on every delayed
-// decision being held, as the transport does; a test that calls Decide by
-// hand with a delay must not rely on it afterwards.
-func Settled() bool {
-	decided := decidedHolds.Load()
-	return holds.Load() >= decided && held.Load() == 0
+// SnapshotStreams returns the number of snapshot streams started to replica
+// to over the life of the process. Heal does not reset it, so a caller can
+// take a baseline and count only the streams started after it.
+func SnapshotStreams(to uint64) uint64 {
+	streamsMu.Lock()
+	defer streamsMu.Unlock()
+	return streams[to]
 }
 
 // Draw salts keep the loss, duplicate and jitter draws of one message
