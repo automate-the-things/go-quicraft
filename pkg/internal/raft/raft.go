@@ -3081,9 +3081,10 @@ func (r *raft) sendAppend(to uint64) {
 		}
 		if rm.state == remoteProbe {
 			rm.probeSent = true
-			// The first probe after a snapshot's wait expired starts the
-			// retry timer (see remote.armSnapshotProbe).
-			rm.armSnapshotProbe(snapshotAckWaitMultiplier * r.electionTimeout)
+			// The first probe after the peer left the snapshot wait starts
+			// the retry timer and records the last entry it carried (see
+			// remote.armSnapshotProbe).
+			rm.armSnapshotProbe(snapshotAckWaitMultiplier*r.electionTimeout, lastSent(prevLogIndex, entries))
 		}
 		return
 	}
@@ -3158,9 +3159,10 @@ func (r *raft) sendWitnessAppend(to uint64) {
 		}
 		if rm.state == remoteProbe {
 			rm.probeSent = true
-			// The first probe after a snapshot's wait expired starts the
-			// retry timer (see remote.armSnapshotProbe).
-			rm.armSnapshotProbe(snapshotAckWaitMultiplier * r.electionTimeout)
+			// The first probe after the peer left the snapshot wait starts
+			// the retry timer and records the last entry it carried (see
+			// remote.armSnapshotProbe).
+			rm.armSnapshotProbe(snapshotAckWaitMultiplier*r.electionTimeout, lastSent(prevLogIndex, entries))
 		}
 		return
 	}
@@ -4304,9 +4306,10 @@ func (r *raft) handleSnapshotStatus(msg proto.Message) error {
 // send — resumes. Called once per leader tick, before any quiesce
 // early-return.
 //
-// The first probe sent after an expired wait is watched for the same
-// interval: the peer is marked as owing the timer here (remote.oweSnapshotProbe)
-// and sendAppend / sendWitnessAppend arm it when that probe is sent
+// The first probe sent after the peer leaves the wait, by expiry here or by an
+// acknowledgement, is watched for the same interval: becomeProbe marks the
+// peer as owing the timer and sendAppend / sendWitnessAppend arm it when that
+// probe is sent
 // (remote.armSnapshotProbe), so a quiesced leader that sends no probe sends no
 // snapshot again either. A follower that refused the snapshot because it
 // cannot read its term at the snapshot's index cannot answer that probe, and
@@ -4332,16 +4335,25 @@ func (r *raft) tickSnapshotWaits() {
 					"peer", id,
 					"snapshot_index", rm.snapshotIndex,
 				)
+				// becomeProbe owes the retry; its timer starts at the first
+				// probe sent, not here: a quiesced leader may send none.
 				rm.becomeProbe()
-				// The retry timer starts at the first probe sent, not
-				// here: a quiesced leader may send none.
-				rm.oweSnapshotProbe()
 			}
 		}
 	}
 	expire(r.remotes)
 	expire(r.observers)
 	expire(r.witnesses)
+}
+
+// lastSent returns the index of the last entry of an append whose previous
+// entry is prevLogIndex: the last of entries, or prevLogIndex when it carries
+// none. It is the last argument of armSnapshotProbe.
+func lastSent(prevLogIndex uint64, entries []proto.Entry) uint64 {
+	if n := len(entries); n > 0 {
+		return entries[n-1].Index
+	}
+	return prevLogIndex
 }
 
 // handleUnreachable processes an unreachable report on the leader.
