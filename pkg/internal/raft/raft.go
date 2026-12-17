@@ -2564,10 +2564,11 @@ func (e *ProposalEntriesRefusedError) Unwrap() []error {
 // (EntryCompressFlag) are the leader's to set after this check, never the
 // proposer's. An application payload is held to the shard's effective
 // limit, the bound the host applies to a local proposal, so a forwarded
-// proposal is validated as a local one is. A membership change is not: its
-// encoding is bounded by its own field limits, which
-// validateProposedConfigChange enforces, and an application limit must not
-// make membership changes impossible.
+// proposal is validated as a local one is. A membership change the decoder
+// consumes whole is not: its encoding is bounded by its own field limits,
+// which validateProposedConfigChange enforces, and an application limit
+// must not make membership changes impossible. One with bytes past the
+// decoded change is held to the limit (see wholeConfigChange).
 func (r *raft) proposedEntryError(e *proto.Entry) error {
 	if e.Type&^proto.EntryTypeMask != 0 {
 		return ErrReservedEntryType
@@ -2575,10 +2576,23 @@ func (r *raft) proposedEntryError(e *proto.Entry) error {
 	if _, ok := proposableEntryTypes[e.Type]; !ok {
 		return ErrReservedEntryType
 	}
-	if e.Type != proto.EntryConfigChange && uint64(len(e.Cmd)) > r.maxProposalPayload {
+	if uint64(len(e.Cmd)) > r.maxProposalPayload && !wholeConfigChange(e) {
 		return ErrEntryTooLarge
 	}
 	return nil
+}
+
+// wholeConfigChange reports whether e is a membership change whose command
+// the propose-time decoder consumes entirely. Only such a change is exempt
+// from the application payload limit: its fields are bounded, and bytes past
+// the decoded change would otherwise enter the log unchecked.
+func wholeConfigChange(e *proto.Entry) bool {
+	if e.Type != proto.EntryConfigChange {
+		return false
+	}
+	var cc proto.ConfigChange
+	n, err := cc.UnmarshalFrom(e.Cmd)
+	return err == nil && n == len(e.Cmd)
 }
 
 // handleLeaderPropose handles a proposal on the leader.
