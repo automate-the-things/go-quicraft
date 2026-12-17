@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -68,6 +69,38 @@ func TestWithNextWireWindow_RefusedOutsideTests(t *testing.T) {
 		t.Fatalf("NewHost error = %T, want *NextWireWindowOutsideTestError", err)
 	}
 	for _, dir := range []string{cfg.WALDir, cfg.NodeHostDir} {
+		if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("refused NewHost touched %s (stat err %v)", dir, statErr)
+		}
+	}
+}
+
+// TestWithNextWireWindow_RefusedInOrdinaryBinary takes the release path with
+// the real test-binary detector, which the test above replaces: it builds
+// testdata/nextwirewindow, an ordinary executable that calls NewHost with
+// WithNextWireWindow, and runs it. The executable checks the typed refusal
+// and that neither data directory was created; the test checks the
+// directories again from outside. A detector that reported every process as
+// a test binary would let the executable's NewHost succeed, and fail here.
+func TestWithNextWireWindow_RefusedInOrdinaryBinary(t *testing.T) {
+	goTool, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatalf("the go tool is needed to build an ordinary executable: %v", err)
+	}
+	bin := filepath.Join(t.TempDir(), "nextwirewindow")
+	build := exec.CommandContext(t.Context(), goTool, "build", "-o", bin, "./testdata/nextwirewindow")
+	if out, buildErr := build.CombinedOutput(); buildErr != nil {
+		t.Fatalf("go build ./testdata/nextwirewindow: %v\n%s", buildErr, out)
+	}
+	root := t.TempDir()
+	out, runErr := exec.CommandContext(t.Context(), bin, root).CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("ordinary executable: %v\n%s", runErr, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != "refused" {
+		t.Fatalf("ordinary executable printed %q, want %q", got, "refused")
+	}
+	for _, dir := range []string{filepath.Join(root, "wal"), filepath.Join(root, "host")} {
 		if _, statErr := os.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("refused NewHost touched %s (stat err %v)", dir, statErr)
 		}
