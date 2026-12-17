@@ -41,7 +41,7 @@ anything, and many have broken the on-disk format.
 | Exported Go API (`pkg`, `pkg/config`, `pkg/sm`, `pkg/seal`, `pkg/logdb`, ...) | None between minor versions. Breaks are listed in the CHANGELOG under BREAKING. |
 | Run-time behaviour of an unchanged signature | None between minor versions. A change that compiles but alters what a caller observes (for example 0.21.0-rc.1's `ShardInfo.Replicas`) is listed under BREAKING too. |
 | On-disk formats (WAL chunk framing and records, snapshots, `snapshot.meta`, exported artifacts, sealed root key) | None between minor versions. A format break means wipe and re-sync; see [the upgrade path](user.md#upgrade-path). |
-| Wire format between nodes | Pinned and changed in place, so binaries from different pre-release commits may not interoperate. Each gate already reads a closed `{current, previous}` set with one member; from the first release after v1.0.0 it spans one MINOR and a shard switches through its Raft log ([engineering.md](engineering.md#rolling-upgrade-what-v100-carries)). |
+| Wire format between nodes | Pinned and changed in place before v1.0.0-rc.1, so binaries from different commits before it may not interoperate; from v1.0.0-rc.1 `WireVersion` bumps with every layout change. Each gate already reads a closed `{current, previous}` set with one member; from the first release after v1.0.0 it spans one MINOR and a shard switches through its Raft log ([engineering.md](engineering.md#rolling-upgrade-what-v100-carries)). |
 | Patch releases | No intentional API or format break. Read the CHANGELOG anyway. |
 
 There is no long-term-support line, no deprecation window and no compatibility
@@ -64,19 +64,22 @@ shim. Pin an exact version and upgrade deliberately.
 - A future v2+ line takes the `/v2` module path suffix; the release workflow
   refuses a v2+ tag without it.
 
-## Format versions are pinned until the first production release
+<a id="format-versions-are-pinned-until-the-first-production-release"></a>
 
-Every wire and persisted format version is pinned at its current value for the
-whole pre-release period: 1 for every version number except the exported
-artifact header and the sealed-state MAC, which are pinned at 2. Every decoder
-gates on exact equality.
+## Format versions were pinned until v1.0.0-rc.1
 
-- A layout change is made in place. The number does not move.
-- Every consuming repository is updated in lockstep to read and write the new
+Before v1.0.0-rc.1, every wire and persisted format version was pinned at its
+value then: 1 for every version number except the exported artifact header and
+the sealed-state MAC, which were pinned at 2. Every decoder gates on exact
+equality.
+
+- A layout change was made in place. The number did not move.
+- Every consuming repository was updated in lockstep to read and write the new
   layout.
-- Development clusters are wiped and re-synced, never migrated. There is no
-  dual-read path and no legacy decode case, because no deployed data or peer is
-  promised to stay readable.
+- Development clusters were wiped and re-synced, never migrated. There was no
+  dual-read path and no legacy decode case, because no deployed data or peer
+  was promised to stay readable. Data directories written before v1.0.0-rc.1
+  are wiped, not upgraded.
 - When a layout change must stay detectable, the record's payload-type byte is
   retired and the next free byte allocated. A retired byte is never reallocated,
   so a stale record falls through to the standard `ErrUnknownPayloadType`.
@@ -84,19 +87,25 @@ gates on exact equality.
   every stale layout is the same.
 - A new message type extends the type range in place, as `LeaderExec` (28) and
   `LeaderExecResp` (29) did in 0.21.0-rc.1. It changes no version number.
-- Version numbers start incrementing at 1.0. From then a bump means a decoder
-  that reads the old layout, a migration story, and a supported window.
 
-The consequence: **two binaries built from different pre-release commits may be
-mutually unreadable while both stamp the same version.** Mixing them over the
-wire or over a data directory is unsupported, and the failure is a decode or
-recovery error rather than a version mismatch that names itself. Build every
-node, and every consuming repository, from the same commit.
+The consequence: **two binaries built from different commits before
+v1.0.0-rc.1 may be mutually unreadable while both stamp the same version.**
+Mixing them over the wire or over a data directory is unsupported, and the
+failure is a decode or recovery error rather than a version mismatch that names
+itself.
 
-The version byte is kept even though its value never moves, because it is what
-makes the 1.0 bump possible. A format with no in-band discriminator cannot be
-superseded, and refusing anything but the pinned value turns some commit skews
-into a clean refusal instead of fields read at the wrong offsets.
+From v1.0.0-rc.1 there is one rule per namespace:
+
+- **Transport.** `proto.WireVersion` bumps with every layout change (see
+  [The transport version is a supremum](#the-transport-version-is-a-supremum)).
+- **Disk.** Every candidate from v1.0.0-rc.2 on opens the data directories of
+  the candidate before it, so a disk layout changes only when the new build
+  reads the old one. No disk layout is changed in place from v1.0.0-rc.1.
+
+The version byte is kept in every format, because it is what makes a bump
+possible. A format with no in-band discriminator cannot be superseded, and
+refusing any value the build does not read turns a skew into a clean refusal
+instead of fields read at the wrong offsets.
 
 ### One discriminator per thing it protects
 
@@ -113,7 +122,7 @@ transport bytes.
 > **From v1.0.0-rc.1 onward:** every release that changes the layout of any
 > type reachable from `MessageBatch` or `SnapshotChunk`, including the embedded
 > persisted ones, bumps `proto.WireVersion` and sets `PreviousWireVersion` to
-> the value it replaced. The pre-release pin ends there.
+> the value it replaced. The transport pin ends there.
 
 ### The wire window and its refusal
 
