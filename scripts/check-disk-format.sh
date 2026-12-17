@@ -53,6 +53,7 @@ fixtures=(
 	pkg/internal/engine/testdata/golden/snapshot-meta.bin
 	pkg/internal/engine/testdata/golden/snapshot-frame-aad.bin
 	pkg/testdata/golden/export-artifact.bin
+	pkg/testdata/golden/host-identity.bin
 	pkg/seal/testdata/golden/barrier-frame.bin
 	pkg/seal/testdata/golden/sealed-root-key.bin
 	pkg/seal/testdata/golden/sealed-state-mac.bin
