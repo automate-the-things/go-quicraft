@@ -34,6 +34,8 @@ RELEASE_ALLOWED_SIGNERS ?= .release-allowed-signers
 RELEASE_REMOTE          ?= dev
 unexport VERSION RELEASE_REMOTE RELEASE_GIT RELEASE_ALLOWED_SIGNERS
 unexport BUILD_VERSION GIT_COMMIT BUILD_DATE
+# test-upgrade's UPGRADE_FROM is caller-supplied the same way (#1512).
+unexport UPGRADE_FROM
 override BUILD_VERSION := $(shell cat VERSION 2>/dev/null || echo "0.0.1-alpha")
 override GIT_COMMIT    := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 override BUILD_DATE    := $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -366,10 +368,14 @@ integration-test-clusterproof-ci:
 # the same directories under constant writes; every acknowledged write must
 # be on every replica (#1465). Fails, never skips, when UPGRADE_FROM does not
 # resolve (git fetch --tags first).
+# UPGRADE_FROM reaches the recipe as data: exported through $(value ...) and
+# read as the quoted shell variable UPGRADE_REF, never substituted into the
+# recipe text, so neither make nor the shell runs any part of it (#1512).
 .PHONY: test-upgrade
+test-upgrade: export override UPGRADE_REF := $(value UPGRADE_FROM)
 test-upgrade:
 	@out=$$(mktemp -d) && trap 'rm -rf "$$out"' EXIT && \
-	envs=$$(./test/upgrade/build.sh "$(UPGRADE_FROM)" "$$out") && \
+	envs=$$(./test/upgrade/build.sh "$$UPGRADE_REF" "$$out") && \
 	echo "$$envs" && \
 	env $$envs $(GOTEST) -tags=integration -timeout=1200s $(UPGRADE_DIR)/...
 
@@ -460,13 +466,25 @@ NETFAULT_PKGS := $(INT_TEST_DIR)/e2e/... $(INT_TEST_DIR)/host/...
 ci-netfault:
 	@missing=""; \
 	for d in $$(grep -rl --include='*_test.go' '^//go:build.*quicraft_netfault' $(INT_TEST_DIR) | xargs -r -n1 dirname | sort -u); do \
-		case " $(NETFAULT_PKGS) " in *" $$d/... "*) ;; *) missing="$$missing $$d" ;; esac; \
+		case " $(NETFAULT_PKGS) $(FAULT_LIN_PKGS) " in *" $$d/... "*) ;; *) missing="$$missing $$d" ;; esac; \
 	done; \
 	if [ -n "$$missing" ]; then \
 		echo "FAIL: quicraft_netfault tests in packages missing from NETFAULT_PKGS:$$missing"; exit 1; \
 	fi
 	$(GO) test -race -count=1 -tags='integration quicraft_netfault' -timeout=1800s -p 1 \
 		$(NETFAULT_PKGS)
+
+# Linearizability under live faults (docs/plans/1466.md slice 3): loss, delay,
+# duplication, reordering and partitions between live replicas, with
+# membership churn, snapshot recovery and leadership transfer. Real-time
+# faults, so not in the pull-request gate: ci-netfault leaves this package to
+# this target. Replay a failure with QUICRAFT_FAULT_SEED=<logged seed>.
+FAULT_LIN_PKGS := $(INT_TEST_DIR)/linearizability/...
+
+.PHONY: ci-fault-linearizability
+ci-fault-linearizability:
+	$(GO) test -race -count=1 -tags='integration quicraft_netfault' -timeout=1800s -p 1 \
+		-run '^TestFaults_' $(FAULT_LIN_PKGS)
 
 # ============================================================================
 # Benchmarks
@@ -745,6 +763,34 @@ errfs-waldb:
 .PHONY: ci-errfs
 ci-errfs:
 	$(GO) test -race -count=1 $(ERRFS_TAGS) $(ERRFS_PKGS)
+
+# The mixed-version (rolling upgrade) test: three hosts on this build's wire
+# window restarted one at a time onto the next build's. CI runs it when a pull
+# request changes the transport, pkg/proto, pkg/wireswitch.go or the raft
+# package, and on the full tier; release.yml runs it as a gate (#1465).
+.PHONY: ci-nextwire
+#
+# `go test` passes when -run matches nothing (a dropped tag, a renamed test),
+# so the tagged build lists its selection first and every required test must
+# be in it; then the run counts the passes (docs/testing/infrastructure.md).
+NEXTWIRE_TESTS := TestNextWire_RollingUpgradeSwitchesOnlyOnceEveryReplicaRunsIt \
+	TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts
+.PHONY: ci-nextwire
+ci-nextwire:
+	@listing=$$($(GO) test -race -tags=quicraft_nextwire -list='^TestNextWire_' ./pkg/) || { printf '%s\n' "$$listing"; exit 1; }; \
+	for t in $(NEXTWIRE_TESTS); do \
+		if ! printf '%s\n' "$$listing" | grep -qx "$$t"; then \
+			echo "FAIL: -tags=quicraft_nextwire ./pkg/ does not discover $$t"; exit 1; \
+		fi; \
+	done
+	@out=$$($(GO) test -race -count=1 -v -tags=quicraft_nextwire ./pkg/ -run '^TestNextWire_' 2>&1); rc=$$?; \
+	printf '%s\n' "$$out" | grep -E '^(--- |ok|FAIL|PASS)'; \
+	[ $$rc -eq 0 ] || { printf '%s\n' "$$out" | tail -n 200; exit $$rc; }; \
+	for t in $(NEXTWIRE_TESTS); do \
+		if ! printf '%s\n' "$$out" | grep -qx -- "--- PASS: $$t ([0-9.]*s)"; then \
+			echo "FAIL: $$t did not pass under -tags=quicraft_nextwire"; exit 1; \
+		fi; \
+	done
 
 # ============================================================================
 # Performance Comparison Benchmarks
@@ -1270,9 +1316,9 @@ check-lint-toolchain:
 # ============================================================================
 
 .PHONY: ci-full
-ci-full: ci ci-modules ci-cross ci-errfs ci-fuzz-seeds ci-fuzz-mutation ci-integration ci-netfault \
+ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutation ci-integration ci-netfault \
         build-fips verify-fips verify-fips-exempt
-	@echo "Full CI pipeline passed (untagged + integration + netfault + errfs + fuzz seeds + fuzz mutation + all modules on every platform + FIPS)"
+	@echo "Full CI pipeline passed (untagged + integration + netfault + errfs + nextwire + fuzz seeds + fuzz mutation + all modules on every platform + FIPS)"
 
 # ============================================================================
 # Heavyweight test offload to a remote build host
@@ -2107,6 +2153,7 @@ help:
 	@echo "                         This is what .github/workflows/ci.yml runs."
 	@echo "  ci-integration         Integration suite on the host (-tags=integration, -p 1)"
 	@echo "  ci-errfs               ErrorFS fault injection (-tags=quicraft_errfs)"
+	@echo "  ci-nextwire            Mixed-version upgrade test (-tags=quicraft_nextwire)"
 	@echo "  ci-fuzz-seeds          Every fuzz target vs its seeds + committed corpus"
 	@echo "  ci-modules             Build and vet every go.mod in the tree"
 	@echo "  ci-cross               Build and vet every module for each of CROSS_PLATFORMS"
@@ -2358,8 +2405,8 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 	if [ -z "$$tag" ] && [ -e pkg/proto/testdata/wire_layout.golden ]; then echo "ERROR: $$REL_REMOTE advertises no non-alpha v* release tag to use as the wire version baseline, but this tree holds pkg/proto/testdata/wire_layout.golden, so it has a wire layout to protect. Refusing to continue: push the baseline release tag to $$REL_REMOTE first. Nothing has been written."; exit 1; \
 	elif [ -z "$$tag" ]; then echo "check-wire-version: no non-alpha v* release tag yet; skipping the wire version gate"; \
 	else git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --no-prune --no-prune-tags "$$REL_REMOTE" "refs/tags/$$tag:refs/tags/$$tag" || { echo "ERROR: could not fetch the wire version baseline tag $$tag from $$REL_REMOTE into refs/tags/$$tag (a local tag of that name that differs from the remote's refuses). Nothing has been written."; exit 1; }; \
-	bash scripts/check-wire-version.sh "$$tag"; \
-	if [ -e scripts/check-disk-format.sh ] || [ -d pkg/proto/testdata/golden ]; then bash scripts/check-disk-format.sh "$$tag" "$$REL_VERSION"; \
+	bash scripts/check-wire-version.sh "$$tag" || exit 1; \
+	if [ -e scripts/check-disk-format.sh ] || [ -d pkg/proto/testdata/golden ]; then bash scripts/check-disk-format.sh "$$tag" "$$REL_VERSION" || exit 1; \
 	else echo "check-disk-format: no disk layout fixtures in this tree; skipping the disk format gate"; fi; fi; \
 	fi
 
