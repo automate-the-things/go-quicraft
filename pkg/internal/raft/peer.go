@@ -276,6 +276,11 @@ type Peer struct {
 	//
 	// Seeded from the recovered base's ConfigChangeID, which is by definition the
 	// last config change that base already accounts for.
+	//
+	// It never moves backward, and a committed entry at or below it never
+	// changes the membership again when the apply path delivers it: the fold
+	// already accounts for it, and re-offering it (the bootstrap entry above
+	// all, which replaces the membership) would undo what was folded since.
 	configFoldedThrough uint64
 }
 
@@ -381,7 +386,17 @@ func NewPeer(cfg config.Config, logReader LogReader, globalRL *server.RateLimite
 // operator, and refusing to campaign on an unknowable voting set is the
 // fail-closed answer).
 func (p *Peer) resolveStaleStartupConfig() bool {
-	p.raiseStaleConfigWatermark()
+	if !p.raiseStaleConfigWatermark() {
+		p.log().Warn("configuration proof scan incomplete: refusing to campaign "+
+			"against a possibly superseded voting set",
+			"shard", p.shardID,
+			"replica", p.replicaID,
+			"folded_through", p.configFoldedThrough,
+			"stale_through", p.staleConfigThrough,
+			"config_change_id", p.membership.configChangeID,
+		)
+		return false
+	}
 	if p.staleConfigThrough == 0 {
 		return true
 	}
@@ -431,20 +446,27 @@ func (p *Peer) resolveStaleStartupConfig() bool {
 //
 // It is called only from the campaign gates, where the shard is already
 // leaderless, so the bounded read of the uncommitted tail is paid only there.
-func (p *Peer) raiseStaleConfigWatermark() {
-	l := p.r.log
-	through := max(l.committed, p.provenCommittedConfigIndex())
+// It returns false, leaving the watermark where it was, when the proof scan
+// could not read the whole tail.
+func (p *Peer) raiseStaleConfigWatermark() bool {
+	proven, ok := p.provenCommittedConfigIndex()
+	if !ok {
+		return false
+	}
+	through := max(p.r.log.committed, proven)
 	if through > p.configFoldedThrough && through > p.staleConfigThrough {
 		p.staleConfigThrough = through
 	}
+	return true
 }
 
 // provenCommittedConfigIndex returns the highest index of a config change in
 // this log above the commit index that a later config change in the same log
-// proves committed, or zero when there is none. A read failure ends the scan
-// with what it found: it can only under-report, which leaves the uncommitted
-// side of the decision where it was and blocks nothing.
-func (p *Peer) provenCommittedConfigIndex() uint64 {
+// proves committed, or zero when there is none. The bool is false when a read
+// error or an empty read stops the scan below the last index: what the unread
+// range holds is unknown, so it never reads as "no later config change found".
+// The caller refuses the campaign for this timeout and retries on the next.
+func (p *Peer) provenCommittedConfigIndex() (uint64, bool) {
 	l := p.r.log
 	low := max(l.committed, p.configFoldedThrough) + 1
 	if first := l.firstIndex(); low < first {
@@ -455,7 +477,7 @@ func (p *Peer) provenCommittedConfigIndex() uint64 {
 	for low <= last {
 		entries, err := l.entries(low, last+1, p.r.maxReplicationPayload)
 		if err != nil || len(entries) == 0 {
-			break
+			return prev, false
 		}
 		for i := range entries {
 			if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
@@ -464,7 +486,7 @@ func (p *Peer) provenCommittedConfigIndex() uint64 {
 		}
 		low = entries[len(entries)-1].Index + 1
 	}
-	return prev
+	return prev, true
 }
 
 // pendingConfig is one published view of raftLog.pendingAdds: the adds above
@@ -1705,10 +1727,22 @@ func (p *Peer) applyMembershipEntry(e proto.Entry) (bool, error) {
 // A deterministic apply REFUSAL is still ignored, and must be: every replica
 // evaluates it identically, so it is agreement, not corruption. See
 // applyMembershipEntry.
+//
+// An entry at or below configFoldedThrough is skipped: a campaign gate can
+// fold committed entries ahead of the apply path, and offering them again
+// would undo every change folded since (the bootstrap entry replaces the
+// membership wholesale). Peer.Commit still hands every entry to the state
+// machine; only the membership fold skips it.
 func (p *Peer) processConfigChanges(entries []proto.Entry) error {
 	needsSync := false
 	var fatal error
 	for i := range entries {
+		// Already folded: the membership accounts for this entry, so offering
+		// it again can only move the configuration backward. The bootstrap
+		// entry at index 1 would REPLACE the membership wholesale.
+		if entries[i].Index <= p.configFoldedThrough {
+			continue
+		}
 		applied, err := p.applyMembershipEntry(entries[i])
 		if applied {
 			needsSync = true
@@ -1717,9 +1751,7 @@ func (p *Peer) processConfigChanges(entries []proto.Entry) error {
 			fatal = err
 			break
 		}
-		if entries[i].Index > p.configFoldedThrough {
-			p.configFoldedThrough = entries[i].Index
-		}
+		p.configFoldedThrough = entries[i].Index
 	}
 	if fatal != nil {
 		// Publish whatever was folded before the corrupt entry so the shard's
