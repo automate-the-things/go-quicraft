@@ -203,6 +203,11 @@ pub struct TlsNetworkConnection {
 
 type TlsClientStream = tokio_rustls::client::TlsStream<TcpStream>;
 
+/// Upper bound on one spawned TCP connect plus mutual TLS handshake. Far above
+/// a loopback handshake (well under a millisecond), so it never shapes a timed
+/// election; it only frees `connecting` when a peer stalls mid-handshake.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Internal wire-level error type returned by `rpc_call`.
 #[derive(Debug)]
 struct WireError(String);
@@ -226,7 +231,16 @@ impl TlsNetworkConnection {
         if self.connecting.is_none() {
             let addr = self.addr.clone();
             let connector = self.connector.clone();
-            self.connecting = Some(tokio::spawn(Self::connect(addr, connector)));
+            self.connecting = Some(tokio::spawn(async move {
+                // Bounded so a peer that accepts TCP but never finishes the
+                // handshake cannot hold every later RPC on this task.
+                tokio::time::timeout(HANDSHAKE_TIMEOUT, Self::connect(addr, connector))
+                    .await
+                    .unwrap_or_else(|_| {
+                        let msg = format!("TLS handshake timed out after {HANDSHAKE_TIMEOUT:?}");
+                        Err(WireError(msg))
+                    })
+            }));
         }
         let handle = self.connecting.as_mut().expect("handshake task was just set");
         let joined = handle.await;
@@ -493,19 +507,18 @@ where
 
 // ── tests ─────────────────────────────────────────────────────────────────────
 
+/// Test-only DER reading for the generated certificates: the key algorithm and
+/// curve come from the SubjectPublicKeyInfo field and the issuer's algorithm
+/// from the Certificate's signatureAlgorithm field, never from a byte search.
+/// Shared by this file's tests and the cluster test.
 #[cfg(test)]
-mod tests {
-    //! #1506: the generated CA and node certificates are ECDSA P-256 (read from
-    //! the DER, not from the rcgen call), and the generated configuration
-    //! completes a TLS 1.3 mutual-auth handshake over loopback.
-
-    use super::*;
-    use tokio_rustls::rustls::ProtocolVersion;
-
+pub(crate) mod cert_der {
     /// id-ecPublicKey, 1.2.840.10045.2.1, DER-encoded OID contents.
     const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
     /// prime256v1 (secp256r1, P-256), 1.2.840.10045.3.1.7.
     const OID_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    /// ecdsa-with-SHA256, 1.2.840.10045.4.3.2: what a P-256 issuer signs with.
+    const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 
     /// One DER TLV: tag, contents and the bytes after it.
     fn tlv(der: &[u8]) -> (u8, &[u8], &[u8]) {
@@ -524,12 +537,21 @@ mod tests {
         (tag, &der[hdr..hdr + len], &der[hdr + len..])
     }
 
-    /// The SubjectPublicKeyInfo algorithm's (algorithm OID, parameters OID).
-    fn spki_algorithm(cert: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    /// The Certificate's (TBSCertificate contents, signatureAlgorithm OID).
+    fn certificate(cert: &[u8]) -> (&[u8], Vec<u8>) {
         let (tag, cert_body, _) = tlv(cert);
         assert_eq!(tag, 0x30, "Certificate is not a SEQUENCE");
-        let (tag, mut tbs, _) = tlv(cert_body);
+        let (tag, tbs, rest) = tlv(cert_body);
         assert_eq!(tag, 0x30, "TBSCertificate is not a SEQUENCE");
+        let (tag, sig_alg, _) = tlv(rest);
+        assert_eq!(tag, 0x30, "signatureAlgorithm is not a SEQUENCE");
+        let (tag, sig_oid, _) = tlv(sig_alg);
+        assert_eq!(tag, 0x06, "signature algorithm is not an OID");
+        (tbs, sig_oid.to_vec())
+    }
+
+    /// The SubjectPublicKeyInfo algorithm's (algorithm OID, parameters OID).
+    fn spki_algorithm(mut tbs: &[u8]) -> (Vec<u8>, Vec<u8>) {
         // [0] version (optional), serialNumber, signature, issuer, validity,
         // subject, then subjectPublicKeyInfo.
         if tbs[0] == 0xa0 {
@@ -549,11 +571,26 @@ mod tests {
         (alg_oid.to_vec(), params.to_vec())
     }
 
-    fn assert_p256(name: &str, cert: &[u8]) {
-        let (alg, curve) = spki_algorithm(cert);
-        assert_eq!(alg, OID_EC_PUBLIC_KEY, "{name} key is not an EC public key");
-        assert_eq!(curve, OID_P256, "{name} key curve is not P-256");
+    /// The certificate's own key is an EC P-256 key and its issuer signed it
+    /// with ecdsa-with-SHA256 (a P-256 issuer key).
+    pub(crate) fn assert_p256(name: &str, cert: &[u8]) {
+        let (tbs, sig_alg) = certificate(cert);
+        let (alg, curve) = spki_algorithm(tbs);
+        assert_eq!(alg, OID_EC_PUBLIC_KEY, "{name}: key is not an EC public key");
+        assert_eq!(curve, OID_P256, "{name}: key curve is not P-256");
+        assert_eq!(sig_alg, OID_ECDSA_SHA256, "{name}: issuer signature is not ecdsa-with-SHA256");
     }
+}
+
+#[cfg(test)]
+mod tests {
+    //! #1506: the generated CA and node certificates are ECDSA P-256 (read from
+    //! the DER, not from the rcgen call), and the generated configuration
+    //! completes a TLS 1.3 mutual-auth handshake over loopback.
+
+    use super::cert_der::assert_p256;
+    use super::*;
+    use tokio_rustls::rustls::ProtocolVersion;
 
     #[test]
     fn generated_certificates_are_p256() {
@@ -603,38 +640,17 @@ mod tests {
 
 #[cfg(test)]
 mod p256_chain_tests {
+    use super::cert_der::assert_p256;
     use super::*;
-
-    /// DER of the namedCurve OID prime256v1 (1.2.840.10045.3.1.7).
-    const P256_CURVE_OID: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
-    /// DER of the namedCurve OID secp384r1 (1.3.132.0.34).
-    const P384_CURVE_OID: &[u8] = &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
-    /// DER of ecdsa-with-SHA256 (1.2.840.10045.4.3.2): a P-256 CA signs with it.
-    const ECDSA_SHA256_OID: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
-    /// DER of ecdsa-with-SHA384 (1.2.840.10045.4.3.3): a P-384 CA signs with it.
-    const ECDSA_SHA384_OID: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
-
-    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack.windows(needle.len()).any(|w| w == needle)
-    }
 
     /// The node certificate each side presents carries a P-256 key and is
     /// signed by a P-256 CA (ecdsa-with-SHA256), and the mutual TLS handshake
     /// the timed vote RPCs perform succeeds with it. rcgen 0.14.11 made
-    /// `KeyPair::generate()` P-384; the etcd and Dragonboat harnesses use P-256.
+    /// `KeyPair::generate()` P-384, so `generate_certificates` asks for P-256
+    /// by name; the etcd and Dragonboat harnesses use P-256.
     fn assert_p256_chain(certs: &[Vec<u8>], side: &str) {
         assert_eq!(certs.len(), 1, "{side}: one node certificate presented");
-        let der = &certs[0];
-        assert!(contains(der, P256_CURVE_OID), "{side}: node key is not P-256");
-        assert!(!contains(der, P384_CURVE_OID), "{side}: node key is P-384");
-        assert!(
-            contains(der, ECDSA_SHA256_OID),
-            "{side}: CA signature is not ecdsa-with-SHA256"
-        );
-        assert!(
-            !contains(der, ECDSA_SHA384_OID),
-            "{side}: CA signature is ecdsa-with-SHA384 (P-384 CA)"
-        );
+        assert_p256(side, &certs[0]);
     }
 
     #[tokio::test]

@@ -318,14 +318,7 @@ mod tests {
     use tokio::net::TcpStream;
     use tokio_rustls::rustls::pki_types::ServerName;
 
-    /// DER of the namedCurve OID prime256v1 (1.2.840.10045.3.1.7).
-    const P256_CURVE_OID: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
-    /// DER of the namedCurve OID secp384r1 (1.3.132.0.34).
-    const P384_CURVE_OID: &[u8] = &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
-
-    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack.windows(needle.len()).any(|w| w == needle)
-    }
+    use crate::transport::cert_der::assert_p256;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn three_node_election_over_p256_mutual_tls() {
@@ -368,9 +361,7 @@ mod tests {
                 .peer_certificates()
                 .expect("peer presented no certificate");
             assert_eq!(certs.len(), 1, "node {id}: one certificate presented");
-            let der: &[u8] = certs[0].as_ref();
-            assert!(contains(der, P256_CURVE_OID), "node {id}: key is not P-256");
-            assert!(!contains(der, P384_CURVE_OID), "node {id}: key is P-384");
+            assert_p256(&format!("node {id}"), certs[0].as_ref());
             drop(tls);
 
             // A vote RPC over the harness's own transport completes: the peer
