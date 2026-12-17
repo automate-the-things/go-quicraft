@@ -8,10 +8,11 @@ import (
 	"testing"
 )
 
-// TestPreviousCandidate: previous-candidate.sh names the release candidate
-// release.yml's upgrade gate starts from: the highest vX.Y.Z-rc.N below the
-// released tag in semver order at another commit, and fails when there is
-// none (#1512).
+// TestPreviousCandidate: previous-candidate.sh names the release
+// release.yml's upgrade gate and make release-candidate start from: the
+// newest vX.Y.Z, vX.Y.Z-rc.N or vX.Y.Z-alpha tag below the released tag in
+// semver order (never text order) at another commit, and fails when there
+// is none (#1512). A tag not made yet is placed by its <commit> argument.
 func TestPreviousCandidate(t *testing.T) {
 	script, err := filepath.Abs("previous-candidate.sh")
 	if err != nil {
@@ -33,46 +34,75 @@ func TestPreviousCandidate(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	git("init", "-q")
-	// Each group of tags is at one commit, in this order.
+	// Each group of tags is at one commit, in this order; the last commit
+	// is untagged. Text order differs from version order: v0.10.0 sorts
+	// before v0.9.0, rc.10 before rc.2 and rc.9, -alpha before -rc.N and
+	// v1.0.0 before v1.0.0-alpha.
 	for _, tags := range [][]string{
-		{"v0.9.0-rc.1"},
 		{"v0.9.0"},
 		{"v0.10.0-alpha"},
+		{"v0.10.0-rc.2"},
+		{"v0.10.0-rc.10"},
+		{"v0.10.0"},
+		{"v1.0.0-alpha"},
 		{"v1.0.0-rc.1"},
-		{"v1.0.0-rc.2"},
-		{"v1.0.0-rc.10"},
-		{"v1.0.0-rc.11", "v1.0.0"},
-		{"v1.1.0-rc.1"},
+		{"v1.0.0-rc.9"},
+		{"v1.0.0-rc.10", "v1.0.0"},
+		{},
 	} {
-		git("commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", tags[0])
+		git("commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", strings.Join(tags, " ")+".")
 		for _, tag := range tags {
 			git("tag", tag)
 		}
 	}
-	for tag, want := range map[string]string{
-		"v1.0.0-rc.2":   "v1.0.0-rc.1",
-		"v1.0.0-rc.11":  "v1.0.0-rc.10", // rc.10 orders above rc.2
-		"v1.0.0":        "v1.0.0-rc.10", // rc.11 is the same commit
-		"v1.1.0-rc.1":   "v1.0.0-rc.11",
-		"v0.10.0-alpha": "v0.9.0-rc.1",
-		"v1.0.0-rc.1":   "v0.9.0-rc.1",
-	} {
-		cmd := exec.CommandContext(t.Context(), script, tag)
+	run := func(args ...string) (string, error) {
+		cmd := exec.CommandContext(t.Context(), script, args...)
 		cmd.Dir = repo
 		out, err := cmd.Output()
-		if err != nil {
-			t.Errorf("previous-candidate.sh %s: %v", tag, err)
-			continue
-		}
-		if got := strings.TrimSpace(string(out)); got != want {
-			t.Errorf("previous-candidate.sh %s = %s, want %s", tag, got, want)
-		}
+		return strings.TrimSpace(string(out)), err
 	}
-	for _, tag := range []string{"v0.9.0-rc.1", "v9.9.9", "main", "v1.0.0-rc.0"} {
-		cmd := exec.CommandContext(t.Context(), script, tag)
-		cmd.Dir = repo
-		if out, err := cmd.CombinedOutput(); err == nil {
-			t.Errorf("previous-candidate.sh %s passed with %q; want a failure", tag, out)
-		}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"plain before alpha", []string{"v1.0.0-alpha"}, "v0.10.0"},
+		{"alpha before rc", []string{"v1.0.0-rc.1"}, "v1.0.0-alpha"},
+		{"alpha after plain", []string{"v0.10.0-alpha"}, "v0.9.0"},
+		{"rc.2 above alpha", []string{"v0.10.0-rc.2"}, "v0.10.0-alpha"},
+		{"rc.10 above rc.2", []string{"v0.10.0"}, "v0.10.0-rc.10"},
+		{"rc.9 below rc.10", []string{"v1.0.0-rc.10"}, "v1.0.0-rc.9"},
+		{"same commit skipped", []string{"v1.0.0"}, "v1.0.0-rc.9"},
+		{"tag made later", []string{"v1.1.0-rc.1", "HEAD"}, "v1.0.0"},
+		{"tag made later at a tagged commit", []string{"v1.1.0-rc.1", "HEAD~1"}, "v1.0.0-rc.9"},
+		{"commit ignored for an existing tag", []string{"v1.0.0", "HEAD"}, "v1.0.0-rc.9"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := run(tc.args...)
+			if err != nil {
+				t.Fatalf("previous-candidate.sh %v: %v", tc.args, err)
+			}
+			if got != tc.want {
+				t.Errorf("previous-candidate.sh %v = %s, want %s", tc.args, got, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"no earlier tag", []string{"v0.9.0"}},
+		{"no earlier tag at another commit", []string{"v0.9.1", "HEAD~9"}},
+		{"unknown tag", []string{"v9.9.9"}},
+		{"non-release name", []string{"main"}},
+		{"rc.0", []string{"v1.0.0-rc.0"}},
+		{"unknown commit", []string{"v9.9.9", "no-such-ref"}},
+		{"extra argument", []string{"v1.0.0", "HEAD", "HEAD"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := run(tc.args...); err == nil {
+				t.Errorf("previous-candidate.sh %v passed with %q; want a failure", tc.args, got)
+			}
+		})
 	}
 }
