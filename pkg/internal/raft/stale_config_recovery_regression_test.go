@@ -347,7 +347,6 @@ func TestStaleConfigRecovery_StaleCommitIndexTimeoutNowCommitBeforeVotes(t *test
 	}
 }
 
-
 // ---------------------------------------------------------------------------
 // #1478 slice 2: the membership is a fold over a gapless prefix of the
 // committed log, and changes the log only proves committed count for a
