@@ -81,6 +81,15 @@ type spec struct {
 	Encrypted     bool
 	SealedKeyFile string
 	Passphrase    string
+	// ListenAddr, when set, is where the transport binds instead of
+	// RaftAddr. The peers still send to RaftAddr, so a replica started
+	// this way hears no peer: whatever it serves it recovered from its own
+	// directories.
+	ListenAddr string
+	// WALOpenFile, when set, is created once NewHost has opened the WAL and
+	// before the shard starts: the checkpoint a crash during recovery
+	// waits for.
+	WALOpenFile string
 }
 
 // snapStatus is the process's snapshot record: the index of its latest
@@ -123,11 +132,15 @@ func main() {
 	if err != nil {
 		die("load mTLS: %v", err)
 	}
+	listenAddr := sp.RaftAddr
+	if sp.ListenAddr != "" {
+		listenAddr = sp.ListenAddr
+	}
 	cfg := config.HostConfig{
 		WALDir:          sp.WALDir,
 		NodeHostDir:     sp.NodeHostDir,
 		RaftAddress:     sp.RaftAddr,
-		ListenAddress:   sp.RaftAddr,
+		ListenAddress:   listenAddr,
 		RTTMillisecond:  sp.RTTMillisecond,
 		DeploymentID:    1,
 		NumWorkers:      1,
@@ -150,6 +163,11 @@ func main() {
 	h, err := quicraft.NewHost(cfg, opt)
 	if err != nil {
 		die("NewHost: %v", err)
+	}
+	if sp.WALOpenFile != "" {
+		if err := os.WriteFile(sp.WALOpenFile, []byte(buildRef), 0o600); err != nil {
+			die("write %s: %v", sp.WALOpenFile, err)
+		}
 	}
 	sc := config.Config{
 		ShardID:      shardID,
@@ -302,6 +320,27 @@ func handler(h *quicraft.Host) http.Handler {
 	})
 	mux.HandleFunc("GET /get", func(w http.ResponseWriter, r *http.Request) {
 		out, err := proposer.TryReadWith(proposer.Pinned(h), shardID, r.URL.Query().Get("k"), nodeOpTimeout, quicraft.Temporary)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		res, ok := out.(lookupResult)
+		if !ok {
+			http.Error(w, fmt.Sprintf("read answered %T", out), http.StatusInternalServerError)
+			return
+		}
+		if !res.Found {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(res.Value))
+	})
+	// /local reads k from this replica's own state machine, with no leader
+	// and no peer involved.
+	mux.HandleFunc("GET /local", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), nodeOpTimeout)
+		defer cancel()
+		out, err := h.StaleRead(ctx, shardID, r.URL.Query().Get("k"))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return

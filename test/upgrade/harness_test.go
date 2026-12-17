@@ -113,6 +113,8 @@ type nodeSpec struct {
 	Encrypted       bool
 	SealedKeyFile   string
 	Passphrase      string
+	ListenAddr      string
+	WALOpenFile     string
 }
 
 // snapStatus is the node's GET /snap answer.
@@ -130,9 +132,16 @@ type replica struct {
 	id       int
 	spec     nodeSpec
 	specPath string
-	logPath  string
-	proc     *proc
-	build    build // the build of the current (or last) process
+	// isolatedSpecPath starts the replica with its transport bound away
+	// from its Raft address, so no peer reaches it (recoverIsolated).
+	isolatedSpecPath string
+	// walOpenSpecPath starts the replica so that it creates walOpenPath
+	// once its WAL is open (crashAfterWALOpen).
+	walOpenSpecPath string
+	walOpenPath     string
+	logPath         string
+	proc            *proc
+	build           build // the build of the current (or last) process
 }
 
 // proc is one replica process and how it ended.
@@ -302,13 +311,16 @@ func newHarness(t *testing.T, encrypted bool) *harness {
 			specPath: filepath.Join(dir, fmt.Sprintf("replica-%d.json", i+1)),
 			logPath:  filepath.Join(dir, fmt.Sprintf("replica-%d.log", i+1)),
 		}
-		b, err := json.Marshal(r.spec)
-		if err != nil {
-			t.Fatalf("encode spec: %v", err)
-		}
-		if err := os.WriteFile(r.specPath, b, 0o600); err != nil {
-			t.Fatalf("write spec: %v", err)
-		}
+		r.isolatedSpecPath = filepath.Join(dir, fmt.Sprintf("replica-%d.isolated.json", i+1))
+		r.walOpenSpecPath = filepath.Join(dir, fmt.Sprintf("replica-%d.wal-open.json", i+1))
+		r.walOpenPath = filepath.Join(dir, fmt.Sprintf("replica-%d.wal-open", i+1))
+		writeSpec(t, r.specPath, r.spec)
+		isolated := r.spec
+		isolated.ListenAddr = netport.MustReserveUDP(t.Fatalf)
+		writeSpec(t, r.isolatedSpecPath, isolated)
+		walOpen := r.spec
+		walOpen.WALOpenFile = r.walOpenPath
+		writeSpec(t, r.walOpenSpecPath, walOpen)
 		h.reps[i] = r
 	}
 	acks, err := openAckLog(filepath.Join(dir, "acks"))
@@ -365,15 +377,33 @@ func probeIdentity(t *testing.T, files testpki.Files) string {
 	return h.NodeIdentity()
 }
 
+// writeSpec writes the node program's spec file.
+func writeSpec(t *testing.T, path string, sp nodeSpec) {
+	t.Helper()
+	b, err := json.Marshal(sp)
+	if err != nil {
+		t.Fatalf("encode spec: %v", err)
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatalf("write spec: %v", err)
+	}
+}
+
 // start runs replica r on build b; the caller waits for it to serve.
 func (h *harness) start(r *replica, b build) {
+	h.t.Helper()
+	h.startSpec(r, b, r.specPath)
+}
+
+// startSpec runs replica r on build b from the spec file at specPath.
+func (h *harness) startSpec(r *replica, b build, specPath string) {
 	h.t.Helper()
 	logFile, err := os.OpenFile(r.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		h.t.Fatalf("open replica log: %v", err)
 	}
 	fmt.Fprintf(logFile, "=== harness: start on the %s build (%s)\n", b.name, b.ref)
-	cmd := exec.CommandContext(h.t.Context(), b.bin, r.specPath)
+	cmd := exec.CommandContext(h.t.Context(), b.bin, specPath)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	p, err := startProc(cmd, logFile)
 	if err != nil {
@@ -650,6 +680,132 @@ func (h *harness) readAfterStep(r *replica, step string) {
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
+}
+
+// local reads k from replica r's own state machine, with no leader and no
+// peer involved; an error means unanswered.
+func (h *harness) local(r *replica, k string) (string, bool, error) {
+	code, b, err := h.do(http.MethodGet, r, "/local", url.Values{"k": {k}})
+	if err != nil {
+		return "", false, err
+	}
+	switch code {
+	case http.StatusOK:
+		return string(b), true, nil
+	case http.StatusNotFound:
+		return "", false, nil
+	default:
+		return "", false, fmt.Errorf("local %s on replica %d: %d: %s", k, r.id+1, code, strings.TrimSpace(string(b)))
+	}
+}
+
+// markLocal commits a marker write through replica r and waits until r's
+// own state machine holds it: whatever r recovers on its next start without
+// a peer must include it.
+func (h *harness) markLocal(r *replica, step string) (string, string) {
+	h.t.Helper()
+	k, v := fmt.Sprintf("mark-%d", h.seq.Add(1)), "before_"+strings.ReplaceAll(step, " ", "_")
+	deadline := time.Now().Add(serveWait)
+	for {
+		err := h.put(r, k, v)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			h.fatalf("%s: marker write through replica %d not acknowledged within %v: %v", step, r.id+1, serveWait, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := h.acks.record(k, v); err != nil {
+		h.fatalf("ack log: %v", err)
+	}
+	for {
+		got, found, err := h.local(r, k)
+		if err == nil && found && got == v {
+			return k, v
+		}
+		if time.Now().After(deadline) {
+			h.fatalf("%s: replica %d did not apply its acknowledged marker %s within %v: (%q, found=%v, err %v)",
+				step, r.id+1, k, serveWait, got, found, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// recoverIsolated starts replica r on build b with its transport bound away
+// from its Raft address, so no peer message reaches it, and requires its own
+// state machine to return the marker k=v it held before the restart: the
+// state came from its directories, not from the cluster. It then stops r
+// cleanly.
+func (h *harness) recoverIsolated(r *replica, b build, k, v, step string) {
+	h.t.Helper()
+	h.startSpec(r, b, r.isolatedSpecPath)
+	if got, found, err := h.waitLocal(r, k, v, serveWait, step); err != nil || !found || got != v {
+		h.fatalf("%s: replica %d on the %s build, with no peer, did not recover its marker %s=%s from its own directories within %v: (%q, found=%v, err %v)",
+			step, r.id+1, b.name, k, v, serveWait, got, found, err)
+	}
+	h.assertVersion(r)
+	h.shutdown(r)
+}
+
+// waitLocal polls replica r's own state machine for k until it returns v or
+// wait passes, and returns the last answer.
+func (h *harness) waitLocal(r *replica, k, v string, wait time.Duration, step string) (string, bool, error) {
+	h.t.Helper()
+	deadline := time.Now().Add(wait)
+	for {
+		select {
+		case <-r.proc.exited:
+			h.fatalf("%s: replica %d (%s build) exited before it served: %v", step, r.id+1, r.build.name, r.proc.err)
+		default:
+		}
+		got, found, err := h.local(r, k)
+		if (err == nil && found && got == v) || time.Now().After(deadline) {
+			return got, found, err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// crashAfterWALOpen starts replica r on build b, waits until the process
+// reports its WAL open, SIGKILLs it there, during the shard's recovery, and
+// requires the exit to be that SIGKILL.
+func (h *harness) crashAfterWALOpen(r *replica, b build, step string) {
+	h.t.Helper()
+	if err := os.Remove(r.walOpenPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		h.fatalf("%s: %v", step, err)
+	}
+	h.startSpec(r, b, r.walOpenSpecPath)
+	deadline := time.Now().Add(serveWait)
+	for {
+		if _, err := os.Stat(r.walOpenPath); err == nil {
+			break
+		}
+		select {
+		case <-r.proc.exited:
+			h.fatalf("%s: replica %d (%s build) exited before it opened its WAL: %v", step, r.id+1, b.name, r.proc.err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			h.fatalf("%s: replica %d (%s build) did not open its WAL within %v", step, r.id+1, b.name, serveWait)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	h.kill(r)
+	if !killedBySIGKILL(r.proc.err) {
+		h.fatalf("%s: replica %d (%s build) exited with %v after its WAL opened, want death by SIGKILL", step, r.id+1, b.name, r.proc.err)
+	}
+}
+
+// killedBySIGKILL reports whether a process's Wait error is death by
+// SIGKILL.
+func killedBySIGKILL(err error) bool {
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		return false
+	}
+	ws, ok := ee.Sys().(syscall.WaitStatus)
+	return ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL
 }
 
 func isDone(p *proc) bool {
