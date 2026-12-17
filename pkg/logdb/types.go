@@ -59,6 +59,14 @@ type Entry struct {
 	Cmd []byte
 }
 
+// EntryMemorySize returns the bytes an entry is counted as when a store
+// reports the entries it holds (LogMemoryReporter): proto.Entry.Size, the
+// fixed header plus the command payload.
+func EntryMemorySize(e *Entry) uint64 {
+	pe := proto.Entry{Cmd: e.Cmd}
+	return uint64(pe.Size())
+}
+
 // State represents the persisted Raft hard state.
 type State struct {
 	// Term is the current Raft term.

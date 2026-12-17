@@ -2049,6 +2049,7 @@ the cardinality budget is in [user.md](user.md#metrics-cardinality)):
 | logdb | `quicraft_logdb_fsync_latency_seconds` | Histogram | none |
 | logdb | `quicraft_logdb_compaction_latency_seconds` | Histogram | none |
 | logdb | `quicraft_logdb_write_bytes_total` | Counter | none |
+| logdb | `quicraft_logdb_memory_bytes` | Gauge | none |
 | transport | `quicraft_transport_send_latency_seconds` | Histogram | none |
 | transport | `quicraft_transport_messages_sent_total` | Counter | none |
 | transport | `quicraft_transport_messages_received_total` | Counter | none |

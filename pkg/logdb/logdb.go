@@ -339,3 +339,20 @@ type AtRestProtectedLogDB interface {
 	// reports AtRestBarrierEncrypted.
 	AtRestProtection() AtRestProtection
 }
+
+// LogMemoryReporter is an optional interface a LogDB implements to report how
+// many bytes of log entries it holds in memory. Each entry counts as
+// EntryMemorySize, the measure the raft in-memory log and rate limiter use.
+//
+// Both methods read atomic counters and take no lock, so a caller never waits
+// behind a write or an fsync to read them. A LogDB that does not implement
+// the interface is treated as reporting 0.
+type LogMemoryReporter interface {
+	// LogMemory returns the bytes of the given replica's entries held in
+	// memory, or 0 when the store holds none for it.
+	LogMemory(shardID, replicaID uint64) uint64
+
+	// TotalLogMemory returns the bytes of every replica's entries held in
+	// memory.
+	TotalLogMemory() uint64
+}
