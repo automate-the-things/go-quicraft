@@ -281,6 +281,24 @@ func (r *diskGateRepo) gateAt(tag, version string) (string, error) {
 	return string(out), err
 }
 
+// value runs the gate's --values at HEAD and returns the value it evaluates
+// id to, failing the test when it prints none. Discriminators the scratch
+// repository does not declare are reported unevaluable on stderr and ignored.
+func (r *diskGateRepo) value(id string) string {
+	r.t.Helper()
+	cmd := exec.CommandContext(r.t.Context(), "bash", diskGateScript, "--values")
+	cmd.Dir = r.dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	out, _ := cmd.Output()
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if f := strings.SplitN(line, " ", 4); len(f) == 4 && f[2] == id {
+			return f[3]
+		}
+	}
+	r.t.Fatalf("--values printed no value for %s:\n%s", id, out)
+	return ""
+}
+
 // bump moves the fixture's discriminator, the version bump the gate requires.
 func (r *diskGateRepo) bump() {
 	r.t.Helper()
@@ -512,11 +530,15 @@ func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
 			r.write(diskGateDiscriminator, head+tc.tagDecl+")\n")
 			r.commit("declare the discriminator")
 			r.git("-c", "tag.gpgsign=false", "tag", "-f", diskGateBaseline)
+			tagValue := r.value("payloadTypeEntries")
 			r.write(diskGateDiscriminator, head+tc.headDecl+")\n")
 			r.write(diskGateFixture, "new bytes\x00\x02")
 			r.write(diskGateKept, "old bytes\x00\x01")
 			r.write("pkg/proto/golden_previous_test.go", readsKept)
 			r.commit("change the entry layout")
+			if headValue := r.value("payloadTypeEntries"); (headValue != tagValue) != tc.wantBump {
+				t.Errorf("--values evaluates the tag's spelling to %q and HEAD's to %q, want them equal: %v", tagValue, headValue, !tc.wantBump)
+			}
 			out, err := r.gate(version)
 			if tc.wantBump && err != nil {
 				t.Fatalf("gate failed, want the value change counted as a bump: %v\n%s", err, out)
@@ -525,8 +547,14 @@ func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
 				if err == nil {
 					t.Fatalf("gate passed, want no bump counted:\n%s", out)
 				}
-				if !strings.Contains(out, "without a version bump") {
-					t.Errorf("failure does not name the missing version bump:\n%s", out)
+				// The footer "without a version bump" follows an evaluation
+				// failure too, so only the discriminator's own diagnostic
+				// proves the two spellings were judged the same value.
+				if !strings.Contains(out, "changed without a version bump: no discriminator of it has a new value since") {
+					t.Errorf("failure does not say the discriminator kept its value:\n%s", out)
+				}
+				if strings.Contains(out, "cannot evaluate") {
+					t.Errorf("gate could not evaluate a spelling, want both evaluated to the same value:\n%s", out)
 				}
 			}
 		})
@@ -803,13 +831,17 @@ func TestFormatVersioningDocsAgree(t *testing.T) {
 	if !ok {
 		t.Fatal("user.md's upgrade procedure has no step 5")
 	}
-	// The wipe covers shard data a Config.DataDir keeps outside NodeHostDir,
-	// or the restore goes to a fresh path: a DataDir left in place fails the
-	// import after the WAL is gone.
-	for _, want := range []string{"`Config.DataDir` that lies outside them", "ImportSnapshotDirExistsError", "fresh, empty `DataDir`"} {
+	// A shard tree left in place under a Config.DataDir fails the import
+	// after the WAL is gone, so the restore goes to a fresh DataDir by
+	// default, and in place only the shard's own tree is deleted: a DataDir
+	// can be a shared root holding other data, so it is never emptied whole.
+	for _, want := range []string{"ImportSnapshotDirExistsError", "shared storage root", "fresh, dedicated, empty `DataDir`", "`<DataDir>/shard-<ShardID>`"} {
 		if !strings.Contains(wipe, want) {
 			t.Errorf("user.md step 5 does not say %q:\n%s", want, wipe)
 		}
+	}
+	if strings.Contains(wipe, "`Config.DataDir` that lies outside them") {
+		t.Errorf("user.md step 5 still wipes a whole Config.DataDir:\n%s", wipe)
 	}
 	_, keep, ok := strings.Cut(steps, "\n4. ")
 	if !ok {
