@@ -2544,7 +2544,6 @@ func TestQueryOCSPTruncatedResponseBody(t *testing.T) {
 	}
 }
 
-
 // TestReloadCRLs_SweepDoesNotPruneBetweenSignatureChecks forces the split
 // load: the reader of the second file runs the sweep after the first file's
 // early signature check verified it against a retained issuer, and before
