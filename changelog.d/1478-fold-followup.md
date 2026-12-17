@@ -1,7 +1,7 @@
 ### Fixed
 
-- A retry of the membership fold on a heartbeat or a requested tick folds no
-  further than the last committed index already handed to the commit path
-  (#1478). A heartbeat that arrived while a committed batch was still on its
-  way through the commit path could fold that batch's configuration changes
-  before the batch was committed locally. The batch now folds them itself.
+- A retry of the membership fold on a heartbeat or a requested tick no longer
+  folds a committed batch that is still on its way through the commit path
+  (#1478). While such a batch is in flight, the retry folds no further than the
+  index already delivered to the commit path, and the batch folds its own
+  configuration changes when it is committed.
