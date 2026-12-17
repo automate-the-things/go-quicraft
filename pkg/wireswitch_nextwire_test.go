@@ -68,9 +68,16 @@ type nextWireCluster struct {
 	ids    map[uint64]string
 	create func(shardID, replicaID uint64) interface{}
 
-	// mu guards every node's host field against the background writer; only
-	// the test goroutine writes it.
+	// checkpoints are the keys rollingUpgrade proposed and saw acknowledged.
+	checkpoints []string
+	// afterUpgrade, when set, runs after replica i restarts on the next build.
+	afterUpgrade func(i int)
+
+	// mu guards every node's host field and phase against the background
+	// writer; only the test goroutine writes them.
 	mu sync.RWMutex
+	// phase counts the replicas restarted on the next build so far.
+	phase int
 }
 
 func nextWireHostConfig(n *nextWireNode) config.HostConfig {
@@ -152,6 +159,7 @@ func (c *nextWireCluster) upgrade(i int) {
 	}
 	c.mu.Lock()
 	n.host = h
+	c.phase++
 	c.mu.Unlock()
 	c.startShard(i)
 }
@@ -189,6 +197,7 @@ func (c *nextWireCluster) propose(tag string) {
 			_, lastErr = n.host.SyncPropose(ctx, nextWireShard, []byte(tag))
 			cancel()
 			if lastErr == nil {
+				c.checkpoints = append(c.checkpoints, tag)
 				return true
 			}
 		}
@@ -217,17 +226,19 @@ func TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts(t *testing.T) {
 		c.startShard(i)
 	}
 	w := c.startWriter()
+	w.awaitProgress(t, 0)
+	c.afterUpgrade = func(i int) { w.awaitProgress(t, i+1) }
 	c.rollingUpgrade()
 	acked := w.stop()
-	if len(acked) == 0 {
-		t.Fatal("the writer had no write acknowledged during the upgrade")
-	}
+	// Every acknowledged write: the checkpoints proposed before, between and
+	// after the restarts, and every background write.
+	keys := append(append([]string(nil), c.checkpoints...), acked...)
 	for i, n := range c.nodes {
 		var missing []string
 		if !waitUntil(30*time.Second, func() bool {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			got, err := n.host.StaleRead(ctx, nextWireShard, acked)
+			got, err := n.host.StaleRead(ctx, nextWireShard, keys)
 			if err != nil {
 				return false
 			}
@@ -235,7 +246,7 @@ func TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts(t *testing.T) {
 			return len(missing) == 0
 		}) {
 			t.Fatalf("replica %d lacks %d of %d acknowledged writes (first %v)",
-				i+1, len(missing), len(acked), missing[:min(len(missing), 5)])
+				i+1, len(missing), len(keys), missing[:min(len(missing), 5)])
 		}
 	}
 }
@@ -251,6 +262,9 @@ func (c *nextWireCluster) rollingUpgrade() {
 	previous := proto.WireVersion
 	for i := range 2 {
 		c.upgrade(i)
+		if c.afterUpgrade != nil {
+			c.afterUpgrade(i)
+		}
 		c.propose(fmt.Sprintf("mixed-%d", i))
 		// Kept: the absence of a switch in this window is the behaviour under test.
 		// Give an upgraded leader time to see every advertisement and, if it
@@ -266,6 +280,9 @@ func (c *nextWireCluster) rollingUpgrade() {
 	}
 
 	c.upgrade(2)
+	if c.afterUpgrade != nil {
+		c.afterUpgrade(2)
+	}
 	target := proto.WireVersion + 1
 	if !waitUntil(30*time.Second, func() bool {
 		v, ok := c.committed()
@@ -351,11 +368,14 @@ var _ sm.StateMachine = (*nextWireKeySM)(nil)
 type nextWireWriter struct {
 	done  chan struct{}
 	ended chan struct{}
-	acked []string
+
+	mu      sync.Mutex
+	acked   []string
+	byPhase map[int]int // acknowledged writes per cluster phase
 }
 
 func (c *nextWireCluster) startWriter() *nextWireWriter {
-	w := &nextWireWriter{done: make(chan struct{}), ended: make(chan struct{})}
+	w := &nextWireWriter{done: make(chan struct{}), ended: make(chan struct{}), byPhase: make(map[int]int)}
 	go func() {
 		defer close(w.ended)
 		for seq := 0; ; seq++ {
@@ -382,7 +402,13 @@ func (c *nextWireCluster) startWriter() *nextWireWriter {
 				_, err = h.SyncPropose(ctx, nextWireShard, []byte(key))
 				cancel()
 				if err == nil {
+					c.mu.RLock()
+					phase := c.phase
+					c.mu.RUnlock()
+					w.mu.Lock()
 					w.acked = append(w.acked, key)
+					w.byPhase[phase]++
+					w.mu.Unlock()
 				}
 				break
 			}
@@ -396,5 +422,24 @@ func (c *nextWireCluster) startWriter() *nextWireWriter {
 func (w *nextWireWriter) stop() []string {
 	close(w.done)
 	<-w.ended
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	return w.acked
+}
+
+// ackedIn reports how many writes were acknowledged while phase replicas ran
+// the next build.
+func (w *nextWireWriter) ackedIn(phase int) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.byPhase[phase]
+}
+
+// awaitProgress fails the test unless the writer gets a write acknowledged in
+// phase: a restart that stalls the shard for good must not pass.
+func (w *nextWireWriter) awaitProgress(t *testing.T, phase int) {
+	t.Helper()
+	if !waitUntil(20*time.Second, func() bool { return w.ackedIn(phase) > 0 }) {
+		t.Fatalf("the writer had no write acknowledged with %d of 3 replicas on the next build", phase)
+	}
 }
