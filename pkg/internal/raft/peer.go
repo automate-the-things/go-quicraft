@@ -645,17 +645,23 @@ func (p *Peer) RequestConfigFold() {
 	p.foldRequested.Store(true)
 }
 
-// retryConfigFold folds again up to the commit index when the fold marker is
-// below it, as the campaign gate does: one pass that stops at the first entry
+// retryConfigFold folds again up to the index already delivered to Commit (the
+// processed marker, never above the commit index) when the fold marker is below
+// it, as the campaign gate does: one pass that stops at the first entry
 // it cannot read. Called from the step worker only, on a heartbeat after a
 // failed read (configFoldReadFailed) and on a requested Tick, so reads never overlap and a store that keeps failing costs
 // one read per heartbeat. A configuration fault found on the way is stored, so
 // the engine fails the shard.
 func (p *Peer) retryConfigFold() {
-	if p.configFault != nil || p.configFoldedThrough >= p.r.log.committed {
+	// No further than the index already delivered to Commit: a batch GetUpdate
+	// handed out and Commit has not yet taken is in flight, and is folded by
+	// its own Commit. Folding it here first would move the marker past what the
+	// apply path has been given.
+	to := min(p.r.log.committed, p.r.log.processed)
+	if p.configFault != nil || p.configFoldedThrough >= to {
 		return
 	}
-	if _, err := p.advanceConfigFold(p.r.log.committed, nil); err != nil {
+	if _, err := p.advanceConfigFold(to, nil); err != nil {
 		p.log().Error("configuration fold retry found a configuration fault",
 			"shard", p.shardID,
 			"replica", p.replicaID,
