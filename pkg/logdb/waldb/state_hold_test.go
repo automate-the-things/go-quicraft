@@ -41,53 +41,32 @@ func readGoldenNodeState(t *testing.T, db *DB) logdb.State {
 	return st
 }
 
-// TestReplay_RC2StateRecordReadsAsNoHold opens a directory whose only hard
-// state is the rc.2 record (payload type 0x0d, no log hold). It must replay
-// as the same state with no hold, and a later save with a hold must win on
-// the next open.
-func TestReplay_RC2StateRecordReadsAsNoHold(t *testing.T) {
+// TestReplay_RC2StateRecordRefused opens a directory whose only hard state is
+// the rc.2 record (payload type 0x0d, no log hold). The pre-release format
+// policy retires a layout's byte instead of dual-reading it
+// (docs/compatibility/architecture.md), so Open refuses the directory with
+// ErrUnknownPayloadType (#1499).
+func TestReplay_RC2StateRecordRefused(t *testing.T) {
 	dir := t.TempDir()
 	rc2 := golden.Load(t, "record-state.bin")
-	if rc2[0] != 0x0d {
-		t.Fatalf("record-state.bin has payload type %#x, want the rc.2 type 0x0d", rc2[0])
+	if rc2[0] != 0x0d || len(rc2) != 1+48 {
+		t.Fatalf("record-state.bin is type %#x, %d bytes; want the rc.2 record (0x0d, 49 bytes)",
+			rc2[0], len(rc2))
 	}
 	writeRawShardRecord(t, dir, 1, rc2)
 
-	db := openStateHoldWAL(t, dir)
-	want := goldenWALState()
-	want.LogHoldIndex, want.LogHoldTerm, want.LogHoldCause = 0, 0, 0
-	got := readGoldenNodeState(t, db)
-	if got != want {
-		t.Fatalf("rc.2 state replayed as %+v, want %+v", got, want)
+	_, err := Open(dir, WithNoSync(true), WithBlockSize(1024), WithMaxFileSize(64*1024))
+	if !errors.Is(err, ErrUnknownPayloadType) {
+		t.Fatalf("Open = %v, want ErrUnknownPayloadType: 0x0d is retired, not dual-read", err)
 	}
-	if got.LogHoldIndex != 0 || got.LogHoldTerm != 0 || got.LogHoldCause != 0 {
-		t.Fatalf("rc.2 state replayed with a log hold %+v, want none", got)
-	}
-
-	held := want
-	held.LogHoldIndex, held.LogHoldTerm, held.LogHoldCause = 41, 6, 2
-	if err := db.SaveNodeState(goldenKey.ShardID, goldenKey.ReplicaID, held); err != nil {
-		t.Fatalf("SaveNodeState: %v", err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-
-	db = openStateHoldWAL(t, dir)
-	defer func() {
-		if err := db.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-	}()
-	if got := readGoldenNodeState(t, db); got != held {
-		t.Fatalf("after reopen state = %+v, want the held state %+v", got, held)
+	if errors.Is(err, ErrTruncatedStateRecord) {
+		t.Fatal("the rc.2 state record was reported as truncated; it is a retired layout")
 	}
 }
 
-// TestReplay_StateRecordWrongSizeRefused checks that each state payload type
+// TestReplay_StateRecordWrongSizeRefused checks that the state payload type
 // accepts only its own length: a 0x0f record of 48 bytes (rc.2 length) or
-// 56 bytes (its earlier one-field form), and a 0x0d record of 56 or 72 bytes,
-// are all corruption.
+// 56 bytes (its earlier one-field form) is corruption.
 func TestReplay_StateRecordWrongSizeRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -96,8 +75,6 @@ func TestReplay_StateRecordWrongSizeRefused(t *testing.T) {
 	}{
 		{"current type with rc.2 length", 0x0f, 48},
 		{"current type with single-field hold length", 0x0f, 56},
-		{"rc.2 type with single-field hold length", 0x0d, 56},
-		{"rc.2 type with current length", 0x0d, 72},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := make([]byte, 1+tc.size)

@@ -172,7 +172,7 @@ chunk; the chunk framing is the `WALFORMAT` marker's job.
 | `0x0a` | retired | fatal: three-field session policy tail |
 | `0x0b` | `payloadTypeEntries` | current: 84-byte record header with five session fields (`Key`, `ClientID`, `SeriesID`, `RespondedTo`, `OwnerID`) |
 | `0x0c` | retired | fatal: policy tail without the committed `WireVersion` |
-| `0x0d` | `payloadTypeStateRC2` | rc.2 state record, read as not held (`LogHoldIndex`, `LogHoldTerm`, `LogHoldCause` all 0): `Term`, `Vote`, `Commit`, `VoteWindow` (48-byte record); never written |
+| `0x0d` | retired | fatal: 48-byte hard state without the log hold (rc.2). Not dual-read: an rc.2 directory is wiped and re-synced (`TestReplay_RC2StateRecordRefused`, fixture `pkg/logdb/waldb/testdata/golden/record-state.bin`) |
 | `0x0e` | `payloadTypeSnapshot` | current: artifact `Compression` in the fixed region, four-field session policy tail followed by the committed `WireVersion` |
 | `0x0f` | `payloadTypeState` | current: `Term`, `Vote`, `Commit`, `VoteWindow`, `LogHoldIndex`, `LogHoldTerm`, `LogHoldCause` (72-byte record; any other length is refused as truncated) |
 
@@ -454,7 +454,6 @@ the owning package's `testdata/golden/`.
 | WAL chunk framing | `encodeRecord` | `decodeRecord` | `pkg/logdb/waldb/testdata/golden/chunk.bin` |
 | WAL entries record (`0x0b`) | `(*walShard).writeEntries` | `(*walShard).replayEntries` | `pkg/logdb/waldb/testdata/golden/record-entries.bin` |
 | WAL state record (`0x0f`) | `(*walShard).writeState` | `(*walShard).replayState` | `pkg/logdb/waldb/testdata/golden/record-state-loghold.bin` |
-| WAL rc.2 state record (`0x0d`), read only | rc.2 encoder kept in `golden_test.go` | `(*walShard).replayState` | `pkg/logdb/waldb/testdata/golden/record-state.bin` |
 | WAL snapshot record (`0x0e`), with the `waldb` membership section | `(*walShard).writeSnapshot` | `(*walShard).replaySnapshot` | `pkg/logdb/waldb/testdata/golden/record-snapshot.bin` |
 | WAL bootstrap record (`0x04`) | `(*walShard).writeBootstrap` | `(*walShard).replayBootstrap` | `pkg/logdb/waldb/testdata/golden/record-bootstrap.bin` |
 | WAL compaction record (`0x05`) | `(*DB).RemoveEntriesTo` | `(*walShard).replayCompaction` | `pkg/logdb/waldb/testdata/golden/record-compact.bin` |

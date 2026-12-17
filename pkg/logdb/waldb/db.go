@@ -1820,7 +1820,12 @@ func (e *SegmentCorruptionError) Unwrap() error {
 // Payload type bytes that prefix each WAL record to identify its content.
 const (
 	// RETIRED, NEVER REALLOCATED: 0x01, 0x02, 0x03, 0x06, 0x07, 0x08, 0x09, 0x0a,
-	// 0x0c.
+	// 0x0c, 0x0d.
+	//
+	// 0x0d was the 48-byte hard-state layout without the log hold (rc.2). Per
+	// the pre-release format policy (docs/compatibility/architecture.md) it is
+	// retired, not dual-read: an rc.2 directory is refused with
+	// ErrUnknownPayloadType and re-synced from peers (#1499).
 	//
 	// 0x0c was the snapshot layout whose membership section closed its
 	// replicated-policy tail without the committed WireVersion.
@@ -1844,12 +1849,6 @@ const (
 	// Reallocating one of these bytes would make a stale record indistinguishable
 	// from a current one, which is exactly how the 0x07 and 0x0a collisions
 	// happened. Take the next free value instead.
-	// payloadTypeStateRC2 is the rc.2 hard-state format: Term, Vote, Commit
-	// and the vote window, without the log hold (stateRecordSizeRC2). It is
-	// read only. A directory written by rc.2 still opens, and its state
-	// replays as not held (LogHoldIndex, LogHoldTerm and LogHoldCause all 0);
-	// the next save writes payloadTypeState.
-	payloadTypeStateRC2 byte = 0x0d
 	// payloadTypeState is the current hard-state format, which carries the
 	// log hold (index, term and cause) after the vote window
 	// (stateRecordSize).
@@ -1907,13 +1906,7 @@ func (s *walShard) replayRecord(rec []byte, segID uint64) (skipped int, reason s
 		// State record lets an OLDER state win last-writer-wins replay,
 		// regressing Term/Vote and allowing a double vote in one term
 		// (Election Safety violation).
-		if rerr := s.replayState(data, segID, stateRecordSize); rerr != nil {
-			return 0, "", rerr
-		}
-	case payloadTypeStateRC2:
-		// The rc.2 layout, fatal on a bad length for the same reason. It
-		// carries no log hold, so it replays as not held.
-		if rerr := s.replayState(data, segID, stateRecordSizeRC2); rerr != nil {
+		if rerr := s.replayState(data, segID); rerr != nil {
 			return 0, "", rerr
 		}
 	case payloadTypeSnapshot:
@@ -2097,18 +2090,13 @@ func (s *walShard) replayEntries(data []byte, segID uint64) error {
 // [LogHoldIndex:8][LogHoldTerm:8][LogHoldCause:8]
 const stateRecordSize = 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 // 72 bytes
 
-// rc.2 state encoding layout (payloadTypeStateRC2), read only:
-// [ShardID:8][ReplicaID:8][Term:8][Vote:8][Commit:8][VoteWindow:8]
-const stateRecordSizeRC2 = 8 + 8 + 8 + 8 + 8 + 8 // 48 bytes
-
 // replayState rebuilds per-node hard state. The record is fixed-width at
-// size, the length its payload type names, so any other length is corruption
-// and returns ErrTruncatedStateRecord. Only the current layout carries the log
-// hold; the rc.2 layout replays as not held (all three hold fields 0).
-func (s *walShard) replayState(data []byte, segID uint64, size int) error {
-	if len(data) != size {
+// stateRecordSize, so any other length is corruption and returns
+// ErrTruncatedStateRecord.
+func (s *walShard) replayState(data []byte, segID uint64) error {
+	if len(data) != stateRecordSize {
 		slog.Error("waldb: malformed state record during replay",
-			"segment_id", segID, "length", len(data), "expected", size)
+			"segment_id", segID, "length", len(data), "expected", stateRecordSize)
 		return ErrTruncatedStateRecord
 	}
 	shardID := binary.LittleEndian.Uint64(data[0:])
@@ -2117,12 +2105,10 @@ func (s *walShard) replayState(data []byte, segID uint64, size int) error {
 	vote := binary.LittleEndian.Uint64(data[24:])
 	commit := binary.LittleEndian.Uint64(data[32:])
 	voteWindow := binary.LittleEndian.Uint64(data[40:])
-	st := logdb.State{Term: term, Vote: vote, Commit: commit, VoteWindow: voteWindow}
-	if size == stateRecordSize {
-		st.LogHoldIndex = binary.LittleEndian.Uint64(data[48:])
-		st.LogHoldTerm = binary.LittleEndian.Uint64(data[56:])
-		st.LogHoldCause = binary.LittleEndian.Uint64(data[64:])
-	}
+	st := logdb.State{Term: term, Vote: vote, Commit: commit, VoteWindow: voteWindow,
+		LogHoldIndex: binary.LittleEndian.Uint64(data[48:]),
+		LogHoldTerm:  binary.LittleEndian.Uint64(data[56:]),
+		LogHoldCause: binary.LittleEndian.Uint64(data[64:])}
 
 	key := nodeKey{ShardID: shardID, ReplicaID: replicaID}
 	s.states[key] = st

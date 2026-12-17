@@ -143,7 +143,7 @@ func TestRetiredSnapshotPayloadTypeRejected(t *testing.T) {
 // safety property the field exists to carry across a restart, so it must not
 // be read at all: the remedy is to wipe the directory and re-sync.
 func TestRetiredStatePayloadTypeRejected(t *testing.T) {
-	const legacyStateRecordSize = stateRecordSizeRC2 - 8 // 40 bytes
+	const legacyStateRecordSize = 8 + 8 + 8 + 8 + 8 // 40 bytes
 	payload := make([]byte, 1+legacyStateRecordSize)
 	// The LITERAL retired byte -- see the note in retiredEntryRecord.
 	payload[0] = 0x02
@@ -246,7 +246,6 @@ func TestPayloadTypesAreDistinct(t *testing.T) {
 	// what lets this test catch a live constant being pointed back at one.
 	types := map[string]byte{
 		"payloadTypeState":     payloadTypeState,
-		"payloadTypeStateRC2":  payloadTypeStateRC2,
 		"payloadTypeBootstrap": payloadTypeBootstrap,
 		"payloadTypeCompact":   payloadTypeCompact,
 		"payloadTypeEntries":   payloadTypeEntries,
@@ -260,6 +259,7 @@ func TestPayloadTypesAreDistinct(t *testing.T) {
 		"retired 0x09":         0x09,
 		"retired 0x0a":         0x0a,
 		"retired 0x0c":         0x0c,
+		"retired 0x0d":         0x0d,
 	}
 	seen := make(map[byte]string, len(types))
 	for name, b := range types {
@@ -423,11 +423,10 @@ func TestPayloadTypesAreThePublishedBytes(t *testing.T) {
 		want byte
 	}{
 		// 0x02 was the 40-byte state record; the record gained VoteWindow and
-		// moved to 0x0d, retired below. WALs written before are refused with
-		// ErrUnknownPayloadType and re-synced from peers (pre-v1 rule).
-		// rc.2 wrote 0x0d; it stays published and readable (as no log hold)
-		// beside 0x0f, the record that gained the log hold.
-		{"payloadTypeStateRC2", payloadTypeStateRC2, 0x0d},
+		// moved to 0x0d, which rc.2 wrote. 0x0d is retired in turn: the
+		// record gained the log hold and moved to 0x0f. WALs written before
+		// are refused with ErrUnknownPayloadType and re-synced from peers
+		// (pre-v1 rule).
 		{"payloadTypeState", payloadTypeState, 0x0f},
 		{"payloadTypeBootstrap", payloadTypeBootstrap, 0x04},
 		{"payloadTypeCompact", payloadTypeCompact, 0x05},
