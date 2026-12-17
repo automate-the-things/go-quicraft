@@ -347,23 +347,31 @@ func TestImportMembershipFor_RequiresIdentitiesBehindATransport(t *testing.T) {
 	}
 
 	// A rewrite keeps the artifact's identity for a survivor and takes the
-	// supplied one for a survivor the artifact does not name.
+	// supplied one for a replica the artifact does not name.
 	artifact.Identities = map[uint64]string{3: testIdentity(3)}
-	survivors := map[uint64]string{3: "10.0.0.3:9000", 4: "10.0.0.4:9000"}
-	_, err = importMembershipFor(5, 3, artifact, []ImportOption{WithImportMembership(survivors)}, true)
+	survivor := map[uint64]string{3: "10.0.0.3:9000"}
+	got, err := importMembershipFor(5, 3, artifact, []ImportOption{WithImportMembership(survivor)}, true)
+	if err != nil {
+		t.Fatalf("a rewrite naming the survivor alone: %v", err)
+	}
+	if got.Identities[3] != testIdentity(3) {
+		t.Fatalf("recovered identities = %v, want the artifact's for 3", got.Identities)
+	}
+	fresh := map[uint64]string{4: "10.0.0.4:9000"}
+	_, err = importMembershipFor(5, 4, artifact, []ImportOption{WithImportMembership(fresh)}, true)
 	var inv *ImportMembershipInvalidError
 	if !errors.As(err, &inv) {
 		t.Fatalf("a rewrite leaving replica 4 without an identity = %v, want *ImportMembershipInvalidError", err)
 	}
-	got, err := importMembershipFor(5, 3, artifact, []ImportOption{
-		WithImportMembership(survivors),
+	got, err = importMembershipFor(5, 4, artifact, []ImportOption{
+		WithImportMembership(fresh),
 		WithImportMemberIdentities(map[uint64]string{4: testIdentity(4)}),
 	}, true)
 	if err != nil {
-		t.Fatalf("a rewrite with every survivor identified: %v", err)
+		t.Fatalf("a rewrite with its member identified: %v", err)
 	}
-	if got.Identities[3] != testIdentity(3) || got.Identities[4] != testIdentity(4) {
-		t.Fatalf("recovered identities = %v, want the artifact's for 3 and the supplied one for 4", got.Identities)
+	if got.Identities[4] != testIdentity(4) {
+		t.Fatalf("recovered identities = %v, want the supplied one for 4", got.Identities)
 	}
 	if _, missing := firstMemberWithoutIdentity(got); missing {
 		t.Fatal("firstMemberWithoutIdentity reports a gap in a complete membership")
@@ -376,23 +384,21 @@ func TestImportMembershipFor_RequiresIdentitiesBehindATransport(t *testing.T) {
 		t.Fatalf("firstMemberWithoutIdentity = (%d, %v), want (2, true)", id, missing)
 	}
 
-	// One keypair bound to two survivors is refused whatever the posture: the
+	// One keypair bound to two members is refused whatever the posture: the
 	// holder would cast two votes.
-	_, err = importMembershipFor(5, 3, artifact, []ImportOption{
-		WithImportMembership(survivors),
-		WithImportMemberIdentities(map[uint64]string{4: testIdentity(3)}),
-	}, false)
-	if !errors.As(err, &inv) {
-		t.Fatalf("a rewrite binding one identity to two survivors = %v, want *ImportMembershipInvalidError", err)
+	artifact.Identities = map[uint64]string{3: testIdentity(3), 4: testIdentity(3)}
+	if _, err := importMembershipFor(5, 3, artifact, nil, false); !errors.As(err, &inv) {
+		t.Fatalf("an artifact binding one identity to two members = %v, want *ImportMembershipInvalidError", err)
 	}
+	artifact.Identities = map[uint64]string{3: testIdentity(3)}
 
 	// An identity the shard removed is not re-admitted by import, on either
 	// path, whatever the posture: the add path refuses it
 	// (ErrRemovedMemberIdentity) and the import door is not a way around it.
 	artifact.Removed = map[uint64]bool{7: true}
 	artifact.RemovedIdentities = map[uint64]string{7: testIdentity(7)}
-	_, err = importMembershipFor(5, 3, artifact, []ImportOption{
-		WithImportMembership(survivors),
+	_, err = importMembershipFor(5, 4, artifact, []ImportOption{
+		WithImportMembership(fresh),
 		WithImportMemberIdentities(map[uint64]string{4: testIdentity(7)}),
 	}, false)
 	if !errors.As(err, &inv) {

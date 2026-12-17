@@ -123,16 +123,14 @@ func importTermBootstrap(ctx context.Context, t *testing.T, c *removeDataCluster
 	}
 }
 
-// importTermImport imports the artifact on host i, restoring it into the
-// three-host membership of c.
+// importTermImport imports the artifact on host i, restoring it with host i's
+// replica as the only member.
 func importTermImport(ctx context.Context, t *testing.T, c *removeDataCluster, i int, artifact []byte) {
 	t.Helper()
-	identities := map[uint64]string{}
-	for j, h := range c.hosts {
-		identities[uint64(j+1)] = h.NodeIdentity()
-	}
+	id := uint64(i + 1)
 	if err := c.hosts[i].ImportSnapshot(ctx, removeDataShard, bytes.NewReader(artifact),
-		WithImportMembership(c.members()), WithImportMemberIdentities(identities)); err != nil {
+		WithImportMembership(map[uint64]string{id: c.addrs[i]}),
+		WithImportMemberIdentities(map[uint64]string{id: c.hosts[i].NodeIdentity()})); err != nil {
 		t.Fatalf("ImportSnapshot[%d]: %v", i, err)
 	}
 }
@@ -190,66 +188,178 @@ func importTermRequireAnswered(ctx context.Context, t *testing.T, c *removeDataC
 	}
 }
 
-// TestImportSnapshot_ImportedReplicasKeepAnsweredWrites restores one exported
-// snapshot onto three fresh hosts. Two of them start and answer writes; the
-// leader then stops, and the third, which holds only the imported snapshot,
-// starts. Every answered write must survive: an import stores the term of its
-// snapshot, so the entries written after the restore carry a higher term than
-// the snapshot and the snapshot-only replica cannot be preferred over them.
-func TestImportSnapshot_ImportedReplicasKeepAnsweredWrites(t *testing.T) {
-	artifact, snapTerm := exportHighTermSnapshot(t, removeDataShard)
+// TestImportSnapshot_RefusesAMemberListNamingOthers pins that an import whose
+// new member list names more than the importing replica is refused before it
+// writes anything (#1556). Each named replica would hold its own log next to
+// the same snapshot, and one holding only the snapshot could be elected over
+// writes the shard answered.
+func TestImportSnapshot_RefusesAMemberListNamingOthers(t *testing.T) {
+	artifact, _ := exportHighTermSnapshot(t, removeDataShard)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	c := newRemoveDataClusterWith(t, nil)
 	importTermBootstrap(ctx, t, c)
-	for i := range c.hosts {
-		importTermImport(ctx, t, c, i, artifact)
+	before, _, err := c.hosts[0].logdb.ReadState(removeDataShard, 1)
+	if err != nil {
+		t.Fatalf("ReadState: %v", err)
 	}
-
-	importTermStart(t, c, 0)
-	importTermStart(t, c, 1)
-	keys := importTermWrite(ctx, t, c, []int{0, 1}, 8)
-
-	leader := c.leaderCtx(ctx, []int{0, 1})
-	survivor := 1 - leader
-	importTermStop(t, c, leader)
-	importTermStart(t, c, 2)
-
-	importTermRequireAnswered(ctx, t, c, []int{survivor, 2}, keys, snapTerm)
+	identities := map[uint64]string{}
+	for j, h := range c.hosts {
+		identities[uint64(j+1)] = h.NodeIdentity()
+	}
+	err = c.hosts[0].ImportSnapshot(ctx, removeDataShard, bytes.NewReader(artifact),
+		WithImportMembership(c.members()), WithImportMemberIdentities(identities))
+	var refused *ImportRestartFromOneReplicaError
+	if !errors.As(err, &refused) || !slices.Equal(refused.Others, []uint64{2, 3}) {
+		t.Fatalf("ImportSnapshot naming three members = %v, want *ImportRestartFromOneReplicaError "+
+			"naming replicas 2 and 3", err)
+	}
+	after, _, err := c.hosts[0].logdb.ReadState(removeDataShard, 1)
+	if err != nil {
+		t.Fatalf("ReadState: %v", err)
+	}
+	if after != before {
+		t.Fatalf("a refused import changed the stored state from %+v to %+v", before, after)
+	}
+	if _, err := c.hosts[0].logdb.GetSnapshot(removeDataShard, 1); !errors.Is(err, logdb.ErrNoSnapshot) {
+		t.Fatalf("a refused import recorded a snapshot (err %v)", err)
+	}
 }
 
-// TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites restores one
-// exported snapshot onto two of three fresh hosts. The leader is an imported
-// replica; the follower started without an import and received the snapshot by
-// InstallSnapshot, then the writes. The leader then stops, and the other
-// imported replica, which holds only the snapshot, starts. Every answered write
-// must survive on the follower that received the snapshot by InstallSnapshot.
-func TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites(t *testing.T) {
+
+// TestImportSnapshot_RefusesALogPastTheSnapshot pins that an import with a new
+// member list is refused, before it writes anything, on a replica whose log
+// reaches past the artifact (#1556): here the replica the artifact was
+// exported from, which wrote more after the export. Without a new member list
+// the same import is refused as out of date, as before.
+func TestImportSnapshot_RefusesALogPastTheSnapshot(t *testing.T) {
+	h, err := NewHost(testHostConfig(t), WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	const shardID = uint64(1)
+	members := map[uint64]string{1: "127.0.0.1:5000"}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := h.StartShard(members, false, kv.NewMemoryCreateFunc(), testShardConfig(shardID, 1)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	waitForLeader(t, h, shardID)
+	put := func(key string) {
+		t.Helper()
+		cmd, err := kv.EncodePut([]byte(key), []byte("v"))
+		if err != nil {
+			t.Fatalf("EncodePut: %v", err)
+		}
+		if _, err := h.SyncPropose(ctx, shardID, cmd); err != nil {
+			t.Fatalf("SyncPropose(%s): %v", key, err)
+		}
+	}
+	put("before")
+	if _, err := h.SyncRequestSnapshot(ctx, shardID, SnapshotOption{}); err != nil {
+		t.Fatalf("SyncRequestSnapshot: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := h.ExportSnapshot(ctx, shardID, &buf); err != nil {
+		t.Fatalf("ExportSnapshot: %v", err)
+	}
+	put("after-1")
+	put("after-2")
+	if err := h.StopShard(shardID); err != nil {
+		t.Fatalf("StopShard: %v", err)
+	}
+	hdr, _, err := readSnapshotArtifactHeader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("readSnapshotArtifactHeader: %v", err)
+	}
+	before := importTermReadState(t, h.logdb, shardID)
+
+	err = h.ImportSnapshot(ctx, shardID, bytes.NewReader(buf.Bytes()), WithImportMembership(members))
+	var refused *ImportRestartFromOneReplicaError
+	if !errors.As(err, &refused) {
+		t.Fatalf("ImportSnapshot with a new member list = %v, want *ImportRestartFromOneReplicaError", err)
+	}
+	if refused.SnapshotIndex != hdr.Index || refused.LastIndex <= hdr.Index || len(refused.Others) != 0 {
+		t.Fatalf("refusal = %+v, want snapshot index %d and a last index past it", refused, hdr.Index)
+	}
+	if after := importTermReadState(t, h.logdb, shardID); after != before {
+		t.Fatalf("a refused import changed the stored state from %+v to %+v", before, after)
+	}
+
+	err = h.ImportSnapshot(ctx, shardID, bytes.NewReader(buf.Bytes()))
+	var outOfDate *ImportSnapshotOutOfDateError
+	if !errors.As(err, &outOfDate) {
+		t.Fatalf("ImportSnapshot without a new member list = %v, want *ImportSnapshotOutOfDateError", err)
+	}
+}
+
+// TestImportSnapshot_OneReplicaRestoreKeepsAnsweredWrites walks the restore
+// the import permits (#1556): one exported snapshot is imported on one fresh
+// host as the only member, which answers writes alone; two more hosts then
+// join one at a time under new IDs and receive the snapshot by
+// InstallSnapshot. The imported replica then stops, and every answered write
+// must be served by the two that joined.
+func TestImportSnapshot_OneReplicaRestoreKeepsAnsweredWrites(t *testing.T) {
 	artifact, snapTerm := exportHighTermSnapshot(t, removeDataShard)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	c := newRemoveDataClusterWith(t, nil)
-	importTermBootstrap(ctx, t, c)
-	importTermImport(ctx, t, c, 0, artifact)
-	importTermImport(ctx, t, c, 2, artifact)
-
-	importTermStart(t, c, 0)
-	importTermStart(t, c, 1)
-	keys := importTermWrite(ctx, t, c, []int{0, 1}, 8)
-	if leader := c.leaderCtx(ctx, []int{0, 1}); leader != 0 {
-		t.Fatalf("leader is host %d, want the imported host 0: host 1 holds none of "+
-			"the snapshot's log and cannot win an election against it", leader)
+	alone := map[uint64]string{1: c.addrs[0]}
+	startAlone := func() {
+		t.Helper()
+		scfg := testShardConfig(removeDataShard, 1)
+		scfg.MemberIdentities = map[uint64]string{1: c.hosts[0].NodeIdentity()}
+		if err := c.hosts[0].StartShard(alone, false, kv.NewMemoryCreateFunc(), scfg); err != nil {
+			t.Fatalf("StartShard[0]: %v", err)
+		}
 	}
-	if snap, err := c.hosts[1].logdb.GetSnapshot(removeDataShard, 2); err != nil || snap.Index == 0 {
-		t.Fatalf("host 1 holds no snapshot (index %d, err %v): it was not caught up by "+
-			"InstallSnapshot", snap.Index, err)
-	}
-
+	// The offline preparation: host 0 records the shard, then stops it.
+	startAlone()
+	c.leaderCtx(ctx, []int{0})
 	importTermStop(t, c, 0)
-	importTermStart(t, c, 2)
+	importTermImport(ctx, t, c, 0, artifact)
 
+	startAlone()
+	live := []int{0}
+	keys := importTermWrite(ctx, t, c, live, 8)
+
+	// The other replicas join one at a time and catch up by InstallSnapshot.
+	for _, f := range []int{1, 2} {
+		id := uint64(f + 1)
+		c.changeMembership(ctx, live, fmt.Sprintf("SyncRequestAddNodeWithIdentity(%d)", id),
+			func(actx context.Context, lead int) error {
+				return c.hosts[lead].SyncRequestAddNodeWithIdentity(actx, removeDataShard, id,
+					c.addrs[f], c.hosts[f].NodeIdentity(), 0)
+			},
+			func(m *Membership) bool { _, ok := m.Nodes[id]; return ok },
+			nil)
+		live = append(live, f)
+		scfg := testShardConfig(removeDataShard, id)
+		scfg.MemberIdentities = map[uint64]string{}
+		for _, i := range live {
+			scfg.MemberIdentities[uint64(i+1)] = c.hosts[i].NodeIdentity()
+		}
+		if err := c.hosts[f].StartShard(nil, true, kv.NewMemoryCreateFunc(), scfg); err != nil {
+			t.Fatalf("StartShard(join)[%d]: %v", f, err)
+		}
+		for {
+			snap, err := c.hosts[f].logdb.GetSnapshot(removeDataShard, id)
+			if err == nil && snap.Index > 0 {
+				break
+			}
+			c.pollTick(ctx, fmt.Sprintf("host %d receiving the snapshot", f), err)
+		}
+	}
+	// Both joined replicas apply the configuration that names them both.
+	for _, f := range live[1:] {
+		c.waitMatchCtx(ctx, f, live, false)
+	}
+
+	// The imported replica stops; the two that joined hold every answer.
+	importTermStop(t, c, 0)
 	importTermRequireAnswered(ctx, t, c, []int{1, 2}, keys, snapTerm)
 }
 

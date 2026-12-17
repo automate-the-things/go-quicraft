@@ -1578,6 +1578,62 @@ func (e *ImportMembershipInvalidError) Is(target error) bool {
 	return target == ErrImportMembershipInvalid
 }
 
+// ErrImportRestartFromOneReplica is the sentinel for
+// *ImportRestartFromOneReplicaError.
+var ErrImportRestartFromOneReplica = errors.New(
+	"quicraft: a snapshot import with a new member list restarts the shard from one replica")
+
+// ImportRestartFromOneReplicaError is returned by Host.ImportSnapshot when an
+// import with a new member list (WithImportMembership) would not restart the
+// shard from the importing replica alone. It is refused before anything is
+// written, for one of two reasons:
+//
+//   - Others is not empty: the member list names replicas besides the
+//     importing one. Each of them would hold its own log next to the same
+//     snapshot, and the configuration has no record of which is newer, so a
+//     replica holding only the snapshot can be elected over writes the shard
+//     already answered.
+//   - LastIndex is past SnapshotIndex: the importing replica's log holds
+//     entries the snapshot does not. They were written under the old
+//     configuration and would be replayed into the new one.
+//
+// The remedy is the same for both: remove the replica's data (RemoveData) and
+// import under a new replica ID as the only member, then add the other
+// replicas back with new IDs one at a time.
+type ImportRestartFromOneReplicaError struct {
+	ShardID   uint64
+	ReplicaID uint64
+	// Others lists, in ascending order, the replicas the member list names
+	// besides the importing one. Empty when the log is the reason.
+	Others []uint64
+	// LastIndex is the last index of the importing replica's log, and
+	// SnapshotIndex the artifact's. Both are zero when Others is the reason.
+	LastIndex     uint64
+	SnapshotIndex uint64
+}
+
+// Error names the reason and the remedy.
+func (e *ImportRestartFromOneReplicaError) Error() string {
+	var reason string
+	if len(e.Others) > 0 {
+		reason = fmt.Sprintf("the member list names replicas %v besides the importing one", e.Others)
+	} else {
+		reason = fmt.Sprintf("the replica's log reaches index %d, past the snapshot's index %d",
+			e.LastIndex, e.SnapshotIndex)
+	}
+	return fmt.Sprintf(
+		"quicraft: shard %d replica %d: an import with a new member list restarts the shard "+
+			"from one replica, and %s; remove the replica's data (RemoveData) and import under "+
+			"a new replica ID as the only member, then add the other replicas back with new IDs",
+		e.ShardID, e.ReplicaID, reason,
+	)
+}
+
+// Is reports whether target matches the sentinel ErrImportRestartFromOneReplica.
+func (e *ImportRestartFromOneReplicaError) Is(target error) bool {
+	return target == ErrImportRestartFromOneReplica
+}
+
 // ImportWireVersionError is returned by Host.ImportSnapshot when the
 // artifact's membership commits the shard to a wire version outside the
 // importing host's wire window (Host.WireWindow). The import is refused

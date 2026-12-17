@@ -9314,6 +9314,24 @@ func resolveImportMembership(
 		return proto.Membership{}, err
 	}
 
+	// The shard restarts from this replica alone. Every other replica a
+	// rewrite names would hold its own log next to the same snapshot, and the
+	// configuration records nothing about which of them is newer: one that
+	// holds only the snapshot could win an election over writes the shard
+	// answered. The others join afterwards, one at a time, under new IDs.
+	if len(iopts.membership) > 1 {
+		others := make([]uint64, 0, len(iopts.membership)-1)
+		for id := range iopts.membership {
+			if id != replicaID {
+				others = append(others, id)
+			}
+		}
+		slices.Sort(others)
+		return proto.Membership{}, &ImportRestartFromOneReplicaError{
+			ShardID: shardID, ReplicaID: replicaID, Others: others,
+		}
+	}
+
 	// Policy travels with the shard, membership does not. ConfigChangeID is
 	// carried over so the recovered configuration is not ordered BEFORE the one
 	// the artifact recorded.
@@ -9543,6 +9561,14 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 		return err
 	}
 
+	// A new member list restarts the shard from this replica's snapshot, so
+	// its log must not reach past it: those entries were written under the old
+	// configuration and would be replayed into the new one. Asked first, so
+	// the replica the artifact came from learns the remedy rather than only
+	// that it already records the artifact's index.
+	if err := h.checkImportLogWithinSnapshot(shardID, replicaID, header.Index, opts); err != nil {
+		return err
+	}
 	// Refuse an artifact that does not ADVANCE the shard's recorded snapshot,
 	// before the tree is touched. Every production LogDB refuses such a save
 	// with logdb.ErrSnapshotOutOfDate, so deferring the check to the final
@@ -9952,6 +9978,34 @@ func (h *Host) checkImportAdvancesSnapshot(shardID, replicaID, index uint64) err
 		Index:     index,
 		Recorded:  existing.Index,
 	}
+}
+
+
+// checkImportLogWithinSnapshot refuses an import with a new member list
+// (WithImportMembership) on a replica whose log reaches past the artifact's
+// index. Without a new member list the artifact restores the shard's own
+// configuration, and the log after it is the shard's to reconcile.
+func (h *Host) checkImportLogWithinSnapshot(shardID, replicaID, index uint64, opts []ImportOption) error {
+	var iopts importOptions
+	for _, opt := range opts {
+		opt(&iopts)
+	}
+	if !iopts.membershipSet {
+		return nil
+	}
+	first, count, err := h.logdb.EntryRange(shardID, replicaID)
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return nil
+	}
+	if last := first + count - 1; last > index {
+		return &ImportRestartFromOneReplicaError{
+			ShardID: shardID, ReplicaID: replicaID, LastIndex: last, SnapshotIndex: index,
+		}
+	}
+	return nil
 }
 
 // importAwaitsLogFloor reports whether an import of the snapshot (index, term,
