@@ -120,6 +120,11 @@ mode with no usable source refuses connections rather than treating them as
 unrevoked, in every mode including `"crl"`. That is the correct behaviour, and
 it will take your cluster down if the CRL file goes missing.
 
+Every CA in the bundle that issues peer leaves needs its own CRL file in
+`CRLPaths`. Under enforcement a leaf whose issuer signed none of the loaded
+CRLs is refused with `ErrNoCRLForIssuer`. See
+[A CRL error per mode](api.md#a-crl-error-per-mode) for what each mode does.
+
 Validation rejects a configuration with no source at startup, so the common
 failure is a CRL that disappears later. If you ship CRLs separately from the
 binary, have them present before the process starts and keep them present.

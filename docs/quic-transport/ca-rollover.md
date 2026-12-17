@@ -36,7 +36,11 @@ is step 2 on its own, using the current CA.
   entries and OCSP lookups keep resolving against it, so after step 3 such a
   session stays up while its leaf is good and is closed by the next 30-second
   sweep once its leaf is revoked. The dropped CA admits no new handshake. The
-  checker releases it after the last such connection closes.
+  checker releases it after the last such connection closes. In a mode that
+  consults CRLs, each issuer needs its own CRL file loaded: under enforcement
+  a leaf whose issuer signed none of the loaded CRLs is refused with
+  `ErrNoCRLForIssuer`, and a live session of such a leaf is closed by the
+  next 30-second sweep.
 
 ## Procedure
 
@@ -45,8 +49,11 @@ Let `OLD` be the CA in use and `NEW` its replacement. Each step is applied to
 a step does not matter. Confirm after each node that `ReloadMTLS` returned
 nil, and after each step that the shard still commits.
 
-1. **Trust both.** Reload every node with its current leaf and key and the
-   CA bundle `OLD + NEW`.
+1. **Trust both.** Load `NEW`'s CRL file together with the bundle
+   `OLD + NEW`: add it to `CRLPaths`, then reload every node with its current
+   leaf and key and the CA bundle `OLD + NEW`. Without `NEW`'s CRL, a mode
+   that consults CRLs refuses `NEW`'s leaves under enforcement (see
+   Revocation above).
 2. **Rotate the leaves.** Have `NEW` issue a leaf for each node's **existing**
    key, with the same SANs. Reload every node with that leaf, its key, and
    still `OLD + NEW`.

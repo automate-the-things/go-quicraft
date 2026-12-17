@@ -55,6 +55,14 @@ var (
 	// closed instead.
 	ErrCRLStale = errors.New("revocation: no fresh CRL loaded; revocation status unknown")
 
+	// ErrNoCRLForIssuer is returned (under enforcement) when CRL files are
+	// configured and the certificate's issuer resolved in the bundle, but
+	// none of the loaded CRLs is signed by that issuer. A serial absent from
+	// CRLs other issuers signed says nothing about this certificate, so its
+	// revocation status is unknown and enforcement fails closed. Load the
+	// issuer's own CRL file to admit its certificates.
+	ErrNoCRLForIssuer = errors.New("revocation: no loaded CRL is signed by the certificate's issuer; revocation status unknown")
+
 	// ErrCRLSignature is returned when a CRL's signature does not verify
 	// against the issuing CA certificate (or no issuer certificate is
 	// available to verify with). A forged or foreign CRL must never

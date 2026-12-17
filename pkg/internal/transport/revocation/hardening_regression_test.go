@@ -169,8 +169,9 @@ func TestCRLRevocationScopedToIssuingCA(t *testing.T) {
 
 	dir := t.TempDir()
 	path := writeCRLFile(t, dir, "a.crl.pem", interA.createCRL(t, collidingSerial))
+	pathB := writeCRLFile(t, dir, "b.crl.pem", interB.createCRL(t))
 
-	checker := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{path}},
+	checker := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{path, pathB}},
 		root.cert, interA.cert, interB.cert)
 	if err := checker.ReloadCRLs(); err != nil {
 		t.Fatalf("ReloadCRLs: %v", err)
