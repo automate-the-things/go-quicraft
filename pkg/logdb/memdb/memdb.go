@@ -265,7 +265,7 @@ func checkHardState(updates []logdb.Update, i int, nd *nodeData) error {
 	if !ok || hardstate.CheckSuccessor(prev, u.State) == nil {
 		return nil
 	}
-	return &hardstate.HardStateRegressionError{
+	return &hardstate.RegressionError{
 		ShardID:   u.ShardID,
 		ReplicaID: u.ReplicaID,
 		Stored:    prev,

@@ -45,9 +45,9 @@ func TestCheckSuccessor(t *testing.T) {
 				}
 				return
 			}
-			var re *HardStateRegressionError
+			var re *RegressionError
 			if !errors.As(err, &re) || !errors.Is(err, ErrHardStateRegression) {
-				t.Fatalf("CheckSuccessor = %v, want *HardStateRegressionError", err)
+				t.Fatalf("CheckSuccessor = %v, want *RegressionError", err)
 			}
 			if re.Stored != tc.prev || re.Refused != tc.next || re.ShardID != 0 || re.ReplicaID != 0 {
 				t.Fatalf("error = %+v, want stored %+v refused %+v and no replica", *re, tc.prev, tc.next)
@@ -56,8 +56,8 @@ func TestCheckSuccessor(t *testing.T) {
 	}
 }
 
-func TestHardStateRegressionError_NamesShard(t *testing.T) {
-	e := &HardStateRegressionError{ShardID: 7, ReplicaID: 2, Stored: logdb.State{Term: 5, Vote: 1}, Refused: logdb.State{Term: 4}}
+func TestRegressionError_NamesShard(t *testing.T) {
+	e := &RegressionError{ShardID: 7, ReplicaID: 2, Stored: logdb.State{Term: 5, Vote: 1}, Refused: logdb.State{Term: 4}}
 	if e.RefusedShard() != 7 {
 		t.Fatalf("RefusedShard = %d, want 7", e.RefusedShard())
 	}

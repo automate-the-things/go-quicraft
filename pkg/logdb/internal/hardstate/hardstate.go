@@ -33,9 +33,9 @@ import (
 // before anything is written. It is never checked at replay.
 var ErrHardStateRegression = errors.New("logdb: hard state goes back")
 
-// HardStateRegressionError reports the replica whose hard state went back,
+// RegressionError reports the replica whose hard state went back,
 // with the stored and the refused state. It wraps ErrHardStateRegression.
-type HardStateRegressionError struct {
+type RegressionError struct {
 	// ShardID is the shard whose write was refused.
 	ShardID uint64
 	// ReplicaID is the replica whose write was refused.
@@ -48,7 +48,7 @@ type HardStateRegressionError struct {
 }
 
 // Error implements the error interface.
-func (e *HardStateRegressionError) Error() string {
+func (e *RegressionError) Error() string {
 	return ErrHardStateRegression.Error() +
 		" (shard " + strconv.FormatUint(e.ShardID, 10) +
 		", replica " + strconv.FormatUint(e.ReplicaID, 10) +
@@ -59,7 +59,7 @@ func (e *HardStateRegressionError) Error() string {
 }
 
 // Unwrap returns the sentinel so errors.Is holds against it.
-func (e *HardStateRegressionError) Unwrap() error {
+func (e *RegressionError) Unwrap() error {
 	return ErrHardStateRegression
 }
 
@@ -67,18 +67,18 @@ func (e *HardStateRegressionError) Unwrap() error {
 // it through this method, by an interface of its own, and fails that shard
 // alone: the refusal is about that shard's state, so no retry changes it and
 // the rest of the batch may still be saved.
-func (e *HardStateRegressionError) RefusedShard() uint64 {
+func (e *RegressionError) RefusedShard() uint64 {
 	return e.ShardID
 }
 
 // CheckSuccessor reports whether next may replace prev as a replica's hard
 // state. It refuses a lower term, and in the same term any change of a vote
 // that is set, to none as well. Commit and VoteWindow are not compared. An
-// equal state passes. The returned error is a *HardStateRegressionError with
+// equal state passes. The returned error is a *RegressionError with
 // ShardID and ReplicaID zero; the store fills them in.
 func CheckSuccessor(prev, next logdb.State) error {
 	if next.Term < prev.Term || (next.Term == prev.Term && prev.Vote != 0 && next.Vote != prev.Vote) {
-		return &HardStateRegressionError{Stored: prev, Refused: next}
+		return &RegressionError{Stored: prev, Refused: next}
 	}
 	return nil
 }

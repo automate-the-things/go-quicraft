@@ -1156,7 +1156,7 @@ func (db *DB) checkHardStateLocked(updates []logdb.Update, i int) error {
 	if !ok || hardstate.CheckSuccessor(prev, u.State) == nil {
 		return nil
 	}
-	return &hardstate.HardStateRegressionError{
+	return &hardstate.RegressionError{
 		ShardID:   u.ShardID,
 		ReplicaID: u.ReplicaID,
 		Stored:    prev,

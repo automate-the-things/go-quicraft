@@ -49,7 +49,7 @@ func TestSaveStateConcurrentVotesOneWins(t *testing.T) {
 
 		won := -1
 		for w, err := range errs {
-			var regression *hardstate.HardStateRegressionError
+			var regression *hardstate.RegressionError
 			switch {
 			case err == nil:
 				if won >= 0 {
@@ -132,9 +132,9 @@ func TestSaveStateRefusedFirstSaveKeepsConcurrentWrite(t *testing.T) {
 				{ShardID: shardID, ReplicaID: replicaID, State: logdb.State{Term: 5, Vote: 1}},
 				{ShardID: shardID, ReplicaID: replicaID, State: logdb.State{Term: 3}},
 			})
-			var regression *hardstate.HardStateRegressionError
+			var regression *hardstate.RegressionError
 			if !errors.As(err, &regression) {
-				t.Fatalf("refused first save: got %v, want HardStateRegressionError", err)
+				t.Fatalf("refused first save: got %v, want RegressionError", err)
 			}
 			if otherErr != nil {
 				t.Fatalf("concurrent %s: %v", name, otherErr)
