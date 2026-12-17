@@ -193,11 +193,21 @@ pub struct TlsNetworkConnection {
     /// TLS handshake that outlasts it would be cancelled on every heartbeat
     /// and followers would never hear the leader (#1461). The handshake runs
     /// in its own task, so a cancelled RPC leaves it to finish, and the next
-    /// RPC takes up the stream.
+    /// RPC takes up the stream. Dropping the connection aborts the task (#1565).
     connecting: Option<tokio::task::JoinHandle<Result<TlsClientStream, WireError>>>,
 }
 
 type TlsClientStream = tokio_rustls::client::TlsStream<TcpStream>;
+
+/// A handshake task outliving its connection would hold a socket and a TLS
+/// session nobody can take up until `HANDSHAKE_TIMEOUT`; abort it (#1565).
+impl Drop for TlsNetworkConnection {
+    fn drop(&mut self) {
+        if let Some(task) = self.connecting.take() {
+            task.abort();
+        }
+    }
+}
 
 /// Upper bound on one spawned TCP connect plus mutual TLS handshake. Far above
 /// a loopback handshake (well under a millisecond), so it never shapes a timed
