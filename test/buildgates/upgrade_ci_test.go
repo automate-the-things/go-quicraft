@@ -15,11 +15,15 @@
 package buildgates
 
 import (
+	"context"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -225,9 +229,52 @@ func TestReleasePublishNeedsUpgrade(t *testing.T) {
 	for _, s := range upgrade.Steps {
 		if strings.Contains(s.Run, "test/upgrade/previous-candidate.sh") && strings.Contains(s.Run, "make test-upgrade") {
 			found = true
+			requireStepUpgradesFromRC(t, s.Run)
 		}
 	}
 	if !found {
 		t.Errorf("release.yml's upgrade job has no step running test/upgrade/previous-candidate.sh and make test-upgrade")
+	}
+}
+
+// requireStepUpgradesFromRC runs release.yml's upgrade step script for
+// v0.9.5-rc.2 in a throwaway repository that holds the earlier candidate
+// v0.9.4-rc.1 and, ordering above it, the plain and alpha decoys v0.9.4 and
+// v0.9.5-alpha (#1512). A stub make on PATH records UPGRADE_FROM and its
+// arguments: make test-upgrade must run once, from the rc.
+func requireStepUpgradesFromRC(t *testing.T, script string) {
+	t.Helper()
+	f := &releaseFixture{t: t, dir: t.TempDir()}
+	if err := os.MkdirAll(filepath.Join(f.dir, "test/upgrade"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(f.dir, "test/upgrade/previous-candidate.sh"),
+		readFile(t, filepath.Join(repoRoot, "test/upgrade/previous-candidate.sh")), 0o755)
+	commit := func(msg string) {
+		f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", msg)
+	}
+	f.git("init", "-q", "-b", "main", ".")
+	f.git("add", ".")
+	commit("earlier")
+	for _, tag := range []string{"v0.9.4-rc.1", "v0.9.4", "v0.9.5-alpha"} {
+		f.git("tag", tag)
+	}
+	commit("candidate")
+	f.git("tag", "v0.9.5-rc.2")
+
+	bin := t.TempDir()
+	record := filepath.Join(t.TempDir(), "make.log")
+	writeFile(t, filepath.Join(bin, "make"),
+		"#!/usr/bin/env bash\nprintf '%s|%s\\n' \"$UPGRADE_FROM\" \"$*\" >>\""+record+"\"\n", 0o755)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", "-c", script)
+	cmd.Dir = f.dir
+	cmd.Env = append(isolatedEnv(), "TAG=v0.9.5-rc.2", "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("release.yml's upgrade step failed for v0.9.5-rc.2: %v\n%s", err, out)
+	}
+	if got, want := readFile(t, record), "v0.9.4-rc.1|test-upgrade\n"; got != want {
+		t.Errorf("release.yml's upgrade step ran make as %q (UPGRADE_FROM|args), want %q: it must upgrade from the earlier rc, never a plain or alpha decoy", got, want)
 	}
 }
