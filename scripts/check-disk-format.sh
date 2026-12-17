@@ -20,9 +20,14 @@
 #     or removed fixture passes only when the tag's bytes are kept beside it
 #     and a test reads them. Naming convention: the old bytes of
 #     <dir>/<name>.bin are kept, unchanged, at <dir>/<name>.<last-release-tag>.bin
-#     (for example entry.v1.0.0-rc.2.bin), and a _test.go file of the owning
-#     package (the directory above testdata/) names that file. This rule lives
-#     in kept_and_read below and nowhere else.
+#     (for example entry.v1.0.0-rc.2.bin), and a compatibility test of the
+#     owning package (the directory above testdata/) feeds them through the
+#     production reader and checks the decoded result: a func TestXxx that
+#     names the kept file in a string literal (a comment does not count) and
+#     calls a function or method the package declares outside its tests
+#     (scripts/disk-compat-tests.go finds them). The gate runs those tests on
+#     the working tree, which a release cuts from HEAD, and each must pass.
+#     This rule lives in kept_and_read below and nowhere else.
 #   - From v1.0.0 on, disk formats are frozen: any changed fixture fails.
 #
 # A fixture absent at the tag is a new layout and has nothing to compare.
@@ -63,6 +68,7 @@ if [ $# -lt 1 ] || [ $# -gt 2 ] || [ -z "$1" ]; then
 fi
 tag=$1
 version=${2:-}
+here=$(cd "$(dirname "$0")" && pwd)
 if [ -z "$version" ]; then
 	if [ ! -f VERSION ]; then
 		echo "check-disk-format: no release version given and no VERSION file" >&2
@@ -107,10 +113,26 @@ kept_and_read() {
 		echo "  $f: the $tag bytes are not kept at $kept" >&2
 		return 1
 	fi
-	if ! git grep -q -F -e "${kept##*/}" HEAD -- "$pkg/*_test.go"; then
-		echo "  $f: no _test.go file in $pkg reads $kept" >&2
+	local tests out t
+	if ! tests=$(go run "$here/disk-compat-tests.go" "$pkg" "${kept##*/}"); then
+		echo "  $f: could not list the tests of $pkg" >&2
 		return 1
 	fi
+	if [ -z "$tests" ]; then
+		echo "  $f: no test in $pkg names $kept in a string literal and calls the package's reader" >&2
+		return 1
+	fi
+	if ! out=$(go test -count=1 -v -run "^($(printf '%s\n' "$tests" | paste -s -d '|'))\$" "./$pkg" 2>&1); then
+		echo "  $f: the test reading $kept failed:" >&2
+		printf '%s\n' "$out" | tail -n 20 >&2
+		return 1
+	fi
+	for t in $tests; do
+		if ! printf '%s\n' "$out" | grep -q -F -e "--- PASS: $t "; then
+			echo "  $f: $t, which reads $kept, did not pass (skipped or not run)" >&2
+			return 1
+		fi
+	done
 }
 
 changed=()
