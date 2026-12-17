@@ -934,18 +934,27 @@ func (c *Checker) keepSignedLocked(signed map[string]struct{}) {
 func parseCRLs(data []byte) ([]*x509.RevocationList, error) {
 	var crls []*x509.RevocationList
 	var firstErr error
-	decoded := 0
-	rest := data
-	for {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			break
+	// Each CRL begin line starts a block of its own, decoded apart from
+	// the others: pem.Decode on the whole file would let a cut-off block
+	// run on into the next one and drop that valid block with it. A
+	// begin line that does not yield one well-framed CRL block fails the
+	// file, the same as a block whose DER does not parse.
+	for start := bytes.Index(data, crlPEMBegin); start >= 0; {
+		segment := data[start:]
+		next := bytes.Index(segment[len(crlPEMBegin):], crlPEMBegin)
+		if next >= 0 {
+			segment = segment[:len(crlPEMBegin)+next]
+			start += len(crlPEMBegin) + next
+		} else {
+			start = -1
 		}
-		if block.Type != crlPEMType {
+		block, _ := pem.Decode(segment)
+		if block == nil || block.Type != crlPEMType {
+			if firstErr == nil {
+				firstErr = ErrCRLMalformedPEM
+			}
 			continue
 		}
-		decoded++
 		crl, err := x509.ParseRevocationList(block.Bytes)
 		if err != nil {
 			if firstErr == nil {
@@ -954,13 +963,6 @@ func parseCRLs(data []byte) ([]*x509.RevocationList, error) {
 			continue
 		}
 		crls = append(crls, crl)
-	}
-	// pem.Decode skips a block whose framing or base64 is broken and
-	// carries on with the next one, so a truncated CRL block would be
-	// dropped without a trace. Every CRL begin line must have yielded a
-	// decoded block.
-	if firstErr == nil && bytes.Count(data, crlPEMBegin) != decoded {
-		firstErr = ErrCRLMalformedPEM
 	}
 	return crls, firstErr
 }
