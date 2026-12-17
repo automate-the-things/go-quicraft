@@ -255,7 +255,6 @@ func TestStaleConfigRecovery_UncommittedChangeNeverBlocks(t *testing.T) {
 	}
 }
 
-
 // voterIDs returns the replica's voters in ascending order.
 func voterIDs(p *Peer) []uint64 {
 	var ids []uint64
