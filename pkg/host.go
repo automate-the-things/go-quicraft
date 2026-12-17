@@ -9595,38 +9595,9 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	}
 
 	fsys := h.snapshotFsys()
-	// A destination that already exists is a directory this import did not
-	// create. It may be a retained snapshot the shard still recovers from, so
-	// neither writing into it nor removing it is permissible.
-	if _, statErr := fsys.Stat(snapDir); statErr == nil {
-		return &ImportSnapshotDirExistsError{
-			ShardID:   shardID,
-			ReplicaID: replicaID,
-			Index:     header.Index,
-			Dir:       snapDir,
-		}
-	} else if !os.IsNotExist(statErr) {
-		// The destination's existence is indeterminate; fail closed rather
-		// than proceed towards a rename that might clobber it.
-		return statErr
-	}
-
-	// Record the deepest pre-existing ancestor BEFORE MkdirAll: the directory
-	// fsync below must cover every directory this call creates (same
-	// bookkeeping as ReencryptSnapshotFile).
-	syncRoot := fsutil.DeepestExistingAncestorWith(fsys.Stat, snapDir)
-	stageParent := filepath.Dir(snapDir)
-	if mkdirErr := fsys.MkdirAll(stageParent, 0o750); mkdirErr != nil {
-		return mkdirErr
-	}
-
-	// Stage in a directory this call provably owns. The name cannot parse as
-	// "snapshot-<index>", so engine.listSnapshotDirs — and with it snapshot GC,
-	// the recovery fallback and the DEK purge-floor scan — never sees a
-	// half-written import.
-	stageDir, tempErr := fsys.MkdirTemp(stageParent, importStageDirPattern)
-	if tempErr != nil {
-		return tempErr
+	syncRoot, stageDir, err := h.prepareImportStageDir(fsys, shardID, replicaID, header.Index, snapDir)
+	if err != nil {
+		return err
 	}
 
 	fileSize, epoch, unpin, stageErr := h.stageImportedArtifact(
@@ -9755,6 +9726,48 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	h.gcShardSnapshots(snapBaseDir, shardID, replicaID)
 
 	return h.finishImportLogFloor(shardID, replicaID, header.Index, snapDir)
+}
+
+// prepareImportStageDir checks that an import's destination snapDir does not
+// yet exist, creates its parent, and creates the staging directory the
+// artifact is written into before it is published. It returns the deepest
+// directory that existed before the call (the root of the directory fsync
+// chain) and the staging directory.
+func (h *Host) prepareImportStageDir(fsys snapshotFS, shardID, replicaID, index uint64, snapDir string) (string, string, error) {
+	// A destination that already exists is a directory this import did not
+	// create. It may be a retained snapshot the shard still recovers from, so
+	// neither writing into it nor removing it is permissible.
+	if _, statErr := fsys.Stat(snapDir); statErr == nil {
+		return "", "", &ImportSnapshotDirExistsError{
+			ShardID:   shardID,
+			ReplicaID: replicaID,
+			Index:     index,
+			Dir:       snapDir,
+		}
+	} else if !os.IsNotExist(statErr) {
+		// The destination's existence is indeterminate; fail closed rather
+		// than proceed towards a rename that might clobber it.
+		return "", "", statErr
+	}
+
+	// Record the deepest pre-existing ancestor BEFORE MkdirAll: the directory
+	// fsync below must cover every directory this call creates (same
+	// bookkeeping as ReencryptSnapshotFile).
+	syncRoot := fsutil.DeepestExistingAncestorWith(fsys.Stat, snapDir)
+	stageParent := filepath.Dir(snapDir)
+	if mkdirErr := fsys.MkdirAll(stageParent, 0o750); mkdirErr != nil {
+		return "", "", mkdirErr
+	}
+
+	// Stage in a directory this call provably owns. The name cannot parse as
+	// "snapshot-<index>", so engine.listSnapshotDirs — and with it snapshot GC,
+	// the recovery fallback and the DEK purge-floor scan — never sees a
+	// half-written import.
+	stageDir, tempErr := fsys.MkdirTemp(stageParent, importStageDirPattern)
+	if tempErr != nil {
+		return "", "", tempErr
+	}
+	return syncRoot, stageDir, nil
 }
 
 // advanceImportLogFloor advances the log compaction floor of a stopped shard
