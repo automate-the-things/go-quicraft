@@ -22,6 +22,7 @@ package netfault
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -31,6 +32,8 @@ import (
 func reset(t *testing.T) {
 	t.Helper()
 	Heal()
+	// Settle the copies an earlier test decided and left on no timer.
+	held.Store(0)
 	t.Cleanup(Heal)
 }
 
@@ -353,7 +356,7 @@ func TestPlan_HealClearsEverything(t *testing.T) {
 }
 
 // TestSetSeedKeepsDeliveryObserver reseeds an installed link and then reports
-// its deliveries: the reseeded plan must still count reordering, not panic on
+// its receptions: the reseeded plan must still count reordering, not panic on
 // a missing observer.
 func TestSetSeedKeepsDeliveryObserver(t *testing.T) {
 	reset(t)
@@ -363,43 +366,86 @@ func TestSetSeedKeepsDeliveryObserver(t *testing.T) {
 	if first.Seq == 0 || second.Seq <= first.Seq {
 		t.Fatalf("Decide numbered the link's messages %d then %d, want increasing positions", first.Seq, second.Seq)
 	}
-	Delivered(1, 2, second.Seq)
-	Delivered(1, 2, first.Seq)
+	Sent(1, 2, 10, first.Seq)
+	Sent(1, 2, 20, second.Seq)
+	Received(1, 2, 20)
+	Received(1, 2, 10)
 	if got := Inversions(1, 2); got != 1 {
-		t.Fatalf("Inversions(1, 2) = %d after releasing the second message before the first, want 1", got)
+		t.Fatalf("Inversions(1, 2) = %d after receiving the second message before the first, want 1", got)
+	}
+}
+
+// TestReceivedCountsFirstDeliveryOfDistinctMessages pins the receiver-side
+// reorder count: only the first reception of a message counts, so a late
+// duplicate of an earlier message is not an inversion; a reception the
+// injector cannot match to a sent message is ignored; and two distinct
+// messages with the same content are taken in send order.
+func TestReceivedCountsFirstDeliveryOfDistinctMessages(t *testing.T) {
+	reset(t)
+	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond})
+	var seqs [5]uint64
+	for i := range seqs {
+		seqs[i] = Decide(1, 1, 2).Seq
+	}
+	Sent(1, 2, 1, seqs[0])
+	Sent(1, 2, 2, seqs[1])
+	Sent(1, 2, 3, seqs[2])
+	Received(1, 2, 1)
+	Received(1, 2, 2)
+	Received(1, 2, 1) // a duplicate of the first, received after the second
+	Received(1, 2, 99)
+	Received(1, 2, 3)
+	if got := Inversions(1, 2); got != 0 {
+		t.Fatalf("Inversions(1, 2) = %d for distinct messages first received in send order, want 0", got)
+	}
+	// Registered out of order, as concurrent senders on one link may.
+	Sent(1, 2, 7, seqs[4])
+	Sent(1, 2, 7, seqs[3])
+	Received(1, 2, 7)
+	Received(1, 2, 7)
+	if got := Inversions(1, 2); got != 0 {
+		t.Fatalf("Inversions(1, 2) = %d for two equal messages, want 0", got)
+	}
+	Sent(1, 2, 0, 0) // a message without a send position is not tracked
+	Received(1, 2, 0)
+	if got := Inversions(1, 2); got != 0 {
+		t.Fatalf("Inversions(1, 2) = %d after an untracked message, want 0", got)
 	}
 }
 
 // TestPartitionedCountsOnlyCutDrops checks that random link loss is counted
-// as a drop but not as a partition drop, and that a cut counts as both.
+// as a drop and as a loss but not as a partition drop, and that a cut counts
+// as a drop and a partition drop but not as a loss.
 func TestPartitionedCountsOnlyCutDrops(t *testing.T) {
 	reset(t)
 	SetLinkFaults(1, 2, LinkFaults{Loss: 1})
 	if a := Decide(1, 1, 2); !a.Drop {
 		t.Fatalf("a link with loss 1 delivered: %+v", a)
 	}
-	if c := Injected(); c.Dropped != 1 || c.Partitioned != 0 {
-		t.Fatalf("after one random loss Injected() = %+v, want 1 dropped and 0 partitioned", c)
+	if c := Injected(); c.Dropped != 1 || c.Partitioned != 0 || c.Lost != 1 {
+		t.Fatalf("after one random loss Injected() = %+v, want 1 dropped, 0 partitioned and 1 lost", c)
 	}
 	Isolate(3)
 	Decide(1, 3, 1)
 	Decide(1, 1, 3)
-	if c := Injected(); c.Dropped != 3 || c.Partitioned != 2 {
-		t.Fatalf("after two drops by the cut Injected() = %+v, want 3 dropped and 2 partitioned", c)
+	if c := Injected(); c.Dropped != 3 || c.Partitioned != 2 || c.Lost != 1 {
+		t.Fatalf("after two drops by the cut Injected() = %+v, want 3 dropped, 2 partitioned and 1 lost", c)
 	}
 }
 
-// TestHeldCopiesOutliveHeal checks that a copy the transport holds back is
-// pending until its release is reported, through a Heal, so a caller can wait
-// for the network to drain.
+// TestHeldCopiesOutliveHeal checks that a copy Decide delays is pending until
+// its timer is reported settled, through a Heal, so a caller can wait for the
+// network to drain.
 func TestHeldCopiesOutliveHeal(t *testing.T) {
 	reset(t)
 	before := Holds()
-	Hold()
-	Hold()
+	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond, Duplicate: 1})
+	if a := Decide(1, 1, 2); a.Delay <= 0 || a.Duplicates != 1 {
+		t.Fatalf("Decide on a delayed, always duplicated link = %+v", a)
+	}
 	Heal()
 	if got := Pending(); got != 2 {
-		t.Fatalf("Pending() = %d after two holds and a Heal, want 2", got)
+		t.Fatalf("Pending() = %d after a delayed message with one duplicate and a Heal, want 2", got)
 	}
 	Settle()
 	Settle()
@@ -411,49 +457,91 @@ func TestHeldCopiesOutliveHeal(t *testing.T) {
 	}
 }
 
-// TestDecidedHoldsCountsDelayedCopies checks that Decide counts every delayed
-// copy it asks for, so a test can tell a decided copy from one already held,
-// and that Settled waits for those copies to be held and to settle.
-func TestDecidedHoldsCountsDelayedCopies(t *testing.T) {
+// TestDecideRegistersHolds checks that Decide registers every delayed copy it
+// asks for before it returns, so no decided copy is outside Pending even
+// before the transport has put it on a timer.
+func TestDecideRegistersHolds(t *testing.T) {
 	reset(t)
 	SetSeed(1)
 	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond, Duplicate: 1})
 	SetLinkFaults(1, 3, LinkFaults{Duplicate: 1})
-	before := DecidedHolds()
-	a := Decide(1, 1, 2)
-	if a.Delay <= 0 || a.Duplicates != 1 {
+	before := Holds()
+	if a := Decide(1, 1, 2); a.Delay <= 0 || a.Duplicates != 1 {
 		t.Fatalf("Decide on a delayed, always duplicated link = %+v", a)
 	}
-	if got := DecidedHolds() - before; got != 2 {
-		t.Fatalf("DecidedHolds() advanced by %d after a delayed message with one duplicate, want 2", got)
+	if got, holds := Pending(), Holds()-before; got != 2 || holds != 2 {
+		t.Fatalf("after a delayed message with one duplicate Pending() = %d and Holds() advanced by %d, want 2 and 2", got, holds)
 	}
 	if a := Decide(1, 1, 3); a.Delay != 0 {
 		t.Fatalf("Decide on an undelayed link = %+v", a)
 	}
-	if got := DecidedHolds() - before; got != 2 {
-		t.Fatalf("DecidedHolds() advanced by %d after an undelayed message, want 2", got)
-	}
-	Heal()
-	// Bring holds level with every delay decided so far in this process, so
-	// Settled reads only the copies below.
-	for Holds() < DecidedHolds() {
-		Hold()
-		Settle()
-	}
-	if !Settled() {
-		t.Fatalf("Settled() = false with every decided copy held and settled (%d pending)", Pending())
-	}
-	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond})
-	Decide(1, 1, 2)
-	if Settled() {
-		t.Fatal("Settled() = true with a decided copy not yet held")
-	}
-	Hold()
-	if Settled() {
-		t.Fatal("Settled() = true with a held copy still on its timer")
+	if got, holds := Pending(), Holds()-before; got != 2 || holds != 2 {
+		t.Fatalf("after an undelayed message Pending() = %d and Holds() advanced by %d, want 2 and 2", got, holds)
 	}
 	Settle()
-	if !Settled() {
-		t.Fatalf("Settled() = false after the decided copy was held and settled (%d pending)", Pending())
+	Settle()
+	if got := Pending(); got != 0 {
+		t.Fatalf("Pending() = %d after both copies settled, want 0", got)
+	}
+}
+
+// TestHealExcludesDecide runs Decide on a faulted link from several
+// goroutines while Heal runs: once Heal returns, no decision made under the
+// cleared plan may still be counted, and every delayed copy decided is
+// pending until it is settled.
+func TestHealExcludesDecide(t *testing.T) {
+	reset(t)
+	for round := range 50 {
+		SetLinkFaults(1, 2, LinkFaults{Loss: 0.3, Delay: time.Millisecond, Duplicate: 0.3})
+		var wg sync.WaitGroup
+		var copies atomic.Int64
+		stop := make(chan struct{})
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					if a := Decide(1, 1, 2); a.Delay > 0 {
+						copies.Add(int64(1 + a.Duplicates))
+					}
+				}
+			}()
+		}
+		time.Sleep(time.Millisecond)
+		Heal()
+		after := Injected()
+		close(stop)
+		wg.Wait()
+		if after != (Counters{}) || Injected() != (Counters{}) {
+			t.Fatalf("round %d: Injected() = %+v when Heal returned and %+v after, want zero", round, after, Injected())
+		}
+		if got := Pending(); got != copies.Load() {
+			t.Fatalf("round %d: Pending() = %d, want the %d delayed copies decided", round, got, copies.Load())
+		}
+		for Pending() > 0 {
+			Settle()
+		}
+	}
+}
+
+// TestSnapshotStreamsCountPerReplica checks that every snapshot stream started
+// to a replica is counted for that replica, and that Heal does not reset the
+// count, so a caller can take a baseline across a fault.
+func TestSnapshotStreamsCountPerReplica(t *testing.T) {
+	reset(t)
+	before3, before4 := SnapshotStreams(3), SnapshotStreams(4)
+	SnapshotStarted(1, 3)
+	SnapshotStarted(2, 3)
+	Heal()
+	if got := SnapshotStreams(3) - before3; got != 2 {
+		t.Fatalf("SnapshotStreams(3) advanced by %d after two streams and a Heal, want 2", got)
+	}
+	if got := SnapshotStreams(4) - before4; got != 0 {
+		t.Fatalf("SnapshotStreams(4) advanced by %d with no stream to it, want 0", got)
 	}
 }
