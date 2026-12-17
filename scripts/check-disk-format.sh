@@ -345,7 +345,7 @@ read_by_test() {
 	local pkg=${f%%/testdata/*}
 	local tests top out t
 	if ! tests=$(go run "$here/disk-compat-tests.go" "$pkg" "${kept##*/}"); then
-		echo "  $f: could not list the tests of $pkg" >&2
+		echo "  $f: could not list the tests of $pkg that read $kept" >&2
 		return 1
 	fi
 	if [ -z "$tests" ]; then
