@@ -94,6 +94,16 @@ type remote struct {
 	// the leader is waiting for a response. Only meaningful when
 	// state is remoteProbe.
 	probeSent bool
+
+	// snapshotProbeOwed records that a snapshot's wait expired into probe
+	// and the retry countdown is armed at the first probe sent (see
+	// armSnapshotProbe). Only meaningful when state is remoteProbe.
+	snapshotProbeOwed bool
+
+	// snapshotProbeTicks is the countdown armed at the first probe sent
+	// after a snapshot's wait expired into probe (see armSnapshotProbe).
+	// Only meaningful when state is remoteProbe; zero means none is armed.
+	snapshotProbeTicks int
 }
 
 // newRemote creates a new remote tracker for a follower. The peer starts
@@ -127,6 +137,8 @@ func (r *remote) becomeReplicate() {
 	r.snapshotIndex = 0
 	r.snapshotSeq = 0
 	r.snapshotWaitTicks = 0
+	r.snapshotProbeTicks = 0
+	r.snapshotProbeOwed = false
 	r.probeSent = false
 	r.inflights.reset()
 }
@@ -152,6 +164,8 @@ func (r *remote) becomeProbe() {
 	r.snapshotIndex = 0
 	r.snapshotSeq = 0
 	r.snapshotWaitTicks = 0
+	r.snapshotProbeTicks = 0
+	r.snapshotProbeOwed = false
 	r.probeSent = false
 	r.inflights.reset()
 }
@@ -187,6 +201,8 @@ func (r *remote) becomeSnapshot(snapshotIndex, seq uint64) {
 	// runs through tickSnapshotWaits -> becomeProbe, which re-derives
 	// next = max(match+1, snapshotIndex+1) and resumes the normal retry path.
 	r.snapshotWaitTicks = snapshotTransferTicks
+	r.snapshotProbeTicks = 0
+	r.snapshotProbeOwed = false
 	r.probeSent = false
 	r.inflights.reset()
 }
@@ -323,6 +339,64 @@ func (r *remote) tickSnapshotWait() bool {
 	}
 	r.snapshotWaitTicks--
 	return r.snapshotWaitTicks == 0
+}
+
+// oweSnapshotProbe marks a peer whose snapshot wait just expired into probe
+// as owing the retry countdown: armSnapshotProbe arms it at the first probe
+// sent. A quiesced leader may send no probe at all, and a countdown started on
+// entry to probe would then send a snapshot no probe was left unanswered for.
+func (r *remote) oweSnapshotProbe() {
+	r.snapshotProbeOwed = true
+}
+
+// armSnapshotProbe is called when a probe is sent. On a peer that owes the
+// retry countdown (oweSnapshotProbe) it arms one of waitTicks leader ticks;
+// later probes leave it running. The probe that follows a snapshot checks the
+// entry at the snapshot's index; a follower that refused the snapshot because
+// it cannot read its term there cannot answer that probe either, and
+// heartbeats keep re-sending it. If no accepted answer arrives before the
+// countdown expires (tickSnapshotProbe), the leader sends its latest snapshot
+// again. An accepted answer to the probe (snapshotProbeAnswered), or leaving
+// probe, disarms it; a stale rejection does not. Same clamp rationale as
+// snapshotDone.
+func (r *remote) armSnapshotProbe(waitTicks int) {
+	if !r.snapshotProbeOwed {
+		return
+	}
+	r.snapshotProbeOwed = false
+	r.snapshotProbeTicks = max(1, waitTicks)
+}
+
+// snapshotProbeAnswered disarms the retry countdown, owed or running: the
+// peer gave an accepted answer to an append (a success, or a rejection
+// declineRemote accepts).
+func (r *remote) snapshotProbeAnswered() {
+	r.snapshotProbeOwed = false
+	r.snapshotProbeTicks = 0
+}
+
+// answersSnapshotProbe reports whether a successful append response
+// acknowledging index answers the probe after a snapshot. That probe checks
+// the entry at next-1, and a follower that accepts it acknowledges at least
+// that index; an acknowledgement below it answers an earlier append, so it
+// must neither disarm the retry countdown (armSnapshotProbe) nor move the
+// peer to replicate. With no retry owed or armed every success answers.
+func (r *remote) answersSnapshotProbe(index uint64) bool {
+	if r.state != remoteProbe || (!r.snapshotProbeOwed && r.snapshotProbeTicks == 0) {
+		return true
+	}
+	return index+1 >= r.next
+}
+
+// tickSnapshotProbe advances the countdown armed by armSnapshotProbe by one
+// leader tick. Returns true when it expires with the peer still in probe,
+// meaning the probe after a snapshot went unanswered.
+func (r *remote) tickSnapshotProbe() bool {
+	if r.state != remoteProbe || r.snapshotProbeTicks == 0 {
+		return false
+	}
+	r.snapshotProbeTicks--
+	return r.snapshotProbeTicks == 0
 }
 
 // isActive returns whether the peer is considered active (has responded
