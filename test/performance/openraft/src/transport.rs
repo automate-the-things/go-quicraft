@@ -177,6 +177,7 @@ impl RaftNetworkFactory<C> for TlsNetworkFactory {
             addr,
             connector: self.state.connector.clone(),
             stream: None,
+            connecting: None,
         }
     }
 }
@@ -191,7 +192,16 @@ pub struct TlsNetworkConnection {
     addr: String,
     connector: TlsConnector,
     stream: Option<tokio_rustls::client::TlsStream<TcpStream>>,
+    /// A handshake in flight. OpenRaft bounds each replication RPC by
+    /// `heartbeat_interval` (5 ms) and drops the future on expiry; a mutual
+    /// TLS handshake that outlasts it would be cancelled on every heartbeat
+    /// and followers would never hear the leader (#1461). The handshake runs
+    /// in its own task, so a cancelled RPC leaves it to finish, and the next
+    /// RPC takes up the stream.
+    connecting: Option<tokio::task::JoinHandle<Result<TlsClientStream, WireError>>>,
 }
+
+type TlsClientStream = tokio_rustls::client::TlsStream<TcpStream>;
 
 /// Internal wire-level error type returned by `rpc_call`.
 #[derive(Debug)]
@@ -206,11 +216,36 @@ impl std::fmt::Display for WireError {
 impl std::error::Error for WireError {}
 
 impl TlsNetworkConnection {
-    /// Establish a new TLS connection to the peer and cache it.
-    async fn connect(&mut self) -> Result<(), WireError> {
-        let tcp = TcpStream::connect(&self.addr)
+    /// Cache a TLS stream to the peer, starting a handshake task or awaiting
+    /// the one already in flight. Cancel-safe: if this future is dropped the
+    /// task keeps running and stays in `connecting` for the next call.
+    async fn ensure_connected(&mut self) -> Result<(), WireError> {
+        if self.stream.is_some() {
+            return Ok(());
+        }
+        if self.connecting.is_none() {
+            let addr = self.addr.clone();
+            let connector = self.connector.clone();
+            self.connecting = Some(tokio::spawn(Self::connect(addr, connector)));
+        }
+        let handle = self.connecting.as_mut().expect("handshake task was just set");
+        let joined = handle.await;
+        self.connecting = None;
+        match joined {
+            Ok(Ok(tls)) => {
+                self.stream = Some(tls);
+                Ok(())
+            }
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(WireError(format!("handshake task: {e}"))),
+        }
+    }
+
+    /// Open a TCP connection to `addr` and complete the mutual TLS handshake.
+    async fn connect(addr: String, connector: TlsConnector) -> Result<TlsClientStream, WireError> {
+        let tcp = TcpStream::connect(&addr)
             .await
-            .map_err(|e| WireError(format!("connect {}: {e}", self.addr)))?;
+            .map_err(|e| WireError(format!("connect {addr}: {e}")))?;
 
         tcp.set_nodelay(true)
             .map_err(|e| WireError(format!("set TCP_NODELAY: {e}")))?;
@@ -219,14 +254,10 @@ impl TlsNetworkConnection {
             .expect("'localhost' is always a valid server name")
             .to_owned();
 
-        let tls = self
-            .connector
+        connector
             .connect(server_name, tcp)
             .await
-            .map_err(|e| WireError(format!("TLS handshake: {e}")))?;
-
-        self.stream = Some(tls);
-        Ok(())
+            .map_err(|e| WireError(format!("TLS handshake: {e}")))
     }
 
     /// Send a length-prefixed bincode message over the given stream and read
@@ -267,9 +298,7 @@ impl TlsNetworkConnection {
     /// Send msg over the cached connection, reconnecting once; the stream is cached again only after a complete response, so a dropped future closes it.
     async fn rpc_call(&mut self, msg: &RpcMessage) -> Result<RpcResponse, WireError> {
         // Ensure we have a connection.
-        if self.stream.is_none() {
-            self.connect().await?;
-        }
+        self.ensure_connected().await?;
 
         // First attempt on the cached stream.
         let mut tls = self.stream.take().expect("stream was just established");
@@ -280,7 +309,7 @@ impl TlsNetworkConnection {
         // Connection is broken; it is dropped here. Reconnect and retry once.
         drop(tls);
 
-        self.connect().await?;
+        self.ensure_connected().await?;
         let mut tls = self.stream.take().expect("stream was just established");
         let resp = Self::send_recv(&mut tls, msg).await?;
         self.stream = Some(tls);
