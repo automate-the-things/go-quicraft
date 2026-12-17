@@ -1,0 +1,142 @@
+# Consensus nightly (docs/plans/1466.md slice 4, #1466): every
+# consensus-evidence suite, every night, apart from nightly.yml (which
+# follows the company template and runs no Raft test).
+#
+#   - cluster-sim: the simulated cluster (pkg/internal/raft TestClusterSim_*).
+#     First the pull-request run's fixed seeds, then fresh seeds replayed one
+#     at a time through TestClusterSim_Replay for a fixed wall-clock budget.
+#     The seeds start at a base derived from the run id, so each night covers
+#     seeds no earlier night did; a failing seed is printed with the command
+#     that replays it exactly.
+#   - netfault: `make ci-netfault`, the live-fault suites on real QUIC
+#     (tags integration quicraft_netfault), as ci.yml runs them.
+#   - fault-linearizability: `make ci-fault-linearizability`, the
+#     linearizability checker against live replicas under loss, delay,
+#     duplication, reordering and partitions. It is not in the pull-request
+#     gate: real-time faults are flaky on shared runners, so only this
+#     schedule runs them. Each case logs its QUICRAFT_FAULT_SEED, which fixes
+#     the fault schedule (not the timing).
+#
+# A failed night opens or updates the workflow's ONE failure issue through
+# failure-issue.yml, which lists the failed jobs; the job log carries the
+# seed. A schedule only: nothing else starts it.
+# test/buildgates/consensus_nightly_test.go fails unless every suite above is
+# invoked.
+
+name: Consensus nightly
+
+on:
+  schedule:
+    - cron: '35 2 * * *'
+
+# Read-only by default; only failure-issue grants issues: write.
+permissions:
+  contents: read
+
+env:
+  # Must match ci.yml's pin.
+  GO_VERSION: "1.27.5"
+  GOWORK: "off"
+
+jobs:
+  cluster-sim:
+    name: Simulated cluster
+    runs-on: ubuntu-latest
+    # The pull-request seeds (a few minutes) plus SIM_BUDGET_SECONDS of fresh
+    # seeds, with headroom for the build.
+    timeout-minutes: 50
+    env:
+      SIM_BUDGET_SECONDS: "1800"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      # The same fixed seeds and known-defect cases the pull-request run
+      # checks, so a red night is never only a new seed's fault.
+      - name: Simulated cluster, the pull-request seeds
+        run: go test -count=1 -timeout=900s -run '^TestClusterSim_' ./pkg/internal/raft/
+
+      # More seeds than the pull-request run: each is replayed alone, so the
+      # one that fails is named with the command that reproduces it.
+      - name: Simulated cluster, fresh seeds for the time budget
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -u
+          bin="$RUNNER_TEMP/raft.test"
+          go test -c -o "$bin" ./pkg/internal/raft/
+          # A test binary runs in its package directory, as go test runs it.
+          cd pkg/internal/raft
+          base=$(( RUN_ID * 100000 + 1 ))
+          deadline=$(( $(date +%s) + SIM_BUDGET_SECONDS ))
+          seed=$base
+          failed=""
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            if ! out=$("$bin" -test.count=1 -test.run '^TestClusterSim_Replay$' -sim.seed="$seed" 2>&1); then
+              printf '%s\n' "$out" | tail -n 60
+              echo "::error::simulated cluster failed at seed $seed: replay with go test ./pkg/internal/raft/ -run '^TestClusterSim_Replay\$' -sim.seed=$seed"
+              failed="$failed $seed"
+            fi
+            seed=$(( seed + 1 ))
+          done
+          checked=$(( seed - base ))
+          echo "Simulated cluster: $checked fresh seeds, $base..$(( seed - 1 ))" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$checked" -eq 0 ]; then
+            echo "::error::no fresh seed ran"
+            exit 1
+          fi
+          if [ -n "$failed" ]; then
+            echo "Failing seeds:$failed" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+  netfault:
+    name: Live-fault suites (make ci-netfault)
+    runs-on: ubuntu-latest
+    # The target's go test timeout is 1800s.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: make ci-netfault
+        run: make ci-netfault
+
+  fault-linearizability:
+    name: Linearizability under live faults (make ci-fault-linearizability)
+    runs-on: ubuntu-latest
+    # The target's go test timeout is 1800s.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: make ci-fault-linearizability
+        run: make ci-fault-linearizability
+
+  # The workflow's ONE failure issue (failure-issue.yml v1.2): opened or
+  # updated by a failed night, closed by a green one.
+  failure-issue:
+    name: Failure issue
+    needs: [cluster-sim, netfault, fault-linearizability]
+    if: ${{ always() && github.server_url == 'https://github.com' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' }}
+    permissions:
+      issues: write
+    uses: ./.github/workflows/failure-issue.yml
+    with:
+      needs: ${{ toJSON(needs) }}
