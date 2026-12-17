@@ -75,9 +75,12 @@ func (e *Engine) SetSealHold(h SealHold) {
 }
 
 // isSealedSaveErr reports that a SaveState failure is the barrier's sealed
-// refusal and takes the hold path rather than failShard.
+// refusal and takes the hold path rather than failShard. A failure that
+// holds a shard refusal (isShardRefusal) is never read as sealed, not even
+// with a sealed refusal joined to it: the refused shard fails with its own
+// refusal (refusalFor), and the other shards are written again on their own.
 func (w *commitWorker) isSealedSaveErr(err error) bool {
-	return w.sealHold.IsSealed != nil && w.sealHold.IsSealed(err)
+	return w.sealHold.IsSealed != nil && !isShardRefusal(err) && w.sealHold.IsSealed(err)
 }
 
 // shardRefusal is a SaveState error that refuses one shard's update for a
@@ -95,14 +98,39 @@ func isShardRefusal(err error) bool {
 	return errors.As(err, &r)
 }
 
-// refusedShard returns the shard err refuses, and false when err is no
-// shard refusal or names no shard (zero, as a custom LogDB may).
-func refusedShard(err error) (uint64, bool) {
-	var r shardRefusal
-	if !errors.As(err, &r) || r.RefusedShard() == 0 {
-		return 0, false
+// refusalFor returns the shard refusal in err's tree that names shardID.
+// The tree is taken apart: a joined error (errors.Join, or a multiplexing
+// LogDB's) can refuse several shards, and each gets its own refusal, never
+// the joined error with the others' causes. It returns false when no
+// refusal names shardID; a refusal that names no shard (zero, as a custom
+// LogDB may) names none.
+func refusalFor(err error, shardID uint64) (error, bool) {
+	if err == nil || shardID == 0 {
+		return nil, false
 	}
-	return r.RefusedShard(), true
+	if r, ok := err.(shardRefusal); ok {
+		return err, r.RefusedShard() == shardID
+	}
+	switch u := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, c := range u.Unwrap() {
+			if r, ok := refusalFor(c, shardID); ok {
+				return r, true
+			}
+		}
+	case interface{ Unwrap() error }:
+		return refusalFor(u.Unwrap(), shardID)
+	}
+	return nil, false
+}
+
+// shardCause returns the cause a failed SaveState gives shardID: the
+// refusal in err that names it (refusalFor), else err.
+func shardCause(err error, shardID uint64) error {
+	if r, ok := refusalFor(err, shardID); ok {
+		return r
+	}
+	return err
 }
 
 // holdSealedBatch settles a batch whose SaveState the sealed barrier refused,
@@ -119,10 +147,11 @@ func refusedShard(err error) (uint64, bool) {
 // time: the updates that persist go on, the ones refused as sealed are
 // parked, and any other failure fails that shard alone, as before.
 //
-// A shard refusal that names its shard (refusedShard) takes that shard out
-// first: it fails without being submitted again, and only the rest is
-// written one update at a time. One that names none writes every update once
-// on its own, so only the refused one fails.
+// A shard refusal that names its shard (refusalFor) takes that shard out
+// first: it fails with that refusal, its own cause, without being submitted
+// again, and only the rest is written one update at a time. A joined error
+// takes out every shard one of its refusals names. A refusal that names none
+// writes every update once on its own, so only the refused one fails.
 func (w *commitWorker) holdSealedBatch(batchErr error) bool {
 	if len(w.batch) == 1 {
 		node, u := w.batchNodes[0], w.batch[0]
@@ -135,10 +164,9 @@ func (w *commitWorker) holdSealedBatch(batchErr error) bool {
 	// Write every update first, then settle the refused ones against the
 	// intact batch (takeOrderedMsgs reads it), then compact.
 	w.saveErrs = w.saveErrs[:0]
-	named, isNamed := refusedShard(batchErr)
 	for i := range w.batch {
-		if isNamed && w.batch[i].ShardID == named {
-			w.saveErrs = append(w.saveErrs, batchErr)
+		if cause, ok := refusalFor(batchErr, w.batch[i].ShardID); ok {
+			w.saveErrs = append(w.saveErrs, cause)
 			continue
 		}
 		w.saveErrs = append(w.saveErrs, w.saveOne(w.logdbBuf[i:i+1]))

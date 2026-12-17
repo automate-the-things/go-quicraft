@@ -27,9 +27,10 @@ import (
 
 // ErrHardStateRegression is returned by SaveState when an update carries a
 // hard state that goes back from the one stored (or from an earlier update
-// for the same replica in the same batch): a lower term, or in the same
-// term a change of a vote that is set. Raft never writes one; storing it
-// would let the replica vote twice in a term. The whole batch is refused
+// for the same replica in the same batch): a lower term, in the same term a
+// change of a vote that is set, or a lower commit. Raft never writes one;
+// storing it would let the replica vote twice in a term, or forget a commit
+// it reported. The whole batch is refused
 // before anything is written. It is never checked at replay: replay merges
 // the records it finds (Merge).
 var ErrHardStateRegression = errors.New("logdb: hard state goes back")
@@ -55,8 +56,10 @@ func (e *RegressionError) Error() string {
 		", replica " + strconv.FormatUint(e.ReplicaID, 10) +
 		", stored term " + strconv.FormatUint(e.Stored.Term, 10) +
 		" vote " + strconv.FormatUint(e.Stored.Vote, 10) +
+		" commit " + strconv.FormatUint(e.Stored.Commit, 10) +
 		", refused term " + strconv.FormatUint(e.Refused.Term, 10) +
-		" vote " + strconv.FormatUint(e.Refused.Vote, 10) + ")"
+		" vote " + strconv.FormatUint(e.Refused.Vote, 10) +
+		" commit " + strconv.FormatUint(e.Refused.Commit, 10) + ")"
 }
 
 // Unwrap returns the sentinel so errors.Is holds against it.
@@ -73,12 +76,14 @@ func (e *RegressionError) RefusedShard() uint64 {
 }
 
 // CheckSuccessor reports whether next may replace prev as a replica's hard
-// state. It refuses a lower term, and in the same term any change of a vote
-// that is set, to none as well. Commit and VoteWindow are not compared. An
-// equal state passes. The returned error is a *RegressionError with
-// ShardID and ReplicaID zero; the store fills them in.
+// state. It refuses a lower term, in the same term any change of a vote
+// that is set (to none as well), and a lower commit. VoteWindow is not
+// compared. An equal state passes. The returned error is a
+// *RegressionError with ShardID and ReplicaID zero; the store fills them in.
 func CheckSuccessor(prev, next logdb.State) error {
-	if next.Term < prev.Term || (next.Term == prev.Term && prev.Vote != 0 && next.Vote != prev.Vote) {
+	if next.Term < prev.Term ||
+		(next.Term == prev.Term && prev.Vote != 0 && next.Vote != prev.Vote) ||
+		next.Commit < prev.Commit {
 		return &RegressionError{Stored: prev, Refused: next}
 	}
 	return nil
@@ -86,16 +91,15 @@ func CheckSuccessor(prev, next logdb.State) error {
 
 // Merge returns the hard state replay restores when a record holding next
 // follows one or more records that rebuilt cur. Replay keeps the highest
-// term with the vote stored in that term, and the highest commit: a log an
+// term with the first vote cast in it, and the highest commit: a log an
 // earlier build wrote can hold a state that goes back after a newer one, and
 // restoring it would let the replica vote a second time in a term it voted
 // in. In the term it keeps, the first vote set stays; a later record of
 // that term may only set a vote where none was. VoteWindow, the lease time
-// the replica may still owe, keeps the highest value. holdsVote reports that
-// next alone carries the merged term and vote, so the record that wrote it
-// may stand for the state.
-func Merge(cur, next logdb.State) (merged logdb.State, holdsVote bool) {
-	merged = cur
+// the replica may still owe, is the last record's: a window that ran out
+// stays out.
+func Merge(cur, next logdb.State) logdb.State {
+	merged := cur
 	switch {
 	case next.Term > cur.Term:
 		merged.Term, merged.Vote = next.Term, next.Vote
@@ -103,6 +107,6 @@ func Merge(cur, next logdb.State) (merged logdb.State, holdsVote bool) {
 		merged.Vote = next.Vote
 	}
 	merged.Commit = max(cur.Commit, next.Commit)
-	merged.VoteWindow = max(cur.VoteWindow, next.VoteWindow)
-	return merged, next.Term == merged.Term && next.Vote == merged.Vote
+	merged.VoteWindow = next.VoteWindow
+	return merged
 }

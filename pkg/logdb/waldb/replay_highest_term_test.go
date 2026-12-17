@@ -103,7 +103,6 @@ func TestReplayKeepsHighestTermVote(t *testing.T) {
 	}
 }
 
-
 // openReplayRounds opens dir twice. Each round checks the replayed state is
 // want, that a commit below want's and a second vote in want's term are
 // refused, then compacts and closes, so the second round replays what the

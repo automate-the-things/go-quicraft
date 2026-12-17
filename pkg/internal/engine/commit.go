@@ -958,10 +958,11 @@ func failBatchProposals(callback Callback, u proto.Update, err error) {
 // could acknowledge entries to the leader that were never persisted,
 // causing silent data loss on crash. Recovery is to unload and reload the
 // shard, reconstructing Raft state from the last consistent WAL
-// checkpoint.
+// checkpoint. Each shard fails with its own cause: the refusal in saveErr
+// that names it, else saveErr (shardCause).
 func (w *commitWorker) failBatchSaveState(saveErr error) {
 	for i, u := range w.batch {
-		w.failSaveState(w.batchNodes[i], u, saveErr)
+		w.failSaveState(w.batchNodes[i], u, shardCause(saveErr, u.ShardID))
 	}
 	w.clearBatch()
 }
@@ -1254,7 +1255,7 @@ func (w *commitWorker) executePiggyback(node *Node, piggyback proto.Update) bool
 			// it, so the shard fails as a refused batch save does. Nothing
 			// is requeued and the step worker is not woken: the ordered
 			// messages are owed to the refused write and are dropped.
-			w.failSaveState(node, piggyback, saveErr)
+			w.failSaveState(node, piggyback, shardCause(saveErr, piggyback.ShardID))
 			return true
 		}
 		if saveErr != nil {
