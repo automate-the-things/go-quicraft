@@ -16,7 +16,11 @@ package rsm
 
 import (
 	"bytes"
+	"context"
+	"encoding/gob"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"testing"
 
@@ -250,6 +254,190 @@ func checkRandomSessionLog(t testing.TB, seed int64) {
 		}
 		got := applyInShape(t, policy, log, []int{len(log)})
 		requireSameOutcome(t, log, want, got, fmt.Sprintf("seed %d policy %d one call", seed, pi))
+
+	}
+}
+
+var errInjectedUpdate = errors.New("injected update error")
+
+// faultSM counts applied commands like countingSM and can save and restore
+// that count. An Update call that holds the entry at failAt returns an error
+// and changes nothing.
+type faultSM struct {
+	failAt  uint64
+	Applies map[string]int
+	Total   int
+}
+
+func newFaultSM(failAt uint64) *faultSM {
+	return &faultSM{failAt: failAt, Applies: make(map[string]int)}
+}
+
+func (f *faultSM) Update(_ context.Context, entries []sm.Entry, results []sm.Result) error {
+	for _, e := range entries {
+		if f.failAt != 0 && e.Index == f.failAt {
+			return errInjectedUpdate
+		}
+	}
+	for i, e := range entries {
+		f.Applies[string(e.Cmd)]++
+		f.Total++
+		results[i] = sm.Result{Value: uint64(len(e.Cmd)), Data: append([]byte(nil), e.Cmd...)}
+	}
+	return nil
+}
+
+func (f *faultSM) Lookup(_ context.Context, _ interface{}) (interface{}, error) { return nil, nil }
+
+func (f *faultSM) SaveSnapshot(_ context.Context, w io.Writer, _ <-chan struct{}) error {
+	return gob.NewEncoder(w).Encode(struct {
+		Applies map[string]int
+		Total   int
+	}{f.Applies, f.Total})
+}
+
+func (f *faultSM) RecoverFromSnapshot(_ context.Context, r io.Reader, _ <-chan struct{}) error {
+	var st struct {
+		Applies map[string]int
+		Total   int
+	}
+	if err := gob.NewDecoder(r).Decode(&st); err != nil {
+		return err
+	}
+	f.Applies, f.Total = st.Applies, st.Total
+	if f.Applies == nil {
+		f.Applies = make(map[string]int)
+	}
+	return nil
+}
+
+func (f *faultSM) Close(_ context.Context) error { return nil }
+
+// failedApply is what a replica holds after applying a log in some shape and
+// stopping at the first Apply error. Results of entries above lastApplied
+// are left zero: their proposals are answered as failed.
+type failedApply struct {
+	shapeOutcome
+	lastApplied uint64
+	failedCall  uint64 // first index of the call that failed, 0 if none did
+	rsm         *StateMachine
+	sm          *faultSM
+}
+
+// applyUntilError applies log to a fresh state machine over a faultSM, cut
+// as in applyInShape, and stops at the first Apply error. The caller closes
+// the returned state machine.
+func applyUntilError(t testing.TB, policy proto.SessionPolicy, log []proto.Entry, cuts []int, failAt uint64) failedApply {
+	t.Helper()
+	fs := newFaultSM(failAt)
+	rsm, err := NewStateMachine(1, 1, func(_, _ uint64) interface{} {
+		return fs
+	}, t.TempDir(), policy, nil, false)
+	if err != nil {
+		t.Fatalf("NewStateMachine = %v", err)
+	}
+	entries := make([]proto.Entry, len(log))
+	copy(entries, log)
+	results := make([]sm.Result, len(entries))
+	var failedCall uint64
+	start := 0
+	for c := 0; start < len(entries); c++ {
+		n := 1
+		if cuts != nil {
+			if c < len(cuts) {
+				n = cuts[c]
+			} else {
+				n = len(entries) - start
+			}
+		}
+		end := min(start+max(n, 1), len(entries))
+		if err := rsm.Apply(entries[start:end], results[start:end]); err != nil {
+			if !errors.Is(err, errInjectedUpdate) {
+				t.Fatalf("Apply(%d..%d) = %v", start, end, err)
+			}
+			failedCall = entries[start].Index
+			break
+		}
+		start = end
+	}
+	last := rsm.LastApplied()
+	for i := range results {
+		if entries[i].Index > last {
+			results[i] = sm.Result{}
+		}
+	}
+	var buf bytes.Buffer
+	if err := rsm.Sessions().MarshalTo(&buf); err != nil {
+		t.Fatalf("MarshalTo = %v", err)
+	}
+	applies := make(map[string]int, len(fs.Applies))
+	for k, v := range fs.Applies {
+		applies[k] = v
+	}
+	return failedApply{
+		shapeOutcome: shapeOutcome{results: results, applies: applies, total: fs.Total, session: buf.Bytes()},
+		lastApplied:  last,
+		failedCall:   failedCall,
+		rsm:          rsm,
+		sm:           fs,
+	}
+}
+
+// TestSessionBatchShape_UpdateErrorKeepsAppliedIndex: entries applied before
+// a later Update error in the same call are recorded as applied, with their
+// results, exactly as when each entry is its own call; a snapshot taken after
+// the error and replayed from its index applies every command once.
+func TestSessionBatchShape_UpdateErrorKeepsAppliedIndex(t *testing.T) {
+	plain := makeCmd("plain", "2")
+	log := []proto.Entry{
+		registerEntry(1, 10),
+		{Index: 2, Type: proto.EntryNormal, Cmd: plain},
+		sessionEntry(3, 10, 1, 0),
+		sessionEntry(4, 10, 2, 1),
+	}
+	policy := testPolicy(0, 0, 0)
+	want := applyUntilError(t, policy, log, nil, 4)
+	defer want.rsm.Close()
+	got := applyUntilError(t, policy, log, []int{1, 3}, 4)
+	defer got.rsm.Close()
+	if want.lastApplied != 3 {
+		t.Fatalf("one-at-a-time LastApplied = %d, want 3", want.lastApplied)
+	}
+	if got.lastApplied != want.lastApplied {
+		t.Errorf("one call LastApplied = %d, one-at-a-time %d", got.lastApplied, want.lastApplied)
+	} else {
+		requireSameOutcome(t, log, want.shapeOutcome, got.shapeOutcome, "update error in one call")
+	}
+
+	// Save the failed replica, restore it on a fresh one and replay the rest
+	// of the log with the fault cleared.
+	ctx := context.Background()
+	var snap bytes.Buffer
+	if err := got.rsm.SaveSnapshot(ctx, &snap, nil); err != nil {
+		t.Fatalf("SaveSnapshot = %v", err)
+	}
+	idx := got.rsm.LastApplied()
+	fresh := newFaultSM(0)
+	replica, err := NewStateMachine(1, 1, func(_, _ uint64) interface{} {
+		return fresh
+	}, t.TempDir(), policy, nil, false)
+	if err != nil {
+		t.Fatalf("NewStateMachine = %v", err)
+	}
+	defer replica.Close()
+	if err := replica.RecoverFromSnapshot(ctx, &snap, nil); err != nil {
+		t.Fatalf("RecoverFromSnapshot = %v", err)
+	}
+	replica.SetLastApplied(idx)
+	rest := make([]proto.Entry, len(log)-int(idx))
+	copy(rest, log[idx:])
+	if err := replica.Apply(rest, make([]sm.Result, len(rest))); err != nil {
+		t.Fatalf("replay Apply = %v", err)
+	}
+	for _, e := range log[1:] {
+		if n := fresh.Applies[string(e.Cmd)]; n != 1 {
+			t.Errorf("snapshot at index %d then replay: entry %d applied %d times, want 1", idx, e.Index, n)
+		}
 	}
 }
 
