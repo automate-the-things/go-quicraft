@@ -43,7 +43,13 @@ is step 2 on its own, using the current CA.
   next 30-second sweep. A running node reads only the `CRLPaths` it started
   with: `ReloadMTLS` swaps the issuers, not the CRL paths, so a CRL written
   to a new path is not read until the node restarts. A CRL file may hold
-  several PEM blocks, one per issuer.
+  several PEM blocks, one per issuer. A CRL matches its issuer by the exact
+  bytes of its issuer name against the CA's subject, plus the CA's signature:
+  if `NEW` keeps `OLD`'s key and name but encodes the name differently, it
+  needs its own CRL signed under the new encoding. A CRL with a critical
+  extension the checker does not handle, such as the Issuing Distribution
+  Point of a partitioned CRL, is refused with
+  `ErrCRLUnhandledCriticalExtension`.
 
 ## Procedure
 

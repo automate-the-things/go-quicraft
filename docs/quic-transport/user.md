@@ -128,6 +128,17 @@ with, so a new path needs a restart; a new block in a configured file is
 read at the next poll. See
 [A CRL error per mode](api.md#a-crl-error-per-mode) for what each mode does.
 
+A CRL matches its CA by the exact bytes of its issuer name against the CA's
+subject, and by the CA's signature, as Go's chain building matches a leaf to
+its CA. A CA reissued with a subject that is equal but encoded differently
+(another string type, letter case or spacing) needs a CRL signed under the
+new encoding: a CRL under the old encoding does not cover the new CA, and
+fails the load with `ErrCRLSignature` once no CA in the bundle carries the
+old encoding.
+A CRL carrying a critical extension the checker does not handle, such as the
+Issuing Distribution Point of a partitioned CRL, is refused with
+`ErrCRLUnhandledCriticalExtension`; publish one complete CRL per CA.
+
 Validation rejects a configuration with no source at startup, so the common
 failure is a CRL that disappears later. If you ship CRLs separately from the
 binary, have them present before the process starts and keep them present.
