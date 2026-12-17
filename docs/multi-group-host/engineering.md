@@ -176,7 +176,8 @@ with no decryption every record reads as payload type `0x00`. Skipping them
 would boot the node as an empty replica that votes with no memory of its prior
 votes. Check the barrier wiring before suspecting the disk. The other cause is a
 directory written by a build whose record layout differs (a retired payload type
-is never reallocated, so it lands here too); wipe and re-sync.
+is never reallocated, so it lands here too); replace the node's replicas under
+new replica IDs ([Replace a replica whose storage is lost](user.md#replace-a-replica-whose-storage-is-lost)).
 
 ### On-disk state machines
 
