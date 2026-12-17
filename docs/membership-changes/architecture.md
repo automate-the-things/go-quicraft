@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft membership: `pkg/membership.go`,
 > the `Host` replica methods, `proto.ConfigChange`, `proto.Membership`,
-> `config.WitnessConfig` · Last verified: 2026-11-12
+> `config.WitnessConfig` · Last verified: 2026-12-17
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -28,6 +28,23 @@ One change at a time, applied on commit, proved by the log.
 - **`configChangeIndex` is a replay guard.** A change names the configuration
   index it expects to follow; a stale one is refused with
   `*StaleConfigChangeError` rather than applied out of order.
+- **Two rules.** A replica never drops log entries it may have acknowledged
+  unless it has read a conflict; a term it cannot read is not one. The
+  membership is a fold over a gapless prefix of the committed log, and its end,
+  the fold marker, is never above the commit index. One place in
+  `pkg/internal/raft` (`config_fold.go`) writes the membership and the marker.
+- **Proven changes count for a campaign only.** A config change followed by a
+  later one in the same log is committed, because a leader accepts the second
+  only after applying the first. Before a campaign, a replica whose commit
+  index is behind applies such changes to a campaign view, a copy of the
+  membership that raft's voting maps are built from. The view never reaches the
+  membership, a snapshot or the commit index, and it is dropped when the fold
+  catches up with it or the log under it is replaced.
+- **A snapshot never records a membership behind its index.** A save waits
+  until the fold has reached the snapshot's index.
+- **A configuration fault fails the shard,** whichever path finds it.
+
+Details in [`engineering.md`](engineering.md#the-configuration-fold).
 
 ### Rejected: joint consensus
 
@@ -42,6 +59,24 @@ more round trips on a rare operation.
 A member map handed to each node at startup and never agreed on lets a node be
 authorized against a configuration no quorum ratified. Committing it at index 1
 makes the log the single source.
+
+### Rejected: raising the commit index to what the log proves
+
+A replica could take a proven change as committed and raise its commit index to
+it. After a quorum-loss import (`ImportSnapshot` with `WithImportMembership`)
+that is wrong: the survivors keep their log above the imported index, so an old
+tail can prove a change committed by the OLD voters, while the new voters elect
+a leader without it and commit something else at that index. A replica that
+had raised its commit index would apply the old entry and report a commit index
+that the new leader counts as an acknowledgement. The proof therefore only
+shapes the voting set of one campaign.
+
+### Rejected: folding proven changes into the membership
+
+A membership change cannot be taken back. A proven change folded into the
+membership stays there when the tail that proved it is replaced, and a snapshot
+can then persist it. The campaign view holds it instead, and is dropped with
+the tail.
 
 ### Rejected: per-node witness policy
 
