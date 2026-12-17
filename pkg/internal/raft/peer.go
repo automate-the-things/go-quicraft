@@ -259,9 +259,11 @@ type Peer struct {
 	foldRequested atomic.Bool
 
 	// configFoldReadFailed is set when a fold read of the log fails and
-	// cleared only when the fold marker reaches the fold target
-	// (configFoldTarget: processed while a batch is in flight, the commit
-	// index otherwise), so a good read that stops below it keeps it set. A
+	// cleared only when the fold marker reaches the commit index: a fold
+	// reads no further than that, so the marker there has read the index
+	// that failed. The fold target (configFoldTarget) is not enough: while a
+	// batch is in flight it is processed, which can sit below the failed
+	// index. A good read that stops below the commit index keeps it set. A
 	// heartbeat folds again only then. Step worker only.
 	configFoldReadFailed bool
 
