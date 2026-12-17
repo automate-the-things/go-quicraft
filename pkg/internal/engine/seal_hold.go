@@ -273,6 +273,7 @@ func (w *commitWorker) holdSealed(node *Node, u proto.Update, ordered []proto.Me
 	u.ReleaseCommittedEntries()
 	if node.isUnloaded() {
 		// A torn-down incarnation is dropped, as admit drops one.
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		return
 	}
@@ -283,6 +284,9 @@ func (w *commitWorker) holdSealed(node *Node, u proto.Update, ordered []proto.Me
 		node.peer.InvalidatePersistedState()
 		node.peer.RequeueMessages(ordered)
 		node.peer.InvalidateLease()
+		// The held update never reaches Commit: the step worker re-derives
+		// it after the unseal, and that GetUpdate sets the flag again.
+		node.peer.DiscardCommitInFlight()
 		node.raftMu.Unlock()
 	}
 	slog.Warn("log write refused: barrier sealed; shard held until unseal",
@@ -361,6 +365,7 @@ func (w *commitWorker) releaseUnloaded(shardID uint64) {
 // frozen node.
 func releaseHeld(node *Node, workSignal *WorkSignal) {
 	node.sealHeld.Store(false)
+	discardCommitInFlight(node)
 	node.commitPending.Store(false)
 	if workSignal != nil {
 		workSignal.Notify(node.shardID)

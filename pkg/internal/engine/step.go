@@ -1011,6 +1011,7 @@ func (w *stepWorker) enqueueForCommit(shardID uint64, node *Node, update proto.U
 		w.enqueuingNode = nil
 		return false
 	case <-w.stopC:
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		w.enqueuingNode = nil
 		return true
@@ -1422,6 +1423,7 @@ func (w *stepWorker) commitMemoryMode(node *Node, update proto.Update) bool {
 	case <-w.stopC:
 		// Shutdown drop: the entries are released here, not by a recovery.
 		w.memCommitted, w.memCommittedUpdate = nil, proto.Update{}
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		// Return the pooled committed-entries slice BEFORE the item:
 		// releaseApplyItem clears the update with a plain struct assignment, so
@@ -1946,6 +1948,9 @@ type stepInFlight struct {
 	// refused are the entries of the batch raft refused definitely, each
 	// with its own error: never appended, so never maybe-applied.
 	refused []raft.RefusedEntry
+	// refusal is the error raft refused the whole batch with, when it did:
+	// proposals are then not handed off and are refused with it.
+	refusal error
 	// readKeys are ReadIndex keys drained and not yet given to Peer.Handle.
 	readKeys []uint64
 	// readStates were taken from the Peer and not yet delivered.
@@ -1957,13 +1962,15 @@ type stepInFlight struct {
 // *raft.ProposalEntriesRefusedError splits the batch into the entries raft
 // refused definitely (refused, each with its own error) and those it
 // appended (proposals, still handed off); any other error refused the whole
-// batch, which is then no longer handed off. An abnormal exit after this
-// point (settleInFlight) refuses the refused entries definitely and fails
-// only the appended ones maybe-applied.
+// batch, which is then no longer handed off and is recorded with err. An
+// abnormal exit after this point (settleInFlight) refuses the refused
+// entries definitely, each with its own error, and fails only the appended
+// ones maybe-applied.
 func (f *stepInFlight) recordProposeRefusal(err error) {
 	var refused *raft.ProposalEntriesRefusedError
 	if !errors.As(err, &refused) {
 		f.handed = false
+		f.refusal = err
 		return
 	}
 	appended := make([]proto.Entry, 0, len(f.proposals))
@@ -2005,7 +2012,8 @@ func (w *stepWorker) rejectRefusedProposals(shardID uint64, batch []proto.Entry,
 // the host's drains agree. One Peer.Handle had begun may have been appended,
 // so it is failed maybe-applied with cause (OnProposalFailed), except the
 // entries raft refused definitely (recordProposeRefusal), which are refused
-// with their own errors. ReadIndex keys and read
+// with their own errors, and a batch raft refused whole, which is refused
+// with raft's error. ReadIndex keys and read
 // states are failed: a read has no side effect, and its caller may retry.
 // handOffRefusal is the definite refusal for a drained proposal batch whose
 // hand-off a closed queue refused: the shard halted (ErrShardFailed, the same
@@ -2032,7 +2040,11 @@ func (w *stepWorker) settleInFlight(cause error) {
 		if f.handed {
 			w.callback.OnProposalFailed(shardID, f.proposals, cause)
 		} else {
-			w.callback.OnProposalRejected(shardID, f.proposals, ErrDropped)
+			refusal := f.refusal
+			if refusal == nil {
+				refusal = ErrDropped
+			}
+			w.callback.OnProposalRejected(shardID, f.proposals, refusal)
 		}
 	}
 	keys := make([]uint64, 0, len(f.readKeys)+len(f.readStates))
@@ -2088,6 +2100,7 @@ func (w *stepWorker) clearStepCommitPending() {
 		return
 	}
 	w.enqueuingNode = nil
+	discardCommitInFlight(node)
 	node.commitPending.Store(false)
 	if w.workSignal != nil {
 		w.workSignal.Notify(node.shardID)
