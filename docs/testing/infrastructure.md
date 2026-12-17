@@ -31,12 +31,17 @@ passing quietly.
 | Integration | `integration` | `test/integration/{raft,host,e2e,linearizability}` | `make integration-test`, `make ci-integration` |
 | Network partition | `integration quicraft_netfault` | `test/integration/e2e`, `test/integration/host` | `make ci-netfault` |
 | I/O fault injection | `quicraft_errfs` | `test/errfs` | `make errfs-waldb`, `make ci-errfs` |
+| Mixed-version upgrade | `quicraft_nextwire` | `pkg/wireswitch_nextwire_test.go` | `make ci-nextwire` |
 | Fuzz | `quicraft_fuzz` | six packages under `pkg/` | `make fuzz-<pkg>`, `make ci-fuzz-seeds`, `make ci-fuzz-mutation` |
 | FIPS | `fips` | `./...` | `make build-fips`, `make verify-fips`, `make verify-fips-exempt` |
 
 The Go toolchain does not warn when a build constraint excludes a file; it just
 compiles a smaller program. `make ci` runs only the untagged suite. `make
 ci-full` runs every tag and is the target to reproduce a red CI run with.
+`TestEveryBuildTagIsRunByATarget` fails when a `quicraft_*` tag has no `go`
+command in a Makefile target that a workflow reaches. `make test-<pkg>`
+(`run-tests`) and `make ci-nextwire` (`NEXTWIRE_TESTS`) list their tests first
+and fail when the selection is empty or misses a required test.
 
 ### Integration tests
 
