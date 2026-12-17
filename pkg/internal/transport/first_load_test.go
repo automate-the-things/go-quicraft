@@ -130,15 +130,18 @@ func TestStart_PeerConnectingDuringFirstCRLLoadIsJudgedByIt(t *testing.T) {
 	revokedDial := dial(mtlsFor(t, ca, newReloadKey(t), revokedSerial, ca))
 	controlDial := dial(mtlsFor(t, ca, newReloadKey(t), controlSerial, ca))
 
-	// Both dials are in flight while the load is blocked. A handshake
-	// that completes, or a dial that gives up, before the load does
-	// proves nothing about the order of load and listener.
+	// Both dials are in flight while the load is blocked, and no
+	// listener is open to take their handshakes: the write of the
+	// listener comes after the load, which waits on the release below.
+	if tr.listener != nil {
+		t.Fatal("the QUIC listener was open while the first CRL load was blocked")
+	}
 	select {
 	case res := <-revokedDial:
 		t.Fatalf("revoked peer's dial returned during the first CRL load: %v", res.err)
 	case res := <-controlDial:
 		t.Fatalf("control peer's dial returned during the first CRL load: %v", res.err)
-	case <-time.After(500 * time.Millisecond):
+	default:
 	}
 	select {
 	case v := <-verdicts:
