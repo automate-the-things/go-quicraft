@@ -268,6 +268,9 @@ type importCrashLogDB struct {
 	crashAt int
 	writes  int
 	crashed bool
+	// refuseFloor makes RemoveEntriesTo, the import's log floor advance,
+	// fail: the snapshot stays recorded with its pending marker in place.
+	refuseFloor bool
 }
 
 // arm makes the crashAt-th import write (1-based) the first one that does not
@@ -307,6 +310,16 @@ func (d *importCrashLogDB) SaveSnapshot(shardID, replicaID uint64, ss logdb.Snap
 		return errImportTermCrash
 	}
 	return d.LogDB.SaveSnapshot(shardID, replicaID, ss)
+}
+
+func (d *importCrashLogDB) RemoveEntriesTo(shardID, replicaID, index uint64) error {
+	d.mu.Lock()
+	refuse := d.refuseFloor
+	d.mu.Unlock()
+	if refuse {
+		return errImportTermCrash
+	}
+	return d.LogDB.RemoveEntriesTo(shardID, replicaID, index)
 }
 
 // openImportTermWALHost opens a host on the WAL log store in cfg.WALDir, the
@@ -516,6 +529,76 @@ func TestImportSnapshot_CrashBetweenTheTwoWritesOnTheWALStore(t *testing.T) {
 			importTermStartAlone(t, h, shardID)
 		})
 	}
+}
+
+// TestImportSnapshot_RetryRaisesTheTermOfALegacyRecordedImport covers the
+// retry of an import an earlier build recorded: the snapshot is in the log
+// store and its log floor is still pending, but the hard state holds a term
+// below the snapshot's and a vote, because that build never stored the
+// snapshot's term. The retry takes the recorded-import path, which must raise
+// the stored term to the snapshot's and clear the vote (#1569).
+func TestImportSnapshot_RetryRaisesTheTermOfALegacyRecordedImport(t *testing.T) {
+	const shardID uint64 = 43
+	artifact, artifactTerm := exportHighTermSnapshot(t, shardID)
+	hdr, _, err := readSnapshotArtifactHeader(bytes.NewReader(artifact))
+	if err != nil {
+		t.Fatalf("readSnapshotArtifactHeader: %v", err)
+	}
+
+	cfg := testHostConfig(t)
+	h, db, closeHost := openImportTermWALHost(t, cfg)
+	importTermStartAlone(t, h, shardID)
+	importTermStopAlone(t, h, shardID)
+	legacy := importTermReadState(t, db, shardID)
+	if legacy.Term >= artifactTerm {
+		t.Fatalf("stored term %d is not below the artifact's %d: the test would prove nothing",
+			legacy.Term, artifactTerm)
+	}
+
+	// Record the snapshot and leave its log floor pending.
+	db.mu.Lock()
+	db.refuseFloor = true
+	db.mu.Unlock()
+	if err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact)); !errors.Is(err, errImportTermCrash) {
+		t.Fatalf("ImportSnapshot with the floor advance refused = %v, want the crash", err)
+	}
+	db.mu.Lock()
+	db.refuseFloor = false
+	db.mu.Unlock()
+	// Put back the hard state an earlier build left: its own term, below
+	// the snapshot's, and a vote cast in that term.
+	legacy.Vote = 1
+	if err := db.LogDB.SaveState([]logdb.Update{{ShardID: shardID, ReplicaID: 1, State: legacy}}); err != nil {
+		t.Fatalf("SaveState (seed the legacy hard state): %v", err)
+	}
+	closeHost()
+
+	h, db, closeHost = openImportTermWALHost(t, cfg)
+	if ss, err := db.GetSnapshot(shardID, 1); err != nil || ss.Index != hdr.Index {
+		t.Fatalf("GetSnapshot before the retry = %+v, %v: want the recorded snapshot at %d", ss, err, hdr.Index)
+	}
+	if st := importTermReadState(t, db, shardID); st != legacy {
+		t.Fatalf("seeded hard state %+v did not survive the restart: read %+v", legacy, st)
+	}
+
+	if err := h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact)); err != nil {
+		t.Fatalf("ImportSnapshot (retry of the recorded import): %v", err)
+	}
+	closeHost()
+
+	// Reopen the WAL: what the retry stored must be durable.
+	h, db, _ = openImportTermWALHost(t, cfg)
+	st := importTermReadState(t, db, shardID)
+	if st.Term != artifactTerm {
+		t.Fatalf("after the retry the stored term is %d, want the snapshot's %d", st.Term, artifactTerm)
+	}
+	if st.Vote != 0 {
+		t.Fatalf("after the retry the stored vote is %d, want it cleared", st.Vote)
+	}
+	if st.Commit != legacy.Commit {
+		t.Fatalf("after the retry the stored commit is %d, want %d kept", st.Commit, legacy.Commit)
+	}
+	importTermStartAlone(t, h, shardID)
 }
 
 // TestImportStoreSnapshotTerm_RefusesATermWithNoCampaignableSuccessor checks
