@@ -41,8 +41,9 @@ ARG TARGETARCH
 ENV GOTOOLCHAIN=local CGO_ENABLED=0 GOBIN=/out
 RUN apk add --no-cache curl tar
 COPY scripts/tool-pins.sh /tmp/tool-pins.sh
-# gosec builds in a throwaway module so x/tools can be raised to XTOOLS_VERSION
-# (see tool-pins.sh); the others build with the x/tools their go.mod names.
+# gosec and trivy build in throwaway modules so x/tools and x/net can be raised
+# to XTOOLS_VERSION and XNET_VERSION (see tool-pins.sh); the others build with
+# the versions their go.mod names.
 # retry runs a module fetch up to three times, so one transient proxy error
 # does not fail the image build.
 RUN --mount=type=secret,id=goproxy \
@@ -70,20 +71,11 @@ RUN --mount=type=secret,id=goproxy \
       retry go install github.com/securego/gosec/v2/cmd/gosec; \
       cd /; rm -rf "$d" ); \
     retry go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"; \
-    case "${TARGETARCH:-amd64}" in \
-      amd64) arch=64bit; sum="${TRIVY_SHA256_LINUX_AMD64}"; asset="${TRIVY_ASSET_ID_LINUX_AMD64}" ;; \
-      arm64) arch=ARM64; sum="${TRIVY_SHA256_LINUX_ARM64}"; asset="${TRIVY_ASSET_ID_LINUX_ARM64}" ;; \
-      *) echo "no trivy pin for ${TARGETARCH}" >&2; exit 1 ;; \
-    esac; \
-    v="${TRIVY_VERSION#v}"; \
-    f="trivy_${v}_Linux-${arch}.tar.gz"; \
-    curl -fsSL --retry 3 -o "/tmp/${f}" "https://github.com/aquasecurity/trivy/releases/download/${TRIVY_VERSION}/${f}" \
-      || curl -fsSL --retry 3 -H 'Accept: application/octet-stream' -o "/tmp/${f}" \
-           "https://api.github.com/repos/aquasecurity/trivy/releases/assets/${asset}"; \
-    echo "${sum}  /tmp/${f}" > /tmp/trivy.sha256; \
-    sha256sum -c /tmp/trivy.sha256; \
-    tar -xzf "/tmp/${f}" -C /out trivy; \
-    rm -f "/tmp/${f}"
+    ( d="$(mktemp -d)"; cd "$d"; \
+      go mod init trivy-build; \
+      retry go get "github.com/aquasecurity/trivy/cmd/trivy@${TRIVY_VERSION}" "golang.org/x/net@${XNET_VERSION}"; \
+      retry go install -ldflags "-s -w -X github.com/aquasecurity/trivy/pkg/version/app.ver=${TRIVY_VERSION#v}" github.com/aquasecurity/trivy/cmd/trivy; \
+      cd /; rm -rf "$d" )
 
 # ---------------------------------------------------------------------------
 # The editor's language server, for the dev stage only.
