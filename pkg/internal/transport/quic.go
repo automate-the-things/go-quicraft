@@ -1049,42 +1049,20 @@ func (t *QUICTransport) Send(msgs []proto.Message) {
 
 	for i := range msgs {
 		msg := msgs[i] // copy the message value (shallow)
-		// Injected network fault (integration builds only). Placed before the
-		// deep copies below so a dropped message costs nothing, and modelled as
-		// a silent drop: the connection stays up and no error is reported,
-		// exactly as a partitioned network behaves. In a normal build
+		// Injected network fault (integration builds only). Decided before
+		// the deep copies below so a dropped message costs nothing, and a drop
+		// is silent: the connection stays up and no error is reported,
+		// exactly as a lossy or partitioned network behaves. In a normal build
 		// netFaultEnabled is a false constant and this whole branch is
 		// compiled away.
-		if netFaultEnabled && netFaultDrop(msg.ShardID, msg.From, msg.To) {
-			continue
-		}
-		// Deep-copy entries to break the alias with the step worker's
-		// reusable proposeBuf. The EntryQueue.Swap double-buffering
-		// reuses backing arrays across drain cycles, so without this
-		// copy, the sendQueueWorker may read entry fields while a
-		// concurrent Add overwrites the same backing array.
-		if len(msg.Entries) > 0 {
-			entries := make([]proto.Entry, len(msg.Entries))
-			for j := range msg.Entries {
-				entries[j] = msg.Entries[j]
-				if len(msg.Entries[j].Cmd) > 0 {
-					cmd := make([]byte, len(msg.Entries[j].Cmd))
-					copy(cmd, msg.Entries[j].Cmd)
-					entries[j].Cmd = cmd
-				}
+		var fault netFaultAction
+		if netFaultEnabled {
+			fault = netFaultDecide(msg.ShardID, msg.From, msg.To)
+			if fault.Drop {
+				continue
 			}
-			msg.Entries = entries
 		}
-		// Snapshot is copied by VALUE with the message, but proto.Snapshot
-		// embeds Membership's six maps and a Checksum slice, all still
-		// aliasing the caller's structures. Membership.MarshalTo ranges over
-		// those maps on the async send path, so an in-place mutation by the
-		// caller would be an unrecoverable "concurrent map iteration and map
-		// write" fatal error that the worker's recover cannot catch. Deep-copy
-		// them so the documented reuse contract actually holds.
-		if !msg.Snapshot.IsEmpty() {
-			copySnapshotRefs(&msg.Snapshot)
-		}
+		copyMessageRefs(&msg)
 		addr, err := t.reg.Resolve(msg.ShardID, msg.To)
 		if err != nil {
 			// Debug level: unresolved targets recur for every message to a
@@ -1102,10 +1080,79 @@ func (t *QUICTransport) Send(msgs []proto.Message) {
 			}
 			continue
 		}
+		if netFaultEnabled && (fault.Delay > 0 || fault.Duplicates > 0) {
+			if !t.netFaultDeliver(addr, msg, fault, debugOn) {
+				return // transport stopped
+			}
+			continue
+		}
 		if !t.enqueueToTarget(addr, msg, debugOn) {
 			return // transport stopped
 		}
 	}
+}
+
+// copyMessageRefs deep-copies the parts of msg that still alias the caller's
+// structures, so the transport owns msg once it is enqueued.
+func copyMessageRefs(msg *proto.Message) {
+	// Deep-copy entries to break the alias with the step worker's
+	// reusable proposeBuf. The EntryQueue.Swap double-buffering
+	// reuses backing arrays across drain cycles, so without this
+	// copy, the sendQueueWorker may read entry fields while a
+	// concurrent Add overwrites the same backing array.
+	if len(msg.Entries) > 0 {
+		entries := make([]proto.Entry, len(msg.Entries))
+		for j := range msg.Entries {
+			entries[j] = msg.Entries[j]
+			if len(msg.Entries[j].Cmd) > 0 {
+				cmd := make([]byte, len(msg.Entries[j].Cmd))
+				copy(cmd, msg.Entries[j].Cmd)
+				entries[j].Cmd = cmd
+			}
+		}
+		msg.Entries = entries
+	}
+	// Snapshot is copied by VALUE with the message, but proto.Snapshot
+	// embeds Membership's six maps and a Checksum slice, all still
+	// aliasing the caller's structures. Membership.MarshalTo ranges over
+	// those maps on the async send path, so an in-place mutation by the
+	// caller would be an unrecoverable "concurrent map iteration and map
+	// write" fatal error that the worker's recover cannot catch. Deep-copy
+	// them so the documented reuse contract actually holds.
+	if !msg.Snapshot.IsEmpty() {
+		copySnapshotRefs(&msg.Snapshot)
+	}
+}
+
+// netFaultDeliver applies an injected delay or duplication (integration
+// builds only; see netfault_on.go). msg is already deep-copied. Each extra
+// copy is deep-copied again, so the copies share nothing. A delayed copy is
+// enqueued from a timer, never by blocking Send, which runs on the step
+// worker; it is discarded if the transport has stopped by then. Delays drawn
+// per message are what reorder messages on one link. enqueueToTarget is safe
+// from a timer goroutine: it never blocks, re-checks the stopped flag under
+// the send-queue lock, and send-queue channels are never closed. It returns
+// false only when the transport stopped before an immediate enqueue.
+func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault netFaultAction, debugOn bool) bool {
+	for c := 0; c <= fault.Duplicates; c++ {
+		m := msg
+		if c > 0 {
+			copyMessageRefs(&m)
+		}
+		if fault.Delay <= 0 {
+			if !t.enqueueToTarget(addr, m, debugOn) {
+				return false
+			}
+			continue
+		}
+		time.AfterFunc(fault.Delay, func() {
+			if t.stopped.Load() {
+				return
+			}
+			t.enqueueToTarget(addr, m, debugOn)
+		})
+	}
+	return true
 }
 
 // debugEnabled reports whether the default logger would emit a Debug record.
