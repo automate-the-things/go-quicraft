@@ -4437,6 +4437,15 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	cb := &hostEngineCallback{h: h}
 	eng.SetCallback(cb)
 
+	// Report the log store's in-memory entry bytes before the engine and the
+	// listener start: the collector is embedder code, and a callback that
+	// panics or calls runtime.Goexit here ends NewHost with nothing started
+	// that no host could close. The deferred cleanup releases the WAL and
+	// the directory lock; a later startup failure detaches the source, so a
+	// failed NewHost never leaves the collector holding its closed log store.
+	// Close detaches it.
+	h.attachLogMemorySource()
+
 	// Start the engine worker pipeline.
 	eng.Start()
 
@@ -4453,6 +4462,7 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 			if stopErr := tr.Stop(); stopErr != nil {
 				logger.Debug("transport stop failed after start error", "error", stopErr)
 			}
+			h.detachLogMemorySource()
 			return nil, &HostInitError{Field: "transport_start", Err: startErr}
 		}
 		// A RaftAddress with port 0 asked for a kernel-assigned port: the
@@ -4515,11 +4525,6 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 		"listen_address", cfg.ListenAddress,
 		"transport", transportMode,
 	)
-
-	// Report the log store's in-memory entry bytes only now that nothing in
-	// startup can fail: a failed NewHost never hands the collector a source
-	// that would keep its closed log store reachable. Close detaches it.
-	h.attachLogMemorySource()
 
 	started = true
 	return h, nil
