@@ -2876,6 +2876,17 @@ func (c *hostEngineCallback) OnSnapshotCompleted(shardID uint64, index uint64, o
 	// entries in hand, so compacting them afterwards loses nothing.
 	if err == nil && op == engine.SnapshotRecover {
 		c.reconcileMembershipFromPeer(shardID, ns)
+		// The recovered state machine reflects index, and nothing else
+		// may move the applied index: a replica caught up by
+		// InstallSnapshot alone has no entry past the snapshot, so
+		// OnApplied never fires and a read confirmed at or below index
+		// (SyncGetShardMembership's fence) would wait to its deadline.
+		// The engine does not apply entries while it recovers a
+		// snapshot, so the check and the store do not race OnApplied;
+		// an older snapshot never lowers the applied index.
+		if index > ns.lastApplied.Load() {
+			c.completeAppliedReads(ns, shardID, index)
+		}
 	}
 
 	// Fire event listener callbacks — dispatched, never inline: see
@@ -8975,9 +8986,9 @@ type importOptions struct {
 	identities    map[uint64]string
 }
 
-// WithImportMembership REPLACES the membership carried by the artifact with the
-// one given, so a shard whose quorum is permanently lost can be reconstituted
-// from the replicas that survive.
+// WithImportMembership REPLACES the membership carried by the artifact with a
+// new member list naming only the importing replica, so a shard whose quorum
+// is permanently lost can be restarted from the best replica that survives.
 //
 // # When this is the only option left
 //
@@ -8989,10 +9000,22 @@ type importOptions struct {
 // configuration. Without this option the data is intact on disk and permanently
 // unreachable.
 //
-// The recovery is: stop every surviving replica, export a snapshot from the most
-// up-to-date one, and import it on each survivor with the same membership map
-// naming only the survivors. Each then restarts into a configuration whose
-// quorum it can actually form.
+// # The recovery
+//
+// Stop every surviving replica and export a snapshot from the most up-to-date
+// one. Import it on a host holding no data for the shard, under a NEW replica
+// ID, with a member list naming only that replica. Start it, check the data,
+// then add the other replicas back with new IDs one at a time (RequestAddNode),
+// each on a host whose old data for the shard has been removed; each catches up
+// from the restored replica.
+//
+// The import refuses, with *ImportMembershipUnsafeError and before anything is
+// written, a member list naming more than the importing replica, and an
+// importing replica whose log goes past the snapshot. Two replicas restarted
+// from one list can each elect under it with different logs, and a replica
+// whose log runs past the snapshot keeps entries and votes the new
+// configuration never agreed on. The remedy for both is the one above: remove
+// the replica's data and import under a new replica ID.
 //
 // # This is unsafe, and deliberately so
 //
@@ -9002,31 +9025,20 @@ type importOptions struct {
 // silently lost, which is a Leader Completeness violation performed on purpose.
 // It is the correct trade only when the alternative is losing the shard
 // entirely, and only when the operator has established that the excluded
-// replicas are permanently gone rather than merely unreachable — a partitioned
-// replica that returns to a configuration it was written out of will be told it
-// is not a member, while still holding entries the new configuration never saw.
-//
-// Every surviving replica must be given the SAME map. Importing different
-// memberships on different survivors creates two configurations that each
-// believe they are authoritative, which is split-brain by construction.
+// replicas are permanently gone rather than merely unreachable. A survivor that
+// is not the import's source must not be started under its old replica ID
+// again: its data is removed and it rejoins under a new one.
 //
 // # What it replaces
 //
-// The map is the complete new VOTING membership: replicaID to raft address.
-// Observers and witnesses from the artifact are dropped, because a
-// disaster-recovery configuration should name exactly the replicas the operator
-// has verified. Shard POLICY carried by the artifact — session limits, witness
-// policy — is preserved; it is not membership.
+// The map is the complete new VOTING membership: the importing replica's ID to
+// its raft address. Observers and witnesses from the artifact are dropped.
+// Shard POLICY carried by the artifact — session limits, witness policy — is
+// preserved; it is not membership.
 //
-// The importing replica must appear in the map. Importing a configuration that
-// excludes the very replica doing the import produces a replica that cannot
-// participate in the shard it just restored, which is never what was meant.
-//
-// Identities travel separately (WithImportMemberIdentities). A survivor the
-// artifact already holds an identity for keeps it; a survivor it does not —
-// a replica that moved to a new keypair as part of the recovery — must be
-// given one, because on a host with a transport every member of the restored
-// configuration must have an identity or the import is refused.
+// Identities travel separately (WithImportMemberIdentities). On a host with a
+// transport the importing replica must have an identity, and it must be this
+// host's (Host.NodeIdentity), or the import is refused.
 func WithImportMembership(members map[uint64]string) ImportOption {
 	return func(o *importOptions) {
 		// Copy: the caller's map must not be able to change under the import,
@@ -9077,9 +9089,9 @@ func WithImportMemberIdentities(identities map[uint64]string) ImportOption {
 func (h *Host) importRecoveredMembership(
 	shardID, replicaID uint64,
 	artifact proto.Membership,
-	opts []ImportOption,
+	iopts importOptions,
 ) (proto.Membership, error) {
-	ms, err := importMembershipFor(shardID, replicaID, artifact, opts, h.transport != nil)
+	ms, err := importMembershipFor(shardID, replicaID, artifact, iopts, h.transport != nil)
 	if err != nil {
 		return proto.Membership{}, err
 	}
@@ -9103,13 +9115,9 @@ func (h *Host) importRecoveredMembership(
 func importMembershipFor(
 	shardID, replicaID uint64,
 	artifact proto.Membership,
-	opts []ImportOption,
+	iopts importOptions,
 	requireIdentities bool,
 ) (proto.Membership, error) {
-	var iopts importOptions
-	for _, opt := range opts {
-		opt(&iopts)
-	}
 	ms, err := resolveImportMembership(shardID, replicaID, artifact, iopts)
 	if err != nil {
 		return proto.Membership{}, err
@@ -9504,7 +9512,15 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	// staged. A rejected override is an operator typo in a disaster-recovery
 	// runbook, and the operator should learn that without first having a
 	// partially written snapshot tree to reason about.
-	recoveredMembership, err := h.importRecoveredMembership(shardID, replicaID, header.Membership, opts)
+	// The options are resolved once, here, and this one value is what every
+	// step below reads: the member list the one-replica rule is asked of is
+	// then the list the import records.
+	var iopts importOptions
+	for _, opt := range opts {
+		opt(&iopts)
+	}
+
+	recoveredMembership, err := h.importRecoveredMembership(shardID, replicaID, header.Membership, iopts)
 	if err != nil {
 		return err
 	}
@@ -9534,12 +9550,28 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	// record must all describe this snapshot identically.
 	term := max(header.Term, 1)
 
+	// A new member list restarts one replica, which holds nothing past the
+	// snapshot. Asked before the recorded retry below, so a retry is held to
+	// the same rule, and before the first write, so a refusal leaves nothing.
+	if err := h.checkImportMemberList(shardID, replicaID, header.Index, iopts); err != nil {
+		return err
+	}
+	if iopts.membershipSet {
+		// The library sees one host only, so the rule that matters most here
+		// is the operator's to keep: exactly one host restores this shard.
+		h.logger.Warn("quicraft: importing a new member list; exactly one host restores "+
+			"this shard: before retrying on another host, stop this one and remove its "+
+			"data for this shard (SyncRemoveData), and after the restore add the other "+
+			"survivors as new replicas",
+			"shard", shardID, "replica", replicaID)
+	}
+
 	// The retry of an import that recorded this very snapshot and then failed
 	// while advancing the log floor. The snapshot and its directory are already
 	// in place; only the floor advance is left, and no later compaction would
 	// perform it, so the retry completes it instead of being refused below.
 	if done, err := h.completeRecordedImport(ctx, shardID, replicaID, header.Index, term,
-		header.OnDiskIndex, recoveredMembership, rawHeader, r, opts); err != nil || done {
+		header.OnDiskIndex, recoveredMembership, rawHeader, r, iopts); err != nil || done {
 		return err
 	}
 
@@ -9557,44 +9589,15 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 		return mapContextError(err)
 	}
 
-	snapBaseDir, snapDir, err := h.importSnapshotDir(shardID, replicaID, header.Index, opts)
+	snapBaseDir, snapDir, err := h.importSnapshotDir(shardID, replicaID, header.Index, iopts)
 	if err != nil {
 		return err
 	}
 
 	fsys := h.snapshotFsys()
-	// A destination that already exists is a directory this import did not
-	// create. It may be a retained snapshot the shard still recovers from, so
-	// neither writing into it nor removing it is permissible.
-	if _, statErr := fsys.Stat(snapDir); statErr == nil {
-		return &ImportSnapshotDirExistsError{
-			ShardID:   shardID,
-			ReplicaID: replicaID,
-			Index:     header.Index,
-			Dir:       snapDir,
-		}
-	} else if !os.IsNotExist(statErr) {
-		// The destination's existence is indeterminate; fail closed rather
-		// than proceed towards a rename that might clobber it.
-		return statErr
-	}
-
-	// Record the deepest pre-existing ancestor BEFORE MkdirAll: the directory
-	// fsync below must cover every directory this call creates (same
-	// bookkeeping as ReencryptSnapshotFile).
-	syncRoot := fsutil.DeepestExistingAncestorWith(fsys.Stat, snapDir)
-	stageParent := filepath.Dir(snapDir)
-	if mkdirErr := fsys.MkdirAll(stageParent, 0o750); mkdirErr != nil {
-		return mkdirErr
-	}
-
-	// Stage in a directory this call provably owns. The name cannot parse as
-	// "snapshot-<index>", so engine.listSnapshotDirs — and with it snapshot GC,
-	// the recovery fallback and the DEK purge-floor scan — never sees a
-	// half-written import.
-	stageDir, tempErr := fsys.MkdirTemp(stageParent, importStageDirPattern)
-	if tempErr != nil {
-		return tempErr
+	syncRoot, stageDir, err := h.prepareImportStageDir(fsys, shardID, replicaID, header.Index, snapDir)
+	if err != nil {
+		return err
 	}
 
 	fileSize, epoch, unpin, stageErr := h.stageImportedArtifact(
@@ -9723,6 +9726,48 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	h.gcShardSnapshots(snapBaseDir, shardID, replicaID)
 
 	return h.finishImportLogFloor(shardID, replicaID, header.Index, snapDir)
+}
+
+// prepareImportStageDir checks that an import's destination snapDir does not
+// yet exist, creates its parent, and creates the staging directory the
+// artifact is written into before it is published. It returns the deepest
+// directory that existed before the call (the root of the directory fsync
+// chain) and the staging directory.
+func (h *Host) prepareImportStageDir(fsys snapshotFS, shardID, replicaID, index uint64, snapDir string) (string, string, error) {
+	// A destination that already exists is a directory this import did not
+	// create. It may be a retained snapshot the shard still recovers from, so
+	// neither writing into it nor removing it is permissible.
+	if _, statErr := fsys.Stat(snapDir); statErr == nil {
+		return "", "", &ImportSnapshotDirExistsError{
+			ShardID:   shardID,
+			ReplicaID: replicaID,
+			Index:     index,
+			Dir:       snapDir,
+		}
+	} else if !os.IsNotExist(statErr) {
+		// The destination's existence is indeterminate; fail closed rather
+		// than proceed towards a rename that might clobber it.
+		return "", "", statErr
+	}
+
+	// Record the deepest pre-existing ancestor BEFORE MkdirAll: the directory
+	// fsync below must cover every directory this call creates (same
+	// bookkeeping as ReencryptSnapshotFile).
+	syncRoot := fsutil.DeepestExistingAncestorWith(fsys.Stat, snapDir)
+	stageParent := filepath.Dir(snapDir)
+	if mkdirErr := fsys.MkdirAll(stageParent, 0o750); mkdirErr != nil {
+		return "", "", mkdirErr
+	}
+
+	// Stage in a directory this call provably owns. The name cannot parse as
+	// "snapshot-<index>", so engine.listSnapshotDirs — and with it snapshot GC,
+	// the recovery fallback and the DEK purge-floor scan — never sees a
+	// half-written import.
+	stageDir, tempErr := fsys.MkdirTemp(stageParent, importStageDirPattern)
+	if tempErr != nil {
+		return "", "", tempErr
+	}
+	return syncRoot, stageDir, nil
 }
 
 // advanceImportLogFloor advances the log compaction floor of a stopped shard
@@ -9954,6 +9999,46 @@ func (h *Host) checkImportAdvancesSnapshot(shardID, replicaID, index uint64) err
 	}
 }
 
+// checkImportMemberList refuses, before anything is written, an import whose
+// new member list (WithImportMembership) could not be restarted safely: a list
+// naming more than the importing replica, or an importing replica whose log
+// goes past the snapshot. An import that keeps the artifact's membership is
+// not a new member list and is not asked.
+//
+// A rewritten list is safe for exactly one replica holding nothing the
+// snapshot does not. Two replicas restarted from one list can each elect
+// under it while holding different logs, and entries past the snapshot are
+// entries, and votes, the new configuration never agreed on. Both have the
+// same remedy, which the error names: remove the replica's data and import
+// under a new replica ID.
+func (h *Host) checkImportMemberList(shardID, replicaID, index uint64, iopts importOptions) error {
+	if !iopts.membershipSet {
+		return nil
+	}
+	if n := len(iopts.membership); n > 1 {
+		return &ImportMembershipUnsafeError{
+			ShardID: shardID, ReplicaID: replicaID,
+			Reason: fmt.Sprintf("the member list names %d replicas; a new member list "+
+				"restarts one replica, as the only member", n),
+		}
+	}
+	first, count, err := h.logdb.EntryRange(shardID, replicaID)
+	if err != nil {
+		return err
+	}
+	if count > 0 {
+		if last := first + count - 1; last > index {
+			return &ImportMembershipUnsafeError{
+				ShardID: shardID, ReplicaID: replicaID,
+				Reason: fmt.Sprintf("the replica's log ends at index %d, past the snapshot's "+
+					"index %d; those entries were never part of the new configuration",
+					last, index),
+			}
+		}
+	}
+	return nil
+}
+
 // importAwaitsLogFloor reports whether an import of the snapshot (index, term,
 // onDiskIndex) is the retry of an earlier import that recorded this same
 // snapshot and then failed while advancing the log floor: the recorded
@@ -10018,7 +10103,7 @@ func logdbMembershipEqual(a, b logdb.Membership) bool {
 // normal import path.
 func (h *Host) completeRecordedImport(ctx context.Context, shardID, replicaID, index, term,
 	onDiskIndex uint64, membership proto.Membership, rawHeader []byte, r io.Reader,
-	opts []ImportOption) (done bool, err error) {
+	iopts importOptions) (done bool, err error) {
 	snapDir, pending, err := h.importAwaitsLogFloor(shardID, replicaID, index, term, onDiskIndex,
 		protoMembershipToLogDB(membership))
 	if err != nil || pending == nil {
@@ -10030,15 +10115,11 @@ func (h *Host) completeRecordedImport(ctx context.Context, shardID, replicaID, i
 	// refuses it, rather than completing an import under a layout it never
 	// used. importSnapshotDir itself refuses a declaration that contradicts
 	// the bootstrap record, and one that is missing when there is none.
-	_, wantDir, err := h.importSnapshotDir(shardID, replicaID, index, opts)
+	_, wantDir, err := h.importSnapshotDir(shardID, replicaID, index, iopts)
 	if err != nil {
 		return true, err
 	}
 	if filepath.Clean(wantDir) != filepath.Clean(snapDir) {
-		var iopts importOptions
-		for _, opt := range opts {
-			opt(&iopts)
-		}
 		// No bootstrap record states the layout, so the recorded snapshot
 		// directory is the only record of it.
 		return true, &ImportDataDirMismatchError{
@@ -10277,11 +10358,7 @@ func (h *Host) finishImportLogFloor(shardID, replicaID, index uint64, snapDir st
 // The base is what engine.GCSnapshotDirs takes, and deriving it back out of the
 // destination path would re-hard-code the very layout this function exists to
 // keep in one place.
-func (h *Host) importSnapshotDir(shardID, replicaID, index uint64, opts []ImportOption) (baseDir, snapDir string, err error) {
-	var iopts importOptions
-	for _, opt := range opts {
-		opt(&iopts)
-	}
+func (h *Host) importSnapshotDir(shardID, replicaID, index uint64, iopts importOptions) (baseDir, snapDir string, err error) {
 	// The layout comes from what StartShard RECORDED, not from what the caller
 	// remembered to declare. resolveImportDataDir fails closed when it can
 	// prove neither.

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -94,13 +95,15 @@ func exportHighTermSnapshot(t *testing.T, shardID uint64) ([]byte, uint64) {
 	return buf.Bytes(), hdr.Term
 }
 
-// importTermStart starts the shard on host i of the restored cluster.
-func importTermStart(t *testing.T, c *removeDataCluster, i int) {
-	t.Helper()
-	if err := c.hosts[i].StartShard(c.members(), false, kv.NewMemoryCreateFunc(),
-		c.shardConfig(uint64(i+1))); err != nil {
-		t.Fatalf("StartShard[%d]: %v", i, err)
+// importTermShardConfig is the shard config of replica id of the restored
+// shard, naming the identities of the replicas on hosts 0..upTo.
+func importTermShardConfig(c *removeDataCluster, id uint64, upTo int) config.Config {
+	scfg := testShardConfig(removeDataShard, id)
+	scfg.MemberIdentities = map[uint64]string{}
+	for i := 0; i <= upTo; i++ {
+		scfg.MemberIdentities[uint64(i+1)] = c.hosts[i].NodeIdentity()
 	}
+	return scfg
 }
 
 // importTermStop stops the shard on host i of the restored cluster.
@@ -111,31 +114,74 @@ func importTermStop(t *testing.T, c *removeDataCluster, i int) {
 	}
 }
 
-// importTermBootstrap is the offline preparation of a restore onto fresh
-// hosts: the shard is started on all three hosts so each records it, then
-// stopped so the snapshot can be imported.
-func importTermBootstrap(ctx context.Context, t *testing.T, c *removeDataCluster) {
+// importTermRestore is the recovery the runbook describes, on host 0: the
+// shard is started there alone so the host records it, stopped, and the
+// artifact is imported with a member list naming only replica 1, which then
+// starts as the only member.
+func importTermRestore(ctx context.Context, t *testing.T, c *removeDataCluster, artifact []byte) {
 	t.Helper()
-	for i := range c.hosts {
-		importTermStart(t, c, i)
+	alone := map[uint64]string{1: c.addrs[0]}
+	h := c.hosts[0]
+	if err := h.StartShard(alone, false, kv.NewMemoryCreateFunc(), importTermShardConfig(c, 1, 0)); err != nil {
+		t.Fatalf("StartShard (bootstrap): %v", err)
 	}
-	c.leaderCtx(ctx, []int{0, 1, 2})
-	for i := range c.hosts {
-		importTermStop(t, c, i)
+	c.leaderCtx(ctx, []int{0})
+	importTermStop(t, c, 0)
+	if err := h.ImportSnapshot(ctx, removeDataShard, bytes.NewReader(artifact),
+		WithImportMembership(alone),
+		WithImportMemberIdentities(map[uint64]string{1: h.NodeIdentity()})); err != nil {
+		t.Fatalf("ImportSnapshot: %v", err)
 	}
+	if err := h.StartShard(alone, false, kv.NewMemoryCreateFunc(), importTermShardConfig(c, 1, 0)); err != nil {
+		t.Fatalf("StartShard (restored): %v", err)
+	}
+	c.leaderCtx(ctx, []int{0})
 }
 
-// importTermImport imports the artifact on host i, restoring it into the
-// three-host membership of c.
-func importTermImport(ctx context.Context, t *testing.T, c *removeDataCluster, i int, artifact []byte) {
+// importTermAdd adds host i, which holds no data for the shard, back as
+// replica i+1 through the leader among live, and starts it as a joining
+// replica. It catches up from the restored replica.
+func importTermAdd(ctx context.Context, t *testing.T, c *removeDataCluster, live []int, i int) {
 	t.Helper()
-	identities := map[uint64]string{}
-	for j, h := range c.hosts {
-		identities[uint64(j+1)] = h.NodeIdentity()
+	id := uint64(i + 1)
+	c.changeMembership(ctx, live, fmt.Sprintf("SyncRequestAddNodeWithIdentity(%d)", id),
+		func(actx context.Context, lead int) error {
+			return c.hosts[lead].SyncRequestAddNodeWithIdentity(actx, removeDataShard, id,
+				c.addrs[i], c.hosts[i].NodeIdentity(), 0)
+		},
+		func(m *Membership) bool { _, ok := m.Nodes[id]; return ok }, nil)
+	importTermJoin(ctx, t, c, live, i)
+}
+
+// importTermJoin starts host i's replica as a joiner and waits until every
+// replica in live, and the joiner, lists it.
+func importTermJoin(ctx context.Context, t *testing.T, c *removeDataCluster, live []int, i int) {
+	t.Helper()
+	id := uint64(i + 1)
+	if err := c.hosts[i].StartShard(nil, true, kv.NewMemoryCreateFunc(),
+		importTermShardConfig(c, id, i)); err != nil {
+		t.Fatalf("StartShard(join, %d): %v", id, err)
 	}
-	if err := c.hosts[i].ImportSnapshot(ctx, removeDataShard, bytes.NewReader(artifact),
-		WithImportMembership(c.members()), WithImportMemberIdentities(identities)); err != nil {
-		t.Fatalf("ImportSnapshot[%d]: %v", i, err)
+	// One at a time: the next step waits until every replica, the new one
+	// included, has applied the membership that names it.
+	var last error
+	for {
+		done := true
+		for _, j := range append(slices.Clone(live), i) {
+			m, err := c.membershipOf(ctx, j)
+			if err != nil {
+				last, done = err, false
+				break
+			}
+			if _, ok := m.Nodes[id]; !ok {
+				last, done = fmt.Errorf("host %d does not list replica %d", j, id), false
+				break
+			}
+		}
+		if done {
+			return
+		}
+		c.pollTick(ctx, fmt.Sprintf("replica %d added on %v", id, append(slices.Clone(live), i)), last)
 	}
 }
 
@@ -192,67 +238,186 @@ func importTermRequireAnswered(ctx context.Context, t *testing.T, c *removeDataC
 	}
 }
 
+// importTermRequireAnsweredTerm reads the answered writes from the log store
+// of each surviving host and requires every one it finds to carry a term above
+// the imported snapshot's: a write committed at or below snapTerm would make a
+// replica holding only the snapshot look as current as the writes' holders.
+func importTermRequireAnsweredTerm(t *testing.T, c *removeDataCluster, live []int, snapTerm uint64) {
+	t.Helper()
+	found := 0
+	for _, i := range live {
+		replicaID := uint64(i + 1)
+		first, n, err := c.hosts[i].logdb.EntryRange(removeDataShard, replicaID)
+		if err != nil {
+			t.Fatalf("EntryRange[%d]: %v", i, err)
+		}
+		if n == 0 {
+			continue
+		}
+		ents, _, err := c.hosts[i].logdb.IterateEntries(nil, 0, removeDataShard, replicaID,
+			first, first+n, math.MaxUint64)
+		if err != nil {
+			t.Fatalf("IterateEntries[%d]: %v", i, err)
+		}
+		for _, e := range ents {
+			if !bytes.Contains(e.Cmd, []byte(importTermAckedPrefix)) {
+				continue
+			}
+			found++
+			if e.Term <= snapTerm {
+				t.Fatalf("host %d holds an answered write at index %d in term %d, want a term "+
+					"above the imported snapshot's %d", i, e.Index, e.Term, snapTerm)
+			}
+		}
+	}
+	if found == 0 {
+		t.Fatalf("no answered write is in the log store of hosts %v: the term check proves nothing", live)
+	}
+}
+
 // TestImportSnapshot_ImportedReplicasKeepAnsweredWrites restores one exported
-// snapshot onto three fresh hosts. Two of them start and answer writes; the
-// leader then stops, and the third, which holds only the imported snapshot,
-// starts. Every answered write must survive: an import stores the term of its
-// snapshot, so the entries written after the restore carry a higher term than
-// the snapshot and the snapshot-only replica cannot be preferred over them.
+// snapshot as the runbook does: on one host, as the only member. It answers
+// writes alone, the other two hosts are added back one at a time, and the
+// restored replica then stops. Every answered write must survive on the
+// replicas that were added: an import stores the term of its snapshot, so the
+// entries written after the restore carry a higher term than the snapshot.
 func TestImportSnapshot_ImportedReplicasKeepAnsweredWrites(t *testing.T) {
 	artifact, snapTerm := exportHighTermSnapshot(t, removeDataShard)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	c := newRemoveDataClusterWith(t, nil)
-	importTermBootstrap(ctx, t, c)
-	for i := range c.hosts {
-		importTermImport(ctx, t, c, i, artifact)
-	}
+	importTermRestore(ctx, t, c, artifact)
+	keys := importTermWrite(ctx, t, c, []int{0}, 8)
 
-	importTermStart(t, c, 0)
-	importTermStart(t, c, 1)
-	keys := importTermWrite(ctx, t, c, []int{0, 1}, 8)
+	importTermAdd(ctx, t, c, []int{0}, 1)
+	importTermAdd(ctx, t, c, []int{0, 1}, 2)
+	c.leaderCtx(ctx, []int{0, 1, 2})
+	importTermStop(t, c, 0)
 
-	leader := c.leaderCtx(ctx, []int{0, 1})
-	survivor := 1 - leader
-	importTermStop(t, c, leader)
-	importTermStart(t, c, 2)
-
-	importTermRequireAnswered(ctx, t, c, []int{survivor, 2}, keys, snapTerm)
+	importTermRequireAnswered(ctx, t, c, []int{1, 2}, keys, snapTerm)
+	importTermRequireAnsweredTerm(t, c, []int{1, 2}, snapTerm)
 }
 
 // TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites restores one
-// exported snapshot onto two of three fresh hosts. The leader is an imported
-// replica; the follower started without an import and received the snapshot by
-// InstallSnapshot, then the writes. The leader then stops, and the other
-// imported replica, which holds only the snapshot, starts. Every answered write
-// must survive on the follower that received the snapshot by InstallSnapshot.
+// exported snapshot on one host, as the only member, and adds a second host
+// back, which receives the snapshot by InstallSnapshot and then the writes.
+// The third host is added, the restored replica stops, and every answered
+// write must survive on the follower that received the snapshot by
+// InstallSnapshot.
 func TestImportSnapshot_InstallSnapshotFollowerKeepsAnsweredWrites(t *testing.T) {
 	artifact, snapTerm := exportHighTermSnapshot(t, removeDataShard)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	c := newRemoveDataClusterWith(t, nil)
-	importTermBootstrap(ctx, t, c)
-	importTermImport(ctx, t, c, 0, artifact)
-	importTermImport(ctx, t, c, 2, artifact)
-
-	importTermStart(t, c, 0)
-	importTermStart(t, c, 1)
-	keys := importTermWrite(ctx, t, c, []int{0, 1}, 8)
-	if leader := c.leaderCtx(ctx, []int{0, 1}); leader != 0 {
-		t.Fatalf("leader is host %d, want the imported host 0: host 1 holds none of "+
-			"the snapshot's log and cannot win an election against it", leader)
-	}
+	importTermRestore(ctx, t, c, artifact)
+	importTermAdd(ctx, t, c, []int{0}, 1)
 	if snap, err := c.hosts[1].logdb.GetSnapshot(removeDataShard, 2); err != nil || snap.Index == 0 {
 		t.Fatalf("host 1 holds no snapshot (index %d, err %v): it was not caught up by "+
 			"InstallSnapshot", snap.Index, err)
 	}
 
+	// Host 2 joins as a voter holding only a snapshot taken before the
+	// acknowledged writes: the leader snapshots after the membership change
+	// names host 2 and before host 2 starts, so InstallSnapshot is all host 2
+	// receives and no entry lies past it.
+	c.changeMembership(ctx, []int{0, 1}, "SyncRequestAddNodeWithIdentity(3)",
+		func(actx context.Context, lead int) error {
+			return c.hosts[lead].SyncRequestAddNodeWithIdentity(actx, removeDataShard, 3,
+				c.addrs[2], c.hosts[2].NodeIdentity(), 0)
+		},
+		func(m *Membership) bool { _, ok := m.Nodes[3]; return ok }, nil)
+	snapIndex, err := c.hosts[0].SyncRequestSnapshot(ctx, removeDataShard, SnapshotOption{})
+	if err != nil {
+		t.Fatalf("SyncRequestSnapshot (host 0): %v", err)
+	}
+	importTermJoin(ctx, t, c, []int{0, 1}, 2)
+	snap, err := c.hosts[2].logdb.GetSnapshot(removeDataShard, 3)
+	if err != nil || snap.Index < snapIndex {
+		t.Fatalf("host 2 holds snapshot index %d (err %v), want at least %d: it was not "+
+			"caught up by InstallSnapshot", snap.Index, err, snapIndex)
+	}
+	// Host 2 stops before the writes, so it holds only the snapshot when the
+	// election below needs its vote.
+	importTermStop(t, c, 2)
+
+	keys := importTermWrite(ctx, t, c, []int{0, 1}, 8)
+	if leader := c.leaderCtx(ctx, []int{0, 1}); leader != 0 {
+		t.Fatalf("leader is host %d, want the restored host 0: host 1 holds none of "+
+			"the snapshot's log and cannot win an election against it", leader)
+	}
+	first, n, err := c.hosts[2].logdb.EntryRange(removeDataShard, 3)
+	if err != nil {
+		t.Fatalf("EntryRange (host 2): %v", err)
+	}
+	if n > 0 && first+n-1 > snap.Index {
+		t.Fatalf("host 2 holds entries %d..%d past its snapshot index %d: it is not a "+
+			"snapshot-only voter", first, first+n-1, snap.Index)
+	}
+
+	// Stopping the leader and restarting host 2 leaves two of the three
+	// voters: the election needs the snapshot-only voter's vote, and must not
+	// hand it the leadership over host 1, which holds the answered writes.
 	importTermStop(t, c, 0)
-	importTermStart(t, c, 2)
+	if err := c.hosts[2].StartShard(c.members(), false, kv.NewMemoryCreateFunc(),
+		importTermShardConfig(c, 3, 2)); err != nil {
+		t.Fatalf("StartShard(restart, 3): %v", err)
+	}
 
 	importTermRequireAnswered(ctx, t, c, []int{1, 2}, keys, snapTerm)
+	importTermRequireAnsweredTerm(t, c, []int{1, 2}, snapTerm)
+}
+
+// TestOnSnapshotCompleted_RecoverCompletesConfirmedReads: a replica caught up
+// by InstallSnapshot alone, with no entry past the snapshot, never fires
+// OnApplied, so the recovered snapshot is the only event that moves its
+// applied index. A read confirmed at the snapshot's index must complete when
+// the snapshot is recovered, and a recover must never lower the applied index.
+func TestOnSnapshotCompleted_RecoverCompletesConfirmedReads(t *testing.T) {
+	h, err := NewHost(testHostConfig(t), WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc,
+		testShardConfig(1, 1)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	waitForLeader(t, h, 1)
+	ns := testLoadNode(h, 1)
+	ns.lastApplied.Store(3)
+
+	rs := newRequestState(NewRequestStatePool(), 100, time.Time{}, true)
+	ns.pendingReadsMu.Lock()
+	ns.pendingReads[100] = &pendingRead{rs: rs, readIndex: 46, confirmed: true}
+	ns.pendingReadsMu.Unlock()
+
+	cb := &hostEngineCallback{h: h}
+	cb.OnSnapshotCompleted(1, 46, engine.SnapshotRecover, nil)
+
+	if got := ns.lastApplied.Load(); got != 46 {
+		t.Fatalf("lastApplied = %d after recovering snapshot 46, want 46", got)
+	}
+	select {
+	case result := <-rs.ResultC():
+		if result.Err != nil || result.Value != 46 {
+			t.Fatalf("read result = (%d, %v), want (46, nil)", result.Value, result.Err)
+		}
+	default:
+		t.Fatal("a read confirmed at the recovered snapshot's index is still pending: " +
+			"a snapshot-only replica never answers it")
+	}
+	rs.Release()
+
+	cb.OnSnapshotCompleted(1, 20, engine.SnapshotRecover, nil)
+	if got := ns.lastApplied.Load(); got != 46 {
+		t.Fatalf("lastApplied = %d after recovering an older snapshot 20, want 46 kept", got)
+	}
+	cb.OnSnapshotCompleted(1, 60, engine.SnapshotRecover, errors.New("restore failed"))
+	if got := ns.lastApplied.Load(); got != 46 {
+		t.Fatalf("lastApplied = %d after a failed recover, want 46 kept", got)
+	}
 }
 
 // errImportTermCrash is what importCrashLogDB returns for a write the process
