@@ -398,6 +398,17 @@ func (db *namingJoinLogDB) SaveState(updates []logdb.Update) error {
 // refusalFor looks through a refusal that names one shard but joins the
 // refusals of several: each shard gets its own refusal, and a shard named
 // only inside the wrapper is found too.
+// savedShards counts the updates per shard the test DB accepted.
+func (db *namingJoinLogDB) savedShards() map[uint64]int {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	out := make(map[uint64]int)
+	for _, u := range db.saved {
+		out[u.ShardID]++
+	}
+	return out
+}
+
 func TestRefusalFor_NamingJoin(t *testing.T) {
 	r1, r2 := &testRefusal{shard: 1}, &testRefusal{shard: 2}
 	err := fmt.Errorf("store: %w", &namingJoin{shard: 1, errs: []error{r1, r2}})
@@ -481,6 +492,12 @@ func TestRefusalFor_WrapperKeepsWrappedKinds(t *testing.T) {
 	if !errors.As(got, &p) || p.Path != "/wal/seg" {
 		t.Fatalf("refusalFor(1) = %v, want errors.As *os.PathError", got)
 	}
+	if !errors.Is(got, pe) {
+		t.Fatalf("refusalFor(1) = %v, want errors.Is the clean wrapper %v itself", got, pe)
+	}
+	if !strings.Contains(got.Error(), pe.Error()) {
+		t.Fatalf("refusalFor(1).Error() = %q, want the clean wrapper's text %q", got.Error(), pe.Error())
+	}
 	if strings.Contains(got.Error(), r2.Error()) {
 		t.Fatalf("refusalFor(1).Error() = %q, carries shard 2's refusal", got.Error())
 	}
@@ -512,6 +529,12 @@ func TestRefusalFor_WrapperKeepsKindsInMixedBranch(t *testing.T) {
 	var p *os.PathError
 	if !errors.As(got, &p) || p.Path != "/wal/seg" {
 		t.Fatalf("refusalFor(1) = %v, want errors.As *os.PathError", got)
+	}
+	if !errors.Is(got, pe) {
+		t.Fatalf("refusalFor(1) = %v, want errors.Is the clean wrapper %v itself", got, pe)
+	}
+	if !strings.Contains(got.Error(), pe.Error()) {
+		t.Fatalf("refusalFor(1).Error() = %q, want the clean wrapper's text %q", got.Error(), pe.Error())
 	}
 	if strings.Contains(got.Error(), r2.Error()) {
 		t.Fatalf("refusalFor(1).Error() = %q, carries shard 2's refusal", got.Error())
@@ -646,6 +669,9 @@ func TestShardRefusal_WrapperOwnCauseNotResubmitted(t *testing.T) {
 			}
 		}
 	}
+	if saved := db.savedShards(); saved[3] != 2 || saved[1] != 0 || saved[2] != 0 {
+		t.Fatalf("saved updates per shard %v, want shard 3's update and piggyback, shards 1 and 2 never: calls %s", saved, log)
+	}
 }
 
 // A batch refused by one wrapper that names shard 1 and joins the refusals
@@ -691,5 +717,8 @@ func TestShardRefusal_NamingJoinNotResubmitted(t *testing.T) {
 				t.Fatalf("shard %d was submitted again after its refusal: calls %s", id, log)
 			}
 		}
+	}
+	if saved := db.savedShards(); saved[3] != 2 || saved[1] != 0 || saved[2] != 0 {
+		t.Fatalf("saved updates per shard %v, want shard 3's update and piggyback, shards 1 and 2 never: calls %s", saved, log)
 	}
 }
