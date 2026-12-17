@@ -752,57 +752,8 @@ func (c *Checker) ReloadCRLs() error {
 
 		serialCount := 0
 		for _, crl := range crls {
-			// A CRL whose signature does not verify against one of the
-			// configured issuing CAs must never replace the revoked set: a
-			// forged (or foreign) file could silently un-revoke certificates.
-			// No issuer certificate means no way to verify, which fails closed
-			// the same way. Every bundle candidate is tried because an
-			// intermediate — not the root — signs the CRL in a two-tier PKI.
-			if len(c.issuerSet()) == 0 && len(c.retainedSet()) == 0 {
-				fail(&CRLSignatureError{Path: path, Err: ErrNoIssuerCertificate})
-				continue
-			}
-			crlIssuer := c.crlIssuerFor(crl)
-			if crlIssuer == nil {
-				fail(&CRLSignatureError{Path: path, Err: ErrCRLSignature})
-				continue
-			}
-			// Scope every entry to the CA that actually signed this CRL: a
-			// serial is unique only per issuer, so an unscoped entry would
-			// revoke a same-serial certificate issued by a different
-			// intermediate in the same bundle.
-			scope := issuerScope(crlIssuer)
-			// A critical extension the checker does not handle restricts
-			// what the CRL covers in a way it cannot honour; taking the CRL
-			// as complete for its issuer would pass revoked certificates.
-			if oid := unhandledCriticalExtension(crl); oid != "" {
-				fail(&CRLCriticalExtensionError{Path: path, Extension: oid})
-				continue
-			}
-			// An extension that narrows the CRL below every certificate of
-			// its issuer (a delta, a partition, an indirect entry) makes an
-			// absent serial's status unknown even when its critical bit is
-			// clear: such a CRL is never complete coverage for its issuer.
-			if oid := scopeExtension(crl); oid != "" {
-				fail(&CRLScopeExtensionError{Path: path, Extension: oid})
-				continue
-			}
-			// Only a CRL whose scope is its signer's whole population gets
-			// this far; its entries are revocations whatever its freshness.
-			keys := revokedKeys(scope, crl)
-			for _, k := range keys {
-				signed[k] = struct{}{}
-			}
-			// A post-dated CRL (CA clock skew, or a deliberately future-dated
-			// file) proves nothing about the present, so it is treated the same
-			// as an expired one.
-			if crl.ThisUpdate.IsZero() || now.Add(revocationClockSkew).Before(crl.ThisUpdate) {
-				fail(&CRLNotYetValidError{Path: path, ThisUpdate: crl.ThisUpdate})
-				continue
-			}
-			// A CRL past NextUpdate marks the set stale; the old revoked set is kept.
-			if !crl.NextUpdate.IsZero() && now.After(crl.NextUpdate.Add(revocationClockSkew)) {
-				fail(&CRLExpiredError{Path: path, NextUpdate: crl.NextUpdate})
+			crlIssuer, keys, ok := c.acceptCRL(path, crl, now, signed, fail)
+			if !ok {
 				continue
 			}
 			if !containsCert(signers, crlIssuer) {
@@ -849,6 +800,68 @@ func (c *Checker) ReloadCRLs() error {
 		})
 	}
 	return nil
+}
+
+// acceptCRL runs the issuer, scope and freshness checks on one CRL block of
+// the file at path, in order, reporting the first that fails through fail.
+// The entries of a CRL whose signature verified and whose scope is its
+// signer's whole population go into signed whatever its freshness. ok is
+// true when the CRL is current: its signer and revoked keys are returned.
+func (c *Checker) acceptCRL(path string, crl *x509.RevocationList, now time.Time, signed map[string]struct{}, fail func(error)) (*x509.Certificate, []string, bool) {
+	// A CRL whose signature does not verify against one of the
+	// configured issuing CAs must never replace the revoked set: a
+	// forged (or foreign) file could silently un-revoke certificates.
+	// No issuer certificate means no way to verify, which fails closed
+	// the same way. Every bundle candidate is tried because an
+	// intermediate — not the root — signs the CRL in a two-tier PKI.
+	if len(c.issuerSet()) == 0 && len(c.retainedSet()) == 0 {
+		fail(&CRLSignatureError{Path: path, Err: ErrNoIssuerCertificate})
+		return nil, nil, false
+	}
+	crlIssuer := c.crlIssuerFor(crl)
+	if crlIssuer == nil {
+		fail(&CRLSignatureError{Path: path, Err: ErrCRLSignature})
+		return nil, nil, false
+	}
+	// Scope every entry to the CA that actually signed this CRL: a
+	// serial is unique only per issuer, so an unscoped entry would
+	// revoke a same-serial certificate issued by a different
+	// intermediate in the same bundle.
+	scope := issuerScope(crlIssuer)
+	// A critical extension the checker does not handle restricts
+	// what the CRL covers in a way it cannot honour; taking the CRL
+	// as complete for its issuer would pass revoked certificates.
+	if oid := unhandledCriticalExtension(crl); oid != "" {
+		fail(&CRLCriticalExtensionError{Path: path, Extension: oid})
+		return nil, nil, false
+	}
+	// An extension that narrows the CRL below every certificate of
+	// its issuer (a delta, a partition, an indirect entry) makes an
+	// absent serial's status unknown even when its critical bit is
+	// clear: such a CRL is never complete coverage for its issuer.
+	if oid := scopeExtension(crl); oid != "" {
+		fail(&CRLScopeExtensionError{Path: path, Extension: oid})
+		return nil, nil, false
+	}
+	// Only a CRL whose scope is its signer's whole population gets
+	// this far; its entries are revocations whatever its freshness.
+	keys := revokedKeys(scope, crl)
+	for _, k := range keys {
+		signed[k] = struct{}{}
+	}
+	// A post-dated CRL (CA clock skew, or a deliberately future-dated
+	// file) proves nothing about the present, so it is treated the same
+	// as an expired one.
+	if crl.ThisUpdate.IsZero() || now.Add(revocationClockSkew).Before(crl.ThisUpdate) {
+		fail(&CRLNotYetValidError{Path: path, ThisUpdate: crl.ThisUpdate})
+		return nil, nil, false
+	}
+	// A CRL past NextUpdate marks the set stale; the old revoked set is kept.
+	if !crl.NextUpdate.IsZero() && now.After(crl.NextUpdate.Add(revocationClockSkew)) {
+		fail(&CRLExpiredError{Path: path, NextUpdate: crl.NextUpdate})
+		return nil, nil, false
+	}
+	return crlIssuer, keys, true
 }
 
 // reloadedCRL names a CRL file whose content a reload found changed, for the

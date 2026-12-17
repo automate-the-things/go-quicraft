@@ -15,6 +15,7 @@
 package transport
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
@@ -31,7 +32,7 @@ import (
 // freeUDPAddr returns a loopback UDP address that was free a moment ago.
 func freeUDPAddr(t *testing.T) string {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	pc, err := (&net.ListenConfig{}).ListenPacket(context.Background(), "udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("ListenPacket: %v", err)
 	}
