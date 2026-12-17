@@ -174,6 +174,21 @@ func (m *MemDB) SaveState(updates []logdb.Update) error {
 		return err
 	}
 	defer m.removalMu.RUnlock()
+	for {
+		retry, err := m.saveStateOnce(updates)
+		if !retry {
+			return err
+		}
+	}
+}
+
+// saveStateOnce checks and applies the batch under one hold of every node
+// lock it touches. It reports retry when another writer published a node for
+// a replica this batch found absent and validated against a node of its own:
+// the batch then starts again and validates against the published node.
+// A retry is bounded: on the second pass the node exists and is locked like
+// any other.
+func (m *MemDB) saveStateOnce(updates []logdb.Update) (retry bool, err error) {
 	// Lock every node the batch touches and hold the locks from the first
 	// check to the last apply. A check made under one hold and an apply made
 	// under another leave a gap in which a concurrent save can store a vote
@@ -187,14 +202,16 @@ func (m *MemDB) SaveState(updates []logdb.Update) error {
 		}
 	}()
 	if err != nil {
-		m.unlinkCreated(held, created)
-		return err
+		return false, err
 	}
 	// Validate the WHOLE batch before applying any of it. SaveState is
 	// specified to be atomic, and a floor violation found half-way through
 	// would otherwise leave the updates before it stored and the ones after it
 	// not — the caller's error return would then describe a batch that had
-	// partly happened.
+	// partly happened. A node this batch created is not published yet, so a
+	// refusal has nothing to undo; and it does not depend on that node being
+	// empty rather than another writer's: every check below refuses an
+	// update against an empty node only for what the batch itself holds.
 	for i := range updates {
 		u := &updates[i]
 		nd := held[nodeKey{shardID: u.ShardID, replicaID: u.ReplicaID}]
@@ -202,20 +219,17 @@ func (m *MemDB) SaveState(updates []logdb.Update) error {
 		// the protocol bound has to hold on both doors (see SaveSnapshot).
 		if u.Snapshot.Index > 0 {
 			if err := u.Snapshot.CheckBounds(); err != nil {
-				m.unlinkCreated(held, created)
-				return err
+				return false, err
 			}
 		}
 		if err := checkHardState(updates, i, nd); err != nil {
-			m.unlinkCreated(held, created)
-			return err
+			return false, err
 		}
 		if len(u.Entries) == 0 {
 			continue
 		}
 		if first := u.Entries[0].Index; first <= nd.compactedTo {
-			m.unlinkCreated(held, created)
-			return &logdb.EntriesBelowCompactionFloorError{
+			return false, &logdb.EntriesBelowCompactionFloorError{
 				ShardID:     u.ShardID,
 				ReplicaID:   u.ReplicaID,
 				FirstIndex:  first,
@@ -223,12 +237,14 @@ func (m *MemDB) SaveState(updates []logdb.Update) error {
 			}
 		}
 	}
-
+	if !m.publishCreated(held, created) {
+		return true, nil
+	}
 	for i := range updates {
 		u := &updates[i]
 		m.applyUpdate(held[nodeKey{shardID: u.ShardID, replicaID: u.ReplicaID}], u)
 	}
-	return nil
+	return false, nil
 }
 
 // checkHardState refuses updates[i]'s hard state if it goes back
@@ -323,9 +339,9 @@ func (m *MemDB) withNode(shardID, replicaID uint64, fn func(nd *nodeData) error)
 	}
 }
 
-// lockBatchNodes locks the node of every replica the batch names, creating a
-// node that does not exist yet, and returns them by key with the keys it
-// created. The locks are taken in key order, so two batches that share nodes
+// lockBatchNodes locks the node of every replica the batch names, making a
+// new, unpublished node for one that does not exist yet, and returns them by
+// key with the keys it made a node for. The locks are taken in key order, so two batches that share nodes
 // can not each hold one the other waits for. On error the nodes locked so far
 // are still returned, and the caller unlocks them.
 func (m *MemDB) lockBatchNodes(updates []logdb.Update) (map[nodeKey]*nodeData, []nodeKey, error) {
@@ -351,9 +367,20 @@ func (m *MemDB) lockBatchNodes(updates []logdb.Update) (map[nodeKey]*nodeData, [
 			if m.retired(k.shardID, k.replicaID) {
 				return held, created, logdb.ErrReplicaRetired
 			}
-			nd, made := m.getOrCreateNodeReport(k)
+			nd := m.getNode(k.shardID, k.replicaID)
 			if m.batchLockHook != nil {
 				m.batchLockHook(k)
+			}
+			if nd == nil {
+				// Not in the map, and not put there until the batch is
+				// validated (publishCreated): no other writer can reach it,
+				// so a refused batch leaves nothing behind and deletes
+				// nothing another writer stored.
+				nd = &nodeData{}
+				nd.mu.Lock()
+				held[k] = nd
+				created = append(created, k)
+				break
 			}
 			nd.mu.Lock()
 			m.mu.RLock()
@@ -369,31 +396,36 @@ func (m *MemDB) lockBatchNodes(updates []logdb.Update) (map[nodeKey]*nodeData, [
 				continue
 			}
 			held[k] = nd
-			if made {
-				created = append(created, k)
-			}
 			break
 		}
 	}
 	return held, created, nil
 }
 
-// unlinkCreated takes out of the map the nodes a refused SaveState created,
-// so a batch that stored nothing leaves no empty node behind. The caller still
-// holds their locks: a writer waiting on one finds it unlinked and resolves
-// the key again (withNode).
-func (m *MemDB) unlinkCreated(held map[nodeKey]*nodeData, created []nodeKey) {
+// publishCreated puts the nodes the batch made for absent replicas into the
+// map, once the batch is validated and before it is applied; the caller
+// still holds their locks, so no writer sees one before the batch is in it.
+// It publishes nothing and reports false when another writer published a
+// node for one of those replicas meanwhile: the batch was validated against
+// an empty node instead of that writer's and must run again. RemoveNodeData
+// can not retire one of them meanwhile: it waits for removalMu, which the
+// caller holds for reading.
+func (m *MemDB) publishCreated(held map[nodeKey]*nodeData, created []nodeKey) bool {
 	if len(created) == 0 {
-		return
+		return true
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, k := range created {
-		if nd := held[k]; nd != nil && m.nodes[k] == nd {
-			delete(m.nodes, k)
-			m.counted.Delete(k)
+		if m.nodes[k] != nil {
+			return false
 		}
 	}
+	for _, k := range created {
+		m.nodes[k] = held[k]
+		m.counted.Store(k, held[k])
+	}
+	return true
 }
 
 // applyUpdate applies a single Update to a node. Caller must hold nd.mu.Lock.

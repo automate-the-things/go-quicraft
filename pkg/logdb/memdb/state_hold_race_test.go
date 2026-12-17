@@ -73,7 +73,6 @@ func TestSaveStateConcurrentVotesOneWins(t *testing.T) {
 	}
 }
 
-
 // TestSaveStateRefusedFirstSaveKeepsConcurrentWrite runs a second writer on a
 // replica that does not exist yet while SaveState is between looking the
 // replica up and locking its node, and then refuses SaveState's batch, the
