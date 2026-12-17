@@ -277,6 +277,91 @@ func attemptRetryable(ctx context.Context, err error) bool {
 		errors.Is(err, context.DeadlineExceeded)
 }
 
+// TestRetryAttempts_DeadlineErrorsGetFreshAttempt proves an attempt that
+// ends in its own deadline (context.DeadlineExceeded from the attempt's
+// bound, or ErrTimeout) is retried while the parent is live, and that the
+// retry runs under a fresh bound: commitCtx and changeMembership must not
+// stop at a slow attempt.
+func TestRetryAttempts_DeadlineErrorsGetFreshAttempt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	calls := 0
+	err := retryAttempts(ctx, 20*time.Millisecond, func() int { return 7 },
+		func(actx context.Context, lead int) error {
+			calls++
+			if lead != 7 {
+				t.Fatalf("attempt %d through %d, want the picked 7", calls, lead)
+			}
+			if err := actx.Err(); err != nil {
+				t.Fatalf("attempt %d started with an ended bound: %v", calls, err)
+			}
+			switch calls {
+			case 1:
+				<-actx.Done()
+				return actx.Err()
+			case 2:
+				return fmt.Errorf("propose: %w", ErrTimeout)
+			case 3:
+				return ErrReadIndexNotReady
+			}
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("retryAttempts = %v, want nil", err)
+	}
+	if calls != 4 {
+		t.Fatalf("attempts = %d, want 4 (three deadline-class failures, then success)", calls)
+	}
+}
+
+// TestRetryAttempts_ExpiredParentStops proves retries stop once the parent
+// ends: a parent deadline that passes while attempts keep timing out, and a
+// parent cancelled during an attempt, each end the loop with the parent's
+// error wrapping the last attempt's.
+func TestRetryAttempts_ExpiredParentStops(t *testing.T) {
+	t.Run("deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		calls := 0
+		err := retryAttempts(ctx, time.Hour, func() int { return 0 },
+			func(context.Context, int) error { calls++; return ErrTimeout })
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrTimeout) {
+			t.Fatalf("retryAttempts = %v, want the parent's DeadlineExceeded wrapping ErrTimeout", err)
+		}
+		if ctx.Err() == nil {
+			t.Fatal("retryAttempts returned before the parent ended")
+		}
+		if calls == 0 {
+			t.Fatal("no attempt ran")
+		}
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		calls := 0
+		err := retryAttempts(ctx, time.Hour, func() int { return 0 },
+			func(actx context.Context, _ int) error {
+				calls++
+				cancel()
+				<-actx.Done()
+				return actx.Err()
+			})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("retryAttempts = %v, want context.Canceled", err)
+		}
+		if calls != 1 {
+			t.Fatalf("attempts = %d, want 1: a cancelled parent is not retried", calls)
+		}
+	})
+	t.Run("not retryable", func(t *testing.T) {
+		calls := 0
+		err := retryAttempts(context.Background(), time.Hour, func() int { return 0 },
+			func(context.Context, int) error { calls++; return ErrNodeAlreadyExists })
+		if !errors.Is(err, ErrNodeAlreadyExists) || calls != 1 {
+			t.Fatalf("retryAttempts = %v after %d attempts, want ErrNodeAlreadyExists after 1", err, calls)
+		}
+	})
+}
 
 // leaderMembership reads the shard's membership through the leader of the
 // moment, bounded by ctx. A read that fails transiently (a leadership
