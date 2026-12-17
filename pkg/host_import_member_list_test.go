@@ -95,7 +95,7 @@ func (f *memberListFixture) record(t *testing.T) memberListRecord {
 		t.Fatalf("EntryRange: %v", err)
 	}
 	_, snapErr := f.db.GetSnapshot(memberListShard, memberListReplica)
-	_, snapDir, err := f.h.importSnapshotDir(memberListShard, memberListReplica, memberListIndex, nil)
+	_, snapDir, err := f.h.importSnapshotDir(memberListShard, memberListReplica, memberListIndex, importOptions{})
 	if err != nil {
 		t.Fatalf("importSnapshotDir: %v", err)
 	}

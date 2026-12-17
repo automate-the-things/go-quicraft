@@ -297,6 +297,14 @@ agreed on. `ImportSnapshot` refuses both before it writes anything, with
 remedy is the procedure below: remove the replica's data and import under a new
 replica ID.
 
+**Exactly one host restores.** The library sees one host at a time and cannot
+tell that a second host is restoring the same shard, so this rule is the
+operator's. Before a second attempt on another host, stop the first and remove
+its data for this shard (`SyncRemoveData`). After the restore, the other
+survivors join the restored replica as new replicas (step 6); none of them
+imports. `ImportSnapshot` logs a warning naming this rule on every import with
+a new member list.
+
 Procedure:
 
 1. **Find the most up-to-date survivor** by `ShardInfo.LastApplied` or its
@@ -355,9 +363,17 @@ Procedure:
    survivor's host, remove the old replica's data (`SyncRemoveData` with its old
    replica ID). Add it through the leader with `SyncRequestAddNodeWithIdentity`
    under a replica ID the shard has never used, start it with
-   `StartShard(nil, true, create, cfg)`, and wait until its membership lists
+   `StartShard(nil, true, create, cfg)`, where `cfg.MemberIdentities` names the
+   identity of every replica already a member plus the new one, and wait until its membership lists
    the new member before adding the next. Each catches up from the restored
    replica. Replacements for the lost hosts are added the same way.
+
+   ```go
+   members[9] = joiner.NodeIdentity() // members: replica ID -> identity of every member
+   err := leader.SyncRequestAddNodeWithIdentity(ctx, 7, 9, "node9.example.com:63100", members[9], 0)
+   cfg.MemberIdentities = maps.Clone(members)
+   err = joiner.StartShard(nil, true, create, cfg)
+   ```
 
 `TestE2E_QuorumLossRunbook` (`test/integration/e2e`) walks these steps on a
 five-replica shard left with one survivor and with two.

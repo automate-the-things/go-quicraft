@@ -10,3 +10,11 @@
   replica ID. The quorum-loss runbook now restores the shard on one host, as
   the only member under a new replica ID, checks the data, and adds the other
   replicas back with new IDs one at a time.
+- host: `ImportSnapshot` resolves its options once, so the member list the
+  one-replica rule checks is the list the import records (#1556). An import
+  with a new member list logs a warning that exactly one host restores the
+  shard: before a retry on another host, stop the first and remove its data
+  for the shard (`SyncRemoveData`); the other survivors then join as new
+  replicas. The runbook states this rule before its procedure, and its last
+  step names the identity of every member in each joining replica's
+  `Config.MemberIdentities`.
