@@ -277,26 +277,103 @@ pub async fn warmup_write(raft: &Raft<TypeConfig>, payload: &[u8]) {
 /// election timer stops at the same observation granularity everywhere.
 const LEADER_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
-/// Poll all nodes every [`LEADER_POLL_INTERVAL`] until one declares itself
-/// leader, then return its index. Times out after 10 seconds to prevent a
-/// stalled benchmark from hanging.
-async fn wait_for_leader(nodes: &[Arc<Raft<TypeConfig>>]) -> usize {
+/// Terms the cluster may spend campaigning while a leader wait has not
+/// seen its condition. Progress, not time, bounds the wait (#1611): with a
+/// 10-20 ms election timeout a busy shared runner can stretch elections far
+/// past any fixed wall-clock limit, but a cluster that runs this many
+/// elections without settling on a leader is at fault.
+const ELECTION_TERM_BUDGET: u64 = 1000;
+
+/// Hang guard only: turns a stalled runtime, where no node campaigns at all
+/// and the term budget can never be spent, into a failure instead of a hung
+/// job. It is not the election limit; [`ELECTION_TERM_BUDGET`] is.
+const ELECTION_HANG_GUARD: Duration = Duration::from_secs(300);
+
+/// One node's view of the cluster: its `current_leader` and `current_term`.
+type NodeView = (Option<u64>, u64);
+
+/// Snapshot every node's [`NodeView`], indexed like `nodes` (node ID i+1).
+fn node_views(nodes: &[Arc<Raft<TypeConfig>>]) -> Vec<NodeView> {
+    nodes
+        .iter()
+        .map(|n| {
+            let m = n.metrics().borrow().clone();
+            (m.current_leader, m.current_term)
+        })
+        .collect()
+}
+
+/// The index of the first node that reports itself as leader.
+fn self_declared_leader(views: &[NodeView]) -> Option<usize> {
+    views
+        .iter()
+        .enumerate()
+        .find(|(i, v)| v.0 == Some((*i + 1) as u64))
+        .map(|(i, _)| i)
+}
+
+/// The leader ID every node agrees on in a term of at least 1, whichever
+/// node it is; `None` while any node disagrees, knows no leader, or names an
+/// ID outside the cluster. The leader is not fixed in advance: an election
+/// that moves leadership after the first leader was seen still ends in
+/// agreement (#1611).
+fn agreed_leader(views: &[NodeView]) -> Option<u64> {
+    let leader = views.first()?.0?;
+    if leader == 0 || leader > views.len() as u64 {
+        return None;
+    }
+    views
+        .iter()
+        .all(|v| v.0 == Some(leader) && v.1 >= 1)
+        .then_some(leader)
+}
+
+/// True once the highest term in `views` is more than
+/// [`ELECTION_TERM_BUDGET`] past `start_term`.
+fn election_budget_spent(start_term: u64, views: &[NodeView]) -> bool {
+    let term = views.iter().map(|v| v.1).max().unwrap_or(0);
+    term.saturating_sub(start_term) > ELECTION_TERM_BUDGET
+}
+
+/// Poll every [`LEADER_POLL_INTERVAL`] until `check` holds on the nodes'
+/// views and return its result. Fails when the cluster spends
+/// [`ELECTION_TERM_BUDGET`] terms without it, or at the
+/// [`ELECTION_HANG_GUARD`] when nothing progresses at all.
+async fn wait_for_views<T>(
+    nodes: &[Arc<Raft<TypeConfig>>],
+    what: &str,
+    check: impl Fn(&[NodeView]) -> Option<T>,
+) -> T {
+    let start_term = node_views(nodes).iter().map(|v| v.1).max().unwrap_or(0);
     let fut = async {
         loop {
-            for (i, node) in nodes.iter().enumerate() {
-                let metrics = node.metrics().borrow().clone();
-                // A node is a confirmed leader when it reports its own ID.
-                if metrics.current_leader == Some((i + 1) as u64) {
-                    return i;
-                }
+            let views = node_views(nodes);
+            if let Some(found) = check(views.as_slice()) {
+                return found;
+            }
+            if election_budget_spent(start_term, &views) {
+                panic!(
+                    "{what}: not reached after {ELECTION_TERM_BUDGET} terms of elections (views {views:?})"
+                );
             }
             tokio::time::sleep(LEADER_POLL_INTERVAL).await;
         }
     };
+    match timeout(ELECTION_HANG_GUARD, fut).await {
+        Ok(found) => found,
+        Err(_) => panic!(
+            "{what}: not reached within the {}s hang guard (views {:?})",
+            ELECTION_HANG_GUARD.as_secs(),
+            node_views(nodes),
+        ),
+    }
+}
 
-    timeout(Duration::from_secs(10), fut)
-        .await
-        .expect("cluster failed to elect a leader within 10 seconds")
+/// Poll all nodes until one declares itself leader, then return its index.
+/// The wait is bounded by election progress ([`ELECTION_TERM_BUDGET`]), not
+/// by a wall-clock limit a busy runner can exceed (#1611).
+async fn wait_for_leader(nodes: &[Arc<Raft<TypeConfig>>]) -> usize {
+    wait_for_views(nodes, "cluster elects a leader", self_declared_leader).await
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────────
@@ -322,6 +399,47 @@ mod tests {
 
     use crate::transport::cert_der::assert_p256;
 
+    /// #1611: leadership moved from node 1 to node 2 after the first leader
+    /// was seen. The old wait fixed node 1 and could never succeed; agreement
+    /// on whichever node leads now is the condition the election test proves.
+    #[test]
+    fn agreed_leader_follows_a_moved_leader() {
+        let moved: [NodeView; 3] = [(Some(2), 3), (Some(2), 3), (Some(2), 3)];
+        assert_eq!(agreed_leader(&moved), Some(2));
+        assert_eq!(self_declared_leader(&moved), Some(1));
+    }
+
+    #[test]
+    fn agreed_leader_refuses_partial_or_unknown_agreement() {
+        // A node still follows the old leader.
+        assert_eq!(
+            agreed_leader(&[(Some(2), 3), (Some(1), 2), (Some(2), 3)]),
+            None
+        );
+        // A node knows no leader.
+        assert_eq!(agreed_leader(&[(Some(1), 1), (Some(1), 1), (None, 1)]), None);
+        // No node knows a leader.
+        assert_eq!(agreed_leader(&[(None, 4), (None, 4), (None, 4)]), None);
+        // Agreement in term 0 is not an election.
+        assert_eq!(agreed_leader(&[(Some(1), 0), (Some(1), 0), (Some(1), 0)]), None);
+        // An ID outside the cluster, and an empty cluster.
+        assert_eq!(agreed_leader(&[(Some(4), 2), (Some(4), 2), (Some(4), 2)]), None);
+        assert_eq!(agreed_leader(&[(Some(0), 2), (Some(0), 2), (Some(0), 2)]), None);
+        assert_eq!(agreed_leader(&[]), None);
+        // A follower naming a leader is not the leader declaring itself.
+        assert_eq!(self_declared_leader(&[(Some(2), 1), (None, 1), (Some(2), 1)]), None);
+    }
+
+    #[test]
+    fn election_budget_is_spent_only_past_the_term_budget() {
+        let at = |term: u64| -> [NodeView; 3] { [(None, 0), (None, term), (None, 0)] };
+        assert!(!election_budget_spent(5, &at(5)));
+        assert!(!election_budget_spent(5, &at(5 + ELECTION_TERM_BUDGET)));
+        assert!(election_budget_spent(5, &at(6 + ELECTION_TERM_BUDGET)));
+        // A start term above every view (no progress) is never spent.
+        assert!(!election_budget_spent(9, &at(1)));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn three_node_election_over_p256_mutual_tls() {
         let prepared = prepare_cluster(3).await;
@@ -331,22 +449,9 @@ mod tests {
 
         // A three-node leader needs a peer's vote, sent over mutual TLS.
         let cluster = start_cluster(prepared).await;
-        let leader_id = (cluster.leader_idx + 1) as u64;
-        let agree = async {
-            loop {
-                let all = cluster.nodes.iter().all(|n| {
-                    let m = n.metrics().borrow().clone();
-                    m.current_leader == Some(leader_id) && m.current_term >= 1
-                });
-                if all {
-                    return;
-                }
-                tokio::time::sleep(LEADER_POLL_INTERVAL).await;
-            }
-        };
-        timeout(Duration::from_secs(10), agree)
-            .await
-            .expect("the three nodes did not agree on one leader within 10 seconds");
+        // Wait for all three to agree on one leader, whichever node it is:
+        // leadership can move after start_cluster saw its first leader (#1611).
+        wait_for_views(&cluster.nodes, "the three nodes agree on one leader", agreed_leader).await;
 
         for (id, addr) in state.peers.iter() {
             // The certificate the peer presents in the handshake is P-256.
