@@ -701,9 +701,19 @@ func (t *QUICTransport) Start() error {
 		Conn: udpConn,
 	}
 
+	// The revocation checker's first CRL load completes before the listener
+	// exists: a handshake the listener completed while that load was still
+	// reading would be judged without it.
+	if t.revocationChecker != nil {
+		t.revocationChecker.Start()
+	}
+
 	serverTLS := t.listenerTLS()
 	listener, err := t.quicTr.Listen(serverTLS, t.quicCfg)
 	if err != nil {
+		if t.revocationChecker != nil {
+			t.revocationChecker.Stop()
+		}
 		if closeErr := udpConn.Close(); closeErr != nil {
 			slog.Debug("UDP connection close failed after listener error", "error", closeErr)
 		}
@@ -726,13 +736,6 @@ func (t *QUICTransport) Start() error {
 	// Now that the advertised address is resolved, say so if it leaves the
 	// promiscuous-certificate refusal unable to ask its question.
 	t.reportPromiscuousCertCoverage()
-
-	// Start the revocation checker's CRL reload goroutine. This must
-	// happen after the listener is created but before accepting
-	// connections so that the initial CRL load is complete.
-	if t.revocationChecker != nil {
-		t.revocationChecker.Start()
-	}
 
 	t.acceptWG.Add(1)
 	t.startAcceptLoop()

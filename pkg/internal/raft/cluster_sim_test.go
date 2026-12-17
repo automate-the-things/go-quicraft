@@ -276,18 +276,21 @@ func (s *clusterSim) start(r *simReplica) error {
 	}
 	p.r.rng = mathrand.New(mathrand.NewSource(s.seed*1_000_003 + int64(r.id)*7919 + r.restarts))
 	p.r.resetElectionTimeout()
+	// armed is the commit index this start recovered: the watermark the
+	// startup gate resolved before the campaign-config-current fix.
+	armed := p.r.log.committed
 	switch s.opts.mode {
 	case "", simGated:
 		s.opts.mode = simGated
 	case simPreFix:
-		p.r.resolveStaleConfig = preFixResolver(p)
+		p.r.resolveStaleConfig = preFixResolver(p, armed)
 	case simNoGate:
 		p.r.resolveStaleConfig = nil
 	default:
 		return fmt.Errorf("unknown simulation mode %q", s.opts.mode)
 	}
 	if resolve := p.r.resolveStaleConfig; resolve != nil {
-		p.r.resolveStaleConfig = s.watchGate(p, resolve)
+		p.r.resolveStaleConfig = s.watchGate(p, armed, resolve)
 	}
 	r.peer = p
 	r.hold = false
@@ -297,32 +300,33 @@ func (s *clusterSim) start(r *simReplica) error {
 }
 
 // preFixResolver is resolveStaleStartupConfig as it was before the
-// campaign-config-current fix (#1473): it resolves the watermark NewPeer armed
-// from the recovered commit index and never raises it. The negative control
-// runs it so its failure isolates that fix, with the older startup gate
-// intact.
-func preFixResolver(p *Peer) func() bool {
+// campaign-config-current fix (#1473): it folds up to the commit index this
+// start recovered (armed) and never further, and it never consults what the
+// log proves committed above the commit index, so no campaign view is built.
+// The negative control runs it so its failure isolates that fix, with the
+// older startup gate intact.
+func preFixResolver(p *Peer, armed uint64) func() bool {
 	return func() bool {
-		if p.staleConfigThrough == 0 {
+		if p.configFoldedThrough >= armed {
 			return true
 		}
-		complete, err := p.replayConfigChangesFrom(p.configFoldedThrough+1, p.staleConfigThrough)
-		if err != nil || !complete {
-			return false
-		}
-		p.staleConfigThrough = 0
-		return true
+		complete, err := p.advanceConfigFold(armed, nil)
+		return err == nil && complete
 	}
 }
 
 // watchGate wraps a Peer's stale configuration gate to count, in s.gate, the
 // campaigns it was asked about, those that met the condition the
 // campaign-config-current fix covers, and those it refused.
-func (s *clusterSim) watchGate(p *Peer, resolve func() bool) func() bool {
+func (s *clusterSim) watchGate(p *Peer, armed uint64, resolve func() bool) func() bool {
 	return func() bool {
 		s.gate.consulted++
-		proven := max(p.r.log.committed, p.provenCommittedConfigIndex())
-		if proven > p.configFoldedThrough && proven > p.staleConfigThrough {
+		provenIndex, _ := p.provenCommittedConfigIndex()
+		proven := max(p.r.log.committed, provenIndex)
+		// The condition the fix covers: the log proves committed more than
+		// the fold holds and more than the recovered commit index the older
+		// gate resolved.
+		if proven > max(p.configFoldedThrough, armed) {
 			s.gate.stale++
 		}
 		ok := resolve()
