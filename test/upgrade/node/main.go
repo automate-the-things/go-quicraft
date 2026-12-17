@@ -114,7 +114,7 @@ func main() {
 	if len(os.Args) != 2 {
 		die("usage: node <spec.json>")
 	}
-	raw, err := os.ReadFile(os.Args[1])
+	raw, err := os.ReadFile(os.Args[1]) // #nosec G703 -- the upgrade test driver passes the spec path it wrote
 	if err != nil {
 		die("read spec: %v", err)
 	}
