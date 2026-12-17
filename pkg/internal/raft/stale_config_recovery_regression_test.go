@@ -254,3 +254,94 @@ func TestStaleConfigRecovery_UncommittedChangeNeverBlocks(t *testing.T) {
 			"committed and must not be folded", targets)
 	}
 }
+
+
+// voterIDs returns the replica's voters in ascending order.
+func voterIDs(p *Peer) []uint64 {
+	var ids []uint64
+	for id := range p.GetMembership().Addresses {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// nextCampaignTargets ticks until the replica sends vote requests again and
+// returns the replicas it solicited.
+func nextCampaignTargets(t *testing.T, p *Peer) []uint64 {
+	t.Helper()
+	p.DrainMessages()
+	for range 3 * p.r.electionTimeout {
+		p.Tick()
+		var targets []uint64
+		for _, m := range p.DrainMessages() {
+			if m.Type == proto.RequestVote || m.Type == proto.RequestPreVote {
+				targets = append(targets, m.To)
+			}
+		}
+		if len(targets) > 0 {
+			slices.Sort(targets)
+			return targets
+		}
+	}
+	t.Fatal("no campaign within three election timeouts")
+	return nil
+}
+
+// applyCommittedBeforeVotes runs the apply path on the update produced right
+// after a campaign, before any vote answer, and checks that the configuration
+// the campaign folded survives it while the state machine still receives
+// every committed entry.
+func applyCommittedBeforeVotes(t *testing.T, p *Peer) {
+	t.Helper()
+	foldedBefore := p.configFoldedThrough
+	update, err := p.GetUpdate(true, 0)
+	if err != nil {
+		t.Fatalf("GetUpdate: %v", err)
+	}
+	if !slices.ContainsFunc(update.CommittedEntries, func(e proto.Entry) bool {
+		return e.Index == 1
+	}) {
+		t.Fatalf("committed entry 1 not delivered to the state machine: %d entries",
+			len(update.CommittedEntries))
+	}
+	if err := p.Commit(update); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if got := voterIDs(p); !slices.Equal(got, []uint64{1, 2, 3, 4}) {
+		t.Fatalf("voters %v after applying committed entries, want [1 2 3 4]: "+
+			"a committed entry at or below the fold changed the membership", got)
+	}
+	if p.configFoldedThrough < foldedBefore {
+		t.Fatalf("configFoldedThrough moved backward: %d, was %d",
+			p.configFoldedThrough, foldedBefore)
+	}
+}
+
+func TestStaleConfigRecovery_StaleCommitIndexCommitBeforeVotes(t *testing.T) {
+	quietLogs(t)
+	p := restartedPeerWithStaleCommit(t)
+
+	if targets := tickToCampaign(t, p); !slices.Equal(targets, []uint64{2, 3, 4}) {
+		t.Fatalf("solicited %v, want [2 3 4]", targets)
+	}
+	applyCommittedBeforeVotes(t, p)
+	assertNoMinorityLeader(t, p, 3)
+	if targets := nextCampaignTargets(t, p); !slices.Equal(targets, []uint64{2, 3, 4}) {
+		t.Fatalf("second campaign solicited %v, want [2 3 4]", targets)
+	}
+}
+
+func TestStaleConfigRecovery_StaleCommitIndexTimeoutNowCommitBeforeVotes(t *testing.T) {
+	quietLogs(t)
+	p := restartedPeerWithStaleCommit(t)
+
+	if targets := timeoutNowTargets(t, p, 2); !slices.Equal(targets, []uint64{2, 3, 4}) {
+		t.Fatalf("TimeoutNow solicited %v, want [2 3 4]", targets)
+	}
+	applyCommittedBeforeVotes(t, p)
+	assertNoMinorityLeader(t, p, 3)
+	if targets := nextCampaignTargets(t, p); !slices.Equal(targets, []uint64{2, 3, 4}) {
+		t.Fatalf("second campaign solicited %v, want [2 3 4]", targets)
+	}
+}
