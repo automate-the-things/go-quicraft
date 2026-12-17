@@ -48,3 +48,9 @@ func netFaultDecide(_, _, _ uint64) netFaultAction { return netFaultAction{} }
 
 // netFaultDelivered is the no-op stand-in. It is never called in this build.
 func netFaultDelivered(_, _ uint64, _ netFaultAction) {}
+
+// netFaultHold is the no-op stand-in. It is never called in this build.
+func netFaultHold() {}
+
+// netFaultSettle is the no-op stand-in. It is never called in this build.
+func netFaultSettle() {}

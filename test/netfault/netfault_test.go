@@ -352,7 +352,6 @@ func TestPlan_HealClearsEverything(t *testing.T) {
 	}
 }
 
-
 // TestSetSeedKeepsDeliveryObserver reseeds an installed link and then reports
 // its deliveries: the reseeded plan must still count reordering, not panic on
 // a missing observer.

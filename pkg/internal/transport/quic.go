@@ -230,7 +230,11 @@ type QUICTransport struct {
 	// sendQueuesMu protects the sendQueues map. Reads (fast path in Send)
 	// use RLock; writes (queue creation for new targets) use Lock.
 	sendQueuesMu sync.RWMutex
-	sendQueues   map[string]*sendQueue
+	// netFaultMu serializes the fault-injected enqueues (integration builds
+	// only; see netfault_on.go) with their report to the injector, so the
+	// injector sees a link's messages in the order its send queue took them.
+	netFaultMu sync.Mutex
+	sendQueues map[string]*sendQueue
 
 	snapshotRecv *snapshotReceiver
 
@@ -1097,11 +1101,14 @@ func (t *QUICTransport) Send(msgs []proto.Message) {
 			}
 			continue
 		}
+		if netFaultEnabled {
+			if !t.netFaultEnqueue(addr, msg, fault, debugOn) {
+				return // transport stopped
+			}
+			continue
+		}
 		if !t.enqueueToTarget(addr, msg, debugOn) {
 			return // transport stopped
-		}
-		if netFaultEnabled {
-			netFaultDelivered(msg.From, msg.To, fault)
 		}
 	}
 }
@@ -1147,8 +1154,10 @@ func copyMessageRefs(msg *proto.Message) {
 // from a timer goroutine: it never blocks, re-checks the stopped flag under
 // the send-queue lock, and send-queue channels are never closed. It returns
 // false only when the transport stopped before an immediate enqueue. Each
-// enqueued copy is reported to the injector, which counts the copies released
-// out of their link's send order.
+// copy goes through netFaultEnqueue, so the injector counts the reordering
+// the send queue received. A delayed copy is reported held when its timer is
+// set and settled when it fires, whatever then becomes of it, so a test can
+// wait until no copy decided under a fault plan is still on a timer.
 func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault netFaultAction, debugOn bool) bool {
 	for c := 0; c <= fault.Duplicates; c++ {
 		m := msg
@@ -1156,22 +1165,38 @@ func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault ne
 			copyMessageRefs(&m)
 		}
 		if fault.Delay <= 0 {
-			if !t.enqueueToTarget(addr, m, debugOn) {
+			if !t.netFaultEnqueue(addr, m, fault, debugOn) {
 				return false
 			}
-			netFaultDelivered(m.From, m.To, fault)
 			continue
 		}
+		netFaultHold()
 		time.AfterFunc(fault.Delay, func() {
+			defer netFaultSettle()
 			if t.stopped.Load() {
 				return
 			}
-			if t.enqueueToTarget(addr, m, debugOn) {
-				netFaultDelivered(m.From, m.To, fault)
-			}
+			t.netFaultEnqueue(addr, m, fault, debugOn)
 		})
 	}
 	return true
+}
+
+// netFaultEnqueue enqueues msg and, if it entered the link's data send queue,
+// reports its send position to the injector while netFaultMu is still held:
+// the injector then sees the link's messages in the order the queue took them
+// and counts as reordering only an inversion that happened there. A message
+// dropped on a full queue is not reported, and neither is a heartbeat, which
+// travels a separate priority queue. It returns false only when the
+// transport has stopped.
+func (t *QUICTransport) netFaultEnqueue(addr string, msg proto.Message, fault netFaultAction, debugOn bool) bool {
+	t.netFaultMu.Lock()
+	defer t.netFaultMu.Unlock()
+	running, queued := t.enqueue(addr, msg, debugOn)
+	if queued && !isHeartbeatMessage(msg.Type) {
+		netFaultDelivered(msg.From, msg.To, fault)
+	}
+	return running
 }
 
 // debugEnabled reports whether the default logger would emit a Debug record.
@@ -1229,10 +1254,18 @@ func copyAddrMap(src map[uint64]string) map[uint64]string {
 // returned by getOrCreateSendQueue cannot have been pruned yet (its worker has
 // not run its idle timer), so a second orphaning is impossible.
 func (t *QUICTransport) enqueueToTarget(addr string, msg proto.Message, debugOn bool) bool {
+	running, _ := t.enqueue(addr, msg, debugOn)
+	return running
+}
+
+// enqueue is enqueueToTarget reporting, besides whether the transport still
+// runs, whether msg entered a send queue: queued is false when the queue was
+// full and the message was dropped.
+func (t *QUICTransport) enqueue(addr string, msg proto.Message, debugOn bool) (running, queued bool) {
 	for attempt := 0; attempt < 2; attempt++ {
 		sq := t.getOrCreateSendQueue(addr)
 		if sq == nil {
-			return false // transport stopped
+			return false, false // transport stopped
 		}
 		// Route heartbeats to the priority channel so they are never
 		// blocked behind a backlog of data messages. This prevents
@@ -1253,7 +1286,7 @@ func (t *QUICTransport) enqueueToTarget(addr string, msg proto.Message, debugOn 
 				if t.metrics != nil {
 					t.metrics.IncMessagesDropped(msg.ShardID, msg.To, dropReasonQueueFull)
 				}
-				return true // queue full; Raft retransmits
+				return true, false // queue full; Raft retransmits
 			}
 		} else {
 			// Non-blocking enqueue. If the queue is full, the message is
@@ -1274,7 +1307,7 @@ func (t *QUICTransport) enqueueToTarget(addr string, msg proto.Message, debugOn 
 				if t.metrics != nil {
 					t.metrics.IncMessagesDropped(msg.ShardID, msg.To, dropReasonQueueFull)
 				}
-				return true
+				return true, false
 			}
 		}
 		// The send succeeded. If the worker pruned this queue on idle
@@ -1282,10 +1315,10 @@ func (t *QUICTransport) enqueueToTarget(addr string, msg proto.Message, debugOn 
 		// queue and re-enqueue. A non-closed queue means the message will be
 		// drained, so we are done.
 		if !sq.closed.Load() {
-			return true
+			return true, true
 		}
 	}
-	return true
+	return true, true
 }
 
 // getOrCreateSendQueue returns the send queue for the given target address,

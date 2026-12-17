@@ -119,6 +119,9 @@ type Action struct {
 type Counters struct {
 	// Dropped counts messages Decide dropped, by partition or by loss.
 	Dropped uint64
+	// Partitioned counts the messages among Dropped that a blocked link or an
+	// isolated replica dropped: the partition's drops, without random loss.
+	Partitioned uint64
 	// Delayed counts messages Decide delayed.
 	Delayed uint64
 	// Duplicated counts extra copies Decide asked for.
@@ -163,7 +166,14 @@ var (
 	cur atomic.Pointer[state]
 
 	// Injected-fault counters, reset by Heal.
-	dropped    atomic.Uint64
+	dropped atomic.Uint64
+	// partitioned counts the drops a cut made, without random loss.
+	partitioned atomic.Uint64
+	// held is the number of copies the transport holds back and has not yet
+	// released; holds counts every copy ever held. Heal resets neither: a
+	// copy held before a Heal is still in flight after it.
+	held       atomic.Int64
+	holds      atomic.Uint64
 	delayed    atomic.Uint64
 	duplicated atomic.Uint64
 )
@@ -265,6 +275,7 @@ func Heal() {
 	defer mu.Unlock()
 	cur.Store(nil)
 	dropped.Store(0)
+	partitioned.Store(0)
 	delayed.Store(0)
 	duplicated.Store(0)
 }
@@ -292,7 +303,7 @@ func SetSeed(seed int64) {
 	mutate(func(s *state) {
 		s.seed = seed
 		for k, p := range s.links {
-			s.links[k] = &linkPlan{faults: p.faults, seq: new(atomic.Uint64)}
+			s.links[k] = &linkPlan{faults: p.faults, seq: new(atomic.Uint64), order: new(deliveryOrder)}
 		}
 	})
 }
@@ -342,6 +353,7 @@ func Decide(shardID, from, to uint64) Action {
 	var a Action
 	if Drop(shardID, from, to) {
 		a.Drop = true
+		partitioned.Add(1)
 	} else if p, ok := s.links[link{from: from, to: to}]; ok {
 		a = p.decide(s.seed, from, to)
 	}
@@ -362,14 +374,16 @@ func Decide(shardID, from, to uint64) Action {
 // Injected returns the faults Decide applied since the last Heal.
 func Injected() Counters {
 	return Counters{
-		Dropped:    dropped.Load(),
-		Delayed:    delayed.Load(),
-		Duplicated: duplicated.Load(),
+		Dropped:     dropped.Load(),
+		Partitioned: partitioned.Load(),
+		Delayed:     delayed.Load(),
+		Duplicated:  duplicated.Load(),
 	}
 }
 
-// Delivered records that the transport released a copy of the message Decide
-// numbered seq on the link from->to. A zero seq (no plan on the link) and a
+// Delivered records that a copy of the message Decide numbered seq on the
+// link from->to entered the link's send queue; the transport reports copies
+// in the order the queue took them. A zero seq (no plan on the link) and a
 // link whose plan was cleared are ignored.
 func Delivered(from, to, seq uint64) {
 	if seq == 0 {
@@ -384,8 +398,8 @@ func Delivered(from, to, seq uint64) {
 	}
 }
 
-// Inversions returns how many copies the transport released on the link
-// from->to after a message sent later on that link had been released: the
+// Inversions returns how many copies entered the send queue of the link
+// from->to after a message sent later on that link had entered it: the
 // reordering the link's jitter caused, as delivered, not as planned. It is 0
 // for a link without a plan.
 func Inversions(from, to uint64) uint64 {
@@ -400,6 +414,33 @@ func Inversions(from, to uint64) uint64 {
 	p.order.mu.Lock()
 	defer p.order.mu.Unlock()
 	return p.order.inversions
+}
+
+// Hold records that the transport holds a copy back, on a timer, before it
+// enqueues it. Every Hold is matched by one Settle when the timer fires.
+func Hold() {
+	holds.Add(1)
+	held.Add(1)
+}
+
+// Settle records that the timer of a held copy fired, whether the transport
+// then enqueued the copy or discarded it.
+func Settle() {
+	held.Add(-1)
+}
+
+// Pending returns the number of held copies not yet settled. A caller that
+// has healed the network waits for it to reach zero: from then on no copy
+// decided under a fault plan can still reach a send queue.
+func Pending() int64 {
+	return held.Load()
+}
+
+// Holds returns the number of copies ever held. It never decreases and Heal
+// does not reset it, so a caller can tell whether any copy was held between
+// two reads.
+func Holds() uint64 {
+	return holds.Load()
 }
 
 // Draw salts keep the loss, duplicate and jitter draws of one message

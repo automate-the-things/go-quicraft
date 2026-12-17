@@ -1771,7 +1771,6 @@ func TestSend_DataQueueFull(t *testing.T) {
 	// Should not panic even if the queue is full.
 }
 
-
 // TestEnqueue_FullQueueReportsNotQueued fills a data send queue that cannot
 // drain and checks that enqueue then reports the message as not queued while
 // the transport runs: the netfault reorder count is taken only for messages
