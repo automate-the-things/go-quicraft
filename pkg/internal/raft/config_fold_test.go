@@ -111,6 +111,17 @@ func (lr *foldFuzzLogReader) Append(entries []proto.Entry) error {
 	return nil
 }
 
+// ApplySnapshot is a full restore: like the production reader, it drops every
+// stored entry, the suffix above the snapshot included, and the log restarts
+// at the snapshot's index.
+func (lr *foldFuzzLogReader) ApplySnapshot(ss proto.Snapshot) error {
+	if err := lr.testLogReader.ApplySnapshot(ss); err != nil {
+		return err
+	}
+	lr.entries = nil
+	return nil
+}
+
 // configFoldCase drives one follower through a fuzzed sequence of appends,
 // commits, replaced tails, read failures, restarts and snapshots, all through
 // the peer's own Handle, GetUpdate and Commit. The leader's log is modelled
@@ -308,6 +319,13 @@ func (c *configFoldCase) handle(msg proto.Message) bool {
 		}
 		if err := c.p.Commit(u); err != nil {
 			c.t.Fatalf("Commit: %v", err)
+		}
+		// A commit on a readable log folds the whole delivered batch.
+		if n := len(u.CommittedEntries); n > 0 && !c.lr.failing {
+			if end := u.CommittedEntries[n-1].Index; c.p.configFoldedThrough != end {
+				c.t.Fatalf("fold marker %d after a commit of a batch ending at %d on a readable log",
+					c.p.configFoldedThrough, end)
+			}
 		}
 	}
 	return true
