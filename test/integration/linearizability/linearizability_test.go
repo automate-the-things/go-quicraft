@@ -325,6 +325,30 @@ func requireServedSince(t *testing.T, r *opRecorder, mark int64, phase string) {
 	}
 }
 
+// requireServedWithin fails the test unless the cluster acknowledged at least
+// one write and one read that began after begin and returned by end, both
+// recorder marks, so the window has a boundary at each side.
+func requireServedWithin(t *testing.T, r *opRecorder, begin, end int64, phase string) {
+	t.Helper()
+	var writes, reads int
+	r.mu.Lock()
+	for _, op := range r.ops {
+		if op.callSeq <= begin || !op.determinate || op.endSeq == 0 || op.endSeq > end {
+			continue
+		}
+		if op.input.Op == "get" {
+			reads++
+		} else {
+			writes++
+		}
+	}
+	r.mu.Unlock()
+	t.Logf("acknowledged within the window after %s: writes=%d reads=%d", phase, writes, reads)
+	if writes == 0 || reads == 0 {
+		t.Fatalf("the cluster acknowledged writes=%d reads=%d within the window after %s; both must be above zero", writes, reads, phase)
+	}
+}
+
 // begin registers a call and returns its record. Every begin MUST be followed
 // by exactly one finish or indeterminate.
 func (r *opRecorder) begin(clientID int, input kvInput) *opRecord {

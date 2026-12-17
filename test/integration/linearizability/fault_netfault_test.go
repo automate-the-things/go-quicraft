@@ -330,7 +330,7 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		c.hostsMu.RUnlock()
 		rest := otherNodes(nodes, []int{idx})
 		end := w.phase(fmt.Sprintf("isolation round %d of node[%d]", round, idx), []int{idx}, rest)
-		dropped := netfault.Injected().Dropped
+		dropped := netfault.Injected().Partitioned
 		netfault.Isolate(replica)
 		requireInstalled(t)
 		requireCut(t, shardID, []int{idx}, rest)
@@ -345,16 +345,16 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		if rest := hold - time.Since(start); rest > 0 {
 			sleepFor(rest)
 		}
-		roundDropped := netfault.Injected().Dropped - dropped
+		roundDropped := netfault.Injected().Partitioned - dropped
+		// The baseline is taken while the follower is still cut off, so a
+		// recovery the rejoin starts at once is counted. The transport drops
+		// every snapshot to a cut follower, so none can begin before it.
+		before := recoveries.mark()
 		netfault.Rejoin(replica)
 		end()
 		if roundDropped == 0 {
-			t.Fatalf("round %d: netfault dropped no message while node[%d] was isolated", round, idx)
+			t.Fatalf("round %d: the isolation of node[%d] dropped no message", round, idx)
 		}
-		// Only a recovery that starts after the rejoin counts: the transport
-		// drops every snapshot to a cut follower, so one begun before the
-		// rejoin would mean the isolation leaked.
-		before := recoveries.mark()
 		t.Logf("round %d: rejoined node[%d] after %v; %d messages dropped in the round", round, idx, time.Since(start), roundDropped)
 
 		caughtUp := func() bool {
@@ -413,10 +413,6 @@ func sleepFor(d time.Duration) {
 // fault is over.
 const faultObserveWindow = 3 * time.Second
 
-// faultDrain is how long stop waits after clearing the fault plans before it
-// opens the observation window: longer than any delay plus jitter a case
-// draws, so every copy a plan delayed has been released by then.
-const faultDrain = 200 * time.Millisecond
 
 // cutMargin is how far, in applied entries, the side of a cut that holds a
 // quorum must run past everything applied when the cut went in before the
@@ -729,14 +725,26 @@ func (w *faultWorkload) stop(minRun time.Duration, linkFaults bool) {
 	if got := netfault.BlockedCount(); got != 0 {
 		w.t.Fatalf("netfault.BlockedCount() = %d after Heal: a fault plan survived", got)
 	}
-	sleepFor(faultDrain)
+	// The window opens only once no copy decided under a fault plan is still
+	// on a timer: after that no faulted copy can reach a send queue.
+	waitForCondition(w.t, 30*time.Second, "every held copy settles", func() bool {
+		return netfault.Pending() == 0
+	})
+	holds := netfault.Holds()
 	observed := w.recorder.mark()
 	sleepFor(faultObserveWindow)
-	w.halt()
-	w.t.Logf("clients ran %v", time.Since(w.start))
+	// The window closes at a recorder mark taken while the clients still
+	// run: only an operation that began after observed and returned by
+	// closed counts as served within it.
+	closed := w.recorder.mark()
+	if got := netfault.Holds(); got != holds || netfault.Pending() != 0 {
+		w.t.Errorf("netfault held %d copies during the observation window (%d pending)", got-holds, netfault.Pending())
+	}
 	if c := netfault.Injected(); c != (netfault.Counters{}) {
 		w.t.Errorf("netfault applied faults during the observation window: %+v", c)
 	}
+	w.halt()
+	w.t.Logf("clients ran %v", time.Since(w.start))
 
 	w.mu.Lock()
 	phases := w.phases
@@ -753,7 +761,7 @@ func (w *faultWorkload) stop(minRun time.Duration, linkFaults bool) {
 			}
 		}
 	}
-	requireServedSince(w.t, w.recorder, observed, "the faults were cleared")
+	requireServedWithin(w.t, w.recorder, observed, closed, "the faults were cleared")
 }
 
 // inFlight counts the operations in flight at some point of the window
@@ -834,7 +842,7 @@ func holdCut(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold
 	t.Helper()
 	requireCut(t, shardID, cut, rest)
 	start := time.Now()
-	dropped := netfault.Injected().Dropped
+	dropped := netfault.Injected().Partitioned
 	var base uint64
 	for _, i := range append(append([]int(nil), cut...), rest...) {
 		base = max(base, shardApplied(c, i, shardID))
@@ -856,8 +864,8 @@ func holdCut(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold
 				i, a, reached, base)
 		}
 	}
-	if got := netfault.Injected().Dropped; got == dropped {
-		t.Fatalf("netfault dropped no message while the cut stood")
+	if got := netfault.Injected().Partitioned; got == dropped {
+		t.Fatalf("the cut dropped no message while it stood")
 	}
 	t.Logf("cut %v | %v held %v: quorum side reached %d from %d", replicas(cut), replicas(rest), time.Since(start), reached, base)
 }
@@ -958,15 +966,14 @@ func TestFaults_Partitions(t *testing.T) {
 			from, toR := uint64(leader+1), uint64(to+1)
 			t.Logf("phase %d: block link %d->%d for %v", p, from, toR, ph.hold)
 			end := w.phase(fmt.Sprintf("%d: block link %d->%d", p, from, toR), []int{leader}, []int{to})
-			dropped := netfault.Injected().Dropped
+			dropped := netfault.Injected().Partitioned
 			netfault.BlockLink(from, toR)
 			requireInstalled(t)
 			if !netfault.Drop(shardID, from, toR) {
 				t.Fatalf("link %d->%d is not blocked", from, toR)
 			}
 			sleepFor(ph.hold)
-			// This case installs no link plans, so every drop is a cut's.
-			if netfault.Injected().Dropped == dropped {
+			if netfault.Injected().Partitioned == dropped {
 				t.Fatalf("netfault dropped no message on the blocked link %d->%d", from, toR)
 			}
 			netfault.HealLink(from, toR)
@@ -1240,6 +1247,9 @@ func TestFaults_AllAtOnce(t *testing.T) {
 	cluster.waitForClusterLeader(shardID, failoverTimeout)
 	end()
 
+	// The link jitter must have reordered a link's send queue, as in
+	// TestFaults_LossDelayReorder; numNodes+1 counts the added node.
+	requireInversion(t, numNodes+1)
 	w.stop(testDur, true)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/4))
 }
