@@ -16,7 +16,9 @@ package buildgates
 
 import (
 	"bufio"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -533,7 +535,7 @@ func TestNextWireCIScope(t *testing.T) {
 	for _, want := range []string{
 		"nextwire=true",
 		`git diff -z --name-only --no-renames "$BASE...$HEAD" > "$nw_files"`,
-		`tr '\0' '\n' < "$nw_files" | grep -qE "$NEXTWIRE_PATTERN" || nw_rc=$?`,
+		`grep -qzE "$NEXTWIRE_PATTERN" "$nw_files" || nw_rc=$?`,
 		`if [ "$nw_rc" -eq 1 ]; then nextwire=false; fi`,
 		`echo "nextwire=$nextwire"`,
 		"nextwire: ${{ steps.diff.outputs.nextwire }}",
@@ -547,6 +549,11 @@ func TestNextWireCIScope(t *testing.T) {
 	// A quoted name or a failed scan must not turn the selection off.
 	if bad := `grep -qE "$NEXTWIRE_PATTERN" || nextwire=false`; strings.Contains(body, bad) {
 		t.Errorf("%s turns nextwire off on any grep failure: %q", ciWorkflowPath, bad)
+	}
+	// The scan reads the file itself: in a pipeline grep's status alone is
+	// reported, so a failed producer would look like "no match".
+	if bad := `| grep -qE "$NEXTWIRE_PATTERN"`; strings.Contains(body, bad) {
+		t.Errorf("%s scans the diff names through a pipeline: %q", ciWorkflowPath, bad)
 	}
 
 	job := clusterproofJob(t, body)
@@ -588,5 +595,54 @@ func TestNextWireCIScope(t *testing.T) {
 	}
 	if !slices.Contains(strings.Split(strings.ReplaceAll(needs[1], " ", ""), ","), "nextwire") {
 		t.Errorf("release.yml's release job does not need nextwire: [%s]", needs[1])
+	}
+}
+
+// TestNextWireScanStatus runs ci.yml's scan, grep -qzE on the NUL-delimited
+// name file, and checks the status the selection reads: 0 on a match, 1 only
+// when the whole file was read and nothing matched, and another status (the
+// suite stays on) when the file cannot be read (#1516).
+func TestNextWireScanStatus(t *testing.T) {
+	if _, err := exec.LookPath("grep"); err != nil {
+		t.Skip("grep not on PATH")
+	}
+	raw, err := os.ReadFile(ciWorkflowPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", ciWorkflowPath, err)
+	}
+	m := regexp.MustCompile(`(?m)^  NEXTWIRE_PATTERN: '([^']+)'`).FindStringSubmatch(string(raw))
+	if m == nil {
+		t.Fatalf("%s sets no top-level NEXTWIRE_PATTERN", ciWorkflowPath)
+	}
+	status := func(path string) int {
+		err := exec.Command("grep", "-qzE", m[1], path).Run()
+		var ee *exec.ExitError
+		switch {
+		case err == nil:
+			return 0
+		case errors.As(err, &ee):
+			return ee.ExitCode()
+		default:
+			t.Fatalf("grep: %v", err)
+			return -1
+		}
+	}
+	write := func(names ...string) string {
+		p := filepath.Join(t.TempDir(), "names")
+		if err := os.WriteFile(p, []byte(strings.Join(names, "\x00")+"\x00"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	if got := status(write(nextwireOutsideFiles...)); got != 1 {
+		t.Errorf("scan of names all outside the scope: status %d, want 1", got)
+	}
+	for _, f := range nextwireScopeFiles {
+		if got := status(write(append(slices.Clone(nextwireOutsideFiles), f)...)); got != 0 {
+			t.Errorf("scan with %s among the names: status %d, want 0", f, got)
+		}
+	}
+	if got := status(filepath.Join(t.TempDir(), "missing")); got == 1 || got == 0 {
+		t.Errorf("scan of an unreadable name file: status %d, want neither 0 nor 1", got)
 	}
 }
