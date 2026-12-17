@@ -15,11 +15,15 @@
 package buildgates
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // runnerLabelsTests is the preflight step `Runner labels (ruling 633)`'s own
@@ -132,17 +136,46 @@ func TestRunnerTemplateScripts(t *testing.T) {
 		}
 		t.Skipf("python3 not found; %s needs it", script)
 	}
+	// ci-v186-tests.py's wiring checks read ci.yml with PyYAML, which not
+	// every host has; without it they read this JSON copy, parsed here from
+	// the same ci.yml (#1512), so they run on every host.
+	ciJSON := workflowJSON(t, ci)
 	for _, c := range cases {
 		t.Run(c[0], func(t *testing.T) {
 			// -B: ci-v185-tests.py and ci-v186-tests.py import ci_data.py; no
 			// __pycache__ is left in the checkout.
 			args := append([]string{"-I", "-B"}, c...)
-			out, err := exec.CommandContext(t.Context(), py, args...).CombinedOutput()
+			cmd := exec.CommandContext(t.Context(), py, args...)
+			cmd.Env = append(os.Environ(), "CI_WORKFLOW_JSON="+ciJSON)
+			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("%s: err %v, want exit 0; output:\n%s", c[0], err, out)
 			}
 		})
 	}
+}
+
+// workflowJSON parses the workflow at path and writes it as JSON to a file in
+// t's temporary directory, returning the file's path.
+func workflowJSON(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wf map[string]any
+	if err := yaml.Unmarshal(raw, &wf); err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	b, err := json.Marshal(wf)
+	if err != nil {
+		t.Fatalf("%s as JSON: %v", path, err)
+	}
+	out := filepath.Join(t.TempDir(), "ci.json")
+	if err := os.WriteFile(out, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 // TestTemplateHarnessJobRequiresPython3 pins ci.yml's template-harness job:
