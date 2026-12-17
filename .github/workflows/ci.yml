@@ -6023,8 +6023,10 @@ jobs:
           retention-days: 30
 
       # LOCAL (#1512): the two-build rolling-upgrade test (docs/SPEC.md
-      # rolling-upgrade-proof) on the clusterproof condition, whose pattern
-      # covers the transport, the wire types and the version switch. The old
+      # rolling-upgrade-proof) on the clusterproof condition, its selector
+      # widened to clusterproof or nextwire (#1537): the two patterns cover the
+      # transport, the wire types and the version switch, pkg/messagehandler.go
+      # and pkg/host.go (NEXTWIRE_PATTERN) included. The old
       # build is the newest v*-rc.* tag not at HEAD; the tags are fetched on
       # the runner. The checkout is shallow (fetch-depth 1), so the tag fetch
       # is too: build.sh needs only the tagged commit's tree. The old tree's
@@ -6033,11 +6035,11 @@ jobs:
       # blanks the variables in-toolchain-image.sh would pass through.
       - name: Fetch the release candidate tags
         id: upgrade-tags
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.clusterproof == 'true' }}
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && (needs.preflight.outputs.clusterproof == 'true' || needs.preflight.outputs.nextwire == 'true') }}
         run: git fetch --tags --force --quiet --depth=1 origin
       - name: make test-upgrade
         id: upgrade
-        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.clusterproof == 'true' }}
+        if: ${{ !cancelled() && env.TOOLCHAIN_IMAGE != '' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/deps-bump') && !github.event.pull_request.draft && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && (needs.preflight.outputs.clusterproof == 'true' || needs.preflight.outputs.nextwire == 'true') }}
         timeout-minutes: 30
         env:
           IN_IMAGE_NETWORK: bridge
