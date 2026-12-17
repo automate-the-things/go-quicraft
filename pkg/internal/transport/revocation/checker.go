@@ -848,9 +848,30 @@ func (c *Checker) readCRLFiles(fail func(error)) ([]crlFile, map[string][32]byte
 			}
 			continue
 		}
+		// The signature is checked here too, as soon as the file is read:
+		// a CRL no configured issuer signed fails the reload before a
+		// later file is read. acceptCRL checks it again under issuerMu,
+		// against the issuers the reload commits with.
+		c.checkCRLSignatures(path, crls, fail)
 		files = append(files, crlFile{path: path, hash: hash, crls: crls})
 	}
 	return files, hashes
+}
+
+// checkCRLSignatures fails the reload when no issuer certificate is
+// configured or when a CRL of the file at path verifies against none of
+// them. It takes no lock: the issuer sets are read atomically.
+func (c *Checker) checkCRLSignatures(path string, crls []*x509.RevocationList, fail func(error)) {
+	if len(c.issuerSet()) == 0 && len(c.retainedSet()) == 0 {
+		fail(&CRLSignatureError{Path: path, Err: ErrNoIssuerCertificate})
+		return
+	}
+	for _, crl := range crls {
+		if c.crlIssuerFor(crl) == nil {
+			fail(&CRLSignatureError{Path: path, Err: ErrCRLSignature})
+			return
+		}
+	}
 }
 
 // acceptCRL runs the issuer, scope and freshness checks on one CRL block of
@@ -1008,25 +1029,18 @@ func parseCRLs(data []byte) ([]*x509.RevocationList, error) {
 
 // decodeCRLSegment decodes the CRL block of segment, which runs from one
 // CRL begin line to the next. malformed is true when the begin line does
-// not frame one well-formed CRL block. A cut-off block with no line break
-// after it runs on into the block that follows: the file has failed
-// already, but the first marker after the cut that frames a CRL block is
-// still decoded, so a complete CRL behind a cut-off one keeps its
-// revocations. A marker counts at another place than a line start only
-// here, inside a segment that has already failed.
+// not frame one well-formed CRL block. A begin marker after a cut-off
+// block that does not start a line is text inside that block: the
+// complete CRL behind it is not taken.
 func decodeCRLSegment(segment []byte) (block *pem.Block, malformed bool) {
-	for {
-		b, _ := pem.Decode(segment)
-		if b != nil && b.Type == crlPEMType {
-			return b, malformed
-		}
-		malformed = true
-		i := bytes.Index(segment[len(crlPEMBegin):], crlPEMBegin)
-		if i < 0 {
-			return nil, true
-		}
-		segment = segment[len(crlPEMBegin)+i:]
+	// The segment runs from one begin line to the next, so any later
+	// begin marker in it does not start a line: it is text inside this
+	// block, never the start of another one.
+	b, _ := pem.Decode(segment)
+	if b != nil && b.Type == crlPEMType {
+		return b, false
 	}
+	return nil, true
 }
 
 // crlBeginLine returns the offset of the first CRL begin marker in data at
