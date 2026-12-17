@@ -7,4 +7,7 @@
   waiting to be saved (`ErrSnapshotPending`); the leader sends it again
   later. An append whose entries land on a log index whose term cannot be
   read is dropped without an answer instead of being treated as past the end
-  of the log.
+  of the log, and so is an append whose previous entry's term, inside the
+  log, cannot be read, instead of being rejected as a mismatch. The term at
+  the snapshot's index is read once, so a read that fails after one that
+  succeeded can no longer restore over a matching log.

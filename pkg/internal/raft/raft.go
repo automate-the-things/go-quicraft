@@ -3085,10 +3085,11 @@ func (r *raft) handleAppend(msg proto.Message) error {
 
 	lastIdx, ok, truncated, err := r.log.tryAppend(msg.LogIndex, msg.LogTerm, msg.Entries)
 	if err != nil {
-		// Conflict detection encountered a compacted or unavailable
-		// entry. Drop the message; the leader will retransmit or
-		// send a snapshot. This is safe because the leader tracks
-		// match/next per follower and will retry.
+		// The previous entry's term, or a term conflict detection
+		// needed, could not be read, or the batch is gapped. Drop the
+		// message; the leader will retransmit or send a snapshot. This
+		// is safe because the leader tracks match/next per follower and
+		// will retry.
 		return err
 	}
 	if ok {
@@ -3878,6 +3879,10 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 	//     restoring would drop entries this replica has already
 	//     acknowledged. By the time the leader resends, the pending snapshot
 	//     is saved and the matching branch applies.
+	//
+	// The term is read once. A second read could fail where the first
+	// succeeded, and a failed read must never reach the restore branch.
+	matches := false
 	if ss.Index <= r.log.lastIndex() {
 		t, err := r.log.term(ss.Index)
 		if err != nil {
@@ -3892,7 +3897,8 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 			)
 			return fmt.Errorf("%w: %w", ErrSnapshotLogUnreadable, err)
 		}
-		if t == ss.Term && r.log.pendingSnapshot() != nil {
+		matches = t == ss.Term
+		if matches && r.log.pendingSnapshot() != nil {
 			slog.Info("snapshot refused, another snapshot is waiting to be saved",
 				"shard", r.shardID,
 				"replica", r.replicaID,
@@ -3904,7 +3910,7 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 			return ErrSnapshotPending
 		}
 	}
-	if t, err := r.log.term(ss.Index); err == nil && t == ss.Term {
+	if matches {
 		// Log matches at snapshot point; advance commit AND the
 		// processed marker. The engine restores the state machine from
 		// the received snapshot (HandleSnapshot requests SM recovery for
@@ -3926,7 +3932,8 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 		r.log.commitTo(ss.Index)
 		r.log.appliedTo(ss.Index)
 	} else {
-		// Log does not match; discard and restore from snapshot.
+		// The log ends below the snapshot's index, or holds another term at
+		// it, read successfully; discard and restore from snapshot.
 		slog.Info("snapshot accepted, restoring from snapshot",
 			"shard", r.shardID,
 			"replica", r.replicaID,
