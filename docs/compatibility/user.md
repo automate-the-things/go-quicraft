@@ -26,25 +26,32 @@ are what they are is in [architecture.md](architecture.md).
 
 ## Upgrade path
 
-Before v1.0.0 there is none beyond wipe and re-sync. Nothing in the codebase
-migrates an old data directory, and legacy formats fail closed.
+Data directories written before v1.0.0-rc.1 are wiped and re-synced: nothing
+in the codebase migrates them, and their legacy formats fail closed.
 
-The wire format is exact-match: two binaries built from different pre-release
-commits may be mutually unreadable while both stamp the same version, so nothing
-refuses the skew for you. A rolling upgrade is therefore not supported, at any
-boundary: a new node and an old node never exchange traffic, so a node that
-starts on the new version cannot re-sync from peers still on the old one.
+From v1.0.0-rc.2, each candidate opens the data directories of the candidate
+before it, so an upgrade from the previous candidate keeps its data
+directories. A candidate that changes a disk layout reads the old one; no disk
+layout is changed in place from v1.0.0-rc.1.
 
-Every upgrade is a whole-cluster cold upgrade:
+Before v1.0.0-rc.1 the wire format was exact-match: two binaries built from
+different commits before it may be mutually unreadable while both stamp the
+same version, so nothing refuses the skew for you. A rolling upgrade between
+such builds is not supported: a new node and an old node never exchange
+traffic, so a node that starts on the new build cannot re-sync from peers
+still on the old one.
+
+A whole-cluster cold upgrade works at every boundary:
 
 1. If you need a restore point, export a snapshot per shard on the old version
    (see [Before upgrading](#before-upgrading)).
 2. Stop every node.
 3. Replace the binary on every node, and rebuild every consuming repository,
    from one commit.
-4. If the [notes by release](#upgrade-notes-by-release) say data directories
-   carry over, skip to step 6.
-5. If the target changes an on-disk format, wipe every node: delete its
+4. If the data directories were written by v1.0.0-rc.1 or a later candidate
+   and you upgrade to the candidate after it, they carry over (see also the
+   [notes by release](#upgrade-notes-by-release)): skip to step 6.
+5. If the data directories were written before v1.0.0-rc.1, wipe every node: delete its
    `WALDir` and `NodeHostDir` contents, including the `WALFORMAT` marker
    (segments left without it are refused with `ErrWALFormatMissing`). Keep the
    sealed root key unless the release notes list an encryption break. Then
@@ -59,7 +66,7 @@ Every upgrade is a whole-cluster cold upgrade:
 `waldb.Reencrypt` re-serialises every record for a barrier migration; it is not
 a format migration tool.
 
-From v1.0.0 the upgrade path is the acknowledged policy in
+From v1.0.0-rc.1 the wire upgrade path is the acknowledged policy in
 [architecture.md, From v1.0.0](architecture.md#from-v100); this page does not
 restate it. In short: a release that moves the wire version can be rolled
 out one node at a time from the release before it. Until every member of a
