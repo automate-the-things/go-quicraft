@@ -1166,14 +1166,7 @@ func (p *Peer) Handle(msg proto.Message) error {
 			// must change the membership again. The frontier the fold proved
 			// committed stays in staleConfigThrough, so no campaign runs until
 			// those entries are folded again.
-			if restored {
-				if p.configFoldedThrough > ss.Index && p.configFoldedThrough > p.staleConfigThrough {
-					p.staleConfigThrough = p.configFoldedThrough
-				}
-				p.configFoldedThrough = ss.Index
-			} else if ss.Index > p.configFoldedThrough {
-				p.configFoldedThrough = ss.Index
-			}
+			p.moveFoldMarkerToSnapshot(ss.Index, restored)
 			// Publish immutable snapshot for concurrent readers.
 			p.publishMembership()
 			// handleSnapshot refuses an over-cap membership before it can be
@@ -1198,6 +1191,25 @@ func (p *Peer) Handle(msg proto.Message) error {
 
 	p.syncLeaderID()
 	return err
+}
+
+// moveFoldMarkerToSnapshot moves the config fold marker to an adopted
+// snapshot's index. A full restore (restored) ties the marker to ssIndex
+// exactly, lowering it when a campaign folded past ssIndex; the frontier that
+// fold proved committed is kept in staleConfigThrough, so no campaign runs
+// until the resent entries are folded again. A log-matching install only ever
+// advances the marker.
+func (p *Peer) moveFoldMarkerToSnapshot(ssIndex uint64, restored bool) {
+	if !restored {
+		if ssIndex > p.configFoldedThrough {
+			p.configFoldedThrough = ssIndex
+		}
+		return
+	}
+	if p.configFoldedThrough > ssIndex && p.configFoldedThrough > p.staleConfigThrough {
+		p.staleConfigThrough = p.configFoldedThrough
+	}
+	p.configFoldedThrough = ssIndex
 }
 
 // Propose proposes new entries to the Raft log. The entries are wrapped
