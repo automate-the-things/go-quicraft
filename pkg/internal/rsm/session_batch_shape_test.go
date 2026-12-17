@@ -255,7 +255,41 @@ func checkRandomSessionLog(t testing.TB, seed int64) {
 		got := applyInShape(t, policy, log, []int{len(log)})
 		requireSameOutcome(t, log, want, got, fmt.Sprintf("seed %d policy %d one call", seed, pi))
 
+		failAt := uint64(2 + r.Intn(len(log)-1))
+		for shape := 0; shape < 3; shape++ {
+			cuts := randomCuts(r, len(log))
+			if shape == 0 {
+				cuts = []int{len(log)}
+			}
+			checkUpdateErrorPrefix(t, policy, log, cuts, failAt,
+				fmt.Sprintf("seed %d policy %d update error at %d shape %d", seed, pi, failAt, shape))
+		}
 	}
+}
+
+// checkUpdateErrorPrefix applies log in the given shape with an Update error
+// at failAt and checks that the replica holds exactly what applying its
+// recorded prefix one entry at a time holds: nothing past LastApplied has
+// touched the user state machine or the session table, and every entry up to
+// it has its one-at-a-time result.
+func checkUpdateErrorPrefix(t testing.TB, policy proto.SessionPolicy, log []proto.Entry, cuts []int, failAt uint64, label string) {
+	t.Helper()
+	got := applyUntilError(t, policy, log, cuts, failAt)
+	got.rsm.Close()
+	if got.failedCall == 0 {
+		// The entry at failAt never reached Update: it was a session entry
+		// answered without the user state machine.
+		if want := log[len(log)-1].Index; got.lastApplied != want {
+			t.Fatalf("%s: no Apply call failed, LastApplied = %d, want %d", label, got.lastApplied, want)
+		}
+	} else if got.lastApplied >= failAt || got.lastApplied+1 < got.failedCall {
+		t.Fatalf("%s: LastApplied = %d, failing call starts at %d", label, got.lastApplied, got.failedCall)
+	}
+	prefix := log[:got.lastApplied]
+	want := applyUntilError(t, policy, prefix, nil, 0)
+	want.rsm.Close()
+	got.results = got.results[:len(prefix)]
+	requireSameOutcome(t, prefix, want.shapeOutcome, got.shapeOutcome, label)
 }
 
 var errInjectedUpdate = errors.New("injected update error")
@@ -438,6 +472,62 @@ func TestSessionBatchShape_UpdateErrorKeepsAppliedIndex(t *testing.T) {
 		if n := fresh.Applies[string(e.Cmd)]; n != 1 {
 			t.Errorf("snapshot at index %d then replay: entry %d applied %d times, want 1", idx, e.Index, n)
 		}
+	}
+}
+
+// TestSessionBatchShape_UpdateErrorStopsSessionChanges: entries after an
+// entry whose Update fails leave the session table as it is when every entry
+// is its own call.
+func TestSessionBatchShape_UpdateErrorStopsSessionChanges(t *testing.T) {
+	const a, b, c, owner = 10, 20, 30, 7
+	withOwner := func(e proto.Entry) proto.Entry { e.OwnerID = owner; return e }
+	ownerPolicy := testPolicy(0, 0, 0)
+	ownerPolicy.MaxSessionsPerOwner = 1
+	cases := []struct {
+		name   string
+		policy proto.SessionPolicy
+		failAt uint64
+		cuts   []int
+		log    []proto.Entry
+	}{
+		{"owner slot", ownerPolicy, 3, []int{2, 3}, []proto.Entry{
+			registerEntry(1, a),
+			withOwner(registerEntry(2, b)),
+			sessionEntry(3, a, 1, 0),
+			unregisterEntry(4, b),
+			withOwner(registerEntry(5, c)),
+		}},
+		{"table full", testPolicy(2, 0, 0), 3, []int{2, 3}, []proto.Entry{
+			registerEntry(1, a),
+			registerEntry(2, b),
+			sessionEntry(3, a, 1, 0),
+			unregisterEntry(4, b),
+			registerEntry(5, c),
+		}},
+		{"cached retry", testPolicy(0, 0, 0), 4, []int{3, 2}, []proto.Entry{
+			registerEntry(1, a),
+			registerEntry(2, b),
+			sessionEntry(3, b, 1, 0),
+			sessionEntry(4, a, 1, 0),
+			sessionEntry(5, b, 1, 0),
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := applyUntilError(t, tc.policy, tc.log, nil, tc.failAt)
+			defer want.rsm.Close()
+			got := applyUntilError(t, tc.policy, tc.log, tc.cuts, tc.failAt)
+			defer got.rsm.Close()
+			if got.lastApplied != want.lastApplied {
+				t.Errorf("one call LastApplied = %d, one-at-a-time %d", got.lastApplied, want.lastApplied)
+			}
+			for _, id := range []uint64{b, c} {
+				if w, g := want.rsm.Sessions().IsRegistered(id), got.rsm.Sessions().IsRegistered(id); w != g {
+					t.Errorf("client %d registered = %v, one-at-a-time %v", id, g, w)
+				}
+			}
+			requireSameOutcome(t, tc.log, want.shapeOutcome, got.shapeOutcome, tc.name)
+		})
 	}
 }
 
