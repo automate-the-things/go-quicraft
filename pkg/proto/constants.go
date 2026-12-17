@@ -138,7 +138,9 @@ import (
 // ErrUnsupportedVersion.
 //
 // It was pinned at 1 for the pre-release period, and the pin ends at
-// v1.0.0-rc.1: from that release onward, every release whose diff changes the
+// v1.0.0-rc.1, under the format versioning rule in
+// docs/compatibility/architecture.md: from that release onward, every release
+// whose diff changes the
 // layout of any type reachable from MessageBatch or SnapshotChunk bumps it
 // and sets PreviousWireVersion to the value it replaced. The release gate
 // (TestWireLayoutGolden and scripts/check-wire-version.sh) fails a release

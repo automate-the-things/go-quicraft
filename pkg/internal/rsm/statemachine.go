@@ -256,6 +256,17 @@ type StateMachine struct {
 	// LOCK ORDER: readGuard, then applyMu, then streamGuard.
 	applyMu sync.Mutex
 
+	// applyAborted is set, under applyMu, when an Apply exits abnormally (a
+	// panic or runtime.Goexit out of the user state machine). The engine's
+	// panic recovery fails the shard but leaves its applied index and term
+	// at the previous batch, while every sub-batch flushed before the fault
+	// has already advanced LastApplied. A snapshot captured now would pair
+	// that newer index with the engine's older term, and across a term
+	// boundary persist an index-term pair no replica's log holds. So
+	// SaveSnapshotGated refuses with ErrApplyAborted until a successful
+	// RecoverFromSnapshot replaces the state with a trustworthy one.
+	applyAborted bool
+
 	// streamGuard blocks Close for as long as a snapshot is STREAMING, without
 	// blocking Apply.
 	//
@@ -285,6 +296,13 @@ type StateMachine struct {
 	// closure and would otherwise return stale data post-Close).
 	closed bool
 }
+
+// ErrApplyAborted is returned by SaveSnapshot and SaveSnapshotGated after an
+// Apply exited abnormally (a panic or runtime.Goexit out of the user state
+// machine) and before a successful RecoverFromSnapshot. The index this
+// replica has applied is then ahead of the index and term the engine
+// recorded, so a snapshot of it could carry the wrong Raft term.
+var ErrApplyAborted = errors.New("rsm: snapshot refused after an aborted apply")
 
 // NewStateMachine creates a managed state machine wrapper using the
 // given factory function. The factory must return one of StateMachine,
@@ -577,6 +595,27 @@ func (s *StateMachine) Apply(entries []proto.Entry, results []sm.Result) error {
 	// wait out an in-flight Apply rather than closing the SM under it.
 	s.lockApply()
 	defer s.unlockApply()
+
+	// An Apply that does not return — a panic or runtime.Goexit out of the
+	// user state machine's Update — leaves this replica's state unknown to
+	// the engine: the sub-batches flushed before the fault are in the user
+	// SM and LastApplied names them, but the engine's applied index and
+	// term still name the previous batch. Mark it so no snapshot pairs the
+	// two (see applyAborted). An Apply that returns, error or not, is
+	// settled by the engine from LastApplied and leaves the mark alone.
+	returned := false
+	defer func() {
+		if !returned {
+			s.applyAborted = true
+		}
+	}()
+	err := s.applyLocked(entries, results)
+	returned = true
+	return err
+}
+
+// applyLocked is the body of Apply, run with readGuard and applyMu held.
+func (s *StateMachine) applyLocked(entries []proto.Entry, results []sm.Result) error {
 	if s.closed {
 		return ErrClosed
 	}
@@ -1234,6 +1273,9 @@ func (s *StateMachine) SaveSnapshotGated(ctx context.Context, w io.Writer, stopp
 	if s.closed {
 		return ErrClosed
 	}
+	if s.applyAborted {
+		return ErrApplyAborted
+	}
 
 	// Check for cancellation before starting.
 	select {
@@ -1330,6 +1372,10 @@ func (s *StateMachine) RecoverFromSnapshot(ctx context.Context, r io.Reader, sto
 	}
 
 	s.sessions = staged
+	// The user state and the session table now both describe the
+	// snapshot's index, so a fault of an earlier Apply no longer taints a
+	// capture (see applyAborted).
+	s.applyAborted = false
 	return nil
 }
 

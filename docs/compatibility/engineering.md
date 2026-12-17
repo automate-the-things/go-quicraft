@@ -32,8 +32,10 @@ refused, not misparsed. There is no per-connection negotiation: a shard sends
 the version its membership committed, which moves only by the switch in
 [Rolling upgrade](#rolling-upgrade-what-v100-carries).
 
-Under the pinning policy a `BinVer` match does not mean two binaries agree on
-the bytes. A rolling upgrade across a pre-release layout change does not work
+Between releases a `BinVer` match does not mean two binaries agree on the
+bytes: the version moves only at a release
+([Format versioning](architecture.md#format-versioning)). A rolling upgrade
+across an unreleased layout change does not work
 and does not announce itself: nodes from different commits fail to decode each
 other's batches or, for a length-preserving change, disagree about what a field
 means. A message type one side does not know (`LeaderExec` and
@@ -280,6 +282,10 @@ sealed)` when only the root key is in hand.
 
 ## Rolling upgrade: what v1.0.0 carries
 
+Which formats may change before v1.0.0, and what a release candidate must read,
+is the rule in [Format versioning](architecture.md#format-versioning). This
+section is what a v1.0 node carries for the upgrade after it.
+
 [Architecture question 3](architecture.md#open-questions-for-the-owner) binds
 a rolling upgrade across one MINOR by a fixed window and a switch committed
 through the Raft log. A v1.0 node is the *old* side of the first such upgrade,
@@ -461,6 +467,7 @@ the owning package's `testdata/golden/`.
 | `snapshot.meta` | `engine.MarshalSnapshotMeta` | `engine.ParseSnapshotMeta` | `pkg/internal/engine/testdata/golden/snapshot-meta.bin` |
 | at-rest snapshot frame context (`QRSNAP1`) | `(*SnapshotAAD).Frame` | rebuilt by the reader and authenticated | `pkg/internal/engine/testdata/golden/snapshot-frame-aad.bin` |
 | exported artifact (`QRSNAP01` header, payload, `QRSNTRLR` trailer) | `marshalSnapshotArtifactHeader`, `snapshotArtifactTrailer.marshal` | `readSnapshotArtifactHeader`, `parseSnapshotArtifactTrailer` | `pkg/testdata/golden/export-artifact.bin` |
+| `NodeHostDir/host.identity` (`QRHOSTID`) | `marshalHostIdentity` | `parseHostIdentity`, read on every start by `checkHostIdentity` | `pkg/testdata/golden/host-identity.bin` |
 | barrier ciphertext frame (epoch, algorithm, nonce, ciphertext and tag) | `(*Barrier).encryptLocked` | `(*Barrier).decryptLocked` | `pkg/seal/testdata/golden/barrier-frame.bin` |
 | sealed root key ciphertext (salt, nonce, wrapped key and tag) | `(*SoftwareStrategy).sealedFromCipher` | `(*SoftwareStrategy).UnsealRootKey` | `pkg/seal/testdata/golden/sealed-root-key.bin` |
 | sealed state MAC (version 2) | `sealedStateMAC` | `verifySealedStateMAC` | `pkg/seal/testdata/golden/sealed-state-mac.bin` |
