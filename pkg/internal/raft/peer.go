@@ -258,11 +258,25 @@ type Peer struct {
 	// folds again once.
 	foldRequested atomic.Bool
 
-	// configFoldReadFailed is true while the fold's last read of the log
-	// failed and no later read has succeeded. A heartbeat folds again only
-	// then: a marker that merely trails the commit index until the next
-	// commit batch is not behind. Step worker only.
+	// configFoldReadFailed is set when a fold read of the log fails and
+	// cleared only when the fold marker reaches the fold target
+	// (configFoldTarget: processed while a batch is in flight, the commit
+	// index otherwise), so a good read that stops below it keeps it set. A
+	// heartbeat folds again only then. Step worker only.
 	configFoldReadFailed bool
+
+	// commitInFlight is true from a GetUpdate or GetPiggybackUpdate that
+	// hands out committed entries until the Commit that takes them advances
+	// processed, or until the engine drops the update before Commit
+	// (DiscardCommitInFlight, where it clears commitPending). The batch in
+	// flight starts at processed+1 and is folded by its own Commit. While it
+	// is set every fold path outside Commit (the heartbeat retry and the
+	// requested tick in retryConfigFold, the campaign resolver in
+	// resolveStaleStartupConfig) stops at processed; with it clear they fold
+	// to the commit index (configFoldTarget). The campaign resolver also
+	// checks the committed entries above processed read-only for a fault and
+	// refuses the campaign until the batch ends.
+	commitInFlight bool
 }
 
 // NewPeer creates a new Peer for the given shard configuration and log
@@ -645,17 +659,32 @@ func (p *Peer) RequestConfigFold() {
 	p.foldRequested.Store(true)
 }
 
-// retryConfigFold folds again up to the commit index when the fold marker is
-// below it, as the campaign gate does: one pass that stops at the first entry
-// it cannot read. Called from the step worker only, on a heartbeat after a
-// failed read (configFoldReadFailed) and on a requested Tick, so reads never overlap and a store that keeps failing costs
-// one read per heartbeat. A configuration fault found on the way is stored, so
-// the engine fails the shard.
+// DiscardCommitInFlight records that the update a GetUpdate or
+// GetPiggybackUpdate handed out will not reach Commit: the engine dropped it
+// (an unloaded or stopped incarnation, a failed save, a shutdown, a panic, a
+// sealed barrier). Its committed entries stay above processed and are offered
+// again by a later update. The engine calls it with node.raftMu held, where it
+// clears commitPending for that update.
+func (p *Peer) DiscardCommitInFlight() {
+	p.commitInFlight = false
+}
+
+// retryConfigFold folds again up to configFoldTarget, when the fold marker is
+// below it: one pass that stops at the first entry it cannot read. That is the
+// one rule on every fold path (this retry, the requested Tick, the campaign
+// gate): while a batch is in flight (commitInFlight) the fold stops at
+// log.processed, since the batch is folded by its own Commit; with nothing in
+// flight it folds to the commit index. Called from the step worker only,
+// on a heartbeat after a failed read (configFoldReadFailed) and on a
+// requested Tick, so reads never overlap and a store that keeps failing costs
+// one read per heartbeat. A configuration fault found on the way is stored,
+// so the engine fails the shard.
 func (p *Peer) retryConfigFold() {
-	if p.configFault != nil || p.configFoldedThrough >= p.r.log.committed {
+	to := p.configFoldTarget()
+	if p.configFault != nil || p.configFoldedThrough >= to {
 		return
 	}
-	if _, err := p.advanceConfigFold(p.r.log.committed, nil); err != nil {
+	if _, err := p.advanceConfigFold(to, nil); err != nil {
 		p.log().Error("configuration fold retry found a configuration fault",
 			"shard", p.shardID,
 			"replica", p.replicaID,
@@ -1670,6 +1699,7 @@ func (p *Peer) GetUpdate(moreEntriesToApply bool, lastApplied uint64) (proto.Upd
 		if len(committedEntries) > 0 {
 			update.CommittedEntries = committedEntries
 			update.SetCommittedEntriesPooled(pooled)
+			p.commitInFlight = true
 		}
 	}
 
@@ -1809,6 +1839,7 @@ func (p *Peer) GetPiggybackUpdate(lastApplied uint64) (proto.Update, error) {
 	if len(committedEntries) == 0 {
 		return proto.Update{}, nil
 	}
+	p.commitInFlight = true
 	hs := p.r.hardState()
 	if hs.Commit > saved {
 		hs.Commit = saved
@@ -1936,6 +1967,7 @@ func (p *Peer) Commit(update proto.Update) error {
 	if len(update.CommittedEntries) > 0 {
 		lastProcessed := update.CommittedEntries[len(update.CommittedEntries)-1].Index
 		p.r.log.appliedTo(lastProcessed)
+		p.commitInFlight = false
 
 		// Apply committed config changes to membership and sync raft
 		// remotes. This is THE point where membership takes effect
