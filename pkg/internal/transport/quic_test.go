@@ -1805,6 +1805,71 @@ func TestEnqueue_FullQueueReportsNotQueued(t *testing.T) {
 	t.Fatalf("enqueue reported all %d messages queued on a queue of %d that cannot drain", 4*defaultSendQueueLen, defaultSendQueueLen)
 }
 
+// TestNetFaultDeliver_ReportsEachMessageOnce checks that the copies of one
+// message report its send position once: a duplicate queued after a later
+// message must not read as a distinct message released out of send order.
+func TestNetFaultDeliver_ReportsEachMessageOnce(t *testing.T) {
+	handler := newTestHandler()
+	reg := registry.NewRegistry()
+	reg.Register(1, 2, "127.0.0.1:1")
+	tr, err := NewQUICTransport(Config{
+		ListenAddress: ":0",
+		DeploymentID:  42,
+		MTLSConfig:    testMTLSConfig(t),
+	}, handler, reg)
+	if err != nil {
+		t.Fatalf("NewQUICTransport failed: %v", err)
+	}
+	if err := tr.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer tr.Stop()
+
+	var mu sync.Mutex
+	reports := make(map[uint64]int)
+	prev := netFaultReport
+	netFaultReport = func(_, _ uint64, a netFaultAction) {
+		mu.Lock()
+		reports[a.Seq]++
+		mu.Unlock()
+	}
+	t.Cleanup(func() { netFaultReport = prev })
+	count := func(seq uint64) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return reports[seq]
+	}
+
+	msg := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2}
+	if !tr.netFaultDeliver("127.0.0.1:1", msg, netFaultAction{Duplicates: 2, Seq: 1}, false) {
+		t.Fatal("netFaultDeliver reported the transport stopped")
+	}
+	if got := count(1); got != 1 {
+		t.Fatalf("an undelayed message with two duplicates was reported %d times, want 1", got)
+	}
+
+	if !tr.netFaultDeliver("127.0.0.1:1", msg, netFaultAction{Delay: time.Millisecond, Duplicates: 2, Seq: 2}, false) {
+		t.Fatal("netFaultDeliver reported the transport stopped")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for count(2) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	// Every copy's timer fires within the delay; give the late ones time to
+	// report if they would.
+	time.Sleep(100 * time.Millisecond)
+	if got := count(2); got != 1 {
+		t.Fatalf("a delayed message with two duplicates was reported %d times, want 1", got)
+	}
+
+	if !tr.netFaultEnqueue("127.0.0.1:1", msg, netFaultAction{Seq: 3}, false, nil) {
+		t.Fatal("netFaultEnqueue reported the transport stopped")
+	}
+	if got := count(3); got != 1 {
+		t.Fatalf("a single message was reported %d times, want 1", got)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Stop edge cases (quic.go:384)
 // ---------------------------------------------------------------------------

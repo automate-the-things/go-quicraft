@@ -410,3 +410,50 @@ func TestHeldCopiesOutliveHeal(t *testing.T) {
 		t.Fatalf("Holds() advanced by %d, want 2", got)
 	}
 }
+
+// TestDecidedHoldsCountsDelayedCopies checks that Decide counts every delayed
+// copy it asks for, so a test can tell a decided copy from one already held,
+// and that Settled waits for those copies to be held and to settle.
+func TestDecidedHoldsCountsDelayedCopies(t *testing.T) {
+	reset(t)
+	SetSeed(1)
+	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond, Duplicate: 1})
+	SetLinkFaults(1, 3, LinkFaults{Duplicate: 1})
+	before := DecidedHolds()
+	a := Decide(1, 1, 2)
+	if a.Delay <= 0 || a.Duplicates != 1 {
+		t.Fatalf("Decide on a delayed, always duplicated link = %+v", a)
+	}
+	if got := DecidedHolds() - before; got != 2 {
+		t.Fatalf("DecidedHolds() advanced by %d after a delayed message with one duplicate, want 2", got)
+	}
+	if a := Decide(1, 1, 3); a.Delay != 0 {
+		t.Fatalf("Decide on an undelayed link = %+v", a)
+	}
+	if got := DecidedHolds() - before; got != 2 {
+		t.Fatalf("DecidedHolds() advanced by %d after an undelayed message, want 2", got)
+	}
+	Heal()
+	// Bring holds level with every delay decided so far in this process, so
+	// Settled reads only the copies below.
+	for Holds() < DecidedHolds() {
+		Hold()
+		Settle()
+	}
+	if !Settled() {
+		t.Fatalf("Settled() = false with every decided copy held and settled (%d pending)", Pending())
+	}
+	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond})
+	Decide(1, 1, 2)
+	if Settled() {
+		t.Fatal("Settled() = true with a decided copy not yet held")
+	}
+	Hold()
+	if Settled() {
+		t.Fatal("Settled() = true with a held copy still on its timer")
+	}
+	Settle()
+	if !Settled() {
+		t.Fatalf("Settled() = false after the decided copy was held and settled (%d pending)", Pending())
+	}
+}
