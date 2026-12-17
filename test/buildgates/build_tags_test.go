@@ -1,0 +1,313 @@
+// Copyright 2026 Jeremy Hahn
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package buildgates
+
+import (
+	"bufio"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+)
+
+var releaseWorkflowFile = filepath.Join(repoRoot, ".github", "workflows", "release.yml")
+
+// buildTagSkipDirs are the trees the tag gate does not scan, relative to the
+// root: separate modules with their own build, and the repository's own
+// metadata.
+var buildTagSkipDirs = []string{".git", "contrib", "test/performance"}
+
+var (
+	quicraftTagRe = regexp.MustCompile(`\bquicraft_[A-Za-z0-9_]+\b`)
+	makeVarDefRe  = regexp.MustCompile(`^(?:export\s+|override\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:::=|:=|\?=|\+=|=)\s*(.*)$`)
+	makeVarRefRe  = regexp.MustCompile(`\$[({]([A-Za-z_][A-Za-z0-9_]*)[)}]`)
+	tagsArgRe     = regexp.MustCompile(`-tags[= ]+(?:'([^']*)'|"([^"]*)"|([^\s'"]+))`)
+)
+
+// treeBuildTags returns every quicraft_* tag named in a //go:build line of a
+// Go file under root, outside buildTagSkipDirs and testdata, mapped to one
+// file that carries it.
+func treeBuildTags(root string) (map[string]string, error) {
+	tags := map[string]string{}
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if d.Name() == "testdata" || slices.Contains(buildTagSkipDirs, rel) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(p, ".go") {
+			return nil
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if strings.HasPrefix(line, "package ") {
+				break
+			}
+			expr, ok := strings.CutPrefix(line, "//go:build ")
+			if !ok {
+				continue
+			}
+			for _, tag := range quicraftTagRe.FindAllString(expr, -1) {
+				if _, seen := tags[tag]; !seen {
+					tags[tag] = rel
+				}
+			}
+		}
+		return sc.Err()
+	})
+	return tags, err
+}
+
+// makefileRunTags returns every tag a Makefile recipe passes to -tags, with
+// the recipe's variables expanded, so a tag reaches a recipe either as a
+// literal or through a variable such as FUZZ_TAGS or ERRFS_TAGS.
+func makefileRunTags(makefile string) (map[string]bool, error) {
+	raw, err := os.ReadFile(makefile)
+	if err != nil {
+		return nil, err
+	}
+	// Join continued lines; a recipe's continuation keeps its leading tab.
+	text := strings.ReplaceAll(string(raw), "\\\n", " ")
+	vars := map[string][]string{}
+	var recipes []string
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "\t") {
+			if l := strings.TrimSpace(line); l != "" && !strings.HasPrefix(l, "#") {
+				recipes = append(recipes, l)
+			}
+			continue
+		}
+		if m := makeVarDefRe.FindStringSubmatch(line); m != nil {
+			vars[m[1]] = append(vars[m[1]], m[2])
+		}
+	}
+	expand := func(s string) string {
+		for range 16 {
+			next := makeVarRefRe.ReplaceAllStringFunc(s, func(ref string) string {
+				return strings.Join(vars[makeVarRefRe.FindStringSubmatch(ref)[1]], " ")
+			})
+			if next == s {
+				break
+			}
+			s = next
+		}
+		return s
+	}
+	run := map[string]bool{}
+	for _, r := range recipes {
+		for _, m := range tagsArgRe.FindAllStringSubmatch(expand(r), -1) {
+			for _, tag := range strings.FieldsFunc(m[1]+m[2]+m[3], func(c rune) bool { return c == ' ' || c == ',' }) {
+				run[tag] = true
+			}
+		}
+	}
+	return run, nil
+}
+
+// untargetedBuildTags names every quicraft_* tag under root that no recipe
+// in root's Makefile runs, sorted, with a file carrying it.
+func untargetedBuildTags(root string) ([]string, error) {
+	tags, err := treeBuildTags(root)
+	if err != nil {
+		return nil, err
+	}
+	run, err := makefileRunTags(filepath.Join(root, "Makefile"))
+	if err != nil {
+		return nil, err
+	}
+	var missing []string
+	for tag, file := range tags {
+		if !run[tag] {
+			missing = append(missing, tag+" ("+file+")")
+		}
+	}
+	slices.Sort(missing)
+	return missing, nil
+}
+
+// TestEveryBuildTagIsRunByATarget fails when a quicraft_* build tag in the
+// tree has no Makefile recipe that runs it: a tagged test no target runs is
+// a test CI never runs (#1465).
+func TestEveryBuildTagIsRunByATarget(t *testing.T) {
+	missing, err := untargetedBuildTags(repoRoot)
+	if err != nil {
+		t.Fatalf("scan the tree: %v", err)
+	}
+	for _, m := range missing {
+		t.Errorf("build tag %s has no Makefile target that runs it with -tags", m)
+	}
+
+	// The gate catches a new tag with no target, and passes once a recipe
+	// runs it through a variable.
+	t.Run("FixtureTagWithoutTarget", func(t *testing.T) {
+		root := t.TempDir()
+		write := func(rel, body string) {
+			t.Helper()
+			p := filepath.Join(root, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write("pkg/a_test.go", "//go:build quicraft_newtag\n\npackage pkg\n")
+		write("contrib/x/b_test.go", "//go:build quicraft_contribonly\n\npackage x\n")
+		write("pkg/testdata/c.go", "//go:build quicraft_fixtureonly\n\npackage testdata\n")
+		write("Makefile", "GO ?= go\n\n.PHONY: test\ntest:\n\t$(GO) test -tags=quicraft_other ./...\n")
+
+		got, err := untargetedBuildTags(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"quicraft_newtag (pkg/a_test.go)"}; !slices.Equal(got, want) {
+			t.Fatalf("untargeted tags = %q, want %q", got, want)
+		}
+
+		write("Makefile", "GO ?= go\nNEW_TAGS := -tags=quicraft_newtag\nGONEW := $(GO) test $(NEW_TAGS)\n\n.PHONY: ci-new\nci-new:\n\t$(GONEW) \\\n\t\t./pkg/...\n")
+		if got, err := untargetedBuildTags(root); err != nil || len(got) != 0 {
+			t.Fatalf("with a target through a variable, untargeted tags = %q (err %v), want none", got, err)
+		}
+		write("Makefile", "ci-new:\n\tgo test -race -tags='integration quicraft_newtag' ./pkg/...\n")
+		if got, err := untargetedBuildTags(root); err != nil || len(got) != 0 {
+			t.Fatalf("with a literal target, untargeted tags = %q (err %v), want none", got, err)
+		}
+	})
+}
+
+// nextwireScopeFiles must select the mixed-version test on a pull request;
+// nextwireOutsideFiles must not.
+var (
+	nextwireScopeFiles = []string{
+		"pkg/internal/transport/conn.go",
+		"pkg/internal/transport/sub/x.go",
+		"pkg/proto/wire.go",
+		"pkg/wireswitch.go",
+		"pkg/wireswitch_test.go",
+		"pkg/wireswitch_nextwire_test.go",
+		"pkg/internal/raft/raft.go",
+	}
+	nextwireOutsideFiles = []string{"pkg/host.go", "docs/SPEC.md", "pkg/wireswitchx.go", "pkg/logdb/x.go", "README.md"}
+)
+
+// TestNextWireCIScope pins the wiring of the quicraft_nextwire test: the
+// Makefile target, the ci.yml path selection, step, failure report and CI
+// Gate skip, and the release gate (#1465).
+func TestNextWireCIScope(t *testing.T) {
+	mk, err := os.ReadFile(makefilePath)
+	if err != nil {
+		t.Fatalf("read %s: %v", makefilePath, err)
+	}
+	target := regexp.MustCompile(`(?m)^ci-nextwire:.*\n((?:\t.*\n)+)`).FindStringSubmatch(string(mk))
+	if target == nil {
+		t.Fatalf("Makefile has no ci-nextwire target")
+	}
+	for _, want := range []string{"-tags=quicraft_nextwire", "./pkg/", "-run '^TestNextWire_'", "-race"} {
+		if !strings.Contains(target[1], want) {
+			t.Errorf("ci-nextwire's recipe lacks %q", want)
+		}
+	}
+
+	raw, err := os.ReadFile(ciWorkflowPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", ciWorkflowPath, err)
+	}
+	body := string(raw)
+	m := regexp.MustCompile(`(?m)^  NEXTWIRE_PATTERN: '([^']+)'`).FindStringSubmatch(body)
+	if m == nil {
+		t.Fatalf("%s sets no top-level NEXTWIRE_PATTERN", ciWorkflowPath)
+	}
+	pattern := regexp.MustCompile(m[1])
+	for _, f := range nextwireScopeFiles {
+		if !pattern.MatchString(f) {
+			t.Errorf("NEXTWIRE_PATTERN %q does not match %s", m[1], f)
+		}
+	}
+	for _, f := range nextwireOutsideFiles {
+		if pattern.MatchString(f) {
+			t.Errorf("NEXTWIRE_PATTERN %q matches %s, outside the wire's scope", m[1], f)
+		}
+	}
+	for _, want := range []string{
+		"nextwire=true",
+		`grep -qE "$NEXTWIRE_PATTERN" || nextwire=false`,
+		`echo "nextwire=$nextwire"`,
+		"nextwire: ${{ steps.diff.outputs.nextwire }}",
+		"NEXTWIRE_SEL: ${{ needs.preflight.outputs.nextwire != 'false' }}",
+		`[ "${NEXTWIRE_SEL}" != true ]`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("%s lacks %q", ciWorkflowPath, want)
+		}
+	}
+
+	job := clusterproofJob(t, body)
+	for _, want := range []string{
+		"      - name: make ci-nextwire\n        id: nextwire\n",
+		`scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make ci-nextwire`,
+		"NEXTWIRE: ${{ steps.nextwire.outcome }}",
+		`[ "$NEXTWIRE" != failure ] || failed="$failed nextwire"`,
+	} {
+		if !strings.Contains(job, want) {
+			t.Errorf("toolchain-suites lacks %q", want)
+		}
+	}
+	step := regexp.MustCompile(`(?m)^        id: nextwire\n        if: \$\{\{ (.*) \}\}$`).FindStringSubmatch(job)
+	if step == nil {
+		t.Fatalf("the nextwire step has no if: line")
+	}
+	if !strings.Contains(step[1], "needs.preflight.outputs.nextwire == 'true'") || !strings.Contains(step[1], "ci:full") {
+		t.Errorf("the nextwire step's if: %q does not run on the nextwire selection or the full tier", step[1])
+	}
+
+	rel, err := os.ReadFile(releaseWorkflowFile)
+	if err != nil {
+		t.Fatalf("read %s: %v", releaseWorkflowFile, err)
+	}
+	rbody := string(rel)
+	nw := regexp.MustCompile(`(?m)^  nextwire:\n(?:(?:    |\n).*\n)*`).FindString(rbody)
+	if nw == "" {
+		t.Fatalf("%s has no nextwire job", releaseWorkflowFile)
+	}
+	for _, want := range []string{"    needs: validate\n", "run: make ci-nextwire"} {
+		if !strings.Contains(nw, want) {
+			t.Errorf("release.yml's nextwire job lacks %q", want)
+		}
+	}
+	needs := regexp.MustCompile(`(?m)^  release:\n(?:(?:    |\n).*\n)*?    needs: \[([^\]]*)\]`).FindStringSubmatch(rbody)
+	if needs == nil {
+		t.Fatalf("%s's release job has no needs list", releaseWorkflowFile)
+	}
+	if !slices.Contains(strings.Split(strings.ReplaceAll(needs[1], " ", ""), ","), "nextwire") {
+		t.Errorf("release.yml's release job does not need nextwire: [%s]", needs[1])
+	}
+}
