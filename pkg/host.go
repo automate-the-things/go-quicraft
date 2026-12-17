@@ -13404,6 +13404,7 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 			Vote:       state.Vote,
 			Commit:     state.Commit,
 			VoteWindow: state.VoteWindow,
+			LogHold:    state.LogHold,
 		})
 		// If ReadState returned a membership (from the latest snapshot
 		// in waldb), apply it. This is the same membership that

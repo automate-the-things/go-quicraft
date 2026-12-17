@@ -70,6 +70,10 @@ type State struct {
 	// VoteWindow is the vote window, in nanoseconds, this replica may still
 	// owe a leader's read lease. See proto.State.VoteWindow.
 	VoteWindow uint64
+	// LogHold is the log index this replica must reach before it may vote
+	// or campaign again: 0 for none, math.MaxUint64 when the index is not
+	// known yet. See proto.State.LogHold.
+	LogHold uint64
 }
 
 // Membership represents a Raft cluster membership configuration.

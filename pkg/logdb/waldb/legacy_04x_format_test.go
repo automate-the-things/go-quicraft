@@ -143,7 +143,7 @@ func TestRetiredSnapshotPayloadTypeRejected(t *testing.T) {
 // safety property the field exists to carry across a restart, so it must not
 // be read at all: the remedy is to wipe the directory and re-sync.
 func TestRetiredStatePayloadTypeRejected(t *testing.T) {
-	const legacyStateRecordSize = stateRecordSize - 8 // 40 bytes
+	const legacyStateRecordSize = stateRecordSizeRC2 - 8 // 40 bytes
 	payload := make([]byte, 1+legacyStateRecordSize)
 	// The LITERAL retired byte -- see the note in retiredEntryRecord.
 	payload[0] = 0x02
@@ -246,6 +246,7 @@ func TestPayloadTypesAreDistinct(t *testing.T) {
 	// what lets this test catch a live constant being pointed back at one.
 	types := map[string]byte{
 		"payloadTypeState":     payloadTypeState,
+		"payloadTypeStateRC2":  payloadTypeStateRC2,
 		"payloadTypeBootstrap": payloadTypeBootstrap,
 		"payloadTypeCompact":   payloadTypeCompact,
 		"payloadTypeEntries":   payloadTypeEntries,
@@ -424,7 +425,10 @@ func TestPayloadTypesAreThePublishedBytes(t *testing.T) {
 		// 0x02 was the 40-byte state record; the record gained VoteWindow and
 		// moved to 0x0d, retired below. WALs written before are refused with
 		// ErrUnknownPayloadType and re-synced from peers (pre-v1 rule).
-		{"payloadTypeState", payloadTypeState, 0x0d},
+		// rc.2 wrote 0x0d; it stays published and readable (as no log hold)
+		// beside 0x0f, the record that gained LogHold.
+		{"payloadTypeStateRC2", payloadTypeStateRC2, 0x0d},
+		{"payloadTypeState", payloadTypeState, 0x0f},
 		{"payloadTypeBootstrap", payloadTypeBootstrap, 0x04},
 		{"payloadTypeCompact", payloadTypeCompact, 0x05},
 		// 0x06 was the RemoveNode tombstone, retired above: a removal is kept
