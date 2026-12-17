@@ -159,7 +159,8 @@ func TestIsRevokedUnder_AuthorityKeyIdOnlyMatchFailsClosed(t *testing.T) {
 	if leaf.CheckSignatureFrom(f.root.cert) == nil {
 		t.Fatal("setup: leaf must not verify against the root")
 	}
-	rootCRL := writeCRLFile(t, t.TempDir(), "root.crl.pem", f.root.createCRL(t, noIssuerRevokedSerial))
+	// The root has no CRL loaded: a key-identifier-only match must not turn
+	// that into ErrNoCRLForIssuer, since the root does not verify the leaf.
 	rootOnly := []*x509.Certificate{f.root.cert}
 	for _, mode := range noIssuerCRLModes {
 		if mode == ModeBoth {
@@ -169,7 +170,7 @@ func TestIsRevokedUnder_AuthorityKeyIdOnlyMatchFailsClosed(t *testing.T) {
 		t.Run(string(mode), func(t *testing.T) {
 			c := NewChecker(Config{
 				Mode:     mode,
-				CRLPaths: []string{f.crlPath, rootCRL},
+				CRLPaths: []string{f.crlPath},
 			}, f.root.cert, f.intermediate.cert)
 			if err := c.ReloadCRLs(); err != nil {
 				t.Fatalf("ReloadCRLs: %v", err)
