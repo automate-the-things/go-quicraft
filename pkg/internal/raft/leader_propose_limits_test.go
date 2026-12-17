@@ -203,6 +203,30 @@ func TestLeaderPropose_InvalidEntryRefusedAlone(t *testing.T) {
 	}
 }
 
+// TestLeaderPropose_ConfigChangeTrailingBytesRefused pins (#1547) that the
+// payload-limit exemption covers a valid membership encoding only: a
+// config change whose Cmd carries bytes past the decoded change is refused
+// with ErrConfigChangeUnmarshal, local or follower-forwarded, and nothing is
+// appended.
+func TestLeaderPropose_ConfigChangeTrailingBytesRefused(t *testing.T) {
+	const limit = 63
+	for _, remote := range []bool{false, true} {
+		r := limitsLeader(t, limit, 0, config.NoCompression)
+		cmd := append(testConfigChangeCmd(4), bytes.Repeat([]byte("x"), 4096)...)
+		last := r.log.lastIndex()
+		err := r.step(limitsPropose(r, remote, []proto.Entry{{Key: 1, Type: proto.EntryConfigChange, Cmd: cmd}}))
+		if !errors.Is(err, ErrConfigChangeUnmarshal) {
+			t.Fatalf("remote=%v: step returned %v, want ErrConfigChangeUnmarshal", remote, err)
+		}
+		if got := r.log.lastIndex(); got != last {
+			t.Fatalf("remote=%v: lastIndex %d -> %d, want unchanged", remote, last, got)
+		}
+		if r.pendingConfigChange {
+			t.Fatalf("remote=%v: a refused config change armed pendingConfigChange", remote)
+		}
+	}
+}
+
 // TestLeaderPropose_ConfigChangeRefusedAlone pins (#1547) that a membership
 // change refused because another is pending is refused alone: in a batch of
 // an over-limit entry, a reserved-type entry, a valid write and a refused

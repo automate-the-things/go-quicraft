@@ -2742,11 +2742,25 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 // client nothing: it never produces bytes that do not decode.
 func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) error {
 	var cc proto.ConfigChange
-	if _, err := cc.UnmarshalFrom(cmd); err != nil {
+	n, err := cc.UnmarshalFrom(cmd)
+	if err != nil {
 		slog.Warn("rejected config change with an undecodable payload at propose time",
 			"shard", r.shardID,
 			"replica", r.replicaID,
 			"error", err,
+		)
+		return ErrConfigChangeUnmarshal
+	}
+	// The whole command must be the encoding. proposedEntryError exempts a
+	// membership change from the application payload limit because its
+	// fields are bounded, and Raft appends the entire Cmd: bytes past the
+	// decoded change would enter the log unchecked, up to the wire ceiling.
+	if n != len(cmd) {
+		slog.Warn("rejected config change with trailing bytes at propose time",
+			"shard", r.shardID,
+			"replica", r.replicaID,
+			"decoded", n,
+			"length", len(cmd),
 		)
 		return ErrConfigChangeUnmarshal
 	}
