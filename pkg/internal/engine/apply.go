@@ -763,8 +763,12 @@ func (w *applyWorker) runShardApply(ch <-chan *applyItem) {
 
 				// Decompress entry payloads before applying to the state
 				// machine. The maxSize limit prevents decompression bomb
-				// attacks from malicious entries in the log.
-				maxDecompressSize := int(node.cfg.MaxEntrySize)
+				// attacks from malicious entries in the log. The bound is
+				// the wire limit proto.MaxEntrySize, shared by every
+				// replica, never the local Config.MaxEntrySize: a replica
+				// configured smaller than the leader must still apply every
+				// entry the leader committed.
+				maxDecompressSize := int(proto.MaxEntrySize)
 				err := checkDecompressedSize(entries, maxDecompressSize)
 				if err == nil {
 					err = raft.DecompressEntries(entries, maxDecompressSize)
