@@ -128,6 +128,11 @@ func TestLogMemory_MatchesHeldEntries(t *testing.T) {
 // TestLogMemory_TotalSpansWALPartitions writes under shard IDs that waldb
 // places in different WAL partitions (shardID % 16), so TotalLogMemory must
 // sum every partition's figure, before and after the segments are replayed.
+//
+// This is a guard test for review finding P1 1 on PR #1485: the store was
+// already right (waldb's TotalLogMemory sums every partition), but the only
+// test kept both replicas on shard 7, one partition, so a total that read a
+// single partition would have passed. It passes before and after this slice.
 func TestLogMemory_TotalSpansWALPartitions(t *testing.T) {
 	type replica struct{ shardID, replicaID uint64 }
 	// 7, 8 and 13 fall in partitions 7, 8 and 13 of waldb's 16.
