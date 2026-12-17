@@ -269,10 +269,11 @@ type Peer struct {
 	// hands out committed entries until the Commit that takes them advances
 	// processed, or until the engine drops the update before Commit
 	// (DiscardCommitInFlight, where it clears commitPending). The batch in
-	// flight starts at processed+1. No fold path goes past processed whether
-	// it is set or not (retryConfigFold, resolveStaleStartupConfig): the batch
-	// is folded by its own Commit. The campaign gate reports it when it
-	// refuses a campaign whose voting set waits on that Commit.
+	// flight starts at processed+1 and is folded by its own Commit. The
+	// heartbeat retry and the requested tick (retryConfigFold) never fold past
+	// processed; the campaign resolver (resolveStaleStartupConfig) stops at
+	// processed while it is set, checks the committed entries above read-only
+	// for a fault, and refuses the campaign until the batch ends.
 	commitInFlight bool
 }
 
