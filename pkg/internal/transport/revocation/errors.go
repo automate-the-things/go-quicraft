@@ -121,6 +121,15 @@ var (
 	// future beyond the clock-skew allowance. A post-dated CRL proves
 	// nothing about the present, so the set is marked stale.
 	ErrCRLNotYetValid = errors.New("revocation: CRL ThisUpdate in the future; revocation status unknown")
+
+	// ErrCRLRemovalEntry is returned when a complete CRL carries an entry
+	// with the removeFromCRL reason, which RFC 5280 §5.3.1 permits only in
+	// a delta CRL. The CRL is malformed and refused.
+	ErrCRLRemovalEntry = errors.New("revocation: complete CRL carries a removeFromCRL entry")
+
+	// ErrCRLMalformedPEM is returned when a CRL file holds a CRL PEM block
+	// that does not decode (truncated framing, invalid base64).
+	ErrCRLMalformedPEM = errors.New("revocation: malformed CRL PEM block")
 )
 
 // OCSPStatusUnknownError is the typed error for an RFC 6960 "unknown"

@@ -405,16 +405,18 @@ func TestOCSPDelegatedResponderMustBeAuthorized(t *testing.T) {
 }
 
 // TestCRLScopeLimited_AddsNoRevocations pins that a CRL refused for its
-// scope (a delta CRL, an Issuing Distribution Point, an indirect entry)
-// contributes no entry to the live revoked set.
+// scope contributes no entry to the live revoked set beyond the
+// revocations attributable to its signer: a delta CRL's or a direct
+// partitioned CRL's entries are kept, an indirect entry's are not.
 func TestCRLScopeLimited_AddsNoRevocations(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		crlExts   []pkix.Extension
 		entryExts []pkix.Extension
+		want      int
 	}{
-		{name: "delta_crl_indicator", crlExts: []pkix.Extension{{Id: oidDeltaCRLIndicator, Value: []byte{0x02, 0x01, 0x01}}}},
-		{name: "issuing_distribution_point", crlExts: []pkix.Extension{{Id: oidIssuingDistributionPoint, Value: idpOnlyUserCerts}}},
+		{name: "delta_crl_indicator", crlExts: []pkix.Extension{{Id: oidDeltaCRLIndicator, Value: []byte{0x02, 0x01, 0x01}}}, want: 1},
+		{name: "issuing_distribution_point", crlExts: []pkix.Extension{{Id: oidIssuingDistributionPoint, Value: idpOnlyUserCerts}}, want: 1},
 		{name: "certificate_issuer_entry_extension", entryExts: []pkix.Extension{{Id: oidCertificateIssuer, Value: []byte{0x30, 0x00}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -426,8 +428,8 @@ func TestCRLScopeLimited_AddsNoRevocations(t *testing.T) {
 			if err := c.ReloadCRLs(); !errors.Is(err, ErrCRLScopeExtension) {
 				t.Fatalf("ReloadCRLs = %v, want ErrCRLScopeExtension", err)
 			}
-			if n := c.RevokedCount(); n != 0 {
-				t.Fatalf("RevokedCount = %d after a refused CRL, want 0", n)
+			if n := c.RevokedCount(); n != tc.want {
+				t.Fatalf("RevokedCount = %d after a refused CRL, want %d", n, tc.want)
 			}
 		})
 	}
@@ -457,13 +459,19 @@ func TestCRLRemoveFromCRLEntry_NeverRevokes(t *testing.T) {
 		t.Fatalf("create CRL: %v", err)
 	}
 	path := writeCRLFile(t, t.TempDir(), "ca.crl", pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: der}))
-	c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{path}}, ca.cert)
+	c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{path}, AllowSoftFail: true}, ca.cert)
 
-	if err := c.ReloadCRLs(); err != nil {
-		t.Fatalf("ReloadCRLs: %v", err)
+	// The entry is malformed in a complete CRL, which is refused; its
+	// other entries are still revocations.
+	if err := c.ReloadCRLs(); !errors.Is(err, ErrCRLRemovalEntry) {
+		t.Fatalf("ReloadCRLs = %v, want ErrCRLRemovalEntry", err)
 	}
-	requireVerdict(t, c, removed, false, nil)
-	requireVerdict(t, c, revoked, true, nil)
+	if r, _ := c.IsRevoked(removed); r {
+		t.Fatal("a removeFromCRL entry was taken as a revocation")
+	}
+	if r, err := c.IsRevoked(revoked); !r {
+		t.Fatalf("IsRevoked = (%v, %v), want the other entry kept", r, err)
+	}
 	if n := c.RevokedCount(); n != 1 {
 		t.Fatalf("RevokedCount = %d, want 1", n)
 	}
