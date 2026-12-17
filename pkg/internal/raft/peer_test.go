@@ -2916,14 +2916,14 @@ func TestPeer_IsMember_ConcurrentReadDuringConfigChange(t *testing.T) {
 		buf := make([]byte, cc.Size())
 		_, _ = cc.MarshalTo(buf)
 		entries := []proto.Entry{{
-			// Distinct, increasing index per change: membership.apply
-			// skips logIndex <= configChangeID as replay.
-			Index: p.r.log.lastIndex() + 1 + (i - 10),
+			// The next log index: each change is a new committed entry,
+			// and membership.apply skips logIndex <= configChangeID as replay.
+			Index: p.r.log.lastIndex() + 1,
 			Term:  p.r.term,
 			Type:  proto.EntryConfigChange,
 			Cmd:   buf,
 		}}
-		p.processConfigChanges(entries)
+		p.processConfigChanges(commitInLog(t, p, entries...))
 	}
 
 	close(done)
@@ -3313,7 +3313,7 @@ func TestPeer_processConfigChanges_UndecodableEntryFaultsTheShard(t *testing.T) 
 		{Index: 2, Term: 1, Type: proto.EntryConfigChange, Cmd: []byte{0xFF}},
 		{Index: 3, Term: 1, Type: proto.EntryConfigChange, Cmd: ccBuf},
 	}
-	err := p.processConfigChanges(entries)
+	err := p.processConfigChanges(commitInLog(t, p, entries...))
 	if !errors.Is(err, ErrCorruptConfigEntry) {
 		t.Fatalf("processConfigChanges returned %v, want ErrCorruptConfigEntry: an "+
 			"undecodable COMMITTED config entry must fault the shard, not be skipped",
@@ -3354,13 +3354,13 @@ func TestPeer_processConfigChanges_DeterministicRefusalIsStillIgnored(t *testing
 		Type: proto.AddNode, ReplicaID: 9, Address: "addr9",
 	})
 
-	if err := p.processConfigChanges([]proto.Entry{
-		{Index: 2, Term: 1, Type: proto.EntryConfigChange, Cmd: add7},
-		{Index: 3, Term: 1, Type: proto.EntryConfigChange, Cmd: remove7},
+	if err := p.processConfigChanges(commitInLog(t, p,
+		proto.Entry{Index: 2, Term: 1, Type: proto.EntryConfigChange, Cmd: add7},
+		proto.Entry{Index: 3, Term: 1, Type: proto.EntryConfigChange, Cmd: remove7},
 		// Refused: replica 7 carries a Removed tombstone now.
-		{Index: 4, Term: 1, Type: proto.EntryConfigChange, Cmd: add7},
-		{Index: 5, Term: 1, Type: proto.EntryConfigChange, Cmd: add9},
-	}); err != nil {
+		proto.Entry{Index: 4, Term: 1, Type: proto.EntryConfigChange, Cmd: add7},
+		proto.Entry{Index: 5, Term: 1, Type: proto.EntryConfigChange, Cmd: add9},
+	)); err != nil {
 		t.Fatalf("processConfigChanges returned %v for a deterministic apply "+
 			"refusal: only an undecodable payload may fault the shard", err)
 	}
