@@ -61,8 +61,8 @@ func limitsPropose(r *raft, remote bool, entries []proto.Entry) proto.Message {
 // TestLeaderPropose_PayloadLimit pins that the leader validates a proposal's
 // payload against min(MaxProposalPayloadSize, MaxEntrySize) (whichever are
 // set) before append, as the host validates a local proposal: an entry at the
-// limit is appended, an entry one byte over it is refused with
-// ErrEntryTooLarge and the whole batch leaves the log unchanged, local or
+// limit is appended, an entry one byte over it is refused alone with
+// ErrEntryTooLarge while its batch's other entries are appended, local or
 // follower-forwarded, with and without entry compression.
 func TestLeaderPropose_PayloadLimit(t *testing.T) {
 	cases := []struct {
@@ -81,21 +81,27 @@ func TestLeaderPropose_PayloadLimit(t *testing.T) {
 			for _, tc := range cases {
 				r := limitsLeader(t, tc.maxProposal, tc.maxEntry, ct)
 				last := r.log.lastIndex()
-				msgs := len(r.msgs)
 				over := bytes.Repeat([]byte("a"), tc.limit+1)
 				err := r.step(limitsPropose(r, remote, []proto.Entry{
-					{Type: proto.EntryNormal, Cmd: []byte("small")},
-					{Type: proto.EntryNormal, Cmd: over},
+					{Key: 1, Type: proto.EntryNormal, Cmd: []byte("small")},
+					{Key: 2, Type: proto.EntryNormal, Cmd: over},
 				}))
-				if !errors.Is(err, ErrEntryTooLarge) {
-					t.Fatalf("ct=%v remote=%v %s: step returned %v, want ErrEntryTooLarge", ct, remote, tc.name, err)
+				var refused *ProposalEntriesRefusedError
+				if !errors.As(err, &refused) || !errors.Is(err, ErrEntryTooLarge) {
+					t.Fatalf("ct=%v remote=%v %s: step returned %v, want a *ProposalEntriesRefusedError wrapping ErrEntryTooLarge", ct, remote, tc.name, err)
 				}
-				if got := r.log.lastIndex(); got != last {
-					t.Fatalf("ct=%v remote=%v %s: lastIndex %d -> %d on a refused batch", ct, remote, tc.name, last, got)
+				// The over-limit entry is refused alone; the small one is
+				// appended.
+				if len(refused.Refused) != 1 || refused.Refused[0].Entry.Key != 2 {
+					t.Fatalf("ct=%v remote=%v %s: refused %+v, want only key 2", ct, remote, tc.name, refused.Refused)
 				}
-				if len(r.msgs) != msgs {
-					t.Fatalf("ct=%v remote=%v %s: %d messages queued on a refused batch", ct, remote, tc.name, len(r.msgs)-msgs)
+				if got := r.log.lastIndex(); got != last+1 {
+					t.Fatalf("ct=%v remote=%v %s: lastIndex %d -> %d, want %d: only the over-limit entry is refused", ct, remote, tc.name, last, got, last+1)
 				}
+				if ents, eerr := r.log.entries(last+1, last+2, ^uint64(0)); eerr != nil || len(ents) != 1 || ents[0].Key != 1 {
+					t.Fatalf("ct=%v remote=%v %s: appended %+v (%v), want key 1", ct, remote, tc.name, ents, eerr)
+				}
+				last++
 
 				at := bytes.Repeat([]byte("a"), tc.limit)
 				if err := r.step(limitsPropose(r, remote, []proto.Entry{{Type: proto.EntryNormal, Cmd: at}})); err != nil {
@@ -147,7 +153,6 @@ func TestLeaderPropose_ConfigChangeNotHeldToPayloadLimit(t *testing.T) {
 		}
 	}
 }
-
 
 // TestLeaderPropose_InvalidEntryRefusedAlone pins that the leader refuses an
 // invalid entry alone: given a batch of three entries whose middle one carries

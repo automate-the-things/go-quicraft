@@ -52,11 +52,15 @@ func TestStepWorker_InvalidEntryRefusedAlone(t *testing.T) {
 			sw.processReady()
 			select {
 			case item := <-commitC:
+				if err := lr.Append(item.update.EntriesToSave); err != nil {
+					t.Fatalf("pipelined=%v: append: %v", pipelined, err)
+				}
 				if err := peer.Commit(item.update); err != nil {
 					t.Fatalf("pipelined=%v: commit: %v", pipelined, err)
 				}
 				for _, e := range item.update.CommittedEntries {
 					committed[e.Key] = true
+					node.lastApplied.Store(e.Index) // play the apply worker
 				}
 				node.commitPending.Store(false)
 			default:
