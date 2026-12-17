@@ -29,7 +29,7 @@ import (
 // when the per-shard limit is off.
 func TestLogMemoryLimits_ZeroNoLimitAndFloor(t *testing.T) {
 	if NoLimit != math.MaxUint64 {
-		t.Fatalf("NoLimit = %d, want math.MaxUint64", uint64(NoLimit))
+		t.Fatalf("NoLimit = %d, want math.MaxUint64", NoLimit)
 	}
 	if DefaultMaxInMemLogSize != 0 || DefaultMaxTotalInMemLogSize != 0 {
 		t.Fatalf("defaults must stay off in this slice: shard=%d host=%d",
