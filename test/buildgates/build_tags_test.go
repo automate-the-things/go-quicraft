@@ -466,8 +466,11 @@ var (
 		"pkg/wireswitch_test.go",
 		"pkg/wireswitch_nextwire_test.go",
 		"pkg/internal/raft/raft.go",
+		// The switch's inputs: peer advertisements and the window/retries.
+		"pkg/messagehandler.go",
+		"pkg/host.go",
 	}
-	nextwireOutsideFiles = []string{"pkg/host.go", "docs/SPEC.md", "pkg/wireswitchx.go", "pkg/logdb/x.go", "README.md"}
+	nextwireOutsideFiles = []string{"pkg/hostx.go", "pkg/host_test.go", "docs/SPEC.md", "pkg/wireswitchx.go", "pkg/logdb/x.go", "README.md"}
 )
 
 // TestNextWireCIScope pins the wiring of the quicraft_nextwire test: the
