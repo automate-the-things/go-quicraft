@@ -17,8 +17,10 @@ package revocation
 import (
 	"crypto/x509"
 	"encoding/pem"
+	"os"
 	"sync"
 	"testing"
+	"time"
 )
 
 // TestSetIssuers_ReplacesIssuerSet verifies SetIssuers replaces the whole issuer set.
@@ -149,9 +151,9 @@ func TestSetIssuers_EarlyCRLCheckSeesOneIssuerSnapshot(t *testing.T) {
 	ran := false
 	setIssuersPublishHook = func() {
 		ran = true
-		c.checkCRLSignatures("old.crl", []*x509.RevocationList{crl}, func(err error) {
+		if err := c.checkCRLSignatures("old.crl", []*x509.RevocationList{crl}); err != nil {
 			failures = append(failures, err)
-		})
+		}
 	}
 	t.Cleanup(func() { setIssuersPublishHook = nil })
 
@@ -164,10 +166,75 @@ func TestSetIssuers_EarlyCRLCheckSeesOneIssuerSnapshot(t *testing.T) {
 	}
 	failures = nil
 	setIssuersPublishHook = nil
-	c.checkCRLSignatures("old.crl", []*x509.RevocationList{crl}, func(err error) {
+	if err := c.checkCRLSignatures("old.crl", []*x509.RevocationList{crl}); err != nil {
 		failures = append(failures, err)
-	})
+	}
 	if len(failures) != 0 {
 		t.Fatalf("CRL signature check after the reload failed: %v", failures)
+	}
+}
+
+// TestCRLReload_SignerAddedDuringLaterReadCommits pins that an early
+// signature failure only marks the set stale: when an issuer update adds
+// the CRL's signer while a later file is being read, the reload verifies
+// every CRL under issuerMu against the issuers in effect at commit time,
+// commits, and leaves the set current.
+func TestCRLReload_SignerAddedDuringLaterReadCommits(t *testing.T) {
+	const revokedSerial = 0x41
+	ca := newTestCA(t)
+	other := newTestCA(t)
+	leaf := other.issueLeaf(t, revokedSerial)
+	dir := t.TempDir()
+	pathA := writeCRLFile(t, dir, "a.crl", ca.createCRL(t))
+	pathB := writeCRLFile(t, dir, "b.crl", ca.createCRL(t))
+	reading := make(chan struct{})
+	release := make(chan struct{})
+	var block bool
+	readCRL := func(path string) ([]byte, error) {
+		if block && path == pathB {
+			close(reading)
+			<-release
+		}
+		return os.ReadFile(path)
+	}
+	c := NewChecker(Config{Mode: ModeCRL, CRLPaths: []string{pathA, pathB}, ReadCRLFile: readCRL}, ca.cert)
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("first ReloadCRLs: %v", err)
+	}
+	if !crlCurrentNow(c) {
+		t.Fatal("set not current after a clean load")
+	}
+
+	// The first file now holds a CRL signed by a CA the checker does not
+	// trust yet; the read of the second one returns only once the test
+	// releases it.
+	writeCRLFile(t, dir, "a.crl", other.createCRL(t, revokedSerial))
+	block = true
+	done := make(chan error, 1)
+	go func() { done <- c.ReloadCRLs() }()
+
+	select {
+	case <-reading:
+	case err := <-done:
+		t.Fatalf("ReloadCRLs returned before reading the second file: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("ReloadCRLs never read the second file")
+	}
+	stillCurrent := crlCurrentNow(c)
+	// The CA bundle reload adds the signer while the second file is read.
+	c.SetIssuers(ca.cert, other.cert)
+	close(release)
+
+	if err := <-done; err != nil {
+		t.Fatalf("ReloadCRLs = %v, want nil once the signer is an issuer at commit", err)
+	}
+	if stillCurrent {
+		t.Fatal("the set stayed current while a later file was read after a bad signature")
+	}
+	if !crlCurrentNow(c) {
+		t.Fatal("the set is not current after the reload committed")
+	}
+	if revoked, err := c.IsRevoked(leaf); !revoked || err != nil {
+		t.Fatalf("IsRevoked = (%v, %v), want the added signer's revocation", revoked, err)
 	}
 }

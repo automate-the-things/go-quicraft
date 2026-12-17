@@ -866,30 +866,34 @@ func (c *Checker) readCRLFiles(fail func(error)) ([]crlFile, map[string][32]byte
 			continue
 		}
 		// The signature is checked here too, as soon as the file is read:
-		// a CRL no configured issuer signed fails the reload before a
-		// later file is read. acceptCRL checks it again under issuerMu,
-		// against the issuers the reload commits with.
-		c.checkCRLSignatures(path, crls, fail)
+		// under enforcement, a CRL no configured issuer signed marks the
+		// set stale before a later file is read. It does not fail the
+		// reload: an issuer update during a later read can add the
+		// signer, and acceptCRL decides under issuerMu, against the
+		// issuers the reload commits with, whether the CRL is refused.
+		if c.checkCRLSignatures(path, crls) != nil && c.cfg.enforcing() {
+			c.markCRLStale()
+		}
 		files = append(files, crlFile{path: path, hash: hash, crls: crls})
 	}
 	return files, hashes
 }
 
-// checkCRLSignatures fails the reload when no issuer certificate is
-// configured or when a CRL of the file at path verifies against none of
-// them. It takes no lock: the issuer sets are read atomically.
-func (c *Checker) checkCRLSignatures(path string, crls []*x509.RevocationList, fail func(error)) {
+// checkCRLSignatures reports a CRLSignatureError when no issuer
+// certificate is configured or when a CRL of the file at path verifies
+// against none of them. It takes no lock: the issuer sets are read
+// atomically.
+func (c *Checker) checkCRLSignatures(path string, crls []*x509.RevocationList) error {
 	sets := c.issuerSnapshot()
 	if sets.empty() {
-		fail(&CRLSignatureError{Path: path, Err: ErrNoIssuerCertificate})
-		return
+		return &CRLSignatureError{Path: path, Err: ErrNoIssuerCertificate}
 	}
 	for _, crl := range crls {
 		if sets.crlIssuer(crl) == nil {
-			fail(&CRLSignatureError{Path: path, Err: ErrCRLSignature})
-			return
+			return &CRLSignatureError{Path: path, Err: ErrCRLSignature}
 		}
 	}
+	return nil
 }
 
 // acceptCRL runs the issuer, scope and freshness checks on one CRL block of
