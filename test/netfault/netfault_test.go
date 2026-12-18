@@ -413,6 +413,27 @@ func TestReceivedCountsFirstDeliveryOfDistinctMessages(t *testing.T) {
 	}
 }
 
+// TestReceivedDuplicateDoesNotStandInForLaterEqualMessage sends A1, B2 and A3,
+// where A1 and A3 carry the same content and A1 is duplicated, and receives
+// A1, its duplicate, B2 and A3: every first delivery is in send order, so the
+// duplicate must not take A3's send position and make B2 look reordered.
+func TestReceivedDuplicateDoesNotStandInForLaterEqualMessage(t *testing.T) {
+	reset(t)
+	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond})
+	const keyA, keyB = 1, 2
+	a1, b2, a3 := Decide(1, 1, 2).Seq, Decide(1, 1, 2).Seq, Decide(1, 1, 2).Seq
+	Sent(1, 2, keyA, a1)
+	Sent(1, 2, keyB, b2)
+	Sent(1, 2, keyA, a3)
+	Received(1, 2, keyA) // A1
+	Received(1, 2, keyA) // the duplicate of A1
+	Received(1, 2, keyB) // B2
+	Received(1, 2, keyA) // A3
+	if got := Inversions(1, 2); got != 0 {
+		t.Fatalf("Inversions(1, 2) = %d for A1, dup A1, B2, A3 received in send order, want 0", got)
+	}
+}
+
 // TestPartitionedCountsOnlyCutDrops checks that random link loss is counted
 // as a drop and as a loss but not as a partition drop, and that a cut counts
 // as a drop and a partition drop but not as a loss.
