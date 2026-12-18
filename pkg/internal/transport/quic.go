@@ -356,6 +356,12 @@ type QUICTransport struct {
 	// which a concurrent retirement or idle prune can close that queue.
 	enqueueRaceHook func(addr string)
 
+	// enqueueOfferHook, when set (tests only), runs in tryEnqueue under
+	// sendQueuesMu (read) after the queue was found open and before the
+	// message is offered to it: the interval a concurrent retirement or idle
+	// prune must not be able to enter.
+	enqueueOfferHook func(addr string)
+
 	// frameWriteHook, when set (tests only), runs in sendFrame on the worker
 	// that writes a frame, after its stream is resolved and right before the
 	// frame is written: a test blocks it to hold a write in progress.
@@ -1676,6 +1682,9 @@ func (t *QUICTransport) tryEnqueue(addr string, msg proto.Message) (*sendQueue, 
 			// Retired or pruned since it was resolved: take a fresh queue.
 			t.sendQueuesMu.RUnlock()
 			continue
+		}
+		if t.enqueueOfferHook != nil {
+			t.enqueueOfferHook(addr)
 		}
 		select {
 		case ch <- msg:
