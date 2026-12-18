@@ -457,6 +457,8 @@ func TestTickSnapshotWaitNotArmed(t *testing.T) {
 // probe owes the retry, the first probe sent arms the timer and records the
 // last entry it carried, and only an answer covering that entry settles the
 // retry; an older answer moves match and leaves it running.
+//
+// TestRemoteSnapshotRetryTable is the specification of the snapshot-retry state machine: a change to this state machine changes a row and names it.
 func TestRemoteSnapshotRetryTable(t *testing.T) {
 	const wait = 4
 	inSnapshot := func(r *remote) {
@@ -475,9 +477,6 @@ func TestRemoteSnapshotRetryTable(t *testing.T) {
 	answer := func(index uint64) func(*remote) {
 		return func(r *remote) {
 			answers := r.answersSnapshotProbe(index)
-			if answers {
-				r.snapshotProbeAnswered()
-			}
 			r.update(index)
 			if answers {
 				r.respondedTo()
@@ -513,12 +512,14 @@ func TestRemoteSnapshotRetryTable(t *testing.T) {
 		{"answer covering the probe's entries", armed, answer(13), remoteReplicate, false, 0, 13},
 		{"answer to the checked entry only", armed, answer(10), remoteProbe, false, wait, 10},
 		{"answer older than the probe", armed, answer(8), remoteProbe, false, wait, 8},
-		{"owed answer at the checked entry", owed, answer(10), remoteReplicate, false, 0, 10},
+		// An answer at the checked entry that arrives before the first probe was sent does not settle the retry; it stays owed.
+		{"owed answer at the checked entry", owed, answer(10), remoteProbe, true, 0, 10},
 		{"owed answer older than the probe", owed, answer(8), remoteProbe, true, 0, 8},
 		{"probe from replicate owes nothing", func(r *remote) { r.becomeReplicate() },
 			func(r *remote) { r.becomeProbe() }, remoteProbe, false, 0, 0},
-		{"leaving probe clears the retry", armed,
-			func(r *remote) { r.becomeReplicate() }, remoteReplicate, false, 0, 0},
+		// The countdown keeps running after the peer leaves probe, until replication has passed the probed index.
+		{"leaving probe keeps the countdown", armed,
+			func(r *remote) { r.becomeReplicate() }, remoteReplicate, false, wait, 0},
 		{"a new snapshot clears the retry", armed,
 			func(r *remote) { r.becomeSnapshot(20, 2) }, remoteSnapshot, false, 0, 0},
 	}
