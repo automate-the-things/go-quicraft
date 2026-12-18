@@ -1494,6 +1494,12 @@ var netFaultReleaseCopy = netFaultRelease
 // a test replaces to see the identities sent.
 var netFaultSend = netFaultSent
 
+// netFaultSnapshotOpening, when set (tests only), runs in both snapshot send
+// paths of an integration build after the destination is resolved and before
+// the connection and the stream are had: a test blocks it to take a mark
+// while a stream is still opening.
+var netFaultSnapshotOpening func()
+
 // netFaultReceive is how netFaultObserver reports a received message:
 // netFaultReceived, which a test replaces to count the reports.
 var netFaultReceive = netFaultReceived
@@ -2477,6 +2483,9 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	if !bound {
 		return &DialError{Target: target, Err: &DialIdentityError{}}
 	}
+	if netFaultEnabled && netFaultSnapshotOpening != nil {
+		netFaultSnapshotOpening()
+	}
 	conn, err := t.getConnection(target, want)
 	if err != nil {
 		return err
@@ -2707,6 +2716,9 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 	want, bound := t.wantFor(meta.ShardID, meta.ReplicaID)
 	if !bound {
 		return &DialError{Target: target, Err: &DialIdentityError{}}
+	}
+	if netFaultEnabled && netFaultSnapshotOpening != nil {
+		netFaultSnapshotOpening()
 	}
 	conn, err := t.getConnection(target, want)
 	if err != nil {

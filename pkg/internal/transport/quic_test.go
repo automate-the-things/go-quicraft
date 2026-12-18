@@ -2978,6 +2978,82 @@ func TestNetFaultSnapshotStream_KeepsItsIdentityAcrossAMark(t *testing.T) {
 	}
 }
 
+// TestNetFaultSnapshotStream_IsNamedOnceItOpens takes a mark while a snapshot
+// stream is still having its connection and stream opened, on both send
+// paths: the stream is named only once it opens, so its delivery satisfies
+// SnapshotDeliveredAfter for that mark. A regression that named the stream
+// before opening it would exclude a snapshot opened and delivered after the
+// mark.
+func TestNetFaultSnapshotStream_IsNamedOnceItOpens(t *testing.T) {
+	t1, _, _, handler2, cleanup := transportPair(t, 42)
+	defer cleanup()
+	if !netFaultEnabled {
+		t.Skip("snapshot streams carry identities only in a quicraft_netfault build")
+	}
+	const replica = 2
+	chunksAt := func(index uint64) []proto.SnapshotChunk {
+		var chunks []proto.SnapshotChunk
+		_ = netFaultSnapshotChunks(index, 3, nil)(func(c proto.SnapshotChunk) error {
+			chunks = append(chunks, c)
+			return nil
+		})
+		return chunks
+	}
+	for _, tc := range []struct {
+		name  string
+		index uint64
+		send  func(index uint64) error
+	}{
+		{"SendSnapshot", 400, func(index uint64) error { return t1.SendSnapshot(chunksAt(index)) }},
+		{"SendSnapshotStreaming", 500, func(index uint64) error {
+			meta := SnapshotHeader{ShardID: 1, ReplicaID: replica, Index: index, Term: 10, ChunkCount: 3}
+			return t1.SendSnapshotStreaming(meta, netFaultSnapshotChunks(index, 3, nil))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opening := make(chan struct{})
+			proceed := make(chan struct{})
+			var once sync.Once
+			release := func() { once.Do(func() { close(proceed) }) }
+			netFaultSnapshotOpening = func() {
+				close(opening)
+				<-proceed
+			}
+			sent := make(chan error, 1)
+			joined := make(chan struct{})
+			go func() {
+				defer close(joined)
+				sent <- tc.send(tc.index)
+			}()
+			// Every exit releases the sender and joins it before the
+			// transport is stopped.
+			defer func() {
+				release()
+				<-joined
+				netFaultSnapshotOpening = nil
+			}()
+			select {
+			case <-opening:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the snapshot send never reached its stream opening")
+			}
+			mark := netfault.SnapshotMark()
+			release()
+			if err := <-sent; err != nil {
+				t.Fatalf("%s failed: %v", tc.name, err)
+			}
+			handler2.waitSnapshot(t, 10*time.Second)
+			deadline := time.Now().Add(10 * time.Second)
+			for !netfault.SnapshotDeliveredAfter(replica, mark) && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if !netfault.SnapshotDeliveredAfter(replica, mark) {
+				t.Fatal("a stream opened and delivered after the mark did not count as delivered after it")
+			}
+		})
+	}
+}
+
 // TestNetFaultSnapshotStream_RejectedTransferIsNotDelivered completes a
 // snapshot stream whose snapshot the receiver's handler rejects: the stream
 // must not count as delivered, so it cannot stand as recovery evidence.
