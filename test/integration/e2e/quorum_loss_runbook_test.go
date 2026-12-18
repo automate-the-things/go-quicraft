@@ -280,6 +280,14 @@ func runQuorumLossRunbook(t *testing.T, numSurvivors int, alreadyCovered, pendin
 	if err := restoreHost.StopShard(shardID); err != nil {
 		t.Fatalf("StopShard on the restore host: %v", err)
 	}
+	// The importing host reads the header of the artifact it is about to
+	// import and requires its index to cover B, before the restored replica
+	// starts and before step 6 deletes anything. Nothing the restored
+	// replica publishes (LastApplied, LeaderID) stands in for it: it may
+	// apply its own leader's empty entry before LeaderID is published.
+	if idx := runbookArtifactHeaderIndex(t, artifact.Bytes()); idx < boundary {
+		t.Fatalf("artifact header index %d to import does not cover the drained boundary %d", idx, boundary)
+	}
 	ctx, cancel = context.WithTimeout(context.Background(), defaultTimeout)
 	err = restoreHost.ImportSnapshot(ctx, shardID, bytes.NewReader(artifact.Bytes()),
 		quicraft.WithImportMembership(alone),
@@ -291,11 +299,6 @@ func runQuorumLossRunbook(t *testing.T, numSurvivors int, alreadyCovered, pendin
 
 	// Step 5: start it and check the data before anything else joins.
 	tracker := startRestore()
-	// Before step 6 deletes anything, the header index of the artifact
-	// imported here must cover the boundary.
-	if idx := runbookArtifactHeaderIndex(t, artifact.Bytes()); idx < boundary {
-		t.Fatalf("imported artifact header index %d does not cover the drained boundary %d", idx, boundary)
-	}
 	cluster.hostsMu.Lock()
 	cluster.trackers[restoreIdx] = tracker
 	cluster.hostsMu.Unlock()
