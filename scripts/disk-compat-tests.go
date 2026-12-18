@@ -99,7 +99,7 @@ func compatTests(dir, kept string) ([]string, error) {
 				return nil, err
 			}
 			if len(found) > 0 {
-				counts, open := reportedNames(fn.Name.Name, fn.Body, starters, testingTNames(fn))
+				counts, open := reportedNames(fn, starters)
 				for _, d := range found {
 					if why := ambiguousName(d.chain, counts, open); why != "" {
 						return nil, fmt.Errorf("%s, which reads %s, %s: go test may report another test under that name", d.full(), kept, why)
@@ -208,7 +208,7 @@ func literalName(arg ast.Expr) (string, bool) {
 }
 
 // reportedNames counts, by the full name package testing reports, every
-// subtest the test name starts anywhere in body, at every depth. The full
+// subtest the test fn starts anywhere in its body, at every depth. The full
 // name is the one form every name is compared in: the parent's full name, a
 // '/', and the subtest's name rewritten as testing reports it, so a name that
 // holds a '/' ("B/C") and a subtest nested under another ("B", then "C") count
@@ -216,63 +216,157 @@ func literalName(arg ast.Expr) (string, bool) {
 // inside a loop or a function literal can run more than once, so it counts
 // twice. open lists the full names of the tests that start a subtest whose
 // name is not a string literal, or whose body is not a function literal: any
-// name under those can be reported at run time. A call to a helper that can
-// start a subtest (see subtestStarters) is followed no further: the helper may
-// be handed the t of the test or of any test above the call, so it opens the
-// whole test name, and every subtest of it is then refused as ambiguous. A
-// call that is handed a *testing.T (a name in tNames) opens it the same way
-// when its function is not declared in the package: a local closure, a field,
-// a helper of another package or a call the name of which cannot be read may
-// start a subtest under whatever test it is handed.
-func reportedNames(name string, body *ast.BlockStmt, starters map[string]bool, tNames map[string]bool) (counts map[string]int, open []string) {
-	counts = map[string]int{name: 1}
-	var visit func(parent string, root ast.Node, repeated bool)
-	visit = func(parent string, root ast.Node, repeated bool) {
-		ast.Inspect(root, func(n ast.Node) bool {
-			if n == nil || n == root {
-				return true
-			}
-			switch n := n.(type) {
-			case *ast.ForStmt, *ast.RangeStmt, *ast.FuncLit:
-				visit(parent, n, true)
-				return false
-			case *ast.CallExpr:
-				if !isRunCall(n) {
-					starts, declared := starters[calleeName(n)]
-					if starts || (!declared && handsT(n, tNames)) {
-						open = append(open, name)
-					}
-					return true
-				}
-				visit(parent, n.Fun, repeated)
-				visit(parent, n.Args[0], repeated)
-				fn, isBody := n.Args[1].(*ast.FuncLit)
-				if !isBody {
-					visit(parent, n.Args[1], repeated)
-				}
-				sub, ok := literalName(n.Args[0])
-				if !ok {
-					open = append(open, parent)
-					return false
-				}
-				full := parent + "/" + subtestName(sub)
-				if repeated {
-					counts[full] += 2
-				} else {
-					counts[full]++
-				}
-				if isBody {
-					visit(full, fn.Body, repeated)
-				} else {
-					open = append(open, full)
-				}
-				return false
-			}
-			return true
-		})
+// name under those can be reported at run time.
+//
+// The nesting is read from the source, so the test name is opened whenever
+// the source may not match the test a subtest runs under:
+//   - a Run call whose receiver is not the *testing.T parameter of the body
+//     it is written in (an outer t, a field, a call or any other expression),
+//     or a Run call in a function literal that binds that name again;
+//   - a statement that assigns to a name bound to a *testing.T;
+//   - any use of the name of a helper that can start a subtest (see
+//     subtestStarters), called or handed on as a value: the helper may be
+//     handed the t of the test or of any test above the call;
+//   - a call handed a *testing.T whose function is not declared in the
+//     package: a local closure, a field, a helper of another package or a call
+//     the name of which cannot be read may start a subtest under whatever test
+//     it is handed.
+//
+// Every subtest of an opened test name is then refused as ambiguous.
+func reportedNames(fn *ast.FuncDecl, starters map[string]bool) (counts map[string]int, open []string) {
+	w := &nameWalker{
+		name:     fn.Name.Name,
+		starters: starters,
+		tNames:   testingTNames(fn),
+		counts:   map[string]int{fn.Name.Name: 1},
 	}
-	visit(name, body, false)
-	return counts, open
+	w.visit(w.name, tParam(fn.Type), fn.Body, false)
+	return w.counts, w.open
+}
+
+// nameWalker holds the state reportedNames builds while it walks one test.
+type nameWalker struct {
+	name     string
+	starters map[string]bool
+	tNames   map[string]bool
+	counts   map[string]int
+	open     []string
+}
+
+// visit walks root, written in the subtest parent, whose Run calls must use
+// the receiver recv. repeated says root can run more than once.
+func (w *nameWalker) visit(parent, recv string, root ast.Node, repeated bool) {
+	ast.Inspect(root, func(n ast.Node) bool {
+		if n == nil || n == root {
+			return true
+		}
+		if rebindsT(n, w.tNames) {
+			w.open = append(w.open, w.name)
+		}
+		switch n := n.(type) {
+		case *ast.ForStmt, *ast.RangeStmt:
+			w.visit(parent, recv, n, true)
+			return false
+		case *ast.FuncLit:
+			w.visit(parent, shadowed(recv, n.Type), n, true)
+			return false
+		case *ast.CallExpr:
+			if isRunCall(n) {
+				w.visitRun(parent, recv, n, repeated)
+				return false
+			}
+			if _, declared := w.starters[calleeName(n)]; !declared && handsT(n, w.tNames) {
+				w.open = append(w.open, w.name)
+			}
+		case *ast.Ident:
+			if w.starters[n.Name] {
+				w.open = append(w.open, w.name)
+			}
+		}
+		return true
+	})
+}
+
+// visitRun counts the subtest call starts in parent and walks its body.
+func (w *nameWalker) visitRun(parent, recv string, call *ast.CallExpr, repeated bool) {
+	sel := call.Fun.(*ast.SelectorExpr)
+	if id, ok := sel.X.(*ast.Ident); !ok || recv == "" || id.Name != recv {
+		w.open = append(w.open, w.name)
+	}
+	w.visit(parent, recv, sel.X, repeated)
+	w.visit(parent, recv, call.Args[0], repeated)
+	fn, isBody := call.Args[1].(*ast.FuncLit)
+	if !isBody {
+		w.visit(parent, recv, call.Args[1], repeated)
+	}
+	sub, ok := literalName(call.Args[0])
+	if !ok {
+		w.open = append(w.open, parent)
+		return
+	}
+	full := parent + "/" + subtestName(sub)
+	if repeated {
+		w.counts[full] += 2
+	} else {
+		w.counts[full]++
+	}
+	if isBody {
+		w.visit(full, tParam(fn.Type), fn.Body, repeated)
+	} else {
+		w.open = append(w.open, full)
+	}
+}
+
+// tParam returns the name of the first parameter of ft when it is a named
+// *testing.T or testing.TB, or "" when there is none or it is "_".
+func tParam(ft *ast.FuncType) string {
+	if ft.Params == nil || len(ft.Params.List) == 0 {
+		return ""
+	}
+	first := ft.Params.List[0]
+	if !isTestingT(first.Type) || len(first.Names) == 0 || first.Names[0].Name == "_" {
+		return ""
+	}
+	return first.Names[0].Name
+}
+
+// shadowed returns recv, or "" when ft binds a parameter of that name, so a
+// Run call on it in the function literal is not credited to the enclosing
+// subtest.
+func shadowed(recv string, ft *ast.FuncType) string {
+	if ft.Params == nil {
+		return recv
+	}
+	for _, field := range ft.Params.List {
+		for _, id := range field.Names {
+			if id.Name == recv {
+				return ""
+			}
+		}
+	}
+	return recv
+}
+
+// rebindsT reports whether n assigns to, or declares again, one of the names
+// in tNames: after it the name may hold the t of another test.
+func rebindsT(n ast.Node, tNames map[string]bool) bool {
+	var targets []ast.Expr
+	switch n := n.(type) {
+	case *ast.AssignStmt:
+		targets = n.Lhs
+	case *ast.RangeStmt:
+		targets = []ast.Expr{n.Key, n.Value}
+	case *ast.ValueSpec:
+		for _, id := range n.Names {
+			targets = append(targets, id)
+		}
+	}
+	for _, e := range targets {
+		if id, ok := e.(*ast.Ident); ok && tNames[id.Name] {
+			return true
+		}
+	}
+	return false
 }
 
 // ambiguousName says why the decoding test whose chain (the full names of
@@ -328,7 +422,9 @@ func calleeName(call *ast.CallExpr) string {
 
 // subtestStarters maps the names of the package's functions, methods and
 // package-level variables to whether they can start a subtest: their body,
-// function literals included, holds a t.Run call or a call to another of them.
+// function literals included, holds a t.Run call or uses the name of another
+// of them, called or as a value (an argument, an assigned value, a table
+// element or a method value), since a function handed a starter may call it.
 // A name declared in the package that starts none maps to false, so a name
 // missing from the map is not declared in the package.
 // Names are matched alone, without a receiver or package, so a name shared by
@@ -369,17 +465,28 @@ func subtestStarters(files []*ast.File) map[string]bool {
 				continue
 			}
 			for _, b := range nodes {
-				ast.Inspect(b, func(n ast.Node) bool {
-					if call, ok := n.(*ast.CallExpr); ok && (isRunCall(call) || starters[calleeName(call)]) {
-						starters[name] = true
-					}
-					return !starters[name]
-				})
+				starters[name] = starters[name] || startsSubtest(b, starters)
 			}
 			changed = changed || starters[name]
 		}
 	}
 	return starters
+}
+
+// startsSubtest reports whether b holds a t.Run call or uses the name of a
+// function in starters.
+func startsSubtest(b ast.Node, starters map[string]bool) bool {
+	found := false
+	ast.Inspect(b, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.CallExpr:
+			found = found || isRunCall(n)
+		case *ast.Ident:
+			found = found || starters[n.Name]
+		}
+		return !found
+	})
+	return found
 }
 
 // testingTNames returns the names fn and the function literals in it give a
