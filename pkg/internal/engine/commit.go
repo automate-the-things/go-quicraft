@@ -94,6 +94,11 @@ type commitWorker struct {
 	batch      []proto.Update
 	batchNodes []*Node // parallel slice: batchNodes[i] owns batch[i]
 
+	// batchSlot is one more than the index of the batch item processBatch is
+	// committing, 0 outside that call. A piggyback retires the slot itself
+	// (retireBatchSlot) once its hand-off succeeds, before user code runs.
+	batchSlot int
+
 	// batchUnpersisted reports that the current batch holds updates whose
 	// SaveState has not completed — from the moment the batch is gathered
 	// until SaveState succeeds or failBatchSaveState settles it. Its updates
@@ -567,7 +572,9 @@ func (w *commitWorker) processBatch() {
 	// committed index may be lower), violating the appliedTo
 	// invariant.
 	for i, u := range w.batch {
+		w.batchSlot = i + 1
 		stop := w.commitBatchItem(w.batchNodes[i], u)
+		w.batchSlot = 0
 		// The item reached its terminal hand-off — the apply worker owns it,
 		// or it was failed, skipped or released — so it is retired from the
 		// batch: a later abnormal exit must not touch its node, whose
@@ -1233,6 +1240,15 @@ func (w *commitWorker) requestReload(shardID uint64) {
 	}
 }
 
+// retireBatchSlot retires the batch item processBatch is committing, as
+// processBatch does once commitBatchItem returns: a later abnormal exit must
+// not touch its node. A no-op outside processBatch.
+func (w *commitWorker) retireBatchSlot() {
+	if i := w.batchSlot - 1; i >= 0 && i < len(w.batchNodes) {
+		w.batchNodes[i] = nil
+	}
+}
+
 // executePiggyback sends free messages, persists the commit index (hard state only, no entries), sends ordered responses and forwards entries to apply; false means shutdown.
 func (w *commitWorker) executePiggyback(node *Node, piggyback proto.Update) bool {
 	// Split messages: free-order may go immediately (they do not depend on
@@ -1367,6 +1383,13 @@ func (w *commitWorker) executePiggyback(node *Node, piggyback proto.Update) bool
 	ai.node = node
 	forwarded := w.forwardToApply(ai)
 	w.handoffNode, w.handoffUpdate = nil, proto.Update{}
+	if forwarded {
+		// The apply worker owns the update now and may finish it during the
+		// metric below, letting the step worker hand out a newer one. The
+		// slot is retired first, so an abnormal exit in user code does not
+		// reach this node in recovery and clear the newer update's flags.
+		w.retireBatchSlot()
+	}
 	// Observability after the hand-off: user code that exits abnormally
 	// here loses nothing.
 	if forwarded && w.metrics != nil {
