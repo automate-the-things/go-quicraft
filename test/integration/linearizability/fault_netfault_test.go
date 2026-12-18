@@ -1575,11 +1575,11 @@ func TestFaults_AllAtOnce(t *testing.T) {
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/4))
 }
 
-// TestRecoveryCounter_OldSnapshotIsNotEvidence checks that the snapshot
+// TestFaults_RecoveryCounter_OldSnapshotIsNotEvidence checks that the snapshot
 // evidence isolateUntilSnapshot waits for needs a recovery that began after
 // the mark AND installed a snapshot above the index the replica rejoined at:
 // a recovery from an older snapshot does not satisfy it.
-func TestRecoveryCounter_OldSnapshotIsNotEvidence(t *testing.T) {
+func TestFaults_RecoveryCounter_OldSnapshotIsNotEvidence(t *testing.T) {
 	const self, peer, serialMark = 3, 1, 10
 	var c recoveryCounter
 	early := c.begin()
@@ -1601,12 +1601,12 @@ func TestRecoveryCounter_OldSnapshotIsNotEvidence(t *testing.T) {
 	}
 }
 
-// TestRecoveryCounter_EarlierStreamIsNotEvidence checks that a recovery begun
+// TestFaults_RecoveryCounter_EarlierStreamIsNotEvidence checks that a recovery begun
 // after the mark from a newer snapshot still does not count when that
 // snapshot was created before the serial mark, so a stream opened before the
 // mark may have carried it (a snapshot received before the cut and recovered
 // late), nor when the recovering replica created the snapshot itself.
-func TestRecoveryCounter_EarlierStreamIsNotEvidence(t *testing.T) {
+func TestFaults_RecoveryCounter_EarlierStreamIsNotEvidence(t *testing.T) {
 	const self, peer, atEnd, serialMark = 3, 1, 100, 10
 	var c recoveryCounter
 	before := c.mark()
@@ -1624,11 +1624,11 @@ func TestRecoveryCounter_EarlierStreamIsNotEvidence(t *testing.T) {
 	}
 }
 
-// TestRecoveryCountingSM_SnapshotNamesItsCreator saves a snapshot on one
+// TestFaults_RecoveryCountingSM_SnapshotNamesItsCreator saves a snapshot on one
 // replica's counting machine and recovers it on another's: the recovery must
 // record the serial the save took, above a mark read before it, the creating
 // replica, and the wrapped machine's index and data.
-func TestRecoveryCountingSM_SnapshotNamesItsCreator(t *testing.T) {
+func TestFaults_RecoveryCountingSM_SnapshotNamesItsCreator(t *testing.T) {
 	ctx := context.Background()
 	src := &recoveryCountingSM{kvStateMachine: newKVStateMachine(1, 1), recoveries: new(recoveryCounter)}
 	cmd := encodeKVCmd(opPut, "k", "v")
