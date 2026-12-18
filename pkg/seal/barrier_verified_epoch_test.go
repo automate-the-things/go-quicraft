@@ -1020,12 +1020,12 @@ func TestBarrier_DelegatedUnsealAdoptsVerifiedGeneration(t *testing.T) {
 	}
 }
 
-// TestBarrier_StampSealedStateMAC_EpochBoundAndHook covers row S3. Stamping
-// authenticates whatever Epoch the caller's blob names, so StampSealedStateMAC
-// refuses one below the epoch this barrier has verified (a stamped rollback),
-// and StampSealedStateMACWithRootKey refuses epoch 0. A stamped blob reaches
+// TestBarrier_StampSealedStateMAC_UnboundedAndHook covers row S3 and #1702.
+// Stamping keeps its contract: neither StampSealedStateMAC nor
+// StampSealedStateMACWithRootKey bounds the blob's Epoch; SetSealedRootKey
+// enforces the floor when the blob is loaded. A stamped blob reaches
 // VerifiedEpochHook only through a later Unseal, never through the stamp.
-func TestBarrier_StampSealedStateMAC_EpochBoundAndHook(t *testing.T) {
+func TestBarrier_StampSealedStateMAC_UnboundedAndHook(t *testing.T) {
 	ctx := context.Background()
 	s := testStrategy(t)
 	defer s.Close()
@@ -1045,15 +1045,20 @@ func TestBarrier_StampSealedStateMAC_EpochBoundAndHook(t *testing.T) {
 		t.Fatalf("epoch after two rotations = %d, want 3", current.Epoch)
 	}
 
+	// The stamp is unbounded (#1702): a historical epoch is stamped, and the
+	// floor is enforced where the blob is loaded.
 	stale := cloneSealedRootKey(current)
 	stale.Epoch = 1
 	stale.KnownEpochs = []uint64{1}
 	stale.StateMAC = nil
-	if err := b.StampSealedStateMAC(ctx, stale); !errors.Is(err, ErrSealedEpochRollback) {
-		t.Fatalf("StampSealedStateMAC(epoch 1) on an epoch-3 barrier = %v, want ErrSealedEpochRollback", err)
+	if err := b.StampSealedStateMAC(ctx, stale); err != nil {
+		t.Fatalf("StampSealedStateMAC(epoch 1) on an epoch-3 barrier = %v, want nil", err)
 	}
-	if len(stale.StateMAC) != 0 {
-		t.Fatal("a refused stamp left a StateMAC on the blob")
+	if len(stale.StateMAC) == 0 {
+		t.Fatal("StampSealedStateMAC left no StateMAC on the blob")
+	}
+	if err := b.SetSealedRootKey(stale); !errors.Is(err, ErrSealedEpochRollback) {
+		t.Fatalf("SetSealedRootKey(stamped epoch 1) on an epoch-3 barrier = %v, want ErrSealedEpochRollback", err)
 	}
 
 	rootKey, err := b.RootKey(ctx)
@@ -1063,8 +1068,11 @@ func TestBarrier_StampSealedStateMAC_EpochBoundAndHook(t *testing.T) {
 	zero := cloneSealedRootKey(current)
 	zero.Epoch = 0
 	zero.StateMAC = nil
-	if err := StampSealedStateMACWithRootKey(rootKey, b.config.DeploymentID, zero); !errors.Is(err, ErrInvalidSealedEpoch) {
-		t.Fatalf("StampSealedStateMACWithRootKey(epoch 0) = %v, want ErrInvalidSealedEpoch", err)
+	if err := StampSealedStateMACWithRootKey(rootKey, b.config.DeploymentID, zero); err != nil {
+		t.Fatalf("StampSealedStateMACWithRootKey(epoch 0) = %v, want nil", err)
+	}
+	if err := MustNewBarrier(DefaultBarrierConfig(1)).SetSealedRootKey(zero); !errors.Is(err, ErrInvalidSealedEpoch) {
+		t.Fatalf("SetSealedRootKey(stamped epoch 0) = %v, want ErrInvalidSealedEpoch", err)
 	}
 
 	before := slices.Clone(rec.verified)

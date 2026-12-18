@@ -239,8 +239,7 @@ type BarrierConfig struct {
 
 	// MinEpoch is a floor on the epoch a persisted SealedRootKey may name.
 	// SetSealedRootKey rejects a blob whose Epoch is below it with
-	// ErrSealedEpochRollback, and so does StampSealedStateMAC. Within one
-	// process both also reject an Epoch below the highest epoch a root key has
+	// ErrSealedEpochRollback. Within one process it also rejects an Epoch below the highest epoch a root key has
 	// verified (Initialize, an Unseal whose root key authenticated the blob's
 	// StateMAC — even one that then fails, say on its load-generation claim —
 	// a durable Rotate, or a reload the unsealed barrier's root key checked);
