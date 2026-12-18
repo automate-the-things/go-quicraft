@@ -859,12 +859,6 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 	}
 
 	if len(chunks) > 0 {
-		// Report the completed stream before recovery takes it, so a test
-		// can tell a recovery from this stream from one opened earlier
-		// (integration builds only).
-		if netFaultEnabled {
-			netFaultSnapshotDelivered(hdr.From, hdr.ReplicaID, nfStream)
-		}
 		if err := sr.handler.HandleSnapshot(chunks, peer); err != nil {
 			n := len(chunks)
 			supervise.LogContained(func() {
@@ -872,6 +866,14 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 					"shard", hdr.ShardID, "replica", hdr.ReplicaID, "chunks", n, "error", err)
 			})
 		} else {
+			// Report the stream only once the handler accepted its
+			// snapshot, so a transfer the handler rejected is never
+			// counted as delivered (integration builds only). A test ties
+			// a recovery to the stream that supplied it by the snapshot
+			// itself, not by the order of this report and the recovery.
+			if netFaultEnabled {
+				netFaultSnapshotDelivered(hdr.From, hdr.ReplicaID, nfStream)
+			}
 			// The snapshot is handed off; its report is diagnostics,
 			// contained, then OnSnapshotReceived and the metric, each
 			// isolated so neither can end this receive goroutine.

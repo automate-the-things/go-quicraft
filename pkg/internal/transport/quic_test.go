@@ -2584,6 +2584,115 @@ func TestNetFaultChunkStream_RoundTrip(t *testing.T) {
 	}
 }
 
+// netFaultSnapshotChunks emits n chunks of a snapshot to replica 2 of shard
+// 1 at index, calling between after the first.
+func netFaultSnapshotChunks(index, n uint64, between func()) SnapshotChunkProducer {
+	return func(emit func(proto.SnapshotChunk) error) error {
+		for i := uint64(0); i < n; i++ {
+			if i == 1 && between != nil {
+				between()
+			}
+			chunk := proto.SnapshotChunk{
+				BinVer:     proto.WireVersion,
+				ShardID:    1,
+				ReplicaID:  2,
+				Index:      index,
+				Term:       10,
+				ChunkID:    i,
+				ChunkCount: n,
+				Data:       []byte("chunk-data"),
+			}
+			if err := emit(chunk); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
+// TestNetFaultSnapshotStream_KeepsItsIdentityAcrossAMark opens a snapshot
+// stream, pauses it after its first chunk, takes a mark, then completes it:
+// the stream was named when it opened, so its delivery must not satisfy
+// SnapshotDeliveredAfter for the mark, while a stream opened after the mark
+// must. A regression that named the stream late would credit the earlier
+// stream as recovery evidence.
+func TestNetFaultSnapshotStream_KeepsItsIdentityAcrossAMark(t *testing.T) {
+	t1, _, _, handler2, cleanup := transportPair(t, 42)
+	defer cleanup()
+	if !netFaultEnabled {
+		t.Skip("snapshot streams carry identities only in a quicraft_netfault build")
+	}
+	const replica = 2
+	opened := make(chan struct{})
+	resume := make(chan struct{})
+	sent := make(chan error, 1)
+	meta := SnapshotHeader{ShardID: 1, ReplicaID: replica, Index: 200, Term: 10, ChunkCount: 3}
+	go func() {
+		sent <- t1.SendSnapshotStreaming(meta, netFaultSnapshotChunks(200, 3, func() {
+			close(opened)
+			<-resume
+		}))
+	}()
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the snapshot stream never opened")
+	}
+	mark := netfault.SnapshotMark()
+	close(resume)
+	if err := <-sent; err != nil {
+		t.Fatalf("SendSnapshotStreaming (opened before the mark) failed: %v", err)
+	}
+	handler2.waitSnapshot(t, 10*time.Second)
+	if netfault.SnapshotDeliveredAfter(replica, mark) {
+		t.Fatal("a stream opened before the mark and completed after it counted as delivered after the mark")
+	}
+
+	meta.Index = 300
+	if err := t1.SendSnapshotStreaming(meta, netFaultSnapshotChunks(300, 3, nil)); err != nil {
+		t.Fatalf("SendSnapshotStreaming (opened after the mark) failed: %v", err)
+	}
+	handler2.waitSnapshot(t, 10*time.Second)
+	deadline := time.Now().Add(10 * time.Second)
+	for !netfault.SnapshotDeliveredAfter(replica, mark) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !netfault.SnapshotDeliveredAfter(replica, mark) {
+		t.Fatal("a stream opened after the mark and delivered did not count")
+	}
+}
+
+// TestNetFaultSnapshotStream_RejectedTransferIsNotDelivered completes a
+// snapshot stream whose snapshot the receiver's handler rejects: the stream
+// must not count as delivered, so it cannot stand as recovery evidence.
+func TestNetFaultSnapshotStream_RejectedTransferIsNotDelivered(t *testing.T) {
+	h1, h2 := newTestHandler(), newTestHandler()
+	h2.snapshotErr = errors.New("snapshot rejected")
+	t1, _, cleanup := transportPairWith(t, 42, h1, h2)
+	defer cleanup()
+	if !netFaultEnabled {
+		t.Skip("snapshot streams carry identities only in a quicraft_netfault build")
+	}
+	const replica = 2
+	mark := netfault.SnapshotMark()
+	meta := SnapshotHeader{ShardID: 1, ReplicaID: replica, Index: 200, Term: 10, ChunkCount: 3}
+	if err := t1.SendSnapshotStreaming(meta, netFaultSnapshotChunks(200, 3, nil)); err != nil {
+		t.Fatalf("SendSnapshotStreaming failed: %v", err)
+	}
+	if netfault.SnapshotMark() <= mark {
+		t.Fatal("the stream was never named")
+	}
+	// The receiver hands the snapshot on after the sender's last write; give
+	// a delivery reported regardless of the handler's answer time to show.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if netfault.SnapshotDeliveredAfter(replica, mark) {
+			t.Fatal("a transfer the handler rejected counted as delivered")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // TestNetFaultStandIns_NormalBuild checks that a normal build's stand-ins for
 // the injector decide nothing: no drop, the zero action, no stream identity.
 // In an integration build they forward to the injector, which its own
