@@ -3024,34 +3024,61 @@ func (b *Barrier) verifySealedStateMAC(rootKey []byte) error {
 	if b.sealed == nil {
 		return ErrNilSealedData
 	}
-	if len(b.sealed.StateMAC) == 0 {
-		slog.Error("quicraft/seal: unseal refused; sealed root key carries no metadata MAC",
-			"epoch", b.sealed.Epoch,
+	return b.verifyStateMACOf(rootKey, b.sealed, "unseal")
+}
+
+// verifyStateMACOf checks s's metadata tag against rootKey; op names the
+// refused operation in the log. See verifySealedStateMAC for why a blob with no
+// tag is refused. The caller must hold b.mu.
+func (b *Barrier) verifyStateMACOf(rootKey []byte, s *SealedRootKey, op string) error {
+	if len(s.StateMAC) == 0 {
+		slog.Error("quicraft/seal: sealed root key refused; it carries no metadata MAC",
+			"op", op,
+			"epoch", s.Epoch,
 			"deployment_id", b.config.DeploymentID,
 			"remedy", "wipe and reseal",
 		)
 		return ErrSealedStateUnauthenticated
 	}
-	want, err := sealedStateMAC(rootKey, b.config.DeploymentID, b.sealed)
+	want, err := sealedStateMAC(rootKey, b.config.DeploymentID, s)
 	if err != nil {
 		return err
 	}
-	if hmac.Equal(want, b.sealed.StateMAC) {
+	if hmac.Equal(want, s.StateMAC) {
 		return nil
 	}
 	// The read window is {sealedStateMACVersion, previousSealedStateMACVersion};
 	// the second tag is computed only once the two differ.
 	if previousSealedStateMACVersion != sealedStateMACVersion {
-		prev, prevErr := sealedStateMACAt(previousSealedStateMACVersion, rootKey, b.config.DeploymentID, b.sealed)
-		if prevErr == nil && hmac.Equal(prev, b.sealed.StateMAC) {
+		prev, prevErr := sealedStateMACAt(previousSealedStateMACVersion, rootKey, b.config.DeploymentID, s)
+		if prevErr == nil && hmac.Equal(prev, s.StateMAC) {
 			return nil
 		}
 	}
-	slog.Error("quicraft/seal: unseal refused; sealed root key metadata failed authentication",
-		"epoch", b.sealed.Epoch,
+	slog.Error("quicraft/seal: sealed root key refused; its metadata failed authentication",
+		"op", op,
+		"epoch", s.Epoch,
 		"deployment_id", b.config.DeploymentID,
 	)
 	return ErrSealedStateUnauthenticated
+}
+
+// verifyStateMACWithActiveRootKeyLocked is verifyStateMACOf under the root key
+// an unsealed barrier holds in its enclave. The caller must hold b.mu (write
+// lock) and the barrier must be unsealed with key material (not no-encryption
+// mode).
+func (b *Barrier) verifyStateMACWithActiveRootKeyLocked(s *SealedRootKey, op string) error {
+	if b.rootKey == nil {
+		return ErrNoRootKeyAvailable
+	}
+	rootBuf, err := b.rootKey.Open(context.Background())
+	if err != nil {
+		return err
+	}
+	defer releaseEnclave(rootBuf, "root key")
+	return rootBuf.WithBytes(func(root []byte) error {
+		return b.verifyStateMACOf(root, s, op)
+	})
 }
 
 // restampStateMACLocked recomputes s.StateMAC from a plaintext root key. It is
@@ -3201,6 +3228,13 @@ func StampSealedStateMACWithRootKey(rootKey []byte, deploymentID uint64, sealed 
 // so an unbounded set is a durable, passphrase-free denial of service against
 // every subsequent start.
 //
+// On an UNSEALED barrier (other than no-encryption mode) the blob's StateMAC is
+// verified under the active root key before anything is adopted, and a blob
+// that fails returns ErrSealedStateUnauthenticated with the barrier unchanged:
+// Rotate would otherwise build on, persist and report through
+// BarrierConfig.VerifiedEpochHook an epoch no root key ever checked. A sealed
+// barrier has no root key in hand; its next Unseal performs the check.
+//
 // The argument is COPIED. The barrier retains the copy and writes backoff state
 // into it, so an embedder may reuse or mutate its decode buffer afterwards
 // without silently changing the HKDF salt out from under every DEK derivation.
@@ -3333,6 +3367,18 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 			"deployment_id", b.config.DeploymentID,
 			"remedy", "set BarrierConfig.MinEpoch from the highest live epoch to refuse replayed state",
 		)
+	}
+
+	// An UNSEALED barrier adopts the replacement metadata live: Rotate then
+	// increments its Epoch, re-stamps it and reports the result through
+	// BarrierConfig.VerifiedEpochHook, so the epoch would reach the embedder's
+	// floor without any root key having checked it. Authenticate it under the
+	// active root key first, exactly as Unseal does for a sealed barrier. A
+	// no-encryption barrier holds no root key and its blob carries no MAC.
+	if b.state == barrierUnsealed && !b.plaintextMode {
+		if err := b.verifyStateMACWithActiveRootKeyLocked(sealed, "set_sealed_root_key"); err != nil {
+			return err
+		}
 	}
 
 	// Copy before retaining: b.salt would otherwise alias the caller's slice,
