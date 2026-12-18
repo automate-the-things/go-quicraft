@@ -370,7 +370,16 @@ floor past the genuine state, which the next restart then refuses. Never load a
 blob into an unsealed barrier: quiesce the shards it serves, `Seal` it, then
 `SetSealedRootKey` and `Unseal`, and resume the shards, or raise the record
 again, only once that `Unseal` succeeds; one that fails leaves the barrier
-sealed. `TestSealBeforeReloadVerifiesTheBlob` in
+sealed. A successful `Unseal` does not by itself mean the barrier can write:
+with the default invocation counter, `Unseal` of a loaded blob rotates to a
+fresh epoch, and when that rotation fails (no state persister, a persister
+error, or a known-epoch set already at `MaxKnownEpochs`), it seeds the count at
+its limit and still returns nil, so every encrypting write then fails with
+`ErrInvocationLimitExceeded` and a resumed shard can fail after its retries.
+Keep the shards paused until the barrier also has a write budget: check that
+`barrier.InvocationCounter()` is disabled or its `Count()` is below its
+`Limit()`; if it is not, fix the cause (for a full known-epoch set, call
+`PurgeEpochsBefore`) and `Rotate` before you resume. `TestSealBeforeReloadVerifiesTheBlob` in
 `pkg/seal/barrier_live_reload_floor_test.go` pins that order.
 The return value of your own `Rotate` call is the only epoch the code hands
 you for this. The host also rotates the `WithBarrier` barrier itself, at the
