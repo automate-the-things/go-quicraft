@@ -3259,6 +3259,12 @@ func (b *Barrier) restampStateMACFromEnclaveLocked(ctx context.Context, s *Seale
 // the MAC covers exactly those fields, so stamping first and editing after
 // produces a blob that fails its own authentication.
 //
+// The blob's Epoch must not be below the highest epoch this barrier has
+// verified, nor below BarrierConfig.MinEpoch: stamping it would authenticate a
+// rollback, and it returns ErrSealedEpochRollback (ErrInvalidSealedEpoch for
+// epoch 0). Stamping reports nothing to BarrierConfig.VerifiedEpochHook; the
+// stamped epoch reaches it only through a later Unseal of the blob.
+//
 // The barrier must be unsealed, because the root key is the MAC key. A
 // StrategyNone deployment keeps no root key and expects no MAC; calling this
 // on one returns ErrNoRootKeyAvailable rather than inventing an authenticator
@@ -3276,6 +3282,15 @@ func (b *Barrier) StampSealedStateMAC(ctx context.Context, sealed *SealedRootKey
 
 	if b.state != barrierUnsealed {
 		return ErrBarrierSealed
+	}
+	// The stamp makes the blob's Epoch authentic, so it gets the bound
+	// SetSealedRootKey applies to a reload: an Epoch below the highest one this
+	// barrier has verified (or below MinEpoch) would be a stamped rollback.
+	if sealed.Epoch == 0 {
+		return ErrInvalidSealedEpoch
+	}
+	if sealed.Epoch < max(b.config.MinEpoch, b.verifiedEpochFloor) {
+		return ErrSealedEpochRollback
 	}
 	return b.restampStateMACFromEnclaveLocked(ctx, sealed)
 }
@@ -3297,13 +3312,21 @@ func (b *Barrier) StampSealedStateMAC(ctx context.Context, sealed *SealedRootKey
 // cluster.
 //
 // The same ordering rule applies: stamp only once every covered field has its
-// final value. See StampSealedStateMAC for the full list.
+// final value. See StampSealedStateMAC for the full list. With no barrier
+// there is no verified epoch to bound the blob's Epoch by; only epoch 0 is
+// refused (ErrInvalidSealedEpoch), and the floor check falls to the
+// SetSealedRootKey that later loads the blob.
 func StampSealedStateMACWithRootKey(rootKey []byte, deploymentID uint64, sealed *SealedRootKey) error {
 	if sealed == nil {
 		return ErrNilSealedData
 	}
 	if len(rootKey) == 0 {
 		return ErrNoRootKeyAvailable
+	}
+	// No barrier, so no verified floor to compare against; epoch 0 is never
+	// legitimate (see SetSealedRootKey).
+	if sealed.Epoch == 0 {
+		return ErrInvalidSealedEpoch
 	}
 	mac, err := sealedStateMAC(rootKey, deploymentID, sealed)
 	if err != nil {
