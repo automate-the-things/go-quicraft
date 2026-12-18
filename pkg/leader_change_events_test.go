@@ -258,27 +258,31 @@ func pollAgreedLeader(ctx context.Context, every time.Duration, replicas []repli
 
 // pollLastUpdate polls every tick until each Host's most recent
 // OnLeaderUpdated (updates is in replica order) names leaderID at term. It
-// reports false when ctx ends first, or as soon as a Host's most recent
-// OnLeaderUpdated is above term: leadership moved on and the caller must
-// agree on the leader again rather than wait on this one. A Host whose most
-// recent OnLeaderUpdated reports another replica ID than its own is an error,
-// returned at once: no wait or retry may absorb it.
+// reports false when ctx ends first, or at the end of the first poll in
+// which a Host's most recent OnLeaderUpdated is above term: leadership moved
+// on and the caller must agree on the leader again rather than wait on this
+// one. A Host whose most recent OnLeaderUpdated reports another replica ID
+// than its own is an error, returned at once: every Host is checked in each
+// poll before a superseded term returns, and no wait or retry may absorb it.
 func pollLastUpdate(ctx context.Context, every time.Duration, updates []lastUpdateReader, leaderID, term uint64) (bool, error) {
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
-		seen := true
+		seen, superseded := true, false
 		for i, read := range updates {
 			info, ok := read()
 			if ok && info.ReplicaID != uint64(i+1) {
 				return false, fmt.Errorf("Host %d: most recent OnLeaderUpdated reports replica %d, want %d", i+1, info.ReplicaID, i+1)
 			}
 			if ok && info.Term > term {
-				return false, nil
+				superseded = true
 			}
 			if !ok || info.LeaderID != leaderID || info.Term != term {
 				seen = false
 			}
+		}
+		if superseded {
+			return false, nil
 		}
 		if seen {
 			return true, nil
