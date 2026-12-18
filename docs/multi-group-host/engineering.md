@@ -347,6 +347,20 @@ Procedure:
       - `host.IsSealed()` is false. A shard is held on a sealed write only
         while the host's barrier is sealed; unseal first.
 
+      These conditions are how a read knows its `DiagRaftState` copy is
+      fresh: no call reports when the copy was published, and a shard
+      publishes only while it is ticked. A failed shard stops publishing, so
+      its last copy can predate an entry that committed and then failed to
+      apply; `LastApplied` stays below that entry, `ApplyInFlight` returns
+      to 0, and the frozen `Committed` and `Processed` can agree with
+      `LastApplied` indefinitely on an obsolete boundary. So in each read,
+      take `ShardInfo(7)` after `DiagRaftState(7)` and `DiagShardGates(7)`:
+      a shard that failed before its copy was read then reports
+      `ShardError` in the same read. A replica that reads `ShardError` at
+      any point of step 2, before or after the export, yields no boundary.
+      `SyncRequestSnapshot` and `ExportSnapshot` can still succeed on a
+      failed shard; their success shows nothing about its boundary.
+
       What this cannot tell apart: no exported call reports one shard as
       held. `IsSealed` reports the host's barrier, so while it is true the
       check cannot tell a held shard from a drained one, and it is not
@@ -363,9 +377,10 @@ Procedure:
       returns `(0, nil)` when a snapshot already recorded covers the applied
       index and there is nothing to save: that is success, the export ships
       the recorded snapshot, and asking again returns `(0, nil)` again.
-   4. Export, then repeat the drain check of 2.2: if `Committed`, `Processed`
-      or `LastApplied` is no longer `B`, or `ApplyInFlight` is not 0, discard the
-      artifact and start over from 2.2.
+   4. Export, then repeat the drain check of 2.2, its `ShardError`, `Paused`
+      and `IsSealed` conditions included: if `Committed`, `Processed` or
+      `LastApplied` is no longer `B`, `ApplyInFlight` is not 0, or the shard
+      reads `ShardError`, discard the artifact and start over from 2.2.
    5. **Read the artifact's index from its header** and require it to be at
       least `B`. The header is laid out in `docs/snapshots/architecture.md`
       ("The portable export artifact"): an 8-byte magic, a `u32` version,
@@ -378,11 +393,23 @@ Procedure:
    Step 5 checks the artifact's header index against `B` again on the
    importing host before step 6 removes anything.
 
+   **When no boundary can be established, keep every survivor's data.** If
+   the exporter reads `ShardError`, never drains, or no artifact's header
+   index reaches `B`, stop the procedure: discard the artifact, import
+   nothing, run no `SyncRemoveData` and start no survivor under a new
+   replica ID. The survivors were only stopped; their logs and snapshots
+   are the only copy of the committed entries the artifact would lack.
+   Repair the failure (a failed shard is stopped and started again under
+   its old replica ID) and begin again from step 1.
+
    ```go
    // drainedBoundary reads DiagRaftState(7), DiagShardGates(7) and
    // ShardInfo(7) until Committed == Processed == LastApplied with no apply
    // in flight, the shard neither failed nor paused and the host not sealed,
-   // unchanged across several election timeouts, and returns it.
+   // unchanged across several election timeouts, and returns it. It reads
+   // ShardInfo(7) last in each read and returns an error once it reads
+   // ShardError: a failed replica yields no boundary, and its survivors'
+   // data is kept.
    boundary, err := drainedBoundary(host, 7)
    if err != nil {
        return err

@@ -376,8 +376,9 @@ func runbookAppendHost(t *testing.T, cluster *testCluster) int {
 // spaced runbookQuiescentInterval apart, several election timeouts in all,
 // has found it unchanged. DiagRaftState is published from the tick path only,
 // which skips a failed, seal-held or paused shard, so a read that finds the
-// shard failed (Health ShardError), paused or the host's barrier sealed does
-// not count towards the window.
+// shard paused or the host's barrier sealed does not count towards the
+// window, and a read that finds it failed (Health ShardError) fails the
+// test: a failed replica yields no boundary.
 func runbookDrainedBoundary(t *testing.T, h *quicraft.Host, shardID uint64) uint64 {
 	t.Helper()
 	b, obs, ok := runbookTryDrainedBoundary(h, shardID, failoverTimeout)
@@ -419,7 +420,13 @@ func runbookTryDrainedBoundary(h *quicraft.Host, shardID uint64, timeout time.Du
 		if err != nil {
 			return 0, fmt.Sprintf("ShardInfo: %v", err), false
 		}
-		ticked := info.Health != quicraft.ShardError && !info.Paused && !h.IsSealed()
+		if info.Health == quicraft.ShardError {
+			// A failed replica yields no boundary: its diagnostic copy can
+			// be frozen below an entry that committed and failed to apply.
+			return 0, fmt.Sprintf("shard failed (ShardError) at committed=%d processed=%d applied=%d",
+				raft.Committed, raft.Processed, info.LastApplied), false
+		}
+		ticked := !info.Paused && !h.IsSealed()
 		drained := ticked && raft.Committed != 0 &&
 			raft.Committed == raft.Processed && raft.Processed == info.LastApplied &&
 			gates.ApplyInFlight == 0
