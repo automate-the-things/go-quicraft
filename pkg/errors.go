@@ -1578,64 +1578,46 @@ func (e *ImportMembershipInvalidError) Is(target error) bool {
 	return target == ErrImportMembershipInvalid
 }
 
-// ErrImportRestartFromOneReplica is the sentinel for
-// *ImportRestartFromOneReplicaError.
-var ErrImportRestartFromOneReplica = errors.New(
-	"quicraft: a snapshot import with a new member list restarts the shard from one replica")
+// ErrImportMembershipUnsafe is the sentinel for *ImportMembershipUnsafeError.
+var ErrImportMembershipUnsafe = errors.New("quicraft: snapshot import with a new member list is unsafe on this replica")
 
-// ImportRestartFromOneReplicaError is returned by Host.ImportSnapshot when an
-// import with a new member list (WithImportMembership) would not restart the
-// shard from the importing replica alone. It is refused before anything is
-// written, for one of two reasons:
+// ImportMembershipUnsafeError is returned by Host.ImportSnapshot when
+// WithImportMembership is asked for a member list that cannot be restarted
+// safely: one naming more replicas than the importing one, or an importing
+// replica whose log goes past the snapshot.
 //
-//   - Others is not empty: the member list names replicas besides the
-//     importing one. Each of them would hold its own log next to the same
-//     snapshot, and the configuration has no record of which is newer, so a
-//     replica holding only the snapshot can be elected over writes the shard
-//     already answered.
-//   - LastIndex is past SnapshotIndex: the importing replica's log holds
-//     entries the snapshot does not. They were written under the old
-//     configuration and would be replayed into the new one.
+// A rewritten member list is safe only when exactly one replica starts from
+// it, and that replica holds nothing the snapshot does not. Several replicas
+// restarted from one list can each elect under it while holding different
+// logs, and a replica whose log runs past the snapshot keeps entries, and the
+// votes it cast for them, that the new configuration never agreed on. The
+// import is refused before anything is written.
 //
-// The remedy is the same for both: remove the replica's data (RemoveData) and
-// import under a new replica ID as the only member, then add the other
-// replicas back with new IDs one at a time.
-type ImportRestartFromOneReplicaError struct {
+// The remedy is the same for both: remove the replica's data and import under
+// a new replica ID as the only member, then add the other replicas back, with
+// new IDs, one at a time.
+type ImportMembershipUnsafeError struct {
 	// ShardID is the shard the import was for.
 	ShardID uint64
 	// ReplicaID is the importing replica.
 	ReplicaID uint64
-	// Others lists, in ascending order, the replicas the member list names
-	// besides the importing one. Empty when the log is the reason.
-	Others []uint64
-	// LastIndex is the last index of the importing replica's log. It is zero
-	// when Others is the reason.
-	LastIndex uint64
-	// SnapshotIndex is the index of the snapshot being imported. It is zero
-	// when Others is the reason.
-	SnapshotIndex uint64
+	// Reason states which of the two rules the import broke.
+	Reason string
 }
 
-// Error names the reason and the remedy.
-func (e *ImportRestartFromOneReplicaError) Error() string {
-	var reason string
-	if len(e.Others) > 0 {
-		reason = fmt.Sprintf("the member list names replicas %v besides the importing one", e.Others)
-	} else {
-		reason = fmt.Sprintf("the replica's log reaches index %d, past the snapshot's index %d",
-			e.LastIndex, e.SnapshotIndex)
-	}
+// Error returns a description of the refusal and its remedy.
+func (e *ImportMembershipUnsafeError) Error() string {
 	return fmt.Sprintf(
-		"quicraft: shard %d replica %d: an import with a new member list restarts the shard "+
-			"from one replica, and %s; remove the replica's data (RemoveData) and import under "+
-			"a new replica ID as the only member, then add the other replicas back with new IDs",
-		e.ShardID, e.ReplicaID, reason,
+		"quicraft: shard %d replica %d: WithImportMembership refused: %s; remove the "+
+			"replica's data and import under a new replica ID as the only member, then "+
+			"add the other replicas back with new IDs one at a time",
+		e.ShardID, e.ReplicaID, e.Reason,
 	)
 }
 
-// Is reports whether target matches the sentinel ErrImportRestartFromOneReplica.
-func (e *ImportRestartFromOneReplicaError) Is(target error) bool {
-	return target == ErrImportRestartFromOneReplica
+// Is reports whether target matches the sentinel ErrImportMembershipUnsafe.
+func (e *ImportMembershipUnsafeError) Is(target error) bool {
+	return target == ErrImportMembershipUnsafe
 }
 
 // ImportWireVersionError is returned by Host.ImportSnapshot when the

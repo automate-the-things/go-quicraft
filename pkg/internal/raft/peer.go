@@ -258,11 +258,48 @@ type Peer struct {
 	// folds again once.
 	foldRequested atomic.Bool
 
-	// configFoldReadFailed is true while the fold's last read of the log
-	// failed and no later read has succeeded. A heartbeat folds again only
-	// then: a marker that merely trails the commit index until the next
-	// commit batch is not behind. Step worker only.
+	// configFoldReadFailed is set when a fold read of the log fails and
+	// cleared only when the fold marker reaches the commit index: a fold
+	// reads no further than that, so the marker there has read the index
+	// that failed. The fold target (configFoldTarget) is not enough: while a
+	// batch is in flight it is processed, which can sit below the failed
+	// index. A good read that stops below the commit index keeps it set. A
+	// heartbeat folds again only then. Step worker only.
 	configFoldReadFailed bool
+
+	// commitInFlight is true from a GetUpdate or GetPiggybackUpdate that
+	// hands out committed entries until the Commit that takes them advances
+	// processed, or until the engine drops the update before Commit
+	// (DiscardCommitInFlight, where it clears commitPending). The batch in
+	// flight starts at processed+1 and is folded by its own Commit. While it
+	// is set every fold path outside Commit (the heartbeat retry and the
+	// requested tick in retryConfigFold, the campaign resolver in
+	// resolveStaleStartupConfig) stops at processed; with it clear they fold
+	// to the commit index (configFoldTarget). The campaign resolver also
+	// checks the committed entries above processed read-only for a fault and
+	// refuses the campaign until the batch ends.
+	commitInFlight bool
+
+	// campaignAwaitsBatch is set by resolveStaleStartupConfig when its only
+	// reason to refuse a campaign is the batch in flight: the fold reached
+	// processed and the committed entries above it hold no fault. Every
+	// other outcome clears it.
+	campaignAwaitsBatch bool
+
+	// deferredTimeoutNow is a TimeoutNow the campaign gate refused only
+	// because a batch was in flight (campaignAwaitsBatch). The leader sends
+	// one TimeoutNow per transfer, so dropping it would abandon the transfer
+	// at its timeout; it is stepped again at the first Tick with nothing in
+	// flight (replayDeferredTimeoutNow), where raft checks the sender and the
+	// term once more. Only one is kept: deferTimeoutNow refuses a message of
+	// another term, or from a sender other than a known leader at the current
+	// term; with no leader known at the current term (a follower that has
+	// just restarted) it keeps the message unchecked, but never in place of
+	// one whose sender was checked. deferredTimeoutNowChecked records that
+	// the kept message passed checkTimeoutNowSender when it was deferred.
+	deferredTimeoutNow        proto.Message
+	hasDeferredTimeoutNow     bool
+	deferredTimeoutNowChecked bool
 }
 
 // NewPeer creates a new Peer for the given shard configuration and log
@@ -631,6 +668,7 @@ func (p *Peer) Tick() {
 	if p.foldRequested.Swap(false) {
 		p.retryConfigFold()
 	}
+	p.replayDeferredTimeoutNow()
 	p.r.tickFunc(p.r)
 	p.syncLeaderID()
 }
@@ -645,17 +683,101 @@ func (p *Peer) RequestConfigFold() {
 	p.foldRequested.Store(true)
 }
 
-// retryConfigFold folds again up to the commit index when the fold marker is
-// below it, as the campaign gate does: one pass that stops at the first entry
-// it cannot read. Called from the step worker only, on a heartbeat after a
-// failed read (configFoldReadFailed) and on a requested Tick, so reads never overlap and a store that keeps failing costs
-// one read per heartbeat. A configuration fault found on the way is stored, so
-// the engine fails the shard.
-func (p *Peer) retryConfigFold() {
-	if p.configFault != nil || p.configFoldedThrough >= p.r.log.committed {
+// DiscardCommitInFlight records that the update a GetUpdate or
+// GetPiggybackUpdate handed out will not reach Commit: the engine dropped it
+// (an unloaded or stopped incarnation, a failed save, a shutdown, a panic, a
+// sealed barrier). Its committed entries stay above processed and are offered
+// again by a later update. The engine calls it with node.raftMu held, where it
+// clears commitPending for that update.
+func (p *Peer) DiscardCommitInFlight() {
+	p.commitInFlight = false
+}
+
+// deferTimeoutNow keeps a TimeoutNow the campaign gate refused only because
+// a batch is in flight (campaignAwaitsBatch) and reports it as handled; any
+// other outcome is returned as it is. See deferredTimeoutNow.
+//
+// The campaign gate refuses before handleTimeoutNow checks the sender, so
+// deferTimeoutNow refuses here only what it can already tell is wrong: a
+// message whose term differs from the current term, or whose sender differs
+// from a leader known at the current term (checkTimeoutNowSender). With no
+// leader known at the current term, as at a follower that has just
+// restarted, the sender cannot be checked yet; the message is kept and the
+// check at replay decides. A kept message whose sender was checked is never
+// replaced by one whose sender was not: the check at replay cannot bring an
+// authorised transfer back.
+func (p *Peer) deferTimeoutNow(msg proto.Message, err error) error {
+	if msg.Type != proto.TimeoutNow || !errors.Is(err, ErrStaleConfigCannotCampaign) ||
+		!p.campaignAwaitsBatch || !p.commitInFlight {
+		return err
+	}
+	checked := msg.Origin.IsLocal() || msg.Term != p.r.term || p.r.leaderID != noLeader
+	if checked {
+		if senderErr := p.r.checkTimeoutNowSender(msg); senderErr != nil {
+			return senderErr
+		}
+	} else if p.hasDeferredTimeoutNow && p.deferredTimeoutNowChecked {
+		slog.Info("TimeoutNow from an unchecked sender dropped: a checked one is already deferred",
+			"shard", p.shardID,
+			"replica", p.replicaID,
+			"from", msg.From,
+			"term", msg.Term,
+			"deferred_from", p.deferredTimeoutNow.From)
+		return nil
+	}
+	slog.Info("TimeoutNow deferred until the committed batch in flight settles",
+		"shard", p.shardID,
+		"replica", p.replicaID,
+		"from", msg.From,
+		"term", msg.Term,
+		"processed", p.r.log.processed,
+		"committed", p.r.log.committed)
+	p.deferredTimeoutNow = msg
+	p.hasDeferredTimeoutNow = true
+	p.deferredTimeoutNowChecked = checked
+	return nil
+}
+
+// replayDeferredTimeoutNow steps a deferred TimeoutNow once the batch it
+// waited on has gone through Commit or been discarded. raft checks it like
+// any other: a lower term is dropped, and a sender that is not this
+// replica's leader at the current term is refused (checkTimeoutNowSender),
+// which also refuses a message kept with no leader known when no leader is
+// known still. A new batch in flight defers it again. Called from Tick on the step worker.
+func (p *Peer) replayDeferredTimeoutNow() {
+	if !p.hasDeferredTimeoutNow || p.commitInFlight {
 		return
 	}
-	if _, err := p.advanceConfigFold(p.r.log.committed, nil); err != nil {
+	msg := p.deferredTimeoutNow
+	p.deferredTimeoutNow = proto.Message{}
+	p.hasDeferredTimeoutNow = false
+	p.deferredTimeoutNowChecked = false
+	if err := p.deferTimeoutNow(msg, p.r.step(msg)); err != nil {
+		slog.Warn("deferred TimeoutNow refused",
+			"shard", p.shardID,
+			"replica", p.replicaID,
+			"from", msg.From,
+			"term", msg.Term,
+			"error", err)
+	}
+}
+
+// retryConfigFold folds again up to configFoldTarget, when the fold marker is
+// below it: one pass that stops at the first entry it cannot read. That is the
+// one rule on every fold path (this retry, the requested Tick, the campaign
+// gate): while a batch is in flight (commitInFlight) the fold stops at
+// log.processed, since the batch is folded by its own Commit; with nothing in
+// flight it folds to the commit index. Called from the step worker only,
+// on a heartbeat after a failed read (configFoldReadFailed) and on a
+// requested Tick, so reads never overlap and a store that keeps failing costs
+// one read per heartbeat. A configuration fault found on the way is stored,
+// so the engine fails the shard.
+func (p *Peer) retryConfigFold() {
+	to := p.configFoldTarget()
+	if p.configFault != nil || p.configFoldedThrough >= to {
+		return
+	}
+	if _, err := p.advanceConfigFold(to, nil); err != nil {
 		p.log().Error("configuration fold retry found a configuration fault",
 			"shard", p.shardID,
 			"replica", p.replicaID,
@@ -773,6 +895,7 @@ func (p *Peer) Handle(msg proto.Message) error {
 	err := p.r.step(msg)
 
 	p.releaseRefusedBindings(msg, err)
+	err = p.deferTimeoutNow(msg, err)
 
 	// raft.step DROPS a message whose term is behind ours and returns nil
 	// (see the msg.Term < r.term branch in step). A nil error therefore does
@@ -1195,7 +1318,11 @@ func (p *Peer) syncRaftRemotes() error {
 }
 
 // syncRaftRemotesTo mirrors m into raft's voting maps; see syncRaftRemotes.
-func (p *Peer) syncRaftRemotesTo(m *membership) error {
+// checkVotingCapacity returns ErrTooManyVotingMembers when m names more
+// voting members than the ReadIndex ackBits word can address. It is the one
+// capacity check of the fold: the mirror into raft (syncRaftRemotesTo) and the
+// read-only scan above processed (scanConfigFaultAbove) both call it.
+func (p *Peer) checkVotingCapacity(m *membership) error {
 	if n := p.membershipVotingBitCount(m); n > maxVotingMembers {
 		slog.Error("shard membership exceeds the ReadIndex ackBits word: failing the shard rather than mirroring a voting set that cannot be tracked",
 			"shard", p.shardID,
@@ -1205,6 +1332,13 @@ func (p *Peer) syncRaftRemotesTo(m *membership) error {
 			"voters", len(m.addresses),
 			"witnesses", len(m.witnesses))
 		return ErrTooManyVotingMembers
+	}
+	return nil
+}
+
+func (p *Peer) syncRaftRemotesTo(m *membership) error {
+	if err := p.checkVotingCapacity(m); err != nil {
+		return err
 	}
 	nextIdx := p.r.log.lastIndex() + 1
 
@@ -1670,6 +1804,7 @@ func (p *Peer) GetUpdate(moreEntriesToApply bool, lastApplied uint64) (proto.Upd
 		if len(committedEntries) > 0 {
 			update.CommittedEntries = committedEntries
 			update.SetCommittedEntriesPooled(pooled)
+			p.commitInFlight = true
 		}
 	}
 
@@ -1809,6 +1944,7 @@ func (p *Peer) GetPiggybackUpdate(lastApplied uint64) (proto.Update, error) {
 	if len(committedEntries) == 0 {
 		return proto.Update{}, nil
 	}
+	p.commitInFlight = true
 	hs := p.r.hardState()
 	if hs.Commit > saved {
 		hs.Commit = saved
@@ -1936,6 +2072,7 @@ func (p *Peer) Commit(update proto.Update) error {
 	if len(update.CommittedEntries) > 0 {
 		lastProcessed := update.CommittedEntries[len(update.CommittedEntries)-1].Index
 		p.r.log.appliedTo(lastProcessed)
+		p.commitInFlight = false
 
 		// Apply committed config changes to membership and sync raft
 		// remotes. This is THE point where membership takes effect

@@ -16,11 +16,13 @@ package transport
 
 import (
 	"context"
+	"crypto/tls"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -97,6 +99,13 @@ func TestStart_PeerConnectingDuringFirstCRLLoadIsJudgedByIt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewQUICTransport: %v", err)
 	}
+	// The listen call is observed through the transport's hook, not by
+	// reading the listener field that Start writes.
+	var listened atomic.Bool
+	tr.listen = func(qt *quic.Transport, tlsConf *tls.Config, conf *quic.Config) (*quic.Listener, error) {
+		listened.Store(true)
+		return qt.Listen(tlsConf, conf)
+	}
 
 	started := make(chan error, 1)
 	go func() { started <- tr.Start() }()
@@ -131,9 +140,9 @@ func TestStart_PeerConnectingDuringFirstCRLLoadIsJudgedByIt(t *testing.T) {
 	controlDial := dial(mtlsFor(t, ca, newReloadKey(t), controlSerial, ca))
 
 	// Both dials are in flight while the load is blocked, and no
-	// listener is open to take their handshakes: the write of the
-	// listener comes after the load, which waits on the release below.
-	if tr.listener != nil {
+	// listener is open to take their handshakes: the listen call comes
+	// after the load, which waits on the release below.
+	if listened.Load() {
 		t.Fatal("the QUIC listener was open while the first CRL load was blocked")
 	}
 	select {
@@ -155,6 +164,9 @@ func TestStart_PeerConnectingDuringFirstCRLLoadIsJudgedByIt(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	t.Cleanup(func() { _ = tr.Stop() })
+	if !listened.Load() {
+		t.Fatal("Start returned without calling listen")
+	}
 
 	// The server judged the revoked peer by the loaded CRL.
 	revokedHex := strconv.FormatInt(revokedSerial, 16)

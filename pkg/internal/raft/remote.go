@@ -94,6 +94,23 @@ type remote struct {
 	// the leader is waiting for a response. Only meaningful when
 	// state is remoteProbe.
 	probeSent bool
+
+	// snapshotProbeOwed records that the peer left the snapshot wait for
+	// probe, by expiry or by acknowledgement (becomeProbe), and the retry
+	// countdown is armed at the first probe sent (see armSnapshotProbe).
+	// Only meaningful when state is remoteProbe.
+	snapshotProbeOwed bool
+
+	// snapshotProbeTicks is the countdown armed at the first probe sent
+	// after the peer left the snapshot wait (see armSnapshotProbe). Only
+	// meaningful when state is remoteProbe; zero means none is armed.
+	snapshotProbeTicks int
+
+	// snapshotProbeLast is the index of the last entry the probe that armed
+	// the countdown carried, or the index it checked when it carried none:
+	// only an answer at or above it settles the retry
+	// (answersSnapshotProbe). Only meaningful while snapshotProbeTicks > 0.
+	snapshotProbeLast uint64
 }
 
 // newRemote creates a new remote tracker for a follower. The peer starts
@@ -127,6 +144,8 @@ func (r *remote) becomeReplicate() {
 	r.snapshotIndex = 0
 	r.snapshotSeq = 0
 	r.snapshotWaitTicks = 0
+	r.snapshotProbeTicks = 0
+	r.snapshotProbeOwed = false
 	r.probeSent = false
 	r.inflights.reset()
 }
@@ -136,9 +155,13 @@ func (r *remote) becomeReplicate() {
 //   - From snapshot state: next = max(match+1, snapshotIndex+1)
 //   - From other states: next = match+1
 //
-// The inflights tracker is reset and probeSent is cleared.
+// The inflights tracker is reset and probeSent is cleared. Leaving the
+// snapshot wait, by its expiry or by an acknowledgement, owes the retry
+// countdown (see armSnapshotProbe); entering probe from any other state owes
+// none.
 func (r *remote) becomeProbe() {
-	if r.state == remoteSnapshot {
+	fromSnapshot := r.state == remoteSnapshot
+	if fromSnapshot {
 		// When transitioning from snapshot, advance next past the
 		// snapshot index if it exceeds match+1, since the peer will
 		// have the snapshot data up to snapshotIndex.
@@ -152,6 +175,8 @@ func (r *remote) becomeProbe() {
 	r.snapshotIndex = 0
 	r.snapshotSeq = 0
 	r.snapshotWaitTicks = 0
+	r.snapshotProbeTicks = 0
+	r.snapshotProbeOwed = fromSnapshot
 	r.probeSent = false
 	r.inflights.reset()
 }
@@ -187,6 +212,8 @@ func (r *remote) becomeSnapshot(snapshotIndex, seq uint64) {
 	// runs through tickSnapshotWaits -> becomeProbe, which re-derives
 	// next = max(match+1, snapshotIndex+1) and resumes the normal retry path.
 	r.snapshotWaitTicks = snapshotTransferTicks
+	r.snapshotProbeTicks = 0
+	r.snapshotProbeOwed = false
 	r.probeSent = false
 	r.inflights.reset()
 }
@@ -323,6 +350,64 @@ func (r *remote) tickSnapshotWait() bool {
 	}
 	r.snapshotWaitTicks--
 	return r.snapshotWaitTicks == 0
+}
+
+// armSnapshotProbe is called when a probe is sent, with last the index of the
+// last entry it carried (the index it checked when it carried none). On a
+// peer that owes the retry countdown (becomeProbe from the snapshot wait) it
+// arms one of waitTicks leader ticks and records last; later probes leave it
+// running. The probe that follows a snapshot checks the
+// entry at the snapshot's index; a follower that refused the snapshot because
+// it cannot read its term there cannot answer that probe either, and
+// heartbeats keep re-sending it. If no accepted answer arrives before the
+// countdown expires (tickSnapshotProbe), the leader sends its latest snapshot
+// again. An accepted answer to the probe (snapshotProbeAnswered), or leaving
+// probe, disarms it; a stale rejection does not. Same clamp rationale as
+// snapshotDone.
+func (r *remote) armSnapshotProbe(waitTicks int, last uint64) {
+	if !r.snapshotProbeOwed {
+		return
+	}
+	r.snapshotProbeOwed = false
+	r.snapshotProbeTicks = max(1, waitTicks)
+	r.snapshotProbeLast = last
+}
+
+// snapshotProbeAnswered disarms the retry countdown, owed or running: the
+// peer gave an accepted answer to an append (a success, or a rejection
+// declineRemote accepts).
+func (r *remote) snapshotProbeAnswered() {
+	r.snapshotProbeOwed = false
+	r.snapshotProbeTicks = 0
+}
+
+// answersSnapshotProbe reports whether a successful append response
+// acknowledging index answers the probe after a snapshot. Once the probe is
+// sent (armSnapshotProbe), only an acknowledgement covering the entries it
+// carried answers it; before, one at the entry the probe will check (next-1)
+// does. An older acknowledgement answers an earlier append: the caller still
+// moves match with it, but it must neither disarm the retry countdown nor
+// move the peer to replicate. With no retry owed or armed every success
+// answers.
+func (r *remote) answersSnapshotProbe(index uint64) bool {
+	if r.state != remoteProbe || (!r.snapshotProbeOwed && r.snapshotProbeTicks == 0) {
+		return true
+	}
+	if r.snapshotProbeTicks > 0 {
+		return index >= r.snapshotProbeLast
+	}
+	return index+1 >= r.next
+}
+
+// tickSnapshotProbe advances the countdown armed by armSnapshotProbe by one
+// leader tick. Returns true when it expires with the peer still in probe,
+// meaning the probe after a snapshot went unanswered.
+func (r *remote) tickSnapshotProbe() bool {
+	if r.state != remoteProbe || r.snapshotProbeTicks == 0 {
+		return false
+	}
+	r.snapshotProbeTicks--
+	return r.snapshotProbeTicks == 0
 }
 
 // isActive returns whether the peer is considered active (has responded
