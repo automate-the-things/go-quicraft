@@ -313,6 +313,16 @@ type Barrier struct {
 	// BarrierConfig.VerifiedEpochHook; 0 before the first. Guarded by mu.
 	verifiedEpochReported uint64
 
+	// verifiedEpochFloor is the highest epoch a root key has verified in this
+	// process: set by Initialize, raised by a successful Unseal (after the
+	// StateMAC check), a durable Rotate and a live reload whose StateMAC this
+	// barrier's root key checked, and cleared by Reset. SetSealedRootKey
+	// refuses a blob below it (with BarrierConfig.MinEpoch as its lower bound).
+	// An epoch adopted unchecked (a reload into a sealed barrier, a failed or
+	// no-encryption Unseal) never raises it, so one forged blob cannot make the
+	// genuine one look like a rollback. Guarded by mu.
+	verifiedEpochFloor uint64
+
 	// superseded records that a blob naming a generation above b.loadGeneration
 	// was observed, i.e. another loader has taken this sealed state. It is an
 	// atomic.Bool rather than plain state under b.mu so the Encrypt fast path
@@ -729,6 +739,7 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 		}
 		b.salt = salt
 		b.epoch = initialEpoch
+		b.verifiedEpochFloor = initialEpoch
 		b.knownEpochs[initialEpoch] = struct{}{}
 		b.sealed = sealed
 		b.state = barrierUnsealed
@@ -767,6 +778,7 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	b.rootKey = rootPK
 	b.salt = salt
 	b.epoch = initialEpoch
+	b.verifiedEpochFloor = initialEpoch
 	b.currentDEK = dekPK
 	b.cipher = aead
 	b.deks[initialEpoch] = dekPK
@@ -1552,6 +1564,7 @@ func (b *Barrier) Reset() error {
 	b.hkdfVersion = currentHKDFVersion
 	b.loadGeneration = 0
 	b.verifiedEpochReported = 0
+	b.verifiedEpochFloor = 0
 	b.invocationsAuthoritative = false
 	b.firstBoot = false
 	b.failedAttempts = 0
@@ -2472,14 +2485,25 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 // reportVerifiedEpochLocked hands the current epoch to
 // BarrierConfig.VerifiedEpochHook, once per epoch and only upward. Callers
 // reach it only after a root key has verified b.epoch: a successful Unseal or
-// a durable rotation. Caller must hold b.mu (write lock).
+// a durable rotation. It also raises the verified rollback floor, hook or no
+// hook. Caller must hold b.mu (write lock).
 func (b *Barrier) reportVerifiedEpochLocked() {
+	b.raiseVerifiedEpochFloorLocked(b.epoch)
 	hook := b.config.VerifiedEpochHook
 	if hook == nil || b.epoch <= b.verifiedEpochReported {
 		return
 	}
 	b.verifiedEpochReported = b.epoch
 	hook(b.epoch)
+}
+
+// raiseVerifiedEpochFloorLocked raises verifiedEpochFloor to epoch, an epoch a
+// root key has verified; it never lowers it. Caller must hold b.mu (write
+// lock).
+func (b *Barrier) raiseVerifiedEpochFloorLocked(epoch uint64) {
+	if epoch > b.verifiedEpochFloor {
+		b.verifiedEpochFloor = epoch
+	}
 }
 
 // PurgeEpochsBefore removes DEKs for epochs strictly less than minEpoch.
@@ -3101,8 +3125,10 @@ func (b *Barrier) verifyLiveReloadLocked(s *SealedRootKey, op string) (checked b
 }
 
 // checkLiveReloadLocked runs the live-reload MAC check and then the
-// load-generation fence for a blob handed to SetSealedRootKey. A nil return
-// means the blob may be adopted. The caller must hold b.mu (write lock).
+// load-generation fence for a blob handed to SetSealedRootKey. A nil error
+// means the blob may be adopted; verified then reports whether this barrier's
+// root key checked its StateMAC (only an unsealed, encrypting barrier does).
+// The caller must hold b.mu (write lock).
 //
 // The MAC check runs first: the fence supersedes the barrier for good, so a
 // blob the root key does not authenticate returns its error with the barrier
@@ -3117,21 +3143,21 @@ func (b *Barrier) verifyLiveReloadLocked(s *SealedRootKey, op string) (checked b
 // restart. The returned error matches both ErrBarrierSuperseded and the open
 // error. Without a higher generation the open error is returned and nothing
 // changes.
-func (b *Barrier) checkLiveReloadLocked(sealed *SealedRootKey) error {
+func (b *Barrier) checkLiveReloadLocked(sealed *SealedRootKey) (verified bool, err error) {
 	checked, err := b.verifyLiveReloadLocked(sealed, "set_sealed_root_key")
 	if err != nil && checked {
-		return err
+		return false, err
 	}
 	if b.loadGeneration > 0 && sealed.LoadGeneration > b.loadGeneration {
 		b.supersedeLocked(sealed, err)
 		superseded := &SupersededError{Observed: sealed.LoadGeneration, Claimed: b.loadGeneration}
 		if err != nil {
-			return errors.Join(superseded, err)
+			return false, errors.Join(superseded, err)
 		}
-		return superseded
+		return false, superseded
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	// A generation BELOW this barrier's claim is a rollback of the blob, not a
 	// competing claim, and it is the case BarrierConfig.MinEpoch and StateMAC
@@ -3147,7 +3173,7 @@ func (b *Barrier) checkLiveReloadLocked(sealed *SealedRootKey) error {
 			"remedy", "set BarrierConfig.MinEpoch from the highest live epoch to refuse replayed state",
 		)
 	}
-	return nil
+	return checked && b.state == barrierUnsealed && !b.plaintextMode, nil
 }
 
 // supersedeLocked marks the barrier superseded by sealed's higher load
@@ -3352,12 +3378,15 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 	}
 
 	// Reject an epoch that goes backwards. floor is the strongest lower bound
-	// available: the embedder's declared minimum live epoch, raised to whatever
-	// epoch this barrier already holds — reloading a state older than the one
-	// in hand is a rollback whether or not the embedder configured a floor.
+	// available: the embedder's declared minimum live epoch, raised to the
+	// highest epoch a root key has verified in this process — reloading a state
+	// older than one already verified is a rollback whether or not the
+	// embedder configured a floor. It is NOT raised to b.epoch: that may come
+	// from an earlier reload into a sealed barrier that no key has checked,
+	// and one forged high-epoch blob would then refuse the genuine one.
 	floor := b.config.MinEpoch
-	if b.state != barrierUninitialized && b.epoch > floor {
-		floor = b.epoch
+	if b.verifiedEpochFloor > floor {
+		floor = b.verifiedEpochFloor
 	}
 	if sealed.Epoch < floor {
 		slog.Error("quicraft/seal: sealed root key rejected; its epoch is below the rollback floor",
@@ -3441,7 +3470,8 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 	// active root key first, exactly as Unseal does for a sealed barrier, then
 	// apply the load-generation fence. See checkLiveReloadLocked for the order
 	// and for a root key that cannot be opened.
-	if err := b.checkLiveReloadLocked(sealed); err != nil {
+	verified, err := b.checkLiveReloadLocked(sealed)
+	if err != nil {
 		return err
 	}
 
@@ -3451,6 +3481,9 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 	b.sealed = sealed
 	b.salt = sealed.Salt
 	b.epoch = sealed.Epoch
+	if verified {
+		b.raiseVerifiedEpochFloorLocked(sealed.Epoch)
+	}
 	// A loaded root key ends first boot; see firstBoot.
 	b.firstBoot = false
 
