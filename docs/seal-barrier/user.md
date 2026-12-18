@@ -228,7 +228,8 @@ host, _ := quicraft.NewHost(cfg, quicraft.WithShardBarriers(func(shardID uint64)
 ```
 
 `WithShardBarriers` is independent of the host-wide choice. A shard with its own
-barrier has its snapshots encrypted under it. Its log records are under that
+barrier has its snapshots written under it, encrypted only when that barrier's
+strategy encrypts (a barrier built on `NoneStrategy` encrypts nothing). Its log records are under that
 barrier only on a multiplexing LogDB supplied through `WithLogDB` that keeps a
 log per barrier: the default write-ahead log writes every shard's log through the
 `WithBarrier` barrier, and with no `WithBarrier` it is refused for per-shard

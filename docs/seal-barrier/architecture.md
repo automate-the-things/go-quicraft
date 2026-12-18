@@ -439,8 +439,10 @@ second). Exactly one host-wide statement is required, and `WithoutEncryption`
 conflicts only with `WithBarrier` (`ErrAtRestEncryptionConflict`), so
 `WithShardBarriers` combines with either:
 
-- A shard whose resolver returns a barrier has its snapshots encrypted under
-  it in every host-wide posture, including `WithoutEncryption`. Its log records
+- A shard whose resolver returns a barrier has its snapshots written under
+  it in every host-wide posture, including `WithoutEncryption`; they are
+  encrypted only when that barrier's strategy encrypts (a barrier built on
+  `NoneStrategy` encrypts nothing). Its log records
   are under that barrier only on a multiplexing LogDB supplied through
   `WithLogDB` that keeps a log per barrier: the default write-ahead log writes
   every shard's log records through the `WithBarrier` barrier, so the per-shard
