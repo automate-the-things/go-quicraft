@@ -277,6 +277,17 @@ func (m *mockLogDB) GetBootstrap(shardID, replicaID uint64) (logdb.Bootstrap, bo
 	return b, ok, nil
 }
 
+// SaveLogHold accepts the hold and keeps nothing: this fake is never held.
+func (m *mockLogDB) SaveLogHold(_, _ uint64, _ logdb.LogHold) error { return nil }
+
+// GetLogHold reports no hold.
+func (m *mockLogDB) GetLogHold(_, _ uint64) (logdb.LogHold, bool, error) {
+	return logdb.LogHold{}, false, nil
+}
+
+// ClearLogHold does nothing.
+func (m *mockLogDB) ClearLogHold(_, _ uint64) error { return nil }
+
 func (m *mockLogDB) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

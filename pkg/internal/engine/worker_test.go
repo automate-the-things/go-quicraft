@@ -184,6 +184,17 @@ func (t *testLogDB) GetBootstrap(_ uint64, _ uint64) (logdb.Bootstrap, bool, err
 	return logdb.Bootstrap{}, false, nil
 }
 
+// SaveLogHold accepts the hold and keeps nothing: this fake is never held.
+func (t *testLogDB) SaveLogHold(_, _ uint64, _ logdb.LogHold) error { return nil }
+
+// GetLogHold reports no hold.
+func (t *testLogDB) GetLogHold(_, _ uint64) (logdb.LogHold, bool, error) {
+	return logdb.LogHold{}, false, nil
+}
+
+// ClearLogHold does nothing.
+func (t *testLogDB) ClearLogHold(_, _ uint64) error { return nil }
+
 func (t *testLogDB) Close() error { return nil }
 
 var _ logdb.LogDB = (*testLogDB)(nil)
