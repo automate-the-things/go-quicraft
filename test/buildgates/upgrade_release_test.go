@@ -55,9 +55,8 @@ func TestReleaseUpgradeJobSeesEveryTag(t *testing.T) {
 	for _, s := range job.Steps {
 		switch {
 		case strings.HasPrefix(s.Uses, "actions/checkout@"):
-			depth, _ := s.With["fetch-depth"].(int)
 			persist, set := s.With["persist-credentials"].(bool)
-			full = depth == 0 && s.With["fetch-depth"] != nil && set && !persist
+			full = fullFetchDepth(s.With["fetch-depth"]) && set && !persist
 		case strings.Contains(s.Run, `test/upgrade/previous-candidate.sh "$TAG"`):
 			named = s.Env["TAG"] == "${{ github.ref_name }}"
 		}
@@ -67,5 +66,43 @@ func TestReleaseUpgradeJobSeesEveryTag(t *testing.T) {
 	}
 	if !named {
 		t.Errorf("the upgrade job has no step naming the preceding candidate with test/upgrade/previous-candidate.sh from the tag (TAG: ${{ github.ref_name }})")
+	}
+}
+
+// fullFetchDepth reports whether a checkout's fetch-depth value asks for the
+// full history: an integer 0 or the string "0", nothing else (#1537).
+func fullFetchDepth(v any) bool {
+	switch d := v.(type) {
+	case int:
+		return d == 0
+	case string:
+		return d == "0"
+	}
+	return false
+}
+
+// TestFullFetchDepth: only fetch-depth 0, quoted or not, is the full
+// history; a nonzero depth, quoted or not, or none, fails the gate.
+func TestFullFetchDepth(t *testing.T) {
+	for _, tc := range []struct {
+		yaml string
+		want bool
+	}{
+		{"fetch-depth: 0", true},
+		{`fetch-depth: "0"`, true},
+		{"fetch-depth: 1", false},
+		{`fetch-depth: "1"`, false},
+		{`fetch-depth: ""`, false},
+		{"fetch-depth: 0.0", false},
+		{"fetch-depth: false", false},
+		{"other: 0", false},
+	} {
+		var with map[string]any
+		if err := yaml.Unmarshal([]byte(tc.yaml), &with); err != nil {
+			t.Fatalf("parse %q: %v", tc.yaml, err)
+		}
+		if got := fullFetchDepth(with["fetch-depth"]); got != tc.want {
+			t.Errorf("%s: full history = %v, want %v", tc.yaml, got, tc.want)
+		}
 	}
 }
