@@ -384,11 +384,14 @@ func (r *remote) snapshotProbeAnswered() {
 // answersSnapshotProbe reports whether a successful append response
 // acknowledging index answers the probe after a snapshot. Once the probe is
 // sent (armSnapshotProbe), only an acknowledgement covering the entries it
-// carried answers it; before, one at the entry the probe will check (next-1)
-// does. An older acknowledgement answers an earlier append: the caller still
-// moves match with it, but it must neither disarm the retry countdown nor
-// move the peer to replicate. With no retry owed or armed every success
-// answers.
+// carried answers it. Before it is sent (the retry still owed) no success
+// answers it: the only acknowledgements that can arrive then answer the
+// snapshot or an earlier append (a duplicate snapshot acknowledgement among
+// them), and settling the retry on one would move the peer to replicate with
+// no fallback timer armed for the probe it has not yet received (#1651). The
+// caller still moves match with such an acknowledgement, but it must neither
+// disarm the retry nor move the peer to replicate. With no retry owed or
+// armed every success answers.
 func (r *remote) answersSnapshotProbe(index uint64) bool {
 	if r.state != remoteProbe || (!r.snapshotProbeOwed && r.snapshotProbeTicks == 0) {
 		return true
@@ -396,7 +399,7 @@ func (r *remote) answersSnapshotProbe(index uint64) bool {
 	if r.snapshotProbeTicks > 0 {
 		return index >= r.snapshotProbeLast
 	}
-	return index+1 >= r.next
+	return false
 }
 
 // tickSnapshotProbe advances the countdown armed by armSnapshotProbe by one
