@@ -164,3 +164,59 @@ func TestBarrier_VerifiedEpochHook_ReportsUnsealAndDurableRotation(t *testing.T)
 		}
 	}
 }
+
+// verifiedEpochCountingOffConfig is rec.config with invocation counting off,
+// so a successful Unseal keeps the loaded epoch instead of rotating off it:
+// the only report of that epoch is the one Unseal itself makes.
+func verifiedEpochCountingOffConfig(rec *verifiedEpochRecorder) BarrierConfig {
+	cfg := rec.config()
+	cfg.InvocationLimit = -1
+	return cfg
+}
+
+// TestBarrier_SetSealedRootKey_UnsealedRefusesUnauthenticatedReload verifies
+// that an unsealed barrier refuses a live reload whose StateMAC the active root
+// key does not authenticate, keeps its epoch, and so cannot rotate to and
+// report an epoch derived from it; an authentic reload is still adopted.
+func TestBarrier_SetSealedRootKey_UnsealedRefusesUnauthenticatedReload(t *testing.T) {
+	s := testStrategy(t)
+	defer s.Close()
+	blob := sealedBlobForVerifiedEpochTest(t, s)
+
+	rec := &verifiedEpochRecorder{}
+	b := MustNewBarrier(verifiedEpochCountingOffConfig(rec))
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal failed: %v", err)
+	}
+
+	forged := cloneSealedRootKey(blob)
+	forged.Epoch = 1000
+	forged.KnownEpochs = append(forged.KnownEpochs, 1000)
+	if err := b.SetSealedRootKey(forged); !errors.Is(err, ErrSealedStateUnauthenticated) {
+		t.Fatalf("SetSealedRootKey(forged) on an unsealed barrier = %v, want ErrSealedStateUnauthenticated", err)
+	}
+	stripped := cloneSealedRootKey(blob)
+	stripped.StateMAC = nil
+	if err := b.SetSealedRootKey(stripped); !errors.Is(err, ErrSealedStateUnauthenticated) {
+		t.Fatalf("SetSealedRootKey(no MAC) on an unsealed barrier = %v, want ErrSealedStateUnauthenticated", err)
+	}
+	if got := b.CurrentEpoch(); got != 1 {
+		t.Fatalf("CurrentEpoch after refused reloads = %d, want 1", got)
+	}
+
+	newEpoch, err := b.Rotate(context.Background())
+	if err != nil {
+		t.Fatalf("Rotate failed: %v", err)
+	}
+	if newEpoch != 2 || !slices.Equal(rec.verified, []uint64{1, 2}) {
+		t.Fatalf("Rotate = %d, verified = %v; want 2 and [1 2]", newEpoch, rec.verified)
+	}
+
+	// The authentic state just rotated to is still accepted live.
+	if err := b.SetSealedRootKey(b.SealedRootKeyData()); err != nil {
+		t.Fatalf("SetSealedRootKey(authentic) on an unsealed barrier failed: %v", err)
+	}
+}

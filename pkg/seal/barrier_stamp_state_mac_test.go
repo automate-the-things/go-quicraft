@@ -2,6 +2,7 @@ package seal
 
 import (
 	"context"
+	"errors"
 	"testing"
 )
 
@@ -61,11 +62,16 @@ func TestStampSealedStateMACCoversTheMetadata(t *testing.T) {
 	// exists to catch.
 	edited.KnownEpochs = append(edited.KnownEpochs, edited.Epoch)
 
-	if err := b.SetSealedRootKey(edited); err != nil {
-		t.Fatalf("SetSealedRootKey: %v", err)
+	// An unsealed barrier authenticates a live reload under its root key.
+	if err := b.SetSealedRootKey(edited); !errors.Is(err, ErrSealedStateUnauthenticated) {
+		t.Fatalf("SetSealedRootKey on an unsealed barrier: got %v, want %v", err, ErrSealedStateUnauthenticated)
 	}
+	// A sealed barrier has no root key to check with; Unseal catches it.
 	if err := b.Seal(); err != nil {
 		t.Fatalf("Seal: %v", err)
+	}
+	if err := b.SetSealedRootKey(edited); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
 	}
 	if err := b.Unseal(ctx, strategy, Credentials{}); err == nil {
 		t.Fatal("Unseal must refuse a blob whose metadata changed after stamping")
@@ -143,11 +149,14 @@ func TestStampSealedStateMACWithRootKeyBindsTheDeployment(t *testing.T) {
 		t.Fatalf("StampSealedStateMACWithRootKey: %v", err)
 	}
 
-	if err := b.SetSealedRootKey(blob); err != nil {
-		t.Fatalf("SetSealedRootKey: %v", err)
+	if err := b.SetSealedRootKey(blob); !errors.Is(err, ErrSealedStateUnauthenticated) {
+		t.Fatalf("SetSealedRootKey on an unsealed barrier: got %v, want %v", err, ErrSealedStateUnauthenticated)
 	}
 	if err := b.Seal(); err != nil {
 		t.Fatalf("Seal: %v", err)
+	}
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey: %v", err)
 	}
 	if err := b.Unseal(ctx, strategy, Credentials{}); err == nil {
 		t.Fatal("Unseal must refuse a blob stamped for a different deployment")
