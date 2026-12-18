@@ -227,7 +227,7 @@ shift every record off the block grid recovery strides over.
   no header, so recovery rebuilds the block grid from configuration alone, and a
   different size misparses every boundary. `Open` refuses a mismatch with
   `*WALGeometryMismatchError` (`ErrWALGeometryMismatch`), naming both sizes.
-  To change it, start from an empty directory and re-sync from peers.
+  To change it, [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) on an empty directory.
 - **`MaxFileSize` is freely tunable.** It only decides when the writer rotates;
   recovery never reads it, so it is not recorded. It is capped at 4 GiB − 1
   because the generation start is a 32-bit file offset.
@@ -420,8 +420,9 @@ existing payload type. The new layout takes the next free byte, and the old byte
 is retired: left unallocated and never reused. Replay refuses any byte that is
 not a current type with the standard `ErrUnknownPayloadType`, which is fatal to
 the open. There is no per-layout constant or per-layout error, because every
-stale layout has the same remedy: wipe the data directory and re-sync from
-peers.
+stale layout has the same remedy: after an upgrade over a boundary marked wipe,
+the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path). [Replacing the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)
+is only for one damaged node.
 
 The danger with a stale record is not that it fails to parse but that it
 parses. Offsets shift instead of running off the end, so an old record can pass
@@ -1025,22 +1026,22 @@ boot, where the discard would delete every segment written since.
 |---|---|---|
 | `ErrWALGeometryMismatch` (`*WALGeometryMismatchError`) | configured `BlockSize` differs from the marker | restore the original `BlockSize`; the error names both |
 | `ErrWALFormatMalformed` | the marker has non-zero bytes that are not this format | investigate the file. An empty or all-zero marker is read as absent. |
-| `ErrWALFormatUnsupportedVersion` (`*WALFormatVersionError`) | the marker records another format version | wipe the data directory and re-sync. See the `WALFORMAT` section of [Compatibility](../compatibility/engineering.md#4-walformat-marker). |
-| `ErrWALFormatMissing` | segments exist but no marker | wipe and re-sync |
+| `ErrWALFormatUnsupportedVersion` (`*WALFormatVersionError`) | the marker records another format version | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost). See the `WALFORMAT` section of [Compatibility](../compatibility/engineering.md#4-walformat-marker). |
+| `ErrWALFormatMissing` | segments exist but no marker | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrRetiredRegistryMalformed` | `RETIRED` does not parse | investigate; opening without it would readmit retired replicas |
-| `ErrCompactionFloorsMalformed` | a shard directory's `COMPACTED` does not parse | wipe and re-sync from peers; opening without it could report compacted entries as a log gap |
-| `ErrMidSegmentCorruption` | damage below records a completed `fdatasync` acknowledged | re-sync from peers, or authorize `waldb.Repair` |
-| `ErrAcknowledgedDataLost` | damage begins below the acknowledged end the survivors name | re-sync from peers, or authorize `waldb.Repair` |
-| `ErrNonFinalSegmentCorruption` | damage in a segment that is not the highest | re-sync from peers, or authorize `waldb.Repair` |
-| `ErrRecordSequenceRegression` | a generation lower than the clean prefix's | re-sync from peers, or authorize `waldb.Repair`; treat the device as suspect |
-| `*SegmentReadError` in `*RecoveryError` | an I/O error during the scan | hardware fault; re-sync from peers |
+| `ErrCompactionFloorsMalformed` | a shard directory's `COMPACTED` does not parse | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost); opening without it could report compacted entries as a log gap |
+| `ErrMidSegmentCorruption` | damage below records a completed `fdatasync` acknowledged | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost), or authorize `waldb.Repair` |
+| `ErrAcknowledgedDataLost` | damage begins below the acknowledged end the survivors name | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost), or authorize `waldb.Repair` |
+| `ErrNonFinalSegmentCorruption` | damage in a segment that is not the highest | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost), or authorize `waldb.Repair` |
+| `ErrRecordSequenceRegression` | a generation lower than the clean prefix's | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost), or authorize `waldb.Repair`; treat the device as suspect |
+| `*SegmentReadError` in `*RecoveryError` | an I/O error during the scan | hardware fault; [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `*WALDecryptError` | a record failed authentication | wrong barrier, wrong epoch, or tampering. Never retried without the context. |
 | `ErrBarrierContextUnresolved` | the barrier is sealed at `Open` | unseal it before opening |
 | `ErrBarrierContextBindingUnreportable` | the barrier lacks `ContextBindingResolved()` | add the method to the out-of-tree barrier; see [Compatibility](../compatibility/api.md#interface-requirements-for-embedders) |
 | `ErrBarrierContextUnsupported` | the barrier cannot bind caller context | use a context-capable barrier; there is no epoch-only fallback |
-| `ErrUnknownPayloadType` | a record's payload type is retired or unknown | most often a keyed WAL opened without its barrier: supply it. Otherwise the directory holds a stale layout: wipe and re-sync. |
-| `ErrUnsupportedMembershipVersion` | a snapshot record's membership version is not 1 | build skew; wipe and re-sync |
-| `ErrUnsupportedSnapshotCompression` | a snapshot record names an unknown compression | build skew; wipe and re-sync |
+| `ErrUnknownPayloadType` | a record's payload type is retired or unknown | most often a keyed WAL opened without its barrier: supply it. Otherwise the directory holds a stale layout: after an upgrade over a boundary marked wipe, take the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path); [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) only for one damaged node. |
+| `ErrUnsupportedMembershipVersion` | a snapshot record's membership version is not 1 | build skew; after an upgrade over a boundary marked wipe, the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path); [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) only for one damaged node |
+| `ErrUnsupportedSnapshotCompression` | a snapshot record names an unknown compression | build skew; after an upgrade over a boundary marked wipe, the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path); [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) only for one damaged node |
 
 These surface from `Open`. Three fail a running DB instead:
 
@@ -1060,9 +1061,11 @@ back. An interrupted write repairs itself, so reaching one of these means damage
 an interrupted write does not explain: bit rot, a misdirected write, a lying
 fsync, or tampering.
 
-**Preferred: re-sync from peers.** Confirm the other nodes hold a quorum, stop
-the node, wipe its `WALDir` and `NodeHostDir`, and start it. It rejoins by
-snapshot plus log and loses nothing its peers hold.
+**Preferred: replace the replica.** Confirm the other nodes hold a quorum, stop
+the node, remove each of its replicas from its shard, and add it back as a new
+replica, with a new replica ID, on empty storage
+([Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)).
+The new replica catches up from its peers and loses nothing they hold.
 
 **With no peers: authorized repair.** For a single-node deployment or a cluster
 that has lost quorum, `waldb.Repair` truncates one segment at one offset and

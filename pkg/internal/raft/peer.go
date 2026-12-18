@@ -25,7 +25,6 @@ import (
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/server"
-	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -199,41 +198,20 @@ type Peer struct {
 	// itself; a snapshot adopt also clears it, for the compacted case.
 	joining atomic.Bool
 
-	// staleConfigThrough is the commit index this replica RECOVERED with, held
-	// until every committed config change at or below it has been folded into
-	// membership. Zero means the configuration is current. The campaign gates
-	// raise it to whatever the log later proves committed before they consult
-	// it (raiseStaleConfigWatermark, #1459).
-	//
-	// It exists because membership is config-in-log and is reconstructed
-	// ASYNCHRONOUSLY. A restart recovers only a BASE configuration — the
-	// snapshot record's membership, or the EntryInitialMembership at index 1
-	// (Host.reconstructShardMembership reads exactly that one entry) — and
-	// learns every change above it by re-applying committed entries through the
-	// ordinary pipeline (Peer.Commit -> processConfigChanges). The replica is
-	// live and TICKING throughout that replay, so its election timer can fire
-	// while its voting set is still the superseded one: it then computes quorum
-	// over the wrong denominator, solicits votes from replicas the
-	// configuration removed, and fails to solicit from ones it added. A replica
-	// restarted against a 3-voter base while the committed log says 5 wins on 2
-	// votes, in a term the real 5-voter configuration can elect in as well.
-	//
-	// The watermark makes that window OBSERVABLE to the campaign gates. It is
-	// resolved by whichever of these happens first, and every one of them is
-	// driven by state this replica already holds:
-	//
-	//   - the commit pipeline reaching it (processConfigChanges), which is the
-	//     free and overwhelmingly common case;
-	//   - replayConfigChangesTo covering it (SetProcessedIndex, for an on-disk
-	//     state machine whose durable marker outruns the snapshot);
-	//   - resolveStaleStartupConfig folding the remainder on demand, which is
-	//     what the campaign gates call.
-	//
-	// Deliberately NOT a "wait until the state machine catches up" gate. Tying
-	// campaigning to apply progress makes election liveness a function of state
-	// machine throughput, and it cannot self-clear on a replica whose apply
-	// pipeline is not running at all.
-	staleConfigThrough uint64
+	// view is the campaign view, nil when there is none: a copy of the
+	// membership with the config changes the log only PROVES committed applied
+	// (see resolveStaleStartupConfig). Raft's voting maps are built from it
+	// while it exists; the membership, the fold marker, the commit index,
+	// GetMembership and snapshots never see it. Written in config_fold.go only.
+	view *campaignView
+
+	// configFault is the first configuration fault this replica found: a
+	// committed or proven config entry that does not decode, a wire version
+	// outside this build's window, a membership the raft mirror cannot hold.
+	// Whoever finds it stores it; while it is set the replica never campaigns,
+	// HasUpdate is true, and GetUpdate and Commit return it, so the engine
+	// fails the shard.
+	configFault error
 
 	// appliedClamp records the clamp SetProcessedIndex applied to a state
 	// machine applied index ahead of the recovered commit index; zero when
@@ -257,26 +235,48 @@ type Peer struct {
 	// snapshot outside it is refused. Zero means proto.DefaultWireWindow.
 	wire proto.WireWindow
 
-	// configFoldedThrough is the highest index up to which every committed entry
-	// HAS BEEN OFFERED to applyMembershipEntry. It is the lower bound
-	// resolveStaleStartupConfig resumes its scan from.
+	// configFoldedThrough is the fold marker: every config entry from the
+	// fold's base up to and including this index has been offered to the
+	// membership, in order and once, and nothing above it has. It is never above
+	// the commit index. advanceConfigFold is the only thing that moves it
+	// forward and rebaseConfigFold the only thing that replaces it, both in
+	// config_fold.go.
 	//
-	// It exists because "what the state machine APPLIED" and "what has been
-	// FOLDED into the membership" are different facts, and conflating them is a
-	// silent way to campaign against a superseded voting set. Resuming the fold
-	// at r.log.processed+1, on the reasoning that everything at or below
-	// processed had already been offered, does not hold: SetProcessedIndex
-	// advances processed UNCONDITIONALLY and then asks replayConfigChangesTo to
-	// fold the same window, DISCARDING the report of whether the fold reached the
-	// end. One unreadable chunk and the window would be skipped forever —
-	// processed already covers it, so resolveStaleStartupConfig's low > index
-	// early-out would declare the configuration resolved and clear the watermark
-	// over entries nobody read. Keeping the two markers apart makes the fold's own progress
-	// the only thing the fold trusts.
-	//
-	// Seeded from the recovered base's ConfigChangeID, which is by definition the
-	// last config change that base already accounts for.
+	// It is kept apart from the processed marker on purpose: SetProcessedIndex
+	// moves processed whether or not the fold read every entry below it, and
+	// resuming the fold from processed would declare an unread window folded.
 	configFoldedThrough uint64
+
+	// configFoldedPub is the atomic copy of configFoldedThrough the snapshot
+	// pool reads (ConfigFoldedThrough). The step worker publishes the
+	// membership first and this second; a reader loads this first and the
+	// membership second, so the membership it reads is at least this new.
+	configFoldedPub atomic.Uint64
+
+	// foldRequested is set by the snapshot pool when it refuses a save because
+	// the fold is behind (RequestConfigFold), and taken by the next Tick, which
+	// folds again once.
+	foldRequested atomic.Bool
+
+	// configFoldReadFailed is set when a fold read of the log fails and
+	// cleared only when the fold marker reaches the fold target
+	// (configFoldTarget: processed while a batch is in flight, the commit
+	// index otherwise), so a good read that stops below it keeps it set. A
+	// heartbeat folds again only then. Step worker only.
+	configFoldReadFailed bool
+
+	// commitInFlight is true from a GetUpdate or GetPiggybackUpdate that
+	// hands out committed entries until the Commit that takes them advances
+	// processed, or until the engine drops the update before Commit
+	// (DiscardCommitInFlight, where it clears commitPending). The batch in
+	// flight starts at processed+1 and is folded by its own Commit. While it
+	// is set every fold path outside Commit (the heartbeat retry and the
+	// requested tick in retryConfigFold, the campaign resolver in
+	// resolveStaleStartupConfig) stops at processed; with it clear they fold
+	// to the commit index (configFoldTarget). The campaign resolver also
+	// checks the committed entries above processed read-only for a fault and
+	// refuses the campaign until the batch ends.
+	commitInFlight bool
 }
 
 // NewPeer creates a new Peer for the given shard configuration and log
@@ -312,22 +312,16 @@ func NewPeer(cfg config.Config, logReader LogReader, globalRL *server.RateLimite
 	p.durableState = p.prevState
 	p.markStep()
 
-	// Arm the config-in-log staleness watermark and install the resolver the
-	// campaign gates consult. Both happen HERE, together, so the two halves can
-	// never be half-configured: a bare raft (the adversarial harness, the
-	// state-machine unit tests) has no Peer, therefore no resolver, therefore
-	// no gate at all — it also has no membership to fold, so there is nothing
-	// for the gate to protect there.
-	//
-	// The window exists only when the recovered log commits PAST the
-	// configuration the recovered membership describes. ms.ConfigChangeID is
-	// the index of the last config change that base already accounts for, so
-	// anything at or below it is folded by construction, and a commit index of
-	// zero (a genuine first start) has no tail at all.
-	if r.log.committed > ms.ConfigChangeID {
-		p.staleConfigThrough = r.log.committed
-	}
-	p.configFoldedThrough = ms.ConfigChangeID
+	// The fold starts at its base: the snapshot's index when the recovered
+	// membership is the snapshot's, otherwise the membership's ConfigChangeID
+	// (zero for the bootstrap entry, so the fold starts at index 1). Never
+	// above the commit index. Entries above the base are folded by the commit
+	// path, SetProcessedIndex and the campaign gates (advanceConfigFold).
+	p.rebaseConfigFold(p.membership, configFoldBase(ms, logReader, r.log.committed))
+
+	// Install the resolver the campaign gates consult. A bare raft (the
+	// adversarial harness, the state-machine unit tests) has no Peer, so no
+	// resolver and no gate: it has no membership to fold either.
 	r.resolveStaleConfig = p.resolveStaleStartupConfig
 
 	// Install the full membership validator as the leader's propose-time gate.
@@ -343,108 +337,17 @@ func NewPeer(cfg config.Config, logReader LogReader, globalRL *server.RateLimite
 	r.validateConfigChange = p.validateProposedConfigChange
 	r.takeBoundConfigChange = p.takeBoundConfigChange
 
-	p.publishMembership()
 	p.syncLeaderID()
 	return p, nil
 }
 
-// resolveStaleStartupConfig folds the committed configuration tail recovered at
-// construction into the membership, and reports whether the configuration is
-// now current through the recovered commit index.
-//
-// It is the on-demand half of the staleConfigThrough watermark and is called
-// from the raft campaign gates (startElection, handleTimeoutNow) — nowhere
-// else. That placement is the whole point of the design:
-//
-//   - On the happy path it never runs. A replica that restarts into a shard
-//     with a live leader is heartbeated long before its election timer fires,
-//     and the commit pipeline clears the watermark for free in the meantime.
-//   - It runs only when this replica is about to campaign, which means the
-//     shard is already leaderless. Paying one bounded read of the local log
-//     there is strictly better than campaigning against a voting set the
-//     configuration has moved past.
-//
-// The scan starts just above configFoldedThrough — what the FOLD itself has
-// covered — not above the processed marker. Those are different facts: processed
-// is advanced by SetProcessedIndex whether or not the accompanying fold reached
-// the end, and by raftLog.restore, so resuming from it silently declares an
-// unread window empty. configFoldedThrough is written only by a fold that
-// actually offered the entries to applyMembershipEntry (the commit path, this
-// replay, and the snapshot adopt in Handle), so the residual shrinks exactly as
-// far as the work that was really done, and by the first election timeout it is
-// usually empty.
-//
-// Returning false suppresses the campaign for THIS timeout only. The caller
-// retries on the next one, exactly like the unreadable-last-log-term gate beside
-// it. Two things cause it: a local log that cannot be read (transient), and a
-// committed config entry that does not decode (permanent — the shard needs an
-// operator, and refusing to campaign on an unknowable voting set is the
-// fail-closed answer).
-func (p *Peer) resolveStaleStartupConfig() bool {
-	p.raiseStaleConfigWatermark()
-	if p.staleConfigThrough == 0 {
-		return true
-	}
-	complete, err := p.replayConfigChangesFrom(p.configFoldedThrough+1, p.staleConfigThrough)
-	if err != nil {
-		p.log().Error("configuration tail holds an undecodable committed config entry: "+
-			"refusing to campaign on a configuration this replica cannot reconstruct",
-			"shard", p.shardID,
-			"replica", p.replicaID,
-			"folded_through", p.configFoldedThrough,
-			"stale_through", p.staleConfigThrough,
-			"error", err,
-		)
-		return false
-	}
-	if !complete {
-		p.log().Warn("configuration tail unresolved: refusing to campaign against a "+
-			"possibly superseded voting set",
-			"shard", p.shardID,
-			"replica", p.replicaID,
-			"folded_through", p.configFoldedThrough,
-			"stale_through", p.staleConfigThrough,
-			"config_change_id", p.membership.configChangeID,
-		)
-		return false
-	}
-	p.staleConfigThrough = 0
-	return true
-}
-
-// raiseStaleConfigWatermark keeps staleConfigThrough current after
-// construction (#1459). NewPeer arms it from the RECOVERED commit index only,
-// but a replica can later hold a voting set older than what its own log proves
-// committed:
-//
-//   - the commit index advances while committed entries are withheld from the
-//     apply path (the engine's holdEntries during a snapshot recovery), so
-//     processConfigChanges never folds them;
-//   - a restart that kept the entries but lost the state record recovers a
-//     stale commit index below config changes that are in fact committed.
-//
-// Two facts prove an index committed: the local commit index, and a config
-// change followed by a LATER config change in this log (a leader admits a
-// config change only once every earlier one has applied, and log matching
-// carries that prefix into this log). Anything above both is uncommitted and
-// never raises the watermark, so uncommitted content never blocks an election.
-//
-// It is called only from the campaign gates, where the shard is already
-// leaderless, so the bounded read of the uncommitted tail is paid only there.
-func (p *Peer) raiseStaleConfigWatermark() {
-	l := p.r.log
-	through := max(l.committed, p.provenCommittedConfigIndex())
-	if through > p.configFoldedThrough && through > p.staleConfigThrough {
-		p.staleConfigThrough = through
-	}
-}
-
 // provenCommittedConfigIndex returns the highest index of a config change in
 // this log above the commit index that a later config change in the same log
-// proves committed, or zero when there is none. A read failure ends the scan
-// with what it found: it can only under-report, which leaves the uncommitted
-// side of the decision where it was and blocks nothing.
-func (p *Peer) provenCommittedConfigIndex() uint64 {
+// proves committed, or zero when there is none. The bool is false when a read
+// error or an empty read stops the scan below the last index: what the unread
+// range holds is unknown, so it never reads as "no later config change found".
+// The caller refuses the campaign for this timeout and retries on the next.
+func (p *Peer) provenCommittedConfigIndex() (uint64, bool) {
 	l := p.r.log
 	low := max(l.committed, p.configFoldedThrough) + 1
 	if first := l.firstIndex(); low < first {
@@ -455,7 +358,7 @@ func (p *Peer) provenCommittedConfigIndex() uint64 {
 	for low <= last {
 		entries, err := l.entries(low, last+1, p.r.maxReplicationPayload)
 		if err != nil || len(entries) == 0 {
-			break
+			return prev, false
 		}
 		for i := range entries {
 			if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
@@ -464,7 +367,7 @@ func (p *Peer) provenCommittedConfigIndex() uint64 {
 		}
 		low = entries[len(entries)-1].Index + 1
 	}
-	return prev
+	return prev, true
 }
 
 // pendingConfig is one published view of raftLog.pendingAdds: the adds above
@@ -624,8 +527,8 @@ func (p *Peer) publishMembership() {
 //
 // The error is returned rather than swallowed. This path cannot fault the shard
 // itself — it runs before the engine node exists — so the strongest thing it
-// can do alone is arm the staleness watermark and refuse to campaign, which it
-// does. But refusing to campaign is a LIVENESS answer to a SAFETY fact: the
+// can do alone is store the configuration fault, which refuses every campaign,
+// and it does. But refusing to campaign is a LIVENESS answer to a SAFETY fact: the
 // replica would come up on a configuration it knows is unreconstructable and
 // then serve reads and ack the leader from it, with one ERROR line as the only
 // signal. The commit path faults the shard for the identical bytes
@@ -635,8 +538,8 @@ func (p *Peer) publishMembership() {
 //
 // The INCOMPLETE-but-not-corrupt case is deliberately not an error: an unread
 // window is a window this replica may yet read (the commit pipeline, or
-// resolveStaleStartupConfig on demand), so it arms the watermark and nothing
-// more. Only "these committed bytes will never decode" is terminal.
+// resolveStaleStartupConfig on demand), so the fold marker stays at the gap,
+// UnfoldedConfig records it, and nothing more. Only "these committed bytes will never decode" is terminal.
 func (p *Peer) SetProcessedIndex(index uint64) (uint64, error) {
 	// The state machine marker is durable, but it is not authority over
 	// what COMMITTED. An on-disk SM whose lastApplied outruns the recovered
@@ -655,154 +558,25 @@ func (p *Peer) SetProcessedIndex(index uint64) (uint64, error) {
 		index = p.r.log.committed
 	}
 	p.r.log.processed = index
-	// An incomplete or undecodable fold arms the watermark; an undecodable entry is also returned.
-	complete, err := p.replayConfigChangesTo(index)
-	switch {
-	case err == nil && complete:
-		// The fold covered everything up to index, so a watermark at or below it
-		// is resolved — the same free resolution processConfigChanges performs
-		// when the commit pipeline reaches the watermark.
-		if index >= p.staleConfigThrough {
-			p.staleConfigThrough = 0
-		}
-	default:
-		if index > p.staleConfigThrough {
-			p.staleConfigThrough = index
-		}
+	// The fold resumes at its marker, not at the log's first index: entries at
+	// or below the marker are already folded, and offering them again (the
+	// bootstrap entry above all) would undo what was folded since. An unread
+	// window stops it at the gap; the commit path or a campaign gate reads it
+	// later. A fault is stored for the engine and returned.
+	complete, err := p.advanceConfigFold(index, nil)
+	if err != nil || !complete {
 		// Recorded, not logged, for the same reason as the clamp above: the
 		// Host reads it through Peer.UnfoldedConfig and logs it on its own
 		// logger.
 		p.unfoldedConfig = UnfoldedConfig{
 			Index:         index,
 			FoldedThrough: p.configFoldedThrough,
-			StaleThrough:  p.staleConfigThrough,
+			StaleThrough:  index,
 			Err:           err,
 			recorded:      true,
 		}
 	}
-	// The watermark is armed either way before this returns, so a caller that
-	// chooses to ignore the error still gets the old fail-closed campaigning
-	// behaviour rather than nothing.
 	return index, err
-}
-
-// replayConfigChangesTo folds committed config changes at or below index into
-// the membership. Entries already covered by the recovered snapshot membership
-// are skipped by the replay guard, so only the (snapshotIndex, index] window
-// has any effect. index must not exceed p.r.log.committed; callers clamp it.
-//
-// It reports what replayConfigChangesFrom reports: whether the fold REACHED
-// index, and the fatal error of an undecodable committed config entry.
-func (p *Peer) replayConfigChangesTo(index uint64) (bool, error) {
-	return p.replayConfigChangesFrom(p.r.log.firstIndex(), index)
-}
-
-// replayConfigChangesFrom folds committed config changes in [low, index] into
-// the membership and reports whether it REACHED index — that is, whether the
-// membership can now be trusted to describe the configuration as of index.
-//
-// low is raised to the log's first available index, so a caller may pass any
-// lower bound it can justify; see resolveStaleStartupConfig for why the
-// processed marker is one.
-//
-// A compacted floor counts as reached: every index below it is subsumed by the
-// snapshot whose membership this replica recovered, which is precisely the base
-// the replay builds on. Any OTHER read failure does not, because the entries it
-// could not read may carry config changes and the caller must not treat an
-// unread window as an empty one.
-//
-// The error return is the FATAL case, separate from the incomplete one: a
-// committed config-carrying entry whose payload does not decode. It is not a
-// window this replica has yet to read, it is one it can never read, and the
-// membership it defines is unknowable here while every peer holds it. See
-// applyMembershipEntry.
-//
-// Whatever it reaches is recorded in configFoldedThrough, so a later resumption
-// starts where this one really stopped rather than where the state machine's
-// marker happens to sit.
-func (p *Peer) replayConfigChangesFrom(low, index uint64) (bool, error) {
-	if first := p.r.log.firstIndex(); low < first {
-		low = first
-	}
-	if low > index {
-		return true, nil
-	}
-	// The highest index actually OFFERED to applyMembershipEntry, seeded one
-	// below the scan's start so a scan that reads nothing records nothing.
-	folded := low - 1
-	changed := false
-	complete := true
-	var fatal error
-	const chunk uint64 = 1024
-	for low <= index {
-		high := low + chunk
-		if high > index+1 {
-			high = index + 1
-		}
-		// Bound each read in BYTES as well as in entries. A 1024-entry chunk of
-		// arbitrary log entries — config changes are interspersed with ordinary
-		// data entries — is otherwise unbounded (maxSize 0), up to
-		// 1024×MaxApplyEntrySize per read at startup. limitEntrySize always
-		// returns at least one entry and the loop advances by the last index
-		// read, so the byte bound cannot stall progress even on a lone oversized
-		// entry.
-		entries, err := p.r.log.entries(low, high, p.r.maxReplicationPayload)
-		if err != nil || len(entries) == 0 {
-			// Compacted: the snapshot membership already covers everything
-			// below the compaction floor, so the replay is COMPLETE at this
-			// point rather than merely stopped. Any other outcome leaves a
-			// window this replica has not read, and reporting that as complete
-			// is what would let a campaign run against a superseded voting set.
-			complete = errors.Is(err, logdb.ErrCompacted)
-			if complete {
-				folded = index
-			}
-			slog.Debug("config change replay stopped",
-				"shard", p.shardID,
-				"replica", p.replicaID,
-				"low", low,
-				"complete", complete,
-				"error", err,
-			)
-			break
-		}
-		for i := range entries {
-			// applyMembershipEntry folds both the bootstrap EntryInitialMembership
-			// at index 1 (which is the first entry replayed when the scan starts at
-			// firstIndex) and every incremental EntryConfigChange above it. It
-			// converges on the committed role and logs any deterministic refusal.
-			applied, err := p.applyMembershipEntry(entries[i])
-			if applied {
-				changed = true
-			}
-			if err != nil {
-				// Stop at the corrupt entry, not past it: everything above it is
-				// defined relative to a membership this replica cannot build.
-				fatal = err
-				complete = false
-				break
-			}
-			folded = entries[i].Index
-		}
-		if fatal != nil {
-			break
-		}
-		low = entries[len(entries)-1].Index + 1
-	}
-	if changed {
-		p.publishMembership()
-		// First fault wins: a decode failure already recorded in fatal
-		// describes the entry that stopped the replay, which is more specific
-		// than the configuration it left behind.
-		if err := p.syncRaftRemotes(); err != nil && fatal == nil {
-			fatal = err
-		}
-		p.clearJoiningIfKnown()
-	}
-	if folded > p.configFoldedThrough {
-		p.configFoldedThrough = folded
-	}
-	return complete, fatal
 }
 
 // SetOnCampaign sets the callback that fires when the raft state machine
@@ -868,8 +642,56 @@ func (p *Peer) Tick() {
 	// no vote traffic, so the owed window it lowers reaches the hard state
 	// (voteHeldDown). A no-op once the hold-down is over.
 	p.r.voteHeldDown()
+	if p.foldRequested.Swap(false) {
+		p.retryConfigFold()
+	}
 	p.r.tickFunc(p.r)
 	p.syncLeaderID()
+}
+
+// RequestConfigFold asks the step worker to fold the committed config entries
+// again at its next Tick. The snapshot pool calls it when it refuses a save
+// because the fold marker is below the snapshot's index: a fold that stopped at
+// a failed read otherwise waits for a commit batch, a heartbeat or a campaign,
+// and a shard with no new entry and no leader traffic gets none of them. Safe
+// from any goroutine; requests before the next Tick are one request.
+func (p *Peer) RequestConfigFold() {
+	p.foldRequested.Store(true)
+}
+
+// DiscardCommitInFlight records that the update a GetUpdate or
+// GetPiggybackUpdate handed out will not reach Commit: the engine dropped it
+// (an unloaded or stopped incarnation, a failed save, a shutdown, a panic, a
+// sealed barrier). Its committed entries stay above processed and are offered
+// again by a later update. The engine calls it with node.raftMu held, where it
+// clears commitPending for that update.
+func (p *Peer) DiscardCommitInFlight() {
+	p.commitInFlight = false
+}
+
+// retryConfigFold folds again up to configFoldTarget, when the fold marker is
+// below it: one pass that stops at the first entry it cannot read. That is the
+// one rule on every fold path (this retry, the requested Tick, the campaign
+// gate): while a batch is in flight (commitInFlight) the fold stops at
+// log.processed, since the batch is folded by its own Commit; with nothing in
+// flight it folds to the commit index. Called from the step worker only,
+// on a heartbeat after a failed read (configFoldReadFailed) and on a
+// requested Tick, so reads never overlap and a store that keeps failing costs
+// one read per heartbeat. A configuration fault found on the way is stored,
+// so the engine fails the shard.
+func (p *Peer) retryConfigFold() {
+	to := p.configFoldTarget()
+	if p.configFault != nil || p.configFoldedThrough >= to {
+		return
+	}
+	if _, err := p.advanceConfigFold(to, nil); err != nil {
+		p.log().Error("configuration fold retry found a configuration fault",
+			"shard", p.shardID,
+			"replica", p.replicaID,
+			"folded_through", p.configFoldedThrough,
+			"error", err,
+		)
+	}
 }
 
 // DrainMessages extracts and returns all pending outbound messages
@@ -1077,63 +899,29 @@ func (p *Peer) Handle(msg proto.Message) error {
 		p.r.log.committed > committedBefore
 	if msg.Type == proto.InstallSnapshot && err == nil && !staleTerm && !wireOrigin &&
 		snapshotProcessed {
-		// Adopt the snapshot's membership on BOTH branches, gated on it
-		// not being older than what we already have.
-		//
-		// The matching-log branch also advances the processed marker to
-		// the snapshot index, so config changes in (processed, ss.Index]
-		// are never emitted as CommittedEntries and never reach
-		// processConfigChanges — the ONLY place membership is applied
-		// under commit-time semantics. Skipping the adoption there would
-		// silently drop them, leaving this replica computing quorum over
-		// a smaller voting set than the rest of the cluster.
-		//
-		// Adopting is safe because an applied config change always has
-		// index <= processed <= committed < ss.Index (handleSnapshot
-		// early-rejects ss.Index <= committed), so the snapshot's
-		// membership can never be older than the local one. Config
-		// changes RETAINED above ss.Index still apply normally: the
-		// membership.apply replay guard skips anything at or below the
-		// adopted ConfigChangeID and applies the rest.
-		// A restore always adopts (the log was fully replaced). The
-		// matching branch adopts only when the snapshot is STRICTLY newer,
-		// so an equal ConfigChangeID (identical configuration) or a
-		// locally-newer one (config changes already applied above
-		// ss.Index) leaves the local membership untouched.
-		//
-		// A JOINING node always adopts. Its membership is incomplete by
-		// construction (the bootstrap confState is not in the log), and it
-		// has usually already applied its own AddNode — so the local
-		// ConfigChangeID EQUALS the snapshot's and the strictly-newer test
-		// rejects the only message that can repair it, leaving the replica
-		// permanently unable to campaign or to vote for the shard's real members.
+		// An accepted snapshot lies above the commit index, and so above the
+		// fold marker, on the log-matching fast-forward and the full restore
+		// alike: its membership is the configuration as of ss.Index. rebase
+		// adopts it and moves the marker to ss.Index, and drops a campaign view.
+		// Config changes kept above ss.Index are folded by the commit path as
+		// they commit. The matching branch also advances the processed marker to
+		// ss.Index, so changes in (processed, ss.Index] never reach
+		// processConfigChanges: skipping the adoption would drop them.
 		ss := msg.Snapshot
 		pending := p.r.log.pendingSnapshot()
 		restored := pending != nil && pending != pendingBefore
-		joining := p.joining.Load()
-		if restored || joining || ss.Membership.ConfigChangeID > p.membership.configChangeID {
-			p.membership = p.newMembership(ss.Membership)
-			// The adopted membership covers every config change up to the
-			// snapshot's index, so the fold marker moves with it. Without this the
-			// on-demand fold would re-scan a window the snapshot already answered —
-			// or, worse for a compacted log, report it unread.
-			if ss.Index > p.configFoldedThrough {
-				p.configFoldedThrough = ss.Index
-			}
-			// Publish immutable snapshot for concurrent readers.
-			p.publishMembership()
-			// handleSnapshot refuses an over-cap membership before it can be
-			// adopted, so this is a backstop; it is folded into err rather
-			// than returned early so the leader-ID publication below still
-			// runs, exactly as it does for a step error.
-			if syncErr := p.syncRaftRemotes(); syncErr != nil && err == nil {
-				err = syncErr
-			}
-			// Snapshot delivers the full cluster membership. A joining
-			// node now has complete membership knowledge and can enforce
-			// per-shard message authorization.
-			p.setJoining(false)
+		p.rebaseConfigFold(p.newMembership(ss.Membership), ss.Index)
+		// handleSnapshot refuses an over-cap membership before it can be
+		// adopted, so this is a backstop; it is folded into err rather
+		// than returned early so the leader-ID publication below still
+		// runs, exactly as it does for a step error.
+		if syncErr := p.syncRaftRemotes(); syncErr != nil && err == nil {
+			err = syncErr
 		}
+		// Snapshot delivers the full cluster membership. A joining
+		// node now has complete membership knowledge and can enforce
+		// per-shard message authorization.
+		p.setJoining(false)
 		if restored {
 			// Mark pending snapshot for HasUpdate fast-path so the
 			// engine processes the snapshot even if no other state
@@ -1142,6 +930,17 @@ func (p *Peer) Handle(msg proto.Message) error {
 		}
 	}
 
+	// A follower's log can be replaced under a campaign view: the view then
+	// rests on entries this replica no longer holds, and is dropped.
+	if syncErr := p.dropViewOnReplacedLog(); syncErr != nil && err == nil {
+		err = syncErr
+	}
+	// A heartbeat is the leader's periodic contact. A follower whose fold
+	// stopped at a failed read, at restart or in a commit batch, reads again
+	// here, so it does not wait for a new entry to fold the committed window.
+	if msg.Type == proto.Heartbeat && err == nil && p.configFoldReadFailed {
+		p.retryConfigFold()
+	}
 	p.syncLeaderID()
 	return err
 }
@@ -1374,23 +1173,17 @@ func (p *Peer) WireVersion() uint64 {
 
 // membershipVotingBitCount returns how many ReadIndex ackBits positions the
 // peer's CURRENT membership would occupy once mirrored into the raft layer:
-// every voter and every witness other than this replica, plus self, which
-// rebuildReplicaToBit seats at bit 0 unconditionally. It counts the membership
-// rather than the raft maps because it must be answerable BEFORE syncRaftRemotes
-// mutates them.
-func (p *Peer) membershipVotingBitCount() int {
-	count := 1
-	for id := range p.membership.addresses {
-		if id != p.replicaID {
-			count++
-		}
-	}
-	for id := range p.membership.witnesses {
-		if id != p.replicaID {
-			count++
-		}
-	}
-	return count
+// every voter and every witness other than this replica, plus this replica's
+// own bit when it holds a vote. An observer holds none, so it does not count
+// itself: an observer of a full 64-voter shard occupies no position and must
+// not fail the shard. The self rule is raft.selfHoldsVotingBit applied to the
+// role m gives this replica, which is the role checkSelfRole derives from m:
+// a listed observer holds no bit, a listed voter or witness holds one, and a
+// replica m does not list keeps its current role. It counts the membership
+// rather than the raft maps because it must be answerable BEFORE
+// syncRaftRemotes mutates them.
+func (p *Peer) membershipVotingBitCount(m *membership) int {
+	return votingBitsFor(m.addresses, m.witnesses, m.observers, p.replicaID, p.r.isObserver)
 }
 
 // syncRaftRemotes synchronizes the raft state machine's remote tracking
@@ -1419,14 +1212,27 @@ func (p *Peer) membershipVotingBitCount() int {
 // entry there would make replicas diverge. Failing the shard is the honest
 // response to a committed entry this build cannot represent.
 func (p *Peer) syncRaftRemotes() error {
-	if n := p.membershipVotingBitCount(); n > maxVotingMembers {
+	m := p.membership
+	if p.view != nil {
+		m = p.view.m
+	}
+	err := p.syncRaftRemotesTo(m)
+	if err != nil {
+		p.storeConfigFault(err)
+	}
+	return err
+}
+
+// syncRaftRemotesTo mirrors m into raft's voting maps; see syncRaftRemotes.
+func (p *Peer) syncRaftRemotesTo(m *membership) error {
+	if n := p.membershipVotingBitCount(m); n > maxVotingMembers {
 		slog.Error("shard membership exceeds the ReadIndex ackBits word: failing the shard rather than mirroring a voting set that cannot be tracked",
 			"shard", p.shardID,
 			"replica", p.replicaID,
 			"voting_members", n,
 			"max_voting_members", maxVotingMembers,
-			"voters", len(p.membership.addresses),
-			"witnesses", len(p.membership.witnesses))
+			"voters", len(m.addresses),
+			"witnesses", len(m.witnesses))
 		return ErrTooManyVotingMembers
 	}
 	nextIdx := p.r.log.lastIndex() + 1
@@ -1437,7 +1243,7 @@ func (p *Peer) syncRaftRemotes() error {
 	// wait. Recreating it at next=lastIndex+1 would immediately probe a
 	// potentially still-restoring node, drawing the compacted-hint
 	// rejection and a redundant full snapshot re-send.
-	for id := range p.membership.addresses {
+	for id := range m.addresses {
 		if id == p.replicaID {
 			continue
 		}
@@ -1451,7 +1257,7 @@ func (p *Peer) syncRaftRemotes() error {
 	}
 	// Remove departed remotes.
 	for id := range p.r.remotes {
-		if !p.membership.isVoter(id) {
+		if !m.isVoter(id) {
 			delete(p.r.remotes, id)
 			// If the departed node was the leader transfer target, clear
 			// the transfer state. Otherwise the cluster stays
@@ -1468,7 +1274,7 @@ func (p *Peer) syncRaftRemotes() error {
 	}
 
 	// Add new observers.
-	for id := range p.membership.observers {
+	for id := range m.observers {
 		if id == p.replicaID {
 			continue
 		}
@@ -1478,13 +1284,13 @@ func (p *Peer) syncRaftRemotes() error {
 	}
 	// Remove departed observers.
 	for id := range p.r.observers {
-		if !p.membership.isObserver(id) {
+		if !m.isObserver(id) {
 			delete(p.r.observers, id)
 		}
 	}
 
 	// Add new witnesses.
-	for id := range p.membership.witnesses {
+	for id := range m.witnesses {
 		if id == p.replicaID {
 			continue
 		}
@@ -1494,7 +1300,7 @@ func (p *Peer) syncRaftRemotes() error {
 	}
 	// Remove departed witnesses.
 	for id := range p.r.witnesses {
-		if !p.membership.isWitness(id) {
+		if !m.isWitness(id) {
 			delete(p.r.witnesses, id)
 		}
 	}
@@ -1502,22 +1308,22 @@ func (p *Peer) syncRaftRemotes() error {
 	// Mirror the replicated witness policy into the raft layer so the
 	// leader-side propose gate (validateConfigChangePolicy) enforces the
 	// same policy as the membership validators.
-	p.r.maxWitnesses = p.membership.maxWitnesses
-	p.r.requireFullReplicaMajority = p.membership.requireFullReplicaMajority
+	p.r.maxWitnesses = m.maxWitnesses
+	p.r.requireFullReplicaMajority = m.requireFullReplicaMajority
 
 	// Track whether this replica is still in the configuration. A removed
 	// replica must stop campaigning: the surviving configuration computes
 	// its quorum without it, so its self-counted vote could elect it leader
 	// for a term the real configuration is also electing a leader in.
-	p.r.setSelfMembership(p.membership.isMember(p.replicaID))
+	p.r.setSelfMembership(m.isMember(p.replicaID))
 
 	// Cross-check the locally configured witness AND non-voting roles against
 	// the replicated configuration this call just applied. A committed
 	// AddWitness or AddObserver naming this replica, or an AddNode promoting it
 	// out of either set, is the point at which the two can start to disagree.
-	p.r.checkSelfRole(p.membership.isMember(p.replicaID),
-		p.membership.isWitness(p.replicaID),
-		p.membership.isObserver(p.replicaID))
+	p.r.checkSelfRole(m.isMember(p.replicaID),
+		m.isWitness(p.replicaID),
+		m.isObserver(p.replicaID))
 
 	// Drop vote records for replicas that just left. The election quorum is
 	// computed over the voting set this call just reshaped; a stale grant
@@ -1599,7 +1405,7 @@ func (p *Peer) checkLeaderSelfRemoval() {
 //
 // A committed entry is never re-delivered, so neither outcome may be treated as
 // "try again later" by the caller.
-func (p *Peer) applyMembershipEntry(e proto.Entry) (bool, error) {
+func (p *Peer) applyConfigEntry(m *membership, e proto.Entry) (*membership, bool, error) {
 	switch e.Type & proto.EntryTypeMask {
 	case proto.EntryInitialMembership:
 		// The founding configuration is defined to live at exactly
@@ -1622,7 +1428,7 @@ func (p *Peer) applyMembershipEntry(e proto.Entry) (bool, error) {
 				"entry_index", e.Index,
 				"bootstrap_index", BootstrapMembershipIndex,
 			)
-			return false, nil
+			return m, false, nil
 		}
 		ms, err := initialMembershipFromEntry(e)
 		if err != nil {
@@ -1632,10 +1438,9 @@ func (p *Peer) applyMembershipEntry(e proto.Entry) (bool, error) {
 				"entry_index", e.Index,
 				"error", err,
 			)
-			return false, ErrCorruptConfigEntry
+			return m, false, ErrCorruptConfigEntry
 		}
-		p.membership = p.newMembership(ms)
-		return true, nil
+		return p.newMembership(ms), true, nil
 	case proto.EntryConfigChange:
 		// A zero-length payload is left as a silent no-op.
 		// It is not the corruption case: every replica reads the same nothing and
@@ -1643,7 +1448,7 @@ func (p *Peer) applyMembershipEntry(e proto.Entry) (bool, error) {
 		// propose-time gate refuses any payload that does not decode), so it
 		// is a shape that only appears in synthetic entries.
 		if len(e.Cmd) == 0 {
-			return false, nil
+			return m, false, nil
 		}
 		var cc proto.ConfigChange
 		if _, err := cc.UnmarshalFrom(e.Cmd); err != nil {
@@ -1654,9 +1459,9 @@ func (p *Peer) applyMembershipEntry(e proto.Entry) (bool, error) {
 				"entry_type", e.Type,
 				"error", err,
 			)
-			return false, ErrCorruptConfigEntry
+			return m, false, ErrCorruptConfigEntry
 		}
-		if err := p.membership.apply(cc, e.Index); err != nil {
+		if err := m.apply(cc, e.Index); err != nil {
 			// A committed wire version this build cannot read is FATAL, like
 			// an undecodable entry: skipping it would leave this replica
 			// sending a version its peers have switched away from, and every
@@ -1669,7 +1474,7 @@ func (p *Peer) applyMembershipEntry(e proto.Entry) (bool, error) {
 					"entry_index", e.Index,
 					"wire_version", cc.WireVersion,
 				)
-				return false, err
+				return m, false, err
 			}
 			// The Host membership API pre-validates against current membership
 			// (ValidateConfigChange) before proposing, so a skip on the leader's
@@ -1683,91 +1488,36 @@ func (p *Peer) applyMembershipEntry(e proto.Entry) (bool, error) {
 				"entry_type", e.Type,
 				"error", err,
 			)
-			return false, nil
+			return m, false, nil
 		}
-		return true, nil
+		return m, true, nil
 	default:
-		return false, nil
+		return m, false, nil
 	}
 }
 
-// processConfigChanges scans COMMITTED entries for config changes and
-// applies them to the peer's membership, publishing the updated snapshot
-// and syncing raft remote tracking. Called from Peer.Commit: membership
-// takes effect at commit time (etcd/dragonboat model), not on log append.
-// It returns the FATAL error of an undecodable committed config entry, which
-// Peer.Commit propagates and the engine turns into a shard fault (failCommit).
-// That is the point of the return value: recovery treats the identical bytes as
-// fatal, and runtime failing open while recovery fails closed over the same
-// input is a divergence generator: the live replica keeps serving on a
-// configuration only it holds, and persists it with the next snapshot.
+// processConfigChanges folds a committed batch into the membership: it advances
+// the fold to the batch's last index, taking entries from the batch and reading
+// an unread gap below it from the log first. Called from Peer.Commit:
+// membership takes effect at commit time (etcd/dragonboat model), not on log
+// append. Entries at or below the fold marker are skipped (the bootstrap entry
+// replaces the membership wholesale); Peer.Commit still hands every entry to the
+// state machine.
 //
-// A deterministic apply REFUSAL is still ignored, and must be: every replica
-// evaluates it identically, so it is agreement, not corruption. See
-// applyMembershipEntry.
+// It returns the fault of a committed config entry that does not decode, a wire
+// version outside this build's window, or a membership the raft mirror cannot
+// hold. Peer.Commit propagates it and the engine fails the shard (failCommit).
+// A deterministic apply REFUSAL is ignored, and must be: every replica
+// evaluates it identically, so it is agreement, not corruption. A gap that
+// cannot be read is not a fault: the marker stays below it and the next batch
+// or campaign reads it again.
 func (p *Peer) processConfigChanges(entries []proto.Entry) error {
-	needsSync := false
-	var fatal error
-	for i := range entries {
-		applied, err := p.applyMembershipEntry(entries[i])
-		if applied {
-			needsSync = true
-		}
-		if err != nil {
-			fatal = err
-			break
-		}
-		if entries[i].Index > p.configFoldedThrough {
-			p.configFoldedThrough = entries[i].Index
-		}
+	n := len(entries)
+	if n == 0 {
+		return nil
 	}
-	if fatal != nil {
-		// Publish whatever was folded before the corrupt entry so the shard's
-		// last coherent configuration is the one its readers see, then fail.
-		if needsSync {
-			p.publishMembership()
-			// The shard is already failing on fatal, which names the corrupt
-			// entry and is the more useful diagnosis; this one is logged
-			// rather than substituted. The raft mirror is left on the last
-			// configuration that fit either way.
-			if syncErr := p.syncRaftRemotes(); syncErr != nil {
-				slog.Error("membership mirror not synced while failing the shard",
-					"shard", p.shardID,
-					"replica", p.replicaID,
-					"error", syncErr)
-			}
-			p.clearJoiningIfKnown()
-		}
-		return fatal
-	}
-	// The ordinary commit pipeline reaching the startup staleness watermark
-	// resolves the recovered configuration for FREE: every committed entry at
-	// or below it has now been offered to applyMembershipEntry, which is the
-	// same fold resolveStaleStartupConfig would perform by reading the log
-	// back. This is the branch that keeps a restart into a healthy shard from
-	// ever paying for that read. It is deliberately outside the needsSync test:
-	// a tail that contained NO config change resolves the watermark just as
-	// conclusively as one that did.
-	if n := len(entries); n > 0 && entries[n-1].Index >= p.staleConfigThrough {
-		p.staleConfigThrough = 0
-	}
-	if needsSync {
-		// Publish immutable snapshot for concurrent readers.
-		p.publishMembership()
-		// Terminal for this shard: a committed configuration this build cannot
-		// represent. Returning here reaches the engine's failCommit, which
-		// marks the node failed and fires OnShardFailed, exactly as it does
-		// for a config entry that will not decode.
-		if err := p.syncRaftRemotes(); err != nil {
-			return err
-		}
-		// A committed entry that gave this replica a membership beyond itself
-		// ends the joining window: it now knows every member and can enforce
-		// per-shard authorization. The bootstrap EntryInitialMembership is the
-		// ordinary carrier of that on the replicate path.
-		p.clearJoiningIfKnown()
-	}
-	return nil
+	_, err := p.advanceConfigFold(entries[n-1].Index, entries)
+	return err
 }
 
 // ReadIndex requests a linearizable read at the current commit index.
@@ -1854,6 +1604,11 @@ func (p *Peer) RequestLeaderTransfer(target uint64) error {
 // Checks are ordered cheapest-first: slice length and field comparisons
 // before entriesToSave() which requires arithmetic on inmem indices.
 func (p *Peer) HasUpdate(lastApplied uint64) bool {
+	// A stored configuration fault is an update: GetUpdate returns it, and
+	// the engine fails the shard on it.
+	if p.configFault != nil {
+		return true
+	}
 	if len(p.r.msgs) > 0 {
 		return true
 	}
@@ -1905,6 +1660,12 @@ func (p *Peer) appliedReleasePending(lastApplied uint64) bool {
 // lastApplied is the highest index the engine has applied, used to
 // determine which committed entries to include.
 func (p *Peer) GetUpdate(moreEntriesToApply bool, lastApplied uint64) (proto.Update, error) {
+	// A stored configuration fault comes first, before anything is taken out
+	// of raft: the engine fails the shard on this error, whoever found the
+	// fault and whether or not anything committed.
+	if p.configFault != nil {
+		return proto.Update{}, p.configFault
+	}
 	hs := p.r.hardState()
 
 	// Detect a state change before updating prevState; stateUnpersisted forces one.
@@ -1938,6 +1699,7 @@ func (p *Peer) GetUpdate(moreEntriesToApply bool, lastApplied uint64) (proto.Upd
 		if len(committedEntries) > 0 {
 			update.CommittedEntries = committedEntries
 			update.SetCommittedEntriesPooled(pooled)
+			p.commitInFlight = true
 		}
 	}
 
@@ -2077,6 +1839,7 @@ func (p *Peer) GetPiggybackUpdate(lastApplied uint64) (proto.Update, error) {
 	if len(committedEntries) == 0 {
 		return proto.Update{}, nil
 	}
+	p.commitInFlight = true
 	hs := p.r.hardState()
 	if hs.Commit > saved {
 		hs.Commit = saved
@@ -2169,6 +1932,10 @@ func (p *Peer) RequeueMessages(msgs []proto.Message) {
 // Returns an error if the log reader detects a gap in the entry range,
 // which indicates a bug in the entry persistence pipeline.
 func (p *Peer) Commit(update proto.Update) error {
+	// A stored configuration fault fails the shard (failCommit).
+	if p.configFault != nil {
+		return p.configFault
+	}
 	// Register durable state with the LogReader FIRST. These are the only
 	// fallible steps in Commit; running them before any marker advances
 	// keeps an error fully RE-DELIVERABLE — the processed marker has not
@@ -2200,6 +1967,7 @@ func (p *Peer) Commit(update proto.Update) error {
 	if len(update.CommittedEntries) > 0 {
 		lastProcessed := update.CommittedEntries[len(update.CommittedEntries)-1].Index
 		p.r.log.appliedTo(lastProcessed)
+		p.commitInFlight = false
 
 		// Apply committed config changes to membership and sync raft
 		// remotes. This is THE point where membership takes effect
@@ -2901,15 +2669,17 @@ func (p *Peer) AppliedClamp() AppliedClamp {
 }
 
 // UnfoldedConfig describes SetProcessedIndex failing to fold the committed
-// config changes below the state machine's applied index, which arms the
-// staleness watermark so the replica will not campaign until they are folded.
+// config changes below the state machine's applied index. The fold marker
+// stays at the gap, and the replica will not campaign until the marker reaches
+// its commit index.
 // The zero value means the fold was complete.
 type UnfoldedConfig struct {
 	// Index is the applied index the fold had to reach.
 	Index uint64
 	// FoldedThrough is the index the fold did reach.
 	FoldedThrough uint64
-	// StaleThrough is the staleness watermark the failure armed.
+	// StaleThrough is the index the fold has yet to reach: no campaign runs
+	// until the fold marker is there.
 	StaleThrough uint64
 	// Err is the fold's error: nil for a window that could not be read,
 	// ErrCorruptConfigEntry for one that will never decode.

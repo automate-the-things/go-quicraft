@@ -134,6 +134,40 @@ pool. Replacing a CA is the [CA rollover runbook](ca-rollover.md).
 connection rather than reporting "not revoked", in every mode including
 `"crl"`.
 
+#### A CRL error per mode
+
+A CRL error means a not-found lookup cannot be trusted as "not revoked":
+`ErrCRLStale` (no fresh CRL is loaded) or `ErrNoCRLForIssuer` (CRL files are
+configured, but none of the loaded CRLs is signed by the leaf's issuer). Each
+issuer in the bundle that issues peer leaves needs its CRL loaded, as its own
+file or as another PEM block in a configured file. `CRLPaths` is fixed when
+the checker starts: `ReloadMTLS` does not add paths. A serial
+found on a loaded CRL is revoked in every mode, whatever the errors.
+
+A CRL is matched to its issuer by the exact DER bytes of its issuer name
+against the CA's subject plus its signature, the rule Go applies between a
+leaf and its CA. A CA reissued with a differently encoded subject needs a CRL
+signed under the new encoding; a CRL whose issuer name matches no CA in the
+bundle byte for byte fails the load with `ErrCRLSignature`. A CRL, or a CRL entry, carrying a critical
+extension the checker does not handle (an Issuing Distribution Point, as in a
+partitioned CRL, a Certificate Issuer entry, as in an indirect CRL, or a
+Delta CRL Indicator) fails the load with a `*CRLCriticalExtensionError`,
+which matches `ErrCRLUnhandledCriticalExtension` and `ErrInvalidCRL` under
+`errors.Is`. Either failure keeps the previous set and marks it stale, so the
+refused CRL never counts as its issuer's coverage.
+
+| `Mode` | CRL error under enforcement | With `AllowSoftFail` |
+|---|---|---|
+| `"crl"` | refused | admitted |
+| `"both"` | refused | admitted unless OCSP says revoked |
+| `"any"`, no responder | refused | admitted |
+| `"any"`, with a responder | refused, even when OCSP answers good | admitted unless OCSP says revoked |
+| `"ocsp"` | not consulted | not consulted |
+
+A refused handshake fails; a live connection whose leaf is refused is closed
+by the next 30-second check with `QUICErrRevoked`. A leaf whose issuer is not
+in the bundle at all is refused with `ErrNoIssuerCertificate` instead.
+
 The check is installed as `VerifyConnection`, so resumed sessions are checked
 too, and live connections are re-checked every 30 seconds.
 
