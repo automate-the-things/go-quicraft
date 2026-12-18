@@ -13,6 +13,7 @@ package upgrade
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -616,7 +617,7 @@ func (h *harness) assertIsolated(r *replica, k string, held net.PacketConn, what
 	if got := held.LocalAddr().String(); got != r.spec.RaftAddr {
 		h.fatalf("%s: the harness holds %s, not replica %d's raft address %s", what, got, r.id+1, r.spec.RaftAddr)
 	}
-	if err := udpDetectorControl(); err != nil {
+	if err := udpDetectorControl(h.t.Context()); err != nil {
 		h.fatalf("%s: the UDP socket detector fails its positive control: %v", what, err)
 	}
 	socks, err := udpSockets(r.proc.cmd.Process.Pid)
@@ -675,8 +676,8 @@ func udpSockets(pid int) ([]string, error) {
 // process opens must be reported for this process, and gone once closed, so
 // a detector that finds nothing (wrong /proc table, wrong inode column, an
 // empty fd list) cannot pass the isolation check (#1537).
-func udpDetectorControl() error {
-	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+func udpDetectorControl(ctx context.Context) error {
+	conn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp", "127.0.0.1:0")
 	if err != nil {
 		return fmt.Errorf("open the control socket: %w", err)
 	}
@@ -712,7 +713,7 @@ func udpDetectorControl() error {
 // TestUDPDetectorControl: the detector sees a UDP socket this process opens
 // and stops seeing it once closed.
 func TestUDPDetectorControl(t *testing.T) {
-	if err := udpDetectorControl(); err != nil {
+	if err := udpDetectorControl(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 }
