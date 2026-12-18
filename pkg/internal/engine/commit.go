@@ -610,6 +610,11 @@ func (w *commitWorker) processBatch() {
 func (w *commitWorker) registerBatchLogs() {
 	failed := false
 	for i, u := range w.batch {
+		// An update with nothing stored has no range to extend; its
+		// Commit still checks the peer's configuration fault.
+		if u.Snapshot.IsEmpty() && len(u.EntriesToSave) == 0 {
+			continue
+		}
 		node := w.batchNodes[i]
 		if w.unloaded.has(u.ShardID) || node.isUnloaded() {
 			continue
