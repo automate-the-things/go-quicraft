@@ -690,10 +690,19 @@ func (p *Peer) DiscardCommitInFlight() {
 // deferTimeoutNow keeps a TimeoutNow the campaign gate refused only because
 // a batch is in flight (campaignAwaitsBatch) and reports it as handled; any
 // other outcome is returned as it is. See deferredTimeoutNow.
+//
+// The campaign gate refuses before handleTimeoutNow checks the sender, so the
+// sender is checked here (checkTimeoutNowSender) before the message is kept:
+// a TimeoutNow from anyone but this replica's leader at the current term must
+// not replace a deferred transfer that was authorised, which the check at
+// replay cannot bring back.
 func (p *Peer) deferTimeoutNow(msg proto.Message, err error) error {
 	if msg.Type != proto.TimeoutNow || !errors.Is(err, ErrStaleConfigCannotCampaign) ||
 		!p.campaignAwaitsBatch || !p.commitInFlight {
 		return err
+	}
+	if senderErr := p.r.checkTimeoutNowSender(msg); senderErr != nil {
+		return senderErr
 	}
 	slog.Info("TimeoutNow deferred until the committed batch in flight settles",
 		"shard", p.shardID,

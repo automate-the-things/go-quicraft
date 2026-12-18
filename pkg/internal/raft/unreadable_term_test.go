@@ -404,6 +404,41 @@ func TestSnapshotProbe_UnansweredFallsBackToLatestSnapshot(t *testing.T) {
 	}
 }
 
+// TestCampaignGate_UnauthorisedTimeoutNowKeepsDeferredTransfer: a TimeoutNow
+// from a replica that is not the leader arrives while an authorised transfer
+// is deferred behind the batch in flight. It is refused on its sender and
+// does not replace the deferred transfer, which campaigns once the batch
+// settles.
+func TestCampaignGate_UnauthorisedTimeoutNowKeepsDeferredTransfer(t *testing.T) {
+	quietLogs(t)
+	p, lr := foldBehindPeer(t)
+	lr.failing = false
+
+	replicateNormalAt4(t, p)
+	u := inFlightBatchAt4(t, p)
+	if err := p.Handle(transferTimeoutNow()); err != nil {
+		t.Fatalf("Handle(TimeoutNow) with a batch in flight = %v, want nil (deferred)", err)
+	}
+	forged := transferTimeoutNow()
+	forged.From = 3
+	if err := p.Handle(forged); !errors.Is(err, ErrTimeoutNowNotFromLeader) {
+		t.Fatalf("Handle(TimeoutNow from 3) = %v, want %v", err, ErrTimeoutNowNotFromLeader)
+	}
+	if !p.hasDeferredTimeoutNow || p.deferredTimeoutNow.From != 2 {
+		t.Fatalf("deferred TimeoutNow %+v (held %v), want the leader's from 2",
+			p.deferredTimeoutNow, p.hasDeferredTimeoutNow)
+	}
+
+	if err := p.Commit(u); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	p.Tick()
+	if p.r.state != candidate || p.r.term != 2 {
+		t.Fatalf("state %v term %d after the batch settled, want a candidate at term 2: "+
+			"the authorised transfer was lost", p.r.state, p.r.term)
+	}
+}
+
 // nthTermReader is a testLogReader that, once armed, counts every Term
 // lookup and fails the failAt-th one (counting from 1; 0 fails none) with an
 // error other than compacted or unavailable. calls is the number of lookups
