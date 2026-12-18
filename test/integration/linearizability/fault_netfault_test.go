@@ -1088,7 +1088,7 @@ func (w *faultWorkload) stop(minRun time.Duration, links linkFaultKind) {
 // window counts, for the window of p, the operations sent to p.serving (any
 // node when nil) that were called after p.begin, completed by p.end and kept
 // in the pruned history, and apart from them the attempts sent to p.cut that
-// were called within the window, whatever their outcome. For a handoff phase
+// overlap the window, whatever their outcome. For a handoff phase
 // (p.settle set) the attempts are the operations that overlap the transfer and
 // served those called after p.end and completed by p.settle. Call it only
 // after the clients stopped.
@@ -1107,11 +1107,16 @@ func (w *faultWorkload) window(p faultPhase, kept map[int]bool) (served, attempt
 			}
 			continue
 		}
-		if op.rec.callSeq <= p.begin || op.rec.callSeq > p.end {
+		// An attempt at the cut counts when its call interval overlaps the
+		// window, as for a transfer: a call made before the cut and still
+		// outstanding while it stood was sent to a node the cut held off.
+		if p.cut != nil && containsNode(p.cut, op.node) {
+			if op.rec.callSeq <= p.end && (op.rec.endSeq == 0 || op.rec.endSeq > p.begin) {
+				attempts++
+			}
 			continue
 		}
-		if p.cut != nil && containsNode(p.cut, op.node) {
-			attempts++
+		if op.rec.callSeq <= p.begin || op.rec.callSeq > p.end {
 			continue
 		}
 		if !op.rec.determinate || op.rec.endSeq == 0 || op.rec.endSeq > p.end || !kept[op.rec.id] {
@@ -1672,6 +1677,39 @@ func TestFaults_RecoveryCounter_OldSnapshotIsNotEvidence(t *testing.T) {
 	}
 	if c.recoveredSince(fresh, atEnd, serialMark, self) {
 		t.Fatal("a recovery begun before the mark counted")
+	}
+}
+
+// TestFaults_Window_CutAttemptInFlightAcrossCut pins the cut-side attempt
+// count to the call-interval overlap: a call made just before the cut began
+// and outstanding until after it, or never returned, is an attempt at the
+// cut, while one that returned before the cut or was called after it closed
+// is not.
+func TestFaults_Window_CutAttemptInFlightAcrossCut(t *testing.T) {
+	const cutNode, servingNode = 0, 1
+	p := faultPhase{name: "cut", begin: 10, end: 20, serving: []int{servingNode}, cut: []int{cutNode}}
+	count := func(recs ...*opRecord) int {
+		w := &faultWorkload{recorder: &opRecorder{}}
+		for _, r := range recs {
+			w.ops = append(w.ops, faultOp{node: cutNode, rec: r})
+		}
+		_, attempts := w.window(p, map[int]bool{})
+		return attempts
+	}
+	if got := count(&opRecord{callSeq: 9, endSeq: 25}); got != 1 {
+		t.Fatalf("a call made before the cut and returned after it: %d attempts, want 1", got)
+	}
+	if got := count(&opRecord{callSeq: 9}); got != 1 {
+		t.Fatalf("a call made before the cut that never returned: %d attempts, want 1", got)
+	}
+	if got := count(&opRecord{callSeq: 3, endSeq: 8}); got != 0 {
+		t.Fatalf("a call that returned before the cut: %d attempts, want 0", got)
+	}
+	if got := count(&opRecord{callSeq: 21, endSeq: 22}); got != 0 {
+		t.Fatalf("a call made after the cut closed: %d attempts, want 0", got)
+	}
+	if got := count(&opRecord{callSeq: 12, endSeq: 14}); got != 1 {
+		t.Fatalf("a call made within the cut: %d attempts, want 1", got)
 	}
 }
 
