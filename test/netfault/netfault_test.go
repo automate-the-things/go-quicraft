@@ -220,6 +220,8 @@ func TestShardIDIsNotConsulted(t *testing.T) {
 // planRun installs one seeded plan and returns the first n decisions on the
 // directed link from->to. Between them it also decides on the reverse link, so
 // a run proves the decisions of one link do not depend on traffic on another.
+// Each decision's identity and generation name one send of one run, not a
+// fault, so they are checked here and cleared from what is returned.
 func planRun(seed int64, f LinkFaults, from, to uint64, n int) []Action {
 	Heal()
 	SetSeed(seed)
@@ -227,7 +229,12 @@ func planRun(seed int64, f LinkFaults, from, to uint64, n int) []Action {
 	SetLinkFaults(to, from, f)
 	out := make([]Action, 0, n)
 	for i := 0; i < n; i++ {
-		out = append(out, Decide(1, from, to))
+		a := Decide(1, from, to)
+		if !a.Drop && (a.ID == 0 || a.Gen == 0) {
+			panic("netfault: a delivered planned decision carries no identity")
+		}
+		a.ID, a.Gen = 0, 0
+		out = append(out, a)
 		if i%3 == 0 {
 			Decide(1, to, from)
 		}
