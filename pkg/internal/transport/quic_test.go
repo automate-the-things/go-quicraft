@@ -1442,7 +1442,7 @@ func TestSendBatch_EmptyMessages(t *testing.T) {
 	target := t2.Addr().String()
 
 	// sendBatch with empty messages should handle gracefully.
-	t1.sendBatch(target, "", []proto.Message{})
+	t1.sendBatch(target, []proto.Message{})
 	// Should not panic.
 }
 

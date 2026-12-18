@@ -905,7 +905,7 @@ func TestSendBatch_WriteErrorEvictsConnection(t *testing.T) {
 	// error path can be responsible for the eviction that follows.
 	stream.CancelWrite(1)
 
-	t1.sendBatch(t2Addr, "", []proto.Message{
+	t1.sendBatch(t2Addr, []proto.Message{
 		{Type: proto.Replicate, ShardID: shardID, From: 1, To: 2, Term: 2},
 	})
 
@@ -1013,7 +1013,7 @@ func TestSendBatch_DirectWriteErrorViaConnectionClose(t *testing.T) {
 
 	// sendBatch's getStream does not find the connection and its re-dial
 	// to the stopped peer fails, so the message is dropped.
-	t1.sendBatch(t2Addr, "", []proto.Message{
+	t1.sendBatch(t2Addr, []proto.Message{
 		{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 2},
 	})
 	drops := rec.drops()
