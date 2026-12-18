@@ -2421,6 +2421,10 @@ func TestNetFaultSendWorker_TerminalExitReleasesQueuedCopies(t *testing.T) {
 	if !netFaultEnabled {
 		t.Skip("the netfault tracker exists only in a quicraft_netfault build")
 	}
+	// Each pass stubs netFaultReleaseCopy. The cleanup restores it even when
+	// a pass fails early.
+	prev := netFaultReleaseCopy
+	t.Cleanup(func() { netFaultReleaseCopy = prev })
 	for _, goexit := range []bool{false, true} {
 		const target = "127.0.0.1:1"
 		reg := registry.NewRegistry()
@@ -2437,7 +2441,6 @@ func TestNetFaultSendWorker_TerminalExitReleasesQueuedCopies(t *testing.T) {
 			t.Fatalf("Start failed: %v", err)
 		}
 		var released atomic.Int64
-		prev := netFaultReleaseCopy
 		netFaultReleaseCopy = func() { released.Add(1) }
 		g := gatedDropMetrics{entered: make(chan struct{}), release: make(chan struct{}), once: new(sync.Once), goexit: goexit}
 		tr.metrics = g
@@ -2470,9 +2473,7 @@ func TestNetFaultSendWorker_TerminalExitReleasesQueuedCopies(t *testing.T) {
 		}
 		// Give a copy released twice time to show.
 		time.Sleep(100 * time.Millisecond)
-		got := released.Load()
-		netFaultReleaseCopy = prev
-		if got != 2 {
+		if got := released.Load(); got != 2 {
 			t.Fatalf("goexit=%v: %d copies released, want 2", goexit, got)
 		}
 	}

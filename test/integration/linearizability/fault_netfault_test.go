@@ -379,9 +379,6 @@ func snapshotShardConfig(shardID, replicaID uint64) config.Config {
 	return c
 }
 
-// startCountingShard starts the shard on every founder with snapshotShardConfig
-// and state machines that count their snapshot recoveries, indexed by node.
-// It is startShardWithConfig with the create function wrapped.
 // countingCreateFunc is kvCreateFunc with every machine wrapped in a
 // recoveryCountingSM counting into n. Every replica of a counting shard,
 // founder or added later, takes its machines from here, so all of them save
@@ -394,6 +391,9 @@ func countingCreateFunc(n *recoveryCounter) (sm.CreateFunc, *smTracker) {
 	return createFn, tracker
 }
 
+// startCountingShard starts the shard on every founder with snapshotShardConfig
+// and state machines that count their snapshot recoveries, indexed by node.
+// It is startShardWithConfig with the create function wrapped.
 func startCountingShard(t *testing.T, c *testCluster, shardID uint64) []*recoveryCounter {
 	t.Helper()
 	members := c.members()
@@ -409,9 +409,62 @@ func startCountingShard(t *testing.T, c *testCluster, shardID uint64) []*recover
 		if err := h.StartShard(members, false, createFn, scfg); err != nil {
 			t.Fatalf("StartShard[%d] shard=%d failed: %v", i, shardID, err)
 		}
+		recordCountingReplica(t, h, scfg, tracker)
 	}
 	c.trackers = trackers
 	return counts
+}
+
+// countingReplica is what startCountingShard or addCountingNode gave one
+// host: the shard config and the tracker of its counting machines.
+type countingReplica struct {
+	cfg     config.Config
+	tracker *smTracker
+}
+
+// countingReplicas records, per host, the countingReplica it was started
+// with. requireCountingReplica reads it to check that a joiner runs what
+// the founders run.
+var countingReplicas sync.Map // *quicraft.Host -> countingReplica
+
+// recordCountingReplica records what h was started with and drops the
+// record when the test ends.
+func recordCountingReplica(t *testing.T, h *quicraft.Host, cfg config.Config, tracker *smTracker) {
+	t.Helper()
+	countingReplicas.Store(h, countingReplica{cfg: cfg, tracker: tracker})
+	t.Cleanup(func() { countingReplicas.Delete(h) })
+}
+
+// requireCountingReplica fails unless node idx was started by
+// addCountingNode or startCountingShard: its shard config must compact like
+// node 0's, and its machine for the shard must come from countingCreateFunc.
+// A joiner started by testCluster.addNode has no record and fails here.
+func requireCountingReplica(t *testing.T, c *testCluster, shardID uint64, idx int) {
+	t.Helper()
+	c.hostsMu.RLock()
+	founder, h, tracker := c.hosts[0], c.hosts[idx], c.trackers[idx]
+	c.hostsMu.RUnlock()
+	want, ok := countingReplicas.Load(founder)
+	if !ok {
+		t.Fatal("node[0] was not started by startCountingShard")
+	}
+	v, ok := countingReplicas.Load(h)
+	if !ok {
+		t.Fatalf("node[%d] was not started by addCountingNode", idx)
+	}
+	got, wantCfg := v.(countingReplica), want.(countingReplica).cfg
+	if got.cfg.ShardID != shardID || got.cfg.SnapshotEntries != wantCfg.SnapshotEntries ||
+		got.cfg.CompactionOverhead != wantCfg.CompactionOverhead {
+		t.Fatalf("node[%d] shard config %d/%d/%d, want shard %d with snapshot entries %d and overhead %d",
+			idx, got.cfg.ShardID, got.cfg.SnapshotEntries, got.cfg.CompactionOverhead,
+			shardID, wantCfg.SnapshotEntries, wantCfg.CompactionOverhead)
+	}
+	if tracker != got.tracker {
+		t.Fatalf("node[%d] tracker is not the one countingCreateFunc returned", idx)
+	}
+	if tracker.Get(shardID, got.cfg.ReplicaID) == nil {
+		t.Fatalf("node[%d] did not create its machine with countingCreateFunc", idx)
+	}
 }
 
 // addCountingNode is testCluster.addNode for a shard started with
@@ -443,6 +496,7 @@ func addCountingNode(t *testing.T, c *testCluster, shardID uint64) (int, *recove
 		h.Close()
 		t.Fatalf("addCountingNode: StartShard(join=true) replica=%d failed: %v", newReplicaID, err)
 	}
+	recordCountingReplica(t, h, scfg, tracker)
 	c.hostsMu.Lock()
 	idx := len(c.hosts)
 	c.hosts = append(c.hosts, h)
@@ -1538,6 +1592,7 @@ func TestFaults_AllAtOnce(t *testing.T) {
 	newIdx, _ := addCountingNode(t, cluster, shardID)
 	t.Logf("added node[%d]", newIdx)
 	waitForJoin(t, cluster, shardID, newIdx)
+	requireCountingReplica(t, cluster, shardID, newIdx)
 	end()
 
 	// A seeded minority of the founders partitioned off and healed. holdCut
