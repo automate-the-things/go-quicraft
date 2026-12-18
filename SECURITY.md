@@ -85,8 +85,13 @@ privileges the defect grants:
 read the linked material before reporting:
 
 - **A host declared `WithoutEncryption()`, or one whose barrier is plaintext
-  (`seal.NoneStrategy`), provides no at-rest confidentiality or integrity.** Snapshot
-  artifacts in particular have no integrity check under it. Plaintext is never
+  (`seal.NoneStrategy`), provides no at-rest confidentiality or integrity on
+  the paths that declaration or barrier covers.** Snapshot artifacts in
+  particular have no integrity check there. A shard with an encrypting
+  `WithShardBarriers` barrier of its own keeps its snapshots encrypted; under
+  `WithoutEncryption` that needs a log store supplied through `WithLogDB`,
+  since `NewHost` refuses per-shard barriers over the default write-ahead log
+  without `WithBarrier` (`ErrShardBarriersPlaintextWAL`). Plaintext is never
   reached by omission: `NewHost` refuses a host that neither configures a
   barrier nor makes that declaration. See [docs/seal-barrier/architecture.md](docs/seal-barrier/architecture.md).
 - **DEK confidentiality after a purge is GC-bounded, not enclave-bounded.**
@@ -134,7 +139,8 @@ read the linked material before reporting:
   derivation, the ciphertext header, the nonce-reuse tracker and the invocation
   counter are all skipped by design, because the external encryptor owns its
   key and nonce management. `Rotate` and `PurgeEpochsBefore` return
-  `ErrHardwareMode`. A weakness in the injected encryptor is that encryptor's
+  `ErrHardwareMode`; for a delegated `WithBarrier` barrier the host still
+  attempts its rotations and logs each refusal at Error. A weakness in the injected encryptor is that encryptor's
   defect; report it to whichever project supplies it.
 - **No signal handler is installed**, and SIGKILL is uncatchable in any case.
   Key material surviving a `kill -9` is expected.
@@ -160,7 +166,9 @@ breached, so they are listed here:
   `RequireAndVerifyClientCert` and the `quicraft` ALPN, with a fixed list of
   key-exchange groups (the hybrid post-quantum X25519MLKEM768 and
   SecP256r1MLKEM768, then X25519, P-256 and P-384; SecP256r1MLKEM768, P-256
-  and P-384 only in a `-tags fips` build). It refuses to start without an mTLS config
+  and P-384 only in a `-tags fips` build). The list is chosen when the binary
+  is built, not by runtime FIPS 140 mode: under that mode, which groups a
+  standard build negotiates is decided by Go's `crypto/tls`. It refuses to start without an mTLS config
   (`ErrMTLSConfigRequired`). None of that is adjustable. What you control is
   which CAs go in the pool and which certificates you issue against them.
 - Give every member its node identity (`Config.MemberIdentities` at bootstrap
@@ -196,6 +204,11 @@ breached, so they are listed here:
   `Rotate` returns is the epoch to raise it to, but only from a `Rotate` whose
   starting epoch was established independently of the blob: by `Initialize`,
   or by an `Unseal` of the state in hand with no `SetSealedRootKey` since.
+  The host reports the epoch of a rotation it starts (on `KeyRotationInterval`
+  or at the invocation threshold) to no caller, so with `MinEpoch` leave
+  `KeyRotationInterval` at 0 and call `Rotate` yourself often enough that the
+  budget never reaches the threshold; a threshold rotation the host still
+  starts leaves the record behind until your next `Rotate`.
   `SetSealedRootKey` on an unsealed barrier (a live reload) adopts the blob's
   epoch without verifying its `StateMAC`, which only `Unseal` checks, and any
   `Rotate` before the next `Seal`, the host's scheduled or threshold rotation
@@ -232,13 +245,16 @@ breached, so they are listed here:
   `.decrypt-*.tmp` scratch copy under the shard's snapshot directory until it
   is removed. Removal of these leftovers is best effort: the sweep at shard
   start and the sweep after a successful export log a removal that fails and
-  carry on, so a shard that starts or an export that succeeds does not prove a
+  carry on (the export sweep also logs a directory it cannot list and removes
+  nothing from it), so a shard that starts or an export that succeeds does not prove a
   plaintext copy is gone. Check that no `.decrypt-*.tmp`,
   `.snapshot-export-*.tmp` or `.snapshot-export-prev-*` entry remains before
   you relax access controls on, or back up, those directories (the threat
   model, T3, lists which path leaves which file).
 - After a crash or failure during an export, check the export directory before
-  deleting anything. An export moves the previous `snapshot.dat` and
+  deleting anything. The export is published before the snapshot is recorded
+  in the log store, so a snapshot request that returns an error can already
+  have replaced the previous export and deleted its backup. An export moves the previous `snapshot.dat` and
   `snapshot.meta` into a `.snapshot-export-prev-*` backup directory before it
   publishes the new pair, so the only recoverable previous export can sit
   wholly or partly in that backup. Verify the published pair; if it is
