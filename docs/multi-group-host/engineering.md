@@ -337,8 +337,14 @@ Procedure:
       transport last: from then on it sends nothing, and its connections to
       the exporter are closed. A host that serves other shards and must stay
       up instead gets its traffic to the exporter's Raft address blocked at
-      the network, after `StopShard` on this shard. Start step 2.2 only after
-      every `Close` has returned, or the block is in place. Messages the
+      the network, after `StopShard` on this shard. Just before closing or
+      stopping each other survivor, read its `LogRange(7)` and keep its
+      `LastIndex`: the end of the log it stored (see 2.3, "Compare `B` with
+      the stored logs"). Read after quorum was lost, it covers every entry
+      this survivor stored as one of a quorum that committed it: that quorum
+      acknowledged the entry before it committed, and so before the loss.
+      Start step 2.2 only after every `Close` has returned, or the block is
+      in place. Messages the
       exporter received before that are handled by the fence of 2.2.
       Nothing then commits on the exporter: it has no quorum and hears from
       nobody. Until step 6 removes data, a closed survivor may still be
@@ -360,11 +366,23 @@ Procedure:
       `Committed` cannot fall behind the replica. The restart keeps only the
       commit index the replica stored. An index it had learned but not yet
       stored when it stopped is gone, and the entries up to it would be
-      missing from the artifact. `K` catches that: 2.3 refuses a boundary
-      below it. An entry the replica never learned was committed is not in
-      the artifact either way. If the check before the restart does not
-      settle, or `StopShard` does not return, there is no boundary (see
-      below).
+      missing from the artifact. The step worker can learn a higher commit
+      index, and enter synchronous callbacks, before it hands the update to
+      the commit worker; `StopShard` marks the incarnation unloaded first,
+      and the commit worker then drops that update unstored. Its
+      `DiagRaftState` copy, published only from a tick, may never have
+      shown the higher index, so `K` can equal `B` and still miss it. `K` is
+      only a floor. What catches the dropped index is the stored log. A
+      committed entry is stored on each replica of the quorum that
+      committed it, and a replica stores an entry no later than a commit
+      index covering it. So an entry the exporter learned was committed is,
+      after the restart, in its own stored log or, when it was not yet
+      stored there, in the stored log of a survivor read in 2.1 (or only on
+      a lost replica, from which nothing recovers it). 2.3 refuses a
+      boundary below the end of any survivor's stored log. An entry the
+      replica never learned was committed is not in the artifact either way.
+      If the check before the restart does not settle, or `StopShard` does
+      not return, there is no boundary (see below).
    3. **Wait for the apply pipeline to drain.** Read `DiagRaftState(7)`,
       `DiagShardGates(7)` and `ShardInfo(7)` until `Committed`, `Processed`
       (the highest index handed to the apply pipeline) and `LastApplied` are
@@ -382,6 +400,23 @@ Procedure:
       the same way. If no survivor reaches `K`, the survivors alone cannot
       restore the shard without losing committed writes. Bring a lost
       replica back with its data so the shard regains quorum instead.
+
+      **Compare `B` with the stored logs.** `K` comes from a diagnostics
+      copy and can miss a commit index the replica learned but never
+      stored (see 2.2), so it cannot show on its own that nothing was
+      dropped. The stored logs can: read the exporter's `LogRange(7)` once
+      `B` has settled, and take `L`, the highest `LastIndex` among it and
+      the values read from the other survivors in 2.1. `LastIndex` is read
+      from the log the new incarnation recovered from LogDB, so a dropped
+      update cannot hide from it, and nothing appends to it: the exporter
+      is isolated and cannot lead. If `B` is below `L`, stop and export
+      nothing, as for `K`: an entry between `B` and `L` may be one the
+      replica knew was committed, and no call tells it from an entry that
+      never committed, so step 6 could delete the last copy of a committed
+      write. Keep every survivor's data and bring a lost replica back with
+      its data so the shard regains quorum instead. `L` stays a floor for
+      every later attempt, as `K` does. A boundary of at least `L` loses no
+      entry any survivor stored.
 
       `DiagRaftState` is a copy the shard publishes from its tick, and a
       shard that is failed, paused or held on a sealed log write is not
@@ -462,7 +497,8 @@ Procedure:
 
    **When no boundary can be established, keep every survivor's data.** If
    the fence's `StopShard` or `StartShard` does not complete, the boundary
-   after the fence is below `K`, the exporter
+   after the fence is below `K` or below the end `L` of a survivor's stored
+   log, the exporter
    reads `ShardError`, never drains, was held on a sealed
    write while step 2 ran, or no artifact's header
    index reaches `B`, stop the procedure: discard the artifact, import
@@ -481,7 +517,11 @@ Procedure:
    // ShardError: a failed replica yields no boundary, and its survivors'
    // data is kept.
    //
-   // K: the commit index the exporter knows before the fence.
+   // L: the highest LogRange(7).LastIndex read from each other survivor
+   // just before it was closed in 2.1.
+   stored := peersLastIndex
+   // K: the commit index the exporter knows before the fence. A floor only:
+   // the copy can miss an index the step worker learned and never stored.
    known, err := drainedBoundary(host, 7)
    if err != nil {
        return err
@@ -502,6 +542,19 @@ Procedure:
    if boundary < known {
        return fmt.Errorf("boundary %d after the fence is below the commit index %d "+
            "known before it: export nothing and keep every survivor's data", boundary, known)
+   }
+   // The exporter's stored log, recovered from LogDB by the new incarnation:
+   // a commit index the fence dropped unstored leaves its entries here or
+   // in another survivor's stored log, past B.
+   lr, err := host.LogRange(7)
+   if err != nil {
+       return err
+   }
+   stored = max(stored, lr.LastIndex)
+   if boundary < stored {
+       return fmt.Errorf("boundary %d is below the end %d of a survivor's stored log: "+
+           "the entries past it may be committed; export nothing and keep every survivor's data",
+           boundary, stored)
    }
    if _, err := host.SyncRequestSnapshot(ctx, 7, quicraft.SnapshotOption{}); err != nil {
        return err // on ErrSnapshotInProgress, wait and retry
@@ -619,8 +672,17 @@ five-replica shard left with one survivor and with two. It reads `K` before the
 fence and checks that `B` is not below it. With the exporter's apply held open
 across the quorum loss, it checks that the drain check refuses until the apply
 completes. With the exporter's step worker stalled, it checks that the fence's
-`StopShard` does not return until the worker resumes. It does not stage a
-commit index lost by the restart.
+`StopShard` does not return until the worker resumes. It reads each other
+survivor's `LogRange(7).LastIndex` just before closing it and the exporter's
+after the fence, and checks that `B` is below neither `K` nor `L`.
+`TestE2E_QuorumLossRunbook_UnpublishedCommitAdvance` is the regression for a
+commit index the step worker learned and the fence dropped unstored: with `K`
+equal to `B` and the committed entries past `B` in the exporter's stored log,
+or only in another survivor's, it checks that 2.3 refuses, which comparing `B`
+with `K` alone does not. `TestE2E_QuorumLossRunbook_StoredLogFloor` checks that
+2.3 refuses a `B` below `L` whichever survivor holds `L`, and passes one at or
+above it. Both run the comparisons of 2.3 on given indexes: no test drives a
+real step worker to drop a learned commit index at the fence.
 `TestE2E_QuorumLossRunbook_DrainCheckRefusals` freezes a replica's diagnostics
 at a stale boundary by pausing it, sealing its barrier or failing its state
 machine, and checks that the drain check of 2.3 refuses each for that reason.
