@@ -328,7 +328,15 @@ catches that, and the barrier holds none; the embedder does.
 record the attacker cannot roll back in the same step as the sealed blob, and
 raise that record durably and only ever upward, never lower it: `CurrentEpoch`
 after `Initialize` of a fresh barrier is its first value, and after every
-rotation the value `Rotate` returns is the epoch to raise it to. That value is
+rotation the value `Rotate` returns is the epoch to raise it to, but only from
+a `Rotate` whose starting epoch was established independently of the blob: by
+`Initialize`, or by an `Unseal` of the state in hand with no
+`SetSealedRootKey` since. `SetSealedRootKey` on an unsealed barrier (a live
+reload) adopts the blob's epoch without verifying its `StateMAC`, which only
+`Unseal` checks, and a `Rotate` from that epoch, the host's scheduled or
+threshold rotation included, persists its successor with a valid MAC, so
+raising the record from that return value can make the genuine recovery blob
+unloadable. That value is
 not a trusted floor: `rotateLocked` takes `b.epoch + 1` and derives its DEK
 from the loaded blob's root key and salt, so after a replayed blob unseals,
 `Rotate` can name an epoch whose key the node already used, and raising the
