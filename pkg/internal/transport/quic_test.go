@@ -2244,6 +2244,117 @@ func TestTryEnqueue_RetiredWhileOfferingEntersOneQueue(t *testing.T) {
 	}
 }
 
+// TestTryEnqueue_RetirementWaitsForAnOfferInProgress starts a retirement of
+// the target's send queue from inside tryEnqueue's offer, after the queue was
+// found open and before the message enters it, in both build modes and on
+// both enqueue paths: the retirement must not complete until the offer has,
+// so the message enters a queue that was open when it entered, which that
+// queue's worker then drains. Without the lock held across the check and
+// the send, the retirement would complete inside that interval and the
+// message would land in an already retired queue.
+func TestTryEnqueue_RetirementWaitsForAnOfferInProgress(t *testing.T) {
+	const target = "127.0.0.1:1"
+	reg := registry.NewRegistry()
+	reg.Register(1, 2, target)
+	tr, err := NewQUICTransport(Config{
+		ListenAddress: ":0",
+		DeploymentID:  42,
+		MTLSConfig:    testMTLSConfig(t),
+	}, newTestHandler(), reg)
+	if err != nil {
+		t.Fatalf("NewQUICTransport failed: %v", err)
+	}
+	if err := tr.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer tr.Stop()
+
+	var released atomic.Int64
+	prev := netFaultReleaseCopy
+	netFaultReleaseCopy = func() { released.Add(1) }
+	t.Cleanup(func() { netFaultReleaseCopy = prev })
+
+	for _, tc := range []struct {
+		name string
+		// ids is how many identities the send registers with its queue.
+		ids  int
+		send func(proto.Message) bool
+	}{
+		{"enqueue", 0, func(m proto.Message) bool {
+			running, queued := tr.enqueue(target, m, false)
+			return running && queued
+		}},
+		{"netFaultDeliver", 1, func(m proto.Message) bool {
+			return tr.netFaultDeliver(target, m, netFaultAction{ID: 1, Gen: 1, Seq: 1}, false)
+		}},
+	} {
+		// A queue with no worker: what lands in it stays there.
+		old := &sendQueue{ch: make(chan proto.Message, 8), hbCh: make(chan proto.Message, 8)}
+		tr.sendQueuesMu.Lock()
+		tr.sendQueues[target] = old
+		tr.sendQueuesMu.Unlock()
+		retiredC := make(chan struct{})
+		started := false
+		retiredDuringOffer := false
+		tr.enqueueOfferHook = func(addr string) {
+			if started {
+				return
+			}
+			started = true
+			go func() {
+				tr.retireSendQueue(addr)
+				close(retiredC)
+			}()
+			// Give the retirement every chance to complete inside the offer.
+			select {
+			case <-retiredC:
+				retiredDuringOffer = true
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		m := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2}
+		ok := tc.send(m)
+		tr.enqueueOfferHook = nil
+		if !started {
+			t.Fatalf("%s: the offer hook never ran", tc.name)
+		}
+		select {
+		case <-retiredC:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the retirement never completed", tc.name)
+		}
+		if retiredDuringOffer {
+			t.Fatalf("%s: the queue was retired while a message was being offered to it", tc.name)
+		}
+		if !ok {
+			t.Fatalf("%s: the message entered no queue", tc.name)
+		}
+		if n := len(old.ch); n != 1 {
+			t.Fatalf("%s: the queue the message was offered to holds %d copies, want 1", tc.name, n)
+		}
+		if !old.closed.Load() {
+			t.Fatalf("%s: the queue was never retired", tc.name)
+		}
+		if tr.netFault != nil {
+			tr.netFault.mu.Lock()
+			n := len(tr.netFault.queued[old])
+			tr.netFault.mu.Unlock()
+			if n != tc.ids {
+				t.Fatalf("%s: %d identities are registered with the queue the message entered, want %d", tc.name, n, tc.ids)
+			}
+			// No worker drains old: release what it holds as its worker's
+			// exit would.
+			tr.netFaultDropQueue(old)
+		}
+	}
+	if !netFaultEnabled {
+		return
+	}
+	if n := released.Load(); n != 1 {
+		t.Fatalf("the identified copy was released %d times, want 1", n)
+	}
+}
+
 // abnormalDropMetrics panics, or exits its goroutine, when a message is
 // dropped, the abnormal exits a configurable metrics callback can take.
 type abnormalDropMetrics struct {
