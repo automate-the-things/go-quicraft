@@ -245,10 +245,13 @@ type BarrierConfig struct {
 	// exists to prevent. Only state the attacker cannot roll back in the same
 	// step can detect that, and the barrier holds none: the embedder does.
 	//
-	// Set it to the highest epoch any live WAL segment or retained snapshot
-	// still references (the engine computes exactly this as its global
-	// safe-purge floor / minimum live epoch). Zero disables the check, which is
-	// the historical behavior.
+	// Set it to the barrier's current epoch, read from a record the attacker
+	// cannot roll back in the same step (kept apart from the persisted state),
+	// and raise it after every rotation. It is NOT the engine's global
+	// safe-purge floor / minimum live epoch: that is the OLDEST epoch retained
+	// data still needs, the value for PurgeEpochsBefore, and a floor that lags
+	// the current epoch accepts every sealed state at or above it. Zero disables
+	// the check, which is the historical behavior.
 	//
 	// SCOPE — this is a floor against REPLAY, and replay only. The other route
 	// to a duplicated DEK — two live barriers loading the SAME current blob —
