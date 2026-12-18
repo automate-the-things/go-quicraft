@@ -235,6 +235,24 @@ func TestStartShard_AtRestPostures(t *testing.T) {
 			{2, nil},                          // falls back to the host barrier
 			{3, ErrShardBarrierLogDBMismatch}, // logged under another key
 		}},
+		// The default WAL under a plaintext-mode WithBarrier barrier reports
+		// AtRestHostRouted, so NewHost accepts it as the host-wide route, but it
+		// keeps no dedicated log for any per-shard barrier: a shard with an
+		// encrypting barrier of its own is refused at StartShard rather than
+		// started with its log in plaintext (docs/threat-model.md T3).
+		{"plaintext-mode WithBarrier + default WAL + WithShardBarriers", func(t *testing.T) []HostOption {
+			host, owned := newPlaintextModeBarrier(t), createTestBarrier(t)
+			return []HostOption{WithBarrier(host),
+				WithShardBarriers(func(shardID uint64) Barrier {
+					if shardID == 1 {
+						return owned
+					}
+					return nil
+				})}
+		}, []shard{
+			{1, ErrShardBarrierLogDBMismatch}, // the WAL holds no log under its barrier
+			{2, nil},                          // the plaintext host-wide route
+		}},
 		{"WithShardBarriers + no declared host-wide route", func(t *testing.T) []HostOption {
 			owned := createTestBarrier(t)
 			return []HostOption{WithMemoryLogDB(),
