@@ -1277,10 +1277,11 @@ type netFaultTracker struct {
 // netFaultFlight holds the identities of the batch one send queue's worker is
 // writing, until the write returns. Only that worker touches it.
 type netFaultFlight struct {
-	// taken holds, per content key, the identities not yet carried by a frame.
-	taken map[uint64][]netFaultCopy
-	// written counts the held copies a frame already carried.
-	written int
+	// ids holds message i's identity at i, in the batch's order. The worker
+	// carries each identity with its own message through grouping by
+	// destination, dropping and framing, so a message never takes on the
+	// identity of another message of equal content.
+	ids []netFaultCopy
 }
 
 func newNetFaultTracker() *netFaultTracker {
@@ -1328,9 +1329,11 @@ func (nf *netFaultTracker) offer(t *QUICTransport, addr string, m proto.Message,
 }
 
 // take moves the identities of batch, which sq's worker just took from sq,
-// from queued into the flight that worker writes.
+// from queued into the flight that worker writes, one per message: the
+// queue is FIFO, so the i-th message of a content key in batch is the
+// oldest of that key still queued.
 func (nf *netFaultTracker) take(sq *sendQueue, batch []proto.Message) *netFaultFlight {
-	f := &netFaultFlight{taken: make(map[uint64][]netFaultCopy)}
+	f := &netFaultFlight{ids: make([]netFaultCopy, len(batch))}
 	nf.mu.Lock()
 	defer nf.mu.Unlock()
 	byKey := nf.queued[sq]
@@ -1345,7 +1348,7 @@ func (nf *netFaultTracker) take(sq *sendQueue, batch []proto.Message) *netFaultF
 		} else {
 			byKey[k] = fifo[1:]
 		}
-		f.taken[k] = append(f.taken[k], fifo[0])
+		f.ids[i] = fifo[0]
 	}
 	if len(byKey) == 0 {
 		delete(nf.queued, sq)
@@ -1353,36 +1356,40 @@ func (nf *netFaultTracker) take(sq *sendQueue, batch []proto.Message) *netFaultF
 	return f
 }
 
-// carry returns msgs followed by a carrier of their identities, popped from
-// f in order; a nil f (a batch no send queue took) carries none.
-func (f *netFaultFlight) carry(msgs []proto.Message) []proto.Message {
-	copies := make([]netFaultCopy, len(msgs))
-	if f != nil {
-		for i := range msgs {
-			k := netFaultKey(&msgs[i])
-			if fifo := f.taken[k]; len(fifo) > 0 {
-				copies[i] = fifo[0]
-				f.taken[k] = fifo[1:]
-				if copies[i].id != 0 {
-					f.written++
-				}
-			}
-		}
+// netFaultIDs returns the identities of f's batch, or nil for a nil f.
+func (f *netFaultFlight) netFaultIDs() []netFaultCopy {
+	if f == nil {
+		return nil
 	}
+	return f.ids
+}
+
+// netFaultCarrying returns msgs followed by a carrier of ids, where ids[i] is
+// msgs[i]'s identity; a nil ids (a batch no send queue took) carries none.
+func netFaultCarrying(msgs []proto.Message, ids []netFaultCopy) []proto.Message {
+	copies := make([]netFaultCopy, len(msgs))
+	copy(copies, ids)
 	reqs := make([]proto.Message, len(msgs), len(msgs)+1)
 	copy(reqs, msgs)
 	return append(reqs, netFaultCarrier(copies))
 }
 
+// netFaultSpan returns ids[lo:hi], the identities of the messages lo to hi of
+// the batch ids travels with, clamped to ids; nil when ids is nil (a batch
+// that carries no identities).
+func netFaultSpan(ids []netFaultCopy, lo, hi int) []netFaultCopy {
+	if ids == nil {
+		return nil
+	}
+	hi = min(hi, len(ids))
+	return ids[min(lo, hi):hi]
+}
+
 // done releases every held copy of f, written or discarded, once the write
 // returned.
 func (f *netFaultFlight) done() {
-	n := f.written
-	for _, fifo := range f.taken {
-		n += netFaultHeld(fifo)
-	}
-	f.written = 0
-	clear(f.taken)
+	n := netFaultHeld(f.ids)
+	f.ids = nil
 	for range n {
 		netFaultReleaseCopy()
 	}
@@ -1414,14 +1421,15 @@ func netFaultHeld(fifo []netFaultCopy) int {
 	return n
 }
 
-// netFaultCarry appends the identity carrier of f to mb's messages in an
+// netFaultCarry appends the carrier of ids, the identities of mb's messages
+// in order, to mb's messages in an
 // integration build and returns the batch's payload size with it; in a
 // normal build it returns payloadSize and leaves mb alone.
-func (t *QUICTransport) netFaultCarry(mb *proto.MessageBatch, f *netFaultFlight, payloadSize int) int {
+func (t *QUICTransport) netFaultCarry(mb *proto.MessageBatch, ids []netFaultCopy, payloadSize int) int {
 	if !netFaultEnabled || t.netFault == nil {
 		return payloadSize
 	}
-	mb.Requests = f.carry(mb.Requests)
+	mb.Requests = netFaultCarrying(mb.Requests, ids)
 	return mb.Size()
 }
 
@@ -1978,7 +1986,7 @@ func (t *QUICTransport) sendQueued(target string, sq *sendQueue, batch []proto.M
 		f = t.netFault.take(sq, batch)
 		defer f.done()
 	}
-	t.sendToTarget(target, batch, f)
+	t.sendToTarget(target, batch, f.netFaultIDs())
 }
 
 // sendToTarget dispatches a batch of messages to a single target, routing
@@ -1994,15 +2002,15 @@ func (t *QUICTransport) sendQueued(target string, sq *sendQueue, batch []proto.M
 // replica a node hosts presents that node's identity — and each group carries
 // its identity down to the connection it takes (getStream, getConnection),
 // through any re-dial or retry on the way.
-func (t *QUICTransport) sendToTarget(target string, batch []proto.Message, f *netFaultFlight) {
+func (t *QUICTransport) sendToTarget(target string, batch []proto.Message, ids []netFaultCopy) {
 	if t.cfg.ReplicaIdentity == nil || len(batch) == 0 {
-		t.sendGroup(target, "", batch, f)
+		t.sendGroup(target, "", batch, ids)
 		return
 	}
 	want := t.cfg.ReplicaIdentity(batch[0].ShardID, batch[0].To)
 	for i := 1; i < len(batch); i++ {
 		if t.cfg.ReplicaIdentity(batch[i].ShardID, batch[i].To) != want {
-			t.sendMixedGroups(target, batch, f)
+			t.sendMixedGroups(target, batch, ids)
 			return
 		}
 	}
@@ -2010,28 +2018,44 @@ func (t *QUICTransport) sendToTarget(target string, batch []proto.Message, f *ne
 		t.dropUnbound(target, batch)
 		return
 	}
-	t.sendGroup(target, want, batch, f)
+	t.sendGroup(target, want, batch, ids)
+}
+
+// sendGroupOf is the messages of one destination identity, with the netfault
+// identity of each (nil outside an integration build) beside it.
+type sendGroupOf struct {
+	msgs []proto.Message
+	ids  []netFaultCopy
 }
 
 // sendMixedGroups sends a batch whose messages are for replicas bound to
 // different identities, one group per identity, in the order each identity
-// first appears; order within a group is preserved.
-func (t *QUICTransport) sendMixedGroups(target string, batch []proto.Message, f *netFaultFlight) {
+// first appears; order within a group is preserved. Each message's netfault
+// identity travels in its group with it, so a group dropped or sent out of
+// batch order never shifts an identity onto another message.
+func (t *QUICTransport) sendMixedGroups(target string, batch []proto.Message, ids []netFaultCopy) {
 	var order []string
-	groups := make(map[string][]proto.Message)
+	groups := make(map[string]*sendGroupOf)
 	for i := range batch {
 		want := t.cfg.ReplicaIdentity(batch[i].ShardID, batch[i].To)
-		if _, seen := groups[want]; !seen {
+		g, seen := groups[want]
+		if !seen {
+			g = &sendGroupOf{}
+			groups[want] = g
 			order = append(order, want)
 		}
-		groups[want] = append(groups[want], batch[i])
+		g.msgs = append(g.msgs, batch[i])
+		if ids != nil {
+			g.ids = append(g.ids, netFaultSpan(ids, i, i+1)...)
+		}
 	}
 	for _, want := range order {
+		g := groups[want]
 		if want == "" {
-			t.dropUnbound(target, groups[want])
+			t.dropUnbound(target, g.msgs)
 			continue
 		}
-		t.sendGroup(target, want, groups[want], f)
+		t.sendGroup(target, want, g.msgs, g.ids)
 	}
 }
 
@@ -2043,13 +2067,14 @@ func (t *QUICTransport) dropUnbound(target string, msgs []proto.Message) {
 	}
 }
 
-// sendGroup sends messages that must all reach the peer presenting want; f
-// holds their netfault identities (nil outside an integration build).
-func (t *QUICTransport) sendGroup(target, want string, batch []proto.Message, f *netFaultFlight) {
+// sendGroup sends messages that must all reach the peer presenting want; ids
+// holds their netfault identities in order (nil outside an integration
+// build).
+func (t *QUICTransport) sendGroup(target, want string, batch []proto.Message, ids []netFaultCopy) {
 	if t.hbPrefix != nil && isHeartbeatBatch(batch) {
 		t.sendHeartbeatBatch(target, want, batch)
 	} else {
-		t.sendBatchCarrying(target, want, batch, f)
+		t.sendBatchCarrying(target, want, batch, ids)
 	}
 }
 
@@ -2096,8 +2121,10 @@ func (t *QUICTransport) sendBatch(target string, msgs []proto.Message) {
 }
 
 // sendBatchCarrying is sendBatch whose frames carry the netfault identities
-// f holds for msgs.
-func (t *QUICTransport) sendBatchCarrying(target, want string, msgs []proto.Message, f *netFaultFlight) {
+// ids holds for msgs, ids[i] beside msgs[i]: a frame carries the identities
+// of exactly the messages it writes, and a message dropped as unsendable
+// takes its identity with it.
+func (t *QUICTransport) sendBatchCarrying(target, want string, msgs []proto.Message, ids []netFaultCopy) {
 	headerSize := batchHeaderSize(t.localAddr())
 	if netFaultEnabled && t.netFault != nil {
 		// Room for the identity carrier sendFrame appends.
@@ -2108,10 +2135,12 @@ func (t *QUICTransport) sendBatchCarrying(target, want string, msgs []proto.Mess
 		if err != nil {
 			t.dropUnsendable(target, &msgs[0], headerSize, err)
 			msgs = msgs[1:]
+			ids = netFaultSpan(ids, 1, len(ids))
 			continue
 		}
-		t.sendFrame(target, want, msgs[:n], payload, f)
+		t.sendFrame(target, want, msgs[:n], payload, netFaultSpan(ids, 0, n))
 		msgs = msgs[n:]
+		ids = netFaultSpan(ids, n, len(ids))
 	}
 }
 
@@ -2179,7 +2208,7 @@ func (t *QUICTransport) PeerFrameRejections() uint64 {
 // sendBatch already measured the group at, which it has verified fits a frame;
 // a stale value can only under-size the buffer, which MarshalTo reports as
 // ErrBufferTooSmall on the drop path below. Errors are logged and dropped.
-func (t *QUICTransport) sendFrame(target, want string, msgs []proto.Message, payloadSize int, f *netFaultFlight) { //nolint:gocognit // metrics instrumentation adds branches
+func (t *QUICTransport) sendFrame(target, want string, msgs []proto.Message, payloadSize int, ids []netFaultCopy) { //nolint:gocognit // metrics instrumentation adds branches
 	debugOn := debugEnabled()
 	var sendStart time.Time
 	if t.metrics != nil || debugOn {
@@ -2195,7 +2224,7 @@ func (t *QUICTransport) sendFrame(target, want string, msgs []proto.Message, pay
 		Requests:      msgs,
 	}
 
-	sz := t.netFaultCarry(&mb, f, payloadSize)
+	sz := t.netFaultCarry(&mb, ids, payloadSize)
 	bufPtr := t.getBuf(sz + FrameHeaderSize)
 	buf := (*bufPtr)[:sz+FrameHeaderSize]
 
