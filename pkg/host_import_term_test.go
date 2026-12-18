@@ -8,7 +8,9 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -443,14 +445,16 @@ func TestOnSnapshotCompleted_RecoverDoesNotLowerRacingApply(t *testing.T) {
 	cb := &hostEngineCallback{h: h}
 	// Hold the lock OnApplied stores under, so the recover reaches it with
 	// the applied index still below the snapshot, then apply past the
-	// snapshot before releasing it.
+	// snapshot before releasing it. The apply is made only once the
+	// recover is seen waiting on the lock, never after a guessed delay.
 	ns.pendingReadsMu.Lock()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		cb.OnSnapshotCompleted(1, 46, engine.SnapshotRecover, nil)
 	}()
-	time.Sleep(50 * time.Millisecond)
+	waitForGoroutineBlockedOnMutex(t, "hostEngineCallback).OnSnapshotCompleted",
+		"hostEngineCallback).completeAppliedReads")
 	ns.lastApplied.Store(50)
 	ns.pendingReadsMu.Unlock()
 	<-done
@@ -458,6 +462,39 @@ func TestOnSnapshotCompleted_RecoverDoesNotLowerRacingApply(t *testing.T) {
 	if got := ns.lastApplied.Load(); got != 50 {
 		t.Fatalf("lastApplied = %d after recovering snapshot 46 under an apply at 50, "+
 			"want 50 kept: the recover moved the applied index backward", got)
+	}
+}
+
+// waitForGoroutineBlockedOnMutex returns once a goroutine whose stack holds
+// every one of frames is waiting in sync.Mutex.Lock, read from the runtime's
+// goroutine dump: the ordering a test needs is that the goroutine has reached
+// the lock the test holds, and the dump shows exactly that, where a sleep only
+// guesses it. It fails the test if no such goroutine appears within 10s.
+func waitForGoroutineBlockedOnMutex(t *testing.T, frames ...string) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		n := runtime.Stack(buf, true)
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+			if !strings.Contains(g, "sync.(*Mutex).Lock") {
+				continue
+			}
+			found := true
+			for _, f := range frames {
+				if !strings.Contains(g, f) {
+					found = false
+					break
+				}
+			}
+			if found {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no goroutine in %v is waiting on a mutex after 10s", frames)
+		}
+		runtime.Gosched()
 	}
 }
 
