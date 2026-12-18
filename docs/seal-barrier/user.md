@@ -113,7 +113,7 @@ func main() {
 	cfg.Algorithm = seal.AlgAES256GCM
 	cfg.StatePersister = persistSealedState
 	cfg.RequireContextAAD = true
-	// cfg.MinEpoch = engineMinLiveEpoch  // see "Set MinEpoch" below
+	// cfg.MinEpoch = protectedCurrentEpoch // see "Set MinEpoch" below
 	// cfg.RequireFIPS = true             // if you need FIPS
 
 	barrier, err := seal.NewBarrier(cfg)
@@ -293,16 +293,35 @@ leader hands leadership to another voter first. See
 ## Set `MinEpoch`
 
 `StateMAC` authenticates the sealed blob's metadata but cannot detect replay: an
-attacker with write access can restore an older, genuinely-MACed copy,
-resurrecting a retired epoch's DEK with a fresh invocation counter and an empty
-nonce tracker. That is two independent random-nonce sequences under one key.
+attacker with write access can restore an older, genuinely-MACed copy. Loading
+it grants no write budget for the epoch it names. With the default invocation
+counter, `Unseal` rotates from that epoch to its successor (or, with no
+`StatePersister`, refuses to encrypt), and the successor's key is derived from
+the restored blob: it is the key the node already used before the rollback, now
+counted again from zero with an empty nonce tracker. That is two independent
+random-nonce sequences under one key. With an injected `InvocationCounter` the
+barrier trusts the counter's restored count instead, so a replay is bounded
+only if that counter cannot be rolled back together with the blob; with
+counting disabled (`InvocationLimit = -1`) nothing bounds it.
 
-`MinEpoch` is the floor that refuses it. Set it to the highest epoch any live
-WAL segment or retained snapshot still references; the engine already computes
-exactly this as its global safe-purge floor. Zero disables the check.
+`MinEpoch` is the floor that refuses a replayed blob. Set it to the barrier's
+**current** epoch, read from a record an attacker cannot roll back in the same
+step as the sealed blob: kept apart from it, for example in a TPM NV counter, a
+KMS, or a separate monotonic store. Zero disables the check.
+
+Do **not** set it to the engine's minimum live epoch (its global safe-purge
+floor). That is the oldest epoch retained WAL segments and snapshots still
+need, the value for `PurgeEpochsBefore`. It lags the current epoch for as long
+as older segments stay live, and a floor that lags accepts every retired sealed
+state at or above it.
+
+Advance the protected record in your `StatePersister`, durably, before it
+returns. A rotation installs the new epoch, and writes under it begin, only
+after the persister succeeds; a record advanced later leaves a window in which
+a rollback to the previous blob still passes the floor.
 
 It must be set on the config before `NewBarrier`, so a real deployment reads
-its minimum live epoch from the engine and constructs the barrier afterwards.
+the protected current epoch first and constructs the barrier afterwards.
 
 ## Rotate keys
 
