@@ -334,6 +334,27 @@ Procedure:
       spanning several election timeouts. `Committed` reads 0 until the
       replica first publishes its diagnostics; keep reading. That value is
       the boundary `B`: the replica's known committed index, fully applied.
+
+      `DiagRaftState` is a copy the shard publishes from its tick, and a
+      shard that is failed, paused or held on a sealed log write is not
+      ticked, so its `Committed` and `Processed` hold still without the
+      replica being drained. A read counts towards the quiet window only
+      when all of these hold; any other read starts the window again:
+      - `ShardInfo(7).Health` is not `ShardError` (a failed shard). Do not
+        take a boundary from a failed replica.
+      - `ShardInfo(7).Paused` is false. Resume a paused shard
+        (`ResumeShard`) first.
+      - `host.IsSealed()` is false. A shard is held on a sealed write only
+        while the host's barrier is sealed; unseal first.
+
+      What this cannot tell apart: no exported call reports one shard as
+      held. `IsSealed` reports the host's barrier, so while it is true the
+      check cannot tell a held shard from a drained one, and it is not
+      used. Once the barrier is unsealed, a held shard stays frozen until
+      its commit worker retries the refused write, which it does
+      asynchronously; a window spanning several election timeouts, started
+      after `IsSealed` first reads false, outlasts that retry, but the
+      check itself cannot see the hold.
    3. Take a snapshot (a snapshot is local and needs no quorum) and **wait for
       it to finish**: `RequestSnapshot` is asynchronous, and an export started
       while its save is still running succeeds with the older snapshot already
@@ -360,7 +381,8 @@ Procedure:
    ```go
    // drainedBoundary reads DiagRaftState(7), DiagShardGates(7) and
    // ShardInfo(7) until Committed == Processed == LastApplied with no apply
-   // in flight, unchanged across several election timeouts, and returns it.
+   // in flight, the shard neither failed nor paused and the host not sealed,
+   // unchanged across several election timeouts, and returns it.
    boundary, err := drainedBoundary(host, 7)
    if err != nil {
        return err
