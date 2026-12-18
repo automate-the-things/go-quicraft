@@ -3089,9 +3089,15 @@ func (b *Barrier) verifyLiveReloadLocked(s *SealedRootKey, op string) (checked b
 		return false, err
 	}
 	defer releaseEnclave(rootBuf, "root key")
-	return true, rootBuf.WithBytes(func(root []byte) error {
+	// WithBytes returns ErrEnclaveDestroyed BEFORE it calls fn when the opened
+	// buffer is nil or wiped. That error comes from this barrier's own key,
+	// not from the blob, so the check is conclusive only once fn has run and
+	// reached a MAC verdict (#1684).
+	err = rootBuf.WithBytes(func(root []byte) error {
+		checked = true
 		return b.verifyStateMACOf(root, s, op)
 	})
+	return checked, err
 }
 
 // checkLiveReloadLocked runs the live-reload MAC check and then the
