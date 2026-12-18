@@ -1000,6 +1000,51 @@ func TestProcessReady_PanicInReadyToRead_ReclaimsDurabilityClaim(t *testing.T) {
 	}
 }
 
+// TestDiscardExtractedUpdate_ClearsCommitInFlight: an update GetUpdate handed
+// out with committed entries marks the batch in flight, and a fold stops below
+// it. When the panic destroys that update before its hand-off, the recovery's
+// discardExtractedUpdate must end the batch too, or every later fold stays
+// short of the commit index.
+func TestDiscardExtractedUpdate_ClearsCommitInFlight(t *testing.T) {
+	ldb := newTestLogDB()
+	peer, lr := newPiggybackFollower(t, ldb, 1, 1)
+	cfg := config.Config{ShardID: 1, ReplicaID: 1}
+	cfg.SetDefaults()
+	node := NewNode(peer, newTestApplier(newTestSM()), lr, cfg, nil, "", nil)
+	sw := newStepWorker(0, time.Millisecond, newTestSender(), NewWorkSignal(1),
+		make(chan *commitItem, 1), newTestCallback(), make(chan struct{}), nil)
+	sw.loadNode(node)
+
+	replicateTo(t, peer, 0, 0, 3, []proto.Entry{
+		{Index: 1, Term: 1, Cmd: []byte("a")},
+		{Index: 2, Term: 1, Cmd: []byte("b")},
+		{Index: 3, Term: 1, Cmd: []byte("c")},
+	})
+	update, err := peer.GetUpdate(true, 0)
+	if err != nil {
+		t.Fatalf("GetUpdate: %v", err)
+	}
+	if n := len(update.CommittedEntries); n == 0 || update.CommittedEntries[n-1].Index != 3 {
+		t.Fatalf("fixture: committed entries %v, want a batch ending at 3", update.CommittedEntries)
+	}
+	peer.RequestConfigFold()
+	peer.Tick()
+	if got := peer.ConfigFoldedThrough(); got >= 3 {
+		t.Fatalf("fixture: fold marker %d with the batch ending at 3 in flight, want below 3", got)
+	}
+
+	// The panic unwound after extraction and before the hand-off.
+	sw.extractedNode = node
+	sw.discardExtractedUpdate()
+
+	peer.RequestConfigFold()
+	peer.Tick()
+	if got := peer.ConfigFoldedThrough(); got != 3 {
+		t.Fatalf("fold marker %d after the extracted update was discarded, want 3: "+
+			"the destroyed batch is still counted in flight", got)
+	}
+}
+
 // persistBeforeRespondFixture is the message set both split sites are driven
 // with below. The classification is written out as LITERAL message types on
 // purpose.

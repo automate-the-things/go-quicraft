@@ -39,8 +39,22 @@ type netFaultAction struct {
 	Drop       bool
 	Delay      time.Duration
 	Duplicates int
+	Seq        uint64
 }
 
 // netFaultDecide is the no-op stand-in: the zero action, deliver once at once.
 // It is never called in this build.
 func netFaultDecide(_, _, _ uint64) netFaultAction { return netFaultAction{} }
+
+// netFaultSent is the no-op stand-in. It is never called in this build.
+func netFaultSent(_, _, _, _ uint64) {}
+
+// netFaultReceived is the no-op stand-in. It is never called in this build.
+func netFaultReceived(_, _, _ uint64) {}
+
+// netFaultSettle is the no-op stand-in. It is never called in this build.
+func netFaultSettle() {}
+
+// netFaultSnapshotStarted is the no-op stand-in. It is never called in this
+// build.
+func netFaultSnapshotStarted(_, _ uint64) {}
