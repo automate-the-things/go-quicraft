@@ -187,7 +187,7 @@ func assertActiveCadence(t *testing.T, c *testCluster, ms []*quiesceMetrics, lea
 	before := quiesceMetricsSnapshot(ms)
 	time.Sleep(quiesceElectionTimeout)
 	after := quiesceMetricsSnapshot(ms)
-	want := uint64(testElectionRTT / 2)
+	want := testElectionRTT / 2
 	for _, i := range c.liveNodeIndexes() {
 		if i == leaderIdx {
 			continue
@@ -382,12 +382,12 @@ func TestQuiesce_IdleShardKeepsLeaderAndWakes(t *testing.T) {
 		return cfg
 	})
 
-	leaderIdx := c.waitForClusterLeader(quiesceShard, leaderElectionTimeout)
+	c.waitForClusterLeader(quiesceShard, leaderElectionTimeout)
 	for i := range 10 {
 		proposeAndWait(t, c, c.trackers, quiesceShard, fmt.Sprintf("k%d", i), fmt.Sprintf("v%d", i))
 	}
 	waitForReplication(t, c, c.trackers, quiesceShard, "k9", "v9", defaultTimeout)
-	leaderIdx = c.findLeader(quiesceShard)
+	leaderIdx := c.findLeader(quiesceShard)
 	if leaderIdx < 0 {
 		t.Fatal("no leader after the initial proposals")
 	}
