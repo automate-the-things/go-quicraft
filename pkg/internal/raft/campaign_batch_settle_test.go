@@ -15,6 +15,7 @@
 package raft
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -119,4 +120,167 @@ func TestCampaignGate_DeferredTimeoutNowRevalidatedAfterDiscard(t *testing.T) {
 	if p.hasDeferredTimeoutNow {
 		t.Fatal("the refused TimeoutNow is still deferred")
 	}
+}
+
+// restartedPeerWithBatchAt4 restarts replica 1 at term 1 with no leader known:
+// the config change at 2 leaves the startup config stale, the entries through
+// 4 are committed and processed stands at 3, so the batch ending at 4 is
+// handed out on the first GetUpdate.
+func restartedPeerWithBatchAt4(t *testing.T) *Peer {
+	t.Helper()
+	base := map[uint64]string{1: "a1", 2: "a2", 3: "a3"}
+	bootstrap, err := BuildInitialMembershipEntry(proto.Membership{Addresses: maps(base)})
+	if err != nil {
+		t.Fatalf("BuildInitialMembershipEntry: %v", err)
+	}
+	bootstrap.Index, bootstrap.Term = 1, 1
+	entries := []proto.Entry{bootstrap,
+		{Index: 2, Term: 1, Type: proto.EntryConfigChange, Cmd: marshalConfigChange(t,
+			proto.ConfigChange{Type: proto.AddNode, ReplicaID: 4, Address: "a4"})},
+		{Index: 3, Term: 1, Type: proto.EntryNormal},
+		{Index: 4, Term: 1, Type: proto.EntryNormal, Cmd: []byte("x")},
+	}
+	lr := &countingFailingLogReader{rangeFailingLogReader: &rangeFailingLogReader{
+		testLogReader: newTestLogReader(entries, proto.State{Term: 1, Commit: 4}),
+		failFrom:      2,
+	}}
+	lr.membership = proto.Membership{Addresses: maps(base)}
+	p, err := NewPeer(testConfigWithID(1, 1), lr, nil)
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+	if _, err := p.SetProcessedIndex(3); err != nil {
+		t.Fatalf("SetProcessedIndex(3): %v", err)
+	}
+	if p.r.leaderID != noLeader || p.r.term != 1 {
+		t.Fatalf("fixture: leader %d term %d after restart, want no leader at term 1",
+			p.r.leaderID, p.r.term)
+	}
+	return p
+}
+
+func heartbeatFrom2At1(t *testing.T, p *Peer) {
+	t.Helper()
+	if err := p.Handle(proto.Message{
+		Type: proto.Heartbeat, ShardID: 1, From: 2, To: 1, Term: 1, Commit: 4,
+		Origin: proto.OriginRemote,
+	}); err != nil {
+		t.Fatalf("Handle(Heartbeat): %v", err)
+	}
+	if p.r.leaderID != 2 {
+		t.Fatalf("leader %d after the heartbeat from 2, want 2", p.r.leaderID)
+	}
+}
+
+// TestCampaignGate_TimeoutNowDeferredAtRestartWithNoLeaderKnown: a follower
+// that has just restarted knows no leader at its term. A TimeoutNow that
+// arrives while its first batch is in flight is kept, not refused: the
+// sender cannot be checked yet, and the leader sends no second one. Once a
+// heartbeat names the leader and the batch settles, the replay checks the
+// sender and the election starts.
+func TestCampaignGate_TimeoutNowDeferredAtRestartWithNoLeaderKnown(t *testing.T) {
+	quietLogs(t)
+	p := restartedPeerWithBatchAt4(t)
+	u := inFlightBatchAt4(t, p)
+
+	if err := p.Handle(transferTimeoutNow()); err != nil {
+		t.Fatalf("Handle(TimeoutNow) at restart with a batch in flight = %v, want nil (deferred)", err)
+	}
+	if !p.hasDeferredTimeoutNow || p.deferredTimeoutNow.From != 2 {
+		t.Fatal("the TimeoutNow from 2 is not deferred: the transfer is lost")
+	}
+	heartbeatFrom2At1(t, p)
+	if err := p.Commit(u); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	p.Tick()
+	if p.r.state != candidate || p.r.term != 2 {
+		t.Fatalf("state %v term %d after the batch settled, want a candidate at term 2: "+
+			"the deferred TimeoutNow was lost", p.r.state, p.r.term)
+	}
+}
+
+// TestCampaignGate_DeferredTimeoutNowFromLeaderNotReplacedByUnknownSender: a
+// TimeoutNow kept while no leader was known is replaced by one from the
+// leader once a heartbeat names it, and the leader's is never replaced by a
+// TimeoutNow whose sender cannot be checked.
+func TestCampaignGate_DeferredTimeoutNowFromLeaderNotReplacedByUnknownSender(t *testing.T) {
+	quietLogs(t)
+	p := restartedPeerWithBatchAt4(t)
+	u := inFlightBatchAt4(t, p)
+
+	from3 := transferTimeoutNow()
+	from3.From = 3
+	if err := p.Handle(from3); err != nil {
+		t.Fatalf("Handle(TimeoutNow from 3) with no leader known = %v, want nil (deferred)", err)
+	}
+	if !p.hasDeferredTimeoutNow || p.deferredTimeoutNow.From != 3 {
+		t.Fatal("the TimeoutNow from 3 is not deferred with no leader known")
+	}
+	heartbeatFrom2At1(t, p)
+	if err := p.Handle(transferTimeoutNow()); err != nil {
+		t.Fatalf("Handle(TimeoutNow from the leader) = %v, want nil (deferred)", err)
+	}
+	if !p.hasDeferredTimeoutNow || p.deferredTimeoutNow.From != 2 {
+		t.Fatal("the TimeoutNow from the leader did not replace the unchecked one")
+	}
+
+	// The follower forgets its leader without leaving the term (as an
+	// election timeout that cannot campaign does): a sender is unknown again.
+	p.r.leaderID = noLeader
+	if err := p.Handle(from3); err != nil {
+		t.Fatalf("Handle(TimeoutNow from 3) with no leader known = %v, want nil", err)
+	}
+	if !p.hasDeferredTimeoutNow || p.deferredTimeoutNow.From != 2 {
+		t.Fatalf("deferred TimeoutNow from %d, want the leader's (2): an unchecked "+
+			"sender replaced it", p.deferredTimeoutNow.From)
+	}
+
+	heartbeatFrom2At1(t, p)
+	if err := p.Commit(u); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	p.Tick()
+	if p.r.state != candidate || p.r.term != 2 {
+		t.Fatalf("state %v term %d after the batch settled, want a candidate at term 2",
+			p.r.state, p.r.term)
+	}
+}
+
+// TestCampaignGate_TimeoutNowFromNonLeaderOrOtherTermNotDeferred: with a batch
+// in flight, a TimeoutNow from a sender other than the known leader at the
+// current term, or of another term, is refused and not kept.
+func TestCampaignGate_TimeoutNowFromNonLeaderOrOtherTermNotDeferred(t *testing.T) {
+	quietLogs(t)
+	t.Run("sender is not the known leader", func(t *testing.T) {
+		p := restartedPeerWithBatchAt4(t)
+		inFlightBatchAt4(t, p)
+		heartbeatFrom2At1(t, p)
+		msg := transferTimeoutNow()
+		msg.From = 3
+		if err := p.Handle(msg); !errors.Is(err, ErrTimeoutNowNotFromLeader) {
+			t.Fatalf("Handle(TimeoutNow from 3) = %v, want ErrTimeoutNowNotFromLeader", err)
+		}
+		if p.hasDeferredTimeoutNow {
+			t.Fatal("a TimeoutNow from a sender that is not the leader was deferred")
+		}
+	})
+	t.Run("another term with no leader known", func(t *testing.T) {
+		p := restartedPeerWithBatchAt4(t)
+		inFlightBatchAt4(t, p)
+		// raft moves to a higher term before the campaign gate, so the gate's
+		// refusal for a message of another term is fed to deferTimeoutNow
+		// directly.
+		msg := transferTimeoutNow()
+		msg.Term = 2
+		if err := p.deferTimeoutNow(msg, ErrStaleConfigCannotCampaign); err == nil {
+			t.Fatal("deferTimeoutNow kept a TimeoutNow of another term")
+		}
+		if p.hasDeferredTimeoutNow {
+			t.Fatal("a TimeoutNow of another term was deferred")
+		}
+		if p.r.state != follower || p.r.term != 1 {
+			t.Fatalf("state %v term %d, want a follower at term 1", p.r.state, p.r.term)
+		}
+	})
 }
