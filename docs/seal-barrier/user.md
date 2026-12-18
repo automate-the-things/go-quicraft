@@ -321,13 +321,18 @@ as older segments stay live, and a floor that lags accepts every retired sealed
 state at or above it.
 
 Raise the protected record, durably and only ever upward, after every
-rotation, and only from an epoch the barrier has verified: the value `Rotate`
-returns, or `CurrentEpoch` once `Initialize` or `Unseal` has succeeded (before
-that, `CurrentEpoch` reports the loaded blob's epoch, which nothing has
-verified). Until the record is
-raised, the previous sealed state still passes the floor. Known limit: the
-`StatePersister` can be handed an epoch that unseal has not verified, so it
-must not raise the record from what it receives (tracked in #1659).
+rotation, and only from a source that cannot derive from replayed on-disk
+state: the value `Rotate` returns, or `CurrentEpoch` after `Initialize` of a
+fresh barrier. `CurrentEpoch` after `Unseal` is not such a source: a replayed
+sealed blob at or above `MinEpoch` authenticates and unseals, and the epoch
+`Unseal` then reports, including the successor its restart rotation installs,
+derives from that blob. After `Unseal`, the epoch must not raise the record
+beyond what it already holds. Until the record is raised, the previous sealed
+state still passes the floor. Known limit (tracked in #1659): the barrier
+cannot tell an honest restart from a replay at or above the floor, so after a
+restart the floor stays where the record holds it until the next `Rotate`; and
+the `StatePersister` can be handed an epoch that unseal has not verified, so it
+must not raise the record from what it receives.
 
 It must be set on the config before `NewBarrier`, so a real deployment reads
 the protected current epoch first and constructs the barrier afterwards.

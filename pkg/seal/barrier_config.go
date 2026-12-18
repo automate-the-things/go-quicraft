@@ -254,12 +254,20 @@ type BarrierConfig struct {
 	//
 	// Set it to the barrier's current epoch, read from a record the attacker
 	// cannot roll back in the same step (kept apart from the persisted state),
-	// and raise that record after every rotation. Raise it only from an epoch
-	// the barrier has verified: the value Rotate returns, or CurrentEpoch after
-	// Initialize or a successful Unseal. Until the record is raised, the
-	// previous sealed state still passes the floor. Known limit: the
-	// StatePersister can be handed an epoch that Unseal has not verified, so it
-	// must not raise the record from what it receives (tracked in #1659).
+	// and raise that record after every rotation. Never lower it, and raise it
+	// only from a source that cannot derive from replayed on-disk state: the
+	// value Rotate returns, or CurrentEpoch after Initialize of a fresh
+	// barrier. CurrentEpoch after Unseal is not such a source: a replayed blob
+	// at or above MinEpoch authenticates and unseals, and the epoch Unseal
+	// then reports, including the successor its restart rotation installs,
+	// derives from that blob. After Unseal, the epoch must not raise the
+	// record beyond what it already holds. Until the record is raised, the
+	// previous sealed state still passes the floor. Known limit (tracked in
+	// #1659): the barrier cannot tell an honest restart from a replay at or
+	// above the floor, so after a restart the floor stays where the record
+	// holds it until the next Rotate; and the StatePersister can be handed an
+	// epoch that Unseal has not verified, so it must not raise the record from
+	// what it receives.
 	// It is NOT the engine's global safe-purge floor / minimum live
 	// epoch: that is the OLDEST epoch retained data still needs, the value for
 	// PurgeEpochsBefore, and a floor that lags the current epoch accepts every
