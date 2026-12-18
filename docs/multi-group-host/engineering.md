@@ -322,11 +322,23 @@ Procedure:
    `ShardInfo.LastApplied` alone is not that boundary: committed entries can
    wait in the apply pipeline for longer than several election timeouts and
    apply after the last check, up to `StopShard`.
-   1. **Isolate the exporter.** Stop every other survivor (`StopShard`) before
-      the export, so no peer can tell the exporter of a higher commit index.
-      Nothing then commits on it: it has no quorum and hears from nobody. Until
-      step 6 removes data, a stopped survivor may still be started again under
-      its old replica ID if the procedure is abandoned.
+   1. **Isolate the exporter.** A peer can tell the exporter of a higher
+      commit index, so the exporter must stop hearing from every other
+      survivor before step 2.2 starts. `StopShard` on a peer is not enough:
+      it unloads the shard but leaves the host's transport running, and
+      messages the shard already handed to it, or that are already on the
+      wire, can still reach the exporter after `StopShard` returns. Close
+      each other survivor's host (`Host.Close`). Close stops the host's
+      transport last: from then on it sends nothing, and its connections to
+      the exporter are closed. A host that serves other shards and must stay
+      up instead gets its traffic to the exporter's Raft address blocked at
+      the network, after `StopShard` on this shard. Start step 2.2 only after
+      every `Close` has returned, or the block is in place. Messages the
+      exporter received before that are stepped within the quiet window of
+      2.2, and any change they make starts the window again. Nothing then
+      commits on the exporter: it has no quorum and hears from nobody. Until
+      step 6 removes data, a stopped survivor may still be started again
+      under its old replica ID if the procedure is abandoned.
    2. **Wait for the apply pipeline to drain.** Read `DiagRaftState(7)`,
       `DiagShardGates(7)` and `ShardInfo(7)` until `Committed`, `Processed`
       (the highest index handed to the apply pipeline) and `LastApplied` are
@@ -344,8 +356,12 @@ Procedure:
         take a boundary from a failed replica.
       - `ShardInfo(7).Paused` is false. Resume a paused shard
         (`ResumeShard`) first.
-      - `host.IsSealed()` is false. A shard is held on a sealed write only
-        while the host's barrier is sealed; unseal first.
+      - The barrier that guards this shard's log reads unsealed. That is
+        `host.IsSealed()` on a host with one barrier. On a host built with
+        `WithShardBarriers`, it is `IsSealed()` of the barrier the resolver
+        returns for shard 7 (the host barrier only when it returns nil);
+        `host.IsSealed()` reports the host barrier alone and says nothing
+        about a shard barrier. Unseal first.
 
       These conditions are how a read knows its `DiagRaftState` copy is
       fresh: no call reports when the copy was published, and a shard
@@ -361,14 +377,22 @@ Procedure:
       `SyncRequestSnapshot` and `ExportSnapshot` can still succeed on a
       failed shard; their success shows nothing about its boundary.
 
-      What this cannot tell apart: no exported call reports one shard as
-      held. `IsSealed` reports the host's barrier, so while it is true the
-      check cannot tell a held shard from a drained one, and it is not
-      used. Once the barrier is unsealed, a held shard stays frozen until
-      its commit worker retries the refused write, which it does
-      asynchronously; a window spanning several election timeouts, started
-      after `IsSealed` first reads false, outlasts that retry, but the
-      check itself cannot see the hold.
+      **A shard held on a sealed write gives no boundary.** A held shard is
+      frozen: it is not ticked and publishes nothing, so its `Committed`,
+      `Processed` and `LastApplied` can agree and stand still while entries
+      wait behind the refused write. No exported call reports one shard as
+      held, so the check rests on the barrier alone. A read taken while
+      the barrier reads sealed is not used, and it starts the window again.
+      Once the barrier is unsealed, a held shard stays frozen until its
+      commit worker retries the refused write. It retries at once when the
+      barrier signals the unseal, and within one second when it does not.
+      So the quiet window starts only after the barrier first reads
+      unsealed, and spans several election timeouts and never less than a
+      few seconds. Keep the barrier unsealed from the start of 2.2 until the
+      exporter stops in step 6. If it is sealed at any point of that span,
+      or the host logs `log write refused: barrier sealed; shard held until
+      unseal` for shard 7, the reads give no boundary: discard `B` and any
+      artifact, unseal, and start again from 2.2.
    3. Take a snapshot (a snapshot is local and needs no quorum) and **wait for
       it to finish**: `RequestSnapshot` is asynchronous, and an export started
       while its save is still running succeeds with the older snapshot already
@@ -378,9 +402,10 @@ Procedure:
       index and there is nothing to save: that is success, the export ships
       the recorded snapshot, and asking again returns `(0, nil)` again.
    4. Export, then repeat the drain check of 2.2, its `ShardError`, `Paused`
-      and `IsSealed` conditions included: if `Committed`, `Processed` or
-      `LastApplied` is no longer `B`, `ApplyInFlight` is not 0, or the shard
-      reads `ShardError`, discard the artifact and start over from 2.2.
+      and barrier conditions included: if `Committed`, `Processed` or
+      `LastApplied` is no longer `B`, `ApplyInFlight` is not 0, the shard
+      reads `ShardError`, or its barrier was sealed at any point since 2.2
+      started, discard the artifact and start over from 2.2.
    5. **Read the artifact's index from its header** and require it to be at
       least `B`. The header is laid out in `docs/snapshots/architecture.md`
       ("The portable export artifact"): an 8-byte magic, a `u32` version,
@@ -394,10 +419,11 @@ Procedure:
    importing host before step 6 removes anything.
 
    **When no boundary can be established, keep every survivor's data.** If
-   the exporter reads `ShardError`, never drains, or no artifact's header
+   the exporter reads `ShardError`, never drains, was held on a sealed
+   write while step 2 ran, or no artifact's header
    index reaches `B`, stop the procedure: discard the artifact, import
    nothing, run no `SyncRemoveData` and start no survivor under a new
-   replica ID. The survivors were only stopped; their logs and snapshots
+   replica ID. The survivors were only stopped or closed; their logs and snapshots
    are the only copy of the committed entries the artifact would lack.
    Repair the failure (a failed shard is stopped and started again under
    its old replica ID) and begin again from step 1.
@@ -405,7 +431,7 @@ Procedure:
    ```go
    // drainedBoundary reads DiagRaftState(7), DiagShardGates(7) and
    // ShardInfo(7) until Committed == Processed == LastApplied with no apply
-   // in flight, the shard neither failed nor paused and the host not sealed,
+   // in flight, the shard neither failed nor paused and its barrier unsealed,
    // unchanged across several election timeouts, and returns it. It reads
    // ShardInfo(7) last in each read and returns an error once it reads
    // ShardError: a failed replica yields no boundary, and its survivors'
