@@ -289,13 +289,19 @@ func TestSnapshotResend_QuiescedLeaderWaitsForAProbe(t *testing.T) {
 
 	ld.sendAppend(1) // the first probe after the snapshot
 	ld.drainMessages()
-	var sent []uint64
-	for range retry + 1 {
+	// The timer started with the probe: the snapshot goes at exactly the
+	// retry-th tick after it, and not one tick before.
+	for tick := 1; tick < retry; tick++ {
 		tickLeader(ld)
-		sent = append(sent, sentSnapshots(ld.drainMessages())...)
+		if sent := sentSnapshots(ld.drainMessages()); len(sent) != 0 {
+			t.Fatalf("snapshots %v sent at tick %d after the probe, want none before tick %d",
+				sent, tick, retry)
+		}
 	}
-	if !slices.Equal(sent, []uint64{5}) {
-		t.Fatalf("snapshots sent after an unanswered probe %v, want the latest, at 5", sent)
+	tickLeader(ld)
+	if sent := sentSnapshots(ld.drainMessages()); !slices.Equal(sent, []uint64{5}) {
+		t.Fatalf("snapshots sent at tick %d after an unanswered probe %v, want the latest, at 5",
+			retry, sent)
 	}
 }
 
