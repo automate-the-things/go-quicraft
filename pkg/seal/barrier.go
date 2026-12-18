@@ -1100,6 +1100,13 @@ func (b *Barrier) unsealWithRootKey(ctx context.Context, strategy SealingStrateg
 	if err := b.verifySealedStateMAC(rootKey); err != nil {
 		return err
 	}
+	// The root key has now verified the loaded epoch, so it becomes the
+	// in-process rollback floor at once, before anything below can fail: an
+	// Unseal that authenticates the blob and then fails (a refused claim, a
+	// refused allocation) leaves the barrier sealed, and a later
+	// SetSealedRootKey must still refuse an older authentic backup. Delivery to
+	// VerifiedEpochHook stays on the success paths (reportVerifiedEpochLocked).
+	b.raiseVerifiedEpochFloorLocked(b.epoch)
 
 	// Check if strategy provides a hardware encryptor.
 	hwEnc, hwErr := strategy.BarrierEncryptor(ctx, rootKey)

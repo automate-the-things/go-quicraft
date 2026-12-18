@@ -1158,6 +1158,53 @@ func TestBarrier_VerifiedEpochHook_UnsealFailsAfterAuthentication(t *testing.T) 
 	})
 }
 
+
+// TestBarrier_UnsealFailedClaimKeepsVerifiedFloor covers #1702: an Unseal that
+// authenticates the blob and then fails to persist its load-generation claim
+// leaves the barrier sealed, but the epoch its root key verified is still the
+// in-process rollback floor, so an older authentic backup is refused. The hook
+// sees nothing, because the Unseal failed.
+func TestBarrier_UnsealFailedClaimKeepsVerifiedFloor(t *testing.T) {
+	ctx := context.Background()
+	s := testStrategy(t)
+	defer s.Close()
+
+	src := MustNewBarrier(verifiedEpochCountingOffConfig(&verifiedEpochRecorder{}))
+	if err := src.Initialize(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	older := cloneSealedRootKey(src.SealedRootKeyData())
+	if _, err := src.Rotate(ctx); err != nil {
+		t.Fatalf("Rotate failed: %v", err)
+	}
+	if err := src.Seal(); err != nil {
+		t.Fatalf("Seal failed: %v", err)
+	}
+	newer := cloneSealedRootKey(src.SealedRootKeyData())
+	if newer.Epoch <= older.Epoch {
+		t.Fatalf("newer epoch %d is not above older epoch %d", newer.Epoch, older.Epoch)
+	}
+
+	rec := &verifiedEpochRecorder{failPersist: true}
+	b := MustNewBarrier(rec.config())
+	if err := b.SetSealedRootKey(newer); err != nil {
+		t.Fatalf("SetSealedRootKey(newer) failed: %v", err)
+	}
+	var persistErr *StatePersistError
+	if err := b.Unseal(ctx, s, Credentials{}); !errors.As(err, &persistErr) || persistErr.Op != "claim" {
+		t.Fatalf("Unseal with a refused claim = %v, want a *StatePersistError for the claim", err)
+	}
+	if !b.IsSealed() {
+		t.Fatal("Unseal with a refused claim left the barrier unsealed")
+	}
+	if err := b.SetSealedRootKey(cloneSealedRootKey(older)); !errors.Is(err, ErrSealedEpochRollback) {
+		t.Fatalf("SetSealedRootKey(older) after an authenticated failed Unseal = %v, want ErrSealedEpochRollback", err)
+	}
+	if len(rec.verified) != 0 {
+		t.Fatalf("VerifiedEpochHook saw %v after a failed Unseal, want nothing", rec.verified)
+	}
+}
+
 // TestBarrier_VerifiedEpochHook_ForeignBlobEpochReachesHook pins row S1 as it
 // stands. The Unseal StateMAC is keyed by the root key recovered from the
 // blob itself and by DeploymentID, so a valid blob from ANOTHER barrier with
