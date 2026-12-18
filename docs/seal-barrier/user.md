@@ -288,7 +288,9 @@ After `Unseal` returns nil, the same calls work again with no restart, so
 log write was refused while sealed writes that update once and resumes, and its
 `LeaseRead` lease is dropped, so its first linearizable read goes through
 `ReadIndex`. A shard halted by any other write fault (`ErrShardFailed`) still
-needs `StopShard` and then `StartShard`.
+needs `StopShard` and then `StartShard`. That is not enough after the default
+write-ahead log fails an fsync: it then refuses every write with
+`ErrDBPoisoned` until the host is closed and a new one reopens the log.
 
 To seal a running shard with none of its work in flight, call
 `Host.PauseShard` before `Seal()` and `Host.ResumeShard` after `Unseal()`. A
