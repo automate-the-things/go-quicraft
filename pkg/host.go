@@ -2231,7 +2231,7 @@ func (c *hostEngineCallback) OnApplied(shardID uint64, entries []proto.Entry, re
 		// its own closure so the lock is not held across routing below,
 		// which does not need it.
 		if len(entries) > 0 {
-			c.completeAppliedReads(ns, shardID, entries[len(entries)-1].Index, false)
+			c.completeAppliedReads(ns, shardID, entries[len(entries)-1].Index)
 		}
 
 		if hasMembershipChange {
@@ -2294,32 +2294,34 @@ func (c *hostEngineCallback) OnApplied(shardID uint64, entries []proto.Entry, re
 	}
 }
 
-// completeAppliedReads stores newLastApplied as ns's applied index and
-// completes every confirmed pending read it satisfies, both under
-// pendingReadsMu (see OnApplied for why the store and the scan share the
-// lock). The completed reads' latencies are observed after the lock is
-// released, each after its read was completed: the MetricsCollector is user
-// code and must neither run under pendingReadsMu nor stand between a
-// confirmed read and its caller.
-//
-// raiseOnly makes the call a no-op unless newLastApplied is above the stored
-// applied index, compared under pendingReadsMu: a caller outside the apply
-// path (a recovered snapshot) races OnApplied, and a comparison made before
-// the lock lets an apply above the snapshot land between it and the store,
-// which would then move the applied index backward.
-func (c *hostEngineCallback) completeAppliedReads(ns *nodeState, shardID, newLastApplied uint64, raiseOnly bool) {
+// completeAppliedReads raises ns's applied index to newLastApplied and
+// completes every confirmed pending read the resulting index satisfies, both
+// under pendingReadsMu (see OnApplied for why the store and the scan share
+// the lock). The applied index only rises, never falls (#1600): a
+// compare-and-swap loop stores newLastApplied only when it is above the
+// current value, so the apply that follows a snapshot recovery below the
+// current index leaves it unchanged, and the reads are completed against the
+// resulting (maximum) applied index. The completed reads' latencies are
+// observed after the lock is released, each after its read was completed:
+// the MetricsCollector is user code and must neither run under
+// pendingReadsMu nor stand between a confirmed read and its caller.
+func (c *hostEngineCallback) completeAppliedReads(ns *nodeState, shardID, newLastApplied uint64) {
 	var latencyBuf [8]time.Duration
 	latencies := func() []time.Duration {
 		latencies := latencyBuf[:0]
 		observe := c.h.metrics != nil
 		ns.pendingReadsMu.Lock()
 		defer ns.pendingReadsMu.Unlock()
-		if raiseOnly && newLastApplied <= ns.lastApplied.Load() {
-			return latencies
+		applied := ns.lastApplied.Load()
+		for newLastApplied > applied {
+			if ns.lastApplied.CompareAndSwap(applied, newLastApplied) {
+				applied = newLastApplied
+				break
+			}
+			applied = ns.lastApplied.Load()
 		}
-		ns.lastApplied.Store(newLastApplied)
 		for key, pr := range ns.pendingReads {
-			if pr.confirmed && newLastApplied >= pr.readIndex {
+			if pr.confirmed && applied >= pr.readIndex {
 				// Read before the release, after which rs may be recycled.
 				createdAt := pr.rs.createdAt
 				pr.rs.complete(RequestResult{Value: pr.readIndex})
@@ -2892,10 +2894,10 @@ func (c *hostEngineCallback) OnSnapshotCompleted(shardID uint64, index uint64, o
 		// (SyncGetShardMembership's fence) would wait to its deadline.
 		// The snapshot pool wakes the step worker before this callback,
 		// so OnApplied may already be advancing past index: the
-		// comparison and the store share pendingReadsMu (raiseOnly), and
-		// neither an older snapshot nor a racing apply above this one is
-		// ever overwritten by it.
-		c.completeAppliedReads(ns, shardID, index, true)
+		// comparison and the store share pendingReadsMu (the raise in
+		// completeAppliedReads), and neither an older snapshot nor a
+		// racing apply above this one is ever overwritten by it.
+		c.completeAppliedReads(ns, shardID, index)
 	}
 
 	// Fire event listener callbacks — dispatched, never inline: see
