@@ -911,9 +911,9 @@ func (c *Checker) readCRLFiles(fail func(error)) ([]crlFile, map[string][32]byte
 // checkCRLSignatures reports a CRLSignatureError when no issuer
 // certificate is configured or when a CRL of the file at path verifies
 // against none of them. The issuer sets are read atomically, and each
-// issuer a CRL verified against is recorded in pendingSigners under the
-// same pendingMu hold, so the sweep keeps it until the reload's final
-// check.
+// issuer a CRL of the file verified against, before or after one that
+// verifies against none, is recorded in pendingSigners under the same
+// pendingMu hold, so the sweep keeps it until the reload's final check.
 func (c *Checker) checkCRLSignatures(path string, crls []*x509.RevocationList) error {
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
@@ -921,16 +921,23 @@ func (c *Checker) checkCRLSignatures(path string, crls []*x509.RevocationList) e
 	if sets.empty() {
 		return &CRLSignatureError{Path: path, Err: ErrNoIssuerCertificate}
 	}
+	// Every CRL of the file is checked, even after one whose signer is
+	// unknown: an issuer update during a later read can add that signer,
+	// and the final check then needs each recognised signer kept.
+	var err error
 	for _, crl := range crls {
 		issuer := sets.crlIssuer(crl)
 		if issuer == nil {
-			return &CRLSignatureError{Path: path, Err: ErrCRLSignature}
+			if err == nil {
+				err = &CRLSignatureError{Path: path, Err: ErrCRLSignature}
+			}
+			continue
 		}
 		if !containsCert(c.pendingSigners, issuer) {
 			c.pendingSigners = append(c.pendingSigners, issuer)
 		}
 	}
-	return nil
+	return err
 }
 
 // acceptCRL runs the issuer, scope and freshness checks on one CRL block of
