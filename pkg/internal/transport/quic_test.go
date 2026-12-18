@@ -2079,7 +2079,6 @@ func TestNetFaultKey_IdentifiesContent(t *testing.T) {
 	}
 }
 
-
 // TestNetFaultTracker_PairsIdentitiesThroughTheQueue drives the tracker that
 // follows each queued message's identity from its send queue to the frame
 // that writes it: queued copies are taken in queue order, a frame carries
