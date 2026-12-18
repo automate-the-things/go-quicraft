@@ -1601,14 +1601,18 @@ var ErrImportRestartFromOneReplica = errors.New(
 // import under a new replica ID as the only member, then add the other
 // replicas back with new IDs one at a time.
 type ImportRestartFromOneReplicaError struct {
-	ShardID   uint64
+	// ShardID is the shard the import was for.
+	ShardID uint64
+	// ReplicaID is the importing replica.
 	ReplicaID uint64
 	// Others lists, in ascending order, the replicas the member list names
 	// besides the importing one. Empty when the log is the reason.
 	Others []uint64
-	// LastIndex is the last index of the importing replica's log, and
-	// SnapshotIndex the artifact's. Both are zero when Others is the reason.
-	LastIndex     uint64
+	// LastIndex is the last index of the importing replica's log. It is zero
+	// when Others is the reason.
+	LastIndex uint64
+	// SnapshotIndex is the index of the snapshot being imported. It is zero
+	// when Others is the reason.
 	SnapshotIndex uint64
 }
 
