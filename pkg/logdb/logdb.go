@@ -160,6 +160,19 @@ type LogDB interface {
 	// The bool return value indicates whether bootstrap info was found.
 	GetBootstrap(shardID uint64, replicaID uint64) (Bootstrap, bool, error)
 
+	// SaveLogHold durably records a log hold for a node, replacing any
+	// earlier one, and returns only once it is on disk. A hold with a zero
+	// Index or an unknown Cause is refused with ErrInvalidLogHold.
+	SaveLogHold(shardID uint64, replicaID uint64, hold LogHold) error
+
+	// GetLogHold returns the node's log hold. The bool reports whether the
+	// node is held.
+	GetLogHold(shardID uint64, replicaID uint64) (LogHold, bool, error)
+
+	// ClearLogHold durably ends the node's log hold and returns only once
+	// that is on disk. It writes nothing for a node that holds no hold.
+	ClearLogHold(shardID uint64, replicaID uint64) error
+
 	// Close closes the LogDB and releases resources.
 	Close() error
 }
