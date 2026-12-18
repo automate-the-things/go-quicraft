@@ -448,17 +448,31 @@ func TestOnSnapshotCompleted_RecoverDoesNotLowerRacingApply(t *testing.T) {
 	// the applied index still below the snapshot, then apply past the
 	// snapshot before releasing it. The apply is made only once the
 	// recover is seen waiting on the lock, never after a guessed delay.
+	// The lock is released on every exit path, before the deferred
+	// Host.Close, whose teardown takes the same lock.
 	ns.pendingReadsMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			ns.pendingReadsMu.Unlock()
+		}
+	}()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		cb.OnSnapshotCompleted(1, 46, engine.SnapshotRecover, nil)
 	}()
-	waitForGoroutineBlockedOnMutex(t, "hostEngineCallback).OnSnapshotCompleted",
+	waitErr := waitForGoroutineBlockedOnMutex(10*time.Second, "hostEngineCallback).OnSnapshotCompleted",
 		"hostEngineCallback).completeAppliedReads")
-	ns.lastApplied.Store(50)
+	if waitErr == nil {
+		ns.lastApplied.Store(50)
+	}
+	locked = false
 	ns.pendingReadsMu.Unlock()
 	<-done
+	if waitErr != nil {
+		t.Fatal(waitErr)
+	}
 
 	if got := ns.lastApplied.Load(); got != 50 {
 		t.Fatalf("lastApplied = %d after recovering snapshot 46 under an apply at 50, "+
@@ -470,11 +484,12 @@ func TestOnSnapshotCompleted_RecoverDoesNotLowerRacingApply(t *testing.T) {
 // every one of frames is waiting in sync.Mutex.Lock, read from the runtime's
 // goroutine dump: the ordering a test needs is that the goroutine has reached
 // the lock the test holds, and the dump shows exactly that, where a sleep only
-// guesses it. It fails the test if no such goroutine appears within 10s.
-func waitForGoroutineBlockedOnMutex(t *testing.T, frames ...string) {
-	t.Helper()
+// guesses it. It returns an error if no such goroutine appears within
+// timeout, and never fails the test itself: a caller holding the lock
+// releases it before reporting the failure.
+func waitForGoroutineBlockedOnMutex(timeout time.Duration, frames ...string) error {
 	buf := make([]byte, 1<<20)
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(timeout)
 	for {
 		n := runtime.Stack(buf, true)
 		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
@@ -489,14 +504,36 @@ func waitForGoroutineBlockedOnMutex(t *testing.T, frames ...string) {
 				}
 			}
 			if found {
-				return
+				return nil
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("no goroutine in %v is waiting on a mutex after 10s", frames)
+			return fmt.Errorf("no goroutine in %v is waiting on a mutex after %v", frames, timeout)
 		}
 		runtime.Gosched()
 	}
+}
+
+// TestWaitForGoroutineBlockedOnMutex_TimeoutReturnsWithoutFailing: the wait
+// reports a goroutine that never blocks as an error and leaves the test
+// running, so a caller holding the lock releases it before it fails. A wait
+// that failed the test itself would exit the test goroutine with the lock
+// held, and the deferred Host.Close would then hang on it.
+func TestWaitForGoroutineBlockedOnMutex_TimeoutReturnsWithoutFailing(t *testing.T) {
+	var mu sync.Mutex
+	mu.Lock()
+	err := waitForGoroutineBlockedOnMutex(20*time.Millisecond, "no-such-frame-in-any-goroutine")
+	mu.Unlock()
+	if err == nil {
+		t.Fatal("wait for a frame no goroutine has returned nil, want a timeout error")
+	}
+	if t.Failed() {
+		t.Fatal("the wait failed the test itself: a caller holding a lock cannot release it first")
+	}
+	if !mu.TryLock() {
+		t.Fatal("the lock held across the wait is still held after its release")
+	}
+	mu.Unlock()
 }
 
 // errImportTermCrash is what importCrashLogDB returns for a write the process
