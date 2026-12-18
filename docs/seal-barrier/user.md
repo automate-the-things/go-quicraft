@@ -329,8 +329,10 @@ after every rotation the value `Rotate` returns is the epoch to raise it to.
 The host also rotates the `WithBarrier` barrier itself, at the invocation
 threshold and on `KeyRotationInterval`, and returns that epoch to no caller:
 each such rotation that succeeds logs `key rotation completed` at Info with the
-new epoch in its `epoch` field. Raise the record to that value, or to
-`CurrentEpoch` read after that line. A failed attempt logs an Error and leaves
+new epoch in its `epoch` field. Raise the record to that logged value. Do not
+substitute `CurrentEpoch`: after any later `Unseal`, a restart included, it
+reports an epoch derived from the loaded blob, which must not raise the record
+(see below). A failed attempt logs an Error and leaves
 the epoch unchanged. The rotation `Unseal` performs at restart is not one of
 these: see below.
 That value is not a trusted floor: `Rotate` names the epoch after the one the
