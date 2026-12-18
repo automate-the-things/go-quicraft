@@ -1423,6 +1423,77 @@ func TestPeer_Commit_WithSnapshot(t *testing.T) {
 	}
 }
 
+// appendFailingLogReader refuses every Append while fail is set.
+type appendFailingLogReader struct {
+	LogReader
+	fail    bool
+	appends int
+}
+
+func (r *appendFailingLogReader) Append(entries []proto.Entry) error {
+	r.appends++
+	if r.fail {
+		return errors.New("append refused")
+	}
+	return r.LogReader.Append(entries)
+}
+
+// TestPeer_RegisterSaved_FailureLeavesUpdateRedeliverable pins the split of
+// Commit: RegisterSaved moves no marker, so a refused registration leaves the
+// update re-deliverable, and the Commit of an update RegisterSaved already
+// registered does not hand it to the LogReader a second time.
+func TestPeer_RegisterSaved_FailureLeavesUpdateRedeliverable(t *testing.T) {
+	lr := &appendFailingLogReader{LogReader: newTestLogReader(nil, proto.State{})}
+	lr.LogReader.(*testLogReader).membership = singleNodeMembership()
+	p, err := NewPeer(testConfig(), lr, nil)
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+	p.r.log.inmem.merge([]proto.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 1}})
+	update := proto.Update{
+		EntriesToSave: []proto.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 1}},
+	}
+	savedBefore := p.r.log.inmem.savedTo
+	committedBefore, processedBefore := p.LogMarkers()
+
+	lr.fail = true
+	if err := p.RegisterSaved(update); err == nil {
+		t.Fatal("RegisterSaved succeeded with a refusing LogReader")
+	}
+	committed, processed := p.LogMarkers()
+	if committed != committedBefore || processed != processedBefore || p.r.log.inmem.savedTo != savedBefore {
+		t.Fatalf("markers moved on a refused registration: committed %d->%d processed %d->%d savedTo %d->%d",
+			committedBefore, committed, processedBefore, processed, savedBefore, p.r.log.inmem.savedTo)
+	}
+
+	// Re-delivered: Commit registers it again, since the failed
+	// RegisterSaved recorded nothing.
+	lr.fail = false
+	appends := lr.appends
+	mustCommit(t, p, update)
+	if lr.appends != appends+1 {
+		t.Fatalf("Commit after a refused RegisterSaved appended %d times, want 1", lr.appends-appends)
+	}
+	if p.r.log.inmem.savedTo != 2 {
+		t.Fatalf("savedTo = %d, want 2", p.r.log.inmem.savedTo)
+	}
+
+	// RegisterSaved then Commit of the same update registers it once.
+	next := proto.Update{EntriesToSave: []proto.Entry{{Index: 3, Term: 1}}}
+	p.r.log.inmem.merge(next.EntriesToSave)
+	appends = lr.appends
+	if err := p.RegisterSaved(next); err != nil {
+		t.Fatalf("RegisterSaved: %v", err)
+	}
+	if _, last := lr.IndexRange(); last != 3 {
+		t.Fatalf("LogReader last index after RegisterSaved = %d, want 3", last)
+	}
+	mustCommit(t, p, next)
+	if lr.appends != appends+1 {
+		t.Fatalf("RegisterSaved+Commit appended %d times, want 1", lr.appends-appends)
+	}
+}
+
 func TestPeer_Commit_WithReadyToRead(t *testing.T) {
 	p := newTestPeer(t, testConfig(), proto.State{}, singleNodeMembership())
 

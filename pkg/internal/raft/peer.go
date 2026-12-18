@@ -213,6 +213,11 @@ type Peer struct {
 	// fails the shard.
 	configFault error
 
+	// registered names the update RegisterSaved last handed to the
+	// LogReader, so the Commit of that same update does not register it a
+	// second time. Commit clears it.
+	registered savedKey
+
 	// appliedClamp records the clamp SetProcessedIndex applied to a state
 	// machine applied index ahead of the recovered commit index; zero when
 	// none was applied. Applied() is the only trustworthy test for one.
@@ -2032,6 +2037,76 @@ func (p *Peer) RequeueMessages(msgs []proto.Message) {
 	p.r.requeueMessages(msgs)
 }
 
+// savedKey identifies the durable state an update carries — its snapshot
+// and the span of its entries to save — so Commit can tell whether
+// RegisterSaved already handed exactly that state to the LogReader.
+type savedKey struct {
+	set           bool
+	snapshotIndex uint64
+	snapshotTerm  uint64
+	firstIndex    uint64
+	lastIndex     uint64
+	lastTerm      uint64
+}
+
+// keyOfSaved returns the savedKey of update.
+func keyOfSaved(update proto.Update) savedKey {
+	k := savedKey{
+		set:           true,
+		snapshotIndex: update.Snapshot.Index,
+		snapshotTerm:  update.Snapshot.Term,
+	}
+	if n := len(update.EntriesToSave); n > 0 {
+		k.firstIndex = update.EntriesToSave[0].Index
+		k.lastIndex = update.EntriesToSave[n-1].Index
+		k.lastTerm = update.EntriesToSave[n-1].Term
+	}
+	return k
+}
+
+// RegisterSaved hands an update's persisted snapshot and entries to the
+// LogReader, the fallible first half of Commit, and nothing else: no marker
+// moves, so an error leaves the update fully re-deliverable. The engine
+// calls it after SaveState and before the update's ordered messages
+// (ReplicateResp among them) leave, so the LogReader range, which
+// Host.LogRange reports, covers every entry this replica has acknowledged.
+// The Commit of the same update then skips the registration.
+//
+// The caller must hold raftMu.
+func (p *Peer) RegisterSaved(update proto.Update) error {
+	p.registered = savedKey{}
+	if p.configFault != nil {
+		return p.configFault
+	}
+	if err := p.registerSaved(update); err != nil {
+		return err
+	}
+	p.registered = keyOfSaved(update)
+	return nil
+}
+
+// registerSaved hands update's snapshot and entries to the LogReader.
+func (p *Peer) registerSaved(update proto.Update) error {
+	if !update.Snapshot.IsEmpty() {
+		// Without this the LogReader keeps its initial empty range and
+		// subsequent Append calls for entries after the snapshot index
+		// fail with ErrLogGapDetected.
+		if err := p.logReader.ApplySnapshot(update.Snapshot); err != nil {
+			return err
+		}
+	}
+	if len(update.EntriesToSave) > 0 {
+		// Updates the tracked range and term cache so Term() lookups still
+		// resolve for entries commitUpdate -> appliedLogTo is about to
+		// truncate from inmem; without it the leader's sendAppend cannot
+		// resolve term(prevLogIndex) for slow followers.
+		if err := p.logReader.Append(update.EntriesToSave); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Commit acknowledges that the engine has persisted the Update. This
 // advances the log's persistence markers and frees in-memory resources.
 //
@@ -2048,27 +2123,18 @@ func (p *Peer) Commit(update proto.Update) error {
 	if p.configFault != nil {
 		return p.configFault
 	}
-	// Register durable state with the LogReader FIRST. These are the only
-	// fallible steps in Commit; running them before any marker advances
-	// keeps an error fully RE-DELIVERABLE — the processed marker has not
-	// moved, so entriesToApply() will offer the same batch again. If they
-	// ran after appliedTo, a failure here would strand committed entries
-	// that can never be re-emitted (the state machine would silently miss
-	// a range while the shard kept serving reads).
-	if !update.Snapshot.IsEmpty() {
-		// Without this the LogReader keeps its initial empty range and
-		// subsequent Append calls for entries after the snapshot index
-		// fail with ErrLogGapDetected.
-		if err := p.logReader.ApplySnapshot(update.Snapshot); err != nil {
-			return err
-		}
-	}
-	if len(update.EntriesToSave) > 0 {
-		// Updates the tracked range and term cache so Term() lookups still
-		// resolve for entries commitUpdate -> appliedLogTo is about to
-		// truncate from inmem; without it the leader's sendAppend cannot
-		// resolve term(prevLogIndex) for slow followers.
-		if err := p.logReader.Append(update.EntriesToSave); err != nil {
+	// Register durable state with the LogReader FIRST, unless RegisterSaved
+	// already did for this very update. These are the only fallible steps
+	// in Commit; running them before any marker advances keeps an error
+	// fully RE-DELIVERABLE — the processed marker has not moved, so
+	// entriesToApply() will offer the same batch again. If they ran after
+	// appliedTo, a failure here would strand committed entries that can
+	// never be re-emitted (the state machine would silently miss a range
+	// while the shard kept serving reads).
+	registered := p.registered
+	p.registered = savedKey{}
+	if !registered.set || registered != keyOfSaved(update) {
+		if err := p.registerSaved(update); err != nil {
 			return err
 		}
 	}
