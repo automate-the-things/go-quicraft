@@ -261,10 +261,14 @@ type BarrierConfig struct {
 	// independently of the blob: by Initialize, or by an Unseal of the state in
 	// hand with no SetSealedRootKey since. SetSealedRootKey on an unsealed
 	// barrier (a live reload) adopts the blob's epoch without verifying its
-	// StateMAC, which only Unseal checks, and Rotate rotates from that epoch and
-	// restamps the state with a valid MAC; after a live reload, Seal and Unseal
-	// the barrier before raising the record again, or an edited epoch can push
-	// the floor past the genuine state, which the next restart then refuses.
+	// StateMAC, which only Unseal checks, and any Rotate before the next Seal,
+	// the host's scheduled or threshold rotation included, rotates from that
+	// epoch and restamps the state with a valid MAC that a later Unseal
+	// accepts, so an edited epoch can push the floor past the genuine state,
+	// which the next restart then refuses. Never load a blob into an unsealed
+	// barrier: quiesce the shards it serves, Seal it, then SetSealedRootKey and
+	// Unseal, and resume them, or raise the record again, only once that Unseal
+	// succeeds; one that fails leaves the barrier sealed.
 	// Even so, that value is not a trusted floor: Rotate names the epoch after the
 	// one this barrier loaded and derives its key from the loaded blob's root
 	// key and salt, so after a replayed blob unseals, Rotate can name an epoch

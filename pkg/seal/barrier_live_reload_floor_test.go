@@ -73,3 +73,55 @@ func TestLiveReloadEpochIsNotAnIndependentFloor(t *testing.T) {
 		t.Fatalf("Unseal(restamped) = %v; Rotate restamps the unverified epoch with a valid MAC", err)
 	}
 }
+
+// TestSealBeforeReloadVerifiesTheBlob pins the reload order BarrierConfig.MinEpoch,
+// SECURITY.md, docs/threat-model.md (T4) and docs/seal-barrier/user.md prescribe
+// in place of a live reload: seal the barrier first, so no rotation, scheduled or
+// manual, can restamp the blob while it is loaded, then load the blob and resume
+// only after Unseal succeeds. An edited blob is then refused by Unseal, the barrier
+// stays sealed, Rotate cannot restamp it, and nothing is persisted from it.
+func TestSealBeforeReloadVerifiesTheBlob(t *testing.T) {
+	ctx := context.Background()
+	var persisted *SealedRootKey
+	cfg := DefaultBarrierConfig(1)
+	cfg.StatePersister = func(s *SealedRootKey) error {
+		persisted = cloneSealedRootKey(s)
+		return nil
+	}
+	b := MustNewBarrier(cfg)
+	s := testStrategy(t)
+	t.Cleanup(func() { _ = s.Close() })
+	if err := b.Initialize(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	genuine := b.CurrentEpoch()
+	forged := cloneSealedRootKey(b.SealedRootKeyData())
+	forged.Epoch = genuine + 5
+	forged.KnownEpochs = append(forged.KnownEpochs, forged.Epoch)
+	forged.StateMAC = nil
+
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	persisted = nil
+	if err := b.SetSealedRootKey(forged); err != nil {
+		t.Fatalf("SetSealedRootKey(forged) on a sealed barrier: %v", err)
+	}
+	// A rotation that fires between the load and the Unseal finds the barrier
+	// sealed and restamps nothing.
+	if _, err := b.Rotate(ctx); err == nil {
+		t.Fatal("Rotate on a sealed barrier must fail")
+	}
+	if persisted != nil {
+		t.Fatalf("a sealed barrier persisted state naming epoch %d", persisted.Epoch)
+	}
+	if err := b.Unseal(ctx, s, Credentials{}); err == nil {
+		t.Fatal("Unseal must refuse the edited blob loaded into a sealed barrier")
+	}
+	if !b.IsSealed() {
+		t.Fatal("the barrier must stay sealed after Unseal refuses the blob")
+	}
+	if persisted != nil {
+		t.Fatalf("a refused Unseal persisted state naming epoch %d", persisted.Epoch)
+	}
+}
