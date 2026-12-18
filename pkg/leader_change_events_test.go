@@ -254,14 +254,98 @@ func (c *leaderEventsCluster) awaitLastUpdate(ctx context.Context, t *testing.T,
 // TestLeaderChangeEvents_TransferFiresDocumentedEvents moves leadership on
 // a three-Host cluster with RequestLeaderTransfer and checks the events each
 // Host's EventListener receives against their documentation.
+// leaderTransferRetry requests a leader transfer and waits for the replicas
+// to agree on its outcome, retrying a superseded or unagreed attempt. Every
+// wait it makes is bounded by wait (the request by requestWait), never by
+// the caller's whole context alone, so one attempt whose replicas keep
+// disagreeing costs at most requestWait+2*wait and the retries still run.
+type leaderTransferRetry struct {
+	attempts    int
+	hosts       uint64
+	requestWait time.Duration
+	wait        time.Duration
+	// request asks the leader from to transfer leadership to to.
+	request func(ctx context.Context, from, to uint64) error
+	// agree polls until the replicas agree on an accepted leader and term,
+	// or ctx ends.
+	agree func(ctx context.Context, accept func(id, term uint64) bool) (id, term uint64, ok bool)
+	// begin runs before each request (event baselines are taken here).
+	begin func()
+	// adopt runs when a retry starts from a leader the replicas agreed on.
+	adopt func(leader, term uint64)
+	// unagreed reports an agreement wait that timed out.
+	unagreed func(what string)
+	logf     func(format string, args ...any)
+}
+
+// agreeWithin is one agreement wait, bounded by r.wait.
+func (r leaderTransferRetry) agreeWithin(ctx context.Context, accept func(id, term uint64) bool) (uint64, uint64, bool) {
+	actx, cancel := context.WithTimeout(ctx, r.wait)
+	defer cancel()
+	return r.agree(actx, accept)
+}
+
+// run transfers leadership away from leaderID (at fromTerm). It returns the
+// leader the transfer that landed started from, that leader's term, the
+// target and the target's term.
+func (r leaderTransferRetry) run(ctx context.Context, leaderID, fromTerm uint64) (from, fromT, target, newTerm uint64, err error) {
+	anyLeader := func(_, _ uint64) bool { return true }
+	known := true
+	var last string
+	for attempt := 1; attempt <= r.attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, 0, 0, fmt.Errorf("transfer: %w after %d attempts (last: %s)", err, attempt-1, last)
+		}
+		if !known {
+			if leaderID, fromTerm, known = r.agreeWithin(ctx, anyLeader); !known {
+				last = fmt.Sprintf("no agreed leader within %v", r.wait)
+				r.unagreed(fmt.Sprintf("attempt %d: %s", attempt, last))
+				continue
+			}
+			r.adopt(leaderID, fromTerm)
+		}
+		r.begin()
+		target = leaderID%r.hosts + 1
+		tctx, tcancel := context.WithTimeout(ctx, r.requestWait)
+		err := r.request(tctx, leaderID, target)
+		tcancel()
+		if err != nil {
+			return 0, 0, 0, 0, fmt.Errorf("RequestLeaderTransfer from %d to %d at term %d: %w", leaderID, target, fromTerm, err)
+		}
+		// A timed-out attempt is treated as superseded: the leader the
+		// replicas agree on next is re-read, within its own bound.
+		newLeader, nt, agreed := r.agreeWithin(ctx, func(_, tm uint64) bool { return tm > fromTerm })
+		if !agreed {
+			r.unagreed(fmt.Sprintf("transfer to %d from leader %d at term %d: no agreement within %v", target, leaderID, fromTerm, r.wait))
+			newLeader, nt, agreed = r.agreeWithin(ctx, anyLeader)
+		}
+		if !agreed {
+			last = fmt.Sprintf("transfer to %d from leader %d at term %d: no agreed leader within %v", target, leaderID, fromTerm, 2*r.wait)
+			r.unagreed(last)
+			known = false
+			continue
+		}
+		if newLeader == target && nt > fromTerm {
+			return leaderID, fromTerm, target, nt, nil
+		}
+		last = fmt.Sprintf("leader %d term %d", newLeader, nt)
+		r.logf("transfer to %d: the request to leader %d at term %d did not land (now leader %d term %d); retrying",
+			target, leaderID, fromTerm, newLeader, nt)
+		leaderID, fromTerm = newLeader, nt
+		r.adopt(leaderID, fromTerm)
+	}
+	return 0, 0, 0, 0, fmt.Errorf("transfer: superseded or unagreed %d times (last: %s)", r.attempts, last)
+}
+
 func TestLeaderChangeEvents_TransferFiresDocumentedEvents(t *testing.T) {
 	c := newLeaderEventsCluster(t)
 	et := c.electionTimeout()
 	// Each transfer attempt may wait 10 election timeouts for the request
-	// and as long again for agreement; -race on a loaded runner stretches
-	// both, so the budget scales with the election timeout.
+	// and 20 for each of its two agreement waits (see leaderTransferRetry);
+	// -race on a loaded runner stretches all three, so the budget scales
+	// with the election timeout and covers every attempt's bounds.
 	const attempts = 5
-	ctx, cancel := context.WithTimeout(context.Background(), max(60*time.Second, 2*attempts*20*et))
+	ctx, cancel := context.WithTimeout(context.Background(), max(60*time.Second, attempts*60*et))
 	defer cancel()
 
 	// (a) Once the cluster agrees on L at T, every Host's most recent
@@ -271,45 +355,35 @@ func TestLeaderChangeEvents_TransferFiresDocumentedEvents(t *testing.T) {
 
 	baseLost := make([]int, len(c.recs))
 	baseCampaign := make([]int, len(c.recs))
-	var target, newTerm uint64
 	// (b) Transfer to the follower after L. Under -race load a heartbeat
 	// can arrive late enough that a replica times out while the transfer
 	// is in flight: the election it starts supersedes the transfer and may
 	// elect another replica. That is Raft as specified, not a transfer
 	// bug, so a superseded transfer is requested again of whichever
 	// replica leads now, with the event baselines taken afresh.
-	for attempt := 1; ; attempt++ {
-		for i, rec := range c.recs {
-			baseLost[i], baseCampaign[i] = rec.counts()
-		}
-		target = leaderID%uint64(len(c.hosts)) + 1
-		tctx, tcancel := context.WithTimeout(ctx, 10*et)
-		err := c.hosts[leaderID-1].RequestLeaderTransfer(tctx, leaderEventsShard, target)
-		tcancel()
-		if err != nil {
-			t.Fatalf("RequestLeaderTransfer from %d to %d at term %d: %v", leaderID, target, fromTerm, err)
-		}
-		// Agreement is bounded per attempt, so one attempt that loses it
-		// cannot spend the whole budget: a timed-out attempt is treated as
-		// superseded and the leader the replicas agree on next is re-read.
-		actx, acancel := context.WithTimeout(ctx, 20*et)
-		newLeader, nt, agreed := c.tryAgreedLeader(actx, func(_, tm uint64) bool { return tm > fromTerm })
-		acancel()
-		if !agreed {
-			c.logReplicas(t, fmt.Sprintf("transfer to %d from leader %d at term %d: no agreement within %v", target, leaderID, fromTerm, 20*et))
-			newLeader, nt = c.agreedLeader(ctx, t, func(_, _ uint64) bool { return true })
-		}
-		newTerm = nt
-		if newLeader == target && newTerm > fromTerm {
-			break
-		}
-		if attempt == attempts {
-			t.Fatalf("transfer to %d: superseded or unagreed %d times (last: leader %d term %d)", target, attempts, newLeader, newTerm)
-		}
-		t.Logf("transfer to %d: the request to leader %d at term %d did not land (now leader %d term %d); retrying",
-			target, leaderID, fromTerm, newLeader, newTerm)
-		leaderID, fromTerm = newLeader, newTerm
-		c.awaitLastUpdate(ctx, t, leaderID, func(tm uint64) bool { return tm == fromTerm })
+	retry := leaderTransferRetry{
+		attempts:    attempts,
+		hosts:       uint64(len(c.hosts)),
+		requestWait: 10 * et,
+		wait:        20 * et,
+		request: func(ctx context.Context, from, to uint64) error {
+			return c.hosts[from-1].RequestLeaderTransfer(ctx, leaderEventsShard, to)
+		},
+		agree: c.tryAgreedLeader,
+		begin: func() {
+			for i, rec := range c.recs {
+				baseLost[i], baseCampaign[i] = rec.counts()
+			}
+		},
+		adopt: func(leader, term uint64) {
+			c.awaitLastUpdate(ctx, t, leader, func(tm uint64) bool { return tm == term })
+		},
+		unagreed: func(what string) { c.logReplicas(t, what) },
+		logf:     t.Logf,
+	}
+	leaderID, fromTerm, target, newTerm, err := retry.run(ctx, leaderID, fromTerm)
+	if err != nil {
+		t.Fatal(err)
 	}
 	c.awaitLastUpdate(ctx, t, target, func(tm uint64) bool { return tm > fromTerm })
 
@@ -391,4 +465,112 @@ func TestLeaderChangeEvents_TransferFiresDocumentedEvents(t *testing.T) {
 		t.Errorf("after idle: leader %d term %d, want %d term %d", id, tm, target, newTerm)
 	}
 	t.Logf("leader %d term %d -> leader %d term %d", leaderID, fromTerm, target, newTerm)
+}
+
+// fakeTransferCluster is a three-replica view the retry loop polls: while
+// disagree reports true the replicas never agree, so every agreement wait
+// lasts until its deadline.
+type fakeTransferCluster struct {
+	mu       sync.Mutex
+	leader   uint64
+	term     uint64
+	disagree func() bool
+	requests int
+}
+
+func (f *fakeTransferCluster) agree(ctx context.Context, accept func(id, term uint64) bool) (uint64, uint64, bool) {
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		f.mu.Lock()
+		id, tm := f.leader, f.term
+		ok := !f.disagree() && accept(id, tm)
+		f.mu.Unlock()
+		if ok {
+			return id, tm, true
+		}
+		select {
+		case <-ctx.Done():
+			return 0, 0, false
+		case <-tick.C:
+		}
+	}
+}
+
+func (f *fakeTransferCluster) retry(t *testing.T, wait time.Duration) leaderTransferRetry {
+	return leaderTransferRetry{
+		attempts:    3,
+		hosts:       3,
+		requestWait: wait,
+		wait:        wait,
+		request: func(_ context.Context, _, to uint64) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.requests++
+			f.leader, f.term = to, f.term+1
+			return nil
+		},
+		agree:    f.agree,
+		begin:    func() {},
+		adopt:    func(_, _ uint64) {},
+		unagreed: func(what string) { t.Log(what) },
+		logf:     t.Logf,
+	}
+}
+
+// A disagreement that outlasts the first attempt's agreement bounds (both
+// the higher-term wait and the recovery wait) ends that attempt within its
+// own bounds, not the caller's context, and the retry lands the transfer.
+func TestLeaderTransferRetry_DisagreementOutlastingAttemptIsRetried(t *testing.T) {
+	const wait = 50 * time.Millisecond
+	f := &fakeTransferCluster{leader: 1, term: 2}
+	start := time.Now()
+	// The replicas disagree from the first request until both of that
+	// attempt's agreement waits have passed.
+	f.disagree = func() bool { return f.requests == 1 && time.Since(start) < 5*wait/2 }
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	from, fromTerm, target, newTerm, err := f.retry(t, wait).run(ctx, 1, 2)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if f.requests != 2 {
+		t.Fatalf("requests = %d, want 2 (the timed-out attempt retried)", f.requests)
+	}
+	if from != 2 || fromTerm != 3 || target != 3 || newTerm != 4 {
+		t.Fatalf("landed from %d term %d to %d term %d, want from 2 term 3 to 3 term 4", from, fromTerm, target, newTerm)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("the retry spent the caller's context: %v", ctx.Err())
+	}
+	if el := time.Since(start); el > 20*wait {
+		t.Fatalf("took %v; the unagreed attempt was not bounded by its waits", el)
+	}
+}
+
+// Replicas that never agree exhaust the attempts, each bounded, and the
+// loop reports the failure before the caller's context ends.
+func TestLeaderTransferRetry_PersistentDisagreementFailsWithinAttempts(t *testing.T) {
+	const wait = 20 * time.Millisecond
+	f := &fakeTransferCluster{leader: 1, term: 2}
+	f.disagree = func() bool { return f.requests > 0 }
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	start := time.Now()
+	_, _, _, _, err := f.retry(t, wait).run(ctx, 1, 2)
+	if err == nil {
+		t.Fatal("run succeeded with replicas that never agree")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("the attempts spent the caller's context: %v", ctx.Err())
+	}
+	if f.requests != 1 {
+		t.Fatalf("requests = %d, want 1: later attempts find no agreed leader to ask", f.requests)
+	}
+	// One request attempt (request + two waits) and two re-read waits.
+	if el := time.Since(start); el > 50*wait {
+		t.Fatalf("took %v for %d bounded attempts", el, 3)
+	}
 }
