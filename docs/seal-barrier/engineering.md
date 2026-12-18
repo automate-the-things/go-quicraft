@@ -577,7 +577,7 @@ All on `BarrierConfig`. `DefaultBarrierConfig(deploymentID)` fills the defaults;
 | `AEADProvider` | `AEADProvider` | nil ⇒ `SoftwareAEADProvider` | injected code runs on the plaintext root key during derivation, which is why `rotateLocked` defers destruction of the root-key buffer: a panic in third-party provider code that some caller recovers would otherwise strand an `mlock`'d buffer holding the root key in the clear for the life of the process |
 | `RequireContextAAD` | `bool` | false | fail closed at setup if positional binding is unavailable, `StrategyNone` included |
 | `RequireFIPS` | `bool` | false | fail closed at `NewBarrier` without the FIPS module |
-| `MinEpoch` | `uint64` | 0 (disabled) | replay floor; set to the engine's minimum live epoch |
+| `MinEpoch` | `uint64` | 0 (disabled) | replay floor; set to the current epoch, read from a record the attacker cannot roll back, raised after every rotation (not the minimum live epoch) |
 
 **Nonce-tracking memory.** The in-memory tracker admits at most
 `DefaultMaxTrackedNonces` (4Mi, ~160 MB) per epoch and then saturates: memory

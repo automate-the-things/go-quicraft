@@ -188,9 +188,13 @@ breached, so they are listed here:
   cluster-wide choice.
 - Set `BarrierConfig.RequireContextAAD` if you require positional AEAD
   binding; it fails at startup rather than at the first write.
-- Set `BarrierConfig.MinEpoch` from the highest epoch any live WAL segment or
-  retained snapshot still references. The sealed blob's metadata is
-  authenticated, but a MAC cannot detect replay of an older authentic copy.
+- Set `BarrierConfig.MinEpoch` to the barrier's current epoch, read from a
+  record an attacker who can write the data directories cannot roll back in the
+  same step (kept apart from the sealed blob), and raise it after every
+  rotation. Do not set it from an epoch that live WAL segments or retained
+  snapshots reference: that lags the current epoch and accepts every replayed
+  state at or above it. The sealed blob's metadata is authenticated, but a MAC
+  cannot detect replay of an older authentic copy.
 - Set `BarrierConfig.RequireFIPS` if you require the FIPS 140-3 module.
   `FIPSEnabled()` is environment-derived, so without this flag a binary built
   without the module fails open onto Argon2id and possibly ChaCha20-Poly1305.

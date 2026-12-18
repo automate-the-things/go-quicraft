@@ -307,7 +307,8 @@ counting disabled (`InvocationLimit = -1`) nothing bounds it.
 `MinEpoch` is the floor that refuses a replayed blob. Set it to the barrier's
 **current** epoch, read from a record an attacker cannot roll back in the same
 step as the sealed blob: kept apart from it, for example in a TPM NV counter, a
-KMS, or a separate monotonic store. Zero disables the check.
+KMS, or a separate monotonic store. Raise it after every rotation. Zero
+disables the check.
 
 Do **not** set it to the engine's minimum live epoch (its global safe-purge
 floor). That is the oldest epoch retained WAL segments and snapshots still

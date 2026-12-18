@@ -320,9 +320,12 @@ A MAC cannot detect replay: an attacker with write access can restore an older,
 genuinely-MACed copy. Only state the attacker cannot roll back in the same step
 catches that, and the barrier holds none; the embedder does.
 `BarrierConfig.MinEpoch` is that floor, and the effective floor is
-`max(MinEpoch, b.epoch)`. Set it to the highest epoch any live WAL segment or
-retained snapshot still references; the engine already computes exactly this as
-its global safe-purge floor.
+`max(MinEpoch, b.epoch)`. Set it to the barrier's current epoch, read from a
+record the attacker cannot roll back in the same step as the sealed blob, and
+raise it after every rotation. Do not derive it from the epochs live WAL
+segments or retained snapshots reference, such as the engine's global
+safe-purge floor: that is the value for `PurgeEpochsBefore`, it lags the current
+epoch, and every replayed sealed state at or above it is accepted.
 
 ### The load-generation fence: detecting a competing claim
 
