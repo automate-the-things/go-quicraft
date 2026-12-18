@@ -357,11 +357,11 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		nodes := len(c.hosts)
 		c.hostsMu.RUnlock()
 		rest := otherNodes(nodes, []int{idx})
-		end := w.phase(fmt.Sprintf("isolation round %d of node[%d]", round, idx), rest, []int{idx})
 		dropped := netfault.Injected().Partitioned
 		netfault.Isolate(replica)
 		requireInstalled(t)
 		requireCut(t, shardID, []int{idx}, rest)
+		end := w.phase(fmt.Sprintf("isolation round %d of node[%d]", round, idx), rest, []int{idx})
 		start := time.Now()
 		t.Logf("round %d: isolated node[%d](replica=%d) at applied=%d until the leader is %d entries past it and %v passed",
 			round, idx, replica, behind, lead, hold)
@@ -384,12 +384,18 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 			return l >= 0 && shardApplied(c, idx, shardID)+snapshotLead/2 >= shardApplied(c, l, shardID)
 		}
 		// The applied index read once more at the end of the cut: the node
-		// must still be behind, or the cut held nothing back.
-		if caughtUp() {
-			t.Fatalf("round %d: node[%d] applied %d by the end of its isolation, not behind the leader: the cut held nothing back",
-				round, idx, shardApplied(c, idx, shardID))
+		// must still be behind a leader, or the cut held nothing back. With
+		// no leader there is nothing to be behind, so the check fails rather
+		// than passes.
+		leader := -1
+		waitForCondition(t, 10*time.Second, "a leader other than the cut node at the end of its isolation", func() bool {
+			leader = c.findLeader(shardID)
+			return leader >= 0 && leader != idx
+		})
+		if applied, led := shardApplied(c, idx, shardID), shardApplied(c, leader, shardID); applied+snapshotLead/2 >= led {
+			t.Fatalf("round %d: node[%d] applied %d by the end of its isolation, leader node[%d] %d: the cut held nothing back",
+				round, idx, applied, leader, led)
 		}
-		atEnd := shardApplied(c, idx, shardID)
 		// A recovery still running on the cut node began from a snapshot
 		// received before the cut; it ends before the baselines, so it cannot
 		// be taken for a transfer the rejoin started. The transport stops a
@@ -400,6 +406,9 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		// one, so only a transfer the rejoin started is above them.
 		streams := netfault.SnapshotStreams(replica)
 		before := recoveries.mark()
+		// The applied index the node rejoins at, read again after the wait
+		// for an in-flight recovery, right before the rejoin.
+		atEnd := shardApplied(c, idx, shardID)
 		netfault.Rejoin(replica)
 		t.Logf("round %d: rejoined node[%d] after %v at applied=%d; %d messages dropped, %d snapshot streams to it before the rejoin",
 			round, idx, time.Since(start), atEnd, roundDropped, streams)
@@ -702,7 +711,9 @@ func (w *faultWorkload) get(clientID, node int, host *quicraft.Host, key string)
 }
 
 // phase opens the recorder window of a fault and returns the function that
-// closes it: call that when healing starts. stop fails the case unless
+// closes it. Call phase once the fault's cut is installed, so the window
+// opens on a network that is already cut, and the returned function when
+// healing starts. stop fails the case unless
 // serving completed faultWindowServed operations within the window and, when
 // cut is set, an operation was sent to a node of cut within it.
 func (w *faultWorkload) phase(name string, serving, cut []int) func() {
@@ -1053,9 +1064,9 @@ func TestFaults_Partitions(t *testing.T) {
 			rest := otherNodes(numNodes, []int{leader})
 			r := uint64(leader + 1)
 			t.Logf("phase %d: isolate leader replica %d for at least %v", p, r, ph.hold)
-			end := w.phase(fmt.Sprintf("%d: isolate leader replica %d", p, r), rest, []int{leader})
 			netfault.Isolate(r)
 			requireInstalled(t)
+			end := w.phase(fmt.Sprintf("%d: isolate leader replica %d", p, r), rest, []int{leader})
 			holdCut(t, cluster, shardID, []int{leader}, rest, ph.hold)
 			end()
 			netfault.Rejoin(r)
@@ -1063,9 +1074,9 @@ func TestFaults_Partitions(t *testing.T) {
 			cut, rest := ph.perm[:numNodes/2], ph.perm[numNodes/2:]
 			minority, majority := replicas(cut), replicas(rest)
 			t.Logf("phase %d: partition %v | %v for at least %v", p, minority, majority, ph.hold)
-			end := w.phase(fmt.Sprintf("%d: partition %v | %v", p, minority, majority), rest, cut)
 			netfault.Partition(minority, majority)
 			requireInstalled(t)
+			end := w.phase(fmt.Sprintf("%d: partition %v | %v", p, minority, majority), rest, cut)
 			holdCut(t, cluster, shardID, cut, rest, ph.hold)
 			end()
 			for _, a := range minority {
@@ -1079,10 +1090,10 @@ func TestFaults_Partitions(t *testing.T) {
 			to := otherNodes(numNodes, []int{leader})[ph.to]
 			from, toR := uint64(leader+1), uint64(to+1)
 			t.Logf("phase %d: block link %d->%d for %v", p, from, toR, ph.hold)
-			end := w.phase(fmt.Sprintf("%d: block link %d->%d", p, from, toR), nil, []int{to})
 			dropped := netfault.Injected().Partitioned
 			netfault.BlockLink(from, toR)
 			requireInstalled(t)
+			end := w.phase(fmt.Sprintf("%d: block link %d->%d", p, from, toR), nil, []int{to})
 			if !netfault.Drop(shardID, from, toR) {
 				t.Fatalf("link %d->%d is not blocked", from, toR)
 			}
@@ -1323,9 +1334,9 @@ func TestFaults_AllAtOnce(t *testing.T) {
 	rest := append(otherNodes(numNodes, cut), newIdx)
 	minority, majority := replicas(cut), replicas(rest)
 	t.Logf("partition %v | %v for at least %v", minority, majority, hold)
-	end = w.phase(fmt.Sprintf("partition %v | %v", minority, majority), rest, cut)
 	netfault.Partition(minority, majority)
 	requireInstalled(t)
+	end = w.phase(fmt.Sprintf("partition %v | %v", minority, majority), rest, cut)
 	holdCut(t, cluster, shardID, cut, rest, hold)
 	end()
 	for _, a := range minority {
