@@ -2084,7 +2084,6 @@ func TestNetFaultTracker_RetiredQueueKeepsItsOwnIdentities(t *testing.T) {
 	}
 }
 
-
 // TestTryEnqueue_RetiredWhileOfferingEntersOneQueue retires the target's send
 // queue between resolving it and offering the message (the window a
 // concurrent membership removal hits): the message must enter only the fresh
