@@ -29,6 +29,7 @@ type releaseStep struct {
 	With            map[string]any    `yaml:"with"`
 	Env             map[string]string `yaml:"env"`
 	Run             string            `yaml:"run"`
+	If              string            `yaml:"if"`
 	ContinueOnError any               `yaml:"continue-on-error"`
 }
 
@@ -99,6 +100,9 @@ func upgradeJobProblems(job releaseJob) []string {
 		if s.ContinueOnError != nil {
 			problems = append(problems, fmt.Sprintf("the upgrade step has continue-on-error: %v; a failed upgrade must fail the step", s.ContinueOnError))
 		}
+		if s.If != "" {
+			problems = append(problems, fmt.Sprintf("the upgrade step has if: %q; a skipped step passes the job without running the test", s.If))
+		}
 		if set := indexOfLine(lines, "set -euo pipefail"); set < 0 || set > sel {
 			problems = append(problems, "the upgrade step does not start with set -euo pipefail before the selector line")
 		}
@@ -145,7 +149,7 @@ func indexOfLine(lines []string, want string) int {
 
 // TestUpgradeJobProblems: the gate passes the release upgrade job as written
 // and fails it when make test-upgrade, the export or fail-fast is missing,
-// or continue-on-error is set on the job or the step.
+// or continue-on-error or an if: condition is set on the job or the step.
 func TestUpgradeJobProblems(t *testing.T) {
 	const checkout = `
     - uses: actions/checkout@0000000000000000000000000000000000000000
@@ -191,6 +195,8 @@ make test-upgrade
 		{"job continue-on-error expression", "continue-on-error: ${{ true }}\nsteps:" + checkout + step(good, ""), false},
 		{"no selector", "steps:" + checkout + step(drop(upgradeSelectorLine), ""), false},
 		{"job if", "if: false\nsteps:" + checkout + step(good, ""), false},
+		{"step if", "steps:" + checkout + step(good, "      if: false\n"), false},
+		{"step if expression", "steps:" + checkout + step(good, "      if: ${{ github.event_name == 'push' }}\n"), false},
 	} {
 		var job releaseJob
 		if err := yaml.Unmarshal([]byte(tc.yaml), &job); err != nil {
