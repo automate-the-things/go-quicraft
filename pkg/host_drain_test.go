@@ -476,6 +476,11 @@ func TestHost_Drain_CompletionOnStaleZeroDoesNotReleaseDrain(t *testing.T) {
 	// a failure before releaseHeld hangs the cleanup.
 	t.Cleanup(func() {
 		releaseHeld()
+		select {
+		case <-completerDone:
+		case <-time.After(deadline):
+			t.Error("cleanup: the held completion did not return after release")
+		}
 		completeSecond()
 	})
 
