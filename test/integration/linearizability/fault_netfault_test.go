@@ -1195,8 +1195,9 @@ func requireCut(t *testing.T, shardID uint64, cut, rest []int) {
 // holdCut keeps the installed cut between cut and rest in place at least hold
 // and until rest, which holds a quorum, has applied cutMargin entries past
 // everything applied anywhere when it was called; it then waits cutCatchUp and
-// fails if a node of cut has applied the entry rest had reached, cannot be
-// read (requireApplied), or the
+// fails if a node of cut has applied the entry rest had reached or a write
+// the quorum side acknowledged after the cut (ackPostCutWrite), cannot be
+// read (requireApplied, requireLocalValue), or the
 // injector dropped nothing meanwhile. That attributes the drops to the cut:
 // loss on the links alone does not keep a replica cutMargin entries behind.
 // requireApplied reads node idx's last applied index, retrying for up to
@@ -1224,8 +1225,12 @@ func holdCut(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold
 	dropped := netfault.Injected().Partitioned
 	var base uint64
 	for _, i := range append(append([]int(nil), cut...), rest...) {
-		base = max(base, shardApplied(c, i, shardID))
+		base = max(base, requireApplied(t, c, i, shardID))
 	}
+	// The evidence that the cut side missed entries committed after the cut
+	// is a write proposed only once the cut stood and acknowledged by the
+	// quorum side: a backlog committed before the cut cannot stand in for it.
+	key, value := ackPostCutWrite(t, c, shardID, rest)
 	var reached uint64
 	waitForCondition(t, 60*time.Second, "the side with a quorum commits past the cut", func() bool {
 		for _, i := range rest {
@@ -1243,11 +1248,97 @@ func holdCut(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold
 			t.Fatalf("node[%d] applied %d, at or past %d which was committed behind the cut (applied %d when it went in): the cut dropped nothing",
 				i, a, reached, base)
 		}
+		if got := requireLocalValue(t, c, i, shardID, key); got == value {
+			t.Fatalf("node[%d] applied %s=%q, written and acknowledged after the cut went in: the cut held nothing back", i, key, value)
+		}
 	}
 	if got := netfault.Injected().Partitioned; got == dropped {
 		t.Fatalf("the cut dropped no message while it stood")
 	}
-	t.Logf("cut %v | %v held %v: quorum side reached %d from %d", replicas(cut), replicas(rest), time.Since(start), reached, base)
+	t.Logf("cut %v | %v held %v: quorum side reached %d from %d and acknowledged %s, which the cut side did not apply",
+		replicas(cut), replicas(rest), time.Since(start), reached, base, key)
+}
+
+// cutWriteSerial numbers the writes ackPostCutWrite makes, so each cut has a
+// key of its own.
+var cutWriteSerial atomic.Uint64
+
+// ackPostCutWrite writes a fresh key through the nodes of rest, retrying
+// until one acknowledges it, and waits until a node of rest serves it from
+// its own state machine. Call it only once the cut is installed: the write is
+// then proposed, and so committed, after the cut, and a node of cut that
+// holds the value received an entry the cut should have held back. The key
+// is outside the workload's key space and the write is not recorded.
+func ackPostCutWrite(t *testing.T, c *testCluster, shardID uint64, rest []int) (key, value string) {
+	t.Helper()
+	n := cutWriteSerial.Add(1)
+	key = fmt.Sprintf("cut-evidence-%d", n)
+	value = fmt.Sprintf("written-after-cut-%d", n)
+	waitForCondition(t, 60*time.Second, "a write acknowledged by the quorum side after the cut", func() bool {
+		for _, i := range rest {
+			c.hostsMu.RLock()
+			h := c.hosts[i]
+			c.hostsMu.RUnlock()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			//quicraft:direct-propose through the quorum side on purpose: a
+			// helper that re-resolved the leader could reach the cut side
+			result, err := h.SyncPropose(ctx, shardID, encodeKVPut(key, value))
+			cancel()
+			if err == nil && result.Value == uint64(len(value)) {
+				return true
+			}
+		}
+		return false
+	})
+	waitForCondition(t, 30*time.Second, "the quorum side serves the write made after the cut", func() bool {
+		for _, i := range rest {
+			if v, err := localValue(c, i, shardID, key); err == nil && v == value {
+				return true
+			}
+		}
+		return false
+	})
+	return key, value
+}
+
+// localValue reads key from node idx's own state machine (StaleRead), with
+// no quorum: "" when the node has not applied a write of it.
+func localValue(c *testCluster, idx int, shardID uint64, key string) (string, error) {
+	c.hostsMu.RLock()
+	h := c.hosts[idx]
+	c.hostsMu.RUnlock()
+	ctx, cancel := context.WithTimeout(context.Background(), faultReadTimeout)
+	defer cancel()
+	result, err := h.StaleRead(ctx, shardID, encodeKVGet(key))
+	if err != nil {
+		return "", err
+	}
+	if result == nil {
+		return "", nil
+	}
+	v, ok := result.(string)
+	if !ok {
+		return "", fmt.Errorf("StaleRead(%s) returned %T, want string", key, result)
+	}
+	return v, nil
+}
+
+// requireLocalValue is localValue retried for up to faultReadTimeout; it
+// fails the case without a successful read, so a node that cannot be read
+// does not pass for one that missed the write.
+func requireLocalValue(t *testing.T, c *testCluster, idx int, shardID uint64, key string) string {
+	t.Helper()
+	deadline := time.Now().Add(faultReadTimeout)
+	for {
+		v, err := localValue(c, idx, shardID, key)
+		if err == nil {
+			return v
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("node[%d]: no successful StaleRead of %s within %v: %v", idx, key, faultReadTimeout, err)
+		}
+		sleepFor(50 * time.Millisecond)
+	}
 }
 
 // pickFollower waits for a leader and returns a live non-leader node below n,
