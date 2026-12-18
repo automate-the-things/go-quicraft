@@ -596,7 +596,6 @@ func TestBarrier_SetSealedRootKey_LiveReloadOpenFailureSupersedes(t *testing.T) 
 	}
 }
 
-
 // wipedBorrowSealed opens the real root key and wipes the opened buffer before
 // handing it back, so the Open succeeds but the WithBytes borrow refuses with
 // ErrEnclaveDestroyed before it calls its callback.
@@ -698,5 +697,49 @@ func TestBarrier_SetSealedRootKey_LiveReloadRefusedBorrowWithoutClaimChangesNoth
 	}
 	if _, err := b.Encrypt(nil, []byte("still usable")); err != nil {
 		t.Fatalf("Encrypt after a refused borrow failed: %v", err)
+	}
+}
+
+// TestBarrier_VerifiedEpochHook_ResetReenablesEpochOne verifies that Reset
+// restarts epoch reporting (#1684): on one barrier, two first boots separated
+// by a successful Reset each deliver epoch 1 on their first authenticated
+// Unseal, and Initialize itself delivers nothing. Without the
+// verifiedEpochReported reset in Reset, the second boot's epoch 1 is
+// suppressed.
+func TestBarrier_VerifiedEpochHook_ResetReenablesEpochOne(t *testing.T) {
+	s := testStrategy(t)
+	defer s.Close()
+
+	rec := &verifiedEpochRecorder{}
+	b := MustNewBarrier(verifiedEpochCountingOffConfig(rec))
+	want := []uint64{}
+	for boot := 1; boot <= 2; boot++ {
+		if err := b.Initialize(context.Background(), s, Credentials{}); err != nil {
+			t.Fatalf("boot %d: Initialize failed: %v", boot, err)
+		}
+		if !slices.Equal(rec.verified, want) {
+			t.Fatalf("boot %d: verified after Initialize = %v, want %v", boot, rec.verified, want)
+		}
+		// Initialize leaves the barrier unsealed; the first authenticated
+		// Unseal of the boot follows a Seal.
+		if err := b.Seal(); err != nil {
+			t.Fatalf("boot %d: Seal after Initialize failed: %v", boot, err)
+		}
+		if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+			t.Fatalf("boot %d: Unseal failed: %v", boot, err)
+		}
+		if got := b.CurrentEpoch(); got != 1 {
+			t.Fatalf("boot %d: CurrentEpoch after Unseal = %d, want 1", boot, got)
+		}
+		want = append(want, 1)
+		if !slices.Equal(rec.verified, want) {
+			t.Fatalf("boot %d: verified after first Unseal = %v, want %v", boot, rec.verified, want)
+		}
+		if err := b.Seal(); err != nil {
+			t.Fatalf("boot %d: Seal failed: %v", boot, err)
+		}
+		if err := b.Reset(); err != nil {
+			t.Fatalf("boot %d: Reset failed: %v", boot, err)
+		}
 	}
 }
