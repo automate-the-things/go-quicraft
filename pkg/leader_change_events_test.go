@@ -17,6 +17,8 @@ package quicraft
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -532,6 +534,9 @@ type fakeTransferCluster struct {
 	// agree. Tests drive it by expired, never by wall-clock time.
 	disagree func() bool
 	requests int
+	// begins counts the retry loop's begin calls: one per attempt that
+	// sends a request.
+	begins int
 	// sent records every transfer request in order as
 	// "from->to (leader L term T)": its source and its target before any
 	// winner override, and the leader and term the replicas agreed on when
@@ -632,7 +637,11 @@ func (f *fakeTransferCluster) retry(t *testing.T, wait time.Duration) leaderTran
 			return nil
 		},
 		agree: f.agree,
-		begin: func() {},
+		begin: func() {
+			f.mu.Lock()
+			f.begins++
+			f.mu.Unlock()
+		},
 		adopt: f.awaitSeen,
 		unagreed: func(what string) {
 			f.mu.Lock()
@@ -767,7 +776,38 @@ func TestLeaderTransferRetry_PersistentDisagreementFailsWithinAttempts(t *testin
 		t.Fatalf("requests = %d, want 1: later attempts find no agreed leader to ask", f.requests)
 	}
 	f.assertSent(t, "1->2 (leader 1 term 2)")
-	// One request attempt (request + two waits) and two re-read waits.
+	// Every attempt ran: attempt 1 sends the request (one begin) and its two
+	// agreement waits expire; attempts 2 and 3 each re-read the leader, and
+	// that wait expires too.
+	reReads := 0
+	for _, u := range f.unagreed {
+		if strings.HasPrefix(u, "attempt ") {
+			reReads++
+		}
+	}
+	if got, want := f.begins+reReads, 3; got != want {
+		t.Fatalf("attempts run = %d (begins %d, re-reads %d), want %d; unagreed %q", got, f.begins, reReads, want, f.unagreed)
+	}
+	wantWaits := []string{"expired", "expired", "expired", "expired"}
+	if !slices.Equal(f.waits, wantWaits) {
+		t.Fatalf("agreement waits = %q, want %q", f.waits, wantWaits)
+	}
+	if f.expired != len(wantWaits) {
+		t.Fatalf("expired = %d, want %d", f.expired, len(wantWaits))
+	}
+	wantUnagreed := []string{
+		fmt.Sprintf("transfer to 2 from leader 1 at term 2: no agreement within %v", wait),
+		fmt.Sprintf("transfer to 2 from leader 1 at term 2: no agreed leader within %v", 2*wait),
+		fmt.Sprintf("attempt 2: no agreed leader within %v", wait),
+		fmt.Sprintf("attempt 3: no agreed leader within %v", wait),
+	}
+	if !slices.Equal(f.unagreed, wantUnagreed) {
+		t.Fatalf("unagreed = %q, want %q", f.unagreed, wantUnagreed)
+	}
+	wantErr := fmt.Sprintf("transfer: superseded or unagreed 3 times (last: no agreed leader within %v)", wait)
+	if err.Error() != wantErr {
+		t.Fatalf("err = %q, want %q", err, wantErr)
+	}
 	if el := time.Since(start); el > 50*wait {
 		t.Fatalf("took %v for %d bounded attempts", el, 3)
 	}
