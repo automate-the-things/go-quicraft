@@ -307,8 +307,7 @@ counting disabled (`InvocationLimit = -1`) nothing bounds it.
 `MinEpoch` is the floor that refuses a replayed blob. Set it to the barrier's
 **current** epoch, read from a record an attacker cannot roll back in the same
 step as the sealed blob: kept apart from it, for example in a TPM NV counter, a
-KMS, or a separate monotonic store. Raise it after every rotation. Zero
-disables the check.
+KMS, or a separate monotonic store. Zero disables the check.
 
 Do **not** set it to the engine's minimum live epoch (its global safe-purge
 floor). That is the oldest epoch retained WAL segments and snapshots still
@@ -316,10 +315,18 @@ need, the value for `PurgeEpochsBefore`. It lags the current epoch for as long
 as older segments stay live, and a floor that lags accepts every retired sealed
 state at or above it.
 
-Advance the protected record in your `StatePersister`, durably, before it
-returns. A rotation installs the new epoch, and writes under it begin, only
-after the persister succeeds; a record advanced later leaves a window in which
-a rollback to the previous blob still passes the floor.
+Record only an epoch the barrier has authenticated. Advance the protected
+record in `BarrierConfig.EpochRecorder`, durably, before it returns, and only
+ever upward. The barrier calls it with the loaded epoch once a successful
+unseal has verified the sealed state, and with each rotation's new epoch after
+the `StatePersister` has made the new sealed state durable and before anything
+is written under it. Never advance the record from the `StatePersister`: after
+a failed unseal it writes back the blob as loaded, to keep the brute-force
+backoff, and that blob's epoch has not been authenticated. In this order a
+crash between persisting the sealed state and raising the record leaves the
+record one epoch below the persisted state, under a key nothing has been
+written with yet, and never above it. A recorder that returns an error aborts
+the rotation or the unseal.
 
 It must be set on the config before `NewBarrier`, so a real deployment reads
 the protected current epoch first and constructs the barrier afterwards.

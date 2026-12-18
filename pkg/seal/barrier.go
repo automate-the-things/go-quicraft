@@ -3330,7 +3330,7 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 			"claimed_generation", b.loadGeneration,
 			"epoch", sealed.Epoch,
 			"deployment_id", b.config.DeploymentID,
-			"remedy", "set BarrierConfig.MinEpoch to the current epoch, read from a record the attacker cannot roll back, and raise it after every rotation",
+			"remedy", "set BarrierConfig.MinEpoch to the current epoch, read from a record the attacker cannot roll back, advanced only from BarrierConfig.EpochRecorder",
 		)
 	}
 
