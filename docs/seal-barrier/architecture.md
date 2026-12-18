@@ -326,11 +326,12 @@ catches that, and the barrier holds none; the embedder does.
 `BarrierConfig.MinEpoch` is that floor, and the effective floor is
 `max(MinEpoch, b.epoch)`. Set it to the barrier's current epoch, read from a
 record the attacker cannot roll back in the same step as the sealed blob, and
-advance that record only from `EpochRecorder`, which receives an epoch only
-after an unseal has authenticated it or a rotation has made its sealed state
-durable, and before anything is written under it; never from the
-`StatePersister`, which also writes back an unauthenticated blob after a failed
-unseal. Do not derive it from the epochs live WAL
+raise that record after every rotation from an epoch the barrier has verified:
+the value `Rotate` returns, or `CurrentEpoch` once `Initialize` or `Unseal` has
+succeeded (before that, `CurrentEpoch` reports the loaded blob's unverified
+epoch). Known limit: the `StatePersister` can be handed an epoch that unseal
+has not verified, so it must not raise the record from what it receives
+(tracked in #1659). Do not derive it from the epochs live WAL
 segments or retained snapshots reference, such as the engine's global
 safe-purge floor: that is the value for `PurgeEpochsBefore`, it lags the current
 epoch, and every replayed sealed state at or above it is accepted.

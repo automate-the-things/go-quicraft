@@ -1298,20 +1298,6 @@ func (b *Barrier) claimLoadGenerationLocked(rootKey []byte) error {
 
 	b.sealed = candidate
 	b.loadGeneration = claim
-
-	// The epoch is authenticated: verifySealedStateMAC checked it under the
-	// root key before this claim. Only now may the embedder's protected epoch
-	// record learn it; persistBackoffState hands the persister unauthenticated
-	// blobs and never reaches this hook.
-	if rec := b.config.EpochRecorder; rec != nil {
-		if rerr := rec(b.epoch); rerr != nil {
-			slog.Error("quicraft/seal: unseal aborted; the epoch record was not advanced",
-				"epoch", b.epoch,
-				"error", rerr,
-			)
-			return &StatePersistError{Op: "record-epoch", Epoch: b.epoch, Err: rerr}
-		}
-	}
 	return nil
 }
 
@@ -2422,19 +2408,6 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 			"from_epoch", oldEpoch, "to_epoch", newEpoch, "error", perr)
 		return 0, &StatePersistError{Op: "rotate", Epoch: newEpoch, Err: perr}
 	}
-	// Step 2b: the blob naming newEpoch is durable; advance the embedder's
-	// protected epoch record before anything is written under newEpoch. A
-	// failure here installs nothing, as a failed persist does: the durable
-	// blob already names newEpoch, but no key material under it has been used,
-	// so a replay of the previous blob rotates to a key nothing was written with.
-	if rec := b.config.EpochRecorder; rec != nil {
-		if rerr := rec(newEpoch); rerr != nil {
-			releaseSealed(dekPK, "rotated DEK")
-			slog.Error("key rotation aborted: epoch record not advanced; previous epoch remains active",
-				"from_epoch", oldEpoch, "to_epoch", newEpoch, "error", rerr)
-			return 0, &StatePersistError{Op: "record-epoch", Epoch: newEpoch, Err: rerr}
-		}
-	}
 
 	// Step 3: commit the epoch switch — in-memory, infallible state mutations
 	// under the held write lock. After this point the NEW key is active and the
@@ -3330,7 +3303,7 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 			"claimed_generation", b.loadGeneration,
 			"epoch", sealed.Epoch,
 			"deployment_id", b.config.DeploymentID,
-			"remedy", "set BarrierConfig.MinEpoch to the current epoch, read from a record the attacker cannot roll back, advanced only from BarrierConfig.EpochRecorder",
+			"remedy", "set BarrierConfig.MinEpoch to the current epoch, read from a record the attacker cannot roll back, raised after every rotation from the epoch Rotate returns",
 		)
 	}
 

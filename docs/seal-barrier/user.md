@@ -315,18 +315,14 @@ need, the value for `PurgeEpochsBefore`. It lags the current epoch for as long
 as older segments stay live, and a floor that lags accepts every retired sealed
 state at or above it.
 
-Record only an epoch the barrier has authenticated. Advance the protected
-record in `BarrierConfig.EpochRecorder`, durably, before it returns, and only
-ever upward. The barrier calls it with the loaded epoch once a successful
-unseal has verified the sealed state, and with each rotation's new epoch after
-the `StatePersister` has made the new sealed state durable and before anything
-is written under it. Never advance the record from the `StatePersister`: after
-a failed unseal it writes back the blob as loaded, to keep the brute-force
-backoff, and that blob's epoch has not been authenticated. In this order a
-crash between persisting the sealed state and raising the record leaves the
-record one epoch below the persisted state, under a key nothing has been
-written with yet, and never above it. A recorder that returns an error aborts
-the rotation or the unseal.
+Raise the protected record, durably and only ever upward, after every
+rotation, and only from an epoch the barrier has verified: the value `Rotate`
+returns, or `CurrentEpoch` once `Initialize` or `Unseal` has succeeded (before
+that, `CurrentEpoch` reports the loaded blob's epoch, which nothing has
+verified). Until the record is
+raised, the previous sealed state still passes the floor. Known limit: the
+`StatePersister` can be handed an epoch that unseal has not verified, so it
+must not raise the record from what it receives (tracked in #1659).
 
 It must be set on the config before `NewBarrier`, so a real deployment reads
 the protected current epoch first and constructs the barrier afterwards.

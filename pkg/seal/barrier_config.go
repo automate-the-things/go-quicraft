@@ -158,30 +158,6 @@ type BarrierConfig struct {
 	// of these paths and must not re-enter the barrier.
 	StatePersister StatePersister
 
-	// EpochRecorder, when set, receives every epoch the barrier has
-	// AUTHENTICATED and is about to write under: the loaded epoch once Unseal
-	// has verified the sealed state's MAC and persisted its load-generation
-	// claim, and the new epoch of every rotation once the StatePersister has
-	// made it durable. It is never called with the epoch of a blob that has
-	// not been authenticated. The StatePersister, by contrast, is also called
-	// after a FAILED unseal, to keep the brute-force backoff across restarts,
-	// and then hands over the blob exactly as it was loaded, whose epoch no
-	// root key has checked: a persister that raised a replay floor from it
-	// would let anyone who can write the blob raise the floor above the
-	// genuine epoch and lock the node out.
-	//
-	// This is where the protected current-epoch record MinEpoch is read from
-	// is advanced. It must make the record durable before it returns, and
-	// must only ever raise it. The order is fixed: the blob is durable first,
-	// then the record, then the barrier installs the epoch and writes under it
-	// begin. A crash between the first two leaves the record one epoch below
-	// the persisted blob, under a key nothing has been written with yet; never
-	// above it. A non-nil error aborts the operation as a failed persist does:
-	// the rotation installs nothing and the unseal leaves the barrier sealed.
-	// It is invoked with the barrier's write lock held and must not re-enter
-	// the barrier.
-	EpochRecorder func(epoch uint64) error
-
 	// InvocationCounter allows injection of a custom counter.
 	// Nil = default InMemoryInvocationCounter.
 	//
@@ -277,11 +253,14 @@ type BarrierConfig struct {
 	// barrier holds none: the embedder does.
 	//
 	// Set it to the barrier's current epoch, read from a record the attacker
-	// cannot roll back in the same step (kept apart from the persisted state).
-	// Advance that record in EpochRecorder, never in the StatePersister, which
-	// also receives unauthenticated blobs. EpochRecorder runs after the new
-	// blob is durable and before the barrier installs the epoch, so writes
-	// under an epoch begin only once the record names it. It is NOT the engine's global safe-purge floor / minimum live
+	// cannot roll back in the same step (kept apart from the persisted state),
+	// and raise that record after every rotation. Raise it only from an epoch
+	// the barrier has verified: the value Rotate returns, or CurrentEpoch after
+	// Initialize or a successful Unseal. Until the record is raised, the
+	// previous sealed state still passes the floor. Known limit: the
+	// StatePersister can be handed an epoch that Unseal has not verified, so it
+	// must not raise the record from what it receives (tracked in #1659).
+	// It is NOT the engine's global safe-purge floor / minimum live
 	// epoch: that is the OLDEST epoch retained data still needs, the value for
 	// PurgeEpochsBefore, and a floor that lags the current epoch accepts every
 	// retired sealed state at or above it while older WAL segments stay live.
