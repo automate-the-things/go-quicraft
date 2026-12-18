@@ -1299,3 +1299,81 @@ func TestBarrier_VerifiedEpochHook_ForeignBlobEpochReachesHook(t *testing.T) {
 		t.Fatalf("VerifiedEpochHook saw %v, want the foreign epoch [%d]", rec.verified, foreign.Epoch)
 	}
 }
+
+// TestBarrier_VerifiedEpochHook_SaltIdentifiesRootKey covers #1702: the
+// documented way for an embedder to keep a foreign blob's epoch out of its
+// durable floor. The blob's Salt is fixed for the life of a root key (it
+// survives Rotate, Seal and Unseal), and differs for another barrier that
+// shares the DeploymentID and wrapping credential, so a hook gated on the
+// Salt captured before Unseal advances the floor for its own blob only.
+func TestBarrier_VerifiedEpochHook_SaltIdentifiesRootKey(t *testing.T) {
+	ctx := context.Background()
+	s := testStrategy(t)
+	defer s.Close()
+
+	own := MustNewBarrier(verifiedEpochCountingOffConfig(&verifiedEpochRecorder{}))
+	if err := own.Initialize(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Initialize(own) failed: %v", err)
+	}
+	identity := slices.Clone(own.SealedRootKeyData().Salt)
+	if _, err := own.Rotate(ctx); err != nil {
+		t.Fatalf("Rotate(own) failed: %v", err)
+	}
+	if err := own.Seal(); err != nil {
+		t.Fatalf("Seal(own) failed: %v", err)
+	}
+	ownBlob := cloneSealedRootKey(own.SealedRootKeyData())
+	if !slices.Equal(ownBlob.Salt, identity) {
+		t.Fatal("Rotate changed the blob's Salt; it cannot identify the root key")
+	}
+
+	other := MustNewBarrier(verifiedEpochCountingOffConfig(&verifiedEpochRecorder{}))
+	if err := other.Initialize(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Initialize(other) failed: %v", err)
+	}
+	for range 3 {
+		if _, err := other.Rotate(ctx); err != nil {
+			t.Fatalf("Rotate(other) failed: %v", err)
+		}
+	}
+	if err := other.Seal(); err != nil {
+		t.Fatalf("Seal(other) failed: %v", err)
+	}
+	foreign := cloneSealedRootKey(other.SealedRootKeyData())
+	if slices.Equal(foreign.Salt, identity) {
+		t.Fatal("a foreign barrier's blob carries this root key's Salt")
+	}
+
+	// The embedder's floor record, advanced only for the recorded identity.
+	for _, tc := range []struct {
+		name    string
+		blob    *SealedRootKey
+		advance bool
+	}{
+		{"own", ownBlob, true},
+		{"foreign", foreign, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var floor uint64
+			var loaded []byte
+			cfg := verifiedEpochCountingOffConfig(&verifiedEpochRecorder{})
+			cfg.VerifiedEpochHook = func(epoch uint64) {
+				if slices.Equal(loaded, identity) && epoch > floor {
+					floor = epoch
+				}
+			}
+			b := MustNewBarrier(cfg)
+			blob := cloneSealedRootKey(tc.blob)
+			loaded = slices.Clone(blob.Salt)
+			if err := b.SetSealedRootKey(blob); err != nil {
+				t.Fatalf("SetSealedRootKey failed: %v", err)
+			}
+			if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+				t.Fatalf("Unseal failed: %v", err)
+			}
+			if got := floor > 0; got != tc.advance {
+				t.Fatalf("floor advanced = %v (floor %d), want %v", got, floor, tc.advance)
+			}
+		})
+	}
+}
