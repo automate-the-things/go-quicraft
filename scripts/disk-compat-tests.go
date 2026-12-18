@@ -99,7 +99,7 @@ func compatTests(dir, kept string) ([]string, error) {
 				return nil, err
 			}
 			if len(found) > 0 {
-				counts, open := reportedNames(fn.Name.Name, fn.Body, starters)
+				counts, open := reportedNames(fn.Name.Name, fn.Body, starters, testingTNames(fn))
 				for _, d := range found {
 					if why := ambiguousName(d.chain, counts, open); why != "" {
 						return nil, fmt.Errorf("%s, which reads %s, %s: go test may report another test under that name", d.full(), kept, why)
@@ -219,8 +219,12 @@ func literalName(arg ast.Expr) (string, bool) {
 // name under those can be reported at run time. A call to a helper that can
 // start a subtest (see subtestStarters) is followed no further: the helper may
 // be handed the t of the test or of any test above the call, so it opens the
-// whole test name, and every subtest of it is then refused as ambiguous.
-func reportedNames(name string, body *ast.BlockStmt, starters map[string]bool) (counts map[string]int, open []string) {
+// whole test name, and every subtest of it is then refused as ambiguous. A
+// call that is handed a *testing.T (a name in tNames) opens it the same way
+// when its function is not declared in the package: a local closure, a field,
+// a helper of another package or a call the name of which cannot be read may
+// start a subtest under whatever test it is handed.
+func reportedNames(name string, body *ast.BlockStmt, starters map[string]bool, tNames map[string]bool) (counts map[string]int, open []string) {
 	counts = map[string]int{name: 1}
 	var visit func(parent string, root ast.Node, repeated bool)
 	visit = func(parent string, root ast.Node, repeated bool) {
@@ -234,7 +238,8 @@ func reportedNames(name string, body *ast.BlockStmt, starters map[string]bool) (
 				return false
 			case *ast.CallExpr:
 				if !isRunCall(n) {
-					if starters[calleeName(n)] {
+					starts, declared := starters[calleeName(n)]
+					if starts || (!declared && handsT(n, tNames)) {
 						open = append(open, name)
 					}
 					return true
@@ -321,9 +326,11 @@ func calleeName(call *ast.CallExpr) string {
 	return ""
 }
 
-// subtestStarters returns the names of the package's functions, methods and
-// package-level function variables that can start a subtest: their body,
+// subtestStarters maps the names of the package's functions, methods and
+// package-level variables to whether they can start a subtest: their body,
 // function literals included, holds a t.Run call or a call to another of them.
+// A name declared in the package that starts none maps to false, so a name
+// missing from the map is not declared in the package.
 // Names are matched alone, without a receiver or package, so a name shared by
 // a starter and another function counts as a starter: the gate refuses a test
 // it cannot prove identified rather than credit a sibling's PASS.
@@ -352,6 +359,9 @@ func subtestStarters(files []*ast.File) map[string]bool {
 		}
 	}
 	starters := map[string]bool{}
+	for name := range bodies {
+		starters[name] = false
+	}
 	for changed := true; changed; {
 		changed = false
 		for name, nodes := range bodies {
@@ -370,6 +380,54 @@ func subtestStarters(files []*ast.File) map[string]bool {
 		}
 	}
 	return starters
+}
+
+// testingTNames returns the names fn and the function literals in it give a
+// *testing.T or testing.TB parameter. Names are not scoped: a name bound to a
+// *testing.T anywhere in fn counts everywhere in it, which can only open more
+// test names.
+func testingTNames(fn *ast.FuncDecl) map[string]bool {
+	names := map[string]bool{}
+	ast.Inspect(fn, func(n ast.Node) bool {
+		ft, ok := n.(*ast.FuncType)
+		if !ok || ft.Params == nil {
+			return true
+		}
+		for _, field := range ft.Params.List {
+			if !isTestingT(field.Type) {
+				continue
+			}
+			for _, id := range field.Names {
+				names[id.Name] = true
+			}
+		}
+		return true
+	})
+	return names
+}
+
+// isTestingT reports whether typ is *testing.T or testing.TB.
+func isTestingT(typ ast.Expr) bool {
+	if star, ok := typ.(*ast.StarExpr); ok {
+		typ = star.X
+	}
+	sel, ok := typ.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	return ok && pkg.Name == "testing" && (sel.Sel.Name == "T" || sel.Sel.Name == "TB")
+}
+
+// handsT reports whether call is handed one of the names in tNames as an
+// argument.
+func handsT(call *ast.CallExpr, tNames map[string]bool) bool {
+	for _, arg := range call.Args {
+		if id, ok := arg.(*ast.Ident); ok && tNames[id.Name] {
+			return true
+		}
+	}
+	return false
 }
 
 // subtestName rewrites a t.Run name as package testing reports it: a space
