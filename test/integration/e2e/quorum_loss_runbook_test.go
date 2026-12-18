@@ -23,11 +23,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
+	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
 
@@ -46,7 +48,7 @@ import (
 func TestE2E_QuorumLossRunbook(t *testing.T) {
 	for _, survivors := range []int{1, 2} {
 		t.Run(fmt.Sprintf("%d survivors", survivors), func(t *testing.T) {
-			runQuorumLossRunbook(t, survivors, false)
+			runQuorumLossRunbook(t, survivors, false, false)
 		})
 	}
 	// The exporter already holds a durable snapshot at its applied index, so
@@ -55,11 +57,20 @@ func TestE2E_QuorumLossRunbook(t *testing.T) {
 	// runbook that compared the 0 against the applied index would ask for
 	// another snapshot forever.
 	t.Run("snapshot already covers the applied index", func(t *testing.T) {
-		runQuorumLossRunbook(t, 1, true)
+		runQuorumLossRunbook(t, 1, true, false)
+	})
+	// A committed entry the exporter has not finished applying when quorum
+	// is lost: its state machine holds the apply open. LastApplied then sits
+	// still below the committed index, so a check of LastApplied alone would
+	// take a boundary the artifact does not cover. The drain check of step
+	// 2.2 must refuse every boundary until the apply completes, and the
+	// boundary it then returns, and the artifact, carry the entry.
+	t.Run("committed entry pending apply holds the boundary back", func(t *testing.T) {
+		runQuorumLossRunbook(t, 1, false, true)
 	})
 }
 
-func runQuorumLossRunbook(t *testing.T, numSurvivors int, alreadyCovered bool) {
+func runQuorumLossRunbook(t *testing.T, numSurvivors int, alreadyCovered, pendingApply bool) {
 	const (
 		shardID  = uint64(1)
 		numNodes = 5
@@ -76,7 +87,17 @@ func runQuorumLossRunbook(t *testing.T, numSurvivors int, alreadyCovered bool) {
 	cluster := newTestCluster(t, numNodes)
 	defer cluster.close()
 
-	trackers := cluster.startShard(shardID)
+	var trackers []*smTracker
+	var gate *runbookApplyGate
+	if pendingApply {
+		// node[0], the survivor and so the exporter, runs a state machine
+		// whose apply can be held open.
+		gate = newRunbookApplyGate()
+		defer gate.release()
+		trackers = runbookStartGated(t, cluster, shardID, gate)
+	} else {
+		trackers = cluster.startShard(shardID)
+	}
 	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 
 	expected := make(map[string]string)
@@ -87,6 +108,20 @@ func runQuorumLossRunbook(t *testing.T, numSurvivors int, alreadyCovered bool) {
 		expected[key] = value
 	}
 	verifyAllData(t, cluster, trackers, shardID, expected)
+
+	if pendingApply {
+		// One more entry commits on the quorum while node[0]'s apply of it
+		// is held open: node[0] knows it committed (it was handed to the
+		// state machine) but has not applied it.
+		gate.arm()
+		runbookProposeNoWait(t, cluster, shardID, "pending-apply", "held")
+		expected["pending-apply"] = "held"
+		select {
+		case <-gate.entered:
+		case <-time.After(defaultTimeout):
+			t.Fatalf("node[0] never began applying the pending entry")
+		}
+	}
 
 	// Lose quorum: every replica but the survivors goes, and the survivors
 	// cannot elect a leader among themselves.
@@ -123,6 +158,39 @@ func runQuorumLossRunbook(t *testing.T, numSurvivors int, alreadyCovered bool) {
 		if err := cluster.hosts[idx].StopShard(shardID); err != nil {
 			t.Fatalf("StopShard on survivor node[%d]: %v", idx, err)
 		}
+	}
+
+	if pendingApply {
+		// While the committed entry waits in the apply pipeline, LastApplied
+		// holds still across a window as long as the drain check's, yet no
+		// boundary may be accepted.
+		before, err := exportHost.ShardInfo(shardID)
+		if err != nil {
+			t.Fatalf("ShardInfo on the exporter: %v", err)
+		}
+		if b, obs, ok := runbookTryDrainedBoundary(exportHost, shardID, 2*runbookQuiescentWindow); ok {
+			t.Fatalf("drain check accepted boundary %d with a committed entry pending apply (%s)", b, obs)
+		}
+		after, err := exportHost.ShardInfo(shardID)
+		if err != nil {
+			t.Fatalf("ShardInfo on the exporter: %v", err)
+		}
+		if after.LastApplied != before.LastApplied {
+			t.Fatalf("LastApplied moved from %d to %d with the apply held", before.LastApplied, after.LastApplied)
+		}
+		raft, err := exportHost.DiagRaftState(shardID)
+		if err != nil {
+			t.Fatalf("DiagRaftState on the exporter: %v", err)
+		}
+		gates, err := exportHost.DiagShardGates(shardID)
+		if err != nil {
+			t.Fatalf("DiagShardGates on the exporter: %v", err)
+		}
+		if raft.Committed <= after.LastApplied && gates.ApplyInFlight == 0 {
+			t.Fatalf("held apply not visible: committed=%d applied=%d inFlight=%d",
+				raft.Committed, after.LastApplied, gates.ApplyInFlight)
+		}
+		gate.release()
 	}
 
 	// Step 2.2: the boundary B is the exporter's known committed index once
@@ -309,25 +377,44 @@ func runbookAppendHost(t *testing.T, cluster *testCluster) int {
 // not count towards the window.
 func runbookDrainedBoundary(t *testing.T, h *quicraft.Host, shardID uint64) uint64 {
 	t.Helper()
-	const (
-		runbookQuiescentReads    = 10
-		runbookQuiescentInterval = 200 * time.Millisecond
-	)
-	deadline := time.Now().Add(failoverTimeout)
+	b, obs, ok := runbookTryDrainedBoundary(h, shardID, failoverTimeout)
+	if !ok {
+		t.Fatalf("shard %d not drained after %v: %s", shardID, failoverTimeout, obs)
+	}
+	return b
+}
+
+const (
+	// runbookQuiescentReads drain-check reads spaced
+	// runbookQuiescentInterval apart, several election timeouts in all,
+	// must find the same drained boundary.
+	runbookQuiescentReads    = 10
+	runbookQuiescentInterval = 200 * time.Millisecond
+	runbookQuiescentWindow   = runbookQuiescentReads * runbookQuiescentInterval
+)
+
+// runbookTryDrainedBoundary runs the drain check of runbookDrainedBoundary
+// for up to timeout. It returns the boundary and true once the quiet window
+// holds, or false with the last observation when it does not within
+// timeout. Each read takes ShardInfo after DiagRaftState and
+// DiagShardGates, so a shard that failed, and stopped publishing, before the
+// diagnostic copy was read reports ShardError in the same read.
+func runbookTryDrainedBoundary(h *quicraft.Host, shardID uint64, timeout time.Duration) (uint64, string, bool) {
+	deadline := time.Now().Add(timeout)
 	var last uint64
 	steady := 0
 	for {
 		raft, err := h.DiagRaftState(shardID)
 		if err != nil {
-			t.Fatalf("DiagRaftState(shard=%d): %v", shardID, err)
+			return 0, fmt.Sprintf("DiagRaftState: %v", err), false
 		}
 		gates, err := h.DiagShardGates(shardID)
 		if err != nil {
-			t.Fatalf("DiagShardGates(shard=%d): %v", shardID, err)
+			return 0, fmt.Sprintf("DiagShardGates: %v", err), false
 		}
 		info, err := h.ShardInfo(shardID)
 		if err != nil {
-			t.Fatalf("ShardInfo(shard=%d): %v", shardID, err)
+			return 0, fmt.Sprintf("ShardInfo: %v", err), false
 		}
 		ticked := info.Health != quicraft.ShardError && !info.Paused && !h.IsSealed()
 		drained := ticked && raft.Committed != 0 &&
@@ -342,14 +429,103 @@ func runbookDrainedBoundary(t *testing.T, h *quicraft.Host, shardID uint64) uint
 			last, steady = raft.Committed, 1
 		}
 		if steady >= runbookQuiescentReads {
-			return last
+			return last, "", true
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("shard %d not drained after %v: committed=%d processed=%d applied=%d inFlight=%d health=%v paused=%v sealed=%v",
-				shardID, failoverTimeout, raft.Committed, raft.Processed, info.LastApplied,
-				gates.ApplyInFlight, info.Health, info.Paused, h.IsSealed())
+			return 0, fmt.Sprintf("committed=%d processed=%d applied=%d inFlight=%d health=%v paused=%v sealed=%v",
+				raft.Committed, raft.Processed, info.LastApplied,
+				gates.ApplyInFlight, info.Health, info.Paused, h.IsSealed()), false
 		}
 		time.Sleep(runbookQuiescentInterval)
+	}
+}
+
+// runbookApplyGate holds a state machine's Update open once armed, until
+// released, and reports on entered when the held Update begins.
+type runbookApplyGate struct {
+	armed    atomic.Bool
+	entered  chan struct{}
+	released chan struct{}
+	once     sync.Once
+	enter    sync.Once
+}
+
+func newRunbookApplyGate() *runbookApplyGate {
+	return &runbookApplyGate{entered: make(chan struct{}), released: make(chan struct{})}
+}
+
+func (g *runbookApplyGate) arm() { g.armed.Store(true) }
+
+// release lets every held and later Update through. It is idempotent.
+func (g *runbookApplyGate) release() { g.once.Do(func() { close(g.released) }) }
+
+// runbookGatedKV is the e2e KV state machine with its Update behind a gate.
+type runbookGatedKV struct {
+	*kvStateMachine
+	gate *runbookApplyGate
+}
+
+// Update waits for the gate's release once the gate is armed, then applies.
+func (g *runbookGatedKV) Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error {
+	if g.gate.armed.Load() {
+		g.gate.enter.Do(func() { close(g.gate.entered) })
+		<-g.gate.released
+	}
+	return g.kvStateMachine.Update(ctx, entries, results)
+}
+
+// runbookStartGated starts the shard on every node as startShard does, with
+// node[0]'s state machine behind gate.
+func runbookStartGated(t *testing.T, cluster *testCluster, shardID uint64, gate *runbookApplyGate) []*smTracker {
+	t.Helper()
+	members := make(map[uint64]string, len(cluster.hosts))
+	for i, addr := range cluster.addrs {
+		members[uint64(i+1)] = addr
+	}
+	trackers := make([]*smTracker, len(cluster.hosts))
+	for i, h := range cluster.hosts {
+		createFn, tracker := kvCreateFunc()
+		if i == 0 {
+			inner := createFn
+			createFn = func(shardID, replicaID uint64) interface{} {
+				return &runbookGatedKV{kvStateMachine: inner(shardID, replicaID).(*kvStateMachine), gate: gate}
+			}
+		}
+		trackers[i] = tracker
+		scfg := testShardConfig(shardID, uint64(i+1))
+		scfg.MemberIdentities = cluster.identities()
+		if err := h.StartShard(members, false, createFn, scfg); err != nil {
+			t.Fatalf("StartShard[%d] shard=%d: %v", i, shardID, err)
+		}
+	}
+	cluster.trackers = trackers
+	return trackers
+}
+
+// runbookProposeNoWait proposes key=value through the current leader and
+// waits only for the proposal to be accepted, not for its result: a leader
+// whose apply is held could not return it.
+func runbookProposeNoWait(t *testing.T, cluster *testCluster, shardID uint64, key, value string) {
+	t.Helper()
+	deadline := time.Now().Add(defaultTimeout)
+	for {
+		if idx := cluster.findLeader(shardID); idx >= 0 {
+			//quicraft:direct-propose resolved at the top of this same retry iteration
+			ctx, cancel := context.WithTimeout(context.Background(), failoverTimeout)
+			rs, err := cluster.hosts[idx].Propose(ctx, shardID, encodeKVPut(key, value))
+			if err == nil {
+				t.Cleanup(func() { rs.Release(); cancel() })
+				return
+			}
+			cancel()
+			if !isTransientLeadershipError(err) {
+				t.Fatalf("Propose(%q=%q): %v", key, value, err)
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out proposing %q", key)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
