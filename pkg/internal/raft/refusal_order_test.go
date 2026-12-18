@@ -72,8 +72,8 @@ type refusalOrderCase struct {
 	// setup runs before the handler is installed.
 	setup func(t *testing.T, p *Peer)
 	batch func(t *testing.T) []proto.Entry
-	// refusedKey is the bound key of the entry the leader refuses.
-	refusedKey uint64
+	// refusedKeys are the bound keys of the entries the leader refuses.
+	refusedKeys []uint64
 }
 
 func refusalOrderCases() []refusalOrderCase {
@@ -87,14 +87,14 @@ func refusalOrderCases() []refusalOrderCase {
 			batch: func(t *testing.T) []proto.Entry {
 				return []proto.Entry{refusalOrderCC(t, 11, add(7, "addr7")), refusalOrderCC(t, 12, add(8, "addr8"))}
 			},
-			refusedKey: 12,
+			refusedKeys: []uint64{12},
 		},
 		{
 			name: "undecodable",
 			batch: func(t *testing.T) []proto.Entry {
 				return []proto.Entry{normal, {Type: proto.EntryConfigChange, Key: 21, Cmd: []byte{0xff, 0xff, 0xff}}}
 			},
-			refusedKey: 21,
+			refusedKeys: []uint64{21},
 		},
 		{
 			name: "trailing_bytes",
@@ -103,14 +103,25 @@ func refusalOrderCases() []refusalOrderCase {
 				e.Cmd = append(e.Cmd, 0)
 				return []proto.Entry{normal, e}
 			},
-			refusedKey: 31,
+			refusedKeys: []uint64{31},
 		},
 		{
 			name: "fails_membership_validation",
 			batch: func(t *testing.T) []proto.Entry {
 				return []proto.Entry{normal, refusalOrderCC(t, 41, add(1, "addr1"))}
 			},
-			refusedKey: 41,
+			refusedKeys: []uint64{41},
+		},
+		{
+			// Two bound malformed changes: the first one's log line must not
+			// be written while the second one's binding is still held.
+			name: "two_malformed_changes",
+			batch: func(t *testing.T) []proto.Entry {
+				e := refusalOrderCC(t, 62, add(7, "addr7"))
+				e.Cmd = append(e.Cmd, 0)
+				return []proto.Entry{normal, {Type: proto.EntryConfigChange, Key: 61, Cmd: []byte{0xff, 0xff, 0xff}}, e}
+			},
+			refusedKeys: []uint64{61, 62},
 		},
 		{
 			name: "change_pending",
@@ -122,7 +133,7 @@ func refusalOrderCases() []refusalOrderCase {
 			batch: func(t *testing.T) []proto.Entry {
 				return []proto.Entry{normal, refusalOrderCC(t, 51, add(7, "addr7"))}
 			},
-			refusedKey: 51,
+			refusedKeys: []uint64{51},
 		},
 	}
 }
@@ -149,7 +160,7 @@ func TestPeerHandle_RefusalRecordedBeforeLog(t *testing.T) {
 	for _, tc := range refusalOrderCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			p := refusalOrderPeer(t, tc)
-			h := &refusalOrderHandler{p: p, watch: []uint64{tc.refusedKey}}
+			h := &refusalOrderHandler{p: p, watch: tc.refusedKeys}
 			slog.SetDefault(slog.New(h))
 
 			var refused *ProposalEntriesRefusedError
@@ -157,17 +168,20 @@ func TestPeerHandle_RefusalRecordedBeforeLog(t *testing.T) {
 				t.Fatalf("Handle = %v, want *ProposalEntriesRefusedError", err)
 			}
 			if len(h.held) != 0 {
-				t.Fatalf("log lines written while the refused binding %d was held: %q", tc.refusedKey, h.held)
+				t.Fatalf("log lines written while a refused binding of %v was held: %q", tc.refusedKeys, h.held)
 			}
-			if _, ok := p.boundConfigChanges.Load(tc.refusedKey); ok {
-				t.Fatalf("refused binding %d still held after Handle", tc.refusedKey)
+			for _, k := range tc.refusedKeys {
+				if _, ok := p.boundConfigChanges.Load(k); ok {
+					t.Fatalf("refused binding %d still held after Handle", k)
+				}
 			}
 		})
 	}
 }
 
-// TestPeerHandle_RefusalRecordedBeforePanic: a panic at the refusal's log
-// line leaves no refused binding behind.
+// TestPeerHandle_RefusalRecordedBeforePanic: a panic at the first log line
+// of a refusal leaves no refused binding of the batch behind: per-entry lines
+// are written only after the whole batch is classified.
 func TestPeerHandle_RefusalRecordedBeforePanic(t *testing.T) {
 	for _, tc := range refusalOrderCases() {
 		t.Run(tc.name, func(t *testing.T) {
@@ -190,8 +204,10 @@ func TestPeerHandle_RefusalRecordedBeforePanic(t *testing.T) {
 			if !panicked {
 				t.Fatal("fixture: the refusal wrote no Warn line")
 			}
-			if _, ok := p.boundConfigChanges.Load(tc.refusedKey); ok {
-				t.Fatalf("refused binding %d held after a panic at the log line", tc.refusedKey)
+			for _, k := range tc.refusedKeys {
+				if _, ok := p.boundConfigChanges.Load(k); ok {
+					t.Fatalf("refused binding %d held after a panic at the first log line", k)
+				}
 			}
 		})
 	}
