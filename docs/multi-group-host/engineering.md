@@ -337,12 +337,25 @@ Procedure:
       transport last: from then on it sends nothing, and its connections to
       the exporter are closed. A host that serves other shards and must stay
       up instead gets its traffic to the exporter's Raft address blocked at
-      the network, after `StopShard` on this shard. Just before closing or
-      stopping each other survivor, read its `LogRange(7)` and keep its
-      `LastIndex`: the end of the log it stored (see 2.3, "Compare `B` with
-      the stored logs"). Read after quorum was lost, it covers every entry
-      this survivor stored as one of a quorum that committed it: that quorum
-      acknowledged the entry before it committed, and so before the loss.
+      the network, after `StopShard` on this shard. Before closing or blocking each other survivor,
+      fence its writes and read the end of the log it stored:
+      `StopShard(7)`, then `StartShard` under its old replica ID with its
+      old member list and `cfg`, then read `LogRange(7)` and keep its
+      `LastIndex` (see 2.3, "Compare `B` with the stored logs"). Do not
+      read `LogRange` on the running shard instead: it reports the range
+      the shard has registered in memory, and the commit worker
+      acknowledges an append (`ReplicateResp`) once it is stored but
+      before it registers it there, so a delayed commit worker leaves the
+      in-memory range below an entry that is already stored, acknowledged
+      and committed. `StopShard` returns only once the commit worker will
+      store nothing more for the old incarnation, and the new incarnation
+      rebuilds its range from LogDB, so the value read after the restart
+      covers every entry the survivor stored. Anything the restarted
+      shard stores later only raises the value. Read after quorum was
+      lost, it covers every entry this survivor stored as one of a quorum
+      that committed it: that quorum acknowledged the entry before it
+      committed, and so before the loss. Then close the host, or stop the
+      shard again and put the block in place.
       Start step 2.2 only after every `Close` has returned, or the block is
       in place. Messages the
       exporter received before that are handled by the fence of 2.2.
@@ -518,7 +531,8 @@ Procedure:
    // data is kept.
    //
    // L: the highest LogRange(7).LastIndex read from each other survivor
-   // just before it was closed in 2.1.
+   // after its restart in 2.1, before it was closed: the running shard's
+   // range can lag an entry it stored and acknowledged.
    stored := peersLastIndex
    // K: the commit index the exporter knows before the fence. A floor only:
    // the copy can miss an index the step worker learned and never stored.
@@ -672,9 +686,13 @@ five-replica shard left with one survivor and with two. It reads `K` before the
 fence and checks that `B` is not below it. With the exporter's apply held open
 across the quorum loss, it checks that the drain check refuses until the apply
 completes. With the exporter's step worker stalled, it checks that the fence's
-`StopShard` does not return until the worker resumes. It reads each other
-survivor's `LogRange(7).LastIndex` just before closing it and the exporter's
-after the fence, and checks that `B` is below neither `K` nor `L`.
+`StopShard` does not return until the worker resumes. It restarts each other
+survivor's shard, reads its `LogRange(7).LastIndex` and closes it, reads the
+exporter's after the fence, and checks that `B` is below neither `K` nor `L`.
+`TestLogRange_RestartReadsStoredEnd` (`pkg`) is the regression for reading a
+survivor's stored end: entries stored but not yet registered with the log
+reader are missing from the running shard's `LogRange`, and present once the
+shard is restarted.
 `TestE2E_QuorumLossRunbook_UnpublishedCommitAdvance` is the regression for a
 commit index the step worker learned and the fence dropped unstored: with `K`
 equal to `B` and the committed entries past `B` in the exporter's stored log,
