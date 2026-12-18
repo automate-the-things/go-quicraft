@@ -532,6 +532,11 @@ type fakeTransferCluster struct {
 	// agree. Tests drive it by expired, never by wall-clock time.
 	disagree func() bool
 	requests int
+	// sent records every transfer request in order as
+	// "from->to (leader L term T)": its source and its target before any
+	// winner override, and the leader and term the replicas agreed on when
+	// it arrived.
+	sent []string
 	// expired counts agreement waits that ended without agreement; waits
 	// records every agreement wait's outcome in order.
 	expired int
@@ -614,10 +619,11 @@ func (f *fakeTransferCluster) retry(t *testing.T, wait time.Duration) leaderTran
 		hosts:       3,
 		requestWait: wait,
 		wait:        wait,
-		request: func(_ context.Context, _, to uint64) error {
+		request: func(_ context.Context, from, to uint64) error {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.requests++
+			f.sent = append(f.sent, fmt.Sprintf("%d->%d (leader %d term %d)", from, to, f.leader, f.term))
 			if w, ok := f.winner[f.requests]; ok {
 				to = w
 			}
@@ -635,6 +641,17 @@ func (f *fakeTransferCluster) retry(t *testing.T, wait time.Duration) leaderTran
 			t.Log(what)
 		},
 		logf: t.Logf,
+	}
+}
+
+// assertSent fails unless the transfer requests were exactly want, in
+// order: each retry after a re-agreement must be sent from the leader
+// agreed in that attempt to that leader's successor, never from a stale
+// leader or to a stale leader's successor. Callers hold f.mu.
+func (f *fakeTransferCluster) assertSent(t *testing.T, want ...string) {
+	t.Helper()
+	if fmt.Sprint(f.sent) != fmt.Sprint(want) {
+		t.Fatalf("transfer requests %q, want %q", f.sent, want)
 	}
 }
 
@@ -664,6 +681,8 @@ func TestLeaderTransferRetry_DisagreementOutlastingAttemptIsRetried(t *testing.T
 	if f.requests != 2 {
 		t.Fatalf("requests = %d, want 2 (the timed-out attempt retried)", f.requests)
 	}
+	// The retry re-reads leader 2 at term 3 and asks it, not leader 1.
+	f.assertSent(t, "1->2 (leader 1 term 2)", "2->3 (leader 2 term 3)")
 	// Attempt 1: the higher-term wait and the recovery wait both expire.
 	// Attempt 2: the leader is re-read, then the transfer is agreed.
 	want := []string{"expired", "expired", "agreed", "agreed"}
@@ -717,6 +736,8 @@ func TestLeaderTransferRetry_LeadershipChangeDuringAdoptionReagrees(t *testing.T
 	if f.requests != 2 {
 		t.Fatalf("requests = %d, want 2 (the superseded attempt retried from the new leader)", f.requests)
 	}
+	// The retry asks leader 1 agreed at term 4, not the unadopted leader 3.
+	f.assertSent(t, "1->2 (leader 1 term 2)", "1->2 (leader 1 term 4)")
 	want := []string{"3@3 unseen", "1@4"}
 	if fmt.Sprint(f.adoptions) != fmt.Sprint(want) {
 		t.Fatalf("adoptions %q, want %q", f.adoptions, want)
@@ -740,9 +761,12 @@ func TestLeaderTransferRetry_PersistentDisagreementFailsWithinAttempts(t *testin
 	if ctx.Err() != nil {
 		t.Fatalf("the attempts spent the caller's context: %v", ctx.Err())
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.requests != 1 {
 		t.Fatalf("requests = %d, want 1: later attempts find no agreed leader to ask", f.requests)
 	}
+	f.assertSent(t, "1->2 (leader 1 term 2)")
 	// One request attempt (request + two waits) and two re-read waits.
 	if el := time.Since(start); el > 50*wait {
 		t.Fatalf("took %v for %d bounded attempts", el, 3)
