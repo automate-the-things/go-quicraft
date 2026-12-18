@@ -337,6 +337,7 @@ func (w *commitWorker) admit(item *commitItem) {
 			"shard", item.update.ShardID,
 		)
 		item.update.ReleaseCommittedEntries()
+		discardCommitInFlight(item.node)
 		item.node.commitPending.Store(false)
 		return
 	}
@@ -630,6 +631,7 @@ func (w *commitWorker) commitBatchItem(node *Node, u proto.Update) (stop bool) {
 			"shard", u.ShardID,
 		)
 		u.ReleaseCommittedEntries()
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		return false
 	}
@@ -647,6 +649,7 @@ func (w *commitWorker) commitBatchItem(node *Node, u proto.Update) (stop bool) {
 			"shard", u.ShardID,
 		)
 		u.ReleaseCommittedEntries()
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		return false
 	}
@@ -662,6 +665,7 @@ func (w *commitWorker) commitBatchItem(node *Node, u proto.Update) (stop bool) {
 		// extracted for the apply worker (see commitUpdateLocked). Clear
 		// commitPending and re-notify: the entries stay in the log and are
 		// re-offered once the gate clears.
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		w.workSignal.Notify(node.shardID)
 		return false
@@ -671,6 +675,7 @@ func (w *commitWorker) commitBatchItem(node *Node, u proto.Update) (stop bool) {
 			if err != nil {
 				notePiggybackFailure(u.ShardID, u.ReplicaID, err)
 			}
+			discardCommitInFlight(node)
 			node.commitPending.Store(false)
 			w.workSignal.Notify(node.shardID)
 			return false
@@ -681,6 +686,7 @@ func (w *commitWorker) commitBatchItem(node *Node, u proto.Update) (stop bool) {
 		// piggyback instead of executing it. On shutdown mid-delivery it
 		// returns false and the rest of the batch is abandoned.
 		if !w.executePiggyback(node, piggyback) {
+			discardCommitInFlight(node)
 			node.commitPending.Store(false)
 			return true
 		}
@@ -705,6 +711,7 @@ func (w *commitWorker) commitBatchItem(node *Node, u proto.Update) (stop bool) {
 			"shard", ai.update.ShardID)
 		ai.update.ReleaseCommittedEntries()
 		releaseApplyItem(w.applyPool, ai)
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		return true
 	}
@@ -828,6 +835,7 @@ func (w *commitWorker) abandonBatchTail(start int) {
 		slog.Warn("commit worker shutting down, batch item abandoned",
 			"worker", w.workerID, "shard", w.batch[i].ShardID)
 		w.batch[i].ReleaseCommittedEntries()
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		if w.workSignal != nil {
 			w.workSignal.Notify(node.shardID)
@@ -979,6 +987,7 @@ func (w *commitWorker) failSaveState(node *Node, u proto.Update, saveErr error) 
 	})
 	// The latch is tripped before commitPending is cleared, so the step
 	// worker never steps the node again.
+	discardCommitInFlight(node)
 	node.commitPending.Store(false)
 	// Return the pooled committed-entries slice after the callback (which
 	// must not retain them). clearBatch only zeroes the slot, so without
@@ -1013,6 +1022,7 @@ func failCommit(node *Node, callback Callback, u proto.Update, err error) {
 	})
 	// The latch is tripped before commitPending is cleared, so the step
 	// worker never steps the node again.
+	discardCommitInFlight(node)
 	node.commitPending.Store(false)
 	// Return the pooled slice only after the callback, which must not
 	// retain the entries beyond the call.
@@ -1040,6 +1050,7 @@ func (w *commitWorker) clearBatchCommitPending(workSignal *WorkSignal) {
 		if node == nil {
 			continue
 		}
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		if workSignal != nil {
 			workSignal.Notify(node.shardID)
@@ -1093,6 +1104,7 @@ func (w *commitWorker) recoverAbnormalExit(cause error, workSignal *WorkSignal) 
 		w.handoffNode, w.handoffUpdate = nil, proto.Update{}
 		err := &CommitError{ShardID: u.ShardID, ReplicaID: u.ReplicaID, Err: cause}
 		failShard(node, w.callback, err, func() { failBatchProposals(w.callback, u, err) })
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		u.ReleaseCommittedEntries()
 	}
@@ -1131,6 +1143,23 @@ func (w *commitWorker) recoverAbnormalExit(cause error, workSignal *WorkSignal) 
 // GetUpdate took for node's extracted update, with node.raftMu held: the
 // commit worker reaches the Peer only under it. A node without a Peer has no
 // claim to give back.
+// discardCommitInFlight tells node's peer that the update commitPending
+// covers will not reach Peer.Commit (raft.Peer.DiscardCommitInFlight), so the
+// fold paths stop waiting on that batch. Every site that clears commitPending
+// for a dropped update calls it just before: once commitPending is clear the
+// step worker may hand out a new update, whose flag must not be cleared. It
+// takes node.raftMu and must be called without it; a site that already holds
+// it calls the peer directly. Idempotent: for an update that did reach Commit
+// the flag is already clear.
+func discardCommitInFlight(node *Node) {
+	if node == nil || node.peer == nil {
+		return
+	}
+	node.raftMu.Lock()
+	defer node.raftMu.Unlock()
+	node.peer.DiscardCommitInFlight()
+}
+
 func invalidatePersistedStateLocked(node *Node) {
 	if node == nil || node.peer == nil {
 		return
@@ -1298,6 +1327,7 @@ func (w *commitWorker) executePiggyback(node *Node, piggyback proto.Update) bool
 				requeueMessagesLocked(node, w.orderedMsgSplitBuf)
 			}
 			piggyback.ReleaseCommittedEntries()
+			discardCommitInFlight(node)
 			node.commitPending.Store(false)
 			if w.workSignal != nil {
 				w.workSignal.Notify(node.shardID)

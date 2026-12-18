@@ -1578,6 +1578,48 @@ func (e *ImportMembershipInvalidError) Is(target error) bool {
 	return target == ErrImportMembershipInvalid
 }
 
+// ErrImportMembershipUnsafe is the sentinel for *ImportMembershipUnsafeError.
+var ErrImportMembershipUnsafe = errors.New("quicraft: snapshot import with a new member list is unsafe on this replica")
+
+// ImportMembershipUnsafeError is returned by Host.ImportSnapshot when
+// WithImportMembership is asked for a member list that cannot be restarted
+// safely: one naming more replicas than the importing one, or an importing
+// replica whose log goes past the snapshot.
+//
+// A rewritten member list is safe only when exactly one replica starts from
+// it, and that replica holds nothing the snapshot does not. Several replicas
+// restarted from one list can each elect under it while holding different
+// logs, and a replica whose log runs past the snapshot keeps entries, and the
+// votes it cast for them, that the new configuration never agreed on. The
+// import is refused before anything is written.
+//
+// The remedy is the same for both: remove the replica's data and import under
+// a new replica ID as the only member, then add the other replicas back, with
+// new IDs, one at a time.
+type ImportMembershipUnsafeError struct {
+	// ShardID is the shard the import was for.
+	ShardID uint64
+	// ReplicaID is the importing replica.
+	ReplicaID uint64
+	// Reason states which of the two rules the import broke.
+	Reason string
+}
+
+// Error returns a description of the refusal and its remedy.
+func (e *ImportMembershipUnsafeError) Error() string {
+	return fmt.Sprintf(
+		"quicraft: shard %d replica %d: WithImportMembership refused: %s; remove the "+
+			"replica's data and import under a new replica ID as the only member, then "+
+			"add the other replicas back with new IDs one at a time",
+		e.ShardID, e.ReplicaID, e.Reason,
+	)
+}
+
+// Is reports whether target matches the sentinel ErrImportMembershipUnsafe.
+func (e *ImportMembershipUnsafeError) Is(target error) bool {
+	return target == ErrImportMembershipUnsafe
+}
+
 // ImportWireVersionError is returned by Host.ImportSnapshot when the
 // artifact's membership commits the shard to a wire version outside the
 // importing host's wire window (Host.WireWindow). The import is refused

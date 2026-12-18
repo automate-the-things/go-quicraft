@@ -1,0 +1,12 @@
+object 3f2941e0f78c1cf19e788d19ff2f46308d19d630
+type commit
+tag v1.0.0-rc.2
+tagger go-quicraft-agent <353750090+go-quicraft-agent[bot]@users.noreply.github.com> 1795939968 +0000
+
+v1.0.0-rc.2
+-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg7jNhyJQ9Wrw/X33eD+aBCAOd1M
+TaA5zFLuJE87/0uEwAAAADZ2l0AAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5
+AAAAQFgXCXk8+tcBhX57som+XK5R/1xgKhBBF/R1181bXvCHiPzqCUwsbXikjjylW+C+gb
+YXdLfJpt7bI2ifW8rMSAs=
+-----END SSH SIGNATURE-----

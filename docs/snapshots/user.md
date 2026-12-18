@@ -241,8 +241,9 @@ state really is that large, in which case raise the limit and consider a
 
 **`ErrSnapshotCorrupt` at recovery or start**: the snapshot data does not match
 its recorded length and hash, or its metadata is missing or unreadable, so
-nothing can vouch for it. There is no way to load it unverified. Re-sync the
-replica from its peers.
+nothing can vouch for it. There is no way to load it unverified. Remove the
+replica from its shard and add it back under a new replica ID on empty storage
+([Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)).
 
 **`OnSnapshotRejected` with a non-nil `SnapshotInfo.Err`**: a request was
 refused or abandoned, a `SaveSnapshot` panicked (the requester gets
@@ -261,8 +262,8 @@ shard on the first attempt.
 **A snapshot fails to decrypt after losing trailing bytes**: that is the
 truncation check working. Each frame records whether it is the last one, so a
 snapshot that lost frames off the end, or had frames added, fails instead of
-restoring a shorter state machine. Re-sync from another replica rather than
-repairing the file.
+restoring a shorter state machine. Rather than repairing the file,
+[replace the replica under a new replica ID](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
 
 **Recovery succeeds but the state is wrong**: check that the shard, replica and
 index match what the snapshot was sealed under. A mismatch normally fails

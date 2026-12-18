@@ -15,8 +15,9 @@
 package engine
 
 import (
-	"errors"
 	"log/slog"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -88,49 +89,164 @@ func (w *commitWorker) isSealedSaveErr(err error) bool {
 // (pkg/logdb/internal/hardstate) implements it. The batch is settled as a
 // sealed one is (holdSealedBatch): each update is written alone, the refused
 // shard fails and the rest are saved.
+//
+// A LogDB, and any wrapper of one, MUST name every shard a batch error
+// refuses in one of two places only: the RefusedShard method of the error
+// itself or of an error in its Unwrap tree. An As method is never called to
+// look for a refusal: a refusal an error exposes only through As names no
+// shard to the engine (that shard is written again on its own), and the
+// error is kept as it is.
 type shardRefusal interface {
 	RefusedShard() uint64
 }
 
-// isShardRefusal reports that err refuses one shard's update.
+// isShardRefusal reports that err, or an error in its Unwrap tree, refuses
+// one shard's update.
 func isShardRefusal(err error) bool {
-	var r shardRefusal
-	return errors.As(err, &r)
+	if _, ok := err.(shardRefusal); ok {
+		return true
+	}
+	for _, c := range unwrapAll(err) {
+		if isShardRefusal(c) {
+			return true
+		}
+	}
+	return false
 }
 
-// refusalFor returns the shard refusal in err's tree that names shardID.
+// refusalFor returns the shard refusal in err's tree that names shardID
+// (the shardRefusal contract: RefusedShard on an error of the Unwrap tree).
+//
 // The tree is taken apart: a joined error (errors.Join, or a multiplexing
 // LogDB's) can refuse several shards, and each gets its own refusal, never
-// the joined error with the others' causes. A refusal that wraps others is
-// looked through as well: the shard it names gets the refusal inside that
-// names it, if one does, and every shard a refusal inside names is found.
-// It returns nil when no
-// refusal names shardID; a refusal that names no shard (zero, as a custom
-// LogDB may) names none.
+// the joined error with the others' causes. The refusal deepest in the tree
+// that names shardID is its cause. A wrapper that names shardID and also
+// carries another shard's refusal gives shardID an ownRefusal instead
+// (ownCause). It returns nil when no refusal names shardID; a refusal that
+// names no shard (zero, as a custom LogDB may) names none.
 func refusalFor(err error, shardID uint64) error {
 	if err == nil || shardID == 0 {
 		return nil
 	}
-	// Look inside first: a wrapper may name one shard and join the refusals
-	// of several, and the refusal deepest in the tree that names shardID is
-	// that shard's own cause.
-	switch u := err.(type) {
-	case interface{ Unwrap() []error }:
-		for _, c := range u.Unwrap() {
-			if r := refusalFor(c, shardID); r != nil {
-				return r
-			}
-		}
-	case interface{ Unwrap() error }:
-		if r := refusalFor(u.Unwrap(), shardID); r != nil {
+	for _, c := range unwrapAll(err) {
+		if r := refusalFor(c, shardID); r != nil {
 			return r
 		}
 	}
 	if r, ok := err.(shardRefusal); ok && r.RefusedShard() == shardID {
-		return err
+		return ownCause(err, shardID)
 	}
 	return nil
 }
+
+// unwrapAll returns e's Unwrap children.
+func unwrapAll(e error) []error {
+	switch u := e.(type) {
+	case interface{ Unwrap() []error }:
+		return u.Unwrap()
+	case interface{ Unwrap() error }:
+		if c := u.Unwrap(); c != nil {
+			return []error{c}
+		}
+	}
+	return nil
+}
+
+// ownCause returns r, a refusal that names shardID, as shardID's cause: r
+// itself, unless r carries another shard's refusal (ownKinds), when shardID
+// gets an ownRefusal instead.
+func ownCause(r error, shardID uint64) error {
+	if kinds, other := ownKinds(r, shardID); other {
+		return &ownRefusal{shard: shardID, kinds: kinds}
+	}
+	return r
+}
+
+// ownKinds takes apart the tree under a refusal wrapper that names shardID.
+// It reports whether the wrapper's Unwrap tree holds a refusal of another
+// shard, and returns every error of that tree that holds none, each kept
+// whole (a wrapped *os.PathError stays one, with its own Is and As),
+// descending only into the errors that hold another shard's refusal and
+// skipping those refusals themselves.
+func ownKinds(wrapper error, shardID uint64) (kinds []error, other bool) {
+	var walk func(error)
+	walk = func(e error) {
+		if e == nil {
+			return
+		}
+		if isOtherRefusal(e, shardID) {
+			other = true
+			return
+		}
+		if !holdsOtherRefusal(e, shardID) {
+			kinds = append(kinds, e)
+			return
+		}
+		other = true
+		for _, c := range unwrapAll(e) {
+			walk(c)
+		}
+	}
+	for _, c := range unwrapAll(wrapper) {
+		walk(c)
+	}
+	return kinds, other
+}
+
+// isOtherRefusal reports that e itself refuses a shard other than shardID.
+func isOtherRefusal(e error, shardID uint64) bool {
+	r, ok := e.(shardRefusal)
+	return ok && r.RefusedShard() != 0 && r.RefusedShard() != shardID
+}
+
+// holdsOtherRefusal reports that e or an error in its Unwrap tree refuses a
+// shard other than shardID.
+func holdsOtherRefusal(e error, shardID uint64) bool {
+	if isOtherRefusal(e, shardID) {
+		return true
+	}
+	for _, c := range unwrapAll(e) {
+		if holdsOtherRefusal(c, shardID) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownRefusal is the refusal refusalFor gives a shard that a wrapper names
+// when the wrapper also carries other shards' refusals. It names the shard
+// and unwraps to the errors of the wrapper's tree that hold no other shard's
+// refusal (ownKinds), each kept whole. It holds no reference to the wrapper:
+// the wrapper's own Is and As methods, and the errors on the path from it
+// down to another shard's refusal, are not carried, nor is anything of the
+// other shards' refusals.
+type ownRefusal struct {
+	shard uint64
+	kinds []error
+}
+
+// Error implements the error interface.
+func (e *ownRefusal) Error() string {
+	var b strings.Builder
+	b.WriteString("engine: store refused the update of shard ")
+	b.WriteString(strconv.FormatUint(e.shard, 10))
+	for i, k := range e.kinds {
+		if i == 0 {
+			b.WriteString(": ")
+		} else {
+			b.WriteString("; ")
+		}
+		b.WriteString(k.Error())
+	}
+	return b.String()
+}
+
+// RefusedShard returns the shard whose update was refused.
+func (e *ownRefusal) RefusedShard() uint64 { return e.shard }
+
+// Unwrap returns the errors of the wrapper's tree that hold no other
+// shard's refusal.
+func (e *ownRefusal) Unwrap() []error { return e.kinds }
 
 // shardCause returns the cause a failed SaveState gives shardID: the
 // refusal in err that names it (refusalFor), else err.
@@ -177,7 +293,9 @@ func (w *commitWorker) holdSealedBatch(batchErr error) bool {
 			w.saveErrs = append(w.saveErrs, cause)
 			continue
 		}
-		w.saveErrs = append(w.saveErrs, w.saveOne(w.logdbBuf[i:i+1]))
+		// An individual save's error is taken apart as the batch's is: the
+		// shard's own cause decides hold or fail (shardCause).
+		w.saveErrs = append(w.saveErrs, shardCause(w.saveOne(w.logdbBuf[i:i+1]), w.batch[i].ShardID))
 	}
 	for i, err := range w.saveErrs {
 		if err == nil {
@@ -273,6 +391,7 @@ func (w *commitWorker) holdSealed(node *Node, u proto.Update, ordered []proto.Me
 	u.ReleaseCommittedEntries()
 	if node.isUnloaded() {
 		// A torn-down incarnation is dropped, as admit drops one.
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		return
 	}
@@ -283,6 +402,9 @@ func (w *commitWorker) holdSealed(node *Node, u proto.Update, ordered []proto.Me
 		node.peer.InvalidatePersistedState()
 		node.peer.RequeueMessages(ordered)
 		node.peer.InvalidateLease()
+		// The held update never reaches Commit: the step worker re-derives
+		// it after the unseal, and that GetUpdate sets the flag again.
+		node.peer.DiscardCommitInFlight()
 		node.raftMu.Unlock()
 	}
 	slog.Warn("log write refused: barrier sealed; shard held until unseal",
@@ -361,6 +483,7 @@ func (w *commitWorker) releaseUnloaded(shardID uint64) {
 // frozen node.
 func releaseHeld(node *Node, workSignal *WorkSignal) {
 	node.sealHeld.Store(false)
+	discardCommitInFlight(node)
 	node.commitPending.Store(false)
 	if workSignal != nil {
 		workSignal.Notify(node.shardID)
