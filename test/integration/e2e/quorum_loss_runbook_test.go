@@ -22,6 +22,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"maps"
 	"strings"
 	"sync"
@@ -44,8 +46,9 @@ import (
 //
 // Five replicas lose all but the survivors, who cannot elect. The runbook
 // then: picks the most advanced survivor by ShardInfo.LastApplied, closes
-// the other survivors' hosts, restarts its shard as the processing fence,
-// exports a snapshot from it once it has drained, reads the artifact's index
+// the other survivors' hosts, reads the commit index K the survivor knows,
+// restarts its shard as the processing fence, requires the drained boundary
+// after the restart to reach K, exports a snapshot from it, reads the artifact's index
 // from its header, stops it, imports
 // the artifact on another host under a new replica ID as the only member,
 // starts it and checks the data, and adds the survivors back, their old data
@@ -175,7 +178,7 @@ func runQuorumLossRunbook(t *testing.T, sc runbookScenario) {
 		// call on; this drain check enables that and waits for a drained
 		// copy. node[0] then campaigns once the quorum is gone, and that
 		// campaign stalls its step worker.
-		if _, obs, ok := runbookTryDrainedBoundary(cluster.hosts[0], shardID, failoverTimeout); !ok {
+		if _, obs, ok := runbookTryDrainedBoundary(cluster.hosts[0], shardID, failoverTimeout, runbookDrainOpts{}); !ok {
 			t.Fatalf("node[0] not drained before the stall: %s", obs)
 		}
 		stall.arm()
@@ -224,7 +227,7 @@ func runQuorumLossRunbook(t *testing.T, sc runbookScenario) {
 		if err != nil {
 			t.Fatalf("ShardInfo on the exporter: %v", err)
 		}
-		if b, obs, ok := runbookTryDrainedBoundary(exportHost, shardID, 2*runbookQuiescentWindow); ok {
+		if b, obs, ok := runbookTryDrainedBoundary(exportHost, shardID, 2*runbookQuiescentWindow, runbookDrainOpts{}); ok {
 			t.Fatalf("drain check accepted boundary %d with a committed entry pending apply (%s)", b, obs)
 		}
 		after, err := exportHost.ShardInfo(shardID)
@@ -249,23 +252,33 @@ func runQuorumLossRunbook(t *testing.T, sc runbookScenario) {
 		gate.release()
 	}
 
-	// Step 2.2: the processing fence. The exporter's shard is stopped and
-	// started again under its old replica ID. StopShard returns only once
-	// the step worker has let go of the shard, and the new incarnation's
-	// DiagRaftState reads 0 until it first publishes, so every non-zero copy
-	// read from here on is one the new incarnation published, and no peer is
-	// left to raise its commit index.
+	// Step 2.2, first half: K, the commit index the exporter knows before the
+	// fence, read with the drain check of step 2.3. The restart keeps only the
+	// commit index the replica stored, so the boundary after it must reach K.
 	if sc.stalledWorker {
 		select {
 		case <-stall.entered:
 		case <-time.After(failoverTimeout):
 			t.Fatalf("node[0]'s step worker never reached the stalling campaign")
 		}
-		// The copy the stalled worker last published passes the drain check
-		// on its own: nothing in it is dated.
-		if _, obs, ok := runbookTryDrainedBoundary(exportHost, shardID, failoverTimeout); !ok {
+	}
+	known, obs, ok := runbookTryDrainedBoundary(exportHost, shardID, failoverTimeout, runbookDrainOpts{})
+	if !ok {
+		if sc.stalledWorker {
+			// The copy the stalled worker last published passes the drain
+			// check on its own: nothing in it is dated.
 			t.Fatalf("the frozen copy did not pass the copy-only drain check: %s", obs)
 		}
+		t.Fatalf("drain check before the fence on exporter node[%d]: %s", exporter, obs)
+	}
+
+	// Step 2.2, second half: the processing fence. The exporter's shard is
+	// stopped and started again under its old replica ID. StopShard returns
+	// only once the step worker has let go of the shard, and the new
+	// incarnation's DiagRaftState reads 0 until it first publishes, so every
+	// non-zero copy read from here on is one the new incarnation published,
+	// and no peer is left to raise its commit index.
+	if sc.stalledWorker {
 		stopped := make(chan error, 1)
 		go func() { stopped <- exportHost.StopShard(shardID) }()
 		select {
@@ -288,6 +301,12 @@ func runQuorumLossRunbook(t *testing.T, sc runbookScenario) {
 	// Step 2.3: the boundary B is the exporter's known committed index once
 	// the apply pipeline has drained to it, held across the quiet window.
 	boundary := runbookDrainedBoundary(t, exportHost, shardID)
+	// B below K means the restart dropped a commit index the exporter knew:
+	// the runbook refuses and exports nothing.
+	if err := runbookFenceFloor(known, boundary); err != nil {
+		t.Fatalf("exporter node[%d]: %v", exporter, err)
+	}
+	t.Logf("boundary %d after the fence reaches K=%d known before it", boundary, known)
 	if boundary < bestApplied {
 		t.Fatalf("applied boundary %d is below the index %d seen at selection", boundary, bestApplied)
 	}
@@ -465,7 +484,7 @@ func runbookAppendHost(t *testing.T, cluster *testCluster) int {
 	return idx
 }
 
-// runbookDrainedBoundary is the runbook's step 2.2 boundary B: the
+// runbookDrainedBoundary is the runbook's step 2.3 boundary B: the
 // exporter's known committed index once the apply pipeline has drained to
 // it. It reads DiagRaftState, DiagShardGates and ShardInfo until Committed is
 // non-zero, Committed == Processed == LastApplied and ApplyInFlight is 0, and
@@ -480,7 +499,7 @@ func runbookAppendHost(t *testing.T, cluster *testCluster) int {
 // test: a failed replica yields no boundary.
 func runbookDrainedBoundary(t *testing.T, h *quicraft.Host, shardID uint64) uint64 {
 	t.Helper()
-	b, obs, ok := runbookTryDrainedBoundary(h, shardID, failoverTimeout)
+	b, obs, ok := runbookTryDrainedBoundary(h, shardID, failoverTimeout, runbookDrainOpts{})
 	if !ok {
 		t.Fatalf("shard %d not drained after %v: %s", shardID, failoverTimeout, obs)
 	}
@@ -506,13 +525,32 @@ var (
 	runbookQuiescentReads = int(runbookQuiescentWindow/runbookQuiescentInterval) + 1
 )
 
+// runbookDrainOpts are the per-host inputs of the drain check.
+type runbookDrainOpts struct {
+	// sealed reports whether the barrier that guards the shard's log is
+	// sealed. nil reads the host barrier, Host.IsSealed. On a host built with
+	// WithShardBarriers, it is IsSealed of the barrier the resolver returns
+	// for the shard. These tests build no such host.
+	sealed func() bool
+	// held reports whether the host has logged runbookSealHoldLine for the
+	// shard since the procedure began. nil means the log is not read.
+	held func() bool
+}
+
 // runbookTryDrainedBoundary runs the drain check of runbookDrainedBoundary
 // for up to timeout. It returns the boundary and true once the quiet window
 // holds, or false with the last observation when it does not within
 // timeout. Each read takes ShardInfo after DiagRaftState and
 // DiagShardGates, so a shard that failed, and stopped publishing, before the
-// diagnostic copy was read reports ShardError in the same read.
-func runbookTryDrainedBoundary(h *quicraft.Host, shardID uint64, timeout time.Duration) (uint64, string, bool) {
+// diagnostic copy was read reports ShardError in the same read. A read that
+// finds the seal-hold line logged for the shard refuses at once: the shard
+// was held on a sealed write, even if no read found the barrier sealed.
+func runbookTryDrainedBoundary(h *quicraft.Host, shardID uint64, timeout time.Duration,
+	opts runbookDrainOpts) (uint64, string, bool) {
+	sealed := opts.sealed
+	if sealed == nil {
+		sealed = h.IsSealed
+	}
 	deadline := time.Now().Add(timeout)
 	var last uint64
 	steady := 0
@@ -535,7 +573,13 @@ func runbookTryDrainedBoundary(h *quicraft.Host, shardID uint64, timeout time.Du
 			return 0, fmt.Sprintf("shard failed (ShardError) at committed=%d processed=%d applied=%d",
 				raft.Committed, raft.Processed, info.LastApplied), false
 		}
-		ticked := !info.Paused && !h.IsSealed()
+		if opts.held != nil && opts.held() {
+			// A held shard is frozen while entries wait behind its refused
+			// write, so no read since the hold gives a boundary.
+			return 0, fmt.Sprintf("host logged %q for the shard at committed=%d processed=%d applied=%d sealed=%v",
+				runbookSealHoldLine, raft.Committed, raft.Processed, info.LastApplied, sealed()), false
+		}
+		ticked := !info.Paused && !sealed()
 		drained := ticked && raft.Committed != 0 &&
 			raft.Committed == raft.Processed && raft.Processed == info.LastApplied &&
 			gates.ApplyInFlight == 0
@@ -553,10 +597,102 @@ func runbookTryDrainedBoundary(h *quicraft.Host, shardID uint64, timeout time.Du
 		if time.Now().After(deadline) {
 			return 0, fmt.Sprintf("committed=%d processed=%d applied=%d inFlight=%d health=%v paused=%v sealed=%v",
 				raft.Committed, raft.Processed, info.LastApplied,
-				gates.ApplyInFlight, info.Health, info.Paused, h.IsSealed()), false
+				gates.ApplyInFlight, info.Health, info.Paused, sealed()), false
 		}
 		time.Sleep(runbookQuiescentInterval)
 	}
+}
+
+// runbookFenceLossError is the refusal of step 2.3 when the boundary after
+// the fence is below K, the commit index the exporter knew before it.
+type runbookFenceLossError struct {
+	Known     uint64
+	Recovered uint64
+}
+
+// Error names both indexes and what the runbook does next.
+func (e *runbookFenceLossError) Error() string {
+	return fmt.Sprintf("boundary %d after the fence is below the commit index %d known before it: "+
+		"export nothing and keep every survivor's data", e.Recovered, e.Known)
+}
+
+// runbookFenceFloor is the comparison of step 2.3: it refuses a boundary
+// recovered after the fence that is below K.
+func runbookFenceFloor(known, recovered uint64) error {
+	if recovered < known {
+		return &runbookFenceLossError{Known: known, Recovered: recovered}
+	}
+	return nil
+}
+
+// TestE2E_QuorumLossRunbook_FenceFloor checks the comparison of step 2.3:
+// a boundary after the fence at or above K passes, and one below K is
+// refused with a *runbookFenceLossError naming both indexes.
+func TestE2E_QuorumLossRunbook_FenceFloor(t *testing.T) {
+	tests := []struct {
+		name      string
+		known     uint64
+		recovered uint64
+		refused   bool
+	}{
+		{name: "equal", known: 10, recovered: 10},
+		{name: "above", known: 10, recovered: 12},
+		{name: "below", known: 10, recovered: 9, refused: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := runbookFenceFloor(tc.known, tc.recovered)
+			if !tc.refused {
+				if err != nil {
+					t.Fatalf("runbookFenceFloor(%d, %d) = %v, want nil", tc.known, tc.recovered, err)
+				}
+				return
+			}
+			var loss *runbookFenceLossError
+			if !errors.As(err, &loss) {
+				t.Fatalf("runbookFenceFloor(%d, %d) = %v, want *runbookFenceLossError", tc.known, tc.recovered, err)
+			}
+			if loss.Known != tc.known || loss.Recovered != tc.recovered {
+				t.Fatalf("refusal names known=%d recovered=%d, want %d and %d",
+					loss.Known, loss.Recovered, tc.known, tc.recovered)
+			}
+		})
+	}
+}
+
+// runbookSealHoldLine is the message the commit worker logs when a sealed
+// barrier refuses a shard's log write and holds the shard
+// (pkg/internal/engine/seal_hold.go).
+const runbookSealHoldLine = "log write refused: barrier sealed; shard held until unseal"
+
+// runbookLogTap passes every log line through to inner and records whether
+// one reports a seal hold for its shard and replica. The engine logs through
+// the default slog handler, which writes through the log package, so the tap
+// sits on log.SetOutput (see armEngineFailureDetector).
+type runbookLogTap struct {
+	inner io.Writer
+	match string
+	seen  atomic.Bool
+}
+
+// Write records a seal-hold line for the tapped shard and forwards p.
+func (w *runbookLogTap) Write(p []byte) (int, error) {
+	line := string(p)
+	if strings.Contains(line, runbookSealHoldLine) && strings.Contains(line, w.match) {
+		w.seen.Store(true)
+	}
+	return w.inner.Write(p)
+}
+
+// runbookTapSealHold installs a runbookLogTap for shardID on replicaID until
+// the test ends.
+func runbookTapSealHold(t *testing.T, shardID, replicaID uint64) *runbookLogTap {
+	t.Helper()
+	prev := log.Writer()
+	tap := &runbookLogTap{inner: prev, match: fmt.Sprintf(" shard=%d replica=%d", shardID, replicaID)}
+	log.SetOutput(tap)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return tap
 }
 
 // runbookApplyGate holds a state machine's Update open once armed, until
@@ -809,13 +945,29 @@ func runbookReopenHost(t *testing.T, cluster *testCluster, idx int) *quicraft.Ho
 // The quorum is then lost, and the drain check of step 2.3 must refuse a
 // boundary across twice its quiet window. Each case reaches the condition
 // that names it: without the Paused, barrier or ShardError check the frozen
-// copy would be accepted.
+// copy would be accepted. Each case checks the refusal names its own reason,
+// so a refusal for another reason fails it.
+//
+// In the "sealed then unsealed" case the barrier is sealed while the replica
+// receives the entry, which holds the shard, and unsealed before the first
+// read. No read finds the barrier sealed, so only the log line the host
+// writes for the hold shows it. The test captures the log and the check
+// refuses on that line.
 func TestE2E_QuorumLossRunbook_DrainCheckRefusals(t *testing.T) {
-	for _, kind := range []string{"paused", "sealed", "failed"} {
+	for _, kind := range []string{"paused", "sealed", "failed", "sealed then unsealed"} {
 		t.Run(kind, func(t *testing.T) {
 			runRunbookDrainRefusal(t, kind)
 		})
 	}
+}
+
+// runbookRefusalReason is the text the drain check's observation carries for
+// each refusal case of TestE2E_QuorumLossRunbook_DrainCheckRefusals.
+var runbookRefusalReason = map[string]string{
+	"paused":               "paused=true",
+	"sealed":               "sealed=true",
+	"failed":               "ShardError",
+	"sealed then unsealed": runbookSealHoldLine,
 }
 
 func runRunbookDrainRefusal(t *testing.T, kind string) {
@@ -838,11 +990,20 @@ func runRunbookDrainRefusal(t *testing.T, kind string) {
 	}
 	h := cluster.hosts[target]
 	// The drain check before the hazard: the copy is published and drained.
-	stale, obs, ok := runbookTryDrainedBoundary(h, shardID, failoverTimeout)
+	stale, obs, ok := runbookTryDrainedBoundary(h, shardID, failoverTimeout, runbookDrainOpts{})
 	if !ok {
 		t.Fatalf("node[%d] not drained before the hazard: %s", target, obs)
 	}
 
+	unseal := func() error {
+		strategy, err := newTestSealStrategy([]byte(fmt.Sprintf("test-passphrase-%d", target)))
+		if err != nil {
+			return err
+		}
+		return cluster.barriers[target].Unseal(context.Background(), strategy, seal.Credentials{})
+	}
+	var opts runbookDrainOpts
+	var tap *runbookLogTap
 	switch kind {
 	case "paused":
 		ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
@@ -861,15 +1022,16 @@ func runRunbookDrainRefusal(t *testing.T, kind string) {
 			t.Fatalf("Seal node[%d]: %v", target, err)
 		}
 		defer func() {
-			strategy, err := newTestSealStrategy([]byte(fmt.Sprintf("test-passphrase-%d", target)))
-			if err != nil {
-				t.Errorf("newTestSealStrategy: %v", err)
-				return
-			}
-			if err := cluster.barriers[target].Unseal(context.Background(), strategy, seal.Credentials{}); err != nil {
+			if err := unseal(); err != nil {
 				t.Errorf("Unseal node[%d]: %v", target, err)
 			}
 		}()
+	case "sealed then unsealed":
+		tap = runbookTapSealHold(t, shardID, uint64(target+1))
+		opts.held = tap.seen.Load
+		if err := cluster.barriers[target].Seal(); err != nil {
+			t.Fatalf("Seal node[%d]: %v", target, err)
+		}
 	case "failed":
 		fail[target].Store(true)
 	}
@@ -878,7 +1040,8 @@ func runRunbookDrainRefusal(t *testing.T, kind string) {
 	if _, err := proposer.Try(cluster.leaderHost, shardID, encodeKVPut("after-hazard", "v"), defaultTimeout); err != nil {
 		t.Fatalf("propose after the hazard: %v", err)
 	}
-	if kind == "failed" {
+	switch kind {
+	case "failed":
 		// The shard failure is the point here, so this waits by hand:
 		// waitForCondition aborts on any engine failure.
 		for deadline := time.Now().Add(defaultTimeout); ; time.Sleep(50 * time.Millisecond) {
@@ -889,6 +1052,17 @@ func runRunbookDrainRefusal(t *testing.T, kind string) {
 				t.Fatalf("node[%d]'s shard never failed", target)
 			}
 		}
+	case "sealed then unsealed":
+		// The replica's write of the entry is refused and the shard held.
+		// The barrier is then unsealed before any drain-check read.
+		for deadline := time.Now().Add(defaultTimeout); !tap.seen.Load(); time.Sleep(50 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("node[%d] never logged %q for shard %d", target, runbookSealHoldLine, shardID)
+			}
+		}
+		if err := unseal(); err != nil {
+			t.Fatalf("Unseal node[%d]: %v", target, err)
+		}
 	}
 
 	// Lose quorum: the other two replicas go.
@@ -898,29 +1072,41 @@ func runRunbookDrainRefusal(t *testing.T, kind string) {
 		}
 	}
 
-	raft, err := h.DiagRaftState(shardID)
-	if err != nil {
-		t.Fatalf("DiagRaftState on node[%d]: %v", target, err)
-	}
-	info, err := h.ShardInfo(shardID)
-	if err != nil {
-		t.Fatalf("ShardInfo on node[%d]: %v", target, err)
-	}
-	if info.LastApplied != stale {
-		t.Fatalf("LastApplied=%d, want the stale boundary %d: the hazard did not hold the replica back",
-			info.LastApplied, stale)
-	}
-	if kind != "failed" && (raft.Committed != stale || raft.Processed != stale) {
-		t.Fatalf("copy committed=%d processed=%d is not frozen at the stale boundary %d",
-			raft.Committed, raft.Processed, stale)
+	switch kind {
+	case "sealed then unsealed":
+		// Unsealed, the held shard writes the entry and may move on, so its
+		// copy is not frozen. Every read finds the barrier unsealed.
+		if h.IsSealed() {
+			t.Fatalf("node[%d]'s barrier still reads sealed after the unseal", target)
+		}
+	default:
+		raft, err := h.DiagRaftState(shardID)
+		if err != nil {
+			t.Fatalf("DiagRaftState on node[%d]: %v", target, err)
+		}
+		info, err := h.ShardInfo(shardID)
+		if err != nil {
+			t.Fatalf("ShardInfo on node[%d]: %v", target, err)
+		}
+		if info.LastApplied != stale {
+			t.Fatalf("LastApplied=%d, want the stale boundary %d: the hazard did not hold the replica back",
+				info.LastApplied, stale)
+		}
+		if kind != "failed" && (raft.Committed != stale || raft.Processed != stale) {
+			t.Fatalf("copy committed=%d processed=%d is not frozen at the stale boundary %d",
+				raft.Committed, raft.Processed, stale)
+		}
 	}
 
-	b, obs, ok := runbookTryDrainedBoundary(h, shardID, 2*runbookQuiescentWindow)
+	b, obs, ok := runbookTryDrainedBoundary(h, shardID, 2*runbookQuiescentWindow, opts)
 	if ok {
 		t.Fatalf("drain check accepted boundary %d on a %s replica", b, kind)
 	}
-	if kind == "failed" && !strings.Contains(obs, "ShardError") {
-		t.Fatalf("failed replica refused for another reason: %s", obs)
+	if want := runbookRefusalReason[kind]; !strings.Contains(obs, want) {
+		t.Fatalf("%s replica refused for another reason (want %q): %s", kind, want, obs)
+	}
+	if kind != "failed" && strings.Contains(obs, "ShardError") {
+		t.Fatalf("%s replica refused as failed: %s", kind, obs)
 	}
 	t.Logf("%s replica refused at stale boundary %d: %s", kind, stale, obs)
 }
