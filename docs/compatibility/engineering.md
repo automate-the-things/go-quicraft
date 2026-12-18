@@ -484,7 +484,10 @@ map in a waldb input holds at most one entry, because the bootstrap and
 membership-section encoders walk Go maps in iteration order. Each test checks
 both directions: encoding the input reproduces the fixture byte for byte, and
 decoding the fixture yields the input field for field and encodes back to it.
-The shared helper is `pkg/internal/golden`.
+The shared helper is `pkg/internal/golden`. The disk format gate
+(`scripts/disk-compat-tests.go`) accepts its `Load` and `Check` in a
+compatibility test or literally named subtest: they are handed the test's `t`
+but start no subtest, unlike any other call of another package handed a `t`.
 
 The encrypted layouts (barrier frame, sealed root key) are written through
 `fixedNonceAEAD`, a test-only AEAD in `pkg/seal/golden_test.go` with the
