@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -2080,6 +2081,180 @@ func TestNetFaultTracker_RetiredQueueKeepsItsOwnIdentities(t *testing.T) {
 	}
 	if n := released.Load(); n != 3 {
 		t.Fatalf("%d held copies were released, want 3", n)
+	}
+}
+
+
+// TestTryEnqueue_RetiredWhileOfferingEntersOneQueue retires the target's send
+// queue between resolving it and offering the message (the window a
+// concurrent membership removal hits): the message must enter only the fresh
+// queue, never the retired one as well, and in a netfault build its identity
+// must be registered with that one queue and released exactly once.
+func TestTryEnqueue_RetiredWhileOfferingEntersOneQueue(t *testing.T) {
+	const target = "127.0.0.1:1"
+	reg := registry.NewRegistry()
+	reg.Register(1, 2, target)
+	tr, err := NewQUICTransport(Config{
+		ListenAddress: ":0",
+		DeploymentID:  42,
+		MTLSConfig:    testMTLSConfig(t),
+	}, newTestHandler(), reg)
+	if err != nil {
+		t.Fatalf("NewQUICTransport failed: %v", err)
+	}
+	if err := tr.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer tr.Stop()
+
+	var released atomic.Int64
+	prev := netFaultReleaseCopy
+	netFaultReleaseCopy = func() { released.Add(1) }
+	t.Cleanup(func() { netFaultReleaseCopy = prev })
+
+	for _, tc := range []struct {
+		name string
+		send func(proto.Message) bool
+	}{
+		{"enqueue", func(m proto.Message) bool {
+			running, queued := tr.enqueue(target, m, false)
+			return running && queued
+		}},
+		{"netFaultDeliver", func(m proto.Message) bool {
+			return tr.netFaultDeliver(target, m, netFaultAction{ID: 1, Gen: 1, Seq: 1}, false)
+		}},
+	} {
+		// A queue with no worker: what lands in it stays there.
+		old := &sendQueue{ch: make(chan proto.Message, 8), hbCh: make(chan proto.Message, 8)}
+		tr.sendQueuesMu.Lock()
+		tr.sendQueues[target] = old
+		tr.sendQueuesMu.Unlock()
+		retired := false
+		tr.enqueueRaceHook = func(addr string) {
+			if !retired {
+				retired = true
+				tr.retireSendQueue(addr)
+			}
+		}
+		m := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2}
+		if !tc.send(m) {
+			t.Fatalf("%s: the message entered no queue", tc.name)
+		}
+		tr.enqueueRaceHook = nil
+		if !retired {
+			t.Fatalf("%s: the race hook never ran", tc.name)
+		}
+		if n := len(old.ch); n != 0 {
+			t.Fatalf("%s: the retired queue holds %d copies, want 0", tc.name, n)
+		}
+		if tr.netFault != nil {
+			tr.netFault.mu.Lock()
+			_, held := tr.netFault.queued[old]
+			tr.netFault.mu.Unlock()
+			if held {
+				t.Fatalf("%s: an identity is registered with the retired queue", tc.name)
+			}
+		}
+	}
+	if !netFaultEnabled {
+		return
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for released.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	// Give a copy released twice time to show.
+	time.Sleep(100 * time.Millisecond)
+	if got := released.Load(); got != 1 {
+		t.Fatalf("the identified copy was released %d times, want 1", got)
+	}
+}
+
+// abnormalDropMetrics panics, or exits its goroutine, when a message is
+// dropped, the abnormal exits a configurable metrics callback can take.
+type abnormalDropMetrics struct {
+	noopTransportMetrics
+	goexit bool
+}
+
+func (a abnormalDropMetrics) IncMessagesDropped(uint64, uint64, string) {
+	if a.goexit {
+		runtime.Goexit()
+	}
+	panic("metrics callback panicked")
+}
+
+// TestNetFaultTracker_BackpressureCallbackCannotLockTheTracker drops an
+// identified copy on a full send queue whose metrics callback panics, and one
+// whose callback exits its goroutine: neither may leave the tracker locked,
+// each must release its held copy exactly once, and a later enqueue must still
+// get through.
+func TestNetFaultTracker_BackpressureCallbackCannotLockTheTracker(t *testing.T) {
+	const target = "127.0.0.1:1"
+	reg := registry.NewRegistry()
+	reg.Register(1, 2, target)
+	tr, err := NewQUICTransport(Config{
+		ListenAddress: ":0",
+		DeploymentID:  42,
+		MTLSConfig:    testMTLSConfig(t),
+	}, newTestHandler(), reg)
+	if err != nil {
+		t.Fatalf("NewQUICTransport failed: %v", err)
+	}
+	if err := tr.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer tr.Stop()
+	if !netFaultEnabled || tr.netFault == nil {
+		t.Skip("the netfault tracker exists only in a quicraft_netfault build")
+	}
+	var released atomic.Int64
+	prev := netFaultReleaseCopy
+	netFaultReleaseCopy = func() { released.Add(1) }
+	t.Cleanup(func() { netFaultReleaseCopy = prev })
+
+	// An unbuffered queue with no worker is always full.
+	full := &sendQueue{ch: make(chan proto.Message), hbCh: make(chan proto.Message)}
+	tr.sendQueuesMu.Lock()
+	tr.sendQueues[target] = full
+	tr.sendQueuesMu.Unlock()
+	m := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2}
+
+	for i, goexit := range []bool{false, true} {
+		tr.metrics = abnormalDropMetrics{goexit: goexit}
+		done := make(chan any)
+		go func() {
+			defer func() { done <- recover() }()
+			tr.netFaultDeliver(target, m, netFaultAction{ID: uint64(i + 1), Gen: 1, Seq: uint64(i + 1)}, false)
+		}()
+		select {
+		case r := <-done:
+			if goexit && r != nil {
+				t.Fatalf("goexit: recovered %v, want a clean goroutine exit", r)
+			}
+			if !goexit && r == nil {
+				t.Fatal("panic: the callback's panic did not propagate")
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("goexit=%v: the enqueue never returned", goexit)
+		}
+		if !tr.netFault.mu.TryLock() {
+			t.Fatalf("goexit=%v: the tracker stayed locked after the callback's abnormal exit", goexit)
+		}
+		tr.netFault.mu.Unlock()
+		if got := released.Load(); got != int64(i+1) {
+			t.Fatalf("goexit=%v: %d copies released, want %d", goexit, got, i+1)
+		}
+	}
+
+	// The tracker still serves enqueues.
+	tr.metrics = nil
+	open := &sendQueue{ch: make(chan proto.Message, 1), hbCh: make(chan proto.Message, 1)}
+	tr.sendQueuesMu.Lock()
+	tr.sendQueues[target] = open
+	tr.sendQueuesMu.Unlock()
+	if !tr.netFaultDeliver(target, m, netFaultAction{ID: 3, Gen: 1, Seq: 3}, false) || len(open.ch) != 1 {
+		t.Fatal("an enqueue after the abnormal exits did not reach its queue")
 	}
 }
 

@@ -348,6 +348,11 @@ type QUICTransport struct {
 	// metrics collects transport-level metrics. Nil when disabled.
 	metrics Metrics
 
+	// enqueueRaceHook, when set (tests only), runs in tryEnqueue between
+	// resolving a send queue and offering a message to it: the window in
+	// which a concurrent retirement or idle prune can close that queue.
+	enqueueRaceHook func(addr string)
+
 	// revocationChecker performs CRL/OCSP certificate revocation checking.
 	// Nil when revocation checking is disabled. Created in NewQUICTransport
 	// when Config.RevocationConfig is non-nil.
@@ -1259,24 +1264,40 @@ func newNetFaultTracker() *netFaultTracker {
 
 // queue enqueues m for addr and registers its identity c with the queue it
 // entered; a copy that did not enter a queue (stopped transport, full queue)
-// is released at once.
+// is released. The offer and the registration happen under nf.mu, so a
+// worker's take always finds the identity of a message it took; the
+// backpressure callbacks (metrics, debug log) of a full queue run after nf.mu
+// is released, and the copy is released even if one of them panics or exits
+// the goroutine.
 func (nf *netFaultTracker) queue(t *QUICTransport, addr string, m proto.Message, c netFaultCopy, debugOn bool) bool {
+	res := nf.offer(t, addr, m, c)
+	if res == enqueued {
+		return true
+	}
+	defer netFaultDiscard(c)
+	if res == enqueueStopped {
+		return false
+	}
+	t.noteQueueFull(addr, m, debugOn)
+	return true
+}
+
+// offer is tryEnqueue registering c with the one queue m entered, under nf.mu.
+func (nf *netFaultTracker) offer(t *QUICTransport, addr string, m proto.Message, c netFaultCopy) enqueueResult {
 	nf.mu.Lock()
-	running, sq := t.enqueueInto(addr, m, debugOn)
-	if sq != nil {
-		byKey := nf.queued[sq]
-		if byKey == nil {
-			byKey = make(map[uint64][]netFaultCopy)
-			nf.queued[sq] = byKey
-		}
-		k := netFaultKey(&m)
-		byKey[k] = append(byKey[k], c)
+	defer nf.mu.Unlock()
+	sq, res := t.tryEnqueue(addr, m)
+	if res != enqueued {
+		return res
 	}
-	nf.mu.Unlock()
-	if sq == nil {
-		netFaultDiscard(c)
+	byKey := nf.queued[sq]
+	if byKey == nil {
+		byKey = make(map[uint64][]netFaultCopy)
+		nf.queued[sq] = byKey
 	}
-	return running
+	k := netFaultKey(&m)
+	byKey[k] = append(byKey[k], c)
+	return res
 }
 
 // take moves the identities of batch, which sq's worker just took from sq,
@@ -1555,15 +1576,9 @@ func copyAddrMap(src map[uint64]string) map[uint64]string {
 
 // enqueueToTarget resolves the per-target send queue and enqueues msg on the
 // appropriate channel (heartbeat-priority or data). It returns false only when
-// the transport is stopped (the queue could not be created).
-//
-// After a successful channel send it checks sq.closed: if the worker pruned
-// this queue on idle timeout between getOrCreateSendQueue and the send, the
-// message landed in an orphaned channel with no drainer. In that case it
-// re-acquires a fresh queue (which starts a new worker) and re-enqueues once.
-// The retry is bounded to a single attempt because the freshly created queue
-// returned by getOrCreateSendQueue cannot have been pruned yet (its worker has
-// not run its idle timer), so a second orphaning is impossible.
+// the transport is stopped (the queue could not be created). A queue retired
+// or idle-pruned concurrently is replaced before msg is offered (tryEnqueue),
+// so msg never lands in an orphaned channel and never enters two queues.
 func (t *QUICTransport) enqueueToTarget(addr string, msg proto.Message, debugOn bool) bool {
 	if netFaultEnabled && t.netFault != nil {
 		// Register the message, unidentified, so the identities of equal
@@ -1583,66 +1598,98 @@ func (t *QUICTransport) enqueue(addr string, msg proto.Message, debugOn bool) (r
 }
 
 // enqueueInto is enqueue reporting the send queue msg entered, nil when it
-// entered none.
+// entered none. A full queue drops msg and reports it through the metrics and
+// debug log, after the message was offered.
 func (t *QUICTransport) enqueueInto(addr string, msg proto.Message, debugOn bool) (running bool, into *sendQueue) {
-	var sq *sendQueue
-	for attempt := 0; attempt < 2; attempt++ {
-		sq = t.getOrCreateSendQueue(addr)
-		if sq == nil {
-			return false, nil // transport stopped
-		}
-		// Route heartbeats to the priority channel so they are never
-		// blocked behind a backlog of data messages. This prevents
-		// leader election instability under heavy replication load.
-		if isHeartbeatMessage(msg.Type) {
-			select {
-			case sq.hbCh <- msg:
-			default:
-				// Debug level: heartbeat backpressure can be high-frequency
-				// under load; Raft retransmits on the next tick.
-				if debugOn {
-					slog.Debug("heartbeat queue backpressure",
-						"target", addr,
-						"shard", msg.ShardID,
-						"msg_type", proto.MessageTypeName(msg.Type),
-					)
-				}
-				if t.metrics != nil {
-					t.metrics.IncMessagesDropped(msg.ShardID, msg.To, dropReasonQueueFull)
-				}
-				return true, nil // queue full; Raft retransmits
-			}
-		} else {
-			// Non-blocking enqueue. If the queue is full, the message is
-			// dropped. Raft retransmission will resend it on the next
-			// heartbeat/replicate cycle.
-			select {
-			case sq.ch <- msg:
-			default:
-				// Log backpressure event when send queue is full.
-				if debugOn {
-					slog.Debug("send queue backpressure",
-						"target", addr,
-						"shard", msg.ShardID,
-						"msg_type", proto.MessageTypeName(msg.Type),
-						"queue_cap", defaultSendQueueLen,
-					)
-				}
-				if t.metrics != nil {
-					t.metrics.IncMessagesDropped(msg.ShardID, msg.To, dropReasonQueueFull)
-				}
-				return true, nil
-			}
-		}
-		// The send succeeded. If the worker pruned this queue on idle
-		// timeout concurrently, the message is orphaned: re-acquire a fresh
-		// queue and re-enqueue. A non-closed queue means the message will be
-		// drained, so we are done.
-		if !sq.closed.Load() {
-			return true, sq
-		}
+	sq, res := t.tryEnqueue(addr, msg)
+	switch res {
+	case enqueueStopped:
+		return false, nil
+	case enqueueFull:
+		t.noteQueueFull(addr, msg, debugOn)
+		return true, nil
 	}
 	return true, sq
+}
+
+// enqueueResult is what tryEnqueue did with a message.
+type enqueueResult uint8
+
+const (
+	// enqueueStopped: the transport stopped; msg entered no queue.
+	enqueueStopped enqueueResult = iota
+	// enqueueFull: the target's queue was full; msg was dropped.
+	enqueueFull
+	// enqueued: msg entered exactly one send queue, which a worker drains.
+	enqueued
+)
+
+// tryEnqueue offers msg to addr's send queue without blocking and invokes no
+// callback, so a caller may hold a lock across it. Heartbeats go to the
+// priority channel so they are never blocked behind a backlog of data
+// messages.
+//
+// The offer is atomic with retirement: it runs under sendQueuesMu (read),
+// while a queue is closed (retireSendQueue, the worker's idle prune) only
+// under that lock (write), so a message enters a queue only while it is open
+// and enters exactly one queue. A queue found closed is replaced by a fresh
+// one before the message is offered. An idle prune checks that the channels
+// are empty under the same lock, so a message that entered a queue is always
+// drained by its worker.
+func (t *QUICTransport) tryEnqueue(addr string, msg proto.Message) (*sendQueue, enqueueResult) {
+	hb := isHeartbeatMessage(msg.Type)
+	for {
+		sq := t.getOrCreateSendQueue(addr)
+		if sq == nil {
+			return nil, enqueueStopped
+		}
+		if t.enqueueRaceHook != nil {
+			t.enqueueRaceHook(addr)
+		}
+		ch := sq.ch
+		if hb {
+			ch = sq.hbCh
+		}
+		t.sendQueuesMu.RLock()
+		if sq.closed.Load() {
+			// Retired or pruned since it was resolved: take a fresh queue.
+			t.sendQueuesMu.RUnlock()
+			continue
+		}
+		select {
+		case ch <- msg:
+			t.sendQueuesMu.RUnlock()
+			return sq, enqueued
+		default:
+			t.sendQueuesMu.RUnlock()
+			return nil, enqueueFull
+		}
+	}
+}
+
+// noteQueueFull reports a message dropped on a full send queue. Raft
+// retransmits it on the next heartbeat or replicate cycle.
+func (t *QUICTransport) noteQueueFull(addr string, msg proto.Message, debugOn bool) {
+	if debugOn {
+		// Debug level: backpressure can be high-frequency under load.
+		if isHeartbeatMessage(msg.Type) {
+			slog.Debug("heartbeat queue backpressure",
+				"target", addr,
+				"shard", msg.ShardID,
+				"msg_type", proto.MessageTypeName(msg.Type),
+			)
+		} else {
+			slog.Debug("send queue backpressure",
+				"target", addr,
+				"shard", msg.ShardID,
+				"msg_type", proto.MessageTypeName(msg.Type),
+				"queue_cap", defaultSendQueueLen,
+			)
+		}
+	}
+	if t.metrics != nil {
+		t.metrics.IncMessagesDropped(msg.ShardID, msg.To, dropReasonQueueFull)
+	}
 }
 
 // getOrCreateSendQueue returns the send queue for the given target address,
