@@ -239,19 +239,30 @@ type BarrierConfig struct {
 	// The sealed blob's metadata is authenticated (SealedRootKey.StateMAC) but
 	// authentication cannot detect REPLAY: an attacker with write access to the
 	// persisted state can restore an OLDER, genuinely-MACed copy of the same
-	// blob, which resurrects a retired epoch's DEK together with a fresh
-	// invocation counter and an empty nonce tracker — two independent
-	// random-nonce sequences under one key, exactly what the invocation cap
-	// exists to prevent. Only state the attacker cannot roll back in the same
-	// step can detect that, and the barrier holds none: the embedder does.
+	// blob. Loading it grants no write budget for the epoch it names. With the
+	// default counter, Unseal rotates from that epoch to its successor (or, with
+	// no StatePersister, refuses encryption), and the successor's DEK is a pure
+	// function of the restored blob: the very key this barrier already used
+	// before the rollback, now counted again from zero with an empty nonce
+	// tracker — two independent random-nonce sequences under one key, exactly
+	// what the invocation cap exists to prevent. With an injected
+	// InvocationCounter the barrier instead trusts the counter's restored count,
+	// so replay is bounded only if that counter cannot be rolled back with the
+	// blob; with counting disabled there is no bound at all. Only state the
+	// attacker cannot roll back in the same step can detect a replay, and the
+	// barrier holds none: the embedder does.
 	//
 	// Set it to the barrier's current epoch, read from a record the attacker
-	// cannot roll back in the same step (kept apart from the persisted state),
-	// and raise it after every rotation. It is NOT the engine's global
-	// safe-purge floor / minimum live epoch: that is the OLDEST epoch retained
-	// data still needs, the value for PurgeEpochsBefore, and a floor that lags
-	// the current epoch accepts every sealed state at or above it. Zero disables
-	// the check, which is the historical behavior.
+	// cannot roll back in the same step (kept apart from the persisted state).
+	// The StatePersister must durably advance that record to the new epoch
+	// before it returns: the barrier installs a rotated epoch, and writes under
+	// it begin, only after the persister succeeds, so a record advanced later
+	// leaves a window in which a rollback to the previous blob still passes the
+	// floor. It is NOT the engine's global safe-purge floor / minimum live
+	// epoch: that is the OLDEST epoch retained data still needs, the value for
+	// PurgeEpochsBefore, and a floor that lags the current epoch accepts every
+	// retired sealed state at or above it while older WAL segments stay live.
+	// Zero disables the check, which is the historical behavior.
 	//
 	// SCOPE — this is a floor against REPLAY, and replay only. The other route
 	// to a duplicated DEK — two live barriers loading the SAME current blob —
