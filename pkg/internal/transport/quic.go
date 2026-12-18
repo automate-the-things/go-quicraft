@@ -1366,6 +1366,17 @@ func netFaultHeld(fifo []netFaultCopy) int {
 	return n
 }
 
+// netFaultCarry appends the identity carrier to mb's messages in an
+// integration build and returns the batch's payload size with it; in a
+// normal build it returns payloadSize and leaves mb alone.
+func (t *QUICTransport) netFaultCarry(mb *proto.MessageBatch, target string, payloadSize int) int {
+	if !netFaultEnabled || t.netFault == nil {
+		return payloadSize
+	}
+	mb.Requests = t.netFault.carry(target, mb.Requests)
+	return mb.Size()
+}
+
 // netFaultCarrierHint marks the carrier message (with ShardID
 // math.MaxUint64, which no shard uses).
 const netFaultCarrierHint = 0x6e65746661756c74
@@ -2067,11 +2078,7 @@ func (t *QUICTransport) sendFrame(target, want string, msgs []proto.Message, pay
 		Requests:      msgs,
 	}
 
-	sz := payloadSize
-	if netFaultEnabled && t.netFault != nil {
-		mb.Requests = t.netFault.carry(target, msgs)
-		sz = mb.Size()
-	}
+	sz := t.netFaultCarry(&mb, target, payloadSize)
 	bufPtr := t.getBuf(sz + FrameHeaderSize)
 	buf := (*bufPtr)[:sz+FrameHeaderSize]
 
