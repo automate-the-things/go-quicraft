@@ -239,10 +239,11 @@ type BarrierConfig struct {
 	// The sealed blob's metadata is authenticated (SealedRootKey.StateMAC) but
 	// authentication cannot detect REPLAY: an attacker with write access to the
 	// persisted state can restore an OLDER, genuinely-MACed copy of the same
-	// blob, which resurrects a retired epoch's DEK together with a fresh
-	// invocation counter and an empty nonce tracker — two independent
-	// random-nonce sequences under one key, exactly what the invocation cap
-	// exists to prevent. Only state the attacker cannot roll back in the same
+	// blob. The restart rotation then moves to the epoch after the replayed
+	// one, whose DEK is derived from the same root key and salt and so is the
+	// DEK that epoch already spent, with a fresh invocation counter and an empty
+	// nonce tracker — two independent random-nonce sequences under one key,
+	// exactly what the invocation cap exists to prevent. Only state the attacker cannot roll back in the same
 	// step can detect that, and the barrier holds none: the embedder does.
 	//
 	// Set it to the barrier's current epoch, read from a record the attacker
