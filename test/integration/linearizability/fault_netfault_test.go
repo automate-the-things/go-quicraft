@@ -149,12 +149,13 @@ func requireInstalled(t *testing.T) {
 	}
 }
 
-// logInversions logs, for every directed link among replicas 1..n, how many
-// messages the receiver first received after a distinct one sent later on
-// that link, judged at the receiver and not from the send queue. Read it while
-// the plans stand, so the inversions fall within the fault window. A total of
-// zero is logged, not failed: that evidence assertion moved to #1629.
-func logInversions(t *testing.T, n uint64) {
+// requireInversions logs, for every directed link among replicas 1..n, how
+// many messages the receiver first received after a distinct one sent later
+// on that link, judged at the receiver and not from the send queue, and fails
+// when no link saw one: the jitter must have reordered live traffic. Call it
+// while the plans stand, before the heal clears them, so the inversions fall
+// within the faulted workload.
+func requireInversions(t *testing.T, n uint64) {
 	t.Helper()
 	var total uint64
 	for from := uint64(1); from <= n; from++ {
@@ -167,7 +168,10 @@ func logInversions(t *testing.T, n uint64) {
 			total += inv
 		}
 	}
-	t.Logf("#1629: %d messages first received out of send order on links among replicas 1..%d", total, n)
+	t.Logf("%d messages first received out of send order on links among replicas 1..%d", total, n)
+	if total == 0 {
+		t.Errorf("no message on a link among replicas 1..%d was first received out of send order: the reorder fault did not happen", n)
+	}
 }
 
 // linkFaultKind is what a case put on its links besides any partition.
@@ -244,11 +248,27 @@ func readShardApplied(c *testCluster, idx int, shardID uint64) (uint64, error) {
 // highest start number of a recovery that succeeded, so a case can tell a
 // recovery that began after a point (its start number is above started read
 // at that point) from one that began earlier and finished late.
+//
+// A recovery also stamps the number of snapshot streams the transport had
+// started to its replica as it began; streamOK holds the highest stamp of a
+// recovery that succeeded. A case that takes SnapshotStreams as a baseline
+// while the replica is cut off (no stream can start then) can so tell a
+// recovery that began after a stream the rejoin started from one of a
+// snapshot received before the cut and recovered late.
 type recoveryCounter struct {
+	replica uint64
 	started atomic.Uint64
 	lastOK  atomic.Uint64
 	// ended counts the recoveries that returned, whatever their result.
-	ended atomic.Uint64
+	ended    atomic.Uint64
+	streamOK atomic.Uint64
+}
+
+// recoveredAfterStream reports whether a recovery that began after the
+// transport had started more than streams snapshot streams to the replica
+// succeeded.
+func (c *recoveryCounter) recoveredAfterStream(streams uint64) bool {
+	return c.streamOK.Load() > streams
 }
 
 // idle reports whether every recovery that began has returned.
@@ -288,14 +308,22 @@ type recoveryCountingSM struct {
 	recoveries *recoveryCounter
 }
 
-// RecoverFromSnapshot numbers the recovery as it starts, recovers the wrapped
-// machine and records a success under that number.
+// RecoverFromSnapshot numbers the recovery and stamps it with the snapshot
+// streams started to its replica as it starts, recovers the wrapped machine
+// and records a success under that number and stamp.
 func (r *recoveryCountingSM) RecoverFromSnapshot(ctx context.Context, rd io.Reader, stopper <-chan struct{}) error {
+	stamp := netfault.SnapshotStreams(r.recoveries.replica)
 	n := r.recoveries.begin()
 	defer r.recoveries.ended.Add(1)
 	err := r.kvStateMachine.RecoverFromSnapshot(ctx, rd, stopper)
 	if err == nil {
 		r.recoveries.succeeded(n)
+		for {
+			cur := r.recoveries.streamOK.Load()
+			if stamp <= cur || r.recoveries.streamOK.CompareAndSwap(cur, stamp) {
+				break
+			}
+		}
 	}
 	return err
 }
@@ -324,7 +352,7 @@ func startCountingShard(t *testing.T, c *testCluster, shardID uint64) []*recover
 		replicaID := uint64(i + 1)
 		inner, tracker := kvCreateFunc()
 		trackers[i] = tracker
-		counts[i] = new(recoveryCounter)
+		counts[i] = &recoveryCounter{replica: replicaID}
 		n := counts[i]
 		createFn := func(sid, rid uint64) interface{} {
 			return &recoveryCountingSM{kvStateMachine: inner(sid, rid).(*kvStateMachine), recoveries: n}
@@ -366,7 +394,8 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		nodes := len(c.hosts)
 		c.hostsMu.RUnlock()
 		rest := otherNodes(nodes, []int{idx})
-		dropped := netfault.Injected().Partitioned
+		dropped := cutDrops([]int{idx}, rest)
+		begun := recoveries.mark()
 		netfault.Isolate(replica)
 		requireInstalled(t)
 		requireCut(t, shardID, []int{idx}, rest)
@@ -384,9 +413,9 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		}
 		// The window closes before the rejoin starts.
 		end()
-		roundDropped := netfault.Injected().Partitioned - dropped
+		roundDropped := cutDrops([]int{idx}, rest) - dropped
 		if roundDropped == 0 {
-			t.Fatalf("round %d: the isolation of node[%d] dropped no message", round, idx)
+			t.Fatalf("round %d: the isolation of node[%d] dropped no message on its own links", round, idx)
 		}
 		caughtUp := func() bool {
 			l := c.findLeader(shardID)
@@ -410,6 +439,12 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		// be taken for a transfer the rejoin started. The transport stops a
 		// stream at the first chunk after the cut, so none is received now.
 		waitForCondition(t, 60*time.Second, "no snapshot recovery in flight on the cut node", recoveries.idle)
+		// A recovery that began during the cut is of a snapshot received
+		// before it: it is told apart here and never credited below, as
+		// its stamp is at or below the stream baseline.
+		if during := recoveries.mark() - begun; during > 0 {
+			t.Logf("round %d: %d snapshot recoveries began on node[%d] during its isolation, from snapshots received before it", round, during, idx)
+		}
 		// Both baselines are taken while the node is still cut off: the
 		// transport refuses a snapshot stream to a cut node before it counts
 		// one, so only a transfer the rejoin started is above them.
@@ -423,7 +458,10 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 			round, idx, time.Since(start), atEnd, roundDropped, streams)
 
 		transferred := func() bool {
-			return netfault.SnapshotStreams(replica) > streams && recoveries.recoveredSince(before)
+			// A recovery that began after a stream the rejoin started: a
+			// snapshot received before the cut and recovered late carries a
+			// stamp at or below streams.
+			return recoveries.recoveredSince(before) && recoveries.recoveredAfterStream(streams)
 		}
 		waitForCondition(t, 60*time.Second, "isolated follower recovers from a snapshot or catches up", func() bool {
 			return transferred() || caughtUp()
@@ -979,6 +1017,20 @@ func requireCut(t *testing.T, shardID uint64, cut, rest []int) {
 	}
 }
 
+// cutDrops returns the messages the partition dropped on the edges between
+// cut and rest, both directions, over the life of the process. Random loss
+// and drops on any other edge are not in it, so the rise across a cut window
+// is the cut's own evidence.
+func cutDrops(cut, rest []int) uint64 {
+	var n uint64
+	for _, a := range replicas(cut) {
+		for _, b := range replicas(rest) {
+			n += netfault.CutDropped(a, b) + netfault.CutDropped(b, a)
+		}
+	}
+	return n
+}
+
 // holdCut keeps the installed cut between cut and rest in place at least hold
 // and until rest, which holds a quorum, has applied cutMargin entries past
 // everything applied anywhere when it was called; it then waits cutCatchUp and
@@ -1008,7 +1060,7 @@ func holdCut(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold
 	t.Helper()
 	requireCut(t, shardID, cut, rest)
 	start := time.Now()
-	dropped := netfault.Injected().Partitioned
+	dropped := cutDrops(cut, rest)
 	var base uint64
 	for _, i := range append(append([]int(nil), cut...), rest...) {
 		base = max(base, shardApplied(c, i, shardID))
@@ -1031,8 +1083,8 @@ func holdCut(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold
 				i, a, reached, base)
 		}
 	}
-	if got := netfault.Injected().Partitioned; got == dropped {
-		t.Fatalf("the cut dropped no message while it stood")
+	if got := cutDrops(cut, rest); got == dropped {
+		t.Fatalf("the cut dropped no message on its own edges while it stood")
 	}
 	t.Logf("cut %v | %v held %v: quorum side reached %d from %d", replicas(cut), replicas(rest), time.Since(start), reached, base)
 }
@@ -1166,7 +1218,7 @@ func TestFaults_Partitions(t *testing.T) {
 			to := otherNodes(numNodes, []int{leader})[ph.to]
 			from, toR := uint64(leader+1), uint64(to+1)
 			t.Logf("phase %d: block link %d->%d for %v", p, from, toR, ph.hold)
-			dropped := netfault.Injected().Partitioned
+			dropped := netfault.CutDropped(from, toR)
 			netfault.BlockLink(from, toR)
 			requireInstalled(t)
 			end := w.phase(fmt.Sprintf("%d: block link %d->%d", p, from, toR), nil, []int{to})
@@ -1174,7 +1226,7 @@ func TestFaults_Partitions(t *testing.T) {
 				t.Fatalf("link %d->%d is not blocked", from, toR)
 			}
 			sleepFor(ph.hold)
-			if netfault.Injected().Partitioned == dropped {
+			if netfault.CutDropped(from, toR) == dropped {
 				t.Fatalf("netfault dropped no message on the blocked link %d->%d", from, toR)
 			}
 			end()
@@ -1213,7 +1265,7 @@ func TestFaults_LossDelayReorder(t *testing.T) {
 	// The plans stay on every link until the observation window, so the
 	// inversions are read while they stand: stop clears them.
 	sleepFor(testDur - faultObserveWindow)
-	logInversions(t, numNodes)
+	requireInversions(t, numNodes)
 	w.stop(testDur, lossyLinks)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur))
 }
@@ -1434,7 +1486,7 @@ func TestFaults_AllAtOnce(t *testing.T) {
 
 	// The link jitter must have reordered what a receiver got, as in
 	// TestFaults_LossDelayReorder; numNodes+1 counts the added node.
-	logInversions(t, numNodes+1)
+	requireInversions(t, numNodes+1)
 	w.stop(testDur, lossyLinks)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/4))
 }
