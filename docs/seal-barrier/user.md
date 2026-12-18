@@ -348,6 +348,17 @@ restart the floor stays where the record holds it until the next `Rotate`; and
 the `StatePersister` can be handed an epoch that unseal has not verified, so it
 must not raise the record from what it receives.
 
+`Rotate`'s return, and the epoch in the host's `key rotation completed` line,
+are values to raise the record to only on a software barrier whose state
+`Initialize` created or an `Unseal` verified, and that `SetSealedRootKey` has
+not reloaded since. `SetSealedRootKey` on an unsealed barrier adopts the blob's
+epoch without verifying its `StateMAC`, and the next `Rotate` names that
+epoch's successor and stamps a valid MAC over it. After such a live reload,
+`Seal` and `Unseal` the barrier again, which verifies the loaded state, before
+raising the record from a `Rotate`. Under `NoneStrategy`, `Unseal` verifies no
+`StateMAC` and `Rotate` refuses the barrier (`ErrHardwareMode`), so neither is
+a source for the record.
+
 It must be set on the config before `NewBarrier`, so a real deployment reads
 the protected current epoch first and constructs the barrier afterwards.
 

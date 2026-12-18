@@ -203,7 +203,15 @@ breached, so they are listed here:
   unseals, and the epoch it reports derives from that blob.
   Known limit: the `StatePersister` can be handed an epoch that unseal has not
   verified, so it must not raise the record from what it receives (tracked in
-  #1659). Do not set it from an epoch that live WAL segments or retained
+  #1659). `Rotate`'s return is that value only on a software barrier whose
+  state `Initialize` created or an `Unseal` verified, and that
+  `SetSealedRootKey` has not reloaded since: `SetSealedRootKey` on an unsealed
+  barrier adopts the blob's epoch without verifying its `StateMAC`, and the next
+  `Rotate` names that epoch's successor and stamps a valid MAC over it. After
+  such a live reload, `Seal` and `Unseal` the barrier again before raising the
+  record from a `Rotate`. Under `NoneStrategy`, `Unseal` verifies no `StateMAC`
+  and `Rotate` refuses the barrier, so neither is a source for the record.
+  Do not set it from an epoch that live WAL segments or retained
   snapshots reference: that lags the current epoch and accepts every replayed
   state at or above it. The sealed blob's metadata is authenticated, but a MAC
   cannot detect replay of an older authentic copy.

@@ -272,6 +272,15 @@ type BarrierConfig struct {
 	// holds it until the next Rotate; and the StatePersister can be handed an
 	// epoch that Unseal has not verified, so it must not raise the record from
 	// what it receives.
+	// Rotate's return is the value to raise the record to only on a software
+	// barrier whose state Initialize created or an Unseal verified, and that
+	// SetSealedRootKey has not reloaded since: SetSealedRootKey on an unsealed
+	// barrier adopts the blob's epoch without verifying its StateMAC, and the
+	// next Rotate names that epoch's successor and stamps a valid MAC over it.
+	// After such a live reload, Seal and Unseal the barrier again, which
+	// verifies the loaded state, before raising the record from a Rotate. Under
+	// NoneStrategy, Unseal verifies no StateMAC and Rotate refuses the barrier
+	// (ErrHardwareMode), so neither is a source for the record.
 	// It is NOT the engine's global safe-purge floor / minimum live
 	// epoch: that is the OLDEST epoch retained data still needs, the value for
 	// PurgeEpochsBefore, and a floor that lags the current epoch accepts every

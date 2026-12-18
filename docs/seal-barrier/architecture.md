@@ -340,7 +340,15 @@ already holds. Known limit (tracked in #1659): the barrier cannot tell an
 honest restart from a replay at or above the floor, so after a restart the
 floor stays where the record holds it until the next `Rotate`; and the
 `StatePersister` can be handed an epoch that unseal has not verified, so it
-must not raise the record from what it receives. Do not derive it from the epochs live WAL
+must not raise the record from what it receives. `Rotate`'s return is the
+value to raise the record to only on a software barrier whose state
+`Initialize` created or an `Unseal` verified, and that `SetSealedRootKey` has
+not reloaded since: `SetSealedRootKey` on an unsealed barrier adopts the blob's
+epoch without `verifySealedStateMAC`, and `rotateLocked` then restamps a valid
+MAC over that epoch's successor. After such a live reload, `Seal` and `Unseal`
+again before raising the record from a `Rotate`. Under `NoneStrategy`, `Unseal`
+verifies no `StateMAC` and `rotateLocked` refuses the barrier with
+`ErrHardwareMode`, so neither is a source for the record. Do not derive it from the epochs live WAL
 segments or retained snapshots reference, such as the engine's global
 safe-purge floor: that is the value for `PurgeEpochsBefore`, it lags the current
 epoch, and every replayed sealed state at or above it is accepted.
