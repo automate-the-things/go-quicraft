@@ -1158,7 +1158,6 @@ func TestBarrier_VerifiedEpochHook_UnsealFailsAfterAuthentication(t *testing.T) 
 	})
 }
 
-
 // TestBarrier_UnsealFailedClaimKeepsVerifiedFloor covers #1702: an Unseal that
 // authenticates the blob and then fails to persist its load-generation claim
 // leaves the barrier sealed, but the epoch its root key verified is still the
