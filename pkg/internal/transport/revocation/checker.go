@@ -337,14 +337,19 @@ type Checker struct {
 	issuerMu sync.Mutex
 	// reloadMu serializes whole reloads, file reads included, so a reload
 	// never commits over a later one. Only ReloadCRLs takes it.
-	reloadMu       sync.Mutex
-	cfg            Config
-	httpClient     *http.Client
-	started        atomic.Bool
-	stopped        atomic.Bool
-	stopC          chan struct{}
-	shutdownCtx    context.Context
-	shutdownCancel context.CancelFunc
+	reloadMu sync.Mutex
+	// crlSignatureChecked, when set by a test before the reload it observes
+	// begins, runs after the early check of each CRL of a file. It is per
+	// checker, so a periodic reload of another checker never runs it, and
+	// nil in production.
+	crlSignatureChecked func()
+	cfg                 Config
+	httpClient          *http.Client
+	started             atomic.Bool
+	stopped             atomic.Bool
+	stopC               chan struct{}
+	shutdownCtx         context.Context
+	shutdownCancel      context.CancelFunc
 }
 
 // NewChecker creates a new revocation checker. The issuers are the CA
@@ -906,10 +911,6 @@ func (c *Checker) readCRLFiles(fail func(error)) ([]crlFile, map[string][32]byte
 	return files, hashes
 }
 
-// crlSignatureCheckedHook, when set by a test, runs after the early check
-// of each CRL of a file.
-var crlSignatureCheckedHook func(c *Checker)
-
 // checkCRLSignatures reports a CRLSignatureError when no issuer
 // certificate is configured or when a CRL of the file at path verifies
 // against none of them. Under enforcement the set is marked stale at the
@@ -945,8 +946,8 @@ func (c *Checker) checkCRLSignatures(path string, crls []*x509.RevocationList) e
 		} else if !containsCert(c.pendingSigners, issuer) {
 			c.pendingSigners = append(c.pendingSigners, issuer)
 		}
-		if crlSignatureCheckedHook != nil {
-			crlSignatureCheckedHook(c)
+		if c.crlSignatureChecked != nil {
+			c.crlSignatureChecked()
 		}
 	}
 	return err
