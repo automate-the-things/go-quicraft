@@ -935,6 +935,25 @@ func (w *faultWorkload) window(p faultPhase, kept map[int]bool) (served, attempt
 	return served, attempts
 }
 
+// servedWithin counts the writes and reads called after begin that returned
+// a determinate result by end. It lives beside its only caller,
+// faultWorkload.window, so both carry the quicraft_netfault build tag.
+func servedWithin(r *opRecorder, begin, end int64) (writes, reads int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, op := range r.ops {
+		if op.callSeq <= begin || !op.determinate || op.endSeq == 0 || op.endSeq > end {
+			continue
+		}
+		if op.input.Op == "get" {
+			reads++
+		} else {
+			writes++
+		}
+	}
+	return writes, reads
+}
+
 // containsNode reports whether idx is in nodes.
 func containsNode(nodes []int, idx int) bool {
 	for _, n := range nodes {
