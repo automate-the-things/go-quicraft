@@ -197,7 +197,7 @@ workers, so a large save or recovery cannot stall step, commit or apply.
 | `*ImportDataDirMismatchError` | `WithImportDataDir` names a directory that is not this replica's | yes |
 | `*ImportLayoutUnknownError` | the on-disk layout cannot be determined | yes |
 | `*ImportMembershipInvalidError` | the membership or identities supplied are unusable | yes |
-| `*ImportRestartFromOneReplicaError` | a new member list names more than the importing replica, or its log reaches past the snapshot | yes |
+| `*ImportMembershipUnsafeError` | a new member list names more than the importing replica, or its log reaches past the snapshot | yes |
 | `*ReplicaRetiredError` (`ErrReplicaRetired`) | the target replica ID was retired by `RemoveData` | yes |
 | `engine.ErrScratchNotUnlinked` | a decrypt scratch could not be unlinked; recovery or send is retried later | yes |
 
