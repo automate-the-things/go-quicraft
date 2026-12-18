@@ -1019,3 +1019,76 @@ func TestBarrier_DelegatedUnsealAdoptsVerifiedGeneration(t *testing.T) {
 		t.Fatalf("loadGeneration after a delegated Unseal = %d, want the verified %d", got, blob.LoadGeneration)
 	}
 }
+
+// TestBarrier_StampSealedStateMAC_EpochBoundAndHook covers row S3. Stamping
+// authenticates whatever Epoch the caller's blob names, so StampSealedStateMAC
+// refuses one below the epoch this barrier has verified (a stamped rollback),
+// and StampSealedStateMACWithRootKey refuses epoch 0. A stamped blob reaches
+// VerifiedEpochHook only through a later Unseal, never through the stamp.
+func TestBarrier_StampSealedStateMAC_EpochBoundAndHook(t *testing.T) {
+	ctx := context.Background()
+	s := testStrategy(t)
+	defer s.Close()
+
+	rec := &verifiedEpochRecorder{}
+	b := MustNewBarrier(verifiedEpochCountingOffConfig(rec))
+	if err := b.Initialize(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	for range 2 {
+		if _, err := b.Rotate(ctx); err != nil {
+			t.Fatalf("Rotate failed: %v", err)
+		}
+	}
+	current := cloneSealedRootKey(b.SealedRootKeyData())
+	if current.Epoch != 3 {
+		t.Fatalf("epoch after two rotations = %d, want 3", current.Epoch)
+	}
+
+	stale := cloneSealedRootKey(current)
+	stale.Epoch = 1
+	stale.KnownEpochs = []uint64{1}
+	stale.StateMAC = nil
+	if err := b.StampSealedStateMAC(ctx, stale); !errors.Is(err, ErrSealedEpochRollback) {
+		t.Fatalf("StampSealedStateMAC(epoch 1) on an epoch-3 barrier = %v, want ErrSealedEpochRollback", err)
+	}
+	if len(stale.StateMAC) != 0 {
+		t.Fatal("a refused stamp left a StateMAC on the blob")
+	}
+
+	rootKey, err := b.RootKey(ctx)
+	if err != nil {
+		t.Fatalf("RootKey failed: %v", err)
+	}
+	zero := cloneSealedRootKey(current)
+	zero.Epoch = 0
+	zero.StateMAC = nil
+	if err := StampSealedStateMACWithRootKey(rootKey, b.config.DeploymentID, zero); !errors.Is(err, ErrInvalidSealedEpoch) {
+		t.Fatalf("StampSealedStateMACWithRootKey(epoch 0) = %v, want ErrInvalidSealedEpoch", err)
+	}
+
+	before := slices.Clone(rec.verified)
+	rewrapped := cloneSealedRootKey(current)
+	rewrapped.StateMAC = nil
+	if err := b.StampSealedStateMAC(ctx, rewrapped); err != nil {
+		t.Fatalf("StampSealedStateMAC(current epoch) failed: %v", err)
+	}
+	if !slices.Equal(rec.verified, before) {
+		t.Fatalf("VerifiedEpochHook saw %v after a stamp, want it unchanged at %v", rec.verified, before)
+	}
+
+	later := &verifiedEpochRecorder{}
+	fresh := MustNewBarrier(verifiedEpochCountingOffConfig(later))
+	if err := fresh.SetSealedRootKey(rewrapped); err != nil {
+		t.Fatalf("SetSealedRootKey(stamped) failed: %v", err)
+	}
+	if len(later.verified) != 0 {
+		t.Fatalf("VerifiedEpochHook saw %v on reload, want nothing before Unseal", later.verified)
+	}
+	if err := fresh.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Unseal(stamped) failed: %v", err)
+	}
+	if !slices.Equal(later.verified, []uint64{current.Epoch}) {
+		t.Fatalf("VerifiedEpochHook saw %v after Unseal of the stamped blob, want [%d]", later.verified, current.Epoch)
+	}
+}
