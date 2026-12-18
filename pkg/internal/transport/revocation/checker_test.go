@@ -2641,3 +2641,44 @@ func TestReloadCRLs_EarlyCheckRecordsSignersAfterAnUnknownOne(t *testing.T) {
 		}
 	}
 }
+
+// TestReloadCRLs_EarlyCheckMarksStaleAtFirstUnknownSigner loads a file
+// whose first CRL no configured issuer signed and whose second the
+// configured CA did. Under enforcement the set must stop being current as
+// soon as the first CRL fails its early check, before the second is
+// verified: a concurrent check must not take the previous set as current
+// while the rest of the file is checked.
+func TestReloadCRLs_EarlyCheckMarksStaleAtFirstUnknownSigner(t *testing.T) {
+	ca := newTestCA(t)
+	foreign := newTestCA(t)
+	files := map[string][]byte{"a.crl": ca.createCRL(t, 51)}
+	c := NewChecker(Config{
+		Mode:        ModeCRL,
+		CRLPaths:    []string{"a.crl"},
+		ReadCRLFile: func(path string) ([]byte, error) { return files[path], nil },
+	}, ca.cert)
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("initial ReloadCRLs = %v, want nil", err)
+	}
+	if !crlCurrentNow(c) {
+		t.Fatal("the set is not current after a successful load")
+	}
+
+	var currentAfter []bool
+	crlSignatureCheckedHook = func(c *Checker) { currentAfter = append(currentAfter, crlCurrentNow(c)) }
+	t.Cleanup(func() { crlSignatureCheckedHook = nil })
+	files["a.crl"] = append(foreign.createCRL(t, 52), ca.createCRL(t, 53)...)
+
+	if err := c.ReloadCRLs(); err == nil {
+		t.Fatal("ReloadCRLs with a CRL no configured issuer signed = nil, want an error")
+	}
+	if len(currentAfter) != 2 {
+		t.Fatalf("early check ran on %d CRLs, want 2", len(currentAfter))
+	}
+	if currentAfter[0] {
+		t.Fatal("the set was still current after the first CRL failed its early check")
+	}
+	if crlCurrentNow(c) {
+		t.Fatal("the set is current after a failed reload")
+	}
+}

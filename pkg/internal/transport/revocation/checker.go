@@ -900,17 +900,22 @@ func (c *Checker) readCRLFiles(fail func(error)) ([]crlFile, map[string][32]byte
 		// reload: an issuer update during a later read can add the
 		// signer, and acceptCRL decides under issuerMu, against the
 		// issuers the reload commits with, whether the CRL is refused.
-		if c.checkCRLSignatures(path, crls) != nil && c.cfg.enforcing() {
-			c.markCRLStale()
-		}
+		_ = c.checkCRLSignatures(path, crls)
 		files = append(files, crlFile{path: path, hash: hash, crls: crls})
 	}
 	return files, hashes
 }
 
+// crlSignatureCheckedHook, when set by a test, runs after the early check
+// of each CRL of a file.
+var crlSignatureCheckedHook func(c *Checker)
+
 // checkCRLSignatures reports a CRLSignatureError when no issuer
 // certificate is configured or when a CRL of the file at path verifies
-// against none of them. The issuer sets are read atomically, and each
+// against none of them. Under enforcement the set is marked stale at the
+// first failure, before any later CRL of the file is verified: a
+// concurrent check must not take the previous set as current meanwhile.
+// The final check of a successful reload restores it. The issuer sets are read atomically, and each
 // issuer a CRL of the file verified against, before or after one that
 // verifies against none, is recorded in pendingSigners under the same
 // pendingMu hold, so the sweep keeps it until the reload's final check.
@@ -919,6 +924,9 @@ func (c *Checker) checkCRLSignatures(path string, crls []*x509.RevocationList) e
 	defer c.pendingMu.Unlock()
 	sets := c.issuerSnapshot()
 	if sets.empty() {
+		if c.cfg.enforcing() {
+			c.markCRLStale()
+		}
 		return &CRLSignatureError{Path: path, Err: ErrNoIssuerCertificate}
 	}
 	// Every CRL of the file is checked, even after one whose signer is
@@ -930,11 +938,15 @@ func (c *Checker) checkCRLSignatures(path string, crls []*x509.RevocationList) e
 		if issuer == nil {
 			if err == nil {
 				err = &CRLSignatureError{Path: path, Err: ErrCRLSignature}
+				if c.cfg.enforcing() {
+					c.markCRLStale()
+				}
 			}
-			continue
-		}
-		if !containsCert(c.pendingSigners, issuer) {
+		} else if !containsCert(c.pendingSigners, issuer) {
 			c.pendingSigners = append(c.pendingSigners, issuer)
+		}
+		if crlSignatureCheckedHook != nil {
+			crlSignatureCheckedHook(c)
 		}
 	}
 	return err
