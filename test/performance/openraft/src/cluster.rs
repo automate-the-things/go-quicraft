@@ -335,8 +335,50 @@ fn election_budget_spent(start_term: u64, views: &[NodeView]) -> bool {
     term.saturating_sub(start_term) > ELECTION_TERM_BUDGET
 }
 
+/// Why a leader wait gave up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitFailure {
+    /// The cluster spent [`ELECTION_TERM_BUDGET`] terms without the condition.
+    TermBudget,
+    /// No outcome before the hang guard: the terms did not progress enough.
+    HangGuard,
+}
+
+/// The polling loop behind [`wait_for_views`]: observe the views every
+/// [`LEADER_POLL_INTERVAL`] until `check` holds and return its result.
+/// `start_term` is fixed by the first observation; the wait fails with
+/// [`WaitFailure::TermBudget`] once the views are more than
+/// [`ELECTION_TERM_BUDGET`] terms past it, and with
+/// [`WaitFailure::HangGuard`] when `hang_guard` elapses first. Either failure
+/// carries the last views seen. `observe` is a parameter so the tests drive
+/// this loop with scripted term sequences (#1647).
+async fn poll_views<T>(
+    mut observe: impl FnMut() -> Vec<NodeView>,
+    check: impl Fn(&[NodeView]) -> Option<T>,
+    hang_guard: Duration,
+) -> Result<T, (WaitFailure, Vec<NodeView>)> {
+    let start_term = observe().iter().map(|v| v.1).max().unwrap_or(0);
+    let fut = async {
+        loop {
+            let views = observe();
+            if let Some(found) = check(views.as_slice()) {
+                return Ok(found);
+            }
+            if election_budget_spent(start_term, &views) {
+                return Err((WaitFailure::TermBudget, views));
+            }
+            tokio::time::sleep(LEADER_POLL_INTERVAL).await;
+        }
+    };
+    let outcome = timeout(hang_guard, fut).await;
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(_) => Err((WaitFailure::HangGuard, observe())),
+    }
+}
+
 /// Poll every [`LEADER_POLL_INTERVAL`] until `check` holds on the nodes'
-/// views and return its result. Fails when the cluster spends
+/// views and return its result. Panics when the cluster spends
 /// [`ELECTION_TERM_BUDGET`] terms without it, or at the
 /// [`ELECTION_HANG_GUARD`] when nothing progresses at all.
 async fn wait_for_views<T>(
@@ -344,27 +386,14 @@ async fn wait_for_views<T>(
     what: &str,
     check: impl Fn(&[NodeView]) -> Option<T>,
 ) -> T {
-    let start_term = node_views(nodes).iter().map(|v| v.1).max().unwrap_or(0);
-    let fut = async {
-        loop {
-            let views = node_views(nodes);
-            if let Some(found) = check(views.as_slice()) {
-                return found;
-            }
-            if election_budget_spent(start_term, &views) {
-                panic!(
-                    "{what}: not reached after {ELECTION_TERM_BUDGET} terms of elections (views {views:?})"
-                );
-            }
-            tokio::time::sleep(LEADER_POLL_INTERVAL).await;
-        }
-    };
-    match timeout(ELECTION_HANG_GUARD, fut).await {
+    match poll_views(|| node_views(nodes), check, ELECTION_HANG_GUARD).await {
         Ok(found) => found,
-        Err(_) => panic!(
-            "{what}: not reached within the {}s hang guard (views {:?})",
+        Err((WaitFailure::TermBudget, views)) => panic!(
+            "{what}: not reached after {ELECTION_TERM_BUDGET} terms of elections (views {views:?})"
+        ),
+        Err((WaitFailure::HangGuard, views)) => panic!(
+            "{what}: not reached within the {}s hang guard (views {views:?})",
             ELECTION_HANG_GUARD.as_secs(),
-            node_views(nodes),
         ),
     }
 }
@@ -438,6 +467,81 @@ mod tests {
         assert!(election_budget_spent(5, &at(6 + ELECTION_TERM_BUDGET)));
         // A start term above every view (no progress) is never spent.
         assert!(!election_budget_spent(9, &at(1)));
+    }
+
+    /// A scripted view source for [`poll_views`]: observation k (0-based, the
+    /// first fixes `start_term`) returns `script(k)`, and `polls` counts them.
+    fn scripted<'a>(
+        polls: &'a std::cell::Cell<u64>,
+        script: impl Fn(u64) -> Vec<NodeView> + 'a,
+    ) -> impl FnMut() -> Vec<NodeView> + 'a {
+        move || {
+            let k = polls.get();
+            polls.set(k + 1);
+            script(k)
+        }
+    }
+
+    /// No outcome: the condition never holds.
+    fn never(_: &[NodeView]) -> Option<()> {
+        None
+    }
+
+    /// Bounds a [`poll_views`] call so a broken failure path fails the test
+    /// instead of hanging it.
+    async fn bounded<T>(
+        fut: impl std::future::Future<Output = Result<T, (WaitFailure, Vec<NodeView>)>>,
+    ) -> Result<T, (WaitFailure, Vec<NodeView>)> {
+        timeout(Duration::from_secs(30), fut)
+            .await
+            .expect("poll_views neither returned nor failed within 30 s")
+    }
+
+    /// #1647: a perpetually campaigning cluster (terms advance by 100 per
+    /// poll, no leader) fails on the term budget at the first poll past it,
+    /// not at the hang guard. Removing the budget check, or measuring from a
+    /// start term reset on every poll, lets the wait run to the hang guard.
+    #[tokio::test]
+    async fn poll_views_fails_on_the_term_budget_while_terms_advance() {
+        let polls = std::cell::Cell::new(0);
+        let observe = scripted(&polls, |k| vec![(None, 100 * k); 3]);
+        let outcome = bounded(poll_views(observe, never, Duration::from_secs(20))).await;
+        let (failure, views) = outcome.expect_err("a cluster that never elects must fail");
+        assert_eq!(failure, WaitFailure::TermBudget);
+        // The first observation fixed start_term 0; term 1100 is the first
+        // more than ELECTION_TERM_BUDGET (1000) past it, seen on poll 11.
+        assert_eq!(views, vec![(None, 1100); 3]);
+        assert_eq!(polls.get(), 12);
+    }
+
+    /// #1647: the budget runs from the term the wait started at, not from 0:
+    /// a cluster already at term 5000 that elects within the budget succeeds.
+    #[tokio::test]
+    async fn poll_views_counts_the_budget_from_the_start_term() {
+        let polls = std::cell::Cell::new(0);
+        let observe = scripted(&polls, |k| {
+            let term = 5000 + 100 * k;
+            let leader = (k >= 9).then_some(1u64);
+            vec![(leader, term); 3]
+        });
+        let outcome =
+            bounded(poll_views(observe, self_declared_leader, Duration::from_secs(20))).await;
+        assert_eq!(outcome.expect("elected within the term budget"), 0);
+        assert_eq!(polls.get(), 10);
+    }
+
+    /// #1647: a stalled cluster (the term never moves, no leader) can never
+    /// spend the term budget; the hang guard turns it into a failure.
+    #[tokio::test]
+    async fn poll_views_fails_at_the_hang_guard_when_terms_stand_still() {
+        let polls = std::cell::Cell::new(0);
+        let observe = scripted(&polls, |_| vec![(None, 7); 3]);
+        let outcome = bounded(poll_views(observe, never, Duration::from_millis(50))).await;
+        let (failure, views) = outcome.expect_err("a stalled cluster must fail");
+        assert_eq!(failure, WaitFailure::HangGuard);
+        assert_eq!(views, vec![(None, 7); 3]);
+        // The loop kept polling until the guard, without spending the budget.
+        assert!(polls.get() > 2, "only {} polls before the guard", polls.get());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
