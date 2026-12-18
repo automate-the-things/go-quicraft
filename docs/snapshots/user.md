@@ -129,7 +129,7 @@ The refusals are the safety net:
 | `*ImportSnapshotOutOfDateError` | the snapshot is older than what this replica holds; it will not move you backwards |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` names a directory that is not this replica's |
 | `*ImportMembershipInvalidError` | the membership or identities you passed cannot be used |
-| `*ImportRestartFromOneReplicaError` | a new member list names more than the importing replica, or the replica's log reaches past the snapshot: remove its data and import under a new replica ID as the only member |
+| `*ImportMembershipUnsafeError` | a new member list names more than the importing replica, or the replica's log reaches past the snapshot: remove its data and import under a new replica ID as the only member |
 | `*ReplicaRetiredError` | this replica ID was retired by `RemoveData`; use a new one |
 | `*SnapshotArtifactError` | the artifact is malformed, truncated, damaged or has no trailer. Nothing was adopted. A damaged payload also matches `ErrSnapshotCorrupt`. |
 

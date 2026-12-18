@@ -797,7 +797,7 @@ does not hold, or for an identity the artifact's tombstones hold, is refused.
 | `*ImportSnapshotOutOfDateError` | The artifact's index does not advance the recorded snapshot |
 | `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create |
 | `*ImportMembershipInvalidError` | `WithImportMembership` or `WithImportMemberIdentities` broke a rule, or a member lacks a required identity |
-| `*ImportRestartFromOneReplicaError` | `WithImportMembership` named more than the importing replica, or the replica's log reaches past the snapshot; remove its data and import under a new replica ID as the only member |
+| `*ImportMembershipUnsafeError` | `WithImportMembership` named more than the importing replica, or the replica's log reaches past the snapshot; remove its data and import under a new replica ID as the only member |
 | `*SnapshotTooLargeError` | The artifact exceeds `config.DefaultMaxSnapshotSize` (4 GB). The shard is stopped, so its own `MaxSnapshotSize` is not available |
 | `*SnapshotArtifactError` | The header is malformed, or the data fails the trailer check |
 
@@ -823,7 +823,7 @@ replica, under a replica ID the shard has never used. Check the data on it, then
 add the other replicas back with new IDs one at a time, each after removing its
 old replica's data. A map naming more than the importing replica, or a replica
 whose log reaches past the snapshot, is refused with
-`*ImportRestartFromOneReplicaError`. The map is the complete new voting set; the
+`*ImportMembershipUnsafeError`. The map is the complete new voting set; the
 artifact's observers and witnesses are dropped, and shard policy (session
 limits, witness policy) is kept. A member without an identity in the artifact
 needs one supplied with `WithImportMemberIdentities`.
@@ -1802,7 +1802,7 @@ Snapshots:
 | `ErrImportDataDirMismatch` | sentinel form of `*ImportDataDirMismatchError` |
 | `ErrImportSnapshotDirExists` | sentinel form of `*ImportSnapshotDirExistsError` |
 | `ErrImportMembershipInvalid` | sentinel form of `*ImportMembershipInvalidError` |
-| `ErrImportRestartFromOneReplica` | sentinel form of `*ImportRestartFromOneReplicaError` |
+| `ErrImportMembershipUnsafe` | sentinel form of `*ImportMembershipUnsafeError` |
 
 Encryption and storage:
 
@@ -1894,7 +1894,7 @@ Each type below implements `error`; those with an `Err` field implement
 | `ImportSnapshotDirExistsError` | `ShardID`, `ReplicaID`, `Index`, `Dir` | see [ImportSnapshot](#importsnapshot) |
 | `ImportSnapshotOutOfDateError` | `ShardID`, `ReplicaID`, `Index`, `Recorded` | matches `logdb.ErrSnapshotOutOfDate` |
 | `ImportMembershipInvalidError` | `ShardID`, `ReplicaID`, `Reason` | see [ImportSnapshot](#importsnapshot) |
-| `ImportRestartFromOneReplicaError` | `ShardID`, `ReplicaID`, `Others`, `LastIndex`, `SnapshotIndex` | see [ImportSnapshot](#importsnapshot) |
+| `ImportMembershipUnsafeError` | `ShardID`, `ReplicaID`, `Reason` | see [ImportSnapshot](#importsnapshot) |
 
 ## Metrics
 
