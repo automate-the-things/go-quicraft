@@ -176,7 +176,8 @@ with no decryption every record reads as payload type `0x00`. Skipping them
 would boot the node as an empty replica that votes with no memory of its prior
 votes. Check the barrier wiring before suspecting the disk. The other cause is a
 directory written by a build whose record layout differs (a retired payload type
-is never reallocated, so it lands here too); wipe and re-sync.
+is never reallocated, so it lands here too); replace the node's replicas under
+new replica IDs ([Replace a replica whose storage is lost](user.md#replace-a-replica-whose-storage-is-lost)).
 
 ### On-disk state machines
 
@@ -282,14 +283,28 @@ intact on disk and unreachable.
 
 **This loses data by design.** Rewriting membership discards Raft's safety
 argument. The excluded replicas may hold committed entries the imported snapshot
-lacks, and nothing will reconcile that: acknowledged writes can be lost. Two
-preconditions are yours to establish:
+lacks, and nothing will reconcile that: acknowledged writes can be lost. The
+excluded replicas must be permanently gone: a partitioned replica that comes
+back to a configuration it was written out of is told it is not a member while
+still holding entries the new configuration never saw.
 
-1. The excluded replicas are permanently gone. A partitioned replica that comes
-   back to a configuration it was written out of is told it is not a member
-   while still holding entries the new configuration never saw.
-2. Every survivor gets the same membership map. Different maps create two
-   configurations that each believe they are authoritative: split-brain.
+**One replica restarts from the snapshot; the others are added back.** A new
+member list (`WithImportMembership`) names only the importing replica, and that
+replica's log must not go past the snapshot. Several replicas restarted from one
+list can each elect under it while holding different logs, and a replica whose
+log runs past the snapshot keeps entries, and votes, the new configuration never
+agreed on. `ImportSnapshot` refuses both before it writes anything, with
+`*ImportMembershipUnsafeError` (matching `ErrImportMembershipUnsafe`), whose
+remedy is the procedure below: remove the replica's data and import under a new
+replica ID.
+
+**Exactly one host restores.** The library sees one host at a time and cannot
+tell that a second host is restoring the same shard, so this rule is the
+operator's. Before a second attempt on another host, stop the first and remove
+its data for this shard (`SyncRemoveData`). After the restore, the other
+survivors join the restored replica as new replicas (step 6); none of them
+imports. `ImportSnapshot` logs a warning naming this rule on every import with
+a new member list.
 
 Procedure:
 
@@ -317,41 +332,60 @@ Procedure:
    }
    ```
 
-3. **Stop every surviving replica.** `ImportSnapshot` refuses a loaded shard
-   with `ErrInvalidOperation`.
-4. **Import it on every survivor**, naming only the survivors:
+3. **Stop every surviving replica**, and do not start any of them again under
+   its old replica ID.
+4. **Import on another host as the only member.** Pick a host holding no data
+   for the shard and a replica ID the shard has never used. Start the shard there
+   once with that replica as its only member, so the host records it, and stop
+   it. Then import the artifact with a member list naming only that replica:
 
    ```go
-   survivors := map[uint64]string{
-       3: "node3.example.com:63100",
-       4: "node4.example.com:63100",
-   }
+   alone := map[uint64]string{8: "node8.example.com:63100"}
    err := host.ImportSnapshot(ctx, 7, artifact,
-       quicraft.WithImportMembership(survivors),
-       quicraft.WithImportMemberIdentities(survivorIdentities))
+       quicraft.WithImportMembership(alone),
+       quicraft.WithImportMemberIdentities(map[uint64]string{8: host.NodeIdentity()}))
    ```
 
-   The map is the complete new voting membership. The artifact's observers and
-   witnesses are dropped; shard policy (session limits, witness policy) is kept.
-   The importing replica must be in the map. On a host with a transport every
-   survivor needs an identity: the artifact's is kept unless
-   `WithImportMemberIdentities` overrides it. Every refusal matches
-   `ErrImportMembershipInvalid`; none is silently resolved, because a
-   configuration accepted by accident cannot be detected afterwards.
-   Separately, an artifact whose index does not advance the replica's recorded
-   snapshot is refused with `*ImportSnapshotOutOfDateError`; that includes the
-   survivor it was exported from, which already records that index. A replica
-   with a pending `RemoveData` (one that failed part-way) is refused with an
-   error matching `ErrInvalidOperation`; retry `RemoveData` to finish it first.
+   The artifact's observers and witnesses are dropped; shard policy (session
+   limits, witness policy) is kept. On a host with a transport the replica needs
+   an identity, and it must be this host's. A member list that is unusable (empty,
+   missing the importing replica, an empty address, an identity that is not this
+   host's) is refused with `ErrImportMembershipInvalid`. An artifact whose index
+   does not advance the replica's recorded snapshot is refused with
+   `*ImportSnapshotOutOfDateError`. A replica with a pending `RemoveData` (one
+   that failed part-way) is refused with an error matching `ErrInvalidOperation`;
+   retry `RemoveData` to finish it first.
 
-5. **Restart the survivors** with `StartShard(survivors, false, create, cfg)`,
-   with `cfg.MemberIdentities` naming the survivors' identities. The shard elects
-   among them and resumes.
-6. **Add replacements normally** with `RequestAddNodeWithIdentity` once the
-   shard has a leader.
+5. **Start it and check the data.** `StartShard(alone, false, create, cfg)`, with
+   `cfg.MemberIdentities` naming its identity. It elects itself. Read the data
+   back (`SyncRead`) and confirm it is what the shard should hold before anything
+   else joins.
+6. **Add the other replicas back with new IDs, one at a time.** On each
+   survivor's host, remove the old replica's data (`SyncRemoveData` with its old
+   replica ID). Add it through the leader with `SyncRequestAddNodeWithIdentity`
+   under a replica ID the shard has never used, start it with
+   `StartShard(nil, true, create, cfg)`, where `cfg.MemberIdentities` names the
+   identity of every replica already a member plus the new one, and wait until its membership lists
+   the new member before adding the next. Each catches up from the restored
+   replica. Replacements for the lost hosts are added the same way. The joiner's
+   `cfg.ReplicaID` is the new replica ID. This code is the body of
+   `rejoinReplica` in `pkg/host_rejoin_example_test.go`, which
+   `TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID` runs:
+
+   ```go
+   members[9] = joiner.NodeIdentity() // members: replica ID -> identity of every member
+   if err := leader.SyncRequestAddNodeWithIdentity(ctx, shardID, 9, joinerAddr, members[9], 0); err != nil {
+       return err
+   }
+   cfg.ReplicaID = 9
+   cfg.MemberIdentities = maps.Clone(members)
+   if err := joiner.StartShard(nil, true, create, cfg); err != nil {
+       return err
+   }
+   ```
 
 `TestE2E_QuorumLossRunbook` (`test/integration/e2e`) walks these steps on a
-seven-replica shard that loses four.
+five-replica shard left with one survivor and with two.
 
 To verify, `ShardInfo.Replicas` on the leader reports each remote member's `Role`
 (`voter`, `observer`, `witness`), `Match`, `Next`, `State` (`probe`, `replicate`, `snapshot`), `Paused`, `Active` and

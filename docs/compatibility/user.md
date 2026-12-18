@@ -118,9 +118,15 @@ must do:
       artifact layout, so an artifact that does not import on the target is
       no restore point.
 
+   6. Store the backup where no node of the cluster mounts it: another
+      machine, or a disk taken off the node. Before step 5, fetch it from
+      there and compare its SHA-256 digest with the one taken when it was
+      verified.
+
    Do not delete any directory until every shard has a backup verified this
-   way. On the carry-over and step-through routes a restore point is
-   optional (see [Before upgrading](#before-upgrading)).
+   way and stored off the cluster. On the carry-over
+   and step-through routes a restore point is optional (see
+   [Before upgrading](#before-upgrading)).
 2. Stop every node.
 3. Replace the binary on every node, and rebuild every consuming repository,
    from one commit.
@@ -137,7 +143,8 @@ must do:
    v1.0.0-rc.2 from v1.0.0-rc.1 is a wipe and restore. On the step-through
    route, run steps 2 to 6 once for each candidate in turn.
 5. On the wipe-and-restore route, and only once step 1 has a verified backup
-   of every shard, wipe every node: delete its
+   of every shard stored off the cluster and checked against its digest,
+   wipe every node: delete its
    `WALDir` and `NodeHostDir` contents, including the `WALFORMAT` marker
    (segments left without it are refused with `ErrWALFormatMissing`), and the
    contents of every shard's `Config.DataDir` that lies outside them.
@@ -165,6 +172,9 @@ must do:
    3. Import the artifact, passing `WithImportDataDir` with that `DataDir`
       (`""` if it has none), as described in
       [Back up and restore](../multi-group-host/user.md#back-up-and-restore).
+
+   No peer remembers a replica's old ID or state here: the whole cluster is
+   empty, and the import sets the state on every replica of the shard.
 
    Run this sequence on scratch storage first, as step 1 requires, and wipe
    production only once it restores there.
@@ -237,8 +247,14 @@ opened by 0.13.0-alpha or later is **not refused**: the marker passes, every
 chunk fails the new CRC, which reads as a torn first batch, and recovery
 truncates the segment to zero and opens with an empty log and no hard state.
 Term and vote regress, so a quorum member upgraded in place can vote twice in
-one term. Stop the node, wipe its WAL and NodeHost directories, upgrade and
-re-sync from peers, one replica at a time.
+one term. Do not upgrade such a node in place, and do not replace nodes one at
+a time: the boundary is a wipe, so the whole cluster takes the
+wipe-and-restore route of the [cold upgrade](#upgrade-path). Stop writes and
+take a verified backup of every shard on the old build, stored off the
+cluster; stop every node; start the upgraded build on empty directories; and
+import the backup. A shard founded without member identities has none in its
+artifact, so import it with `WithImportMemberIdentities`, mapping each replica
+ID to the `Host.NodeIdentity()` value its node reports on the upgraded build.
 
 ### Releases before 0.6.0
 
@@ -255,7 +271,7 @@ Changes from 0.4.0 that compile but fail at run time on a jump from 0.3.x:
 
 | Symptom | Meaning | Remedy |
 |---|---|---|
-| `ErrSealedStateUnauthenticated` on first unseal | the sealed root key predates the state MAC, or carries a version-1 tag | wipe and reseal: initialize a fresh barrier and re-sync the node's data from peers |
+| `ErrSealedStateUnauthenticated` on first unseal | the sealed root key predates the state MAC, or carries a version-1 tag | wipe and restore the whole cluster by the [cold upgrade](#upgrade-path), initializing a fresh barrier on every node's empty storage |
 | `ErrSessionsUnsupportedOnDisk` | client sessions on an `sm.DiskStateMachine` shard; the session table lives only in the snapshot stream, which an on-disk state machine never recovers from on restart | use no-op sessions (`Host.NoOPSession`) and idempotent operations |
 | `ErrKDFNotFIPSApproved` on unseal | an Argon2id-wrapped blob under FIPS mode | unseal once with FIPS off, re-seal with `NewSoftwareStrategyFIPS` (PBKDF2-SHA256) |
 
@@ -314,17 +330,23 @@ enforces it, and disagreement diverges the state machine silently.
 
 ## Troubleshooting
 
+When one of these errors follows an upgrade across a boundary the
+[notes by release](#upgrade-notes-by-release) mark as a wipe, the remedy is
+the whole-cluster wipe and restore of the [cold upgrade](#upgrade-path), never
+a replacement one node at a time. The remedies below are for a single node
+whose storage is damaged or was written elsewhere.
+
 | Symptom at start | Cause | Remedy |
 |---|---|---|
-| `ErrWALFormatMissing` | segments from a build older than the marker, or a marker deleted while segments were kept | wipe the WAL directory and re-sync |
-| `ErrWALFormatUnsupportedVersion` | the directory was written by a build with another WAL format | wipe and re-sync |
-| `ErrUnknownPayloadType` | an encrypted WAL opened with no barrier, or records from an older layout | open with the barrier; otherwise wipe and re-sync |
+| `ErrWALFormatMissing` | segments from a build older than the marker, or a marker deleted while segments were kept | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `ErrWALFormatUnsupportedVersion` | the directory was written by a build with another WAL format | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `ErrUnknownPayloadType` | an encrypted WAL opened with no barrier, or records from an older layout | open with the barrier; otherwise [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrKDFUnsupportedVersion` on unseal | the passphrase-sealed root key carries no KDF version byte in its metadata, or one naming no known KDF | wipe and reseal |
 | `ErrStrategyMismatch` on unseal | the passphrase-sealed root key's `Strategy` field is empty or names another strategy | wipe and reseal |
-| `ErrTruncatedBootstrapRecord` | a WAL bootstrap record ends at the address map without the `DataDir` field | wipe the WAL directory and re-sync |
+| `ErrTruncatedBootstrapRecord` | a WAL bootstrap record ends at the address map without the `DataDir` field | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrDirLocked` | another host, in this process or another, holds `host.lock` in `NodeHostDir` or `LOCK` in the WAL directory | stop the other opener; give each host its own directories |
-| `ErrHostIdentityMismatch` | `NodeHostDir/host.identity` records another `DeploymentID` | start with the recorded `DeploymentID`, or wipe the directory if it belongs to another cluster |
-| `waldb.ErrCompactionFloorsMalformed` | the WAL directory's `COMPACTED` file is damaged | wipe the WAL directory and re-sync |
+| `ErrHostIdentityMismatch` | `NodeHostDir/host.identity` records another `DeploymentID` | start with the recorded `DeploymentID`, or, if the directory belongs to another cluster, [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `waldb.ErrCompactionFloorsMalformed` | the WAL directory's `COMPACTED` file is damaged | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrSessionPolicyMismatch` (from `StartShard`, or `OnShardFailed` on a joiner) | the replica's session settings disagree with the policy its shard committed | start the replica with the shard's values |
 | `*SnapshotArtifactError` on import | the artifact has no trailer, or was damaged | export it again with a current build |
 | every message from a member dropped as `missing_identity` | the data was written by a build that did not require identities, or by a host without a transport | wipe and re-sync from a cluster founded with `Config.MemberIdentities` |
