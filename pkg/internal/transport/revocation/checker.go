@@ -376,9 +376,22 @@ func NewChecker(cfg Config, issuers ...*x509.Certificate) *Checker {
 	return c
 }
 
-// setIssuersPublishHook, when set by a test, runs inside SetIssuers just
-// before the issuer sets are published. It is nil in production.
+// setIssuersPublishHook, when set by a test, runs right after every
+// publication of the issuer sets (see publishIssuers), while the
+// publisher still holds issuerMu: a lookup it makes sees each state a
+// concurrent lookup could see. It is nil in production.
 var setIssuersPublishHook func()
+
+// publishIssuers makes next the checker's issuer sets. Callers hold
+// issuerMu and publish each update with exactly one call: the trusted and
+// retained sets change together, so a concurrent lookup never sees an
+// issuer missing from both while it moves from one to the other.
+func (c *Checker) publishIssuers(next *issuerSets) {
+	c.issuers.Store(next)
+	if setIssuersPublishHook != nil {
+		setIssuersPublishHook()
+	}
+}
 
 // SetIssuers replaces the candidate issuing CAs the checker selects from
 // when it builds OCSP requests and verifies CRL signatures. The transport
@@ -410,11 +423,7 @@ func (c *Checker) SetIssuers(issuers ...*x509.Certificate) {
 			}
 		}
 	}
-	next := &issuerSets{trusted: kept, retained: retained}
-	if setIssuersPublishHook != nil {
-		setIssuersPublishHook()
-	}
-	c.issuers.Store(next)
+	c.publishIssuers(&issuerSets{trusted: kept, retained: retained})
 }
 
 // PruneRetainedIssuers releases every retained issuer that IsRevokedEstablished
@@ -449,7 +458,7 @@ func (c *Checker) PruneRetainedIssuers(live []*x509.Certificate) {
 			needed = append(needed, signer)
 		}
 	}
-	c.issuers.Store(&issuerSets{trusted: cur.trusted, retained: needed})
+	c.publishIssuers(&issuerSets{trusted: cur.trusted, retained: needed})
 }
 
 // containsCert reports whether set holds a certificate equal to cert.
@@ -886,43 +895,42 @@ func (c *Checker) readCRLFiles(fail func(error)) ([]crlFile, map[string][32]byte
 			continue
 		}
 		// The signature is checked here too, as soon as the file is read:
-		// under enforcement a CRL no configured issuer signed marks the set
-		// stale before a later file is read. Its error is not the reload's:
-		// acceptCRL checks every CRL again under issuerMu, against the
-		// issuers the reload commits with, and only that check refuses it.
-		c.checkCRLSignatures(path, crls, func(error) {
-			if c.cfg.enforcing() {
-				c.markCRLStale()
-			}
-		})
+		// under enforcement, a CRL no configured issuer signed marks the
+		// set stale before a later file is read. It does not fail the
+		// reload: an issuer update during a later read can add the
+		// signer, and acceptCRL decides under issuerMu, against the
+		// issuers the reload commits with, whether the CRL is refused.
+		if c.checkCRLSignatures(path, crls) != nil && c.cfg.enforcing() {
+			c.markCRLStale()
+		}
 		files = append(files, crlFile{path: path, hash: hash, crls: crls})
 	}
 	return files, hashes
 }
 
-// checkCRLSignatures fails the reload when no issuer certificate is
-// configured or when a CRL of the file at path verifies against none of
-// them. The issuer sets are read atomically, and each issuer a CRL verified
-// against is recorded in pendingSigners under the same pendingMu hold, so
-// the sweep keeps it until the reload's final check.
-func (c *Checker) checkCRLSignatures(path string, crls []*x509.RevocationList, fail func(error)) {
+// checkCRLSignatures reports a CRLSignatureError when no issuer
+// certificate is configured or when a CRL of the file at path verifies
+// against none of them. The issuer sets are read atomically, and each
+// issuer a CRL verified against is recorded in pendingSigners under the
+// same pendingMu hold, so the sweep keeps it until the reload's final
+// check.
+func (c *Checker) checkCRLSignatures(path string, crls []*x509.RevocationList) error {
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
 	sets := c.issuerSnapshot()
 	if sets.empty() {
-		fail(&CRLSignatureError{Path: path, Err: ErrNoIssuerCertificate})
-		return
+		return &CRLSignatureError{Path: path, Err: ErrNoIssuerCertificate}
 	}
 	for _, crl := range crls {
 		issuer := sets.crlIssuer(crl)
 		if issuer == nil {
-			fail(&CRLSignatureError{Path: path, Err: ErrCRLSignature})
-			return
+			return &CRLSignatureError{Path: path, Err: ErrCRLSignature}
 		}
 		if !containsCert(c.pendingSigners, issuer) {
 			c.pendingSigners = append(c.pendingSigners, issuer)
 		}
 	}
+	return nil
 }
 
 // acceptCRL runs the issuer, scope and freshness checks on one CRL block of

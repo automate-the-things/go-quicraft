@@ -92,6 +92,20 @@ format. Every other text links here instead of restating it.
   written by v1.0.0-rc.2 are the earliest the retention guarantee covers. The
   guarantee is one step: an upgrade that skips a candidate is supported only
   by upgrading through each skipped candidate in turn.
+- **The upgrade gate proves the one step, and only where it is promised.**
+  Each release from v1.0.0-rc.3 on runs the two-build upgrade test
+  (`make test-upgrade`) from its base line: the newest earlier
+  `vX.Y.Z-rc.N` or `vX.Y.Z` tag from v1.0.0-rc.2 on, never an alpha
+  (`test/upgrade/previous-candidate.sh`). An alpha, and a target at or before
+  v1.0.0-rc.2, has no base line and the gate passes without the test: the
+  alpha line does not support rolling upgrades, and nothing before the wipe
+  boundary is upgraded. Any other target with no base line fails.
+  `make release-candidate` runs the base line only after its annotated tag
+  verifies against the release signers file, builds that verified commit and
+  the tested `main` from a pinned clean snapshot under a cleared environment
+  (no release credentials), and refuses to tag unless `main` is still the
+  commit the test passed on. release.yml's upgrade job runs the same test
+  again before it publishes.
 - **The disk gate enforces exactly this rule.** `scripts/check-disk-format.sh`
   compares the golden fixture of every persisted layout
   ([the pinned layouts](engineering.md#pinned-layouts-and-their-golden-fixtures))
