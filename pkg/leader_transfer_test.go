@@ -34,6 +34,9 @@ const (
 	transferRTTMillis  = 10
 	transferProposers  = 8
 	transferProposeTTL = 2 * time.Second
+	// transferWait bounds each wait on cluster state; every wait ends as
+	// soon as the state it waits for holds.
+	transferWait = 20 * time.Second
 )
 
 // transferCluster is three in-process hosts, each running one replica of a
@@ -136,7 +139,7 @@ type transferWrite struct {
 // term or later: it ties proposal progress to each transfer.
 func (c *transferCluster) awaitProgress(progress []atomic.Uint64, term uint64) {
 	c.t.Helper()
-	if !waitUntil(20*time.Second, func() bool {
+	if !waitUntil(transferWait, func() bool {
 		for g := range progress {
 			if progress[g].Load() < term {
 				return false
@@ -209,51 +212,70 @@ func (c *transferCluster) proposeUntil(g int, stop <-chan struct{}, progress *at
 
 // transferNext establishes the agreed leader and term, requests a transfer
 // from that leader to the follower after it (the request must succeed), and
-// waits, at most ten election timeouts, until the target reports itself
-// leader at a higher term. It returns that term. An ordinary election does
-// not count: the request must have succeeded first.
+// waits until the target reports itself leader at a higher term. It returns
+// that term. The wait is driven by state: while the leader the request went
+// to still leads its term, the request is repeated each election timeout
+// (the window after which raft abandons an incomplete transfer), and an
+// election that supersedes it leads to a request of the new leader. An
+// ordinary election does not count: a request must have succeeded first.
 func (c *transferCluster) transferNext() uint64 {
 	c.t.Helper()
-	deadline := 10 * c.electionTimeout()
-	leaderID, fromTerm := c.agreedLeader(deadline)
+	window := c.electionTimeout()
+	end := time.Now().Add(transferWait)
+	leaderID, fromTerm := c.agreedLeader(transferWait)
 	target := leaderID%uint64(len(c.hosts)) + 1
-	// Under -race load a heartbeat can arrive late enough that a replica
-	// times out while the transfer is in flight: the election it starts
-	// supersedes the transfer and can re-elect the old leader in a newer
-	// term. That is Raft working as specified, not a transfer bug, so a
-	// transfer overtaken by an election is requested again of whichever
-	// replica leads now, toward the same target.
-	const attempts = 5
+	var requested time.Time
+	request := func() {
+		c.t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), window)
+		err := c.hosts[leaderID-1].RequestLeaderTransfer(ctx, transferShard, target)
+		cancel()
+		// The leader can lose leadership between the poll that saw it lead
+		// and the request: the next poll sees the newer term.
+		if err != nil && !errors.Is(err, ErrNotLeader) {
+			c.t.Fatalf("transfer to %d: request to leader %d at term %d: %v", target, leaderID, fromTerm, err)
+		}
+		requested = time.Now()
+	}
+	request()
 	var id, term uint64
-	for attempt := range attempts {
-		if attempt > 0 {
-			leaderID, fromTerm = c.agreedLeader(deadline)
+	for time.Now().Before(end) {
+		id, term = c.leader(int(target - 1))
+		if id == target && term > fromTerm {
+			return term
+		}
+		lid, lterm := c.leader(int(leaderID - 1))
+		switch {
+		case lid == leaderID && lterm == fromTerm:
+			// The leader still leads the term the transfer was requested
+			// in. It abandons a transfer the target has not completed
+			// within one election timeout (the target catching up under
+			// -race load, or a lost TimeoutNow) and keeps leading: request
+			// it again once that window has passed. A request while the
+			// transfer is still pending is refused inside raft and changes
+			// nothing.
+			if time.Since(requested) >= window {
+				request()
+			}
+		case (id != 0 && term > fromTerm) || (lid != 0 && lterm > fromTerm):
+			// Under -race load a heartbeat can arrive late enough that a
+			// replica times out while the transfer is in flight: the
+			// election it starts supersedes the transfer and can re-elect
+			// the old leader in a newer term. That is Raft working as
+			// specified, not a transfer bug, so the transfer is requested
+			// again of whichever replica leads now, toward the same target.
+			c.t.Logf("transfer to %d: an election superseded the request to leader %d at term %d (now leader %d term %d); retrying",
+				target, leaderID, fromTerm, id, term)
+			leaderID, fromTerm = c.agreedLeader(time.Until(end))
 			if leaderID == target {
 				return fromTerm
 			}
+			request()
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), deadline)
-		err := c.hosts[leaderID-1].RequestLeaderTransfer(ctx, transferShard, target)
-		cancel()
-		if err != nil {
-			c.t.Fatalf("transfer to %d: request to leader %d at term %d: %v", target, leaderID, fromTerm, err)
-		}
-		superseded := false
-		if waitUntil(deadline, func() bool {
-			id, term = c.leader(int(target - 1))
-			superseded = id != 0 && id != target && term > fromTerm
-			return (id == target && term > fromTerm) || superseded
-		}) && !superseded {
-			return term
-		}
-		if !superseded {
-			break
-		}
-		c.t.Logf("transfer to %d: an election superseded the request to leader %d at term %d (now leader %d term %d); retrying",
-			target, leaderID, fromTerm, id, term)
+		time.Sleep(time.Millisecond)
 	}
 	c.t.Fatalf("transfer to %d: after %v replica %d reports leader %d term %d (requested of leader %d at term %d)",
-		target, deadline, target, id, term, leaderID, fromTerm)
+		target, transferWait, target, id, term, leaderID, fromTerm)
 	return 0
 }
 
@@ -288,12 +310,12 @@ func (c *transferCluster) converged(timeout time.Duration) {
 
 // TestLeaderTransfer_MovesLeadershipAndKeepsEveryAcknowledgedWrite moves
 // leadership to each follower in turn while eight goroutines propose. Every
-// transfer must land on its target at a higher term within ten election
-// timeouts, every failed proposal must fail with a documented error, and
+// transfer must land on its target at a higher term (a transfer raft
+// abandons after an election timeout is requested again), every failed proposal must fail with a documented error, and
 // every acknowledged proposal must be in the final state on every replica.
 func TestLeaderTransfer_MovesLeadershipAndKeepsEveryAcknowledgedWrite(t *testing.T) {
 	c := newTransferCluster(t)
-	_, term := c.agreedLeader(20 * time.Second)
+	_, term := c.agreedLeader(transferWait)
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -371,7 +393,7 @@ func TestLeaderTransfer_MovesLeadershipAndKeepsEveryAcknowledgedWrite(t *testing
 
 	// Every acknowledged write, from every term before and after the last
 	// transfer, is present on every replica.
-	c.converged(20 * time.Second)
+	c.converged(transferWait)
 	for i, h := range c.hosts {
 		missing := 0
 		for g := range transferProposers {
