@@ -2677,9 +2677,9 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	// leaves it stuck true.
 	entries := msg.Entries
 	var refused *ProposalEntriesRefusedError
-	// Per-entry diagnostics are written after the loop, when every refused
-	// binding in the batch has been released (validateProposedConfigChange).
-	var diags []func()
+	// refusalLogs are the per-entry refusal lines, written only after the
+	// loop: by then every refused binding of the batch is released.
+	var refusalLogs []func()
 	foundCC := false
 	for i := range msg.Entries {
 		err := r.proposedEntryError(&msg.Entries[i])
@@ -2688,10 +2688,10 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 			case r.pendingConfigChange || foundCC:
 				err = ErrPendingConfigChange
 			default:
-				var diag func()
-				diag, err = r.validateProposedConfigChange(msg.Entries[i].Key, msg.Entries[i].Cmd)
-				if diag != nil {
-					diags = append(diags, diag)
+				var logRefusal func()
+				logRefusal, err = r.validateProposedConfigChange(msg.Entries[i].Key, msg.Entries[i].Cmd)
+				if logRefusal != nil {
+					refusalLogs = append(refusalLogs, logRefusal)
 				}
 			}
 			if err == nil {
@@ -2715,8 +2715,8 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 			entries = append(entries, msg.Entries[i])
 		}
 	}
-	for _, diag := range diags {
-		diag()
+	for _, logRefusal := range refusalLogs {
+		logRefusal()
 	}
 	if refused != nil {
 		slog.Warn("proposed entries refused",
@@ -2787,7 +2787,12 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 // fields that failed to parse — so admitting it would put an unvalidated
 // membership change into the durable log of every replica. Rejecting costs a legitimate
 // client nothing: it never produces bytes that do not decode.
-func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) (func(), error) {
+//
+// It writes no log line itself. A refusal it explains returns logRefusal,
+// which the caller runs only once the whole batch is classified and every
+// refused binding released, so a log handler that panics at that line
+// cannot strand the binding of a change later in the batch.
+func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) (logRefusal func(), err error) {
 	// The binding is taken before anything else: every return below is a
 	// refusal or a validation, and a refused entry's binding must be released
 	// before any log line is written, so nothing that line does can strand it.
@@ -2796,13 +2801,13 @@ func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) (func(), err
 	// strand the binding of a later entry either.
 	bound := r.takeBoundConfigChange != nil && key != 0 && r.takeBoundConfigChange(key)
 	var cc proto.ConfigChange
-	n, err := cc.UnmarshalFrom(cmd)
-	if err != nil {
+	n, decodeErr := cc.UnmarshalFrom(cmd)
+	if decodeErr != nil {
 		return func() {
 			slog.Warn("rejected config change with an undecodable payload at propose time",
 				"shard", r.shardID,
 				"replica", r.replicaID,
-				"error", err,
+				"error", decodeErr,
 			)
 		}, ErrConfigChangeUnmarshal
 	}
@@ -2811,12 +2816,13 @@ func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) (func(), err
 	// fields are bounded, and Raft appends the entire Cmd: bytes past the
 	// decoded change would enter the log unchecked, up to the wire ceiling.
 	if n != len(cmd) {
+		length := len(cmd)
 		return func() {
 			slog.Warn("rejected config change with trailing bytes at propose time",
 				"shard", r.shardID,
 				"replica", r.replicaID,
 				"decoded", n,
-				"length", len(cmd),
+				"length", length,
 			)
 		}, ErrConfigChangeUnmarshal
 	}
@@ -3100,13 +3106,10 @@ func (r *raft) sendAppend(to uint64) {
 		}
 		if rm.state == remoteProbe {
 			rm.probeSent = true
-			// The first probe after a snapshot starts the retry timer (see
+			// The first probe after the peer left the snapshot wait starts
+			// the retry timer and records the last entry it carried (see
 			// remote.armSnapshotProbe).
-			last := prevLogIndex
-			if len(entries) > 0 {
-				last = entries[len(entries)-1].Index
-			}
-			rm.armSnapshotProbe(prevLogIndex, last, snapshotAckWaitMultiplier*r.electionTimeout)
+			rm.armSnapshotProbe(snapshotAckWaitMultiplier*r.electionTimeout, lastSent(prevLogIndex, entries))
 		}
 		return
 	}
@@ -3181,13 +3184,10 @@ func (r *raft) sendWitnessAppend(to uint64) {
 		}
 		if rm.state == remoteProbe {
 			rm.probeSent = true
-			// The first probe after a snapshot starts the retry timer (see
+			// The first probe after the peer left the snapshot wait starts
+			// the retry timer and records the last entry it carried (see
 			// remote.armSnapshotProbe).
-			last := prevLogIndex
-			if len(entries) > 0 {
-				last = entries[len(entries)-1].Index
-			}
-			rm.armSnapshotProbe(prevLogIndex, last, snapshotAckWaitMultiplier*r.electionTimeout)
+			rm.armSnapshotProbe(snapshotAckWaitMultiplier*r.electionTimeout, lastSent(prevLogIndex, entries))
 		}
 		return
 	}
@@ -3553,8 +3553,8 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 	// probe checks, covering the entries it carried, disarms it; one that
 	// cannot be told from the answer to an earlier append (or to the
 	// snapshot) records the match only and leaves the probe outstanding and
-	// the retry timer armed (remote.snapshotProbeAck).
-	answers := rm.snapshotProbeAck(msg.LogIndex)
+	// the retry timer armed (remote.answersSnapshotProbe).
+	answers := rm.answersSnapshotProbe(msg.LogIndex)
 	updated := rm.update(msg.LogIndex)
 	if answers {
 		rm.respondedTo()
@@ -3792,6 +3792,22 @@ func (r *raft) handleHeartbeat(msg proto.Message) error {
 	return nil
 }
 
+// recordLeaseAck dates a heartbeat ack from a voting member toward the lease
+// and ReadIndex quorum, by when the round it answers was sent and only when
+// the ack backs the lease (see handleHeartbeatResp).
+func (r *raft) recordLeaseAck(msg proto.Message) {
+	if r.remoteLastAck == nil || !r.ackBacksLease(msg) {
+		return
+	}
+	_, isRemote := r.remotes[msg.From]
+	_, isWitness := r.witnesses[msg.From]
+	if sent, ok := r.leaseRoundSentAt(msg.LogIndex); ok && (isRemote || isWitness) {
+		if prev, seen := r.remoteLastAck[msg.From]; !seen || sent.After(prev) {
+			r.remoteLastAck[msg.From] = sent
+		}
+	}
+}
+
 // handleHeartbeatResp processes a heartbeat response on the leader.
 func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 	rm := r.getRemote(msg.From)
@@ -3817,15 +3833,7 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 	// only while every ack it rests on is backed by a member that will not
 	// help elect anyone else before it ends, and that promise is made by the
 	// member's own configuration, not this one's.
-	if r.remoteLastAck != nil && r.ackBacksLease(msg) {
-		_, isRemote := r.remotes[msg.From]
-		_, isWitness := r.witnesses[msg.From]
-		if sent, ok := r.leaseRoundSentAt(msg.LogIndex); ok && (isRemote || isWitness) {
-			if prev, seen := r.remoteLastAck[msg.From]; !seen || sent.After(prev) {
-				r.remoteLastAck[msg.From] = sent
-			}
-		}
-	}
+	r.recordLeaseAck(msg)
 
 	// A heartbeat response means the peer is reachable. Always attempt
 	// to send pending entries:
@@ -3867,6 +3875,12 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 	// heartbeat carries a context (broadcastHeartbeat), so a Hint==0 response
 	// may never arrive, and a slot released without a message to fill it is
 	// window capacity silently leaked.
+	//
+	// A probe after a snapshot that stays unanswered is retried by the
+	// leader-tick countdown alone (remote.armSnapshotProbe,
+	// tickSnapshotWaits), never here: heartbeat responses, ReadIndex ones
+	// included, arrive independently of ticks and would resend a snapshot
+	// before the countdown expires.
 	forceSend := false
 	switch {
 	case rm.state == remoteProbe:
@@ -4138,7 +4152,8 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 	// is proven harmless:
 	//
 	//   - the log ends at or below the snapshot's index: nothing above it is
-	//     lost;
+	//     lost, even when the term of the log's last entry, at the
+	//     snapshot's index, cannot be read;
 	//   - the log holds another term at that index, read successfully: a
 	//     committed entry differs from ours, so nothing above ours is
 	//     committed.
@@ -4168,8 +4183,10 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 		t, err := r.log.term(ss.Index)
 		switch {
 		case err != nil && ss.Index == r.log.lastIndex():
-			// Nothing above the snapshot: restore, as for another term.
-			slog.Warn("snapshot replaces the last log entry, whose term cannot be read",
+			// The unreadable entry is the log's last: the snapshot covers
+			// the whole local log, so there is no suffix a restore could
+			// drop, and the restore repairs the unreadable tail.
+			slog.Warn("snapshot restores over an unreadable term at the log's end",
 				"shard", r.shardID,
 				"replica", r.replicaID,
 				"from", msg.From,
@@ -4188,8 +4205,9 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 				"error", err,
 			)
 			return fmt.Errorf("%w: %w", ErrSnapshotLogUnreadable, err)
+		default:
+			matches = t == ss.Term
 		}
-		matches = err == nil && t == ss.Term
 		if matches && r.log.pendingSnapshot() != nil {
 			slog.Info("snapshot refused, another snapshot is waiting to be saved",
 				"shard", r.shardID,
@@ -4370,6 +4388,16 @@ func (r *raft) tickSnapshotWaits() {
 	expire(r.remotes)
 	expire(r.observers)
 	expire(r.witnesses)
+}
+
+// lastSent returns the index of the last entry of an append whose previous
+// entry is prevLogIndex: the last of entries, or prevLogIndex when it carries
+// none. It is the last argument of armSnapshotProbe.
+func lastSent(prevLogIndex uint64, entries []proto.Entry) uint64 {
+	if n := len(entries); n > 0 {
+		return entries[n-1].Index
+	}
+	return prevLogIndex
 }
 
 // handleUnreachable processes an unreachable report on the leader.
