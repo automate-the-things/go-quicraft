@@ -429,6 +429,55 @@ func TestBarrier_SetSealedRootKey_UnsealedRefusesUnauthenticatedReload(t *testin
 	}
 }
 
+// TestBarrier_SetSealedRootKey_LiveReloadRaisesFloor covers #1702: a live
+// reload the root key authenticates raises the rollback floor by itself. The
+// reloaded blob is a valid same-root, same-generation blob with a HIGHER epoch
+// than any the barrier rotated to, so no Unseal or Rotate has raised the floor
+// that far; a lower authentic blob must then be refused, and the reload itself
+// delivers nothing to VerifiedEpochHook.
+func TestBarrier_SetSealedRootKey_LiveReloadRaisesFloor(t *testing.T) {
+	ctx := context.Background()
+	s := testStrategy(t)
+	defer s.Close()
+
+	rec := &verifiedEpochRecorder{}
+	b := MustNewBarrier(verifiedEpochCountingOffConfig(rec))
+	if err := b.Initialize(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	if _, err := b.Rotate(ctx); err != nil {
+		t.Fatalf("Rotate failed: %v", err)
+	}
+	lower := cloneSealedRootKey(b.SealedRootKeyData())
+	if lower.Epoch != 2 {
+		t.Fatalf("epoch after one rotation = %d, want 2", lower.Epoch)
+	}
+
+	rootKey, err := b.RootKey(ctx)
+	if err != nil {
+		t.Fatalf("RootKey failed: %v", err)
+	}
+	const higherEpoch = 5
+	higher := cloneSealedRootKey(lower)
+	higher.Epoch = higherEpoch
+	higher.KnownEpochs = append(slices.Clone(lower.KnownEpochs), higherEpoch)
+	higher.StateMAC = nil
+	if err := StampSealedStateMACWithRootKey(rootKey, b.config.DeploymentID, higher); err != nil {
+		t.Fatalf("StampSealedStateMACWithRootKey failed: %v", err)
+	}
+
+	before := slices.Clone(rec.verified)
+	if err := b.SetSealedRootKey(higher); err != nil {
+		t.Fatalf("SetSealedRootKey(higher authentic) on an unsealed barrier failed: %v", err)
+	}
+	if !slices.Equal(rec.verified, before) {
+		t.Fatalf("VerifiedEpochHook saw %v after a live reload, want it unchanged at %v", rec.verified, before)
+	}
+	if err := b.SetSealedRootKey(cloneSealedRootKey(lower)); !errors.Is(err, ErrSealedEpochRollback) {
+		t.Fatalf("SetSealedRootKey(lower authentic) after a verified live reload = %v, want ErrSealedEpochRollback", err)
+	}
+}
+
 // TestBarrier_SetSealedRootKey_UnsealedForgedGenerationDoesNotSupersede
 // verifies that the live-reload MAC check runs before the load-generation
 // fence (#1679): a blob claiming a higher generation without an authentic
