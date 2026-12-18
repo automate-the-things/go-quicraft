@@ -3514,9 +3514,10 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 		// When the follower includes a conflicting term (LogTerm > 0),
 		// the leader can skip entire terms rather than one index per RTT.
 		if r.declineRemote(rm, msg.LogIndex, msg.Hint, msg.LogTerm) {
-			// An accepted rejection answers the probe after a snapshot (see
-			// remote.armSnapshotProbe); a stale one leaves the timer armed.
-			rm.snapshotProbeAnswered()
+			// An accepted rejection of the probe after a snapshot answers it
+			// (see remote.armSnapshotProbe); a rejection of a later pipelined
+			// append, or a stale one, leaves the timer armed.
+			rm.snapshotProbeRejected(msg.LogIndex)
 			if rm.state == remoteReplicate {
 				rm.becomeProbe()
 			}
