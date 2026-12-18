@@ -454,6 +454,100 @@ func TestDecodesPrevious(t *testing.T) {
 	})
 }
 `
+	// shadowedLoaderReadsKept imports pkg/internal/golden but binds the name
+	// golden again to a loader of another package. Its Load is handed the
+	// subtest's t and starts a subtest that skips, so the gate does not
+	// exempt it.
+	shadowedLoaderReadsKept = `package proto
+
+import (
+	"testing"
+
+	"example.invalid/diskgate/pkg/internal/golden"
+	"example.invalid/diskgate/pkg/proto/oldfixture"
+)
+
+var _ = golden.Load
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {
+		golden := oldfixture.Loader{}
+		got, err := Decode(golden.Load(t, "entry.` + diskGateBaseline + `.bin"))
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
+	// oldfixtureLoader is the package shadowedLoaderReadsKept loads through.
+	// Its Load starts a subtest that skips.
+	oldfixtureLoader = `package oldfixture
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+type Loader struct{}
+
+func (Loader) Load(t *testing.T, name string) []byte {
+	t.Run("old", func(t *testing.T) { t.Skip("later") })
+	b, _ := os.ReadFile(filepath.Join("testdata", "golden", name))
+	return b
+}
+`
+	// nestedLoaderReadsKept calls Load of a package named golden whose path
+	// ends in /pkg/internal/golden but is not the module's own loader. The
+	// gate refuses it before go test, which could not build it.
+	nestedLoaderReadsKept = `package proto
+
+import (
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/pkg/internal/golden"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {
+		got, err := Decode(golden.Load(t, "entry.` + diskGateBaseline + `.bin"))
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
+	// otherGoldenCallReadsKept loads the kept bytes through golden.Load but
+	// also hands the subtest's t to golden.Other, which starts a subtest
+	// that skips. Only Load and Check are exempt.
+	otherGoldenCallReadsKept = `package proto
+
+import (
+	"testing"
+
+	"example.invalid/diskgate/pkg/internal/golden"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {
+		golden.Other(t)
+		got, err := Decode(golden.Load(t, "entry.` + diskGateBaseline + `.bin"))
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
+	// goldenOther adds Other to the fixture repository's
+	// pkg/internal/golden. It starts a subtest that skips.
+	goldenOther = `package golden
+
+import "testing"
+
+func Other(t *testing.T) {
+	t.Run("old", func(t *testing.T) { t.Skip("later") })
+}
+`
 	// flatBesideRepeatedSiblings decodes the kept bytes in the subtest
 	// "old/layout" beside two unrelated subtests "old" that start no
 	// "layout": "old" is a prefix of the reported name, not an ancestor.
@@ -935,6 +1029,36 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 			t.Fatalf("gate failed with the retained record read through golden.Load: %v\n%s", err, out)
 		}
 	})
+	goldenSrc := readFile(t, filepath.Join(repoRoot, "pkg/internal/golden/golden.go"))
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		test  string
+	}{
+		{"kept copy loaded through a name that shadows the golden import is refused",
+			map[string]string{"pkg/proto/oldfixture/oldfixture.go": oldfixtureLoader}, shadowedLoaderReadsKept},
+		{"kept copy loaded through another package at a path ending in /pkg/internal/golden is refused",
+			map[string]string{"pkg/proto/pkg/internal/golden/golden.go": goldenSrc}, nestedLoaderReadsKept},
+		{"kept copy loaded beside another golden function handed t is refused",
+			map[string]string{"pkg/internal/golden/other.go": goldenOther}, otherGoldenCallReadsKept},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := released(t)
+			r.write("pkg/internal/golden/golden.go", goldenSrc)
+			for rel, content := range tc.files {
+				r.write(rel, content)
+			}
+			r.write("pkg/proto/golden_previous_test.go", tc.test)
+			r.commit("load the kept copy through a call the gate does not exempt")
+			out, err := r.gateAt(prev, version)
+			if err == nil {
+				t.Fatalf("gate passed with the kept copy loaded through a call it does not exempt:\n%s", out)
+			}
+			if want := "no test in pkg/proto names " + diskGateKept; !strings.Contains(out, want) {
+				t.Errorf("failure is not the gate's refusal %q:\n%s", want, out)
+			}
+		})
+	}
 	for _, tc := range []struct {
 		name string
 		drop func(r *diskGateRepo)

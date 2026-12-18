@@ -89,9 +89,10 @@ func compatTests(dir, kept string) ([]string, error) {
 		}
 	}
 	starters := subtestStarters(all)
+	loader := goldenPath()
 	var names []string
 	for _, f := range tests {
-		golden := goldenImports(f)
+		golden := goldenImports(f, loader)
 		for _, d := range f.Decls {
 			fn, ok := d.(*ast.FuncDecl)
 			if !ok || fn.Recv != nil || fn.Body == nil || !isTestName(fn.Name.Name) {
@@ -600,16 +601,47 @@ func (sc testScope) mayStartSubtest(body ast.Node) bool {
 	return found
 }
 
+// goldenPath returns the import path of the project's shared fixture
+// package: the module path the go.mod of the directory the gate runs from
+// declares, followed by /pkg/internal/golden. It returns "" when go.mod
+// cannot be read or declares no module path, and then no call is exempt.
+func goldenPath() string {
+	b, err := os.ReadFile("go.mod")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 || f[0] != "module" {
+			continue
+		}
+		mod := f[1]
+		if strings.HasPrefix(mod, "\"") || strings.HasPrefix(mod, "`") {
+			if mod, err = strconv.Unquote(mod); err != nil {
+				return ""
+			}
+		}
+		if mod == "" {
+			return ""
+		}
+		return mod + "/pkg/internal/golden"
+	}
+	return ""
+}
+
 // goldenImports returns the names f imports the project's shared fixture
-// package pkg/internal/golden under. Go lets only the module that holds an
-// internal directory import it, so a path ending in /pkg/internal/golden
-// imported by a package of this repository is this repository's helper. A
-// blank or dot import gives no name.
-func goldenImports(f *ast.File) map[string]bool {
+// package under: the import path must equal loader (see goldenPath). A
+// package of another path is not exempt, even one whose path ends in
+// /pkg/internal/golden. An empty loader gives no name. A blank or dot import
+// gives no name.
+func goldenImports(f *ast.File, loader string) map[string]bool {
 	names := map[string]bool{}
+	if loader == "" {
+		return names
+	}
 	for _, im := range f.Imports {
 		path, err := strconv.Unquote(im.Path.Value)
-		if err != nil || !strings.HasSuffix(path, "/pkg/internal/golden") {
+		if err != nil || path != loader {
 			continue
 		}
 		name := "golden"
