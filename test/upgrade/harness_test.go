@@ -137,6 +137,14 @@ type snapStatus struct {
 	Applied      uint64
 }
 
+// termStatus is a replica's GET /term answer: its view of the shard's
+// leader and term.
+type termStatus struct {
+	Leader uint64
+	Term   uint64
+	Valid  bool
+}
+
 // replica is one replica; start runs it again, on either build, with the
 // same spec.
 type replica struct {
@@ -611,9 +619,11 @@ func (h *harness) holdRaftAddr(r *replica, what string) net.PacketConn {
 // isolationWait, several of r's election timeouts, the harness still holds
 // r's raft address (held, from holdRaftAddr), so nothing r runs listens
 // there, and r's process owns no UDP socket at all, so it has no QUIC
-// endpoint to send or receive on (#1537). It also checks that r does not
+// endpoint to send or receive on (#1537). No peer's term has moved from
+// terms (peerTerms, taken before r's isolated start), so no campaign of r
+// reached a peer. It also checks that r does not
 // hold k, which the peers committed while r was stopped. It closes held.
-func (h *harness) assertIsolated(r *replica, k string, held net.PacketConn, what string) {
+func (h *harness) assertIsolated(r *replica, k string, held net.PacketConn, terms map[int]uint64, what string) {
 	h.t.Helper()
 	defer held.Close()
 	time.Sleep(isolationWait)
@@ -626,6 +636,22 @@ func (h *harness) assertIsolated(r *replica, k string, held net.PacketConn, what
 		h.fatalf("%s: the harness holds %s, not replica %d's raft address %s", what, got, r.id+1, r.spec.RaftAddr)
 	}
 	h.assertNoUDPSockets(r, what)
+	for _, p := range h.reps {
+		if p == r {
+			continue
+		}
+		was, ok := terms[p.id]
+		if !ok {
+			h.fatalf("%s: no term of replica %d recorded before replica %d's isolated start", what, p.id+1, r.id+1)
+		}
+		now, err := h.term(p)
+		if err != nil {
+			h.fatalf("%s: term of replica %d: %v", what, p.id+1, err)
+		}
+		if now != was {
+			h.fatalf("%s: the isolated replica reached a peer: replica %d's term moved from %d to %d while replica %d ran isolated", what, p.id+1, was, now, r.id+1)
+		}
+	}
 	got, found, err := h.local(r, k)
 	if err != nil {
 		h.fatalf("%s: local read of %s on isolated replica %d: %v", what, k, r.id+1, err)
@@ -914,6 +940,41 @@ func (h *harness) snap(r *replica) (snapStatus, error) {
 		return s, fmt.Errorf("snap on replica %d: %d: %s", r.id+1, code, strings.TrimSpace(string(b)))
 	}
 	return s, json.Unmarshal(b, &s)
+}
+
+// term asks replica r for its view of the shard's term.
+func (h *harness) term(r *replica) (uint64, error) {
+	var s termStatus
+	code, b, err := h.do(http.MethodGet, r, "/term", nil)
+	if err != nil {
+		return 0, err
+	}
+	if code != http.StatusOK {
+		return 0, fmt.Errorf("term on replica %d: %d: %s", r.id+1, code, strings.TrimSpace(string(b)))
+	}
+	if err := json.Unmarshal(b, &s); err != nil {
+		return 0, err
+	}
+	return s.Term, nil
+}
+
+// peerTerms records the term of every replica but r, by replica id. A
+// campaign of r that reaches a peer moves that peer's term, so a peer term
+// that moves while r runs isolated is a peer r reached (assertIsolated).
+func (h *harness) peerTerms(r *replica, what string) map[int]uint64 {
+	h.t.Helper()
+	terms := make(map[int]uint64, len(h.reps)-1)
+	for _, p := range h.reps {
+		if p == r {
+			continue
+		}
+		t, err := h.term(p)
+		if err != nil {
+			h.fatalf("%s: term of replica %d: %v", what, p.id+1, err)
+		}
+		terms[p.id] = t
+	}
+	return terms
 }
 
 // waitSnap waits until replica r's snapshot record satisfies ok.

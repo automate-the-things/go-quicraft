@@ -73,6 +73,7 @@ func rollingUpgrade(t *testing.T, encrypted, killed bool) {
 		// check, the harness holds r's raft address, r's transport boundary.
 		peer := h.reps[(i+1)%len(h.reps)]
 		ik, _ := h.readAfterStep(peer, "write while replica stopped in the "+step)
+		terms := h.peerTerms(r, step)
 		held := h.holdRaftAddr(r, step)
 		if killed && i == 0 {
 			h.startIsolatedHeld(r, newB, "shard-started")
@@ -83,7 +84,7 @@ func rollingUpgrade(t *testing.T, encrypted, killed bool) {
 		// what it recovered locally; only then does it rejoin.
 		h.startIsolated(r, newB)
 		h.waitLocal(r, mk, mv, step)
-		h.assertIsolated(r, ik, held, step)
+		h.assertIsolated(r, ik, held, terms, step)
 		h.shutdown(r)
 		h.start(r, newB)
 		h.waitServing(r)
