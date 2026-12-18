@@ -54,17 +54,17 @@ type nodeKey struct {
 
 // nodeData holds all persisted state for a single (shardID, replicaID) pair.
 type nodeData struct {
-	mu         sync.RWMutex
-	state      logdb.State
-	hasState   bool
-	entries    []logdb.Entry
-	snapshot   logdb.Snapshot
-	hasSnap    bool
-	bootstrap  logdb.Bootstrap
-	hasBoot    bool
+	mu        sync.RWMutex
+	state     logdb.State
+	hasState  bool
+	entries   []logdb.Entry
+	snapshot  logdb.Snapshot
+	hasSnap   bool
+	bootstrap logdb.Bootstrap
+	hasBoot   bool
 	// hold is the node's log hold, kept while hasHold; see SaveLogHold.
-	hold    logdb.LogHold
-	hasHold bool
+	hold       logdb.LogHold
+	hasHold    bool
 	membership logdb.Membership
 	// compactedTo is the highest index removed by RemoveEntriesTo. It is the
 	// node's compaction floor and outlives the entry slice: after a full
