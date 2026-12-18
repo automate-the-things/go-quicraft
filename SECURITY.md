@@ -193,7 +193,15 @@ breached, so they are listed here:
   same step (kept apart from the sealed blob). Raise that record durably and
   only ever upward, never lower it: `CurrentEpoch` after `Initialize` of a
   fresh barrier is its first value, and after every rotation the value
-  `Rotate` returns is the epoch to raise it to. That value is not a trusted
+  `Rotate` returns is the epoch to raise it to, but only from a `Rotate` whose
+  starting epoch was established independently of the blob: by `Initialize`,
+  or by an `Unseal` of the state in hand with no `SetSealedRootKey` since.
+  `SetSealedRootKey` on an unsealed barrier (a live reload) adopts the blob's
+  epoch without verifying its `StateMAC`, which only `Unseal` checks, and
+  `Rotate` rotates from that epoch and restamps the state with a valid MAC;
+  after a live reload, `Seal` and `Unseal` the barrier before raising the
+  record again, or an edited epoch can push the floor past the genuine state,
+  which the next restart then refuses. Even so, that value is not a trusted
   floor: `Rotate` names the epoch after the one the barrier loaded and derives
   its key from the loaded sealed blob, so after a replayed blob at or above
   `MinEpoch` unseals, it can name an epoch whose key the node already used.
@@ -213,3 +221,23 @@ breached, so they are listed here:
 - Leave `NonceTracking` unset (a nil `*bool` defaults to enabled) unless you
   have a specific reason. Tracking covers a bounded prefix of each epoch, not
   the whole of it.
+- Treat snapshot exports as plaintext, and verify their cleanup yourself.
+  `Host.ExportSnapshot` and `SnapshotOption.ExportPath` write the state machine
+  in plaintext, and an `ExportPath` save whose snapshot record carries a
+  non-zero epoch (a `NoneStrategy` barrier included) also leaves a named
+  `.decrypt-*.tmp` scratch copy under the shard's snapshot directory until it
+  is removed. Removal of these leftovers is best effort: the sweep at shard
+  start and the sweep after a successful export log a removal that fails and
+  carry on, so a shard that starts or an export that succeeds does not prove a
+  plaintext copy is gone. Check that no `.decrypt-*.tmp`,
+  `.snapshot-export-*.tmp` or `.snapshot-export-prev-*` entry remains before
+  you relax access controls on, or back up, those directories (the threat
+  model, T3, lists which path leaves which file).
+- After a crash or failure during an export, check the export directory before
+  deleting anything. An export moves the previous `snapshot.dat` and
+  `snapshot.meta` into a `.snapshot-export-prev-*` backup directory before it
+  publishes the new pair, so the only recoverable previous export can sit
+  wholly or partly in that backup. Verify the published pair; if it is
+  incomplete, move the previous pair back from the backup and verify it, and
+  only then delete the backup. Do this before the next export into that
+  directory, which deletes every `.snapshot-export-prev-*` it finds.

@@ -257,7 +257,15 @@ type BarrierConfig struct {
 	// and raise that record durably and only ever upward; never lower it.
 	// CurrentEpoch after Initialize of a fresh barrier is its first value, and
 	// after every rotation the value Rotate returns is the epoch to raise it
-	// to. That value is not a trusted floor: Rotate names the epoch after the
+	// to, but only from a Rotate whose starting epoch was established
+	// independently of the blob: by Initialize, or by an Unseal of the state in
+	// hand with no SetSealedRootKey since. SetSealedRootKey on an unsealed
+	// barrier (a live reload) adopts the blob's epoch without verifying its
+	// StateMAC, which only Unseal checks, and Rotate rotates from that epoch and
+	// restamps the state with a valid MAC; after a live reload, Seal and Unseal
+	// the barrier before raising the record again, or an edited epoch can push
+	// the floor past the genuine state, which the next restart then refuses.
+	// Even so, that value is not a trusted floor: Rotate names the epoch after the
 	// one this barrier loaded and derives its key from the loaded blob's root
 	// key and salt, so after a replayed blob unseals, Rotate can name an epoch
 	// whose key this node already used. Raising the record does not detect or
