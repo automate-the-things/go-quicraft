@@ -197,20 +197,6 @@ pub struct TlsNetworkConnection {
     connecting: Option<tokio::task::JoinHandle<Result<TlsClientStream, WireError>>>,
 }
 
-/// A dropped client takes its handshake with it. `JoinHandle` detaches on
-/// drop, so without this a client OpenRaft drops at replication teardown or
-/// cluster shutdown would keep its TCP/TLS attempt and socket alive for up to
-/// [`HANDSHAKE_TIMEOUT`], overlapping the next timed election sample. A
-/// cancelled RPC drops only its future, not the client, so the task survives
-/// that (#1565).
-impl Drop for TlsNetworkConnection {
-    fn drop(&mut self) {
-        if let Some(handshake) = self.connecting.take() {
-            handshake.abort();
-        }
-    }
-}
-
 type TlsClientStream = tokio_rustls::client::TlsStream<TcpStream>;
 
 /// A handshake task outliving its connection would hold a socket and a TLS
