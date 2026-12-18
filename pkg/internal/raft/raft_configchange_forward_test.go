@@ -155,7 +155,8 @@ func TestRaft_BoundConfigChangeRefusedAlone(t *testing.T) {
 	r1.msgs = nil
 	lastBefore := r2.log.lastIndex()
 	b.bind(boundKey)
-	err = r1.step(batch())
+	in := batch()
+	err = r1.step(in)
 	refused = nil
 	if !errors.As(err, &refused) || len(refused.Refused) != 1 ||
 		refused.Refused[0].Pos != 2 || refused.Refused[0].Entry.Key != boundKey ||
@@ -164,6 +165,13 @@ func TestRaft_BoundConfigChangeRefusedAlone(t *testing.T) {
 	}
 	if b.bound(boundKey) {
 		t.Fatal("leader known: refused bound config change left its binding behind")
+	}
+	// The queued Propose must own its entries: the engine recycles the
+	// input batch's buffer before raft sends the message, so overwrite every
+	// input entry struct before inspecting what is forwarded. A filter that
+	// compacted the kept entries in place would forward the overwrites.
+	for i := range in.Entries {
+		in.Entries[i] = proto.Entry{Key: 900 + uint64(i), Type: proto.EntryNormal, Cmd: []byte("recycled")}
 	}
 	fwd := collectMessages(r1, proto.Propose)
 	if len(fwd) != 1 || fwd[0].To != 2 || len(fwd[0].Entries) != 3 {
