@@ -3074,7 +3074,13 @@ func (b *Barrier) verifyLiveReloadLocked(s *SealedRootKey, op string) error {
 	if b.rootKey == nil {
 		return ErrNoRootKeyAvailable
 	}
-	rootBuf, err := b.rootKey.Open(context.Background())
+	// The caller holds b.mu for writing, so an open that waits on a device or
+	// remote key provider blocks every read, write and Seal. Bound it; on
+	// expiry the open fails with an error matching context.DeadlineExceeded
+	// and SetSealedRootKey returns it before changing any barrier state.
+	ctx, cancel := context.WithTimeout(context.Background(), liveReloadOpenTimeout)
+	defer cancel()
+	rootBuf, err := b.rootKey.Open(ctx)
 	if err != nil {
 		return err
 	}
@@ -3083,6 +3089,10 @@ func (b *Barrier) verifyLiveReloadLocked(s *SealedRootKey, op string) error {
 		return b.verifyStateMACOf(root, s, op)
 	})
 }
+
+// liveReloadOpenTimeout bounds the root-key open verifyLiveReloadLocked does
+// under the barrier's write lock. A variable so tests can shorten it.
+var liveReloadOpenTimeout = 30 * time.Second
 
 // restampStateMACLocked recomputes s.StateMAC from a plaintext root key. It is
 // called by every operation that changes a covered field. The caller must hold
