@@ -291,6 +291,37 @@ func pollLastUpdate(ctx context.Context, every time.Duration, updates []lastUpda
 	}
 }
 
+// TestPollLastUpdate_WrongReplicaIDAfterSupersededHost checks that a
+// wrong ReplicaID on any Host fails the poll at once, even when an
+// earlier Host in the same poll already reports a term above the polled
+// one.
+func TestPollLastUpdate_WrongReplicaIDAfterSupersededHost(t *testing.T) {
+	const term = 5
+	updates := []lastUpdateReader{
+		func() (config.LeaderInfo, bool) {
+			return config.LeaderInfo{ReplicaID: 1, LeaderID: 2, Term: term + 1}, true
+		},
+		func() (config.LeaderInfo, bool) {
+			return config.LeaderInfo{ReplicaID: 7, LeaderID: 2, Term: term}, true
+		},
+		func() (config.LeaderInfo, bool) {
+			return config.LeaderInfo{ReplicaID: 3, LeaderID: 2, Term: term}, true
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	seen, err := pollLastUpdate(ctx, time.Hour, updates, 2, term)
+	if err == nil {
+		t.Fatalf("pollLastUpdate = (%v, nil), want an error naming Host 2", seen)
+	}
+	if !strings.Contains(err.Error(), "Host 2:") {
+		t.Fatalf("pollLastUpdate error = %q, want it to name Host 2", err)
+	}
+	if seen {
+		t.Fatal("pollLastUpdate reported seen alongside an error")
+	}
+}
+
 // tryAgreedLeader waits until ctx ends for an agreed leader accept takes;
 // ok is false when ctx ended first.
 func (c *leaderEventsCluster) tryAgreedLeader(ctx context.Context, accept func(id, term uint64) bool) (leaderID, term uint64, ok bool) {
