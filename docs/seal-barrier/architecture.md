@@ -434,11 +434,18 @@ second). Exactly one host-wide statement is required, and `WithoutEncryption`
 conflicts only with `WithBarrier` (`ErrAtRestEncryptionConflict`), so
 `WithShardBarriers` combines with either:
 
-- A shard whose resolver returns a barrier is encrypted under it, snapshots
-  and log alike, in every host-wide posture, including `WithoutEncryption` and
-  a `WithBarrier` barrier still in plaintext mode.
+- A shard whose resolver returns a barrier has its snapshots encrypted under
+  it in every host-wide posture, including `WithoutEncryption`. Its log records
+  are under that barrier only on a multiplexing LogDB supplied through
+  `WithLogDB` that keeps a log per barrier: the default write-ahead log writes
+  every shard's log records through the `WithBarrier` barrier, so the per-shard
+  key then protects snapshots only (see the LogDB bullet below for what
+  `NewHost` and `StartShard` refuse).
 - A shard whose resolver returns `nil` takes the host-wide route: the
-  `WithBarrier` barrier, or plaintext when `WithoutEncryption` declared it.
+  `WithBarrier` barrier, or, under `WithoutEncryption`, no barrier from the
+  host. Its snapshots are then plaintext, and so are its log records on the
+  default write-ahead log; a LogDB supplied through `WithLogDB` keeps its
+  records as that store does.
   With neither, `StartShard` fails closed with `ErrShardBarrierUnresolved`.
 - A resolved barrier that is sealed fails `StartShard` with `ErrBarrierSealed`.
 - The LogDB must actually hold the shard under that barrier
