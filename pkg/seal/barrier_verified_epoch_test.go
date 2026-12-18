@@ -743,3 +743,133 @@ func TestBarrier_VerifiedEpochHook_ResetReenablesEpochOne(t *testing.T) {
 		}
 	}
 }
+
+// forgedEpochBlob returns a copy of blob whose Epoch an attacker raised to
+// epoch without the root key, so its StateMAC no longer verifies.
+func forgedEpochBlob(blob *SealedRootKey, epoch uint64) *SealedRootKey {
+	forged := cloneSealedRootKey(blob)
+	forged.Epoch = epoch
+	forged.KnownEpochs = append(forged.KnownEpochs, epoch)
+	return forged
+}
+
+// TestBarrier_VerifiedEpochHook_FailedUnsealMovesNoFloor covers the backoff
+// write of a failed Unseal (row U1). It hands the persister the blob exactly
+// as loaded, never a raised epoch; the hook sees nothing; and the unverified
+// epoch does not become the in-process rollback floor, so the genuine blob
+// still loads and unseals afterwards.
+func TestBarrier_VerifiedEpochHook_FailedUnsealMovesNoFloor(t *testing.T) {
+	s := testStrategy(t)
+	defer s.Close()
+	blob := sealedBlobForVerifiedEpochTest(t, s)
+	const forged = 1000
+
+	rec := &verifiedEpochRecorder{}
+	b := MustNewBarrier(verifiedEpochCountingOffConfig(rec))
+	if err := b.SetSealedRootKey(forgedEpochBlob(blob, forged)); err != nil {
+		t.Fatalf("SetSealedRootKey(forged epoch) failed: %v", err)
+	}
+	wrong, err := newTestStrategy([]byte("wrong"))
+	if err != nil {
+		t.Fatalf("newTestStrategy failed: %v", err)
+	}
+	defer wrong.Close()
+	if err := b.Unseal(context.Background(), wrong, Credentials{}); err == nil {
+		t.Fatal("Unseal with the wrong credential succeeded")
+	}
+	if !slices.Equal(rec.persisted, []uint64{forged}) {
+		t.Fatalf("persisted epochs = %v, want exactly the loaded epoch [%d]", rec.persisted, uint64(forged))
+	}
+	if len(rec.verified) != 0 {
+		t.Fatalf("VerifiedEpochHook saw %v after a failed Unseal, want nothing", rec.verified)
+	}
+
+	if err := b.SetSealedRootKey(cloneSealedRootKey(blob)); err != nil {
+		t.Fatalf("SetSealedRootKey(genuine epoch-1 blob) after a failed Unseal = %v, want nil: "+
+			"an unverified epoch became the rollback floor", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal(genuine blob) failed: %v", err)
+	}
+	if !slices.Equal(rec.verified, []uint64{1}) {
+		t.Fatalf("VerifiedEpochHook saw %v, want [1]", rec.verified)
+	}
+}
+
+// TestBarrier_NoneStrategyUnsealRaisesNoFloor covers row U2: a no-encryption
+// Unseal adopts the blob's Epoch with no root key to check it, so that epoch
+// must not become the in-process rollback floor.
+func TestBarrier_NoneStrategyUnsealRaisesNoFloor(t *testing.T) {
+	src := MustNewBarrier(DefaultBarrierConfig(1))
+	if err := src.Initialize(context.Background(), NewNoneStrategy(), Credentials{}); err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	if err := src.Seal(); err != nil {
+		t.Fatalf("Seal failed: %v", err)
+	}
+	blob := src.SealedRootKeyData()
+
+	rec := &verifiedEpochRecorder{}
+	b := MustNewBarrier(rec.config())
+	if err := b.SetSealedRootKey(forgedEpochBlob(blob, 7)); err != nil {
+		t.Fatalf("SetSealedRootKey(epoch 7) failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), NewNoneStrategy(), Credentials{}); err != nil {
+		t.Fatalf("Unseal failed: %v", err)
+	}
+	if got := b.CurrentEpoch(); got != 7 {
+		t.Fatalf("CurrentEpoch = %d, want the loaded 7", got)
+	}
+	if err := b.SetSealedRootKey(cloneSealedRootKey(blob)); err != nil {
+		t.Fatalf("SetSealedRootKey(epoch 1) after a no-encryption Unseal = %v, want nil: "+
+			"an unchecked epoch became the rollback floor", err)
+	}
+	if len(rec.verified) != 0 {
+		t.Fatalf("VerifiedEpochHook saw %v in no-encryption mode, want nothing", rec.verified)
+	}
+}
+
+// TestBarrier_SetSealedRootKey_SealedForgedEpochRaisesNoFloor covers row L3 on
+// a sealed barrier. A sealed barrier holds no root key, so a reloaded blob is
+// not checked until Unseal; one forged high-epoch blob must not become the
+// floor that refuses the genuine blob, which must still load and unseal.
+func TestBarrier_SetSealedRootKey_SealedForgedEpochRaisesNoFloor(t *testing.T) {
+	s := testStrategy(t)
+	defer s.Close()
+
+	rec := &verifiedEpochRecorder{}
+	b := MustNewBarrier(verifiedEpochCountingOffConfig(rec))
+	if err := b.Initialize(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal failed: %v", err)
+	}
+	genuine := cloneSealedRootKey(b.SealedRootKeyData())
+
+	if err := b.SetSealedRootKey(forgedEpochBlob(genuine, 1000)); err != nil {
+		t.Fatalf("SetSealedRootKey(forged epoch) on a sealed barrier failed: %v", err)
+	}
+	if err := b.SetSealedRootKey(cloneSealedRootKey(genuine)); err != nil {
+		t.Fatalf("SetSealedRootKey(genuine) after a forged reload = %v, want nil: "+
+			"an unverified epoch became the rollback floor", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal(genuine) failed: %v", err)
+	}
+	if !slices.Equal(rec.verified, []uint64{1}) {
+		t.Fatalf("VerifiedEpochHook saw %v, want [1]", rec.verified)
+	}
+
+	// The verified floor still holds: once sealed again at epoch 2, the
+	// epoch-1 blob is a rollback.
+	if _, err := b.Rotate(context.Background()); err != nil {
+		t.Fatalf("Rotate failed: %v", err)
+	}
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal failed: %v", err)
+	}
+	if err := b.SetSealedRootKey(cloneSealedRootKey(genuine)); !errors.Is(err, ErrSealedEpochRollback) {
+		t.Fatalf("SetSealedRootKey(epoch 1) below the verified epoch 2 = %v, want ErrSealedEpochRollback", err)
+	}
+}
