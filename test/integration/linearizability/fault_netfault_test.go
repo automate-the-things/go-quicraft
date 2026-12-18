@@ -68,6 +68,7 @@ import (
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
+	"github.com/jeremyhahn/go-quicraft/test/membership"
 	"github.com/jeremyhahn/go-quicraft/test/netfault"
 )
 
@@ -381,6 +382,18 @@ func snapshotShardConfig(shardID, replicaID uint64) config.Config {
 // startCountingShard starts the shard on every founder with snapshotShardConfig
 // and state machines that count their snapshot recoveries, indexed by node.
 // It is startShardWithConfig with the create function wrapped.
+// countingCreateFunc is kvCreateFunc with every machine wrapped in a
+// recoveryCountingSM counting into n. Every replica of a counting shard,
+// founder or added later, takes its machines from here, so all of them save
+// and recover the same tagged snapshot format.
+func countingCreateFunc(n *recoveryCounter) (sm.CreateFunc, *smTracker) {
+	inner, tracker := kvCreateFunc()
+	createFn := func(sid, rid uint64) interface{} {
+		return &recoveryCountingSM{kvStateMachine: inner(sid, rid).(*kvStateMachine), recoveries: n}
+	}
+	return createFn, tracker
+}
+
 func startCountingShard(t *testing.T, c *testCluster, shardID uint64) []*recoveryCounter {
 	t.Helper()
 	members := c.members()
@@ -388,13 +401,9 @@ func startCountingShard(t *testing.T, c *testCluster, shardID uint64) []*recover
 	counts := make([]*recoveryCounter, len(c.hosts))
 	for i, h := range c.hosts {
 		replicaID := uint64(i + 1)
-		inner, tracker := kvCreateFunc()
-		trackers[i] = tracker
 		counts[i] = new(recoveryCounter)
-		n := counts[i]
-		createFn := func(sid, rid uint64) interface{} {
-			return &recoveryCountingSM{kvStateMachine: inner(sid, rid).(*kvStateMachine), recoveries: n}
-		}
+		createFn, tracker := countingCreateFunc(counts[i])
+		trackers[i] = tracker
 		scfg := snapshotShardConfig(shardID, replicaID)
 		scfg.MemberIdentities = c.identities()
 		if err := h.StartShard(members, false, createFn, scfg); err != nil {
@@ -403,6 +412,47 @@ func startCountingShard(t *testing.T, c *testCluster, shardID uint64) []*recover
 	}
 	c.trackers = trackers
 	return counts
+}
+
+// addCountingNode is testCluster.addNode for a shard started with
+// startCountingShard: the joiner runs countingCreateFunc's machines and
+// snapshotShardConfig, so a founder's tagged snapshot, which the joiner may
+// receive as its bootstrap, is read in the format it was written in. It
+// returns the new node's index and its recovery counter.
+func addCountingNode(t *testing.T, c *testCluster, shardID uint64) (int, *recoveryCounter) {
+	t.Helper()
+	cfg := testHostConfig(t, kernelAddr, c.ca.Leaf(t))
+	cfg.EventListener = c.timeline.listener()
+	h, err := quicraft.NewHost(cfg, quicraft.WithoutEncryption())
+	if err != nil {
+		t.Fatalf("addCountingNode: NewHost failed: %v", err)
+	}
+	addr := h.RaftAddress()
+	cfg.RaftAddress = addr
+	cfg.ListenAddress = addr
+	newReplicaID := uint64(len(c.addrs) + 1)
+	if err := membership.TryAddNode(c.leaderHost, shardID, newReplicaID, addr, h.NodeIdentity(), membershipTimeout); err != nil {
+		h.Close()
+		t.Fatalf("addCountingNode: %v", err)
+	}
+	counts := new(recoveryCounter)
+	createFn, tracker := countingCreateFunc(counts)
+	scfg := snapshotShardConfig(shardID, newReplicaID)
+	scfg.MemberIdentities = c.identities()
+	if err := h.StartShard(nil, true, createFn, scfg); err != nil {
+		h.Close()
+		t.Fatalf("addCountingNode: StartShard(join=true) replica=%d failed: %v", newReplicaID, err)
+	}
+	c.hostsMu.Lock()
+	idx := len(c.hosts)
+	c.hosts = append(c.hosts, h)
+	c.addrs = append(c.addrs, addr)
+	c.configs = append(c.configs, cfg)
+	c.trackers = append(c.trackers, tracker)
+	c.stopped = append(c.stopped, atomic.Bool{})
+	c.ids = append(c.ids, h.NodeIdentity())
+	c.hostsMu.Unlock()
+	return idx, counts
 }
 
 // isolateUntilSnapshot cuts node idx off, waits until the leader has applied
@@ -1484,7 +1534,8 @@ func TestFaults_AllAtOnce(t *testing.T) {
 
 	// Membership: add a node.
 	end = w.phase("add a node", nil, nil)
-	newIdx := cluster.addNode(shardID)
+	// The founders run the tagged snapshot format, so the joiner must too.
+	newIdx, _ := addCountingNode(t, cluster, shardID)
 	t.Logf("added node[%d]", newIdx)
 	waitForJoin(t, cluster, shardID, newIdx)
 	end()
@@ -1602,5 +1653,42 @@ func TestRecoveryCountingSM_SnapshotNamesItsCreator(t *testing.T) {
 	}
 	if !dst.recoveries.recoveredSince(0, 6, serialMark, 2) {
 		t.Fatal("the recovery of a peer's snapshot saved after the mark did not count")
+	}
+}
+
+// TestFaults_CountingJoinerReadsFounderSnapshot saves a snapshot on a founder
+// machine of a counting shard and recovers it on the machine addCountingNode
+// gives a joiner: the joiner must read the tagged format, recovering the
+// founder's index and data and recording the founder as the creator.
+func TestFaults_CountingJoinerReadsFounderSnapshot(t *testing.T) {
+	ctx := context.Background()
+	founderFn, _ := countingCreateFunc(new(recoveryCounter))
+	founder := founderFn(1, 1).(*recoveryCountingSM)
+	cmd := encodeKVCmd(opPut, "k", "v")
+	if err := founder.Update(ctx, []sm.Entry{{Index: 9, Cmd: cmd}}, make([]sm.Result, 1)); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := founder.SaveSnapshot(ctx, &buf, nil); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	joinerCounts := new(recoveryCounter)
+	joinerFn, tracker := countingCreateFunc(joinerCounts)
+	m := joinerFn(1, 6)
+	joiner, ok := m.(*recoveryCountingSM)
+	if !ok {
+		t.Fatalf("joiner machine is %T, want *recoveryCountingSM", m)
+	}
+	if tracker.Get(1, 6) == nil {
+		t.Fatal("the joiner's wrapped machine is not tracked")
+	}
+	if err := joiner.RecoverFromSnapshot(ctx, &buf, nil); err != nil {
+		t.Fatalf("RecoverFromSnapshot: %v", err)
+	}
+	if got := joinerCounts.ok; len(got) != 1 || got[0].index != 9 || got[0].creator != 1 {
+		t.Fatalf("recorded %+v, want index 9 and creator 1", got)
+	}
+	if v, err := joiner.Lookup(ctx, "k"); err != nil || v != "v" {
+		t.Fatalf("recovered k=%v (%v), want v", v, err)
 	}
 }
