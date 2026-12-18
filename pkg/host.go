@@ -2892,12 +2892,12 @@ func (c *hostEngineCallback) OnSnapshotCompleted(shardID uint64, index uint64, o
 		// InstallSnapshot alone has no entry past the snapshot, so
 		// OnApplied never fires and a read confirmed at or below index
 		// (SyncGetShardMembership's fence) would wait to its deadline.
-		// The engine does not apply entries while it recovers a
-		// snapshot, so the check and the store do not race OnApplied;
-		// an older snapshot never lowers the applied index.
-		if index > ns.lastApplied.Load() {
-			c.completeAppliedReads(ns, shardID, index)
-		}
+		// The snapshot pool wakes the step worker before this callback,
+		// so OnApplied may already be advancing past index: the
+		// comparison and the store share pendingReadsMu (the raise in
+		// completeAppliedReads), and neither an older snapshot nor a
+		// racing apply above this one is ever overwritten by it.
+		c.completeAppliedReads(ns, shardID, index)
 	}
 
 	// Fire event listener callbacks — dispatched, never inline: see
