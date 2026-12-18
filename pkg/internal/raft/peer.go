@@ -1890,8 +1890,12 @@ func (p *Peer) InvalidateLease() {
 // so proposals queued before the pause are forwarded on rather than dropped;
 // a leader or candidate rejoins with no leader and learns the current one
 // from its first heartbeat. Nothing is persisted: the term and vote are
-// unchanged. Must be called with the node's raftMu held and while no worker
-// is stepping the peer.
+// unchanged. A TimeoutNow deferred before the pause (deferredTimeoutNow) is
+// dropped: the transfer it belonged to is stale once the shard has paused,
+// and replaying it at the first tick after resume would start an election
+// against a leader that is still active, in place of the fresh election
+// timeout this rejoin grants (#1651). Must be called with the node's raftMu
+// held and while no worker is stepping the peer.
 func (p *Peer) RejoinAfterPause() {
 	leaderID := noLeader
 	if p.r.state == follower {
@@ -1899,6 +1903,9 @@ func (p *Peer) RejoinAfterPause() {
 	}
 	p.r.becomeFollower(p.r.term, leaderID)
 	p.syncLeaderID()
+	p.deferredTimeoutNow = proto.Message{}
+	p.hasDeferredTimeoutNow = false
+	p.deferredTimeoutNowChecked = false
 }
 
 // GetPiggybackUpdate extracts committed entries, messages, and the
