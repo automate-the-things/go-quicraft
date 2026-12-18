@@ -1998,7 +1998,6 @@ func TestNetFaultIdentity_RoundTrip(t *testing.T) {
 	}
 }
 
-
 // TestNetFaultTracker_RetiredQueueKeepsItsOwnIdentities retires a send queue
 // that still holds an identified message, lets a fresh queue and worker serve
 // the same target, and then drains the retired queue concurrently with it:
