@@ -71,13 +71,16 @@ func compatTests(dir, kept string) ([]string, error) {
 	}
 	fset := token.NewFileSet()
 	production := map[string]bool{}
-	var tests, all []*ast.File
+	var tests []*ast.File
+	// A directory holds a package and its external _test package: each is
+	// resolved against its own declarations.
+	byPkg := map[string][]*ast.File{}
 	for _, p := range paths {
 		f, err := parser.ParseFile(fset, p, nil, parser.SkipObjectResolution)
 		if err != nil {
 			return nil, err
 		}
-		all = append(all, f)
+		byPkg[f.Name.Name] = append(byPkg[f.Name.Name], f)
 		if strings.HasSuffix(p, "_test.go") {
 			tests = append(tests, f)
 			continue
@@ -88,17 +91,23 @@ func compatTests(dir, kept string) ([]string, error) {
 			}
 		}
 	}
-	starters := subtestStarters(all)
 	loader := goldenPath()
+	decls := map[string]*pkgDecls{}
+	starters := map[string]map[string]bool{}
+	for pkg, files := range byPkg {
+		decls[pkg] = indexDecls(files)
+		starters[pkg] = subtestStarters(files, decls[pkg], loader)
+	}
 	var names []string
 	for _, f := range tests {
-		golden := goldenImports(f, loader)
+		golden, tp := goldenImports(f, loader), testingImports(f)
+		pkg := f.Name.Name
 		for _, d := range f.Decls {
 			fn, ok := d.(*ast.FuncDecl)
 			if !ok || fn.Recv != nil || fn.Body == nil || !isTestName(fn.Name.Name) {
 				continue
 			}
-			sc := newTestScope(fn, starters, golden)
+			sc := newTestScope(fn, starters[pkg], decls[pkg], golden, tp)
 			found, err := decodingTests(fn.Name.Name, nil, fn.Body, kept, production, sc)
 			if err != nil {
 				return nil, err
@@ -245,7 +254,7 @@ func reportedNames(fn *ast.FuncDecl, sc testScope) (counts map[string]int, open 
 		name:      fn.Name.Name,
 		counts:    map[string]int{fn.Name.Name: 1},
 	}
-	w.visit(w.name, tParam(fn.Type), fn.Body, false)
+	w.visit(w.name, tParam(fn.Type, sc.testing), fn.Body, false)
 	return w.counts, w.open
 }
 
@@ -320,7 +329,7 @@ func (w *nameWalker) visitRun(parent, recv string, call *ast.CallExpr, repeated 
 		w.counts[full]++
 	}
 	if isBody {
-		w.visit(full, tParam(fn.Type), fn.Body, repeated)
+		w.visit(full, tParam(fn.Type, w.testing), fn.Body, repeated)
 	} else {
 		w.open = append(w.open, full)
 	}
@@ -328,12 +337,12 @@ func (w *nameWalker) visitRun(parent, recv string, call *ast.CallExpr, repeated 
 
 // tParam returns the name of the first parameter of ft when it is a named
 // *testing.T or testing.TB, or "" when there is none or it is "_".
-func tParam(ft *ast.FuncType) string {
+func tParam(ft *ast.FuncType, tp testingPkg) string {
 	if ft.Params == nil || len(ft.Params.List) == 0 {
 		return ""
 	}
 	first := ft.Params.List[0]
-	if !isTestingT(first.Type) || len(first.Names) == 0 || first.Names[0].Name == "_" {
+	if !isTestingT(first.Type, tp) || len(first.Names) == 0 || first.Names[0].Name == "_" {
 		return ""
 	}
 	return first.Names[0].Name
@@ -429,24 +438,35 @@ func calleeName(call *ast.CallExpr) string {
 	return ""
 }
 
-// subtestStarters maps the names of the package's functions, methods and
-// package-level variables to whether they can start a subtest: their body,
-// function literals included, holds a t.Run call or uses the name of another
-// of them, called or as a value (an argument, an assigned value, a table
-// element or a method value), since a function handed a starter may call it.
-// A name declared in the package that starts none maps to false, so a name
-// missing from the map is not declared in the package.
-// Names are matched alone, without a receiver or package, so a name shared by
+// subtestStarters returns the names of the package's functions, methods and
+// package-level variables that can start a subtest: their body, function
+// literals included, holds a t.Run call, hands a *testing.T to a call it
+// cannot resolve to a declaration of the package (see callScope.handsTOff),
+// or uses the name of another of them, called or as a value (an argument, an
+// assigned value, a table element or a method value), since a function handed
+// a starter may call it. A helper that hands its t to another package's
+// function, a method of a value of unknown type or a local closure is a
+// starter: that call may start a subtest under the t it is handed.
+// Names are used alone, without a receiver or package, so a name shared by
 // a starter and another function counts as a starter: the gate refuses a test
 // it cannot prove identified rather than credit a sibling's PASS.
-func subtestStarters(files []*ast.File) map[string]bool {
-	bodies := map[string][]ast.Node{}
+func subtestStarters(files []*ast.File, decls *pkgDecls, loader string) map[string]bool {
+	type body struct {
+		node ast.Node
+		cs   callScope
+	}
+	bodies := map[string][]body{}
 	for _, f := range files {
+		golden, tp := goldenImports(f, loader), testingImports(f)
 		for _, d := range f.Decls {
 			switch d := d.(type) {
 			case *ast.FuncDecl:
 				if d.Body != nil {
-					bodies[d.Name.Name] = append(bodies[d.Name.Name], d.Body)
+					name := d.Name.Name
+					if recv := recvTypeName(d); recv != "" {
+						name = recv + "." + name
+					}
+					bodies[name] = append(bodies[name], body{d.Body, newCallScope(d, decls, golden, tp)})
 				}
 			case *ast.GenDecl:
 				for _, sp := range d.Specs {
@@ -456,40 +476,43 @@ func subtestStarters(files []*ast.File) map[string]bool {
 					}
 					for i, n := range vs.Names {
 						if i < len(vs.Values) {
-							bodies[n.Name] = append(bodies[n.Name], vs.Values[i])
+							v := vs.Values[i]
+							bodies[n.Name] = append(bodies[n.Name], body{v, newCallScope(v, decls, golden, tp)})
 						}
 					}
 				}
 			}
 		}
 	}
-	starters := map[string]bool{}
-	for name := range bodies {
-		starters[name] = false
-	}
+	starts := map[string]bool{}
+	names := map[string]bool{}
 	for changed := true; changed; {
 		changed = false
-		for name, nodes := range bodies {
-			if starters[name] {
+		for key, bs := range bodies {
+			if starts[key] {
 				continue
 			}
-			for _, b := range nodes {
-				starters[name] = starters[name] || startsSubtest(b, starters)
+			for _, b := range bs {
+				if startsSubtest(b.node, b.cs, names) {
+					starts[key] = true
+					names[key[strings.LastIndexByte(key, '.')+1:]] = true
+					changed = true
+					break
+				}
 			}
-			changed = changed || starters[name]
 		}
 	}
-	return starters
+	return names
 }
 
-// startsSubtest reports whether b holds a t.Run call or uses the name of a
-// function in starters.
-func startsSubtest(b ast.Node, starters map[string]bool) bool {
+// startsSubtest reports whether b holds a t.Run call, a call cs cannot resolve
+// that is handed a *testing.T, or uses a name in starters.
+func startsSubtest(b ast.Node, cs callScope, starters map[string]bool) bool {
 	found := false
 	ast.Inspect(b, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.CallExpr:
-			found = found || isRunCall(n)
+			found = found || isRunCall(n) || cs.handsTOff(n)
 		case *ast.Ident:
 			found = found || starters[n.Name]
 		}
@@ -502,7 +525,7 @@ func startsSubtest(b ast.Node, starters map[string]bool) bool {
 // *testing.T or testing.TB parameter. Names are not scoped: a name bound to a
 // *testing.T anywhere in fn counts everywhere in it, which can only open more
 // test names.
-func testingTNames(fn *ast.FuncDecl) map[string]bool {
+func testingTNames(fn ast.Node, tp testingPkg) map[string]bool {
 	names := map[string]bool{}
 	ast.Inspect(fn, func(n ast.Node) bool {
 		ft, ok := n.(*ast.FuncType)
@@ -510,7 +533,7 @@ func testingTNames(fn *ast.FuncDecl) map[string]bool {
 			return true
 		}
 		for _, field := range ft.Params.List {
-			if !isTestingT(field.Type) {
+			if !isTestingT(field.Type, tp) {
 				continue
 			}
 			for _, id := range field.Names {
@@ -523,16 +546,49 @@ func testingTNames(fn *ast.FuncDecl) map[string]bool {
 }
 
 // isTestingT reports whether typ is *testing.T or testing.TB.
-func isTestingT(typ ast.Expr) bool {
+// testingPkg holds the names a file imports package testing under: the
+// identifiers of its named or default imports, and whether it dot-imports it.
+type testingPkg struct {
+	names map[string]bool
+	dot   bool
+}
+
+// testingImports returns the names f imports the package of import path
+// "testing" under, so a test whose file renames the import ("tst *tst.T") is
+// read as the test it is.
+func testingImports(f *ast.File) testingPkg {
+	tp := testingPkg{names: map[string]bool{}}
+	for _, im := range f.Imports {
+		if path, err := strconv.Unquote(im.Path.Value); err != nil || path != "testing" {
+			continue
+		}
+		switch {
+		case im.Name == nil:
+			tp.names["testing"] = true
+		case im.Name.Name == ".":
+			tp.dot = true
+		case im.Name.Name != "_":
+			tp.names[im.Name.Name] = true
+		}
+	}
+	return tp
+}
+
+// isTestingT reports whether typ is *testing.T or testing.TB, the package
+// testing named as the file tp imports it.
+func isTestingT(typ ast.Expr, tp testingPkg) bool {
 	if star, ok := typ.(*ast.StarExpr); ok {
 		typ = star.X
 	}
-	sel, ok := typ.(*ast.SelectorExpr)
-	if !ok {
-		return false
+	isT := func(name string) bool { return name == "T" || name == "TB" }
+	switch typ := typ.(type) {
+	case *ast.Ident:
+		return tp.dot && isT(typ.Name)
+	case *ast.SelectorExpr:
+		pkg, ok := typ.X.(*ast.Ident)
+		return ok && tp.names[pkg.Name] && isT(typ.Sel.Name)
 	}
-	pkg, ok := sel.X.(*ast.Ident)
-	return ok && pkg.Name == "testing" && (sel.Sel.Name == "T" || sel.Sel.Name == "TB")
+	return false
 }
 
 // handsT reports whether call is handed one of the names in tNames as an
@@ -547,37 +603,285 @@ func handsT(call *ast.CallExpr, tNames map[string]bool) bool {
 }
 
 // testScope holds what the walkers of one test need to tell whether a call
-// can start a subtest: the package's subtest starters (see subtestStarters),
-// the names the test binds a *testing.T to (see testingTNames), and the
-// names under which the test's file imports pkg/internal/golden, the test does
-// not bind again (see goldenImports).
+// can start a subtest: the names of the package's subtest starters (see
+// subtestStarters), the callScope of the test, and the names its file imports
+// package testing under (see testingImports).
 type testScope struct {
+	callScope
 	starters map[string]bool
-	tNames   map[string]bool
-	golden   map[string]bool
+	testing  testingPkg
 }
 
 // newTestScope returns the testScope of fn, a test of a file that imports
-// pkg/internal/golden under the names in golden.
-func newTestScope(fn *ast.FuncDecl, starters, golden map[string]bool) testScope {
-	bound := boundNames(fn)
+// pkg/internal/golden under the names in golden and package testing as tp.
+func newTestScope(fn *ast.FuncDecl, starters map[string]bool, decls *pkgDecls, golden map[string]bool, tp testingPkg) testScope {
+	return testScope{callScope: newCallScope(fn, decls, golden, tp), starters: starters, testing: tp}
+}
+
+// pkgDecls indexes what one package of the directory declares, so a call can
+// be resolved to the declaration it runs.
+type pkgDecls struct {
+	// funcs holds the package-level functions (no receiver).
+	funcs map[string]bool
+	// methods holds the methods declared on each named type.
+	methods map[string]map[string]bool
+	// types holds the named types a method call on a value of can be
+	// resolved through: declared at package level, not generic, not an
+	// alias and not an interface (whose method runs whatever the value is).
+	types map[string]bool
+	// results maps a non-generic function to the type in types (or a
+	// pointer to it) its first result is declared with.
+	results map[string]string
+}
+
+// indexDecls returns the declarations of files, the files of one package.
+func indexDecls(files []*ast.File) *pkgDecls {
+	d := &pkgDecls{funcs: map[string]bool{}, methods: map[string]map[string]bool{}, types: map[string]bool{}, results: map[string]string{}}
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok {
+				continue
+			}
+			for _, sp := range gd.Specs {
+				ts, ok := sp.(*ast.TypeSpec)
+				if !ok || ts.TypeParams != nil || ts.Assign.IsValid() {
+					continue
+				}
+				if _, iface := ts.Type.(*ast.InterfaceType); !iface {
+					d.types[ts.Name.Name] = true
+				}
+			}
+		}
+	}
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			if recv := recvTypeName(fn); recv != "" {
+				if d.methods[recv] == nil {
+					d.methods[recv] = map[string]bool{}
+				}
+				d.methods[recv][fn.Name.Name] = true
+				continue
+			}
+			if fn.Recv != nil {
+				continue
+			}
+			d.funcs[fn.Name.Name] = true
+			if fn.Type.TypeParams == nil && fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
+				if t := d.typeName(fn.Type.Results.List[0].Type, nil); t != "" {
+					d.results[fn.Name.Name] = t
+				}
+			}
+		}
+	}
+	return d
+}
+
+// recvTypeName returns the name of the type fn is a method of, "" when fn
+// is a function.
+func recvTypeName(fn *ast.FuncDecl) string {
+	if fn.Recv == nil || len(fn.Recv.List) == 0 {
+		return ""
+	}
+	typ := fn.Recv.List[0].Type
+	if star, ok := typ.(*ast.StarExpr); ok {
+		typ = star.X
+	}
+	switch t := typ.(type) {
+	case *ast.IndexExpr:
+		typ = t.X
+	case *ast.IndexListExpr:
+		typ = t.X
+	}
+	if id, ok := typ.(*ast.Ident); ok {
+		return id.Name
+	}
+	return ""
+}
+
+// typeName returns the name in d.types that typ, or the pointer type typ, is
+// written as, unless bound declares that name again; "" otherwise.
+func (d *pkgDecls) typeName(typ ast.Expr, bound map[string]bool) string {
+	if star, ok := typ.(*ast.StarExpr); ok {
+		typ = star.X
+	}
+	if id, ok := typ.(*ast.Ident); ok && d.types[id.Name] && !bound[id.Name] {
+		return id.Name
+	}
+	return ""
+}
+
+// exprType returns the name in d.types of the type the value e has, read
+// from its syntax alone: T{...}, &T{...}, new(T) or a call of a function of
+// the package declared to return T or *T. It returns "" otherwise, or when
+// bound declares a name it relies on again.
+func (d *pkgDecls) exprType(e ast.Expr, bound map[string]bool) string {
+	if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		e = u.X
+	}
+	switch e := e.(type) {
+	case *ast.CompositeLit:
+		if e.Type != nil {
+			return d.typeName(e.Type, bound)
+		}
+	case *ast.CallExpr:
+		fun, ok := e.Fun.(*ast.Ident)
+		if !ok || bound[fun.Name] {
+			return ""
+		}
+		if fun.Name == "new" && !d.funcs["new"] && len(e.Args) == 1 {
+			return d.typeName(e.Args[0], bound)
+		}
+		if d.funcs[fun.Name] {
+			return d.results[fun.Name]
+		}
+	}
+	return ""
+}
+
+// callScope holds what is needed to resolve the calls of one function, a
+// test or a helper of the package: the package's declarations, the names the
+// function binds (see boundNames), the type each local name is declared with
+// (see localTypes), the names it binds a *testing.T to (see testingTNames),
+// and the names under which its file imports pkg/internal/golden that it
+// does not bind again (see goldenImports).
+type callScope struct {
+	decls  *pkgDecls
+	bound  map[string]bool
+	vars   map[string]string
+	tNames map[string]bool
+	golden map[string]bool
+}
+
+// newCallScope returns the callScope of root, a function declaration or a
+// package-level value of a file that imports pkg/internal/golden under the
+// names in golden and package testing as tp.
+func newCallScope(root ast.Node, decls *pkgDecls, golden map[string]bool, tp testingPkg) callScope {
+	bound := boundNames(root)
 	own := map[string]bool{}
 	for name := range golden {
 		if !bound[name] {
 			own[name] = true
 		}
 	}
-	return testScope{starters: starters, tNames: testingTNames(fn), golden: own}
+	return callScope{
+		decls:  decls,
+		bound:  bound,
+		vars:   localTypes(root, decls, bound),
+		tNames: testingTNames(root, tp),
+		golden: own,
+	}
 }
 
-// handsTOff reports whether call is handed a *testing.T of the test and its
-// function is not declared in the package, so it may start a subtest under
-// that test, and is not the shared fixture loader (see fixtureCall).
-func (sc testScope) handsTOff(call *ast.CallExpr) bool {
-	if _, declared := sc.starters[calleeName(call)]; declared {
-		return false
+// declared reports whether call is resolved to a function or method the
+// package declares: f(...) of a package-level function f the scope does not
+// bind again, or x.m(...) where every declaration of the local name x gives
+// it the same type T of the package (see localTypes) and m is declared on T.
+// Any other call is unresolved: a function of another package, a method of a
+// value whose type is not read from the source, a closure, a field or a
+// package-level variable may run anything.
+func (cs callScope) declared(call *ast.CallExpr) bool {
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		return cs.decls.funcs[fun.Name] && !cs.bound[fun.Name]
+	case *ast.SelectorExpr:
+		x, ok := fun.X.(*ast.Ident)
+		if !ok {
+			return false
+		}
+		t := cs.vars[x.Name]
+		return t != "" && cs.decls.methods[t][fun.Sel.Name]
 	}
-	return handsT(call, sc.tNames) && !fixtureCall(call, sc.golden)
+	return false
+}
+
+// handsTOff reports whether call is handed a *testing.T of the scope and
+// cannot be resolved to a declaration of the package (see declared), so it
+// may start a subtest under that test, and is not the shared fixture loader
+// (see fixtureCall). A declared function handed a t is followed through
+// subtestStarters instead.
+func (cs callScope) handsTOff(call *ast.CallExpr) bool {
+	return !cs.declared(call) && handsT(call, cs.tNames) && !fixtureCall(call, cs.golden)
+}
+
+// localTypes maps each name root binds (its receiver, the parameters and
+// results of it and of its function literals, and the names its statements
+// declare) to the name in decls.types of the type it is declared with (see
+// pkgDecls.exprType), or "" when a declaration of it gives no such type or
+// two give different ones. Names are not scoped, which can only leave more
+// calls unresolved.
+func localTypes(root ast.Node, decls *pkgDecls, bound map[string]bool) map[string]string {
+	types := map[string]string{}
+	note := func(id *ast.Ident, typ string) {
+		if id == nil || id.Name == "_" {
+			return
+		}
+		if prev, seen := types[id.Name]; seen && prev != typ {
+			typ = ""
+		}
+		types[id.Name] = typ
+	}
+	fields := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, f := range fl.List {
+			t := decls.typeName(f.Type, bound)
+			for _, id := range f.Names {
+				note(id, t)
+			}
+		}
+	}
+	ast.Inspect(root, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncDecl:
+			fields(n.Recv)
+		case *ast.FuncType:
+			fields(n.Params)
+			fields(n.Results)
+		case *ast.AssignStmt:
+			if n.Tok != token.DEFINE {
+				return true
+			}
+			for i, e := range n.Lhs {
+				id, _ := e.(*ast.Ident)
+				t := ""
+				switch {
+				case len(n.Rhs) == len(n.Lhs):
+					t = decls.exprType(n.Rhs[i], bound)
+				case len(n.Rhs) == 1 && i == 0:
+					if call, ok := n.Rhs[0].(*ast.CallExpr); ok {
+						t = decls.exprType(call, bound)
+					}
+				}
+				note(id, t)
+			}
+		case *ast.RangeStmt:
+			if n.Tok == token.DEFINE {
+				k, _ := n.Key.(*ast.Ident)
+				v, _ := n.Value.(*ast.Ident)
+				note(k, "")
+				note(v, "")
+			}
+		case *ast.ValueSpec:
+			for i, id := range n.Names {
+				t := ""
+				switch {
+				case n.Type != nil:
+					t = decls.typeName(n.Type, bound)
+				case len(n.Values) == len(n.Names):
+					t = decls.exprType(n.Values[i], bound)
+				}
+				note(id, t)
+			}
+		}
+		return true
+	})
+	return types
 }
 
 // mayStartSubtest reports whether body, function literals included, can start
@@ -668,10 +972,11 @@ func fixtureCall(call *ast.CallExpr, golden map[string]bool) bool {
 	return ok && golden[pkg.Name] && (sel.Sel.Name == "Load" || sel.Sel.Name == "Check")
 }
 
-// boundNames returns every name fn declares: its receiver, the parameters
-// and results of fn and of its function literals, and the names its
-// statements declare. A name bound again may no longer be the import.
-func boundNames(fn *ast.FuncDecl) map[string]bool {
+// boundNames returns every name fn, a function declaration or a value,
+// declares: its receiver, the parameters and results of it and of its
+// function literals, and the names its statements declare. A name bound again
+// may no longer be the import or the package's declaration.
+func boundNames(fn ast.Node) map[string]bool {
 	names := map[string]bool{}
 	fields := func(fl *ast.FieldList) {
 		if fl == nil {
@@ -683,9 +988,10 @@ func boundNames(fn *ast.FuncDecl) map[string]bool {
 			}
 		}
 	}
-	fields(fn.Recv)
 	ast.Inspect(fn, func(n ast.Node) bool {
 		switch n := n.(type) {
+		case *ast.FuncDecl:
+			fields(n.Recv)
 		case *ast.FuncType:
 			fields(n.Params)
 			fields(n.Results)

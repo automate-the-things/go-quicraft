@@ -434,6 +434,28 @@ func TestDecodesPrevious(t *testing.T) {
 	checkOld(t, b)
 }
 `
+	// aliasedTestingReadsKept decodes the kept bytes in a literally named
+	// subtest of a file that imports package testing under another name: the
+	// gate resolves the import by its path, not by the name testing.
+	aliasedTestingReadsKept = `package proto
+
+import (
+	"os"
+	tst "testing"
+)
+
+func TestDecodesPrevious(tt *tst.T) {
+	tt.Run("old", func(t *tst.T) {
+		b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := Decode(b); err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
 	// goldenLoaderReadsKept decodes the kept bytes in a literally named
 	// subtest that loads them through the shared fixture loader
 	// pkg/internal/golden, which is handed the subtest's t.
@@ -536,6 +558,107 @@ func TestDecodesPrevious(t *testing.T) {
 			t.Fatalf("decoded %q, %v", got, err)
 		}
 	})
+}
+`
+	// extHarness is a package of the fixture repository whose method Open
+	// and function Start each start a subtest that skips.
+	extHarness = `package extharness
+
+import "testing"
+
+type H struct{}
+
+func (H) Open(t *testing.T, b []byte) {
+	t.Run("old", func(t *testing.T) { t.Skip("later") })
+}
+
+func Start(t *testing.T, b []byte) {
+	t.Run("old", func(t *testing.T) { t.Skip("later") })
+}
+`
+	// sameNameMethodReadsKept names the kept file and calls Decode, then
+	// hands its t to extharness.H's Open, which starts a subtest that skips.
+	// The package declares a harmless Open of its own: the call is resolved
+	// by its receiver, not by its name alone.
+	sameNameMethodReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func Open() {}
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	h := extharness.H{}
+	h.Open(t, b)
+}
+`
+	// helperHandsTOffReadsKept names the kept file and calls Decode, then
+	// hands its t to a helper of the package that hands it on to
+	// extharness.Start, which starts a subtest that skips.
+	helperHandsTOffReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func checkOld(t *testing.T, b []byte) { extharness.Start(t, b) }
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	checkOld(t, b)
+}
+`
+	// localMethodReadsKept decodes the kept bytes in a test that hands its t
+	// to a method of a type the package declares, whose receiver is read
+	// from the source: the method starts no subtest, so the test is a leaf.
+	localMethodReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+type checker struct{ want string }
+
+func newChecker() *checker { return &checker{want: "old bytes\x00\x01"} }
+
+func (c *checker) check(t *testing.T, got string) {
+	if got != c.want {
+		t.Fatalf("decoded %q", got)
+	}
+}
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newChecker()
+	c.check(t, got)
 }
 `
 	// goldenOther adds Other to the fixture repository's
@@ -1029,6 +1152,22 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 			t.Fatalf("gate failed with the retained record read through golden.Load: %v\n%s", err, out)
 		}
 	})
+	t.Run("retained record read in a subtest of a file importing testing under an alias passes", func(t *testing.T) {
+		r := released(t)
+		r.write("pkg/proto/golden_previous_test.go", aliasedTestingReadsKept)
+		r.commit("import testing under an alias")
+		if out, err := r.gateAt(prev, version); err != nil {
+			t.Fatalf("gate failed with the retained record read under an aliased testing import: %v\n%s", err, out)
+		}
+	})
+	t.Run("retained record read in a test handing t to a resolved local method passes", func(t *testing.T) {
+		r := released(t)
+		r.write("pkg/proto/golden_previous_test.go", localMethodReadsKept)
+		r.commit("check the decoded bytes through a local method")
+		if out, err := r.gateAt(prev, version); err != nil {
+			t.Fatalf("gate failed with t handed to a resolved local method: %v\n%s", err, out)
+		}
+	})
 	goldenSrc := readFile(t, filepath.Join(repoRoot, "pkg/internal/golden/golden.go"))
 	for _, tc := range []struct {
 		name  string
@@ -1041,6 +1180,10 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 			map[string]string{"pkg/proto/pkg/internal/golden/golden.go": goldenSrc}, nestedLoaderReadsKept},
 		{"kept copy loaded beside another golden function handed t is refused",
 			map[string]string{"pkg/internal/golden/other.go": goldenOther}, otherGoldenCallReadsKept},
+		{"kept copy decoded beside another package's method sharing a local function's name is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, sameNameMethodReadsKept},
+		{"kept copy decoded beside a local helper handing t to another package is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, helperHandsTOffReadsKept},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := released(t)
