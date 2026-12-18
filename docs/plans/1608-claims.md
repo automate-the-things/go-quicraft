@@ -9,12 +9,12 @@ No text of the threat model is changed here; this table is read before any edit.
 
 | Verdict | Rows |
 |---|---|
-| TRUE | 105 |
-| PARTIAL | 16 |
-| FALSE | 0 |
-| UNPROVEN | 14 |
+| TRUE | 120 |
+| PARTIAL | 10 |
+| FALSE | 4 |
+| UNPROVEN | 5 |
 
-Rows to **reword**: P2.7, P4.1, P8.2, T2.10, T3.18, T3.31, T3.33, T4.5, T5.14, T7.1, T7.2, T8.2, T9.1.
+Rows to **reword**: P2.7, P4.1, P8.2, T2.4, T2.10, T3.18, T3.31, T3.33, T3.48, T3.49, T3.50, T4.5, T4.13, T5.14, T7.1, T7.2, T8.2, T9.1.
 Rows to **delete**: none. (Rows UNPROVEN only because the code lives in another
 repository, go-qrdb or go-xkms, are marked keep-as-design or reword to cite that
 repository; see T8.2.)
@@ -29,11 +29,7 @@ Most important findings:
 
 ## Review findings (issue #1680 and the PR #1608 review)
 
-This lane had no forge access (`gh` unauthenticated in the lane container), so
-the text of #1680 and of the PR review could not be read. The findings of the
-review rounds are recorded on the row branch by its fix commits; each recorded
-topic maps to rows below. **The reviewer must confirm the mapping against #1680
-itself**; any #1680 finding not listed here has no row yet.
+These topics come from the row branch's fix commits. The findings of #1680 are mapped one by one in the last section, "#1680 findings".
 
 | Review topic (fix commit on row/1605) | Rows |
 |---|---|
@@ -133,7 +129,7 @@ itself**; any #1680 finding not listed here has no row yet.
 | T3.3 | A `WithLogDB` store never receives the `WithBarrier` barrier. | TRUE | `waldb.WithBarrier` only in the default branch pkg/host.go:4229-4244 | keep |
 | T3.4 | `WithShardBarriers` does not by itself encrypt a shard's log records. | TRUE | pkg/host.go:4249-4254 | keep |
 | T3.5 | Snapshot under the shard's own barrier, `WithBarrier` only when none. | TRUE | pkg/host.go:658-672 | keep |
-| T3.6 | Own `NoneStrategy` barrier writes plaintext snapshots under an encrypting `WithBarrier`. | TRUE | pkg/host.go:658-660; test pkg/host_shard_barrier_posture_test.go:380 | keep |
+| T3.6 | Own `NoneStrategy` barrier writes plaintext snapshots under an encrypting `WithBarrier`. | TRUE | pkg/host.go:658-660; test pkg/host_shard_barrier_posture_test.go:380; that test's assertions (:424) check only for plaintext bytes and the absence of a marker, so they also pass if the shard's barrier were dropped (epoch 0, no decrypt scratch) or the artifact were unreadable (#1680 finding 6): the verdict rests on the code | keep; the test should check the recorded epochs and decode each artifact with its expected barrier |
 | T3.7 | With both options over the default WAL, logs are under the host-wide barrier and the host warns at start. | TRUE | `logger.Warn("per-shard barriers do not cover the default WAL…")` pkg/host.go:4249-4254 | keep |
 | T3.8 | Per-shard log keys need a multiplexing `WithLogDB` store. | TRUE | pkg/host.go:776-801 | keep |
 | T3.9 | `NewHost` refuses a log store that would keep records in plaintext. | TRUE | pkg/host.go:4207-4225 | keep |
@@ -175,6 +171,9 @@ itself**; any #1680 finding not listed here has no row yet.
 | T3.45 | A failed removal there is logged and the leftover stays. | TRUE | `sweepExportOrphans`: `os.RemoveAll` failure → `slog.Warn("snapshot export: failed to remove a crashed export's leftover")` and `continue` (pkg/internal/engine/snapshot_pool.go:4349-4355) | keep |
 | T3.46 | Recovery/send decrypt into an anonymous file unlinked before a byte is written; failure to unlink fails the call. | TRUE | snapshot_pool.go:226, 2277, 2325, 2373; `SendDecryptTempPrefix` :3365 | keep |
 | T3.47 | Residual and operator columns of T3. | TRUE | restate T3.1-T3.46; inherit their rewordings (T3.18, T3.31) | keep, applying T3.18 and T3.31 |
+| T3.48 | Export cleanup is confined to the export directory, whatever path names it; one directory per shard isolates it. | FALSE | `sweepExportOrphans` globs `filepath.Join(exportPath, pattern)` (pkg/internal/engine/snapshot_pool.go:4344): glob metacharacters in a valid directory name (`*`, `?`, `[`) can match backups in a sibling directory for deletion, or, with an unmatched `[`, return `ErrBadPattern`, which the sweep skips silently (snapshot_pool.go:4345-4346), leaving plaintext leftovers (#1680 finding 1) | reword: state the restriction (an export path without glob metacharacters) until the sweeper lists the literal directory and matches entry names only |
+| T3.49 | The snapshot is saved first and exported afterward; a failed request leaves the previous export in place. | FALSE | `saveSnapshot` publishes the plaintext export (and sweeps backups) at pkg/internal/engine/snapshot_pool.go:1708, before `p.logdb.SaveSnapshot` records the snapshot (snapshot_pool.go:1820); a later failure returns an error to `SyncRequestSnapshot` with the new export already visible and the previous backup possibly gone (#1680 finding 4) | reword: "a successful publication in the export directory replaces the previous export and triggers the sweep whatever the request's final result" |
+| T3.50 | Operators set `KeyRotationInterval` (T3) and raise the `MinEpoch` record after every rotation from the epoch `Rotate` returns (T4). | FALSE | the host calls `h.barrier.Rotate` itself and consumes the returned epoch (pkg/host.go:11645); its log line is the only notice, so an embedder following both instructions leaves the floor stale after scheduled and threshold rotations (#1680 finding 3) | reword: when `MinEpoch` is required, T3 gives caller-owned rotation (no `KeyRotationInterval`; the caller calls `Rotate` and raises the record) and names the remaining threshold-rotation limitation |
 
 ## T4 Tampering at rest (TM:68)
 
@@ -192,6 +191,7 @@ itself**; any #1680 finding not listed here has no row yet.
 | T4.10 | A replayed blob at/above the floor unseals; with a persister Unseal rotates to the successor, re-derived key, fresh budget, empty nonce tracker. | TRUE | restart rotation barrier.go:1328-1344; test TestReplayedBlobReusesSuccessorKey pkg/seal/barrier_replay_successor_test.go:18 | keep |
 | T4.11 | With the default counter the barrier never encrypts under the loaded epoch. | TRUE | barrier.go:1328-1380 (rotate or seed the count to the limit, 1374) | keep |
 | T4.12 | Known limit #1659: epoch after Unseal or from Rotate is not a trusted floor. | TRUE | `rotateLocked` derives from `b.sealed` barrier.go:2302-2330; test as T4.10 | keep |
+| T4.13 | The user guide's bootstrap example (docs/seal-barrier/user.md:135) is safe with the protected epoch record configured. | FALSE | on a missing sealed blob the example takes the `os.ErrNotExist` branch and calls `Initialize`, which creates a fresh root key at `initialEpoch = 1` (pkg/seal/barrier.go:576, 643) and never reads `MinEpoch` (only the unseal path does, barrier.go:3202-3210); the new key cannot decrypt the existing WAL or snapshots (#1680 finding 2) | reword the guide: initialize only when the independent record also says first boot; otherwise stop and recover the matching sealed state |
 
 ## T5 Nonce reuse (TM:69)
 
@@ -234,3 +234,15 @@ itself**; any #1680 finding not listed here has no row yet.
 | id | claim | verdict | evidence | action |
 |---|---|---|---|---|
 | O1.1 | State-machine contents, unseal custody, hardware strategies, BFT, host OS, build/release are out of scope. | UNPROVEN | design statement; no code claim | keep |
+
+## #1680 findings
+
+| # | finding (Codex review of #1608) | row |
+|---|---|---|
+| 1 | Export cleanup globs the caller's path; metacharacters reach a sibling directory or skip the sweep (TM:67). | T3.48 (also T3.42, T3.45) |
+| 2 | Bootstrap example in docs/seal-barrier/user.md:135 initializes a new root key on a restart despite the protected epoch record. | T4.13 (also T4.9) |
+| 3 | T3's `KeyRotationInterval` leaves T4's `MinEpoch` floor stale: the host consumes `Rotate`'s epoch (TM:67). | T3.50 (also T4.12, T3.20) |
+| 4 | A failed snapshot request can already have replaced the export and deleted its backup (TM:67). | T3.49 (also T3.41) |
+| 5 | T2 omits the current-term condition for an honest leader's commit (TM:66). | T2.4 |
+| 6 | pkg/host_shard_barrier_posture_test.go:424 passes if the `NoneStrategy` barrier is dropped or the artifact is unreadable. | T3.6 (also P2.8, T3.37) |
+
