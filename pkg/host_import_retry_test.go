@@ -366,6 +366,110 @@ func TestImportSnapshot_RetryWithChangedMembershipIsRefused(t *testing.T) {
 	}
 }
 
+// TestImportSnapshot_RetryOfUnsafeRecordedImportIsRefused checks that the
+// one-replica rule binds the retry of an import that recorded its snapshot
+// and is still waiting on its log floor: a recorded import whose member list
+// names more than the importing replica (as one recorded by a build without
+// the rule), or whose replica's log has gained entries past the snapshot, is
+// refused with ErrImportMembershipUnsafe, and the record, the floor-pending
+// marker and the entries are left as they were. The retry matches the
+// recorded import exactly, so only the order of the checks keeps it from
+// completing.
+func TestImportSnapshot_RetryOfUnsafeRecordedImportIsRefused(t *testing.T) {
+	const index uint64 = 900
+	payload := snapshotEnvelope([]byte("DISASTER-RECOVERY-RESTORE"))
+	two := map[uint64]string{importRetryReplica: "127.0.0.1:5000", 9: "127.0.0.1:5009"}
+	one := map[uint64]string{importRetryReplica: "127.0.0.1:5000"}
+
+	cases := []struct {
+		name     string
+		artifact []byte
+		// first is the recorded import's options, retry the retry's.
+		first, retry []ImportOption
+		// tail appends entries past the snapshot after the import recorded.
+		tail bool
+	}{
+		{
+			name: "member list names another replica",
+			// The artifact's own membership is not a member list, so the
+			// first import records it; the retry names the same list.
+			artifact: buildSnapshotArtifact(t, index, 5, 0,
+				proto.Membership{Addresses: two}, payload),
+			retry: []ImportOption{WithImportMembership(two)},
+		},
+		{
+			name:     "log goes past the snapshot",
+			artifact: buildSnapshotArtifact(t, index, 5, 0, proto.Membership{}, payload),
+			first:    []ImportOption{WithImportMembership(one)},
+			retry:    []ImportOption{WithImportMembership(one)},
+			tail:     true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newImportRetryFixture(t, index, tc.artifact, tc.first...)
+			if tc.tail {
+				// Contiguous with the fixture's bootstrap entry at 1, and
+				// two entries past the snapshot.
+				entries := make([]logdb.Entry, 0, index+1)
+				for i := uint64(2); i <= index+2; i++ {
+					entries = append(entries, logdb.Entry{Index: i, Term: 1})
+				}
+				if err := f.real.SaveState([]logdb.Update{{
+					ShardID:   importRetryShard,
+					ReplicaID: importRetryReplica,
+					Entries:   entries,
+				}}); err != nil {
+					t.Fatalf("append entries past the snapshot: %v", err)
+				}
+			}
+			_, snapDir, err := f.h.importSnapshotDir(importRetryShard, importRetryReplica,
+				index, importOptions{})
+			if err != nil {
+				t.Fatalf("importSnapshotDir: %v", err)
+			}
+			marker := filepath.Join(snapDir, importFloorPendingFile)
+			if _, err := os.Stat(marker); err != nil {
+				t.Fatalf("fixture has no floor-pending marker: %v", err)
+			}
+			recBefore, err := f.real.GetSnapshot(importRetryShard, importRetryReplica)
+			if err != nil {
+				t.Fatalf("GetSnapshot: %v", err)
+			}
+			firstBefore, countBefore, err := f.real.EntryRange(importRetryShard, importRetryReplica)
+			if err != nil {
+				t.Fatalf("EntryRange: %v", err)
+			}
+
+			err = f.h.ImportSnapshot(context.Background(), importRetryShard,
+				bytes.NewReader(tc.artifact), tc.retry...)
+			if !errors.Is(err, ErrImportMembershipUnsafe) {
+				t.Fatalf("retry of an unsafe recorded import = %v, want ErrImportMembershipUnsafe", err)
+			}
+
+			recAfter, err := f.real.GetSnapshot(importRetryShard, importRetryReplica)
+			if err != nil {
+				t.Fatalf("GetSnapshot after the refused retry: %v", err)
+			}
+			if !reflect.DeepEqual(recAfter, recBefore) {
+				t.Fatalf("refused retry changed the record: %+v, was %+v", recAfter, recBefore)
+			}
+			if _, err := os.Stat(marker); err != nil {
+				t.Fatalf("refused retry removed the floor-pending marker: %v", err)
+			}
+			firstAfter, countAfter, err := f.real.EntryRange(importRetryShard, importRetryReplica)
+			if err != nil {
+				t.Fatalf("EntryRange after the refused retry: %v", err)
+			}
+			if firstAfter != firstBefore || countAfter != countBefore {
+				t.Fatalf("refused retry changed the entries: (first=%d, count=%d), was (%d, %d)",
+					firstAfter, countAfter, firstBefore, countBefore)
+			}
+			f.requireFloorUntouched(t)
+		})
+	}
+}
+
 // TestImportSnapshot_RetryWithMalformedArtifactIsRefused checks that the
 // retry of an import that recorded its snapshot verifies the whole artifact
 // before it advances the log floor: a stream with a matching header and a
