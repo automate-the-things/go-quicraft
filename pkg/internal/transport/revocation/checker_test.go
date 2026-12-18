@@ -2665,8 +2665,9 @@ func TestReloadCRLs_EarlyCheckMarksStaleAtFirstUnknownSigner(t *testing.T) {
 	}
 
 	var currentAfter []bool
-	crlSignatureCheckedHook = func(c *Checker) { currentAfter = append(currentAfter, crlCurrentNow(c)) }
-	t.Cleanup(func() { crlSignatureCheckedHook = nil })
+	// The hook is the checker's own, set before its reload begins: a
+	// periodic reload another test left running never reads or runs it.
+	c.crlSignatureChecked = func() { currentAfter = append(currentAfter, crlCurrentNow(c)) }
 	files["a.crl"] = append(foreign.createCRL(t, 52), ca.createCRL(t, 53)...)
 
 	if err := c.ReloadCRLs(); err == nil {
@@ -2680,5 +2681,34 @@ func TestReloadCRLs_EarlyCheckMarksStaleAtFirstUnknownSigner(t *testing.T) {
 	}
 	if crlCurrentNow(c) {
 		t.Fatal("the set is current after a failed reload")
+	}
+}
+
+// TestReloadCRLs_SignatureCheckedHookIsPerChecker pins that the early-check
+// hook belongs to one checker: a reload of another checker (such as a
+// periodic reload an earlier test left running) never runs it (#1651).
+func TestReloadCRLs_SignatureCheckedHookIsPerChecker(t *testing.T) {
+	ca := newTestCA(t)
+	files := map[string][]byte{"a.crl": ca.createCRL(t, 61)}
+	cfg := Config{
+		Mode:        ModeCRL,
+		CRLPaths:    []string{"a.crl"},
+		ReadCRLFile: func(path string) ([]byte, error) { return files[path], nil },
+	}
+	observed := NewChecker(cfg, ca.cert)
+	other := NewChecker(cfg, ca.cert)
+	calls := 0
+	observed.crlSignatureChecked = func() { calls++ }
+	if err := other.ReloadCRLs(); err != nil {
+		t.Fatalf("other ReloadCRLs = %v, want nil", err)
+	}
+	if calls != 0 {
+		t.Fatalf("another checker's reload ran the hook %d times, want 0", calls)
+	}
+	if err := observed.ReloadCRLs(); err != nil {
+		t.Fatalf("observed ReloadCRLs = %v, want nil", err)
+	}
+	if calls != 1 {
+		t.Fatalf("the checker's own reload ran the hook %d times, want 1", calls)
 	}
 }
