@@ -32,6 +32,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/registry"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport/revocation"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+	"github.com/jeremyhahn/go-quicraft/test/netfault"
 	"github.com/quic-go/quic-go"
 )
 
@@ -1805,11 +1806,13 @@ func TestEnqueue_FullQueueReportsNotQueued(t *testing.T) {
 	t.Fatalf("enqueue reported all %d messages queued on a queue of %d that cannot drain", 4*defaultSendQueueLen, defaultSendQueueLen)
 }
 
-// TestNetFaultDeliver_SettlesEveryHeldCopy checks that netFaultDeliver
-// settles each delayed copy of a message once its timer fires, and settles
-// nothing for copies it enqueues at once: the injector registered the held
-// copies when it decided them, and a test waits for them to settle.
-func TestNetFaultDeliver_SettlesEveryHeldCopy(t *testing.T) {
+// TestNetFaultDeliver_ReleasesEveryHeldCopy checks that netFaultDeliver
+// releases each copy of an identified send, delayed or not, exactly once,
+// once the copy is written or discarded (here: no peer listens, so each is
+// discarded), and releases nothing for a send outside any plan: the injector
+// registered the held copies when it decided them, and a test waits for them
+// to be released.
+func TestNetFaultDeliver_ReleasesEveryHeldCopy(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()
 	reg.Register(1, 2, "127.0.0.1:1")
@@ -1826,45 +1829,187 @@ func TestNetFaultDeliver_SettlesEveryHeldCopy(t *testing.T) {
 	}
 	defer tr.Stop()
 
-	var settled atomic.Int64
-	prev := netFaultSettleCopy
-	netFaultSettleCopy = func() { settled.Add(1) }
-	t.Cleanup(func() { netFaultSettleCopy = prev })
+	var released atomic.Int64
+	prev := netFaultReleaseCopy
+	netFaultReleaseCopy = func() { released.Add(1) }
+	t.Cleanup(func() { netFaultReleaseCopy = prev })
 
 	msg := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2}
-	if !tr.netFaultDeliver("127.0.0.1:1", msg, netFaultAction{Duplicates: 2, Seq: 1}, false) {
+	// A send outside any plan was never held: none of its copies is
+	// released.
+	if !tr.netFaultDeliver("127.0.0.1:1", msg, netFaultAction{Duplicates: 2}, false) {
 		t.Fatal("netFaultDeliver reported the transport stopped")
 	}
-	if got := settled.Load(); got != 0 {
-		t.Fatalf("an undelayed message with two duplicates settled %d copies, want 0", got)
-	}
-
-	if !tr.netFaultDeliver("127.0.0.1:1", msg, netFaultAction{Delay: time.Millisecond, Duplicates: 2, Seq: 2}, false) {
+	if !tr.netFaultDeliver("127.0.0.1:1", msg, netFaultAction{Duplicates: 2, Seq: 1, ID: 1, Gen: 1}, false) {
 		t.Fatal("netFaultDeliver reported the transport stopped")
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for settled.Load() < 3 && time.Now().Before(deadline) {
+	if !tr.netFaultDeliver("127.0.0.1:1", msg, netFaultAction{Delay: time.Millisecond, Duplicates: 2, Seq: 2, ID: 2, Gen: 1}, false) {
+		t.Fatal("netFaultDeliver reported the transport stopped")
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for released.Load() < 6 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	// Give a copy settled twice time to show.
+	// Give a copy released twice time to show.
 	time.Sleep(100 * time.Millisecond)
-	if got := settled.Load(); got != 3 {
-		t.Fatalf("a delayed message with two duplicates settled %d copies, want 3", got)
+	if got := released.Load(); got != 6 {
+		t.Fatalf("two identified messages with two duplicates each released %d copies, want 6", got)
+	}
+}
+
+// TestNetFaultHeldCopy_PendingUntilWrittenOrDiscarded holds a delayed copy in
+// a send queue no worker drains yet: once its timer has fired and it sits in
+// the queue, it must still be pending (not released), and once a worker
+// takes it and its write fails (no peer listens), it must be released exactly
+// once, so a quiet window cannot open while a copy is queued or in flight. In
+// a normal build no tracker exists at all.
+func TestNetFaultHeldCopy_PendingUntilWrittenOrDiscarded(t *testing.T) {
+	const target = "127.0.0.1:1"
+	reg := registry.NewRegistry()
+	reg.Register(1, 2, target)
+	tr, err := NewQUICTransport(Config{
+		ListenAddress: ":0",
+		DeploymentID:  42,
+		MTLSConfig:    testMTLSConfig(t),
+	}, newTestHandler(), reg)
+	if err != nil {
+		t.Fatalf("NewQUICTransport failed: %v", err)
+	}
+	if err := tr.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer tr.Stop()
+	if !netFaultEnabled {
+		if tr.netFault != nil {
+			t.Fatal("a normal build allocated a netfault tracker")
+		}
+		return
+	}
+
+	var released atomic.Int64
+	prev := netFaultReleaseCopy
+	netFaultReleaseCopy = func() { released.Add(1) }
+	t.Cleanup(func() { netFaultReleaseCopy = prev })
+
+	// A queue with no worker yet: getOrCreateSendQueue returns it as is.
+	sq := &sendQueue{ch: make(chan proto.Message, 8), hbCh: make(chan proto.Message, 8)}
+	tr.sendQueuesMu.Lock()
+	tr.sendQueues[target] = sq
+	tr.sendQueuesMu.Unlock()
+
+	msg := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2}
+	if !tr.netFaultDeliver(target, msg, netFaultAction{Delay: time.Millisecond, Seq: 1, ID: 1, Gen: 1}, false) {
+		t.Fatal("netFaultDeliver reported the transport stopped")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for len(sq.ch) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(sq.ch) != 1 {
+		t.Fatalf("the held copy never reached its send queue (len %d)", len(sq.ch))
+	}
+	if got := released.Load(); got != 0 {
+		t.Fatalf("a held copy waiting in its send queue was released %d times, want 0", got)
+	}
+
+	go tr.drainSendQueue(target, sq)
+	deadline = time.Now().Add(30 * time.Second)
+	for released.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	// Give a copy released twice time to show.
+	time.Sleep(100 * time.Millisecond)
+	if got := released.Load(); got != 1 {
+		t.Fatalf("a held copy whose write failed was released %d times, want 1", got)
+	}
+}
+
+// TestNetFaultIdentity_RoundTrip sends two messages of equal content over a
+// faulted link and checks that the identity each send registered is the
+// identity the receiver reports for it, and that the handler never sees the
+// identities themselves. In a normal build nothing is registered, nothing is
+// reported and the wire carries only the two messages.
+func TestNetFaultIdentity_RoundTrip(t *testing.T) {
+	netfault.Heal()
+	t.Cleanup(netfault.Heal)
+	type ident struct{ from, to, id, gen uint64 }
+	var mu sync.Mutex
+	var sent, got []ident
+	prevSend, prevRecv := netFaultSend, netFaultReceive
+	netFaultSend = func(from, to, id, gen, seq uint64) {
+		mu.Lock()
+		sent = append(sent, ident{from, to, id, gen})
+		mu.Unlock()
+		prevSend(from, to, id, gen, seq)
+	}
+	netFaultReceive = func(from, to, id, gen uint64) {
+		mu.Lock()
+		got = append(got, ident{from, to, id, gen})
+		mu.Unlock()
+		prevRecv(from, to, id, gen)
+	}
+	t.Cleanup(func() { netFaultSend, netFaultReceive = prevSend, prevRecv })
+	netfault.SetLinkFaults(1, 2, netfault.LinkFaults{Delay: time.Millisecond})
+
+	t1, _, _, handler2, cleanup := transportPair(t, 42)
+	defer cleanup()
+	m := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 5, Commit: 10}
+	t1.Send([]proto.Message{m, m})
+
+	requests := func() []proto.Message {
+		var all []proto.Message
+		for _, b := range handler2.getBatches() {
+			all = append(all, b.Requests...)
+		}
+		return all
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for len(requests()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	reqs := requests()
+	if len(reqs) != 2 {
+		t.Fatalf("the receiver's handler got %d messages, want the 2 sent", len(reqs))
+	}
+	for i := range reqs {
+		if reqs[i].ShardID != m.ShardID || reqs[i].Term != m.Term {
+			t.Fatalf("the receiver's handler got %+v, want only the sent messages", reqs[i])
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !netFaultEnabled {
+		if len(sent) != 0 || len(got) != 0 {
+			t.Fatalf("a normal build registered %+v and reported %+v, want nothing", sent, got)
+		}
+		return
+	}
+	if len(sent) != 2 || sent[0].id == 0 || sent[0].id == sent[1].id {
+		t.Fatalf("the sender registered %+v, want two sends with distinct identities", sent)
+	}
+	if len(got) != 2 {
+		t.Fatalf("the receiver reported %+v, want the 2 sends %+v", got, sent)
+	}
+	for _, s := range sent {
+		if got[0] != s && got[1] != s {
+			t.Fatalf("send %+v was never reported on receipt; reported %+v", s, got)
+		}
 	}
 }
 
 // TestNetFaultObserver_ReportsEachReceivedMessage checks that the receiving
 // side reports every message of a batch it hands to the handler, except
-// heartbeats, under the key its sender registered, and that the handler
-// still receives the whole batch.
+// heartbeats, under the identity its sender carried in the batch, and that
+// the handler receives the batch without the carrier. A batch without a
+// carrier reports nothing and reaches the handler whole.
 func TestNetFaultObserver_ReportsEachReceivedMessage(t *testing.T) {
-	type report struct{ from, to, key uint64 }
+	type report struct{ from, to, id, gen uint64 }
 	var mu sync.Mutex
 	var reports []report
 	prev := netFaultReceive
-	netFaultReceive = func(from, to, key uint64) {
+	netFaultReceive = func(from, to, id, gen uint64) {
 		mu.Lock()
-		reports = append(reports, report{from, to, key})
+		reports = append(reports, report{from, to, id, gen})
 		mu.Unlock()
 	}
 	t.Cleanup(func() { netFaultReceive = prev })
@@ -1874,18 +2019,23 @@ func TestNetFaultObserver_ReportsEachReceivedMessage(t *testing.T) {
 	replicate := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 3, LogIndex: 7}
 	heartbeat := proto.Message{Type: proto.Heartbeat, ShardID: 1, From: 1, To: 2, Term: 3}
 	vote := proto.Message{Type: proto.RequestVote, ShardID: 1, From: 3, To: 2, Term: 4}
-	batch := proto.MessageBatch{Requests: []proto.Message{replicate, heartbeat, vote}}
+	carrier := netFaultCarrier([]netFaultCopy{{id: 11, gen: 2}, {id: 12, gen: 2}, {id: 13, gen: 5}})
+	batch := proto.MessageBatch{Requests: []proto.Message{replicate, heartbeat, vote, carrier}}
 	if err := obs.HandleMessage(batch, PeerAuth{}); err != nil {
 		t.Fatalf("HandleMessage: %v", err)
 	}
-	if got := handler.getBatches(); len(got) != 1 || len(got[0].Requests) != 3 {
-		t.Fatalf("the handler received %d batches, want the one batch of 3 messages", len(got))
+	plain := proto.MessageBatch{Requests: []proto.Message{replicate, vote}}
+	if err := obs.HandleMessage(plain, PeerAuth{}); err != nil {
+		t.Fatalf("HandleMessage: %v", err)
+	}
+	if got := handler.getBatches(); len(got) != 2 || len(got[0].Requests) != 3 || len(got[1].Requests) != 2 {
+		t.Fatalf("the handler received %d batches, want a batch of 3 messages without the carrier and one of 2", len(got))
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	want := []report{
-		{1, 2, netFaultKey(&replicate)},
-		{3, 2, netFaultKey(&vote)},
+		{1, 2, 11, 2},
+		{3, 2, 13, 5},
 	}
 	if len(reports) != len(want) {
 		t.Fatalf("the observer reported %+v, want %+v", reports, want)

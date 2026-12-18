@@ -577,9 +577,11 @@ func TestHeldCopiesOutliveHeal(t *testing.T) {
 	}
 }
 
-// TestDecideRegistersHolds checks that Decide registers every delayed copy it
-// asks for before it returns, so no decided copy is outside Pending even
-// before the transport has put it on a timer.
+// TestDecideRegistersHolds checks that Decide registers every copy of a
+// planned send it asks for, delayed or not, before it returns, so no decided
+// copy is outside Pending even before the transport has queued it or put it
+// on a timer; an undelayed copy can wait in a send queue as long as a delayed
+// one. A send on a link without a plan is not held.
 func TestDecideRegistersHolds(t *testing.T) {
 	reset(t)
 	SetSeed(1)
@@ -592,16 +594,23 @@ func TestDecideRegistersHolds(t *testing.T) {
 	if got, holds := Pending(), Holds()-before; got != 2 || holds != 2 {
 		t.Fatalf("after a delayed message with one duplicate Pending() = %d and Holds() advanced by %d, want 2 and 2", got, holds)
 	}
-	if a := Decide(1, 1, 3); a.Delay != 0 {
-		t.Fatalf("Decide on an undelayed link = %+v", a)
+	if a := Decide(1, 1, 3); a.Delay != 0 || a.Duplicates != 1 {
+		t.Fatalf("Decide on an undelayed, always duplicated link = %+v", a)
 	}
-	if got, holds := Pending(), Holds()-before; got != 2 || holds != 2 {
-		t.Fatalf("after an undelayed message Pending() = %d and Holds() advanced by %d, want 2 and 2", got, holds)
+	if got, holds := Pending(), Holds()-before; got != 4 || holds != 4 {
+		t.Fatalf("after an undelayed message with one duplicate Pending() = %d and Holds() advanced by %d, want 4 and 4", got, holds)
 	}
-	Release()
-	Release()
+	if a := Decide(1, 1, 4); a != (Action{}) {
+		t.Fatalf("Decide on a link without a plan = %+v, want the zero action", a)
+	}
+	if got, holds := Pending(), Holds()-before; got != 4 || holds != 4 {
+		t.Fatalf("after a send outside any plan Pending() = %d and Holds() advanced by %d, want 4 and 4", got, holds)
+	}
+	for range 4 {
+		Release()
+	}
 	if got := Pending(); got != 0 {
-		t.Fatalf("Pending() = %d after both copies settled, want 0", got)
+		t.Fatalf("Pending() = %d after every copy was released, want 0", got)
 	}
 }
 
