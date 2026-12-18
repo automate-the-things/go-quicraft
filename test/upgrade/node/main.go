@@ -212,11 +212,18 @@ func main() {
 // replica's log for it. At the checkpoint holdEnv names, the process reports
 // that it holds and blocks there for good: the harness SIGKILLs it at that
 // exact step, before any later one runs (#1537).
+// holdRelease is never closed: a hold at a checkpoint ends only with the
+// SIGKILL, and a hold that returns anyway is logged as passage beyond it.
+var holdRelease = make(chan struct{})
+
 func checkpoint(name string) {
 	fmt.Fprintf(os.Stderr, "upgrade node: checkpoint %s\n", name)
 	if os.Getenv(holdEnv) == name {
 		fmt.Fprintf(os.Stderr, "upgrade node: holding at %s until killed\n", name)
-		select {}
+		<-holdRelease
+		// Logged the instant the hold returns, before any further work: the
+		// harness fails a kill whose log carries it (#1537).
+		fmt.Fprintf(os.Stderr, "upgrade node: past checkpoint %s\n", name)
 	}
 }
 
