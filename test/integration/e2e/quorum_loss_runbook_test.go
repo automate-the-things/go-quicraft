@@ -24,6 +24,7 @@ import (
 	"maps"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/test/proposer"
@@ -43,12 +44,20 @@ import (
 func TestE2E_QuorumLossRunbook(t *testing.T) {
 	for _, survivors := range []int{1, 2} {
 		t.Run(fmt.Sprintf("%d survivors", survivors), func(t *testing.T) {
-			runQuorumLossRunbook(t, survivors)
+			runQuorumLossRunbook(t, survivors, false)
 		})
 	}
+	// The exporter already holds a durable snapshot at its applied index, so
+	// step 2's SyncRequestSnapshot skips the save and returns (0, nil). The
+	// runbook takes that as success and exports the recorded snapshot; a
+	// runbook that compared the 0 against the applied index would ask for
+	// another snapshot forever.
+	t.Run("snapshot already covers the applied index", func(t *testing.T) {
+		runQuorumLossRunbook(t, 1, true)
+	})
 }
 
-func runQuorumLossRunbook(t *testing.T, numSurvivors int) {
+func runQuorumLossRunbook(t *testing.T, numSurvivors int, alreadyCovered bool) {
 	const (
 		shardID  = uint64(1)
 		numNodes = 5
@@ -102,26 +111,45 @@ func runQuorumLossRunbook(t *testing.T, numSurvivors int) {
 	exportHost := cluster.hosts[exporter]
 	t.Logf("exporter is node[%d] (replica=%d) at applied index %d", exporter, exporter+1, bestApplied)
 
-	// Step 2: export a snapshot from it while its shard is loaded.
+	// Step 2: export a snapshot from it while its shard is loaded. Entries
+	// committed before the loss still apply after it, so the applied index
+	// is first read until it holds still: that is the boundary the artifact
+	// must cover.
+	boundary := runbookAppliedBoundary(t, exportHost, shardID)
+	if boundary < bestApplied {
+		t.Fatalf("applied boundary %d is below the index %d seen at selection", boundary, bestApplied)
+	}
+	if alreadyCovered {
+		// A durable snapshot at the boundary, taken before the runbook's.
+		if idx := requestSnapshotSync(t, exportHost, shardID); idx < boundary {
+			t.Fatalf("pre-existing snapshot at %d does not cover the boundary %d", idx, boundary)
+		}
+	}
 	// ExportSnapshot exports the latest snapshot recorded in LogDB, so one
-	// is taken first and awaited, and it must cover the exporter's applied
-	// index: an export racing an unfinished save ships an older snapshot, and
-	// step 6 deletes the log holding what that snapshot lacks.
-	snapIndex := requestSnapshotSync(t, exportHost, shardID)
+	// is taken first and awaited. (0, nil) means a recorded snapshot already
+	// covers the applied index: success, not a reason to ask again.
+	snapIndex := runbookSyncRequestSnapshot(t, exportHost, shardID)
+	if alreadyCovered && snapIndex != 0 {
+		t.Fatalf("SyncRequestSnapshot over a covering snapshot = %d, want 0 (the save is skipped)", snapIndex)
+	}
+	if snapIndex != 0 && snapIndex < boundary {
+		t.Fatalf("snapshot index %d does not cover the applied boundary %d", snapIndex, boundary)
+	}
+	var artifact bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	err := exportHost.ExportSnapshot(ctx, shardID, &artifact)
+	cancel()
+	if err != nil {
+		t.Fatalf("ExportSnapshot on node[%d]: %v", exporter, err)
+	}
+	// The boundary must still hold once the export has finished: an entry
+	// applied while it streamed is not in the artifact.
 	exportInfo, err := exportHost.ShardInfo(shardID)
 	if err != nil {
 		t.Fatalf("ShardInfo on exporter node[%d]: %v", exporter, err)
 	}
-	if snapIndex < exportInfo.LastApplied || snapIndex < bestApplied {
-		t.Fatalf("snapshot index %d does not cover the exporter's applied index %d "+
-			"(%d at selection)", snapIndex, exportInfo.LastApplied, bestApplied)
-	}
-	var artifact bytes.Buffer
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
-	err = exportHost.ExportSnapshot(ctx, shardID, &artifact)
-	cancel()
-	if err != nil {
-		t.Fatalf("ExportSnapshot on node[%d]: %v", exporter, err)
+	if exportInfo.LastApplied != boundary {
+		t.Fatalf("applied index moved from %d to %d during the export", boundary, exportInfo.LastApplied)
 	}
 
 	// Step 3: stop every surviving replica. Nothing may start them again
@@ -183,6 +211,14 @@ func runQuorumLossRunbook(t *testing.T, numSurvivors int) {
 
 	// Step 5: start it and check the data before anything else joins.
 	tracker := startRestore()
+	// Before step 6 deletes anything, the artifact's index must cover the
+	// applied boundary. StartShard seeds the restored replica's applied
+	// index from the snapshot it recovers, so ShardInfo read as it returns,
+	// before anything is proposed, reports the artifact's index, or one
+	// above it once the replica has elected and applied its empty entry.
+	if artifactIndex := runbookArtifactIndex(t, restoreHost, shardID); artifactIndex < boundary {
+		t.Fatalf("artifact index %d does not cover the applied boundary %d", artifactIndex, boundary)
+	}
 	cluster.hostsMu.Lock()
 	cluster.trackers[restoreIdx] = tracker
 	cluster.hostsMu.Unlock()
@@ -250,6 +286,84 @@ func runbookAppendHost(t *testing.T, cluster *testCluster) int {
 	cluster.leaves = append(cluster.leaves, leaf)
 	cluster.ids = append(cluster.ids, h.NodeIdentity())
 	return idx
+}
+
+// runbookAppliedBoundary is the runbook's step 2 boundary: the shard's
+// applied index once it no longer moves. Entries committed before the loss
+// keep applying after it, up to the commit index the replica knew, and then
+// stop, since nothing new commits without a quorum. The index must hold
+// still for runbookQuiescentReads reads spaced runbookQuiescentInterval
+// apart, several election timeouts in all.
+func runbookAppliedBoundary(t *testing.T, h *quicraft.Host, shardID uint64) uint64 {
+	t.Helper()
+	const (
+		runbookQuiescentReads    = 10
+		runbookQuiescentInterval = 200 * time.Millisecond
+	)
+	deadline := time.Now().Add(failoverTimeout)
+	var last uint64
+	steady := 0
+	for {
+		info, err := h.ShardInfo(shardID)
+		if err != nil {
+			t.Fatalf("ShardInfo(shard=%d): %v", shardID, err)
+		}
+		if steady > 0 && info.LastApplied == last {
+			steady++
+		} else {
+			last, steady = info.LastApplied, 1
+		}
+		if steady >= runbookQuiescentReads {
+			return last
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("applied index of shard %d still moving after %v (last %d)", shardID, failoverTimeout, last)
+		}
+		time.Sleep(runbookQuiescentInterval)
+	}
+}
+
+// runbookSyncRequestSnapshot is the runbook's step 2 snapshot:
+// SyncRequestSnapshot, retried while an automatic snapshot is in progress.
+// It returns 0 when a recorded snapshot already covers the applied index,
+// which the runbook treats as success.
+func runbookSyncRequestSnapshot(t *testing.T, h *quicraft.Host, shardID uint64) uint64 {
+	t.Helper()
+	deadline := time.Now().Add(failoverTimeout)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+		idx, err := h.SyncRequestSnapshot(ctx, shardID, quicraft.SnapshotOption{})
+		cancel()
+		if err == nil {
+			return idx
+		}
+		if !errors.Is(err, quicraft.ErrSnapshotInProgress) || time.Now().After(deadline) {
+			t.Fatalf("SyncRequestSnapshot(shard=%d): %v", shardID, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// runbookArtifactIndex is the least index the restored replica's artifact
+// can have, from ShardInfo read as StartShard returns and before anything is
+// proposed: the applied index StartShard seeded from the recovered snapshot,
+// less the empty entry a replica that has already elected may have applied.
+// runbookArtifactIndex is the restored replica's artifact index, read as
+// StartShard returns and before anything is proposed. StartShard seeds the
+// applied index from the recovered snapshot, so a replica that knows no
+// leader yet reports it exactly; one that has elected applies one empty
+// entry above it, so its applied index is awaited until it holds still and
+// taken less one.
+func runbookArtifactIndex(t *testing.T, h *quicraft.Host, shardID uint64) uint64 {
+	t.Helper()
+	info, err := h.ShardInfo(shardID)
+	if err != nil {
+		t.Fatalf("ShardInfo(shard=%d): %v", shardID, err)
+	}
+	if info.LeaderID == 0 {
+		return info.LastApplied
+	}
+	return runbookAppliedBoundary(t, h, shardID) - 1
 }
 
 // assertLinearizableRead reads key through the shard's current leader and
