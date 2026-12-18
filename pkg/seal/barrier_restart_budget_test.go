@@ -186,6 +186,29 @@ func TestBarrier_RestartBudgetCheckBeforeResume(t *testing.T) {
 	}
 }
 
+// TestBarrier_InitializeAfterLostBlobCannotReadTheData pins why the
+// "Minimal correct setup" block in docs/seal-barrier/user.md initializes only
+// when the independent epoch record says first boot: Initialize never reads
+// MinEpoch, so it succeeds on a node whose blob was lost, and the root key it
+// creates cannot decrypt what the node wrote before.
+func TestBarrier_InitializeAfterLostBlobCannotReadTheData(t *testing.T) {
+	ctx := context.Background()
+	sealed, s, ct := restartBudgetFirstLife(ctx, t, testBarrierConfig(1))
+
+	cfg := testBarrierConfig(1)
+	cfg.MinEpoch = sealed.Epoch + 1 // the protected record is past epoch 1
+	b := MustNewBarrier(cfg)
+	if err := b.Initialize(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Initialize with MinEpoch set = %v, want nil (Initialize does not read MinEpoch)", err)
+	}
+	if b.CurrentEpoch() >= cfg.MinEpoch {
+		t.Fatalf("Initialize epoch = %d, want below the protected record %d", b.CurrentEpoch(), cfg.MinEpoch)
+	}
+	if _, err := b.Decrypt(nil, ct); err == nil {
+		t.Fatal("a barrier initialized after the blob was lost decrypted the node's existing data")
+	}
+}
+
 // TestBarrier_RestartBudgetNoPersisterLogsCause restores a barrier with no
 // StatePersister: it cannot rotate, so exactly one error record carries the
 // ErrInvocationBudgetUnknown cause.
