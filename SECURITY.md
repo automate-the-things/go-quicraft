@@ -190,9 +190,17 @@ breached, so they are listed here:
   binding; it fails at startup rather than at the first write.
 - Set `BarrierConfig.MinEpoch` to the barrier's current epoch, read from a
   record an attacker who can write the data directories cannot roll back in the
-  same step (kept apart from the sealed blob), and raise that record after
-  every rotation from an epoch the barrier has verified: the value `Rotate`
-  returns, or `CurrentEpoch` after `Initialize` or a successful `Unseal`.
+  same step (kept apart from the sealed blob). Raise that record durably and
+  only ever upward, never lower it: `CurrentEpoch` after `Initialize` of a
+  fresh barrier is its first value, and after every rotation the value
+  `Rotate` returns is the epoch to raise it to. That value is not a trusted
+  floor: `Rotate` names the epoch after the one the barrier loaded and derives
+  its key from the loaded sealed blob, so after a replayed blob at or above
+  `MinEpoch` unseals, it can name an epoch whose key the node already used.
+  Raising the record does not detect or undo a replay at or above the floor
+  (tracked in #1659). `CurrentEpoch` after `Unseal` must not raise the record
+  beyond what it already holds: a replayed blob at or above `MinEpoch`
+  unseals, and the epoch it reports derives from that blob.
   Known limit: the `StatePersister` can be handed an epoch that unseal has not
   verified, so it must not raise the record from what it receives (tracked in
   #1659). Do not set it from an epoch that live WAL segments or retained
