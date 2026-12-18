@@ -171,9 +171,6 @@ func main() {
 	if err != nil {
 		die("NewHost: %v", err)
 	}
-	// The harness SIGKILLs a replica held here (holdEnv=host-open) to
-	// interrupt its recovery after the host has opened its WAL and
-	// directories and before the shard starts (#1537).
 	checkpoint("host-open")
 	sc := config.Config{
 		ShardID:      shardID,
@@ -188,6 +185,9 @@ func main() {
 	if err := h.StartShard(sp.Members, false, sm.NewCreateFunc(newKV), sc); err != nil {
 		die("StartShard: %v", err)
 	}
+	// The harness SIGKILLs a replica held here (holdEnv=shard-started) to
+	// crash it once StartShard has returned, with its WAL open and its
+	// shard recovering, before it serves (#1537).
 	checkpoint("shard-started")
 
 	sigs := make(chan os.Signal, 1)

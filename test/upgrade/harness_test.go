@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -484,8 +485,9 @@ func (h *harness) killAtCheckpoint(r *replica, name string) {
 		h.fatalf("read replica %d's log: %v", r.id+1, err)
 	}
 	after := b[r.logStart:]
-	if i := bytes.Index(after, []byte("upgrade node: checkpoint "+name+"\n")); i < 0 ||
-		bytes.Contains(after[i:], []byte("upgrade node: checkpoint shard-started")) {
+	mark := []byte("upgrade node: checkpoint " + name + "\n")
+	if i := bytes.Index(after, mark); i < 0 ||
+		bytes.Contains(after[i+len(mark):], []byte("upgrade node: checkpoint ")) {
 		h.fatalf("replica %d (%s build) logged a checkpoint after %s before its SIGKILL", r.id+1, r.build.name, name)
 	}
 }
@@ -591,15 +593,13 @@ func udpSockets(pid int) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	inodes := make(map[string]bool)
+	names := make([]string, 0, len(fds))
 	for _, fd := range fds {
-		link, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
-		if err != nil {
-			continue // closed since the listing
-		}
-		if ino, ok := strings.CutPrefix(link, "socket:["); ok {
-			inodes[strings.TrimSuffix(ino, "]")] = true
-		}
+		names = append(names, fd.Name())
+	}
+	inodes, err := socketInodes(fdDir, names, os.Readlink)
+	if err != nil {
+		return nil, err
 	}
 	var socks []string
 	for _, table := range []string{"/proc/net/udp", "/proc/net/udp6"} {
@@ -618,6 +618,53 @@ func udpSockets(pid int) ([]string, error) {
 		}
 	}
 	return socks, nil
+}
+
+// socketInodes returns the inodes of the sockets among the descriptors
+// names in fdDir, read with readlink. A descriptor closed since the listing
+// (fs.ErrNotExist) is skipped; any other error is returned, so the isolation
+// check fails rather than passing on a socket it could not see (#1537).
+func socketInodes(fdDir string, names []string, readlink func(string) (string, error)) (map[string]bool, error) {
+	inodes := make(map[string]bool)
+	for _, name := range names {
+		link, err := readlink(filepath.Join(fdDir, name))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // closed since the listing
+		}
+		if err != nil {
+			return nil, err
+		}
+		if ino, ok := strings.CutPrefix(link, "socket:["); ok {
+			inodes[strings.TrimSuffix(ino, "]")] = true
+		}
+	}
+	return inodes, nil
+}
+
+// TestSocketInodesFailsOnReadlinkError: only a descriptor closed since the
+// listing is skipped; any other readlink error fails the isolation check
+// instead of hiding a socket from it (#1537).
+func TestSocketInodesFailsOnReadlinkError(t *testing.T) {
+	links := map[string]string{"3": "socket:[42]", "4": "/dev/null"}
+	errs := map[string]error{"5": fs.ErrNotExist, "6": &fs.PathError{Op: "readlink", Path: "6", Err: syscall.ENOENT}}
+	readlink := func(p string) (string, error) {
+		n := filepath.Base(p)
+		if err, ok := errs[n]; ok {
+			return "", err
+		}
+		return links[n], nil
+	}
+	got, err := socketInodes("/proc/1/fd", []string{"3", "4", "5", "6"}, readlink)
+	if err != nil {
+		t.Fatalf("socketInodes skipping closed descriptors: %v", err)
+	}
+	if len(got) != 1 || !got["42"] {
+		t.Fatalf("socketInodes = %v, want only inode 42", got)
+	}
+	errs["7"] = &fs.PathError{Op: "readlink", Path: "7", Err: syscall.EACCES}
+	if _, err := socketInodes("/proc/1/fd", []string{"3", "7"}, readlink); !errors.Is(err, syscall.EACCES) {
+		t.Fatalf("socketInodes on a permission error: %v, want EACCES", err)
+	}
 }
 
 // kill SIGKILLs replica r and waits for it to be gone.

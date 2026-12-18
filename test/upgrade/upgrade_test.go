@@ -47,8 +47,9 @@ func finish(h *harness) {
 // and it owns no UDP socket, and it lacks a write they committed while it was
 // stopped (#1512, #1537). With killed set, every second replica is SIGKILLed
 // instead of stopped, and the first is SIGKILLed again on its first
-// new-build start, held at the checkpoint after its host has opened the WAL
-// and before its shard starts, and must have died by that SIGKILL.
+// new-build start, held at the checkpoint after StartShard has returned (its
+// WAL open, its shard started) and before it serves, and must have died by
+// that SIGKILL.
 func rollingUpgrade(t *testing.T, encrypted, killed bool) {
 	oldB, newB := builds(t)
 	h := newHarness(t, encrypted)
@@ -74,9 +75,9 @@ func rollingUpgrade(t *testing.T, encrypted, killed bool) {
 		ik, _ := h.readAfterStep(peer, "write while replica stopped in the "+step)
 		held := h.holdRaftAddr(r, step)
 		if killed && i == 0 {
-			h.startIsolatedHeld(r, newB, "host-open")
-			h.killAtCheckpoint(r, "host-open")
-			how += ", then SIGKILLed on the new build held after its host had opened its WAL, before its shard started"
+			h.startIsolatedHeld(r, newB, "shard-started")
+			h.killAtCheckpoint(r, "shard-started")
+			how += ", then SIGKILLed on the new build held after StartShard had returned, before it served"
 		}
 		// Isolated from its peers, the new build must serve the marker from
 		// what it recovered locally; only then does it rejoin.
