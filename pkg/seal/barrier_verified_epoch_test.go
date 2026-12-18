@@ -174,6 +174,131 @@ func verifiedEpochCountingOffConfig(rec *verifiedEpochRecorder) BarrierConfig {
 	return cfg
 }
 
+// TestBarrier_VerifiedEpochHook_UnsealReportsLoadedEpoch pins the exact hook
+// sequence of a software-mode barrier whose Unseal keeps the loaded epoch: the
+// first authenticated Unseal reports it, a Seal/Unseal cycle on the same epoch
+// reports nothing, a durable Rotate reports the next epoch, and a further
+// Seal/Unseal cycle reports nothing again.
+func TestBarrier_VerifiedEpochHook_UnsealReportsLoadedEpoch(t *testing.T) {
+	s := testStrategy(t)
+	defer s.Close()
+	blob := sealedBlobForVerifiedEpochTest(t, s)
+
+	rec := &verifiedEpochRecorder{}
+	b := MustNewBarrier(verifiedEpochCountingOffConfig(rec))
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey failed: %v", err)
+	}
+	if len(rec.verified) != 0 {
+		t.Fatalf("verified before Unseal = %v, want nothing", rec.verified)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal failed: %v", err)
+	}
+	if got := b.CurrentEpoch(); got != 1 {
+		t.Fatalf("CurrentEpoch after Unseal = %d, want the loaded epoch 1", got)
+	}
+	if !slices.Equal(rec.verified, []uint64{1}) {
+		t.Fatalf("verified after first Unseal = %v, want [1]", rec.verified)
+	}
+
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("second Unseal failed: %v", err)
+	}
+	if !slices.Equal(rec.verified, []uint64{1}) {
+		t.Fatalf("verified after a Seal/Unseal cycle = %v, want [1]", rec.verified)
+	}
+
+	newEpoch, err := b.Rotate(context.Background())
+	if err != nil {
+		t.Fatalf("Rotate failed: %v", err)
+	}
+	if newEpoch != 2 || !slices.Equal(rec.verified, []uint64{1, 2}) {
+		t.Fatalf("Rotate = %d, verified = %v; want 2 and [1 2]", newEpoch, rec.verified)
+	}
+
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("third Unseal failed: %v", err)
+	}
+	if !slices.Equal(rec.verified, []uint64{1, 2}) {
+		t.Fatalf("verified after the last Seal/Unseal cycle = %v, want [1 2]", rec.verified)
+	}
+}
+
+// TestBarrier_VerifiedEpochHook_DelegatedUnsealReportsLoadedEpoch covers the
+// delegated (hardware-encryptor) return path: it never rotates, so its Unseal
+// reports the loaded epoch once, a Seal/Unseal cycle reports nothing more, and
+// a blob whose Epoch was edited is refused with nothing reported.
+func TestBarrier_VerifiedEpochHook_DelegatedUnsealReportsLoadedEpoch(t *testing.T) {
+	newHW := func() *hwStrategy { return &hwStrategy{hwEnc: &mockHWEncryptor{prefix: []byte("HW:")}} }
+	blob := sealedBlobForVerifiedEpochTest(t, newHW())
+
+	forged := cloneSealedRootKey(blob)
+	forged.Epoch = 1000
+	forged.KnownEpochs = append(forged.KnownEpochs, 1000)
+	rec := &verifiedEpochRecorder{}
+	b := MustNewBarrier(rec.config())
+	if err := b.SetSealedRootKey(forged); err != nil {
+		t.Fatalf("SetSealedRootKey(forged) failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), newHW(), Credentials{}); !errors.Is(err, ErrSealedStateUnauthenticated) {
+		t.Fatalf("delegated Unseal of the forged blob = %v, want ErrSealedStateUnauthenticated", err)
+	}
+	if len(rec.verified) != 0 {
+		t.Fatalf("verified after a refused delegated Unseal = %v, want nothing", rec.verified)
+	}
+
+	rec = &verifiedEpochRecorder{}
+	b = MustNewBarrier(rec.config())
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), newHW(), Credentials{}); err != nil {
+		t.Fatalf("delegated Unseal failed: %v", err)
+	}
+	if !slices.Equal(rec.verified, []uint64{1}) {
+		t.Fatalf("verified after delegated Unseal = %v, want [1]", rec.verified)
+	}
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), newHW(), Credentials{}); err != nil {
+		t.Fatalf("second delegated Unseal failed: %v", err)
+	}
+	if !slices.Equal(rec.verified, []uint64{1}) {
+		t.Fatalf("verified after a delegated Seal/Unseal cycle = %v, want [1]", rec.verified)
+	}
+}
+
+// TestBarrier_VerifiedEpochHook_NoneStrategyReportsNothing covers the
+// no-encryption return path: it holds no root key, so no epoch is ever
+// verified and the hook is never called, across Initialize and Unseal.
+func TestBarrier_VerifiedEpochHook_NoneStrategyReportsNothing(t *testing.T) {
+	rec := &verifiedEpochRecorder{}
+	b := MustNewBarrier(rec.config())
+	if err := b.Initialize(context.Background(), NewNoneStrategy(), Credentials{}); err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), NewNoneStrategy(), Credentials{}); err != nil {
+		t.Fatalf("Unseal failed: %v", err)
+	}
+	if got := b.CurrentEpoch(); got != 1 {
+		t.Fatalf("CurrentEpoch = %d, want 1", got)
+	}
+	if len(rec.verified) != 0 {
+		t.Fatalf("VerifiedEpochHook saw %v in no-encryption mode, want nothing", rec.verified)
+	}
+}
+
 // TestBarrier_SetSealedRootKey_UnsealedRefusesUnauthenticatedReload verifies
 // that an unsealed barrier refuses a live reload whose StateMAC the active root
 // key does not authenticate, keeps its epoch, and so cannot rotate to and
