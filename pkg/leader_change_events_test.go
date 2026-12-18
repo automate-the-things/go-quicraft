@@ -260,27 +260,32 @@ func pollAgreedLeader(ctx context.Context, every time.Duration, replicas []repli
 // OnLeaderUpdated (updates is in replica order) names leaderID at term. It
 // reports false when ctx ends first, or as soon as a Host's most recent
 // OnLeaderUpdated is above term: leadership moved on and the caller must
-// agree on the leader again rather than wait on this one.
-func pollLastUpdate(ctx context.Context, every time.Duration, updates []lastUpdateReader, leaderID, term uint64) bool {
+// agree on the leader again rather than wait on this one. A Host whose most
+// recent OnLeaderUpdated reports another replica ID than its own is an error,
+// returned at once: no wait or retry may absorb it.
+func pollLastUpdate(ctx context.Context, every time.Duration, updates []lastUpdateReader, leaderID, term uint64) (bool, error) {
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
 		seen := true
 		for i, read := range updates {
 			info, ok := read()
-			if ok && info.Term > term {
-				return false
+			if ok && info.ReplicaID != uint64(i+1) {
+				return false, fmt.Errorf("Host %d: most recent OnLeaderUpdated reports replica %d, want %d", i+1, info.ReplicaID, i+1)
 			}
-			if !ok || info.LeaderID != leaderID || info.Term != term || info.ReplicaID != uint64(i+1) {
+			if ok && info.Term > term {
+				return false, nil
+			}
+			if !ok || info.LeaderID != leaderID || info.Term != term {
 				seen = false
 			}
 		}
 		if seen {
-			return true
+			return true, nil
 		}
 		select {
 		case <-ctx.Done():
-			return false
+			return false, nil
 		case <-tick.C:
 		}
 	}
@@ -325,7 +330,7 @@ func (c *leaderEventsCluster) awaitLastUpdate(ctx context.Context, t *testing.T,
 // tryLastUpdate waits until every Host's most recent OnLeaderUpdated names
 // leaderID at term. It reports false when ctx ends first, or as soon as a
 // Host's most recent OnLeaderUpdated is above term (see pollLastUpdate).
-func (c *leaderEventsCluster) tryLastUpdate(ctx context.Context, leaderID, term uint64) bool {
+func (c *leaderEventsCluster) tryLastUpdate(ctx context.Context, leaderID, term uint64) (bool, error) {
 	return pollLastUpdate(ctx, 5*time.Millisecond, c.lastUpdates(), leaderID, term)
 }
 
@@ -352,8 +357,9 @@ type leaderTransferRetry struct {
 	// adopt runs when a retry starts from a leader the replicas agreed on.
 	// It waits, until ctx ends, for every event recorder to see that leader
 	// and term, and reports false when ctx ended first or leadership moved
-	// on again: the retry then goes back to agreement.
-	adopt func(ctx context.Context, leader, term uint64) bool
+	// on again: the retry then goes back to agreement. An error (a Host
+	// reporting another replica ID than its own) fails the transfer at once.
+	adopt func(ctx context.Context, leader, term uint64) (bool, error)
 	// unagreed reports an agreement wait that timed out.
 	unagreed func(what string)
 	logf     func(format string, args ...any)
@@ -369,7 +375,7 @@ func (r leaderTransferRetry) agreeWithin(ctx context.Context, accept func(id, te
 // adoptWithin is one adoption wait, bounded by r.wait and by an even share
 // of the deadline left across the attempts still to run, so a leader that
 // is superseded before every recorder saw it cannot spend later attempts.
-func (r leaderTransferRetry) adoptWithin(ctx context.Context, attempt int, leader, term uint64) bool {
+func (r leaderTransferRetry) adoptWithin(ctx context.Context, attempt int, leader, term uint64) (bool, error) {
 	bound := r.wait
 	if dl, ok := ctx.Deadline(); ok {
 		if share := time.Until(dl) / time.Duration(max(1, r.attempts-attempt+1)); share < bound {
@@ -398,7 +404,11 @@ func (r leaderTransferRetry) run(ctx context.Context, leaderID, fromTerm uint64)
 				r.unagreed(fmt.Sprintf("attempt %d: %s", attempt, last))
 				continue
 			}
-			if !r.adoptWithin(ctx, attempt, leaderID, fromTerm) {
+			adopted, err := r.adoptWithin(ctx, attempt, leaderID, fromTerm)
+			if err != nil {
+				return 0, 0, 0, 0, fmt.Errorf("attempt %d: adopting leader %d term %d: %w", attempt, leaderID, fromTerm, err)
+			}
+			if !adopted {
 				last = fmt.Sprintf("leader %d term %d not adopted within its bound", leaderID, fromTerm)
 				r.unagreed(fmt.Sprintf("attempt %d: %s", attempt, last))
 				known = false
@@ -433,7 +443,11 @@ func (r leaderTransferRetry) run(ctx context.Context, leaderID, fromTerm uint64)
 		r.logf("transfer to %d: the request to leader %d at term %d did not land (now leader %d term %d); retrying",
 			target, leaderID, fromTerm, newLeader, nt)
 		leaderID, fromTerm = newLeader, nt
-		if !r.adoptWithin(ctx, attempt+1, leaderID, fromTerm) {
+		adopted, err := r.adoptWithin(ctx, attempt+1, leaderID, fromTerm)
+		if err != nil {
+			return 0, 0, 0, 0, fmt.Errorf("after attempt %d: adopting leader %d term %d: %w", attempt, leaderID, fromTerm, err)
+		}
+		if !adopted {
 			last = fmt.Sprintf("leader %d term %d not adopted within its bound", leaderID, fromTerm)
 			r.unagreed(fmt.Sprintf("after attempt %d: %s", attempt, last))
 			known = false
@@ -607,6 +621,9 @@ type fakeTransferCluster struct {
 	// records how long each adoption wait took.
 	adoptions []string
 	adoptTook []time.Duration
+	// misreport, when nonzero, is the replica ID Host 2's event recorder
+	// wrongly reports in every update.
+	misreport uint64
 }
 
 // replicaLeaders returns one leader reader per replica: each names leader
@@ -638,7 +655,11 @@ func (f *fakeTransferCluster) lastUpdates() []lastUpdateReader {
 			if f.seenLeader == 0 {
 				return config.LeaderInfo{}, false
 			}
-			return config.LeaderInfo{LeaderID: f.seenLeader, Term: f.seenTerm, ReplicaID: uint64(i + 1)}, true
+			replica := uint64(i + 1)
+			if replica == 2 && f.misreport != 0 {
+				replica = f.misreport
+			}
+			return config.LeaderInfo{LeaderID: f.seenLeader, Term: f.seenTerm, ReplicaID: replica}, true
 		}
 	}
 	return readers
@@ -662,7 +683,7 @@ func (f *fakeTransferCluster) agree(ctx context.Context, accept func(id, term ui
 // adopt runs onAdopt, then the real adoption loop over the fake's event
 // recorders, recording each adoption, whether it completed, and how long
 // it took.
-func (f *fakeTransferCluster) adopt(ctx context.Context, leader, term uint64) bool {
+func (f *fakeTransferCluster) adopt(ctx context.Context, leader, term uint64) (bool, error) {
 	f.mu.Lock()
 	onAdopt := f.onAdopt
 	f.mu.Unlock()
@@ -670,17 +691,20 @@ func (f *fakeTransferCluster) adopt(ctx context.Context, leader, term uint64) bo
 		onAdopt(leader, term)
 	}
 	start := time.Now()
-	ok := pollLastUpdate(ctx, time.Millisecond, f.lastUpdates(), leader, term)
+	ok, err := pollLastUpdate(ctx, time.Millisecond, f.lastUpdates(), leader, term)
 	took := time.Since(start)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.adoptTook = append(f.adoptTook, took)
-	if ok {
+	switch {
+	case err != nil:
+		f.adoptions = append(f.adoptions, fmt.Sprintf("%d@%d wrong replica", leader, term))
+	case ok:
 		f.adoptions = append(f.adoptions, fmt.Sprintf("%d@%d", leader, term))
-	} else {
+	default:
 		f.adoptions = append(f.adoptions, fmt.Sprintf("%d@%d unseen", leader, term))
 	}
-	return ok
+	return ok, err
 }
 
 func (f *fakeTransferCluster) retry(t *testing.T, wait time.Duration) leaderTransferRetry {
@@ -829,6 +853,43 @@ func TestLeaderTransferRetry_LeadershipChangeDuringAdoptionReagrees(t *testing.T
 	wantWaits := []string{"agreed", "agreed", "agreed"}
 	if !slices.Equal(f.waits, wantWaits) {
 		t.Fatalf("agreement waits %q, want %q", f.waits, wantWaits)
+	}
+}
+
+// A Host whose most recent OnLeaderUpdated reports another replica ID than
+// its own fails the transfer at once: the adoption returns the error, and
+// run makes no further attempt or transfer request.
+func TestLeaderTransferRetry_WrongReplicaIDFailsAtOnce(t *testing.T) {
+	// The wait is long so that a wrong replica ID absorbed as "not seen
+	// yet" (an adoption that waits out its bound) is plain to see.
+	const wait = 2 * time.Second
+	// The first request (1 -> 2) is superseded by replica 3 winning term 3,
+	// so the retry adopts leader 3 while Host 2 reports replica 7.
+	f := &fakeTransferCluster{leader: 1, term: 2, seenLeader: 1, seenTerm: 2, winner: map[int]uint64{1: 3}, misreport: 7}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	start := time.Now()
+	_, _, _, _, err := f.retry(t, wait).run(ctx, 1, 2)
+	took := time.Since(start)
+	if err == nil {
+		t.Fatal("run succeeded although Host 2 reports replica 7")
+	}
+	if msg := err.Error(); !strings.Contains(msg, "Host 2") || !strings.Contains(msg, "replica 7") {
+		t.Fatalf("run error %q does not name Host 2 and replica 7", msg)
+	}
+	if took >= wait/2 {
+		t.Fatalf("run took %v, want well under the adoption bound %v", took, wait)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.requests != 1 || f.begins != 1 {
+		t.Fatalf("requests = %d, begins = %d, want 1 and 1 (no attempt after the wrong replica ID)", f.requests, f.begins)
+	}
+	f.assertSent(t, "1->2 (leader 1 term 2)")
+	want := []string{"3@3 wrong replica"}
+	if fmt.Sprint(f.adoptions) != fmt.Sprint(want) {
+		t.Fatalf("adoptions %q, want %q", f.adoptions, want)
 	}
 }
 
