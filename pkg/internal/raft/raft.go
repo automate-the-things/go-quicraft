@@ -755,7 +755,7 @@ func newRaft(cfg config.Config, logdb LogReader) (*raft, error) {
 
 	// Wire rate limiter after raft struct creation to avoid name collision
 	// with the raftLog local variable 'rl'.
-	if cfg.MaxInMemLogSize > 0 {
+	if cfg.MaxInMemLogSize > 0 && cfg.MaxInMemLogSize != config.NoLimit {
 		r.rl = server.NewInMemRateLimiter(cfg.MaxInMemLogSize)
 		r.log.inmem.rl = r.rl
 	}
