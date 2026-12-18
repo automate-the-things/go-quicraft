@@ -2079,6 +2079,196 @@ func TestNetFaultKey_IdentifiesContent(t *testing.T) {
 	}
 }
 
+
+// TestNetFaultTracker_PairsIdentitiesThroughTheQueue drives the tracker that
+// follows each queued message's identity from its send queue to the frame
+// that writes it: queued copies are taken in queue order, a frame carries
+// their identities after its messages, and every held copy is released
+// exactly once, whether the queue was full, the write returned or the worker
+// exited with copies still queued.
+func TestNetFaultTracker_PairsIdentitiesThroughTheQueue(t *testing.T) {
+	const target = "127.0.0.1:1"
+	reg := registry.NewRegistry()
+	reg.Register(1, 2, target)
+	tr, err := NewQUICTransport(Config{
+		ListenAddress: ":0",
+		DeploymentID:  42,
+		MTLSConfig:    testMTLSConfig(t),
+	}, newTestHandler(), reg)
+	if err != nil {
+		t.Fatalf("NewQUICTransport failed: %v", err)
+	}
+	if err := tr.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer tr.Stop()
+
+	var released atomic.Int64
+	prev := netFaultReleaseCopy
+	netFaultReleaseCopy = func() { released.Add(1) }
+	t.Cleanup(func() { netFaultReleaseCopy = prev })
+
+	// A queue of three with no worker: getOrCreateSendQueue returns it as is.
+	sq := &sendQueue{ch: make(chan proto.Message, 3), hbCh: make(chan proto.Message, 3)}
+	tr.sendQueuesMu.Lock()
+	tr.sendQueues[target] = sq
+	tr.sendQueuesMu.Unlock()
+
+	nf := newNetFaultTracker()
+	m1 := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 3}
+	m2 := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 4}
+	m3 := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 5}
+	c1, c2, c3 := netFaultCopy{id: 1, gen: 1}, netFaultCopy{id: 2, gen: 1}, netFaultCopy{id: 3, gen: 1}
+	for _, q := range []struct {
+		m proto.Message
+		c netFaultCopy
+	}{{m1, c1}, {m1, c2}, {m2, netFaultCopy{}}} {
+		if !nf.queue(tr, target, q.m, q.c, false) {
+			t.Fatal("queue reported the transport stopped")
+		}
+	}
+	if got := released.Load(); got != 0 {
+		t.Fatalf("copies waiting in their send queue were released %d times, want 0", got)
+	}
+	// The queue is full: the copy never enters it and is released at once.
+	if !nf.queue(tr, target, m3, c3, false) {
+		t.Fatal("queue reported the transport stopped")
+	}
+	if got := released.Load(); got != 1 {
+		t.Fatalf("a copy a full queue refused was released %d times, want 1", got)
+	}
+	if n := len(nf.queued[target]); n != 2 {
+		t.Fatalf("the tracker holds %d content keys for the target, want 2", n)
+	}
+
+	// The worker takes the whole queue, and a message the tracker never saw.
+	for len(sq.ch) > 0 {
+		<-sq.ch
+	}
+	other := proto.Message{Type: proto.Replicate, ShardID: 9, From: 1, To: 2}
+	nf.take(target, []proto.Message{m1, m1, m2, other})
+	if _, ok := nf.queued[target]; ok {
+		t.Fatal("the tracker kept queued identities for a target whose queue was taken whole")
+	}
+
+	// The first frame writes one copy of m1 and m2; the second m1 stays taken.
+	reqs := nf.carry(target, []proto.Message{m1, m2})
+	if len(reqs) != 3 || !isNetFaultCarrier(&reqs[2]) {
+		t.Fatalf("carry returned %d messages, want the 2 written followed by a carrier", len(reqs))
+	}
+	ids := reqs[2].Entries
+	if len(ids) != 2 || ids[0].Index != c1.id || ids[0].Term != c1.gen || ids[1].Index != 0 {
+		t.Fatalf("the carrier holds %+v, want the first copy's identity and none", ids)
+	}
+	if isNetFaultCarrier(&reqs[0]) {
+		t.Fatal("a written message was taken for a carrier")
+	}
+	nf.done(target)
+	if got := released.Load(); got != 3 {
+		t.Fatalf("after the write returned %d copies were released, want 3 (refused, written, taken unwritten)", got)
+	}
+	nf.done(target)
+	if got := released.Load(); got != 3 {
+		t.Fatalf("a second done released copies again: %d, want 3", got)
+	}
+
+	// The worker exits with a held copy and an unidentified one still queued.
+	if !nf.queue(tr, target, m1, netFaultCopy{id: 4, gen: 2}, false) {
+		t.Fatal("queue reported the transport stopped")
+	}
+	if !nf.queue(tr, target, m2, netFaultCopy{}, false) {
+		t.Fatal("queue reported the transport stopped")
+	}
+	nf.drop(target)
+	if got := released.Load(); got != 4 {
+		t.Fatalf("dropping the queue released %d copies in all, want 4", got)
+	}
+	nf.drop(target)
+	if got := released.Load(); got != 4 {
+		t.Fatalf("a second drop released copies again: %d, want 4", got)
+	}
+	if got := netFaultHeld([]netFaultCopy{c1, {}, c2}); got != 2 {
+		t.Fatalf("netFaultHeld counted %d identified copies, want 2", got)
+	}
+}
+
+// TestNetFaultCarry_NormalBuildLeavesTheBatch checks that a frame carries an
+// identity carrier only in an integration build, and that the size bound for
+// a carrier covers every carrier of that many messages.
+func TestNetFaultCarry_NormalBuildLeavesTheBatch(t *testing.T) {
+	tr := &QUICTransport{netFault: newNetFaultTracker()}
+	m := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 3}
+	mb := proto.MessageBatch{Requests: []proto.Message{m}}
+	size := mb.Size()
+	got := tr.netFaultCarry(&mb, "127.0.0.1:1", size)
+	if !netFaultEnabled {
+		if got != size || len(mb.Requests) != 1 {
+			t.Fatalf("a normal build returned size %d with %d messages, want %d with 1", got, len(mb.Requests), size)
+		}
+	} else if len(mb.Requests) != 2 || got != mb.Size() || !isNetFaultCarrier(&mb.Requests[1]) {
+		t.Fatalf("an integration build returned size %d with %d messages, want the batch and its carrier", got, len(mb.Requests))
+	}
+	bare := &QUICTransport{}
+	mb = proto.MessageBatch{Requests: []proto.Message{m}}
+	if got := bare.netFaultCarry(&mb, "127.0.0.1:1", size); got != size || len(mb.Requests) != 1 {
+		t.Fatalf("a transport without a tracker returned size %d with %d messages, want %d with 1", got, len(mb.Requests), size)
+	}
+
+	for _, n := range []int{0, 1, 4} {
+		copies := make([]netFaultCopy, n)
+		for i := range copies {
+			copies[i] = netFaultCopy{id: uint64(i + 1), gen: 7}
+		}
+		c := netFaultCarrier(copies)
+		if bound := netFaultCarrierSize(n); bound < c.Size() {
+			t.Fatalf("the size bound for %d messages is %d, below a carrier of %d bytes", n, bound, c.Size())
+		}
+	}
+}
+
+// TestNetFaultChunkStream_RoundTrip checks that the stream identity stamped
+// on a snapshot chunk frame is split off whole on receipt, and that a frame
+// too short to carry one is returned whole with identity 0.
+func TestNetFaultChunkStream_RoundTrip(t *testing.T) {
+	chunk := []byte("chunk-frame")
+	frame, n := netFaultStampChunk(append([]byte(nil), chunk...), 0x0102030405060708)
+	if n != len(chunk)+netFaultStreamTrailerSize || len(frame) != n {
+		t.Fatalf("a stamped frame is %d bytes (reported %d), want %d", len(frame), n, len(chunk)+netFaultStreamTrailerSize)
+	}
+	body, stream := netFaultChunkStream(frame)
+	if string(body) != string(chunk) || stream != 0x0102030405060708 {
+		t.Fatalf("split %q stream %#x, want %q stream 0x0102030405060708", body, stream, chunk)
+	}
+	short := []byte{1, 2, 3}
+	body, stream = netFaultChunkStream(short)
+	if len(body) != len(short) || stream != 0 {
+		t.Fatalf("a short frame split to %d bytes stream %d, want it whole with stream 0", len(body), stream)
+	}
+}
+
+// TestNetFaultStandIns_NormalBuild checks that a normal build's stand-ins for
+// the injector decide nothing: no drop, the zero action, no stream identity.
+// In an integration build they forward to the injector, which its own
+// package tests.
+func TestNetFaultStandIns_NormalBuild(t *testing.T) {
+	if netFaultEnabled {
+		t.Skip("the stand-ins exist only in a normal build")
+	}
+	if netFaultDrop(1, 1, 2) {
+		t.Fatal("the stand-in dropped a message")
+	}
+	if a := netFaultDecide(1, 1, 2); a != (netFaultAction{}) {
+		t.Fatalf("the stand-in decided %+v, want the zero action", a)
+	}
+	netFaultSent(1, 2, 1, 1, 1)
+	netFaultReceived(1, 2, 1, 1)
+	netFaultRelease()
+	if id := netFaultSnapshotStarted(1, 2); id != 0 {
+		t.Fatalf("the stand-in gave a snapshot stream identity %d, want 0", id)
+	}
+	netFaultSnapshotDelivered(1, 2, 0)
+}
+
 // ---------------------------------------------------------------------------
 // Stop edge cases (quic.go:384)
 // ---------------------------------------------------------------------------
