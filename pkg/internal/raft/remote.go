@@ -103,8 +103,8 @@ type remote struct {
 	// snapshotProbeTicks is the countdown armed at the first probe sent
 	// after a snapshot ended (see armSnapshotProbe); zero means none is
 	// armed. It survives moves between probe and replicate: only progress
-	// past snapshotProbeIndex, an accepted rejection, a new snapshot or a
-	// new term disarms it.
+	// past snapshotProbeIndex, an accepted rejection of the probe, a new
+	// snapshot or a new term disarms it.
 	snapshotProbeTicks int
 
 	// snapshotProbeIndex is the index the probe after a snapshot checks,
@@ -378,8 +378,8 @@ func (r *remote) oweSnapshotProbe() {
 // either, and heartbeats keep re-sending it. If replication does not get past
 // that entry before the countdown expires (tickSnapshotProbe), the leader sends
 // its latest snapshot again. An acknowledgement above the checked entry that
-// covers the probe's entries, or a rejection declineRemote accepts, disarms it
-// (snapshotProbeAck, snapshotProbeAnswered); moving between probe and
+// covers the probe's entries, or an accepted rejection of the probe itself,
+// disarms it (snapshotProbeAck, snapshotProbeRejected); moving between probe and
 // replicate does not. Same clamp rationale as snapshotDone.
 func (r *remote) armSnapshotProbe(prev, last uint64, waitTicks int) {
 	if !r.snapshotProbeOwed {
@@ -391,11 +391,17 @@ func (r *remote) armSnapshotProbe(prev, last uint64, waitTicks int) {
 	r.snapshotProbeEnd = max(prev, last)
 }
 
-// snapshotProbeAnswered disarms the retry countdown, owed or running: the
-// peer gave an accepted rejection of an append (declineRemote), so it can
-// read its log where the leader checked it.
-func (r *remote) snapshotProbeAnswered() {
-	r.resetSnapshotProbe()
+// snapshotProbeRejected is called for a rejection declineRemote accepted,
+// naming the index the rejected append checked. A rejection of the probe
+// itself (an armed retry, and the index the probe checks) shows the peer can
+// read its log where the leader checked it, and disarms the retry. A
+// rejection of any other append (one pipelined after the probe) does not
+// answer the probe and leaves the retry armed; while the retry is still owed
+// no probe has been sent, so nothing answers it.
+func (r *remote) snapshotProbeRejected(index uint64) {
+	if r.snapshotProbeTicks > 0 && index == r.snapshotProbeIndex {
+		r.resetSnapshotProbe()
+	}
 }
 
 // resetSnapshotProbe clears the retry countdown and its indexes: a new
@@ -418,12 +424,18 @@ func (r *remote) resetSnapshotProbe() {
 //   - An empty probe acknowledged at the entry it checks: answered, but the
 //     retry stays armed. An older append ending at the same index looks the
 //     same, so only progress past it disarms the retry.
-//   - Anything else (below the checked entry, short of the probe's entries,
-//     or before any probe was sent) answers an earlier append or the snapshot
-//     itself: the caller records the match only, the probe stays outstanding
-//     and the retry armed.
+//   - Before the first probe is sent (the retry still owed) no acknowledgement
+//     answers it: whatever its index, it answers an earlier append or the
+//     snapshot itself. The caller records the match only and the retry stays
+//     owed, to be armed when the first probe is sent.
+//   - Anything else (below the checked entry or short of the probe's
+//     entries) answers an earlier append or the snapshot itself: the caller
+//     records the match only, the probe stays outstanding and the retry armed.
 func (r *remote) snapshotProbeAck(index uint64) bool {
-	if !r.snapshotProbeOwed && r.snapshotProbeTicks == 0 {
+	if r.snapshotProbeOwed {
+		return false
+	}
+	if r.snapshotProbeTicks == 0 {
 		return true
 	}
 	if index > r.snapshotProbeIndex && index >= r.snapshotProbeEnd {
