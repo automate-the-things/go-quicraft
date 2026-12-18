@@ -189,7 +189,7 @@ func (c *testCluster) onLeader(shardID uint64, budget time.Duration, fn func(h *
 
 	// Reported if the budget runs out without a leader ever being found,
 	// which is itself a not-leader condition.
-	var lastErr error = quicraft.ErrNotLeader
+	lastErr := quicraft.ErrNotLeader
 	for {
 		if h := c.leaderHost(shardID); h != nil {
 			err := fn(h)

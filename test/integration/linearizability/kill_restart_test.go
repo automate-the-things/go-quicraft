@@ -301,7 +301,7 @@ func (f *killWALFile) SyncMetadata() error {
 	if ms, ok := f.File.(waldb.FileMetadataSyncer); ok {
 		return ms.SyncMetadata()
 	}
-	return f.File.Sync()
+	return f.Sync()
 }
 
 func (f *killWALFile) PreAllocate(size int64) error {
