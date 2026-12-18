@@ -322,7 +322,13 @@ Procedure:
    replica reaches the commit index it knew. Nothing new commits without a
    quorum, so the applied index then stops.
    1. Read `ShardInfo.LastApplied` until it holds still across several election
-      timeouts. That value is the boundary `B`.
+      timeouts, and call that value `B`. A still index shows only that nothing
+      applied while you watched. No API reports the commit index the replica
+      knew, so it does not prove that every entry committed before the loss
+      has applied (an apply can be slow, or the shard paused). The boundary
+      this procedure establishes is the applied index read after the export
+      in 2.3, equal to `B` and covered by the snapshot of 2.2: the artifact
+      holds every entry applied by that read, not one still waiting to apply.
    2. Take a snapshot (a snapshot is local and needs no quorum) and **wait for
       it to finish**: `RequestSnapshot` is asynchronous, and an export started
       while its save is still running succeeds with the older snapshot already
@@ -401,12 +407,17 @@ Procedure:
 5. **Start it and check the data.** `StartShard(alone, false, create, cfg)`, with
    `cfg.MemberIdentities` naming its identity. It elects itself. Before
    anything is proposed to it, confirm the artifact's index covers the boundary
-   `B` from step 2: `StartShard` seeds the applied index from the snapshot it
-   recovers, so `ShardInfo(7).LastApplied` read as it returns is the artifact's
-   index while `LeaderID` is still 0; once the replica has elected, wait until
-   `LastApplied` holds still and take one less (the new leader's empty entry).
-   If it is below `B`, stop: the artifact lacks applied writes, and no
-   survivor's data may be removed. Then read the data back (`SyncRead`) and
+   `B` from step 2. The index comes from step 2, not from the new replica's
+   leadership: a non-zero `SyncRequestSnapshot` index at least `B`, or
+   `(0, nil)` (a recorded snapshot already covered the applied index), with the
+   re-read of 2.3 still equal to `B`. `StartShard` seeds the applied index from
+   the snapshot it recovers before it returns, so `ShardInfo(7).LastApplied`
+   read then is at least the artifact's index, but not always equal to it:
+   once the replica elects itself its own entries apply, and `LeaderID` does
+   not show whether they have (leadership and the applied index are
+   published separately, and a reported leader can be stale). Read that way
+   it is only a stop check: if it is below `B`, stop, because the artifact
+   lacks applied writes, and no survivor's data may be removed. Then read the data back (`SyncRead`) and
    confirm it is what the shard should hold before anything else joins.
 6. **Add the other replicas back with new IDs, one at a time.** On each
    survivor's host, and only once step 5 has confirmed that the artifact covers
