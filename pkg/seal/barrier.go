@@ -1130,6 +1130,12 @@ func (b *Barrier) unsealWithRootKey(ctx context.Context, strategy SealingStrateg
 		}
 		b.hwEncryptor = hwEnc
 		b.rootKey = rootPK
+		// No claim on this path, so the MAC-verified loaded generation is the
+		// one the supersession check compares against (SetSealedRootKey does
+		// not adopt an unchecked one).
+		if b.sealed != nil {
+			b.loadGeneration = b.sealed.LoadGeneration
+		}
 		b.state = barrierUnsealed
 		b.setUnsealed(true)
 		b.failedAttempts = 0
@@ -3496,10 +3502,16 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 	// The loaded epoch's invocation count is unknown; see resolveInvocationBudget.
 	b.invocationsAuthoritative = false
 
-	// Adopt the blob's generation as the baseline the next Unseal increments.
-	// It is the on-disk state that is authoritative here, exactly as it is for
-	// KnownEpochs below.
-	b.loadGeneration = sealed.LoadGeneration
+	// Adopt the blob's generation as the generation the supersession check
+	// compares against, but only once this barrier's root key has verified the
+	// blob. A sealed or uninitialized barrier has checked nothing yet: a blob
+	// naming a lower generation must not lower the one this barrier claimed,
+	// or reloading its own claim afterwards would supersede it. The next
+	// Unseal claims from the loaded blob's generation (b.sealed) after its MAC
+	// check, so nothing is lost by waiting.
+	if verified {
+		b.loadGeneration = sealed.LoadGeneration
+	}
 
 	b.hkdfVersion = sealed.HKDFVersion
 

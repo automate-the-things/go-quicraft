@@ -993,3 +993,29 @@ func TestBarrier_SetSealedRootKey_SealedReloadKeepsClaimedGeneration(t *testing.
 		t.Fatalf("Unseal(own claimed blob) failed: %v", err)
 	}
 }
+
+// TestBarrier_DelegatedUnsealAdoptsVerifiedGeneration keeps the load
+// generation fence armed on the delegated path, which makes no claim: since
+// SetSealedRootKey no longer adopts an unchecked generation, the delegated
+// Unseal takes the loaded one after its StateMAC check.
+func TestBarrier_DelegatedUnsealAdoptsVerifiedGeneration(t *testing.T) {
+	newHW := func() *hwStrategy { return &hwStrategy{hwEnc: &mockHWEncryptor{prefix: []byte("HW:")}} }
+	blob := sealedBlobForVerifiedEpochTest(t, newHW())
+	if blob.LoadGeneration == 0 {
+		t.Fatal("the sealed blob names no load generation")
+	}
+
+	b := MustNewBarrier(verifiedEpochCountingOffConfig(&verifiedEpochRecorder{}))
+	if err := b.SetSealedRootKey(cloneSealedRootKey(blob)); err != nil {
+		t.Fatalf("SetSealedRootKey failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), newHW(), Credentials{}); err != nil {
+		t.Fatalf("delegated Unseal failed: %v", err)
+	}
+	b.mu.RLock()
+	got := b.loadGeneration
+	b.mu.RUnlock()
+	if got != blob.LoadGeneration {
+		t.Fatalf("loadGeneration after a delegated Unseal = %d, want the verified %d", got, blob.LoadGeneration)
+	}
+}
