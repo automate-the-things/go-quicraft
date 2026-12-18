@@ -3160,9 +3160,9 @@ func StampSealedStateMACWithRootKey(rootKey []byte, deploymentID uint64, sealed 
 // counter and an empty nonce tracker — two independent random-nonce sequences
 // under one key, which is exactly the condition the invocation cap bounds.
 // Detecting that requires state the attacker cannot roll back in the same step,
-// which lives in the embedder (the highest epoch any live WAL segment or
-// retained snapshot still references), not here; BarrierConfig.MinEpoch is
-// where it is supplied.
+// which lives in the embedder (an independently protected record of the
+// current epoch, not the engine's minimum live epoch, which lags it), not
+// here; BarrierConfig.MinEpoch is where it is supplied.
 //
 // The structural bounds are load-bearing, not tidiness: the blob is plaintext,
 // unauthenticated metadata (only the root-key ciphertext is protected, and its
