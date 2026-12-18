@@ -47,7 +47,7 @@ type netFaultAction struct {
 func netFaultDecide(_, _, _ uint64) netFaultAction { return netFaultAction{} }
 
 // netFaultSent is the no-op stand-in. It is never called in this build.
-func netFaultSent(_, _, _, _ uint64) {}
+func netFaultSent(_ netFaultAction, _ uint64) {}
 
 // netFaultReceived is the no-op stand-in. It is never called in this build.
 func netFaultReceived(_, _, _ uint64) {}

@@ -1102,7 +1102,7 @@ func (t *QUICTransport) Send(msgs []proto.Message) {
 				continue
 			}
 			if fault.Seq != 0 && !isHeartbeatMessage(msg.Type) {
-				netFaultSent(msg.From, msg.To, netFaultKey(&msg), fault.Seq)
+				netFaultSent(fault, netFaultKey(&msg))
 			}
 		}
 		if netFaultEnabled && (fault.Delay > 0 || fault.Duplicates > 0) {

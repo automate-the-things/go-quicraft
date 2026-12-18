@@ -112,9 +112,14 @@ type Action struct {
 	Duplicates int
 	// Seq is the message's 1-based position in its link's send order, or 0
 	// when the link carries no plan. The transport registers it with Sent
-	// under the message's content key, and the receiving transport reports
-	// the key to Received, so Inversions counts reordering as received.
+	// under the message's content key (Action.Sent), and the receiving
+	// transport reports the key to Received, so Inversions counts reordering as received.
 	Seq uint64
+	// order is the delivery observer of the plan that assigned Seq. Sent
+	// registers the message with it, not with whatever plan the link holds
+	// by then, so a message decided before a SetSeed or a plan reinstall
+	// cannot enter the new run's order.
+	order *deliveryOrder
 }
 
 // Counters reports the faults applied since the last Heal.
@@ -239,6 +244,11 @@ var (
 	// replica over the life of the process.
 	streamsMu sync.Mutex
 	streams   = make(map[uint64]uint64)
+
+	// cutDropsMu guards cutDrops, the messages a partition dropped on each
+	// directed link over the life of the process.
+	cutDropsMu sync.Mutex
+	cutDrops   = make(map[link]uint64)
 )
 
 // Drop reports whether a message must be dropped. The transport calls this on
@@ -424,6 +434,9 @@ func Decide(shardID, from, to uint64) Action {
 	if Drop(shardID, from, to) {
 		a.Drop = true
 		partitioned.Add(1)
+		cutDropsMu.Lock()
+		cutDrops[link{from: from, to: to}]++
+		cutDropsMu.Unlock()
 	} else if p, ok := s.links[link{from: from, to: to}]; ok {
 		a = p.decide(s.seed, from, to)
 		if a.Drop {
@@ -458,16 +471,28 @@ func Injected() Counters {
 	}
 }
 
-// Sent registers that the message Decide numbered seq on the link from->to,
-// whose content the sender keyed key, is on its way to the receiver. A zero
-// seq (no plan on the link) and a link whose plan was cleared are ignored.
-func Sent(from, to, key, seq uint64) {
-	if seq == 0 {
+// CutDropped returns the messages a partition (BlockLink, Isolate, Partition)
+// dropped on the directed link from->to over the life of the process. Random
+// link loss is not counted, and Heal does not reset it, so a caller can take a
+// baseline as a cut goes in and prove the drops on the cut's own edges, apart
+// from loss anywhere else.
+func CutDropped(from, to uint64) uint64 {
+	cutDropsMu.Lock()
+	defer cutDropsMu.Unlock()
+	return cutDrops[link{from: from, to: to}]
+}
+
+// Sent registers that the message Decide returned a for, whose content the
+// sender keyed key, is on its way to the receiver. The message is registered
+// with the delivery observer of the plan that numbered it, so after a SetSeed
+// or a plan reinstall it counts toward neither the new run nor, as nothing
+// the new plan numbered, its inversions. An action without a send position
+// (no plan on the link) is ignored.
+func (a Action) Sent(key uint64) {
+	if a.Seq == 0 || a.order == nil {
 		return
 	}
-	if p := planOf(from, to); p != nil {
-		p.order.sent(key, seq)
-	}
+	a.order.sent(key, a.Seq)
 }
 
 // Received records that the receiver of the link from->to took a message
@@ -558,7 +583,7 @@ func (p *linkPlan) decide(seed int64, from, to uint64) Action {
 	if f.Loss > 0 && unit(draw(seed, from, to, n, saltLoss)) < f.Loss {
 		return Action{Drop: true}
 	}
-	a := Action{Delay: f.Delay, Seq: n + 1}
+	a := Action{Delay: f.Delay, Seq: n + 1, order: p.order}
 	if f.Jitter > 0 {
 		a.Delay += time.Duration(draw(seed, from, to, n, saltJitter) % uint64(f.Jitter))
 	}
