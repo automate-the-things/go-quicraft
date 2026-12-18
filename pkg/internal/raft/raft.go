@@ -1221,22 +1221,22 @@ func (r *raft) becomeLeader() error {
 	lastIdx := r.log.lastIndex()
 	for _, rm := range r.remotes {
 		rm.match = 0
-		rm.becomeProbe()
-		rm.resetSnapshotProbe() // a retry belongs to the term that owed it
+		rm.resetSnapshotProbe() // the previous term's retry ends with it
+		rm.becomeProbe()        // an unfinished transfer owes this term's
 		rm.next = lastIdx + 1
 		rm.setNotActive()
 	}
 	for _, rm := range r.observers {
 		rm.match = 0
-		rm.becomeProbe()
-		rm.resetSnapshotProbe() // a retry belongs to the term that owed it
+		rm.resetSnapshotProbe() // the previous term's retry ends with it
+		rm.becomeProbe()        // an unfinished transfer owes this term's
 		rm.next = lastIdx + 1
 		rm.setNotActive()
 	}
 	for _, wm := range r.witnesses {
 		wm.match = 0
-		wm.becomeProbe()
-		wm.resetSnapshotProbe() // a retry belongs to the term that owed it
+		wm.resetSnapshotProbe() // the previous term's retry ends with it
+		wm.becomeProbe()        // an unfinished transfer owes this term's
 		wm.next = lastIdx + 1
 		wm.setNotActive()
 	}
