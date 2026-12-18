@@ -10,5 +10,7 @@
 # which is what makes it an anchor at all.
 #
 # Public half of the key the project's release identity signs with; the
-# private half is held by the release signer, never in this repository.
-agent-go-quicraft@example.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO4zYciUPVq8P1993g/mgQgDndTE2gOcxS7iRPO/9LhM agent-go-quicraft@example.internal
+# private half is held by the release signer, never in this repository. The
+# second principal is the e-mail the release tags carry from v1.0.0-rc.2 on
+# (the GitHub App identity): same key, so the upgrade gate authenticates them.
+agent-go-quicraft@example.internal,353750090+go-quicraft-agent[bot]@users.noreply.github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO4zYciUPVq8P1993g/mgQgDndTE2gOcxS7iRPO/9LhM agent-go-quicraft@example.internal
