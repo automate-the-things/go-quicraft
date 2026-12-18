@@ -197,6 +197,15 @@ make test-upgrade
 		{"job if", "if: false\nsteps:" + checkout + step(good, ""), false},
 		{"step if", "steps:" + checkout + step(good, "      if: false\n"), false},
 		{"step if expression", "steps:" + checkout + step(good, "      if: ${{ github.event_name == 'push' }}\n"), false},
+		{"make test-upgrade || true", "steps:" + checkout + step(strings.Replace(good, "make test-upgrade", "make test-upgrade || true", 1), ""), false},
+		{"set +e before make", "steps:" + checkout + step(strings.Replace(good, "make test-upgrade", "set +e\nmake test-upgrade", 1), ""), false},
+		{"trap exit 0 ERR", "steps:" + checkout + step(strings.Replace(good, "make test-upgrade", "trap 'exit 0' ERR\nmake test-upgrade", 1), ""), false},
+		{"shopt before make", "steps:" + checkout + step(strings.Replace(good, "make test-upgrade", "shopt -u -o errexit\nmake test-upgrade", 1), ""), false},
+		{"exit 0 after make", "steps:" + checkout + step(strings.Replace(good, "make test-upgrade", "set +e\nmake test-upgrade\nexit 0", 1), ""), false},
+		{"line after make", "steps:" + checkout + step(good+"true\n", ""), false},
+		{"shell: sh", "steps:" + checkout + step(good, "      shell: sh\n"), false},
+		{"shell: bash", "steps:" + checkout + step(good, "      shell: bash\n"), true},
+		{"job defaults shell: sh", "defaults:\n  run:\n    shell: sh\nsteps:" + checkout + step(good, ""), false},
 	} {
 		var job releaseJob
 		if err := yaml.Unmarshal([]byte(tc.yaml), &job); err != nil {
