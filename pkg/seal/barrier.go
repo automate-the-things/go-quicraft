@@ -309,6 +309,10 @@ type Barrier struct {
 	// b.mu like the rest of the sealed state.
 	loadGeneration uint64
 
+	// verifiedEpochReported is the last epoch handed to
+	// BarrierConfig.VerifiedEpochHook; 0 before the first. Guarded by mu.
+	verifiedEpochReported uint64
+
 	// superseded records that a blob naming a generation above b.loadGeneration
 	// was observed, i.e. another loader has taken this sealed state. It is an
 	// atomic.Bool rather than plain state under b.mu so the Encrypt fast path
@@ -1119,6 +1123,8 @@ func (b *Barrier) unsealWithRootKey(ctx context.Context, strategy SealingStrateg
 		b.failedAttempts = 0
 		b.lastFailedAt = time.Time{}
 		b.persistBackoffState()
+		// verifySealedStateMAC authenticated the loaded epoch under rootKey.
+		b.reportVerifiedEpochLocked()
 		b.logDelegatedMode("unseal", binding)
 		slog.Info("barrier unsealed (hardware mode)", "epoch", b.epoch, "context_binding", binding.String())
 		return nil
@@ -1219,6 +1225,11 @@ func (b *Barrier) unsealWithRootKey(ctx context.Context, strategy SealingStrateg
 	// unknowable, so the barrier either moves to a fresh epoch or refuses to
 	// encrypt under the loaded one.
 	b.resolveInvocationBudget(ctx)
+
+	// The root key authenticated this state's StateMAC above, so the current
+	// epoch — the loaded one, or the one resolveInvocationBudget rotated to — is
+	// verified.
+	b.reportVerifiedEpochLocked()
 
 	slog.Info("barrier unsealed", "epoch", b.epoch, "algorithm", b.config.Algorithm.String())
 	return nil
@@ -1540,6 +1551,7 @@ func (b *Barrier) Reset() error {
 	b.sealed = nil
 	b.hkdfVersion = currentHKDFVersion
 	b.loadGeneration = 0
+	b.verifiedEpochReported = 0
 	b.invocationsAuthoritative = false
 	b.firstBoot = false
 	b.failedAttempts = 0
@@ -2449,8 +2461,25 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 		}
 	}
 
+	// The persister reported the new state durable and the root key stamped
+	// its StateMAC: the new epoch is verified.
+	b.reportVerifiedEpochLocked()
+
 	slog.Info("key rotated", "from_epoch", oldEpoch, "to_epoch", newEpoch, "algorithm", b.config.Algorithm.String())
 	return newEpoch, nil
+}
+
+// reportVerifiedEpochLocked hands the current epoch to
+// BarrierConfig.VerifiedEpochHook, once per epoch and only upward. Callers
+// reach it only after a root key has verified b.epoch: a successful Unseal or
+// a durable rotation. Caller must hold b.mu (write lock).
+func (b *Barrier) reportVerifiedEpochLocked() {
+	hook := b.config.VerifiedEpochHook
+	if hook == nil || b.epoch <= b.verifiedEpochReported {
+		return
+	}
+	b.verifiedEpochReported = b.epoch
+	hook(b.epoch)
 }
 
 // PurgeEpochsBefore removes DEKs for epochs strictly less than minEpoch.

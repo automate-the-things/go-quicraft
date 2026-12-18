@@ -301,6 +301,13 @@ nonce tracker. That is two independent random-nonce sequences under one key.
 WAL segment or retained snapshot still references; the engine already computes
 exactly this as its global safe-purge floor. Zero disables the check.
 
+If you keep a floor record of your own and raise it as epochs advance, raise it
+only from `VerifiedEpochHook`, which is told each epoch a root key has verified
+(after a successful `Unseal`, and after a `Rotate` your persister made durable).
+Never raise it from a blob your `StatePersister` receives: a failed `Unseal`
+writes its backoff counters through the persister with the blob's `Epoch` as
+loaded, which no root key has checked yet.
+
 It must be set on the config before `NewBarrier`, so a real deployment reads
 its minimum live epoch from the engine and constructs the barrier afterwards.
 

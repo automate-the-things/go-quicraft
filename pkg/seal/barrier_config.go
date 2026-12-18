@@ -23,6 +23,11 @@ import "crypto/fips140"
 //
 // Contract:
 //
+//   - The Epoch it is handed is not always one a root key has verified: a
+//     failed Unseal writes its backoff counters through this persister with
+//     the blob as loaded. Raise a MinEpoch floor record only from
+//     BarrierConfig.VerifiedEpochHook, never from a blob seen here.
+//
 //   - Returning nil MUST mean the blob is durable — it will be read back
 //     verbatim after a crash. The barrier activates the new epoch only after
 //     a nil return, so a premature nil re-introduces the data-loss window this
@@ -258,6 +263,26 @@ type BarrierConfig struct {
 	// neither substitutes for the other: the fence detects a competing claim,
 	// this floor refuses an older state.
 	MinEpoch uint64
+
+	// VerifiedEpochHook, when set, is told each epoch a root key has verified:
+	// the current epoch after a successful Unseal whose StateMAC the unsealed
+	// root key authenticated, and the new epoch after a Rotate whose state the
+	// StatePersister reported durable. It is the one source an embedder may
+	// raise its MinEpoch floor record from.
+	//
+	// The StatePersister is NOT that source. A failed Unseal still writes the
+	// brute-force backoff counters through it (so a guesser cannot reset them
+	// by restarting the process), and that write carries the Epoch of the blob
+	// as loaded, which no root key has checked yet: an attacker who edited the
+	// blob's Epoch upward would otherwise lift the floor past every epoch the
+	// data still needs. A no-encryption (StrategyNone) unseal has no root key
+	// and reports nothing.
+	//
+	// The hook runs with the barrier's write lock HELD, after the epoch is
+	// active, and MUST NOT call back into the same Barrier. Within one barrier
+	// it is called at most once per epoch, in increasing epoch order, until
+	// Reset.
+	VerifiedEpochHook func(epoch uint64)
 }
 
 // BoolPtr returns a pointer to the given bool value, for setting *bool config
