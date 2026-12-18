@@ -158,9 +158,11 @@ why:
   tampering can.
 - `ErrRecordSequenceRegression`: bytes this log cannot have written.
 
-**First choice: re-sync from peers.** Make sure the rest of the cluster holds a
-quorum, stop the node, wipe its WAL and host directories, and start it. It
-rejoins from a snapshot plus log and loses nothing its peers hold.
+**First choice: replace the replica.** Make sure the rest of the cluster holds
+a quorum, stop the node, remove each of its replicas from its shard, and add
+it back as a new replica, with a new replica ID, on empty storage; see
+[Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost). The new
+replica catches up from its peers and loses nothing they hold.
 
 **No peers: authorized repair.** Copy the data directory first; repair cannot
 be undone. Then, with the node stopped:
@@ -221,13 +223,19 @@ directory was written with. Change it back; the error names both values.
 `ErrWALFormatUnsupportedVersion`, or `ErrUnknownPayloadType` on open**: the
 directory was written by a build with a different on-disk layout. Until the
 first production release, layouts change in place without a migration, so this
-usually means two builds from different commits. Wipe the directory and re-sync
-from peers. If the WAL was encrypted, `ErrUnknownPayloadType` can also mean it
+usually means two builds from different commits. After an upgrade across a
+boundary the [notes by release](../compatibility/user.md#upgrade-notes-by-release)
+mark as a wipe, wipe and restore the whole cluster by the
+[cold upgrade](../compatibility/user.md#upgrade-path), never one node at a
+time. For a single node whose directory was written elsewhere, stop the node
+and replace each of its replicas under a new replica ID
+([Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)).
+If the WAL was encrypted, `ErrUnknownPayloadType` can also mean it
 was opened without its barrier: supply the barrier first.
 
 **`ErrRetiredRegistryMalformed` on open**: the record of removed replicas is
 damaged. Do not delete it to get the node up; that would let removed replica IDs
-back in. Restore it, or re-sync the node from peers.
+back in. Restore it, or replace each of the node's replicas under a new replica ID ([Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)).
 
 **`ErrLogGapDetected`**: the stored log has a hole where you asked to read. It
 is reported instead of returning a shorter result, because a silently short read

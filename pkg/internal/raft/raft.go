@@ -755,7 +755,7 @@ func newRaft(cfg config.Config, logdb LogReader) (*raft, error) {
 
 	// Wire rate limiter after raft struct creation to avoid name collision
 	// with the raftLog local variable 'rl'.
-	if cfg.MaxInMemLogSize > 0 {
+	if cfg.MaxInMemLogSize > 0 && cfg.MaxInMemLogSize != config.NoLimit {
 		r.rl = server.NewInMemRateLimiter(cfg.MaxInMemLogSize)
 		r.log.inmem.rl = r.rl
 	}
@@ -2689,6 +2689,10 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 			}
 		}
 		if err != nil {
+			// The refusal is recorded here, before the log line below: a
+			// refused config change releases its binding now, so a panic at
+			// that line cannot leave it held.
+			r.takeBoundConfigChanges(msg.Entries[i : i+1])
 			if refused == nil {
 				refused = &ProposalEntriesRefusedError{}
 				entries = append(make([]proto.Entry, 0, len(msg.Entries)-1), msg.Entries[:i]...)
@@ -2770,6 +2774,10 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 // membership change into the durable log of every replica. Rejecting costs a legitimate
 // client nothing: it never produces bytes that do not decode.
 func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) error {
+	// The binding is taken before anything else: every return below is a
+	// refusal or a validation, and a refused entry's binding must be released
+	// before any log line is written, so nothing that line does can strand it.
+	bound := r.takeBoundConfigChange != nil && key != 0 && r.takeBoundConfigChange(key)
 	var cc proto.ConfigChange
 	n, err := cc.UnmarshalFrom(cmd)
 	if err != nil {
@@ -2793,7 +2801,7 @@ func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) error {
 		)
 		return ErrConfigChangeUnmarshal
 	}
-	if r.takeBoundConfigChange != nil && key != 0 && r.takeBoundConfigChange(key) {
+	if bound {
 		cc.MustMatchConfigChangeID = true
 	}
 	if r.validateConfigChange != nil {
@@ -3073,6 +3081,9 @@ func (r *raft) sendAppend(to uint64) {
 		}
 		if rm.state == remoteProbe {
 			rm.probeSent = true
+			// The first probe after a snapshot's wait expired starts the
+			// retry timer (see remote.armSnapshotProbe).
+			rm.armSnapshotProbe(snapshotAckWaitMultiplier * r.electionTimeout)
 		}
 		return
 	}
@@ -3147,6 +3158,9 @@ func (r *raft) sendWitnessAppend(to uint64) {
 		}
 		if rm.state == remoteProbe {
 			rm.probeSent = true
+			// The first probe after a snapshot's wait expired starts the
+			// retry timer (see remote.armSnapshotProbe).
+			rm.armSnapshotProbe(snapshotAckWaitMultiplier * r.electionTimeout)
 		}
 		return
 	}
@@ -3473,6 +3487,9 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 		// When the follower includes a conflicting term (LogTerm > 0),
 		// the leader can skip entire terms rather than one index per RTT.
 		if r.declineRemote(rm, msg.LogIndex, msg.Hint, msg.LogTerm) {
+			// An accepted rejection answers the probe after a snapshot (see
+			// remote.armSnapshotProbe); a stale one leaves the timer armed.
+			rm.snapshotProbeAnswered()
 			if rm.state == remoteReplicate {
 				rm.becomeProbe()
 			}
@@ -3503,9 +3520,18 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 		return nil
 	}
 
-	// Success.
+	// Success. It answers the probe after a snapshot (see
+	// remote.armSnapshotProbe) only at or above the index that probe checks;
+	// one below it answers an earlier append, so it only records the match
+	// and leaves the probe outstanding and the retry timer armed.
+	answers := rm.answersSnapshotProbe(msg.LogIndex)
+	if answers {
+		rm.snapshotProbeAnswered()
+	}
 	updated := rm.update(msg.LogIndex)
-	rm.respondedTo()
+	if answers {
+		rm.respondedTo()
+	}
 
 	// Log replication progress metrics for monitoring.
 	slog.Debug("replication progress",
@@ -4094,8 +4120,11 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 	// sent and nothing is recorded, the receive path discards the snapshot
 	// and the leader sends it again later.
 	//
-	//   - The term at the snapshot's index cannot be read
-	//     (ErrSnapshotLogUnreadable). An unreadable term proves no conflict.
+	//   - The term at the snapshot's index cannot be read, and the log goes
+	//     on above it (ErrSnapshotLogUnreadable). An unreadable term proves
+	//     no conflict. At exactly the last index nothing stands above the
+	//     snapshot, so the restore drops nothing and repairs the entry: the
+	//     snapshot is installed.
 	//   - The term matches but another snapshot is waiting to be saved
 	//     (ErrSnapshotPending). Keeping the entries above it would advance
 	//     committed and processed past a snapshot the engine has not been
@@ -4105,11 +4134,23 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 	//     is saved and the matching branch applies.
 	//
 	// The term is read once. A second read could fail where the first
-	// succeeded, and a failed read must never reach the restore branch.
+	// succeeded, and a failed read must never reach the restore branch
+	// below the last index.
 	matches := false
 	if ss.Index <= r.log.lastIndex() {
 		t, err := r.log.term(ss.Index)
-		if err != nil {
+		switch {
+		case err != nil && ss.Index == r.log.lastIndex():
+			// Nothing above the snapshot: restore, as for another term.
+			slog.Warn("snapshot replaces the last log entry, whose term cannot be read",
+				"shard", r.shardID,
+				"replica", r.replicaID,
+				"from", msg.From,
+				"snapshot_index", ss.Index,
+				"snapshot_term", ss.Term,
+				"error", err,
+			)
+		case err != nil:
 			slog.Warn("snapshot refused, the log's term at the snapshot index cannot be read",
 				"shard", r.shardID,
 				"replica", r.replicaID,
@@ -4121,7 +4162,7 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 			)
 			return fmt.Errorf("%w: %w", ErrSnapshotLogUnreadable, err)
 		}
-		matches = t == ss.Term
+		matches = err == nil && t == ss.Term
 		if matches && r.log.pendingSnapshot() != nil {
 			slog.Info("snapshot refused, another snapshot is waiting to be saved",
 				"shard", r.shardID,
@@ -4156,8 +4197,9 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 		r.log.commitTo(ss.Index)
 		r.log.appliedTo(ss.Index)
 	} else {
-		// The log ends below the snapshot's index, or holds another term at
-		// it, read successfully; discard and restore from snapshot.
+		// The log ends below the snapshot's index, ends at it with a term
+		// that cannot be read, or holds another term at it, read
+		// successfully; discard and restore from snapshot.
 		slog.Info("snapshot accepted, restoring from snapshot",
 			"shard", r.shardID,
 			"replica", r.replicaID,
@@ -4261,9 +4303,28 @@ func (r *raft) handleSnapshotStatus(msg proto.Message) error {
 // back to probe so the normal retry path — including a fresh snapshot
 // send — resumes. Called once per leader tick, before any quiesce
 // early-return.
+//
+// The first probe sent after an expired wait is watched for the same
+// interval: the peer is marked as owing the timer here (remote.oweSnapshotProbe)
+// and sendAppend / sendWitnessAppend arm it when that probe is sent
+// (remote.armSnapshotProbe), so a quiesced leader that sends no probe sends no
+// snapshot again either. A follower that refused the snapshot because it
+// cannot read its term at the snapshot's index cannot answer that probe, and
+// heartbeats would re-send it for the rest of the term. Unanswered for the
+// interval, the leader sends its latest snapshot again.
 func (r *raft) tickSnapshotWaits() {
 	expire := func(peers map[uint64]*remote) {
 		for id, rm := range peers {
+			if rm.tickSnapshotProbe() {
+				slog.Warn("probe after a snapshot unanswered, sending the latest snapshot",
+					"shard", r.shardID,
+					"replica", r.replicaID,
+					"peer", id,
+					"next", rm.next,
+				)
+				r.sendSnapshot(id)
+				continue
+			}
 			if rm.tickSnapshotWait() {
 				slog.Warn("snapshot ack timed out, falling back to probe",
 					"shard", r.shardID,
@@ -4272,6 +4333,9 @@ func (r *raft) tickSnapshotWaits() {
 					"snapshot_index", rm.snapshotIndex,
 				)
 				rm.becomeProbe()
+				// The retry timer starts at the first probe sent, not
+				// here: a quiesced leader may send none.
+				rm.oweSnapshotProbe()
 			}
 		}
 	}

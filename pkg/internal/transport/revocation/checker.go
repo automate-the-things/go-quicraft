@@ -259,6 +259,22 @@ type ocspCacheEntry struct {
 	expiresAt   time.Time
 }
 
+// issuerSets is one publication of the Checker's issuer sets. trusted holds
+// every candidate issuing CA parsed from the configured CA bundle: a
+// deployment with a root plus one or more issuing intermediates presents
+// leaves signed by an intermediate, so the issuer is selected per leaf and per
+// CRL at check time. retained holds the issuers a CA reload dropped from
+// trusted while an established session may still present a leaf they signed.
+// They back the revocation verdicts of those sessions only
+// (IsRevokedEstablished and CRL signature checks) and never a new handshake:
+// the handshake path resolves against the bundle of the TLS config that
+// verified its chain (IsRevokedUnder). PruneRetainedIssuers drops a retained
+// entry once no live leaf needs it. A value is never modified once stored.
+type issuerSets struct {
+	trusted  []*x509.Certificate
+	retained []*x509.Certificate
+}
+
 // Checker performs certificate revocation checking using CRL files and/or
 // OCSP responders. CRL files are periodically reloaded from disk using
 // content-hash change detection for hot-reload support. OCSP responses
@@ -295,30 +311,16 @@ type Checker struct {
 	ocspMu    sync.RWMutex
 	ocspCache map[string]*ocspCacheEntry // scopedSerial(issuer, serial) -> result
 
-	// issuers holds every candidate issuing CA parsed from the configured CA
-	// bundle. A deployment with a root plus one or more issuing
-	// intermediates presents leaves signed by an intermediate, so a single
-	// hardcoded issuer (the bundle's first block) would build OCSP requests
-	// carrying the wrong issuerNameHash/issuerKeyHash and would reject every
-	// intermediate-signed CRL. The issuer is therefore selected per leaf and
-	// per CRL at check time. It is swapped whole by SetIssuers when the
-	// transport reloads its CA bundle, so readers take one snapshot per
-	// lookup and never see a half-replaced set.
-	issuers atomic.Pointer[[]*x509.Certificate]
-	// retained holds the issuers a CA reload dropped from issuers while an
-	// established session may still present a leaf they signed. They back
-	// the revocation verdicts of those sessions only (IsRevokedEstablished
-	// and CRL signature checks), so a CA drop neither leaves the sessions
-	// unverifiable nor un-revokes them, and never back a new handshake: the
-	// handshake path resolves against the bundle of the TLS config that
-	// verified its chain (IsRevokedUnder). PruneRetainedIssuers drops an
-	// entry once no live leaf needs it.
-	retained atomic.Pointer[[]*x509.Certificate]
-	// issuerMu serializes the writers of issuers and retained, which read
-	// one set to compute the other, and ReloadCRLs, so a CRL signer cannot
+	// issuers holds the trusted and retained issuer sets as one value
+	// (see issuerSets). Writers build a new value and store it once, and
+	// readers take one snapshot per lookup, so no reader sees one set of a
+	// publication with the other set of another.
+	issuers atomic.Pointer[issuerSets]
+	// issuerMu serializes the writers of issuers, which read the current
+	// sets to compute the next ones, and ReloadCRLs, so a CRL signer cannot
 	// be pruned between its verification and its record in crlSigners.
 	// ReloadCRLs takes it only once every CRL file is read, so a read in
-	// progress never holds up an issuer update. Readers take the atomics
+	// progress never holds up an issuer update. Readers load issuers
 	// lock-free. Lock order: reloadMu before issuerMu before mu.
 	issuerMu sync.Mutex
 	// reloadMu serializes whole reloads, file reads included, so a reload
@@ -362,6 +364,23 @@ func NewChecker(cfg Config, issuers ...*x509.Certificate) *Checker {
 	return c
 }
 
+// setIssuersPublishHook, when set by a test, runs right after every
+// publication of the issuer sets (see publishIssuers), while the
+// publisher still holds issuerMu: a lookup it makes sees each state a
+// concurrent lookup could see. It is nil in production.
+var setIssuersPublishHook func()
+
+// publishIssuers makes next the checker's issuer sets. Callers hold
+// issuerMu and publish each update with exactly one call: the trusted and
+// retained sets change together, so a concurrent lookup never sees an
+// issuer missing from both while it moves from one to the other.
+func (c *Checker) publishIssuers(next *issuerSets) {
+	c.issuers.Store(next)
+	if setIssuersPublishHook != nil {
+		setIssuersPublishHook()
+	}
+}
+
 // SetIssuers replaces the candidate issuing CAs the checker selects from
 // when it builds OCSP requests and verifies CRL signatures. The transport
 // calls it when the CA bundle is reloaded, so a CRL or OCSP responder of a
@@ -383,16 +402,16 @@ func (c *Checker) SetIssuers(issuers ...*x509.Certificate) {
 
 	c.issuerMu.Lock()
 	defer c.issuerMu.Unlock()
+	cur := c.issuerSnapshot()
 	var retained []*x509.Certificate
-	for _, prev := range [][]*x509.Certificate{c.issuerSet(), c.retainedSet()} {
+	for _, prev := range [][]*x509.Certificate{cur.trusted, cur.retained} {
 		for _, issuer := range prev {
 			if !containsCert(kept, issuer) && !containsCert(retained, issuer) {
 				retained = append(retained, issuer)
 			}
 		}
 	}
-	c.issuers.Store(&kept)
-	c.retained.Store(&retained)
+	c.publishIssuers(&issuerSets{trusted: kept, retained: retained})
 }
 
 // PruneRetainedIssuers releases every retained issuer that IsRevokedEstablished
@@ -404,28 +423,27 @@ func (c *Checker) SetIssuers(issuers ...*x509.Certificate) {
 func (c *Checker) PruneRetainedIssuers(live []*x509.Certificate) {
 	c.issuerMu.Lock()
 	defer c.issuerMu.Unlock()
-	retained := c.retainedSet()
-	if len(retained) == 0 {
+	cur := c.issuerSnapshot()
+	if len(cur.retained) == 0 {
 		return
 	}
-	trusted := c.issuerSet()
 	var needed []*x509.Certificate
 	for _, leaf := range live {
 		if leaf == nil {
 			continue
 		}
-		if issuer, _, fromRetained := establishedIssuer(leaf, trusted, retained); fromRetained && !containsCert(needed, issuer) {
+		if issuer, _, fromRetained := establishedIssuer(leaf, cur.trusted, cur.retained); fromRetained && !containsCert(needed, issuer) {
 			needed = append(needed, issuer)
 		}
 	}
 	c.mu.RLock()
 	for _, signer := range c.crlSigners {
-		if containsCert(retained, signer) && !containsCert(needed, signer) {
+		if containsCert(cur.retained, signer) && !containsCert(needed, signer) {
 			needed = append(needed, signer)
 		}
 	}
 	c.mu.RUnlock()
-	c.retained.Store(&needed)
+	c.publishIssuers(&issuerSets{trusted: cur.trusted, retained: needed})
 }
 
 // containsCert reports whether set holds a certificate equal to cert.
@@ -434,19 +452,27 @@ func containsCert(set []*x509.Certificate, cert *x509.Certificate) bool {
 }
 
 // issuerSet returns the current candidate issuers.
-func (c *Checker) issuerSet() []*x509.Certificate {
+// issuerSnapshot returns the current issuer sets as one value. A lookup that
+// needs both sets reads them from one snapshot. It never returns nil.
+func (c *Checker) issuerSnapshot() *issuerSets {
 	if p := c.issuers.Load(); p != nil {
-		return *p
+		return p
 	}
-	return nil
+	return &issuerSets{}
+}
+
+// empty reports whether the snapshot holds no issuer at all.
+func (s *issuerSets) empty() bool {
+	return len(s.trusted) == 0 && len(s.retained) == 0
+}
+
+func (c *Checker) issuerSet() []*x509.Certificate {
+	return c.issuerSnapshot().trusted
 }
 
 // retainedSet returns the current retained-issuer snapshot (see retained).
 func (c *Checker) retainedSet() []*x509.Certificate {
-	if p := c.retained.Load(); p != nil {
-		return *p
-	}
-	return nil
+	return c.issuerSnapshot().retained
 }
 
 // anyIssuerScope keys revocation records that carry no issuer: the
@@ -527,11 +553,11 @@ func resolveIssuer(leaf *x509.Certificate, set []*x509.Certificate) (*x509.Certi
 	return nil, false
 }
 
-// crlIssuerFor selects the configured CA that signed crl: the candidate whose
-// subject is the CRL's issuer name and whose key verifies it, or nil when
-// none qualifies.
-func (c *Checker) crlIssuerFor(crl *x509.RevocationList) *x509.Certificate {
-	for _, set := range [][]*x509.Certificate{c.issuerSet(), c.retainedSet()} {
+// crlIssuer selects, from one snapshot of the issuer sets, the configured CA
+// that signed crl: the candidate whose subject is the CRL's issuer name and
+// whose key verifies it, or nil when none qualifies.
+func (s *issuerSets) crlIssuer(crl *x509.RevocationList) *x509.Certificate {
+	for _, set := range [][]*x509.Certificate{s.trusted, s.retained} {
 		for _, candidate := range set {
 			if hasSubject(crl.RawIssuer, candidate) && crl.CheckSignatureFrom(candidate) == nil {
 				return candidate
@@ -848,9 +874,35 @@ func (c *Checker) readCRLFiles(fail func(error)) ([]crlFile, map[string][32]byte
 			}
 			continue
 		}
+		// The signature is checked here too, as soon as the file is read:
+		// under enforcement, a CRL no configured issuer signed marks the
+		// set stale before a later file is read. It does not fail the
+		// reload: an issuer update during a later read can add the
+		// signer, and acceptCRL decides under issuerMu, against the
+		// issuers the reload commits with, whether the CRL is refused.
+		if c.checkCRLSignatures(path, crls) != nil && c.cfg.enforcing() {
+			c.markCRLStale()
+		}
 		files = append(files, crlFile{path: path, hash: hash, crls: crls})
 	}
 	return files, hashes
+}
+
+// checkCRLSignatures reports a CRLSignatureError when no issuer
+// certificate is configured or when a CRL of the file at path verifies
+// against none of them. It takes no lock: the issuer sets are read
+// atomically.
+func (c *Checker) checkCRLSignatures(path string, crls []*x509.RevocationList) error {
+	sets := c.issuerSnapshot()
+	if sets.empty() {
+		return &CRLSignatureError{Path: path, Err: ErrNoIssuerCertificate}
+	}
+	for _, crl := range crls {
+		if sets.crlIssuer(crl) == nil {
+			return &CRLSignatureError{Path: path, Err: ErrCRLSignature}
+		}
+	}
+	return nil
 }
 
 // acceptCRL runs the issuer, scope and freshness checks on one CRL block of
@@ -865,11 +917,12 @@ func (c *Checker) acceptCRL(path string, crl *x509.RevocationList, now time.Time
 	// No issuer certificate means no way to verify, which fails closed
 	// the same way. Every bundle candidate is tried because an
 	// intermediate — not the root — signs the CRL in a two-tier PKI.
-	if len(c.issuerSet()) == 0 && len(c.retainedSet()) == 0 {
+	sets := c.issuerSnapshot()
+	if sets.empty() {
 		fail(&CRLSignatureError{Path: path, Err: ErrNoIssuerCertificate})
 		return nil, nil, false
 	}
-	crlIssuer := c.crlIssuerFor(crl)
+	crlIssuer := sets.crlIssuer(crl)
 	if crlIssuer == nil {
 		fail(&CRLSignatureError{Path: path, Err: ErrCRLSignature})
 		return nil, nil, false
@@ -1008,25 +1061,18 @@ func parseCRLs(data []byte) ([]*x509.RevocationList, error) {
 
 // decodeCRLSegment decodes the CRL block of segment, which runs from one
 // CRL begin line to the next. malformed is true when the begin line does
-// not frame one well-formed CRL block. A cut-off block with no line break
-// after it runs on into the block that follows: the file has failed
-// already, but the first marker after the cut that frames a CRL block is
-// still decoded, so a complete CRL behind a cut-off one keeps its
-// revocations. A marker counts at another place than a line start only
-// here, inside a segment that has already failed.
+// not frame one well-formed CRL block. A begin marker after a cut-off
+// block that does not start a line is text inside that block: the
+// complete CRL behind it is not taken.
 func decodeCRLSegment(segment []byte) (block *pem.Block, malformed bool) {
-	for {
-		b, _ := pem.Decode(segment)
-		if b != nil && b.Type == crlPEMType {
-			return b, malformed
-		}
-		malformed = true
-		i := bytes.Index(segment[len(crlPEMBegin):], crlPEMBegin)
-		if i < 0 {
-			return nil, true
-		}
-		segment = segment[len(crlPEMBegin)+i:]
+	// The segment runs from one begin line to the next, so any later
+	// begin marker in it does not start a line: it is text inside this
+	// block, never the start of another one.
+	b, _ := pem.Decode(segment)
+	if b != nil && b.Type == crlPEMType {
+		return b, false
 	}
+	return nil, true
 }
 
 // crlBeginLine returns the offset of the first CRL begin marker in data at
@@ -1225,7 +1271,8 @@ func (c *Checker) IsRevoked(cert *x509.Certificate) (bool, error) {
 // under a CA the bundle has since dropped keeps its issuer-scoped CRL entries
 // and its OCSP lookups. It must never be used to admit a new handshake.
 func (c *Checker) IsRevokedEstablished(cert *x509.Certificate) (bool, error) {
-	issuer, verified, _ := establishedIssuer(cert, c.issuerSet(), c.retainedSet())
+	sets := c.issuerSnapshot()
+	issuer, verified, _ := establishedIssuer(cert, sets.trusted, sets.retained)
 	return c.isRevoked(cert, issuer, verified)
 }
 
