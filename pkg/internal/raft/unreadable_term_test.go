@@ -245,8 +245,9 @@ func TestRestore_ShortLogStillRestores(t *testing.T) {
 // TestSnapshotProbe_UnansweredFallsBackToLatestSnapshot drives a leader and
 // a follower whose term at the snapshot index cannot be read. The follower
 // refuses the snapshot and drops every probe naming that index unanswered,
-// while it still answers heartbeats. Within snapshotProbeLimit heartbeat
-// responses the leader stops probing and sends its latest snapshot, which
+// while it still answers heartbeats, periodic and ReadIndex ones. Exactly
+// the retry countdown after the probe, and not before however many
+// heartbeat responses arrive, the leader sends its latest snapshot, which
 // lies beyond the follower's tail; the follower installs it and the leader
 // sees the acknowledgement.
 func TestSnapshotProbe_UnansweredFallsBackToLatestSnapshot(t *testing.T) {
@@ -321,11 +322,10 @@ func TestSnapshotProbe_UnansweredFallsBackToLatestSnapshot(t *testing.T) {
 	// The leader compacts past the follower's tail: its latest snapshot is 7.
 	llr.snapshot = proto.Snapshot{Index: 7, Term: 2, Membership: threeNodeMembership()}
 
+	// The follower drops each probe at 3 unanswered; collect records the
+	// snapshot the leader sends instead.
 	var latest *proto.Message
-	for hb := 1; hb <= snapshotProbeLimit+1 && latest == nil; hb++ {
-		if err := lr.step(proto.Message{Type: proto.HeartbeatResp, From: 1, To: 2, Term: lr.term}); err != nil {
-			t.Fatalf("heartbeat response %d: %v", hb, err)
-		}
+	collect := func() {
 		for _, m := range toFollower() {
 			switch m.Type {
 			case proto.InstallSnapshot:
@@ -345,8 +345,44 @@ func TestSnapshotProbe_UnansweredFallsBackToLatestSnapshot(t *testing.T) {
 			}
 		}
 	}
+	// heartbeats steps the responses a busy follower sends between two
+	// leader ticks: periodic ones and ReadIndex ones, echoing contexts the
+	// leader issued.
+	lr.readIndexCtx = 2
+	heartbeats := func() {
+		for _, hint := range []uint64{0, 1, 0, 2} {
+			if err := lr.step(proto.Message{Type: proto.HeartbeatResp, From: 1, To: 2, Term: lr.term, Hint: hint}); err != nil {
+				t.Fatalf("heartbeat response: %v", err)
+			}
+		}
+	}
+
+	// The first heartbeat response sends the probe at 3, which arms the
+	// retry countdown.
+	heartbeats()
+	collect()
+	if latest != nil {
+		t.Fatalf("snapshot at %d sent with the probe, want none", latest.Snapshot.Index)
+	}
+	retry := snapshotAckWaitMultiplier * lr.electionTimeout
+	if rm.snapshotProbeTicks != retry {
+		t.Fatalf("retry countdown = %d after the probe, want %d", rm.snapshotProbeTicks, retry)
+	}
+	// Heartbeat traffic does not resend the snapshot: it goes at exactly the
+	// retry-th leader tick after the probe, and not one tick before.
+	for tick := 1; tick < retry; tick++ {
+		lr.tickSnapshotWaits()
+		heartbeats()
+		collect()
+		if latest != nil {
+			t.Fatalf("snapshot at %d sent at tick %d after the probe, want none before tick %d",
+				latest.Snapshot.Index, tick, retry)
+		}
+	}
+	lr.tickSnapshotWaits()
+	collect()
 	if latest == nil {
-		t.Fatalf("leader still probes after %d unanswered heartbeat rounds: %s", snapshotProbeLimit+1, rm)
+		t.Fatalf("leader still probes %d ticks after the probe: %s", retry, rm)
 	}
 	if latest.Snapshot.Index != 7 {
 		t.Fatalf("fallback snapshot at %d, want the latest, 7", latest.Snapshot.Index)
