@@ -1926,6 +1926,81 @@ func TestNetFaultHeldCopy_PendingUntilWrittenOrDiscarded(t *testing.T) {
 	}
 }
 
+// TestNetFaultHeldCopy_PendingDuringAnActiveWrite blocks the write of a held
+// copy to a live peer after its frame is prepared and its stream resolved: the
+// copy must still be pending while the write is in progress, and released
+// exactly once after the write completes and the peer received it under its
+// identity, so a quiet window cannot open while a copy is being written.
+func TestNetFaultHeldCopy_PendingDuringAnActiveWrite(t *testing.T) {
+	t1, t2, _, _, cleanup := transportPair(t, 42)
+	defer cleanup()
+	if !netFaultEnabled || t1.netFault == nil {
+		t.Skip("held copies are tracked only in a quicraft_netfault build")
+	}
+	var released atomic.Int64
+	var mu sync.Mutex
+	var got []uint64
+	prevRecv, prevRelease := netFaultReceive, netFaultReleaseCopy
+	netFaultReceive = func(_, _, id, _ uint64) {
+		mu.Lock()
+		got = append(got, id)
+		mu.Unlock()
+	}
+	netFaultReleaseCopy = func() { released.Add(1) }
+	t.Cleanup(func() { netFaultReceive, netFaultReleaseCopy = prevRecv, prevRelease })
+
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	var blocked atomic.Bool
+	t1.frameWriteHook = func() {
+		if blocked.CompareAndSwap(false, true) {
+			close(entered)
+			<-unblock
+		}
+	}
+	m := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 5, Commit: 10}
+	if !t1.netFaultDeliver(t2.Addr().String(), m, netFaultAction{ID: 1, Gen: 1, Seq: 1}, false) {
+		t.Fatal("netFaultDeliver reported the transport stopped")
+	}
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		close(unblock)
+		t.Fatal("the held copy's write never started")
+	}
+	// Give an early release time to show.
+	time.Sleep(100 * time.Millisecond)
+	if n := released.Load(); n != 0 {
+		close(unblock)
+		t.Fatalf("a held copy whose write is in progress was released %d times, want 0", n)
+	}
+	close(unblock)
+
+	deadline := time.Now().Add(10 * time.Second)
+	for released.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	// Give a copy released twice time to show.
+	time.Sleep(100 * time.Millisecond)
+	if n := released.Load(); n != 1 {
+		t.Fatalf("a held copy whose write completed was released %d times, want 1", n)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		r := append([]uint64(nil), got...)
+		mu.Unlock()
+		if len(r) > 0 {
+			if !slices.Equal(r, []uint64{1}) {
+				t.Fatalf("the peer reported identities %v, want [1]", r)
+			}
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("the peer never reported the written copy")
+}
+
 // TestNetFaultIdentity_RoundTrip sends two messages of equal content over a
 // faulted link and checks that the identity each send registered is the
 // identity the receiver reports for it, and that the handler never sees the
