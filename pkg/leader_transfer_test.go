@@ -559,3 +559,54 @@ func TestTransferState_NotLeaderIsNotARequest(t *testing.T) {
 		t.Fatalf("target leads term 4 after an accepted request: step %d, want transferDone", got)
 	}
 }
+
+// TestTransferState_SupersedingElectionVoidsAcceptedRequest checks that a
+// request accepted by one leader does not survive an election that makes a
+// different replica leader in a newer term: the target leading a later term
+// completes the transfer only after the new leader has accepted a request.
+func TestTransferState_SupersedingElectionVoidsAcceptedRequest(t *testing.T) {
+	const window = time.Second
+	t0 := time.Unix(1000, 0)
+	st := newTransferState(window, 3, 1, 2)
+	// Replica 1 leads term 2 and accepts the request to transfer to 2.
+	if got := st.next(t0, 1, 2, 1, 2); got != transferRequest {
+		t.Fatalf("first poll: step %d, want transferRequest", got)
+	}
+	st.requestDone(t0, nil)
+	if !st.accepted {
+		t.Fatal("request accepted by leader 1 at term 2: not recorded")
+	}
+	// An election supersedes it: replica 3 leads term 3 in every view.
+	if got := st.next(t0.Add(time.Millisecond), 3, 3, 3, 3); got != transferReelect {
+		t.Fatalf("replica 3 leads term 3: step %d, want transferReelect", got)
+	}
+	if st.elected(3, 3) {
+		t.Fatal("replica 3 leads term 3: reported done")
+	}
+	if st.accepted || !st.requested.IsZero() {
+		t.Fatalf("after the superseding election: accepted %v requested %v, want no request recorded", st.accepted, st.requested)
+	}
+	if st.target != 2 || st.leaderID != 3 || st.fromTerm != 3 {
+		t.Fatalf("after election: target %d leader %d term %d, want 2, 3, 3", st.target, st.leaderID, st.fromTerm)
+	}
+	// The target leading term 4 before leader 3 accepted a request is an
+	// ordinary election, not the transfer requested of leader 1.
+	t1 := t0.Add(2 * time.Millisecond)
+	if got := st.next(t1, 2, 4, 3, 3); got == transferDone {
+		t.Fatal("target leads term 4 with only the voided request of term 2: reported done")
+	}
+	if cp := *st; cp.elected(2, 4) {
+		t.Fatal("agreed leader 2 term 4 with only the voided request of term 2: reported done")
+	}
+	// Leader 3 must be asked again, at once, and accept.
+	if got := st.next(t1, 3, 3, 3, 3); got != transferRequest {
+		t.Fatalf("poll of leader 3 at term 3: step %d, want transferRequest", got)
+	}
+	st.requestDone(t1, nil)
+	if got := st.next(t1.Add(time.Millisecond), 2, 4, 2, 4); got != transferDone {
+		t.Fatalf("target leads term 4 after leader 3 accepted: step %d, want transferDone", got)
+	}
+	if cp := *st; !cp.elected(2, 4) {
+		t.Fatal("agreed leader 2 term 4 after leader 3 accepted: not reported done")
+	}
+}
