@@ -1,0 +1,166 @@
+// Copyright 2026 Jeremy Hahn
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package seal
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+)
+
+// verifiedEpochRecorder wires a StatePersister and a VerifiedEpochHook that
+// record what each one is handed.
+type verifiedEpochRecorder struct {
+	persisted   []uint64
+	verified    []uint64
+	failPersist bool
+}
+
+func (r *verifiedEpochRecorder) config() BarrierConfig {
+	cfg := DefaultBarrierConfig(1)
+	cfg.StatePersister = func(s *SealedRootKey) error {
+		if r.failPersist {
+			return errors.New("disk full")
+		}
+		r.persisted = append(r.persisted, s.Epoch)
+		return nil
+	}
+	cfg.VerifiedEpochHook = func(epoch uint64) {
+		r.verified = append(r.verified, epoch)
+	}
+	return cfg
+}
+
+// sealedBlobForVerifiedEpochTest initializes a barrier, seals it and returns
+// its genuine sealed state at epoch 1.
+func sealedBlobForVerifiedEpochTest(t *testing.T, s SealingStrategy) *SealedRootKey {
+	t.Helper()
+	b := MustNewBarrier(DefaultBarrierConfig(1))
+	if err := b.Initialize(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal failed: %v", err)
+	}
+	blob := b.SealedRootKeyData()
+	if blob == nil || blob.Epoch != 1 {
+		t.Fatalf("sealed blob = %+v, want epoch 1", blob)
+	}
+	return blob
+}
+
+// TestBarrier_VerifiedEpochHook_UnverifiedEpochNeverReported loads a blob
+// whose Epoch an attacker raised. The failed Unseal still writes the backoff
+// through the StatePersister with that unverified epoch, which is why the
+// persister cannot be the floor's source; the hook must see nothing, neither
+// on the wrong credential nor on the right one that the StateMAC then refuses.
+func TestBarrier_VerifiedEpochHook_UnverifiedEpochNeverReported(t *testing.T) {
+	s := testStrategy(t)
+	defer s.Close()
+	blob := sealedBlobForVerifiedEpochTest(t, s)
+
+	const forged = 1000
+	blob.Epoch = forged
+	blob.KnownEpochs = append(blob.KnownEpochs, forged)
+
+	rec := &verifiedEpochRecorder{}
+	b := MustNewBarrier(rec.config())
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey(forged epoch) failed: %v", err)
+	}
+
+	wrong, err := newTestStrategy([]byte("wrong"))
+	if err != nil {
+		t.Fatalf("newTestStrategy failed: %v", err)
+	}
+	defer wrong.Close()
+	if err := b.Unseal(context.Background(), wrong, Credentials{}); err == nil {
+		t.Fatal("Unseal with the wrong credential succeeded")
+	}
+	if !slices.Equal(rec.persisted, []uint64{forged}) {
+		t.Fatalf("persisted epochs = %v, want the backoff write [%d]", rec.persisted, forged)
+	}
+
+	if err := b.Unseal(context.Background(), s, Credentials{}); !errors.Is(err, ErrSealedStateUnauthenticated) {
+		t.Fatalf("Unseal of the forged blob = %v, want ErrSealedStateUnauthenticated", err)
+	}
+	if len(rec.verified) != 0 {
+		t.Fatalf("VerifiedEpochHook saw %v, want nothing: no root key verified epoch %d",
+			rec.verified, uint64(forged))
+	}
+}
+
+// TestBarrier_VerifiedEpochHook_ReportsUnsealAndDurableRotation verifies the
+// hook sees the epoch a successful Unseal leaves active and each epoch a
+// durable rotation installs, once each and in order, and nothing for a
+// rotation whose state the persister refused.
+func TestBarrier_VerifiedEpochHook_ReportsUnsealAndDurableRotation(t *testing.T) {
+	s := testStrategy(t)
+	defer s.Close()
+	blob := sealedBlobForVerifiedEpochTest(t, s)
+
+	rec := &verifiedEpochRecorder{}
+	b := MustNewBarrier(rec.config())
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal failed: %v", err)
+	}
+	// A restart's Unseal rotates off the loaded epoch (its spent budget is
+	// unknowable), so the verified, active epoch is 2.
+	if got := b.CurrentEpoch(); got != 2 {
+		t.Fatalf("CurrentEpoch after Unseal = %d, want 2", got)
+	}
+	if !slices.Equal(rec.verified, []uint64{2}) {
+		t.Fatalf("verified after Unseal = %v, want [2]", rec.verified)
+	}
+
+	rec.failPersist = true
+	if _, err := b.Rotate(context.Background()); err == nil {
+		t.Fatal("Rotate with a failing persister succeeded")
+	}
+	if !slices.Equal(rec.verified, []uint64{2}) {
+		t.Fatalf("verified after a refused rotation = %v, want [2]", rec.verified)
+	}
+
+	rec.failPersist = false
+	newEpoch, err := b.Rotate(context.Background())
+	if err != nil {
+		t.Fatalf("Rotate failed: %v", err)
+	}
+	if !slices.Equal(rec.verified, []uint64{2, newEpoch}) {
+		t.Fatalf("verified after Rotate = %v, want [2 %d]", rec.verified, newEpoch)
+	}
+	for _, e := range rec.verified {
+		if !slices.Contains(rec.persisted, e) {
+			t.Fatalf("verified epoch %d was never persisted (persisted %v)", e, rec.persisted)
+		}
+	}
+
+	// A Seal/Unseal cycle on the same epoch reports it no second time.
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("second Unseal failed: %v", err)
+	}
+	for i := 1; i < len(rec.verified); i++ {
+		if rec.verified[i] <= rec.verified[i-1] {
+			t.Fatalf("verified epochs %v are not strictly increasing", rec.verified)
+		}
+	}
+}

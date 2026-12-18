@@ -578,6 +578,7 @@ All on `BarrierConfig`. `DefaultBarrierConfig(deploymentID)` fills the defaults;
 | `RequireContextAAD` | `bool` | false | fail closed at setup if positional binding is unavailable, `StrategyNone` included |
 | `RequireFIPS` | `bool` | false | fail closed at `NewBarrier` without the FIPS module |
 | `MinEpoch` | `uint64` | 0 (disabled) | replay floor; set to the engine's minimum live epoch |
+| `VerifiedEpochHook` | `func(uint64)` | nil | told each root-key-verified epoch (successful `Unseal`, durable `Rotate`), once each and in order, under the write lock; the only source to raise a floor record from, since a failed `Unseal`'s backoff write hands the persister an unverified `Epoch` |
 
 **Nonce-tracking memory.** The in-memory tracker admits at most
 `DefaultMaxTrackedNonces` (4Mi, ~160 MB) per epoch and then saturates: memory
