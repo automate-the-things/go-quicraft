@@ -23,8 +23,9 @@
 // name. A decoding test is refused when another test can take its full name
 // or the full name of a test above it first (a repeated name at any depth, a
 // test in a loop or function literal, or a subtest with a computed name or
-// body above or beside it), or when its name ends like the "#NN" suffix go
-// test gives a repeated one. That the test checks the decoded
+// body above or beside it), or when its literal name, or a '/'-separated part
+// of it, ends like the "#NN" suffix go test gives a repeated name (a parent's
+// generated suffix sits in the middle of a reported name). That the test checks the decoded
 // result is the test's own assertion, which a passing run proves it made.
 // Exit status 2 means the package could not be parsed or a decoding
 // subtest's name is ambiguous.
@@ -37,6 +38,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -121,7 +123,9 @@ func isTestName(name string) bool {
 // decodingTests returns name when body, the body of the test or subtest
 // name, is a leaf that decodes kept itself (see the file comment), and the
 // decoding tests of every subtest body starts with a string literal name. It
-// fails when such a subtest's own name ends like a "#NN" suffix.
+// fails when a '/'-separated part of such a subtest's own name ends like a
+// "#NN" suffix: "old#01/layout" is the name go test gives the child
+// "layout" of a repeated "old".
 func decodingTests(name string, body *ast.BlockStmt, kept string, production map[string]bool) ([]string, error) {
 	var names []string
 	var walkErr error
@@ -151,8 +155,8 @@ func decodingTests(name string, body *ast.BlockStmt, kept string, production map
 						walkErr = err
 						return false
 					}
-					if len(found) > 0 && suffixed(subtestName(sub)) {
-						walkErr = fmt.Errorf("%s, which reads %s, has a name ending like the #NN suffix go test gives a repeated name: go test may report another subtest under that name", full, kept)
+					if len(found) > 0 && slices.ContainsFunc(strings.Split(subtestName(sub), "/"), suffixed) {
+						walkErr = fmt.Errorf("%s, which reads %s, has a name part ending like the #NN suffix go test gives a repeated name: go test may report another subtest under that name", full, kept)
 						return false
 					}
 					names = append(names, found...)
