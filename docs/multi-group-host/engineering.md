@@ -314,28 +314,44 @@ Procedure:
    advanced replica is lost.
 2. **Export a snapshot from it while its shard is still loaded.**
    `ExportSnapshot` refuses a stopped shard with `ErrShardNotFound`. It exports
-   the latest snapshot recorded in LogDB, not the log after it, so take a
-   snapshot on it first (a snapshot is local and needs no quorum) and **wait for
-   it to finish**: `RequestSnapshot` is asynchronous, and an export started
-   while its save is still running succeeds with the older snapshot already
-   recorded. Step 6 deletes this replica's log, which may hold acknowledged
-   writes that older artifact lacks. Use `SyncRequestSnapshot` (retry it on
-   `ErrSnapshotInProgress`, an automatic snapshot already running), and check
-   that the index it returns covers the replica's applied index before
-   exporting; if it does not, take another snapshot:
+   the latest snapshot recorded in LogDB, not the log after it, and step 6
+   deletes this replica's log, which may hold acknowledged writes the artifact
+   lacks. So the artifact must cover the replica's **applied boundary**, and it
+   must be a boundary that no longer moves: entries committed before the loss
+   keep applying after it, during the export and up to `StopShard`, until the
+   replica reaches the commit index it knew. Nothing new commits without a
+   quorum, so the applied index then stops.
+   1. Read `ShardInfo.LastApplied` until it holds still across several election
+      timeouts. That value is the boundary `B`.
+   2. Take a snapshot (a snapshot is local and needs no quorum) and **wait for
+      it to finish**: `RequestSnapshot` is asynchronous, and an export started
+      while its save is still running succeeds with the older snapshot already
+      recorded. Use `SyncRequestSnapshot`, and retry it on
+      `ErrSnapshotInProgress` (an automatic snapshot already running). A
+      non-zero index it returns must be at least `B`. It returns `(0, nil)`
+      when a snapshot already recorded covers the applied index and there is
+      nothing to save: that is success, the export ships the recorded
+      snapshot, and asking again returns `(0, nil)` again.
+   3. Export, then read `ShardInfo.LastApplied` again. If it is no longer `B`,
+      an entry applied while the export ran: discard the artifact and start
+      over from 2.1.
+
+   Step 5 checks the artifact's own index against `B` before step 6 removes
+   anything.
 
    ```go
+   boundary, err := quiescentApplied(host, 7) // ShardInfo(7).LastApplied, unchanged across several reads
+   if err != nil {
+       return err
+   }
    snapIndex, err := host.SyncRequestSnapshot(ctx, 7, quicraft.SnapshotOption{})
    if err != nil {
-       return err
+       return err // on ErrSnapshotInProgress, wait and retry
    }
-   info, err := host.ShardInfo(7)
-   if err != nil {
-       return err
-   }
-   if snapIndex < info.LastApplied {
-       return fmt.Errorf("snapshot %d does not cover applied index %d: take another",
-           snapIndex, info.LastApplied)
+   // snapIndex == 0: a recorded snapshot already covers the applied index.
+   if snapIndex != 0 && snapIndex < boundary {
+       return fmt.Errorf("snapshot %d does not cover applied boundary %d: start over",
+           snapIndex, boundary)
    }
    f, err := os.Create("/var/backups/shard-7.artifact")
    if err != nil {
@@ -347,6 +363,14 @@ Procedure:
    }
    if err := f.Close(); err != nil {
        return err
+   }
+   info, err := host.ShardInfo(7)
+   if err != nil {
+       return err
+   }
+   if info.LastApplied != boundary {
+       return fmt.Errorf("applied index moved from %d to %d during the export: "+
+           "discard the artifact and start over", boundary, info.LastApplied)
    }
    ```
 
@@ -375,12 +399,18 @@ Procedure:
    retry `RemoveData` to finish it first.
 
 5. **Start it and check the data.** `StartShard(alone, false, create, cfg)`, with
-   `cfg.MemberIdentities` naming its identity. It elects itself. Read the data
-   back (`SyncRead`) and confirm it is what the shard should hold before anything
-   else joins.
+   `cfg.MemberIdentities` naming its identity. It elects itself. Before
+   anything is proposed to it, confirm the artifact's index covers the boundary
+   `B` from step 2: `StartShard` seeds the applied index from the snapshot it
+   recovers, so `ShardInfo(7).LastApplied` read as it returns is the artifact's
+   index while `LeaderID` is still 0; once the replica has elected, wait until
+   `LastApplied` holds still and take one less (the new leader's empty entry).
+   If it is below `B`, stop: the artifact lacks applied writes, and no
+   survivor's data may be removed. Then read the data back (`SyncRead`) and
+   confirm it is what the shard should hold before anything else joins.
 6. **Add the other replicas back with new IDs, one at a time.** On each
-   survivor's host, and only once the artifact from step 2 covers the exporter's
-   applied index, remove the old replica's data (`SyncRemoveData` with its old
+   survivor's host, and only once step 5 has confirmed that the artifact covers
+   the exporter's applied boundary, remove the old replica's data (`SyncRemoveData` with its old
    replica ID). Add it through the leader with `SyncRequestAddNodeWithIdentity`
    under a replica ID the shard has never used, start it with
    `StartShard(nil, true, create, cfg)`, where `cfg.MemberIdentities` names the
