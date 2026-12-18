@@ -638,19 +638,20 @@ func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
 	const head = "package waldb\n\nconst (\n\tpayloadTypeState byte = 0x0d\n"
 	for _, tc := range []struct {
 		name, tagDecl, headDecl string
+		tagValue, headValue     string // what --values prints for each
 		wantBump                bool
 	}{
-		{"comment edit is no bump", "\tpayloadTypeEntries byte = 0x0b\n", "\tpayloadTypeEntries byte = 0x0b // entries\n", false},
-		{"hexadecimal to decimal is no bump", "\tpayloadTypeEntries byte = 0x0b\n", "\tpayloadTypeEntries byte = 11\n", false},
-		{"1 to 0x01 is no bump", "\tpayloadTypeEntries byte = 1\n", "\tpayloadTypeEntries byte = 0x01\n", false},
-		{"alias to the same value is no bump", "\tpayloadTypeEntries byte = 0x0b\n", "\tentriesV1 byte = 0x0b\n\tpayloadTypeEntries = entriesV1\n", false},
-		{"value moved behind an unchanged alias is a bump", "\tentriesV1 byte = 0x0b\n\tpayloadTypeEntries = entriesV1\n", "\tentriesV1 byte = 0x0f\n\tpayloadTypeEntries = entriesV1\n", true},
-		{"literal value change is a bump", "\tpayloadTypeEntries byte = 0x0b // entries\n", "\tpayloadTypeEntries byte = 0x0f // entries\n", true},
-		{"string split by + is no bump", "\tpayloadTypeEntries = \"QRSNAP1\"\n", "\tpayloadTypeEntries = \"QR\" + \"SNAP1\"\n", false},
-		{"raw string of the same text is no bump", "\tpayloadTypeEntries = \"QR\" + \"SNAP1\"\n", "\tpayloadTypeEntries = `QRSNAP1` // magic\n", false},
-		{"raw string with a carriage return is no bump", "\tpayloadTypeEntries = `QRSNAP1`\n", "\tpayloadTypeEntries = `QR\rSNAP1`\n", false},
-		{"later token of a + string changed is a bump", "\tpayloadTypeEntries = \"QR\" + \"SNAP1\"\n", "\tpayloadTypeEntries = \"QR\" + \"SNAP2\"\n", true},
-		{"string holding // changed is a bump", "\tpayloadTypeEntries = \"QR//A\"\n", "\tpayloadTypeEntries = \"QR//B\"\n", true},
+		{"comment edit is no bump", "\tpayloadTypeEntries byte = 0x0b\n", "\tpayloadTypeEntries byte = 0x0b // entries\n", "n:11", "n:11", false},
+		{"hexadecimal to decimal is no bump", "\tpayloadTypeEntries byte = 0x0b\n", "\tpayloadTypeEntries byte = 11\n", "n:11", "n:11", false},
+		{"1 to 0x01 is no bump", "\tpayloadTypeEntries byte = 1\n", "\tpayloadTypeEntries byte = 0x01\n", "n:1", "n:1", false},
+		{"alias to the same value is no bump", "\tpayloadTypeEntries byte = 0x0b\n", "\tentriesV1 byte = 0x0b\n\tpayloadTypeEntries = entriesV1\n", "n:11", "n:11", false},
+		{"value moved behind an unchanged alias is a bump", "\tentriesV1 byte = 0x0b\n\tpayloadTypeEntries = entriesV1\n", "\tentriesV1 byte = 0x0f\n\tpayloadTypeEntries = entriesV1\n", "n:11", "n:15", true},
+		{"literal value change is a bump", "\tpayloadTypeEntries byte = 0x0b // entries\n", "\tpayloadTypeEntries byte = 0x0f // entries\n", "n:11", "n:15", true},
+		{"string split by + is no bump", "\tpayloadTypeEntries = \"QRSNAP1\"\n", "\tpayloadTypeEntries = \"QR\" + \"SNAP1\"\n", "s:QRSNAP1", "s:QRSNAP1", false},
+		{"raw string of the same text is no bump", "\tpayloadTypeEntries = \"QR\" + \"SNAP1\"\n", "\tpayloadTypeEntries = `QRSNAP1` // magic\n", "s:QRSNAP1", "s:QRSNAP1", false},
+		{"raw string with a carriage return is no bump", "\tpayloadTypeEntries = `QRSNAP1`\n", "\tpayloadTypeEntries = `QR\rSNAP1`\n", "s:QRSNAP1", "s:QRSNAP1", false},
+		{"later token of a + string changed is a bump", "\tpayloadTypeEntries = \"QR\" + \"SNAP1\"\n", "\tpayloadTypeEntries = \"QR\" + \"SNAP2\"\n", "s:QRSNAP1", "s:QRSNAP2", true},
+		{"string holding // changed is a bump", "\tpayloadTypeEntries = \"QR//A\"\n", "\tpayloadTypeEntries = \"QR//B\"\n", "s:QR//A", "s:QR//B", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newDiskGateRepo(t)
@@ -658,12 +659,19 @@ func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
 			r.commit("declare the discriminator")
 			r.git("-c", "tag.gpgsign=false", "tag", "-f", diskGateBaseline)
 			tagValue := r.value("payloadTypeEntries")
+			if tagValue != tc.tagValue {
+				t.Errorf("--values evaluates the tag's spelling to %q, want %q", tagValue, tc.tagValue)
+			}
 			r.write(diskGateDiscriminator, head+tc.headDecl+")\n")
 			r.write(diskGateFixture, "new bytes\x00\x02")
 			r.write(diskGateKept, "old bytes\x00\x01")
 			r.write("pkg/proto/golden_previous_test.go", readsKept)
 			r.commit("change the entry layout")
-			if headValue := r.value("payloadTypeEntries"); (headValue != tagValue) != tc.wantBump {
+			headValue := r.value("payloadTypeEntries")
+			if headValue != tc.headValue {
+				t.Errorf("--values evaluates HEAD's spelling to %q, want %q", headValue, tc.headValue)
+			}
+			if (headValue != tagValue) != tc.wantBump {
 				t.Errorf("--values evaluates the tag's spelling to %q and HEAD's to %q, want them equal: %v", tagValue, headValue, !tc.wantBump)
 			}
 			out, err := r.gate(version)
