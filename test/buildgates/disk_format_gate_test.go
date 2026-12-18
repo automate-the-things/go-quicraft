@@ -178,6 +178,79 @@ func TestDecodesPrevious(t *testing.T) {
 	}
 }
 `
+	// flatShadowsNested starts, before the nested subtests "old", then
+	// "layout", that decode the kept bytes and skip, a passing subtest whose
+	// own name "old/layout" holds a '/': testing reports both as
+	// "TestDecodesPrevious/old/layout", so the decoder runs as
+	// "old/layout#01" and the flattened sibling's PASS line is the one named.
+	flatShadowsNested = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old/layout", func(t *testing.T) {})
+	t.Run("old", func(t *testing.T) {
+		t.Run("layout", func(t *testing.T) {
+			t.Skip("later")
+			b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+			if _, err := Decode(b); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+}
+`
+	// nestedShadowsFlat starts, before the subtest "old layout/v1" that
+	// decodes the kept bytes and skips, passing nested subtests "old_layout",
+	// then "v1": testing reports both as "TestDecodesPrevious/old_layout/v1".
+	nestedShadowsFlat = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old_layout", func(t *testing.T) {
+		t.Run("v1", func(t *testing.T) {})
+	})
+	t.Run("old layout/v1", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+`
+	// flatBesideNested decodes the kept bytes in the subtest "old/layout"
+	// beside nested subtests "old", then "format", whose full names differ.
+	flatBesideNested = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {
+		t.Run("format", func(t *testing.T) {})
+	})
+	t.Run("old/layout", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Decode(b)
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
 	// readsKeptNoDecode reads the kept file but never calls the package.
 	readsKeptNoDecode = `package proto
 
@@ -339,6 +412,7 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 		{"kept copy read without the package's reader fails", true, true, readsKeptNoDecode, "", false},
 		{"skipped compatibility test fails", true, true, skipsKept, "", false},
 		{"kept copy decoded and checked in a named subtest passes", true, true, decodesInSubtest, "", true},
+		{"kept copy decoded in a '/' subtest beside distinct nested ones passes", true, true, flatBesideNested, "", true},
 		{"skipped decode subtest under a passing parent fails", true, true, subtestSkipsKept, "", false},
 		{"skipped table subtest under a passing parent fails", true, true, tableSkipsKept, "", false},
 		{"reader that rejects the kept copy fails", true, true, readsKept, rejectsOldCodec, false},
@@ -633,6 +707,12 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}},
 		{"decode subtest skipped behind a passing sibling of the same name fails", func(r *diskGateRepo) {
 			r.write("pkg/proto/golden_previous_test.go", siblingShadowsKept)
+		}},
+		{"nested decode subtest skipped behind a passing '/' subtest of the same full name fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", flatShadowsNested)
+		}},
+		{"'/' decode subtest skipped behind passing nested subtests of the same full name fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", nestedShadowsFlat)
 		}},
 		{"kept copy rewritten fails", func(r *diskGateRepo) {
 			r.write(diskGateKept, "new bytes\x00\x09")
