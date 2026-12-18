@@ -2621,4 +2621,23 @@ func TestReloadCRLs_EarlyCheckRecordsSignersAfterAnUnknownOne(t *testing.T) {
 	if got := c.retainedSet(); len(got) != 1 || !got[0].Equal(oldCA.cert) {
 		t.Fatalf("retained after the reload = %d entries, want the outgoing CA alone", len(got))
 	}
+	// The final check installed every list: each CA's revoked serial is
+	// recognised under its own issuer (as for a handshake verified against
+	// that CA), the one behind the signer that was unknown at the early check
+	// included.
+	for _, tc := range []struct {
+		name   string
+		ca     *testCA
+		serial int64
+	}{
+		{"incoming CA in mixed.crl", newCA, 45},
+		{"outgoing CA in mixed.crl", oldCA, 46},
+		{"incoming CA in next.crl", newCA, 47},
+	} {
+		revoked, err := c.IsRevokedUnder(tc.ca.issueLeaf(t, tc.serial), []*x509.Certificate{tc.ca.cert})
+		if err != nil || !revoked {
+			t.Fatalf("%s: serial %d revoked = %v, err = %v; want revoked: the list was not installed",
+				tc.name, tc.serial, revoked, err)
+		}
+	}
 }
