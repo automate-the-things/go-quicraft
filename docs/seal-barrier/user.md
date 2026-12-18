@@ -133,6 +133,14 @@ func main() {
 	blob, err := os.ReadFile(blobPath)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
+		// A missing blob alone does not prove a first boot: with MinEpoch
+		// configured, a nonzero protected record says this node already ran,
+		// and a new root key could decrypt none of its WAL or snapshots.
+		// Initialize never checks MinEpoch, so stop and restore the matching
+		// sealed blob instead.
+		if protectedCurrentEpoch != 0 {
+			log.Fatalf("sealed blob missing but protected epoch is %d: restore it, do not reinitialize", protectedCurrentEpoch)
+		}
 		// First boot. Initialize does NOT call StatePersister.
 		if err := barrier.Initialize(ctx, strategy, creds); err != nil {
 			log.Fatal(err)
@@ -168,7 +176,15 @@ func main() {
 }
 ```
 
-`deploymentID`, `readPassphrase` and `hostCfg` are yours to supply.
+`deploymentID`, `readPassphrase`, `hostCfg` and `protectedCurrentEpoch` are
+yours to supply. `protectedCurrentEpoch` is the value of your protected epoch
+record (see [Set `MinEpoch`](#set-minepoch)), zero only when the record confirms
+that this node has never initialized a barrier. Without a protected record the
+example cannot tell a first boot from a lost blob: initialize only when you
+know this node holds no WAL or snapshots, because a new root key decrypts
+none of them. After `Initialize`, persist the sealed blob first and then raise
+the record to `CurrentEpoch`, so a crash between the two steps leaves a blob
+with a zero record, which this branch never reaches.
 
 The persist and restart path of this block is compiled and run as
 `ExampleBarrier_SetSealedRootKey` in `pkg/seal/example_persist_test.go`: a
