@@ -948,3 +948,48 @@ func TestBarrier_SetSealedRootKey_SealedSupersessionLogsUnauthenticated(t *testi
 		s.Close()
 	}
 }
+
+// TestBarrier_SetSealedRootKey_SealedReloadKeepsClaimedGeneration covers row
+// L4. A sealed barrier checks no MAC on reload, so a blob naming a LOWER load
+// generation must not lower the generation this barrier claimed: otherwise
+// reloading its own claimed blob afterwards would look like another loader's
+// claim and supersede it.
+func TestBarrier_SetSealedRootKey_SealedReloadKeepsClaimedGeneration(t *testing.T) {
+	s := testStrategy(t)
+	defer s.Close()
+	blob := sealedBlobForVerifiedEpochTest(t, s)
+
+	b := MustNewBarrier(verifiedEpochCountingOffConfig(&verifiedEpochRecorder{}))
+	if err := b.SetSealedRootKey(cloneSealedRootKey(blob)); err != nil {
+		t.Fatalf("SetSealedRootKey failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal failed: %v", err)
+	}
+	claimed := cloneSealedRootKey(b.SealedRootKeyData())
+	if claimed.LoadGeneration <= blob.LoadGeneration {
+		t.Fatalf("claimed generation %d is not above the loaded %d", claimed.LoadGeneration, blob.LoadGeneration)
+	}
+	if err := b.Seal(); err != nil {
+		t.Fatalf("Seal failed: %v", err)
+	}
+
+	if err := b.SetSealedRootKey(cloneSealedRootKey(blob)); err != nil {
+		t.Fatalf("SetSealedRootKey(lower generation) failed: %v", err)
+	}
+	b.mu.RLock()
+	got := b.loadGeneration
+	b.mu.RUnlock()
+	if got != claimed.LoadGeneration {
+		t.Fatalf("loadGeneration after an unchecked lower reload = %d, want the claimed %d", got, claimed.LoadGeneration)
+	}
+	if err := b.SetSealedRootKey(cloneSealedRootKey(claimed)); err != nil {
+		t.Fatalf("SetSealedRootKey(own claimed blob) = %v, want nil", err)
+	}
+	if b.IsSuperseded() {
+		t.Fatal("reloading this barrier's own claim superseded it")
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal(own claimed blob) failed: %v", err)
+	}
+}
