@@ -417,11 +417,6 @@ func (r *remote) resetSnapshotProbe() {
 	r.snapshotProbeLast = 0
 }
 
-// snapshotProbeAnswered disarms the retry once a success answered the probe.
-func (r *remote) snapshotProbeAnswered() {
-	r.resetSnapshotProbe()
-}
-
 // answersSnapshotProbe classifies a successful append response acknowledging
 // index while a snapshot retry is owed or armed, and reports whether it
 // answers the probe (so the peer may move to replicate). With no retry owed
