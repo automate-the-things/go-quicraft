@@ -409,7 +409,7 @@ func TestShardBarriers_PlaintextShardBarrier_SnapshotPlaintextUnderEncryptingHos
 		}
 	}
 
-	onDisk := func(shardID uint64) []byte {
+	onDisk := func(shardID uint64) (logdb.Snapshot, []byte) {
 		t.Helper()
 		ss, getErr := h.logdb.GetSnapshot(shardID, 1)
 		if getErr != nil {
@@ -419,14 +419,53 @@ func TestShardBarriers_PlaintextShardBarrier_SnapshotPlaintextUnderEncryptingHos
 		if readErr != nil {
 			t.Fatalf("read snapshot of shard %d: %v", shardID, readErr)
 		}
-		return raw
+		return ss, raw
 	}
-	if !bytes.Contains(onDisk(1), payload[:64]) {
+	// decodes checks that the artifact decodes under b and yields the payload.
+	decodes := func(b Barrier, shardID uint64, ss logdb.Snapshot, raw []byte) error {
+		t.Helper()
+		var out bytes.Buffer
+		if _, decErr := decryptSnapshotFrames(b, shardID, 1, ss.Index, bytes.NewReader(raw), &out); decErr != nil {
+			return decErr
+		}
+		if !bytes.Contains(out.Bytes(), payload[:64]) {
+			return errors.New("decoded artifact does not hold the payload")
+		}
+		return nil
+	}
+
+	// Shard 1 routes to its own NoneStrategy barrier: the artifact is framed
+	// at that barrier's epoch (so it takes the decrypt-scratch path T3
+	// documents), not a bare snapshot written with a nil barrier at epoch 0.
+	ss, raw := onDisk(1)
+	if ss.Epoch == 0 {
+		t.Fatal("plaintext-mode shard's snapshot record has Epoch 0: the host dropped " +
+			"the shard's NoneStrategy barrier and wrote a bare snapshot")
+	}
+	if ss.Epoch != plain.CurrentEpoch() {
+		t.Fatalf("plaintext-mode shard's snapshot Epoch = %d, want its own barrier's epoch %d",
+			ss.Epoch, plain.CurrentEpoch())
+	}
+	if !bytes.Contains(raw, payload[:64]) {
 		t.Fatal("a shard whose own barrier is in plaintext mode wrote an encrypted " +
 			"snapshot: the host-wide barrier must not cover a path the shard's barrier owns")
 	}
-	if bytes.Contains(onDisk(2), payload[:64]) {
+	if decErr := decodes(plain, 1, ss, raw); decErr != nil {
+		t.Fatalf("plaintext-mode shard's snapshot does not decode under its own barrier: %v", decErr)
+	}
+
+	// Shard 2 has no barrier of its own: it routes to the encrypting
+	// WithBarrier barrier, and its artifact decodes only under that barrier.
+	ss, raw = onDisk(2)
+	if ss.Epoch == 0 {
+		t.Fatal("unbarriered shard's snapshot record has Epoch 0 under an encrypting " +
+			"WithBarrier barrier")
+	}
+	if bytes.Contains(raw, payload[:64]) {
 		t.Fatal("a shard with no barrier of its own wrote its snapshot in cleartext " +
 			"under an encrypting WithBarrier barrier")
+	}
+	if decErr := decodes(host, 2, ss, raw); decErr != nil {
+		t.Fatalf("unbarriered shard's snapshot does not decrypt under the WithBarrier barrier: %v", decErr)
 	}
 }
