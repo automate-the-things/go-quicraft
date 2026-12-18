@@ -91,19 +91,21 @@ func compatTests(dir, kept string) ([]string, error) {
 			if !ok || fn.Recv != nil || fn.Body == nil || !isTestName(fn.Name.Name) {
 				continue
 			}
-			found, err := decodingTests(fn.Name.Name, fn.Body, kept, production)
+			found, err := decodingTests(fn.Name.Name, nil, fn.Body, kept, production)
 			if err != nil {
 				return nil, err
 			}
 			if len(found) > 0 {
 				counts, open := reportedNames(fn.Name.Name, fn.Body)
-				for _, full := range found {
-					if why := ambiguousName(full, counts, open); why != "" {
-						return nil, fmt.Errorf("%s, which reads %s, %s: go test may report another test under that name", full, kept, why)
+				for _, d := range found {
+					if why := ambiguousName(d.chain, counts, open); why != "" {
+						return nil, fmt.Errorf("%s, which reads %s, %s: go test may report another test under that name", d.full(), kept, why)
 					}
 				}
 			}
-			names = append(names, found...)
+			for _, d := range found {
+				names = append(names, d.full())
+			}
 		}
 	}
 	sort.Strings(names)
@@ -120,14 +122,25 @@ func isTestName(name string) bool {
 	return rest == "" || !(rest[0] >= 'a' && rest[0] <= 'z')
 }
 
-// decodingTests returns name when body, the body of the test or subtest
+// decodingTests returns name, with above (the full names of the tests that
+// start it, outermost first) as its chain, when body, the body of the test or subtest
 // name, is a leaf that decodes kept itself (see the file comment), and the
 // decoding tests of every subtest body starts with a string literal name. It
 // fails when a '/'-separated part of such a subtest's own name ends like a
 // "#NN" suffix: "old#01/layout" is the name go test gives the child
 // "layout" of a repeated "old".
-func decodingTests(name string, body *ast.BlockStmt, kept string, production map[string]bool) ([]string, error) {
-	var names []string
+// decodingTest is a test found to decode the kept bytes: chain holds the full
+// names of the tests that start it, outermost first, then its own.
+type decodingTest struct {
+	chain []string
+}
+
+// full returns the full name go test reports the decoding test under.
+func (d decodingTest) full() string { return d.chain[len(d.chain)-1] }
+
+func decodingTests(name string, above []string, body *ast.BlockStmt, kept string, production map[string]bool) ([]decodingTest, error) {
+	chain := append(slices.Clip(above), name)
+	var names []decodingTest
 	var walkErr error
 	namesKept, callsProduction, startsSubtest := false, false, false
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -150,7 +163,7 @@ func decodingTests(name string, body *ast.BlockStmt, kept string, production map
 				fn, okFn := n.Args[1].(*ast.FuncLit)
 				if okName && okFn {
 					full := name + "/" + subtestName(sub)
-					found, err := decodingTests(full, fn.Body, kept, production)
+					found, err := decodingTests(full, chain, fn.Body, kept, production)
 					if err != nil {
 						walkErr = err
 						return false
@@ -175,7 +188,7 @@ func decodingTests(name string, body *ast.BlockStmt, kept string, production map
 		return nil, walkErr
 	}
 	if namesKept && callsProduction && !startsSubtest {
-		names = append(names, name)
+		names = append(names, decodingTest{chain: chain})
 	}
 	return names, nil
 }
@@ -253,18 +266,23 @@ func reportedNames(name string, body *ast.BlockStmt) (counts map[string]int, ope
 	return counts, open
 }
 
-// ambiguousName says why the decoding test reported as full may not be
-// reported under that name, or "" when it is. Package testing gives the
+// ambiguousName says why the decoding test whose chain (the full names of
+// the tests that start it and its own, outermost first) is chain may not be
+// reported under its full name, or "" when it is. Package testing gives the
 // second test of a full name a "#NN" suffix, so the test is identified only
 // when no other test can be reported under its full name or under the full
-// name of any test above it, and none above it starts a subtest that can take
-// any name.
-func ambiguousName(full string, counts map[string]int, open []string) string {
-	for i := len(full); i > 0; i = strings.LastIndexByte(full[:i], '/') {
-		if counts[full[:i]] > 1 {
-			return fmt.Sprintf("shares the reported name %s with another test (a '/' in a subtest name nests it), or starts in a loop or function literal", full[:i])
+// name of any test that actually starts it, and no test whose full name is a
+// '/'-prefix of its own starts a subtest that can take any name. A '/'-prefix
+// of the full name that names no test above it ("old" for a flat subtest
+// "old/layout") does not rename it, so repeated tests of that name do not
+// make it ambiguous.
+func ambiguousName(chain []string, counts map[string]int, open []string) string {
+	for _, n := range chain {
+		if counts[n] > 1 {
+			return fmt.Sprintf("shares the reported name %s with another test (a '/' in a subtest name nests it), or starts in a loop or function literal", n)
 		}
 	}
+	full := chain[len(chain)-1]
 	for _, p := range open {
 		if strings.HasPrefix(full, p+"/") {
 			return fmt.Sprintf("has a subtest of %s with a computed name or body above or beside it", p)

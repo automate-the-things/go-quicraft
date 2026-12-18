@@ -277,6 +277,31 @@ func TestDecodesPrevious(t *testing.T) {
 	})
 }
 `
+	// flatBesideRepeatedSiblings decodes the kept bytes in the subtest
+	// "old/layout" beside two unrelated subtests "old" that start no
+	// "layout": "old" is a prefix of the reported name, not an ancestor.
+	flatBesideRepeatedSiblings = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {})
+	t.Run("old", func(t *testing.T) {})
+	t.Run("old/layout", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Decode(b)
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
 	// readsKeptNoDecode reads the kept file but never calls the package.
 	readsKeptNoDecode = `package proto
 
@@ -439,6 +464,7 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 		{"skipped compatibility test fails", true, true, skipsKept, "", false},
 		{"kept copy decoded and checked in a named subtest passes", true, true, decodesInSubtest, "", true},
 		{"kept copy decoded in a '/' subtest beside distinct nested ones passes", true, true, flatBesideNested, "", true},
+		{"kept copy decoded in a '/' subtest beside repeated unrelated siblings passes", true, true, flatBesideRepeatedSiblings, "", true},
 		{"skipped '/' decode subtest behind a generated parent suffix fails", true, true, generatedParentShadows, "", false},
 		{"skipped decode subtest under a passing parent fails", true, true, subtestSkipsKept, "", false},
 		{"skipped table subtest under a passing parent fails", true, true, tableSkipsKept, "", false},
