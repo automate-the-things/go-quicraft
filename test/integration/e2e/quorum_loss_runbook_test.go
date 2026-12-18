@@ -19,6 +19,7 @@ package e2e_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
@@ -37,7 +38,8 @@ import (
 //
 // Five replicas lose all but the survivors, who cannot elect. The runbook
 // then: picks the most advanced survivor by ShardInfo.LastApplied, exports a
-// snapshot from it while its shard is loaded, stops every survivor, imports
+// snapshot from it while its shard is loaded and the other survivors are
+// stopped, reads the artifact's index from its header, stops it, imports
 // the artifact on another host under a new replica ID as the only member,
 // starts it and checks the data, and adds the survivors back, their old data
 // removed, with new IDs one at a time.
@@ -111,11 +113,21 @@ func runQuorumLossRunbook(t *testing.T, numSurvivors int, alreadyCovered bool) {
 	exportHost := cluster.hosts[exporter]
 	t.Logf("exporter is node[%d] (replica=%d) at applied index %d", exporter, exporter+1, bestApplied)
 
-	// Step 2: export a snapshot from it while its shard is loaded. Entries
-	// committed before the loss still apply after it, so the applied index
-	// is first read until it holds still: that is the boundary the artifact
-	// must cover.
-	boundary := runbookAppliedBoundary(t, exportHost, shardID)
+	// Step 2.1: isolate the exporter. Every other survivor is stopped first,
+	// so no peer can tell it of a higher commit index; it keeps its data
+	// until step 6.
+	for _, idx := range survivorIdx {
+		if idx == exporter {
+			continue
+		}
+		if err := cluster.hosts[idx].StopShard(shardID); err != nil {
+			t.Fatalf("StopShard on survivor node[%d]: %v", idx, err)
+		}
+	}
+
+	// Step 2.2: the boundary B is the exporter's known committed index once
+	// the apply pipeline has drained to it, held across the quiet window.
+	boundary := runbookDrainedBoundary(t, exportHost, shardID)
 	if boundary < bestApplied {
 		t.Fatalf("applied boundary %d is below the index %d seen at selection", boundary, bestApplied)
 	}
@@ -142,22 +154,22 @@ func runQuorumLossRunbook(t *testing.T, numSurvivors int, alreadyCovered bool) {
 	if err != nil {
 		t.Fatalf("ExportSnapshot on node[%d]: %v", exporter, err)
 	}
-	// The boundary must still hold once the export has finished: an entry
-	// applied while it streamed is not in the artifact.
-	exportInfo, err := exportHost.ShardInfo(shardID)
-	if err != nil {
-		t.Fatalf("ShardInfo on exporter node[%d]: %v", exporter, err)
+	// Step 2.4: the same drain check after the export, which must find the
+	// same boundary: an entry committed or applied while the export streamed
+	// is not in the artifact.
+	if after := runbookDrainedBoundary(t, exportHost, shardID); after != boundary {
+		t.Fatalf("drained boundary moved from %d to %d during the export", boundary, after)
 	}
-	if exportInfo.LastApplied != boundary {
-		t.Fatalf("applied index moved from %d to %d during the export", boundary, exportInfo.LastApplied)
+	// Step 2.5: the artifact's index, read from its header, covers B.
+	artifactIndex := runbookArtifactHeaderIndex(t, artifact.Bytes())
+	if artifactIndex < boundary {
+		t.Fatalf("artifact header index %d does not cover the drained boundary %d", artifactIndex, boundary)
 	}
 
-	// Step 3: stop every surviving replica. Nothing may start them again
-	// under their old replica IDs.
-	for _, idx := range survivorIdx {
-		if err := cluster.hosts[idx].StopShard(shardID); err != nil {
-			t.Fatalf("StopShard on survivor node[%d]: %v", idx, err)
-		}
+	// Step 2.6: stop the exporter. The other survivors were stopped in step
+	// 2.1. Nothing may start any of them again under their old replica IDs.
+	if err := exportHost.StopShard(shardID); err != nil {
+		t.Fatalf("StopShard on exporter node[%d]: %v", exporter, err)
 	}
 
 	// The recovery the runbook used to describe, every survivor importing
@@ -211,13 +223,10 @@ func runQuorumLossRunbook(t *testing.T, numSurvivors int, alreadyCovered bool) {
 
 	// Step 5: start it and check the data before anything else joins.
 	tracker := startRestore()
-	// Before step 6 deletes anything, the artifact's index must cover the
-	// applied boundary. StartShard seeds the restored replica's applied
-	// index from the snapshot it recovers, so ShardInfo read as it returns,
-	// before anything is proposed, reports the artifact's index, or one
-	// above it once the replica has elected and applied its empty entry.
-	if artifactIndex := runbookArtifactIndex(t, restoreHost, shardID); artifactIndex < boundary {
-		t.Fatalf("artifact index %d does not cover the applied boundary %d", artifactIndex, boundary)
+	// Before step 6 deletes anything, the header index of the artifact
+	// imported here must cover the boundary.
+	if idx := runbookArtifactHeaderIndex(t, artifact.Bytes()); idx < boundary {
+		t.Fatalf("imported artifact header index %d does not cover the drained boundary %d", idx, boundary)
 	}
 	cluster.hostsMu.Lock()
 	cluster.trackers[restoreIdx] = tracker
@@ -288,13 +297,17 @@ func runbookAppendHost(t *testing.T, cluster *testCluster) int {
 	return idx
 }
 
-// runbookAppliedBoundary is the runbook's step 2 boundary: the shard's
-// applied index once it no longer moves. Entries committed before the loss
-// keep applying after it, up to the commit index the replica knew, and then
-// stop, since nothing new commits without a quorum. The index must hold
-// still for runbookQuiescentReads reads spaced runbookQuiescentInterval
-// apart, several election timeouts in all.
-func runbookAppliedBoundary(t *testing.T, h *quicraft.Host, shardID uint64) uint64 {
+// runbookDrainedBoundary is the runbook's step 2.2 boundary B: the
+// exporter's known committed index once the apply pipeline has drained to
+// it. It reads DiagRaftState, DiagShardGates and ShardInfo until Committed is
+// non-zero, Committed == Processed == LastApplied and ApplyInFlight is 0, and
+// returns that index once every read across runbookQuiescentReads reads
+// spaced runbookQuiescentInterval apart, several election timeouts in all,
+// has found it unchanged. DiagRaftState is published from the tick path only,
+// which skips a failed, seal-held or paused shard, so a read that finds the
+// shard failed (Health ShardError), paused or the host's barrier sealed does
+// not count towards the window.
+func runbookDrainedBoundary(t *testing.T, h *quicraft.Host, shardID uint64) uint64 {
 	t.Helper()
 	const (
 		runbookQuiescentReads    = 10
@@ -304,23 +317,59 @@ func runbookAppliedBoundary(t *testing.T, h *quicraft.Host, shardID uint64) uint
 	var last uint64
 	steady := 0
 	for {
+		raft, err := h.DiagRaftState(shardID)
+		if err != nil {
+			t.Fatalf("DiagRaftState(shard=%d): %v", shardID, err)
+		}
+		gates, err := h.DiagShardGates(shardID)
+		if err != nil {
+			t.Fatalf("DiagShardGates(shard=%d): %v", shardID, err)
+		}
 		info, err := h.ShardInfo(shardID)
 		if err != nil {
 			t.Fatalf("ShardInfo(shard=%d): %v", shardID, err)
 		}
-		if steady > 0 && info.LastApplied == last {
+		ticked := info.Health != quicraft.ShardError && !info.Paused && !h.IsSealed()
+		drained := ticked && raft.Committed != 0 &&
+			raft.Committed == raft.Processed && raft.Processed == info.LastApplied &&
+			gates.ApplyInFlight == 0
+		switch {
+		case !drained:
+			steady = 0
+		case steady > 0 && raft.Committed == last:
 			steady++
-		} else {
-			last, steady = info.LastApplied, 1
+		default:
+			last, steady = raft.Committed, 1
 		}
 		if steady >= runbookQuiescentReads {
 			return last
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("applied index of shard %d still moving after %v (last %d)", shardID, failoverTimeout, last)
+			t.Fatalf("shard %d not drained after %v: committed=%d processed=%d applied=%d inFlight=%d health=%v paused=%v sealed=%v",
+				shardID, failoverTimeout, raft.Committed, raft.Processed, info.LastApplied,
+				gates.ApplyInFlight, info.Health, info.Paused, h.IsSealed())
 		}
 		time.Sleep(runbookQuiescentInterval)
 	}
+}
+
+// runbookArtifactHeaderIndex is the runbook's step 2.5 read: the Index field
+// of an exported artifact's header. The layout is the one
+// marshalSnapshotArtifactHeader writes and docs/snapshots/architecture.md
+// documents: the 8-byte magic "QRSNAP01", a little-endian u32 version, then
+// Index as a little-endian u64.
+func runbookArtifactHeaderIndex(t *testing.T, artifact []byte) uint64 {
+	t.Helper()
+	const (
+		magic      = "QRSNAP01"
+		versionLen = 4
+		indexOff   = len(magic) + versionLen
+		indexEnd   = indexOff + 8
+	)
+	if len(artifact) < indexEnd || string(artifact[:len(magic)]) != magic {
+		t.Fatalf("exported artifact (%d bytes) does not begin with the %q magic and an index", len(artifact), magic)
+	}
+	return binary.LittleEndian.Uint64(artifact[indexOff:indexEnd])
 }
 
 // runbookSyncRequestSnapshot is the runbook's step 2 snapshot:
@@ -342,28 +391,6 @@ func runbookSyncRequestSnapshot(t *testing.T, h *quicraft.Host, shardID uint64) 
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-}
-
-// runbookArtifactIndex is the least index the restored replica's artifact
-// can have, from ShardInfo read as StartShard returns and before anything is
-// proposed: the applied index StartShard seeded from the recovered snapshot,
-// less the empty entry a replica that has already elected may have applied.
-// runbookArtifactIndex is the restored replica's artifact index, read as
-// StartShard returns and before anything is proposed. StartShard seeds the
-// applied index from the recovered snapshot, so a replica that knows no
-// leader yet reports it exactly; one that has elected applies one empty
-// entry above it, so its applied index is awaited until it holds still and
-// taken less one.
-func runbookArtifactIndex(t *testing.T, h *quicraft.Host, shardID uint64) uint64 {
-	t.Helper()
-	info, err := h.ShardInfo(shardID)
-	if err != nil {
-		t.Fatalf("ShardInfo(shard=%d): %v", shardID, err)
-	}
-	if info.LeaderID == 0 {
-		return info.LastApplied
-	}
-	return runbookAppliedBoundary(t, h, shardID) - 1
 }
 
 // assertLinearizableRead reads key through the shard's current leader and
