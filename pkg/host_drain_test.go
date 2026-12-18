@@ -444,9 +444,8 @@ func TestHost_Drain_CompletionOnStaleZeroDoesNotReleaseDrain(t *testing.T) {
 	}
 	completePendingOpHook.Store(&hook)
 	// Cleanups run last-registered first: the held completion is released
-	// and allowed to finish before the second op is completed (registered
-	// with the second op below; releaseHeld here covers a failure before
-	// it), then the hook cleared, then the host closed.
+	// and the second op completed, then the hook cleared, then the host
+	// closed.
 	t.Cleanup(func() { completePendingOpHook.Store(nil) })
 	t.Cleanup(releaseHeld)
 
@@ -472,9 +471,10 @@ func TestHost_Drain_CompletionOnStaleZeroDoesNotReleaseDrain(t *testing.T) {
 	}
 	var secondOnce sync.Once
 	completeSecond := func() { secondOnce.Do(h.completePendingOp) }
+	// The second completion waits in holdOnce.Do for the first, which is
+	// parked on release: release the first before completing the second, or
+	// a failure before releaseHeld hangs the cleanup.
 	t.Cleanup(func() {
-		// The parked first completion goes first: completing the second
-		// while it is held would run them out of their order.
 		releaseHeld()
 		select {
 		case <-completerDone:
@@ -488,11 +488,12 @@ func TestHost_Drain_CompletionOnStaleZeroDoesNotReleaseDrain(t *testing.T) {
 	go func() { drainDone <- h.Drain() }()
 
 	waitUntil := time.Now().Add(deadline)
+	var drainC chan struct{}
 	for {
 		h.drainCMu.Lock()
-		created := h.drainC != nil
+		drainC = h.drainC
 		h.drainCMu.Unlock()
-		if created && h.IsDraining() {
+		if drainC != nil && h.IsDraining() {
 			break
 		}
 		select {
@@ -511,6 +512,15 @@ func TestHost_Drain_CompletionOnStaleZeroDoesNotReleaseDrain(t *testing.T) {
 	case <-completerDone:
 	case <-time.After(deadline):
 		t.Fatal("the held completion did not return after release")
+	}
+	// Check drainC itself, not only Drain's result: a scheduling delay could
+	// keep Drain from reporting an early close until after the probe below.
+	select {
+	case <-drainC:
+		t.Fatalf("drainC closed by the held completion while the second operation was pending "+
+			"(pendingOps = %d): it closed drainC on a count read before the draining flag",
+			h.pendingOps.Load())
+	default:
 	}
 
 	select {
