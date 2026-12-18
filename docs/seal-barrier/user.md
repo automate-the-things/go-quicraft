@@ -326,15 +326,23 @@ state at or above it.
 Raise the protected record durably and only ever upward; never lower it.
 `CurrentEpoch` after `Initialize` of a fresh barrier is its first value, and
 after every rotation the value `Rotate` returns is the epoch to raise it to.
-The host also rotates the `WithBarrier` barrier itself, at the invocation
-threshold and on `KeyRotationInterval`, and returns that epoch to no caller:
-each such rotation that succeeds logs `key rotation completed` at Info with the
-new epoch in its `epoch` field. Raise the record to that logged value. Do not
+The return value of your own `Rotate` call is the only epoch the code hands
+you for this. The host also rotates the `WithBarrier` barrier itself, at the
+invocation threshold and on `KeyRotationInterval`, and returns that epoch to no
+caller: no API, callback or hook reports it. Each such rotation that succeeds
+logs `key rotation completed` at Info with the new epoch in its `epoch` field,
+but a log line is a diagnostic, not a delivery: it can be dropped, filtered or
+reordered on its way to you, so do not raise the record from it. Do not
 substitute `CurrentEpoch`: after any later `Unseal`, a restart included, it
 reports an epoch derived from the loaded blob, which must not raise the record
-(see below). A failed attempt logs an Error and leaves
-the epoch unchanged. The rotation `Unseal` performs at restart is not one of
-these: see below.
+(see below). To keep the record current, leave `KeyRotationInterval` at 0 and
+rotate the `WithBarrier` barrier yourself with `Rotate`, often enough that its
+invocation budget never reaches the threshold. The threshold check cannot be
+turned off while invocation counting is on, so a rotation the host starts
+there can still happen; the record then stays at the epoch you last raised it
+to, and until your next `Rotate` raises it, the floor also accepts the sealed
+states between that epoch and the current one. The rotation `Unseal` performs
+at restart is not one of these: see below.
 That value is not a trusted floor: `Rotate` names the epoch after the one the
 barrier loaded and derives its key from the loaded sealed blob's root key and
 salt, so after a replayed blob unseals, `Rotate` can name an epoch whose key
@@ -362,6 +370,8 @@ newEpoch, err := barrier.Rotate(ctx)
 Or let the host do it on a schedule with `HostConfig.KeyRotationInterval` (24h
 is a reasonable production value; 0 means no scheduled rotation).
 Invocation-threshold rotation runs regardless whenever a barrier is configured.
+With `MinEpoch` set, prefer your own `Rotate` calls: the host returns the epoch
+of a rotation it starts to no caller (see [Set `MinEpoch`](#set-minepoch)).
 
 Rotation does not re-encrypt existing data. Old segments and snapshots keep
 their epoch's DEK until compaction deletes them.
