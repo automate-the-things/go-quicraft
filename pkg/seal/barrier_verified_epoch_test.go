@@ -302,47 +302,81 @@ func TestBarrier_VerifiedEpochHook_NoneStrategyReportsNothing(t *testing.T) {
 	}
 }
 
-// TestBarrier_VerifiedEpochHook_DeliveredUnderWriteLock verifies that the hook
-// runs while the barrier's write lock is held, on both the Unseal and the
-// Rotate path (#1679): delivered after unlock, concurrent rotations could hand
-// the embedder's floor writer their epochs out of order. Single goroutine, so
-// a TryRLock that succeeds inside the callback can only mean the lock is free.
-func TestBarrier_VerifiedEpochHook_DeliveredUnderWriteLock(t *testing.T) {
-	s := testStrategy(t)
-	defer s.Close()
-	blob := sealedBlobForVerifiedEpochTest(t, s)
+// lockProbe is a VerifiedEpochHook that records each epoch it is handed and,
+// separately, each epoch it was handed while b.mu was free.
+type lockProbe struct {
+	b        *Barrier
+	verified []uint64
+	unlocked []uint64
+}
 
-	var b *Barrier
-	var verified []uint64
-	var unlocked []uint64
-	cfg := DefaultBarrierConfig(1)
-	cfg.StatePersister = func(*SealedRootKey) error { return nil }
-	cfg.VerifiedEpochHook = func(epoch uint64) {
-		verified = append(verified, epoch)
-		if b.mu.TryRLock() {
-			b.mu.RUnlock()
-			unlocked = append(unlocked, epoch)
-		}
+func (p *lockProbe) hook(epoch uint64) {
+	p.verified = append(p.verified, epoch)
+	if p.b.mu.TryRLock() {
+		p.b.mu.RUnlock()
+		p.unlocked = append(p.unlocked, epoch)
 	}
-	b = MustNewBarrier(cfg)
-	if err := b.SetSealedRootKey(blob); err != nil {
-		t.Fatalf("SetSealedRootKey failed: %v", err)
+}
+
+// TestBarrier_VerifiedEpochHook_DeliveredUnderWriteLock verifies that the hook
+// runs while the barrier's write lock is held on every path that calls it
+// (#1679): delivered after unlock, concurrent rotations could hand the
+// embedder's floor writer their epochs out of order. Each case pins the epoch
+// its path reports, so a case fails if its path stops delivering or another
+// path delivers in its place: a software Unseal that keeps the loaded epoch
+// reports 1 from Unseal itself, while a rotation reports 2. Single goroutine,
+// so a TryRLock that succeeds inside the hook can only mean the lock is free.
+func TestBarrier_VerifiedEpochHook_DeliveredUnderWriteLock(t *testing.T) {
+	sw := testStrategy(t)
+	defer sw.Close()
+	swBlob := sealedBlobForVerifiedEpochTest(t, sw)
+	newHW := func() SealingStrategy { return &hwStrategy{hwEnc: &mockHWEncryptor{prefix: []byte("HW:")}} }
+	hwBlob := sealedBlobForVerifiedEpochTest(t, newHW())
+
+	tests := []struct {
+		name     string
+		blob     *SealedRootKey
+		strategy func() SealingStrategy
+		// countingOff keeps the software Unseal from rotating off the
+		// loaded epoch, so Unseal reports it directly.
+		countingOff bool
+		rotate      bool
+		want        []uint64
+	}{
+		{"software unseal", swBlob, func() SealingStrategy { return sw }, true, false, []uint64{1}},
+		{"software unseal rotation", swBlob, func() SealingStrategy { return sw }, false, false, []uint64{2}},
+		{"rotate", swBlob, func() SealingStrategy { return sw }, true, true, []uint64{2}},
+		{"delegated unseal", hwBlob, newHW, false, false, []uint64{1}},
 	}
-	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
-		t.Fatalf("Unseal failed: %v", err)
-	}
-	if len(verified) != 1 {
-		t.Fatalf("verified after Unseal = %v, want one epoch", verified)
-	}
-	newEpoch, err := b.Rotate(context.Background())
-	if err != nil {
-		t.Fatalf("Rotate failed: %v", err)
-	}
-	if len(verified) != 2 || verified[1] != newEpoch {
-		t.Fatalf("verified after Rotate = %v, want the Unseal epoch then %d", verified, newEpoch)
-	}
-	if len(unlocked) != 0 {
-		t.Fatalf("VerifiedEpochHook ran without the write lock held for epochs %v", unlocked)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			probe := &lockProbe{}
+			cfg := DefaultBarrierConfig(1)
+			cfg.StatePersister = func(*SealedRootKey) error { return nil }
+			cfg.VerifiedEpochHook = probe.hook
+			if tt.countingOff {
+				cfg.InvocationLimit = -1
+			}
+			probe.b = MustNewBarrier(cfg)
+			if err := probe.b.SetSealedRootKey(cloneSealedRootKey(tt.blob)); err != nil {
+				t.Fatalf("SetSealedRootKey failed: %v", err)
+			}
+			if err := probe.b.Unseal(context.Background(), tt.strategy(), Credentials{}); err != nil {
+				t.Fatalf("Unseal failed: %v", err)
+			}
+			if tt.rotate {
+				probe.verified, probe.unlocked = nil, nil
+				if _, err := probe.b.Rotate(context.Background()); err != nil {
+					t.Fatalf("Rotate failed: %v", err)
+				}
+			}
+			if !slices.Equal(probe.verified, tt.want) {
+				t.Fatalf("VerifiedEpochHook saw %v, want %v", probe.verified, tt.want)
+			}
+			if len(probe.unlocked) != 0 {
+				t.Fatalf("VerifiedEpochHook ran without the write lock held for epochs %v", probe.unlocked)
+			}
+		})
 	}
 }
 
@@ -503,5 +537,61 @@ func TestBarrier_SetSealedRootKey_LiveReloadOpenIsBounded(t *testing.T) {
 	}
 	if err := b.SetSealedRootKey(cloneSealedRootKey(current)); err != nil {
 		t.Fatalf("SetSealedRootKey(authentic) after a timed-out reload failed: %v", err)
+	}
+}
+
+// TestBarrier_SetSealedRootKey_LiveReloadOpenFailureSupersedes verifies that a
+// live reload whose root-key open fails still applies the load-generation
+// fence (#1679). The open reads only this barrier's own enclave, so its
+// failure says nothing about the blob; a higher generation then supersedes
+// the barrier, which refuses Encrypt and Rotate, and the error names both the
+// lost claim and the open failure.
+func TestBarrier_SetSealedRootKey_LiveReloadOpenFailureSupersedes(t *testing.T) {
+	s := testStrategy(t)
+	defer s.Close()
+	blob := sealedBlobForVerifiedEpochTest(t, s)
+
+	b := MustNewBarrier(verifiedEpochCountingOffConfig(&verifiedEpochRecorder{}))
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal failed: %v", err)
+	}
+	current := b.SealedRootKeyData()
+	if current.LoadGeneration == 0 {
+		t.Fatal("Unseal claimed no load generation; the fence would not be exercised")
+	}
+	claimed := cloneSealedRootKey(current)
+	claimed.LoadGeneration = current.LoadGeneration + 1
+
+	prev := liveReloadOpenTimeout
+	liveReloadOpenTimeout = 20 * time.Millisecond
+	defer func() { liveReloadOpenTimeout = prev }()
+	root := b.rootKey
+	b.rootKey = blockingOpenSealed{Sealed: root}
+
+	err := b.SetSealedRootKey(claimed)
+	b.rootKey = root
+	if !errors.Is(err, ErrBarrierSuperseded) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SetSealedRootKey(higher generation, open failed) = %v, want ErrBarrierSuperseded and context.DeadlineExceeded", err)
+	}
+	var superseded *SupersededError
+	if !errors.As(err, &superseded) || superseded.Observed != claimed.LoadGeneration ||
+		superseded.Claimed != current.LoadGeneration {
+		t.Fatalf("SetSealedRootKey error = %v, want *SupersededError{Observed: %d, Claimed: %d}",
+			err, claimed.LoadGeneration, current.LoadGeneration)
+	}
+	if !b.IsSuperseded() {
+		t.Fatal("a higher generation did not supersede the barrier when its root key could not be opened")
+	}
+	if b.CurrentEpoch() != current.Epoch {
+		t.Fatalf("CurrentEpoch = %d, want %d: the claimed state must not be adopted", b.CurrentEpoch(), current.Epoch)
+	}
+	if _, err := b.Encrypt(nil, []byte("refused")); !errors.Is(err, ErrBarrierSuperseded) {
+		t.Fatalf("Encrypt on a superseded barrier = %v, want ErrBarrierSuperseded", err)
+	}
+	if _, err := b.Rotate(context.Background()); !errors.Is(err, ErrBarrierSuperseded) {
+		t.Fatalf("Rotate on a superseded barrier = %v, want ErrBarrierSuperseded", err)
 	}
 }
