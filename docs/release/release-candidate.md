@@ -15,6 +15,7 @@ go-qrdb runs on the candidate in staging for 7 days without a Raft fault (approv
 | 3 | Log memory is bounded by default, and a full shard recovers | **new** `TestLogMemory_*` in `make ci-integration` |
 | 4 | The two-build upgrade test runs in CI, and so does a test for every build tag | **new** `make ci-nextwire`, `make test-upgrade`, `TestEveryBuildTagIsRunByATarget` |
 | 5 | The checker runs under live faults | **new** `make ci-fault-linearizability` |
+| 5a | A stopped replica continues under another data directory with the same replica ID, and a moved directory started without the call is refused (#1706; adds record type `0x10` before formats freeze) | **new** `TestRelocate*` in `make test`, `TestRelocate_KilledAtEveryStep` in `make ci-errfs`, `TestRelocate_ThreeReplicasUnderLoad` in `make ci-integration` |
 | 6 | The new nightly is green 7 nights in a row on `main` | **new** workflow `consensus-nightly.yml` |
 | 7 | The existing nightly is green | Issue #1454 closes by itself. Its failures are dependency updates and scans: land or refuse #1455, #1456 and #1457 first |
 | 8 | No open issue or pull request is major or serious | The issue list. #1451 (threat model) is merged |
@@ -60,9 +61,9 @@ Not part of the current work.
 
 | Wave | Can run side by side | Waits for |
 |---|---|---|
-| 1, now | `lost-log-replica` 1; `log-memory-bounds` 1, 2; `rolling-upgrade-proof` 1, 2, 3, 5; `consensus-fault-evidence` 1; go-qrdb's move to rc.2 | nothing |
-| 2 | `lost-log-replica` 2, 5; `log-memory-bounds` 3, 4, 5; `consensus-fault-evidence` 2, 3; `rolling-upgrade-proof` 4 | #1459 for `lost-log-replica` 2 and `consensus-fault-evidence` 2 |
-| 3 | `lost-log-replica` 3, 4; `consensus-fault-evidence` 4 | wave 2 |
+| 1, now | `lost-log-replica` 1; `log-memory-bounds` 1, 2; `rolling-upgrade-proof` 1, 2, 3, 5; `consensus-fault-evidence` 1; `relocate-replica` 1; go-qrdb's move to rc.2 | nothing |
+| 2 | `lost-log-replica` 2, 5; `log-memory-bounds` 3, 4, 5; `consensus-fault-evidence` 2, 3; `rolling-upgrade-proof` 4; `relocate-replica` 2 | #1459 for `lost-log-replica` 2 and `consensus-fault-evidence` 2 |
+| 3 | `lost-log-replica` 3, 4; `consensus-fault-evidence` 4; `relocate-replica` 3 | wave 2 |
 | 4 | `lost-log-replica` 6; `log-memory-bounds` 6; `consensus-fault-evidence` 5 | wave 3 |
 | 5 | A6 to A11, then B and C | everything above |
 
@@ -72,5 +73,5 @@ Not part of the current work.
 |---|---|
 | `pkg/internal/raft/raft.go` | #1459; `lost-log-replica` 2, 3; `log-memory-bounds` 3 |
 | `pkg/host.go` | `lost-log-replica` 1, 4; `log-memory-bounds` 3; `rolling-upgrade-proof` 2 |
-| `pkg/logdb/waldb/db.go` | `lost-log-replica` 1, 5; `log-memory-bounds` 2 |
+| `pkg/logdb/waldb/db.go` | `lost-log-replica` 1, 5; `log-memory-bounds` 2; `relocate-replica` 1 |
 | `pkg/internal/transport/quic.go` | `log-memory-bounds` 5; `consensus-fault-evidence` 1 |
