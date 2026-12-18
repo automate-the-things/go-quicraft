@@ -39,9 +39,21 @@ type LogDB interface {
     ListNodeInfo() ([]NodeInfo, error)
     SaveBootstrap(shardID, replicaID uint64, bootstrap Bootstrap) error
     GetBootstrap(shardID, replicaID uint64) (Bootstrap, bool, error)
+    SaveLogHold(shardID, replicaID uint64, hold LogHold) error
+    GetLogHold(shardID, replicaID uint64) (LogHold, bool, error)
+    ClearLogHold(shardID, replicaID uint64) error
     Close() error
 }
 ```
+
+`LogHold{Index, Term, Cause uint64}` is a replica's log hold: it must not vote
+or campaign until its durable log reaches `Index` (`math.MaxUint64` while the
+index is not known). `Cause` is one of the `LogHoldCause*` constants, 1 to 5.
+`SaveLogHold` replaces any earlier hold and returns once it is durable; it
+refuses a hold with a zero `Index` or an unknown `Cause` with
+`ErrInvalidLogHold` (`ValidLogHold` reports the same rule). `ClearLogHold`
+durably ends the hold and does nothing for a replica that has none.
+`RemoveNodeData` drops the hold. Nothing in this release sets one.
 
 The doc comments on the declaration (`pkg/logdb/logdb.go`) carry the
 per-method contract; [engineering.md](engineering.md) restates what an
