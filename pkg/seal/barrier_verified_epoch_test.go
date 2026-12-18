@@ -1092,3 +1092,112 @@ func TestBarrier_StampSealedStateMAC_EpochBoundAndHook(t *testing.T) {
 		t.Fatalf("VerifiedEpochHook saw %v after Unseal of the stamped blob, want [%d]", later.verified, current.Epoch)
 	}
 }
+
+// TestBarrier_VerifiedEpochHook_UnsealFailsAfterAuthentication covers the two
+// failures an Unseal can meet AFTER the root key has authenticated the blob's
+// StateMAC. A refused load-generation claim aborts the Unseal (row U6), so the
+// verified candidate never becomes active and the hook sees nothing. A
+// refused forced rotation (row U8) leaves the Unseal successful on the loaded
+// epoch (read-only: encryption is refused), so the hook sees exactly that
+// epoch and not the rotation's.
+func TestBarrier_VerifiedEpochHook_UnsealFailsAfterAuthentication(t *testing.T) {
+	t.Run("failed claim", func(t *testing.T) {
+		s := testStrategy(t)
+		defer s.Close()
+		blob := sealedBlobForVerifiedEpochTest(t, s)
+
+		rec := &verifiedEpochRecorder{failPersist: true}
+		b := MustNewBarrier(rec.config())
+		if err := b.SetSealedRootKey(blob); err != nil {
+			t.Fatalf("SetSealedRootKey failed: %v", err)
+		}
+		var persistErr *StatePersistError
+		if err := b.Unseal(context.Background(), s, Credentials{}); !errors.As(err, &persistErr) || persistErr.Op != "claim" {
+			t.Fatalf("Unseal with a refused claim = %v, want a *StatePersistError for the claim", err)
+		}
+		if !b.IsSealed() {
+			t.Fatal("Unseal with a refused claim left the barrier unsealed")
+		}
+		if len(rec.verified) != 0 {
+			t.Fatalf("VerifiedEpochHook saw %v after a refused claim, want nothing", rec.verified)
+		}
+	})
+
+	t.Run("failed rotation", func(t *testing.T) {
+		s := testStrategy(t)
+		defer s.Close()
+		blob := sealedBlobForVerifiedEpochTest(t, s)
+
+		var verified []uint64
+		cfg := DefaultBarrierConfig(1)
+		cfg.StatePersister = func(st *SealedRootKey) error {
+			// The claim re-persists the loaded epoch; the forced rotation's
+			// candidate names the next one.
+			if st.Epoch > blob.Epoch {
+				return errors.New("disk full")
+			}
+			return nil
+		}
+		cfg.VerifiedEpochHook = func(epoch uint64) { verified = append(verified, epoch) }
+		b := MustNewBarrier(cfg)
+		if err := b.SetSealedRootKey(blob); err != nil {
+			t.Fatalf("SetSealedRootKey failed: %v", err)
+		}
+		if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+			t.Fatalf("Unseal with a refused forced rotation failed: %v", err)
+		}
+		if got := b.CurrentEpoch(); got != blob.Epoch {
+			t.Fatalf("CurrentEpoch = %d, want the loaded epoch %d", got, blob.Epoch)
+		}
+		if _, err := b.Encrypt(nil, []byte("refused")); err == nil {
+			t.Fatal("Encrypt succeeded under the loaded epoch's unprovable budget")
+		}
+		if !slices.Equal(verified, []uint64{blob.Epoch}) {
+			t.Fatalf("VerifiedEpochHook saw %v, want exactly the loaded epoch [%d]", verified, blob.Epoch)
+		}
+	})
+}
+
+// TestBarrier_VerifiedEpochHook_ForeignBlobEpochReachesHook pins row S1 as it
+// stands. The Unseal StateMAC is keyed by the root key recovered from the
+// blob itself and by DeploymentID, so a valid blob from ANOTHER barrier with
+// the same DeploymentID and wrapping credential unseals and its epoch reaches
+// the hook: "verified" means internally consistent, not "this node's state".
+// BarrierConfig.VerifiedEpochHook documents that an embedder must bind its
+// floor record to its root key by other means; if the barrier ever does, this
+// test must change with it.
+func TestBarrier_VerifiedEpochHook_ForeignBlobEpochReachesHook(t *testing.T) {
+	ctx := context.Background()
+	s := testStrategy(t)
+	defer s.Close()
+	own := sealedBlobForVerifiedEpochTest(t, s)
+
+	other := MustNewBarrier(verifiedEpochCountingOffConfig(&verifiedEpochRecorder{}))
+	if err := other.Initialize(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Initialize(other) failed: %v", err)
+	}
+	for range 2 {
+		if _, err := other.Rotate(ctx); err != nil {
+			t.Fatalf("Rotate(other) failed: %v", err)
+		}
+	}
+	if err := other.Seal(); err != nil {
+		t.Fatalf("Seal(other) failed: %v", err)
+	}
+	foreign := other.SealedRootKeyData()
+	if foreign.Epoch <= own.Epoch {
+		t.Fatalf("foreign epoch %d is not above own epoch %d", foreign.Epoch, own.Epoch)
+	}
+
+	rec := &verifiedEpochRecorder{}
+	b := MustNewBarrier(verifiedEpochCountingOffConfig(rec))
+	if err := b.SetSealedRootKey(cloneSealedRootKey(foreign)); err != nil {
+		t.Fatalf("SetSealedRootKey(foreign) failed: %v", err)
+	}
+	if err := b.Unseal(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Unseal(foreign) failed: %v", err)
+	}
+	if !slices.Equal(rec.verified, []uint64{foreign.Epoch}) {
+		t.Fatalf("VerifiedEpochHook saw %v, want the foreign epoch [%d]", rec.verified, foreign.Epoch)
+	}
+}
