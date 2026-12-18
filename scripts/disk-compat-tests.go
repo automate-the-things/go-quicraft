@@ -22,7 +22,8 @@
 // line, so a test's full name must identify it. Every name is compared in the
 // one form go test -v reports and the gate matches, the full '/'-joined name,
 // so a subtest named "B/C" and a subtest "C" nested under "B" are the same
-// name. A decoding test is refused when another test can take its full name
+// name. A decoding test is refused when another test of the package's test
+// binary (internal or external test package) can take its full name
 // or the full name of a test above it first (a repeated name at any depth, a
 // test in a loop or function literal, or a subtest with a computed name or
 // body above or beside it, or a call to a helper of the package that can
@@ -99,7 +100,15 @@ func compatTests(dir, kept string) ([]string, error) {
 		decls[pkg] = indexDecls(files)
 		starters[pkg] = subtestStarters(files, decls[pkg], loader)
 	}
-	var names []string
+	// The internal and the external test package are compiled into one test
+	// binary, and either may declare a test function of the other's name:
+	// reported names are counted across every test of the directory, so a
+	// test of one package taking a decoding test's name in the other is seen.
+	// A file a build constraint leaves out is counted too, which can only
+	// refuse more.
+	counts := map[string]int{}
+	var open []string
+	var found []decodingTest
 	for _, f := range tests {
 		golden, tp := goldenImports(f, loader), testingImports(f)
 		pkg := f.Name.Name
@@ -109,22 +118,24 @@ func compatTests(dir, kept string) ([]string, error) {
 				continue
 			}
 			sc := newTestScope(fn, starters[pkg], decls[pkg], golden, tp)
-			found, err := decodingTests(fn.Name.Name, nil, fn.Body, kept, production, sc)
+			ds, err := decodingTests(fn.Name.Name, nil, fn.Body, kept, production, sc)
 			if err != nil {
 				return nil, err
 			}
-			if len(found) > 0 {
-				counts, open := reportedNames(fn, sc)
-				for _, d := range found {
-					if why := ambiguousName(d.chain, counts, open); why != "" {
-						return nil, fmt.Errorf("%s, which reads %s, %s: go test may report another test under that name", d.full(), kept, why)
-					}
-				}
+			found = append(found, ds...)
+			c, o := reportedNames(fn, sc)
+			for n, k := range c {
+				counts[n] += k
 			}
-			for _, d := range found {
-				names = append(names, d.full())
-			}
+			open = append(open, o...)
 		}
+	}
+	var names []string
+	for _, d := range found {
+		if why := ambiguousName(d.chain, counts, open); why != "" {
+			return nil, fmt.Errorf("%s, which reads %s, %s: go test may report another test under that name", d.full(), kept, why)
+		}
+		names = append(names, d.full())
 	}
 	sort.Strings(names)
 	return names, nil
@@ -871,7 +882,6 @@ func recvTypeName(fn *ast.FuncDecl) string {
 	}
 	return ""
 }
-
 
 // plainResults reports whether every result ft declares is of a plain type
 // (see plainType); a function with no result is plain. Generic functions are
