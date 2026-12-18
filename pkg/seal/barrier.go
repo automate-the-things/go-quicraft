@@ -3092,13 +3092,16 @@ func (b *Barrier) verifyStateMACOf(rootKey []byte, s *SealedRootKey, op string) 
 // (its next Unseal performs the check) or is in no-encryption mode (it holds no
 // root key and its blob carries no MAC).
 //
-// checked is false when an error comes from reaching this barrier's own root
-// key rather than from the blob: no root key is held, or its open failed or
-// timed out. The check then decided nothing about the blob. The caller must
-// hold b.mu (write lock).
+// checked reports whether the MAC check reached a verdict on the blob, so the
+// blob is authenticated exactly when checked is true and err is nil. checked
+// is false with a nil error when no check was due (sealed, uninitialized or
+// no-encryption), and false with an error when the error comes from reaching
+// this barrier's own root key rather than from the blob: no root key is held,
+// or its open failed or timed out. Either way the check decided nothing about
+// the blob. The caller must hold b.mu (write lock).
 func (b *Barrier) verifyLiveReloadLocked(s *SealedRootKey, op string) (checked bool, err error) {
 	if b.state != barrierUnsealed || b.plaintextMode {
-		return true, nil
+		return false, nil
 	}
 	if b.rootKey == nil {
 		return false, ErrNoRootKeyAvailable
@@ -3149,7 +3152,7 @@ func (b *Barrier) checkLiveReloadLocked(sealed *SealedRootKey) (verified bool, e
 		return false, err
 	}
 	if b.loadGeneration > 0 && sealed.LoadGeneration > b.loadGeneration {
-		b.supersedeLocked(sealed, err)
+		b.supersedeLocked(sealed, checked && err == nil, err)
 		superseded := &SupersededError{Observed: sealed.LoadGeneration, Claimed: b.loadGeneration}
 		if err != nil {
 			return false, errors.Join(superseded, err)
@@ -3173,13 +3176,16 @@ func (b *Barrier) checkLiveReloadLocked(sealed *SealedRootKey) (verified bool, e
 			"remedy", "set BarrierConfig.MinEpoch from the highest live epoch to refuse replayed state",
 		)
 	}
-	return checked && b.state == barrierUnsealed && !b.plaintextMode, nil
+	return checked, nil
 }
 
 // supersedeLocked marks the barrier superseded by sealed's higher load
-// generation. openErr is non-nil when the root key could not be opened to
-// authenticate the blob first. The caller must hold b.mu (write lock).
-func (b *Barrier) supersedeLocked(sealed *SealedRootKey, openErr error) {
+// generation. authenticated reports whether this barrier's root key verified
+// the blob's StateMAC before the fence ran; it is false both when the root key
+// could not be reached (openErr is then non-nil) and when no check was due
+// because the barrier is sealed or in no-encryption mode. The caller must hold
+// b.mu (write lock).
+func (b *Barrier) supersedeLocked(sealed *SealedRootKey, authenticated bool, openErr error) {
 	b.superseded.Store(true)
 	slog.Error("quicraft/seal: sealed root key was claimed by another loader; this barrier is "+
 		"now refused encryption (decryption is unaffected)",
@@ -3187,7 +3193,7 @@ func (b *Barrier) supersedeLocked(sealed *SealedRootKey, openErr error) {
 		"claimed_generation", b.loadGeneration,
 		"epoch", b.epoch,
 		"deployment_id", b.config.DeploymentID,
-		"authenticated", openErr == nil,
+		"authenticated", authenticated,
 		"open_error", openErr,
 		"remedy", "stop one of the two processes holding this sealed state; which instance "+
 			"should own it is an operator decision and is never resolved automatically",
