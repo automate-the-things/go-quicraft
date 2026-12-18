@@ -33,34 +33,34 @@ const identityPrefix = "spki:"
 // preserve all fields for arbitrary valid inputs.
 func FuzzEntryRoundTrip(f *testing.F) {
 	// Normal entry with payload.
-	f.Add(uint64(1), uint64(1), uint64(EntryNormal), uint64(0),
+	f.Add(uint64(1), uint64(1), EntryNormal, uint64(0),
 		uint64(0), uint64(0), uint64(0), []byte("hello"))
 	// Config change entry, no payload.
-	f.Add(uint64(5), uint64(10), uint64(EntryConfigChange), uint64(42),
+	f.Add(uint64(5), uint64(10), EntryConfigChange, uint64(42),
 		uint64(0), uint64(0), uint64(0), []byte{})
 	// Encoded entry with session fields.
-	f.Add(uint64(100), uint64(200), uint64(EntryEncodedEntry), uint64(7),
+	f.Add(uint64(100), uint64(200), EntryEncodedEntry, uint64(7),
 		uint64(999), uint64(3), uint64(2), []byte("session-cmd"))
 	// Metadata entry, no payload.
-	f.Add(uint64(50), uint64(50), uint64(EntryMetadata), uint64(0),
+	f.Add(uint64(50), uint64(50), EntryMetadata, uint64(0),
 		uint64(0), uint64(0), uint64(0), []byte{})
 	// Compressed normal entry.
-	f.Add(uint64(1), uint64(1), uint64(EntryNormal|EntryCompressFlag), uint64(0),
+	f.Add(uint64(1), uint64(1), EntryNormal|EntryCompressFlag, uint64(0),
 		uint64(0), uint64(0), uint64(0), []byte("compressed"))
 	// Compressed config change entry.
-	f.Add(uint64(2), uint64(3), uint64(EntryConfigChange|EntryCompressFlag), uint64(1),
+	f.Add(uint64(2), uint64(3), EntryConfigChange|EntryCompressFlag, uint64(1),
 		uint64(0), uint64(0), uint64(0), []byte("cc-compressed"))
 	// Zero value entry.
 	f.Add(uint64(0), uint64(0), uint64(0), uint64(0),
 		uint64(0), uint64(0), uint64(0), []byte{})
 	// Max uint64 fields, small payload.
-	f.Add(uint64(math.MaxUint64), uint64(math.MaxUint64), uint64(EntryNormal), uint64(math.MaxUint64),
+	f.Add(uint64(math.MaxUint64), uint64(math.MaxUint64), EntryNormal, uint64(math.MaxUint64),
 		uint64(math.MaxUint64), uint64(math.MaxUint64), uint64(math.MaxUint64), []byte{0xFF})
 	// Session register sentinel.
-	f.Add(uint64(10), uint64(20), uint64(EntryNormal), uint64(0),
+	f.Add(uint64(10), uint64(20), EntryNormal, uint64(0),
 		uint64(12345), SessionSeriesIDForRegister, uint64(0), []byte{})
 	// Session unregister sentinel.
-	f.Add(uint64(10), uint64(21), uint64(EntryNormal), uint64(0),
+	f.Add(uint64(10), uint64(21), EntryNormal, uint64(0),
 		uint64(12345), SessionSeriesIDForUnregister, uint64(0), []byte{})
 
 	f.Fuzz(func(t *testing.T, term, index, typ, key, clientID, seriesID, respondedTo uint64, cmd []byte) {
@@ -135,13 +135,13 @@ func FuzzEntryRoundTrip(f *testing.F) {
 // FuzzMessageRoundTrip verifies that Message marshal/unmarshal round-trips
 // preserve all fields including embedded entries.
 func FuzzMessageRoundTrip(f *testing.F) {
-	f.Add(uint64(Replicate), uint64(1), uint64(2), uint64(100), uint64(1),
+	f.Add(Replicate, uint64(1), uint64(2), uint64(100), uint64(1),
 		uint64(5), uint64(4), uint64(10), uint64(9), true, uint64(0),
 		[]byte("entry-cmd"))
-	f.Add(uint64(Heartbeat), uint64(1), uint64(2), uint64(100), uint64(1),
+	f.Add(Heartbeat, uint64(1), uint64(2), uint64(100), uint64(1),
 		uint64(5), uint64(0), uint64(0), uint64(9), false, uint64(0),
 		[]byte{})
-	f.Add(uint64(RequestVote), uint64(3), uint64(1), uint64(200), uint64(3),
+	f.Add(RequestVote, uint64(3), uint64(1), uint64(200), uint64(3),
 		uint64(10), uint64(9), uint64(50), uint64(0), false, uint64(50),
 		[]byte("vote-data"))
 	f.Add(uint64(0), uint64(0), uint64(0), uint64(0), uint64(0),
@@ -257,22 +257,22 @@ func FuzzMessageRoundTrip(f *testing.F) {
 // FuzzMessageBatchRoundTrip verifies that MessageBatch marshal/unmarshal
 // round-trips preserve the batch count and message contents.
 func FuzzMessageBatchRoundTrip(f *testing.F) {
-	f.Add(uint64(WireVersion), uint64(42), "127.0.0.1:9000",
-		uint64(Heartbeat), uint64(1), uint64(2), []byte("batch-cmd"))
-	f.Add(uint64(WireVersion), uint64(0), "node-1:5000",
-		uint64(Replicate), uint64(3), uint64(4), []byte{})
+	f.Add(WireVersion, uint64(42), "127.0.0.1:9000",
+		Heartbeat, uint64(1), uint64(2), []byte("batch-cmd"))
+	f.Add(WireVersion, uint64(0), "node-1:5000",
+		Replicate, uint64(3), uint64(4), []byte{})
 	f.Add(uint64(0), uint64(0), "",
 		uint64(0), uint64(0), uint64(0), []byte{})
-	f.Add(uint64(WireVersion), uint64(math.MaxUint64), "a",
-		uint64(RateLimit), uint64(math.MaxUint64), uint64(math.MaxUint64), []byte{0xFF})
+	f.Add(WireVersion, uint64(math.MaxUint64), "a",
+		RateLimit, uint64(math.MaxUint64), uint64(math.MaxUint64), []byte{0xFF})
 
-	f.Fuzz(func(t *testing.T, binVer, deploymentID uint64, srcAddr string,
+	f.Fuzz(func(t *testing.T, _, deploymentID uint64, srcAddr string,
 		msgType, from, to uint64, entryCmd []byte) {
 
 		// The decoder accepts exactly the current wire version (no
 		// negotiation, no legacy decode path, and pinned at 1 pre-release),
 		// so only WireVersion round-trips.
-		binVer = WireVersion
+		binVer := WireVersion
 		// Clamp message type to valid range.
 		if msgType > maxMessageType {
 			msgType = msgType % (maxMessageType + 1)
@@ -360,16 +360,16 @@ func FuzzMessageBatchRoundTrip(f *testing.F) {
 func FuzzSnapshotRoundTrip(f *testing.F) {
 	f.Add(uint64(100), uint64(1), uint64(500), uint64(10),
 		uint64(42), "/tmp/snap-001", uint64(1024),
-		[]byte{0xDE, 0xAD}, uint64(RegularStateMachine), false, uint64(0), false, uint64(0))
+		[]byte{0xDE, 0xAD}, RegularStateMachine, false, uint64(0), false, uint64(0))
 	f.Add(uint64(200), uint64(2), uint64(1000), uint64(20),
 		uint64(0), "", uint64(0),
-		[]byte{}, uint64(OnDiskStateMachine), true, uint64(999), true, uint64(5))
+		[]byte{}, OnDiskStateMachine, true, uint64(999), true, uint64(5))
 	f.Add(uint64(0), uint64(0), uint64(0), uint64(0),
 		uint64(0), "", uint64(0),
 		[]byte{}, uint64(0), false, uint64(0), false, uint64(0))
 	f.Add(uint64(math.MaxUint64), uint64(math.MaxUint64), uint64(math.MaxUint64), uint64(math.MaxUint64),
 		uint64(math.MaxUint64), "/a", uint64(1),
-		[]byte{0xFF}, uint64(ConcurrentStateMachine), true, uint64(math.MaxUint64), true, uint64(math.MaxUint64))
+		[]byte{0xFF}, ConcurrentStateMachine, true, uint64(math.MaxUint64), true, uint64(math.MaxUint64))
 
 	// Four unnamed parameters keep the positional seed corpus in testdata/fuzz/FuzzSnapshotRoundTrip parsing.
 	f.Fuzz(func(t *testing.T, shardID, replicaID, index, term,
@@ -532,12 +532,12 @@ func FuzzSnapshotUnmarshalCrash(f *testing.F) {
 // FuzzConfigChangeRoundTrip verifies that ConfigChange marshal/unmarshal
 // round-trips preserve all fields.
 func FuzzConfigChangeRoundTrip(f *testing.F) {
-	f.Add(uint64(1), uint64(AddNode), uint64(100), "127.0.0.1:9000", true)
-	f.Add(uint64(2), uint64(RemoveNode), uint64(200), "", false)
-	f.Add(uint64(3), uint64(AddNonVoting), uint64(300), "observer:5000", true)
-	f.Add(uint64(4), uint64(AddWitness), uint64(400), "witness:6000", false)
+	f.Add(uint64(1), AddNode, uint64(100), "127.0.0.1:9000", true)
+	f.Add(uint64(2), RemoveNode, uint64(200), "", false)
+	f.Add(uint64(3), AddNonVoting, uint64(300), "observer:5000", true)
+	f.Add(uint64(4), AddWitness, uint64(400), "witness:6000", false)
 	f.Add(uint64(0), uint64(0), uint64(0), "", false)
-	f.Add(uint64(math.MaxUint64), uint64(AddWitness), uint64(math.MaxUint64), "x", true)
+	f.Add(uint64(math.MaxUint64), AddWitness, uint64(math.MaxUint64), "x", true)
 
 	f.Fuzz(func(t *testing.T, ccID, ccType, replicaID uint64, addr string, initialize bool) {
 		// Clamp config change type to valid range.

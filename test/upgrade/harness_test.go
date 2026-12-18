@@ -611,6 +611,9 @@ func (h *harness) holdRaftAddr(r *replica, what string) net.PacketConn {
 	if err != nil {
 		h.fatalf("%s: bind replica %d's raft address %s before its isolated start: %v", what, r.id+1, r.spec.RaftAddr, err)
 	}
+	// A fatal error before assertIsolated runs must not leave the address
+	// bound until the process exits; closing it twice is harmless.
+	h.t.Cleanup(func() { _ = pc.Close() })
 	return pc
 }
 

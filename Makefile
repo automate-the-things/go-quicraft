@@ -460,12 +460,15 @@ ci-integration:
 #
 # NETFAULT_PKGS lists every package with a quicraft_netfault test. Packages run
 # whole (no -run filter); the recipe fails if a tagged package is missing here.
-NETFAULT_PKGS := $(INT_TEST_DIR)/e2e/... $(INT_TEST_DIR)/host/...
+# The transport's netfault tests are untagged files that switch on the tagged
+# netfault_on.go, so the check scans NETFAULT_SRC_DIRS for any tagged file.
+NETFAULT_SRC_DIRS := ./pkg/internal/transport
+NETFAULT_PKGS := $(INT_TEST_DIR)/e2e/... $(INT_TEST_DIR)/host/... ./pkg/internal/transport/...
 
 .PHONY: ci-netfault
 ci-netfault:
 	@missing=""; \
-	for d in $$(grep -rl --include='*_test.go' '^//go:build.*quicraft_netfault' $(INT_TEST_DIR) | xargs -r -n1 dirname | sort -u); do \
+	for d in $$( { grep -rl --include='*_test.go' '^//go:build.*quicraft_netfault' $(INT_TEST_DIR); grep -rl --include='*.go' '^//go:build.*quicraft_netfault' $(NETFAULT_SRC_DIRS); } | xargs -r -n1 dirname | sort -u); do \
 		case " $(NETFAULT_PKGS) $(FAULT_LIN_PKGS) " in *" $$d/... "*) ;; *) missing="$$missing $$d" ;; esac; \
 	done; \
 	if [ -n "$$missing" ]; then \

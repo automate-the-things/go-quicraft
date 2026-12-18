@@ -161,7 +161,7 @@ func TestRestart_ProposalKeysDoNotCollideAcrossIncarnations(t *testing.T) {
 		mu        sync.Mutex
 		falseAcks []string
 		accepted  int
-		firstAt   uint64 = ^uint64(0)
+		firstAt   = ^uint64(0)
 		inFlight  atomic.Int64
 		wg        sync.WaitGroup
 		stop      = make(chan struct{}) // closed to stop the proposers early
