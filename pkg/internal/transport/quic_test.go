@@ -1771,6 +1771,164 @@ func TestSend_DataQueueFull(t *testing.T) {
 	// Should not panic even if the queue is full.
 }
 
+// TestEnqueue_FullQueueReportsNotQueued fills a data send queue that cannot
+// drain and checks that enqueue then reports the message as not queued while
+// the transport runs: the netfault reorder count is taken only for messages
+// that entered the queue.
+func TestEnqueue_FullQueueReportsNotQueued(t *testing.T) {
+	handler := newTestHandler()
+	reg := registry.NewRegistry()
+	reg.Register(1, 2, "127.0.0.1:1")
+	tr, err := NewQUICTransport(Config{
+		ListenAddress: ":0",
+		DeploymentID:  42,
+		MTLSConfig:    testMTLSConfig(t),
+	}, handler, reg)
+	if err != nil {
+		t.Fatalf("NewQUICTransport failed: %v", err)
+	}
+	if err := tr.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer tr.Stop()
+
+	msg := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2}
+	for i := 0; i < 4*defaultSendQueueLen; i++ {
+		running, queued := tr.enqueue("127.0.0.1:1", msg, false)
+		if !running {
+			t.Fatalf("enqueue %d reported the transport stopped", i)
+		}
+		if !queued {
+			return
+		}
+	}
+	t.Fatalf("enqueue reported all %d messages queued on a queue of %d that cannot drain", 4*defaultSendQueueLen, defaultSendQueueLen)
+}
+
+// TestNetFaultDeliver_SettlesEveryHeldCopy checks that netFaultDeliver
+// settles each delayed copy of a message once its timer fires, and settles
+// nothing for copies it enqueues at once: the injector registered the held
+// copies when it decided them, and a test waits for them to settle.
+func TestNetFaultDeliver_SettlesEveryHeldCopy(t *testing.T) {
+	handler := newTestHandler()
+	reg := registry.NewRegistry()
+	reg.Register(1, 2, "127.0.0.1:1")
+	tr, err := NewQUICTransport(Config{
+		ListenAddress: ":0",
+		DeploymentID:  42,
+		MTLSConfig:    testMTLSConfig(t),
+	}, handler, reg)
+	if err != nil {
+		t.Fatalf("NewQUICTransport failed: %v", err)
+	}
+	if err := tr.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer tr.Stop()
+
+	var settled atomic.Int64
+	prev := netFaultSettleCopy
+	netFaultSettleCopy = func() { settled.Add(1) }
+	t.Cleanup(func() { netFaultSettleCopy = prev })
+
+	msg := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2}
+	if !tr.netFaultDeliver("127.0.0.1:1", msg, netFaultAction{Duplicates: 2, Seq: 1}, false) {
+		t.Fatal("netFaultDeliver reported the transport stopped")
+	}
+	if got := settled.Load(); got != 0 {
+		t.Fatalf("an undelayed message with two duplicates settled %d copies, want 0", got)
+	}
+
+	if !tr.netFaultDeliver("127.0.0.1:1", msg, netFaultAction{Delay: time.Millisecond, Duplicates: 2, Seq: 2}, false) {
+		t.Fatal("netFaultDeliver reported the transport stopped")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for settled.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	// Give a copy settled twice time to show.
+	time.Sleep(100 * time.Millisecond)
+	if got := settled.Load(); got != 3 {
+		t.Fatalf("a delayed message with two duplicates settled %d copies, want 3", got)
+	}
+}
+
+// TestNetFaultObserver_ReportsEachReceivedMessage checks that the receiving
+// side reports every message of a batch it hands to the handler, except
+// heartbeats, under the key its sender registered, and that the handler
+// still receives the whole batch.
+func TestNetFaultObserver_ReportsEachReceivedMessage(t *testing.T) {
+	type report struct{ from, to, key uint64 }
+	var mu sync.Mutex
+	var reports []report
+	prev := netFaultReceive
+	netFaultReceive = func(from, to, key uint64) {
+		mu.Lock()
+		reports = append(reports, report{from, to, key})
+		mu.Unlock()
+	}
+	t.Cleanup(func() { netFaultReceive = prev })
+
+	handler := newTestHandler()
+	obs := netFaultObserver{MessageHandler: handler}
+	replicate := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 3, LogIndex: 7}
+	heartbeat := proto.Message{Type: proto.Heartbeat, ShardID: 1, From: 1, To: 2, Term: 3}
+	vote := proto.Message{Type: proto.RequestVote, ShardID: 1, From: 3, To: 2, Term: 4}
+	batch := proto.MessageBatch{Requests: []proto.Message{replicate, heartbeat, vote}}
+	if err := obs.HandleMessage(batch, PeerAuth{}); err != nil {
+		t.Fatalf("HandleMessage: %v", err)
+	}
+	if got := handler.getBatches(); len(got) != 1 || len(got[0].Requests) != 3 {
+		t.Fatalf("the handler received %d batches, want the one batch of 3 messages", len(got))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []report{
+		{1, 2, netFaultKey(&replicate)},
+		{3, 2, netFaultKey(&vote)},
+	}
+	if len(reports) != len(want) {
+		t.Fatalf("the observer reported %+v, want %+v", reports, want)
+	}
+	for i := range want {
+		if reports[i] != want[i] {
+			t.Fatalf("report %d = %+v, want %+v", i, reports[i], want[i])
+		}
+	}
+}
+
+// TestNetFaultKey_IdentifiesContent checks that the key a message is matched
+// by at the receiver depends on what the wire carries and on nothing else.
+func TestNetFaultKey_IdentifiesContent(t *testing.T) {
+	base := proto.Message{
+		Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 3, LogTerm: 2, LogIndex: 7, Commit: 6,
+		Entries: []proto.Entry{{Index: 8, Term: 3, Cmd: []byte("a")}},
+	}
+	k := netFaultKey(&base)
+	same := base
+	same.Entries = []proto.Entry{{Index: 8, Term: 3, Cmd: []byte("a")}}
+	same.Origin = 1
+	if got := netFaultKey(&same); got != k {
+		t.Fatalf("an equal message keyed %d, want %d", got, k)
+	}
+	for name, mutate := range map[string]func(*proto.Message){
+		"term":     func(m *proto.Message) { m.Term++ },
+		"index":    func(m *proto.Message) { m.LogIndex++ },
+		"commit":   func(m *proto.Message) { m.Commit++ },
+		"reject":   func(m *proto.Message) { m.Reject = true },
+		"entry":    func(m *proto.Message) { m.Entries = []proto.Entry{{Index: 8, Term: 3, Cmd: []byte("b")}} },
+		"entries":  func(m *proto.Message) { m.Entries = nil },
+		"from":     func(m *proto.Message) { m.From = 3 },
+		"snapshot": func(m *proto.Message) { m.Snapshot.Index = 5 },
+	} {
+		m := base
+		mutate(&m)
+		if netFaultKey(&m) == k {
+			t.Errorf("a message differing in %s keyed the same as the original", name)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Stop edge cases (quic.go:384)
 // ---------------------------------------------------------------------------
