@@ -218,7 +218,7 @@ anything encrypted under the discarded one is unreadable.
 // One barrier for every shard on this host (the usual case):
 host, _ := quicraft.NewHost(cfg, quicraft.WithBarrier(barrier))
 
-// Per-shard barriers, for multi-tenant key isolation:
+// Per-shard barriers, for per-tenant snapshot keys (and log keys on a multiplexing LogDB):
 host, _ := quicraft.NewHost(cfg, quicraft.WithShardBarriers(func(shardID uint64) quicraft.Barrier {
     if b, ok := barriers[shardID]; ok {
         return b
@@ -227,10 +227,15 @@ host, _ := quicraft.NewHost(cfg, quicraft.WithShardBarriers(func(shardID uint64)
 }))
 ```
 
-`WithShardBarriers` is independent of the host-wide choice. Combined with
-`WithoutEncryption`, a shard with its own barrier is still encrypted under it,
-snapshots and log alike when the LogDB routes it there, and a shard the resolver
-returns `nil` for is stored in plaintext. With neither host-wide option, a `nil`
+`WithShardBarriers` is independent of the host-wide choice. A shard with its own
+barrier has its snapshots encrypted under it. Its log records are under that
+barrier only on a multiplexing LogDB supplied through `WithLogDB` that keeps a
+log per barrier: the default write-ahead log writes every shard's log through the
+`WithBarrier` barrier, and with no `WithBarrier` it is refused for per-shard
+barriers. Combined with `WithoutEncryption`, a shard the resolver returns `nil`
+for gets no barrier from the host: its snapshots are plaintext, and so are its
+log records on the default write-ahead log, while a supplied LogDB keeps them as
+that store does. With neither host-wide option, a `nil`
 fails `StartShard` with `ErrShardBarrierUnresolved`. A resolved barrier that is
 sealed fails `StartShard` with `ErrBarrierSealed`.
 
