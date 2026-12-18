@@ -628,6 +628,30 @@ func TestDecodesPrevious(t *testing.T) {
 	checkOld(t, b)
 }
 `
+	// aliasHandsTOffReadsKept decodes the kept bytes in a test that hands a
+	// local alias of its t to another package's function, which starts a
+	// subtest that skips: the test is not a leaf.
+	aliasHandsTOffReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	tt := t
+	extharness.Start(tt, b)
+}
+`
 	// localMethodReadsKept decodes the kept bytes in a test that hands its t
 	// to a method of a type the package declares, whose receiver is read
 	// from the source: the method starts no subtest, so the test is a leaf.
@@ -1184,6 +1208,8 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, sameNameMethodReadsKept},
 		{"kept copy decoded beside a local helper handing t to another package is refused",
 			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, helperHandsTOffReadsKept},
+		{"kept copy decoded beside a local alias of t handed to another package is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, aliasHandsTOffReadsKept},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := released(t)
