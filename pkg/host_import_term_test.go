@@ -3,12 +3,15 @@ package quicraft
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"reflect"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -419,6 +422,215 @@ func TestOnSnapshotCompleted_RecoverCompletesConfirmedReads(t *testing.T) {
 	if got := ns.lastApplied.Load(); got != 46 {
 		t.Fatalf("lastApplied = %d after a failed recover, want 46 kept", got)
 	}
+}
+
+// TestOnSnapshotCompleted_RecoverDoesNotLowerRacingApply: the snapshot pool
+// wakes the step worker before it reports a recover, so OnApplied can advance
+// the applied index past the snapshot while the recover callback runs. The
+// recover compares and stores under pendingReadsMu: an apply that lands while
+// the callback waits for the lock is never overwritten by the older snapshot
+// index.
+func TestOnSnapshotCompleted_RecoverDoesNotLowerRacingApply(t *testing.T) {
+	h, err := NewHost(testHostConfig(t), WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc,
+		testShardConfig(1, 1)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	waitForLeader(t, h, 1)
+	ns := testLoadNode(h, 1)
+	ns.lastApplied.Store(3)
+
+	cb := &hostEngineCallback{h: h}
+	// Hold the lock OnApplied stores under, so the recover reaches it with
+	// the applied index still below the snapshot, then apply past the
+	// snapshot before releasing it. The apply is made only once the
+	// recover is seen waiting on the lock, never after a guessed delay.
+	// The lock is released on every exit path, before the deferred
+	// Host.Close, whose teardown takes the same lock.
+	ns.pendingReadsMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			ns.pendingReadsMu.Unlock()
+		}
+	}()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cb.OnSnapshotCompleted(1, 46, engine.SnapshotRecover, nil)
+	}()
+	waitErr := waitForGoroutineBlockedOnMutex(10*time.Second, "hostEngineCallback).OnSnapshotCompleted",
+		"hostEngineCallback).completeAppliedReads")
+	if waitErr == nil {
+		ns.lastApplied.Store(50)
+	}
+	locked = false
+	ns.pendingReadsMu.Unlock()
+	<-done
+	if waitErr != nil {
+		t.Fatal(waitErr)
+	}
+
+	if got := ns.lastApplied.Load(); got != 50 {
+		t.Fatalf("lastApplied = %d after recovering snapshot 46 under an apply at 50, "+
+			"want 50 kept: the recover moved the applied index backward", got)
+	}
+}
+
+// runbookDrainedBoundary is the export runbook's step 2.2 (docs/multi-group-host,
+// "Quorum loss"): it reads DiagRaftState, DiagShardGates and ShardInfo until
+// the known committed index is the index handed to the apply pipeline and the
+// applied index, with no apply in flight, and returns that boundary.
+func runbookDrainedBoundary(t *testing.T, h *Host, shardID uint64) uint64 {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		rs, err := h.DiagRaftState(shardID)
+		if err != nil {
+			t.Fatalf("DiagRaftState: %v", err)
+		}
+		gates, err := h.DiagShardGates(shardID)
+		if err != nil {
+			t.Fatalf("DiagShardGates: %v", err)
+		}
+		info, err := h.ShardInfo(shardID)
+		if err != nil {
+			t.Fatalf("ShardInfo: %v", err)
+		}
+		if rs.Committed != 0 && rs.Committed == rs.Processed &&
+			info.LastApplied == rs.Committed && gates.ApplyInFlight == 0 {
+			return rs.Committed
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("apply pipeline not drained after 10s: committed %d, processed %d, "+
+				"applied %d, applies in flight %d", rs.Committed, rs.Processed, info.LastApplied,
+				gates.ApplyInFlight)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestExportRunbook_ArtifactHeaderIndexCoversTheDrainedCommittedBoundary
+// proves the export check of the quorum-loss runbook: the boundary is the
+// replica's committed index once the apply pipeline has drained to it, and the
+// artifact's own header records an index covering it, read at bytes 12 to 19
+// after the "QRSNAP01" magic as the runbook reads it. It holds also when
+// SyncRequestSnapshot saved nothing and returned 0, which is why the runbook
+// reads the header rather than the returned index or ShardInfo.
+func TestExportRunbook_ArtifactHeaderIndexCoversTheDrainedCommittedBoundary(t *testing.T) {
+	const shardID = 1
+	h, err := NewHost(testHostConfig(t), WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, kv.NewMemoryCreateFunc(),
+		testShardConfig(shardID, 1)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	waitForLeader(t, h, shardID)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for i := range 8 {
+		cmd, err := kv.EncodePut([]byte(fmt.Sprintf("runbook-%02d", i)), []byte("committed"))
+		if err != nil {
+			t.Fatalf("EncodePut: %v", err)
+		}
+		if _, err := h.SyncPropose(ctx, shardID, cmd); err != nil {
+			t.Fatalf("SyncPropose %d: %v", i, err)
+		}
+	}
+	boundary := runbookDrainedBoundary(t, h, shardID)
+
+	for attempt := range 2 {
+		if _, err := h.SyncRequestSnapshot(ctx, shardID, SnapshotOption{}); err != nil {
+			t.Fatalf("SyncRequestSnapshot (attempt %d): %v", attempt, err)
+		}
+		var buf bytes.Buffer
+		if err := h.ExportSnapshot(ctx, shardID, &buf); err != nil {
+			t.Fatalf("ExportSnapshot (attempt %d): %v", attempt, err)
+		}
+		if after := runbookDrainedBoundary(t, h, shardID); after != boundary {
+			t.Fatalf("committed boundary moved from %d to %d during the export", boundary, after)
+		}
+		raw := buf.Bytes()
+		if len(raw) < 20 || string(raw[:8]) != "QRSNAP01" {
+			t.Fatalf("artifact does not begin with the documented magic and index")
+		}
+		index := binary.LittleEndian.Uint64(raw[12:20])
+		hdr, _, err := readSnapshotArtifactHeader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("readSnapshotArtifactHeader: %v", err)
+		}
+		if index != hdr.Index {
+			t.Fatalf("index at bytes 12-19 = %d, header Index = %d: the documented layout is wrong",
+				index, hdr.Index)
+		}
+		if index < boundary {
+			t.Fatalf("artifact header index %d does not cover the drained committed boundary %d",
+				index, boundary)
+		}
+	}
+}
+
+// waitForGoroutineBlockedOnMutex returns once a goroutine whose stack holds
+// every one of frames is waiting in sync.Mutex.Lock, read from the runtime's
+// goroutine dump: the ordering a test needs is that the goroutine has reached
+// the lock the test holds, and the dump shows exactly that, where a sleep only
+// guesses it. It returns an error if no such goroutine appears within
+// timeout, and never fails the test itself: a caller holding the lock
+// releases it before reporting the failure.
+func waitForGoroutineBlockedOnMutex(timeout time.Duration, frames ...string) error {
+	buf := make([]byte, 1<<20)
+	deadline := time.Now().Add(timeout)
+	for {
+		n := runtime.Stack(buf, true)
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+			if !strings.Contains(g, "sync.(*Mutex).Lock") {
+				continue
+			}
+			found := true
+			for _, f := range frames {
+				if !strings.Contains(g, f) {
+					found = false
+					break
+				}
+			}
+			if found {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("no goroutine in %v is waiting on a mutex after %v", frames, timeout)
+		}
+		runtime.Gosched()
+	}
+}
+
+// TestWaitForGoroutineBlockedOnMutex_TimeoutReturnsWithoutFailing: the wait
+// reports a goroutine that never blocks as an error and leaves the test
+// running, so a caller holding the lock releases it before it fails. A wait
+// that failed the test itself would exit the test goroutine with the lock
+// held, and the deferred Host.Close would then hang on it.
+func TestWaitForGoroutineBlockedOnMutex_TimeoutReturnsWithoutFailing(t *testing.T) {
+	var mu sync.Mutex
+	mu.Lock()
+	err := waitForGoroutineBlockedOnMutex(20*time.Millisecond, "no-such-frame-in-any-goroutine")
+	mu.Unlock()
+	if err == nil {
+		t.Fatal("wait for a frame no goroutine has returned nil, want a timeout error")
+	}
+	if t.Failed() {
+		t.Fatal("the wait failed the test itself: a caller holding a lock cannot release it first")
+	}
+	if !mu.TryLock() {
+		t.Fatal("the lock held across the wait is still held after its release")
+	}
+	mu.Unlock()
 }
 
 // errImportTermCrash is what importCrashLogDB returns for a write the process
