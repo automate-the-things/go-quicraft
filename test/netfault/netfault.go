@@ -62,7 +62,6 @@ package netfault
 
 import (
 	"fmt"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -144,57 +143,65 @@ type linkPlan struct {
 }
 
 // deliveryOrder records the order in which a link's receiver took its
-// messages. The sender registers each message's send position under its
-// content key (sent); the receiver reports the key of each message it takes
-// (received). Only the first reception of a registered message counts: it
-// takes the lowest send position still waiting under that key, so a later
-// copy of a message already received matches nothing, and distinct messages
-// with equal content are taken in send order, which can hide but never invent
-// an inversion. An inversion is a first reception whose send position is
-// below the highest one received before it.
+// messages. The sender registers each message under its content key with the
+// send position Decide gave it (sent); the receiver reports the key of each
+// message it takes (received). The key is the only thing the receiver can
+// name a message by, so a reception is attributed to a send position only
+// when its key names exactly one registered message: then the reception is
+// that message or a duplicate of it, and only its first delivery is judged.
+// A key registered for two distinct messages (equal content) cannot tell a
+// duplicate of the first from the second, so none of its receptions is
+// judged: that can hide an inversion but never invents one. An inversion is a
+// judged first delivery whose send position is below the highest judged
+// before it.
 type deliveryOrder struct {
 	mu         sync.Mutex
-	waiting    map[uint64][]uint64
+	byKey      map[uint64]*sentMessage
 	high       uint64
 	inversions uint64
 }
 
+// sentMessage is the one message registered under a content key: its send
+// position, whether a second message registered under the same key made the
+// key ambiguous, and whether its first delivery was already judged.
+type sentMessage struct {
+	seq       uint64
+	ambiguous bool
+	delivered bool
+}
+
 // sent registers that the message at send position seq, with content key key,
-// is on its way. Concurrent senders on one link may register out of order, so
-// each key's positions are kept sorted.
+// is on its way. A second registration under one key marks it ambiguous.
 func (o *deliveryOrder) sent(key, seq uint64) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.waiting == nil {
-		o.waiting = make(map[uint64][]uint64)
+	if o.byKey == nil {
+		o.byKey = make(map[uint64]*sentMessage)
 	}
-	q := o.waiting[key]
-	i := sort.Search(len(q), func(i int) bool { return q[i] > seq })
-	q = append(q, 0)
-	copy(q[i+1:], q[i:])
-	q[i] = seq
-	o.waiting[key] = q
+	if m, ok := o.byKey[key]; ok {
+		m.ambiguous = true
+		return
+	}
+	o.byKey[key] = &sentMessage{seq: seq}
 }
 
-// received records that the receiver took a message with content key key.
+// received records that the receiver took a message with content key key. It
+// judges the first delivery of the one message registered under key; a later
+// delivery (a duplicate), an ambiguous key and an unregistered key are
+// ignored.
 func (o *deliveryOrder) received(key uint64) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	q := o.waiting[key]
-	if len(q) == 0 {
+	m, ok := o.byKey[key]
+	if !ok || m.ambiguous || m.delivered {
 		return
 	}
-	seq := q[0]
-	if len(q) == 1 {
-		delete(o.waiting, key)
-	} else {
-		o.waiting[key] = q[1:]
-	}
-	if seq < o.high {
+	m.delivered = true
+	if m.seq < o.high {
 		o.inversions++
 		return
 	}
-	o.high = seq
+	o.high = m.seq
 }
 
 var (
@@ -464,9 +471,10 @@ func Sent(from, to, key, seq uint64) {
 }
 
 // Received records that the receiver of the link from->to took a message
-// whose content keys to key. Only the first reception of a registered message
-// counts toward Inversions; a reception that matches no registered message (a
-// later copy, a message sent without a plan) is ignored.
+// whose content keys to key. Only the first reception of the one message
+// registered under key counts toward Inversions; a later copy of it, a key
+// registered for two distinct messages (which cannot tell a duplicate of the
+// first from the second) and a key nothing registered are ignored.
 func Received(from, to, key uint64) {
 	if p := planOf(from, to); p != nil {
 		p.order.received(key)
