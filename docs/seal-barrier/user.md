@@ -350,10 +350,15 @@ but only from a `Rotate` whose starting epoch was established independently of
 the blob: by `Initialize`, or by an `Unseal` of the state in hand with no
 `SetSealedRootKey` since. `SetSealedRootKey` on an unsealed barrier (a live
 reload) adopts the blob's epoch without verifying its `StateMAC`, which only
-`Unseal` checks, and `Rotate` rotates from that epoch and restamps the state
-with a valid MAC. After a live reload, `Seal` and `Unseal` the barrier before
-raising the record again, or an edited epoch can push the floor past the
-genuine state, which the next restart then refuses.
+`Unseal` checks, and any `Rotate` before the next `Seal`, the host's scheduled
+or threshold rotation included, rotates from that epoch and restamps the state
+with a valid MAC that a later `Unseal` accepts, so an edited epoch can push the
+floor past the genuine state, which the next restart then refuses. Never load a
+blob into an unsealed barrier: quiesce the shards it serves, `Seal` it, then
+`SetSealedRootKey` and `Unseal`, and resume the shards, or raise the record
+again, only once that `Unseal` succeeds; one that fails leaves the barrier
+sealed. `TestSealBeforeReloadVerifiesTheBlob` in
+`pkg/seal/barrier_live_reload_floor_test.go` pins that order.
 The return value of your own `Rotate` call is the only epoch the code hands
 you for this. The host also rotates the `WithBarrier` barrier itself, at the
 invocation threshold and on `KeyRotationInterval`, and returns that epoch to no
@@ -399,8 +404,8 @@ Or let the host do it on a schedule with `HostConfig.KeyRotationInterval` (24h
 is a reasonable production value; 0 means no scheduled rotation).
 Invocation-threshold rotation runs regardless whenever a barrier is configured.
 With `MinEpoch` set, prefer your own `Rotate` calls: the host returns the epoch
-of a rotation it starts to no caller, and a `Rotate` after a live
-`SetSealedRootKey` is not a source for the floor (see [Set `MinEpoch`](#set-minepoch)).
+of a rotation it starts to no caller, and never load a blob into an unsealed
+barrier: seal it first and resume only after `Unseal` succeeds (see [Set `MinEpoch`](#set-minepoch)).
 
 Rotation does not re-encrypt existing data. Old segments and snapshots keep
 their epoch's DEK until compaction deletes them.
