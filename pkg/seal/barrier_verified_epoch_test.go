@@ -345,3 +345,58 @@ func TestBarrier_SetSealedRootKey_UnsealedRefusesUnauthenticatedReload(t *testin
 		t.Fatalf("SetSealedRootKey(authentic) on an unsealed barrier failed: %v", err)
 	}
 }
+
+
+// TestBarrier_SetSealedRootKey_UnsealedForgedGenerationDoesNotSupersede
+// verifies that the live-reload MAC check runs before the load-generation
+// fence (#1679): a blob claiming a higher generation without an authentic
+// StateMAC is refused and leaves the barrier usable, while an authentic blob
+// of a higher generation still supersedes it.
+func TestBarrier_SetSealedRootKey_UnsealedForgedGenerationDoesNotSupersede(t *testing.T) {
+	s := testStrategy(t)
+	defer s.Close()
+	blob := sealedBlobForVerifiedEpochTest(t, s)
+
+	b := MustNewBarrier(verifiedEpochCountingOffConfig(&verifiedEpochRecorder{}))
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal failed: %v", err)
+	}
+	current := b.SealedRootKeyData()
+	if current.LoadGeneration == 0 {
+		t.Fatal("Unseal claimed no load generation; the fence would not be exercised")
+	}
+
+	forged := cloneSealedRootKey(current)
+	forged.LoadGeneration = current.LoadGeneration + 1
+	if err := b.SetSealedRootKey(forged); !errors.Is(err, ErrSealedStateUnauthenticated) {
+		t.Fatalf("SetSealedRootKey(forged higher generation) = %v, want ErrSealedStateUnauthenticated", err)
+	}
+	if b.IsSuperseded() {
+		t.Fatal("an unauthenticated blob superseded the barrier")
+	}
+	if _, err := b.Encrypt(nil, []byte("still usable")); err != nil {
+		t.Fatalf("Encrypt after a refused forged reload failed: %v", err)
+	}
+	if _, err := b.Rotate(context.Background()); err != nil {
+		t.Fatalf("Rotate after a refused forged reload failed: %v", err)
+	}
+
+	authentic := cloneSealedRootKey(b.SealedRootKeyData())
+	authentic.LoadGeneration++
+	b.mu.Lock()
+	err := b.restampStateMACFromEnclaveLocked(context.Background(), authentic)
+	b.mu.Unlock()
+	if err != nil {
+		t.Fatalf("restamping the authentic blob failed: %v", err)
+	}
+	var superseded *SupersededError
+	if err := b.SetSealedRootKey(authentic); !errors.As(err, &superseded) {
+		t.Fatalf("SetSealedRootKey(authentic higher generation) = %v, want *SupersededError", err)
+	}
+	if !b.IsSuperseded() {
+		t.Fatal("an authentic higher generation did not supersede the barrier")
+	}
+}
