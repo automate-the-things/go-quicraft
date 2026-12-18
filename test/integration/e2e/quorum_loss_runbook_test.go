@@ -212,9 +212,16 @@ func runQuorumLossRunbook(t *testing.T, sc runbookScenario) {
 	// Step 2.1: isolate the exporter. Every other survivor's host is closed,
 	// which stops its transport, so nothing it sent or queued can reach the
 	// exporter afterwards; StopShard alone would leave that transport
-	// running. Its data stays on disk until step 6.
+	// running. Its data stays on disk until step 6. Just before each close,
+	// the end of the log it stored is kept for the comparison with L in 2.3.
+	var peersLast []uint64
 	for _, idx := range survivorIdx {
 		if idx != exporter {
+			lr, err := cluster.hosts[idx].LogRange(shardID)
+			if err != nil {
+				t.Fatalf("LogRange on survivor node[%d] before the close: %v", idx, err)
+			}
+			peersLast = append(peersLast, lr.LastIndex)
 			cluster.stopNode(idx)
 		}
 	}
@@ -301,12 +308,19 @@ func runQuorumLossRunbook(t *testing.T, sc runbookScenario) {
 	// Step 2.3: the boundary B is the exporter's known committed index once
 	// the apply pipeline has drained to it, held across the quiet window.
 	boundary := runbookDrainedBoundary(t, exportHost, shardID)
-	// B below K means the restart dropped a commit index the exporter knew:
-	// the runbook refuses and exports nothing.
-	if err := runbookFenceFloor(known, boundary); err != nil {
+	// B below K means the restart dropped a commit index the exporter knew.
+	// K is a floor only, so B is also compared with L, the end of every
+	// survivor's stored log: a commit index the fence dropped unstored leaves
+	// its entries there. Either way the runbook refuses and exports nothing.
+	exporterRange, err := exportHost.LogRange(shardID)
+	if err != nil {
+		t.Fatalf("LogRange on exporter node[%d] after the fence: %v", exporter, err)
+	}
+	if err := runbookBoundaryCheck(known, boundary, append([]uint64{exporterRange.LastIndex}, peersLast...)...); err != nil {
 		t.Fatalf("exporter node[%d]: %v", exporter, err)
 	}
-	t.Logf("boundary %d after the fence reaches K=%d known before it", boundary, known)
+	t.Logf("boundary %d after the fence reaches K=%d and the stored logs %d/%v",
+		boundary, known, exporterRange.LastIndex, peersLast)
 	if boundary < bestApplied {
 		t.Fatalf("applied boundary %d is below the index %d seen at selection", boundary, bestApplied)
 	}
@@ -329,7 +343,7 @@ func runQuorumLossRunbook(t *testing.T, sc runbookScenario) {
 	}
 	var artifact bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
-	err := exportHost.ExportSnapshot(ctx, shardID, &artifact)
+	err = exportHost.ExportSnapshot(ctx, shardID, &artifact)
 	cancel()
 	if err != nil {
 		t.Fatalf("ExportSnapshot on node[%d]: %v", exporter, err)
@@ -655,6 +669,136 @@ func TestE2E_QuorumLossRunbook_FenceFloor(t *testing.T) {
 			if loss.Known != tc.known || loss.Recovered != tc.recovered {
 				t.Fatalf("refusal names known=%d recovered=%d, want %d and %d",
 					loss.Known, loss.Recovered, tc.known, tc.recovered)
+			}
+		})
+	}
+}
+
+// runbookStoredLossError is the refusal of step 2.3 when the boundary after
+// the fence is below L, the end of a survivor's stored log.
+type runbookStoredLossError struct {
+	Boundary uint64
+	Stored   uint64
+}
+
+// Error implements error.
+func (e *runbookStoredLossError) Error() string {
+	return fmt.Sprintf("boundary %d is below the end %d of a survivor's stored log: "+
+		"the entries past it may be committed; export nothing and keep every survivor's data",
+		e.Boundary, e.Stored)
+}
+
+// runbookStoredFloor is the comparison of step 2.3 with the stored logs: L
+// is the highest LogRange LastIndex among the exporter, read after the
+// fence, and each other survivor, read just before 2.1 closed it. A
+// boundary below L is refused.
+func runbookStoredFloor(boundary uint64, lastIndexes ...uint64) error {
+	stored := uint64(0)
+	for _, last := range lastIndexes {
+		stored = max(stored, last)
+	}
+	if boundary < stored {
+		return &runbookStoredLossError{Boundary: boundary, Stored: stored}
+	}
+	return nil
+}
+
+// runbookBoundaryCheck is every refusal step 2.3 makes of a drained
+// boundary, in the runbook's order: B below K, then B below L.
+func runbookBoundaryCheck(known, boundary uint64, lastIndexes ...uint64) error {
+	if err := runbookFenceFloor(known, boundary); err != nil {
+		return err
+	}
+	return runbookStoredFloor(boundary, lastIndexes...)
+}
+
+// TestE2E_QuorumLossRunbook_UnpublishedCommitAdvance is the regression for a
+// commit advance the exporter's step worker learned but never published or
+// stored. The worker processes an update that raises the commit index from
+// 10 to 12 and enters its synchronous callbacks before handing the update to
+// the commit worker. No tick runs meanwhile, so the DiagRaftState copy, and
+// with it K, stays at 10. StopShard marks the incarnation unloaded, and the
+// commit worker drops the update unstored; the new incarnation recovers
+// commit index 10, so B is 10 and equals K. Entries 11 and 12 committed on
+// the quorum and survive in a stored log: the exporter's own when it had
+// appended them before learning they committed, or another survivor's when
+// it had not. Comparing B with K alone exports an artifact that ends at 10,
+// and step 6 then deletes the last surviving copy of 11 and 12. The runbook
+// must refuse.
+func TestE2E_QuorumLossRunbook_UnpublishedCommitAdvance(t *testing.T) {
+	const (
+		known    = uint64(10) // the frozen copy before the fence
+		learned  = uint64(12) // learned by the step worker, dropped by the fence
+		boundary = known      // recovered by the new incarnation
+	)
+	tests := []struct {
+		name string
+		// exporterLast is the exporter's LogRange LastIndex after the fence;
+		// peersLast are the other survivors' LastIndex read in 2.1.
+		exporterLast uint64
+		peersLast    []uint64
+	}{
+		{name: "entries stored on the exporter", exporterLast: learned},
+		{name: "entries stored only on another survivor", exporterLast: known, peersLast: []uint64{learned}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := runbookFenceFloor(known, boundary); err != nil {
+				t.Fatalf("setup: B=%d already below K=%d, the regression needs K to miss the advance", boundary, known)
+			}
+			err := runbookBoundaryCheck(known, boundary, append([]uint64{tc.exporterLast}, tc.peersLast...)...)
+			var loss *runbookStoredLossError
+			if !errors.As(err, &loss) {
+				t.Fatalf("boundary check with K=%d B=%d after an unpublished advance to %d = %v, "+
+					"want *runbookStoredLossError: the artifact would lack the committed entries past B",
+					known, boundary, learned, err)
+			}
+			if loss.Boundary != boundary || loss.Stored != learned {
+				t.Fatalf("refusal names boundary=%d stored=%d, want %d and %d",
+					loss.Boundary, loss.Stored, boundary, learned)
+			}
+		})
+	}
+}
+
+// TestE2E_QuorumLossRunbook_StoredLogFloor checks the comparison of step 2.3
+// with the stored logs: a boundary at or above every survivor's stored
+// LastIndex passes, and one below any of them is refused with a
+// *runbookStoredLossError naming B and L, whichever survivor holds L.
+func TestE2E_QuorumLossRunbook_StoredLogFloor(t *testing.T) {
+	tests := []struct {
+		name         string
+		known        uint64
+		boundary     uint64
+		exporterLast uint64
+		peersLast    []uint64
+		refused      bool
+		stored       uint64
+	}{
+		{name: "equal to every stored log", known: 10, boundary: 10, exporterLast: 10, peersLast: []uint64{10}},
+		{name: "peer stored less", known: 10, boundary: 10, exporterLast: 10, peersLast: []uint64{8}},
+		{name: "no other survivor", known: 10, boundary: 10, exporterLast: 10},
+		{name: "exporter stored past B", known: 10, boundary: 10, exporterLast: 11, refused: true, stored: 11},
+		{name: "peer stored past B", known: 10, boundary: 10, exporterLast: 10, peersLast: []uint64{9, 13}, refused: true, stored: 13},
+		{name: "above K below L", known: 10, boundary: 11, exporterLast: 11, peersLast: []uint64{12}, refused: true, stored: 12},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := runbookBoundaryCheck(tc.known, tc.boundary, append([]uint64{tc.exporterLast}, tc.peersLast...)...)
+			if !tc.refused {
+				if err != nil {
+					t.Fatalf("boundary check K=%d B=%d = %v, want nil", tc.known, tc.boundary, err)
+				}
+				return
+			}
+			var loss *runbookStoredLossError
+			if !errors.As(err, &loss) {
+				t.Fatalf("boundary check K=%d B=%d below L=%d = %v, want *runbookStoredLossError",
+					tc.known, tc.boundary, tc.stored, err)
+			}
+			if loss.Boundary != tc.boundary || loss.Stored != tc.stored {
+				t.Fatalf("refusal names boundary=%d stored=%d, want %d and %d",
+					loss.Boundary, loss.Stored, tc.boundary, tc.stored)
 			}
 		})
 	}
