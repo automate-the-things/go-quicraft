@@ -2469,14 +2469,6 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	if err != nil {
 		return err
 	}
-	// The stream's identity rides at the end of each chunk frame, so the
-	// receiver can report which stream it completed (integration builds
-	// only; see netFaultStampChunk).
-	var nfStream uint64
-	if netFaultEnabled {
-		nfStream = netFaultSnapshotStarted(first.From, first.ReplicaID)
-	}
-
 	// A snapshot is the whole state machine: it goes only over a connection
 	// to the replica it is for (see sendToTarget).
 	want, bound := t.wantFor(first.ShardID, first.ReplicaID)
@@ -2503,6 +2495,15 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 		return err
 	}
 	defer t.closeSnapshotStream(stream, first.ShardID, first.ReplicaID)
+	// The stream's identity rides at the end of each chunk frame, so the
+	// receiver can report which stream it completed (integration builds
+	// only; see netFaultStampChunk). It is taken only once the stream is
+	// open: a mark taken while the connection or the stream was still being
+	// had must not exclude a stream that opens and delivers after it.
+	var nfStream uint64
+	if netFaultEnabled {
+		nfStream = netFaultSnapshotStarted(first.From, first.ReplicaID)
+	}
 
 	// The whole stream is stamped with the shard's committed version as it
 	// stands now, so a switch committed mid-transfer cannot split it.
@@ -2705,12 +2706,6 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 	if err != nil {
 		return err
 	}
-	// See SendSnapshot.
-	var nfStream uint64
-	if netFaultEnabled {
-		nfStream = netFaultSnapshotStarted(meta.From, meta.ReplicaID)
-	}
-
 	// A snapshot is the whole state machine: it goes only over a connection
 	// to the replica it is for (see sendToTarget).
 	want, bound := t.wantFor(meta.ShardID, meta.ReplicaID)
@@ -2737,6 +2732,11 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 		return err
 	}
 	defer t.closeSnapshotStream(stream, meta.ShardID, meta.ReplicaID)
+	// Named once open; see SendSnapshot.
+	var nfStream uint64
+	if netFaultEnabled {
+		nfStream = netFaultSnapshotStarted(meta.From, meta.ReplicaID)
+	}
 
 	// Write snapshot header first.
 	if err := stream.SetWriteDeadline(time.Now().Add(snapshotChunkWriteDeadline)); err != nil {
