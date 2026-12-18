@@ -3063,11 +3063,14 @@ func (b *Barrier) verifyStateMACOf(rootKey []byte, s *SealedRootKey, op string) 
 	return ErrSealedStateUnauthenticated
 }
 
-// verifyStateMACWithActiveRootKeyLocked is verifyStateMACOf under the root key
-// an unsealed barrier holds in its enclave. The caller must hold b.mu (write
-// lock) and the barrier must be unsealed with key material (not no-encryption
-// mode).
-func (b *Barrier) verifyStateMACWithActiveRootKeyLocked(s *SealedRootKey, op string) error {
+// verifyLiveReloadLocked is verifyStateMACOf under the root key an UNSEALED
+// barrier holds in its enclave. It returns nil when the barrier is not unsealed
+// (its next Unseal performs the check) or is in no-encryption mode (it holds no
+// root key and its blob carries no MAC). The caller must hold b.mu (write lock).
+func (b *Barrier) verifyLiveReloadLocked(s *SealedRootKey, op string) error {
+	if b.state != barrierUnsealed || b.plaintextMode {
+		return nil
+	}
 	if b.rootKey == nil {
 		return ErrNoRootKeyAvailable
 	}
@@ -3375,10 +3378,8 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 	// floor without any root key having checked it. Authenticate it under the
 	// active root key first, exactly as Unseal does for a sealed barrier. A
 	// no-encryption barrier holds no root key and its blob carries no MAC.
-	if b.state == barrierUnsealed && !b.plaintextMode {
-		if err := b.verifyStateMACWithActiveRootKeyLocked(sealed, "set_sealed_root_key"); err != nil {
-			return err
-		}
+	if err := b.verifyLiveReloadLocked(sealed, "set_sealed_root_key"); err != nil {
+		return err
 	}
 
 	// Copy before retaining: b.salt would otherwise alias the caller's slice,
