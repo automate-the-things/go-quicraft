@@ -50,7 +50,9 @@
 package linearizability_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -65,6 +67,8 @@ import (
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/sm"
+	"github.com/jeremyhahn/go-quicraft/test/membership"
 	"github.com/jeremyhahn/go-quicraft/test/netfault"
 )
 
@@ -149,12 +153,13 @@ func requireInstalled(t *testing.T) {
 	}
 }
 
-// logInversions logs, for every directed link among replicas 1..n, how many
-// messages the receiver first received after a distinct one sent later on
-// that link, judged at the receiver and not from the send queue. Read it while
-// the plans stand, so the inversions fall within the fault window. A total of
-// zero is logged, not failed: that evidence assertion moved to #1629.
-func logInversions(t *testing.T, n uint64) {
+// requireInversions logs, for every directed link among replicas 1..n, how
+// many messages the receiver first received after a distinct one sent later
+// on that link, judged at the receiver against each send's own identity and
+// not from the send queue, and fails the case when the jittered links
+// reordered nothing. Read it while the plans stand, so the inversions fall
+// within the fault window.
+func requireInversions(t *testing.T, n uint64) {
 	t.Helper()
 	var total uint64
 	for from := uint64(1); from <= n; from++ {
@@ -167,7 +172,9 @@ func logInversions(t *testing.T, n uint64) {
 			total += inv
 		}
 	}
-	t.Logf("#1629: %d messages first received out of send order on links among replicas 1..%d", total, n)
+	if total == 0 {
+		t.Errorf("no message was first received out of send order on the jittered links among replicas 1..%d", n)
+	}
 }
 
 // linkFaultKind is what a case put on its links besides any partition.
@@ -240,13 +247,19 @@ func readShardApplied(c *testCluster, idx int, shardID uint64) (uint64, error) {
 
 // recoveryCounter records the snapshot recoveries of one replica's state
 // machine, the evidence that a snapshot-recovery case recovered from one.
-// Every recovery takes a start number when it begins; lastOK holds the
-// highest start number of a recovery that succeeded, so a case can tell a
+// Every recovery takes a start number when it begins; ok holds the start
+// number of each recovery that succeeded, so a case can tell a
 // recovery that began after a point (its start number is above started read
-// at that point) from one that began earlier and finished late.
+// at that point) from one that began earlier and finished late. Each
+// success also records the index of the snapshot it installed, so a case can
+// require a snapshot newer than the state the replica already held: a
+// recovery from an older snapshot is not evidence of a new transfer.
 type recoveryCounter struct {
 	started atomic.Uint64
-	lastOK  atomic.Uint64
+	mu      sync.Mutex
+	// ok holds, for each recovery that succeeded, its start number and the
+	// index of the snapshot it installed.
+	ok []recoveredSnapshot
 	// ended counts the recoveries that returned, whatever their result.
 	ended atomic.Uint64
 }
@@ -261,14 +274,20 @@ func (c *recoveryCounter) begin() uint64 {
 	return c.started.Add(1)
 }
 
-// succeeded records that the recovery numbered n succeeded.
-func (c *recoveryCounter) succeeded(n uint64) {
-	for {
-		cur := c.lastOK.Load()
-		if n <= cur || c.lastOK.CompareAndSwap(cur, n) {
-			return
-		}
-	}
+// recoveredSnapshot is one successful recovery: its start number, the index
+// of the snapshot it installed, and that snapshot's serial and the replica
+// that created it (see snapshotSerial).
+type recoveredSnapshot struct {
+	n, index        uint64
+	serial, creator uint64
+}
+
+// succeeded records that the recovery numbered n installed the snapshot at
+// index, created by replica creator under serial.
+func (c *recoveryCounter) succeeded(n, index, serial, creator uint64) {
+	c.mu.Lock()
+	c.ok = append(c.ok, recoveredSnapshot{n: n, index: index, serial: serial, creator: creator})
+	c.mu.Unlock()
 }
 
 // mark returns the start number of the latest recovery begun so far.
@@ -276,10 +295,34 @@ func (c *recoveryCounter) mark() uint64 {
 	return c.started.Load()
 }
 
-// recoveredSince reports whether a recovery that began after mark succeeded.
-func (c *recoveryCounter) recoveredSince(mark uint64) bool {
-	return c.lastOK.Load() > mark
+// recoveredSince reports whether a recovery of replica self that began after
+// mark succeeded with a snapshot above applied, the index the replica already
+// held, that another replica created after serialMark (a snapshotSerial read):
+// an older snapshot, recovered late or sent again, does not count, and neither
+// does a snapshot created before serialMark, which a stream opened before the
+// mark may have carried. The recovery is thereby tied to the stream that
+// supplied its snapshot: a snapshot another replica created after the mark
+// can only reach self over a snapshot stream opened after it existed.
+func (c *recoveryCounter) recoveredSince(mark, applied, serialMark, self uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, r := range c.ok {
+		if r.n > mark && r.index > applied && r.serial > serialMark && r.creator != self {
+			return true
+		}
+	}
+	return false
 }
+
+// snapshotSerial numbers every snapshot a recoveryCountingSM saves, over the
+// life of the process: a snapshot saved after a read of it has a serial above
+// the value read. The serial and the saving replica lead the snapshot's data,
+// so the replica that recovers from it knows which snapshot it installed.
+var snapshotSerial atomic.Uint64
+
+// snapshotTagLen is the length of the serial and creator ahead of a
+// recoveryCountingSM snapshot.
+const snapshotTagLen = 16
 
 // recoveryCountingSM counts the snapshot recoveries of one replica's state
 // machine in a recoveryCounter.
@@ -288,14 +331,38 @@ type recoveryCountingSM struct {
 	recoveries *recoveryCounter
 }
 
-// RecoverFromSnapshot numbers the recovery as it starts, recovers the wrapped
-// machine and records a success under that number.
+// SaveSnapshot writes a fresh snapshotSerial and this replica's ID ahead of
+// the wrapped machine's snapshot.
+func (r *recoveryCountingSM) SaveSnapshot(ctx context.Context, w io.Writer, stopper <-chan struct{}) error {
+	tag := make([]byte, snapshotTagLen)
+	binary.BigEndian.PutUint64(tag[:8], snapshotSerial.Add(1))
+	binary.BigEndian.PutUint64(tag[8:], r.replicaID)
+	if _, err := w.Write(tag); err != nil {
+		return err
+	}
+	return r.kvStateMachine.SaveSnapshot(ctx, w, stopper)
+}
+
+// RecoverFromSnapshot numbers the recovery as it starts, reads the serial and
+// creator SaveSnapshot wrote, recovers the wrapped machine and records a
+// success under that number with the index the wrapped snapshot carries in
+// its leading 8 bytes (see kvStateMachine.SaveSnapshot), the serial and the
+// creator.
 func (r *recoveryCountingSM) RecoverFromSnapshot(ctx context.Context, rd io.Reader, stopper <-chan struct{}) error {
 	n := r.recoveries.begin()
 	defer r.recoveries.ended.Add(1)
-	err := r.kvStateMachine.RecoverFromSnapshot(ctx, rd, stopper)
+	tag := make([]byte, snapshotTagLen)
+	if _, err := io.ReadFull(rd, tag); err != nil {
+		return err
+	}
+	head := make([]byte, 8)
+	if _, err := io.ReadFull(rd, head); err != nil {
+		return err
+	}
+	err := r.kvStateMachine.RecoverFromSnapshot(ctx, io.MultiReader(bytes.NewReader(head), rd), stopper)
 	if err == nil {
-		r.recoveries.succeeded(n)
+		r.recoveries.succeeded(n, binary.BigEndian.Uint64(head),
+			binary.BigEndian.Uint64(tag[:8]), binary.BigEndian.Uint64(tag[8:]))
 	}
 	return err
 }
@@ -312,6 +379,18 @@ func snapshotShardConfig(shardID, replicaID uint64) config.Config {
 	return c
 }
 
+// countingCreateFunc is kvCreateFunc with every machine wrapped in a
+// recoveryCountingSM counting into n. Every replica of a counting shard,
+// founder or added later, takes its machines from here, so all of them save
+// and recover the same tagged snapshot format.
+func countingCreateFunc(n *recoveryCounter) (sm.CreateFunc, *smTracker) {
+	inner, tracker := kvCreateFunc()
+	createFn := func(sid, rid uint64) interface{} {
+		return &recoveryCountingSM{kvStateMachine: inner(sid, rid).(*kvStateMachine), recoveries: n}
+	}
+	return createFn, tracker
+}
+
 // startCountingShard starts the shard on every founder with snapshotShardConfig
 // and state machines that count their snapshot recoveries, indexed by node.
 // It is startShardWithConfig with the create function wrapped.
@@ -322,21 +401,112 @@ func startCountingShard(t *testing.T, c *testCluster, shardID uint64) []*recover
 	counts := make([]*recoveryCounter, len(c.hosts))
 	for i, h := range c.hosts {
 		replicaID := uint64(i + 1)
-		inner, tracker := kvCreateFunc()
-		trackers[i] = tracker
 		counts[i] = new(recoveryCounter)
-		n := counts[i]
-		createFn := func(sid, rid uint64) interface{} {
-			return &recoveryCountingSM{kvStateMachine: inner(sid, rid).(*kvStateMachine), recoveries: n}
-		}
+		createFn, tracker := countingCreateFunc(counts[i])
+		trackers[i] = tracker
 		scfg := snapshotShardConfig(shardID, replicaID)
 		scfg.MemberIdentities = c.identities()
 		if err := h.StartShard(members, false, createFn, scfg); err != nil {
 			t.Fatalf("StartShard[%d] shard=%d failed: %v", i, shardID, err)
 		}
+		recordCountingReplica(t, h, scfg, tracker)
 	}
 	c.trackers = trackers
 	return counts
+}
+
+// countingReplica is what startCountingShard or addCountingNode gave one
+// host: the shard config and the tracker of its counting machines.
+type countingReplica struct {
+	cfg     config.Config
+	tracker *smTracker
+}
+
+// countingReplicas records, per host, the countingReplica it was started
+// with. requireCountingReplica reads it to check that a joiner runs what
+// the founders run.
+var countingReplicas sync.Map // *quicraft.Host -> countingReplica
+
+// recordCountingReplica records what h was started with and drops the
+// record when the test ends.
+func recordCountingReplica(t *testing.T, h *quicraft.Host, cfg config.Config, tracker *smTracker) {
+	t.Helper()
+	countingReplicas.Store(h, countingReplica{cfg: cfg, tracker: tracker})
+	t.Cleanup(func() { countingReplicas.Delete(h) })
+}
+
+// requireCountingReplica fails unless node idx was started by
+// addCountingNode or startCountingShard: its shard config must compact like
+// node 0's, and its machine for the shard must come from countingCreateFunc.
+// A joiner started by testCluster.addNode has no record and fails here.
+func requireCountingReplica(t *testing.T, c *testCluster, shardID uint64, idx int) {
+	t.Helper()
+	c.hostsMu.RLock()
+	founder, h, tracker := c.hosts[0], c.hosts[idx], c.trackers[idx]
+	c.hostsMu.RUnlock()
+	want, ok := countingReplicas.Load(founder)
+	if !ok {
+		t.Fatal("node[0] was not started by startCountingShard")
+	}
+	v, ok := countingReplicas.Load(h)
+	if !ok {
+		t.Fatalf("node[%d] was not started by addCountingNode", idx)
+	}
+	got, wantCfg := v.(countingReplica), want.(countingReplica).cfg
+	if got.cfg.ShardID != shardID || got.cfg.SnapshotEntries != wantCfg.SnapshotEntries ||
+		got.cfg.CompactionOverhead != wantCfg.CompactionOverhead {
+		t.Fatalf("node[%d] shard config %d/%d/%d, want shard %d with snapshot entries %d and overhead %d",
+			idx, got.cfg.ShardID, got.cfg.SnapshotEntries, got.cfg.CompactionOverhead,
+			shardID, wantCfg.SnapshotEntries, wantCfg.CompactionOverhead)
+	}
+	if tracker != got.tracker {
+		t.Fatalf("node[%d] tracker is not the one countingCreateFunc returned", idx)
+	}
+	if tracker.Get(shardID, got.cfg.ReplicaID) == nil {
+		t.Fatalf("node[%d] did not create its machine with countingCreateFunc", idx)
+	}
+}
+
+// addCountingNode is testCluster.addNode for a shard started with
+// startCountingShard: the joiner runs countingCreateFunc's machines and
+// snapshotShardConfig, so a founder's tagged snapshot, which the joiner may
+// receive as its bootstrap, is read in the format it was written in. It
+// returns the new node's index and its recovery counter.
+func addCountingNode(t *testing.T, c *testCluster, shardID uint64) (int, *recoveryCounter) {
+	t.Helper()
+	cfg := testHostConfig(t, kernelAddr, c.ca.Leaf(t))
+	cfg.EventListener = c.timeline.listener()
+	h, err := quicraft.NewHost(cfg, quicraft.WithoutEncryption())
+	if err != nil {
+		t.Fatalf("addCountingNode: NewHost failed: %v", err)
+	}
+	addr := h.RaftAddress()
+	cfg.RaftAddress = addr
+	cfg.ListenAddress = addr
+	newReplicaID := uint64(len(c.addrs) + 1)
+	if err := membership.TryAddNode(c.leaderHost, shardID, newReplicaID, addr, h.NodeIdentity(), membershipTimeout); err != nil {
+		h.Close()
+		t.Fatalf("addCountingNode: %v", err)
+	}
+	counts := new(recoveryCounter)
+	createFn, tracker := countingCreateFunc(counts)
+	scfg := snapshotShardConfig(shardID, newReplicaID)
+	scfg.MemberIdentities = c.identities()
+	if err := h.StartShard(nil, true, createFn, scfg); err != nil {
+		h.Close()
+		t.Fatalf("addCountingNode: StartShard(join=true) replica=%d failed: %v", newReplicaID, err)
+	}
+	recordCountingReplica(t, h, scfg, tracker)
+	c.hostsMu.Lock()
+	idx := len(c.hosts)
+	c.hosts = append(c.hosts, h)
+	c.addrs = append(c.addrs, addr)
+	c.configs = append(c.configs, cfg)
+	c.trackers = append(c.trackers, tracker)
+	c.stopped = append(c.stopped, atomic.Bool{})
+	c.ids = append(c.ids, h.NodeIdentity())
+	c.hostsMu.Unlock()
+	return idx, counts
 }
 
 // isolateUntilSnapshot cuts node idx off, waits until the leader has applied
@@ -356,7 +526,7 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 	// is gone: a short isolation can end before the compaction lands and the
 	// follower then catches up from the log. Such a round proves nothing, so
 	// it is repeated with a longer lead and hold; a follower that never
-	// recovers from a snapshot is logged with its counters (#1629).
+	// recovers from a snapshot sent after a rejoin fails the case.
 	const rounds = 4
 	for round := range rounds {
 		lead := uint64(snapshotLead) << round
@@ -411,10 +581,27 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		// stream at the first chunk after the cut, so none is received now.
 		waitForCondition(t, 60*time.Second, "no snapshot recovery in flight on the cut node", recoveries.idle)
 		// Both baselines are taken while the node is still cut off: the
-		// transport refuses a snapshot stream to a cut node before it counts
-		// one, so only a transfer the rejoin started is above them.
+		// transport refuses a snapshot stream to a cut node before it opens
+		// one, so only a stream the rejoin opened is above the mark. A stream
+		// opened earlier and still queued, or a stream attempt that never
+		// reaches the node, does not count: only a stream opened after the
+		// mark and delivered to the node's recovery does.
 		streams := netfault.SnapshotStreams(replica)
+		mark := netfault.SnapshotMark()
 		before := recoveries.mark()
+		// Snapshots saved from here on have a serial above serialMark. The
+		// leader saves one now, so the snapshot it sends after the rejoin
+		// is one: a recovery from it is tied to a stream opened after the
+		// mark, while a snapshot received before the cut and recovered
+		// late cannot pass for it.
+		serialMark := snapshotSerial.Load()
+		if h := c.leaderHost(shardID); h != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			if _, err := h.SyncRequestSnapshot(ctx, shardID, quicraft.SnapshotOption{}); err != nil {
+				t.Logf("round %d: snapshot request on the leader: %v", round, err)
+			}
+			cancel()
+		}
 		// The applied index the node rejoins at, read again after the wait
 		// for an in-flight recovery, right before the rejoin.
 		atEnd := shardApplied(c, idx, shardID)
@@ -423,7 +610,7 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 			round, idx, time.Since(start), atEnd, roundDropped, streams)
 
 		transferred := func() bool {
-			return netfault.SnapshotStreams(replica) > streams && recoveries.recoveredSince(before)
+			return netfault.SnapshotDeliveredAfter(replica, mark) && recoveries.recoveredSince(before, atEnd, serialMark, replica)
 		}
 		waitForCondition(t, 60*time.Second, "isolated follower recovers from a snapshot or catches up", func() bool {
 			return transferred() || caughtUp()
@@ -438,7 +625,7 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		}
 		t.Logf("round %d: node[%d] caught up without a snapshot sent after the rejoin; isolating it again", round, idx)
 	}
-	t.Logf("#1629: node[%d] caught up without recovering from a snapshot sent after a rejoin in %d isolations: %d snapshot streams to it, %d recoveries begun",
+	t.Fatalf("node[%d] caught up without recovering from a snapshot sent after a rejoin in %d isolations: %d snapshot streams to it, %d recoveries begun",
 		idx, rounds, netfault.SnapshotStreams(replica), recoveries.mark())
 }
 
@@ -825,8 +1012,7 @@ func (w *faultWorkload) ackedKeys() []string {
 // fault counters (requireInjected; links as there), clears every fault
 // plan and partition and lets the delayed copies drain, and only then opens
 // the observation window: faultObserveWindow of a healed network, which must
-// see no fault decided; the writes and reads acknowledged within it are
-// logged (the assertion on them moved to #1629). It then
+// see no fault decided and must acknowledge both writes and reads. It then
 // halts the clients and fails the case unless every phase's window, and
 // with link faults the window of the link faults from the start of the clients
 // to the heal, holds faultWindowServed operations completed by its serving
@@ -850,8 +1036,8 @@ func (w *faultWorkload) stop(minRun time.Duration, links linkFaultKind) {
 		w.t.Fatalf("netfault.BlockedCount() = %d after Heal: a fault plan survived", got)
 	}
 	// The window opens only once no copy decided under a fault plan is still
-	// on a timer: after that no faulted copy can reach a send queue.
-	waitForCondition(w.t, 30*time.Second, "every held copy settles", func() bool {
+	// on a timer, in a send queue or in flight: each is written or discarded.
+	waitForCondition(w.t, 30*time.Second, "every held copy is written or discarded", func() bool {
 		return netfault.Pending() == 0
 	})
 	holds := netfault.Holds()
@@ -893,7 +1079,10 @@ func (w *faultWorkload) stop(minRun time.Duration, links linkFaultKind) {
 		}
 	}
 	writes, reads := servedWithin(w.recorder, observed, closed)
-	w.t.Logf("#1629: acknowledged within the observation window after the faults were cleared: writes=%d reads=%d", writes, reads)
+	w.t.Logf("acknowledged within the observation window after the faults were cleared: writes=%d reads=%d", writes, reads)
+	if writes == 0 || reads == 0 {
+		w.t.Errorf("the observation window after the faults were cleared acknowledged writes=%d reads=%d, want both above 0", writes, reads)
+	}
 }
 
 // window counts, for the window of p, the operations sent to p.serving (any
@@ -1213,7 +1402,7 @@ func TestFaults_LossDelayReorder(t *testing.T) {
 	// The plans stay on every link until the observation window, so the
 	// inversions are read while they stand: stop clears them.
 	sleepFor(testDur - faultObserveWindow)
-	logInversions(t, numNodes)
+	requireInversions(t, numNodes)
 	w.stop(testDur, lossyLinks)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur))
 }
@@ -1399,9 +1588,11 @@ func TestFaults_AllAtOnce(t *testing.T) {
 
 	// Membership: add a node.
 	end = w.phase("add a node", nil, nil)
-	newIdx := cluster.addNode(shardID)
+	// The founders run the tagged snapshot format, so the joiner must too.
+	newIdx, _ := addCountingNode(t, cluster, shardID)
 	t.Logf("added node[%d]", newIdx)
 	waitForJoin(t, cluster, shardID, newIdx)
+	requireCountingReplica(t, cluster, shardID, newIdx)
 	end()
 
 	// A seeded minority of the founders partitioned off and healed. holdCut
@@ -1434,7 +1625,125 @@ func TestFaults_AllAtOnce(t *testing.T) {
 
 	// The link jitter must have reordered what a receiver got, as in
 	// TestFaults_LossDelayReorder; numNodes+1 counts the added node.
-	logInversions(t, numNodes+1)
+	requireInversions(t, numNodes+1)
 	w.stop(testDur, lossyLinks)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/4))
+}
+
+// TestFaults_RecoveryCounter_OldSnapshotIsNotEvidence checks that the snapshot
+// evidence isolateUntilSnapshot waits for needs a recovery that began after
+// the mark AND installed a snapshot above the index the replica rejoined at:
+// a recovery from an older snapshot does not satisfy it.
+func TestFaults_RecoveryCounter_OldSnapshotIsNotEvidence(t *testing.T) {
+	const self, peer, serialMark = 3, 1, 10
+	var c recoveryCounter
+	early := c.begin()
+	c.succeeded(early, 500, serialMark+1, peer)
+	before := c.mark()
+	const atEnd = 100
+	old := c.begin()
+	c.succeeded(old, atEnd, serialMark+2, peer)
+	if c.recoveredSince(before, atEnd, serialMark, self) {
+		t.Fatal("a recovery from a snapshot at the rejoin index counted as a new transfer")
+	}
+	fresh := c.begin()
+	c.succeeded(fresh, atEnd+1, serialMark+3, peer)
+	if !c.recoveredSince(before, atEnd, serialMark, self) {
+		t.Fatal("a recovery begun after the mark from a newer snapshot did not count")
+	}
+	if c.recoveredSince(fresh, atEnd, serialMark, self) {
+		t.Fatal("a recovery begun before the mark counted")
+	}
+}
+
+// TestFaults_RecoveryCounter_EarlierStreamIsNotEvidence checks that a recovery begun
+// after the mark from a newer snapshot still does not count when that
+// snapshot was created before the serial mark, so a stream opened before the
+// mark may have carried it (a snapshot received before the cut and recovered
+// late), nor when the recovering replica created the snapshot itself.
+func TestFaults_RecoveryCounter_EarlierStreamIsNotEvidence(t *testing.T) {
+	const self, peer, atEnd, serialMark = 3, 1, 100, 10
+	var c recoveryCounter
+	before := c.mark()
+	c.succeeded(c.begin(), atEnd+50, serialMark, peer)
+	if c.recoveredSince(before, atEnd, serialMark, self) {
+		t.Fatal("a recovery from a snapshot created before the serial mark counted")
+	}
+	c.succeeded(c.begin(), atEnd+50, serialMark+1, self)
+	if c.recoveredSince(before, atEnd, serialMark, self) {
+		t.Fatal("a recovery from a snapshot the replica created itself counted")
+	}
+	c.succeeded(c.begin(), atEnd+50, serialMark+2, peer)
+	if !c.recoveredSince(before, atEnd, serialMark, self) {
+		t.Fatal("a recovery from a peer's snapshot created after the serial mark did not count")
+	}
+}
+
+// TestFaults_RecoveryCountingSM_SnapshotNamesItsCreator saves a snapshot on one
+// replica's counting machine and recovers it on another's: the recovery must
+// record the serial the save took, above a mark read before it, the creating
+// replica, and the wrapped machine's index and data.
+func TestFaults_RecoveryCountingSM_SnapshotNamesItsCreator(t *testing.T) {
+	ctx := context.Background()
+	src := &recoveryCountingSM{kvStateMachine: newKVStateMachine(1, 1), recoveries: new(recoveryCounter)}
+	cmd := encodeKVCmd(opPut, "k", "v")
+	if err := src.Update(ctx, []sm.Entry{{Index: 7, Cmd: cmd}}, make([]sm.Result, 1)); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	serialMark := snapshotSerial.Load()
+	var buf bytes.Buffer
+	if err := src.SaveSnapshot(ctx, &buf, nil); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	dst := &recoveryCountingSM{kvStateMachine: newKVStateMachine(1, 2), recoveries: new(recoveryCounter)}
+	if err := dst.RecoverFromSnapshot(ctx, &buf, nil); err != nil {
+		t.Fatalf("RecoverFromSnapshot: %v", err)
+	}
+	ok := dst.recoveries.ok
+	if len(ok) != 1 || ok[0].index != 7 || ok[0].serial <= serialMark || ok[0].creator != 1 {
+		t.Fatalf("recorded %+v, want index 7, a serial above %d and creator 1", ok, serialMark)
+	}
+	if v, err := dst.Lookup(ctx, "k"); err != nil || v != "v" {
+		t.Fatalf("recovered k=%v (%v), want v", v, err)
+	}
+	if !dst.recoveries.recoveredSince(0, 6, serialMark, 2) {
+		t.Fatal("the recovery of a peer's snapshot saved after the mark did not count")
+	}
+}
+
+// TestFaults_CountingJoinerReadsFounderSnapshot saves a snapshot on a founder
+// machine of a counting shard and recovers it on the machine addCountingNode
+// gives a joiner: the joiner must read the tagged format, recovering the
+// founder's index and data and recording the founder as the creator.
+func TestFaults_CountingJoinerReadsFounderSnapshot(t *testing.T) {
+	ctx := context.Background()
+	founderFn, _ := countingCreateFunc(new(recoveryCounter))
+	founder := founderFn(1, 1).(*recoveryCountingSM)
+	cmd := encodeKVCmd(opPut, "k", "v")
+	if err := founder.Update(ctx, []sm.Entry{{Index: 9, Cmd: cmd}}, make([]sm.Result, 1)); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := founder.SaveSnapshot(ctx, &buf, nil); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	joinerCounts := new(recoveryCounter)
+	joinerFn, tracker := countingCreateFunc(joinerCounts)
+	m := joinerFn(1, 6)
+	joiner, ok := m.(*recoveryCountingSM)
+	if !ok {
+		t.Fatalf("joiner machine is %T, want *recoveryCountingSM", m)
+	}
+	if tracker.Get(1, 6) == nil {
+		t.Fatal("the joiner's wrapped machine is not tracked")
+	}
+	if err := joiner.RecoverFromSnapshot(ctx, &buf, nil); err != nil {
+		t.Fatalf("RecoverFromSnapshot: %v", err)
+	}
+	if got := joinerCounts.ok; len(got) != 1 || got[0].index != 9 || got[0].creator != 1 {
+		t.Fatalf("recorded %+v, want index 9 and creator 1", got)
+	}
+	if v, err := joiner.Lookup(ctx, "k"); err != nil || v != "v" {
+		t.Fatalf("recovered k=%v (%v), want v", v, err)
+	}
 }
