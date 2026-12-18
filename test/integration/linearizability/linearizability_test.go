@@ -244,12 +244,17 @@ func kvSpec() porcupine.NondeterministicModel {
 
 // opRecord is one client operation as observed from outside the cluster.
 type opRecord struct {
-	id          int
-	clientID    int
-	input       kvInput
-	output      kvOutput
-	callSeq     int64
-	returnSeq   int64
+	id        int
+	clientID  int
+	input     kvInput
+	output    kvOutput
+	callSeq   int64
+	returnSeq int64
+	// endSeq stamps when the call returned to the client, determinate or
+	// not; zero while it has not returned. events() ignores it: an
+	// indeterminate call stays open to the end of the history for the model,
+	// but a fault phase that began after it returned did not span it.
+	endSeq      int64
 	determinate bool
 	err         error
 }
@@ -320,6 +325,24 @@ func requireServedSince(t *testing.T, r *opRecorder, mark int64, phase string) {
 	}
 }
 
+// servedWithin counts the writes and reads called after begin that returned
+// a determinate result by end.
+func servedWithin(r *opRecorder, begin, end int64) (writes, reads int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, op := range r.ops {
+		if op.callSeq <= begin || !op.determinate || op.endSeq == 0 || op.endSeq > end {
+			continue
+		}
+		if op.input.Op == "get" {
+			reads++
+		} else {
+			writes++
+		}
+	}
+	return writes, reads
+}
+
 // begin registers a call and returns its record. Every begin MUST be followed
 // by exactly one finish or indeterminate.
 func (r *opRecorder) begin(clientID int, input kvInput) *opRecord {
@@ -343,15 +366,19 @@ func (r *opRecorder) finish(rec *opRecord, output kvOutput) {
 	r.seq++
 	rec.output = output
 	rec.returnSeq = r.seq
+	rec.endSeq = r.seq
 	rec.determinate = true
 	r.done.Add(1)
 }
 
 // indeterminate records an operation whose outcome is unknown. The record
-// stays in the history; events() emits its return at the very end.
+// stays in the history; events() emits its return at the very end, while
+// endSeq records when the call actually returned to the client.
 func (r *opRecorder) indeterminate(rec *opRecord, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.seq++
+	rec.endSeq = r.seq
 	rec.err = err
 	rec.determinate = false
 	if err == nil {
@@ -717,6 +744,16 @@ func formatPartition(part []porcupine.Event) string {
 	return sb.String()
 }
 
+// pruneHistory applies the checker's two exact reductions in the order
+// checkLinearizability applies them, returning the history the checker
+// decides and the number of puts and gets each dropped. A case that counts
+// operations "after the checker has pruned the history" counts in its result.
+func pruneHistory(events []porcupine.Event) (pruned []porcupine.Event, puts, gets int) {
+	pruned, puts = pruneNeverReadIndeterminatePuts(events)
+	pruned, gets = pruneIndeterminateGets(pruned)
+	return pruned, puts, gets
+}
+
 // pruneNeverReadIndeterminatePuts drops every indeterminate PUT whose value no
 // determinate GET in the same partition ever returned. It is an EXACT
 // reduction: the pruned history is linearizable iff the original is.
@@ -877,12 +914,11 @@ func checkLinearizability(t *testing.T, recorder *opRecorder, floor opsFloor) {
 			reads, floor.reads, leaderGapSummary(t))
 	}
 
-	events, pruned := pruneNeverReadIndeterminatePuts(recorder.events())
+	events, pruned, prunedGets := pruneHistory(recorder.events())
 	if pruned > 0 {
 		t.Logf("pruned %d indeterminate put(s) whose value no get ever returned; "+
 			"see pruneNeverReadIndeterminatePuts for why that cannot change the verdict", pruned)
 	}
-	events, prunedGets := pruneIndeterminateGets(events)
 	if prunedGets > 0 {
 		t.Logf("pruned %d indeterminate get(s) that never returned; "+
 			"see pruneIndeterminateGets for why that cannot change the verdict", prunedGets)
@@ -1410,6 +1446,17 @@ func proposeOnce(host *quicraft.Host, session *quicraft.Session, cmd []byte) (sm
 // (required for ReadIndex per PhD 6.4).
 func warmupCluster(t *testing.T, cluster *testCluster, shardID uint64) {
 	t.Helper()
+	warmupRecorded(t, cluster, shardID, nil)
+}
+
+// warmupClientID is the client id the warmup operations are recorded under,
+// one no workload client uses.
+const warmupClientID = 1 << 20
+
+// warmupRecorded is warmupCluster recording its puts and its read in rec,
+// when rec is not nil, so the checker sees the state the workload starts from.
+func warmupRecorded(t *testing.T, cluster *testCluster, shardID uint64, rec *opRecorder) {
+	t.Helper()
 
 	if cluster.findLeader(shardID) < 0 {
 		t.Fatal("no leader found for warmup")
@@ -1421,9 +1468,16 @@ func warmupCluster(t *testing.T, cluster *testCluster, shardID uint64) {
 	// is exactly when leadership is most likely to move.
 	for i := range 3 {
 		key := fmt.Sprintf("warmup-%d", i)
+		var op *opRecord
+		if rec != nil {
+			op = rec.begin(warmupClientID, kvInput{Op: "put", Key: key, Value: "ok"})
+		}
 		result := proposeToLeader(t, cluster, shardID, encodeKVPut(key, "ok"), defaultTimeout)
 		if result.Value != uint64(len("ok")) {
 			t.Fatalf("warmup proposal %d returned Value=%d, want %d", i, result.Value, len("ok"))
+		}
+		if rec != nil {
+			rec.finish(op, kvOutput{Value: "ok", Ok: true})
 		}
 	}
 
@@ -1437,10 +1491,17 @@ func warmupCluster(t *testing.T, cluster *testCluster, shardID uint64) {
 	// the same gap the proposals above closed, only narrower: this helper runs
 	// at the start of nearly every test in this package, immediately after an
 	// election, which is exactly when leadership is most likely to move.
+	var op *opRecord
+	if rec != nil {
+		op = rec.begin(warmupClientID, kvInput{Op: "get", Key: "warmup-0"})
+	}
 	result := proposer.Read(t, cluster.leaderHost, shardID, encodeKVGet("warmup-0"), defaultTimeout)
 	val, ok := result.(string)
 	if !ok || val != "ok" {
 		t.Fatalf("warmup read returned unexpected value: %v", result)
+	}
+	if rec != nil {
+		rec.finish(op, kvOutput{Value: val})
 	}
 }
 
