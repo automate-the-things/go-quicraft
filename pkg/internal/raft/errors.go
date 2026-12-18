@@ -328,6 +328,22 @@ var (
 	// first contact after an election and the candidate step-down path working.
 	ErrSnapshotNotFromLeader = errors.New("raft: install snapshot from a replica that is not this shard's leader")
 
+	// ErrSnapshotLogUnreadable is returned when an InstallSnapshot above the
+	// commit index arrives and the term of this replica's log entry at the
+	// snapshot's index cannot be read. Without that term there is no proof the
+	// entry conflicts with the snapshot, and entries above it may already have
+	// been acknowledged, so the snapshot is refused: no acknowledgement is sent
+	// and nothing is recorded. The leader sends it again later.
+	ErrSnapshotLogUnreadable = errors.New("raft: install snapshot refused, the log's term at the snapshot index cannot be read")
+
+	// ErrSnapshotPending is returned when an InstallSnapshot matches this
+	// replica's log in term at its index while another snapshot is still
+	// waiting to be saved. Keeping the entries above it would advance the
+	// log past a snapshot the engine has not been handed, and restoring would
+	// drop entries that may already have been acknowledged, so the snapshot is
+	// refused. The leader sends it again; by then the first one is saved.
+	ErrSnapshotPending = errors.New("raft: install snapshot refused, another snapshot is waiting to be saved")
+
 	// ErrReadIndexContextNotIssued is returned when a HeartbeatResp echoes a
 	// ReadIndex correlation context greater than any this leader has issued.
 	//

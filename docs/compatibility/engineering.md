@@ -180,8 +180,12 @@ chunk; the chunk framing is the `WALFORMAT` marker's job.
 Retired bytes are left unallocated, not named, so `replayRecord`'s default case
 refuses them. The next layout change takes `0x0f`.
 
-Every fatal error names the remedy: restore from a snapshot, or re-sync from
-peers. With every version number pinned, the ladder is the only thing that
+Every fatal error names the remedy: restore from a snapshot, or [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
+After an upgrade across a boundary the
+[notes by release](user.md#upgrade-notes-by-release) mark as a wipe, the
+remedy is the whole-cluster wipe and restore of the
+[cold upgrade](user.md#upgrade-path), never a replacement one node at a time.
+With every version number pinned, the ladder is the only thing that
 detects a record-layout change, which is why a layout change must take a new
 byte.
 
@@ -205,7 +209,7 @@ A record without the magic is refused with `ErrSnapshotMetaCorrupt` whatever
 its size; no positional layout is read. Recovery refuses it
 (`ErrSnapshotCorrupt`) exactly as it refuses a missing record, and the DEK
 purge-floor scan treats its epoch as unknown and does not purge. The remedy is
-to wipe and re-sync from peers.
+to [replace the replica under a new replica ID](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
 
 An older binary reads a current record as corrupt. That fails safe (it
 suppresses DEK purging), but it means a downgrade is a wipe and restore.
@@ -480,7 +484,10 @@ map in a waldb input holds at most one entry, because the bootstrap and
 membership-section encoders walk Go maps in iteration order. Each test checks
 both directions: encoding the input reproduces the fixture byte for byte, and
 decoding the fixture yields the input field for field and encodes back to it.
-The shared helper is `pkg/internal/golden`.
+The shared helper is `pkg/internal/golden`. The disk format gate
+(`scripts/disk-compat-tests.go`) accepts its `Load` and `Check` in a
+compatibility test or literally named subtest: they are handed the test's `t`
+but start no subtest, unlike any other call of another package handed a `t`.
 
 The encrypted layouts (barrier frame, sealed root key) are written through
 `fixedNonceAEAD`, a test-only AEAD in `pkg/seal/golden_test.go` with the

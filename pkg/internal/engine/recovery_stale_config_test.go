@@ -15,6 +15,8 @@
 package engine
 
 import (
+	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -123,5 +125,100 @@ func TestRecovering_CommittedGrowthWithheldIsNotCampaignedAgainst(t *testing.T) 
 		t.Fatalf("recovering replica solicited %v, want [2 3 4 5]: both adds "+
 			"are committed in its log, so a campaign over {1,2,3} can win on "+
 			"the votes of 1 and 2 alone", targets)
+	}
+}
+
+// TestFoldFault_FailsTheShardWithoutACommit: a configuration fault found
+// before a campaign fails the shard through the step worker. Nothing is
+// committed and no commit batch is built by hand: the replica only ticks.
+//
+// The snapshot holds 64 voters, the most the ReadIndex ack word can track.
+// The uncommitted tail adds a 65th and, after it, a 66th, which proves the
+// 65th committed. The campaign view over the proven change cannot be mirrored,
+// and that fault must reach OnShardFailed, once, with ErrTooManyVotingMembers.
+// Replica 1 is a voter: an observer never campaigns, so it never builds the
+// view in which the fault lies.
+func TestFoldFault_FailsTheShardWithoutACommit(t *testing.T) {
+	sender := newTestSender()
+	ws := NewWorkSignal(1)
+	commitC := make(chan *commitItem, 16)
+	cb := newTestCallback()
+	stopC := make(chan struct{})
+	defer close(stopC)
+	sw := newStepWorker(0, time.Millisecond, sender, ws, commitC, cb, stopC, nil)
+
+	voters := make(map[uint64]string, raft.MaxVotingMembers)
+	for id := uint64(1); id <= raft.MaxVotingMembers; id++ {
+		voters[id] = fmt.Sprintf("a%d", id)
+	}
+	lr := logdb.NewLogReader(1, 1, newTestLogDB())
+	lr.ApplySnapshot(proto.Snapshot{Membership: proto.Membership{Addresses: voters}})
+	cfg := config.Config{ShardID: 1, ReplicaID: 1}
+	cfg.SetDefaults()
+	peer, err := raft.NewPeer(cfg, lr, nil)
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+	node := NewNode(peer, nil, lr, cfg, nil, "", nil)
+	sw.loadNode(node)
+
+	// step runs one step-worker pass and persists what it hands the commit
+	// worker. The update may carry no committed entry.
+	step := func() {
+		t.Helper()
+		ws.Notify(1)
+		sw.processReady()
+		select {
+		case item := <-commitC:
+			if len(item.update.CommittedEntries) != 0 {
+				t.Fatalf("step extracted %d committed entries, want none",
+					len(item.update.CommittedEntries))
+			}
+			if err := peer.Commit(item.update); err != nil {
+				t.Fatalf("peer.Commit: %v", err)
+			}
+		default:
+		}
+		node.commitPending.Store(false)
+	}
+
+	add := func(id uint64) []byte {
+		return recoveryStaleConfigChange(t, proto.ConfigChange{
+			Type: proto.AddNode, ReplicaID: id, Address: fmt.Sprintf("a%d", id)})
+	}
+	if !node.Deliver(proto.Message{Type: proto.Replicate, ShardID: 1, From: 2, To: 1, Term: 1,
+		Entries: []proto.Entry{
+			{Index: 1, Term: 1, Type: proto.EntryConfigChange, Cmd: add(raft.MaxVotingMembers + 1)},
+			{Index: 2, Term: 1, Type: proto.EntryConfigChange, Cmd: add(raft.MaxVotingMembers + 2)},
+		}}) {
+		t.Fatal("inbox refused the tail")
+	}
+	step()
+	peer.DrainMessages()
+	if n := cb.shardFailedCount.Load(); n != 0 {
+		t.Fatalf("fixture: shard failed %d times before any tick", n)
+	}
+
+	// The leader is cut off; only ticks reach replica 1.
+	for range 4 * int(cfg.ElectionRTT) {
+		peer.Tick()
+		step()
+		if cb.shardFailedCount.Load() > 0 {
+			break
+		}
+	}
+	for range 4 {
+		peer.Tick()
+		step()
+	}
+	cb.mu.Lock()
+	calls := slices.Clone(cb.shardFailedCalls)
+	cb.mu.Unlock()
+	if len(calls) != 1 {
+		t.Fatalf("OnShardFailed fired %d times, want once: a configuration "+
+			"fault found before a campaign must fail the shard", len(calls))
+	}
+	if !errors.Is(calls[0].err, raft.ErrTooManyVotingMembers) {
+		t.Fatalf("OnShardFailed error = %v, want ErrTooManyVotingMembers", calls[0].err)
 	}
 }

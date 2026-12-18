@@ -88,6 +88,614 @@ func TestDecodesPrevious(t *testing.T) {
 	_, _ = Decode([]byte("testdata/golden/entry.` + diskGateBaseline + `.bin"))
 }
 `
+	// decodesInSubtest decodes and checks the kept bytes in a literally
+	// named subtest.
+	decodesInSubtest = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old layout", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Decode(b)
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
+	// subtestSkipsKept decodes the kept bytes in a literally named subtest
+	// that skips; the parent passes.
+	subtestSkipsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old layout", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+`
+
+	// siblingShadowsKept starts, before the subtest that decodes the kept bytes
+	// and skips, a passing sibling whose name testing reports the same way, so the
+	// decoder runs as "old_layout#01" and the sibling's PASS line is the one named
+	// "old_layout".
+	siblingShadowsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old_layout", func(t *testing.T) {})
+	t.Run("old layout", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+`
+	// tableSkipsKept names the kept file in a table and calls Decode in the
+	// parent too; the subtest of the kept row skips and the parent passes.
+	tableSkipsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	if _, err := Decode([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, file string }{
+		{"old layout", "testdata/golden/entry.` + diskGateBaseline + `.bin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Skip("later")
+			b, _ := os.ReadFile(tc.file)
+			if _, err := Decode(b); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+`
+	// flatShadowsNested starts, before the nested subtests "old", then
+	// "layout", that decode the kept bytes and skip, a passing subtest whose
+	// own name "old/layout" holds a '/': testing reports both as
+	// "TestDecodesPrevious/old/layout", so the decoder runs as
+	// "old/layout#01" and the flattened sibling's PASS line is the one named.
+	flatShadowsNested = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old/layout", func(t *testing.T) {})
+	t.Run("old", func(t *testing.T) {
+		t.Run("layout", func(t *testing.T) {
+			t.Skip("later")
+			b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+			if _, err := Decode(b); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+}
+`
+	// nestedShadowsFlat starts, before the subtest "old layout/v1" that
+	// decodes the kept bytes and skips, passing nested subtests "old_layout",
+	// then "v1": testing reports both as "TestDecodesPrevious/old_layout/v1".
+	nestedShadowsFlat = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old_layout", func(t *testing.T) {
+		t.Run("v1", func(t *testing.T) {})
+	})
+	t.Run("old layout/v1", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+`
+	// flatBesideNested decodes the kept bytes in the subtest "old/layout"
+	// beside nested subtests "old", then "format", whose full names differ.
+	flatBesideNested = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {
+		t.Run("format", func(t *testing.T) {})
+	})
+	t.Run("old/layout", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Decode(b)
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
+	// generatedParentShadows starts two subtests "old", so testing reports
+	// the second as "old#01" and its passing child as
+	// "TestDecodesPrevious/old#01/layout", before the subtest
+	// "old#01/layout" that decodes the kept bytes and skips: a generated
+	// suffix on a parent name sits in the middle of the reported name.
+	generatedParentShadows = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {})
+	t.Run("old", func(t *testing.T) {
+		t.Run("layout", func(t *testing.T) {})
+	})
+	t.Run("old#01/layout", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+`
+
+	// helperShadowsKept starts the passing "old" through a helper that calls
+	// another helper, so the decoding "old" is reported as old#01.
+	helperShadowsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func runOld(t *testing.T) { startOld(t) }
+
+func startOld(t *testing.T) {
+	t.Run("old", func(t *testing.T) {})
+}
+
+func TestDecodesPrevious(t *testing.T) {
+	runOld(t)
+	t.Run("old", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+`
+	// closureShadowsKept starts the passing "old" under "A" through a local
+	// closure written at the top of the test, so the decoding "A/old" is
+	// reported as A/old#01.
+	closureShadowsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	run := func(t *testing.T) { t.Run("old", func(t *testing.T) {}) }
+	t.Run("A", func(t *testing.T) {
+		run(t)
+		t.Run("old", func(t *testing.T) {
+			t.Skip("later")
+			b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+			if _, err := Decode(b); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+}
+`
+	// outerTShadowsKept starts the passing "old" inside "A" on the t of the
+	// test, not of "A", so it is reported as "old" and the decoding "old"
+	// is reported as old#01.
+	outerTShadowsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("A", func(t2 *testing.T) {
+		t.Run("old", func(t *testing.T) {})
+	})
+	t.Run("old", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+`
+	// starterValueShadowsKept hands a helper that starts the passing "old"
+	// as a value to another helper that calls it, so the decoding "old" is
+	// reported as old#01.
+	starterValueShadowsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func each(t *testing.T, f func(*testing.T)) { f(t) }
+
+func startOld(t *testing.T) {
+	t.Run("old", func(t *testing.T) {})
+}
+
+func TestDecodesPrevious(t *testing.T) {
+	each(t, startOld)
+	t.Run("old", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+`
+	// computedShadowsKept starts the passing "old" inside a subtest of "A"
+	// with a computed name, on the t of the test, so it is reported as "old"
+	// and the decoding "old" is reported as old#01.
+	computedShadowsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("A", func(t2 *testing.T) {
+		name := "computed"
+		t2.Run(name, func(t3 *testing.T) {
+			t.Run("old", func(t *testing.T) {})
+		})
+	})
+	t.Run("old", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+`
+	// helperSubtestSkipsKept names the kept file and calls Decode in the
+	// test itself, but hands the kept bytes to a helper that decodes them in
+	// a subtest that skips, so the test passes without the decode.
+	helperSubtestSkipsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func checkOld(t *testing.T, b []byte) {
+	t.Run("old", func(t *testing.T) {
+		t.Skip("later")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	checkOld(t, b)
+}
+`
+	// aliasedTestingReadsKept decodes the kept bytes in a literally named
+	// subtest of a file that imports package testing under another name: the
+	// gate resolves the import by its path, not by the name testing.
+	aliasedTestingReadsKept = `package proto
+
+import (
+	"os"
+	tst "testing"
+)
+
+func TestDecodesPrevious(tt *tst.T) {
+	tt.Run("old", func(t *tst.T) {
+		b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := Decode(b); err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
+	// goldenLoaderReadsKept decodes the kept bytes in a literally named
+	// subtest that loads them through the shared fixture loader
+	// pkg/internal/golden, which is handed the subtest's t.
+	goldenLoaderReadsKept = `package proto
+
+import (
+	"testing"
+
+	"example.invalid/diskgate/pkg/internal/golden"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {
+		got, err := Decode(golden.Load(t, "entry.` + diskGateBaseline + `.bin"))
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
+	// shadowedLoaderReadsKept imports pkg/internal/golden but binds the name
+	// golden again to a loader of another package. Its Load is handed the
+	// subtest's t and starts a subtest that skips, so the gate does not
+	// exempt it.
+	shadowedLoaderReadsKept = `package proto
+
+import (
+	"testing"
+
+	"example.invalid/diskgate/pkg/internal/golden"
+	"example.invalid/diskgate/pkg/proto/oldfixture"
+)
+
+var _ = golden.Load
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {
+		golden := oldfixture.Loader{}
+		got, err := Decode(golden.Load(t, "entry.` + diskGateBaseline + `.bin"))
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
+	// oldfixtureLoader is the package shadowedLoaderReadsKept loads through.
+	// Its Load starts a subtest that skips.
+	oldfixtureLoader = `package oldfixture
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+type Loader struct{}
+
+func (Loader) Load(t *testing.T, name string) []byte {
+	t.Run("old", func(t *testing.T) { t.Skip("later") })
+	b, _ := os.ReadFile(filepath.Join("testdata", "golden", name))
+	return b
+}
+`
+	// nestedLoaderReadsKept calls Load of a package named golden whose path
+	// ends in /pkg/internal/golden but is not the module's own loader. The
+	// gate refuses it before go test, which could not build it.
+	nestedLoaderReadsKept = `package proto
+
+import (
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/pkg/internal/golden"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {
+		got, err := Decode(golden.Load(t, "entry.` + diskGateBaseline + `.bin"))
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
+	// otherGoldenCallReadsKept loads the kept bytes through golden.Load but
+	// also hands the subtest's t to golden.Other, which starts a subtest
+	// that skips. Only Load and Check are exempt.
+	otherGoldenCallReadsKept = `package proto
+
+import (
+	"testing"
+
+	"example.invalid/diskgate/pkg/internal/golden"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {
+		golden.Other(t)
+		got, err := Decode(golden.Load(t, "entry.` + diskGateBaseline + `.bin"))
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
+	// extHarness is a package of the fixture repository whose method Open
+	// and function Start each start a subtest that skips.
+	extHarness = `package extharness
+
+import "testing"
+
+type H struct{}
+
+func (H) Open(t *testing.T, b []byte) {
+	t.Run("old", func(t *testing.T) { t.Skip("later") })
+}
+
+func Start(t *testing.T, b []byte) {
+	t.Run("old", func(t *testing.T) { t.Skip("later") })
+}
+`
+	// sameNameMethodReadsKept names the kept file and calls Decode, then
+	// hands its t to extharness.H's Open, which starts a subtest that skips.
+	// The package declares a harmless Open of its own: the call is resolved
+	// by its receiver, not by its name alone.
+	sameNameMethodReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func Open() {}
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	h := extharness.H{}
+	h.Open(t, b)
+}
+`
+	// helperHandsTOffReadsKept names the kept file and calls Decode, then
+	// hands its t to a helper of the package that hands it on to
+	// extharness.Start, which starts a subtest that skips.
+	helperHandsTOffReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func checkOld(t *testing.T, b []byte) { extharness.Start(t, b) }
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	checkOld(t, b)
+}
+`
+	// localMethodReadsKept decodes the kept bytes in a test that hands its t
+	// to a method of a type the package declares, whose receiver is read
+	// from the source: the method starts no subtest, so the test is a leaf.
+	localMethodReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+type checker struct{ want string }
+
+func newChecker() *checker { return &checker{want: "old bytes\x00\x01"} }
+
+func (c *checker) check(t *testing.T, got string) {
+	if got != c.want {
+		t.Fatalf("decoded %q", got)
+	}
+}
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newChecker()
+	c.check(t, got)
+}
+`
+	// goldenOther adds Other to the fixture repository's
+	// pkg/internal/golden. It starts a subtest that skips.
+	goldenOther = `package golden
+
+import "testing"
+
+func Other(t *testing.T) {
+	t.Run("old", func(t *testing.T) { t.Skip("later") })
+}
+`
+	// flatBesideRepeatedSiblings decodes the kept bytes in the subtest
+	// "old/layout" beside two unrelated subtests "old" that start no
+	// "layout": "old" is a prefix of the reported name, not an ancestor.
+	flatBesideRepeatedSiblings = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {})
+	t.Run("old", func(t *testing.T) {})
+	t.Run("old/layout", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Decode(b)
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
 	// readsKeptNoDecode reads the kept file but never calls the package.
 	readsKeptNoDecode = `package proto
 
@@ -175,13 +783,38 @@ func (r *diskGateRepo) commit(msg string) {
 }
 
 // gate runs the disk gate against diskGateBaseline for the release version.
+// gate runs the disk gate against diskGateBaseline for the release version.
 func (r *diskGateRepo) gate(version string) (string, error) {
 	r.t.Helper()
-	cmd := exec.CommandContext(r.t.Context(), "bash", diskGateScript, diskGateBaseline, version)
+	return r.gateAt(diskGateBaseline, version)
+}
+
+// gateAt runs the disk gate against tag for the release version.
+func (r *diskGateRepo) gateAt(tag, version string) (string, error) {
+	r.t.Helper()
+	cmd := exec.CommandContext(r.t.Context(), "bash", diskGateScript, tag, version)
 	cmd.Dir = r.dir
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 	out, err := cmd.CombinedOutput()
 	return string(out), err
+}
+
+// value runs the gate's --values at HEAD and returns the value it evaluates
+// id to, failing the test when it prints none. Discriminators the scratch
+// repository does not declare are reported unevaluable on stderr and ignored.
+func (r *diskGateRepo) value(id string) string {
+	r.t.Helper()
+	cmd := exec.CommandContext(r.t.Context(), "bash", diskGateScript, "--values")
+	cmd.Dir = r.dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	out, _ := cmd.Output()
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if f := strings.SplitN(line, " ", 4); len(f) == 4 && f[2] == id {
+			return f[3]
+		}
+	}
+	r.t.Fatalf("--values printed no value for %s:\n%s", id, out)
+	return ""
 }
 
 // bump moves the fixture's discriminator, the version bump the gate requires.
@@ -223,6 +856,12 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 		{"kept copy named only in a comment fails", true, true, commentOnly, "", false},
 		{"kept copy read without the package's reader fails", true, true, readsKeptNoDecode, "", false},
 		{"skipped compatibility test fails", true, true, skipsKept, "", false},
+		{"kept copy decoded and checked in a named subtest passes", true, true, decodesInSubtest, "", true},
+		{"kept copy decoded in a '/' subtest beside distinct nested ones passes", true, true, flatBesideNested, "", true},
+		{"kept copy decoded in a '/' subtest beside repeated unrelated siblings passes", true, true, flatBesideRepeatedSiblings, "", true},
+		{"skipped '/' decode subtest behind a generated parent suffix fails", true, true, generatedParentShadows, "", false},
+		{"skipped decode subtest under a passing parent fails", true, true, subtestSkipsKept, "", false},
+		{"skipped table subtest under a passing parent fails", true, true, tableSkipsKept, "", false},
 		{"reader that rejects the kept copy fails", true, true, readsKept, rejectsOldCodec, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -384,6 +1023,251 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 	}
 }
 
+// TestDiskFormatGate_ComparesEvaluatedDiscriminators pins that the version
+// bump is a change of the discriminator's value, the byte that is persisted,
+// and not of its source text: a comment or a change of numeric form is no
+// bump, and a value moved behind an unchanged alias is one.
+func TestDiskFormatGate_ComparesEvaluatedDiscriminators(t *testing.T) {
+	const version = "1.0.0-rc.3"
+	const head = "package waldb\n\nconst (\n\tpayloadTypeState byte = 0x0d\n"
+	for _, tc := range []struct {
+		name, tagDecl, headDecl string
+		tagValue, headValue     string // what --values prints for each
+		wantBump                bool
+	}{
+		{"comment edit is no bump", "\tpayloadTypeEntries byte = 0x0b\n", "\tpayloadTypeEntries byte = 0x0b // entries\n", "n:11", "n:11", false},
+		{"hexadecimal to decimal is no bump", "\tpayloadTypeEntries byte = 0x0b\n", "\tpayloadTypeEntries byte = 11\n", "n:11", "n:11", false},
+		{"1 to 0x01 is no bump", "\tpayloadTypeEntries byte = 1\n", "\tpayloadTypeEntries byte = 0x01\n", "n:1", "n:1", false},
+		{"alias to the same value is no bump", "\tpayloadTypeEntries byte = 0x0b\n", "\tentriesV1 byte = 0x0b\n\tpayloadTypeEntries = entriesV1\n", "n:11", "n:11", false},
+		{"value moved behind an unchanged alias is a bump", "\tentriesV1 byte = 0x0b\n\tpayloadTypeEntries = entriesV1\n", "\tentriesV1 byte = 0x0f\n\tpayloadTypeEntries = entriesV1\n", "n:11", "n:15", true},
+		{"literal value change is a bump", "\tpayloadTypeEntries byte = 0x0b // entries\n", "\tpayloadTypeEntries byte = 0x0f // entries\n", "n:11", "n:15", true},
+		{"string split by + is no bump", "\tpayloadTypeEntries = \"QRSNAP1\"\n", "\tpayloadTypeEntries = \"QR\" + \"SNAP1\"\n", "s:QRSNAP1", "s:QRSNAP1", false},
+		{"raw string of the same text is no bump", "\tpayloadTypeEntries = \"QR\" + \"SNAP1\"\n", "\tpayloadTypeEntries = `QRSNAP1` // magic\n", "s:QRSNAP1", "s:QRSNAP1", false},
+		{"raw string with a carriage return is no bump", "\tpayloadTypeEntries = `QRSNAP1`\n", "\tpayloadTypeEntries = `QR\rSNAP1`\n", "s:QRSNAP1", "s:QRSNAP1", false},
+		{"later token of a + string changed is a bump", "\tpayloadTypeEntries = \"QR\" + \"SNAP1\"\n", "\tpayloadTypeEntries = \"QR\" + \"SNAP2\"\n", "s:QRSNAP1", "s:QRSNAP2", true},
+		{"string holding // changed is a bump", "\tpayloadTypeEntries = \"QR//A\"\n", "\tpayloadTypeEntries = \"QR//B\"\n", "s:QR//A", "s:QR//B", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newDiskGateRepo(t)
+			r.write(diskGateDiscriminator, head+tc.tagDecl+")\n")
+			r.commit("declare the discriminator")
+			r.git("-c", "tag.gpgsign=false", "tag", "-f", diskGateBaseline)
+			tagValue := r.value("payloadTypeEntries")
+			if tagValue != tc.tagValue {
+				t.Errorf("--values evaluates the tag's spelling to %q, want %q", tagValue, tc.tagValue)
+			}
+			r.write(diskGateDiscriminator, head+tc.headDecl+")\n")
+			r.write(diskGateFixture, "new bytes\x00\x02")
+			r.write(diskGateKept, "old bytes\x00\x01")
+			r.write("pkg/proto/golden_previous_test.go", readsKept)
+			r.commit("change the entry layout")
+			headValue := r.value("payloadTypeEntries")
+			if headValue != tc.headValue {
+				t.Errorf("--values evaluates HEAD's spelling to %q, want %q", headValue, tc.headValue)
+			}
+			if (headValue != tagValue) != tc.wantBump {
+				t.Errorf("--values evaluates the tag's spelling to %q and HEAD's to %q, want them equal: %v", tagValue, headValue, !tc.wantBump)
+			}
+			out, err := r.gate(version)
+			if tc.wantBump && err != nil {
+				t.Fatalf("gate failed, want the value change counted as a bump: %v\n%s", err, out)
+			}
+			if !tc.wantBump {
+				if err == nil {
+					t.Fatalf("gate passed, want no bump counted:\n%s", out)
+				}
+				// The footer "without a version bump" follows an evaluation
+				// failure too, so only the discriminator's own diagnostic
+				// proves the two spellings were judged the same value.
+				if !strings.Contains(out, "changed without a version bump: no discriminator of it has a new value since") {
+					t.Errorf("failure does not say the discriminator kept its value:\n%s", out)
+				}
+				if strings.Contains(out, "cannot evaluate") {
+					t.Errorf("gate could not evaluate a spelling, want both evaluated to the same value:\n%s", out)
+				}
+			}
+		})
+	}
+
+	// A declaration the gate cannot evaluate as a whole is refused, never
+	// credited with the value of its first token.
+	for _, decl := range []string{
+		"\tpayloadTypeEntries byte = undeclared\n",
+		"\tpayloadTypeEntries = \"QR\" + suffix\n",
+		"\tpayloadTypeEntries = \"QR\" +\n\t\t\"SNAP1\"\n",
+		"\tpayloadTypeEntries = \"QR\\x00\"\n",
+		"\tpayloadTypeEntries = \"QR\" /* magic */\n",
+		"\tpayloadTypeEntries byte = 0x0b + 1\n",
+	} {
+		t.Run("unevaluable discriminator fails: "+strings.TrimSpace(decl), func(t *testing.T) {
+			r := newDiskGateRepo(t)
+			r.write(diskGateDiscriminator, head+decl+")\n")
+			r.write(diskGateFixture, "new bytes\x00\x02")
+			r.write(diskGateKept, "old bytes\x00\x01")
+			r.write("pkg/proto/golden_previous_test.go", readsKept)
+			r.commit("change the entry layout")
+			out, err := r.gate(version)
+			if err == nil {
+				t.Fatalf("gate passed a discriminator it cannot evaluate:\n%s", out)
+			}
+			if !strings.Contains(out, "cannot evaluate") {
+				t.Errorf("failure does not say the discriminator cannot be evaluated:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestDiskFormatGate_RetainedOlderRecords pins that a release keeps reading
+// the older layouts the last release still read: directories that release
+// wrote can hold records it retained in those layouts, so every kept fixture
+// at the tag stays kept, unchanged, and decoded by a passing test, whether or
+// not the current fixture changed.
+func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
+	const (
+		prev    = "v1.0.0-rc.3"
+		version = "1.0.0-rc.4"
+	)
+	// released returns a repository whose tag prev keeps the rc.2 bytes and
+	// a test that decodes them.
+	released := func(t *testing.T) *diskGateRepo {
+		r := newDiskGateRepo(t)
+		r.change(true, readsKept)
+		r.git("-c", "tag.gpgsign=false", "tag", prev)
+		return r
+	}
+
+	t.Run("retained record still read passes", func(t *testing.T) {
+		r := released(t)
+		r.commit("no layout change")
+		if out, err := r.gateAt(prev, version); err != nil {
+			t.Fatalf("gate failed with the retained record still read: %v\n%s", err, out)
+		}
+	})
+	t.Run("retained record read through the shared fixture loader passes", func(t *testing.T) {
+		r := released(t)
+		r.write("pkg/internal/golden/golden.go", readFile(t, filepath.Join(repoRoot, "pkg/internal/golden/golden.go")))
+		r.write("pkg/proto/golden_previous_test.go", goldenLoaderReadsKept)
+		r.commit("load the kept copy through pkg/internal/golden")
+		if out, err := r.gateAt(prev, version); err != nil {
+			t.Fatalf("gate failed with the retained record read through golden.Load: %v\n%s", err, out)
+		}
+	})
+	t.Run("retained record read in a subtest of a file importing testing under an alias passes", func(t *testing.T) {
+		r := released(t)
+		r.write("pkg/proto/golden_previous_test.go", aliasedTestingReadsKept)
+		r.commit("import testing under an alias")
+		if out, err := r.gateAt(prev, version); err != nil {
+			t.Fatalf("gate failed with the retained record read under an aliased testing import: %v\n%s", err, out)
+		}
+	})
+	t.Run("retained record read in a test handing t to a resolved local method passes", func(t *testing.T) {
+		r := released(t)
+		r.write("pkg/proto/golden_previous_test.go", localMethodReadsKept)
+		r.commit("check the decoded bytes through a local method")
+		if out, err := r.gateAt(prev, version); err != nil {
+			t.Fatalf("gate failed with t handed to a resolved local method: %v\n%s", err, out)
+		}
+	})
+	goldenSrc := readFile(t, filepath.Join(repoRoot, "pkg/internal/golden/golden.go"))
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		test  string
+	}{
+		{"kept copy loaded through a name that shadows the golden import is refused",
+			map[string]string{"pkg/proto/oldfixture/oldfixture.go": oldfixtureLoader}, shadowedLoaderReadsKept},
+		{"kept copy loaded through another package at a path ending in /pkg/internal/golden is refused",
+			map[string]string{"pkg/proto/pkg/internal/golden/golden.go": goldenSrc}, nestedLoaderReadsKept},
+		{"kept copy loaded beside another golden function handed t is refused",
+			map[string]string{"pkg/internal/golden/other.go": goldenOther}, otherGoldenCallReadsKept},
+		{"kept copy decoded beside another package's method sharing a local function's name is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, sameNameMethodReadsKept},
+		{"kept copy decoded beside a local helper handing t to another package is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, helperHandsTOffReadsKept},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := released(t)
+			r.write("pkg/internal/golden/golden.go", goldenSrc)
+			for rel, content := range tc.files {
+				r.write(rel, content)
+			}
+			r.write("pkg/proto/golden_previous_test.go", tc.test)
+			r.commit("load the kept copy through a call the gate does not exempt")
+			out, err := r.gateAt(prev, version)
+			if err == nil {
+				t.Fatalf("gate passed with the kept copy loaded through a call it does not exempt:\n%s", out)
+			}
+			if want := "no test in pkg/proto names " + diskGateKept; !strings.Contains(out, want) {
+				t.Errorf("failure is not the gate's refusal %q:\n%s", want, out)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		drop func(r *diskGateRepo)
+	}{
+		{"older decoder dropped with its kept copy fails", func(r *diskGateRepo) {
+			r.git("rm", "-q", diskGateKept, "pkg/proto/golden_previous_test.go")
+			r.write("pkg/proto/codec.go", rejectsOldCodec)
+		}},
+		{"older decoder dropped, kept copy left fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/codec.go", rejectsOldCodec)
+		}},
+		{"test of the kept copy removed fails", func(r *diskGateRepo) {
+			r.git("rm", "-q", "pkg/proto/golden_previous_test.go")
+		}},
+		{"decode subtest skipped under a passing parent fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", subtestSkipsKept)
+		}},
+		{"decode subtest skipped behind a passing sibling of the same name fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", siblingShadowsKept)
+		}},
+		{"nested decode subtest skipped behind a passing '/' subtest of the same full name fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", flatShadowsNested)
+		}},
+		{"'/' decode subtest skipped behind passing nested subtests of the same full name fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", nestedShadowsFlat)
+		}},
+		{"'/' decode subtest skipped behind a passing child of a generated parent suffix fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", generatedParentShadows)
+		}},
+		{"decode subtest skipped behind a passing subtest a helper starts fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", helperShadowsKept)
+		}},
+		{"decode subtest skipped behind a passing subtest a local closure starts fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", closureShadowsKept)
+		}},
+		{"decode subtest skipped behind a passing subtest started on an outer t fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", outerTShadowsKept)
+		}},
+		{"decode subtest skipped behind a passing subtest a helper handed as a value starts fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", starterValueShadowsKept)
+		}},
+		{"decode subtest skipped behind a passing subtest started on an outer t under a computed name fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", computedShadowsKept)
+		}},
+		{"decode subtest a helper starts skipped under a parent that names the kept copy fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", helperSubtestSkipsKept)
+		}},
+		{"kept copy rewritten fails", func(r *diskGateRepo) {
+			r.write(diskGateKept, "new bytes\x00\x09")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := released(t)
+			tc.drop(r)
+			r.commit("drop the older layout")
+			out, err := r.gateAt(prev, version)
+			if err == nil {
+				t.Fatalf("gate passed with the %s record no longer read:\n%s", diskGateBaseline, out)
+			}
+			if !strings.Contains(out, diskGateKept) {
+				t.Errorf("failure does not name %s:\n%s", diskGateKept, out)
+			}
+		})
+	}
+}
+
 // wireOnlyFixtures are the pinned layouts only the wire gate guards: they are
 // never persisted.
 var wireOnlyFixtures = []string{
@@ -468,6 +1352,21 @@ func TestDiskFormatGate_DiscriminatorsDeclared(t *testing.T) {
 			t.Errorf("%s has no discriminator in the gate's table", f)
 		}
 	}
+
+	// The bump check compares evaluated values, so every discriminator must
+	// evaluate at HEAD: an integer (n:<decimal>) or a string (s:<text>).
+	declared := strings.Split(strings.TrimSpace(run("--discriminators")), "\n")
+	values := strings.Split(strings.TrimSpace(run("--values")), "\n")
+	if len(values) != len(declared) {
+		t.Fatalf("--values prints %d lines, --discriminators %d", len(values), len(declared))
+	}
+	value := regexp.MustCompile(`^(n:[0-9]+|s:\S+)$`)
+	for i, line := range values {
+		f := strings.Fields(line)
+		if len(f) != 4 || strings.Join(f[:3], " ") != declared[i] || !value.MatchString(f[3]) {
+			t.Errorf("--values line %q does not evaluate %q", line, declared[i])
+		}
+	}
 }
 
 // TestDiskFormatGate_ReleaseWireGateRunsIt pins that release-wire-gate runs
@@ -532,10 +1431,32 @@ func TestFormatVersioningDocsAgree(t *testing.T) {
 		t.Fatal("user.md's upgrade procedure has no step 1")
 	}
 	backup, _, _ = strings.Cut(backup, "\n2. ")
-	for _, want := range []string{"committed index", "has applied", "covers the committed index"} {
+	// The barrier runs on the source binary, v1.0.0-rc.1 included, which
+	// has RequestState.Result but no Wait; the scratch restore must not
+	// share a DataDir with production or the source replica.
+	for _, want := range []string{"committed index", "has applied", "covers the committed index", "RequestState.Result()", "deadline", "`Release`", "no error", "every `Config.DataDir` on scratch paths"} {
 		if !strings.Contains(backup, want) {
 			t.Errorf("user.md step 1 does not say %q:\n%s", want, backup)
 		}
+	}
+	if strings.Contains(backup, "(`RequestState.Wait`)") {
+		t.Errorf("user.md step 1 waits with RequestState.Wait, which v1.0.0-rc.1 lacks:\n%s", backup)
+	}
+	_, wipe, ok := strings.Cut(steps, "\n5. ")
+	if !ok {
+		t.Fatal("user.md's upgrade procedure has no step 5")
+	}
+	// A shard tree left in place under a Config.DataDir fails the import
+	// after the WAL is gone, so the restore goes to a fresh DataDir by
+	// default, and in place only the shard's own tree is deleted: a DataDir
+	// can be a shared root holding other data, so it is never emptied whole.
+	for _, want := range []string{"ImportSnapshotDirExistsError", "shared storage root", "fresh, dedicated, empty `DataDir`", "`<DataDir>/shard-<ShardID>`"} {
+		if !strings.Contains(wipe, want) {
+			t.Errorf("user.md step 5 does not say %q:\n%s", want, wipe)
+		}
+	}
+	if strings.Contains(wipe, "`Config.DataDir` that lies outside them") {
+		t.Errorf("user.md step 5 still wipes a whole Config.DataDir:\n%s", wipe)
 	}
 	_, keep, ok := strings.Cut(steps, "\n4. ")
 	if !ok {

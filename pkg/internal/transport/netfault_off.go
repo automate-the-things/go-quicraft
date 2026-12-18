@@ -39,8 +39,28 @@ type netFaultAction struct {
 	Drop       bool
 	Delay      time.Duration
 	Duplicates int
+	Seq        uint64
+	ID         uint64
+	Gen        uint64
 }
 
 // netFaultDecide is the no-op stand-in: the zero action, deliver once at once.
 // It is never called in this build.
 func netFaultDecide(_, _, _ uint64) netFaultAction { return netFaultAction{} }
+
+// netFaultSent is the no-op stand-in. It is never called in this build.
+func netFaultSent(_, _, _, _, _ uint64) {}
+
+// netFaultReceived is the no-op stand-in. It is never called in this build.
+func netFaultReceived(_, _, _, _ uint64) {}
+
+// netFaultRelease is the no-op stand-in. It is never called in this build.
+func netFaultRelease() {}
+
+// netFaultSnapshotStarted is the no-op stand-in: streams carry no identity in
+// this build. It is never called in this build.
+func netFaultSnapshotStarted(_, _ uint64) uint64 { return 0 }
+
+// netFaultSnapshotDelivered is the no-op stand-in. It is never called in
+// this build.
+func netFaultSnapshotDelivered(_, _, _ uint64) {}

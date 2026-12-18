@@ -78,10 +78,24 @@ must do:
    before any node stops. Stopping writes does not bring a lagging replica up
    to date, and a snapshot covers only what its replica has applied, so for
    each shard:
-   1. Stop all writes to the cluster.
-   2. Establish the shard's committed index: on the shard's leader
-      (`Host.LeaderID`), read `Host.DiagRaftState(shardID).Committed`. With
-      writes stopped it covers every acknowledged write.
+   1. Stop all writes to the cluster, and let the writers drain: every
+      proposal they made has returned, acknowledged or failed.
+   2. Establish the shard's committed index with a quorum-confirmed barrier:
+      call `Host.ReadIndex(ctx, shardID)` with a `ctx` that carries a deadline
+      (`context.WithTimeout`), wait for its result with
+      `RequestState.Result()`, which returns when the request completes or
+      that deadline passes, and `Release` the request state once you have
+      the result. Use the result only when `Result` returns no error: its
+      `Value` is then the read index, which the shard's leader confirms with a
+      quorum of the shard before it answers; on an error (`ErrTimeout`, no
+      leader) retry the barrier. That index is the committed index the backup
+      must cover. This works on the source binary of every route, v1.0.0-rc.1
+      included, which has no `RequestState.Wait`. Do not read it
+      from `Host.LeaderID` and `Host.DiagRaftState(shardID).Committed`: both
+      report the asking node's local state, and a partitioned former leader
+      reports a lower commit index after a majority has acknowledged newer
+      writes. Taken after the writers drained, the barrier covers every
+      acknowledged write.
    3. Wait until the backup source, the replica you back up from, has applied
       through it: its `Host.ShardInfo(shardID).LastApplied` is at or above
       the committed index.
@@ -91,38 +105,85 @@ must do:
       `ExportSnapshot` exports the latest existing snapshot, which can omit
       acknowledged writes, so take the snapshot after the wait and export
       after it.
-   5. Verify the backup restores and covers the committed index: restore it
-      on a scratch host running the target version (import the artifact as
-      described in
+   5. Verify the backup restores and covers the committed index: on scratch
+      storage with the target version, run the whole restore sequence of
+      step 5 below, from empty directories through the bootstrap of each
+      replica to the import of the artifact, with the scratch replicas'
+      `WALDir`, `NodeHostDir` and every `Config.DataDir` on scratch paths of
+      their own, never a production path or one the source replica uses
+      (see also
       [Back up and restore](../multi-group-host/user.md#back-up-and-restore)),
-      start the shard there, and check its `ShardInfo.LastApplied` is at or
-      above the committed index. The target refuses an artifact with an older
+      then start the shard there and check its `ShardInfo.LastApplied` is at
+      or above the committed index. The target refuses an artifact with an older
       artifact layout, so an artifact that does not import on the target is
       no restore point.
 
+   6. Store the backup where no node of the cluster mounts it: another
+      machine, or a disk taken off the node. Before step 5, fetch it from
+      there and compare its SHA-256 digest with the one taken when it was
+      verified.
+
    Do not delete any directory until every shard has a backup verified this
-   way. On the carry-over and step-through routes a restore point is
-   optional (see [Before upgrading](#before-upgrading)).
+   way and stored off the cluster. On the carry-over
+   and step-through routes a restore point is optional (see
+   [Before upgrading](#before-upgrading)).
 2. Stop every node.
 3. Replace the binary on every node, and rebuild every consuming repository,
    from one commit.
 4. Keep the data directories, and skip to step 6, on the carry-over route:
    the directories were written by v1.0.0-rc.2 or a later candidate and the
-   target is the release right after it. From v1.0.0-rc.2 each candidate
-   reads what the one before it wrote, whether or not a disk layout changed,
-   and the release gate refuses a candidate that does not
+   target is the release right after the one that wrote them. The cutoff is
+   the version that wrote the directories, not the target: a candidate reads
+   the directories its predecessor wrote, whether or not a disk layout
+   changed, only when that predecessor is v1.0.0-rc.2 or later, and the
+   release gate refuses a candidate that does not
    ([format versioning](architecture.md#format-versioning); see also the
-   [notes by release](#upgrade-notes-by-release)). On the step-through route,
-   run steps 2 to 6 once for each candidate in turn.
+   [notes by release](#upgrade-notes-by-release)). Directories written by
+   v1.0.0-rc.1 or an earlier build are never opened, so the upgrade to
+   v1.0.0-rc.2 from v1.0.0-rc.1 is a wipe and restore. On the step-through
+   route, run steps 2 to 6 once for each candidate in turn.
 5. On the wipe-and-restore route, and only once step 1 has a verified backup
-   of every shard, wipe every node: delete its
+   of every shard stored off the cluster and checked against its digest,
+   wipe every node: delete its
    `WALDir` and `NodeHostDir` contents, including the `WALFORMAT` marker
-   (segments left without it are refused with `ErrWALFormatMissing`). Keep the
+   (segments left without it are refused with `ErrWALFormatMissing`).
+   `Config.DataDir` can put a shard's snapshots and on-disk state anywhere,
+   and the import refuses to lay a snapshot over a directory that already
+   exists (`ImportSnapshotDirExistsError`), so a shard tree left in place
+   under a `DataDir` fails the restore after the WAL is gone. A `DataDir` can
+   be a shared storage root holding other applications' data, another
+   cluster's files or the very backup being restored, so never empty a
+   `DataDir` itself. By default, restore each shard that has a `DataDir`
+   into a fresh, dedicated, empty `DataDir` path and start it with that path
+   from then on. Only to restore in place, delete the one tree the shard owns
+   under it, `<DataDir>/shard-<ShardID>` (its snapshots and on-disk
+   state-machine store), once you have confirmed it holds nothing else.
+   Check `WALDir`, `NodeHostDir` and each shard's tree are empty, or absent,
+   before the restore. Keep the
    sealed root key unless the release notes list an encryption break. Then
    restore each shard from the backup verified in step 1: the
    application-level backup, or the verified artifact imported on every
-   replica of the shard as described in
-   [Back up and restore](../multi-group-host/user.md#back-up-and-restore).
+   replica of the shard. A wiped node cannot import yet: `ImportSnapshot`
+   looks the replica up in the LogDB before it reads the artifact, and on an
+   empty store it returns `ErrShardNotFound`, with or without
+   `WithImportDataDir`. So on each destination, first bootstrap the replica:
+   1. `StartShard` it as the shard was first started: the replica ID it had
+      on that node before the wipe, the shard's initial members and member
+      identities, and the same `Config`, above all the same `Config.DataDir`
+      (or the fresh path chosen above, used from now on), which fixes where
+      the import lays out the snapshot.
+   2. `StopShard` it as soon as `StartShard` returns, before the next node is
+      bootstrapped. Bootstrap one node at a time so no quorum of the shard
+      runs and nothing commits before the import.
+   3. Import the artifact, passing `WithImportDataDir` with that `DataDir`
+      (`""` if it has none), as described in
+      [Back up and restore](../multi-group-host/user.md#back-up-and-restore).
+
+   No peer remembers a replica's old ID or state here: the whole cluster is
+   empty, and the import sets the state on every replica of the shard.
+
+   Run this sequence on scratch storage first, as step 1 requires, and wipe
+   production only once it restores there.
 6. Start every node, and wait for `ShardInfo.Health` to leave `recovering` and
    `LastApplied` to catch up before the cluster takes traffic.
 
@@ -192,8 +253,14 @@ opened by 0.13.0-alpha or later is **not refused**: the marker passes, every
 chunk fails the new CRC, which reads as a torn first batch, and recovery
 truncates the segment to zero and opens with an empty log and no hard state.
 Term and vote regress, so a quorum member upgraded in place can vote twice in
-one term. Stop the node, wipe its WAL and NodeHost directories, upgrade and
-re-sync from peers, one replica at a time.
+one term. Do not upgrade such a node in place, and do not replace nodes one at
+a time: the boundary is a wipe, so the whole cluster takes the
+wipe-and-restore route of the [cold upgrade](#upgrade-path). Stop writes and
+take a verified backup of every shard on the old build, stored off the
+cluster; stop every node; start the upgraded build on empty directories; and
+import the backup. A shard founded without member identities has none in its
+artifact, so import it with `WithImportMemberIdentities`, mapping each replica
+ID to the `Host.NodeIdentity()` value its node reports on the upgraded build.
 
 ### Releases before 0.6.0
 
@@ -210,7 +277,7 @@ Changes from 0.4.0 that compile but fail at run time on a jump from 0.3.x:
 
 | Symptom | Meaning | Remedy |
 |---|---|---|
-| `ErrSealedStateUnauthenticated` on first unseal | the sealed root key predates the state MAC, or carries a version-1 tag | wipe and reseal: initialize a fresh barrier and re-sync the node's data from peers |
+| `ErrSealedStateUnauthenticated` on first unseal | the sealed root key predates the state MAC, or carries a version-1 tag | wipe and restore the whole cluster by the [cold upgrade](#upgrade-path), initializing a fresh barrier on every node's empty storage |
 | `ErrSessionsUnsupportedOnDisk` | client sessions on an `sm.DiskStateMachine` shard; the session table lives only in the snapshot stream, which an on-disk state machine never recovers from on restart | use no-op sessions (`Host.NoOPSession`) and idempotent operations |
 | `ErrKDFNotFIPSApproved` on unseal | an Argon2id-wrapped blob under FIPS mode | unseal once with FIPS off, re-seal with `NewSoftwareStrategyFIPS` (PBKDF2-SHA256) |
 
@@ -269,17 +336,23 @@ enforces it, and disagreement diverges the state machine silently.
 
 ## Troubleshooting
 
+When one of these errors follows an upgrade across a boundary the
+[notes by release](#upgrade-notes-by-release) mark as a wipe, the remedy is
+the whole-cluster wipe and restore of the [cold upgrade](#upgrade-path), never
+a replacement one node at a time. The remedies below are for a single node
+whose storage is damaged or was written elsewhere.
+
 | Symptom at start | Cause | Remedy |
 |---|---|---|
-| `ErrWALFormatMissing` | segments from a build older than the marker, or a marker deleted while segments were kept | wipe the WAL directory and re-sync |
-| `ErrWALFormatUnsupportedVersion` | the directory was written by a build with another WAL format | wipe and re-sync |
-| `ErrUnknownPayloadType` | an encrypted WAL opened with no barrier, or records from an older layout | open with the barrier; otherwise wipe and re-sync |
+| `ErrWALFormatMissing` | segments from a build older than the marker, or a marker deleted while segments were kept | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `ErrWALFormatUnsupportedVersion` | the directory was written by a build with another WAL format | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `ErrUnknownPayloadType` | an encrypted WAL opened with no barrier, or records from an older layout | open with the barrier; otherwise [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrKDFUnsupportedVersion` on unseal | the passphrase-sealed root key carries no KDF version byte in its metadata, or one naming no known KDF | wipe and reseal |
 | `ErrStrategyMismatch` on unseal | the passphrase-sealed root key's `Strategy` field is empty or names another strategy | wipe and reseal |
-| `ErrTruncatedBootstrapRecord` | a WAL bootstrap record ends at the address map without the `DataDir` field | wipe the WAL directory and re-sync |
+| `ErrTruncatedBootstrapRecord` | a WAL bootstrap record ends at the address map without the `DataDir` field | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrDirLocked` | another host, in this process or another, holds `host.lock` in `NodeHostDir` or `LOCK` in the WAL directory | stop the other opener; give each host its own directories |
-| `ErrHostIdentityMismatch` | `NodeHostDir/host.identity` records another `DeploymentID` | start with the recorded `DeploymentID`, or wipe the directory if it belongs to another cluster |
-| `waldb.ErrCompactionFloorsMalformed` | the WAL directory's `COMPACTED` file is damaged | wipe the WAL directory and re-sync |
+| `ErrHostIdentityMismatch` | `NodeHostDir/host.identity` records another `DeploymentID` | start with the recorded `DeploymentID`, or, if the directory belongs to another cluster, [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `waldb.ErrCompactionFloorsMalformed` | the WAL directory's `COMPACTED` file is damaged | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrSessionPolicyMismatch` (from `StartShard`, or `OnShardFailed` on a joiner) | the replica's session settings disagree with the policy its shard committed | start the replica with the shard's values |
 | `*SnapshotArtifactError` on import | the artifact has no trailer, or was damaged | export it again with a current build |
 | every message from a member dropped as `missing_identity` | the data was written by a build that did not require identities, or by a host without a transport | wipe and re-sync from a cluster founded with `Config.MemberIdentities` |

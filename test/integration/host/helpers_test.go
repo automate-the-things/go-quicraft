@@ -1077,17 +1077,6 @@ func (c *testCluster) takeHost(idx int) *quicraft.Host {
 	return c.hosts[idx]
 }
 
-// liveNodes returns the count of nodes that are not stopped.
-func (c *testCluster) liveNodes() int {
-	count := 0
-	for i := range c.stopped {
-		if !c.stopped[i].Load() {
-			count++
-		}
-	}
-	return count
-}
-
 // testShardConfigWithSnapshot creates a per-shard config with aggressive
 // snapshot settings to force log compaction for testing.
 func testShardConfigWithSnapshot(shardID, replicaID, snapshotEntries, compactionOverhead uint64) config.Config {

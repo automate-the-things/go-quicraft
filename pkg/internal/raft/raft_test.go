@@ -11689,52 +11689,95 @@ func TestRaft_LeaderTransfer_ObserverReturnsNotVoter(t *testing.T) {
 // Batch config change does not leave pendingConfigChange stuck
 // ---------------------------------------------------------------------------
 
-// TestRaft_BatchConfigChange_DoesNotStickPendingFlag verifies that proposing
-// two config change entries in a single batch returns ErrPendingConfigChange
-// but does NOT leave pendingConfigChange permanently true. A subsequent
-// single config change proposal must succeed.
+// TestRaft_BatchConfigChange_DoesNotStickPendingFlag verifies that a batch
+// of two config change entries appends the first and refuses only the
+// second with ErrPendingConfigChange (one change at a time), and that a
+// batch whose only config change is refused does NOT leave
+// pendingConfigChange true.
 func TestRaft_BatchConfigChange_DoesNotStickPendingFlag(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
 	r.drainMessages()
 
-	// Batch two config change entries in one proposal. This must be
-	// rejected because only one config change can be pending at a time.
+	// A refused-only membership change must not arm the flag.
 	err := r.step(proto.Message{
 		Type: proto.Propose, Origin: proto.OriginLocal,
 		Entries: []proto.Entry{
-			{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(11)},
-			{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(12)},
+			{Type: proto.EntryConfigChange, Cmd: []byte("not a config change")},
 		},
 	})
-	if !errors.Is(err, ErrPendingConfigChange) {
-		t.Fatalf("expected ErrPendingConfigChange for dual-CC batch, got %v", err)
+	if !errors.Is(err, ErrConfigChangeUnmarshal) {
+		t.Fatalf("expected ErrConfigChangeUnmarshal for an undecodable change, got %v", err)
 	}
-	// Critical: pendingConfigChange must NOT be stuck true.
 	if r.pendingConfigChange {
-		t.Fatal("pendingConfigChange stuck true after rejected dual-CC batch")
+		t.Fatal("pendingConfigChange stuck true after a refused config change")
+	}
+
+	// Two changes in one batch: the first is appended, the second refused.
+	last := r.log.lastIndex()
+	err = r.step(proto.Message{
+		Type: proto.Propose, Origin: proto.OriginLocal,
+		Entries: []proto.Entry{
+			{Key: 11, Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(11)},
+			{Key: 12, Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(12)},
+		},
+	})
+	var refused *ProposalEntriesRefusedError
+	if !errors.As(err, &refused) || !errors.Is(err, ErrPendingConfigChange) {
+		t.Fatalf("expected a *ProposalEntriesRefusedError wrapping ErrPendingConfigChange for dual-CC batch, got %v", err)
+	}
+	if len(refused.Refused) != 1 || refused.Refused[0].Entry.Key != 12 || refused.Refused[0].Pos != 1 {
+		t.Fatalf("refused %+v, want only key 12 at position 1", refused.Refused)
+	}
+	if got := r.log.lastIndex(); got != last+1 {
+		t.Fatalf("lastIndex %d -> %d, want %d", last, got, last+1)
+	}
+	if !r.pendingConfigChange {
+		t.Fatal("pendingConfigChange should be true after the first change was appended")
 	}
 }
 
-// TestRaft_BatchConfigChange_SubsequentSingleSucceeds verifies that after
-// rejecting a batch with two config changes, a subsequent single config
-// change proposal succeeds.
+// TestRaft_BatchConfigChange_SubsequentSingleSucceeds verifies that a batch
+// whose config changes are all refused, each alone with its own error and
+// batch position, appends nothing and leaves no change pending, so a
+// subsequent single config change proposal succeeds. Each change decodes but
+// carries bytes past its encoding: neither is judged a change, so neither
+// holds the other back with ErrPendingConfigChange.
 func TestRaft_BatchConfigChange_SubsequentSingleSucceeds(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
 	r.drainMessages()
 
-	// Reject dual-CC batch.
-	_ = r.step(proto.Message{
+	last := r.log.lastIndex()
+	err := r.step(proto.Message{
 		Type: proto.Propose, Origin: proto.OriginLocal,
 		Entries: []proto.Entry{
-			{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(11)},
-			{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(12)},
+			{Key: 11, Type: proto.EntryConfigChange, Cmd: append(testConfigChangeCmd(11), 0)},
+			{Key: 12, Type: proto.EntryConfigChange, Cmd: append(testConfigChangeCmd(12), 0)},
 		},
 	})
+	var refused *ProposalEntriesRefusedError
+	if !errors.As(err, &refused) {
+		t.Fatalf("batch of two changes with trailing bytes: err = %v, want *ProposalEntriesRefusedError", err)
+	}
+	if len(refused.Refused) != 2 {
+		t.Fatalf("refused %+v, want both changes", refused.Refused)
+	}
+	for i, re := range refused.Refused {
+		if re.Pos != i || re.Entry.Key != uint64(11+i) || !errors.Is(re.Err, ErrConfigChangeUnmarshal) {
+			t.Fatalf("refused[%d] = key %d at %d with %v, want key %d at %d with %v",
+				i, re.Entry.Key, re.Pos, re.Err, 11+i, i, ErrConfigChangeUnmarshal)
+		}
+	}
+	if got := r.log.lastIndex(); got != last {
+		t.Fatalf("lastIndex %d -> %d after a fully refused batch, want unchanged", last, got)
+	}
+	if r.pendingConfigChange {
+		t.Fatal("pendingConfigChange true after a fully refused batch")
+	}
 
 	// Single config change must succeed after rejection.
-	err := r.step(proto.Message{
+	err = r.step(proto.Message{
 		Type: proto.Propose, Origin: proto.OriginLocal,
 		Entries: []proto.Entry{
 			{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(14)},
@@ -11742,6 +11785,9 @@ func TestRaft_BatchConfigChange_SubsequentSingleSucceeds(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("single config change after batch rejection should succeed, got %v", err)
+	}
+	if got := r.log.lastIndex(); got != last+1 {
+		t.Fatalf("lastIndex %d -> %d after the single change, want %d", last, got, last+1)
 	}
 	if !r.pendingConfigChange {
 		t.Fatal("pendingConfigChange should be true after successful single config change")

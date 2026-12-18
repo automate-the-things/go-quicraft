@@ -79,6 +79,9 @@ type PrometheusMetricsCollector struct {
 http.Handle("/metrics", promhttp.HandlerFor(c.Registry, promhttp.HandlerOpts{}))
 ```
 
+Use one collector per host, and pass it to `WithMetrics` by pointer, as the
+constructors return it.
+
 `NewPrometheusMetricsCollector()` uses the zero `config.MetricsConfig`, so
 per-shard metrics are off. The label mode cannot change after construction.
 

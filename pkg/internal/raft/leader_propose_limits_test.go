@@ -202,3 +202,102 @@ func TestLeaderPropose_InvalidEntryRefusedAlone(t *testing.T) {
 		}
 	}
 }
+
+// TestLeaderPropose_ConfigChangeTrailingBytesRefused pins (#1547) that the
+// payload-limit exemption covers a valid membership encoding only: a
+// config change whose Cmd carries bytes past the decoded change is refused
+// with ErrConfigChangeUnmarshal, local or follower-forwarded, and nothing is
+// appended.
+func TestLeaderPropose_ConfigChangeTrailingBytesRefused(t *testing.T) {
+	// The limit admits the whole command, so the decoder alone refuses it.
+	const limit = 1 << 20
+	for _, remote := range []bool{false, true} {
+		r := limitsLeader(t, limit, 0, config.NoCompression)
+		cmd := append(testConfigChangeCmd(4), bytes.Repeat([]byte("x"), 4096)...)
+		last := r.log.lastIndex()
+		err := r.step(limitsPropose(r, remote, []proto.Entry{{Key: 1, Type: proto.EntryConfigChange, Cmd: cmd}}))
+		if !errors.Is(err, ErrConfigChangeUnmarshal) {
+			t.Fatalf("remote=%v: step returned %v, want ErrConfigChangeUnmarshal", remote, err)
+		}
+		if got := r.log.lastIndex(); got != last {
+			t.Fatalf("remote=%v: lastIndex %d -> %d, want unchanged", remote, last, got)
+		}
+		if r.pendingConfigChange {
+			t.Fatalf("remote=%v: a refused config change armed pendingConfigChange", remote)
+		}
+	}
+}
+
+// TestLeaderPropose_ConfigChangeTrailingBytesSizeChecked pins that a
+// membership command is exempt from the payload limit only when the
+// propose-time decoder consumes all of it: one with trailing bytes is held
+// to the limit like an application entry, pending change or not.
+func TestLeaderPropose_ConfigChangeTrailingBytesSizeChecked(t *testing.T) {
+	const limit = 63
+	for _, remote := range []bool{false, true} {
+		for _, pending := range []bool{false, true} {
+			r := limitsLeader(t, limit, 0, config.NoCompression)
+			if pending {
+				if err := r.step(limitsPropose(r, remote, []proto.Entry{{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(5)}})); err != nil {
+					t.Fatalf("remote=%v: first config change refused: %v", remote, err)
+				}
+			}
+			cmd := append(testConfigChangeCmd(4), bytes.Repeat([]byte("x"), 4096)...)
+			last := r.log.lastIndex()
+			err := r.step(limitsPropose(r, remote, []proto.Entry{{Key: 1, Type: proto.EntryConfigChange, Cmd: cmd}}))
+			if !errors.Is(err, ErrEntryTooLarge) {
+				t.Fatalf("remote=%v pending=%v: step returned %v, want ErrEntryTooLarge", remote, pending, err)
+			}
+			if got := r.log.lastIndex(); got != last {
+				t.Fatalf("remote=%v pending=%v: lastIndex %d -> %d, want unchanged", remote, pending, last, got)
+			}
+		}
+	}
+}
+
+// TestLeaderPropose_ConfigChangeRefusedAlone pins (#1547) that a membership
+// change refused because another is pending is refused alone: in a batch of
+// an over-limit entry, a reserved-type entry, a valid write and a refused
+// change, the valid write is appended and each refused entry carries its own
+// error and batch position, local or follower-forwarded.
+func TestLeaderPropose_ConfigChangeRefusedAlone(t *testing.T) {
+	const limit = 64
+	for _, remote := range []bool{false, true} {
+		r := limitsLeader(t, limit, 0, config.NoCompression)
+		// An appended, unapplied change makes the next one pending.
+		if err := r.step(limitsPropose(r, remote, []proto.Entry{{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(5)}})); err != nil {
+			t.Fatalf("remote=%v: first config change refused: %v", remote, err)
+		}
+		last := r.log.lastIndex()
+		err := r.step(limitsPropose(r, remote, []proto.Entry{
+			{Key: 1, Type: proto.EntryNormal, Cmd: bytes.Repeat([]byte("a"), limit+1)},
+			{Key: 2, Type: proto.EntryNormal | proto.EntryCompressFlag, Cmd: []byte("b")},
+			{Key: 3, Type: proto.EntryNormal, Cmd: []byte("c")},
+			{Key: 4, Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(4)},
+		}))
+		var refused *ProposalEntriesRefusedError
+		if !errors.As(err, &refused) {
+			t.Fatalf("remote=%v: step returned %v, want *ProposalEntriesRefusedError", remote, err)
+		}
+		want := []struct {
+			key uint64
+			pos int
+			err error
+		}{{1, 0, ErrEntryTooLarge}, {2, 1, ErrReservedEntryType}, {4, 3, ErrPendingConfigChange}}
+		if len(refused.Refused) != len(want) {
+			t.Fatalf("remote=%v: refused %+v, want %d entries", remote, refused.Refused, len(want))
+		}
+		for i, w := range want {
+			got := refused.Refused[i]
+			if got.Entry.Key != w.key || got.Pos != w.pos || !errors.Is(got.Err, w.err) {
+				t.Fatalf("remote=%v: refused[%d] = key %d pos %d %v, want key %d pos %d %v", remote, i, got.Entry.Key, got.Pos, got.Err, w.key, w.pos, w.err)
+			}
+		}
+		if got := r.log.lastIndex(); got != last+1 {
+			t.Fatalf("remote=%v: lastIndex %d -> %d, want %d", remote, last, got, last+1)
+		}
+		if ents, eerr := r.log.entries(last+1, last+2, ^uint64(0)); eerr != nil || len(ents) != 1 || ents[0].Key != 3 {
+			t.Fatalf("remote=%v: appended %+v (%v), want key 3", remote, ents, eerr)
+		}
+	}
+}

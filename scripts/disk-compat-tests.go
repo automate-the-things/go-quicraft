@@ -6,14 +6,32 @@
 // disk-compat-tests.go <package-dir> <kept-file-name>
 //
 // Helper of scripts/check-disk-format.sh, run with go run. It prints, one per
-// line, the name of every test function in <package-dir>'s _test.go files
-// that can be the compatibility test of a kept fixture: a func TestXxx whose
-// body holds <kept-file-name> inside a string literal (a comment does not
-// count) and calls a function or method the package declares in a non-test
-// file (the production reader the kept bytes are fed through). The gate then
-// runs exactly those tests and requires each to pass; that the test checks
-// the decoded result is the test's own assertion, which a passing run
-// proves it made. Exit status 2 means the package could not be parsed.
+// line, the full name (as go test -v reports it) of every test in
+// <package-dir>'s _test.go files that can be the compatibility test of a kept
+// fixture: a func TestXxx, or a subtest it starts with t.Run and a string
+// literal name ("TestXxx/old_layout"), whose own statements (outside any
+// function literal) hold <kept-file-name> inside a string literal (a comment
+// does not count) and call a function or method the package declares in a
+// non-test file (the production reader the kept bytes are fed through), and
+// that can start no subtest of its own (no Run call, no helper of the package
+// that can start one, and no call of another package handed a t but the
+// shared fixture loader's). A test that starts subtests passes when
+// they skip, so only a leaf can prove the decode ran: the kept bytes fed
+// through a table into subtests with computed names are found by no test.
+// The gate then runs exactly those tests and requires each one's own PASS
+// line, so a test's full name must identify it. Every name is compared in the
+// one form go test -v reports and the gate matches, the full '/'-joined name,
+// so a subtest named "B/C" and a subtest "C" nested under "B" are the same
+// name. A decoding test is refused when another test can take its full name
+// or the full name of a test above it first (a repeated name at any depth, a
+// test in a loop or function literal, or a subtest with a computed name or
+// body above or beside it, or a call to a helper of the package that can
+// start a subtest anywhere in the test), or when its literal name, or a '/'-separated part
+// of it, ends like the "#NN" suffix go test gives a repeated name (a parent's
+// generated suffix sits in the middle of a reported name). That the test checks the decoded
+// result is the test's own assertion, which a passing run proves it made.
+// Exit status 2 means the package could not be parsed or a decoding
+// subtest's name is ambiguous.
 package main
 
 import (
@@ -23,9 +41,11 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 func main() {
@@ -52,11 +72,15 @@ func compatTests(dir, kept string) ([]string, error) {
 	fset := token.NewFileSet()
 	production := map[string]bool{}
 	var tests []*ast.File
+	// A directory holds a package and its external _test package: each is
+	// resolved against its own declarations.
+	byPkg := map[string][]*ast.File{}
 	for _, p := range paths {
 		f, err := parser.ParseFile(fset, p, nil, parser.SkipObjectResolution)
 		if err != nil {
 			return nil, err
 		}
+		byPkg[f.Name.Name] = append(byPkg[f.Name.Name], f)
 		if strings.HasSuffix(p, "_test.go") {
 			tests = append(tests, f)
 			continue
@@ -67,15 +91,37 @@ func compatTests(dir, kept string) ([]string, error) {
 			}
 		}
 	}
+	loader := goldenPath()
+	decls := map[string]*pkgDecls{}
+	starters := map[string]map[string]bool{}
+	for pkg, files := range byPkg {
+		decls[pkg] = indexDecls(files)
+		starters[pkg] = subtestStarters(files, decls[pkg], loader)
+	}
 	var names []string
 	for _, f := range tests {
+		golden, tp := goldenImports(f, loader), testingImports(f)
+		pkg := f.Name.Name
 		for _, d := range f.Decls {
 			fn, ok := d.(*ast.FuncDecl)
 			if !ok || fn.Recv != nil || fn.Body == nil || !isTestName(fn.Name.Name) {
 				continue
 			}
-			if namesKept(fn.Body, kept) && callsProduction(fn.Body, production) {
-				names = append(names, fn.Name.Name)
+			sc := newTestScope(fn, starters[pkg], decls[pkg], golden, tp)
+			found, err := decodingTests(fn.Name.Name, nil, fn.Body, kept, production, sc)
+			if err != nil {
+				return nil, err
+			}
+			if len(found) > 0 {
+				counts, open := reportedNames(fn, sc)
+				for _, d := range found {
+					if why := ambiguousName(d.chain, counts, open); why != "" {
+						return nil, fmt.Errorf("%s, which reads %s, %s: go test may report another test under that name", d.full(), kept, why)
+					}
+				}
+			}
+			for _, d := range found {
+				names = append(names, d.full())
 			}
 		}
 	}
@@ -93,33 +139,904 @@ func isTestName(name string) bool {
 	return rest == "" || !(rest[0] >= 'a' && rest[0] <= 'z')
 }
 
-func namesKept(body *ast.BlockStmt, kept string) bool {
-	found := false
+// decodingTests returns name, with above (the full names of the tests that
+// start it, outermost first) as its chain, when body, the body of the test or subtest
+// name, is a leaf that decodes kept itself (see the file comment), and the
+// decoding tests of every subtest body starts with a string literal name. It
+// fails when a '/'-separated part of such a subtest's own name ends like a
+// "#NN" suffix: "old#01/layout" is the name go test gives the child
+// "layout" of a repeated "old".
+// decodingTest is a test found to decode the kept bytes: chain holds the full
+// names of the tests that start it, outermost first, then its own.
+type decodingTest struct {
+	chain []string
+}
+
+// full returns the full name go test reports the decoding test under.
+func (d decodingTest) full() string { return d.chain[len(d.chain)-1] }
+
+func decodingTests(name string, above []string, body *ast.BlockStmt, kept string, production map[string]bool, sc testScope) ([]decodingTest, error) {
+	chain := append(slices.Clip(above), name)
+	var names []decodingTest
+	var walkErr error
+	namesKept, callsProduction, startsSubtest := false, false, false
 	ast.Inspect(body, func(n ast.Node) bool {
-		if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-			if s, err := strconv.Unquote(lit.Value); err == nil && strings.Contains(s, kept) {
-				found = true
+		if walkErr != nil {
+			return false
+		}
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.BasicLit:
+			if n.Kind == token.STRING {
+				if s, err := strconv.Unquote(n.Value); err == nil && strings.Contains(s, kept) {
+					namesKept = true
+				}
 			}
+		case *ast.CallExpr:
+			if isRunCall(n) {
+				startsSubtest = true
+				sub, okName := literalName(n.Args[0])
+				fn, okFn := n.Args[1].(*ast.FuncLit)
+				if okName && okFn {
+					full := name + "/" + subtestName(sub)
+					found, err := decodingTests(full, chain, fn.Body, kept, production, sc)
+					if err != nil {
+						walkErr = err
+						return false
+					}
+					if len(found) > 0 && slices.ContainsFunc(strings.Split(subtestName(sub), "/"), suffixed) {
+						walkErr = fmt.Errorf("%s, which reads %s, has a name part ending like the #NN suffix go test gives a repeated name: go test may report another subtest under that name", full, kept)
+						return false
+					}
+					names = append(names, found...)
+				}
+			}
+			callsProduction = callsProduction || production[calleeName(n)]
+		}
+		return true
+	})
+	if walkErr != nil {
+		return nil, walkErr
+	}
+	if namesKept && callsProduction && !startsSubtest && !sc.mayStartSubtest(body) {
+		names = append(names, decodingTest{chain: chain})
+	}
+	return names, nil
+}
+
+// literalName returns the value of arg when it is a string literal.
+// isRunCall reports whether call has the shape of t.Run(name, f).
+func isRunCall(call *ast.CallExpr) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == "Run" && len(call.Args) == 2
+}
+
+func literalName(arg ast.Expr) (string, bool) {
+	lit, ok := arg.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	s, err := strconv.Unquote(lit.Value)
+	return s, err == nil
+}
+
+// reportedNames counts, by the full name package testing reports, every
+// subtest the test fn starts anywhere in its body, at every depth. The full
+// name is the one form every name is compared in: the parent's full name, a
+// '/', and the subtest's name rewritten as testing reports it, so a name that
+// holds a '/' ("B/C") and a subtest nested under another ("B", then "C") count
+// as the same name, the one go test -v prints and the gate matches. A call
+// inside a loop or a function literal can run more than once, so it counts
+// twice. open lists the full names of the tests that start a subtest whose
+// name is not a string literal, or whose body is not a function literal: any
+// name under those can be reported at run time.
+//
+// The nesting is read from the source, so the test name is opened whenever
+// the source may not match the test a subtest runs under:
+//   - a Run call whose receiver is not the *testing.T parameter of the body
+//     it is written in (an outer t, a field, a call or any other expression),
+//     or a Run call in a function literal that binds that name again;
+//   - a statement that assigns to a name bound to a *testing.T;
+//   - any use of the name of a helper that can start a subtest (see
+//     subtestStarters), called or handed on as a value: the helper may be
+//     handed the t of the test or of any test above the call;
+//   - a call handed a *testing.T whose function is not declared in the
+//     package: a local closure, a field, a helper of another package or a call
+//     the name of which cannot be read may start a subtest under whatever test
+//     it is handed. The project's shared fixture loader, Load and Check of
+//     pkg/internal/golden, is the one exception (see fixtureCall).
+//
+// Every subtest of an opened test name is then refused as ambiguous.
+func reportedNames(fn *ast.FuncDecl, sc testScope) (counts map[string]int, open []string) {
+	w := &nameWalker{
+		testScope: sc,
+		name:      fn.Name.Name,
+		counts:    map[string]int{fn.Name.Name: 1},
+	}
+	w.visit(w.name, tParam(fn.Type, sc.testing), fn.Body, false)
+	return w.counts, w.open
+}
+
+// nameWalker holds the state reportedNames builds while it walks one test.
+type nameWalker struct {
+	testScope
+	name   string
+	counts map[string]int
+	open   []string
+}
+
+// visit walks root, written in the subtest parent, whose Run calls must use
+// the receiver recv. repeated says root can run more than once.
+func (w *nameWalker) visit(parent, recv string, root ast.Node, repeated bool) {
+	ast.Inspect(root, func(n ast.Node) bool {
+		if n == nil || n == root {
+			return true
+		}
+		if rebindsT(n, w.tNames) {
+			w.open = append(w.open, w.name)
+		}
+		switch n := n.(type) {
+		case *ast.ForStmt, *ast.RangeStmt:
+			w.visit(parent, recv, n, true)
+			return false
+		case *ast.FuncLit:
+			w.visit(parent, shadowed(recv, n.Type), n, true)
+			return false
+		case *ast.CallExpr:
+			if isRunCall(n) {
+				w.visitRun(parent, recv, n, repeated)
+				return false
+			}
+			if w.handsTOff(n) {
+				w.open = append(w.open, w.name)
+			}
+		case *ast.Ident:
+			if w.starters[n.Name] {
+				w.open = append(w.open, w.name)
+			}
+		}
+		return true
+	})
+}
+
+// visitRun counts the subtest call starts in parent and walks its body.
+func (w *nameWalker) visitRun(parent, recv string, call *ast.CallExpr, repeated bool) {
+	sel := call.Fun.(*ast.SelectorExpr)
+	if id, ok := sel.X.(*ast.Ident); !ok || recv == "" || id.Name != recv {
+		w.open = append(w.open, w.name)
+	}
+	w.visit(parent, recv, sel.X, repeated)
+	w.visit(parent, recv, call.Args[0], repeated)
+	fn, isBody := call.Args[1].(*ast.FuncLit)
+	if !isBody {
+		w.visit(parent, recv, call.Args[1], repeated)
+	}
+	sub, ok := literalName(call.Args[0])
+	full := parent + "/" + subtestName(sub)
+	switch {
+	case !ok:
+		// Any name under parent can be reported, but the body is still
+		// walked: a Run call on the t of a test above it, or a helper it
+		// hands a t to, can start a subtest outside parent. A raw NUL never
+		// appears in a reported name (subtestName quotes it), so nothing
+		// counted under this placeholder can match a decoding test's chain.
+		w.open = append(w.open, parent)
+		full = parent + "/\x00computed"
+	case repeated:
+		w.counts[full] += 2
+	default:
+		w.counts[full]++
+	}
+	if isBody {
+		w.visit(full, tParam(fn.Type, w.testing), fn.Body, repeated)
+	} else {
+		w.open = append(w.open, full)
+	}
+}
+
+// tParam returns the name of the first parameter of ft when it is a named
+// *testing.T or testing.TB, or "" when there is none or it is "_".
+func tParam(ft *ast.FuncType, tp testingPkg) string {
+	if ft.Params == nil || len(ft.Params.List) == 0 {
+		return ""
+	}
+	first := ft.Params.List[0]
+	if !isTestingT(first.Type, tp) || len(first.Names) == 0 || first.Names[0].Name == "_" {
+		return ""
+	}
+	return first.Names[0].Name
+}
+
+// shadowed returns recv, or "" when ft binds a parameter of that name, so a
+// Run call on it in the function literal is not credited to the enclosing
+// subtest.
+func shadowed(recv string, ft *ast.FuncType) string {
+	if ft.Params == nil {
+		return recv
+	}
+	for _, field := range ft.Params.List {
+		for _, id := range field.Names {
+			if id.Name == recv {
+				return ""
+			}
+		}
+	}
+	return recv
+}
+
+// rebindsT reports whether n assigns to, or declares again, one of the names
+// in tNames: after it the name may hold the t of another test.
+func rebindsT(n ast.Node, tNames map[string]bool) bool {
+	var targets []ast.Expr
+	switch n := n.(type) {
+	case *ast.AssignStmt:
+		targets = n.Lhs
+	case *ast.RangeStmt:
+		targets = []ast.Expr{n.Key, n.Value}
+	case *ast.ValueSpec:
+		for _, id := range n.Names {
+			targets = append(targets, id)
+		}
+	}
+	for _, e := range targets {
+		if id, ok := e.(*ast.Ident); ok && tNames[id.Name] {
+			return true
+		}
+	}
+	return false
+}
+
+// ambiguousName says why the decoding test whose chain (the full names of
+// the tests that start it and its own, outermost first) is chain may not be
+// reported under its full name, or "" when it is. Package testing gives the
+// second test of a full name a "#NN" suffix, so the test is identified only
+// when no other test can be reported under its full name or under the full
+// name of any test that actually starts it, and no test whose full name is a
+// '/'-prefix of its own starts a subtest that can take any name. A '/'-prefix
+// of the full name that names no test above it ("old" for a flat subtest
+// "old/layout") does not rename it, so repeated tests of that name do not
+// make it ambiguous.
+func ambiguousName(chain []string, counts map[string]int, open []string) string {
+	for _, n := range chain {
+		if counts[n] > 1 {
+			return fmt.Sprintf("shares the reported name %s with another test (a '/' in a subtest name nests it), or starts in a loop or function literal", n)
+		}
+	}
+	full := chain[len(chain)-1]
+	for _, p := range open {
+		if strings.HasPrefix(full, p+"/") {
+			return fmt.Sprintf("has a subtest of %s with a computed name or body, or started by a helper, above or beside it", p)
+		}
+	}
+	return ""
+}
+
+// suffixed reports whether name ends in '#' and one or more digits.
+func suffixed(name string) bool {
+	i := strings.LastIndexByte(name, '#')
+	if i < 0 || i == len(name)-1 {
+		return false
+	}
+	for _, r := range name[i+1:] {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// calleeName returns the name a call's function is declared under: the
+// identifier of f(...) or the selected name of x.f(...), or "".
+func calleeName(call *ast.CallExpr) string {
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		return fun.Name
+	case *ast.SelectorExpr:
+		return fun.Sel.Name
+	}
+	return ""
+}
+
+// subtestStarters returns the names of the package's functions, methods and
+// package-level variables that can start a subtest: their body, function
+// literals included, holds a t.Run call, hands a *testing.T to a call it
+// cannot resolve to a declaration of the package (see callScope.handsTOff),
+// or uses the name of another of them, called or as a value (an argument, an
+// assigned value, a table element or a method value), since a function handed
+// a starter may call it. A helper that hands its t to another package's
+// function, a method of a value of unknown type or a local closure is a
+// starter: that call may start a subtest under the t it is handed.
+// Names are used alone, without a receiver or package, so a name shared by
+// a starter and another function counts as a starter: the gate refuses a test
+// it cannot prove identified rather than credit a sibling's PASS.
+func subtestStarters(files []*ast.File, decls *pkgDecls, loader string) map[string]bool {
+	type body struct {
+		node ast.Node
+		cs   callScope
+	}
+	bodies := map[string][]body{}
+	for _, f := range files {
+		golden, tp := goldenImports(f, loader), testingImports(f)
+		for _, d := range f.Decls {
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				if d.Body != nil {
+					name := d.Name.Name
+					if recv := recvTypeName(d); recv != "" {
+						name = recv + "." + name
+					}
+					bodies[name] = append(bodies[name], body{d.Body, newCallScope(d, decls, golden, tp)})
+				}
+			case *ast.GenDecl:
+				for _, sp := range d.Specs {
+					vs, ok := sp.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, n := range vs.Names {
+						if i < len(vs.Values) {
+							v := vs.Values[i]
+							bodies[n.Name] = append(bodies[n.Name], body{v, newCallScope(v, decls, golden, tp)})
+						}
+					}
+				}
+			}
+		}
+	}
+	starts := map[string]bool{}
+	names := map[string]bool{}
+	for changed := true; changed; {
+		changed = false
+		for key, bs := range bodies {
+			if starts[key] {
+				continue
+			}
+			for _, b := range bs {
+				if startsSubtest(b.node, b.cs, names) {
+					starts[key] = true
+					names[key[strings.LastIndexByte(key, '.')+1:]] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return names
+}
+
+// startsSubtest reports whether b holds a t.Run call, a call cs cannot resolve
+// that is handed a *testing.T, or uses a name in starters.
+func startsSubtest(b ast.Node, cs callScope, starters map[string]bool) bool {
+	found := false
+	ast.Inspect(b, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.CallExpr:
+			found = found || isRunCall(n) || cs.handsTOff(n)
+		case *ast.Ident:
+			found = found || starters[n.Name]
 		}
 		return !found
 	})
 	return found
 }
 
-func callsProduction(body *ast.BlockStmt, production map[string]bool) bool {
+// testingTNames returns the names fn and the function literals in it give a
+// *testing.T or testing.TB parameter. Names are not scoped: a name bound to a
+// *testing.T anywhere in fn counts everywhere in it, which can only open more
+// test names.
+func testingTNames(fn ast.Node, tp testingPkg) map[string]bool {
+	names := map[string]bool{}
+	ast.Inspect(fn, func(n ast.Node) bool {
+		ft, ok := n.(*ast.FuncType)
+		if !ok || ft.Params == nil {
+			return true
+		}
+		for _, field := range ft.Params.List {
+			if !isTestingT(field.Type, tp) {
+				continue
+			}
+			for _, id := range field.Names {
+				names[id.Name] = true
+			}
+		}
+		return true
+	})
+	return names
+}
+
+// isTestingT reports whether typ is *testing.T or testing.TB.
+// testingPkg holds the names a file imports package testing under: the
+// identifiers of its named or default imports, and whether it dot-imports it.
+type testingPkg struct {
+	names map[string]bool
+	dot   bool
+}
+
+// testingImports returns the names f imports the package of import path
+// "testing" under, so a test whose file renames the import ("tst *tst.T") is
+// read as the test it is.
+func testingImports(f *ast.File) testingPkg {
+	tp := testingPkg{names: map[string]bool{}}
+	for _, im := range f.Imports {
+		if path, err := strconv.Unquote(im.Path.Value); err != nil || path != "testing" {
+			continue
+		}
+		switch {
+		case im.Name == nil:
+			tp.names["testing"] = true
+		case im.Name.Name == ".":
+			tp.dot = true
+		case im.Name.Name != "_":
+			tp.names[im.Name.Name] = true
+		}
+	}
+	return tp
+}
+
+// isTestingT reports whether typ is *testing.T or testing.TB, the package
+// testing named as the file tp imports it.
+func isTestingT(typ ast.Expr, tp testingPkg) bool {
+	if star, ok := typ.(*ast.StarExpr); ok {
+		typ = star.X
+	}
+	isT := func(name string) bool { return name == "T" || name == "TB" }
+	switch typ := typ.(type) {
+	case *ast.Ident:
+		return tp.dot && isT(typ.Name)
+	case *ast.SelectorExpr:
+		pkg, ok := typ.X.(*ast.Ident)
+		return ok && tp.names[pkg.Name] && isT(typ.Sel.Name)
+	}
+	return false
+}
+
+// handsT reports whether call is handed one of the names in tNames as an
+// argument.
+func handsT(call *ast.CallExpr, tNames map[string]bool) bool {
+	for _, arg := range call.Args {
+		if id, ok := arg.(*ast.Ident); ok && tNames[id.Name] {
+			return true
+		}
+	}
+	return false
+}
+
+// testScope holds what the walkers of one test need to tell whether a call
+// can start a subtest: the names of the package's subtest starters (see
+// subtestStarters), the callScope of the test, and the names its file imports
+// package testing under (see testingImports).
+type testScope struct {
+	callScope
+	starters map[string]bool
+	testing  testingPkg
+}
+
+// newTestScope returns the testScope of fn, a test of a file that imports
+// pkg/internal/golden under the names in golden and package testing as tp.
+func newTestScope(fn *ast.FuncDecl, starters map[string]bool, decls *pkgDecls, golden map[string]bool, tp testingPkg) testScope {
+	return testScope{callScope: newCallScope(fn, decls, golden, tp), starters: starters, testing: tp}
+}
+
+// pkgDecls indexes what one package of the directory declares, so a call can
+// be resolved to the declaration it runs.
+type pkgDecls struct {
+	// funcs holds the package-level functions (no receiver).
+	funcs map[string]bool
+	// methods holds the methods declared on each named type.
+	methods map[string]map[string]bool
+	// types holds the named types a method call on a value of can be
+	// resolved through: declared at package level, not generic, not an
+	// alias and not an interface (whose method runs whatever the value is).
+	types map[string]bool
+	// results maps a non-generic function to the type in types (or a
+	// pointer to it) its first result is declared with.
+	results map[string]string
+}
+
+// indexDecls returns the declarations of files, the files of one package.
+func indexDecls(files []*ast.File) *pkgDecls {
+	d := &pkgDecls{funcs: map[string]bool{}, methods: map[string]map[string]bool{}, types: map[string]bool{}, results: map[string]string{}}
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok {
+				continue
+			}
+			for _, sp := range gd.Specs {
+				ts, ok := sp.(*ast.TypeSpec)
+				if !ok || ts.TypeParams != nil || ts.Assign.IsValid() {
+					continue
+				}
+				if _, iface := ts.Type.(*ast.InterfaceType); !iface {
+					d.types[ts.Name.Name] = true
+				}
+			}
+		}
+	}
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			if recv := recvTypeName(fn); recv != "" {
+				if d.methods[recv] == nil {
+					d.methods[recv] = map[string]bool{}
+				}
+				d.methods[recv][fn.Name.Name] = true
+				continue
+			}
+			if fn.Recv != nil {
+				continue
+			}
+			d.funcs[fn.Name.Name] = true
+			if fn.Type.TypeParams == nil && fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
+				if t := d.typeName(fn.Type.Results.List[0].Type, nil); t != "" {
+					d.results[fn.Name.Name] = t
+				}
+			}
+		}
+	}
+	return d
+}
+
+// recvTypeName returns the name of the type fn is a method of, "" when fn
+// is a function.
+func recvTypeName(fn *ast.FuncDecl) string {
+	if fn.Recv == nil || len(fn.Recv.List) == 0 {
+		return ""
+	}
+	typ := fn.Recv.List[0].Type
+	if star, ok := typ.(*ast.StarExpr); ok {
+		typ = star.X
+	}
+	switch t := typ.(type) {
+	case *ast.IndexExpr:
+		typ = t.X
+	case *ast.IndexListExpr:
+		typ = t.X
+	}
+	if id, ok := typ.(*ast.Ident); ok {
+		return id.Name
+	}
+	return ""
+}
+
+// typeName returns the name in d.types that typ, or the pointer type typ, is
+// written as, unless bound declares that name again; "" otherwise.
+func (d *pkgDecls) typeName(typ ast.Expr, bound map[string]bool) string {
+	if star, ok := typ.(*ast.StarExpr); ok {
+		typ = star.X
+	}
+	if id, ok := typ.(*ast.Ident); ok && d.types[id.Name] && !bound[id.Name] {
+		return id.Name
+	}
+	return ""
+}
+
+// exprType returns the name in d.types of the type the value e has, read
+// from its syntax alone: T{...}, &T{...}, new(T) or a call of a function of
+// the package declared to return T or *T. It returns "" otherwise, or when
+// bound declares a name it relies on again.
+func (d *pkgDecls) exprType(e ast.Expr, bound map[string]bool) string {
+	if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		e = u.X
+	}
+	switch e := e.(type) {
+	case *ast.CompositeLit:
+		if e.Type != nil {
+			return d.typeName(e.Type, bound)
+		}
+	case *ast.CallExpr:
+		fun, ok := e.Fun.(*ast.Ident)
+		if !ok || bound[fun.Name] {
+			return ""
+		}
+		if fun.Name == "new" && !d.funcs["new"] && len(e.Args) == 1 {
+			return d.typeName(e.Args[0], bound)
+		}
+		if d.funcs[fun.Name] {
+			return d.results[fun.Name]
+		}
+	}
+	return ""
+}
+
+// callScope holds what is needed to resolve the calls of one function, a
+// test or a helper of the package: the package's declarations, the names the
+// function binds (see boundNames), the type each local name is declared with
+// (see localTypes), the names it binds a *testing.T to (see testingTNames),
+// and the names under which its file imports pkg/internal/golden that it
+// does not bind again (see goldenImports).
+type callScope struct {
+	decls  *pkgDecls
+	bound  map[string]bool
+	vars   map[string]string
+	tNames map[string]bool
+	golden map[string]bool
+}
+
+// newCallScope returns the callScope of root, a function declaration or a
+// package-level value of a file that imports pkg/internal/golden under the
+// names in golden and package testing as tp.
+func newCallScope(root ast.Node, decls *pkgDecls, golden map[string]bool, tp testingPkg) callScope {
+	bound := boundNames(root)
+	own := map[string]bool{}
+	for name := range golden {
+		if !bound[name] {
+			own[name] = true
+		}
+	}
+	return callScope{
+		decls:  decls,
+		bound:  bound,
+		vars:   localTypes(root, decls, bound),
+		tNames: testingTNames(root, tp),
+		golden: own,
+	}
+}
+
+// declared reports whether call is resolved to a function or method the
+// package declares: f(...) of a package-level function f the scope does not
+// bind again, or x.m(...) where every declaration of the local name x gives
+// it the same type T of the package (see localTypes) and m is declared on T.
+// Any other call is unresolved: a function of another package, a method of a
+// value whose type is not read from the source, a closure, a field or a
+// package-level variable may run anything.
+func (cs callScope) declared(call *ast.CallExpr) bool {
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		return cs.decls.funcs[fun.Name] && !cs.bound[fun.Name]
+	case *ast.SelectorExpr:
+		x, ok := fun.X.(*ast.Ident)
+		if !ok {
+			return false
+		}
+		t := cs.vars[x.Name]
+		return t != "" && cs.decls.methods[t][fun.Sel.Name]
+	}
+	return false
+}
+
+// handsTOff reports whether call is handed a *testing.T of the scope and
+// cannot be resolved to a declaration of the package (see declared), so it
+// may start a subtest under that test, and is not the shared fixture loader
+// (see fixtureCall). A declared function handed a t is followed through
+// subtestStarters instead.
+func (cs callScope) handsTOff(call *ast.CallExpr) bool {
+	return !cs.declared(call) && handsT(call, cs.tNames) && !fixtureCall(call, cs.golden)
+}
+
+// localTypes maps each name root binds (its receiver, the parameters and
+// results of it and of its function literals, and the names its statements
+// declare) to the name in decls.types of the type it is declared with (see
+// pkgDecls.exprType), or "" when a declaration of it gives no such type or
+// two give different ones. Names are not scoped, which can only leave more
+// calls unresolved.
+func localTypes(root ast.Node, decls *pkgDecls, bound map[string]bool) map[string]string {
+	types := map[string]string{}
+	note := func(id *ast.Ident, typ string) {
+		if id == nil || id.Name == "_" {
+			return
+		}
+		if prev, seen := types[id.Name]; seen && prev != typ {
+			typ = ""
+		}
+		types[id.Name] = typ
+	}
+	fields := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, f := range fl.List {
+			t := decls.typeName(f.Type, bound)
+			for _, id := range f.Names {
+				note(id, t)
+			}
+		}
+	}
+	ast.Inspect(root, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncDecl:
+			fields(n.Recv)
+		case *ast.FuncType:
+			fields(n.Params)
+			fields(n.Results)
+		case *ast.AssignStmt:
+			if n.Tok != token.DEFINE {
+				return true
+			}
+			for i, e := range n.Lhs {
+				id, _ := e.(*ast.Ident)
+				t := ""
+				switch {
+				case len(n.Rhs) == len(n.Lhs):
+					t = decls.exprType(n.Rhs[i], bound)
+				case len(n.Rhs) == 1 && i == 0:
+					if call, ok := n.Rhs[0].(*ast.CallExpr); ok {
+						t = decls.exprType(call, bound)
+					}
+				}
+				note(id, t)
+			}
+		case *ast.RangeStmt:
+			if n.Tok == token.DEFINE {
+				k, _ := n.Key.(*ast.Ident)
+				v, _ := n.Value.(*ast.Ident)
+				note(k, "")
+				note(v, "")
+			}
+		case *ast.ValueSpec:
+			for i, id := range n.Names {
+				t := ""
+				switch {
+				case n.Type != nil:
+					t = decls.typeName(n.Type, bound)
+				case len(n.Values) == len(n.Names):
+					t = decls.exprType(n.Values[i], bound)
+				}
+				note(id, t)
+			}
+		}
+		return true
+	})
+	return types
+}
+
+// mayStartSubtest reports whether body, function literals included, can start
+// a subtest of the test it is the body of in any way reportedNames opens a
+// test name for: a Run call, the name of a helper of the package that can
+// start a subtest (called or handed on as a value), or a call handed a
+// *testing.T whose function is not declared in the package. Such a test is
+// not a leaf: it passes when a subtest it starts that decodes the kept bytes
+// skips.
+func (sc testScope) mayStartSubtest(body ast.Node) bool {
 	found := false
 	ast.Inspect(body, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return !found
-		}
-		switch fun := call.Fun.(type) {
+		switch n := n.(type) {
+		case *ast.CallExpr:
+			found = found || isRunCall(n) || sc.handsTOff(n)
 		case *ast.Ident:
-			found = found || production[fun.Name]
-		case *ast.SelectorExpr:
-			found = found || production[fun.Sel.Name]
+			found = found || sc.starters[n.Name]
 		}
 		return !found
 	})
 	return found
+}
+
+// goldenPath returns the import path of the project's shared fixture
+// package: the module path the go.mod of the directory the gate runs from
+// declares, followed by /pkg/internal/golden. It returns "" when go.mod
+// cannot be read or declares no module path, and then no call is exempt.
+func goldenPath() string {
+	b, err := os.ReadFile("go.mod")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 || f[0] != "module" {
+			continue
+		}
+		mod := f[1]
+		if strings.HasPrefix(mod, "\"") || strings.HasPrefix(mod, "`") {
+			if mod, err = strconv.Unquote(mod); err != nil {
+				return ""
+			}
+		}
+		if mod == "" {
+			return ""
+		}
+		return mod + "/pkg/internal/golden"
+	}
+	return ""
+}
+
+// goldenImports returns the names f imports the project's shared fixture
+// package under: the import path must equal loader (see goldenPath). A
+// package of another path is not exempt, even one whose path ends in
+// /pkg/internal/golden. An empty loader gives no name. A blank or dot import
+// gives no name.
+func goldenImports(f *ast.File, loader string) map[string]bool {
+	names := map[string]bool{}
+	if loader == "" {
+		return names
+	}
+	for _, im := range f.Imports {
+		path, err := strconv.Unquote(im.Path.Value)
+		if err != nil || path != loader {
+			continue
+		}
+		name := "golden"
+		if im.Name != nil {
+			name = im.Name.Name
+		}
+		if name != "_" && name != "." {
+			names[name] = true
+		}
+	}
+	return names
+}
+
+// fixtureCall reports whether call is Load or Check of pkg/internal/golden,
+// selected on one of the names in golden. Both only read the named fixture
+// (Check writes it with -update-golden, which the gate never passes),
+// compare it, and fail the test they are handed: neither starts a subtest.
+func fixtureCall(call *ast.CallExpr, golden map[string]bool) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	return ok && golden[pkg.Name] && (sel.Sel.Name == "Load" || sel.Sel.Name == "Check")
+}
+
+// boundNames returns every name fn, a function declaration or a value,
+// declares: its receiver, the parameters and results of it and of its
+// function literals, and the names its statements declare. A name bound again
+// may no longer be the import or the package's declaration.
+func boundNames(fn ast.Node) map[string]bool {
+	names := map[string]bool{}
+	fields := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, f := range fl.List {
+			for _, id := range f.Names {
+				names[id.Name] = true
+			}
+		}
+	}
+	ast.Inspect(fn, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncDecl:
+			fields(n.Recv)
+		case *ast.FuncType:
+			fields(n.Params)
+			fields(n.Results)
+		case *ast.AssignStmt:
+			if n.Tok == token.DEFINE {
+				for _, e := range n.Lhs {
+					if id, ok := e.(*ast.Ident); ok {
+						names[id.Name] = true
+					}
+				}
+			}
+		case *ast.RangeStmt:
+			if n.Tok == token.DEFINE {
+				for _, e := range []ast.Expr{n.Key, n.Value} {
+					if id, ok := e.(*ast.Ident); ok {
+						names[id.Name] = true
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for _, id := range n.Names {
+				names[id.Name] = true
+			}
+		case *ast.TypeSpec:
+			names[n.Name.Name] = true
+		}
+		return true
+	})
+	return names
+}
+
+// subtestName rewrites a t.Run name as package testing reports it: a space
+// becomes an underscore and a rune that is not printable is quoted.
+func subtestName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case unicode.IsSpace(r):
+			b.WriteRune('_')
+		case !strconv.IsPrint(r):
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
