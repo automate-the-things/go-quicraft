@@ -379,7 +379,8 @@ func TestSetSeedKeepsDeliveryObserver(t *testing.T) {
 // reorder count: only the first reception of a message counts, so a late
 // duplicate of an earlier message is not an inversion; a reception the
 // injector cannot match to a sent message is ignored; and two distinct
-// messages with the same content are taken in send order.
+// messages with the same content are not judged, as neither reception can be
+// told from a duplicate.
 func TestReceivedCountsFirstDeliveryOfDistinctMessages(t *testing.T) {
 	reset(t)
 	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond})
