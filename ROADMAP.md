@@ -13,7 +13,7 @@ The Raft library of the one-product stack: multi-group Raft consensus over QUIC.
 
 ## Milestones
 
-- [`v1.0.0 release candidate`](../../milestone/4): open; the final release candidate before v1.0.0, five planned rows ([#1459](../../issues/1459), [#1463](../../issues/1463), [#1464](../../issues/1464), [#1465](../../issues/1465), [#1466](../../issues/1466)).
+- [`v1.0.0 release candidate`](../../milestone/4): open; the final release candidate before v1.0.0, six planned rows ([#1459](../../issues/1459), [#1463](../../issues/1463), [#1464](../../issues/1464), [#1465](../../issues/1465), [#1466](../../issues/1466), [#1706](../../issues/1706)). What must be true for the candidate, and the evidence: [`docs/release/release-candidate.md`](docs/release/release-candidate.md).
 - `v1.0.0 bar`: the one open milestone; 1 open ([#427](../../issues/427), which waits on a go-enclave public release), 31 closed.
 - [`Dev complete`](../../milestone/11): closed.
 - [`Working fundamentally`](../../milestone/26): closed.
@@ -63,6 +63,7 @@ The [`v1.0.0 release candidate`](../../milestone/4) rows, in order; code on each
 - **log-memory-bounds** — a byte limit, on by default, on Raft log and send-queue memory; reaching it refuses proposals with `ErrSystemBusy` — [#1464](../../issues/1464) — planned
 - **rolling-upgrade-proof** — the two-build upgrade test gates transport, wire-type and version-switch changes and each release candidate — [#1465](../../issues/1465) — planned
 - **consensus-fault-evidence** — linearizability checked against live replicas under network faults, membership changes, snapshot recovery and transfer — [#1466](../../issues/1466) — planned
+- **relocate-replica** — a stopped replica continues under another data directory with the same replica ID, identity and membership; adds log record type `0x10`, so it lands before formats freeze — [#1706](../../issues/1706) — planned
 
 ## Later
 
