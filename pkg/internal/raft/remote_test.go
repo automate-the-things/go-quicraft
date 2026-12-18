@@ -16,6 +16,8 @@ package raft
 
 import (
 	"testing"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
 // Unit tests of the per-peer replication state machine. The snapshot
@@ -530,6 +532,77 @@ func TestRemoteSnapshotRetryTable(t *testing.T) {
 				t.Fatalf("state %v owed %v ticks %d match %d, want %v %v %d %d",
 					r.state, r.snapshotProbeOwed, r.snapshotProbeTicks, r.match,
 					tt.wantState, tt.wantOwed, tt.wantTicks, tt.wantMatch)
+			}
+		})
+	}
+}
+
+// TestRemoteSnapshotRetry_PartialAckThroughSenders drives the retry after a
+// snapshot through the real replication path, for each append sender: the
+// snapshot wait expires into probe, the sender sends a probe carrying
+// entries past the one it checks, and the leader steps the follower's
+// answers. An acknowledgement of the probe's first entry, at or above the
+// index the probe checks but below the last entry it carried, moves match
+// and leaves the retry armed; only one covering that last entry settles it.
+func TestRemoteSnapshotRetry_PartialAckThroughSenders(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		send func(r *raft, to uint64)
+	}{
+		{"sendAppend", (*raft).sendAppend},
+		{"sendWitnessAppend", (*raft).sendWitnessAppend},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ld, _ := newResendLeader(t)
+			rm := ld.remotes[1]
+			expireSnapshotWait(t, ld)
+
+			tt.send(ld, 1)
+			var probe *proto.Message
+			for _, m := range ld.drainMessages() {
+				if m.To == 1 && m.Type == proto.Replicate {
+					probe = &m
+				}
+			}
+			if probe == nil {
+				t.Fatalf("follower remote %s, want a probe sent", rm)
+			}
+			checked := probe.LogIndex
+			if len(probe.Entries) < 2 {
+				t.Fatalf("probe carries %d entries, want at least 2", len(probe.Entries))
+			}
+			last := probe.Entries[len(probe.Entries)-1].Index
+			retry := snapshotAckWaitMultiplier * ld.electionTimeout
+			if rm.snapshotProbeTicks != retry {
+				t.Fatalf("retry countdown = %d after the probe, want %d", rm.snapshotProbeTicks, retry)
+			}
+
+			ack := func(index uint64) {
+				t.Helper()
+				if err := ld.step(proto.Message{
+					Type: proto.ReplicateResp, From: 1, To: 2, Term: ld.term, LogIndex: index,
+				}); err != nil {
+					t.Fatalf("ReplicateResp at %d: %v", index, err)
+				}
+			}
+
+			// A partial acknowledgement: the probe's first entry only.
+			partial := checked + 1
+			ack(partial)
+			if rm.match != partial {
+				t.Fatalf("match after a partial acknowledgement = %d, want %d", rm.match, partial)
+			}
+			if rm.state != remoteProbe || rm.snapshotProbeTicks != retry {
+				t.Fatalf("follower remote %s, countdown %d after acknowledging %d of a probe carrying %d..%d, want probe with the retry armed at %d",
+					rm, rm.snapshotProbeTicks, partial, checked+1, last, retry)
+			}
+
+			// The acknowledgement of the last entry the probe carried
+			// settles the retry.
+			ack(last)
+			if rm.state != remoteReplicate || rm.snapshotProbeTicks != 0 || rm.match != last {
+				t.Fatalf("follower remote %s, countdown %d after acknowledging %d, want replicate with match %d and no countdown",
+					rm, rm.snapshotProbeTicks, last, last)
 			}
 		})
 	}
