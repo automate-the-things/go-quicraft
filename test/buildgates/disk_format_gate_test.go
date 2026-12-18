@@ -378,6 +378,32 @@ func TestDecodesPrevious(t *testing.T) {
 	})
 }
 `
+	// computedShadowsKept starts the passing "old" inside a subtest of "A"
+	// with a computed name, on the t of the test, so it is reported as "old"
+	// and the decoding "old" is reported as old#01.
+	computedShadowsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("A", func(t2 *testing.T) {
+		name := "computed"
+		t2.Run(name, func(t3 *testing.T) {
+			t.Run("old", func(t *testing.T) {})
+		})
+	})
+	t.Run("old", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+`
 	// flatBesideRepeatedSiblings decodes the kept bytes in the subtest
 	// "old/layout" beside two unrelated subtests "old" that start no
 	// "layout": "old" is a prefix of the reported name, not an ancestor.
@@ -890,6 +916,9 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}},
 		{"decode subtest skipped behind a passing subtest a helper handed as a value starts fails", func(r *diskGateRepo) {
 			r.write("pkg/proto/golden_previous_test.go", starterValueShadowsKept)
+		}},
+		{"decode subtest skipped behind a passing subtest started on an outer t under a computed name fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", computedShadowsKept)
 		}},
 		{"kept copy rewritten fails", func(r *diskGateRepo) {
 			r.write(diskGateKept, "new bytes\x00\x09")

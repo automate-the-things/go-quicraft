@@ -300,14 +300,19 @@ func (w *nameWalker) visitRun(parent, recv string, call *ast.CallExpr, repeated 
 		w.visit(parent, recv, call.Args[1], repeated)
 	}
 	sub, ok := literalName(call.Args[0])
-	if !ok {
-		w.open = append(w.open, parent)
-		return
-	}
 	full := parent + "/" + subtestName(sub)
-	if repeated {
+	switch {
+	case !ok:
+		// Any name under parent can be reported, but the body is still
+		// walked: a Run call on the t of a test above it, or a helper it
+		// hands a t to, can start a subtest outside parent. A raw NUL never
+		// appears in a reported name (subtestName quotes it), so nothing
+		// counted under this placeholder can match a decoding test's chain.
+		w.open = append(w.open, parent)
+		full = parent + "/\x00computed"
+	case repeated:
 		w.counts[full] += 2
-	} else {
+	default:
 		w.counts[full]++
 	}
 	if isBody {
