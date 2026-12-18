@@ -31,18 +31,35 @@ type releaseStep struct {
 	Run             string            `yaml:"run"`
 	If              string            `yaml:"if"`
 	ContinueOnError any               `yaml:"continue-on-error"`
+	Shell           string            `yaml:"shell"`
+}
+
+// releaseDefaults is the defaults block of a release.yml workflow or job.
+type releaseDefaults struct {
+	Run struct {
+		Shell string `yaml:"shell"`
+	} `yaml:"run"`
 }
 
 // releaseJob is the part of a release.yml job the release upgrade gate reads.
 type releaseJob struct {
-	If              string        `yaml:"if"`
-	ContinueOnError any           `yaml:"continue-on-error"`
-	Steps           []releaseStep `yaml:"steps"`
+	If              string          `yaml:"if"`
+	ContinueOnError any             `yaml:"continue-on-error"`
+	Defaults        releaseDefaults `yaml:"defaults"`
+	Steps           []releaseStep   `yaml:"steps"`
 }
 
 // releaseWorkflow is the part of release.yml the release upgrade gate reads.
 type releaseWorkflow struct {
-	Jobs map[string]releaseJob `yaml:"jobs"`
+	Defaults releaseDefaults       `yaml:"defaults"`
+	Jobs     map[string]releaseJob `yaml:"jobs"`
+}
+
+// bashShell reports whether a shell: value runs a step under bash -e
+// -o pipefail: unset (the runner's bash default) or bash, nothing else, so a
+// failing command fails the step (#1537).
+func bashShell(shell string) bool {
+	return shell == "" || shell == "bash"
 }
 
 // upgradeSelectorLine is the line of the upgrade step that names the
@@ -65,6 +82,9 @@ func TestReleaseUpgradeJobSeesEveryTag(t *testing.T) {
 	if !ok {
 		t.Fatalf("release.yml has no upgrade job")
 	}
+	if !bashShell(wf.Defaults.Run.Shell) {
+		t.Errorf("release.yml has defaults.run.shell: %q; the upgrade step must run under bash", wf.Defaults.Run.Shell)
+	}
 	for _, p := range upgradeJobProblems(job) {
 		t.Error(p)
 	}
@@ -80,6 +100,9 @@ func upgradeJobProblems(job releaseJob) []string {
 	}
 	if job.ContinueOnError != nil {
 		problems = append(problems, fmt.Sprintf("the upgrade job has continue-on-error: %v; a failed upgrade must fail the job", job.ContinueOnError))
+	}
+	if !bashShell(job.Defaults.Run.Shell) {
+		problems = append(problems, fmt.Sprintf("the upgrade job has defaults.run.shell: %q; the upgrade step must run under bash", job.Defaults.Run.Shell))
 	}
 	var full, named bool
 	for _, s := range job.Steps {
@@ -103,15 +126,30 @@ func upgradeJobProblems(job releaseJob) []string {
 		if s.If != "" {
 			problems = append(problems, fmt.Sprintf("the upgrade step has if: %q; a skipped step passes the job without running the test", s.If))
 		}
-		if set := indexOfLine(lines, "set -euo pipefail"); set < 0 || set > sel {
+		if !bashShell(s.Shell) {
+			problems = append(problems, fmt.Sprintf("the upgrade step has shell: %q; it must run under bash", s.Shell))
+		}
+		set := indexOfLine(lines, "set -euo pipefail")
+		if set < 0 || set > sel {
 			problems = append(problems, "the upgrade step does not start with set -euo pipefail before the selector line")
 		}
 		export := indexOfLine(lines, "export UPGRADE_FROM")
 		if export < sel {
 			problems = append(problems, "the upgrade step does not export UPGRADE_FROM after the selector line")
 		}
-		if run := indexOfLine(lines, "make test-upgrade"); run < 0 || export < 0 || run < export {
+		run := indexOfLine(lines, "make test-upgrade")
+		if run < 0 || export < 0 || run < export {
 			problems = append(problems, "the upgrade step does not run make test-upgrade after export UPGRADE_FROM")
+		}
+		if run >= 0 && run != len(lines)-1 {
+			problems = append(problems, fmt.Sprintf("the upgrade step runs %q after make test-upgrade; make test-upgrade must be its last line, so its status is the step's", lines[run+1]))
+		}
+		if set >= 0 && run > set {
+			for _, l := range lines[set+1 : run] {
+				if strings.HasPrefix(l, "set +") || strings.HasPrefix(l, "trap") || strings.HasPrefix(l, "shopt") {
+					problems = append(problems, fmt.Sprintf("the upgrade step runs %q between set -euo pipefail and make test-upgrade; nothing may weaken fail-fast before the test", l))
+				}
+			}
 		}
 	}
 	if !full {
@@ -149,7 +187,9 @@ func indexOfLine(lines []string, want string) int {
 
 // TestUpgradeJobProblems: the gate passes the release upgrade job as written
 // and fails it when make test-upgrade, the export or fail-fast is missing,
-// or continue-on-error or an if: condition is set on the job or the step.
+// or continue-on-error or an if: condition is set on the job or the step,
+// and when the step runs under a shell other than bash, weakens fail-fast
+// (set +, trap, shopt) before make test-upgrade or runs anything after it.
 func TestUpgradeJobProblems(t *testing.T) {
 	const checkout = `
     - uses: actions/checkout@0000000000000000000000000000000000000000
