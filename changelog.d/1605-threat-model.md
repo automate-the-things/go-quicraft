@@ -17,3 +17,11 @@
   that key rotation is an attempt bounded by the invocation limit (#1605).
 - The threat model names the Shamir functions the `shamir` package exports
   (#1605).
+- The `MinEpoch` documentation no longer calls the epoch `Rotate` returns a
+  trusted floor: it is the value to raise the protected record to after a
+  rotation, and raising it does not detect or undo a replayed sealed blob at
+  or above the floor (#1605).
+- The threat model now says that the snapshot scratch and export leftover
+  sweeps only attempt removal, and which leftovers stay when a removal fails,
+  the shard does not start again, or no later export goes to that directory
+  (#1605).
