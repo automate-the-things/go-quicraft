@@ -220,6 +220,7 @@ func (p *Peer) configFoldTarget() uint64 {
 }
 
 func (p *Peer) resolveStaleStartupConfig() bool {
+	p.campaignAwaitsBatch = false
 	if p.configFault != nil {
 		p.log().Error("configuration fault: refusing to campaign on a voting set "+
 			"this replica cannot reconstruct",
@@ -275,6 +276,7 @@ func (p *Peer) resolveStaleStartupConfig() bool {
 			"processed", p.r.log.processed,
 			"committed", p.r.log.committed,
 		)
+		p.campaignAwaitsBatch = p.commitInFlight
 		return false
 	}
 	proven, ok := p.provenCommittedConfigIndex()
@@ -324,6 +326,12 @@ func (p *Peer) scanConfigFaultAbove(through uint64) error {
 				return nil
 			}
 			next, _, err := p.applyConfigEntry(m, entries[i])
+			if err == nil {
+				// The fold finds an oversized voting set when it mirrors
+				// the membership; the scan mirrors nothing, so it asks the
+				// same capacity check directly.
+				err = p.checkVotingCapacity(next)
+			}
 			if err != nil {
 				p.storeConfigFault(err)
 				return err

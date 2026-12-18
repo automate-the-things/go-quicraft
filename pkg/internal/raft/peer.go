@@ -279,6 +279,21 @@ type Peer struct {
 	// checks the committed entries above processed read-only for a fault and
 	// refuses the campaign until the batch ends.
 	commitInFlight bool
+
+	// campaignAwaitsBatch is set by resolveStaleStartupConfig when its only
+	// reason to refuse a campaign is the batch in flight: the fold reached
+	// processed and the committed entries above it hold no fault. Every
+	// other outcome clears it.
+	campaignAwaitsBatch bool
+
+	// deferredTimeoutNow is a remote TimeoutNow the campaign gate refused
+	// only because a batch was in flight (campaignAwaitsBatch). The leader
+	// sends one TimeoutNow per transfer, so dropping it would abandon the
+	// transfer at its timeout; it is stepped again at the first Tick with
+	// nothing in flight (replayDeferredTimeoutNow), where raft checks the
+	// sender and the term once more. Only the latest is kept.
+	deferredTimeoutNow    proto.Message
+	hasDeferredTimeoutNow bool
 }
 
 // NewPeer creates a new Peer for the given shard configuration and log
@@ -647,6 +662,7 @@ func (p *Peer) Tick() {
 	if p.foldRequested.Swap(false) {
 		p.retryConfigFold()
 	}
+	p.replayDeferredTimeoutNow()
 	p.r.tickFunc(p.r)
 	p.syncLeaderID()
 }
@@ -669,6 +685,48 @@ func (p *Peer) RequestConfigFold() {
 // clears commitPending for that update.
 func (p *Peer) DiscardCommitInFlight() {
 	p.commitInFlight = false
+}
+
+// deferTimeoutNow keeps a TimeoutNow the campaign gate refused only because
+// a batch is in flight (campaignAwaitsBatch) and reports it as handled; any
+// other outcome is returned as it is. See deferredTimeoutNow.
+func (p *Peer) deferTimeoutNow(msg proto.Message, err error) error {
+	if msg.Type != proto.TimeoutNow || !errors.Is(err, ErrStaleConfigCannotCampaign) ||
+		!p.campaignAwaitsBatch || !p.commitInFlight {
+		return err
+	}
+	slog.Info("TimeoutNow deferred until the committed batch in flight settles",
+		"shard", p.shardID,
+		"replica", p.replicaID,
+		"from", msg.From,
+		"term", msg.Term,
+		"processed", p.r.log.processed,
+		"committed", p.r.log.committed)
+	p.deferredTimeoutNow = msg
+	p.hasDeferredTimeoutNow = true
+	return nil
+}
+
+// replayDeferredTimeoutNow steps a deferred TimeoutNow once the batch it
+// waited on has gone through Commit or been discarded. raft checks it like
+// any other: a lower term is dropped, and a sender that is no longer this
+// replica's leader at the current term is refused (checkTimeoutNowSender).
+// A new batch in flight defers it again. Called from Tick on the step worker.
+func (p *Peer) replayDeferredTimeoutNow() {
+	if !p.hasDeferredTimeoutNow || p.commitInFlight {
+		return
+	}
+	msg := p.deferredTimeoutNow
+	p.deferredTimeoutNow = proto.Message{}
+	p.hasDeferredTimeoutNow = false
+	if err := p.deferTimeoutNow(msg, p.r.step(msg)); err != nil {
+		slog.Warn("deferred TimeoutNow refused",
+			"shard", p.shardID,
+			"replica", p.replicaID,
+			"from", msg.From,
+			"term", msg.Term,
+			"error", err)
+	}
 }
 
 // retryConfigFold folds again up to configFoldTarget, when the fold marker is
@@ -804,6 +862,7 @@ func (p *Peer) Handle(msg proto.Message) error {
 	err := p.r.step(msg)
 
 	p.releaseRefusedBindings(msg, err)
+	err = p.deferTimeoutNow(msg, err)
 
 	// raft.step DROPS a message whose term is behind ours and returns nil
 	// (see the msg.Term < r.term branch in step). A nil error therefore does
@@ -1226,7 +1285,11 @@ func (p *Peer) syncRaftRemotes() error {
 }
 
 // syncRaftRemotesTo mirrors m into raft's voting maps; see syncRaftRemotes.
-func (p *Peer) syncRaftRemotesTo(m *membership) error {
+// checkVotingCapacity returns ErrTooManyVotingMembers when m names more
+// voting members than the ReadIndex ackBits word can address. It is the one
+// capacity check of the fold: the mirror into raft (syncRaftRemotesTo) and the
+// read-only scan above processed (scanConfigFaultAbove) both call it.
+func (p *Peer) checkVotingCapacity(m *membership) error {
 	if n := p.membershipVotingBitCount(m); n > maxVotingMembers {
 		slog.Error("shard membership exceeds the ReadIndex ackBits word: failing the shard rather than mirroring a voting set that cannot be tracked",
 			"shard", p.shardID,
@@ -1236,6 +1299,13 @@ func (p *Peer) syncRaftRemotesTo(m *membership) error {
 			"voters", len(m.addresses),
 			"witnesses", len(m.witnesses))
 		return ErrTooManyVotingMembers
+	}
+	return nil
+}
+
+func (p *Peer) syncRaftRemotesTo(m *membership) error {
+	if err := p.checkVotingCapacity(m); err != nil {
+		return err
 	}
 	nextIdx := p.r.log.lastIndex() + 1
 

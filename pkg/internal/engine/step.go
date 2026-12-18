@@ -2135,10 +2135,15 @@ func (w *stepWorker) discardExtractedUpdate() {
 	}
 	w.extractedNode = nil
 	node.peer.InvalidatePersistedState()
-	// The destroyed update's committed entries never reach Peer.Commit
-	// either: the batch it marked in flight ends here, or every later fold
-	// stops short of it. Every raftMu hold on this goroutine is deferred, so
-	// the unwind has released it.
+	// GetUpdate marked the update's committed entries in flight, and they
+	// never reach Peer.Commit either: the batch it marked in flight ends
+	// here, or every later fold stops short of it. When the exit came before
+	// enqueueForCommit recorded the node there is no hand-off for
+	// clearStepCommitPending to undo: without this the fold paths and the
+	// campaign gate keep waiting on a batch that will never reach Commit. No
+	// newer update exists to be confused with: only this goroutine extracts,
+	// and it is unwinding. Every raftMu hold on this goroutine is deferred,
+	// so the unwind has released it.
 	discardCommitInFlight(node)
 	if w.workSignal != nil {
 		w.workSignal.Notify(node.shardID)

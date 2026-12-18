@@ -328,6 +328,11 @@ type raft struct {
 	// exact attempt it describes (see remote.snapshotSeq).
 	snapshotSeq uint64
 
+	// snapshotProbes tracks, per peer, the probe a snapshot wait fell back
+	// to when it expired with no acknowledgement (tickSnapshotWaits). See
+	// snapshotProbe and checkSnapshotProbe.
+	snapshotProbes map[uint64]snapshotProbe
+
 	// maxWitnesses and requireFullReplicaMajority mirror the shard's
 	// REPLICATED witness policy (proto.Membership) for the leader-side
 	// propose-time policy check (validateConfigChangePolicy). Seeded from
@@ -1187,6 +1192,7 @@ func (r *raft) becomeLeader() error {
 	r.electionTick = 0
 	r.readIndexCtx = 0
 	r.readIndexBroadcastPending = false
+	r.snapshotProbes = nil
 
 	// Reset rate limiter state so stale followerSizes from a prior
 	// leadership tenure do not incorrectly trigger or suppress rate
@@ -3785,6 +3791,22 @@ func (r *raft) handleHeartbeat(msg proto.Message) error {
 	return nil
 }
 
+// recordLeaseAck dates a heartbeat ack from a voting member toward the lease
+// and ReadIndex quorum, by when the round it answers was sent and only when
+// the ack backs the lease (see handleHeartbeatResp).
+func (r *raft) recordLeaseAck(msg proto.Message) {
+	if r.remoteLastAck == nil || !r.ackBacksLease(msg) {
+		return
+	}
+	_, isRemote := r.remotes[msg.From]
+	_, isWitness := r.witnesses[msg.From]
+	if sent, ok := r.leaseRoundSentAt(msg.LogIndex); ok && (isRemote || isWitness) {
+		if prev, seen := r.remoteLastAck[msg.From]; !seen || sent.After(prev) {
+			r.remoteLastAck[msg.From] = sent
+		}
+	}
+}
+
 // handleHeartbeatResp processes a heartbeat response on the leader.
 func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 	rm := r.getRemote(msg.From)
@@ -3810,15 +3832,7 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 	// only while every ack it rests on is backed by a member that will not
 	// help elect anyone else before it ends, and that promise is made by the
 	// member's own configuration, not this one's.
-	if r.remoteLastAck != nil && r.ackBacksLease(msg) {
-		_, isRemote := r.remotes[msg.From]
-		_, isWitness := r.witnesses[msg.From]
-		if sent, ok := r.leaseRoundSentAt(msg.LogIndex); ok && (isRemote || isWitness) {
-			if prev, seen := r.remoteLastAck[msg.From]; !seen || sent.After(prev) {
-				r.remoteLastAck[msg.From] = sent
-			}
-		}
-	}
+	r.recordLeaseAck(msg)
 
 	// A heartbeat response means the peer is reachable. Always attempt
 	// to send pending entries:
@@ -3861,6 +3875,11 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 	// may never arrive, and a slot released without a message to fill it is
 	// window capacity silently leaked.
 	forceSend := false
+	if r.checkSnapshotProbe(msg.From, rm) {
+		// The peer is paused in remoteSnapshot after this: sendAppend
+		// below skips it.
+		r.sendSnapshot(msg.From)
+	}
 	switch {
 	case rm.state == remoteProbe:
 		rm.probeSent = false
@@ -4131,7 +4150,8 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 	// is proven harmless:
 	//
 	//   - the log ends at or below the snapshot's index: nothing above it is
-	//     lost;
+	//     lost, even when the term of the log's last entry, at the
+	//     snapshot's index, cannot be read;
 	//   - the log holds another term at that index, read successfully: a
 	//     committed entry differs from ours, so nothing above ours is
 	//     committed.
@@ -4161,8 +4181,10 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 		t, err := r.log.term(ss.Index)
 		switch {
 		case err != nil && ss.Index == r.log.lastIndex():
-			// Nothing above the snapshot: restore, as for another term.
-			slog.Warn("snapshot replaces the last log entry, whose term cannot be read",
+			// The unreadable entry is the log's last: the snapshot covers
+			// the whole local log, so there is no suffix a restore could
+			// drop, and the restore repairs the unreadable tail.
+			slog.Warn("snapshot restores over an unreadable term at the log's end",
 				"shard", r.shardID,
 				"replica", r.replicaID,
 				"from", msg.From,
@@ -4181,8 +4203,9 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 				"error", err,
 			)
 			return fmt.Errorf("%w: %w", ErrSnapshotLogUnreadable, err)
+		default:
+			matches = t == ss.Term
 		}
-		matches = err == nil && t == ss.Term
 		if matches && r.log.pendingSnapshot() != nil {
 			slog.Info("snapshot refused, another snapshot is waiting to be saved",
 				"shard", r.shardID,
@@ -4356,6 +4379,14 @@ func (r *raft) tickSnapshotWaits() {
 				// becomeProbe owes the retry; its timer starts at the first
 				// probe sent, not here: a quiesced leader may send none.
 				rm.becomeProbe()
+				if rm.match < rm.next-1 {
+					// The probe names the snapshot's index, which the peer
+					// never acknowledged: watch it (checkSnapshotProbe).
+					if r.snapshotProbes == nil {
+						r.snapshotProbes = make(map[uint64]snapshotProbe)
+					}
+					r.snapshotProbes[id] = snapshotProbe{index: rm.next - 1}
+				}
 			}
 		}
 	}
@@ -4372,6 +4403,59 @@ func lastSent(prevLogIndex uint64, entries []proto.Entry) uint64 {
 		return entries[n-1].Index
 	}
 	return prevLogIndex
+}
+
+// snapshotProbeLimit is how many heartbeat responses may find a post-snapshot
+// probe unanswered before the leader sends its latest snapshot instead.
+const snapshotProbeLimit = 3
+
+// snapshotProbe is a probe at the index of a snapshot the peer never
+// acknowledged, sent when the snapshot wait expired (tickSnapshotWaits).
+// unanswered counts the heartbeat responses that found it still unanswered.
+type snapshotProbe struct {
+	index      uint64
+	unanswered int
+}
+
+// checkSnapshotProbe is called on a heartbeat response from peer id. It
+// reports whether the peer's post-snapshot probe has gone unanswered on
+// snapshotProbeLimit heartbeat responses, in which case the caller sends
+// the latest snapshot.
+//
+// A follower that refused the snapshot at index S (its term at S cannot be
+// read, and it holds entries above S: handleSnapshot) drops every append
+// whose previous index is S without an answer for as long as the fault
+// lasts. The probe at S therefore never draws a response, while heartbeats
+// still do; without a bound the leader would probe S forever, even once it
+// holds a newer snapshot beyond the follower's tail that the follower could
+// install. The record is dropped as soon as the probe is answered or the
+// peer leaves that probe.
+func (r *raft) checkSnapshotProbe(id uint64, rm *remote) bool {
+	sp, ok := r.snapshotProbes[id]
+	if !ok {
+		return false
+	}
+	if rm.state != remoteProbe || rm.next-1 != sp.index || rm.match >= sp.index {
+		delete(r.snapshotProbes, id)
+		return false
+	}
+	if !rm.probeSent {
+		return false
+	}
+	sp.unanswered++
+	if sp.unanswered < snapshotProbeLimit {
+		r.snapshotProbes[id] = sp
+		return false
+	}
+	delete(r.snapshotProbes, id)
+	slog.Warn("post-snapshot probe unanswered, sending the latest snapshot",
+		"shard", r.shardID,
+		"replica", r.replicaID,
+		"peer", id,
+		"probe_index", sp.index,
+		"unanswered", sp.unanswered,
+	)
+	return true
 }
 
 // handleUnreachable processes an unreachable report on the leader.
