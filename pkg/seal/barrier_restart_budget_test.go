@@ -204,3 +204,47 @@ func TestBarrier_RestartBudgetCountingOffSkipsRotation(t *testing.T) {
 			ErrInvocationBudgetUnknown.Error(), all)
 	}
 }
+
+// TestBarrier_RestartBudgetInjectedCounterSkipsRotationAndRefusal pins the
+// scope docs/threat-model.md T5 gives the restart guarantees (#1670): with an
+// injected InvocationCounter, a restart of a barrier that has a state
+// persister neither rotates to a fresh epoch nor refuses to encrypt. The
+// barrier keeps writing under the loaded epoch key, bounded only by what the
+// injected counter has left.
+func TestBarrier_RestartBudgetInjectedCounterSkipsRotationAndRefusal(t *testing.T) {
+	ctx := context.Background()
+	sealed, s, ct := restartBudgetFirstLife(ctx, t, testBarrierConfig(1))
+
+	cfg := DefaultBarrierConfig(1)
+	cfg.InvocationCounter = NewInvocationCounter(true, 0, 0)
+	persisted := 0
+	cfg.StatePersister = func(blob *SealedRootKey) error {
+		if blob != nil && blob.Epoch > 1 {
+			persisted++
+		}
+		return nil
+	}
+	h := captureLogs(t)
+	b := restartBudgetRestore(ctx, t, cfg, sealed, s)
+
+	if persisted != 0 {
+		t.Fatalf("restart with an injected counter persisted %d rotated blobs, want 0", persisted)
+	}
+	if got := b.CurrentEpoch(); got != 1 {
+		t.Fatalf("CurrentEpoch after restart with an injected counter = %d, want 1", got)
+	}
+	ct2, err := b.Encrypt(nil, []byte("written after the restart"))
+	if err != nil {
+		t.Fatalf("Encrypt after restart with an injected counter: %v", err)
+	}
+	if epoch := binary.BigEndian.Uint64(ct2[:8]); epoch != 1 {
+		t.Fatalf("ciphertext header epoch = %d, want 1", epoch)
+	}
+	if _, err := b.Decrypt(nil, ct); err != nil {
+		t.Fatalf("Decrypt of a pre-restart ciphertext: %v", err)
+	}
+	if all, _ := restartBudgetCauseRecords(ctx, t, h); all != 0 {
+		t.Fatalf("records with cause %q: %d, want 0 with an injected counter",
+			ErrInvocationBudgetUnknown.Error(), all)
+	}
+}
