@@ -102,3 +102,19 @@ func FuzzConfigFold(f *testing.F) {
 		runConfigFoldSequence(t, data)
 	})
 }
+
+// FuzzConfigFoldInFlight fuzzes the fold case of FuzzConfigFold with a
+// heartbeat of the leader stepped between every GetUpdate and its Commit (see
+// runFoldInFlightSequence), and asserts that the heartbeat never folds past the
+// index already delivered to Commit. The harness and its seeds live in
+// fold_retry_test.go, which carries no build tag: TestFoldRetry_InFlightSeeds
+// replays them on every ordinary test run.
+func FuzzConfigFoldInFlight(f *testing.F) {
+	quietLogs(f)
+	for _, seed := range foldInFlightSeeds() {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		runFoldInFlightSequence(t, data)
+	})
+}

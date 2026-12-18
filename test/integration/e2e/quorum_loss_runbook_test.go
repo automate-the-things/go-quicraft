@@ -31,24 +31,37 @@ import (
 
 // TestE2E_QuorumLossRunbook walks the quorum-loss runbook in
 // docs/multi-group-host/engineering.md step by step through the public API,
-// for a shard left with one survivor and for one left with two, and proves
-// the shard serves linearizable reads and writes afterwards.
+// with one survivor and with two, and proves the shard serves linearizable
+// reads and writes afterwards.
 //
-// The runbook picks the most advanced survivor by ShardInfo.LastApplied,
-// exports a snapshot from it, stops every survivor, and imports the artifact
-// on another host as the only member of the shard. An import naming more than
-// one member is refused (#1556). Once the data is checked on the restored
-// replica, each survivor removes its data and is added back under a new
-// replica ID, one at a time.
+// Five replicas lose all but the survivors, who cannot elect. The runbook
+// then: picks the most advanced survivor by ShardInfo.LastApplied, exports a
+// snapshot from it while its shard is loaded, stops every survivor, imports
+// the artifact on another host under a new replica ID as the only member,
+// starts it and checks the data, and adds the survivors back, their old data
+// removed, with new IDs one at a time.
 func TestE2E_QuorumLossRunbook(t *testing.T) {
-	t.Run("one survivor", func(t *testing.T) { runQuorumLossRunbook(t, 3, 1) })
-	t.Run("two survivors", func(t *testing.T) { runQuorumLossRunbook(t, 5, 2) })
+	for _, survivors := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d survivors", survivors), func(t *testing.T) {
+			runQuorumLossRunbook(t, survivors)
+		})
+	}
 }
 
-// runQuorumLossRunbook loses all but survivors of numNodes replicas and walks
-// the runbook.
-func runQuorumLossRunbook(t *testing.T, numNodes, survivors int) {
-	const shardID = uint64(1)
+func runQuorumLossRunbook(t *testing.T, numSurvivors int) {
+	const (
+		shardID  = uint64(1)
+		numNodes = 5
+		// restoreID is the replica ID the restored replica takes; the IDs
+		// after it are the ones the survivors rejoin under. The shard has
+		// never used any of them.
+		restoreID = uint64(numNodes + 1)
+	)
+	survivorIdx := make([]int, numSurvivors)
+	for i := range survivorIdx {
+		survivorIdx[i] = i
+	}
+
 	cluster := newTestCluster(t, numNodes)
 	defer cluster.close()
 
@@ -64,8 +77,9 @@ func runQuorumLossRunbook(t *testing.T, numNodes, survivors int) {
 	}
 	verifyAllData(t, cluster, trackers, shardID, expected)
 
-	// Lose quorum: every replica but the survivors goes.
-	for idx := survivors; idx < numNodes; idx++ {
+	// Lose quorum: every replica but the survivors goes, and the survivors
+	// cannot elect a leader among themselves.
+	for idx := numSurvivors; idx < numNodes; idx++ {
 		cluster.stopNode(idx)
 	}
 	waitForCondition(t, failoverTimeout, "no leader after quorum loss", func() bool {
@@ -76,7 +90,7 @@ func runQuorumLossRunbook(t *testing.T, numNodes, survivors int) {
 	// the survivors' shards still started.
 	exporter := -1
 	var bestApplied uint64
-	for idx := range survivors {
+	for _, idx := range survivorIdx {
 		info, err := cluster.hosts[idx].ShardInfo(shardID)
 		if err != nil {
 			t.Fatalf("ShardInfo on survivor node[%d]: %v", idx, err)
@@ -86,9 +100,11 @@ func runQuorumLossRunbook(t *testing.T, numNodes, survivors int) {
 		}
 	}
 	exportHost := cluster.hosts[exporter]
+	t.Logf("exporter is node[%d] (replica=%d) at applied index %d", exporter, exporter+1, bestApplied)
 
-	// Step 2: export a snapshot from it while its shard is loaded. A
-	// snapshot is local and needs no quorum.
+	// Step 2: export a snapshot from it while its shard is loaded.
+	// ExportSnapshot exports the latest snapshot recorded in LogDB, so one
+	// is taken first; a snapshot is local and needs no quorum.
 	requestSnapshotSync(t, exportHost, shardID)
 	var artifact bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
@@ -98,76 +114,82 @@ func runQuorumLossRunbook(t *testing.T, numNodes, survivors int) {
 		t.Fatalf("ExportSnapshot on node[%d]: %v", exporter, err)
 	}
 
-	// Step 3: stop every surviving replica.
-	for idx := range survivors {
+	// Step 3: stop every surviving replica. Nothing may start them again
+	// under their old replica IDs.
+	for _, idx := range survivorIdx {
 		if err := cluster.hosts[idx].StopShard(shardID); err != nil {
 			t.Fatalf("StopShard on survivor node[%d]: %v", idx, err)
 		}
 	}
 
-	// An import naming every survivor is refused before it writes anything.
-	if survivors > 1 {
-		all := make(map[uint64]string, survivors)
-		for idx := range survivors {
-			all[uint64(idx+1)] = cluster.addrs[idx]
+	// The recovery the runbook used to describe, every survivor importing
+	// one member list naming them all, is refused before it writes.
+	if numSurvivors > 1 {
+		old := make(map[uint64]string, numSurvivors)
+		for _, idx := range survivorIdx {
+			old[uint64(idx+1)] = cluster.addrs[idx]
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
-		err := exportHost.ImportSnapshot(ctx, shardID, bytes.NewReader(artifact.Bytes()),
-			quicraft.WithImportMembership(all))
+		err := cluster.hosts[exporter].ImportSnapshot(ctx, shardID, bytes.NewReader(artifact.Bytes()),
+			quicraft.WithImportMembership(old))
 		cancel()
-		if !errors.Is(err, quicraft.ErrImportRestartFromOneReplica) {
-			t.Fatalf("ImportSnapshot naming %d survivors = %v, want ErrImportRestartFromOneReplica",
-				survivors, err)
+		if !errors.Is(err, quicraft.ErrImportMembershipUnsafe) {
+			t.Fatalf("ImportSnapshot of every survivor's member list = %v, want ErrImportMembershipUnsafe", err)
 		}
 	}
 
-	// Step 4: import on another host as the only member, under a replica ID
-	// the shard has never used. The host records the shard first by starting
-	// it alone and stopping it.
-	nextID := uint64(numNodes + 1)
-	restored, restoredIdx := addEmptyHost(t, cluster)
-	restoredID := nextID
-	nextID++
-	members := map[uint64]string{restoredID: cluster.addrs[restoredIdx]}
-	identities := map[uint64]string{restoredID: restored.NodeIdentity()}
-	startRestored := func() {
-		t.Helper()
+	// Step 4: on another host, the shard is started once under the new
+	// replica ID as its only member, so the host records it, and stopped.
+	// The artifact is then imported there with a member list naming only
+	// that replica.
+	restoreIdx := runbookAppendHost(t, cluster)
+	restoreHost := cluster.hosts[restoreIdx]
+	restoreAddr := cluster.addrs[restoreIdx]
+	restoreIdentity := restoreHost.NodeIdentity()
+	alone := map[uint64]string{restoreID: restoreAddr}
+	members := map[uint64]string{restoreID: restoreIdentity}
+	startRestore := func() *smTracker {
 		createFn, tracker := kvCreateFunc()
-		scfg := testShardConfig(shardID, restoredID)
-		scfg.MemberIdentities = identities
-		if err := restored.StartShard(members, false, createFn, scfg); err != nil {
-			t.Fatalf("StartShard on the restored host: %v", err)
+		scfg := testShardConfig(shardID, restoreID)
+		scfg.MemberIdentities = maps.Clone(members)
+		if err := restoreHost.StartShard(alone, false, createFn, scfg); err != nil {
+			t.Fatalf("StartShard on the restore host: %v", err)
 		}
-		cluster.hostsMu.Lock()
-		cluster.trackers[restoredIdx] = tracker
-		cluster.hostsMu.Unlock()
+		return tracker
 	}
-	startRestored()
+	startRestore()
 	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
-	if err := restored.StopShard(shardID); err != nil {
-		t.Fatalf("StopShard on the restored host: %v", err)
+	if err := restoreHost.StopShard(shardID); err != nil {
+		t.Fatalf("StopShard on the restore host: %v", err)
 	}
 	ctx, cancel = context.WithTimeout(context.Background(), defaultTimeout)
-	err = restored.ImportSnapshot(ctx, shardID, bytes.NewReader(artifact.Bytes()),
-		quicraft.WithImportMembership(members),
-		quicraft.WithImportMemberIdentities(identities))
+	err = restoreHost.ImportSnapshot(ctx, shardID, bytes.NewReader(artifact.Bytes()),
+		quicraft.WithImportMembership(alone),
+		quicraft.WithImportMemberIdentities(members))
 	cancel()
 	if err != nil {
-		t.Fatalf("ImportSnapshot on the restored host: %v", err)
+		t.Fatalf("ImportSnapshot on the restore host: %v", err)
 	}
-	startRestored()
 
-	// Step 5: check the data on the restored replica before anything joins.
-	cluster.waitForClusterLeader(shardID, failoverTimeout)
+	// Step 5: start it and check the data before anything else joins.
+	tracker := startRestore()
+	cluster.hostsMu.Lock()
+	cluster.trackers[restoreIdx] = tracker
+	cluster.hostsMu.Unlock()
+	leaderIdx := cluster.waitForClusterLeader(shardID, failoverTimeout)
+	if leaderIdx != restoreIdx {
+		t.Fatalf("leader after the import is node[%d], want the restore host node[%d]", leaderIdx, restoreIdx)
+	}
 	for key, value := range expected {
 		assertLinearizableRead(t, cluster, shardID, key, value)
 	}
 	proposeAndWait(t, cluster, cluster.trackers, shardID, "post-recovery", "restored")
 	expected["post-recovery"] = "restored"
+	assertLinearizableRead(t, cluster, shardID, "post-recovery", "restored")
 
-	// Step 6: add each survivor back under a new replica ID, one at a time,
-	// after removing its old replica's data.
-	for idx := range survivors {
+	// Step 6: each survivor's old data is removed, and it is added back
+	// under a new replica ID, one at a time.
+	for k, idx := range survivorIdx {
 		h := cluster.hosts[idx]
 		ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
 		err := h.SyncRemoveData(ctx, shardID, uint64(idx+1))
@@ -175,37 +197,37 @@ func runQuorumLossRunbook(t *testing.T, numNodes, survivors int) {
 		if err != nil {
 			t.Fatalf("SyncRemoveData on survivor node[%d]: %v", idx, err)
 		}
-		newID := nextID
-		nextID++
+		newID := restoreID + uint64(k+1)
 		syncAddNode(t, cluster, shardID, newID, cluster.addrs[idx], h.NodeIdentity(), membershipTimeout)
-		identities[newID] = h.NodeIdentity()
+		members[newID] = h.NodeIdentity()
 		createFn, tracker := kvCreateFunc()
 		scfg := testShardConfig(shardID, newID)
-		scfg.MemberIdentities = maps.Clone(identities)
+		scfg.MemberIdentities = maps.Clone(members)
 		if err := h.StartShard(nil, true, createFn, scfg); err != nil {
-			t.Fatalf("StartShard(join) for survivor node[%d] as replica %d: %v", idx, newID, err)
+			t.Fatalf("StartShard(join) of replica %d on node[%d]: %v", newID, idx, err)
 		}
 		cluster.hostsMu.Lock()
 		cluster.trackers[idx] = tracker
 		cluster.hostsMu.Unlock()
-		waitForMembershipSize(t, restored, shardID, idx+2, membershipTimeout)
-		key := fmt.Sprintf("post-join-%d", newID)
+		waitForMembershipSize(t, h, shardID, k+2, membershipTimeout)
+		key := fmt.Sprintf("post-readd-%d", newID)
 		proposeAndWait(t, cluster, cluster.trackers, shardID, key, "grown")
 		expected[key] = "grown"
 	}
 
+	assertLinearizableRead(t, cluster, shardID, "pre-loss-000", expected["pre-loss-000"])
 	verifyAllData(t, cluster, cluster.trackers, shardID, expected)
 }
 
-// addEmptyHost starts a host with no shard under its own leaf from the
-// cluster's CA and tracks it in the cluster. It returns the host and its index.
-func addEmptyHost(t *testing.T, cluster *testCluster) (*quicraft.Host, int) {
+// runbookAppendHost builds a host that holds no data, under its own leaf from
+// the cluster's CA, and appends it to the cluster. It returns its index.
+func runbookAppendHost(t *testing.T, cluster *testCluster) int {
 	t.Helper()
 	leaf := cluster.ca.Leaf(t)
 	hostCfg := testHostConfig(t, kernelAddr, leaf)
 	h, err := quicraft.NewHost(hostCfg, quicraft.WithoutEncryption())
 	if err != nil {
-		t.Fatalf("NewHost: %v", err)
+		t.Fatalf("NewHost for the restore host: %v", err)
 	}
 	cluster.hostsMu.Lock()
 	defer cluster.hostsMu.Unlock()
@@ -217,7 +239,7 @@ func addEmptyHost(t *testing.T, cluster *testCluster) (*quicraft.Host, int) {
 	cluster.stopped = append(cluster.stopped, atomic.Bool{})
 	cluster.leaves = append(cluster.leaves, leaf)
 	cluster.ids = append(cluster.ids, h.NodeIdentity())
-	return h, idx
+	return idx
 }
 
 // assertLinearizableRead reads key through the shard's current leader and

@@ -98,8 +98,8 @@ func (p *Peer) advanceConfigFold(to uint64, batch []proto.Entry) (bool, error) {
 	stalled := false
 	for low := p.configFoldedThrough + 1; low <= to && fault == nil && !stalled; low = p.configFoldedThrough + 1 {
 		entries, ok := p.configFoldEntries(low, to, batch)
-		p.configFoldReadFailed = !ok
 		if !ok {
+			p.configFoldReadFailed = true
 			complete = false
 			break
 		}
@@ -136,6 +136,15 @@ func (p *Peer) advanceConfigFold(to uint64, batch []proto.Entry) (bool, error) {
 			fault = err
 		}
 		p.clearJoiningIfKnown()
+	}
+	// Cleared only once the marker reaches the commit index. A pass that
+	// stopped below the fold target (configFoldTarget), on a good read or a
+	// stalled one, has not caught up; and while a batch is in flight the
+	// target (processed) can sit below the index that failed. A fold reads
+	// no further than the commit index, so a marker at it has read the
+	// failed index, and it is never below the target.
+	if p.configFoldedThrough >= p.r.log.committed {
+		p.configFoldReadFailed = false
 	}
 	p.configFoldedPub.Store(p.configFoldedThrough)
 	if p.view != nil && p.configFoldedThrough >= p.view.through {
@@ -180,14 +189,38 @@ func (p *Peer) configFoldEntries(low, to uint64, batch []proto.Entry) ([]proto.E
 // this replica may campaign at this timeout:
 //
 //  1. no stored configuration fault;
-//  2. the fold reaches the commit index;
+//  2. the fold reaches the commit index. While a batch is in flight
+//     (commitInFlight) it folds no further than log.processed, the last index
+//     handed to Commit and finished there, as every fold path does: the
+//     batch is folded by its own Commit. The committed entries above the fold
+//     marker are then checked read-only for a configuration fault
+//     (scanConfigFaultAbove), and the campaign is refused until that Commit,
+//     or the engine's DiscardCommitInFlight, ends the batch. With nothing in
+//     flight no entry above processed has been handed out, so the fold goes
+//     to the commit index and the campaign never waits on apply progress;
 //  3. the proof scan reads the whole tail above it;
 //  4. the campaign view, if the tail proves changes committed, is built.
 //
 // Each step that fails refuses this campaign only; the caller tries again at
 // the next timeout. A fault found on the way is stored, so the engine fails
 // the shard without a commit.
+// configFoldTarget is the index every fold path outside Commit folds to (the
+// heartbeat retry, the requested Tick, the campaign resolver). While a batch
+// is in flight (commitInFlight: handed out, not yet through Commit or
+// discarded) it is log.processed, the last index handed to Commit and
+// finished there: the batch is folded by its own Commit, and folding it here
+// first would move the marker past what the apply path has been given. With
+// nothing in flight no entry above processed has been handed out, so it is
+// the commit index.
+func (p *Peer) configFoldTarget() uint64 {
+	if p.commitInFlight {
+		return p.r.log.processed
+	}
+	return p.r.log.committed
+}
+
 func (p *Peer) resolveStaleStartupConfig() bool {
+	p.campaignAwaitsBatch = false
 	if p.configFault != nil {
 		p.log().Error("configuration fault: refusing to campaign on a voting set "+
 			"this replica cannot reconstruct",
@@ -197,7 +230,7 @@ func (p *Peer) resolveStaleStartupConfig() bool {
 		)
 		return false
 	}
-	complete, err := p.advanceConfigFold(p.r.log.committed, nil)
+	complete, err := p.advanceConfigFold(p.configFoldTarget(), nil)
 	if err != nil {
 		p.log().Error("configuration tail holds an undecodable committed config entry: "+
 			"refusing to campaign on a configuration this replica cannot reconstruct",
@@ -220,6 +253,32 @@ func (p *Peer) resolveStaleStartupConfig() bool {
 		)
 		return false
 	}
+	if p.configFoldedThrough < p.r.log.committed {
+		// Only with a batch in flight: the fold stopped at processed and the
+		// batch's own Commit folds the rest.
+		if err := p.scanConfigFaultAbove(p.r.log.committed); err != nil {
+			p.log().Error("committed configuration tail above processed holds a fault: "+
+				"refusing to campaign on a voting set this replica cannot reconstruct",
+				"shard", p.shardID,
+				"replica", p.replicaID,
+				"folded_through", p.configFoldedThrough,
+				"processed", p.r.log.processed,
+				"committed", p.r.log.committed,
+				"error", err,
+			)
+			return false
+		}
+		p.log().Warn("committed entries in a batch not yet through Commit: refusing "+
+			"to campaign against a voting set they may change",
+			"shard", p.shardID,
+			"replica", p.replicaID,
+			"folded_through", p.configFoldedThrough,
+			"processed", p.r.log.processed,
+			"committed", p.r.log.committed,
+		)
+		p.campaignAwaitsBatch = p.commitInFlight
+		return false
+	}
 	proven, ok := p.provenCommittedConfigIndex()
 	if !ok {
 		p.log().Warn("configuration proof scan incomplete: refusing to campaign "+
@@ -240,6 +299,48 @@ func (p *Peer) resolveStaleStartupConfig() bool {
 		return false
 	}
 	return true
+}
+
+// scanConfigFaultAbove replays the committed config entries above the fold
+// marker through through on a copy of the membership, read-only: the fold
+// marker, the membership and raft's remotes stay as they are, since entries
+// above processed are folded by the Commit that takes them. It stores and
+// returns the configuration fault the fold would find there, so a campaign is
+// refused and the engine fails the shard at once rather than after that
+// Commit. A read that stops short is not a fault: the caller refuses the
+// campaign while committed is above processed anyway.
+func (p *Peer) scanConfigFaultAbove(through uint64) error {
+	if through <= p.configFoldedThrough {
+		return nil
+	}
+	m := p.newMembership(p.membership.snapshot().toProto())
+	for low := p.configFoldedThrough + 1; low <= through; {
+		entries, err := p.r.log.entries(low, through+1, p.r.maxReplicationPayload)
+		// A read that stops short is not a configuration fault.
+		readable := err == nil && len(entries) > 0 && entries[0].Index == low
+		if !readable {
+			return nil
+		}
+		for i := range entries {
+			if entries[i].Index != low {
+				return nil
+			}
+			next, _, err := p.applyConfigEntry(m, entries[i])
+			if err == nil {
+				// The fold finds an oversized voting set when it mirrors
+				// the membership; the scan mirrors nothing, so it asks the
+				// same capacity check directly.
+				err = p.checkVotingCapacity(next)
+			}
+			if err != nil {
+				p.storeConfigFault(err)
+				return err
+			}
+			m = next
+			low++
+		}
+	}
+	return nil
 }
 
 // errViewUnread is buildCampaignView's answer when the proven range could not

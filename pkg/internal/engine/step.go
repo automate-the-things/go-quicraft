@@ -598,7 +598,8 @@ func (w *stepWorker) processReady() {
 		// is owed a hard-state write that GetUpdate has already optimistically
 		// marked as done (it advanced prevState at extraction). If the
 		// goroutine unwinds in between, discardExtractedUpdate takes that
-		// claim back. See Peer.InvalidatePersistedState.
+		// claim back and ends the batch GetUpdate marked in flight. See
+		// Peer.InvalidatePersistedState and Peer.DiscardCommitInFlight.
 		w.extractedNode = node
 		// The read states GetUpdate took from the Peer exist nowhere else
 		// until OnReadyToRead delivers them (processCallbacks clears this).
@@ -1011,6 +1012,7 @@ func (w *stepWorker) enqueueForCommit(shardID uint64, node *Node, update proto.U
 		w.enqueuingNode = nil
 		return false
 	case <-w.stopC:
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		w.enqueuingNode = nil
 		return true
@@ -1422,6 +1424,7 @@ func (w *stepWorker) commitMemoryMode(node *Node, update proto.Update) bool {
 	case <-w.stopC:
 		// Shutdown drop: the entries are released here, not by a recovery.
 		w.memCommitted, w.memCommittedUpdate = nil, proto.Update{}
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		// Return the pooled committed-entries slice BEFORE the item:
 		// releaseApplyItem clears the update with a plain struct assignment, so
@@ -2098,6 +2101,7 @@ func (w *stepWorker) clearStepCommitPending() {
 		return
 	}
 	w.enqueuingNode = nil
+	discardCommitInFlight(node)
 	node.commitPending.Store(false)
 	if w.workSignal != nil {
 		w.workSignal.Notify(node.shardID)
@@ -2105,7 +2109,8 @@ func (w *stepWorker) clearStepCommitPending() {
 }
 
 // discardExtractedUpdate withdraws the durability claim GetUpdate made on
-// behalf of an update that the panic just destroyed.
+// behalf of an update that the panic just destroyed, and ends the commit batch
+// GetUpdate marked in flight for it (Peer.DiscardCommitInFlight).
 //
 // GetUpdate advances prevState when it hands an update out, not when the engine
 // persists it. If the update never reaches SaveState, prevState is left
@@ -2130,6 +2135,16 @@ func (w *stepWorker) discardExtractedUpdate() {
 	}
 	w.extractedNode = nil
 	node.peer.InvalidatePersistedState()
+	// GetUpdate marked the update's committed entries in flight, and they
+	// never reach Peer.Commit either: the batch it marked in flight ends
+	// here, or every later fold stops short of it. When the exit came before
+	// enqueueForCommit recorded the node there is no hand-off for
+	// clearStepCommitPending to undo: without this the fold paths and the
+	// campaign gate keep waiting on a batch that will never reach Commit. No
+	// newer update exists to be confused with: only this goroutine extracts,
+	// and it is unwinding. Every raftMu hold on this goroutine is deferred,
+	// so the unwind has released it.
+	discardCommitInFlight(node)
 	if w.workSignal != nil {
 		w.workSignal.Notify(node.shardID)
 	}

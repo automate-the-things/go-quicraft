@@ -16,8 +16,6 @@ package quicraft
 
 import (
 	"errors"
-	"slices"
-	"strings"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -81,6 +79,7 @@ func TestResolveImportMembership_ReconstitutesAfterQuorumLoss(t *testing.T) {
 	artifact := artifactMembership()
 	survivors := map[uint64]string{
 		3: "10.0.0.3:9000",
+		4: "10.0.0.4:9000",
 	}
 
 	got, err := resolveImportMembership(5, 3, artifact,
@@ -89,17 +88,17 @@ func TestResolveImportMembership_ReconstitutesAfterQuorumLoss(t *testing.T) {
 		t.Fatalf("resolveImportMembership: %v", err)
 	}
 
-	if len(got.Addresses) != 1 {
-		t.Fatalf("recovered membership has %d voters, want the survivor alone: %+v",
+	if len(got.Addresses) != 2 {
+		t.Fatalf("recovered membership has %d voters, want the 2 survivors: %+v",
 			len(got.Addresses), got.Addresses)
 	}
-	for _, id := range []uint64{3} {
+	for _, id := range []uint64{3, 4} {
 		if got.Addresses[id] != survivors[id] {
 			t.Errorf("survivor %d: address %q, want %q",
 				id, got.Addresses[id], survivors[id])
 		}
 	}
-	for _, id := range []uint64{1, 2, 4, 5} {
+	for _, id := range []uint64{1, 2, 5} {
 		if _, ok := got.Addresses[id]; ok {
 			t.Errorf("dead replica %d survived the rewrite; the shard restarts "+
 				"into a configuration whose quorum it still cannot form", id)
@@ -125,33 +124,6 @@ func TestResolveImportMembership_ReconstitutesAfterQuorumLoss(t *testing.T) {
 		t.Errorf("ConfigChangeID = %d, want the artifact's %d; a lower value "+
 			"orders the recovered configuration BEFORE the one it replaces",
 			got.ConfigChangeID, artifact.ConfigChangeID)
-	}
-}
-
-// TestResolveImportMembership_RefusesAMemberListNamingOthers pins that a new
-// member list restarts the shard from the importing replica alone (#1556):
-// a list naming any other replica is refused with the one typed error, which
-// lists the others in order and names the remedy.
-func TestResolveImportMembership_RefusesAMemberListNamingOthers(t *testing.T) {
-	members := map[uint64]string{
-		4: "10.0.0.4:9000",
-		3: "10.0.0.3:9000",
-		9: "10.0.0.9:9000",
-	}
-	_, err := resolveImportMembership(5, 3, artifactMembership(),
-		applyImportOptions(WithImportMembership(members)))
-	var refused *ImportRestartFromOneReplicaError
-	if !errors.As(err, &refused) {
-		t.Fatalf("resolveImportMembership = %v, want *ImportRestartFromOneReplicaError", err)
-	}
-	if !errors.Is(err, ErrImportRestartFromOneReplica) {
-		t.Fatalf("errors.Is(%v, ErrImportRestartFromOneReplica) = false", err)
-	}
-	if refused.ShardID != 5 || refused.ReplicaID != 3 || !slices.Equal(refused.Others, []uint64{4, 9}) {
-		t.Fatalf("refusal = %+v, want shard 5 replica 3 others [4 9]", refused)
-	}
-	if msg := err.Error(); !strings.Contains(msg, "RemoveData") || !strings.Contains(msg, "new replica ID") {
-		t.Fatalf("refusal %q does not name the remedy", msg)
 	}
 }
 
