@@ -2332,6 +2332,63 @@ func TestNetFaultTracker_BackpressureCallbackCannotLockTheTracker(t *testing.T) 
 	}
 }
 
+// TestNetFaultDeliver_AbnormalCallbackReleasesUnhandedDuplicates drops the
+// first immediate copy of a duplicated send on a full send queue whose
+// metrics callback panics, and then one whose callback exits its goroutine:
+// the duplicates the loop never reached must be released too, every copy
+// exactly once.
+func TestNetFaultDeliver_AbnormalCallbackReleasesUnhandedDuplicates(t *testing.T) {
+	const target = "127.0.0.1:1"
+	reg := registry.NewRegistry()
+	reg.Register(1, 2, target)
+	tr, err := NewQUICTransport(Config{
+		ListenAddress: ":0",
+		DeploymentID:  42,
+		MTLSConfig:    testMTLSConfig(t),
+	}, newTestHandler(), reg)
+	if err != nil {
+		t.Fatalf("NewQUICTransport failed: %v", err)
+	}
+	if err := tr.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer tr.Stop()
+	if !netFaultEnabled || tr.netFault == nil {
+		t.Skip("the netfault tracker exists only in a quicraft_netfault build")
+	}
+	var released atomic.Int64
+	prev := netFaultReleaseCopy
+	netFaultReleaseCopy = func() { released.Add(1) }
+	t.Cleanup(func() { netFaultReleaseCopy = prev })
+
+	// An unbuffered queue with no worker is always full.
+	full := &sendQueue{ch: make(chan proto.Message), hbCh: make(chan proto.Message)}
+	tr.sendQueuesMu.Lock()
+	tr.sendQueues[target] = full
+	tr.sendQueuesMu.Unlock()
+	m := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2}
+
+	const copies = 3
+	for i, goexit := range []bool{false, true} {
+		tr.metrics = abnormalDropMetrics{goexit: goexit}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer func() { _ = recover() }()
+			tr.netFaultDeliver(target, m, netFaultAction{ID: uint64(i + 1), Gen: 1, Seq: uint64(i + 1), Duplicates: copies - 1}, false)
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("goexit=%v: the delivery never returned", goexit)
+		}
+		if got, want := released.Load(), int64((i+1)*copies); got != want {
+			t.Fatalf("goexit=%v: %d copies released, want %d", goexit, got, want)
+		}
+	}
+	tr.metrics = nil
+}
+
 // TestNetFaultObserver_ReportsEachReceivedMessage checks that the receiving
 // side reports every message of a batch it hands to the handler, except
 // heartbeats, under the identity its sender carried in the batch, and that

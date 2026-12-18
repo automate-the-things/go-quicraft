@@ -1186,6 +1186,17 @@ func copyMessageRefs(msg *proto.Message) {
 func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault netFaultAction, debugOn bool) bool {
 	c := netFaultCopy{id: fault.ID, gen: fault.Gen}
 	running := true
+	// handed counts the copies whose release another owner took on: a copy
+	// passed to netFaultEnqueue (which releases it even if a backpressure
+	// callback panics or exits the goroutine) or put on a timer. If this
+	// loop ends abnormally, the copies not yet handed are released here, so
+	// none stays pending for good.
+	handed := 0
+	defer func() {
+		for ; handed <= fault.Duplicates; handed++ {
+			netFaultDiscard(c)
+		}
+	}()
 	for i := 0; i <= fault.Duplicates; i++ {
 		m := msg
 		if i > 0 {
@@ -1194,11 +1205,13 @@ func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault ne
 		if fault.Delay <= 0 {
 			// Every copy goes through netFaultEnqueue even once the
 			// transport stopped, so each one is released.
+			handed++
 			if !t.netFaultEnqueue(addr, m, c, debugOn) {
 				running = false
 			}
 			continue
 		}
+		handed++
 		time.AfterFunc(fault.Delay, func() {
 			if t.stopped.Load() {
 				netFaultDiscard(c)
