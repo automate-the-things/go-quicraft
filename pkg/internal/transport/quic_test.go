@@ -2243,7 +2243,7 @@ func TestNetFaultTracker_RegroupedMessagesKeepTheirOwnIdentities(t *testing.T) {
 	batch := []proto.Message{<-sq.ch, <-sq.ch}
 	f := t1.netFault.take(sq, batch)
 	lookups.Store(0)
-	t1.sendMixedGroups(target, batch, f)
+	t1.sendMixedGroups(target, batch, f.netFaultIDs())
 	f.done()
 	if n := lookups.Load(); n < 2 {
 		t.Fatalf("the batch's destinations were looked up %d times, want at least 2", n)
@@ -2856,17 +2856,33 @@ func TestNetFaultTracker_PairsIdentitiesThroughTheQueue(t *testing.T) {
 		t.Fatal("the tracker kept queued identities for a target whose queue was taken whole")
 	}
 
-	// The first frame writes one copy of m1 and m2; the second m1 stays taken.
-	reqs := f.carry([]proto.Message{m1, m2})
+	// Each message of the batch has its own identity beside it, in order.
+	if want := []netFaultCopy{c1, c2, {}, {}}; !slices.Equal(f.netFaultIDs(), want) {
+		t.Fatalf("the flight holds %+v, want %+v", f.netFaultIDs(), want)
+	}
+	// A frame writing the second m1 and m2 carries their own identities.
+	reqs := netFaultCarrying([]proto.Message{m1, m2}, netFaultSpan(f.netFaultIDs(), 1, 3))
 	if len(reqs) != 3 || !isNetFaultCarrier(&reqs[2]) {
-		t.Fatalf("carry returned %d messages, want the 2 written followed by a carrier", len(reqs))
+		t.Fatalf("netFaultCarrying returned %d messages, want the 2 written followed by a carrier", len(reqs))
 	}
 	ids := reqs[2].Entries
-	if len(ids) != 2 || ids[0].Index != c1.id || ids[0].Term != c1.gen || ids[1].Index != 0 {
-		t.Fatalf("the carrier holds %+v, want the first copy's identity and none", ids)
+	if len(ids) != 2 || ids[0].Index != c2.id || ids[0].Term != c2.gen || ids[1].Index != 0 {
+		t.Fatalf("the carrier holds %+v, want the second copy's identity and none", ids)
 	}
 	if isNetFaultCarrier(&reqs[0]) {
 		t.Fatal("a written message was taken for a carrier")
+	}
+	if got := netFaultCarrying([]proto.Message{m1}, nil)[1].Entries; len(got) != 1 || got[0].Index != 0 {
+		t.Fatalf("a batch without identities carried %+v, want one empty identity", got)
+	}
+	if got := netFaultSpan(nil, 0, 2); got != nil {
+		t.Fatalf("a span of no identities is %+v, want nil", got)
+	}
+	if got := netFaultSpan([]netFaultCopy{c1}, 0, 3); len(got) != 1 {
+		t.Fatalf("a span past the identities holds %d, want it clamped to 1", len(got))
+	}
+	if (*netFaultFlight)(nil).netFaultIDs() != nil {
+		t.Fatal("a nil flight has identities")
 	}
 	f.done()
 	if got := released.Load(); got != 3 {
