@@ -17,10 +17,14 @@
 // they skip, so only a leaf can prove the decode ran: the kept bytes fed
 // through a table into subtests with computed names are found by no test.
 // The gate then runs exactly those tests and requires each one's own PASS
-// line, so a subtest's name must identify it: one that a sibling can take
-// first (a repeated name, a sibling in a loop or function literal, or one
-// with a computed name) is refused, as is a name ending like the "#NN"
-// suffix go test gives a repeated one. That the test checks the decoded
+// line, so a test's full name must identify it. Every name is compared in the
+// one form go test -v reports and the gate matches, the full '/'-joined name,
+// so a subtest named "B/C" and a subtest "C" nested under "B" are the same
+// name. A decoding test is refused when another test can take its full name
+// or the full name of a test above it first (a repeated name at any depth, a
+// test in a loop or function literal, or a subtest with a computed name or
+// body above or beside it), or when its name ends like the "#NN" suffix go
+// test gives a repeated one. That the test checks the decoded
 // result is the test's own assertion, which a passing run proves it made.
 // Exit status 2 means the package could not be parsed or a decoding
 // subtest's name is ambiguous.
@@ -89,6 +93,14 @@ func compatTests(dir, kept string) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
+			if len(found) > 0 {
+				counts, open := reportedNames(fn.Name.Name, fn.Body)
+				for _, full := range found {
+					if why := ambiguousName(full, counts, open); why != "" {
+						return nil, fmt.Errorf("%s, which reads %s, %s: go test may report another test under that name", full, kept, why)
+					}
+				}
+			}
 			names = append(names, found...)
 		}
 	}
@@ -109,14 +121,11 @@ func isTestName(name string) bool {
 // decodingTests returns name when body, the body of the test or subtest
 // name, is a leaf that decodes kept itself (see the file comment), and the
 // decoding tests of every subtest body starts with a string literal name. It
-// fails when such a subtest's name does not identify it at run time (see
-// ambiguousSubtest).
+// fails when such a subtest's own name ends like a "#NN" suffix.
 func decodingTests(name string, body *ast.BlockStmt, kept string, production map[string]bool) ([]string, error) {
 	var names []string
 	var walkErr error
 	namesKept, callsProduction, startsSubtest := false, false, false
-	var siblings map[string]int
-	computedSibling := false
 	ast.Inspect(body, func(n ast.Node) bool {
 		if walkErr != nil {
 			return false
@@ -133,27 +142,20 @@ func decodingTests(name string, body *ast.BlockStmt, kept string, production map
 		case *ast.CallExpr:
 			if isRunCall(n) {
 				startsSubtest = true
-				lit, okName := n.Args[0].(*ast.BasicLit)
+				sub, okName := literalName(n.Args[0])
 				fn, okFn := n.Args[1].(*ast.FuncLit)
-				if okName && okFn && lit.Kind == token.STRING {
-					if sub, err := strconv.Unquote(lit.Value); err == nil {
-						full := name + "/" + subtestName(sub)
-						found, err := decodingTests(full, fn.Body, kept, production)
-						if err != nil {
-							walkErr = err
-							return false
-						}
-						if len(found) > 0 {
-							if siblings == nil {
-								siblings, computedSibling = siblingRuns(body)
-							}
-							if why := ambiguousSubtest(subtestName(sub), siblings, computedSibling); why != "" {
-								walkErr = fmt.Errorf("%s, which reads %s, %s: go test may report another subtest under that name", full, kept, why)
-								return false
-							}
-						}
-						names = append(names, found...)
+				if okName && okFn {
+					full := name + "/" + subtestName(sub)
+					found, err := decodingTests(full, fn.Body, kept, production)
+					if err != nil {
+						walkErr = err
+						return false
 					}
+					if len(found) > 0 && suffixed(subtestName(sub)) {
+						walkErr = fmt.Errorf("%s, which reads %s, has a name ending like the #NN suffix go test gives a repeated name: go test may report another subtest under that name", full, kept)
+						return false
+					}
+					names = append(names, found...)
 				}
 			}
 			switch fun := n.Fun.(type) {
@@ -174,74 +176,95 @@ func decodingTests(name string, body *ast.BlockStmt, kept string, production map
 	return names, nil
 }
 
+// literalName returns the value of arg when it is a string literal.
 // isRunCall reports whether call has the shape of t.Run(name, f).
 func isRunCall(call *ast.CallExpr) bool {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	return ok && sel.Sel.Name == "Run" && len(call.Args) == 2
 }
 
-// siblingRuns counts, by the name package testing reports, the subtests body
-// starts: the t.Run calls in body outside the bodies of the subtests
-// themselves. A call inside a loop or a function literal can run more than
-// once, so it counts twice. computed reports a call whose name is not a
-// string literal, which can take any name at run time.
-func siblingRuns(body *ast.BlockStmt) (counts map[string]int, computed bool) {
-	counts = map[string]int{}
-	var visit func(root ast.Node, repeated bool)
-	visit = func(root ast.Node, repeated bool) {
+func literalName(arg ast.Expr) (string, bool) {
+	lit, ok := arg.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	s, err := strconv.Unquote(lit.Value)
+	return s, err == nil
+}
+
+// reportedNames counts, by the full name package testing reports, every
+// subtest the test name starts anywhere in body, at every depth. The full
+// name is the one form every name is compared in: the parent's full name, a
+// '/', and the subtest's name rewritten as testing reports it, so a name that
+// holds a '/' ("B/C") and a subtest nested under another ("B", then "C") count
+// as the same name, the one go test -v prints and the gate matches. A call
+// inside a loop or a function literal can run more than once, so it counts
+// twice. open lists the full names of the tests that start a subtest whose
+// name is not a string literal, or whose body is not a function literal: any
+// name under those can be reported at run time.
+func reportedNames(name string, body *ast.BlockStmt) (counts map[string]int, open []string) {
+	counts = map[string]int{name: 1}
+	var visit func(parent string, root ast.Node, repeated bool)
+	visit = func(parent string, root ast.Node, repeated bool) {
 		ast.Inspect(root, func(n ast.Node) bool {
 			if n == nil || n == root {
 				return true
 			}
 			switch n := n.(type) {
 			case *ast.ForStmt, *ast.RangeStmt, *ast.FuncLit:
-				visit(n, true)
+				visit(parent, n, true)
 				return false
 			case *ast.CallExpr:
 				if !isRunCall(n) {
 					return true
 				}
-				k := 1
+				visit(parent, n.Fun, repeated)
+				visit(parent, n.Args[0], repeated)
+				fn, isBody := n.Args[1].(*ast.FuncLit)
+				if !isBody {
+					visit(parent, n.Args[1], repeated)
+				}
+				sub, ok := literalName(n.Args[0])
+				if !ok {
+					open = append(open, parent)
+					return false
+				}
+				full := parent + "/" + subtestName(sub)
 				if repeated {
-					k = 2
-				}
-				lit, ok := n.Args[0].(*ast.BasicLit)
-				s, err := "", error(nil)
-				if ok && lit.Kind == token.STRING {
-					s, err = strconv.Unquote(lit.Value)
-				}
-				if !ok || lit.Kind != token.STRING || err != nil {
-					computed = true
+					counts[full] += 2
 				} else {
-					counts[subtestName(s)] += k
+					counts[full]++
 				}
-				visit(n.Fun, repeated)
-				visit(n.Args[0], repeated)
-				if _, isBody := n.Args[1].(*ast.FuncLit); !isBody {
-					visit(n.Args[1], repeated)
+				if isBody {
+					visit(full, fn.Body, repeated)
+				} else {
+					open = append(open, full)
 				}
 				return false
 			}
 			return true
 		})
 	}
-	visit(body, false)
-	return counts, computed
+	visit(name, body, false)
+	return counts, open
 }
 
-// ambiguousSubtest says why the subtest started under the reported name sub
-// may not be reported under it, or "" when it is. Package testing gives the
-// second subtest of a name, and any whose name is already taken, a "#NN"
-// suffix, so the decoding subtest is identified only when no sibling can
-// take its name first and its own name cannot be such a suffix.
-func ambiguousSubtest(sub string, siblings map[string]int, computed bool) string {
-	switch {
-	case siblings[sub] > 1:
-		return "shares its name with another subtest, or starts in a loop or function literal"
-	case computed:
-		return "has a sibling subtest with a computed name"
-	case suffixed(sub):
-		return "has a name ending like the #NN suffix go test gives a repeated name"
+// ambiguousName says why the decoding test reported as full may not be
+// reported under that name, or "" when it is. Package testing gives the
+// second test of a full name a "#NN" suffix, so the test is identified only
+// when no other test can be reported under its full name or under the full
+// name of any test above it, and none above it starts a subtest that can take
+// any name.
+func ambiguousName(full string, counts map[string]int, open []string) string {
+	for i := len(full); i > 0; i = strings.LastIndexByte(full[:i], '/') {
+		if counts[full[:i]] > 1 {
+			return fmt.Sprintf("shares the reported name %s with another test (a '/' in a subtest name nests it), or starts in a loop or function literal", full[:i])
+		}
+	}
+	for _, p := range open {
+		if strings.HasPrefix(full, p+"/") {
+			return fmt.Sprintf("has a subtest of %s with a computed name or body above or beside it", p)
+		}
 	}
 	return ""
 }
