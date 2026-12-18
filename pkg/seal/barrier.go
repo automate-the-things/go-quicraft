@@ -3343,7 +3343,22 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 		return &AlgorithmMismatchError{Sealed: sealed.Algorithm, Configured: b.config.Algorithm}
 	}
 
-	// Load-generation fence, checked last: a generation above this barrier's claim supersedes it permanently, without adopting the state.
+	// An UNSEALED barrier adopts the replacement metadata live: Rotate then
+	// increments its Epoch, re-stamps it and reports the result through
+	// BarrierConfig.VerifiedEpochHook, so the epoch would reach the embedder's
+	// floor without any root key having checked it. Authenticate it under the
+	// active root key first, exactly as Unseal does for a sealed barrier. A
+	// no-encryption barrier holds no root key and its blob carries no MAC.
+	//
+	// This runs BEFORE the load-generation fence: the fence supersedes the
+	// barrier permanently, so an unauthenticated blob claiming a higher
+	// generation must not reach it, or anyone able to hand this barrier a
+	// forged blob could stop its encryption, rotation and purge for good.
+	if err := b.verifyLiveReloadLocked(sealed, "set_sealed_root_key"); err != nil {
+		return err
+	}
+
+	// Load-generation fence, checked after the live-reload MAC: a generation above this barrier's claim supersedes it permanently, without adopting the state.
 	if b.loadGeneration > 0 && sealed.LoadGeneration > b.loadGeneration {
 		b.superseded.Store(true)
 		slog.Error("quicraft/seal: sealed root key was claimed by another loader; this barrier is "+
@@ -3370,16 +3385,6 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 			"deployment_id", b.config.DeploymentID,
 			"remedy", "set BarrierConfig.MinEpoch from the highest live epoch to refuse replayed state",
 		)
-	}
-
-	// An UNSEALED barrier adopts the replacement metadata live: Rotate then
-	// increments its Epoch, re-stamps it and reports the result through
-	// BarrierConfig.VerifiedEpochHook, so the epoch would reach the embedder's
-	// floor without any root key having checked it. Authenticate it under the
-	// active root key first, exactly as Unseal does for a sealed barrier. A
-	// no-encryption barrier holds no root key and its blob carries no MAC.
-	if err := b.verifyLiveReloadLocked(sealed, "set_sealed_root_key"); err != nil {
-		return err
 	}
 
 	// Copy before retaining: b.salt would otherwise alias the caller's slice,
