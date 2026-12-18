@@ -251,6 +251,32 @@ func TestDecodesPrevious(t *testing.T) {
 	})
 }
 `
+	// generatedParentShadows starts two subtests "old", so testing reports
+	// the second as "old#01" and its passing child as
+	// "TestDecodesPrevious/old#01/layout", before the subtest
+	// "old#01/layout" that decodes the kept bytes and skips: a generated
+	// suffix on a parent name sits in the middle of the reported name.
+	generatedParentShadows = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {})
+	t.Run("old", func(t *testing.T) {
+		t.Run("layout", func(t *testing.T) {})
+	})
+	t.Run("old#01/layout", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+`
 	// readsKeptNoDecode reads the kept file but never calls the package.
 	readsKeptNoDecode = `package proto
 
@@ -413,6 +439,7 @@ func TestDiskFormatGate_FailsOnUnreadableChange(t *testing.T) {
 		{"skipped compatibility test fails", true, true, skipsKept, "", false},
 		{"kept copy decoded and checked in a named subtest passes", true, true, decodesInSubtest, "", true},
 		{"kept copy decoded in a '/' subtest beside distinct nested ones passes", true, true, flatBesideNested, "", true},
+		{"skipped '/' decode subtest behind a generated parent suffix fails", true, true, generatedParentShadows, "", false},
 		{"skipped decode subtest under a passing parent fails", true, true, subtestSkipsKept, "", false},
 		{"skipped table subtest under a passing parent fails", true, true, tableSkipsKept, "", false},
 		{"reader that rejects the kept copy fails", true, true, readsKept, rejectsOldCodec, false},
@@ -713,6 +740,9 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}},
 		{"'/' decode subtest skipped behind passing nested subtests of the same full name fails", func(r *diskGateRepo) {
 			r.write("pkg/proto/golden_previous_test.go", nestedShadowsFlat)
+		}},
+		{"'/' decode subtest skipped behind a passing child of a generated parent suffix fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", generatedParentShadows)
 		}},
 		{"kept copy rewritten fails", func(r *diskGateRepo) {
 			r.write(diskGateKept, "new bytes\x00\x09")
