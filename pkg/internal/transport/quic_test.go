@@ -2914,15 +2914,26 @@ func TestNetFaultSnapshotStream_KeepsItsIdentityAcrossAMark(t *testing.T) {
 	const replica = 2
 	opened := make(chan struct{})
 	resume := make(chan struct{})
+	var resumeOnce sync.Once
+	release := func() { resumeOnce.Do(func() { close(resume) }) }
 	sent := make(chan error, 1)
+	joined := make(chan struct{})
 	meta := SnapshotHeader{ShardID: 1, ReplicaID: replica, Index: 200, Term: 10, ChunkCount: 3}
 	// The first stream gets an identity above before and at or below the mark.
 	before := netfault.SnapshotMark()
 	go func() {
+		defer close(joined)
 		sent <- t1.SendSnapshotStreaming(meta, netFaultSnapshotChunks(200, 3, func() {
 			close(opened)
 			<-resume
 		}))
+	}()
+	// Every exit, a failed assertion included, releases the paused producer
+	// and joins the sender before the deferred cleanup stops the transport:
+	// Stop waits for the snapshot send, which waits for the producer.
+	defer func() {
+		release()
+		<-joined
 	}()
 	select {
 	case <-opened:
@@ -2933,7 +2944,7 @@ func TestNetFaultSnapshotStream_KeepsItsIdentityAcrossAMark(t *testing.T) {
 	if mark <= before {
 		t.Fatal("the stream opened before the mark was never named")
 	}
-	close(resume)
+	release()
 	if err := <-sent; err != nil {
 		t.Fatalf("SendSnapshotStreaming (opened before the mark) failed: %v", err)
 	}
