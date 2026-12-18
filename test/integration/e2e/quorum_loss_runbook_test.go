@@ -520,8 +520,8 @@ func runbookProposeNoWait(t *testing.T, cluster *testCluster, shardID uint64, ke
 	deadline := time.Now().Add(defaultTimeout)
 	for {
 		if idx := cluster.findLeader(shardID); idx >= 0 {
-			//quicraft:direct-propose resolved at the top of this same retry iteration
 			ctx, cancel := context.WithTimeout(context.Background(), failoverTimeout)
+			//quicraft:direct-propose resolved at the top of this same retry iteration
 			rs, err := cluster.hosts[idx].Propose(ctx, shardID, encodeKVPut(key, value))
 			if err == nil {
 				t.Cleanup(func() { rs.Release(); cancel() })
