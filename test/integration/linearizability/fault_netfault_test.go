@@ -67,6 +67,7 @@ import (
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 	"github.com/jeremyhahn/go-quicraft/test/netfault"
 )
 
@@ -272,17 +273,19 @@ func (c *recoveryCounter) begin() uint64 {
 	return c.started.Add(1)
 }
 
-// recoveredSnapshot is one successful recovery: its start number and the
-// index of the snapshot it installed.
+// recoveredSnapshot is one successful recovery: its start number, the index
+// of the snapshot it installed, and that snapshot's serial and the replica
+// that created it (see snapshotSerial).
 type recoveredSnapshot struct {
-	n, index uint64
+	n, index        uint64
+	serial, creator uint64
 }
 
 // succeeded records that the recovery numbered n installed the snapshot at
-// index.
-func (c *recoveryCounter) succeeded(n, index uint64) {
+// index, created by replica creator under serial.
+func (c *recoveryCounter) succeeded(n, index, serial, creator uint64) {
 	c.mu.Lock()
-	c.ok = append(c.ok, recoveredSnapshot{n: n, index: index})
+	c.ok = append(c.ok, recoveredSnapshot{n: n, index: index, serial: serial, creator: creator})
 	c.mu.Unlock()
 }
 
@@ -291,19 +294,34 @@ func (c *recoveryCounter) mark() uint64 {
 	return c.started.Load()
 }
 
-// recoveredSince reports whether a recovery that began after mark succeeded
-// with a snapshot above applied, the index the replica already held: an older
-// snapshot, recovered late or sent again, does not count.
-func (c *recoveryCounter) recoveredSince(mark, applied uint64) bool {
+// recoveredSince reports whether a recovery of replica self that began after
+// mark succeeded with a snapshot above applied, the index the replica already
+// held, that another replica created after serialMark (a snapshotSerial read):
+// an older snapshot, recovered late or sent again, does not count, and neither
+// does a snapshot created before serialMark, which a stream opened before the
+// mark may have carried. The recovery is thereby tied to the stream that
+// supplied its snapshot: a snapshot another replica created after the mark
+// can only reach self over a snapshot stream opened after it existed.
+func (c *recoveryCounter) recoveredSince(mark, applied, serialMark, self uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, r := range c.ok {
-		if r.n > mark && r.index > applied {
+		if r.n > mark && r.index > applied && r.serial > serialMark && r.creator != self {
 			return true
 		}
 	}
 	return false
 }
+
+// snapshotSerial numbers every snapshot a recoveryCountingSM saves, over the
+// life of the process: a snapshot saved after a read of it has a serial above
+// the value read. The serial and the saving replica lead the snapshot's data,
+// so the replica that recovers from it knows which snapshot it installed.
+var snapshotSerial atomic.Uint64
+
+// snapshotTagLen is the length of the serial and creator ahead of a
+// recoveryCountingSM snapshot.
+const snapshotTagLen = 16
 
 // recoveryCountingSM counts the snapshot recoveries of one replica's state
 // machine in a recoveryCounter.
@@ -312,19 +330,38 @@ type recoveryCountingSM struct {
 	recoveries *recoveryCounter
 }
 
-// RecoverFromSnapshot numbers the recovery as it starts, recovers the wrapped
-// machine and records a success under that number with the index the
-// snapshot carries in its leading 8 bytes (see kvStateMachine.SaveSnapshot).
+// SaveSnapshot writes a fresh snapshotSerial and this replica's ID ahead of
+// the wrapped machine's snapshot.
+func (r *recoveryCountingSM) SaveSnapshot(ctx context.Context, w io.Writer, stopper <-chan struct{}) error {
+	tag := make([]byte, snapshotTagLen)
+	binary.BigEndian.PutUint64(tag[:8], snapshotSerial.Add(1))
+	binary.BigEndian.PutUint64(tag[8:], r.replicaID)
+	if _, err := w.Write(tag); err != nil {
+		return err
+	}
+	return r.kvStateMachine.SaveSnapshot(ctx, w, stopper)
+}
+
+// RecoverFromSnapshot numbers the recovery as it starts, reads the serial and
+// creator SaveSnapshot wrote, recovers the wrapped machine and records a
+// success under that number with the index the wrapped snapshot carries in
+// its leading 8 bytes (see kvStateMachine.SaveSnapshot), the serial and the
+// creator.
 func (r *recoveryCountingSM) RecoverFromSnapshot(ctx context.Context, rd io.Reader, stopper <-chan struct{}) error {
 	n := r.recoveries.begin()
 	defer r.recoveries.ended.Add(1)
+	tag := make([]byte, snapshotTagLen)
+	if _, err := io.ReadFull(rd, tag); err != nil {
+		return err
+	}
 	head := make([]byte, 8)
 	if _, err := io.ReadFull(rd, head); err != nil {
 		return err
 	}
 	err := r.kvStateMachine.RecoverFromSnapshot(ctx, io.MultiReader(bytes.NewReader(head), rd), stopper)
 	if err == nil {
-		r.recoveries.succeeded(n, binary.BigEndian.Uint64(head))
+		r.recoveries.succeeded(n, binary.BigEndian.Uint64(head),
+			binary.BigEndian.Uint64(tag[:8]), binary.BigEndian.Uint64(tag[8:]))
 	}
 	return err
 }
@@ -448,6 +485,19 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		streams := netfault.SnapshotStreams(replica)
 		mark := netfault.SnapshotMark()
 		before := recoveries.mark()
+		// Snapshots saved from here on have a serial above serialMark. The
+		// leader saves one now, so the snapshot it sends after the rejoin
+		// is one: a recovery from it is tied to a stream opened after the
+		// mark, while a snapshot received before the cut and recovered
+		// late cannot pass for it.
+		serialMark := snapshotSerial.Load()
+		if h := c.leaderHost(shardID); h != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			if _, err := h.SyncRequestSnapshot(ctx, shardID, quicraft.SnapshotOption{}); err != nil {
+				t.Logf("round %d: snapshot request on the leader: %v", round, err)
+			}
+			cancel()
+		}
 		// The applied index the node rejoins at, read again after the wait
 		// for an in-flight recovery, right before the rejoin.
 		atEnd := shardApplied(c, idx, shardID)
@@ -456,7 +506,7 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 			round, idx, time.Since(start), atEnd, roundDropped, streams)
 
 		transferred := func() bool {
-			return netfault.SnapshotDeliveredAfter(replica, mark) && recoveries.recoveredSince(before, atEnd)
+			return netfault.SnapshotDeliveredAfter(replica, mark) && recoveries.recoveredSince(before, atEnd, serialMark, replica)
 		}
 		waitForCondition(t, 60*time.Second, "isolated follower recovers from a snapshot or catches up", func() bool {
 			return transferred() || caughtUp()
@@ -1479,22 +1529,78 @@ func TestFaults_AllAtOnce(t *testing.T) {
 // the mark AND installed a snapshot above the index the replica rejoined at:
 // a recovery from an older snapshot does not satisfy it.
 func TestRecoveryCounter_OldSnapshotIsNotEvidence(t *testing.T) {
+	const self, peer, serialMark = 3, 1, 10
 	var c recoveryCounter
 	early := c.begin()
-	c.succeeded(early, 500)
+	c.succeeded(early, 500, serialMark+1, peer)
 	before := c.mark()
 	const atEnd = 100
 	old := c.begin()
-	c.succeeded(old, atEnd)
-	if c.recoveredSince(before, atEnd) {
+	c.succeeded(old, atEnd, serialMark+2, peer)
+	if c.recoveredSince(before, atEnd, serialMark, self) {
 		t.Fatal("a recovery from a snapshot at the rejoin index counted as a new transfer")
 	}
 	fresh := c.begin()
-	c.succeeded(fresh, atEnd+1)
-	if !c.recoveredSince(before, atEnd) {
+	c.succeeded(fresh, atEnd+1, serialMark+3, peer)
+	if !c.recoveredSince(before, atEnd, serialMark, self) {
 		t.Fatal("a recovery begun after the mark from a newer snapshot did not count")
 	}
-	if c.recoveredSince(fresh, atEnd) {
+	if c.recoveredSince(fresh, atEnd, serialMark, self) {
 		t.Fatal("a recovery begun before the mark counted")
+	}
+}
+
+// TestRecoveryCounter_EarlierStreamIsNotEvidence checks that a recovery begun
+// after the mark from a newer snapshot still does not count when that
+// snapshot was created before the serial mark, so a stream opened before the
+// mark may have carried it (a snapshot received before the cut and recovered
+// late), nor when the recovering replica created the snapshot itself.
+func TestRecoveryCounter_EarlierStreamIsNotEvidence(t *testing.T) {
+	const self, peer, atEnd, serialMark = 3, 1, 100, 10
+	var c recoveryCounter
+	before := c.mark()
+	c.succeeded(c.begin(), atEnd+50, serialMark, peer)
+	if c.recoveredSince(before, atEnd, serialMark, self) {
+		t.Fatal("a recovery from a snapshot created before the serial mark counted")
+	}
+	c.succeeded(c.begin(), atEnd+50, serialMark+1, self)
+	if c.recoveredSince(before, atEnd, serialMark, self) {
+		t.Fatal("a recovery from a snapshot the replica created itself counted")
+	}
+	c.succeeded(c.begin(), atEnd+50, serialMark+2, peer)
+	if !c.recoveredSince(before, atEnd, serialMark, self) {
+		t.Fatal("a recovery from a peer's snapshot created after the serial mark did not count")
+	}
+}
+
+// TestRecoveryCountingSM_SnapshotNamesItsCreator saves a snapshot on one
+// replica's counting machine and recovers it on another's: the recovery must
+// record the serial the save took, above a mark read before it, the creating
+// replica, and the wrapped machine's index and data.
+func TestRecoveryCountingSM_SnapshotNamesItsCreator(t *testing.T) {
+	ctx := context.Background()
+	src := &recoveryCountingSM{kvStateMachine: newKVStateMachine(1, 1), recoveries: new(recoveryCounter)}
+	cmd := encodeKVCmd(opPut, "k", "v")
+	if err := src.Update(ctx, []sm.Entry{{Index: 7, Cmd: cmd}}, make([]sm.Result, 1)); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	serialMark := snapshotSerial.Load()
+	var buf bytes.Buffer
+	if err := src.SaveSnapshot(ctx, &buf, nil); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	dst := &recoveryCountingSM{kvStateMachine: newKVStateMachine(1, 2), recoveries: new(recoveryCounter)}
+	if err := dst.RecoverFromSnapshot(ctx, &buf, nil); err != nil {
+		t.Fatalf("RecoverFromSnapshot: %v", err)
+	}
+	ok := dst.recoveries.ok
+	if len(ok) != 1 || ok[0].index != 7 || ok[0].serial <= serialMark || ok[0].creator != 1 {
+		t.Fatalf("recorded %+v, want index 7, a serial above %d and creator 1", ok, serialMark)
+	}
+	if v, err := dst.Lookup(ctx, "k"); err != nil || v != "v" {
+		t.Fatalf("recovered k=%v (%v), want v", v, err)
+	}
+	if !dst.recoveries.recoveredSince(0, 6, serialMark, 2) {
+		t.Fatal("the recovery of a peer's snapshot saved after the mark did not count")
 	}
 }
