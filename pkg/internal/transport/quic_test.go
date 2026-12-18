@@ -2226,22 +2226,26 @@ func TestNetFaultCarry_NormalBuildLeavesTheBatch(t *testing.T) {
 }
 
 // TestNetFaultChunkStream_RoundTrip checks that the stream identity stamped
-// on a snapshot chunk frame is split off whole on receipt, and that a frame
-// too short to carry one is returned whole with identity 0.
+// on a snapshot chunk frame is read back from the bytes past the decoded
+// chunk, and that a frame with no trailer, or with a remainder that is not
+// exactly one trailer, carries identity 0.
 func TestNetFaultChunkStream_RoundTrip(t *testing.T) {
 	chunk := []byte("chunk-frame")
 	frame, n := netFaultStampChunk(append([]byte(nil), chunk...), 0x0102030405060708)
 	if n != len(chunk)+netFaultStreamTrailerSize || len(frame) != n {
 		t.Fatalf("a stamped frame is %d bytes (reported %d), want %d", len(frame), n, len(chunk)+netFaultStreamTrailerSize)
 	}
-	body, stream := netFaultChunkStream(frame)
-	if string(body) != string(chunk) || stream != 0x0102030405060708 {
-		t.Fatalf("split %q stream %#x, want %q stream 0x0102030405060708", body, stream, chunk)
+	if stream := netFaultChunkStream(frame, len(chunk)); stream != 0x0102030405060708 {
+		t.Fatalf("stream %#x, want 0x0102030405060708", stream)
 	}
-	short := []byte{1, 2, 3}
-	body, stream = netFaultChunkStream(short)
-	if len(body) != len(short) || stream != 0 {
-		t.Fatalf("a short frame split to %d bytes stream %d, want it whole with stream 0", len(body), stream)
+	if stream := netFaultChunkStream(chunk, len(chunk)); stream != 0 {
+		t.Fatalf("a frame without a trailer carried stream %d, want 0", stream)
+	}
+	if stream := netFaultChunkStream(frame, len(chunk)-1); stream != 0 {
+		t.Fatalf("a remainder longer than a trailer carried stream %d, want 0", stream)
+	}
+	if stream := netFaultChunkStream([]byte{1, 2, 3}, -1); stream != 0 {
+		t.Fatalf("a negative decoded length carried stream %d, want 0", stream)
 	}
 }
 

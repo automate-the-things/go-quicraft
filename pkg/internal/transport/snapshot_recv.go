@@ -760,16 +760,21 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 			return
 		}
 
-		if netFaultEnabled {
-			buf, nfStream = netFaultChunkStream(buf)
-		}
 		var chunk proto.SnapshotChunk
-		if _, err := chunk.UnmarshalFromWindow(buf, sr.wire.Proto); err != nil {
+		used, err := chunk.UnmarshalFromWindow(buf, sr.wire.Proto)
+		if err != nil {
 			// Unmarshal failed. Same as above: restore inline since
 			// this chunk is not yet tracked in charged.
 			sr.releaseChunkMemory(peerKey, chunkCharge)
 			sr.rejectSnapshot(hdr, snapshotRejectMalformed, "chunk unmarshal failed", totalBytes, err)
 			return
+		}
+		if netFaultEnabled {
+			// The decoder ignores bytes past the chunk, so a frame is
+			// decoded the same with or without the stream trailer an
+			// integration sender stamps; the trailer is read only when
+			// the frame carries one.
+			nfStream = netFaultChunkStream(buf, used)
 		}
 
 		// Validate chunk fields (including consistency with the stream

@@ -1418,22 +1418,24 @@ func isNetFaultCarrier(m *proto.Message) bool {
 const netFaultStreamTrailerSize = 8
 
 // netFaultStampChunk appends the snapshot stream identity to a marshaled
-// chunk frame (integration builds only); the receiver strips it with
-// netFaultChunkStream before decoding the chunk.
+// chunk frame (integration builds only); the receiver reads it back with
+// netFaultChunkStream after decoding the chunk.
 func netFaultStampChunk(frame []byte, stream uint64) ([]byte, int) {
 	frame = binary.LittleEndian.AppendUint64(frame, stream)
 	return frame, len(frame)
 }
 
-// netFaultChunkStream splits a chunk frame an integration build stamped into
-// the chunk and the stream identity it carries. A frame too short to carry
-// one is returned whole with identity 0.
-func netFaultChunkStream(frame []byte) ([]byte, uint64) {
-	n := len(frame) - netFaultStreamTrailerSize
-	if n < 0 {
-		return frame, 0
+// netFaultChunkStream returns the stream identity a frame carries after the
+// used bytes its chunk decoded from. The decoder reports how many bytes the
+// chunk took, so a stamped frame is exactly one trailer longer than that and
+// a frame without one (from a sender built without the integration hooks, or
+// built by hand) has nothing after it; anything else carries no identity and
+// yields 0, and the chunk is decoded the same either way.
+func netFaultChunkStream(frame []byte, used int) uint64 {
+	if used < 0 || len(frame)-used != netFaultStreamTrailerSize {
+		return 0
 	}
-	return frame[:n], binary.LittleEndian.Uint64(frame[n:])
+	return binary.LittleEndian.Uint64(frame[used:])
 }
 
 // netFaultReleaseCopy is how a held copy is released: netFaultRelease, which
