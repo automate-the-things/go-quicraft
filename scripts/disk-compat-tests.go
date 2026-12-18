@@ -23,7 +23,8 @@
 // name. A decoding test is refused when another test can take its full name
 // or the full name of a test above it first (a repeated name at any depth, a
 // test in a loop or function literal, or a subtest with a computed name or
-// body above or beside it), or when its literal name, or a '/'-separated part
+// body above or beside it, or a call to a helper of the package that can
+// start a subtest anywhere in the test), or when its literal name, or a '/'-separated part
 // of it, ends like the "#NN" suffix go test gives a repeated name (a parent's
 // generated suffix sits in the middle of a reported name). That the test checks the decoded
 // result is the test's own assertion, which a passing run proves it made.
@@ -68,12 +69,13 @@ func compatTests(dir, kept string) ([]string, error) {
 	}
 	fset := token.NewFileSet()
 	production := map[string]bool{}
-	var tests []*ast.File
+	var tests, all []*ast.File
 	for _, p := range paths {
 		f, err := parser.ParseFile(fset, p, nil, parser.SkipObjectResolution)
 		if err != nil {
 			return nil, err
 		}
+		all = append(all, f)
 		if strings.HasSuffix(p, "_test.go") {
 			tests = append(tests, f)
 			continue
@@ -84,6 +86,7 @@ func compatTests(dir, kept string) ([]string, error) {
 			}
 		}
 	}
+	starters := subtestStarters(all)
 	var names []string
 	for _, f := range tests {
 		for _, d := range f.Decls {
@@ -96,7 +99,7 @@ func compatTests(dir, kept string) ([]string, error) {
 				return nil, err
 			}
 			if len(found) > 0 {
-				counts, open := reportedNames(fn.Name.Name, fn.Body)
+				counts, open := reportedNames(fn.Name.Name, fn.Body, starters)
 				for _, d := range found {
 					if why := ambiguousName(d.chain, counts, open); why != "" {
 						return nil, fmt.Errorf("%s, which reads %s, %s: go test may report another test under that name", d.full(), kept, why)
@@ -175,12 +178,7 @@ func decodingTests(name string, above []string, body *ast.BlockStmt, kept string
 					names = append(names, found...)
 				}
 			}
-			switch fun := n.Fun.(type) {
-			case *ast.Ident:
-				callsProduction = callsProduction || production[fun.Name]
-			case *ast.SelectorExpr:
-				callsProduction = callsProduction || production[fun.Sel.Name]
-			}
+			callsProduction = callsProduction || production[calleeName(n)]
 		}
 		return true
 	})
@@ -218,8 +216,11 @@ func literalName(arg ast.Expr) (string, bool) {
 // inside a loop or a function literal can run more than once, so it counts
 // twice. open lists the full names of the tests that start a subtest whose
 // name is not a string literal, or whose body is not a function literal: any
-// name under those can be reported at run time.
-func reportedNames(name string, body *ast.BlockStmt) (counts map[string]int, open []string) {
+// name under those can be reported at run time. A call to a helper that can
+// start a subtest (see subtestStarters) is followed no further: the helper may
+// be handed the t of the test or of any test above the call, so it opens the
+// whole test name, and every subtest of it is then refused as ambiguous.
+func reportedNames(name string, body *ast.BlockStmt, starters map[string]bool) (counts map[string]int, open []string) {
 	counts = map[string]int{name: 1}
 	var visit func(parent string, root ast.Node, repeated bool)
 	visit = func(parent string, root ast.Node, repeated bool) {
@@ -233,6 +234,9 @@ func reportedNames(name string, body *ast.BlockStmt) (counts map[string]int, ope
 				return false
 			case *ast.CallExpr:
 				if !isRunCall(n) {
+					if starters[calleeName(n)] {
+						open = append(open, name)
+					}
 					return true
 				}
 				visit(parent, n.Fun, repeated)
@@ -285,7 +289,7 @@ func ambiguousName(chain []string, counts map[string]int, open []string) string 
 	full := chain[len(chain)-1]
 	for _, p := range open {
 		if strings.HasPrefix(full, p+"/") {
-			return fmt.Sprintf("has a subtest of %s with a computed name or body above or beside it", p)
+			return fmt.Sprintf("has a subtest of %s with a computed name or body, or started by a helper, above or beside it", p)
 		}
 	}
 	return ""
@@ -303,6 +307,69 @@ func suffixed(name string) bool {
 		}
 	}
 	return true
+}
+
+// calleeName returns the name a call's function is declared under: the
+// identifier of f(...) or the selected name of x.f(...), or "".
+func calleeName(call *ast.CallExpr) string {
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		return fun.Name
+	case *ast.SelectorExpr:
+		return fun.Sel.Name
+	}
+	return ""
+}
+
+// subtestStarters returns the names of the package's functions, methods and
+// package-level function variables that can start a subtest: their body,
+// function literals included, holds a t.Run call or a call to another of them.
+// Names are matched alone, without a receiver or package, so a name shared by
+// a starter and another function counts as a starter: the gate refuses a test
+// it cannot prove identified rather than credit a sibling's PASS.
+func subtestStarters(files []*ast.File) map[string]bool {
+	bodies := map[string][]ast.Node{}
+	for _, f := range files {
+		for _, d := range f.Decls {
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				if d.Body != nil {
+					bodies[d.Name.Name] = append(bodies[d.Name.Name], d.Body)
+				}
+			case *ast.GenDecl:
+				for _, sp := range d.Specs {
+					vs, ok := sp.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, n := range vs.Names {
+						if i < len(vs.Values) {
+							bodies[n.Name] = append(bodies[n.Name], vs.Values[i])
+						}
+					}
+				}
+			}
+		}
+	}
+	starters := map[string]bool{}
+	for changed := true; changed; {
+		changed = false
+		for name, nodes := range bodies {
+			if starters[name] {
+				continue
+			}
+			for _, b := range nodes {
+				ast.Inspect(b, func(n ast.Node) bool {
+					if call, ok := n.(*ast.CallExpr); ok && (isRunCall(call) || starters[calleeName(call)]) {
+						starters[name] = true
+					}
+					return !starters[name]
+				})
+			}
+			changed = changed || starters[name]
+		}
+	}
+	return starters
 }
 
 // subtestName rewrites a t.Run name as package testing reports it: a space

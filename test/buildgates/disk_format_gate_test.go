@@ -277,6 +277,33 @@ func TestDecodesPrevious(t *testing.T) {
 	})
 }
 `
+
+	// helperShadowsKept starts the passing "old" through a helper that calls
+	// another helper, so the decoding "old" is reported as old#01.
+	helperShadowsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func runOld(t *testing.T) { startOld(t) }
+
+func startOld(t *testing.T) {
+	t.Run("old", func(t *testing.T) {})
+}
+
+func TestDecodesPrevious(t *testing.T) {
+	runOld(t)
+	t.Run("old", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+`
 	// flatBesideRepeatedSiblings decodes the kept bytes in the subtest
 	// "old/layout" beside two unrelated subtests "old" that start no
 	// "layout": "old" is a prefix of the reported name, not an ancestor.
@@ -777,6 +804,9 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}},
 		{"'/' decode subtest skipped behind a passing child of a generated parent suffix fails", func(r *diskGateRepo) {
 			r.write("pkg/proto/golden_previous_test.go", generatedParentShadows)
+		}},
+		{"decode subtest skipped behind a passing subtest a helper starts fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", helperShadowsKept)
 		}},
 		{"kept copy rewritten fails", func(r *diskGateRepo) {
 			r.write(diskGateKept, "new bytes\x00\x09")
