@@ -17,6 +17,7 @@ package raft
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
@@ -239,6 +240,49 @@ func TestRestore_ShortLogStillRestores(t *testing.T) {
 	}
 	if acks := ackedIndexes(p.r.msgs); len(acks) != 1 || acks[0] != 4 {
 		t.Fatalf("acknowledgements = %v, want [4]", acks)
+	}
+}
+
+// TestRestore_UnreadableLastEntryAdoptionIsCommitted pins that a snapshot
+// raft takes at an unreadable last entry advances the commit index, and one at
+// the committed tip is refused. Peer.Handle and the engine's install verdict
+// detect adoption by the commit index advancing; a restore that left it
+// behind would be taken as declined, the membership fold would not be rebased
+// and the receiver could delete the artifact the pending snapshot names.
+//
+//   - Last entry above the commit index: the snapshot replaces it, the commit
+//     index reaches the snapshot's index, and a snapshot is pending.
+//   - Last entry at the commit index: the snapshot is answered from the
+//     commit index, nothing is restored, nothing is pending.
+func TestRestore_UnreadableLastEntryAdoptionIsCommitted(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		commit  uint64
+		adopted bool
+	}{
+		{"above commit", 4, true},
+		{"committed tip", 5, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newUnreadableTermPeer(t, makeEntries(1, 6, 2), tc.commit, 5)
+			snap := proto.Snapshot{Index: 5, Term: 2, Membership: threeNodeMembership()}
+			if err := p.Handle(installSnapshotMsg(snap)); err != nil {
+				t.Fatalf("InstallSnapshot at the unreadable last entry: %v", err)
+			}
+			if acks := ackedIndexes(p.r.msgs); !slices.Equal(acks, []uint64{5}) {
+				t.Fatalf("acknowledged %v, want [5]", acks)
+			}
+			if got := p.r.log.committed; got != 5 {
+				t.Fatalf("committed %d, want 5", got)
+			}
+			pending := p.r.log.pendingSnapshot()
+			if tc.adopted && (pending == nil || pending.Index != 5) {
+				t.Fatalf("pending snapshot %v, want the restored one at 5", pending)
+			}
+			if !tc.adopted && pending != nil {
+				t.Fatalf("pending snapshot at %d after a refusal at the committed tip", pending.Index)
+			}
+		})
 	}
 }
 

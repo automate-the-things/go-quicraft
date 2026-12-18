@@ -1221,19 +1221,22 @@ func (r *raft) becomeLeader() error {
 	lastIdx := r.log.lastIndex()
 	for _, rm := range r.remotes {
 		rm.match = 0
-		rm.becomeProbe()
+		rm.resetSnapshotProbe() // the previous term's retry ends with it
+		rm.becomeProbe()        // an unfinished transfer owes this term's
 		rm.next = lastIdx + 1
 		rm.setNotActive()
 	}
 	for _, rm := range r.observers {
 		rm.match = 0
-		rm.becomeProbe()
+		rm.resetSnapshotProbe() // the previous term's retry ends with it
+		rm.becomeProbe()        // an unfinished transfer owes this term's
 		rm.next = lastIdx + 1
 		rm.setNotActive()
 	}
 	for _, wm := range r.witnesses {
 		wm.match = 0
-		wm.becomeProbe()
+		wm.resetSnapshotProbe() // the previous term's retry ends with it
+		wm.becomeProbe()        // an unfinished transfer owes this term's
 		wm.next = lastIdx + 1
 		wm.setNotActive()
 	}
@@ -2696,9 +2699,10 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 			}
 		}
 		if err != nil {
-			// The refusal is recorded here, before the log line below: a
-			// refused config change releases its binding now, so a panic at
-			// that line cannot leave it held.
+			// The refusal is recorded here, before any log line: a refused
+			// config change releases its binding now, and every line for the
+			// batch is written after the loop, so a panic at one cannot leave
+			// this binding or a later entry's held.
 			r.takeBoundConfigChanges(msg.Entries[i : i+1])
 			if refused == nil {
 				refused = &ProposalEntriesRefusedError{}
@@ -2792,6 +2796,9 @@ func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) (logRefusal 
 	// The binding is taken before anything else: every return below is a
 	// refusal or a validation, and a refused entry's binding must be released
 	// before any log line is written, so nothing that line does can strand it.
+	// The diagnostic is returned, not written: the caller writes it once the
+	// whole batch is classified, so a handler at this line cannot observe or
+	// strand the binding of a later entry either.
 	bound := r.takeBoundConfigChange != nil && key != 0 && r.takeBoundConfigChange(key)
 	var cc proto.ConfigChange
 	n, decodeErr := cc.UnmarshalFrom(cmd)
@@ -3507,9 +3514,10 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 		// When the follower includes a conflicting term (LogTerm > 0),
 		// the leader can skip entire terms rather than one index per RTT.
 		if r.declineRemote(rm, msg.LogIndex, msg.Hint, msg.LogTerm) {
-			// An accepted rejection answers the probe after a snapshot (see
-			// remote.armSnapshotProbe); a stale one leaves the timer armed.
-			rm.snapshotProbeAnswered()
+			// An accepted rejection of the probe after a snapshot answers it
+			// (see remote.armSnapshotProbe); a rejection of a later pipelined
+			// append, or a stale one, leaves the timer armed.
+			rm.snapshotProbeRejected(msg.LogIndex)
 			if rm.state == remoteReplicate {
 				rm.becomeProbe()
 			}
@@ -3540,14 +3548,13 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 		return nil
 	}
 
-	// Success. It answers the probe after a snapshot (see
-	// remote.armSnapshotProbe) only at or above the index that probe checks;
-	// one below it answers an earlier append, so it only records the match
-	// and leaves the probe outstanding and the retry timer armed.
+	// Success. While the retry after a snapshot is owed or armed (see
+	// remote.armSnapshotProbe), only an acknowledgement past the entry the
+	// probe checks, covering the entries it carried, disarms it; one that
+	// cannot be told from the answer to an earlier append (or to the
+	// snapshot) records the match only and leaves the probe outstanding and
+	// the retry timer armed (remote.answersSnapshotProbe).
 	answers := rm.answersSnapshotProbe(msg.LogIndex)
-	if answers {
-		rm.snapshotProbeAnswered()
-	}
 	updated := rm.update(msg.LogIndex)
 	if answers {
 		rm.respondedTo()
@@ -4342,10 +4349,10 @@ func (r *raft) handleSnapshotStatus(msg proto.Message) error {
 // send — resumes. Called once per leader tick, before any quiesce
 // early-return.
 //
-// The first probe sent after the peer leaves the wait, by expiry here or by an
-// acknowledgement, is watched for the same interval: becomeProbe marks the
-// peer as owing the timer and sendAppend / sendWitnessAppend arm it when that
-// probe is sent
+// The first probe sent after a snapshot ends (its wait expired here, or the
+// follower acknowledged it) is watched for the same interval: leaving snapshot
+// marks the peer as owing the timer (remote.oweSnapshotProbe) and sendAppend /
+// sendWitnessAppend arm it when that probe is sent
 // (remote.armSnapshotProbe), so a quiesced leader that sends no probe sends no
 // snapshot again either. A follower that refused the snapshot because it
 // cannot read its term at the snapshot's index cannot answer that probe, and
@@ -4371,8 +4378,9 @@ func (r *raft) tickSnapshotWaits() {
 					"peer", id,
 					"snapshot_index", rm.snapshotIndex,
 				)
-				// becomeProbe owes the retry; its timer starts at the first
-				// probe sent, not here: a quiesced leader may send none.
+				// becomeProbe owes the retry timer; it starts at the
+				// first probe sent, not here: a quiesced leader may send
+				// none.
 				rm.becomeProbe()
 			}
 		}
