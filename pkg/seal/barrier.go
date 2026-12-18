@@ -3539,8 +3539,15 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 	// or reloading its own claim afterwards would supersede it. The next
 	// Unseal claims from the loaded blob's generation (b.sealed) after its MAC
 	// check, so nothing is lost by waiting.
+	//
+	// Even a verified blob only RAISES it. Two authentic blobs can share an
+	// epoch and differ in generation (an in-process Seal/Unseal claims again
+	// without rotating), and the fence above already refused a higher one; a
+	// lower one is this barrier's own older state, and adopting its generation
+	// would make the barrier supersede itself when it next saw its own newer
+	// claim.
 	if verified {
-		b.loadGeneration = sealed.LoadGeneration
+		b.loadGeneration = max(b.loadGeneration, sealed.LoadGeneration)
 	}
 
 	b.hkdfVersion = sealed.HKDFVersion
