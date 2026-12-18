@@ -15,30 +15,46 @@
 package buildgates
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
 )
 
+// releaseStep is the part of a release.yml step the release upgrade gate
+// reads.
+type releaseStep struct {
+	Uses            string            `yaml:"uses"`
+	With            map[string]any    `yaml:"with"`
+	Env             map[string]string `yaml:"env"`
+	Run             string            `yaml:"run"`
+	ContinueOnError any               `yaml:"continue-on-error"`
+}
+
+// releaseJob is the part of a release.yml job the release upgrade gate reads.
+type releaseJob struct {
+	If              string        `yaml:"if"`
+	ContinueOnError any           `yaml:"continue-on-error"`
+	Steps           []releaseStep `yaml:"steps"`
+}
+
 // releaseWorkflow is the part of release.yml the release upgrade gate reads.
 type releaseWorkflow struct {
-	Jobs map[string]struct {
-		If    string `yaml:"if"`
-		Steps []struct {
-			Uses string            `yaml:"uses"`
-			With map[string]any    `yaml:"with"`
-			Env  map[string]string `yaml:"env"`
-			Run  string            `yaml:"run"`
-		} `yaml:"steps"`
-	} `yaml:"jobs"`
+	Jobs map[string]releaseJob `yaml:"jobs"`
 }
+
+// upgradeSelectorLine is the line of the upgrade step that names the
+// preceding candidate from the tag being released.
+const upgradeSelectorLine = `UPGRADE_FROM="$(test/upgrade/previous-candidate.sh "$TAG")"`
 
 // TestReleaseUpgradeJobSeesEveryTag: release.yml's upgrade job, whose step
 // names the preceding candidate with test/upgrade/previous-candidate.sh
 // (TestReleasePublishNeedsUpgrade), always runs, so Publish is never skipped
-// with it, and checks out the full history and every tag the selector reads
-// without persisting a credential (docs/SPEC.md rolling-upgrade-proof, #1537).
+// with it, checks out the full history and every tag the selector reads
+// without persisting a credential, and runs make test-upgrade from the named
+// candidate in a fail-fast step that no continue-on-error can turn green
+// (docs/SPEC.md rolling-upgrade-proof, #1537).
 func TestReleaseUpgradeJobSeesEveryTag(t *testing.T) {
 	var wf releaseWorkflow
 	if err := yaml.Unmarshal(readWorkflow(t, "release.yml"), &wf); err != nil {
@@ -48,24 +64,142 @@ func TestReleaseUpgradeJobSeesEveryTag(t *testing.T) {
 	if !ok {
 		t.Fatalf("release.yml has no upgrade job")
 	}
+	for _, p := range upgradeJobProblems(job) {
+		t.Error(p)
+	}
+}
+
+// upgradeJobProblems lists every way job falls short of the release upgrade
+// gate; none means the job always runs, sees every tag and fails the release
+// when the upgrade from the preceding candidate fails (#1537).
+func upgradeJobProblems(job releaseJob) []string {
+	var problems []string
 	if job.If != "" {
-		t.Errorf("the upgrade job has if: %q; a skipped job would skip Publish, so the job always runs and its test step decides", job.If)
+		problems = append(problems, fmt.Sprintf("the upgrade job has if: %q; a skipped job would skip Publish, so the job always runs and its test step decides", job.If))
+	}
+	if job.ContinueOnError != nil {
+		problems = append(problems, fmt.Sprintf("the upgrade job has continue-on-error: %v; a failed upgrade must fail the job", job.ContinueOnError))
 	}
 	var full, named bool
 	for _, s := range job.Steps {
-		switch {
-		case strings.HasPrefix(s.Uses, "actions/checkout@"):
+		if strings.HasPrefix(s.Uses, "actions/checkout@") {
 			persist, set := s.With["persist-credentials"].(bool)
 			full = fullFetchDepth(s.With["fetch-depth"]) && set && !persist
-		case strings.Contains(s.Run, `test/upgrade/previous-candidate.sh "$TAG"`):
-			named = s.Env["TAG"] == "${{ github.ref_name }}"
+			continue
+		}
+		lines := runLines(s.Run)
+		sel := indexOfLine(lines, upgradeSelectorLine)
+		if sel < 0 {
+			continue
+		}
+		named = true
+		if s.Env["TAG"] != "${{ github.ref_name }}" {
+			problems = append(problems, "the upgrade step does not set TAG: ${{ github.ref_name }}")
+		}
+		if s.ContinueOnError != nil {
+			problems = append(problems, fmt.Sprintf("the upgrade step has continue-on-error: %v; a failed upgrade must fail the step", s.ContinueOnError))
+		}
+		if set := indexOfLine(lines, "set -euo pipefail"); set < 0 || set > sel {
+			problems = append(problems, "the upgrade step does not start with set -euo pipefail before the selector line")
+		}
+		export := indexOfLine(lines, "export UPGRADE_FROM")
+		if export < sel {
+			problems = append(problems, "the upgrade step does not export UPGRADE_FROM after the selector line")
+		}
+		if run := indexOfLine(lines, "make test-upgrade"); run < 0 || export < 0 || run < export {
+			problems = append(problems, "the upgrade step does not run make test-upgrade after export UPGRADE_FROM")
 		}
 	}
 	if !full {
-		t.Errorf("the upgrade job's checkout does not fetch the full history and tags (fetch-depth: 0) without persisting credentials")
+		problems = append(problems, "the upgrade job's checkout does not fetch the full history and tags (fetch-depth: 0) without persisting credentials")
 	}
 	if !named {
-		t.Errorf("the upgrade job has no step naming the preceding candidate with test/upgrade/previous-candidate.sh from the tag (TAG: ${{ github.ref_name }})")
+		problems = append(problems, "the upgrade job has no step naming the preceding candidate with "+upgradeSelectorLine)
+	}
+	return problems
+}
+
+// runLines splits a run script into trimmed lines, dropping blanks and
+// comments, so a commented-out command does not satisfy the gate.
+func runLines(run string) []string {
+	var lines []string
+	for _, l := range strings.Split(run, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" || strings.HasPrefix(l, "#") {
+			continue
+		}
+		lines = append(lines, l)
+	}
+	return lines
+}
+
+// indexOfLine returns the index of the first line equal to want, or -1.
+func indexOfLine(lines []string, want string) int {
+	for i, l := range lines {
+		if l == want {
+			return i
+		}
+	}
+	return -1
+}
+
+// TestUpgradeJobProblems: the gate passes the release upgrade job as written
+// and fails it when make test-upgrade, the export or fail-fast is missing,
+// or continue-on-error is set on the job or the step.
+func TestUpgradeJobProblems(t *testing.T) {
+	const checkout = `
+    - uses: actions/checkout@0000000000000000000000000000000000000000
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+`
+	const good = `set -euo pipefail
+UPGRADE_FROM="$(test/upgrade/previous-candidate.sh "$TAG")"
+if [ -z "$UPGRADE_FROM" ]; then
+  exit 0
+fi
+export UPGRADE_FROM
+make test-upgrade
+`
+	step := func(run, extra string) string {
+		var b strings.Builder
+		b.WriteString("    - name: upgrade\n")
+		b.WriteString(extra)
+		b.WriteString("      env:\n        TAG: ${{ github.ref_name }}\n      run: |\n")
+		for _, l := range strings.Split(strings.TrimRight(run, "\n"), "\n") {
+			b.WriteString("        " + l + "\n")
+		}
+		return b.String()
+	}
+	drop := func(line string) string {
+		return strings.Replace(good, line+"\n", "", 1)
+	}
+	for _, tc := range []struct {
+		name string
+		yaml string
+		pass bool
+	}{
+		{"as written", "steps:" + checkout + step(good, ""), true},
+		{"no make test-upgrade", "steps:" + checkout + step(drop("make test-upgrade"), ""), false},
+		{"make test-upgrade commented out", "steps:" + checkout + step(strings.Replace(good, "make test-upgrade", "# make test-upgrade", 1), ""), false},
+		{"make test-upgrade before the export", "steps:" + checkout + step(strings.Replace(drop("make test-upgrade"), "export UPGRADE_FROM", "make test-upgrade\nexport UPGRADE_FROM", 1), ""), false},
+		{"no export", "steps:" + checkout + step(drop("export UPGRADE_FROM"), ""), false},
+		{"no set -euo pipefail", "steps:" + checkout + step(drop("set -euo pipefail"), ""), false},
+		{"weaker set -e", "steps:" + checkout + step(strings.Replace(good, "set -euo pipefail", "set -e", 1), ""), false},
+		{"step continue-on-error", "steps:" + checkout + step(good, "      continue-on-error: true\n"), false},
+		{"job continue-on-error", "continue-on-error: true\nsteps:" + checkout + step(good, ""), false},
+		{"job continue-on-error expression", "continue-on-error: ${{ true }}\nsteps:" + checkout + step(good, ""), false},
+		{"no selector", "steps:" + checkout + step(drop(upgradeSelectorLine), ""), false},
+		{"job if", "if: false\nsteps:" + checkout + step(good, ""), false},
+	} {
+		var job releaseJob
+		if err := yaml.Unmarshal([]byte(tc.yaml), &job); err != nil {
+			t.Fatalf("%s: parse: %v\n%s", tc.name, err, tc.yaml)
+		}
+		problems := upgradeJobProblems(job)
+		if pass := len(problems) == 0; pass != tc.pass {
+			t.Errorf("%s: gate pass = %v, want %v (problems: %q)", tc.name, pass, tc.pass, problems)
+		}
 	}
 }
 

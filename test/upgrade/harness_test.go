@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -484,11 +485,58 @@ func (h *harness) killAtCheckpoint(r *replica, name string) {
 	if err != nil || int64(len(b)) < r.logStart {
 		h.fatalf("read replica %d's log: %v", r.id+1, err)
 	}
-	after := b[r.logStart:]
+	if err := checkpointKillLog(b[r.logStart:], name); err != nil {
+		h.fatalf("replica %d (%s build) killed at checkpoint %s: %v", r.id+1, r.build.name, name, err)
+	}
+}
+
+// checkpointKillLog checks the log of a replica killed while held at
+// checkpoint name: it reached the checkpoint and its hold, and logged neither
+// passage beyond the hold nor a later checkpoint before the SIGKILL (#1537).
+func checkpointKillLog(log []byte, name string) error {
 	mark := []byte("upgrade node: checkpoint " + name + "\n")
-	if i := bytes.Index(after, mark); i < 0 ||
-		bytes.Contains(after[i+len(mark):], []byte("upgrade node: checkpoint ")) {
-		h.fatalf("replica %d (%s build) logged a checkpoint after %s before its SIGKILL", r.id+1, r.build.name, name)
+	i := bytes.Index(log, mark)
+	if i < 0 {
+		return fmt.Errorf("no checkpoint %s in the log", name)
+	}
+	rest := log[i+len(mark):]
+	hold := []byte("upgrade node: holding at " + name + " until killed\n")
+	j := bytes.Index(rest, hold)
+	if j < 0 {
+		return fmt.Errorf("no hold at checkpoint %s after it in the log", name)
+	}
+	if bytes.Contains(rest[j+len(hold):], []byte("upgrade node: past checkpoint ")) {
+		return fmt.Errorf("the hold at %s returned before the SIGKILL: the log has passage beyond it", name)
+	}
+	if bytes.Contains(rest, []byte("upgrade node: checkpoint ")) {
+		return fmt.Errorf("a later checkpoint was logged after %s before the SIGKILL", name)
+	}
+	return nil
+}
+
+// TestCheckpointKillLog: a log held at the checkpoint passes; one with the
+// past-checkpoint line after the hold, a later checkpoint, or no hold fails.
+func TestCheckpointKillLog(t *testing.T) {
+	const (
+		cp   = "upgrade node: checkpoint shard-started\n"
+		hold = "upgrade node: holding at shard-started until killed\n"
+		past = "upgrade node: past checkpoint shard-started\n"
+	)
+	for _, tc := range []struct {
+		name, log string
+		pass      bool
+	}{
+		{"held", "upgrade node: checkpoint host-open\n" + cp + "noise\n" + hold, true},
+		{"past the hold", cp + hold + past, false},
+		{"past the hold, then more", cp + hold + past + "upgrade node: serving\n", false},
+		{"later checkpoint", cp + hold + "upgrade node: checkpoint later\n", false},
+		{"no hold", cp, false},
+		{"no checkpoint", hold, false},
+	} {
+		err := checkpointKillLog([]byte(tc.log), "shard-started")
+		if (err == nil) != tc.pass {
+			t.Errorf("%s: checkpointKillLog = %v, want pass %v", tc.name, err, tc.pass)
+		}
 	}
 }
 
@@ -568,6 +616,9 @@ func (h *harness) assertIsolated(r *replica, k string, held net.PacketConn, what
 	if got := held.LocalAddr().String(); got != r.spec.RaftAddr {
 		h.fatalf("%s: the harness holds %s, not replica %d's raft address %s", what, got, r.id+1, r.spec.RaftAddr)
 	}
+	if err := udpDetectorControl(); err != nil {
+		h.fatalf("%s: the UDP socket detector fails its positive control: %v", what, err)
+	}
 	socks, err := udpSockets(r.proc.cmd.Process.Pid)
 	if err != nil {
 		h.fatalf("%s: list isolated replica %d's UDP sockets: %v", what, r.id+1, err)
@@ -618,6 +669,52 @@ func udpSockets(pid int) ([]string, error) {
 		}
 	}
 	return socks, nil
+}
+
+// udpDetectorControl is udpSockets's positive control: a UDP socket this
+// process opens must be reported for this process, and gone once closed, so
+// a detector that finds nothing (wrong /proc table, wrong inode column, an
+// empty fd list) cannot pass the isolation check (#1537).
+func udpDetectorControl() error {
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("open the control socket: %w", err)
+	}
+	addr := conn.LocalAddr().(*net.UDPAddr)
+	// /proc/net/udp's local_address column: hex IPv4 in host order, hex port.
+	want := fmt.Sprintf("0100007F:%04X", addr.Port)
+	has := func() (bool, error) {
+		socks, err := udpSockets(os.Getpid())
+		if err != nil {
+			return false, err
+		}
+		return slices.Contains(socks, want), nil
+	}
+	seen, err := has()
+	if cerr := conn.Close(); cerr != nil && err == nil {
+		err = fmt.Errorf("close the control socket: %w", cerr)
+	}
+	if err != nil {
+		return err
+	}
+	if !seen {
+		return fmt.Errorf("the detector does not report the control socket %s (%s) this process holds", addr, want)
+	}
+	if seen, err = has(); err != nil {
+		return err
+	}
+	if seen {
+		return fmt.Errorf("the detector still reports the control socket %s (%s) after it was closed", addr, want)
+	}
+	return nil
+}
+
+// TestUDPDetectorControl: the detector sees a UDP socket this process opens
+// and stops seeing it once closed.
+func TestUDPDetectorControl(t *testing.T) {
+	if err := udpDetectorControl(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // socketInodes returns the inodes of the sockets among the descriptors
