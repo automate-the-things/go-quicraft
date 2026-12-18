@@ -89,6 +89,7 @@ func compatTests(dir, kept string) ([]string, error) {
 	starters := subtestStarters(all)
 	var names []string
 	for _, f := range tests {
+		golden := goldenImports(f)
 		for _, d := range f.Decls {
 			fn, ok := d.(*ast.FuncDecl)
 			if !ok || fn.Recv != nil || fn.Body == nil || !isTestName(fn.Name.Name) {
@@ -99,7 +100,7 @@ func compatTests(dir, kept string) ([]string, error) {
 				return nil, err
 			}
 			if len(found) > 0 {
-				counts, open := reportedNames(fn, starters)
+				counts, open := reportedNames(fn, newTestScope(fn, starters, golden))
 				for _, d := range found {
 					if why := ambiguousName(d.chain, counts, open); why != "" {
 						return nil, fmt.Errorf("%s, which reads %s, %s: go test may report another test under that name", d.full(), kept, why)
@@ -230,15 +231,15 @@ func literalName(arg ast.Expr) (string, bool) {
 //   - a call handed a *testing.T whose function is not declared in the
 //     package: a local closure, a field, a helper of another package or a call
 //     the name of which cannot be read may start a subtest under whatever test
-//     it is handed.
+//     it is handed. The project's shared fixture loader, Load and Check of
+//     pkg/internal/golden, is the one exception (see fixtureCall).
 //
 // Every subtest of an opened test name is then refused as ambiguous.
-func reportedNames(fn *ast.FuncDecl, starters map[string]bool) (counts map[string]int, open []string) {
+func reportedNames(fn *ast.FuncDecl, sc testScope) (counts map[string]int, open []string) {
 	w := &nameWalker{
-		name:     fn.Name.Name,
-		starters: starters,
-		tNames:   testingTNames(fn),
-		counts:   map[string]int{fn.Name.Name: 1},
+		testScope: sc,
+		name:      fn.Name.Name,
+		counts:    map[string]int{fn.Name.Name: 1},
 	}
 	w.visit(w.name, tParam(fn.Type), fn.Body, false)
 	return w.counts, w.open
@@ -246,11 +247,10 @@ func reportedNames(fn *ast.FuncDecl, starters map[string]bool) (counts map[strin
 
 // nameWalker holds the state reportedNames builds while it walks one test.
 type nameWalker struct {
-	name     string
-	starters map[string]bool
-	tNames   map[string]bool
-	counts   map[string]int
-	open     []string
+	testScope
+	name   string
+	counts map[string]int
+	open   []string
 }
 
 // visit walks root, written in the subtest parent, whose Run calls must use
@@ -275,7 +275,7 @@ func (w *nameWalker) visit(parent, recv string, root ast.Node, repeated bool) {
 				w.visitRun(parent, recv, n, repeated)
 				return false
 			}
-			if _, declared := w.starters[calleeName(n)]; !declared && handsT(n, w.tNames) {
+			if w.handsTOff(n) {
 				w.open = append(w.open, w.name)
 			}
 		case *ast.Ident:
@@ -540,6 +540,125 @@ func handsT(call *ast.CallExpr, tNames map[string]bool) bool {
 		}
 	}
 	return false
+}
+
+// testScope holds what the walkers of one test need to tell whether a call
+// can start a subtest: the package's subtest starters (see subtestStarters),
+// the names the test binds a *testing.T to (see testingTNames), and the
+// names under which the test's file imports pkg/internal/golden, the test does
+// not bind again (see goldenImports).
+type testScope struct {
+	starters map[string]bool
+	tNames   map[string]bool
+	golden   map[string]bool
+}
+
+// newTestScope returns the testScope of fn, a test of a file that imports
+// pkg/internal/golden under the names in golden.
+func newTestScope(fn *ast.FuncDecl, starters, golden map[string]bool) testScope {
+	bound := boundNames(fn)
+	own := map[string]bool{}
+	for name := range golden {
+		if !bound[name] {
+			own[name] = true
+		}
+	}
+	return testScope{starters: starters, tNames: testingTNames(fn), golden: own}
+}
+
+// handsTOff reports whether call is handed a *testing.T of the test and its
+// function is not declared in the package, so it may start a subtest under
+// that test, and is not the shared fixture loader (see fixtureCall).
+func (sc testScope) handsTOff(call *ast.CallExpr) bool {
+	if _, declared := sc.starters[calleeName(call)]; declared {
+		return false
+	}
+	return handsT(call, sc.tNames) && !fixtureCall(call, sc.golden)
+}
+
+// goldenImports returns the names f imports the project's shared fixture
+// package pkg/internal/golden under. Go lets only the module that holds an
+// internal directory import it, so a path ending in /pkg/internal/golden
+// imported by a package of this repository is this repository's helper. A
+// blank or dot import gives no name.
+func goldenImports(f *ast.File) map[string]bool {
+	names := map[string]bool{}
+	for _, im := range f.Imports {
+		path, err := strconv.Unquote(im.Path.Value)
+		if err != nil || !strings.HasSuffix(path, "/pkg/internal/golden") {
+			continue
+		}
+		name := "golden"
+		if im.Name != nil {
+			name = im.Name.Name
+		}
+		if name != "_" && name != "." {
+			names[name] = true
+		}
+	}
+	return names
+}
+
+// fixtureCall reports whether call is Load or Check of pkg/internal/golden,
+// selected on one of the names in golden. Both only read the named fixture
+// (Check writes it with -update-golden, which the gate never passes),
+// compare it, and fail the test they are handed: neither starts a subtest.
+func fixtureCall(call *ast.CallExpr, golden map[string]bool) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	return ok && golden[pkg.Name] && (sel.Sel.Name == "Load" || sel.Sel.Name == "Check")
+}
+
+// boundNames returns every name fn declares: its receiver, the parameters
+// and results of fn and of its function literals, and the names its
+// statements declare. A name bound again may no longer be the import.
+func boundNames(fn *ast.FuncDecl) map[string]bool {
+	names := map[string]bool{}
+	fields := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, f := range fl.List {
+			for _, id := range f.Names {
+				names[id.Name] = true
+			}
+		}
+	}
+	fields(fn.Recv)
+	ast.Inspect(fn, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncType:
+			fields(n.Params)
+			fields(n.Results)
+		case *ast.AssignStmt:
+			if n.Tok == token.DEFINE {
+				for _, e := range n.Lhs {
+					if id, ok := e.(*ast.Ident); ok {
+						names[id.Name] = true
+					}
+				}
+			}
+		case *ast.RangeStmt:
+			if n.Tok == token.DEFINE {
+				for _, e := range []ast.Expr{n.Key, n.Value} {
+					if id, ok := e.(*ast.Ident); ok {
+						names[id.Name] = true
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for _, id := range n.Names {
+				names[id.Name] = true
+			}
+		case *ast.TypeSpec:
+			names[n.Name.Name] = true
+		}
+		return true
+	})
+	return names
 }
 
 // subtestName rewrites a t.Run name as package testing reports it: a space

@@ -404,6 +404,26 @@ func TestDecodesPrevious(t *testing.T) {
 	})
 }
 `
+	// goldenLoaderReadsKept decodes the kept bytes in a literally named
+	// subtest that loads them through the shared fixture loader
+	// pkg/internal/golden, which is handed the subtest's t.
+	goldenLoaderReadsKept = `package proto
+
+import (
+	"testing"
+
+	"example.invalid/diskgate/pkg/internal/golden"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {
+		got, err := Decode(golden.Load(t, "entry.` + diskGateBaseline + `.bin"))
+		if err != nil || got != "old bytes\x00\x01" {
+			t.Fatalf("decoded %q, %v", got, err)
+		}
+	})
+}
+`
 	// flatBesideRepeatedSiblings decodes the kept bytes in the subtest
 	// "old/layout" beside two unrelated subtests "old" that start no
 	// "layout": "old" is a prefix of the reported name, not an ancestor.
@@ -874,6 +894,15 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		r.commit("no layout change")
 		if out, err := r.gateAt(prev, version); err != nil {
 			t.Fatalf("gate failed with the retained record still read: %v\n%s", err, out)
+		}
+	})
+	t.Run("retained record read through the shared fixture loader passes", func(t *testing.T) {
+		r := released(t)
+		r.write("pkg/internal/golden/golden.go", readFile(t, filepath.Join(repoRoot, "pkg/internal/golden/golden.go")))
+		r.write("pkg/proto/golden_previous_test.go", goldenLoaderReadsKept)
+		r.commit("load the kept copy through pkg/internal/golden")
+		if out, err := r.gateAt(prev, version); err != nil {
+			t.Fatalf("gate failed with the retained record read through golden.Load: %v\n%s", err, out)
 		}
 	})
 	for _, tc := range []struct {
