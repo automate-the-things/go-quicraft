@@ -3156,9 +3156,10 @@ func StampSealedStateMACWithRootKey(rootKey []byte, deploymentID uint64, sealed 
 // holding the root key; it cannot prove the blob is the LATEST such state, so
 // an attacker who keeps a copy of the persisted blob from epoch 2 and restores
 // it over epoch 5 presents a perfectly authentic older state. Accepting it
-// resurrects epoch 2's already-spent DEK together with a zeroed invocation
-// counter and an empty nonce tracker — two independent random-nonce sequences
-// under one key, which is exactly the condition the invocation cap bounds.
+// makes Unseal rotate to epoch 3, whose DEK is re-derived from the same root
+// key and salt: the key the barrier already used, counted again from zero with
+// an empty nonce tracker — two independent random-nonce sequences under one
+// key, which is exactly the condition the invocation cap bounds.
 // Detecting that requires state the attacker cannot roll back in the same step,
 // which lives in the embedder (an independently protected record of the
 // current epoch, not the engine's minimum live epoch, which lags it), not
@@ -3195,7 +3196,7 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 	}
 
 	// Reject an epoch that goes backwards. floor is the strongest lower bound
-	// available: the embedder's declared minimum live epoch, raised to whatever
+	// available: the embedder's protected record of the current epoch, raised to whatever
 	// epoch this barrier already holds — reloading a state older than the one
 	// in hand is a rollback whether or not the embedder configured a floor.
 	floor := b.config.MinEpoch
@@ -3302,7 +3303,7 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 			"claimed_generation", b.loadGeneration,
 			"epoch", sealed.Epoch,
 			"deployment_id", b.config.DeploymentID,
-			"remedy", "set BarrierConfig.MinEpoch from the highest live epoch to refuse replayed state",
+			"remedy", "set BarrierConfig.MinEpoch to the current epoch, read from a record the attacker cannot roll back, and raise it after every rotation",
 		)
 	}
 
