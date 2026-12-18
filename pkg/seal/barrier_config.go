@@ -241,10 +241,12 @@ type BarrierConfig struct {
 	// SetSealedRootKey rejects a blob whose Epoch is below it with
 	// ErrSealedEpochRollback, and so does StampSealedStateMAC. Within one
 	// process both also reject an Epoch below the highest epoch a root key has
-	// verified (Initialize, a successful Unseal, a durable Rotate, or a reload
-	// the unsealed barrier's root key checked); an epoch adopted unchecked, by
-	// a reload into a sealed barrier or a failed or no-encryption Unseal, does
-	// not raise that bound.
+	// verified (Initialize, an Unseal whose root key authenticated the blob's
+	// StateMAC — even one that then fails, say on its load-generation claim —
+	// a durable Rotate, or a reload the unsealed barrier's root key checked);
+	// an epoch adopted unchecked, by a reload into a sealed barrier, an Unseal
+	// that fails before the StateMAC check, or a no-encryption Unseal, does not
+	// raise that bound.
 	//
 	// The sealed blob's metadata is authenticated (SealedRootKey.StateMAC) but
 	// authentication cannot detect REPLAY: an attacker with write access to the
