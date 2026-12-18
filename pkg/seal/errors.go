@@ -355,8 +355,9 @@ func (e *TrackerError) Unwrap() error {
 // write (rotation, purge, the Unseal load-generation claim) is aborted with the
 // previous epoch fully intact.
 type StatePersistError struct {
-	// Op is the aborted operation: "rotate", "purge", or "claim" (the
-	// load-generation claim Unseal persists).
+	// Op is the aborted operation: "rotate", "purge", "claim" (the
+	// load-generation claim Unseal persists), or "record-epoch" (the
+	// BarrierConfig.EpochRecorder call that follows a durable rotate or claim).
 	Op string
 	// Epoch is the epoch the aborted operation tried to persist.
 	Epoch uint64
@@ -366,6 +367,9 @@ type StatePersistError struct {
 
 // Error returns a human-readable description of the persistence failure.
 func (e *StatePersistError) Error() string {
+	if e.Op == "record-epoch" {
+		return fmt.Sprintf("quicraft/seal: epoch %d not recorded by EpochRecorder, operation aborted: %v", e.Epoch, e.Err)
+	}
 	return fmt.Sprintf("quicraft/seal: %s aborted, sealed state for epoch %d not persisted: %v", e.Op, e.Epoch, e.Err)
 }
 
