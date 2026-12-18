@@ -2892,9 +2892,10 @@ func (c *hostEngineCallback) OnSnapshotCompleted(shardID uint64, index uint64, o
 		// InstallSnapshot alone has no entry past the snapshot, so
 		// OnApplied never fires and a read confirmed at or below index
 		// (SyncGetShardMembership's fence) would wait to its deadline.
-		// The engine does not apply entries while it recovers a
-		// snapshot, so the check and the store do not race OnApplied;
-		// an older snapshot never lowers the applied index.
+		// The applied index only rises (#1600): completeAppliedReads
+		// raises it by compare-and-swap, so an older snapshot, or an
+		// OnApplied racing this callback, never lowers it; the check
+		// below only skips the read scan when nothing would change.
 		if index > ns.lastApplied.Load() {
 			c.completeAppliedReads(ns, shardID, index)
 		}
