@@ -595,3 +595,108 @@ func TestBarrier_SetSealedRootKey_LiveReloadOpenFailureSupersedes(t *testing.T) 
 		t.Fatalf("Rotate on a superseded barrier = %v, want ErrBarrierSuperseded", err)
 	}
 }
+
+
+// wipedBorrowSealed opens the real root key and wipes the opened buffer before
+// handing it back, so the Open succeeds but the WithBytes borrow refuses with
+// ErrEnclaveDestroyed before it calls its callback.
+type wipedBorrowSealed struct {
+	enclave.Sealed
+}
+
+func (w wipedBorrowSealed) Open(ctx context.Context) (enclave.ByteAccess, error) {
+	buf, err := w.Sealed.Open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := buf.Destroy(); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+// TestBarrier_SetSealedRootKey_LiveReloadRefusedBorrowSupersedes verifies that a
+// live reload whose root-key Open succeeds but whose borrow is refused before
+// the MAC check runs still applies the load-generation fence (#1684). The
+// refusal is about this barrier's own key, so it decides nothing about the
+// blob: a higher generation supersedes the barrier and the error carries both
+// the lost claim and the borrow's ErrEnclaveDestroyed.
+func TestBarrier_SetSealedRootKey_LiveReloadRefusedBorrowSupersedes(t *testing.T) {
+	s := testStrategy(t)
+	defer s.Close()
+	blob := sealedBlobForVerifiedEpochTest(t, s)
+
+	b := MustNewBarrier(verifiedEpochCountingOffConfig(&verifiedEpochRecorder{}))
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal failed: %v", err)
+	}
+	current := b.SealedRootKeyData()
+	if current.LoadGeneration == 0 {
+		t.Fatal("Unseal claimed no load generation; the fence would not be exercised")
+	}
+	claimed := cloneSealedRootKey(current)
+	claimed.LoadGeneration = current.LoadGeneration + 1
+
+	root := b.rootKey
+	b.rootKey = wipedBorrowSealed{Sealed: root}
+	err := b.SetSealedRootKey(claimed)
+	b.rootKey = root
+
+	if !errors.Is(err, ErrBarrierSuperseded) || !errors.Is(err, enclave.ErrEnclaveDestroyed) {
+		t.Fatalf("SetSealedRootKey(higher generation, borrow refused) = %v, want ErrBarrierSuperseded and enclave.ErrEnclaveDestroyed", err)
+	}
+	var superseded *SupersededError
+	if !errors.As(err, &superseded) || superseded.Observed != claimed.LoadGeneration ||
+		superseded.Claimed != current.LoadGeneration {
+		t.Fatalf("SetSealedRootKey error = %v, want *SupersededError{Observed: %d, Claimed: %d}",
+			err, claimed.LoadGeneration, current.LoadGeneration)
+	}
+	if !b.IsSuperseded() {
+		t.Fatal("a higher generation did not supersede the barrier when its root-key borrow was refused")
+	}
+	if b.CurrentEpoch() != current.Epoch {
+		t.Fatalf("CurrentEpoch = %d, want %d: the claimed state must not be adopted", b.CurrentEpoch(), current.Epoch)
+	}
+	if _, err := b.Encrypt(nil, []byte("refused")); !errors.Is(err, ErrBarrierSuperseded) {
+		t.Fatalf("Encrypt on a superseded barrier = %v, want ErrBarrierSuperseded", err)
+	}
+	if _, err := b.Rotate(context.Background()); !errors.Is(err, ErrBarrierSuperseded) {
+		t.Fatalf("Rotate on a superseded barrier = %v, want ErrBarrierSuperseded", err)
+	}
+}
+
+// TestBarrier_SetSealedRootKey_LiveReloadRefusedBorrowWithoutClaimChangesNothing
+// verifies the other side of #1684: a refused borrow with no higher generation
+// returns the borrow's error and leaves the barrier writing.
+func TestBarrier_SetSealedRootKey_LiveReloadRefusedBorrowWithoutClaimChangesNothing(t *testing.T) {
+	s := testStrategy(t)
+	defer s.Close()
+	blob := sealedBlobForVerifiedEpochTest(t, s)
+
+	b := MustNewBarrier(verifiedEpochCountingOffConfig(&verifiedEpochRecorder{}))
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal failed: %v", err)
+	}
+	current := b.SealedRootKeyData()
+
+	root := b.rootKey
+	b.rootKey = wipedBorrowSealed{Sealed: root}
+	err := b.SetSealedRootKey(cloneSealedRootKey(current))
+	b.rootKey = root
+
+	if !errors.Is(err, enclave.ErrEnclaveDestroyed) || errors.Is(err, ErrBarrierSuperseded) {
+		t.Fatalf("SetSealedRootKey(same generation, borrow refused) = %v, want enclave.ErrEnclaveDestroyed only", err)
+	}
+	if b.IsSuperseded() || b.IsSealed() {
+		t.Fatalf("barrier state changed by a refused borrow: superseded=%v sealed=%v", b.IsSuperseded(), b.IsSealed())
+	}
+	if _, err := b.Encrypt(nil, []byte("still usable")); err != nil {
+		t.Fatalf("Encrypt after a refused borrow failed: %v", err)
+	}
+}
