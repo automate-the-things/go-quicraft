@@ -259,7 +259,7 @@ func benchmarkThroughput(b *testing.B, incomingConns int, wantWindow uint64, str
 					Entries: entries,
 				}}
 				for range framesPerStream {
-					sender.sendBatch(target, "", msgs)
+					sender.sendBatch(target, msgs)
 				}
 			}(uint64(s) + 1) // shard 0 is reserved and rejected on receive
 		}

@@ -43,18 +43,26 @@ func netFaultDecide(shardID, from, to uint64) netFaultAction {
 	return netfault.Decide(shardID, from, to)
 }
 
-// netFaultSent registers with the injector that the message it numbered seq
-// on the link from->to, keyed key by netFaultKey, is on its way, so the
-// receiver's report can be matched to its send position.
-func netFaultSent(from, to, key, seq uint64) { netfault.Sent(from, to, key, seq) }
+// netFaultSent registers with the injector that the send it identified id in
+// plan generation gen, and numbered seq on the link from->to, is on its way,
+// so the receiver's report of id can be judged against that send alone.
+func netFaultSent(from, to, id, gen, seq uint64) { netfault.Sent(from, to, id, gen, seq) }
 
 // netFaultReceived tells the injector the receiver of the link from->to took
-// a message keyed key, so it can count reordering as received.
-func netFaultReceived(from, to, key uint64) { netfault.Received(from, to, key) }
+// the send identified id in plan generation gen, so it can count reordering
+// as received.
+func netFaultReceived(from, to, id, gen uint64) { netfault.Received(from, to, id, gen) }
 
-// netFaultSettle tells the injector the timer of a held copy fired.
-func netFaultSettle() { netfault.Settle() }
+// netFaultRelease tells the injector a held copy was written or discarded.
+func netFaultRelease() { netfault.Release() }
 
 // netFaultSnapshotStarted tells the injector a snapshot stream from->to
-// started.
-func netFaultSnapshotStarted(from, to uint64) { netfault.SnapshotStarted(from, to) }
+// started and returns the identity the stream carries to its receiver.
+func netFaultSnapshotStarted(from, to uint64) uint64 { return netfault.SnapshotStarted(from, to) }
+
+// netFaultSnapshotDelivered tells the injector the receiver of the link
+// from->to completed the snapshot stream identified stream and is about to
+// hand it to the recovery path.
+func netFaultSnapshotDelivered(from, to, stream uint64) {
+	netfault.SnapshotDelivered(from, to, stream)
+}
