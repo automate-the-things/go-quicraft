@@ -381,19 +381,65 @@ Keep the shards paused until the barrier also has a write budget: check that
 `Limit()`; if it is not, fix the cause (for a full known-epoch set, call
 `PurgeEpochsBefore`) and `Rotate` before you resume. `TestSealBeforeReloadVerifiesTheBlob` in
 `pkg/seal/barrier_live_reload_floor_test.go` pins that order.
-The return value of your own `Rotate` call is the only epoch the code hands
-you for this. The host also rotates the `WithBarrier` barrier itself, at the
-invocation threshold and on `KeyRotationInterval`, and returns that epoch to no
-caller: no API, callback or hook reports it. Each such rotation that succeeds
-logs `key rotation completed` at Info with the new epoch in its `epoch` field,
-but a log line is a diagnostic, not a delivery: it can be dropped, filtered or
-reordered on its way to you, so do not raise the record from it. Do not
-substitute `CurrentEpoch`: after any later `Unseal`, a restart included, it
-reports an epoch derived from the loaded blob, which must not raise the record
-(see below). To keep the record current, leave `KeyRotationInterval` at 0 and
-rotate the `WithBarrier` barrier yourself with `Rotate`, often enough that its
-invocation budget never reaches the threshold. The threshold check cannot be
-turned off while invocation counting is on, so a rotation the host starts
+The return value of `Rotate` is the only epoch the code hands you for this.
+The host also rotates the `WithBarrier` barrier itself, at start when the
+invocation budget is already spent, at the invocation threshold and on
+`KeyRotationInterval`, and its own API reports that epoch to no caller. Each
+such rotation that succeeds logs `key rotation completed` at Info with the new
+epoch in its `epoch` field, but a log line is a diagnostic, not a delivery: it
+can be dropped, filtered or reordered on its way to you, so do not raise the
+record from it. Do not substitute `CurrentEpoch`: after any later `Unseal`, a
+restart included, it reports an epoch derived from the loaded blob, which must
+not raise the record (see below).
+
+To see the host's rotations, wrap the barrier you pass to `WithBarrier`. The
+host calls every rotation it starts through the `Barrier` interface, never
+through the concrete `*seal.Barrier`, so a wrapper that embeds `*seal.Barrier`
+and overrides only `Rotate` receives the epoch of each successful call, the
+host's included:
+
+```go
+type recordingBarrier struct {
+	*seal.Barrier
+	record func(epoch uint64) error // raises your protected record durably
+}
+
+func (b *recordingBarrier) Rotate(ctx context.Context) (uint64, error) {
+	epoch, err := b.Barrier.Rotate(ctx)
+	if err != nil {
+		return epoch, err
+	}
+	if err := b.record(epoch); err != nil {
+		return epoch, err
+	}
+	return epoch, nil
+}
+
+h, err := quicraft.NewHost(cfg, quicraft.WithBarrier(&recordingBarrier{Barrier: barrier, record: raise}))
+```
+
+Call `Rotate` on the wrapper, not on the inner barrier, for your own rotations
+too, so every rotation passes the same `record`. An error from `record` comes
+back as the rotation's error: the barrier has already rotated and persisted its
+new state, so nothing is undone, the host logs it at Error, does not log
+`key rotation completed` and skips that rotation's retention purge, and the
+record stays behind the barrier until a later `Rotate` records a higher epoch.
+`TestHostRotation_WrapperRecordsEveryHostEpoch` and
+`TestHostRotation_WrapperRecordFailureIsReported` in
+`pkg/host_rotation_record_test.go` pin both.
+
+The wrapper narrows the window; it does not close it. The barrier's
+`StatePersister` writes the new sealed state inside the inner `Rotate`, before
+`record` runs, so between that write and the durable record, and after a crash
+or a failed `record` in that gap, the record holds the previous epoch and the
+floor still accepts the sealed state the rotation replaced. Each record write
+must therefore be durable before `record` returns. The rules above still
+apply: raise the record only from a `Rotate` whose starting epoch was
+established independently of the blob, so never load a blob into the unsealed
+barrier the wrapper serves. Without a wrapper, leave `KeyRotationInterval` at 0
+and rotate the `WithBarrier` barrier yourself with `Rotate`, often enough that
+its invocation budget never reaches the threshold. The threshold check cannot
+be turned off while invocation counting is on, so a rotation the host starts
 there can still happen; the record then stays at the epoch you last raised it
 to, and until your next `Rotate` raises it, the floor also accepts the sealed
 states between that epoch and the current one. The rotation `Unseal` performs
@@ -425,8 +471,10 @@ newEpoch, err := barrier.Rotate(ctx)
 Or let the host do it on a schedule with `HostConfig.KeyRotationInterval` (24h
 is a reasonable production value; 0 means no scheduled rotation).
 Invocation-threshold rotation runs regardless whenever a barrier is configured.
-With `MinEpoch` set, prefer your own `Rotate` calls: the host returns the epoch
-of a rotation it starts to no caller, and never load a blob into an unsealed
+With `MinEpoch` set, either wrap the barrier so every rotation, the host's
+included, raises your record, or leave the schedule off and prefer your own
+`Rotate` calls: the host returns the epoch of a rotation it starts to no
+caller. Never load a blob into an unsealed
 barrier: seal it first and resume only after `Unseal` succeeds (see [Set `MinEpoch`](#set-minepoch)).
 
 Rotation does not re-encrypt existing data. Old segments and snapshots keep
