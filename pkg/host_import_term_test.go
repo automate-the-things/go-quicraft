@@ -448,17 +448,42 @@ func TestOnSnapshotCompleted_RecoverDoesNotLowerRacingApply(t *testing.T) {
 	// the applied index still below the snapshot, then apply past the
 	// snapshot before releasing it. The apply is made only once the
 	// recover is seen waiting on the lock, never after a guessed delay.
+	//
+	// Every exit releases the lock before anything else runs (the deferred
+	// release precedes h.Close, which takes it) and waits a bounded time for
+	// the recover goroutine, so a failure ends the test instead of hanging
+	// it. Only this goroutine fails the test.
 	ns.pendingReadsMu.Lock()
+	var unlockOnce sync.Once
+	unlock := func() { unlockOnce.Do(ns.pendingReadsMu.Unlock) }
 	done := make(chan struct{})
+	defer func() {
+		unlock()
+		select {
+		case <-done:
+		case <-time.After(racingApplyWait):
+			t.Errorf("the recover callback did not return within %v of the lock's release",
+				racingApplyWait)
+		}
+	}()
 	go func() {
 		defer close(done)
 		cb.OnSnapshotCompleted(1, 46, engine.SnapshotRecover, nil)
 	}()
-	waitForGoroutineBlockedOnMutex(t, "hostEngineCallback).OnSnapshotCompleted",
-		"hostEngineCallback).completeAppliedReads")
+	if !goroutineBlockedOnMutexWithin(racingApplyWait, "hostEngineCallback).OnSnapshotCompleted",
+		"hostEngineCallback).completeAppliedReads") {
+		t.Fatalf("the recover callback did not wait on pendingReadsMu within %v: "+
+			"it compares the applied index without the lock OnApplied stores under",
+			racingApplyWait)
+	}
 	ns.lastApplied.Store(50)
-	ns.pendingReadsMu.Unlock()
-	<-done
+	unlock()
+	select {
+	case <-done:
+	case <-time.After(racingApplyWait):
+		t.Fatalf("the recover callback did not return within %v of the lock's release",
+			racingApplyWait)
+	}
 
 	if got := ns.lastApplied.Load(); got != 50 {
 		t.Fatalf("lastApplied = %d after recovering snapshot 46 under an apply at 50, "+
@@ -466,15 +491,18 @@ func TestOnSnapshotCompleted_RecoverDoesNotLowerRacingApply(t *testing.T) {
 	}
 }
 
-// waitForGoroutineBlockedOnMutex returns once a goroutine whose stack holds
-// every one of frames is waiting in sync.Mutex.Lock, read from the runtime's
-// goroutine dump: the ordering a test needs is that the goroutine has reached
-// the lock the test holds, and the dump shows exactly that, where a sleep only
-// guesses it. It fails the test if no such goroutine appears within 10s.
-func waitForGoroutineBlockedOnMutex(t *testing.T, frames ...string) {
-	t.Helper()
+// racingApplyWait bounds each wait of the racing-apply recover test.
+const racingApplyWait = 10 * time.Second
+
+// goroutineBlockedOnMutexWithin reports whether, within limit, a goroutine
+// whose stack holds every one of frames is seen waiting in sync.Mutex.Lock,
+// read from the runtime's goroutine dump: the ordering a test needs is that
+// the goroutine has reached the lock the test holds, and the dump shows
+// exactly that, where a sleep only guesses it. It never fails the test, so
+// the caller releases what it holds before it reports.
+func goroutineBlockedOnMutexWithin(limit time.Duration, frames ...string) bool {
 	buf := make([]byte, 1<<20)
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(limit)
 	for {
 		n := runtime.Stack(buf, true)
 		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
@@ -489,11 +517,11 @@ func waitForGoroutineBlockedOnMutex(t *testing.T, frames ...string) {
 				}
 			}
 			if found {
-				return
+				return true
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("no goroutine in %v is waiting on a mutex after 10s", frames)
+			return false
 		}
 		runtime.Gosched()
 	}
