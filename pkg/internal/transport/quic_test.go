@@ -2982,9 +2982,8 @@ func TestNetFaultSnapshotStream_KeepsItsIdentityAcrossAMark(t *testing.T) {
 // snapshot stream whose snapshot the receiver's handler rejects: the stream
 // must not count as delivered, so it cannot stand as recovery evidence.
 func TestNetFaultSnapshotStream_RejectedTransferIsNotDelivered(t *testing.T) {
-	h1, h2 := newTestHandler(), newTestHandler()
-	h2.snapshotErr = errors.New("snapshot rejected")
-	t1, _, cleanup := transportPairWith(t, 42, h1, h2)
+	h2 := &rejectingSnapshotHandler{testHandler: newTestHandler(), called: make(chan struct{}, 1)}
+	t1, t2, cleanup := transportPairWith(t, 42, newTestHandler(), h2)
 	defer cleanup()
 	if !netFaultEnabled {
 		t.Skip("snapshot streams carry identities only in a quicraft_netfault build")
@@ -2998,15 +2997,42 @@ func TestNetFaultSnapshotStream_RejectedTransferIsNotDelivered(t *testing.T) {
 	if netfault.SnapshotMark() <= mark {
 		t.Fatal("the stream was never named")
 	}
-	// The receiver hands the snapshot on after the sender's last write; give
-	// a delivery reported regardless of the handler's answer time to show.
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if netfault.SnapshotDeliveredAfter(replica, mark) {
-			t.Fatal("a transfer the handler rejected counted as delivered")
-		}
-		time.Sleep(5 * time.Millisecond)
+	// The receiver must have handed the snapshot to its handler, which
+	// rejected it: a transfer that never reached the handler proves nothing.
+	select {
+	case <-h2.called:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the receiver never handed the snapshot to its handler")
 	}
+	// Stopping the receiver waits for its receive goroutines, so the receive
+	// that got the rejection has finished, and any delivery it reported is
+	// recorded, before the check.
+	if err := t2.Stop(); err != nil {
+		t.Fatalf("stopping the receiver failed: %v", err)
+	}
+	if n := h2.calls.Load(); n != 1 {
+		t.Fatalf("the handler was asked for %d snapshots, want 1", n)
+	}
+	if netfault.SnapshotDeliveredAfter(replica, mark) {
+		t.Fatal("a transfer the handler rejected counted as delivered")
+	}
+}
+
+// rejectingSnapshotHandler is a testHandler whose HandleSnapshot rejects
+// every snapshot, counting and signalling each call.
+type rejectingSnapshotHandler struct {
+	*testHandler
+	calls  atomic.Int64
+	called chan struct{}
+}
+
+func (h *rejectingSnapshotHandler) HandleSnapshot([]proto.SnapshotChunk, PeerAuth) error {
+	h.calls.Add(1)
+	select {
+	case h.called <- struct{}{}:
+	default:
+	}
+	return errors.New("snapshot rejected")
 }
 
 // TestNetFaultStandIns_NormalBuild checks that a normal build's stand-ins for
