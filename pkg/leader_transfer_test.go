@@ -337,7 +337,10 @@ func (c *transferCluster) transferNext() uint64 {
 		case transferDone:
 			return term
 		case transferRequest:
-			ctx, cancel := context.WithTimeout(context.Background(), window)
+			// Delivery gets the rest of the overall deadline: a scheduler
+			// stall under -race must not turn into ErrTimeout before the
+			// request reaches raft. The window only paces repeats (next).
+			ctx, cancel := context.WithDeadline(context.Background(), end)
 			err := c.hosts[st.leaderID-1].RequestLeaderTransfer(ctx, transferShard, st.target)
 			cancel()
 			// The leader can lose leadership between the poll that saw it
