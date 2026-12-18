@@ -445,8 +445,9 @@ func runsAfterFailedNeed(cond string) bool {
 	return true
 }
 
-// splitTopLevel splits expr on op where op is outside parentheses and
-// outside '...' string literals (a quote inside one is doubled).
+// splitTopLevel splits expr on op where op is outside parentheses, outside
+// index brackets and outside '...' string literals (a quote inside one is
+// doubled): a && inside x[...] is part of the index, not a guard.
 func splitTopLevel(expr, op string) []string {
 	var parts []string
 	depth, start, inStr := 0, 0, false
@@ -455,9 +456,9 @@ func splitTopLevel(expr, op string) []string {
 		case ch == '\'':
 			inStr = !inStr
 		case inStr:
-		case ch == '(':
+		case ch == '(' || ch == '[':
 			depth++
-		case ch == ')':
+		case ch == ')' || ch == ']':
 			depth--
 		case depth == 0 && strings.HasPrefix(expr[i:], op):
 			parts = append(parts, expr[start:i])
@@ -506,6 +507,7 @@ func TestRunsAfterFailedNeed(t *testing.T) {
 		{"${{ (success() && github.ref_type == 'tag') }}", false},
 		{"success() && (github.ref_type == 'tag' || github.event_name == 'push')", false},
 		{"success() && github.ref_name != '||'", false},
+		{"success() && fromJSON(env.TARGETS)[github.ref_type == 'tag' || github.event_name == 'push']", false},
 		{"always()", true},
 		{"${{ always() }}", true},
 		{"!cancelled()", true},
@@ -524,6 +526,9 @@ func TestRunsAfterFailedNeed(t *testing.T) {
 		{"(success() || github.event_name == 'push') && github.ref_type == 'tag'", true},
 		{"success() && github.ref_type == 'tag' || github.event_name == 'push'", true},
 		{"success() == false", true},
+		// A success() inside an index expression guards nothing.
+		{"fromJSON(env.TARGETS)[github.ref_type == 'tag' && success() && 'publish']", true},
+		{"github.ref_type == 'tag' && fromJSON(env.TARGETS)[success() && 'publish']", true},
 	} {
 		if got := runsAfterFailedNeed(tc.cond); got != tc.want {
 			t.Errorf("runsAfterFailedNeed(%q) = %v, want %v", tc.cond, got, tc.want)
