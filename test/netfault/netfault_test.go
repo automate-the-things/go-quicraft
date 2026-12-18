@@ -731,3 +731,29 @@ func TestPendingCountsHeldCopiesUntilReleased(t *testing.T) {
 		t.Fatalf("Pending() = %d after both copies were released, want 0", got)
 	}
 }
+
+// TestInversionJudgedAfterReplacementIsCarried judges an inversion on a
+// link's observer after a newer plan's observer copied its count but before
+// that plan was published: the count read through the newer observer must
+// include it, and one more replacement must carry it again.
+func TestInversionJudgedAfterReplacementIsCarried(t *testing.T) {
+	old := newDeliveryOrder(1, nil)
+	old.sent(10, 1, 1)
+	old.sent(11, 1, 2)
+	old.received(11, 1)
+	replaced := newDeliveryOrder(2, old)
+	old.received(10, 1)
+	replaced.mu.Lock()
+	got := replaced.inversions
+	replaced.mu.Unlock()
+	if got != 1 {
+		t.Fatalf("inversions after replacement = %d, want the 1 judged on the replaced observer", got)
+	}
+	newest := newDeliveryOrder(3, replaced)
+	newest.mu.Lock()
+	got = newest.inversions
+	newest.mu.Unlock()
+	if got != 1 {
+		t.Fatalf("inversions after a second replacement = %d, want 1", got)
+	}
+}

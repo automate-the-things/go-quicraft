@@ -174,6 +174,10 @@ type deliveryOrder struct {
 	byID       map[uint64]*sentMessage
 	high       uint64
 	inversions uint64
+	// next is the observer that replaced this one, set under mu as its
+	// count is carried over; an inversion judged here afterwards, while this
+	// generation may still be installed, is added to next instead.
+	next *deliveryOrder
 }
 
 // sentMessage is one registered send: its send position and whether its first
@@ -184,12 +188,16 @@ type sentMessage struct {
 }
 
 // newDeliveryOrder returns the observer of generation gen, carrying over the
-// inversions an earlier generation of the link counted.
+// inversions an earlier generation of the link counted. The carry and the
+// link from prev to the new observer are made under prev's lock, so an
+// inversion prev judges between the carry and the publication of the new plan
+// is forwarded to the new observer rather than lost.
 func newDeliveryOrder(gen uint64, prev *deliveryOrder) *deliveryOrder {
 	o := &deliveryOrder{gen: gen, byID: make(map[uint64]*sentMessage)}
 	if prev != nil {
 		prev.mu.Lock()
 		o.inversions = prev.inversions
+		prev.next = o
 		prev.mu.Unlock()
 	}
 	return o
@@ -214,20 +222,37 @@ func (o *deliveryOrder) sent(id, gen, seq uint64) {
 // nothing registered are ignored.
 func (o *deliveryOrder) received(id, gen uint64) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	if gen != o.gen {
+		o.mu.Unlock()
 		return
 	}
 	m, ok := o.byID[id]
 	if !ok || m.delivered {
+		o.mu.Unlock()
 		return
 	}
 	m.delivered = true
-	if m.seq < o.high {
-		o.inversions++
+	if m.seq >= o.high {
+		o.high = m.seq
+		o.mu.Unlock()
 		return
 	}
-	o.high = m.seq
+	o.mu.Unlock()
+	o.addInversion()
+}
+
+// addInversion counts one inversion on o or, once o was replaced, on the
+// observer that replaced it, following the chain to the newest.
+func (o *deliveryOrder) addInversion() {
+	for o != nil {
+		o.mu.Lock()
+		next := o.next
+		if next == nil {
+			o.inversions++
+		}
+		o.mu.Unlock()
+		o = next
+	}
 }
 
 var (
