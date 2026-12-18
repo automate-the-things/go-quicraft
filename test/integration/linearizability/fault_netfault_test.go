@@ -50,7 +50,9 @@
 package linearizability_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -243,13 +245,19 @@ func readShardApplied(c *testCluster, idx int, shardID uint64) (uint64, error) {
 
 // recoveryCounter records the snapshot recoveries of one replica's state
 // machine, the evidence that a snapshot-recovery case recovered from one.
-// Every recovery takes a start number when it begins; lastOK holds the
-// highest start number of a recovery that succeeded, so a case can tell a
+// Every recovery takes a start number when it begins; ok holds the start
+// number of each recovery that succeeded, so a case can tell a
 // recovery that began after a point (its start number is above started read
-// at that point) from one that began earlier and finished late.
+// at that point) from one that began earlier and finished late. Each
+// success also records the index of the snapshot it installed, so a case can
+// require a snapshot newer than the state the replica already held: a
+// recovery from an older snapshot is not evidence of a new transfer.
 type recoveryCounter struct {
 	started atomic.Uint64
-	lastOK  atomic.Uint64
+	mu      sync.Mutex
+	// ok holds, for each recovery that succeeded, its start number and the
+	// index of the snapshot it installed.
+	ok []recoveredSnapshot
 	// ended counts the recoveries that returned, whatever their result.
 	ended atomic.Uint64
 }
@@ -264,14 +272,18 @@ func (c *recoveryCounter) begin() uint64 {
 	return c.started.Add(1)
 }
 
-// succeeded records that the recovery numbered n succeeded.
-func (c *recoveryCounter) succeeded(n uint64) {
-	for {
-		cur := c.lastOK.Load()
-		if n <= cur || c.lastOK.CompareAndSwap(cur, n) {
-			return
-		}
-	}
+// recoveredSnapshot is one successful recovery: its start number and the
+// index of the snapshot it installed.
+type recoveredSnapshot struct {
+	n, index uint64
+}
+
+// succeeded records that the recovery numbered n installed the snapshot at
+// index.
+func (c *recoveryCounter) succeeded(n, index uint64) {
+	c.mu.Lock()
+	c.ok = append(c.ok, recoveredSnapshot{n: n, index: index})
+	c.mu.Unlock()
 }
 
 // mark returns the start number of the latest recovery begun so far.
@@ -279,9 +291,18 @@ func (c *recoveryCounter) mark() uint64 {
 	return c.started.Load()
 }
 
-// recoveredSince reports whether a recovery that began after mark succeeded.
-func (c *recoveryCounter) recoveredSince(mark uint64) bool {
-	return c.lastOK.Load() > mark
+// recoveredSince reports whether a recovery that began after mark succeeded
+// with a snapshot above applied, the index the replica already held: an older
+// snapshot, recovered late or sent again, does not count.
+func (c *recoveryCounter) recoveredSince(mark, applied uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, r := range c.ok {
+		if r.n > mark && r.index > applied {
+			return true
+		}
+	}
+	return false
 }
 
 // recoveryCountingSM counts the snapshot recoveries of one replica's state
@@ -292,13 +313,18 @@ type recoveryCountingSM struct {
 }
 
 // RecoverFromSnapshot numbers the recovery as it starts, recovers the wrapped
-// machine and records a success under that number.
+// machine and records a success under that number with the index the
+// snapshot carries in its leading 8 bytes (see kvStateMachine.SaveSnapshot).
 func (r *recoveryCountingSM) RecoverFromSnapshot(ctx context.Context, rd io.Reader, stopper <-chan struct{}) error {
 	n := r.recoveries.begin()
 	defer r.recoveries.ended.Add(1)
-	err := r.kvStateMachine.RecoverFromSnapshot(ctx, rd, stopper)
+	head := make([]byte, 8)
+	if _, err := io.ReadFull(rd, head); err != nil {
+		return err
+	}
+	err := r.kvStateMachine.RecoverFromSnapshot(ctx, io.MultiReader(bytes.NewReader(head), rd), stopper)
 	if err == nil {
-		r.recoveries.succeeded(n)
+		r.recoveries.succeeded(n, binary.BigEndian.Uint64(head))
 	}
 	return err
 }
@@ -430,7 +456,7 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 			round, idx, time.Since(start), atEnd, roundDropped, streams)
 
 		transferred := func() bool {
-			return netfault.SnapshotDeliveredAfter(replica, mark) && recoveries.recoveredSince(before)
+			return netfault.SnapshotDeliveredAfter(replica, mark) && recoveries.recoveredSince(before, atEnd)
 		}
 		waitForCondition(t, 60*time.Second, "isolated follower recovers from a snapshot or catches up", func() bool {
 			return transferred() || caughtUp()
@@ -1446,4 +1472,29 @@ func TestFaults_AllAtOnce(t *testing.T) {
 	requireInversions(t, numNodes+1)
 	w.stop(testDur, lossyLinks)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/4))
+}
+
+// TestRecoveryCounter_OldSnapshotIsNotEvidence checks that the snapshot
+// evidence isolateUntilSnapshot waits for needs a recovery that began after
+// the mark AND installed a snapshot above the index the replica rejoined at:
+// a recovery from an older snapshot does not satisfy it.
+func TestRecoveryCounter_OldSnapshotIsNotEvidence(t *testing.T) {
+	var c recoveryCounter
+	early := c.begin()
+	c.succeeded(early, 500)
+	before := c.mark()
+	const atEnd = 100
+	old := c.begin()
+	c.succeeded(old, atEnd)
+	if c.recoveredSince(before, atEnd) {
+		t.Fatal("a recovery from a snapshot at the rejoin index counted as a new transfer")
+	}
+	fresh := c.begin()
+	c.succeeded(fresh, atEnd+1)
+	if !c.recoveredSince(before, atEnd) {
+		t.Fatal("a recovery begun after the mark from a newer snapshot did not count")
+	}
+	if c.recoveredSince(fresh, atEnd) {
+		t.Fatal("a recovery begun before the mark counted")
+	}
 }
