@@ -286,14 +286,20 @@ type Peer struct {
 	// other outcome clears it.
 	campaignAwaitsBatch bool
 
-	// deferredTimeoutNow is a remote TimeoutNow the campaign gate refused
-	// only because a batch was in flight (campaignAwaitsBatch). The leader
-	// sends one TimeoutNow per transfer, so dropping it would abandon the
-	// transfer at its timeout; it is stepped again at the first Tick with
-	// nothing in flight (replayDeferredTimeoutNow), where raft checks the
-	// sender and the term once more. Only the latest is kept.
-	deferredTimeoutNow    proto.Message
-	hasDeferredTimeoutNow bool
+	// deferredTimeoutNow is a TimeoutNow the campaign gate refused only
+	// because a batch was in flight (campaignAwaitsBatch). The leader sends
+	// one TimeoutNow per transfer, so dropping it would abandon the transfer
+	// at its timeout; it is stepped again at the first Tick with nothing in
+	// flight (replayDeferredTimeoutNow), where raft checks the sender and the
+	// term once more. Only one is kept: deferTimeoutNow refuses a message of
+	// another term, or from a sender other than a known leader at the current
+	// term; with no leader known at the current term (a follower that has
+	// just restarted) it keeps the message unchecked, but never in place of
+	// one whose sender was checked. deferredTimeoutNowChecked records that
+	// the kept message passed checkTimeoutNowSender when it was deferred.
+	deferredTimeoutNow        proto.Message
+	hasDeferredTimeoutNow     bool
+	deferredTimeoutNowChecked bool
 }
 
 // NewPeer creates a new Peer for the given shard configuration and log
@@ -691,18 +697,33 @@ func (p *Peer) DiscardCommitInFlight() {
 // a batch is in flight (campaignAwaitsBatch) and reports it as handled; any
 // other outcome is returned as it is. See deferredTimeoutNow.
 //
-// The campaign gate refuses before handleTimeoutNow checks the sender, so the
-// sender is checked here (checkTimeoutNowSender) before the message is kept:
-// a TimeoutNow from anyone but this replica's leader at the current term must
-// not replace a deferred transfer that was authorised, which the check at
-// replay cannot bring back.
+// The campaign gate refuses before handleTimeoutNow checks the sender, so
+// deferTimeoutNow refuses here only what it can already tell is wrong: a
+// message whose term differs from the current term, or whose sender differs
+// from a leader known at the current term (checkTimeoutNowSender). With no
+// leader known at the current term, as at a follower that has just
+// restarted, the sender cannot be checked yet; the message is kept and the
+// check at replay decides. A kept message whose sender was checked is never
+// replaced by one whose sender was not: the check at replay cannot bring an
+// authorised transfer back.
 func (p *Peer) deferTimeoutNow(msg proto.Message, err error) error {
 	if msg.Type != proto.TimeoutNow || !errors.Is(err, ErrStaleConfigCannotCampaign) ||
 		!p.campaignAwaitsBatch || !p.commitInFlight {
 		return err
 	}
-	if senderErr := p.r.checkTimeoutNowSender(msg); senderErr != nil {
-		return senderErr
+	checked := msg.Origin.IsLocal() || msg.Term != p.r.term || p.r.leaderID != noLeader
+	if checked {
+		if senderErr := p.r.checkTimeoutNowSender(msg); senderErr != nil {
+			return senderErr
+		}
+	} else if p.hasDeferredTimeoutNow && p.deferredTimeoutNowChecked {
+		slog.Info("TimeoutNow from an unchecked sender dropped: a checked one is already deferred",
+			"shard", p.shardID,
+			"replica", p.replicaID,
+			"from", msg.From,
+			"term", msg.Term,
+			"deferred_from", p.deferredTimeoutNow.From)
+		return nil
 	}
 	slog.Info("TimeoutNow deferred until the committed batch in flight settles",
 		"shard", p.shardID,
@@ -713,14 +734,16 @@ func (p *Peer) deferTimeoutNow(msg proto.Message, err error) error {
 		"committed", p.r.log.committed)
 	p.deferredTimeoutNow = msg
 	p.hasDeferredTimeoutNow = true
+	p.deferredTimeoutNowChecked = checked
 	return nil
 }
 
 // replayDeferredTimeoutNow steps a deferred TimeoutNow once the batch it
 // waited on has gone through Commit or been discarded. raft checks it like
-// any other: a lower term is dropped, and a sender that is no longer this
-// replica's leader at the current term is refused (checkTimeoutNowSender).
-// A new batch in flight defers it again. Called from Tick on the step worker.
+// any other: a lower term is dropped, and a sender that is not this
+// replica's leader at the current term is refused (checkTimeoutNowSender),
+// which also refuses a message kept with no leader known when no leader is
+// known still. A new batch in flight defers it again. Called from Tick on the step worker.
 func (p *Peer) replayDeferredTimeoutNow() {
 	if !p.hasDeferredTimeoutNow || p.commitInFlight {
 		return
@@ -728,6 +751,7 @@ func (p *Peer) replayDeferredTimeoutNow() {
 	msg := p.deferredTimeoutNow
 	p.deferredTimeoutNow = proto.Message{}
 	p.hasDeferredTimeoutNow = false
+	p.deferredTimeoutNowChecked = false
 	if err := p.deferTimeoutNow(msg, p.r.step(msg)); err != nil {
 		slog.Warn("deferred TimeoutNow refused",
 			"shard", p.shardID,
