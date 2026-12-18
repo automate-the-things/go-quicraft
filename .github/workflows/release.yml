@@ -358,6 +358,51 @@ jobs:
       - name: Run the mixed-version upgrade test
         run: make ci-nextwire
 
+  # LOCAL (#1512): the two-build rolling-upgrade test (docs/SPEC.md
+  # rolling-upgrade-proof), through the same Makefile target as ci.yml, from
+  # the tag's base line: previous-candidate.sh names the newest earlier
+  # release tag that is not an alpha, from the tags, so the checkout fetches
+  # them all (fetch-depth 0). A target at or before v1.0.0-rc.2 (the wipe
+  # boundary, docs/compatibility/architecture.md) or an alpha has no base
+  # line: the selector says so and the step passes without the test. Any
+  # other target with no base line fails, so the gate never skips for it.
+  # The tag reaches the shell and make only as environment data.
+  upgrade:
+    name: Gate - rolling upgrade from the previous release candidate
+    runs-on: ubuntu-latest
+    needs: validate
+    timeout-minutes: 45
+    steps:
+      # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: ${{ runner.environment != 'self-hosted' }}
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Tune QUIC UDP buffers
+        run: sudo sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032
+
+      - name: make test-upgrade from the previous release candidate
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # An empty base line is the selector's pass: it printed why on
+          # stderr (an alpha, or a target at or before v1.0.0-rc.2).
+          UPGRADE_FROM="$(test/upgrade/previous-candidate.sh "$TAG")"
+          if [ -z "$UPGRADE_FROM" ]; then
+            echo "$TAG has no base line; there is no upgrade to test"
+            exit 0
+          fi
+          export UPGRADE_FROM
+          echo "Upgrading from $UPGRADE_FROM to $TAG"
+          make test-upgrade
+
   fips:
     name: Gate - FIPS [GODEBUG=fips140=only]
     runs-on: ubuntu-latest
@@ -520,7 +565,7 @@ jobs:
       # Creates the GitHub release and uploads its assets.
       contents: write
     # Nothing publishes until every gate above is green.
-    needs: [validate, lint, security, trivy, integration, netfault, errfs, nextwire, fips, zero-rtt, fuzz, modules, contrib-dragonboat]
+    needs: [validate, lint, security, trivy, integration, netfault, errfs, nextwire, upgrade, fips, zero-rtt, fuzz, modules, contrib-dragonboat]
     timeout-minutes: 30
     steps:
       - name: Checkout

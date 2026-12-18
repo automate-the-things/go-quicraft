@@ -17,8 +17,10 @@ package transport
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"hash/fnv"
 	"log/slog"
 	"net"
 	"runtime/debug"
@@ -153,6 +155,9 @@ type QUICTransport struct {
 	udpConn  *net.UDPConn
 	quicTr   *quic.Transport
 	listener *quic.Listener
+	// listen, when set, is called by Start in place of quicTr.Listen, with
+	// the same arguments. Only tests set it, before Start.
+	listen func(*quic.Transport, *tls.Config, *quic.Config) (*quic.Listener, error)
 
 	connMu sync.RWMutex
 	conns  map[string]*quic.Conn
@@ -600,6 +605,12 @@ func NewQUICTransport(
 
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 
+	// In an integration build the receive side reports each message it
+	// hands over to the injector (netFaultObserver); in a normal build this
+	// is compiled away.
+	if netFaultEnabled && handler != nil {
+		handler = netFaultObserver{MessageHandler: handler}
+	}
 	t := &QUICTransport{
 		cfg:             cfg,
 		handler:         handler,
@@ -701,9 +712,23 @@ func (t *QUICTransport) Start() error {
 		Conn: udpConn,
 	}
 
+	// The revocation checker's first CRL load completes before the listener
+	// exists: a handshake the listener completed while that load was still
+	// reading would be judged without it.
+	if t.revocationChecker != nil {
+		t.revocationChecker.Start()
+	}
+
 	serverTLS := t.listenerTLS()
-	listener, err := t.quicTr.Listen(serverTLS, t.quicCfg)
+	listen := t.listen
+	if listen == nil {
+		listen = (*quic.Transport).Listen
+	}
+	listener, err := listen(t.quicTr, serverTLS, t.quicCfg)
 	if err != nil {
+		if t.revocationChecker != nil {
+			t.revocationChecker.Stop()
+		}
 		if closeErr := udpConn.Close(); closeErr != nil {
 			slog.Debug("UDP connection close failed after listener error", "error", closeErr)
 		}
@@ -726,13 +751,6 @@ func (t *QUICTransport) Start() error {
 	// Now that the advertised address is resolved, say so if it leaves the
 	// promiscuous-certificate refusal unable to ask its question.
 	t.reportPromiscuousCertCoverage()
-
-	// Start the revocation checker's CRL reload goroutine. This must
-	// happen after the listener is created but before accepting
-	// connections so that the initial CRL load is complete.
-	if t.revocationChecker != nil {
-		t.revocationChecker.Start()
-	}
 
 	t.acceptWG.Add(1)
 	t.startAcceptLoop()
@@ -1049,19 +1067,6 @@ func (t *QUICTransport) Send(msgs []proto.Message) {
 
 	for i := range msgs {
 		msg := msgs[i] // copy the message value (shallow)
-		// Injected network fault (integration builds only). Decided before
-		// the deep copies below so a dropped message costs nothing, and a drop
-		// is silent: the connection stays up and no error is reported,
-		// exactly as a lossy or partitioned network behaves. In a normal build
-		// netFaultEnabled is a false constant and this whole branch is
-		// compiled away.
-		var fault netFaultAction
-		if netFaultEnabled {
-			fault = netFaultDecide(msg.ShardID, msg.From, msg.To)
-			if fault.Drop {
-				continue
-			}
-		}
 		copyMessageRefs(&msg)
 		addr, err := t.reg.Resolve(msg.ShardID, msg.To)
 		if err != nil {
@@ -1079,6 +1084,26 @@ func (t *QUICTransport) Send(msgs []proto.Message) {
 				t.metrics.IncMessagesDropped(msg.ShardID, msg.To, dropReasonUnresolvedTarget)
 			}
 			continue
+		}
+		// Injected network fault (integration builds only). Decided once the
+		// target resolved, so every delayed copy the injector decides (and
+		// registers as held) is put on a timer by netFaultDeliver with no
+		// exit in between, and a drop is silent: the connection stays up and
+		// no error is reported, exactly as a lossy or partitioned network
+		// behaves. A message the plan numbered is registered under its
+		// content key, so the receiver's report places it in send order;
+		// heartbeats travel a priority queue and are not tracked. In a
+		// normal build netFaultEnabled is a false constant and this whole
+		// branch is compiled away.
+		var fault netFaultAction
+		if netFaultEnabled {
+			fault = netFaultDecide(msg.ShardID, msg.From, msg.To)
+			if fault.Drop {
+				continue
+			}
+			if fault.Seq != 0 && !isHeartbeatMessage(msg.Type) {
+				netFaultSent(msg.From, msg.To, netFaultKey(&msg), fault.Seq)
+			}
 		}
 		if netFaultEnabled && (fault.Delay > 0 || fault.Duplicates > 0) {
 			if !t.netFaultDeliver(addr, msg, fault, debugOn) {
@@ -1132,7 +1157,10 @@ func copyMessageRefs(msg *proto.Message) {
 // per message are what reorder messages on one link. enqueueToTarget is safe
 // from a timer goroutine: it never blocks, re-checks the stopped flag under
 // the send-queue lock, and send-queue channels are never closed. It returns
-// false only when the transport stopped before an immediate enqueue.
+// false only when the transport stopped before an immediate enqueue. The
+// injector registered every delayed copy as held when it decided it; each
+// one is settled when its timer fires, whatever then becomes of it, so a test
+// can wait until no copy decided under a fault plan is still on a timer.
 func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault netFaultAction, debugOn bool) bool {
 	for c := 0; c <= fault.Duplicates; c++ {
 		m := msg
@@ -1146,6 +1174,7 @@ func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault ne
 			continue
 		}
 		time.AfterFunc(fault.Delay, func() {
+			defer netFaultSettleCopy()
 			if t.stopped.Load() {
 				return
 			}
@@ -1153,6 +1182,66 @@ func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault ne
 		})
 	}
 	return true
+}
+
+// netFaultSettleCopy is how netFaultDeliver settles a held copy:
+// netFaultSettle, which a test replaces to count the settles.
+var netFaultSettleCopy = netFaultSettle
+
+// netFaultReceive is how netFaultObserver reports a received message:
+// netFaultReceived, which a test replaces to count the reports.
+var netFaultReceive = netFaultReceived
+
+// netFaultObserver wraps the message handler in integration builds (see
+// NewQUICTransport) and reports to the injector, before handing the batch
+// on, every message it receives except heartbeats, under the key its sender
+// registered: the injector judges reordering by the order the receiver took
+// the messages in, not by the order a send queue took them.
+type netFaultObserver struct {
+	MessageHandler
+}
+
+// HandleMessage reports each non-heartbeat message of batch to the injector
+// and passes the batch to the wrapped handler.
+func (o netFaultObserver) HandleMessage(batch proto.MessageBatch, peer PeerAuth) error {
+	for i := range batch.Requests {
+		m := &batch.Requests[i]
+		if !isHeartbeatMessage(m.Type) {
+			netFaultReceive(m.From, m.To, netFaultKey(m))
+		}
+	}
+	return o.MessageHandler.HandleMessage(batch, peer)
+}
+
+// netFaultKey hashes what the wire carries of m, so the sender and the
+// receiver of one message compute the same key. Origin never crosses the
+// wire and is left out.
+func netFaultKey(m *proto.Message) uint64 {
+	h := fnv.New64a()
+	var b [8]byte
+	word := func(v uint64) {
+		binary.LittleEndian.PutUint64(b[:], v)
+		_, _ = h.Write(b[:])
+	}
+	reject := uint64(0)
+	if m.Reject {
+		reject = 1
+	}
+	for _, v := range [...]uint64{
+		m.Type, m.From, m.To, m.ShardID, m.ReplicaID, m.Term, m.LogTerm, m.LogIndex,
+		m.Commit, reject, m.Hint, m.Snapshot.Index, m.Snapshot.Term, uint64(len(m.Entries)),
+	} {
+		word(v)
+	}
+	for i := range m.Entries {
+		e := &m.Entries[i]
+		word(e.Index)
+		word(e.Term)
+		word(e.Type)
+		word(uint64(len(e.Cmd)))
+		_, _ = h.Write(e.Cmd)
+	}
+	return h.Sum64()
 }
 
 // debugEnabled reports whether the default logger would emit a Debug record.
@@ -1210,10 +1299,18 @@ func copyAddrMap(src map[uint64]string) map[uint64]string {
 // returned by getOrCreateSendQueue cannot have been pruned yet (its worker has
 // not run its idle timer), so a second orphaning is impossible.
 func (t *QUICTransport) enqueueToTarget(addr string, msg proto.Message, debugOn bool) bool {
+	running, _ := t.enqueue(addr, msg, debugOn)
+	return running
+}
+
+// enqueue is enqueueToTarget reporting, besides whether the transport still
+// runs, whether msg entered a send queue: queued is false when the queue was
+// full and the message was dropped.
+func (t *QUICTransport) enqueue(addr string, msg proto.Message, debugOn bool) (running, queued bool) {
 	for attempt := 0; attempt < 2; attempt++ {
 		sq := t.getOrCreateSendQueue(addr)
 		if sq == nil {
-			return false // transport stopped
+			return false, false // transport stopped
 		}
 		// Route heartbeats to the priority channel so they are never
 		// blocked behind a backlog of data messages. This prevents
@@ -1234,7 +1331,7 @@ func (t *QUICTransport) enqueueToTarget(addr string, msg proto.Message, debugOn 
 				if t.metrics != nil {
 					t.metrics.IncMessagesDropped(msg.ShardID, msg.To, dropReasonQueueFull)
 				}
-				return true // queue full; Raft retransmits
+				return true, false // queue full; Raft retransmits
 			}
 		} else {
 			// Non-blocking enqueue. If the queue is full, the message is
@@ -1255,7 +1352,7 @@ func (t *QUICTransport) enqueueToTarget(addr string, msg proto.Message, debugOn 
 				if t.metrics != nil {
 					t.metrics.IncMessagesDropped(msg.ShardID, msg.To, dropReasonQueueFull)
 				}
-				return true
+				return true, false
 			}
 		}
 		// The send succeeded. If the worker pruned this queue on idle
@@ -1263,10 +1360,10 @@ func (t *QUICTransport) enqueueToTarget(addr string, msg proto.Message, debugOn 
 		// queue and re-enqueue. A non-closed queue means the message will be
 		// drained, so we are done.
 		if !sq.closed.Load() {
-			return true
+			return true, true
 		}
 	}
-	return true
+	return true, true
 }
 
 // getOrCreateSendQueue returns the send queue for the given target address,
@@ -1965,6 +2062,9 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	if err != nil {
 		return err
 	}
+	if netFaultEnabled {
+		netFaultSnapshotStarted(first.From, first.ReplicaID)
+	}
 
 	// A snapshot is the whole state machine: it goes only over a connection
 	// to the replica it is for (see sendToTarget).
@@ -2040,6 +2140,12 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 		case <-t.stopC:
 			return ErrStreamClosed
 		default:
+		}
+		// A cut installed mid-transfer stops the stream at the next chunk,
+		// as a partition would: a transfer that began before the cut must
+		// not finish through it. Compiled away in a normal build.
+		if netFaultEnabled && netFaultDrop(first.ShardID, first.From, first.ReplicaID) {
+			return ErrStreamClosed
 		}
 		// Copy the chunk by value so stamping DeploymentID does not mutate
 		// the caller's backing array. SendSnapshotStreaming already operates
@@ -2170,9 +2276,20 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 
 	snapStart := time.Now()
 
+	// A partition that let snapshots through would not be a partition: a
+	// follower cut off from its leader must fall behind, which is the whole
+	// point of the catch-up tests. Reported as a stream error rather than a
+	// silent success so the sender retries, which is what an interrupted
+	// transfer looks like. Compiled away in a normal build.
+	if netFaultEnabled && netFaultDrop(meta.ShardID, meta.From, meta.ReplicaID) {
+		return ErrStreamClosed
+	}
 	target, err := t.reg.Resolve(meta.ShardID, meta.ReplicaID)
 	if err != nil {
 		return err
+	}
+	if netFaultEnabled {
+		netFaultSnapshotStarted(meta.From, meta.ReplicaID)
 	}
 
 	// A snapshot is the whole state machine: it goes only over a connection
@@ -2249,6 +2366,12 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 		case <-t.stopC:
 			return ErrStreamClosed
 		default:
+		}
+		// A cut installed mid-transfer stops the stream at the next chunk,
+		// as a partition would: a transfer that began before the cut must
+		// not finish through it. Compiled away in a normal build.
+		if netFaultEnabled && netFaultDrop(meta.ShardID, meta.From, meta.ReplicaID) {
+			return ErrStreamClosed
 		}
 		chunk.DeploymentID = t.cfg.DeploymentID
 		chunk.BinVer = binVer

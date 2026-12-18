@@ -601,9 +601,11 @@ type raft struct {
 	// onCampaign is called when an election starts. Set by Peer. Nil-safe.
 	onCampaign func(shardID, replicaID, term uint64)
 
-	// resolveStaleConfig folds the committed configuration tail this replica
-	// recovered with into the membership and reports whether the configuration
-	// is now current. Set by NewPeer; see Peer.staleConfigThrough.
+	// resolveStaleConfig folds the committed configuration up to the commit
+	// index, builds the campaign view from the changes the log proves
+	// committed above it, and reports whether this replica may campaign. It
+	// never raises the commit index. Set by NewPeer; see
+	// Peer.resolveStaleStartupConfig.
 	//
 	// It is NIL on a bare raft, which is the correct answer there rather than a
 	// missing check: membership under config-in-log is owned by the Peer, and a
@@ -753,7 +755,7 @@ func newRaft(cfg config.Config, logdb LogReader) (*raft, error) {
 
 	// Wire rate limiter after raft struct creation to avoid name collision
 	// with the raftLog local variable 'rl'.
-	if cfg.MaxInMemLogSize > 0 {
+	if cfg.MaxInMemLogSize > 0 && cfg.MaxInMemLogSize != config.NoLimit {
 		r.rl = server.NewInMemRateLimiter(cfg.MaxInMemLogSize)
 		r.log.inmem.rl = r.rl
 	}
@@ -1505,13 +1507,20 @@ func stepFollower(r *raft, msg proto.Message) error {
 		return r.handleReadIndexResp(msg)
 	case proto.Propose:
 		// Checked before the no-leader refusal so the binding is consumed
-		// either way, and before forwarding, which would drop it.
-		if r.takeBoundConfigChanges(msg.Entries) {
-			return ErrBoundConfigChangeNotLeader
-		}
+		// either way, and before forwarding, which would drop it. A bound
+		// change is refused for its own entry; the others go on.
+		var notLeader error
 		if r.leaderID == noLeader {
-			return &NotLeaderError{LeaderID: 0}
+			notLeader = &NotLeaderError{LeaderID: 0}
 		}
+		entries, refused := r.refuseBoundConfigChanges(msg.Entries, notLeader)
+		if refused != nil && len(entries) == 0 {
+			return refused
+		}
+		if notLeader != nil {
+			return notLeader
+		}
+		msg.Entries = entries
 		// Client activity: exit quiesce so the election timer runs at
 		// normal speed while proposals are in flight.
 		r.recordActivity()
@@ -1533,13 +1542,16 @@ func stepFollower(r *raft, msg proto.Message) error {
 		// own iteration. The entry structs are copied; Cmd is shared, which is safe
 		// because the queue only ever overwrites the Entry structs it owns and
 		// never mutates the caller's command bytes.
-		if len(msg.Entries) > 0 {
+		if len(msg.Entries) > 0 && refused == nil {
 			forwarded := make([]proto.Entry, len(msg.Entries))
 			copy(forwarded, msg.Entries)
 			msg.Entries = forwarded
 		}
 		msg.To = r.leaderID
 		r.send(msg)
+		if refused != nil {
+			return refused
+		}
 		return nil
 	default:
 		return nil
@@ -1593,8 +1605,11 @@ func stepCandidate(r *raft, msg proto.Message) error {
 		r.stepDownToFollower(msg)
 		return r.handleSnapshot(msg)
 	case proto.Propose, proto.ReadIndex:
-		if msg.Type == proto.Propose && r.takeBoundConfigChanges(msg.Entries) {
-			return ErrBoundConfigChangeNotLeader
+		if msg.Type == proto.Propose {
+			notLeader := &NotLeaderError{LeaderID: 0}
+			if _, refused := r.refuseBoundConfigChanges(msg.Entries, notLeader); refused != nil {
+				return refused
+			}
 		}
 		// A campaigning replica knows no leader, so it refuses both client
 		// request types the way handleFollowerReadIndex and stepFollower's
@@ -2564,10 +2579,11 @@ func (e *ProposalEntriesRefusedError) Unwrap() []error {
 // (EntryCompressFlag) are the leader's to set after this check, never the
 // proposer's. An application payload is held to the shard's effective
 // limit, the bound the host applies to a local proposal, so a forwarded
-// proposal is validated as a local one is. A membership change is not: its
-// encoding is bounded by its own field limits, which
-// validateProposedConfigChange enforces, and an application limit must not
-// make membership changes impossible.
+// proposal is validated as a local one is. A membership change the decoder
+// consumes whole is not: its encoding is bounded by its own field limits,
+// which validateProposedConfigChange enforces, and an application limit
+// must not make membership changes impossible. One with bytes past the
+// decoded change is held to the limit (see wholeConfigChange).
 func (r *raft) proposedEntryError(e *proto.Entry) error {
 	if e.Type&^proto.EntryTypeMask != 0 {
 		return ErrReservedEntryType
@@ -2575,10 +2591,23 @@ func (r *raft) proposedEntryError(e *proto.Entry) error {
 	if _, ok := proposableEntryTypes[e.Type]; !ok {
 		return ErrReservedEntryType
 	}
-	if e.Type != proto.EntryConfigChange && uint64(len(e.Cmd)) > r.maxProposalPayload {
+	if uint64(len(e.Cmd)) > r.maxProposalPayload && !wholeConfigChange(e) {
 		return ErrEntryTooLarge
 	}
 	return nil
+}
+
+// wholeConfigChange reports whether e is a membership change whose command
+// the propose-time decoder consumes entirely. Only such a change is exempt
+// from the application payload limit: its fields are bounded, and bytes past
+// the decoded change would otherwise enter the log unchecked.
+func wholeConfigChange(e *proto.Entry) bool {
+	if e.Type != proto.EntryConfigChange {
+		return false
+	}
+	var cc proto.ConfigChange
+	n, err := cc.UnmarshalFrom(e.Cmd)
+	return err == nil && n == len(e.Cmd)
 }
 
 // handleLeaderPropose handles a proposal on the leader.
@@ -2660,6 +2689,10 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 			}
 		}
 		if err != nil {
+			// The refusal is recorded here, before the log line below: a
+			// refused config change releases its binding now, so a panic at
+			// that line cannot leave it held.
+			r.takeBoundConfigChanges(msg.Entries[i : i+1])
 			if refused == nil {
 				refused = &ProposalEntriesRefusedError{}
 				entries = append(make([]proto.Entry, 0, len(msg.Entries)-1), msg.Entries[:i]...)
@@ -2741,6 +2774,10 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 // membership change into the durable log of every replica. Rejecting costs a legitimate
 // client nothing: it never produces bytes that do not decode.
 func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) error {
+	// The binding is taken before anything else: every return below is a
+	// refusal or a validation, and a refused entry's binding must be released
+	// before any log line is written, so nothing that line does can strand it.
+	bound := r.takeBoundConfigChange != nil && key != 0 && r.takeBoundConfigChange(key)
 	var cc proto.ConfigChange
 	n, err := cc.UnmarshalFrom(cmd)
 	if err != nil {
@@ -2764,7 +2801,7 @@ func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) error {
 		)
 		return ErrConfigChangeUnmarshal
 	}
-	if r.takeBoundConfigChange != nil && key != 0 && r.takeBoundConfigChange(key) {
+	if bound {
 		cc.MustMatchConfigChangeID = true
 	}
 	if r.validateConfigChange != nil {
@@ -2784,22 +2821,64 @@ func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) error {
 var ErrBoundConfigChangeNotLeader = fmt.Errorf("%w: bound config change proposed on a replica that is not the leader", ErrStaleConfigChange)
 
 // takeBoundConfigChanges consumes the binding of every bound config change
-// entry in entries (see takeBoundConfigChange) and reports whether any was
-// bound. A binding is kept while its entry can still reach the leader's
+// entry in entries (see takeBoundConfigChange). A binding is kept while its entry can still reach the leader's
 // validation, so every path on which a taken entry is NOT validated -- a
 // refused Propose, or one this replica would forward -- consumes it here.
-func (r *raft) takeBoundConfigChanges(entries []proto.Entry) bool {
+func (r *raft) takeBoundConfigChanges(entries []proto.Entry) {
 	if r.takeBoundConfigChange == nil {
-		return false
+		return
 	}
-	found := false
 	for i := range entries {
-		if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange &&
-			entries[i].Key != 0 && r.takeBoundConfigChange(entries[i].Key) {
-			found = true
+		if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange && entries[i].Key != 0 {
+			r.takeBoundConfigChange(entries[i].Key)
 		}
 	}
-	return found
+}
+
+// refuseBoundConfigChanges consumes the binding of every bound config change
+// in entries, as takeBoundConfigChanges does, and refuses each such entry
+// alone with ErrBoundConfigChangeNotLeader: a non-leader must not forward
+// it, but its neighbours in the batch are independent proposals. It returns
+// the entries left to forward, in order, and the refusal, nil when none was
+// bound. With rest non-nil (no leader to forward to) and an entry bound,
+// every other entry is refused too, with rest, so each proposer is told
+// its own reason. The left entries are a fresh slice when any was refused.
+func (r *raft) refuseBoundConfigChanges(entries []proto.Entry, rest error) ([]proto.Entry, *ProposalEntriesRefusedError) {
+	if r.takeBoundConfigChange == nil {
+		return entries, nil
+	}
+	var refused *ProposalEntriesRefusedError
+	left := entries
+	for i := range entries {
+		e := &entries[i]
+		if e.Type&proto.EntryTypeMask == proto.EntryConfigChange &&
+			e.Key != 0 && r.takeBoundConfigChange(e.Key) {
+			if refused == nil {
+				refused = &ProposalEntriesRefusedError{}
+				left = append(make([]proto.Entry, 0, len(entries)-1), entries[:i]...)
+			}
+			refused.Refused = append(refused.Refused, RefusedEntry{Entry: *e, Pos: i, Err: ErrBoundConfigChangeNotLeader})
+			continue
+		}
+		if refused != nil {
+			left = append(left, *e)
+		}
+	}
+	if refused == nil || rest == nil {
+		return left, refused
+	}
+	all := make([]RefusedEntry, 0, len(entries))
+	next := 0
+	for i := range entries {
+		if next < len(refused.Refused) && refused.Refused[next].Pos == i {
+			all = append(all, refused.Refused[next])
+			next++
+			continue
+		}
+		all = append(all, RefusedEntry{Entry: entries[i], Pos: i, Err: rest})
+	}
+	refused.Refused = all
+	return nil, refused
 }
 
 // validateConfigChangePolicy enforces this node's WitnessConfig policy
@@ -3002,6 +3081,9 @@ func (r *raft) sendAppend(to uint64) {
 		}
 		if rm.state == remoteProbe {
 			rm.probeSent = true
+			// The first probe after a snapshot's wait expired starts the
+			// retry timer (see remote.armSnapshotProbe).
+			rm.armSnapshotProbe(snapshotAckWaitMultiplier * r.electionTimeout)
 		}
 		return
 	}
@@ -3076,6 +3158,9 @@ func (r *raft) sendWitnessAppend(to uint64) {
 		}
 		if rm.state == remoteProbe {
 			rm.probeSent = true
+			// The first probe after a snapshot's wait expired starts the
+			// retry timer (see remote.armSnapshotProbe).
+			rm.armSnapshotProbe(snapshotAckWaitMultiplier * r.electionTimeout)
 		}
 		return
 	}
@@ -3402,6 +3487,9 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 		// When the follower includes a conflicting term (LogTerm > 0),
 		// the leader can skip entire terms rather than one index per RTT.
 		if r.declineRemote(rm, msg.LogIndex, msg.Hint, msg.LogTerm) {
+			// An accepted rejection answers the probe after a snapshot (see
+			// remote.armSnapshotProbe); a stale one leaves the timer armed.
+			rm.snapshotProbeAnswered()
 			if rm.state == remoteReplicate {
 				rm.becomeProbe()
 			}
@@ -3432,9 +3520,18 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 		return nil
 	}
 
-	// Success.
+	// Success. It answers the probe after a snapshot (see
+	// remote.armSnapshotProbe) only at or above the index that probe checks;
+	// one below it answers an earlier append, so it only records the match
+	// and leaves the probe outstanding and the retry timer armed.
+	answers := rm.answersSnapshotProbe(msg.LogIndex)
+	if answers {
+		rm.snapshotProbeAnswered()
+	}
 	updated := rm.update(msg.LogIndex)
-	rm.respondedTo()
+	if answers {
+		rm.respondedTo()
+	}
 
 	// Log replication progress metrics for monitoring.
 	slog.Debug("replication progress",
@@ -3839,26 +3936,36 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 // Snapshot handling
 // --------------------------------------------------------------------------
 
-// snapshotVotingBitCount returns how many ReadIndex ackBits positions the given
-// membership would consume on this replica. It deliberately mirrors the
-// arithmetic of rebuildRemotesFromMembership followed by rebuildReplicaToBit —
-// remotes are Addresses minus self, witnesses are Witnesses minus self, plus
-// one bit for self — rather than counting the maps directly, because the two
-// differ whenever the snapshot names a configuration this replica is not in,
-// and it is rebuildReplicaToBit's count that has to be bounded. Observers are
-// excluded for the same reason they are there: they get no bit.
-func snapshotVotingBitCount(m proto.Membership, self uint64) int {
-	// Self always occupies bit 0, whether or not the membership lists it.
-	count := 1
-	for id := range m.Addresses {
+// votingBitsFor returns how many ReadIndex ackBits positions a membership with
+// the given voters, witnesses and observers occupies on replica self, counted
+// before the raft maps are rebuilt from it: every voter and witness other than
+// self, plus self's own bit when it holds a vote (selfHoldsVotingBit). The role
+// is the one checkSelfRole derives: a listed observer holds no bit, a listed
+// voter or witness holds one, and a replica the membership does not list keeps
+// its current role, selfObserver. An observer of a full 64-voter shard
+// therefore occupies no position, whether the membership arrives in a
+// snapshot (handleSnapshot) or as an applied configuration
+// (Peer.membershipVotingBitCount).
+func votingBitsFor(addresses, witnesses, observers map[uint64]string, self uint64, selfObserver bool) int {
+	count := 0
+	for id := range addresses {
 		if id != self {
 			count++
 		}
 	}
-	for id := range m.Witnesses {
+	for id := range witnesses {
 		if id != self {
 			count++
 		}
+	}
+	_, listedVoter := addresses[self]
+	_, listedWitness := witnesses[self]
+	_, listedObserver := observers[self]
+	if listedVoter || listedWitness || listedObserver {
+		selfObserver = listedObserver
+	}
+	if !selfObserver {
+		count++
 	}
 	return count
 }
@@ -3949,7 +4056,8 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 			"error", err)
 		return err
 	}
-	if bits := snapshotVotingBitCount(msg.Snapshot.Membership, r.replicaID); bits > maxVotingMembers {
+	if bits := votingBitsFor(msg.Snapshot.Membership.Addresses, msg.Snapshot.Membership.Witnesses,
+		msg.Snapshot.Membership.Observers, r.replicaID, r.isObserver); bits > maxVotingMembers {
 		slog.Error("dropped install snapshot naming more voting members than the ReadIndex ackBits word can address",
 			"shard", r.shardID,
 			"replica", r.replicaID,
@@ -4012,8 +4120,11 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 	// sent and nothing is recorded, the receive path discards the snapshot
 	// and the leader sends it again later.
 	//
-	//   - The term at the snapshot's index cannot be read
-	//     (ErrSnapshotLogUnreadable). An unreadable term proves no conflict.
+	//   - The term at the snapshot's index cannot be read, and the log goes
+	//     on above it (ErrSnapshotLogUnreadable). An unreadable term proves
+	//     no conflict. At exactly the last index nothing stands above the
+	//     snapshot, so the restore drops nothing and repairs the entry: the
+	//     snapshot is installed.
 	//   - The term matches but another snapshot is waiting to be saved
 	//     (ErrSnapshotPending). Keeping the entries above it would advance
 	//     committed and processed past a snapshot the engine has not been
@@ -4023,11 +4134,23 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 	//     is saved and the matching branch applies.
 	//
 	// The term is read once. A second read could fail where the first
-	// succeeded, and a failed read must never reach the restore branch.
+	// succeeded, and a failed read must never reach the restore branch
+	// below the last index.
 	matches := false
 	if ss.Index <= r.log.lastIndex() {
 		t, err := r.log.term(ss.Index)
-		if err != nil {
+		switch {
+		case err != nil && ss.Index == r.log.lastIndex():
+			// Nothing above the snapshot: restore, as for another term.
+			slog.Warn("snapshot replaces the last log entry, whose term cannot be read",
+				"shard", r.shardID,
+				"replica", r.replicaID,
+				"from", msg.From,
+				"snapshot_index", ss.Index,
+				"snapshot_term", ss.Term,
+				"error", err,
+			)
+		case err != nil:
 			slog.Warn("snapshot refused, the log's term at the snapshot index cannot be read",
 				"shard", r.shardID,
 				"replica", r.replicaID,
@@ -4039,7 +4162,7 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 			)
 			return fmt.Errorf("%w: %w", ErrSnapshotLogUnreadable, err)
 		}
-		matches = t == ss.Term
+		matches = err == nil && t == ss.Term
 		if matches && r.log.pendingSnapshot() != nil {
 			slog.Info("snapshot refused, another snapshot is waiting to be saved",
 				"shard", r.shardID,
@@ -4074,8 +4197,9 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 		r.log.commitTo(ss.Index)
 		r.log.appliedTo(ss.Index)
 	} else {
-		// The log ends below the snapshot's index, or holds another term at
-		// it, read successfully; discard and restore from snapshot.
+		// The log ends below the snapshot's index, ends at it with a term
+		// that cannot be read, or holds another term at it, read
+		// successfully; discard and restore from snapshot.
 		slog.Info("snapshot accepted, restoring from snapshot",
 			"shard", r.shardID,
 			"replica", r.replicaID,
@@ -4179,9 +4303,28 @@ func (r *raft) handleSnapshotStatus(msg proto.Message) error {
 // back to probe so the normal retry path — including a fresh snapshot
 // send — resumes. Called once per leader tick, before any quiesce
 // early-return.
+//
+// The first probe sent after an expired wait is watched for the same
+// interval: the peer is marked as owing the timer here (remote.oweSnapshotProbe)
+// and sendAppend / sendWitnessAppend arm it when that probe is sent
+// (remote.armSnapshotProbe), so a quiesced leader that sends no probe sends no
+// snapshot again either. A follower that refused the snapshot because it
+// cannot read its term at the snapshot's index cannot answer that probe, and
+// heartbeats would re-send it for the rest of the term. Unanswered for the
+// interval, the leader sends its latest snapshot again.
 func (r *raft) tickSnapshotWaits() {
 	expire := func(peers map[uint64]*remote) {
 		for id, rm := range peers {
+			if rm.tickSnapshotProbe() {
+				slog.Warn("probe after a snapshot unanswered, sending the latest snapshot",
+					"shard", r.shardID,
+					"replica", r.replicaID,
+					"peer", id,
+					"next", rm.next,
+				)
+				r.sendSnapshot(id)
+				continue
+			}
 			if rm.tickSnapshotWait() {
 				slog.Warn("snapshot ack timed out, falling back to probe",
 					"shard", r.shardID,
@@ -4190,6 +4333,9 @@ func (r *raft) tickSnapshotWaits() {
 					"snapshot_index", rm.snapshotIndex,
 				)
 				rm.becomeProbe()
+				// The retry timer starts at the first probe sent, not
+				// here: a quiesced leader may send none.
+				rm.oweSnapshotProbe()
 			}
 		}
 	}
@@ -5405,13 +5551,27 @@ func (r *raft) invalidateLease() {
 }
 
 // votingBitCount returns how many ReadIndex ackBits positions this replica's
-// CURRENT voting set occupies: every remote, every witness, and self, which is
-// seated at bit 0 whether or not the configuration lists this replica.
+// CURRENT voting set occupies: every remote, every witness, and self while it
+// holds a voting bit (see selfHoldsVotingBit).
 // It is the exact quantity rebuildReplicaToBit is bounded by, factored out so
 // that the places which can GROW that set check the same number the place which
 // consumes it does.
 func (r *raft) votingBitCount() int {
-	return len(r.remotes) + len(r.witnesses) + 1
+	n := len(r.remotes) + len(r.witnesses)
+	if r.selfHoldsVotingBit() {
+		n++
+	}
+	return n
+}
+
+// selfHoldsVotingBit reports whether rebuildReplicaToBit seats this replica.
+// An observer holds no vote: it never leads, so it never collects ReadIndex
+// acks, and nothing ever acks into a bit of its own. Seating it anyway would
+// make an observer of a full 64-voter shard count 65 positions and fail a
+// shard whose voting set fits the word. Every other replica keeps bit 0, as
+// before: a leader always holds a vote, since setObserver steps a leader down.
+func (r *raft) selfHoldsVotingBit() bool {
+	return !r.isObserver
 }
 
 // rebuildReplicaToBit constructs the replicaToBit mapping from the current
@@ -5461,8 +5621,10 @@ func (r *raft) rebuildReplicaToBit() error {
 	prev := r.replicaToBit
 	r.replicaToBit = make(map[uint64]uint8, votingCount)
 	var bit uint8
-	r.replicaToBit[r.replicaID] = bit
-	bit++
+	if r.selfHoldsVotingBit() {
+		r.replicaToBit[r.replicaID] = bit
+		bit++
+	}
 	for id, rm := range r.remotes {
 		r.replicaToBit[id] = bit
 		bit++
@@ -5485,11 +5647,18 @@ func (r *raft) rebuildReplicaToBit() error {
 	// set of replicas satisfy the ReadIndex check — a stale-read hazard.
 	// Dropping recorded acks is safe: the pending heartbeat round keeps
 	// re-confirming and the entries simply take one more response each.
-	// Self is always bit 0, matching the creation-time self-ack.
-	selfMask := uint64(1) << r.replicaToBit[r.replicaID]
+	// Self is bit 0 while it holds a voting bit, matching the creation-time
+	// self-ack; a replica without one (an observer, which never leads) has no
+	// self-ack to keep.
+	var selfMask uint64
+	var selfAcks int
+	if pos, seated := r.replicaToBit[r.replicaID]; seated {
+		selfMask = uint64(1) << pos
+		selfAcks = 1
+	}
 	for i := range r.pendingReadIndex {
 		r.pendingReadIndex[i].ackBits = selfMask
-		r.pendingReadIndex[i].ackCount = 1
+		r.pendingReadIndex[i].ackCount = selfAcks
 	}
 	// Arm a fresh confirmation heartbeat round: responses to the previous
 	// round may have all arrived already (and were just discarded), and
