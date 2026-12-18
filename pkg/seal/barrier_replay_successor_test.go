@@ -11,7 +11,8 @@ import (
 // docs/seal-barrier/user.md ("Set MinEpoch") say a replayed sealed blob
 // costs: loading it grants no budget for the epoch it names; with the default
 // counter Unseal rotates to that epoch's successor, and the successor's key is
-// the very key the barrier used before the rollback, now counted from zero.
+// the very key the barrier used before the rollback, now counted from zero:
+// the full InvocationLimit again, with an empty nonce tracker.
 // It also pins that a rotation whose persist fails installs nothing, so the
 // epoch a successful Rotate returns is the one the barrier writes under.
 func TestReplayedBlobReusesSuccessorKey(t *testing.T) {
@@ -51,7 +52,9 @@ func TestReplayedBlobReusesSuccessorKey(t *testing.T) {
 
 	// The attacker restores the genuine epoch-2 blob. With no floor it loads,
 	// and Unseal rotates to epoch 3: the successor of the replayed epoch.
+	const replayLimit = 4
 	rcfg := DefaultBarrierConfig(1)
+	rcfg.InvocationLimit = replayLimit
 	rcfg.StatePersister = func(*SealedRootKey) error { return nil }
 	victim := MustNewBarrier(rcfg)
 	if err := victim.SetSealedRootKey(replayed); err != nil {
@@ -73,9 +76,32 @@ func TestReplayedBlobReusesSuccessorKey(t *testing.T) {
 		t.Fatal("decrypted plaintext differs")
 	}
 	// And it encrypts again from a fresh count: a second nonce sequence under
-	// that key, which only a MinEpoch at the current epoch (4) prevents.
-	if _, err := victim.Encrypt(nil, []byte("second sequence")); err != nil {
-		t.Fatalf("Encrypt after replay: %v", err)
+	// that key, which only a MinEpoch at the current epoch (4) prevents. The
+	// successor's budget is the full InvocationLimit again, with an empty
+	// nonce tracker: exactly replayLimit encryptions succeed, the next fails.
+	if got := victim.InvocationCounter().Count(); got != 0 {
+		t.Fatalf("invocation count of the successor after replay = %d, want 0", got)
+	}
+	nt := victim.NonceTracker()
+	if nt == nil || !nt.IsEnabled() {
+		t.Fatal("default barrier must track nonces")
+	}
+	if got := nt.Count(); got != 0 {
+		t.Fatalf("tracked nonces after replay = %d, want 0", got)
+	}
+	for i := range replayLimit {
+		if _, err := victim.Encrypt(nil, []byte("second sequence")); err != nil {
+			t.Fatalf("Encrypt %d of %d after replay: %v; the successor must get the full budget", i+1, replayLimit, err)
+		}
+	}
+	if got := victim.InvocationCounter().Count(); got != replayLimit {
+		t.Fatalf("invocation count after the full budget = %d, want %d", got, replayLimit)
+	}
+	if got := nt.Count(); got != replayLimit {
+		t.Fatalf("tracked nonces after the full budget = %d, want %d", got, replayLimit)
+	}
+	if _, err := victim.Encrypt(nil, []byte("past the budget")); !errors.Is(err, ErrInvocationLimitExceeded) {
+		t.Fatalf("Encrypt past the successor's budget = %v, want ErrInvocationLimitExceeded", err)
 	}
 	fcfg := DefaultBarrierConfig(1)
 	fcfg.MinEpoch = 4
