@@ -412,18 +412,83 @@ func TestUpgradeStepFailsOnFailedUpgrade(t *testing.T) {
 }
 
 // runsAfterFailedNeed reports whether cond, a job-level `if:`, can run its
-// job after a dependency failed: any status function but success() does
-// (always(), cancelled(), !cancelled(), failure(), success() || failure()).
-// With none, Actions adds success(), so the job runs only when every need
-// succeeded. Expressions are case-insensitive and may be wrapped in ${{ }}.
+// job after a dependency failed. With no status function Actions adds
+// success(), so the job runs only when every need succeeded. Any explicit
+// status function replaces that implicit check, so cond must then guarantee
+// success itself: always(), cancelled() and failure() are refused anywhere,
+// and success() must be an unnegated conjunct of the whole expression, with
+// no top-level || (!success(), success() || x and !(success() && x) all run
+// after a failed need). Expressions are case-insensitive and may be wrapped
+// in ${{ }}.
 func runsAfterFailedNeed(cond string) bool {
 	c := strings.Join(strings.Fields(strings.ToLower(cond)), "")
+	if strings.HasPrefix(c, "${{") && strings.HasSuffix(c, "}}") {
+		c = c[len("${{") : len(c)-len("}}")]
+	}
 	for _, f := range []string{"always(", "cancelled(", "failure("} {
 		if strings.Contains(c, f) {
 			return true
 		}
 	}
-	return false
+	if !strings.Contains(c, "success(") {
+		return false
+	}
+	c = stripOuterParens(c)
+	if len(splitTopLevel(c, "||")) > 1 {
+		return true
+	}
+	for _, conj := range splitTopLevel(c, "&&") {
+		if stripOuterParens(conj) == "success()" {
+			return false
+		}
+	}
+	return true
+}
+
+// splitTopLevel splits expr on op where op is outside parentheses and
+// outside '...' string literals (a quote inside one is written ”).
+func splitTopLevel(expr, op string) []string {
+	var parts []string
+	depth, start, inStr := 0, 0, false
+	for i := 0; i < len(expr); i++ {
+		switch ch := expr[i]; {
+		case ch == '\'':
+			inStr = !inStr
+		case inStr:
+		case ch == '(':
+			depth++
+		case ch == ')':
+			depth--
+		case depth == 0 && strings.HasPrefix(expr[i:], op):
+			parts = append(parts, expr[start:i])
+			start = i + len(op)
+			i += len(op) - 1
+		}
+	}
+	return append(parts, expr[start:])
+}
+
+// stripOuterParens removes parentheses that enclose the whole of expr.
+func stripOuterParens(expr string) string {
+	for len(expr) >= 2 && expr[0] == '(' && expr[len(expr)-1] == ')' {
+		depth, inStr := 0, false
+		for i := 0; i < len(expr); i++ {
+			switch ch := expr[i]; {
+			case ch == '\'':
+				inStr = !inStr
+			case inStr:
+			case ch == '(':
+				depth++
+			case ch == ')':
+				depth--
+			}
+			if depth == 0 && i < len(expr)-1 {
+				return expr
+			}
+		}
+		expr = expr[1 : len(expr)-1]
+	}
+	return expr
 }
 
 // TestRunsAfterFailedNeed: the conditions that run a job after a failed
@@ -436,6 +501,11 @@ func TestRunsAfterFailedNeed(t *testing.T) {
 		{"", false},
 		{"github.ref_type == 'tag'", false},
 		{"${{ success() && startsWith(github.ref, 'refs/tags/') }}", false},
+		{"startsWith(github.ref, 'refs/tags/') && success()", false},
+		{"(success()) && github.ref_type == 'tag'", false},
+		{"${{ (success() && github.ref_type == 'tag') }}", false},
+		{"success() && (github.ref_type == 'tag' || github.event_name == 'push')", false},
+		{"success() && github.ref_name != '||'", false},
 		{"always()", true},
 		{"${{ always() }}", true},
 		{"!cancelled()", true},
@@ -443,6 +513,17 @@ func TestRunsAfterFailedNeed(t *testing.T) {
 		{"success() || failure()", true},
 		{"failure()", true},
 		{"ALWAYS() && github.ref_type == 'tag'", true},
+		// Negated success() suppresses the implicit check and runs on failure.
+		{"!success()", true},
+		{"${{ !success() && github.ref_type == 'tag' }}", true},
+		{"!(success() && github.ref_type == 'tag')", true},
+		{"!(success())", true},
+		// A permissive disjunct lets the job run after a failed need.
+		{"success() || github.ref_type == 'tag'", true},
+		{"github.ref_type == 'tag' || success()", true},
+		{"(success() || github.event_name == 'push') && github.ref_type == 'tag'", true},
+		{"success() && github.ref_type == 'tag' || github.event_name == 'push'", true},
+		{"success() == false", true},
 	} {
 		if got := runsAfterFailedNeed(tc.cond); got != tc.want {
 			t.Errorf("runsAfterFailedNeed(%q) = %v, want %v", tc.cond, got, tc.want)
