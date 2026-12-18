@@ -1804,6 +1804,25 @@ func TestFaults_Window_CutAttemptInFlightAcrossCut(t *testing.T) {
 	}
 }
 
+// TestFaults_PostCutWriteReachesAnUncutNode shows the evidence holdCut takes
+// is not vacuous: with no cut, the write ackPostCutWrite makes through some
+// nodes is applied and read back on the others, so a cut node that lacks it
+// missed an entry rather than a read that can never see one.
+func TestFaults_PostCutWriteReachesAnUncutNode(t *testing.T) {
+	const shardID = 1
+	cluster := newTestCluster(t, 3)
+	t.Cleanup(cluster.close)
+	cluster.startShard(shardID)
+	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
+	key, value := ackPostCutWrite(t, cluster, shardID, []int{0, 1})
+	waitForCondition(t, 30*time.Second, "the node outside rest applies the write", func() bool {
+		return requireLocalValue(t, cluster, 2, shardID, key) == value
+	})
+	if got := requireLocalValue(t, cluster, 2, shardID, "cut-evidence-never-written"); got != "" {
+		t.Fatalf("a key never written read back as %q, want empty", got)
+	}
+}
+
 // TestFaults_RecoveryCounter_EarlierStreamIsNotEvidence checks that a recovery begun
 // after the mark from a newer snapshot still does not count when that
 // snapshot was created before the serial mark, so a stream opened before the
