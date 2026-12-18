@@ -2543,3 +2543,142 @@ func TestQueryOCSPTruncatedResponseBody(t *testing.T) {
 		t.Fatalf("IsRevoked error = %v, want ErrOCSPUnavailable", err)
 	}
 }
+
+// TestReloadCRLs_SweepDoesNotPruneBetweenSignatureChecks forces the split
+// load: the reader of the second file runs the sweep after the first file's
+// early signature check verified it against a retained issuer, and before
+// the final check under issuerMu. The sweep must keep that issuer, so the
+// reload commits.
+func TestReloadCRLs_SweepDoesNotPruneBetweenSignatureChecks(t *testing.T) {
+	oldCA := newTestCA(t)
+	newCA := newTestCA(t)
+	files := map[string][]byte{
+		"old.crl": oldCA.createCRL(t, 41),
+		"new.crl": newCA.createCRL(t, 42),
+	}
+	var c *Checker
+	swept := false
+	c = NewChecker(Config{
+		Mode:     ModeCRL,
+		CRLPaths: []string{"old.crl", "new.crl"},
+		ReadCRLFile: func(path string) ([]byte, error) {
+			if path == "new.crl" {
+				swept = true
+				c.PruneRetainedIssuers(nil)
+			}
+			return files[path], nil
+		},
+	}, oldCA.cert)
+	c.SetIssuers(newCA.cert)
+
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("ReloadCRLs with a sweep between the signature checks = %v, want nil", err)
+	}
+	if !swept {
+		t.Fatal("the sweep did not run between the two signature checks")
+	}
+	if got := c.retainedSet(); len(got) != 1 || !got[0].Equal(oldCA.cert) {
+		t.Fatalf("retained after the reload = %d entries, want the old CA alone", len(got))
+	}
+}
+
+// TestReloadCRLs_EarlyCheckRecordsSignersAfterAnUnknownOne forces the split
+// load over a file holding two CRLs: the first signed by a CA that becomes
+// trusted only while a later file is read, the second by the outgoing CA. The
+// early check does not know the first signer; it must still record the
+// outgoing CA as the second CRL's signer, so the sweep that runs before the
+// final check keeps it and the reload commits.
+func TestReloadCRLs_EarlyCheckRecordsSignersAfterAnUnknownOne(t *testing.T) {
+	oldCA := newTestCA(t)
+	newCA := newTestCA(t)
+	files := map[string][]byte{
+		"mixed.crl": append(newCA.createCRL(t, 45), oldCA.createCRL(t, 46)...),
+		"next.crl":  newCA.createCRL(t, 47),
+	}
+	var c *Checker
+	swept := false
+	c = NewChecker(Config{
+		Mode:     ModeCRL,
+		CRLPaths: []string{"mixed.crl", "next.crl"},
+		ReadCRLFile: func(path string) ([]byte, error) {
+			if path == "next.crl" {
+				// The CA rotation lands and a sweep runs between the
+				// early check of mixed.crl and the final one.
+				c.SetIssuers(newCA.cert)
+				swept = true
+				c.PruneRetainedIssuers(nil)
+			}
+			return files[path], nil
+		},
+	}, oldCA.cert)
+
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("ReloadCRLs with the outgoing CA's CRL after an unknown signer = %v, want nil", err)
+	}
+	if !swept {
+		t.Fatal("the sweep did not run between the two signature checks")
+	}
+	if got := c.retainedSet(); len(got) != 1 || !got[0].Equal(oldCA.cert) {
+		t.Fatalf("retained after the reload = %d entries, want the outgoing CA alone", len(got))
+	}
+	// The final check installed every list: each CA's revoked serial is
+	// recognised under its own issuer (as for a handshake verified against
+	// that CA), the one behind the signer that was unknown at the early check
+	// included.
+	for _, tc := range []struct {
+		name   string
+		ca     *testCA
+		serial int64
+	}{
+		{"incoming CA in mixed.crl", newCA, 45},
+		{"outgoing CA in mixed.crl", oldCA, 46},
+		{"incoming CA in next.crl", newCA, 47},
+	} {
+		revoked, err := c.IsRevokedUnder(tc.ca.issueLeaf(t, tc.serial), []*x509.Certificate{tc.ca.cert})
+		if err != nil || !revoked {
+			t.Fatalf("%s: serial %d revoked = %v, err = %v; want revoked: the list was not installed",
+				tc.name, tc.serial, revoked, err)
+		}
+	}
+}
+
+// TestReloadCRLs_EarlyCheckMarksStaleAtFirstUnknownSigner loads a file
+// whose first CRL no configured issuer signed and whose second the
+// configured CA did. Under enforcement the set must stop being current as
+// soon as the first CRL fails its early check, before the second is
+// verified: a concurrent check must not take the previous set as current
+// while the rest of the file is checked.
+func TestReloadCRLs_EarlyCheckMarksStaleAtFirstUnknownSigner(t *testing.T) {
+	ca := newTestCA(t)
+	foreign := newTestCA(t)
+	files := map[string][]byte{"a.crl": ca.createCRL(t, 51)}
+	c := NewChecker(Config{
+		Mode:        ModeCRL,
+		CRLPaths:    []string{"a.crl"},
+		ReadCRLFile: func(path string) ([]byte, error) { return files[path], nil },
+	}, ca.cert)
+	if err := c.ReloadCRLs(); err != nil {
+		t.Fatalf("initial ReloadCRLs = %v, want nil", err)
+	}
+	if !crlCurrentNow(c) {
+		t.Fatal("the set is not current after a successful load")
+	}
+
+	var currentAfter []bool
+	crlSignatureCheckedHook = func(c *Checker) { currentAfter = append(currentAfter, crlCurrentNow(c)) }
+	t.Cleanup(func() { crlSignatureCheckedHook = nil })
+	files["a.crl"] = append(foreign.createCRL(t, 52), ca.createCRL(t, 53)...)
+
+	if err := c.ReloadCRLs(); err == nil {
+		t.Fatal("ReloadCRLs with a CRL no configured issuer signed = nil, want an error")
+	}
+	if len(currentAfter) != 2 {
+		t.Fatalf("early check ran on %d CRLs, want 2", len(currentAfter))
+	}
+	if currentAfter[0] {
+		t.Fatal("the set was still current after the first CRL failed its early check")
+	}
+	if crlCurrentNow(c) {
+		t.Fatal("the set is current after a failed reload")
+	}
+}

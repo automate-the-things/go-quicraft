@@ -137,9 +137,13 @@ func (p *Peer) advanceConfigFold(to uint64, batch []proto.Entry) (bool, error) {
 		}
 		p.clearJoiningIfKnown()
 	}
-	// Cleared only at the fold target (configFoldTarget): a pass that
-	// stopped below it, on a good read or a stalled one, has not caught up.
-	if p.configFoldedThrough >= p.configFoldTarget() {
+	// Cleared only once the marker reaches the commit index. A pass that
+	// stopped below the fold target (configFoldTarget), on a good read or a
+	// stalled one, has not caught up; and while a batch is in flight the
+	// target (processed) can sit below the index that failed. A fold reads
+	// no further than the commit index, so a marker at it has read the
+	// failed index, and it is never below the target.
+	if p.configFoldedThrough >= p.r.log.committed {
 		p.configFoldReadFailed = false
 	}
 	p.configFoldedPub.Store(p.configFoldedThrough)
@@ -216,6 +220,7 @@ func (p *Peer) configFoldTarget() uint64 {
 }
 
 func (p *Peer) resolveStaleStartupConfig() bool {
+	p.campaignAwaitsBatch = false
 	if p.configFault != nil {
 		p.log().Error("configuration fault: refusing to campaign on a voting set "+
 			"this replica cannot reconstruct",
@@ -271,6 +276,7 @@ func (p *Peer) resolveStaleStartupConfig() bool {
 			"processed", p.r.log.processed,
 			"committed", p.r.log.committed,
 		)
+		p.campaignAwaitsBatch = p.commitInFlight
 		return false
 	}
 	proven, ok := p.provenCommittedConfigIndex()
@@ -320,6 +326,12 @@ func (p *Peer) scanConfigFaultAbove(through uint64) error {
 				return nil
 			}
 			next, _, err := p.applyConfigEntry(m, entries[i])
+			if err == nil {
+				// The fold finds an oversized voting set when it mirrors
+				// the membership; the scan mirrors nothing, so it asks the
+				// same capacity check directly.
+				err = p.checkVotingCapacity(next)
+			}
 			if err != nil {
 				p.storeConfigFault(err)
 				return err

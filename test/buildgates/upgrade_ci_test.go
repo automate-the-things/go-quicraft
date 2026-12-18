@@ -54,38 +54,67 @@ func parseUpgradeWorkflow(t *testing.T, name string) upgradeWorkflow {
 	return wf
 }
 
-// TestUpgradeRunsInCI: the two-build upgrade test is a step of the
-// toolchain-suites job on the clusterproof condition, and that condition's
-// pattern covers the transport, the wire types, the version switch and the
-// harness (docs/SPEC.md rolling-upgrade-proof, #1512).
+// upgradeSelector matches the path selector of a step's if: one
+// `needs.preflight.outputs.<name> == 'true'` term, or several joined by ||
+// in parentheses.
+var upgradeSelector = regexp.MustCompile(`\(?needs\.preflight\.outputs\.\w+ == 'true'(?: \|\| needs\.preflight\.outputs\.\w+ == 'true')*\)?`)
+
+// selectorOutputs returns the preflight outputs a step's if selects on.
+func selectorOutputs(cond string) []string {
+	var outs []string
+	for _, m := range regexp.MustCompile(`needs\.preflight\.outputs\.(\w+) == 'true'`).FindAllStringSubmatch(upgradeSelector.FindString(cond), -1) {
+		outs = append(outs, m[1])
+	}
+	return outs
+}
+
+// ciPattern returns the extended regex ci.yml sets as env var name.
+func ciPattern(t *testing.T, raw []byte, name string) *regexp.Regexp {
+	t.Helper()
+	m := regexp.MustCompile(`(?m)^  ` + name + `: '([^']+)'`).FindSubmatch(raw)
+	if m == nil {
+		t.Fatalf("%s sets no %s", ciWorkflowPath, name)
+	}
+	return regexp.MustCompile(string(m[1]))
+}
+
+// upgradeScopePaths are files a pull request may change alone that must run
+// the two-build upgrade test: the transport, the wire types, the version
+// switch with the message handler that feeds it the peers' advertisements
+// and the host that sets its window and retries it (#1537), and the harness.
+var upgradeScopePaths = []string{
+	"pkg/internal/transport/quic.go", "pkg/proto/entry.go", "pkg/wireswitch.go",
+	"pkg/messagehandler.go", "pkg/host.go",
+	"test/upgrade/upgrade_test.go", "test/upgrade/node/main.go",
+}
+
+// TestUpgradeRunsInCI: the two-build upgrade test and its tag fetch are steps
+// of the toolchain-suites job on the clusterproof step's condition, its path
+// selector widened to outputs whose patterns together cover the transport,
+// the wire types, the version switch (pkg/messagehandler.go and pkg/host.go
+// included) and the harness (docs/SPEC.md rolling-upgrade-proof, #1512,
+// #1537).
 func TestUpgradeRunsInCI(t *testing.T) {
 	raw, err := os.ReadFile(ciWorkflowPath)
 	if err != nil {
 		t.Fatalf("read %s: %v", ciWorkflowPath, err)
 	}
-	m := regexp.MustCompile(`(?m)^  CLUSTERPROOF_PATTERN: '([^']+)'`).FindSubmatch(raw)
-	if m == nil {
-		t.Fatalf("%s sets no CLUSTERPROOF_PATTERN", ciWorkflowPath)
-	}
-	pattern := regexp.MustCompile(string(m[1]))
-	for _, p := range []string{
-		"pkg/internal/transport/quic.go", "pkg/proto/entry.go", "pkg/wireswitch.go",
-		"test/upgrade/upgrade_test.go", "test/upgrade/node/main.go",
-	} {
-		if !pattern.MatchString(p) {
-			t.Errorf("CLUSTERPROOF_PATTERN %q does not match %s; a PR changing it must run the upgrade test", m[1], p)
-		}
+	patterns := map[string]*regexp.Regexp{
+		"clusterproof": ciPattern(t, raw, "CLUSTERPROOF_PATTERN"),
+		"nextwire":     ciPattern(t, raw, "NEXTWIRE_PATTERN"),
 	}
 
 	job, ok := parseUpgradeWorkflow(t, "ci.yml").Jobs["toolchain-suites"]
 	if !ok {
 		t.Fatalf("ci.yml has no toolchain-suites job")
 	}
-	var proof, upgrade, report string
+	var proof, tags, upgrade, report string
 	for _, s := range job.Steps {
 		switch {
 		case s.ID == "clusterproof":
 			proof = s.If
+		case s.ID == "upgrade-tags":
+			tags = s.If
 		case s.ID == "upgrade":
 			if !strings.Contains(s.Run, "make test-upgrade") {
 				t.Errorf("the upgrade step runs %q, not make test-upgrade", s.Run)
@@ -98,8 +127,28 @@ func TestUpgradeRunsInCI(t *testing.T) {
 	if upgrade == "" {
 		t.Fatalf("toolchain-suites has no `upgrade` step running make test-upgrade")
 	}
-	if upgrade != proof {
-		t.Errorf("the upgrade step's if: %q differs from the clusterproof step's %q", upgrade, proof)
+	if tags != upgrade {
+		t.Errorf("the upgrade-tags step's if: %q differs from the upgrade step's %q", tags, upgrade)
+	}
+	if got, want := upgradeSelector.ReplaceAllString(upgrade, "SEL"), upgradeSelector.ReplaceAllString(proof, "SEL"); got != want {
+		t.Errorf("the upgrade step's if: %q is not the clusterproof step's %q with another path selector", upgrade, proof)
+	}
+	outs := selectorOutputs(upgrade)
+	if len(outs) == 0 {
+		t.Fatalf("the upgrade step's if: %q selects on no preflight output", upgrade)
+	}
+	for _, p := range upgradeScopePaths {
+		matched := false
+		for _, o := range outs {
+			re, ok := patterns[o]
+			if !ok {
+				t.Fatalf("the upgrade step selects on preflight output %q, which has no pattern here", o)
+			}
+			matched = matched || re.MatchString(p)
+		}
+		if !matched {
+			t.Errorf("no pattern of the upgrade step's selector %v matches %s; a PR changing it alone must run the upgrade test", outs, p)
+		}
 	}
 	if report != "${{ steps.upgrade.outcome }}" {
 		t.Errorf("the failed-suites report does not name the upgrade step (UPGRADE=%q)", report)
