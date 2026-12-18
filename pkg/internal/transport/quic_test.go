@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1997,6 +1998,92 @@ func TestNetFaultIdentity_RoundTrip(t *testing.T) {
 	}
 }
 
+
+// TestNetFaultTracker_RetiredQueueKeepsItsOwnIdentities retires a send queue
+// that still holds an identified message, lets a fresh queue and worker serve
+// the same target, and then drains the retired queue concurrently with it:
+// each worker must carry only the identities registered with its own queue,
+// so the receiver reports each copy under the identity its send was given.
+func TestNetFaultTracker_RetiredQueueKeepsItsOwnIdentities(t *testing.T) {
+	t1, t2, _, _, cleanup := transportPair(t, 42)
+	done := make(chan struct{})
+	started := false
+	defer func() {
+		cleanup()
+		if started {
+			<-done
+		}
+	}()
+	if !netFaultEnabled || t1.netFault == nil {
+		t.Skip("send queues carry identities only in a quicraft_netfault build")
+	}
+	var mu sync.Mutex
+	var got []uint64
+	prevRecv, prevRelease := netFaultReceive, netFaultReleaseCopy
+	netFaultReceive = func(_, _, id, _ uint64) {
+		mu.Lock()
+		got = append(got, id)
+		mu.Unlock()
+	}
+	var released atomic.Int64
+	netFaultReleaseCopy = func() { released.Add(1) }
+	t.Cleanup(func() { netFaultReceive, netFaultReleaseCopy = prevRecv, prevRelease })
+	reports := func() []uint64 {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]uint64(nil), got...)
+	}
+	waitReports := func(n int) []uint64 {
+		deadline := time.Now().Add(10 * time.Second)
+		for len(reports()) < n && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		return reports()
+	}
+
+	target := t2.Addr().String()
+	m := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 5, Commit: 10}
+	// The old queue holds copy 1 and has no worker yet.
+	old := &sendQueue{ch: make(chan proto.Message, 4), hbCh: make(chan proto.Message, 4)}
+	t1.sendQueuesMu.Lock()
+	t1.sendQueues[target] = old
+	t1.sendQueuesMu.Unlock()
+	if !t1.netFaultDeliver(target, m, netFaultAction{ID: 1, Gen: 1, Seq: 1}, false) {
+		t.Fatal("netFaultDeliver reported the transport stopped")
+	}
+	t1.retireSendQueue(target)
+
+	// A fresh queue and worker take copy 2 of the same message.
+	if !t1.netFaultDeliver(target, m, netFaultAction{ID: 2, Gen: 1, Seq: 2}, false) {
+		t.Fatal("netFaultDeliver reported the transport stopped")
+	}
+	if r := waitReports(1); len(r) != 1 || r[0] != 2 {
+		t.Fatalf("the fresh queue's worker delivered identities %v, want [2]", r)
+	}
+
+	// The retired queue's worker drains copy 1 while the fresh one sends copy 3.
+	started = true
+	go func() {
+		defer close(done)
+		t1.drainSendQueue(target, old)
+	}()
+	if !t1.netFaultDeliver(target, m, netFaultAction{ID: 3, Gen: 1, Seq: 3}, false) {
+		t.Fatal("netFaultDeliver reported the transport stopped")
+	}
+	r := waitReports(3)
+	slices.Sort(r)
+	if !slices.Equal(r, []uint64{1, 2, 3}) {
+		t.Fatalf("the receiver reported identities %v, want [1 2 3]", r)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for released.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if n := released.Load(); n != 3 {
+		t.Fatalf("%d held copies were released, want 3", n)
+	}
+}
+
 // TestNetFaultObserver_ReportsEachReceivedMessage checks that the receiving
 // side reports every message of a batch it hands to the handler, except
 // heartbeats, under the identity its sender carried in the batch, and that
@@ -2136,7 +2223,7 @@ func TestNetFaultTracker_PairsIdentitiesThroughTheQueue(t *testing.T) {
 	if got := released.Load(); got != 1 {
 		t.Fatalf("a copy a full queue refused was released %d times, want 1", got)
 	}
-	if n := len(nf.queued[target]); n != 2 {
+	if n := len(nf.queued[sq]); n != 2 {
 		t.Fatalf("the tracker holds %d content keys for the target, want 2", n)
 	}
 
@@ -2145,13 +2232,13 @@ func TestNetFaultTracker_PairsIdentitiesThroughTheQueue(t *testing.T) {
 		<-sq.ch
 	}
 	other := proto.Message{Type: proto.Replicate, ShardID: 9, From: 1, To: 2}
-	nf.take(target, []proto.Message{m1, m1, m2, other})
-	if _, ok := nf.queued[target]; ok {
+	f := nf.take(sq, []proto.Message{m1, m1, m2, other})
+	if _, ok := nf.queued[sq]; ok {
 		t.Fatal("the tracker kept queued identities for a target whose queue was taken whole")
 	}
 
 	// The first frame writes one copy of m1 and m2; the second m1 stays taken.
-	reqs := nf.carry(target, []proto.Message{m1, m2})
+	reqs := f.carry([]proto.Message{m1, m2})
 	if len(reqs) != 3 || !isNetFaultCarrier(&reqs[2]) {
 		t.Fatalf("carry returned %d messages, want the 2 written followed by a carrier", len(reqs))
 	}
@@ -2162,11 +2249,11 @@ func TestNetFaultTracker_PairsIdentitiesThroughTheQueue(t *testing.T) {
 	if isNetFaultCarrier(&reqs[0]) {
 		t.Fatal("a written message was taken for a carrier")
 	}
-	nf.done(target)
+	f.done()
 	if got := released.Load(); got != 3 {
 		t.Fatalf("after the write returned %d copies were released, want 3 (refused, written, taken unwritten)", got)
 	}
-	nf.done(target)
+	f.done()
 	if got := released.Load(); got != 3 {
 		t.Fatalf("a second done released copies again: %d, want 3", got)
 	}
@@ -2178,11 +2265,11 @@ func TestNetFaultTracker_PairsIdentitiesThroughTheQueue(t *testing.T) {
 	if !nf.queue(tr, target, m2, netFaultCopy{}, false) {
 		t.Fatal("queue reported the transport stopped")
 	}
-	nf.drop(target)
+	nf.drop(sq)
 	if got := released.Load(); got != 4 {
 		t.Fatalf("dropping the queue released %d copies in all, want 4", got)
 	}
-	nf.drop(target)
+	nf.drop(sq)
 	if got := released.Load(); got != 4 {
 		t.Fatalf("a second drop released copies again: %d, want 4", got)
 	}
@@ -2199,7 +2286,7 @@ func TestNetFaultCarry_NormalBuildLeavesTheBatch(t *testing.T) {
 	m := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 3}
 	mb := proto.MessageBatch{Requests: []proto.Message{m}}
 	size := mb.Size()
-	got := tr.netFaultCarry(&mb, "127.0.0.1:1", size)
+	got := tr.netFaultCarry(&mb, nil, size)
 	if !netFaultEnabled {
 		if got != size || len(mb.Requests) != 1 {
 			t.Fatalf("a normal build returned size %d with %d messages, want %d with 1", got, len(mb.Requests), size)
@@ -2209,7 +2296,7 @@ func TestNetFaultCarry_NormalBuildLeavesTheBatch(t *testing.T) {
 	}
 	bare := &QUICTransport{}
 	mb = proto.MessageBatch{Requests: []proto.Message{m}}
-	if got := bare.netFaultCarry(&mb, "127.0.0.1:1", size); got != size || len(mb.Requests) != 1 {
+	if got := bare.netFaultCarry(&mb, nil, size); got != size || len(mb.Requests) != 1 {
 		t.Fatalf("a transport without a tracker returned size %d with %d messages, want %d with 1", got, len(mb.Requests), size)
 	}
 
