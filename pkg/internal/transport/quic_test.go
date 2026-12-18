@@ -2389,6 +2389,95 @@ func TestNetFaultDeliver_AbnormalCallbackReleasesUnhandedDuplicates(t *testing.T
 	tr.metrics = nil
 }
 
+// gatedDropMetrics blocks its first drop until release is closed, then
+// panics or exits its goroutine; later drops are ignored.
+type gatedDropMetrics struct {
+	noopTransportMetrics
+	entered, release chan struct{}
+	once             *sync.Once
+	goexit           bool
+}
+
+func (g gatedDropMetrics) IncMessagesDropped(uint64, uint64, string) {
+	first := false
+	g.once.Do(func() { first = true })
+	if !first {
+		return
+	}
+	close(g.entered)
+	<-g.release
+	if g.goexit {
+		runtime.Goexit()
+	}
+	panic("metrics callback panicked")
+}
+
+// TestNetFaultSendWorker_TerminalExitReleasesQueuedCopies ends a send queue's
+// worker with a panic, and then with a runtime.Goexit, in a write's drop
+// callback while the transport stops, with a second identified copy waiting
+// in its queue: no worker drains that queue again, so the waiting copy must be
+// released, and each copy exactly once.
+func TestNetFaultSendWorker_TerminalExitReleasesQueuedCopies(t *testing.T) {
+	if !netFaultEnabled {
+		t.Skip("the netfault tracker exists only in a quicraft_netfault build")
+	}
+	for _, goexit := range []bool{false, true} {
+		const target = "127.0.0.1:1"
+		reg := registry.NewRegistry()
+		reg.Register(1, 2, target)
+		tr, err := NewQUICTransport(Config{
+			ListenAddress: ":0",
+			DeploymentID:  42,
+			MTLSConfig:    testMTLSConfig(t),
+		}, newTestHandler(), reg)
+		if err != nil {
+			t.Fatalf("NewQUICTransport failed: %v", err)
+		}
+		if err := tr.Start(); err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+		var released atomic.Int64
+		prev := netFaultReleaseCopy
+		netFaultReleaseCopy = func() { released.Add(1) }
+		g := gatedDropMetrics{entered: make(chan struct{}), release: make(chan struct{}), once: new(sync.Once), goexit: goexit}
+		tr.metrics = g
+
+		m := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2}
+		if !tr.netFaultDeliver(target, m, netFaultAction{ID: 1, Gen: 1, Seq: 1}, false) {
+			t.Fatal("netFaultDeliver reported the transport stopped")
+		}
+		select {
+		case <-g.entered:
+		case <-time.After(30 * time.Second):
+			t.Fatalf("goexit=%v: the first copy's write never failed", goexit)
+		}
+		// The worker is inside the first copy's drop callback: the second
+		// copy waits in the queue.
+		m.Term = 2
+		if !tr.netFaultDeliver(target, m, netFaultAction{ID: 2, Gen: 1, Seq: 2}, false) {
+			t.Fatal("netFaultDeliver reported the transport stopped")
+		}
+		// Stop begins while the worker is still inside the callback, so the
+		// worker's exit is terminal.
+		stopped := make(chan struct{})
+		go func() { _ = tr.Stop(); close(stopped) }()
+		<-tr.stopC
+		close(g.release)
+		select {
+		case <-stopped:
+		case <-time.After(30 * time.Second):
+			t.Fatalf("goexit=%v: the transport never stopped", goexit)
+		}
+		// Give a copy released twice time to show.
+		time.Sleep(100 * time.Millisecond)
+		got := released.Load()
+		netFaultReleaseCopy = prev
+		if got != 2 {
+			t.Fatalf("goexit=%v: %d copies released, want 2", goexit, got)
+		}
+	}
+}
+
 // TestNetFaultObserver_ReportsEachReceivedMessage checks that the receiving
 // side reports every message of a batch it hands to the handler, except
 // heartbeats, under the identity its sender carried in the batch, and that

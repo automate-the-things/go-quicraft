@@ -1750,7 +1750,10 @@ func (t *QUICTransport) getOrCreateSendQueue(target string) *sendQueue {
 		hbCh: make(chan proto.Message, 64),
 	}
 	t.sendQueues[target] = sq
-	supervise.Supervise(&t.wg, t.stopC, func() { t.sendQueueWorker(target, sq) }, nil)
+	// A worker a runtime.Goexit ended while the transport stops is not
+	// restarted: the supervisor's stopped callback releases the copies its
+	// queue still holds.
+	supervise.Supervise(&t.wg, t.stopC, func() { t.sendQueueWorker(target, sq) }, func() { t.netFaultDropQueue(sq) })
 	t.sendQueuesMu.Unlock()
 	return sq
 }
@@ -1797,8 +1800,21 @@ func (t *QUICTransport) retireSendQueue(target string) {
 func (t *QUICTransport) sendQueueWorker(target string, sq *sendQueue) {
 	for t.sendQueueWorkerOnce(target, sq) {
 		if !supervise.AwaitRestart(t.stopC) {
+			// Terminal exit after a panic: no worker drains sq again, so
+			// the copies it still holds are released. A restart keeps them
+			// queued for the next iteration.
+			t.netFaultDropQueue(sq)
 			return
 		}
+	}
+}
+
+// netFaultDropQueue releases every identified copy still registered with sq,
+// whose worker has ended for good (integration builds only; a no-op without
+// a tracker).
+func (t *QUICTransport) netFaultDropQueue(sq *sendQueue) {
+	if netFaultEnabled && t.netFault != nil {
+		t.netFault.drop(sq)
 	}
 }
 
@@ -1865,9 +1881,7 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 		// Blocking select: wait for any message type, stop signal, or idle timeout.
 		select {
 		case <-t.stopC:
-			if netFaultEnabled && t.netFault != nil {
-				t.netFault.drop(sq)
-			}
+			t.netFaultDropQueue(sq)
 			return
 		case msg := <-sq.hbCh:
 			batch = append(batch[:0], msg)
@@ -1914,9 +1928,7 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 				delete(t.sendQueues, target)
 			}
 			t.sendQueuesMu.Unlock()
-			if netFaultEnabled && t.netFault != nil {
-				t.netFault.drop(sq)
-			}
+			t.netFaultDropQueue(sq)
 			slog.Debug("send queue idle pruned", "target", target)
 			return
 		case msg := <-sq.ch:
