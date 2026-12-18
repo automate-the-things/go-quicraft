@@ -302,6 +302,50 @@ func TestBarrier_VerifiedEpochHook_NoneStrategyReportsNothing(t *testing.T) {
 	}
 }
 
+// TestBarrier_VerifiedEpochHook_DeliveredUnderWriteLock verifies that the hook
+// runs while the barrier's write lock is held, on both the Unseal and the
+// Rotate path (#1679): delivered after unlock, concurrent rotations could hand
+// the embedder's floor writer their epochs out of order. Single goroutine, so
+// a TryRLock that succeeds inside the callback can only mean the lock is free.
+func TestBarrier_VerifiedEpochHook_DeliveredUnderWriteLock(t *testing.T) {
+	s := testStrategy(t)
+	defer s.Close()
+	blob := sealedBlobForVerifiedEpochTest(t, s)
+
+	var b *Barrier
+	var verified []uint64
+	var unlocked []uint64
+	cfg := DefaultBarrierConfig(1)
+	cfg.StatePersister = func(*SealedRootKey) error { return nil }
+	cfg.VerifiedEpochHook = func(epoch uint64) {
+		verified = append(verified, epoch)
+		if b.mu.TryRLock() {
+			b.mu.RUnlock()
+			unlocked = append(unlocked, epoch)
+		}
+	}
+	b = MustNewBarrier(cfg)
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal failed: %v", err)
+	}
+	if len(verified) != 1 {
+		t.Fatalf("verified after Unseal = %v, want one epoch", verified)
+	}
+	newEpoch, err := b.Rotate(context.Background())
+	if err != nil {
+		t.Fatalf("Rotate failed: %v", err)
+	}
+	if len(verified) != 2 || verified[1] != newEpoch {
+		t.Fatalf("verified after Rotate = %v, want the Unseal epoch then %d", verified, newEpoch)
+	}
+	if len(unlocked) != 0 {
+		t.Fatalf("VerifiedEpochHook ran without the write lock held for epochs %v", unlocked)
+	}
+}
+
 // TestBarrier_SetSealedRootKey_UnsealedRefusesUnauthenticatedReload verifies
 // that an unsealed barrier refuses a live reload whose StateMAC the active root
 // key does not authenticate, keeps its epoch, and so cannot rotate to and
