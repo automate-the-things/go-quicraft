@@ -1994,10 +1994,10 @@ func (t *QUICTransport) incBatchDropped(msgs []proto.Message, reason string) {
 //     unbounded. Dropping it also stops one unsendable message from taking the
 //     rest of its batch (heartbeats included) down with it.
 //
-// want is the identity every message's destination is bound to (see
-// sendToTarget); each frame is written only over a connection serving it.
-func (t *QUICTransport) sendBatch(target, want string, msgs []proto.Message) {
-	t.sendBatchCarrying(target, want, msgs, nil)
+// It sends to a destination with no bound identity and carries no netfault
+// identities; the send workers call sendBatchCarrying directly.
+func (t *QUICTransport) sendBatch(target string, msgs []proto.Message) {
+	t.sendBatchCarrying(target, "", msgs, nil)
 }
 
 // sendBatchCarrying is sendBatch whose frames carry the netfault identities
