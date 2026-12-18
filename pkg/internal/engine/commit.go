@@ -528,6 +528,13 @@ func (w *commitWorker) processBatch() {
 	// completion; it is reported only once the batch is settled (observe).
 	persistedAt = time.Now()
 
+	// Register the persisted entries with each node's LogReader before any
+	// acknowledgment of them leaves: Host.LogRange reads that range, and a
+	// reader must never see a LastIndex below an entry this replica has
+	// already acknowledged. A node whose registration fails leaves the
+	// batch here, failed, with none of its ordered messages sent.
+	w.registerBatchLogs()
+
 	// Send ordered messages now that state is persisted to stable
 	// storage. These include VoteResp, HeartbeatResp, ReplicateResp,
 	// etc. that must not be sent until the corresponding state change
@@ -589,6 +596,51 @@ func (w *commitWorker) processBatch() {
 	}
 	observe()
 	w.clearBatch()
+}
+
+// registerBatchLogs hands each persisted update's snapshot and entries to its
+// node's LogReader (Peer.RegisterSaved), so the range Host.LogRange reports
+// covers them before processBatch sends the batch's ordered messages, the
+// ReplicateResp acknowledging those entries among them. Updates of unloaded
+// or stopped incarnations are skipped, as commitBatchItem skips them. A node
+// whose registration fails is failed as commitBatchItem fails a Peer.Commit
+// error, its ordered messages are dropped unsent, and its update leaves the
+// batch; the processed marker has not moved, so the entries stay
+// re-deliverable.
+func (w *commitWorker) registerBatchLogs() {
+	failed := false
+	for i, u := range w.batch {
+		node := w.batchNodes[i]
+		if w.unloaded.has(u.ShardID) || node.isUnloaded() {
+			continue
+		}
+		node.raftMu.Lock()
+		err := node.peer.RegisterSaved(u)
+		node.raftMu.Unlock()
+		if err == nil {
+			continue
+		}
+		// Retire the item before user code (the failure callback) runs.
+		w.batchNodes[i] = nil
+		w.takeOrderedMsgs(u.ShardID)
+		failCommit(node, w.callback, u, err)
+		failed = true
+	}
+	if !failed {
+		return
+	}
+	keep := 0
+	var zeroUpdate proto.Update
+	for i := range w.batch {
+		if w.batchNodes[i] != nil {
+			w.batch[keep], w.batchNodes[keep] = w.batch[i], w.batchNodes[i]
+			keep++
+		}
+	}
+	for i := keep; i < len(w.batch); i++ {
+		w.batch[i], w.batchNodes[i] = zeroUpdate, nil
+	}
+	w.batch, w.batchNodes = w.batch[:keep], w.batchNodes[:keep]
 }
 
 // saveBatch writes the batch to LogDB, retrying a failed SaveState with the

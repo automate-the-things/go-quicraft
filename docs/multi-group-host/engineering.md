@@ -343,6 +343,11 @@ Procedure:
       the stored logs"). Read after quorum was lost, it covers every entry
       this survivor stored as one of a quorum that committed it: that quorum
       acknowledged the entry before it committed, and so before the loss.
+      And the range covers every entry the survivor acknowledged: the
+      replica adds a stored entry to the range `LogRange` reads before any
+      acknowledgment of it leaves, so no acknowledged entry lies past the
+      `LastIndex` read, unless a later leader's conflicting entries
+      replaced it.
       Start step 2.2 only after every `Close` has returned, or the block is
       in place. Messages the
       exporter received before that are handled by the fence of 2.2.
@@ -406,8 +411,9 @@ Procedure:
       stored (see 2.2), so it cannot show on its own that nothing was
       dropped. The stored logs can: read the exporter's `LogRange(7)` once
       `B` has settled, and take `L`, the highest `LastIndex` among it and
-      the values read from the other survivors in 2.1. `LastIndex` is read
-      from the log the new incarnation recovered from LogDB, so a dropped
+      the values read from the other survivors in 2.1, each of which covers
+      every entry that survivor acknowledged (see 2.1). The exporter's
+      `LastIndex` is read from the log the new incarnation recovered from LogDB, so a dropped
       update cannot hide from it, and nothing appends to it: the exporter
       is isolated and cannot lead. If `B` is below `L`, stop and export
       nothing, as for `K`: an entry between `B` and `L` may be one the
