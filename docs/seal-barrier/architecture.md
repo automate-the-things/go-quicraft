@@ -297,9 +297,13 @@ bookkeeping go-qrdb owns; and `KDFVersion`, which `pkg/seal` neither reads nor
 writes (the software strategy records its KDF version in `Metadata[0]`, which is
 covered).
 
-The field that matters most is `Epoch`: rewriting it downward resurrects a spent
-DEK alongside a zeroed invocation counter and an empty nonce tracker: two
-independent random-nonce sequences under one key.
+The field that matters most is `Epoch`, and the MAC refuses an edited one. What
+it cannot refuse is a replayed genuine blob (see `MinEpoch` below). The barrier
+never encrypts under a loaded epoch with the default counter, so the replayed
+epoch's own key gets no fresh count; Unseal rotates to its successor, one epoch
+above it, whose key the node already used after it first rotated past the
+replayed epoch, now with a zeroed invocation counter and an empty nonce
+tracker: two independent random-nonce sequences under one key.
 
 A MAC failure is deliberately not counted as a failed unseal attempt. The
 credential was correct and the state is not, and driving brute-force backoff
@@ -322,7 +326,11 @@ catches that, and the barrier holds none; the embedder does.
 `BarrierConfig.MinEpoch` is that floor, and the effective floor is
 `max(MinEpoch, b.epoch)`. Set it to the barrier's current epoch, read from a
 record the attacker cannot roll back in the same step as the sealed blob, and
-raise it after every rotation. Do not derive it from the epochs live WAL
+advance that record only from `EpochRecorder`, which receives an epoch only
+after an unseal has authenticated it or a rotation has made its sealed state
+durable, and before anything is written under it; never from the
+`StatePersister`, which also writes back an unauthenticated blob after a failed
+unseal. Do not derive it from the epochs live WAL
 segments or retained snapshots reference, such as the engine's global
 safe-purge floor: that is the value for `PurgeEpochsBefore`, it lags the current
 epoch, and every replayed sealed state at or above it is accepted.
