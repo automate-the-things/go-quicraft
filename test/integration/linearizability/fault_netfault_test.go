@@ -149,12 +149,13 @@ func requireInstalled(t *testing.T) {
 	}
 }
 
-// logInversions logs, for every directed link among replicas 1..n, how many
-// messages the receiver first received after a distinct one sent later on
-// that link, judged at the receiver and not from the send queue. Read it while
-// the plans stand, so the inversions fall within the fault window. A total of
-// zero is logged, not failed: that evidence assertion moved to #1629.
-func logInversions(t *testing.T, n uint64) {
+// requireInversions logs, for every directed link among replicas 1..n, how
+// many messages the receiver first received after a distinct one sent later
+// on that link, judged at the receiver against each send's own identity and
+// not from the send queue, and fails the case when the jittered links
+// reordered nothing. Read it while the plans stand, so the inversions fall
+// within the fault window.
+func requireInversions(t *testing.T, n uint64) {
 	t.Helper()
 	var total uint64
 	for from := uint64(1); from <= n; from++ {
@@ -167,7 +168,9 @@ func logInversions(t *testing.T, n uint64) {
 			total += inv
 		}
 	}
-	t.Logf("#1629: %d messages first received out of send order on links among replicas 1..%d", total, n)
+	if total == 0 {
+		t.Errorf("no message was first received out of send order on the jittered links among replicas 1..%d", n)
+	}
 }
 
 // linkFaultKind is what a case put on its links besides any partition.
@@ -356,7 +359,7 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 	// is gone: a short isolation can end before the compaction lands and the
 	// follower then catches up from the log. Such a round proves nothing, so
 	// it is repeated with a longer lead and hold; a follower that never
-	// recovers from a snapshot is logged with its counters (#1629).
+	// recovers from a snapshot sent after a rejoin fails the case.
 	const rounds = 4
 	for round := range rounds {
 		lead := uint64(snapshotLead) << round
@@ -411,9 +414,13 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		// stream at the first chunk after the cut, so none is received now.
 		waitForCondition(t, 60*time.Second, "no snapshot recovery in flight on the cut node", recoveries.idle)
 		// Both baselines are taken while the node is still cut off: the
-		// transport refuses a snapshot stream to a cut node before it counts
-		// one, so only a transfer the rejoin started is above them.
+		// transport refuses a snapshot stream to a cut node before it opens
+		// one, so only a stream the rejoin opened is above the mark. A stream
+		// opened earlier and still queued, or a stream attempt that never
+		// reaches the node, does not count: only a stream opened after the
+		// mark and delivered to the node's recovery does.
 		streams := netfault.SnapshotStreams(replica)
+		mark := netfault.SnapshotMark()
 		before := recoveries.mark()
 		// The applied index the node rejoins at, read again after the wait
 		// for an in-flight recovery, right before the rejoin.
@@ -423,7 +430,7 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 			round, idx, time.Since(start), atEnd, roundDropped, streams)
 
 		transferred := func() bool {
-			return netfault.SnapshotStreams(replica) > streams && recoveries.recoveredSince(before)
+			return netfault.SnapshotDeliveredAfter(replica, mark) && recoveries.recoveredSince(before)
 		}
 		waitForCondition(t, 60*time.Second, "isolated follower recovers from a snapshot or catches up", func() bool {
 			return transferred() || caughtUp()
@@ -438,7 +445,7 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		}
 		t.Logf("round %d: node[%d] caught up without a snapshot sent after the rejoin; isolating it again", round, idx)
 	}
-	t.Logf("#1629: node[%d] caught up without recovering from a snapshot sent after a rejoin in %d isolations: %d snapshot streams to it, %d recoveries begun",
+	t.Fatalf("node[%d] caught up without recovering from a snapshot sent after a rejoin in %d isolations: %d snapshot streams to it, %d recoveries begun",
 		idx, rounds, netfault.SnapshotStreams(replica), recoveries.mark())
 }
 
@@ -825,8 +832,7 @@ func (w *faultWorkload) ackedKeys() []string {
 // fault counters (requireInjected; links as there), clears every fault
 // plan and partition and lets the delayed copies drain, and only then opens
 // the observation window: faultObserveWindow of a healed network, which must
-// see no fault decided; the writes and reads acknowledged within it are
-// logged (the assertion on them moved to #1629). It then
+// see no fault decided and must acknowledge both writes and reads. It then
 // halts the clients and fails the case unless every phase's window, and
 // with link faults the window of the link faults from the start of the clients
 // to the heal, holds faultWindowServed operations completed by its serving
@@ -850,8 +856,8 @@ func (w *faultWorkload) stop(minRun time.Duration, links linkFaultKind) {
 		w.t.Fatalf("netfault.BlockedCount() = %d after Heal: a fault plan survived", got)
 	}
 	// The window opens only once no copy decided under a fault plan is still
-	// on a timer: after that no faulted copy can reach a send queue.
-	waitForCondition(w.t, 30*time.Second, "every held copy settles", func() bool {
+	// on a timer, in a send queue or in flight: each is written or discarded.
+	waitForCondition(w.t, 30*time.Second, "every held copy is written or discarded", func() bool {
 		return netfault.Pending() == 0
 	})
 	holds := netfault.Holds()
@@ -893,7 +899,10 @@ func (w *faultWorkload) stop(minRun time.Duration, links linkFaultKind) {
 		}
 	}
 	writes, reads := servedWithin(w.recorder, observed, closed)
-	w.t.Logf("#1629: acknowledged within the observation window after the faults were cleared: writes=%d reads=%d", writes, reads)
+	w.t.Logf("acknowledged within the observation window after the faults were cleared: writes=%d reads=%d", writes, reads)
+	if writes == 0 || reads == 0 {
+		w.t.Errorf("the observation window after the faults were cleared acknowledged writes=%d reads=%d, want both above 0", writes, reads)
+	}
 }
 
 // window counts, for the window of p, the operations sent to p.serving (any
@@ -1213,7 +1222,7 @@ func TestFaults_LossDelayReorder(t *testing.T) {
 	// The plans stay on every link until the observation window, so the
 	// inversions are read while they stand: stop clears them.
 	sleepFor(testDur - faultObserveWindow)
-	logInversions(t, numNodes)
+	requireInversions(t, numNodes)
 	w.stop(testDur, lossyLinks)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur))
 }
@@ -1434,7 +1443,7 @@ func TestFaults_AllAtOnce(t *testing.T) {
 
 	// The link jitter must have reordered what a receiver got, as in
 	// TestFaults_LossDelayReorder; numNodes+1 counts the added node.
-	logInversions(t, numNodes+1)
+	requireInversions(t, numNodes+1)
 	w.stop(testDur, lossyLinks)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/4))
 }
