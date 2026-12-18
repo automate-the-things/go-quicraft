@@ -252,7 +252,7 @@ func TestPlan_SameSeedSameFaults(t *testing.T) {
 	}
 	second := planRun(seed, f, 1, 2, 300)
 	for i := range first {
-		if first[i] != second[i] {
+		if decision(first[i]) != decision(second[i]) {
 			t.Fatalf("seed %d: decision %d differs between runs: %+v vs %+v", seed, i, first[i], second[i])
 		}
 	}
@@ -262,7 +262,7 @@ func TestPlan_SameSeedSameFaults(t *testing.T) {
 	third := planRun(other, f, 1, 2, 300)
 	same := true
 	for i := range first {
-		if first[i] != third[i] {
+		if decision(first[i]) != decision(third[i]) {
 			same = false
 			break
 		}
@@ -349,7 +349,7 @@ func TestPlan_HealClearsEverything(t *testing.T) {
 	// The per-link sequence restarts too: the same seed replays from the top.
 	after := planRun(seed, f, 1, 2, 50)
 	for i := range before {
-		if before[i] != after[i] {
+		if decision(before[i]) != decision(after[i]) {
 			t.Fatalf("decision %d after Heal = %+v, want %+v", i, after[i], before[i])
 		}
 	}
@@ -366,8 +366,8 @@ func TestSetSeedKeepsDeliveryObserver(t *testing.T) {
 	if first.Seq == 0 || second.Seq <= first.Seq {
 		t.Fatalf("Decide numbered the link's messages %d then %d, want increasing positions", first.Seq, second.Seq)
 	}
-	Sent(1, 2, 10, first.Seq)
-	Sent(1, 2, 20, second.Seq)
+	first.Sent(10)
+	second.Sent(20)
 	Received(1, 2, 20)
 	Received(1, 2, 10)
 	if got := Inversions(1, 2); got != 1 {
@@ -384,13 +384,13 @@ func TestSetSeedKeepsDeliveryObserver(t *testing.T) {
 func TestReceivedCountsFirstDeliveryOfDistinctMessages(t *testing.T) {
 	reset(t)
 	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond})
-	var seqs [5]uint64
-	for i := range seqs {
-		seqs[i] = Decide(1, 1, 2).Seq
+	var sends [5]Action
+	for i := range sends {
+		sends[i] = Decide(1, 1, 2)
 	}
-	Sent(1, 2, 1, seqs[0])
-	Sent(1, 2, 2, seqs[1])
-	Sent(1, 2, 3, seqs[2])
+	sends[0].Sent(1)
+	sends[1].Sent(2)
+	sends[2].Sent(3)
 	Received(1, 2, 1)
 	Received(1, 2, 2)
 	Received(1, 2, 1) // a duplicate of the first, received after the second
@@ -400,14 +400,14 @@ func TestReceivedCountsFirstDeliveryOfDistinctMessages(t *testing.T) {
 		t.Fatalf("Inversions(1, 2) = %d for distinct messages first received in send order, want 0", got)
 	}
 	// Registered out of order, as concurrent senders on one link may.
-	Sent(1, 2, 7, seqs[4])
-	Sent(1, 2, 7, seqs[3])
+	sends[4].Sent(7)
+	sends[3].Sent(7)
 	Received(1, 2, 7)
 	Received(1, 2, 7)
 	if got := Inversions(1, 2); got != 0 {
 		t.Fatalf("Inversions(1, 2) = %d for two equal messages, want 0", got)
 	}
-	Sent(1, 2, 0, 0) // a message without a send position is not tracked
+	Action{}.Sent(0) // a message without a send position is not tracked
 	Received(1, 2, 0)
 	if got := Inversions(1, 2); got != 0 {
 		t.Fatalf("Inversions(1, 2) = %d after an untracked message, want 0", got)
@@ -422,16 +422,60 @@ func TestReceivedDuplicateDoesNotStandInForLaterEqualMessage(t *testing.T) {
 	reset(t)
 	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond})
 	const keyA, keyB = 1, 2
-	a1, b2, a3 := Decide(1, 1, 2).Seq, Decide(1, 1, 2).Seq, Decide(1, 1, 2).Seq
-	Sent(1, 2, keyA, a1)
-	Sent(1, 2, keyB, b2)
-	Sent(1, 2, keyA, a3)
+	a1, b2, a3 := Decide(1, 1, 2), Decide(1, 1, 2), Decide(1, 1, 2)
+	a1.Sent(keyA)
+	b2.Sent(keyB)
+	a3.Sent(keyA)
 	Received(1, 2, keyA) // A1
 	Received(1, 2, keyA) // the duplicate of A1
 	Received(1, 2, keyB) // B2
 	Received(1, 2, keyA) // A3
 	if got := Inversions(1, 2); got != 0 {
 		t.Fatalf("Inversions(1, 2) = %d for A1, dup A1, B2, A3 received in send order, want 0", got)
+	}
+}
+
+// decision is a without its delivery observer: the part of an action a seed
+// fixes, comparable across plans.
+func decision(a Action) Action {
+	a.order = nil
+	return a
+}
+
+// TestSentBindsToDecidingObserver decides messages under one plan, reseeds the
+// link, and registers them only then: they belong to the run that numbered
+// them, so the reseeded run neither judges them nor counts their receptions.
+// The same holds for a plan reinstalled after it was cleared.
+func TestSentBindsToDecidingObserver(t *testing.T) {
+	reset(t)
+	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond})
+	old1, old2, old3 := Decide(1, 1, 2), Decide(1, 1, 2), Decide(1, 1, 2)
+	SetSeed(9)
+	fresh := Decide(1, 1, 2) // position 1 of the new run
+	fresh.Sent(100)
+	Received(1, 2, 100)
+	// Registered after the reseed, received after the new run's first
+	// message: had they joined the new run, old1 and old2 would be
+	// inversions below it.
+	old3.Sent(3)
+	old1.Sent(1)
+	old2.Sent(2)
+	Received(1, 2, 3)
+	Received(1, 2, 1)
+	Received(1, 2, 2)
+	if got := Inversions(1, 2); got != 0 {
+		t.Fatalf("Inversions(1, 2) = %d after messages decided before a reseed were registered and received, want 0", got)
+	}
+	// A plan cleared and installed again starts a new observer too.
+	SetLinkFaults(1, 2, LinkFaults{})
+	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond})
+	fresh.Sent(200)
+	next := Decide(1, 1, 2)
+	next.Sent(300)
+	Received(1, 2, 300)
+	Received(1, 2, 200)
+	if got := Inversions(1, 2); got != 0 {
+		t.Fatalf("Inversions(1, 2) = %d after a message of a cleared plan was received behind the new plan's, want 0", got)
 	}
 }
 
@@ -452,6 +496,31 @@ func TestPartitionedCountsOnlyCutDrops(t *testing.T) {
 	Decide(1, 1, 3)
 	if c := Injected(); c.Dropped != 3 || c.Partitioned != 2 || c.Lost != 1 {
 		t.Fatalf("after two drops by the cut Injected() = %+v, want 3 dropped, 2 partitioned and 1 lost", c)
+	}
+}
+
+// TestCutDroppedCountsPerEdge checks that CutDropped counts a partition's
+// drops on the edge they happened on, ignores random loss, and survives Heal.
+func TestCutDroppedCountsPerEdge(t *testing.T) {
+	reset(t)
+	base12, base21, base13 := CutDropped(1, 2), CutDropped(2, 1), CutDropped(1, 3)
+	SetLinkFaults(1, 3, LinkFaults{Loss: 1})
+	if a := Decide(1, 1, 3); !a.Drop {
+		t.Fatalf("a link with loss 1 delivered: %+v", a)
+	}
+	BlockLink(1, 2)
+	Decide(1, 1, 2)
+	Decide(1, 1, 2)
+	Decide(1, 2, 1) // the reverse edge is not blocked
+	Heal()
+	if got := CutDropped(1, 2) - base12; got != 2 {
+		t.Fatalf("CutDropped(1, 2) rose by %d, want 2", got)
+	}
+	if got := CutDropped(2, 1) - base21; got != 0 {
+		t.Fatalf("CutDropped(2, 1) rose by %d on an open edge, want 0", got)
+	}
+	if got := CutDropped(1, 3) - base13; got != 0 {
+		t.Fatalf("CutDropped(1, 3) rose by %d for random loss, want 0", got)
 	}
 }
 

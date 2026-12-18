@@ -43,10 +43,11 @@ func netFaultDecide(shardID, from, to uint64) netFaultAction {
 	return netfault.Decide(shardID, from, to)
 }
 
-// netFaultSent registers with the injector that the message it numbered seq
-// on the link from->to, keyed key by netFaultKey, is on its way, so the
-// receiver's report can be matched to its send position.
-func netFaultSent(from, to, key, seq uint64) { netfault.Sent(from, to, key, seq) }
+// netFaultSent registers with the injector that the message it decided
+// fault for, keyed key by netFaultKey, is on its way, with the observer of the
+// plan that numbered it, so the receiver's report can be matched to its send
+// position.
+func netFaultSent(fault netFaultAction, key uint64) { fault.Sent(key) }
 
 // netFaultReceived tells the injector the receiver of the link from->to took
 // a message keyed key, so it can count reordering as received.
