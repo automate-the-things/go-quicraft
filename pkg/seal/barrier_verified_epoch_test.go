@@ -17,7 +17,9 @@ package seal
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -871,5 +873,78 @@ func TestBarrier_SetSealedRootKey_SealedForgedEpochRaisesNoFloor(t *testing.T) {
 	}
 	if err := b.SetSealedRootKey(cloneSealedRootKey(genuine)); !errors.Is(err, ErrSealedEpochRollback) {
 		t.Fatalf("SetSealedRootKey(epoch 1) below the verified epoch 2 = %v, want ErrSealedEpochRollback", err)
+	}
+}
+
+// supersessionAuthenticated returns the "authenticated" attribute of the
+// supersession log record h captured, and whether there was one.
+func supersessionAuthenticated(h *recordingHandler) (authenticated, found bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, r := range h.records {
+		if r.Level != slog.LevelError || !strings.Contains(r.Message, "claimed by another loader") {
+			continue
+		}
+		r.Attrs(func(a slog.Attr) bool {
+			if a.Key == "authenticated" {
+				authenticated, found = a.Value.Bool(), true
+				return false
+			}
+			return true
+		})
+	}
+	return authenticated, found
+}
+
+// TestBarrier_SetSealedRootKey_SealedSupersessionLogsUnauthenticated covers
+// row L2b: a higher load generation handed to a SEALED barrier, which
+// consults no root key, supersedes it with a log that does not claim the
+// competing blob was authenticated; an unsealed barrier whose root key
+// verified the blob still logs authenticated=true.
+func TestBarrier_SetSealedRootKey_SealedSupersessionLogsUnauthenticated(t *testing.T) {
+	for _, sealFirst := range []bool{true, false} {
+		s := testStrategy(t)
+		blob := sealedBlobForVerifiedEpochTest(t, s)
+
+		b := MustNewBarrier(verifiedEpochCountingOffConfig(&verifiedEpochRecorder{}))
+		if err := b.SetSealedRootKey(blob); err != nil {
+			t.Fatalf("SetSealedRootKey failed: %v", err)
+		}
+		if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+			t.Fatalf("Unseal failed: %v", err)
+		}
+		claimed := cloneSealedRootKey(b.SealedRootKeyData())
+		if claimed.LoadGeneration == 0 {
+			t.Fatal("Unseal claimed no load generation; the fence would not be exercised")
+		}
+		claimed.LoadGeneration++
+		b.mu.Lock()
+		err := b.restampStateMACFromEnclaveLocked(context.Background(), claimed)
+		b.mu.Unlock()
+		if err != nil {
+			t.Fatalf("restamping the higher-generation blob failed: %v", err)
+		}
+		if sealFirst {
+			if err := b.Seal(); err != nil {
+				t.Fatalf("Seal failed: %v", err)
+			}
+		}
+
+		h := captureLogs(t)
+		var superseded *SupersededError
+		if err := b.SetSealedRootKey(claimed); !errors.As(err, &superseded) {
+			t.Fatalf("sealed=%v: SetSealedRootKey(higher generation) = %v, want *SupersededError", sealFirst, err)
+		}
+		if !b.IsSuperseded() {
+			t.Fatalf("sealed=%v: a higher generation did not supersede the barrier", sealFirst)
+		}
+		got, found := supersessionAuthenticated(h)
+		if !found {
+			t.Fatalf("sealed=%v: no supersession log record with an authenticated attribute", sealFirst)
+		}
+		if want := !sealFirst; got != want {
+			t.Fatalf("sealed=%v: supersession logged authenticated=%v, want %v", sealFirst, got, want)
+		}
+		s.Close()
 	}
 }
