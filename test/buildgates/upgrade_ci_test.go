@@ -446,7 +446,7 @@ func runsAfterFailedNeed(cond string) bool {
 }
 
 // splitTopLevel splits expr on op where op is outside parentheses and
-// outside '...' string literals (a quote inside one is written '').
+// outside '...' string literals (a quote inside one is doubled).
 func splitTopLevel(expr, op string) []string {
 	var parts []string
 	depth, start, inStr := 0, 0, false
