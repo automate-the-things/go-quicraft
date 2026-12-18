@@ -174,26 +174,60 @@ func (c *leaderEventsCluster) agreedLeader(ctx context.Context, t *testing.T, ac
 	t.Helper()
 	var leaderID, term uint64
 	awaitLeaderEvents(ctx, t, "replicas never agreed on a leader", func() (bool, string) {
-		leaderID, term = 0, 0
-		for i, h := range c.hosts {
-			id, tm, ready, err := h.LeaderIDAndTerm(leaderEventsShard)
-			if err != nil || !ready || id == 0 {
-				return false, fmt.Sprintf("replica %d: leader %d term %d ready %v err %v", i+1, id, tm, ready, err)
-			}
-			if i == 0 {
-				leaderID, term = id, tm
-				continue
-			}
-			if id != leaderID || tm != term {
-				return false, fmt.Sprintf("replica 1 leader %d term %d, replica %d leader %d term %d", leaderID, term, i+1, id, tm)
-			}
-		}
-		if !accept(leaderID, term) {
-			return false, fmt.Sprintf("agreed leader %d term %d not accepted", leaderID, term)
-		}
-		return true, ""
+		ok, detail, id, tm := c.agreement(accept)
+		leaderID, term = id, tm
+		return ok, detail
 	})
 	return leaderID, term
+}
+
+// agreement reports whether every replica names the same ready leader at
+// the same term and accept takes it, with a detail of the first mismatch.
+func (c *leaderEventsCluster) agreement(accept func(id, term uint64) bool) (bool, string, uint64, uint64) {
+	var leaderID, term uint64
+	for i, h := range c.hosts {
+		id, tm, ready, err := h.LeaderIDAndTerm(leaderEventsShard)
+		if err != nil || !ready || id == 0 {
+			return false, fmt.Sprintf("replica %d: leader %d term %d ready %v err %v", i+1, id, tm, ready, err), 0, 0
+		}
+		if i == 0 {
+			leaderID, term = id, tm
+			continue
+		}
+		if id != leaderID || tm != term {
+			return false, fmt.Sprintf("replica 1 leader %d term %d, replica %d leader %d term %d", leaderID, term, i+1, id, tm), 0, 0
+		}
+	}
+	if !accept(leaderID, term) {
+		return false, fmt.Sprintf("agreed leader %d term %d not accepted", leaderID, term), 0, 0
+	}
+	return true, "", leaderID, term
+}
+
+// tryAgreedLeader waits until ctx ends for an agreed leader accept takes;
+// ok is false when ctx ended first.
+func (c *leaderEventsCluster) tryAgreedLeader(ctx context.Context, accept func(id, term uint64) bool) (leaderID, term uint64, ok bool) {
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if ok, _, leaderID, term = c.agreement(accept); ok {
+			return leaderID, term, true
+		}
+		select {
+		case <-ctx.Done():
+			return 0, 0, false
+		case <-tick.C:
+		}
+	}
+}
+
+// logReplicas logs each replica's leader, term and ready state.
+func (c *leaderEventsCluster) logReplicas(t *testing.T, what string) {
+	t.Helper()
+	for i, h := range c.hosts {
+		id, tm, ready, err := h.LeaderIDAndTerm(leaderEventsShard)
+		t.Logf("%s: replica %d: leader %d term %d ready %v err %v", what, i+1, id, tm, ready, err)
+	}
 }
 
 // awaitLastUpdate waits until every Host's most recent OnLeaderUpdated
@@ -255,15 +289,24 @@ func TestLeaderChangeEvents_TransferFiresDocumentedEvents(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RequestLeaderTransfer from %d to %d at term %d: %v", leaderID, target, fromTerm, err)
 		}
-		var newLeader uint64
-		newLeader, newTerm = c.agreedLeader(ctx, t, func(_, tm uint64) bool { return tm > fromTerm })
-		if newLeader == target {
+		// Agreement is bounded per attempt, so one attempt that loses it
+		// cannot spend the whole budget: a timed-out attempt is treated as
+		// superseded and the leader the replicas agree on next is re-read.
+		actx, acancel := context.WithTimeout(ctx, 20*et)
+		newLeader, nt, agreed := c.tryAgreedLeader(actx, func(_, tm uint64) bool { return tm > fromTerm })
+		acancel()
+		if !agreed {
+			c.logReplicas(t, fmt.Sprintf("transfer to %d from leader %d at term %d: no agreement within %v", target, leaderID, fromTerm, 20*et))
+			newLeader, nt = c.agreedLeader(ctx, t, func(_, _ uint64) bool { return true })
+		}
+		newTerm = nt
+		if newLeader == target && newTerm > fromTerm {
 			break
 		}
 		if attempt == attempts {
-			t.Fatalf("transfer to %d: superseded by an election %d times (last: leader %d term %d)", target, attempts, newLeader, newTerm)
+			t.Fatalf("transfer to %d: superseded or unagreed %d times (last: leader %d term %d)", target, attempts, newLeader, newTerm)
 		}
-		t.Logf("transfer to %d: an election superseded the request to leader %d at term %d (now leader %d term %d); retrying",
+		t.Logf("transfer to %d: the request to leader %d at term %d did not land (now leader %d term %d); retrying",
 			target, leaderID, fromTerm, newLeader, newTerm)
 		leaderID, fromTerm = newLeader, newTerm
 		c.awaitLastUpdate(ctx, t, leaderID, func(tm uint64) bool { return tm == fromTerm })
