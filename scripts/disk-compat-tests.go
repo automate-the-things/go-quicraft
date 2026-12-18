@@ -13,7 +13,9 @@
 // function literal) hold <kept-file-name> inside a string literal (a comment
 // does not count) and call a function or method the package declares in a
 // non-test file (the production reader the kept bytes are fed through), and
-// that starts no subtest of its own. A test that starts subtests passes when
+// that can start no subtest of its own (no Run call, no helper of the package
+// that can start one, and no call of another package handed a t but the
+// shared fixture loader's). A test that starts subtests passes when
 // they skip, so only a leaf can prove the decode ran: the kept bytes fed
 // through a table into subtests with computed names are found by no test.
 // The gate then runs exactly those tests and requires each one's own PASS
@@ -95,12 +97,13 @@ func compatTests(dir, kept string) ([]string, error) {
 			if !ok || fn.Recv != nil || fn.Body == nil || !isTestName(fn.Name.Name) {
 				continue
 			}
-			found, err := decodingTests(fn.Name.Name, nil, fn.Body, kept, production)
+			sc := newTestScope(fn, starters, golden)
+			found, err := decodingTests(fn.Name.Name, nil, fn.Body, kept, production, sc)
 			if err != nil {
 				return nil, err
 			}
 			if len(found) > 0 {
-				counts, open := reportedNames(fn, newTestScope(fn, starters, golden))
+				counts, open := reportedNames(fn, sc)
 				for _, d := range found {
 					if why := ambiguousName(d.chain, counts, open); why != "" {
 						return nil, fmt.Errorf("%s, which reads %s, %s: go test may report another test under that name", d.full(), kept, why)
@@ -142,7 +145,7 @@ type decodingTest struct {
 // full returns the full name go test reports the decoding test under.
 func (d decodingTest) full() string { return d.chain[len(d.chain)-1] }
 
-func decodingTests(name string, above []string, body *ast.BlockStmt, kept string, production map[string]bool) ([]decodingTest, error) {
+func decodingTests(name string, above []string, body *ast.BlockStmt, kept string, production map[string]bool, sc testScope) ([]decodingTest, error) {
 	chain := append(slices.Clip(above), name)
 	var names []decodingTest
 	var walkErr error
@@ -167,7 +170,7 @@ func decodingTests(name string, above []string, body *ast.BlockStmt, kept string
 				fn, okFn := n.Args[1].(*ast.FuncLit)
 				if okName && okFn {
 					full := name + "/" + subtestName(sub)
-					found, err := decodingTests(full, chain, fn.Body, kept, production)
+					found, err := decodingTests(full, chain, fn.Body, kept, production, sc)
 					if err != nil {
 						walkErr = err
 						return false
@@ -186,7 +189,7 @@ func decodingTests(name string, above []string, body *ast.BlockStmt, kept string
 	if walkErr != nil {
 		return nil, walkErr
 	}
-	if namesKept && callsProduction && !startsSubtest {
+	if namesKept && callsProduction && !startsSubtest && !sc.mayStartSubtest(body) {
 		names = append(names, decodingTest{chain: chain})
 	}
 	return names, nil
@@ -574,6 +577,27 @@ func (sc testScope) handsTOff(call *ast.CallExpr) bool {
 		return false
 	}
 	return handsT(call, sc.tNames) && !fixtureCall(call, sc.golden)
+}
+
+// mayStartSubtest reports whether body, function literals included, can start
+// a subtest of the test it is the body of in any way reportedNames opens a
+// test name for: a Run call, the name of a helper of the package that can
+// start a subtest (called or handed on as a value), or a call handed a
+// *testing.T whose function is not declared in the package. Such a test is
+// not a leaf: it passes when a subtest it starts that decodes the kept bytes
+// skips.
+func (sc testScope) mayStartSubtest(body ast.Node) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.CallExpr:
+			found = found || isRunCall(n) || sc.handsTOff(n)
+		case *ast.Ident:
+			found = found || sc.starters[n.Name]
+		}
+		return !found
+	})
+	return found
 }
 
 // goldenImports returns the names f imports the project's shared fixture

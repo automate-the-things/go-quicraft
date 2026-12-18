@@ -404,6 +404,36 @@ func TestDecodesPrevious(t *testing.T) {
 	})
 }
 `
+	// helperSubtestSkipsKept names the kept file and calls Decode in the
+	// test itself, but hands the kept bytes to a helper that decodes them in
+	// a subtest that skips, so the test passes without the decode.
+	helperSubtestSkipsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func checkOld(t *testing.T, b []byte) {
+	t.Run("old", func(t *testing.T) {
+		t.Skip("later")
+		if _, err := Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	checkOld(t, b)
+}
+`
 	// goldenLoaderReadsKept decodes the kept bytes in a literally named
 	// subtest that loads them through the shared fixture loader
 	// pkg/internal/golden, which is handed the subtest's t.
@@ -948,6 +978,9 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}},
 		{"decode subtest skipped behind a passing subtest started on an outer t under a computed name fails", func(r *diskGateRepo) {
 			r.write("pkg/proto/golden_previous_test.go", computedShadowsKept)
+		}},
+		{"decode subtest a helper starts skipped under a parent that names the kept copy fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", helperSubtestSkipsKept)
 		}},
 		{"kept copy rewritten fails", func(r *diskGateRepo) {
 			r.write(diskGateKept, "new bytes\x00\x09")
