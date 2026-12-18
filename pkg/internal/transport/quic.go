@@ -122,11 +122,14 @@ type streamKey struct {
 	idx    uint64
 }
 
-// sendQueue is a per-target async send queue with a priority heartbeat channel (hbCh); closed tells a producer the worker exited, so it re-enqueues once on a fresh queue.
+// sendQueue is a per-target async send queue with a priority heartbeat
+// channel (hbCh). closed is set only under sendQueuesMu (write), by
+// retirement or the idle prune. A producer checks it and sends under the read
+// lock, so a message enters exactly one queue (see tryEnqueue).
 type sendQueue struct {
 	ch     chan proto.Message
 	hbCh   chan proto.Message // high-priority heartbeat channel
-	closed atomic.Bool        // set by worker before idle-prune delete+return
+	closed atomic.Bool        // set under sendQueuesMu (write) by retirement or idle prune
 }
 
 // QUICTransport provides QUIC-based message delivery for the Raft engine.
@@ -1740,10 +1743,10 @@ func (t *QUICTransport) getOrCreateSendQueue(target string) *sendQueue {
 }
 
 // retireSendQueue removes the per-target send queue for target, following the
-// worker's own prune protocol exactly: mark the queue closed and delete the map
-// entry under sendQueuesMu, so a producer that already holds this *sendQueue
-// observes closed=true after its channel send and re-enqueues into a fresh
-// queue instead of orphaning the message.
+// worker's own prune protocol: mark the queue closed and delete the map entry
+// under sendQueuesMu (write). A producer checks closed and sends under the read
+// lock (tryEnqueue), so it either sent before the retirement or finds the queue
+// closed and takes a fresh one. A message is never sent to a retired queue.
 //
 // The worker goroutine is NOT stopped here — its channels may still hold
 // messages, and closing a channel a producer may be sending on would panic. It
@@ -1880,12 +1883,12 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 				resetIdleTimer()
 				continue
 			}
-			// Mark the queue closed before removing it from the map so a
-			// producer that already holds this *sendQueue and enqueues after
-			// the delete observes closed=true and re-enqueues into a fresh
-			// queue. Both the flag set and the map delete happen under
-			// sendQueuesMu, and the producer's closed-check runs after its
-			// channel send, establishing the happens-before edge.
+			// Mark the queue closed under the write lock, and only now that
+			// both channels are empty. A producer checks closed and sends
+			// under the read lock (tryEnqueue), so no message can enter this
+			// queue after the check above. A producer that already holds this
+			// *sendQueue finds it closed and takes a fresh queue. A message
+			// enters exactly one queue, and that queue's worker drains it.
 			//
 			// Delete only while the map still points at OUR queue: an explicit
 			// retirement (retireSendQueue, on a committed member removal) may

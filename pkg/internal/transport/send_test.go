@@ -329,8 +329,9 @@ func TestSendQueueIdlePruneRemovesQueue(t *testing.T) {
 // TestEnqueueToTarget_PruneThenEnqueueReEnqueues verifies the fix for the
 // send-queue idle-prune race: if the worker marks a queue closed and removes
 // it from the map after a producer has obtained the *sendQueue pointer, a
-// subsequent enqueue must not be orphaned. enqueueToTarget observes the closed
-// flag, re-acquires a fresh queue, and re-enqueues so the message is not lost.
+// subsequent enqueue must not be orphaned. enqueueToTarget checks the closed
+// flag under the read lock before it sends, finds the queue closed, and sends
+// to a fresh queue instead, so the message is not lost.
 func TestEnqueueToTarget_PruneThenEnqueueReEnqueues(t *testing.T) {
 	handler := newTestHandler()
 	reg := registry.NewRegistry()

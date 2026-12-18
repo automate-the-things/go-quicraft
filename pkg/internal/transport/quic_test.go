@@ -2627,6 +2627,8 @@ func TestNetFaultSnapshotStream_KeepsItsIdentityAcrossAMark(t *testing.T) {
 	resume := make(chan struct{})
 	sent := make(chan error, 1)
 	meta := SnapshotHeader{ShardID: 1, ReplicaID: replica, Index: 200, Term: 10, ChunkCount: 3}
+	// The first stream gets an identity above before and at or below the mark.
+	before := netfault.SnapshotMark()
 	go func() {
 		sent <- t1.SendSnapshotStreaming(meta, netFaultSnapshotChunks(200, 3, func() {
 			close(opened)
@@ -2639,11 +2641,25 @@ func TestNetFaultSnapshotStream_KeepsItsIdentityAcrossAMark(t *testing.T) {
 		t.Fatal("the snapshot stream never opened")
 	}
 	mark := netfault.SnapshotMark()
+	if mark <= before {
+		t.Fatal("the stream opened before the mark was never named")
+	}
 	close(resume)
 	if err := <-sent; err != nil {
 		t.Fatalf("SendSnapshotStreaming (opened before the mark) failed: %v", err)
 	}
 	handler2.waitSnapshot(t, 10*time.Second)
+	// The receiver reports the stream after HandleSnapshot returns, so
+	// waitSnapshot can return first. Wait until the report is recorded:
+	// it shows as a delivery after before. Only then is the check against
+	// the mark meaningful.
+	deadline := time.Now().Add(10 * time.Second)
+	for !netfault.SnapshotDeliveredAfter(replica, before) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !netfault.SnapshotDeliveredAfter(replica, before) {
+		t.Fatal("the stream opened before the mark was never reported as delivered")
+	}
 	if netfault.SnapshotDeliveredAfter(replica, mark) {
 		t.Fatal("a stream opened before the mark and completed after it counted as delivered after the mark")
 	}
@@ -2653,7 +2669,7 @@ func TestNetFaultSnapshotStream_KeepsItsIdentityAcrossAMark(t *testing.T) {
 		t.Fatalf("SendSnapshotStreaming (opened after the mark) failed: %v", err)
 	}
 	handler2.waitSnapshot(t, 10*time.Second)
-	deadline := time.Now().Add(10 * time.Second)
+	deadline = time.Now().Add(10 * time.Second)
 	for !netfault.SnapshotDeliveredAfter(replica, mark) && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
