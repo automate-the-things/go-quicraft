@@ -216,16 +216,36 @@ anything encrypted under the discarded one is unreadable.
 
 ```go
 // One barrier for every shard on this host (the usual case):
-host, _ := quicraft.NewHost(cfg, quicraft.WithBarrier(barrier))
+host, err := quicraft.NewHost(cfg, quicraft.WithBarrier(barrier))
+if err != nil {
+    return err
+}
 
-// Per-shard barriers, for per-tenant snapshot keys (and log keys on a multiplexing LogDB):
-host, _ := quicraft.NewHost(cfg, quicraft.WithShardBarriers(func(shardID uint64) quicraft.Barrier {
-    if b, ok := barriers[shardID]; ok {
-        return b
-    }
-    return nil // the host-wide route: WithBarrier, or plaintext under WithoutEncryption
-}))
+// Per-shard barriers, for per-tenant snapshot keys. The default write-ahead log
+// keeps one key, so the host-wide barrier goes alongside the resolver and
+// encrypts every shard's log records:
+host, err := quicraft.NewHost(cfg,
+    quicraft.WithBarrier(barrier),
+    quicraft.WithShardBarriers(func(shardID uint64) quicraft.Barrier {
+        if b, ok := barriers[shardID]; ok {
+            return b
+        }
+        return nil // the host-wide route: the WithBarrier barrier
+    }),
+)
+if err != nil {
+    return err // ErrShardBarriersPlaintextWAL without WithBarrier on the default write-ahead log
+}
 ```
+
+Per-tenant log keys as well need a multiplexing LogDB that keeps a log per
+barrier, supplied through `WithLogDB`; `WithBarrier` is then optional. Check
+the error `NewHost` returns in every case: with `WithShardBarriers` alone over
+the default write-ahead log it returns `ErrShardBarriersPlaintextWAL` and a nil
+host before any shard starts. Both outcomes are pinned by
+`TestNewHost_ShardBarriersWithoutHostBarrierRefused` and
+`TestNewHost_ShardBarriersWithHostBarrierAccepted` in
+`pkg/host_shard_barrier_test.go`.
 
 `WithShardBarriers` is independent of the host-wide choice. A shard with its own
 barrier has its snapshots written under it, encrypted only when that barrier's
