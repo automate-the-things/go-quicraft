@@ -321,7 +321,12 @@ Procedure:
    finished applying and can no longer move past. A stationary
    `ShardInfo.LastApplied` alone is not that boundary: committed entries can
    wait in the apply pipeline for longer than several election timeouts and
-   apply after the last check, up to `StopShard`.
+   apply after the last check, up to `StopShard`. Nor is a `DiagRaftState`
+   copy on its own: it carries no publication time, and a step worker held
+   in synchronous work (a metrics callback, say) keeps returning its last
+   copy while a message that raises the commit index waits in its inbox.
+   Snapshots run on the snapshot pool, not the step worker, so a successful
+   `SyncRequestSnapshot` or `ExportSnapshot` shows nothing about it either.
    1. **Isolate the exporter.** A peer can tell the exporter of a higher
       commit index, so the exporter must stop hearing from every other
       survivor before step 2.2 starts. `StopShard` on a peer is not enough:
@@ -334,12 +339,26 @@ Procedure:
       up instead gets its traffic to the exporter's Raft address blocked at
       the network, after `StopShard` on this shard. Start step 2.2 only after
       every `Close` has returned, or the block is in place. Messages the
-      exporter received before that are stepped within the quiet window of
-      2.2, and any change they make starts the window again. Nothing then
-      commits on the exporter: it has no quorum and hears from nobody. Until
-      step 6 removes data, a stopped survivor may still be started again
-      under its old replica ID if the procedure is abandoned.
-   2. **Wait for the apply pipeline to drain.** Read `DiagRaftState(7)`,
+      exporter received before that are handled by the fence of 2.2.
+      Nothing then commits on the exporter: it has no quorum and hears from
+      nobody. Until step 6 removes data, a closed survivor may still be
+      started again under its old replica ID if the procedure is abandoned.
+   2. **Fence the step worker: restart the exporter's shard.** `StopShard(7)`
+      on the exporter, then `StartShard` under its old replica ID with its
+      old member list and `cfg`, on the same host. `StopShard` returns only
+      once the step worker has let go of the shard, so a worker held in
+      synchronous work holds the stop, and the procedure, with it. The new
+      incarnation recovers its commit index from LogDB, and its
+      `DiagRaftState` reads `Committed` 0 until its own step worker first
+      publishes, so every non-zero copy read from here on was published by
+      the new incarnation. With every peer cut off in 2.1, nothing can raise
+      that commit index again, so a copy whose `Processed` has reached its
+      `Committed` cannot fall behind the replica. The boundary is then the
+      commit index the replica recorded durably: an entry it had learned was
+      committed but not yet recorded when it stopped, like an entry it never
+      learned was committed, is not in the artifact, and step 6 loses it. If
+      `StopShard` does not return, there is no boundary (see below).
+   3. **Wait for the apply pipeline to drain.** Read `DiagRaftState(7)`,
       `DiagShardGates(7)` and `ShardInfo(7)` until `Committed`, `Processed`
       (the highest index handed to the apply pipeline) and `LastApplied` are
       one value, `ApplyInFlight` is 0, and all of it holds across reads
@@ -363,9 +382,13 @@ Procedure:
         `host.IsSealed()` reports the host barrier alone and says nothing
         about a shard barrier. Unseal first.
 
-      These conditions are how a read knows its `DiagRaftState` copy is
-      fresh: no call reports when the copy was published, and a shard
-      publishes only while it is ticked. A failed shard stops publishing, so
+      These conditions, with the fence of 2.2, are how a read knows its
+      `DiagRaftState` copy is fresh: no call reports when the copy was
+      published, and a shard publishes only while it is ticked and its step
+      worker is free. The fence rules out a copy older than the restart; the
+      conditions rule out a shard that stopped publishing since. Without the
+      fence, the conditions alone can accept a stale copy from a stalled
+      worker. A failed shard stops publishing, so
       its last copy can predate an entry that committed and then failed to
       apply; `LastApplied` stays below that entry, `ApplyInFlight` returns
       to 0, and the frozen `Committed` and `Processed` can agree with
@@ -387,13 +410,15 @@ Procedure:
       commit worker retries the refused write. It retries at once when the
       barrier signals the unseal, and within one second when it does not.
       So the quiet window starts only after the barrier first reads
-      unsealed, and spans several election timeouts and never less than a
-      few seconds. Keep the barrier unsealed from the start of 2.2 until the
-      exporter stops in step 6. If it is sealed at any point of that span,
+      unsealed, and spans several election timeouts of the shard's
+      configured timing (`ElectionRTT` ticks of `RTTMillisecond`), measured
+      from the first read to the last, and never less than a few seconds.
+      Keep the barrier unsealed from the start of 2.3 until the exporter
+      stops in 2.7. If it is sealed at any point of that span,
       or the host logs `log write refused: barrier sealed; shard held until
       unseal` for shard 7, the reads give no boundary: discard `B` and any
       artifact, unseal, and start again from 2.2.
-   3. Take a snapshot (a snapshot is local and needs no quorum) and **wait for
+   4. Take a snapshot (a snapshot is local and needs no quorum) and **wait for
       it to finish**: `RequestSnapshot` is asynchronous, and an export started
       while its save is still running succeeds with the older snapshot already
       recorded. Use `SyncRequestSnapshot`, and retry it on
@@ -401,25 +426,26 @@ Procedure:
       returns `(0, nil)` when a snapshot already recorded covers the applied
       index and there is nothing to save: that is success, the export ships
       the recorded snapshot, and asking again returns `(0, nil)` again.
-   4. Export, then repeat the drain check of 2.2, its `ShardError`, `Paused`
+   5. Export, then repeat the drain check of 2.3, its `ShardError`, `Paused`
       and barrier conditions included: if `Committed`, `Processed` or
       `LastApplied` is no longer `B`, `ApplyInFlight` is not 0, the shard
-      reads `ShardError`, or its barrier was sealed at any point since 2.2
+      reads `ShardError`, or its barrier was sealed at any point since 2.3
       started, discard the artifact and start over from 2.2.
-   5. **Read the artifact's index from its header** and require it to be at
+   6. **Read the artifact's index from its header** and require it to be at
       least `B`. The header is laid out in `docs/snapshots/architecture.md`
       ("The portable export artifact"): an 8-byte magic, a `u32` version,
       then `Index` as a little-endian `u64` at bytes 12 to 19. Neither the
       index `SyncRequestSnapshot` returned (0 when it saved nothing) nor any
       `ShardInfo` read stands in for it.
-   6. Stop the exporter (`StopShard`). Isolated and drained, it has nothing
-      left to commit or apply between the check of 2.4 and the stop.
+   7. Stop the exporter (`StopShard`). Isolated, fenced and drained, it has
+      nothing left to commit or apply between the check of 2.5 and the stop.
 
    Step 5 checks the artifact's header index against `B` again on the
    importing host before step 6 removes anything.
 
    **When no boundary can be established, keep every survivor's data.** If
-   the exporter reads `ShardError`, never drains, was held on a sealed
+   the fence's `StopShard` or `StartShard` does not complete, the exporter
+   reads `ShardError`, never drains, was held on a sealed
    write while step 2 ran, or no artifact's header
    index reaches `B`, stop the procedure: discard the artifact, import
    nothing, run no `SyncRemoveData` and start no survivor under a new
@@ -429,6 +455,14 @@ Procedure:
    its old replica ID) and begin again from step 1.
 
    ```go
+   // The fence of 2.2: a stopped shard's step worker has let go of it, and
+   // the restarted incarnation publishes its own diagnostics.
+   if err := host.StopShard(7); err != nil {
+       return err
+   }
+   if err := host.StartShard(oldMembers, false, create, cfg); err != nil {
+       return err
+   }
    // drainedBoundary reads DiagRaftState(7), DiagShardGates(7) and
    // ShardInfo(7) until Committed == Processed == LastApplied with no apply
    // in flight, the shard neither failed nor paused and its barrier unsealed,
@@ -489,8 +523,9 @@ Procedure:
    }
    ```
 
-3. **Stop every surviving replica** (the others stopped in 2.1, the exporter
-   in 2.6), and do not start any of them again under its old replica ID.
+3. **Stop every surviving replica** (the others closed in 2.1, the exporter
+   stopped in 2.7), and do not start any of them again under its old replica
+   ID.
 4. **Import on another host as the only member.** Pick a host holding no data
    for the shard and a replica ID the shard has never used. Start the shard there
    once with that replica as its only member, so the host records it, and stop
@@ -515,7 +550,7 @@ Procedure:
 
 5. **Check the artifact, start it and check the data.** Before anything is
    removed, read the index recorded in the header of the artifact this host
-   imported (`artifactIndex`, step 2.5) and confirm it covers the boundary `B`
+   imported (`artifactIndex`, step 2.6) and confirm it covers the boundary `B`
    from step 2. If it is below `B`, stop: the artifact lacks committed writes,
    and no survivor's data may be removed. Do not infer the index from the
    started replica: `LastApplied` advances on its own while leadership is
@@ -551,7 +586,11 @@ Procedure:
    ```
 
 `TestE2E_QuorumLossRunbook` (`test/integration/e2e`) walks these steps on a
-five-replica shard left with one survivor and with two.
+five-replica shard left with one survivor and with two, and with the exporter's
+apply held open or its step worker stalled across the quorum loss.
+`TestE2E_QuorumLossRunbook_DrainCheckRefusals` freezes a replica's diagnostics
+at a stale boundary by pausing it, sealing its barrier or failing its state
+machine, and checks that the drain check of 2.3 refuses each.
 
 To verify, `ShardInfo.Replicas` on the leader reports each remote member's `Role`
 (`voter`, `observer`, `witness`), `Match`, `Next`, `State` (`probe`, `replicate`, `snapshot`), `Paused`, `Active` and
