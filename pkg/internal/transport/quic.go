@@ -22,6 +22,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"log/slog"
+	"math"
 	"net"
 	"runtime/debug"
 	"sync"
@@ -139,9 +140,13 @@ type sendQueue struct {
 //
 // QUICTransport is safe for concurrent use by multiple goroutines.
 type QUICTransport struct {
-	cfg     Config
-	handler MessageHandler
-	reg     *registry.Registry
+	// netFault follows every copy the fault injector identified from its
+	// send queue to the frame that writes it (integration builds only; nil
+	// in a normal build).
+	netFault *netFaultTracker
+	cfg      Config
+	handler  MessageHandler
+	reg      *registry.Registry
 	// tlsState is the current certificate, CA pool and derived
 	// verification state, swapped whole by ReloadMTLS. Every new handshake
 	// reads it (listenerTLS, dial), so a reload reaches the next handshake
@@ -644,6 +649,9 @@ func NewQUICTransport(
 			},
 		},
 	}
+	if netFaultEnabled {
+		t.netFault = newNetFaultTracker()
+	}
 
 	t.tlsState.Store(pair)
 
@@ -1090,9 +1098,9 @@ func (t *QUICTransport) Send(msgs []proto.Message) {
 		// registers as held) is put on a timer by netFaultDeliver with no
 		// exit in between, and a drop is silent: the connection stays up and
 		// no error is reported, exactly as a lossy or partitioned network
-		// behaves. A message the plan numbered is registered under its
-		// content key, so the receiver's report places it in send order;
-		// heartbeats travel a priority queue and are not tracked. In a
+		// behaves. A message the plan identified is registered under that
+		// identity, which travels with it to the receiver's report;
+		// heartbeats travel a priority queue and are not judged. In a
 		// normal build netFaultEnabled is a false constant and this whole
 		// branch is compiled away.
 		var fault netFaultAction
@@ -1101,11 +1109,11 @@ func (t *QUICTransport) Send(msgs []proto.Message) {
 			if fault.Drop {
 				continue
 			}
-			if fault.Seq != 0 && !isHeartbeatMessage(msg.Type) {
-				netFaultSent(msg.From, msg.To, netFaultKey(&msg), fault.Seq)
+			if fault.ID != 0 && !isHeartbeatMessage(msg.Type) {
+				netFaultSend(msg.From, msg.To, fault.ID, fault.Gen, fault.Seq)
 			}
 		}
-		if netFaultEnabled && (fault.Delay > 0 || fault.Duplicates > 0) {
+		if netFaultEnabled && fault.ID != 0 {
 			if !t.netFaultDeliver(addr, msg, fault, debugOn) {
 				return // transport stopped
 			}
@@ -1154,60 +1162,305 @@ func copyMessageRefs(msg *proto.Message) {
 // copy is deep-copied again, so the copies share nothing. A delayed copy is
 // enqueued from a timer, never by blocking Send, which runs on the step
 // worker; it is discarded if the transport has stopped by then. Delays drawn
-// per message are what reorder messages on one link. enqueueToTarget is safe
-// from a timer goroutine: it never blocks, re-checks the stopped flag under
-// the send-queue lock, and send-queue channels are never closed. It returns
-// false only when the transport stopped before an immediate enqueue. The
-// injector registered every delayed copy as held when it decided it; each
-// one is settled when its timer fires, whatever then becomes of it, so a test
-// can wait until no copy decided under a fault plan is still on a timer.
+// per message are what reorder messages on one link. enqueue is safe from a
+// timer goroutine: it never blocks, re-checks the stopped flag under the
+// send-queue lock, and send-queue channels are never closed. It returns false
+// only when the transport stopped before an immediate enqueue. The injector
+// registered every copy as held when it decided it; each copy is released
+// once it is written or discarded (netFaultEnqueue), so a test can wait until
+// no copy decided under a fault plan is still on a timer, in a send queue or
+// in flight.
 func (t *QUICTransport) netFaultDeliver(addr string, msg proto.Message, fault netFaultAction, debugOn bool) bool {
-	for c := 0; c <= fault.Duplicates; c++ {
+	c := netFaultCopy{id: fault.ID, gen: fault.Gen}
+	running := true
+	for i := 0; i <= fault.Duplicates; i++ {
 		m := msg
-		if c > 0 {
+		if i > 0 {
 			copyMessageRefs(&m)
 		}
 		if fault.Delay <= 0 {
-			if !t.enqueueToTarget(addr, m, debugOn) {
-				return false
+			// Every copy goes through netFaultEnqueue even once the
+			// transport stopped, so each one is released.
+			if !t.netFaultEnqueue(addr, m, c, debugOn) {
+				running = false
 			}
 			continue
 		}
 		time.AfterFunc(fault.Delay, func() {
-			defer netFaultSettleCopy()
 			if t.stopped.Load() {
+				netFaultDiscard(c)
 				return
 			}
-			t.enqueueToTarget(addr, m, debugOn)
+			t.netFaultEnqueue(addr, m, c, debugOn)
 		})
 	}
-	return true
+	return running
 }
 
-// netFaultSettleCopy is how netFaultDeliver settles a held copy:
-// netFaultSettle, which a test replaces to count the settles.
-var netFaultSettleCopy = netFaultSettle
+// netFaultEnqueue enqueues one copy of a message for addr. With a tracker
+// the copy is released when its send queue's worker has written or discarded
+// it; without one (a transport the test built by hand) it is released at
+// once, as nothing follows it further.
+func (t *QUICTransport) netFaultEnqueue(addr string, m proto.Message, c netFaultCopy, debugOn bool) bool {
+	if t.netFault != nil {
+		return t.netFault.queue(t, addr, m, c, debugOn)
+	}
+	running, _ := t.enqueue(addr, m, debugOn)
+	netFaultDiscard(c)
+	return running
+}
+
+// netFaultDiscard releases a copy the injector registered as held; a copy it
+// did not identify (a send outside any plan) was never held.
+func netFaultDiscard(c netFaultCopy) {
+	if c.id != 0 {
+		netFaultReleaseCopy()
+	}
+}
+
+// netFaultCopy is the identity the injector gave one send: id names the
+// send, gen the plan generation it was decided under. The zero value is a
+// send outside any plan, which is not judged and not held.
+type netFaultCopy struct {
+	id, gen uint64
+}
+
+// netFaultTracker follows each queued message's identity from its send queue
+// to the frame that writes it, since a send queue carries bare messages. It
+// pairs them by content key in queue order: every message enqueued to a
+// target in an integration build registers here, identified or not, under
+// the same lock as the enqueue, so equal messages pair with their own
+// identities in the order the queue holds them.
+type netFaultTracker struct {
+	mu sync.Mutex
+	// queued holds, per target and content key, the identities of messages
+	// waiting in the target's send queue, in queue order.
+	queued map[string]map[uint64][]netFaultCopy
+	// taken holds, per target, the identities of the batch its worker is
+	// writing, until the write returns.
+	taken map[string]map[uint64][]netFaultCopy
+	// written counts, per target, the held copies of the batch in flight
+	// that a frame already carried.
+	written map[string]int
+}
+
+func newNetFaultTracker() *netFaultTracker {
+	return &netFaultTracker{
+		queued:  make(map[string]map[uint64][]netFaultCopy),
+		taken:   make(map[string]map[uint64][]netFaultCopy),
+		written: make(map[string]int),
+	}
+}
+
+// queue enqueues m for addr and registers its identity c; a copy that did
+// not enter a queue (stopped transport, full queue) is released at once.
+func (nf *netFaultTracker) queue(t *QUICTransport, addr string, m proto.Message, c netFaultCopy, debugOn bool) bool {
+	nf.mu.Lock()
+	running, queued := t.enqueue(addr, m, debugOn)
+	if queued {
+		byKey := nf.queued[addr]
+		if byKey == nil {
+			byKey = make(map[uint64][]netFaultCopy)
+			nf.queued[addr] = byKey
+		}
+		k := netFaultKey(&m)
+		byKey[k] = append(byKey[k], c)
+	}
+	nf.mu.Unlock()
+	if !queued {
+		netFaultDiscard(c)
+	}
+	return running
+}
+
+// take moves the identities of batch, which target's worker just took from
+// its queue, from queued to taken.
+func (nf *netFaultTracker) take(target string, batch []proto.Message) {
+	nf.mu.Lock()
+	defer nf.mu.Unlock()
+	byKey := nf.queued[target]
+	for i := range batch {
+		k := netFaultKey(&batch[i])
+		fifo := byKey[k]
+		if len(fifo) == 0 {
+			continue
+		}
+		if len(fifo) == 1 {
+			delete(byKey, k)
+		} else {
+			byKey[k] = fifo[1:]
+		}
+		took := nf.taken[target]
+		if took == nil {
+			took = make(map[uint64][]netFaultCopy)
+			nf.taken[target] = took
+		}
+		took[k] = append(took[k], fifo[0])
+	}
+	if len(byKey) == 0 {
+		delete(nf.queued, target)
+	}
+}
+
+// carry returns msgs followed by a carrier of their identities, popped from
+// taken in order, for a frame to target.
+func (nf *netFaultTracker) carry(target string, msgs []proto.Message) []proto.Message {
+	nf.mu.Lock()
+	copies := make([]netFaultCopy, len(msgs))
+	took := nf.taken[target]
+	for i := range msgs {
+		k := netFaultKey(&msgs[i])
+		if fifo := took[k]; len(fifo) > 0 {
+			copies[i] = fifo[0]
+			took[k] = fifo[1:]
+			if copies[i].id != 0 {
+				nf.written[target]++
+			}
+		}
+	}
+	nf.mu.Unlock()
+	reqs := make([]proto.Message, len(msgs), len(msgs)+1)
+	copy(reqs, msgs)
+	return append(reqs, netFaultCarrier(copies))
+}
+
+// done releases every held copy of the batch target's worker took, written
+// or discarded, once the write returned.
+func (nf *netFaultTracker) done(target string) {
+	nf.mu.Lock()
+	n := nf.written[target]
+	for _, fifo := range nf.taken[target] {
+		n += netFaultHeld(fifo)
+	}
+	delete(nf.written, target)
+	delete(nf.taken, target)
+	nf.mu.Unlock()
+	for range n {
+		netFaultReleaseCopy()
+	}
+}
+
+// drop releases every held copy still queued for target, whose worker
+// exited because the transport stopped.
+func (nf *netFaultTracker) drop(target string) {
+	nf.mu.Lock()
+	n := 0
+	for _, fifo := range nf.queued[target] {
+		n += netFaultHeld(fifo)
+	}
+	delete(nf.queued, target)
+	nf.mu.Unlock()
+	for range n {
+		netFaultReleaseCopy()
+	}
+}
+
+// netFaultHeld counts the identified copies of fifo.
+func netFaultHeld(fifo []netFaultCopy) int {
+	n := 0
+	for _, c := range fifo {
+		if c.id != 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// netFaultCarrierHint marks the carrier message (with ShardID
+// math.MaxUint64, which no shard uses).
+const netFaultCarrierHint = 0x6e65746661756c74
+
+// netFaultCarrier is the message a frame appends after its messages in an
+// integration build: entry i carries message i's identity as Index (send)
+// and Term (plan generation). netFaultObserver strips it on receipt.
+func netFaultCarrier(copies []netFaultCopy) proto.Message {
+	entries := make([]proto.Entry, len(copies))
+	for i, c := range copies {
+		entries[i] = proto.Entry{Index: c.id, Term: c.gen}
+	}
+	return proto.Message{
+		Type:    proto.Replicate,
+		ShardID: math.MaxUint64,
+		Hint:    netFaultCarrierHint,
+		Entries: entries,
+	}
+}
+
+// netFaultCarrierSize bounds the bytes a carrier adds to a frame of n
+// messages.
+func netFaultCarrierSize(n int) int {
+	copies := make([]netFaultCopy, n)
+	for i := range copies {
+		copies[i] = netFaultCopy{id: math.MaxUint64, gen: math.MaxUint64}
+	}
+	c := netFaultCarrier(copies)
+	return c.Size()
+}
+
+// isNetFaultCarrier reports whether m is a carrier.
+func isNetFaultCarrier(m *proto.Message) bool {
+	return m.ShardID == math.MaxUint64 && m.Hint == netFaultCarrierHint
+}
+
+// netFaultStreamTrailerSize is the size of the stream identity an
+// integration build appends to each snapshot chunk frame.
+const netFaultStreamTrailerSize = 8
+
+// netFaultStampChunk appends the snapshot stream identity to a marshaled
+// chunk frame (integration builds only); the receiver strips it with
+// netFaultChunkStream before decoding the chunk.
+func netFaultStampChunk(frame []byte, stream uint64) ([]byte, int) {
+	frame = binary.LittleEndian.AppendUint64(frame, stream)
+	return frame, len(frame)
+}
+
+// netFaultChunkStream splits a chunk frame an integration build stamped into
+// the chunk and the stream identity it carries. A frame too short to carry
+// one is returned whole with identity 0.
+func netFaultChunkStream(frame []byte) ([]byte, uint64) {
+	n := len(frame) - netFaultStreamTrailerSize
+	if n < 0 {
+		return frame, 0
+	}
+	return frame[:n], binary.LittleEndian.Uint64(frame[n:])
+}
+
+// netFaultReleaseCopy is how a held copy is released: netFaultRelease, which
+// a test replaces to count the releases.
+var netFaultReleaseCopy = netFaultRelease
+
+// netFaultSend is how Send registers an identified send: netFaultSent, which
+// a test replaces to see the identities sent.
+var netFaultSend = netFaultSent
 
 // netFaultReceive is how netFaultObserver reports a received message:
 // netFaultReceived, which a test replaces to count the reports.
 var netFaultReceive = netFaultReceived
 
 // netFaultObserver wraps the message handler in integration builds (see
-// NewQUICTransport) and reports to the injector, before handing the batch
-// on, every message it receives except heartbeats, under the key its sender
-// registered: the injector judges reordering by the order the receiver took
-// the messages in, not by the order a send queue took them.
+// NewQUICTransport). It strips the carrier its sender appended to a batch
+// and reports to the injector, before handing the batch on, every message it
+// receives except heartbeats under the identity the carrier gives it: the
+// injector judges reordering by the order the receiver took each send in,
+// not by the order a send queue took them. A message without an identity (a
+// send outside any plan) is not reported.
 type netFaultObserver struct {
 	MessageHandler
 }
 
-// HandleMessage reports each non-heartbeat message of batch to the injector
-// and passes the batch to the wrapped handler.
+// HandleMessage reports each identified non-heartbeat message of batch to
+// the injector and passes the batch, without its carrier, to the wrapped
+// handler.
 func (o netFaultObserver) HandleMessage(batch proto.MessageBatch, peer PeerAuth) error {
-	for i := range batch.Requests {
-		m := &batch.Requests[i]
-		if !isHeartbeatMessage(m.Type) {
-			netFaultReceive(m.From, m.To, netFaultKey(m))
+	n := len(batch.Requests)
+	if n > 0 && isNetFaultCarrier(&batch.Requests[n-1]) {
+		ids := batch.Requests[n-1].Entries
+		batch.Requests = batch.Requests[:n-1]
+		for i := range batch.Requests {
+			m := &batch.Requests[i]
+			if i < len(ids) && ids[i].Index != 0 && !isHeartbeatMessage(m.Type) {
+				netFaultReceive(m.From, m.To, ids[i].Index, ids[i].Term)
+			}
 		}
 	}
 	return o.MessageHandler.HandleMessage(batch, peer)
@@ -1299,6 +1552,11 @@ func copyAddrMap(src map[uint64]string) map[uint64]string {
 // returned by getOrCreateSendQueue cannot have been pruned yet (its worker has
 // not run its idle timer), so a second orphaning is impossible.
 func (t *QUICTransport) enqueueToTarget(addr string, msg proto.Message, debugOn bool) bool {
+	if netFaultEnabled && t.netFault != nil {
+		// Register the message, unidentified, so the identities of equal
+		// messages queued after it stay paired with their own copies.
+		return t.netFault.queue(t, addr, msg, netFaultCopy{}, debugOn)
+	}
 	running, _ := t.enqueue(addr, msg, debugOn)
 	return running
 }
@@ -1509,7 +1767,7 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 					break drainHB
 				}
 			}
-			t.sendToTarget(target, batch)
+			t.sendQueued(target, batch)
 			resetIdleTimer()
 			continue
 		default:
@@ -1518,6 +1776,9 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 		// Blocking select: wait for any message type, stop signal, or idle timeout.
 		select {
 		case <-t.stopC:
+			if netFaultEnabled && t.netFault != nil {
+				t.netFault.drop(target)
+			}
 			return
 		case msg := <-sq.hbCh:
 			batch = append(batch[:0], msg)
@@ -1530,7 +1791,7 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 					break drainHB2
 				}
 			}
-			t.sendToTarget(target, batch)
+			t.sendQueued(target, batch)
 		case <-idleTimer.C:
 			// No messages sent for sendQueueIdleTimeout. Remove
 			// ourselves from the map and exit. The next Send to
@@ -1580,12 +1841,23 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 				}
 			}
 
-			t.sendToTarget(target, batch)
+			t.sendQueued(target, batch)
 		}
 
 		// Reset the idle timer after a successful send.
 		resetIdleTimer()
 	}
+}
+
+// sendQueued is sendToTarget for a batch a send queue's worker took. In an
+// integration build it moves the batch's identities to the frames that write
+// it and releases each held copy once the write returned.
+func (t *QUICTransport) sendQueued(target string, batch []proto.Message) {
+	if netFaultEnabled && t.netFault != nil {
+		t.netFault.take(target, batch)
+		defer t.netFault.done(target)
+	}
+	t.sendToTarget(target, batch)
 }
 
 // sendToTarget dispatches a batch of messages to a single target, routing
@@ -1699,6 +1971,10 @@ func (t *QUICTransport) incBatchDropped(msgs []proto.Message, reason string) {
 // sendToTarget); each frame is written only over a connection serving it.
 func (t *QUICTransport) sendBatch(target, want string, msgs []proto.Message) {
 	headerSize := batchHeaderSize(t.localAddr())
+	if netFaultEnabled && t.netFault != nil {
+		// Room for the identity carrier sendFrame appends.
+		headerSize += netFaultCarrierSize(len(msgs))
+	}
 	for len(msgs) > 0 {
 		n, payload, err := sendableGroup(headerSize, msgs)
 		if err != nil {
@@ -1792,6 +2068,10 @@ func (t *QUICTransport) sendFrame(target, want string, msgs []proto.Message, pay
 	}
 
 	sz := payloadSize
+	if netFaultEnabled && t.netFault != nil {
+		mb.Requests = t.netFault.carry(target, msgs)
+		sz = mb.Size()
+	}
 	bufPtr := t.getBuf(sz + FrameHeaderSize)
 	buf := (*bufPtr)[:sz+FrameHeaderSize]
 
@@ -2062,8 +2342,12 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	if err != nil {
 		return err
 	}
+	// The stream's identity rides at the end of each chunk frame, so the
+	// receiver can report which stream it completed (integration builds
+	// only; see netFaultStampChunk).
+	var nfStream uint64
 	if netFaultEnabled {
-		netFaultSnapshotStarted(first.From, first.ReplicaID)
+		nfStream = netFaultSnapshotStarted(first.From, first.ReplicaID)
 	}
 
 	// A snapshot is the whole state machine: it goes only over a connection
@@ -2158,6 +2442,9 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 		chunkN, err := chunk.MarshalTo(chunkBuf)
 		if err != nil {
 			return err
+		}
+		if netFaultEnabled {
+			chunkBuf, chunkN = netFaultStampChunk(chunkBuf[:chunkN], nfStream)
 		}
 		if err := stream.SetWriteDeadline(time.Now().Add(snapshotChunkWriteDeadline)); err != nil {
 			return err
@@ -2288,8 +2575,10 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 	if err != nil {
 		return err
 	}
+	// See SendSnapshot.
+	var nfStream uint64
 	if netFaultEnabled {
-		netFaultSnapshotStarted(meta.From, meta.ReplicaID)
+		nfStream = netFaultSnapshotStarted(meta.From, meta.ReplicaID)
 	}
 
 	// A snapshot is the whole state machine: it goes only over a connection
@@ -2380,6 +2669,9 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 		chunkN, marshalErr := chunk.MarshalTo(chunkBuf)
 		if marshalErr != nil {
 			return marshalErr
+		}
+		if netFaultEnabled {
+			chunkBuf, chunkN = netFaultStampChunk(chunkBuf[:chunkN], nfStream)
 		}
 		if deadlineErr := stream.SetWriteDeadline(time.Now().Add(snapshotChunkWriteDeadline)); deadlineErr != nil {
 			return deadlineErr

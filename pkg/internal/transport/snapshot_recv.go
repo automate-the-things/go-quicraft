@@ -622,6 +622,9 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 		initCap = maxInitialChunkCap
 	}
 	chunks := make([]proto.SnapshotChunk, 0, initCap)
+	// nfStream is the stream identity an integration build's sender stamps
+	// on each chunk frame (see netFaultStampChunk); 0 in a normal build.
+	var nfStream uint64
 	// totalBytes counts WIRE bytes: it drives the throughput floor and the
 	// bytes-received metric. charged counts what was reserved against the
 	// memory budget, which is the wire bytes PLUS the retained struct header
@@ -757,6 +760,9 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 			return
 		}
 
+		if netFaultEnabled {
+			buf, nfStream = netFaultChunkStream(buf)
+		}
 		var chunk proto.SnapshotChunk
 		if _, err := chunk.UnmarshalFromWindow(buf, sr.wire.Proto); err != nil {
 			// Unmarshal failed. Same as above: restore inline since
@@ -848,6 +854,12 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 	}
 
 	if len(chunks) > 0 {
+		// Report the completed stream before recovery takes it, so a test
+		// can tell a recovery from this stream from one opened earlier
+		// (integration builds only).
+		if netFaultEnabled {
+			netFaultSnapshotDelivered(hdr.From, hdr.ReplicaID, nfStream)
+		}
 		if err := sr.handler.HandleSnapshot(chunks, peer); err != nil {
 			n := len(chunks)
 			supervise.LogContained(func() {

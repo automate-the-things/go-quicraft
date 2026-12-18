@@ -477,6 +477,11 @@ func Decide(shardID, from, to uint64) Action {
 	default:
 		if a.Delay > 0 {
 			delayed.Add(1)
+		}
+		if a.ID != 0 {
+			// Every copy of a planned send is held, delayed or not, until
+			// the transport writes or discards it: an undelayed copy can
+			// sit in a send queue as long as a delayed one.
 			copies := 1 + a.Duplicates
 			holds.Add(uint64(copies))
 			held.Add(int64(copies))
