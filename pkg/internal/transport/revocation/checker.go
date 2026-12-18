@@ -306,6 +306,18 @@ type Checker struct {
 	// while it is here: pruning it would leave the next ReloadCRLs unable to
 	// verify a still-configured CRL and mark the whole set stale.
 	crlSigners []*x509.Certificate
+	// pendingMu guards pendingSigners. The early signature check holds it
+	// from its issuer snapshot to its record, and PruneRetainedIssuers from
+	// its read of pendingSigners to its store, so a sweep either completes
+	// before the snapshot or sees the record. Lock order: issuerMu before
+	// pendingMu before mu.
+	pendingMu sync.Mutex
+	// pendingSigners holds the issuers the early signature check of the
+	// reload in progress verified a CRL against. PruneRetainedIssuers keeps
+	// a retained issuer while it is here, so the sweep never prunes a
+	// signer between the early check and the final one under issuerMu.
+	// ReloadCRLs clears it when it returns.
+	pendingSigners []*x509.Certificate
 
 	// ocspMu protects ocspCache.
 	ocspMu    sync.RWMutex
@@ -325,14 +337,19 @@ type Checker struct {
 	issuerMu sync.Mutex
 	// reloadMu serializes whole reloads, file reads included, so a reload
 	// never commits over a later one. Only ReloadCRLs takes it.
-	reloadMu       sync.Mutex
-	cfg            Config
-	httpClient     *http.Client
-	started        atomic.Bool
-	stopped        atomic.Bool
-	stopC          chan struct{}
-	shutdownCtx    context.Context
-	shutdownCancel context.CancelFunc
+	reloadMu sync.Mutex
+	// crlSignatureChecked, when set by a test before the reload it observes
+	// begins, runs after the early check of each CRL of a file. It is per
+	// checker, so a periodic reload of another checker never runs it, and
+	// nil in production.
+	crlSignatureChecked func()
+	cfg                 Config
+	httpClient          *http.Client
+	started             atomic.Bool
+	stopped             atomic.Bool
+	stopC               chan struct{}
+	shutdownCtx         context.Context
+	shutdownCancel      context.CancelFunc
 }
 
 // NewChecker creates a new revocation checker. The issuers are the CA
@@ -436,13 +453,16 @@ func (c *Checker) PruneRetainedIssuers(live []*x509.Certificate) {
 			needed = append(needed, issuer)
 		}
 	}
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
 	c.mu.RLock()
-	for _, signer := range c.crlSigners {
+	signers := slices.Concat(c.crlSigners, c.pendingSigners)
+	c.mu.RUnlock()
+	for _, signer := range signers {
 		if containsCert(cur.retained, signer) && !containsCert(needed, signer) {
 			needed = append(needed, signer)
 		}
 	}
-	c.mu.RUnlock()
 	c.publishIssuers(&issuerSets{trusted: cur.trusted, retained: needed})
 }
 
@@ -730,6 +750,11 @@ func (c *Checker) ReloadCRLs() error {
 
 	c.reloadMu.Lock()
 	defer c.reloadMu.Unlock()
+	defer func() {
+		c.pendingMu.Lock()
+		c.pendingSigners = nil
+		c.pendingMu.Unlock()
+	}()
 
 	var firstErr error
 	fail := func(err error) {
@@ -880,9 +905,7 @@ func (c *Checker) readCRLFiles(fail func(error)) ([]crlFile, map[string][32]byte
 		// reload: an issuer update during a later read can add the
 		// signer, and acceptCRL decides under issuerMu, against the
 		// issuers the reload commits with, whether the CRL is refused.
-		if c.checkCRLSignatures(path, crls) != nil && c.cfg.enforcing() {
-			c.markCRLStale()
-		}
+		_ = c.checkCRLSignatures(path, crls)
 		files = append(files, crlFile{path: path, hash: hash, crls: crls})
 	}
 	return files, hashes
@@ -890,19 +913,44 @@ func (c *Checker) readCRLFiles(fail func(error)) ([]crlFile, map[string][32]byte
 
 // checkCRLSignatures reports a CRLSignatureError when no issuer
 // certificate is configured or when a CRL of the file at path verifies
-// against none of them. It takes no lock: the issuer sets are read
-// atomically.
+// against none of them. Under enforcement the set is marked stale at the
+// first failure, before any later CRL of the file is verified: a
+// concurrent check must not take the previous set as current meanwhile.
+// The final check of a successful reload restores it. The issuer sets are read atomically, and each
+// issuer a CRL of the file verified against, before or after one that
+// verifies against none, is recorded in pendingSigners under the same
+// pendingMu hold, so the sweep keeps it until the reload's final check.
 func (c *Checker) checkCRLSignatures(path string, crls []*x509.RevocationList) error {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
 	sets := c.issuerSnapshot()
 	if sets.empty() {
+		if c.cfg.enforcing() {
+			c.markCRLStale()
+		}
 		return &CRLSignatureError{Path: path, Err: ErrNoIssuerCertificate}
 	}
+	// Every CRL of the file is checked, even after one whose signer is
+	// unknown: an issuer update during a later read can add that signer,
+	// and the final check then needs each recognised signer kept.
+	var err error
 	for _, crl := range crls {
-		if sets.crlIssuer(crl) == nil {
-			return &CRLSignatureError{Path: path, Err: ErrCRLSignature}
+		issuer := sets.crlIssuer(crl)
+		if issuer == nil {
+			if err == nil {
+				err = &CRLSignatureError{Path: path, Err: ErrCRLSignature}
+				if c.cfg.enforcing() {
+					c.markCRLStale()
+				}
+			}
+		} else if !containsCert(c.pendingSigners, issuer) {
+			c.pendingSigners = append(c.pendingSigners, issuer)
+		}
+		if c.crlSignatureChecked != nil {
+			c.crlSignatureChecked()
 		}
 	}
-	return nil
+	return err
 }
 
 // acceptCRL runs the issuer, scope and freshness checks on one CRL block of

@@ -661,6 +661,58 @@ mod tests {
 }
 
 #[cfg(test)]
+mod drop_tests {
+    //! #1565: dropping a client aborts its pending handshake task, so the
+    //! socket closes at once rather than at [`HANDSHAKE_TIMEOUT`].
+
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn dropping_a_client_aborts_its_pending_handshake() {
+        let tls = generate_tls_material();
+        // A peer that accepts TCP but never answers the TLS handshake.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        let mut peers = BTreeMap::new();
+        peers.insert(2, addr.clone());
+        let state = Arc::new(TlsNetworkState {
+            peers,
+            connector: tls.connector,
+        });
+        let mut factory = TlsNetworkFactory { state };
+        let mut conn = factory.new_client(2, &BasicNode::new(addr)).await;
+
+        // The RPC is cancelled mid-handshake: the task stays in `connecting`.
+        let rpc = conn.vote(
+            VoteRequest::new(Vote::new(1, 1), None),
+            RPCOption::new(Duration::from_secs(5)),
+        );
+        let cancelled = tokio::time::timeout(Duration::from_millis(50), rpc).await;
+        assert!(cancelled.is_err(), "the RPC finished against a silent peer");
+        assert!(conn.connecting.is_some(), "a cancelled RPC discarded the handshake");
+        let (mut held, _) = listener.accept().await.expect("accept");
+
+        drop(conn);
+
+        // The aborted task drops its socket: the peer reads EOF (or a reset)
+        // long before the two-second handshake timeout would close it.
+        let closed = async {
+            let mut buf = [0u8; 1024];
+            loop {
+                match held.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => continue,
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_millis(500), closed)
+            .await
+            .expect("the dropped client's handshake kept its socket open");
+    }
+}
+
+#[cfg(test)]
 mod p256_chain_tests {
     use super::cert_der::assert_p256;
     use super::*;
