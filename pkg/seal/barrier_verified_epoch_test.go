@@ -19,6 +19,9 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
+
+	"github.com/jeremyhahn/go-enclave"
 )
 
 // verifiedEpochRecorder wires a StatePersister and a VerifiedEpochHook that
@@ -346,7 +349,6 @@ func TestBarrier_SetSealedRootKey_UnsealedRefusesUnauthenticatedReload(t *testin
 	}
 }
 
-
 // TestBarrier_SetSealedRootKey_UnsealedForgedGenerationDoesNotSupersede
 // verifies that the live-reload MAC check runs before the load-generation
 // fence (#1679): a blob claiming a higher generation without an authentic
@@ -398,5 +400,64 @@ func TestBarrier_SetSealedRootKey_UnsealedForgedGenerationDoesNotSupersede(t *te
 	}
 	if !b.IsSuperseded() {
 		t.Fatal("an authentic higher generation did not supersede the barrier")
+	}
+}
+
+// blockingOpenSealed stands in for a root key whose provider never answers:
+// Open waits until its context ends.
+type blockingOpenSealed struct {
+	enclave.Sealed
+}
+
+func (blockingOpenSealed) Open(ctx context.Context) (enclave.ByteAccess, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestBarrier_SetSealedRootKey_LiveReloadOpenIsBounded verifies that the
+// root-key open a live reload does under the write lock is bounded (#1679):
+// a provider that never answers fails the reload with the deadline error, and
+// the barrier keeps its state and stays usable once the original key is back.
+func TestBarrier_SetSealedRootKey_LiveReloadOpenIsBounded(t *testing.T) {
+	s := testStrategy(t)
+	defer s.Close()
+	blob := sealedBlobForVerifiedEpochTest(t, s)
+
+	b := MustNewBarrier(verifiedEpochCountingOffConfig(&verifiedEpochRecorder{}))
+	if err := b.SetSealedRootKey(blob); err != nil {
+		t.Fatalf("SetSealedRootKey failed: %v", err)
+	}
+	if err := b.Unseal(context.Background(), s, Credentials{}); err != nil {
+		t.Fatalf("Unseal failed: %v", err)
+	}
+	current := b.SealedRootKeyData()
+
+	prev := liveReloadOpenTimeout
+	liveReloadOpenTimeout = 20 * time.Millisecond
+	defer func() { liveReloadOpenTimeout = prev }()
+	root := b.rootKey
+	b.rootKey = blockingOpenSealed{Sealed: root}
+
+	done := make(chan error, 1)
+	go func() { done <- b.SetSealedRootKey(cloneSealedRootKey(current)) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("SetSealedRootKey with a stalled root key = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("SetSealedRootKey did not return: the live-reload open is unbounded")
+	}
+	b.rootKey = root
+
+	if b.IsSealed() || b.IsSuperseded() || b.CurrentEpoch() != current.Epoch {
+		t.Fatalf("barrier state changed by a timed-out reload: sealed=%v superseded=%v epoch=%d",
+			b.IsSealed(), b.IsSuperseded(), b.CurrentEpoch())
+	}
+	if _, err := b.Encrypt(nil, []byte("still usable")); err != nil {
+		t.Fatalf("Encrypt after a timed-out reload failed: %v", err)
+	}
+	if err := b.SetSealedRootKey(cloneSealedRootKey(current)); err != nil {
+		t.Fatalf("SetSealedRootKey(authentic) after a timed-out reload failed: %v", err)
 	}
 }
