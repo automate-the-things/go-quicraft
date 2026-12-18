@@ -133,7 +133,15 @@ func main() {
 	blob, err := os.ReadFile(blobPath)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		// First boot. Initialize does NOT call StatePersister.
+		// First boot only if your independent epoch record (see "Set MinEpoch")
+		// also says so. Initialize never reads MinEpoch: it creates a new root
+		// key that cannot decrypt an existing log or snapshot, so a blob missing
+		// on a node that has run before means recovering the sealed state that
+		// matches its data, not initializing.
+		if protectedCurrentEpoch != 0 {
+			log.Fatal("sealed state missing on a node that has run: recover it")
+		}
+		// Initialize does NOT call StatePersister.
 		if err := barrier.Initialize(ctx, strategy, creds); err != nil {
 			log.Fatal(err)
 		}
@@ -168,7 +176,10 @@ func main() {
 }
 ```
 
-`deploymentID`, `readPassphrase` and `hostCfg` are yours to supply.
+`deploymentID`, `readPassphrase`, `hostCfg` and `protectedCurrentEpoch` are
+yours to supply. `protectedCurrentEpoch` is the epoch your independent record
+holds, zero before the first boot; if you keep no such record, the missing
+blob alone cannot tell a first boot from a lost one.
 
 The persist and restart path of this block is compiled and run as
 `ExampleBarrier_SetSealedRootKey` in `pkg/seal/example_persist_test.go`: a
@@ -254,9 +265,11 @@ barrier only on a multiplexing LogDB supplied through `WithLogDB` that keeps a
 log per barrier: the default write-ahead log writes every shard's log through the
 `WithBarrier` barrier, and with no `WithBarrier` it is refused for per-shard
 barriers. Combined with `WithoutEncryption`, a shard the resolver returns `nil`
-for gets no barrier from the host: its snapshots are plaintext, and so are its
-log records on the default write-ahead log, while a supplied LogDB keeps them as
-that store does. With neither host-wide option, a `nil`
+for gets no barrier from the host: its snapshots are plaintext, and its log
+records are kept as the supplied LogDB keeps them. That combination needs a
+LogDB supplied through `WithLogDB`: over the default write-ahead log, `NewHost`
+refuses per-shard barriers without `WithBarrier` with
+`ErrShardBarriersPlaintextWAL`, `WithoutEncryption` or not. With neither host-wide option, a `nil`
 fails `StartShard` with `ErrShardBarrierUnresolved`. A resolved barrier that is
 sealed fails `StartShard` with `ErrBarrierSealed`.
 
@@ -411,7 +424,9 @@ Rotation does not re-encrypt existing data. Old segments and snapshots keep
 their epoch's DEK until compaction deletes them.
 
 `Rotate` requires a `StatePersister` and fails closed with
-`ErrNoStatePersister` without one.
+`ErrNoStatePersister` without one. A delegated barrier refuses `Rotate` with
+`ErrHardwareMode`; as the `WithBarrier` barrier, the host still attempts its
+rotations and logs each refusal at Error.
 
 ## Purge old DEKs
 
@@ -426,6 +441,12 @@ and `SetSealedRootKey` refuses a blob naming more than 4096 epochs. A node in a
 crash loop reaches that in minutes rather than years and then cannot start at
 all, needing bespoke tooling to recover. The barrier logs at ERROR once the
 set passes half the bound.
+
+The host purges the `WithBarrier` barrier itself only when
+`HostConfig.MaxRetainedEpochs` is set: after each rotation it performs, and
+when a rotation is refused because the epoch set is full, clamped to the
+oldest epoch retained data still needs. Without it, and for every per-shard
+barrier, call `PurgeEpochsBefore` yourself on a schedule.
 
 Understand what a purge buys: the barrier can no longer decrypt the epoch. It is
 not crypto-shredding. The purge wipes the barrier's sealed copy of each purged
