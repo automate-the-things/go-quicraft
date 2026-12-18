@@ -26,8 +26,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -474,6 +476,12 @@ func (h *harness) waitLog(r *replica, line, what string) {
 func (h *harness) killAtCheckpoint(r *replica, name string) {
 	h.t.Helper()
 	h.waitLog(r, "upgrade node: holding at "+name+" until killed\n", "the hold at checkpoint "+name)
+	// Held there, its shard keeps running: after several of its election
+	// timeouts it must own no UDP socket, as the restart after it must
+	// (assertIsolated), or a campaign of this process could reach a peer
+	// (#1537).
+	time.Sleep(isolationWait)
+	h.assertNoUDPSockets(r, "held at checkpoint "+name)
 	h.kill(r)
 	var ee *exec.ExitError
 	if !errors.As(r.proc.err, &ee) {
@@ -617,6 +625,26 @@ func (h *harness) assertIsolated(r *replica, k string, held net.PacketConn, what
 	if got := held.LocalAddr().String(); got != r.spec.RaftAddr {
 		h.fatalf("%s: the harness holds %s, not replica %d's raft address %s", what, got, r.id+1, r.spec.RaftAddr)
 	}
+	h.assertNoUDPSockets(r, what)
+	got, found, err := h.local(r, k)
+	if err != nil {
+		h.fatalf("%s: local read of %s on isolated replica %d: %v", what, k, r.id+1, err)
+	}
+	if found {
+		h.fatalf("%s: isolated replica %d holds %s=%q, written while it was stopped: a peer reached it", what, r.id+1, k, got)
+	}
+}
+
+// assertNoUDPSockets checks that r's running process owns no UDP socket, so
+// it has no QUIC endpoint to send or receive on, once the detector passes
+// its positive control (#1537).
+func (h *harness) assertNoUDPSockets(r *replica, what string) {
+	h.t.Helper()
+	select {
+	case <-r.proc.exited:
+		h.fatalf("%s: isolated replica %d exited: %v", what, r.id+1, r.proc.err)
+	default:
+	}
 	if err := udpDetectorControl(h.t.Context()); err != nil {
 		h.fatalf("%s: the UDP socket detector fails its positive control: %v", what, err)
 	}
@@ -627,19 +655,17 @@ func (h *harness) assertIsolated(r *replica, k string, held net.PacketConn, what
 	if len(socks) > 0 {
 		h.fatalf("%s: isolated replica %d owns UDP sockets %v: it has a transport endpoint a peer could reach", what, r.id+1, socks)
 	}
-	got, found, err := h.local(r, k)
-	if err != nil {
-		h.fatalf("%s: local read of %s on isolated replica %d: %v", what, k, r.id+1, err)
-	}
-	if found {
-		h.fatalf("%s: isolated replica %d holds %s=%q, written while it was stopped: a peer reached it", what, r.id+1, k, got)
-	}
 }
 
-// udpSockets returns the local addresses (as /proc/net/udp{,6} prints them)
-// of the UDP sockets process pid holds open: its socket descriptors in
-// /proc/<pid>/fd matched by inode against the host's UDP socket tables.
+// udpSockets returns the local addresses of the UDP sockets process pid
+// holds open. On Linux they are as /proc/net/udp{,6} prints them: its socket
+// descriptors in /proc/<pid>/fd matched by inode against the host's UDP
+// socket tables. Elsewhere (macOS, the BSDs: the release gate on a
+// developer's host) lsof lists them (lsofUDPSockets).
 func udpSockets(pid int) ([]string, error) {
+	if runtime.GOOS != "linux" {
+		return lsofUDPSockets(pid)
+	}
 	fdDir := fmt.Sprintf("/proc/%d/fd", pid)
 	fds, err := os.ReadDir(fdDir)
 	if err != nil {
@@ -672,6 +698,33 @@ func udpSockets(pid int) ([]string, error) {
 	return socks, nil
 }
 
+// lsofUDPSockets is udpSockets off Linux: lsof lists process pid's UDP
+// sockets (-a -p pid -i UDP), numeric (-n -P), one name field each (-F n),
+// whose local address is the part before any "->". lsof exits 1 with no
+// output when the process has none; any other failure is returned, so the
+// isolation check fails rather than passing on sockets it could not see.
+func lsofUDPSockets(pid int) ([]string, error) {
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("lsof", "-n", "-P", "-a", "-p", strconv.Itoa(pid), "-i", "UDP", "-F", "n")
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ExitCode() == 1 && stdout.Len() == 0 && stderr.Len() == 0 {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lsof -p %d: %w: %s", pid, err, strings.TrimSpace(stderr.String()))
+	}
+	var socks []string
+	for line := range strings.Lines(stdout.String()) {
+		if name, ok := strings.CutPrefix(strings.TrimSpace(line), "n"); ok {
+			local, _, _ := strings.Cut(name, "->")
+			socks = append(socks, local)
+		}
+	}
+	return socks, nil
+}
+
 // udpDetectorControl is udpSockets's positive control: a UDP socket this
 // process opens must be reported for this process, and gone once closed, so
 // a detector that finds nothing (wrong /proc table, wrong inode column, an
@@ -682,8 +735,12 @@ func udpDetectorControl(ctx context.Context) error {
 		return fmt.Errorf("open the control socket: %w", err)
 	}
 	addr := conn.LocalAddr().(*net.UDPAddr)
-	// /proc/net/udp's local_address column: hex IPv4 in host order, hex port.
+	// /proc/net/udp's local_address column: hex IPv4 in host order, hex port;
+	// off Linux, lsof's numeric address:port.
 	want := fmt.Sprintf("0100007F:%04X", addr.Port)
+	if runtime.GOOS != "linux" {
+		want = addr.String()
+	}
 	has := func() (bool, error) {
 		socks, err := udpSockets(os.Getpid())
 		if err != nil {
