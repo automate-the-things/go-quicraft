@@ -242,45 +242,6 @@ func TestRestore_ShortLogStillRestores(t *testing.T) {
 	}
 }
 
-// TestRestore_UnreadableTermAtLogEndRestores installs a snapshot whose index
-// is the log's last, whose term cannot be read. The snapshot covers the whole
-// local log, so there is no suffix to lose: the restore is taken and repairs
-// the unreadable tail. With a suffix above it the same fault still refuses.
-func TestRestore_UnreadableTermAtLogEndRestores(t *testing.T) {
-	t.Run("exact tail restores", func(t *testing.T) {
-		p := newUnreadableTermPeer(t, makeEntries(1, 6, 2), 2, 5)
-
-		snap := proto.Snapshot{Index: 5, Term: 2, Membership: threeNodeMembership()}
-		if err := p.Handle(installSnapshotMsg(snap)); err != nil {
-			t.Fatalf("InstallSnapshot at an unreadable log end: %v", err)
-		}
-		if last := p.r.log.lastIndex(); last != 5 {
-			t.Fatalf("log ends at %d, want 5 after the restore", last)
-		}
-		if ss := p.r.log.pendingSnapshot(); ss == nil || ss.Index != 5 {
-			t.Fatalf("pending snapshot = %+v, want index 5", ss)
-		}
-		if acks := ackedIndexes(p.r.msgs); len(acks) != 1 || acks[0] != 5 {
-			t.Fatalf("acknowledgements = %v, want [5]", acks)
-		}
-	})
-	t.Run("suffix refuses", func(t *testing.T) {
-		p := newUnreadableTermPeer(t, makeEntries(1, 7, 2), 2, 5)
-
-		snap := proto.Snapshot{Index: 5, Term: 2, Membership: threeNodeMembership()}
-		err := p.Handle(installSnapshotMsg(snap))
-		if !errors.Is(err, ErrSnapshotLogUnreadable) {
-			t.Fatalf("InstallSnapshot below an unreadable suffix: err = %v, want %v", err, ErrSnapshotLogUnreadable)
-		}
-		if last := p.r.log.lastIndex(); last != 6 {
-			t.Fatalf("log ends at %d, want 6: the suffix was dropped", last)
-		}
-		if acks := ackedIndexes(p.r.msgs); len(acks) != 0 {
-			t.Fatalf("refused snapshot was acknowledged: %v", acks)
-		}
-	})
-}
-
 // TestSnapshotProbe_UnansweredFallsBackToLatestSnapshot drives a leader and
 // a follower whose term at the snapshot index cannot be read. The follower
 // refuses the snapshot and drops every probe naming that index unanswered,

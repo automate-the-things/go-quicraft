@@ -2582,41 +2582,43 @@ func TestReloadCRLs_SweepDoesNotPruneBetweenSignatureChecks(t *testing.T) {
 	}
 }
 
-// TestReloadCRLs_EarlySignatureErrorClearedByFinalCheck checks that a CRL the
-// early check could not verify, because the bundle naming its signer was
-// published while a later file was read, does not fail the reload once the
-// final check under the new bundle passes for every list.
-func TestReloadCRLs_EarlySignatureErrorClearedByFinalCheck(t *testing.T) {
+// TestReloadCRLs_EarlyCheckRecordsSignersAfterAnUnknownOne forces the split
+// load over a file holding two CRLs: the first signed by a CA that becomes
+// trusted only while a later file is read, the second by the outgoing CA. The
+// early check does not know the first signer; it must still record the
+// outgoing CA as the second CRL's signer, so the sweep that runs before the
+// final check keeps it and the reload commits.
+func TestReloadCRLs_EarlyCheckRecordsSignersAfterAnUnknownOne(t *testing.T) {
 	oldCA := newTestCA(t)
 	newCA := newTestCA(t)
 	files := map[string][]byte{
-		"new.crl": newCA.createCRL(t, 43),
-		"old.crl": oldCA.createCRL(t, 44),
+		"mixed.crl": append(newCA.createCRL(t, 45), oldCA.createCRL(t, 46)...),
+		"next.crl":  newCA.createCRL(t, 47),
 	}
 	var c *Checker
-	published := false
+	swept := false
 	c = NewChecker(Config{
 		Mode:     ModeCRL,
-		CRLPaths: []string{"new.crl", "old.crl"},
+		CRLPaths: []string{"mixed.crl", "next.crl"},
 		ReadCRLFile: func(path string) ([]byte, error) {
-			if path == "old.crl" {
-				published = true
-				c.SetIssuers(oldCA.cert, newCA.cert)
+			if path == "next.crl" {
+				// The CA rotation lands and a sweep runs between the
+				// early check of mixed.crl and the final one.
+				c.SetIssuers(newCA.cert)
+				swept = true
+				c.PruneRetainedIssuers(nil)
 			}
 			return files[path], nil
 		},
 	}, oldCA.cert)
 
 	if err := c.ReloadCRLs(); err != nil {
-		t.Fatalf("ReloadCRLs after the bundle naming the signer was published = %v, want nil", err)
+		t.Fatalf("ReloadCRLs with the outgoing CA's CRL after an unknown signer = %v, want nil", err)
 	}
-	if !published {
-		t.Fatal("the new bundle was not published between the two signature checks")
+	if !swept {
+		t.Fatal("the sweep did not run between the two signature checks")
 	}
-	c.mu.RLock()
-	current := c.crlCurrent
-	c.mu.RUnlock()
-	if !current {
-		t.Fatal("the set is stale after a reload whose final checks all passed")
+	if got := c.retainedSet(); len(got) != 1 || !got[0].Equal(oldCA.cert) {
+		t.Fatalf("retained after the reload = %d entries, want the outgoing CA alone", len(got))
 	}
 }
