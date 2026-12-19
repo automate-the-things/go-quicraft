@@ -405,6 +405,61 @@ func decideN(n int) []Action {
 	return as
 }
 
+// TestCutDroppedCountsPerEdge checks that CutDropped counts a partition's
+// drops on the edge they happened on, ignores random loss, and survives Heal.
+func TestCutDroppedCountsPerEdge(t *testing.T) {
+	reset(t)
+	base12, base21, base13 := CutDropped(1, 2), CutDropped(2, 1), CutDropped(1, 3)
+	SetLinkFaults(1, 3, LinkFaults{Loss: 1})
+	if a := Decide(1, 1, 3); !a.Drop {
+		t.Fatalf("a link with loss 1 delivered: %+v", a)
+	}
+	BlockLink(1, 2)
+	Decide(1, 1, 2)
+	Decide(1, 1, 2)
+	Decide(1, 2, 1) // the reverse edge is not blocked
+	Heal()
+	if got := CutDropped(1, 2) - base12; got != 2 {
+		t.Fatalf("CutDropped(1, 2) rose by %d, want 2", got)
+	}
+	if got := CutDropped(2, 1) - base21; got != 0 {
+		t.Fatalf("CutDropped(2, 1) rose by %d on an open edge, want 0", got)
+	}
+	if got := CutDropped(1, 3) - base13; got != 0 {
+		t.Fatalf("CutDropped(1, 3) rose by %d for random loss, want 0", got)
+	}
+}
+
+// TestReceptionBindsToDecidingPlan checks that a message is judged only by the
+// plan that numbered it: messages decided before a SetSeed, registered after
+// it and received behind the new run's first message count no inversion, and
+// neither does a message decided under a plan that was then cleared and
+// reinstalled, received behind the new plan's message.
+func TestReceptionBindsToDecidingPlan(t *testing.T) {
+	reset(t)
+	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond})
+	old := decideN(3)
+	SetSeed(9)
+	fresh := Decide(1, 1, 2) // position 1 of the new run
+	sent(fresh)
+	received(fresh)
+	sent(old[2], old[0], old[1])
+	received(old[2], old[0], old[1])
+	if got := Inversions(1, 2); got != 0 {
+		t.Fatalf("Inversions(1, 2) = %d after messages decided before a reseed were registered and received, want 0", got)
+	}
+	stale := Decide(1, 1, 2)
+	SetLinkFaults(1, 2, LinkFaults{})
+	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond})
+	sent(stale)
+	next := decideN(3)[2] // sent after stale's position in its own run
+	sent(next)
+	received(next, stale)
+	if got := Inversions(1, 2); got != 0 {
+		t.Fatalf("Inversions(1, 2) = %d after a message of a cleared plan was received behind the new plan's, want 0", got)
+	}
+}
+
 // TestReceivedCountsFirstDeliveryOfDistinctMessages pins the receiver-side
 // reorder count: only the first reception of a message counts, so a late
 // duplicate of an earlier message is not an inversion; a reception the
