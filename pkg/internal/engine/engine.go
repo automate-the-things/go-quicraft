@@ -285,7 +285,9 @@ func (e *Engine) SetPlaintextHostRoute() {
 }
 
 // HoldSnapshotPurge waits for an epoch purge in progress to finish and keeps
-// new ones from starting until release is called. RelocateReplica holds it
+// new ones from starting until release is called. The snapshot worker's
+// purge and the host's retention purge after a key rotation both hold it from
+// the floor scan to the key purge. RelocateReplica holds it
 // while it moves a replica's recorded snapshot path: a scan that captured the
 // replica at its old directory ends while that directory still exists, and a
 // later scan reads the new path from the LogDB.

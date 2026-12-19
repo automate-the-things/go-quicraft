@@ -11701,6 +11701,13 @@ func (h *Host) purgeRetainedEpochs(ctx context.Context, epoch uint64) int {
 	}
 	purgeThreshold := epoch - h.cfg.MaxRetainedEpochs
 
+	// Hold the engine's purge lock from the floor scan to the key purge, as
+	// the snapshot worker's purge does: RelocateReplica holds it while it
+	// moves a stopped replica, and a floor computed across the move can miss
+	// that replica's snapshot and retire the key it needs.
+	release := h.engine.HoldSnapshotPurge()
+	defer release()
+
 	// Clamp the retention-based threshold to the GLOBAL safe-purge
 	// floor: the minimum epoch still needed by ANY shard's retained
 	// encrypted snapshot or any live WAL record. Without this clamp,
