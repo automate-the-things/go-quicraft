@@ -380,6 +380,24 @@ func (h *Host) checkRelocatedSnapshot(shardID, replicaID uint64, snapshotDir, ro
 	if err := engine.VerifySnapshotFileSize(dataPath, ss.FileSize); err != nil {
 		return refuse("verify snapshot size", dataPath, err)
 	}
+	// The checks above hold the file to its own meta and length only; a
+	// reused directory can hold another, consistent snapshot of the same
+	// index and size. The meta's identity must be the one the log records.
+	metaPath := filepath.Join(snapshotDir, "snapshot.meta")
+	m, err := readReencryptSourceMeta(h.snapshotFsys(), dataPath, dataPath)
+	switch {
+	case err != nil:
+		return refuse("read snapshot meta", metaPath, err)
+	case !m.present:
+		return refuse("read snapshot meta", metaPath, fmt.Errorf("%w: no snapshot.meta", ErrRelocateStale))
+	case m.err != nil:
+		return refuse("read snapshot meta", metaPath, m.err)
+	case m.meta.Index != ss.Index || m.meta.Term != ss.Term ||
+		m.meta.ShardID != shardID || m.meta.ReplicaID != replicaID:
+		return refuse("match snapshot to its record", metaPath, fmt.Errorf(
+			"%w: snapshot.meta names shard %d replica %d index %d term %d, the log records index %d term %d",
+			ErrRelocateStale, m.meta.ShardID, m.meta.ReplicaID, m.meta.Index, m.meta.Term, ss.Index, ss.Term))
+	}
 	for _, name := range []string{dataPath, filepath.Join(snapshotDir, "snapshot.meta")} {
 		if err := h.syncFile(name); err != nil {
 			return refuse("sync snapshot file", name, err)

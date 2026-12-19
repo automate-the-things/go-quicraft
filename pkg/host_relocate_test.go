@@ -483,7 +483,6 @@ func TestRelocate_DamagedSnapshotRefused(t *testing.T) {
 	}
 }
 
-
 // TestRelocate_OtherSnapshotSameIndexAndSizeRefused: a destination whose
 // snapshot is internally consistent and has the recorded index and size but
 // another term (a reused directory from an earlier deployment) does not hold
