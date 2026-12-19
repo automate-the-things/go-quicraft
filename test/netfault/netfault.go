@@ -638,12 +638,28 @@ func Holds() uint64 {
 // stream's identity: non-zero, unique and increasing over the life of the
 // process. The transport carries it to the receiver, which reports it with
 // SnapshotDelivered.
-func SnapshotStarted(_, to uint64) uint64 {
-	id := streamID.Add(1)
+// SnapshotStarted reports whether a snapshot stream from replica from to
+// replica to may start and, if it may, records it and returns the stream's
+// identity: non-zero, unique and increasing over the life of the process. The
+// transport carries the identity to the receiver, which reports it with
+// SnapshotDelivered.
+//
+// A stream whose link is cut does not start: ok is false and no identity is
+// taken. The check and the identity are one step under decideMu, which every
+// cut change holds exclusively while it publishes, so a stream either started
+// before the cut went in (its identity is at or below a mark taken once the
+// cut is in place) or sees the cut and is refused.
+func SnapshotStarted(from, to uint64) (id uint64, ok bool) {
+	decideMu.RLock()
+	defer decideMu.RUnlock()
+	if Drop(0, from, to) {
+		return 0, false
+	}
+	id = streamID.Add(1)
 	streamsMu.Lock()
 	streams[to]++
 	streamsMu.Unlock()
-	return id
+	return id, true
 }
 
 // SnapshotStreams returns the number of snapshot streams started to replica

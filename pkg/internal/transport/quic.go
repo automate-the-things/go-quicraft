@@ -2528,10 +2528,16 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	// receiver can report which stream it completed (integration builds
 	// only; see netFaultStampChunk). It is taken only once the stream is
 	// open: a mark taken while the connection or the stream was still being
-	// had must not exclude a stream that opens and delivers after it.
+	// had must not exclude a stream that opens and delivers after it. The
+	// partition is checked again in the same step, against cut changes, so
+	// a cut installed while the stream was opening refuses it rather than
+	// letting it be numbered after a mark taken under the cut.
 	var nfStream uint64
 	if netFaultEnabled {
-		nfStream = netFaultSnapshotStarted(first.From, first.ReplicaID)
+		var ok bool
+		if nfStream, ok = netFaultSnapshotStarted(first.From, first.ReplicaID); !ok {
+			return ErrStreamClosed
+		}
 	}
 
 	// The whole stream is stamped with the shard's committed version as it
@@ -2761,10 +2767,14 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 		return err
 	}
 	defer t.closeSnapshotStream(stream, meta.ShardID, meta.ReplicaID)
-	// Named once open; see SendSnapshot.
+	// Named once open, with the partition checked again in the same step;
+	// see SendSnapshot.
 	var nfStream uint64
 	if netFaultEnabled {
-		nfStream = netFaultSnapshotStarted(meta.From, meta.ReplicaID)
+		var ok bool
+		if nfStream, ok = netFaultSnapshotStarted(meta.From, meta.ReplicaID); !ok {
+			return ErrStreamClosed
+		}
 	}
 
 	// Write snapshot header first.

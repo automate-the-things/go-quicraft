@@ -59,7 +59,7 @@ func netFaultRelease() {}
 
 // netFaultSnapshotStarted is the no-op stand-in: streams carry no identity in
 // this build. It is never called in this build.
-func netFaultSnapshotStarted(_, _ uint64) uint64 { return 0 }
+func netFaultSnapshotStarted(_, _ uint64) (uint64, bool) { return 0, true }
 
 // netFaultSnapshotDelivered is the no-op stand-in. It is never called in
 // this build.

@@ -775,7 +775,7 @@ func TestSnapshotStreamsCountPerReplica(t *testing.T) {
 // delivered; a delivery from a stream opened after the mark does.
 func TestSnapshotRecoveryNeedsAStreamOpenedAfterTheMark(t *testing.T) {
 	reset(t)
-	old := SnapshotStarted(1, 3)
+	old, _ := SnapshotStarted(1, 3)
 	mark := SnapshotMark()
 	if old == 0 || mark < old {
 		t.Fatalf("SnapshotStarted gave stream %d and SnapshotMark %d, want a non-zero stream at or below the mark", old, mark)
@@ -784,14 +784,14 @@ func TestSnapshotRecoveryNeedsAStreamOpenedAfterTheMark(t *testing.T) {
 	if SnapshotDeliveredAfter(3, mark) {
 		t.Fatal("a delivery from a stream opened before the mark satisfied the check")
 	}
-	attempt := SnapshotStarted(2, 3)
+	attempt, _ := SnapshotStarted(2, 3)
 	if attempt <= mark {
 		t.Fatalf("a stream started after the mark got identity %d, want above the mark %d", attempt, mark)
 	}
 	if SnapshotDeliveredAfter(3, mark) {
 		t.Fatal("a stream opened after the mark satisfied the check without delivering")
 	}
-	other := SnapshotStarted(1, 4)
+	other, _ := SnapshotStarted(1, 4)
 	SnapshotDelivered(1, 4, other)
 	if SnapshotDeliveredAfter(3, mark) {
 		t.Fatal("a delivery to another replica satisfied the check for replica 3")
@@ -799,6 +799,65 @@ func TestSnapshotRecoveryNeedsAStreamOpenedAfterTheMark(t *testing.T) {
 	SnapshotDelivered(2, 3, attempt)
 	if !SnapshotDeliveredAfter(3, mark) {
 		t.Fatal("a delivery from a stream opened after the mark did not satisfy the check")
+	}
+}
+
+// TestSnapshotStartRefusedOnACutLink checks that a stream whose link is cut
+// does not start: it takes no identity and is not counted, so a mark taken once
+// the cut is in place excludes it. A stream on a link the cut spares starts.
+func TestSnapshotStartRefusedOnACutLink(t *testing.T) {
+	reset(t)
+	Isolate(3)
+	mark, before := SnapshotMark(), SnapshotStreams(3)
+	if id, ok := SnapshotStarted(1, 3); ok || id != 0 {
+		t.Fatalf("SnapshotStarted(1, 3) with 3 isolated = (%d, %v), want (0, false)", id, ok)
+	}
+	if SnapshotMark() != mark || SnapshotStreams(3) != before {
+		t.Fatal("a refused stream took an identity or was counted")
+	}
+	if id, ok := SnapshotStarted(1, 2); !ok || id <= mark {
+		t.Fatalf("SnapshotStarted(1, 2) on a spared link = (%d, %v), want an identity above %d", id, ok, mark)
+	}
+}
+
+// TestCutWaitsForAStartingSnapshotStream holds a stream start mid-step and
+// checks that a cut cannot be published until it finishes: the start's check
+// and its identity are one step against cut changes, so a mark taken after the
+// cut returns covers every stream that started without seeing it.
+func TestCutWaitsForAStartingSnapshotStream(t *testing.T) {
+	reset(t)
+	// Stand in for a cut being published: every cut change holds decideMu
+	// exclusively while it does.
+	decideMu.Lock()
+	type result struct {
+		id uint64
+		ok bool
+	}
+	done := make(chan result, 1)
+	go func() {
+		id, ok := SnapshotStarted(1, 3)
+		done <- result{id, ok}
+	}()
+	select {
+	case r := <-done:
+		decideMu.Unlock()
+		t.Fatalf("SnapshotStarted returned %+v while a cut was being published", r)
+	case <-time.After(50 * time.Millisecond):
+	}
+	// The cut lands before the start can proceed, so the start must see it.
+	cur.Store(&state{
+		blocked:  make(map[link]struct{}),
+		isolated: map[uint64]struct{}{3: {}},
+		links:    make(map[link]*linkPlan),
+	})
+	decideMu.Unlock()
+	select {
+	case r := <-done:
+		if r.ok || r.id != 0 {
+			t.Fatalf("SnapshotStarted after the cut landed = %+v, want refused", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SnapshotStarted did not return after the cut was published")
 	}
 }
 

@@ -56,9 +56,13 @@ func netFaultReceived(from, to, id, gen uint64) { netfault.Received(from, to, id
 // netFaultRelease tells the injector a held copy was written or discarded.
 func netFaultRelease() { netfault.Release() }
 
-// netFaultSnapshotStarted tells the injector a snapshot stream from->to
-// started and returns the identity the stream carries to its receiver.
-func netFaultSnapshotStarted(from, to uint64) uint64 { return netfault.SnapshotStarted(from, to) }
+// netFaultSnapshotStarted asks the injector whether a snapshot stream from->to
+// may start: if its link is cut it may not (ok false); otherwise it returns the
+// identity the stream carries to its receiver. The check and the identity are
+// one step against cut changes.
+func netFaultSnapshotStarted(from, to uint64) (uint64, bool) {
+	return netfault.SnapshotStarted(from, to)
+}
 
 // netFaultSnapshotDelivered tells the injector the receiver of the link
 // from->to completed the snapshot stream identified stream and is about to
