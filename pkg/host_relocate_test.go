@@ -1368,8 +1368,10 @@ func TestStartShard_UnknownLayoutOutsideRefused(t *testing.T) {
 
 	h := newRelocateHost(t, d)
 	defer mustCloseHost(t, h)
-	if res, err := h.RelocateReplica(relocateShard, relocateReplica, dirA); err != nil || res.Changed {
-		t.Fatalf("RelocateReplica with the recorded DataDir = %+v, %v; want unchanged", res, err)
+	// RelocateReplica answers "Unchanged" only where StartShard accepts:
+	// the start refuses this record, so the relocation refuses too.
+	if res, err := h.RelocateReplica(relocateShard, relocateReplica, dirA); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("RelocateReplica with the recorded DataDir = %+v, %v; want ErrInvalidOperation", res, err)
 	}
 	if _, err := h.RelocateReplica(relocateShard, relocateReplica, dirB); err == nil {
 		t.Fatal("RelocateReplica of an unknown layout to another DataDir succeeded")
@@ -1433,6 +1435,64 @@ func TestStartShard_LegacyUnknownLayoutOutsideRefused(t *testing.T) {
 				return
 			}
 			assertSnapshotOutside(t, err)
+		})
+	}
+}
+
+// TestRelocate_UnknownLayoutAnswersAsStartShard pins I8 for both record
+// forms: RelocateReplica answers "Unchanged" for a recorded snapshot in no
+// replica layout only inside the shard's snapshot tree under the requested
+// DataDir, where StartShard accepts it, and refuses it everywhere else, so a
+// caller is never told to start a replica the start refuses.
+func TestRelocate_UnknownLayoutAnswersAsStartShard(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		legacy bool
+		inside bool
+	}{
+		{"Bootstrap/Outside", false, false},
+		{"Bootstrap/Inside", false, true},
+		{"Legacy/Outside", true, false},
+		{"Legacy/Inside", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, d := newRelocateDirs(t)
+			dirA := filepath.Join(root, "a")
+			seedRelocateReplica(t, d, dirA, true)
+			holder := filepath.Join(root, "elsewhere")
+			if tc.inside {
+				holder = filepath.Join(shardSnapshotBaseDir(d.node, dirA, relocateShard), "elsewhere")
+			}
+			recordUnknownLayout(t, d, dirA, holder)
+
+			var opts []HostOption
+			if tc.legacy {
+				wal, err := waldb.Open(d.wal)
+				if err != nil {
+					t.Fatalf("waldb.Open: %v", err)
+				}
+				w := &legacyBootstrapLogDB{LogDB: wal}
+				w.hide()
+				opts = append(opts, WithLogDB(w))
+			}
+			h := newRelocateHost(t, d, opts...)
+			defer mustCloseHost(t, h)
+			res, err := h.RelocateReplica(relocateShard, relocateReplica, dirA)
+			startErr := h.refuseDataDirChange(relocateShard, relocateReplica, dirA)
+			if tc.inside {
+				if err != nil || res.Changed {
+					t.Fatalf("RelocateReplica of a contained unknown layout = %+v, %v; want unchanged", res, err)
+				}
+				if startErr != nil {
+					t.Fatalf("start check of a contained unknown layout: %v", startErr)
+				}
+				return
+			}
+			var rerr *RelocateReplicaError
+			if !errors.As(err, &rerr) || !errors.Is(err, ErrInvalidOperation) {
+				t.Fatalf("RelocateReplica of an unknown layout outside the tree = %+v, %v; want *RelocateReplicaError with ErrInvalidOperation", res, err)
+			}
+			assertSnapshotOutside(t, startErr)
 		})
 	}
 }
