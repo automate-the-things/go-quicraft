@@ -358,13 +358,8 @@ func TestRelocate_LostRecordThenCalledAgain(t *testing.T) {
 			if err := os.Rename(before, c.wal); err != nil {
 				t.Fatal(err)
 			}
-			old := c.old.dataDir
-			if !tc.setDataDir {
-				old = c.old.node
-			}
-			if err := os.RemoveAll(old); err != nil {
-				t.Fatal(err)
-			}
+			// The original stays: the second call compares the copy
+			// with the snapshot the recovered log still names.
 
 			assertRefusedAt(t, c.wal, c.new)
 			h = newRelocHost(t, c.wal, c.new.node, nil)
