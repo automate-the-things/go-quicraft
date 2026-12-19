@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -344,6 +345,34 @@ func TestRelocate_DataDirMovesReplica(t *testing.T) {
 	}
 	if _, err := os.Stat(snapA); err != nil {
 		t.Fatalf("RemoveData touched the old tree %s: %v", snapA, err)
+	}
+}
+
+// TestRelocate_SyncsNewDataDirInItsParent proves the relocation makes the new
+// DataDir's own entry durable: a DataDir created just before the call is
+// named in its parent only once the parent is synced, and the record points
+// into it.
+func TestRelocate_SyncsNewDataDirInItsParent(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+
+	cfs := &countingSnapshotFS{}
+	h := newRelocateHost(t, d, withSnapshotFS(cfs))
+	defer mustCloseHost(t, h)
+	cfs.mu.Lock()
+	cfs.paths = nil
+	cfs.mu.Unlock()
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	if err != nil || !res.Changed {
+		t.Fatalf("RelocateReplica = %+v, %v; want changed", res, err)
+	}
+	cfs.mu.Lock()
+	opened := slices.Contains(cfs.paths, root)
+	cfs.mu.Unlock()
+	if !opened {
+		t.Fatalf("RelocateReplica did not sync %s, the parent of the new DataDir %s", root, dirB)
 	}
 }
 
