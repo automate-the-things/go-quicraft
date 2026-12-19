@@ -233,6 +233,103 @@ func relocatePinned(db *DB) bool {
 	return shard.metaSegments[relocKey].relocate
 }
 
+// TestRelocateNode_LaterBootstrapAloneSurvivesCompaction: the bootstrap and
+// snapshot records sit in their own segments before the relocation record.
+// A later bootstrap (a restart) releases the old bootstrap segment, which
+// compaction deletes while the relocation and snapshot segments stay pinned.
+// Replay then meets the relocation record without the bootstrap it changed:
+// the later bootstrap replaces it, so Open must succeed with the relocated
+// snapshot path.
+func TestRelocateNode_LaterBootstrapAloneSurvivesCompaction(t *testing.T) {
+	dir := t.TempDir()
+	db := openRelocateDB(t, dir)
+	defer func() {
+		if db != nil {
+			_ = db.Close()
+		}
+	}()
+	bootSeg := db.getShard(relocShard).activeSegmentID
+	if err := db.SaveBootstrap(relocShard, relocReplica, goldenWALBootstrap()); err != nil {
+		t.Fatalf("SaveBootstrap: %v", err)
+	}
+	rotateShard(t, db, relocShard)
+	if err := db.SaveSnapshot(relocShard, relocReplica, goldenWALSnapshot()); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	rotateShard(t, db, relocShard)
+	if err := db.RelocateNode(relocShard, relocReplica, "/new", "/new/snap-40"); err != nil {
+		t.Fatalf("RelocateNode: %v", err)
+	}
+	rotateShard(t, db, relocShard)
+	bs := goldenWALBootstrap()
+	bs.DataDir = "/new"
+	if err := db.SaveBootstrap(relocShard, relocReplica, bs); err != nil {
+		t.Fatalf("SaveBootstrap (restart): %v", err)
+	}
+	rotateShard(t, db, relocShard)
+	if err := db.Compact(relocShard, relocReplica); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if _, err := os.Stat(segmentPath(db, relocShard, bootSeg)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("original bootstrap segment after Compact: stat err %v, want not exist", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	db, err := Open(dir, WithBlockSize(1024), WithMaxFileSize(64*1024))
+	if err != nil {
+		t.Fatalf("Open after the original bootstrap was compacted: %v", err)
+	}
+	wantRelocated(t, db, "/new", "/new/snap-40")
+}
+
+// TestRelocateNode_LaterSnapshotAloneSurvivesCompaction: the mirror case. A
+// later snapshot releases the snapshot the relocation changed, compaction
+// deletes it while the bootstrap and relocation segments stay pinned, and
+// Open must succeed with the relocated DataDir and the later snapshot.
+func TestRelocateNode_LaterSnapshotAloneSurvivesCompaction(t *testing.T) {
+	dir := t.TempDir()
+	db := openRelocateDB(t, dir)
+	defer func() {
+		if db != nil {
+			_ = db.Close()
+		}
+	}()
+	if err := db.SaveBootstrap(relocShard, relocReplica, goldenWALBootstrap()); err != nil {
+		t.Fatalf("SaveBootstrap: %v", err)
+	}
+	rotateShard(t, db, relocShard)
+	snapSeg := db.getShard(relocShard).activeSegmentID
+	if err := db.SaveSnapshot(relocShard, relocReplica, goldenWALSnapshot()); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	rotateShard(t, db, relocShard)
+	if err := db.RelocateNode(relocShard, relocReplica, "/new", "/new/snap-40"); err != nil {
+		t.Fatalf("RelocateNode: %v", err)
+	}
+	rotateShard(t, db, relocShard)
+	later := goldenWALSnapshot()
+	later.Index, later.Filepath = 50, "/new/snap-50"
+	if err := db.SaveSnapshot(relocShard, relocReplica, later); err != nil {
+		t.Fatalf("SaveSnapshot (later): %v", err)
+	}
+	rotateShard(t, db, relocShard)
+	if err := db.Compact(relocShard, relocReplica); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if _, err := os.Stat(segmentPath(db, relocShard, snapSeg)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("original snapshot segment after Compact: stat err %v, want not exist", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	db, err := Open(dir, WithBlockSize(1024), WithMaxFileSize(64*1024))
+	if err != nil {
+		t.Fatalf("Open after the original snapshot was compacted: %v", err)
+	}
+	wantRelocated(t, db, "/new", "/new/snap-50")
+}
+
 // TestRelocateNode_EmptyDirectoryChangesThePath: DataDir "" stays "" and is
 // written as such; only the snapshot path changes.
 func TestRelocateNode_EmptyDirectoryChangesThePath(t *testing.T) {
@@ -387,7 +484,8 @@ func TestReplayRelocate_ResolvedByLaterRecords(t *testing.T) {
 	}
 
 	// A snapshot at another index is not the one the record was written
-	// for: nothing is applied.
+	// for: only the DataDir applies, and the record stays marked until a
+	// later snapshot record replaces the one it changed.
 	s = newReplayShard()
 	s.bootstraps[relocKey] = goldenWALBootstrap()
 	snap := goldenWALSnapshot()
@@ -396,11 +494,43 @@ func TestReplayRelocate_ResolvedByLaterRecords(t *testing.T) {
 	if err := s.replayRelocate(rec, 2); err != nil {
 		t.Fatalf("replayRelocate: %v", err)
 	}
-	if s.bootstraps[relocKey].DataDir != goldenWALBootstrap().DataDir || s.snapshots[relocKey].Filepath != snap.Filepath {
+	if s.snapshots[relocKey].Filepath != snap.Filepath {
 		t.Fatal("a relocation for snapshot 40 changed the records of snapshot 30")
+	}
+	if got := s.bootstraps[relocKey].DataDir; got != "/new" {
+		t.Fatalf("DataDir = %q, want the relocated /new", got)
 	}
 	if keys := s.unresolvedRelocations(); len(keys) != 1 {
 		t.Fatalf("unresolved = %v, want the mismatched record marked", keys)
+	}
+	s.setBootstrapSegment(relocKey, 3)
+	if keys := s.unresolvedRelocations(); len(keys) != 1 {
+		t.Fatalf("unresolved after a later bootstrap alone = %v, want the snapshot half still marked", keys)
+	}
+	s.setSnapshotSegment(relocKey, 3)
+	if keys := s.unresolvedRelocations(); len(keys) != 0 {
+		t.Fatalf("unresolved after a later snapshot = %v, want none", keys)
+	}
+
+	// The bootstrap half alone: a later bootstrap clears it although the
+	// relocation still awaits a later snapshot (the compacted-bootstrap
+	// state of TestRelocateNode_LaterBootstrapAloneSurvivesCompaction).
+	s = newReplayShard()
+	snap.Index = 40
+	s.snapshots[relocKey] = snap
+	if err := s.replayRelocate(rec, 2); err != nil {
+		t.Fatalf("replayRelocate: %v", err)
+	}
+	if got := s.snapshots[relocKey].Filepath; got != "/new/snap" {
+		t.Fatalf("Filepath = %q, want the relocated /new/snap", got)
+	}
+	if keys := s.unresolvedRelocations(); len(keys) != 1 {
+		t.Fatalf("unresolved without a bootstrap = %v, want marked", keys)
+	}
+	s.bootstraps[relocKey] = goldenWALBootstrap()
+	s.setBootstrapSegment(relocKey, 3)
+	if keys := s.unresolvedRelocations(); len(keys) != 0 {
+		t.Fatalf("unresolved after a later bootstrap = %v, want none", keys)
 	}
 }
 
