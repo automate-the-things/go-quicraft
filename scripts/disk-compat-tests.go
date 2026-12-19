@@ -603,7 +603,6 @@ func isTestingT(typ ast.Expr, tp testingPkg) bool {
 	return false
 }
 
-
 // isTestingTPtr reports whether typ is *testing.T, the one type whose
 // methods are proven to be package testing's own. A testing.TB is an
 // interface: a type that embeds a *testing.T is one, and can declare a
@@ -1039,7 +1038,6 @@ func indexDecls(files []*ast.File) *pkgDecls {
 	}
 	return d
 }
-
 
 // setPlain records whether the function or method key, declared with type
 // ft, has plain results: only when every declaration of key has. The scan
