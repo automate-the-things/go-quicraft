@@ -3209,6 +3209,66 @@ func (h *rejectingSnapshotHandler) HandleSnapshot([]proto.SnapshotChunk, PeerAut
 	return errors.New("snapshot rejected")
 }
 
+// TestNetFaultSnapshotStream_CutMidTransferStopsTheStream pins the per-chunk
+// cut check on the streaming path: a transfer that opened before a cut and is
+// resumed after it must stop at the next chunk, never reaching the cut replica
+// nor counting as delivered after a mark taken before it opened.
+func TestNetFaultSnapshotStream_CutMidTransferStopsTheStream(t *testing.T) {
+	t1, _, _, handler2, cleanup := transportPair(t, 42)
+	defer cleanup()
+	if !netFaultEnabled {
+		t.Skip("snapshot streams are cut mid-transfer only in a quicraft_netfault build")
+	}
+	t.Cleanup(netfault.Heal)
+	const replica = 2
+	opened := make(chan struct{})
+	resume := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(resume) }) }
+	defer release()
+	sent := make(chan error, 1)
+	meta := SnapshotHeader{ShardID: 1, ReplicaID: replica, Index: 200, Term: 10, ChunkCount: 3}
+	mark := netfault.SnapshotMark()
+	go func() {
+		sent <- t1.SendSnapshotStreaming(meta, netFaultSnapshotChunks(200, 3, func() {
+			close(opened)
+			<-resume
+		}))
+	}()
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the snapshot stream never opened")
+	}
+	netfault.Isolate(replica)
+	if netfault.BlockedCount() == 0 {
+		t.Fatal("the cut was never installed")
+	}
+	release()
+	select {
+	case err := <-sent:
+		if err == nil {
+			t.Fatal("a snapshot stream resumed through a cut completed")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a snapshot stream resumed through a cut never returned")
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if n := handler2.snapshotCount.Load(); n != 0 {
+			t.Fatalf("%d snapshots reached a replica cut mid-transfer", n)
+		}
+		if netfault.SnapshotDeliveredAfter(replica, mark) {
+			t.Fatal("a transfer cut mid-stream counted as delivered")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	netfault.Heal()
+	if n := netfault.BlockedCount(); n != 0 {
+		t.Fatalf("%d faults left installed after Heal", n)
+	}
+}
+
 // TestNetFaultStandIns_NormalBuild checks that a normal build's stand-ins for
 // the injector decide nothing: no drop, the zero action, no stream identity.
 // In an integration build they forward to the injector, which its own
