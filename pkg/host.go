@@ -13945,16 +13945,23 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	// snapshot are gone but whose hold survived lost acknowledged entries; it
 	// is not the shard's first start, and the bootstrap entry must not be
 	// written again over the log it lost.
-	// A LogDB that is no logdb.LogHoldStore can hold no hold.
-	if holds, ok := h.logdb.(logdb.LogHoldStore); ok {
-		if _, held, holdErr := holds.GetLogHold(shardID, replicaID); holdErr != nil {
-			return false, holdErr
-		} else if held {
-			persisted = true
-		}
+	held, holdErr := h.logHeld(shardID, replicaID)
+	if holdErr != nil {
+		return false, holdErr
 	}
 
-	return persisted, nil
+	return persisted || held, nil
+}
+
+// logHeld reports whether the replica has a log hold. A LogDB that is no
+// logdb.LogHoldStore can hold no hold.
+func (h *Host) logHeld(shardID, replicaID uint64) (bool, error) {
+	holds, ok := h.logdb.(logdb.LogHoldStore)
+	if !ok {
+		return false, nil
+	}
+	_, held, err := holds.GetLogHold(shardID, replicaID)
+	return held, err
 }
 
 // logdbMembershipToProto converts a logdb.Membership to a proto.Membership.
