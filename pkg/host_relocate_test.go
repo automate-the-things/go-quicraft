@@ -568,6 +568,50 @@ func TestRelocate_NoBootstrapRecordIsUnchanged(t *testing.T) {
 	}
 }
 
+// TestRelocate_LegacyJoinWithoutBootstrapMoves: a replica that joined before
+// joins were recorded has a snapshot record and no bootstrap record. Its
+// copied tree must be relocatable: StartShard refuses the copy and names
+// RelocateReplica, so a call that reported "unchanged" without looking at the
+// snapshot record would leave the operator with no way forward.
+func TestRelocate_LegacyJoinWithoutBootstrapMoves(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+
+	wal, err := waldb.Open(d.wal)
+	if err != nil {
+		t.Fatalf("waldb.Open: %v", err)
+	}
+	w := &legacyBootstrapLogDB{LogDB: wal}
+	w.hide()
+	h := newRelocateHost(t, d, WithLogDB(w))
+	defer mustCloseHost(t, h)
+
+	snapA := engine.ReplicaSnapshotDir(shardSnapshotBaseDir("", dirA, relocateShard), relocateShard, relocateReplica)
+	snapB := engine.ReplicaSnapshotDir(shardSnapshotBaseDir("", dirB, relocateShard), relocateShard, relocateReplica)
+	if err := h.refuseDataDirChange(relocateShard, relocateReplica, dirB); !errors.As(err, new(*dataDirChangedError)) {
+		t.Fatalf("start check on B before the call = %v, want *dataDirChangedError", err)
+	}
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	if err != nil || !res.Changed || res.PreviousDataDir != dirA {
+		t.Fatalf("RelocateReplica = %+v, %v; want changed from %s", res, err, dirA)
+	}
+	if !pathWithin(res.SnapshotPath, snapB) || !pathWithin(res.PreviousSnapshotPath, snapA) {
+		t.Fatalf("RelocateReplica snapshot %s -> %s, want %s -> %s", res.PreviousSnapshotPath, res.SnapshotPath, snapA, snapB)
+	}
+	ss, err := w.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil || ss.Filepath != res.SnapshotPath {
+		t.Fatalf("recorded snapshot = %q, %v; want %q", ss.Filepath, err, res.SnapshotPath)
+	}
+	if err := h.refuseDataDirChange(relocateShard, relocateReplica, dirB); err != nil {
+		t.Fatalf("start check on B after the call: %v", err)
+	}
+	if err := h.refuseDataDirChange(relocateShard, relocateReplica, dirA); !errors.As(err, new(*dataDirChangedError)) {
+		t.Fatalf("start check on A after the call = %v, want *dataDirChangedError", err)
+	}
+}
+
 // TestRelocate_EmptyDataDirWithoutSnapshotIsUnchanged: with no snapshot and
 // the same DataDir there is nothing to change.
 func TestRelocate_EmptyDataDirWithoutSnapshotIsUnchanged(t *testing.T) {

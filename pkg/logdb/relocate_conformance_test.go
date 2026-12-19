@@ -38,6 +38,25 @@ func TestRelocateNode_SameAsWAL(t *testing.T) {
 			t.Fatalf("GetBootstrap after refused relocation = ok %v, err %v; want absent", ok, err)
 		}
 
+		// A node that joined before joins were recorded: a snapshot record
+		// naming a file and no bootstrap record. Its path relocates alone,
+		// and no bootstrap record appears.
+		const legacyReplica = replicaID + 1
+		legacy := logdb.Snapshot{Index: 9, Term: 2, Filepath: "/old/legacy-snap"}
+		if err := db.SaveSnapshot(shardID, legacyReplica, legacy); err != nil {
+			t.Fatalf("SaveSnapshot (legacy): %v", err)
+		}
+		if err := db.RelocateNode(shardID, legacyReplica, "/new", "/new/legacy-snap"); err != nil {
+			t.Fatalf("RelocateNode of a legacy node: %v", err)
+		}
+		db = r.Reopen(t)
+		if _, ok, err := db.GetBootstrap(shardID, legacyReplica); err != nil || ok {
+			t.Fatalf("GetBootstrap after a legacy relocation = ok %v, err %v; want absent", ok, err)
+		}
+		if ss, err := db.GetSnapshot(shardID, legacyReplica); err != nil || ss.Filepath != "/new/legacy-snap" || ss.Index != 9 {
+			t.Fatalf("GetSnapshot after a legacy relocation = %+v, %v; want /new/legacy-snap at 9", ss, err)
+		}
+
 		boot := logdb.Bootstrap{Addresses: map[uint64]string{1: "a:1", 2: "b:2"}, Type: 3, DataDir: "/old"}
 		if err := db.SaveBootstrap(shardID, replicaID, boot); err != nil {
 			t.Fatalf("SaveBootstrap: %v", err)

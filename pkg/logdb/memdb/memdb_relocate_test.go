@@ -178,10 +178,9 @@ func TestRelocateNode_Refusals(t *testing.T) {
 			want:  logdb.ErrNoBootstrap,
 		},
 		{
-			name:     "snapshot record but no bootstrap",
-			setup:    relocSetup{snapshot: true, snapPath: relocOldSnap},
-			snapPath: relocNewSnap,
-			want:     logdb.ErrNoBootstrap,
+			name:  "snapshot record without a path and no bootstrap",
+			setup: relocSetup{snapshot: true},
+			want:  logdb.ErrNoBootstrap,
 		},
 		{
 			name:  "recorded snapshot path but none given",
@@ -235,6 +234,24 @@ func TestRelocateNode_Refusals(t *testing.T) {
 				t.Fatalf("snapshot Filepath = %q (%v) after a refusal, want %q", snap.Filepath, err, tc.setup.snapPath)
 			}
 		})
+	}
+}
+
+// TestRelocateNode_LegacyNodeWithoutBootstrap: a node that joined before
+// joins were recorded has a snapshot record naming a file and no bootstrap
+// record. Its snapshot path relocates alone and no bootstrap record is
+// created, as in waldb.
+func TestRelocateNode_LegacyNodeWithoutBootstrap(t *testing.T) {
+	db := relocSetup{snapshot: true, snapPath: relocOldSnap}.build(t)
+	if err := db.RelocateNode(relocShard, relocReplica, relocNewDir, relocNewSnap); err != nil {
+		t.Fatalf("RelocateNode without bootstrap: %v", err)
+	}
+	if _, ok, err := db.GetBootstrap(relocShard, relocReplica); err != nil || ok {
+		t.Fatalf("GetBootstrap = ok %v, err %v; want no bootstrap record", ok, err)
+	}
+	snap, err := db.GetSnapshot(relocShard, relocReplica)
+	if err != nil || snap.Filepath != relocNewSnap {
+		t.Fatalf("snapshot Filepath = %q (%v), want %q", snap.Filepath, err, relocNewSnap)
 	}
 }
 

@@ -330,6 +330,57 @@ func TestRelocateNode_LaterSnapshotAloneSurvivesCompaction(t *testing.T) {
 	wantRelocated(t, db, "/new", "/new/snap-50")
 }
 
+// TestRelocateNode_LegacyNodeWithoutBootstrap: a node that joined before
+// joins were recorded has a snapshot record and no bootstrap record. Its
+// snapshot path relocates alone: no bootstrap record is created, the record
+// does not await one, and a reopen accepts the log with the new path.
+func TestRelocateNode_LegacyNodeWithoutBootstrap(t *testing.T) {
+	dir := t.TempDir()
+	db := openRelocateDB(t, dir)
+	defer func() {
+		if db != nil {
+			_ = db.Close()
+		}
+	}()
+	if err := db.SaveSnapshot(relocShard, relocReplica, goldenWALSnapshot()); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	if err := db.RelocateNode(relocShard, relocReplica, "/new", "/new/snap-40"); err != nil {
+		t.Fatalf("RelocateNode without bootstrap: %v", err)
+	}
+	check := func(when string) {
+		t.Helper()
+		if _, ok, err := db.GetBootstrap(relocShard, relocReplica); err != nil || ok {
+			t.Fatalf("%s: GetBootstrap = ok %v, err %v; want no bootstrap record", when, ok, err)
+		}
+		ss, err := db.GetSnapshot(relocShard, relocReplica)
+		if err != nil || ss.Filepath != "/new/snap-40" {
+			t.Fatalf("%s: GetSnapshot = %q, %v; want /new/snap-40", when, ss.Filepath, err)
+		}
+	}
+	check("after RelocateNode")
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	var err error
+	db, err = Open(dir, WithBlockSize(1024), WithMaxFileSize(64*1024))
+	if err != nil {
+		t.Fatalf("Open after a legacy relocation: %v", err)
+	}
+	check("after reopen")
+
+	// Only the snapshot path was changed, so a later snapshot alone
+	// releases the pin.
+	later := goldenWALSnapshot()
+	later.Index, later.Filepath = 50, "/new/snap-50"
+	if err := db.SaveSnapshot(relocShard, relocReplica, later); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	if relocatePinned(db) {
+		t.Fatal("legacy relocation pin kept after a later snapshot")
+	}
+}
+
 // TestRelocateNode_EmptyDirectoryChangesThePath: DataDir "" stays "" and is
 // written as such; only the snapshot path changes.
 func TestRelocateNode_EmptyDirectoryChangesThePath(t *testing.T) {
