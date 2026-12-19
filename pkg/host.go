@@ -13945,10 +13945,13 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	// snapshot are gone but whose hold survived lost acknowledged entries; it
 	// is not the shard's first start, and the bootstrap entry must not be
 	// written again over the log it lost.
-	if _, held, holdErr := h.logdb.GetLogHold(shardID, replicaID); holdErr != nil {
-		return false, holdErr
-	} else if held {
-		persisted = true
+	// A LogDB that is no logdb.LogHoldStore can hold no hold.
+	if holds, ok := h.logdb.(logdb.LogHoldStore); ok {
+		if _, held, holdErr := holds.GetLogHold(shardID, replicaID); holdErr != nil {
+			return false, holdErr
+		} else if held {
+			persisted = true
+		}
 	}
 
 	return persisted, nil

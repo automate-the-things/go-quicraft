@@ -263,17 +263,6 @@ func (m *memLogDB) GetBootstrap(shardID, replicaID uint64) (Bootstrap, bool, err
 	return b, ok, nil
 }
 
-// SaveLogHold accepts the hold and keeps nothing: this fake is never held.
-func (m *memLogDB) SaveLogHold(_, _ uint64, _ LogHold) error { return nil }
-
-// GetLogHold reports no hold.
-func (m *memLogDB) GetLogHold(_, _ uint64) (LogHold, bool, error) {
-	return LogHold{}, false, nil
-}
-
-// ClearLogHold does nothing.
-func (m *memLogDB) ClearLogHold(_, _ uint64) error { return nil }
-
 func (m *memLogDB) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

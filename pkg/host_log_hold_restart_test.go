@@ -74,6 +74,35 @@ func TestRecoverLogReader_ClearedLogHoldIsFirstStart(t *testing.T) {
 	}
 }
 
+// noLogHoldDB is a LogDB that is no logdb.LogHoldStore: embedding the LogDB
+// interface hides the MemDB's hold methods.
+type noLogHoldDB struct {
+	logdb.LogDB
+}
+
+// TestRecoverLogReader_NoLogHoldStoreIsFirstStart: a LogDB without the
+// optional hold store holds no hold, so a replica with nothing stored starts
+// fresh and recovery does not fail on the missing interface.
+func TestRecoverLogReader_NoLogHoldStoreIsFirstStart(t *testing.T) {
+	db := noLogHoldDB{LogDB: memdb.New()}
+	if _, ok := logdb.LogDB(db).(logdb.LogHoldStore); ok {
+		t.Fatal("noLogHoldDB is a logdb.LogHoldStore; the test would not drive the fallback")
+	}
+	h, err := NewHost(testHostConfig(t), WithLogDB(db), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer h.Close()
+
+	persisted, err := h.recoverLogReader(logdb.NewLogReader(1, 1, db), 1, 1)
+	if err != nil {
+		t.Fatalf("recoverLogReader: %v", err)
+	}
+	if persisted {
+		t.Fatal("recoverLogReader read an empty LogDB without a hold store as a restart")
+	}
+}
+
 // failingLogHoldDB fails GetLogHold, to show recoverLogReader reports the
 // failure instead of reading it as "not held".
 type failingLogHoldDB struct {
