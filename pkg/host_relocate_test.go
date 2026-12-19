@@ -825,7 +825,6 @@ func TestRelocate_WaitsForEpochPurge(t *testing.T) {
 	}
 }
 
-
 // TestRelocate_RetentionPurgeWaitsForHold covers the scheduled key-rotation
 // purge: purgeRetainedEpochs computes the global safe floor and drops keys, so
 // it must wait for the same lock RelocateReplica holds. Without it a retention
