@@ -376,6 +376,42 @@ func TestRelocate_SyncsNewDataDirInItsParent(t *testing.T) {
 	}
 }
 
+// parentSyncFailFS fails to open one directory, so syncing it fails.
+type parentSyncFailFS struct {
+	osSnapshotFS
+	dir string
+}
+
+func (f parentSyncFailFS) Open(name string) (snapshotFile, error) {
+	if name == f.dir {
+		return nil, errInjectedRelocateParentSync
+	}
+	return f.osSnapshotFS.Open(name)
+}
+
+var errInjectedRelocateParentSync = errors.New("injected parent sync failure")
+
+// TestRelocate_ParentSyncFailureRefused proves a failed sync of the new
+// DataDir's parent refuses the call before the record is written.
+func TestRelocate_ParentSyncFailureRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+
+	h := newRelocateHost(t, d, withSnapshotFS(parentSyncFailFS{dir: root}))
+	defer mustCloseHost(t, h)
+	_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, errInjectedRelocateParentSync) || re.Path != root {
+		t.Fatalf("RelocateReplica = %v, want *RelocateReplicaError on %s wrapping the sync failure", err, root)
+	}
+	bs, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+	if err != nil || !ok || bs.DataDir != dirA {
+		t.Fatalf("bootstrap after the refusal = %+v, %v, %v; want DataDir %s unchanged", bs, ok, err, dirA)
+	}
+}
+
 // waitStopped waits until the shard has left h.
 func waitStopped(t *testing.T, h *Host) {
 	t.Helper()
