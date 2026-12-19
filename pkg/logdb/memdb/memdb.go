@@ -1025,6 +1025,46 @@ func (m *MemDB) GetBootstrap(shardID uint64, replicaID uint64) (logdb.Bootstrap,
 	return boot, true, nil
 }
 
+// RelocateNode replaces the DataDir of the node's bootstrap record and the
+// Filepath of its snapshot record together, under the node's lock, with the
+// refusals waldb makes (see logdb.LogDB.RelocateNode).
+func (m *MemDB) RelocateNode(shardID uint64, replicaID uint64, dataDir string, snapshotPath string) error {
+	if m.closed.Load() {
+		return logdb.ErrClosed
+	}
+	if err := m.beginWrite(); err != nil {
+		return err
+	}
+	defer m.removalMu.RUnlock()
+
+	// A node with no record at all has no bootstrap: refuse it before
+	// withNode would create an empty one.
+	if m.retired(shardID, replicaID) {
+		return logdb.ErrReplicaRetired
+	}
+	nd, err := m.readNode(shardID, replicaID)
+	if err != nil {
+		return err
+	}
+	if nd == nil {
+		return logdb.ErrNoBootstrap
+	}
+	return m.withNode(shardID, replicaID, func(nd *nodeData) error {
+		if !nd.hasBoot {
+			return logdb.ErrNoBootstrap
+		}
+		recordedPath := nd.hasSnap && nd.snapshot.Filepath != ""
+		if recordedPath != (snapshotPath != "") {
+			return logdb.ErrRelocateSnapshotPath
+		}
+		nd.bootstrap.DataDir = dataDir
+		if nd.hasSnap {
+			nd.snapshot.Filepath = snapshotPath
+		}
+		return nil
+	})
+}
+
 // getNode returns the nodeData for the given key, or nil if it does not exist.
 func (m *MemDB) getNode(shardID, replicaID uint64) *nodeData {
 	key := nodeKey{shardID: shardID, replicaID: replicaID}

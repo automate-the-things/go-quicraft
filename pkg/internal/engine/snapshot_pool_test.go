@@ -172,6 +172,7 @@ func (db *snapshotTestLogDB) ListNodeInfo() ([]logdb.NodeInfo, error) {
 }
 
 func (db *snapshotTestLogDB) SaveBootstrap(_, _ uint64, _ logdb.Bootstrap) error { return nil }
+func (db *snapshotTestLogDB) RelocateNode(_, _ uint64, _, _ string) error        { return nil }
 
 func (db *snapshotTestLogDB) GetBootstrap(_, _ uint64) (logdb.Bootstrap, bool, error) {
 	return logdb.Bootstrap{}, false, nil

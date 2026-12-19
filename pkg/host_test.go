@@ -277,6 +277,23 @@ func (m *mockLogDB) GetBootstrap(shardID, replicaID uint64) (logdb.Bootstrap, bo
 	return b, ok, nil
 }
 
+func (m *mockLogDB) RelocateNode(shardID, replicaID uint64, dataDir, snapshotPath string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := mockNodeKey{shardID, replicaID}
+	b, ok := m.bootstraps[key]
+	if !ok {
+		return logdb.ErrNoBootstrap
+	}
+	b.DataDir = dataDir
+	m.bootstraps[key] = b
+	if ss, ok := m.snapshots[key]; ok {
+		ss.Filepath = snapshotPath
+		m.snapshots[key] = ss
+	}
+	return nil
+}
+
 func (m *mockLogDB) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
