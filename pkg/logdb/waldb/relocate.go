@@ -23,15 +23,23 @@ import (
 )
 
 // Relocation encoding layout (payloadTypeRelocate):
-// [ShardID:8][ReplicaID:8][SnapshotIndex:8]
+// [ShardID:8][ReplicaID:8][SnapshotIndex:8][Flags:1]
 // [DataDirLen:4][DataDir:N][SnapshotPathLen:4][SnapshotPath:N]
 //
 // SnapshotIndex is the index of the snapshot record whose Filepath the
 // relocation replaces, 0 when the node had no snapshot record. Replay applies
 // the record only to that snapshot, so a record can never move the path of a
-// snapshot it was not written for. Both strings are always present, possibly
-// zero-length: DataDir "" is a stated value, as in a bootstrap record.
-const relocateRecordBaseSize = 8 + 8 + 8 + 4 + 4 // 32 bytes
+// snapshot it was not written for. Flags bit 0 (relocateFlagBootstrap) is set
+// when the node had a bootstrap record when the relocation was written: replay
+// then requires that record (or a later one) and otherwise marks the
+// relocation unresolved. Every other flag bit is zero. Both strings are always
+// present, possibly zero-length: DataDir "" is a stated value, as in a
+// bootstrap record.
+const relocateRecordBaseSize = 8 + 8 + 8 + 1 + 4 + 4 // 33 bytes
+
+// relocateFlagBootstrap is the relocation record's flag bit stating that the
+// node had a bootstrap record whose DataDir the relocation replaces.
+const relocateFlagBootstrap byte = 1
 
 // maxRelocatePathLen bounds each of the two paths a relocation record may
 // declare, so a corrupt length cannot drive a huge allocation. It is the
@@ -129,7 +137,11 @@ func (s *walShard) writeRelocate(key nodeKey, dataDir, snapshotPath string, snap
 	binary.LittleEndian.PutUint64(buf[1:], key.ShardID)
 	binary.LittleEndian.PutUint64(buf[9:], key.ReplicaID)
 	binary.LittleEndian.PutUint64(buf[17:], snapIndex)
-	pos := 25
+	buf[25] = 0
+	if hasBoot {
+		buf[25] = relocateFlagBootstrap
+	}
+	pos := 26
 	binary.LittleEndian.PutUint32(buf[pos:], uint32(len(dataDir)))
 	pos += 4
 	pos += copy(buf[pos:], dataDir)
@@ -178,11 +190,12 @@ func (s *walShard) applyRelocateLocked(key nodeKey, dataDir, snapshotPath string
 // relocation was written for. A half that cannot apply is marked missing:
 // that is the state of a removed node whose records garbage collection took
 // in part, or of a node whose later bootstrap (or snapshot) record let
-// compaction take the one this record changed, and that later record clears
-// the mark. Open refuses a node that still has one at the end of replay and
-// is not retired (ErrRelocateRecordUnresolved). A record naming a snapshot
-// is never marked for a missing bootstrap: a node that joined before joins
-// were recorded has none, and RelocateNode moves its snapshot path alone.
+// compaction take the one this record changed, and only that later record
+// clears the mark. Open refuses a node that still has one at the end of
+// replay and is not retired (ErrRelocateRecordUnresolved). The bootstrap
+// half is required only when the record's relocateFlagBootstrap says the
+// node had a bootstrap record: a node that joined before joins were recorded
+// has none, and RelocateNode moves its snapshot path alone.
 func (s *walShard) replayRelocate(data []byte, segID uint64) error {
 	if len(data) < relocateRecordBaseSize {
 		slog.Error("waldb: truncated relocation record during replay",
@@ -192,7 +205,14 @@ func (s *walShard) replayRelocate(data []byte, segID uint64) error {
 	shardID := binary.LittleEndian.Uint64(data[0:])
 	replicaID := binary.LittleEndian.Uint64(data[8:])
 	snapIndex := binary.LittleEndian.Uint64(data[16:])
-	pos := 24
+	flags := data[24]
+	if flags&^relocateFlagBootstrap != 0 {
+		slog.Error("waldb: relocation record has unknown flags during replay",
+			"segment_id", segID, "flags", flags)
+		return ErrTruncatedRelocateRecord
+	}
+	hadBoot := flags&relocateFlagBootstrap != 0
+	pos := 25
 	dataDir, pos, ok := readRelocateString(data, pos)
 	if !ok {
 		return ErrTruncatedRelocateRecord
@@ -206,9 +226,10 @@ func (s *walShard) replayRelocate(data []byte, segID uint64) error {
 			"segment_id", segID, "parsed", pos, "length", len(data))
 		return ErrTruncatedRelocateRecord
 	}
-	// A record with no snapshot cannot carry a snapshot path: RelocateNode
-	// never writes one.
-	if snapIndex == 0 && snapshotPath != "" {
+	// A record with no snapshot cannot carry a snapshot path, and a node with
+	// neither a bootstrap nor a snapshot record cannot be relocated:
+	// RelocateNode never writes either.
+	if snapIndex == 0 && (snapshotPath != "" || !hadBoot) {
 		return ErrTruncatedRelocateRecord
 	}
 
@@ -229,7 +250,7 @@ func (s *walShard) replayRelocate(data []byte, segID uint64) error {
 		snap.Filepath = snapshotPath
 		s.snapshots[key] = snap
 	}
-	s.setRelocateSegment(key, segID, hasBoot, snapIndex != 0, !hasBoot && snapIndex == 0, !snapMatches)
+	s.setRelocateSegment(key, segID, hadBoot, snapIndex != 0, hadBoot && !hasBoot, snapIndex != 0 && !snapMatches)
 	return nil
 }
 

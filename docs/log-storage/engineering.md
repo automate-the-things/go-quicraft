@@ -526,17 +526,20 @@ bytes after `DataDir`. `DataDirLen` is bounded at 4096
 **Relocation** (`0x10`), written by `RelocateNode`:
 
 ```
-[ShardID:8][ReplicaID:8][SnapshotIndex:8]
-[DataDirLen:4][DataDir:N][SnapshotPathLen:4][SnapshotPath:N]   base 32 bytes (relocateRecordBaseSize)
+[ShardID:8][ReplicaID:8][SnapshotIndex:8][Flags:1]
+[DataDirLen:4][DataDir:N][SnapshotPathLen:4][SnapshotPath:N]   base 33 bytes (relocateRecordBaseSize)
 ```
 
 One record replaces the `DataDir` of the node's bootstrap record and the
 `Filepath` of its snapshot record, so a crash leaves either both old values or
 both new ones. `DataDir` "" is a stated value, as in a bootstrap record.
 `SnapshotIndex` is the index of the snapshot record the relocation changes, 0
-when the node had none; then `SnapshotPath` must be empty. Both lengths are
-bounded at 4096 (`maxRelocatePathLen`). A short record, a length past its end,
-trailing bytes, or a path with index 0 is `ErrTruncatedRelocateRecord`.
+when the node had none; then `SnapshotPath` must be empty. `Flags` bit 0
+(`relocateFlagBootstrap`) is set when the node had a bootstrap record when the
+record was written; every other bit is zero. Both lengths are bounded at 4096
+(`maxRelocatePathLen`). A short record, a length past its end, trailing bytes,
+an unknown flag bit, a path with index 0, or index 0 without the bootstrap flag
+is `ErrTruncatedRelocateRecord`.
 
 Replay applies the `DataDir` to the node's bootstrap record and the path to its
 snapshot record when that is the one at `SnapshotIndex`, each half on its own;
@@ -547,10 +550,11 @@ created. Its segment stays pinned until a later bootstrap record (when the node
 had one) and, when it changed a snapshot path, a later snapshot record have
 been written. Compaction can meanwhile take the bootstrap (or snapshot) the
 record changed once a later one replaced it, so replay can meet the record
-without it: a missing snapshot, or a missing bootstrap under a record naming
-no snapshot, is held missing until the later record of its kind is replayed.
-A record naming a snapshot is not held for a missing bootstrap, since a node
-without one is relocated by design. A half no later record replaces is
+without it: a missing snapshot, or a missing bootstrap under a record with the
+bootstrap flag, is held missing, and its segment pinned, until the later
+record of its kind is replayed; a record of the other kind does not resolve
+it. A record without the bootstrap flag is not held for a missing bootstrap,
+since a node without one is relocated by design. A half no later record replaces is
 refused at the open with `ErrRelocateRecordUnresolved` (wrapped in a
 `RelocateError` naming the node), unless the node is retired.
 

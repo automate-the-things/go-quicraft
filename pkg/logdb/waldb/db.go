@@ -85,13 +85,13 @@ type metaSegments struct {
 	relocateAwaitsSnapshot  bool
 	// relocateMissingSnapshot is set when replay found the relocation
 	// record without the snapshot record at the index it names, and
-	// relocateMissingBootstrap when it found a record naming no snapshot
-	// without a bootstrap record (RelocateNode writes such a record only for
-	// a node with one). Compaction takes either only once a later record of
-	// the same kind replaced it, so that later record clears the mark. Open
-	// refuses a node that still has one at the end of replay and is not
-	// retired. A record naming a snapshot is not refused for a missing
-	// bootstrap: a node that joined before joins were recorded has none.
+	// relocateMissingBootstrap when it found a record whose
+	// relocateFlagBootstrap says the node had a bootstrap record without
+	// one. Compaction takes either only once a later record of the same kind
+	// replaced it, so only that later record clears the mark; a record of the
+	// other kind does not. Open refuses a node that still has one at the end
+	// of replay and is not retired. A record written for a node that joined
+	// before joins were recorded has no bootstrap flag and needs none.
 	relocateMissingBootstrap bool
 	relocateMissingSnapshot  bool
 }
@@ -5643,13 +5643,14 @@ func (s *walShard) setRelocateSegment(key nodeKey, segID uint64, changedBootstra
 
 // releaseRelocatePin drops the relocation pin once a later bootstrap record
 // and, if it is awaited, a later snapshot record have replaced what the
-// relocation record changed.
+// relocation record changed. A record of one kind never resolves the other:
+// a half replay marked missing stays marked, and pinned, until a record of
+// its own kind clears it (setBootstrapSegment, setSnapshotSegment).
 func (m *metaSegments) releaseRelocatePin() {
-	if m.relocate && !m.relocateAwaitsBootstrap && !m.relocateAwaitsSnapshot {
+	if m.relocate && !m.relocateAwaitsBootstrap && !m.relocateAwaitsSnapshot &&
+		!m.relocateMissingBootstrap && !m.relocateMissingSnapshot {
 		m.relocate = false
 		m.relocateSeg = 0
-		m.relocateMissingBootstrap = false
-		m.relocateMissingSnapshot = false
 	}
 }
 
