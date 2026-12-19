@@ -552,8 +552,9 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		// snapshot event number, divides the streams numbered below cutMark:
 		// one whose final chunk was written before the cut completed before
 		// it, and may be received during the isolation; one still in
-		// progress, its final write included, may not (SnapshotLeaks, checked
-		// once the rejoin is in).
+		// progress may not (SnapshotLeaks, checked once the rejoin is in). A
+		// final chunk is written and recorded finished in one step against
+		// the cut, so the cut cannot land mid-write.
 		cutMark := netfault.SnapshotMark()
 		requireInstalled(t)
 		requireCut(t, shardID, []int{idx}, rest)
@@ -628,9 +629,11 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		t.Logf("round %d: %d snapshot recoveries began on node[%d] during its isolation (from streams opened before the cut; none is credited, only one begun after the rejoin baseline is)",
 			round, recoveries.mark()-begun, idx)
 		rejoin := netfault.RejoinMark(replica)
-		// Bounded by the rejoin's own mark, the check covers every delivery
+		// Bounded by the rejoin's own mark, the check covers every reception
 		// up to the moment the cut was lifted: none falls between the check
-		// and the rejoin.
+		// and the rejoin. A reception is reported before its handler runs,
+		// so a handler still waiting on the Raft verdict at the rejoin
+		// cannot move it past the window.
 		if leaks := netfault.SnapshotLeaks(replica, cut, rejoin); len(leaks) != 0 {
 			t.Fatalf("round %d: snapshot streams %v, in progress when node[%d] was isolated, reached it during the isolation: the cut leaked",
 				round, leaks, idx)

@@ -64,16 +64,19 @@ func netFaultSnapshotStarted(from, to uint64) (uint64, bool) {
 	return netfault.SnapshotStarted(from, to)
 }
 
-// netFaultSnapshotChunk asks the injector whether a chunk of a snapshot
-// stream from->to may be written: not if its link is cut.
-func netFaultSnapshotChunk(from, to uint64) bool {
-	return netfault.SnapshotChunk(from, to)
+// netFaultSnapshotChunkWrite runs write, the write of a chunk of the snapshot
+// stream identified stream from->to, unless its link is cut, and reports
+// whether the chunk cleared the cut. The final chunk is checked, written and
+// recorded finished in one step against cut changes.
+func netFaultSnapshotChunkWrite(from, to, stream uint64, final bool, write func() error) (bool, error) {
+	return netfault.SnapshotChunkWrite(from, to, stream, final, write)
 }
 
-// netFaultSnapshotFinished tells the injector the final chunk of the snapshot
-// stream identified stream was written.
-func netFaultSnapshotFinished(stream uint64) {
-	netfault.SnapshotFinished(stream)
+// netFaultSnapshotReceived tells the injector the receiver of the link
+// from->to received every chunk of the snapshot stream identified stream,
+// before its handler runs.
+func netFaultSnapshotReceived(from, to, stream uint64) {
+	netfault.SnapshotReceived(from, to, stream)
 }
 
 // netFaultSnapshotDelivered tells the injector the receiver of the link
