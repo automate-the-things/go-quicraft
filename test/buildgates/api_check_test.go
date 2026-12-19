@@ -200,6 +200,7 @@ func TestAPICheckGate(t *testing.T) {
 	})
 
 	const approvePlanted = "v1.0.0-rc.1 example.com/apigate - Planted: removed\n"
+	const approveKept = "v1.0.0-rc.1 example.com/apigate - Kept: removed\n"
 
 	t.Run("approved removal in a pre-release passes", func(t *testing.T) {
 		r := newAPIGateRepo(t, "v1.0.0-rc.1")
@@ -234,7 +235,7 @@ func TestAPICheckGate(t *testing.T) {
 	t.Run("unreported approval fails", func(t *testing.T) {
 		r := newAPIGateRepo(t, "v1.0.0-rc.1")
 		r.removePlanted("1.0.0-rc.2")
-		r.write("scripts/api-approved.txt", approvePlanted+"v1.0.0-rc.1 example.com/apigate - Kept: removed\n")
+		r.write("scripts/api-approved.txt", approvePlanted+approveKept)
 		code, out := r.run(apidiff)
 		if code != 1 || !strings.Contains(out, "Kept: removed") || !strings.Contains(out, "not reported") {
 			t.Fatalf("exit %d, want 1 naming the stale approval:\n%s", code, out)
