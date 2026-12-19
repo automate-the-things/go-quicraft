@@ -1508,6 +1508,11 @@ var netFaultSend = netFaultSent
 // while a stream is still opening.
 var netFaultSnapshotOpening func()
 
+// netFaultSnapshotChunkWritten, when set (tests only), runs in SendSnapshot
+// of an integration build after chunk i of the stream is written: a test
+// blocks it to install a cut between two chunks of a transfer in progress.
+var netFaultSnapshotChunkWritten func(i int)
+
 // netFaultReceive is how netFaultObserver reports a received message:
 // netFaultReceived, which a test replaces to count the reports.
 var netFaultReceive = netFaultReceived
@@ -2622,6 +2627,9 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 				ChunkID:   uint64(i),
 				Err:       err,
 			}
+		}
+		if netFaultEnabled && netFaultSnapshotChunkWritten != nil {
+			netFaultSnapshotChunkWritten(i)
 		}
 	}
 

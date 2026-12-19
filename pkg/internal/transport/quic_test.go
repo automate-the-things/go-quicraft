@@ -2275,25 +2275,31 @@ func TestNetFaultTracker_IdentitiesFollowTheirMessagesAcrossFrames(t *testing.T)
 	if n := released.Load(); n != int64(len(msgs)) {
 		t.Fatalf("%d held copies were released once the batch was written, want %d", n, len(msgs))
 	}
+	// Pair each reception with the message the handler got in the same
+	// position: frames arrive in order on one stream. The receiver reports a
+	// frame's identities before its handler records the frame, so wait for
+	// both the four reports and the four handled messages.
+	handled := func() []uint64 {
+		var indexes []uint64
+		for _, b := range handler2.getBatches() {
+			for _, r := range b.Requests {
+				if r.ShardID == 1 && r.Term == 1 {
+					indexes = append(indexes, r.LogIndex)
+				}
+			}
+		}
+		return indexes
+	}
+	var indexes []uint64
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		n := len(order)
 		mu.Unlock()
-		if n >= 4 {
+		if indexes = handled(); n >= 4 && len(indexes) >= 4 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
-	}
-	// Pair each reception with the message the handler got in the same
-	// position: frames arrive in order on one stream.
-	var indexes []uint64
-	for _, b := range handler2.getBatches() {
-		for _, r := range b.Requests {
-			if r.ShardID == 1 && r.Term == 1 {
-				indexes = append(indexes, r.LogIndex)
-			}
-		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -3389,53 +3395,34 @@ func TestNetFaultSnapshotStream_CutMidTransferStopsTheStream(t *testing.T) {
 }
 
 // TestNetFaultSendSnapshot_CutAfterOpenStopsTheStream pins the per-chunk cut
-// check on the SendSnapshot path: the send-started listener runs after the
-// stream opened and its header was written, before any chunk; the test
-// isolates the receiver there, so a transfer that passed the opening cut check
-// must stop at its next chunk, never reaching the cut replica nor counting as
-// delivered after a mark taken before it opened.
+// check on the SendSnapshot path: the test pauses the transfer once its first
+// chunk is written and isolates the receiver there, so the transfer in
+// progress must stop at its next chunk: no later chunk is written, the cut
+// replica never accepts the snapshot, and nothing counts as delivered after a
+// mark taken before the stream opened.
 func TestNetFaultSendSnapshot_CutAfterOpenStopsTheStream(t *testing.T) {
+	t1, _, _, handler2, cleanup := transportPair(t, 42)
+	defer cleanup()
 	if !netFaultEnabled {
 		t.Skip("snapshot streams are cut mid-transfer only in a quicraft_netfault build")
 	}
 	t.Cleanup(netfault.Heal)
 	const replica = 2
-	opened := make(chan struct{})
+	written := make(chan struct{})
 	resume := make(chan struct{})
-	var openOnce, releaseOnce sync.Once
+	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(resume) }) }
-	handler1, handler2 := newTestHandler(), newTestHandler()
-	reg1, reg2 := registry.NewRegistry(), registry.NewRegistry()
-	mtls := testMTLSConfig(t)
-	t1, err := NewQUICTransport(Config{
-		ListenAddress: ":0",
-		DeploymentID:  42,
-		MTLSConfig:    mtls,
-		Metrics:       noopTransportMetrics{},
-		EventListener: &config.EventListener{
-			OnSnapshotSendStarted: func(config.SnapshotInfo) {
-				openOnce.Do(func() { close(opened) })
-				<-resume
-			},
-		},
-	}, handler1, reg1)
-	if err != nil {
-		t.Fatalf("NewQUICTransport(1) failed: %v", err)
+	var after []int
+	var afterMu sync.Mutex
+	netFaultSnapshotChunkWritten = func(i int) {
+		afterMu.Lock()
+		after = append(after, i)
+		afterMu.Unlock()
+		if i == 0 {
+			close(written)
+			<-resume
+		}
 	}
-	if err := t1.Start(); err != nil {
-		t.Fatalf("t1.Start failed: %v", err)
-	}
-	defer t1.Stop()
-	t2, err := NewQUICTransport(Config{ListenAddress: ":0", DeploymentID: 42, MTLSConfig: mtls}, handler2, reg2)
-	if err != nil {
-		t.Fatalf("NewQUICTransport(2) failed: %v", err)
-	}
-	if err := t2.Start(); err != nil {
-		t.Fatalf("t2.Start failed: %v", err)
-	}
-	defer t2.Stop()
-	reg1.Register(1, replica, t2.Addr().String())
-
 	chunks := make([]proto.SnapshotChunk, 3)
 	for i := range chunks {
 		chunks[i] = proto.SnapshotChunk{
@@ -3451,17 +3438,17 @@ func TestNetFaultSendSnapshot_CutAfterOpenStopsTheStream(t *testing.T) {
 		defer close(joined)
 		sent <- t1.SendSnapshot(chunks)
 	}()
-	// Registered after the transports' Stop calls, so it runs before them:
-	// every exit, a failed wait included, releases the paused listener and
-	// joins the sender, which Stop would otherwise wait on forever.
+	// Registered after cleanup, so it runs before the transports stop: every
+	// exit, a failed wait included, releases the paused sender and joins it.
 	defer func() {
 		release()
 		<-joined
+		netFaultSnapshotChunkWritten = nil
 	}()
 	select {
-	case <-opened:
+	case <-written:
 	case <-time.After(10 * time.Second):
-		t.Fatal("the snapshot stream never opened")
+		t.Fatal("the first snapshot chunk was never written")
 	}
 	netfault.Isolate(replica)
 	if netfault.BlockedCount() == 0 {
@@ -3471,18 +3458,24 @@ func TestNetFaultSendSnapshot_CutAfterOpenStopsTheStream(t *testing.T) {
 	select {
 	case err := <-sent:
 		if err == nil {
-			t.Fatal("a snapshot stream resumed through a cut completed")
+			t.Fatal("a snapshot stream cut after its first chunk completed")
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("a snapshot stream resumed through a cut never returned")
+		t.Fatal("a snapshot stream cut after its first chunk never returned")
+	}
+	afterMu.Lock()
+	got := slices.Clone(after)
+	afterMu.Unlock()
+	if !slices.Equal(got, []int{0}) {
+		t.Fatalf("chunks %v were written, want only chunk 0, the one before the cut", got)
 	}
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		if n := handler2.snapshotCount.Load(); n != 0 {
-			t.Fatalf("%d snapshots reached a replica cut after its stream opened", n)
+			t.Fatalf("%d snapshots reached a replica cut mid-transfer", n)
 		}
 		if netfault.SnapshotDeliveredAfter(replica, mark) {
-			t.Fatal("a transfer cut after it opened counted as delivered")
+			t.Fatal("a transfer cut mid-stream counted as delivered")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
