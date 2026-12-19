@@ -100,7 +100,7 @@ func TestEvictStaleOutboundOnRecv_LiveOutboundDrainsWrittenVote(t *testing.T) {
 	}
 
 	// The first vote parks the receiver's read loop for this stream.
-	t1.sendBatch(target, "", vote(1))
+	t1.sendBatch(target, vote(1))
 	select {
 	case <-h2.entered:
 	case <-time.After(30 * time.Second):
@@ -108,7 +108,7 @@ func TestEvictStaleOutboundOnRecv_LiveOutboundDrainsWrittenVote(t *testing.T) {
 	}
 	// The second is written (sendBatch returns after stream.Write) but cannot
 	// be read on the far side until the handler is released.
-	t1.sendBatch(target, "", vote(2))
+	t1.sendBatch(target, vote(2))
 
 	inbound, err := t2.getConnection(t1.Addr().String(), "")
 	if err != nil {

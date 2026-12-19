@@ -40,10 +40,8 @@ func TestHostAPI_FullClusterRestart_KeepsAcknowledgedWrites(t *testing.T) {
 	cluster, nodeConfigs := newTestClusterWithRestart(t, 3)
 	t.Cleanup(func() { cluster.close() })
 
-	const (
-		shardID  uint64 = 1
-		nEntries        = 25
-	)
+	const shardID uint64 = 1
+	const nEntries = 25
 
 	// Snapshot every 10 entries so the reopened replicas recover from a
 	// snapshot plus the log tail after it, not from the log alone.
@@ -125,7 +123,7 @@ func waitForSingleLeader(ctx context.Context, t *testing.T, cluster *testCluster
 	t.Helper()
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
-	last := "no poll yet"
+	var last string
 	for {
 		idx, state := singleLeader(cluster, shardID)
 		if idx >= 0 {

@@ -325,24 +325,6 @@ func requireServedSince(t *testing.T, r *opRecorder, mark int64, phase string) {
 	}
 }
 
-// servedWithin counts the writes and reads called after begin that returned
-// a determinate result by end.
-func servedWithin(r *opRecorder, begin, end int64) (writes, reads int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, op := range r.ops {
-		if op.callSeq <= begin || !op.determinate || op.endSeq == 0 || op.endSeq > end {
-			continue
-		}
-		if op.input.Op == "get" {
-			reads++
-		} else {
-			writes++
-		}
-	}
-	return writes, reads
-}
-
 // begin registers a call and returns its record. Every begin MUST be followed
 // by exactly one finish or indeterminate.
 func (r *opRecorder) begin(clientID int, input kvInput) *opRecord {
@@ -1397,12 +1379,12 @@ func proposeAppend(
 
 	if retrySameSeries {
 		seriesID := session.SeriesID()
-		second, retryErr := proposeOnce(host, session, cmd)
-		switch {
-		case retryErr != nil:
-			// The retry itself is allowed to fail transiently; the original
-			// already succeeded, so the operation's outcome stands.
-		case string(second.Data) != string(first.Data) || second.Value != first.Value:
+		// The retry itself is allowed to fail transiently: the original
+		// already succeeded, so the operation's outcome stands and a retry
+		// error is not the operation's error. Only a retry that succeeds is
+		// checked, for a second apply of the same series.
+		if second, retryErr := proposeOnce(host, session, cmd); retryErr == nil &&
+			(string(second.Data) != string(first.Data) || second.Value != first.Value) {
 			recorder.violation(
 				"session retry of clientID=%d seriesID=%d was applied again: first result (Value=%d, Data=%q), retry result (Value=%d, Data=%q)",
 				session.ClientID(), seriesID,
