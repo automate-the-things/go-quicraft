@@ -160,19 +160,6 @@ type LogDB interface {
 	// The bool return value indicates whether bootstrap info was found.
 	GetBootstrap(shardID uint64, replicaID uint64) (Bootstrap, bool, error)
 
-	// SaveLogHold durably records a log hold for a node, replacing any
-	// earlier one, and returns only once it is on disk. A hold with a zero
-	// Index or an unknown Cause is refused with ErrInvalidLogHold.
-	SaveLogHold(shardID uint64, replicaID uint64, hold LogHold) error
-
-	// GetLogHold returns the node's log hold. The bool reports whether the
-	// node is held.
-	GetLogHold(shardID uint64, replicaID uint64) (LogHold, bool, error)
-
-	// ClearLogHold durably ends the node's log hold and returns only once
-	// that is on disk. It writes nothing for a node that holds no hold.
-	ClearLogHold(shardID uint64, replicaID uint64) error
-
 	// Close closes the LogDB and releases resources.
 	Close() error
 }
@@ -359,6 +346,27 @@ type AtRestProtectedLogDB interface {
 	// depend on the records currently stored: an empty encrypted store still
 	// reports AtRestBarrierEncrypted.
 	AtRestProtection() AtRestProtection
+}
+
+// LogHoldStore is an optional interface a LogDB implements to keep a
+// replica's log hold (see LogHold). It is separate from LogDB so that adding
+// it changed no LogDB implementation outside this module. waldb and memdb
+// implement it. A LogDB that does not implement it can hold no hold: the host
+// reads that as no hold, and a caller that must set a hold refuses such a
+// LogDB rather than going on without one.
+type LogHoldStore interface {
+	// SaveLogHold durably records a log hold for a node, replacing any
+	// earlier one, and returns only once it is on disk. A hold with a zero
+	// Index or an unknown Cause is refused with ErrInvalidLogHold.
+	SaveLogHold(shardID uint64, replicaID uint64, hold LogHold) error
+
+	// GetLogHold returns the node's log hold. The bool reports whether the
+	// node is held.
+	GetLogHold(shardID uint64, replicaID uint64) (LogHold, bool, error)
+
+	// ClearLogHold durably ends the node's log hold and returns only once
+	// that is on disk. It writes nothing for a node that holds no hold.
+	ClearLogHold(shardID uint64, replicaID uint64) error
 }
 
 // LogMemoryReporter is an optional interface a LogDB implements to report how

@@ -5732,6 +5732,7 @@ var _ logdb.PerBarrierEpochAwareLogDB = (*DB)(nil)
 var _ logdb.AtRestProtectedLogDB = (*DB)(nil)
 
 var _ logdb.LogMemoryReporter = (*DB)(nil)
+var _ logdb.LogHoldStore = (*DB)(nil)
 
 // setStateSegment records segID as the segment holding the latest durable
 // State record for key, which holds the whole stored state. Last write

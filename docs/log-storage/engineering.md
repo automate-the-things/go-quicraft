@@ -481,7 +481,8 @@ replay reads. `RemoveEntriesTo` writes that latest record again when it is not
 in the active segment, before its compaction marker, so the old segment is not
 kept for it alone. `RemoveNodeData` drops the hold, and `ListNodeInfo` lists a
 node that has only a hold. `Reencrypt` copies the hold before anything else of
-the node, and the host counts a hold alone as a restart, so it never writes the
+the node, and the host counts a hold alone as a restart (through the optional
+`logdb.LogHoldStore`, which waldb implements), so it never writes the
 bootstrap entry again over a log the replica lost. The hard state does not
 carry the hold: `0x0d` stays 48 bytes.
 

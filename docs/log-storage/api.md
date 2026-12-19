@@ -39,12 +39,20 @@ type LogDB interface {
     ListNodeInfo() ([]NodeInfo, error)
     SaveBootstrap(shardID, replicaID uint64, bootstrap Bootstrap) error
     GetBootstrap(shardID, replicaID uint64) (Bootstrap, bool, error)
+    Close() error
+}
+
+type LogHoldStore interface {
     SaveLogHold(shardID, replicaID uint64, hold LogHold) error
     GetLogHold(shardID, replicaID uint64) (LogHold, bool, error)
     ClearLogHold(shardID, replicaID uint64) error
-    Close() error
 }
 ```
+
+`LogHoldStore` is optional, like `LogMemoryReporter`: it is not part of
+`LogDB`, so a `LogDB` written against v1.0.0-rc.1 still compiles. waldb and
+memdb implement it. A `LogDB` that does not can hold no hold, and the host
+reads it as holding none.
 
 `LogHold{Index, Term, Cause uint64}` is a replica's log hold: it must not vote
 or campaign until its durable log reaches `Index` (`math.MaxUint64` while the

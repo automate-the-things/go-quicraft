@@ -40,6 +40,7 @@ var _ logdb.LogDB = (*MemDB)(nil)
 var _ logdb.AtRestProtectedLogDB = (*MemDB)(nil)
 
 var _ logdb.LogMemoryReporter = (*MemDB)(nil)
+var _ logdb.LogHoldStore = (*MemDB)(nil)
 
 // entryOverheadBytes is the fixed per-entry byte overhead charged against the
 // IterateEntries maxSize budget. It is pinned to logdb.EntryOverheadBytes so
