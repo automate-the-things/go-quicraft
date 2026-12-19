@@ -21,6 +21,7 @@
 package netfault
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -817,6 +818,56 @@ func TestSnapshotStartRefusedOnACutLink(t *testing.T) {
 	}
 	if id, ok := SnapshotStarted(1, 2); !ok || id <= mark {
 		t.Fatalf("SnapshotStarted(1, 2) on a spared link = (%d, %v), want an identity above %d", id, ok, mark)
+	}
+}
+
+// TestSnapshotLeaksSplitsFinishedFromInProgress checks the final-chunk record
+// a cut window is judged by: a stream whose final chunk cleared before the cut
+// and that is delivered during it is no leak; a stream still in progress at
+// the cut, whose final chunk the cut refuses, is recorded as unfinished, so a
+// delivery of it is a leak. Deliveries before the baseline, a non-final
+// chunk and an unnamed stream record no finish.
+func TestSnapshotLeaksSplitsFinishedFromInProgress(t *testing.T) {
+	reset(t)
+	early, _ := SnapshotStarted(1, 3)
+	SnapshotDelivered(1, 3, early) // before the baseline: never judged
+	since := SnapshotDeliveries(3)
+	done, _ := SnapshotStarted(1, 3)
+	open, _ := SnapshotStarted(1, 3)
+	if !SnapshotChunk(1, 3, done, true) {
+		t.Fatal("the final chunk of a stream on an uncut link was refused")
+	}
+	before := SnapshotFinishMark()
+	if !SnapshotChunk(1, 3, open, false) || !SnapshotChunk(1, 3, 0, true) {
+		t.Fatal("a chunk on an uncut link was refused")
+	}
+	if got := SnapshotFinishMark(); got != before {
+		t.Fatalf("a non-final chunk or an unnamed stream recorded a finish (%d, was %d)", got, before)
+	}
+	Isolate(3)
+	finishMark := SnapshotFinishMark()
+	if SnapshotChunk(1, 3, open, true) {
+		t.Fatal("the final chunk of a stream to an isolated replica was let through")
+	}
+	if SnapshotFinishMark() != finishMark {
+		t.Fatal("a refused final chunk recorded a finish")
+	}
+	SnapshotDelivered(1, 3, done)
+	if leaks := SnapshotLeaks(3, since, finishMark); len(leaks) != 0 {
+		t.Fatalf("SnapshotLeaks = %v for a stream finished before the cut, want none", leaks)
+	}
+	SnapshotDelivered(1, 3, open)
+	if leaks := SnapshotLeaks(3, since, finishMark); !slices.Equal(leaks, []uint64{open}) {
+		t.Fatalf("SnapshotLeaks = %v, want [%d], the stream in progress at the cut", leaks, open)
+	}
+	Heal()
+	later, _ := SnapshotStarted(1, 3)
+	if !SnapshotChunk(1, 3, later, true) {
+		t.Fatal("the final chunk of a stream after Heal was refused")
+	}
+	SnapshotDelivered(1, 3, later)
+	if leaks := SnapshotLeaks(3, since, finishMark); !slices.Equal(leaks, []uint64{open, later}) {
+		t.Fatalf("SnapshotLeaks = %v, want [%d %d]: a finish after the mark is not one before the cut", leaks, open, later)
 	}
 }
 

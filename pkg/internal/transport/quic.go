@@ -2598,8 +2598,10 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 		}
 		// A cut installed mid-transfer stops the stream at the next chunk,
 		// as a partition would: a transfer that began before the cut must
-		// not finish through it. Compiled away in a normal build.
-		if netFaultEnabled && netFaultDrop(first.ShardID, first.From, first.ReplicaID) {
+		// not finish through it; the final chunk is checked like the rest,
+		// and clearing it records the stream as finished before any later
+		// cut. Compiled away in a normal build.
+		if netFaultEnabled && !netFaultSnapshotChunk(first.From, first.ReplicaID, nfStream, i == len(chunks)-1) {
 			return ErrStreamClosed
 		}
 		// The chunk is copied by value (marshalSnapshotChunk) so stamping
@@ -2849,8 +2851,10 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 		}
 		// A cut installed mid-transfer stops the stream at the next chunk,
 		// as a partition would: a transfer that began before the cut must
-		// not finish through it. Compiled away in a normal build.
-		if netFaultEnabled && netFaultDrop(meta.ShardID, meta.From, meta.ReplicaID) {
+		// not finish through it; the final chunk is checked like the rest,
+		// and clearing it records the stream as finished before any later
+		// cut. Compiled away in a normal build.
+		if netFaultEnabled && !netFaultSnapshotChunk(meta.From, meta.ReplicaID, nfStream, chunkIdx+1 >= meta.ChunkCount) {
 			return ErrStreamClosed
 		}
 		chunk.DeploymentID = t.cfg.DeploymentID

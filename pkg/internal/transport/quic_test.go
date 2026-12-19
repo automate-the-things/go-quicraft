@@ -3099,10 +3099,16 @@ func TestNetFaultChunkStream_RoundTrip(t *testing.T) {
 // netFaultSnapshotChunks emits n chunks of a snapshot to replica 2 of shard
 // 1 at index, calling between after the first.
 func netFaultSnapshotChunks(index, n uint64, between func()) SnapshotChunkProducer {
+	return netFaultSnapshotChunksPausing(index, n, 1, between)
+}
+
+// netFaultSnapshotChunksPausing is netFaultSnapshotChunks calling pause
+// before chunk at is emitted, or, for at == n, once the last chunk was.
+func netFaultSnapshotChunksPausing(index, n, at uint64, pause func()) SnapshotChunkProducer {
 	return func(emit func(proto.SnapshotChunk) error) error {
 		for i := uint64(0); i < n; i++ {
-			if i == 1 && between != nil {
-				between()
+			if i == at && pause != nil {
+				pause()
 			}
 			chunk := proto.SnapshotChunk{
 				BinVer:     proto.WireVersion,
@@ -3117,6 +3123,9 @@ func netFaultSnapshotChunks(index, n uint64, between func()) SnapshotChunkProduc
 			if err := emit(chunk); err != nil {
 				return err
 			}
+		}
+		if at == n && pause != nil {
+			pause()
 		}
 		return nil
 	}
@@ -3561,6 +3570,290 @@ func TestNetFaultSnapshotSend_CutWhileOpeningIsRefused(t *testing.T) {
 				t.Fatalf("%d snapshots reached a replica cut while the stream opened", n)
 			}
 		})
+	}
+}
+
+// holdStreamCredit is exhaustStreamCredit with a release: it opens streams on conn, writing nothing, until the
+// peer's stream limit is reached, so the next OpenStreamSync on conn blocks
+// in the stream open itself. The returned release resets every held stream,
+// which hands the peer each of them to complete and so returns the credit.
+func holdStreamCredit(t *testing.T, conn *quic.Conn) (release func()) {
+	t.Helper()
+	var held []*quic.Stream
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			for _, st := range held {
+				st.CancelWrite(0)
+				st.CancelRead(0)
+			}
+		})
+	}
+	// Credit the peer grants late (for streams an earlier test released) is
+	// taken too: the limit counts as reached only once it holds for a
+	// settling interval with no new credit.
+	settled := false
+	for {
+		st, err := conn.OpenStream()
+		if err != nil {
+			// quic-go reports the limit only by message (see
+			// exhaustStreamCredit).
+			if !strings.Contains(err.Error(), "too many open streams") {
+				release()
+				t.Fatalf("OpenStream failed before the peer's stream limit: %v", err)
+			}
+			if settled {
+				return release
+			}
+			time.Sleep(300 * time.Millisecond)
+			settled = true
+			continue
+		}
+		settled = false
+		held = append(held, st)
+		if len(held) > 1<<16 {
+			release()
+			t.Fatal("the peer's stream limit was never reached")
+		}
+	}
+}
+
+// netFaultSnapshotSends is both snapshot send paths to replica 2 of shard 1,
+// each with the index its stream is sent at.
+func netFaultSnapshotSends(t1 *QUICTransport) []struct {
+	name  string
+	index uint64
+	send  func(index uint64) error
+} {
+	chunksAt := func(index uint64) []proto.SnapshotChunk {
+		var chunks []proto.SnapshotChunk
+		_ = netFaultSnapshotChunks(index, 3, nil)(func(c proto.SnapshotChunk) error {
+			chunks = append(chunks, c)
+			return nil
+		})
+		return chunks
+	}
+	return []struct {
+		name  string
+		index uint64
+		send  func(index uint64) error
+	}{
+		{"SendSnapshot", 800, func(index uint64) error { return t1.SendSnapshot(chunksAt(index)) }},
+		{"SendSnapshotStreaming", 900, func(index uint64) error {
+			meta := SnapshotHeader{ShardID: 1, ReplicaID: 2, Index: index, Term: 10, ChunkCount: 3}
+			return t1.SendSnapshotStreaming(meta, netFaultSnapshotChunks(index, 3, nil))
+		}},
+	}
+}
+
+// TestNetFaultSnapshotSend_BlockedStreamOpen pins, on both send paths, that a
+// snapshot stream is numbered and checked against the cut only once
+// OpenStreamSync has returned, not at any earlier point: with the peer's
+// stream credit used up, the send blocks inside OpenStreamSync, and a mark
+// taken there must not exclude the stream that opens and delivers once the
+// credit comes back, while a cut installed there must refuse the stream
+// without numbering it.
+func TestNetFaultSnapshotSend_BlockedStreamOpen(t *testing.T) {
+	t1, t2, _, handler2, cleanup := transportPair(t, 42)
+	defer cleanup()
+	if !netFaultEnabled {
+		t.Skip("snapshot streams carry identities only in a quicraft_netfault build")
+	}
+	t.Cleanup(netfault.Heal)
+	const replica = 2
+	target := t2.Addr().String()
+	want, bound := t1.wantFor(1, replica)
+	if !bound {
+		t.Fatal("replica 2 of shard 1 has no bound identity")
+	}
+	for _, tc := range netFaultSnapshotSends(t1) {
+		for _, cut := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cut=%v", tc.name, cut), func(t *testing.T) {
+				defer netfault.Heal()
+				conn, err := t1.getConnection(target, want)
+				if err != nil {
+					t.Fatalf("getConnection: %v", err)
+				}
+				release := holdStreamCredit(t, conn)
+				opening := make(chan struct{})
+				var openingOnce sync.Once
+				netFaultSnapshotOpening = func() { openingOnce.Do(func() { close(opening) }) }
+				received := handler2.snapshotCount.Load()
+				sent := make(chan error, 1)
+				joined := make(chan struct{})
+				go func() {
+					defer close(joined)
+					sent <- tc.send(tc.index)
+				}()
+				defer func() {
+					release()
+					<-joined
+					netFaultSnapshotOpening = nil
+				}()
+				select {
+				case <-opening:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the snapshot send never reached its stream opening")
+				}
+				// Past the opening hook the send has only getConnection, a
+				// cache hit, before OpenStreamSync, which cannot return while
+				// the credit is used up.
+				time.Sleep(200 * time.Millisecond)
+				select {
+				case err := <-sent:
+					t.Fatalf("the send returned (%v) with no stream credit to open a stream", err)
+				default:
+				}
+				if cut {
+					netfault.Isolate(replica)
+				}
+				mark, streams := netfault.SnapshotMark(), netfault.SnapshotStreams(replica)
+				release()
+				var sendErr error
+				select {
+				case sendErr = <-sent:
+				case <-time.After(30 * time.Second):
+					t.Fatalf("%s never returned once the stream credit came back", tc.name)
+				}
+				if cut {
+					if sendErr == nil {
+						t.Fatalf("%s completed through a cut installed while OpenStreamSync was blocked", tc.name)
+					}
+					if got := netfault.SnapshotMark(); got != mark {
+						t.Fatalf("a stream refused by the cut took identity %d past the mark %d taken under it", got, mark)
+					}
+					if got := netfault.SnapshotStreams(replica); got != streams {
+						t.Fatalf("a stream refused by the cut was counted: %d streams, want %d", got, streams)
+					}
+					if n := handler2.snapshotCount.Load(); n != received {
+						t.Fatalf("%d snapshots reached a replica cut while its stream opened", n-received)
+					}
+					return
+				}
+				if sendErr != nil {
+					t.Fatalf("%s failed: %v", tc.name, sendErr)
+				}
+				deadline := time.Now().Add(10 * time.Second)
+				for !netfault.SnapshotDeliveredAfter(replica, mark) && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+				if !netfault.SnapshotDeliveredAfter(replica, mark) {
+					t.Fatal("a stream whose OpenStreamSync was blocked at the mark did not count as delivered after it")
+				}
+			})
+		}
+	}
+}
+
+// TestNetFaultSnapshotSend_FinalChunkBoundary pins, on both send paths, the
+// cut at the last chunk of a transfer. A cut installed after the penultimate
+// chunk stops the stream before its final chunk: nothing is received, the
+// stream never finishes, and a delivery of it would be a leak. A cut
+// installed once the final chunk was written leaves a stream that completed
+// before the cut: its reception during the cut is not a leak.
+func TestNetFaultSnapshotSend_FinalChunkBoundary(t *testing.T) {
+	t1, _, _, handler2, cleanup := transportPair(t, 42)
+	defer cleanup()
+	if !netFaultEnabled {
+		t.Skip("snapshot streams are cut mid-transfer only in a quicraft_netfault build")
+	}
+	t.Cleanup(netfault.Heal)
+	const replica = 2
+	for _, tc := range netFaultSnapshotSends(t1) {
+		for _, finalWritten := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/finalWritten=%v", tc.name, finalWritten), func(t *testing.T) {
+				defer netfault.Heal()
+				paused := make(chan struct{})
+				resume := make(chan struct{})
+				var once sync.Once
+				release := func() { once.Do(func() { close(resume) }) }
+				pause := func() {
+					close(paused)
+					<-resume
+				}
+				// Pause after chunk 1 of 3 (before the final chunk), or after
+				// chunk 2, the final one.
+				at := 2
+				if finalWritten {
+					at = 3
+				}
+				send := func() error { return tc.send(tc.index) }
+				if tc.name == "SendSnapshot" {
+					netFaultSnapshotChunkWritten = func(i int) {
+						if i == at-1 {
+							pause()
+						}
+					}
+				} else {
+					send = func() error {
+						meta := SnapshotHeader{ShardID: 1, ReplicaID: replica, Index: tc.index, Term: 10, ChunkCount: 3}
+						return t1.SendSnapshotStreaming(meta, netFaultSnapshotChunksPausing(tc.index, 3, uint64(at), pause))
+					}
+				}
+				since := netfault.SnapshotDeliveries(replica)
+				received := handler2.snapshotCount.Load()
+				sent := make(chan error, 1)
+				joined := make(chan struct{})
+				go func() {
+					defer close(joined)
+					sent <- send()
+				}()
+				defer func() {
+					release()
+					<-joined
+					netFaultSnapshotChunkWritten = nil
+				}()
+				select {
+				case <-paused:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the transfer never reached its pause")
+				}
+				netfault.Isolate(replica)
+				if netfault.BlockedCount() == 0 {
+					t.Fatal("the cut was never installed")
+				}
+				finishMark := netfault.SnapshotFinishMark()
+				release()
+				var sendErr error
+				select {
+				case sendErr = <-sent:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("%s never returned", tc.name)
+				}
+				if !finalWritten {
+					if sendErr == nil {
+						t.Fatalf("%s cut before its final chunk completed", tc.name)
+					}
+					if got := netfault.SnapshotFinishMark(); got != finishMark {
+						t.Fatalf("a stream cut before its final chunk was recorded finished (%d, mark %d)", got, finishMark)
+					}
+					deadline := time.Now().Add(500 * time.Millisecond)
+					for time.Now().Before(deadline) {
+						if n := handler2.snapshotCount.Load(); n != received {
+							t.Fatalf("%d snapshots reached a replica cut before the final chunk", n-received)
+						}
+						if n := netfault.SnapshotDeliveries(replica); n != since {
+							t.Fatalf("%d streams cut before their final chunk were delivered", n-since)
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+					return
+				}
+				if sendErr != nil {
+					t.Fatalf("%s, its final chunk written before the cut, failed: %v", tc.name, sendErr)
+				}
+				deadline := time.Now().Add(10 * time.Second)
+				for netfault.SnapshotDeliveries(replica) == since && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+				if netfault.SnapshotDeliveries(replica) == since {
+					t.Fatal("a stream whose final chunk was written before the cut was never delivered")
+				}
+				if leaks := netfault.SnapshotLeaks(replica, since, finishMark); len(leaks) != 0 {
+					t.Fatalf("streams %v completed before the cut were judged leaks", leaks)
+				}
+			})
+		}
 	}
 }
 

@@ -305,6 +305,15 @@ var (
 	streams   = make(map[uint64]uint64)
 	delivered = make(map[uint64]uint64)
 	streamID  atomic.Uint64
+
+	// finished holds, per snapshot stream, the number finishSeq gave it when
+	// its final chunk cleared the partition check (SnapshotChunk); a stream
+	// whose final chunk never cleared has none. deliveries holds, per
+	// replica, every stream it reported delivered, in report order. Both are
+	// guarded by streamsMu.
+	finished   = make(map[uint64]uint64)
+	deliveries = make(map[uint64][]uint64)
+	finishSeq  atomic.Uint64
 )
 
 // Drop reports whether a message must be dropped. The transport calls this on
@@ -633,11 +642,6 @@ func Holds() uint64 {
 	return holds.Load()
 }
 
-// SnapshotStarted records that a snapshot stream from replica from to
-// replica to got past the partition check and started, and returns the
-// stream's identity: non-zero, unique and increasing over the life of the
-// process. The transport carries it to the receiver, which reports it with
-// SnapshotDelivered.
 // SnapshotStarted reports whether a snapshot stream from replica from to
 // replica to may start and, if it may, records it and returns the stream's
 // identity: non-zero, unique and increasing over the life of the process. The
@@ -686,9 +690,70 @@ func SnapshotDelivered(_, to, stream uint64) {
 	}
 	streamsMu.Lock()
 	defer streamsMu.Unlock()
+	deliveries[to] = append(deliveries[to], stream)
 	if stream > delivered[to] {
 		delivered[to] = stream
 	}
+}
+
+// SnapshotChunk reports whether a chunk of the snapshot stream named stream,
+// from replica from to replica to, may be written: false when the link is
+// cut. When the chunk is the stream's final one and may be written, the
+// stream is recorded as finished before the cut (see SnapshotLeaks). The
+// check and the record are one step under decideMu, like SnapshotStarted, so
+// a final chunk either cleared before a cut went in (its finish is at or
+// below a SnapshotFinishMark taken once the cut is in place) or is refused.
+// A zero stream (one the sender did not name) is checked, never recorded.
+func SnapshotChunk(from, to, stream uint64, final bool) bool {
+	decideMu.RLock()
+	defer decideMu.RUnlock()
+	if Drop(0, from, to) {
+		return false
+	}
+	if final && stream != 0 {
+		seq := finishSeq.Add(1)
+		streamsMu.Lock()
+		finished[stream] = seq
+		streamsMu.Unlock()
+	}
+	return true
+}
+
+// SnapshotFinishMark returns the finish number of the latest snapshot stream
+// whose final chunk cleared the partition check, or 0. Taken once a cut is in
+// place, it divides the streams that finished before the cut from those that
+// had not.
+func SnapshotFinishMark() uint64 {
+	return finishSeq.Load()
+}
+
+// SnapshotDeliveries returns the number of snapshot streams replica to has
+// reported delivered over the life of the process: a baseline for
+// SnapshotLeaks. Heal does not reset it.
+func SnapshotDeliveries(to uint64) int {
+	streamsMu.Lock()
+	defer streamsMu.Unlock()
+	return len(deliveries[to])
+}
+
+// SnapshotLeaks returns the streams replica to reported delivered after its
+// first since deliveries (see SnapshotDeliveries) whose final chunk had not
+// cleared the partition check at finishMark (see SnapshotFinishMark). With
+// since and finishMark taken once a cut to the replica is in place, a stream
+// whose final chunk was written before the cut and that is received during
+// it is no leak: it completed before the cut. A stream still in progress
+// when the cut went in, delivered during it, is one: the cut let it finish.
+func SnapshotLeaks(to uint64, since int, finishMark uint64) []uint64 {
+	streamsMu.Lock()
+	defer streamsMu.Unlock()
+	var leaks []uint64
+	got := deliveries[to]
+	for _, stream := range got[min(max(since, 0), len(got)):] {
+		if seq, ok := finished[stream]; !ok || seq > finishMark {
+			leaks = append(leaks, stream)
+		}
+	}
+	return leaks
 }
 
 // SnapshotDeliveredAfter reports whether replica to was handed, for recovery,

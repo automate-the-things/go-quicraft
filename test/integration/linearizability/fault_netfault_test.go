@@ -538,16 +538,23 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		rest := otherNodes(nodes, []int{idx})
 		dropped := cutDrops([]int{idx}, rest)
 		begun := recoveries.mark()
+		deliveriesAtCut := netfault.SnapshotDeliveries(replica)
 		netfault.Isolate(replica)
 		// Taken once the cut is in: the transport checks the cut before it
 		// numbers a stream and again before every chunk, so a stream numbered
 		// above cutMark meets the cut at its first chunk and cannot reach the
 		// node before the rejoin. A stream numbered below the mark and still
-		// in progress is stopped at its next chunk; this case cannot place a
-		// cut between two chunks, so the transport's own tests pin that stop
-		// on both send paths (TestNetFaultSnapshotStream_CutMidTransfer...,
-		// TestNetFaultSendSnapshot_CutAfterOpen...).
+		// in progress is stopped at its next chunk, its final chunk included;
+		// this case cannot place a cut between two chunks, so the transport's
+		// own tests pin that stop on both send paths
+		// (TestNetFaultSnapshotStream_CutMidTransfer...,
+		// TestNetFaultSendSnapshot_CutAfterOpen...,
+		// TestNetFaultSnapshotSend_FinalChunkBoundary). finishMark divides the
+		// streams numbered below cutMark: one whose final chunk cleared the
+		// cut check before the cut completed before it, and may be received
+		// during the isolation; one still in progress may not.
 		cutMark := netfault.SnapshotMark()
+		finishMark := netfault.SnapshotFinishMark()
 		requireInstalled(t)
 		requireCut(t, shardID, []int{idx}, rest)
 		end := w.phase(fmt.Sprintf("isolation round %d of node[%d]", round, idx), rest, []int{idx})
@@ -617,6 +624,10 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		atEnd := shardApplied(c, idx, shardID)
 		if netfault.SnapshotDeliveredAfter(replica, cutMark) {
 			t.Fatalf("round %d: a snapshot stream opened during the isolation of node[%d] reached it: the cut leaked", round, idx)
+		}
+		if leaks := netfault.SnapshotLeaks(replica, deliveriesAtCut, finishMark); len(leaks) != 0 {
+			t.Fatalf("round %d: snapshot streams %v, in progress when node[%d] was isolated, reached it during the isolation: the cut leaked",
+				round, leaks, idx)
 		}
 		t.Logf("round %d: %d snapshot recoveries began on node[%d] during its isolation (from streams opened before the cut; none is credited, only one begun after the rejoin baseline is)",
 			round, recoveries.mark()-begun, idx)
