@@ -514,7 +514,7 @@ func TestRelocateNode_RemovedReplicaOpens(t *testing.T) {
 // cannot apply, and a later bootstrap and snapshot record clear the mark.
 func TestReplayRelocate_ResolvedByLaterRecords(t *testing.T) {
 	s := newReplayShard()
-	rec := relocatePayload(relocShard, relocReplica, 40, "/new", "/new/snap")
+	rec := relocatePayload(relocShard, relocReplica, 40, true, "/new", "/new/snap")
 	if err := s.replayRelocate(rec, 2); err != nil {
 		t.Fatalf("replayRelocate: %v", err)
 	}
@@ -563,14 +563,13 @@ func TestReplayRelocate_ResolvedByLaterRecords(t *testing.T) {
 		t.Fatalf("unresolved after a later snapshot = %v, want none", keys)
 	}
 
-	// A record naming a snapshot, without a bootstrap record: a legacy
-	// node, or the compacted-bootstrap state of
-	// TestRelocateNode_LaterBootstrapAloneSurvivesCompaction. The snapshot
-	// half applies and nothing is marked; no bootstrap record is created.
+	// A record naming a snapshot, written for a node without a bootstrap
+	// record (a legacy node): the snapshot half applies and nothing is
+	// marked; no bootstrap record is created.
 	s = newReplayShard()
 	snap.Index = 40
 	s.snapshots[relocKey] = snap
-	if err := s.replayRelocate(rec, 2); err != nil {
+	if err := s.replayRelocate(relocatePayload(relocShard, relocReplica, 40, false, "/new", "/new/snap"), 2); err != nil {
 		t.Fatalf("replayRelocate: %v", err)
 	}
 	if got := s.snapshots[relocKey].Filepath; got != "/new/snap" {
@@ -586,7 +585,7 @@ func TestReplayRelocate_ResolvedByLaterRecords(t *testing.T) {
 	// A record naming no snapshot is written only for a node with a
 	// bootstrap record: without one it is marked until a later bootstrap.
 	s = newReplayShard()
-	if err := s.replayRelocate(relocatePayload(relocShard, relocReplica, 0, "/new", ""), 2); err != nil {
+	if err := s.replayRelocate(relocatePayload(relocShard, relocReplica, 0, true, "/new", ""), 2); err != nil {
 		t.Fatalf("replayRelocate: %v", err)
 	}
 	if keys := s.unresolvedRelocations(); len(keys) != 1 {
@@ -599,27 +598,74 @@ func TestReplayRelocate_ResolvedByLaterRecords(t *testing.T) {
 	}
 }
 
-func relocatePayload(shardID, replicaID, snapIndex uint64, dataDir, path string) []byte {
+func relocatePayload(shardID, replicaID, snapIndex uint64, hadBoot bool, dataDir, path string) []byte {
 	b := make([]byte, 0, relocateRecordBaseSize+len(dataDir)+len(path))
 	b = binary.LittleEndian.AppendUint64(b, shardID)
 	b = binary.LittleEndian.AppendUint64(b, replicaID)
 	b = binary.LittleEndian.AppendUint64(b, snapIndex)
+	var flags byte
+	if hadBoot {
+		flags = relocateFlagBootstrap
+	}
+	b = append(b, flags)
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(dataDir)))
 	b = append(b, dataDir...)
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(path)))
 	return append(b, path...)
 }
 
+// TestReplayRelocate_MissingBootstrapOutlivesLaterSnapshot: a record written
+// for a node with a bootstrap record whose bootstrap segment is lost stays
+// unresolved through a later snapshot record, with or without a snapshot of
+// its own, and only a later bootstrap record resolves it.
+func TestReplayRelocate_MissingBootstrapOutlivesLaterSnapshot(t *testing.T) {
+	for name, snapIndex := range map[string]uint64{"no snapshot": 0, "snapshot": 40} {
+		s := newReplayShard()
+		path := ""
+		if snapIndex != 0 {
+			path = "/new/snap"
+			snap := goldenWALSnapshot()
+			snap.Index = snapIndex
+			s.snapshots[relocKey] = snap
+		}
+		if err := s.replayRelocate(relocatePayload(relocShard, relocReplica, snapIndex, true, "/new", path), 2); err != nil {
+			t.Fatalf("%s: replayRelocate: %v", name, err)
+		}
+		if keys := s.unresolvedRelocations(); len(keys) != 1 {
+			t.Fatalf("%s: unresolved with the bootstrap lost = %v, want marked", name, keys)
+		}
+		s.setSnapshotSegment(relocKey, 3)
+		if keys := s.unresolvedRelocations(); len(keys) != 1 {
+			t.Fatalf("%s: unresolved after a later snapshot alone = %v, want still marked", name, keys)
+		}
+		if m := s.metaSegments[relocKey]; !m.relocate || m.relocateSeg != 2 {
+			t.Fatalf("%s: relocation pin after a later snapshot = %+v, want segment 2 still pinned", name, m)
+		}
+		s.bootstraps[relocKey] = goldenWALBootstrap()
+		s.setBootstrapSegment(relocKey, 4)
+		if keys := s.unresolvedRelocations(); len(keys) != 0 {
+			t.Fatalf("%s: unresolved after a later bootstrap = %v, want none", name, keys)
+		}
+		if m := s.metaSegments[relocKey]; m.relocate {
+			t.Fatalf("%s: relocation pin after both later records = %+v, want released", name, m)
+		}
+	}
+}
+
 // TestReplayRelocate_MalformedIsFatal: every malformed shape is refused.
 func TestReplayRelocate_MalformedIsFatal(t *testing.T) {
-	good := relocatePayload(relocShard, relocReplica, 40, "/new", "/new/snap")
-	oversized := relocatePayload(relocShard, relocReplica, 40, "/new", "/new/snap")
-	binary.LittleEndian.PutUint32(oversized[24:], maxRelocatePathLen+1)
+	good := relocatePayload(relocShard, relocReplica, 40, true, "/new", "/new/snap")
+	oversized := relocatePayload(relocShard, relocReplica, 40, true, "/new", "/new/snap")
+	binary.LittleEndian.PutUint32(oversized[25:], maxRelocatePathLen+1)
+	unknownFlag := relocatePayload(relocShard, relocReplica, 40, true, "/new", "/new/snap")
+	unknownFlag[24] |= 0x80
 	cases := map[string][]byte{
 		"short":                 good[:relocateRecordBaseSize-1],
 		"cut path":              good[:len(good)-1],
 		"trailing byte":         append(append([]byte{}, good...), 0),
-		"path without snapshot": relocatePayload(relocShard, relocReplica, 0, "/new", "/new/snap"),
+		"path without snapshot": relocatePayload(relocShard, relocReplica, 0, true, "/new", "/new/snap"),
+		"neither record":        relocatePayload(relocShard, relocReplica, 0, false, "/new", ""),
+		"unknown flag":          unknownFlag,
 		"oversized length":      oversized,
 	}
 	for name, rec := range cases {
