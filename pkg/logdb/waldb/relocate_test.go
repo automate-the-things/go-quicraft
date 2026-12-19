@@ -563,9 +563,10 @@ func TestReplayRelocate_ResolvedByLaterRecords(t *testing.T) {
 		t.Fatalf("unresolved after a later snapshot = %v, want none", keys)
 	}
 
-	// The bootstrap half alone: a later bootstrap clears it although the
-	// relocation still awaits a later snapshot (the compacted-bootstrap
-	// state of TestRelocateNode_LaterBootstrapAloneSurvivesCompaction).
+	// A record naming a snapshot, without a bootstrap record: a legacy
+	// node, or the compacted-bootstrap state of
+	// TestRelocateNode_LaterBootstrapAloneSurvivesCompaction. The snapshot
+	// half applies and nothing is marked; no bootstrap record is created.
 	s = newReplayShard()
 	snap.Index = 40
 	s.snapshots[relocKey] = snap
@@ -574,6 +575,19 @@ func TestReplayRelocate_ResolvedByLaterRecords(t *testing.T) {
 	}
 	if got := s.snapshots[relocKey].Filepath; got != "/new/snap" {
 		t.Fatalf("Filepath = %q, want the relocated /new/snap", got)
+	}
+	if _, ok := s.bootstraps[relocKey]; ok {
+		t.Fatal("replay created a bootstrap record")
+	}
+	if keys := s.unresolvedRelocations(); len(keys) != 0 {
+		t.Fatalf("unresolved for a record naming a snapshot without a bootstrap = %v, want none", keys)
+	}
+
+	// A record naming no snapshot is written only for a node with a
+	// bootstrap record: without one it is marked until a later bootstrap.
+	s = newReplayShard()
+	if err := s.replayRelocate(relocatePayload(relocShard, relocReplica, 0, "/new", ""), 2); err != nil {
+		t.Fatalf("replayRelocate: %v", err)
 	}
 	if keys := s.unresolvedRelocations(); len(keys) != 1 {
 		t.Fatalf("unresolved without a bootstrap = %v, want marked", keys)

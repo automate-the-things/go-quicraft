@@ -76,19 +76,22 @@ type metaSegments struct {
 	// relocate pins the segment of the node's last relocation record
 	// (payloadTypeRelocate), which changes the bootstrap and snapshot
 	// records before it on replay. It stays pinned until a later bootstrap
-	// record and, when the relocation changed a snapshot path, a later
-	// snapshot record have both been written: only then does replay no
-	// longer need it.
+	// record (when the node had a bootstrap record) and, when the
+	// relocation changed a snapshot path, a later snapshot record have
+	// been written: only then does replay no longer need it.
 	relocate                bool
 	relocateSeg             uint64
 	relocateAwaitsBootstrap bool
 	relocateAwaitsSnapshot  bool
-	// relocateMissingBootstrap and relocateMissingSnapshot are set when
-	// replay found the relocation record without the bootstrap, or without
-	// the snapshot at the index it names, that it changes. Compaction takes
-	// such a record only once a later record of the same kind replaced it,
-	// so each is cleared by that later record. Open refuses a node that
-	// still has either at the end of replay and is not retired.
+	// relocateMissingSnapshot is set when replay found the relocation
+	// record without the snapshot record at the index it names, and
+	// relocateMissingBootstrap when it found a record naming no snapshot
+	// without a bootstrap record (RelocateNode writes such a record only for
+	// a node with one). Compaction takes either only once a later record of
+	// the same kind replaced it, so that later record clears the mark. Open
+	// refuses a node that still has one at the end of replay and is not
+	// retired. A record naming a snapshot is not refused for a missing
+	// bootstrap: a node that joined before joins were recorded has none.
 	relocateMissingBootstrap bool
 	relocateMissingSnapshot  bool
 }
@@ -5618,18 +5621,20 @@ func (s *walShard) setBootstrapSegment(key nodeKey, segID uint64) {
 // setRelocateSegment records segID as the segment holding the latest durable
 // relocation record for key. The pin stays until a later bootstrap record
 // and, when changedSnapshot, a later snapshot record replace what the
-// relocation changed. missingBootstrap and missingSnapshot mark the records
-// replay found absent (relocateMissingBootstrap, relocateMissingSnapshot).
-// Caller must hold s.mu and s.dataMu for writing, except on the recover()
-// path (see walShard).
-func (s *walShard) setRelocateSegment(key nodeKey, segID uint64, changedSnapshot, missingBootstrap, missingSnapshot bool) {
+// relocation changed: a later bootstrap record only when changedBootstrap
+// (the node had a bootstrap record), a later snapshot record only when
+// changedSnapshot. missingBootstrap and missingSnapshot mark records replay
+// found absent (relocateMissingBootstrap, relocateMissingSnapshot). Caller
+// must hold s.mu and s.dataMu for writing, except on the recover() path (see
+// walShard).
+func (s *walShard) setRelocateSegment(key nodeKey, segID uint64, changedBootstrap, changedSnapshot, missingBootstrap, missingSnapshot bool) {
 	if s.metaSegments == nil {
 		s.metaSegments = make(map[nodeKey]metaSegments)
 	}
 	m := s.metaSegments[key]
 	m.relocate = true
 	m.relocateSeg = segID
-	m.relocateAwaitsBootstrap = true
+	m.relocateAwaitsBootstrap = changedBootstrap
 	m.relocateAwaitsSnapshot = changedSnapshot
 	m.relocateMissingBootstrap = missingBootstrap
 	m.relocateMissingSnapshot = missingSnapshot

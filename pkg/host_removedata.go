@@ -93,16 +93,10 @@ func (h *Host) refuseDataDirChange(shardID, replicaID uint64, dataDir string) er
 	requestedDir := engine.ReplicaSnapshotDir(
 		shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID), shardID, replicaID)
 	changed := func(recordedDir string) error {
-		// recordedDir is <DataDir>/shard-<id>/shard-<id>/replica-<id>; the
-		// NodeHostDir layout is reported as the empty DataDir that selects it.
-		recorded := filepath.Dir(filepath.Dir(filepath.Dir(recordedDir)))
-		if recorded == filepath.Join(h.cfg.NodeHostDir, "snapshots") {
-			recorded = ""
-		}
 		return &dataDirChangedError{
 			ShardID:   shardID,
 			ReplicaID: replicaID,
-			Recorded:  recorded,
+			Recorded:  h.dataDirOfReplicaSnapshotDir(recordedDir),
 			Requested: dataDir,
 		}
 	}
@@ -127,6 +121,17 @@ func (h *Host) refuseDataDirChange(shardID, replicaID uint64, dataDir string) er
 		return nil
 	}
 	return changed(recordedDir)
+}
+
+// dataDirOfReplicaSnapshotDir returns the DataDir whose replica snapshot
+// layout holds replicaDir, which is <DataDir>/shard-<id>/shard-<id>/replica-<id>.
+// The NodeHostDir layout is reported as the empty DataDir that selects it.
+func (h *Host) dataDirOfReplicaSnapshotDir(replicaDir string) string {
+	dataDir := filepath.Dir(filepath.Dir(filepath.Dir(replicaDir)))
+	if dataDir == filepath.Join(h.cfg.NodeHostDir, "snapshots") {
+		return ""
+	}
+	return dataDir
 }
 
 // removeDataLayoutUnknownError is returned by RemoveData when the replica's

@@ -282,12 +282,15 @@ func (m *mockLogDB) RelocateNode(shardID, replicaID uint64, dataDir, snapshotPat
 	defer m.mu.Unlock()
 	key := mockNodeKey{shardID, replicaID}
 	b, ok := m.bootstraps[key]
-	if !ok {
+	ss, hasSnap := m.snapshots[key]
+	if !ok && (!hasSnap || ss.Filepath == "") {
 		return logdb.ErrNoBootstrap
 	}
-	b.DataDir = dataDir
-	m.bootstraps[key] = b
-	if ss, ok := m.snapshots[key]; ok {
+	if ok {
+		b.DataDir = dataDir
+		m.bootstraps[key] = b
+	}
+	if hasSnap {
 		ss.Filepath = snapshotPath
 		m.snapshots[key] = ss
 	}
