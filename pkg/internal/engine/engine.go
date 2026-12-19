@@ -284,6 +284,16 @@ func (e *Engine) SetPlaintextHostRoute() {
 	e.snapshots.plaintextHostRoute = true
 }
 
+// HoldSnapshotPurge waits for an epoch purge in progress to finish and keeps
+// new ones from starting until release is called. RelocateReplica holds it
+// while it moves a replica's recorded snapshot path: a scan that captured the
+// replica at its old directory ends while that directory still exists, and a
+// later scan reads the new path from the LogDB.
+func (e *Engine) HoldSnapshotPurge() (release func()) {
+	e.snapshots.purgeMu.Lock()
+	return e.snapshots.purgeMu.Unlock
+}
+
 // GlobalSafePurgeFloor returns the minimum barrier epoch still required by
 // any retained encrypted snapshot (across all shards) or any live WAL
 // record. DEKs for epochs strictly below this floor can be safely purged.
