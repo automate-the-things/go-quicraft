@@ -603,7 +603,9 @@ it is safe to make before every start. If it returns an error matching
 `quicraft.ErrRelocateStale`, the copy lacks the snapshot the records name or
 holds other content: copy again from the original and retry. An error matching
 `quicraft.ErrInvalidOperation` that names the recorded snapshot means the
-original is gone; restore it before retrying. A start on a moved directory without the call is refused and
+original is gone; restore it before retrying. One saying the host's log holds
+no record of the replica means the host was opened on another `WALDir`: reopen
+it on the one that holds the replica's records. A start on a moved directory without the call is refused and
 reads nothing from either place. A process killed during the call leaves the
 replica starting from the old place or the new one, never from a mix.
 

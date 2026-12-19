@@ -24,6 +24,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
@@ -311,10 +312,6 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 		return nil, RelocateResult{}, true, err
 	}
 	hasSnapshot := err == nil && ss.Filepath != ""
-	if !hasBoot && !hasSnapshot {
-		// Nothing is recorded: StartShard makes its own checks.
-		return nil, RelocateResult{}, true, nil
-	}
 	p := &relocatePlan{
 		shardID:     shardID,
 		replicaID:   replicaID,
@@ -323,6 +320,24 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 		hasSnapshot: hasSnapshot,
 		newReplicaDir: engine.ReplicaSnapshotDir(
 			shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID), shardID, replicaID),
+	}
+	if !hasBoot && !hasSnapshot {
+		// Nothing is recorded, so nothing is written: the call only ever
+		// writes to the log the replica's records already live in. A new
+		// tree that holds a snapshot of this replica while the log holds no
+		// record of it means the host was opened on another log (an empty
+		// or a foreign WALDir): refuse rather than answer "Unchanged", since
+		// the start would run the replica without its log.
+		snapDir, found, scanErr := replicaSnapshotOnDisk(p.newReplicaDir)
+		if scanErr != nil {
+			return nil, RelocateResult{}, true, p.refuse("scan the new tree for snapshots", p.newReplicaDir, scanErr)
+		}
+		if found {
+			return nil, RelocateResult{}, true, p.refuse("snapshot of a replica this log has no record of", snapDir,
+				fmt.Errorf("%w: the host's log holds no record of the replica; open the host on the WALDir that holds its records", ErrInvalidOperation))
+		}
+		// StartShard makes its own checks.
+		return nil, RelocateResult{}, true, nil
 	}
 	var result RelocateResult
 	if hasSnapshot {
@@ -681,4 +696,28 @@ func pathWithin(inner, outer string) bool {
 		return false
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// replicaSnapshotOnDisk reports the first snapshot directory
+// (snapshot-<index>) in replicaDir. A missing replicaDir holds none; any other
+// read error is returned, so a caller that refuses on a snapshot found refuses
+// on an unreadable directory too.
+func replicaSnapshotOnDisk(replicaDir string) (string, bool, error) {
+	entries, err := os.ReadDir(replicaDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("read replica snapshot directory %s: %w", replicaDir, err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || !strings.HasPrefix(name, "snapshot-") {
+			continue
+		}
+		if _, perr := strconv.ParseUint(strings.TrimPrefix(name, "snapshot-"), 10, 64); perr == nil {
+			return filepath.Join(replicaDir, name), true, nil
+		}
+	}
+	return "", false, nil
 }
