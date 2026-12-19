@@ -1397,6 +1397,46 @@ func TestStartShard_UnknownLayoutInsideStarts(t *testing.T) {
 	assertValues(t, got, want)
 }
 
+// TestStartShard_LegacyUnknownLayoutOutsideRefused: a replica that joined
+// before joins were recorded has a snapshot record and no bootstrap record.
+// When that record names a path in no layout this release writes, outside the
+// shard's snapshot tree under the requested DataDir, the start is refused as
+// it is for a replica with a bootstrap record; inside that tree it starts.
+func TestStartShard_LegacyUnknownLayoutOutsideRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		inside bool
+	}{{"Outside", false}, {"Inside", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, d := newRelocateDirs(t)
+			dirA := filepath.Join(root, "a")
+			seedRelocateReplica(t, d, dirA, true)
+			holder := filepath.Join(root, "elsewhere")
+			if tc.inside {
+				holder = filepath.Join(shardSnapshotBaseDir(d.node, dirA, relocateShard), "elsewhere")
+			}
+			recordUnknownLayout(t, d, dirA, holder)
+
+			wal, err := waldb.Open(d.wal)
+			if err != nil {
+				t.Fatalf("waldb.Open: %v", err)
+			}
+			w := &legacyBootstrapLogDB{LogDB: wal}
+			w.hide()
+			h := newRelocateHost(t, d, WithLogDB(w))
+			defer mustCloseHost(t, h)
+			err = h.refuseDataDirChange(relocateShard, relocateReplica, dirA)
+			if tc.inside {
+				if err != nil {
+					t.Fatalf("start check of a contained unknown layout: %v", err)
+				}
+				return
+			}
+			assertSnapshotOutside(t, err)
+		})
+	}
+}
+
 // recordUnknownLayout copies the seeded replica's snapshot directory to holder,
 // records the copy's path, which is in no layout this release writes, and
 // removes the original replica snapshot directory.
