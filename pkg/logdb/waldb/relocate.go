@@ -42,9 +42,12 @@ const maxRelocatePathLen = maxBootstrapDataDirLen
 // names the node and wraps the reason, which errors.Is matches
 // (logdb.ErrNoBootstrap, logdb.ErrRelocateSnapshotPath, ErrMembershipTooLarge).
 type RelocateError struct {
-	ShardID   uint64
+	// ShardID is the shard of the replica whose relocation failed.
+	ShardID uint64
+	// ReplicaID is the replica whose relocation failed.
 	ReplicaID uint64
-	Err       error
+	// Err is the cause of the failure.
+	Err error
 }
 
 // Error implements the error interface.
