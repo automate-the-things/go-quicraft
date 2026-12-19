@@ -1703,15 +1703,13 @@ var errRemoveDataLayoutConflict = errors.New("quicraft: RemoveData refused: the 
 // replica and report success while its snapshot survives in the other tree,
 // so RemoveData refuses before anything is retired, deleted or recorded.
 //
-// To repair, start the replica again under the DataDir its bootstrap record
-// states and make sure a new entry has been committed and applied on it (for
-// example propose a no-op or any write to the shard and wait for this replica
-// to apply it): a snapshot request on a replica whose applied index has not
-// advanced past its latest snapshot takes nothing and returns index 0, which
-// leaves the snapshot record in the old tree. Then request a snapshot and
-// confirm it reports an index greater than the one the old record held; only
-// then stop the replica and retry RemoveData. Finally delete SnapshotDir,
-// which no record references any more. It matches ErrInvalidOperation under errors.Is.
+// StartShard refuses such a replica, so it cannot be repaired by starting it.
+// To repair, copy the replica's directory from the tree that holds
+// SnapshotDir to the same place under the DataDir the bootstrap record
+// states, keeping the original, and call Host.RelocateReplica with that
+// DataDir: it checks the copy against the recorded snapshot and moves the
+// snapshot record into the bootstrap record's tree. Then retry RemoveData,
+// and finally delete the original tree, which no record references any more. It matches ErrInvalidOperation under errors.Is.
 type removeDataLayoutConflictError struct {
 	// ShardID is the shard whose data removal was refused.
 	ShardID uint64
