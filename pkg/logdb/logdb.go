@@ -168,8 +168,12 @@ type LogDB interface {
 	// in SaveBootstrap. Nothing else changes: not the addresses, the hard
 	// state, the log or the snapshot's index.
 	//
-	// It returns ErrNoBootstrap when the node has no bootstrap record,
-	// ErrRelocateSnapshotPath when snapshotPath is "" for a node whose
+	// A node with a snapshot record naming a file and no bootstrap record
+	// (one that joined before joins were recorded) has only its snapshot
+	// Filepath replaced, and no bootstrap record is created.
+	//
+	// It returns ErrNoBootstrap when the node has neither a bootstrap record
+	// nor a snapshot record naming a file, ErrRelocateSnapshotPath when snapshotPath is "" for a node whose
 	// snapshot record names a file or is not "" for a node with none, and
 	// ErrReplicaRetired for a node RemoveNodeData removed. The caller makes
 	// sure the node is not running.

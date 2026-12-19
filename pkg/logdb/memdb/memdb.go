@@ -1050,14 +1050,18 @@ func (m *MemDB) RelocateNode(shardID uint64, replicaID uint64, dataDir string, s
 		return logdb.ErrNoBootstrap
 	}
 	return m.withNode(shardID, replicaID, func(nd *nodeData) error {
-		if !nd.hasBoot {
+		recordedPath := nd.hasSnap && nd.snapshot.Filepath != ""
+		// A node with a snapshot path and no bootstrap record joined
+		// before joins were recorded: its snapshot path relocates alone.
+		if !nd.hasBoot && !recordedPath {
 			return logdb.ErrNoBootstrap
 		}
-		recordedPath := nd.hasSnap && nd.snapshot.Filepath != ""
 		if recordedPath != (snapshotPath != "") {
 			return logdb.ErrRelocateSnapshotPath
 		}
-		nd.bootstrap.DataDir = dataDir
+		if nd.hasBoot {
+			nd.bootstrap.DataDir = dataDir
+		}
 		if nd.hasSnap {
 			nd.snapshot.Filepath = snapshotPath
 		}

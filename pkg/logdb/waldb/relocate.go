@@ -88,10 +88,12 @@ func (db *DB) RelocateNode(shardID, replicaID uint64, dataDir, snapshotPath stri
 	// cannot change until the record is written.
 	_, hasBoot := shard.bootstraps[key]
 	snap, hasSnap := shard.snapshots[key]
-	if !hasBoot {
+	recordedPath := hasSnap && snap.Filepath != ""
+	// A node with a snapshot path and no bootstrap record joined before
+	// joins were recorded: its snapshot path relocates alone.
+	if !hasBoot && !recordedPath {
 		return &RelocateError{ShardID: shardID, ReplicaID: replicaID, Err: logdb.ErrNoBootstrap}
 	}
-	recordedPath := hasSnap && snap.Filepath != ""
 	if recordedPath != (snapshotPath != "") {
 		return &RelocateError{ShardID: shardID, ReplicaID: replicaID, Err: logdb.ErrRelocateSnapshotPath}
 	}
@@ -106,7 +108,7 @@ func (db *DB) RelocateNode(shardID, replicaID uint64, dataDir, snapshotPath stri
 	if err := captureShardCheckpoint(shard, &cp); err != nil {
 		return err
 	}
-	if err := shard.writeRelocate(key, dataDir, snapshotPath, snapIndex); err != nil {
+	if err := shard.writeRelocate(key, dataDir, snapshotPath, snapIndex, hasBoot); err != nil {
 		return db.rollbackStandalone(shard, &cp, err)
 	}
 	return nil
@@ -117,7 +119,7 @@ func (db *DB) RelocateNode(shardID, replicaID uint64, dataDir, snapshotPath stri
 // writeBootstrap it is a non-batch write: writeRecord fdatasyncs before it
 // returns, so the in-memory update describes durable bytes. Caller must hold
 // s.mu.
-func (s *walShard) writeRelocate(key nodeKey, dataDir, snapshotPath string, snapIndex uint64) error {
+func (s *walShard) writeRelocate(key nodeKey, dataDir, snapshotPath string, snapIndex uint64, hasBoot bool) error {
 	if s.batchMode {
 		return &WriteBootstrapBatchModeError{}
 	}
@@ -144,7 +146,7 @@ func (s *walShard) writeRelocate(key nodeKey, dataDir, snapshotPath string, snap
 	// floor, atomically for readers under dataMu.
 	s.dataMu.Lock()
 	s.applyRelocateLocked(key, dataDir, snapshotPath)
-	s.setRelocateSegment(key, landing.segID, snapIndex != 0, false, false)
+	s.setRelocateSegment(key, landing.segID, hasBoot, snapIndex != 0, false, false)
 	s.advanceCommittedHWM(landing.segID)
 	s.applyEpochLocked(&landing)
 	s.dataMu.Unlock()
@@ -156,9 +158,10 @@ func (s *walShard) writeRelocate(key nodeKey, dataDir, snapshotPath string, snap
 // Filepath of its snapshot record, if it has one. Caller holds s.dataMu for
 // writing, except on the recover() path.
 func (s *walShard) applyRelocateLocked(key nodeKey, dataDir, snapshotPath string) {
-	bs := s.bootstraps[key]
-	bs.DataDir = dataDir
-	s.bootstraps[key] = bs
+	if bs, ok := s.bootstraps[key]; ok {
+		bs.DataDir = dataDir
+		s.bootstraps[key] = bs
+	}
 	if snap, ok := s.snapshots[key]; ok {
 		snap.Filepath = snapshotPath
 		s.snapshots[key] = snap
@@ -175,9 +178,11 @@ func (s *walShard) applyRelocateLocked(key nodeKey, dataDir, snapshotPath string
 // relocation was written for. A half that cannot apply is marked missing:
 // that is the state of a removed node whose records garbage collection took
 // in part, or of a node whose later bootstrap (or snapshot) record let
-// compaction take the one this record changed. A later record of that kind
-// clears the mark; Open refuses a node that still has one at the end of
-// replay and is not retired (ErrRelocateRecordUnresolved).
+// compaction take the one this record changed, and that later record clears
+// the mark. Open refuses a node that still has one at the end of replay and
+// is not retired (ErrRelocateRecordUnresolved). A record naming a snapshot
+// is never marked for a missing bootstrap: a node that joined before joins
+// were recorded has none, and RelocateNode moves its snapshot path alone.
 func (s *walShard) replayRelocate(data []byte, segID uint64) error {
 	if len(data) < relocateRecordBaseSize {
 		slog.Error("waldb: truncated relocation record during replay",
@@ -209,9 +214,9 @@ func (s *walShard) replayRelocate(data []byte, segID uint64) error {
 
 	// Each half applies on its own: compaction may already have taken the
 	// bootstrap (or the snapshot) this record changed once a later record of
-	// the same kind replaced it. That later record, replayed after this
-	// one, clears the half marked missing here; Open refuses a node for
-	// which it never comes.
+	// the same kind replaced it. That later record, replayed after this one,
+	// clears the half marked missing here; Open refuses a node for which it
+	// never comes.
 	key := nodeKey{ShardID: shardID, ReplicaID: replicaID}
 	bs, hasBoot := s.bootstraps[key]
 	if hasBoot {
@@ -224,7 +229,7 @@ func (s *walShard) replayRelocate(data []byte, segID uint64) error {
 		snap.Filepath = snapshotPath
 		s.snapshots[key] = snap
 	}
-	s.setRelocateSegment(key, segID, snapIndex != 0, !hasBoot, !snapMatches)
+	s.setRelocateSegment(key, segID, hasBoot, snapIndex != 0, !hasBoot && snapIndex == 0, !snapMatches)
 	return nil
 }
 
@@ -245,7 +250,7 @@ func readRelocateString(data []byte, pos int) (string, int, bool) {
 }
 
 // unresolvedRelocations returns every node whose relocation record replay
-// could not apply in full and no later record replaced what it missed
+// could not apply and no later record of the missing kind replaced
 // (relocateMissingBootstrap, relocateMissingSnapshot).
 func (s *walShard) unresolvedRelocations() []nodeKey {
 	var keys []nodeKey

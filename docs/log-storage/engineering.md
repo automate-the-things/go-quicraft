@@ -540,12 +540,17 @@ trailing bytes, or a path with index 0 is `ErrTruncatedRelocateRecord`.
 
 Replay applies the `DataDir` to the node's bootstrap record and the path to its
 snapshot record when that is the one at `SnapshotIndex`, each half on its own;
-later bootstrap and snapshot records win as usual. Its segment stays pinned
-until a later bootstrap record and, when it changed a snapshot path, a later
-snapshot record have both been written. Compaction can meanwhile take the
-bootstrap (or snapshot) the record changed once a later one replaced it, so
-replay can meet the record without it: that half is held missing until the
-later record of its kind is replayed. A half no later record replaces is
+later bootstrap and snapshot records win as usual. A node with a snapshot path
+and no bootstrap record (one that joined before joins were recorded) is
+relocated too: only its snapshot path changes, and no bootstrap record is
+created. Its segment stays pinned until a later bootstrap record (when the node
+had one) and, when it changed a snapshot path, a later snapshot record have
+been written. Compaction can meanwhile take the bootstrap (or snapshot) the
+record changed once a later one replaced it, so replay can meet the record
+without it: a missing snapshot, or a missing bootstrap under a record naming
+no snapshot, is held missing until the later record of its kind is replayed.
+A record naming a snapshot is not held for a missing bootstrap, since a node
+without one is relocated by design. A half no later record replaces is
 refused at the open with `ErrRelocateRecordUnresolved` (wrapped in a
 `RelocateError` naming the node), unless the node is retired.
 

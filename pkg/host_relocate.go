@@ -33,7 +33,8 @@ type RelocateResult struct {
 	// never started on this host.
 	Changed bool
 	// PreviousDataDir is the DataDir the bootstrap record stated before the
-	// call ("" selects the tree under NodeHostDir).
+	// call ("" selects the tree under NodeHostDir); for a replica without a
+	// bootstrap record, the DataDir whose tree holds its recorded snapshot.
 	PreviousDataDir string
 	// PreviousSnapshotPath is the snapshot path recorded before the call,
 	// "" when no snapshot is recorded.
@@ -174,7 +175,9 @@ func (h *Host) sameDirectory(a, b string) (bool, error) {
 //
 // The call is a no-op (Changed false) when the replica never started on
 // this host, or when the records already name dataDir and its tree, so it
-// may be made before every start. A loaded, stopping or closing replica is
+// may be made before every start. A replica that joined before joins were
+// recorded has a snapshot record and no bootstrap record: its snapshot path
+// moves alone. A loaded, stopping or closing replica is
 // refused, as are a retired one, a pending RemoveData, a running import, a
 // relative dataDir, a missing dataDir, and old and new trees that lie one
 // inside the other.
@@ -255,45 +258,57 @@ func (h *Host) checkRelocateArguments(shardID, replicaID uint64, dataDir string)
 // replica directories. done is true when nothing is to change; result is
 // then the one to return.
 func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocatePlan, RelocateResult, bool, error) {
-	bs, ok, err := h.logdb.GetBootstrap(shardID, replicaID)
+	bs, hasBoot, err := h.logdb.GetBootstrap(shardID, replicaID)
 	if err != nil {
 		return nil, RelocateResult{}, true, err
 	}
-	if !ok {
-		// Nothing is recorded: StartShard makes its own checks.
-		return nil, RelocateResult{}, true, nil
-	}
-	result := RelocateResult{PreviousDataDir: bs.DataDir}
 	ss, err := h.logdb.GetSnapshot(shardID, replicaID)
 	if err != nil && !errors.Is(err, logdb.ErrNoSnapshot) {
 		return nil, RelocateResult{}, true, err
 	}
+	hasSnapshot := err == nil && ss.Filepath != ""
+	if !hasBoot && !hasSnapshot {
+		// Nothing is recorded: StartShard makes its own checks.
+		return nil, RelocateResult{}, true, nil
+	}
 	p := &relocatePlan{
-		shardID:         shardID,
-		replicaID:       replicaID,
-		dataDir:         dataDir,
-		previousDataDir: bs.DataDir,
-		ss:              ss,
-		hasSnapshot:     err == nil && ss.Filepath != "",
+		shardID:     shardID,
+		replicaID:   replicaID,
+		dataDir:     dataDir,
+		ss:          ss,
+		hasSnapshot: hasSnapshot,
 		newReplicaDir: engine.ReplicaSnapshotDir(
 			shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID), shardID, replicaID),
-		oldReplicaDir: engine.ReplicaSnapshotDir(
-			shardSnapshotBaseDir(h.cfg.NodeHostDir, bs.DataDir, shardID), shardID, replicaID),
 	}
-	if p.hasSnapshot {
+	var result RelocateResult
+	if hasSnapshot {
 		result.PreviousSnapshotPath = ss.Filepath
 		result.SnapshotPath = ss.Filepath
 		recordedDir, inLayout := replicaSnapshotDirFromRecord(ss.Filepath, shardID, replicaID)
 		if !inLayout {
-			if bs.DataDir == dataDir {
+			if !hasBoot || bs.DataDir == dataDir {
 				// StartShard accepts such a record as before.
+				result.PreviousDataDir = bs.DataDir
 				return nil, result, true, nil
 			}
 			return nil, RelocateResult{}, true, p.refuse("recorded snapshot path in no replica layout", ss.Filepath, ErrInvalidOperation)
 		}
 		p.oldReplicaDir = recordedDir
 	}
-	if bs.DataDir == dataDir && (!p.hasSnapshot || p.oldReplicaDir == p.newReplicaDir) {
+	if hasBoot {
+		p.previousDataDir = bs.DataDir
+		if !hasSnapshot {
+			p.oldReplicaDir = engine.ReplicaSnapshotDir(
+				shardSnapshotBaseDir(h.cfg.NodeHostDir, bs.DataDir, shardID), shardID, replicaID)
+		}
+	} else {
+		// A replica that joined before joins were recorded has no bootstrap
+		// record: the DataDir it ran under is the one whose layout holds its
+		// snapshot record, which StartShard compares the requested tree with.
+		p.previousDataDir = h.dataDirOfReplicaSnapshotDir(p.oldReplicaDir)
+	}
+	result.PreviousDataDir = p.previousDataDir
+	if (!hasBoot || p.previousDataDir == dataDir) && p.oldReplicaDir == p.newReplicaDir {
 		return nil, result, true, nil
 	}
 	return p, result, false, nil

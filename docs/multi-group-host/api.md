@@ -1179,7 +1179,7 @@ func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (Reloc
 
 type RelocateResult struct {
 	Changed              bool   // false: the records already named dataDir; nothing was written
-	PreviousDataDir      string // the bootstrap record's DataDir before the call
+	PreviousDataDir      string // the bootstrap record's DataDir before the call (without one, the DataDir whose tree holds the snapshot)
 	PreviousSnapshotPath string // the snapshot record's path before the call ("" without one)
 	SnapshotPath         string // the snapshot record's path after the call
 }
@@ -1199,9 +1199,13 @@ new one.
 
 The call is idempotent: when the records already name `dataDir` and the same
 replica directory it returns `Changed: false` and writes nothing, so a
-deployment can make it before every start. A replica without a bootstrap record
-is unchanged too, and so is a snapshot path in no layout this release writes
-when `dataDir` equals the recorded `DataDir`. A process killed during the call
+deployment can make it before every start. A replica with neither a bootstrap
+record nor a snapshot record naming a file is unchanged too, and so is a
+snapshot path in no layout this release writes when `dataDir` equals the
+recorded `DataDir` (or the replica has no bootstrap record). A replica that
+joined before joins were recorded has a snapshot record and no bootstrap
+record: the call moves its snapshot path alone, reports the `DataDir` whose
+tree held the snapshot as `PreviousDataDir`, and creates no bootstrap record. A process killed during the call
 leaves either the old records or the new ones: the replica starts from the
 directory the records name and `StartShard` refuses the other. A log I/O error
 from the call does not say which: the record may have reached the disk before
