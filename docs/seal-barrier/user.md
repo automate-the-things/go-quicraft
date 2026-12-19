@@ -524,8 +524,10 @@ Fix the encryptor; do not work around the probe. It runs at `Initialize` and
 
 **`ErrUnsealBackoff`**: five or more consecutive failed unseals. Backoff doubles
 from 1s to a 60s cap. A failed `Unseal` records the count in the in-memory blob
-but does not call your `StatePersister`, so it survives a restart only if you
-persist `SealedRootKeyData()` after the failure. A `StateMAC` failure, a
+and writes it through your `StatePersister`, best effort (a failed write is
+logged), so it survives a restart. Do not save `SealedRootKeyData()` yourself
+after the failure: that write runs outside the barrier lock and can overwrite
+newer state. Without a `StatePersister` the count resets on restart. A `StateMAC` failure, a
 superseded barrier, the empty key of a no-encryption barrier and a cancelled or
 timed-out `Unseal` deliberately do not count toward it.
 
