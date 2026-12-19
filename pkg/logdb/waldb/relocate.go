@@ -144,7 +144,7 @@ func (s *walShard) writeRelocate(key nodeKey, dataDir, snapshotPath string, snap
 	// floor, atomically for readers under dataMu.
 	s.dataMu.Lock()
 	s.applyRelocateLocked(key, dataDir, snapshotPath)
-	s.setRelocateSegment(key, landing.segID, snapIndex != 0, false)
+	s.setRelocateSegment(key, landing.segID, snapIndex != 0, false, false)
 	s.advanceCommittedHWM(landing.segID)
 	s.applyEpochLocked(&landing)
 	s.dataMu.Unlock()
@@ -170,12 +170,14 @@ func (s *walShard) applyRelocateLocked(key nodeKey, dataDir, snapshotPath string
 // CRC already passed) and returns ErrTruncatedRelocateRecord, which recovery
 // treats as fatal.
 //
-// The record applies only when the node has a bootstrap record and the
-// snapshot record is the one the relocation was written for. Otherwise
-// nothing is applied and the record is marked unresolved: that is the state
-// of a removed node whose records garbage collection took in part, or of a
-// node whose later records already replace both fields. Open refuses a node
-// that is neither (ErrRelocateRecordUnresolved).
+// The DataDir applies to the node's bootstrap record when there is one, and
+// the snapshot path to its snapshot record when that is the one the
+// relocation was written for. A half that cannot apply is marked missing:
+// that is the state of a removed node whose records garbage collection took
+// in part, or of a node whose later bootstrap (or snapshot) record let
+// compaction take the one this record changed. A later record of that kind
+// clears the mark; Open refuses a node that still has one at the end of
+// replay and is not retired (ErrRelocateRecordUnresolved).
 func (s *walShard) replayRelocate(data []byte, segID uint64) error {
 	if len(data) < relocateRecordBaseSize {
 		slog.Error("waldb: truncated relocation record during replay",
@@ -205,14 +207,24 @@ func (s *walShard) replayRelocate(data []byte, segID uint64) error {
 		return ErrTruncatedRelocateRecord
 	}
 
+	// Each half applies on its own: compaction may already have taken the
+	// bootstrap (or the snapshot) this record changed once a later record of
+	// the same kind replaced it. That later record, replayed after this
+	// one, clears the half marked missing here; Open refuses a node for
+	// which it never comes.
 	key := nodeKey{ShardID: shardID, ReplicaID: replicaID}
-	_, hasBoot := s.bootstraps[key]
-	snap, hasSnap := s.snapshots[key]
-	resolved := hasBoot && hasSnap == (snapIndex != 0) && (!hasSnap || snap.Index == snapIndex)
-	if resolved {
-		s.applyRelocateLocked(key, dataDir, snapshotPath)
+	bs, hasBoot := s.bootstraps[key]
+	if hasBoot {
+		bs.DataDir = dataDir
+		s.bootstraps[key] = bs
 	}
-	s.setRelocateSegment(key, segID, snapIndex != 0, !resolved)
+	snap, hasSnap := s.snapshots[key]
+	snapMatches := hasSnap == (snapIndex != 0) && (!hasSnap || snap.Index == snapIndex)
+	if hasSnap && snapMatches {
+		snap.Filepath = snapshotPath
+		s.snapshots[key] = snap
+	}
+	s.setRelocateSegment(key, segID, snapIndex != 0, !hasBoot, !snapMatches)
 	return nil
 }
 
@@ -233,11 +245,12 @@ func readRelocateString(data []byte, pos int) (string, int, bool) {
 }
 
 // unresolvedRelocations returns every node whose relocation record replay
-// could not apply and no later record replaced (relocateUnresolved).
+// could not apply in full and no later record replaced what it missed
+// (relocateMissingBootstrap, relocateMissingSnapshot).
 func (s *walShard) unresolvedRelocations() []nodeKey {
 	var keys []nodeKey
 	for key, m := range s.metaSegments {
-		if m.relocate && m.relocateUnresolved {
+		if m.relocate && (m.relocateMissingBootstrap || m.relocateMissingSnapshot) {
 			keys = append(keys, key)
 		}
 	}
