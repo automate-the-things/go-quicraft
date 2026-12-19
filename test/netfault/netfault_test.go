@@ -907,7 +907,7 @@ func TestSnapshotFinalWriteOrderedAgainstCut(t *testing.T) {
 		go func() { marked <- IsolateMark(3) }()
 		var cut uint64
 		select {
-		case cut = <-marked:
+		case <-marked:
 			if final {
 				close(release)
 				t.Fatal("a cut went in while the final chunk was being written")
