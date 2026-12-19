@@ -667,7 +667,7 @@ var tbMethods = map[string]bool{
 
 // mayBeT reports whether e cannot be proven, from its syntax alone, to hold
 // no *testing.T of the names in fl.vals: it is one of them, is read from one
-// (a field, element, slice, dereference or type assertion), is a composite
+// (a field, element, sub-range, dereference or type assertion), is a composite
 // literal or a call (a conversion, or a function that may return what it is
 // handed) with one in it, or is a function literal or any other expression
 // that names one. Only a literal, an operator's result, a name not in vals,
@@ -888,7 +888,7 @@ func testingTValues(root ast.Node, tNames map[string]bool, tp testingPkg, plain 
 	return fl
 }
 
-// rootIdent returns the name e is a field, element, slice or dereference
+// rootIdent returns the name e is a field, element, sub-range or dereference
 // of, or e itself when it is a name; nil otherwise.
 func rootIdent(e ast.Expr) *ast.Ident {
 	for {
@@ -1057,7 +1057,7 @@ var plainTypes = map[string]bool{
 }
 
 // plainType reports whether typ is a predeclared type of plainTypes the
-// package does not declare again, or a pointer, array, slice or map of
+// package does not declare again, or a pointer, array, []T or map of
 // plain types.
 func (d *pkgDecls) plainType(typ ast.Expr) bool {
 	switch t := typ.(type) {
