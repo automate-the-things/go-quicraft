@@ -674,6 +674,64 @@ func TestDecodesPrevious(t *testing.T) {
 	extharness.Start(tt, b)
 }
 `
+	// localHarnessReadsKept decodes the kept bytes in a test that builds a
+	// harness the package declares holding its t and calls the harness's
+	// own method, which hands the stored t to a helper of another package
+	// that starts a subtest that skips.
+	localHarnessReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+type harness struct{ t *testing.T }
+
+func newHarness(t *testing.T) *harness { return &harness{t: t} }
+
+func (h *harness) open(b []byte) { extharness.Start(h.t, b) }
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t)
+	h.open(b)
+}
+`
+	// sharedStorageReadsKept decodes the kept bytes in a test that stores
+	// its t through one slice and hands an element of another slice sharing
+	// that storage to a helper of another package that starts a subtest
+	// that skips.
+	sharedStorageReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	ts := make([]*testing.T, 1)
+	us := ts
+	us[0] = t
+	extharness.Start(ts[0], b)
+}
+`
 	// harnessCleanupReadsKept decodes the kept bytes in a test that builds a
 	// harness of another package holding its t and calls the harness's own
 	// Cleanup, which starts a subtest that skips: a method named like one of
@@ -1450,6 +1508,10 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, helperHandsTOffReadsKept},
 		{"kept copy decoded beside a local alias of t handed to another package is refused",
 			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, aliasHandsTOffReadsKept},
+		{"kept copy decoded beside a local harness method handing its stored t to another package is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, localHarnessReadsKept},
+		{"kept copy decoded beside t stored through a slice sharing storage handed to another package is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, sharedStorageReadsKept},
 		{"kept copy decoded beside a harness's own Cleanup method on a value holding t is refused",
 			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, harnessCleanupReadsKept},
 		{"kept copy decoded beside an error a local helper wraps t in handed to another package is refused",
