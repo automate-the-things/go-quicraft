@@ -388,6 +388,14 @@ func (h *Host) checkRelocatedSnapshot(shardID, replicaID uint64, snapshotDir, ro
 	if err := syncDirChain(h.snapshotFsys(), snapshotDir, root); err != nil {
 		return refuse("sync snapshot directories", snapshotDir, err)
 	}
+	// The new DataDir may have been created just before the call: its own
+	// entry is durable only once its parent is synced, and the record is
+	// about to point into it.
+	if parent := filepath.Dir(root); parent != root {
+		if err := syncDir(h.snapshotFsys(), parent); err != nil {
+			return refuse("sync new directory's parent", parent, err)
+		}
+	}
 	return nil
 }
 
