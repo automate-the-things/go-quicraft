@@ -287,8 +287,9 @@ var (
 	// work it leaves outstanding: Decide holds it shared while it reads the
 	// plan, counts the fault and registers the planned copies as held, and
 	// Heal holds it exclusively while it clears the plan and the counters,
-	// so no decision made under the old plan is counted or registered once
-	// Heal returns.
+	// and every other mutator while it publishes the new state, so no
+	// decision made under the old plan or cut is counted or registered once
+	// the mutator returns.
 	decideMu sync.RWMutex
 
 	// generation numbers the link plans: it advances each time a plan is
@@ -351,7 +352,14 @@ func mutate(fn func(*state)) {
 		next.seed = c.seed
 	}
 	fn(next)
+	// Publish under decideMu, as Heal does: a decision made under the old
+	// state, with the partition drop it counts on its edge, completes before
+	// the change is visible, so lifting a cut (HealLink, Rejoin) and
+	// installing the next one cannot let an earlier cut's drop land after a
+	// baseline taken once the mutator returns.
+	decideMu.Lock()
 	cur.Store(next)
+	decideMu.Unlock()
 }
 
 // BlockLink drops every message sent from replica `from` to replica `to`,

@@ -430,6 +430,44 @@ func TestCutDroppedCountsPerEdge(t *testing.T) {
 	}
 }
 
+// TestCutChangesWaitForOutstandingDecisions holds a decision open, as a send
+// that saw a blocked edge and has not yet counted its drop would, and checks
+// that lifting the cut (HealLink, Rejoin) and installing the next one wait for
+// it: an earlier cut's drop cannot land after the next cut's baseline.
+func TestCutChangesWaitForOutstandingDecisions(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cut, lift func()
+	}{
+		{"HealLink", func() { BlockLink(1, 2) }, func() { HealLink(1, 2) }},
+		{"Rejoin", func() { Isolate(2) }, func() { Rejoin(2) }},
+		{"BlockLink", func() {}, func() { BlockLink(1, 2) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reset(t)
+			tc.cut()
+			decideMu.RLock() // a decision under the current cut, still open
+			done := make(chan struct{})
+			go func() {
+				tc.lift()
+				close(done)
+			}()
+			select {
+			case <-done:
+				decideMu.RUnlock()
+				t.Fatalf("%s returned while a decision made under the earlier state was outstanding", tc.name)
+			case <-time.After(50 * time.Millisecond):
+			}
+			decideMu.RUnlock()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s never returned once the outstanding decision completed", tc.name)
+			}
+		})
+	}
+}
+
 // TestReceptionBindsToDecidingPlan checks that a message is judged only by the
 // plan that numbered it: messages decided before a SetSeed, registered after
 // it and received behind the new run's first message count no inversion, and
