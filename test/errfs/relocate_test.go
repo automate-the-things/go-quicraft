@@ -19,6 +19,9 @@
 // point would; the host is then closed and the replica started again on
 // fresh hosts. Whatever the step, the replica starts from the one directory
 // the records name, with every value, and a start on the other is refused.
+// The destination copy's syncs run on the host's snapshot filesystem, which
+// only the package's own tests can replace; TestRelocate_KilledAtEveryDestinationSync
+// in pkg kills each of them in turn.
 
 package errfs_test
 
