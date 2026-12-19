@@ -603,18 +603,55 @@ func isTestingT(typ ast.Expr, tp testingPkg) bool {
 	return false
 }
 
+// tFlow holds what is known of the values of one function that may hold a
+// *testing.T: vals, the names that may hold one (see testingTValues);
+// aliases, the names proven to hold one (see testingTAliases); and plain,
+// which reports whether a call's result is proven to hold none.
+type tFlow struct {
+	vals    map[string]bool
+	aliases map[string]bool
+	plain   func(*ast.CallExpr) bool
+}
+
 // handsT reports whether call can hand on a value that may hold a
-// *testing.T of the names in tVals (see testingTValues): an argument that
-// may be one (see mayBeT), or a receiver that may be one whose selected
-// method is not a method of testing.TB, which starts no subtest.
-func handsT(call *ast.CallExpr, tVals map[string]bool, plain func(*ast.CallExpr) bool) bool {
+// *testing.T of the flow: an argument that may be one (see mayBeT), or a
+// receiver that may be one. A call of a testing.TB method on a receiver
+// proven to be a *testing.T (see onT) hands on only its arguments that are
+// not function literals: the method starts no subtest, and the body of a
+// literal (a t.Cleanup callback) is inspected where it is written.
+func (fl tFlow) handsT(call *ast.CallExpr) bool {
+	onT := fl.onT(call)
 	for _, arg := range call.Args {
-		if mayBeT(arg, tVals, plain) {
+		if _, lit := arg.(*ast.FuncLit); lit && onT {
+			continue
+		}
+		if fl.mayBeT(arg) {
 			return true
 		}
 	}
 	sel, ok := call.Fun.(*ast.SelectorExpr)
-	return ok && !tbMethods[sel.Sel.Name] && mayBeT(sel.X, tVals, plain)
+	return ok && !onT && fl.mayBeT(sel.X)
+}
+
+// onT reports whether call selects a method of tbMethods on a receiver
+// proven to be a *testing.T or testing.TB: a name in aliases. The method
+// name alone proves nothing: a harness that holds a t may declare a Cleanup
+// or Helper of its own that starts a subtest.
+func (fl tFlow) onT(call *ast.CallExpr) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || !tbMethods[sel.Sel.Name] {
+		return false
+	}
+	x := sel.X
+	for {
+		p, ok := x.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		x = p.X
+	}
+	id, ok := x.(*ast.Ident)
+	return ok && fl.aliases[id.Name]
 }
 
 // tbMethods holds the methods of *testing.T but Run: none starts a subtest
@@ -629,49 +666,46 @@ var tbMethods = map[string]bool{
 }
 
 // mayBeT reports whether e cannot be proven, from its syntax alone, to hold
-// no *testing.T of the names in tVals: it is one of them, is read from one (a
-// field, element, slice, dereference or type assertion), is a composite
+// no *testing.T of the names in fl.vals: it is one of them, is read from one
+// (a field, element, slice, dereference or type assertion), is a composite
 // literal or a call (a conversion, or a function that may return what it is
 // handed) with one in it, or is a function literal or any other expression
-// that names one. Only a literal, an operator's result, a name not in tVals,
-// the result of a method of testing.TB and the result of a call plain
-// accepts are proven not to be.
-func mayBeT(e ast.Expr, tVals map[string]bool, plain func(*ast.CallExpr) bool) bool {
+// that names one. Only a literal, an operator's result, a name not in vals,
+// the result of a testing.TB method called on a proven *testing.T (see onT)
+// and the result of a call fl.plain accepts are proven not to be.
+func (fl tFlow) mayBeT(e ast.Expr) bool {
 	switch e := e.(type) {
 	case nil, *ast.BasicLit, *ast.BinaryExpr:
 		return false
 	case *ast.Ident:
-		return tVals[e.Name]
+		return fl.vals[e.Name]
 	case *ast.ParenExpr:
-		return mayBeT(e.X, tVals, plain)
+		return fl.mayBeT(e.X)
 	case *ast.StarExpr:
-		return mayBeT(e.X, tVals, plain)
+		return fl.mayBeT(e.X)
 	case *ast.UnaryExpr:
-		return mayBeT(e.X, tVals, plain)
+		return fl.mayBeT(e.X)
 	case *ast.SelectorExpr:
-		return mayBeT(e.X, tVals, plain)
+		return fl.mayBeT(e.X)
 	case *ast.IndexExpr:
-		return mayBeT(e.X, tVals, plain)
+		return fl.mayBeT(e.X)
 	case *ast.IndexListExpr:
-		return mayBeT(e.X, tVals, plain)
+		return fl.mayBeT(e.X)
 	case *ast.SliceExpr:
-		return mayBeT(e.X, tVals, plain)
+		return fl.mayBeT(e.X)
 	case *ast.TypeAssertExpr:
-		return mayBeT(e.X, tVals, plain)
+		return fl.mayBeT(e.X)
 	case *ast.KeyValueExpr:
-		return mayBeT(e.Key, tVals, plain) || mayBeT(e.Value, tVals, plain)
+		return fl.mayBeT(e.Key) || fl.mayBeT(e.Value)
 	case *ast.CompositeLit:
-		return slices.ContainsFunc(e.Elts, func(x ast.Expr) bool { return mayBeT(x, tVals, plain) })
+		return slices.ContainsFunc(e.Elts, fl.mayBeT)
 	case *ast.CallExpr:
-		if plain(e) {
+		if fl.plain(e) || fl.onT(e) {
 			return false
 		}
-		if sel, ok := e.Fun.(*ast.SelectorExpr); ok && tbMethods[sel.Sel.Name] && mayBeT(sel.X, tVals, plain) {
-			return false
-		}
-		return mayBeT(e.Fun, tVals, plain) || slices.ContainsFunc(e.Args, func(x ast.Expr) bool { return mayBeT(x, tVals, plain) })
+		return fl.mayBeT(e.Fun) || slices.ContainsFunc(e.Args, fl.mayBeT)
 	}
-	return namesT(e, tVals)
+	return namesT(e, fl.vals)
 }
 
 // namesT reports whether n holds an identifier in tVals.
@@ -686,14 +720,124 @@ func namesT(n ast.Node, tVals map[string]bool) bool {
 	return found
 }
 
-// testingTValues returns tNames and every name root binds or assigns a value
+// testingTAliases returns the names root binds that are proven to hold a
+// *testing.T or testing.TB: every binding of the name, in root and its
+// function literals, is a parameter of that type, a variable declared with
+// that type, or the assignment of another such name ("tt := t", "var tt =
+// t", "tt = t"), to a fixed point. A name with any other binding (a
+// parameter or variable of another type, a range variable, a multi-value
+// assignment, a value of any other expression), or whose address is taken,
+// is not. Names are not scoped, which can only prove fewer.
+func testingTAliases(root ast.Node, tp testingPkg) map[string]bool {
+	bound := map[string]bool{}
+	bad := map[string]bool{}
+	from := map[string][]string{}
+	bind := func(id *ast.Ident, ok bool) {
+		if id == nil || id.Name == "_" {
+			return
+		}
+		bound[id.Name] = true
+		if !ok {
+			bad[id.Name] = true
+		}
+	}
+	edge := func(id *ast.Ident, rhs ast.Expr) {
+		for {
+			p, ok := rhs.(*ast.ParenExpr)
+			if !ok {
+				break
+			}
+			rhs = p.X
+		}
+		src, ok := rhs.(*ast.Ident)
+		bind(id, ok)
+		if ok && id != nil && id.Name != "_" {
+			from[id.Name] = append(from[id.Name], src.Name)
+		}
+	}
+	ast.Inspect(root, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncDecl:
+			if n.Recv != nil {
+				for _, f := range n.Recv.List {
+					for _, id := range f.Names {
+						bind(id, false)
+					}
+				}
+			}
+		case *ast.FuncType:
+			for _, fl := range []*ast.FieldList{n.Params, n.Results} {
+				if fl == nil {
+					continue
+				}
+				for _, f := range fl.List {
+					for _, id := range f.Names {
+						bind(id, isTestingT(f.Type, tp))
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			for i, e := range n.Lhs {
+				id, _ := e.(*ast.Ident)
+				if len(n.Lhs) == len(n.Rhs) {
+					edge(id, n.Rhs[i])
+				} else {
+					bind(id, false)
+				}
+			}
+		case *ast.ValueSpec:
+			for i, id := range n.Names {
+				switch {
+				case n.Type != nil && !isTestingT(n.Type, tp):
+					bind(id, false)
+				case len(n.Values) == len(n.Names):
+					edge(id, n.Values[i])
+				default:
+					bind(id, n.Type != nil && len(n.Values) == 0)
+				}
+			}
+		case *ast.RangeStmt:
+			k, _ := n.Key.(*ast.Ident)
+			v, _ := n.Value.(*ast.Ident)
+			bind(k, false)
+			bind(v, false)
+		case *ast.UnaryExpr:
+			if id, ok := n.X.(*ast.Ident); ok && n.Op == token.AND {
+				bind(id, false)
+			}
+		}
+		return true
+	})
+	aliases := map[string]bool{}
+	for name := range bound {
+		if !bad[name] {
+			aliases[name] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for name := range aliases {
+			for _, src := range from[name] {
+				if !aliases[src] {
+					delete(aliases, name)
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return aliases
+}
+
+// testingTValues returns the tFlow of root: its vals are tNames and every name root binds or assigns a value
 // that may hold one of them (see mayBeT), to a fixed point: a local alias
 // ("tt := t", "var tt = t"), a value built from one ("h := harness{t: t}"),
 // a variable ranged over one, or a channel one is sent on. A name a field,
 // element or dereference of is assigned one counts too. Names are not
 // scoped, which can only find more values handed on.
-func testingTValues(root ast.Node, tNames map[string]bool, plain func(*ast.CallExpr) bool) map[string]bool {
-	vals := maps.Clone(tNames)
+func testingTValues(root ast.Node, tNames map[string]bool, tp testingPkg, plain func(*ast.CallExpr) bool) tFlow {
+	fl := tFlow{vals: maps.Clone(tNames), aliases: testingTAliases(root, tp), plain: plain}
+	vals := fl.vals
 	changed := false
 	mark := func(e ast.Expr) {
 		if id := rootIdent(e); id != nil && id.Name != "_" && !vals[id.Name] {
@@ -704,13 +848,13 @@ func testingTValues(root ast.Node, tNames map[string]bool, plain func(*ast.CallE
 	assign := func(lhs, rhs []ast.Expr) {
 		if len(lhs) == len(rhs) {
 			for i := range lhs {
-				if mayBeT(rhs[i], vals, plain) {
+				if fl.mayBeT(rhs[i]) {
 					mark(lhs[i])
 				}
 			}
 			return
 		}
-		if slices.ContainsFunc(rhs, func(x ast.Expr) bool { return mayBeT(x, vals, plain) }) {
+		if slices.ContainsFunc(rhs, fl.mayBeT) {
 			for _, e := range lhs {
 				mark(e)
 			}
@@ -729,19 +873,19 @@ func testingTValues(root ast.Node, tNames map[string]bool, plain func(*ast.CallE
 				}
 				assign(lhs, n.Values)
 			case *ast.RangeStmt:
-				if mayBeT(n.X, vals, plain) {
+				if fl.mayBeT(n.X) {
 					mark(n.Key)
 					mark(n.Value)
 				}
 			case *ast.SendStmt:
-				if mayBeT(n.Value, vals, plain) {
+				if fl.mayBeT(n.Value) {
 					mark(n.Chan)
 				}
 			}
 			return true
 		})
 	}
-	return vals
+	return fl
 }
 
 // rootIdent returns the name e is a field, element, slice or dereference
@@ -902,10 +1046,10 @@ func (d *pkgDecls) plainResults(ft *ast.FuncType) bool {
 }
 
 // plainTypes holds the predeclared types a value of which cannot hold a
-// *testing.T: the basic types, and error, which *testing.T does not
-// implement.
+// *testing.T: the basic types. error is not one: an implementation of it
+// can hold a *testing.T.
 var plainTypes = map[string]bool{
-	"bool": true, "string": true, "byte": true, "rune": true, "error": true,
+	"bool": true, "string": true, "byte": true, "rune": true,
 	"int": true, "int8": true, "int16": true, "int32": true, "int64": true,
 	"uint": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true,
 	"uintptr": true, "float32": true, "float64": true, "complex64": true,
@@ -981,7 +1125,7 @@ type callScope struct {
 	bound  map[string]bool
 	vars   map[string]string
 	tNames map[string]bool
-	tVals  map[string]bool
+	flow   tFlow
 	golden map[string]bool
 }
 
@@ -1004,7 +1148,7 @@ func newCallScope(root ast.Node, decls *pkgDecls, golden map[string]bool, tp tes
 		tNames: tNames,
 		golden: own,
 	}
-	cs.tVals = testingTValues(root, tNames, cs.plainCall)
+	cs.flow = testingTValues(root, tNames, tp, cs.plainCall)
 	return cs
 }
 
@@ -1058,7 +1202,7 @@ func (cs callScope) declared(call *ast.CallExpr) bool {
 // (see fixtureCall). A declared function handed a t is followed through
 // subtestStarters instead.
 func (cs callScope) handsTOff(call *ast.CallExpr) bool {
-	return !cs.declared(call) && handsT(call, cs.tVals, cs.plainCall) && !fixtureCall(call, cs.golden)
+	return !cs.declared(call) && cs.flow.handsT(call) && !fixtureCall(call, cs.golden)
 }
 
 // localTypes maps each name root binds (its receiver, the parameters and
