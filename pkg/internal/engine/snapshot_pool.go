@@ -176,7 +176,10 @@ type snapshotPool struct {
 	// purge it decides, and by HoldSnapshotPurge. A purge scan captures the
 	// loaded replicas and their snapshot directories up front; a replica that
 	// moves while the scan runs would be read at a directory that may be gone.
-	purgeMu sync.Mutex
+	// It is a one-slot semaphore rather than a mutex so that a wait for it
+	// can end with its caller's context or stopC (holdPurge): a holder whose
+	// barrier provider blocks until shutdown must not stall Close.
+	purgeSem chan struct{}
 
 	workers int
 	logdb   logdb.LogDB
@@ -297,6 +300,7 @@ func newSnapshotPool(workers int, ldb logdb.LogDB, barrier SnapshotBarrier, call
 		workers = 2
 	}
 	p := &snapshotPool{
+		purgeSem:   make(chan struct{}, 1),
 		workers:    workers,
 		logdb:      ldb,
 		barrier:    barrier,
@@ -3255,8 +3259,12 @@ func (p *snapshotPool) carryBootstrapForward(shardID, replicaID uint64) {
 // so there is no smaller scope to fall back to — suppression is host-wide by
 // construction, not by conservatism.
 func (p *snapshotPool) purgeOldEpochs(_ string, shardID, replicaID uint64) {
-	p.purgeMu.Lock()
-	defer p.purgeMu.Unlock()
+	// The pool stopping ends the wait: a purge skipped is safe (the next
+	// save after a restart purges), a wait that outlives engine.Stop is not.
+	if !p.holdPurge(p.stopC) {
+		return
+	}
+	defer p.releasePurge()
 	if p.shardBarriers == nil {
 		// Original global single-barrier path, unchanged.
 		if p.barrier == nil || p.barrier.IsSealed() {
@@ -3281,6 +3289,29 @@ func (p *snapshotPool) purgeOldEpochs(_ string, shardID, replicaID uint64) {
 		return // fail safe: floor unknown or nothing encrypted retained for this barrier
 	}
 	p.applyPurge(barrier, purgeFloor, shardID, replicaID)
+}
+
+// holdPurge takes the purge lock (purgeSem), or gives up and returns false,
+// holding nothing, when done closes while it waits. A free lock is taken
+// whatever done says: only a wait ends with it, and the purge under the lock
+// honours its own cancellation.
+func (p *snapshotPool) holdPurge(done <-chan struct{}) bool {
+	select {
+	case p.purgeSem <- struct{}{}:
+		return true
+	default:
+	}
+	select {
+	case p.purgeSem <- struct{}{}:
+		return true
+	case <-done:
+		return false
+	}
+}
+
+// releasePurge releases the purge lock holdPurge took.
+func (p *snapshotPool) releasePurge() {
+	<-p.purgeSem
 }
 
 // lifetimeContext returns a context cancelled when the pool's stopC closes, for

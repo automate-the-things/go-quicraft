@@ -1079,7 +1079,7 @@ func TestRelocate_WaitsForEpochPurge(t *testing.T) {
 	h := newRelocateHost(t, d)
 	defer mustCloseHost(t, h)
 
-	release := h.engine.HoldSnapshotPurge()
+	release := holdPurgeLock(t, h)
 	done := make(chan error, 1)
 	go func() {
 		_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
@@ -1120,7 +1120,7 @@ func TestRelocate_ExcludesShardOperationsDuringCall(t *testing.T) {
 	h := newRelocateHost(t, d)
 	defer mustCloseHost(t, h)
 
-	release := h.engine.HoldSnapshotPurge()
+	release := holdPurgeLock(t, h)
 	released := false
 	defer func() {
 		if !released {
@@ -1195,7 +1195,7 @@ func TestRelocate_RetentionPurgeWaitsForHold(t *testing.T) {
 	defer mustCloseHost(t, h)
 	h.cfg.MaxRetainedEpochs = 1
 
-	release := h.engine.HoldSnapshotPurge()
+	release := holdPurgeLock(t, h)
 	done := make(chan int, 1)
 	go func() {
 		done <- h.purgeRetainedEpochs(context.Background(), 5)
@@ -1211,6 +1211,114 @@ func TestRelocate_RetentionPurgeWaitsForHold(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("purgeRetainedEpochs did not return after the purge lock was released")
+	}
+}
+
+// holdPurgeLock takes the engine's epoch-purge lock for a test and returns
+// its release.
+func holdPurgeLock(t *testing.T, h *Host) func() {
+	t.Helper()
+	release, err := h.engine.HoldSnapshotPurge(context.Background())
+	if err != nil {
+		t.Fatalf("HoldSnapshotPurge: %v", err)
+	}
+	return release
+}
+
+// TestRetentionPurge_HeldLockEndsWithContext pins plan 1706, R3: the
+// rotation's retention purge waits for the purge lock under the rotation
+// context, so when a snapshot worker holds the lock while its barrier
+// provider blocks until shutdown, Close cancelling that context (it closes
+// keyRotStopC) ends the wait, and the rotation goroutine exits before the
+// engine stops. Without it the purge waits forever and Close never reaches
+// engine.Stop.
+func TestRetentionPurge_HeldLockEndsWithContext(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	seedRelocateReplica(t, d, filepath.Join(root, "a"), true)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	h.cfg.MaxRetainedEpochs = 1
+
+	release := holdPurgeLock(t, h)
+	defer release()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan int, 1)
+	go func() {
+		done <- h.purgeRetainedEpochs(ctx, 5)
+	}()
+	select {
+	case n := <-done:
+		t.Fatalf("purgeRetainedEpochs returned %d while the purge lock was held and its context live; want it to wait", n)
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case n := <-done:
+		if n != 0 {
+			t.Fatalf("purgeRetainedEpochs after its context ended = %d, want 0 (nothing purged)", n)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("purgeRetainedEpochs still waiting for the purge lock after its context ended")
+	}
+}
+
+// TestRelocate_HeldPurgeLockEndsAtClose pins plan 1706, R3: RelocateReplica
+// waits for the purge lock under a context Close cancels when it starts, so
+// a purge holding the lock until the engine stops cannot keep the call, and
+// the removeDataWG it holds, from letting Close finish. The call answers
+// ErrClosed and Close returns.
+func TestRelocate_HeldPurgeLockEndsAtClose(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+	h := newRelocateHost(t, d)
+
+	release := holdPurgeLock(t, h)
+	defer release()
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+		done <- err
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for h.importLocks.count() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("RelocateReplica did not take the shard's import lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	closed := make(chan error, 1)
+	go func() {
+		closed <- h.Close()
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("RelocateReplica during Close = %v, want ErrClosed", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("RelocateReplica still waiting for the purge lock after Close started")
+	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Close did not return while the purge lock was held")
+	}
+	// The call that answered ErrClosed changed nothing: the records still
+	// name A.
+	h2 := newRelocateHost(t, d)
+	defer mustCloseHost(t, h2)
+	ss, err := h2.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil {
+		t.Fatalf("GetSnapshot after reopen: %v", err)
+	}
+	if !pathWithin(ss.Filepath, dirA) {
+		t.Fatalf("recorded snapshot after the refused call = %s, want it under %s", ss.Filepath, dirA)
 	}
 }
 

@@ -16,6 +16,7 @@ package quicraft
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -233,9 +234,18 @@ func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (Reloc
 	defer releaseImportLock()
 	// An epoch purge in progress may have captured this replica at its old
 	// directory; it ends before the record moves, and no purge starts until
-	// the call returns, when a scan reads the new path from the LogDB.
+	// the call returns, when a scan reads the new path from the LogDB. The
+	// wait ends when Close starts (plan 1706, R3): a purge whose barrier
+	// provider blocks until the engine stops must not hold the call, and
+	// with it removeDataWG, past Close.
 	if h.engine != nil {
-		release := h.engine.HoldSnapshotPurge()
+		ctx, cancel := contextUntilClosed(h.closeStartC)
+		release, err := h.engine.HoldSnapshotPurge(ctx)
+		cancel()
+		if err != nil {
+			return RelocateResult{}, fmt.Errorf("quicraft: relocate shard %d replica %d: waiting for the epoch purge lock: %w (%w)",
+				shardID, replicaID, ErrClosed, err)
+		}
 		defer release()
 	}
 	if err := h.checkRelocateArguments(shardID, replicaID, dataDir); err != nil {
@@ -647,6 +657,21 @@ func relocateRoot(nodeHostDir, dataDir string) string {
 		return filepath.Clean(dataDir)
 	}
 	return filepath.Clean(nodeHostDir)
+}
+
+// contextUntilClosed returns a context cancelled when closed closes (a nil
+// closed never does) or when the returned cancel is called; cancel also ends
+// the goroutine that watches closed.
+func contextUntilClosed(closed <-chan struct{}) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-closed:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
 }
 
 // pathWithin reports whether inner lies strictly below outer, by text.
