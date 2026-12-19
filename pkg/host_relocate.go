@@ -397,7 +397,8 @@ func (h *Host) applyRelocate(p *relocatePlan, result RelocateResult) (RelocateRe
 			return RelocateResult{}, p.refuse("locate snapshot in new tree", p.ss.Filepath, err)
 		}
 		newSnapshotPath = filepath.Join(p.newReplicaDir, rel)
-		if err := h.checkRelocatedSnapshot(p.shardID, p.replicaID, newSnapshotPath, newRoot, p.ss); err != nil {
+		oldRoot, _ := p.oldRoot() // known: the replica has a snapshot record
+		if err := h.checkRelocatedSnapshot(p.shardID, p.replicaID, newSnapshotPath, newRoot, oldRoot, p.ss); err != nil {
 			return RelocateResult{}, err
 		}
 		if err := h.matchRecordedSnapshot(p, newSnapshotPath); err != nil {
@@ -431,7 +432,7 @@ func (h *Host) applyRelocate(p *relocatePlan, result RelocateResult) (RelocateRe
 // the checks a start makes (its stored hash and the recorded size), then
 // flushes its files and every directory from it up to root, so the record
 // written next never names a copy a crash can still lose.
-func (h *Host) checkRelocatedSnapshot(shardID, replicaID uint64, snapshotDir, root string, ss logdb.Snapshot) error {
+func (h *Host) checkRelocatedSnapshot(shardID, replicaID uint64, snapshotDir, root, oldRoot string, ss logdb.Snapshot) error {
 	refuse := func(op, path string, err error) error {
 		return &RelocateReplicaError{ShardID: shardID, ReplicaID: replicaID, Op: op, Path: path, Err: err}
 	}
@@ -473,30 +474,36 @@ func (h *Host) checkRelocatedSnapshot(shardID, replicaID uint64, snapshotDir, ro
 	if err := syncDirChain(h.snapshotFsys(), snapshotDir, root); err != nil {
 		return refuse("sync snapshot directories", snapshotDir, err)
 	}
-	// The new DataDir, and directories above it, may have been created just
-	// before the call: each entry is durable only once the directory holding
+	// The new DataDir (or, without one, the new NodeHostDir), and directories
+	// above it, may have been created just before the call: each entry is durable only once the directory holding
 	// it is synced, and the record is about to point into them.
-	if dir, err := syncRelocateAncestors(h.snapshotFsys(), root, h.cfg.NodeHostDir); err != nil {
+	if dir, err := syncRelocateAncestors(h.snapshotFsys(), root, oldRoot); err != nil {
 		return refuse("sync new directory's ancestors", dir, err)
 	}
 	return nil
 }
 
 // syncRelocateAncestors syncs every directory above root, deepest first, up
-// to and including the deepest one that also holds nodeHostDir. The host's
-// own directory exists durably before any call, so that shared directory's
-// entry is durable and the chain below it is complete. It returns the
-// directory whose sync failed.
-func syncRelocateAncestors(fsys snapshotFS, root, nodeHostDir string) (string, error) {
-	anchor, err := filepath.Abs(nodeHostDir)
-	if err != nil {
-		return nodeHostDir, err
+// to and including the deepest one that also holds oldRoot, or up to the
+// filesystem root when oldRoot is "". The original tree the records name
+// exists durably before the call, so that shared directory's entry is durable
+// and the chain below it is complete. NodeHostDir is no such anchor: without
+// a DataDir the new root is a NodeHostDir copied just before the host opened.
+// It returns the directory whose sync failed.
+func syncRelocateAncestors(fsys snapshotFS, root, oldRoot string) (string, error) {
+	anchor := ""
+	if oldRoot != "" {
+		abs, err := filepath.Abs(oldRoot)
+		if err != nil {
+			return oldRoot, err
+		}
+		anchor = abs
 	}
 	dir, err := filepath.Abs(root)
 	if err != nil {
 		return root, err
 	}
-	for dir != anchor && !pathWithin(anchor, dir) {
+	for anchor == "" || (dir != anchor && !pathWithin(anchor, dir)) {
 		parent := filepath.Dir(dir)
 		if parent == dir {
 			return "", nil
