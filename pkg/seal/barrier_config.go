@@ -23,6 +23,11 @@ import "crypto/fips140"
 //
 // Contract:
 //
+//   - The Epoch it is handed is not always one a root key has verified: a
+//     failed Unseal writes its backoff counters through this persister with
+//     the blob as loaded. Raise a MinEpoch floor record only from
+//     BarrierConfig.VerifiedEpochHook, never from a blob seen here.
+//
 //   - Returning nil MUST mean the blob is durable — it will be read back
 //     verbatim after a crash. The barrier activates the new epoch only after
 //     a nil return, so a premature nil re-introduces the data-loss window this
@@ -234,7 +239,13 @@ type BarrierConfig struct {
 
 	// MinEpoch is a floor on the epoch a persisted SealedRootKey may name.
 	// SetSealedRootKey rejects a blob whose Epoch is below it with
-	// ErrSealedEpochRollback.
+	// ErrSealedEpochRollback. Within one process it also rejects an Epoch below the highest epoch a root key has
+	// verified (Initialize, an Unseal whose root key authenticated the blob's
+	// StateMAC — even one that then fails, say on its load-generation claim —
+	// a durable Rotate, or a reload the unsealed barrier's root key checked);
+	// an epoch adopted unchecked, by a reload into a sealed barrier, an Unseal
+	// that fails before the StateMAC check, or a no-encryption Unseal, does not
+	// raise that bound.
 	//
 	// The sealed blob's metadata is authenticated (SealedRootKey.StateMAC) but
 	// authentication cannot detect REPLAY: an attacker with write access to the
@@ -258,6 +269,58 @@ type BarrierConfig struct {
 	// neither substitutes for the other: the fence detects a competing claim,
 	// this floor refuses an older state.
 	MinEpoch uint64
+
+	// VerifiedEpochHook, when set, is told each epoch a root key has verified:
+	// the current epoch after a successful Unseal whose StateMAC the unsealed
+	// root key authenticated, and the new epoch after a Rotate whose state the
+	// StatePersister reported durable. It is the one source an embedder may
+	// raise its MinEpoch floor record from.
+	//
+	// The StatePersister is NOT that source. A failed Unseal still writes the
+	// brute-force backoff counters through it (so a guesser cannot reset them
+	// by restarting the process), and that write carries the Epoch of the blob
+	// as loaded, which no root key has checked yet: an attacker who edited the
+	// blob's Epoch upward would otherwise lift the floor past every epoch the
+	// data still needs. A no-encryption (StrategyNone) unseal has no root key
+	// and reports nothing.
+	//
+	// VERIFIED IS NOT "OURS". The hook is handed only an epoch, and "verified"
+	// means the root key unwrapped from the loaded blob authenticated that
+	// blob — not that it is the root key this deployment's floor belongs to. A
+	// blob written by ANOTHER barrier that shares the DeploymentID and the
+	// wrapping credential (a second cluster provisioned from the same
+	// passphrase or HSM key, a copied backup of a retired deployment) unseals
+	// under its own root key and its epoch reaches the hook. An embedder that
+	// persists that epoch unconditionally raises its own root key's floor past
+	// its genuine blob and refuses it on the next boot. Before advancing the
+	// durable floor, check that the epoch belongs to the expected root key:
+	//
+	//   - Record the root key's identity next to the floor record. The blob's
+	//     Salt serves only while no two root keys share one. Initialize
+	//     generates 32 random bytes, and every Rotate, reload and Unseal keeps
+	//     them unchanged for the life of that root key. A blob imported through
+	//     StampSealedStateMACWithRootKey carries whatever Salt its caller chose,
+	//     and the StateMAC authenticates that Salt under the imported root key,
+	//     so two imports given the same Salt under different root keys both
+	//     pass this check. Salt uniqueness across root keys is therefore a
+	//     provisioning requirement the embedder enforces: give every imported
+	//     root key a fresh random Salt (never copy one from another blob), or
+	//     record an identity the embedder trusts independently of the blob.
+	//   - Capture the Salt of the blob passed to SetSealedRootKey in the
+	//     embedder's own state BEFORE calling Unseal (or, after Initialize, from
+	//     SealedRootKeyData before the barrier is shared), and refuse the blob
+	//     there if it names a different identity than the recorded one.
+	//   - In the hook, advance the floor only when that captured Salt equals the
+	//     recorded identity. The hook reads only the embedder's own captured
+	//     value; it must not call SealedRootKeyData or any other method of the
+	//     barrier to find out which blob is loaded, because the barrier's lock
+	//     is held (see below).
+	//
+	// The hook runs with the barrier's write lock HELD, after the epoch is
+	// active, and MUST NOT call back into the same Barrier. Within one barrier
+	// it is called at most once per epoch, in increasing epoch order, until
+	// Reset.
+	VerifiedEpochHook func(epoch uint64)
 }
 
 // BoolPtr returns a pointer to the given bool value, for setting *bool config

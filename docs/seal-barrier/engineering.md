@@ -255,8 +255,8 @@ DEK derives from a different root key and salt, so the AEAD fails closed with
 `ErrDecryptionFailed`.
 
 **`Reset` refuses anything but a first boot** (`ErrResetNotFirstBoot`).
-`SetSealedRootKey`'s in-process rollback floor is the epoch the barrier holds,
-and `Reset` discards it. On a barrier that had loaded a blob or reached epoch
+`SetSealedRootKey`'s in-process rollback floor is the highest epoch a root key
+has verified in this process, and `Reset` discards it. On a barrier that had loaded a blob or reached epoch
 N > 1, a `Reset` would let an older authentic blob load, and `Unseal`'s forced
 rotation would re-derive an epoch whose DEK was already used, with the
 invocation counter and nonce tracker freshly reset: nonce and DEK reuse. It also
@@ -355,11 +355,16 @@ to recover. The barrier logs at ERROR once the set passes half the bound.
 
 ### `SetSealedRootKey` validation order
 
-Non-nil blob → `Epoch > 0` → rollback floor (`max(MinEpoch, b.epoch)`) →
+Non-nil blob → `Epoch > 0` → rollback floor (`max(MinEpoch, verified)`, the
+highest epoch a root key verified in this process) →
 32-byte `Salt` → `len(KnownEpochs) <= MaxKnownEpochs` → no epoch `0` and none
 above `Epoch` in `KnownEpochs` → `Epoch` present in `KnownEpochs` →
-`HKDFVersion` equal to `HKDFV2` → `Algorithm` agreement → the
-load-generation fence.
+`HKDFVersion` equal to `HKDFV2` → `Algorithm` agreement → on an unsealed
+barrier, the `StateMAC` under its root key → the load-generation fence → on an
+unsealed barrier, unchanged `Epoch`, `Salt` and `HKDFVersion`
+(`ErrLiveReloadKeyChange`; the cipher was derived from them at `Unseal`). A
+verified blob below the claimed `LoadGeneration` is retained with the claimed
+generation, re-stamped, so the next persist carries the claim.
 
 Epoch `0` is rejected because accepting it is not inert: `Unseal` would derive
 and install a full epoch-0 DEK, the forced rotation would persist it durably, no
@@ -447,11 +452,13 @@ After 5 consecutive failed `Unseal` attempts (`bruteForceThreshold`), a doubling
 backoff gates the next: 1s, 2s, 4s, 8s, 16s, 32s, then 60s
 (`bruteForceMaxDelay`). Failures at or above 20 (`bruteForceErrorThreshold`) log
 at ERROR rather than WARN. The counter resets on success. A failure writes it
-into the in-memory blob's `FailedAttempts` / `LastFailedUnixNano` and does
-**not** call `StatePersister` (only the load claim, `Rotate` and
-`PurgeEpochsBefore` do), so backoff survives a restart only if the embedder
-persists `SealedRootKeyData()` after a failed `Unseal`; `SetSealedRootKey`
-restores it from whatever blob it is given.
+into the in-memory blob's `FailedAttempts` / `LastFailedUnixNano` and, when the
+counters changed, writes the blob through `StatePersister` under the barrier
+lock, best effort: a failed write is logged and the attempt's result stands.
+The fields are outside `StateMAC`, so no root key is needed. The embedder does
+not persist `SealedRootKeyData()` itself after a failed `Unseal`; a write
+outside the lock can overwrite newer state. `SetSealedRootKey` restores the
+counters from whatever blob it is given.
 
 Backoff is measured against the wall clock, so a backward clock step could
 otherwise lock a node out permanently; `Unseal` treats negative elapsed time as
@@ -578,6 +585,7 @@ All on `BarrierConfig`. `DefaultBarrierConfig(deploymentID)` fills the defaults;
 | `RequireContextAAD` | `bool` | false | fail closed at setup if positional binding is unavailable, `StrategyNone` included |
 | `RequireFIPS` | `bool` | false | fail closed at `NewBarrier` without the FIPS module |
 | `MinEpoch` | `uint64` | 0 (disabled) | replay floor; set to the engine's minimum live epoch |
+| `VerifiedEpochHook` | `func(uint64)` | nil | told each root-key-verified epoch (successful `Unseal`, durable `Rotate`), once each and in order, under the write lock; the only source to raise a floor record from, since a failed `Unseal`'s backoff write hands the persister an unverified `Epoch` |
 
 **Nonce-tracking memory.** The in-memory tracker admits at most
 `DefaultMaxTrackedNonces` (4Mi, ~160 MB) per epoch and then saturates: memory
