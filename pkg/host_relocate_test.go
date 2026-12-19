@@ -350,10 +350,22 @@ func TestRelocate_DataDirMovesReplica(t *testing.T) {
 }
 
 // syncRecordFS records, in order, every directory or file synced through it.
+// With failAt set, the failAt-th sync after arming fails instead.
 type syncRecordFS struct {
 	osSnapshotFS
 	mu     sync.Mutex
 	synced []string
+	failAt int
+	fired  bool
+}
+
+var errInjectedRelocateSync = errors.New("injected destination sync failure")
+
+// arm clears the record and fails the failAt-th sync from here on.
+func (f *syncRecordFS) arm(failAt int) {
+	f.mu.Lock()
+	f.synced, f.failAt, f.fired = nil, failAt, false
+	f.mu.Unlock()
 }
 
 func (f *syncRecordFS) Open(name string) (snapshotFile, error) {
@@ -373,7 +385,14 @@ type syncRecordFile struct {
 func (f syncRecordFile) Sync() error {
 	f.fs.mu.Lock()
 	f.fs.synced = append(f.fs.synced, f.name)
+	fail := len(f.fs.synced) == f.fs.failAt
+	if fail {
+		f.fs.fired = true
+	}
 	f.fs.mu.Unlock()
+	if fail {
+		return errInjectedRelocateSync
+	}
 	return f.SnapshotFile.Sync()
 }
 
@@ -438,6 +457,60 @@ func TestRelocate_AncestorSyncFailureRefused(t *testing.T) {
 	bs, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica)
 	if err != nil || !ok || bs.DataDir != dirA {
 		t.Fatalf("bootstrap after the refusal = %+v, %v, %v; want DataDir %s unchanged", bs, ok, err, dirA)
+	}
+}
+
+// TestRelocate_KilledAtEveryDestinationSync fails each sync of the
+// destination in turn: every one refuses the call with the record unchanged,
+// so none comes after the record. The call that completes has synced both
+// snapshot files and every directory from the snapshot up to the one the
+// destination shares with NodeHostDir.
+func TestRelocate_KilledAtEveryDestinationSync(t *testing.T) {
+	for at := 1; ; at++ {
+		root, d := newRelocateDirs(t)
+		dirA := filepath.Join(root, "a")
+		dirB := filepath.Join(root, "x", "b")
+		seedRelocateReplica(t, d, dirA, true)
+		copyTree(t, dirA, dirB)
+		rfs := &syncRecordFS{}
+		h := newRelocateHost(t, d, withSnapshotFS(rfs))
+		rfs.arm(at)
+		res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+		rfs.mu.Lock()
+		fired, synced := rfs.fired, slices.Clone(rfs.synced)
+		rfs.mu.Unlock()
+		bs, ok, gerr := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+		mustCloseHost(t, h)
+		if fired {
+			if !errors.Is(err, errInjectedRelocateSync) {
+				t.Fatalf("sync %d failed: RelocateReplica = %+v, %v; want the injected error", at, res, err)
+			}
+			if gerr != nil || !ok || bs.DataDir != dirA {
+				t.Fatalf("sync %d failed: bootstrap = %+v, %v, %v; want DataDir %s unchanged", at, bs, ok, gerr, dirA)
+			}
+			continue
+		}
+		if err != nil || !res.Changed {
+			t.Fatalf("RelocateReplica without a fault = %+v, %v; want changed", res, err)
+		}
+		if at == 1 {
+			t.Fatal("RelocateReplica synced nothing in the destination")
+		}
+		want := []string{
+			filepath.Join(res.SnapshotPath, "snapshot.dat"),
+			filepath.Join(res.SnapshotPath, "snapshot.meta"),
+		}
+		for dir := res.SnapshotPath; dir != root; dir = filepath.Dir(dir) {
+			want = append(want, dir)
+		}
+		want = append(want, root)
+		for _, name := range want {
+			if !slices.Contains(synced, name) {
+				t.Fatalf("RelocateReplica did not sync %s; synced %v", name, synced)
+			}
+		}
+		t.Logf("killed at each of %d destination syncs", at-1)
+		return
 	}
 }
 
