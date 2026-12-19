@@ -123,19 +123,7 @@ func (h *Host) refuseSnapshotOutsideDataDir(shardID, replicaID uint64, dataDir s
 	baseDir := shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID)
 	recordedDir, inLayout := replicaSnapshotDirFromRecord(ss.Filepath, shardID, replicaID)
 	if !inLayout {
-		// A path in no layout this release writes is accepted only inside
-		// the shard's snapshot tree; anything else lies outside the
-		// configured directory as far as this host can tell.
-		recorded := filepath.Clean(ss.Filepath)
-		if ss.Filepath == "" || pathWithin(recorded, filepath.Clean(baseDir)) {
-			return nil
-		}
-		return &SnapshotOutsideDataDirError{
-			ShardID:       shardID,
-			ReplicaID:     replicaID,
-			RecordedDir:   recorded,
-			ConfiguredDir: baseDir,
-		}
+		return h.refuseUnknownLayoutOutside(shardID, replicaID, dataDir, ss.Filepath)
 	}
 	configuredDir := engine.ReplicaSnapshotDir(baseDir, shardID, replicaID)
 	if recordedDir == configuredDir {
@@ -153,6 +141,27 @@ func (h *Host) refuseSnapshotOutsideDataDir(shardID, replicaID uint64, dataDir s
 		ReplicaID:     replicaID,
 		RecordedDir:   recordedDir,
 		ConfiguredDir: configuredDir,
+	}
+}
+
+// refuseUnknownLayoutOutside returns *SnapshotOutsideDataDirError for a
+// recorded snapshot path in no layout this release writes that does not lie
+// inside the shard's snapshot tree under dataDir: anything else lies outside
+// the configured directory as far as this host can tell. A path inside that
+// tree, and an empty one, are accepted as before. StartShard applies it to
+// both record forms, and RelocateReplica answers "Unchanged" only where it
+// accepts.
+func (h *Host) refuseUnknownLayoutOutside(shardID, replicaID uint64, dataDir, recordedPath string) error {
+	baseDir := shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID)
+	recorded := filepath.Clean(recordedPath)
+	if recordedPath == "" || pathWithin(recorded, filepath.Clean(baseDir)) {
+		return nil
+	}
+	return &SnapshotOutsideDataDirError{
+		ShardID:       shardID,
+		ReplicaID:     replicaID,
+		RecordedDir:   recorded,
+		ConfiguredDir: baseDir,
 	}
 }
 
