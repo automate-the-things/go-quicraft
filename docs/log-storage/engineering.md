@@ -538,11 +538,14 @@ when the node had none; then `SnapshotPath` must be empty. Both lengths are
 bounded at 4096 (`maxRelocatePathLen`). A short record, a length past its end,
 trailing bytes, or a path with index 0 is `ErrTruncatedRelocateRecord`.
 
-Replay applies the record only when the node has a bootstrap record and its
-snapshot record is the one at `SnapshotIndex`; later bootstrap and snapshot
-records win as usual. Its segment stays pinned until a later bootstrap record
-and, when it changed a snapshot path, a later snapshot record have both been
-written. A record replay could not apply, and that no later records replace, is
+Replay applies the `DataDir` to the node's bootstrap record and the path to its
+snapshot record when that is the one at `SnapshotIndex`, each half on its own;
+later bootstrap and snapshot records win as usual. Its segment stays pinned
+until a later bootstrap record and, when it changed a snapshot path, a later
+snapshot record have both been written. Compaction can meanwhile take the
+bootstrap (or snapshot) the record changed once a later one replaced it, so
+replay can meet the record without it: that half is held missing until the
+later record of its kind is replayed. A half no later record replaces is
 refused at the open with `ErrRelocateRecordUnresolved` (wrapped in a
 `RelocateError` naming the node), unless the node is retired.
 
@@ -982,8 +985,8 @@ configured, then dispatched by payload type:
   index is a leader overwrite, and the superseded suffix is removed from both;
 - state, snapshot and bootstrap records replace earlier ones, last writer wins;
 - a relocation record rewrites the bootstrap's `DataDir` and the matching
-  snapshot's path; one that matches no earlier record is held unresolved until
-  a later bootstrap or snapshot record replaces it;
+  snapshot's path; a half that matches no earlier record is held unresolved
+  until a later record of its kind (bootstrap or snapshot) replaces it;
 - compaction markers prune the index and entry map;
 - every record re-establishes its segment pin and epoch-floor contribution.
 

@@ -83,10 +83,14 @@ type metaSegments struct {
 	relocateSeg             uint64
 	relocateAwaitsBootstrap bool
 	relocateAwaitsSnapshot  bool
-	// relocateUnresolved is set when replay found the relocation record
-	// without the bootstrap or snapshot record it changes. Open refuses a
-	// node that still has it at the end of replay and is not retired.
-	relocateUnresolved bool
+	// relocateMissingBootstrap and relocateMissingSnapshot are set when
+	// replay found the relocation record without the bootstrap, or without
+	// the snapshot at the index it names, that it changes. Compaction takes
+	// such a record only once a later record of the same kind replaced it,
+	// so each is cleared by that later record. Open refuses a node that
+	// still has either at the end of replay and is not retired.
+	relocateMissingBootstrap bool
+	relocateMissingSnapshot  bool
 }
 
 // WALBarrier is the encryption interface used by WAL segments. It mirrors
@@ -5590,6 +5594,7 @@ func (s *walShard) setSnapshotSegment(key nodeKey, segID uint64) {
 	m.snapshot = segID
 	m.hasSnapshot = true
 	m.relocateAwaitsSnapshot = false
+	m.relocateMissingSnapshot = false
 	m.releaseRelocatePin()
 	s.metaSegments[key] = m
 }
@@ -5605,6 +5610,7 @@ func (s *walShard) setBootstrapSegment(key nodeKey, segID uint64) {
 	m.bootstrap = segID
 	m.hasBootstrap = true
 	m.relocateAwaitsBootstrap = false
+	m.relocateMissingBootstrap = false
 	m.releaseRelocatePin()
 	s.metaSegments[key] = m
 }
@@ -5612,10 +5618,11 @@ func (s *walShard) setBootstrapSegment(key nodeKey, segID uint64) {
 // setRelocateSegment records segID as the segment holding the latest durable
 // relocation record for key. The pin stays until a later bootstrap record
 // and, when changedSnapshot, a later snapshot record replace what the
-// relocation changed. unresolved marks a record replay could not apply
-// (relocateUnresolved). Caller must hold s.mu and s.dataMu for writing,
-// except on the recover() path (see walShard).
-func (s *walShard) setRelocateSegment(key nodeKey, segID uint64, changedSnapshot, unresolved bool) {
+// relocation changed. missingBootstrap and missingSnapshot mark the records
+// replay found absent (relocateMissingBootstrap, relocateMissingSnapshot).
+// Caller must hold s.mu and s.dataMu for writing, except on the recover()
+// path (see walShard).
+func (s *walShard) setRelocateSegment(key nodeKey, segID uint64, changedSnapshot, missingBootstrap, missingSnapshot bool) {
 	if s.metaSegments == nil {
 		s.metaSegments = make(map[nodeKey]metaSegments)
 	}
@@ -5624,7 +5631,8 @@ func (s *walShard) setRelocateSegment(key nodeKey, segID uint64, changedSnapshot
 	m.relocateSeg = segID
 	m.relocateAwaitsBootstrap = true
 	m.relocateAwaitsSnapshot = changedSnapshot
-	m.relocateUnresolved = unresolved
+	m.relocateMissingBootstrap = missingBootstrap
+	m.relocateMissingSnapshot = missingSnapshot
 	s.metaSegments[key] = m
 }
 
@@ -5635,7 +5643,8 @@ func (m *metaSegments) releaseRelocatePin() {
 	if m.relocate && !m.relocateAwaitsBootstrap && !m.relocateAwaitsSnapshot {
 		m.relocate = false
 		m.relocateSeg = 0
-		m.relocateUnresolved = false
+		m.relocateMissingBootstrap = false
+		m.relocateMissingSnapshot = false
 	}
 }
 
@@ -5687,7 +5696,8 @@ func (s *walShard) clearMetaSegmentPins(segID uint64) {
 			m.relocateSeg = 0
 			m.relocateAwaitsBootstrap = false
 			m.relocateAwaitsSnapshot = false
-			m.relocateUnresolved = false
+			m.relocateMissingBootstrap = false
+			m.relocateMissingSnapshot = false
 		}
 		if !m.hasState && !m.hasSnapshot && !m.hasBootstrap && !m.hasCompact && !m.relocate {
 			delete(s.metaSegments, key)
