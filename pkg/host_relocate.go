@@ -340,7 +340,31 @@ func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot string) error {
 	if pathWithin(oldTree, newTree) || pathWithin(newTree, oldTree) {
 		return p.refuse("old and new trees nest", newTree, ErrInvalidOperation)
 	}
+	// The original is removed whole once the replica has caught up, so the
+	// roots the caller copies between, a DataDir or else the NodeHostDir
+	// holding snapshots/, must not nest either.
+	if oldRoot, known := p.oldRoot(); known && (pathWithin(oldRoot, newRoot) || pathWithin(newRoot, oldRoot)) {
+		return p.refuse("old and new directories nest", newRoot, ErrInvalidOperation)
+	}
 	return nil
+}
+
+// oldRoot returns the directory the replica's data lay in before the call:
+// its DataDir, or with none the NodeHostDir its recorded snapshot lies in.
+// known is false for a replica with neither, whose old NodeHostDir nothing
+// records.
+func (p *relocatePlan) oldRoot() (root string, known bool) {
+	if p.previousDataDir != "" {
+		return filepath.Clean(p.previousDataDir), true
+	}
+	if !p.hasSnapshot {
+		return "", false
+	}
+	tree := filepath.Dir(filepath.Dir(filepath.Dir(p.oldReplicaDir)))
+	if filepath.Base(tree) != "snapshots" {
+		return tree, true
+	}
+	return filepath.Dir(tree), true
 }
 
 // applyRelocate checks the new tree and the snapshot in it, then writes the
