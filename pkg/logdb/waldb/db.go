@@ -917,16 +917,6 @@ func Open(dir string, opts ...Option) (*DB, error) {
 			Configured: o.blockSize,
 		}}
 	}
-	// The marker is part of the log this Open is about to trust (plan 1706,
-	// L0 and I10): one copied in with the segments may never have been
-	// synced, and losing it to a power cut would leave segments without a
-	// format, which the next Open refuses (ErrWALFormatMissing).
-	if formatPresent && !o.noSync {
-		if err := syncWALFormat(o.fs, dir); err != nil {
-			releaseLock()
-			return nil, &DBOpenError{Dir: dir, Err: err}
-		}
-	}
 
 	if err := resolveBarrierContextBinding(dir, o.barrier); err != nil {
 		releaseLock()
@@ -1568,27 +1558,8 @@ func (s *walShard) recover() error {
 	// would then be refused as ErrNonFinalSegmentCorruption with nothing
 	// acknowledged lost. One fdatasync here, before the segment can become
 	// non-final, closes that; under noSync nothing is durable anyway.
-	//
-	// Every LOWER segment replayed is synced as well, and then the WAL
-	// directory (plan 1706, L0 and I10). Recovery holds a non-final segment
-	// durable because this process fdatasynced it before rotating, but a
-	// segment copied in by an operator (a NodeHostDir moved to another disk
-	// and relocated, RelocateReplica) was written by cp, not by this
-	// process: its bytes may sit in the page cache. Once the original is
-	// deleted, a power loss would drop acknowledged entries the copy alone
-	// held. Syncing each surviving segment and the directory entries before
-	// Open returns makes the log the host opened durable in full, whoever
-	// wrote it. Segments above highest were discarded and are not synced.
 	if len(segIDs) > 0 && !s.opts.noSync {
-		for _, segID := range segIDs {
-			if segID > highest {
-				break
-			}
-			if err := s.syncSegmentFile(segID); err != nil {
-				return err
-			}
-		}
-		if err := syncDirFS(s.fs, s.dir); err != nil {
+		if err := s.syncSegmentFile(highest); err != nil {
 			return err
 		}
 	}

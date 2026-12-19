@@ -17,7 +17,6 @@ package waldb
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -255,25 +254,6 @@ func readWALFormat(filesystem FS, dir string) (blockSize int, present bool, err 
 		return 0, true, ErrWALFormatMalformed
 	}
 	return recorded, true, nil
-}
-
-// syncWALFormat fsyncs the format marker of dir. Open calls it for a marker
-// it read, so a marker written by another process (a copied NodeHostDir) is
-// durable before the log it describes is trusted.
-func syncWALFormat(filesystem FS, dir string) error {
-	name := filepath.Join(dir, walFormatFilename)
-	f, err := filesystem.Open(name)
-	if err != nil {
-		return fmt.Errorf("waldb: open WAL format marker %s for sync: %w", name, err)
-	}
-	if sErr := f.Sync(); sErr != nil {
-		_ = f.Close()
-		return fmt.Errorf("waldb: sync WAL format marker %s: %w", name, sErr)
-	}
-	if cErr := f.Close(); cErr != nil {
-		return fmt.Errorf("waldb: close WAL format marker %s after sync: %w", name, cErr)
-	}
-	return nil
 }
 
 // writeWALFormat records the geometry in the WAL directory, atomically and

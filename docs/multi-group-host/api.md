@@ -1193,7 +1193,9 @@ refuses with `ErrInvalidOperation` when the original is gone and with
 `ErrRelocateStale` when the two differ. `dataDir` is the shard `Config.DataDir`
 the replica will start with; `""` selects the snapshot tree under the host's
 `NodeHostDir`, which is how a replica of a host whose `NodeHostDir` moved is
-repaired. The call finds the snapshot the record names at the same place under
+repaired. The call moves the snapshot directory's records only: the replica's
+log stays in the host's `WALDir`, which is never copied or moved, and a host
+reopened on a new `NodeHostDir` is opened with the same `WALDir` as before. The call finds the snapshot the record names at the same place under
 `dataDir`, checks it as `StartShard` would (artifact checksum and recorded
 size) and against the original, flushes it, its directories and every new
 directory above `dataDir` to disk, and then rewrites the bootstrap
