@@ -341,6 +341,13 @@ var (
 	// StartShard succeeds once the import returns.
 	ErrImportInProgress = errors.New("quicraft: snapshot import in progress for shard")
 
+	// ErrRelocateStale is returned by Host.RelocateReplica when the new
+	// directory does not hold the replica's recorded snapshot. The log is
+	// compacted up to that snapshot, so a copy without it misses state that
+	// exists nowhere else on this host. Copy the current directory again and
+	// repeat the call.
+	ErrRelocateStale = errors.New("quicraft: relocation target does not hold the recorded snapshot")
+
 	// ErrStopped is returned when an operation is interrupted because the
 	// shard or the engine stopped underneath it — a snapshot save or recovery
 	// abandoned because the node's stop channel closed. It is distinct from

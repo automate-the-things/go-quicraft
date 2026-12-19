@@ -1,0 +1,391 @@
+// Copyright 2026 Jeremy Hahn
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package quicraft
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+)
+
+// RelocateResult is what Host.RelocateReplica did.
+type RelocateResult struct {
+	// Changed reports whether a relocation record was written. False means
+	// the records already named the requested directory, or the replica has
+	// never started on this host.
+	Changed bool
+	// PreviousDataDir is the DataDir the bootstrap record stated before the
+	// call ("" selects the tree under NodeHostDir).
+	PreviousDataDir string
+	// PreviousSnapshotPath is the snapshot path recorded before the call,
+	// "" when no snapshot is recorded.
+	PreviousSnapshotPath string
+	// SnapshotPath is the snapshot path recorded after the call, "" when no
+	// snapshot is recorded.
+	SnapshotPath string
+}
+
+// RelocateReplicaError is returned by Host.RelocateReplica when the new
+// directory cannot be checked or does not qualify. Err is the cause:
+// ErrRelocateStale for a directory without the recorded snapshot,
+// ErrInvalidOperation for a path that cannot be used, or the filesystem or
+// integrity error that stopped the check.
+type RelocateReplicaError struct {
+	// ShardID is the shard of the replica.
+	ShardID uint64
+	// ReplicaID is the replica whose directory was to change.
+	ReplicaID uint64
+	// Op names the step that failed.
+	Op string
+	// Path is the file or directory the step looked at.
+	Path string
+	// Err is the cause.
+	Err error
+}
+
+// Error returns a human-readable description.
+func (e *RelocateReplicaError) Error() string {
+	return fmt.Sprintf("quicraft: RelocateReplica of shard %d replica %d: %s %q: %v",
+		e.ShardID, e.ReplicaID, e.Op, e.Path, e.Err)
+}
+
+// Unwrap returns the cause.
+func (e *RelocateReplicaError) Unwrap() error { return e.Err }
+
+// SnapshotOutsideDataDirError is returned by StartShard when the replica's
+// recorded snapshot lies in another replica snapshot directory than the one
+// the Config selects on this host, for example after the replica's
+// directory was copied to a new place or NodeHostDir was renamed. A start
+// would otherwise read the snapshot from the old directory while writing new
+// ones to the new directory. Call Host.RelocateReplica with the new
+// directory first. It matches ErrInvalidOperation under errors.Is.
+type SnapshotOutsideDataDirError struct {
+	// ShardID is the shard whose start was refused.
+	ShardID uint64
+	// ReplicaID is the replica whose start was refused.
+	ReplicaID uint64
+	// RecordedDir is the replica snapshot directory the snapshot record
+	// names.
+	RecordedDir string
+	// ConfiguredDir is the replica snapshot directory the Config selects.
+	ConfiguredDir string
+}
+
+// Error returns a human-readable description.
+func (e *SnapshotOutsideDataDirError) Error() string {
+	return fmt.Sprintf(
+		"quicraft: shard %d replica %d: recorded snapshot lies in %q, not in %q selected by the Config; call Host.RelocateReplica with the new DataDir before starting",
+		e.ShardID, e.ReplicaID, e.RecordedDir, e.ConfiguredDir)
+}
+
+// Is reports whether target is ErrInvalidOperation.
+func (e *SnapshotOutsideDataDirError) Is(target error) bool {
+	return target == ErrInvalidOperation
+}
+
+// refuseSnapshotOutsideDataDir returns *SnapshotOutsideDataDirError when
+// the snapshot record of a replica with a bootstrap record lies in another
+// replica snapshot directory than dataDir selects. It accepts the same text,
+// the same directory on disk under two names, and a recorded path in no
+// layout this host creates (as before). It looks up the identity of both
+// directories and opens no file in either.
+func (h *Host) refuseSnapshotOutsideDataDir(shardID, replicaID uint64, dataDir string) error {
+	ss, err := h.logdb.GetSnapshot(shardID, replicaID)
+	if errors.Is(err, logdb.ErrNoSnapshot) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	recordedDir, inLayout := replicaSnapshotDirFromRecord(ss.Filepath, shardID, replicaID)
+	if !inLayout {
+		return nil
+	}
+	configuredDir := engine.ReplicaSnapshotDir(
+		shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID), shardID, replicaID)
+	if recordedDir == configuredDir {
+		return nil
+	}
+	same, err := h.sameDirectory(recordedDir, configuredDir)
+	if err != nil {
+		return err
+	}
+	if same {
+		return nil
+	}
+	return &SnapshotOutsideDataDirError{
+		ShardID:       shardID,
+		ReplicaID:     replicaID,
+		RecordedDir:   recordedDir,
+		ConfiguredDir: configuredDir,
+	}
+}
+
+// sameDirectory reports whether a and b both exist and are one directory on
+// disk. A missing directory is not the same as anything; any other lookup
+// error is returned, so the caller refuses rather than guesses.
+func (h *Host) sameDirectory(a, b string) (bool, error) {
+	ai, err := h.snapshotFsys().Stat(a)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	bi, err := h.snapshotFsys().Stat(b)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(ai, bi), nil
+}
+
+// RelocateReplica records that a stopped replica continues under dataDir,
+// with the same replica ID, identity and membership. dataDir has the meaning
+// of Config.DataDir: "" selects the tree under this host's NodeHostDir.
+//
+// The caller first copies the replica's directory, and keeps the old one
+// until the replica has started and caught up: RelocateReplica deletes
+// nothing there except decrypt scratch files. It checks that the new tree
+// holds the recorded snapshot (ErrRelocateStale if not) with the checks a
+// start makes, flushes it, and then writes one durable log record that
+// changes the recorded DataDir and snapshot path together. A crash leaves
+// either the old or the new directory recorded, never both.
+//
+// The call is a no-op (Changed false) when the replica never started on
+// this host, or when the records already name dataDir and its tree, so it
+// may be made before every start. A loaded, stopping or closing replica is
+// refused, as are a retired one, a pending RemoveData, a running import, a
+// relative dataDir, a missing dataDir, and old and new trees that lie one
+// inside the other.
+func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (RelocateResult, error) {
+	h.admitMu.RLock()
+	if h.closed.Load() {
+		h.admitMu.RUnlock()
+		return RelocateResult{}, ErrClosed
+	}
+	h.removeDataWG.Add(1)
+	h.admitMu.RUnlock()
+	defer h.removeDataWG.Done()
+	if h.logdb == nil {
+		return RelocateResult{}, ErrInvalidOperation
+	}
+
+	// The import lock is the one StartShard and RemoveData hold, so no start,
+	// removal or import interleaves with the checks and the switch.
+	releaseImportLock, idle := h.tryAcquireImportLock(shardID)
+	if !idle {
+		if _, starting := h.startingShards.Load(shardID); starting {
+			return RelocateResult{}, ErrShardNotReady
+		}
+		return RelocateResult{}, ErrImportInProgress
+	}
+	defer releaseImportLock()
+	if err := h.refuseLoadedReplica(shardID, replicaID); err != nil {
+		return RelocateResult{}, err
+	}
+	if err := h.refuseRetiredReplica(shardID, replicaID); err != nil {
+		return RelocateResult{}, err
+	}
+	if _, pending, err := h.readRemoveDataIntent(shardID, replicaID); err != nil {
+		return RelocateResult{}, err
+	} else if pending {
+		return RelocateResult{}, &RelocateReplicaError{ShardID: shardID, ReplicaID: replicaID,
+			Op: "pending RemoveData", Path: dataDir, Err: ErrInvalidOperation}
+	}
+	refuse := func(op, path string, err error) (RelocateResult, error) {
+		return RelocateResult{}, &RelocateReplicaError{ShardID: shardID, ReplicaID: replicaID, Op: op, Path: path, Err: err}
+	}
+	if dataDir != "" && !filepath.IsAbs(dataDir) {
+		return refuse("relative DataDir", dataDir, ErrInvalidOperation)
+	}
+
+	bs, ok, err := h.logdb.GetBootstrap(shardID, replicaID)
+	if err != nil {
+		return RelocateResult{}, err
+	}
+	if !ok {
+		// Nothing is recorded: StartShard makes its own checks.
+		return RelocateResult{}, nil
+	}
+	result := RelocateResult{PreviousDataDir: bs.DataDir}
+	ss, err := h.logdb.GetSnapshot(shardID, replicaID)
+	if err != nil && !errors.Is(err, logdb.ErrNoSnapshot) {
+		return RelocateResult{}, err
+	}
+	hasSnapshot := err == nil && ss.Filepath != ""
+	newReplicaDir := engine.ReplicaSnapshotDir(
+		shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID), shardID, replicaID)
+	oldReplicaDir := engine.ReplicaSnapshotDir(
+		shardSnapshotBaseDir(h.cfg.NodeHostDir, bs.DataDir, shardID), shardID, replicaID)
+	if hasSnapshot {
+		result.PreviousSnapshotPath = ss.Filepath
+		result.SnapshotPath = ss.Filepath
+		recordedDir, inLayout := replicaSnapshotDirFromRecord(ss.Filepath, shardID, replicaID)
+		if !inLayout {
+			if bs.DataDir == dataDir {
+				// StartShard accepts such a record as before.
+				return result, nil
+			}
+			return refuse("recorded snapshot path in no replica layout", ss.Filepath, ErrInvalidOperation)
+		}
+		oldReplicaDir = recordedDir
+	}
+	if bs.DataDir == dataDir && (!hasSnapshot || oldReplicaDir == newReplicaDir) {
+		return result, nil
+	}
+
+	newRoot := relocateRoot(h.cfg.NodeHostDir, dataDir)
+	if info, err := h.snapshotFsys().Stat(newRoot); err != nil {
+		return refuse("stat new directory", newRoot, err)
+	} else if !info.IsDir() {
+		return refuse("new directory is not a directory", newRoot, ErrInvalidOperation)
+	}
+	// The trees are the DataDirs the two replica directories lie in. Only
+	// text is compared: a second name for one directory is allowed, and the
+	// old tree may be gone.
+	oldTree := filepath.Dir(filepath.Dir(filepath.Dir(oldReplicaDir)))
+	newTree := filepath.Dir(filepath.Dir(filepath.Dir(newReplicaDir)))
+	if pathWithin(oldTree, newTree) || pathWithin(newTree, oldTree) {
+		return refuse("old and new trees nest", newTree, ErrInvalidOperation)
+	}
+
+	newSnapshotPath := ""
+	if hasSnapshot {
+		rel, err := filepath.Rel(oldReplicaDir, filepath.Clean(ss.Filepath))
+		if err != nil {
+			return refuse("locate snapshot in new tree", ss.Filepath, err)
+		}
+		newSnapshotPath = filepath.Join(newReplicaDir, rel)
+		if err := h.checkRelocatedSnapshot(shardID, replicaID, newSnapshotPath, newRoot, ss); err != nil {
+			return RelocateResult{}, err
+		}
+	}
+
+	// The switch: one record, flushed, changes both paths.
+	if err := h.logdb.RelocateNode(shardID, replicaID, dataDir, newSnapshotPath); err != nil {
+		return RelocateResult{}, err
+	}
+	result.Changed = true
+	result.SnapshotPath = newSnapshotPath
+
+	// A plaintext scratch file orphaned in the old tree is the only thing
+	// removed there.
+	if oldReplicaDir != newReplicaDir {
+		engine.SweepStaleDecryptTmpTree(filepath.Dir(filepath.Dir(oldReplicaDir)), shardID, replicaID)
+	}
+	h.logger.Info("replica relocated",
+		"shard_id", shardID,
+		"replica_id", replicaID,
+		"previous_data_dir", bs.DataDir,
+		"data_dir", dataDir,
+		"previous_snapshot", result.PreviousSnapshotPath,
+		"snapshot", newSnapshotPath)
+	return result, nil
+}
+
+// checkRelocatedSnapshot verifies the recorded snapshot at its new path with
+// the checks a start makes (its stored hash and the recorded size), then
+// flushes its files and every directory from it up to root, so the record
+// written next never names a copy a crash can still lose.
+func (h *Host) checkRelocatedSnapshot(shardID, replicaID uint64, snapshotDir, root string, ss logdb.Snapshot) error {
+	refuse := func(op, path string, err error) error {
+		return &RelocateReplicaError{ShardID: shardID, ReplicaID: replicaID, Op: op, Path: path, Err: err}
+	}
+	dataPath := filepath.Join(snapshotDir, "snapshot.dat")
+	if _, err := h.snapshotFsys().Stat(dataPath); errors.Is(err, fs.ErrNotExist) {
+		return refuse("find recorded snapshot", dataPath, ErrRelocateStale)
+	} else if err != nil {
+		return refuse("stat snapshot", dataPath, err)
+	}
+	if err := engine.VerifySnapshotArtifact(snapshotDir, dataPath); err != nil {
+		return refuse("verify snapshot", dataPath, err)
+	}
+	if err := engine.VerifySnapshotFileSize(dataPath, ss.FileSize); err != nil {
+		return refuse("verify snapshot size", dataPath, err)
+	}
+	for _, name := range []string{dataPath, filepath.Join(snapshotDir, "snapshot.meta")} {
+		if err := h.syncFile(name); err != nil {
+			return refuse("sync snapshot file", name, err)
+		}
+	}
+	if err := syncDirChain(h.snapshotFsys(), snapshotDir, root); err != nil {
+		return refuse("sync snapshot directories", snapshotDir, err)
+	}
+	return nil
+}
+
+// syncFile flushes the named file through the host's snapshot filesystem.
+func (h *Host) syncFile(name string) error {
+	f, err := h.snapshotFsys().Open(name)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+// refuseLoadedReplica returns an error while the replica is loaded,
+// stopping or closing on this host, as RemoveData does.
+func (h *Host) refuseLoadedReplica(shardID, replicaID uint64) error {
+	if v, loaded := h.nodes.Load(shardID); loaded {
+		ns, ok := v.(*nodeState)
+		if !ok {
+			return &TypeAssertionError{Context: "RelocateReplica nodeState lookup", ExpectedType: "*nodeState", ActualValue: v}
+		}
+		if ns.replicaID == replicaID {
+			if ns.stopped.Load() {
+				return ErrShardNotReady
+			}
+			return &ShardNotStoppedError{ShardID: shardID, ReplicaID: replicaID}
+		}
+	}
+	if v, closing := h.closingShards.Load(shardID); closing {
+		if ns, ok := v.(*nodeState); ok && ns.replicaID == replicaID {
+			return &ShardNotStoppedError{ShardID: shardID, ReplicaID: replicaID}
+		}
+	}
+	return nil
+}
+
+// relocateRoot is the directory that must exist for dataDir: dataDir
+// itself, or NodeHostDir for "".
+func relocateRoot(nodeHostDir, dataDir string) string {
+	if dataDir != "" {
+		return filepath.Clean(dataDir)
+	}
+	return filepath.Clean(nodeHostDir)
+}
+
+// pathWithin reports whether inner lies strictly below outer, by text.
+func pathWithin(inner, outer string) bool {
+	rel, err := filepath.Rel(outer, inner)
+	if err != nil || rel == "." {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
