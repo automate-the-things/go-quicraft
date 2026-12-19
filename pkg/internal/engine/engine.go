@@ -299,7 +299,7 @@ func (e *Engine) SetPlaintextHostRoute() {
 // that Close cancels. A free lock is taken even under a done ctx. release is
 // idempotent.
 func (e *Engine) HoldSnapshotPurge(ctx context.Context) (release func(), err error) {
-	if !e.snapshots.holdPurge(ctx.Done()) {
+	if !e.snapshots.holdPurge(ctx.Done(), nil) {
 		return nil, ctx.Err()
 	}
 	return sync.OnceFunc(e.snapshots.releasePurge), nil
