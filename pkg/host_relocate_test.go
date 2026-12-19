@@ -4,6 +4,7 @@
 package quicraft
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,13 +19,17 @@ import (
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
+	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
 
 const relocateShard, relocateReplica uint64 = 1, 1
 
-// relocateDirs are the directories one relocation test uses.
+// relocateDirs are the directories one relocation test uses, and the
+// barrier of an encrypted host (nil for a plaintext one).
 type relocateDirs struct {
 	wal, node string
+	barrier   *seal.Barrier
 }
 
 // newRelocateDirs returns fresh WAL and NodeHostDir paths under one root.
@@ -34,12 +39,17 @@ func newRelocateDirs(t *testing.T) (string, relocateDirs) {
 	return root, relocateDirs{wal: filepath.Join(root, "wal"), node: filepath.Join(root, "node")}
 }
 
-// newRelocateHost opens a plaintext host without transport on d.
+// newRelocateHost opens a host without transport on d: plaintext, or on
+// d.barrier when it is set.
 func newRelocateHost(t *testing.T, d relocateDirs, opts ...HostOption) *Host {
 	t.Helper()
 	cfg := testHostConfig(t)
 	cfg.WALDir, cfg.NodeHostDir = d.wal, d.node
-	h, err := NewHost(cfg, append([]HostOption{WithoutTransport(), WithoutEncryption()}, opts...)...)
+	enc := WithoutEncryption()
+	if d.barrier != nil {
+		enc = WithBarrier(d.barrier)
+	}
+	h, err := NewHost(cfg, append([]HostOption{WithoutTransport(), enc}, opts...)...)
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
 	}
@@ -548,4 +558,176 @@ func TestStartShard_OldReleaseSplitTreesRefusedAndRepaired(t *testing.T) {
 		t.Fatalf("StartShard after the repair: %v", err)
 	}
 	assertValues(t, got, want)
+}
+
+// TestRelocate_EncryptedSnapshot: on an encrypted host a replica copied from
+// DataDir A to B relocates and starts on B with every value; the check reads
+// only the sealed artifact's frame, never its plaintext.
+func TestRelocate_EncryptedSnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	barrier, strategy := newRekeyRunbookBarrier(ctx, t, "relocate-encrypted")
+	root, d := newRelocateDirs(t)
+	d.barrier = barrier
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	want := seedRelocateReplica(t, d, dirA, true)
+	unsealRekeyRunbookBarrier(ctx, t, barrier, strategy)
+	copyTree(t, dirA, dirB)
+
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	if err != nil || !res.Changed || !strings.HasPrefix(res.SnapshotPath, dirB) {
+		t.Fatalf("RelocateReplica = %+v, %v; want a change into %s", res, err, dirB)
+	}
+	got, err := startRelocated(t, h, dirB)
+	if err != nil {
+		t.Fatalf("StartShard on B: %v", err)
+	}
+	assertValues(t, got, want)
+}
+
+// TestStartShard_ImportedSnapshotStarts: a snapshot imported into a stopped
+// replica lands in the tree its record names, so the replica starts with the
+// imported state and RelocateReplica has nothing to change.
+func TestStartShard_ImportedSnapshotStarts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	root, d := newRelocateDirs(t)
+	dirA := filepath.Join(root, "a")
+	seedRelocateReplica(t, d, dirA, true)
+
+	// A second host with the same shard writes more values and exports them.
+	src := relocateDirs{wal: filepath.Join(root, "src-wal"), node: filepath.Join(root, "src-node")}
+	sh := newRelocateHost(t, src)
+	members := map[uint64]string{relocateReplica: "127.0.0.1:5000"}
+	if err := sh.StartShard(members, false, relocateCreate(), relocateShardConfig("")); err != nil {
+		mustCloseHost(t, sh)
+		t.Fatalf("StartShard source: %v", err)
+	}
+	waitForLeader(t, sh, relocateShard)
+	var want []string
+	for i := range 12 {
+		v := fmt.Sprintf("imported-%02d", i)
+		if _, err := sh.SyncPropose(ctx, relocateShard, []byte(v)); err != nil {
+			mustCloseHost(t, sh)
+			t.Fatalf("SyncPropose %q: %v", v, err)
+		}
+		want = append(want, v)
+	}
+	if _, err := sh.SyncRequestSnapshot(ctx, relocateShard,
+		SnapshotOption{CompactionOverhead: 0, OverrideCompactionOverhead: true}); err != nil {
+		mustCloseHost(t, sh)
+		t.Fatalf("SyncRequestSnapshot source: %v", err)
+	}
+	var artifact bytes.Buffer
+	if err := sh.ExportSnapshot(ctx, relocateShard, &artifact); err != nil {
+		mustCloseHost(t, sh)
+		t.Fatalf("ExportSnapshot: %v", err)
+	}
+	mustCloseHost(t, sh)
+
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	if err := h.ImportSnapshot(ctx, relocateShard, &artifact); err != nil {
+		t.Fatalf("ImportSnapshot: %v", err)
+	}
+	if res, err := h.RelocateReplica(relocateShard, relocateReplica, dirA); err != nil || res.Changed {
+		t.Fatalf("RelocateReplica after the import = %+v, %v; want unchanged", res, err)
+	}
+	got, err := startRelocated(t, h, dirA)
+	if err != nil {
+		t.Fatalf("StartShard after the import: %v", err)
+	}
+	assertValues(t, got, want)
+}
+
+// TestStartShard_UnknownLayoutAsToday: a snapshot record whose path is in no
+// layout this release writes (the replica directory is not shard-N/replica-M
+// under a snapshots tree) is not checked: the start behaves as before, and
+// RelocateReplica leaves it alone for the same DataDir and refuses another.
+func TestStartShard_UnknownLayoutAsToday(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	want := seedRelocateReplica(t, d, dirA, true)
+
+	db, err := waldb.Open(d.wal)
+	if err != nil {
+		t.Fatalf("open log: %v", err)
+	}
+	ss, err := db.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("GetSnapshot: %v", err)
+	}
+	replicaDir, inLayout := replicaSnapshotDirFromRecord(ss.Filepath, relocateShard, relocateReplica)
+	if !inLayout {
+		_ = db.Close()
+		t.Fatalf("seeded snapshot %s is not in the layout", ss.Filepath)
+	}
+	rel, err := filepath.Rel(replicaDir, ss.Filepath)
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	elsewhere := filepath.Join(root, "elsewhere")
+	copyTree(t, replicaDir, elsewhere)
+	unknown := filepath.Join(elsewhere, rel)
+	if _, ok := replicaSnapshotDirFromRecord(unknown, relocateShard, relocateReplica); ok {
+		_ = db.Close()
+		t.Fatalf("%s is in a known layout", unknown)
+	}
+	if err := db.RelocateNode(relocateShard, relocateReplica, dirA, unknown); err != nil {
+		_ = db.Close()
+		t.Fatalf("RelocateNode: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(replicaDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirB, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	if res, err := h.RelocateReplica(relocateShard, relocateReplica, dirA); err != nil || res.Changed {
+		t.Fatalf("RelocateReplica with the recorded DataDir = %+v, %v; want unchanged", res, err)
+	}
+	if _, err := h.RelocateReplica(relocateShard, relocateReplica, dirB); err == nil {
+		t.Fatal("RelocateReplica of an unknown layout to another DataDir succeeded")
+	}
+	got, err := startRelocated(t, h, dirA)
+	if err != nil {
+		t.Fatalf("StartShard with an unknown layout: %v", err)
+	}
+	assertValues(t, got, want)
+}
+
+// TestRelocate_StoppingShardRefused: a replica that is still closing is
+// refused with *ShardNotStoppedError and changes no record; once it has
+// left, the same call goes through.
+func TestRelocate_StoppingShardRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+
+	h.closingShards.Store(relocateShard, &nodeState{replicaID: relocateReplica})
+	_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	h.closingShards.Delete(relocateShard)
+	var ns *ShardNotStoppedError
+	if !errors.As(err, &ns) {
+		t.Fatalf("RelocateReplica while closing = %v, want *ShardNotStoppedError", err)
+	}
+	if bs, ok, gerr := h.logdb.GetBootstrap(relocateShard, relocateReplica); gerr != nil || !ok || bs.DataDir != dirA {
+		t.Fatalf("bootstrap after the refusal = %+v, %v, %v; want DataDir %s", bs, ok, gerr, dirA)
+	}
+	if res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB); err != nil || !res.Changed {
+		t.Fatalf("RelocateReplica after the replica left = %+v, %v; want changed", res, err)
+	}
 }
