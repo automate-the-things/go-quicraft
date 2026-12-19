@@ -619,6 +619,45 @@ func TestRelocate_RecordedSnapshotGoneRefused(t *testing.T) {
 	}
 }
 
+// TestRelocate_WaitsForEpochPurge: a purge scan captures each loaded
+// replica's snapshot directory before it reads it. RelocateReplica waits for a
+// purge in progress, so the scan ends while the old directory still exists
+// and cannot read it as empty and destroy a key the snapshot needs.
+func TestRelocate_WaitsForEpochPurge(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+
+	release := h.engine.HoldSnapshotPurge()
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		release()
+		t.Fatalf("RelocateReplica returned %v while an epoch purge was in progress; want it to wait", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if bs, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica); err != nil || !ok || bs.DataDir != dirA {
+		release()
+		t.Fatalf("bootstrap during the purge = %+v, %v, %v; want DataDir %s", bs, ok, err, dirA)
+	}
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RelocateReplica after the purge: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("RelocateReplica did not return after the purge ended")
+	}
+}
+
 // TestRelocate_RunningShardRefused: a loaded replica is refused.
 func TestRelocate_RunningShardRefused(t *testing.T) {
 	_, d := newRelocateDirs(t)
