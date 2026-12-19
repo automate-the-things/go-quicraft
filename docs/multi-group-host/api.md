@@ -1210,8 +1210,11 @@ The call is idempotent: when the records already name `dataDir` and the same
 replica directory it returns `Changed: false` and writes nothing, so a
 deployment can make it before every start. A replica with neither a bootstrap
 record nor a snapshot record naming a file is unchanged too, and so is a
-snapshot path in no layout this release writes when `dataDir` equals the
-recorded `DataDir` (or the replica has no bootstrap record). A replica that
+snapshot path in no layout this release writes that lies inside the shard's
+snapshot tree under `dataDir` (or `NodeHostDir`), when `dataDir` equals the
+recorded `DataDir` (or the replica has no bootstrap record): `StartShard`
+accepts exactly those, so the call never answers unchanged for a replica the
+start refuses. A replica that
 joined before joins were recorded has a snapshot record and no bootstrap
 record: the call moves its snapshot path alone, reports the `DataDir` whose
 tree held the snapshot as `PreviousDataDir`, and creates no bootstrap record. A process killed during the call
@@ -1238,9 +1241,12 @@ that `DataDir` (or `NodeHostDir`); elsewhere it is refused the same way.
 for a replica `RemoveData` retired; LogDB errors; and `*RelocateReplicaError`,
 which names the step and path and wraps the cause. It matches
 `ErrInvalidOperation` for a pending `RemoveData`, a relative `dataDir`, a
-`dataDir` that is not a directory, old and new trees nested in each other, or a
-snapshot path in no known layout moved to another `DataDir`. It matches
-`ErrRelocateStale` when the recorded snapshot is not under `dataDir` (copy the
+`dataDir` that is not a directory, old and new trees nested in each other, a
+snapshot path in no known layout moved to another `DataDir`, or one outside the
+shard's snapshot tree under `dataDir` (it then also wraps the
+`*SnapshotOutsideDataDirError` `StartShard` would return). It matches
+`ErrRelocateStale` when the recorded snapshot is not under `dataDir`, or its
+`snapshot.meta` names another encryption epoch than the log records (copy the
 directory again and retry); otherwise it wraps the error of the integrity check,
 the flush, or a `Stat` (for example `fs.ErrNotExist` for a missing `dataDir`).
 No refusal changes any record.

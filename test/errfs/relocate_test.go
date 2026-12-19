@@ -333,9 +333,10 @@ func TestRelocate_KilledAtEveryStep(t *testing.T) {
 }
 
 // TestRelocate_LostRecordThenCalledAgain: the relocation record is written
-// and then lost with the end of the log, and the old directory is deleted.
-// A start at the new place is refused, as the records name the old one; a
-// second call needs only the new place and then the replica starts there.
+// and then lost with the end of the log, while the original stays. A start at
+// the new place is refused, as the records name the old one; a second call
+// compares the copy with the snapshot the recovered log names again, and then
+// the replica starts at the new place.
 func TestRelocate_LostRecordThenCalledAgain(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
