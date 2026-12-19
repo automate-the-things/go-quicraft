@@ -1252,8 +1252,9 @@ snapshot path in no known layout moved to another `DataDir`, or one outside the
 shard's snapshot tree under `dataDir` (it then also wraps the
 `*SnapshotOutsideDataDirError` `StartShard` would return). It matches
 `ErrRelocateStale` when the recorded snapshot is not under `dataDir`, or its
-`snapshot.meta` names another encryption epoch than the log records (copy the
-directory again and retry); otherwise it wraps the error of the integrity check,
+`snapshot.meta` names an encryption epoch below the one the log records or
+above one its frames are sealed under (copy the directory again and retry; a
+snapshot the engine rebuilt under a newer epoch than its record relocates); otherwise it wraps the error of the integrity check,
 the flush, or a `Stat` (for example `fs.ErrNotExist` for a missing `dataDir`).
 No refusal changes any record.
 
