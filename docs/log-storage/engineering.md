@@ -390,11 +390,7 @@ the right verdict.
 - After a process crash, the last mark may still be only in the page cache.
   Recovery fdatasyncs the highest surviving segment before the next write can
   create a higher one, so a segment only becomes non-final with its mark on the
-  medium. It fdatasyncs every lower segment it replayed too, then the shard
-  directory, and `Open` fsyncs the format marker it read: a log another process
-  wrote (a `NodeHostDir` copied to another disk with `cp`) may sit in the page
-  cache, and once the original is deleted a power loss would take entries only
-  the copy held. Nothing is synced under `NoSyncWAL`.
+  medium.
 - Replay never emits a mark. The cost is one 15-byte write per `fdatasync`,
   which the `fdatasync` dominates.
 

@@ -574,17 +574,18 @@ refused.
 ### Move a replica's data
 
 A replica's records name the directory its snapshots live in, so a copied or
-moved directory is refused until the host is told about it. To move a replica
-to another disk, or a whole host to another `NodeHostDir`:
+moved directory is refused until the host is told about it. To move a replica's
+data to another disk, or a host's `NodeHostDir` to another place, follow the
+steps below. They move the snapshot directory only: the replica's log stays in
+the host's `WALDir`, which this procedure never moves. A host reopened on a new
+`NodeHostDir` is opened with the same `WALDir` as before, and the relocation is
+recorded in that log.
 
-1. Stop the replica (or the host).
+1. Stop the replica (or close the host).
 2. Copy its directory to the new place: the shard's `Config.DataDir`, or the
    `NodeHostDir` for a shard without one. Make an independent copy, not a
    move or a link, in a place that neither contains the old directory nor
-   lies inside it, and keep the original. When the WAL moves with it, copy
-   the whole `WALDir` only after the original host's `Close` has returned:
-   the new host flushes every segment it opens, but a copy cut short at the
-   end of its last segment cannot be told from a log without those writes.
+   lies inside it, and keep the original.
 3. Call `host.RelocateReplica(shardID, replicaID, newDataDir)` with the
    `DataDir` the replica will start with (`""` for a shard without one). It
    checks the copied snapshot against the original, flushes it, and switches
@@ -594,7 +595,8 @@ to another disk, or a whole host to another `NodeHostDir`:
    caught up with its shard. A `NodeHostDir` holds the snapshots of every
    shard without a `DataDir`, and `RelocateReplica` checks each copy against
    its original, so a shared directory deleted after the first replica moves
-   leaves the others unable to relocate.
+   leaves the others unable to relocate. If the `WALDir` lies inside the
+   original directory, keep it in place: it is still the host's log.
 
 The call returns `Changed: false` when the records already name that place, so
 it is safe to make before every start. If it returns an error matching
