@@ -1052,6 +1052,82 @@ func TestRelocate_WaitsForEpochPurge(t *testing.T) {
 	}
 }
 
+// TestRelocate_ExcludesShardOperationsDuringCall pins I1: from the moment
+// RelocateReplica takes the shard's import lock until it returns, a start, a
+// removal, a second relocation and an import of the shard are all excluded.
+// The test parks the call on the epoch-purge lock, which it takes after the
+// import lock, and contends each operation against it. The import is
+// contended at the lock ImportSnapshot takes once its artifact is parsed.
+func TestRelocate_ExcludesShardOperationsDuringCall(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+
+	release := h.engine.HoldSnapshotPurge()
+	released := false
+	defer func() {
+		if !released {
+			release()
+		}
+	}()
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+		done <- err
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for h.importLocks.count() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("RelocateReplica did not take the shard's import lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if _, err := startRelocated(t, h, dirA); !errors.Is(err, ErrImportInProgress) {
+		t.Errorf("StartShard during the relocation = %v, want ErrImportInProgress", err)
+	}
+	if err := h.RemoveData(relocateShard, relocateReplica); !errors.Is(err, ErrImportInProgress) {
+		t.Errorf("RemoveData during the relocation = %v, want ErrImportInProgress", err)
+	}
+	if _, err := h.RelocateReplica(relocateShard, relocateReplica, dirB); !errors.Is(err, ErrImportInProgress) {
+		t.Errorf("second RelocateReplica during the relocation = %v, want ErrImportInProgress", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	unlock, err := h.lockStoppedShardForImport(ctx, relocateShard, relocateReplica)
+	cancel()
+	if err == nil {
+		unlock()
+		t.Error("an import took the shard's lock during the relocation")
+	} else if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("import lock during the relocation = %v, want it to wait until its deadline", err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("RelocateReplica returned %v while the purge lock was held", err)
+	default:
+	}
+
+	released = true
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RelocateReplica after the contention: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("RelocateReplica did not return after the purge lock was released")
+	}
+	if bs, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica); err != nil || !ok || bs.DataDir != dirB {
+		t.Fatalf("bootstrap after the relocation = %+v, %v, %v; want DataDir %s", bs, ok, err, dirB)
+	}
+	if n := h.importLocks.count(); n != 0 {
+		t.Fatalf("import locks held after the relocation = %d, want 0", n)
+	}
+}
+
 // TestRelocate_RetentionPurgeWaitsForHold covers the scheduled key-rotation
 // purge: purgeRetainedEpochs computes the global safe floor and drops keys, so
 // it must wait for the same lock RelocateReplica holds. Without it a retention
