@@ -603,6 +603,26 @@ func isTestingT(typ ast.Expr, tp testingPkg) bool {
 	return false
 }
 
+
+// isTestingTPtr reports whether typ is *testing.T, the one type whose
+// methods are proven to be package testing's own. A testing.TB is an
+// interface: a type that embeds a *testing.T is one, and can declare a
+// Cleanup or Helper of its own that starts a subtest.
+func isTestingTPtr(typ ast.Expr, tp testingPkg) bool {
+	star, ok := typ.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	switch x := star.X.(type) {
+	case *ast.Ident:
+		return tp.dot && x.Name == "T"
+	case *ast.SelectorExpr:
+		pkg, ok := x.X.(*ast.Ident)
+		return ok && tp.names[pkg.Name] && x.Sel.Name == "T"
+	}
+	return false
+}
+
 // tFlow holds what is known of the values of one function that may hold a
 // *testing.T: vals, the names that may hold one (see testingTValues);
 // aliases, the names proven to hold one (see testingTAliases); and plain,
@@ -615,10 +635,12 @@ type tFlow struct {
 
 // handsT reports whether call can hand on a value that may hold a
 // *testing.T of the flow: an argument that may be one (see mayBeT), or a
-// receiver that may be one. A call of a testing.TB method on a receiver
-// proven to be a *testing.T (see onT) hands on only its arguments that are
-// not function literals: the method starts no subtest, and the body of a
-// literal (a t.Cleanup callback) is inspected where it is written.
+// receiver that may be one, or a called value that may be one (a stored
+// method value such as "f := h.Cleanup"). A call of a testing.TB method on
+// a receiver proven to be a *testing.T (see onT) hands on only its
+// arguments that are not function literals: the method starts no subtest,
+// and the body of a literal (a t.Cleanup callback, or a literal called
+// where it is written) is inspected where it is written.
 func (fl tFlow) handsT(call *ast.CallExpr) bool {
 	onT := fl.onT(call)
 	for _, arg := range call.Args {
@@ -629,12 +651,25 @@ func (fl tFlow) handsT(call *ast.CallExpr) bool {
 			return true
 		}
 	}
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	return ok && !onT && fl.mayBeT(sel.X)
+	fun := call.Fun
+	for {
+		p, ok := fun.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		fun = p.X
+	}
+	switch fun := fun.(type) {
+	case *ast.SelectorExpr:
+		return !onT && fl.mayBeT(fun.X)
+	case *ast.FuncLit:
+		return false
+	}
+	return fl.mayBeT(fun)
 }
 
 // onT reports whether call selects a method of tbMethods on a receiver
-// proven to be a *testing.T or testing.TB: a name in aliases. The method
+// proven to be a *testing.T: a name in aliases. The method
 // name alone proves nothing: a harness that holds a t may declare a Cleanup
 // or Helper of its own that starts a subtest.
 func (fl tFlow) onT(call *ast.CallExpr) bool {
@@ -721,7 +756,7 @@ func namesT(n ast.Node, tVals map[string]bool) bool {
 }
 
 // testingTAliases returns the names root binds that are proven to hold a
-// *testing.T or testing.TB: every binding of the name, in root and its
+// *testing.T: every binding of the name, in root and its
 // function literals, is a parameter of that type, a variable declared with
 // that type, or the assignment of another such name ("tt := t", "var tt =
 // t", "tt = t"), to a fixed point. A name with any other binding (a
@@ -772,7 +807,7 @@ func testingTAliases(root ast.Node, tp testingPkg) map[string]bool {
 				}
 				for _, f := range fl.List {
 					for _, id := range f.Names {
-						bind(id, isTestingT(f.Type, tp))
+						bind(id, isTestingTPtr(f.Type, tp))
 					}
 				}
 			}
@@ -788,7 +823,7 @@ func testingTAliases(root ast.Node, tp testingPkg) map[string]bool {
 		case *ast.ValueSpec:
 			for i, id := range n.Names {
 				switch {
-				case n.Type != nil && !isTestingT(n.Type, tp):
+				case n.Type != nil && !isTestingTPtr(n.Type, tp):
 					bind(id, false)
 				case len(n.Values) == len(n.Names):
 					edge(id, n.Values[i])
@@ -987,14 +1022,14 @@ func indexDecls(files []*ast.File) *pkgDecls {
 					d.methods[recv] = map[string]bool{}
 				}
 				d.methods[recv][fn.Name.Name] = true
-				d.plain[recv+"."+fn.Name.Name] = d.plainResults(fn.Type)
+				d.setPlain(recv+"."+fn.Name.Name, fn.Type)
 				continue
 			}
 			if fn.Recv != nil {
 				continue
 			}
 			d.funcs[fn.Name.Name] = true
-			d.plain[fn.Name.Name] = d.plainResults(fn.Type)
+			d.setPlain(fn.Name.Name, fn.Type)
 			if fn.Type.TypeParams == nil && fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
 				if t := d.typeName(fn.Type.Results.List[0].Type, nil); t != "" {
 					d.results[fn.Name.Name] = t
@@ -1003,6 +1038,19 @@ func indexDecls(files []*ast.File) *pkgDecls {
 		}
 	}
 	return d
+}
+
+
+// setPlain records whether the function or method key, declared with type
+// ft, has plain results: only when every declaration of key has. The scan
+// reads files of every build, so one key can have a declaration per build
+// variant, and the variant the test builds with is not known.
+func (d *pkgDecls) setPlain(key string, ft *ast.FuncType) {
+	ok := d.plainResults(ft)
+	if prev, seen := d.plain[key]; seen {
+		ok = ok && prev
+	}
+	d.plain[key] = ok
 }
 
 // recvTypeName returns the name of the type fn is a method of, "" when fn
