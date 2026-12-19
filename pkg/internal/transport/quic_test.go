@@ -3269,6 +3269,96 @@ func TestNetFaultSnapshotStream_CutMidTransferStopsTheStream(t *testing.T) {
 	}
 }
 
+// TestNetFaultSendSnapshot_CutAfterOpenStopsTheStream pins the per-chunk cut
+// check on the SendSnapshot path: the send-started listener runs after the
+// stream opened and its header was written, before any chunk; the test
+// isolates the receiver there, so a transfer that passed the opening cut check
+// must stop at its next chunk, never reaching the cut replica nor counting as
+// delivered after a mark taken before it opened.
+func TestNetFaultSendSnapshot_CutAfterOpenStopsTheStream(t *testing.T) {
+	if !netFaultEnabled {
+		t.Skip("snapshot streams are cut mid-transfer only in a quicraft_netfault build")
+	}
+	t.Cleanup(netfault.Heal)
+	const replica = 2
+	opened := make(chan struct{})
+	resume := make(chan struct{})
+	var openOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(resume) }) }
+	defer release()
+	handler1, handler2 := newTestHandler(), newTestHandler()
+	reg1, reg2 := registry.NewRegistry(), registry.NewRegistry()
+	mtls := testMTLSConfig(t)
+	t1, err := NewQUICTransport(Config{
+		ListenAddress: ":0",
+		DeploymentID:  42,
+		MTLSConfig:    mtls,
+		Metrics:       noopTransportMetrics{},
+		EventListener: &config.EventListener{
+			OnSnapshotSendStarted: func(config.SnapshotInfo) {
+				openOnce.Do(func() { close(opened) })
+				<-resume
+			},
+		},
+	}, handler1, reg1)
+	if err != nil {
+		t.Fatalf("NewQUICTransport(1) failed: %v", err)
+	}
+	if err := t1.Start(); err != nil {
+		t.Fatalf("t1.Start failed: %v", err)
+	}
+	defer t1.Stop()
+	t2, err := NewQUICTransport(Config{ListenAddress: ":0", DeploymentID: 42, MTLSConfig: mtls}, handler2, reg2)
+	if err != nil {
+		t.Fatalf("NewQUICTransport(2) failed: %v", err)
+	}
+	if err := t2.Start(); err != nil {
+		t.Fatalf("t2.Start failed: %v", err)
+	}
+	defer t2.Stop()
+	reg1.Register(1, replica, t2.Addr().String())
+
+	chunks := make([]proto.SnapshotChunk, 3)
+	for i := range chunks {
+		chunks[i] = proto.SnapshotChunk{
+			BinVer: proto.WireVersion, ShardID: 1, ReplicaID: replica, From: 1,
+			Index: 300, Term: 10, ChunkID: uint64(i), ChunkCount: 3, ChunkSize: 10,
+			Data: []byte("chunk-data"),
+		}
+	}
+	mark := netfault.SnapshotMark()
+	sent := make(chan error, 1)
+	go func() { sent <- t1.SendSnapshot(chunks) }()
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the snapshot stream never opened")
+	}
+	netfault.Isolate(replica)
+	if netfault.BlockedCount() == 0 {
+		t.Fatal("the cut was never installed")
+	}
+	release()
+	select {
+	case err := <-sent:
+		if err == nil {
+			t.Fatal("a snapshot stream resumed through a cut completed")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a snapshot stream resumed through a cut never returned")
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if n := handler2.snapshotCount.Load(); n != 0 {
+			t.Fatalf("%d snapshots reached a replica cut after its stream opened", n)
+		}
+		if netfault.SnapshotDeliveredAfter(replica, mark) {
+			t.Fatal("a transfer cut after it opened counted as delivered")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // TestNetFaultStandIns_NormalBuild checks that a normal build's stand-ins for
 // the injector decide nothing: no drop, the zero action, no stream identity.
 // In an integration build they forward to the injector, which its own

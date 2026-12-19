@@ -542,7 +542,11 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		// Taken once the cut is in: the transport checks the cut before it
 		// numbers a stream and again before every chunk, so a stream numbered
 		// above cutMark meets the cut at its first chunk and cannot reach the
-		// node before the rejoin.
+		// node before the rejoin. A stream numbered below the mark and still
+		// in progress is stopped at its next chunk; this case cannot place a
+		// cut between two chunks, so the transport's own tests pin that stop
+		// on both send paths (TestNetFaultSnapshotStream_CutMidTransfer...,
+		// TestNetFaultSendSnapshot_CutAfterOpen...).
 		cutMark := netfault.SnapshotMark()
 		requireInstalled(t)
 		requireCut(t, shardID, []int{idx}, rest)
@@ -614,7 +618,7 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		if netfault.SnapshotDeliveredAfter(replica, cutMark) {
 			t.Fatalf("round %d: a snapshot stream opened during the isolation of node[%d] reached it: the cut leaked", round, idx)
 		}
-		t.Logf("round %d: %d snapshot recoveries began on node[%d] during its isolation (from snapshots received before the cut; never credited)",
+		t.Logf("round %d: %d snapshot recoveries began on node[%d] during its isolation (from streams opened before the cut; none is credited, only one begun after the rejoin baseline is)",
 			round, recoveries.mark()-begun, idx)
 		netfault.Rejoin(replica)
 		t.Logf("round %d: rejoined node[%d] after %v at applied=%d; %d messages dropped, %d snapshot streams to it before the rejoin",
