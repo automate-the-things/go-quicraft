@@ -212,14 +212,22 @@ func runQuorumLossRunbook(t *testing.T, sc runbookScenario) {
 	// Step 2.1: isolate the exporter. Every other survivor's host is closed,
 	// which stops its transport, so nothing it sent or queued can reach the
 	// exporter afterwards; StopShard alone would leave that transport
-	// running. Its data stays on disk until step 6. Just before each close,
-	// the end of the log it stored is kept for the comparison with L in 2.3.
+	// running. Its data stays on disk until step 6. Before each close, the
+	// survivor's writes are fenced by a restart, and the end of the log it
+	// stored, which the new incarnation rebuilds from LogDB, is kept for the
+	// comparison with L in 2.3. The running shard's LogRange may lag an
+	// entry the commit worker stored and acknowledged but has not yet
+	// registered with the log reader.
 	var peersLast []uint64
 	for _, idx := range survivorIdx {
 		if idx != exporter {
+			if err := cluster.hosts[idx].StopShard(shardID); err != nil {
+				t.Fatalf("StopShard on survivor node[%d] for the fence: %v", idx, err)
+			}
+			runbookStartExporter(t, cluster, shardID, idx, members)
 			lr, err := cluster.hosts[idx].LogRange(shardID)
 			if err != nil {
-				t.Fatalf("LogRange on survivor node[%d] before the close: %v", idx, err)
+				t.Fatalf("LogRange on survivor node[%d] after the fence: %v", idx, err)
 			}
 			peersLast = append(peersLast, lr.LastIndex)
 			cluster.stopNode(idx)
@@ -1055,7 +1063,7 @@ func runbookStartExporter(t *testing.T, cluster *testCluster, shardID uint64, id
 	scfg := testShardConfig(shardID, uint64(idx+1))
 	scfg.MemberIdentities = cluster.identities()
 	if err := cluster.hosts[idx].StartShard(maps.Clone(members), false, createFn, scfg); err != nil {
-		t.Fatalf("StartShard of the exporter node[%d] for the fence: %v", idx, err)
+		t.Fatalf("StartShard of node[%d] for the fence: %v", idx, err)
 	}
 	cluster.hostsMu.Lock()
 	cluster.trackers[idx] = tracker
