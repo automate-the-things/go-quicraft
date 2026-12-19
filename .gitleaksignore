@@ -1,8 +1,4 @@
 # Findings gitleaks reports that are not secrets, one fingerprint per line
 # (commit:file:rule:line), each with the reason. A fingerprint names one
-# line of one commit only, so the same text added anywhere else is reported.
-
-# An api-check test fixture line ("v1.0.0-rc.1 example.com/apigate - Kept:
-# removed") in a write to scripts/api-approved.txt; the next commits moved it
-# into a constant, and the branch is never rewritten (PR #1710).
-c6f6a9824a4c0454350852229b41a04adfdb0220:test/buildgates/api_check_test.go:generic-api-key:237
+# commit SHA, and the forge may carry a commit under another SHA than the
+# clone that wrote it: prefer a content-keyed allowlist in .gitleaks.toml.
