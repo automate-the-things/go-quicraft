@@ -1176,51 +1176,16 @@ func TestStartShard_ImportedSnapshotStarts(t *testing.T) {
 	assertValues(t, got, want)
 }
 
-// TestStartShard_UnknownLayoutAsToday: a snapshot record whose path is in no
-// layout this release writes (the replica directory is not shard-N/replica-M
-// under a snapshots tree) is not checked: the start behaves as before, and
-// RelocateReplica leaves it alone for the same DataDir and refuses another.
-func TestStartShard_UnknownLayoutAsToday(t *testing.T) {
+// TestStartShard_UnknownLayoutOutsideRefused: a snapshot record whose path is
+// in no layout this release writes (the replica directory is not
+// shard-N/replica-M under a snapshots tree) and lies outside the shard's
+// snapshot tree is refused at start. RelocateReplica leaves it alone for the
+// same DataDir and refuses another.
+func TestStartShard_UnknownLayoutOutsideRefused(t *testing.T) {
 	root, d := newRelocateDirs(t)
 	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
-	want := seedRelocateReplica(t, d, dirA, true)
-
-	db, err := waldb.Open(d.wal)
-	if err != nil {
-		t.Fatalf("open log: %v", err)
-	}
-	ss, err := db.GetSnapshot(relocateShard, relocateReplica)
-	if err != nil {
-		_ = db.Close()
-		t.Fatalf("GetSnapshot: %v", err)
-	}
-	replicaDir, inLayout := replicaSnapshotDirFromRecord(ss.Filepath, relocateShard, relocateReplica)
-	if !inLayout {
-		_ = db.Close()
-		t.Fatalf("seeded snapshot %s is not in the layout", ss.Filepath)
-	}
-	rel, err := filepath.Rel(replicaDir, ss.Filepath)
-	if err != nil {
-		_ = db.Close()
-		t.Fatal(err)
-	}
-	elsewhere := filepath.Join(root, "elsewhere")
-	copyTree(t, replicaDir, elsewhere)
-	unknown := filepath.Join(elsewhere, rel)
-	if _, ok := replicaSnapshotDirFromRecord(unknown, relocateShard, relocateReplica); ok {
-		_ = db.Close()
-		t.Fatalf("%s is in a known layout", unknown)
-	}
-	if err := db.RelocateNode(relocateShard, relocateReplica, dirA, unknown); err != nil {
-		_ = db.Close()
-		t.Fatalf("RelocateNode: %v", err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.RemoveAll(replicaDir); err != nil {
-		t.Fatal(err)
-	}
+	seedRelocateReplica(t, d, dirA, true)
+	recordUnknownLayout(t, d, dirA, filepath.Join(root, "elsewhere"))
 	if err := os.MkdirAll(dirB, 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -1233,11 +1198,66 @@ func TestStartShard_UnknownLayoutAsToday(t *testing.T) {
 	if _, err := h.RelocateReplica(relocateShard, relocateReplica, dirB); err == nil {
 		t.Fatal("RelocateReplica of an unknown layout to another DataDir succeeded")
 	}
+	_, err := startRelocated(t, h, dirA)
+	assertSnapshotOutside(t, err)
+}
+
+// TestStartShard_UnknownLayoutInsideStarts: a snapshot record in no layout
+// this release writes, but inside the shard's snapshot tree under the
+// configured DataDir, is contained, and the replica starts from it.
+func TestStartShard_UnknownLayoutInsideStarts(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA := filepath.Join(root, "a")
+	want := seedRelocateReplica(t, d, dirA, true)
+	recordUnknownLayout(t, d, dirA,
+		filepath.Join(shardSnapshotBaseDir(d.node, dirA, relocateShard), "elsewhere"))
+
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
 	got, err := startRelocated(t, h, dirA)
 	if err != nil {
-		t.Fatalf("StartShard with an unknown layout: %v", err)
+		t.Fatalf("StartShard with a contained unknown layout: %v", err)
 	}
 	assertValues(t, got, want)
+}
+
+// recordUnknownLayout copies the seeded replica's snapshot directory to holder,
+// records the copy's path, which is in no layout this release writes, and
+// removes the original replica snapshot directory.
+func recordUnknownLayout(t *testing.T, d relocateDirs, dataDir, holder string) {
+	t.Helper()
+	db, err := waldb.Open(d.wal)
+	if err != nil {
+		t.Fatalf("open log: %v", err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	ss, err := db.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil {
+		t.Fatalf("GetSnapshot: %v", err)
+	}
+	replicaDir, inLayout := replicaSnapshotDirFromRecord(ss.Filepath, relocateShard, relocateReplica)
+	if !inLayout {
+		t.Fatalf("seeded snapshot %s is not in the layout", ss.Filepath)
+	}
+	rel, err := filepath.Rel(replicaDir, ss.Filepath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyTree(t, replicaDir, holder)
+	unknown := filepath.Join(holder, rel)
+	if _, ok := replicaSnapshotDirFromRecord(unknown, relocateShard, relocateReplica); ok {
+		t.Fatalf("%s is in a known layout", unknown)
+	}
+	if err := db.RelocateNode(relocateShard, relocateReplica, dataDir, unknown); err != nil {
+		t.Fatalf("RelocateNode: %v", err)
+	}
+	if err := os.RemoveAll(replicaDir); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestRelocate_StoppingShardRefused: a replica that is still closing is
