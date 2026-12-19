@@ -1186,16 +1186,23 @@ type RelocateResult struct {
 ```
 
 Records that a stopped replica's data now lives under `dataDir`, after the
-operator has copied or moved it there. `dataDir` is the shard `Config.DataDir`
+operator has made an independent copy of it there. The original stays in
+place until the relocated replica has started and caught up with the shard:
+the call holds the copy's snapshot to the recorded one byte for byte, and
+refuses with `ErrInvalidOperation` when the original is gone and with
+`ErrRelocateStale` when the two differ. `dataDir` is the shard `Config.DataDir`
 the replica will start with; `""` selects the snapshot tree under the host's
 `NodeHostDir`, which is how a replica of a host whose `NodeHostDir` moved is
 repaired. The call finds the snapshot the record names at the same place under
 `dataDir`, checks it as `StartShard` would (artifact checksum and recorded
-size), flushes it and its directories to disk, and then rewrites the bootstrap
+size) and against the original, flushes it, its directories and every new
+directory above `dataDir` to disk, and then rewrites the bootstrap
 `DataDir` and the snapshot path in one atomic log record. It copies, moves and
 deletes nothing, apart from plaintext scratch files a crashed decrypt left in
-the old tree; remove the old directory once the replica has started from the
-new one.
+the old tree. Remove the old directory only once the replica has started
+from the new one and caught up. A `dataDir` (or, for `""`, a `NodeHostDir`)
+inside the old one, or containing it, is refused with `ErrInvalidOperation`:
+removing the original would remove the copy.
 
 The call is idempotent: when the records already name `dataDir` and the same
 replica directory it returns `Changed: false` and writes nothing, so a

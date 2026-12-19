@@ -171,8 +171,10 @@ func (h *Host) sameDirectory(a, b string) (bool, error) {
 // The caller first copies the replica's directory, and keeps the old one
 // until the replica has started and caught up: RelocateReplica deletes
 // nothing there except decrypt scratch files. It checks that the new tree
-// holds the recorded snapshot (ErrRelocateStale if not) with the checks a
-// start makes, flushes it, and then writes one durable log record that
+// holds the recorded snapshot with the checks a start makes and with the
+// same content as the original (ErrRelocateStale if not; ErrInvalidOperation
+// if the original is gone), waits for an epoch purge in progress, flushes
+// the copy and every new directory above it, and then writes one durable log record that
 // changes the recorded DataDir and snapshot path together. A crash leaves
 // either the old or the new directory recorded, never both.
 //
@@ -182,8 +184,8 @@ func (h *Host) sameDirectory(a, b string) (bool, error) {
 // recorded has a snapshot record and no bootstrap record: its snapshot path
 // moves alone. A loaded, stopping or closing replica is
 // refused, as are a retired one, a pending RemoveData, a running import, a
-// relative dataDir, a missing dataDir, and old and new trees that lie one
-// inside the other.
+// relative dataDir, a missing dataDir, and old and new trees or roots (the
+// DataDir, or with none the NodeHostDir) that lie one inside the other.
 func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (RelocateResult, error) {
 	h.admitMu.RLock()
 	if h.closed.Load() {

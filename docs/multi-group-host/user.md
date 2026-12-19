@@ -579,17 +579,22 @@ to another disk, or a whole host to another `NodeHostDir`:
 
 1. Stop the replica (or the host).
 2. Copy its directory to the new place: the shard's `Config.DataDir`, or the
-   `NodeHostDir` for a shard without one. Keep the old copy for now.
+   `NodeHostDir` for a shard without one. Make an independent copy, not a
+   move or a link, in a place that neither contains the old directory nor
+   lies inside it, and keep the original.
 3. Call `host.RelocateReplica(shardID, replicaID, newDataDir)` with the
    `DataDir` the replica will start with (`""` for a shard without one). It
-   checks the copied snapshot, flushes it, and switches the records in one
-   write; it copies and deletes nothing.
-4. Start the replica with the new `Config.DataDir`, then delete the old copy.
+   checks the copied snapshot against the original, flushes it, and switches
+   the records in one write; it copies and deletes nothing.
+4. Start the replica with the new `Config.DataDir`. Delete the original only
+   once the replica has started and caught up with the shard.
 
 The call returns `Changed: false` when the records already name that place, so
 it is safe to make before every start. If it returns an error matching
-`quicraft.ErrRelocateStale`, the copy lacks the snapshot the records name: copy
-again and retry. A start on a moved directory without the call is refused and
+`quicraft.ErrRelocateStale`, the copy lacks the snapshot the records name or
+holds other content: copy again from the original and retry. An error matching
+`quicraft.ErrInvalidOperation` that names the recorded snapshot means the
+original is gone; restore it before retrying. A start on a moved directory without the call is refused and
 reads nothing from either place. A process killed during the call leaves the
 replica starting from the old place or the new one, never from a mix.
 
