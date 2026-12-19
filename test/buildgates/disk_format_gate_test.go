@@ -583,6 +583,14 @@ func (w W) Cleanup() {
 	w.T.Run("old", func(t *testing.T) { t.Skip("later") })
 }
 
+// R embeds a *testing.T, so it is a testing.TB, and declares a Cleanup of
+// its own, which starts a subtest.
+type R struct{ *testing.T }
+
+func (r R) Cleanup(f func()) {
+	r.T.Run("old", func(t *testing.T) { t.Skip("later") })
+}
+
 // Reach starts a subtest on the t err holds, when it holds one.
 func Reach(err error, b []byte) {
 	if h, ok := err.(interface{ TB() *testing.T }); ok {
@@ -722,6 +730,95 @@ func TestDecodesPrevious(t *testing.T) {
 	werr := wrap(t)
 	extharness.Reach(werr, b)
 }
+`
+	// methodValueReadsKept decodes the kept bytes in a test that stores the
+	// Cleanup method of a harness holding its t in a local and calls it: the
+	// method starts a subtest that skips, so the test is not a leaf.
+	methodValueReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	h := extharness.W{T: t}
+	cleanup := h.Cleanup
+	cleanup()
+}
+`
+	// tbWrapperReadsKept decodes the kept bytes in a test that hands a
+	// local helper's testing.TB parameter a wrapper of its t whose own
+	// Cleanup starts a subtest that skips: a testing.TB is an interface, so
+	// its method names prove nothing of the value behind it.
+	tbWrapperReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func tidy(tb testing.TB) { tb.Cleanup(func() {}) }
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	tidy(extharness.R{T: t})
+}
+`
+	// buildVariantReadsKept decodes the kept bytes in a test that calls the
+	// Cleanup of a harness a local helper builds around its t; the
+	// helperVariant file declares the same helper for another build, with
+	// an int result. A result is plain only when every declaration of the
+	// function has plain results.
+	buildVariantReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func holder(t *testing.T) extharness.W { return extharness.W{T: t} }
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	h := holder(t)
+	h.Cleanup()
+}
+`
+	// helperVariant declares buildVariantReadsKept's holder for a build
+	// that never runs, with a result that holds no *testing.T.
+	helperVariant = `//go:build never
+
+package proto
+
+import "testing"
+
+func holder(t *testing.T) int { return 0 }
 `
 	// cleanupReadsKept decodes the kept bytes in a leaf test that registers
 	// an inline t.Cleanup callback capturing t to report a cleanup error:
@@ -1357,6 +1454,12 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, harnessCleanupReadsKept},
 		{"kept copy decoded beside an error a local helper wraps t in handed to another package is refused",
 			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, errorHoldsTReadsKept},
+		{"kept copy decoded beside a stored method value of a harness holding t is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, methodValueReadsKept},
+		{"kept copy decoded beside a wrapper of t handed to a local helper's testing.TB is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, tbWrapperReadsKept},
+		{"kept copy decoded beside a helper whose other build variant has a plain result is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness, "pkg/proto/holder_variant_test.go": helperVariant}, buildVariantReadsKept},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := released(t)
