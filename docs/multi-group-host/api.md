@@ -1203,7 +1203,10 @@ deployment can make it before every start. A replica without a bootstrap record
 is unchanged too, and so is a snapshot path in no layout this release writes
 when `dataDir` equals the recorded `DataDir`. A process killed during the call
 leaves either the old records or the new ones: the replica starts from the
-directory the records name and `StartShard` refuses the other.
+directory the records name and `StartShard` refuses the other. A log I/O error
+from the call does not say which: the record may have reached the disk before
+the failure. Call again once the log is healthy (after a restart if it was
+poisoned); `Changed: false` then means the first call took.
 
 `StartShard` refuses a replica whose recorded snapshot lies in another tree than
 its `Config.DataDir` (or `NodeHostDir`) selects with
