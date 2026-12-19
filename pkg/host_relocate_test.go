@@ -438,6 +438,52 @@ func TestRelocate_SyncsNewDestinationAncestors(t *testing.T) {
 	}
 }
 
+// TestRelocate_WithoutSnapshotSyncsNewRootAncestors: a replica without a
+// snapshot moves its DataDir alone. The record then names a DataDir created
+// two levels below an existing directory, so the new root and every directory
+// above it, up to the one it shares with the original, are synced, deepest
+// first, before the record.
+func TestRelocate_WithoutSnapshotSyncsNewRootAncestors(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA := filepath.Join(root, "a")
+	x := filepath.Join(root, "x")
+	y := filepath.Join(x, "y")
+	dirB := filepath.Join(y, "b")
+	seedRelocateReplica(t, d, dirA, false)
+	if err := os.MkdirAll(dirB, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	rfs := &syncRecordFS{}
+	h := newRelocateHost(t, d, withSnapshotFS(rfs))
+	defer mustCloseHost(t, h)
+	rfs.arm(0)
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	if err != nil || !res.Changed || res.SnapshotPath != "" {
+		t.Fatalf("RelocateReplica = %+v, %v; want changed without a snapshot", res, err)
+	}
+	rfs.mu.Lock()
+	synced := slices.Clone(rfs.synced)
+	rfs.mu.Unlock()
+	last := -1
+	for _, dir := range []string{dirB, y, x, root} {
+		i := slices.Index(synced, dir)
+		if i < 0 {
+			t.Fatalf("RelocateReplica did not sync %s; synced %v", dir, synced)
+		}
+		if i < last {
+			t.Fatalf("%s synced before a directory below it; synced %v", dir, synced)
+		}
+		last = i
+	}
+	if slices.Contains(synced, filepath.Dir(root)) {
+		t.Fatalf("RelocateReplica synced %s, above the directory the new root shares with the original", filepath.Dir(root))
+	}
+	if bs, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica); err != nil || !ok || bs.DataDir != dirB {
+		t.Fatalf("bootstrap after the call = %+v, %v, %v; want DataDir %s", bs, ok, err, dirB)
+	}
+}
+
 // TestRelocate_AncestorSyncFailureRefused: with a destination created two
 // levels below an existing directory, a failed sync of that directory, which
 // holds the new top level's entry, refuses the call before the record.
