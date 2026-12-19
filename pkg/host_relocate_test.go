@@ -438,6 +438,60 @@ func TestRelocate_SyncsNewDestinationAncestors(t *testing.T) {
 	}
 }
 
+// TestRelocate_RepairRecreatedDataDirSyncsAncestors drives the repair of
+// split records (plan 1706, R8, I5): the bootstrap names B while the
+// snapshot is still in A, and B, with the directories above it, is created
+// only for the repair. The anchor of the ancestor syncs is the tree that
+// holds the recorded snapshot, A, so every directory from B up to the one B
+// shares with A is synced before the record; an anchor of B (the recorded
+// DataDir) syncs none of them, and a power cut could lose B's entry while
+// the record names it.
+func TestRelocate_RepairRecreatedDataDirSyncsAncestors(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA := filepath.Join(root, "a")
+	x := filepath.Join(root, "x")
+	y := filepath.Join(x, "y")
+	dirB := filepath.Join(y, "b")
+	seedRelocateReplica(t, d, dirA, true)
+
+	rfs := &syncRecordFS{}
+	h := newRelocateHost(t, d, withSnapshotFS(rfs))
+	defer mustCloseHost(t, h)
+	ss, err := h.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil {
+		t.Fatalf("GetSnapshot: %v", err)
+	}
+	if err := h.logdb.RelocateNode(relocateShard, relocateReplica, dirB, ss.Filepath); err != nil {
+		t.Fatalf("split the records: %v", err)
+	}
+	copyTree(t, dirA, dirB)
+
+	rfs.mu.Lock()
+	rfs.synced = nil
+	rfs.mu.Unlock()
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	if err != nil || !res.Changed {
+		t.Fatalf("RelocateReplica = %+v, %v; want changed", res, err)
+	}
+	rfs.mu.Lock()
+	synced := slices.Clone(rfs.synced)
+	rfs.mu.Unlock()
+	last := -1
+	for _, dir := range []string{dirB, y, x, root} {
+		i := slices.Index(synced, dir)
+		if i < 0 {
+			t.Fatalf("the repair did not sync %s; synced %v", dir, synced)
+		}
+		if i < last {
+			t.Fatalf("%s synced before a directory below it; synced %v", dir, synced)
+		}
+		last = i
+	}
+	if slices.Contains(synced, filepath.Dir(root)) {
+		t.Fatalf("the repair synced %s, above the directory B shares with A", filepath.Dir(root))
+	}
+}
+
 // TestRelocate_WithoutSnapshotSyncsNewRootAncestors: a replica without a
 // snapshot moves its DataDir alone. The record then names a DataDir created
 // two levels below an existing directory, so the new root and every directory

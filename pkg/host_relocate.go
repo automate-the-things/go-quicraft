@@ -378,22 +378,27 @@ func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot string) error {
 	return nil
 }
 
-// oldRoot returns the directory the replica's data lay in before the call:
-// its DataDir, or with none the NodeHostDir its recorded snapshot lies in.
-// known is false for a replica with neither, whose old NodeHostDir nothing
-// records.
+// oldRoot returns the directory the replica's data lay in before the call
+// (plan 1706, R8): with a snapshot record, the root of the tree that holds
+// the recorded snapshot (its DataDir, or the NodeHostDir holding snapshots/);
+// without one, the recorded DataDir. The snapshot decides, not the
+// bootstrap: in the repair of split records the bootstrap names B while the
+// snapshot is still in A, and B may have just been recreated, so B as the
+// anchor would leave B's own entry unsynced. A recorded DataDir that holds
+// the recorded snapshot is that root itself, whatever its name. known is
+// false for a replica with neither, whose old NodeHostDir nothing records.
 func (p *relocatePlan) oldRoot() (root string, known bool) {
-	if p.previousDataDir != "" {
+	if p.previousDataDir != "" && (!p.hasSnapshot || pathWithin(p.oldReplicaDir, p.previousDataDir)) {
 		return filepath.Clean(p.previousDataDir), true
 	}
-	if !p.hasSnapshot {
-		return "", false
+	if p.hasSnapshot {
+		tree := filepath.Dir(filepath.Dir(filepath.Dir(p.oldReplicaDir)))
+		if filepath.Base(tree) != "snapshots" {
+			return tree, true
+		}
+		return filepath.Dir(tree), true
 	}
-	tree := filepath.Dir(filepath.Dir(filepath.Dir(p.oldReplicaDir)))
-	if filepath.Base(tree) != "snapshots" {
-		return tree, true
-	}
-	return filepath.Dir(tree), true
+	return "", false
 }
 
 // applyRelocate checks the new tree and the snapshot in it, then writes the
