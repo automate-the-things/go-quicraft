@@ -450,7 +450,8 @@ func (h *Host) checkRelocatedSnapshot(shardID, replicaID uint64, snapshotDir, ro
 	}
 	// The checks above hold the file to its own meta and length only; a
 	// reused directory can hold another, consistent snapshot of the same
-	// index and size. The meta's identity must be the one the log records.
+	// index and size. The meta's identity and epoch must be the ones the log
+	// records.
 	metaPath := filepath.Join(snapshotDir, "snapshot.meta")
 	m, err := readReencryptSourceMeta(h.snapshotFsys(), dataPath, dataPath)
 	switch {
@@ -465,6 +466,13 @@ func (h *Host) checkRelocatedSnapshot(shardID, replicaID uint64, snapshotDir, ro
 		return refuse("match snapshot to its record", metaPath, fmt.Errorf(
 			"%w: snapshot.meta names shard %d replica %d index %d term %d, the log records index %d term %d",
 			ErrRelocateStale, m.meta.ShardID, m.meta.ReplicaID, m.meta.Index, m.meta.Term, ss.Index, ss.Term))
+	case !m.meta.EpochRecorded || m.meta.Epoch != ss.Epoch:
+		// Once the replica is loaded the purge-floor scan reads this epoch
+		// alone and keeps no key below it; the digest comparison with the
+		// original cannot catch a value both copies share.
+		return refuse("match snapshot to its record", metaPath, fmt.Errorf(
+			"%w: snapshot.meta names epoch %d (recorded %t), the log records epoch %d",
+			ErrRelocateStale, m.meta.Epoch, m.meta.EpochRecorded, ss.Epoch))
 	}
 	for _, name := range []string{dataPath, filepath.Join(snapshotDir, "snapshot.meta")} {
 		if err := h.syncFile(name); err != nil {

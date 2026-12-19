@@ -896,7 +896,6 @@ func TestRelocate_OtherEpochRefused(t *testing.T) {
 	assertValues(t, got, want)
 }
 
-
 // TestRelocate_EpochNotTheRecordedOneRefused: the original's snapshot.meta
 // and its copy name the same epoch, but not the one the log records for the
 // snapshot. The digest comparison cannot see it, as both files agree; the
