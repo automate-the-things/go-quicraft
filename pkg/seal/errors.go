@@ -193,6 +193,19 @@ var (
 	// fresh invocation counter and an empty nonce tracker.
 	ErrSealedEpochRollback = errors.New("quicraft/seal: sealed root key epoch is below the configured rollback floor")
 
+	// ErrLiveReloadKeyChange is returned by SetSealedRootKey on an UNSEALED
+	// barrier when the blob changes what derives the active data key (Epoch,
+	// Salt or HKDFVersion). The barrier keeps encrypting under the keys it
+	// derived at Unseal, so adopting new derivation inputs live would label
+	// ciphertext with an epoch whose key it was not written under. Seal, load
+	// the blob, then Unseal.
+	ErrLiveReloadKeyChange = errors.New("quicraft/seal: a live reload cannot change the epoch, salt or HKDF version of an unsealed barrier; seal first")
+
+	// ErrEpochExhausted is returned by Rotate when the current epoch is the
+	// largest representable one: one more would wrap to epoch 0, which
+	// SetSealedRootKey refuses to load. Nothing is derived or persisted.
+	ErrEpochExhausted = errors.New("quicraft/seal: the current epoch is the largest representable one; it cannot rotate")
+
 	// ErrInvocationBudgetUnknown is logged (not returned) when a restart cannot
 	// establish how much of the current epoch's NIST SP 800-38D invocation
 	// budget has already been spent AND cannot rotate to a fresh epoch. It is

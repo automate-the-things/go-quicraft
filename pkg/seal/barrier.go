@@ -24,6 +24,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"runtime"
 	"slices"
 	"sync"
@@ -2367,6 +2368,12 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	if len(b.knownEpochs) >= MaxKnownEpochs {
 		return 0, ErrKnownEpochsExhausted
 	}
+	// b.epoch+1 would wrap to 0: a blob SetSealedRootKey refuses on restart,
+	// and an epoch VerifiedEpochHook never hears of. Refuse before deriving or
+	// persisting anything.
+	if b.epoch == math.MaxUint64 {
+		return 0, ErrEpochExhausted
+	}
 
 	oldEpoch := b.epoch
 	newEpoch := b.epoch + 1
@@ -3377,7 +3384,11 @@ func StampSealedStateMACWithRootKey(rootKey []byte, deploymentID uint64, sealed 
 // barrier has no root key in hand; its next Unseal performs the check. When
 // the unsealed barrier cannot open its own root key the reload is refused, and
 // a blob naming a higher LoadGeneration still supersedes the barrier: it fails
-// closed rather than keep writing beside a possible second writer.
+// closed rather than keep writing beside a possible second writer. An
+// authenticated blob that changes Epoch, Salt or HKDFVersion is refused with
+// ErrLiveReloadKeyChange (the barrier keeps the keys Unseal derived; seal
+// first), and one below the barrier's claimed LoadGeneration is retained with
+// the claimed generation, re-stamped.
 //
 // The argument is COPIED. The barrier retains the copy and writes backoff state
 // into it, so an embedder may reuse or mutate its decode buffer afterwards
@@ -3499,9 +3510,41 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 		return err
 	}
 
+	// An unsealed barrier encrypts under the cipher it derived from b.epoch,
+	// b.salt and b.hkdfVersion. A blob that changes any of them would leave
+	// that cipher in place while Encrypt labels its output with the new epoch,
+	// so the record could not be read back, here or after a restart. The
+	// derivation inputs change only through Seal, SetSealedRootKey and Unseal.
+	if b.state == barrierUnsealed && !b.plaintextMode &&
+		(sealed.Epoch != b.epoch || !hmac.Equal(sealed.Salt, b.salt) || sealed.HKDFVersion != b.hkdfVersion) {
+		slog.Error("quicraft/seal: live reload refused; it changes the active key's derivation inputs",
+			"blob_epoch", sealed.Epoch,
+			"epoch", b.epoch,
+			"deployment_id", b.config.DeploymentID,
+			"remedy", "seal the barrier, load the blob, then unseal",
+		)
+		return ErrLiveReloadKeyChange
+	}
+
 	// Copy before retaining: b.salt would otherwise alias the caller's slice,
 	// and persistBackoffState would write into the caller's live struct.
 	sealed = cloneSealedRootKey(sealed)
+
+	// A verified blob below this barrier's claim is its own older state. Carry
+	// the claim into the retained copy and re-stamp it, so the next Rotate or
+	// backoff write persists the claimed generation rather than the older one:
+	// otherwise the next loader could claim this barrier's generation again
+	// and both would keep writing. Restamping first leaves the barrier
+	// unchanged when the root key cannot be opened.
+	if verified && sealed.LoadGeneration < b.loadGeneration {
+		sealed.LoadGeneration = b.loadGeneration
+		ctx, cancel := context.WithTimeout(context.Background(), liveReloadOpenTimeout)
+		macErr := b.restampStateMACFromEnclaveLocked(ctx, sealed)
+		cancel()
+		if macErr != nil {
+			return macErr
+		}
+	}
 	b.sealed = sealed
 	b.salt = sealed.Salt
 	b.epoch = sealed.Epoch
@@ -3525,9 +3568,8 @@ func (b *Barrier) SetSealedRootKey(sealed *SealedRootKey) error {
 	// Even a verified blob only RAISES it. Two authentic blobs can share an
 	// epoch and differ in generation (an in-process Seal/Unseal claims again
 	// without rotating), and the fence above already refused a higher one; a
-	// lower one is this barrier's own older state, and adopting its generation
-	// would make the barrier supersede itself when it next saw its own newer
-	// claim.
+	// lower one is this barrier's own older state, re-stamped above with the
+	// claimed generation.
 	if verified {
 		b.loadGeneration = max(b.loadGeneration, sealed.LoadGeneration)
 	}
