@@ -527,7 +527,15 @@ directory. Nothing is installed on the host.
 |---|---|
 | none reachable | nothing to compare; reported, passes |
 | before v1.0.0 | printed, passes |
-| v1.0.0 or later | fails, unless the major in `VERSION` is above the base's major |
+| v1.0.0 or later | fails, unless the major in `VERSION` is above the base's major, or `VERSION` is a pre-release and the change is approved |
+
+An approved change is one line of `scripts/api-approved.txt`:
+`<base tag> <package> <apidiff line>`, for a change the owner approved before
+the final release of a major (#1706 adds `LogDB.RelocateNode` against
+v1.0.0-rc.2). A line applies only against its own base tag and only while
+`VERSION` has a pre-release suffix, so the final release honours none, and the
+next tag retires it. A line for the current base that apidiff no longer
+reports fails the gate, so the list cannot outlive its change.
 
 A removed public package is an incompatible change, and a new one is a
 compatible change. `test/buildgates/api_check_test.go` runs the gate on a
