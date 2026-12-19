@@ -2041,6 +2041,13 @@ func (p *Peer) RequeueMessages(msgs []proto.Message) {
 // GetUpdate and the downstream send failed, committed entries would be
 // permanently lost since hasEntriesToApply would return false.
 //
+// The LogReader range therefore lags LogDB: the commit worker sends the
+// messages that acknowledge an append (ReplicateResp) once SaveState has
+// stored it, before it calls Commit. A reader that needs the end of the
+// stored log (Host.LogRange in the quorum-loss runbook) reads it from an
+// incarnation started after the shard was stopped, which rebuilds the range
+// from LogDB.
+//
 // Returns an error if the log reader detects a gap in the entry range,
 // which indicates a bug in the entry persistence pipeline.
 func (p *Peer) Commit(update proto.Update) error {

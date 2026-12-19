@@ -272,11 +272,12 @@ var (
 	cutDrops   = make(map[link]uint64)
 	// lost counts the drops random link loss made, without the cut's.
 	lost atomic.Uint64
-	// held is the number of delayed copies Decide asked for that the
-	// transport has not yet released (written to a stream or discarded);
-	// holds counts every delayed copy ever asked for. Decide registers both under decideMu, with the decision.
-	// Heal resets neither: a copy held before a Heal is still in flight
-	// after it.
+	// held is the number of copies of planned sends (Action.ID non-zero),
+	// delayed or not, that Decide asked for and the transport has not yet
+	// released (written to a stream or discarded); holds counts every such
+	// copy ever asked for. Decide registers both under decideMu, with the
+	// decision. Heal resets neither: a copy held before a Heal is still in
+	// flight after it.
 	held       atomic.Int64
 	holds      atomic.Uint64
 	delayed    atomic.Uint64
@@ -284,7 +285,7 @@ var (
 
 	// decideMu is the one lock over a decision and the registration of the
 	// work it leaves outstanding: Decide holds it shared while it reads the
-	// plan, counts the fault and registers the delayed copies as held, and
+	// plan, counts the fault and registers the planned copies as held, and
 	// Heal holds it exclusively while it clears the plan and the counters,
 	// so no decision made under the old plan is counted or registered once
 	// Heal returns.
@@ -478,7 +479,8 @@ func SetLinkFaults(from, to uint64, f LinkFaults) {
 // (BlockLink, Isolate, Partition) drops it as Drop does; otherwise the link's
 // seeded plan decides. The n-th call for a faulted link always yields the
 // same action for the same seed. Every fault returned is counted (Injected),
-// and every delayed copy is registered as held (Pending) before Decide
+// and every copy of a planned send, delayed or not, is registered as held
+// (Pending) before Decide
 // returns: the transport must Release each one once it is written to its
 // stream or discarded.
 //
@@ -597,7 +599,7 @@ func Inversions(from, to uint64) uint64 {
 	return p.order.inversions
 }
 
-// Release records that the transport is done with one delayed copy Decide
+// Release records that the transport is done with one held copy Decide
 // registered: the copy was written to its stream, or discarded (the
 // transport stopped, its send queue was full or gone, the write failed or
 // its batch was dropped).
@@ -605,7 +607,8 @@ func Release() {
 	held.Add(-1)
 }
 
-// Pending returns the number of delayed copies Decide asked for that the
+// Pending returns the number of held copies (every copy of a planned send,
+// delayed or not) Decide asked for that the
 // transport has not yet released: a copy on its timer, waiting in a send
 // queue or being written. Decide registers a copy before it returns, so after
 // Heal returns no copy can be added; a caller that has healed the network
@@ -615,7 +618,7 @@ func Pending() int64 {
 	return held.Load()
 }
 
-// Holds returns the number of delayed copies ever asked for. It never
+// Holds returns the number of held copies ever asked for. It never
 // decreases and Heal does not reset it, so a caller can tell whether any copy
 // was held between two reads.
 func Holds() uint64 {
