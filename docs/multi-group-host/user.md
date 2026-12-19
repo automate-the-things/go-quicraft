@@ -581,7 +581,10 @@ to another disk, or a whole host to another `NodeHostDir`:
 2. Copy its directory to the new place: the shard's `Config.DataDir`, or the
    `NodeHostDir` for a shard without one. Make an independent copy, not a
    move or a link, in a place that neither contains the old directory nor
-   lies inside it, and keep the original.
+   lies inside it, and keep the original. When the WAL moves with it, copy
+   the whole `WALDir` only after the original host's `Close` has returned:
+   the new host flushes every segment it opens, but a copy cut short at the
+   end of its last segment cannot be told from a log without those writes.
 3. Call `host.RelocateReplica(shardID, replicaID, newDataDir)` with the
    `DataDir` the replica will start with (`""` for a shard without one). It
    checks the copied snapshot against the original, flushes it, and switches
