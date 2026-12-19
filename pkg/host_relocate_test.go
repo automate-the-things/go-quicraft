@@ -484,6 +484,30 @@ func TestRelocate_WithoutSnapshotSyncsNewRootAncestors(t *testing.T) {
 	}
 }
 
+// TestRelocate_WithoutSnapshotAncestorSyncFailureRefused: without a snapshot,
+// a failed sync of the directory holding the new root's top level refuses the
+// call before the record.
+func TestRelocate_WithoutSnapshotAncestorSyncFailureRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "x", "y", "b")
+	seedRelocateReplica(t, d, dirA, false)
+	if err := os.MkdirAll(dirB, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	h := newRelocateHost(t, d, withSnapshotFS(parentSyncFailFS{dir: root}))
+	defer mustCloseHost(t, h)
+	_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, errInjectedRelocateParentSync) || re.Path != root {
+		t.Fatalf("RelocateReplica = %v, want *RelocateReplicaError on %s wrapping the sync failure", err, root)
+	}
+	bs, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+	if err != nil || !ok || bs.DataDir != dirA {
+		t.Fatalf("bootstrap after the refusal = %+v, %v, %v; want DataDir %s unchanged", bs, ok, err, dirA)
+	}
+}
+
 // TestRelocate_AncestorSyncFailureRefused: with a destination created two
 // levels below an existing directory, a failed sync of that directory, which
 // holds the new top level's entry, refuses the call before the record.

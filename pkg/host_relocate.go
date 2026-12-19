@@ -404,6 +404,17 @@ func (h *Host) applyRelocate(p *relocatePlan, result RelocateResult) (RelocateRe
 		if err := h.matchRecordedSnapshot(p, newSnapshotPath); err != nil {
 			return RelocateResult{}, err
 		}
+	} else {
+		// Without a snapshot the record names the new root alone: it, and
+		// every directory above it up to the one it shares with the old root
+		// (the filesystem root when none is known), are made durable first.
+		oldRoot, _ := p.oldRoot()
+		if err := syncDir(h.snapshotFsys(), newRoot); err != nil {
+			return RelocateResult{}, p.refuse("sync new directory", newRoot, err)
+		}
+		if dir, err := syncRelocateAncestors(h.snapshotFsys(), newRoot, oldRoot); err != nil {
+			return RelocateResult{}, p.refuse("sync new directory's ancestors", dir, err)
+		}
 	}
 
 	// The switch: one record, flushed, changes both paths.
