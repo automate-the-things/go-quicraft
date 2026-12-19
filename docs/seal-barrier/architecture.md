@@ -319,8 +319,16 @@ is no switch to accept one; the remedy is to wipe and reseal.
 A MAC cannot detect replay: an attacker with write access can restore an older,
 genuinely-MACed copy. Only state the attacker cannot roll back in the same step
 catches that, and the barrier holds none; the embedder does.
-`BarrierConfig.MinEpoch` is that floor, and the effective floor is
-`max(MinEpoch, b.epoch)`. Set it to the highest epoch any live WAL segment or
+`BarrierConfig.MinEpoch` is that floor. The effective floor is
+`max(MinEpoch, verified)`, where `verified` is the highest epoch a root key has
+verified in this process: `Initialize`, an `Unseal` whose root key authenticated
+the blob's `StateMAC`, a durable `Rotate`, or a reload the unsealed barrier's
+root key checked. An epoch adopted unchecked (a reload into a sealed barrier, an
+`Unseal` that fails before the `StateMAC` check, a no-encryption `Unseal`) does
+not raise it, so one forged high-epoch blob cannot make the genuine one look
+like a rollback; a sealed barrier may therefore load epoch 4 after an unchecked
+epoch 5 when `MinEpoch` allows both. `BarrierConfig.VerifiedEpochHook` reports
+each verified epoch, the one source an embedder may raise `MinEpoch` from. Set it to the highest epoch any live WAL segment or
 retained snapshot still references; the engine already computes exactly this as
 its global safe-purge floor.
 
