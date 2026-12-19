@@ -146,14 +146,20 @@ must do:
    of every shard stored off the cluster and checked against its digest,
    wipe every node: delete its
    `WALDir` and `NodeHostDir` contents, including the `WALFORMAT` marker
-   (segments left without it are refused with `ErrWALFormatMissing`), and the
-   contents of every shard's `Config.DataDir` that lies outside them.
+   (segments left without it are refused with `ErrWALFormatMissing`).
    `Config.DataDir` can put a shard's snapshots and on-disk state anywhere,
    and the import refuses to lay a snapshot over a directory that already
-   exists (`ImportSnapshotDirExistsError`), so a `DataDir` left in place fails
-   the restore after the WAL is gone. Alternatively, restore each shard into
-   a fresh, empty `DataDir` path and start it with that path from then on.
-   Check every one of these directories is empty before the restore. Keep the
+   exists (`ImportSnapshotDirExistsError`), so a shard tree left in place
+   under a `DataDir` fails the restore after the WAL is gone. A `DataDir` can
+   be a shared storage root holding other applications' data, another
+   cluster's files or the very backup being restored, so never empty a
+   `DataDir` itself. By default, restore each shard that has a `DataDir`
+   into a fresh, dedicated, empty `DataDir` path and start it with that path
+   from then on. Only to restore in place, delete the one tree the shard owns
+   under it, `<DataDir>/shard-<ShardID>` (its snapshots and on-disk
+   state-machine store), once you have confirmed it holds nothing else.
+   Check `WALDir`, `NodeHostDir` and each shard's tree are empty, or absent,
+   before the restore. Keep the
    sealed root key unless the release notes list an encryption break. Then
    restore each shard from the backup verified in step 1: the
    application-level backup, or the verified artifact imported on every
