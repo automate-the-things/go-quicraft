@@ -20,6 +20,7 @@ import (
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
 	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
@@ -1360,6 +1361,42 @@ func TestRelocate_NoBootstrapRecordIsUnchanged(t *testing.T) {
 	res, err := h.RelocateReplica(relocateShard, relocateReplica, t.TempDir())
 	if err != nil || res.Changed {
 		t.Fatalf("RelocateReplica without a record = %+v, %v; want unchanged", res, err)
+	}
+}
+
+// TestRelocate_OtherLogRefused: the relocation writes only to the log the
+// replica's records live in. A host opened on another, empty WALDir has no
+// record of the replica, so a copy holding the replica's snapshot is refused
+// with ErrInvalidOperation and nothing is written to that log; the host on
+// the replica's own WAL relocates the same copy.
+func TestRelocate_OtherLogRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+
+	other := relocateDirs{wal: filepath.Join(root, "other-wal"), node: filepath.Join(root, "other-node")}
+	oh := newRelocateHost(t, other)
+	res, err := oh.RelocateReplica(relocateShard, relocateReplica, dirB)
+	var rerr *RelocateReplicaError
+	if !errors.Is(err, ErrInvalidOperation) || !errors.As(err, &rerr) || res.Changed {
+		mustCloseHost(t, oh)
+		t.Fatalf("RelocateReplica on another log = %+v, %v; want *RelocateReplicaError matching ErrInvalidOperation", res, err)
+	}
+	if _, ok, gerr := oh.logdb.GetBootstrap(relocateShard, relocateReplica); gerr != nil || ok {
+		mustCloseHost(t, oh)
+		t.Fatalf("other log bootstrap after the refusal = %v, %v; want none", ok, gerr)
+	}
+	if _, gerr := oh.logdb.GetSnapshot(relocateShard, relocateReplica); !errors.Is(gerr, logdb.ErrNoSnapshot) {
+		mustCloseHost(t, oh)
+		t.Fatalf("other log snapshot after the refusal: %v; want ErrNoSnapshot", gerr)
+	}
+	mustCloseHost(t, oh)
+
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	if res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB); err != nil || !res.Changed {
+		t.Fatalf("RelocateReplica on the replica's own log = %+v, %v; want changed", res, err)
 	}
 }
 

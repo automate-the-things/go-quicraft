@@ -1211,11 +1211,14 @@ removing the original would remove the copy.
 The call is idempotent: when the records already name `dataDir` and the same
 replica directory it returns `Changed: false` and writes nothing, so a
 deployment can make it before every start. A replica with neither a bootstrap
-record nor a snapshot record naming a file is unchanged too, and so is a
-snapshot path in no layout this release writes that lies inside the shard's
+record nor a snapshot record naming a file is unchanged too (nothing is
+written to a log that holds no record of the replica), unless the snapshot tree
+under `dataDir` holds a snapshot of the replica: the host is then open on
+another log than the replica's, and the call refuses with `ErrInvalidOperation`.
+Unchanged too is a snapshot path in no layout this release writes that lies inside the shard's
 snapshot tree under `dataDir` (or `NodeHostDir`), when `dataDir` equals the
 recorded `DataDir` (or the replica has no bootstrap record): `StartShard`
-accepts exactly those, so the call never answers unchanged for a replica the
+accepts exactly those. The call never answers unchanged for a replica the
 start refuses. A replica that
 joined before joins were recorded has a snapshot record and no bootstrap
 record: the call moves its snapshot path alone, reports the `DataDir` whose
@@ -1243,6 +1246,7 @@ that `DataDir` (or `NodeHostDir`); elsewhere it is refused the same way.
 for a replica `RemoveData` retired; LogDB errors; and `*RelocateReplicaError`,
 which names the step and path and wraps the cause. It matches
 `ErrInvalidOperation` for a pending `RemoveData`, a relative `dataDir`, a
+snapshot of a replica the host's log has no record of, a
 `dataDir` that is not a directory, old and new trees nested in each other, a
 snapshot path in no known layout moved to another `DataDir`, or one outside the
 shard's snapshot tree under `dataDir` (it then also wraps the
