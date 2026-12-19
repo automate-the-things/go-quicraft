@@ -460,6 +460,65 @@ func TestRelocate_AncestorSyncFailureRefused(t *testing.T) {
 	}
 }
 
+// TestRelocate_EmptyDataDirSyncsNewNodeHostDirAncestors: a host whose
+// NodeHostDir was copied under new directories before it opened relocates a
+// replica without DataDir, so the new root is NodeHostDir itself. The call
+// syncs every directory above it, deepest first, up to the one it shares with
+// the original; a failed sync there refuses the call and leaves the records.
+func TestRelocate_EmptyDataDirSyncsNewNodeHostDirAncestors(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	seedRelocateReplica(t, d, "", true)
+	m := filepath.Join(root, "m")
+	n := filepath.Join(m, "n")
+	moved := relocateDirs{wal: d.wal, node: filepath.Join(n, "node")}
+	copyTree(t, d.node, moved.node)
+
+	rfs := &syncRecordFS{}
+	h := newRelocateHost(t, moved, withSnapshotFS(rfs))
+	rfs.mu.Lock()
+	rfs.synced = nil
+	rfs.mu.Unlock()
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, "")
+	mustCloseHost(t, h)
+	if err != nil || !res.Changed {
+		t.Fatalf("RelocateReplica = %+v, %v; want changed", res, err)
+	}
+	rfs.mu.Lock()
+	synced := slices.Clone(rfs.synced)
+	rfs.mu.Unlock()
+	last := -1
+	for _, dir := range []string{moved.node, n, m, root} {
+		i := slices.Index(synced, dir)
+		if i < 0 {
+			t.Fatalf("RelocateReplica did not sync %s; synced %v", dir, synced)
+		}
+		if i < last {
+			t.Fatalf("%s synced before a directory below it; synced %v", dir, synced)
+		}
+		last = i
+	}
+	if slices.Contains(synced, filepath.Dir(root)) {
+		t.Fatalf("RelocateReplica synced %s, above the directory the new NodeHostDir shares with the old one", filepath.Dir(root))
+	}
+
+	root2, d2 := newRelocateDirs(t)
+	seedRelocateReplica(t, d2, "", true)
+	m2 := filepath.Join(root2, "m")
+	moved2 := relocateDirs{wal: d2.wal, node: filepath.Join(m2, "n", "node")}
+	copyTree(t, d2.node, moved2.node)
+	h2 := newRelocateHost(t, moved2, withSnapshotFS(parentSyncFailFS{dir: m2}))
+	defer mustCloseHost(t, h2)
+	_, err = h2.RelocateReplica(relocateShard, relocateReplica, "")
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, errInjectedRelocateParentSync) || re.Path != m2 {
+		t.Fatalf("RelocateReplica = %v, want *RelocateReplicaError on %s wrapping the sync failure", err, m2)
+	}
+	ss, err := h2.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil || !strings.HasPrefix(ss.Filepath, d2.node+string(filepath.Separator)) {
+		t.Fatalf("snapshot record after the refusal = %q, %v; want it under %s", ss.Filepath, err, d2.node)
+	}
+}
+
 // TestRelocate_KilledAtEveryDestinationSync fails each sync of the
 // destination in turn: every one refuses the call with the record unchanged,
 // so none comes after the record. The call that completes has synced both
