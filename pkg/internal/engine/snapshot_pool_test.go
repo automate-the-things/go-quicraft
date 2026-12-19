@@ -172,6 +172,7 @@ func (db *snapshotTestLogDB) ListNodeInfo() ([]logdb.NodeInfo, error) {
 }
 
 func (db *snapshotTestLogDB) SaveBootstrap(_, _ uint64, _ logdb.Bootstrap) error { return nil }
+func (db *snapshotTestLogDB) RelocateNode(_, _ uint64, _, _ string) error        { return nil }
 
 func (db *snapshotTestLogDB) GetBootstrap(_, _ uint64) (logdb.Bootstrap, bool, error) {
 	return logdb.Bootstrap{}, false, nil
@@ -2114,6 +2115,52 @@ func TestSnapshotPool_PurgeOldEpochs_CrossShardWALFloor(t *testing.T) {
 
 	if barrier.PurgedBefore() != 3 {
 		t.Fatalf("purgedBefore = %d, want 3 (global WAL floor below snapshots)", barrier.PurgedBefore())
+	}
+}
+
+// TestSnapshotPool_PurgeWaitsForHold: HoldSnapshotPurge keeps a purge from
+// scanning until it is released, so a replica that moves while it is held is
+// never read at a directory that is gone.
+func TestSnapshotPool_PurgeWaitsForHold(t *testing.T) {
+	tmpDir := t.TempDir()
+	barrier := newTestBarrier(8)
+	stopC := make(chan struct{})
+	defer close(stopC)
+	p := newSnapshotPool(2, newEpochAwareTestLogDB(3), barrier, nil, nil, stopC, nil)
+	e := &Engine{snapshots: p}
+	dir := snapshotSaveDir(tmpDir, 1, 1, 100)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := writeTestSnapshotMetadata(dir, 100, 1, 1, 1, 4, config.NoCompression); err != nil {
+		t.Fatalf("write metadata: %v", err)
+	}
+	wireSnapshotNodes(p, snapshotDirNode(tmpDir, 1, 1))
+
+	release := e.HoldSnapshotPurge()
+	done := make(chan struct{})
+	go func() {
+		p.purgeOldEpochs(tmpDir, 1, 1)
+		close(done)
+	}()
+	select {
+	case <-done:
+		release()
+		t.Fatal("purgeOldEpochs ran while HoldSnapshotPurge was held")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if n := barrier.PurgeCallCount(); n != 0 {
+		release()
+		t.Fatalf("purge calls while held = %d, want 0", n)
+	}
+	release()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("purgeOldEpochs did not run after the hold was released")
+	}
+	if barrier.PurgedBefore() != 3 {
+		t.Fatalf("purgedBefore after release = %d, want 3", barrier.PurgedBefore())
 	}
 }
 

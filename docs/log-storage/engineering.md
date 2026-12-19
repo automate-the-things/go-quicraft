@@ -414,6 +414,8 @@ Each logical record starts with a one-byte payload type.
 | `0x0c` | unallocated | retired | a policy tail without the committed `WireVersion` |
 | `0x0d` | `payloadTypeState` | current | hard state, 48 bytes |
 | `0x0e` | `payloadTypeSnapshot` | current | snapshot metadata, policy tail with the committed `WireVersion` |
+| `0x0f` | unallocated | reserved | the log hold of row `lost-log-replica` (#1463) |
+| `0x10` | `payloadTypeRelocate` | current | relocation: a stopped node's new `DataDir` and snapshot path |
 
 **The rule for changing a layout.** A record layout is never changed under an
 existing payload type. The new layout takes the next free byte, and the old byte
@@ -520,6 +522,41 @@ bytes after `DataDir`. `DataDirLen` is bounded at 4096
 ```
 [ShardID:8][ReplicaID:8][CompactedTo:8]   = 24 bytes
 ```
+
+**Relocation** (`0x10`), written by `RelocateNode`:
+
+```
+[ShardID:8][ReplicaID:8][SnapshotIndex:8][Flags:1]
+[DataDirLen:4][DataDir:N][SnapshotPathLen:4][SnapshotPath:N]   base 33 bytes (relocateRecordBaseSize)
+```
+
+One record replaces the `DataDir` of the node's bootstrap record and the
+`Filepath` of its snapshot record, so a crash leaves either both old values or
+both new ones. `DataDir` "" is a stated value, as in a bootstrap record.
+`SnapshotIndex` is the index of the snapshot record the relocation changes, 0
+when the node had none; then `SnapshotPath` must be empty. `Flags` bit 0
+(`relocateFlagBootstrap`) is set when the node had a bootstrap record when the
+record was written; every other bit is zero. Both lengths are bounded at 4096
+(`maxRelocatePathLen`). A short record, a length past its end, trailing bytes,
+an unknown flag bit, a path with index 0, or index 0 without the bootstrap flag
+is `ErrTruncatedRelocateRecord`.
+
+Replay applies the `DataDir` to the node's bootstrap record and the path to its
+snapshot record when that is the one at `SnapshotIndex`, each half on its own;
+later bootstrap and snapshot records win as usual. A node with a snapshot path
+and no bootstrap record (one that joined before joins were recorded) is
+relocated too: only its snapshot path changes, and no bootstrap record is
+created. Its segment stays pinned until a later bootstrap record (when the node
+had one) and, when it changed a snapshot path, a later snapshot record have
+been written. Compaction can meanwhile take the bootstrap (or snapshot) the
+record changed once a later one replaced it, so replay can meet the record
+without it: a missing snapshot, or a missing bootstrap under a record with the
+bootstrap flag, is held missing, and its segment pinned, until the later
+record of its kind is replayed; a record of the other kind does not resolve
+it. A record without the bootstrap flag is not held for a missing bootstrap,
+since a node without one is relocated by design. A half no later record replaces is
+refused at the open with `ErrRelocateRecordUnresolved` (wrapped in a
+`RelocateError` naming the node), unless the node is retired.
 
 ## Write path
 
@@ -956,6 +993,9 @@ configured, then dispatched by payload type:
 - entries go into the index and entry map; a batch that starts at an existing
   index is a leader overwrite, and the superseded suffix is removed from both;
 - state, snapshot and bootstrap records replace earlier ones, last writer wins;
+- a relocation record rewrites the bootstrap's `DataDir` and the matching
+  snapshot's path; a half that matches no earlier record is held unresolved
+  until a later record of its kind (bootstrap or snapshot) replaces it;
 - compaction markers prune the index and entry map;
 - every record re-establishes its segment pin and epoch-floor contribution.
 

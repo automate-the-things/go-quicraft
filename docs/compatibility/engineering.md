@@ -176,9 +176,11 @@ chunk; the chunk framing is the `WALFORMAT` marker's job.
 | `0x0c` | retired | fatal: policy tail without the committed `WireVersion` |
 | `0x0d` | `payloadTypeState` | current: `Term`, `Vote`, `Commit`, `VoteWindow` (48-byte record) |
 | `0x0e` | `payloadTypeSnapshot` | current: artifact `Compression` in the fixed region, four-field session policy tail followed by the committed `WireVersion` |
+| `0x0f` | reserved | the log hold of row `lost-log-replica` (#1463); refused until it lands |
+| `0x10` | `payloadTypeRelocate` | current: a stopped node's new `DataDir` and snapshot path, keyed by `SnapshotIndex` |
 
 Retired bytes are left unallocated, not named, so `replayRecord`'s default case
-refuses them. The next layout change takes `0x0f`.
+refuses them. `0x0f` is reserved for the log hold; the next layout change takes `0x11`.
 
 Every fatal error names the remedy: restore from a snapshot, or [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
 After an upgrade across a boundary the
@@ -466,6 +468,7 @@ the owning package's `testdata/golden/`.
 | WAL snapshot record (`0x0e`), with the `waldb` membership section | `(*walShard).writeSnapshot` | `(*walShard).replaySnapshot` | `pkg/logdb/waldb/testdata/golden/record-snapshot.bin` |
 | WAL bootstrap record (`0x04`) | `(*walShard).writeBootstrap` | `(*walShard).replayBootstrap` | `pkg/logdb/waldb/testdata/golden/record-bootstrap.bin` |
 | WAL compaction record (`0x05`) | `(*DB).RemoveEntriesTo` | `(*walShard).replayCompaction` | `pkg/logdb/waldb/testdata/golden/record-compact.bin` |
+| WAL relocation record (`0x10`) | `(*DB).RelocateNode` / `(*walShard).writeRelocate` | `(*walShard).replayRelocate` | `pkg/logdb/waldb/testdata/golden/record-relocate.bin` |
 | `RETIRED` registry | `marshalRetiredRegistry` | `parseRetiredRegistry` | `pkg/logdb/waldb/testdata/golden/retired.bin` |
 | `COMPACTED` floor file (`QRFLOORS`) | `marshalCompactionFloors` | `parseCompactionFloors` | `pkg/logdb/waldb/testdata/golden/floors.bin` |
 | `snapshot.meta` | `engine.MarshalSnapshotMeta` | `engine.ParseSnapshotMeta` | `pkg/internal/engine/testdata/golden/snapshot-meta.bin` |
@@ -524,7 +527,15 @@ directory. Nothing is installed on the host.
 |---|---|
 | none reachable | nothing to compare; reported, passes |
 | before v1.0.0 | printed, passes |
-| v1.0.0 or later | fails, unless the major in `VERSION` is above the base's major |
+| v1.0.0 or later | fails, unless the major in `VERSION` is above the base's major, or `VERSION` is a pre-release and the change is approved |
+
+An approved change is one line of `scripts/api-approved.txt`:
+`<base tag> <package> <apidiff line>`, for a change the owner approved before
+the final release of a major (#1706 adds `LogDB.RelocateNode` against
+v1.0.0-rc.2). A line applies only against its own base tag and only while
+`VERSION` has a pre-release suffix, so the final release honours none, and the
+next tag retires it. A line for the current base that apidiff no longer
+reports fails the gate, so the list cannot outlive its change.
 
 A removed public package is an incompatible change, and a new one is a
 compatible change. `test/buildgates/api_check_test.go` runs the gate on a

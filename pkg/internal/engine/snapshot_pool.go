@@ -172,6 +172,12 @@ type snapshotResult struct {
 // the need for reflect.Select. Per-shard dedup via sync.Map ensures
 // only one snapshot per shard is in-flight at a time.
 type snapshotPool struct {
+	// purgeMu is held across each epoch purge, from the floor scan to the
+	// purge it decides, and by HoldSnapshotPurge. A purge scan captures the
+	// loaded replicas and their snapshot directories up front; a replica that
+	// moves while the scan runs would be read at a directory that may be gone.
+	purgeMu sync.Mutex
+
 	workers int
 	logdb   logdb.LogDB
 	barrier SnapshotBarrier
@@ -3249,6 +3255,8 @@ func (p *snapshotPool) carryBootstrapForward(shardID, replicaID uint64) {
 // so there is no smaller scope to fall back to — suppression is host-wide by
 // construction, not by conservatism.
 func (p *snapshotPool) purgeOldEpochs(_ string, shardID, replicaID uint64) {
+	p.purgeMu.Lock()
+	defer p.purgeMu.Unlock()
 	if p.shardBarriers == nil {
 		// Original global single-barrier path, unchanged.
 		if p.barrier == nil || p.barrier.IsSealed() {

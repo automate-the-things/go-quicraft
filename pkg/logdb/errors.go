@@ -34,6 +34,14 @@ var (
 	// information has been saved for the requested node.
 	ErrNoBootstrap = errors.New("logdb: no bootstrap info")
 
+	// ErrRelocateSnapshotPath is returned by RelocateNode when the snapshot
+	// path it is given does not match the recorded snapshot: a path for a
+	// node with no snapshot path recorded, or no path for a node that has
+	// one. A relocation changes the directory and the snapshot path together
+	// or not at all.
+	ErrRelocateSnapshotPath = errors.New(
+		"logdb: relocation snapshot path does not match the recorded snapshot")
+
 	// ErrClosed is returned when an operation is attempted on a LogDB
 	// instance that has already been closed.
 	ErrClosed = errors.New("logdb: database closed")

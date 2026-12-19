@@ -1,0 +1,1365 @@
+// Copyright 2026 Jeremy Hahn
+// SPDX-License-Identifier: Apache-2.0
+
+package quicraft
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
+	"github.com/jeremyhahn/go-quicraft/pkg/seal"
+)
+
+const relocateShard, relocateReplica uint64 = 1, 1
+
+// relocateDirs are the directories one relocation test uses, and the
+// barrier of an encrypted host (nil for a plaintext one).
+type relocateDirs struct {
+	wal, node string
+	barrier   *seal.Barrier
+}
+
+// newRelocateDirs returns fresh WAL and NodeHostDir paths under one root.
+func newRelocateDirs(t *testing.T) (string, relocateDirs) {
+	t.Helper()
+	root := t.TempDir()
+	return root, relocateDirs{wal: filepath.Join(root, "wal"), node: filepath.Join(root, "node")}
+}
+
+// newRelocateHost opens a host without transport on d: plaintext, or on
+// d.barrier when it is set.
+func newRelocateHost(t *testing.T, d relocateDirs, opts ...HostOption) *Host {
+	t.Helper()
+	cfg := testHostConfig(t)
+	cfg.WALDir, cfg.NodeHostDir = d.wal, d.node
+	enc := WithoutEncryption()
+	if d.barrier != nil {
+		enc = WithBarrier(d.barrier)
+	}
+	h, err := NewHost(cfg, append([]HostOption{WithoutTransport(), enc}, opts...)...)
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	return h
+}
+
+// relocateSM is the state machine of the relocation tests: it records every
+// value in order and snapshots them.
+func relocateCreate() func(_, _ uint64) interface{} {
+	var recoveries atomic.Int64
+	return func(_, _ uint64) interface{} { return &rekeyRunbookSM{recoveries: &recoveries} }
+}
+
+// relocateShardConfig is the replica's shard config with dataDir.
+func relocateShardConfig(dataDir string) config.Config {
+	c := testShardConfig(relocateShard, relocateReplica)
+	c.DataDir = dataDir
+	return c
+}
+
+// seedRelocateReplica starts the replica on d with dataDir, proposes, takes
+// a snapshot (when snapshot is set), proposes more, and closes the host. It
+// returns every value written.
+func seedRelocateReplica(t *testing.T, d relocateDirs, dataDir string, snapshot bool) []string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	members := map[uint64]string{relocateReplica: "127.0.0.1:5000"}
+	if err := h.StartShard(members, false, relocateCreate(), relocateShardConfig(dataDir)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	waitForLeader(t, h, relocateShard)
+	var want []string
+	propose := func(n int) {
+		for range n {
+			v := fmt.Sprintf("relocate-%02d", len(want))
+			if _, err := h.SyncPropose(ctx, relocateShard, []byte(v)); err != nil {
+				t.Fatalf("SyncPropose %q: %v", v, err)
+			}
+			want = append(want, v)
+		}
+	}
+	propose(5)
+	if snapshot {
+		if _, err := h.SyncRequestSnapshot(ctx, relocateShard,
+			SnapshotOption{CompactionOverhead: 0, OverrideCompactionOverhead: true}); err != nil {
+			t.Fatalf("SyncRequestSnapshot: %v", err)
+		}
+	}
+	propose(3)
+	return want
+}
+
+// startRelocated starts the replica on h with dataDir and, when that
+// succeeds, reads its values.
+func startRelocated(t *testing.T, h *Host, dataDir string) ([]string, error) {
+	t.Helper()
+	members := map[uint64]string{relocateReplica: "127.0.0.1:5000"}
+	if err := h.StartShard(members, false, relocateCreate(), relocateShardConfig(dataDir)); err != nil {
+		return nil, err
+	}
+	waitForLeader(t, h, relocateShard)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return syncReadRetry(ctx, t, h, relocateShard), nil
+}
+
+// assertValues fails unless got equals want.
+func assertValues(t *testing.T, got, want []string) {
+	t.Helper()
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("values = %v, want %v", got, want)
+	}
+}
+
+// copyTree copies every directory and regular file under src to dst.
+func copyTree(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o750)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0o600)
+	})
+	if err != nil {
+		t.Fatalf("copy %s to %s: %v", src, dst, err)
+	}
+}
+
+// countingSnapshotFS records every path the host opens, creates, renames or
+// removes through its snapshot filesystem.
+type countingSnapshotFS struct {
+	osSnapshotFS
+	mu    sync.Mutex
+	paths []string
+}
+
+func (c *countingSnapshotFS) note(p string) {
+	c.mu.Lock()
+	c.paths = append(c.paths, p)
+	c.mu.Unlock()
+}
+
+func (c *countingSnapshotFS) OpenFile(name string, flag int, perm fs.FileMode) (snapshotFile, error) {
+	c.note(name)
+	return c.osSnapshotFS.OpenFile(name, flag, perm)
+}
+
+func (c *countingSnapshotFS) Open(name string) (snapshotFile, error) {
+	c.note(name)
+	return c.osSnapshotFS.Open(name)
+}
+
+func (c *countingSnapshotFS) CreateTemp(dir, pattern string) (snapshotFile, error) {
+	c.note(dir)
+	return c.osSnapshotFS.CreateTemp(dir, pattern)
+}
+
+func (c *countingSnapshotFS) MkdirAll(path string, perm fs.FileMode) error {
+	c.note(path)
+	return c.osSnapshotFS.MkdirAll(path, perm)
+}
+
+func (c *countingSnapshotFS) MkdirTemp(dir, pattern string) (string, error) {
+	c.note(dir)
+	return c.osSnapshotFS.MkdirTemp(dir, pattern)
+}
+
+func (c *countingSnapshotFS) Rename(oldpath, newpath string) error {
+	c.note(oldpath)
+	c.note(newpath)
+	return c.osSnapshotFS.Rename(oldpath, newpath)
+}
+
+func (c *countingSnapshotFS) Remove(name string) error {
+	c.note(name)
+	return c.osSnapshotFS.Remove(name)
+}
+
+func (c *countingSnapshotFS) RemoveAll(path string) error {
+	c.note(path)
+	return c.osSnapshotFS.RemoveAll(path)
+}
+
+// under returns the recorded paths that lie in dir.
+func (c *countingSnapshotFS) under(dir string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	for _, p := range c.paths {
+		if p == dir || strings.HasPrefix(p, dir+string(filepath.Separator)) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// assertSnapshotOutside fails unless err is *SnapshotOutsideDataDirError.
+func assertSnapshotOutside(t *testing.T, err error) {
+	t.Helper()
+	var so *SnapshotOutsideDataDirError
+	if !errors.As(err, &so) {
+		t.Fatalf("StartShard = %v, want *SnapshotOutsideDataDirError", err)
+	}
+	if !errors.Is(err, ErrInvalidOperation) || !strings.Contains(err.Error(), "RelocateReplica") {
+		t.Fatalf("refusal %v does not match ErrInvalidOperation or name RelocateReplica", err)
+	}
+}
+
+// TestStartShard_MovedHostWithoutRelocateIsRefused: a host without DataDir
+// snapshots and stops; its NodeHostDir is copied and the old one kept. A
+// start on the copy is refused and opens nothing under the old directory,
+// again once the old directory is deleted. After RelocateReplica it starts
+// from the copy with every value.
+func TestStartShard_MovedHostWithoutRelocateIsRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	want := seedRelocateReplica(t, d, "", true)
+	moved := relocateDirs{wal: d.wal, node: filepath.Join(root, "node.moved")}
+	copyTree(t, d.node, moved.node)
+
+	cfs := &countingSnapshotFS{}
+	h := newRelocateHost(t, moved, withSnapshotFS(cfs))
+	defer mustCloseHost(t, h)
+	_, err := startRelocated(t, h, "")
+	assertSnapshotOutside(t, err)
+	if got := cfs.under(d.node); len(got) != 0 {
+		t.Fatalf("a refused start touched the old directory: %v", got)
+	}
+	if err := os.RemoveAll(d.node); err != nil {
+		t.Fatal(err)
+	}
+	_, err = startRelocated(t, h, "")
+	assertSnapshotOutside(t, err)
+
+	// RelocateReplica holds the copy to the recorded snapshot, which the
+	// caller keeps until the replica has started: put the original back.
+	copyTree(t, moved.node, d.node)
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, "")
+	if err != nil {
+		t.Fatalf("RelocateReplica: %v", err)
+	}
+	if !res.Changed || !strings.HasPrefix(res.PreviousSnapshotPath, d.node) ||
+		!strings.HasPrefix(res.SnapshotPath, moved.node) {
+		t.Fatalf("RelocateReplica = %+v, want a change from %s to %s", res, d.node, moved.node)
+	}
+	got, err := startRelocated(t, h, "")
+	if err != nil {
+		t.Fatalf("StartShard after RelocateReplica: %v", err)
+	}
+	assertValues(t, got, want)
+}
+
+// TestRelocate_EmptyDataDirSecondCallIsUnchanged: after one relocation the
+// same call changes nothing, so it can be made before every start.
+func TestRelocate_EmptyDataDirSecondCallIsUnchanged(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	seedRelocateReplica(t, d, "", true)
+	moved := relocateDirs{wal: d.wal, node: filepath.Join(root, "node.moved")}
+	copyTree(t, d.node, moved.node)
+	h := newRelocateHost(t, moved)
+	defer mustCloseHost(t, h)
+	if res, err := h.RelocateReplica(relocateShard, relocateReplica, ""); err != nil || !res.Changed {
+		t.Fatalf("first RelocateReplica = %+v, %v; want changed", res, err)
+	}
+	if res, err := h.RelocateReplica(relocateShard, relocateReplica, ""); err != nil || res.Changed {
+		t.Fatalf("second RelocateReplica = %+v, %v; want unchanged", res, err)
+	}
+}
+
+// TestRelocate_DataDirMovesReplica: a replica under DataDir A is copied to
+// B. A start on B is refused until RelocateReplica; then it starts on B
+// with every value, a start on A is refused, and RemoveData removes B's
+// tree and leaves A alone.
+func TestRelocate_DataDirMovesReplica(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	want := seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	if _, err := startRelocated(t, h, dirB); !errors.As(err, new(*dataDirChangedError)) ||
+		!strings.Contains(err.Error(), "RelocateReplica") {
+		t.Fatalf("start on B before the call = %v, want *dataDirChangedError naming RelocateReplica", err)
+	}
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	if err != nil || !res.Changed || res.PreviousDataDir != dirA {
+		t.Fatalf("RelocateReplica = %+v, %v; want changed from %s", res, err, dirA)
+	}
+	got, err := startRelocated(t, h, dirB)
+	if err != nil {
+		t.Fatalf("StartShard on B: %v", err)
+	}
+	assertValues(t, got, want)
+	m, err := h.ShardMembership(relocateShard)
+	if err != nil {
+		t.Fatalf("GetShardMembership: %v", err)
+	}
+	if len(m.Nodes) != 1 || m.Nodes[relocateReplica] == "" {
+		t.Fatalf("membership after relocation = %+v, want replica %d alone", m.Nodes, relocateReplica)
+	}
+	if err := h.StopReplica(relocateShard, relocateReplica); err != nil {
+		t.Fatalf("StopReplica: %v", err)
+	}
+	waitStopped(t, h)
+	if _, err := startRelocated(t, h, dirA); !errors.As(err, new(*dataDirChangedError)) {
+		t.Fatalf("start on A after the call = %v, want *dataDirChangedError", err)
+	}
+	if err := h.SyncRemoveData(context.Background(), relocateShard, relocateReplica); err != nil {
+		t.Fatalf("SyncRemoveData: %v", err)
+	}
+	snapB := engine.ReplicaSnapshotDir(shardSnapshotBaseDir("", dirB, relocateShard), relocateShard, relocateReplica)
+	snapA := engine.ReplicaSnapshotDir(shardSnapshotBaseDir("", dirA, relocateShard), relocateShard, relocateReplica)
+	if _, err := os.Stat(snapB); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("RemoveData left the relocated tree %s (stat %v)", snapB, err)
+	}
+	if _, err := os.Stat(snapA); err != nil {
+		t.Fatalf("RemoveData touched the old tree %s: %v", snapA, err)
+	}
+}
+
+// syncRecordFS records, in order, every directory or file synced through it.
+// With failAt set, the failAt-th sync after arming fails instead.
+type syncRecordFS struct {
+	osSnapshotFS
+	mu     sync.Mutex
+	synced []string
+	failAt int
+	fired  bool
+}
+
+var errInjectedRelocateSync = errors.New("injected destination sync failure")
+
+// arm clears the record and fails the failAt-th sync from here on.
+func (f *syncRecordFS) arm(failAt int) {
+	f.mu.Lock()
+	f.synced, f.failAt, f.fired = nil, failAt, false
+	f.mu.Unlock()
+}
+
+func (f *syncRecordFS) Open(name string) (snapshotFile, error) {
+	file, err := f.osSnapshotFS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return syncRecordFile{SnapshotFile: file, name: name, fs: f}, nil
+}
+
+type syncRecordFile struct {
+	engine.SnapshotFile
+	name string
+	fs   *syncRecordFS
+}
+
+func (f syncRecordFile) Sync() error {
+	f.fs.mu.Lock()
+	f.fs.synced = append(f.fs.synced, f.name)
+	fail := len(f.fs.synced) == f.fs.failAt
+	if fail {
+		f.fs.fired = true
+	}
+	f.fs.mu.Unlock()
+	if fail {
+		return errInjectedRelocateSync
+	}
+	return f.SnapshotFile.Sync()
+}
+
+// TestRelocate_SyncsNewDestinationAncestors proves the relocation makes a
+// newly created multi-level destination durable: the DataDir and every
+// directory above it are synced, deepest first, up to the directory it shares
+// with the host's own directory, whose entry is already durable.
+func TestRelocate_SyncsNewDestinationAncestors(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA := filepath.Join(root, "a")
+	x := filepath.Join(root, "x")
+	y := filepath.Join(x, "y")
+	dirB := filepath.Join(y, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+
+	rfs := &syncRecordFS{}
+	h := newRelocateHost(t, d, withSnapshotFS(rfs))
+	defer mustCloseHost(t, h)
+	rfs.mu.Lock()
+	rfs.synced = nil
+	rfs.mu.Unlock()
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	if err != nil || !res.Changed {
+		t.Fatalf("RelocateReplica = %+v, %v; want changed", res, err)
+	}
+	rfs.mu.Lock()
+	synced := slices.Clone(rfs.synced)
+	rfs.mu.Unlock()
+	last := -1
+	for _, dir := range []string{dirB, y, x, root} {
+		i := slices.Index(synced, dir)
+		if i < 0 {
+			t.Fatalf("RelocateReplica did not sync %s; synced %v", dir, synced)
+		}
+		if i < last {
+			t.Fatalf("%s synced before a directory below it; synced %v", dir, synced)
+		}
+		last = i
+	}
+	if slices.Contains(synced, filepath.Dir(root)) {
+		t.Fatalf("RelocateReplica synced %s, above the directory the destination shares with NodeHostDir", filepath.Dir(root))
+	}
+}
+
+// TestRelocate_AncestorSyncFailureRefused: with a destination created two
+// levels below an existing directory, a failed sync of that directory, which
+// holds the new top level's entry, refuses the call before the record.
+func TestRelocate_AncestorSyncFailureRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "x", "y", "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+
+	h := newRelocateHost(t, d, withSnapshotFS(parentSyncFailFS{dir: root}))
+	defer mustCloseHost(t, h)
+	_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, errInjectedRelocateParentSync) || re.Path != root {
+		t.Fatalf("RelocateReplica = %v, want *RelocateReplicaError on %s wrapping the sync failure", err, root)
+	}
+	bs, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+	if err != nil || !ok || bs.DataDir != dirA {
+		t.Fatalf("bootstrap after the refusal = %+v, %v, %v; want DataDir %s unchanged", bs, ok, err, dirA)
+	}
+}
+
+// TestRelocate_EmptyDataDirSyncsNewNodeHostDirAncestors: a host whose
+// NodeHostDir was copied under new directories before it opened relocates a
+// replica without DataDir, so the new root is NodeHostDir itself. The call
+// syncs every directory above it, deepest first, up to the one it shares with
+// the original; a failed sync there refuses the call and leaves the records.
+func TestRelocate_EmptyDataDirSyncsNewNodeHostDirAncestors(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	seedRelocateReplica(t, d, "", true)
+	m := filepath.Join(root, "m")
+	n := filepath.Join(m, "n")
+	moved := relocateDirs{wal: d.wal, node: filepath.Join(n, "node")}
+	copyTree(t, d.node, moved.node)
+
+	rfs := &syncRecordFS{}
+	h := newRelocateHost(t, moved, withSnapshotFS(rfs))
+	rfs.mu.Lock()
+	rfs.synced = nil
+	rfs.mu.Unlock()
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, "")
+	mustCloseHost(t, h)
+	if err != nil || !res.Changed {
+		t.Fatalf("RelocateReplica = %+v, %v; want changed", res, err)
+	}
+	rfs.mu.Lock()
+	synced := slices.Clone(rfs.synced)
+	rfs.mu.Unlock()
+	last := -1
+	for _, dir := range []string{moved.node, n, m, root} {
+		i := slices.Index(synced, dir)
+		if i < 0 {
+			t.Fatalf("RelocateReplica did not sync %s; synced %v", dir, synced)
+		}
+		if i < last {
+			t.Fatalf("%s synced before a directory below it; synced %v", dir, synced)
+		}
+		last = i
+	}
+	if slices.Contains(synced, filepath.Dir(root)) {
+		t.Fatalf("RelocateReplica synced %s, above the directory the new NodeHostDir shares with the old one", filepath.Dir(root))
+	}
+
+	root2, d2 := newRelocateDirs(t)
+	seedRelocateReplica(t, d2, "", true)
+	m2 := filepath.Join(root2, "m")
+	moved2 := relocateDirs{wal: d2.wal, node: filepath.Join(m2, "n", "node")}
+	copyTree(t, d2.node, moved2.node)
+	h2 := newRelocateHost(t, moved2, withSnapshotFS(parentSyncFailFS{dir: m2}))
+	defer mustCloseHost(t, h2)
+	_, err = h2.RelocateReplica(relocateShard, relocateReplica, "")
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, errInjectedRelocateParentSync) || re.Path != m2 {
+		t.Fatalf("RelocateReplica = %v, want *RelocateReplicaError on %s wrapping the sync failure", err, m2)
+	}
+	ss, err := h2.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil || !strings.HasPrefix(ss.Filepath, d2.node+string(filepath.Separator)) {
+		t.Fatalf("snapshot record after the refusal = %q, %v; want it under %s", ss.Filepath, err, d2.node)
+	}
+}
+
+// TestRelocate_KilledAtEveryDestinationSync fails each sync of the
+// destination in turn: every one refuses the call with the record unchanged,
+// so none comes after the record. The call that completes has synced both
+// snapshot files and every directory from the snapshot up to the one the
+// destination shares with NodeHostDir.
+func TestRelocate_KilledAtEveryDestinationSync(t *testing.T) {
+	for at := 1; ; at++ {
+		root, d := newRelocateDirs(t)
+		dirA := filepath.Join(root, "a")
+		dirB := filepath.Join(root, "x", "b")
+		seedRelocateReplica(t, d, dirA, true)
+		copyTree(t, dirA, dirB)
+		rfs := &syncRecordFS{}
+		h := newRelocateHost(t, d, withSnapshotFS(rfs))
+		rfs.arm(at)
+		res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+		rfs.mu.Lock()
+		fired, synced := rfs.fired, slices.Clone(rfs.synced)
+		rfs.mu.Unlock()
+		bs, ok, gerr := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+		mustCloseHost(t, h)
+		if fired {
+			if !errors.Is(err, errInjectedRelocateSync) {
+				t.Fatalf("sync %d failed: RelocateReplica = %+v, %v; want the injected error", at, res, err)
+			}
+			if gerr != nil || !ok || bs.DataDir != dirA {
+				t.Fatalf("sync %d failed: bootstrap = %+v, %v, %v; want DataDir %s unchanged", at, bs, ok, gerr, dirA)
+			}
+			continue
+		}
+		if err != nil || !res.Changed {
+			t.Fatalf("RelocateReplica without a fault = %+v, %v; want changed", res, err)
+		}
+		if at == 1 {
+			t.Fatal("RelocateReplica synced nothing in the destination")
+		}
+		want := []string{
+			filepath.Join(res.SnapshotPath, "snapshot.dat"),
+			filepath.Join(res.SnapshotPath, "snapshot.meta"),
+		}
+		for dir := res.SnapshotPath; dir != root; dir = filepath.Dir(dir) {
+			want = append(want, dir)
+		}
+		want = append(want, root)
+		for _, name := range want {
+			if !slices.Contains(synced, name) {
+				t.Fatalf("RelocateReplica did not sync %s; synced %v", name, synced)
+			}
+		}
+		t.Logf("killed at each of %d destination syncs", at-1)
+		return
+	}
+}
+
+// TestRelocate_NestedNodeHostDirsRefused: with an empty DataDir the trees
+// compared are NodeHostDir/snapshots, which do not nest when one NodeHostDir
+// lies in the other. Removing the old NodeHostDir once the replica caught up
+// would remove the new one, so the call is refused and no record changes.
+func TestRelocate_NestedNodeHostDirsRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	seedRelocateReplica(t, d, "", true)
+	staged := filepath.Join(root, "staged")
+	copyTree(t, d.node, staged)
+	inner := relocateDirs{wal: d.wal, node: filepath.Join(d.node, "inner")}
+	if err := os.Rename(staged, inner.node); err != nil {
+		t.Fatal(err)
+	}
+	h := newRelocateHost(t, inner)
+	defer mustCloseHost(t, h)
+	before, err := h.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.RelocateReplica(relocateShard, relocateReplica, "")
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("RelocateReplica into a NodeHostDir inside the old one = %v, want *RelocateReplicaError matching ErrInvalidOperation", err)
+	}
+	after, err := h.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil || after.Filepath != before.Filepath {
+		t.Fatalf("snapshot record after the refusal = %q, %v; want %q", after.Filepath, err, before.Filepath)
+	}
+}
+
+// parentSyncFailFS fails to open one directory, so syncing it fails.
+type parentSyncFailFS struct {
+	osSnapshotFS
+	dir string
+}
+
+func (f parentSyncFailFS) Open(name string) (snapshotFile, error) {
+	if name == f.dir {
+		return nil, errInjectedRelocateParentSync
+	}
+	return f.osSnapshotFS.Open(name)
+}
+
+var errInjectedRelocateParentSync = errors.New("injected parent sync failure")
+
+// TestRelocate_ParentSyncFailureRefused proves a failed sync of the new
+// DataDir's parent refuses the call before the record is written.
+func TestRelocate_ParentSyncFailureRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+
+	h := newRelocateHost(t, d, withSnapshotFS(parentSyncFailFS{dir: root}))
+	defer mustCloseHost(t, h)
+	_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, errInjectedRelocateParentSync) || re.Path != root {
+		t.Fatalf("RelocateReplica = %v, want *RelocateReplicaError on %s wrapping the sync failure", err, root)
+	}
+	bs, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+	if err != nil || !ok || bs.DataDir != dirA {
+		t.Fatalf("bootstrap after the refusal = %+v, %v, %v; want DataDir %s unchanged", bs, ok, err, dirA)
+	}
+}
+
+// waitStopped waits until the shard has left h.
+func waitStopped(t *testing.T, h *Host) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		_, loaded := h.nodes.Load(relocateShard)
+		_, closing := h.closingShards.Load(relocateShard)
+		if !loaded && !closing {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("shard %d did not stop", relocateShard)
+}
+
+// TestRelocate_StaleDirectoryRefused: a new directory without the recorded
+// snapshot is refused with ErrRelocateStale and changes no record.
+func TestRelocate_StaleDirectoryRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	want := seedRelocateReplica(t, d, dirA, true)
+	if err := os.MkdirAll(dirB, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	if _, err := h.RelocateReplica(relocateShard, relocateReplica, dirB); !errors.Is(err, ErrRelocateStale) {
+		t.Fatalf("RelocateReplica to an empty directory = %v, want ErrRelocateStale", err)
+	}
+	got, err := startRelocated(t, h, dirA)
+	if err != nil {
+		t.Fatalf("StartShard on A after the refusal: %v", err)
+	}
+	assertValues(t, got, want)
+}
+
+// TestRelocate_DamagedSnapshotRefused: a copy whose snapshot fails the
+// start's integrity check is refused and changes no record.
+func TestRelocate_DamagedSnapshotRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+	var dataFile string
+	_ = filepath.WalkDir(dirB, func(p string, e fs.DirEntry, _ error) error {
+		if e != nil && e.Name() == "snapshot.dat" {
+			dataFile = p
+		}
+		return nil
+	})
+	data, err := os.ReadFile(dataFile)
+	if err != nil || len(data) == 0 {
+		t.Fatalf("read %s: %v (len %d)", dataFile, err, len(data))
+	}
+	data[len(data)-1] ^= 0xff
+	if err := os.WriteFile(dataFile, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	_, err = h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || errors.Is(err, ErrRelocateStale) {
+		t.Fatalf("RelocateReplica to a damaged copy = %v, want an integrity *RelocateReplicaError", err)
+	}
+	bs, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+	if err != nil || !ok || bs.DataDir != dirA {
+		t.Fatalf("bootstrap after the refusal = %+v, %v, %v; want DataDir %s", bs, ok, err, dirA)
+	}
+}
+
+// TestRelocate_OtherSnapshotSameIndexAndSizeRefused: a destination whose
+// snapshot is internally consistent and has the recorded index and size but
+// another term (a reused directory from an earlier deployment) does not hold
+// the recorded snapshot: the call is refused as stale and changes no record.
+func TestRelocate_OtherSnapshotSameIndexAndSizeRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+	var metaFile string
+	_ = filepath.WalkDir(dirB, func(p string, e fs.DirEntry, _ error) error {
+		if e != nil && e.Name() == "snapshot.meta" {
+			metaFile = p
+		}
+		return nil
+	})
+	data, err := os.ReadFile(metaFile)
+	if err != nil {
+		t.Fatalf("read %s: %v", metaFile, err)
+	}
+	meta, err := engine.ParseSnapshotMeta(data)
+	if err != nil {
+		t.Fatalf("parse %s: %v", metaFile, err)
+	}
+	meta.Term += 7
+	if err := os.WriteFile(metaFile, engine.MarshalSnapshotMeta(meta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.VerifySnapshotArtifact(filepath.Dir(metaFile), filepath.Join(filepath.Dir(metaFile), "snapshot.dat")); err != nil {
+		t.Fatalf("the substituted snapshot must stay internally consistent: %v", err)
+	}
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	_, err = h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, ErrRelocateStale) {
+		t.Fatalf("RelocateReplica to another snapshot of the same index = %v, want a stale *RelocateReplicaError", err)
+	}
+	bs, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+	if err != nil || !ok || bs.DataDir != dirA {
+		t.Fatalf("bootstrap after the refusal = %+v, %v, %v; want DataDir %s", bs, ok, err, dirA)
+	}
+}
+
+// findNamed returns the path of the file called name under dir.
+func findNamed(t *testing.T, dir, name string) string {
+	t.Helper()
+	var found string
+	_ = filepath.WalkDir(dir, func(p string, e fs.DirEntry, _ error) error {
+		if e != nil && e.Name() == name {
+			found = p
+		}
+		return nil
+	})
+	if found == "" {
+		t.Fatalf("no %s under %s", name, dir)
+	}
+	return found
+}
+
+// TestRelocate_OtherContentSameIdentityRefused: a destination snapshot with
+// the recorded shard, replica, index, term and size, whose own snapshot.meta
+// hash matches its data, but whose content differs from the recorded
+// snapshot (an earlier deployment's) is refused as stale and changes no
+// record.
+func TestRelocate_OtherContentSameIdentityRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	want := seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+	dataFile := findNamed(t, dirB, "snapshot.dat")
+	metaFile := filepath.Join(filepath.Dir(dataFile), "snapshot.meta")
+	data, err := os.ReadFile(dataFile)
+	if err != nil || len(data) == 0 {
+		t.Fatalf("read %s: %v (len %d)", dataFile, err, len(data))
+	}
+	data[len(data)-1] ^= 0xff
+	if err := os.WriteFile(dataFile, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(metaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := engine.ParseSnapshotMeta(raw)
+	if err != nil {
+		t.Fatalf("parse %s: %v", metaFile, err)
+	}
+	meta.DataHash, meta.DataLen, err = engine.HashSnapshotReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaFile, engine.MarshalSnapshotMeta(meta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.VerifySnapshotArtifact(filepath.Dir(dataFile), dataFile); err != nil {
+		t.Fatalf("the substituted snapshot must stay internally consistent: %v", err)
+	}
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	_, err = h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, ErrRelocateStale) {
+		t.Fatalf("RelocateReplica to another snapshot of the same identity = %v, want a stale *RelocateReplicaError", err)
+	}
+	got, err := startRelocated(t, h, dirA)
+	if err != nil {
+		t.Fatalf("StartShard on A after the refusal: %v", err)
+	}
+	assertValues(t, got, want)
+}
+
+// TestRelocate_RecordedSnapshotGoneRefused: the recorded snapshot is the
+// authority a copy is checked against, so a call made after the original
+// directory was deleted is refused and changes no record.
+func TestRelocate_RecordedSnapshotGoneRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+	if err := os.RemoveAll(dirA); err != nil {
+		t.Fatal(err)
+	}
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, ErrInvalidOperation) || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("RelocateReplica without the original = %v, want *RelocateReplicaError matching ErrInvalidOperation and fs.ErrNotExist", err)
+	}
+	if bs, ok, gerr := h.logdb.GetBootstrap(relocateShard, relocateReplica); gerr != nil || !ok || bs.DataDir != dirA {
+		t.Fatalf("bootstrap after the refusal = %+v, %v, %v; want DataDir %s", bs, ok, gerr, dirA)
+	}
+}
+
+// TestRelocate_OtherEpochRefused: a copy whose snapshot.dat matches the
+// original but whose snapshot.meta names another encryption epoch is refused
+// as stale and changes no record. The purge floor trusts that epoch, so
+// accepting it could retire the key the snapshot needs.
+func TestRelocate_OtherEpochRefused(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	barrier, strategy := newRekeyRunbookBarrier(ctx, t, "relocate-other-epoch")
+	root, d := newRelocateDirs(t)
+	d.barrier = barrier
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	want := seedRelocateReplica(t, d, dirA, true)
+	unsealRekeyRunbookBarrier(ctx, t, barrier, strategy)
+	copyTree(t, dirA, dirB)
+	dataFile := findNamed(t, dirB, "snapshot.dat")
+	metaFile := filepath.Join(filepath.Dir(dataFile), "snapshot.meta")
+	raw, err := os.ReadFile(metaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := engine.ParseSnapshotMeta(raw)
+	if err != nil {
+		t.Fatalf("parse %s: %v", metaFile, err)
+	}
+	if !meta.EpochRecorded || meta.Epoch == 0 {
+		t.Fatalf("seeded snapshot.meta = %+v, want an encrypted snapshot with a recorded epoch", meta)
+	}
+	meta.Epoch++
+	if err := os.WriteFile(metaFile, engine.MarshalSnapshotMeta(meta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.VerifySnapshotArtifact(filepath.Dir(dataFile), dataFile); err != nil {
+		t.Fatalf("the altered snapshot must stay internally consistent: %v", err)
+	}
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	_, err = h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, ErrRelocateStale) {
+		t.Fatalf("RelocateReplica of a copy naming another epoch = %v, want a stale *RelocateReplicaError", err)
+	}
+	if bs, ok, gerr := h.logdb.GetBootstrap(relocateShard, relocateReplica); gerr != nil || !ok || bs.DataDir != dirA {
+		t.Fatalf("bootstrap after the refusal = %+v, %v, %v; want DataDir %s", bs, ok, gerr, dirA)
+	}
+	got, err := startRelocated(t, h, dirA)
+	if err != nil {
+		t.Fatalf("StartShard on A after the refusal: %v", err)
+	}
+	assertValues(t, got, want)
+}
+
+// TestRelocate_WaitsForEpochPurge: a purge scan captures each loaded
+// replica's snapshot directory before it reads it. RelocateReplica waits for a
+// purge in progress, so the scan ends while the old directory still exists
+// and cannot read it as empty and destroy a key the snapshot needs.
+func TestRelocate_WaitsForEpochPurge(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+
+	release := h.engine.HoldSnapshotPurge()
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		release()
+		t.Fatalf("RelocateReplica returned %v while an epoch purge was in progress; want it to wait", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if bs, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica); err != nil || !ok || bs.DataDir != dirA {
+		release()
+		t.Fatalf("bootstrap during the purge = %+v, %v, %v; want DataDir %s", bs, ok, err, dirA)
+	}
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RelocateReplica after the purge: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("RelocateReplica did not return after the purge ended")
+	}
+}
+
+// TestRelocate_RetentionPurgeWaitsForHold covers the scheduled key-rotation
+// purge: purgeRetainedEpochs computes the global safe floor and drops keys, so
+// it must wait for the same lock RelocateReplica holds. Without it a retention
+// purge scans the old directory while a replica moves and can retire the key
+// the relocated snapshot needs.
+func TestRelocate_RetentionPurgeWaitsForHold(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA := filepath.Join(root, "a")
+	seedRelocateReplica(t, d, dirA, true)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	h.cfg.MaxRetainedEpochs = 1
+
+	release := h.engine.HoldSnapshotPurge()
+	done := make(chan int, 1)
+	go func() {
+		done <- h.purgeRetainedEpochs(context.Background(), 5)
+	}()
+	select {
+	case n := <-done:
+		release()
+		t.Fatalf("purgeRetainedEpochs returned %d while RelocateReplica held the purge lock; want it to wait", n)
+	case <-time.After(200 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("purgeRetainedEpochs did not return after the purge lock was released")
+	}
+}
+
+// TestRelocate_RunningShardRefused: a loaded replica is refused.
+func TestRelocate_RunningShardRefused(t *testing.T) {
+	_, d := newRelocateDirs(t)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	if _, err := startRelocated(t, h, ""); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	var ns *ShardNotStoppedError
+	if _, err := h.RelocateReplica(relocateShard, relocateReplica, t.TempDir()); !errors.As(err, &ns) {
+		t.Fatalf("RelocateReplica of a running replica = %v, want *ShardNotStoppedError", err)
+	}
+}
+
+// TestRelocate_RetiredReplicaRefused: a replica RemoveData retired is
+// refused.
+func TestRelocate_RetiredReplicaRefused(t *testing.T) {
+	_, d := newRelocateDirs(t)
+	seedRelocateReplica(t, d, "", true)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	if err := h.SyncRemoveData(context.Background(), relocateShard, relocateReplica); err != nil {
+		t.Fatalf("SyncRemoveData: %v", err)
+	}
+	if _, err := h.RelocateReplica(relocateShard, relocateReplica, t.TempDir()); !errors.Is(err, ErrReplicaRetired) {
+		t.Fatalf("RelocateReplica of a retired replica = %v, want ErrReplicaRetired", err)
+	}
+}
+
+// TestRelocate_NoBootstrapRecordIsUnchanged: a replica that never started
+// on this host is left to StartShard.
+func TestRelocate_NoBootstrapRecordIsUnchanged(t *testing.T) {
+	_, d := newRelocateDirs(t)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, t.TempDir())
+	if err != nil || res.Changed {
+		t.Fatalf("RelocateReplica without a record = %+v, %v; want unchanged", res, err)
+	}
+}
+
+// TestRelocate_LegacyJoinWithoutBootstrapMoves: a replica that joined before
+// joins were recorded has a snapshot record and no bootstrap record. Its
+// copied tree must be relocatable: StartShard refuses the copy and names
+// RelocateReplica, so a call that reported "unchanged" without looking at the
+// snapshot record would leave the operator with no way forward.
+func TestRelocate_LegacyJoinWithoutBootstrapMoves(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+
+	wal, err := waldb.Open(d.wal)
+	if err != nil {
+		t.Fatalf("waldb.Open: %v", err)
+	}
+	w := &legacyBootstrapLogDB{LogDB: wal}
+	w.hide()
+	h := newRelocateHost(t, d, WithLogDB(w))
+	defer mustCloseHost(t, h)
+
+	snapA := engine.ReplicaSnapshotDir(shardSnapshotBaseDir("", dirA, relocateShard), relocateShard, relocateReplica)
+	snapB := engine.ReplicaSnapshotDir(shardSnapshotBaseDir("", dirB, relocateShard), relocateShard, relocateReplica)
+	if err := h.refuseDataDirChange(relocateShard, relocateReplica, dirB); !errors.As(err, new(*dataDirChangedError)) {
+		t.Fatalf("start check on B before the call = %v, want *dataDirChangedError", err)
+	}
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	if err != nil || !res.Changed || res.PreviousDataDir != dirA {
+		t.Fatalf("RelocateReplica = %+v, %v; want changed from %s", res, err, dirA)
+	}
+	if !pathWithin(res.SnapshotPath, snapB) || !pathWithin(res.PreviousSnapshotPath, snapA) {
+		t.Fatalf("RelocateReplica snapshot %s -> %s, want %s -> %s", res.PreviousSnapshotPath, res.SnapshotPath, snapA, snapB)
+	}
+	ss, err := w.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil || ss.Filepath != res.SnapshotPath {
+		t.Fatalf("recorded snapshot = %q, %v; want %q", ss.Filepath, err, res.SnapshotPath)
+	}
+	if err := h.refuseDataDirChange(relocateShard, relocateReplica, dirB); err != nil {
+		t.Fatalf("start check on B after the call: %v", err)
+	}
+	if err := h.refuseDataDirChange(relocateShard, relocateReplica, dirA); !errors.As(err, new(*dataDirChangedError)) {
+		t.Fatalf("start check on A after the call = %v, want *dataDirChangedError", err)
+	}
+}
+
+// TestRelocate_EmptyDataDirWithoutSnapshotIsUnchanged: with no snapshot and
+// the same DataDir there is nothing to change.
+func TestRelocate_EmptyDataDirWithoutSnapshotIsUnchanged(t *testing.T) {
+	_, d := newRelocateDirs(t)
+	seedRelocateReplica(t, d, "", false)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, "")
+	if err != nil || res.Changed {
+		t.Fatalf("RelocateReplica = %+v, %v; want unchanged", res, err)
+	}
+}
+
+// TestRelocate_BadPathsRefused: a relative DataDir, a missing one, and
+// trees that nest are refused before anything is written.
+func TestRelocate_BadPathsRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA := filepath.Join(root, "a")
+	seedRelocateReplica(t, d, dirA, true)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	nested := filepath.Join(dirA, "inner")
+	if err := os.MkdirAll(nested, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"relative/dir", filepath.Join(root, "missing"), nested} {
+		if _, err := h.RelocateReplica(relocateShard, relocateReplica, dir); !errors.As(err, new(*RelocateReplicaError)) {
+			t.Errorf("RelocateReplica(%q) = %v, want *RelocateReplicaError", dir, err)
+		}
+	}
+	bs, _, err := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+	if err != nil || bs.DataDir != dirA {
+		t.Fatalf("bootstrap after the refusals = %+v, %v; want DataDir %s", bs, err, dirA)
+	}
+}
+
+// TestStartShard_SameDirectoryBySymlinkStarts: NodeHostDir reached through
+// a symlink to the recorded directory starts.
+func TestStartShard_SameDirectoryBySymlinkStarts(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	want := seedRelocateReplica(t, d, "", true)
+	link := relocateDirs{wal: d.wal, node: filepath.Join(root, "node.link")}
+	if err := os.Symlink(d.node, link.node); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	h := newRelocateHost(t, link)
+	defer mustCloseHost(t, h)
+	got, err := startRelocated(t, h, "")
+	if err != nil {
+		t.Fatalf("StartShard through a symlink: %v", err)
+	}
+	assertValues(t, got, want)
+}
+
+// TestStartShard_DefaultDirectoryStarts: the unmoved host restarts.
+func TestStartShard_DefaultDirectoryStarts(t *testing.T) {
+	_, d := newRelocateDirs(t)
+	want := seedRelocateReplica(t, d, "", true)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	got, err := startRelocated(t, h, "")
+	if err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	assertValues(t, got, want)
+}
+
+// TestStartShard_OldReleaseSplitTreesRefusedAndRepaired: a bootstrap record
+// naming DataDir B with the snapshot still under A (what an older release
+// left after a restart under another DataDir) is refused; copying the
+// snapshot into B and calling RelocateReplica repairs it.
+func TestStartShard_OldReleaseSplitTreesRefusedAndRepaired(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	want := seedRelocateReplica(t, d, dirA, true)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	ss, err := h.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil {
+		t.Fatalf("GetSnapshot: %v", err)
+	}
+	if err := h.logdb.RelocateNode(relocateShard, relocateReplica, dirB, ss.Filepath); err != nil {
+		t.Fatalf("split the records: %v", err)
+	}
+	if err := os.MkdirAll(dirB, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	_, err = startRelocated(t, h, dirB)
+	assertSnapshotOutside(t, err)
+	copyTree(t, dirA, dirB)
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	if err != nil || !res.Changed {
+		t.Fatalf("RelocateReplica = %+v, %v; want changed", res, err)
+	}
+	got, err := startRelocated(t, h, dirB)
+	if err != nil {
+		t.Fatalf("StartShard after the repair: %v", err)
+	}
+	assertValues(t, got, want)
+}
+
+// TestRelocate_EncryptedSnapshot: on an encrypted host a replica copied from
+// DataDir A to B relocates and starts on B with every value; the check reads
+// only the sealed artifact's frame, never its plaintext.
+func TestRelocate_EncryptedSnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	barrier, strategy := newRekeyRunbookBarrier(ctx, t, "relocate-encrypted")
+	root, d := newRelocateDirs(t)
+	d.barrier = barrier
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	want := seedRelocateReplica(t, d, dirA, true)
+	unsealRekeyRunbookBarrier(ctx, t, barrier, strategy)
+	copyTree(t, dirA, dirB)
+
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	if err != nil || !res.Changed || !strings.HasPrefix(res.SnapshotPath, dirB) {
+		t.Fatalf("RelocateReplica = %+v, %v; want a change into %s", res, err, dirB)
+	}
+	got, err := startRelocated(t, h, dirB)
+	if err != nil {
+		t.Fatalf("StartShard on B: %v", err)
+	}
+	assertValues(t, got, want)
+}
+
+// TestStartShard_ImportedSnapshotStarts: a snapshot imported into a stopped
+// replica lands in the tree its record names, so the replica starts with the
+// imported state and RelocateReplica has nothing to change.
+func TestStartShard_ImportedSnapshotStarts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	root, d := newRelocateDirs(t)
+	dirA := filepath.Join(root, "a")
+	seedRelocateReplica(t, d, dirA, true)
+
+	// A second host with the same shard writes more values and exports them.
+	src := relocateDirs{wal: filepath.Join(root, "src-wal"), node: filepath.Join(root, "src-node")}
+	sh := newRelocateHost(t, src)
+	members := map[uint64]string{relocateReplica: "127.0.0.1:5000"}
+	if err := sh.StartShard(members, false, relocateCreate(), relocateShardConfig("")); err != nil {
+		mustCloseHost(t, sh)
+		t.Fatalf("StartShard source: %v", err)
+	}
+	waitForLeader(t, sh, relocateShard)
+	var want []string
+	for i := range 12 {
+		v := fmt.Sprintf("imported-%02d", i)
+		if _, err := sh.SyncPropose(ctx, relocateShard, []byte(v)); err != nil {
+			mustCloseHost(t, sh)
+			t.Fatalf("SyncPropose %q: %v", v, err)
+		}
+		want = append(want, v)
+	}
+	if _, err := sh.SyncRequestSnapshot(ctx, relocateShard,
+		SnapshotOption{CompactionOverhead: 0, OverrideCompactionOverhead: true}); err != nil {
+		mustCloseHost(t, sh)
+		t.Fatalf("SyncRequestSnapshot source: %v", err)
+	}
+	var artifact bytes.Buffer
+	if err := sh.ExportSnapshot(ctx, relocateShard, &artifact); err != nil {
+		mustCloseHost(t, sh)
+		t.Fatalf("ExportSnapshot: %v", err)
+	}
+	mustCloseHost(t, sh)
+
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	if err := h.ImportSnapshot(ctx, relocateShard, &artifact); err != nil {
+		t.Fatalf("ImportSnapshot: %v", err)
+	}
+	if res, err := h.RelocateReplica(relocateShard, relocateReplica, dirA); err != nil || res.Changed {
+		t.Fatalf("RelocateReplica after the import = %+v, %v; want unchanged", res, err)
+	}
+	got, err := startRelocated(t, h, dirA)
+	if err != nil {
+		t.Fatalf("StartShard after the import: %v", err)
+	}
+	assertValues(t, got, want)
+}
+
+// TestStartShard_UnknownLayoutOutsideRefused: a snapshot record whose path is
+// in no layout this release writes (the replica directory is not
+// shard-N/replica-M under a snapshots tree) and lies outside the shard's
+// snapshot tree is refused at start. RelocateReplica leaves it alone for the
+// same DataDir and refuses another.
+func TestStartShard_UnknownLayoutOutsideRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	recordUnknownLayout(t, d, dirA, filepath.Join(root, "elsewhere"))
+	if err := os.MkdirAll(dirB, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	if res, err := h.RelocateReplica(relocateShard, relocateReplica, dirA); err != nil || res.Changed {
+		t.Fatalf("RelocateReplica with the recorded DataDir = %+v, %v; want unchanged", res, err)
+	}
+	if _, err := h.RelocateReplica(relocateShard, relocateReplica, dirB); err == nil {
+		t.Fatal("RelocateReplica of an unknown layout to another DataDir succeeded")
+	}
+	_, err := startRelocated(t, h, dirA)
+	assertSnapshotOutside(t, err)
+}
+
+// TestStartShard_UnknownLayoutInsideStarts: a snapshot record in no layout
+// this release writes, but inside the shard's snapshot tree under the
+// configured DataDir, is contained, and the replica starts from it.
+func TestStartShard_UnknownLayoutInsideStarts(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA := filepath.Join(root, "a")
+	want := seedRelocateReplica(t, d, dirA, true)
+	recordUnknownLayout(t, d, dirA,
+		filepath.Join(shardSnapshotBaseDir(d.node, dirA, relocateShard), "elsewhere"))
+
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	got, err := startRelocated(t, h, dirA)
+	if err != nil {
+		t.Fatalf("StartShard with a contained unknown layout: %v", err)
+	}
+	assertValues(t, got, want)
+}
+
+// recordUnknownLayout copies the seeded replica's snapshot directory to holder,
+// records the copy's path, which is in no layout this release writes, and
+// removes the original replica snapshot directory.
+func recordUnknownLayout(t *testing.T, d relocateDirs, dataDir, holder string) {
+	t.Helper()
+	db, err := waldb.Open(d.wal)
+	if err != nil {
+		t.Fatalf("open log: %v", err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	ss, err := db.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil {
+		t.Fatalf("GetSnapshot: %v", err)
+	}
+	replicaDir, inLayout := replicaSnapshotDirFromRecord(ss.Filepath, relocateShard, relocateReplica)
+	if !inLayout {
+		t.Fatalf("seeded snapshot %s is not in the layout", ss.Filepath)
+	}
+	rel, err := filepath.Rel(replicaDir, ss.Filepath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyTree(t, replicaDir, holder)
+	unknown := filepath.Join(holder, rel)
+	if _, ok := replicaSnapshotDirFromRecord(unknown, relocateShard, relocateReplica); ok {
+		t.Fatalf("%s is in a known layout", unknown)
+	}
+	if err := db.RelocateNode(relocateShard, relocateReplica, dataDir, unknown); err != nil {
+		t.Fatalf("RelocateNode: %v", err)
+	}
+	if err := os.RemoveAll(replicaDir); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRelocate_StoppingShardRefused: a replica that is still closing is
+// refused with *ShardNotStoppedError and changes no record; once it has
+// left, the same call goes through.
+func TestRelocate_StoppingShardRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+
+	h.closingShards.Store(relocateShard, &nodeState{replicaID: relocateReplica})
+	_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	h.closingShards.Delete(relocateShard)
+	var ns *ShardNotStoppedError
+	if !errors.As(err, &ns) {
+		t.Fatalf("RelocateReplica while closing = %v, want *ShardNotStoppedError", err)
+	}
+	if bs, ok, gerr := h.logdb.GetBootstrap(relocateShard, relocateReplica); gerr != nil || !ok || bs.DataDir != dirA {
+		t.Fatalf("bootstrap after the refusal = %+v, %v, %v; want DataDir %s", bs, ok, gerr, dirA)
+	}
+	if res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB); err != nil || !res.Changed {
+		t.Fatalf("RelocateReplica after the replica left = %+v, %v; want changed", res, err)
+	}
+}
+
+// TestStartShard_NoSnapshotStarts: a replica that never took a snapshot has
+// no recorded path to compare, so a host whose NodeHostDir moved starts it
+// without RelocateReplica and replays every value from the log.
+func TestStartShard_NoSnapshotStarts(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	want := seedRelocateReplica(t, d, "", false)
+	moved := relocateDirs{wal: d.wal, node: filepath.Join(root, "node.moved")}
+	if err := os.Rename(d.node, moved.node); err != nil {
+		t.Fatal(err)
+	}
+	h := newRelocateHost(t, moved)
+	defer mustCloseHost(t, h)
+	got, err := startRelocated(t, h, "")
+	if err != nil {
+		t.Fatalf("StartShard on the moved host: %v", err)
+	}
+	assertValues(t, got, want)
+}

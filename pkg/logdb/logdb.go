@@ -160,6 +160,25 @@ type LogDB interface {
 	// The bool return value indicates whether bootstrap info was found.
 	GetBootstrap(shardID uint64, replicaID uint64) (Bootstrap, bool, error)
 
+	// RelocateNode records that a stopped node continues under another data
+	// directory: it replaces the DataDir of the node's bootstrap record and
+	// the Filepath of its snapshot record, both at once. Durable backends
+	// write it as one record, so after a crash either both fields hold their
+	// old values or both hold the new ones. dataDir "" is a stated value, as
+	// in SaveBootstrap. Nothing else changes: not the addresses, the hard
+	// state, the log or the snapshot's index.
+	//
+	// A node with a snapshot record naming a file and no bootstrap record
+	// (one that joined before joins were recorded) has only its snapshot
+	// Filepath replaced, and no bootstrap record is created.
+	//
+	// It returns ErrNoBootstrap when the node has neither a bootstrap record
+	// nor a snapshot record naming a file, ErrRelocateSnapshotPath when snapshotPath is "" for a node whose
+	// snapshot record names a file or is not "" for a node with none, and
+	// ErrReplicaRetired for a node RemoveNodeData removed. The caller makes
+	// sure the node is not running.
+	RelocateNode(shardID uint64, replicaID uint64, dataDir string, snapshotPath string) error
+
 	// Close closes the LogDB and releases resources.
 	Close() error
 }
