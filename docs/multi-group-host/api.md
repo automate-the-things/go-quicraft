@@ -1227,7 +1227,9 @@ its `Config.DataDir` (or `NodeHostDir`) selects with
 replica started under another `DataDir` than its bootstrap record states. Both
 errors name `RelocateReplica`, and both refusals come before anything is read
 from either directory. The same directory reached through a symbolic link or a
-bind mount is not a move and starts.
+bind mount is not a move and starts. A recorded snapshot path in no layout this
+release writes starts only when it lies inside the shard's snapshot tree under
+that `DataDir` (or `NodeHostDir`); elsewhere it is refused the same way.
 
 **Errors:** `ErrClosed`; `ErrInvalidOperation` for a host without a LogDB;
 `*ShardNotStoppedError` while the replica is loaded or still stopping;

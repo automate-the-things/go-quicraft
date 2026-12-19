@@ -109,7 +109,8 @@ func (e *SnapshotOutsideDataDirError) Is(target error) bool {
 // the snapshot record of a replica with a bootstrap record lies in another
 // replica snapshot directory than dataDir selects. It accepts the same text,
 // the same directory on disk under two names, and a recorded path in no
-// layout this host creates (as before). It looks up the identity of both
+// layout this host creates that lies inside the shard's snapshot tree; a
+// recorded path in no layout outside that tree is refused. It looks up the identity of both
 // directories and opens no file in either.
 func (h *Host) refuseSnapshotOutsideDataDir(shardID, replicaID uint64, dataDir string) error {
 	ss, err := h.logdb.GetSnapshot(shardID, replicaID)
@@ -119,12 +120,24 @@ func (h *Host) refuseSnapshotOutsideDataDir(shardID, replicaID uint64, dataDir s
 	if err != nil {
 		return err
 	}
+	baseDir := shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID)
 	recordedDir, inLayout := replicaSnapshotDirFromRecord(ss.Filepath, shardID, replicaID)
 	if !inLayout {
-		return nil
+		// A path in no layout this release writes is accepted only inside
+		// the shard's snapshot tree; anything else lies outside the
+		// configured directory as far as this host can tell.
+		recorded := filepath.Clean(ss.Filepath)
+		if ss.Filepath == "" || pathWithin(recorded, filepath.Clean(baseDir)) {
+			return nil
+		}
+		return &SnapshotOutsideDataDirError{
+			ShardID:       shardID,
+			ReplicaID:     replicaID,
+			RecordedDir:   recorded,
+			ConfiguredDir: baseDir,
+		}
 	}
-	configuredDir := engine.ReplicaSnapshotDir(
-		shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID), shardID, replicaID)
+	configuredDir := engine.ReplicaSnapshotDir(baseDir, shardID, replicaID)
 	if recordedDir == configuredDir {
 		return nil
 	}
