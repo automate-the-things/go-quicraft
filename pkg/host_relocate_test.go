@@ -483,6 +483,51 @@ func TestRelocate_DamagedSnapshotRefused(t *testing.T) {
 	}
 }
 
+
+// TestRelocate_OtherSnapshotSameIndexAndSizeRefused: a destination whose
+// snapshot is internally consistent and has the recorded index and size but
+// another term (a reused directory from an earlier deployment) does not hold
+// the recorded snapshot: the call is refused as stale and changes no record.
+func TestRelocate_OtherSnapshotSameIndexAndSizeRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+	var metaFile string
+	_ = filepath.WalkDir(dirB, func(p string, e fs.DirEntry, _ error) error {
+		if e != nil && e.Name() == "snapshot.meta" {
+			metaFile = p
+		}
+		return nil
+	})
+	data, err := os.ReadFile(metaFile)
+	if err != nil {
+		t.Fatalf("read %s: %v", metaFile, err)
+	}
+	meta, err := engine.ParseSnapshotMeta(data)
+	if err != nil {
+		t.Fatalf("parse %s: %v", metaFile, err)
+	}
+	meta.Term += 7
+	if err := os.WriteFile(metaFile, engine.MarshalSnapshotMeta(meta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.VerifySnapshotArtifact(filepath.Dir(metaFile), filepath.Join(filepath.Dir(metaFile), "snapshot.dat")); err != nil {
+		t.Fatalf("the substituted snapshot must stay internally consistent: %v", err)
+	}
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	_, err = h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, ErrRelocateStale) {
+		t.Fatalf("RelocateReplica to another snapshot of the same index = %v, want a stale *RelocateReplicaError", err)
+	}
+	bs, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+	if err != nil || !ok || bs.DataDir != dirA {
+		t.Fatalf("bootstrap after the refusal = %+v, %v, %v; want DataDir %s", bs, ok, err, dirA)
+	}
+}
+
 // TestRelocate_RunningShardRefused: a loaded replica is refused.
 func TestRelocate_RunningShardRefused(t *testing.T) {
 	_, d := newRelocateDirs(t)
