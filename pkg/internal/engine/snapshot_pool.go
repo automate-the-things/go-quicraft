@@ -3255,6 +3255,8 @@ func (p *snapshotPool) carryBootstrapForward(shardID, replicaID uint64) {
 // so there is no smaller scope to fall back to — suppression is host-wide by
 // construction, not by conservatism.
 func (p *snapshotPool) purgeOldEpochs(_ string, shardID, replicaID uint64) {
+	p.purgeMu.Lock()
+	defer p.purgeMu.Unlock()
 	if p.shardBarriers == nil {
 		// Original global single-barrier path, unchanged.
 		if p.barrier == nil || p.barrier.IsSealed() {

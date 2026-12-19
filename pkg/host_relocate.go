@@ -207,6 +207,13 @@ func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (Reloc
 		return RelocateResult{}, ErrImportInProgress
 	}
 	defer releaseImportLock()
+	// An epoch purge in progress may have captured this replica at its old
+	// directory; it ends before the record moves, and no purge starts until
+	// the call returns, when a scan reads the new path from the LogDB.
+	if h.engine != nil {
+		release := h.engine.HoldSnapshotPurge()
+		defer release()
+	}
 	if err := h.checkRelocateArguments(shardID, replicaID, dataDir); err != nil {
 		return RelocateResult{}, err
 	}
