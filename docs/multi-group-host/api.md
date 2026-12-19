@@ -1199,8 +1199,10 @@ size) and against the original, flushes it, its directories and every new
 directory above `dataDir` to disk, and then rewrites the bootstrap
 `DataDir` and the snapshot path in one atomic log record. It copies, moves and
 deletes nothing, apart from plaintext scratch files a crashed decrypt left in
-the old tree. Remove the old directory only once the replica has started
-from the new one and caught up. A `dataDir` (or, for `""`, a `NodeHostDir`)
+the old tree. Remove the old directory only once every replica whose
+records name it has been relocated, started from its new place and caught
+up: a `NodeHostDir` holds the snapshots of every shard without a `DataDir`,
+and each of their relocations needs its original. A `dataDir` (or, for `""`, a `NodeHostDir`)
 inside the old one, or containing it, is refused with `ErrInvalidOperation`:
 removing the original would remove the copy.
 

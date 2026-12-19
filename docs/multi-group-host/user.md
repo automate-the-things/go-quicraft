@@ -587,7 +587,11 @@ to another disk, or a whole host to another `NodeHostDir`:
    checks the copied snapshot against the original, flushes it, and switches
    the records in one write; it copies and deletes nothing.
 4. Start the replica with the new `Config.DataDir`. Delete the original only
-   once the replica has started and caught up with the shard.
+   once every replica whose records name it has been relocated, started and
+   caught up with its shard. A `NodeHostDir` holds the snapshots of every
+   shard without a `DataDir`, and `RelocateReplica` checks each copy against
+   its original, so a shared directory deleted after the first replica moves
+   leaves the others unable to relocate.
 
 The call returns `Changed: false` when the records already name that place, so
 it is safe to make before every start. If it returns an error matching
