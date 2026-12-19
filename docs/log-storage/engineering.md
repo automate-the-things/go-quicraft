@@ -414,6 +414,8 @@ Each logical record starts with a one-byte payload type.
 | `0x0c` | unallocated | retired | a policy tail without the committed `WireVersion` |
 | `0x0d` | `payloadTypeState` | current | hard state, 48 bytes |
 | `0x0e` | `payloadTypeSnapshot` | current | snapshot metadata, policy tail with the committed `WireVersion` |
+| `0x0f` | unallocated | reserved | the log hold of row `lost-log-replica` (#1463) |
+| `0x10` | `payloadTypeRelocate` | current | relocation: a stopped node's new `DataDir` and snapshot path |
 
 **The rule for changing a layout.** A record layout is never changed under an
 existing payload type. The new layout takes the next free byte, and the old byte
@@ -520,6 +522,29 @@ bytes after `DataDir`. `DataDirLen` is bounded at 4096
 ```
 [ShardID:8][ReplicaID:8][CompactedTo:8]   = 24 bytes
 ```
+
+**Relocation** (`0x10`), written by `RelocateNode`:
+
+```
+[ShardID:8][ReplicaID:8][SnapshotIndex:8]
+[DataDirLen:4][DataDir:N][SnapshotPathLen:4][SnapshotPath:N]   base 32 bytes (relocateRecordBaseSize)
+```
+
+One record replaces the `DataDir` of the node's bootstrap record and the
+`Filepath` of its snapshot record, so a crash leaves either both old values or
+both new ones. `DataDir` "" is a stated value, as in a bootstrap record.
+`SnapshotIndex` is the index of the snapshot record the relocation changes, 0
+when the node had none; then `SnapshotPath` must be empty. Both lengths are
+bounded at 4096 (`maxRelocatePathLen`). A short record, a length past its end,
+trailing bytes, or a path with index 0 is `ErrTruncatedRelocateRecord`.
+
+Replay applies the record only when the node has a bootstrap record and its
+snapshot record is the one at `SnapshotIndex`; later bootstrap and snapshot
+records win as usual. Its segment stays pinned until a later bootstrap record
+and, when it changed a snapshot path, a later snapshot record have both been
+written. A record replay could not apply, and that no later records replace, is
+refused at the open with `ErrRelocateRecordUnresolved` (wrapped in a
+`RelocateError` naming the node), unless the node is retired.
 
 ## Write path
 
@@ -956,6 +981,9 @@ configured, then dispatched by payload type:
 - entries go into the index and entry map; a batch that starts at an existing
   index is a leader overwrite, and the superseded suffix is removed from both;
 - state, snapshot and bootstrap records replace earlier ones, last writer wins;
+- a relocation record rewrites the bootstrap's `DataDir` and the matching
+  snapshot's path; one that matches no earlier record is held unresolved until
+  a later bootstrap or snapshot record replaces it;
 - compaction markers prune the index and entry map;
 - every record re-establishes its segment pin and epoch-floor contribution.
 
