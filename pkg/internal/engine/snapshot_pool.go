@@ -177,8 +177,9 @@ type snapshotPool struct {
 	// loaded replicas and their snapshot directories up front; a replica that
 	// moves while the scan runs would be read at a directory that may be gone.
 	// It is a one-slot semaphore rather than a mutex so that a wait for it
-	// can end with its caller's context or stopC (holdPurge): a holder whose
-	// barrier provider blocks until shutdown must not stall Close.
+	// can end with its caller's context, the pool's stopC or the saving
+	// node's stopC (holdPurge): a holder whose barrier provider blocks must
+	// not stall Close, nor the unload of another shard's node.
 	purgeSem chan struct{}
 
 	workers int
@@ -2014,7 +2015,7 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 	// Purge old barrier epoch DEKs after compaction and GC. This ensures
 	// key material for epochs no longer referenced by any retained
 	// snapshot or WAL segment is zeroed from memory.
-	p.purgeOldEpochs(node.SnapshotDir(), req.shardID, req.replicaID)
+	p.purgeOldEpochsUntil(node.StopC(), req.shardID, req.replicaID)
 
 	return snapshotIndex, compaction, nil
 }
@@ -3259,9 +3260,21 @@ func (p *snapshotPool) carryBootstrapForward(shardID, replicaID uint64) {
 // so there is no smaller scope to fall back to — suppression is host-wide by
 // construction, not by conservatism.
 func (p *snapshotPool) purgeOldEpochs(_ string, shardID, replicaID uint64) {
-	// The pool stopping ends the wait: a purge skipped is safe (the next
-	// save after a restart purges), a wait that outlives engine.Stop is not.
-	if !p.holdPurge(p.stopC) {
+	p.purgeOldEpochsUntil(nil, shardID, replicaID)
+}
+
+// purgeOldEpochsUntil is purgeOldEpochs for a caller that holds a node's
+// write lease: its wait for the purge lock also ends when nodeStop closes
+// (plan 1706, R3). A save purges under its node's write lease, which
+// UnloadNode waits out after closing the node's stopC; another shard's purge
+// whose barrier provider blocks holds the lock meanwhile, so a wait that
+// observed only the pool's stopC would keep this unrelated node from
+// stopping. A nil nodeStop never closes.
+func (p *snapshotPool) purgeOldEpochsUntil(nodeStop <-chan struct{}, shardID, replicaID uint64) {
+	// The pool or the node stopping ends the wait: a purge skipped is safe
+	// (the next save purges), a wait that outlives engine.Stop or the
+	// node's unload is not.
+	if !p.holdPurge(p.stopC, nodeStop) {
 		return
 	}
 	defer p.releasePurge()
@@ -3292,10 +3305,10 @@ func (p *snapshotPool) purgeOldEpochs(_ string, shardID, replicaID uint64) {
 }
 
 // holdPurge takes the purge lock (purgeSem), or gives up and returns false,
-// holding nothing, when done closes while it waits. A free lock is taken
-// whatever done says: only a wait ends with it, and the purge under the lock
-// honours its own cancellation.
-func (p *snapshotPool) holdPurge(done <-chan struct{}) bool {
+// holding nothing, when done or stop closes while it waits; a nil channel
+// never ends the wait. A free lock is taken whatever they say: only a wait
+// ends with them, and the purge under the lock honours its own cancellation.
+func (p *snapshotPool) holdPurge(done, stop <-chan struct{}) bool {
 	select {
 	case p.purgeSem <- struct{}{}:
 		return true
@@ -3305,6 +3318,8 @@ func (p *snapshotPool) holdPurge(done <-chan struct{}) bool {
 	case p.purgeSem <- struct{}{}:
 		return true
 	case <-done:
+		return false
+	case <-stop:
 		return false
 	}
 }

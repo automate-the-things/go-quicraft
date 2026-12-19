@@ -2272,6 +2272,62 @@ func TestSnapshotPool_PurgeWaitEndsAtStop(t *testing.T) {
 	}
 }
 
+// TestSnapshotPool_HeldPurgeLockDoesNotBlockUnloadOfAnotherShard pins plan
+// 1706, R3: a save purges under its node's write lease, and another shard's
+// purge whose barrier provider blocks holds the purge lock meanwhile (here the
+// lock is held for it). Unloading the saving node closes its stopC and waits
+// out its write leases; the save's wait for the lock must end there, so the
+// unload finishes while the lock is still held.
+func TestSnapshotPool_HeldPurgeLockDoesNotBlockUnloadOfAnotherShard(t *testing.T) {
+	stopC := make(chan struct{})
+	t.Cleanup(func() { close(stopC) })
+	ldb := newSnapshotTestLogDB()
+	p := newSnapshotPool(2, ldb, nil, nil, nil, stopC, nil)
+	var wg sync.WaitGroup
+	p.start(&wg)
+	e := &Engine{snapshots: p}
+
+	// The lock is held as a purge of shard 20 holds it while its barrier
+	// provider blocks.
+	release, err := e.HoldSnapshotPurge(context.Background())
+	if err != nil {
+		t.Fatalf("HoldSnapshotPurge: %v", err)
+	}
+	defer release()
+
+	cfg := config.Config{ShardID: 10, ReplicaID: 1, CompactionOverhead: 50}
+	node := NewNode(nil, nil, nil, cfg, newSnapshotTestSnapshotter(100), t.TempDir(), nil)
+	if err := p.requestSnapshot(snapshotRequest{shardID: 10, replicaID: 1, node: node, save: true}); err != nil {
+		t.Fatalf("requestSnapshot: %v", err)
+	}
+	// The save records its snapshot under the write lease it holds through
+	// the purge, so once the record exists the lease is held until the purge
+	// wait ends.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, gErr := ldb.GetSnapshot(10, 1); gErr == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the save never recorded its snapshot")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	unloaded := make(chan struct{})
+	go func() {
+		node.Stop()
+		node.awaitWriteLeases()
+		close(unloaded)
+	}()
+	select {
+	case <-unloaded:
+	case <-time.After(5 * time.Second):
+		release()
+		t.Fatal("unloading shard 10 waited for the purge lock another shard holds")
+	}
+}
+
 // TestSnapshotPool_GlobalSafePurgeFloor_NilEnumerator verifies the fail-safe
 // contract: with no node enumerator the floor is unknown and ok is false,
 // so callers must not purge.
