@@ -731,3 +731,22 @@ func TestRelocate_StoppingShardRefused(t *testing.T) {
 		t.Fatalf("RelocateReplica after the replica left = %+v, %v; want changed", res, err)
 	}
 }
+
+// TestStartShard_NoSnapshotStarts: a replica that never took a snapshot has
+// no recorded path to compare, so a host whose NodeHostDir moved starts it
+// without RelocateReplica and replays every value from the log.
+func TestStartShard_NoSnapshotStarts(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	want := seedRelocateReplica(t, d, "", false)
+	moved := relocateDirs{wal: d.wal, node: filepath.Join(root, "node.moved")}
+	if err := os.Rename(d.node, moved.node); err != nil {
+		t.Fatal(err)
+	}
+	h := newRelocateHost(t, moved)
+	defer mustCloseHost(t, h)
+	got, err := startRelocated(t, h, "")
+	if err != nil {
+		t.Fatalf("StartShard on the moved host: %v", err)
+	}
+	assertValues(t, got, want)
+}

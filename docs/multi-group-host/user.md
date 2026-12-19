@@ -571,6 +571,28 @@ Never delete WAL files by hand. The WAL directory carries a format marker that i
 checked before any segment is read, and a WAL with segments but no marker is
 refused.
 
+### Move a replica's data
+
+A replica's records name the directory its snapshots live in, so a copied or
+moved directory is refused until the host is told about it. To move a replica
+to another disk, or a whole host to another `NodeHostDir`:
+
+1. Stop the replica (or the host).
+2. Copy its directory to the new place: the shard's `Config.DataDir`, or the
+   `NodeHostDir` for a shard without one. Keep the old copy for now.
+3. Call `host.RelocateReplica(shardID, replicaID, newDataDir)` with the
+   `DataDir` the replica will start with (`""` for a shard without one). It
+   checks the copied snapshot, flushes it, and switches the records in one
+   write; it copies and deletes nothing.
+4. Start the replica with the new `Config.DataDir`, then delete the old copy.
+
+The call returns `Changed: false` when the records already name that place, so
+it is safe to make before every start. If it returns an error matching
+`quicraft.ErrRelocateStale`, the copy lacks the snapshot the records name: copy
+again and retry. A start on a moved directory without the call is refused and
+reads nothing from either place. A process killed during the call leaves the
+replica starting from the old place or the new one, never from a mix.
+
 ## Back up and restore
 
 `ExportSnapshot` writes a self-checking artifact of a shard's latest snapshot,
@@ -685,7 +707,8 @@ limit, so a state machine that blocks in `Update` blocks shutdown.
 | a membership add returns `ErrMemberIdentityRequired` | use the `...WithIdentity` form |
 | an add returns `ErrRemovedMemberIdentity` | that key was removed from the shard; issue a new key |
 | an add returns `ErrDuplicateMemberAddress` or `ErrDuplicateMemberIdentity` | another active member already holds that address or key; remove it first, or use a different one |
-| `StartShard` fails with "was started with DataDir ..., refusing DataDir ..." | the replica's records place its data under another `Config.DataDir`; restart with the recorded one the error names |
+| `StartShard` fails with "was started with DataDir ..., refusing DataDir ..." | the replica's records place its data under another `Config.DataDir`; restart with the recorded one the error names, or, if you moved the data, call `RelocateReplica` first ([Move a replica's data](#move-a-replicas-data)) |
+| `StartShard` returns `*SnapshotOutsideDataDirError` | the replica's snapshot is recorded in another directory than its `DataDir` or `NodeHostDir` selects, usually after a move; call `RelocateReplica` ([Move a replica's data](#move-a-replicas-data)) |
 | `StartShard` returns `*ReplicaRetiredError` | `RemoveData` retired the ID; use a new replica ID |
 | `StartShard` returns `ErrImportInProgress` or `ErrShardNotReady` | an import, another start or a stop of the shard is running; retry |
 | `NewHost` fails opening the WAL with `ErrUnknownPayloadType` | usually an encrypted WAL opened without its barrier; otherwise data from an incompatible build: after an upgrade across a wipe boundary, wipe and restore the whole cluster ([Compatibility and upgrades](../compatibility/user.md#upgrade-path)); on a single node, replace the replica under a new replica ID ([Replace a replica whose storage is lost](#replace-a-replica-whose-storage-is-lost)) |
