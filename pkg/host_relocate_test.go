@@ -786,6 +786,57 @@ func TestRelocate_RecordedSnapshotGoneRefused(t *testing.T) {
 	}
 }
 
+// TestRelocate_OtherEpochRefused: a copy whose snapshot.dat matches the
+// original but whose snapshot.meta names another encryption epoch is refused
+// as stale and changes no record. The purge floor trusts that epoch, so
+// accepting it could retire the key the snapshot needs.
+func TestRelocate_OtherEpochRefused(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	barrier, strategy := newRekeyRunbookBarrier(ctx, t, "relocate-other-epoch")
+	root, d := newRelocateDirs(t)
+	d.barrier = barrier
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	want := seedRelocateReplica(t, d, dirA, true)
+	unsealRekeyRunbookBarrier(ctx, t, barrier, strategy)
+	copyTree(t, dirA, dirB)
+	dataFile := findNamed(t, dirB, "snapshot.dat")
+	metaFile := filepath.Join(filepath.Dir(dataFile), "snapshot.meta")
+	raw, err := os.ReadFile(metaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := engine.ParseSnapshotMeta(raw)
+	if err != nil {
+		t.Fatalf("parse %s: %v", metaFile, err)
+	}
+	if !meta.EpochRecorded || meta.Epoch == 0 {
+		t.Fatalf("seeded snapshot.meta = %+v, want an encrypted snapshot with a recorded epoch", meta)
+	}
+	meta.Epoch++
+	if err := os.WriteFile(metaFile, engine.MarshalSnapshotMeta(meta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.VerifySnapshotArtifact(filepath.Dir(dataFile), dataFile); err != nil {
+		t.Fatalf("the altered snapshot must stay internally consistent: %v", err)
+	}
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	_, err = h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, ErrRelocateStale) {
+		t.Fatalf("RelocateReplica of a copy naming another epoch = %v, want a stale *RelocateReplicaError", err)
+	}
+	if bs, ok, gerr := h.logdb.GetBootstrap(relocateShard, relocateReplica); gerr != nil || !ok || bs.DataDir != dirA {
+		t.Fatalf("bootstrap after the refusal = %+v, %v, %v; want DataDir %s", bs, ok, gerr, dirA)
+	}
+	got, err := startRelocated(t, h, dirA)
+	if err != nil {
+		t.Fatalf("StartShard on A after the refusal: %v", err)
+	}
+	assertValues(t, got, want)
+}
+
 // TestRelocate_WaitsForEpochPurge: a purge scan captures each loaded
 // replica's snapshot directory before it reads it. RelocateReplica waits for a
 // purge in progress, so the scan ends while the old directory still exists
