@@ -628,6 +628,64 @@ func TestDecodesPrevious(t *testing.T) {
 	checkOld(t, b)
 }
 `
+	// aliasHandsTOffReadsKept decodes the kept bytes in a test that hands a
+	// local alias of its t to another package's function, which starts a
+	// subtest that skips: the test is not a leaf.
+	aliasHandsTOffReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	tt := t
+	extharness.Start(tt, b)
+}
+`
+	// internalShadowsExternal is a test of the internal package with the
+	// name of the external package's decoding test and a passing subtest
+	// "old": both are compiled into one test binary, the internal one runs
+	// first, so it is reported as TestDecodesPrevious/old and the decoding
+	// one as TestDecodesPrevious#01/old.
+	internalShadowsExternal = `package proto
+
+import "testing"
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {})
+}
+`
+	// externalSkipsKept decodes the kept bytes in the external test package
+	// in a subtest that skips.
+	externalSkipsKept = `package proto_test
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := proto.Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+`
 	// localMethodReadsKept decodes the kept bytes in a test that hands its t
 	// to a method of a type the package declares, whose receiver is read
 	// from the source: the method starts no subtest, so the test is a leaf.
@@ -1184,6 +1242,8 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, sameNameMethodReadsKept},
 		{"kept copy decoded beside a local helper handing t to another package is refused",
 			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, helperHandsTOffReadsKept},
+		{"kept copy decoded beside a local alias of t handed to another package is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, aliasHandsTOffReadsKept},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := released(t)
@@ -1248,6 +1308,10 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}},
 		{"decode subtest a helper starts skipped under a parent that names the kept copy fails", func(r *diskGateRepo) {
 			r.write("pkg/proto/golden_previous_test.go", helperSubtestSkipsKept)
+		}},
+		{"external decode subtest skipped behind a passing internal subtest of the same name fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", externalSkipsKept)
+			r.write("pkg/proto/shadow_internal_test.go", internalShadowsExternal)
 		}},
 		{"kept copy rewritten fails", func(r *diskGateRepo) {
 			r.write(diskGateKept, "new bytes\x00\x09")
