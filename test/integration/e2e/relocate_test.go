@@ -125,7 +125,7 @@ func (w *relocWriter) finish() map[string]string {
 	return out
 }
 
-// relocateNode stops node idx, moves its NodeHostDir to dst, and brings it
+// relocateNode stops node idx, copies its NodeHostDir to dst, and brings it
 // back on the same address with NodeHostDir dst. Before the call the start is
 // refused and names RelocateReplica; after it the replica starts from dst.
 // It returns the call's result.
@@ -151,8 +151,15 @@ func relocateNode(t *testing.T, cluster *testCluster, idx int, dst string) quicr
 	addr := cluster.addrs[idx]
 	cluster.hostsMu.RUnlock()
 	src := cfg.NodeHostDir
-	if err := os.Rename(src, dst); err != nil {
-		t.Fatalf("move node[%d] NodeHostDir %s -> %s: %v", idx, src, dst, err)
+	// An independent copy: RelocateReplica compares it with the original,
+	// which stays until the relocated replica has started and caught up.
+	// A destination left by an earlier move is such an original whose
+	// replica has since caught up, so it goes first.
+	if err := os.RemoveAll(dst); err != nil {
+		t.Fatalf("clear node[%d] destination %s: %v", idx, dst, err)
+	}
+	if err := os.CopyFS(dst, os.DirFS(src)); err != nil {
+		t.Fatalf("copy node[%d] NodeHostDir %s -> %s: %v", idx, src, dst, err)
 	}
 	cfg.NodeHostDir = dst
 	// The same address the members hold for this replica.

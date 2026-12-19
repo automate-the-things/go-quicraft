@@ -15,8 +15,11 @@
 package quicraft
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -351,6 +354,9 @@ func (h *Host) applyRelocate(p *relocatePlan, result RelocateResult) (RelocateRe
 		if err := h.checkRelocatedSnapshot(p.shardID, p.replicaID, newSnapshotPath, newRoot, p.ss); err != nil {
 			return RelocateResult{}, err
 		}
+		if err := h.matchRecordedSnapshot(p, newSnapshotPath); err != nil {
+			return RelocateResult{}, err
+		}
 	}
 
 	// The switch: one record, flushed, changes both paths.
@@ -430,6 +436,51 @@ func (h *Host) checkRelocatedSnapshot(shardID, replicaID uint64, snapshotDir, ro
 		}
 	}
 	return nil
+}
+
+// matchRecordedSnapshot refuses a copy whose snapshot.dat differs from the
+// recorded one's. Coordinates, size and the copy's own stored hash cannot
+// tell two snapshots of the same index and size apart, and the log records
+// no content digest: the recorded snapshot, which the caller keeps until the
+// replica has started and caught up, is the authority. A recorded snapshot
+// that cannot be read refuses the relocation.
+func (h *Host) matchRecordedSnapshot(p *relocatePlan, newSnapshotDir string) error {
+	recordedData := filepath.Join(filepath.Clean(p.ss.Filepath), "snapshot.dat")
+	newData := filepath.Join(newSnapshotDir, "snapshot.dat")
+	want, err := h.fileDigest(recordedData)
+	if err != nil {
+		return p.refuse("read recorded snapshot", recordedData, fmt.Errorf(
+			"%w: the original directory is kept until the relocated replica has started and caught up: %w",
+			ErrInvalidOperation, err))
+	}
+	got, err := h.fileDigest(newData)
+	if err != nil {
+		return p.refuse("read relocated snapshot", newData, err)
+	}
+	if !bytes.Equal(got, want) {
+		return p.refuse("match snapshot to the recorded one", newData, fmt.Errorf(
+			"%w: its content differs from the recorded snapshot %s", ErrRelocateStale, recordedData))
+	}
+	return nil
+}
+
+// fileDigest returns the SHA-256 of the named file, read through the host's
+// snapshot filesystem.
+func (h *Host) fileDigest(name string) ([]byte, error) {
+	f, err := h.snapshotFsys().Open(name)
+	if err != nil {
+		return nil, err
+	}
+	d := sha256.New()
+	_, copyErr := io.Copy(d, f)
+	closeErr := f.Close()
+	if copyErr != nil {
+		return nil, copyErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return d.Sum(nil), nil
 }
 
 // syncFile flushes the named file through the host's snapshot filesystem.
