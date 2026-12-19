@@ -2602,25 +2602,18 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 		if netFaultEnabled && netFaultDrop(first.ShardID, first.From, first.ReplicaID) {
 			return ErrStreamClosed
 		}
-		// Copy the chunk by value so stamping DeploymentID does not mutate
-		// the caller's backing array. SendSnapshotStreaming already operates
-		// on a by-value copy via its emit callback.
-		chunk := chunks[i]
-		chunk.DeploymentID = t.cfg.DeploymentID
-		chunk.BinVer = binVer
-		chunkSz := chunk.Size()
-		chunkBuf := make([]byte, chunkSz)
-		chunkN, err := chunk.MarshalTo(chunkBuf)
+		// The chunk is copied by value (marshalSnapshotChunk) so stamping
+		// DeploymentID does not mutate the caller's backing array.
+		// SendSnapshotStreaming already operates on a by-value copy via its
+		// emit callback.
+		chunkBuf, err := t.marshalSnapshotChunk(chunks[i], binVer, nfStream)
 		if err != nil {
 			return err
-		}
-		if netFaultEnabled {
-			chunkBuf, chunkN = netFaultStampChunk(chunkBuf[:chunkN], nfStream)
 		}
 		if err := stream.SetWriteDeadline(time.Now().Add(snapshotChunkWriteDeadline)); err != nil {
 			return err
 		}
-		if err := writeFrameAt(stream, chunkBuf[:chunkN], FlagNone, frameVer); err != nil {
+		if err := writeFrameAt(stream, chunkBuf, FlagNone, frameVer); err != nil {
 			return &SnapshotChunkWriteTimeoutError{
 				ShardID:   first.ShardID,
 				ReplicaID: first.ReplicaID,
@@ -2648,6 +2641,24 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	sendOK = true
 	t.reportSnapshotSent(snapInfo, uint64(len(chunks)), snapBytes, time.Since(snapStart))
 	return nil
+}
+
+// marshalSnapshotChunk encodes one SendSnapshot chunk for the wire: the chunk
+// is taken by value and stamped with the deployment ID and the stream's binary
+// version, so the caller's backing array is never mutated, and in an
+// integration build the stream's identity is appended (netFaultStampChunk).
+func (t *QUICTransport) marshalSnapshotChunk(chunk proto.SnapshotChunk, binVer uint64, nfStream uint64) ([]byte, error) {
+	chunk.DeploymentID = t.cfg.DeploymentID
+	chunk.BinVer = binVer
+	buf := make([]byte, chunk.Size())
+	n, err := chunk.MarshalTo(buf)
+	if err != nil {
+		return nil, err
+	}
+	if netFaultEnabled {
+		buf, n = netFaultStampChunk(buf[:n], nfStream)
+	}
+	return buf[:n], nil
 }
 
 // closeSnapshotStream closes an outbound snapshot stream when its send
