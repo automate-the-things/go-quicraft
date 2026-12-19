@@ -1164,16 +1164,68 @@ restart under another: the bootstrap record then states the new `DataDir` while
 the snapshot record still points into the old tree. `RemoveData` refuses that
 replica with an error matching `ErrInvalidOperation` that names the shard,
 replica, bootstrap and snapshot directories, before anything is retired, deleted or recorded,
-rather than report success while a snapshot remains. To repair, start the
-replica under the `DataDir` its bootstrap record states (the error's
-`BootstrapDir` lies under it) and make sure a new entry has been committed and
-applied on it: for example propose a no-op or any write to the shard and wait
-for this replica to apply it. A snapshot request on a replica whose applied
-index has not advanced past its latest snapshot takes nothing and returns index
-0, so the snapshot record would still name the old tree. Then request a
-snapshot and confirm it reports an index greater than the one the old record
-held; only then stop the replica and retry `RemoveData`. Finally delete the
-error's `SnapshotDir`, which no record references any more.
+rather than report success while a snapshot remains. `StartShard` refuses the
+same replica with `*SnapshotOutsideDataDirError` and reads nothing from either
+tree. To repair, copy the replica's tree from the directory holding the error's
+`SnapshotDir` into the `DataDir` the bootstrap record states, call
+`RelocateReplica` with that `DataDir`, and start the replica; `RemoveData` then
+removes the one tree the records name. No record references the old tree any
+more, so it can be deleted.
+
+### Relocating a replica
+
+```go
+func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (RelocateResult, error)
+
+type RelocateResult struct {
+	Changed              bool   // false: the records already named dataDir; nothing was written
+	PreviousDataDir      string // the bootstrap record's DataDir before the call
+	PreviousSnapshotPath string // the snapshot record's path before the call ("" without one)
+	SnapshotPath         string // the snapshot record's path after the call
+}
+```
+
+Records that a stopped replica's data now lives under `dataDir`, after the
+operator has copied or moved it there. `dataDir` is the shard `Config.DataDir`
+the replica will start with; `""` selects the snapshot tree under the host's
+`NodeHostDir`, which is how a replica of a host whose `NodeHostDir` moved is
+repaired. The call finds the snapshot the record names at the same place under
+`dataDir`, checks it as `StartShard` would (artifact checksum and recorded
+size), flushes it and its directories to disk, and then rewrites the bootstrap
+`DataDir` and the snapshot path in one atomic log record. It copies, moves and
+deletes nothing, apart from plaintext scratch files a crashed decrypt left in
+the old tree; remove the old directory once the replica has started from the
+new one.
+
+The call is idempotent: when the records already name `dataDir` and the same
+replica directory it returns `Changed: false` and writes nothing, so a
+deployment can make it before every start. A replica without a bootstrap record
+is unchanged too, and so is a snapshot path in no layout this release writes
+when `dataDir` equals the recorded `DataDir`. A process killed during the call
+leaves either the old records or the new ones: the replica starts from the
+directory the records name and `StartShard` refuses the other.
+
+`StartShard` refuses a replica whose recorded snapshot lies in another tree than
+its `Config.DataDir` (or `NodeHostDir`) selects with
+`*SnapshotOutsideDataDirError`, which matches `ErrInvalidOperation`, and a
+replica started under another `DataDir` than its bootstrap record states. Both
+errors name `RelocateReplica`, and both refusals come before anything is read
+from either directory. The same directory reached through a symbolic link or a
+bind mount is not a move and starts.
+
+**Errors:** `ErrClosed`; `ErrInvalidOperation` for a host without a LogDB;
+`*ShardNotStoppedError` while the replica is loaded or still stopping;
+`ErrShardNotReady` while a `StartShard` for the shard is in progress;
+`ErrImportInProgress` while an `ImportSnapshot` runs; `*ReplicaRetiredError`
+for a replica `RemoveData` retired; LogDB errors; and `*RelocateReplicaError`,
+which names the step and path and wraps the cause. It matches
+`ErrInvalidOperation` for a pending `RemoveData`, a relative `dataDir`, a
+`dataDir` that is not a directory, old and new trees nested in each other, or a
+snapshot path in no known layout moved to another `DataDir`. It matches
+`ErrRelocateStale` when the recorded snapshot is not under `dataDir` (copy the
+directory again and retry); otherwise it wraps the error of the integrity check,
+the flush, or a `Stat` (for example `fs.ErrNotExist` for a missing `dataDir`).
+No refusal changes any record.
 
 ### Replica management
 
