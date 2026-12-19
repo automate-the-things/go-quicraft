@@ -1834,7 +1834,7 @@ func TestSnapshotPool_PurgeOldEpochs_NoBarrier(t *testing.T) {
 	p := newSnapshotPool(2, nil, nil, nil, nil, stopC, nil)
 
 	// Should not panic when barrier is nil.
-	p.purgeOldEpochs(tmpDir, 1, 1)
+	p.purgeOldEpochs(tmpDir, 1)
 }
 
 func TestSnapshotPool_PurgeOldEpochs_SealedBarrier(t *testing.T) {
@@ -1845,7 +1845,7 @@ func TestSnapshotPool_PurgeOldEpochs_SealedBarrier(t *testing.T) {
 	p := newSnapshotPool(2, nil, barrier, nil, nil, stopC, nil)
 
 	// Should not call PurgeEpochsBefore when sealed.
-	p.purgeOldEpochs(tmpDir, 1, 1)
+	p.purgeOldEpochs(tmpDir, 1)
 	if barrier.PurgeCallCount() != 0 {
 		t.Fatalf("expected 0 purge calls, got %d", barrier.PurgeCallCount())
 	}
@@ -1938,7 +1938,7 @@ func TestSnapshotPool_PurgeOldEpochs_Floor(t *testing.T) {
 				}
 			}
 
-			p.purgeOldEpochs(tmpDir, 1, 1)
+			p.purgeOldEpochs(tmpDir, 1)
 
 			if tc.wantFloor == 0 {
 				if n := barrier.PurgeCallCount(); n != 0 {
@@ -2018,7 +2018,7 @@ func TestSnapshotPool_PurgeOldEpochs_DurableNonEpochAwareLogDBBlocksPurge(t *tes
 					"reports an epoch floor nor declares its records non-durable")
 			}
 
-			p.purgeOldEpochs(tmpDir, 1, 1)
+			p.purgeOldEpochs(tmpDir, 1)
 			if barrier.PurgeCallCount() != 0 {
 				t.Fatalf("purge ran %d time(s); a durable non-epoch-aware LogDB must "+
 					"suppress it", barrier.PurgeCallCount())
@@ -2073,7 +2073,7 @@ func TestSnapshotPool_PurgeOldEpochs_CrossShardFloor(t *testing.T) {
 	// Trigger the purge via shard B's GC path (the higher-epoch shard).
 	// The pre-fix per-shard scan would compute floor=5 and purge epoch 2's
 	// DEK, bricking shard A's snapshot. The global floor must be 2.
-	p.purgeOldEpochs(tmpDir, 2, 1)
+	p.purgeOldEpochs(tmpDir, 2)
 
 	if barrier.PurgedBefore() != 2 {
 		t.Fatalf("purgedBefore = %d, want 2 (global cross-shard floor); "+
@@ -2111,7 +2111,7 @@ func TestSnapshotPool_PurgeOldEpochs_CrossShardWALFloor(t *testing.T) {
 		snapshotDirNode(tmpDir, 2, 1),
 	)
 
-	p.purgeOldEpochs(tmpDir, 1, 1)
+	p.purgeOldEpochs(tmpDir, 1)
 
 	if barrier.PurgedBefore() != 3 {
 		t.Fatalf("purgedBefore = %d, want 3 (global WAL floor below snapshots)", barrier.PurgedBefore())
@@ -2143,7 +2143,7 @@ func TestSnapshotPool_PurgeWaitsForHold(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() {
-		p.purgeOldEpochs(tmpDir, 1, 1)
+		p.purgeOldEpochs(tmpDir, 1)
 		close(done)
 	}()
 	select {
@@ -2253,7 +2253,7 @@ func TestSnapshotPool_PurgeWaitEndsAtStop(t *testing.T) {
 	defer release()
 	done := make(chan struct{})
 	go func() {
-		p.purgeOldEpochs(tmpDir, 1, 1)
+		p.purgeOldEpochs(tmpDir, 1)
 		close(done)
 	}()
 	select {
@@ -2342,7 +2342,7 @@ func TestSnapshotPool_GlobalSafePurgeFloor_NilEnumerator(t *testing.T) {
 	}
 
 	// And purgeOldEpochs must not call PurgeEpochsBefore.
-	p.purgeOldEpochs("", 1, 1)
+	p.purgeOldEpochs("", 1)
 	if barrier.PurgeCallCount() != 0 {
 		t.Fatalf("expected 0 purge calls with nil enumerator, got %d", barrier.PurgeCallCount())
 	}
@@ -2372,7 +2372,7 @@ func TestSnapshotPool_GlobalSafePurgeFloor_ScanError(t *testing.T) {
 	if floor, ok := p.globalSafePurgeFloor(); ok {
 		t.Fatalf("globalSafePurgeFloor on scan error = (%d, true), want (_, false)", floor)
 	}
-	p.purgeOldEpochs(tmpDir, 1, 1)
+	p.purgeOldEpochs(tmpDir, 1)
 	if barrier.PurgeCallCount() != 0 {
 		t.Fatalf("expected 0 purge calls on scan error, got %d", barrier.PurgeCallCount())
 	}

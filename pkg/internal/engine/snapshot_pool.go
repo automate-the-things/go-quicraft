@@ -3259,8 +3259,11 @@ func (p *snapshotPool) carryBootstrapForward(shardID, replicaID uint64) {
 // keep purging normally. In single-barrier mode every shard shares one keyring,
 // so there is no smaller scope to fall back to — suppression is host-wide by
 // construction, not by conservatism.
-func (p *snapshotPool) purgeOldEpochs(_ string, shardID, replicaID uint64) {
-	p.purgeOldEpochsUntil(nil, shardID, replicaID)
+//
+// It takes no replica ID: the purge depends only on the shard's barrier, and a
+// caller outside a node's save has no replica to name in the log (0).
+func (p *snapshotPool) purgeOldEpochs(_ string, shardID uint64) {
+	p.purgeOldEpochsUntil(nil, shardID, 0)
 }
 
 // purgeOldEpochsUntil is purgeOldEpochs for a caller that holds a node's
