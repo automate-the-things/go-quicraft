@@ -88,8 +88,9 @@ func (h *Host) refuseDataDirChange(shardID, replicaID uint64, dataDir string) er
 	// No bootstrap record: a replica joined before joins were recorded.
 	// Its snapshot record still names the tree its snapshots are in, and
 	// RemoveData locates them by it only until this start records dataDir,
-	// so the two must agree. A record in no replica layout is left to
-	// RemoveData, which refuses it.
+	// so the two must agree. A record in no replica layout is accepted only
+	// inside the shard's snapshot tree, as for a replica with a bootstrap
+	// record.
 	requestedDir := engine.ReplicaSnapshotDir(
 		shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID), shardID, replicaID)
 	changed := func(recordedDir string) error {
@@ -117,7 +118,10 @@ func (h *Host) refuseDataDirChange(shardID, replicaID uint64, dataDir string) er
 		return err
 	}
 	recordedDir, inLayout := replicaSnapshotDirFromRecord(ss.Filepath, shardID, replicaID)
-	if !inLayout || recordedDir == requestedDir {
+	if !inLayout {
+		return h.refuseUnknownLayoutOutside(shardID, replicaID, dataDir, ss.Filepath)
+	}
+	if recordedDir == requestedDir {
 		return nil
 	}
 	return changed(recordedDir)
