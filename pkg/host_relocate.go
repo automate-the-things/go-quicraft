@@ -320,12 +320,17 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 		result.SnapshotPath = ss.Filepath
 		recordedDir, inLayout := replicaSnapshotDirFromRecord(ss.Filepath, shardID, replicaID)
 		if !inLayout {
-			if !hasBoot || bs.DataDir == dataDir {
-				// StartShard accepts such a record as before.
-				result.PreviousDataDir = bs.DataDir
-				return nil, result, true, nil
+			if hasBoot && bs.DataDir != dataDir {
+				return nil, RelocateResult{}, true, p.refuse("recorded snapshot path in no replica layout", ss.Filepath, ErrInvalidOperation)
 			}
-			return nil, RelocateResult{}, true, p.refuse("recorded snapshot path in no replica layout", ss.Filepath, ErrInvalidOperation)
+			// "Unchanged" only where StartShard accepts such a record: inside
+			// the shard's snapshot tree under dataDir, for both record forms.
+			if outside := h.refuseUnknownLayoutOutside(shardID, replicaID, dataDir, ss.Filepath); outside != nil {
+				return nil, RelocateResult{}, true, p.refuse("recorded snapshot path outside the shard's snapshot tree",
+					ss.Filepath, fmt.Errorf("%w: %w", ErrInvalidOperation, outside))
+			}
+			result.PreviousDataDir = bs.DataDir
+			return nil, result, true, nil
 		}
 		p.oldReplicaDir = recordedDir
 	}
