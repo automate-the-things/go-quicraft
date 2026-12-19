@@ -3747,10 +3747,13 @@ func TestNetFaultSnapshotSend_BlockedStreamOpen(t *testing.T) {
 
 // TestNetFaultSnapshotSend_FinalChunkBoundary pins, on both send paths, the
 // cut at the last chunk of a transfer. A cut installed after the penultimate
-// chunk stops the stream before its final chunk: nothing is received, the
-// stream never finishes, and a delivery of it would be a leak. A cut
-// installed once the final chunk was written leaves a stream that completed
-// before the cut: its reception during the cut is not a leak.
+// chunk stops the stream before its final chunk: nothing is received. A cut
+// installed after the final chunk cleared its check but before it was
+// written lets the stream through, and SnapshotLeaks names it: the stream
+// was still in progress at the cut, as the finish is recorded only once the
+// write returns. A cut installed once the final chunk was written leaves a
+// stream that completed before the cut: its reception during the cut is not
+// a leak.
 func TestNetFaultSnapshotSend_FinalChunkBoundary(t *testing.T) {
 	t1, _, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()
@@ -3759,9 +3762,17 @@ func TestNetFaultSnapshotSend_FinalChunkBoundary(t *testing.T) {
 	}
 	t.Cleanup(netfault.Heal)
 	const replica = 2
+	// Where the cut goes in a stream of 3 chunks: before the final chunk
+	// is checked, after it cleared the check but before it is written, or
+	// after it is written.
+	const (
+		beforeFinal = "beforeFinal"
+		finalWrite  = "duringFinalWrite"
+		afterFinal  = "afterFinal"
+	)
 	for _, tc := range netFaultSnapshotSends(t1) {
-		for _, finalWritten := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/finalWritten=%v", tc.name, finalWritten), func(t *testing.T) {
+		for _, cutAt := range []string{beforeFinal, finalWrite, afterFinal} {
+			t.Run(fmt.Sprintf("%s/cut=%s", tc.name, cutAt), func(t *testing.T) {
 				defer netfault.Heal()
 				paused := make(chan struct{})
 				resume := make(chan struct{})
@@ -3771,23 +3782,34 @@ func TestNetFaultSnapshotSend_FinalChunkBoundary(t *testing.T) {
 					close(paused)
 					<-resume
 				}
-				// Pause after chunk 1 of 3 (before the final chunk), or after
-				// chunk 2, the final one.
-				at := 2
-				if finalWritten {
-					at = 3
-				}
 				send := func() error { return tc.send(tc.index) }
-				if tc.name == "SendSnapshot" {
-					netFaultSnapshotChunkWritten = func(i int) {
-						if i == at-1 {
+				switch {
+				case cutAt == finalWrite:
+					netFaultSnapshotChunkCleared = func(i uint64) {
+						if i == 2 {
 							pause()
 						}
 					}
-				} else {
+				case tc.name == "SendSnapshot":
+					// Pause after chunk 1 (before the final chunk) or
+					// after chunk 2, the final one, is written.
+					at := 1
+					if cutAt == afterFinal {
+						at = 2
+					}
+					netFaultSnapshotChunkWritten = func(i int) {
+						if i == at {
+							pause()
+						}
+					}
+				default:
+					at := uint64(2)
+					if cutAt == afterFinal {
+						at = 3
+					}
 					send = func() error {
 						meta := SnapshotHeader{ShardID: 1, ReplicaID: replica, Index: tc.index, Term: 10, ChunkCount: 3}
-						return t1.SendSnapshotStreaming(meta, netFaultSnapshotChunksPausing(tc.index, 3, uint64(at), pause))
+						return t1.SendSnapshotStreaming(meta, netFaultSnapshotChunksPausing(tc.index, 3, at, pause))
 					}
 				}
 				since := netfault.SnapshotDeliveries(replica)
@@ -3802,17 +3824,17 @@ func TestNetFaultSnapshotSend_FinalChunkBoundary(t *testing.T) {
 					release()
 					<-joined
 					netFaultSnapshotChunkWritten = nil
+					netFaultSnapshotChunkCleared = nil
 				}()
 				select {
 				case <-paused:
 				case <-time.After(10 * time.Second):
 					t.Fatal("the transfer never reached its pause")
 				}
-				netfault.Isolate(replica)
+				cut := netfault.IsolateMark(replica)
 				if netfault.BlockedCount() == 0 {
 					t.Fatal("the cut was never installed")
 				}
-				finishMark := netfault.SnapshotFinishMark()
 				release()
 				var sendErr error
 				select {
@@ -3820,12 +3842,9 @@ func TestNetFaultSnapshotSend_FinalChunkBoundary(t *testing.T) {
 				case <-time.After(10 * time.Second):
 					t.Fatalf("%s never returned", tc.name)
 				}
-				if !finalWritten {
+				if cutAt == beforeFinal {
 					if sendErr == nil {
 						t.Fatalf("%s cut before its final chunk completed", tc.name)
-					}
-					if got := netfault.SnapshotFinishMark(); got != finishMark {
-						t.Fatalf("a stream cut before its final chunk was recorded finished (%d, mark %d)", got, finishMark)
 					}
 					deadline := time.Now().Add(500 * time.Millisecond)
 					for time.Now().Before(deadline) {
@@ -3837,20 +3856,29 @@ func TestNetFaultSnapshotSend_FinalChunkBoundary(t *testing.T) {
 						}
 						time.Sleep(5 * time.Millisecond)
 					}
+					if leaks := netfault.SnapshotLeaks(replica, cut, netfault.RejoinMark(replica)); len(leaks) != 0 {
+						t.Fatalf("SnapshotLeaks = %v with no stream delivered", leaks)
+					}
 					return
 				}
+				// The final chunk cleared its check before the cut, so the
+				// stream completes and is delivered while the cut stands.
 				if sendErr != nil {
-					t.Fatalf("%s, its final chunk written before the cut, failed: %v", tc.name, sendErr)
+					t.Fatalf("%s, its final chunk cleared before the cut, failed: %v", tc.name, sendErr)
 				}
 				deadline := time.Now().Add(10 * time.Second)
 				for netfault.SnapshotDeliveries(replica) == since && time.Now().Before(deadline) {
 					time.Sleep(time.Millisecond)
 				}
 				if netfault.SnapshotDeliveries(replica) == since {
-					t.Fatal("a stream whose final chunk was written before the cut was never delivered")
+					t.Fatal("a stream whose final chunk cleared before the cut was never delivered")
 				}
-				if leaks := netfault.SnapshotLeaks(replica, since, finishMark); len(leaks) != 0 {
+				leaks := netfault.SnapshotLeaks(replica, cut, netfault.RejoinMark(replica))
+				if cutAt == afterFinal && len(leaks) != 0 {
 					t.Fatalf("streams %v completed before the cut were judged leaks", leaks)
+				}
+				if cutAt == finalWrite && len(leaks) != 1 {
+					t.Fatalf("SnapshotLeaks = %v, want the one stream whose final write the cut interrupted", leaks)
 				}
 			})
 		}

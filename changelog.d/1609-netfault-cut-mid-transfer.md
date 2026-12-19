@@ -7,6 +7,9 @@
   the cut only once its `OpenStreamSync`, blocked on the peer's stream credit,
   returns; and a cut before the final chunk stops the stream, while one whose
   final chunk was written before the cut may be received during it.
-  `netfault.SnapshotLeaks` tells the two apart, and the linearizability
-  isolation case fails on a stream in progress at the cut that reaches the
-  node during it (#1602).
+  A stream counts as finished only once its final write returns, so one whose
+  final chunk the cut overtook mid-write counts as in progress.
+  `netfault.SnapshotLeaks`, bounded by `IsolateMark` and `RejoinMark`, tells
+  the two apart over the whole window up to the rejoin, and the
+  linearizability isolation case fails on a stream in progress at the cut that
+  reaches the node during it (#1602).

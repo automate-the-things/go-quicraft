@@ -63,7 +63,11 @@ func netFaultSnapshotStarted(_, _ uint64) (uint64, bool) { return 0, true }
 
 // netFaultSnapshotChunk is the no-op stand-in: every chunk may be written. It
 // is never called in this build.
-func netFaultSnapshotChunk(_, _, _ uint64, _ bool) bool { return true }
+func netFaultSnapshotChunk(_, _ uint64) bool { return true }
+
+// netFaultSnapshotFinished is the no-op stand-in. It is never called in this
+// build.
+func netFaultSnapshotFinished(_ uint64) {}
 
 // netFaultSnapshotDelivered is the no-op stand-in. It is never called in
 // this build.

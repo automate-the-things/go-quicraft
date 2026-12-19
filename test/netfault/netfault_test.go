@@ -821,53 +821,78 @@ func TestSnapshotStartRefusedOnACutLink(t *testing.T) {
 	}
 }
 
-// TestSnapshotLeaksSplitsFinishedFromInProgress checks the final-chunk record
-// a cut window is judged by: a stream whose final chunk cleared before the cut
-// and that is delivered during it is no leak; a stream still in progress at
-// the cut, whose final chunk the cut refuses, is recorded as unfinished, so a
-// delivery of it is a leak. Deliveries before the baseline, a non-final
-// chunk and an unnamed stream record no finish.
+// TestSnapshotLeaksSplitsFinishedFromInProgress checks the record a cut
+// window is judged by: a stream whose final chunk was written before the cut
+// and that is delivered during it is no leak; a stream whose final chunk
+// cleared its check before the cut but whose write returned after it, and a
+// stream whose final chunk the cut refused, were in progress at the cut, so
+// their deliveries during it are leaks. Deliveries before the cut or after
+// the rejoin, and unnamed streams, are never judged.
 func TestSnapshotLeaksSplitsFinishedFromInProgress(t *testing.T) {
 	reset(t)
 	early, _ := SnapshotStarted(1, 3)
-	SnapshotDelivered(1, 3, early) // before the baseline: never judged
-	since := SnapshotDeliveries(3)
+	SnapshotFinished(early)
+	SnapshotDelivered(1, 3, early) // before the cut: never judged
 	done, _ := SnapshotStarted(1, 3)
+	writing, _ := SnapshotStarted(1, 3)
 	open, _ := SnapshotStarted(1, 3)
-	if !SnapshotChunk(1, 3, done, true) {
-		t.Fatal("the final chunk of a stream on an uncut link was refused")
-	}
-	before := SnapshotFinishMark()
-	if !SnapshotChunk(1, 3, open, false) || !SnapshotChunk(1, 3, 0, true) {
+	if !SnapshotChunk(1, 3) {
 		t.Fatal("a chunk on an uncut link was refused")
 	}
-	if got := SnapshotFinishMark(); got != before {
-		t.Fatalf("a non-final chunk or an unnamed stream recorded a finish (%d, was %d)", got, before)
+	SnapshotFinished(done)
+	SnapshotFinished(0)        // an unnamed stream: ignored
+	SnapshotDelivered(1, 3, 0) // ignored
+	if !SnapshotChunk(1, 3) {  // writing's final chunk clears the check
+		t.Fatal("a chunk on an uncut link was refused")
 	}
-	Isolate(3)
-	finishMark := SnapshotFinishMark()
-	if SnapshotChunk(1, 3, open, true) {
+	cut := IsolateMark(3)
+	if SnapshotChunk(1, 3) { // open's final chunk meets the cut
 		t.Fatal("the final chunk of a stream to an isolated replica was let through")
 	}
-	if SnapshotFinishMark() != finishMark {
-		t.Fatal("a refused final chunk recorded a finish")
-	}
+	SnapshotFinished(writing) // its write returns after the cut went in
 	SnapshotDelivered(1, 3, done)
-	if leaks := SnapshotLeaks(3, since, finishMark); len(leaks) != 0 {
-		t.Fatalf("SnapshotLeaks = %v for a stream finished before the cut, want none", leaks)
-	}
+	SnapshotDelivered(1, 3, writing)
 	SnapshotDelivered(1, 3, open)
-	if leaks := SnapshotLeaks(3, since, finishMark); !slices.Equal(leaks, []uint64{open}) {
-		t.Fatalf("SnapshotLeaks = %v, want [%d], the stream in progress at the cut", leaks, open)
+	rejoin := RejoinMark(3)
+	if rejoin <= cut {
+		t.Fatalf("RejoinMark = %d, not above the cut's %d", rejoin, cut)
 	}
-	Heal()
-	later, _ := SnapshotStarted(1, 3)
-	if !SnapshotChunk(1, 3, later, true) {
-		t.Fatal("the final chunk of a stream after Heal was refused")
+	after, _ := SnapshotStarted(1, 3)
+	SnapshotDelivered(1, 3, after) // past the window: never judged
+	want := []uint64{writing, open}
+	if leaks := SnapshotLeaks(3, cut, rejoin); !slices.Equal(leaks, want) {
+		t.Fatalf("SnapshotLeaks = %v, want %v: the stream finished before the cut is no leak; the one whose final write the cut overtook, and the one it refused, are", leaks, want)
 	}
-	SnapshotDelivered(1, 3, later)
-	if leaks := SnapshotLeaks(3, since, finishMark); !slices.Equal(leaks, []uint64{open, later}) {
-		t.Fatalf("SnapshotLeaks = %v, want [%d %d]: a finish after the mark is not one before the cut", leaks, open, later)
+	SnapshotFinished(open) // a stream is recorded finished once
+	if leaks := SnapshotLeaks(3, cut, rejoin); !slices.Equal(leaks, want) {
+		t.Fatalf("SnapshotLeaks = %v after a late finish, want %v", leaks, want)
+	}
+}
+
+// TestSnapshotDeliveryOrderedAgainstRejoin checks that a delivery report and
+// a partition change are one order: a rejoin cannot be published while a
+// delivery is being numbered, so every delivery falls on one side of the
+// rejoin's mark and a leak check bounded by it covers the whole window up to
+// the rejoin.
+func TestSnapshotDeliveryOrderedAgainstRejoin(t *testing.T) {
+	reset(t)
+	cut := IsolateMark(3)
+	// Stand in for a delivery being numbered: SnapshotDelivered holds
+	// decideMu shared while it does.
+	decideMu.RLock()
+	marked := make(chan uint64, 1)
+	go func() { marked <- RejoinMark(3) }()
+	select {
+	case <-marked:
+		decideMu.RUnlock()
+		t.Fatal("the rejoin was published while a delivery was being numbered")
+	case <-time.After(100 * time.Millisecond):
+	}
+	seq := snapSeq.Add(1)
+	decideMu.RUnlock()
+	rejoin := <-marked
+	if seq <= cut || seq >= rejoin {
+		t.Fatalf("a delivery numbered %d during the cut fell outside (%d, %d)", seq, cut, rejoin)
 	}
 }
 

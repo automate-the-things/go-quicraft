@@ -1513,6 +1513,49 @@ var netFaultSnapshotOpening func()
 // blocks it to install a cut between two chunks of a transfer in progress.
 var netFaultSnapshotChunkWritten func(i int)
 
+// netFaultSnapshotChunkCleared, when set (tests only), runs on both snapshot
+// send paths of an integration build after chunk i cleared the cut check and
+// before it is written: a test blocks it to install a cut between the check
+// and the write.
+var netFaultSnapshotChunkCleared func(i uint64)
+
+// netFaultSnapshotChunkGate checks chunk i of a snapshot stream from->to
+// against the cut and, when it clears, runs the test hook
+// netFaultSnapshotChunkCleared. Every chunk clears in a normal build.
+func netFaultSnapshotChunkGate(from, to, i uint64) bool {
+	if !netFaultEnabled {
+		return true
+	}
+	if !netFaultSnapshotChunk(from, to) {
+		return false
+	}
+	if netFaultSnapshotChunkCleared != nil {
+		netFaultSnapshotChunkCleared(i)
+	}
+	return true
+}
+
+// netFaultSnapshotChunkDone runs in SendSnapshot after chunk i of the stream
+// nfStream is written: the final chunk records the stream as finished, then
+// the test hook netFaultSnapshotChunkWritten runs.
+func netFaultSnapshotChunkDone(nfStream uint64, i int, final bool) {
+	if final {
+		netFaultSnapshotFinished(nfStream)
+	}
+	if netFaultSnapshotChunkWritten != nil {
+		netFaultSnapshotChunkWritten(i)
+	}
+}
+
+// netFaultSnapshotStreamDone runs in SendSnapshotStreaming after a chunk of
+// the stream nfStream is written: the final chunk records the stream as
+// finished. It does nothing in a normal build.
+func netFaultSnapshotStreamDone(nfStream uint64, final bool) {
+	if netFaultEnabled && final {
+		netFaultSnapshotFinished(nfStream)
+	}
+}
+
 // netFaultReceive is how netFaultObserver reports a received message:
 // netFaultReceived, which a test replaces to count the reports.
 var netFaultReceive = netFaultReceived
@@ -2598,10 +2641,9 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 		}
 		// A cut installed mid-transfer stops the stream at the next chunk,
 		// as a partition would: a transfer that began before the cut must
-		// not finish through it; the final chunk is checked like the rest,
-		// and clearing it records the stream as finished before any later
-		// cut. Compiled away in a normal build.
-		if netFaultEnabled && !netFaultSnapshotChunk(first.From, first.ReplicaID, nfStream, i == len(chunks)-1) {
+		// not finish through it; the final chunk is checked like the rest.
+		// Compiled away in a normal build.
+		if !netFaultSnapshotChunkGate(first.From, first.ReplicaID, uint64(i)) {
 			return ErrStreamClosed
 		}
 		// The chunk is copied by value (marshalSnapshotChunk) so stamping
@@ -2623,8 +2665,11 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 				Err:       err,
 			}
 		}
-		if netFaultEnabled && netFaultSnapshotChunkWritten != nil {
-			netFaultSnapshotChunkWritten(i)
+		// The stream is finished once its final chunk is written, not when
+		// that chunk clears the cut check: a cut installed in between finds
+		// it still in progress.
+		if netFaultEnabled {
+			netFaultSnapshotChunkDone(nfStream, i, i == len(chunks)-1)
 		}
 	}
 
@@ -2851,10 +2896,9 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 		}
 		// A cut installed mid-transfer stops the stream at the next chunk,
 		// as a partition would: a transfer that began before the cut must
-		// not finish through it; the final chunk is checked like the rest,
-		// and clearing it records the stream as finished before any later
-		// cut. Compiled away in a normal build.
-		if netFaultEnabled && !netFaultSnapshotChunk(meta.From, meta.ReplicaID, nfStream, chunkIdx+1 >= meta.ChunkCount) {
+		// not finish through it; the final chunk is checked like the rest.
+		// Compiled away in a normal build.
+		if !netFaultSnapshotChunkGate(meta.From, meta.ReplicaID, chunkIdx) {
 			return ErrStreamClosed
 		}
 		chunk.DeploymentID = t.cfg.DeploymentID
@@ -2879,6 +2923,8 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 				Err:       writeErr,
 			}
 		}
+		// Finished once the final chunk is written (see SendSnapshot).
+		netFaultSnapshotStreamDone(nfStream, chunkIdx+1 >= meta.ChunkCount)
 		snapBytes += int64(len(chunk.Data))
 		chunkIdx++
 		return nil
