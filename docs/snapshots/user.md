@@ -107,7 +107,9 @@ err := host.ImportSnapshot(ctx, shardID, r,
 ```
 
 All three options are optional. Use `WithImportMembership` to restore into a
-different set of replicas, and `WithImportMemberIdentities` to supply the node
+new membership: it names the importing replica alone, and that replica's log
+must not reach past the snapshot; the other replicas join afterwards under new
+IDs, one at a time. Use `WithImportMemberIdentities` to supply the node
 identity (what each node's `host.NodeIdentity()` reports) of any member the
 artifact has none for: on a host with a transport, every member needs one.
 
@@ -127,6 +129,7 @@ The refusals are the safety net:
 | `*ImportSnapshotOutOfDateError` | the snapshot is older than what this replica holds; it will not move you backwards |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` names a directory that is not this replica's |
 | `*ImportMembershipInvalidError` | the membership or identities you passed cannot be used |
+| `*ImportMembershipUnsafeError` | a new member list names more than the importing replica, or the replica's log reaches past the snapshot: remove its data and import under a new replica ID as the only member |
 | `*ReplicaRetiredError` | this replica ID was retired by `RemoveData`; use a new one |
 | `*SnapshotArtifactError` | the artifact is malformed, truncated, damaged or has no trailer. Nothing was adopted. A damaged payload also matches `ErrSnapshotCorrupt`. |
 
