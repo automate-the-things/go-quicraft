@@ -225,7 +225,8 @@ func relocateKilledAt(t *testing.T, setDataDir bool, at int64) (relocCase, int64
 	efs := errfs.New(waldb.DefaultFS(), 0, errInjectedIO).
 		OnlyOps(errfs.OpWrite, errfs.OpWriteAt, errfs.OpSync, errfs.OpSyncMetadata, errfs.OpRename).
 		LoseUnsyncedData().
-		Times(0)
+		Times(0).
+		TrackCrash()
 	db, err := waldb.Open(c.wal, waldb.WithFS(efs))
 	if err != nil {
 		t.Fatalf("waldb.Open: %v", err)
@@ -235,7 +236,15 @@ func relocateKilledAt(t *testing.T, setDataDir bool, at int64) (relocCase, int64
 	res, callErr := h.RelocateReplica(relocShard, relocReplica, c.new.dataDir)
 	fired := efs.Fires() > 0
 	if !fired {
+		// The call returned: the machine loses power at that instant.
+		// Crash drops every log write no sync made durable and fails every
+		// later operation, so what survives is what the call made durable
+		// before it returned, not what the close below would flush (plan
+		// 1706, R9, I6).
 		efs.Reset(0, errInjectedIO)
+		if err := efs.Crash(); err != nil {
+			t.Fatalf("power loss at the return: %v", err)
+		}
 	}
 	// The process dies here: every later log write fails, so the close
 	// cannot make durable what the failed step did not.
@@ -328,6 +337,30 @@ func TestRelocate_KilledAtEveryStep(t *testing.T) {
 				t.Fatal("no log write or flush of RelocateReplica was ever killed")
 			}
 			t.Logf("killed at %d steps; %d left the new place recorded", killed, keptNew)
+		})
+	}
+}
+
+// TestRelocate_SuccessSurvivesPowerLossAtReturn pins plan 1706, R9 and I6:
+// a RelocateReplica that returned success keeps the new place through a
+// power loss at the instant it returns, before the host is closed or
+// anything else is synced. A record written but not synced before the
+// return is lost by the crash, and the replica would start at the old place.
+func TestRelocate_SuccessSurvivesPowerLossAtReturn(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		setDataDir bool
+	}{{"DataDir", true}, {"EmptyDataDir", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, failedOp := relocateKilledAt(t, tc.setDataDir, 0)
+			if failedOp != 0 {
+				t.Fatalf("a call without a fault failed at op %d", failedOp)
+			}
+			if !recordsNameNew(t, c) {
+				t.Fatal("the records name the old place after a power loss at a successful return")
+			}
+			assertRefusedAt(t, c.wal, c.old)
+			assertStartsAt(t, c.wal, c.new)
 		})
 	}
 }
