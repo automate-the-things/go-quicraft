@@ -896,6 +896,54 @@ func TestRelocate_OtherEpochRefused(t *testing.T) {
 	assertValues(t, got, want)
 }
 
+
+// TestRelocate_EpochNotTheRecordedOneRefused: the original's snapshot.meta
+// and its copy name the same epoch, but not the one the log records for the
+// snapshot. The digest comparison cannot see it, as both files agree; the
+// purge-floor scan would trust that epoch once the replica is loaded, so the
+// call holds it to the record and refuses before the switch.
+func TestRelocate_EpochNotTheRecordedOneRefused(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	barrier, strategy := newRekeyRunbookBarrier(ctx, t, "relocate-epoch-not-recorded")
+	root, d := newRelocateDirs(t)
+	d.barrier = barrier
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	seedRelocateReplica(t, d, dirA, true)
+	unsealRekeyRunbookBarrier(ctx, t, barrier, strategy)
+	dataFile := findNamed(t, dirA, "snapshot.dat")
+	metaFile := filepath.Join(filepath.Dir(dataFile), "snapshot.meta")
+	raw, err := os.ReadFile(metaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := engine.ParseSnapshotMeta(raw)
+	if err != nil {
+		t.Fatalf("parse %s: %v", metaFile, err)
+	}
+	if !meta.EpochRecorded || meta.Epoch == 0 {
+		t.Fatalf("seeded snapshot.meta = %+v, want an encrypted snapshot with a recorded epoch", meta)
+	}
+	meta.Epoch++
+	if err := os.WriteFile(metaFile, engine.MarshalSnapshotMeta(meta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.VerifySnapshotArtifact(filepath.Dir(dataFile), dataFile); err != nil {
+		t.Fatalf("the altered snapshot must stay internally consistent: %v", err)
+	}
+	copyTree(t, dirA, dirB)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	_, err = h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, ErrRelocateStale) || re.Op != "match snapshot to its record" {
+		t.Fatalf("RelocateReplica of a snapshot.meta naming an epoch the log does not record = %v, want a stale *RelocateReplicaError matching the record", err)
+	}
+	if bs, ok, gerr := h.logdb.GetBootstrap(relocateShard, relocateReplica); gerr != nil || !ok || bs.DataDir != dirA {
+		t.Fatalf("bootstrap after the refusal = %+v, %v, %v; want DataDir %s", bs, ok, gerr, dirA)
+	}
+}
+
 // TestRelocate_WaitsForEpochPurge: a purge scan captures each loaded
 // replica's snapshot directory before it reads it. RelocateReplica waits for a
 // purge in progress, so the scan ends while the old directory still exists
