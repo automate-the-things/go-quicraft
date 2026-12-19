@@ -349,31 +349,95 @@ func TestRelocate_DataDirMovesReplica(t *testing.T) {
 	}
 }
 
-// TestRelocate_SyncsNewDataDirInItsParent proves the relocation makes the new
-// DataDir's own entry durable: a DataDir created just before the call is
-// named in its parent only once the parent is synced, and the record points
-// into it.
-func TestRelocate_SyncsNewDataDirInItsParent(t *testing.T) {
+// syncRecordFS records, in order, every directory or file synced through it.
+type syncRecordFS struct {
+	osSnapshotFS
+	mu     sync.Mutex
+	synced []string
+}
+
+func (f *syncRecordFS) Open(name string) (snapshotFile, error) {
+	file, err := f.osSnapshotFS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return syncRecordFile{SnapshotFile: file, name: name, fs: f}, nil
+}
+
+type syncRecordFile struct {
+	engine.SnapshotFile
+	name string
+	fs   *syncRecordFS
+}
+
+func (f syncRecordFile) Sync() error {
+	f.fs.mu.Lock()
+	f.fs.synced = append(f.fs.synced, f.name)
+	f.fs.mu.Unlock()
+	return f.SnapshotFile.Sync()
+}
+
+// TestRelocate_SyncsNewDestinationAncestors proves the relocation makes a
+// newly created multi-level destination durable: the DataDir and every
+// directory above it are synced, deepest first, up to the directory it shares
+// with the host's own directory, whose entry is already durable.
+func TestRelocate_SyncsNewDestinationAncestors(t *testing.T) {
 	root, d := newRelocateDirs(t)
-	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	dirA := filepath.Join(root, "a")
+	x := filepath.Join(root, "x")
+	y := filepath.Join(x, "y")
+	dirB := filepath.Join(y, "b")
 	seedRelocateReplica(t, d, dirA, true)
 	copyTree(t, dirA, dirB)
 
-	cfs := &countingSnapshotFS{}
-	h := newRelocateHost(t, d, withSnapshotFS(cfs))
+	rfs := &syncRecordFS{}
+	h := newRelocateHost(t, d, withSnapshotFS(rfs))
 	defer mustCloseHost(t, h)
-	cfs.mu.Lock()
-	cfs.paths = nil
-	cfs.mu.Unlock()
+	rfs.mu.Lock()
+	rfs.synced = nil
+	rfs.mu.Unlock()
 	res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
 	if err != nil || !res.Changed {
 		t.Fatalf("RelocateReplica = %+v, %v; want changed", res, err)
 	}
-	cfs.mu.Lock()
-	opened := slices.Contains(cfs.paths, root)
-	cfs.mu.Unlock()
-	if !opened {
-		t.Fatalf("RelocateReplica did not sync %s, the parent of the new DataDir %s", root, dirB)
+	rfs.mu.Lock()
+	synced := slices.Clone(rfs.synced)
+	rfs.mu.Unlock()
+	last := -1
+	for _, dir := range []string{dirB, y, x, root} {
+		i := slices.Index(synced, dir)
+		if i < 0 {
+			t.Fatalf("RelocateReplica did not sync %s; synced %v", dir, synced)
+		}
+		if i < last {
+			t.Fatalf("%s synced before a directory below it; synced %v", dir, synced)
+		}
+		last = i
+	}
+	if slices.Contains(synced, filepath.Dir(root)) {
+		t.Fatalf("RelocateReplica synced %s, above the directory the destination shares with NodeHostDir", filepath.Dir(root))
+	}
+}
+
+// TestRelocate_AncestorSyncFailureRefused: with a destination created two
+// levels below an existing directory, a failed sync of that directory, which
+// holds the new top level's entry, refuses the call before the record.
+func TestRelocate_AncestorSyncFailureRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "x", "y", "b")
+	seedRelocateReplica(t, d, dirA, true)
+	copyTree(t, dirA, dirB)
+
+	h := newRelocateHost(t, d, withSnapshotFS(parentSyncFailFS{dir: root}))
+	defer mustCloseHost(t, h)
+	_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, errInjectedRelocateParentSync) || re.Path != root {
+		t.Fatalf("RelocateReplica = %v, want *RelocateReplicaError on %s wrapping the sync failure", err, root)
+	}
+	bs, ok, err := h.logdb.GetBootstrap(relocateShard, relocateReplica)
+	if err != nil || !ok || bs.DataDir != dirA {
+		t.Fatalf("bootstrap after the refusal = %+v, %v, %v; want DataDir %s unchanged", bs, ok, err, dirA)
 	}
 }
 
