@@ -115,5 +115,39 @@ if [ "$new_major" -gt "$base_major" ]; then
 	echo "api-check: VERSION $version is a new major over $base, so these are permitted"
 	exit 0
 fi
+
+# An approved change: while VERSION is a pre-release, a line
+# "<base> <package> <apidiff line>" in the approved list lets that one change
+# pass against that one base. The final release of a major honours no entry,
+# and an entry for this base that apidiff no longer reports fails, so the list
+# never outlives the change it names.
+approved=${API_APPROVED:-scripts/api-approved.txt}
+awk '/^- /{print pkg " " $0; next} {pkg=$0}' "$report" | sort -u >"$tmp/changes"
+: >"$tmp/allowed"
+case $version in
+*-*)
+	if [ -f "$approved" ]; then
+		awk -v b="$base" '$1 == b {sub(/^[^ ]+ /, ""); print}' "$approved" | sort -u >"$tmp/allowed"
+	fi
+	;;
+*)
+	if [ -f "$approved" ] && [ -s "$approved" ]; then
+		echo "api-check: VERSION $version is a final release, so $approved is not honoured"
+	fi
+	;;
+esac
+comm -23 "$tmp/changes" "$tmp/allowed" >"$tmp/unapproved"
+comm -13 "$tmp/changes" "$tmp/allowed" >"$tmp/stale"
+if [ -s "$tmp/stale" ]; then
+	echo "api-check: FAIL: $approved approves changes against $base that are not reported; remove them:" >&2
+	cat "$tmp/stale" >&2
+	exit 1
+fi
+if [ ! -s "$tmp/unapproved" ]; then
+	echo "api-check: every incompatible change since $base is approved in $approved"
+	exit 0
+fi
+echo "api-check: not approved:"
+cat "$tmp/unapproved"
 echo "api-check: FAIL: an incompatible change after v1.0.0 needs a new major; VERSION is $version and the base is $base" >&2
 exit 1
