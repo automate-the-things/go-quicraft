@@ -780,7 +780,7 @@ func TestSendBatchWithHeartbeatDetection(t *testing.T) {
 	t1.sendBatch(func() string {
 		addr, _ := t1.reg.Resolve(1, 2)
 		return addr
-	}(), "", []proto.Message{
+	}(), []proto.Message{
 		{Type: proto.Heartbeat, ShardID: 1, From: 1, To: 2, Term: 3},
 	})
 
@@ -1922,7 +1922,7 @@ func TestSendBatch_DisableCompression(t *testing.T) {
 		t1.sendBatch(func() string {
 			addr, _ := t1.reg.Resolve(1, 2)
 			return addr
-		}(), "", []proto.Message{
+		}(), []proto.Message{
 			{
 				Type:    proto.Replicate,
 				ShardID: 1,
@@ -1986,7 +1986,7 @@ func TestSendBatch_DisableCompression(t *testing.T) {
 
 		reg1.Register(1, 2, t2.Addr().String())
 
-		t1.sendBatch(t2.Addr().String(), "", []proto.Message{
+		t1.sendBatch(t2.Addr().String(), []proto.Message{
 			{
 				Type:    proto.Replicate,
 				ShardID: 1,

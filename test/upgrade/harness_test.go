@@ -611,6 +611,9 @@ func (h *harness) holdRaftAddr(r *replica, what string) net.PacketConn {
 	if err != nil {
 		h.fatalf("%s: bind replica %d's raft address %s before its isolated start: %v", what, r.id+1, r.spec.RaftAddr, err)
 	}
+	// A fatal error before assertIsolated runs must not leave the address
+	// bound until the process exits; closing it twice is harmless.
+	h.t.Cleanup(func() { _ = pc.Close() })
 	return pc
 }
 
@@ -674,7 +677,7 @@ func (h *harness) assertNoUDPSockets(r *replica, what string) {
 	if err := udpDetectorControl(h.t.Context()); err != nil {
 		h.fatalf("%s: the UDP socket detector fails its positive control: %v", what, err)
 	}
-	socks, err := udpSockets(r.proc.cmd.Process.Pid)
+	socks, err := udpSockets(h.t.Context(), r.proc.cmd.Process.Pid)
 	if err != nil {
 		h.fatalf("%s: list isolated replica %d's UDP sockets: %v", what, r.id+1, err)
 	}
@@ -688,9 +691,9 @@ func (h *harness) assertNoUDPSockets(r *replica, what string) {
 // descriptors in /proc/<pid>/fd matched by inode against the host's UDP
 // socket tables. Elsewhere (macOS, the BSDs: the release gate on a
 // developer's host) lsof lists them (lsofUDPSockets).
-func udpSockets(pid int) ([]string, error) {
+func udpSockets(ctx context.Context, pid int) ([]string, error) {
 	if runtime.GOOS != "linux" {
-		return lsofUDPSockets(pid)
+		return lsofUDPSockets(ctx, pid)
 	}
 	fdDir := fmt.Sprintf("/proc/%d/fd", pid)
 	fds, err := os.ReadDir(fdDir)
@@ -729,9 +732,9 @@ func udpSockets(pid int) ([]string, error) {
 // whose local address is the part before any "->". lsof exits 1 with no
 // output when the process has none; any other failure is returned, so the
 // isolation check fails rather than passing on sockets it could not see.
-func lsofUDPSockets(pid int) ([]string, error) {
+func lsofUDPSockets(ctx context.Context, pid int) ([]string, error) {
 	var stdout, stderr bytes.Buffer
-	cmd := exec.Command("lsof", "-n", "-P", "-a", "-p", strconv.Itoa(pid), "-i", "UDP", "-F", "n")
+	cmd := exec.CommandContext(ctx, "lsof", "-n", "-P", "-a", "-p", strconv.Itoa(pid), "-i", "UDP", "-F", "n")
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
 	var ee *exec.ExitError
@@ -768,7 +771,7 @@ func udpDetectorControl(ctx context.Context) error {
 		want = addr.String()
 	}
 	has := func() (bool, error) {
-		socks, err := udpSockets(os.Getpid())
+		socks, err := udpSockets(ctx, os.Getpid())
 		if err != nil {
 			return false, err
 		}

@@ -198,7 +198,7 @@ func TestSendBatch_StreamUnavailableDropsBatch(t *testing.T) {
 		{Type: proto.Replicate, ShardID: 4, From: 1, To: 2, Term: 3},
 		{Type: proto.Replicate, ShardID: 4, From: 1, To: 5, Term: 3},
 	}
-	tr.sendBatch("no-such-host.invalid:1234", "", msgs)
+	tr.sendBatch("no-such-host.invalid:1234", msgs)
 
 	drops := rec.drops()
 	if len(drops) != len(msgs) {
@@ -244,7 +244,7 @@ func TestSendBatch_OversizedFrameDropsBatch(t *testing.T) {
 		Entries: []proto.Entry{{Index: 1, Term: 4, Cmd: cmd}},
 	}}
 
-	tr.sendBatch("127.0.0.1:1", "", msgs)
+	tr.sendBatch("127.0.0.1:1", msgs)
 
 	drops := rec.drops()
 	if len(drops) != 1 {
@@ -464,7 +464,7 @@ func TestSendBatch_WriteFailureEvictsConnection(t *testing.T) {
 		{Type: proto.Replicate, ShardID: 4, From: 1, To: 2, Term: 3},
 		{Type: proto.Replicate, ShardID: 4, From: 1, To: 2, Term: 3},
 	}
-	t1.sendBatch(target, "", msgs)
+	t1.sendBatch(target, msgs)
 
 	drops := rec.drops()
 	if len(drops) != len(msgs) {
@@ -690,7 +690,7 @@ func TestAcceptLoop_GlobalConnectionLimitRejects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first getConnection failed: %v", err)
 	}
-	first.sendBatch(target, "", []proto.Message{{Type: proto.Heartbeat, ShardID: 1, From: 1, To: 2}})
+	first.sendBatch(target, []proto.Message{{Type: proto.Heartbeat, ShardID: 1, From: 1, To: 2}})
 	receiverHandler.waitBatch(t, 10*time.Second)
 	select {
 	case <-firstConn.Context().Done():

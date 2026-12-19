@@ -200,6 +200,39 @@ func TestCampaignGate_TimeoutNowDeferredAtRestartWithNoLeaderKnown(t *testing.T)
 	}
 }
 
+// TestCampaignGate_DeferredTimeoutNowDroppedByRejoinAfterPause: a TimeoutNow
+// deferred while a batch is in flight does not survive a shard pause. The
+// batch settles during the pause; RejoinAfterPause grants a fresh election
+// timeout, and the first tick after resume must not replay the old transfer
+// and start an election against the still-active leader (#1651).
+func TestCampaignGate_DeferredTimeoutNowDroppedByRejoinAfterPause(t *testing.T) {
+	quietLogs(t)
+	p := restartedPeerWithBatchAt4(t)
+	u := inFlightBatchAt4(t, p)
+	heartbeatFrom2At1(t, p)
+
+	if err := p.Handle(transferTimeoutNow()); err != nil {
+		t.Fatalf("Handle(TimeoutNow) with a batch in flight = %v, want nil (deferred)", err)
+	}
+	if !p.hasDeferredTimeoutNow {
+		t.Fatal("fixture: the TimeoutNow from the leader is not deferred")
+	}
+	// The batch settles during the pause, then the shard resumes.
+	if err := p.Commit(u); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	p.RejoinAfterPause()
+	if p.hasDeferredTimeoutNow || p.deferredTimeoutNowChecked {
+		t.Fatal("RejoinAfterPause kept the deferred TimeoutNow")
+	}
+	p.Tick()
+	if p.r.state != follower || p.r.term != 1 || p.r.leaderID != 2 {
+		t.Fatalf("state %v term %d leader %d at the first tick after resume, want a "+
+			"follower of 2 at term 1: the transfer deferred before the pause was replayed",
+			p.r.state, p.r.term, p.r.leaderID)
+	}
+}
+
 // TestCampaignGate_DeferredTimeoutNowFromLeaderNotReplacedByUnknownSender: a
 // TimeoutNow kept while no leader was known is replaced by one from the
 // leader once a heartbeat names it, and the leader's is never replaced by a

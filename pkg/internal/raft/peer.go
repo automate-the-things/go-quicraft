@@ -1890,8 +1890,12 @@ func (p *Peer) InvalidateLease() {
 // so proposals queued before the pause are forwarded on rather than dropped;
 // a leader or candidate rejoins with no leader and learns the current one
 // from its first heartbeat. Nothing is persisted: the term and vote are
-// unchanged. Must be called with the node's raftMu held and while no worker
-// is stepping the peer.
+// unchanged. A TimeoutNow deferred before the pause (deferredTimeoutNow) is
+// dropped: the transfer it belonged to is stale once the shard has paused,
+// and replaying it at the first tick after resume would start an election
+// against a leader that is still active, in place of the fresh election
+// timeout this rejoin grants (#1651). Must be called with the node's raftMu
+// held and while no worker is stepping the peer.
 func (p *Peer) RejoinAfterPause() {
 	leaderID := noLeader
 	if p.r.state == follower {
@@ -1899,6 +1903,9 @@ func (p *Peer) RejoinAfterPause() {
 	}
 	p.r.becomeFollower(p.r.term, leaderID)
 	p.syncLeaderID()
+	p.deferredTimeoutNow = proto.Message{}
+	p.hasDeferredTimeoutNow = false
+	p.deferredTimeoutNowChecked = false
 }
 
 // GetPiggybackUpdate extracts committed entries, messages, and the
@@ -2033,6 +2040,13 @@ func (p *Peer) RequeueMessages(msgs []proto.Message) {
 // have reached the commit/apply pipeline. If appliedTo were called in
 // GetUpdate and the downstream send failed, committed entries would be
 // permanently lost since hasEntriesToApply would return false.
+//
+// The LogReader range therefore lags LogDB: the commit worker sends the
+// messages that acknowledge an append (ReplicateResp) once SaveState has
+// stored it, before it calls Commit. A reader that needs the end of the
+// stored log (Host.LogRange in the quorum-loss runbook) reads it from an
+// incarnation started after the shard was stopped, which rebuilds the range
+// from LogDB.
 //
 // Returns an error if the log reader detects a gap in the entry range,
 // which indicates a bug in the entry persistence pipeline.

@@ -73,11 +73,13 @@ func parseNightly(body []byte) (*nightlyWorkflow, error) {
 }
 
 // runsMarkers reports whether a step's run script contains every marker.
-// Comment lines do not count: a commented-out suite runs nothing.
+// Comment lines and message lines (echo, printf) do not count: a
+// commented-out suite runs nothing, and neither does a line that only prints
+// the command that would replay it.
 func runsMarkers(run string, markers []string) bool {
 	var live []string
 	for _, l := range strings.Split(run, "\n") {
-		if !strings.HasPrefix(strings.TrimSpace(l), "#") {
+		if !isMessageLine(l) {
 			live = append(live, l)
 		}
 	}
@@ -88,6 +90,15 @@ func runsMarkers(run string, markers []string) bool {
 		}
 	}
 	return true
+}
+
+// isMessageLine reports whether a run-script line runs nothing a suite needs:
+// a comment, or a line that prints text (echo, printf) such as an error
+// annotation naming the replay command.
+func isMessageLine(l string) bool {
+	l = strings.TrimSpace(l)
+	return strings.HasPrefix(l, "#") || l == "echo" || l == "printf" ||
+		strings.HasPrefix(l, "echo ") || strings.HasPrefix(l, "printf ")
 }
 
 // consensusNightlyProblems lists what keeps the workflow from being the
@@ -208,6 +219,23 @@ func TestConsensusNightly_RunsEverySuite_FailsWithoutASuite(t *testing.T) {
 					if runsMarkers(st.Run, s.markers) {
 						st.Run = "# " + strings.ReplaceAll(st.Run, "\n", "\n# ")
 					}
+					return st, true
+				}},
+				// Only the message naming the replay command is left: an
+				// echo of "go test ... -run TestClusterSim_Replay
+				// -sim.seed=N" runs no seed.
+				{"invocation removed, its replay message kept", func(st nightlyStep) (nightlyStep, bool) {
+					if !runsMarkers(st.Run, s.markers) {
+						return st, true
+					}
+					var kept []string
+					for _, l := range strings.Split(st.Run, "\n") {
+						msg := strings.HasPrefix(strings.TrimSpace(l), "echo ")
+						if msg || !slices.ContainsFunc(s.markers, func(m string) bool { return strings.Contains(l, m) }) {
+							kept = append(kept, l)
+						}
+					}
+					st.Run = strings.Join(kept, "\n")
 					return st, true
 				}},
 			} {
