@@ -266,6 +266,10 @@ var (
 	dropped atomic.Uint64
 	// partitioned counts the drops a cut made, without random loss.
 	partitioned atomic.Uint64
+	// cutDropsMu guards cutDrops, the messages a partition dropped on each
+	// directed link over the life of the process. Heal does not reset it.
+	cutDropsMu sync.Mutex
+	cutDrops   = make(map[link]uint64)
 	// lost counts the drops random link loss made, without the cut's.
 	lost atomic.Uint64
 	// held is the number of delayed copies Decide asked for that the
@@ -490,6 +494,9 @@ func Decide(shardID, from, to uint64) Action {
 	if Drop(shardID, from, to) {
 		a.Drop = true
 		partitioned.Add(1)
+		cutDropsMu.Lock()
+		cutDrops[link{from: from, to: to}]++
+		cutDropsMu.Unlock()
 	} else if p, ok := s.links[link{from: from, to: to}]; ok {
 		a = p.decide(s.seed, from, to)
 		if a.Drop {
@@ -527,6 +534,17 @@ func Injected() Counters {
 		Delayed:     delayed.Load(),
 		Duplicated:  duplicated.Load(),
 	}
+}
+
+// CutDropped returns the messages a partition (BlockLink, Isolate, Partition)
+// dropped on the directed link from->to over the life of the process. Random
+// link loss is not counted, and Heal does not reset it, so a caller can take a
+// baseline as a cut goes in and prove the drops on the cut's own edges, apart
+// from loss anywhere else.
+func CutDropped(from, to uint64) uint64 {
+	cutDropsMu.Lock()
+	defer cutDropsMu.Unlock()
+	return cutDrops[link{from: from, to: to}]
 }
 
 // Sent registers that the send Decide named id, under generation gen, at
