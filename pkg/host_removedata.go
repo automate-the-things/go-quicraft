@@ -47,7 +47,7 @@ type dataDirChangedError struct {
 
 // Error implements the error interface.
 func (e *dataDirChangedError) Error() string {
-	return fmt.Sprintf("quicraft: shard %d replica %d was started with DataDir %q, refusing DataDir %q",
+	return fmt.Sprintf("quicraft: shard %d replica %d was started with DataDir %q, refusing DataDir %q; to move the replica, copy its directory and call Host.RelocateReplica first",
 		e.ShardID, e.ReplicaID, e.Recorded, e.Requested)
 }
 
@@ -80,7 +80,10 @@ func (h *Host) refuseDataDirChange(shardID, replicaID uint64, dataDir string) er
 				Requested: dataDir,
 			}
 		}
-		return nil
+		// The same DataDir can still select another tree than the one the
+		// snapshot record names: a host whose NodeHostDir moved, or a
+		// replica an older release restarted under another DataDir.
+		return h.refuseSnapshotOutsideDataDir(shardID, replicaID, dataDir)
 	}
 	// No bootstrap record: a replica joined before joins were recorded.
 	// Its snapshot record still names the tree its snapshots are in, and
