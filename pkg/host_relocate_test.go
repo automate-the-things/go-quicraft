@@ -825,6 +825,39 @@ func TestRelocate_WaitsForEpochPurge(t *testing.T) {
 	}
 }
 
+
+// TestRelocate_RetentionPurgeWaitsForHold covers the scheduled key-rotation
+// purge: purgeRetainedEpochs computes the global safe floor and drops keys, so
+// it must wait for the same lock RelocateReplica holds. Without it a retention
+// purge scans the old directory while a replica moves and can retire the key
+// the relocated snapshot needs.
+func TestRelocate_RetentionPurgeWaitsForHold(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA := filepath.Join(root, "a")
+	seedRelocateReplica(t, d, dirA, true)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	h.cfg.MaxRetainedEpochs = 1
+
+	release := h.engine.HoldSnapshotPurge()
+	done := make(chan int, 1)
+	go func() {
+		done <- h.purgeRetainedEpochs(context.Background(), 5)
+	}()
+	select {
+	case n := <-done:
+		release()
+		t.Fatalf("purgeRetainedEpochs returned %d while RelocateReplica held the purge lock; want it to wait", n)
+	case <-time.After(200 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("purgeRetainedEpochs did not return after the purge lock was released")
+	}
+}
+
 // TestRelocate_RunningShardRefused: a loaded replica is refused.
 func TestRelocate_RunningShardRefused(t *testing.T) {
 	_, d := newRelocateDirs(t)
