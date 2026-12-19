@@ -1068,6 +1068,152 @@ func TestRelocate_EpochNotTheRecordedOneRefused(t *testing.T) {
 	}
 }
 
+// seedRebuiltSnapshot seeds an encrypted replica under dataDir whose recorded
+// snapshot was rebuilt under a newer epoch: a snapshot is taken, the barrier
+// key rotated, the artifact lost, and a snapshot at the same index requested
+// again. The engine rebuilds the artifact in place under the current epoch and
+// keeps the record, with its older epoch. It returns the values written, the
+// path of the rebuilt snapshot.meta, and the epochs of the record and the meta.
+func seedRebuiltSnapshot(ctx context.Context, t *testing.T, d relocateDirs, dataDir string) ([]string, string, uint64, uint64) {
+	t.Helper()
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	members := map[uint64]string{relocateReplica: "127.0.0.1:5000"}
+	if err := h.StartShard(members, false, relocateCreate(), relocateShardConfig(dataDir)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	waitForLeader(t, h, relocateShard)
+	var want []string
+	for i := range 5 {
+		v := fmt.Sprintf("rebuilt-%02d", i)
+		if _, err := h.SyncPropose(ctx, relocateShard, []byte(v)); err != nil {
+			t.Fatalf("SyncPropose %q: %v", v, err)
+		}
+		want = append(want, v)
+	}
+	opt := SnapshotOption{CompactionOverhead: 0, OverrideCompactionOverhead: true}
+	if _, err := h.SyncRequestSnapshot(ctx, relocateShard, opt); err != nil {
+		t.Fatalf("SyncRequestSnapshot: %v", err)
+	}
+	ss, err := h.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil {
+		t.Fatalf("GetSnapshot: %v", err)
+	}
+	if _, err := d.barrier.Rotate(ctx); err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	if err := os.Remove(filepath.Join(ss.Filepath, "snapshot.dat")); err != nil {
+		t.Fatalf("remove the recorded artifact: %v", err)
+	}
+	if _, err := h.SyncRequestSnapshot(ctx, relocateShard, opt); err != nil {
+		t.Fatalf("SyncRequestSnapshot (rebuild): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ss.Filepath, "snapshot.dat")); err != nil {
+		t.Fatalf("the rebuild did not restore the recorded artifact: %v", err)
+	}
+	after, err := h.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil {
+		t.Fatalf("GetSnapshot after the rebuild: %v", err)
+	}
+	metaFile := filepath.Join(ss.Filepath, "snapshot.meta")
+	raw, err := os.ReadFile(metaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := engine.ParseSnapshotMeta(raw)
+	if err != nil {
+		t.Fatalf("parse %s: %v", metaFile, err)
+	}
+	if after.Index != ss.Index || after.Epoch != ss.Epoch || !meta.EpochRecorded || meta.Epoch <= after.Epoch {
+		t.Fatalf("rebuild left record %+v and meta epoch %d (recorded %t); want the record kept at index %d epoch %d and a newer meta epoch",
+			after, meta.Epoch, meta.EpochRecorded, ss.Index, ss.Epoch)
+	}
+	return want, metaFile, after.Epoch, meta.Epoch
+}
+
+// TestRelocate_RebuiltSnapshotRelocates: the engine rebuilds a lost recorded
+// artifact under the current epoch and keeps the record's older epoch. An
+// identical copy of that valid snapshot relocates, and the replica starts
+// from it with every value.
+func TestRelocate_RebuiltSnapshotRelocates(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	barrier, strategy := newRekeyRunbookBarrier(ctx, t, "relocate-rebuilt")
+	root, d := newRelocateDirs(t)
+	d.barrier = barrier
+	dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+	want, _, _, _ := seedRebuiltSnapshot(ctx, t, d, dirA)
+	unsealRekeyRunbookBarrier(ctx, t, barrier, strategy)
+	copyTree(t, dirA, dirB)
+
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+	res, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+	if err != nil || !res.Changed {
+		t.Fatalf("RelocateReplica of a rebuilt snapshot = %+v, %v; want changed", res, err)
+	}
+	got, err := startRelocated(t, h, dirB)
+	if err != nil {
+		t.Fatalf("StartShard on B: %v", err)
+	}
+	assertValues(t, got, want)
+}
+
+// TestRelocate_RebuiltSnapshotCorruptEpochRefused: a rebuilt snapshot whose
+// snapshot.meta names an epoch above the one its frames are sealed under, in
+// the original and the copy alike so the digest comparison cannot catch it,
+// is refused as stale: once loaded, the purge-floor scan would trust that
+// epoch and could retire the key the frames need. A copy whose meta alone
+// names another epoch is refused too.
+func TestRelocate_RebuiltSnapshotCorruptEpochRefused(t *testing.T) {
+	for _, both := range []bool{true, false} {
+		t.Run(fmt.Sprintf("original_too=%t", both), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			barrier, strategy := newRekeyRunbookBarrier(ctx, t, "relocate-rebuilt-corrupt")
+			root, d := newRelocateDirs(t)
+			d.barrier = barrier
+			dirA, dirB := filepath.Join(root, "a"), filepath.Join(root, "b")
+			seedRebuiltSnapshot(ctx, t, d, dirA)
+			unsealRekeyRunbookBarrier(ctx, t, barrier, strategy)
+			copyTree(t, dirA, dirB)
+			corrupt := func(metaFile string) {
+				raw, err := os.ReadFile(metaFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				meta, err := engine.ParseSnapshotMeta(raw)
+				if err != nil {
+					t.Fatalf("parse %s: %v", metaFile, err)
+				}
+				meta.Epoch++
+				if err := os.WriteFile(metaFile, engine.MarshalSnapshotMeta(meta), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			copyMeta := filepath.Join(filepath.Dir(findNamed(t, dirB, "snapshot.dat")), "snapshot.meta")
+			corrupt(copyMeta)
+			if both {
+				corrupt(filepath.Join(filepath.Dir(findNamed(t, dirA, "snapshot.dat")), "snapshot.meta"))
+			}
+
+			h := newRelocateHost(t, d)
+			defer mustCloseHost(t, h)
+			_, err := h.RelocateReplica(relocateShard, relocateReplica, dirB)
+			var re *RelocateReplicaError
+			if !errors.As(err, &re) || !errors.Is(err, ErrRelocateStale) {
+				t.Fatalf("RelocateReplica of a rebuilt snapshot with a corrupt epoch = %v, want a stale *RelocateReplicaError", err)
+			}
+			if both && re.Op != "match snapshot to its record" {
+				t.Fatalf("refusal step = %q, want the epoch check (the digest cannot see a value both copies share)", re.Op)
+			}
+			if bs, ok, gerr := h.logdb.GetBootstrap(relocateShard, relocateReplica); gerr != nil || !ok || bs.DataDir != dirA {
+				t.Fatalf("bootstrap after the refusal = %+v, %v, %v; want DataDir %s", bs, ok, gerr, dirA)
+			}
+		})
+	}
+}
+
 // TestRelocate_WaitsForEpochPurge: a purge scan captures each loaded
 // replica's snapshot directory before it reads it. RelocateReplica waits for a
 // purge in progress, so the scan ends while the old directory still exists

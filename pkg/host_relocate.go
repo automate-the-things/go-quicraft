@@ -521,13 +521,23 @@ func (h *Host) checkRelocatedSnapshot(shardID, replicaID uint64, snapshotDir, ro
 		return refuse("match snapshot to its record", metaPath, fmt.Errorf(
 			"%w: snapshot.meta names shard %d replica %d index %d term %d, the log records index %d term %d",
 			ErrRelocateStale, m.meta.ShardID, m.meta.ReplicaID, m.meta.Index, m.meta.Term, ss.Index, ss.Term))
-	case !m.meta.EpochRecorded || m.meta.Epoch != ss.Epoch:
+	case !m.meta.EpochRecorded || m.meta.Epoch < ss.Epoch:
 		// Once the replica is loaded the purge-floor scan reads this epoch
 		// alone and keeps no key below it; the digest comparison with the
-		// original cannot catch a value both copies share.
+		// original cannot catch a value both copies share. A save records
+		// its artifact's epoch, and a rebuild of a lost artifact keeps the
+		// record and its older epoch, so the meta's is never below it.
 		return refuse("match snapshot to its record", metaPath, fmt.Errorf(
-			"%w: snapshot.meta names epoch %d (recorded %t), the log records epoch %d",
+			"%w: snapshot.meta names epoch %d (recorded %t), below the epoch %d the log records",
 			ErrRelocateStale, m.meta.Epoch, m.meta.EpochRecorded, ss.Epoch))
+	}
+	// The meta's epoch must not exceed any frame's: the purge floor would
+	// then retire a key the frames need (record <= meta <= every frame keeps
+	// each frame's key both while the replica is stopped and once it runs).
+	if m.meta.Epoch > 0 {
+		if err := h.checkFrameEpochs(dataPath, m.meta.Epoch); err != nil {
+			return refuse("match snapshot to its record", dataPath, err)
+		}
 	}
 	for _, name := range []string{dataPath, filepath.Join(snapshotDir, "snapshot.meta")} {
 		if err := h.syncFile(name); err != nil {
@@ -626,6 +636,31 @@ func (h *Host) fileDigest(name string) ([]byte, error) {
 		return nil, closeErr
 	}
 	return d.Sum(nil), nil
+}
+
+// checkFrameEpochs refuses an encrypted snapshot.dat with a frame sealed
+// under an epoch below metaEpoch, reading only the frame headers (no key).
+// An unreadable or malformed frame refuses too.
+func (h *Host) checkFrameEpochs(dataPath string, metaEpoch uint64) error {
+	f, err := h.snapshotFsys().Open(dataPath)
+	if err != nil {
+		return fmt.Errorf("open snapshot to read its frame epochs: %w", err)
+	}
+	epochs, scanErr := snapshotFrameEpochs(f)
+	closeErr := f.Close()
+	if scanErr != nil {
+		return fmt.Errorf("read the frame epochs of %s: %w", dataPath, scanErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close %s after reading its frame epochs: %w", dataPath, closeErr)
+	}
+	for _, e := range epochs {
+		if e < metaEpoch {
+			return fmt.Errorf("%w: a frame of %s is sealed under epoch %d, below the epoch %d its snapshot.meta names",
+				ErrRelocateStale, dataPath, e, metaEpoch)
+		}
+	}
+	return nil
 }
 
 // syncFile flushes the named file through the host's snapshot filesystem.
