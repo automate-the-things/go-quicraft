@@ -201,89 +201,145 @@ func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (Reloc
 		return RelocateResult{}, ErrImportInProgress
 	}
 	defer releaseImportLock()
-	if err := h.refuseLoadedReplica(shardID, replicaID); err != nil {
+	if err := h.checkRelocateArguments(shardID, replicaID, dataDir); err != nil {
 		return RelocateResult{}, err
+	}
+	p, result, done, err := h.planRelocate(shardID, replicaID, dataDir)
+	if err != nil || done {
+		return result, err
+	}
+	return h.applyRelocate(p, result)
+}
+
+// relocatePlan is what RelocateReplica has read and computed before the
+// switch: the recorded paths and the replica directories in both trees.
+type relocatePlan struct {
+	shardID         uint64
+	replicaID       uint64
+	dataDir         string
+	previousDataDir string
+	ss              logdb.Snapshot
+	hasSnapshot     bool
+	oldReplicaDir   string
+	newReplicaDir   string
+}
+
+// refuse returns the RelocateReplicaError for the plan's replica.
+func (p *relocatePlan) refuse(op, path string, err error) error {
+	return &RelocateReplicaError{ShardID: p.shardID, ReplicaID: p.replicaID, Op: op, Path: path, Err: err}
+}
+
+// checkRelocateArguments refuses a loaded or retired replica, a pending
+// RemoveData and a relative dataDir, in that order.
+func (h *Host) checkRelocateArguments(shardID, replicaID uint64, dataDir string) error {
+	if err := h.refuseLoadedReplica(shardID, replicaID); err != nil {
+		return err
 	}
 	if err := h.refuseRetiredReplica(shardID, replicaID); err != nil {
-		return RelocateResult{}, err
+		return err
 	}
 	if _, pending, err := h.readRemoveDataIntent(shardID, replicaID); err != nil {
-		return RelocateResult{}, err
+		return err
 	} else if pending {
-		return RelocateResult{}, &RelocateReplicaError{ShardID: shardID, ReplicaID: replicaID,
+		return &RelocateReplicaError{ShardID: shardID, ReplicaID: replicaID,
 			Op: "pending RemoveData", Path: dataDir, Err: ErrInvalidOperation}
 	}
-	refuse := func(op, path string, err error) (RelocateResult, error) {
-		return RelocateResult{}, &RelocateReplicaError{ShardID: shardID, ReplicaID: replicaID, Op: op, Path: path, Err: err}
-	}
 	if dataDir != "" && !filepath.IsAbs(dataDir) {
-		return refuse("relative DataDir", dataDir, ErrInvalidOperation)
+		return &RelocateReplicaError{ShardID: shardID, ReplicaID: replicaID,
+			Op: "relative DataDir", Path: dataDir, Err: ErrInvalidOperation}
 	}
+	return nil
+}
 
+// planRelocate reads the recorded bootstrap and snapshot and computes the
+// replica directories. done is true when nothing is to change; result is
+// then the one to return.
+func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocatePlan, RelocateResult, bool, error) {
 	bs, ok, err := h.logdb.GetBootstrap(shardID, replicaID)
 	if err != nil {
-		return RelocateResult{}, err
+		return nil, RelocateResult{}, true, err
 	}
 	if !ok {
 		// Nothing is recorded: StartShard makes its own checks.
-		return RelocateResult{}, nil
+		return nil, RelocateResult{}, true, nil
 	}
 	result := RelocateResult{PreviousDataDir: bs.DataDir}
 	ss, err := h.logdb.GetSnapshot(shardID, replicaID)
 	if err != nil && !errors.Is(err, logdb.ErrNoSnapshot) {
-		return RelocateResult{}, err
+		return nil, RelocateResult{}, true, err
 	}
-	hasSnapshot := err == nil && ss.Filepath != ""
-	newReplicaDir := engine.ReplicaSnapshotDir(
-		shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID), shardID, replicaID)
-	oldReplicaDir := engine.ReplicaSnapshotDir(
-		shardSnapshotBaseDir(h.cfg.NodeHostDir, bs.DataDir, shardID), shardID, replicaID)
-	if hasSnapshot {
+	p := &relocatePlan{
+		shardID:         shardID,
+		replicaID:       replicaID,
+		dataDir:         dataDir,
+		previousDataDir: bs.DataDir,
+		ss:              ss,
+		hasSnapshot:     err == nil && ss.Filepath != "",
+		newReplicaDir: engine.ReplicaSnapshotDir(
+			shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID), shardID, replicaID),
+		oldReplicaDir: engine.ReplicaSnapshotDir(
+			shardSnapshotBaseDir(h.cfg.NodeHostDir, bs.DataDir, shardID), shardID, replicaID),
+	}
+	if p.hasSnapshot {
 		result.PreviousSnapshotPath = ss.Filepath
 		result.SnapshotPath = ss.Filepath
 		recordedDir, inLayout := replicaSnapshotDirFromRecord(ss.Filepath, shardID, replicaID)
 		if !inLayout {
 			if bs.DataDir == dataDir {
 				// StartShard accepts such a record as before.
-				return result, nil
+				return nil, result, true, nil
 			}
-			return refuse("recorded snapshot path in no replica layout", ss.Filepath, ErrInvalidOperation)
+			return nil, RelocateResult{}, true, p.refuse("recorded snapshot path in no replica layout", ss.Filepath, ErrInvalidOperation)
 		}
-		oldReplicaDir = recordedDir
+		p.oldReplicaDir = recordedDir
 	}
-	if bs.DataDir == dataDir && (!hasSnapshot || oldReplicaDir == newReplicaDir) {
-		return result, nil
+	if bs.DataDir == dataDir && (!p.hasSnapshot || p.oldReplicaDir == p.newReplicaDir) {
+		return nil, result, true, nil
 	}
+	return p, result, false, nil
+}
 
-	newRoot := relocateRoot(h.cfg.NodeHostDir, dataDir)
+// checkRelocateTrees refuses a new root that is missing or not a directory
+// and old and new trees that nest.
+func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot string) error {
 	if info, err := h.snapshotFsys().Stat(newRoot); err != nil {
-		return refuse("stat new directory", newRoot, err)
+		return p.refuse("stat new directory", newRoot, err)
 	} else if !info.IsDir() {
-		return refuse("new directory is not a directory", newRoot, ErrInvalidOperation)
+		return p.refuse("new directory is not a directory", newRoot, ErrInvalidOperation)
 	}
 	// The trees are the DataDirs the two replica directories lie in. Only
 	// text is compared: a second name for one directory is allowed, and the
 	// old tree may be gone.
-	oldTree := filepath.Dir(filepath.Dir(filepath.Dir(oldReplicaDir)))
-	newTree := filepath.Dir(filepath.Dir(filepath.Dir(newReplicaDir)))
+	oldTree := filepath.Dir(filepath.Dir(filepath.Dir(p.oldReplicaDir)))
+	newTree := filepath.Dir(filepath.Dir(filepath.Dir(p.newReplicaDir)))
 	if pathWithin(oldTree, newTree) || pathWithin(newTree, oldTree) {
-		return refuse("old and new trees nest", newTree, ErrInvalidOperation)
+		return p.refuse("old and new trees nest", newTree, ErrInvalidOperation)
+	}
+	return nil
+}
+
+// applyRelocate checks the new tree and the snapshot in it, then writes the
+// one flushed record that changes both paths.
+func (h *Host) applyRelocate(p *relocatePlan, result RelocateResult) (RelocateResult, error) {
+	newRoot := relocateRoot(h.cfg.NodeHostDir, p.dataDir)
+	if err := h.checkRelocateTrees(p, newRoot); err != nil {
+		return RelocateResult{}, err
 	}
 
 	newSnapshotPath := ""
-	if hasSnapshot {
-		rel, err := filepath.Rel(oldReplicaDir, filepath.Clean(ss.Filepath))
+	if p.hasSnapshot {
+		rel, err := filepath.Rel(p.oldReplicaDir, filepath.Clean(p.ss.Filepath))
 		if err != nil {
-			return refuse("locate snapshot in new tree", ss.Filepath, err)
+			return RelocateResult{}, p.refuse("locate snapshot in new tree", p.ss.Filepath, err)
 		}
-		newSnapshotPath = filepath.Join(newReplicaDir, rel)
-		if err := h.checkRelocatedSnapshot(shardID, replicaID, newSnapshotPath, newRoot, ss); err != nil {
+		newSnapshotPath = filepath.Join(p.newReplicaDir, rel)
+		if err := h.checkRelocatedSnapshot(p.shardID, p.replicaID, newSnapshotPath, newRoot, p.ss); err != nil {
 			return RelocateResult{}, err
 		}
 	}
 
 	// The switch: one record, flushed, changes both paths.
-	if err := h.logdb.RelocateNode(shardID, replicaID, dataDir, newSnapshotPath); err != nil {
+	if err := h.logdb.RelocateNode(p.shardID, p.replicaID, p.dataDir, newSnapshotPath); err != nil {
 		return RelocateResult{}, err
 	}
 	result.Changed = true
@@ -291,14 +347,14 @@ func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (Reloc
 
 	// A plaintext scratch file orphaned in the old tree is the only thing
 	// removed there.
-	if oldReplicaDir != newReplicaDir {
-		engine.SweepStaleDecryptTmpTree(filepath.Dir(filepath.Dir(oldReplicaDir)), shardID, replicaID)
+	if p.oldReplicaDir != p.newReplicaDir {
+		engine.SweepStaleDecryptTmpTree(filepath.Dir(filepath.Dir(p.oldReplicaDir)), p.shardID, p.replicaID)
 	}
 	h.logger.Info("replica relocated",
-		"shard_id", shardID,
-		"replica_id", replicaID,
-		"previous_data_dir", bs.DataDir,
-		"data_dir", dataDir,
+		"shard_id", p.shardID,
+		"replica_id", p.replicaID,
+		"previous_data_dir", p.previousDataDir,
+		"data_dir", p.dataDir,
 		"previous_snapshot", result.PreviousSnapshotPath,
 		"snapshot", newSnapshotPath)
 	return result, nil
