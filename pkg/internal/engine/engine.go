@@ -15,6 +15,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
@@ -291,9 +292,17 @@ func (e *Engine) SetPlaintextHostRoute() {
 // while it moves a replica's recorded snapshot path: a scan that captured the
 // replica at its old directory ends while that directory still exists, and a
 // later scan reads the new path from the LogDB.
-func (e *Engine) HoldSnapshotPurge() (release func()) {
-	e.snapshots.purgeMu.Lock()
-	return e.snapshots.purgeMu.Unlock
+//
+// The wait ends with ctx: when ctx is done while the lock is held elsewhere,
+// HoldSnapshotPurge returns ctx's error and holds nothing. A holder whose
+// barrier provider blocks until shutdown therefore cannot stall a caller
+// that Close cancels. A free lock is taken even under a done ctx. release is
+// idempotent.
+func (e *Engine) HoldSnapshotPurge(ctx context.Context) (release func(), err error) {
+	if !e.snapshots.holdPurge(ctx.Done()) {
+		return nil, ctx.Err()
+	}
+	return sync.OnceFunc(e.snapshots.releasePurge), nil
 }
 
 // GlobalSafePurgeFloor returns the minimum barrier epoch still required by

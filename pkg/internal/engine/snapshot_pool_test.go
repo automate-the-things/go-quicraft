@@ -2137,7 +2137,10 @@ func TestSnapshotPool_PurgeWaitsForHold(t *testing.T) {
 	}
 	wireSnapshotNodes(p, snapshotDirNode(tmpDir, 1, 1))
 
-	release := e.HoldSnapshotPurge()
+	release, err := e.HoldSnapshotPurge(context.Background())
+	if err != nil {
+		t.Fatalf("HoldSnapshotPurge: %v", err)
+	}
 	done := make(chan struct{})
 	go func() {
 		p.purgeOldEpochs(tmpDir, 1, 1)
@@ -2161,6 +2164,111 @@ func TestSnapshotPool_PurgeWaitsForHold(t *testing.T) {
 	}
 	if barrier.PurgedBefore() != 3 {
 		t.Fatalf("purgedBefore after release = %d, want 3", barrier.PurgedBefore())
+	}
+}
+
+// TestHoldSnapshotPurge_EndsWithContext pins plan 1706, R3: a wait for the
+// purge lock ends with its context and holds nothing; a free lock is taken
+// even under a done context; release is idempotent.
+func TestHoldSnapshotPurge_EndsWithContext(t *testing.T) {
+	stopC := make(chan struct{})
+	defer close(stopC)
+	p := newSnapshotPool(2, newEpochAwareTestLogDB(3), newTestBarrier(8), nil, nil, stopC, nil)
+	e := &Engine{snapshots: p}
+
+	release, err := e.HoldSnapshotPurge(context.Background())
+	if err != nil {
+		t.Fatalf("HoldSnapshotPurge: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		r, hErr := e.HoldSnapshotPurge(ctx)
+		if r != nil {
+			r()
+		}
+		done <- hErr
+	}()
+	select {
+	case hErr := <-done:
+		t.Fatalf("second HoldSnapshotPurge returned %v while the lock was held", hErr)
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case hErr := <-done:
+		if !errors.Is(hErr, context.Canceled) {
+			t.Fatalf("HoldSnapshotPurge after cancel = %v, want context.Canceled", hErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("HoldSnapshotPurge still waiting after its context ended")
+	}
+	release()
+	release() // idempotent: a second call must not block or free a later holder
+
+	// Only a wait ends with the context: a free lock is taken under a done
+	// one, and the purge under it honours the cancellation itself.
+	again, err := e.HoldSnapshotPurge(ctx)
+	if err != nil {
+		t.Fatalf("HoldSnapshotPurge of a free lock under a done context: %v", err)
+	}
+	third := make(chan struct{})
+	go func() {
+		if r, hErr := e.HoldSnapshotPurge(context.Background()); hErr == nil {
+			r()
+		}
+		close(third)
+	}()
+	select {
+	case <-third:
+		t.Fatal("a stale release freed the lock for a third holder")
+	case <-time.After(100 * time.Millisecond):
+	}
+	again()
+	<-third
+}
+
+// TestSnapshotPool_PurgeWaitEndsAtStop pins plan 1706, R3: a snapshot
+// worker's purge waits for the lock only until the pool stops, and then
+// purges nothing, so a lock held across shutdown cannot stall engine.Stop.
+func TestSnapshotPool_PurgeWaitEndsAtStop(t *testing.T) {
+	tmpDir := t.TempDir()
+	barrier := newTestBarrier(8)
+	stopC := make(chan struct{})
+	p := newSnapshotPool(2, newEpochAwareTestLogDB(3), barrier, nil, nil, stopC, nil)
+	e := &Engine{snapshots: p}
+	dir := snapshotSaveDir(tmpDir, 1, 1, 100)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := writeTestSnapshotMetadata(dir, 100, 1, 1, 1, 4, config.NoCompression); err != nil {
+		t.Fatalf("write metadata: %v", err)
+	}
+	wireSnapshotNodes(p, snapshotDirNode(tmpDir, 1, 1))
+
+	release, err := e.HoldSnapshotPurge(context.Background())
+	if err != nil {
+		t.Fatalf("HoldSnapshotPurge: %v", err)
+	}
+	defer release()
+	done := make(chan struct{})
+	go func() {
+		p.purgeOldEpochs(tmpDir, 1, 1)
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("purgeOldEpochs ran while the purge lock was held")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(stopC)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("purgeOldEpochs still waiting for the purge lock after the pool stopped")
+	}
+	if n := barrier.PurgeCallCount(); n != 0 {
+		t.Fatalf("purge calls after the wait ended at stop = %d, want 0", n)
 	}
 }
 

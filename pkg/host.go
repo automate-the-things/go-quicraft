@@ -11705,7 +11705,18 @@ func (h *Host) purgeRetainedEpochs(ctx context.Context, epoch uint64) int {
 	// the snapshot worker's purge does: RelocateReplica holds it while it
 	// moves a stopped replica, and a floor computed across the move can miss
 	// that replica's snapshot and retire the key it needs.
-	release := h.engine.HoldSnapshotPurge()
+	// The wait ends with ctx, which Close cancels when it closes keyRotStopC
+	// (plan 1706, R3): a snapshot worker holding the lock while its barrier
+	// provider blocks until the engine stops cannot keep the rotation, and
+	// so Close, from reaching engine.Stop.
+	release, holdErr := h.engine.HoldSnapshotPurge(ctx)
+	if holdErr != nil {
+		h.logger.Debug("epoch purge after rotation abandoned: host is closing",
+			"purge_threshold", purgeThreshold,
+			"error", holdErr,
+		)
+		return 0
+	}
 	defer release()
 
 	// Clamp the retention-based threshold to the GLOBAL safe-purge
