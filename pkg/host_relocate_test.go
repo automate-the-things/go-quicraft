@@ -514,6 +514,36 @@ func TestRelocate_KilledAtEveryDestinationSync(t *testing.T) {
 	}
 }
 
+// TestRelocate_NestedNodeHostDirsRefused: with an empty DataDir the trees
+// compared are NodeHostDir/snapshots, which do not nest when one NodeHostDir
+// lies in the other. Removing the old NodeHostDir once the replica caught up
+// would remove the new one, so the call is refused and no record changes.
+func TestRelocate_NestedNodeHostDirsRefused(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	seedRelocateReplica(t, d, "", true)
+	staged := filepath.Join(root, "staged")
+	copyTree(t, d.node, staged)
+	inner := relocateDirs{wal: d.wal, node: filepath.Join(d.node, "inner")}
+	if err := os.Rename(staged, inner.node); err != nil {
+		t.Fatal(err)
+	}
+	h := newRelocateHost(t, inner)
+	defer mustCloseHost(t, h)
+	before, err := h.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.RelocateReplica(relocateShard, relocateReplica, "")
+	var re *RelocateReplicaError
+	if !errors.As(err, &re) || !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("RelocateReplica into a NodeHostDir inside the old one = %v, want *RelocateReplicaError matching ErrInvalidOperation", err)
+	}
+	after, err := h.logdb.GetSnapshot(relocateShard, relocateReplica)
+	if err != nil || after.Filepath != before.Filepath {
+		t.Fatalf("snapshot record after the refusal = %q, %v; want %q", after.Filepath, err, before.Filepath)
+	}
+}
+
 // parentSyncFailFS fails to open one directory, so syncing it fails.
 type parentSyncFailFS struct {
 	osSnapshotFS
