@@ -2190,6 +2190,88 @@ func TestNetFaultTracker_RetiredQueueKeepsItsOwnIdentities(t *testing.T) {
 	}
 }
 
+// TestNetFaultTracker_RegroupedMessagesKeepTheirOwnIdentities takes a batch
+// of two messages of equal content whose destination binding changes between
+// the lookups: the first finds its replica unbound and is dropped, the second
+// is written to the bound peer. Each identity travels beside its own message
+// through the regrouping, so the receiver reports the second send's identity,
+// never the dropped first one's, and both held copies are released once.
+func TestNetFaultTracker_RegroupedMessagesKeepTheirOwnIdentities(t *testing.T) {
+	// The hooks are set before the transports start, so every goroutine of
+	// theirs sees them.
+	var mu sync.Mutex
+	var got []uint64
+	prevRecv, prevRelease := netFaultReceive, netFaultReleaseCopy
+	netFaultReceive = func(_, _, id, _ uint64) {
+		mu.Lock()
+		got = append(got, id)
+		mu.Unlock()
+	}
+	var released atomic.Int64
+	netFaultReleaseCopy = func() { released.Add(1) }
+	t.Cleanup(func() { netFaultReceive, netFaultReleaseCopy = prevRecv, prevRelease })
+	t1, t2, _, _, cleanup := transportPair(t, 42)
+	defer cleanup()
+	if !netFaultEnabled || t1.netFault == nil {
+		t.Skip("send queues carry identities only in a quicraft_netfault build")
+	}
+	// The sender's first lookup finds the replica unbound, every later one
+	// bound: a membership change committed while the batch is regrouped. Set
+	// before any worker runs.
+	var lookups atomic.Int64
+	peer := peerLeafIdentity(t, t2)
+	t1.cfg.ReplicaIdentity = func(uint64, uint64) string {
+		if lookups.Add(1) == 1 {
+			return ""
+		}
+		return peer
+	}
+
+	target := t2.Addr().String()
+	m := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 5, Commit: 10}
+	// A queue with no worker: the test takes its batch as the worker would.
+	sq := &sendQueue{ch: make(chan proto.Message, 4), hbCh: make(chan proto.Message, 4)}
+	t1.sendQueuesMu.Lock()
+	t1.sendQueues[target] = sq
+	t1.sendQueuesMu.Unlock()
+	for _, c := range []netFaultCopy{{id: 1, gen: 1}, {id: 2, gen: 1}} {
+		if !t1.netFault.queue(t1, target, m, c, false) {
+			t.Fatal("queue reported the transport stopped")
+		}
+	}
+	// The worker takes the batch and regroups it by destination.
+	batch := []proto.Message{<-sq.ch, <-sq.ch}
+	f := t1.netFault.take(sq, batch)
+	lookups.Store(0)
+	t1.sendMixedGroups(target, batch, f)
+	f.done()
+	if n := lookups.Load(); n < 2 {
+		t.Fatalf("the batch's destinations were looked up %d times, want at least 2", n)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Give a second report time to show.
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	r := append([]uint64(nil), got...)
+	mu.Unlock()
+	if !slices.Equal(r, []uint64{2}) {
+		t.Fatalf("the receiver reported identities %v, want [2]: the written message's own", r)
+	}
+	if n := released.Load(); n != 2 {
+		t.Fatalf("%d held copies were released, want 2 (dropped and written)", n)
+	}
+}
+
 // TestTryEnqueue_RetiredWhileOfferingEntersOneQueue retires the target's send
 // queue between resolving it and offering the message (the window a
 // concurrent membership removal hits): the message must enter only the fresh
