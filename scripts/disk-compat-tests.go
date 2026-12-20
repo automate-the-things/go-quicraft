@@ -22,7 +22,8 @@
 // line, so a test's full name must identify it. Every name is compared in the
 // one form go test -v reports and the gate matches, the full '/'-joined name,
 // so a subtest named "B/C" and a subtest "C" nested under "B" are the same
-// name. A decoding test is refused when another test can take its full name
+// name. A decoding test is refused when another test of the package's test
+// binary (internal or external test package) can take its full name
 // or the full name of a test above it first (a repeated name at any depth, a
 // test in a loop or function literal, or a subtest with a computed name or
 // body above or beside it, or a call to a helper of the package that can
@@ -39,6 +40,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -98,7 +100,15 @@ func compatTests(dir, kept string) ([]string, error) {
 		decls[pkg] = indexDecls(files)
 		starters[pkg] = subtestStarters(files, decls[pkg], loader)
 	}
-	var names []string
+	// The internal and the external test package are compiled into one test
+	// binary, and either may declare a test function of the other's name:
+	// reported names are counted across every test of the directory, so a
+	// test of one package taking a decoding test's name in the other is seen.
+	// A file a build constraint leaves out is counted too, which can only
+	// refuse more.
+	counts := map[string]int{}
+	var open []string
+	var found []decodingTest
 	for _, f := range tests {
 		golden, tp := goldenImports(f, loader), testingImports(f)
 		pkg := f.Name.Name
@@ -108,22 +118,24 @@ func compatTests(dir, kept string) ([]string, error) {
 				continue
 			}
 			sc := newTestScope(fn, starters[pkg], decls[pkg], golden, tp)
-			found, err := decodingTests(fn.Name.Name, nil, fn.Body, kept, production, sc)
+			ds, err := decodingTests(fn.Name.Name, nil, fn.Body, kept, production, sc)
 			if err != nil {
 				return nil, err
 			}
-			if len(found) > 0 {
-				counts, open := reportedNames(fn, sc)
-				for _, d := range found {
-					if why := ambiguousName(d.chain, counts, open); why != "" {
-						return nil, fmt.Errorf("%s, which reads %s, %s: go test may report another test under that name", d.full(), kept, why)
-					}
-				}
+			found = append(found, ds...)
+			c, o := reportedNames(fn, sc)
+			for n, k := range c {
+				counts[n] += k
 			}
-			for _, d := range found {
-				names = append(names, d.full())
-			}
+			open = append(open, o...)
 		}
+	}
+	var names []string
+	for _, d := range found {
+		if why := ambiguousName(d.chain, counts, open); why != "" {
+			return nil, fmt.Errorf("%s, which reads %s, %s: go test may report another test under that name", d.full(), kept, why)
+		}
+		names = append(names, d.full())
 	}
 	sort.Strings(names)
 	return names, nil
@@ -452,10 +464,15 @@ func calleeName(call *ast.CallExpr) string {
 // it cannot prove identified rather than credit a sibling's PASS.
 func subtestStarters(files []*ast.File, decls *pkgDecls, loader string) map[string]bool {
 	type body struct {
-		node ast.Node
-		cs   callScope
+		node   ast.Node
+		fn     *ast.FuncDecl
+		golden map[string]bool
+		tp     testingPkg
+		seed   map[string]map[string]bool
+		dirty  bool
+		cs     callScope
 	}
-	bodies := map[string][]body{}
+	bodies := map[string][]*body{}
 	for _, f := range files {
 		golden, tp := goldenImports(f, loader), testingImports(f)
 		for _, d := range f.Decls {
@@ -466,7 +483,9 @@ func subtestStarters(files []*ast.File, decls *pkgDecls, loader string) map[stri
 					if recv := recvTypeName(d); recv != "" {
 						name = recv + "." + name
 					}
-					bodies[name] = append(bodies[name], body{d.Body, newCallScope(d, decls, golden, tp)})
+					b := &body{node: d.Body, fn: d, golden: golden, tp: tp, seed: map[string]map[string]bool{}}
+					b.cs = newSeededCallScope(d, decls, golden, tp, nil)
+					bodies[name] = append(bodies[name], b)
 				}
 			case *ast.GenDecl:
 				for _, sp := range d.Specs {
@@ -477,9 +496,48 @@ func subtestStarters(files []*ast.File, decls *pkgDecls, loader string) map[stri
 					for i, n := range vs.Names {
 						if i < len(vs.Values) {
 							v := vs.Values[i]
-							bodies[n.Name] = append(bodies[n.Name], body{v, newCallScope(v, decls, golden, tp)})
+							bodies[n.Name] = append(bodies[n.Name], &body{node: v, cs: newCallScope(v, decls, golden, tp)})
 						}
 					}
+				}
+			}
+		}
+	}
+	// A t handed to a function or method of the package, as an argument or
+	// in its receiver ("h := newHarness(t); h.open(b)"), is followed into
+	// its body: the parameter or receiver it lands in may hold a t there, to
+	// a fixed point, so a helper that hands it on to another package is a
+	// starter.
+	for changed := true; changed; {
+		changed = false
+		for _, bs := range bodies {
+			for _, b := range bs {
+				ast.Inspect(b.node, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok || !b.cs.declared(call) {
+						return true
+					}
+					for _, cb := range bodies[b.cs.calleeKey(call)] {
+						if cb.fn == nil || (len(cb.tp.names) == 0 && !cb.tp.dot) {
+							continue
+						}
+						for _, name := range handedParams(cb.fn, call, b.cs.flow, decls, cb.tp) {
+							if fs, ok := cb.seed[name]; !ok || fs != nil {
+								cb.seed[name] = nil
+								cb.dirty = true
+								changed = true
+							}
+						}
+					}
+					return true
+				})
+			}
+		}
+		for _, bs := range bodies {
+			for _, b := range bs {
+				if b.dirty {
+					b.cs = newSeededCallScope(b.fn, decls, b.golden, b.tp, b.seed)
+					b.dirty = false
 				}
 			}
 		}
@@ -503,6 +561,65 @@ func subtestStarters(files []*ast.File, decls *pkgDecls, loader string) map[stri
 		}
 	}
 	return names
+}
+
+// handedParams returns the names of fn's receiver and parameters that call,
+// resolved to fn (see callScope.declared), may hand a *testing.T of fl: the
+// receiver when the value the method is selected on may hold one, and each
+// parameter an argument that may hold one lands in (the variadic parameter
+// for the arguments past the last, every parameter for the one call
+// argument "f(g())" spreads).
+func handedParams(fn *ast.FuncDecl, call *ast.CallExpr, fl tFlow, decls *pkgDecls, tp testingPkg) []string {
+	holds := func(typ ast.Expr) bool { return decls.mayHoldT(typ, tp, false, map[string]bool{}) }
+	var out []string
+	if sel, ok := call.Fun.(*ast.SelectorExpr); ok && fn.Recv != nil && fl.mayBeT(sel.X) {
+		for _, f := range fn.Recv.List {
+			if !holds(f.Type) {
+				continue
+			}
+			for _, id := range f.Names {
+				out = append(out, id.Name)
+			}
+		}
+	}
+	var params []*ast.Ident
+	variadic := false
+	for _, f := range fn.Type.Params.List {
+		_, variadic = f.Type.(*ast.Ellipsis)
+		h := holds(f.Type)
+		if len(f.Names) == 0 || !h {
+			for range max(len(f.Names), 1) {
+				params = append(params, nil)
+			}
+			continue
+		}
+		params = append(params, f.Names...)
+	}
+	add := func(id *ast.Ident) {
+		if id != nil && id.Name != "_" {
+			out = append(out, id.Name)
+		}
+	}
+	if len(call.Args) == 1 && len(params) > 1 && fl.mayBeT(call.Args[0]) {
+		if _, spread := call.Args[0].(*ast.CallExpr); spread {
+			for _, id := range params {
+				add(id)
+			}
+			return out
+		}
+	}
+	for i, a := range call.Args {
+		if !fl.mayBeT(a) {
+			continue
+		}
+		switch {
+		case i < len(params):
+			add(params[i])
+		case variadic && len(params) > 0:
+			add(params[len(params)-1])
+		}
+	}
+	return out
 }
 
 // startsSubtest reports whether b holds a t.Run call, a call cs cannot resolve
@@ -591,15 +708,472 @@ func isTestingT(typ ast.Expr, tp testingPkg) bool {
 	return false
 }
 
-// handsT reports whether call is handed one of the names in tNames as an
-// argument.
-func handsT(call *ast.CallExpr, tNames map[string]bool) bool {
+// isTestingTPtr reports whether typ is *testing.T, the one type whose
+// methods are proven to be package testing's own. A testing.TB is an
+// interface: a type that embeds a *testing.T is one, and can declare a
+// Cleanup or Helper of its own that starts a subtest.
+func isTestingTPtr(typ ast.Expr, tp testingPkg) bool {
+	star, ok := typ.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	switch x := star.X.(type) {
+	case *ast.Ident:
+		return tp.dot && x.Name == "T"
+	case *ast.SelectorExpr:
+		pkg, ok := x.X.(*ast.Ident)
+		return ok && tp.names[pkg.Name] && x.Sel.Name == "T"
+	}
+	return false
+}
+
+// tFlow holds what is known of the values of one function that may hold a
+// *testing.T: vals, the names that may hold one (see testingTValues);
+// aliases, the names proven to hold one (see testingTAliases); and plain,
+// which reports whether a call's result is proven to hold none.
+type tFlow struct {
+	vals    map[string]bool
+	aliases map[string]bool
+	plain   func(*ast.CallExpr) bool
+	// fields maps a receiver or parameter its callers may hand a value
+	// holding a *testing.T to the fields of its struct type that may hold
+	// it (see fieldsHoldingT): only those are read as one.
+	fields map[string]map[string]bool
+	// tField reports whether x.f is a field the struct type of the local
+	// name x declares as *testing.T (see pkgDecls.tPtrField).
+	tField func(x, f string) bool
+}
+
+// holds reports whether the name may hold a *testing.T of the flow: it is
+// in vals, or has fields that may.
+func (fl tFlow) holds(name string) bool {
+	return fl.vals[name] || len(fl.fields[name]) > 0
+}
+
+// fieldHolders returns the names of fields as a set.
+func (fl tFlow) fieldHolders() map[string]bool {
+	out := map[string]bool{}
+	for name, fs := range fl.fields {
+		if len(fs) > 0 {
+			out[name] = true
+		}
+	}
+	return out
+}
+
+// handsT reports whether call can hand on a value that may hold a
+// *testing.T of the flow: an argument that may be one (see mayBeT), or a
+// receiver that may be one, or a called value that may be one (a stored
+// method value such as "f := h.Cleanup"). A call of a testing.TB method on
+// a receiver proven to be a *testing.T (see onT) hands on only its
+// arguments that are not function literals: the method starts no subtest,
+// and the body of a literal (a t.Cleanup callback, or a literal called
+// where it is written) is inspected where it is written.
+func (fl tFlow) handsT(call *ast.CallExpr) bool {
+	onT := fl.onT(call)
 	for _, arg := range call.Args {
-		if id, ok := arg.(*ast.Ident); ok && tNames[id.Name] {
+		if _, lit := arg.(*ast.FuncLit); lit && onT {
+			continue
+		}
+		if fl.mayBeT(arg) {
 			return true
 		}
 	}
+	fun := call.Fun
+	for {
+		p, ok := fun.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		fun = p.X
+	}
+	switch fun := fun.(type) {
+	case *ast.SelectorExpr:
+		return !onT && fl.mayBeT(fun.X)
+	case *ast.FuncLit:
+		return false
+	}
+	return fl.mayBeT(fun)
+}
+
+// onT reports whether call selects a method of tbMethods on a receiver
+// proven to be a *testing.T: a name in aliases. The method
+// name alone proves nothing: a harness that holds a t may declare a Cleanup
+// or Helper of its own that starts a subtest.
+func (fl tFlow) onT(call *ast.CallExpr) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || !tbMethods[sel.Sel.Name] {
+		return false
+	}
+	x := sel.X
+	for {
+		p, ok := x.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		x = p.X
+	}
+	switch x := x.(type) {
+	case *ast.Ident:
+		return fl.aliases[x.Name]
+	case *ast.SelectorExpr:
+		id, ok := x.X.(*ast.Ident)
+		return ok && fl.tField != nil && fl.tField(id.Name, x.Sel.Name)
+	}
 	return false
+}
+
+// tbMethods holds the methods of *testing.T but Run: none starts a subtest
+// or returns a *testing.T.
+var tbMethods = map[string]bool{
+	"ArtifactDir": true, "Attr": true, "Chdir": true, "Cleanup": true,
+	"Context": true, "Deadline": true, "Error": true, "Errorf": true,
+	"Fail": true, "FailNow": true, "Failed": true, "Fatal": true,
+	"Fatalf": true, "Helper": true, "Log": true, "Logf": true, "Name": true,
+	"Output": true, "Parallel": true, "Setenv": true, "Skip": true,
+	"SkipNow": true, "Skipf": true, "Skipped": true, "TempDir": true,
+}
+
+// mayBeT reports whether e cannot be proven, from its syntax alone, to hold
+// no *testing.T of the names in fl.vals: it is one of them, is read from one
+// (a field, element, sub-range, dereference or type assertion), is a composite
+// literal or a call (a conversion, or a function that may return what it is
+// handed) with one in it, or is a function literal or any other expression
+// that names one. Only a literal, an operator's result, a name not in vals,
+// the result of a testing.TB method called on a proven *testing.T (see onT)
+// and the result of a call fl.plain accepts are proven not to be.
+func (fl tFlow) mayBeT(e ast.Expr) bool {
+	switch e := e.(type) {
+	case nil, *ast.BasicLit, *ast.BinaryExpr:
+		return false
+	case *ast.Ident:
+		return fl.holds(e.Name)
+	case *ast.ParenExpr:
+		return fl.mayBeT(e.X)
+	case *ast.StarExpr:
+		return fl.mayBeT(e.X)
+	case *ast.UnaryExpr:
+		return fl.mayBeT(e.X)
+	case *ast.SelectorExpr:
+		if id, ok := e.X.(*ast.Ident); ok && !fl.vals[id.Name] && fl.fields[id.Name] != nil {
+			return fl.fields[id.Name][e.Sel.Name]
+		}
+		return fl.mayBeT(e.X)
+	case *ast.IndexExpr:
+		return fl.mayBeT(e.X)
+	case *ast.IndexListExpr:
+		return fl.mayBeT(e.X)
+	case *ast.SliceExpr:
+		return fl.mayBeT(e.X)
+	case *ast.TypeAssertExpr:
+		return fl.mayBeT(e.X)
+	case *ast.KeyValueExpr:
+		return fl.mayBeT(e.Key) || fl.mayBeT(e.Value)
+	case *ast.CompositeLit:
+		return slices.ContainsFunc(e.Elts, fl.mayBeT)
+	case *ast.CallExpr:
+		if fl.plain(e) || fl.onT(e) {
+			return false
+		}
+		return fl.mayBeT(e.Fun) || slices.ContainsFunc(e.Args, fl.mayBeT)
+	}
+	return namesT(e, fl.vals) || namesT(e, fl.fieldHolders())
+}
+
+// namesT reports whether n holds an identifier in tVals.
+func namesT(n ast.Node, tVals map[string]bool) bool {
+	found := false
+	ast.Inspect(n, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && tVals[id.Name] {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// testingTAliases returns the names root binds that are proven to hold a
+// *testing.T: every binding of the name, in root and its
+// function literals, is a parameter of that type, a variable declared with
+// that type, or the assignment of another such name ("tt := t", "var tt =
+// t", "tt = t"), to a fixed point. A name with any other binding (a
+// parameter or variable of another type, a range variable, a multi-value
+// assignment, a value of any other expression), or whose address is taken,
+// is not. Names are not scoped, which can only prove fewer.
+func testingTAliases(root ast.Node, tp testingPkg) map[string]bool {
+	bound := map[string]bool{}
+	bad := map[string]bool{}
+	from := map[string][]string{}
+	bind := func(id *ast.Ident, ok bool) {
+		if id == nil || id.Name == "_" {
+			return
+		}
+		bound[id.Name] = true
+		if !ok {
+			bad[id.Name] = true
+		}
+	}
+	edge := func(id *ast.Ident, rhs ast.Expr) {
+		for {
+			p, ok := rhs.(*ast.ParenExpr)
+			if !ok {
+				break
+			}
+			rhs = p.X
+		}
+		src, ok := rhs.(*ast.Ident)
+		bind(id, ok)
+		if ok && id != nil && id.Name != "_" {
+			from[id.Name] = append(from[id.Name], src.Name)
+		}
+	}
+	ast.Inspect(root, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncDecl:
+			if n.Recv != nil {
+				for _, f := range n.Recv.List {
+					for _, id := range f.Names {
+						bind(id, false)
+					}
+				}
+			}
+		case *ast.FuncType:
+			for _, fl := range []*ast.FieldList{n.Params, n.Results} {
+				if fl == nil {
+					continue
+				}
+				for _, f := range fl.List {
+					for _, id := range f.Names {
+						bind(id, isTestingTPtr(f.Type, tp))
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			for i, e := range n.Lhs {
+				id, _ := e.(*ast.Ident)
+				if len(n.Lhs) == len(n.Rhs) {
+					edge(id, n.Rhs[i])
+				} else {
+					bind(id, false)
+				}
+			}
+		case *ast.ValueSpec:
+			for i, id := range n.Names {
+				switch {
+				case n.Type != nil && !isTestingTPtr(n.Type, tp):
+					bind(id, false)
+				case len(n.Values) == len(n.Names):
+					edge(id, n.Values[i])
+				default:
+					bind(id, n.Type != nil && len(n.Values) == 0)
+				}
+			}
+		case *ast.RangeStmt:
+			k, _ := n.Key.(*ast.Ident)
+			v, _ := n.Value.(*ast.Ident)
+			bind(k, false)
+			bind(v, false)
+		case *ast.UnaryExpr:
+			if id, ok := n.X.(*ast.Ident); ok && n.Op == token.AND {
+				bind(id, false)
+			}
+		}
+		return true
+	})
+	aliases := map[string]bool{}
+	for name := range bound {
+		if !bad[name] {
+			aliases[name] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for name := range aliases {
+			for _, src := range from[name] {
+				if !aliases[src] {
+					delete(aliases, name)
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return aliases
+}
+
+// testingTValues returns the tFlow of root: its vals are tNames and every name root binds or assigns a value
+// that may hold one of them (see mayBeT), or that may share storage with such a
+// name (see shareRoots: "us := ts; us[0] = t" makes ts one too), to a fixed point: a local alias
+// ("tt := t", "var tt = t"), a value built from one ("h := harness{t: t}"),
+// a variable ranged over one, or a channel one is sent on. A name a field,
+// element or dereference of is assigned one counts too. Names are not
+// scoped, which can only find more values handed on.
+func testingTValues(root ast.Node, tNames map[string]bool, tp testingPkg, plain func(*ast.CallExpr) bool, fields map[string]map[string]bool, tField func(x, f string) bool) tFlow {
+	fl := tFlow{vals: maps.Clone(tNames), aliases: testingTAliases(root, tp), plain: plain, fields: fields, tField: tField}
+	vals := fl.vals
+	changed := false
+	mark := func(e ast.Expr) {
+		if id := rootIdent(e); id != nil && id.Name != "_" && !vals[id.Name] {
+			vals[id.Name] = true
+			changed = true
+		}
+	}
+	// shares links two names that may share storage: a value assigned
+	// from, or ranged over, an expression read from a name ("b := a",
+	// "p := &a", "b := a[:]", "s := []any{a}") can be written through
+	// either name, so a t stored through one is held by the other too.
+	// Only names root binds are linked: a package name or a predeclared
+	// function ("make", "os" in os.Args) shared by two assignments would
+	// otherwise link every name assigned from it.
+	shares := map[string][]string{}
+	local := boundNames(root)
+	link := func(lhs ast.Expr, rhs ast.Expr) {
+		l := rootIdent(lhs)
+		if l == nil || l.Name == "_" || !local[l.Name] {
+			return
+		}
+		for _, r := range fl.shareRoots(rhs) {
+			if r != l.Name && local[r] {
+				shares[l.Name] = append(shares[l.Name], r)
+				shares[r] = append(shares[r], l.Name)
+			}
+		}
+	}
+	assign := func(lhs, rhs []ast.Expr) {
+		if len(lhs) == len(rhs) {
+			for i := range lhs {
+				link(lhs[i], rhs[i])
+				if fl.mayBeT(rhs[i]) {
+					mark(lhs[i])
+				}
+			}
+			return
+		}
+		for _, e := range lhs {
+			for _, r := range rhs {
+				link(e, r)
+			}
+		}
+		if slices.ContainsFunc(rhs, fl.mayBeT) {
+			for _, e := range lhs {
+				mark(e)
+			}
+		}
+	}
+	for first := true; first || changed; first = false {
+		changed = false
+		ast.Inspect(root, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.AssignStmt:
+				assign(n.Lhs, n.Rhs)
+			case *ast.ValueSpec:
+				lhs := make([]ast.Expr, len(n.Names))
+				for i, id := range n.Names {
+					lhs[i] = id
+				}
+				assign(lhs, n.Values)
+			case *ast.RangeStmt:
+				link(n.Key, n.X)
+				link(n.Value, n.X)
+				if fl.mayBeT(n.X) {
+					mark(n.Key)
+					mark(n.Value)
+				}
+			case *ast.SendStmt:
+				if fl.mayBeT(n.Value) {
+					mark(n.Chan)
+				}
+			}
+			return true
+		})
+		for name := range vals {
+			for _, other := range shares[name] {
+				if !vals[other] {
+					vals[other] = true
+					changed = true
+				}
+			}
+		}
+	}
+	return fl
+}
+
+// rootIdent returns the name e is a field, element, sub-range or dereference
+// of, or e itself when it is a name; nil otherwise.
+func rootIdent(e ast.Expr) *ast.Ident {
+	for {
+		switch x := e.(type) {
+		case *ast.Ident:
+			return x
+		case *ast.ParenExpr:
+			e = x.X
+		case *ast.StarExpr:
+			e = x.X
+		case *ast.UnaryExpr:
+			e = x.X
+		case *ast.SelectorExpr:
+			e = x.X
+		case *ast.IndexExpr:
+			e = x.X
+		case *ast.IndexListExpr:
+			e = x.X
+		case *ast.SliceExpr:
+			e = x.X
+		default:
+			return nil
+		}
+	}
+}
+
+// shareRoots returns the names whose storage the value of e may share,
+// read from its syntax alone, as mayBeT reads what e may hold: the name an
+// expression is read from (a field, element, sub-range, dereference, address
+// or type assertion of it), and those of the elements of a composite literal
+// and of the receiver and arguments of a call that is not proven plain (a
+// function may return what it is handed). A literal, an operator's result
+// and the result of a plain call or of a testing.TB method on a proven
+// *testing.T share none.
+func (fl tFlow) shareRoots(e ast.Expr) []string {
+	switch e := e.(type) {
+	case nil, *ast.BasicLit, *ast.BinaryExpr, *ast.FuncLit:
+		return nil
+	case *ast.Ident:
+		return []string{e.Name}
+	case *ast.ParenExpr:
+		return fl.shareRoots(e.X)
+	case *ast.StarExpr:
+		return fl.shareRoots(e.X)
+	case *ast.UnaryExpr:
+		return fl.shareRoots(e.X)
+	case *ast.SelectorExpr:
+		return fl.shareRoots(e.X)
+	case *ast.IndexExpr:
+		return fl.shareRoots(e.X)
+	case *ast.IndexListExpr:
+		return fl.shareRoots(e.X)
+	case *ast.SliceExpr:
+		return fl.shareRoots(e.X)
+	case *ast.TypeAssertExpr:
+		return fl.shareRoots(e.X)
+	case *ast.KeyValueExpr:
+		return append(fl.shareRoots(e.Key), fl.shareRoots(e.Value)...)
+	case *ast.CompositeLit:
+		var out []string
+		for _, el := range e.Elts {
+			out = append(out, fl.shareRoots(el)...)
+		}
+		return out
+	case *ast.CallExpr:
+		if fl.plain(e) || fl.onT(e) {
+			return nil
+		}
+		out := fl.shareRoots(e.Fun)
+		for _, a := range e.Args {
+			out = append(out, fl.shareRoots(a)...)
+		}
+		return out
+	}
+	return nil
 }
 
 // testScope holds what the walkers of one test need to tell whether a call
@@ -632,11 +1206,94 @@ type pkgDecls struct {
 	// results maps a non-generic function to the type in types (or a
 	// pointer to it) its first result is declared with.
 	results map[string]string
+	// plain holds the functions ("f") and methods ("T.m") whose results are
+	// all of plain types (see plainType): their result holds no *testing.T.
+	plain map[string]bool
+	// declared holds every type name the package declares, generic,
+	// alias and interface types included.
+	declared map[string]bool
+	// specs holds each declaration of every type name the package declares
+	// (one per build variant), read by mayHoldT.
+	specs map[string][]typeSpec
+}
+
+// typeSpec is one declaration of a type of the package: the type spec and
+// the names under which its file imports package testing.
+type typeSpec struct {
+	spec *ast.TypeSpec
+	tp   testingPkg
+}
+
+// mayHoldT reports whether a parameter or receiver declared with typ, in a
+// file that imports package testing as tp, may be handed a *testing.T its
+// body can reach, read from the declarations alone. At the top (field false)
+// a type of package testing that is one (see isTestingT), an interface
+// ("any", "error", an interface the package declares or a literal one) or a
+// type parameter may. A struct may when a field's type does, read with field
+// true: there only a type of package testing that is one, and a pointer,
+// array, slice, map, channel, struct or type of the package built from one,
+// may. Not followed (the gate's limit): a type of another package, a
+// function type (a function literal's body is inspected where it is
+// written), an interface field, and a type the package declares in a file
+// that does not import package testing, which cannot name a *testing.T.
+func (d *pkgDecls) mayHoldT(typ ast.Expr, tp testingPkg, field bool, seen map[string]bool) bool {
+	switch t := typ.(type) {
+	case nil:
+		return false
+	case *ast.Ident:
+		if !d.declared[t.Name] {
+			if t.Name == "any" || t.Name == "error" {
+				return !field
+			}
+			return !field && !plainTypes[t.Name]
+		}
+		if seen[t.Name] {
+			return false
+		}
+		seen[t.Name] = true
+		for _, ts := range d.specs[t.Name] {
+			if len(ts.tp.names) == 0 && !ts.tp.dot {
+				continue
+			}
+			if (ts.spec.TypeParams != nil && !field) || d.mayHoldT(ts.spec.Type, ts.tp, field, seen) {
+				return true
+			}
+		}
+		return false
+	case *ast.SelectorExpr:
+		return isTestingT(t, tp)
+	case *ast.InterfaceType:
+		return !field
+	case *ast.FuncType:
+		return false
+	case *ast.ParenExpr:
+		return d.mayHoldT(t.X, tp, field, seen)
+	case *ast.StarExpr:
+		return isTestingT(t, tp) || d.mayHoldT(t.X, tp, field, seen)
+	case *ast.ArrayType:
+		return d.mayHoldT(t.Elt, tp, field, seen)
+	case *ast.Ellipsis:
+		return d.mayHoldT(t.Elt, tp, field, seen)
+	case *ast.ChanType:
+		return d.mayHoldT(t.Value, tp, field, seen)
+	case *ast.MapType:
+		return d.mayHoldT(t.Key, tp, field, seen) || d.mayHoldT(t.Value, tp, field, seen)
+	case *ast.StructType:
+		for _, f := range t.Fields.List {
+			if d.mayHoldT(f.Type, tp, true, seen) {
+				return true
+			}
+		}
+		return false
+	case *ast.IndexExpr, *ast.IndexListExpr:
+		return !field
+	}
+	return !field
 }
 
 // indexDecls returns the declarations of files, the files of one package.
 func indexDecls(files []*ast.File) *pkgDecls {
-	d := &pkgDecls{funcs: map[string]bool{}, methods: map[string]map[string]bool{}, types: map[string]bool{}, results: map[string]string{}}
+	d := &pkgDecls{funcs: map[string]bool{}, methods: map[string]map[string]bool{}, types: map[string]bool{}, results: map[string]string{}, plain: map[string]bool{}, declared: map[string]bool{}, specs: map[string][]typeSpec{}}
 	for _, f := range files {
 		for _, decl := range f.Decls {
 			gd, ok := decl.(*ast.GenDecl)
@@ -645,6 +1302,10 @@ func indexDecls(files []*ast.File) *pkgDecls {
 			}
 			for _, sp := range gd.Specs {
 				ts, ok := sp.(*ast.TypeSpec)
+				if ok {
+					d.declared[ts.Name.Name] = true
+					d.specs[ts.Name.Name] = append(d.specs[ts.Name.Name], typeSpec{ts, testingImports(f)})
+				}
 				if !ok || ts.TypeParams != nil || ts.Assign.IsValid() {
 					continue
 				}
@@ -665,12 +1326,14 @@ func indexDecls(files []*ast.File) *pkgDecls {
 					d.methods[recv] = map[string]bool{}
 				}
 				d.methods[recv][fn.Name.Name] = true
+				d.setPlain(recv+"."+fn.Name.Name, fn.Type)
 				continue
 			}
 			if fn.Recv != nil {
 				continue
 			}
 			d.funcs[fn.Name.Name] = true
+			d.setPlain(fn.Name.Name, fn.Type)
 			if fn.Type.TypeParams == nil && fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
 				if t := d.typeName(fn.Type.Results.List[0].Type, nil); t != "" {
 					d.results[fn.Name.Name] = t
@@ -679,6 +1342,18 @@ func indexDecls(files []*ast.File) *pkgDecls {
 		}
 	}
 	return d
+}
+
+// setPlain records whether the function or method key, declared with type
+// ft, has plain results: only when every declaration of key has. The scan
+// reads files of every build, so one key can have a declaration per build
+// variant, and the variant the test builds with is not known.
+func (d *pkgDecls) setPlain(key string, ft *ast.FuncType) {
+	ok := d.plainResults(ft)
+	if prev, seen := d.plain[key]; seen {
+		ok = ok && prev
+	}
+	d.plain[key] = ok
 }
 
 // recvTypeName returns the name of the type fn is a method of, "" when fn
@@ -701,6 +1376,52 @@ func recvTypeName(fn *ast.FuncDecl) string {
 		return id.Name
 	}
 	return ""
+}
+
+// plainResults reports whether every result ft declares is of a plain type
+// (see plainType); a function with no result is plain. Generic functions are
+// not: a type parameter can be instantiated with *testing.T.
+func (d *pkgDecls) plainResults(ft *ast.FuncType) bool {
+	if ft.TypeParams != nil {
+		return false
+	}
+	if ft.Results == nil {
+		return true
+	}
+	for _, f := range ft.Results.List {
+		if !d.plainType(f.Type) {
+			return false
+		}
+	}
+	return true
+}
+
+// plainTypes holds the predeclared types a value of which cannot hold a
+// *testing.T: the basic types. error is not one: an implementation of it
+// can hold a *testing.T.
+var plainTypes = map[string]bool{
+	"bool": true, "string": true, "byte": true, "rune": true,
+	"int": true, "int8": true, "int16": true, "int32": true, "int64": true,
+	"uint": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true,
+	"uintptr": true, "float32": true, "float64": true, "complex64": true,
+	"complex128": true,
+}
+
+// plainType reports whether typ is a predeclared type of plainTypes the
+// package does not declare again, or a pointer, array, []T or map of
+// plain types.
+func (d *pkgDecls) plainType(typ ast.Expr) bool {
+	switch t := typ.(type) {
+	case *ast.Ident:
+		return plainTypes[t.Name] && !d.declared[t.Name]
+	case *ast.StarExpr:
+		return d.plainType(t.X)
+	case *ast.ArrayType:
+		return d.plainType(t.Elt)
+	case *ast.MapType:
+		return d.plainType(t.Key) && d.plainType(t.Value)
+	}
+	return false
 }
 
 // typeName returns the name in d.types that typ, or the pointer type typ, is
@@ -746,7 +1467,8 @@ func (d *pkgDecls) exprType(e ast.Expr, bound map[string]bool) string {
 // callScope holds what is needed to resolve the calls of one function, a
 // test or a helper of the package: the package's declarations, the names the
 // function binds (see boundNames), the type each local name is declared with
-// (see localTypes), the names it binds a *testing.T to (see testingTNames),
+// (see localTypes), the names it binds a *testing.T to (see testingTNames)
+// and the names that may hold one (see testingTValues),
 // and the names under which its file imports pkg/internal/golden that it
 // does not bind again (see goldenImports).
 type callScope struct {
@@ -754,6 +1476,7 @@ type callScope struct {
 	bound  map[string]bool
 	vars   map[string]string
 	tNames map[string]bool
+	flow   tFlow
 	golden map[string]bool
 }
 
@@ -761,20 +1484,66 @@ type callScope struct {
 // package-level value of a file that imports pkg/internal/golden under the
 // names in golden and package testing as tp.
 func newCallScope(root ast.Node, decls *pkgDecls, golden map[string]bool, tp testingPkg) callScope {
+	return newSeededCallScope(root, decls, golden, tp, nil)
+}
+
+// newSeededCallScope returns the callScope of root as newCallScope does,
+// with the names in seed, a receiver or parameters its callers may hand a
+// *testing.T (see handedParams), among the names that may hold one: the
+// whole value for a nil field set, else only the fields in the set.
+func newSeededCallScope(root ast.Node, decls *pkgDecls, golden map[string]bool, tp testingPkg, seed map[string]map[string]bool) callScope {
 	bound := boundNames(root)
+	tNames := testingTNames(root, tp)
 	own := map[string]bool{}
 	for name := range golden {
 		if !bound[name] {
 			own[name] = true
 		}
 	}
-	return callScope{
+	cs := callScope{
 		decls:  decls,
 		bound:  bound,
 		vars:   localTypes(root, decls, bound),
-		tNames: testingTNames(root, tp),
+		tNames: tNames,
 		golden: own,
 	}
+	vals := maps.Clone(tNames)
+	fields := map[string]map[string]bool{}
+	for name, fs := range seed {
+		if fs == nil {
+			vals[name] = true
+		} else {
+			fields[name] = fs
+		}
+	}
+	tField := func(x, f string) bool {
+		t := cs.vars[x]
+		return t != "" && decls.tPtrField(t, f)
+	}
+	cs.flow = testingTValues(root, vals, tp, cs.plainCall, fields, tField)
+	return cs
+}
+
+// plainCall reports whether the result of call is proven to hold no
+// *testing.T: call is the shared fixture loader (see fixtureCall), or is
+// resolved like declared to a function or method of the package whose
+// results are all of plain types (see pkgDecls.plainResults).
+func (cs callScope) plainCall(call *ast.CallExpr) bool {
+	if fixtureCall(call, cs.golden) {
+		return true
+	}
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		return cs.decls.funcs[fun.Name] && !cs.bound[fun.Name] && cs.decls.plain[fun.Name]
+	case *ast.SelectorExpr:
+		x, ok := fun.X.(*ast.Ident)
+		if !ok {
+			return false
+		}
+		t := cs.vars[x.Name]
+		return t != "" && cs.decls.plain[t+"."+fun.Sel.Name]
+	}
+	return false
 }
 
 // declared reports whether call is resolved to a function or method the
@@ -805,7 +1574,22 @@ func (cs callScope) declared(call *ast.CallExpr) bool {
 // (see fixtureCall). A declared function handed a t is followed through
 // subtestStarters instead.
 func (cs callScope) handsTOff(call *ast.CallExpr) bool {
-	return !cs.declared(call) && handsT(call, cs.tNames) && !fixtureCall(call, cs.golden)
+	return !cs.declared(call) && cs.flow.handsT(call) && !fixtureCall(call, cs.golden)
+}
+
+// calleeKey returns the key subtestStarters reads the body of call under,
+// for a call declared resolves: the function's name, or "T.m" for a method
+// m of the type T of the local name it is selected on.
+func (cs callScope) calleeKey(call *ast.CallExpr) string {
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		return fun.Name
+	case *ast.SelectorExpr:
+		if x, ok := fun.X.(*ast.Ident); ok {
+			return cs.vars[x.Name] + "." + fun.Sel.Name
+		}
+	}
+	return ""
 }
 
 // localTypes maps each name root binds (its receiver, the parameters and
@@ -1039,4 +1823,35 @@ func subtestName(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// tPtrField reports whether every declaration of the local struct type
+// typeName declares field f as a *testing.T. A field so declared holds a
+// proven *testing.T or nil.
+func (d *pkgDecls) tPtrField(typeName, f string) bool {
+	specs := d.specs[typeName]
+	if len(specs) == 0 {
+		return false
+	}
+	for _, ts := range specs {
+		st, ok := ts.spec.Type.(*ast.StructType)
+		if !ok || ts.spec.TypeParams != nil {
+			return false
+		}
+		found := false
+		for _, fld := range st.Fields.List {
+			for _, id := range fld.Names {
+				if id.Name == f {
+					if !isTestingTPtr(fld.Type, ts.tp) {
+						return false
+					}
+					found = true
+				}
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }

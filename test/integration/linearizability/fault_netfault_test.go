@@ -536,8 +536,26 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		nodes := len(c.hosts)
 		c.hostsMu.RUnlock()
 		rest := otherNodes(nodes, []int{idx})
-		dropped := netfault.Injected().Partitioned
-		netfault.Isolate(replica)
+		dropped := cutDrops([]int{idx}, rest)
+		begun := recoveries.mark()
+		cut := netfault.IsolateMark(replica)
+		// Taken once the cut is in: the transport checks the cut before it
+		// numbers a stream and again before every chunk, so a stream numbered
+		// above cutMark meets the cut at its first chunk and cannot reach the
+		// node before the rejoin. A stream numbered below the mark and still
+		// in progress is stopped at its next chunk, its final chunk included;
+		// this case cannot place a cut between two chunks, so the transport's
+		// own tests pin that stop on both send paths
+		// (TestNetFaultSnapshotStream_CutMidTransfer...,
+		// TestNetFaultSendSnapshot_CutAfterOpen...,
+		// TestNetFaultSnapshotSend_FinalChunkBoundary). cut, the cut's own
+		// snapshot event number, divides the streams numbered below cutMark:
+		// one whose final chunk was written before the cut completed before
+		// it, and may be received during the isolation; one still in
+		// progress may not (SnapshotLeaks, checked once the rejoin is in). A
+		// final chunk is written and recorded finished in one step against
+		// the cut, so the cut cannot land mid-write.
+		cutMark := netfault.SnapshotMark()
 		requireInstalled(t)
 		requireCut(t, shardID, []int{idx}, rest)
 		end := w.phase(fmt.Sprintf("isolation round %d of node[%d]", round, idx), rest, []int{idx})
@@ -554,9 +572,9 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		}
 		// The window closes before the rejoin starts.
 		end()
-		roundDropped := netfault.Injected().Partitioned - dropped
+		roundDropped := cutDrops([]int{idx}, rest) - dropped
 		if roundDropped == 0 {
-			t.Fatalf("round %d: the isolation of node[%d] dropped no message", round, idx)
+			t.Fatalf("round %d: the isolation of node[%d] dropped no message on its own edges", round, idx)
 		}
 		caughtUp := func() bool {
 			l := c.findLeader(shardID)
@@ -605,7 +623,21 @@ func isolateUntilSnapshot(t *testing.T, w *faultWorkload, shardID uint64, idx in
 		// The applied index the node rejoins at, read again after the wait
 		// for an in-flight recovery, right before the rejoin.
 		atEnd := shardApplied(c, idx, shardID)
-		netfault.Rejoin(replica)
+		if netfault.SnapshotDeliveredAfter(replica, cutMark) {
+			t.Fatalf("round %d: a snapshot stream opened during the isolation of node[%d] reached it: the cut leaked", round, idx)
+		}
+		t.Logf("round %d: %d snapshot recoveries began on node[%d] during its isolation (from streams opened before the cut; none is credited, only one begun after the rejoin baseline is)",
+			round, recoveries.mark()-begun, idx)
+		rejoin := netfault.RejoinMark(replica)
+		// Bounded by the rejoin's own mark, the check covers every reception
+		// up to the moment the cut was lifted: none falls between the check
+		// and the rejoin. A reception is reported before its handler runs,
+		// so a handler still waiting on the Raft verdict at the rejoin
+		// cannot move it past the window.
+		if leaks := netfault.SnapshotLeaks(replica, cut, rejoin); len(leaks) != 0 {
+			t.Fatalf("round %d: snapshot streams %v, in progress when node[%d] was isolated, reached it during the isolation: the cut leaked",
+				round, leaks, idx)
+		}
 		t.Logf("round %d: rejoined node[%d] after %v at applied=%d; %d messages dropped, %d snapshot streams to it before the rejoin",
 			round, idx, time.Since(start), atEnd, roundDropped, streams)
 
@@ -1173,6 +1205,20 @@ func replicas(nodes []int) []uint64 {
 	return out
 }
 
+// cutDrops returns the messages the partition dropped on the edges between
+// cut and rest, both directions, over the life of the process. Random loss
+// and drops on any other edge are not in it, so the rise across a cut window
+// is the cut's own evidence.
+func cutDrops(cut, rest []int) uint64 {
+	var n uint64
+	for _, a := range replicas(cut) {
+		for _, b := range replicas(rest) {
+			n += netfault.CutDropped(a, b) + netfault.CutDropped(b, a)
+		}
+	}
+	return n
+}
+
 // requireCut fails unless the injector drops every message between cut and
 // rest in both directions. Unlike requireInstalled, link plans installed for
 // the whole run cannot satisfy it.
@@ -1216,7 +1262,7 @@ func holdCut(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold
 	t.Helper()
 	requireCut(t, shardID, cut, rest)
 	start := time.Now()
-	dropped := netfault.Injected().Partitioned
+	dropped := cutDrops(cut, rest)
 	var base uint64
 	for _, i := range append(append([]int(nil), cut...), rest...) {
 		base = max(base, shardApplied(c, i, shardID))
@@ -1239,8 +1285,8 @@ func holdCut(t *testing.T, c *testCluster, shardID uint64, cut, rest []int, hold
 				i, a, reached, base)
 		}
 	}
-	if got := netfault.Injected().Partitioned; got == dropped {
-		t.Fatalf("the cut dropped no message while it stood")
+	if got := cutDrops(cut, rest); got == dropped {
+		t.Fatalf("the cut dropped no message on its own edges while it stood")
 	}
 	t.Logf("cut %v | %v held %v: quorum side reached %d from %d", replicas(cut), replicas(rest), time.Since(start), reached, base)
 }
@@ -1374,7 +1420,7 @@ func TestFaults_Partitions(t *testing.T) {
 			to := otherNodes(numNodes, []int{leader})[ph.to]
 			from, toR := uint64(leader+1), uint64(to+1)
 			t.Logf("phase %d: block link %d->%d for %v", p, from, toR, ph.hold)
-			dropped := netfault.Injected().Partitioned
+			dropped := netfault.CutDropped(from, toR)
 			netfault.BlockLink(from, toR)
 			requireInstalled(t)
 			end := w.phase(fmt.Sprintf("%d: block link %d->%d", p, from, toR), nil, []int{to})
@@ -1382,8 +1428,8 @@ func TestFaults_Partitions(t *testing.T) {
 				t.Fatalf("link %d->%d is not blocked", from, toR)
 			}
 			sleepFor(ph.hold)
-			if netfault.Injected().Partitioned == dropped {
-				t.Fatalf("netfault dropped no message on the blocked link %d->%d", from, toR)
+			if netfault.CutDropped(from, toR) == dropped {
+				t.Fatalf("netfault dropped no message on the blocked link %d->%d itself", from, toR)
 			}
 			end()
 			netfault.HealLink(from, toR)

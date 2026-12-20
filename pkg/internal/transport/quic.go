@@ -1508,6 +1508,78 @@ var netFaultSend = netFaultSent
 // while a stream is still opening.
 var netFaultSnapshotOpening func()
 
+// netFaultSnapshotChunkWritten, when set (tests only), runs in SendSnapshot
+// of an integration build after chunk i of the stream is written: a test
+// blocks it to install a cut between two chunks of a transfer in progress.
+var netFaultSnapshotChunkWritten func(i int)
+
+// netFaultSnapshotChunkCleared, when set (tests only), runs on both snapshot
+// send paths of an integration build after chunk i cleared the cut check and
+// before it is written: a test blocks it to install a cut between the check
+// and the write. For the final chunk it runs inside the step that holds cut
+// changes back until the write returns.
+var netFaultSnapshotChunkCleared func(i uint64)
+
+// netFaultSnapshotReceiving, when set (tests only), runs on the receive path
+// of an integration build once every chunk of a stream arrived, before the
+// reception is reported: a test blocks it to have the reception land inside
+// a cut window. It is read on a receive goroutine the test does not join,
+// so it is set and cleared atomically.
+var netFaultSnapshotReceiving atomic.Pointer[func()]
+
+// netFaultSnapshotWrite runs write, the write of chunk i of the snapshot
+// stream nfStream from->to, and reports whether the chunk cleared the cut and
+// the error of write. In an integration build the chunk is checked against
+// the cut first and, when it clears, the test hook
+// netFaultSnapshotChunkCleared runs before write; the final chunk is
+// checked, written and, once its write returns, recorded finished in one step
+// against cut changes, so no cut falls between a completed final write and
+// its finish. Every chunk clears in a normal build.
+func netFaultSnapshotWrite(from, to, nfStream, i uint64, final bool, write func() error) (bool, error) {
+	if !netFaultEnabled {
+		return true, write()
+	}
+	return netFaultSnapshotChunkWrite(from, to, nfStream, final, func() error {
+		if netFaultSnapshotChunkCleared != nil {
+			netFaultSnapshotChunkCleared(i)
+		}
+		return write()
+	})
+}
+
+// netFaultSnapshotReception reports, in an integration build, that the
+// receiver of the link from->to received every chunk of the snapshot stream
+// identified stream, before its handler runs: a handler can wait on the local
+// Raft verdict, and the leak check judges the reception, not that wait. The
+// test hook netFaultSnapshotReceiving runs first. It does nothing in a normal
+// build.
+func netFaultSnapshotReception(from, to, stream uint64) {
+	if !netFaultEnabled {
+		return
+	}
+	if hook := netFaultSnapshotReceiving.Load(); hook != nil {
+		(*hook)()
+	}
+	netFaultSnapshotReceived(from, to, stream)
+}
+
+// writeSnapshotChunkFrame writes buf, the encoded chunk idx of a snapshot for
+// replica of shard, as one frame under a fresh write deadline.
+func writeSnapshotChunkFrame(stream *quic.Stream, buf []byte, frameVer byte, shardID, replicaID, idx uint64) error {
+	if err := stream.SetWriteDeadline(time.Now().Add(snapshotChunkWriteDeadline)); err != nil {
+		return err
+	}
+	if err := writeFrameAt(stream, buf, FlagNone, frameVer); err != nil {
+		return &SnapshotChunkWriteTimeoutError{
+			ShardID:   shardID,
+			ReplicaID: replicaID,
+			ChunkID:   idx,
+			Err:       err,
+		}
+	}
+	return nil
+}
+
 // netFaultReceive is how netFaultObserver reports a received message:
 // netFaultReceived, which a test replaces to count the reports.
 var netFaultReceive = netFaultReceived
@@ -2528,10 +2600,16 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	// receiver can report which stream it completed (integration builds
 	// only; see netFaultStampChunk). It is taken only once the stream is
 	// open: a mark taken while the connection or the stream was still being
-	// had must not exclude a stream that opens and delivers after it.
+	// had must not exclude a stream that opens and delivers after it. The
+	// partition is checked again in the same step, against cut changes, so
+	// a cut installed while the stream was opening refuses it rather than
+	// letting it be numbered after a mark taken under the cut.
 	var nfStream uint64
 	if netFaultEnabled {
-		nfStream = netFaultSnapshotStarted(first.From, first.ReplicaID)
+		var ok bool
+		if nfStream, ok = netFaultSnapshotStarted(first.From, first.ReplicaID); !ok {
+			return ErrStreamClosed
+		}
 	}
 
 	// The whole stream is stamped with the shard's committed version as it
@@ -2587,35 +2665,29 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 		}
 		// A cut installed mid-transfer stops the stream at the next chunk,
 		// as a partition would: a transfer that began before the cut must
-		// not finish through it. Compiled away in a normal build.
-		if netFaultEnabled && netFaultDrop(first.ShardID, first.From, first.ReplicaID) {
-			return ErrStreamClosed
-		}
-		// Copy the chunk by value so stamping DeploymentID does not mutate
-		// the caller's backing array. SendSnapshotStreaming already operates
-		// on a by-value copy via its emit callback.
-		chunk := chunks[i]
-		chunk.DeploymentID = t.cfg.DeploymentID
-		chunk.BinVer = binVer
-		chunkSz := chunk.Size()
-		chunkBuf := make([]byte, chunkSz)
-		chunkN, err := chunk.MarshalTo(chunkBuf)
+		// not finish through it; the final chunk is checked like the rest,
+		// and is written and recorded finished in one step against cut
+		// changes (see netFaultSnapshotWrite). Every chunk clears in a
+		// normal build.
+		cleared, err := netFaultSnapshotWrite(first.From, first.ReplicaID, nfStream, uint64(i), i == len(chunks)-1, func() error {
+			// The chunk is copied by value (marshalSnapshotChunk) so
+			// stamping DeploymentID does not mutate the caller's backing
+			// array. SendSnapshotStreaming already operates on a by-value
+			// copy via its emit callback.
+			chunkBuf, err := t.marshalSnapshotChunk(chunks[i], binVer, nfStream)
+			if err != nil {
+				return err
+			}
+			return writeSnapshotChunkFrame(stream, chunkBuf, frameVer, first.ShardID, first.ReplicaID, uint64(i))
+		})
 		if err != nil {
 			return err
 		}
-		if netFaultEnabled {
-			chunkBuf, chunkN = netFaultStampChunk(chunkBuf[:chunkN], nfStream)
+		if !cleared {
+			return ErrStreamClosed
 		}
-		if err := stream.SetWriteDeadline(time.Now().Add(snapshotChunkWriteDeadline)); err != nil {
-			return err
-		}
-		if err := writeFrameAt(stream, chunkBuf[:chunkN], FlagNone, frameVer); err != nil {
-			return &SnapshotChunkWriteTimeoutError{
-				ShardID:   first.ShardID,
-				ReplicaID: first.ReplicaID,
-				ChunkID:   uint64(i),
-				Err:       err,
-			}
+		if netFaultEnabled && netFaultSnapshotChunkWritten != nil {
+			netFaultSnapshotChunkWritten(i)
 		}
 	}
 
@@ -2634,6 +2706,24 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	sendOK = true
 	t.reportSnapshotSent(snapInfo, uint64(len(chunks)), snapBytes, time.Since(snapStart))
 	return nil
+}
+
+// marshalSnapshotChunk encodes one SendSnapshot chunk for the wire: the chunk
+// is taken by value and stamped with the deployment ID and the stream's binary
+// version, so the caller's backing array is never mutated, and in an
+// integration build the stream's identity is appended (netFaultStampChunk).
+func (t *QUICTransport) marshalSnapshotChunk(chunk proto.SnapshotChunk, binVer uint64, nfStream uint64) ([]byte, error) {
+	chunk.DeploymentID = t.cfg.DeploymentID
+	chunk.BinVer = binVer
+	buf := make([]byte, chunk.Size())
+	n, err := chunk.MarshalTo(buf)
+	if err != nil {
+		return nil, err
+	}
+	if netFaultEnabled {
+		buf, n = netFaultStampChunk(buf[:n], nfStream)
+	}
+	return buf[:n], nil
 }
 
 // closeSnapshotStream closes an outbound snapshot stream when its send
@@ -2761,10 +2851,14 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 		return err
 	}
 	defer t.closeSnapshotStream(stream, meta.ShardID, meta.ReplicaID)
-	// Named once open; see SendSnapshot.
+	// Named once open, with the partition checked again in the same step;
+	// see SendSnapshot.
 	var nfStream uint64
 	if netFaultEnabled {
-		nfStream = netFaultSnapshotStarted(meta.From, meta.ReplicaID)
+		var ok bool
+		if nfStream, ok = netFaultSnapshotStarted(meta.From, meta.ReplicaID); !ok {
+			return ErrStreamClosed
+		}
 	}
 
 	// Write snapshot header first.
@@ -2818,33 +2912,27 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 			return ErrStreamClosed
 		default:
 		}
-		// A cut installed mid-transfer stops the stream at the next chunk,
-		// as a partition would: a transfer that began before the cut must
-		// not finish through it. Compiled away in a normal build.
-		if netFaultEnabled && netFaultDrop(meta.ShardID, meta.From, meta.ReplicaID) {
-			return ErrStreamClosed
-		}
-		chunk.DeploymentID = t.cfg.DeploymentID
-		chunk.BinVer = binVer
-		chunkSz := chunk.Size()
-		chunkBuf := make([]byte, chunkSz)
-		chunkN, marshalErr := chunk.MarshalTo(chunkBuf)
-		if marshalErr != nil {
-			return marshalErr
-		}
-		if netFaultEnabled {
-			chunkBuf, chunkN = netFaultStampChunk(chunkBuf[:chunkN], nfStream)
-		}
-		if deadlineErr := stream.SetWriteDeadline(time.Now().Add(snapshotChunkWriteDeadline)); deadlineErr != nil {
-			return deadlineErr
-		}
-		if writeErr := writeFrameAt(stream, chunkBuf[:chunkN], FlagNone, frameVer); writeErr != nil {
-			return &SnapshotChunkWriteTimeoutError{
-				ShardID:   meta.ShardID,
-				ReplicaID: meta.ReplicaID,
-				ChunkID:   chunkIdx,
-				Err:       writeErr,
+		// A cut installed mid-transfer stops the stream at the next chunk;
+		// the final chunk is written and recorded finished in one step
+		// against cut changes (see SendSnapshot).
+		cleared, writeErr := netFaultSnapshotWrite(meta.From, meta.ReplicaID, nfStream, chunkIdx, chunkIdx+1 >= meta.ChunkCount, func() error {
+			chunk.DeploymentID = t.cfg.DeploymentID
+			chunk.BinVer = binVer
+			chunkBuf := make([]byte, chunk.Size())
+			chunkN, marshalErr := chunk.MarshalTo(chunkBuf)
+			if marshalErr != nil {
+				return marshalErr
 			}
+			if netFaultEnabled {
+				chunkBuf, chunkN = netFaultStampChunk(chunkBuf[:chunkN], nfStream)
+			}
+			return writeSnapshotChunkFrame(stream, chunkBuf[:chunkN], frameVer, meta.ShardID, meta.ReplicaID, chunkIdx)
+		})
+		if writeErr != nil {
+			return writeErr
+		}
+		if !cleared {
+			return ErrStreamClosed
 		}
 		snapBytes += int64(len(chunk.Data))
 		chunkIdx++

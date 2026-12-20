@@ -40,6 +40,7 @@ var _ logdb.LogDB = (*MemDB)(nil)
 var _ logdb.AtRestProtectedLogDB = (*MemDB)(nil)
 
 var _ logdb.LogMemoryReporter = (*MemDB)(nil)
+var _ logdb.LogHoldStore = (*MemDB)(nil)
 
 // entryOverheadBytes is the fixed per-entry byte overhead charged against the
 // IterateEntries maxSize budget. It is pinned to logdb.EntryOverheadBytes so
@@ -54,14 +55,17 @@ type nodeKey struct {
 
 // nodeData holds all persisted state for a single (shardID, replicaID) pair.
 type nodeData struct {
-	mu         sync.RWMutex
-	state      logdb.State
-	hasState   bool
-	entries    []logdb.Entry
-	snapshot   logdb.Snapshot
-	hasSnap    bool
-	bootstrap  logdb.Bootstrap
-	hasBoot    bool
+	mu        sync.RWMutex
+	state     logdb.State
+	hasState  bool
+	entries   []logdb.Entry
+	snapshot  logdb.Snapshot
+	hasSnap   bool
+	bootstrap logdb.Bootstrap
+	hasBoot   bool
+	// hold is the node's log hold, kept while hasHold; see SaveLogHold.
+	hold       logdb.LogHold
+	hasHold    bool
 	membership logdb.Membership
 	// compactedTo is the highest index removed by RemoveEntriesTo. It is the
 	// node's compaction floor and outlives the entry slice: after a full
@@ -1023,6 +1027,65 @@ func (m *MemDB) GetBootstrap(shardID uint64, replicaID uint64) (logdb.Bootstrap,
 	boot := nd.bootstrap
 	boot.Addresses = copyAddrMap(nd.bootstrap.Addresses)
 	return boot, true, nil
+}
+
+// SaveLogHold records a log hold for the node, replacing any earlier one. A
+// hold with a zero Index or an unknown Cause is refused with
+// logdb.ErrInvalidLogHold, as waldb refuses it.
+func (m *MemDB) SaveLogHold(shardID uint64, replicaID uint64, hold logdb.LogHold) error {
+	if m.closed.Load() {
+		return logdb.ErrClosed
+	}
+	if !logdb.ValidLogHold(hold) {
+		return logdb.ErrInvalidLogHold
+	}
+	if err := m.beginWrite(); err != nil {
+		return err
+	}
+	defer m.removalMu.RUnlock()
+	return m.withNode(shardID, replicaID, func(nd *nodeData) error {
+		nd.hold = hold
+		nd.hasHold = true
+		return nil
+	})
+}
+
+// GetLogHold returns the node's log hold and whether it is held.
+func (m *MemDB) GetLogHold(shardID uint64, replicaID uint64) (logdb.LogHold, bool, error) {
+	if m.closed.Load() {
+		return logdb.LogHold{}, false, logdb.ErrClosed
+	}
+	nd, err := m.readNode(shardID, replicaID)
+	if err != nil || nd == nil {
+		return logdb.LogHold{}, false, err
+	}
+	nd.mu.RLock()
+	defer nd.mu.RUnlock()
+	if !nd.hasHold {
+		return logdb.LogHold{}, false, nil
+	}
+	return nd.hold, true, nil
+}
+
+// ClearLogHold ends the node's log hold. It does nothing for a node that holds
+// no hold.
+func (m *MemDB) ClearLogHold(shardID uint64, replicaID uint64) error {
+	if m.closed.Load() {
+		return logdb.ErrClosed
+	}
+	if err := m.beginWrite(); err != nil {
+		return err
+	}
+	defer m.removalMu.RUnlock()
+	nd := m.getNode(shardID, replicaID)
+	if nd == nil {
+		return nil
+	}
+	nd.mu.Lock()
+	defer nd.mu.Unlock()
+	nd.hold = logdb.LogHold{}
+	nd.hasHold = false
+	return nil
 }
 
 // getNode returns the nodeData for the given key, or nil if it does not exist.
