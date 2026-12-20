@@ -575,6 +575,28 @@ func (H) Open(t *testing.T, b []byte) {
 func Start(t *testing.T, b []byte) {
 	t.Run("old", func(t *testing.T) { t.Skip("later") })
 }
+
+// W holds a t and declares a Cleanup of its own, which starts a subtest.
+type W struct{ T *testing.T }
+
+func (w W) Cleanup() {
+	w.T.Run("old", func(t *testing.T) { t.Skip("later") })
+}
+
+// R embeds a *testing.T, so it is a testing.TB, and declares a Cleanup of
+// its own, which starts a subtest.
+type R struct{ *testing.T }
+
+func (r R) Cleanup(f func()) {
+	r.T.Run("old", func(t *testing.T) { t.Skip("later") })
+}
+
+// Reach starts a subtest on the t err holds, when it holds one.
+func Reach(err error, b []byte) {
+	if h, ok := err.(interface{ TB() *testing.T }); ok {
+		h.TB().Run("old", func(t *testing.T) { t.Skip("later") })
+	}
+}
 `
 	// sameNameMethodReadsKept names the kept file and calls Decode, then
 	// hands its t to extharness.H's Open, which starts a subtest that skips.
@@ -626,6 +648,298 @@ func TestDecodesPrevious(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkOld(t, b)
+}
+`
+	// aliasHandsTOffReadsKept decodes the kept bytes in a test that hands a
+	// local alias of its t to another package's function, which starts a
+	// subtest that skips: the test is not a leaf.
+	aliasHandsTOffReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	tt := t
+	extharness.Start(tt, b)
+}
+`
+	// localHarnessReadsKept decodes the kept bytes in a test that builds a
+	// harness the package declares holding its t and calls the harness's
+	// own method, which hands the stored t to a helper of another package
+	// that starts a subtest that skips.
+	localHarnessReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+type harness struct{ t *testing.T }
+
+func newHarness(t *testing.T) *harness { return &harness{t: t} }
+
+func (h *harness) open(b []byte) { extharness.Start(h.t, b) }
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t)
+	h.open(b)
+}
+`
+	// sharedStorageReadsKept decodes the kept bytes in a test that stores
+	// its t through one slice and hands an element of another slice sharing
+	// that storage to a helper of another package that starts a subtest
+	// that skips.
+	sharedStorageReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	ts := make([]*testing.T, 1)
+	us := ts
+	us[0] = t
+	extharness.Start(ts[0], b)
+}
+`
+	// harnessCleanupReadsKept decodes the kept bytes in a test that builds a
+	// harness of another package holding its t and calls the harness's own
+	// Cleanup, which starts a subtest that skips: a method named like one of
+	// testing.TB proves nothing on a receiver that is not a *testing.T.
+	harnessCleanupReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	h := extharness.W{T: t}
+	h.Cleanup()
+}
+`
+	// errorHoldsTReadsKept decodes the kept bytes in a test that has a local
+	// helper wrap its t in an error and hands the error to another package,
+	// which starts a subtest that skips on the t it holds: an error result
+	// can hold a *testing.T.
+	errorHoldsTReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+type tErr struct{ t *testing.T }
+
+func (e tErr) Error() string   { return "wrapped" }
+func (e tErr) TB() *testing.T { return e.t }
+
+func wrap(t *testing.T) error { return tErr{t} }
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	werr := wrap(t)
+	extharness.Reach(werr, b)
+}
+`
+	// methodValueReadsKept decodes the kept bytes in a test that stores the
+	// Cleanup method of a harness holding its t in a local and calls it: the
+	// method starts a subtest that skips, so the test is not a leaf.
+	methodValueReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	h := extharness.W{T: t}
+	cleanup := h.Cleanup
+	cleanup()
+}
+`
+	// tbWrapperReadsKept decodes the kept bytes in a test that hands a
+	// local helper's testing.TB parameter a wrapper of its t whose own
+	// Cleanup starts a subtest that skips: a testing.TB is an interface, so
+	// its method names prove nothing of the value behind it.
+	tbWrapperReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func tidy(tb testing.TB) { tb.Cleanup(func() {}) }
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	tidy(extharness.R{T: t})
+}
+`
+	// buildVariantReadsKept decodes the kept bytes in a test that calls the
+	// Cleanup of a harness a local helper builds around its t; the
+	// helperVariant file declares the same helper for another build, with
+	// an int result. A result is plain only when every declaration of the
+	// function has plain results.
+	buildVariantReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extharness"
+)
+
+func holder(t *testing.T) extharness.W { return extharness.W{T: t} }
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(b); err != nil {
+		t.Fatal(err)
+	}
+	h := holder(t)
+	h.Cleanup()
+}
+`
+	// helperVariant declares buildVariantReadsKept's holder for a build
+	// that never runs, with a result that holds no *testing.T.
+	helperVariant = `//go:build never
+
+package proto
+
+import "testing"
+
+func holder(t *testing.T) int { return 0 }
+`
+	// cleanupReadsKept decodes the kept bytes in a leaf test that registers
+	// an inline t.Cleanup callback capturing t to report a cleanup error:
+	// the callback starts no subtest, so the test is a leaf.
+	cleanupReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q", got)
+	}
+}
+`
+	// internalShadowsExternal is a test of the internal package with the
+	// name of the external package's decoding test and a passing subtest
+	// "old": both are compiled into one test binary, the internal one runs
+	// first, so it is reported as TestDecodesPrevious/old and the decoding
+	// one as TestDecodesPrevious#01/old.
+	internalShadowsExternal = `package proto
+
+import "testing"
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {})
+}
+`
+	// externalSkipsKept decodes the kept bytes in the external test package
+	// in a subtest that skips.
+	externalSkipsKept = `package proto_test
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	t.Run("old", func(t *testing.T) {
+		t.Skip("later")
+		b, _ := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+		if _, err := proto.Decode(b); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 `
 	// localMethodReadsKept decodes the kept bytes in a test that hands its t
@@ -1168,6 +1482,14 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 			t.Fatalf("gate failed with t handed to a resolved local method: %v\n%s", err, out)
 		}
 	})
+	t.Run("retained record read in a leaf test with an inline t.Cleanup callback passes", func(t *testing.T) {
+		r := released(t)
+		r.write("pkg/proto/golden_previous_test.go", cleanupReadsKept)
+		r.commit("report a cleanup error through t")
+		if out, err := r.gateAt(prev, version); err != nil {
+			t.Fatalf("gate failed with an inline t.Cleanup callback in the decoding test: %v\n%s", err, out)
+		}
+	})
 	goldenSrc := readFile(t, filepath.Join(repoRoot, "pkg/internal/golden/golden.go"))
 	for _, tc := range []struct {
 		name  string
@@ -1184,6 +1506,22 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, sameNameMethodReadsKept},
 		{"kept copy decoded beside a local helper handing t to another package is refused",
 			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, helperHandsTOffReadsKept},
+		{"kept copy decoded beside a local alias of t handed to another package is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, aliasHandsTOffReadsKept},
+		{"kept copy decoded beside a local harness method handing its stored t to another package is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, localHarnessReadsKept},
+		{"kept copy decoded beside t stored through a slice sharing storage handed to another package is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, sharedStorageReadsKept},
+		{"kept copy decoded beside a harness's own Cleanup method on a value holding t is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, harnessCleanupReadsKept},
+		{"kept copy decoded beside an error a local helper wraps t in handed to another package is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, errorHoldsTReadsKept},
+		{"kept copy decoded beside a stored method value of a harness holding t is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, methodValueReadsKept},
+		{"kept copy decoded beside a wrapper of t handed to a local helper's testing.TB is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness}, tbWrapperReadsKept},
+		{"kept copy decoded beside a helper whose other build variant has a plain result is refused",
+			map[string]string{"pkg/proto/extharness/extharness.go": extHarness, "pkg/proto/holder_variant_test.go": helperVariant}, buildVariantReadsKept},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := released(t)
@@ -1248,6 +1586,10 @@ func TestDiskFormatGate_RetainedOlderRecords(t *testing.T) {
 		}},
 		{"decode subtest a helper starts skipped under a parent that names the kept copy fails", func(r *diskGateRepo) {
 			r.write("pkg/proto/golden_previous_test.go", helperSubtestSkipsKept)
+		}},
+		{"external decode subtest skipped behind a passing internal subtest of the same name fails", func(r *diskGateRepo) {
+			r.write("pkg/proto/golden_previous_test.go", externalSkipsKept)
+			r.write("pkg/proto/shadow_internal_test.go", internalShadowsExternal)
 		}},
 		{"kept copy rewritten fails", func(r *diskGateRepo) {
 			r.write(diskGateKept, "new bytes\x00\x09")
