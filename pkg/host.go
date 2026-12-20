@@ -13941,7 +13941,27 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 		}
 	}
 
-	return persisted, nil
+	// Step 4: a log hold alone is a restart. A replica whose log, state and
+	// snapshot are gone but whose hold survived lost acknowledged entries; it
+	// is not the shard's first start, and the bootstrap entry must not be
+	// written again over the log it lost.
+	held, holdErr := h.logHeld(shardID, replicaID)
+	if holdErr != nil {
+		return false, holdErr
+	}
+
+	return persisted || held, nil
+}
+
+// logHeld reports whether the replica has a log hold. A LogDB that is no
+// logdb.LogHoldStore can hold no hold.
+func (h *Host) logHeld(shardID, replicaID uint64) (bool, error) {
+	holds, ok := h.logdb.(logdb.LogHoldStore)
+	if !ok {
+		return false, nil
+	}
+	_, held, err := holds.GetLogHold(shardID, replicaID)
+	return held, err
 }
 
 // logdbMembershipToProto converts a logdb.Membership to a proto.Membership.
