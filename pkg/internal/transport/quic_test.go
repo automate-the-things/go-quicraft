@@ -2002,10 +2002,12 @@ func TestNetFaultHeldCopy_PendingDuringAnActiveWrite(t *testing.T) {
 }
 
 // TestNetFaultIdentity_RoundTrip sends two messages of equal content over a
-// faulted link and checks that the identity each send registered is the
-// identity the receiver reports for it, and that the handler never sees the
-// identities themselves. In a normal build nothing is registered, nothing is
-// reported and the wire carries only the two messages.
+// faulted link, releasing the later send first, and checks that the receiver
+// reports each reception under its own send's identity, in the order
+// received, that the injector counts the one inversion, and that the handler
+// never sees the identities themselves. In a normal build nothing is
+// registered, nothing is reported and the wire carries only the two
+// messages.
 func TestNetFaultIdentity_RoundTrip(t *testing.T) {
 	netfault.Heal()
 	t.Cleanup(netfault.Heal)
@@ -2028,10 +2030,9 @@ func TestNetFaultIdentity_RoundTrip(t *testing.T) {
 	t.Cleanup(func() { netFaultSend, netFaultReceive = prevSend, prevRecv })
 	netfault.SetLinkFaults(1, 2, netfault.LinkFaults{Delay: time.Millisecond})
 
-	t1, _, _, handler2, cleanup := transportPair(t, 42)
+	t1, t2, _, handler2, cleanup := transportPair(t, 42)
 	defer cleanup()
 	m := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 5, Commit: 10}
-	t1.Send([]proto.Message{m, m})
 
 	requests := func() []proto.Message {
 		var all []proto.Message
@@ -2040,37 +2041,67 @@ func TestNetFaultIdentity_RoundTrip(t *testing.T) {
 		}
 		return all
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for len(requests()) < 2 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	reqs := requests()
-	if len(reqs) != 2 {
-		t.Fatalf("the receiver's handler got %d messages, want the 2 sent", len(reqs))
-	}
-	for i := range reqs {
-		if reqs[i].ShardID != m.ShardID || reqs[i].Term != m.Term {
-			t.Fatalf("the receiver's handler got %+v, want only the sent messages", reqs[i])
+	waitRequests := func(n int) []proto.Message {
+		deadline := time.Now().Add(10 * time.Second)
+		for len(requests()) < n && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
 		}
+		reqs := requests()
+		if len(reqs) != n {
+			t.Fatalf("the receiver's handler got %d messages, want %d", len(reqs), n)
+		}
+		for i := range reqs {
+			if reqs[i].ShardID != m.ShardID || reqs[i].Term != m.Term {
+				t.Fatalf("the receiver's handler got %+v, want only the sent messages", reqs[i])
+			}
+		}
+		return reqs
 	}
-	mu.Lock()
-	defer mu.Unlock()
+
 	if !netFaultEnabled {
+		t1.Send([]proto.Message{m, m})
+		waitRequests(2)
+		mu.Lock()
+		defer mu.Unlock()
 		if len(sent) != 0 || len(got) != 0 {
 			t.Fatalf("a normal build registered %+v and reported %+v, want nothing", sent, got)
 		}
 		return
 	}
-	if len(sent) != 2 || sent[0].id == 0 || sent[0].id == sent[1].id {
-		t.Fatalf("the sender registered %+v, want two sends with distinct identities", sent)
+
+	// Two sends of equal content, decided and registered in send order, are
+	// released in the reverse order: the second is written and received
+	// before the first is enqueued. Only identities carried through the
+	// transport tell the two receptions apart.
+	first, second := netFaultDecide(1, 1, 2), netFaultDecide(1, 1, 2)
+	if first.ID == 0 || second.ID == 0 || first.ID == second.ID || second.Seq != first.Seq+1 {
+		t.Fatalf("the plan decided %+v and %+v, want two sends with distinct identities in sequence", first, second)
 	}
-	if len(got) != 2 {
-		t.Fatalf("the receiver reported %+v, want the 2 sends %+v", got, sent)
+	first.Delay, second.Delay = 0, 0
+	inversions := netfault.Inversions(1, 2)
+	for _, a := range []netFaultAction{first, second} {
+		netFaultSend(1, 2, a.ID, a.Gen, a.Seq)
 	}
-	for _, s := range sent {
-		if got[0] != s && got[1] != s {
-			t.Fatalf("send %+v was never reported on receipt; reported %+v", s, got)
+	target := t2.Addr().String()
+	for i, a := range []netFaultAction{second, first} {
+		if !t1.netFaultDeliver(target, m, a, false) {
+			t.Fatal("netFaultDeliver reported the transport stopped")
 		}
+		waitRequests(i + 1)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantSent := []ident{{1, 2, first.ID, first.Gen}, {1, 2, second.ID, second.Gen}}
+	if !slices.Equal(sent, wantSent) {
+		t.Fatalf("the sender registered %+v, want %+v", sent, wantSent)
+	}
+	wantGot := []ident{{1, 2, second.ID, second.Gen}, {1, 2, first.ID, first.Gen}}
+	if !slices.Equal(got, wantGot) {
+		t.Fatalf("the receiver reported %+v, want the second send then the first %+v", got, wantGot)
+	}
+	if n := netfault.Inversions(1, 2) - inversions; n != 1 {
+		t.Fatalf("the injector counted %d inversions, want 1: the first send received after the second", n)
 	}
 }
 
