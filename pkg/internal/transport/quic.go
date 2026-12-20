@@ -356,6 +356,12 @@ type QUICTransport struct {
 	// which a concurrent retirement or idle prune can close that queue.
 	enqueueRaceHook func(addr string)
 
+	// enqueueOfferHook, when set (tests only), runs in tryEnqueue under
+	// sendQueuesMu (read) after the queue was found open and before the
+	// message is offered to it: the interval a concurrent retirement or idle
+	// prune must not be able to enter.
+	enqueueOfferHook func(addr string)
+
 	// frameWriteHook, when set (tests only), runs in sendFrame on the worker
 	// that writes a frame, after its stream is resolved and right before the
 	// frame is written: a test blocks it to hold a write in progress.
@@ -1271,10 +1277,11 @@ type netFaultTracker struct {
 // netFaultFlight holds the identities of the batch one send queue's worker is
 // writing, until the write returns. Only that worker touches it.
 type netFaultFlight struct {
-	// taken holds, per content key, the identities not yet carried by a frame.
-	taken map[uint64][]netFaultCopy
-	// written counts the held copies a frame already carried.
-	written int
+	// ids holds message i's identity at i, in the batch's order. The worker
+	// carries each identity with its own message through grouping by
+	// destination, dropping and framing, so a message never takes on the
+	// identity of another message of equal content.
+	ids []netFaultCopy
 }
 
 func newNetFaultTracker() *netFaultTracker {
@@ -1322,9 +1329,11 @@ func (nf *netFaultTracker) offer(t *QUICTransport, addr string, m proto.Message,
 }
 
 // take moves the identities of batch, which sq's worker just took from sq,
-// from queued into the flight that worker writes.
+// from queued into the flight that worker writes, one per message: the
+// queue is FIFO, so the i-th message of a content key in batch is the
+// oldest of that key still queued.
 func (nf *netFaultTracker) take(sq *sendQueue, batch []proto.Message) *netFaultFlight {
-	f := &netFaultFlight{taken: make(map[uint64][]netFaultCopy)}
+	f := &netFaultFlight{ids: make([]netFaultCopy, len(batch))}
 	nf.mu.Lock()
 	defer nf.mu.Unlock()
 	byKey := nf.queued[sq]
@@ -1339,7 +1348,7 @@ func (nf *netFaultTracker) take(sq *sendQueue, batch []proto.Message) *netFaultF
 		} else {
 			byKey[k] = fifo[1:]
 		}
-		f.taken[k] = append(f.taken[k], fifo[0])
+		f.ids[i] = fifo[0]
 	}
 	if len(byKey) == 0 {
 		delete(nf.queued, sq)
@@ -1347,36 +1356,40 @@ func (nf *netFaultTracker) take(sq *sendQueue, batch []proto.Message) *netFaultF
 	return f
 }
 
-// carry returns msgs followed by a carrier of their identities, popped from
-// f in order; a nil f (a batch no send queue took) carries none.
-func (f *netFaultFlight) carry(msgs []proto.Message) []proto.Message {
-	copies := make([]netFaultCopy, len(msgs))
-	if f != nil {
-		for i := range msgs {
-			k := netFaultKey(&msgs[i])
-			if fifo := f.taken[k]; len(fifo) > 0 {
-				copies[i] = fifo[0]
-				f.taken[k] = fifo[1:]
-				if copies[i].id != 0 {
-					f.written++
-				}
-			}
-		}
+// netFaultIDs returns the identities of f's batch, or nil for a nil f.
+func (f *netFaultFlight) netFaultIDs() []netFaultCopy {
+	if f == nil {
+		return nil
 	}
+	return f.ids
+}
+
+// netFaultCarrying returns msgs followed by a carrier of ids, where ids[i] is
+// msgs[i]'s identity; a nil ids (a batch no send queue took) carries none.
+func netFaultCarrying(msgs []proto.Message, ids []netFaultCopy) []proto.Message {
+	copies := make([]netFaultCopy, len(msgs))
+	copy(copies, ids)
 	reqs := make([]proto.Message, len(msgs), len(msgs)+1)
 	copy(reqs, msgs)
 	return append(reqs, netFaultCarrier(copies))
 }
 
+// netFaultSpan returns ids[lo:hi], the identities of the messages lo to hi of
+// the batch ids travels with, clamped to ids; nil when ids is nil (a batch
+// that carries no identities).
+func netFaultSpan(ids []netFaultCopy, lo, hi int) []netFaultCopy {
+	if ids == nil {
+		return nil
+	}
+	hi = min(hi, len(ids))
+	return ids[min(lo, hi):hi]
+}
+
 // done releases every held copy of f, written or discarded, once the write
 // returned.
 func (f *netFaultFlight) done() {
-	n := f.written
-	for _, fifo := range f.taken {
-		n += netFaultHeld(fifo)
-	}
-	f.written = 0
-	clear(f.taken)
+	n := netFaultHeld(f.ids)
+	f.ids = nil
 	for range n {
 		netFaultReleaseCopy()
 	}
@@ -1408,14 +1421,15 @@ func netFaultHeld(fifo []netFaultCopy) int {
 	return n
 }
 
-// netFaultCarry appends the identity carrier of f to mb's messages in an
+// netFaultCarry appends the carrier of ids, the identities of mb's messages
+// in order, to mb's messages in an
 // integration build and returns the batch's payload size with it; in a
 // normal build it returns payloadSize and leaves mb alone.
-func (t *QUICTransport) netFaultCarry(mb *proto.MessageBatch, f *netFaultFlight, payloadSize int) int {
+func (t *QUICTransport) netFaultCarry(mb *proto.MessageBatch, ids []netFaultCopy, payloadSize int) int {
 	if !netFaultEnabled || t.netFault == nil {
 		return payloadSize
 	}
-	mb.Requests = f.carry(mb.Requests)
+	mb.Requests = netFaultCarrying(mb.Requests, ids)
 	return mb.Size()
 }
 
@@ -1487,6 +1501,84 @@ var netFaultReleaseCopy = netFaultRelease
 // netFaultSend is how Send registers an identified send: netFaultSent, which
 // a test replaces to see the identities sent.
 var netFaultSend = netFaultSent
+
+// netFaultSnapshotOpening, when set (tests only), runs in both snapshot send
+// paths of an integration build after the destination is resolved and before
+// the connection and the stream are had: a test blocks it to take a mark
+// while a stream is still opening.
+var netFaultSnapshotOpening func()
+
+// netFaultSnapshotChunkWritten, when set (tests only), runs in SendSnapshot
+// of an integration build after chunk i of the stream is written: a test
+// blocks it to install a cut between two chunks of a transfer in progress.
+var netFaultSnapshotChunkWritten func(i int)
+
+// netFaultSnapshotChunkCleared, when set (tests only), runs on both snapshot
+// send paths of an integration build after chunk i cleared the cut check and
+// before it is written: a test blocks it to install a cut between the check
+// and the write. For the final chunk it runs inside the step that holds cut
+// changes back until the write returns.
+var netFaultSnapshotChunkCleared func(i uint64)
+
+// netFaultSnapshotReceiving, when set (tests only), runs on the receive path
+// of an integration build once every chunk of a stream arrived, before the
+// reception is reported: a test blocks it to have the reception land inside
+// a cut window. It is read on a receive goroutine the test does not join,
+// so it is set and cleared atomically.
+var netFaultSnapshotReceiving atomic.Pointer[func()]
+
+// netFaultSnapshotWrite runs write, the write of chunk i of the snapshot
+// stream nfStream from->to, and reports whether the chunk cleared the cut and
+// the error of write. In an integration build the chunk is checked against
+// the cut first and, when it clears, the test hook
+// netFaultSnapshotChunkCleared runs before write; the final chunk is
+// checked, written and, once its write returns, recorded finished in one step
+// against cut changes, so no cut falls between a completed final write and
+// its finish. Every chunk clears in a normal build.
+func netFaultSnapshotWrite(from, to, nfStream, i uint64, final bool, write func() error) (bool, error) {
+	if !netFaultEnabled {
+		return true, write()
+	}
+	return netFaultSnapshotChunkWrite(from, to, nfStream, final, func() error {
+		if netFaultSnapshotChunkCleared != nil {
+			netFaultSnapshotChunkCleared(i)
+		}
+		return write()
+	})
+}
+
+// netFaultSnapshotReception reports, in an integration build, that the
+// receiver of the link from->to received every chunk of the snapshot stream
+// identified stream, before its handler runs: a handler can wait on the local
+// Raft verdict, and the leak check judges the reception, not that wait. The
+// test hook netFaultSnapshotReceiving runs first. It does nothing in a normal
+// build.
+func netFaultSnapshotReception(from, to, stream uint64) {
+	if !netFaultEnabled {
+		return
+	}
+	if hook := netFaultSnapshotReceiving.Load(); hook != nil {
+		(*hook)()
+	}
+	netFaultSnapshotReceived(from, to, stream)
+}
+
+// writeSnapshotChunkFrame writes buf, the encoded chunk idx of a snapshot for
+// replica of shard, as one frame under a fresh write deadline.
+func writeSnapshotChunkFrame(stream *quic.Stream, buf []byte, frameVer byte, shardID, replicaID, idx uint64) error {
+	if err := stream.SetWriteDeadline(time.Now().Add(snapshotChunkWriteDeadline)); err != nil {
+		return err
+	}
+	if err := writeFrameAt(stream, buf, FlagNone, frameVer); err != nil {
+		return &SnapshotChunkWriteTimeoutError{
+			ShardID:   shardID,
+			ReplicaID: replicaID,
+			ChunkID:   idx,
+			Err:       err,
+		}
+	}
+	return nil
+}
 
 // netFaultReceive is how netFaultObserver reports a received message:
 // netFaultReceived, which a test replaces to count the reports.
@@ -1676,6 +1768,9 @@ func (t *QUICTransport) tryEnqueue(addr string, msg proto.Message) (*sendQueue, 
 			// Retired or pruned since it was resolved: take a fresh queue.
 			t.sendQueuesMu.RUnlock()
 			continue
+		}
+		if t.enqueueOfferHook != nil {
+			t.enqueueOfferHook(addr)
 		}
 		select {
 		case ch <- msg:
@@ -1963,7 +2058,7 @@ func (t *QUICTransport) sendQueued(target string, sq *sendQueue, batch []proto.M
 		f = t.netFault.take(sq, batch)
 		defer f.done()
 	}
-	t.sendToTarget(target, batch, f)
+	t.sendToTarget(target, batch, f.netFaultIDs())
 }
 
 // sendToTarget dispatches a batch of messages to a single target, routing
@@ -1979,15 +2074,15 @@ func (t *QUICTransport) sendQueued(target string, sq *sendQueue, batch []proto.M
 // replica a node hosts presents that node's identity — and each group carries
 // its identity down to the connection it takes (getStream, getConnection),
 // through any re-dial or retry on the way.
-func (t *QUICTransport) sendToTarget(target string, batch []proto.Message, f *netFaultFlight) {
+func (t *QUICTransport) sendToTarget(target string, batch []proto.Message, ids []netFaultCopy) {
 	if t.cfg.ReplicaIdentity == nil || len(batch) == 0 {
-		t.sendGroup(target, "", batch, f)
+		t.sendGroup(target, "", batch, ids)
 		return
 	}
 	want := t.cfg.ReplicaIdentity(batch[0].ShardID, batch[0].To)
 	for i := 1; i < len(batch); i++ {
 		if t.cfg.ReplicaIdentity(batch[i].ShardID, batch[i].To) != want {
-			t.sendMixedGroups(target, batch, f)
+			t.sendMixedGroups(target, batch, ids)
 			return
 		}
 	}
@@ -1995,28 +2090,44 @@ func (t *QUICTransport) sendToTarget(target string, batch []proto.Message, f *ne
 		t.dropUnbound(target, batch)
 		return
 	}
-	t.sendGroup(target, want, batch, f)
+	t.sendGroup(target, want, batch, ids)
+}
+
+// sendGroupOf is the messages of one destination identity, with the netfault
+// identity of each (nil outside an integration build) beside it.
+type sendGroupOf struct {
+	msgs []proto.Message
+	ids  []netFaultCopy
 }
 
 // sendMixedGroups sends a batch whose messages are for replicas bound to
 // different identities, one group per identity, in the order each identity
-// first appears; order within a group is preserved.
-func (t *QUICTransport) sendMixedGroups(target string, batch []proto.Message, f *netFaultFlight) {
+// first appears; order within a group is preserved. Each message's netfault
+// identity travels in its group with it, so a group dropped or sent out of
+// batch order never shifts an identity onto another message.
+func (t *QUICTransport) sendMixedGroups(target string, batch []proto.Message, ids []netFaultCopy) {
 	var order []string
-	groups := make(map[string][]proto.Message)
+	groups := make(map[string]*sendGroupOf)
 	for i := range batch {
 		want := t.cfg.ReplicaIdentity(batch[i].ShardID, batch[i].To)
-		if _, seen := groups[want]; !seen {
+		g, seen := groups[want]
+		if !seen {
+			g = &sendGroupOf{}
+			groups[want] = g
 			order = append(order, want)
 		}
-		groups[want] = append(groups[want], batch[i])
+		g.msgs = append(g.msgs, batch[i])
+		if ids != nil {
+			g.ids = append(g.ids, netFaultSpan(ids, i, i+1)...)
+		}
 	}
 	for _, want := range order {
+		g := groups[want]
 		if want == "" {
-			t.dropUnbound(target, groups[want])
+			t.dropUnbound(target, g.msgs)
 			continue
 		}
-		t.sendGroup(target, want, groups[want], f)
+		t.sendGroup(target, want, g.msgs, g.ids)
 	}
 }
 
@@ -2028,13 +2139,14 @@ func (t *QUICTransport) dropUnbound(target string, msgs []proto.Message) {
 	}
 }
 
-// sendGroup sends messages that must all reach the peer presenting want; f
-// holds their netfault identities (nil outside an integration build).
-func (t *QUICTransport) sendGroup(target, want string, batch []proto.Message, f *netFaultFlight) {
+// sendGroup sends messages that must all reach the peer presenting want; ids
+// holds their netfault identities in order (nil outside an integration
+// build).
+func (t *QUICTransport) sendGroup(target, want string, batch []proto.Message, ids []netFaultCopy) {
 	if t.hbPrefix != nil && isHeartbeatBatch(batch) {
 		t.sendHeartbeatBatch(target, want, batch)
 	} else {
-		t.sendBatchCarrying(target, want, batch, f)
+		t.sendBatchCarrying(target, want, batch, ids)
 	}
 }
 
@@ -2081,8 +2193,10 @@ func (t *QUICTransport) sendBatch(target string, msgs []proto.Message) {
 }
 
 // sendBatchCarrying is sendBatch whose frames carry the netfault identities
-// f holds for msgs.
-func (t *QUICTransport) sendBatchCarrying(target, want string, msgs []proto.Message, f *netFaultFlight) {
+// ids holds for msgs, ids[i] beside msgs[i]: a frame carries the identities
+// of exactly the messages it writes, and a message dropped as unsendable
+// takes its identity with it.
+func (t *QUICTransport) sendBatchCarrying(target, want string, msgs []proto.Message, ids []netFaultCopy) {
 	headerSize := batchHeaderSize(t.localAddr())
 	if netFaultEnabled && t.netFault != nil {
 		// Room for the identity carrier sendFrame appends.
@@ -2093,10 +2207,12 @@ func (t *QUICTransport) sendBatchCarrying(target, want string, msgs []proto.Mess
 		if err != nil {
 			t.dropUnsendable(target, &msgs[0], headerSize, err)
 			msgs = msgs[1:]
+			ids = netFaultSpan(ids, 1, len(ids))
 			continue
 		}
-		t.sendFrame(target, want, msgs[:n], payload, f)
+		t.sendFrame(target, want, msgs[:n], payload, netFaultSpan(ids, 0, n))
 		msgs = msgs[n:]
+		ids = netFaultSpan(ids, n, len(ids))
 	}
 }
 
@@ -2164,7 +2280,7 @@ func (t *QUICTransport) PeerFrameRejections() uint64 {
 // sendBatch already measured the group at, which it has verified fits a frame;
 // a stale value can only under-size the buffer, which MarshalTo reports as
 // ErrBufferTooSmall on the drop path below. Errors are logged and dropped.
-func (t *QUICTransport) sendFrame(target, want string, msgs []proto.Message, payloadSize int, f *netFaultFlight) { //nolint:gocognit // metrics instrumentation adds branches
+func (t *QUICTransport) sendFrame(target, want string, msgs []proto.Message, payloadSize int, ids []netFaultCopy) { //nolint:gocognit // metrics instrumentation adds branches
 	debugOn := debugEnabled()
 	var sendStart time.Time
 	if t.metrics != nil || debugOn {
@@ -2180,7 +2296,7 @@ func (t *QUICTransport) sendFrame(target, want string, msgs []proto.Message, pay
 		Requests:      msgs,
 	}
 
-	sz := t.netFaultCarry(&mb, f, payloadSize)
+	sz := t.netFaultCarry(&mb, ids, payloadSize)
 	bufPtr := t.getBuf(sz + FrameHeaderSize)
 	buf := (*bufPtr)[:sz+FrameHeaderSize]
 
@@ -2454,19 +2570,14 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	if err != nil {
 		return err
 	}
-	// The stream's identity rides at the end of each chunk frame, so the
-	// receiver can report which stream it completed (integration builds
-	// only; see netFaultStampChunk).
-	var nfStream uint64
-	if netFaultEnabled {
-		nfStream = netFaultSnapshotStarted(first.From, first.ReplicaID)
-	}
-
 	// A snapshot is the whole state machine: it goes only over a connection
 	// to the replica it is for (see sendToTarget).
 	want, bound := t.wantFor(first.ShardID, first.ReplicaID)
 	if !bound {
 		return &DialError{Target: target, Err: &DialIdentityError{}}
+	}
+	if netFaultEnabled && netFaultSnapshotOpening != nil {
+		netFaultSnapshotOpening()
 	}
 	conn, err := t.getConnection(target, want)
 	if err != nil {
@@ -2485,6 +2596,21 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 		return err
 	}
 	defer t.closeSnapshotStream(stream, first.ShardID, first.ReplicaID)
+	// The stream's identity rides at the end of each chunk frame, so the
+	// receiver can report which stream it completed (integration builds
+	// only; see netFaultStampChunk). It is taken only once the stream is
+	// open: a mark taken while the connection or the stream was still being
+	// had must not exclude a stream that opens and delivers after it. The
+	// partition is checked again in the same step, against cut changes, so
+	// a cut installed while the stream was opening refuses it rather than
+	// letting it be numbered after a mark taken under the cut.
+	var nfStream uint64
+	if netFaultEnabled {
+		var ok bool
+		if nfStream, ok = netFaultSnapshotStarted(first.From, first.ReplicaID); !ok {
+			return ErrStreamClosed
+		}
+	}
 
 	// The whole stream is stamped with the shard's committed version as it
 	// stands now, so a switch committed mid-transfer cannot split it.
@@ -2539,35 +2665,29 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 		}
 		// A cut installed mid-transfer stops the stream at the next chunk,
 		// as a partition would: a transfer that began before the cut must
-		// not finish through it. Compiled away in a normal build.
-		if netFaultEnabled && netFaultDrop(first.ShardID, first.From, first.ReplicaID) {
-			return ErrStreamClosed
-		}
-		// Copy the chunk by value so stamping DeploymentID does not mutate
-		// the caller's backing array. SendSnapshotStreaming already operates
-		// on a by-value copy via its emit callback.
-		chunk := chunks[i]
-		chunk.DeploymentID = t.cfg.DeploymentID
-		chunk.BinVer = binVer
-		chunkSz := chunk.Size()
-		chunkBuf := make([]byte, chunkSz)
-		chunkN, err := chunk.MarshalTo(chunkBuf)
+		// not finish through it; the final chunk is checked like the rest,
+		// and is written and recorded finished in one step against cut
+		// changes (see netFaultSnapshotWrite). Every chunk clears in a
+		// normal build.
+		cleared, err := netFaultSnapshotWrite(first.From, first.ReplicaID, nfStream, uint64(i), i == len(chunks)-1, func() error {
+			// The chunk is copied by value (marshalSnapshotChunk) so
+			// stamping DeploymentID does not mutate the caller's backing
+			// array. SendSnapshotStreaming already operates on a by-value
+			// copy via its emit callback.
+			chunkBuf, err := t.marshalSnapshotChunk(chunks[i], binVer, nfStream)
+			if err != nil {
+				return err
+			}
+			return writeSnapshotChunkFrame(stream, chunkBuf, frameVer, first.ShardID, first.ReplicaID, uint64(i))
+		})
 		if err != nil {
 			return err
 		}
-		if netFaultEnabled {
-			chunkBuf, chunkN = netFaultStampChunk(chunkBuf[:chunkN], nfStream)
+		if !cleared {
+			return ErrStreamClosed
 		}
-		if err := stream.SetWriteDeadline(time.Now().Add(snapshotChunkWriteDeadline)); err != nil {
-			return err
-		}
-		if err := writeFrameAt(stream, chunkBuf[:chunkN], FlagNone, frameVer); err != nil {
-			return &SnapshotChunkWriteTimeoutError{
-				ShardID:   first.ShardID,
-				ReplicaID: first.ReplicaID,
-				ChunkID:   uint64(i),
-				Err:       err,
-			}
+		if netFaultEnabled && netFaultSnapshotChunkWritten != nil {
+			netFaultSnapshotChunkWritten(i)
 		}
 	}
 
@@ -2586,6 +2706,24 @@ func (t *QUICTransport) SendSnapshot(chunks []proto.SnapshotChunk) error {
 	sendOK = true
 	t.reportSnapshotSent(snapInfo, uint64(len(chunks)), snapBytes, time.Since(snapStart))
 	return nil
+}
+
+// marshalSnapshotChunk encodes one SendSnapshot chunk for the wire: the chunk
+// is taken by value and stamped with the deployment ID and the stream's binary
+// version, so the caller's backing array is never mutated, and in an
+// integration build the stream's identity is appended (netFaultStampChunk).
+func (t *QUICTransport) marshalSnapshotChunk(chunk proto.SnapshotChunk, binVer uint64, nfStream uint64) ([]byte, error) {
+	chunk.DeploymentID = t.cfg.DeploymentID
+	chunk.BinVer = binVer
+	buf := make([]byte, chunk.Size())
+	n, err := chunk.MarshalTo(buf)
+	if err != nil {
+		return nil, err
+	}
+	if netFaultEnabled {
+		buf, n = netFaultStampChunk(buf[:n], nfStream)
+	}
+	return buf[:n], nil
 }
 
 // closeSnapshotStream closes an outbound snapshot stream when its send
@@ -2687,17 +2825,14 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 	if err != nil {
 		return err
 	}
-	// See SendSnapshot.
-	var nfStream uint64
-	if netFaultEnabled {
-		nfStream = netFaultSnapshotStarted(meta.From, meta.ReplicaID)
-	}
-
 	// A snapshot is the whole state machine: it goes only over a connection
 	// to the replica it is for (see sendToTarget).
 	want, bound := t.wantFor(meta.ShardID, meta.ReplicaID)
 	if !bound {
 		return &DialError{Target: target, Err: &DialIdentityError{}}
+	}
+	if netFaultEnabled && netFaultSnapshotOpening != nil {
+		netFaultSnapshotOpening()
 	}
 	conn, err := t.getConnection(target, want)
 	if err != nil {
@@ -2716,6 +2851,15 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 		return err
 	}
 	defer t.closeSnapshotStream(stream, meta.ShardID, meta.ReplicaID)
+	// Named once open, with the partition checked again in the same step;
+	// see SendSnapshot.
+	var nfStream uint64
+	if netFaultEnabled {
+		var ok bool
+		if nfStream, ok = netFaultSnapshotStarted(meta.From, meta.ReplicaID); !ok {
+			return ErrStreamClosed
+		}
+	}
 
 	// Write snapshot header first.
 	if err := stream.SetWriteDeadline(time.Now().Add(snapshotChunkWriteDeadline)); err != nil {
@@ -2768,33 +2912,27 @@ func (t *QUICTransport) SendSnapshotStreaming(meta SnapshotHeader, produce Snaps
 			return ErrStreamClosed
 		default:
 		}
-		// A cut installed mid-transfer stops the stream at the next chunk,
-		// as a partition would: a transfer that began before the cut must
-		// not finish through it. Compiled away in a normal build.
-		if netFaultEnabled && netFaultDrop(meta.ShardID, meta.From, meta.ReplicaID) {
-			return ErrStreamClosed
-		}
-		chunk.DeploymentID = t.cfg.DeploymentID
-		chunk.BinVer = binVer
-		chunkSz := chunk.Size()
-		chunkBuf := make([]byte, chunkSz)
-		chunkN, marshalErr := chunk.MarshalTo(chunkBuf)
-		if marshalErr != nil {
-			return marshalErr
-		}
-		if netFaultEnabled {
-			chunkBuf, chunkN = netFaultStampChunk(chunkBuf[:chunkN], nfStream)
-		}
-		if deadlineErr := stream.SetWriteDeadline(time.Now().Add(snapshotChunkWriteDeadline)); deadlineErr != nil {
-			return deadlineErr
-		}
-		if writeErr := writeFrameAt(stream, chunkBuf[:chunkN], FlagNone, frameVer); writeErr != nil {
-			return &SnapshotChunkWriteTimeoutError{
-				ShardID:   meta.ShardID,
-				ReplicaID: meta.ReplicaID,
-				ChunkID:   chunkIdx,
-				Err:       writeErr,
+		// A cut installed mid-transfer stops the stream at the next chunk;
+		// the final chunk is written and recorded finished in one step
+		// against cut changes (see SendSnapshot).
+		cleared, writeErr := netFaultSnapshotWrite(meta.From, meta.ReplicaID, nfStream, chunkIdx, chunkIdx+1 >= meta.ChunkCount, func() error {
+			chunk.DeploymentID = t.cfg.DeploymentID
+			chunk.BinVer = binVer
+			chunkBuf := make([]byte, chunk.Size())
+			chunkN, marshalErr := chunk.MarshalTo(chunkBuf)
+			if marshalErr != nil {
+				return marshalErr
 			}
+			if netFaultEnabled {
+				chunkBuf, chunkN = netFaultStampChunk(chunkBuf[:chunkN], nfStream)
+			}
+			return writeSnapshotChunkFrame(stream, chunkBuf[:chunkN], frameVer, meta.ShardID, meta.ReplicaID, chunkIdx)
+		})
+		if writeErr != nil {
+			return writeErr
+		}
+		if !cleared {
+			return ErrStreamClosed
 		}
 		snapBytes += int64(len(chunk.Data))
 		chunkIdx++

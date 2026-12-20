@@ -17,6 +17,7 @@ package waldb
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -68,6 +69,7 @@ type metaSegments struct {
 	snapshot     uint64
 	bootstrap    uint64
 	compact      uint64
+	hold         uint64
 	hasState     bool
 	hasSnapshot  bool
 	hasBootstrap bool
@@ -94,6 +96,10 @@ type metaSegments struct {
 	// before joins were recorded has no bootstrap flag and needs none.
 	relocateMissingBootstrap bool
 	relocateMissingSnapshot  bool
+	// hasHold pins the segment of the node's latest log-hold record, an
+	// ended one included: while an ended record is the latest, an older
+	// hold record still on disk must not be the last one replay reads.
+	hasHold bool
 }
 
 // WALBarrier is the encryption interface used by WAL segments. It mirrors
@@ -552,6 +558,11 @@ type walShard struct {
 
 	// Per-node snapshot metadata. Protected by dataMu.
 	snapshots map[nodeKey]logdb.Snapshot
+
+	// Per-node log holds that have not ended (record payloadTypeLogHold).
+	// A node whose latest hold record is an ended one has no entry here; its
+	// record's segment stays pinned in metaSegments. Protected by dataMu.
+	holds map[nodeKey]logdb.LogHold
 
 	// Per-node compaction markers. Protected by dataMu.
 	compactedTo map[nodeKey]uint64
@@ -1058,7 +1069,8 @@ func (s *walShard) dropNodeLocked(key nodeKey) bool {
 	_, hasSnapshot := s.snapshots[key]
 	_, hasFloor := s.compactedTo[key]
 	_, hasPins := s.metaSegments[key]
-	found := hasIndex || hasState || hasBootstrap || hasSnapshot || hasFloor || hasPins
+	_, hasHold := s.holds[key]
+	found := hasIndex || hasState || hasBootstrap || hasSnapshot || hasFloor || hasPins || hasHold
 	delete(s.indexes, key)
 	if v, ok := s.entryBytes.LoadAndDelete(key); ok {
 		s.totalEntryBytes.Add(-v.(*atomic.Uint64).Load())
@@ -1067,6 +1079,7 @@ func (s *walShard) dropNodeLocked(key nodeKey) bool {
 	delete(s.states, key)
 	delete(s.bootstraps, key)
 	delete(s.snapshots, key)
+	delete(s.holds, key)
 	delete(s.compactedTo, key)
 	delete(s.metaSegments, key)
 	return found
@@ -1289,6 +1302,7 @@ func openWALShard(idx int, dir string, opts dbOptions, barrier WALBarrier, metri
 		states:        make(map[nodeKey]logdb.State),
 		bootstraps:    make(map[nodeKey]logdb.Bootstrap),
 		snapshots:     make(map[nodeKey]logdb.Snapshot),
+		holds:         make(map[nodeKey]logdb.LogHold),
 		compactedTo:   make(map[nodeKey]uint64),
 		knownSegments: make(map[uint64]bool),
 		segmentEpochs: make(map[uint64]uint64),
@@ -2160,6 +2174,10 @@ const (
 	// another data directory: it replaces the bootstrap record's DataDir and
 	// the snapshot record's Filepath in one record (DB.RelocateNode).
 	payloadTypeRelocate byte = 0x10
+	// payloadTypeLogHold is a node's log hold (logHoldRecordSize): ShardID,
+	// ReplicaID, Index, Term and Cause. The last record for a node counts; an
+	// all-zero Index, Term and Cause means the hold ended.
+	payloadTypeLogHold byte = 0x0f
 )
 
 // ErrUnsupportedSnapshotCompression is returned when a snapshot record
@@ -2224,6 +2242,12 @@ func (s *walShard) replayRecord(rec []byte, segID uint64) (skipped int, reason s
 		// Fatal: skipping it would start the node from the directory it was
 		// moved away from.
 		if rerr := s.replayRelocate(data, segID); rerr != nil {
+			return 0, "", rerr
+		}
+	case payloadTypeLogHold:
+		// Fatal: a skipped hold record lets a replica that lost acknowledged
+		// entries vote again as if it had not.
+		if rerr := s.replayLogHold(data, segID); rerr != nil {
 			return 0, "", rerr
 		}
 	default:
@@ -2973,6 +2997,54 @@ func (s *walShard) replayCompaction(data []byte, segID uint64) error {
 			}
 		}
 	}
+	return nil
+}
+
+// logHoldRecordSize is the payloadTypeLogHold record after its type byte:
+// ShardID, ReplicaID, Index, Term and Cause.
+const logHoldRecordSize = 8 * 5
+
+// errMalformedLogHoldRecord wraps logdb.ErrInvalidLogHold for a hold record
+// replay refuses.
+var errMalformedLogHoldRecord = fmt.Errorf("waldb: malformed log hold record: %w", logdb.ErrInvalidLogHold)
+
+// replayLogHold replays a payloadTypeLogHold record. The last record for a
+// node counts. An all-zero Index, Term and Cause ends the hold; any other
+// record must be a hold SaveLogHold would accept, and a record of another
+// length is refused. Every refusal is fatal: a hold dropped at replay lets a
+// replica that lost acknowledged entries vote as if it had not.
+func (s *walShard) replayLogHold(data []byte, segID uint64) error {
+	if len(data) != logHoldRecordSize {
+		slog.Error("waldb: malformed log hold record during replay",
+			"segment_id", segID, "length", len(data), "expected", logHoldRecordSize)
+		return errMalformedLogHoldRecord
+	}
+	key := nodeKey{
+		ShardID:   binary.LittleEndian.Uint64(data[0:]),
+		ReplicaID: binary.LittleEndian.Uint64(data[8:]),
+	}
+	hold := logdb.LogHold{
+		Index: binary.LittleEndian.Uint64(data[16:]),
+		Term:  binary.LittleEndian.Uint64(data[24:]),
+		Cause: binary.LittleEndian.Uint64(data[32:]),
+	}
+	if s.holds == nil {
+		s.holds = make(map[nodeKey]logdb.LogHold)
+	}
+	switch {
+	case hold == logdb.LogHold{}:
+		delete(s.holds, key)
+	case logdb.ValidLogHold(hold):
+		s.holds[key] = hold
+	default:
+		slog.Error("waldb: invalid log hold record during replay",
+			"segment_id", segID, "shard_id", key.ShardID, "replica_id", key.ReplicaID,
+			"index", hold.Index, "term", hold.Term, "cause", hold.Cause)
+		return errMalformedLogHoldRecord
+	}
+	// Pin the segment of the latest record, an ended one included, so GC
+	// keeps it: see metaSegments.hasHold.
+	s.setHoldSegment(key, segID)
 	return nil
 }
 
@@ -4654,6 +4726,47 @@ func (s *walShard) writeBootstrap(key nodeKey, shardID, replicaID uint64, bs log
 	return nil
 }
 
+// writeLogHold writes a payloadTypeLogHold record for key and publishes it.
+// The zero hold writes the ended record. Non-batch only: writeRecord
+// fdatasyncs inline, so the record is durable when this returns nil. Caller
+// holds mu.
+func (s *walShard) writeLogHold(key nodeKey, hold logdb.LogHold) error {
+	if s.batchMode {
+		return errLogHoldBatchMode
+	}
+	buf := s.getMarshalBuf(1 + logHoldRecordSize)
+	buf[0] = payloadTypeLogHold
+	binary.LittleEndian.PutUint64(buf[1:], key.ShardID)
+	binary.LittleEndian.PutUint64(buf[9:], key.ReplicaID)
+	binary.LittleEndian.PutUint64(buf[17:], hold.Index)
+	binary.LittleEndian.PutUint64(buf[25:], hold.Term)
+	binary.LittleEndian.PutUint64(buf[33:], hold.Cause)
+	landing, err := s.writeRecord(buf[:1+logHoldRecordSize])
+	if err != nil {
+		return err
+	}
+	// Commit point, as in writeBootstrap.
+	s.dataMu.Lock()
+	if s.holds == nil {
+		s.holds = make(map[nodeKey]logdb.LogHold)
+	}
+	if hold == (logdb.LogHold{}) {
+		delete(s.holds, key)
+	} else {
+		s.holds[key] = hold
+	}
+	s.setHoldSegment(key, landing.segID)
+	s.advanceCommittedHWM(landing.segID)
+	s.applyEpochLocked(&landing)
+	s.dataMu.Unlock()
+	s.releaseSealPin(&landing)
+	return nil
+}
+
+// errLogHoldBatchMode reports a log-hold write attempted inside a SaveState
+// batch, which would defer its fdatasync past the caller's return.
+var errLogHoldBatchMode = errors.New("waldb: log hold write in batch mode")
+
 // getMarshalBuf returns a slice from the reusable marshal buffer, allocating
 // or growing it as needed. The initial allocation is deferred until the first
 // call (lazy shard initialization).
@@ -4863,6 +4976,13 @@ func (db *DB) RemoveEntriesTo(shardID, replicaID, index uint64) error {
 	// every mutator of it holds shard.mu as well.
 	if cur, ok := shard.compactedTo[key]; ok && index <= cur {
 		return nil
+	}
+
+	// Carry the latest log-hold record forward before the marker, so a
+	// segment this compaction frees is not kept only for it. Its segment
+	// stays pinned until the rewrite lands.
+	if err := db.rewriteLogHoldLocked(shard, key); err != nil {
+		return err
 	}
 
 	// Capture the pre-write segment position so a failed write leaves nothing
@@ -5271,6 +5391,9 @@ func (db *DB) ListNodeInfo() ([]logdb.NodeInfo, error) {
 		for key := range shard.snapshots {
 			seen[key] = true
 		}
+		for key := range shard.holds {
+			seen[key] = true
+		}
 		shard.dataMu.RUnlock()
 	}
 
@@ -5344,6 +5467,91 @@ func (db *DB) GetBootstrap(shardID, replicaID uint64) (logdb.Bootstrap, bool, er
 		return logdb.Bootstrap{}, false, nil
 	}
 	return copyBootstrap(bs), true, nil
+}
+
+// SaveLogHold durably records a log hold for a node, replacing any earlier
+// one. It returns once the record is fdatasynced. A hold with a zero Index or
+// an unknown Cause is refused with logdb.ErrInvalidLogHold.
+func (db *DB) SaveLogHold(shardID, replicaID uint64, hold logdb.LogHold) error {
+	if !logdb.ValidLogHold(hold) {
+		return logdb.ErrInvalidLogHold
+	}
+	return db.saveLogHold(shardID, replicaID, hold)
+}
+
+// ClearLogHold durably ends a node's log hold by writing the ended record. It
+// writes nothing for a node that holds no hold.
+func (db *DB) ClearLogHold(shardID, replicaID uint64) error {
+	return db.saveLogHold(shardID, replicaID, logdb.LogHold{})
+}
+
+// saveLogHold writes a hold record (the zero hold: the ended record) as a
+// standalone write with its own checkpoint, as saveBootstrap does.
+func (db *DB) saveLogHold(shardID, replicaID uint64, hold logdb.LogHold) error {
+	if err := db.writeGate(); err != nil {
+		return err
+	}
+	shard := db.getShard(shardID)
+	key := nodeKey{ShardID: shardID, ReplicaID: replicaID}
+
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if err := db.writeGateLocked(); err != nil {
+		return err
+	}
+	if hold == (logdb.LogHold{}) {
+		// Reading holds under mu alone is sufficient: every mutator of it
+		// holds mu as well.
+		if _, held := shard.holds[key]; !held {
+			return nil
+		}
+	} else if err := db.refuseRetired(key); err != nil {
+		return err
+	}
+	var cp shardCheckpoint
+	if err := captureShardCheckpoint(shard, &cp); err != nil {
+		return err
+	}
+	if err := shard.writeLogHold(key, hold); err != nil {
+		return db.rollbackStandalone(shard, &cp, err)
+	}
+	return nil
+}
+
+// rewriteLogHoldLocked writes the node's latest hold record again, an ended
+// one included, when it is not in the active segment, so the segment it was
+// in stops being the only copy and can be reclaimed once nothing else needs
+// it. A standalone write with its own checkpoint and its own commit. Caller
+// holds shard.mu.
+func (db *DB) rewriteLogHoldLocked(shard *walShard, key nodeKey) error {
+	m, pinned := shard.metaSegments[key]
+	if !pinned || !m.hasHold || m.hold == shard.activeSegmentID {
+		return nil
+	}
+	// The zero hold when it ended: the ended record is written again.
+	hold := shard.holds[key]
+	var cp shardCheckpoint
+	if err := captureShardCheckpoint(shard, &cp); err != nil {
+		return err
+	}
+	if err := shard.writeLogHold(key, hold); err != nil {
+		return db.rollbackStandalone(shard, &cp, err)
+	}
+	return nil
+}
+
+// GetLogHold returns the node's log hold and whether it is held.
+func (db *DB) GetLogHold(shardID, replicaID uint64) (logdb.LogHold, bool, error) {
+	if db.closed.Load() {
+		return logdb.LogHold{}, false, logdb.ErrClosed
+	}
+	shard := db.getShard(shardID)
+	key := nodeKey{ShardID: shardID, ReplicaID: replicaID}
+	// In-memory read only; see IterateEntries for why this takes dataMu, not mu.
+	shard.dataMu.RLock()
+	hold, ok := shard.holds[key]
+	shard.dataMu.RUnlock()
+	return hold, ok, nil
 }
 
 // Close closes the DB and releases all resources. Close is idempotent: a
@@ -5571,6 +5779,7 @@ var _ logdb.PerBarrierEpochAwareLogDB = (*DB)(nil)
 var _ logdb.AtRestProtectedLogDB = (*DB)(nil)
 
 var _ logdb.LogMemoryReporter = (*DB)(nil)
+var _ logdb.LogHoldStore = (*DB)(nil)
 
 // setStateSegment records segID as the segment holding the latest durable
 // State record for key, which holds the whole stored state. Last write
@@ -5672,6 +5881,18 @@ func (s *walShard) setCompactSegment(key nodeKey, segID uint64) {
 	s.metaSegments[key] = m
 }
 
+// setHoldSegment records the segment holding the latest log-hold record for
+// key. Caller must hold dataMu (or be in single-threaded recovery).
+func (s *walShard) setHoldSegment(key nodeKey, segID uint64) {
+	if s.metaSegments == nil {
+		s.metaSegments = make(map[nodeKey]metaSegments)
+	}
+	m := s.metaSegments[key]
+	m.hold = segID
+	m.hasHold = true
+	s.metaSegments[key] = m
+}
+
 // clearMetaSegmentPins removes any State/Snapshot/Bootstrap/Compact pin that
 // points at segID, resetting both the field and its presence flag.
 // Used when a segment is discarded (truncation-recovery cleanup) so no
@@ -5705,7 +5926,11 @@ func (s *walShard) clearMetaSegmentPins(segID uint64) {
 			m.relocateMissingBootstrap = false
 			m.relocateMissingSnapshot = false
 		}
-		if !m.hasState && !m.hasSnapshot && !m.hasBootstrap && !m.hasCompact && !m.relocate {
+		if m.hasHold && m.hold == segID {
+			m.hold = 0
+			m.hasHold = false
+		}
+		if !m.hasState && !m.hasSnapshot && !m.hasBootstrap && !m.hasCompact && !m.relocate && !m.hasHold {
 			delete(s.metaSegments, key)
 		} else {
 			s.metaSegments[key] = m
@@ -5746,6 +5971,9 @@ func (s *walShard) addMetaSegmentsToLive(liveSegments map[uint64]bool) {
 		}
 		if m.relocate {
 			liveSegments[m.relocateSeg] = true
+		}
+		if m.hasHold {
+			liveSegments[m.hold] = true
 		}
 	}
 }

@@ -859,6 +859,11 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 	}
 
 	if len(chunks) > 0 {
+		// Every chunk arrived: report the reception before the handler
+		// runs, which can wait on the local Raft verdict past a rejoin
+		// (integration builds only). The leak check judges this report;
+		// SnapshotDelivered below counts recoveries.
+		netFaultSnapshotReception(hdr.From, hdr.ReplicaID, nfStream)
 		if err := sr.handler.HandleSnapshot(chunks, peer); err != nil {
 			n := len(chunks)
 			supervise.LogContained(func() {

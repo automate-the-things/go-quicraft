@@ -297,9 +297,13 @@ bookkeeping go-qrdb owns; and `KDFVersion`, which `pkg/seal` neither reads nor
 writes (the software strategy records its KDF version in `Metadata[0]`, which is
 covered).
 
-The field that matters most is `Epoch`: rewriting it downward resurrects a spent
-DEK alongside a zeroed invocation counter and an empty nonce tracker: two
-independent random-nonce sequences under one key.
+The field that matters most is `Epoch`, and the MAC refuses an edited one. What
+it cannot refuse is a replayed genuine blob (see `MinEpoch` below). The barrier
+never encrypts under a loaded epoch with the default counter, so the replayed
+epoch's own key gets no fresh count; Unseal rotates to its successor, one epoch
+above it, whose key the node already used after it first rotated past the
+replayed epoch, now with a zeroed invocation counter and an empty nonce
+tracker: two independent random-nonce sequences under one key.
 
 A MAC failure is deliberately not counted as a failed unseal attempt. The
 credential was correct and the state is not, and driving brute-force backoff
@@ -320,9 +324,34 @@ A MAC cannot detect replay: an attacker with write access can restore an older,
 genuinely-MACed copy. Only state the attacker cannot roll back in the same step
 catches that, and the barrier holds none; the embedder does.
 `BarrierConfig.MinEpoch` is that floor, and the effective floor is
-`max(MinEpoch, b.epoch)`. Set it to the highest epoch any live WAL segment or
-retained snapshot still references; the engine already computes exactly this as
-its global safe-purge floor.
+`max(MinEpoch, b.epoch)`. Set it to the barrier's current epoch, read from a
+record the attacker cannot roll back in the same step as the sealed blob, and
+raise that record durably and only ever upward, never lower it: `CurrentEpoch`
+after `Initialize` of a fresh barrier is its first value, and after every
+rotation the value `Rotate` returns is the epoch to raise it to, but only from
+a `Rotate` whose starting epoch was established independently of the blob: by
+`Initialize`, or by an `Unseal` of the state in hand with no
+`SetSealedRootKey` since. `SetSealedRootKey` on an unsealed barrier (a live
+reload) adopts the blob's epoch without verifying its `StateMAC`, which only
+`Unseal` checks, and a `Rotate` from that epoch, the host's scheduled or
+threshold rotation included, persists its successor with a valid MAC, so
+raising the record from that return value can make the genuine recovery blob
+unloadable. That value is
+not a trusted floor: `rotateLocked` takes `b.epoch + 1` and derives its DEK
+from the loaded blob's root key and salt, so after a replayed blob unseals,
+`Rotate` can name an epoch whose key the node already used, and raising the
+record does not detect or undo a replay at or above the floor. A replayed
+blob at or above `MinEpoch` authenticates and unseals, so the epoch read after
+`Unseal`, including the successor its restart rotation installs, can derive
+from that blob: after `Unseal` it must not raise the record beyond what it
+already holds. Known limit (tracked in #1659): the barrier cannot tell an
+honest restart from a replay at or above the floor, so after a restart the
+floor stays where the record holds it until the next `Rotate`; and the
+`StatePersister` can be handed an epoch that unseal has not verified, so it
+must not raise the record from what it receives. Do not derive it from the epochs live WAL
+segments or retained snapshots reference, such as the engine's global
+safe-purge floor: that is the value for `PurgeEpochsBefore`, it lags the current
+epoch, and every replayed sealed state at or above it is accepted.
 
 ### The load-generation fence: detecting a competing claim
 
@@ -422,11 +451,20 @@ second). Exactly one host-wide statement is required, and `WithoutEncryption`
 conflicts only with `WithBarrier` (`ErrAtRestEncryptionConflict`), so
 `WithShardBarriers` combines with either:
 
-- A shard whose resolver returns a barrier is encrypted under it, snapshots
-  and log alike, in every host-wide posture, including `WithoutEncryption` and
-  a `WithBarrier` barrier still in plaintext mode.
+- A shard whose resolver returns a barrier has its snapshots written under
+  it in every host-wide posture, including `WithoutEncryption`; they are
+  encrypted only when that barrier's strategy encrypts (a barrier built on
+  `NoneStrategy` encrypts nothing). Its log records
+  are under that barrier only on a multiplexing LogDB supplied through
+  `WithLogDB` that keeps a log per barrier: the default write-ahead log writes
+  every shard's log records through the `WithBarrier` barrier, so the per-shard
+  key then protects snapshots only (see the LogDB bullet below for what
+  `NewHost` and `StartShard` refuse).
 - A shard whose resolver returns `nil` takes the host-wide route: the
-  `WithBarrier` barrier, or plaintext when `WithoutEncryption` declared it.
+  `WithBarrier` barrier, or, under `WithoutEncryption`, no barrier from the
+  host. Its snapshots are then plaintext, and so are its log records on the
+  default write-ahead log; a LogDB supplied through `WithLogDB` keeps its
+  records as that store does.
   With neither, `StartShard` fails closed with `ErrShardBarrierUnresolved`.
 - A resolved barrier that is sealed fails `StartShard` with `ErrBarrierSealed`.
 - The LogDB must actually hold the shard under that barrier

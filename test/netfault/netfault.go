@@ -266,6 +266,10 @@ var (
 	dropped atomic.Uint64
 	// partitioned counts the drops a cut made, without random loss.
 	partitioned atomic.Uint64
+	// cutDropsMu guards cutDrops, the messages a partition dropped on each
+	// directed link over the life of the process. Heal does not reset it.
+	cutDropsMu sync.Mutex
+	cutDrops   = make(map[link]uint64)
 	// lost counts the drops random link loss made, without the cut's.
 	lost atomic.Uint64
 	// held is the number of copies of planned sends (Action.ID non-zero),
@@ -283,8 +287,9 @@ var (
 	// work it leaves outstanding: Decide holds it shared while it reads the
 	// plan, counts the fault and registers the planned copies as held, and
 	// Heal holds it exclusively while it clears the plan and the counters,
-	// so no decision made under the old plan is counted or registered once
-	// Heal returns.
+	// and every other mutator while it publishes the new state, so no
+	// decision made under the old plan or cut is counted or registered once
+	// the mutator returns.
 	decideMu sync.RWMutex
 
 	// generation numbers the link plans: it advances each time a plan is
@@ -300,6 +305,24 @@ var (
 	streams   = make(map[uint64]uint64)
 	delivered = make(map[uint64]uint64)
 	streamID  atomic.Uint64
+
+	// snapSeq numbers the snapshot events SnapshotLeaks orders: a stream's
+	// finish (SnapshotChunkWrite, SnapshotFinished), a reception
+	// (SnapshotReceived), a delivery (SnapshotDelivered) and every partition
+	// change (mutate, Heal). Finishes, receptions and deliveries take their
+	// number under decideMu read, changes under decideMu write, so the order
+	// of the numbers is the order of the events against cut changes.
+	// finished holds, per snapshot stream, the number of its finish: the
+	// successful write of its final chunk; a stream never finished has none.
+	// receptions holds, per replica, every stream it reported received whole,
+	// before its handler ran; deliveries every stream it reported handed on
+	// for recovery once its handler accepted it. Each entry carries the
+	// number of the report, in report order. All three are guarded by
+	// streamsMu.
+	finished   = make(map[uint64]uint64)
+	receptions = make(map[uint64][]delivery)
+	deliveries = make(map[uint64][]delivery)
+	snapSeq    atomic.Uint64
 )
 
 // Drop reports whether a message must be dropped. The transport calls this on
@@ -325,7 +348,8 @@ func Drop(_, from, to uint64) bool {
 
 // mutate applies fn to a copy of the current state and publishes it.
 // Copy-on-write keeps readers lock-free and never mutates a published map.
-func mutate(fn func(*state)) {
+// It returns the snapshot event number of the change (see SnapshotLeaks).
+func mutate(fn func(*state)) uint64 {
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -347,7 +371,16 @@ func mutate(fn func(*state)) {
 		next.seed = c.seed
 	}
 	fn(next)
+	// Publish under decideMu, as Heal does: a decision made under the old
+	// state, with the partition drop it counts on its edge, completes before
+	// the change is visible, so lifting a cut (HealLink, Rejoin) and
+	// installing the next one cannot let an earlier cut's drop land after a
+	// baseline taken once the mutator returns.
+	decideMu.Lock()
 	cur.Store(next)
+	mark := snapSeq.Add(1)
+	decideMu.Unlock()
+	return mark
 }
 
 // BlockLink drops every message sent from replica `from` to replica `to`,
@@ -376,6 +409,20 @@ func Rejoin(replica uint64) {
 	mutate(func(s *state) { delete(s.isolated, replica) })
 }
 
+// IsolateMark is Isolate returning the snapshot event number of the cut: a
+// snapshot stream finished or received with a lower number did so before
+// the cut went in, one with a higher number after (see SnapshotLeaks).
+func IsolateMark(replica uint64) uint64 {
+	return mutate(func(s *state) { s.isolated[replica] = struct{}{} })
+}
+
+// RejoinMark is Rejoin returning the snapshot event number of the rejoin: a
+// reception with a lower number happened while the cut stood, one with a
+// higher number after it was lifted (see SnapshotLeaks).
+func RejoinMark(replica uint64) uint64 {
+	return mutate(func(s *state) { delete(s.isolated, replica) })
+}
+
 // Partition splits the cluster along a cut, blocking both directions between
 // every member of groupA and every member of groupB. Traffic within each group
 // is untouched, so each side stays internally connected and can elect among
@@ -400,6 +447,7 @@ func Heal() {
 	decideMu.Lock()
 	defer decideMu.Unlock()
 	cur.Store(nil)
+	snapSeq.Add(1)
 	generation.Add(1)
 	dropped.Store(0)
 	partitioned.Store(0)
@@ -492,6 +540,9 @@ func Decide(shardID, from, to uint64) Action {
 	if Drop(shardID, from, to) {
 		a.Drop = true
 		partitioned.Add(1)
+		cutDropsMu.Lock()
+		cutDrops[link{from: from, to: to}]++
+		cutDropsMu.Unlock()
 	} else if p, ok := s.links[link{from: from, to: to}]; ok {
 		a = p.decide(s.seed, from, to)
 		if a.Drop {
@@ -529,6 +580,17 @@ func Injected() Counters {
 		Delayed:     delayed.Load(),
 		Duplicated:  duplicated.Load(),
 	}
+}
+
+// CutDropped returns the messages a partition (BlockLink, Isolate, Partition)
+// dropped on the directed link from->to over the life of the process. Random
+// link loss is not counted, and Heal does not reset it, so a caller can take a
+// baseline as a cut goes in and prove the drops on the cut's own edges, apart
+// from loss anywhere else.
+func CutDropped(from, to uint64) uint64 {
+	cutDropsMu.Lock()
+	defer cutDropsMu.Unlock()
+	return cutDrops[link{from: from, to: to}]
 }
 
 // Sent registers that the send Decide named id, under generation gen, at
@@ -607,17 +669,28 @@ func Holds() uint64 {
 	return holds.Load()
 }
 
-// SnapshotStarted records that a snapshot stream from replica from to
-// replica to got past the partition check and started, and returns the
-// stream's identity: non-zero, unique and increasing over the life of the
-// process. The transport carries it to the receiver, which reports it with
+// SnapshotStarted reports whether a snapshot stream from replica from to
+// replica to may start and, if it may, records it and returns the stream's
+// identity: non-zero, unique and increasing over the life of the process. The
+// transport carries the identity to the receiver, which reports it with
 // SnapshotDelivered.
-func SnapshotStarted(_, to uint64) uint64 {
-	id := streamID.Add(1)
+//
+// A stream whose link is cut does not start: ok is false and no identity is
+// taken. The check and the identity are one step under decideMu, which every
+// cut change holds exclusively while it publishes, so a stream either started
+// before the cut went in (its identity is at or below a mark taken once the
+// cut is in place) or sees the cut and is refused.
+func SnapshotStarted(from, to uint64) (id uint64, ok bool) {
+	decideMu.RLock()
+	defer decideMu.RUnlock()
+	if Drop(0, from, to) {
+		return 0, false
+	}
+	id = streamID.Add(1)
 	streamsMu.Lock()
 	streams[to]++
 	streamsMu.Unlock()
-	return id
+	return id, true
 }
 
 // SnapshotStreams returns the number of snapshot streams started to replica
@@ -642,11 +715,146 @@ func SnapshotDelivered(_, to, stream uint64) {
 	if stream == 0 {
 		return
 	}
+	decideMu.RLock()
+	defer decideMu.RUnlock()
+	seq := snapSeq.Add(1)
 	streamsMu.Lock()
 	defer streamsMu.Unlock()
+	deliveries[to] = append(deliveries[to], delivery{stream: stream, seq: seq})
 	if stream > delivered[to] {
 		delivered[to] = stream
 	}
+}
+
+// SnapshotReceived records that replica to received every chunk of the
+// snapshot stream named stream, from replica from, before its handler runs.
+// SnapshotLeaks judges a stream by this report, not by SnapshotDelivered: a
+// handler can wait on the local Raft verdict past a rejoin, and the
+// reception it follows happened while the cut stood. A zero stream (one the
+// sender did not name) is ignored.
+func SnapshotReceived(_, to, stream uint64) {
+	if stream == 0 {
+		return
+	}
+	decideMu.RLock()
+	defer decideMu.RUnlock()
+	seq := snapSeq.Add(1)
+	streamsMu.Lock()
+	defer streamsMu.Unlock()
+	receptions[to] = append(receptions[to], delivery{stream: stream, seq: seq})
+}
+
+// SnapshotChunkWrite runs write, the write of a chunk of the snapshot stream
+// named stream from replica from to replica to, unless the link is cut. It
+// reports whether the chunk cleared the cut, and the error of write. Every
+// chunk is checked, the final one included, so a cut installed while a
+// stream is in progress stops it at its next chunk.
+//
+// The final chunk is checked, written and, once write returns without error,
+// recorded finished in one step under decideMu read, which a cut change takes
+// for write: a cut goes in either before the check, which refuses the chunk,
+// or after the finish, which then precedes the cut. No cut falls between a
+// successful final write and its finish, so a stream that completed before
+// the cut is never judged in progress at it (see SnapshotLeaks). A cut
+// installed while the final chunk is written waits for the write, which its
+// write deadline bounds.
+func SnapshotChunkWrite(from, to, stream uint64, final bool, write func() error) (bool, error) {
+	decideMu.RLock()
+	if Drop(0, from, to) {
+		decideMu.RUnlock()
+		return false, nil
+	}
+	if !final {
+		decideMu.RUnlock()
+		return true, write()
+	}
+	defer decideMu.RUnlock()
+	if err := write(); err != nil {
+		return true, err
+	}
+	recordFinished(stream)
+	return true, nil
+}
+
+// SnapshotFinished records that the final chunk of the snapshot stream named
+// stream was written, numbered at the call. The transport records a finish
+// through SnapshotChunkWrite, in one step with the write; this form stands
+// for a finish in tests of SnapshotLeaks. A zero stream (one the sender did
+// not name) is ignored; a stream is recorded once.
+func SnapshotFinished(stream uint64) {
+	decideMu.RLock()
+	defer decideMu.RUnlock()
+	recordFinished(stream)
+}
+
+// recordFinished numbers and records the finish of stream; its caller holds
+// decideMu for read.
+func recordFinished(stream uint64) {
+	if stream == 0 {
+		return
+	}
+	seq := snapSeq.Add(1)
+	streamsMu.Lock()
+	defer streamsMu.Unlock()
+	if _, ok := finished[stream]; !ok {
+		finished[stream] = seq
+	}
+}
+
+// SnapshotDeliveries returns the number of snapshot streams replica to has
+// reported delivered over the life of the process: a baseline for
+// SnapshotLeaks. Heal does not reset it.
+func SnapshotDeliveries(to uint64) int {
+	streamsMu.Lock()
+	defer streamsMu.Unlock()
+	return len(deliveries[to])
+}
+
+// SnapshotLeaks returns the streams replica to received whole
+// (SnapshotReceived) while a cut to it stood: numbered between cut (see
+// IsolateMark) and rejoin (see RejoinMark), both bounds excluded, that had
+// not finished (SnapshotChunkWrite) before the cut. A stream whose final
+// chunk was written before the cut and that is received during it is no
+// leak: it completed before the cut. A stream not finished when the cut went
+// in that is received during it is one: the cut let it through. A reception
+// reported once the rejoin lifted the cut is past the window; one reported
+// during the cut counts however late its handler returns. Every bound is
+// numbered in the same step as the event it stands for, so no reception
+// falls between the cut, or the rejoin, and its mark.
+func SnapshotLeaks(to, cut, rejoin uint64) []uint64 {
+	streamsMu.Lock()
+	defer streamsMu.Unlock()
+	var leaks []uint64
+	for _, d := range receptions[to] {
+		if d.seq <= cut || d.seq >= rejoin {
+			continue
+		}
+		if seq, ok := finished[d.stream]; !ok || seq > cut {
+			leaks = append(leaks, d.stream)
+		}
+	}
+	return leaks
+}
+
+// SnapshotReceptions returns the streams replica to reported received
+// (SnapshotReceived) between cut and rejoin, both bounds excluded, in report
+// order, finished or not.
+func SnapshotReceptions(to, cut, rejoin uint64) []uint64 {
+	streamsMu.Lock()
+	defer streamsMu.Unlock()
+	var in []uint64
+	for _, d := range receptions[to] {
+		if d.seq > cut && d.seq < rejoin {
+			in = append(in, d.stream)
+		}
+	}
+	return in
+}
+
+// delivery is one report of SnapshotReceived or SnapshotDelivered: the
+// stream and the snapshot event number of the report.
+type delivery struct {
+	stream, seq uint64
 }
 
 // SnapshotDeliveredAfter reports whether replica to was handed, for recovery,

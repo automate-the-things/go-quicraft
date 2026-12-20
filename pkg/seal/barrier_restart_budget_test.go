@@ -146,6 +146,69 @@ func TestBarrier_RestartBudgetRotationPersistFails(t *testing.T) {
 	}
 }
 
+// TestBarrier_RestartBudgetCheckBeforeResume pins the check
+// docs/seal-barrier/user.md ("Set MinEpoch") gives for a reload: an Unseal
+// that returns nil can still leave the default counter at its limit, and the
+// shards stay paused until InvocationCounter reports a count below the limit.
+func TestBarrier_RestartBudgetCheckBeforeResume(t *testing.T) {
+	ctx := context.Background()
+	writable := func(b *Barrier) bool {
+		ic := b.InvocationCounter()
+		return !ic.IsEnabled() || ic.Count() < ic.Limit()
+	}
+
+	sealed, s, _ := restartBudgetFirstLife(ctx, t, testBarrierConfig(1))
+	failing := DefaultBarrierConfig(1)
+	failing.StatePersister = func(blob *SealedRootKey) error {
+		if blob != nil && blob.Epoch > 1 {
+			return errRestartBudgetPersist
+		}
+		return nil
+	}
+	captureLogs(t)
+	b := restartBudgetRestore(ctx, t, failing, sealed, s)
+	if writable(b) {
+		t.Fatal("budget check passed after an Unseal whose restart rotation failed; want it to keep the shards paused")
+	}
+	if _, err := b.Encrypt(nil, []byte("resumed too early")); !errors.Is(err, ErrInvocationLimitExceeded) {
+		t.Fatalf("Encrypt after the failed restart rotation = %v, want ErrInvocationLimitExceeded", err)
+	}
+
+	sealed2, s2, _ := restartBudgetFirstLife(ctx, t, testBarrierConfig(1))
+	ok := DefaultBarrierConfig(1)
+	ok.StatePersister = func(*SealedRootKey) error { return nil }
+	b2 := restartBudgetRestore(ctx, t, ok, sealed2, s2)
+	if !writable(b2) {
+		t.Fatal("budget check failed after an Unseal whose restart rotation succeeded")
+	}
+	if _, err := b2.Encrypt(nil, []byte("resumed")); err != nil {
+		t.Fatalf("Encrypt after the restart rotation = %v, want nil", err)
+	}
+}
+
+// TestBarrier_InitializeAfterLostBlobCannotReadTheData pins why the
+// "Minimal correct setup" block in docs/seal-barrier/user.md initializes only
+// when the independent epoch record says first boot: Initialize never reads
+// MinEpoch, so it succeeds on a node whose blob was lost, and the root key it
+// creates cannot decrypt what the node wrote before.
+func TestBarrier_InitializeAfterLostBlobCannotReadTheData(t *testing.T) {
+	ctx := context.Background()
+	sealed, s, ct := restartBudgetFirstLife(ctx, t, testBarrierConfig(1))
+
+	cfg := testBarrierConfig(1)
+	cfg.MinEpoch = sealed.Epoch + 1 // the protected record is past epoch 1
+	b := MustNewBarrier(cfg)
+	if err := b.Initialize(ctx, s, Credentials{}); err != nil {
+		t.Fatalf("Initialize with MinEpoch set = %v, want nil (Initialize does not read MinEpoch)", err)
+	}
+	if b.CurrentEpoch() >= cfg.MinEpoch {
+		t.Fatalf("Initialize epoch = %d, want below the protected record %d", b.CurrentEpoch(), cfg.MinEpoch)
+	}
+	if _, err := b.Decrypt(nil, ct); err == nil {
+		t.Fatal("a barrier initialized after the blob was lost decrypted the node's existing data")
+	}
+}
+
 // TestBarrier_RestartBudgetNoPersisterLogsCause restores a barrier with no
 // StatePersister: it cannot rotate, so exactly one error record carries the
 // ErrInvocationBudgetUnknown cause.
