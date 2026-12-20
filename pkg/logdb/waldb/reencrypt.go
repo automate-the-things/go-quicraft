@@ -231,6 +231,17 @@ func closeReencryptSource(src *DB) {
 // reencryptNode copies a single shard/replica's persisted Raft state from src
 // to dst (which decrypt/encrypt under their respective barriers).
 func reencryptNode(src, dst *DB, ni logdb.NodeInfo, barrierInvolved bool, snapFn SnapshotReencryptSizedFunc) error {
+	// Log hold FIRST, before anything else of the node: a migration cut short
+	// after it leaves a destination that is held, never one that holds the
+	// node's log or state without its hold.
+	if hold, held, err := src.GetLogHold(ni.ShardID, ni.ReplicaID); err != nil {
+		return &ReencryptError{Op: "get-log-hold", Err: err}
+	} else if held {
+		if err := dst.SaveLogHold(ni.ShardID, ni.ReplicaID, hold); err != nil {
+			return &ReencryptError{Op: "save-log-hold", Err: err}
+		}
+	}
+
 	// Bootstrap (shard type + initial membership + join flag).
 	if bs, ok, err := src.GetBootstrap(ni.ShardID, ni.ReplicaID); err != nil {
 		return &ReencryptError{Op: "get-bootstrap", Err: err}

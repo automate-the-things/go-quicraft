@@ -87,6 +87,11 @@ var (
 	// told were persisted. Failing loudly is the only response that neither
 	// loses data nor lies about it.
 	ErrEntriesBelowCompactionFloor = errors.New("logdb: entries at or below the compaction floor")
+
+	// ErrInvalidLogHold is returned by SaveLogHold for a hold with a zero
+	// Index or a Cause that is not one of the LogHoldCause constants, and by
+	// a store whose log holds such a record.
+	ErrInvalidLogHold = errors.New("logdb: invalid log hold")
 )
 
 // EntriesBelowCompactionFloorError reports which node and which indexes were

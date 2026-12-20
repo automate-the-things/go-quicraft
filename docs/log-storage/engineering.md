@@ -414,7 +414,7 @@ Each logical record starts with a one-byte payload type.
 | `0x0c` | unallocated | retired | a policy tail without the committed `WireVersion` |
 | `0x0d` | `payloadTypeState` | current | hard state, 48 bytes |
 | `0x0e` | `payloadTypeSnapshot` | current | snapshot metadata, policy tail with the committed `WireVersion` |
-| `0x0f` | unallocated | reserved | the log hold of row `lost-log-replica` (#1463) |
+| `0x0f` | `payloadTypeLogHold` | current | log hold, 40 bytes; all-zero ends the hold |
 | `0x10` | `payloadTypeRelocate` | current | relocation: a stopped node's new `DataDir` and snapshot path |
 
 **The rule for changing a layout.** A record layout is never changed under an
@@ -462,6 +462,30 @@ header); the two are converted at the storage boundary. See
 ```
 [ShardID:8][ReplicaID:8][Term:8][Vote:8][Commit:8][VoteWindow:8]   = 48 bytes
 ```
+
+**Log hold** (`0x0f`), fixed width:
+
+```
+[ShardID:8][ReplicaID:8][Index:8][Term:8][Cause:8]                 = 40 bytes
+```
+
+The last record for a node counts. `Index`, `Term` and `Cause` all zero is the
+ended record, which `ClearLogHold` writes; any other record needs a non-zero
+`Index` and a `Cause` from 1 to 5 (`logdb.LogHoldCause*`). A record breaking
+either rule, or of another length, fails replay with `logdb.ErrInvalidLogHold`:
+a hold dropped at replay would let a replica that lost acknowledged entries vote
+as if it had not. `SaveLogHold` and `ClearLogHold` are standalone writes that
+fdatasync before they return; `ClearLogHold` writes nothing for a node with no
+hold. The segment of a node's latest hold record, an ended one included, is
+pinned like the bootstrap record's, so an older hold cannot become the last one
+replay reads. `RemoveEntriesTo` writes that latest record again when it is not
+in the active segment, before its compaction marker, so the old segment is not
+kept for it alone. `RemoveNodeData` drops the hold, and `ListNodeInfo` lists a
+node that has only a hold. `Reencrypt` copies the hold before anything else of
+the node, and the host counts a hold alone as a restart (through the optional
+`logdb.LogHoldStore`, which waldb implements), so it never writes the
+bootstrap entry again over a log the replica lost. The hard state does not
+carry the hold: `0x0d` stays 48 bytes.
 
 **Snapshot metadata** (`0x0e`):
 

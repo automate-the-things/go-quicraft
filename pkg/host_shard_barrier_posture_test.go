@@ -235,6 +235,24 @@ func TestStartShard_AtRestPostures(t *testing.T) {
 			{2, nil},                          // falls back to the host barrier
 			{3, ErrShardBarrierLogDBMismatch}, // logged under another key
 		}},
+		// The default WAL under a plaintext-mode WithBarrier barrier reports
+		// AtRestHostRouted, so NewHost accepts it as the host-wide route, but it
+		// keeps no dedicated log for any per-shard barrier: a shard with an
+		// encrypting barrier of its own is refused at StartShard rather than
+		// started with its log in plaintext (docs/threat-model.md T3).
+		{"plaintext-mode WithBarrier + default WAL + WithShardBarriers", func(t *testing.T) []HostOption {
+			host, owned := newPlaintextModeBarrier(t), createTestBarrier(t)
+			return []HostOption{WithBarrier(host),
+				WithShardBarriers(func(shardID uint64) Barrier {
+					if shardID == 1 {
+						return owned
+					}
+					return nil
+				})}
+		}, []shard{
+			{1, ErrShardBarrierLogDBMismatch}, // the WAL holds no log under its barrier
+			{2, nil},                          // the plaintext host-wide route
+		}},
 		{"WithShardBarriers + no declared host-wide route", func(t *testing.T) []HostOption {
 			owned := createTestBarrier(t)
 			return []HostOption{WithMemoryLogDB(),
@@ -351,5 +369,64 @@ func TestShardBarriers_PlaintextHostRoute_SnapshotEncryptedOnDisk(t *testing.T) 
 	if ss.Epoch != 0 || !bytes.Contains(raw, payload[:64]) {
 		t.Fatalf("unbarriered shard's snapshot (Epoch %d) is not on the declared plaintext "+
 			"host-wide route", ss.Epoch)
+	}
+}
+
+// TestShardBarriers_PlaintextShardBarrier_SnapshotPlaintextUnderEncryptingHost
+// pins the converse of the test above: the encryption guarantee is per storage
+// path, so an encrypting WithBarrier barrier does not encrypt the snapshots of
+// a shard whose own barrier is in plaintext mode (docs/threat-model.md,
+// "Encryption at rest per storage path").
+func TestShardBarriers_PlaintextShardBarrier_SnapshotPlaintextUnderEncryptingHost(t *testing.T) {
+	host, plain := createTestBarrier(t), newPlaintextModeBarrier(t)
+	h, err := NewHost(testHostConfig(t), WithoutTransport(), WithBarrier(host),
+		WithShardBarriers(func(shardID uint64) Barrier {
+			if shardID == 1 {
+				return plain
+			}
+			return nil
+		}))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	payload := bytes.Repeat([]byte("PLAIN-SHARD-SNAPSHOT-PAYLOAD-3f9a"), 64)
+	create := func(uint64, uint64) interface{} { return &payloadSnapshotSM{payload: payload} }
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, shardID := range []uint64{1, 2} {
+		if startErr := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, create,
+			testShardConfig(shardID, 1)); startErr != nil {
+			t.Fatalf("StartShard(%d): %v", shardID, startErr)
+		}
+		waitForLeader(t, h, shardID)
+		if _, proposeErr := h.SyncPropose(ctx, shardID, []byte("cmd")); proposeErr != nil {
+			t.Fatalf("SyncPropose(%d): %v", shardID, proposeErr)
+		}
+		if _, snapErr := h.SyncRequestSnapshot(ctx, shardID, SnapshotOption{}); snapErr != nil {
+			t.Fatalf("SyncRequestSnapshot(%d): %v", shardID, snapErr)
+		}
+	}
+
+	onDisk := func(shardID uint64) []byte {
+		t.Helper()
+		ss, getErr := h.logdb.GetSnapshot(shardID, 1)
+		if getErr != nil {
+			t.Fatalf("GetSnapshot(%d): %v", shardID, getErr)
+		}
+		raw, readErr := os.ReadFile(filepath.Join(ss.Filepath, "snapshot.dat"))
+		if readErr != nil {
+			t.Fatalf("read snapshot of shard %d: %v", shardID, readErr)
+		}
+		return raw
+	}
+	if !bytes.Contains(onDisk(1), payload[:64]) {
+		t.Fatal("a shard whose own barrier is in plaintext mode wrote an encrypted " +
+			"snapshot: the host-wide barrier must not cover a path the shard's barrier owns")
+	}
+	if bytes.Contains(onDisk(2), payload[:64]) {
+		t.Fatal("a shard with no barrier of its own wrote its snapshot in cleartext " +
+			"under an encrypting WithBarrier barrier")
 	}
 }

@@ -176,11 +176,17 @@ chunk; the chunk framing is the `WALFORMAT` marker's job.
 | `0x0c` | retired | fatal: policy tail without the committed `WireVersion` |
 | `0x0d` | `payloadTypeState` | current: `Term`, `Vote`, `Commit`, `VoteWindow` (48-byte record) |
 | `0x0e` | `payloadTypeSnapshot` | current: artifact `Compression` in the fixed region, four-field session policy tail followed by the committed `WireVersion` |
-| `0x0f` | reserved | the log hold of row `lost-log-replica` (#1463); refused until it lands |
+| `0x0f` | `payloadTypeLogHold` | current: a replica's log hold, `Index`, `Term`, `Cause` (40-byte record; all-zero ends the hold) |
 | `0x10` | `payloadTypeRelocate` | current: a stopped node's new `DataDir` and snapshot path, keyed by `SnapshotIndex` |
 
 Retired bytes are left unallocated, not named, so `replayRecord`'s default case
-refuses them. `0x0f` is reserved for the log hold; the next layout change takes `0x11`.
+refuses them. The next layout change takes `0x11`.
+
+`0x0f` is new after rc.2. An rc.2 build refuses a log that holds a `0x0f`
+record with `ErrUnknownPayloadType`, as it refuses any byte it does not know,
+so going back to rc.2 after a hold was written is a cold downgrade: the
+replica's data directory has to be replaced. Nothing writes a hold yet; the
+first build that sets one is the boundary.
 
 Every fatal error names the remedy: restore from a snapshot, or [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
 After an upgrade across a boundary the
@@ -462,6 +468,7 @@ the owning package's `testdata/golden/`.
 | transport frame header | `transport.MarshalFrame` | `transport.ReadFrameHeader` | `pkg/internal/transport/testdata/golden/frame.bin` |
 | snapshot stream header | `(*SnapshotHeader).MarshalTo` | `(*SnapshotHeader).UnmarshalFrom` | `pkg/internal/transport/testdata/golden/snapshot-header.bin` |
 | `WALFORMAT` marker | `writeWALFormat` | `readWALFormat` | `pkg/logdb/waldb/testdata/golden/walformat.bin` |
+| WAL log hold record (`0x0f`) | `(*walShard).writeLogHold` | `(*walShard).replayLogHold` | `pkg/logdb/waldb/testdata/golden/log_hold.golden` |
 | WAL chunk framing | `encodeRecord` | `decodeRecord` | `pkg/logdb/waldb/testdata/golden/chunk.bin` |
 | WAL entries record (`0x0b`) | `(*walShard).writeEntries` | `(*walShard).replayEntries` | `pkg/logdb/waldb/testdata/golden/record-entries.bin` |
 | WAL state record (`0x0d`) | `(*walShard).writeState` | `(*walShard).replayState` | `pkg/logdb/waldb/testdata/golden/record-state.bin` |
