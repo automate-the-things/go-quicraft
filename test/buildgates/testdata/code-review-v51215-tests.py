@@ -161,9 +161,11 @@ codex_pass() {{ echo "$1 $2 $3" >> "$WORK/calls"; cp "$WORK/second.json" "$3"; }
         rc, out, calls, unread, _ = cont_run(doc([], ["a.go"]), left=4000, limit=1500)
         check(len(calls) == 1 and calls[0].split()[1] == "1500", f"C9 the second pass gets at most the first's limit ({calls})")
         rc, out, calls, unread, _ = cont_run(doc([], ["a.go"]), left=900, limit=1500)
-        check(len(calls) == 1 and 880 <= int(calls[0].split()[1]) <= 900, f"C10 ... and no more than the job has left ({calls})")
+        # v5.21.1: less the 60 s lock margin.
+        check(len(calls) == 1 and 820 <= int(calls[0].split()[1]) <= 840, f"C10 ... and no more than the job has left ({calls})")
+        # v5.21.1: the continuation pass repeats (code-review-v5211-tests.py bounds the loop).
         check(codex.count("codex_pass ") == 2 + codex.count("codex_pass() {") - 1 and codex.count("\n          codex_pass \"$WORK/prompt.md\"") == 1
-              and codex.count("codex_pass \"$WORK/prompt2.md\"") == 1, "C11 codex runs at most twice per job")
+              and codex.count("codex_pass \"$WORK/prompt$passes.md\"") == 1, "C11 codex runs once, then only as the continuation pass")
 
         # ---- V ---------------------------------------------------------------
         def decide(d, unread):
@@ -173,6 +175,7 @@ codex_pass() {{ echo "$1 $2 $3" >> "$WORK/calls"; cp "$WORK/second.json" "$3"; }
                 (work / "unread").unlink(missing_ok=True)
             else:
                 (work / "unread").write_text(unread)
+            (work / "passes").write_text("2")  # v5.21.1: the review step's pass count
             harness = f"""set -euo pipefail
 WORK=$1
 die() {{ echo "DIE: $*"; exit 7; }}
