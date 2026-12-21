@@ -122,8 +122,8 @@ def doc(summary, findings=(), unread=()):
 
 
 # The factory's count of a review's blocking findings: a copy of FINDING_START
-# and _plain from claude-agents scripts/factory/verdicts.py (findings(),
-# blocking()), which the pump reads a verdict with. Kept in step by hand.
+# and _plain from the factory's verdict parser (its findings() and blocking()),
+# which reads a verdict to count what blocks. Kept in step by hand.
 FINDING_START = re.compile(r"^(P[0-3])(?:\s+Badge)?(?![A-Za-z0-9/,])(?!\s+(?:and|or|to|through)\b)[\s:.)\]\u2013\u2014-]*(.*)$")
 
 
