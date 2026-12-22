@@ -656,7 +656,7 @@ type NodeIdentityChangedError = transport.NodeIdentityChangedError
 // proof the peer sent on the same connection: chain is the peer's verified
 // certificate chain, leaf first, and binding the exporter value the peer
 // proved over. A nil error accepts the peer. Both calls are bounded by the
-// exchange's context (the transport's dial timeout) and may run concurrently
+// exchange's context (the transport's 5-second dial timeout) and may run concurrently
 // for different connections. It is an alias of the transport interface.
 type PeerVerifier = transport.PeerVerifier
 

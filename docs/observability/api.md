@@ -141,7 +141,7 @@ optional callback; nil fields are skipped.
 | | `OnSnapshotRejected` | `SnapshotInfo` |
 | System | `OnNodeHostShuttingDown` | none |
 | | `OnNodeReady`, `OnNodeUnloaded`, `OnNodeDeleted`, `OnMembershipChanged`, `OnLogCompacted`, `OnLogDBCompacted` | `EventShardInfo` |
-| | `OnConnectionEstablished`, `OnConnectionFailed` | `ConnectionInfo` |
+| | `OnConnectionEstablished`, `OnConnectionFailed`, `OnPeerVerificationFailed` | `ConnectionInfo` |
 | | `OnSnapshotSendStarted`, `OnSnapshotSent`, `OnSnapshotSendAborted`, `OnSnapshotReceived`, `OnSnapshotRecovered`, `OnSnapshotCreated`, `OnSnapshotCompacted` | `SnapshotInfo` |
 | Failure | `OnShardFailed` | `ShardFailedInfo` |
 | | `OnLogDBDiskWarning`, `OnLogDBDiskFull` | `DiskInfo` |
