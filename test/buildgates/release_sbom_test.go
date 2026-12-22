@@ -114,7 +114,7 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(testOnly, "fixture_test.go"), "package testonly\n", 0o644)
 	key, pub := newSigningKey(t)
-	writeFile(t, filepath.Join(root, ".release-allowed-signers"), "agent-go-quicraft@example.internal "+pub+"\n", 0o644)
+	writeFile(t, filepath.Join(root, ".release-allowed-signers"), "353750090+go-quicraft-agent[bot]@users.noreply.github.com "+pub+"\n", 0o644)
 	run("git", "init", "-q")
 	run("git", "add", ".")
 	run("git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
@@ -214,7 +214,7 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 			name = strings.ReplaceAll(dir, "/", "-")
 		}
 		p := filepath.Join(output, name+".cdx.json")
-		cmd := exec.CommandContext(t.Context(), "ssh-keygen", "-Y", "verify", "-f", filepath.Join(root, ".release-allowed-signers"), "-I", "agent-go-quicraft@example.internal", "-n", "go-quicraft-sbom", "-s", p+".sig")
+		cmd := exec.CommandContext(t.Context(), "ssh-keygen", "-Y", "verify", "-f", filepath.Join(root, ".release-allowed-signers"), "-I", "353750090+go-quicraft-agent[bot]@users.noreply.github.com", "-n", "go-quicraft-sbom", "-s", p+".sig")
 		data := readFile(t, p)
 		cmd.Stdin = strings.NewReader(data)
 		if out, err := cmd.CombinedOutput(); err != nil {

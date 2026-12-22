@@ -26,7 +26,8 @@ REQUIRED_MODULES = {
     Path("test/performance/quicraft"),
     Path("tools/gotestsum"),
 }
-RELEASE_PRINCIPAL = "agent-go-quicraft@example.internal"
+# Public GitHub App principal already authorized by .release-allowed-signers.
+RELEASE_PRINCIPAL = "353750090+go-quicraft-agent[bot]@users.noreply.github.com"
 SIGNATURE_NAMESPACE = "go-quicraft-sbom"
 
 
