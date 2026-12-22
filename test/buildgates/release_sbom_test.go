@@ -120,6 +120,18 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 	run("git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
 	commit := run("git", "rev-parse", "HEAD")
 	output := filepath.Join(t.TempDir(), "sboms")
+	refuse := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "python3", append([]string{script}, args...)...)
+		cmd.Dir = root
+		if err := cmd.Run(); err == nil {
+			t.Fatalf("release SBOM accepted invalid input: %v", args)
+		}
+	}
+	refuse("generate", output, "v1.2.3", "unapproved")
+	if _, err := os.Stat(output); !os.IsNotExist(err) {
+		t.Fatalf("unapproved checkout created an asset directory: %v", err)
+	}
 	run("python3", script, "generate", output, "v1.2.3", commit)
 	for _, dir := range dirs {
 		name := "root"
@@ -161,12 +173,37 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 	sign := func(signingKey string) error {
 		cmd := exec.CommandContext(t.Context(), "python3", script, "sign", output)
 		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "RELEASE_SIGNING_KEY="+readFile(t, signingKey))
+		keyContent := ""
+		if signingKey != "" {
+			keyContent = readFile(t, signingKey)
+		}
+		cmd.Env = append(os.Environ(), "RELEASE_SIGNING_KEY="+keyContent)
 		return cmd.Run()
+	}
+	if err := sign(""); err == nil {
+		t.Fatal("missing release key accepted")
 	}
 	otherKey, _ := newSigningKey(t)
 	if err := sign(otherKey); err == nil {
 		t.Fatal("untrusted release key signed SBOMs")
+	}
+	rootAsset := filepath.Join(output, "root.cdx.json")
+	rootBOM := readFile(t, rootAsset)
+	if err := os.Remove(rootAsset); err != nil {
+		t.Fatal(err)
+	}
+	if err := sign(key); err == nil {
+		t.Fatal("incomplete SBOM asset set accepted")
+	}
+	writeFile(t, rootAsset, rootBOM, 0o644)
+	writeFile(t, rootAsset, "not JSON", 0o644)
+	if err := sign(key); err == nil {
+		t.Fatal("malformed SBOM accepted")
+	}
+	writeFile(t, rootAsset, rootBOM, 0o644)
+	signatures, err := filepath.Glob(filepath.Join(output, "*.sig"))
+	if err != nil || len(signatures) != 0 {
+		t.Fatalf("failed signing published signatures: %v, %v", signatures, err)
 	}
 	if err := sign(key); err != nil {
 		t.Fatal(err)
@@ -184,4 +221,11 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 			t.Fatalf("%s: signature verification: %v\n%s", dir, err, out)
 		}
 	}
+
+	// A failure in the actual module build must stop generation.
+	writeFile(t, filepath.Join(root, "fixture.go"), "package fixture\nfunc invalid() { missingFunction() }\n", 0o644)
+	run("git", "add", "fixture.go")
+	run("git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "broken build")
+	brokenCommit := run("git", "rev-parse", "HEAD")
+	refuse("generate", filepath.Join(t.TempDir(), "broken"), "v1.2.3", brokenCommit)
 }
