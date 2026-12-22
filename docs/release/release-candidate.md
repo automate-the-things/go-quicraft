@@ -40,7 +40,7 @@ against the trust anchor in the released source tree, use:
 
 ```sh
 ssh-keygen -Y verify -f .release-allowed-signers \
-  -I agent-go-quicraft@example.internal -n go-quicraft-sbom \
+  -I '353750090+go-quicraft-agent[bot]@users.noreply.github.com' -n go-quicraft-sbom \
   -s root.cdx.json.sig < root.cdx.json
 ```
 
