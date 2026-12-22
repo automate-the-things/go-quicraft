@@ -14,8 +14,8 @@ on:
         default: false
 
 permissions:
-  # Read-only by default; the SARIF upload jobs and the publish job grant
-  # themselves the one write scope each uses.
+  # Read-only by default; jobs that upload SARIF, release assets or images
+  # grant themselves the required write scopes.
   contents: read
 
 env:
@@ -658,8 +658,19 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE_NAMESPACE: ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}
           TAG: ${{ github.ref_name }}
+          APPROVED: ${{ needs.validate.outputs.approved_sha }}
         run: |
           set -euo pipefail
+          # The images, like the release assets, must name the approved tree.
+          refs="$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")"
+          remote="$(printf '%s\n' "$refs" | awk -v t="refs/tags/$TAG^{}" '$2==t{print $1}')"
+          if [ -z "$remote" ]; then
+            remote="$(printf '%s\n' "$refs" | awk -v t="refs/tags/$TAG" '$2==t{print $1}')"
+          fi
+          if [ -z "$APPROVED" ] || [ "$remote" != "$APPROVED" ] || [ "$(git rev-parse HEAD)" != "$APPROVED" ]; then
+            echo "FAIL: tag $TAG does not name the approved checkout"
+            exit 1
+          fi
           namespace="${IMAGE_NAMESPACE,,}"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
