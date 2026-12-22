@@ -241,6 +241,10 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 }
 
 func releaseWorkflowStep(t *testing.T, job, name string) string {
+	return workflowStep(t, "release.yml", job, name)
+}
+
+func workflowStep(t *testing.T, file, job, name string) string {
 	t.Helper()
 	var workflow struct {
 		Jobs map[string]struct {
@@ -250,7 +254,7 @@ func releaseWorkflowStep(t *testing.T, job, name string) string {
 			} `yaml:"steps"`
 		} `yaml:"jobs"`
 	}
-	if err := yaml.Unmarshal([]byte(readFile(t, filepath.Join(repoRoot, ".github/workflows/release.yml"))), &workflow); err != nil {
+	if err := yaml.Unmarshal([]byte(readFile(t, filepath.Join(repoRoot, ".github/workflows", file))), &workflow); err != nil {
 		t.Fatal(err)
 	}
 	for _, step := range workflow.Jobs[job].Steps {
@@ -515,6 +519,149 @@ func TestReleaseSBOMImageSignatures(t *testing.T) {
 				if out, err := verify.CombinedOutput(); err != nil {
 					t.Fatalf("%s: signature verification failed: %v\n%s", family, err, out)
 				}
+			}
+		})
+	}
+}
+
+func TestReleaseOnPushTagAndDispatch(t *testing.T) {
+	step := workflowStep(t, "release-on-push.yml", "alpha", "Tag and dispatch the release")
+	for _, mode := range []string{"retry", "retry-missing-sibling", "older", "hand-tag", "conflicting-sibling", "divergent", "not-main", "missing-run", "wrong-sha", "fetch-error", "invalid-version"} {
+		t.Run(mode, func(t *testing.T) {
+			work, remote, env := newTagGuardRepos(t)
+			git := func(args ...string) string {
+				t.Helper()
+				return tagGuardGit(t, work, env, args...)
+			}
+			commit := func() string {
+				t.Helper()
+				git("-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
+				return git("rev-parse", "HEAD")
+			}
+			git("remote", "add", "origin", remote)
+			commit()
+			git("tag", "v1.2.3")
+			head := commit()
+			tag := "v1.2.4-alpha"
+			if mode == "hand-tag" {
+				git("tag", tag, head)
+			}
+			if mode == "conflicting-sibling" {
+				git("tag", "contrib/dragonboat/"+tag, "HEAD^")
+			}
+			if mode == "older" {
+				commit()
+				git("tag", tag)
+			}
+			if mode == "divergent" {
+				git("checkout", "--detach", "HEAD^")
+				git("-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "divergent")
+				git("tag", tag)
+				git("checkout", "main")
+			}
+			if mode == "not-main" {
+				git("push", "--tags", "origin", "HEAD^:refs/heads/main")
+			} else {
+				git("push", "--tags", "origin", "main")
+			}
+			git("checkout", "--detach", head)
+			if mode == "fetch-error" {
+				git("remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing.git"))
+			}
+
+			bin := t.TempDir()
+			writeFile(t, filepath.Join(bin, "make"), `#!/bin/bash
+set -eu
+case "$*" in
+check-next-alpha-version) ;;
+"-s next-alpha-version") printf '%s\n' "$NEXT_TAG" ;;
+*) exit 2 ;;
+esac
+`, 0o755)
+			writeFile(t, filepath.Join(bin, "gh"), `#!/bin/bash
+set -eu
+printf '%s\n' "$*" >> "$TRACE"
+[ "$DISPATCH_FAIL" = 0 ]
+`, 0o755)
+			trace := filepath.Join(bin, "trace")
+			run := func(fail string) error {
+				t.Helper()
+				next := tag
+				if mode == "older" {
+					next = "v1.2.5-alpha"
+				} else if mode == "invalid-version" {
+					next = "v1.2.4-rc.1"
+				}
+				runID := "12345"
+				if mode == "missing-run" {
+					runID = ""
+				}
+				sha := head
+				if mode == "wrong-sha" {
+					sha = strings.Repeat("b", 40)
+				}
+				cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
+				cmd.Dir = work
+				cmd.Env = append(env, "PATH="+bin+":"+os.Getenv("PATH"),
+					"HEAD_SHA="+sha, "CI_RUN_ID="+runID, "NEXT_TAG="+next,
+					"DISPATCH_FAIL="+fail, "TRACE="+trace)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Logf("tag and dispatch: %s", out)
+				}
+				return err
+			}
+			if mode == "retry" || mode == "retry-missing-sibling" {
+				if err := run("1"); err == nil {
+					t.Fatal("dispatch failure did not fail the workflow")
+				}
+				tags := []string{tag, "contrib/dragonboat/" + tag, "test/performance/" + tag}
+				objects := make(map[string]string)
+				for _, name := range tags {
+					ref := "refs/tags/" + name
+					objects[name] = git("-C", remote, "rev-parse", ref)
+					if got := git("-C", remote, "rev-parse", ref+"^{commit}"); got != head {
+						t.Fatalf("%s points at %s, want CI commit %s", name, got, head)
+					}
+				}
+				if mode == "retry-missing-sibling" {
+					git("-C", remote, "tag", "-d", "contrib/dragonboat/"+tag)
+					if err := run("0"); err == nil {
+						t.Fatal("retry dispatched a release with an incomplete remote tag set")
+					}
+					if got := readFile(t, trace); strings.Count(got, "\n") != 1 {
+						t.Fatalf("unexpected retry dispatch: %s", got)
+					}
+					return
+				}
+				if err := run("0"); err != nil {
+					t.Fatalf("retry failed: %v", err)
+				}
+				for _, name := range tags {
+					if got := git("-C", remote, "rev-parse", "refs/tags/"+name); got != objects[name] {
+						t.Fatalf("retry moved tag %s", name)
+					}
+				}
+				want := "workflow run release.yml --ref " + tag + " -f automatic_alpha=true\n"
+				if got := readFile(t, trace); got != want+want {
+					t.Fatalf("retry did not redispatch the existing tag: %s", got)
+				}
+				return
+			}
+			err := run("0")
+			if (err != nil) != (mode != "older" && mode != "hand-tag") {
+				t.Fatalf("unexpected result: %v", err)
+			}
+			if _, err := os.Stat(trace); !os.IsNotExist(err) {
+				t.Fatalf("%s dispatched a release: %v", mode, err)
+			}
+			roots := git("-C", remote, "tag", "--list", "v*")
+			want := "v1.2.3"
+			if mode == "older" || mode == "hand-tag" || mode == "divergent" {
+				want += "\n" + tag
+			}
+			if roots != want {
+				t.Fatalf("%s created unexpected root tags: %s", mode, roots)
 			}
 		})
 	}

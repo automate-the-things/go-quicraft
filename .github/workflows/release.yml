@@ -13,6 +13,10 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   # Read-only by default; jobs that upload SARIF, release assets or images
   # grant themselves the required write scopes.
