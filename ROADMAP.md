@@ -70,6 +70,8 @@ The [`v1.0.0 release candidate`](../../milestone/4) rows, in order; code on each
 
 Nothing queued.
 
+- **sbom** — signed CycloneDX SBOM per released artifact; licence check on every PR against `docs/licence-allowlist` (owner rulings 2121, 2122) — [#1721](../../issues/1721) — planned
+
 ## Future
 
 No SPEC feature is future.
