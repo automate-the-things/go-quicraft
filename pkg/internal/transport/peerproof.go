@@ -226,7 +226,6 @@ func readPeerProofFrame(r io.Reader, w WireWindow) ([]byte, error) {
 	return payload[1:], nil
 }
 
-
 // errPeerProofZeroRTT refuses a connection that used 0-RTT: its early data
 // was sent before the handshake, and so before any proof.
 var errPeerProofZeroRTT = errors.New("transport: connection used 0-RTT")
