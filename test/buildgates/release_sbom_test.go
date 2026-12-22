@@ -36,7 +36,7 @@ func TestReleaseSBOMAssets(t *testing.T) {
 	if err := yaml.Unmarshal([]byte(readFile(t, filepath.Join(repoRoot, ".github/workflows/release.yml"))), &workflow); err != nil {
 		t.Fatal(err)
 	}
-	generate, sign, guard, publish := -1, -1, -1, -1
+	generate, scan, sign, push, guard, publish := -1, -1, -1, -1, -1, -1
 	for i, step := range workflow.Jobs["release"].Steps {
 		switch step.Name {
 		case "Build modules and generate CycloneDX SBOMs":
@@ -44,11 +44,15 @@ func TestReleaseSBOMAssets(t *testing.T) {
 			if !strings.Contains(step.Run, "release-sbom.py generate") {
 				t.Fatal("generation does not invoke the SBOM builder")
 			}
+		case "Scan and inventory release images":
+			scan = i
 		case "Sign and verify release SBOMs":
 			sign = i
 			if !strings.Contains(step.Run, "release-sbom.py sign") {
 				t.Fatal("signing does not invoke the SBOM signer")
 			}
+		case "Push release images":
+			push = i
 		case "Refuse a tag that moved after validation":
 			guard = i
 		case "Create GitHub Release":
@@ -57,10 +61,16 @@ func TestReleaseSBOMAssets(t *testing.T) {
 			if !strings.Contains(files, "*.cdx.json") || !strings.Contains(files, "*.cdx.json.sig") || step.With["fail_on_unmatched_files"] != "true" {
 				t.Fatalf("release must require both SBOM and signature assets: %v", step.With)
 			}
+			for _, family := range []string{"toolchain", "integration"} {
+				asset := "/release-image-sboms/" + family + ".cdx.json"
+				if !strings.Contains(files, asset+"\n") || !strings.Contains(files, asset+".sig") {
+					t.Fatalf("release lacks the SBOM or signature for %s: %s", family, files)
+				}
+			}
 		}
 	}
-	if generate < 0 || sign <= generate || guard <= sign || publish != guard+1 {
-		t.Fatal("release must generate and sign SBOMs before its final tag guard and publication")
+	if generate < 0 || scan <= generate || sign <= scan || push <= sign || guard <= push || publish != guard+1 {
+		t.Fatal("release must generate and sign module and image SBOMs before uploads and final publication")
 	}
 }
 
@@ -228,4 +238,484 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 	run("git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "broken build")
 	brokenCommit := run("git", "rev-parse", "HEAD")
 	refuse("generate", filepath.Join(t.TempDir(), "broken"), "v1.2.3", brokenCommit)
+}
+
+func releaseWorkflowStep(t *testing.T, job, name string) string {
+	return workflowStep(t, "release.yml", job, name)
+}
+
+func workflowStep(t *testing.T, file, job, name string) string {
+	t.Helper()
+	var workflow struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Name string `yaml:"name"`
+				Run  string `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal([]byte(readFile(t, filepath.Join(repoRoot, ".github/workflows", file))), &workflow); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range workflow.Jobs[job].Steps {
+		if step.Name == name {
+			return step.Run
+		}
+	}
+	t.Fatalf("release workflow has no %s step in %s", name, job)
+	return ""
+}
+
+func TestReleaseAutomaticAlphaProvenance(t *testing.T) {
+	step := releaseWorkflowStep(t, "validate", "Validate tag")
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go"), "#!/bin/sh\necho example.test/quicraft\n", 0o755)
+	writeFile(t, filepath.Join(root, "gh"), `#!/bin/sh
+set -eu
+[ "$1" = api ] && [ "$2" = --method ] && [ "$3" = GET ] || exit 2
+[ "$4" = "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" ] || exit 2
+[ "$5" = -f ] && [ "$6" = "head_sha=$APPROVED" ] || exit 2
+[ "$EXIT_API" = 0 ] || exit 1
+printf '%s\n' "$RUNS"
+`, 0o755)
+	sha := strings.Repeat("a", 40)
+	repo := "example/quicraft"
+	run := func(event, branch, conclusion, head, owner, exitAPI string, overrides ...string) error {
+		t.Helper()
+		doc := map[string]any{"workflow_runs": []map[string]any{{
+			"event": event, "head_branch": branch, "conclusion": conclusion,
+			"status": "completed", "head_sha": head,
+			"head_repository": map[string]string{"full_name": owner},
+		}}}
+		if event == "" {
+			doc["workflow_runs"] = []any{}
+		}
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "PATH="+root+":"+os.Getenv("PATH"),
+			"VERSION=1.2.3-alpha", "AUTOMATIC_ALPHA=true", "APPROVED="+sha,
+			"GITHUB_REF=refs/tags/v1.2.3-alpha", "GITHUB_REPOSITORY="+repo,
+			"GITHUB_OUTPUT="+filepath.Join(root, "outputs"), "RUNS="+string(raw), "EXIT_API="+exitAPI)
+		cmd.Env = append(cmd.Env, overrides...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Logf("validation refused: %s", out)
+		}
+		return err
+	}
+	if err := run("push", "main", "success", sha, repo, "0"); err != nil {
+		t.Fatalf("valid successful main CI run refused: %v", err)
+	}
+	if got := readFile(t, filepath.Join(root, "outputs")); got != "automatic_alpha=true\n" {
+		t.Fatalf("verified alpha output = %q", got)
+	}
+	for _, override := range []string{"GITHUB_REF=refs/heads/main", "APPROVED=", "AUTOMATIC_ALPHA=unknown", "RUNS=not JSON"} {
+		t.Run(override, func(t *testing.T) {
+			if err := run("push", "main", "success", sha, repo, "0", override); err == nil {
+				t.Fatal("validation accepted missing or malformed provenance")
+			}
+		})
+	}
+	writeFile(t, filepath.Join(root, "VERSION"), "1.2.3-alpha\n", 0o644)
+	writeFile(t, filepath.Join(root, "CHANGELOG.md"), "## [1.2.3-alpha]\n\nFixture release.\n", 0o644)
+	if err := run("push", "main", "success", sha, repo, "1", "AUTOMATIC_ALPHA=false"); err != nil {
+		t.Fatalf("hand-tagged release required the CI API: %v", err)
+	}
+	if got := readFile(t, filepath.Join(root, "outputs")); !strings.HasSuffix(got, "automatic_alpha=false\n") {
+		t.Fatalf("hand-tagged alpha output missing: %q", got)
+	}
+	for _, tc := range []struct {
+		name, event, branch, conclusion, head, owner, exitAPI string
+	}{
+		{"pull request", "pull_request", "main", "success", sha, repo, "0"},
+		{"other branch", "push", "feature", "success", sha, repo, "0"},
+		{"failed CI", "push", "main", "failure", sha, repo, "0"},
+		{"different commit", "push", "main", "success", strings.Repeat("b", 40), repo, "0"},
+		{"other repository", "push", "main", "success", sha, "other/quicraft", "0"},
+		{"no CI runs", "", "main", "success", sha, repo, "0"},
+		{"API failure", "push", "main", "success", sha, repo, "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := run(tc.event, tc.branch, tc.conclusion, tc.head, tc.owner, tc.exitAPI); err == nil {
+				t.Fatal("automatic alpha accepted without matching successful main push CI")
+			}
+		})
+	}
+}
+
+func TestReleaseSBOMImagePublication(t *testing.T) {
+	step := releaseWorkflowStep(t, "release", "Scan and inventory release images")
+	for _, failure := range []string{"", "missing-approved", "inspect", "invalid-id", "history", "save", "scan", "inventory", "bad-inventory"} {
+		t.Run(failure, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Mkdir(filepath.Join(root, "scripts"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(root, "docker"), `#!/bin/bash
+set -eu
+case "$1" in
+image)
+    [ "$FAILURE" != inspect ]
+    if [ "$FAILURE" = invalid-id ]; then printf "unknown\n"; exit 0; fi
+    case "$5" in
+      local-toolchain) printf 'sha256:%064d\n' 1 ;;
+      local-integration) printf 'sha256:%064d\n' 2 ;;
+      *) exit 2 ;;
+    esac
+    ;;
+save) [ "$FAILURE" != save ]; printf 'save %s\n' "$4" >> "$TRACE"; touch "$3" ;;
+*) exit 2 ;;
+esac
+`, 0o755)
+			writeFile(t, filepath.Join(root, "scripts", "ci-image-history.sh"), `#!/bin/bash
+printf 'history %s\n' "$1" >> "$TRACE"
+[ "$FAILURE" != history ]
+`, 0o755)
+			writeFile(t, filepath.Join(root, "scripts", "in-toolchain-image.sh"), `#!/bin/bash
+set -eu
+printf '%s\n' "$*" >> "$TRACE"
+case "$*" in
+*--exit-code*) [ "$FAILURE" != scan ] ;;
+*--format\ cyclonedx*)
+    [ "$FAILURE" != inventory ]
+    if [ "$FAILURE" = bad-inventory ]; then printf "{}\n"; exit 0; fi
+    printf '{"bomFormat":"CycloneDX","metadata":{"component":{"type":"container"}}}\n'
+    ;;
+*) exit 2 ;;
+esac
+`, 0o755)
+			trace := filepath.Join(root, "trace")
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
+			cmd.Dir = root
+			cmd.Env = append(os.Environ(), "PATH="+root+":"+os.Getenv("PATH"),
+				"TOOLCHAIN_IMAGE=local-toolchain", "IT_IMAGE=local-integration",
+				"RUNNER_TEMP="+root, "GITHUB_ENV="+filepath.Join(root, "env"),
+				"APPROVED="+strings.Repeat("a", 40), "TRACE="+trace, "FAILURE="+failure)
+			if failure == "missing-approved" {
+				cmd.Env = append(cmd.Env, "APPROVED=")
+			}
+			out, err := cmd.CombinedOutput()
+			if paths, globErr := filepath.Glob(filepath.Join(root, ".release-images.*")); globErr != nil || len(paths) != 0 {
+				t.Fatalf("image scan scratch left behind: %v, %v", paths, globErr)
+			}
+			if failure != "" {
+				if err == nil {
+					t.Fatal("image publication checks accepted a failed tool")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("check images: %v\n%s", err, out)
+			}
+			calls := readFile(t, trace)
+			if strings.Count(calls, "history ") != 2 || strings.Count(calls, "--exit-code 1") != 2 || strings.Count(calls, "--format cyclonedx") != 2 {
+				t.Fatalf("both release images require history, vulnerability and inventory checks: %s", calls)
+			}
+			for i, family := range []string{"toolchain", "integration"} {
+				asset := filepath.Join(root, "release-image-sboms", family+".cdx.json")
+				id := "sha256:" + strings.Repeat("0", 63) + string(rune('1'+i))
+				if !strings.Contains(readFile(t, asset), id) || !strings.Contains(calls, "save "+id+"\n") {
+					t.Fatalf("inventory of %s does not describe its scanned image ID %s", family, id)
+				}
+			}
+		})
+	}
+}
+
+func TestReleaseSBOMImagePushGuard(t *testing.T) {
+	step := releaseWorkflowStep(t, "release", "Push release images")
+	for _, tc := range []struct {
+		name   string
+		pushes int
+	}{
+		{"success", 2},
+		{"missing", 0},
+		{"moved", 0},
+		{"remote-error", 0},
+		{"move-during-push", 1},
+		{"move-during-second", 2},
+		{"wrong-head", 0},
+		{"missing-tag", 0},
+		{"missing-approved", 0},
+		{"login-error", 0},
+		{"tag-error", 0},
+		{"push-error", 1},
+		{"missing-image", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, filepath.Join(root, "git"), `#!/bin/bash
+set -eu
+case "$1" in
+rev-parse)
+    if [ "$MODE" = wrong-head ]; then printf '%s\n' "$OTHER"; else printf '%s\n' "$APPROVED"; fi
+    ;;
+ls-remote)
+    case "$MODE" in
+      remote-error) exit 1 ;;
+      missing) exit 0 ;;
+      moved) printf '%s\trefs/tags/%s\n' "$OTHER" "$TAG"; exit 0 ;;
+      move-during-push) if [ -e "$TRACE" ]; then printf '%s\trefs/tags/%s\n' "$OTHER" "$TAG"; exit 0; fi ;;
+      move-during-second) if [ -e "$TRACE" ] && [ "$(wc -l < "$TRACE")" = 2 ]; then printf '%s\trefs/tags/%s\n' "$OTHER" "$TAG"; exit 0; fi ;;
+    esac
+    printf '%s\trefs/tags/%s\n' "$APPROVED" "$TAG"
+    ;;
+*) exit 2 ;;
+esac
+`, 0o755)
+			writeFile(t, filepath.Join(root, "docker"), `#!/bin/bash
+set -eu
+case "$1" in
+login) [ "$MODE" != login-error ] ;;
+logout) touch "$TRACE.logout" ;;
+tag) [ "$MODE" != tag-error ] ;;
+push)
+    printf '%s\n' "$2" >> "$TRACE"
+    [ "$MODE" != push-error ]
+    ;;
+*) exit 2 ;;
+esac
+`, 0o755)
+			trace := filepath.Join(root, "pushed")
+			image := "sha256:" + strings.Repeat("1", 64)
+			if tc.name == "missing-image" {
+				image = ""
+			}
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
+			cmd.Dir = root
+			cmd.Env = append(os.Environ(), "PATH="+root+":"+os.Getenv("PATH"),
+				"TAG=v1.2.3-alpha", "APPROVED="+strings.Repeat("a", 40), "OTHER="+strings.Repeat("b", 40),
+				"GHCR_TOKEN=fixture", "GITHUB_ACTOR=fixture", "IMAGE_NAMESPACE=ghcr.io/Example/Quicraft",
+				"TOOLCHAIN_IMAGE_ID="+image, "IT_IMAGE_ID=sha256:"+strings.Repeat("2", 64),
+				"MODE="+tc.name, "TRACE="+trace)
+			switch tc.name {
+			case "missing-tag":
+				cmd.Env = append(cmd.Env, "TAG=")
+			case "missing-approved":
+				cmd.Env = append(cmd.Env, "APPROVED=")
+			}
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != (tc.name == "success") {
+				t.Fatalf("publish result = %v, output: %s", err, out)
+			}
+			pushed, err := os.ReadFile(trace)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if n := strings.Count(string(pushed), "\n"); n != tc.pushes {
+				t.Fatalf("pushed %d images, want %d: %s", n, tc.pushes, pushed)
+			}
+			if tc.pushes > 0 || tc.name == "tag-error" {
+				if _, err := os.Stat(trace + ".logout"); err != nil {
+					t.Fatalf("registry login not cleaned up: %v", err)
+				}
+			}
+			if tc.name == "success" {
+				want := "ghcr.io/example/quicraft/toolchain:v1.2.3-alpha\nghcr.io/example/quicraft/integration:v1.2.3-alpha\n"
+				if string(pushed) != want {
+					t.Fatalf("pushed %q, want %q", pushed, want)
+				}
+			}
+		})
+	}
+}
+
+func TestReleaseSBOMImageSignatures(t *testing.T) {
+	step := releaseWorkflowStep(t, "release", "Sign and verify release SBOMs")
+	for _, mode := range []string{"success", "missing", "malformed", "untrusted"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			// The module signer has its own build-and-sign test. Exercise the
+			// image part of the same workflow step with a real signing key.
+			writeFile(t, filepath.Join(root, "python3"), "#!/bin/sh\nexit 0\n", 0o755)
+			key, pub := newSigningKey(t)
+			writeFile(t, filepath.Join(root, ".release-allowed-signers"), "353750090+go-quicraft-agent[bot]@users.noreply.github.com "+pub+"\n", 0o644)
+			if mode == "untrusted" {
+				key, _ = newSigningKey(t)
+			}
+			assets := filepath.Join(root, "release-image-sboms")
+			if err := os.Mkdir(assets, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			bom := `{"bomFormat":"CycloneDX","metadata":{"component":{"type":"container"}}}`
+			writeFile(t, filepath.Join(assets, "toolchain.cdx.json"), bom, 0o644)
+			if mode != "missing" {
+				if mode == "malformed" {
+					bom = "{}"
+				}
+				writeFile(t, filepath.Join(assets, "integration.cdx.json"), bom, 0o644)
+			}
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
+			cmd.Dir = root
+			cmd.Env = append(os.Environ(), "PATH="+root+":"+os.Getenv("PATH"),
+				"RUNNER_TEMP="+root, "TMPDIR="+root, "RELEASE_SIGNING_KEY="+readFile(t, key))
+			out, err := cmd.CombinedOutput()
+			if paths, globErr := filepath.Glob(filepath.Join(root, "tmp.*")); globErr != nil || len(paths) != 0 {
+				t.Fatalf("temporary signing key left behind: %v, %v", paths, globErr)
+			}
+			if (err == nil) != (mode == "success") {
+				t.Fatalf("sign image SBOMs: %v\n%s", err, out)
+			}
+			if mode != "success" {
+				return
+			}
+			for _, family := range []string{"toolchain", "integration"} {
+				asset := filepath.Join(assets, family+".cdx.json")
+				verify := exec.CommandContext(t.Context(), "ssh-keygen", "-Y", "verify", "-f", filepath.Join(root, ".release-allowed-signers"),
+					"-I", "353750090+go-quicraft-agent[bot]@users.noreply.github.com", "-n", "go-quicraft-sbom", "-s", asset+".sig")
+				verify.Stdin = strings.NewReader(readFile(t, asset))
+				if out, err := verify.CombinedOutput(); err != nil {
+					t.Fatalf("%s: signature verification failed: %v\n%s", family, err, out)
+				}
+			}
+		})
+	}
+}
+
+func TestReleaseOnPushTagAndDispatch(t *testing.T) {
+	step := workflowStep(t, "release-on-push.yml", "alpha", "Tag and dispatch the release")
+	for _, mode := range []string{"retry", "retry-missing-sibling", "older", "hand-tag", "conflicting-sibling", "divergent", "not-main", "missing-run", "wrong-sha", "fetch-error", "invalid-version"} {
+		t.Run(mode, func(t *testing.T) {
+			work, remote, env := newTagGuardRepos(t)
+			git := func(args ...string) string {
+				t.Helper()
+				return tagGuardGit(t, work, env, args...)
+			}
+			commit := func() string {
+				t.Helper()
+				git("-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
+				return git("rev-parse", "HEAD")
+			}
+			git("remote", "add", "origin", remote)
+			commit()
+			git("tag", "v1.2.3")
+			head := commit()
+			tag := "v1.2.4-alpha"
+			if mode == "hand-tag" {
+				git("tag", tag, head)
+			}
+			if mode == "conflicting-sibling" {
+				git("tag", "contrib/dragonboat/"+tag, "HEAD^")
+			}
+			if mode == "older" {
+				commit()
+				git("tag", tag)
+			}
+			if mode == "divergent" {
+				git("checkout", "--detach", "HEAD^")
+				git("-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "divergent")
+				git("tag", tag)
+				git("checkout", "main")
+			}
+			if mode == "not-main" {
+				git("push", "--tags", "origin", "HEAD^:refs/heads/main")
+			} else {
+				git("push", "--tags", "origin", "main")
+			}
+			git("checkout", "--detach", head)
+			if mode == "fetch-error" {
+				git("remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing.git"))
+			}
+
+			bin := t.TempDir()
+			writeFile(t, filepath.Join(bin, "make"), `#!/bin/bash
+set -eu
+case "$*" in
+check-next-alpha-version) ;;
+"-s next-alpha-version") printf '%s\n' "$NEXT_TAG" ;;
+*) exit 2 ;;
+esac
+`, 0o755)
+			writeFile(t, filepath.Join(bin, "gh"), `#!/bin/bash
+set -eu
+printf '%s\n' "$*" >> "$TRACE"
+[ "$DISPATCH_FAIL" = 0 ]
+`, 0o755)
+			trace := filepath.Join(bin, "trace")
+			run := func(fail string) error {
+				t.Helper()
+				next := tag
+				switch mode {
+				case "older":
+					next = "v1.2.5-alpha"
+				case "invalid-version":
+					next = "v1.2.4-rc.1"
+				}
+				runID := "12345"
+				if mode == "missing-run" {
+					runID = ""
+				}
+				sha := head
+				if mode == "wrong-sha" {
+					sha = strings.Repeat("b", 40)
+				}
+				cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
+				cmd.Dir = work
+				cmd.Env = append(env, "PATH="+bin+":"+os.Getenv("PATH"),
+					"HEAD_SHA="+sha, "CI_RUN_ID="+runID, "NEXT_TAG="+next,
+					"DISPATCH_FAIL="+fail, "TRACE="+trace)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Logf("tag and dispatch: %s", out)
+				}
+				return err
+			}
+			if mode == "retry" || mode == "retry-missing-sibling" {
+				if err := run("1"); err == nil {
+					t.Fatal("dispatch failure did not fail the workflow")
+				}
+				tags := []string{tag, "contrib/dragonboat/" + tag, "test/performance/" + tag}
+				objects := make(map[string]string)
+				for _, name := range tags {
+					ref := "refs/tags/" + name
+					objects[name] = git("-C", remote, "rev-parse", ref)
+					if got := git("-C", remote, "rev-parse", ref+"^{commit}"); got != head {
+						t.Fatalf("%s points at %s, want CI commit %s", name, got, head)
+					}
+				}
+				if mode == "retry-missing-sibling" {
+					git("-C", remote, "tag", "-d", "contrib/dragonboat/"+tag)
+					if err := run("0"); err == nil {
+						t.Fatal("retry dispatched a release with an incomplete remote tag set")
+					}
+					if got := readFile(t, trace); strings.Count(got, "\n") != 1 {
+						t.Fatalf("unexpected retry dispatch: %s", got)
+					}
+					return
+				}
+				if err := run("0"); err != nil {
+					t.Fatalf("retry failed: %v", err)
+				}
+				for _, name := range tags {
+					if got := git("-C", remote, "rev-parse", "refs/tags/"+name); got != objects[name] {
+						t.Fatalf("retry moved tag %s", name)
+					}
+				}
+				want := "workflow run release.yml --ref " + tag + " -f automatic_alpha=true\n"
+				if got := readFile(t, trace); got != want+want {
+					t.Fatalf("retry did not redispatch the existing tag: %s", got)
+				}
+				return
+			}
+			err := run("0")
+			if (err != nil) != (mode != "older" && mode != "hand-tag") {
+				t.Fatalf("unexpected result: %v", err)
+			}
+			if _, err := os.Stat(trace); !os.IsNotExist(err) {
+				t.Fatalf("%s dispatched a release: %v", mode, err)
+			}
+			roots := git("-C", remote, "tag", "--list", "v*")
+			want := "v1.2.3"
+			if mode == "older" || mode == "hand-tag" || mode == "divergent" {
+				want += "\n" + tag
+			}
+			if roots != want {
+				t.Fatalf("%s created unexpected root tags: %s", mode, roots)
+			}
+		})
+	}
 }

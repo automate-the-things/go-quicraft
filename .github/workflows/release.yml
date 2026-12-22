@@ -13,6 +13,10 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   # Read-only by default; jobs that upload SARIF, release assets or images
   # grant themselves the required write scopes.
@@ -31,9 +35,13 @@ jobs:
     name: Validate tag
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      automatic_alpha: ${{ steps.validate.outputs.automatic_alpha }}
       # The commit this job approved. The publish job refuses anything else;
       # see the immutability guard there.
       approved_sha: ${{ steps.approved.outputs.sha }}
@@ -67,11 +75,18 @@ jobs:
       # A malformed tag is published forever: the module proxy caches it and it
       # cannot be retracted by deleting the tag. Validate before anything else.
       - name: Validate tag
+        id: validate
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           AUTOMATIC_ALPHA: ${{ github.event_name == 'workflow_dispatch' && inputs.automatic_alpha }}
+          APPROVED: ${{ steps.approved.outputs.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/tags/v$VERSION" ]; then
+            echo "FAIL: releases require a version tag"
+            exit 1
+          fi
           if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
             echo "FAIL: tag v$VERSION is not a semantic version"
             exit 1
@@ -83,7 +98,24 @@ jobs:
               echo "FAIL: an automatic release must have a vX.Y.Z-alpha tag"
               exit 1
             fi
-          else
+            # The dispatch input requests the exemption. The repository's CI
+            # workflow must independently prove its provenance for this SHA.
+            if [ -z "$APPROVED" ]; then
+              echo "FAIL: no approved commit for automatic alpha"
+              exit 1
+            fi
+            runs="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+              -f head_sha="$APPROVED" -f branch=main -f event=push -f status=success -f per_page=100)"
+            if ! jq -e --arg sha "$APPROVED" --arg repo "$GITHUB_REPOSITORY" '
+              any(.workflow_runs[];
+                .head_sha == $sha and .head_branch == "main" and
+                .event == "push" and .status == "completed" and
+                .conclusion == "success" and .head_repository.full_name == $repo)
+              ' <<< "$runs" >/dev/null; then
+              echo "FAIL: no successful main push CI run for $APPROVED in $GITHUB_REPOSITORY"
+              exit 1
+            fi
+          elif [ "$AUTOMATIC_ALPHA" = false ]; then
             # Compare bytes against the Makefile's printf output, never normalize.
             if ! printf '%s\n' "$VERSION" | cmp -s - VERSION; then
               echo "FAIL: the VERSION file does not match the tag byte for byte."
@@ -96,6 +128,9 @@ jobs:
               echo "FAIL: CHANGELOG.md has no '## [$VERSION]' section"
               exit 1
             fi
+          else
+            echo "FAIL: invalid automatic alpha input"
+            exit 1
           fi
           # A v2+ module must carry the major suffix in its module path, or
           # every `go get` of it silently resolves to the v1 line.
@@ -106,6 +141,7 @@ jobs:
             echo "FAIL: module path '$MODULE' lacks the required /v$MAJOR suffix"
             exit 1
           fi
+          echo "automatic_alpha=$AUTOMATIC_ALPHA" >> "$GITHUB_OUTPUT"
 
   # Release gates: ci.yml does not run on tags, so the same gates run here on the tagged tree; keep them in step with ci.yml.
 
@@ -610,20 +646,13 @@ jobs:
           APPROVED: ${{ needs.validate.outputs.approved_sha }}
         run: python3 scripts/release-sbom.py generate "$RUNNER_TEMP/release-sboms" "$TAG" "$APPROVED"
 
-      # The release signer provisions this secret with the key corresponding
-      # to .release-allowed-signers. Only this step receives its private half.
-      - name: Sign and verify release SBOMs
-        env:
-          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-        run: python3 scripts/release-sbom.py sign "$RUNNER_TEMP/release-sboms"
-
       # Hand-tagged releases carry the changelog section verbatim, including
       # any format break warnings. Automatic alphas use the Unreleased section
       # and identify the exact commit even when that section is empty.
       - name: Extract changelog section
         env:
           VERSION: ${{ needs.validate.outputs.version }}
-          AUTOMATIC_ALPHA: ${{ github.event_name == 'workflow_dispatch' && inputs.automatic_alpha }}
+          AUTOMATIC_ALPHA: ${{ needs.validate.outputs.automatic_alpha }}
         run: |
           set -euo pipefail
           section="$VERSION"
@@ -669,6 +698,73 @@ jobs:
           echo "TOOLCHAIN_IMAGE=$(make -s toolchain-image)" >> "$GITHUB_ENV"
           echo "IT_IMAGE=$(make -s it-image)" >> "$GITHUB_ENV"
 
+      # Run the same image publication checks as ci-image-cache.sh on the
+      # exact image IDs that will be uploaded. Inventory both images from
+      # those same archives, before either image can leave the runner.
+      - name: Scan and inventory release images
+        env:
+          IN_IMAGE_NETWORK: bridge
+          APPROVED: ${{ needs.validate.outputs.approved_sha }}
+        run: |
+          set -euo pipefail
+          test -n "$APPROVED"
+          work="$(mktemp -d .release-images.XXXXXX)"
+          trap 'rm -rf "$work"' EXIT
+          output="$RUNNER_TEMP/release-image-sboms"
+          mkdir "$output"
+          for family in toolchain integration; do
+            case "$family" in
+              toolchain) image="$TOOLCHAIN_IMAGE" ;;
+              integration) image="$IT_IMAGE" ;;
+            esac
+            id="$(docker image inspect --format '{{.Id}}' "$image")"
+            if ! [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "FAIL: cannot resolve image ID for $image"
+              exit 1
+            fi
+            scripts/ci-image-history.sh "$id"
+            archive="$work/$family.tar"
+            docker save -o "$archive" "$id"
+            scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" \
+              trivy image --input "$archive" --ignore-unfixed --skip-dirs /opt/go/mod --severity CRITICAL,HIGH --exit-code 1
+            scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" \
+              trivy image --input "$archive" --format cyclonedx > "$work/$family.json"
+            jq -e --arg id "$id" --arg commit "$APPROVED" '
+              select(.bomFormat == "CycloneDX" and .metadata.component.type == "container")
+              | .metadata.component.properties += [
+                  {"name": "go-quicraft:image-id", "value": $id},
+                  {"name": "go-quicraft:source-commit", "value": $commit}
+                ]
+              ' "$work/$family.json" > "$output/$family.cdx.json"
+            rm "$archive"
+            case "$family" in
+              toolchain) echo "TOOLCHAIN_IMAGE_ID=$id" >> "$GITHUB_ENV" ;;
+              integration) echo "IT_IMAGE_ID=$id" >> "$GITHUB_ENV" ;;
+            esac
+          done
+
+      # The release signer provisions this secret with the key corresponding
+      # to .release-allowed-signers. Only this step receives its private half.
+      - name: Sign and verify release SBOMs
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release-sbom.py sign "$RUNNER_TEMP/release-sboms"
+          umask 077
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          unset RELEASE_SIGNING_KEY
+          for family in toolchain integration; do
+            asset="$RUNNER_TEMP/release-image-sboms/$family.cdx.json"
+            jq -e '.bomFormat == "CycloneDX" and .metadata.component.type == "container"' "$asset" >/dev/null
+            ssh-keygen -Y sign -f "$key" -n go-quicraft-sbom "$asset" </dev/null
+            ssh-keygen -Y verify -f .release-allowed-signers \
+              -I '353750090+go-quicraft-agent[bot]@users.noreply.github.com' \
+              -n go-quicraft-sbom -s "$asset.sig" < "$asset"
+          done
+
       - name: Push release images
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -677,26 +773,44 @@ jobs:
           APPROVED: ${{ needs.validate.outputs.approved_sha }}
         run: |
           set -euo pipefail
-          # The images, like the release assets, must name the approved tree.
-          refs="$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")"
-          remote="$(printf '%s\n' "$refs" | awk -v t="refs/tags/$TAG^{}" '$2==t{print $1}')"
-          if [ -z "$remote" ]; then
-            remote="$(printf '%s\n' "$refs" | awk -v t="refs/tags/$TAG" '$2==t{print $1}')"
-          fi
-          if [ -z "$APPROVED" ] || [ "$remote" != "$APPROVED" ] || [ "$(git rev-parse HEAD)" != "$APPROVED" ]; then
-            echo "FAIL: tag $TAG does not name the approved checkout"
-            exit 1
-          fi
+          # Recheck the peeled remote tag immediately before and after each
+          # registry upload. A tag move during a push fails publication and
+          # prevents the next upload or the creation of a GitHub release.
+          check_tag() {
+            local refs remote
+            refs="$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")"
+            remote="$(printf '%s\n' "$refs" | awk -v t="refs/tags/$TAG^{}" '$2==t{print $1}')"
+            if [ -z "$remote" ]; then
+              remote="$(printf '%s\n' "$refs" | awk -v t="refs/tags/$TAG" '$2==t{print $1}')"
+            fi
+            if [ -z "$APPROVED" ] || [ -z "$TAG" ] || [ "$remote" != "$APPROVED" ] || [ "$(git rev-parse HEAD)" != "$APPROVED" ]; then
+              echo "FAIL: tag $TAG does not name the approved checkout"
+              exit 1
+            fi
+          }
+          check_tag
+          for id in "$TOOLCHAIN_IMAGE_ID" "$IT_IMAGE_ID"; do
+            if ! [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "FAIL: missing scanned release image ID"
+              exit 1
+            fi
+          done
           namespace="${IMAGE_NAMESPACE,,}"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
-          toolchain="$namespace/toolchain:$TAG"
-          integration="$namespace/integration:$TAG"
-          docker tag "$TOOLCHAIN_IMAGE" "$toolchain"
-          docker tag "$IT_IMAGE" "$integration"
-          docker push "$toolchain"
-          docker push "$integration"
-          printf '\nContainer images:\n- %s\n- %s\n' "$toolchain" "$integration" >> release-notes.md
+          printf '\nContainer images:\n' >> release-notes.md
+          for family in toolchain integration; do
+            case "$family" in
+              toolchain) id="$TOOLCHAIN_IMAGE_ID" ;;
+              integration) id="$IT_IMAGE_ID" ;;
+            esac
+            ref="$namespace/$family:$TAG"
+            docker tag "$id" "$ref"
+            check_tag
+            docker push "$ref"
+            check_tag
+            printf -- '- %s (image ID %s)\n' "$ref" "$id" >> release-notes.md
+          done
 
       # Require the remote tag, peeled, to point at the approved commit; fail on a missing, ambiguous or moved tag.
       - name: Refuse a tag that moved after validation
@@ -759,3 +873,7 @@ jobs:
             build/release/SHA256SUMS
             ${{ runner.temp }}/release-sboms/*.cdx.json
             ${{ runner.temp }}/release-sboms/*.cdx.json.sig
+            ${{ runner.temp }}/release-image-sboms/toolchain.cdx.json
+            ${{ runner.temp }}/release-image-sboms/toolchain.cdx.json.sig
+            ${{ runner.temp }}/release-image-sboms/integration.cdx.json
+            ${{ runner.temp }}/release-image-sboms/integration.cdx.json.sig
