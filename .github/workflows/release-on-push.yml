@@ -87,15 +87,15 @@ jobs:
             fi
             # Match the manual release's independently importable module
             # tags. The CI-tested tree is identical under all three names.
-            refs=()
+            tag_refs=()
             for name in "$tag" "contrib/dragonboat/$tag" "test/performance/$tag"; do
               git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
                 tag -a "$name" "$HEAD_SHA" -m "$marker"
-              refs+=("refs/tags/$name")
+              tag_refs+=("refs/tags/$name")
             done
             # An existing remote tag refuses the whole push; no tag is moved
             # and no partial set of module versions can be published.
-            git push --atomic origin "${refs[@]}"
+            git push --atomic origin "${tag_refs[@]}"
           fi
 
           # Confirm all three tags on the remote before dispatch, including
