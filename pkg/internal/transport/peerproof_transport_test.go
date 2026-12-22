@@ -324,7 +324,7 @@ func TestPeerProof_ReplayedFromAnotherConnectionRefused_Transport(t *testing.T) 
 
 // failingDial dials from a node whose hook key differs from the acceptor's
 // and returns the dial error, the dialer's hook and both nodes.
-func failingDial(t *testing.T) (error, *sharedKeyVerifier, *peerNode, *peerNode) {
+func failingDial(t *testing.T) (*sharedKeyVerifier, *peerNode, *peerNode, error) {
 	t.Helper()
 	mtls := testMTLSConfig(t)
 	hook := newSharedKeyVerifier(t, nil)
@@ -334,13 +334,13 @@ func failingDial(t *testing.T) (error, *sharedKeyVerifier, *peerNode, *peerNode)
 	if err == nil {
 		t.Fatal("a dial to a peer with another key passed")
 	}
-	return err, hook, d, a
+	return hook, d, a, err
 }
 
 // TestPeerProof_RefusalIsRemembered: a second dial within the cooldown makes
 // no new connection and no Prove call, and returns the first refusal.
 func TestPeerProof_RefusalIsRemembered(t *testing.T) {
-	err1, hook, d, a := failingDial(t)
+	hook, d, a, err1 := failingDial(t)
 	err2 := func() error { _, err := d.tr.getConnection(a.addr(), ""); return err }()
 	if err2 != err1 {
 		t.Fatalf("second dial within the cooldown returned %v, want the remembered %v", err2, err1)
@@ -358,7 +358,7 @@ func TestPeerProof_RefusalIsRemembered(t *testing.T) {
 // reports the refusal as made by the peer, and only the acceptor's own
 // record carries the reason.
 func TestPeerProof_CloseCodeAndReasonRedacted(t *testing.T) {
-	err, _, d, a := failingDial(t)
+	_, d, a, err := failingDial(t)
 	if !errors.Is(err, ErrPeerVerification) {
 		t.Fatalf("dial error %v: want ErrPeerVerification", err)
 	}
