@@ -31,6 +31,22 @@ go-qrdb runs on the candidate in staging for 7 days without a Raft fault (approv
 | 12 | The candidate is signed and tagged, and its wire and disk layouts agree with rc.2 | `make release-candidate VERSION=<rc>`, with **new** `scripts/check-disk-format.sh v1.0.0-rc.2` |
 | 13 | Every release gate passes on the tag | `release.yml`, with the new upgrade and clusterproof gates. Clusterproof is not in it today |
 
+The publish job builds each released source module and attaches its CycloneDX
+JSON SBOM and detached SSH signature to the GitHub release. The release signer
+must provision the release-only Actions secret `RELEASE_SIGNING_KEY` with the
+private half of the key in `.release-allowed-signers`. A missing or untrusted
+key fails publication. To verify a downloaded SBOM and its adjacent signature
+against the trust anchor in the released source tree, use:
+
+```sh
+ssh-keygen -Y verify -f .release-allowed-signers \
+  -I agent-go-quicraft@example.internal -n go-quicraft-sbom \
+  -s root.cdx.json.sig < root.cdx.json
+```
+
+The same command applies to each module's `.cdx.json` and `.cdx.json.sig`
+asset pair. The module paths are encoded in the asset names.
+
 ## C. On the candidate's own commit
 
 | # | What must be true | Proof |
