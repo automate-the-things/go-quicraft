@@ -441,29 +441,29 @@ func (e *FrameVersionError) Is(target error) bool {
 type PeerVerificationReason uint8
 
 const (
-	// PeerVerificationNoProof: the peer sent no peer-proof frame, another
+	// PeerVerificationNoProof means the peer sent no peer-proof frame, another
 	// frame first, an empty proof or a malformed frame, or the stream ended
 	// before the proof did.
 	PeerVerificationNoProof PeerVerificationReason = iota + 1
-	// PeerVerificationHookRefused: this node's hook refused the peer's proof.
+	// PeerVerificationHookRefused means this node's hook refused the peer's proof.
 	PeerVerificationHookRefused
-	// PeerVerificationProveFailed: this node's hook returned an error, an
+	// PeerVerificationProveFailed means this node's hook returned an error, an
 	// empty proof or one longer than MaxPeerProofSize when asked to prove.
 	PeerVerificationProveFailed
-	// PeerVerificationProofTooLarge: the peer's proof frame declares a proof
+	// PeerVerificationProofTooLarge means the peer's proof frame declares a proof
 	// longer than MaxPeerProofSize.
 	PeerVerificationProofTooLarge
-	// PeerVerificationUnknownVersion: the peer's proof frame carries a proof
+	// PeerVerificationUnknownVersion means the peer's proof frame carries a proof
 	// version this build does not know.
 	PeerVerificationUnknownVersion
-	// PeerVerificationTimedOut: the exchange did not finish within its bound.
+	// PeerVerificationTimedOut means the exchange did not finish within its bound.
 	PeerVerificationTimedOut
-	// PeerVerificationRefusedByPeer: the peer closed the connection with
+	// PeerVerificationRefusedByPeer means the peer closed the connection with
 	// QUICErrPeerProof.
 	PeerVerificationRefusedByPeer
-	// PeerVerificationZeroRTT: the connection used 0-RTT.
+	// PeerVerificationZeroRTT means the connection used 0-RTT.
 	PeerVerificationZeroRTT
-	// PeerVerificationNoBinding: the connection's TLS state gives no
+	// PeerVerificationNoBinding means the connection's TLS state gives no
 	// exporter value or no verified peer chain.
 	PeerVerificationNoBinding
 )
