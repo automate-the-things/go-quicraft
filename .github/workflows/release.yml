@@ -610,6 +610,22 @@ jobs:
             exit 1
           fi
 
+      # Source modules are the release artifacts (SPEC sbom). Build and
+      # inventory all seven, including the tool-only module, on this checkout.
+      # The SBOMs must come from the same resolved module graphs as the build.
+      - name: Build modules and generate CycloneDX SBOMs
+        env:
+          TAG: ${{ github.ref_name }}
+          APPROVED: ${{ needs.validate.outputs.approved_sha }}
+        run: python3 scripts/release-sbom.py generate "$RUNNER_TEMP/release-sboms" "$TAG" "$APPROVED"
+
+      # The release signer provisions this secret with the key corresponding
+      # to .release-allowed-signers. Only this step receives its private half.
+      - name: Sign and verify release SBOMs
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: python3 scripts/release-sbom.py sign "$RUNNER_TEMP/release-sboms"
+
       # The release notes carry the changelog section verbatim, including any
       # on-disk format break warnings.
       - name: Extract changelog section
@@ -692,3 +708,7 @@ jobs:
           name: v${{ needs.validate.outputs.version }}
           prerelease: ${{ needs.validate.outputs.prerelease }}
           body_path: release-notes.md
+          files: |
+            ${{ runner.temp }}/release-sboms/*.cdx.json
+            ${{ runner.temp }}/release-sboms/*.cdx.json.sig
+          fail_on_unmatched_files: true
