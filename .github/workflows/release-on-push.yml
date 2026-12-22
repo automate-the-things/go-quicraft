@@ -1,0 +1,49 @@
+name: Release on green main push
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-on-push
+  cancel-in-progress: false
+
+jobs:
+  alpha:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Checkout the CI-approved commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+
+      - name: Tag and dispatch the release
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          existing="$(git tag --list 'v*' --points-at "$HEAD_SHA")"
+          if [ -n "$existing" ]; then
+            echo "$HEAD_SHA already has a release tag: $existing"
+            exit 0
+          fi
+
+          make check-next-alpha-version
+          tag="$(make -s next-alpha-version)"
+          git tag "$tag" "$HEAD_SHA"
+          git push origin "refs/tags/$tag"
+
+          # A tag pushed with GITHUB_TOKEN does not trigger release.yml.
+          gh workflow run release.yml --ref "$tag" -f automatic_alpha=true
