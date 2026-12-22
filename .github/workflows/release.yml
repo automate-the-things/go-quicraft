@@ -631,7 +631,7 @@ jobs:
     environment: release
     permissions:
       contents: write
-    needs: [validate, release-build]
+    needs: [validate, lint, security, trivy, integration, netfault, errfs, nextwire, upgrade, fips, zero-rtt, fuzz, modules, contrib-dragonboat, release-build]
     timeout-minutes: 10
     steps:
       - name: Checkout approved commit
