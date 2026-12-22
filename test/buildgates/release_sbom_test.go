@@ -13,10 +13,12 @@
 package buildgates
 
 import (
+	"archive/zip"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -94,6 +96,42 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
+	proxy := t.TempDir()
+	publishModule := func(path, version, requirements, source string) {
+		t.Helper()
+		dir := filepath.Join(proxy, path, "@v")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mod := "module " + path + "\n\ngo 1.23.0\n" + requirements
+		writeFile(t, filepath.Join(dir, version+".mod"), mod, 0o644)
+		writeFile(t, filepath.Join(dir, version+".info"), `{"Version":"`+version+`","Time":"2026-01-01T00:00:00Z"}`, 0o644)
+		file, err := os.Create(filepath.Join(dir, version+".zip"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		archive := zip.NewWriter(file)
+		for name, content := range map[string]string{"go.mod": mod, "fixture.go": source} {
+			entry, err := archive.Create(path + "@" + version + "/" + name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := entry.Write([]byte(content)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := archive.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publishModule("example.test/leaf", "v1.0.0", "", "package leaf\n")
+	publishModule("example.test/leaf", "v1.1.0", "", "package leaf\n")
+	publishModule("example.test/dependency", "v1.0.0", "require example.test/leaf v1.0.0\n", "package dependency\nimport _ \"example.test/leaf\"\n")
+	t.Setenv("GOPROXY", "file://"+proxy)
+	t.Setenv("GOSUMDB", "off")
+	t.Setenv("GOMODCACHE", t.TempDir())
+	t.Setenv("GOFLAGS", "-modcacherw")
 	run := func(name string, args ...string) string {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), name, args...)
@@ -120,6 +158,10 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 			mod += "require example.test/quicraft v1.0.0\nreplace example.test/quicraft => ../..\n"
 			source += "import _ \"example.test/quicraft\"\n"
 		}
+		if dir == "test/performance/etcd" {
+			mod += "require (\nexample.test/dependency v1.0.0\nexample.test/leaf v1.1.0\n)\n"
+			source += "import (\n_ \"example.test/dependency\"\n_ \"example.test/leaf\"\n)\n"
+		}
 		if dir == "tools/gotestsum" {
 			mod += "require example.test/quicraft/test/performance v1.0.0\nreplace example.test/quicraft/test/performance => ../../test/performance\ntool example.test/quicraft/test/performance\n"
 		} else {
@@ -130,6 +172,7 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 		}
 		writeFile(t, filepath.Join(path, "go.mod"), mod, 0o644)
 	}
+	run("go", "-C", "test/performance/etcd", "mod", "tidy")
 	// A source module can also contain packages with tests only, which
 	// go build ./... skips but explicit go build package paths reject.
 	testOnly := filepath.Join(root, "test-only")
@@ -170,12 +213,18 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 				Component struct {
 					Name    string `json:"name"`
 					Version string `json:"version"`
+					Ref     string `json:"bom-ref"`
 				} `json:"component"`
 			} `json:"metadata"`
 			Components []struct {
 				Name    string `json:"name"`
 				Version string `json:"version"`
+				Ref     string `json:"bom-ref"`
 			} `json:"components"`
+			Dependencies []struct {
+				Ref       string   `json:"ref"`
+				DependsOn []string `json:"dependsOn"`
+			} `json:"dependencies"`
 		}
 		p := filepath.Join(output, name+".cdx.json")
 		if err := json.Unmarshal([]byte(readFile(t, p)), &bom); err != nil {
@@ -192,6 +241,48 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 			if len(bom.Components) != 1 || bom.Components[0].Name != dependency || bom.Components[0].Version != "v1.2.3" {
 				t.Fatalf("%s: incorrect local replacement inventory: %+v", dir, bom.Components)
 			}
+		}
+		ref := func(path, version string) string {
+			return "pkg:golang/" + path + "@" + version + "?type=module"
+		}
+		subject := ref(module, "v1.2.3")
+		expectedComponents := map[string]string{}
+		expectedEdges := map[string][]string{subject: {}}
+		switch dir {
+		case "contrib/dragonboat", "tools/gotestsum":
+			dependency := "example.test/quicraft"
+			if dir == "tools/gotestsum" {
+				dependency += "/test/performance"
+			}
+			dependencyRef := ref(dependency, "v1.2.3")
+			expectedComponents[dependencyRef] = "v1.2.3"
+			expectedEdges[subject] = []string{dependencyRef}
+			expectedEdges[dependencyRef] = []string{}
+		case "test/performance/etcd":
+			dependency := ref("example.test/dependency", "v1.0.0")
+			leaf := ref("example.test/leaf", "v1.1.0")
+			expectedComponents[dependency] = "v1.0.0"
+			expectedComponents[leaf] = "v1.1.0"
+			expectedEdges[subject] = []string{dependency, leaf}
+			expectedEdges[dependency] = []string{leaf}
+			expectedEdges[leaf] = []string{}
+		}
+		actualComponents := map[string]string{}
+		for _, component := range bom.Components {
+			actualComponents[component.Ref] = component.Version
+			if component.Ref != ref(component.Name, component.Version) {
+				t.Fatalf("%s: component identity differs from its reference: %+v", dir, component)
+			}
+		}
+		if bom.Metadata.Component.Ref != subject || len(actualComponents) != len(bom.Components) || !reflect.DeepEqual(actualComponents, expectedComponents) {
+			t.Fatalf("%s: incorrect resolved components: %v, expected %v", dir, actualComponents, expectedComponents)
+		}
+		actualEdges := map[string][]string{}
+		for _, edge := range bom.Dependencies {
+			actualEdges[edge.Ref] = edge.DependsOn
+		}
+		if len(actualEdges) != len(bom.Dependencies) || !reflect.DeepEqual(actualEdges, expectedEdges) {
+			t.Fatalf("%s: incorrect selected dependency edges: %v, expected %v", dir, actualEdges, expectedEdges)
 		}
 	}
 	sign := func(signingKey, signers string) error {
