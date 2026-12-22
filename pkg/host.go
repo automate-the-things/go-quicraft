@@ -222,6 +222,9 @@ type hostOptions struct {
 	// wireSwitchFault, when set, is consulted before each wire-version switch
 	// proposal and refuses it with the error it returns. Only tests set it.
 	wireSwitchFault func() error
+	// peerVerifier is the transport's peer-verification hook; nil runs no
+	// exchange. Set only by withPeerVerifier.
+	peerVerifier transport.PeerVerifier
 }
 
 // HostOption configures optional Host dependencies.
@@ -390,6 +393,16 @@ func WithoutTransport() HostOption {
 func withWireWindow(w transport.WireWindow) HostOption {
 	return func(o *hostOptions) {
 		o.wire = w
+	}
+}
+
+// withPeerVerifier sets the hook the host's transport runs on every
+// connection before any Raft message is admitted (transport.PeerVerifier).
+// Unexported until the public option lands; cluster tests use it to run a
+// whole host with the hook on.
+func withPeerVerifier(v transport.PeerVerifier) HostOption {
+	return func(o *hostOptions) {
+		o.peerVerifier = v
 	}
 }
 
@@ -4301,6 +4314,7 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	if !transportDisabled {
 		trCfg := buildTransportConfig(cfg)
 		trCfg.Wire = wire
+		trCfg.PeerVerifier = options.peerVerifier
 		// Wire transport metrics when a MetricsCollector is provided. The
 		// transport's internal TransportMetrics interface matches the
 		// public MetricsCollector's TransportMetrics methods.
