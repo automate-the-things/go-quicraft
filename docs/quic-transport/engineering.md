@@ -254,12 +254,58 @@ the code stays distinct per verdict because that is the protocol contract.
 | `0x7` | `QUICErrInboundIdle` | Reclaimed after `inboundIdleRetention` with no frames |
 | `0x8` | `QUICErrPeerRemoved` | A committed membership change removed this peer |
 | `0x9` | `QUICErrDialIdentity` | The peer did not present the identity bound to the destination: a fresh dial that failed the pin, or a pooled connection whose peer is no longer bound at the address (`replaceUnboundPeer`) |
+| `0xA` | `QUICErrPeerProof` | The peer-verification exchange refused the peer: no proof, a proof the hook refused, a late frame, or a connection that used 0-RTT (see [Peer verification](#peer-verification)) |
 
 Stream-level codes: `QUICStreamErrReceiverGone` (`0x1`) means this receiver has
 abandoned the stream, `QUICStreamErrShutdown` (`0x2`) cancels a snapshot write
 during shutdown, and `QUICStreamErrFrameRejected` (`0x3`) means the frame was
 unacceptable but the connection is fine; see
 [Failed write handling](#stream-pool-and-heartbeat-streams).
+
+### Peer verification
+
+With `Config.PeerVerifier` set (the host's `WithPeerVerifier`), every
+connection runs one exchange, in both directions, after the TLS 1.3 handshake
+and before any stream carries a Raft message (`peerproof.go`). Without it the
+transport sends and reads nothing new, and a proof frame from a peer is an
+unknown flag.
+
+- **Two values per connection.** Each end reads two 32-byte TLS exporter
+  values with an empty context: `EXPERIMENTAL quicraft peer proof v1 dialer`
+  and `... v1 acceptor`. The dialer proves over the first and the acceptor
+  verifies with it; the acceptor proves over the second. A proof returned to
+  its maker, or replayed from another connection, is checked against another
+  value and fails.
+- **The order.** The dialer calls `Prove`, opens the connection's first stream
+  and writes one proof frame (see [Frame flags](#frame-flags)). The acceptor
+  reads it and calls `Verify` with the peer's verified chain, leaf first, and
+  only then `Prove`, so a refused peer costs it no proof. The dialer reads the
+  acceptor's frame and calls `Verify`.
+- **Dial side.** `dialAndPool` runs it after the identity check and before the
+  connection enters the pool or the heartbeat stream is opened, under the
+  dial's own `DialTimeout` context. A refusal returns a `DialError` wrapping the
+  `*PeerVerificationError` and is remembered for `dialRefusalCooldown`, like an
+  identity refusal, so a send does not dial and prove again at once.
+- **Accept side.** `handleConnection` runs it on the connection's own
+  goroutine, never on the accept loop, bounded by `DialTimeout`, before the
+  stream loop: no stream reaches `handleStream` before the peer has passed. A
+  first stream that holds anything but a proof frame, a frame that does not
+  arrive in time, or a connection that used 0-RTT is refused.
+- **Bounds.** Every `Prove` and `Verify` call runs under the exchange's
+  context; a hook that does not return is left on its own goroutine and the
+  peer is refused (`PeerVerificationTimedOut`).
+- **Refusals.** The connection is closed with `QUICErrPeerProof` (`0xA`) and
+  the redacted reason phrase. Locally the refusal is a `*PeerVerificationError`
+  (`ErrPeerVerification`): the remote address, inbound or outbound, the reason
+  and the cause, the hook's error included. Each refusal is counted
+  (`PeerRefusals`), logged at the sampled rate of a protocol violation, and
+  handed to `Config.OnPeerRefused(remote, err)`.
+- **Mixed pairs.** A node with a hook and a node without refuse each other in
+  both directions, so a running cluster cannot be converted by rolling restart
+  without the two groups parting.
+- **Checked once.** A proof is not checked again during a connection's life.
+  `ReloadMTLS` leaves live connections alone; a connection made after it runs
+  the exchange under the new session.
 
 ### Rolling restart detection
 

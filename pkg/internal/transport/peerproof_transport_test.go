@@ -227,7 +227,10 @@ func TestPeerProof_ThreeNodesWithHooksExchangeMessages(t *testing.T) {
 // and the node's message handler is never called.
 func TestPeerProof_NoMessageBeforeProof(t *testing.T) {
 	mtls := testMTLSConfig(t)
-	hooked := newPeerNode(t, mtls, newSharedKeyVerifier(t, nil))
+	// A hookless peer's first stream is its heartbeat stream, which may
+	// carry nothing yet: the acceptor then refuses it when the exchange's
+	// bound expires, so the bound is kept short.
+	hooked := newPeerNode(t, mtls, newSharedKeyVerifier(t, nil), func(c *Config) { c.DialTimeout = 3 * time.Second })
 	plain := newPeerNode(t, mtls, nil)
 	plain.reg.Register(1, 2, hooked.addr())
 
@@ -241,10 +244,12 @@ func TestPeerProof_NoMessageBeforeProof(t *testing.T) {
 	if len(refused) == 0 {
 		t.Fatal("OnPeerRefused was not called")
 	}
-	wantReason(t, "inbound", refused[0], PeerVerificationNoProof)
 	var pe *PeerVerificationError
 	if !errors.As(refused[0], &pe) || !pe.Inbound {
 		t.Fatalf("refusal %v: want an inbound *PeerVerificationError", refused[0])
+	}
+	if pe.Reason != PeerVerificationNoProof && pe.Reason != PeerVerificationTimedOut {
+		t.Fatalf("refusal reason %v, want no proof or timed out", pe.Reason)
 	}
 }
 
@@ -427,13 +432,31 @@ func TestPeerProof_WithoutHookNothingSent(t *testing.T) {
 		t.Fatalf("accept: %v", err)
 	}
 	defer func() { _ = conn.CloseWithError(0, "") }()
-	stream, err := conn.AcceptStream(ctx)
-	if err != nil {
-		t.Fatalf("accept stream: %v", err)
-	}
+	// The pre-opened heartbeat stream may carry no bytes yet, so every
+	// accepted stream is read and the first frame header to arrive on any of
+	// them is checked.
+	headers := make(chan [FrameHeaderSize]byte, 64)
+	go func() {
+		for {
+			stream, err := conn.AcceptStream(ctx)
+			if err != nil {
+				return
+			}
+			go func() {
+				deadline, _ := ctx.Deadline()
+				_ = stream.SetReadDeadline(deadline)
+				var h [FrameHeaderSize]byte
+				if _, err := io.ReadFull(stream, h[:]); err == nil {
+					headers <- h
+				}
+			}()
+		}
+	}()
 	var header [FrameHeaderSize]byte
-	if _, err := io.ReadFull(stream, header[:]); err != nil {
-		t.Fatalf("read the first frame header: %v", err)
+	select {
+	case header = <-headers:
+	case <-ctx.Done():
+		t.Fatal("no frame arrived from a transport without a hook")
 	}
 	if FrameFlags(header[3])&FlagPeerProof != 0 {
 		t.Fatalf("a transport without a hook sent a proof frame: % x", header)
