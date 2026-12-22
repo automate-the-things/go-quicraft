@@ -31,16 +31,25 @@ go-qrdb runs on the candidate in staging for 7 days without a Raft fault (approv
 | 12 | The candidate is signed and tagged, and its wire and disk layouts agree with rc.2 | `make release-candidate VERSION=<rc>`, with **new** `scripts/check-disk-format.sh v1.0.0-rc.2` |
 | 13 | Every release gate passes on the tag | `release.yml`, with the new upgrade and clusterproof gates. Clusterproof is not in it today |
 
-The publish job builds each released source module and attaches its CycloneDX
-JSON SBOM and detached SSH signature to the GitHub release. The release signer
-must provision the release-only Actions secret `RELEASE_SIGNING_KEY` with the
-private half of the key in `.release-allowed-signers`. A missing or untrusted
-key fails publication. To verify a downloaded SBOM and its adjacent signature
-against the trust anchor in the released source tree, use:
+The build job builds each released source module and uploads its unsigned
+CycloneDX JSON SBOM to the workflow run. A separate publish job in the
+`release` Actions environment signs and attaches each SBOM and detached SSH
+signature to the GitHub release. Configure that environment to require
+release-owner approval and to allow only protected release tags. The release
+owner provisions the environment secret `RELEASE_SIGNING_KEY` with the release
+private key and the environment variable `RELEASE_SBOM_ALLOWED_SIGNERS` with
+the corresponding public allowed-signers line, using principal
+`go-quicraft-release`. A missing verifier or a missing or untrusted key fails
+publication.
+
+The GitHub release includes the public `sbom-allowed-signers` file as an asset.
+Obtain the trusted release-key fingerprint from the release owner independently
+of the release download and confirm that the public key in that file matches
+it. To verify a downloaded SBOM and its adjacent signature, use:
 
 ```sh
-ssh-keygen -Y verify -f .release-allowed-signers \
-  -I '353750090+go-quicraft-agent[bot]@users.noreply.github.com' -n go-quicraft-sbom \
+ssh-keygen -Y verify -f sbom-allowed-signers \
+  -I go-quicraft-release -n go-quicraft-sbom \
   -s root.cdx.json.sig < root.cdx.json
 ```
 

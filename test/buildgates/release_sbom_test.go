@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,8 +27,11 @@ import (
 func TestReleaseSBOMAssets(t *testing.T) {
 	var workflow struct {
 		Jobs map[string]struct {
-			Steps []struct {
+			Environment string    `yaml:"environment"`
+			Needs       yaml.Node `yaml:"needs"`
+			Steps       []struct {
 				Name string            `yaml:"name"`
+				Env  map[string]string `yaml:"env"`
 				Run  string            `yaml:"run"`
 				With map[string]string `yaml:"with"`
 			} `yaml:"steps"`
@@ -36,14 +40,34 @@ func TestReleaseSBOMAssets(t *testing.T) {
 	if err := yaml.Unmarshal([]byte(readFile(t, filepath.Join(repoRoot, ".github/workflows/release.yml"))), &workflow); err != nil {
 		t.Fatal(err)
 	}
-	generate, sign, guard, publish := -1, -1, -1, -1
+	build := workflow.Jobs["release-build"]
+	publisher := workflow.Jobs["release"]
+	if publisher.Environment != "release" || build.Environment != "" {
+		t.Fatal("signing and publication require an isolated release environment")
+	}
+	var publishNeeds []string
+	if err := publisher.Needs.Decode(&publishNeeds); err != nil || !slices.Contains(publishNeeds, "release-build") {
+		t.Fatal("publication must depend on the completed unsigned SBOM build")
+	}
+	generated := false
+	for _, step := range build.Steps {
+		if strings.Contains(step.Run, "release-sbom.py generate") {
+			generated = true
+		}
+	}
+	if !generated {
+		t.Fatal("unsigned build does not invoke the SBOM builder")
+	}
+	for jobName, job := range workflow.Jobs {
+		for _, step := range job.Steps {
+			if _, ok := step.Env["RELEASE_SIGNING_KEY"]; ok && (jobName != "release" || step.Name != "Sign and verify release SBOMs") {
+				t.Fatalf("release signing secret exposed in %s/%s", jobName, step.Name)
+			}
+		}
+	}
+	sign, guard, publish := -1, -1, -1
 	for i, step := range workflow.Jobs["release"].Steps {
 		switch step.Name {
-		case "Build modules and generate CycloneDX SBOMs":
-			generate = i
-			if !strings.Contains(step.Run, "release-sbom.py generate") {
-				t.Fatal("generation does not invoke the SBOM builder")
-			}
 		case "Sign and verify release SBOMs":
 			sign = i
 			if !strings.Contains(step.Run, "release-sbom.py sign") {
@@ -54,12 +78,12 @@ func TestReleaseSBOMAssets(t *testing.T) {
 		case "Create GitHub Release":
 			publish = i
 			files := step.With["files"]
-			if !strings.Contains(files, "*.cdx.json") || !strings.Contains(files, "*.cdx.json.sig") || step.With["fail_on_unmatched_files"] != "true" {
+			if !strings.Contains(files, "*.cdx.json") || !strings.Contains(files, "*.cdx.json.sig") || !strings.Contains(files, "sbom-allowed-signers") || step.With["fail_on_unmatched_files"] != "true" {
 				t.Fatalf("release must require both SBOM and signature assets: %v", step.With)
 			}
 		}
 	}
-	if generate < 0 || sign <= generate || guard <= sign || publish != guard+1 {
+	if sign < 0 || guard <= sign || publish != guard+1 {
 		t.Fatal("release must generate and sign SBOMs before its final tag guard and publication")
 	}
 }
@@ -114,7 +138,7 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(testOnly, "fixture_test.go"), "package testonly\n", 0o644)
 	key, pub := newSigningKey(t)
-	writeFile(t, filepath.Join(root, ".release-allowed-signers"), "353750090+go-quicraft-agent[bot]@users.noreply.github.com "+pub+"\n", 0o644)
+	allowedSigners := "go-quicraft-release " + pub + "\n"
 	run("git", "init", "-q")
 	run("git", "add", ".")
 	run("git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
@@ -170,21 +194,24 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 			}
 		}
 	}
-	sign := func(signingKey string) error {
+	sign := func(signingKey, signers string) error {
 		cmd := exec.CommandContext(t.Context(), "python3", script, "sign", output)
 		cmd.Dir = root
 		keyContent := ""
 		if signingKey != "" {
 			keyContent = readFile(t, signingKey)
 		}
-		cmd.Env = append(os.Environ(), "RELEASE_SIGNING_KEY="+keyContent)
+		cmd.Env = append(os.Environ(), "RELEASE_SIGNING_KEY="+keyContent, "RELEASE_SBOM_ALLOWED_SIGNERS="+signers)
 		return cmd.Run()
 	}
-	if err := sign(""); err == nil {
+	if err := sign("", allowedSigners); err == nil {
 		t.Fatal("missing release key accepted")
 	}
+	if err := sign(key, ""); err == nil {
+		t.Fatal("missing public release verifier accepted")
+	}
 	otherKey, _ := newSigningKey(t)
-	if err := sign(otherKey); err == nil {
+	if err := sign(otherKey, allowedSigners); err == nil {
 		t.Fatal("untrusted release key signed SBOMs")
 	}
 	rootAsset := filepath.Join(output, "root.cdx.json")
@@ -192,12 +219,12 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 	if err := os.Remove(rootAsset); err != nil {
 		t.Fatal(err)
 	}
-	if err := sign(key); err == nil {
+	if err := sign(key, allowedSigners); err == nil {
 		t.Fatal("incomplete SBOM asset set accepted")
 	}
 	writeFile(t, rootAsset, rootBOM, 0o644)
 	writeFile(t, rootAsset, "not JSON", 0o644)
-	if err := sign(key); err == nil {
+	if err := sign(key, allowedSigners); err == nil {
 		t.Fatal("malformed SBOM accepted")
 	}
 	writeFile(t, rootAsset, rootBOM, 0o644)
@@ -205,7 +232,7 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 	if err != nil || len(signatures) != 0 {
 		t.Fatalf("failed signing published signatures: %v, %v", signatures, err)
 	}
-	if err := sign(key); err != nil {
+	if err := sign(key, allowedSigners); err != nil {
 		t.Fatal(err)
 	}
 	for _, dir := range dirs {
@@ -214,7 +241,7 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 			name = strings.ReplaceAll(dir, "/", "-")
 		}
 		p := filepath.Join(output, name+".cdx.json")
-		cmd := exec.CommandContext(t.Context(), "ssh-keygen", "-Y", "verify", "-f", filepath.Join(root, ".release-allowed-signers"), "-I", "353750090+go-quicraft-agent[bot]@users.noreply.github.com", "-n", "go-quicraft-sbom", "-s", p+".sig")
+		cmd := exec.CommandContext(t.Context(), "ssh-keygen", "-Y", "verify", "-f", filepath.Join(output, "sbom-allowed-signers"), "-I", "go-quicraft-release", "-n", "go-quicraft-sbom", "-s", p+".sig")
 		data := readFile(t, p)
 		cmd.Stdin = strings.NewReader(data)
 		if out, err := cmd.CombinedOutput(); err != nil {
