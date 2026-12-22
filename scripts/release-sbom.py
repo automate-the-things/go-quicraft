@@ -86,14 +86,15 @@ def build_module(directory, build_dir, env):
     # Build the declared tools too, using this module's selected dependency
     # versions, and keep any resulting executables outside the source tree.
     definition = json.loads(command("go", "mod", "edit", "-json", cwd=directory, env=env))
-    packages = command("go", "list", "-f", "{{.Name}} {{.ImportPath}}", "./...",
-                       cwd=directory, env=env).splitlines()
+    packages = command("go", "list", "-f",
+                       "{{if or .GoFiles .CgoFiles}}{{.Name}} {{.ImportPath}}{{end}}",
+                       "./...", cwd=directory, env=env).strip().splitlines()
     tools = [tool["Path"] for tool in definition.get("Tool", [])]
     if not packages and not tools:
         raise ValueError(f"{directory}: release module has no packages or tools to build")
     libraries = []
     executables = list(tools)
-    for package in packages:
+    for package in filter(None, packages):
         name, path = package.split()
         (executables if name == "main" else libraries).append(path)
     if libraries:

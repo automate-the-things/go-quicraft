@@ -106,6 +106,13 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 		}
 		writeFile(t, filepath.Join(path, "go.mod"), mod, 0o644)
 	}
+	// A source module can also contain packages with tests only, which
+	// go build ./... skips but explicit go build package paths reject.
+	testOnly := filepath.Join(root, "test-only")
+	if err := os.Mkdir(testOnly, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(testOnly, "fixture_test.go"), "package testonly\n", 0o644)
 	key, pub := newSigningKey(t)
 	writeFile(t, filepath.Join(root, ".release-allowed-signers"), "agent-go-quicraft@example.internal "+pub+"\n", 0o644)
 	run("git", "init", "-q")
