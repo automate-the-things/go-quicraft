@@ -78,6 +78,12 @@ format. Every other text links here instead of restating it.
   [The transport version is a supremum](#the-transport-version-is-a-supremum)).
   `scripts/check-wire-version.sh` refuses a release whose wire layout moved
   while the version did not.
+- **The peer-proof frame has its own version.** The frame of the
+  peer-verification exchange (`FlagPeerProof`) is no part of `MessageBatch` or
+  `SnapshotChunk`, so it does not move `proto.WireVersion`. Its payload starts
+  with a proof-version byte (`0x01`); a change to the frame or to one of its two
+  TLS exporter labels is a new proof version, and a peer refuses a version it
+  does not know (`docs/quic-transport/engineering.md`, "Frame flags").
 - **Disk formats were changed in place up to and including v1.0.0-rc.1.**
   Data directories written by v1.0.0-rc.1 or any earlier build are wiped, not
   upgraded: v1.0.0-rc.2 does not open them.
