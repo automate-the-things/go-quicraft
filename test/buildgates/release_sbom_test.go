@@ -280,7 +280,7 @@ printf '%s\n' "$RUNS"
 `, 0o755)
 	sha := strings.Repeat("a", 40)
 	repo := "example/quicraft"
-	run := func(event, branch, conclusion, head, owner, exitAPI string) error {
+	run := func(event, branch, conclusion, head, owner, exitAPI string, overrides ...string) error {
 		t.Helper()
 		doc := map[string]any{"workflow_runs": []map[string]any{{
 			"event": event, "head_branch": branch, "conclusion": conclusion,
@@ -300,6 +300,7 @@ printf '%s\n' "$RUNS"
 			"VERSION=1.2.3-alpha", "AUTOMATIC_ALPHA=true", "APPROVED="+sha,
 			"GITHUB_REF=refs/tags/v1.2.3-alpha", "GITHUB_REPOSITORY="+repo,
 			"GITHUB_OUTPUT="+filepath.Join(root, "outputs"), "RUNS="+string(raw), "EXIT_API="+exitAPI)
+		cmd.Env = append(cmd.Env, overrides...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Logf("validation refused: %s", out)
@@ -308,6 +309,24 @@ printf '%s\n' "$RUNS"
 	}
 	if err := run("push", "main", "success", sha, repo, "0"); err != nil {
 		t.Fatalf("valid successful main CI run refused: %v", err)
+	}
+	if got := readFile(t, filepath.Join(root, "outputs")); got != "automatic_alpha=true\n" {
+		t.Fatalf("verified alpha output = %q", got)
+	}
+	for _, override := range []string{"GITHUB_REF=refs/heads/main", "APPROVED=", "AUTOMATIC_ALPHA=unknown", "RUNS=not JSON"} {
+		t.Run(override, func(t *testing.T) {
+			if err := run("push", "main", "success", sha, repo, "0", override); err == nil {
+				t.Fatal("validation accepted missing or malformed provenance")
+			}
+		})
+	}
+	writeFile(t, filepath.Join(root, "VERSION"), "1.2.3-alpha\n", 0o644)
+	writeFile(t, filepath.Join(root, "CHANGELOG.md"), "## [1.2.3-alpha]\n\nFixture release.\n", 0o644)
+	if err := run("push", "main", "success", sha, repo, "1", "AUTOMATIC_ALPHA=false"); err != nil {
+		t.Fatalf("hand-tagged release required the CI API: %v", err)
+	}
+	if got := readFile(t, filepath.Join(root, "outputs")); !strings.HasSuffix(got, "automatic_alpha=false\n") {
+		t.Fatalf("hand-tagged alpha output missing: %q", got)
 	}
 	for _, tc := range []struct {
 		name, event, branch, conclusion, head, owner, exitAPI string
@@ -330,7 +349,7 @@ printf '%s\n' "$RUNS"
 
 func TestReleaseSBOMImagePublication(t *testing.T) {
 	step := releaseWorkflowStep(t, "release", "Scan and inventory release images")
-	for _, failure := range []string{"", "inspect", "history", "scan", "inventory"} {
+	for _, failure := range []string{"", "missing-approved", "inspect", "invalid-id", "history", "save", "scan", "inventory", "bad-inventory"} {
 		t.Run(failure, func(t *testing.T) {
 			root := t.TempDir()
 			if err := os.Mkdir(filepath.Join(root, "scripts"), 0o755); err != nil {
@@ -341,13 +360,14 @@ set -eu
 case "$1" in
 image)
     [ "$FAILURE" != inspect ]
+    if [ "$FAILURE" = invalid-id ]; then printf "unknown\n"; exit 0; fi
     case "$5" in
       local-toolchain) printf 'sha256:%064d\n' 1 ;;
       local-integration) printf 'sha256:%064d\n' 2 ;;
       *) exit 2 ;;
     esac
     ;;
-save) printf 'save %s\n' "$4" >> "$TRACE"; touch "$3" ;;
+save) [ "$FAILURE" != save ]; printf 'save %s\n' "$4" >> "$TRACE"; touch "$3" ;;
 *) exit 2 ;;
 esac
 `, 0o755)
@@ -362,6 +382,7 @@ case "$*" in
 *--exit-code*) [ "$FAILURE" != scan ] ;;
 *--format\ cyclonedx*)
     [ "$FAILURE" != inventory ]
+    if [ "$FAILURE" = bad-inventory ]; then printf "{}\n"; exit 0; fi
     printf '{"bomFormat":"CycloneDX","metadata":{"component":{"type":"container"}}}\n'
     ;;
 *) exit 2 ;;
@@ -374,7 +395,13 @@ esac
 				"TOOLCHAIN_IMAGE=local-toolchain", "IT_IMAGE=local-integration",
 				"RUNNER_TEMP="+root, "GITHUB_ENV="+filepath.Join(root, "env"),
 				"APPROVED="+strings.Repeat("a", 40), "TRACE="+trace, "FAILURE="+failure)
+			if failure == "missing-approved" {
+				cmd.Env = append(cmd.Env, "APPROVED=")
+			}
 			out, err := cmd.CombinedOutput()
+			if paths, globErr := filepath.Glob(filepath.Join(root, ".release-images.*")); globErr != nil || len(paths) != 0 {
+				t.Fatalf("image scan scratch left behind: %v, %v", paths, globErr)
+			}
 			if failure != "" {
 				if err == nil {
 					t.Fatal("image publication checks accepted a failed tool")
@@ -410,6 +437,12 @@ func TestReleaseSBOMImagePushGuard(t *testing.T) {
 		{"moved", 0},
 		{"remote-error", 0},
 		{"move-during-push", 1},
+		{"move-during-second", 2},
+		{"wrong-head", 0},
+		{"missing-tag", 0},
+		{"missing-approved", 0},
+		{"login-error", 0},
+		{"tag-error", 0},
 		{"push-error", 1},
 		{"missing-image", 0},
 	} {
@@ -418,13 +451,16 @@ func TestReleaseSBOMImagePushGuard(t *testing.T) {
 			writeFile(t, filepath.Join(root, "git"), `#!/bin/bash
 set -eu
 case "$1" in
-rev-parse) printf '%s\n' "$APPROVED" ;;
+rev-parse)
+    if [ "$MODE" = wrong-head ]; then printf '%s\n' "$OTHER"; else printf '%s\n' "$APPROVED"; fi
+    ;;
 ls-remote)
     case "$MODE" in
       remote-error) exit 1 ;;
       missing) exit 0 ;;
       moved) printf '%s\trefs/tags/%s\n' "$OTHER" "$TAG"; exit 0 ;;
       move-during-push) if [ -e "$TRACE" ]; then printf '%s\trefs/tags/%s\n' "$OTHER" "$TAG"; exit 0; fi ;;
+      move-during-second) if [ -e "$TRACE" ] && [ "$(wc -l < "$TRACE")" = 2 ]; then printf '%s\trefs/tags/%s\n' "$OTHER" "$TAG"; exit 0; fi ;;
     esac
     printf '%s\trefs/tags/%s\n' "$APPROVED" "$TAG"
     ;;
@@ -434,7 +470,9 @@ esac
 			writeFile(t, filepath.Join(root, "docker"), `#!/bin/bash
 set -eu
 case "$1" in
-login|logout|tag) ;;
+login) [ "$MODE" != login-error ] ;;
+logout) touch "$TRACE.logout" ;;
+tag) [ "$MODE" != tag-error ] ;;
 push)
     printf '%s\n' "$2" >> "$TRACE"
     [ "$MODE" != push-error ]
@@ -454,6 +492,11 @@ esac
 				"GHCR_TOKEN=fixture", "GITHUB_ACTOR=fixture", "IMAGE_NAMESPACE=ghcr.io/Example/Quicraft",
 				"TOOLCHAIN_IMAGE_ID="+image, "IT_IMAGE_ID=sha256:"+strings.Repeat("2", 64),
 				"MODE="+tc.name, "TRACE="+trace)
+			if tc.name == "missing-tag" {
+				cmd.Env = append(cmd.Env, "TAG=")
+			} else if tc.name == "missing-approved" {
+				cmd.Env = append(cmd.Env, "APPROVED=")
+			}
 			out, err := cmd.CombinedOutput()
 			if (err == nil) != (tc.name == "success") {
 				t.Fatalf("publish result = %v, output: %s", err, out)
@@ -464,6 +507,11 @@ esac
 			}
 			if n := strings.Count(string(pushed), "\n"); n != tc.pushes {
 				t.Fatalf("pushed %d images, want %d: %s", n, tc.pushes, pushed)
+			}
+			if tc.pushes > 0 || tc.name == "tag-error" {
+				if _, err := os.Stat(trace + ".logout"); err != nil {
+					t.Fatalf("registry login not cleaned up: %v", err)
+				}
 			}
 			if tc.name == "success" {
 				want := "ghcr.io/example/quicraft/toolchain:v1.2.3-alpha\nghcr.io/example/quicraft/integration:v1.2.3-alpha\n"
@@ -503,8 +551,11 @@ func TestReleaseSBOMImageSignatures(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
 			cmd.Dir = root
 			cmd.Env = append(os.Environ(), "PATH="+root+":"+os.Getenv("PATH"),
-				"RUNNER_TEMP="+root, "RELEASE_SIGNING_KEY="+readFile(t, key))
+				"RUNNER_TEMP="+root, "TMPDIR="+root, "RELEASE_SIGNING_KEY="+readFile(t, key))
 			out, err := cmd.CombinedOutput()
+			if paths, globErr := filepath.Glob(filepath.Join(root, "tmp.*")); globErr != nil || len(paths) != 0 {
+				t.Fatalf("temporary signing key left behind: %v, %v", paths, globErr)
+			}
 			if (err == nil) != (mode == "success") {
 				t.Fatalf("sign image SBOMs: %v\n%s", err, out)
 			}
