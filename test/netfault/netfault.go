@@ -292,6 +292,15 @@ var (
 	// the mutator returns.
 	decideMu sync.RWMutex
 
+	// snapMu orders the snapshot events against cut changes, apart from
+	// decideMu: SnapshotStarted, SnapshotChunkWrite, SnapshotFinished,
+	// SnapshotReceived and SnapshotDelivered hold it shared, and every cut
+	// change (mutate, Heal) holds it exclusively, before decideMu, while it
+	// publishes. Decide never takes it, so a cut change that waits on a
+	// final snapshot write in flight holds up only snapshot events and the
+	// mutators, never the decisions of ordinary messages on any link.
+	snapMu sync.RWMutex
+
 	// generation numbers the link plans: it advances each time a plan is
 	// installed or cleared. nextID numbers the sends the plans decide.
 	generation atomic.Uint64
@@ -310,7 +319,7 @@ var (
 	// finish (SnapshotChunkWrite, SnapshotFinished), a reception
 	// (SnapshotReceived), a delivery (SnapshotDelivered) and every partition
 	// change (mutate, Heal). Finishes, receptions and deliveries take their
-	// number under decideMu read, changes under decideMu write, so the order
+	// number under snapMu read, changes under snapMu write, so the order
 	// of the numbers is the order of the events against cut changes.
 	// finished holds, per snapshot stream, the number of its finish: the
 	// successful write of its final chunk; a stream never finished has none.
@@ -375,11 +384,14 @@ func mutate(fn func(*state)) uint64 {
 	// state, with the partition drop it counts on its edge, completes before
 	// the change is visible, so lifting a cut (HealLink, Rejoin) and
 	// installing the next one cannot let an earlier cut's drop land after a
-	// baseline taken once the mutator returns.
+	// baseline taken once the mutator returns. snapMu, taken first, orders
+	// the change against snapshot events (see snapMu).
+	snapMu.Lock()
 	decideMu.Lock()
 	cur.Store(next)
 	mark := snapSeq.Add(1)
 	decideMu.Unlock()
+	snapMu.Unlock()
 	return mark
 }
 
@@ -444,6 +456,8 @@ func Partition(groupA, groupB []uint64) {
 func Heal() {
 	mu.Lock()
 	defer mu.Unlock()
+	snapMu.Lock()
+	defer snapMu.Unlock()
 	decideMu.Lock()
 	defer decideMu.Unlock()
 	cur.Store(nil)
@@ -676,13 +690,13 @@ func Holds() uint64 {
 // SnapshotDelivered.
 //
 // A stream whose link is cut does not start: ok is false and no identity is
-// taken. The check and the identity are one step under decideMu, which every
+// taken. The check and the identity are one step under snapMu, which every
 // cut change holds exclusively while it publishes, so a stream either started
 // before the cut went in (its identity is at or below a mark taken once the
 // cut is in place) or sees the cut and is refused.
 func SnapshotStarted(from, to uint64) (id uint64, ok bool) {
-	decideMu.RLock()
-	defer decideMu.RUnlock()
+	snapMu.RLock()
+	defer snapMu.RUnlock()
 	if Drop(0, from, to) {
 		return 0, false
 	}
@@ -715,8 +729,8 @@ func SnapshotDelivered(_, to, stream uint64) {
 	if stream == 0 {
 		return
 	}
-	decideMu.RLock()
-	defer decideMu.RUnlock()
+	snapMu.RLock()
+	defer snapMu.RUnlock()
 	seq := snapSeq.Add(1)
 	streamsMu.Lock()
 	defer streamsMu.Unlock()
@@ -736,8 +750,8 @@ func SnapshotReceived(_, to, stream uint64) {
 	if stream == 0 {
 		return
 	}
-	decideMu.RLock()
-	defer decideMu.RUnlock()
+	snapMu.RLock()
+	defer snapMu.RUnlock()
 	seq := snapSeq.Add(1)
 	streamsMu.Lock()
 	defer streamsMu.Unlock()
@@ -751,24 +765,25 @@ func SnapshotReceived(_, to, stream uint64) {
 // stream is in progress stops it at its next chunk.
 //
 // The final chunk is checked, written and, once write returns without error,
-// recorded finished in one step under decideMu read, which a cut change takes
+// recorded finished in one step under snapMu read, which a cut change takes
 // for write: a cut goes in either before the check, which refuses the chunk,
 // or after the finish, which then precedes the cut. No cut falls between a
 // successful final write and its finish, so a stream that completed before
 // the cut is never judged in progress at it (see SnapshotLeaks). A cut
 // installed while the final chunk is written waits for the write, which its
-// write deadline bounds.
+// write deadline bounds; Decide does not take snapMu, so ordinary messages on
+// every link are decided while it waits.
 func SnapshotChunkWrite(from, to, stream uint64, final bool, write func() error) (bool, error) {
-	decideMu.RLock()
+	snapMu.RLock()
 	if Drop(0, from, to) {
-		decideMu.RUnlock()
+		snapMu.RUnlock()
 		return false, nil
 	}
 	if !final {
-		decideMu.RUnlock()
+		snapMu.RUnlock()
 		return true, write()
 	}
-	defer decideMu.RUnlock()
+	defer snapMu.RUnlock()
 	if err := write(); err != nil {
 		return true, err
 	}
@@ -782,13 +797,13 @@ func SnapshotChunkWrite(from, to, stream uint64, final bool, write func() error)
 // for a finish in tests of SnapshotLeaks. A zero stream (one the sender did
 // not name) is ignored; a stream is recorded once.
 func SnapshotFinished(stream uint64) {
-	decideMu.RLock()
-	defer decideMu.RUnlock()
+	snapMu.RLock()
+	defer snapMu.RUnlock()
 	recordFinished(stream)
 }
 
 // recordFinished numbers and records the finish of stream; its caller holds
-// decideMu for read.
+// snapMu for read.
 func recordFinished(stream uint64) {
 	if stream == 0 {
 		return

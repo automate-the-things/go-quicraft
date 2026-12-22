@@ -1553,8 +1553,10 @@ func netFaultSnapshotWrite(from, to, nfStream, i uint64, final bool, write func(
 
 // netFaultSnapshotReception reports, in an integration build, that the
 // receiver of the link from->to received every chunk of the snapshot stream
-// identified stream, before its handler runs: a handler can wait on the local
-// Raft verdict, and the leak check judges the reception, not that wait. The
+// identified stream, once its final chunk is validated: before that chunk's
+// rate-limit sleep and before its handler runs. Either can run past a rejoin
+// (a handler waits on the local Raft verdict), and the leak check judges the
+// reception, not those waits. The
 // test hook netFaultSnapshotReceiving runs first. It does nothing in a normal
 // build.
 func netFaultSnapshotReception(from, to, stream uint64) {
