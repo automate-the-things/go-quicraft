@@ -58,6 +58,7 @@ No other feature in progress.
 
 The [`v1.0.0 release candidate`](../../milestone/4) rows, in order; code on each starts after its plan is on main and accepted:
 
+- **sbom** — signed CycloneDX SBOM per released artifact; licence check on every PR against `docs/licence-allowlist` (owner rulings 2121, 2122) — [#1721](../../issues/1721) — planned
 - **campaign-config-current** — a replica never campaigns with a voting set older than the membership changes its log proves committed — [#1459](../../issues/1459) — planned
 - **lost-log-replica** — a replica that restarts without acknowledged entries never helps elect a leader that lacks committed entries — [#1463](../../issues/1463) — planned
 - **log-memory-bounds** — a byte limit, on by default, on Raft log and send-queue memory; reaching it refuses proposals with `ErrSystemBusy` — [#1464](../../issues/1464) — planned
