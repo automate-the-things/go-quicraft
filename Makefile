@@ -2487,6 +2487,39 @@ release-alpha: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)
 release-alpha:
 	$(release-body)
 
+# Green main pushes use the same vX.Y.Z-alpha form as release-alpha.
+# The selector is read-only; the workflow creates the tag on the CI commit.
+.PHONY: next-alpha-version
+next-alpha-version:
+	@set -eu; \
+	tags=$$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname); \
+	latest=$$(printf '%s\n' "$$tags" | head -1); \
+	latest=$${latest:-v0.0.0}; \
+	printf '%s\n' "$$latest" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$$' || { echo "Invalid highest tag: $$latest" >&2; exit 1; }; \
+	base=$${latest%%-*}; patch=$${base##*.}; next=$$((patch + 1)); \
+	test "$$next" -gt "$$patch" || { echo "Patch overflow: $$latest" >&2; exit 1; }; \
+	printf '%s.%s-alpha\n' "$${base%.*}" "$$next"
+
+# Exercise the same version selector the green-main release workflow uses.
+.PHONY: check-next-alpha-version
+check-next-alpha-version:
+	@set -eu; \
+	work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; \
+	git init -q "$$work"; \
+	git -C "$$work" -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m test; \
+	check() { \
+		actual=$$(GIT_DIR="$$work/.git" GIT_WORK_TREE="$$work" $(MAKE) -s --no-print-directory next-alpha-version) || exit 1; \
+		test "$$actual" = "$$1" || { echo "Expected $$1, got $$actual"; exit 1; }; \
+	}; \
+	check v0.0.1-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.9.9; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.10.9-rc.2; \
+	check v1.10.10-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.10.10-alpha; \
+	check v1.10.11-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v2.0.0; \
+	check v2.0.1-alpha
+
 # release cuts a stable version (no -alpha suffix).
 release: export override REL_VERSION := $(if $(filter command line,$(origin VERSION)),$(value VERSION),)
 release: export override REL_REMOTE  := $(value RELEASE_REMOTE)
