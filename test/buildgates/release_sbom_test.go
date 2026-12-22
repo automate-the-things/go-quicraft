@@ -492,9 +492,10 @@ esac
 				"GHCR_TOKEN=fixture", "GITHUB_ACTOR=fixture", "IMAGE_NAMESPACE=ghcr.io/Example/Quicraft",
 				"TOOLCHAIN_IMAGE_ID="+image, "IT_IMAGE_ID=sha256:"+strings.Repeat("2", 64),
 				"MODE="+tc.name, "TRACE="+trace)
-			if tc.name == "missing-tag" {
+			switch tc.name {
+			case "missing-tag":
 				cmd.Env = append(cmd.Env, "TAG=")
-			} else if tc.name == "missing-approved" {
+			case "missing-approved":
 				cmd.Env = append(cmd.Env, "APPROVED=")
 			}
 			out, err := cmd.CombinedOutput()
@@ -638,9 +639,10 @@ printf '%s\n' "$*" >> "$TRACE"
 			run := func(fail string) error {
 				t.Helper()
 				next := tag
-				if mode == "older" {
+				switch mode {
+				case "older":
 					next = "v1.2.5-alpha"
-				} else if mode == "invalid-version" {
+				case "invalid-version":
 					next = "v1.2.4-rc.1"
 				}
 				runID := "12345"
