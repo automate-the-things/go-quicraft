@@ -2487,6 +2487,15 @@ release-alpha: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)
 release-alpha:
 	$(release-body)
 
+# QuicRaft is a Go library. Publish its compiled package archive for each
+# supported Linux release architecture, and a checksum manifest.
+.PHONY: release-artifacts
+release-artifacts:
+	mkdir -p "$(BUILD_DIR)/release"
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -buildmode=archive -o "$(BUILD_DIR)/release/go-quicraft-linux-amd64.a" ./pkg
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -buildmode=archive -o "$(BUILD_DIR)/release/go-quicraft-linux-arm64.a" ./pkg
+	cd "$(BUILD_DIR)/release" && sha256sum go-quicraft-linux-amd64.a go-quicraft-linux-arm64.a > SHA256SUMS
+
 # Green main pushes use the same vX.Y.Z-alpha form as release-alpha.
 # The selector is read-only; the workflow creates the tag on the CI commit.
 .PHONY: next-alpha-version
