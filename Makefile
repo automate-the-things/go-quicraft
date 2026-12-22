@@ -363,6 +363,18 @@ integration-test-clusterproof-ci:
 	$(GOTEST) -timeout=120s -run '^TestClusterproofCI|^TestCIGateTiersMatchTheJobs$$' ./test/buildgates/
 	$(MAKE) test-clusterproof
 
+# The release SBOM feature uses host Go builds, a temporary signing fixture
+# and the actual release generator on a clean checkout (no Docker or private
+# release key is needed for this proof).
+.PHONY: integration-test-sbom
+integration-test-sbom:
+	$(call run-tests,./test/buildgates,^TestReleaseSBOM)
+	@set -eu; \
+	work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; \
+	read -r version < VERSION; \
+	commit=$$(git rev-parse HEAD); \
+	python3 scripts/release-sbom.py generate "$$work/sboms" "v$$version" "$$commit"
+
 # test-upgrade: builds the node program against UPGRADE_FROM and against this
 # tree, then restarts three replicas from the old build onto the new one over
 # the same directories under constant writes; every acknowledged write must

@@ -440,6 +440,10 @@ type QUICTransport struct {
 	// multi-node deployments (and the test suite) run many transports at once.
 	lastProtocolViolationLog atomic.Int64
 
+	// peerRefusals counts peers refused by the peer-verification exchange,
+	// in both directions; see reportPeerRefused.
+	peerRefusals atomic.Uint64
+
 	// Rate-limit stamps for the remaining peer-driven diagnostics on the
 	// inbound hot path. Every one of these lines is triggerable at the frame
 	// rate by one authenticated peer, and slog's default handler writes
