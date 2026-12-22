@@ -210,6 +210,52 @@ The transport's internals are not exported. You see it through the
 - **`IncMessagesDropped` with `identity_mismatch`** is the outbound side: the
   peer at a replica's address does not present that replica's identity.
 - **`OnConnectionFailed`** fires for every failed dial, TLS refusals included.
+- **`OnPeerVerificationFailed`** fires for every peer the peer-verification
+  hook refused, in either direction; see the next task.
+
+## Task: verify every peer with a hook
+
+A host can require, on top of mTLS, that every peer proves something about
+the connection it is on: for example a post-quantum signature from the host's
+own PKI. Supply one hook when you build the host:
+
+```go
+host, err := quicraft.NewHost(cfg, quicraft.WithBarrier(b), quicraft.WithPeerVerifier(v))
+```
+
+`v` is a `quicraft.PeerVerifier`. On every connection each end calls
+`v.Prove` over a 32-byte value both ends of that one connection read from its
+TLS session, sends the proof, and calls `v.Verify` on the proof it received,
+with the peer's certificate chain and the value the peer proved over. A
+missing proof, a refused one, or one made for another connection or returned
+to the side that made it refuses the peer: its connection is closed and none
+of its Raft messages is processed. The API guide names the error and the
+reasons: [Peer verification](api.md#peer-verification).
+
+Things to plan for:
+
+- **Every member needs the hook, from the start.** A host with a hook and a
+  host without one refuse each other in both directions, so a running cluster
+  cannot be converted by rolling restart: while the restarted nodes run the
+  hook and the others do not, the two groups cannot reach each other, and a
+  three-replica shard cannot commit while its middle node restarts. Build a
+  cluster that must not pause with the hook from the start, or convert it
+  with every node stopped.
+- **Stay inside the dial timeout.** `Prove` and `Verify` run once per
+  connection, bounded by the transport's 5-second dial timeout. A node that restarts
+  makes one proof for each peer in each direction at once; a signer slower
+  than the timeout refuses every peer (`PeerVerificationTimedOut`).
+- **Checked once per connection.** A proof is not checked again while the
+  connection lives. To cut a peer off later, revoke its certificate or remove
+  it from the membership. `ReloadMTLS` does not re-run the exchange on live
+  connections; the next connection runs it under the new material.
+- **Watch `OnPeerVerificationFailed`.** On an ordinary cluster it never
+  fires; each event carries a `*quicraft.PeerVerificationError` naming the
+  peer, the direction, the reason and the hook's own error. The peer is told
+  only that it was refused.
+
+`NewHost` refuses a nil hook (`ErrNilPeerVerifier`) and a hook on a host
+without a transport (`ErrPeerVerifierWithoutTransport`).
 
 ## Task: run without a transport
 
