@@ -21,4 +21,13 @@ const (
 	// to route the stream to the snapshot handler instead of the regular
 	// message handler.
 	FlagSnapshot FrameFlags = 0x02
+
+	// FlagPeerProof marks the one peer-proof frame of the peer-verification
+	// exchange (peerproof.go), sent first on a connection's first stream
+	// when the host supplies a peer-verification hook. It is set alone.
+	// Only readPeerProofFrame accepts it: ValidateFrameHeaderWindow keeps
+	// refusing it with ErrUnknownFrameFlags, so a proof frame never reaches
+	// the message or snapshot handlers, and a node without a hook refuses a
+	// peer that sends one.
+	FlagPeerProof FrameFlags = 0x04
 )

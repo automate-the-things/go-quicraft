@@ -58,7 +58,8 @@ Source files:
 | `recv.go`             | Accept loop, stream dispatch, message-frame decode, peer identity |
 | `heartbeat.go`        | Pre-serialized heartbeat fast path                          |
 | `frame.go`            | Frame wire format, send-side framing admission (`sendableGroup`) |
-| `flags.go`            | `FlagSnapshot`, the one frame flag defined outside `frame.go` |
+| `flags.go`            | `FlagSnapshot` and `FlagPeerProof`, the frame flags defined outside `frame.go` |
+| `peerproof.go`        | Peer verification: the two TLS exporter values of a connection, the peer-proof frame and its reader |
 | `tls.go`              | mTLS config builder (`buildMTLSTLS`), CA bundle parsing, revocation callback |
 | `revocation/`         | CRL/OCSP checker with hot reload and negative caching       |
 | `config.go`           | Internal `Config`, defaults, validation, metric label sets  |
@@ -1094,7 +1095,8 @@ const (
 
 // flags.go
 const (
-    FlagSnapshot FrameFlags = 0x02  // opens a snapshot stream
+    FlagSnapshot  FrameFlags = 0x02  // opens a snapshot stream
+    FlagPeerProof FrameFlags = 0x04  // the one peer-proof frame (peerproof.go)
 )
 ```
 
@@ -1106,6 +1108,41 @@ carrying the `SnapshotHeader`. It is what routes the stream to
 `handleSnapshotStream`. Every subsequent chunk frame on that stream is written
 with `FlagNone`: both `SendSnapshot` and `SendSnapshotStreaming` call
 `WriteFrame(stream, chunkBuf[:chunkN], FlagNone)`.
+
+`FlagPeerProof` marks the one peer-proof frame of the peer-verification
+exchange (SPEC row `peer-verification-hook`, plan `docs/plans/1712.md`), sent
+first on a connection's first stream when the host supplies a hook. It is set
+alone. Only `readPeerProofFrame` accepts it; `ValidateFrameHeaderWindow` keeps
+refusing it with `ErrUnknownFrameFlags`, so a proof frame never reaches the
+message or snapshot handlers, and a node without a hook refuses a peer that
+sends one.
+
+The peer-proof frame is the 8-byte header (magic, a frame version the window
+accepts, `FlagPeerProof`, big-endian length) and a payload of one proof-version
+byte, `PeerProofVersion` (`0x01`), followed by the proof: 1 to
+`MaxPeerProofSize` (65,535) bytes the transport never reads. The reader checks
+the length before it reads the payload, refuses a proof version it does not
+know (`errPeerProofVersion`), a longer proof (`errPeerProofTooLarge`) and a
+frame with no proof or any other flags (`errPeerProofMissing`). The writer
+refuses an empty or oversized proof and writes nothing.
+
+Each end proves over, and checks with, a 32-byte TLS 1.3 exporter value
+(RFC 8446 section 7.5) read with an empty context and one of two fixed,
+private-use labels (RFC 5705 section 4):
+
+| Label | Proved over by | Checked with by |
+|---|---|---|
+| `EXPERIMENTAL quicraft peer proof v1 dialer` (`PeerProofDialerLabel`) | the dialer | the acceptor |
+| `EXPERIMENTAL quicraft peer proof v1 acceptor` (`PeerProofAcceptorLabel`) | the acceptor | the dialer |
+
+Both ends of one connection read the same two values, and another connection
+reads others, because an exporter value depends on the whole handshake
+(`TestPeerProof_ExporterValuesAgreeOnBothEnds`). A proof sent back to its maker
+is checked against the other value; a proof from another connection is checked
+against another handshake's value. The frame is no part of `MessageBatch` or
+`SnapshotChunk`, so it never moves `WireVersion`: a change to the frame or to a
+label is a new `PeerProofVersion`. `TestGolden_PeerProofFrame` and
+`TestPeerProof_LabelsPinned` pin both.
 
 ### Payload layouts
 
