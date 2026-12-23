@@ -297,7 +297,12 @@ unknown flag.
   arrive in time, or a connection that used 0-RTT is refused.
 - **Bounds.** Every `Prove` and `Verify` call runs under the exchange's
   context; a hook that does not return is left on its own goroutine and the
-  peer is refused (`PeerVerificationTimedOut`).
+  peer is refused (`PeerVerificationTimedOut`). One transport has at most 256
+  hook calls outstanding (`maxPeerHookCalls`): a call holds its slot until the
+  hook returns, so hooks that never return pin at most 256 goroutines, and a
+  call that gets no slot before the deadline is refused without reaching the
+  hook. A hook that succeeds after the deadline refuses the peer too: the
+  exchange checks its context after each hook and before it passes.
 - **Refusals.** The connection is closed with `QUICErrPeerProof` (`0xA`) and
   the redacted reason phrase. Locally the refusal is a `*PeerVerificationError`
   (`ErrPeerVerification`): the remote address, inbound or outbound, the reason

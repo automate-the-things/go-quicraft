@@ -258,6 +258,9 @@ func verifyPeerOutbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w 
 	}); err != nil {
 		return fail(PeerVerificationProveFailed, fmt.Errorf("prove: %w", err))
 	}
+	if err := peerProofLate(ctx, "prove"); err != nil {
+		return fail(PeerVerificationTimedOut, err)
+	}
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
 		return fail(PeerVerificationNoProof, fmt.Errorf("open the proof stream: %w", err))
@@ -277,8 +280,14 @@ func verifyPeerOutbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w 
 	if err := callPeerHook(ctx, func() error { return v.Verify(ctx, chain, peer, got) }); err != nil {
 		return fail(PeerVerificationHookRefused, fmt.Errorf("verify: %w", err))
 	}
+	if err := peerProofLate(ctx, "verify"); err != nil {
+		return fail(PeerVerificationTimedOut, err)
+	}
 	if err := stream.Close(); err != nil {
 		return fail(PeerVerificationNoProof, fmt.Errorf("close the proof stream: %w", err))
+	}
+	if err := peerProofLate(ctx, "the exchange"); err != nil {
+		return fail(PeerVerificationTimedOut, err)
 	}
 	return nil
 }
@@ -321,12 +330,18 @@ func verifyPeerInbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w W
 	if err := callPeerHook(ctx, func() error { return v.Verify(ctx, chain, peer, got) }); err != nil {
 		return fail(PeerVerificationHookRefused, fmt.Errorf("verify: %w", err))
 	}
+	if err := peerProofLate(ctx, "verify"); err != nil {
+		return fail(PeerVerificationTimedOut, err)
+	}
 	var proof []byte
 	if err := callPeerHook(ctx, func() (hookErr error) {
 		proof, hookErr = v.Prove(ctx, own)
 		return hookErr
 	}); err != nil {
 		return fail(PeerVerificationProveFailed, fmt.Errorf("prove: %w", err))
+	}
+	if err := peerProofLate(ctx, "prove"); err != nil {
+		return fail(PeerVerificationTimedOut, err)
 	}
 	if err := writePeerProofFrame(stream, proof); err != nil {
 		reason := PeerVerificationNoProof
@@ -337,6 +352,9 @@ func verifyPeerInbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w W
 	}
 	if err := stream.Close(); err != nil {
 		return fail(PeerVerificationNoProof, fmt.Errorf("close the proof stream: %w", err))
+	}
+	if err := peerProofLate(ctx, "the exchange"); err != nil {
+		return fail(PeerVerificationTimedOut, err)
 	}
 	return nil
 }
@@ -372,9 +390,22 @@ func peerProofReason(ctx context.Context, step PeerVerificationReason, err error
 	return step
 }
 
+// peerProofLate refuses a step that finished after the exchange's deadline:
+// callPeerHook can see a hook's success and the deadline at once, and a hook
+// can return success after ctx is done, and neither success may stand. step
+// names what finished late.
+func peerProofLate(ctx context.Context, step string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%s finished after the deadline: %w", step, err)
+	}
+	return nil
+}
+
 // callPeerHook runs one hook call and waits for it no longer than ctx: a
 // hook that ignores ctx is left to finish on its own goroutine, and the
 // peer is refused at once. A panic in the hook is returned as an error.
+// The transport's hook is bounded (boundPeerVerifier), so such goroutines
+// are capped at maxPeerHookCalls.
 func callPeerHook(ctx context.Context, call func() error) error {
 	done := make(chan error, 1)
 	go func() {
@@ -391,6 +422,71 @@ func callPeerHook(ctx context.Context, call func() error) error {
 	case <-ctx.Done():
 		return fmt.Errorf("transport: peer verification hook did not return: %w", ctx.Err())
 	}
+}
+
+// maxPeerHookCalls caps the peer-verification hook calls one transport has
+// outstanding. A hook that ignores its context is left running on its own
+// goroutine when the exchange gives up (callPeerHook), so without a cap a
+// peer that keeps connecting could pile those goroutines up without bound.
+// It is chosen above the legitimate peak: a node that restarts proves once
+// for each peer it dials and verifies, then proves, for each peer that
+// dials it, all at once, so 256 lets a full mesh of more than a hundred
+// peers run every exchange of a restart in parallel, while hooks that never
+// return pin at most 256 goroutines.
+const maxPeerHookCalls = 256
+
+// errPeerHookBusy refuses a hook call that got no slot before its deadline.
+var errPeerHookBusy = errors.New("transport: every peer verification hook slot is held")
+
+// boundedPeerVerifier passes each call to v while it holds one of slots,
+// from before the call until v returns, so at most cap(slots) calls into v
+// are outstanding, however many of them ignore their context. A call that
+// gets no slot before its context is done is refused without reaching v.
+type boundedPeerVerifier struct {
+	v     PeerVerifier
+	slots chan struct{}
+}
+
+// boundPeerVerifier returns v bounded at n outstanding calls, or nil for a
+// nil v.
+func boundPeerVerifier(v PeerVerifier, n int) PeerVerifier {
+	if v == nil {
+		return nil
+	}
+	return &boundedPeerVerifier{v: v, slots: make(chan struct{}, n)}
+}
+
+// acquire takes a slot, or fails once ctx is done.
+func (b *boundedPeerVerifier) acquire(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", errPeerHookBusy, err)
+	}
+	select {
+	case b.slots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", errPeerHookBusy, ctx.Err())
+	}
+}
+
+func (b *boundedPeerVerifier) release() { <-b.slots }
+
+// Prove calls v.Prove while holding a slot.
+func (b *boundedPeerVerifier) Prove(ctx context.Context, binding []byte) ([]byte, error) {
+	if err := b.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer b.release()
+	return b.v.Prove(ctx, binding)
+}
+
+// Verify calls v.Verify while holding a slot.
+func (b *boundedPeerVerifier) Verify(ctx context.Context, chain []*x509.Certificate, binding, proof []byte) error {
+	if err := b.acquire(ctx); err != nil {
+		return err
+	}
+	defer b.release()
+	return b.v.Verify(ctx, chain, binding, proof)
 }
 
 // boundPeerProofStream makes every read and write on the proof stream end
