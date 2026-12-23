@@ -373,7 +373,7 @@ make test-clusterproof  # three replica processes, SIGKILLed at random; no ackno
 ```
 
 `make test-clusterproof` is the crash harness of
-[docs/clusterproof-harness/](docs/clusterproof-harness/README.md): a failure
+[docs/clusterproof-harness/](docs/clusterproof-harness/engineering.md): a failure
 prints the seed and the `CLUSTERPROOF_ARGS` line that reruns it.
 
 Report security issues privately as described in [SECURITY.md](SECURITY.md).

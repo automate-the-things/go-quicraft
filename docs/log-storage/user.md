@@ -22,7 +22,7 @@ This program starts a one-replica shard on the default durable log, plaintext
 and without a network. Add the module first:
 
 ```sh
-go get github.com/jeremyhahn/go-quicraft
+go get github.com/jeremyhahn/go-quicraft/pkg@v1.0.0-rc.2
 ```
 
 ```go

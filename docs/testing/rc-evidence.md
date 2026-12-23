@@ -1,6 +1,7 @@
 # Pre-RC evidence
 
 > **Status: ARCHIVE** · Scope: one pre-RC pass, run on `main` · Recorded: 2026-10-21
+> · Last verified: 2026-12-23
 
 The pre-RC pass collects, in one place, the evidence a release candidate is
 cut on: the drafts this code implements are still at their pinned revision, the

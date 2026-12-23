@@ -1,7 +1,7 @@
 # Shamir primitive: architecture
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/crypto/shamir`, plus the
-> share-custody interfaces in `pkg/seal` · Last verified: 2026-11-12
+> share-custody interfaces in `pkg/seal` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -80,15 +80,15 @@ the true threshold must come from a trusted source.
 ### Rejected: unbounded secret size
 
 `MaxSecretBytes` is 64 KiB. Shamir here is a key-custody primitive: the secret is
-a 32-byte root key. A larger payload costs O(shares × len) field operations with
-roughly 1.75× the input resident while combining, and shares cannot be
+a 32-byte root key. A larger payload costs O(shares × len) field operations, with
+roughly 1.75× the input resident while `CombineBytes` runs, and shares cannot be
 authenticated before they are combined. Without the bound, an attacker submitting
 shares to a recovery ceremony could hand combine 255 one-megabyte shares: about
 340 MB of input and seconds of CPU, from unauthenticated material.
 
-64 KiB is four orders of magnitude above any legitimate key and caps the work at
-a few megabytes and milliseconds. Large payloads are enveloped under a key that
-does fit; the payload itself is never shared.
+64 KiB is 2,048 times a 32-byte key and caps the largest set at about 22 MB of
+input. Large payloads are enveloped under a key that does fit; the payload itself
+is never shared.
 
 ## Two APIs
 
@@ -118,8 +118,7 @@ CombineProtected([]*ProtectedShare) ByteAccess     CombineBytes([][]byte, M) []b
 There is deliberately no third form holding the value in a Go `string`. A string
 cannot be zeroed, so every share would stay readable in the heap until the
 garbage collector reclaimed it, and a ceremony holds all N shares at once: the
-widest exposure in the scheme. The deprecated struct form that did this was
-removed before v1.0.0.
+widest exposure in the scheme.
 
 The two are interchangeable on the wire: a `SplitBytes` value is byte-for-byte
 the `"value"` a `ProtectedShare` marshals, so a consumer can move between them
@@ -149,8 +148,9 @@ identity, session TTL and quorum accounting all happen above.
 - **Inputs are untrusted.** Shares arriving at combine came from operators.
   Every entry point validates before use; `Validate` is safe on a `nil`
   receiver, and a `nil` element in a slice is a validation error naming its
-  position, never a dereference. A JSON `null` in a submitted share list decodes
-  to a `nil` share, and that must not take down the process.
+  position, never a dereference. `UnmarshalShareSet` refuses a JSON `null` in a
+  submitted share list, naming its position; the generic decoder turns the same
+  `null` into a `nil` share, which must not take down the process either.
 - **Ingestion is budgeted.** A share set from outside the process is decoded with
   `UnmarshalShareSet`, which prices the set's locked memory against
   `MaxShareSetBytes` before allocating any of it. The submitter, not the service,
