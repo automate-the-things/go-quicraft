@@ -8,5 +8,7 @@
   from one second up to one minute. With a shard limit set
   (`Config.MaxInMemLogSize`), compaction keeps `CompactionOverhead` entries or
   about a quarter of that limit in bytes, whichever is fewer, and never
-  compacts past the snapshot index. Both limits are still off by default, and
+  compacts past the snapshot index. When the host's stored log bytes pass
+  half of `HostConfig.MaxTotalInMemLogSize`, the shard holding the most is
+  asked first. Both limits are still off by default, and
   with them off nothing changes.

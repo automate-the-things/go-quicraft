@@ -4082,6 +4082,17 @@ func (p *snapshotPool) byteRetryPending(node *Node) bool {
 	return p.now().Before(st.notBefore)
 }
 
+// forgetByteRetry removes the retry record of an unloading node. Called after
+// the node is marked unloaded, so noteByteSnapshotOutcome records none for it
+// afterwards. A record of another incarnation is left alone.
+func (p *snapshotPool) forgetByteRetry(node *Node) {
+	p.byteRetryMu.Lock()
+	defer p.byteRetryMu.Unlock()
+	if st, ok := p.byteRetry[node.shardID]; ok && st.node == node {
+		delete(p.byteRetry, node.shardID)
+	}
+}
+
 // noteByteSnapshotOutcome records the outcome of a byte-triggered save. A
 // save that failed, or that left the shard's stored bytes at its trigger (the
 // log held could not be freed, for instance entries not yet applied), backs
@@ -4097,7 +4108,9 @@ func (p *snapshotPool) noteByteSnapshotOutcome(req snapshotRequest, err error) {
 	}
 	p.byteRetryMu.Lock()
 	defer p.byteRetryMu.Unlock()
-	if freed {
+	// Checked under byteRetryMu: forgetByteRetry takes it after the unload
+	// mark, so either it sees this record or this sees the mark.
+	if freed || req.node.isUnloaded() {
 		delete(p.byteRetry, req.shardID)
 		return
 	}
