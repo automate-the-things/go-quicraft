@@ -1,0 +1,46 @@
+# Licence allowlist for every dependency of every go-quicraft Go module.
+#
+# `make licence-check` reads this file. It lists the resolved dependencies of
+# each module (packages and tests), finds each one's licence from the licence
+# file in its module source, and fails naming the module, version and licence
+# of each dependency whose licence this file does not allow for the scope the
+# dependency is used in. A module whose dependencies cannot be listed or read
+# fails too.
+#
+# Format: one entry per line. Blank lines and lines starting with `#` are
+# ignored. Fields are separated by ` | ` (space, bar, space).
+#
+#   licence <SPDX identifier>
+#       A licence every dependency may carry, shipped or build/test only.
+#       The identifier is matched exactly, as an SPDX licence identifier.
+#       A dependency's licence passes when the identifiers found are all
+#       allowed, or when it is one SPDX expression that is an OR of
+#       identifiers of which at least one is allowed, or an AND of
+#       identifiers all of which are allowed. Any other expression, and any
+#       free-form licence name, needs an exception.
+#
+#   exception <module path> | <licence> | <scope> | <where linked> | <reason> | <approval>
+#       One dependency allowed under one licence outside the list above.
+#       <licence> is the licence or expression exactly as the check reports
+#       it; NOASSERTION is what a dependency with no recognised licence gets.
+#       <scope> is `shipped` (linked into a shipped module: covers build/test
+#       use too) or `build-test` (only a build and test scope module pulls it
+#       in). <where linked> names the module or modules that pull it in;
+#       <reason> says why it is accepted; <approval> records the owner's
+#       approval. Every field is required.
+#
+# Scope: the shipped modules are the root module and contrib/dragonboat.
+# test/performance, test/performance/dragonboat, test/performance/etcd,
+# test/performance/quicraft and tools/gotestsum are build and test scope:
+# they are checked too, against the same list.
+
+licence MIT
+licence BSD-2-Clause
+licence BSD-3-Clause
+licence Apache-2.0
+licence ISC
+# MPL-2.0 is file-level copyleft: linking is fine, changes to its files are
+# published under MPL-2.0.
+licence MPL-2.0
+
+# Exceptions. None yet.

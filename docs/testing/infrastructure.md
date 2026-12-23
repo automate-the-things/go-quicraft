@@ -432,6 +432,30 @@ linux/arm64, linux/386, windows/amd64, darwin/arm64 and freebsd/amd64, so a
 Unix-only syscall or a build constraint that leaves a symbol undefined on one
 OS fails before merge.
 
+### The licence check
+
+`make licence-check` (`scripts/licence-check.sh`) checks the dependencies of
+all seven modules against `docs/licence-allowlist`. For each module it lists
+every module whose packages a build or a test of that module uses, finds each
+one's licence from the licence file in its module source, and fails naming
+the module, version and licence of every dependency whose licence is not
+recognised or not on the list. A module whose dependencies cannot be listed
+or read fails too; nothing is skipped. A module of this repository required
+by another (by a local `replace` or by version) is named as such and checked
+on its own.
+
+The detector is cyclonedx-gomod, pinned in `tools/gotestsum/go.mod` beside
+gotestsum, so no tool reaches the root `go.mod`. The root module and
+`contrib/dragonboat` ship; `test/performance`, its three system modules and
+`tools/gotestsum` are build and test scope and are checked against the same
+list. The allowlist holds MIT, BSD-2-Clause, BSD-3-Clause, Apache-2.0, ISC and
+MPL-2.0 (file-level copyleft). Its header gives the format; an exception line
+carries six fields, the last two its reason and the owner's approval, and one
+missing either is refused. `TestLicenceCheck*` in `test/buildgates` drives the
+script over small fixture modules, and `TestLicenceCheckCoversEveryModule`
+fails when a new module is not named in `LICENCE_CHECK_SHIPPED` or
+`LICENCE_CHECK_BUILD_TEST`.
+
 ## Running heavyweight suites off-box
 
 `make remote-<target>` rsyncs the working tree to `REMOTE_HOST` (required, no
