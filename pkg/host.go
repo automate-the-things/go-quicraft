@@ -907,9 +907,22 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 	// The request is refused as rejected instead, so the leader waits out its
 	// retry countdown and asks again; once the running transfer has ended,
 	// that request starts a new one with the leader's current snapshot.
+	//
+	// SendSnapshot runs on the engine's step and commit workers, so a refusal
+	// must not wait on the shard's inbox there: reporting it retries with a
+	// sleep while the inbox is full. The report is made from a goroutine
+	// snapshotWg tracks, like the transfer itself, and the caller returns at
+	// once.
+	refuse := func() {
+		s.snapshotWg.Add(1)
+		go func() {
+			defer s.snapshotWg.Done()
+			s.safeNotifySnapshotRejected(msg.ShardID, msg.From, msg.To, msg.Hint)
+		}()
+	}
 	key := snapshotStreamKey{shardID: msg.ShardID, to: msg.To}
 	if !s.beginSnapshotStream(key) {
-		s.safeNotifySnapshotRejected(msg.ShardID, msg.From, msg.To, msg.Hint)
+		refuse()
 		return
 	}
 	var node *engine.Node
@@ -918,7 +931,7 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 	}
 	if node != nil && !node.BeginSnapshotTransfer() {
 		s.endSnapshotStream(key)
-		s.safeNotifySnapshotRejected(msg.ShardID, msg.From, msg.To, msg.Hint)
+		refuse()
 		return
 	}
 	var src *verifiedSnapshotFile
