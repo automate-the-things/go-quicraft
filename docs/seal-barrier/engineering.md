@@ -313,7 +313,9 @@ error as always nil today.
 
 Check order in `rotateLocked`: sealed → superseded → hardware → nil sealed data
 → no persister → known-epoch set at `MaxKnownEpochs`
-(`ErrKnownEpochsExhausted`).
+(`ErrKnownEpochsExhausted`) → epoch already `math.MaxUint64`, which has no
+successor (`ErrInvalidSealedEpoch`, wrapped). All of them come before the root
+key is opened, so a refused rotation derives and persists nothing.
 
 ### Persist-then-drop (`PurgeEpochsBefore`)
 
@@ -489,6 +491,7 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrResetNotFirstBoot` | `Reset` on a barrier that loaded a blob via `SetSealedRootKey` or whose epoch advanced past 1 |
 | `ErrNoStatePersister` | `Rotate`, or a purging `PurgeEpochsBefore`, with no persister |
 | `ErrKnownEpochsExhausted` | `Rotate` while the barrier already tracks `MaxKnownEpochs` epochs; call `PurgeEpochsBefore` first |
+| `ErrInvalidSealedEpoch` (wrapped) | `Rotate` at epoch `math.MaxUint64`: there is no next epoch, and the barrier keeps the one it has |
 | `ErrUnsupportedHKDFVersion` | blob names a DEK-derivation layout this build lacks |
 | `ErrInvocationLimitExceeded` | SP 800-38D budget reached for the epoch |
 | `ErrNonceReuse` | tracker has already recorded this nonce for the epoch |
