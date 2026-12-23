@@ -948,12 +948,12 @@ Commit worker
   | peer.Commit(update) for each; forward to applyC (blocking)
   v
 Apply dispatcher -> per-shard goroutine (ordered per shard)
-  | decompress entries (bounded by MaxEntrySize)
+  | decompress entries (bounded by proto.MaxEntrySize)
   | acquire the MaxApplyWorkers semaphore; sm.Apply(entries); release
   | callback.OnApplied: match entry.Key -> pending proposal -> complete;
   |   complete reads whose index is now applied
   | lastApplied.Store(last); commitPending.Store(false); notify step worker
-  | automatic snapshot when SnapshotEntries is reached
+  | automatic snapshot when SnapshotEntries or SnapshotLogBytes is reached
 ```
 
 ## Error handling and shard failure
@@ -965,7 +965,9 @@ immediately.
   batch's pending proposals fail through `OnProposalFailed`, `node.failed` is
   set on the first error with no retry counting, and an `ApplyError` is
   reported. `lastApplied` is not advanced: skipping the batch while advancing the
-  watermark would silently diverge this state machine from its peers.
+  watermark would silently diverge this state machine from its peers. When the
+  state machine applied a prefix of the batch before the error, that prefix
+  completes normally and `lastApplied` moves to its end.
 - A panic in `Apply` is recovered, sets `node.failed` and reports an
   `SMPanicError`, with the same outcome.
 - The step worker checks `IsFailed()` in `tick()` and `processReady()` and skips
@@ -1029,7 +1031,7 @@ fail with `ErrDropped`.
 ## Performance contract
 
 Changes to the hot paths (append, replicate, apply) must be benchmarked before
-merge with `make bench-compare` against the stored baselines; see
+merge with `make bench-compare` against a git ref (`BASELINE`, default `origin/main`); see
 [benchmarking](../testing/benchmarking.md). A single `make bench-<pkg>` run cannot
 answer the question. Comparisons with Dragonboat, etcd/raft and OpenRaft, with
 the machine and date of every dataset, are in
@@ -1236,7 +1238,7 @@ are in each feature folder's `cli.md`.
 | I/O faults | `make ci-errfs` | the `test/errfs` harness |
 | network faults | `make ci-netfault` | partitions, delays, drops |
 | FIPS | `make verify-fips`, `make verify-fips-exempt` | approved-only enforcement inside the boundary (QUIC transport included), and `fips140=on` over `pkg/internal/transport/revocation` |
-| benchmarks | `make bench-compare` | regression against stored baselines |
+| benchmarks | `make bench-compare` | regression against a git ref (`BASELINE`, default `origin/main`) |
 
 The host-level regression suites each encode a bug that was found once, and must
 not be deleted in a refactor: `host_hardening_regression_test.go`,
@@ -1246,8 +1248,8 @@ not be deleted in a refactor: `host_hardening_regression_test.go`,
 
 **Coverage.** The Makefile floor is `COVER_MIN`, taken from
 `COVERAGE_THRESHOLD ?= 91`: `make coverage` checks the
-module total and `make coverage-packages` holds every package under `pkg/` to the
-same floor. CI gates both the total and every package at its
+module total and holds every package under `pkg/` to the same floor
+(`make coverage-packages` is its old name). CI gates both the total and every package at its
 `COVERAGE_THRESHOLD` (90). Coverage runs without build tags, so the integration
 and fault-injection suites do not count toward it.
 

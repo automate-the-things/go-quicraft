@@ -22,9 +22,8 @@ package proto
 //	[MaxWitnesses:8][RequireFullReplicaMajority:8][WireVersion:8]
 //	[NodeIdentity:len+data]
 //
-// The type carries no version byte and needs none. Under the pre-release
-// pinning policy (see the package comment) there is one layout to decode, so
-// there is nothing for a discriminator to discriminate: a payload that does not
+// The type carries no version byte. There is one layout to decode, so there is
+// nothing for a discriminator to discriminate: a payload that does not
 // span the whole layout is refused rather than read as an earlier one. An
 // absent NodeIdentity is spelled as a four-byte zero LENGTH PREFIX, not as a
 // short buffer — the field is always present, and only its content may be
@@ -36,7 +35,7 @@ type ConfigChange struct {
 	// ConfigChangeID is the log index that identifies this config change.
 	ConfigChangeID uint64
 	// Type is the change type: AddNode, RemoveNode, AddNonVoting,
-	// AddWitness, or UpdateWitnessPolicy.
+	// AddWitness, UpdateWitnessPolicy, or UpdateWireVersion.
 	Type uint64
 	// ReplicaID is the target replica for the membership change.
 	// Unused (zero) for UpdateWitnessPolicy.

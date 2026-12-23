@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport`,
 > `pkg/internal/transport/revocation`, `pkg/internal/registry`,
-> `pkg/internal/netaddr` · Last verified: 2026-10-13
+> `pkg/internal/netaddr` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 These packages are internal: they are not importable from outside the
@@ -109,7 +109,7 @@ shared result. The dial deadline is `Config.DialTimeout` (default
 getConnection(target, want)
     |-- RLock: check conns[target]
     |   |-- alive? return
-    |   |-- dead? removeConnection + evictStreamsForTarget
+    |   |-- dead? removeConnection + evictStreamsOwnedBy
     |-- dialGroup.Do(target+want, dialAndPool)   // runs no user code
     |   |-- turn = dialReports.take(target+want)  // place in report order
     |   |-- net.ResolveUDPAddr
@@ -483,7 +483,7 @@ sendBatch(target, msgs)
     |   |-- sendFrame(target, msgs[:n], payloadSize)
     v
 sendFrame
-    |-- build MessageBatch{BinVer, DeploymentID, SourceEpoch, SourceAddress, Requests}
+    |-- build MessageBatch{BinVer, DeploymentID, SourceEpoch, MaxBinVer, SourceAddress, Requests}
     |-- bufPtr = getBuf(size + FrameHeaderSize)   // sync.Pool
     |-- mb.MarshalTo(payloadBuf)
     |-- non-heartbeat && !DisableCompression: Snappy encode; keep only if smaller
@@ -526,9 +526,9 @@ Key properties:
 - **Heartbeat fast path.** A heartbeat-only batch uses `sendHeartbeatBatch`,
   which writes through a `MessageBatch` header prefix pre-serialized once in
   `Start` (`BinVer`, `DeploymentID`, `SourceEpoch`, `MaxBinVer`,
-  `SourceAddress`), computes
-  the frame size from the constant `proto.HeartbeatMessageSize` (100 bytes), and
-  skips compression. The wire result is an ordinary `FlagNone` frame.
+  `SourceAddress`), overwrites its `BinVer` with the lowest committed wire
+  version among the batch's shards, computes the frame size from the constant
+  `proto.HeartbeatMessageSize` (100 bytes), and skips compression. The wire result is an ordinary `FlagNone` frame.
 - **Write deadline.** `sendWriteDeadline` is 2 s, kept short so a peer restart is
   detected quickly instead of stalling replication.
 
@@ -567,27 +567,24 @@ as cluster membership changes, a worker that sees no traffic for
 `sendQueueIdleTimeout` (60 s) removes its queue from the `sendQueues` map and
 exits; the next `Send` to that target lazily recreates the queue.
 
-That idle-prune introduces a race: a producer may have already obtained the
-`*sendQueue` from `getOrCreateSendQueue` and enqueued into a channel whose worker
-has just pruned the map entry and returned, leaving the message in an orphaned
-channel with no drainer. To close this without silently losing the message, each
-`sendQueue` carries a `closed atomic.Bool`:
+That idle-prune could race a producer that already holds the `*sendQueue` from
+`getOrCreateSendQueue`: the message would go into a channel whose worker has
+returned. To prevent this, each `sendQueue` carries a `closed atomic.Bool`, and
+`sendQueuesMu` orders the check and the send against the prune:
 
-- The worker sets `closed = true` and deletes the map entry **under
-  `sendQueuesMu`**, immediately before exiting on idle timeout.
-- After a successful channel send, the enqueue path (`enqueueToTarget`) checks
-  `sq.closed`. If it observes `true`, the message was orphaned, so it re-acquires
-  a fresh queue via `getOrCreateSendQueue` (which starts a new worker) and
-  re-enqueues exactly once.
+- The worker takes the `sendQueuesMu` **write lock** on idle timeout. If either
+  channel holds a message it keeps the queue. Otherwise it sets
+  `closed = true`, deletes the map entry and exits.
+- The enqueue path (`tryEnqueue`) checks `sq.closed` and does the channel send
+  under the `sendQueuesMu` **read lock**. If the queue is closed, it offers the
+  message to a fresh queue from `getOrCreateSendQueue` instead.
 - `getOrCreateSendQueue` treats a `closed` queue as absent on both its RLock
   fast path and its write-locked double-check, so it never hands back a
-  mid-prune queue.
+  closed queue.
 
-The retry is bounded to a single attempt: a freshly created queue cannot have
-been pruned yet (its idle timer has not run), so a second orphaning is
-impossible. Best-effort delivery is preserved (full queues still drop and Raft
-retransmits), but a message cannot be silently lost into an orphaned
-channel.
+A message therefore enters exactly one queue, and never one that is already
+closed. Best-effort delivery is preserved: full queues still drop and Raft
+retransmits.
 
 ### Snapshot send
 
@@ -830,7 +827,7 @@ is closed one of three ways:
 | inbound batch delivered | receive metrics are recorded after `HandleMessage` |
 | dead connections removed from the pool, before their streams are evicted and `OnConnectionFailed` delivered | every eviction runs first; then the logs (contained), then one isolated callback per target |
 | revoked, idle, removed or shutting-down connection found | closed before its log, which is contained |
-| stale outbound found on the receive path | closed, unpooled and its streams evicted before the log |
+| stale outbound found on the receive path | unpooled, handed to its drain goroutine and its streams evicted before the log; closed after `staleOutboundDrainGrace` (1 s), so frames already written still arrive |
 | write failure on the send or heartbeat path | buffer returned and connection or stream evicted before the drop metric and log |
 | stream dropped from the pool, before it is closed | every dropped stream is closed before any log |
 | dial complete, before senders coalesced on it are released | the connection event is reported after `singleflight.Do` returns, by the dialing goroutine only |
@@ -1050,15 +1047,17 @@ close that:
 | `minSnapshotReceiveBytesPerSec` | 1024 | Average throughput required past the grace period; far below any real link, it only evicts a peer trickling bytes to hold a slot |
 | `maxConsecutiveZeroLengthFrames` | 8 | A legitimate sender emits none, so a run of them is a peer burning the declared `ChunkCount` |
 
-Every rejection routes through `rejectSnapshotStream`, which fires
-`OnSnapshotRejected` (delivered on the host's listener dispatcher, installed
-with `SetListenerDispatcher`) and increments `IncSnapshotsRejected` with a
-reason from a closed label set (`shutdown`, `concurrency_limit`, `memory_budget`, `liveness`,
+Every rejection routes through `rejectStream` (before the first chunk) or
+`rejectSnapshot` (after it). Both fire `OnSnapshotRejected` (delivered on the
+host's listener dispatcher, installed with `SetListenerDispatcher`) and
+increment `IncSnapshotsRejected` with a reason from a closed label set (`shutdown`, `concurrency_limit`, `memory_budget`, `liveness`,
 `malformed`, `io_error`, `policy`, `unauthorized`, `not_accepting`). The set is
 closed deliberately: the label
 feeds Prometheus, and a per-transfer string would create unbounded child series.
 A silent return would leave the sender waiting out its ack timeout with no local
-record of why the transfer never landed.
+record of why the transfer never landed. A transfer that ends early (the peer
+closes the stream, or the transport stops) fires `OnSnapshotRejected` and logs a
+warning, but does not increment the counter.
 
 **0-RTT snapshots are refused** under the `policy` reason, for the same replay
 reason message frames are.
@@ -1073,7 +1072,7 @@ selects the default. The 5 s ceiling is a defense-in-depth backstop behind that
 minimum-rate floor.
 
 **Memory budget safety:** `receiveChunks` uses a `defer` statement to restore
-`totalBytes` to the memory budget on all exit paths, including early returns
+`charged` to the memory budgets on all exit paths, including early returns
 on error. Without this, early returns after processing N>0 chunks would
 permanently leak the budget for those chunks, eventually starving other
 snapshot receives.
@@ -1158,8 +1157,8 @@ receiver decompresses before unmarshaling.
 `FlagSnapshot` marks **only the first frame** of a snapshot stream, the one
 carrying the `SnapshotHeader`. It is what routes the stream to
 `handleSnapshotStream`. Every subsequent chunk frame on that stream is written
-with `FlagNone`: both `SendSnapshot` and `SendSnapshotStreaming` call
-`WriteFrame(stream, chunkBuf[:chunkN], FlagNone)`.
+with `FlagNone`: both `SendSnapshot` and `SendSnapshotStreaming` write it through
+`writeSnapshotChunkFrame`.
 
 `FlagPeerProof` marks the one peer-proof frame of the peer-verification
 exchange (SPEC row `peer-verification-hook`, plan `docs/plans/1712.md`), sent
@@ -1313,14 +1312,15 @@ at-rest side.
   session until it reconnects. See the [CA rollover runbook](ca-rollover.md).
 - **Issuers of established sessions**: `Checker.SetIssuers` moves an issuer
   the new bundle drops into a retained set instead of forgetting it. The
-  handshake path calls `IsRevoked`, which resolves against the trusted set
-  only, so a retained issuer never admits a connection. The sweep in
+  handshake path calls `IsRevokedUnder`, which resolves against the bundle of
+  the `tls.Config` that verified the chain, so a retained issuer never admits a
+  new handshake. The sweep in
   `revokeCheckConnections` calls `IsRevokedEstablished`, which falls back to
   the retained set, so an old-CA session keeps its issuer-scoped CRL entries
   and its OCSP lookups instead of being closed for want of an issuer. CRL
   signatures verify against both sets. After each sweep
-  `PruneRetainedIssuers` keeps only the retained issuers a surviving leaf
-  needs (`TestReloadMTLS_CADropKeepsSessionUnderEnforcedOCSP`,
+  `PruneRetainedIssuers` keeps only the retained issuers that a surviving leaf
+  needs or that signed a loaded CRL (`TestReloadMTLS_CADropKeepsSessionUnderEnforcedOCSP`,
   `TestReloadMTLS_CADropStillRevokesUnderIssuerScopedCRL`).
 - **Reload against admission**: `Host.ReloadMTLS` and peer admission
   (`StartShard`, a membership add) share `Host.peerAdmitMu`. Admission checks
@@ -1394,8 +1394,9 @@ revocation is still enforced on session resumption.
   handshake, so `revokeCheckConnections` re-runs the verdict against every live
   inbound and outbound leaf on the 30 s cleanup tick and closes any that is no
   longer admissible with `QUICErrRevoked`. A checker *error* is treated the same
-  as revoked, matching the handshake posture. Post-revocation survival is
-  therefore bounded by one tick rather than by the process lifetime.
+  as revoked, matching the handshake posture. A connection
+  therefore survives at most one tick after this node learns of the revocation
+  (at the next CRL reload, or when the cached OCSP answer expires).
   The verdict is logged locally and deliberately kept out of the
   CONNECTION_CLOSE reason phrase, which travels to the peer verbatim.
 
@@ -1608,9 +1609,10 @@ is dropped at Debug level and counted as `unresolved_target`.
 
 The internal `transport.Config` adds fields the public struct does not
 expose. The host supplies `ListenAddress`, `AdvertiseAddress` (its
-`RaftAddress`), `DeploymentID` and `EventListener` from `HostConfig`, and
-`Metrics` and `ReplicaIdentity` from its own wiring; `DialTimeout` is left at
-its 5 s default. `AdvertiseAddress` takes priority over the OS-reported
+`RaftAddress`), `DeploymentID`, `EventListener` and `MaxSendQueueBytes` (its
+`MaxSendQueueSize`) from `HostConfig`; `Wire`, `PeerVerifier` and `Metrics` from
+its host options; and `ReplicaIdentity` and `OnWireVersionRefused` from its own
+wiring. `DialTimeout` is left at its 5 s default. `AdvertiseAddress` takes priority over the OS-reported
 socket address when stamping `MessageBatch.SourceAddress`, which is what lets a
 node behind NAT or in a container advertise a reachable external address rather
 than `0.0.0.0` or `[::]`.

@@ -1,7 +1,7 @@
 # QUIC Transport — Usage
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport` and its
-> configuration surface · Last verified: 2026-10-13
+> configuration surface · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 You deal with the transport in four ways: giving it certificates, giving every
@@ -60,8 +60,9 @@ The leaf must be issued for the node's existing key, because the key is the
 node's identity (next task). A refused reload returns `*MTLSReloadError` and
 leaves the old material in force. New handshakes use the new material right
 away. Connections that are already up keep theirs until they reconnect. To
-replace the CA itself, follow the three-step
-[CA rollover runbook](ca-rollover.md). A node reloaded out of order refuses
+replace the CA itself, follow the
+[CA rollover runbook](ca-rollover.md): three steps, and a fourth when a mode
+that consults CRLs is on. A node reloaded out of order refuses
 its peers.
 
 ## Task: give every member its identity

@@ -30,7 +30,8 @@
 // internal/engine.snapshotMetaVersion. Two sit at 2: the exported snapshot
 // artifact (snapshotArtifactVersion in package quicraft) and the sealed-state
 // MAC (seal.sealedStateMACVersion). The rest of this comment speaks of the
-// formats this package owns, whose decoders gate on EXACT equality.
+// formats this package owns, whose decoders gate on the closed set {current,
+// previous}.
 //
 // A layout change in that period was made IN PLACE, at the pinned version,
 // and the consuming repositories (go-qrdb and any other embedder) were
@@ -111,7 +112,7 @@
 // Independent does not mean unrelated. Membership is embedded in Snapshot,
 // which is embedded in Message, which is embedded in MessageBatch, and it is
 // embedded directly in SnapshotChunk. Both of those gate on
-// BinVer == WireVersion by EXACT equality, so a Membership layout change
+// BinVer being in the receiver's WireWindow, so a Membership layout change
 // alters the transport bytes without altering the discriminator that is
 // supposed to describe them — two dialects stamping one version number.
 //
@@ -135,9 +136,9 @@ import (
 )
 
 // WireVersion is the TRANSPORT wire format version. It is written as the first
-// 8 bytes of MessageBatch and into SnapshotChunk.BinVer. Receivers validate it
-// for exact equality before unmarshaling; a mismatch is reported as
-// ErrUnsupportedVersion.
+// 8 bytes of MessageBatch and into SnapshotChunk.BinVer. Receivers check it
+// against their WireWindow before decoding the rest; a version outside it is
+// reported as ErrUnsupportedVersion.
 //
 // It was pinned at 1 for the pre-release period, and the pin ends at
 // v1.0.0-rc.1, under the format versioning rule in
@@ -233,7 +234,7 @@ const MaxBatchSize uint64 = 64 * 1024 * 1024 // 64MB
 //
 // It exists because a wire-byte budget is not a memory budget. The decoded form
 // of a frame is materially larger than the frame: a 100-byte heartbeat becomes a
-// 304-byte Message in a slice, and a membership map entry costs 12 bytes on the
+// 312-byte Message in a slice, and a membership map entry costs 12 bytes on the
 // wire and about 57 in a Go map (see mapAllocBytesPerEntry). A budget charged
 // in wire bytes describes bytes read rather than bytes held: 256 MB of admitted
 // frames can occupy up to 2 GB of heap. The QUIC transport therefore reserves

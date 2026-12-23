@@ -62,10 +62,10 @@ const rawShareOverhead = 2
 // a bound, a caller (or an attacker submitting shares to a recovery ceremony)
 // could hand CombineBytes 255 shares of a megabyte each — ~340 MB of input, ~0.75x
 // of it copied, and seconds of CPU — from unauthenticated material, since
-// shares cannot be authenticated before they are combined. 64 KiB is four
-// orders of magnitude above any legitimate key and caps the work at a few
-// megabytes and milliseconds. Split large payloads by enveloping them under a
-// key that IS this size, never by sharing the payload itself.
+// shares cannot be authenticated before they are combined. 64 KiB is
+// 2,048 times a 32-byte key and caps the input at about 22 MB. Split large
+// payloads by enveloping them under a key that IS this size, never by sharing
+// the payload itself.
 const MaxSecretBytes = 64 << 10
 
 // maxShares is the number of distinct shares the scheme can express: the

@@ -83,7 +83,8 @@ Proposes the unregister entry and returns a `RequestState` that completes when
 it is applied, releasing the session's cache and owner slot. Errors:
 `ErrSessionsUnsupportedOnDisk`, `ErrInvalidOperation` for a nil session,
 `ErrInvalidSession` for a no-op or wrong-shard session, and the proposal errors
-above.
+above. Registering and closing a session never return `ErrSessionBusy`,
+`*EntryTooLargeError` or `ErrDiskFull`.
 Unregistering a session the shard no longer has completes with
 `*SessionExpiredError`.
 

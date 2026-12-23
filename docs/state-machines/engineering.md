@@ -176,7 +176,9 @@ index produces the same result whichever term proposed it.
 - **`Update` may be called more than once per committed batch.** The adapter
   splits the batch at the session expiry checkpoints, and before a session
   entry whose outcome depends on an earlier entry of the same batch (see
-  [Apply pipeline](#apply-pipeline)). Each call is all-or-nothing on its own.
+  [Apply pipeline](#apply-pipeline)). The engine also splits a batch whose
+  commands decompress to more than 64 MiB. Each call is all-or-nothing on its
+  own.
 
 ### Buffer ownership of `Cmd`
 
@@ -825,15 +827,17 @@ change how a state machine is driven:
 | Field | Default | Effect |
 |---|---|---|
 | `ZeroCopyEntryCmd` | `false` | when true, `Entry.Cmd` aliases engine memory; copy what you retain |
-| `MaxEntrySize` | 8 MiB | cap on one proposal payload and the decompression ceiling on apply; `Validate` rejects values above `proto.MaxEntrySize` (8 MiB) |
+| `MaxEntrySize` | 8 MiB | cap on one proposal payload, checked when it is proposed. Apply bounds decompression by `proto.MaxEntrySize` on every replica, not by this field; `Validate` rejects values above `proto.MaxEntrySize` (8 MiB) |
 | `MaxProposalPayloadSize` | `proto.MaxEntrySize` | user-facing propose limit; the effective limit is `min(MaxProposalPayloadSize, MaxEntrySize)` |
 | `MaxApplyEntrySize` | `config.MaxReplicationPayloadBytes` (16,711,672) | bounds one outbound replication message. Despite the name it does not bound an `Update` call; `Validate` refuses larger values. |
 | `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns automatic snapshots off, which also stops snapshot-directory GC, epoch purging and at-rest re-encryption. |
 | `CompactionOverhead` | 5000 | entries kept after compaction; `SnapshotEntries` must exceed it |
 | `MaxSnapshotSize` | 4 GiB | maximum snapshot file size |
 
-One `Update` call is bounded by `maxEntriesToApplySize`, a fixed 64 MiB constant
-in `pkg/internal/raft/log.go`, with each `Cmd` at most `MaxEntrySize`.
+One `Update` call is bounded twice, each time by a fixed 64 MiB constant:
+`maxEntriesToApplySize` in `pkg/internal/raft/log.go` bounds the batch as stored
+(compressed), and `maxDecodedApplyBatchSize` in `pkg/internal/engine/apply.go`
+bounds its decompressed commands. Each `Cmd` is at most `proto.MaxEntrySize`.
 
 The session limits (`SessionExpiryEntries`, `MaxTotalSessions`,
 `MaxResponsesPerSession`, `MaxSessionsPerOwner`) are bootstrap seeds for a
@@ -860,11 +864,14 @@ These live in the internal package to avoid an import cycle with `pkg`.
 ### Propagation
 
 - An error from your `Update` propagates out of `Apply` and fails the shard;
-  every proposal in the failed batch fails with an `*ApplyError` (`ShardID`,
-  `ReplicaID`, `Err`) that unwraps to yours, so `errors.Is` finds your sentinel.
+  every proposal in the batch that was not yet applied fails with an
+  `*ApplyError` (`ShardID`, `ReplicaID`, `Err`) that unwraps to yours, so
+  `errors.Is` finds your sentinel. Proposals that an earlier `Update` call of
+  the same batch applied get their results.
 - A panic in your code is recovered by the apply worker, logged with its stack,
   and fails the shard; every proposal in the batch fails with the `*SMPanicError`
-  itself (`Value`, `Stack`), which matches `ErrShardFailed`. Every other
+  itself (`Value`, `Stack`), which matches `ErrShardFailed`. In a batch split at
+  64 MiB, proposals in parts already applied keep their results. Every other
   proposal pending on the shard fails with `ErrShardFailed`.
 - Those entries are committed and a reload replays them, so each of those
   failures is wrapped in `*MaybeAppliedError` and `MaybeApplied(err)` is true.
@@ -928,8 +935,8 @@ fail-fast path.
 ## Observability
 
 `pkg/sm` and `pkg/sm/kv` emit no logs and no metrics; they run once per applied
-entry. The adapter logs at WARN when it answers `ResultSessionExpired` and when
-a session disappears mid-batch; it logs at ERROR on `ErrApplyGap` and
+entry. The adapter logs at WARN when it answers a session-managed proposal
+`ResultSessionExpired` and when a session disappears mid-batch; it logs at ERROR on `ErrApplyGap` and
 `ErrSessionPolicyMismatch`.
 
 | Signal | Source |

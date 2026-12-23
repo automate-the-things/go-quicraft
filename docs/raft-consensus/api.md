@@ -213,7 +213,7 @@ with `errors.Is` / `errors.As`.
 commit and apply failures, and the snapshot and compaction notifications
 (`OnSnapshotCreated`, `OnSnapshotCompacted`, `OnSnapshotRecovered`,
 `OnLogCompacted`, `OnLogDBCompacted`, `OnSnapshotRejected`) are delivered
-on a dedicated dispatcher goroutine that holds no engine lock, so a listener may call any `Host` API, including the synchronous
+on a dedicated dispatcher goroutine that holds no engine lock, so a listener may call any `Host` API except `Close`, including the synchronous
 `StopShard`. Delivery is FIFO, so it is ordered per shard. The other callbacks
 run on the goroutine that produced them and must not block. There is no
 ordering guarantee between the two groups.

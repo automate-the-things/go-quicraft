@@ -61,7 +61,9 @@ both held to it by `pkg/logdb/conformance_test.go`.
   and `RemoveEntriesTo` refuse the node with `ErrReplicaRetired`. The host
   refuses to start or import a retired replica.
 - After `Close`, every method that returns an error returns `ErrClosed`; `Name`
-  and the `LogMemoryReporter` methods have none to return.
+  and the `LogMemoryReporter` methods have none to return. Two exceptions: a
+  second `Close` returns nil, and `waldb` checks the hold passed to `SaveLogHold`
+  first, so an invalid one is `ErrInvalidLogHold`.
 
 ### Storage-layer types
 
@@ -200,10 +202,10 @@ Each shard has two locks:
   commit past this batch's checkpoint, and the rollback would then truncate away
   that batch's acknowledged records.
 - **`dataMu`** (`RWMutex`) guards only the in-memory maps that reads use:
-  indexes, entries, states, bootstraps, snapshots, compaction floors, segment
-  pins, the committed-segment high-water mark and the epoch floor. Readers
+  indexes, entries, states, bootstraps, snapshots, log holds, compaction floors,
+  segment pins, the committed-segment high-water mark and the epoch floor. Readers
   (`IterateEntries`, `ReadState`, `EntryRange`, `GetSnapshot`, `GetBootstrap`,
-  `CompactedTo`, `ListNodeInfo`, `MinLiveEpoch`) take `dataMu.RLock` and no
+  `GetLogHold`, `CompactedTo`, `ListNodeInfo`, `MinLiveEpoch`) take `dataMu.RLock` and no
   `mu`, so they never wait on an fsync.
 
 Lock order is always `mu` then `dataMu`. `dataMu` is never held across I/O.
@@ -394,9 +396,9 @@ the right verdict.
 - A mark starts only where a full header fits, so the padding it can force reads
   as block padding. `CanFit` keeps `syncMarkReserve` free below `MaxFileSize`
   so a mark never lands past the limit.
-- Rotation's closing `Sync` still fdatasyncs, which puts the last batch's mark on
-  the medium. `segment.Close` fdatasyncs once more for a segment closed without
-  rotating.
+- `segment.Close` runs one more `fdatasync`, which puts the segment's last mark on
+  the medium. Rotation calls `Sync` and then `Close`, so a rotated segment is
+  covered too.
 - After a process crash, the last mark may still be only in the page cache.
   Recovery fdatasyncs the highest surviving segment before the next write can
   create a higher one, so a segment only becomes non-final with its mark on the
@@ -824,9 +826,9 @@ of a standalone write.
 | `fdatasync` returned | durable; closes a generation, so later chunks prove it was acknowledged |
 | in-memory maps updated | redundant; rebuilt by replay |
 
-`WithNoSync(true)` skips every `fdatasync` and directory sync and leaves the WAL
-root to be created by the first write. Nothing is ever acknowledged, every chunk
-carries generation 0, and recovery may truncate anywhere. Tests only.
+`WithNoSync(true)` skips every `fdatasync` and directory sync. `Open` still
+creates a missing WAL root, without syncing it. Nothing is ever acknowledged,
+every chunk carries generation 0, and recovery may truncate anywhere. Tests only.
 
 ### Invariants recovery depends on
 
@@ -973,8 +975,8 @@ Open(dir)
 
 `recover()`:
 
-1. reads the shard's `COMPACTED` floors.
-2. lists `%06d.log` files, sorts them, and advances `nextSegmentID` past every
+1. lists the shard directory and reads its `COMPACTED` floors.
+2. collects the `%06d.log` files, sorts them, and advances `nextSegmentID` past every
    one observed, before replay. An orphan that could not be deleted can then
    never be ordered after a freshly written segment, where its stale records
    would win.
@@ -993,7 +995,8 @@ failed opens during diagnosis do not pile up files.
 `segment.ReadAll` reads block by block and decodes chunks in order:
 
 - an all-zero remainder of a block is padding;
-- fewer than 15 bytes left moves to the next block;
+- fewer than 15 bytes left with a non-zero byte among them is damage, as a CRC
+  failure is: the writer pads only with zeros;
 - `RecordFirst`/`RecordMiddle`/`RecordLast` are reassembled; `RecordFull` is
   emitted as is; `RecordSyncMark` emits nothing;
 - a CRC failure, an invalid type, or a zero run with data after it (a write
@@ -1019,7 +1022,8 @@ configured, then dispatched by payload type:
   wins; an all-zero log hold ends the hold;
 - compaction markers prune the index and entry map; a marker below the current
   floor changes nothing;
-- every record re-establishes its segment pin and epoch-floor contribution.
+- every record re-establishes its segment pin and epoch-floor contribution,
+  except a compaction marker at or below the current floor, which pins nothing.
 
 **No replay failure is skipped.** The one record passed over, with a `WARN`, is an
 empty one, which carries nothing. A record that passed its CRC and fails to

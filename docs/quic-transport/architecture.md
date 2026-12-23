@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport`,
 > `pkg/internal/transport/revocation`, `pkg/internal/registry`,
-> `pkg/internal/netaddr` · Last verified: 2026-10-13
+> `pkg/internal/netaddr` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -246,7 +246,8 @@ responder.
 The check is installed as `VerifyConnection`, not `VerifyPeerCertificate`, so
 resumed sessions are checked too. Live connections are re-checked on the 30 s
 cleanup tick, so a certificate revoked after admission loses its session
-within one tick.
+within one tick of this node learning of the revocation (the next CRL reload,
+or the expiry of a cached OCSP answer).
 
 ### Memory is budgeted before it is committed
 
@@ -269,9 +270,10 @@ A peer must not be able to make this process allocate by asserting a size.
 
 ### Embedder code runs after the transport has settled
 
-The transport calls code it does not own in three places: a `slog` handler, an
+The transport calls code it does not own in four places: a `slog` handler, an
 `EventListener` callback (including the revocation `OnCertRevoked`
-notification), and a `MetricsCollector`. None of it runs between a state change
+notification), a `MetricsCollector`, and the `PeerVerifier` hook, which runs
+during connection setup on a contained goroutine. None of it runs between a state change
 and the cleanup that settles it, because a panic or `runtime.Goexit` there would
 skip that cleanup and leave a slot taken, a dead connection pooled or a lock
 held. Structural work finishes first. Diagnostics on a path that still has work

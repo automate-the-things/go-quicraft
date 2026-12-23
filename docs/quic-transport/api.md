@@ -105,7 +105,8 @@ returns `*MTLSReloadError` and changes nothing; see
 [the Host API](../multi-group-host/api.md#live-mtls-reload). The fixed settings
 above are unchanged by a reload. With revocation enabled, the checker's
 issuer set is replaced in the same step; an issuer it drops is kept only to
-check the established connections it admitted, until the last one closes.
+check the established connections it admitted, until the last one closes and
+no loaded CRL is signed by it.
 
 The transport keeps the material in one atomically swapped value. The
 listener's `GetConfigForClient` and each dial read it at the start of a

@@ -67,7 +67,7 @@ outside the feature folders.
 | [Release candidate](release/engineering.md) | what must be true for the final release candidate, with the proof of each item; the release SBOMs and how to verify them |
 | [Pre-RC evidence](testing/rc-evidence.md) | archived record of the evidence pass run before the first v1.0.0 candidate |
 | [Threat model](threat-model.md) | the security properties, the trust boundaries and the threats |
-| [Plans](plans/) | the implementation plan of a SPEC row, one file per issue number: [1110](plans/1110.md) multi-group-host, [1202](plans/1202.md) maintenance, [1463](plans/1463.md) lost-log-replica, [1464](plans/1464.md) log-memory-bounds, [1465](plans/1465.md) rolling-upgrade-proof, [1466](plans/1466.md) consensus-fault-evidence, [1706](plans/1706.md) relocate-replica, [1712](plans/1712.md) peer-verification-hook |
+| [Plans](plans/) | the implementation plan of a SPEC row, one file per issue number: [1110](plans/1110.md) multi-group-host, [1202](plans/1202.md) maintenance, [1463](plans/1463.md) lost-log-replica, [1464](plans/1464.md) log-memory-bounds, [1465](plans/1465.md) rolling-upgrade-proof, [1466](plans/1466.md) consensus-fault-evidence, [1706](plans/1706.md) relocate-replica, [1712](plans/1712.md) peer-verification-hook, [1721](plans/1721.md) sbom, [1734](plans/1734.md) member-connection-close |
 
 Per-feature test strategy lives in each feature's `engineering.md`; the testing
 overview, infrastructure and benchmark documents describe the harnesses that serve all of them.

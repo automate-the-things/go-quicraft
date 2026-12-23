@@ -577,10 +577,12 @@ Follower processing of AppendEntries:
    entry, and persisting one would poison `lastTerm` across restarts.
 4. Call `appendAfter`, which runs
    `log.tryAppend(msg.LogIndex, msg.LogTerm, msg.Entries)`. One case differs:
-   when `msg.LogIndex == committed` and storage cannot read that entry's term,
-   the append goes ahead without the term lookup, because a committed entry
-   matches in every later leader's log. It is refused if the entries it would
-   overlap cannot be compared either. An error returns without a response.
+   when `msg.LogIndex == committed` and the lookup of that entry's term fails
+   with `ErrTermUnreadable`, the append goes ahead without the term lookup,
+   because a committed entry matches in every later leader's log. It is refused
+   if the log already holds a next entry whose term differs or cannot be read.
+   Every other lookup error is refused, and no store in this repository returns
+   `ErrTermUnreadable` today. An error returns without a response.
 5. On success: advance commit to `min(msg.Commit, lastIdx)`, where `lastIdx` is
    the last index covered by the append, and respond with `ReplicateResp`
    carrying `lastIdx`.
@@ -607,15 +609,14 @@ The follower builds one of two hint shapes:
   `next = lastIndexOfTerm(hintTerm) + 1`; if it holds none, set
   `next = min(hintIndex, rejectedIndex)`.
 
-The clamp on that last branch is load-bearing. The hint is peer-supplied and is
-only ever meaningful as a BACKTRACK. Log matching guarantees an honest follower
-can never name a higher index, but unclamped, a follower replying
-`Hint: 1<<62` drives `next` past the end of the leader's log; `sendAppend`'s
-term lookup then fails forever and falls through to `sendSnapshot`, which on a
-shard that has never compacted returns without touching the remote. No message
-is ever sent to that peer again, so no rejection can arrive to backtrack it:
-the replica removes itself from replication permanently while the leader still
-reports it healthy. `remote.declineFrom` already applied the identical clamp.
+The hint in that last branch is peer-supplied and is only ever meaningful as a
+BACKTRACK, so it is clamped. Log matching guarantees an honest follower can
+never name a higher index, but unclamped, a follower replying `Hint: 1<<62`
+drives `next` past the end of the leader's log; `sendAppend`'s term lookup then
+fails and falls through to `sendSnapshot`. On a shard with no snapshot,
+`sendSnapshot` sends nothing and resets the peer to probe at `match + 1`, so
+the peer recovers, but only after a wasted round. `remote.declineFrom` applies
+the identical clamp.
 
 ### handleAppendResp
 
@@ -738,8 +739,10 @@ When `Config.EntryCompressionType == config.Snappy`, `handleLeaderPropose`
 compresses `EntryNormal` payloads with `CompressEntry` before append. Config
 changes are never compressed, so they stay readable regardless of a replica's
 compression configuration. The compressed flag rides in the entry type
-(`proto.EntryCompressFlag`), which is why every type test in this package masks
-with `proto.EntryTypeMask`.
+(`proto.EntryCompressFlag`), so a type test on an entry in the log masks with
+`proto.EntryTypeMask`. The leader's propose check runs before compression and
+compares the whole type: it first refuses any bit outside the mask with
+`ErrReservedEntryType`.
 
 ## 5. Remote state machine
 
@@ -764,7 +767,7 @@ states:
 **Probe**: one message in flight, gated by `probeSent`. The leader waits for
 the response to discover the follower's position.
 
-**Replicate**: sliding window of up to `maxInflightMsgs` (256) entries in
+**Replicate**: sliding window of up to `maxInflightMsgs` (256) messages in
 flight. `rm.next` advances optimistically on send.
 
 **Snapshot**: a snapshot is being transferred or awaiting the follower's
@@ -1387,7 +1390,7 @@ The raft-level flow produces `readStates` on the raft struct. These flow
 through the engine and Host layers to complete the caller's request:
 
 ```
-Host.ReadIndex(shardID)
+Host.ReadIndex(ctx, shardID)
   |
   +-- refuse if the host is closed or draining (ErrClosed, ErrDraining)
   +-- reject if this replica is a witness (ErrInvalidOperation)
@@ -1455,7 +1458,8 @@ synchronous linearizable read:
 4. Execute the state machine's `Lookup(ctx, query)`, which now sees every write
    the read index covers.
 
-`Host.SyncReadBuf` is the zero-copy byte-slice variant.
+`Host.SyncReadBuf` is the byte-slice variant: a state machine that implements
+`sm.NALookupInto` copies the value into a pooled buffer.
 
 ### ReadOnly bypass
 
@@ -2445,7 +2449,7 @@ Per-shard goroutines gated by semaphore (MaxApplyWorkers limit). Fan-out dispatc
 **Post-apply flow**:
 1. Callback delivers results to Host layer for completing pending proposals
 2. Updates `node.lastApplied` to highest index in batch
-3. Auto-snapshot trigger: if `SnapshotEntries > 0` and `lastApplied - lastSnapshotIndex >= SnapshotEntries`, requests a snapshot (concurrent requests prevented by CAS). `config.SnapshotsDisabled` (`math.MaxUint64`) needs no special case: it is a threshold the `>=` comparison never reaches. Note that a zero `SnapshotEntries` reaching the engine means the config was never passed through `SetDefaults`, which substitutes `DefaultSnapshotEntries` (100000).
+3. Auto-snapshot trigger: if `SnapshotEntries > 0` and `lastApplied - lastSnapshotIndex >= SnapshotEntries`, requests a snapshot (concurrent requests prevented by CAS). `config.SnapshotsDisabled` (`math.MaxUint64`) needs no special case: it is a threshold the `>=` comparison never reaches. Note that a zero `SnapshotEntries` reaching the engine means the config was never passed through `SetDefaults`, which substitutes `DefaultSnapshotEntries` (100000). Two byte triggers also request a snapshot, when the log store reports its bytes: the shard's stored log reaching `SnapshotLogBytes` (checked here and on every tick), and the host's stored logs reaching half of `MaxTotalInMemLogSize` (checked once per tick, for the shard that holds the most bytes).
 4. Clears `commitPending = false` (in defer) to return ownership to step worker
 5. Wakes step worker via `workSignal.Notify()` for immediate re-processing without waiting for next tick
 
@@ -2770,7 +2774,7 @@ duration, so one number retunes a cluster for its network.
 | `OrderedConfigChange` | `*bool`, nil = **enabled** | no effect: membership changes are always serialised; `false` is accepted and logged |
 | `LeaseRead` | `false` | lease-based linearizable reads (PhD §6.4). Requires `CheckQuorum` (`ErrLeaseReadRequiresCheckQuorum`) and `ElectionRTT >= 5` (`*config.ValidationError`). |
 | `MaxClockDrift` | `0` = 1% | clock-RATE drift between replicas the lease tolerates, as a fraction (`leaseDriftDivisor` is the default). The leader shortens its lease by this fraction of the lease span; the bound is exact, as `lease_clock_rate_test.go` shows. Non-zero must be in `[1e-6, 0.5]` (`*config.ValidationError`). |
-| `MaxEntrySize` | 8 MB | per-proposal cap and the decompression ceiling on apply. May not exceed `proto.MaxEntrySize`. |
+| `MaxEntrySize` | 8 MB | entry cap checked at propose. May not exceed `proto.MaxEntrySize`, which is the decompression ceiling on apply. |
 | `MaxProposalPayloadSize` | 8 MB | user-facing cap; the effective limit at `Propose` is `min(MaxProposalPayloadSize, MaxEntrySize)` |
 | `MaxApplyEntrySize` | `MaxReplicationPayloadBytes` = 16,711,672 | caps the entries in one outbound `Replicate` (`maxReplicationPayload`); despite the name it does not bound an `SM.Update` call, which `maxEntriesToApplySize` (64 MiB) does |
 | `Quiesce` | `false` | stop ticking an idle shard |
@@ -2888,8 +2892,8 @@ membership-changing batch.
 engine's `OnShardFailed`, and the snapshot and compaction events
 (`OnSnapshotCreated`, `OnSnapshotCompacted`, `OnSnapshotRecovered`,
 `OnLogCompacted`, `OnLogDBCompacted`, `OnSnapshotRejected`) are delivered on the listener dispatcher, which holds no engine
-lock, so a listener may call any `Host` API, including the synchronous
-`StopShard`. Payloads are `LeaderInfo`, `ShardFailedInfo`, `SnapshotInfo`,
+lock, so a listener may call any `Host` API except `Close`, including the
+synchronous `StopShard`. Payloads are `LeaderInfo`, `ShardFailedInfo`, `SnapshotInfo`,
 `ConnectionInfo`, `DiskInfo` and `EventShardInfo`.
 
 **There is deliberately no ordering guarantee** between dispatched

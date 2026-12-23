@@ -238,15 +238,15 @@ func (w WitnessConfig) GetRequireFullReplicaMajority() bool {
 
 // Config is per-shard Raft configuration. It controls election timing,
 // log compaction, entry size limits, session limits, and compression.
-// ShardID and ReplicaID are set internally by Host.StartShard() and
-// should not be set by users directly.
+// The caller must set ShardID and ReplicaID: Host.StartShard refuses zero
+// for either.
 type Config struct {
 	// ShardID is the globally unique identifier for the Raft shard.
-	// Set internally by Host.StartShard().
+	// Must not be zero.
 	ShardID uint64
 
 	// ReplicaID is the unique identifier for this replica within the shard.
-	// Set internally by Host.StartShard().
+	// Must not be zero.
 	ReplicaID uint64
 
 	// IsObserver marks this replica as a non-voting learner that receives
@@ -407,7 +407,7 @@ type Config struct {
 	// set (neither 0 nor NoLimit), Validate requires NoLimit or a value
 	// below it: a trigger at or above the limit would leave a full shard
 	// refusing the proposals whose apply triggers the snapshot that frees
-	// it. Nothing reads it yet.
+	// it.
 	SnapshotLogBytes uint64
 
 	// MaxProposalPayloadSize is the maximum size of a single proposal payload

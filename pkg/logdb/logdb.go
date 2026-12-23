@@ -269,9 +269,8 @@ type BarrierShardEnumerator interface {
 // NOT the same question as "is this LogDB encrypted". waldb.DB implements
 // PerBarrierEpochAwareLogDB whether or not it was opened WithBarrier, so a type
 // assertion accepts a store that writes every command to disk in cleartext. The
-// three states below are the smallest set that separates the two facts a caller
-// must not conflate: reaching durable storage at all, and being sealed once
-// there.
+// states below separate the two facts a caller must not conflate: reaching
+// durable storage at all, and being sealed once there.
 type AtRestProtection uint8
 
 const (

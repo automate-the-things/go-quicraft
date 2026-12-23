@@ -399,7 +399,8 @@ type HostConfig struct {
 	// ShutdownTimeout is the maximum time to wait for graceful shutdown.
 	// Default: 30s.
 	//
-	// It bounds Drain ONLY. Host.Close additionally waits, with NO timeout,
+	// It bounds Drain and, in Host.Close, the leadership hand-off and the
+	// drain together. Host.Close additionally waits, with NO timeout,
 	// for every in-flight SM.Apply to return: the apply worker's shutdown
 	// joins its per-shard goroutines, and one parked inside a user state
 	// machine's Apply never returns. A state machine that blocks in Apply
@@ -460,9 +461,10 @@ type HostConfig struct {
 	NotifyCommit bool
 
 	// HostID is the unique host identifier. When empty, it is loaded from
-	// NodeHostDir/host.id, or, when that file cannot be read (absent,
-	// unreadable or malformed), generated as 16 random bytes hex-encoded (32
-	// characters) and written there, replacing any existing file.
+	// NodeHostDir/host.id, or, when that file does not exist, generated as 16
+	// random bytes hex-encoded (32 characters) and written there. A file that
+	// is unreadable or malformed is refused with *HostInitError and never
+	// overwritten.
 	HostID string
 
 	// EventListener holds per-type event callbacks. Nil means no events

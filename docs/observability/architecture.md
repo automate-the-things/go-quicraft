@@ -133,7 +133,8 @@ holds no engine lock: `OnLeaderUpdated`, `OnLeaderReady`, `OnLeaderLost`,
 a recovery that failed before the state machine restore began, or the snapshot
 receiver rejected an inbound transfer (the host installs the
 dispatcher on the transport before starting it). A listener may call any `Host`
-API from them, including the synchronous `StopShard`.
+API from them, including the synchronous `StopShard`, except `Close`, which
+waits for the dispatcher.
 
 The reason is a deadlock. The step worker holds `stepWorker.nodesMu.RLock`
 while it ticks, and `Host.StopShard` takes `nodesMu.Lock()` on the same worker;

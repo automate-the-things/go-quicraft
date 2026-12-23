@@ -438,7 +438,9 @@ The full field tables, with defaults, are in
   `SM.Update` error marks the shard failed. See
   [engineering.md](engineering.md#error-handling-and-shard-failure).
 - `SnapshotEntries`, `SessionExpiryEntries` and `MaxSessionsPerOwner` treat zero
-  as "use the default". Each has a named sentinel for "off". Never snapshotting
+  as "use the default". Each has a named sentinel for "off". A zero
+  `SnapshotLogBytes` means half of `MaxInMemLogSize`, or off when that is not a
+  limit; `config.NoLimit` turns it off. Never snapshotting
   also means never reclaiming snapshot directories, never purging an old
   epoch's DEK and never invoking the at-rest barrier.
 - `CheckQuorum`, `PreVote` and `OrderedConfigChange` are `*bool`; nil means
