@@ -58,6 +58,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -1372,10 +1373,118 @@ func pickFollower(t *testing.T, c *testCluster, shardID uint64, n int, draw int)
 	return followers[draw%len(followers)]
 }
 
+// partitionLeaseCeiling bounds a leader's read lease from above: the lease
+// is shorter than the election timeout, ElectionRTT ticks, so a cut that
+// outlasts this has outlasted any lease the cut-off leader held.
+var partitionLeaseCeiling = time.Duration(testElectionRTT) * raftTick
+
+// partitionKinds is the number of fault kinds a partition phase can be:
+// isolate the leader (0), split a minority from a majority (1), block one
+// link from the leader (2).
+const partitionKinds = 3
+
+// partitionPhase is one drawn phase of TestFaults_Partitions.
+type partitionPhase struct {
+	hold time.Duration
+	kind int
+	perm []int
+	to   int
+}
+
+// partitionPlan draws the phases of a partition case from rng. The first
+// partitionKinds phases run each kind once, in an order the seed chooses;
+// only the later phases draw their kind, so no seed leaves a kind out. Every
+// hold is at least 2s and at least twice partitionLeaseCeiling.
+func partitionPlan(rng *rand.Rand, phases, numNodes int) []partitionPhase {
+	minHold := max(2*time.Second, 2*partitionLeaseCeiling)
+	order := rng.Perm(partitionKinds)
+	plan := make([]partitionPhase, phases)
+	for p := range plan {
+		kind := 0
+		if p < partitionKinds {
+			kind = order[p]
+		} else {
+			kind = rng.IntN(partitionKinds)
+		}
+		plan[p] = partitionPhase{
+			hold: minHold + time.Duration(rng.Int64N(int64(2*time.Second))),
+			kind: kind,
+			perm: rng.Perm(numNodes),
+			to:   rng.IntN(numNodes - 1),
+		}
+	}
+	return plan
+}
+
+// staleReadKey is the key the stale-read probe rewrites and reads back.
+const staleReadKey = "key-0"
+
+// staleReadProbe writes a fresh value of staleReadKey through the majority
+// side of a cut that isolates the old leader, retrying until a write is
+// acknowledged, and then reads the key from the old leader, still cut off.
+// Both are recorded, and the read is called after the write returned, so the
+// checker orders it after that commit: an old leader that served the read
+// from its own state (a lease it still trusted, a read index it confirmed
+// alone) returns the value the write replaced and fails the case. A refused
+// or timed-out read is the correct outcome and still counts as called. It
+// returns the recorder mark taken as the write returned and the read's record.
+func (w *faultWorkload) staleReadProbe(phase, oldLeader int, majority []int) (written int64, read *opRecord) {
+	w.t.Helper()
+	c := w.cluster
+	clientID := int(w.readers.Add(1))
+	attempt := 0
+	var value string
+	waitForCondition(w.t, failoverTimeout, "the majority side acknowledges a write of "+staleReadKey, func() bool {
+		node := majority[attempt%len(majority)]
+		c.hostsMu.RLock()
+		host := c.hosts[node]
+		c.hostsMu.RUnlock()
+		value = fmt.Sprintf("probe-%d-%d", phase, attempt)
+		attempt++
+		return w.put(clientID, node, host, staleReadKey, value) == nil
+	})
+	written = w.recorder.mark()
+	c.hostsMu.RLock()
+	host := c.hosts[oldLeader]
+	c.hostsMu.RUnlock()
+	err := w.get(clientID, oldLeader, host, staleReadKey)
+	w.mu.Lock()
+	for i := len(w.ops) - 1; i >= 0; i-- {
+		if op := w.ops[i]; op.node == oldLeader && op.rec.clientID == clientID && op.rec.input.Op == "get" {
+			read = op.rec
+			break
+		}
+	}
+	w.mu.Unlock()
+	if read == nil {
+		w.t.Fatalf("the stale-read probe's read on node[%d] was not recorded", oldLeader)
+	}
+	switch {
+	case err != nil:
+		w.t.Logf("phase %d: node[%d], cut off, refused a read of %s after the majority wrote %q: %v",
+			phase, oldLeader, staleReadKey, value, err)
+	case read.output.Value != value:
+		w.t.Errorf("phase %d: node[%d], cut off, served a stale read of %s: %q, after the majority acknowledged %q",
+			phase, oldLeader, staleReadKey, read.output.Value, value)
+	default:
+		w.t.Logf("phase %d: node[%d], cut off, served %s=%q", phase, oldLeader, staleReadKey, value)
+	}
+	return written, read
+}
+
 // TestFaults_Partitions cuts live replicas off under load: an isolated
 // leader that keeps believing it leads, a minority/majority split and an
-// asymmetric cut, each chosen and timed by the seed.
+// asymmetric cut, each run once in an order the seed chooses and a fourth
+// phase drawn from them. It runs with ReadIndex reads and with LeaseRead on;
+// every cut outlasts any lease, and while the leader is cut off the case
+// reads, from that old leader, a key the majority rewrote during the cut.
 func TestFaults_Partitions(t *testing.T) {
+	t.Run("ReadIndex", func(t *testing.T) { runPartitions(t, false) })
+	t.Run("LeaseRead", func(t *testing.T) { runPartitions(t, true) })
+}
+
+// runPartitions is TestFaults_Partitions with LeaseRead set as given.
+func runPartitions(t *testing.T, leaseRead bool) {
 	const (
 		numNodes   = 5
 		numClients = 6
@@ -1390,26 +1499,18 @@ func TestFaults_Partitions(t *testing.T) {
 	// so each phase takes the same draws whatever it observes and a replay
 	// runs the same phases. The leader a phase cuts is the live one; its
 	// replica is logged.
-	type partitionPhase struct {
-		hold time.Duration
-		kind int
-		perm []int
-		to   int
-	}
-	plan := make([]partitionPhase, phases)
+	plan := partitionPlan(rng, phases, numNodes)
 	for p := range plan {
-		plan[p] = partitionPhase{
-			hold: 2*time.Second + time.Duration(rng.Int64N(int64(2*time.Second))),
-			kind: rng.IntN(3),
-			perm: rng.Perm(numNodes),
-			to:   rng.IntN(numNodes - 1),
-		}
 		t.Logf("phase %d plan: %+v", p, plan[p])
 	}
 
 	cluster := newTestCluster(t, numNodes)
 	t.Cleanup(cluster.close)
-	cluster.startShard(shardID)
+	cluster.startShardWithConfig(shardID, func(sid, rid uint64) config.Config {
+		c := config.Config{ShardID: sid, ReplicaID: rid, LeaseRead: leaseRead}
+		c.SetDefaults()
+		return c
+	})
 	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 	startLeaderTermGuard(t, cluster, shardID)
 	recorder := &opRecorder{}
@@ -1417,6 +1518,7 @@ func TestFaults_Partitions(t *testing.T) {
 
 	w := startFaultWorkload(t, cluster, shardID, numClients, numKeys, recorder)
 
+	probes := 0
 	for p, ph := range plan {
 		sleepFor(time.Second)
 		switch ph.kind {
@@ -1424,11 +1526,21 @@ func TestFaults_Partitions(t *testing.T) {
 			leader := cluster.waitForClusterLeader(shardID, failoverTimeout)
 			rest := otherNodes(numNodes, []int{leader})
 			r := uint64(leader + 1)
-			t.Logf("phase %d: isolate leader replica %d for at least %v", p, r, ph.hold)
+			t.Logf("phase %d: isolate leader replica %d for at least %v (LeaseRead=%v)", p, r, ph.hold, leaseRead)
 			netfault.Isolate(r)
+			cutAt := time.Now()
 			requireInstalled(t)
 			end := w.phase(fmt.Sprintf("%d: isolate leader replica %d", p, r), rest, []int{leader})
 			holdCut(t, cluster, shardID, []int{leader}, rest, ph.hold)
+			if held := time.Since(cutAt); held <= partitionLeaseCeiling {
+				t.Fatalf("phase %d: the cut stood %v, not past the lease ceiling %v", p, held, partitionLeaseCeiling)
+			}
+			written, read := w.staleReadProbe(p, leader, rest)
+			if read.callSeq <= written {
+				t.Fatalf("phase %d: the read on the old leader was called at %d, not after the write returned at %d",
+					p, read.callSeq, written)
+			}
+			probes++
 			end()
 			netfault.Rejoin(r)
 		case 1:
@@ -1467,9 +1579,31 @@ func TestFaults_Partitions(t *testing.T) {
 		}
 		cluster.waitForClusterLeader(shardID, failoverTimeout)
 	}
+	if probes == 0 {
+		t.Fatalf("no phase isolated the leader, so no read was sent to a cut-off leader")
+	}
 
 	w.stop(testDur, noLinkFaults, numNodes)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/2))
+}
+
+// TestFaults_PartitionPlan_RunsEveryKind requires every one of 1000 seeds to
+// plan each partition kind at least once, with every hold past the lease
+// ceiling.
+func TestFaults_PartitionPlan_RunsEveryKind(t *testing.T) {
+	for seed := range uint64(1000) {
+		plan := partitionPlan(rand.New(rand.NewPCG(seed, 0x1466)), 4, 5)
+		seen := make([]bool, partitionKinds)
+		for _, ph := range plan {
+			seen[ph.kind] = true
+			if ph.hold <= partitionLeaseCeiling {
+				t.Fatalf("seed %d: hold %v is not past the lease ceiling %v", seed, ph.hold, partitionLeaseCeiling)
+			}
+		}
+		if slices.Contains(seen, false) {
+			t.Fatalf("seed %d planned kinds %v, not all %d", seed, plan, partitionKinds)
+		}
+	}
 }
 
 // TestFaults_LossDelayReorder puts a seeded loss, delay, duplicate and
