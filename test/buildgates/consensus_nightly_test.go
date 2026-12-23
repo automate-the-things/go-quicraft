@@ -61,6 +61,16 @@ var fuzzSuite = consensusSuite{
 // replaySuite is the suite whose seeds are replayed one at a time.
 var replaySuite = consensusSuites[1]
 
+// faultLinearizabilitySuite is the suite whose failed cases are reported
+// with their seeds.
+var faultLinearizabilitySuite = consensusSuites[3]
+
+// crashSeedMarkers are what the fault-linearizability script's one line
+// holds when it reports the running case's seed after the run failed with
+// no case recorded: a test binary that times out or crashes prints no
+// "--- FAIL:" line for the case it was running.
+var crashSeedMarkers = []string{`"$rc"`, `-z "$failed"`, `seed_of[$cur]`}
+
 // seedsJob comments a failed night's seeds and their replay commands on the
 // open failure issue, after failure-issue has opened or updated it.
 const seedsJob = "failure-seeds"
@@ -264,6 +274,10 @@ func evidenceProblems(wf *nightlyWorkflow) []string {
 				for _, p := range replayBoundProblems(st.Run) {
 					problems = append(problems, "job "+name+": "+p)
 				}
+			}
+			if name != seedsJob && runsSuite(st.Run, faultLinearizabilitySuite) &&
+				!runsSuite(st.Run, consensusSuite{markers: crashSeedMarkers, oneLine: true}) {
+				problems = append(problems, "job "+name+": a run that times out or crashes does not report the running case's seed")
 			}
 		}
 		if fuzzes && !uploads {
@@ -506,6 +520,9 @@ func TestConsensusNightly_EvidenceProblemsFire(t *testing.T) {
 		}},
 		{"does not print its seed before it runs", func(wf *nightlyWorkflow) {
 			replaceInRuns(wf, "echo \"==> seed $seed\"", ":")
+		}},
+		{"does not report the running case's seed", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `seed_of[$cur]`, `seed_of[$name]`)
 		}},
 		{"no " + seedsJob + " job", func(wf *nightlyWorkflow) { delete(wf.Jobs, seedsJob) }},
 		{seedsJob + " does not need job failure-issue", func(wf *nightlyWorkflow) {
