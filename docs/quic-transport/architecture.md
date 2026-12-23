@@ -208,6 +208,18 @@ A peer whose leaf also covers the local node's host is refused at connection
 setup: a certificate that can impersonate you is not one you accept from
 someone else.
 
+### Peer verification is a host-supplied hook
+
+A host may supply one peer-verification hook. Over each connection's TLS 1.3
+exporter values, one per direction, each side sends the proof its hook made and
+checks the peer's before any stream carries a Raft message; a peer with no
+proof, a refused proof or a proof made for another connection is refused with
+`ErrPeerVerification` and close code `0xA`. The transport treats the proof as
+bytes and names no algorithm: what a proof attests (a post-quantum signature
+over the value, for instance) is the hook's. Without a hook nothing changes on
+the wire. The contract is in
+[`engineering.md`](engineering.md#peer-verification).
+
 ### Revocation fails closed
 
 CRL files hot-reload on SHA-256 content change, polled every `CheckInterval`
