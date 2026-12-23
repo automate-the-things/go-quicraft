@@ -229,7 +229,8 @@ Per shard, on `config.Config`:
 | Field | Default | Meaning |
 |---|---|---|
 | `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns automatic snapshots off. |
-| `CompactionOverhead` | 5000 | entries kept below the snapshot when the log is compacted |
+| `CompactionOverhead` | 5000 | entries kept below the snapshot when the log is compacted, or fewer when their bytes pass the byte bound (below) |
+| `SnapshotLogBytes` | half `MaxInMemLogSize` | stored log bytes at which a snapshot is asked for, on apply and on every tick. 0 with no shard limit, or `config.NoLimit`, turns it off. |
 | `MaxSnapshotSize` | 4 GiB | measured on the state machine's output after compression and before sealing, not on the framed ciphertext |
 | `SnapshotCompressionType` | `config.NoCompression` | `NoCompression` (0) or `Snappy` (1) |
 
@@ -240,6 +241,27 @@ Per host, on `config.TransportConfig`:
 | `MaxSnapshotReceiveRate` | 256 MiB/s | inbound bandwidth limit |
 | `MaxConcurrentSnapshotReceives` | 4 | concurrent inbound transfers |
 | `MaxSnapshotReceiveMemory` | 1 GiB | total receive buffer pool |
+
+**Snapshots by stored log bytes.** One rule decides when a byte-triggered save
+may be asked, by the shard's trigger or by the host's (half of
+`HostConfig.MaxTotalInMemLogSize`, largest shard first): the shard is running,
+has no snapshot in flight, and is not backing off. Whether anything is applied
+past the last snapshot is not asked: that marker is seeded with the applied
+index on restart, where no snapshot need exist, and moves before compaction,
+which can fail. A save that cannot advance past the recorded snapshot compacts
+against it instead, so a failed removal is retried with nothing applied since.
+The outcome is judged on every exit of the snapshot worker, panic and
+`runtime.Goexit` included: a failed save, or one that leaves the shard at its
+trigger or, when the host asked, the host at its trigger, backs the shard off
+from 1 s, doubling to 1 min.
+
+Compaction keeps `CompactionOverhead` entries, or the newest that fit in the
+byte bound, counted by their real bytes: the smallest of a quarter of
+`MaxInMemLogSize`, half of `SnapshotLogBytes`, and, when the host asked, what
+the shard may keep once the host is down to a quarter of its limit. The
+entries are read only when the shard's stored bytes pass the bound, on the
+snapshot worker; the trigger reads counters only. Compaction never passes the
+index a durable snapshot covers.
 
 With compression and encryption both on, the order is compress, then encrypt.
 The compression an artifact was written with is recorded with it and travels on
