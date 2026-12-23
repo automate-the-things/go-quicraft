@@ -2328,7 +2328,14 @@ export GOWORK=off
 # re-derives the pinned go.mod from main to compare it with the release commit.
 release-contrib-pin = awk -v v="$$REL_VERSION" '$$1 == "require" && $$2 == "github.com/jeremyhahn/go-quicraft" && NF == 3 { $$3 = v; n++ } { print } END { exit n == 1 ? 0 : 1 }'
 
-define release-body
+# release-entry-checks are the read-only checks of the inputs every release
+# target makes first: the version is stated and of the target's form, the
+# branch is main, RELEASE_GIT runs, the allowed-signers file is readable and
+# the release remote resolves. release-main-check fetches $$REL_REMOTE's main
+# into FETCH_HEAD and refuses unless the local main is that same commit,
+# leaving it in $$local_main; it is one shell line, so a recipe line can go on
+# after it.
+define release-entry-checks
 @test -n "$$REL_VERSION" || { echo "ERROR: state the version explicitly: make $$REL_TARGET VERSION=$$REL_FORM (release-versioning.md decides patch/minor/major -- the recipe refuses to guess)"; exit 1; }
 @printf '%s' "$$REL_VERSION" | grep -Eq "$$REL_PATTERN" || { echo "ERROR: VERSION is not of the form $$REL_FORM (no leading zeroes): $$REL_VERSION"; exit 1; }
 @test "$$(git rev-parse --abbrev-ref HEAD)" = main || { echo "ERROR: releases are cut from main; you are on $$(git rev-parse --abbrev-ref HEAD). 'push $$REL_REMOTE HEAD' would publish this branch."; exit 1; }
@@ -2336,6 +2343,30 @@ define release-body
 @test -f "$$REL_SIGNERS" && test -r "$$REL_SIGNERS" || { echo "ERROR: the allowed-signers file $$REL_SIGNERS is missing or unreadable. It is the trust anchor the release is verified against; set RELEASE_ALLOWED_SIGNERS to a git allowed-signers file listing your signing key. Nothing has been written."; exit 1; }
 @test -n "$$REL_REMOTE" || { echo 'ERROR: RELEASE_REMOTE is empty -- set it to the remote the release tag is pushed to'; exit 1; }
 @git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 || { echo "ERROR: no git remote named $$REL_REMOTE. Set RELEASE_REMOTE to the remote the release tag is pushed to; the duplicate-tag check below cannot answer against a remote that does not resolve"; exit 1; }
+endef
+
+release-main-check = git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --no-prune --no-prune-tags "$$REL_REMOTE" refs/heads/main || { echo "ERROR: could not fetch main from $$REL_REMOTE to compare it with the local main. Refusing to continue: an unreachable remote is not a matching main. Nothing has been written."; exit 1; }; \
+local_main="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" && remote_main="$$(git rev-parse --verify -q 'FETCH_HEAD^{commit}')" || { echo "ERROR: could not resolve the local main or the main fetched from $$REL_REMOTE. Nothing has been written."; exit 1; }; \
+test "$$local_main" = "$$remote_main" || { echo "ERROR: the local main $$local_main is not $$REL_REMOTE's main $$remote_main. A release is cut from the main the remote holds, which landed through a PR and passed its CI; publishing a local commit the remote does not hold would put it on main untested. Bring the local main to $$REL_REMOTE's main and run the release again. Nothing has been written."; exit 1; }
+
+# release-preflight runs first in release and release-candidate (#1465), before
+# any gate runs a script from the checkout: release-entry-checks, a clean
+# tree and release-main-check. It records the checked main commit in the git
+# directory (quicraft-release-validated), and release-wire-gate runs its
+# scripts only from a worktree of that recorded commit. A failed check leaves
+# no record. release-body still makes every check itself afterwards, because
+# time passes while the gates run; release-alpha runs no gate and no
+# preflight.
+define release-preflight
+$(release-entry-checks)
+@test -z "$$(git status --porcelain)" || { echo 'ERROR: working tree not clean. The release gates run scripts of the commit being released, so they run only on a clean main that the release remote holds. Nothing has been written.'; exit 1; }
+@validated_file="$$(git rev-parse --git-path quicraft-release-validated)" && rm -f "$$validated_file" || { echo "ERROR: could not clear the record of the checked main commit. Nothing has been written."; exit 1; }; \
+$(release-main-check); \
+printf '%s\n' "$$local_main" > "$$validated_file" || { echo "ERROR: could not record the checked main commit. Nothing has been written."; exit 1; }
+endef
+
+define release-body
+$(release-entry-checks)
 @! git rev-parse -q --verify "refs/tags/$$REL_VERSION" >/dev/null || { echo "ERROR: tag $$REL_VERSION already exists locally"; exit 1; }
 @rc=0; git ls-remote --exit-code --tags "$$REL_REMOTE" "refs/tags/$$REL_VERSION" >/dev/null 2>&1 || rc=$$?; \
 case "$$rc" in \
@@ -2356,9 +2387,7 @@ esac
     *) echo "ERROR: could not reach $$REL_REMOTE to check whether tag $$t exists. Refusing to continue: an unreachable remote is not an absent tag"; exit 1 ;; \
   esac; \
 done
-@git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --no-prune --no-prune-tags "$$REL_REMOTE" refs/heads/main || { echo "ERROR: could not fetch main from $$REL_REMOTE to compare it with the local main. Refusing to continue: an unreachable remote is not a matching main. Nothing has been written."; exit 1; }; \
-local_main="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" && remote_main="$$(git rev-parse --verify -q 'FETCH_HEAD^{commit}')" || { echo "ERROR: could not resolve the local main or the main fetched from $$REL_REMOTE. Nothing has been written."; exit 1; }; \
-test "$$local_main" = "$$remote_main" || { echo "ERROR: the local main $$local_main is not $$REL_REMOTE's main $$remote_main. A release is cut from the main the remote holds, which landed through a PR and passed its CI; publishing a local commit the remote does not hold would put it on main untested. Bring the local main to $$REL_REMOTE's main and run the release again. Nothing has been written."; exit 1; }
+@$(release-main-check)
 @url="$$(git remote get-url "$$REL_REMOTE")" && base="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" || { echo "ERROR: could not resolve $$REL_REMOTE's URL or main before writing anything"; exit 1; }; \
 relgit() { printf '%s\n' "$$REL_GIT $$*"; $$REL_GIT "$$@"; }; \
 if [ -n "$$REL_UPGRADE_GATE" ]; then tested="$$(cat "$$(git rev-parse --git-path quicraft-release-upgrade-tested)" 2>/dev/null)"; test -n "$$tested" && test "$$base" = "$$tested" || { echo "ERROR: main $$base is not the commit the upgrade gate tested ($${tested:-none recorded}). Refusing to publish a commit the upgrade test did not pass on. Nothing has been written."; exit 1; }; fi; \
@@ -2412,7 +2441,10 @@ endef
 # scripts/check-disk-format.sh (the persisted disk layouts, judged for the
 # version being released, $$REL_VERSION) against the newest non-alpha v* tag
 # the release remote $$REL_REMOTE advertises, before release and
-# release-candidate write anything. The disk gate is skipped only in a tree
+# release-candidate write anything. It runs after release-preflight, and only
+# on the clean main commit that release-preflight recorded: both scripts run
+# in a detached temporary git worktree of that commit, never the live
+# checkout, and a trap removes the worktree on every exit. The disk gate is skipped only in a tree
 # holding neither the script nor pkg/proto/testdata/golden/. The remote's v* tags are fetched into
 # refs/release-baseline/ and the baseline is chosen from that namespace only,
 # so a local-only tag (even one sorting higher) is never the baseline, and a
@@ -2429,16 +2461,21 @@ endef
 # baseline. When the release remote advertises no non-alpha v* tag the gate
 # fails closed if the tree holds pkg/proto/testdata/wire_layout.golden (it
 # has a wire layout to protect), and is skipped only when that golden is
-# absent. An empty or unresolved $$REL_REMOTE is left to
-# release-body, which refuses it.
+# absent. An empty or unresolved $$REL_REMOTE is refused by release-preflight
+# before the gate runs.
 release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1; then \
+	validated="$$(cat "$$(git rev-parse --git-path quicraft-release-validated)" 2>/dev/null)"; \
+	test -n "$$validated" && test "$$(git rev-parse --abbrev-ref HEAD)" = main && test "$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" = "$$validated" && test -z "$$(git status --porcelain)" || { echo "ERROR: the wire gate runs only the scripts of the main commit release-preflight checked against $$REL_REMOTE ($${validated:-none recorded}), on a clean main at that commit; main, the branch or the working tree is not that. Nothing has been written."; exit 1; }; \
 	git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --prune --no-prune-tags "$$REL_REMOTE" '+refs/tags/v*:refs/release-baseline/v*' || { echo "ERROR: could not fetch tags from $$REL_REMOTE to choose the wire version baseline. Refusing to continue: an unreachable remote is not an absent baseline. Nothing has been written."; exit 1; }; \
 	tag="$$(git for-each-ref --sort=-v:refname --format='%(refname:lstrip=2)' refs/release-baseline/ | grep -v -- '-alpha$$' | head -n 1)"; \
-	if [ -z "$$tag" ] && [ -e pkg/proto/testdata/wire_layout.golden ]; then echo "ERROR: $$REL_REMOTE advertises no non-alpha v* release tag to use as the wire version baseline, but this tree holds pkg/proto/testdata/wire_layout.golden, so it has a wire layout to protect. Refusing to continue: push the baseline release tag to $$REL_REMOTE first. Nothing has been written."; exit 1; \
+	work="$$(mktemp -d)" || { echo "ERROR: could not make the wire gate's temporary directory. Nothing has been written."; exit 1; }; \
+	trap 'git worktree remove --force "$$work/tree" >/dev/null 2>&1; rm -rf "$$work"' EXIT; \
+	git worktree add -q --detach "$$work/tree" "$$validated" || { echo "ERROR: could not make a worktree of the checked main commit $$validated. Nothing has been written."; exit 1; }; \
+	if [ -z "$$tag" ] && [ -e "$$work/tree/pkg/proto/testdata/wire_layout.golden" ]; then echo "ERROR: $$REL_REMOTE advertises no non-alpha v* release tag to use as the wire version baseline, but this tree holds pkg/proto/testdata/wire_layout.golden, so it has a wire layout to protect. Refusing to continue: push the baseline release tag to $$REL_REMOTE first. Nothing has been written."; exit 1; \
 	elif [ -z "$$tag" ]; then echo "check-wire-version: no non-alpha v* release tag yet; skipping the wire version gate"; \
 	else git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --no-prune --no-prune-tags "$$REL_REMOTE" "refs/tags/$$tag:refs/tags/$$tag" || { echo "ERROR: could not fetch the wire version baseline tag $$tag from $$REL_REMOTE into refs/tags/$$tag (a local tag of that name that differs from the remote's refuses). Nothing has been written."; exit 1; }; \
-	bash scripts/check-wire-version.sh "$$tag" || exit 1; \
-	if [ -e scripts/check-disk-format.sh ] || [ -d pkg/proto/testdata/golden ]; then bash scripts/check-disk-format.sh "$$tag" "$$REL_VERSION" || exit 1; \
+	( cd "$$work/tree" && bash scripts/check-wire-version.sh "$$tag" ) || exit 1; \
+	if [ -e "$$work/tree/scripts/check-disk-format.sh" ] || [ -d "$$work/tree/pkg/proto/testdata/golden" ]; then ( cd "$$work/tree" && bash scripts/check-disk-format.sh "$$tag" "$$REL_VERSION" ) || exit 1; \
 	else echo "check-disk-format: no disk layout fixtures in this tree; skipping the disk format gate"; fi; fi; \
 	fi
 
@@ -2563,6 +2600,7 @@ release: export override REL_TARGET  := release
 release: export override REL_FORM    := vX.Y.Z
 release: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$
 release:
+	$(release-preflight)
 	$(release-wire-gate)
 	$(release-body)
 
@@ -2579,6 +2617,7 @@ release-candidate: export override REL_FORM    := vX.Y.Z-rc.N
 release-candidate: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$$
 release-candidate: export override REL_UPGRADE_GATE := 1
 release-candidate:
+	$(release-preflight)
 	$(release-wire-gate)
 	$(release-upgrade-gate)
 	$(release-body)

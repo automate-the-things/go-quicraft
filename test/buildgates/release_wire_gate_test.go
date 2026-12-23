@@ -53,7 +53,6 @@ func TestReleaseWireGateFetchesItsBaseline(t *testing.T) {
 					f.git("-c", "tag.gpgsign=false", "tag", baseline)
 					f.git("push", "-q", fixtureRemote, "refs/tags/"+baseline)
 					f.git("tag", "-d", baseline)
-					pushed := f.remoteRefs()
 
 					golden := filepath.Join(f.dir, "pkg/proto/testdata/wire_layout.golden")
 					moved := regexp.MustCompile(`(?m)^sha256 .*$`).ReplaceAllString(readFile(t, golden), "sha256 "+strings.Repeat("0", 64))
@@ -65,6 +64,10 @@ func TestReleaseWireGateFetchesItsBaseline(t *testing.T) {
 					for _, key := range sc.pruneTags {
 						f.git("config", key, "true")
 					}
+					// release-preflight refuses a main the remote does not hold
+					// before the gate runs (#1465).
+					f.pushMain()
+					pushed := f.remoteRefs()
 					before := f.version()
 
 					out, err := f.make(tc.target, "VERSION="+tc.version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
@@ -106,8 +109,10 @@ func TestReleaseWireGateFetchesItsBaseline(t *testing.T) {
 				if err == nil {
 					t.Fatalf("%s succeeded against an unreachable remote:\n%s", tc.target, out)
 				}
-				if !strings.Contains(out, "could not fetch tags from "+fixtureRemote) {
-					t.Errorf("%s was not refused by the wire gate's fetch:\n%s", tc.target, out)
+				// release-preflight fetches main first (#1465), so it refuses
+				// before the wire gate's own fetch.
+				if !strings.Contains(out, "could not fetch main from "+fixtureRemote) || !strings.Contains(out, "Nothing has been written") {
+					t.Errorf("%s was not refused by the fetch of the remote's main:\n%s", tc.target, out)
 				}
 				if got := f.version(); got != before {
 					t.Errorf("VERSION = %q after a refused release, want %q", got, before)
@@ -122,6 +127,7 @@ func TestReleaseWireGateFetchesItsBaseline(t *testing.T) {
 				f := newReleaseFixture(t, true)
 				f.signWith(maintainer, key, true, true)
 				signers := writeSigners(t, maintainer+" "+pub)
+				f.pushMain()
 				pushed := f.remoteRefs()
 				before := f.version()
 
@@ -151,6 +157,7 @@ func TestReleaseWireGateFetchesItsBaseline(t *testing.T) {
 				signers := writeSigners(t, maintainer+" "+pub)
 				f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "rm", "-q", "pkg/proto/testdata/wire_layout.golden")
 				f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "drop the wire layout golden")
+				f.pushMain()
 
 				out, _ := f.make(tc.target, "VERSION="+tc.version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
 				if !strings.Contains(out, "skipping the wire version gate") || strings.Contains(out, "advertises no non-alpha v* release tag") {
@@ -172,8 +179,9 @@ func TestReleaseWireGateFetchesItsBaseline(t *testing.T) {
 				f.git("-c", "tag.gpgsign=false", "tag", baseline)
 				f.git("push", "-q", fixtureRemote, "refs/tags/"+baseline)
 				f.git("tag", "-d", baseline)
-				pushed := f.remoteRefs()
 				f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "diverge")
+				f.pushMain()
+				pushed := f.remoteRefs()
 				f.git("-c", "tag.gpgsign=false", "tag", baseline)
 				local := strings.TrimSpace(f.git("rev-parse", "refs/tags/"+baseline))
 				f.git("config", "--add", "remote."+fixtureRemote+".fetch", "+refs/tags/*:refs/tags/*")
