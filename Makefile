@@ -1677,6 +1677,19 @@ deps-check:
 deps-bump:
 	$(GO) run ./scripts/depscheck -go $(GO) -bump $(DEPS_CHECK_MODULES)
 
+.PHONY: licence-check
+# Fail naming the module, version and licence of every resolved dependency of
+# every module here (packages and tests) whose licence, found from the licence
+# file in its source, docs/licence-allowlist does not allow; a module whose
+# dependencies cannot be read fails too. The detector is cyclonedx-gomod,
+# pinned in tools/gotestsum/go.mod. The root and contrib/dragonboat ship; the
+# rest are build and test scope and are checked against the same list.
+LICENCE_CHECK_SHIPPED ?= . contrib/dragonboat
+LICENCE_CHECK_BUILD_TEST ?= test/performance test/performance/dragonboat test/performance/etcd test/performance/quicraft tools/gotestsum
+
+licence-check:
+	@./scripts/licence-check.sh docs/licence-allowlist $(addprefix shipped=,$(LICENCE_CHECK_SHIPPED)) $(addprefix build-test=,$(LICENCE_CHECK_BUILD_TEST))
+
 .PHONY: gosec
 # gosec alone, no network (handbook devops.md §4, §8). CI's lint job runs it
 # on the PR tier and `make security` on the full tier (ci-template v1.30):
