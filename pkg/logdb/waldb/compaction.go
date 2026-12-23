@@ -111,7 +111,6 @@ func (c *compactor) GarbageCollect(liveSegments map[uint64]bool, maxLiveID, maxC
 	return deleted, nil
 }
 
-
 // suffixReplacement records that segment seg replaced a suffix of one
 // replica's log while older segments still held the replaced entries.
 // Replay reads segments in ID order, so the replaced entries stay replaced
@@ -244,7 +243,6 @@ func (s *walShard) settleReplacementsLocked(survivors map[uint64]bool) {
 		s.replaced[key] = kept
 	}
 }
-
 
 // durableSurvivors returns survivors when the pass that filled it completed
 // and its unlinks are durable, and nil otherwise, so an unproven unlink

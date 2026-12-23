@@ -229,7 +229,6 @@ func (idx *index) AllSegmentIDs() map[uint64]bool {
 	return result
 }
 
-
 // replacedSuffix reports what an append whose first index is first would
 // truncate: it appends to dst the IDs of the segments, other than seg, that
 // hold the truncated entries, and returns the highest truncated index (zero
