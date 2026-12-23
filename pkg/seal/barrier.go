@@ -2242,6 +2242,12 @@ func (b *Barrier) decryptLocked(dst, ciphertext []byte, aead cipher.AEAD, alg Sy
 // a blob SetSealedRootKey refuses to load. Call PurgeEpochsBefore with the
 // minimum live epoch to make room.
 //
+// At the largest epoch (math.MaxUint64) Rotate fails closed with an error
+// wrapping ErrInvalidSealedEpoch, changing nothing: there is no next epoch,
+// and no purge can make one. This check runs before the known-epoch check, so
+// a barrier at both limits reports ErrInvalidSealedEpoch, and before the root
+// key is opened, so it is reported even when ctx has already ended.
+//
 // Ordering — derive, persist, commit, then fail-safe tracker reset:
 //
 //  1. Derive the new DEK and AEAD cipher. On a derivation error nothing has
@@ -2325,17 +2331,20 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	if persist == nil {
 		return 0, ErrNoStatePersister
 	}
+	// The maximum epoch has no successor: the next one would be 0, which no
+	// blob may name. Refuse before deriving or persisting anything. This check
+	// comes before the epoch-set limit below: a barrier at the maximum epoch
+	// that also holds MaxKnownEpochs epochs must report the error no purge can
+	// clear, not ErrKnownEpochsExhausted, which a caller repairs by purging.
+	if b.epoch == math.MaxUint64 {
+		return 0, fmt.Errorf("quicraft/seal: cannot rotate past epoch %d: %w", b.epoch, ErrInvalidSealedEpoch)
+	}
+
 	// One more epoch would persist a blob SetSealedRootKey refuses to load
 	// (ErrTooManyKnownEpochs), leaving a node that cannot start. Refuse
 	// before deriving or persisting anything.
 	if len(b.knownEpochs) >= MaxKnownEpochs {
 		return 0, ErrKnownEpochsExhausted
-	}
-
-	// The maximum epoch has no successor: the next one would be 0, which no
-	// blob may name. Refuse before deriving or persisting anything.
-	if b.epoch == math.MaxUint64 {
-		return 0, fmt.Errorf("quicraft/seal: cannot rotate past epoch %d: %w", b.epoch, ErrInvalidSealedEpoch)
 	}
 
 	oldEpoch := b.epoch
