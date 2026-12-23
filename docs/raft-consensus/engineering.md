@@ -154,7 +154,11 @@ Four roles are defined (`raft.go`, `roleState`):
 passing `msg.Term == 0` straight through would set a candidate's term to 0 and
 clear its vote, after which it would grant votes again in terms it had already
 voted in. That is reachable whenever a follower catching up by snapshot has its
-election timer fire mid-transfer.
+election timer fire mid-transfer. For the same reason a term-less
+`InstallSnapshot` names no leader: it steps the candidate or pre-candidate down
+at its own term with `leaderID = noLeader`, leaving the term and the vote as
+they are. Every other message, and any message that carries a term, steps down
+to `max(msg.Term, r.term)` with `msg.From` as the leader.
 
 ### becomeCandidate
 
@@ -241,8 +245,10 @@ snapshot restore, commit-time config change).
 - **The configuration fold** (`configCurrentForCampaign`): see "Restart and the
   stale configuration tail" below.
 
-Every refusing branch in `startElection` except the unreadable-last-log-term
-check sets `leaderID = noLeader` before returning. `tickFollower` has already
+Every refusing branch in `startElection`, the unreadable-last-log-term check
+included, sets `leaderID = noLeader` before returning. (The `TimeoutNow`
+refusal of an unreadable last log term is not one of them: there the leader is
+live, having just sent the `TimeoutNow`, and stays recorded.) `tickFollower` has already
 zeroed `electionTick` on the way in, so
 leaving `leaderID` set keeps the shared leader-lease test
 (`leaderID != noLeader && electionTick < electionTimeout`) true for most of
@@ -1051,14 +1057,21 @@ Processes `InstallSnapshot` on a follower (Paper Figure 13).
    an `InstallSnapshot` carries no proof either and may REPLACE the entire log
    and rebuild the voting set from a membership the sender chose. The gate has
    to come first rather than only guarding the accepting branches, because the
-   two unconditional writes in step 4 run even on the reject path: without it,
+   writes in step 4 run even on the reject path: without it,
    any authenticated shard member could hold a healthy follower's election
    timer at zero indefinitely, and install itself as that follower's
    `leaderID`, simply by retransmitting one long-obsolete snapshot. Suppressing
    an election is not a lesser power than winning one. The term dimension is
    covered upstream: `step` drops a lower-term `InstallSnapshot` and, for a
    higher term, calls `becomeFollower(msg.Term, msg.From)`.
-4. Reset `electionTick` and record `leaderID = msg.From`.
+4. Reset `electionTick`. Record `leaderID = msg.From` only when the message
+   carries a term. The installs the host injects after receiving a snapshot
+   carry none (message term 0) and are no evidence of who leads the current
+   term: one arriving with no leader known installs the snapshot and answers
+   the sender but leaves `leaderID` unset, and the next `Replicate` or
+   `Heartbeat` of the current term records the leader. With a leader known the
+   gate in step 3 has already established that the sender is that leader, so
+   it stays recorded.
 5. Reject if `ss.Index <= committed` (the snapshot is stale), answering with
    `ReplicateResp{LogIndex: committed}`.
 6. **Term lookup.** If `ss.Index` is in the log but its term cannot be read,

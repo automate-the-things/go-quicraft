@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -36,7 +37,8 @@ import (
 // runs only while this replica leads the shard in that term and the leader
 // has committed an entry of it, so every entry committed in an earlier term
 // is committed here too (its apply may still be in flight). ctx ends with the
-// caller's deadline, or when the host closes; a handler must honour it.
+// caller's deadline (five minutes from the call when the caller gives none),
+// or when the host closes; a handler must honour it.
 //
 // An error is returned to the caller as a *LeaderHandlerError carrying its
 // text. Handlers for different requests run concurrently.
@@ -62,7 +64,7 @@ const (
 	// the shard in the request's term, or left it while waiting to be ready,
 	// or its shard has stopped or failed.
 	leaderExecNotLeader
-	// leaderExecDeposed: the handler ran but leadership or the shard was lost by its return; the reply is withheld.
+	// leaderExecDeposed: the handler ran but leadership or the shard was lost, or the shard paused, by its return; the answer is withheld.
 	leaderExecDeposed
 	// leaderExecNoHandler: refused before execution by the ready leader of
 	// the request's term; no handler registered.
@@ -189,14 +191,20 @@ type leaderExecRouter struct {
 	// every waiting caller.
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	// defaultBound bounds a whole ExecuteOnLeader call whose ctx has no
+	// deadline, as pendingDeadline bounds proposals and reads. A test may
+	// shorten it.
+	defaultBound time.Duration
 }
 
 func newLeaderExecRouter() *leaderExecRouter {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &leaderExecRouter{
-		slots:  make(chan struct{}, leaderExecMaxInflight),
-		ctx:    ctx,
-		cancel: cancel,
+		slots:        make(chan struct{}, leaderExecMaxInflight),
+		ctx:          ctx,
+		cancel:       cancel,
+		defaultBound: defaultPendingRequestTimeout,
 	}
 }
 
@@ -330,7 +338,7 @@ func (h *Host) UnregisterLeaderHandler(shardID uint64) {
 //     lead in that term refuses it without executing it.
 //   - A reply is returned only if this replica has seen no later term than
 //     the one it was executed under, and the executor still led that term,
-//     with the shard loaded, when the handler returned. A reply from a
+//     with the shard loaded and not paused, when the handler returned. A reply from a
 //     deposed leader is rejected and the request is retried on the new
 //     leader, under the new term; so is any refusal or handler failure
 //     answered under a term this replica has seen superseded.
@@ -342,11 +350,14 @@ func (h *Host) UnregisterLeaderHandler(shardID uint64) {
 // It waits, within ctx, for a leader to be known and for leadership to
 // settle. The goroutine that runs OnLeaderUpdated and the other dispatched
 // notifications (see config.EventListener) delivers that change, so do not
-// call it from one of those callbacks; start another goroutine. When ctx ends
-// first it returns a *LeaderUnavailableError whose
+// call it from one of those callbacks; start another goroutine. A ctx without
+// a deadline is bounded to five minutes over the whole call, as a proposal or
+// a read is; a deadline of the caller's own is kept, however long. When ctx or
+// that bound ends first it returns a *LeaderUnavailableError whose
 // cause is ErrNoLeader or ErrLeadershipChanged; when ctx ends while an
 // attempt is in flight to a leader the view still names, ErrTimeout or
-// ErrCanceled. A failing handler is reported as a *LeaderHandlerError, a
+// ErrCanceled. A failing handler, one that returns an error, panics or ends
+// its goroutine with runtime.Goexit, is reported as a *LeaderHandlerError, a
 // leader without a handler as ErrLeaderHandlerNotRegistered, and a leader
 // already executing leaderExecMaxInflight remote requests as ErrBusy, and a
 // leader whose shard is paused or sealed as ErrShardPaused or
@@ -387,6 +398,16 @@ func (h *Host) ExecuteOnLeader(ctx context.Context, shardID uint64, request []by
 	}
 	if limit := effectiveMaxPayload(ns.cfg.MaxProposalPayloadSize, ns.cfg.MaxEntrySize); uint64(len(request)) > limit {
 		return nil, &EntryTooLargeError{Size: uint64(len(request)), MaxSize: limit}
+	}
+	// A ctx without a deadline gets the default bound over the whole call,
+	// waits and retries included; a caller's own deadline is kept as it is.
+	// The bound is a deadline, not the call's lifetime: its context is
+	// released once it has ended, never when the call returns, so an in-process execution the call
+	// abandoned keeps it, as it keeps a caller's own deadline.
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, h.leaderExec.defaultBound)
+		context.AfterFunc(ctx, cancel)
 	}
 	return h.executeOnLeader(ctx, ns, request)
 }
@@ -523,7 +544,7 @@ func (h *Host) executeInProcess(ctx context.Context, ns *nodeState, term uint64,
 	go func() {
 		defer r.local.Done()
 		defer cancel()
-		done <- h.executeLeaderRequest(execCtx, ns, term, request)
+		h.executeLeaderRequest(execCtx, ns, term, request, func(out leaderExecOutcome) { done <- out })
 	}()
 	return h.awaitAttempt(ctx, ns, ns.replicaID, term, done, changed)
 }
@@ -629,7 +650,12 @@ func (h *Host) forwardToLeader(ctx context.Context, ns *nodeState, leaderID, ter
 // A replica refusing for either reason answers as one that does not lead,
 // so a remote caller retries on the leader the others elect; a local caller
 // finds its own replica down and returns ErrStopped or ErrShardFailed.
-func (h *Host) executeLeaderRequest(ctx context.Context, ns *nodeState, term uint64, request []byte) leaderExecOutcome {
+// The outcome goes to deliver, exactly once, even when the handler ends its
+// goroutine with runtime.Goexit; executeLeaderRequest then never returns, so
+// a caller frees what it holds in deferred calls.
+func (h *Host) executeLeaderRequest(ctx context.Context, ns *nodeState, term uint64, request []byte,
+	deliver func(leaderExecOutcome)) {
+
 	// Wait for the term to be ready: a new leader has not yet committed an
 	// entry of its term, so entries an earlier leader committed may not be
 	// known committed here. It does within a heartbeat or two.
@@ -637,16 +663,19 @@ func (h *Host) executeLeaderRequest(ctx context.Context, ns *nodeState, term uin
 		changed := ns.leaderChanged()
 		_, current, isLeader, ready := ns.leaderTermReady()
 		if h.leaderExecShardDown(ns) != nil || !isLeader || current != term || !h.leaderExecRaftLeads(ns, term) {
-			return leaderExecOutcome{status: leaderExecNotLeader}
+			deliver(leaderExecOutcome{status: leaderExecNotLeader})
+			return
 		}
 		// A paused leader's frozen Raft still reports it leads, and the
 		// remote path never passes ExecuteOnLeader's preflight: the
 		// executor refuses as every client entry point does.
 		if ns.paused.Load() {
-			return leaderExecOutcome{status: leaderExecPaused}
+			deliver(leaderExecOutcome{status: leaderExecPaused})
+			return
 		}
 		if ns.barrierSealed() {
-			return leaderExecOutcome{status: leaderExecSealed}
+			deliver(leaderExecOutcome{status: leaderExecSealed})
+			return
 		}
 		if ready {
 			break
@@ -654,7 +683,8 @@ func (h *Host) executeLeaderRequest(ctx context.Context, ns *nodeState, term uin
 		select {
 		case <-changed:
 		case <-ctx.Done():
-			return leaderExecOutcome{status: leaderExecNotLeader}
+			deliver(leaderExecOutcome{status: leaderExecNotLeader})
+			return
 		}
 	}
 	// The request is held to this leader's own payload limit, as a local
@@ -663,20 +693,38 @@ func (h *Host) executeLeaderRequest(ctx context.Context, ns *nodeState, term uin
 	// term: a former leader answers as not leading, so the caller moves on
 	// to the leader that may take the request.
 	if limit := effectiveMaxPayload(ns.cfg.MaxProposalPayloadSize, ns.cfg.MaxEntrySize); uint64(len(request)) > limit {
-		return leaderExecOutcome{status: leaderExecTooLarge, payload: leaderExecSizePayload(uint64(len(request)), limit)}
+		deliver(leaderExecOutcome{status: leaderExecTooLarge, payload: leaderExecSizePayload(uint64(len(request)), limit)})
+		return
 	}
 	// Only the leader of the request's term reports a missing handler: from
 	// any other replica the caller would take the configuration error for
 	// the leader's, and it is permanent.
 	handler, ok := h.leaderExec.handler(ns.shardID)
 	if !ok {
-		return leaderExecOutcome{status: leaderExecNoHandler}
+		deliver(leaderExecOutcome{status: leaderExecNoHandler})
+		return
 	}
 
-	reply, failure, failed, ctxEnded := callLeaderHandler(ctx, handler, term, request)
+	// finish runs once the handler has ended, by returning, panicking or
+	// ending its goroutine; in the last case from a deferred call, so this
+	// function does not resume after the handler.
+	callLeaderHandler(ctx, handler, term, request, func(reply []byte, failure string, failed, ctxEnded bool) {
+		deliver(h.leaderExecAnswer(ns, term, reply, failure, failed, ctxEnded))
+	})
+}
+
+// leaderExecAnswer decides the answer to a request whose handler has ended.
+// A replica that no longer leads the request's term, by its view or its
+// Raft, is deposed: its answer may be stale, so the caller discards it and
+// spends the term. So is a paused leader, read after its Raft since a paused
+// leader's frozen Raft still reports it leads: the pause hands leadership
+// over, and the next leader's answer is the one that counts. It is never
+// leaderExecPaused here, since that status means nothing ran.
+func (h *Host) leaderExecAnswer(ns *nodeState, term uint64, reply []byte, failure string,
+	failed, ctxEnded bool) leaderExecOutcome {
 
 	if _, current, isLeader, _ := ns.leaderTermReady(); h.leaderExecShardDown(ns) != nil ||
-		!isLeader || current != term || !h.leaderExecRaftLeads(ns, term) {
+		!isLeader || current != term || !h.leaderExecRaftLeads(ns, term) || ns.paused.Load() {
 		return leaderExecOutcome{status: leaderExecDeposed}
 	}
 	if failed {
@@ -689,24 +737,40 @@ func (h *Host) executeLeaderRequest(ctx context.Context, ns *nodeState, term uin
 	return leaderExecOutcome{status: leaderExecOK, payload: reply}
 }
 
-// callLeaderHandler runs handler, converting an error or a panic into its
-// text, bounded to leaderExecMaxFailureText. A remote caller's request must
-// not be able to take the leader's process down with it. ctxEnded reports
-// that the error is ctx's own ending, which the handler passed back.
+// callLeaderHandler runs handler and passes its ending to finish exactly
+// once, converting an error, a panic or a runtime.Goexit into its text,
+// bounded to leaderExecMaxFailureText. A remote caller's request must not be
+// able to take the leader's process down with it, nor leave its caller
+// without an answer. ctxEnded reports that the error is ctx's own ending,
+// which the handler passed back. After a Goexit, finish runs from a deferred
+// call and the goroutine exits when it returns: the caller of
+// callLeaderHandler does not resume.
 func callLeaderHandler(ctx context.Context, handler LeaderHandler, term uint64,
-	request []byte) (reply []byte, failure string, failed, ctxEnded bool) {
+	request []byte, finish func(reply []byte, failure string, failed, ctxEnded bool)) {
 
+	returned := false
 	defer func() {
-		if p := recover(); p != nil {
-			reply, failure, failed, ctxEnded = nil, truncateFailure(fmt.Sprintf("panic: %v", p)), true, false
+		if returned {
+			return
 		}
+		// The handler panicked or ended its goroutine with runtime.Goexit.
+		// A Goexit still runs this deferred call, so the answer is given
+		// here; the goroutine then exits.
+		value, _ := supervise.ClassifyExit(recover(), false)
+		failure := fmt.Sprintf("panic: %v", value)
+		if value == supervise.ErrGoexit {
+			failure = "handler ended its goroutine (runtime.Goexit)"
+		}
+		finish(nil, truncateFailure(failure), true, false)
 	}()
 	reply, err := handler(ctx, term, request)
+	returned = true
 	if err != nil {
 		ended := ctx.Err() != nil && errors.Is(err, ctx.Err())
-		return nil, truncateFailure(err.Error()), true, ended
+		finish(nil, truncateFailure(err.Error()), true, ended)
+		return
 	}
-	return reply, "", false, false
+	finish(reply, "", false, false)
 }
 
 func truncateFailure(text string) string {
@@ -759,11 +823,15 @@ func (h *Host) serveLeaderExec(msg *proto.Message) {
 	request := append([]byte(nil), msg.Entries[0].Cmd...)
 	budget := leaderExecBudget(msg.LogIndex)
 	go func() {
+		// Deferred, so a handler that ends the goroutine still frees the
+		// slot and the context; the answer is given before they run.
 		defer r.release()
 		ctx, cancel := context.WithTimeout(r.ctx, budget)
-		out := h.executeLeaderRequest(ctx, ns, term, request)
-		cancel()
-		reply(out)
+		defer cancel()
+		h.executeLeaderRequest(ctx, ns, term, request, func(out leaderExecOutcome) {
+			cancel()
+			reply(out)
+		})
 	}()
 }
 
