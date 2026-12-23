@@ -227,6 +227,11 @@ type NonceTrackerProvider interface {
 // The signature carries no AAD, so a delegated encryptor that implements only
 // this interface cannot authenticate the caller's positional context. Implement
 // AADSymmetricEncrypter as well to declare that capability.
+//
+// A snapshot frame sealed through it may be at most 256 bytes longer than its
+// plaintext chunk: the snapshot reader refuses a longer frame before reading
+// it, so a snapshot save fails with an encrypt error rather than record an
+// artifact that could never be recovered.
 type SymmetricEncrypter interface {
 	// Encrypt returns the ciphertext of plaintext.
 	Encrypt(plaintext []byte) ([]byte, error)

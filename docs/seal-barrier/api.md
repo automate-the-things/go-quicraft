@@ -320,6 +320,12 @@ supplied. An encryptor that cannot bind AAD must implement **only**
 deployment at setup. The declaration is verified behaviourally at `Initialize`
 and `Unseal`.
 
+**A snapshot frame sealed through a delegated encryptor may be at most 256 bytes
+longer than its plaintext chunk.** The snapshot reader refuses a longer frame
+before reading it, so a save whose frame exceeds the limit fails with an encrypt
+error, and publishes and records nothing, instead of recording a snapshot that
+could never be recovered.
+
 ```go
 type AEADProvider interface {
     NewAEAD(alg SymmetricAlgorithm, key []byte) (cipher.AEAD, error)
