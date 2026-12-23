@@ -152,7 +152,7 @@ proposal.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `PerShardMetrics` | `false` | Label the volume-and-latency telemetry with `shard_id`. Off by default: measured, each active shard costs 113 series with it on and 6 with it off. |
+| `PerShardMetrics` | `false` | Label the volume-and-latency telemetry with `shard_id`. Off by default: counted, each started shard costs 116 series with it on and 2 with it off, plus one per drop reason it has seen. |
 
 `MetricsConfig` is passed to `NewPrometheusMetricsCollectorWithConfig`; it is
 not a `HostConfig` field. The mode is reported as

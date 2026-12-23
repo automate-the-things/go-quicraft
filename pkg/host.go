@@ -4933,6 +4933,12 @@ func (h *Host) peerAddressCoveredLocked(addr string) error {
 // is joining an existing cluster. create is the state machine factory.
 // cfg provides per-shard Raft configuration.
 //
+// On a restart the membership comes from what this replica persisted, not
+// from members: from the latest snapshot's record when there is one, else
+// rebuilt from the committed log (its bootstrap membership entry, with the
+// committed config changes above it re-applied). members seeds the shard's
+// configuration only when neither holds one, as on a genuine first start.
+//
 // ShardID and ReplicaID are taken from cfg. Both must be greater than zero.
 //
 // A replica configured as a witness (cfg.IsWitness) or an observer
