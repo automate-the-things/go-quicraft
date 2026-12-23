@@ -573,7 +573,9 @@ reply, err := host.ExecuteOnLeader(ctx, shardID, []byte("renew client-7"))
 ```
 
 `ExampleHost_ExecuteOnLeader` in `pkg/example_multigroup_test.go` registers a
-handler and checks that `ExecuteOnLeader` returns its reply.
+handler and checks that `ExecuteOnLeader` returns its reply. A `ctx` without a
+deadline is bounded to five minutes; pass your own deadline for a longer or
+shorter wait.
 
 You can call it on any replica. A follower forwards the request over the QUIC
 transport, with the same mTLS and sender binding as a forwarded proposal. If
