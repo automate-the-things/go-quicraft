@@ -241,9 +241,9 @@ skip the ReadIndex protocol and return whatever the local replica has applied;
 
 What the tier-0 exclusion costs: a local read waits behind an in-flight apply,
 which during follower catch-up can carry up to 64 MiB of entries
-(`maxEntriesToApplySize`, `pkg/internal/raft/log.go`). `sync.RWMutex` has no
-context-aware acquire, so the read's deadline is not observed while it waits
-for the lock. Go's `RWMutex` also blocks new readers once a writer is queued, so
+(`maxEntriesToApplySize`, `pkg/internal/raft/log.go`). The read waits for the
+lock with its context, so it returns when the read's deadline passes rather
+than holding the caller until the apply ends. Go's `RWMutex` also blocks new readers once a writer is queued, so
 one apply behind a slow read stalls every later read on the shard. An
 implementation that needs reads during writes belongs on the concurrent tier;
 there, neither wait applies.
