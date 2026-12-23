@@ -990,7 +990,6 @@ func (s *transportSender) safeNotifySnapshotRejected(shardID, from, to, transfer
 	s.notifySnapshotStatus(shardID, from, to, transferSeq, true)
 }
 
-
 // snapshotStreamKey names the target of a snapshot transfer.
 type snapshotStreamKey struct {
 	shardID uint64
