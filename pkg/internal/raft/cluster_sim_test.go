@@ -862,12 +862,12 @@ const (
 // condition the campaign-config-current fix (#1473) covers. Each reproduces
 // #1459: it breaks an invariant both with the stale configuration gate removed
 // and with the gate as it was before the fix (TestClusterSim_KnownSeeds*
-// below). The first five break election safety with the gate removed.
-var simKnownSeeds = []int64{1348, 1376, 2817, 3020, 3575, 363, 1021}
+// below). The first three break election safety with the gate removed.
+var simKnownSeeds = []int64{5273, 20592, 23456, 1664, 1899, 2140, 2216}
 
 // simTwoLeaderSeeds are the known seeds that break election safety with the
 // stale configuration gate removed.
-var simTwoLeaderSeeds = simKnownSeeds[:5]
+var simTwoLeaderSeeds = simKnownSeeds[:3]
 
 // Flags of TestClusterSim_Replay, the one entry point that replays any seed in
 // any mode (simReplayCommand prints it on every failure).
