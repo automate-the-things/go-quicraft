@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"runtime"
 	"slices"
 	"strings"
@@ -4035,6 +4036,125 @@ func TestNetFaultSnapshotReception_HandlerSpansRejoin(t *testing.T) {
 				t.Fatalf("SnapshotLeaks = %v for a stream finished before the cut", leaks)
 			}
 		})
+	}
+}
+
+// TestNetFaultSnapshotReception_RejoinDuringRateLimitSleep pins that a stream
+// whose final chunk arrives while a cut stands is judged received then, even
+// when the rejoin lands during that chunk's rate-limit sleep: the reception is
+// reported once the final chunk is validated, before the sleep. The stream
+// did not finish before the cut, so the leak check names it.
+func TestNetFaultSnapshotReception_RejoinDuringRateLimitSleep(t *testing.T) {
+	if !netFaultEnabled {
+		t.Skip("snapshot streams carry identities only in a quicraft_netfault build")
+	}
+	t.Cleanup(netfault.Heal)
+	const replica = 2
+	stream, ok := netfault.SnapshotStarted(1, replica)
+	if !ok {
+		t.Fatal("a stream on an uncut link was refused")
+	}
+	cut := netfault.IsolateMark(replica)
+
+	chunk := proto.SnapshotChunk{
+		BinVer:       proto.WireVersion,
+		ShardID:      1,
+		ReplicaID:    replica,
+		From:         1,
+		Index:        50,
+		Term:         3,
+		ChunkCount:   1,
+		ChunkSize:    5,
+		Data:         []byte("hello"),
+		DeploymentID: 42,
+	}
+	payload := make([]byte, chunk.Size())
+	n, err := chunk.MarshalTo(payload)
+	if err != nil {
+		t.Fatalf("chunk MarshalTo failed: %v", err)
+	}
+	frame, _ := netFaultStampChunk(payload[:n], stream)
+	var buf bytes.Buffer
+	if err := WriteFrame(&buf, frame, FlagNone); err != nil {
+		t.Fatalf("WriteFrame failed: %v", err)
+	}
+	// The final chunk's rate-limit sleep lasts about two seconds.
+	const sleep = 2 * time.Second
+	bytesPerSec := int64(len(frame)) * int64(time.Second) / int64(sleep)
+	if got := rateLimitChunkSleep(uint32(len(frame)), bytesPerSec); got < sleep {
+		t.Fatalf("rate-limit sleep = %v, want at least %v", got, sleep)
+	}
+	handler := &spanningSnapshotHandler{
+		testHandler: newTestHandler(),
+		entered:     make(chan struct{}, 1),
+		release:     make(chan struct{}),
+	}
+	sr := newSnapshotReceiver(4, 1<<30, bytesPerSec, 42, handler)
+
+	received := make(chan struct{}, 1)
+	signal := func() {
+		select {
+		case received <- struct{}{}:
+		default:
+		}
+	}
+	netFaultSnapshotReceiving.Store(&signal)
+	defer netFaultSnapshotReceiving.Store(nil)
+
+	reached := make(chan struct{})
+	reader := &testChunkReader{data: buf.Bytes(), mark: buf.Len(), reached: reached}
+	hdr := &SnapshotHeader{ShardID: 1, ReplicaID: replica, Index: 50, Term: 3, ChunkCount: 1, From: 1}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sr.receiveChunks(reader, hdr, "", PeerAuth{}, make(chan struct{}))
+	}()
+	var releaseOnce sync.Once
+	releaseHandler := func() { releaseOnce.Do(func() { close(handler.release) }) }
+	defer func() {
+		releaseHandler()
+		<-done
+	}()
+
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the receiver never read the final chunk")
+	}
+	// The hook signals before the reception is recorded: wait for the
+	// record too, inside the rate-limit sleep, so the rejoin cannot land
+	// between the signal and the record.
+	recordedBy := time.Now().Add(sleep / 2)
+	select {
+	case <-received:
+	case <-time.After(time.Until(recordedBy)):
+		t.Fatal("the reception was not reported before the final chunk's rate-limit sleep")
+	}
+	for !slices.Contains(netfault.SnapshotReceptions(replica, cut, math.MaxUint64), stream) {
+		if time.Now().After(recordedBy) {
+			t.Fatal("the reception was not recorded before the final chunk's rate-limit sleep ended")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	rejoin := netfault.RejoinMark(replica)
+	select {
+	case <-handler.entered:
+		t.Fatal("the handler ran before the rejoin: the rejoin did not land during the rate-limit sleep")
+	default:
+	}
+	select {
+	case <-handler.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handler was never entered after the rate-limit sleep")
+	}
+	releaseHandler()
+	<-done
+
+	if in := netfault.SnapshotReceptions(replica, cut, rejoin); !slices.Equal(in, []uint64{stream}) {
+		t.Fatalf("SnapshotReceptions = %v, want stream %d received during the cut", in, stream)
+	}
+	if leaks := netfault.SnapshotLeaks(replica, cut, rejoin); !slices.Equal(leaks, []uint64{stream}) {
+		t.Fatalf("SnapshotLeaks = %v, want stream %d, which had not finished before the cut", leaks, stream)
 	}
 }
 

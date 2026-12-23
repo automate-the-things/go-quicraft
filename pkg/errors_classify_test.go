@@ -155,6 +155,9 @@ func sentinelTable() []sentinelClassification {
 		// operator supplies different material.
 		{"ErrMTLSReload", ErrMTLSReload, false},
 		{"ErrNodeIdentityChanged", ErrNodeIdentityChanged, false},
+		{"ErrNilPeerVerifier", ErrNilPeerVerifier, false},
+		{"ErrPeerVerifierWithoutTransport", ErrPeerVerifierWithoutTransport, false},
+		{"ErrPeerVerification", ErrPeerVerification, false},
 		{"ErrIncompleteMTLSConfig", ErrIncompleteMTLSConfig, false},
 		{"ErrInvalidCACert", ErrInvalidCACert, false},
 		{"ErrNoLocalCertificate", ErrNoLocalCertificate, false},

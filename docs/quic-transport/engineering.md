@@ -43,7 +43,7 @@ The transport is implemented in `pkg/internal/transport/` as a concrete
 `QUICTransport` type. There is no `Transport` interface: the engine holds
 `*QUICTransport` directly, because there is one implementation and the send path
 is hot. The underlying QUIC library is
-[quic-go](https://github.com/quic-go/quic-go) v0.65.0 (see `go.mod`).
+[quic-go](https://github.com/quic-go/quic-go) v0.66.0 (see `go.mod`).
 v0.60.0 is a hard floor, not merely the current requirement: below it, packet
 protection is built with the general `cipher.NewGCM` and a process panics under
 `GODEBUG=fips140=only`. See
@@ -58,8 +58,11 @@ Source files:
 | `recv.go`             | Accept loop, stream dispatch, message-frame decode, peer identity |
 | `heartbeat.go`        | Pre-serialized heartbeat fast path                          |
 | `frame.go`            | Frame wire format, send-side framing admission (`sendableGroup`) |
-| `flags.go`            | `FlagSnapshot`, the one frame flag defined outside `frame.go` |
+| `flags.go`            | `FlagSnapshot` and `FlagPeerProof`, the frame flags defined outside `frame.go` |
+| `peerproof.go`        | Peer verification: the two TLS exporter values of a connection, the peer-proof frame and its reader |
 | `tls.go`              | mTLS config builder (`buildMTLSTLS`), CA bundle parsing, revocation callback |
+| `tls_reload.go`       | In-place swap of the certificate, key and CA pool            |
+| `tls_curves_fips.go` / `tls_curves_nofips.go` | The key-exchange groups of a `-tags fips` build and of a standard build |
 | `revocation/`         | CRL/OCSP checker with hot reload and negative caching       |
 | `config.go`           | Internal `Config`, defaults, validation, metric label sets  |
 | `handler.go`          | `MessageHandler` and `PeerAuth`                             |
@@ -67,6 +70,8 @@ Source files:
 | `snapshot_recv.go`    | Snapshot receiver: concurrency, memory, rate and liveness bounds |
 | `shutdown_tracker.go` | Lock-free in-flight counter that can reject new work atomically |
 | `errors.go`           | Typed transport errors and QUIC application error codes     |
+| `events.go`           | Runs event callbacks isolated from the transport's own goroutines |
+| `sockopt_unix.go` / `sockopt_windows.go` | Listener socket buffer sizes per platform |
 | `netfault_on.go` / `netfault_off.go` | Build-tagged (`quicraft_netfault`) partition injector; compiled away in normal builds |
 
 ## Connection management
@@ -253,12 +258,61 @@ the code stays distinct per verdict because that is the protocol contract.
 | `0x7` | `QUICErrInboundIdle` | Reclaimed after `inboundIdleRetention` with no frames |
 | `0x8` | `QUICErrPeerRemoved` | A committed membership change removed this peer |
 | `0x9` | `QUICErrDialIdentity` | The peer did not present the identity bound to the destination: a fresh dial that failed the pin, or a pooled connection whose peer is no longer bound at the address (`replaceUnboundPeer`) |
+| `0xA` | `QUICErrPeerProof` | The peer-verification exchange refused the peer: no proof, a proof the hook refused, a late frame, or a connection that used 0-RTT (see [Peer verification](#peer-verification)) |
 
 Stream-level codes: `QUICStreamErrReceiverGone` (`0x1`) means this receiver has
 abandoned the stream, `QUICStreamErrShutdown` (`0x2`) cancels a snapshot write
 during shutdown, and `QUICStreamErrFrameRejected` (`0x3`) means the frame was
 unacceptable but the connection is fine; see
 [Failed write handling](#stream-pool-and-heartbeat-streams).
+
+### Peer verification
+
+With `Config.PeerVerifier` set (the host's `WithPeerVerifier`), every
+connection runs one exchange, in both directions, after the TLS 1.3 handshake
+and before any stream carries a Raft message (`peerproof.go`). Without it the
+transport sends and reads nothing new, and a proof frame from a peer is an
+unknown flag.
+
+- **Two values per connection.** Each end reads two 32-byte TLS exporter
+  values with an empty context: `EXPERIMENTAL quicraft peer proof v1 dialer`
+  and `... v1 acceptor`. The dialer proves over the first and the acceptor
+  verifies with it; the acceptor proves over the second. A proof returned to
+  its maker, or replayed from another connection, is checked against another
+  value and fails.
+- **The order.** The dialer calls `Prove`, opens the connection's first stream
+  and writes one proof frame (see [Frame flags](#frame-flags)). The acceptor
+  reads it and calls `Verify` with the peer's verified chain, leaf first, and
+  only then `Prove`, so a refused peer costs it no proof. The dialer reads the
+  acceptor's frame and calls `Verify`.
+- **Dial side.** `dialAndPool` runs it after the identity check and before the
+  connection enters the pool or the heartbeat stream is opened, under the
+  dial's own `DialTimeout` context. A refusal returns a `DialError` wrapping the
+  `*PeerVerificationError` and is remembered for `dialRefusalCooldown`, like an
+  identity refusal, so a send does not dial and prove again at once.
+- **Accept side.** `handleConnection` runs it on the connection's own
+  goroutine, never on the accept loop, bounded by `DialTimeout`, before the
+  stream loop: no stream reaches `handleStream` before the peer has passed. A
+  first stream that holds anything but a proof frame, a frame that does not
+  arrive in time, or a connection that used 0-RTT is refused.
+- **Bounds.** Every `Prove` and `Verify` call runs under the exchange's
+  context; a hook that does not return is left on its own goroutine and the
+  peer is refused (`PeerVerificationTimedOut`).
+- **Refusals.** The connection is closed with `QUICErrPeerProof` (`0xA`) and
+  the redacted reason phrase. Locally the refusal is a `*PeerVerificationError`
+  (`ErrPeerVerification`): the remote address, inbound or outbound, the reason
+  and the cause, the hook's error included. Each refusal is counted
+  (`PeerRefusals`), logged at the sampled rate of a protocol violation,
+  handed to `Config.OnPeerRefused(remote, err)` and delivered to
+  `EventListener.OnPeerVerificationFailed`: an inbound refusal from the
+  accept side, a refused dial with its connection report, before
+  `OnConnectionFailed`.
+- **Mixed pairs.** A node with a hook and a node without refuse each other in
+  both directions, so a running cluster cannot be converted by rolling restart
+  without the two groups parting.
+- **Checked once.** A proof is not checked again during a connection's life.
+  `ReloadMTLS` leaves live connections alone; a connection made after it runs
+  the exchange under the new session.
 
 ### Rolling restart detection
 
@@ -471,7 +525,8 @@ Key properties:
   `TransportConfig.DisableCompression` turns it off entirely.
 - **Heartbeat fast path.** A heartbeat-only batch uses `sendHeartbeatBatch`,
   which writes through a `MessageBatch` header prefix pre-serialized once in
-  `Start` (`BinVer`, `DeploymentID`, `SourceEpoch`, `SourceAddress`), computes
+  `Start` (`BinVer`, `DeploymentID`, `SourceEpoch`, `MaxBinVer`,
+  `SourceAddress`), computes
   the frame size from the constant `proto.HeartbeatMessageSize` (100 bytes), and
   skips compression. The wire result is an ordinary `FlagNone` frame.
 - **Write deadline.** `sendWriteDeadline` is 2 s, kept short so a peer restart is
@@ -851,9 +906,7 @@ can reserve under the two reservations above, 128 MB at today's constants. The
 default is `config.DefaultMessageReceiveBudgetFrames` (4) of those, 512 MB, and
 `Validate` rejects a budget below one with `*MaxMessageReceiveMemoryTooSmallError`.
 Because the default and the receive path both build on `proto.DecodeCharge`, a
-change to the frame size or the decode factor moves both together. A fixed
-256 MB held two maximum-size frames, and the wire-byte per-peer cap let one
-peer hold both.
+change to the frame size or the decode factor moves both together.
 
 The sub-budget is keyed on the peer's authenticated node identity, not on
 `*quic.Conn`. A per-connection key bounds nothing: `MaxConnectionsPerIP` is 16,
@@ -1051,24 +1104,24 @@ Every message and snapshot chunk is wrapped in an 8-byte binary frame header:
 | Field   | Offset | Size   | Value                             |
 |---------|--------|--------|-----------------------------------|
 | Magic   | 0      | 2      | `0x51 0x43` ("QC" for QuicRaft)   |
-| Version | 2      | 1      | `0x01` exactly (`transport.WireVersion`) |
+| Version | 2      | 1      | `0x01` (`transport.WireVersion`)  |
 | Flags   | 3      | 1      | Bitfield (see below)              |
 | Length  | 4      | 4      | uint32 big-endian, max 16 MB      |
 
 Maximum frame payload: `MaxFrameSize = 16 * 1024 * 1024` (16 MB).
 
-**Version validation:** the byte is gated on **exact equality** with
-`transport.WireVersion` -- any other value, 0x00 and 0xFF alike, returns
-`ErrUnsupportedVersion`. Rejecting 0x00 keeps an uninitialized buffer from
-being read as a valid frame; rejecting everything above keeps a peer built from
-another commit from being misparsed rather than refused. There is no accepted
-range, because there is no version other than 1 to accept.
+**Version validation:** `ValidateFrameHeaderWindow` accepts the closed set
+`{transport.WireVersion, transport.PreviousWireVersion}`, both `0x01` today.
+Any other value, 0x00 and 0xFF alike, returns a `*FrameVersionError` naming the
+version found and the two accepted; it matches `ErrUnsupportedVersion` under
+`errors.Is`. Rejecting 0x00 keeps an uninitialized buffer from being read as a
+valid frame. The gate is a set and not a range, so it does not widen when the
+constant moves.
 
-`transport.WireVersion`, like every format version in this repository, is
-pinned at 1 until the first production release. A frame layout change before
-then is made in place and every peer is rebuilt, so the byte does not move for
-it, and two builds from different commits can disagree on layout while both
-stamp `0x01`. See [Compatibility](../compatibility/architecture.md).
+A release that changes the frame layout moves `transport.WireVersion` and sets
+`PreviousWireVersion` to the value it replaced. Two builds from different
+unreleased commits can still disagree on layout while both stamp `0x01`. See
+[format versioning](../compatibility/architecture.md#format-versioning).
 
 **Decompression limit:** Payloads are decompressed only if the decompressed
 size is within `MaxDecompressedSize`, which is PINNED to `MaxFrameSize` (16 MB)
@@ -1094,7 +1147,8 @@ const (
 
 // flags.go
 const (
-    FlagSnapshot FrameFlags = 0x02  // opens a snapshot stream
+    FlagSnapshot  FrameFlags = 0x02  // opens a snapshot stream
+    FlagPeerProof FrameFlags = 0x04  // the one peer-proof frame (peerproof.go)
 )
 ```
 
@@ -1107,6 +1161,41 @@ carrying the `SnapshotHeader`. It is what routes the stream to
 with `FlagNone`: both `SendSnapshot` and `SendSnapshotStreaming` call
 `WriteFrame(stream, chunkBuf[:chunkN], FlagNone)`.
 
+`FlagPeerProof` marks the one peer-proof frame of the peer-verification
+exchange (SPEC row `peer-verification-hook`, plan `docs/plans/1712.md`), sent
+first on a connection's first stream when the host supplies a hook. It is set
+alone. Only `readPeerProofFrame` accepts it; `ValidateFrameHeaderWindow` keeps
+refusing it with `ErrUnknownFrameFlags`, so a proof frame never reaches the
+message or snapshot handlers, and a node without a hook refuses a peer that
+sends one.
+
+The peer-proof frame is the 8-byte header (magic, a frame version the window
+accepts, `FlagPeerProof`, big-endian length) and a payload of one proof-version
+byte, `PeerProofVersion` (`0x01`), followed by the proof: 1 to
+`MaxPeerProofSize` (65,535) bytes the transport never reads. The reader checks
+the length before it reads the payload, refuses a proof version it does not
+know (`errPeerProofVersion`), a longer proof (`errPeerProofTooLarge`) and a
+frame with no proof or any other flags (`errPeerProofMissing`). The writer
+refuses an empty or oversized proof and writes nothing.
+
+Each end proves over, and checks with, a 32-byte TLS 1.3 exporter value
+(RFC 8446 section 7.5) read with an empty context and one of two fixed,
+private-use labels (RFC 5705 section 4):
+
+| Label | Proved over by | Checked with by |
+|---|---|---|
+| `EXPERIMENTAL quicraft peer proof v1 dialer` (`PeerProofDialerLabel`) | the dialer | the acceptor |
+| `EXPERIMENTAL quicraft peer proof v1 acceptor` (`PeerProofAcceptorLabel`) | the acceptor | the dialer |
+
+Both ends of one connection read the same two values, and another connection
+reads others, because an exporter value depends on the whole handshake
+(`TestPeerProof_ExporterValuesAgreeOnBothEnds`). A proof sent back to its maker
+is checked against the other value; a proof from another connection is checked
+against another handshake's value. The frame is no part of `MessageBatch` or
+`SnapshotChunk`, so it never moves `WireVersion`: a change to the frame or to a
+label is a new `PeerProofVersion`. `TestGolden_PeerProofFrame` and
+`TestPeerProof_LabelsPinned` pin both.
+
 ### Payload layouts
 
 The frame payload is a `proto.MessageBatch` (or, on a snapshot stream, a
@@ -1115,8 +1204,9 @@ bounds and version gates are specified once, in
 [`../wire-protocol/engineering.md`](../wire-protocol/engineering.md). The facts
 this layer depends on:
 
-- `MessageBatch.BinVer` must equal `proto.WireVersion` exactly, and
-  `DeploymentID` must equal this host's; a mismatch drops the whole batch.
+- `MessageBatch.BinVer` must be in this host's wire window,
+  `{proto.WireVersion, proto.PreviousWireVersion}`, and `DeploymentID` must
+  equal this host's; a mismatch drops the whole batch.
 - `SourceAddress` and `SourceEpoch` are in-band and unauthenticated by mTLS;
   see [Per-node SANs](#per-node-sans-are-a-hard-deployment-precondition).
 - A decoded `Entry.Cmd` aliases the receive buffer until the transport detaches
@@ -1450,6 +1540,7 @@ change.
 | `CompareAndRegister`  | `CompareAndSwap`: restore a prior mapping on rollback   |
 | `AddressInUse`        | Whether *any* shard still resolves a replica to an address |
 | `ReplicasAt`          | Every `(shardID, replicaID)` currently routed to an address |
+| `Addresses`           | Every distinct registered address; a certificate reload checks SAN exclusivity against each |
 | `Count`               | Number of registered nodes                              |
 
 The compare-and-swap variants are not conveniences. A sender the committed
@@ -1570,7 +1661,7 @@ Targets: `make test-transport`, `make bench-transport`, `make ci-fuzz-seeds`,
 | Layer | What it covers |
 |---|---|
 | **Unit** (`pkg/internal/transport/*_test.go`) | frame encode/decode, the stream pool, connection admission and per-IP limits, the mTLS config builder, node-identity derivation, the revocation checker's CRL reload and OCSP cache |
-| **Fuzz** (build tag `quicraft_fuzz`) | `FuzzFrameHeaderRoundTrip`, `FuzzFrameHeaderUnmarshalCrash`, `FuzzFrameWithPayload`, `FuzzMessageFrameDecode`, `FuzzHeartbeatDetection`: frame-header and payload decoding against arbitrary bytes. The transport is the one place in the repository where the input is genuinely adversarial. `make ci-fuzz-seeds` replays the seed corpora; `make ci-fuzz-mutation` runs a bounded mutation pass per target. |
+| **Fuzz** (build tag `quicraft_fuzz`) | `FuzzFrameHeaderRoundTrip`, `FuzzFrameHeaderUnmarshalCrash`, `FuzzFrameWithPayload`, `FuzzMessageFrameDecode`, `FuzzHeartbeatDetection`, `FuzzSnapshotHeaderRoundTrip`, `FuzzSnapshotHeaderUnmarshalCrash`, `FuzzSnapshotChunkRoundTrip`, `FuzzSnapshotChunkStreamCrash`, and `FuzzParseCRLs` in `revocation/`: frame, snapshot-stream, payload and CRL decoding against arbitrary bytes. The transport is the one place in the repository where the input is genuinely adversarial. `make ci-fuzz-seeds` replays the seed corpora; `make ci-fuzz-mutation` runs a bounded mutation pass per target. |
 | **Integration** (`test/integration`) | real QUIC connections between real hosts, with real certificates (one leaf per host from a per-cluster CA, `test/testpki`) |
 | **Fault injection** (`test/netfault`, `make ci-netfault`) | directed partitions between live replicas, run over the `test/integration/e2e` and `test/integration/host` suites with the `quicraft_netfault` build tag. It exercises what a process kill cannot: a live leader deposed by a quorum it can no longer reach. |
 
@@ -1585,8 +1676,9 @@ are about.
 **Fixtures**: certificates are generated per test run rather than checked in. A
 checked-in key is a real key.
 
-**Coverage**: the repository floor is `COVER_MIN = 91`, applied to the module total (`make coverage`) and to every
-package under `pkg/` (`make coverage-packages`).
+**Coverage**: the repository floor is `COVER_MIN = 91`, applied to the module
+total (`make coverage`) and to every package under `pkg/`
+(`make coverage-packages`).
 
 ## Observability
 
@@ -1633,6 +1725,6 @@ address, both of which are already public.
 - [Raft Protocol](../raft-consensus/engineering.md) -- snapshot state machine, `SnapshotStatus` sequencing, replication
 - [Engine Pipeline](../raft-consensus/engineering.md) -- step workers, ready loop, LogReader buffer ownership
 - [Encryption](../seal-barrier/architecture.md) -- barrier epochs, at-rest snapshot and WAL sealing
-- [Compatibility](../compatibility/architecture.md) -- wire-version pinning, node identities
+- [Compatibility](../compatibility/architecture.md) -- format versioning, node identities
 - [Session Deduplication](../client-sessions/engineering.md) -- Entry session fields and at-most-once delivery
 - [Deployment](../multi-group-host/user.md) -- certificate issuance, per-node SAN requirements

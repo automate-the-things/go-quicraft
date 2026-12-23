@@ -1,6 +1,6 @@
 # Memory enclave: architecture
 
-> **Status: NORMATIVE** · Scope: go-quicraft's use of go-enclave protected memory · Last verified: 2026-11-12
+> **Status: NORMATIVE** · Scope: go-quicraft's use of go-enclave protected memory · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -8,9 +8,9 @@
 Every key this library handles (the barrier root key, each epoch DEK, the
 passphrase held by `SoftwareStrategy`, the credential a caller unseals with)
 would otherwise live in ordinary Go heap memory. Heap memory is swappable,
-appears in core dumps, is copied by the garbage collector and is never zeroed on
-release. A `[]byte` holding a 32-byte AES key leaves an unbounded number of
-copies at unpredictable addresses for the rest of the process's life.
+appears in core dumps and is not zeroed on release: the bytes stay until the
+allocator reuses the memory. Every conversion, append or by-value copy of a
+`[]byte` that holds a 32-byte AES key adds another such copy.
 
 ## The shape: this repository owns none of it
 
@@ -27,7 +27,7 @@ in the dependency graph. go-quicraft consumes two types:
 
 A `ByteAccess` keeps plaintext locked for its whole lifetime: unswappable and
 undumpable, but present. A `Sealed` keeps ciphertext, so between `Open`s
-the material is not readable at all. Material in continuous use goes in the
+it holds no plaintext. Material in continuous use goes in the
 first; material consulted occasionally and held for a long time goes in the
 second. That is why every long-lived key in this repository is a
 `Sealed` and every working copy is a `ByteAccess`.
@@ -44,26 +44,30 @@ enclave.NewSealed(ctx, key []byte)   key []byte is WIPED by the constructor
   WIPES ciphertext                    WIPES + unmaps
 ```
 
-Material this repository generates never takes that path. It is produced
-directly into locked pages with `NewMemorySized`, filled inside a borrow
-and frozen (see "Fill, freeze, hand over").
+The root key `Barrier.Initialize` generates does not start on the heap: it is
+produced in locked pages from `NewMemorySized`. Two keys do pass through an
+ordinary heap buffer that is wiped after use: an epoch DEK, which HKDF returns
+in a slice that `NewSealed` consumes, and the root key in `Barrier.Unseal`,
+which the strategy's `UnsealRootKey` returns in a slice that is moved into
+locked memory.
 
 ## Where the two types are used
 
 | Site | Type | Why |
 |---|---|---|
 | `Barrier.rootKey` | `Sealed` | opened on rotation, export, unseal and MAC restamp, not per frame |
-| `Barrier.currentDEK`, `Barrier.deks[epoch]` | `Sealed` | never opened; kept so a DEK can be re-derived |
+| `Barrier.currentDEK`, `Barrier.deks[epoch]` | `Sealed` | never opened; encryption and decryption use the epoch's cached cipher |
 | `SoftwareStrategy.passphrase` | `Sealed` | read once per seal or unseal, held for the life of the strategy |
 | `seal.Credentials.Secret` | `Sealed` | the caller's passphrase, protected at the API boundary |
-| the root key inside `Initialize`/`Unseal` | `ByteAccess` | live for the whole body, in continuous use |
-| `UnsealRootKeyProtected`'s result | `ByteAccess` | the AEAD decrypts straight into it |
+| the root key inside `Initialize`/`Unseal` | `ByteAccess` | live for the whole body, in continuous use; `Unseal` fills it from the heap buffer the strategy returned |
+| `UnsealRootKeyProtected`'s result | `ByteAccess` | the AEAD decrypts straight into it; `Barrier.Unseal` does not call it |
 | `Barrier.RootKeyProtected`'s result | `ByteAccess` | opened from the sealed root key; go-enclave returns it frozen |
 | a `ProtectedShare`'s value, a reconstructed secret | `ByteAccess` | read in place, frozen, caller-destroyed |
 
 `Barrier.Encrypt` and `Barrier.Decrypt` open nothing. They run off a
 `cipher.AEAD` cached per epoch in `Barrier.ciphers`, so protected memory is not
-on the per-frame path.
+on the per-frame path. `Barrier.RootKey` returns the root key as an ordinary
+heap slice the caller must wipe; `Barrier.RootKeyProtected` does not.
 
 ## "Enclave" is not a hardware enclave
 
@@ -93,36 +97,41 @@ Guaranteed:
   `SoftwareProvider` in `ModeRootKey`, whose key hierarchy is in-memory. A
   memory disclosure that captures only the envelope yields nothing without that
   hierarchy, which is held in locked memory and dies with the process.
-- Plaintext exposure is bounded to `Open`/`Destroy` windows.
+- The plaintext an `Open` recovers exists only until the caller's `Destroy`.
 - `Destroy` erases on both types: each wipes what it holds before releasing it.
   A `ByteAccess`'s `Destroy` reports a release the kernel refused, or one that ran
   without a wipe because `mprotect` was denied; see "Releases are reported".
 
 Not guaranteed:
 
-- Nothing survives `SIGKILL`, a hypervisor snapshot or a cold-boot attack.
+- No wipe runs when the process is killed with `SIGKILL`, and a hypervisor
+  snapshot or a cold-boot attack reads the memory as it is.
 - Derived copies made by consumers are outside the boundary. A `cipher.AEAD`
   built from an opened key holds that key in its own expanded key schedule, and
-  neither the standard library nor `x/crypto` can wipe it. That is the one
-  un-erasable copy this repository has, and it is why `PurgeEpochsBefore` is a
-  capability revocation rather than crypto-shredding.
-- A `Sealed` open passes its per-value DEK's key schedule through the
-  ordinary heap, as any pure-Go AEAD requires. go-enclave documents that
-  exposure on its internal `withAEAD`; it is an accepted, bounded cost of
-  encrypting at rest in pure Go.
+  neither the standard library nor `x/crypto` can wipe it. An unsealed `Barrier`
+  keeps one such cipher in ordinary memory for every epoch it knows, for as long
+  as it is unsealed, and the bytes remain after `Seal` or `PurgeEpochsBefore`
+  until the memory is reused. That is why `PurgeEpochsBefore` is a capability
+  revocation rather than crypto-shredding.
+- Every `NewSealed` and `Sealed.Open` leaves the expanded AES key schedule of
+  the data key, and of a key that wraps it, on the ordinary heap until the
+  memory is reused. A reader of the process's memory can recover from them the
+  values recently sealed or opened. Only a build for which
+  `enclave.KeyScheduleErasure()` reports true erases them; go-quicraft neither
+  requires nor checks that.
 
 ## Design decisions
 
 ### Fill, freeze, hand over
 
-Material this repository generates is produced into locked pages rather than
-moved into them. `NewMemorySized` returns writable locked memory, the
+Where this repository controls the destination, it produces material in locked
+pages rather than moving it into them. `NewMemorySized` returns writable locked memory, the
 caller fills it inside a borrow, and `Freezer.Freeze` (the capability reached
 with `enclave.As`) mprotects it
 read-only once the material is final. A stray write through a retained slice
 then faults instead of silently corrupting a key.
 
-Three sites use it: the unsealed root key (`UnsealRootKeyProtected`), a Shamir
+Three sites use it: the result of `UnsealRootKeyProtected`, a Shamir
 share value, and a reconstructed secret. The root key `Barrier.RootKeyProtected`
 hands out is frozen too, but not by this repository: `Sealed.Open`
 freezes the enclave it returns and fails the open closed when the kernel refuses
@@ -140,8 +149,8 @@ a term in `splitLockedBytes` and move the `MaxShareSetBytes` boundary.
 
 *Not frozen, deliberately:* the root-key enclave that `Barrier.Initialize` and
 `Barrier.Unseal` hold. Its last act is to be consumed by `enclave.NewSealed`,
-which wipes what it is handed, and a wipe of frozen pages faults the process.
-Freezing there would trade a hypothetical stray-write fault for a certain one.
+which wipes what it is handed and refuses a read-only slice with
+`ErrSealSourceReadOnly`. Freezing there would make every call fail.
 
 ### `Sealed` for anything long-lived, `ByteAccess` for anything in use
 
@@ -187,8 +196,9 @@ rather than of the call site. go-enclave offers no such accessor.
 
 `mlock` works on pages, so the kernel charges a whole page per enclave: a 32-byte
 key costs 4096 bytes on a 4 KiB-page host, and go-enclave's `LockedSize` reports
-the real figure. Guard and canary pages are mapped `PROT_NONE` and never locked,
-so they cost address space and VMAs, not `RLIMIT_MEMLOCK`. Budget in pages, never
+the real figure. The guard pages are mapped `PROT_NONE` and never locked,
+so they cost address space and VMAs, not `RLIMIT_MEMLOCK`; the canary fills the
+rest of the locked page. Budget in pages, never
 in the sizes of the things being protected.
 
 Reaching the ceiling fails exactly the allocation that reached it, with a typed
@@ -201,8 +211,9 @@ multiply out of hand it uses a priced refusal instead: `MaxShareSetBytes` refuse
 an over-budget Shamir split before taking a single page. A consumer that does
 buffer key material before authenticating a peer should admit those allocations
 through an `Allocator` at its own layer, and can extend that budget to share
-material: `SplitProtectedWith`, `CombineProtectedWith`, `NewProtectedShareWith`\nand `UnmarshalShareSetWith` charge every region they lock to
-the `Allocator` the caller passes.
+material: `SplitProtectedWith`, `CombineProtectedWith`, `NewProtectedShareWith`
+and `UnmarshalShareSetWith` charge every region they lock to the `Allocator` the
+caller passes.
 
 This repository never calls `WipeAll`. It is a shutdown sweep for whoever owns
 the process, and a library that called it would destroy enclaves its embedder
@@ -246,7 +257,8 @@ short would only leave encryption refused.
 ### Constructors consume their input
 
 `enclave.NewSealed` and `enclave.NewMemory` wipe their argument on every
-return path, failures included. A caller that hands over key bytes then holds no
+return path, failures included. The one exception is a read-only slice, which
+`NewSealed` refuses with `ErrSealSourceReadOnly`. A caller that hands over key bytes then holds no
 second copy it has to remember to clear, which is the most common way a key
 leaks. `seal.NewCredentials` inherits this: the passphrase a caller supplies is
 gone from the caller's slice by the time the constructor returns.

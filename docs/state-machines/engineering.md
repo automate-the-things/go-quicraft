@@ -1,7 +1,7 @@
 # State Machines — Engineering Contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/sm`, `pkg/sm/kv`,
-> `pkg/internal/rsm` · Last verified: 2026-10-13
+> `pkg/internal/rsm` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 - `github.com/jeremyhahn/go-quicraft/pkg/sm`: the interfaces you implement, the
@@ -173,8 +173,9 @@ index produces the same result whichever term proposed it.
   bootstrap membership entry, the leader's empty no-op entry, session
   register/unregister entries and session duplicates before building the slice.
   Indexes are strictly increasing; gaps are normal.
-- **`Update` may be called more than once per committed batch.** With session
-  expiry enabled the adapter splits the batch at fixed checkpoints (see
+- **`Update` may be called more than once per committed batch.** The adapter
+  splits the batch at the session expiry checkpoints, and before a session
+  entry whose outcome depends on an earlier entry of the same batch (see
   [Apply pipeline](#apply-pipeline)). Each call is all-or-nothing on its own.
 
 ### Buffer ownership of `Cmd`
@@ -241,12 +242,13 @@ skip the ReadIndex protocol and return whatever the local replica has applied;
 
 What the tier-0 exclusion costs: a local read waits behind an in-flight apply,
 which during follower catch-up can carry up to 64 MiB of entries
-(`maxEntriesToApplySize`, `pkg/internal/raft/log.go`). `sync.RWMutex` has no
-context-aware acquire, so the read's deadline is not observed while it waits
-for the lock. Go's `RWMutex` also blocks new readers once a writer is queued, so
-one apply behind a slow read stalls every later read on the shard. An
-implementation that needs reads during writes belongs on the concurrent tier;
-there, neither wait applies.
+(`maxEntriesToApplySize`, `pkg/internal/raft/log.go`). `Lookup` and
+`NALookupBufContext` stop waiting and return `ctx.Err()` when their context is
+done; the wait is not interrupted for a context that cannot be cancelled, or for
+`NALookup` and `GetHash`. `Apply` lets the readers already waiting go first, so
+a continuous stream of applies does not starve reads. A slow `Lookup` in turn
+holds up the next apply. An implementation that needs reads during writes
+belongs on the concurrent tier; there, neither wait applies.
 
 ## Optional interfaces
 
@@ -423,6 +425,7 @@ snapshot coordination.
 | File | Holds |
 |---|---|
 | `pkg/internal/rsm/statemachine.go` | `StateMachine`, `Apply`, `applyBatch`, reads, snapshots, `wrapStateMachine` |
+| `pkg/internal/rsm/read_wait.go` | read waits on `readGuard` that honour a context |
 | `pkg/internal/rsm/adapter.go` | `smWrapper`, the three wrapper types, the optional-interface helpers |
 | `pkg/internal/rsm/errors.go` | sentinel errors |
 
@@ -473,8 +476,9 @@ func NewStateMachine(
 
 The factory runs once and the type switch runs once; every later call is a
 direct method call on the concrete wrapper. The one `Option` is `WithLogger`,
-which sets the logger the adapter reports on; without it, or with `nil`, the
-process `slog` default is used.
+which sets the logger for a session policy mismatch; without it, or with `nil`,
+the process `slog` default is used. The adapter's other messages always go to
+the process `slog` default.
 
 `local` is this node's configuration, used only while the shard has no
 replicated policy (a `join=true` replica that has not yet received the shard's
@@ -536,7 +540,7 @@ failure.
 
 | Lock | Held by | Excludes |
 |---|---|---|
-| `readGuard` (`sync.RWMutex`) | `Apply`: exclusive on tier 0, shared on tiers 1 and 2. Reads and `GetHash`: shared, for the call only. Snapshot capture and recovery: shared. `Close`: exclusive. | `Close` from everything; on tier 0 also reads from `Apply` |
+| `readGuard` (`sync.RWMutex`) | `Apply`: exclusive on tier 0, shared on tiers 1 and 2. Recovery: as `Apply`. Reads and `GetHash`: shared, for the call only. Snapshot capture: shared. `Close`: exclusive, to mark the adapter closed. | `Close` from everything; on tier 0 also reads from `Apply` and recovery |
 | `applyMu` (`sync.Mutex`) | `Apply`, snapshot capture, `RecoverFromSnapshot` | concurrent use of the session table, policy and expiry walk. Reads never take it. |
 | `streamGuard` (`sync.RWMutex`) | snapshot save, capture through stream: shared. `Close`: exclusive, after `readGuard` | `Close` while a snapshot is still streaming, without holding up applies |
 
@@ -557,7 +561,9 @@ engine's apply worker with a pre-sized results slice.
    seeded. The engine's apply worker makes the same check against its own
    counter as an equality; the adapter's is an upper bound because an
    already-applied entry reaching it is the on-disk replay case and is a no-op.
-3. **Policy.** Adopt the shard's replicated session policy.
+3. **Policy.** Adopt the shard's replicated session policy, or return
+   `ErrSessionPolicyMismatch` when it differs from this node's configuration;
+   the shard fails.
 4. **Segmentation.** With expiry disabled (`ExpiryEntries == 0`) the whole batch
    goes through `applyBatch` once. Otherwise expiry runs only at multiples of
    the expiry threshold, and the batch is split at those checkpoints:
@@ -584,16 +590,19 @@ engine's apply worker with a pre-sized results slice.
    | no session, empty `Cmd` (leader no-op) | `Result{}` | no |
    | session register | `Register`; result is the client ID, or `Result{}` on refusal | no |
    | session unregister | `Unregister`; result is the client ID, or `ResultSessionExpired` | no |
-   | session-managed, known duplicate | owned copy of the cached result | no |
+   | session-managed, known duplicate, including one of an earlier entry in the batch | owned copy of the cached result | no |
    | session-managed, unknown or stale session | `ResultSessionExpired` | no |
-   | session-managed, repeated in the same batch | mirrors the first occurrence's result | no |
    | session-managed, response cache full | `ResultSessionExpired` | no |
    | session-managed, new | admitted, result cached after `Update` | yes |
    | no session, non-empty `Cmd` | forwarded | yes |
 
    The forwarded entries are converted to `sm.Entry` (copying `Cmd` unless
-   zero-copy is on), passed to one `Update` call with `context.Background()`,
-   and their results copied back to the original positions. The session rules
+   zero-copy is on), passed to `Update` with `context.Background()`, and their
+   results copied back to the original positions. The entries admitted so far
+   are flushed to `Update` before a second session entry of the same client, a
+   session register or unregister, and a cached duplicate, so each of those sees
+   the results of the entries before it; the rest go in one final call.
+   `lastApplied` advances at each flush. The session rules
    behind each row are in
    [`../client-sessions/engineering.md`](../client-sessions/engineering.md).
    `smEntryBuf`, `smResultBuf` and `indexMapBuf` are reused across calls; that
@@ -612,14 +621,15 @@ instead of diverge.
 
 ### Read paths
 
-`Lookup`, `NALookup`, `NALookupBuf` and `GetHash` take `readGuard` shared for
+`Lookup`, `NALookup`, `NALookupBufContext` and `GetHash` take `readGuard` shared for
 the duration of the call into your code and return `ErrClosed` after `Close`
 (in-memory stores do not track closure and would otherwise return stale data).
 
 - `Lookup`: a `[]byte` query goes to `NALookup` when implemented, else to
   `Lookup`.
-- `NALookupBuf(key) (result []byte, release func(), supported bool, err error)`:
-  the path behind `SyncReadBuf`/`StaleReadBuf`. It takes a buffer from a
+- `NALookupBufContext(ctx, key) (result []byte, release func(), supported bool, err error)`:
+  the path behind `SyncReadBuf`/`StaleReadBuf`; `NALookupBuf(key)` is the same
+  call without a deadline. It takes a buffer from a
   `sync.Pool` (initial capacity 256), calls `BytesLookupInto`, and returns the
   filled slice with a `release` function, falling back to `BytesLookup` with a
   no-op `release`. The guard is released before returning, because `release` is
@@ -658,15 +668,16 @@ starts where your `SaveSnapshot` writer started.
 **Save.** `SaveSnapshot` is `SaveSnapshotGated` with a nil callback; the engine
 uses the gated form, passing the release of its apply gate as `afterCapture`.
 The adapter takes `readGuard` (shared), `applyMu` and `streamGuard` (shared),
-returns `ErrClosed` or `ErrStopped` if closed or stopped, marshals the session
+returns `ErrClosed` or `ErrStopped` if closed or stopped, or `ErrApplyAborted`
+if an earlier `Apply` panicked and no recovery has succeeded since, marshals the session
 table, then calls the wrapper's `saveSnapshotGated`. At capture it releases
 `applyMu` and `readGuard` together with the engine gate, so applies resume
 while the stream continues; `streamGuard` is held to the end so `Close` waits
 for the stream. If the save fails before capture, `afterCapture` is not called
 and a deferred release covers the engine gate.
 
-**Recover.** `RecoverFromSnapshot` holds `readGuard` (shared) and `applyMu` for
-the whole recovery, then:
+**Recover.** `RecoverFromSnapshot` holds `readGuard` (exclusive on tier 0,
+shared on tiers 1 and 2) and `applyMu` for the whole recovery, then:
 
 1. returns `ErrClosed` or `ErrStopped` if closed or stopped;
 2. adopts the replicated session policy, because the table is bounds-checked
@@ -781,9 +792,8 @@ contents hash equally). Without the length prefixes `{"user": "1"}` and
 [count:4 LE] then per pair: [keyLen:4 LE][key][valLen:4 LE][val]
 ```
 
-- `MemoryStore` writes pairs in sorted key order, so identical state gives
-  identical bytes. `ConcurrentStore` ranges its clone directly and does not;
-  recovery is unaffected, only byte-level comparison.
+- Both stores write pairs in sorted key order, so identical state gives
+  identical bytes.
 - Both check the stopper per pair and return `context.Canceled` when it closes.
 - Recovery parses the whole stream into staging maps before touching live
   state, so a truncated or corrupt snapshot errors and leaves data intact.
@@ -834,7 +844,7 @@ Snapshot cadence is covered in
 
 ## Errors
 
-### Adapter (`pkg/internal/rsm/errors.go`)
+### Adapter (`pkg/internal/rsm`)
 
 | Error | When |
 |---|---|
@@ -842,6 +852,8 @@ Snapshot cadence is covered in
 | `ErrStopped` | the stopper was already closed when a snapshot save or recovery started |
 | `ErrClosed` | `Apply`, a read, `GetHash` or a snapshot operation after `Close` |
 | `ErrApplyGap` | the batch starts above `lastApplied + 1`; fails the shard |
+| `ErrSessionPolicyMismatch` | the shard's replicated session policy differs from this node's configuration; also `quicraft.ErrSessionPolicyMismatch` |
+| `ErrApplyAborted` | a snapshot save after an `Apply` that panicked, until a `RecoverFromSnapshot` succeeds |
 
 These live in the internal package to avoid an import cycle with `pkg`.
 
@@ -916,9 +928,9 @@ fail-fast path.
 ## Observability
 
 `pkg/sm` and `pkg/sm/kv` emit no logs and no metrics; they run once per applied
-entry. The adapter logs at WARN when it answers `ResultSessionExpired`, when the
-replicated session policy differs from local configuration, and when a session
-disappears mid-batch; it logs at ERROR on `ErrApplyGap`.
+entry. The adapter logs at WARN when it answers `ResultSessionExpired` and when
+a session disappears mid-batch; it logs at ERROR on `ErrApplyGap` and
+`ErrSessionPolicyMismatch`.
 
 | Signal | Source |
 |---|---|

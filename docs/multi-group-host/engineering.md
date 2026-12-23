@@ -107,15 +107,19 @@ StartShard(members, join, create, cfg)
   |     sealed one fails (ErrBarrierSealed), and the LogDB must hold the
   |     shard under it (ErrShardBarrierLogDBMismatch)
   |  5. Refuse: already running (ErrShardAlreadyExists), a concurrent start
-  |     (ErrShardNotReady), an import in progress (ErrImportInProgress), a
+  |     or a close still finishing (ErrShardNotReady), an import in progress (ErrImportInProgress), a
   |     retired replica ID (*ReplicaRetiredError), a cfg.DataDir other than
   |     the one the replica's bootstrap record, pending RemoveData intent or
-  |     snapshot record names (matches ErrInvalidOperation)
+  |     snapshot record names (matches ErrInvalidOperation), a recorded
+  |     snapshot outside the tree cfg.DataDir or NodeHostDir selects
+  |     (*SnapshotOutsideDataDirError)
   |  6. recoverLogReader (see Crash recovery)
   |  7. Membership:
   |     - recovered from a snapshot: used as is
-  |     - persisted entries but no snapshot: reconstructed from the
-  |       committed log (the index-1 entry plus committed config changes)
+  |     - persisted entries but no snapshot: read from the
+  |       committed index-1 entry; any other entry type there is refused
+  |       (*BootstrapEntryMissingError). Later committed config changes
+  |       are applied as the committed entries are replayed
   |     - first start: seeded from members, Config.Witness,
   |       Config.MemberIdentities and the session policy, and written as
   |       EntryInitialMembership at index 1
@@ -126,7 +130,8 @@ StartShard(members, join, create, cfg)
   |  9. Create the replica's snapshot directory; rsm.NewStateMachine(...)
   |     (type detection DiskSM > ConcurrentSM > StateMachine); Open
   | 10. Recover the recorded snapshot, if any: in-memory tiers always, an
-  |     on-disk state machine only when Open returned 0
+  |     on-disk state machine only when Open returned 0 or an index below
+  |     the snapshot's
   | 11. Save the bootstrap record with DataDir: the members' addresses on a
   |     non-join start, Join set and no addresses on a join
   | 12. engine.NewNode(...); engine.LoadNode(node), on step worker
@@ -182,12 +187,13 @@ new replica IDs ([Replace a replica whose storage is lost](user.md#replace-a-rep
 ### On-disk state machines
 
 `rsm.StateMachine.Open` delegates to the user's `DiskStateMachine.Open`, which
-returns its last applied index. A non-zero index makes the state machine's own
-database authoritative: `StartShard` does not recover the recorded snapshot,
-which would roll the database back to the snapshot index, and seeds the applied
-markers from `Open`'s index, clamped to the recovered commit index. When `Open`
-returns 0 and a snapshot is recorded (an import, or a lost database), the
-snapshot is recovered exactly as for the in-memory tiers below.
+returns its last applied index. An index at or above the recorded snapshot's
+makes the state machine's own database authoritative: `StartShard` does not
+recover the snapshot, which would roll the database back to the snapshot index,
+and seeds the applied markers from `Open`'s index, clamped to the recovered
+commit index. When `Open` returns 0 or an index below the recorded snapshot's (an
+import, a lost or older database), the snapshot is recovered exactly as for the
+in-memory tiers below.
 
 ### In-memory state machines
 
@@ -728,13 +734,17 @@ returns the same error.
 ```
 Host.Close()
   |  1. Fire OnNodeHostShuttingDown; set the closed flag
-  |  2. Drain(): reject new work with ErrDraining, wait up to ShutdownTimeout.
-  |     A timeout is logged and joined into Close's error
+  |     (new work is refused with ErrClosed)
+  |  2. Hand leadership of every led, unpaused shard with at least two members
+  |     to another member, then drain: wait for accepted work. Both share one
+  |     ShutdownTimeout. An incomplete drain is logged and joined into
+  |     Close's error
   |  3. Stop key rotation: close(keyRotStopC), <-keyRotDone
   |  4. Stop the pending-request sweeper: close(sweepStopC), <-sweepDone
   |  5. Close the leader-exec router: local callers get ErrStopped, handlers
   |     serving remote callers see their context end, and Close waits for them
-  |  6. engine.Stop() (ordered, below)
+  |  6. engine.Stop() (ordered, below), then wait for wire-version switches
+  |     in progress
   |  7. transportSender.Wait(): join snapshot sends the step workers started
   |  8. transport.Stop()
   |  9. For each shard: claim teardown (a concurrent StopShard owns a shard it
@@ -744,9 +754,10 @@ Host.Close()
   |     the first; close each state machine. Then take and release admitMu
   |     (a barrier for a RemoveData between its closed check and its count)
   |     and wait for every admitted RemoveData (removeDataWG.Wait())
-  | 10. logdb.Close()
+  | 10. Detach the log-memory source; logdb.Close()
   | 11. Seal the host-wide barrier and every distinct per-shard barrier the
   |     host was given; an already-sealed barrier is not an error
+  | 12. Release the NodeHostDir lock
 ```
 
 **The engine stops before the transport, and the transport stops last.** The
@@ -757,11 +768,13 @@ transport first would allow `WaitGroup.Add` concurrent with `Wait`, and send
 goroutines touching a torn-down transport.
 
 `Close` returns the `errors.Join` of an incomplete drain, each state machine's
-`Close`, the LogDB `Close` and each barrier's `Seal`. A transport stop failure is
+`Close`, the LogDB `Close`, each barrier's `Seal` and the directory lock's
+release. A transport stop failure is
 only logged, at DEBUG. Returning nil after abandoning accepted work would tell the application its
 shutdown was clean when it was not.
 
-`ShutdownTimeout` bounds the drain only. `Close` waits, with no timeout, for
+`ShutdownTimeout` bounds the leadership hand-off and the drain together, and
+nothing after them. `Close` waits, with no timeout, for
 every in-flight `SM.Apply` to return, so a state machine that blocks in `Apply`
 blocks `Close`. When the wait has lasted 2 seconds, each apply worker logs the
 shards it is still waiting on at WARN (`apply worker still waiting for in-flight
@@ -901,8 +914,9 @@ it is closed.
 ```
 Client
   | Host.Propose(ctx, shardID, cmd)
-  |   checks: context, closed, draining, shard, witness, disk, size, leader,
-  |   rate limiters, failure latch
+  |   checks: context, closed, draining, shard, witness, disk, paused,
+  |   sealed barrier, size, known leader, global rate limiter, node ready,
+  |   failure latch, per-shard rate limiter
   |   registers a RequestState under a random key; delivers to proposalQ
   v
 Step worker (tick or work notification)
@@ -980,11 +994,11 @@ fail with `ErrDropped`.
 
 ## Key invariants
 
-1. **Single-owner peer.** `Peer` is not thread-safe. Ownership moves through
-   `commitPending`: the step worker owns it while false, the commit and apply
-   pipeline while true, and the step worker skips a shard with
-   `commitPending=true` in `tick()` and `processReady()`. It does not re-enqueue
-   skipped shards, which would spin and starve the downstream workers.
+1. **One caller of the peer, one update in flight.** `Peer` is not thread-safe:
+   every call is made under the node's `raftMu`. `commitPending` limits a shard to
+   one update in flight. While it is true, `tick()` still advances Raft's clock,
+   but `processReady()` does not call `GetUpdate`. It does not re-enqueue
+   the shard, which would spin and starve the downstream workers.
 2. **Ordered shutdown.** Per-tier stop channels and WaitGroups drain each tier
    before stopping the next. One shared `stopC` would let apply workers exit
    before commit workers finish forwarding.
@@ -1062,9 +1076,9 @@ With encryption on, the order is compress, then encrypt.
 
 **Per shard (`InMemRateLimiter`, `Config.MaxInMemLogSize`).** Tracks the
 in-memory log size and follower reports, with hysteresis: limited when any
-tracked size exceeds 100% of the limit, released when all are below 70%, with at
-least `ChangeTickThreshold` (10) ticks between changes. Follower entries
-not refreshed for `gcTick` (3) ticks are dropped. Mutations run on the Raft
+tracked size exceeds 100% of the limit, released when all are below 70%, with more
+than `ChangeTickThreshold` (10) ticks between changes. Follower entries
+not refreshed for more than `gcTick` (3) ticks are dropped. Mutations run on the Raft
 goroutine; `IsLimited()` reads a published atomic.
 
 **Global (`RateLimiter`, `HostConfig.MaxTotalInMemLogSize`).** Tracks the sum
@@ -1202,9 +1216,8 @@ are in each feature folder's `cli.md`.
 
 | Layer | Command | Covers |
 |---|---|---|
-| unit | `make test` | every package (`go test ./...`, no build tags) |
-| race | `go test -race` | the lock-free claims above |
-| fuzz | `make fuzz-all` | 37 targets across proto, transport, waldb, seal, session, raft |
+| unit | `make test` | every package, under the race detector (`go test -race ./...`, no build tags) |
+| fuzz | `make fuzz-all` | every `Fuzz*` target of the proto, transport, waldb, seal, session, raft, batch, shamir, engine, revocation and kv packages |
 | integration | `make integration-test` | real clusters in containers |
 | linearizability | `make integration-test-linearizability` | observed histories are linearizable |
 | I/O faults | `make ci-errfs` | the `test/errfs` harness |

@@ -12,15 +12,13 @@ are linked rather than repeated: certificates and revocation in
 [quic-transport](../quic-transport/user.md), encryption keys in
 [seal-barrier](../seal-barrier/user.md).
 
-Formats are pinned until the first stable release and change in place, so two
-builds can be unable to read each other's data. There is no rolling upgrade
-across a format change: you wipe and re-sync. Read
-[Compatibility and upgrades](../compatibility/user.md) before planning a deployment
-lifecycle.
+Data directories written by v1.0.0-rc.2 or later are opened by the release
+right after the one that wrote them. Older directories must be wiped and
+restored. See [Upgrade](#upgrade).
 
 ## Before you start
 
-You need, for every node:
+You need Go 1.27.5 or later to build and, for every node:
 
 - a WAL directory and a host directory, ideally on separate disks so WAL writes
   do not compete with snapshot reads;
@@ -29,13 +27,31 @@ You need, for every node:
   `StartShard`. See
   [issuing certificates](../quic-transport/user.md);
 - the node's identity, which every other node needs at bootstrap. It is the
-  value `Host.NodeIdentity()` returns, a hash of the certificate's public key,
-  so you can compute it as soon as the key exists;
-- an at-rest encryption decision: a barrier (`WithBarrier` or
-  `WithShardBarriers`), or an explicit `WithoutEncryption()`. A host that
-  states neither refuses to start. `WithShardBarriers` combines with either
-  host-wide choice: under `WithoutEncryption`, shards with their own barrier
-  are still encrypted and the rest are stored in plaintext.
+  value `Host.NodeIdentity()` returns once `NewHost` succeeds, before any shard
+  is started: `spki:` and the hex SHA-256 of the certificate's public key
+  (SubjectPublicKeyInfo). It stays the same as long as the key does;
+- an at-rest encryption decision: a barrier (`WithBarrier`), or an explicit
+  `WithoutEncryption()`. A host that states neither refuses to start with
+  `ErrAtRestEncryptionUnspecified`, and one that states both with
+  `ErrAtRestEncryptionConflict`. `WithShardBarriers` adds a barrier per shard to
+  either choice, but over the default WAL it needs `WithBarrier` too
+  (`ErrShardBarriersPlaintextWAL` otherwise).
+
+`NewHost` creates `WALDir` and `NodeHostDir` if they do not exist. It requires
+`WALDir`, `NodeHostDir`, `RaftAddress`, `ListenAddress` and a non-zero
+`DeploymentID`, plus `TransportConfig.MTLSConfig` unless you pass
+`WithoutTransport()`. Every other field has a default.
+
+The examples use these imports:
+
+```go
+import (
+    quicraft "github.com/jeremyhahn/go-quicraft/pkg"
+    "github.com/jeremyhahn/go-quicraft/pkg/config"
+    "github.com/jeremyhahn/go-quicraft/pkg/sm"    // interfaces for your own state machine
+    "github.com/jeremyhahn/go-quicraft/pkg/sm/kv" // in-memory key-value state machine
+)
+```
 
 ## Run a single node
 
@@ -62,6 +78,10 @@ if err := host.StartShard(members, false, kv.NewMemoryCreateFunc(), shardCfg); e
     return err
 }
 ```
+
+`StartShard` returns before the shard has a leader. Wait until
+`host.ShardReadReady(shardID)` reports `ready` (or for `OnLeaderReady`) before
+you send work; [Read and write](#read-and-write) shows the calls.
 
 Without a transport no identities are needed, and messages to other replicas
 are dropped. One host runs any number of shards, each its own Raft group with
@@ -95,9 +115,22 @@ want discovery (static, multicast, DNS SRV or token), quorum checks and
 bootstrap orchestration, use go-qrdb's cluster formation (`cluster.BootstrapShard`
 or its `qrdbd` daemon), which ends by calling `StartShard` for you.
 
-To do it yourself, run this on every founding node with the same `members`,
-the same `MemberIdentities` and the same shard settings, changing only
-`ReplicaID`:
+To do it yourself, for a three-node cluster:
+
+1. Create one CA for the cluster. On each node, generate a key and have the CA
+   issue a certificate for it whose SAN covers that node's `RaftAddress` host
+   and no other node's.
+2. On each node, initialize or unseal its barrier
+   ([minimal setup](../seal-barrier/user.md#minimal-correct-setup)). A
+   development cluster can pass `WithoutEncryption()` instead.
+3. On each node, call `NewHost` and record what `host.NodeIdentity()` returns.
+4. Give all three identities to every node.
+5. On each node, call `StartShard` with the same `members`, the same
+   `MemberIdentities` and the same shard settings, changing only `ReplicaID`.
+6. Wait for `host.ShardReadReady(shardID)` to report `ready`. Two of the three
+   nodes must be running for a leader to be elected.
+
+On node 1:
 
 ```go
 hostCfg := config.HostConfig{
@@ -142,7 +175,7 @@ first entries, and the shard can never reconcile them.
 `DeploymentID` keeps clusters from talking to each other by accident. It is not a
 security boundary; give each cluster its own CA for that.
 
-On restart, call `StartShard` the same way. Membership comes from the shard's own
+On restart, call `StartShard` the same way, with the same `Config.DataDir`. Membership comes from the shard's own
 log, not from the map you pass.
 
 ## Change membership
@@ -202,7 +235,9 @@ again.
 ### Remove a replica for good
 
 1. Remove it from the shard and wait for the change to commit.
-2. Stop it on its host and call `host.RemoveData(shardID, replicaID)`.
+2. Stop it on its host with `host.StopShard(shardID)`, then call
+   `host.RemoveData(shardID, replicaID)`. A running shard is refused with
+   `*ShardNotStoppedError`, one still unloading with `ErrShardNotReady`: retry.
 
 `RemoveData` retires the replica ID on that host: `StartShard` refuses it
 (`*ReplicaRetiredError`) from then on. The removal also tombstones the node's
@@ -254,7 +289,7 @@ no-op sessions (`NoOPSession`), so make those operations idempotent.
 
 `LeaseRead: true` lets the leader answer linearizable reads without a heartbeat
 round while its lease holds. It needs `CheckQuorum` (on by default) and clocks
-whose rates differ by under 1%. Configure `ElectionRTT`, `RTTMillisecond` and
+whose rates differ by no more than `MaxClockDrift` (default 1%). Configure `ElectionRTT`, `RTTMillisecond` and
 `LeaseRead` alike on every replica for lease reads to be fast: a follower that
 promises a shorter vote window backs no lease, which is still safe, and reads
 take the heartbeat round while too few followers back one. After a restart, a
@@ -270,15 +305,15 @@ decisions most deployments need to make:
 | Setting | Default | Decide |
 |---|---|---|
 | `RTTMillisecond` | 200 | your network's round trip, but keep the election timeout (`ElectionRTT` × `RTTMillisecond`) at 100 ms or more on a small or loaded host |
-| `ElectionRTT` / `HeartbeatRTT` | 10 / 1 | election timeout and heartbeat in RTT multiples; minimum `ElectionRTT` is 5 |
-| `MaxTotalInMemLogSize` | 0 (off) | set it, or one client can grow memory until the process dies |
-| `MaxInMemLogSize` | 0 (off) | per-shard backpressure |
-| `MaxWALDiskSize` | 0 (off) | set it, or the WAL can fill the volume |
-| `KeyRotationInterval` | 0 | 24h is a reasonable production value with a barrier |
-| `SnapshotEntries` | 100000 | entries between snapshots. Zero means the default; `config.SnapshotsDisabled` means manual only |
+| `ElectionRTT` / `HeartbeatRTT` | 10 / 1 | election timeout and heartbeat in RTT multiples; `ElectionRTT` must be at least 5 and at least twice `HeartbeatRTT` |
+| `MaxTotalInMemLogSize` | 0 (off) | host-wide limit in bytes; set it, or one client can grow memory until the process dies |
+| `MaxInMemLogSize` | 0 (off) | per-shard backpressure, in bytes |
+| `MaxWALDiskSize` | 0 (off) | in bytes; set it, or the WAL can fill the volume. See [Manage disk](#manage-disk) |
+| `KeyRotationInterval` | 0 (off) | 24h is a reasonable production value with a barrier; the minimum is 1s. Set `MaxRetainedEpochs` with it: 0 keeps every old key |
+| `SnapshotEntries` | 100000 | entries between snapshots. Zero means the default; `config.SnapshotsDisabled` means manual only. Must exceed `CompactionOverhead` |
 | `SessionExpiryEntries` | 100000 | idle-session expiry, in applied entries. `config.SessionExpiryDisabled` turns it off |
 | `MaxTotalSessions` / `MaxSessionsPerOwner` | 16384 / 128 | session caps. Fixed when the shard is created |
-| `NoSyncWAL` | false | never in production: it gives up Raft's durability guarantee |
+| `NoSyncWAL` | false | tests only: `NewHost` refuses it outside a `go test` binary with `ErrNoSyncWALOutsideTest` |
 
 The election timeout must exceed, with margin, the worst scheduling or GC
 pause the host can see. With `RTTMillisecond` 1 and the default `ElectionRTT`
@@ -313,7 +348,8 @@ sessions.
 
 | Environment | `RTTMillisecond` | `ElectionRTT` | Heartbeat | Election timeout |
 |---|---|---|---|---|
-| LAN | 1 to 5 | 10 | 1 to 5 ms | 10 to 50 ms |
+| LAN, hosts with idle CPUs | 1 to 5 | 10 | 1 to 5 ms | 10 to 50 ms |
+| LAN, small or loaded hosts | 10 or more | 10 | 10 ms or more | 100 ms or more |
 | WAN, one region | 50 to 100 | 10 | 50 to 100 ms | 0.5 to 1 s |
 | WAN, cross-region | 200 | 10 | 200 ms | 2 s |
 
@@ -346,14 +382,16 @@ persist the sealed key, and key custody options are in
 host, err := quicraft.NewHost(cfg, quicraft.WithBarrier(barrier))
 ```
 
-- **Rotation.** `KeyRotationInterval` rotates on a schedule; the barrier also
+- **Rotation.** `KeyRotationInterval` rotates the `WithBarrier` barrier on a
+  schedule, and per-shard barriers are yours to rotate; the barrier also
   rotates on its own when a key nears its AEAD usage budget.
 - **Purging old keys.** Purging the key that decrypts a snapshot still on disk
   makes that snapshot unreadable for good, and nothing notices until a recovery
   tries. The purge floor is computed from the snapshot directories, which is one
   reason an import refuses to guess where a snapshot belongs.
-- **Emergency seal.** `host.EmergencySeal()` seals the barrier at once, without
-  draining: every operation that needs a key then fails with
+- **Emergency seal.** `host.EmergencySeal()` seals the `WithBarrier` barrier at
+  once, without draining (`ErrBarrierNotInit` if there is none). It does not seal
+  per-shard barriers: seal those through their own objects. After the seal, every operation that needs a key fails with
   `ErrBarrierSealed`, including an in-progress snapshot save. The `Host` has no
   unseal call. Recovery goes through the barrier object you passed in, using its
   strategy and credentials, so keep those reachable by your incident tooling, or
@@ -415,10 +453,11 @@ per bucket plus two, so per-shard labels multiply quickly:
 
 | Mode | Series per active shard | 10,000 shards |
 |---|---:|---:|
-| default (`PerShardMetrics: false`) | 6 | about 60,000 |
-| `PerShardMetrics: true` | 113 | about 1,130,000 |
+| default (`PerShardMetrics: false`) | 2 | about 20,000 |
+| `PerShardMetrics: true` | 116 | about 1,160,000 |
 
-A million series from one host can destabilize a shared Prometheus for every
+Each distinct proposal drop reason a shard reports adds one more. A million
+series from one host can destabilize a shared Prometheus for every
 tenant on it. Turn per-shard labels on for small deployments or while chasing one
 shard's latency:
 
@@ -462,13 +501,20 @@ What to alert on:
 
 ```go
 status := host.HealthCheck()
-// status.Status: "sealed", "unhealthy" (no shards), "degraded" (a shard in
-// error), or "ok"; map anything but "ok" to HTTP 503.
+// status.Status is one of:
+//   "sealed"     the host-wide barrier is sealed
+//   "unhealthy"  no shards
+//   "degraded"   a shard is in error
+//   "not-ready"  a shard has had no leader for too long
+//   "ok"
+// Map anything but "ok" to HTTP 503.
 ```
 
-Only a shard in `error` degrades the host. Shards in `no-leader`, `lagging`,
-`recovering` or `snapshotting` leave it `"ok"`, so alert on `status.Shards`
-yourself if you care about them. `ShardInfo` gives one shard's state,
+A shard counts as not ready once it has had no leader for longer than three
+election timeouts (3 × `ElectionRTT` × `RTTMillisecond`); `status.NotReadyShards`
+lists them. A paused shard does not count. Shards in `lagging`, `recovering` or
+`snapshotting` leave the host `"ok"`, so alert on `status.Shards` yourself if you
+care about them. `ShardInfo` gives one shard's state,
 including its replicas' progress when asked on the leader.
 `ExampleHost_HealthCheck` in `pkg/example_multigroup_test.go` runs this call
 and prints `Status` and `ShardCount`.
@@ -496,7 +542,7 @@ call back into the host, even `StopShard`. Every callback must return quickly. T
 shard stays offline until it is reloaded. A failed snapshot save does not fire
 it: the shard keeps running, the host logs the failure, and
 `RequestSnapshot` returns it. No event reports a refused election: to detect a
-leaderless shard, watch for `ShardNoLeader` health with no election activity.
+leaderless shard, watch for the `not-ready` [health](#health) status.
 
 A freshly elected leader cannot serve linearizable reads until it has committed
 an entry of its own term, and `ReadIndex` returns `ErrReadIndexNotReady` until
@@ -545,7 +591,8 @@ Set `MaxWALDiskSize`. Usage is that of the whole filesystem holding the WAL,
 and three thresholds apply:
 
 - at 85% (sampled every 100 WAL writes) the host fires `OnLogDBDiskWarning`;
-- at 90% (sampled every 10 proposals) it refuses proposals with `ErrDiskFull`,
+- at 90% (sampled every 10 proposals) it refuses proposals and snapshot
+  imports with `ErrDiskFull`,
   fires `OnLogDBDiskFull` and reports `DiskOK: false`;
 - at 95% (sampled every 100 WAL writes) the WAL refuses writes, and the shard
   that issued the write fails.
@@ -565,7 +612,7 @@ index, err := host.SyncRequestSnapshot(ctx, shardID, quicraft.SnapshotOption{})
 ```
 
 One snapshot per shard runs at a time (`ErrSnapshotInProgress` otherwise). A
-snapshot larger than `MaxSnapshotSize` (4 GB) is discarded with an error.
+snapshot larger than `MaxSnapshotSize` (4 GiB) is discarded with an error.
 
 Never delete WAL files by hand. The WAL directory carries a format marker that is
 checked before any segment is read, and a WAL with segments but no marker is
@@ -635,7 +682,10 @@ The shard needs a snapshot to export: a new shard has none until
 `ExampleHost_ExportSnapshot` in `pkg/example_multigroup_test.go` takes one on
 demand and exports it to a file.
 
-To restore onto a host:
+To restore a shard whose whole cluster was wiped, run these steps on every
+replica. To replace one lost replica of a shard that still has its majority, do
+not import: see
+[Replace a replica whose storage is lost](#replace-a-replica-whose-storage-is-lost).
 
 1. Keep the artifact outside every directory the restore empties or writes:
    the host's `WALDir` and `NodeHostDir`, and the shard's `Config.DataDir`,
@@ -644,38 +694,45 @@ To restore onto a host:
    the artifact's path is none of them and lies beneath none of them, then
    confirm its contents are the copy you verified (for example by its
    SHA-256 digest) before you empty anything.
-2. Stop the shard on that host.
-3. Import the artifact. On a host where the shard has run before, the layout is
-   known:
-
-   ```go
-   err := host.ImportSnapshot(ctx, 100, artifact)
-   ```
-
-   On a fresh host the shard has never run, so say where its data lives. Use the
-   shard's `Config.DataDir`, or `""` if it has none:
+2. Give the host the replica's record, unless it already holds one. An import
+   into a host that has never run the replica fails with `ErrShardNotFound`. On a fresh or wiped host, call
+   `StartShard` as the shard was first started: the same replica ID, members,
+   identities and `Config`, above all the same `Config.DataDir`. Do this one
+   host at a time, with step 3 before the next host, so that no quorum runs and
+   nothing commits before the import.
+3. Stop the shard on that host with `StopShard`. A running shard refuses the
+   import with `ErrInvalidOperation`.
+4. Import the artifact, naming the shard's `Config.DataDir`, or `""` if it has
+   none:
 
    ```go
    err := host.ImportSnapshot(ctx, 100, artifact,
        quicraft.WithImportDataDir("/var/lib/quicraft/data/shard-100"))
    ```
 
-   Without it the import fails with `ErrImportLayoutUnknown`; a value that
-   contradicts the shard's record fails with `ErrImportDataDirMismatch`. Both
-   fail before anything is written. Keep each shard's `DataDir` with your
-   restore procedure.
-4. `StartShard` with the same `Config.DataDir`.
-5. Confirm: `ShardInfo` shows `LastApplied` reaching the snapshot index and
+   The option is a check: the replica's record decides where the data goes, and
+   a value that contradicts it fails with `ErrImportDataDirMismatch` before
+   anything is written. Keep each shard's `DataDir` with your restore procedure.
+5. When every replica holds the import, call `StartShard` on each with the same
+   `Config`.
+6. Confirm: `ShardInfo` shows `LastApplied` reaching the snapshot index and
    `Health` leaving `recovering`.
+
+`ExampleHost_ImportSnapshot` in `pkg/example_snapshot_test.go` runs this
+sequence on one host. If an artifact has no identity for a member, pass
+`WithImportMemberIdentities`; behind a transport every member needs one.
 
 An import refuses an artifact that is not newer than the shard's current
 snapshot, a destination directory that already exists, and an artifact with a
-damaged or missing trailer. Artifacts exported by older builds have no trailer;
+damaged or missing trailer. It refuses a host that holds the shard's data for
+more than one replica (`ErrInvalidOperation`): remove the stale replica's data
+with `RemoveData` first. Artifacts exported by older builds have no trailer;
 export them again. A replica that holds an import made with an earlier build
 and not yet started is not started again: remove it from the membership and add
 it as a new replica with a new replica ID
 ([Replace a replica whose storage is lost](#replace-a-replica-whose-storage-is-lost)).
-When the shard has lost its majority, follow the quorum-loss runbook below. An
+When the shard has lost its majority, follow the [quorum-loss
+runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum). An
 import also refuses a snapshot whose term is at or above `proto.MaxTerm - 2^20`,
 so that the replica keeps room to campaign.
 
@@ -689,6 +746,39 @@ is refused with `ErrImportMembershipUnsafe`. Exactly one host restores: before
 trying again on another host, stop the first and remove its data for the shard
 (`SyncRemoveData`).
 
+## Upgrade
+
+1. Choose the route in
+   [Compatibility and upgrades](../compatibility/user.md#upgrade-path). It
+   depends on the release that wrote the data directories: carry over (from
+   v1.0.0-rc.2 or later to the release right after it), step through each
+   skipped release, or wipe and restore.
+2. Take a backup and prove that it restores. The wipe-and-restore route requires
+   it; on the others it is your restore point.
+3. On a carry-over boundary you can upgrade one node at a time: `Close` the host,
+   replace the binary, start it with the same configuration, and wait until
+   `HealthCheck` reports `ok` and `ShardInfo` shows the replica caught up before
+   the next node. On every other route stop the whole cluster first.
+4. Finish the rollout. When every member of a shard runs a release with a new
+   wire version, the leader commits the switch by itself, and
+   `Membership.WireVersion` shows it. After that a node on the older release
+   cannot rejoin the shard. `host.WireWindow()` returns the versions a host
+   accepts.
+
+## Relocate a host
+
+- **New address, same storage.** Issue a certificate for the new host name on the
+  same key, so the identity does not change, then restart the host with the new
+  `RaftAddress` and `ListenAddress`. `NewHost` logs the change and continues. An
+  observer or witness also needs a config change to be found again
+  ([Join a new replica](#join-a-new-replica)).
+- **New storage.** Add a new replica on the new host, wait for it to catch up,
+  then remove the old one
+  ([Remove a replica for good](#remove-a-replica-for-good)).
+- **New directory, same host.** Follow
+  [Move a replica's data](#move-a-replicas-data). `StartShard` refuses a changed
+  `Config.DataDir` that `RelocateReplica` has not recorded.
+
 ## Shut down
 
 ```go
@@ -697,11 +787,17 @@ if err := host.Close(); err != nil {
 }
 ```
 
-`Close` drains first: new work is refused with `ErrDraining` while in-flight
-work finishes, for up to `ShutdownTimeout` (30 s). It then stops everything,
-flushes the log and seals the barrier. A non-nil error means something did not
-finish cleanly, possibly lost writes for an on-disk state machine; do not ignore
-it. Calling `Drain()` yourself first is optional, and draining cannot be undone.
+`Close` refuses new work with `ErrClosed`, hands off the leadership of the
+shards this host leads, and waits for in-flight work. Hand-off and wait share
+`ShutdownTimeout` (30 s); if it runs out, `Close` still completes and its error
+matches `ErrShutdownTimeout`. It then stops everything, closes the log, seals the
+host-wide and per-shard barriers and releases the directory locks. A non-nil
+error means something did not finish cleanly, possibly lost writes for an on-disk
+state machine; do not ignore it.
+
+Calling `Drain()` first is optional and cannot be undone. A draining host refuses
+new proposals and `ReadIndex` with `ErrDraining`, and `StartShard` with
+`ErrClosed`, until you call `Close`.
 
 `Close` also waits for any state machine `Update` that is running, with no time
 limit, so a state machine that blocks in `Update` blocks shutdown.
@@ -710,14 +806,19 @@ limit, so a state machine that blocks in `Update` blocks shutdown.
 
 | Symptom | Cause and fix |
 |---|---|
-| `NewHost` returns `ErrAtRestEncryptionUnspecified` | pass `WithBarrier`, `WithShardBarriers` or `WithoutEncryption()` |
+| `NewHost` returns `ErrAtRestEncryptionUnspecified` | pass `WithBarrier` or `WithoutEncryption()` |
+| `NewHost` returns `ErrAtRestEncryptionConflict` | `WithBarrier` and `WithoutEncryption()` were both passed; keep one |
+| `NewHost` returns `ErrDirLocked` | another host, in this process or another, is using the directory |
+| `NewHost` returns `ErrNoSyncWALOutsideTest` | remove `NoSyncWAL` |
 | `NewHost` returns `ErrBarrierPlaintextLogDB` or `ErrShardBarriersPlaintextWAL` | your custom LogDB would store the log unencrypted; use the default WAL or an encrypting LogDB. A `host_routed` LogDB needs `WithoutEncryption`, or `WithBarrier` with the barrier its host-wide route writes through |
 | `StartShard` returns `ErrShardBarrierLogDBMismatch` | the LogDB holds this shard under a different barrier than your resolver returned; return the same pointer the LogDB was given |
 | `StartShard` returns `ErrBarrierSealed` | the shard's resolved barrier is sealed; unseal it before starting the shard |
 | `Propose`, a read or another client call returns `ErrBarrierSealed` | the shard's barrier is sealed; unseal it and retry |
 | A shard stops making progress while its barrier is sealed | a replicated write reached the log while sealed and is held; unseal the barrier and the shard resumes by itself |
 | `StartShard` returns `ErrSessionPolicyMismatch` | this node's session settings differ from the shard's committed policy (the error names the setting and both values); set the `Config` back to the committed values |
-| `NewHost` fails validation on `MTLSConfig` | the transport needs a CA, certificate and key |
+| `NewHost` returns `config.ErrMTLSConfigRequired` | the transport needs `MTLSConfig` with `CACert`, and `Cert` and `Key` (or `Certificate` for a hardware key) |
+| `ImportSnapshot` returns `ErrShardNotFound` | this host has no record of the replica; start and stop it once first ([Back up and restore](#back-up-and-restore)) |
+| `HealthCheck` reports `not-ready` | the shards in `NotReadyShards` have no leader: check that a majority is running and that messages are not being dropped |
 | `StartShard` or a membership add returns `ErrSharedPeerCertificate` | a node's certificate also covers another member's host; issue one certificate per node |
 | `StartShard` returns `*InvalidMemberError` about identities | `MemberIdentities` is missing a member, binds one identity twice, names no other replica on a join, or contradicts the shard's recorded identities |
 | a membership add returns `ErrMemberIdentityRequired` | use the `...WithIdentity` form |
