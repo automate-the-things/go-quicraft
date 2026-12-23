@@ -25,14 +25,16 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
   person checks each one.
 - The signature of the tag inside `release.yml`. The Makefile recipe verifies
   the signatures before it pushes; the workflow checks the tag's form, its
-  `VERSION` file and its changelog section.
+  `VERSION` file and its changelog section. For a candidate or final tag it
+  also requires a successful `main` push run of `ci.yml` on the commit the
+  release commit was cut from; a hand-made alpha is not checked.
 
 ## A. Before the candidate is cut
 
 | # | What must be true | Proof | Exists |
 |---|---|---|---|
 | 1 | A replica never campaigns with an outdated membership | `make test-raft`; `TestClusterSim_FindsTwoLeadersWithoutTheConfigGate` | yes |
-| 2 | A replica that lost its log cannot cost acknowledged writes | `TestLostLog_*` in `make ci-netfault`; `TestRepair_*` in `make ci-errfs` | only `TestRepair_*` |
+| 2 | A replica that lost its log cannot cost acknowledged writes | `TestLostLog_*` in `make ci-netfault`; `TestRepair_*` in `make test` | only `TestRepair_*` |
 | 3 | Log memory is bounded by default, and a full shard recovers | `TestLogMemory_*` in `make test` and in `make ci-integration` | only the ones in `make test` |
 | 4 | The two-build upgrade test runs in CI, and so does a test for every build tag | `make ci-nextwire`, `make test-upgrade`, `TestEveryBuildTagIsRunByATarget` | yes |
 | 5 | The checker runs under live faults | `make ci-fault-linearizability` | yes |
@@ -41,7 +43,7 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
 | 6 | The consensus nightly is green 7 nights in a row on `main` | `consensus-nightly.yml` | yes |
 | 7 | The scan nightly is green | `nightly.yml`; its failures are dependency updates and scans, and each is landed or refused | yes |
 | 8 | No open issue or pull request is major or serious | The issue list | by hand |
-| 9 | Every suite passes on one `main` commit | `make ci-full`, `make test-clusterproof`, and the `CI Gate` of that commit | yes |
+| 9 | Every suite passes on one `main` commit | `make ci-full`, `make test-clusterproof`, and the `CI Gate` of that commit; `release.yml` checks the CI run of that commit | yes |
 | 10 | The public API is final | `API_BASE=v1.0.0-rc.2 make api-check`, every listed change reviewed | yes |
 | 11 | All texts give one rule for formats and upgrades, and every row says what is true | `docs/SPEC.md`, the changelog and the runbooks are read once against the code | by hand |
 
@@ -77,6 +79,10 @@ each push to `main` whose CI run passed. Its tags are made by the workflow and
 are not signed.
 
 ### What `release.yml` does with the tag
+
+Before the gates, the `validate` job requires, for a candidate or final tag,
+a successful `main` push run of `ci.yml` on the commit the release commit was
+cut from; a hand-made alpha is not checked.
 
 The gates are lint, security, trivy, integration, netfault, errfs, mixed wire
 versions, upgrade, process-crash, FIPS, 0-RTT, fuzz, the nested modules and

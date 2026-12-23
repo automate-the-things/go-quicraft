@@ -83,6 +83,20 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          # Succeeds only if ci.yml has a successful, completed push run on
+          # main in this repository for the commit in $1. An API error or
+          # malformed JSON fails it.
+          main_ci_passed() {
+            local sha="$1" runs
+            runs="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+              -f head_sha="$sha" -f branch=main -f event=push -f status=success -f per_page=100)" || return 1
+            jq -e --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" '
+              any(.workflow_runs[];
+                .head_sha == $sha and .head_branch == "main" and
+                .event == "push" and .status == "completed" and
+                .conclusion == "success" and .head_repository.full_name == $repo)
+              ' <<< "$runs" >/dev/null
+          }
           if [ "$GITHUB_REF" != "refs/tags/v$VERSION" ]; then
             echo "FAIL: releases require a version tag"
             exit 1
@@ -104,14 +118,7 @@ jobs:
               echo "FAIL: no approved commit for automatic alpha"
               exit 1
             fi
-            runs="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
-              -f head_sha="$APPROVED" -f branch=main -f event=push -f status=success -f per_page=100)"
-            if ! jq -e --arg sha "$APPROVED" --arg repo "$GITHUB_REPOSITORY" '
-              any(.workflow_runs[];
-                .head_sha == $sha and .head_branch == "main" and
-                .event == "push" and .status == "completed" and
-                .conclusion == "success" and .head_repository.full_name == $repo)
-              ' <<< "$runs" >/dev/null; then
+            if ! main_ci_passed "$APPROVED"; then
               echo "FAIL: no successful main push CI run for $APPROVED in $GITHUB_REPOSITORY"
               exit 1
             fi
@@ -128,6 +135,35 @@ jobs:
               echo "FAIL: CHANGELOG.md has no '## [$VERSION]' section"
               exit 1
             fi
+            # A candidate or final tag sits on the release commit, which is
+            # pushed with the tag, so its own CI run has not finished. Check
+            # the main commit it was cut from: its only parent. A hand-made
+            # alpha is not checked.
+            case "$VERSION" in
+              *-alpha) ;;
+              *)
+                if [ -z "$APPROVED" ]; then
+                  echo "FAIL: no approved commit for v$VERSION"
+                  exit 1
+                fi
+                if ! commit="$(gh api --method GET "repos/$GITHUB_REPOSITORY/commits/$APPROVED")"; then
+                  echo "FAIL: cannot read release commit $APPROVED"
+                  exit 1
+                fi
+                if ! parent="$(jq -er '
+                  if (.parents | length) == 1 and
+                     ([.files[].filename] | sort) == ["VERSION", "contrib/dragonboat/go.mod"]
+                  then .parents[0].sha else error("not a release commit") end
+                  ' <<< "$commit")" || ! [[ "$parent" =~ ^[0-9a-f]{40}$ ]]; then
+                  echo "FAIL: $APPROVED is not a release commit: it must have one parent and change only VERSION and contrib/dragonboat/go.mod"
+                  exit 1
+                fi
+                if ! main_ci_passed "$parent"; then
+                  echo "FAIL: no successful main push CI run for $parent, the commit v$VERSION was cut from, in $GITHUB_REPOSITORY. Get CI green on $parent and rerun this workflow."
+                  exit 1
+                fi
+                ;;
+            esac
           else
             echo "FAIL: invalid automatic alpha input"
             exit 1
