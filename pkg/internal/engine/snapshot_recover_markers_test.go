@@ -61,7 +61,9 @@ func TestPeerLogMarkers_ReadsPublishedMarkersNeverThePeer(t *testing.T) {
 	node, peer := newRecoveryTestNode(t, 1, 1, newSnapshotTestSnapshotter(0))
 
 	// Step the InstallSnapshot into the raft log exactly as the step worker's
-	// inbox drain does — and, unlike the step worker, publish nothing.
+	// inbox drain does — and, unlike the step worker, publish nothing. The
+	// replica voted for 2, the leader that sends it the snapshot.
+	voteForLeader(t, peer, 7, 2)
 	if err := peer.Handle(installSnapshotMessage(node, 100, 7)); err != nil {
 		t.Fatalf("install snapshot into raft log: %v", err)
 	}
@@ -102,6 +104,8 @@ func TestPeerLogMarkers_DoesNotRaceWithInboxHandling(t *testing.T) {
 
 	const installs = 400
 	const target uint64 = installs * 10
+	// The replica voted for 2, the leader that sends it the snapshots.
+	voteForLeader(t, peer, 7, 2)
 
 	stepDone := make(chan struct{})
 	var wg sync.WaitGroup

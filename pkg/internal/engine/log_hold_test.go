@@ -202,6 +202,21 @@ func orderedSent(s *testSender) int {
 	return n
 }
 
+// voteForLeader makes peer a replica that voted for leader in term, through a
+// real vote request: the fixture of a follower that took part in electing the
+// leader whose messages a test sends. The empty-log rule lets such a replica
+// follow that leader at once; without the vote an empty-log replica ignores
+// leader messages for its first two election timeouts. The vote and its answer
+// stay in the next update, as after any vote.
+func voteForLeader(t *testing.T, peer *raft.Peer, term, leader uint64) {
+	t.Helper()
+	if err := peer.Handle(proto.Message{
+		Type: proto.RequestVote, From: leader, Term: term,
+	}); err != nil {
+		t.Fatalf("Handle(RequestVote): %v", err)
+	}
+}
+
 var wantLogHold = proto.LogHold{Index: math.MaxUint64, Cause: logdb.LogHoldCauseLostAcknowledged}
 
 // TestCommitWorker_HoldDurableBeforeStateAndAnswers: the hold an update
