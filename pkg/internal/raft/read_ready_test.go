@@ -96,6 +96,15 @@ func TestPeer_ReadReady_EndsOnTermChange(t *testing.T) {
 	term := p.r.term
 	assertReadReady(t, p, 1, term, true, 1)
 
+	// The leader's log ends past the bootstrap entry, so the empty-log rule
+	// does not decide what it does with the next leader's heartbeat.
+	if err := p.r.step(proto.Message{
+		Type: proto.Propose, Origin: proto.OriginLocal,
+		Entries: []proto.Entry{{Cmd: []byte("x")}},
+	}); err != nil {
+		t.Fatalf("propose: %v", err)
+	}
+
 	mustHandle(t, p, proto.Message{
 		Type: proto.Heartbeat, From: 2, To: 1, Term: term + 1,
 	})
@@ -106,32 +115,36 @@ func TestPeer_ReadReady_EndsOnTermChange(t *testing.T) {
 // first committed entry of the current term can only have been committed by
 // that term's leader.
 func TestPeer_ReadReady_FollowerLearnsFromCommitIndex(t *testing.T) {
-	p := newTestPeer(t, testConfigWithID(1, 2), proto.State{}, threeNodeMembership())
-	assertReadReady(t, p, 0, 0, false, 0)
+	// The follower's log ends past the bootstrap entry, so it follows a
+	// leader it did not vote for.
+	p := newTestPeerWithLog(t, testConfigWithID(1, 2), makeEntries(1, 3, 1),
+		proto.State{Term: 1}, threeNodeMembership())
+	// Its log holds term-1 entries, so its saved term is 1, not 0.
+	assertReadReady(t, p, 0, 1, false, 0)
 
 	// Leader 1 of term 1 replicates its no-op; nothing is committed yet.
 	mustHandle(t, p, proto.Message{
-		Type: proto.Replicate, From: 1, To: 2, Term: 1,
-		Entries: []proto.Entry{{Index: 1, Term: 1}},
+		Type: proto.Replicate, From: 1, To: 2, Term: 1, LogIndex: 2, LogTerm: 1,
+		Entries: []proto.Entry{{Index: 3, Term: 1}},
 	})
 	assertReadReady(t, p, 1, 1, false, 0)
 
 	// The leader's commit index reaches the no-op.
 	mustHandle(t, p, proto.Message{
-		Type: proto.Heartbeat, From: 1, To: 2, Term: 1, Commit: 1,
+		Type: proto.Heartbeat, From: 1, To: 2, Term: 1, Commit: 3,
 	})
 	assertReadReady(t, p, 1, 1, true, 0)
 
 	// A new leader at term 2. The follower's commit index still names a
 	// term-1 entry, which says nothing about the new leader.
 	mustHandle(t, p, proto.Message{
-		Type: proto.Replicate, From: 3, To: 2, Term: 2, LogIndex: 1, LogTerm: 1,
-		Commit: 1, Entries: []proto.Entry{{Index: 2, Term: 2}},
+		Type: proto.Replicate, From: 3, To: 2, Term: 2, LogIndex: 3, LogTerm: 1,
+		Commit: 3, Entries: []proto.Entry{{Index: 4, Term: 2}},
 	})
 	assertReadReady(t, p, 3, 2, false, 0)
 
 	mustHandle(t, p, proto.Message{
-		Type: proto.Heartbeat, From: 3, To: 2, Term: 2, Commit: 2,
+		Type: proto.Heartbeat, From: 3, To: 2, Term: 2, Commit: 4,
 	})
 	assertReadReady(t, p, 3, 2, true, 0)
 }

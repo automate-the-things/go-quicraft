@@ -63,6 +63,8 @@ func recoveringPeerWithCommittedGrowth(t *testing.T) *Peer {
 		t.Fatalf("fixture: startup watermark %d, want resolved", p.configStaleThrough())
 	}
 
+	// The replica voted for 3, the leader whose entries it now receives.
+	votedForLeader(p.r, 1, 3)
 	var entries []proto.Entry
 	for i, cc := range recoveryGrowthChanges {
 		entries = append(entries, proto.Entry{

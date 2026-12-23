@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -272,7 +273,8 @@ func TestPeer_Tick_TriggersElection_SingleNode(t *testing.T) {
 func TestPeer_Handle_Replicate_Success(t *testing.T) {
 	cfg := testConfig()
 	ms := singleNodeMembership()
-	p := newTestPeer(t, cfg, proto.State{}, ms)
+	// The replica voted for the leader that replicates to it.
+	p := newTestPeer(t, cfg, proto.State{Term: 1, Vote: 2}, ms)
 
 	// Seed the log with an initial entry so tryAppend can match.
 	p.r.log.inmem.merge([]proto.Entry{
@@ -319,7 +321,8 @@ func TestPeer_Handle_Replicate_Success(t *testing.T) {
 
 func TestPeer_Handle_Replicate_Reject(t *testing.T) {
 	cfg := testConfig()
-	p := newTestPeer(t, cfg, proto.State{}, singleNodeMembership())
+	// The replica voted for the leader that replicates to it.
+	p := newTestPeer(t, cfg, proto.State{Term: 1, Vote: 2}, singleNodeMembership())
 
 	// Seed with entry at index 1, term 1.
 	p.r.log.inmem.merge([]proto.Entry{
@@ -435,7 +438,9 @@ func TestPeer_Handle_Heartbeat_CommitBeyondLog(t *testing.T) {
 		{Index: 2, Term: 1},
 	})
 
-	// Heartbeat with commit beyond log; should clamp to lastIndex.
+	// Heartbeat with commit beyond log. A leader caps the commit index it
+	// sends at what this replica acknowledged, so the replica lost entries
+	// it acknowledged: it is held and the heartbeat moves nothing.
 	msg := proto.Message{
 		Type:    proto.Heartbeat,
 		From:    2,
@@ -449,15 +454,19 @@ func TestPeer_Handle_Heartbeat_CommitBeyondLog(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// Commit should be clamped to lastIndex (2).
-	if p.r.log.committed != 2 {
-		t.Fatalf("expected committed 2 (clamped), got %d", p.r.log.committed)
+	if !p.r.logHeld() || p.r.logHold.hold.Cause != logdb.LogHoldCauseLostAcknowledged {
+		t.Fatalf("hold = %+v, want a hold with cause LostAcknowledged", p.r.logHold.hold)
+	}
+	if p.r.log.committed != 0 {
+		t.Fatalf("expected committed 0 (unchanged), got %d", p.r.log.committed)
 	}
 }
 
 func TestPeer_Handle_HigherTerm_ResetsState(t *testing.T) {
 	cfg := testConfig()
-	p := newTestPeer(t, cfg, proto.State{Term: 1, Vote: 1}, singleNodeMembership())
+	// A log past the bootstrap entry: an empty-log replica does not follow a
+	// leader it did not vote for.
+	p := newTestPeerWithLog(t, cfg, makeEntries(1, 3, 1), proto.State{Term: 1, Vote: 1}, singleNodeMembership())
 
 	msg := proto.Message{
 		Type:    proto.Heartbeat,
@@ -482,7 +491,8 @@ func TestPeer_Handle_HigherTerm_ResetsState(t *testing.T) {
 
 func TestPeer_Handle_TracksLeaderFromReplicate(t *testing.T) {
 	cfg := testConfig()
-	p := newTestPeer(t, cfg, proto.State{}, singleNodeMembership())
+	// The replica voted for the leader that replicates to it.
+	p := newTestPeer(t, cfg, proto.State{Term: 1, Vote: 5}, singleNodeMembership())
 	p.r.log.inmem.merge([]proto.Entry{{Index: 1, Term: 1}})
 
 	msg := proto.Message{
@@ -507,7 +517,8 @@ func TestPeer_Handle_TracksLeaderFromReplicate(t *testing.T) {
 
 func TestPeer_Handle_InstallSnapshot_Success(t *testing.T) {
 	cfg := testConfig()
-	p := newTestPeer(t, cfg, proto.State{}, singleNodeMembership())
+	// The replica voted for the leader that sends the snapshot.
+	p := newTestPeer(t, cfg, proto.State{Term: 2, Vote: 2}, singleNodeMembership())
 
 	snap := proto.Snapshot{
 		ShardID:   1,
@@ -1814,7 +1825,8 @@ func TestPeer_FullLifecycle_ProposeGetUpdateCommit(t *testing.T) {
 
 func TestPeer_FullLifecycle_HandleReplicateGetUpdateCommit(t *testing.T) {
 	cfg := testConfig()
-	p := newTestPeer(t, cfg, proto.State{}, singleNodeMembership())
+	// The replica voted for the leader that replicates to it.
+	p := newTestPeer(t, cfg, proto.State{Term: 1, Vote: 2}, singleNodeMembership())
 
 	// Seed log with initial entry for tryAppend.
 	p.r.log.inmem.merge([]proto.Entry{{Index: 1, Term: 1}})
@@ -1926,7 +1938,8 @@ func TestPeer_Leader_ProducesReplicateOnPropose(t *testing.T) {
 
 func TestPeer_SyncLeaderID_UpdatedOnHandle(t *testing.T) {
 	cfg := testConfig()
-	p := newTestPeer(t, cfg, proto.State{}, singleNodeMembership())
+	// The replica voted for the leader whose heartbeat it receives.
+	p := newTestPeer(t, cfg, proto.State{Term: 1, Vote: 5}, singleNodeMembership())
 
 	// Handle a heartbeat from node 5 to set leader.
 	msg := proto.Message{
@@ -2200,7 +2213,8 @@ func TestPeer_ProposeConfigChange_AllowsAfterCommit(t *testing.T) {
 func TestPeer_Handle_RejectedReplicateDoesNotApplyConfigChange(t *testing.T) {
 	cfg := testConfig()
 	ms := threeNodeMembership()
-	p := newTestPeer(t, cfg, proto.State{}, ms)
+	// The replica voted for the leader that replicates to it.
+	p := newTestPeer(t, cfg, proto.State{Term: 1, Vote: 2}, ms)
 
 	// Seed log with entry at index 1 term 1.
 	p.r.log.inmem.merge([]proto.Entry{
@@ -2260,7 +2274,8 @@ func TestPeer_Handle_RejectedReplicateDoesNotApplyConfigChange(t *testing.T) {
 func TestPeer_Handle_FollowerUpdatesRemotesOnConfigChange(t *testing.T) {
 	cfg := testConfig()
 	ms := threeNodeMembership()
-	p := newTestPeer(t, cfg, proto.State{}, ms)
+	// The replica voted for the leader that replicates to it.
+	p := newTestPeer(t, cfg, proto.State{Term: 1, Vote: 2}, ms)
 
 	// Seed log.
 	p.r.log.inmem.merge([]proto.Entry{
@@ -2469,7 +2484,8 @@ func TestPeer_LeaderContinues_WhenOtherNodeRemoved(t *testing.T) {
 func TestPeer_Handle_SnapshotUpdatesMembership(t *testing.T) {
 	cfg := testConfig()
 	ms := singleNodeMembership()
-	p := newTestPeer(t, cfg, proto.State{}, ms)
+	// The replica voted for the leader that sends the snapshot.
+	p := newTestPeer(t, cfg, proto.State{Term: 5, Vote: 2}, ms)
 
 	// Verify initial membership has only node 1.
 	initialMembership := p.GetMembership()
@@ -2532,7 +2548,8 @@ func TestPeer_Handle_SnapshotUpdatesMembership(t *testing.T) {
 func TestPeer_Handle_SnapshotUpdatesMembership_ReducedCluster(t *testing.T) {
 	cfg := testConfig()
 	ms := threeNodeMembership()
-	p := newTestPeer(t, cfg, proto.State{}, ms)
+	// The replica voted for the leader that sends the snapshot.
+	p := newTestPeer(t, cfg, proto.State{Term: 10, Vote: 2}, ms)
 
 	// Verify initial membership has 3 nodes.
 	initialMembership := p.GetMembership()
@@ -3047,7 +3064,8 @@ func TestPeer_AppliedToTerm_AfterSnapshotRestore(t *testing.T) {
 	// term, not 0. This verifies the snapshot pool can always get a valid
 	// term for snapshot metadata without depending on LogReader.
 	cfg := testConfig()
-	p := newTestPeer(t, cfg, proto.State{}, singleNodeMembership())
+	// The replica voted for the leader that sends the snapshot.
+	p := newTestPeer(t, cfg, proto.State{Term: 7, Vote: 2}, singleNodeMembership())
 
 	// Simulate snapshot restore: this sets appliedToTerm via inMemory.restore.
 	snap := proto.Snapshot{
@@ -3465,7 +3483,8 @@ func marshalConfigChange(t *testing.T, cc proto.ConfigChange) []byte {
 func TestPeer_Handle_UncommittedConfigChangeNotApplied(t *testing.T) {
 	cfg := testConfig()
 	ms := threeNodeMembership()
-	p := newTestPeer(t, cfg, proto.State{}, ms)
+	// The replica voted for the leader that replicates to it.
+	p := newTestPeer(t, cfg, proto.State{Term: 1, Vote: 2}, ms)
 
 	// Seed the log with an initial entry at index 1, term 1.
 	p.r.log.inmem.merge([]proto.Entry{
@@ -3554,7 +3573,8 @@ func TestPeer_Handle_UncommittedConfigChangeNotApplied(t *testing.T) {
 func TestPeer_Handle_CommittedConfigChangeSurvivesTruncation(t *testing.T) {
 	cfg := testConfig()
 	ms := threeNodeMembership()
-	p := newTestPeer(t, cfg, proto.State{}, ms)
+	// The replica voted for the leader that replicates to it.
+	p := newTestPeer(t, cfg, proto.State{Term: 1, Vote: 2}, ms)
 
 	// Seed log with initial entry.
 	p.r.log.inmem.merge([]proto.Entry{
@@ -4392,7 +4412,9 @@ func TestPeer_RateLimited_TrueWhenOverLimit(t *testing.T) {
 // engine to persist state before sending any outbound messages.
 func TestPeer_GetUpdate_IncludesStateBeforeMessages(t *testing.T) {
 	cfg := testConfig()
-	p := newTestPeer(t, cfg, proto.State{Term: 1, Vote: 1}, singleNodeMembership())
+	// A log past the bootstrap entry: an empty-log replica does not follow a
+	// leader it did not vote for.
+	p := newTestPeerWithLog(t, cfg, makeEntries(1, 3, 1), proto.State{Term: 1, Vote: 1}, singleNodeMembership())
 
 	// Receive a heartbeat from a higher term. This triggers a term
 	// transition and produces a HeartbeatResp message.
