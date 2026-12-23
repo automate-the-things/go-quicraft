@@ -76,6 +76,11 @@ func TestHost_CloseJoinsRemoveData(t *testing.T) {
 	}
 
 	fsys.arm(snapDir)
+	// Registered after the cluster's cleanup, so it runs first: a failed
+	// check releases the held removal and the hosts' Close does not wait on it.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(fsys.release) }) }
+	t.Cleanup(release)
 	removeErr := make(chan error, 1)
 	go func() { removeErr <- fh.RemoveData(removeDataShard, fid) }()
 	select {
@@ -88,7 +93,6 @@ func TestHost_CloseJoinsRemoveData(t *testing.T) {
 	go func() { closeDone <- fh.Close() }()
 	select {
 	case err := <-closeDone:
-		close(fsys.release)
 		t.Fatalf("Close returned (err %v) while RemoveData was still removing %s", err, snapDir)
 	case <-time.After(300 * time.Millisecond):
 	}
@@ -97,7 +101,7 @@ func TestHost_CloseJoinsRemoveData(t *testing.T) {
 		t.Errorf("RemoveData during Close: err = %v, want %v", err, ErrClosed)
 	}
 
-	close(fsys.release)
+	release()
 	select {
 	case err := <-closeDone:
 		if err != nil {
