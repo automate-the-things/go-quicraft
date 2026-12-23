@@ -345,9 +345,12 @@ test-crypto:
 # restarted per cycle under concurrent writes; every acknowledged write must
 # be on every replica (#1301). Flags via CLUSTERPROOF_ARGS, e.g.
 # CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'.
+# CLUSTERPROOF_TIMEOUT is go test's -timeout: 600s fits the default 10
+# cycles; the consensus nightly passes a longer one for its 50.
+CLUSTERPROOF_TIMEOUT ?= 600s
 .PHONY: test-clusterproof
 test-clusterproof:
-	$(GOTEST) -tags=integration -timeout=600s $(CLUSTERPROOF_DIR)/... $(if $(CLUSTERPROOF_ARGS),-args $(CLUSTERPROOF_ARGS))
+	$(GOTEST) -tags=integration -timeout=$(CLUSTERPROOF_TIMEOUT) $(CLUSTERPROOF_DIR)/... $(if $(CLUSTERPROOF_ARGS),-args $(CLUSTERPROOF_ARGS))
 
 # integration-test-clusterproof-harness: the SPEC row's feature target; the
 # harness runs its replicas as host processes, so it needs no container.

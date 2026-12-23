@@ -15,6 +15,9 @@ make test-clusterproof CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.
 
 The target runs `go test -race -tags=integration ./test/clusterproof/...`.
 The default run (10 cycles) takes about a minute.
+The consensus nightly (`.github/workflows/consensus-nightly.yml`) runs 50
+cycles on a seed derived from the run, with a longer go test timeout through
+`CLUSTERPROOF_TIMEOUT` (default 600s).
 
 | Flag | Default | Meaning |
 |---|---|---|

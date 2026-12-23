@@ -25,10 +25,17 @@
 #     budget, not ci-fuzz-mutation's execution counts, because the SPEC row
 #     asks for a fixed time. A failing input is printed in the log and
 #     uploaded; committed under the same path it replays as a unit test.
+#     Ten targets at 360s: 60 minutes.
+#   - clusterproof: `make test-clusterproof`, three replica processes with a
+#     random one SIGKILLed and restarted per cycle under concurrent writes,
+#     for 50 cycles on a seed derived from the run, so each night runs a kill
+#     schedule no earlier night did. A failure names its seed and the
+#     CLUSTERPROOF_ARGS that rerun it; the harness log is uploaded.
 #
 # A failed night opens or updates the workflow's ONE failure issue through
 # failure-issue.yml, which lists the failed jobs. failure-seeds then comments
-# the night's failing seeds of cluster-sim and fault-linearizability, each
+# the night's failing seeds of cluster-sim, fault-linearizability and
+# clusterproof, each
 # with the command that replays it, on that issue; a green night writes
 # nothing. A schedule only: nothing else starts it.
 # test/buildgates/consensus_nightly_test.go fails unless every suite above is
@@ -193,10 +200,13 @@ jobs:
   fuzz:
     name: Mutation fuzzing of the consensus packages
     runs-on: ubuntu-latest
-    # About ten targets at FUZZ_TIME each, plus a build per target.
-    timeout-minutes: 75
+    # Ten targets (4 raft, 4 session, 2 engine) at FUZZ_TIME each make the
+    # 60 minutes of docs/plans/1466.md; 30 more for checkout, setup and a
+    # build per target. A new target needs a new FUZZ_TIME:
+    # TestConsensusNightly_Lengths counts them.
+    timeout-minutes: 90
     env:
-      FUZZ_TIME: "180s"
+      FUZZ_TIME: "360s"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -246,11 +256,63 @@ jobs:
             fuzz-logs/
           retention-days: 30
 
+  clusterproof:
+    name: Clusterproof harness, 50 cycles (make test-clusterproof)
+    runs-on: ubuntu-latest
+    # CLUSTERPROOF_TIMEOUT plus the build, so the harness's own timeout
+    # fails the test, naming its seed, before the job is cut.
+    timeout-minutes: 40
+    env:
+      # go test's -timeout for the 50 cycles: one measured run of them took
+      # about 5.5 minutes, so about 4.5 times that, never under 1200s.
+      CLUSTERPROOF_TIMEOUT: "1500s"
+    # The seed of a failed run, digits.
+    outputs:
+      seeds: ${{ steps.run.outputs.seeds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: make test-clusterproof, 50 cycles on the night's seed
+        id: run
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -uo pipefail
+          log="$RUNNER_TEMP/clusterproof.log"
+          # Never 0, which would pick a seed from the clock; a rerun of the
+          # night gets a seed of its own.
+          seed=$(( RUN_ID * 100 + RUN_ATTEMPT ))
+          echo "==> clusterproof seed $seed"
+          rc=0
+          make test-clusterproof CLUSTERPROOF_TIMEOUT="$CLUSTERPROOF_TIMEOUT" CLUSTERPROOF_ARGS="-clusterproof.cycles=50 -clusterproof.seed=$seed" 2>&1 | tee "$log" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::clusterproof failed at seed $seed: rerun with make test-clusterproof CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=$seed'"
+            echo "Failing seed: $seed" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "seeds=$seed" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
+
+      - name: Upload the harness log
+        if: ${{ !cancelled() && steps.run.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: consensus-clusterproof-log
+          path: ${{ runner.temp }}/clusterproof.log
+          if-no-files-found: ignore
+          retention-days: 30
+
   # The workflow's ONE failure issue (failure-issue.yml v1.2): opened or
   # updated by a failed night, closed by a green one.
   failure-issue:
     name: Failure issue
-    needs: [cluster-sim, netfault, fault-linearizability, fuzz]
+    needs: [cluster-sim, netfault, fault-linearizability, fuzz, clusterproof]
     if: ${{ always() && github.server_url == 'https://github.com' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' }}
     permissions:
       issues: write
@@ -265,8 +327,8 @@ jobs:
   # name) before it is written.
   failure-seeds:
     name: Failing seeds on the failure issue
-    needs: [cluster-sim, fault-linearizability, failure-issue]
-    if: ${{ always() && github.server_url == 'https://github.com' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' && (needs.cluster-sim.outputs.seeds != '' || needs.fault-linearizability.outputs.seeds != '') }}
+    needs: [cluster-sim, fault-linearizability, clusterproof, failure-issue]
+    if: ${{ always() && github.server_url == 'https://github.com' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' && (needs.cluster-sim.outputs.seeds != '' || needs.fault-linearizability.outputs.seeds != '' || needs.clusterproof.outputs.seeds != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -279,6 +341,7 @@ jobs:
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       SIM_SEEDS: ${{ needs.cluster-sim.outputs.seeds }}
       FAULT_SEEDS: ${{ needs.fault-linearizability.outputs.seeds }}
+      CLUSTERPROOF_SEEDS: ${{ needs.clusterproof.outputs.seeds }}
     steps:
       - name: Comment the failing seeds on the failure issue
         run: |
@@ -300,6 +363,13 @@ jobs:
               lines+="- \`fault-linearizability\` \`$name\` seed $s: \`QUICRAFT_FAULT_SEED=$s go test -race -count=1 -tags='integration quicraft_netfault' -run '^$name\$' ./test/integration/linearizability/\`"$'\n'
             else
               echo "::warning::a fault-linearizability seed is not <test>=<digits>; skipped"
+            fi
+          done
+          for s in $CLUSTERPROOF_SEEDS; do
+            if [[ $s =~ ^[0-9]+$ ]]; then
+              lines+="- \`clusterproof\` seed $s: \`make test-clusterproof CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=$s'\`"$'\n'
+            else
+              echo "::warning::a clusterproof seed is not digits; skipped"
             fi
           done
           if [ -z "$lines" ]; then

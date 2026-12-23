@@ -552,7 +552,6 @@ func replaceInRuns(wf *nightlyWorkflow, old, new string) {
 	}
 }
 
-
 // The lengths of docs/plans/1466.md ("A nightly of its own"): 50 clusterproof
 // cycles and 60 minutes of mutation fuzzing every night.
 const (
