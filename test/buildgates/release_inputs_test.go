@@ -247,7 +247,7 @@ func newReleaseFixture(t *testing.T, withRemote bool) *releaseFixture {
 			t.Fatalf("mkdir %s: %v", sub, err)
 		}
 	}
-	for _, name := range []string{"Makefile", "VERSION", "CHANGELOG.md", "scripts/tool-pins.sh", "contrib/dragonboat/go.mod", "scripts/check-wire-version.sh", "pkg/proto/testdata/wire_layout.golden", "test/upgrade/previous-candidate.sh"} {
+	for _, name := range []string{"Makefile", "VERSION", "CHANGELOG.md", "scripts/tool-pins.sh", "contrib/dragonboat/go.mod", "scripts/check-wire-version.sh", "scripts/check-rc-evidence.sh", "pkg/proto/testdata/wire_layout.golden", "test/upgrade/previous-candidate.sh"} {
 		writeFile(t, filepath.Join(f.dir, name), readFile(t, filepath.Join(repoRoot, name)), 0o644)
 	}
 	writeFile(t, filepath.Join(f.dir, "go.mod"), "module example.invalid/fixture\n\ngo 1.21\n", 0o644)

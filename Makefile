@@ -514,6 +514,21 @@ ci-fault-linearizability:
 	$(GO) test -v -race -count=1 -tags='integration quicraft_netfault' -timeout=1800s -p 1 \
 		-run '^TestFaults_' $(FAULT_LIN_PKGS)
 
+# The long fault run of a release candidate (docs/plans/1466.md slice 5): the
+# consensus nightly's suites in rounds for EVIDENCE_SECONDS, from
+# EVIDENCE_SEED (default: the clock, printed in the result). It writes
+# $(EVIDENCE_OUT)/job-$(EVIDENCE_JOB).json. candidate-evidence.yml runs it as
+# 12 jobs of 5 hours on the candidate's tag.
+EVIDENCE_SECONDS ?= 18000
+EVIDENCE_JOB ?= 1
+EVIDENCE_SEED ?= $(shell date +%s)000001
+EVIDENCE_OUT ?= $(BUILD_DIR)/candidate-evidence
+
+.PHONY: candidate-evidence
+candidate-evidence:
+	python3 scripts/candidate-evidence.py run --seconds "$(EVIDENCE_SECONDS)" --job "$(EVIDENCE_JOB)" \
+		--base-seed "$(EVIDENCE_SEED)" --out "$(EVIDENCE_OUT)"
+
 # ============================================================================
 # Benchmarks
 # ============================================================================
@@ -2502,6 +2517,18 @@ release-upgrade-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_R
 	printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; \
 	fi
 
+# release-evidence-gate runs scripts/check-rc-evidence.sh in release, after
+# release-wire-gate and before release-body: a stable version needs a passing
+# candidate run (candidate-evidence.yml) recorded for its newest candidate's
+# commit, and no change since but VERSION, the changelog and docs/. The
+# candidate is chosen among the release remote's tags as release-wire-gate
+# fetched them into refs/release-baseline/, never a local-only tag. An empty
+# or unresolved $$REL_REMOTE, or a $$REL_VERSION not of the target's form, is
+# left to release-body, which refuses it.
+release-evidence-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 && printf '%s\n' "$$REL_VERSION" | grep -Eq -- "$$REL_PATTERN"; then \
+	bash scripts/check-rc-evidence.sh "$$REL_VERSION" refs/release-baseline || exit 1; \
+	fi
+
 release-alpha: export override REL_VERSION := $(if $(filter command line,$(origin VERSION)),$(value VERSION),)
 release-alpha: export override REL_REMOTE  := $(value RELEASE_REMOTE)
 release-alpha: export override REL_GIT     := $(value RELEASE_GIT)
@@ -2564,6 +2591,7 @@ release: export override REL_FORM    := vX.Y.Z
 release: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$
 release:
 	$(release-wire-gate)
+	$(release-evidence-gate)
 	$(release-body)
 
 # release-candidate cuts a release candidate, vX.Y.Z-rc.N (release-versioning.md
