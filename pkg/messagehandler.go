@@ -121,10 +121,14 @@ const (
 // traffic, these messages have no protocol-level retransmission: dropping a
 // status leaves the leader's remote paused in snapshot state with no ack
 // countdown armed, and dropping an install leaves the follower's raft log
-// behind a snapshot it already persisted. Callers run on snapshot/transport
-// goroutines, never on a step worker, so the bounded sleep is safe. Returns
-// false when delivery still failed after all attempts (shard unloaded, or a
-// persistently saturated inbox).
+// behind a snapshot it already persisted.
+//
+// Callers run on goroutines of their own, never on an engine worker, so the
+// bounded sleep is safe. They are the goroutines SendSnapshot starts, which
+// report a transfer's outcome or a refused request through
+// notifySnapshotStatus, and the snapshot receive path, which re-delivers an
+// InstallSnapshot. Returns false when delivery still failed after all
+// attempts (shard unloaded, or a persistently saturated inbox).
 func deliverSnapshotControl(eng snapshotCtrlDeliverer, shardID uint64, msg proto.Message) bool {
 	return deliverWithRetry(
 		func() bool { return eng.DeliverLocal(shardID, msg) },
