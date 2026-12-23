@@ -183,6 +183,7 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), name, args...)
 		cmd.Dir = root
+		cmd.Env = gitFixtureEnv(os.Environ())
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("%s %v: %v\n%s", name, args, err, out)

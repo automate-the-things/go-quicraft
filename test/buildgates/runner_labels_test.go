@@ -149,7 +149,7 @@ func TestRunnerTemplateScripts(t *testing.T) {
 			// __pycache__ is left in the checkout.
 			args := append([]string{"-I", "-B"}, c...)
 			cmd := exec.CommandContext(t.Context(), py, args...)
-			cmd.Env = append(os.Environ(), "CI_WORKFLOW_JSON="+ciJSON)
+			cmd.Env = gitFixtureEnv(append(os.Environ(), "CI_WORKFLOW_JSON="+ciJSON))
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("%s: err %v, want exit 0; output:\n%s", c[0], err, out)
