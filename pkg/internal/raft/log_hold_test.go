@@ -16,6 +16,7 @@ package raft
 
 import (
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
@@ -389,6 +390,80 @@ func TestLogHold_FreshFoundersElect(t *testing.T) {
 		if n.log.lastIndex() != nodes[1].log.lastIndex() {
 			t.Fatalf("founder %d last index %d, leader %d", id, n.log.lastIndex(), nodes[1].log.lastIndex())
 		}
+	}
+}
+
+
+// TestLogHold_ReplayNeverRestoresFoundingMembers: a held replica receives
+// entries it already folded again, the bootstrap entry among them. The
+// bootstrap entry replaces the whole membership, so folding it again would
+// bring the founding members back. Entries at or below the fold marker are
+// never applied again, and the hold itself moves neither the fold marker, the
+// commit index nor the membership.
+func TestLogHold_ReplayNeverRestoresFoundingMembers(t *testing.T) {
+	quietLogs(t)
+	founders := map[uint64]string{1: "a1", 2: "a2", 3: "a3"}
+	p := staleRestartPeer(t, 1, founders, []proto.ConfigChange{
+		{Type: proto.AddNode, ReplicaID: 4, Address: "a4"},
+	})
+	entries := slices.Clone(p.logReader.(*testLogReader).entries)
+	if err := p.processConfigChanges(entries); err != nil {
+		t.Fatalf("fold: %v", err)
+	}
+	if p.configFoldedThrough != 2 || !p.membership.isVoter(4) {
+		t.Fatalf("fixture: folded through %d, voter 4 %v; want 2 and true",
+			p.configFoldedThrough, p.membership.isVoter(4))
+	}
+	assertFolded := func(step string) {
+		t.Helper()
+		if p.configFoldedThrough != 2 {
+			t.Fatalf("%s: fold marker = %d, want 2", step, p.configFoldedThrough)
+		}
+		if p.r.log.committed != 2 {
+			t.Fatalf("%s: committed = %d, want 2", step, p.r.log.committed)
+		}
+		if got := len(p.GetMembership().Addresses); got != 4 || !p.membership.isVoter(4) {
+			t.Fatalf("%s: membership %v, want the four voters folded through "+
+				"index 2: the founding members are back", step, p.GetMembership().Addresses)
+		}
+	}
+
+	// Leader 3 names a commit above the log: the replica lost entries it
+	// acknowledged and is held.
+	if err := p.Handle(proto.Message{
+		Type: proto.Heartbeat, From: 3, To: 1, ShardID: 1, Term: 1, Commit: 5,
+	}); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+	if !p.r.logHeld() {
+		t.Fatal("fixture: a heartbeat whose commit is above the log did not hold the replica")
+	}
+	assertFolded("after the hold")
+
+	// The leader sends the log again from index 1.
+	if err := p.Handle(proto.Message{
+		Type: proto.Replicate, From: 3, To: 1, ShardID: 1, Term: 1,
+		LogIndex: 0, LogTerm: 0, Commit: 2, Entries: slices.Clone(entries),
+	}); err != nil {
+		t.Fatalf("Replicate: %v", err)
+	}
+	update, err := p.GetUpdate(true, 0)
+	if err != nil {
+		t.Fatalf("GetUpdate: %v", err)
+	}
+	if err := p.Commit(update); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	assertFolded("after the leader resent the log")
+
+	// The bootstrap entry alone handed to the fold once more: applied again,
+	// it would replace the folded membership with the founding one.
+	if err := p.processConfigChanges(slices.Clone(entries[:1])); err != nil {
+		t.Fatalf("replayed fold: %v", err)
+	}
+	assertFolded("after the replayed fold")
+	if !p.r.logHeld() {
+		t.Fatal("the replay ended the hold")
 	}
 }
 
