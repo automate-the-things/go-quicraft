@@ -922,13 +922,16 @@ func TestWriteSnapshotMetaFile_RewriteReplacesRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(data, MarshalSnapshotMeta(want)) {
-		t.Fatalf("snapshot.meta is %d bytes after the rewrite, want exactly the %d-byte new record",
-			len(data), len(MarshalSnapshotMeta(want)))
-	}
 	got, err := ParseSnapshotMeta(data)
 	if err != nil {
 		t.Fatalf("ParseSnapshotMeta: %v", err)
+	}
+	// The writer stamps the record with the current second. Take the stamp
+	// from the record: a second one read here can be the next second.
+	want.CreatedAt = got.CreatedAt
+	if !bytes.Equal(data, MarshalSnapshotMeta(want)) {
+		t.Fatalf("snapshot.meta is %d bytes after the rewrite, want exactly the %d-byte new record",
+			len(data), len(MarshalSnapshotMeta(want)))
 	}
 	if got.Index != want.Index || got.Term != want.Term || got.ShardID != want.ShardID ||
 		got.ReplicaID != want.ReplicaID || got.Epoch != want.Epoch ||

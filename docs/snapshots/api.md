@@ -102,7 +102,9 @@ stops a silent overwrite, `*ImportSnapshotOutOfDateError` stops it moving a
 replica backwards, and `*ImportDataDirMismatchError` stops it targeting the
 wrong replica. The data is checked against the trailer as it is written, and a
 truncated, damaged or trailerless artifact is refused before anything is
-published or recorded.
+published or recorded. If an import recorded the snapshot but failed to advance
+the log floor, retry with the same artifact and options: the retry completes
+that import instead of returning `*ImportSnapshotOutOfDateError`.
 
 On a host with a transport, every member of the resulting configuration needs a
 node identity. `WithImportMemberIdentities` supplies or overrides them.
@@ -240,9 +242,9 @@ encryption is on. See [the state-machine API](../state-machines/api.md).
 - The encrypted frame layout carries no version discriminator and needs none:
   each frame's epoch and algorithm ID are in its own header, and the AAD magic
   identifies the binding scheme.
-- `proto.SnapshotChunk` is accepted only when `BinVer` equals
-  `proto.WireVersion`, and its embedded `Membership` carries its own section
-  version.
-- Format versions stay pinned until the first production release; see
-  [Compatibility](../compatibility/architecture.md).
+- `proto.SnapshotChunk` is accepted only when `BinVer` is in the host's wire
+  window (`Host.WireWindow()`: the current and previous wire versions). Its
+  embedded `Membership` carries its own section version.
+- The versioning rule for every wire and disk format is in
+  [Compatibility](../compatibility/architecture.md#format-versioning).
 - Nothing here is deprecated.

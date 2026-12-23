@@ -22,12 +22,15 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/qlog"
+	"github.com/quic-go/quic-go/qlogwriter"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/registry"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
@@ -525,16 +528,27 @@ func TestPeerProof_ZeroRTTRefused(t *testing.T) {
 		t.Fatalf("listen for the early dial: %v", err)
 	}
 	held := newHeldReadsConn(udp)
-	defer held.releaseReads()
 	earlyTransport := &quic.Transport{Conn: held}
-	defer func() { _ = earlyTransport.Close() }()
+	// One cleanup, in this order on every exit path: the read gate opens
+	// first, because Transport.Close waits for its read loop and a read
+	// deadline cannot end a ReadFrom held on the gate; then the transport
+	// closes; then the socket, which quic-go never closes for a Conn it was
+	// handed.
+	defer func() {
+		held.releaseReads()
+		_ = earlyTransport.Close()
+		_ = held.Close()
+	}()
 	acceptorAddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		t.Fatalf("resolve %s: %v", addr, err)
 	}
 	earlyTLS := pair.client.Clone()
 	earlyTLS.ServerName = "127.0.0.1"
-	early, err := earlyTransport.DialEarly(ctx, acceptorAddr, earlyTLS, qcfg)
+	trace := &zeroRTTStreamTrace{ranges: make(map[int64][][2]int64)}
+	earlyCfg := qcfg.Clone()
+	earlyCfg.Tracer = trace.tracer
+	early, err := earlyTransport.DialEarly(ctx, acceptorAddr, earlyTLS, earlyCfg)
 	if err != nil {
 		t.Fatalf("early dial: %v", err)
 	}
@@ -548,12 +562,23 @@ func TestPeerProof_ZeroRTTRefused(t *testing.T) {
 		t.Fatalf("open the message stream: %v", err)
 	}
 	payload := buildBatchPayload(t, 42, "")
-	held.zeroRTT.Store(0)
 	if err := WriteFrame(msgStream, payload, FlagNone); err != nil {
 		t.Fatalf("write the early message frame: %v", err)
 	}
+	// The frame has left as early data when (a) the STREAM frames of the
+	// message stream in the 0-RTT packets quic-go traced cover every byte
+	// of the frame from offset 0, counted as a union of byte ranges so a
+	// retransmitted range adds nothing, and (b) the socket has written at
+	// least as many 0-RTT packets as were traced by then. quic-go traces a
+	// packet before it queues it, its send queue writes datagrams in order,
+	// and a datagram carries at most one 0-RTT packet, so (b) means every
+	// packet behind (a) was written without error.
+	msgID, frameLen := int64(msgStream.StreamID()), int64(FrameHeaderSize+len(payload))
 	pollUntil(t, 5*time.Second, time.Millisecond, "the message frame never left as 0-RTT packets",
-		func() bool { return held.zeroRTT.Load() >= int64(FrameHeaderSize+len(payload)) })
+		func() bool {
+			covered, traced := trace.covered(msgID, frameLen)
+			return covered && held.zeroRTTWritten.Load() >= traced
+		})
 	held.releaseReads()
 	select {
 	case <-early.HandshakeComplete():
@@ -616,16 +641,16 @@ func TestPeerProof_ZeroRTTRefused(t *testing.T) {
 
 // heldReadsConn is a dialer's UDP socket that hands quic-go no datagram until
 // releaseReads, so a resumed handshake cannot complete while it is held, and
-// that counts the bytes it sends in 0-RTT packets. It exposes only the
-// net.PacketConn methods, so quic-go reads through ReadFrom.
+// that counts the 0-RTT packets in the datagrams it wrote without error. It
+// exposes only the net.PacketConn methods, so quic-go reads through ReadFrom.
 type heldReadsConn struct {
 	conn      net.PacketConn
 	release   chan struct{}
 	closed    chan struct{}
 	releaseFn func()
 	closeFn   func()
-	// zeroRTT is the sum of the Length fields of the 0-RTT packets sent.
-	zeroRTT atomic.Int64
+	// zeroRTTWritten counts the 0-RTT packets in datagrams written in full.
+	zeroRTTWritten atomic.Int64
 }
 
 func newHeldReadsConn(conn net.PacketConn) *heldReadsConn {
@@ -647,8 +672,11 @@ func (c *heldReadsConn) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 func (c *heldReadsConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	c.zeroRTT.Add(int64(zeroRTTLength(b)))
-	return c.conn.WriteTo(b, addr)
+	n, err := c.conn.WriteTo(b, addr)
+	if err == nil && n == len(b) {
+		c.zeroRTTWritten.Add(int64(zeroRTTPackets(b)))
+	}
+	return n, err
 }
 
 func (c *heldReadsConn) Close() error {
@@ -661,11 +689,70 @@ func (c *heldReadsConn) SetDeadline(t time.Time) error      { return c.conn.SetD
 func (c *heldReadsConn) SetReadDeadline(t time.Time) error  { return c.conn.SetReadDeadline(t) }
 func (c *heldReadsConn) SetWriteDeadline(t time.Time) error { return c.conn.SetWriteDeadline(t) }
 
-// zeroRTTLength returns the sum of the Length fields of the 0-RTT packets
-// coalesced in datagram b (RFC 9000 section 17.2; RFC 9369 section 3.2 for
-// the QUIC v2 type). Header protection leaves the type bits and the Length
-// field in the clear.
-func zeroRTTLength(b []byte) int {
+// zeroRTTStreamTrace is a quic-go qlog trace that records, per stream, the
+// byte ranges of the STREAM frames in the 0-RTT packets the connection sent,
+// and how many 0-RTT packets it sent.
+type zeroRTTStreamTrace struct {
+	mu      sync.Mutex
+	packets int64
+	ranges  map[int64][][2]int64 // stream ID to [start, end) ranges
+}
+
+func (z *zeroRTTStreamTrace) tracer(context.Context, bool, quic.ConnectionID) qlogwriter.Trace {
+	return z
+}
+
+func (z *zeroRTTStreamTrace) AddProducer() qlogwriter.Recorder { return z }
+
+func (z *zeroRTTStreamTrace) Close() error { return nil }
+
+func (z *zeroRTTStreamTrace) RecordEvent(ev qlogwriter.Event) {
+	var p qlog.PacketSent
+	switch e := ev.(type) {
+	case qlog.PacketSent:
+		p = e
+	case *qlog.PacketSent:
+		p = *e
+	default:
+		return
+	}
+	if p.Header.PacketType != qlog.PacketType0RTT {
+		return
+	}
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	z.packets++
+	for _, f := range p.Frames {
+		if sf, ok := f.Frame.(*qlog.StreamFrame); ok && sf.Length > 0 {
+			id := int64(sf.StreamID)
+			z.ranges[id] = append(z.ranges[id], [2]int64{sf.Offset, sf.Offset + sf.Length})
+		}
+	}
+}
+
+// covered reports whether the 0-RTT packets traced so far carry every byte
+// of [0, n) of stream id, and how many 0-RTT packets were traced by then.
+// Ranges are merged, so a byte sent twice is counted once.
+func (z *zeroRTTStreamTrace) covered(id, n int64) (bool, int64) {
+	z.mu.Lock()
+	rs := append([][2]int64(nil), z.ranges[id]...)
+	packets := z.packets
+	z.mu.Unlock()
+	sort.Slice(rs, func(i, j int) bool { return rs[i][0] < rs[j][0] })
+	end := int64(0)
+	for _, r := range rs {
+		if r[0] > end {
+			break
+		}
+		end = max(end, r[1])
+	}
+	return end >= n, packets
+}
+
+// zeroRTTPackets returns the number of 0-RTT packets coalesced in datagram b
+// (RFC 9000 section 17.2; RFC 9369 section 3.2 for the QUIC v2 type). Header
+// protection leaves the type bits and the Length field in the clear.
+func zeroRTTPackets(b []byte) int {
 	total := 0
 	for len(b) >= 7 && b[0]&0x80 != 0 {
 		version := uint32(b[1])<<24 | uint32(b[2])<<16 | uint32(b[3])<<8 | uint32(b[4])
@@ -702,7 +789,7 @@ func zeroRTTLength(b []byte) int {
 		}
 		pos += n
 		if zeroRTT {
-			total += int(length)
+			total++
 		}
 		if pos+int(length) > len(b) {
 			return total

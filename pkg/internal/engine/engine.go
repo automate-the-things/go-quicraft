@@ -141,6 +141,11 @@ func NewEngine(cfg config.HostConfig, ldb logdb.LogDB, sender MessageSender, bar
 	var globalRL *server.RateLimiter
 	if cfg.MaxTotalInMemLogSize > 0 && cfg.MaxTotalInMemLogSize != config.NoLimit {
 		globalRL = server.NewRateLimiter(cfg.MaxTotalInMemLogSize)
+		// The host limit counts the entries the log store holds as well
+		// as the unapplied ones.
+		if rep, ok := ldb.(logdb.LogMemoryReporter); ok {
+			globalRL.SetStoredSource(rep.TotalLogMemory)
+		}
 	}
 
 	// Compute tick interval from RTTMillisecond. Each Raft tick
