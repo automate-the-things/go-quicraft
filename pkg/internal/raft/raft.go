@@ -1056,6 +1056,15 @@ func (r *raft) recordUnreadableLogVoteDenial(from uint64) {
 // receiving AppendEntries from the winning leader), the vote must be
 // preserved to prevent double-voting.
 func (r *raft) becomeFollower(term, leaderID uint64) {
+	// A role change, and a leader that is unknown or another than the one
+	// this replica followed, ends quiesce and restarts the idle count: the
+	// quiesced clock belongs to the leader that quiesced the shard. A leader
+	// that steps down for lack of a quorum while quiesced would otherwise
+	// wait the quiesced election timeout (30 election timeouts) before it
+	// campaigns.
+	if r.state != follower || leaderID == noLeader || leaderID != r.leaderID {
+		r.exitQuiesce()
+	}
 	r.stepFunc = stepFollower
 	r.tickFunc = tickFollower
 	r.state = follower
@@ -1105,6 +1114,7 @@ func (r *raft) becomeCandidate() {
 	r.transferTarget = noNode
 	r.transferElapsed = 0
 	r.pendingConfigChange = false
+	r.exitQuiesce() // role change: see becomeFollower
 	r.resetElectionTimeout()
 	r.electionTick = 0
 	r.resetVotes()
@@ -1127,6 +1137,7 @@ func (r *raft) becomePreCandidate() {
 	r.transferTarget = noNode
 	r.transferElapsed = 0
 	r.pendingConfigChange = false
+	r.exitQuiesce() // role change: see becomeFollower
 	r.resetElectionTimeout()
 	r.electionTick = 0
 	r.resetVotes()
@@ -1172,6 +1183,9 @@ func (r *raft) becomeLeader() error {
 			"term", r.term)
 		return ErrTooManyVotingMembers
 	}
+	// Role change: see becomeFollower. The new leader counts its idle
+	// ticks from its election, not from an earlier tenure.
+	r.exitQuiesce()
 	r.stepFunc = stepLeader
 	r.tickFunc = tickLeader
 	r.state = leader
@@ -1516,6 +1530,11 @@ func stepFollower(r *raft, msg proto.Message) error {
 		// Checked before the no-leader refusal so the binding is consumed
 		// either way, and before forwarding, which would drop it. A bound
 		// change is refused for its own entry; the others go on.
+		//
+		// Client activity, recorded before any refusal: it exits quiesce so
+		// the election timer runs at normal speed, and a leaderless replica
+		// that a client is waiting on campaigns after the normal timeout.
+		r.recordActivity()
 		var notLeader error
 		if r.leaderID == noLeader {
 			notLeader = &NotLeaderError{LeaderID: 0}
@@ -1528,9 +1547,6 @@ func stepFollower(r *raft, msg proto.Message) error {
 			return notLeader
 		}
 		msg.Entries = entries
-		// Client activity: exit quiesce so the election timer runs at
-		// normal speed while proposals are in flight.
-		r.recordActivity()
 		// Forward to leader.
 		//
 		// COPY the entries first: msg.Entries aliases the step worker's REUSABLE
@@ -1565,12 +1581,6 @@ func stepFollower(r *raft, msg proto.Message) error {
 	}
 }
 
-// stepCandidate handles messages when the node is a candidate or
-// pre-candidate. Vote responses are filtered by state to prevent
-// stale PreVoteResp messages from being counted as real votes
-// after a preCandidate→candidate transition within the same inbox
-// batch. Without this guard, multiple candidates can independently
-// reach quorum at the same term, violating Raft's safety property.
 // stepDownToFollower abandons a candidacy because a leader for this term (or
 // a later one) has made itself known, or because a term-less local install
 // arrived (see below).
@@ -1602,6 +1612,12 @@ func (r *raft) stepDownToFollower(msg proto.Message) {
 	r.becomeFollower(term, msg.From)
 }
 
+// stepCandidate handles messages when the node is a candidate or
+// pre-candidate. Vote responses are filtered by state to prevent
+// stale PreVoteResp messages from being counted as real votes
+// after a preCandidate→candidate transition within the same inbox
+// batch. Without this guard, multiple candidates can independently
+// reach quorum at the same term, violating Raft's safety property.
 func stepCandidate(r *raft, msg proto.Message) error {
 	switch msg.Type {
 	case proto.RequestVoteResp:
@@ -1843,10 +1859,10 @@ func tickLeader(r *raft) {
 	}
 
 	// Try to enter quiesce. Block quiesce entry when a leader transfer
-	// is active, because quiesce freezes the electionTick counter and
-	// transferElapsed would never increment, causing the transfer timer
-	// to stall indefinitely. The leader would reject proposals with
-	// ErrTransferInProgress until manually restarted.
+	// is active, because the quiesced path above returns before the
+	// transfer timeout check: transferElapsed would never increment and
+	// the transfer would never time out. The leader would reject
+	// proposals with ErrTransferInProgress until something woke it.
 	if r.transferTarget == noNode && r.quiesce.tryEnter() {
 		// Invalidate the lease on quiesce entry and restart the quiesced
 		// CheckQuorum cycle from zero so the lease must be re-earned
@@ -1855,6 +1871,14 @@ func tickLeader(r *raft) {
 		r.resetLeaseAcks()
 		r.electionTick = 0
 		r.broadcastQuiesce()
+		// One round of heartbeats on entry. The quiesced CheckQuorum
+		// counts only the acknowledgements recorded since the last
+		// check, and the next probe goes out on the same tick as the
+		// first quiesced check, too late for its answers to count. With
+		// HeartbeatRTT above 1 the last normal round can precede the
+		// last normal check, so without this round a leader whose peers
+		// are all alive would find no quorum and step down.
+		r.broadcastHeartbeat()
 	}
 }
 
@@ -5168,6 +5192,11 @@ func (r *raft) handleFollowerReadIndex(msg proto.Message) error {
 	if r.roleMismatch {
 		return ErrWitnessRoleMismatch
 	}
+	// Client activity, recorded before the refusals below: a read waits on
+	// a leader, so a quiesced replica wakes and its election timer runs at
+	// normal speed, whether it forwards the read or has no leader to send
+	// it to.
+	r.recordActivity()
 	if r.leaderID == noLeader {
 		return &NotLeaderError{LeaderID: 0}
 	}
@@ -5529,9 +5558,10 @@ func (r *raft) handleTimeoutNow(msg proto.Message) error {
 	// is repeated here rather than left to the shared campaign() call below —
 	// the same reason every gate above it is repeated.
 	//
-	// Refusing costs only liveness, and only for this round: the leader retries
-	// the transfer on its transfer timeout, and the ordinary election timeout
-	// campaigns normally once the log becomes readable again.
+	// Refusing costs only liveness, and only for this round: the leader
+	// abandons the transfer when its transfer timeout (one election timeout)
+	// lapses and resumes serving, and the ordinary election timeout campaigns
+	// normally once the log becomes readable again.
 	if _, ok := r.log.lastTerm(); !ok {
 		slog.Warn("ignoring TimeoutNow: local last log term unreadable",
 			"shard", r.shardID,
@@ -5722,8 +5752,6 @@ func (r *raft) drainFreeOrderMessages(heartbeatRespFree bool) []proto.Message {
 	return r.freeMsgBuf
 }
 
-// getRemote returns the remote tracker for a peer. Checks remotes first,
-// then observers, then witnesses. Returns nil if not found.
 // membershipKnown reports whether this replica knows a configuration at all.
 //
 // It cannot be answered from the remotes/observers/witnesses maps alone: those
@@ -5748,6 +5776,8 @@ func (r *raft) isKnownMember(id uint64) bool {
 	return id == r.replicaID || r.getRemote(id) != nil
 }
 
+// getRemote returns the remote tracker for a peer. Checks remotes first,
+// then observers, then witnesses. Returns nil if not found.
 func (r *raft) getRemote(id uint64) *remote {
 	if rm, ok := r.remotes[id]; ok {
 		return rm
