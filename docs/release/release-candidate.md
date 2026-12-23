@@ -29,7 +29,7 @@ go-qrdb runs on the candidate in staging for 7 days without a Raft fault (approv
 | # | What must be true | Proof |
 |---|---|---|
 | 12 | The candidate is signed and tagged, and its wire and disk layouts agree with rc.2 | `make release-candidate VERSION=<rc>`, with **new** `scripts/check-disk-format.sh v1.0.0-rc.2` |
-| 13 | Every release gate passes on the tag | `release.yml`, with the new upgrade and clusterproof gates. Clusterproof is not in it today |
+| 13 | Every release gate passes on the tag | `release.yml`, with its upgrade gate and its process-crash gate (`make test-clusterproof` and `test/durable`) |
 
 The build job builds each released source module and uploads its unsigned
 CycloneDX JSON SBOM to the workflow run. A separate publish job in the

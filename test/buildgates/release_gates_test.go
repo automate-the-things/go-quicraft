@@ -279,7 +279,7 @@ func TestReleaseGates_FuzzEveryPackage(t *testing.T) {
 	}{
 		{"release matrix", "release.yml", "          - " + probe + "\n", ""},
 		{"FUZZ_MUT_PKGS", "Makefile", "./pkg/internal/transport/revocation " + probe, "./pkg/internal/transport/revocation"},
-		{"fuzz-all", "Makefile", " fuzz-kv", ""},
+		{"fuzz-all", "Makefile", "fuzz-revocation fuzz-kv", "fuzz-revocation"},
 	} {
 		yml, mk := releaseYML, makefile
 		target := &mk
