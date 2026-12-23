@@ -302,18 +302,10 @@ func requireWitnessRefusesSessionCalls(t *testing.T, w, leader *Host) {
 	}
 }
 
-// startRoleMismatchedReplica starts three voters with k = v committed, adds
-// replica 4 as a witness and starts it as a full replica, so its configured
-// role disagrees with the membership. It returns the cluster, replica 4's node
-// and the shard config replica 4 was started with.
-func startRoleMismatchedReplica(t *testing.T) (*observerCluster, *observerNode, config.Config) {
+// addReplica4AsWitness commits replica 4's admission as a witness through
+// whichever voter leads.
+func addReplica4AsWitness(t *testing.T, c *observerCluster, n *observerNode) {
 	t.Helper()
-	c := newObserverCluster(t)
-	c.startVoters()
-	c.put("k", "v")
-
-	// Replica 4 is added as a witness but started as a full replica.
-	n := c.nodes[observerID-1]
 	admitted := func(id uint64) bool {
 		m, err := c.host(id).ShardMembership(observerShard)
 		if err != nil || m == nil {
@@ -339,6 +331,21 @@ func startRoleMismatchedReplica(t *testing.T) (*observerCluster, *observerNode, 
 	}) {
 		t.Fatalf("SyncRequestAddWitnessWithIdentity never committed: %v", lastErr)
 	}
+}
+
+// startRoleMismatchedReplica starts three voters with k = v committed, adds
+// replica 4 as a witness and starts it as a full replica, so its configured
+// role disagrees with the membership. It returns the cluster, replica 4's node
+// and the shard config replica 4 was started with.
+func startRoleMismatchedReplica(t *testing.T) (*observerCluster, *observerNode, config.Config) {
+	t.Helper()
+	c := newObserverCluster(t)
+	c.startVoters()
+	c.put("k", "v")
+
+	// Replica 4 is added as a witness but started as a full replica.
+	n := c.nodes[observerID-1]
+	addReplica4AsWitness(t, c, n)
 	scfg := testShardConfig(observerShard, observerID)
 	scfg.CheckQuorum = config.BoolPtr(false)
 	scfg.MemberIdentities = c.voterIdentities()
@@ -774,5 +781,107 @@ func TestStaleRead_RoleMismatchRefusedBeforeEngineLoad(t *testing.T) {
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("StartShard did not return after SaveBootstrap was released")
+	}
+}
+
+// lookupGateSM is a state machine whose Lookup counts its callers and then
+// waits until release is closed or the read's context ends.
+type lookupGateSM struct {
+	mockStateMachine
+	entered *atomic.Int64
+	release <-chan struct{}
+}
+
+func (s *lookupGateSM) Lookup(ctx context.Context, query interface{}) (interface{}, error) {
+	s.entered.Add(1)
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return s.mockStateMachine.Lookup(ctx, query)
+}
+
+// TestLocalReads_RoleMismatchDuringLookupRefused checks that a local read
+// whose lookup was overtaken by the membership naming the replica a witness
+// drops the answer. Replica 4 starts as a full replica before the membership
+// lists it, so the reads pass the role check and wait in the lookup; then
+// its admission as a witness commits and the replica latches the mismatch;
+// then the lookups return, and every read must refuse.
+func TestLocalReads_RoleMismatchDuringLookupRefused(t *testing.T) {
+	c := newObserverCluster(t)
+	c.startVoters()
+	c.put("k", "v")
+	n := c.nodes[observerID-1]
+
+	var entered atomic.Int64
+	release := make(chan struct{})
+	var released atomic.Bool
+	releaseLookups := func() {
+		if released.CompareAndSwap(false, true) {
+			close(release)
+		}
+	}
+	t.Cleanup(releaseLookups)
+	create := func(_, _ uint64) interface{} {
+		return &lookupGateSM{entered: &entered, release: release}
+	}
+	scfg := testShardConfig(observerShard, observerID)
+	scfg.CheckQuorum = config.BoolPtr(false)
+	scfg.MemberIdentities = c.voterIdentities()
+	if err := n.host.StartShard(nil, true, create, scfg); err != nil {
+		t.Fatalf("replica 4 StartShard(join=true): %v", err)
+	}
+	ns, err := n.host.getNode(observerShard)
+	if err != nil {
+		t.Fatalf("getNode (replica 4): %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	reads := map[string]func() error{
+		"StaleRead": func() error {
+			_, err := n.host.StaleRead(ctx, observerShard, []byte("k"))
+			return err
+		},
+		"QueryLocalNode": func() error {
+			_, err := n.host.QueryLocalNode(ctx, observerShard, []byte("k"))
+			return err
+		},
+		"StaleReadBuf": func() error {
+			_, rel, err := n.host.StaleReadBuf(ctx, observerShard, []byte("k"))
+			rel()
+			return err
+		},
+	}
+	type outcome struct {
+		name string
+		err  error
+	}
+	done := make(chan outcome, len(reads))
+	for name, read := range reads {
+		go func() { done <- outcome{name, read()} }()
+	}
+	if !waitUntil(20*time.Second, func() bool { return entered.Load() == int64(len(reads)) }) {
+		t.Fatalf("%d of %d reads reached the lookup", entered.Load(), len(reads))
+	}
+	if n.host.roleMismatch(ns) {
+		t.Fatal("fixture: replica 4 reports a role mismatch before its admission")
+	}
+
+	addReplica4AsWitness(t, c, n)
+	if !waitUntil(20*time.Second, func() bool { return n.host.roleMismatch(ns) }) {
+		t.Fatal("replica 4 never latched the role mismatch of its admission as a witness")
+	}
+	releaseLookups()
+	for range reads {
+		select {
+		case o := <-done:
+			if !errors.Is(o.err, ErrInvalidOperation) {
+				t.Errorf("%s across the role change = %v, want ErrInvalidOperation", o.name, o.err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("a read did not return after its lookup was released")
+		}
 	}
 }
