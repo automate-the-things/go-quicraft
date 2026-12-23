@@ -35,20 +35,25 @@ import (
 const consensusNightlyFile = "consensus-nightly.yml"
 
 // consensusSuite is one consensus-evidence suite the nightly must invoke:
-// some step's run script contains every one of the markers.
+// some step's run script contains every one of the markers, all on one
+// command line when oneLine is set. One line tells the suites apart: the
+// fresh-seeds script builds the package with go test -c on one line and
+// replays TestClusterSim_Replay on another, so it does not run the
+// pull-request seeds.
 type consensusSuite struct {
 	name    string
 	markers []string
+	oneLine bool
 }
 
 // consensusSuites are the suites of docs/plans/1466.md: the simulated
 // cluster (the pull-request seeds, then more seeds replayed one at a time),
 // the live-fault suites on real QUIC, and linearizability under live faults.
 var consensusSuites = []consensusSuite{
-	{name: "the simulated cluster tests", markers: []string{"go test", "TestClusterSim_", "./pkg/internal/raft"}},
-	{name: "the simulated cluster on more seeds than the pull-request run", markers: []string{"TestClusterSim_Replay", "-sim.seed="}},
-	{name: "make ci-netfault", markers: []string{"make ci-netfault"}},
-	{name: "make ci-fault-linearizability", markers: []string{"make ci-fault-linearizability"}},
+	{name: "the simulated cluster tests", markers: []string{"go test", "TestClusterSim_", "./pkg/internal/raft"}, oneLine: true},
+	{name: "the simulated cluster on more seeds than the pull-request run", markers: []string{"TestClusterSim_Replay", "-sim.seed="}, oneLine: true},
+	{name: "make ci-netfault", markers: []string{"make ci-netfault"}, oneLine: true},
+	{name: "make ci-fault-linearizability", markers: []string{"make ci-fault-linearizability"}, oneLine: true},
 	fuzzSuite,
 	clusterproofSuite,
 }
@@ -78,6 +83,16 @@ var clusterproofSuite = consensusSuite{
 
 // replaySuite is the suite whose seeds are replayed one at a time.
 var replaySuite = consensusSuites[1]
+
+// faultLinearizabilitySuite is the suite whose failed cases are reported
+// with their seeds.
+var faultLinearizabilitySuite = consensusSuites[3]
+
+// crashSeedMarkers are what the fault-linearizability script's one line
+// holds when it reports the running case's seed after the run failed with
+// no case recorded: a test binary that times out or crashes prints no
+// "--- FAIL:" line for the case it was running.
+var crashSeedMarkers = []string{`"$rc"`, `-z "$failed"`, `seed_of[$cur]`}
 
 // seedsJob comments a failed night's seeds and their replay commands on the
 // open failure issue, after failure-issue has opened or updated it.
@@ -145,6 +160,20 @@ func runsMarkers(run string, markers []string) bool {
 	return true
 }
 
+// runsSuite reports whether a step runs the suite: its run script contains
+// every marker, on one live line when the suite asks for one.
+func runsSuite(run string, s consensusSuite) bool {
+	if !s.oneLine {
+		return runsMarkers(run, s.markers)
+	}
+	for _, l := range strings.Split(run, "\n") {
+		if runsMarkers(l, s.markers) {
+			return true
+		}
+	}
+	return false
+}
+
 // isMessageLine reports whether a run-script line runs nothing a suite needs:
 // a comment, or a line that prints text (echo, printf) such as an error
 // annotation naming the replay command.
@@ -162,9 +191,13 @@ func consensusNightlyProblems(wf *nightlyWorkflow) []string {
 	var problems []string
 	for _, s := range consensusSuites {
 		found := false
-		for _, j := range wf.Jobs {
+		for name, j := range wf.Jobs {
+			// The seeds job only names replay commands in its comment.
+			if name == seedsJob {
+				continue
+			}
 			for _, st := range j.Steps {
-				if runsMarkers(st.Run, s.markers) {
+				if runsSuite(st.Run, s) {
 					found = true
 				}
 			}
@@ -269,6 +302,10 @@ func evidenceProblems(wf *nightlyWorkflow) []string {
 					problems = append(problems, "job "+name+": "+p)
 				}
 			}
+			if name != seedsJob && runsSuite(st.Run, faultLinearizabilitySuite) &&
+				!runsSuite(st.Run, consensusSuite{markers: crashSeedMarkers, oneLine: true}) {
+				problems = append(problems, "job "+name+": a run that times out or crashes does not report the running case's seed")
+			}
 		}
 		if fuzzes && !uploads {
 			problems = append(problems, "job "+name+" fuzzes but uploads no failing input (testdata/fuzz)")
@@ -365,66 +402,78 @@ func TestConsensusNightly_RunsEverySuite(t *testing.T) {
 }
 
 // TestConsensusNightly_RunsEverySuite_FailsWithoutASuite: the gate is not
-// vacuous. Removing the steps of any one suite from the real workflow, or
-// commenting its command out, makes it report that suite.
+// vacuous. Removing any one step that runs a suite, or every step of a job
+// that runs it, or commenting its command out, makes it report that suite.
 func TestConsensusNightly_RunsEverySuite_FailsWithoutASuite(t *testing.T) {
+	type mutation struct {
+		how string
+		fn  func(wf *nightlyWorkflow)
+	}
 	for _, s := range consensusSuites {
 		t.Run(s.name, func(t *testing.T) {
-			for _, mutate := range []struct {
-				how string
-				fn  func(st nightlyStep) (nightlyStep, bool)
-			}{
-				{"step removed", func(st nightlyStep) (nightlyStep, bool) {
-					return st, !runsMarkers(st.Run, s.markers)
-				}},
-				{"command commented out", func(st nightlyStep) (nightlyStep, bool) {
-					if runsMarkers(st.Run, s.markers) {
-						st.Run = "# " + strings.ReplaceAll(st.Run, "\n", "\n# ")
+			var mutations []mutation
+			wf := readConsensusNightly(t)
+			for _, name := range slices.Sorted(maps.Keys(wf.Jobs)) {
+				if name == seedsJob {
+					continue
+				}
+				runs := false
+				for i, st := range wf.Jobs[name].Steps {
+					if !runsSuite(st.Run, s) {
+						continue
 					}
-					return st, true
-				}},
-				// Only the message naming the replay command is left: an
-				// echo of "go test ... -run TestClusterSim_Replay
-				// -sim.seed=N" runs no seed.
-				{"invocation removed, its replay message kept", func(st nightlyStep) (nightlyStep, bool) {
-					if !runsMarkers(st.Run, s.markers) {
-						return st, true
+					runs = true
+					step := func(how string, edit func(st *nightlyStep) bool) mutation {
+						return mutation{how + " (job " + name + ", step " + st.Name + ")", func(wf *nightlyWorkflow) {
+							j := wf.Jobs[name]
+							j.Steps = slices.Clone(j.Steps)
+							if edit(&j.Steps[i]) {
+								j.Steps = slices.Delete(j.Steps, i, i+1)
+							}
+							wf.Jobs[name] = j
+						}}
 					}
-					var kept []string
-					for _, l := range strings.Split(st.Run, "\n") {
-						msg := strings.HasPrefix(strings.TrimSpace(l), "echo ")
-						if msg || !slices.ContainsFunc(s.markers, func(m string) bool { return strings.Contains(l, m) }) {
-							kept = append(kept, l)
-						}
-					}
-					st.Run = strings.Join(kept, "\n")
-					return st, true
-				}},
-			} {
+					mutations = append(mutations,
+						step("step removed", func(*nightlyStep) bool { return true }),
+						step("command commented out", func(st *nightlyStep) bool {
+							st.Run = "# " + strings.ReplaceAll(st.Run, "\n", "\n# ")
+							return false
+						}),
+						// Only the message naming the replay command is
+						// left: an echo of "go test ... -run
+						// TestClusterSim_Replay -sim.seed=N" runs no seed.
+						step("invocation removed, its replay message kept", func(st *nightlyStep) bool {
+							var kept []string
+							for _, l := range strings.Split(st.Run, "\n") {
+								msg := strings.HasPrefix(strings.TrimSpace(l), "echo ")
+								if msg || !slices.ContainsFunc(s.markers, func(m string) bool { return strings.Contains(l, m) }) {
+									kept = append(kept, l)
+								}
+							}
+							st.Run = strings.Join(kept, "\n")
+							return false
+						}),
+					)
+				}
+				if runs {
+					mutations = append(mutations, mutation{"every step of job " + name + " removed", func(wf *nightlyWorkflow) {
+						j := wf.Jobs[name]
+						j.Steps = nil
+						wf.Jobs[name] = j
+					}})
+				}
+			}
+			if len(mutations) == 0 {
+				t.Fatalf("the workflow has no step running %s", s.name)
+			}
+			want := "no step runs " + s.name + " "
+			for _, m := range mutations {
 				wf := readConsensusNightly(t)
-				removed := 0
-				for name, j := range wf.Jobs {
-					var kept []nightlyStep
-					for _, st := range j.Steps {
-						st2, keep := mutate.fn(st)
-						if !keep || st2.Run != st.Run {
-							removed++
-						}
-						if keep {
-							kept = append(kept, st2)
-						}
-					}
-					j.Steps = kept
-					wf.Jobs[name] = j
-				}
-				if removed == 0 {
-					t.Fatalf("%s: the workflow has no step running %s", mutate.how, s.name)
-				}
-				want := "no step runs " + s.name + " "
+				m.fn(wf)
 				if !slices.ContainsFunc(consensusNightlyProblems(wf), func(p string) bool {
 					return strings.HasPrefix(p, want)
 				}) {
-					t.Errorf("%s: the gate passed a workflow without %s", mutate.how, s.name)
+					t.Errorf("%s: the gate passed a workflow without %s", m.how, s.name)
 				}
 			}
 		})
@@ -498,6 +547,9 @@ func TestConsensusNightly_EvidenceProblemsFire(t *testing.T) {
 		}},
 		{"does not print its seed before it runs", func(wf *nightlyWorkflow) {
 			replaceInRuns(wf, "echo \"==> seed $seed\"", ":")
+		}},
+		{"does not report the running case's seed", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `seed_of[$cur]`, `seed_of[$name]`)
 		}},
 		{"no " + seedsJob + " job", func(wf *nightlyWorkflow) { delete(wf.Jobs, seedsJob) }},
 		{seedsJob + " does not need job failure-issue", func(wf *nightlyWorkflow) {
@@ -578,10 +630,10 @@ const (
 )
 
 var (
-	cyclesArg    = regexp.MustCompile(`-clusterproof\.cycles=(\d+)`)
-	seedArg      = regexp.MustCompile(`-clusterproof\.seed=(\S+)`)
-	fuzzPkgCall  = regexp.MustCompile(`\$\(call fuzz-pkg,\./([^)]+)\)`)
-	fuzzFuncDecl = regexp.MustCompile(`(?m)^func Fuzz\w*\(`)
+	cyclesArg          = regexp.MustCompile(`-clusterproof\.cycles=(\d+)`)
+	seedArg            = regexp.MustCompile(`-clusterproof\.seed=(\S+)`)
+	nightlyFuzzPkgCall = regexp.MustCompile(`\$\(call fuzz-pkg,\./([^)]+)\)`)
+	fuzzFuncDecl       = regexp.MustCompile(`(?m)^func Fuzz\w*\(`)
 	// shellRef is a value that is one shell variable: $NAME or ${NAME}.
 	shellRef = regexp.MustCompile(`^\$\{?(\w+)\}?$`)
 )
@@ -595,7 +647,7 @@ func fuzzedPackages(t *testing.T) []string {
 	for _, m := range nightlyFuzzMakeTargets {
 		found := false
 		for _, l := range makeRecipe(t, makefile, m) {
-			if sm := fuzzPkgCall.FindStringSubmatch(l); sm != nil {
+			if sm := nightlyFuzzPkgCall.FindStringSubmatch(l); sm != nil {
 				pkgs = append(pkgs, sm[1])
 				found = true
 			}

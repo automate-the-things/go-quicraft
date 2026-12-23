@@ -1632,8 +1632,9 @@ func openVerifiedSnapshotFile(fsys snapshotFS, dataPath string) (*verifiedSnapsh
 // shardID/replicaID. ErrSnapshotNotFound means the file does not exist: when
 // the open reports fs.ErrNotExist the record is read once more, because
 // snapshot GC may have removed the file after a newer snapshot was recorded,
-// and the open is retried once against a different, valid record. Every
-// other open error, and an error from the re-read, is returned wrapped. It
+// and the open is retried once against a different, valid record; a re-read
+// that finds no snapshot recorded is ErrSnapshotNotFound too. Every other
+// open error, and any other error from the re-read, is returned wrapped. It
 // returns the opened file, the record it belongs to and its data path.
 func (h *Host) openExportSnapshotFile(
 	shardID, replicaID uint64, snap logdb.Snapshot,
@@ -1647,6 +1648,9 @@ func (h *Host) openExportSnapshotFile(
 		return nil, snap, dataPath, fmt.Errorf("quicraft: open snapshot %s: %w", dataPath, err)
 	}
 	latest, err := h.logdb.GetSnapshot(shardID, replicaID)
+	if errors.Is(err, logdb.ErrNoSnapshot) {
+		return nil, snap, dataPath, ErrSnapshotNotFound
+	}
 	if err != nil {
 		return nil, snap, dataPath, fmt.Errorf("quicraft: open snapshot %s: %w", dataPath, err)
 	}
@@ -4929,6 +4933,12 @@ func (h *Host) peerAddressCoveredLocked(addr string) error {
 // is joining an existing cluster. create is the state machine factory.
 // cfg provides per-shard Raft configuration.
 //
+// On a restart the membership comes from what this replica persisted, not
+// from members: from the latest snapshot's record when there is one, else
+// rebuilt from the committed log (its bootstrap membership entry, with the
+// committed config changes above it re-applied). members seeds the shard's
+// configuration only when neither holds one, as on a genuine first start.
+//
 // ShardID and ReplicaID are taken from cfg. Both must be greater than zero.
 //
 // A replica configured as a witness (cfg.IsWitness) or an observer
@@ -5591,11 +5601,14 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	}
 
 	// Reclaim an import staging directory orphaned by a crash. ImportSnapshot
-	// writes the artifact PLAINTEXT and re-encrypts it immediately afterwards;
-	// a process killed between the two leaves the complete plaintext state
-	// machine under a name NOTHING else on the host enumerates (that invisibility
-	// is what keeps a half-written import out of snapshot GC and the DEK
-	// purge-floor scan), so without this sweep the exposure is permanent.
+	// writes the artifact into a staging directory and publishes it with one
+	// rename; a process killed before the rename leaves a half-written artifact
+	// under a name NOTHING else on the host enumerates (that invisibility is
+	// what keeps a half-written import out of snapshot GC and the DEK
+	// purge-floor scan), so without this sweep it is never reclaimed. With a
+	// barrier the import encrypts as it streams, so the orphan is CIPHERTEXT
+	// and a disk leak; the staging directory holds plaintext only on a shard
+	// with no barrier, whose at-rest form is plaintext anyway.
 	//
 	// A live staging directory is indistinguishable from an orphaned one by
 	// name, so the sweep runs only where no import can be in flight: this
@@ -6495,8 +6508,10 @@ func runStartClaimHook() {
 //
 // A read the leader cannot serve yet (a new leader that has not committed
 // an entry of its term, a leadership transfer in progress, an overloaded
-// leader, a role that no longer permits the read) fails fast with
-// ErrReadIndexNotReady; see ReadIndex. A forwarded ReadIndex or response
+// leader, a role that no longer permits the read) fails fast; see ReadIndex
+// for which error. During a leadership transfer the leader refuses its own
+// reads with ErrTransferInProgress, and a read a follower forwarded to it
+// fails with ErrReadIndexNotReady. A forwarded ReadIndex or response
 // lost in transit is bounded only by ctx, so callers must pass a deadline.
 //
 // With LeaseRead disabled, SyncRead never answers from a replica that
@@ -7199,7 +7214,10 @@ func (h *Host) registerPendingProposal(ns *nodeState, engNode *engine.Node, key 
 // of the current term commit, and on a follower or observer when the
 // leader refuses the forwarded read (it has not yet committed an entry of
 // its term, a leadership transfer is in progress, it is overloaded, or the
-// replica's role no longer permits the read). Retry after a short backoff.
+// replica's role no longer permits the read). During a leadership transfer
+// the leader refuses its own reads with ErrTransferInProgress instead, and a
+// read a follower forwarded to it fails with ErrReadIndexNotReady, since the
+// refusal reason does not travel back. Retry after a short backoff.
 // A forwarded ReadIndex or its response that is lost in transit is not
 // answered by anything; that wait is bounded only by ctx.
 func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, error) {
@@ -8076,6 +8094,10 @@ func (h *Host) LeaderIDAndTerm(shardID uint64) (uint64, uint64, bool, error) {
 // errors: ErrClosed, ErrDraining, an unknown shard, ErrInvalidOperation for a
 // witness (it cannot serve reads), ErrShardNotReady before the replica is
 // running, and ErrShardFailed once its failure latch has tripped.
+//
+// It does not look at a paused shard or a sealed barrier, so a ReadIndex can
+// still be refused with ErrShardPaused (see PauseShard) or ErrBarrierSealed
+// when this reports ready.
 func (h *Host) ShardReadReady(shardID uint64) (leaderID, term uint64, ready bool, err error) {
 	if h.closed.Load() {
 		return 0, 0, false, ErrClosed
@@ -8863,9 +8885,11 @@ func (e *SnapshotArtifactError) Unwrap() error { return e.Err }
 // never be imported, even by a caller that ignored the error. It is still not
 // an artifact and should be discarded.
 //
-// ErrSnapshotNotFound means no snapshot is recorded or its data file does not
-// exist. If snapshot GC removed the file between the lookup and the open, the
-// lookup is repeated once and a newer recorded snapshot is exported instead.
+// ErrSnapshotNotFound means no snapshot is recorded (the log store's
+// logdb.ErrNoSnapshot is reported as ErrSnapshotNotFound) or its data file
+// does not exist. Any other error from the log store is returned as it is.
+// If snapshot GC removed the file between the lookup and the open, the lookup
+// is repeated once and a newer recorded snapshot is exported instead.
 // Any other filesystem error from opening the file is returned wrapped, so a
 // permission, descriptor-limit or I/O failure is not mistaken for "none".
 func (h *Host) ExportSnapshot(ctx context.Context, shardID uint64, w io.Writer) error {
@@ -8886,6 +8910,9 @@ func (h *Host) ExportSnapshot(ctx context.Context, shardID uint64, w io.Writer) 
 	}
 
 	logdbSnap, err := h.logdb.GetSnapshot(shardID, ns.replicaID)
+	if errors.Is(err, logdb.ErrNoSnapshot) {
+		return ErrSnapshotNotFound
+	}
 	if err != nil {
 		return err
 	}

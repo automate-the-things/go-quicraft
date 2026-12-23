@@ -460,8 +460,8 @@ _integration-test-linearizability:
 	$(GOTEST) -tags=integration -timeout=600s $(INT_TEST_DIR)/linearizability/...
 
 # The integration command on the host: the IT_CMD that `make integration-test`
-# runs in the image for the `integration` job in .github/workflows/ci.yml, and
-# the `integration` gate in release.yml. Unlike _integration-test: no -v (large
+# runs in the image for the `integration` job in .github/workflows/ci.yml.
+# Unlike _integration-test: no -v (large
 # logs), and 1800s because shared runners are slower and -p 1 shares one
 # deadline.
 .PHONY: ci-integration
@@ -723,9 +723,13 @@ fuzz-revocation:
 fuzz-kv:
 	$(call fuzz-pkg,./pkg/sm/kv)
 
+.PHONY: fuzz-rsm
+fuzz-rsm:
+	$(call fuzz-pkg,./pkg/internal/rsm)
+
 .PHONY: fuzz-all
 fuzz-all: fuzz-proto fuzz-transport fuzz-waldb fuzz-seal fuzz-session fuzz-raft \
-          fuzz-batch fuzz-shamir fuzz-engine fuzz-revocation fuzz-kv
+          fuzz-batch fuzz-shamir fuzz-engine fuzz-revocation fuzz-kv fuzz-rsm
 
 # CI parity: identical to the `fuzz-seeds` job in .github/workflows/ci.yml.
 # -run=Fuzz without -fuzz runs each target over its seeds and committed corpus
@@ -746,7 +750,8 @@ ci-fuzz-seeds:
 FUZZ_MUT_PKGS ?= ./pkg/proto ./pkg/internal/transport ./pkg/internal/session \
                  ./pkg/internal/raft ./pkg/logdb/waldb ./pkg/seal ./pkg/batch \
                  ./pkg/crypto/shamir ./pkg/internal/engine \
-                 ./pkg/internal/transport/revocation ./pkg/sm/kv
+                 ./pkg/internal/transport/revocation ./pkg/sm/kv \
+                 ./pkg/internal/rsm
 # Each budget is the nightly's depth divided by FUZZ_MUT_DIVISOR.
 FUZZ_MUT_DIVISOR ?= 6
 
@@ -766,6 +771,7 @@ ci-fuzz-mutation:
 		  ./pkg/internal/engine)    base=480000 ;; \
 		  ./pkg/internal/transport/revocation) base=380000 ;; \
 		  ./pkg/sm/kv)              base=1500000 ;; \
+		  ./pkg/internal/rsm)       base=6000 ;; \
 		  *) echo "FAIL: no execution budget is calibrated for $$1 -- add one before adding the package to FUZZ_MUT_PKGS" >&2; return 1 ;; \
 		esac; \
 		case "$$2" in \
@@ -806,8 +812,8 @@ GOERRFS       := $(GO) test $(ERRFS_TAGS) -race -count=1 -v
 errfs-waldb:
 	$(GOERRFS) $(ERRFS_PKGS)
 
-# CI parity: identical to the `errfs` job in .github/workflows/ci.yml and the
-# `errfs` gate in release.yml. -race stays on because the tests inject I/O
+# CI parity: identical to the `make ci-errfs` step of the `toolchain-suites` job
+# in .github/workflows/ci.yml and the `errfs` gate in release.yml. -race stays on because the tests inject I/O
 # failures from concurrent goroutines.
 .PHONY: ci-errfs
 ci-errfs:
@@ -860,7 +866,7 @@ PERF_EXTRA ?=
 PERF_PROFILE ?=
 # Systems to run and to cover in generated documents. Generation fails if a
 # named system has no results, so narrow it explicitly:
-#   make perf-generate PERF_PROFILE=<profile> PERF_SYSTEMS=quicraft,dragonboat,openraft
+#   make perf-generate PERF_PROFILE=<profile> PERF_SYSTEMS="quicraft dragonboat openraft"
 PERF_SYSTEMS ?= all
 # ssh destination for the remote targets, e.g. PERF_HOST=user@bench-host.example.
 PERF_HOST ?=
@@ -938,7 +944,7 @@ perf-run: perf-build
 .PHONY: perf-generate
 perf-generate: perf-build
 	$(REQUIRE_PROFILE)
-	cd $(PERF_DIR) && ./perfcompare generate --profile=$(PROFILE_DIR) --systems=$(PERF_SYSTEMS)
+	cd $(PERF_DIR) && ./perfcompare generate --profile=$(PROFILE_DIR) --systems=$(subst $(space),$(comma),$(strip $(PERF_SYSTEMS)))
 
 .PHONY: perf-all
 perf-all: perf-run perf-generate
@@ -971,7 +977,7 @@ perf-remote:
 	@if [ -z "$(PERF_HOST)" ]; then \
 		echo "PERF_HOST is required (e.g. PERF_HOST=user@host)"; exit 1; fi
 	$(MODULE_AUTH_ENV) \
-	PERF_HOST=$(PERF_HOST) PERF_PROFILE=$(PERF_PROFILE) PERF_SYSTEMS=$(PERF_SYSTEMS) \
+	PERF_HOST=$(PERF_HOST) PERF_PROFILE=$(PERF_PROFILE) PERF_SYSTEMS='$(PERF_SYSTEMS)' \
 		BENCHTIME=$(BENCHTIME) PERF_TIMEOUT=$(PERF_TIMEOUT) \
 		$(PERF_DIR)/run-remote.sh all
 

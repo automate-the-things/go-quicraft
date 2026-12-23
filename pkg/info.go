@@ -254,8 +254,12 @@ type ReplicaProgress struct {
 // Host.DiagPipelineState for debugging stalls. Every field is a point-in-time
 // read; the fields are not captured atomically together.
 type PipelineDiag struct {
-	// CommitPending is true while a batch is handed to the commit worker and
-	// not yet persisted.
+	// CommitPending is true while one Raft update of the shard is in flight:
+	// handed to the commit worker and not yet through persistence and apply.
+	// No second update is extracted until it clears. The shard still ticks
+	// and steps inbound messages meanwhile, so heartbeats, elections and
+	// ReadIndex quorum keep making progress; a true value is not by itself a
+	// stall.
 	CommitPending bool `json:"commit_pending"`
 
 	// ProposalQueueLen is the number of proposals queued for the step worker.
