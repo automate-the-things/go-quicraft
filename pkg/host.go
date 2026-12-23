@@ -734,6 +734,23 @@ func isSealedLogWrite(err error) bool {
 	return waldb.IsCleanRefusal(err, ErrBarrierSealed)
 }
 
+// importRecordMayBeDurable reports whether a failed SaveSnapshot of an import
+// may still have left its record on disk: the store is poisoned (its fdatasync
+// failed, so neither the record nor a rollback is known durable), or the
+// write was not rolled back cleanly. The import's directory must then stay,
+// since the record may replay at the next open and name it.
+func importRecordMayBeDurable(err error) bool {
+	if errors.Is(err, waldb.ErrDBPoisoned) {
+		return true
+	}
+	var batchErr *waldb.BatchWriteError
+	if errors.As(err, &batchErr) {
+		return true
+	}
+	var walErr *waldb.WALWriteError
+	return errors.As(err, &walErr)
+}
+
 // unsealNotifier is the optional Barrier capability the engine's sealed-write
 // hold waits on; seal.Barrier implements it.
 type unsealNotifier interface {
@@ -10102,6 +10119,20 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 		Compression: header.Compression,
 	}
 	if saveErr := h.logdb.SaveSnapshot(shardID, replicaID, logdbSnap); saveErr != nil {
+		if importRecordMayBeDurable(saveErr) {
+			// The log store cannot say the record is absent: it may replay at
+			// the next open and name this directory, so the directory stays.
+			// A retry in this process is refused with
+			// *ImportSnapshotDirExistsError; after a restart it either
+			// completes the recorded import or is refused because the record
+			// did not survive.
+			published = false
+			h.logger.Warn("quicraft: import kept its snapshot directory: the log store "+
+				"failed while recording it and the record may be on disk; restart and "+
+				"repeat the import with the same artifact",
+				"shard", shardID, "replica", replicaID, "index", header.Index,
+				"dir", snapDir, "error", saveErr)
+		}
 		return saveErr
 	}
 	// Recorded: the directory is now the shard's snapshot and the rollback above

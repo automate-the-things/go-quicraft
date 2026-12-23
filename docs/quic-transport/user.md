@@ -215,7 +215,16 @@ The transport's internals are not exported. You see it through the
   peer at a replica's address does not present that replica's identity.
 - **`OnConnectionFailed`** fires for every failed dial, TLS refusals included.
 - **`OnPeerVerificationFailed`** (not in 1.0.0-rc.2) fires for every peer the
-  peer-verification hook refused, in either direction; see the next task.
+  peer-verification exchange refused, in either direction: a proof that is
+  missing, malformed, too large or of an unknown version, a hook that refuses
+  or fails, an exchange that runs out of time with the connection still open,
+  a 0-RTT connection, and a peer that refused this host
+  (`PeerVerificationRefusedByPeer`).
+  It does not fire when the connection itself ends during the exchange: the
+  peer closed it, the network was lost, or this host is stopping. Such a
+  connection is still not admitted, but it is not logged or counted as a
+  protocol violation; a dial that ends this way is reported to
+  `OnConnectionFailed` only. See the next task.
 
 ## Task: verify every peer with a hook
 
