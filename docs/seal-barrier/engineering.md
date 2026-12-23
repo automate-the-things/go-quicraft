@@ -239,7 +239,7 @@ Uninitialized ──Initialize()──▶ Unsealed ──Seal()──▶ Sealed
 
 | Method | Precondition | Postcondition |
 |---|---|---|
-| `Initialize` | Uninitialized | root key + salt generated, epoch-1 DEK derived, `HKDFVersion`/`Algorithm`/`LoadGeneration=1`/`StateMAC` stamped. **Does not call `StatePersister`.** |
+| `Initialize` | Uninitialized | root key + salt generated, epoch-1 DEK derived, `HKDFVersion`/`Algorithm`/`LoadGeneration=1`/`StateMAC` stamped. **Does not call `StatePersister`.** A failed `Initialize` leaves the barrier uninitialized with no claimed load generation and no context binding, so it can be retried or a stored sealed key loaded. |
 | `SetSealedRootKey` | any | blob validated and adopted; Sealed if it was Uninitialized |
 | `Unseal` | Sealed | root key unwrapped, `StateMAC` verified **before deriving any DEK**, blob claimed (`LoadGeneration+1`), DEKs re-derived for every known epoch, invocation budget re-established |
 | `Seal` | Unsealed | every key reference dropped; delegated encryptor cleared; `binding` reset to `ContextBindingUnresolved` |

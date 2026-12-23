@@ -365,6 +365,16 @@ Little-endian. Sorting makes identical tables produce identical bytes.
 violation returns `*BoundsError`, which matches `ErrSnapshotCorrupted`. It parses
 into a staging map and swaps it in only after the whole table parses.
 
+`MarshalTo` applies the reader's data limit at save time, before it writes the
+first byte: a cached response whose data is longer than 64 MiB fails the save
+with a `*MarshalError`, so no snapshot is written that the reader would
+refuse. The error names the client and series (the lowest, when several are
+over) and does not match `ErrSnapshotCorrupted`. Only the save is refused; the
+apply path keeps every result as it is, since replicas on different builds
+would otherwise hold different tables. The shard's snapshots fail, and are
+retried like any failed save, until the client acknowledges that response or
+its session ends.
+
 On recovery the adapter checks the replicated policy first (the table was
 written under the shard's limits, and a node whose `Config` disagrees with them
 is refused with `ErrSessionPolicyMismatch` before anything is read), decodes into a separate

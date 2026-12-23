@@ -62,6 +62,34 @@ func TestSentinelMappingsMatchQuicraft(t *testing.T) {
 	}
 }
 
+// A start the host refused because RemoveData retired the replica ID is
+// dragonboat's permanent removal, and the native error stays reachable.
+func TestTranslateError_ReplicaRetired(t *testing.T) {
+	native := &quicraft.ReplicaRetiredError{ShardID: 3, ReplicaID: 4}
+	for _, in := range []error{native, fmt.Errorf("start shard: %w", native)} {
+		got := translateError(in)
+		if !errors.Is(got, ErrReplicaRemoved) {
+			t.Errorf("translateError(%v) = %v, want ErrReplicaRemoved", in, got)
+		}
+		if !errors.Is(got, quicraft.ErrReplicaRetired) {
+			t.Errorf("translateError(%v) = %v, want quicraft.ErrReplicaRetired reachable", in, got)
+		}
+		var re *quicraft.ReplicaRetiredError
+		if !errors.As(got, &re) || re.ShardID != 3 || re.ReplicaID != 4 {
+			t.Errorf("translateError(%v): native *ReplicaRetiredError not reachable", in)
+		}
+		if errors.Is(got, ErrReplicaNotFound) || IsTempError(got) {
+			t.Errorf("translateError(%v) = %v: a retired replica is neither not-found nor temporary", in, got)
+		}
+		if again := translateError(got); again != got {
+			t.Errorf("translateError of a translated error = %v, want it unchanged", again)
+		}
+	}
+	if got := translateError(quicraft.ErrReplicaRetired); !errors.Is(got, ErrReplicaRemoved) {
+		t.Errorf("translateError(ErrReplicaRetired) = %v, want ErrReplicaRemoved", got)
+	}
+}
+
 func TestNewSentinels_AreStandalone(t *testing.T) {
 	// ErrLogDBNotCreatedOrClosed and ErrNoSnapshot are standalone errors,
 	// not mapped to quicraft sentinels.
@@ -298,7 +326,7 @@ func TestTranslateError_PackageLevelMappings(t *testing.T) {
 		t.Fatal("errorMappings package-level variable must not be nil")
 	}
 
-	const expectedCount = 41
+	const expectedCount = 42
 	if len(errorMappings) != expectedCount {
 		t.Errorf("errorMappings has %d entries, want %d", len(errorMappings), expectedCount)
 	}

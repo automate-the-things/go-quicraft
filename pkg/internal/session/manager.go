@@ -36,6 +36,11 @@ type Manager struct {
 	maxResponses uint64 // maximum cached responses per session
 	maxPerOwner  uint64 // maximum concurrent sessions per owner; 0 disables
 
+	// maxResponseData is the largest cached response MarshalTo writes:
+	// maxResponseDataSize, the limit the reader enforces, so every snapshot
+	// written can be read back. A field only so tests can lower it.
+	maxResponseData uint64
+
 	// ownerCounts is the secondary index the per-owner cap is decided from:
 	// ownerID -> number of live sessions registered under it. It is DERIVED
 	// state, reconstructible from sessions alone, and exists only so Register
@@ -78,6 +83,8 @@ func NewManager(maxTotal, maxResponses, maxPerOwner uint64) *Manager {
 		maxResponses: maxResponses,
 		maxPerOwner:  maxPerOwner,
 		ownerCounts:  make(map[uint64]uint64),
+
+		maxResponseData: maxResponseDataSize,
 	}
 }
 
@@ -416,6 +423,16 @@ func (m *Manager) MaxResponses() uint64 {
 // persisting it, because a restored count can then never disagree with the
 // table it describes.
 func (m *Manager) MarshalTo(w io.Writer) error {
+	// Refuse, before the first byte, a table the reader would reject: a
+	// cached response longer than the reader's limit. Only the save is
+	// refused; the apply path keeps every result as it is, because replicas
+	// on different builds would otherwise hold different session tables. The
+	// failed save is retried as any failed save, and succeeds once the client
+	// acknowledges the response or its session ends.
+	if err := m.checkResponseSizes(); err != nil {
+		return &MarshalError{Op: "check response sizes", Err: err}
+	}
+
 	// Write number of sessions.
 	var buf [8]byte
 	binary.LittleEndian.PutUint32(buf[:4], uint32(len(m.sessions)))
@@ -437,6 +454,34 @@ func (m *Manager) MarshalTo(w io.Writer) error {
 		}
 	}
 	return nil
+}
+
+// checkResponseSizes returns a *responseTooLargeError for the first cached
+// response, in client and series order, whose data is longer than
+// m.maxResponseData. It only reads the table.
+func (m *Manager) checkResponseSizes() error {
+	var bad *responseTooLargeError
+	for clientID, sess := range m.sessions {
+		for sid, result := range sess.responses {
+			size := uint64(len(result.Data))
+			if size <= m.maxResponseData {
+				continue
+			}
+			if bad == nil || clientID < bad.ClientID ||
+				(clientID == bad.ClientID && sid < bad.SeriesID) {
+				bad = &responseTooLargeError{
+					ClientID: clientID,
+					SeriesID: sid,
+					Size:     size,
+					Limit:    m.maxResponseData,
+				}
+			}
+		}
+	}
+	if bad == nil {
+		return nil
+	}
+	return bad
 }
 
 // marshalSession writes a single session to the writer.

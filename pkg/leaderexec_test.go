@@ -1140,8 +1140,13 @@ func TestExecuteOnLeader_LocalExecutionOwnsItsRequest(t *testing.T) {
 
 	buf[0] = 'Z' // the caller reuses its buffer while the handler still runs
 	close(gate)
-	if got := <-saw; got != "Xeq" {
-		t.Fatalf("the handler read %q, want %q: it shares the caller's buffer", got, "Xeq")
+	select {
+	case got := <-saw:
+		if got != "Xeq" {
+			t.Fatalf("the handler read %q, want %q: it shares the caller's buffer", got, "Xeq")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handler did not report what it read after its gate opened")
 	}
 }
 
@@ -1152,6 +1157,9 @@ func TestLeaderExecRouter_CloseWaitsForLocalExecutions(t *testing.T) {
 	c := newExecCluster(t)
 	h := c.hosts[1]
 	started, ended, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
 	var returned atomic.Bool
 	err := h.RegisterLeaderHandler(execShard, func(ctx context.Context, _ uint64, _ []byte) ([]byte, error) {
 		close(started)
@@ -1167,15 +1175,29 @@ func TestLeaderExecRouter_CloseWaitsForLocalExecutions(t *testing.T) {
 	c.elect(1, 5, 1)
 
 	res := c.execute(context.Background(), 1, "req")
-	<-started
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the in-process execution did not start")
+	}
 	closed := make(chan struct{})
 	go func() {
 		h.leaderExec.close()
 		close(closed)
 	}()
-	<-ended
-	close(release)
-	<-closed
+	select {
+	case <-ended:
+	case <-closed:
+		t.Fatal("close returned before the in-process execution's context ended")
+	case <-time.After(10 * time.Second):
+		t.Fatal("close did not end the in-process execution's context")
+	}
+	unblock()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("close did not return after the in-process execution returned")
+	}
 	if !returned.Load() {
 		t.Fatal("close returned while an in-process execution was still running")
 	}
@@ -1540,8 +1562,13 @@ func TestCompleteLeaderExec_AcceptsOnlyTheAnswerItAskedFor(t *testing.T) {
 	}
 
 	h.completeLeaderExec(&valid)
-	if out := <-call.done; out.status != leaderExecDeposed {
-		t.Fatalf("unknown status completed as %d, want leaderExecDeposed", out.status)
+	select {
+	case out := <-call.done:
+		if out.status != leaderExecDeposed {
+			t.Fatalf("unknown status completed as %d, want leaderExecDeposed", out.status)
+		}
+	default:
+		t.Fatal("a reply with an unknown status did not complete the attempt")
 	}
 	if _, ok := r.calls.Load(id); ok {
 		t.Fatal("completed attempt is still registered")
@@ -1553,8 +1580,13 @@ func TestCompleteLeaderExec_AcceptsOnlyTheAnswerItAskedFor(t *testing.T) {
 	reply.Hint, reply.Reject, reply.LogIndex = r.register(accepted), false, 0
 	reply.Entries = []proto.Entry{{Cmd: []byte("ok")}}
 	h.completeLeaderExec(&reply)
-	if out := <-accepted.done; out.status != leaderExecOK || !bytes.Equal(out.payload, []byte("ok")) {
-		t.Fatalf("reply completed as %+v, want the payload", out)
+	select {
+	case out := <-accepted.done:
+		if out.status != leaderExecOK || !bytes.Equal(out.payload, []byte("ok")) {
+			t.Fatalf("reply completed as %+v, want the payload", out)
+		}
+	default:
+		t.Fatal("an accepted reply did not complete the attempt")
 	}
 }
 
@@ -1594,8 +1626,13 @@ func TestHandleMessage_LeaderExecTrafficIsBoundToASender(t *testing.T) {
 	if err := handler.HandleMessage(genuine, certCoveringAs(memberID, memberAddr)); err != nil {
 		t.Fatalf("HandleMessage(genuine): %v", err)
 	}
-	if out := <-call.done; out.status != leaderExecOK || string(out.payload) != "ok" {
-		t.Fatalf("genuine answer completed as %+v", out)
+	select {
+	case out := <-call.done:
+		if out.status != leaderExecOK || string(out.payload) != "ok" {
+			t.Fatalf("genuine answer completed as %+v", out)
+		}
+	default:
+		t.Fatal("the genuine answer from member 2 did not complete the call")
 	}
 	if len(eng.delivered) != 0 {
 		t.Fatalf("%d leader-exec messages reached raft", len(eng.delivered))

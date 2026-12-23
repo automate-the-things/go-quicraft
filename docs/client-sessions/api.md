@@ -28,7 +28,7 @@ func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session,
 |---|---|
 | Request | the shard; for the owner form, the embedder's principal ID; for `RegisterSession`, a session built with `NewSession` or `NewSessionWithOwner` |
 | Response | a registered `*Session`, ready for its first proposal |
-| Errors | `ErrSessionsUnsupportedOnDisk`; `*SessionError` wrapping `ErrInvalidOperation` when the shard refused the registration (shard full, owner at its cap, or the client ID already registered); `*SessionError` wrapping `ErrInvalidSession` for a zero client ID (`RegisterSession`); `ErrInvalidSession` for a nil session (`RegisterSession`); `*HostInitError` wrapping `ErrEntropyDegenerate` when the system CSPRNG returns only zeros (`NewSession`, `NewSessionWithOwner`); the proposal errors below; `ErrTimeout` or `ErrCanceled` |
+| Errors | `ErrSessionsUnsupportedOnDisk`; `*SessionError` wrapping `ErrInvalidOperation` when the shard refused the registration (shard full, owner at its cap, or the client ID already registered); `*SessionError` wrapping `ErrInvalidSession` for a zero client ID or the reserved `sm.ResultSessionExpired` (`RegisterSession`; `NewSession` never draws either); `ErrInvalidOperation`, unwrapped and before anything is proposed, on a witness, which keeps no session table; `ErrInvalidSession` for a nil session (`RegisterSession`); `*HostInitError` wrapping `ErrEntropyDegenerate` when the system CSPRNG returns only zeros (`NewSession`, `NewSessionWithOwner`); the proposal errors below; `ErrTimeout` or `ErrCanceled` |
 | Permission | none; `ClientID` and `OwnerID` are not authenticated by this library |
 
 `NewSession` draws the client ID from the system CSPRNG (never zero) and
@@ -36,6 +36,10 @@ registers it through the log, so it can fail like any proposal and blocks until
 the registration is applied or `ctx` ends. `RegisterSession` registers a
 caller-chosen client ID, which is how a client that persists its ID survives its
 own restart.
+
+A witness keeps no session table, so it refuses these calls and `CloseSession`
+at once with `ErrInvalidOperation`: it would never apply the entry its caller
+waits for. Call the session API on a full replica.
 
 ### Propose under a session
 
@@ -86,7 +90,8 @@ func (h *Host) CloseSession(ctx context.Context, shardID uint64, session *Sessio
 
 Proposes the unregister entry and returns a `RequestState` that completes when
 it is applied, releasing the session's cache and owner slot. Errors:
-`ErrSessionsUnsupportedOnDisk`, `ErrInvalidOperation` for a nil session,
+`ErrSessionsUnsupportedOnDisk`, `ErrInvalidOperation` for a nil session and
+on a witness (nothing is proposed),
 `ErrInvalidSession` for a no-op or wrong-shard session, and the proposal errors
 above. Registering and closing a session never return `ErrSessionBusy`,
 `*EntryTooLargeError` or `ErrDiskFull`.

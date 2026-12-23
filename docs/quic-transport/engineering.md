@@ -1078,10 +1078,18 @@ close that:
 | `minSnapshotReceiveBytesPerSec` | 1024 | Average throughput required past the grace period; far below any real link, it only evicts a peer trickling bytes to hold a slot |
 | `maxConsecutiveZeroLengthFrames` | 8 | A legitimate sender emits none, so a run of them is a peer burning the declared `ChunkCount` |
 
-Every rejection routes through `rejectStream` (before the first chunk) or
-`rejectSnapshot` (after it). Both fire `OnSnapshotRejected` (delivered on the
-host's listener dispatcher, installed with `SetListenerDispatcher`) and
-increment `IncSnapshotsRejected` with a reason from a closed label set (`shutdown`, `concurrency_limit`, `memory_budget`, `liveness`,
+Every transfer the receiver refuses or discards fires `OnSnapshotRejected`
+exactly once (delivered on the host's listener dispatcher, installed with
+`SetListenerDispatcher`) and increments `IncSnapshotsRejected` exactly once.
+A refusal routes through `rejectStream` or `rejectSnapshot`, which do both. A
+transfer that ends before every declared chunk arrived does both too, with
+the reason `shutdown` when the transport is stopping, `malformed` when the
+header declared no chunks, and `io_error` otherwise (an early EOF or a failed
+read deadline). A complete transfer the host fails to store (the snapshot
+handler returns an error) is logged and counted as `io_error`, but does not
+fire `OnSnapshotRejected`, which reports only a transfer that did not
+complete; a handler that returns no error (a duplicate or a declined
+snapshot) is not counted. The reason comes from a closed label set (`shutdown`, `concurrency_limit`, `memory_budget`, `liveness`,
 `malformed`, `io_error`, `policy`, `unauthorized`, `not_accepting`). The set is
 closed deliberately: the label
 feeds Prometheus, and a per-transfer string would create unbounded child series.

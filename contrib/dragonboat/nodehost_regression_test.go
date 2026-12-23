@@ -571,6 +571,93 @@ func TestNodeHost_QueryRaftLog_OutOfRange(t *testing.T) {
 	}
 }
 
+// The range an out-of-range query reports is half-open, like the range of a
+// completed query: passed straight back to QueryRaftLog it yields every
+// retained entry, the newest included.
+func TestNodeHost_QueryRaftLog_OutOfRangeLogRangeIsHalfOpen(t *testing.T) {
+	nh := newTestNodeHost(t)
+	startTestShard(t, nh, 1, 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	session := nh.GetNoOPSession(1)
+	for i := 0; i < 5; i++ {
+		if _, err := nh.SyncPropose(ctx, session, []byte("range")); err != nil {
+			t.Fatalf("SyncPropose %d: %v", i, err)
+		}
+	}
+	hostRange, err := nh.host.LogRange(1)
+	if err != nil {
+		t.Fatalf("host LogRange: %v", err)
+	}
+
+	reported := queryRaftLogResult(t, nh, 1_000_000, 1_000_010)
+	if !reported.RequestOutOfRange() {
+		t.Fatalf("result code = %v, want RequestOutOfRange", reported.code)
+	}
+	_, lr := reported.RaftLogs()
+	want := LogRange{FirstIndex: hostRange.FirstIndex, LastIndex: hostRange.LastIndex + 1}
+	if lr != want {
+		t.Fatalf("reported LogRange = %+v, want %+v (host range %+v)", lr, want, hostRange)
+	}
+
+	completed := queryRaftLogResult(t, nh, lr.FirstIndex, lr.LastIndex)
+	if !completed.Completed() {
+		t.Fatalf("query over the reported range: code = %v, want RequestCompleted", completed.code)
+	}
+	entries, _ := completed.RaftLogs()
+	if len(entries) == 0 {
+		t.Fatal("query over the reported range returned no entries")
+	}
+	if got := entries[len(entries)-1].Index; got != hostRange.LastIndex {
+		t.Fatalf("newest entry returned = %d, want %d", got, hostRange.LastIndex)
+	}
+}
+
+// A replica whose log never held an entry reports the zero range, and so
+// does a shard the host does not have.
+func TestNodeHost_AvailableLogRange_EmptyLogIsZeroRange(t *testing.T) {
+	nh := newTestNodeHost(t)
+	if lr := nh.availableLogRange(7); lr != (LogRange{}) {
+		t.Fatalf("availableLogRange(missing shard) = %+v, want the zero range", lr)
+	}
+
+	cfg := dbConfig.Config{
+		ShardID: 2, ReplicaID: 2,
+		ElectionRTT: 5, HeartbeatRTT: 1, CheckQuorum: true,
+	}
+	if err := nh.StartReplica(nil, true, testSMFactory(), cfg); err != nil {
+		t.Fatalf("StartReplica(join): %v", err)
+	}
+	hostRange, err := nh.host.LogRange(2)
+	if err != nil {
+		t.Fatalf("host LogRange: %v", err)
+	}
+	if hostRange.FirstIndex != 0 || hostRange.LastIndex != 0 {
+		t.Fatalf("host LogRange of a joining replica = %+v, want 0 and 0", hostRange)
+	}
+	if lr := nh.availableLogRange(2); lr != (LogRange{}) {
+		t.Fatalf("availableLogRange(empty log) = %+v, want the zero range", lr)
+	}
+}
+
+// queryRaftLogResult runs QueryRaftLog and returns its pre-resolved result.
+func queryRaftLogResult(t *testing.T, nh *NodeHost, first, last uint64) RequestResult {
+	t.Helper()
+	rs, err := nh.QueryRaftLog(1, first, last, 1<<20)
+	if err != nil {
+		t.Fatalf("QueryRaftLog(%d, %d): %v", first, last, err)
+	}
+	defer rs.Release()
+	select {
+	case r := <-rs.ResultC():
+		return r
+	case <-time.After(time.Second):
+		t.Fatal("pre-resolved RequestState must never block")
+	}
+	return RequestResult{}
+}
+
 // ---------------------------------------------------------------------------
 // L: Sync* methods reject an already-expired deadline
 // ---------------------------------------------------------------------------

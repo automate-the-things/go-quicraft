@@ -1174,3 +1174,87 @@ func TestManager_RespondedToMonotonicallyAdvances(t *testing.T) {
 		t.Errorf("series 6 Value = %d, want 60", result.Value)
 	}
 }
+
+// countingWriter counts the bytes written to it.
+type countingWriter struct{ n int }
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.n += len(p)
+	return len(p), nil
+}
+
+// TestManager_MarshalTo_RefusesResultAboveReaderLimit checks the save-time
+// check: a cached result longer than the reader's limit fails MarshalTo before
+// any byte is written, with an error that is not ErrSnapshotCorrupted; a result
+// exactly at the limit round-trips; and once the client acknowledges the large
+// result the save succeeds and reads back.
+func TestManager_MarshalTo_RefusesResultAboveReaderLimit(t *testing.T) {
+	const limit = 16
+	m := NewManager(0, 0, 0)
+	if m.maxResponseData != maxResponseDataSize {
+		t.Fatalf("default maxResponseData = %d, want %d", m.maxResponseData, maxResponseDataSize)
+	}
+	m.maxResponseData = limit
+	if err := m.Register(7, 0, 1); err != nil {
+		t.Fatalf("Register(7): %v", err)
+	}
+	if err := m.Register(9, 0, 2); err != nil {
+		t.Fatalf("Register(9): %v", err)
+	}
+	atLimit := bytes.Repeat([]byte{'a'}, limit)
+	if err := m.RecordResult(7, 1, 0, 3, sm.Result{Value: 1, Data: atLimit}); err != nil {
+		t.Fatalf("RecordResult at limit: %v", err)
+	}
+	over := bytes.Repeat([]byte{'b'}, limit+1)
+	if err := m.RecordResult(9, 1, 0, 4, sm.Result{Value: 2, Data: over}); err != nil {
+		t.Fatalf("RecordResult over limit: %v", err)
+	}
+
+	var w countingWriter
+	err := m.MarshalTo(&w)
+	if err == nil {
+		t.Fatal("MarshalTo succeeded with a result above the limit")
+	}
+	if w.n != 0 {
+		t.Fatalf("MarshalTo wrote %d bytes before failing, want 0", w.n)
+	}
+	var me *MarshalError
+	if !errors.As(err, &me) {
+		t.Fatalf("error %T is not a *MarshalError: %v", err, err)
+	}
+	var tooLarge *responseTooLargeError
+	if !errors.As(err, &tooLarge) {
+		t.Fatalf("error does not wrap *responseTooLargeError: %v", err)
+	}
+	if tooLarge.ClientID != 9 || tooLarge.SeriesID != 1 ||
+		tooLarge.Size != limit+1 || tooLarge.Limit != limit {
+		t.Fatalf("responseTooLargeError = %+v, want client 9 series 1 size %d limit %d",
+			*tooLarge, limit+1, limit)
+	}
+	if errors.Is(err, ErrSnapshotCorrupted) {
+		t.Fatal("save-time refusal matches ErrSnapshotCorrupted")
+	}
+	// The check only reads: the oversized result is still cached.
+	if got, ok, dupErr := m.CheckDuplicate(9, 1, 5); dupErr != nil || !ok || !bytes.Equal(got.Data, over) {
+		t.Fatalf("CheckDuplicate after failed save = (%v, %v, %v), want the cached result", got, ok, dupErr)
+	}
+
+	// The client acknowledges series 1 with its next proposal; the large
+	// result is evicted and the save succeeds and reads back.
+	if err := m.RecordResult(9, 2, 1, 6, sm.Result{Value: 3}); err != nil {
+		t.Fatalf("RecordResult ack: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := m.MarshalTo(&buf); err != nil {
+		t.Fatalf("MarshalTo after acknowledgement: %v", err)
+	}
+	restored := NewManager(0, 0, 0)
+	restored.maxResponseData = limit
+	if err := restored.UnmarshalFrom(&buf); err != nil {
+		t.Fatalf("UnmarshalFrom: %v", err)
+	}
+	got, ok, dupErr := restored.CheckDuplicate(7, 1, 7)
+	if dupErr != nil || !ok || !bytes.Equal(got.Data, atLimit) {
+		t.Fatalf("restored result at the limit = (%v, %v, %v), want %q", got, ok, dupErr, atLimit)
+	}
+}
