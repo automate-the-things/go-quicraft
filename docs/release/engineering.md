@@ -91,8 +91,14 @@ release-owner approval and to allow only protected release tags. The release
 owner provisions the environment secret `RELEASE_SIGNING_KEY` with the release
 private key and the environment variable `RELEASE_SBOM_ALLOWED_SIGNERS` with
 the corresponding public allowed-signers line, using principal
-`go-quicraft-release`. A missing verifier or a missing or untrusted key fails
-publication.
+`go-quicraft-release`. That line has exactly three fields (principal, key type,
+key); a trailing key comment fails publication. The signing key must also be authorized by the
+canonical Git release trust anchor, `.release-allowed-signers` in the
+approved commit. For a public source export, the release owner provisions
+the environment variable `RELEASE_ALLOWED_SIGNERS` with the contents of
+the same allowed-signers file used for the maintainer's Git release.
+The tracked anchor takes precedence when present. A missing verifier or
+a missing or untrusted key fails publication.
 
 The GitHub release holds:
 
