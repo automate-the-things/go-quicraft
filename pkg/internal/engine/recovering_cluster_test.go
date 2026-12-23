@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
 
 // ---------------------------------------------------------------------------
@@ -50,6 +52,22 @@ type clusterRouter struct {
 	down    map[uint64]bool
 	// drop, when set, discards every message it returns true for.
 	drop func(proto.Message) bool
+
+	// grantMu guards grants. admit takes it while it still holds mu, in the
+	// critical section that admits the message, so every grant admitted
+	// under one filter is recorded before setDrop can install the next.
+	grantMu sync.Mutex
+	// grants records, in admission order, every granted real vote response
+	// the router admitted.
+	grants []voteGrant
+}
+
+// voteGrant is one granted RequestVoteResp the router admitted: voter granted
+// candidate its vote in term.
+type voteGrant struct {
+	term      uint64
+	voter     uint64
+	candidate uint64
 }
 
 // setDrop installs (or, with nil, removes) the router's message filter.
@@ -80,6 +98,13 @@ func (r *clusterRouter) kill(replicaID uint64) {
 	r.mu.Unlock()
 }
 
+// grantRecord returns a copy of the grants admitted so far.
+func (r *clusterRouter) grantRecord() []voteGrant {
+	r.grantMu.Lock()
+	defer r.grantMu.Unlock()
+	return append([]voteGrant(nil), r.grants...)
+}
+
 func (r *clusterRouter) Send(msgs []proto.Message) {
 	for i := range msgs {
 		r.deliver(msgs[i])
@@ -91,17 +116,29 @@ func (r *clusterRouter) SendSnapshot(msg proto.Message) {
 }
 
 func (r *clusterRouter) deliver(msg proto.Message) {
-	r.mu.RLock()
-	if r.down[msg.From] || r.down[msg.To] || (r.drop != nil && r.drop(msg)) {
-		r.mu.RUnlock()
-		return
-	}
-	e := r.engines[msg.To]
-	r.mu.RUnlock()
-	if e == nil {
+	e, ok := r.admit(msg)
+	if !ok || e == nil {
 		return
 	}
 	e.DeliverMessage(r.shardID, msg)
+}
+
+// admit decides whether msg is delivered and returns its destination engine.
+// A granted real vote response is recorded under the same read lock that
+// decided to admit it, so once setDrop returns every grant the previous
+// filter admitted is in the record.
+func (r *clusterRouter) admit(msg proto.Message) (*Engine, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.down[msg.From] || r.down[msg.To] || (r.drop != nil && r.drop(msg)) {
+		return nil, false
+	}
+	if msg.Type == proto.RequestVoteResp && !msg.Reject {
+		r.grantMu.Lock()
+		r.grants = append(r.grants, voteGrant{term: msg.Term, voter: msg.From, candidate: msg.To})
+		r.grantMu.Unlock()
+	}
+	return r.engines[msg.To], true
 }
 
 var _ MessageSender = (*clusterRouter)(nil)
@@ -283,8 +320,22 @@ func (c *testCluster) waitForLeader(t *testing.T, timeout time.Duration, skip ..
 // replica that is inert to Raft protocol traffic dissolves quorum with every
 // node still "up", and the whole shard stays leaderless for the unbounded
 // duration of user RecoverFromSnapshot code.
+//
+// The election is proven from the votes the router delivered, not from the
+// replicas' published views alone: election traffic is frozen from before
+// the last settlement check until after the kills, and the new leader must
+// hold a quorum of grants for its term that were all delivered after them.
 func TestRecovering_ClusterElectsLeaderWhileReplicasRecover(t *testing.T) {
-	c := newTestCluster(t, 1, 5)
+	appliers := make(map[uint64]*termApplier, 5)
+	for id := uint64(1); id <= 5; id++ {
+		appliers[id] = &termApplier{inner: newTestApplier(newTestSM())}
+	}
+	c := newTestCluster(t, 1, 5, withApplier(func(id uint64) Applier { return appliers[id] }))
+	state := func(id uint64) replicaState {
+		st := c.replicaState(id)
+		st.appliedTerm = appliers[id].appliedTerm.Load()
+		return st
+	}
 
 	if c.waitForLeader(t, 15*time.Second) == 0 {
 		t.Fatal("no leader elected in the initial cluster")
@@ -292,21 +343,29 @@ func TestRecovering_ClusterElectsLeaderWhileReplicasRecover(t *testing.T) {
 
 	// Choose the roles against one leader in one term: two followers are
 	// held in snapshot recovery, one stays healthy, and the last is killed
-	// alongside the leader. If leadership or the term moves before the
-	// kills, choose again: killing a former leader proves no election.
+	// alongside the leader.
 	//
 	// Raise the gate only once the cluster is settled: the leader has
-	// applied everything it committed, and each replica about to recover
-	// has applied the same index with no committed batch in flight. This
-	// mirrors the production rule: runRecovery raises the gate only for an
-	// install the step worker adopted, which it does only with commitPending
-	// clear (installs are deferred while a batch is in flight), and
+	// applied everything it committed, including an entry of its own term,
+	// and each replica about to recover has applied the same index and an
+	// entry of that term, with no committed batch in flight. This mirrors
+	// the production rule: runRecovery raises the gate only for an install
+	// the step worker adopted, which it does only with commitPending clear
+	// (installs are deferred while a batch is in flight), and
 	// snapshotAdoptionPending withholds extraction until the recovery seeds
 	// lastApplied. A recovery therefore never finds a committed batch in
 	// flight. Raising the gate on a replica whose step worker had already
 	// extracted the leader's first entry parked that batch in the apply gate
 	// with commitPending set, which withholds the replica's vote grants, so
-	// no quorum could elect a new leader.
+	// no quorum could elect a new leader. A replica can still extract a
+	// batch between the settlement check and the gate, so commitPending is
+	// read again once the gate is up and, if set, the round starts over.
+	//
+	// Election traffic is frozen before the last checks and stays frozen
+	// until after the kills, so no election can complete in between; a
+	// grant above the recorded term admitted before the freeze is already
+	// in the router's record when setDrop returns, so the check after it
+	// sees an election the leader's own view has not caught up with.
 	setGate := func(ids []uint64, on bool) {
 		for _, id := range ids {
 			c.replicas[id].node.SetRecovering(on)
@@ -321,13 +380,19 @@ func TestRecovering_ClusterElectsLeaderWhileReplicasRecover(t *testing.T) {
 		}
 		var ok bool
 		roles, ok = c.currentRoles()
-		if !ok || !rolesSettled(roles, c.replicaState) {
+		if !ok || !rolesSettled(roles, state) {
 			time.Sleep(5 * time.Millisecond)
 			continue
 		}
+		c.router.setDrop(isElectionTraffic)
+		if !frozenSettled(roles, c.router.grantRecord(), state) {
+			c.router.setDrop(nil)
+			continue
+		}
 		setGate(roles.recovering, true)
-		if !rolesCurrent(roles, c.replicaState) {
+		if !gateHeld(roles, state) {
 			setGate(roles.recovering, false)
+			c.router.setDrop(nil)
 			continue
 		}
 		break
@@ -336,19 +401,75 @@ func TestRecovering_ClusterElectsLeaderWhileReplicasRecover(t *testing.T) {
 
 	c.router.kill(roles.leader)
 	c.router.kill(roles.alsoKilled)
+	mark := len(c.router.grantRecord())
+	c.router.setDrop(nil)
 
-	newLeader := c.waitForLeader(t, 20*time.Second, roles.leader, roles.alsoKilled)
+	newLeader, newTerm := c.waitForElected(20*time.Second, roles.leader, roles.alsoKilled)
 	if newLeader == 0 {
 		t.Fatalf("no new leader elected after leader %d (term %d) was killed while replicas %v were recovering "+
 			"(live: healthy %d, recovering %v)", roles.leader, roles.term, roles.recovering, roles.healthy, roles.recovering)
 	}
-	if newLeader == roles.leader || newLeader == roles.alsoKilled {
-		t.Fatalf("new leader %d is a killed replica (leader %d, also killed %d)", newLeader, roles.leader, roles.alsoKilled)
+	if err := electionEvidence(roles, newLeader, newTerm, c.router.grantRecord(), mark); err != nil {
+		t.Fatal(err)
 	}
-	if st := c.replicaState(newLeader); st.term <= roles.term {
-		t.Fatalf("new leader %d leads term %d, not a term after the killed leader's term %d",
-			newLeader, st.term, roles.term)
+}
+
+// termApplier wraps an Applier and records the highest term of any entry it
+// applied, so the test can tell when a replica has applied an entry of the
+// leader's term (the leader's empty no-op reaches the Applier too).
+type termApplier struct {
+	inner       Applier
+	appliedTerm atomic.Uint64
+}
+
+func (a *termApplier) Apply(entries []proto.Entry, results []sm.Result) error {
+	if err := a.inner.Apply(entries, results); err != nil {
+		return err
 	}
+	for i := range entries {
+		for {
+			cur := a.appliedTerm.Load()
+			if entries[i].Term <= cur || a.appliedTerm.CompareAndSwap(cur, entries[i].Term) {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+var _ Applier = (*termApplier)(nil)
+
+// isElectionTraffic reports whether m is a message an election needs: real
+// and pre-vote requests and responses, and TimeoutNow.
+func isElectionTraffic(m proto.Message) bool {
+	switch m.Type {
+	case proto.RequestVote, proto.RequestVoteResp, proto.RequestPreVote, proto.RequestPreVoteResp, proto.TimeoutNow:
+		return true
+	}
+	return false
+}
+
+// waitForElected polls until a live replica not in skip reports itself the
+// leader of its own term, and returns it with that term, read together. It
+// returns zeros at the timeout.
+func (c *testCluster) waitForElected(timeout time.Duration, skip ...uint64) (uint64, uint64) {
+	skipped := make(map[uint64]bool, len(skip))
+	for _, s := range skip {
+		skipped[s] = true
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		for id := range c.replicas {
+			if skipped[id] {
+				continue
+			}
+			if st := c.replicaState(id); st.leaderID == id {
+				return id, st.term
+			}
+		}
+		time.Sleep(5 * time.Millisecond) // poll interval: a timeout returns zeros, not fatal, so not waitFor
+	}
+	return 0, 0
 }
 
 // clusterRoles is the split of a five-replica cluster that
@@ -363,12 +484,14 @@ type clusterRoles struct {
 }
 
 // replicaState is one replica's published view, read through accessors that
-// are safe from the test goroutine.
+// are safe from the test goroutine. appliedTerm is the highest term of an
+// entry its Applier applied, when the test tracks it.
 type replicaState struct {
 	leaderID      uint64
 	term          uint64
 	committed     uint64
 	applied       uint64
+	appliedTerm   uint64
 	commitPending bool
 }
 
@@ -403,23 +526,99 @@ func rolesCurrent(roles clusterRoles, state func(id uint64) replicaState) bool {
 }
 
 // rolesSettled reports whether the recorded leader still leads in the
-// recorded term, has applied everything it committed, and each replica about
-// to recover has applied that index with no committed batch in flight.
+// recorded term, has applied everything it committed and an entry of the
+// recorded term, and each replica about to recover has applied that index
+// and an entry of the recorded term, with no committed batch in flight.
 func rolesSettled(roles clusterRoles, state func(id uint64) replicaState) bool {
 	if !rolesCurrent(roles, state) {
 		return false
 	}
 	lst := state(roles.leader)
-	if lst.committed == 0 || lst.applied < lst.committed {
+	if lst.committed == 0 || lst.applied < lst.committed || lst.appliedTerm != roles.term {
 		return false
 	}
 	for _, id := range roles.recovering {
 		st := state(id)
-		if st.commitPending || st.applied < lst.committed {
+		if st.commitPending || st.applied < lst.committed || st.appliedTerm != roles.term {
 			return false
 		}
 	}
 	return true
+}
+
+// grantAboveTerm reports whether grants holds a grant for a term above term:
+// an election the recorded leader's own view may not have caught up with.
+func grantAboveTerm(grants []voteGrant, term uint64) bool {
+	for _, g := range grants {
+		if g.term > term {
+			return true
+		}
+	}
+	return false
+}
+
+// frozenSettled is the check made once election traffic is frozen: no grant
+// above the recorded term was delivered, and the roles are still settled.
+func frozenSettled(roles clusterRoles, grants []voteGrant, state func(id uint64) replicaState) bool {
+	return !grantAboveTerm(grants, roles.term) && rolesSettled(roles, state)
+}
+
+// gateHeld is the check made once the gates are raised: the recorded leader
+// still leads its term and neither recovering replica extracted a batch
+// between settlement and the gate.
+func gateHeld(roles clusterRoles, state func(id uint64) replicaState) bool {
+	if !rolesCurrent(roles, state) {
+		return false
+	}
+	for _, id := range roles.recovering {
+		if state(id).commitPending {
+			return false
+		}
+	}
+	return true
+}
+
+// electionEvidence checks that winner was elected in term after the kills:
+// term is above the recorded term, no grant for it was delivered before
+// mark, and at least two live replicas other than winner, one of them
+// recovering, granted winner their vote in term after mark.
+func electionEvidence(roles clusterRoles, winner, term uint64, grants []voteGrant, mark int) error {
+	if term <= roles.term {
+		return fmt.Errorf("new leader %d leads term %d, not a term after the killed leader's term %d",
+			winner, term, roles.term)
+	}
+	for _, g := range grants[:mark] {
+		if g.term == term {
+			return fmt.Errorf("replica %d granted replica %d its vote in term %d before the kills",
+				g.voter, g.candidate, term)
+		}
+	}
+	isRecovering := func(id uint64) bool {
+		return id == roles.recovering[0] || id == roles.recovering[1]
+	}
+	voters := make(map[uint64]bool)
+	fromRecovering := false
+	for _, g := range grants[mark:] {
+		if g.term != term || g.candidate != winner || g.voter == winner {
+			continue
+		}
+		if g.voter != roles.healthy && !isRecovering(g.voter) {
+			continue
+		}
+		voters[g.voter] = true
+		if isRecovering(g.voter) {
+			fromRecovering = true
+		}
+	}
+	if len(voters) < 2 {
+		return fmt.Errorf("new leader %d of term %d holds grants from %d live replicas after the kills, want 2",
+			winner, term, len(voters))
+	}
+	if !fromRecovering {
+		return fmt.Errorf("new leader %d of term %d holds no grant from recovering replicas %v",
+			winner, term, roles.recovering)
+	}
+	return nil
 }
 
 // replicaState reads replica id's published leader, term and apply progress.
@@ -451,47 +650,148 @@ func (c *testCluster) currentRoles() (clusterRoles, bool) {
 	return clusterRoles{}, false
 }
 
-// TestRecovering_RolesSettledRequiresRecordedLeaderAndTerm checks that the
-// settlement gate of the recovering-cluster test refuses a moved leader and a
-// later term, so that test cannot kill a former leader and count the replica
-// that already led as a new election.
-func TestRecovering_RolesSettledRequiresRecordedLeaderAndTerm(t *testing.T) {
+// TestRecovering_ElectionChecks drives the settlement, freeze, gate and
+// election-evidence decisions of the recovering-cluster test, one case per
+// interleaving that test must refuse, named after it.
+func TestRecovering_ElectionChecks(t *testing.T) {
 	roles := chooseRoles([]uint64{5, 3, 1, 4, 2}, 1, 7)
 	if roles.leader != 1 || roles.term != 7 || len(roles.recovering) != 2 ||
 		roles.recovering[0] != 2 || roles.recovering[1] != 3 || roles.healthy != 4 || roles.alsoKilled != 5 {
 		t.Fatalf("chooseRoles = %+v", roles)
 	}
-	settledState := func(leaderID, term uint64) func(uint64) replicaState {
+	// settled is a state in which every replica follows leader 1 in term 7
+	// and has applied index 10, an entry of term 7.
+	settled := func(id uint64) replicaState {
+		return replicaState{leaderID: 1, term: 7, committed: 10, applied: 10, appliedTerm: 7}
+	}
+	with := func(edit func(id uint64, st *replicaState)) func(uint64) replicaState {
 		return func(id uint64) replicaState {
-			return replicaState{leaderID: leaderID, term: term, committed: 10, applied: 10}
+			st := settled(id)
+			edit(id, &st)
+			return st
 		}
 	}
-	cases := []struct {
-		name  string
-		state func(uint64) replicaState
-		want  bool
-	}{
-		{"same leader same term", settledState(1, 7), true},
-		{"leader moved", settledState(2, 7), false},
-		{"leader moved to a later term", settledState(2, 8), false},
-		{"same leader later term", settledState(1, 8), false},
-	}
-	for _, tc := range cases {
-		if got := rolesCurrent(roles, tc.state); got != tc.want {
-			t.Errorf("%s: rolesCurrent = %v, want %v", tc.name, got, tc.want)
+
+	t.Run("settled cluster passes every check", func(t *testing.T) {
+		if !rolesSettled(roles, settled) || !frozenSettled(roles, nil, settled) || !gateHeld(roles, settled) {
+			t.Fatal("a settled cluster was refused")
 		}
-		if got := rolesSettled(roles, tc.state); got != tc.want {
-			t.Errorf("%s: rolesSettled = %v, want %v", tc.name, got, tc.want)
+		if !frozenSettled(roles, []voteGrant{{term: 7, voter: 2, candidate: 1}}, settled) {
+			t.Fatal("a grant for the recorded term was refused")
 		}
-	}
-	behind := func(id uint64) replicaState {
-		st := replicaState{leaderID: 1, term: 7, committed: 10, applied: 10}
-		if id == roles.recovering[1] {
-			st.applied = 9
+	})
+
+	t.Run("row 1: leadership moved before the kills", func(t *testing.T) {
+		st := with(func(_ uint64, st *replicaState) { st.leaderID = 2 })
+		if rolesSettled(roles, st) || frozenSettled(roles, nil, st) || gateHeld(roles, st) {
+			t.Fatal("a moved leader was accepted")
 		}
-		return st
-	}
-	if rolesSettled(roles, behind) {
-		t.Error("rolesSettled = true with a recovering replica behind the leader's commit")
-	}
+	})
+
+	t.Run("row 2: same leader, later term", func(t *testing.T) {
+		st := with(func(_ uint64, st *replicaState) { st.term = 8 })
+		if rolesSettled(roles, st) || frozenSettled(roles, nil, st) || gateHeld(roles, st) {
+			t.Fatal("a later term was accepted")
+		}
+	})
+
+	t.Run("row 3: old leader still publishes itself while others elected a later term", func(t *testing.T) {
+		// Replica 1's view is unchanged; 2, 3 and 4 already elected 4 in term 8.
+		grants := []voteGrant{{term: 8, voter: 2, candidate: 4}, {term: 8, voter: 3, candidate: 4}}
+		if frozenSettled(roles, grants, settled) {
+			t.Fatal("a delivered grant above the recorded term was accepted")
+		}
+	})
+
+	t.Run("row 4: grant admitted as the freeze is set", func(t *testing.T) {
+		r := newClusterRouter(1)
+		grant := proto.Message{Type: proto.RequestVoteResp, From: 2, To: 4, Term: 8}
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		r.setDrop(func(m proto.Message) bool {
+			if m.Type == proto.RequestVoteResp {
+				close(entered)
+				<-release
+			}
+			return false
+		})
+		delivered := make(chan struct{})
+		go func() {
+			r.deliver(grant)
+			close(delivered)
+		}()
+		<-entered
+		frozen := make(chan struct{})
+		go func() {
+			r.setDrop(isElectionTraffic)
+			close(frozen)
+		}()
+		close(release)
+		<-frozen
+		if !grantAboveTerm(r.grantRecord(), 7) {
+			t.Fatal("a grant admitted before the freeze is not recorded when setDrop returns")
+		}
+		<-delivered
+		r.deliver(proto.Message{Type: proto.RequestVoteResp, From: 3, To: 4, Term: 9})
+		if len(r.grantRecord()) != 1 {
+			t.Fatalf("grant record after the freeze = %v, want only the admitted grant", r.grantRecord())
+		}
+		r.deliver(proto.Message{Type: proto.RequestVoteResp, From: 3, To: 4, Term: 9, Reject: true})
+		r.setDrop(nil)
+		r.deliver(proto.Message{Type: proto.RequestVoteResp, From: 3, To: 4, Term: 9, Reject: true})
+		r.deliver(proto.Message{Type: proto.RequestPreVoteResp, From: 3, To: 4, Term: 9})
+		if len(r.grantRecord()) != 1 {
+			t.Fatalf("grant record = %v, want rejections and pre-votes left out", r.grantRecord())
+		}
+	})
+
+	t.Run("row 6: leader's no-op of the recorded term not yet applied", func(t *testing.T) {
+		for _, id := range []uint64{roles.leader, roles.recovering[0], roles.recovering[1]} {
+			st := with(func(sid uint64, st *replicaState) {
+				if sid == id {
+					st.appliedTerm = 6
+				}
+			})
+			if rolesSettled(roles, st) || frozenSettled(roles, nil, st) {
+				t.Fatalf("replica %d has applied no entry of the recorded term, but the cluster settled", id)
+			}
+		}
+	})
+
+	t.Run("row 7: recovering replica extracted a batch between settlement and the gate", func(t *testing.T) {
+		for _, id := range roles.recovering {
+			st := with(func(sid uint64, st *replicaState) { st.commitPending = sid == id })
+			if gateHeld(roles, st) {
+				t.Fatalf("replica %d has a batch in flight, but the gate held", id)
+			}
+		}
+	})
+
+	t.Run("row 8: new leader won with votes delivered before the kills", func(t *testing.T) {
+		after := []voteGrant{{term: 8, voter: 4, candidate: 2}, {term: 8, voter: 3, candidate: 2}}
+		if err := electionEvidence(roles, 2, 8, after, 0); err != nil {
+			t.Fatalf("an election after the kills was refused: %v", err)
+		}
+		before := append([]voteGrant{{term: 8, voter: 3, candidate: 2}}, after...)
+		if electionEvidence(roles, 2, 8, before, 1) == nil {
+			t.Fatal("a grant for the new term delivered before the kills was accepted")
+		}
+		if electionEvidence(roles, 2, 8, after, len(after)) == nil {
+			t.Fatal("an election whose grants were all delivered before the kills was accepted")
+		}
+		if electionEvidence(roles, 2, 7, after, 0) == nil {
+			t.Fatal("a new leader in the recorded term was accepted")
+		}
+		if electionEvidence(roles, 2, 8, after[:1], 0) == nil {
+			t.Fatal("a single grant was accepted as a quorum")
+		}
+		killed := []voteGrant{{term: 8, voter: 5, candidate: 2}, {term: 8, voter: 3, candidate: 2}}
+		if electionEvidence(roles, 2, 8, killed, 0) == nil {
+			t.Fatal("a grant from a killed replica was counted")
+		}
+		healthyOnly := []voteGrant{{term: 8, voter: 4, candidate: 2}, {term: 8, voter: 5, candidate: 2}}
+		if electionEvidence(roles, 2, 8, healthyOnly, 0) == nil {
+			t.Fatal("an election with no recovering voter was accepted")
+		}
+	})
 }
