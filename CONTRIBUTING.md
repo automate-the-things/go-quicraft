@@ -16,13 +16,17 @@ Do not report security vulnerabilities in public issues. See
 
 ## Setup
 
-You need Go 1.27.5 or later (see `go.mod`), and Docker for the containerized
-integration suite.
+You need:
 
-Dependencies under `github.com/jeremyhahn/` (go-enclave, and the Dragonboat
-fork the benchmarks use) come from the project's Git forge. Configure Go to
-fetch them from there before the first build, as described in the
-[README](README.md#install).
+- Go 1.27.5 or later (see `go.mod`), with Go's bin directory
+  (`$(go env GOPATH)/bin`) on your `PATH`.
+- git, make, curl and a C compiler (the race detector uses cgo).
+- [shellcheck](https://www.shellcheck.net/) and `timeout` (GNU coreutils) for
+  `make lint-gates`, which `make ci` runs. Install them with your system's
+  package manager; `make install-tools` does not.
+- Docker, for the containerized integration suite and the devcontainer.
+
+Every module comes from the public Go module proxy.
 
 ```sh
 git clone https://github.com/jeremyhahn/go-quicraft
@@ -31,9 +35,14 @@ make install-tools   # golangci-lint, gosec, govulncheck, trivy, nancy, actionli
 make test
 ```
 
-`make install-lint` builds the pinned golangci-lint with your Go toolchain into
-`.tools/bin`, and `make lint` uses that binary rather than whatever is on your
-`PATH`.
+`make install-tools` puts golangci-lint, actionlint and trivy in `.tools/bin`,
+where the make targets look first, and gosec, govulncheck and nancy in Go's bin
+directory. golangci-lint is built with your Go toolchain; after a Go upgrade,
+`make install-lint` rebuilds it alone.
+
+`make lint-gates` compares the API with the newest `v*` tag reachable from your
+branch. In a clone without tags it prints a notice and compares nothing, so
+fetch them first (`git fetch --tags`).
 
 ## Make targets
 
@@ -46,10 +55,10 @@ make test
 | `make lint` | gofmt, `go vet`, then golangci-lint in every module |
 | `make lint-gates` | The repository's own gates: actionlint over the workflows, then the API check against the last release tag |
 | `make security` | gosec, govulncheck, `go mod verify`, Trivy |
-| `make coverage` | Coverage over `./...`, enforced against `COVER_MIN` (91%) |
-| `make coverage-<pkg>` / `make coverage-packages` | One package, or every package under `pkg/`, against the same floor |
+| `make coverage` | Coverage over `./...`, the total and every package under `pkg/` enforced against `COVER_MIN` (91%) |
+| `make coverage-<pkg>` | One package, against the same floor. `make coverage-packages` is an alias of `make coverage` |
 | `make ci` | `fmt`, `no-mutants`, `check-tool-versions`, `vet`, `lint`, `lint-gates`, `security`, `build`, `test` |
-| `make ci-full` | `ci` plus every nested module, built and vetted natively and for five other platforms, the integration, netfault, errfs, fuzz-seed and fuzz-mutation suites, and the FIPS checks |
+| `make ci-full` | `ci` plus every nested module, built, vetted and tested natively and built and vetted for five other platforms, the integration, netfault, errfs, mixed-wire-version, fuzz-seed and fuzz-mutation suites, and the FIPS checks |
 | `make integration-test` | Multi-node integration suite in Docker |
 | `make ci-integration` | The same suite on the host, as CI runs it |
 | `make ci-netfault` | Network partitions between live replicas (`quicraft_netfault` tag) |
@@ -58,8 +67,9 @@ make test
 | `make fuzz-all` | Run the fuzzers |
 | `make build-fips` / `make verify-fips` | FIPS 140-3 compile check, and the FIPS boundary under `GODEBUG=fips140=only` |
 | `make bench-<pkg>` | Benchmarks for one package |
-| `make bench-baseline` / `make bench-compare` | Interleaved baseline-vs-working-tree comparison with benchstat |
-| `make remote-<target> REMOTE_HOST=<host>` | Run any target on another machine over ssh and rsync |
+| `make bench-compare` | Interleaved comparison of the working tree with `origin/main`, with benchstat |
+| `make bench-baseline` | Store a baseline of the working tree, or of the revision `BASELINE_REF` names |
+| `make remote-<target> REMOTE_HOST=<host>` | Copy the tree without `.git` to another machine and run a target there |
 
 `make ci` runs `go test` with no build tags, so it skips the integration,
 fault-injection and fuzz suites. `make ci-full` is the local equivalent of the
@@ -68,8 +78,17 @@ CI workflow. Run it before opening a pull request.
 The full suite runs under `-race` and starts multi-node QUIC clusters. On a
 busy workstation the contention can expire the catch-up timeouts in the
 snapshot tests, and those failures look like Raft bugs. If that happens, rerun
-on an idle machine (`make remote-ci-full REMOTE_HOST=…`) before you start
-debugging.
+the package on an idle machine before you start debugging:
+
+```sh
+make remote-test-raft REMOTE_HOST=user@host
+```
+
+The remote host needs the Go version `go.mod` names in `~/sdk/go<version>`,
+installed with `golang.org/dl`. Before a scanner target, run `make remote-tools
+REMOTE_HOST=user@host` once. The copy has no `.git`, so a target that reads the
+git repository (`test`, `ci`, `ci-full`) fails there; run those in a clone on
+that host.
 
 ### Running the suites in the devcontainer
 
@@ -82,19 +101,22 @@ like the editor, it fetches modules from the baked cache, then the public proxy.
 container of it and runs one make target there, `ci` unless you name another:
 
 ```sh
-cp .devcontainer/.env.example .devcontainer/.env   # then fill in, chmod 600
 make docker-make                                   # make ci in the container
 make docker-make DOCKER_MAKE_TARGET=test
 DOCKER_HOST=ssh://user@bench-host.example make docker-make DOCKER_MAKE_TARGET=ci-full
 make docker-clean                                  # remove this checkout's images
 ```
 
-`.devcontainer/.env` holds your own Gitea account and access token as the four
-`GOPRIVATE`/`GIT_CONFIG_*` variables. It is the only place they live: the image
-builds mount it as a BuildKit secret for `go mod download` (never written to a
-layer); the containers run offline on the modules baked into the image.
-Without it the build fails at go-enclave, which only the forge serves.
-Building needs the `docker-buildx` plugin.
+Building needs the `docker-buildx` plugin. The container has network access,
+which the scanners in `make ci` need; `DOCKER_MAKE_NETWORK=none` runs a target
+such as `test` offline on the modules baked into the image.
+
+No credentials are needed. If your environment serves modules from a private
+host, copy `.devcontainer/.env.example` to `.devcontainer/.env`, `chmod 600` it
+and fill in the `GOPRIVATE` and `GIT_CONFIG_*` variables. The image builds
+mount the file as a BuildKit secret for `go mod download` and never write it to
+a layer. The editor's devcontainer always passes this file, so for the editor
+create it even if it stays empty (`touch .devcontainer/.env`).
 
 The copy carries `.git`, because the releasability gate in `make test` reads
 the git index. Run it from a regular clone: in a `git
@@ -140,8 +162,8 @@ If you mutate production code to prove a test fails, restore it. `make ci` runs
 `no-mutants`, which fails on an `if false {`, `MUTANT` or `MUTATION` left in a
 non-test file.
 
-`make coverage` and `make coverage-packages` hold the module and every package
-under `pkg/` to `COVER_MIN` (91%); CI applies a 90% floor to both.
+`make coverage` holds the module and every package under `pkg/` to `COVER_MIN`
+(91%); CI applies a 90% floor to both.
 [docs/testing/overview.md](docs/testing/overview.md) describes the gates, and
 [docs/testing/infrastructure.md](docs/testing/infrastructure.md) the suites
 behind each build tag.
@@ -169,17 +191,21 @@ exercises churn, and the invariant itself is checked by
 Read [docs/wire-protocol/engineering.md](docs/wire-protocol/engineering.md) and
 [docs/compatibility/](docs/compatibility/architecture.md) first.
 
-- **Every format version is pinned at its current value until the first
-  stable release**: 1 for every format except the sealed-state MAC, which is 2.
-  A pre-1.0 layout change is made in place at that value. Do not add a decode path
-  for an old layout and do not bump a version constant. Development data
-  directories are wiped and re-synced, not migrated. The version byte stays,
-  and every check on it is exact equality, so a mismatch between builds is
-  refused rather than parsed at the wrong offsets.
-- **From 1.0, `proto.WireVersion` is a supremum.** It must be bumped whenever
-  any type reachable from `MessageBatch` or `SnapshotChunk` changes layout,
-  including the embedded persisted types. A compile-time assertion covers the
-  `Membership` half of that rule.
+- **A wire layout change bumps `proto.WireVersion`.** A release that changes the
+  layout of any type reachable from `MessageBatch` or `SnapshotChunk`,
+  including the embedded persisted types, bumps it and sets
+  `proto.PreviousWireVersion` to the value it replaced. A compile-time
+  assertion covers the `Membership` part of that rule, and
+  `scripts/check-wire-version.sh` refuses a release that breaks it.
+- **No persisted layout changes in place.** A change bumps that format's own
+  version, and the new build decodes both the old and the new layout. Keep the
+  old golden fixture beside the new one, with a test that decodes it;
+  `scripts/check-disk-format.sh` refuses a release without all of these. Each
+  release opens the data directories of the release right before it. The rule
+  covers directories written by v1.0.0-rc.2 or later; older ones are wiped and
+  re-synced. The full rule is
+  [format versioning](docs/compatibility/architecture.md#format-versioning).
+- Every decoder refuses a version it does not read. Never parse one on a guess.
 - If a change alters bytes, update the layout tables in the same commit. They
   are the specification an independent implementation is written against.
 - `MarshalTo` must enforce the same limits as `UnmarshalFrom`. A codec that can
@@ -188,7 +214,7 @@ Read [docs/wire-protocol/engineering.md](docs/wire-protocol/engineering.md) and
 ### The hot path
 
 Benchmark any change to append, replicate or apply, and include the numbers.
-Interleave the runs with `make bench-baseline` and `make bench-compare`. A
+Use `make bench-compare`, which interleaves the runs. A
 before-run followed by an after-run on a machine with a `powersave` CPU
 governor is not a measurement. See
 [docs/testing/benchmarking.md](docs/testing/benchmarking.md).
@@ -212,36 +238,45 @@ model.
   `fix(raft):`, `feat(seal):`, `docs:`, `test:`, `ci:`, `build:`.
 - Explain why, not only what. If you rejected an alternative, say which one and
   why.
-- Add an entry to `CHANGELOG.md` under `[Unreleased]`. Anything that changes
-  behaviour, a signature or a byte layout is marked BREAKING, including changes
-  that compile but break at run time.
+- Add a changelog fragment, `changelog.d/<number>.md`, named for the issue or
+  pull request: a heading such as `### Changed` or `### Fixed`, then bullets.
+  The maintainer moves the fragments into `CHANGELOG.md` when cutting a
+  release. Anything that changes behaviour, a signature or a byte layout is
+  marked BREAKING, including changes that compile but break at run time.
 - `make ci-full` must pass.
 
 ## Releasing
 
 Maintainers cut releases with the Makefile recipe only, never with a hand-made
-tag:
+tag. The one automatic exception: after a green CI run for a push to `main`,
+`.github/workflows/release-on-push.yml` tags that commit as the next
+`vX.Y.Z-alpha` pre-release.
 
 ```bash
 make release-alpha VERSION=vX.Y.Z-alpha   # or: make release VERSION=vX.Y.Z
 make release-candidate VERSION=vX.Y.Z-rc.N   # a release candidate, N >= 1
 ```
 
-Run it on a clean `main` whose `CHANGELOG.md` has a `## [X.Y.Z-alpha]`
-(`[X.Y.Z-rc.N]` for a candidate, `[X.Y.Z]` for `make release`) heading. The recipe writes `VERSION`, pins `contrib/dragonboat/go.mod`'s
-`require github.com/jeremyhahn/go-quicraft` line to the version being cut,
-commits both, creates the annotated root, `test/performance/` and
-`contrib/dragonboat/` tags, verifies them, pushes the commit and all three tags
-atomically, and reads the remote back. If any step before the push fails,
-nothing is pushed.
+Run it on a clean `main` that equals the release remote's `main` and whose
+`CHANGELOG.md` has a `## [X.Y.Z-alpha]` (`[X.Y.Z-rc.N]` for a candidate,
+`[X.Y.Z]` for `make release`) heading. `make release` and `make
+release-candidate` first run the wire and disk format checks, and `make
+release-candidate` also runs the upgrade test from the previous candidate;
+`make release-alpha` runs neither. The recipe writes `VERSION`, pins
+`contrib/dragonboat/go.mod`'s `require github.com/jeremyhahn/go-quicraft` line
+to the version being cut, commits both, creates the annotated root,
+`test/performance/` and `contrib/dragonboat/` tags, verifies them, pushes the
+commit and all three tags atomically, and reads the remote back. If any step
+before the push fails, nothing is pushed.
 
 `contrib/dragonboat` is a module of its own, so `go get
 github.com/jeremyhahn/go-quicraft/contrib/dragonboat@vX.Y.Z-alpha` resolves the
-`contrib/dragonboat/vX.Y.Z-alpha` tag. A consumer ignores the module's
-`replace github.com/jeremyhahn/go-quicraft => ../..`, which stays for in-tree
+`contrib/dragonboat/vX.Y.Z-alpha` tag. A consumer ignores the module's `replace
+github.com/jeremyhahn/go-quicraft => ../..`, which stays for in-tree
 development, and resolves the parent through its `require`, which the release
-commit points at the same version. Between releases that `require` names the
-last release; the `replace` keeps the in-tree build on the working tree.
+commit points at the same version. Between releases, and in an automatic alpha,
+that `require` names the last release cut with the recipe; the `replace` keeps
+the in-tree build on the working tree.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -255,8 +290,8 @@ pushing, the recipe requires the release commit's author e-mail to be a
 principal in the allowed-signers file (matched literally), and the commit and
 every tag to carry SSH signatures that verify against a key the file lists for
 that principal. A missing file stops the recipe before anything is written.
-The default file belongs to the private repository and is not published, so a
-public maintainer keeps their own and passes it:
+A maintainer whose key is not in the default file keeps their own and passes
+it:
 
 ```bash
 echo "you@example.org $(cat ~/.ssh/id_ed25519.pub)" > ~/release-signers
