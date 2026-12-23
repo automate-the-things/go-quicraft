@@ -18,12 +18,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"testing"
 )
 
 // exportIgnoreAttr is the git attribute that keeps a tracked file out of every
@@ -51,7 +54,64 @@ func isPrivateWorkflowFile(name string) bool {
 // rather than on content.
 func gitCommand(ctx context.Context, root string, args ...string) *exec.Cmd {
 	full := append([]string{"-c", "safe.directory=" + root, "-C", root}, args...)
-	return exec.CommandContext(ctx, "git", full...)
+	cmd := exec.CommandContext(ctx, "git", full...)
+	cmd.Env = gitFixtureEnv(os.Environ())
+	return cmd
+}
+
+// TestGitCommandRunsNoBackgroundMaintenance: gitCommand, which builds every
+// test repository of this package, runs git with gitFixtureSettings (#1202).
+func TestGitCommandRunsNoBackgroundMaintenance(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not on PATH")
+	}
+	dir := t.TempDir()
+	// The settings are listed again here, so the check does not shrink with
+	// gitFixtureSettings.
+	for _, kv := range [...][2]string{{"gc.auto", "0"}, {"gc.autoDetach", "false"}, {"maintenance.auto", "false"}, {"receive.autogc", "false"}} {
+		out, err := gitCommand(t.Context(), dir, "config", "--get", kv[0]).Output()
+		if got := strings.TrimSpace(string(out)); err != nil || got != kv[1] {
+			t.Errorf("gitCommand: git reads %s = %q (%v), want %q: a background gc or maintenance run "+
+				"can still write into .git/objects while t.TempDir removes it", kv[0], got, err, kv[1])
+		}
+	}
+}
+
+// gitFixtureSettings switch off every background gc and maintenance path of
+// git (#1202). `git commit` and a push received by a bare repository can start
+// a detached `git maintenance run --auto` or `git gc --auto`, which goes on
+// writing into .git/objects after the command returns; t.TempDir's RemoveAll
+// then fails with "directory not empty".
+var gitFixtureSettings = [...][2]string{
+	{"gc.auto", "0"},
+	{"gc.autoDetach", "false"},
+	{"maintenance.auto", "false"},
+	{"receive.autogc", "false"},
+}
+
+// gitFixtureEnv returns env with gitFixtureSettings added as command-scope
+// configuration (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n),
+// after any pairs env already carries. Being environment, the settings also
+// reach every git a script under test runs. Every git command of a test
+// repository in this package runs with an environment built by it.
+func gitFixtureEnv(env []string) []string {
+	n := 0
+	out := make([]string, 0, len(env)+1+2*len(gitFixtureSettings))
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "GIT_CONFIG_COUNT="); ok {
+			if c, err := strconv.Atoi(v); err == nil {
+				n = c
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	for i, kv := range gitFixtureSettings {
+		out = append(out,
+			fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", n+i, kv[0]),
+			fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", n+i, kv[1]))
+	}
+	return append(out, fmt.Sprintf("GIT_CONFIG_COUNT=%d", n+len(gitFixtureSettings)))
 }
 
 // trackedFiles lists the files git has in the index at root, slash-separated,

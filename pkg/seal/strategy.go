@@ -275,8 +275,10 @@ type SealedRootKey struct {
 	KDFVersion int `json:"kdf_version,omitempty"`
 
 	// HKDFVersion identifies the info-string layout used to derive epoch
-	// DEKs from the root key. Stamped by Initialize; a zero value means the
-	// blob predates the field and must derive with the v1 layout.
+	// DEKs from the root key. Stamped by Initialize. HKDFV2 is the only
+	// accepted value: any other, including the retired v1 layout and the zero
+	// value of a blob that predates the field, is refused on load with
+	// ErrUnsupportedHKDFVersion.
 	HKDFVersion HKDFVersion `json:"hkdf_version,omitempty"`
 
 	// Algorithm records the data-path AEAD this deployment's epoch DEKs were
@@ -300,9 +302,10 @@ type SealedRootKey struct {
 
 	// StateMAC authenticates this blob's METADATA under the root key it
 	// describes. It is HMAC-SHA256 over a canonical, length-prefixed encoding
-	// of (Strategy, Version, Epoch, Salt, KnownEpochs, HKDFVersion, Algorithm,
-	// DeploymentID), keyed by a key HKDF'd from the root key; see
-	// Barrier.stateMAC.
+	// of a MAC-format version byte, Strategy, Version, the barrier's
+	// BarrierConfig.DeploymentID, Epoch, LoadGeneration, Salt, KnownEpochs,
+	// HKDFVersion, Algorithm, Ciphertext, Metadata, Nonce and HardwarePayload,
+	// keyed by a key HKDF'd from the root key; see sealedStateMAC.
 	//
 	// It exists because the wrapping AEAD covers only Ciphertext — its AAD is
 	// the constant strategy name — so every other field is plaintext beside it
@@ -314,9 +317,10 @@ type SealedRootKey struct {
 	//
 	// Stamped by Initialize, Rotate and PurgeEpochsBefore (every operation that
 	// changes the covered fields), verified by Unseal once the root key is
-	// recovered. NOT covered: FailedAttempts and LastFailedUnixNano, which are
-	// written by persistBackoffState on a FAILED unseal, where no root key is
-	// available to re-MAC with.
+	// recovered. NOT covered: StateMAC itself; FailedAttempts and
+	// LastFailedUnixNano, which are written by persistBackoffState on a FAILED
+	// unseal, where no root key is available to re-MAC with; and KDFVersion,
+	// ShamirThreshold, ShamirTotal and CreatedAt.
 	//
 	// A MAC cannot detect REPLAY of an older, genuinely authenticated blob; see
 	// BarrierConfig.MinEpoch for that half.

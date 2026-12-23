@@ -2573,6 +2573,14 @@ func requestSnapshotSync(t *testing.T, host *quicraft.Host, shardID uint64) uint
 	const snapRetryInterval = 500 * time.Millisecond
 
 	for attempt := range maxSnapRetries {
+		// The applied index before the request is a floor on what the
+		// request covers: an already-current answer must cover it too.
+		info, err := host.ShardInfo(shardID)
+		if err != nil {
+			t.Fatalf("ShardInfo(shard=%d) before RequestSnapshot: %v", shardID, err)
+		}
+		appliedAtRequest := info.LastApplied
+
 		ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
 		rs, err := host.RequestSnapshot(ctx, shardID, quicraft.SnapshotOption{})
 		cancel()
@@ -2582,10 +2590,18 @@ func requestSnapshotSync(t *testing.T, host *quicraft.Host, shardID uint64) uint
 			if resultErr != nil {
 				t.Fatalf("RequestSnapshot(shard=%d) result failed: %v", shardID, resultErr)
 			}
-			if result.Value == 0 {
-				t.Fatalf("RequestSnapshot(shard=%d) completed at index 0; no snapshot was taken", shardID)
+			if result.Value != 0 {
+				return result.Value
 			}
-			return result.Value
+			// Value 0 with no error: nothing was applied since the last
+			// recorded snapshot, so the request wrote nothing. That snapshot
+			// is the answer; it must exist and cover the applied index.
+			recorded := recordedSnapshotIndex(t, host, shardID)
+			if recorded < appliedAtRequest {
+				t.Fatalf("RequestSnapshot(shard=%d) wrote nothing, but the recorded snapshot at %d "+
+					"is below the applied index %d at the request", shardID, recorded, appliedAtRequest)
+			}
+			return recorded
 		}
 		if errors.Is(err, quicraft.ErrSnapshotInProgress) {
 			timer := time.NewTimer(snapRetryInterval)
@@ -2598,6 +2614,27 @@ func requestSnapshotSync(t *testing.T, host *quicraft.Host, shardID uint64) uint
 	t.Fatalf("RequestSnapshot(shard=%d) never completed: a snapshot was in progress for %v",
 		shardID, time.Duration(maxSnapRetries)*snapRetryInterval)
 	return 0
+}
+
+// recordedSnapshotIndex returns the index of the snapshot the host has
+// recorded for shardID, read from the header of the artifact ExportSnapshot
+// produces from it. ExportSnapshot fails with ErrSnapshotNotFound when no
+// snapshot is recorded, so a missing snapshot fails the test.
+func recordedSnapshotIndex(t *testing.T, host *quicraft.Host, shardID uint64) uint64 {
+	t.Helper()
+	var artifact bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	err := host.ExportSnapshot(ctx, shardID, &artifact)
+	cancel()
+	if err != nil {
+		t.Fatalf("RequestSnapshot(shard=%d) wrote nothing and no recorded snapshot could be exported: %v",
+			shardID, err)
+	}
+	idx := runbookArtifactHeaderIndex(t, artifact.Bytes())
+	if idx == 0 {
+		t.Fatalf("RequestSnapshot(shard=%d) wrote nothing and the recorded snapshot has index 0", shardID)
+	}
+	return idx
 }
 
 // TestBudgetsDescribeTheClusterTheyBudgetFor checks the election budget constants match the config builders.
