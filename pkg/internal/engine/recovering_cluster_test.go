@@ -16,6 +16,7 @@ package engine
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -285,44 +286,212 @@ func (c *testCluster) waitForLeader(t *testing.T, timeout time.Duration, skip ..
 func TestRecovering_ClusterElectsLeaderWhileReplicasRecover(t *testing.T) {
 	c := newTestCluster(t, 1, 5)
 
-	leader := c.waitForLeader(t, 15*time.Second)
-	if leader == 0 {
+	if c.waitForLeader(t, 15*time.Second) == 0 {
 		t.Fatal("no leader elected in the initial cluster")
 	}
 
-	// Split the four followers: two are held in snapshot recovery, one
-	// stays healthy, and the last is killed alongside the leader.
-	var recovering []uint64
-	var healthy uint64
-	var alsoKilled uint64
-	for id := range c.replicas {
+	// Choose the roles against one leader in one term: two followers are
+	// held in snapshot recovery, one stays healthy, and the last is killed
+	// alongside the leader. If leadership or the term moves before the
+	// kills, choose again: killing a former leader proves no election.
+	//
+	// Raise the gate only once the cluster is settled: the leader has
+	// applied everything it committed, and each replica about to recover
+	// has applied the same index with no committed batch in flight. This
+	// mirrors the production rule: runRecovery raises the gate only for an
+	// install the step worker adopted, which it does only with commitPending
+	// clear (installs are deferred while a batch is in flight), and
+	// snapshotAdoptionPending withholds extraction until the recovery seeds
+	// lastApplied. A recovery therefore never finds a committed batch in
+	// flight. Raising the gate on a replica whose step worker had already
+	// extracted the leader's first entry parked that batch in the apply gate
+	// with commitPending set, which withholds the replica's vote grants, so
+	// no quorum could elect a new leader.
+	setGate := func(ids []uint64, on bool) {
+		for _, id := range ids {
+			c.replicas[id].node.SetRecovering(on)
+		}
+	}
+	var roles clusterRoles
+	settleDeadline := time.Now().Add(15 * time.Second)
+	for {
+		if time.Now().After(settleDeadline) {
+			t.Fatalf("no leader held its term while replicas %v applied its committed entries before the gate was raised",
+				roles.recovering)
+		}
+		var ok bool
+		roles, ok = c.currentRoles()
+		if !ok || !rolesSettled(roles, c.replicaState) {
+			time.Sleep(5 * time.Millisecond)
+			continue
+		}
+		setGate(roles.recovering, true)
+		if !rolesCurrent(roles, c.replicaState) {
+			setGate(roles.recovering, false)
+			continue
+		}
+		break
+	}
+	t.Cleanup(func() { setGate(roles.recovering, false) })
+
+	c.router.kill(roles.leader)
+	c.router.kill(roles.alsoKilled)
+
+	newLeader := c.waitForLeader(t, 20*time.Second, roles.leader, roles.alsoKilled)
+	if newLeader == 0 {
+		t.Fatalf("no new leader elected after leader %d (term %d) was killed while replicas %v were recovering "+
+			"(live: healthy %d, recovering %v)", roles.leader, roles.term, roles.recovering, roles.healthy, roles.recovering)
+	}
+	if newLeader == roles.leader || newLeader == roles.alsoKilled {
+		t.Fatalf("new leader %d is a killed replica (leader %d, also killed %d)", newLeader, roles.leader, roles.alsoKilled)
+	}
+	if st := c.replicaState(newLeader); st.term <= roles.term {
+		t.Fatalf("new leader %d leads term %d, not a term after the killed leader's term %d",
+			newLeader, st.term, roles.term)
+	}
+}
+
+// clusterRoles is the split of a five-replica cluster that
+// TestRecovering_ClusterElectsLeaderWhileReplicasRecover kills and gates,
+// recorded against one leader in one term.
+type clusterRoles struct {
+	leader     uint64
+	term       uint64
+	recovering []uint64
+	healthy    uint64
+	alsoKilled uint64
+}
+
+// replicaState is one replica's published view, read through accessors that
+// are safe from the test goroutine.
+type replicaState struct {
+	leaderID      uint64
+	term          uint64
+	committed     uint64
+	applied       uint64
+	commitPending bool
+}
+
+// chooseRoles splits ids around leader: the first two other replicas (in ID
+// order) recover, the next stays healthy and the rest is killed with the
+// leader.
+func chooseRoles(ids []uint64, leader, term uint64) clusterRoles {
+	sorted := append([]uint64(nil), ids...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	roles := clusterRoles{leader: leader, term: term}
+	for _, id := range sorted {
 		if id == leader {
 			continue
 		}
 		switch {
-		case len(recovering) < 2:
-			recovering = append(recovering, id)
-		case healthy == 0:
-			healthy = id
+		case len(roles.recovering) < 2:
+			roles.recovering = append(roles.recovering, id)
+		case roles.healthy == 0:
+			roles.healthy = id
 		default:
-			alsoKilled = id
+			roles.alsoKilled = id
 		}
 	}
-	for _, id := range recovering {
-		c.replicas[id].node.SetRecovering(true)
+	return roles
+}
+
+// rolesCurrent reports whether the recorded leader still leads, in the
+// recorded term, by its own published view.
+func rolesCurrent(roles clusterRoles, state func(id uint64) replicaState) bool {
+	st := state(roles.leader)
+	return st.leaderID == roles.leader && st.term == roles.term
+}
+
+// rolesSettled reports whether the recorded leader still leads in the
+// recorded term, has applied everything it committed, and each replica about
+// to recover has applied that index with no committed batch in flight.
+func rolesSettled(roles clusterRoles, state func(id uint64) replicaState) bool {
+	if !rolesCurrent(roles, state) {
+		return false
 	}
-	t.Cleanup(func() {
-		for _, id := range recovering {
-			c.replicas[id].node.SetRecovering(false)
+	lst := state(roles.leader)
+	if lst.committed == 0 || lst.applied < lst.committed {
+		return false
+	}
+	for _, id := range roles.recovering {
+		st := state(id)
+		if st.commitPending || st.applied < lst.committed {
+			return false
 		}
-	})
+	}
+	return true
+}
 
-	c.router.kill(leader)
-	c.router.kill(alsoKilled)
+// replicaState reads replica id's published leader, term and apply progress.
+func (c *testCluster) replicaState(id uint64) replicaState {
+	n := c.replicas[id].node
+	leaderID, term := n.Peer().LeaderAndTerm()
+	return replicaState{
+		leaderID:      leaderID,
+		term:          term,
+		committed:     n.CommittedIndex(),
+		applied:       n.LastApplied(),
+		commitPending: n.commitPending.Load(),
+	}
+}
 
-	newLeader := c.waitForLeader(t, 20*time.Second, leader, alsoKilled)
-	if newLeader == 0 {
-		t.Fatalf("no new leader elected after the leader was killed while replicas %v were recovering "+
-			"(live: healthy %d, recovering %v)", recovering, healthy, recovering)
+// currentRoles chooses the roles around a replica that reports itself leader
+// now, recording the term it leads. It reports false when none does.
+func (c *testCluster) currentRoles() (clusterRoles, bool) {
+	ids := make([]uint64, 0, len(c.replicas))
+	for id := range c.replicas {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		if st := c.replicaState(id); st.leaderID == id {
+			return chooseRoles(ids, id, st.term), true
+		}
+	}
+	return clusterRoles{}, false
+}
+
+// TestRecovering_RolesSettledRequiresRecordedLeaderAndTerm checks that the
+// settlement gate of the recovering-cluster test refuses a moved leader and a
+// later term, so that test cannot kill a former leader and count the replica
+// that already led as a new election.
+func TestRecovering_RolesSettledRequiresRecordedLeaderAndTerm(t *testing.T) {
+	roles := chooseRoles([]uint64{5, 3, 1, 4, 2}, 1, 7)
+	if roles.leader != 1 || roles.term != 7 || len(roles.recovering) != 2 ||
+		roles.recovering[0] != 2 || roles.recovering[1] != 3 || roles.healthy != 4 || roles.alsoKilled != 5 {
+		t.Fatalf("chooseRoles = %+v", roles)
+	}
+	settledState := func(leaderID, term uint64) func(uint64) replicaState {
+		return func(id uint64) replicaState {
+			return replicaState{leaderID: leaderID, term: term, committed: 10, applied: 10}
+		}
+	}
+	cases := []struct {
+		name  string
+		state func(uint64) replicaState
+		want  bool
+	}{
+		{"same leader same term", settledState(1, 7), true},
+		{"leader moved", settledState(2, 7), false},
+		{"leader moved to a later term", settledState(2, 8), false},
+		{"same leader later term", settledState(1, 8), false},
+	}
+	for _, tc := range cases {
+		if got := rolesCurrent(roles, tc.state); got != tc.want {
+			t.Errorf("%s: rolesCurrent = %v, want %v", tc.name, got, tc.want)
+		}
+		if got := rolesSettled(roles, tc.state); got != tc.want {
+			t.Errorf("%s: rolesSettled = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	behind := func(id uint64) replicaState {
+		st := replicaState{leaderID: 1, term: 7, committed: 10, applied: 10}
+		if id == roles.recovering[1] {
+			st.applied = 9
+		}
+		return st
+	}
+	if rolesSettled(roles, behind) {
+		t.Error("rolesSettled = true with a recovering replica behind the leader's commit")
 	}
 }

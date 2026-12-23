@@ -372,6 +372,13 @@ func (t *QUICTransport) handleConnection(conn *quic.Conn, activity *inboundConnS
 	// back out.
 	t.acquirePeerMsgBudgetRef(conn)
 
+	// The peer-verification exchange runs here, on this connection's own
+	// goroutine and never on the accept loop, before the stream loop: no
+	// stream reaches handleStream until the peer has passed.
+	if !t.verifyInboundPeer(conn) {
+		return
+	}
+
 	// streamWG tracks the per-connection stream goroutines. The transport-wide
 	// t.wg does not bound them to this connection's lifetime.
 	var streamWG sync.WaitGroup
@@ -704,6 +711,52 @@ func (t *QUICTransport) reportWireVersionRefused(conn *quic.Conn, err error) {
 	cb(remote, err)
 }
 
+// verifyInboundPeer runs the acceptor's side of the peer-verification
+// exchange on conn when a PeerVerifier is set, bounded by DialTimeout and by
+// the connection's life. It reports whether conn may carry streams; a
+// refused peer's connection is closed with QUICErrPeerProof and a redacted
+// reason, and the refusal is reported, OnPeerVerificationFailed included.
+// Without a verifier it reads nothing and returns true.
+func (t *QUICTransport) verifyInboundPeer(conn *quic.Conn) bool {
+	v := t.cfg.PeerVerifier
+	if v == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(conn.Context(), t.cfg.DialTimeout)
+	defer cancel()
+	if err := verifyPeerInbound(ctx, conn, v, t.cfg.Wire); err != nil {
+		_ = conn.CloseWithError(QUICErrPeerProof, closeReasonRedacted)
+		t.reportPeerRefused(conn, err)
+		// A refused dial reaches OnPeerVerificationFailed with its
+		// connection report (connectionEvent); an inbound one here.
+		deliverEvent(t.peerVerificationEvent(remoteAddrOf(conn), err))
+		return false
+	}
+	return true
+}
+
+// reportPeerRefused records one peer refused by the peer-verification
+// exchange: it counts it, logs it at the sampled rate of a protocol
+// violation with the full reason (the peer was sent only the redacted
+// phrase), and hands it to Config.OnPeerRefused under recover.
+func (t *QUICTransport) reportPeerRefused(conn *quic.Conn, err error) {
+	t.peerRefusals.Add(1)
+	t.recordProtocolViolation("transport: peer refused by peer verification", conn, err)
+	cb := t.cfg.OnPeerRefused
+	if cb == nil {
+		return
+	}
+	remote := remoteAddrOf(conn)
+	defer func() { _ = recover() }()
+	cb(remote, err)
+}
+
+// PeerRefusals returns how many peers the peer-verification exchange has
+// refused, in both directions, since the transport was built.
+func (t *QUICTransport) PeerRefusals() uint64 {
+	return t.peerRefusals.Load()
+}
+
 // isProtocolViolation reports whether err indicates a peer that is speaking a
 // protocol this node cannot accept, as opposed to a transient transport error.
 func isProtocolViolation(err error) bool {
@@ -713,6 +766,7 @@ func isProtocolViolation(err error) bool {
 		errors.Is(err, ErrFrameTooLarge),
 		errors.Is(err, ErrBufferTooSmall),
 		errors.Is(err, ErrPeerIdentityMismatch),
+		errors.Is(err, ErrPeerVerification),
 		errors.Is(err, ErrDecompressedSizeLimitExceeded),
 		errors.Is(err, ErrDecompressionMismatch),
 		errors.Is(err, ErrUnknownFrameFlags):

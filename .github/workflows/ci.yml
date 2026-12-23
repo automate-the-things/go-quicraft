@@ -3857,7 +3857,11 @@ jobs:
     # on a docs-only PR.
     # v1.80: a merge_group run skips it when a green PR run of the same tree proved it.
     # v1.84.0: nor on a PR under the merge queue whose diff misses CODE_PATTERN.
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.toolchain.result) && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.code_paths != 'false' && needs.preflight.outputs.go_paths != 'false' && !contains(needs.preflight.outputs.mq_skip, ',image,') }}
+    # LOCAL (#1611): toolchain-suites needs this job, so a diff with no Go path
+    # (go_paths false) still builds the image when that job's clusterproof or
+    # nextwire half is selected, as ci:full always selects both. Without it
+    # the suites skip and CI Gate refuses the skip on every run.
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.toolchain.result) && needs.preflight.outputs.verdict == 'run' && needs.preflight.outputs.docs_only != 'true' && needs.preflight.outputs.code_paths != 'false' && (needs.preflight.outputs.go_paths != 'false' || needs.preflight.outputs.clusterproof == 'true' || needs.preflight.outputs.nextwire == 'true') && !contains(needs.preflight.outputs.mq_skip, ',image,') }}
     timeout-minutes: 120     # hosted runner: both image builds cold, build, security and trivy image (6 h cap)
     env:
       CI_IMAGE_NAMESPACE: ci-images   # v1.30
