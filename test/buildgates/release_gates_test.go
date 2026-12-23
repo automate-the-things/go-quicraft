@@ -15,6 +15,7 @@
 package buildgates
 
 import (
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -154,7 +156,9 @@ func makeTargetLines(makefile, name string) (prereqs, recipe []string, ok bool) 
 
 // gatesJob is the part of a release.yml job these tests read.
 type gatesJob struct {
-	Needs    yaml.Node `yaml:"needs"`
+	Needs           yaml.Node `yaml:"needs"`
+	If              string    `yaml:"if"`
+	ContinueOnError any       `yaml:"continue-on-error"`
 	Strategy struct {
 		Matrix struct {
 			Package []string `yaml:"package"`
@@ -305,6 +309,63 @@ func TestReleaseGates_FuzzEveryPackage(t *testing.T) {
 	}
 }
 
+// isClusterproofStep reports whether a step runs make test-clusterproof in the
+// toolchain image.
+func isClusterproofStep(st releaseStep) bool {
+	return strings.Contains(st.Run, "scripts/in-toolchain-image.sh") && strings.Contains(st.Run, "make test-clusterproof")
+}
+
+// isDurableStep reports whether a step runs test/durable through make
+// integration-test.
+func isDurableStep(st releaseStep) bool {
+	return strings.Contains(st.Run, "make integration-test ") && strings.Contains(st.Run, "./test/durable/...")
+}
+
+// mayContinue reports whether a continue-on-error value can let a failure
+// through: anything but an absent key or a literal false.
+func mayContinue(v any) bool {
+	if v == nil {
+		return false
+	}
+	b, ok := v.(bool)
+	return !ok || b
+}
+
+// swallowsFailure names how a run command could exit 0 although the suite it
+// runs failed, or returns "". GitHub's default shell is bash -e without
+// pipefail, so a pipe (|| included) hides the suite's status, and so do
+// set +e, an exit 0 and a command sent to the background.
+func swallowsFailure(run string) string {
+	for _, s := range []string{"|", "set +e", "set +o", "exit 0"} {
+		if strings.Contains(run, s) {
+			return "contains " + strconv.Quote(s)
+		}
+	}
+	if t := strings.TrimSpace(strings.ReplaceAll(run, "&&", "")); strings.Contains(t, "&") {
+		return "sends a command to the background"
+	}
+	return ""
+}
+
+// unconditionalProblems names every way a suite step, or the job holding it,
+// could be skipped or pass on the suite's failure.
+func unconditionalProblems(what string, st releaseStep) []string {
+	var problems []string
+	if st.If != "" {
+		problems = append(problems, what+" step runs only if: "+st.If)
+	}
+	if mayContinue(st.ContinueOnError) {
+		problems = append(problems, fmt.Sprintf("%s step has continue-on-error: %v", what, st.ContinueOnError))
+	}
+	if st.Shell != "" {
+		problems = append(problems, what+" step replaces the default shell, which stops at the first failure, with "+st.Shell)
+	}
+	if how := swallowsFailure(st.Run); how != "" {
+		problems = append(problems, what+" step can pass on a failed suite: its run command "+how)
+	}
+	return problems
+}
+
 // processCrashProblems checks the release gate for the process-crash suites
 // and that the build and publish jobs wait for it.
 func processCrashProblems(releaseYML string) []string {
@@ -312,6 +373,13 @@ func processCrashProblems(releaseYML string) []string {
 	if err != nil {
 		return []string{"parse release.yml: " + err.Error()}
 	}
+	return processCrashWorkflowProblems(wf)
+}
+
+// processCrashWorkflowProblems is processCrashProblems on a parsed workflow:
+// both suites run in the process-crash job, unconditionally, fail it when they
+// fail, and the build and publish jobs need it.
+func processCrashWorkflowProblems(wf gatesWorkflow) []string {
 	var problems []string
 	job, ok := wf.Jobs[processCrashJob]
 	if !ok {
@@ -319,11 +387,13 @@ func processCrashProblems(releaseYML string) []string {
 	} else {
 		clusterproof, durable := false, false
 		for _, st := range job.Steps {
-			if strings.Contains(st.Run, "scripts/in-toolchain-image.sh") && strings.Contains(st.Run, "make test-clusterproof") {
+			if isClusterproofStep(st) {
 				clusterproof = true
+				problems = append(problems, unconditionalProblems(processCrashJob+": the clusterproof", st)...)
 			}
-			if strings.Contains(st.Run, "make integration-test ") && strings.Contains(st.Run, "./test/durable/...") {
+			if isDurableStep(st) {
 				durable = true
+				problems = append(problems, unconditionalProblems(processCrashJob+": the test/durable", st)...)
 			}
 		}
 		if !clusterproof {
@@ -331,6 +401,12 @@ func processCrashProblems(releaseYML string) []string {
 		}
 		if !durable {
 			problems = append(problems, processCrashJob+" does not run test/durable through make integration-test")
+		}
+		if job.If != "" {
+			problems = append(problems, processCrashJob+" runs only if: "+job.If)
+		}
+		if mayContinue(job.ContinueOnError) {
+			problems = append(problems, fmt.Sprintf("%s has continue-on-error: %v", processCrashJob, job.ContinueOnError))
 		}
 		if !slices.Contains(gateNeeds(job), "validate") {
 			problems = append(problems, processCrashJob+" does not need validate")
@@ -378,6 +454,49 @@ func TestReleaseGates_ProcessCrashSuites(t *testing.T) {
 		mutated := releaseYML[:start+loc[0]] + dropped + releaseYML[start+loc[1]:]
 		if len(processCrashProblems(mutated)) == 0 {
 			t.Errorf("dropping %s from the needs of %s went unnoticed", processCrashJob, after)
+		}
+	}
+
+	// A parsed copy whose suite step, or whose job, is made conditional or
+	// made to pass on a failed suite must be noticed, for each suite.
+	for _, tc := range []struct {
+		name  string
+		alter func(job *gatesJob, st *releaseStep)
+	}{
+		{"step if", func(_ *gatesJob, st *releaseStep) { st.If = "github.event_name == 'push'" }},
+		{"step continue-on-error", func(_ *gatesJob, st *releaseStep) { st.ContinueOnError = true }},
+		{"step continue-on-error expression", func(_ *gatesJob, st *releaseStep) { st.ContinueOnError = "${{ github.ref_type == 'tag' }}" }},
+		{"step || true", func(_ *gatesJob, st *releaseStep) { st.Run += " || true" }},
+		{"step pipe", func(_ *gatesJob, st *releaseStep) { st.Run += " | tee suite.log" }},
+		{"step set +e", func(_ *gatesJob, st *releaseStep) { st.Run = "set +e\n" + st.Run }},
+		{"step exit 0", func(_ *gatesJob, st *releaseStep) { st.Run += "\nexit 0" }},
+		{"step background", func(_ *gatesJob, st *releaseStep) { st.Run += " &" }},
+		{"step shell", func(_ *gatesJob, st *releaseStep) { st.Shell = "sh {0}" }},
+		{"job if", func(job *gatesJob, _ *releaseStep) { job.If = "github.event_name == 'push'" }},
+		{"job continue-on-error", func(job *gatesJob, _ *releaseStep) { job.ContinueOnError = true }},
+	} {
+		for _, suite := range []struct {
+			name string
+			is   func(releaseStep) bool
+		}{
+			{"clusterproof", isClusterproofStep},
+			{"test/durable", isDurableStep},
+		} {
+			wf, err := parseGatesWorkflow(releaseYML)
+			if err != nil {
+				t.Fatalf("parse release.yml: %v", err)
+			}
+			job := wf.Jobs[processCrashJob]
+			i := slices.IndexFunc(job.Steps, suite.is)
+			if i < 0 {
+				t.Errorf("%s: release.yml has no %s step to alter", tc.name, suite.name)
+				continue
+			}
+			tc.alter(&job, &job.Steps[i])
+			wf.Jobs[processCrashJob] = job
+			if len(processCrashWorkflowProblems(wf)) == 0 {
+				t.Errorf("%s on the %s step of %s went unnoticed", tc.name, suite.name, processCrashJob)
+			}
 		}
 	}
 }
@@ -466,5 +585,137 @@ func TestPerfSystemsIsOneForm(t *testing.T) {
 	}
 	if got := perfGenerateSystems(t, copyPath, "quicraft dragonboat"); got == "quicraft,dragonboat" {
 		t.Error("a perf-generate that passes PERF_SYSTEMS unconverted went unnoticed")
+	}
+}
+
+
+// perfRemoteStubs are the commands on PATH for TestPerfSystemsIsOneForm_Remote.
+// ssh reads its stdin, logs the remote command, reports no perfcompare running
+// and a suite that exited 0; go writes a perfcompare that logs its arguments;
+// rsync, scp and sleep do nothing. Nothing reaches the network.
+var perfRemoteStubs = map[string]string{
+	"ssh": `cat > /dev/null
+printf '%s\n--\n' "$2" >> "$PERF_STUB_LOG/ssh.log"
+case "$2" in
+  *pgrep*) exit 1 ;;
+  "cat "*bench-run.rc*) echo 0 ;;
+esac
+exit 0`,
+	"go": `out=
+while [ $# -gt 0 ]; do
+  if [ "$1" = -o ]; then out=$2; fi
+  shift
+done
+[ -n "$out" ] || exit 2
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$PERF_STUB_LOG/perfcompare.log"\n' > "$out"
+chmod +x "$out"`,
+	"rsync": "exit 0",
+	"scp":   "exit 0",
+	"sleep": "exit 0",
+}
+
+// perfRemoteProblems runs make perf-remote with PERF_SYSTEMS set to two systems,
+// from makefile (contents) and with script (contents) as run-remote.sh, against
+// the stub commands, and names every way the systems were not passed through
+// as one value: positional to the remote perfcompare, joined by commas to
+// --systems of the local generate.
+func perfRemoteProblems(t *testing.T, makefile, script string) []string {
+	t.Helper()
+	makeBin, err := exec.LookPath("make")
+	if err != nil {
+		t.Fatalf("make is not on PATH: %v", err)
+	}
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	bin, logs := filepath.Join(tmp, "bin"), filepath.Join(tmp, "log")
+	perfDir := filepath.Join(tmp, "repo", "test", "performance")
+	for _, d := range []string{bin, logs, perfDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, body := range perfRemoteStubs {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(perfDir, "run-remote.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mk := filepath.Join(tmp, "Makefile")
+	if err := os.WriteFile(mk, []byte(makefile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var env []string
+	for _, kv := range os.Environ() {
+		drop := false
+		for _, p := range []string{"PATH=", "GOMODAUTH=", "GIT_CONFIG_", "GOPRIVATE=", "MAKEFLAGS=", "MFLAGS=", "MAKELEVEL=", "PERF_", "REMOTE_DIR=", "BENCH"} {
+			if strings.HasPrefix(kv, p) {
+				drop = true
+			}
+		}
+		if !drop {
+			env = append(env, kv)
+		}
+	}
+	env = append(env, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "PERF_STUB_LOG="+logs)
+
+	cmd := exec.CommandContext(t.Context(), makeBin, "--no-print-directory", "-C", root, "-f", mk, "perf-remote",
+		"PERF_DIR="+perfDir, "PERF_HOST=bench@stub.invalid", "PERF_PROFILE=probe",
+		"PERF_SYSTEMS=quicraft dragonboat", "MODULE_ENV_FILE="+filepath.Join(tmp, "no-credentials"))
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return []string{fmt.Sprintf("make perf-remote PERF_SYSTEMS=\"quicraft dragonboat\": %v\n%s", err, out)}
+	}
+
+	var problems []string
+	sshLog, _ := os.ReadFile(filepath.Join(logs, "ssh.log"))
+	if want := `--profile="profiles/probe" quicraft dragonboat;`; !strings.Contains(string(sshLog), want) {
+		problems = append(problems, "the remote perfcompare run is not given the two systems as arguments ("+want+"); ssh was asked:\n"+string(sshLog))
+	}
+	pcLog, _ := os.ReadFile(filepath.Join(logs, "perfcompare.log"))
+	want := "generate --profile=profiles/probe --systems=quicraft,dragonboat"
+	if !slices.Contains(strings.Split(strings.TrimSpace(string(pcLog)), "\n"), want) {
+		problems = append(problems, "the local generate is not run as "+strconv.Quote(want)+"; perfcompare ran as:\n"+string(pcLog))
+	}
+	return problems
+}
+
+// TestPerfSystemsIsOneForm_Remote fails if make perf-remote with two
+// space-separated systems does not reach the bench host as two arguments and
+// the local generate as --systems=a,b: the Makefile must quote PERF_SYSTEMS
+// into run-remote.sh's environment, and run-remote.sh must join it with commas.
+func TestPerfSystemsIsOneForm_Remote(t *testing.T) {
+	const scriptPath = "../../test/performance/run-remote.sh"
+	makefile := readRepoFile(t, makefilePath)
+	script := readRepoFile(t, scriptPath)
+	for _, p := range perfRemoteProblems(t, makefile, script) {
+		t.Error(p)
+	}
+
+	for _, tc := range []struct {
+		name, in, old, new string
+	}{
+		{"unquoted in perf-remote", "Makefile", "PERF_SYSTEMS='$(PERF_SYSTEMS)'", "PERF_SYSTEMS=$(PERF_SYSTEMS)"},
+		{"unconverted in run-remote.sh", "run-remote.sh", "systems=$(echo $PERF_SYSTEMS | tr ' ' ',')", `systems="$PERF_SYSTEMS"`},
+	} {
+		mf, sc := makefile, script
+		target := &mf
+		if tc.in == "run-remote.sh" {
+			target = &sc
+		}
+		if !strings.Contains(*target, tc.old) {
+			t.Errorf("%s: %q not found", tc.name, tc.old)
+			continue
+		}
+		*target = strings.Replace(*target, tc.old, tc.new, 1)
+		if len(perfRemoteProblems(t, mf, sc)) == 0 {
+			t.Errorf("PERF_SYSTEMS %s went unnoticed", tc.name)
+		}
 	}
 }
