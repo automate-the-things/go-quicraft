@@ -949,16 +949,25 @@ than unreachable.
 The member list may name only the importing replica, and that replica may hold
 nothing the snapshot does not. Two replicas restarted from one rewritten list
 could each elect a leader while holding different logs, so the import refuses
-both cases with `*ImportMembershipUnsafeError`. The procedure:
+both cases with `*ImportMembershipUnsafeError`. The steps below are a summary.
+Follow the full
+[quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum),
+which also shows how to prove that the artifact holds every entry the survivors
+know to be committed:
 
-1. Stop every surviving replica and export from the most up-to-date one.
-2. On exactly one host that holds no data for the shard (`RemoveData` first if
-   it does), import with a map that names only that host under a **new** replica
-   ID.
-3. Start the shard there and check its data.
-4. On each other host, remove the old replica's data, then add the host back
-   under a new replica ID, one at a time, with `RequestAddNodeWithIdentity` and
-   `StartShard` with `join=true`.
+1. Isolate the most up-to-date survivor from the others, take a snapshot and
+   export it while the shard is still loaded. `ExportSnapshot` returns
+   `ErrShardNotFound` for a stopped shard.
+2. Stop every surviving replica. Do not start one again under its old replica ID.
+3. Choose exactly one host that holds no data for the shard. Start the shard
+   there once under a **new** replica ID, as its only member, then stop it.
+   Without that record the import returns `ErrShardNotFound`.
+4. Import there with a member list that names only that replica.
+5. Confirm that the artifact covers the committed boundary the runbook records,
+   then start the shard and check its data.
+6. Only then, on each other host, remove the old replica's data and add the host
+   back under a new replica ID, one at a time, with `RequestAddNodeWithIdentity`
+   and `StartShard` with `join=true`.
 
 The artifact's observers and witnesses are dropped; shard policy (session
 limits, witness policy) is kept. On a host with a transport, supply the
@@ -3171,7 +3180,8 @@ if err := f.Close(); err != nil {
     return err
 }
 
-// Destination host: the shard must be stopped.
+// Destination host: the shard must have been started here before, and must be
+// stopped now.
 r, err := os.Open("/backup/shard-7.snap")
 if err != nil {
     return err

@@ -164,7 +164,9 @@ Three steps, in this order:
 ```go
 // 1. If it is the leader, move leadership first. The call returns before
 //    leadership has moved: poll LeaderID until it names otherReplicaID.
-err := host.RequestLeaderTransfer(ctx, shardID, otherReplicaID)
+if err := host.RequestLeaderTransfer(ctx, shardID, otherReplicaID); err != nil {
+    return err
+}
 
 // 2. Remove it from the cluster. This is a consensus operation, sent to the
 //    leader: after step 1 that is the host of otherReplicaID.
@@ -172,11 +174,30 @@ m, err := leaderHost.SyncGetShardMembership(ctx, shardID)
 if err != nil {
     return err
 }
-err = leaderHost.SyncRequestRemoveNode(ctx, shardID, replicaID, m.ConfigChangeID)
+removeErr := leaderHost.SyncRequestRemoveNode(ctx, shardID, replicaID, m.ConfigChangeID)
+if removeErr != nil && !quicraft.MaybeApplied(removeErr) {
+    return removeErr // refused: the replica is still a member
+}
+
+// Confirm the committed membership before you delete anything. Use a new
+// context: ctx may have expired while the removal was pending.
+confirmCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+defer cancel()
+m, err = leaderHost.SyncGetShardMembership(confirmCtx, shardID)
+if err != nil {
+    return errors.Join(err, removeErr)
+}
+if _, removed := m.Removed[replicaID]; !removed {
+    return errors.Join(errors.New("removal not committed; keep the replica"), removeErr)
+}
 
 // 3. On that node: stop the shard, then delete its data.
-err = removedHost.StopShard(shardID)
-err = removedHost.RemoveData(shardID, replicaID)
+if err := removedHost.StopShard(shardID); err != nil {
+    return err
+}
+if err := removedHost.RemoveData(shardID, replicaID); err != nil {
+    return err
+}
 ```
 
 `ExampleHost_SyncRequestRemoveNode` in
@@ -184,12 +205,18 @@ err = removedHost.RemoveData(shardID, replicaID)
 step 2: afterwards the membership no longer lists the replica and `Removed`
 names it.
 
+When `MaybeApplied` is true for the removal's error, the outcome is unknown: the
+change may have committed, or may still commit. Read the membership again with
+`SyncGetShardMembership`. Until `Removed` names the replica, leave it running
+and keep its data.
+
 Step 3 does not reach consensus. It acts on the local copy, and `RemoveData`
 deletes it. `*ShardNotStoppedError` catches deleting before stopping. Right
 after a stop, `RemoveData` can still return `*ShardNotStoppedError` or
-`ErrShardNotReady` while the state machine closes; call it again. Nothing
-catches running step 3 before step 2, which leaves a cluster that still counts
-the node as a member.
+`ErrShardNotReady` while the state machine closes; call it again. `RemoveData`
+does not check the shard's membership, so nothing catches running step 3 before
+the removal has committed. That leaves a cluster that still counts the node as a
+member.
 
 `RemoveData` also retires the replica ID on that host: `StartShard` refuses it
 from then on with `*ReplicaRetiredError`, because the deleted data held the
