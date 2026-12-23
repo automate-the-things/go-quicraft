@@ -625,7 +625,6 @@ func (w *commitWorker) saveBatch() (cancelled bool, saveErr error) {
 	return false, saveErr
 }
 
-
 // logHoldUnsupported refuses the update of a replica that must be held on a
 // LogDB without logdb.LogHoldStore: the hold cannot be made durable, so the
 // replica's shard fails rather than run unheld.

@@ -1743,7 +1743,6 @@ func (p *Peer) HasUpdate(lastApplied uint64) bool {
 	return p.appliedReleasePending(lastApplied)
 }
 
-
 // LogHeld reports whether the replica is held: it may have lost log entries
 // it acknowledged, so it grants no vote and starts no campaign.
 func (p *Peer) LogHeld() bool {

@@ -657,6 +657,15 @@ func (lr *LogReader) NodeState() (proto.State, proto.Membership) {
 	return lr.state, lr.membership
 }
 
+// CommitAboveLog reports whether the recovered commit index is above the
+// last index the log holds: entries this replica may have acknowledged are
+// gone.
+func (lr *LogReader) CommitAboveLog() bool {
+	lr.mu.RLock()
+	defer lr.mu.RUnlock()
+	return lr.state.Commit > lr.lastIndex()
+}
+
 // LogHold returns the log hold the LogDB keeps for this replica; the bool
 // reports whether there is one. A LogDB that keeps no holds (no
 // LogHoldStore), or none at all, has none. The raft layer reads it once, when
