@@ -22,8 +22,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"runtime"
 	"slices"
 	"sync"
@@ -2328,6 +2330,12 @@ func (b *Barrier) rotateLocked(ctx context.Context) (uint64, error) {
 	// before deriving or persisting anything.
 	if len(b.knownEpochs) >= MaxKnownEpochs {
 		return 0, ErrKnownEpochsExhausted
+	}
+
+	// The maximum epoch has no successor: the next one would be 0, which no
+	// blob may name. Refuse before deriving or persisting anything.
+	if b.epoch == math.MaxUint64 {
+		return 0, fmt.Errorf("quicraft/seal: cannot rotate past epoch %d: %w", b.epoch, ErrInvalidSealedEpoch)
 	}
 
 	oldEpoch := b.epoch

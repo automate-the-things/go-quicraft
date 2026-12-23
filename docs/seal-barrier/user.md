@@ -631,6 +631,12 @@ Wire one.
 **`ErrKnownEpochsExhausted` from `Rotate`**: the barrier tracks 4096 epochs. Call
 `PurgeEpochsBefore` with the oldest epoch your data still needs, then `Rotate`.
 
+**`ErrInvalidSealedEpoch` from `Rotate`**: the epoch is already the largest
+value it can hold, so there is no next one. Nothing was derived or persisted,
+and the current key keeps decrypting. It encrypts only while its invocation
+budget lasts, and after a restart that budget counts as spent, so writes are
+refused. Initialize a new barrier and re-encrypt the data under it.
+
 **`ErrBarrierSuperseded`**: another process loaded the same sealed blob. This
 barrier has stopped encrypting, permanently, and sealing and unsealing again
 will not clear it. Find the second process. Exactly one process must own a
