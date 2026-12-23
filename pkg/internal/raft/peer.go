@@ -808,8 +808,8 @@ func (p *Peer) DrainMessages() []proto.Message {
 }
 
 // DrainFreeOrderMessages extracts only free-order messages (Replicate,
-// Ping, Heartbeat, Quiesce, RequestPreVote, RequestPreVoteResp and a
-// rejected ReadIndexResp) from the outbound buffer, leaving ordered
+// Ping, Heartbeat, Quiesce, RequestPreVote, RequestPreVoteResp, a
+// rejected ReadIndexResp and a leader's log-memory refusal) from the outbound buffer, leaving ordered
 // messages (VoteResp, HeartbeatResp, ReplicateResp, etc.) in place for
 // the next GetUpdate cycle. This is critical during commitPending: the
 // step worker must send heartbeats for leader liveness, but ordered
@@ -820,7 +820,7 @@ func (p *Peer) DrainMessages() []proto.Message {
 //
 // A HeartbeatResp is drained too when heartbeatRespFreeOrder holds: the
 // step that produced it changed nothing the reply depends on, so it need
-// not wait out an fsync it has no part in. See proto.IsFreeOrder.
+// not wait out an fsync it has no part in. See IsFreeOrder.
 //
 // The caller must hold raftMu (or otherwise ensure exclusive access).
 func (p *Peer) DrainFreeOrderMessages() []proto.Message {
@@ -1995,7 +1995,7 @@ func (p *Peer) GetPiggybackUpdate(lastApplied uint64) (proto.Update, error) {
 	// withheld, never dropped: len(r.msgs) > 0 keeps HasUpdate true, and the
 	// next GetUpdate cycle — which DOES carry EntriesToSave through SaveState —
 	// releases them after the fsync. This reuses the existing free-order split
-	// (proto.IsFreeOrder) rather than inventing a second rule; the
+	// (IsFreeOrder) rather than inventing a second rule; the
 	// step worker applies exactly the same predicate for the same reason while
 	// commitPending is set.
 	if len(p.r.msgs) > 0 {

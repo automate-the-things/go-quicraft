@@ -247,3 +247,154 @@ func TestLeader_BecomeLeaderKeepsHeldBytes(t *testing.T) {
 		t.Fatalf("local size after becoming leader = %d, want %d", got, held)
 	}
 }
+
+// TestLeader_RefusalLeavesWhileCommitPending pins that a leader's
+// log-memory refusal is free-order: the drain the step worker runs while a
+// commit is pending, and the split that withholds ordered messages, both
+// release it at once, while a follower's own size report and an ordered
+// response stay behind.
+func TestLeader_RefusalLeavesWhileCommitPending(t *testing.T) {
+	refusal := proto.Message{Type: proto.RateLimit, To: 2, Hint: logMemoryFullHint}
+	report := proto.Message{Type: proto.RateLimit, To: 1, Hint: 500}
+	ordered := proto.Message{Type: proto.ReplicateResp, To: 3}
+	if !IsFreeOrder(&refusal) || IsFreeOrder(&report) || IsFreeOrder(&ordered) {
+		t.Fatal("IsFreeOrder: want only the refusal free-order")
+	}
+
+	r := newTestRaftRateLimited(1, 100)
+	r.rl.SetStoredSource(fullStoredSource)
+	electLeader(r)
+	r.drainMessages()
+	r.rateLimited()
+	r.send(ordered)
+	if err := r.step(forwardedPropose(r, proto.Entry{Cmd: []byte("forwarded")})); !errors.Is(err, ErrLogMemoryFull) {
+		t.Fatalf("forwarded propose when full = %v, want ErrLogMemoryFull", err)
+	}
+	free := r.drainFreeOrderMessages(false)
+	var sent bool
+	for _, m := range free {
+		if m.Type == proto.RateLimit && m.To == 2 && m.Hint == logMemoryFullHint {
+			sent = true
+		}
+		if m.Type == proto.ReplicateResp {
+			t.Fatal("an ordered response left with the free-order drain")
+		}
+	}
+	if !sent {
+		t.Fatalf("free-order drain = %+v, want the refusal to 2", free)
+	}
+	if left := collectMessages(r, proto.ReplicateResp); len(left) != 1 {
+		t.Fatalf("ordered responses left = %d, want 1", len(left))
+	}
+
+	msgs := []proto.Message{ordered, refusal, report}
+	r.msgs = r.msgs[:0]
+	out := r.withholdOrderedMessages(msgs)
+	if len(out) != 1 || out[0].Hint != logMemoryFullHint {
+		t.Fatalf("withholdOrderedMessages released %+v, want only the refusal", out)
+	}
+	if len(r.msgs) != 2 || r.msgs[0].Type != proto.ReplicateResp || r.msgs[1].Hint != 500 {
+		t.Fatalf("withheld %+v, want the response then the report, in order", r.msgs)
+	}
+}
+
+// TestFollower_RefusalRightAfterReleaseLimitsAtOnce pins that the leader's
+// refusal limits a replica at once even when the replica has just left the
+// limited state, inside the ten-tick debounce an ordinary report waits out.
+func TestFollower_RefusalRightAfterReleaseLimitsAtOnce(t *testing.T) {
+	r := newTestRaftRateLimited(1, 1000)
+	r.becomeFollower(1, 2)
+	var stored atomic.Uint64
+	stored.Store(1 << 20)
+	r.rl.SetStoredSource(stored.Load)
+	// Only the limiter ticks: the election timer must not run out.
+	for i := 0; i < int(server.ChangeTickThreshold)+2; i++ {
+		r.tickLimiter()
+	}
+	if !r.rl.IsLimited() {
+		t.Fatal("not limited with the stored log full")
+	}
+	// Freed: tick until the limiter releases, and not one tick more.
+	stored.Store(10)
+	for i := 0; r.rl.IsLimited(); i++ {
+		if i > 4*int(server.ChangeTickThreshold) {
+			t.Fatal("still limited after the log was freed")
+		}
+		r.tickLimiter()
+	}
+	r.tickLimiter()
+	if err := r.step(proto.Message{Type: proto.RateLimit, From: 2, To: 1, Term: r.term, Hint: logMemoryFullHint}); err != nil {
+		t.Fatalf("step RateLimit from the leader = %v", err)
+	}
+	if !r.rl.IsLimited() {
+		t.Fatal("the leader's refusal right after the release did not limit the replica")
+	}
+}
+
+// TestQuiesce_FullFollowerKeepsLeaderRefusing pins that a quiesced shard
+// with one full follower keeps refusing: the follower keeps reporting while
+// quiesced and above its limit, the leader records the reports without
+// leaving quiesce, and the leader admits again once the follower compacted.
+func TestQuiesce_FullFollowerKeepsLeaderRefusing(t *testing.T) {
+	const limit = 1000
+	leaderR := newTestRaftRateLimited(1, limit)
+	electLeader(leaderR)
+	leaderR.drainMessages()
+	// Nothing answers the liveness probes here; the quorum check is not
+	// what this test is about.
+	leaderR.checkQuorum = false
+	f := newTestRaftRateLimited(2, limit)
+	f.becomeFollower(leaderR.term, 1)
+	var stored atomic.Uint64
+	stored.Store(1 << 20)
+	f.rl.SetStoredSource(stored.Load)
+
+	// The follower's first report, before the shard quiesced.
+	if err := leaderR.step(proto.Message{Type: proto.RateLimit, From: 2, To: 1, Term: leaderR.term, Hint: f.rl.HeldBytes()}); err != nil {
+		t.Fatalf("step report = %v", err)
+	}
+	leaderR.quiesce.active = true
+	f.quiesce.active = true
+	// run ticks both replicas and carries the follower's reports to the
+	// leader; it returns how many reports it carried.
+	run := func(ticks int) int {
+		carried := 0
+		for i := 0; i < ticks; i++ {
+			leaderR.tickFunc(leaderR)
+			f.tickFunc(f)
+			for _, m := range f.drainMessages() {
+				if m.Type != proto.RateLimit {
+					continue
+				}
+				m.From, m.Term = 2, leaderR.term
+				if err := leaderR.step(m); err != nil {
+					t.Fatalf("step report = %v", err)
+				}
+				carried++
+			}
+			leaderR.drainMessages()
+			if leaderR.state != leader {
+				t.Fatal("the leader stepped down")
+			}
+		}
+		return carried
+	}
+	if n := run(6 * leaderR.electionTimeout); n < 5 {
+		t.Fatalf("a quiesced full follower sent %d reports in six intervals, want one per interval", n)
+	}
+	if !leaderR.quiesce.active {
+		t.Fatal("the follower's reports ended the leader's quiesce")
+	}
+	if !leaderR.rl.IsLimited() {
+		t.Fatal("the quiesced leader admits proposals while a follower is full")
+	}
+
+	stored.Store(10) // the follower compacted
+	run(3 * leaderR.electionTimeout)
+	if leaderR.rl.IsLimited() {
+		t.Fatal("the leader still refuses after the follower compacted")
+	}
+	if n := run(3 * leaderR.electionTimeout); n != 0 {
+		t.Fatalf("a quiesced follower below its limit sent %d reports, want none", n)
+	}
+}
