@@ -472,9 +472,14 @@ ci-integration:
 #
 # NETFAULT_PKGS lists every package with a quicraft_netfault test. Packages run
 # whole (no -run filter); the recipe fails if a tagged package is missing here.
+# NETFAULT_EVIDENCE_RUN picks the tests of FAULT_LIN_PKGS that start no
+# cluster (the recovery evidence checks), so a pull request runs them; the
+# real-time fault cases stay in ci-fault-linearizability. The recipe fails if
+# the pattern matches no test.
 # The transport's netfault tests are untagged files that switch on the tagged
 # netfault_on.go, so the check scans NETFAULT_SRC_DIRS for any tagged file.
 NETFAULT_SRC_DIRS := ./pkg/internal/transport
+NETFAULT_EVIDENCE_RUN := ^TestFaults_(Recovery|CountingJoiner)
 NETFAULT_PKGS := $(INT_TEST_DIR)/e2e/... $(INT_TEST_DIR)/host/... ./pkg/internal/transport/...
 
 .PHONY: ci-netfault
@@ -486,8 +491,16 @@ ci-netfault:
 	if [ -n "$$missing" ]; then \
 		echo "FAIL: quicraft_netfault tests in packages missing from NETFAULT_PKGS:$$missing"; exit 1; \
 	fi
+	@set -e; \
+	listed=$$($(GO) test -tags='integration quicraft_netfault' -list '$(NETFAULT_EVIDENCE_RUN)' $(FAULT_LIN_PKGS) | grep '^Test' || true); \
+	if [ -z "$$listed" ]; then \
+		echo "FAIL: NETFAULT_EVIDENCE_RUN matches no test in $(FAULT_LIN_PKGS)"; exit 1; \
+	fi; \
+	echo "==> fault-evidence tests that start no cluster:"; echo "$$listed" | sed 's/^/    /'
 	$(GO) test -race -count=1 -tags='integration quicraft_netfault' -timeout=1800s -p 1 \
 		$(NETFAULT_PKGS)
+	$(GO) test -race -count=1 -tags='integration quicraft_netfault' -timeout=300s -p 1 \
+		-run '$(NETFAULT_EVIDENCE_RUN)' $(FAULT_LIN_PKGS)
 
 # Linearizability under live faults (docs/plans/1466.md slice 3): loss, delay,
 # duplication, reordering and partitions between live replicas, with
