@@ -2616,26 +2616,37 @@ func wholeConfigChange(e *proto.Entry) bool {
 	return err == nil && n == len(e.Cmd)
 }
 
+// admitForwardedEntries returns the entries of msg this leader takes under
+// its log memory limits. A forwarded proposal is checked against this
+// leader's limits, not only the forwarding follower's. A membership change
+// always passes: an operator must be able to remove a dead replica from a
+// full shard. The other entries of the batch are refused, and the forwarding
+// replica is told, so it refuses its next proposals itself. It returns
+// ErrLogMemoryFull when no entry is left.
+func (r *raft) admitForwardedEntries(msg proto.Message) ([]proto.Entry, error) {
+	if !isForwardedPropose(msg) || !r.logMemoryFull() {
+		return msg.Entries, nil
+	}
+	kept := configChangeEntries(msg.Entries)
+	if len(kept) < len(msg.Entries) {
+		r.sendLogMemoryFull(msg.From)
+	}
+	if len(kept) == 0 {
+		return nil, ErrLogMemoryFull
+	}
+	return kept, nil
+}
+
 // handleLeaderPropose handles a proposal on the leader.
 func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	if r.transferTarget != noNode {
 		return ErrTransferInProgress
 	}
-	// A forwarded proposal is checked against this leader's limits, not
-	// only the forwarding follower's. A membership change always passes: an
-	// operator must be able to remove a dead replica from a full shard. The
-	// other entries of the batch are refused, and the forwarding replica is
-	// told, so it refuses its next proposals itself.
-	if isForwardedPropose(msg) && r.logMemoryFull() {
-		kept := configChangeEntries(msg.Entries)
-		if len(kept) < len(msg.Entries) {
-			r.sendLogMemoryFull(msg.From)
-		}
-		if len(kept) == 0 {
-			return ErrLogMemoryFull
-		}
-		msg.Entries = kept
+	admitted, admitErr := r.admitForwardedEntries(msg)
+	if admitErr != nil {
+		return admitErr
 	}
+	msg.Entries = admitted
 	// The log stops growing at the admission bound. A leader whose log would
 	// pass proto.MaxLogIndex with this batch — unreachable by running,
 	// reachable only from admitted state just below it — must not append it,
