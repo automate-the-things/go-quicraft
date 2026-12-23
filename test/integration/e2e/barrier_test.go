@@ -271,7 +271,10 @@ func TestE2E_Barrier_FiveNode(t *testing.T) {
 // request below, with nothing applied after the first, is exactly that case,
 // and both must report the same index.
 func TestE2E_Barrier_SnapshotAlreadyCurrent(t *testing.T) {
-	cluster := newBarrierTestCluster(t, 3)
+	// One replica: the case needs no peers, and on several replicas an
+	// election between the two requests appends an entry and moves the
+	// index, so the requests would not see the same snapshot.
+	cluster := newBarrierTestCluster(t, 1)
 	defer cluster.close()
 
 	trackers := cluster.startShardWithConfig(1, barrierSnapshotConfig)
