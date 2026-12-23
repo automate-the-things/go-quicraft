@@ -6,8 +6,9 @@
   several replicas from one list, or a replica holding entries past the
   snapshot, could lose committed entries or let two configurations both elect.
   The refusal is `*ImportMembershipUnsafeError` (`ErrImportMembershipUnsafe`),
-  which names the remedy: remove the replica's data and import under a new
-  replica ID. The quorum-loss runbook now restores the shard on one host, as
+  which names the remedy: import under a new replica ID on a host holding no
+  data for the shard, and keep every surviving replica's data until the
+  restored data has been checked. The quorum-loss runbook now restores the shard on one host, as
   the only member under a new replica ID, checks the data, and adds the other
   replicas back with new IDs one at a time.
 - host: `ImportSnapshot` resolves its options once, so the member list the

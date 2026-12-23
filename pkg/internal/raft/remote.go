@@ -128,6 +128,13 @@ type remote struct {
 	// and at its end, unanswered, the leader sends the snapshot.
 	snapshotProbeExtra bool
 
+	// snapshotProbeExtraUnsent records that the extra probe is owed but not
+	// yet sent: when it is (armSnapshotProbe), snapshotProbeLast and
+	// snapshotProbeEmpty take its values, so an acknowledgement is matched
+	// against the probe actually sent, which may carry entries the first
+	// did not.
+	snapshotProbeExtraUnsent bool
+
 	// snapshotProbeWait is the length of the countdown, kept to re-arm it
 	// for the extra probe.
 	snapshotProbeWait int
@@ -379,7 +386,8 @@ func (r *remote) tickSnapshotWait() bool {
 // last entry it carried (the index it checked when it carried none). On a
 // peer that owes the retry countdown (becomeProbe from the snapshot wait) it
 // arms one of waitTicks leader ticks and records last; later probes leave it
-// running. The probe that follows a snapshot checks the
+// running. The extra probe (extraSnapshotProbe) records its own last and
+// empty when it is sent, leaving the countdown it re-armed. The probe that follows a snapshot checks the
 // entry at the snapshot's index; a follower that refused the snapshot because
 // it cannot read its term there cannot answer that probe either, and
 // heartbeats keep re-sending it. If no accepted answer arrives before the
@@ -390,6 +398,14 @@ func (r *remote) tickSnapshotWait() bool {
 // answersSnapshotProbe and noteSnapshotProbeAck). Same clamp rationale as
 // snapshotDone.
 func (r *remote) armSnapshotProbe(waitTicks int, last uint64, empty bool) {
+	if r.snapshotProbeExtraUnsent {
+		// The extra probe (extraSnapshotProbe) is being sent: its countdown
+		// is already armed, and what it carries is recorded.
+		r.snapshotProbeExtraUnsent = false
+		r.snapshotProbeLast = last
+		r.snapshotProbeEmpty = empty
+		return
+	}
 	if !r.snapshotProbeOwed {
 		return
 	}
@@ -417,6 +433,7 @@ func (r *remote) clearSnapshotProbeAcks() {
 	r.snapshotProbeEmpty = false
 	r.snapshotProbeHeard = false
 	r.snapshotProbeExtra = false
+	r.snapshotProbeExtraUnsent = false
 }
 
 // answersSnapshotProbe reports whether a successful append response
@@ -466,14 +483,17 @@ func (r *remote) noteSnapshotProbeAck(index uint64) {
 // checks came while it ran (noteSnapshotProbeAck) and no extra probe was sent
 // yet, it re-arms the countdown for one more probe, clears probeSent so that
 // probe can be sent, and returns true: the caller sends the probe, not the
-// snapshot. An acknowledgement at or above the checked index then answers it;
-// none, and the next expiry sends the snapshot.
+// snapshot. When the probe is sent, armSnapshotProbe records the index of its
+// last entry (the index it checks when it carries none), which may be above
+// the first probe's. An acknowledgement at or above that index then answers
+// it; none, and the next expiry sends the snapshot.
 func (r *remote) extraSnapshotProbe() bool {
 	if !r.snapshotProbeHeard || r.snapshotProbeExtra {
 		return false
 	}
 	r.snapshotProbeHeard = false
 	r.snapshotProbeExtra = true
+	r.snapshotProbeExtraUnsent = true
 	r.snapshotProbeTicks = r.snapshotProbeWait
 	r.probeSent = false
 	return true
