@@ -479,7 +479,7 @@ ci-integration:
 # The transport's netfault tests are untagged files that switch on the tagged
 # netfault_on.go, so the check scans NETFAULT_SRC_DIRS for any tagged file.
 NETFAULT_SRC_DIRS := ./pkg/internal/transport
-NETFAULT_EVIDENCE_RUN := ^TestFaults_(Recovery|CountingJoiner)
+NETFAULT_EVIDENCE_RUN := ^TestFaults_(Recovery|CountingJoiner|Inversions)
 NETFAULT_PKGS := $(INT_TEST_DIR)/e2e/... $(INT_TEST_DIR)/host/... ./pkg/internal/transport/...
 
 .PHONY: ci-netfault
