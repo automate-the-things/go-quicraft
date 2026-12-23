@@ -13956,6 +13956,39 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 		}
 	}
 
+	// Step 2b: the stored term is at least the recorded snapshot's term. A
+	// replica's term is never below the term of anything in its log, and
+	// newRaft takes the term from the hard state alone, so a replica whose
+	// snapshot was recorded without its term reaching the hard state (an import
+	// on 1.0.0-rc.2) would otherwise elect, and write entries, at terms below
+	// its snapshot's. A missing hard state counts as term 0. The write raises
+	// the term and clears the vote, keeping commit and vote window; a stored
+	// term at or above the snapshot's is not written. A snapshot recorded
+	// without a term (term 0) never triggers it.
+	var storedTerm uint64
+	if err == nil {
+		storedTerm = state.Term
+	}
+	if ss.Index > 0 && ss.Term > storedTerm {
+		if termErr := h.importStoreSnapshotTerm(shardID, replicaID, ss.Term); termErr != nil {
+			return false, termErr
+		}
+		raised, _, readErr := h.logdb.ReadState(shardID, replicaID)
+		if readErr != nil {
+			return false, readErr
+		}
+		h.logger.Warn("stored term below the recorded snapshot's term; raising it",
+			"shard_id", shardID, "replica_id", replicaID,
+			"old_term", storedTerm, "new_term", raised.Term)
+		persisted = true
+		lr.SetState(proto.State{
+			Term:       raised.Term,
+			Vote:       raised.Vote,
+			Commit:     raised.Commit,
+			VoteWindow: raised.VoteWindow,
+		})
+	}
+
 	// Step 3: Restore the tracked entry range so LogReader knows which
 	// indices are available in LogDB. This is O(1) -- it does not load
 	// entry payloads.
