@@ -26,8 +26,8 @@ REQUIRED_MODULES = {
     Path("test/performance/quicraft"),
     Path("tools/gotestsum"),
 }
-# Public GitHub App principal already authorized by .release-allowed-signers.
-RELEASE_PRINCIPAL = "353750090+go-quicraft-agent[bot]@users.noreply.github.com"
+# Public identity used for release SBOM signatures.
+RELEASE_PRINCIPAL = "go-quicraft-release"
 SIGNATURE_NAMESPACE = "go-quicraft-sbom"
 
 
@@ -190,15 +190,20 @@ def generate(output, tag, commit):
 
 def sign(output):
     # Keep the private key out of the build environment. The release signer
-    # supplies it only to this step. Verify against the checked-in trust anchor
-    # before making any detached signature available to the publisher.
+    # supplies it only to this step. Verify against the independently
+    # provisioned public verifier before publishing any detached signature.
     key = os.environ.pop("RELEASE_SIGNING_KEY", "")
     if not key.strip():
         raise ValueError("RELEASE_SIGNING_KEY is missing")
+    signers = os.environ.get("RELEASE_SBOM_ALLOWED_SIGNERS", "").strip()
+    if not signers:
+        raise ValueError("RELEASE_SBOM_ALLOWED_SIGNERS is missing")
     expected = {asset_name(directory) for directory in module_dirs()}
     if {path.name for path in output.iterdir()} != expected:
         raise ValueError("release SBOM asset set is incomplete or contains unexpected files")
     with tempfile.TemporaryDirectory(prefix="release-sbom-sign-") as temp:
+        allowed_signers = Path(temp) / "sbom-allowed-signers"
+        allowed_signers.write_text(signers + "\n", encoding="utf-8")
         private_key = Path(temp) / "release-key"
         fd = os.open(private_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -213,13 +218,14 @@ def sign(output):
                             "-n", SIGNATURE_NAMESPACE, str(copy)],
                            check=True, stdin=subprocess.DEVNULL, timeout=60)
             with asset.open("rb") as handle:
-                subprocess.run(["ssh-keygen", "-Y", "verify", "-f", ".release-allowed-signers",
+                subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(allowed_signers),
                                 "-I", RELEASE_PRINCIPAL, "-n", SIGNATURE_NAMESPACE,
                                 "-s", str(copy) + ".sig"],
                                check=True, stdin=handle, timeout=60)
         for name in sorted(expected):
             signature = name + ".sig"
             shutil.move(str(Path(temp) / signature), output / signature)
+        shutil.move(str(allowed_signers), output / allowed_signers.name)
 
 
 def main():

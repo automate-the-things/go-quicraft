@@ -584,13 +584,11 @@ jobs:
         working-directory: contrib/dragonboat
         run: go test -race -count=1 -tags=integration -timeout=1800s -p 1 ./test/integration/...
 
-  release:
-    name: Publish
+  release-build:
+    name: Build release SBOMs
     runs-on: ubuntu-latest
     permissions:
-      # Creates the GitHub release and uploads its assets.
-      contents: write
-      packages: write
+      contents: read
     # Nothing publishes until every gate above is green.
     needs: [validate, lint, security, trivy, integration, netfault, errfs, nextwire, upgrade, fips, zero-rtt, fuzz, modules, contrib-dragonboat]
     timeout-minutes: 120
@@ -645,6 +643,42 @@ jobs:
           TAG: ${{ github.ref_name }}
           APPROVED: ${{ needs.validate.outputs.approved_sha }}
         run: python3 scripts/release-sbom.py generate "$RUNNER_TEMP/release-sboms" "$TAG" "$APPROVED"
+
+      - name: Upload unsigned SBOMs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-sboms
+          path: ${{ runner.temp }}/release-sboms/*.cdx.json
+          if-no-files-found: error
+
+  release:
+    name: Publish
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      # Creates the GitHub release, uploads its assets and pushes its images.
+      contents: write
+      packages: write
+    needs: [validate, lint, security, trivy, integration, netfault, errfs, nextwire, upgrade, fips, zero-rtt, fuzz, modules, contrib-dragonboat, release-build]
+    timeout-minutes: 120
+    steps:
+      - name: Checkout approved commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.approved_sha }}
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          cache: ${{ runner.environment != 'self-hosted' }}
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Download unsigned SBOMs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-sboms
+          path: ${{ runner.temp }}/release-sboms
 
       # Hand-tagged releases carry the changelog section verbatim, including
       # any format break warnings. Automatic alphas use the Unreleased section
@@ -743,28 +777,34 @@ jobs:
             esac
           done
 
-      # The release signer provisions this secret with the key corresponding
-      # to .release-allowed-signers. Only this step receives its private half.
+      # The release environment supplies the signing key and its public
+      # verifier. Only this step receives the private key; the build job never
+      # receives either secret or write access. Module and image SBOMs are
+      # verified against the same published verifier.
       - name: Sign and verify release SBOMs
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_SBOM_ALLOWED_SIGNERS: ${{ vars.RELEASE_SBOM_ALLOWED_SIGNERS }}
         run: |
           set -euo pipefail
           python3 scripts/release-sbom.py sign "$RUNNER_TEMP/release-sboms"
+          if [ -z "${RELEASE_SBOM_ALLOWED_SIGNERS//[[:space:]]/}" ]; then
+            echo "FAIL: RELEASE_SBOM_ALLOWED_SIGNERS is missing"
+            exit 1
+          fi
           umask 077
-          key="$(mktemp)"
-          trap 'rm -f "$key"' EXIT
-          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$work/key"
+          printf '%s\n' "$RELEASE_SBOM_ALLOWED_SIGNERS" > "$work/allowed-signers"
           unset RELEASE_SIGNING_KEY
           for family in toolchain integration; do
             asset="$RUNNER_TEMP/release-image-sboms/$family.cdx.json"
             jq -e '.bomFormat == "CycloneDX" and .metadata.component.type == "container"' "$asset" >/dev/null
-            ssh-keygen -Y sign -f "$key" -n go-quicraft-sbom "$asset" </dev/null
-            ssh-keygen -Y verify -f .release-allowed-signers \
-              -I '353750090+go-quicraft-agent[bot]@users.noreply.github.com' \
+            ssh-keygen -Y sign -f "$work/key" -n go-quicraft-sbom "$asset" </dev/null
+            ssh-keygen -Y verify -f "$work/allowed-signers" -I go-quicraft-release \
               -n go-quicraft-sbom -s "$asset.sig" < "$asset"
           done
-
       - name: Push release images
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -877,3 +917,4 @@ jobs:
             ${{ runner.temp }}/release-image-sboms/toolchain.cdx.json.sig
             ${{ runner.temp }}/release-image-sboms/integration.cdx.json
             ${{ runner.temp }}/release-image-sboms/integration.cdx.json.sig
+            ${{ runner.temp }}/release-sboms/sbom-allowed-signers
