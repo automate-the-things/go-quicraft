@@ -206,6 +206,107 @@ func TestStartTermFloor_ImportedReplicaProposesAboveTheSnapshotTerm(t *testing.T
 	}
 }
 
+// TestStartTermFloor_ProposalsAboveTheSnapshotTerm imports a real snapshot
+// as 1.0.0-rc.2 did, without the hard state write, into (a) a replica that
+// holds no hard state and (b) a replica whose hard state is at a lower term
+// with one entry after the snapshot. The start, and an entry proposed after
+// it, are at terms above the snapshot's.
+func TestStartTermFloor_ProposalsAboveTheSnapshotTerm(t *testing.T) {
+	cases := []struct {
+		name       string
+		shardID    uint64
+		laterEntry bool
+	}{
+		{name: "no hard state", shardID: 63},
+		{name: "lower term with one later entry", shardID: 64, laterEntry: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			artifact, snapTerm := exportHighTermSnapshot(t, tc.shardID)
+			if snapTerm < startTermFloorSnapTerm {
+				t.Fatalf("exported snapshot term %d, want at least %d", snapTerm, startTermFloorSnapTerm)
+			}
+			hdr, _, err := readSnapshotArtifactHeader(bytes.NewReader(artifact))
+			if err != nil {
+				t.Fatalf("readSnapshotArtifactHeader: %v", err)
+			}
+			cfg := testHostConfig(t)
+			h, db, closeHost := openStartTermFloorHost(t, cfg)
+			if tc.laterEntry {
+				importTermStartAlone(t, h, tc.shardID)
+				importTermStopAlone(t, h, tc.shardID)
+			} else {
+				// An import resolves its replica from the bootstrap record
+				// (Host.importPreflight); a start writes one, and a hard
+				// state with it, so the record alone is seeded here.
+				if err := db.SaveBootstrap(tc.shardID, 1, logdb.Bootstrap{
+					Addresses: map[uint64]string{1: "127.0.0.1:5000"},
+				}); err != nil {
+					t.Fatalf("SaveBootstrap: %v", err)
+				}
+			}
+			db.setDropStateOnly(true)
+			if err := h.ImportSnapshot(context.Background(), tc.shardID, bytes.NewReader(artifact)); err != nil {
+				t.Fatalf("ImportSnapshot: %v", err)
+			}
+			db.setDropStateOnly(false)
+
+			lastSeeded := hdr.Index
+			if tc.laterEntry {
+				st := importTermReadState(t, db, tc.shardID)
+				if st.Term >= snapTerm {
+					t.Fatalf("stored term %d is not below the snapshot's %d", st.Term, snapTerm)
+				}
+				lastSeeded = hdr.Index + 1
+				if err := db.SaveState([]logdb.Update{{
+					ShardID:   tc.shardID,
+					ReplicaID: 1,
+					State:     st,
+					Entries:   []logdb.Entry{{Index: lastSeeded, Term: st.Term}},
+				}}); err != nil {
+					t.Fatalf("SaveState (later entry): %v", err)
+				}
+			} else if _, _, err := db.ReadState(tc.shardID, 1); !errors.Is(err, logdb.ErrNoState) {
+				t.Fatalf("ReadState before the start = %v, want ErrNoState", err)
+			}
+			closeHost()
+
+			h, db, _ = openStartTermFloorHost(t, cfg)
+			importTermStartAlone(t, h, tc.shardID)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd, err := kv.EncodePut([]byte("after-start"), []byte("v"))
+			if err != nil {
+				t.Fatalf("EncodePut: %v", err)
+			}
+			if _, err := h.SyncPropose(ctx, tc.shardID, cmd); err != nil {
+				t.Fatalf("SyncPropose: %v", err)
+			}
+			importTermStopAlone(t, h, tc.shardID)
+
+			if st := importTermReadState(t, db, tc.shardID); st.Term <= snapTerm {
+				t.Fatalf("stored term %d after the start, want above the snapshot's %d", st.Term, snapTerm)
+			}
+			// Every entry the started replica wrote, above the snapshot and
+			// above the seeded entry, is at a term above the snapshot's.
+			var written int
+			_, _, entries := importTermReadLog(t, db, tc.shardID)
+			for _, e := range entries {
+				if e.Index <= lastSeeded {
+					continue
+				}
+				written++
+				if e.Term <= snapTerm {
+					t.Fatalf("entry %d written at term %d, want above the snapshot's %d", e.Index, e.Term, snapTerm)
+				}
+			}
+			if written == 0 {
+				t.Fatal("no entry written above the snapshot after a proposal")
+			}
+		})
+	}
+}
+
 // startTermFloorLogDB is importCrashLogDB that can also drop, reporting
 // success, every write that carries only a hard state.
 type startTermFloorLogDB struct {

@@ -14011,17 +14011,6 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	return persisted || held, nil
 }
 
-// recoverStartTermFloor stores snapTerm, the recorded snapshot's term, in the
-// replica's hard state and gives lr the stored result. storedTerm is the term
-// the hard state held, 0 when there was none, and is below snapTerm.
-//
-// A replica's term is never below the term of anything in its log, and newRaft
-// takes the term from the hard state alone, so a replica whose snapshot was
-// recorded without its term reaching the hard state (an import on
-// 1.0.0-rc.2) would otherwise elect, and write entries, at terms below its
-// snapshot's. The write goes through importStoreSnapshotTerm: it raises the
-// term and clears the vote, keeping commit and vote window. A failed write
-// fails the start.
 // recoverHardState restores the replica's hard state (term, vote, commit and
 // vote window) and the membership ReadState returns into lr, and reports
 // whether a hard state is stored. ss is the recorded snapshot, Index 0 when
@@ -14061,6 +14050,17 @@ func (h *Host) recoverHardState(lr *logdb.LogReader, shardID, replicaID uint64, 
 	return found, nil
 }
 
+// recoverStartTermFloor stores snapTerm, the recorded snapshot's term, in the
+// replica's hard state and gives lr the stored result. storedTerm is the term
+// the hard state held, 0 when there was none, and is below snapTerm.
+//
+// A replica's term is never below the term of anything in its log, and newRaft
+// takes the term from the hard state alone, so a replica whose snapshot was
+// recorded without its term reaching the hard state (an import on
+// 1.0.0-rc.2) would otherwise elect, and write entries, at terms below its
+// snapshot's. The write goes through importStoreSnapshotTerm: it raises the
+// term and clears the vote, keeping commit and vote window. A failed write
+// fails the start.
 func (h *Host) recoverStartTermFloor(lr *logdb.LogReader, shardID, replicaID, storedTerm, snapTerm uint64) error {
 	if err := h.importStoreSnapshotTerm(shardID, replicaID, snapTerm); err != nil {
 		return err
