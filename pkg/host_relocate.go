@@ -267,6 +267,7 @@ type relocatePlan struct {
 	dataDir         string
 	previousDataDir string
 	ss              logdb.Snapshot
+	hasBoot         bool
 	hasSnapshot     bool
 	oldReplicaDir   string
 	newReplicaDir   string
@@ -317,6 +318,7 @@ func (h *Host) planRelocate(shardID, replicaID uint64, dataDir string) (*relocat
 		replicaID:   replicaID,
 		dataDir:     dataDir,
 		ss:          ss,
+		hasBoot:     hasBoot,
 		hasSnapshot: hasSnapshot,
 		newReplicaDir: engine.ReplicaSnapshotDir(
 			shardSnapshotBaseDir(h.cfg.NodeHostDir, dataDir, shardID), shardID, replicaID),
@@ -409,11 +411,17 @@ func (h *Host) checkRelocateTrees(p *relocatePlan, newRoot string) error {
 // without one, the recorded DataDir. The snapshot decides, not the
 // bootstrap: in the repair of split records the bootstrap names B while the
 // snapshot is still in A, and B may have just been recreated, so B as the
-// anchor would leave B's own entry unsynced. A recorded DataDir that holds
-// the recorded snapshot is that root itself, whatever its name. known is
-// false for a replica with neither, whose old NodeHostDir nothing records.
+// anchor would leave B's own entry unsynced. A DataDir a bootstrap record
+// names that holds the recorded snapshot is that root itself, whatever its
+// name. A replica recorded without a bootstrap (LD, LE) has no recorded
+// DataDir: its previous DataDir is inferred from the tree, and a tree named
+// snapshots/ that is not the current host's may be the original NodeHostDir's
+// (LE after the caller moved the NodeHostDir), so the root is derived from the
+// tree as for any snapshot, and a tree named snapshots/ gives its parent.
+// known is false for a replica with neither, whose old NodeHostDir nothing
+// records.
 func (p *relocatePlan) oldRoot() (root string, known bool) {
-	if p.previousDataDir != "" && (!p.hasSnapshot || pathWithin(p.oldReplicaDir, p.previousDataDir)) {
+	if p.hasBoot && p.previousDataDir != "" && (!p.hasSnapshot || pathWithin(p.oldReplicaDir, p.previousDataDir)) {
 		return filepath.Clean(p.previousDataDir), true
 	}
 	if p.hasSnapshot {

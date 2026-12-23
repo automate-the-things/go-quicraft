@@ -728,6 +728,66 @@ func TestRelocate_NestedNodeHostDirsRefused(t *testing.T) {
 	}
 }
 
+// TestRelocate_LegacyNestedNodeHostDirsRefused (plan 1706, R6): a replica
+// recorded without a bootstrap and with DataDir "" has its snapshot under the
+// original NodeHostDir's snapshots/ tree. The old root is that NodeHostDir,
+// derived from the recorded snapshot's tree, not the tree itself: a new
+// NodeHostDir inside the original would go when the original is removed, so
+// the call is refused. A sibling NodeHostDir is still accepted.
+func TestRelocate_LegacyNestedNodeHostDirsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		nested bool
+	}{
+		{"Nested", true},
+		{"Sibling", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, d := newRelocateDirs(t)
+			seedRelocateReplica(t, d, "", true)
+			staged := filepath.Join(root, "staged")
+			copyTree(t, d.node, staged)
+			moved := relocateDirs{wal: d.wal, node: filepath.Join(root, "sibling")}
+			if tc.nested {
+				moved.node = filepath.Join(d.node, "inner")
+			}
+			if err := os.Rename(staged, moved.node); err != nil {
+				t.Fatal(err)
+			}
+			wal, err := waldb.Open(d.wal)
+			if err != nil {
+				t.Fatalf("waldb.Open: %v", err)
+			}
+			w := &legacyBootstrapLogDB{LogDB: wal}
+			w.hide()
+			h := newRelocateHost(t, moved, WithLogDB(w))
+			defer mustCloseHost(t, h)
+			before, err := w.GetSnapshot(relocateShard, relocateReplica)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := h.RelocateReplica(relocateShard, relocateReplica, "")
+			after, gerr := w.GetSnapshot(relocateShard, relocateReplica)
+			if gerr != nil {
+				t.Fatal(gerr)
+			}
+			if !tc.nested {
+				if err != nil || !res.Changed || !pathWithin(after.Filepath, moved.node) {
+					t.Fatalf("RelocateReplica into a sibling NodeHostDir = %+v, %v (record %q); want changed into %s", res, err, after.Filepath, moved.node)
+				}
+				return
+			}
+			var re *RelocateReplicaError
+			if !errors.As(err, &re) || !errors.Is(err, ErrInvalidOperation) {
+				t.Fatalf("RelocateReplica of a legacy replica into a NodeHostDir inside the old one = %+v, %v; want *RelocateReplicaError matching ErrInvalidOperation", res, err)
+			}
+			if after.Filepath != before.Filepath {
+				t.Fatalf("snapshot record after the refusal = %q, want %q", after.Filepath, before.Filepath)
+			}
+		})
+	}
+}
+
 // parentSyncFailFS fails to open one directory, so syncing it fails.
 type parentSyncFailFS struct {
 	osSnapshotFS
