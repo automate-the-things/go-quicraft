@@ -918,4 +918,3 @@ jobs:
             ${{ runner.temp }}/release-image-sboms/integration.cdx.json
             ${{ runner.temp }}/release-image-sboms/integration.cdx.json.sig
             ${{ runner.temp }}/release-sboms/sbom-allowed-signers
-
