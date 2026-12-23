@@ -626,12 +626,16 @@ func ensureUpgradeMark(fsys FS, shardDir string) error {
 // AckedMarkError reports a failure to read or write a WAL shard's
 // acknowledged mark. A failed write is fail-stop, like a failed flush.
 type AckedMarkError struct {
+	// Dir is the WAL shard directory the mark belongs to.
 	Dir string
+	// Err is the underlying cause.
 	Err error
 }
 
+// Error names the shard directory and the cause.
 func (e *AckedMarkError) Error() string {
 	return "waldb: acknowledged mark of " + e.Dir + ": " + e.Err.Error()
 }
 
+// Unwrap returns the underlying cause.
 func (e *AckedMarkError) Unwrap() error { return e.Err }
