@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"sync"
 	"testing"
 	"time"
 
@@ -118,22 +117,10 @@ func TestConfigChange_AdmittedWhenFull(t *testing.T) {
 	}
 }
 
-// lockedBuffer is a bytes.Buffer safe for a concurrent slog handler.
-type lockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *lockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
+// lines returns the buffer's log lines. lockedBuffer is declared in
+// host_log_memory_source_test.go.
 func (b *lockedBuffer) lines() [][]byte {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return bytes.Split(bytes.TrimSpace(b.buf.Bytes()), []byte("\n"))
+	return bytes.Split(bytes.TrimSpace([]byte(b.String())), []byte("\n"))
 }
 
 func TestShardLimit_LogsBelowTwoFrames(t *testing.T) {
