@@ -442,11 +442,11 @@ func (t *QUICTransport) dialAndPool(target, want string) (*quic.Conn, func(), er
 			err = &DialError{Target: target, Err: &DialIdentityError{Presented: presented}}
 		}
 	}
-	if err == nil && t.cfg.PeerVerifier != nil {
+	if err == nil && t.peerVerifier != nil {
 		// The exchange runs before the connection enters the pool, so no
 		// stream is handed out and no frame is sent on a connection whose
 		// peer has not passed. The dial's own context bounds it.
-		if perr := verifyPeerOutbound(ctx, conn, t.cfg.PeerVerifier, t.cfg.Wire); perr != nil {
+		if perr := verifyPeerOutbound(ctx, conn, t.peerVerifier, t.cfg.Wire); perr != nil {
 			_ = conn.CloseWithError(QUICErrPeerProof, closeReasonRedacted)
 			t.reportPeerRefused(conn, perr)
 			err = &DialError{Target: target, Err: perr}
