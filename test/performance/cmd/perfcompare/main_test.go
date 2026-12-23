@@ -161,7 +161,6 @@ func TestGenerateSucceedsWhenAllRequestedSystemsPresent(t *testing.T) {
 	}
 }
 
-
 // TestGenerateRefusesIncompleteSuite pins that generation refuses a stored
 // suite with one zero-operation row and one missing row, and names both.
 func TestGenerateRefusesIncompleteSuite(t *testing.T) {

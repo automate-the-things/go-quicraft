@@ -345,7 +345,6 @@ func ReadSuiteFromOutput(output []byte) (*BenchmarkSuite, error) {
 	return &suite, nil
 }
 
-
 // raftRows returns every cluster layout of the given scenario kinds that a
 // harness measures on both single-node log stores and on the 3- and 5-node WAL
 // clusters.

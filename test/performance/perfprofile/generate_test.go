@@ -492,7 +492,6 @@ func TestGenerateRequiresBaseline(t *testing.T) {
 	}
 }
 
-
 // TestGeneratedRowShowsFailedOperations pins the error count from the recorder
 // to the generated table cell: three samples and one failure render "1 failed",
 // and a stored result that never recorded the count renders as before.

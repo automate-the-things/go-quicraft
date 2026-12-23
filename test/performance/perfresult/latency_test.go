@@ -263,7 +263,6 @@ func TestPercentileAboveOneClampedToMax(t *testing.T) {
 	}
 }
 
-
 // TestRecordErrorCountsWithoutSampling pins that a failed operation is counted
 // but leaves no sample, and that Reset clears the count with the samples: a
 // benchmark resets between calibration rounds, and a count carried over from

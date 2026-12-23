@@ -362,7 +362,6 @@ func TestWriteSuiteToPartialWriteErrors(t *testing.T) {
 	}
 }
 
-
 // TestAddResultRecordsFailedOperations pins the error count end to end through
 // the stored form: three samples and one failure store "errors": 1, and the
 // failure is not in the latency count.
