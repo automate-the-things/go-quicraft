@@ -19,7 +19,7 @@ model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 
 - [`v1.0.0 release candidate`](../../milestone/4): open, the current milestone.
   Three of its seven rows are shipped. What must be true for the candidate, and
-  the evidence: [release-candidate.md](docs/release/release-candidate.md).
+  the evidence: [release/engineering.md](docs/release/engineering.md).
 - `v1.0.0 bar`: waits on a public release of go-enclave and on
   go-trusted-platform ([SPEC](docs/SPEC.md#release-criteria)).
 - `Dev complete` and `Working fundamentally`: closed.

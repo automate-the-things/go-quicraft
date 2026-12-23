@@ -80,7 +80,7 @@ Four packages under `test/integration/`, plus `test/clusterproof/` and
 | `ci-integration` | all six packages, `-p 1` | 1800s | host |
 | `ci-netfault` | see [Fault injection and fuzzing](#fault-injection-and-fuzzing) | 1800s, then 300s | host |
 | `ci-fault-linearizability` | the `TestFaults_` cases of `test/integration/linearizability/` | 1800s | host |
-| `test-clusterproof`, `integration-test-clusterproof-harness` | `test/clusterproof/`; flags through `CLUSTERPROOF_ARGS` ([harness](../clusterproof-harness/README.md)) | 600s | host |
+| `test-clusterproof`, `integration-test-clusterproof-harness` | `test/clusterproof/`; flags through `CLUSTERPROOF_ARGS` ([harness](../clusterproof-harness/engineering.md)) | 600s | host |
 | `test-upgrade` | `test/upgrade/`: three replicas restarted from the `UPGRADE_FROM` build onto this tree under writes. Empty `UPGRADE_FROM` takes the newest `v*-rc.*` tag that is not at `HEAD` | 1200s | host |
 
 The harnesses skip the WAL fsync by default; the WAL-sync pass turns it on.
@@ -380,7 +380,7 @@ baked into the image. See
 - [Testing infrastructure](infrastructure.md): suites, injectors, fuzzing, linearizability, gates
 - [Benchmark regression testing](benchmarking.md): the `bench-compare` method
 - [Pre-RC evidence](rc-evidence.md): the archived record of one pre-RC pass
-- [Clusterproof harness](../clusterproof-harness/README.md): what the process-crash proof does
+- [Clusterproof harness](../clusterproof-harness/engineering.md): what the process-crash proof does
 - [Contributing](../../CONTRIBUTING.md): what a change is expected to bring with it
 - Per-feature test strategy lives in each feature's `engineering.md`, for
   example [log-storage](../log-storage/engineering.md) and

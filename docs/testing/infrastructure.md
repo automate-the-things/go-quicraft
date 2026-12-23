@@ -86,7 +86,7 @@ Six packages, all behind `//go:build integration`:
 | `test/integration/host/` | public Host API, LeaseRead, membership change, observer promotion, rolling restart, snapshot under load |
 | `test/integration/e2e/` | cluster formation, partitions, quorum loss, barrier encryption, node replacement |
 | `test/integration/linearizability/` | Porcupine verification, chaos soaks, read-your-writes, SIGKILL and restart, proposal-key incarnations |
-| `test/clusterproof/` | replicas in their own processes, killed and restarted; see [the harness](../clusterproof-harness/README.md) |
+| `test/clusterproof/` | replicas in their own processes, killed and restarted; see [the harness](../clusterproof-harness/engineering.md) |
 | `test/durable/` | a host built from defaults syncs its WAL |
 
 `make integration-test` runs them in the integration image and then repeats the
