@@ -13871,7 +13871,7 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	// Step 1: Restore snapshot metadata. This sets markerIndex,
 	// markerTerm, and membership on the LogReader.
 	ss, err := h.logdb.GetSnapshot(shardID, replicaID)
-	if err != nil && err != logdb.ErrNoSnapshot {
+	if err != nil && !errors.Is(err, logdb.ErrNoSnapshot) {
 		return false, err
 	}
 	if err == nil && ss.Index > 0 {
@@ -13936,7 +13936,7 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 
 	// Step 2: Restore hard state (term, vote, commit).
 	state, membership, err := h.logdb.ReadState(shardID, replicaID)
-	if err != nil && err != logdb.ErrNoState {
+	if err != nil && !errors.Is(err, logdb.ErrNoState) {
 		return false, err
 	}
 	if err == nil {
