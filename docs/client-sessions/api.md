@@ -1,7 +1,7 @@
 # Client Sessions — API
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/session.go` and the `Host`
-> session methods · Last verified: 2026-10-13
+> session methods · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -28,7 +28,7 @@ func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session,
 |---|---|
 | Request | the shard; for the owner form, the embedder's principal ID; for `RegisterSession`, a session built with `NewSession` or `NewSessionWithOwner` |
 | Response | a registered `*Session`, ready for its first proposal |
-| Errors | `ErrSessionsUnsupportedOnDisk`; `*SessionError` wrapping `ErrInvalidOperation` when the shard refused the registration (shard full, owner at its cap, or the client ID already registered); `*SessionError` wrapping `ErrInvalidSession` for a zero client ID (`RegisterSession`); `ErrInvalidSession` for a nil session; the proposal errors below; `ErrTimeout` or `ErrCanceled` |
+| Errors | `ErrSessionsUnsupportedOnDisk`; `*SessionError` wrapping `ErrInvalidOperation` when the shard refused the registration (shard full, owner at its cap, or the client ID already registered); `*SessionError` wrapping `ErrInvalidSession` for a zero client ID (`RegisterSession`); `ErrInvalidSession` for a nil session (`RegisterSession`); `*HostInitError` wrapping `ErrEntropyDegenerate` when the system CSPRNG returns only zeros (`NewSession`, `NewSessionWithOwner`); the proposal errors below; `ErrTimeout` or `ErrCanceled` |
 | Permission | none; `ClientID` and `OwnerID` are not authenticated by this library |
 
 `NewSession` draws the client ID from the system CSPRNG (never zero) and
@@ -48,7 +48,7 @@ func (h *Host) SyncProposeWithSession(ctx context.Context, session *Session, cmd
 |---|---|
 | Request | a registered session and the command |
 | Response | a `*RequestState` (async) or the `sm.Result` (sync) |
-| Errors at submit | `ErrSessionBusy` (another proposal is in flight on this session; `Temporary`), `ErrInvalidSession` (a no-op, unregistered or wrong-shard session), `ErrSessionsUnsupportedOnDisk`, `ErrInvalidOperation` (on a witness), `*EntryTooLargeError`, `ErrDiskFull`, `ErrBarrierSealed`, `*NotLeaderError`, `ErrClosed`, `ErrDraining`, and the other proposal errors in [`../multi-group-host/api.md`](../multi-group-host/api.md) |
+| Errors at submit | `ErrSessionBusy` (another proposal is in flight on this session; `Temporary`), `ErrInvalidSession` (a no-op, unregistered or wrong-shard session), `ErrSessionsUnsupportedOnDisk`, `ErrInvalidOperation` (on a witness), `*EntryTooLargeError`, `ErrDiskFull`, `ErrShardPaused`, `ErrBarrierSealed`, `*NotLeaderError`, `ErrClosed`, `ErrDraining`, and the other proposal errors in [`../multi-group-host/api.md`](../multi-group-host/api.md) |
 | Errors in the result | `*SessionExpiredError` (`errors.Is` matches `ErrSessionExpired`), or the proposal's own failure |
 | Permission | none |
 
@@ -82,7 +82,8 @@ func (h *Host) CloseSession(ctx context.Context, shardID uint64, session *Sessio
 Proposes the unregister entry and returns a `RequestState` that completes when
 it is applied, releasing the session's cache and owner slot. Errors:
 `ErrSessionsUnsupportedOnDisk`, `ErrInvalidOperation` for a nil session,
-`ErrInvalidSession` for a no-op or wrong-shard session, and the proposal errors.
+`ErrInvalidSession` for a no-op or wrong-shard session, and the proposal errors
+above.
 Unregistering a session the shard no longer has completes with
 `*SessionExpiredError`.
 
@@ -132,8 +133,9 @@ another proposal's cached result.
 `NewSession` and `NewSessionWithOwner` only construct the value;
 `Host.RegisterSession` registers it. `ValidForProposal` is false for a no-op
 session, a session on another shard, a session still at series 0 (constructed
-and never registered), and a session whose series is `SeriesIDForRegister` or
-`SeriesIDForUnregister` (registration not completed, or closed).
+and never registered), a session whose series is `SeriesIDForRegister` or
+`SeriesIDForUnregister` (registration not completed, or closed), and a session
+whose `RespondedTo` is above its series.
 
 ### Constants
 
@@ -159,13 +161,15 @@ const SessionSeriesIDForUnregister uint64 = math.MaxUint64
 | `ErrSessionsUnsupportedOnDisk` | the shard runs a `DiskStateMachine`; sessions are refused at every entry point |
 | `ErrSessionBusy` | the session already has a proposal in flight (`Temporary`) |
 | `ErrInvalidSession` | the session cannot be used for this call |
+| `ErrSessionPolicyMismatch` | the replica's `Config` disagrees with the shard's replicated session policy; returned by `StartShard`, or fails the shard of a joiner |
 | `*SessionError{ClientID, Op, Err}` | registration failed; `Err` says why |
 | `*SessionExpiredError{ShardID, ClientID}` | the shard had no session for this proposal (expired, closed, never registered, or a stale incarnation), or the response was already acknowledged and evicted; matches `ErrSessionExpired` |
 
 ## Configuration
 
 Per shard on `config.Config`. All four are bootstrap seeds; the live policy is
-replicated in `proto.Membership` and fixed for the life of the shard.
+replicated in `proto.Membership` and fixed for the life of the shard. A replica
+started with other values is refused with `ErrSessionPolicyMismatch`.
 
 | Field | Default | Bounds |
 |---|---|---|

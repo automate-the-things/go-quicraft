@@ -1,6 +1,8 @@
 # clusterproof-harness
 
-Status: in progress ([#1301](../../../issues/1301)).
+> **Status: REFERENCE** · Scope: the process-crash proof harness and its CI step · Last verified: 2026-12-23
+>
+> Requirements: rows `clusterproof-harness` and `clusterproof-ci` in [SPEC.md](../SPEC.md).
 
 `test/clusterproof` proves, under process crashes, the guarantee an embedder
 relies on: a write the cluster acknowledged is never lost, and a
@@ -13,8 +15,10 @@ make test-clusterproof
 make test-clusterproof CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'
 ```
 
-The target runs `go test -race -tags=integration ./test/clusterproof/...`.
-The default run (10 cycles) takes about a minute.
+You need Go and a C compiler (the race detector uses cgo); no container and no
+network beyond loopback. The target runs
+`go test -race -count=1 -v -tags=integration -timeout=600s ./test/clusterproof/...`.
+A long `-clusterproof.cycles` run must fit in those 600 s.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -79,14 +83,20 @@ flags. `TestClusterproof_CheckerReadersZero` runs the harness as a child
 with `-clusterproof.readers=0`, twice: the baseline must pass, and
 `-clusterproof.ack-before-commit` must fail on missing acknowledgements.
 
-CI's `clusterproof` job also runs `make test-clusterproof` in the toolchain
-image on every push to main, and on a pull request when a changed file
-matches `CLUSTERPROOF_PATTERN` (`pkg/internal/raft/`, `pkg/logdb/`,
-`pkg/internal/transport/`, `test/clusterproof/`). CI Gate requires it; it
-skips only on a docs-only pull request or when no changed file matches. A
-failed run uploads the harness log, with its seed and reproduce line, as the
-`clusterproof-log` artifact. `make integration-test-clusterproof-ci` runs the
-`test/buildgates` tests that pin this wiring, then the harness.
+CI also runs `make test-clusterproof` in the toolchain image, as a step of the
+`toolchain-suites` job ("Toolchain suites [errfs, 0-RTT, modules, cluster
+proof, toolchain image]"). The step runs on every push to main, in the merge
+queue, on the weekly schedule and on a manual run on main. On a pull request
+that is not a draft it runs with the `ci:full` label, or when a changed file
+matches `CLUSTERPROOF_PATTERN` in `ci.yml`: `pkg/internal/raft/`,
+`pkg/logdb/`, `pkg/internal/transport/`, `pkg/proto/`, `pkg/wireswitch*`,
+`test/clusterproof/` or `test/upgrade/`. CI Gate requires the job; it accepts a
+skip only on a docs-only pull request, or when no changed file selects the
+job. A failed run uploads the harness log, with its seed and reproduce line, as
+the `clusterproof-log` artifact.
+
+`release.yml` does not run the harness. `make integration-test-clusterproof-ci`
+runs the `test/buildgates` tests that pin this wiring, then the harness.
 
 ## Negative check
 
