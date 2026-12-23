@@ -163,7 +163,9 @@ type snapshotReceiver struct {
 	peerUse map[string]*peerSnapshotUse
 
 	// maxPerPeer is the ceiling on concurrent receives from a single peer
-	// identity: ceil(maxConcurrent/2), so no peer can occupy the whole budget.
+	// identity: ceil(maxConcurrent/2), so with two or more slots no peer can
+	// occupy the whole budget; with maxConcurrent 1 the share is the whole
+	// budget.
 	maxPerPeer int
 
 	// maxPerPeerMemory is the ceiling on in-flight receive memory a single peer
@@ -599,7 +601,9 @@ func (sr *snapshotReceiver) receiveSnapshot(stream *quic.Stream, hdr *SnapshotHe
 // length bytes at the given bytesPerSec rate, capped at maxRateLimitChunkSleep.
 // The cap bounds the worst case so an absurdly low rate cannot produce a
 // multi-day sleep that holds the snapshot concurrency semaphore and memory
-// budget. The caller must ensure bytesPerSec > 0.
+// budget. The time a capped sleep cuts off is not made up later, so below
+// the rate the cap implies the stream runs faster than bytesPerSec. The
+// caller must ensure bytesPerSec > 0.
 func rateLimitChunkSleep(length uint32, bytesPerSec int64) time.Duration {
 	d := time.Duration(length) * time.Second / time.Duration(bytesPerSec)
 	if d > maxRateLimitChunkSleep {

@@ -390,6 +390,20 @@ retried after the same backoff, counts nothing and reports nothing, so each
 `OnSnapshotRejected` is one real attempt. The re-drive uses no goroutine or
 timer of its own, so a stopped or unloaded node simply stops being re-driven.
 
+The same re-drive keeps a received snapshot's recovery owed when it cannot be
+queued at once. A save in progress holds the node's snapshotting slot, an
+automatic one until its stream ends, and a receive retries for a bounded time
+(100 tries, 50 ms apart). When that ends with the slot still held, the receive
+arms the re-drive without counting an attempt, logs that the recovery waits for
+the running save, and succeeds: the snapshot is recorded and raft has adopted
+it, so the leader does not send it again. The step worker queues the recovery
+once the slot is free. A receive whose node has stopped, or holds no adopted
+snapshot, arms nothing and fails as before; the next start recovers from the
+record. A recovery that finishes for an older snapshot leaves the recovery of a
+newer one, adopted by raft while the older one was restored, owed: the
+re-drive is armed again whenever the node still holds entries above what was
+just restored.
+
 A recovery holds the node's write lease from before the recovering gate is
 raised until `RecoverFromSnapshot` returns, so `UnloadNode`, which waits out
 every lease before the host closes the state machine, cannot complete under a
