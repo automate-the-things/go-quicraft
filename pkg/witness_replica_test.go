@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm/kv"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
@@ -693,5 +695,84 @@ func TestCloseSession_WitnessRefusalKeepsSession(t *testing.T) {
 	}
 	if got := positionOf(s); got != before {
 		t.Fatalf("session after a refused CloseSession = %+v, want %+v", got, before)
+	}
+}
+
+// TestStaleRead_RoleMismatchRefusedBeforeEngineLoad checks that a start whose
+// recovered membership lists the full replica as a witness refuses local
+// reads from the moment its nodeState is published, not only once the engine
+// has loaded the node: the start is held in SaveBootstrap, which runs between
+// the two.
+func TestStaleRead_RoleMismatchRefusedBeforeEngineLoad(t *testing.T) {
+	inner := memdb.New()
+	// A snapshot record without a file: the membership is recovered from it
+	// and the state machine has nothing to restore.
+	if err := inner.SaveSnapshot(1, 1, logdb.Snapshot{
+		Index: 10,
+		Term:  1,
+		Membership: logdb.Membership{
+			ConfigChangeID: 5,
+			Addresses:      map[uint64]string{2: "127.0.0.1:5002", 3: "127.0.0.1:5003"},
+			Witnesses:      map[uint64]string{1: "127.0.0.1:5000"},
+		},
+	}); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	db := &bootstrapGateLogDB{
+		LogDB:   inner,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	h, err := NewHost(testHostConfig(t), WithLogDB(db), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	var released atomic.Bool
+	releaseStart := func() {
+		if released.CompareAndSwap(false, true) {
+			close(db.release)
+		}
+	}
+	t.Cleanup(func() {
+		releaseStart()
+		h.Close()
+	})
+
+	startErr := make(chan error, 1)
+	go func() {
+		startErr <- h.StartShard(nil, true, testCreateFunc, testShardConfig(1, 1))
+	}()
+	select {
+	case <-db.entered:
+	case err := <-startErr:
+		t.Fatalf("StartShard returned %v before SaveBootstrap", err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("StartShard did not reach SaveBootstrap")
+	}
+	if h.engine.GetNode(1) != nil {
+		t.Fatal("fixture: the engine holds the node before SaveBootstrap returned")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := h.StaleRead(ctx, 1, "k"); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("StaleRead before LoadNode = %v, want ErrInvalidOperation", err)
+	}
+	if _, err := h.QueryLocalNode(ctx, 1, "k"); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("QueryLocalNode before LoadNode = %v, want ErrInvalidOperation", err)
+	}
+	if _, release, err := h.StaleReadBuf(ctx, 1, []byte("k")); !errors.Is(err, ErrInvalidOperation) {
+		release()
+		t.Fatalf("StaleReadBuf before LoadNode = %v, want ErrInvalidOperation", err)
+	}
+
+	releaseStart()
+	select {
+	case err := <-startErr:
+		if err != nil {
+			t.Fatalf("StartShard: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("StartShard did not return after SaveBootstrap was released")
 	}
 }
