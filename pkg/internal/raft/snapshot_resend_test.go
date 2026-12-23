@@ -388,3 +388,46 @@ func TestSnapshotResend_LostAnswerTimesOut(t *testing.T) {
 		t.Fatalf("follower log ends at %d, leader's at %d", last, ld.log.lastIndex())
 	}
 }
+
+
+// TestSnapshotRetrySurvivesLeadershipRegained pins how a leadership change
+// treats the retry after a snapshot. A transfer still unfinished when the
+// replica regains leadership owes the new term's first probe a retry, so an
+// unanswered probe still ends in a snapshot; a retry armed in the previous
+// term is not carried over.
+func TestSnapshotRetrySurvivesLeadershipRegained(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		setup     func(rm *remote)
+		wantRetry bool
+	}{
+		{"unfinished transfer owes the new term a retry",
+			func(rm *remote) { rm.becomeSnapshot(1, 1) }, true},
+		{"previous term's armed retry ends with it",
+			func(rm *remote) {
+				rm.becomeSnapshot(1, 1)
+				rm.becomeProbe()
+				rm.armSnapshotProbe(4, rm.next)
+			}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTestRaft(1)
+			electLeader(r)
+			rm := r.remotes[2]
+			tc.setup(rm)
+			r.becomeFollower(r.term+1, 3)
+			electLeader(r)
+			if r.state != leader {
+				t.Fatalf("state %v, want leader", r.state)
+			}
+			if rm.state != remoteProbe {
+				t.Fatalf("remote state %v, want probe", rm.state)
+			}
+			retry := rm.snapshotProbeOwed || rm.snapshotProbeTicks > 0
+			if retry != tc.wantRetry {
+				t.Fatalf("retry owed %v ticks %d, want retry %v",
+					rm.snapshotProbeOwed, rm.snapshotProbeTicks, tc.wantRetry)
+			}
+		})
+	}
+}
