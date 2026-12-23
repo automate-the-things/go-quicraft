@@ -750,7 +750,7 @@ ci-fuzz-mutation:
 		  ./pkg/internal/engine)    base=480000 ;; \
 		  ./pkg/internal/transport/revocation) base=380000 ;; \
 		  ./pkg/sm/kv)              base=1500000 ;; \
-		  ./pkg/internal/rsm)       base=1300 ;; \
+		  ./pkg/internal/rsm)       base=6000 ;; \
 		  *) echo "FAIL: no execution budget is calibrated for $$1 -- add one before adding the package to FUZZ_MUT_PKGS" >&2; return 1 ;; \
 		esac; \
 		case "$$2" in \

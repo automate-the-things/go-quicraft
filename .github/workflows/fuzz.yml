@@ -84,10 +84,11 @@ jobs:
             ./pkg/internal/engine)    EXECS=480000 ;;
             ./pkg/internal/transport/revocation) EXECS=380000 ;;
             ./pkg/sm/kv)              EXECS=1500000 ;;
-            # 1 target, FuzzSessionBatchShape at 6.1k execs/min: every exec builds
-            # a random session log and applies it in each batch shape. About the
-            # same fraction of a minute's rate as the budgets above.
-            ./pkg/internal/rsm)       EXECS=1300 ;;
+            # 1 target, FuzzSessionBatchShape at 12-28 execs/s with two workers:
+            # every exec builds a random session log and applies it in each
+            # batch shape. The release gate's sixth (1000 execs, about 45s) must
+            # outlast the baseline run over the corpus: 5 seeds cold, 238 warm.
+            ./pkg/internal/rsm)       EXECS=6000 ;;
             *)
               echo "FAIL: no execution budget is calibrated for ${PACKAGE} — add one before adding the package to the matrix"
               exit 1
