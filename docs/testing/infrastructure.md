@@ -232,7 +232,7 @@ Every package has a `make fuzz-<pkg>` target and the `quicraft_fuzz` tag:
 | Package | Target | Surface |
 |---|---|---|
 | `pkg/proto` | `fuzz-proto` | Entry, Message, MessageBatch, State, Membership, ConfigChange, Snapshot, SnapshotChunk: round-trip and crash |
-| `pkg/logdb/waldb` | `fuzz-waldb` | WAL record codec and recovery |
+| `pkg/logdb/waldb` | `fuzz-waldb` | WAL record codec and recovery; the replayed record payloads, the COMPACTED and RETIRED files, the WAL format marker and the snapshot record's membership maps, each through its production decoder |
 | `pkg/internal/transport` | `fuzz-transport` | frame headers, heartbeat detection, frames with payload, the message-frame receive path |
 | `pkg/internal/transport/revocation` | `fuzz-revocation` | certificate revocation list parsing |
 | `pkg/internal/session` | `fuzz-session` | session encoding boundaries |
