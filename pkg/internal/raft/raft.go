@@ -3424,6 +3424,14 @@ func (r *raft) handleAppend(msg proto.Message) error {
 // and then drops each probe at the index, so the leader sends the snapshot
 // again every retry interval until a newer one covers the index.
 //
+// Neither store of this repository returns ErrTermUnreadable today.
+// logdb.LogReader.Term reads the term from the entry's own record, so with
+// memdb or waldb a term that cannot be read means the entry is missing or
+// damaged, or the store is closed, and the append below is refused: the path
+// that goes on is reached only through a LogReader that reports the entry as
+// held with its term unreadable, and with these stores the repeated snapshot
+// described above is not prevented by it.
+//
 // The argument needs the entry to be there: only its term may be unknown.
 // The append goes on only when the lookup error is ErrTermUnreadable, which
 // says exactly that, and is not also one of the errors that say the entry is

@@ -37,10 +37,6 @@ import (
 // readers into believing MaxApplyEntrySize sizes the apply batch.
 const maxEntriesToApplySize uint64 = 64 * 1024 * 1024 // 64MB
 
-// LogReader is the interface for reading from persistent storage (LogDB).
-// It provides access to persisted log entries, terms, snapshots, and
-// cluster state. Implementations must be safe for concurrent access
-// (the LogReader is shared between the step worker and the LogDB writer).
 // ErrTermUnreadable is the error a LogReader's Term returns, or wraps, when
 // the entry at the index is held but its term cannot be read. It is the only
 // lookup failure that says nothing about the entry itself: a missing or
@@ -48,8 +44,17 @@ const maxEntriesToApplySize uint64 = 64 * 1024 * 1024 // 64MB
 // logdb.ErrUnavailable, or a store's corruption error), and must never be
 // reported as ErrTermUnreadable. The raft log continues an append from an
 // unreadable committed entry only on this error (see raft.appendAfter).
+//
+// Neither store of this repository returns it today. logdb.LogReader.Term
+// reads the term from the entry's own record (memdb and waldb), so for those
+// stores a term that cannot be read means the entry is missing or damaged,
+// or the store is closed, and the append is refused.
 var ErrTermUnreadable = errors.New("raft: entry held but its term cannot be read")
 
+// LogReader is the interface for reading from persistent storage (LogDB).
+// It provides access to persisted log entries, terms, snapshots, and
+// cluster state. Implementations must be safe for concurrent access
+// (the LogReader is shared between the step worker and the LogDB writer).
 type LogReader interface {
 	// GetRange returns entries in [low, high) up to maxSize bytes.
 	GetRange(low, high, maxSize uint64) ([]proto.Entry, error)
