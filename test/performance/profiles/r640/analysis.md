@@ -13,7 +13,7 @@ head-to-head prose, the fairness audit. It is the human's file.
 ## Why this profile has no generated documents
 
 The R640 numbers were never captured as result JSON. They exist only as the
-rendered markdown tables reproduced verbatim below, which came out of a
+rendered markdown tables reproduced below, which came out of a
 generator that no longer exists in this form. Reconstructing JSON by parsing
 those tables would put a lossily transcribed baseline into a file the project
 treats as measured data, so it was not done: a silent transcription error in a
@@ -34,8 +34,9 @@ untouched.
 
 ## What was preserved here, and from where
 
-The four documents below are reproduced **byte for byte** from the files they
-name. Nothing was edited, summarised or re-rendered.
+The four documents below come from the files named here. Their tables, dates and
+machine descriptions are the originals. Links and commands are updated to
+targets that exist.
 
 | Section | Original path |
 |---|---|
@@ -44,24 +45,15 @@ name. Nothing was edited, summarised or re-rendered.
 | [Preserved: dragonboat.md](#preserved-testperformancedragonboatmd) | `test/performance/dragonboat.md` |
 | [Preserved: openraft.md](#preserved-testperformanceopenraftmd) | `test/performance/openraft.md` |
 
-The chart SVGs those documents reference moved with them, from
-`test/performance/charts/` to `test/performance/profiles/r640/charts/`, so every
-relative image link below still resolves. Cross-document links do not: a link
-that read `[etcd.md](etcd.md)` pointed at a sibling file that is now a section of
-this one. Those links were left as written rather than rewritten, because the
-mandate was verbatim preservation.
-
-Two facts stated in the preserved README are now out of date and are corrected
-here rather than in the text below: the secondary bench-02 dataset it points at
-(`bench-02.md`, `bench-02/`, `results-bench-02/`) never existed at those paths, and the
-`Architecture` section's layout diagram describes the pre-profile tree. The
-current layout is in [../../README.md](../../README.md).
+The charts are in `test/performance/profiles/r640/charts/`. The secondary
+dataset the documents point at is the [bench-02 profile](../bench-02/). The
+current layout of the harness is in [../../README.md](../../README.md).
 
 ---
 
 ## Preserved: `test/performance/README.md`
 
-<!-- BEGIN-VERBATIM test/performance/README.md -->
+<!-- BEGIN-PRESERVED test/performance/README.md -->
 # Performance Benchmarks
 
 Comparative benchmarks measuring QuicRaft against etcd, Dragonboat, OpenRaft
@@ -75,10 +67,10 @@ measured on **2026-03-18** at commit **3d92cd2**. That is the baseline of record
 The R640 is currently offline with a hardware failure; a fresh run is expected
 once it is repaired, and that run will replace the numbers here.
 
-A second, smaller dataset exists: [bench-02.md](bench-02.md), measured 2026-08-17 on a
+A second, smaller dataset exists: the [bench-02 profile](../bench-02/), measured 2026-08-17 on a
 single-socket Intel i9-9900X workstation. It is a secondary datapoint, not a
-refresh. **Do not compare a value in this file against a value in `bench-02.md`,
-and do not compute a ratio across the two.** They are different machines, and
+refresh. **Do not compare a value in this file against a value in the
+bench-02 profile, and do not compute a ratio across the two.** They are different machines, and
 they are also different builds of the engine (see below). Each file is
 internally consistent; nothing across them is.
 
@@ -96,25 +88,26 @@ Two things to hold in mind about the R640 set specifically:
 
 ## Quick Start
 
-The run-once pipeline runs each system exactly once, saves JSON, then renders
-charts and the pairwise markdown from that JSON:
+The run-once pipeline runs each system exactly once, saves JSON into the
+profile, then renders charts and the pairwise markdown from that JSON:
 
 ```bash
-make perf-all                    # perf-run-all, then perf-generate
-make perf-run-all                # phase 1 only: run everything, save JSON to ./results
-make perf-generate               # phase 2 only: charts + pairwise markdown from ./results
+make perf-all PERF_PROFILE=r640         # perf-run, then perf-generate
+make perf-run PERF_PROFILE=r640         # phase 1 only: run everything, save JSON
+make perf-generate PERF_PROFILE=r640    # phase 2 only: charts + pairwise markdown
 
 # Knobs
-make perf-all BENCHTIME=30s PERF_TIMEOUT=7200s PERF_EXTRA=--no-build
+make perf-all PERF_PROFILE=r640 BENCHTIME=30s PERF_TIMEOUT=7200s PERF_EXTRA=--no-build
 ```
 
-Individual systems and ad-hoc pairwise comparisons:
+Individual systems and ad-hoc pairwise comparisons print a report and store
+nothing:
 
 ```bash
-# Compare QuicRaft vs a specific system (builds Docker images, runs benchmarks, generates charts)
-make perf-compare-etcd
-make perf-compare-dragonboat
-make perf-compare-openraft
+# Compare QuicRaft vs a specific system
+make perf-compare SYSTEMS="quicraft etcd"
+make perf-compare SYSTEMS="quicraft dragonboat"
+make perf-compare SYSTEMS="quicraft openraft"
 
 # Compare all systems at once
 make perf-compare-all
@@ -127,15 +120,9 @@ make perf-openraft
 ```
 
 **`perf-generate` overwrites files.** It writes `etcd.md`, `dragonboat.md`,
-`openraft.md` and everything under the chart directory, from whatever JSON is in
-the results directory. It does *not* write this README. Run it against the
-default directories only when you intend to replace the R640 baseline. To
-generate a second dataset without touching the baseline, point it elsewhere:
-
-```bash
-cd test/performance
-./perfcompare generate --results-dir=results-bench-02 --output-dir=bench-02 --chart-dir=charts/bench-02
-```
+`openraft.md` and the charts of the profile it is given, from the JSON in that
+profile's `results/`. It does not write this file. To keep a second dataset
+apart, give it another `PERF_PROFILE`.
 
 ## Test Environment (R640 baseline, 2026-03-18)
 
@@ -159,23 +146,20 @@ All benchmarks run inside Docker containers with `--net=host` (QuicRaft also use
 
 ## Detailed Comparisons
 
-R640 baseline, 2026-03-18. Each of these is written by `perf-generate` and is
-overwritten wholesale on the next run.
+R640 baseline, 2026-03-18. Each comparison is a section of this file.
 
 | Comparison | Link |
 |------------|------|
-| QuicRaft vs etcd | [etcd.md](etcd.md) |
-| QuicRaft vs Dragonboat | [dragonboat.md](dragonboat.md) |
-| QuicRaft vs OpenRaft | [openraft.md](openraft.md) |
+| QuicRaft vs etcd | [etcd](#preserved-testperformanceetcdmd) |
+| QuicRaft vs Dragonboat | [Dragonboat](#preserved-testperformancedragonboatmd) |
+| QuicRaft vs OpenRaft | [OpenRaft](#preserved-testperformanceopenraftmd) |
 
 Secondary dataset, bench-02, 2026-08-17:
 
 | Comparison | Link |
 |------------|------|
-| Environment, all four result tables | [bench-02.md](bench-02.md) |
-| QuicRaft vs etcd | [bench-02/etcd.md](bench-02/etcd.md) |
-| QuicRaft vs Dragonboat | [bench-02/dragonboat.md](bench-02/dragonboat.md) |
-| QuicRaft vs OpenRaft | [bench-02/openraft.md](bench-02/openraft.md) |
+| QuicRaft vs Dragonboat | [bench-02/dragonboat.md](../bench-02/dragonboat.md) |
+| QuicRaft vs OpenRaft | [bench-02/openraft.md](../bench-02/openraft.md) |
 
 ## System Overview
 
@@ -273,18 +257,18 @@ worse than no summary.
 Read the per-scenario tables above and the pairwise documents below instead, and
 treat any number here as indicative only: the tables are a single run per system
 on one machine, not a statistical comparison. `make bench-compare` (interleaved
-baseline-vs-current with benchstat, see `docs/performance/benchmarking.md`) is
-the regression gate. `make perf-docs` regenerates the pairwise documents and the
-charts but not this file; when you refresh the numbers here, write the date,
+baseline-vs-current with benchstat, see `docs/testing/benchmarking.md`) is
+the regression check. `make perf-generate` writes the pairwise documents and the
+charts of a profile but not this file; when you refresh the numbers here, write the date,
 commit and machine in beside them.
 
 ### Pairwise Ratio Tables
 
 See individual comparison documents for detailed analysis:
 
-- [etcd.md](etcd.md) -- QuicRaft vs etcd
-- [dragonboat.md](dragonboat.md) -- QuicRaft vs Dragonboat
-- [openraft.md](openraft.md) -- QuicRaft vs OpenRaft
+- [etcd](#preserved-testperformanceetcdmd) -- QuicRaft vs etcd
+- [Dragonboat](#preserved-testperformancedragonboatmd) -- QuicRaft vs Dragonboat
+- [OpenRaft](#preserved-testperformanceopenraftmd) -- QuicRaft vs OpenRaft
 
 ## Feature Availability
 
@@ -487,50 +471,28 @@ hardcodes the version string `v0.9`.
 
 ## Architecture
 
-```
-test/performance/
-  README.md              <- This file. HAND-MAINTAINED; perfcompare never writes it.
-  etcd.md                <- GENERATED. QuicRaft vs etcd-io/raft, R640 baseline
-  dragonboat.md          <- GENERATED. QuicRaft vs Dragonboat, R640 baseline
-  openraft.md            <- GENERATED. QuicRaft vs OpenRaft, R640 baseline
-  bench-02.md            <- HAND-MAINTAINED. Secondary dataset, environment + tables
-  bench-02/              <- GENERATED. Pairwise markdown for the bench-02 dataset
-  results-bench-02/      <- Stored JSON for the bench-02 dataset
-  perfresult/            <- Shared types, comparison engine, chart generation
-  benchutil/             <- Shared warmup retry budget (Go harnesses only)
-  cmd/perfcompare/       <- Go CLI orchestrator (Docker-based execution)
-  quicraft/              <- QuicRaft benchmarks (standalone module)
-  etcd/                  <- etcd-io/raft benchmarks (standalone module)
-  dragonboat/            <- Dragonboat benchmarks (standalone module)
-  openraft/              <- OpenRaft (Rust) benchmarks (standalone crate)
-  baselines/             <- Committed bench-compare baselines (see docs/performance/benchmarking.md)
-  charts/                <- SVG charts. R640 charts at the top level, bench-02 under charts/bench-02/
-```
-
-The earlier version of this section described the README as auto-generated. It
-is not. `perfcompare generate` writes `<system>.md` for each non-QuicRaft system
-plus the charts, and nothing else; the README, `bench-02.md`, `PROFILING_ANALYSIS.md`
-and the prose under `docs/performance/` are all maintained by hand.
-<!-- END-VERBATIM test/performance/README.md -->
+See [Layout](../../README.md#layout) in the harness README.
+<!-- END-PRESERVED test/performance/README.md -->
 
 ## Preserved: `test/performance/etcd.md`
 
-<!-- BEGIN-VERBATIM test/performance/etcd.md -->
+<!-- BEGIN-PRESERVED test/performance/etcd.md -->
 # QuicRaft vs etcd Performance Comparison
 
 **Date**: 2026-03-18 (fresh benchmark run, BENCHTIME=30s, isolated sequential Docker runs)
 **BENCHTIME**: 30s
-**Hardware**: Dell EMC PowerEdge R640, 2x Xeon Platinum 8260 (96 threads), 384 GiB, NVMe, 2 NUMA nodes. See [README.md](README.md#test-environment-r640-baseline-2026-03-18).
+**Hardware**: Dell EMC PowerEdge R640, 2x Xeon Platinum 8260 (96 threads), 384 GiB, NVMe, 2 NUMA nodes. See [Test Environment](#test-environment-r640-baseline-2026-03-18).
 
-> Every number below is from the R640 baseline. The secondary bench-02 dataset lives
-> in [bench-02/etcd.md](bench-02/etcd.md) and was measured on different hardware — do not
-> compare a value here against a value there.
+> Every number below is from the R640 baseline. The secondary bench-02 dataset has no
+> etcd comparison and was measured on different hardware — do not compare a value
+> here against a value there.
 
 ## Charts
 
 ![Comparison](charts/etcd/comparison.svg)
 
-> Regenerate: `make perf-compare-etcd`
+> Regenerate: `make perf-run PERF_PROFILE=r640 PERF_SYSTEMS="quicraft etcd"`, then
+> `make perf-generate PERF_PROFILE=r640 PERF_SYSTEMS=quicraft,etcd`
 
 ## Head-to-Head Summary
 
@@ -662,26 +624,27 @@ The following scenarios were only measured for QuicRaft (etcd does not expose eq
 **Multi-Group**: QuicRaft supports 10K+ shards per host natively. etcd-io/raft is single-group per instance — multi-group requires running multiple raft instances.
 
 **Read Path**: QuicRaft provides built-in SyncRead (ReadIndex), LeaseRead, and StaleRead. etcd-io/raft exposes ReadIndex messages but the user must implement the full read protocol.
-<!-- END-VERBATIM test/performance/etcd.md -->
+<!-- END-PRESERVED test/performance/etcd.md -->
 
 ## Preserved: `test/performance/dragonboat.md`
 
-<!-- BEGIN-VERBATIM test/performance/dragonboat.md -->
+<!-- BEGIN-PRESERVED test/performance/dragonboat.md -->
 # QuicRaft vs Dragonboat Performance Comparison
 
 **Date**: 2026-03-18 (fresh benchmark run, BENCHTIME=30s, isolated sequential Docker runs)
 **BENCHTIME**: 30s
-**Hardware**: Dell EMC PowerEdge R640, 2x Xeon Platinum 8260 (96 threads), 384 GiB, NVMe, 2 NUMA nodes. See [README.md](README.md#test-environment-r640-baseline-2026-03-18).
+**Hardware**: Dell EMC PowerEdge R640, 2x Xeon Platinum 8260 (96 threads), 384 GiB, NVMe, 2 NUMA nodes. See [Test Environment](#test-environment-r640-baseline-2026-03-18).
 
 > Every number below is from the R640 baseline. The secondary bench-02 dataset lives
-> in [bench-02/dragonboat.md](bench-02/dragonboat.md) and was measured on different
+> in [bench-02/dragonboat.md](../bench-02/dragonboat.md) and was measured on different
 > hardware — do not compare a value here against a value there.
 
 ## Charts
 
 ![Comparison](charts/dragonboat/comparison.svg)
 
-> Regenerate: `make perf-compare-dragonboat`
+> Regenerate: `make perf-run PERF_PROFILE=r640 PERF_SYSTEMS="quicraft dragonboat"`, then
+> `make perf-generate PERF_PROFILE=r640 PERF_SYSTEMS=quicraft,dragonboat`
 
 ## Head-to-Head Summary
 
@@ -810,26 +773,27 @@ The following scenarios were only measured for QuicRaft (Dragonboat does not exp
 **WAL Architecture**: QuicRaft's waldb distributes entries across 16 shards with parallel fsync, which benefits concurrent write workloads. Dragonboat runs its default LogDB, Pebble sharded across instances; the harness sets no `Expert.LogDBFactory`.
 
 **Read Path**: QuicRaft supports both ReadIndex (quorum-confirmed) and LeaseRead (leader-lease-based, no network round-trip). Dragonboat supports ReadIndex only.
-<!-- END-VERBATIM test/performance/dragonboat.md -->
+<!-- END-PRESERVED test/performance/dragonboat.md -->
 
 ## Preserved: `test/performance/openraft.md`
 
-<!-- BEGIN-VERBATIM test/performance/openraft.md -->
+<!-- BEGIN-PRESERVED test/performance/openraft.md -->
 # QuicRaft vs OpenRaft Performance Comparison
 
 **Date**: 2026-03-18 (fresh benchmark run, BENCHTIME=30s, isolated sequential Docker runs)
 **BENCHTIME**: 30s
-**Hardware**: Dell EMC PowerEdge R640, 2x Xeon Platinum 8260 (96 threads), 384 GiB, NVMe, 2 NUMA nodes. See [README.md](README.md#test-environment-r640-baseline-2026-03-18).
+**Hardware**: Dell EMC PowerEdge R640, 2x Xeon Platinum 8260 (96 threads), 384 GiB, NVMe, 2 NUMA nodes. See [Test Environment](#test-environment-r640-baseline-2026-03-18).
 
 > Every number below is from the R640 baseline. The secondary bench-02 dataset lives
-> in [bench-02/openraft.md](bench-02/openraft.md) and was measured on different hardware
+> in [bench-02/openraft.md](../bench-02/openraft.md) and was measured on different hardware
 > — do not compare a value here against a value there.
 
 ## Charts
 
 ![Comparison](charts/openraft/comparison.svg)
 
-> Regenerate: `make perf-compare-openraft`
+> Regenerate: `make perf-run PERF_PROFILE=r640 PERF_SYSTEMS="quicraft openraft"`, then
+> `make perf-generate PERF_PROFILE=r640 PERF_SYSTEMS=quicraft,openraft`
 
 ## Head-to-Head Summary
 
@@ -962,5 +926,5 @@ The following scenarios were only measured for QuicRaft (OpenRaft does not expos
 **Language Runtime**: Go's garbage collector introduces occasional pause jitter. Rust has deterministic memory management with no GC. This primarily affects tail latency (P99+) rather than median throughput.
 
 **Concurrent Writes**: Both QuicRaft and the OpenRaft benchmark use a 16-shard WAL with parallel fsync, providing architectural parity for concurrent write workload comparisons.
-<!-- END-VERBATIM test/performance/openraft.md -->
+<!-- END-PRESERVED test/performance/openraft.md -->
 

@@ -1,6 +1,6 @@
 # Membership changes: usage
 
-> **Status: NORMATIVE** · Scope: go-quicraft membership · Last verified: 2026-11-12
+> **Status: NORMATIVE** · Scope: go-quicraft membership · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are fragments: they compile against the public API once `host`,
 > `ctx`, `shardID` and the other variables they name are in scope.
@@ -28,19 +28,25 @@ if err != nil {
     return err
 }
 err = host.SyncRequestAddNodeWithIdentity(ctx, shardID,
-    newReplicaID, newAddr, newIdentity, m.ConfigChangeID)
+    newReplicaID, newAddr, newIdentity, m.ConfigChangeID,
+    quicraft.WithBoundConfigChangeIndex())
 ```
 
-Two rules:
+`quicraft` is the package `github.com/jeremyhahn/go-quicraft/pkg`. The shorter
+examples below leave the option out; add it to every add you make.
+
+Three rules:
 
 1. **Use the `Sync` read.** `ShardMembership` reads local state, which may
    be behind, and a stale `ConfigChangeID` guarantees the change is refused.
 2. **Pass `ConfigChangeID`.** It is the replay guard. If another change landed
    between your read and your write you get `*StaleConfigChangeError`; re-read
-   and retry. Passing 0 skips the guard; don't pass a literal 0. A shard that
-   has had no config change since it was formed reports `ConfigChangeID` 0,
-   so its first change is unguarded even when you follow this pattern; every
-   applied change advances the value, and from then on the guard holds.
+   and retry. Don't pass a literal 0.
+3. **Pass `WithBoundConfigChangeIndex()` with every add.** A shard that has had
+   no config change since it was formed reports `ConfigChangeID` 0, and without
+   the option an index of 0 skips the guard. Removals and witness-policy changes
+   do not take the option, so they are unguarded until the first change has
+   been applied; every applied change advances the value.
 
 `ExampleHost_SyncGetShardMembership` and
 `ExampleHost_SyncRequestAddObserverWithIdentity` in
@@ -156,12 +162,17 @@ acknowledgements are tracked in a 64-bit word.
 Three steps, in this order:
 
 ```go
-// 1. If it is the leader, move leadership first.
+// 1. If it is the leader, move leadership first. The call returns before
+//    leadership has moved: poll LeaderID until it names otherReplicaID.
 err := host.RequestLeaderTransfer(ctx, shardID, otherReplicaID)
 
-// 2. Remove it from the cluster. This is a consensus operation.
-m, _ := host.SyncGetShardMembership(ctx, shardID)
-err = host.SyncRequestRemoveNode(ctx, shardID, replicaID, m.ConfigChangeID)
+// 2. Remove it from the cluster. This is a consensus operation, sent to the
+//    leader: after step 1 that is the host of otherReplicaID.
+m, err := leaderHost.SyncGetShardMembership(ctx, shardID)
+if err != nil {
+    return err
+}
+err = leaderHost.SyncRequestRemoveNode(ctx, shardID, replicaID, m.ConfigChangeID)
 
 // 3. On that node: stop the shard, then delete its data.
 err = removedHost.StopShard(shardID)
@@ -174,7 +185,9 @@ step 2: afterwards the membership no longer lists the replica and `Removed`
 names it.
 
 Step 3 does not reach consensus. It acts on the local copy, and `RemoveData`
-deletes it. `*ShardNotStoppedError` catches deleting before stopping; nothing
+deletes it. `*ShardNotStoppedError` catches deleting before stopping. Right
+after a stop, `RemoveData` can still return `*ShardNotStoppedError` or
+`ErrShardNotReady` while the state machine closes; call it again. Nothing
 catches running step 3 before step 2, which leaves a cluster that still counts
 the node as a member.
 

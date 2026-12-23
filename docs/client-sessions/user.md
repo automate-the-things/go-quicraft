@@ -1,7 +1,7 @@
 # Client Sessions — Usage
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/session.go` and the `Host`
-> session methods · Last verified: 2026-10-13
+> session methods · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 Use a session when a proposal is not idempotent and applying it twice after a
@@ -149,8 +149,8 @@ where it is applied as a new command.
 ## Size the limits
 
 All four are bootstrap seeds on `config.Config`, replicated when the shard is
-founded and fixed after that. Every founding replica must supply the same
-values.
+founded and fixed after that. Start every replica, founding or joining, with the
+same values: one that differs is refused with `ErrSessionPolicyMismatch`.
 
 | Setting | Default | Raise it when |
 |---|---|---|

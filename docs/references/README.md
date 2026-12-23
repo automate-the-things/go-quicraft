@@ -1,6 +1,6 @@
 # Reference standards
 
-**Standards first** ([handbook documentation.md §9](../../../handbook/software/conventions/documentation.md#9-standards-first)):
+**Standards first**:
 where an industry standard such as an RFC exists, go-quicraft implements it
 precisely and designs nothing in its place. The standard's text is copied into
 this directory, and a draft is adopted at one pinned revision, which

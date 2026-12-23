@@ -1,7 +1,7 @@
 # Log Storage — Usage
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/logdb`, `pkg/logdb/waldb`,
-> `pkg/logdb/memdb` · Last verified: 2026-11-12
+> `pkg/logdb/memdb` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 You deal with log storage in three ways: choosing a store when you build a
@@ -15,6 +15,64 @@ damaged.
   assumes it.
 - A decision about block size if you will not use the default, because it
   cannot be changed later.
+
+## First run
+
+This program starts a one-replica shard on the default durable log, plaintext
+and without a network. Add the module first:
+
+```sh
+go get github.com/jeremyhahn/go-quicraft
+```
+
+```go
+package main
+
+import (
+	"log"
+	"time"
+
+	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/sm/kv"
+)
+
+func main() {
+	cfg := config.HostConfig{
+		WALDir:        "data/wal",      // the log
+		NodeHostDir:   "data/nodehost", // host identity and snapshots
+		RaftAddress:   "127.0.0.1:63001",
+		ListenAddress: "127.0.0.1:63001",
+		DeploymentID:  1, // must not be zero
+	}
+	host, err := quicraft.NewHost(cfg, quicraft.WithoutTransport(), quicraft.WithoutEncryption())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer host.Close()
+
+	members := map[uint64]string{1: "127.0.0.1:63001"}
+	err = host.StartShard(members, false, kv.NewMemoryCreateFunc(), config.Config{ShardID: 1, ReplicaID: 1})
+	if err != nil {
+		log.Panic(err)
+	}
+	for {
+		if _, _, ready, err := host.ShardReadReady(1); err == nil && ready {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	log.Print("shard 1 is ready")
+}
+```
+
+`NewHost` creates both directories. After the run, `data/wal` holds `LOCK`,
+`WALFORMAT` and one directory per log shard; Raft shard 1 is in
+`shard-1/000000.log`. Run the program again and it replays that log.
+
+For a real node, encrypt the log ([Encrypt it](#encrypt-it)), configure the
+transport ([Form a multi-node shard](../multi-group-host/user.md#form-a-multi-node-shard))
+and set a disk ceiling ([Size the directory](#size-the-directory)).
 
 ## Choose a store
 
@@ -89,12 +147,12 @@ WAL (Linux `statfs`), not with the WAL's own size, so other files on the volume
 count against it. Two thresholds apply:
 
 - **90%: proposals are refused.** The host samples usage every 10 proposals;
-  past 90% of the ceiling, `Propose`, `ProposeWithSession` and snapshot
+  at 90% of the ceiling or more, `Propose`, `ProposeWithSession` and snapshot
   imports fail with `quicraft.ErrDiskFull`, `OnLogDBDiskFull` fires once and
   `HealthCheck` reports `DiskOK` false. The shard keeps serving reads.
   Proposals resume once a sample sees usage below 90%.
 - **95%: the WAL refuses writes.** The WAL samples usage every 100 writes;
-  past 95% it refuses the write with `waldb: disk full`. An entry that cannot
+  at 95% or more it refuses the write with `waldb: disk full`. An entry that cannot
   be persisted must not be acknowledged, so the shard that issued the write
   fails (`OnShardFailed`) and must be restarted once space is freed.
 
@@ -110,6 +168,22 @@ happens when:
 
 Size `MaxWALDiskSize` so that 5% of it covers the volume's growth between
 samples, and alert on `OnLogDBDiskWarning` (85%).
+
+## Limit the memory the log uses
+
+Every live log entry is also held in memory, so the log's memory grows until a
+snapshot lets it be compacted. No byte limit is set by default.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `Config.MaxInMemLogSize` | 0, off | bytes one shard's log may hold in memory; above it proposals fail with `quicraft.ErrBusy` |
+| `HostConfig.MaxTotalInMemLogSize` | 0, off | the same limit over all shards of the host; above it proposals fail with `quicraft.ErrSystemBusy` |
+| `Config.SnapshotLogBytes` | half of a set `MaxInMemLogSize`, otherwise off | checked by `Validate` (it must be below a set `MaxInMemLogSize`, or `config.NoLimit`), but it triggers no snapshot yet |
+| `Config.SnapshotEntries` | 100,000 | applied entries between automatic snapshots; what bounds the log today |
+
+`config.NoLimit` states explicitly that a limit is off. A set limit has no
+minimum. Keep `SnapshotEntries` on when you set a byte limit: only compaction
+frees the memory again.
 
 ## Encrypt it
 
@@ -128,7 +202,8 @@ matters on this side:
   encrypted because you passed a barrier.
 - Changing the sealing strategy across a restart while the WAL holds records is
   not supported. Re-encrypt into a new directory with `waldb.Reencrypt` and swap
-  it in.
+  it in. Use `waldb.ReencryptSized` when the re-encrypted snapshot files can
+  change length, which moving between plaintext and encrypted does.
 
 ## Instrument it
 
@@ -161,8 +236,8 @@ why:
 **First choice: replace the replica.** Make sure the rest of the cluster holds
 a quorum, stop the node, remove each of its replicas from its shard, and add
 it back as a new replica, with a new replica ID, on empty storage; see
-[Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost). The new
-replica catches up from its peers and loses nothing they hold.
+[Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
+The new replica catches up from its peers and loses nothing they hold.
 
 **No peers: authorized repair.** Copy the data directory first; repair cannot
 be undone. Then, with the node stopped:
@@ -186,7 +261,8 @@ repairs, and reopens on the entries before the damage, with checked output.
 Pass the block size the directory was written with. `Repair` refuses a segment
 that is not damaged (`ErrRepairNoCorruption`), an offset other than the one the
 error named (`ErrRepairOffsetMismatch`), and a shard index that does not exist
-(`ErrRepairShardOutOfRange`). Those refusals stop you truncating the wrong
+(`ErrRepairShardOutOfRange`). It fails with `quicraft.ErrDirLocked` while the
+node still has the directory open. Those refusals stop you truncating the wrong
 thing. Everything above the offset is lost, including the newest vote record in
 that shard.
 
@@ -201,17 +277,23 @@ make fuzz-waldb     # record and segment decoding
 
 Pass your own `waldb.FS` with `waldb.WithFS` to inject failures in your tests.
 
-Do not use `waldb.WithNoSync(true)` (or `cfg.NoSyncWAL`) to make a durability
+Do not use `waldb.WithNoSync(true)` (or `cfg.NoSyncWAL`, which is refused
+outside a test binary with `config.ErrNoSyncWALOutsideTest`) to make a durability
 test pass. It skips every sync, so nothing is ever acknowledged and recovery may
 truncate anywhere. A test that needs recovery to keep acknowledged data must let
 the syncs run.
 
 ## Troubleshooting
 
-**`ErrDBPoisoned`**: an `fdatasync` failed, so no later write can be proven
-durable. Every write is refused and the process must restart; there is no
-in-process reset. Do not treat it as transient: after a failed `fdatasync` the
-kernel may have dropped the data while marking it clean. Check the disk.
+**`ErrDirLocked` on open**: another `Host` or another process has the directory
+open. Stop it. Do not delete `LOCK`: the lock is held by the process, not by the
+file, and is released when the process ends.
+
+**`ErrDBPoisoned`**: an `fdatasync` failed, or a failed write could not be
+rolled back, so no later write can be proven durable. Every write is refused
+and the process must restart; there is no in-process reset. Do not treat it as
+transient: after a failed `fdatasync` the kernel may have dropped the data
+while marking it clean. Check the disk.
 
 **`ErrDiskFull`**: the disk ceiling was reached and proposals are refused on
 purpose. Free space or raise `MaxWALDiskSize`.
@@ -221,10 +303,9 @@ directory was written with. Change it back; the error names both values.
 
 **`ErrWALFormatMissing`, `ErrWALFormatMalformed`,
 `ErrWALFormatUnsupportedVersion`, or `ErrUnknownPayloadType` on open**: the
-directory was written by a build with a different on-disk layout. Until the
-first production release, layouts change in place without a migration, so this
-usually means two builds from different commits. After an upgrade across a
-boundary the [notes by release](../compatibility/user.md#upgrade-notes-by-release)
+directory was written by a build with a different on-disk layout. An older build
+does not read what a newer one wrote: after a downgrade, start the newer build
+again. After an upgrade across a boundary the [notes by release](../compatibility/user.md#upgrade-notes-by-release)
 mark as a wipe, wipe and restore the whole cluster by the
 [cold upgrade](../compatibility/user.md#upgrade-path), never one node at a
 time. For a single node whose directory was written elsewhere, stop the node
@@ -235,7 +316,8 @@ was opened without its barrier: supply the barrier first.
 
 **`ErrRetiredRegistryMalformed` on open**: the record of removed replicas is
 damaged. Do not delete it to get the node up; that would let removed replica IDs
-back in. Restore it, or replace each of the node's replicas under a new replica ID ([Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)).
+back in. Restore it, or replace each of the node's replicas under a new replica
+ID ([Replace a replica whose storage is lost](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)).
 
 **`ErrLogGapDetected`**: the stored log has a hole where you asked to read. It
 is reported instead of returning a shorter result, because a silently short read
