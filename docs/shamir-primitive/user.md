@@ -1,6 +1,6 @@
 # Shamir primitive: usage
 
-> **Status: NORMATIVE** · Scope: go-quicraft `pkg/crypto/shamir` · Last verified: 2026-11-12
+> **Status: NORMATIVE** · Scope: go-quicraft `pkg/crypto/shamir` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 This page is for a developer building a key-custody layer on top of this
@@ -9,7 +9,28 @@ belong to the database layer above; this package has no commands.
 
 ## Before you start
 
-- Go 1.27.4 or later, and `github.com/jeremyhahn/go-quicraft` as a dependency.
+- Go 1.27.5 or later, and the package as a dependency of your module:
+
+  ```sh
+  go get github.com/jeremyhahn/go-quicraft/pkg@v1.0.0-rc.2
+  ```
+
+  Name the version: `@latest` skips pre-releases and picks an older API.
+- The imports the examples use:
+
+  ```go
+  import (
+      "github.com/jeremyhahn/go-enclave" // package enclave
+      "github.com/jeremyhahn/go-quicraft/pkg/crypto/shamir"
+      "github.com/jeremyhahn/go-quicraft/pkg/seal"
+  )
+  ```
+
+  `deliverToCustodian` stands for your own transport, `rootKey` for the secret you
+  are splitting and `submitted` for the JSON share set you received.
+- Enough locked memory. Each protected share locks a full page, so a 3-of-5 split
+  of a 32-byte key needs 32 KiB on a host with 4 KiB pages. `ulimit -l` shows the
+  limit in KiB.
 - A plan for where the shares go. This package hands them back and forgets them;
   it stores nothing.
 - A plan for how you will know the reconstruction worked. The package cannot do
@@ -64,8 +85,6 @@ tell a right reconstruction from a wrong one.
 wiping yourself:
 
 ```go
-import "github.com/jeremyhahn/go-quicraft/pkg/crypto/shamir"
-
 shares, err := shamir.SplitProtected(rootKey, 3, 5)
 if err != nil {
 	return err
@@ -199,8 +218,10 @@ if err := shamir.VerifyShare(candidate, collected); err != nil {
 ```
 
 This catches operator mistakes, such as the same custodian submitting twice or a
-share from an old ceremony, before you spend a quorum on them. It does not tell
-you a share is genuine; nothing can, before combining.
+share from a ceremony with another threshold or total, before you spend a quorum
+on them. It does not detect a share from an old ceremony with the same threshold
+and total, and it does not tell you a share is genuine; nothing can, before
+combining.
 
 ## Troubleshooting
 
@@ -209,10 +230,8 @@ exceeding the maximum of 255` from `UnmarshalShareSet`): the field has 255
 non-zero x-coordinates, and that is the hard ceiling on a share set.
 
 **`share N has unsupported format version V (legacy or foreign share)`**: the
-share was not produced by this package at this version. Until the first
-production release share format changes are made in place, so this usually means
-the producing and consuming binaries were built from different commits. Rebuild
-both from the same commit.
+share was not produced by this package, or was damaged on the way. Check that you
+collected the `"value"` of a share, complete and unedited.
 
 **`share N payload is X bytes, exceeding the 65536-byte limit`** (or `secret is X
 bytes, exceeding the 65536-byte limit` when splitting): you are sharing a payload
@@ -234,7 +253,8 @@ where the secret itself sits on the polynomial and is never a valid share
 coordinate.
 
 **`share N payload length L differs from share 0 length S`**: the set mixes shares
-of two different secrets.
+of two secrets of different lengths, or a share was cut short. Shares of two
+secrets of the same length give no error.
 
 **`need at least M shares, got K`**: you have not reached quorum. This is checked
 against the claimed threshold; reaching it is necessary, not sufficient.
