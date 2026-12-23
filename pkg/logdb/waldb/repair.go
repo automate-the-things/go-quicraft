@@ -206,6 +206,13 @@ func Repair(dir string, target RepairTarget, opts ...Option) (RepairResult, erro
 	// — readmitting exactly the records the operator authorized destroying, with
 	// a hole where the cut was. That is the double-vote case syncDirFS exists
 	// for, arrived at from the one code path an operator drives by hand.
+	// The cut destroys acknowledged records, so the shard's acknowledged mark
+	// is left ahead of the log first: the next Open holds every replica of the
+	// shard (see acked.go). A crash before the cut leaves the corruption, and
+	// a re-run of the repair does the same again.
+	if err := markRepairedShard(o.fs, dir, target.ShardIndex, target.SegmentID, cleanEnd); err != nil {
+		return RepairResult{}, err
+	}
 	if err := shard.discardSegmentsAbove(orphans); err != nil {
 		return RepairResult{}, err
 	}

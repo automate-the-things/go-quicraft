@@ -129,6 +129,11 @@ func wantNoHolds(t *testing.T, db *DB) error {
 		if err != nil {
 			return fmt.Errorf("GetLogHold(%d): %w", sid, err)
 		}
+		// The workload saves and clears this hold itself: a crash before the
+		// clear is flushed keeps it, as it must.
+		if held && got == ackedWorkloadHold {
+			continue
+		}
 		if held {
 			return fmt.Errorf("shard %d held %+v", sid, got)
 		}
@@ -199,6 +204,9 @@ func TestAcked_LostEndHolds(t *testing.T) {
 	}
 }
 
+// ackedWorkloadHold is the hold the workload saves and clears.
+var ackedWorkloadHold = logdb.LogHold{Index: 9, Term: 1, Cause: logdb.LogHoldCauseCommitAboveLog}
+
 // ackedWorkload runs every write path that moves the mark: batches on two WAL
 // shards, standalone hold writes, rotation, a cut and garbage collection, a
 // close, and a second session. It stops at the first error.
@@ -213,7 +221,7 @@ func ackedWorkload(cfs *crashFS, dir string) error {
 	steps := []func() error{
 		func() error { return db.SaveState(ackedBatch([]uint64{1, 2, 17}, 1, 4)) },
 		func() error {
-			return db.SaveLogHold(1, ackedReplica, logdb.LogHold{Index: 9, Term: 1, Cause: logdb.LogHoldCauseCommitAboveLog})
+			return db.SaveLogHold(1, ackedReplica, ackedWorkloadHold)
 		},
 		func() error { return db.ClearLogHold(1, ackedReplica) },
 		func() error { return db.SaveState(ackedBatch([]uint64{1}, 5, 40)) },
@@ -420,6 +428,7 @@ func TestAcked_InterruptedUpgradeNeverHolds(t *testing.T) {
 			}
 		})
 		db, err = open(cfs)
+		cfs.setHook(nil)
 		if !crashed {
 			if err != nil {
 				t.Fatalf("upgrade without a crash: %v", err)
