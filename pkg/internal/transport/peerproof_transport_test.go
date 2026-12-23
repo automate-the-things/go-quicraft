@@ -470,3 +470,124 @@ func TestPeerProof_WithoutHookNothingSent(t *testing.T) {
 		t.Fatalf("a transport without a hook refused %d peers", got)
 	}
 }
+
+// TestPeerProof_ZeroRTTRefused shows that the acceptor refuses a connection
+// that used 0-RTT before it reads any stream of it, even when the dialer then
+// sends an honest proof over that connection's own dialer value. The
+// connection is a real resumed QUIC connection: a warm-up connection passes
+// the exchange and leaves a session ticket, and the second one carries a Raft
+// message frame as early data, so nothing about it is replay-safe.
+//
+// Only the accept side can meet 0-RTT. Used0RTT is set on a client connection
+// only when it sent early data, which only DialEarly does; dialAndPool dials
+// with Dial, so a connection verifyPeerOutbound runs on never used 0-RTT.
+func TestPeerProof_ZeroRTTRefused(t *testing.T) {
+	mtls := testMTLSConfig(t)
+	v := newSharedKeyVerifier(t, nil)
+	acceptor := newPeerNode(t, mtls, v, func(c *Config) { c.Enable0RTT = true })
+	pair, err := buildMTLSTLS(mtls, nil)
+	if err != nil {
+		t.Fatalf("buildMTLSTLS: %v", err)
+	}
+	addr := acceptor.addr()
+	qcfg := &quic.Config{MaxIdleTimeout: 10 * time.Second, HandshakeIdleTimeout: 5 * time.Second, Allow0RTT: true}
+	ctx, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
+	defer cancel()
+
+	// Warm-up: a full handshake whose exchange passes, held open until the
+	// session ticket that arrives after it is in the client cache.
+	warm, err := quic.DialAddrEarly(ctx, addr, pair.client, qcfg)
+	if err != nil {
+		t.Fatalf("warm-up dial: %v", err)
+	}
+	if err := verifyPeerOutbound(ctx, warm, v, DefaultWireWindow()); err != nil {
+		t.Fatalf("warm-up exchange over a full handshake was refused: %v", err)
+	}
+	pollUntil(t, 5*time.Second, 5*time.Millisecond, "no session ticket cached after the warm-up handshake",
+		func() bool {
+			_, ok := pair.client.ClientSessionCache.Get("127.0.0.1")
+			return ok
+		})
+	_ = warm.CloseWithError(0, "warm-up done")
+	verifiesBefore := v.verifies.Load()
+	if r := acceptor.refusals(); len(r) != 0 {
+		t.Fatalf("the warm-up connection was refused: %v", r)
+	}
+
+	// Resumed connection: the proof stream is opened first and left empty,
+	// and a Raft message frame goes out on the next stream before the
+	// handshake completes, as replayable early data.
+	early, err := quic.DialAddrEarly(ctx, addr, pair.client, qcfg)
+	if err != nil {
+		t.Fatalf("early dial: %v", err)
+	}
+	defer func() { _ = early.CloseWithError(0, "done") }()
+	proofStream, err := early.OpenStream()
+	if err != nil {
+		t.Fatalf("open the proof stream: %v", err)
+	}
+	msgStream, err := early.OpenStream()
+	if err != nil {
+		t.Fatalf("open the message stream: %v", err)
+	}
+	if err := WriteFrame(msgStream, buildBatchPayload(t, 42, ""), FlagNone); err != nil {
+		t.Fatalf("write the early message frame: %v", err)
+	}
+	select {
+	case <-early.HandshakeComplete():
+	case <-ctx.Done():
+		t.Fatal("the resumed handshake never completed")
+	}
+	if !early.ConnectionState().Used0RTT {
+		t.Fatal("resumption did not use 0-RTT; the refusal cannot be exercised")
+	}
+	// An honest proof over this connection's own dialer value: without the
+	// 0-RTT check the acceptor would pass it.
+	bindings, err := peerProofBindingsFor(early.ConnectionState().TLS)
+	if err != nil {
+		t.Fatalf("dialer bindings: %v", err)
+	}
+	own, _ := bindings.forRole(true)
+	proof, err := v.Prove(ctx, own)
+	if err != nil {
+		t.Fatalf("Prove: %v", err)
+	}
+	// The acceptor refuses as soon as its handshake completes, so the write
+	// may already meet its close; any other write error fails the test.
+	if err := writePeerProofFrame(proofStream, proof); err != nil {
+		var closed *quic.ApplicationError
+		if !errors.As(err, &closed) || !closed.Remote || closed.ErrorCode != QUICErrPeerProof {
+			t.Fatalf("write the proof frame: %v", err)
+		}
+	}
+
+	waitPeerRefusals(t, acceptor, "acceptor of a 0-RTT connection")
+	refused := acceptor.refusals()
+	wantReason(t, "acceptor", refused[0], PeerVerificationZeroRTT)
+	var pe *PeerVerificationError
+	if !errors.As(refused[0], &pe) || !pe.Inbound || !errors.Is(refused[0], errPeerProofZeroRTT) {
+		t.Fatalf("refusal %v: want an inbound *PeerVerificationError wrapping errPeerProofZeroRTT", refused[0])
+	}
+	select {
+	case <-early.Context().Done():
+	case <-ctx.Done():
+		t.Fatal("the acceptor did not close the 0-RTT connection")
+	}
+	var appErr *quic.ApplicationError
+	if cause := context.Cause(early.Context()); !errors.As(cause, &appErr) || !appErr.Remote ||
+		appErr.ErrorCode != QUICErrPeerProof || appErr.ErrorMessage != closeReasonRedacted {
+		t.Fatalf("connection closed with %v, want the peer's 0x%x %q", cause, QUICErrPeerProof, closeReasonRedacted)
+	}
+	if got := v.verifies.Load(); got != verifiesBefore {
+		t.Fatalf("the acceptor's hook verified %d proofs on the 0-RTT connection, want none", got-verifiesBefore)
+	}
+	time.Sleep(peerProofRefusalWindow)
+	if got := acceptor.h.batchCount.Load(); got != 0 {
+		t.Fatalf("the handler received %d batches from a 0-RTT connection", got)
+	}
+	// The early frame was never read at all: the message path's own 0-RTT
+	// refusal would have counted it.
+	if got := acceptor.tr.zeroRTTRefusals.Load(); got != 0 {
+		t.Fatalf("the message path read %d frames of a connection the exchange refused", got)
+	}
+}

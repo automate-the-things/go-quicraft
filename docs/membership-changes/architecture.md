@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft membership: `pkg/membership.go`,
 > the `Host` replica methods, `proto.ConfigChange`, `proto.Membership`,
-> `config.WitnessConfig` · Last verified: 2026-12-17
+> `config.WitnessConfig` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -27,7 +27,9 @@ One change at a time, applied on commit, proved by the log.
   rollback.
 - **`configChangeIndex` is a replay guard.** A change names the configuration
   index it expects to follow; a stale one is refused with
-  `*StaleConfigChangeError` rather than applied out of order.
+  `*StaleConfigChangeError` rather than applied out of order. The leader checks
+  it again right before the change enters its log. An index of 0 is not
+  checked, unless an add passes `WithBoundConfigChangeIndex()`.
 - **Two rules.** A replica never drops log entries it may have acknowledged
   unless it has read a conflict; a term it cannot read is not one. The
   membership is a fold over a gapless prefix of the committed log, and its end,
@@ -174,6 +176,7 @@ key does not.
 - `pkg/membership.go`: the exported `Membership` type.
 - `pkg/host.go`: the `RequestAdd*`, `RequestRemoveNode` and
   `RequestUpdateWitnessPolicy` surface and their `Sync*` forms.
+- `pkg/wireswitch.go`: the leader's wire-version switch.
 - `pkg/proto`: `ConfigChange`, `Membership`, and the `EntryInitialMembership`
   entry type.
 - `pkg/internal/raft`: the config-change state machine, the voting set, the
@@ -193,7 +196,10 @@ added here. This layer changes an already-formed group.
   multicast, DNS SRV, token) and the discover → quorum → `StartShard` sequence
   live in go-qrdb.
 - **No automatic membership.** Nothing adds or removes a replica on its own: no
-  failure detector that evicts, no autoscaler that joins.
+  failure detector that evicts, no autoscaler that joins. The one change a
+  leader proposes by itself is the wire-version switch, which leaves the member
+  set as it is; see
+  [`../compatibility/architecture.md`](../compatibility/architecture.md).
 - **No joint consensus**, so no multi-member reconfiguration in one step.
 - **No certificate issuance or rotation.** Identity is a pin over a certificate
   someone else issued.

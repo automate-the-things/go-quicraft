@@ -1,7 +1,7 @@
 # Performance benchmarks
 
 > **Status: REFERENCE** · Scope: the comparative benchmark suite under
-> `test/performance/` and its machine profiles · Last verified: 2026-10-02
+> `test/performance/` and its machine profiles · Last verified: 2026-12-23
 
 Comparative benchmarks measuring QuicRaft against etcd-io/raft, Dragonboat and
 OpenRaft across four deployment configurations: single-node in-memory,
@@ -15,12 +15,13 @@ to put a result, and no command will invent a profile for you.
 
 | Profile | Machine | State |
 |---|---|---|
-| [`profiles/bench-01`](profiles/bench-01/) | Dual-socket server (2x Xeon Gold 6258R, 112 threads, 372 GiB) | Measured 2026-10-04, all four systems |
-| [`profiles/bench-02`](profiles/bench-02/) | Single-socket desktop | Measured 2026-08-17, etcd not measured |
-| [`profiles/r640`](profiles/r640/) | Dual-socket server-grade box | Baseline of 2026-03-18, preserved as rendered tables |
+| [`profiles/bench-01`](profiles/bench-01/) | Dual-socket server (2x Xeon Gold 6258R, 112 threads, 372 GiB) | Measured, all four systems |
+| [`profiles/bench-02`](profiles/bench-02/) | Single-socket desktop | Measured, except etcd |
+| [`profiles/r640`](profiles/r640/) | Dual-socket server-grade box | Older baseline, preserved as rendered tables |
 
 Each profile's hardware is recorded in its own `env.json`, captured on that
-machine at run time. Do not compare a number from one profile against a number
+machine at run time; `r640` has none, and its hardware is in its `analysis.md`.
+Do not compare a number from one profile against a number
 from another, and do not compute a ratio across two: different machines,
 generally also different builds of the engine.
 
@@ -31,9 +32,10 @@ make perf-remote PERF_HOST=user@host PERF_PROFILE=<profile>
 ```
 
 One command: stage the working tree onto the target, capture the target's
-specifications into `env.json`, run the suite there in Docker, fetch the results
-and the capture back into `profiles/<profile>/`, and regenerate that profile's
-documents locally. The remote run is detached, so a dropped ssh session costs
+specifications into `env.json`, run the suite there in Docker and, if it
+succeeds, fetch the results and the capture back into `profiles/<profile>/` and
+regenerate that profile's documents locally. The target needs ssh access, rsync
+and Docker with `docker-buildx`, but no Go toolchain. The remote run is detached, so a dropped ssh session costs
 you the log tail, not the run.
 
 ```bash
@@ -43,6 +45,9 @@ make perf-remote PERF_HOST=user@host PERF_PROFILE=<profile> \
 
 # Reattach to a run already in flight
 make perf-remote-status PERF_HOST=user@host PERF_PROFILE=<profile>
+
+# The script reads both names from the environment
+export PERF_HOST=user@host PERF_PROFILE=<profile>
 test/performance/run-remote.sh wait     # stream until it exits
 
 # Individual phases
@@ -126,7 +131,7 @@ make perf-generate PERF_PROFILE=<profile> PERF_SYSTEMS=quicraft,dragonboat,openr
 ## Where the analysis lives
 
 - [`profiles/r640/analysis.md`](profiles/r640/analysis.md): the R640 baseline.
-  It holds the 2026-03-18 measurements themselves, because those numbers were
+  It holds the measurements themselves, because those numbers were
   never captured as JSON. It also holds two sections that describe the
   harnesses rather than one machine: a fairness audit of the harnesses as they
   were then, and the [scenario definitions](profiles/r640/analysis.md#scenario-definitions).
@@ -140,6 +145,7 @@ make perf-generate PERF_PROFILE=<profile> PERF_SYSTEMS=quicraft,dragonboat,openr
 test/performance/
   README.md              <- this file, hand-maintained
   capture-env.sh         <- runs ON the target; emits env.json
+  PROFILING_ANALYSIS.md  <- where QuicRaft spends its time, hand-maintained
   run-remote.sh          <- the one remote pipeline (make perf-remote drives it)
   profiles/
     <profile>/
@@ -147,11 +153,12 @@ test/performance/
       results/*.json     <- one per system
       logs/*.log         <- one container console per system, verbatim
       charts/*.svg       <- GENERATED
+      etcd.md            <- GENERATED
       dragonboat.md      <- GENERATED
       openraft.md        <- GENERATED
       analysis.md        <- HAND-WRITTEN
     r640/
-      charts/*.svg       <- preserved from the 2026-03-18 run
+      charts/*.svg       <- preserved from the original run
       analysis.md        <- HAND-WRITTEN, includes the preserved baseline
   perfprofile/           <- profile layout, env capture parsing, doc generation
   perfresult/            <- shared result types, comparison engine, charts
@@ -178,8 +185,9 @@ that failed. It ends with the path of the full console.
 That console is `logs/<system>.log` inside the profile: the container's stdout
 and stderr exactly as it produced them, `=== RUN` lines and all. A remote run
 writes it into the profile **on the bench host**, and `fetch` brings back
-results and `env.json` only, so it stays there. `./run-remote.sh status` lists
-what is on the target and prints the command to read one.
+results and `env.json` only, so it stays there. `make perf-remote-status` (with
+`PERF_HOST` and `PERF_PROFILE`) lists what is on the target and prints the
+command to read one.
 
 ## System overview
 
@@ -188,7 +196,7 @@ what is on the target and prints the command to read one.
 | **QuicRaft** | this tree | Go | Engine | waldb (16 shards) | memdb | SyncRead, StaleRead | Yes | QUIC mTLS (always on) |
 | **etcd-io/raft** | v3.7.0 | Go | Library | User-provided | MemoryStorage | User-implemented | No | TCP mutual TLS (3N/5N only) |
 | **Dragonboat** | fork v4.0.1 | Go | Engine | Tan (log-structured LogDB) | N/A | SyncRead, StaleRead | Yes | TCP MutualTLS |
-| **OpenRaft** | 0.9.21 | Rust | Library | Disk WAL, write-only (benchmark) | BTreeMap | User-implemented | No | TCP mutual TLS, 3N/5N only |
+| **OpenRaft** | 0.9.26 | Rust | Library | Disk WAL, write-only (benchmark) | BTreeMap | User-implemented | No | TCP mutual TLS, 3N/5N only |
 
 The Dragonboat row is the fork `github.com/jeremyhahn/dragonboat/v4`, not
 upstream `lni/dragonboat`; it exists so the benchmark can compile against
@@ -196,7 +204,7 @@ Pebble v1.1.5. The harness sets `Expert.LogDBFactory` to `tan.Factory`, so
 Dragonboat runs Tan, its log-structured LogDB, rather than the default
 `sharded-pebble` key-value store. `TestNodeHostConfigUsesTan` pins this.
 
-All benchmarks run inside Docker containers with `--net=host` and identical
+All benchmarks run inside Docker containers with `--network=host` and identical
 flags; no engine's container is privileged. Before the first engine runs,
 `perfcompare` raises the host's `net.core.{r,w}mem_{max,default}` to 25 MiB
 from a one-shot container, so every engine sees the same socket limits whatever
@@ -232,6 +240,7 @@ hidden:
 | Engine | Difference | Effect |
 |---|---|---|
 | OpenRaft | Heartbeat is 5 ms. openraft 0.9 uses the heartbeat interval as the timeout for every replication RPC, and at 1 ms it abandons and resends ordinary round trips. Its internal timer then ticks every 7 ms. | OpenRaft election times can read up to about 7 ms high. |
+| OpenRaft | A warmup linearizable read that fails is logged and does not stop the run; its proposals must still succeed. | None on a timed row: no scenario reads. |
 | OpenRaft | No single-node election rows. A sole voter elects itself without waiting out a timeout, by design. | Those two rows show N/A and are left out of the score. |
 | OpenRaft | No PreVote or CheckQuorum switch; a leader lease covers part of CheckQuorum. | Elections skip the PreVote round the others pay for. |
 | OpenRaft | The benchmark WAL is write-only: it syncs every write with `fdatasync` but is never read back. | Same sync cost; not a recoverable log. |

@@ -387,7 +387,7 @@ breaking change takes the MINOR position).
 ## [0.22.0-alpha] - 2026-10-14
 
 The planned 0.21.0-rc.3. Release candidates now wait until the whole stack is
-dev complete (owner ruling 2026-10-14), so this is an alpha, and a MINOR bump
+dev complete, so this is an alpha, and a MINOR bump
 so that it sorts above 0.21.0-rc.2.
 
 ### Added
