@@ -494,7 +494,6 @@ func TestSnapshotResend_ExtraProbeUnansweredSendsSnapshot(t *testing.T) {
 	t.Fatalf("follower remote %s: the snapshot was never sent again (extra probe sent: %v)", rm, drop)
 }
 
-
 // TestSnapshotResend_ExtraProbeCarryingEntriesRecordsThem: the extra probe
 // after an empty probe acknowledged at its index can carry entries the first
 // did not. Its own last entry is recorded when it is sent, so the delayed
