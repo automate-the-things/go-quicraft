@@ -20,6 +20,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -161,8 +162,67 @@ func TestGenerateReportsUnmeasuredSystem(t *testing.T) {
 			t.Fatalf("dragonboat.md is missing %q; it did not render from the stored results", want)
 		}
 	}
-	if !strings.Contains(dragonboat, "["+AnalysisFile+"]") {
-		t.Fatalf("dragonboat.md does not link to %s", AnalysisFile)
+	// bench-02 has no written analysis, so its pages must not link to one;
+	// TestGeneratedLinksResolve covers both sides.
+	if strings.Contains(dragonboat, "("+AnalysisFile+")") {
+		t.Fatalf("dragonboat.md links to %s, which bench-02 does not have", AnalysisFile)
+	}
+}
+
+// markdownLink matches the target of an inline Markdown link or image.
+var markdownLink = regexp.MustCompile(`\]\(([^)\s]+)\)`)
+
+// TestGeneratedLinksResolve generates the pages of a profile once without and
+// once with its hand-written analysis and checks that every relative link in
+// every generated page names a file that exists. The analysis is linked only
+// when it exists: a link to a file that is not there is a dead link on every
+// regeneration.
+func TestGeneratedLinksResolve(t *testing.T) {
+	for _, withAnalysis := range []bool{false, true} {
+		name := "without-analysis"
+		if withAnalysis {
+			name = "with-analysis"
+		}
+		t.Run(name, func(t *testing.T) {
+			p := realBench02Profile(t)
+			if withAnalysis {
+				mkfile(t, p.AnalysisPath(), "# bench-02 analysis\n")
+			}
+
+			result, err := p.Generate(generatedAt)
+			if err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+			if len(result.Generated) == 0 {
+				t.Fatal("Generate wrote no page")
+			}
+
+			for _, doc := range result.Generated {
+				docPath := filepath.Join(p.Dir(), doc)
+				body := readFile(t, docPath)
+
+				linked := strings.Contains(body, "("+AnalysisFile+")")
+				if linked != withAnalysis {
+					t.Fatalf("%s: links %s = %v with the file present = %v",
+						doc, AnalysisFile, linked, withAnalysis)
+				}
+
+				for _, m := range markdownLink.FindAllStringSubmatch(body, -1) {
+					target := m[1]
+					if strings.Contains(target, "://") || strings.HasPrefix(target, "mailto:") ||
+						strings.HasPrefix(target, "#") {
+						continue
+					}
+					if i := strings.IndexByte(target, '#'); i >= 0 {
+						target = target[:i]
+					}
+					resolved := filepath.Join(filepath.Dir(docPath), filepath.FromSlash(target))
+					if _, err := os.Stat(resolved); err != nil {
+						t.Errorf("%s: relative link %q does not resolve: %v", doc, m[1], err)
+					}
+				}
+			}
+		})
 	}
 }
 

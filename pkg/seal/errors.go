@@ -43,11 +43,12 @@ var (
 // Sentinel errors specific to the crypto package.
 var (
 	// ErrBarrierAlreadyInit is returned when Initialize is called on a
-	// barrier that has already been initialized.
+	// barrier that has already been initialized, whether it is sealed or
+	// unsealed.
 	ErrBarrierAlreadyInit = errors.New("quicraft/seal: barrier already initialized")
 
-	// ErrBarrierUnsealed is returned when Initialize or Unseal is called
-	// on a barrier that is already unsealed.
+	// ErrBarrierUnsealed is returned when Unseal or Reset is called on a
+	// barrier that is already unsealed.
 	ErrBarrierUnsealed = errors.New("quicraft/seal: barrier already unsealed")
 
 	// ErrInvalidSealedKey is returned when a SealedRootKey argument is
