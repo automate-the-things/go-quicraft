@@ -55,8 +55,11 @@ func (s *rearmSnapshotter) LastApplied() uint64 { return s.applied.Load() }
 func (s *rearmSnapshotter) SetLastApplied(idx uint64) { s.applied.Store(idx) }
 
 // newRecoveryRearmFixture loads a node with a real raft peer and a
-// snapshotter, and returns a handler whose recovery retry budget is a few
-// milliseconds, so a save that holds the slot outlasts it.
+// snapshotter, and returns a handler whose recovery retry budget is about
+// 100 ms, so a save that holds the slot outlasts it. The budget is not shorter:
+// the receive hands its recovery to the re-drive only once the step worker has
+// published the log markers of the adopted snapshot, and a budget of a few
+// milliseconds can end before that on a loaded machine.
 func newRecoveryRearmFixture(t *testing.T, shardID, localID, fromID uint64) (*Host, *hostMessageHandler, *engine.Node, *rearmSnapshotter) {
 	t.Helper()
 	eng, h, _ := newRoutingHandlerFixture(t)
@@ -85,8 +88,8 @@ func newRecoveryRearmFixture(t *testing.T, shardID, localID, fromID uint64) (*Ho
 	handler := &hostMessageHandler{
 		engine:                eng,
 		host:                  h,
-		recoveryRetryAttempts: 3,
-		recoveryRetryBackoff:  time.Millisecond,
+		recoveryRetryAttempts: 20,
+		recoveryRetryBackoff:  5 * time.Millisecond,
 	}
 	return h, handler, node, ss
 }

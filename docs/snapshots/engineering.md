@@ -399,7 +399,10 @@ the running save, and succeeds: the snapshot is recorded and raft has adopted
 it, so the leader does not send it again. The step worker queues the recovery
 once the slot is free. A receive whose node has stopped, or holds no adopted
 snapshot, arms nothing and fails as before; the next start recovers from the
-record.
+record. A recovery that finishes for an older snapshot leaves the recovery of a
+newer one, adopted by raft while the older one was restored, owed: the
+re-drive is armed again whenever the node still holds entries above what was
+just restored.
 
 A recovery holds the node's write lease from before the recovering gate is
 raised until `RecoverFromSnapshot` returns, so `UnloadNode`, which waits out
