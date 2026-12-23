@@ -720,8 +720,8 @@ ci-fuzz-seeds:
 # ============================================================================
 # Bounded mutation fuzzing — the release gate
 #
-# A short regression pass per target, not a search; the nightly fuzz.yml does
-# the searching. The budget is an execution count (-fuzztime=<N>x) because a
+# A short regression pass per target, not a search; fuzz.yml, dispatched by
+# hand, does the searching. The budget is an execution count (-fuzztime=<N>x) because a
 # duration budget can end in a spurious "context deadline exceeded" at shutdown.
 # -parallel=2 keeps concurrent gates on one runner from starving each other.
 # ============================================================================
@@ -731,7 +731,7 @@ FUZZ_MUT_PKGS ?= ./pkg/proto ./pkg/internal/transport ./pkg/internal/session \
                  ./pkg/crypto/shamir ./pkg/internal/engine \
                  ./pkg/internal/transport/revocation ./pkg/sm/kv \
                  ./pkg/internal/rsm
-# Each budget is the nightly's depth divided by FUZZ_MUT_DIVISOR.
+# Each budget is fuzz.yml's depth divided by FUZZ_MUT_DIVISOR.
 FUZZ_MUT_DIVISOR ?= 6
 
 .PHONY: ci-fuzz-mutation
@@ -758,7 +758,7 @@ ci-fuzz-mutation:
 		  FuzzFrameHeaderUnmarshalCrash) base=4500 ;; \
 		  FuzzSplitCombine) base=25000 ;; \
 		  FuzzRecordRoundTrip|FuzzRecordDecodeCrash|FuzzSegmentReplayCrash|\
-		  FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash) base=20000 ;; \
+		  FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash|FuzzReadWALFormat) base=20000 ;; \
 		esac; \
 		n=$$((base / $(FUZZ_MUT_DIVISOR))); \
 		if [ "$$n" -lt 1 ]; then n=1; fi; \
