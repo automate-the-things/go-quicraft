@@ -961,6 +961,29 @@ func (e *Engine) RequestSnapshotRecovery(shardID, replicaID uint64, node *Node) 
 	return e.snapshots.requestRecovery(shardID, replicaID, node)
 }
 
+// DeferSnapshotRecovery leaves the recovery of the snapshot node's Raft log
+// adopted to the step worker, for a receive that could not queue it because a
+// running save holds the node's snapshotting slot. Raft has acknowledged the
+// install, so the leader does not send the snapshot again: without this the
+// replica would hold every entry above it, and apply nothing, until a restart.
+//
+// It arms node's recovery re-drive through recoveryRedrive.deferred, which
+// counts no attempt, and wakes the step worker; the worker queues the
+// recovery once the slot is free. It reports false, and arms nothing, when
+// node has stopped or holds no adopted snapshot ahead of its state machine.
+// Safe from any goroutine.
+func (e *Engine) DeferSnapshotRecovery(node *Node) bool {
+	if node == nil || node.IsStopped() {
+		return false
+	}
+	if _, holding := adoptedSnapshotIndex(node); !holding {
+		return false
+	}
+	node.redrive.deferred(time.Now())
+	e.workSignal.Notify(node.shardID)
+	return true
+}
+
 // FailShard trips node's shard-failure latch for a fault detected outside the
 // engine's own workers, and reports it exactly as the engine reports its own:
 // EventListener.OnShardFailed and Callback.OnShardFailed, once, from whichever
