@@ -800,14 +800,16 @@ file of another length is refused when the shard starts.
   `Reencrypt` fails with `ErrSnapshotReencryptRequired` rather than copy
   metadata pointing at a file the destination cannot decrypt. A node with no
   snapshot (`logdb.ErrNoSnapshot`) is copied without one.
-- **`dstDir` must be empty.** The caller verifies the result and swaps the
+- **`dstDir` must be absent or empty.** It is checked before anything is
+  created or changed there; a destination holding anything is refused
+  (`Op` `"dest-not-empty"`, wrapping `fs.ErrExist`). The caller verifies the result and swaps the
   directories; a partial run never changes the source's Raft-visible content.
 - **Closing the destination is part of the migration.** Its error is reported
   (`Op` `"close-dest"`), because `DB.Close` completes every active segment and a
   swallowed error would report success for an unfinished WAL. The source's close
   error is discarded.
-- Errors are `*ReencryptError` with an `Op` naming the step (`open-source`,
-  `open-dest`, `retire-nodes`, `list-nodes`, `get-log-hold`, `save-log-hold`,
+- Errors are `*ReencryptError` with an `Op` naming the step (`dest-not-empty`,
+  `open-source`, `open-dest`, `retire-nodes`, `list-nodes`, `get-log-hold`, `save-log-hold`,
   `get-bootstrap`, `save-bootstrap`, `get-snapshot`, `snapshot-reencrypt`,
   `save-snapshot`, `compacted-to`, `remove-entries-to`, `entry-range`,
   `iterate-entries`, `save-state`, `close-dest`).

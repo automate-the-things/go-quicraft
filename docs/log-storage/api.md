@@ -257,7 +257,9 @@ was written with. Every field of `RepairTarget` comes from the
 an offset that is not the clean-prefix end (`ErrRepairOffsetMismatch`,
 `*RepairOffsetMismatchError`), and a shard index out of range
 (`ErrRepairShardOutOfRange`). A repair discards data, which is why recovery
-never runs one on its own.
+never runs one on its own. A repair that fails after it has started deleting
+segments still returns, beside the error, a `RepairResult` whose
+`SegmentsDeleted` lists the segments already removed.
 
 ### Re-encrypt a WAL
 
@@ -269,6 +271,11 @@ type SnapshotReencryptFunc func(shardID, replicaID uint64, snap logdb.Snapshot) 
 ```
 
 Copies every node into an empty `dstDir` and returns how many nodes it copied.
+`dstDir` must be absent or empty; this is checked before anything is created
+or changed there, and any other destination is refused with a
+`*ReencryptError` whose `Op` is `"dest-not-empty"`, wrapping `fs.ErrExist`. A
+destination another opener holds is refused as before (`Op` `"open-dest"`,
+wrapping `fsutil.ErrDirLocked`).
 Either barrier may be nil for a plaintext side. `opts` apply to both sides, so
 pass the options the node normally opens its WAL with. This is the supported
 path for a sealing-strategy change; changing it in place across a restart is
