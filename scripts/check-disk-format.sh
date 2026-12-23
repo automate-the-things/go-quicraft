@@ -37,9 +37,11 @@
 #         production reader and checks the decoded result: a func TestXxx,
 #         or a subtest it starts with t.Run and a literal name, that starts
 #         no subtest of its own, names the kept file in a string literal (a
-#         comment does not count) and calls a function or method the package
-#         declares outside its tests (scripts/disk-compat-tests.go finds
-#         them). The gate runs those tests on the working tree, which a
+#         comment does not count) and feeds what it names, directly or
+#         through local variables or the shared fixture loader, to a function
+#         or method the package declares outside its tests; another
+#         package's function of the same name does not count
+#         (scripts/disk-compat-tests.go finds them). The gate runs those tests on the working tree, which a
 #         release cuts from HEAD, and each must report its own PASS: a
 #         parent passes when the subtest that decodes the kept bytes skips.
 #   - From v1.0.0-rc.2 on, every kept copy of a fixture at the tag
@@ -50,7 +52,10 @@
 #     This rule lives in bumped, kept_and_read and retained below and nowhere
 #     else.
 #
-# A fixture absent at the tag is a new layout and has nothing to compare.
+# A fixture absent at the tag is never passed over in silence (unpinned
+# below): when the tag declares a discriminator of the layout, the tag wrote
+# it and the gate compares the discriminator values; otherwise the layout is
+# new since the tag, and the gate says so.
 # --list prints the fixture list, one path per line.
 # --discriminators prints "<fixture> <file> <identifier>", one per line.
 # --values prints "<fixture> <file> <identifier> <value>" at HEAD, one per line.
@@ -124,15 +129,20 @@ decl() {
 # raw, without escapes, ending the line or followed by a // comment: "QRSNAP1",
 # "QR" + "SNAP1" and `QRSNAP1` are all s:QRSNAP1. It fails on anything else
 # (another operand, an escape, a /* comment, a literal continued on the next
-# line), so a value is never credited with only its first token.
+# line), so a value is never credited with only its first token. A raw
+# literal's value drops its carriage returns, as Go's does: `QR<CR>SNAP1` is
+# s:QRSNAP1.
 strval_dq='^"([^"\\]*)"(.*)$'
 strval_raw='^`([^`]*)`(.*)$'
 strval() {
 	local rhs=$1 out=''
 	while :; do
 		rhs=${rhs#"${rhs%%[![:space:]]*}"}
-		if [[ $rhs =~ $strval_dq ]] || [[ $rhs =~ $strval_raw ]]; then
+		if [[ $rhs =~ $strval_dq ]]; then
 			out+=${BASH_REMATCH[1]}
+			rhs=${BASH_REMATCH[2]}
+		elif [[ $rhs =~ $strval_raw ]]; then
+			out+=${BASH_REMATCH[1]//$'\r'/}
 			rhs=${BASH_REMATCH[2]}
 		else
 			return 1
@@ -336,7 +346,7 @@ retained() {
 
 # read_by_test <fixture> <kept> succeeds when a test of the owning package
 # that starts no subtest, or a subtest it starts under a literal name, names
-# <kept> in a string literal and calls the package's reader
+# <kept> in a string literal and feeds it to the package's reader
 # (scripts/disk-compat-tests.go), and every such test reports its own PASS
 # line on the working tree. A parent's PASS is not enough: it passes when the
 # subtest that decodes <kept> skips.
@@ -345,11 +355,11 @@ read_by_test() {
 	local pkg=${f%%/testdata/*}
 	local tests top out t
 	if ! tests=$(go run "$here/disk-compat-tests.go" "$pkg" "${kept##*/}"); then
-		echo "  $f: could not list the tests of $pkg" >&2
+		echo "  $f: could not list the tests of $pkg that read $kept" >&2
 		return 1
 	fi
 	if [ -z "$tests" ]; then
-		echo "  $f: no test in $pkg names $kept in a string literal and calls the package's reader in a test or literally named subtest that starts no subtest" >&2
+		echo "  $f: no test in $pkg names $kept in a string literal and feeds it to the package's reader in a test or literally named subtest that starts no subtest" >&2
 		return 1
 	fi
 	top=$(printf '%s\n' "$tests" | cut -d / -f 1 | sort -u | paste -s -d '|')
@@ -366,12 +376,86 @@ read_by_test() {
 	done <<<"$tests"
 }
 
+# unpinned <fixture> reports a tracked layout whose fixture the tag lacks, so
+# none is passed over in silence. Whether the tag already wrote the layout is
+# read from the tag itself: it did when the tag declares a discriminator of
+# the layout (host identity at v1.0.0-rc.2, which wrote it before its fixture
+# was added), and the layout is new since the tag when it declares none. A
+# layout the tag wrote is compared by its discriminators: unchanged values
+# pass. A moved value is a new version of a layout the tag wrote, and with no
+# fixture at the tag there are no bytes to keep and decode; it passes only
+# when a fixture sharing that discriminator is pinned at the tag and changed,
+# so its kept bytes are checked (bumped, kept_and_read), or when the tag is
+# before v1.0.0-rc.2 (directories it wrote are wiped).
+unpinned() {
+	local f=$1 fx file id now old wrote=0 rc=0 g covered
+	local same=() moved=()
+	while read -r fx file id; do
+		[ "$fx" = "$f" ] || continue
+		[ -n "$(decl "$tag" "$file" "$id")" ] || continue
+		wrote=1
+		if ! old=$(value "$tag" "$file" "$id"); then
+			echo "  $f: cannot evaluate $id in $file at $tag" >&2
+			return 1
+		fi
+		if [ -z "$(decl HEAD "$file" "$id")" ]; then
+			echo "  $f: $file declares $id at $tag but not at HEAD; fix the discriminators table" >&2
+			return 1
+		fi
+		if ! now=$(value HEAD "$file" "$id"); then
+			echo "  $f: cannot evaluate $id in $file at HEAD; declare it as an integer or string literal, or as another constant of that file" >&2
+			return 1
+		fi
+		if [ "$now" = "$old" ]; then
+			same+=("$id $now unchanged")
+			continue
+		fi
+		moved+=("$id $old -> $now")
+		covered=0
+		for g in "${changed[@]}"; do
+			[ "$g" != "$f" ] || continue
+			if printf '%s\n' "$discriminators" | grep -q -x -F -e "$g $file $id"; then
+				covered=1
+			fi
+		done
+		if [ $covered -eq 0 ] && $strict; then
+			echo "  $f: no fixture at $tag, and $id moved ($old -> $now): $tag wrote this layout and no kept bytes show the new build reads it; pin a fixture sharing $id at $tag" >&2
+			rc=1
+		fi
+	done <<<"$discriminators"
+	if [ $wrote -eq 0 ]; then
+		echo "check-disk-format: $f has no fixture at $tag; its layout is new since $tag"
+		return 0
+	fi
+	local IFS=,
+	if [ ${#moved[@]} -eq 0 ]; then
+		echo "check-disk-format: $f has no fixture at $tag, which wrote its layout; compared by discriminator: ${same[*]}"
+	else
+		echo "check-disk-format: $f has no fixture at $tag, which wrote its layout; discriminator moved: ${moved[*]}"
+	fi
+	return $rc
+}
+
 changed=()
+unpinned_fixtures=()
 for f in "${fixtures[@]}"; do
 	old=$(blob "$tag" "$f")
-	[ -n "$old" ] || continue
+	if [ -z "$old" ]; then
+		unpinned_fixtures+=("$f")
+		continue
+	fi
 	[ "$(blob HEAD "$f")" = "$old" ] || changed+=("$f")
 done
+strict=true
+versioned || strict=false
+rc=0
+for f in "${unpinned_fixtures[@]}"; do
+	unpinned "$f" || rc=1
+done
+if [ $rc -ne 0 ]; then
+	echo "check-disk-format: a disk layout $tag wrote, with no fixture at $tag, changed its discriminator since $tag." >&2
+	exit 1
+fi
 
 if ! versioned; then
 	if [ ${#changed[@]} -eq 0 ]; then
@@ -382,7 +466,6 @@ if ! versioned; then
 	printf '  %s\n' "${changed[@]}"
 	exit 0
 fi
-rc=0
 for f in "${fixtures[@]}"; do
 	retained "$f" || rc=1
 done

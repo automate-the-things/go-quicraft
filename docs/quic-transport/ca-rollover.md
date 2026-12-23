@@ -1,5 +1,9 @@
 # CA rollover runbook
 
+> **Status: NORMATIVE** · Scope: go-quicraft `Host.ReloadMTLS` and
+> `pkg/internal/transport` · Last verified: 2026-12-23
+> Conflicts with this document are defects. Fix them here first.
+
 This runbook replaces the certificate authority that signs a cluster's node
 certificates without restarting a node and without losing quorum. It uses
 `Host.ReloadMTLS` (contrib/dragonboat: `NodeHost.ReloadMutualTLS`), which
@@ -46,10 +50,10 @@ is step 2 on its own, using the current CA.
   several PEM blocks, one per issuer. A CRL matches its issuer by the exact
   bytes of its issuer name against the CA's subject, plus the CA's signature:
   if `NEW` keeps `OLD`'s key and name but encodes the name differently, it
-  needs its own CRL signed under the new encoding. A CRL with a critical
-  extension the checker does not handle, such as the Issuing Distribution
-  Point of a partitioned CRL, is refused with
-  `ErrCRLUnhandledCriticalExtension`.
+  needs its own CRL signed under the new encoding. A CRL must cover every
+  certificate of its issuer: a delta, partitioned or indirect CRL is refused,
+  with `ErrCRLUnhandledCriticalExtension` when the extension that narrows it
+  is critical and `ErrCRLScopeExtension` when it is not.
 
 ## Procedure
 
@@ -63,19 +67,22 @@ nil, and after each step that the shard still commits.
    file the node already has in `CRLPaths` with `NEW`'s signed CRL as a
    second PEM block next to `OLD`'s, atomically as in step 4: write the
    complete file in the same directory and rename it over the old path. Do
-   not append to the file in place: a poll that reads it mid-append parses
-   `OLD`'s complete block, skips `NEW`'s partial one, and still logs
-   `CRL reloaded`, because the file changed. Wait for the node's next CRL
+   not append to the file in place. A poll that reads it mid-append finds
+   `NEW`'s block cut off and fails the file with `ErrCRLMalformedPEM`: it logs
+   `CRL reload failed` and marks the CRL set stale, which refuses every peer
+   under enforcement until a later poll reads a complete file. A poll that
+   reads it before `NEW`'s begin line is complete loads `OLD`'s block alone
+   and logs `CRL reloaded`. Wait for the node's next CRL
    poll (`CheckInterval`) to log `CRL reloaded` for that path, with no
    `CRL reload failed` after it. That log names the file, not the issuers it
    covered, so before step 2 starts also confirm that a `NEW`-issued peer is
    admitted: open an mTLS connection to the node's transport address with a
    spare leaf `NEW` issued for this check. A refusal with
    `ErrNoCRLForIssuer` means `NEW`'s CRL has not loaded; republish the file
-   and wait for another poll. Do not put `NEW`'s CRL at a new path: the running node does not read it,
-   and step 2 then refuses `NEW`'s leaves under enforcement (see Revocation
-   above). A new path takes effect only after a restart with it in
-   `CRLPaths`.
+   and wait for another poll. Do not put `NEW`'s CRL at a new path: the
+   running node does not read it, and step 2 then refuses `NEW`'s leaves under
+   enforcement (see Revocation above). A new path takes effect only after a
+   restart with it in `CRLPaths`.
 2. **Rotate the leaves.** Have `NEW` issue a leaf for each node's **existing**
    key, with the same SANs. Reload every node with that leaf, its key, and
    still `OLD + NEW`.

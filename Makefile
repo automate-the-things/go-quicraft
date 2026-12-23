@@ -363,6 +363,18 @@ integration-test-clusterproof-ci:
 	$(GOTEST) -timeout=120s -run '^TestClusterproofCI|^TestCIGateTiersMatchTheJobs$$' ./test/buildgates/
 	$(MAKE) test-clusterproof
 
+# The release SBOM feature uses host Go builds, a temporary signing fixture
+# and the actual release generator on a clean checkout (no Docker or private
+# release key is needed for this proof).
+.PHONY: integration-test-sbom
+integration-test-sbom:
+	$(call run-tests,./test/buildgates,^TestReleaseSBOM)
+	@set -eu; \
+	work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; \
+	read -r version < VERSION; \
+	commit=$$(git rev-parse HEAD); \
+	python3 scripts/release-sbom.py generate "$$work/sboms" "v$$version" "$$commit"
+
 # test-upgrade: builds the node program against UPGRADE_FROM and against this
 # tree, then restarts three replicas from the old build onto the new one over
 # the same directories under constant writes; every acknowledged write must
@@ -460,19 +472,35 @@ ci-integration:
 #
 # NETFAULT_PKGS lists every package with a quicraft_netfault test. Packages run
 # whole (no -run filter); the recipe fails if a tagged package is missing here.
-NETFAULT_PKGS := $(INT_TEST_DIR)/e2e/... $(INT_TEST_DIR)/host/...
+# NETFAULT_EVIDENCE_RUN picks the tests of FAULT_LIN_PKGS that start no
+# cluster (the recovery evidence checks), so a pull request runs them; the
+# real-time fault cases stay in ci-fault-linearizability. The recipe fails if
+# the pattern matches no test.
+# The transport's netfault tests are untagged files that switch on the tagged
+# netfault_on.go, so the check scans NETFAULT_SRC_DIRS for any tagged file.
+NETFAULT_SRC_DIRS := ./pkg/internal/transport
+NETFAULT_EVIDENCE_RUN := ^TestFaults_(Recovery|CountingJoiner)
+NETFAULT_PKGS := $(INT_TEST_DIR)/e2e/... $(INT_TEST_DIR)/host/... ./pkg/internal/transport/...
 
 .PHONY: ci-netfault
 ci-netfault:
 	@missing=""; \
-	for d in $$(grep -rl --include='*_test.go' '^//go:build.*quicraft_netfault' $(INT_TEST_DIR) | xargs -r -n1 dirname | sort -u); do \
+	for d in $$( { grep -rl --include='*_test.go' '^//go:build.*quicraft_netfault' $(INT_TEST_DIR); grep -rl --include='*.go' '^//go:build.*quicraft_netfault' $(NETFAULT_SRC_DIRS); } | xargs -r -n1 dirname | sort -u); do \
 		case " $(NETFAULT_PKGS) $(FAULT_LIN_PKGS) " in *" $$d/... "*) ;; *) missing="$$missing $$d" ;; esac; \
 	done; \
 	if [ -n "$$missing" ]; then \
 		echo "FAIL: quicraft_netfault tests in packages missing from NETFAULT_PKGS:$$missing"; exit 1; \
 	fi
+	@set -e; \
+	listed=$$($(GO) test -tags='integration quicraft_netfault' -list '$(NETFAULT_EVIDENCE_RUN)' $(FAULT_LIN_PKGS) | grep '^Test' || true); \
+	if [ -z "$$listed" ]; then \
+		echo "FAIL: NETFAULT_EVIDENCE_RUN matches no test in $(FAULT_LIN_PKGS)"; exit 1; \
+	fi; \
+	echo "==> fault-evidence tests that start no cluster:"; echo "$$listed" | sed 's/^/    /'
 	$(GO) test -race -count=1 -tags='integration quicraft_netfault' -timeout=1800s -p 1 \
 		$(NETFAULT_PKGS)
+	$(GO) test -race -count=1 -tags='integration quicraft_netfault' -timeout=300s -p 1 \
+		-run '$(NETFAULT_EVIDENCE_RUN)' $(FAULT_LIN_PKGS)
 
 # Linearizability under live faults (docs/plans/1466.md slice 3): loss, delay,
 # duplication, reordering and partitions between live replicas, with
@@ -2483,6 +2511,48 @@ release-alpha: export override REL_FORM    := vX.Y.Z-alpha
 release-alpha: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha$$
 release-alpha:
 	$(release-body)
+
+# QuicRaft is a Go library. Publish its compiled package archive for each
+# supported Linux release architecture, and a checksum manifest.
+.PHONY: release-artifacts
+release-artifacts:
+	mkdir -p "$(BUILD_DIR)/release"
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -buildmode=archive -o "$(BUILD_DIR)/release/go-quicraft-linux-amd64.a" ./pkg
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -buildmode=archive -o "$(BUILD_DIR)/release/go-quicraft-linux-arm64.a" ./pkg
+	cd "$(BUILD_DIR)/release" && sha256sum go-quicraft-linux-amd64.a go-quicraft-linux-arm64.a > SHA256SUMS
+
+# Green main pushes use the same vX.Y.Z-alpha form as release-alpha.
+# The selector is read-only; the workflow creates the tag on the CI commit.
+.PHONY: next-alpha-version
+next-alpha-version:
+	@set -eu; \
+	tags=$$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname); \
+	latest=$$(printf '%s\n' "$$tags" | head -1); \
+	latest=$${latest:-v0.0.0}; \
+	printf '%s\n' "$$latest" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$$' || { echo "Invalid highest tag: $$latest" >&2; exit 1; }; \
+	base=$${latest%%-*}; patch=$${base##*.}; next=$$((patch + 1)); \
+	test "$$next" -gt "$$patch" || { echo "Patch overflow: $$latest" >&2; exit 1; }; \
+	printf '%s.%s-alpha\n' "$${base%.*}" "$$next"
+
+# Exercise the same version selector the green-main release workflow uses.
+.PHONY: check-next-alpha-version
+check-next-alpha-version:
+	@set -eu; \
+	work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; \
+	git init -q "$$work"; \
+	git -C "$$work" -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m test; \
+	check() { \
+		actual=$$(GIT_DIR="$$work/.git" GIT_WORK_TREE="$$work" $(MAKE) -s --no-print-directory next-alpha-version) || exit 1; \
+		test "$$actual" = "$$1" || { echo "Expected $$1, got $$actual"; exit 1; }; \
+	}; \
+	check v0.0.1-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.9.9; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.10.9-rc.2; \
+	check v1.10.10-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.10.10-alpha; \
+	check v1.10.11-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v2.0.0; \
+	check v2.0.1-alpha
 
 # release cuts a stable version (no -alpha suffix).
 release: export override REL_VERSION := $(if $(filter command line,$(origin VERSION)),$(value VERSION),)

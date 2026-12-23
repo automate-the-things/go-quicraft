@@ -210,6 +210,52 @@ The transport's internals are not exported. You see it through the
 - **`IncMessagesDropped` with `identity_mismatch`** is the outbound side: the
   peer at a replica's address does not present that replica's identity.
 - **`OnConnectionFailed`** fires for every failed dial, TLS refusals included.
+- **`OnPeerVerificationFailed`** fires for every peer the peer-verification
+  hook refused, in either direction; see the next task.
+
+## Task: verify every peer with a hook
+
+A host can require, on top of mTLS, that every peer proves something about
+the connection it is on: for example a post-quantum signature from the host's
+own PKI. Supply one hook when you build the host:
+
+```go
+host, err := quicraft.NewHost(cfg, quicraft.WithBarrier(b), quicraft.WithPeerVerifier(v))
+```
+
+`v` is a `quicraft.PeerVerifier`. On every connection each end calls
+`v.Prove` over a 32-byte value both ends of that one connection read from its
+TLS session, sends the proof, and calls `v.Verify` on the proof it received,
+with the peer's certificate chain and the value the peer proved over. A
+missing proof, a refused one, or one made for another connection or returned
+to the side that made it refuses the peer: its connection is closed and none
+of its Raft messages is processed. The API guide names the error and the
+reasons: [Peer verification](api.md#peer-verification).
+
+Things to plan for:
+
+- **Every member needs the hook, from the start.** A host with a hook and a
+  host without one refuse each other in both directions, so a running cluster
+  cannot be converted by rolling restart: while the restarted nodes run the
+  hook and the others do not, the two groups cannot reach each other, and a
+  three-replica shard cannot commit while its middle node restarts. Build a
+  cluster that must not pause with the hook from the start, or convert it
+  with every node stopped.
+- **Stay inside the dial timeout.** `Prove` and `Verify` run once per
+  connection, bounded by the transport's 5-second dial timeout. A node that restarts
+  makes one proof for each peer in each direction at once; a signer slower
+  than the timeout refuses every peer (`PeerVerificationTimedOut`).
+- **Checked once per connection.** A proof is not checked again while the
+  connection lives. To cut a peer off later, revoke its certificate or remove
+  it from the membership. `ReloadMTLS` does not re-run the exchange on live
+  connections; the next connection runs it under the new material.
+- **Watch `OnPeerVerificationFailed`.** On an ordinary cluster it never
+  fires; each event carries a `*quicraft.PeerVerificationError` naming the
+  peer, the direction, the reason and the hook's own error. The peer is told
+  only that it was refused.
+
+`NewHost` refuses a nil hook (`ErrNilPeerVerifier`) and a hook on a host
+without a transport (`ErrPeerVerifierWithoutTransport`).
 
 ## Task: run without a transport
 
@@ -239,8 +285,8 @@ If you deploy into a FIPS-regulated environment, this is the decision to make.
 
 ### What works, measured
 
-Measured with `quic-go` v0.62.0, `-tags fips`, real handshakes and
-live three- and five-node clusters:
+Measured with `-tags fips`, real handshakes and live three- and five-node
+clusters:
 
 | | `fips140=on` | `fips140=only` |
 |---|---|---|
@@ -280,7 +326,7 @@ checking at all. That is a security tradeoff, not a FIPS one; see
 Four requirements. Three make it approved-only; the second is defence in
 depth, and you want it anyway:
 
-1. **`quic-go` v0.60.0 or later.** go-quicraft requires v0.65.0. Below v0.60.0
+1. **`quic-go` v0.60.0 or later.** go-quicraft requires v0.66.0. Below v0.60.0
    the process panics constructing the initial packet-protection AEAD, before
    any handshake.
 2. **`-tags fips`.** Not for the curve list: Go filters X25519 out of the
@@ -420,7 +466,7 @@ outside the stream pool, so they do not block replication, but they use the
 bandwidth you allow them.
 
 **The process panics inside the QUIC library under `GODEBUG=fips140=only`.**
-Your `quic-go` is older than v0.60.0. go-quicraft requires v0.65.0, so this
+Your `quic-go` is older than v0.60.0. go-quicraft requires v0.66.0, so this
 means a `replace` directive or a downgrade in the embedding module.
 
 **The process panics with `crypto/sha1: use of SHA-1 is not allowed` under
@@ -429,7 +475,10 @@ revocation `Mode: "crl"` and it is never computed. See
 [Choose a FIPS mode](#task-choose-a-fips-mode).
 
 **`inbound frame header rejected` with an unsupported version, or decode
-errors between nodes.** The two binaries were built from different commits.
-Until the first production release, formats are pinned at version 1 and changed
-in place, so builds from different commits may disagree on layout while both
-stamp 1. Rebuild every node from one commit.
+errors between nodes.** The two binaries do not read each other's wire format.
+Each build accepts its own wire version and the previous one; a release that
+changes a layout moves the version, so an unsupported version means the two
+releases are too far apart. A decode error under a matching version means a node
+runs an unreleased build: two such builds can differ in layout and stamp the
+same version. Run one release on every node; see
+[format versioning](../compatibility/architecture.md#format-versioning).

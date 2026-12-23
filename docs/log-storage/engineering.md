@@ -1,7 +1,7 @@
 # Log Storage — Engineering Contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/logdb`, `pkg/logdb/waldb`,
-> `pkg/logdb/memdb` · Last verified: 2026-11-12
+> `pkg/logdb/memdb` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 Import paths:
@@ -28,7 +28,10 @@ both held to it by `pkg/logdb/conformance_test.go`.
   the caller's `Entry.Cmd` arrays. An `Update` whose first entry is at or below
   the node's compaction floor fails the whole batch with
   `*EntriesBelowCompactionFloorError` (`ErrEntriesBelowCompactionFloor`), before
-  anything is written. A snapshot in an `Update` is persisted exactly as
+  anything is written. So does a hard state that goes back: a lower term than
+  the stored one, or another vote in the same term once a vote is set. The error
+  text starts `logdb: hard state goes back` and names the shard, the replica and
+  both states. A lower commit index is allowed. A snapshot in an `Update` is persisted exactly as
   `SaveSnapshot` would persist it when its `Index > 0` and it is newer than the
   stored one; a stale one is ignored. Its index and term are checked against the
   protocol bound first (`Snapshot.CheckBounds`, which returns
@@ -57,7 +60,8 @@ both held to it by `pkg/logdb/conformance_test.go`.
   restarts, and `SaveState` (the whole batch), `SaveSnapshot`, `SaveBootstrap`
   and `RemoveEntriesTo` refuse the node with `ErrReplicaRetired`. The host
   refuses to start or import a retired replica.
-- After `Close`, every method returns `ErrClosed`.
+- After `Close`, every method that returns an error returns `ErrClosed`; `Name`
+  and the `LogMemoryReporter` methods have none to return.
 
 ### Storage-layer types
 
@@ -88,7 +92,8 @@ toward a lease.
 **`Membership`**: `ConfigChangeID`, `MaxWitnesses`,
 `RequireFullReplicaMajority`, `SessionExpiryEntries`, `MaxTotalSessions`,
 `MaxResponsesPerSession` (a response-cache depth, not a session count),
-`MaxSessionsPerOwner` (0 disables it), `Addresses`, `Observers`, `Witnesses`,
+`MaxSessionsPerOwner` (0 disables it), `WireVersion` (the shard's committed
+wire version, 0 when never switched), `Addresses`, `Observers`, `Witnesses`,
 `Removed`, `Identities`, `RemovedIdentities`.
 
 - The witness and session-policy fields are replicated state, not local
@@ -123,12 +128,17 @@ record; a record that cannot state it is not a valid record.
 
 **`Update`**: `ShardID`, `ReplicaID`, `State`, `Entries`, `Snapshot`.
 
+**`LogHold`**: `Index`, `Term`, `Cause`. Stored only by a backend that
+implements `LogHoldStore`; see the [log hold record](#record-layouts).
+
 ### Optional interfaces
 
 The engine finds these by type assertion; semantics and the fail-safe table are
 in [api.md](api.md#optional-interfaces). `waldb.DB` implements
-`AtRestProtectedLogDB`, `EpochAwareLogDB` and `PerBarrierEpochAwareLogDB`.
-`memdb.MemDB` implements `AtRestProtectedLogDB` and reports `AtRestNonDurable`.
+`AtRestProtectedLogDB`, `EpochAwareLogDB`, `PerBarrierEpochAwareLogDB`,
+`LogHoldStore` and `LogMemoryReporter`. `memdb.MemDB` implements
+`AtRestProtectedLogDB` (reporting `AtRestNonDurable`), `LogHoldStore` and
+`LogMemoryReporter`.
 
 - `MinLiveEpoch` is what keeps the snapshot pool from purging a DEK that a live
   WAL record still needs; purging it would make the next recovery fail with
@@ -163,7 +173,7 @@ in [api.md](api.md#optional-interfaces). `waldb.DB` implements
 
 ```go
 type LogDBMetrics interface {
-    ObserveWriteLatency(d time.Duration)      // per record write
+    ObserveWriteLatency(d time.Duration)      // per SaveState batch
     ObserveFsyncLatency(d time.Duration)      // per sync
     ObserveCompactionLatency(d time.Duration) // per Compact
     IncWriteBytes(n int64)                    // bytes written
@@ -203,6 +213,7 @@ Every mutator of a `dataMu` field also holds `mu`.
 
 ```
 <dir>/
+  LOCK             exclusive lock while the store is open; never removed
   WALFORMAT        16-byte marker: block size + format version
   RETIRED          retired-replica registry (absent until a replica is removed)
   shard-0/
@@ -214,8 +225,8 @@ Every mutator of a `dataMu` field also holds `mu`.
 ```
 
 Segments are named `%06d.log`, starting at 0. `WALFORMAT.tmp`, `RETIRED.tmp`
-and `COMPACTED.tmp` may appear while a file is being published. None of these names parses as a
-segment, so recovery ignores them.
+and `COMPACTED.tmp` may appear while a file is being published. None of these
+names parses as a segment, so recovery ignores them.
 
 ### The format marker
 
@@ -232,14 +243,14 @@ shift every record off the block grid recovery strides over.
   recovery never reads it, so it is not recorded. It is capped at 4 GiB − 1
   because the generation start is a 32-bit file offset.
 - **`walFormatVersion` is 1** and covers block framing and chunk framing
-  together. It is compared for exact equality before a segment byte is read; any
-  other value is `*WALFormatVersionError` (`ErrWALFormatUnsupportedVersion`).
+  together. It is checked against the closed set `{current, previous}`, which is
+  1 alone today, before a segment byte is read; any other value is
+  `*WALFormatVersionError` (`ErrWALFormatUnsupportedVersion`).
   Without that check, a build with different framing would fail every CRC from
   the first chunk, find an empty clean prefix, and truncate the whole log as a
-  "torn tail". Every format version stays pinned at its current value until the
-  first production release, so a clean marker check does not prove the records match
-  this build: record layouts are policed by the payload-type byte, one layer
-  down.
+  "torn tail". The marker does not cover record layouts, so a clean marker check
+  does not prove the records match this build: the payload-type byte polices
+  those, one layer down.
 - **A directory with no marker** gets one of two outcomes, decided before `Open`
   writes anything. With no segments anywhere, the marker is stamped before the
   first segment exists, and a failure to stamp is fatal. With segments present,
@@ -366,8 +377,7 @@ Rules that keep the proof valid:
 - `DiscardPending` (rollback) does not rewind `DurSeq`: a completed sync is a
   fact about the medium.
 
-The cost is 8 bytes per chunk. Measured, it is within noise on end-to-end
-`SaveState` and adds no allocations.
+The cost is 8 bytes per chunk.
 
 ### The sync mark
 
@@ -414,15 +424,21 @@ Each logical record starts with a one-byte payload type.
 | `0x0c` | unallocated | retired | a policy tail without the committed `WireVersion` |
 | `0x0d` | `payloadTypeState` | current | hard state, 48 bytes |
 | `0x0e` | `payloadTypeSnapshot` | current | snapshot metadata, policy tail with the committed `WireVersion` |
+| `0x0f` | `payloadTypeLogHold` | current | log hold, 40 bytes; all-zero ends the hold |
 
 **The rule for changing a layout.** A record layout is never changed under an
-existing payload type. The new layout takes the next free byte, and the old byte
-is retired: left unallocated and never reused. Replay refuses any byte that is
-not a current type with the standard `ErrUnknownPayloadType`, which is fatal to
-the open. There is no per-layout constant or per-layout error, because every
-stale layout has the same remedy: after an upgrade over a boundary marked wipe,
-the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path). [Replacing the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost)
-is only for one damaged node.
+existing payload type. The new layout takes the next free byte. From
+v1.0.0-rc.2 on, the next release still decodes the old byte, as the
+[compatibility policy](../compatibility/architecture.md#format-versioning)
+requires. Once no release may read it, the old byte is retired: left
+unallocated and never reused. Replay refuses any byte this build does not
+decode with the standard `ErrUnknownPayloadType`, which is fatal to the open.
+There is no per-layout constant or per-layout error, because every retired
+layout has the same remedy: after an upgrade over a boundary marked wipe, the
+[cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path).
+[Replacing the node's replicas under new replica
+IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) is
+only for one damaged node.
 
 The danger with a stale record is not that it fails to parse but that it
 parses. Offsets shift instead of running off the end, so an old record can pass
@@ -461,6 +477,30 @@ header); the two are converted at the storage boundary. See
 [ShardID:8][ReplicaID:8][Term:8][Vote:8][Commit:8][VoteWindow:8]   = 48 bytes
 ```
 
+**Log hold** (`0x0f`), fixed width:
+
+```
+[ShardID:8][ReplicaID:8][Index:8][Term:8][Cause:8]                 = 40 bytes
+```
+
+The last record for a node counts. `Index`, `Term` and `Cause` all zero is the
+ended record, which `ClearLogHold` writes; any other record needs a non-zero
+`Index` and a `Cause` from 1 to 5 (`logdb.LogHoldCause*`). A record breaking
+either rule, or of another length, fails replay with `logdb.ErrInvalidLogHold`:
+a hold dropped at replay would let a replica that lost acknowledged entries vote
+as if it had not. `SaveLogHold` and `ClearLogHold` are standalone writes that
+fdatasync before they return; `ClearLogHold` writes nothing for a node with no
+hold. The segment of a node's latest hold record, an ended one included, is
+pinned like the bootstrap record's, so an older hold cannot become the last one
+replay reads. `RemoveEntriesTo` writes that latest record again when it is not
+in the active segment, before its compaction marker, so the old segment is not
+kept for it alone. `RemoveNodeData` drops the hold, and `ListNodeInfo` lists a
+node that has only a hold. `Reencrypt` copies the hold before anything else of
+the node, and the host counts a hold alone as a restart (through the optional
+`logdb.LogHoldStore`, which `waldb` and `memdb` implement), so it never writes the
+bootstrap entry again over a log the replica lost. The hard state does not
+carry the hold: `0x0d` stays 48 bytes.
+
 **Snapshot metadata** (`0x0e`):
 
 ```
@@ -487,7 +527,7 @@ The membership section:
 ```
 
 - `MembershipVersion` is `membershipSectionVersion` = 1, read against the
-  closed set `{current, previous}` (one member until v1.1); anything else is
+  closed set `{current, previous}` (1 alone today); anything else is
   `ErrUnsupportedMembershipVersion`. See
   [Compatibility](../compatibility/architecture.md#format-versions-are-pinned-until-the-first-production-release).
 - The fixed region is 18 bytes (`membershipFixedSize`), the replicated-policy
@@ -528,8 +568,9 @@ bytes after `DataDir`. `DataDirLen` is bounded at 4096
 ```
 SaveState([]Update)
   refuse if closed or poisoned (ErrClosed, ErrDBPoisoned); DiskMonitor.MaybeCheck
-  lock every touched shard's mu, ascending index
-  validate the whole batch: retired replicas, snapshot bounds, compaction floors
+  lock every touched shard's mu, ascending index; check closed and poisoned again
+  validate the whole batch: retired replicas, snapshot bounds, hard states that
+      go back, compaction floors
   Phase 1, batchMode = true (no fsync):
       flush the open block and capture each shard's checkpoint before its first write
       saveUpdate: entries, then hard state, then snapshot (each only if present)
@@ -562,7 +603,7 @@ O(records). Properties that must hold:
 `SaveState` is atomic per WAL shard, not across shards. A crash after a
 non-fsynced partial write loses only unacknowledged records. Raft tolerates
 that: it re-sends uncommitted entries, each record is independently framed, and
-hard state is idempotent to replay.
+replaying the same hard state twice changes nothing.
 
 ### Per update
 
@@ -601,8 +642,8 @@ and return a `recordLanding` naming the segment and the epoch.
   ciphertext where its AAD does not point. An unbound record may rotate and
   retry.
 - **Inside a batch, no fsync.** Standalone writers (`RemoveEntriesTo`,
-  `SaveSnapshot`, `SaveBootstrap`) run with `batchMode` off and `writeRecord`
-  syncs inline; a failure poisons the DB.
+  `SaveSnapshot`, `SaveBootstrap`, `SaveLogHold`, `ClearLogHold`) run with
+  `batchMode` off and `writeRecord` syncs inline; a failure poisons the DB.
 - **The landing is returned, not applied**, because the record is not durable
   yet. Each caller folds it into the epoch floor at its own commit point, so a
   rolled-back batch contributes nothing. The one exception: when the record was
@@ -730,11 +771,15 @@ needs a segment size with headroom.
 
 `Reencrypt` (`reencrypt.go`) copies a WAL from one barrier to another through
 the public LogDB surface and returns the number of nodes copied.
+`ReencryptSized` is the same, with a callback that also returns the length of
+the re-encrypted snapshot file. Use it whenever the length can change, plaintext
+to sealed or back included: `Reencrypt` records the source's `FileSize`, and a
+file of another length is refused when the shard starts.
 
 1. Open the source with `srcBarrier`, the destination with `dstBarrier`.
 2. Carry the source's retired replicas into the destination in one registry
    write.
-3. Per node: bootstrap, latest snapshot metadata, compaction floor, the live
+3. Per node: log hold, bootstrap, latest snapshot metadata, compaction floor, the live
    entry range in 64 MiB batches (`reencryptBatchBytes`), then hard state.
 
 - **Hard state goes last.** Each step is fsynced and the destination recovers at
@@ -744,16 +789,17 @@ the public LogDB surface and returns the number of nodes copied.
   `WithBarrier` in them. Opening the source with the wrong block size is
   refused by the marker check, and opening the destination with the default
   would produce a directory the node's own configuration rejects.
-- **The source is not opened read-only.** `Open` runs full crash recovery on it,
-  which may repair a torn tail, delete orphaned segments and create an active
-  segment. It never removes a record a normal open would have replayed.
+- **The source is not opened read-only.** `Open` runs full crash recovery on
+  it, which may repair a torn tail and delete orphaned segments. It never
+  removes a record a normal open would have replayed.
 - **Snapshot data files are not WAL records.** They are sealed by the host's
   barrier in the host's frame format. `SnapshotReencryptFunc` is the host's
-  callback, called once per node with a snapshot, returning the destination
-  epoch to record. It may be nil only when no barrier is involved or no node has
-  a snapshot; otherwise `Reencrypt` fails with `ErrSnapshotReencryptRequired`
-  rather than copy metadata pointing at a file the destination cannot decrypt.
-  A node with no snapshot (`logdb.ErrNoSnapshot`) is copied without one.
+  callback (`SnapshotReencryptSizedFunc` for `ReencryptSized`), called once per
+  node with a snapshot, returning the destination epoch to record. It may be
+  nil only when no barrier is involved or no node has a snapshot; otherwise
+  `Reencrypt` fails with `ErrSnapshotReencryptRequired` rather than copy
+  metadata pointing at a file the destination cannot decrypt. A node with no
+  snapshot (`logdb.ErrNoSnapshot`) is copied without one.
 - **`dstDir` must be empty.** The caller verifies the result and swaps the
   directories; a partial run never changes the source's Raft-visible content.
 - **Closing the destination is part of the migration.** Its error is reported
@@ -761,10 +807,10 @@ the public LogDB surface and returns the number of nodes copied.
   swallowed error would report success for an unfinished WAL. The source's close
   error is discarded.
 - Errors are `*ReencryptError` with an `Op` naming the step (`open-source`,
-  `open-dest`, `retire-nodes`, `list-nodes`, `get-bootstrap`, `save-bootstrap`,
-  `get-snapshot`, `snapshot-reencrypt`, `save-snapshot`, `compacted-to`,
-  `remove-entries-to`, `entry-range`, `iterate-entries`, `save-state`,
-  `close-dest`).
+  `open-dest`, `retire-nodes`, `list-nodes`, `get-log-hold`, `save-log-hold`,
+  `get-bootstrap`, `save-bootstrap`, `get-snapshot`, `snapshot-reencrypt`,
+  `save-snapshot`, `compacted-to`, `remove-entries-to`, `entry-range`,
+  `iterate-entries`, `save-state`, `close-dest`).
 
 ## Durability guarantees
 
@@ -790,7 +836,8 @@ carries generation 0, and recovery may truncate anywhere. Tests only.
 3. **An acknowledged byte is written exactly once** (the flush watermark).
 4. **`fileOffset` moves only by whole blocks, after the block is complete on
    disk.**
-5. **An fsync failure is terminal for the DB.** After `poison`, every write
+5. **An fsync failure is terminal for the DB**, and so is a rollback that cannot
+   finish. After `poison`, every write
    returns `ErrDBPoisoned` until the process restarts into recovery.
 6. **Only `ErrNotExist` reads as absence.** Any other error from the `Stat` of a
    shard directory fails the open. Treating `EACCES`, `EIO` or `ENOTDIR` as
@@ -802,17 +849,20 @@ carries generation 0, and recovery may truncate anywhere. Tests only.
 8. **Entries at or below the floor are refused, not clamped.** Storing them would
    truncate the live suffix; clamping would discard entries the caller was told
    were persisted.
+9. **A stored hard state never goes back.** `SaveState` refuses one that does,
+   because storing it could let the replica vote twice in a term.
 
 ## Disk-full detection
 
-`WithDiskMonitorOpts(maxBytes, ...)` installs a `DiskMonitor` when
-`maxBytes > 0`. `SaveState` calls `MaybeCheck` before writing anything; a failed
-segment pre-allocation forces an immediate check. Thresholds are fractions of
+`WithDiskMonitorOpts(maxBytes, ...)` installs a `DiskMonitor` when `maxBytes >
+0`. `SaveState` calls `MaybeCheck` before writing anything; a failed segment
+pre-allocation forces an immediate check. Thresholds are fractions of
 `maxBytes`, not of free space: past `DefaultWarningPercent` (0.85) the warning
 callback fires; past `DefaultFullPercent` (0.95) the full callback fires and
-`SaveState` returns `ErrDiskFull`. A check runs every `DefaultCheckEvery` (100)
-writes. Callbacks fire on transitions only: `WithOnWarning`, `WithOnFull`, and
-`WithOnRecovery` on the way from full back below the threshold.
+`SaveState` returns `ErrDiskFull`. Usage equal to a threshold counts as past
+it. A check runs every `DefaultCheckEvery` (100) writes. Callbacks fire on
+transitions only: `WithOnWarning`, `WithOnFull`, and `WithOnRecovery` on the
+way from full back below the threshold.
 
 - **The probe measures the filesystem, not the WAL directory.** On Linux
   `platformDiskUsage` is `statfs` total minus available, so other tenants of the
@@ -826,9 +876,9 @@ writes. Callbacks fire on transitions only: `WithOnWarning`, `WithOnFull`, and
 
 - **Once full, every call re-checks** until usage drops below the threshold.
   Followers' replication writes reach the monitor only through `SaveState` (the
-  host's disk-full flag gates client `Propose` and `ReadIndex`), so sampling in
-  the full state would admit writes until `fdatasync` hit ENOSPC and poisoned
-  the DB.
+  host's own gate, at 90% of `maxBytes`, refuses only proposals and snapshot
+  imports, never reads), so sampling in the full state would admit writes until
+  `fdatasync` hit ENOSPC and poisoned the DB.
 - **If the usage query fails**, the monitor logs at `DEBUG` and does not block.
   That is fail-open on the monitor only: an unreadable `statfs` is not evidence
   of a full disk, and a real ENOSPC still surfaces from the write or the sync.
@@ -856,8 +906,8 @@ pruning, which would read as a gap.
   just written;
 - not referenced by any entry index or by any node's meta-record pin.
 
-**Meta-record pins.** State, snapshot, bootstrap and compaction records are not
-in any entry index, so a segment whose entries were all compacted can still hold
+**Meta-record pins.** State, snapshot, bootstrap, compaction and log-hold records
+are not in any entry index, so a segment whose entries were all compacted can still hold
 the only copy of one. Losing a compaction marker, for example, resets the floor
 on the next recovery. Each shard therefore keeps, per node, the segment holding
 the latest record of each kind, with an explicit presence flag because segment 0
@@ -874,7 +924,9 @@ the segments actually on disk (never from the intended live set, since
 collection deletes one file at a time and can stop partway). The engine purges
 DEKs below that floor. Raising it on an unlink that a crash could undo would let
 the DEK go while the segment reappears, and the next restart would fail with
-`*WALDecryptError`. Deferring the raise is always safe.
+`*WALDecryptError`. Deferring the raise is always safe. A record that is sealed
+but not yet counted in the floor holds its epoch in the barrier, so a purge in
+between cannot take its DEK.
 
 ### RemoveNodeData and retirement
 
@@ -904,9 +956,10 @@ segment can be collected.
 ```
 Open(dir)
   validateOpenOptions
-  readWALFormat: block size and version must match           <- before any segment
-  resolveBarrierContextBinding                                <- before any shard
   createWALRoot: MkdirAll, fsync the created ancestor chain
+  take LOCK; held elsewhere -> fsutil.ErrDirLocked            <- before any read
+  readWALFormat: version and block size must match            <- before any segment
+  resolveBarrierContextBinding                                <- before any shard
   establishWALFormat when no marker exists
   loadRetiredRegistry
   for each shard 0..15: openWALShard
@@ -914,19 +967,21 @@ Open(dir)
         exists       -> recover()
         ErrNotExist  -> lazy; nothing created
         other error  -> fail the open
+  write and fsync each hard state that replay merged
   purgeRetired
 ```
 
 `recover()`:
 
-1. lists `%06d.log` files, sorts them, and advances `nextSegmentID` past every
+1. reads the shard's `COMPACTED` floors.
+2. lists `%06d.log` files, sorts them, and advances `nextSegmentID` past every
    one observed, before replay. An orphan that could not be deleted can then
-   never be ordered after a freshly written segment, where its stale hard state
+   never be ordered after a freshly written segment, where its stale records
    would win.
-2. replays each segment in order; on damage, classifies it (below) and either
+3. replays each segment in order; on damage, classifies it (below) and either
    repairs and stops or fails.
-3. fdatasyncs the highest surviving segment (see [the sync mark](#the-sync-mark)).
-4. reconciles compaction floors (below).
+4. fdatasyncs the highest surviving segment (see [the sync mark](#the-sync-mark)).
+5. reconciles compaction floors (below).
 
 `recover()` takes no locks: the shard is not reachable by any caller yet. After
 recovery, a shard that had segments gets a fresh active segment. If `Open` fails,
@@ -955,15 +1010,23 @@ configured, then dispatched by payload type:
 
 - entries go into the index and entry map; a batch that starts at an existing
   index is a leader overwrite, and the superseded suffix is removed from both;
-- state, snapshot and bootstrap records replace earlier ones, last writer wins;
-- compaction markers prune the index and entry map;
+- hard-state records merge: the highest term wins, and in that term the last
+  record that names a vote; the commit index and vote window are the last
+  record's. When the result differs from the last record, which only a log
+  holding a state that went back produces, `Open` writes the merged state as a
+  new record, fdatasyncs it and logs a `WARN`;
+- snapshot, bootstrap and log-hold records replace earlier ones, last writer
+  wins; an all-zero log hold ends the hold;
+- compaction markers prune the index and entry map; a marker below the current
+  floor changes nothing;
 - every record re-establishes its segment pin and epoch-floor contribution.
 
-**No replay failure is skipped.** A record that passed its CRC and fails to
+**No replay failure is skipped.** The one record passed over, with a `WARN`, is an
+empty one, which carries nothing. A record that passed its CRC and fails to
 decode is corruption the CRC did not explain. Skipping it while later records
 replay would leave a silent hole: a dropped entry batch is a Log Matching
-violation; a dropped state record lets an older one win and regresses term and
-vote (a double vote); a dropped snapshot record boots the node with empty
+violation; a dropped state record brings back an older term and vote (a double
+vote); a dropped snapshot record boots the node with empty
 membership.
 
 ### Classifying damage
@@ -1026,7 +1089,7 @@ boot, where the discard would delete every segment written since.
 |---|---|---|
 | `ErrWALGeometryMismatch` (`*WALGeometryMismatchError`) | configured `BlockSize` differs from the marker | restore the original `BlockSize`; the error names both |
 | `ErrWALFormatMalformed` | the marker has non-zero bytes that are not this format | investigate the file. An empty or all-zero marker is read as absent. |
-| `ErrWALFormatUnsupportedVersion` (`*WALFormatVersionError`) | the marker records another format version | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost). See the `WALFORMAT` section of [Compatibility](../compatibility/engineering.md#4-walformat-marker). |
+| `ErrWALFormatUnsupportedVersion` (`*WALFormatVersionError`) | the marker records a format version this build does not read | after a downgrade, start the newer build again; otherwise [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost). See the `WALFORMAT` section of [Compatibility](../compatibility/engineering.md#4-walformat-marker). |
 | `ErrWALFormatMissing` | segments exist but no marker | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrRetiredRegistryMalformed` | `RETIRED` does not parse | investigate; opening without it would readmit retired replicas |
 | `ErrCompactionFloorsMalformed` | a shard directory's `COMPACTED` does not parse | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost); opening without it could report compacted entries as a log gap |
@@ -1036,18 +1099,20 @@ boot, where the discard would delete every segment written since.
 | `ErrRecordSequenceRegression` | a generation lower than the clean prefix's | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost), or authorize `waldb.Repair`; treat the device as suspect |
 | `*SegmentReadError` in `*RecoveryError` | an I/O error during the scan | hardware fault; [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `*WALDecryptError` | a record failed authentication | wrong barrier, wrong epoch, or tampering. Never retried without the context. |
+| `fsutil.ErrDirLocked` | another open store, in this process or another, holds `LOCK` | stop the other process; never delete the lock file |
+| `logdb.ErrInvalidLogHold` | a log-hold record has another length, a zero `Index`, or an unknown `Cause` | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrBarrierContextUnresolved` | the barrier is sealed at `Open` | unseal it before opening |
 | `ErrBarrierContextBindingUnreportable` | the barrier lacks `ContextBindingResolved()` | add the method to the out-of-tree barrier; see [Compatibility](../compatibility/api.md#interface-requirements-for-embedders) |
 | `ErrBarrierContextUnsupported` | the barrier cannot bind caller context | use a context-capable barrier; there is no epoch-only fallback |
-| `ErrUnknownPayloadType` | a record's payload type is retired or unknown | most often a keyed WAL opened without its barrier: supply it. Otherwise the directory holds a stale layout: after an upgrade over a boundary marked wipe, take the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path); [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) only for one damaged node. |
-| `ErrUnsupportedMembershipVersion` | a snapshot record's membership version is not 1 | build skew; after an upgrade over a boundary marked wipe, the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path); [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) only for one damaged node |
+| `ErrUnknownPayloadType` | a record's payload type is retired or unknown | most often a keyed WAL opened without its barrier: supply it. After a downgrade, start the newer build again. Otherwise the directory holds a stale layout: after an upgrade over a boundary marked wipe, take the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path); [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) only for one damaged node. |
+| `ErrUnsupportedMembershipVersion` | a snapshot record's membership version is not one this build reads | build skew; after an upgrade over a boundary marked wipe, the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path); [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) only for one damaged node |
 | `ErrUnsupportedSnapshotCompression` | a snapshot record names an unknown compression | build skew; after an upgrade over a boundary marked wipe, the [cold upgrade of the whole cluster](../compatibility/user.md#upgrade-path); [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) only for one damaged node |
 
 These surface from `Open`. Three fail a running DB instead:
 
 | Error | Raised when | Recovery |
 |---|---|---|
-| `ErrDBPoisoned` | an `fdatasync`, or the directory fsync after publishing a retirement, failed | restart the process into recovery; there is no in-process reset |
+| `ErrDBPoisoned` | an `fdatasync` (a batch, a standalone write or the closing sync of a rotated segment), the directory fsync after publishing a retirement, or the rollback of a failed write failed | restart the process into recovery; there is no in-process reset |
 | `ErrBarrierContextBindingChanged` | a shard latched "cannot bind" and the barrier now reports it can | the barrier was resealed under another strategy; restart the node |
 | `ErrLandingSegmentOverflow` | a sealed record no longer fits the segment its AAD names | unreachable with the software barrier; give a delegated encryptor more segment headroom |
 
@@ -1097,6 +1162,8 @@ Guards, each of which refuses instead of proceeding:
 - `TruncateAt` must equal the clean end the scan computes
   (`*RepairOffsetMismatchError`, `ErrRepairOffsetMismatch`, reporting both). An
   operator confirms the offset; they cannot choose one.
+- `Repair` takes the directory's `LOCK`, so it is refused (`fsutil.ErrDirLocked`)
+  while a store has the directory open.
 - A segment that is not corrupt is refused (`ErrRepairNoCorruption`), so a stale
   or copied error cannot truncate a healthy segment.
 - A shard index outside `[0, 16)` is refused (`ErrRepairShardOutOfRange`).
@@ -1171,7 +1238,7 @@ filesystem call. `osFS` is the production implementation; `osFile.Sync` is
 | `make test-waldb`, `make test-logdb` | unit and conformance tests, including crash simulation on an in-process crash filesystem (`crashfs_test.go`, `crash_durability_test.go`), durability generations (`durability_seq_test.go`), torn blocks and holes, mid-segment corruption, repair, retirement (`retired_test.go`, `node_retired_test.go`), poisoning, rollback under concurrency, aliasing and gap hardening |
 | `make ci-errfs` | `test/errfs`: an `FS` that injects I/O errors into a real filesystem, exercising every error path through the public API |
 | `make fuzz-waldb` | fuzzing of the chunk, entry, state and bootstrap codecs, the address and removed maps, and segment replay |
-| `make bench-waldb` | write, fsync and compaction benchmarks; the hot path is benchmarked on any change |
+| `make bench-waldb` | write, sync, compaction and read benchmarks |
 
 `pkg/logdb/conformance_test.go` runs the same contract suite against
 `memdb.MemDB` and `waldb.DB`.
@@ -1191,6 +1258,7 @@ Logging uses `log/slog` with the caller's handler:
 | ERROR | `fdatasync` failure poisoning the DB | the store has stopped accepting writes |
 | ERROR | corruption under acknowledged data | the open is refused; see [Recovering from a refusal](#recovering-from-a-refusal) |
 | ERROR | a gap on the read path | a hole in the stored log; the read fails |
+| WARN | `replay merged a hard state that went back; writing the merged state` | the log held a hard state older than one before it |
 | WARN | compaction floor re-derived at recovery | a compaction marker was lost |
 | WARN | directory sync failed after garbage collection | deletions not yet durable; the epoch floor was not raised |
 | WARN | a barrier that cannot bind context | records are encrypted without positional binding |
@@ -1213,6 +1281,8 @@ the latency histograms cover the same ground per batch.
 | `pkg/logdb/errors.go` | `logdb` sentinels, `EntriesBelowCompactionFloorError` |
 | `pkg/logdb/reader.go` | `LogReader` |
 | `pkg/logdb/memdb/memdb.go` | the in-memory implementation |
+| `pkg/logdb/internal/hardstate/hardstate.go` | the rule that a stored hard state never goes back, and the merge replay uses |
+| `pkg/logdb/internal/logmem/logmem.go` | the count of entry bytes held in memory |
 | `pkg/logdb/waldb/db.go` | `DB`, sharding, `SaveState`, reads, replay, record layouts, recovery errors |
 | `pkg/logdb/waldb/segment.go` | segment I/O, blocks, `Sync`, sync mark, `ReadAll` and its damage classifier |
 | `pkg/logdb/waldb/record.go` | chunk encoding, chunk types, durability sequence, positional context-AAD |
@@ -1238,8 +1308,8 @@ the latency histograms cover the same ground per batch.
   `proto.Membership`, which are separate layouts from the ones stored here
 - [Seal barrier](../seal-barrier/architecture.md): epoch DEKs and sealing
   strategies behind `WALBarrier`
-- [Compatibility](../compatibility/architecture.md): the pinned-at-1 policy and the version
-  discriminators that exist
+- [Compatibility](../compatibility/architecture.md): the format policy and the
+  version discriminators that exist
 - [Multi-group host](../multi-group-host/engineering.md): the commit worker's
   group commit, `Peer.Commit`, and the in-memory log buffer that sit above this
   layer

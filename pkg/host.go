@@ -222,6 +222,11 @@ type hostOptions struct {
 	// wireSwitchFault, when set, is consulted before each wire-version switch
 	// proposal and refuses it with the error it returns. Only tests set it.
 	wireSwitchFault func() error
+	// peerVerifier is the transport's peer-verification hook; nil runs no
+	// exchange. Set only by WithPeerVerifier, which also sets
+	// peerVerifierSet so NewHost can refuse WithPeerVerifier(nil).
+	peerVerifier    transport.PeerVerifier
+	peerVerifierSet bool
 }
 
 // HostOption configures optional Host dependencies.
@@ -390,6 +395,29 @@ func WithoutTransport() HostOption {
 func withWireWindow(w transport.WireWindow) HostOption {
 	return func(o *hostOptions) {
 		o.wire = w
+	}
+}
+
+// WithPeerVerifier sets the host's one peer-verification hook. On every
+// transport connection, in both directions, after the TLS 1.3 handshake and
+// before any Raft message is accepted, each end sends the proof v.Prove made
+// over the connection's TLS exporter value for its direction and passes the
+// proof it received, with the peer's verified certificate chain and the same
+// value, to v.Verify. A peer whose proof is missing, refused or made for
+// another connection is refused with a *PeerVerificationError and none of its
+// Raft messages is processed; EventListener.OnPeerVerificationFailed reports
+// it. The transport treats the proof as bytes: it names no algorithm.
+//
+// The hook is set once and is never changed while the host runs. Without
+// this option no proof is sent or expected. A host with a hook and a host
+// without one refuse each other, so a running cluster is converted with every
+// node at once, not by rolling restart (docs/quic-transport/user.md, "Peer
+// verification"). NewHost refuses a nil v (ErrNilPeerVerifier) and the
+// option on a host without a transport (ErrPeerVerifierWithoutTransport).
+func WithPeerVerifier(v PeerVerifier) HostOption {
+	return func(o *hostOptions) {
+		o.peerVerifier = v
+		o.peerVerifierSet = true
 	}
 }
 
@@ -2892,12 +2920,12 @@ func (c *hostEngineCallback) OnSnapshotCompleted(shardID uint64, index uint64, o
 		// InstallSnapshot alone has no entry past the snapshot, so
 		// OnApplied never fires and a read confirmed at or below index
 		// (SyncGetShardMembership's fence) would wait to its deadline.
-		// The engine does not apply entries while it recovers a
-		// snapshot, so the check and the store do not race OnApplied;
-		// an older snapshot never lowers the applied index.
-		if index > ns.lastApplied.Load() {
-			c.completeAppliedReads(ns, shardID, index)
-		}
+		// The snapshot pool wakes the step worker before this callback,
+		// so OnApplied may already be advancing past index: the
+		// comparison and the store share pendingReadsMu (the raise in
+		// completeAppliedReads), and neither an older snapshot nor a
+		// racing apply above this one is ever overwritten by it.
+		c.completeAppliedReads(ns, shardID, index)
 	}
 
 	// Fire event listener callbacks — dispatched, never inline: see
@@ -4128,6 +4156,19 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	// mTLS check, which is exactly backwards.
 	transportDisabled := options.disableTransport || cfg.TransportConfig.TransportDisabled
 
+	// A peer-verification hook is a security decision the caller states: a
+	// nil one would silently run no exchange, and one on a host without a
+	// transport would check nothing. Both are refused before anything
+	// touches the disk.
+	if options.peerVerifierSet {
+		switch {
+		case options.peerVerifier == nil:
+			return nil, ErrNilPeerVerifier
+		case transportDisabled:
+			return nil, ErrPeerVerifierWithoutTransport
+		}
+	}
+
 	cfg.SetDefaults()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -4301,6 +4342,7 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	if !transportDisabled {
 		trCfg := buildTransportConfig(cfg)
 		trCfg.Wire = wire
+		trCfg.PeerVerifier = options.peerVerifier
 		// Wire transport metrics when a MetricsCollector is provided. The
 		// transport's internal TransportMetrics interface matches the
 		// public MetricsCollector's TransportMetrics methods.
@@ -13610,6 +13652,7 @@ func buildTransportConfig(hc config.HostConfig) transport.Config {
 		MaxSnapshotReceiveMemory:  tc.MaxSnapshotReceiveMemory,
 		MaxMessageReceiveMemory:   tc.MaxMessageReceiveMemory,
 		SendBatchMaxSize:          tc.SendBatchMaxSize,
+		MaxSendQueueBytes:         hc.MaxSendQueueSize,
 		MaxDecompressedSize:       tc.MaxDecompressedSize,
 		MaxIncomingConnections:    tc.MaxIncomingConnections,
 		MaxConnectionsPerIP:       tc.MaxConnectionsPerIP,
@@ -13941,7 +13984,27 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 		}
 	}
 
-	return persisted, nil
+	// Step 4: a log hold alone is a restart. A replica whose log, state and
+	// snapshot are gone but whose hold survived lost acknowledged entries; it
+	// is not the shard's first start, and the bootstrap entry must not be
+	// written again over the log it lost.
+	held, holdErr := h.logHeld(shardID, replicaID)
+	if holdErr != nil {
+		return false, holdErr
+	}
+
+	return persisted || held, nil
+}
+
+// logHeld reports whether the replica has a log hold. A LogDB that is no
+// logdb.LogHoldStore can hold no hold.
+func (h *Host) logHeld(shardID, replicaID uint64) (bool, error) {
+	holds, ok := h.logdb.(logdb.LogHoldStore)
+	if !ok {
+		return false, nil
+	}
+	_, held, err := holds.GetLogHold(shardID, replicaID)
+	return held, err
 }
 
 // logdbMembershipToProto converts a logdb.Membership to a proto.Membership.

@@ -307,8 +307,9 @@ type SealedRootKey struct {
 	// It exists because the wrapping AEAD covers only Ciphertext — its AAD is
 	// the constant strategy name — so every other field is plaintext beside it
 	// and bound to nothing. The epoch is the field that matters: rewriting it
-	// downward resurrects an already-spent DEK with a freshly zeroed invocation
-	// counter and an empty nonce tracker, giving two independent random-nonce
+	// downward makes Unseal (default counter) rotate to the next epoch, whose DEK is re-derived
+	// from the same root key and salt — a key already used — counted again from
+	// zero with an empty nonce tracker, giving two independent random-nonce
 	// sequences under one key.
 	//
 	// Stamped by Initialize, Rotate and PurgeEpochsBefore (every operation that

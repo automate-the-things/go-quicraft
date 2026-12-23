@@ -1,72 +1,89 @@
 # go-quicraft roadmap
 
-> **Status: REFERENCE** · Owner: Software Department · Last verified: 2026-11-12
-> Per handbook `software/conventions/roadmap.md`: the Software Department refreshes it; the project agent proposes changes by PR.
+> **Status: REFERENCE** · Scope: the order in which the SPEC features are built · Last verified: 2026-11-12
 
 Every line names the [SPEC](docs/SPEC.md) feature it belongs to. The features
 across Complete, Now, Next, Later and Future are exactly the SPEC feature table.
+The SPEC states the requirements; this file states only the order.
 
 ## Mission
 
-The Raft library of the one-product stack: multi-group Raft consensus over QUIC. Raft primitives only, plus the `Barrier`/`SealingStrategy` interfaces, `EpochBarrier`, the Shamir GF(256) primitive and the `none` and `passphrase` strategies (handbook `docs/00` L1). It embeds go-enclave as a library and passes its types through unchanged. go-qrdb embeds it as the one consensus engine of a deployment and re-exports it. go-quicraft holds no datastore, tenant model or client of its own ([SPEC](docs/SPEC.md) Purpose, Boundaries).
-
+go-quicraft is the Raft library of the stack: multi-group Raft consensus over
+QUIC, with the `Barrier` and `SealingStrategy` interfaces, `EpochBarrier`, the
+Shamir GF(256) primitive and the `none` and `passphrase` strategies. It embeds
+go-enclave as a library and passes its types through unchanged. go-qrdb embeds
+it as the one consensus engine of a deployment. It holds no datastore, tenant
+model or client of its own ([SPEC](docs/SPEC.md#boundaries)).
 
 ## Milestones
 
-- [`v1.0.0 release candidate`](../../milestone/4): open; the final release candidate before v1.0.0, five planned rows ([#1459](../../issues/1459), [#1463](../../issues/1463), [#1464](../../issues/1464), [#1465](../../issues/1465), [#1466](../../issues/1466)).
-- `v1.0.0 bar`: the one open milestone; 1 open ([#427](../../issues/427), which waits on a go-enclave public release), 31 closed.
-- [`Dev complete`](../../milestone/11): closed.
-- [`Working fundamentally`](../../milestone/26): closed.
+- [`v1.0.0 release candidate`](../../milestone/4): open, the current milestone.
+  Three of its seven rows are shipped. What must be true for the candidate, and
+  the evidence: [release/engineering.md](docs/release/engineering.md).
+- `v1.0.0 bar`: waits on a public release of go-enclave and on
+  go-trusted-platform ([SPEC](docs/SPEC.md#release-criteria)).
+- `Dev complete` and `Working fundamentally`: closed.
 
 ## Complete
 
-- **multi-group-host** — multi-group Raft with per-shard configuration — [0.1.0-alpha](CHANGELOG.md), [#259](../../issues/259) ([#260](../../pulls/260)) — done
-- **raft-consensus** — election, replication, PreVote, CheckQuorum, leadership transfer; step/commit/apply workers — [0.1.0-alpha](CHANGELOG.md) — done
-- **lease-read** — ReadIndex and LeaseRead — [0.1.0-alpha](CHANGELOG.md), [#299](../../issues/299) — done
-- **membership-changes** — membership changes; identity-bound members in 0.3.0-alpha — [0.1.0-alpha](CHANGELOG.md), [0.3.0-alpha](../../releases/tag/v0.3.0-alpha) — done
-- **quic-transport** — QUIC-only transport with mTLS — [0.1.0-alpha](CHANGELOG.md), [#252](../../issues/252) ([#253](../../pulls/253)) — done
-- **0-rtt-policy** — 0-RTT default off; early-data frames and snapshots refused on receive — [0.13.1-alpha](../../releases/tag/v0.13.1-alpha) — done
-- **fips-builds** — `-tags fips` at rest (0.7.0-alpha); QUIC transport inside the approved-only gate (0.11.0-alpha) — [0.7.0-alpha](../../releases/tag/v0.7.0-alpha), [0.11.0-alpha](../../releases/tag/v0.11.0-alpha) — done
+- **multi-group-host** — many Raft shards in one process, each with its own configuration — [0.1.0-alpha](CHANGELOG.md) — done
+- **raft-consensus** — election, replication, PreVote, CheckQuorum, leadership transfer; step, commit and apply workers — [0.1.0-alpha](CHANGELOG.md) — done
+- **lease-read** — linearizable reads without a heartbeat round while a lease is valid — [0.1.0-alpha](CHANGELOG.md) — done
+- **read-index-readiness** — a ReadIndex read a new leader cannot serve yet returns `ErrReadIndexNotReady` instead of waiting — [CHANGELOG](CHANGELOG.md) — done
+- **heartbeat-under-fsync** — a follower answers a Heartbeat during an in-flight WAL fsync when its hard state and log are unchanged — [0.24.0-alpha](../../releases/tag/v0.24.0-alpha) — done
+- **membership-changes** — replicas, observers and witnesses; identity-bound members since 0.3.0-alpha — [0.1.0-alpha](CHANGELOG.md), [0.3.0-alpha](../../releases/tag/v0.3.0-alpha) — done
+- **campaign-config-current** — a replica never campaigns with a voting set older than the membership changes its log proves committed — [#1459](../../issues/1459) — done
+- **quic-transport** — QUIC-only transport with mutual TLS — [0.1.0-alpha](CHANGELOG.md) — done
+- **0-rtt-policy** — 0-RTT off by default; early-data frames and snapshots refused on receive — [0.13.1-alpha](../../releases/tag/v0.13.1-alpha) — done
+- **peer-verification-hook** — a host-supplied hook proves and checks every transport peer over the TLS exporter before any Raft message is accepted — [#1712](../../issues/1712) — done
+- **fips-builds** — `-tags fips` at rest, and the QUIC transport inside the approved-only gate — [0.7.0-alpha](../../releases/tag/v0.7.0-alpha), [0.11.0-alpha](../../releases/tag/v0.11.0-alpha) — done
+- **pq-key-exchange** — the handshake offers a post-quantum hybrid group first, in both builds — [0.24.0-alpha](../../releases/tag/v0.24.0-alpha) — done
 - **wire-protocol** — fixed-layout binary wire format — [0.1.0-alpha](CHANGELOG.md) — done
-- **log-storage** — 16-shard WAL, compaction, crash recovery — [0.1.0-alpha](CHANGELOG.md), [#268](../../issues/268) ([#271](../../pulls/271)) — done
-- **snapshots** — snapshots — [0.1.0-alpha](CHANGELOG.md) — done
-- **state-machines** — three state machine interfaces, RSM adapter, in-memory KV; Working fundamentally C5 (#280 fixed) — [0.1.0-alpha](CHANGELOG.md), [#280](../../issues/280) ([#295](../../pulls/295)) — done
-- **client-sessions** — client sessions for at-most-once delivery — [0.1.0-alpha](CHANGELOG.md) — done
-- **write-batching** — `pkg/batch`, `pkg/writemode` — [#268](../../issues/268) ([#271](../../pulls/271)) — done
-- **execute-on-leader** — `Host.ExecuteOnLeader` — [0.21.0-rc.1](../../releases/tag/v0.21.0-rc.1), [#257](../../issues/257) ([#261](../../pulls/261)) — done
-- **seal-barrier** — at-rest encryption, epoch rotation; Working fundamentally C4: sealed proposals return `ErrBarrierSealed` — [0.1.0-alpha](CHANGELOG.md), [#284](../../issues/284) ([#297](../../pulls/297)), [#296](../../issues/296), [0.21.0-rc.2](../../releases/tag/v0.21.0-rc.2) — done
-- **shamir-primitive** — Shamir `Combine`; share values in protected memory in 0.7.0-alpha — [0.4.0-alpha](../../releases/tag/v0.4.0-alpha), [0.7.0-alpha](../../releases/tag/v0.7.0-alpha) — done
-- **memory-enclave** — locked memory provided by go-enclave; `pkg/enclave` deleted — [0.11.0-alpha](../../releases/tag/v0.11.0-alpha) — done
-- **observability** — Prometheus metrics — [0.1.0-alpha](CHANGELOG.md), [#277](../../issues/277) ([#295](../../pulls/295), [#301](../../pulls/301)), [#279](../../issues/279) ([#295](../../pulls/295)) — done
-- **compatibility** — re-verified — [#274](../../issues/274) ([#287](../../pulls/287)) — done
-- **contrib-dragonboat** — `contrib/dragonboat` builds standalone — [0.2.0-alpha](CHANGELOG.md) — done
-- **testing** — Porcupine linearizability suite; Working fundamentally C3 (#275 fixed); C1: the PR tier is green on main; C2: the full tier is green on the same SHA; C6: the nightly dependency-freshness check (`make deps-check`) is green; `TestLinearizability_3Node_LeaderFailover` and its soak pass reliably ([#320](../../pulls/320), [#322](../../pulls/322), [#347](../../pulls/347)) — [0.1.0-alpha](CHANGELOG.md), [#275](../../issues/275) ([#295](../../pulls/295)), [#251](../../issues/251) ([#254](../../pulls/254)), [milestone](../../milestone/26), [#309](../../issues/309) — done
-- **release** — public-releasability gate; Working fundamentally C7: v0.21.0-rc.2 is cut and go-qrdb adopts it; spec-review scrub of every `docs/<feature>/` for the release candidate — [0.16.0-alpha](../../releases/tag/v0.16.0-alpha), [#262](../../issues/262), [#269](../../issues/269) ([#270](../../pulls/270)), [#250](../../issues/250) ([#256](../../pulls/256)), [#282](../../issues/282) ([#287](../../pulls/287)), [0.21.0-rc.2](../../releases/tag/v0.21.0-rc.2), [#283](../../issues/283) — done
-- **read-index-readiness** — a ReadIndex read a new leader cannot serve yet returns `ErrReadIndexNotReady` instead of waiting, on the leader and on a follower that forwarded it — [go-qrdb#668](../../../go-qrdb/issues/668) — done
-- **shard-pause** — `Host.PauseShard`/`ResumeShard`: a paused shard accepts no proposals, reads or applies, keeps its state and resumes after unseal, so go-qrdb can seal a node at runtime without the shard failing — [0.22.0-alpha](../../releases/tag/v0.22.0-alpha) — done
-- **heartbeat-under-fsync** — a follower answers a leader's Heartbeat during an in-flight WAL fsync when the step left its hard state and log unchanged, so CheckQuorum does not depose a leader through a bounded fsync stall; a HeartbeatResp never acknowledges a non-durable index — [0.24.0-alpha](../../releases/tag/v0.24.0-alpha), [#390](../../issues/390) — done
-- **pq-key-exchange** — the handshake offers a post-quantum hybrid first: X25519MLKEM768 then SecP256r1MLKEM768 in the non-FIPS build, SecP256r1MLKEM768 in the FIPS build (the fips140 module accepts it under `only`); P-256 stays the shared classical group (owner ruling 2026-10-17, queue 49 option A) — [0.24.0-alpha](../../releases/tag/v0.24.0-alpha), [#412](../../issues/412) — done
-- **v1.0.0-hardening** — the v1.0.0 hardening work as one row and one PR: review fixes on the multi-group host and on the Dragonboat compatibility layer (owner approved 2026-11-30) — [#1150](../../issues/1150) — done
+- **log-storage** — 16-shard WAL, compaction, crash recovery — [0.1.0-alpha](CHANGELOG.md) — done
+- **snapshots** — creation, streaming, import, export and re-encryption — [0.1.0-alpha](CHANGELOG.md) — done
+- **state-machines** — three state machine interfaces, the RSM adapter, reference KV backends — [0.1.0-alpha](CHANGELOG.md) — done
+- **client-sessions** — at-most-once proposal delivery — [0.1.0-alpha](CHANGELOG.md) — done
+- **write-batching** — `pkg/batch` and `pkg/writemode` — [CHANGELOG](CHANGELOG.md) — done
+- **execute-on-leader** — `Host.ExecuteOnLeader` — [0.21.0-rc.1](../../releases/tag/v0.21.0-rc.1) — done
+- **seal-barrier** — at-rest encryption, epoch rotation, sealed shards refuse with `ErrBarrierSealed` — [0.1.0-alpha](CHANGELOG.md), [0.21.0-rc.2](../../releases/tag/v0.21.0-rc.2) — done
+- **shard-pause** — `Host.PauseShard` and `Host.ResumeShard`, so an embedder can seal a loaded shard at runtime — [0.22.0-alpha](../../releases/tag/v0.22.0-alpha) — done
+- **shamir-primitive** — the GF(2^8) split/combine primitive; share values in protected memory — [0.4.0-alpha](../../releases/tag/v0.4.0-alpha), [0.7.0-alpha](../../releases/tag/v0.7.0-alpha) — done
+- **memory-enclave** — key material in go-enclave locked memory — [0.11.0-alpha](../../releases/tag/v0.11.0-alpha) — done
+- **observability** — metrics, logging and event notifications — [0.1.0-alpha](CHANGELOG.md) — done
+- **compatibility** — the format-version policy, version discriminators and upgrade notes — [CHANGELOG](CHANGELOG.md) — done
+- **rolling-upgrade-proof** — the two-build upgrade test gates transport, wire-type and version-switch changes and each release candidate — [#1465](../../issues/1465) — done
+- **contrib-dragonboat** — the Dragonboat compatibility layer, in its own module — [0.2.0-alpha](CHANGELOG.md) — done
+- **testing** — the suites, fault injectors, fuzzing, linearizability checks and coverage gates — [0.1.0-alpha](CHANGELOG.md) — done
+- **clusterproof-harness** — three replicas as separate processes, killed at random under load, lose no acknowledged write — [#1301](../../issues/1301) — done
+- **clusterproof-ci** — CI runs that harness on `main` and on the pull requests that touch what it covers — [#1302](../../issues/1302) — done
+- **durable-by-default** — with the defaults a write is acknowledged only after a quorum has fsynced it — [#1303](../../issues/1303) — done
+- **release** — the public-releasability gate, the release recipe and automatic `-alpha` pre-releases — [0.16.0-alpha](../../releases/tag/v0.16.0-alpha), [#1720](../../issues/1720) — done
+- **v1.0.0-hardening** — review fixes on the multi-group host and the Dragonboat compatibility layer — [#1150](../../issues/1150) — done
 
 ## Now
 
-- **maintenance** — standing row (owner ruling 1234): dependency updates and CI configuration land from one row branch; it carries no milestone and gates no release — [#1202](../../issues/1202) — in progress
+The open rows of the `v1.0.0 release candidate` milestone, in order:
 
-No other feature in progress.
+- **lost-log-replica** — a replica that restarts without acknowledged entries never helps elect a leader that lacks committed entries — [#1463](../../issues/1463) — in progress
+- **log-memory-bounds** — a byte limit, on by default, on Raft log and send-queue memory; reaching it refuses proposals with `ErrSystemBusy` — [#1464](../../issues/1464) — in progress
+- **consensus-fault-evidence** — linearizability checked against live replicas under network faults, membership changes, snapshot recovery and transfer — [#1466](../../issues/1466) — in progress
+- **relocate-replica** — a stopped replica continues under another data directory with the same replica ID, identity and membership; it adds a log record type, so it lands before the formats freeze — [#1706](../../issues/1706) — in progress
+
+Also in progress, outside that milestone:
+
+- **maintenance** — standing row: dependency updates and CI configuration; it gates no release — [#1202](../../issues/1202) — in progress
+- **sbom** — a signed CycloneDX SBOM for each released artifact, and a licence check on every pull request — [#1721](../../issues/1721) — in progress
+- **docs-match-main** — the documentation describes what `main` does today — [#1740](../../issues/1740) — in progress
 
 ## Next
 
-The [`v1.0.0 release candidate`](../../milestone/4) rows, in order; code on each starts after its plan is on main and accepted:
+- **member-connection-close** — a host closes one member's live connections without removing it; early data and session resumption are not available between members — [#1734](../../issues/1734) — planned
 
-- **campaign-config-current** — a replica never campaigns with a voting set older than the membership changes its log proves committed — [#1459](../../issues/1459) — planned
-- **lost-log-replica** — a replica that restarts without acknowledged entries never helps elect a leader that lacks committed entries — [#1463](../../issues/1463) — planned
-- **log-memory-bounds** — a byte limit, on by default, on Raft log and send-queue memory; reaching it refuses proposals with `ErrSystemBusy` — [#1464](../../issues/1464) — planned
-- **rolling-upgrade-proof** — the two-build upgrade test gates transport, wire-type and version-switch changes and each release candidate — [#1465](../../issues/1465) — planned
-- **consensus-fault-evidence** — linearizability checked against live replicas under network faults, membership changes, snapshot recovery and transfer — [#1466](../../issues/1466) — planned
+Work on a planned row starts only after its plan is on `main` and accepted.
 
 ## Later
 
-Nothing queued.
+No SPEC feature is later.
 
 ## Future
 
@@ -74,6 +91,6 @@ No SPEC feature is future.
 
 ## Dependencies
 
-- Up: go-enclave v0.11.1-alpha (pinned, the newest tag), which carries the enclave-interface API (go-enclave#138, #201); v1.0.0 needs a go-enclave public release.
-- Down: go-qrdb (direct). Indirect: go-xkms, go-signal, go-quicbaas, go-trusted-platform, go-recountly. Each consumer's `go.mod` is the source of truth for the go-quicraft version it pins; the consumers move faster than this file, so no version is copied here.
-- Standards watch: draft-irtf-cfrg-xchacha pinned at -03 (`AlgXChaCha20Poly1305`) — [pkg/seal](pkg/seal); copy in [docs/references/](docs/references/README.md)
+- Up: go-enclave. [`go.mod`](go.mod) requires v0.13.0-alpha; v1.0.0 needs a public release of it.
+- Down: go-qrdb. Its `go.mod` is the source of truth for the go-quicraft version it uses.
+- Standards watch: draft-irtf-cfrg-xchacha, pinned at -03 (`AlgXChaCha20Poly1305`) — [pkg/seal](pkg/seal); copy in [docs/references/](docs/references/README.md)

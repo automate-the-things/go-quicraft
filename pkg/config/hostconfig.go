@@ -35,6 +35,7 @@ const (
 	DefaultCommitCBufferSize    int           = 64
 	DefaultShutdownTimeout      time.Duration = 30 * time.Second
 	DefaultMaxTotalInMemLogSize uint64        = 0
+	DefaultMaxSendQueueSize     uint64        = 0
 )
 
 // LogFormat specifies the output format for structured logging.
@@ -226,6 +227,13 @@ type EventListener struct {
 	// OnConnectionFailed fires when a connection to a peer fails to
 	// establish or is lost.
 	OnConnectionFailed func(info ConnectionInfo)
+	// OnPeerVerificationFailed fires when the peer-verification exchange
+	// (WithPeerVerifier) refuses a peer on one connection, inbound or
+	// outbound. info.Address is the dialed target, or the remote address of
+	// an accepted connection; info.Err is the *PeerVerificationError. A
+	// refused dial then also fires OnConnectionFailed. A dial skipped because
+	// the same peer was refused within the last second fires neither.
+	OnPeerVerificationFailed func(info ConnectionInfo)
 	// OnSnapshotSendStarted fires when an outbound snapshot transfer starts.
 	OnSnapshotSendStarted func(info SnapshotInfo)
 	// OnSnapshotSent fires when an outbound snapshot transfer completes.
@@ -429,6 +437,15 @@ type HostConfig struct {
 	// NoLimit for no limit.
 	MaxTotalInMemLogSize uint64
 
+	// MaxSendQueueSize is the maximum bytes of Raft messages queued for one
+	// peer. A message that would pass it is dropped (counted as queue_full
+	// in the dropped messages metric) and Raft resends it; a queue holding
+	// nothing always takes one message, however large. Heartbeats have
+	// their own queue and are not counted. Zero selects
+	// DefaultMaxSendQueueSize, which is currently 0 (no limit). Assign
+	// NoLimit for no limit.
+	MaxSendQueueSize uint64
+
 	// AllowZeroDeploymentID permits DeploymentID=0. Intended for
 	// development and testing only.
 	AllowZeroDeploymentID bool
@@ -493,6 +510,9 @@ func (hc *HostConfig) SetDefaults() {
 	}
 	if hc.MaxTotalInMemLogSize == 0 {
 		hc.MaxTotalInMemLogSize = DefaultMaxTotalInMemLogSize
+	}
+	if hc.MaxSendQueueSize == 0 {
+		hc.MaxSendQueueSize = DefaultMaxSendQueueSize
 	}
 	hc.TransportConfig.SetDefaults()
 	hc.LogConfig.SetDefaults()
