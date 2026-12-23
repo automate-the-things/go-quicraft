@@ -1070,18 +1070,25 @@ close that:
 | `minSnapshotReceiveBytesPerSec` | 1024 | Average throughput required past the grace period; far below any real link, it only evicts a peer trickling bytes to hold a slot |
 | `maxConsecutiveZeroLengthFrames` | 8 | A legitimate sender emits none, so a run of them is a peer burning the declared `ChunkCount` |
 
-Every transfer the receiver refuses or discards fires `OnSnapshotRejected`
-exactly once (delivered on the host's listener dispatcher, installed with
+Two drops come before the header is read and are neither reported nor
+counted here: a stream over the per-connection limit (`recv.go`) and a stream
+that finds the listener queue full. Every transfer whose header was read and
+that the receiver refuses or discards fires `OnSnapshotRejected` exactly once
+(delivered on the host's listener dispatcher, installed with
 `SetListenerDispatcher`) and increments `IncSnapshotsRejected` exactly once.
 A refusal routes through `rejectStream` or `rejectSnapshot`, which do both. A
-transfer that ends before every declared chunk arrived does both too, with
-the reason `shutdown` when the transport is stopping, `malformed` when the
-header declared no chunks, and `io_error` otherwise (an early EOF or a failed
-read deadline). A complete transfer the host fails to store (the snapshot
-handler returns an error) is logged and counted as `io_error`, but does not
-fire `OnSnapshotRejected`, which reports only a transfer that did not
-complete; a handler that returns no error (a duplicate or a declined
-snapshot) is not counted. The reason comes from a closed label set (`shutdown`, `concurrency_limit`, `memory_budget`, `liveness`,
+stream read that fails while the transport is stopping (a stop cancels a
+blocked read) counts as `shutdown`, not `io_error`. A transfer that ends
+before every declared chunk arrived does both too, with the reason `shutdown`
+when the transport is stopping, `malformed` when the header declared no
+chunks, and `io_error` otherwise (an early EOF or a failed read deadline). A
+complete transfer whose snapshot handler returns an error (a refused chunk
+set; a refusal for a paused or stopped shard, a sender that is not a member,
+an identity mismatch or a superseded install; or a recovery that could not be
+queued after the snapshot was recorded) is logged and counted as `io_error`,
+but does not fire `OnSnapshotRejected`: that event fires only for a transfer
+that did not complete. A handler that returns no error (a duplicate or a
+declined snapshot) is not counted. The reason comes from a closed label set (`shutdown`, `concurrency_limit`, `memory_budget`, `liveness`,
 `malformed`, `io_error`, `policy`, `unauthorized`, `not_accepting`). The set is
 closed deliberately: the label
 feeds Prometheus, and a per-transfer string would create unbounded child series.

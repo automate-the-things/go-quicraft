@@ -1311,14 +1311,14 @@ func (t *QUICTransport) processSnapshotHeader(inboundConn *quic.Conn, r io.Reade
 
 	var hdrBuf [SnapshotHeaderSize]byte
 	if _, err := io.ReadFull(r, hdrBuf[:]); err != nil {
-		t.snapshotRecv.rejectSnapshotStream(snapshotRejectIO, "header read failed", nil, err)
+		t.snapshotRecv.rejectSnapshotStream(readFailureReason(t.stopC), "header read failed", nil, err)
 		return
 	}
 	// Discard any remaining (forward-compat) header bytes without allocating
 	// the declared size: io.Discard copies through a small internal buffer.
 	if headerLen > SnapshotHeaderSize {
 		if _, err := io.CopyN(io.Discard, r, int64(headerLen-SnapshotHeaderSize)); err != nil {
-			t.snapshotRecv.rejectSnapshotStream(snapshotRejectIO, "forward-compat header discard failed", nil, err)
+			t.snapshotRecv.rejectSnapshotStream(readFailureReason(t.stopC), "forward-compat header discard failed", nil, err)
 			return
 		}
 	}
