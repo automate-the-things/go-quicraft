@@ -154,7 +154,6 @@ func TestNonBatchFsyncFailurePoisonsDB(t *testing.T) {
 	}
 }
 
-
 // failingCreateFS fails the next file creation once armed, so a write that
 // must rotate to a new segment fails before its record reaches any file.
 type failingCreateFS struct {

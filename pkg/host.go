@@ -717,7 +717,6 @@ func isSealedLogWrite(err error) bool {
 	return waldb.IsCleanRefusal(err, ErrBarrierSealed)
 }
 
-
 // importRecordMayBeDurable reports whether a failed SaveSnapshot of an import
 // may still have left its record on disk: the store is poisoned (its fdatasync
 // failed, so neither the record nor a rollback is known durable), or the
