@@ -4437,9 +4437,16 @@ func captureShardCheckpoint(s *walShard, cp *shardCheckpoint) error {
 // A poisoned DB is left alone: after a failed fdatasync neither the record nor
 // a rollback truncation can be proven durable (fsyncgate), so crash recovery —
 // not truncation — is the only sound continuation, exactly as in SaveState's
-// sync phase.
+// sync phase. The write error is then joined with ErrDBPoisoned, as in
+// SaveState, so a caller can tell that the record may be on disk.
 func (db *DB) rollbackStandalone(s *walShard, cp *shardCheckpoint, writeErr error) error {
-	if !cp.valid || db.poisoned.Load() {
+	if db.poisoned.Load() {
+		if errors.Is(writeErr, ErrDBPoisoned) {
+			return writeErr
+		}
+		return errors.Join(ErrDBPoisoned, writeErr)
+	}
+	if !cp.valid {
 		return writeErr
 	}
 	if dErr := rollbackShard(s, cp); dErr != nil {
