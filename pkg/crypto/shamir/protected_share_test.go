@@ -158,7 +158,6 @@ func TestNewProtectedShare_WipesSource(t *testing.T) {
 	}
 }
 
-
 // TestNewProtectedShare_ReadOnlySourceIsLeftAsItWas pins the third ownership
 // outcome. go-enclave refuses a source it cannot write with
 // [enclave.ErrSourceReadOnly] BEFORE it wipes anything, so the value is left as

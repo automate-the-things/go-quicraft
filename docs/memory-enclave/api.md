@@ -40,9 +40,9 @@ func NewMemoryCopy(src []byte) (ByteAccess, error) // copies, FROZEN, src untouc
 
 | | |
 |---|---|
-| Request | `n int`, or `data []byte` (wiped on every return path, failure included) |
+| Request | `n int`, or `data []byte` (wiped on every return path, failure included, except a read-only `data`, which is refused with `ErrSourceReadOnly` and left as it was) |
 | Response | a `ByteAccess` handle to a memory enclave: `mlock`'d, guard-paged, canary-checked, excluded from core dumps. The enclave's type is internal to go-enclave; a failed call returns a nil interface. |
-| Errors | `ErrInvalidSize`, `ErrEmptyEnclave`, and `ErrLockedMemoryUnavailable` when the kernel refuses the lock |
+| Errors | `ErrInvalidSize`, `ErrEmptyEnclave`, `ErrSourceReadOnly` for a `data` this process cannot write (such as a frozen enclave's view inside its `WithBytes`; nothing is allocated or wiped), and `ErrLockedMemoryUnavailable` when the kernel refuses the lock |
 | Permission | none; in-process call |
 
 They return an error because locking pages is a syscall the kernel can decline.
@@ -115,7 +115,7 @@ func NewSealed(ctx context.Context, data []byte) (Sealed, error)
 
 | | |
 |---|---|
-| Request | `ctx`, which bounds the seal and reaches the process sealer's provider; `data []byte`, the raw key material. `data` is wiped on every return path, failure and cancellation included. |
+| Request | `ctx`, which bounds the seal and reaches the process sealer's provider; `data []byte`, the raw key material. `data` is wiped on every return path, failure and cancellation included, except a read-only `data`, which is refused with `ErrSealSourceReadOnly` and left as it was. |
 | Response | `Sealed`, an interface: ciphertext on the ordinary heap, holding no locked pages; a nil interface on failure |
 | Errors | `ErrEmptyEnclave`, `ErrMaterialTooLarge`, `ErrSealFailed`, `ErrLockedMemoryUnavailable`, `ErrSealerWiped`, `ErrSealerDestroyed` (after `Sealer.Destroy` on the process sealer). A context that has ended fails the seal with an error matching both `ErrSealFailed` and `ctx.Err()`. |
 | Permission | none |

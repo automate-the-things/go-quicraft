@@ -59,7 +59,10 @@ type ValidationError      struct{ Field, Reason string }
 type ProtectedMemoryError struct{ Op string; Err error }  // Unwrap() error
 ```
 
-Every locked-memory refusal in this package reports as `*ProtectedMemoryError`.
+Every locked-memory refusal in this package reports as `*ProtectedMemoryError`,
+except a read-only source, which `NewProtectedShare` and `NewProtectedShareWith`
+return as `enclave.ErrSourceReadOnly` itself because go-enclave wipes nothing
+for it.
 It is distinct from `*ValidationError` because the two say different things about
 who owns the caller's buffer afterwards (see `api.md`, "Error vocabulary").
 `SplitError` and `CombineError` cover logic failures, including the
@@ -79,7 +82,8 @@ scheme. No exported surface hands out or consumes share material as a string.
 guard-paged, canary-checked, and wiped by `Destroy`. A share is built from value
 bytes with `NewProtectedShare(index, threshold, total, value)`, which wipes the
 source on success and on `*ProtectedMemoryError` and leaves it untouched on
-`*ValidationError`.
+`*ValidationError` and on `enclave.ErrSourceReadOnly` (a source this process
+cannot write, refused before anything is allocated).
 
 Both protected paths are native, not wrappers. `SplitProtected` reads the
 polynomial coefficients into locked memory and encodes each share value directly
