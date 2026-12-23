@@ -764,7 +764,8 @@ func newRaft(cfg config.Config, logdb LogReader) (*raft, error) {
 }
 
 // checkPersistedBounds refuses recovered state whose term or log position
-// lies at or above proto.MaxTerm / proto.MaxLogIndex. See newRaft.
+// lies at or above persistedCeiling (math.MaxUint64 - 8), not the admission
+// bounds proto.MaxTerm / proto.MaxLogIndex. See newRaft.
 func checkPersistedBounds(logdb LogReader) error {
 	ss := logdb.Snapshot()
 	if ss.Index >= persistedCeiling {
@@ -1865,8 +1866,9 @@ func tickLeader(r *raft) {
 //
 // This is O(1). Scanning the whole unapplied range instead, from becomeLeader on
 // the step worker, does not scale: on a restart processed starts at the
-// snapshot index and Config.SnapshotEntries has no default, so a default
-// deployment never compacts and the range is the ENTIRE log — 200k unapplied
+// snapshot index and the range is every entry since the last snapshot, up to
+// Config.SnapshotEntries (100000 by default) and the ENTIRE log on a
+// deployment that disables snapshots — 200k unapplied
 // 1KB entries would mean ~200MB read synchronously before the first heartbeat
 // could go out, so the election that had just been won would time out again.
 // The bound is maintained incrementally by the log itself
@@ -3589,13 +3591,13 @@ func (r *raft) declineRemote(rm *remote, rejectedIndex, hintIndex, hintTerm uint
 		//
 		// Unclamped, a buggy or malicious follower replies with
 		// Hint: 1<<62 and drives next past the end of the leader's log.
-		// sendAppend's term() lookup then fails forever, and it falls through
-		// to sendSnapshot — which, on a shard that has never compacted,
-		// returns without touching rm.state or rm.next. No message is ever
-		// sent to that peer again, so no rejection can arrive to backtrack it:
-		// the replica removes itself from replication permanently while the
-		// leader still reports it healthy. remote.declineFrom already applies
-		// the identical clamp; this branch was the one that did not.
+		// sendAppend's term() lookup then fails, and it falls through to
+		// sendSnapshot, which on a shard that has never compacted has no
+		// snapshot to send and only resets the peer to probe at match+1
+		// (becomeProbe): the peer recovers, at the cost of a probe round
+		// and a warning per such reply. With the clamp, next stays at or
+		// below the rejected index, which the leader can read. remote.declineFrom
+		// applies the identical clamp.
 		rm.next = min(hintIndex, rejectedIndex)
 	}
 
