@@ -37,9 +37,11 @@
 #         production reader and checks the decoded result: a func TestXxx,
 #         or a subtest it starts with t.Run and a literal name, that starts
 #         no subtest of its own, names the kept file in a string literal (a
-#         comment does not count) and calls a function or method the package
-#         declares outside its tests (scripts/disk-compat-tests.go finds
-#         them). The gate runs those tests on the working tree, which a
+#         comment does not count) and feeds what it names, directly or
+#         through local variables or the shared fixture loader, to a function
+#         or method the package declares outside its tests; another
+#         package's function of the same name does not count
+#         (scripts/disk-compat-tests.go finds them). The gate runs those tests on the working tree, which a
 #         release cuts from HEAD, and each must report its own PASS: a
 #         parent passes when the subtest that decodes the kept bytes skips.
 #   - From v1.0.0-rc.2 on, every kept copy of a fixture at the tag
@@ -344,7 +346,7 @@ retained() {
 
 # read_by_test <fixture> <kept> succeeds when a test of the owning package
 # that starts no subtest, or a subtest it starts under a literal name, names
-# <kept> in a string literal and calls the package's reader
+# <kept> in a string literal and feeds it to the package's reader
 # (scripts/disk-compat-tests.go), and every such test reports its own PASS
 # line on the working tree. A parent's PASS is not enough: it passes when the
 # subtest that decodes <kept> skips.
@@ -357,7 +359,7 @@ read_by_test() {
 		return 1
 	fi
 	if [ -z "$tests" ]; then
-		echo "  $f: no test in $pkg names $kept in a string literal and calls the package's reader in a test or literally named subtest that starts no subtest" >&2
+		echo "  $f: no test in $pkg names $kept in a string literal and feeds it to the package's reader in a test or literally named subtest that starts no subtest" >&2
 		return 1
 	fi
 	top=$(printf '%s\n' "$tests" | cut -d / -f 1 | sort -u | paste -s -d '|')
