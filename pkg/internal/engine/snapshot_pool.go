@@ -3438,10 +3438,12 @@ func IsSnapshotScratchTemp(name string) bool {
 //
 // The prefix lives here, beside the decrypt scratch names, for the reason those
 // names do: a process killed before the publishing rename leaves a
-// half-written artifact in the staging directory. With a barrier the import
-// encrypts as it streams, so that artifact is CIPHERTEXT; the directory holds
-// plaintext only when the shard has no barrier (an exported artifact carries
-// plaintext by construction, and a barrierless shard stores it as it is).
+// half-written artifact in the staging directory. With an encrypting barrier
+// the import encrypts as it streams, so that artifact is CIPHERTEXT; the
+// directory holds plaintext when the shard has no barrier or its barrier uses
+// seal.NewNoneStrategy, whose encryptor frames the plaintext unchanged (an
+// exported artifact carries plaintext by construction, and such a shard stores
+// it as it is).
 // Unlike a partially written canonical directory, which snapshot garbage
 // collection eventually reclaims, a staging directory is invisible to
 // listSnapshotDirs — nothing else on the host will ever look at it again. It must therefore be SWEPT, and the
@@ -3482,9 +3484,10 @@ func IsSnapshotImportStage(name string) bool {
 // exists to route an InstallSnapshot to.
 //
 // Like an import staging directory, this one holds CIPHERTEXT whenever the
-// shard has a barrier: the receive encrypts inline as it writes. An orphan is
-// therefore a disk leak rather than a plaintext exposure — still worth
-// reclaiming, since nothing else enumerates the name.
+// shard has an encrypting barrier: the receive encrypts inline as it writes.
+// An orphan is then a disk leak rather than a plaintext exposure (under
+// seal.NewNoneStrategy it is plaintext, as that shard's at-rest form is) —
+// still worth reclaiming, since nothing else enumerates the name.
 const (
 	// RecvStageDirPrefix marks a directory an InstallSnapshot receive stages
 	// its artifact in. The name deliberately cannot parse as
@@ -3656,8 +3659,10 @@ func SweepStaleDecryptTmpTree(baseDir string, shardID, replicaID uint64) {
 //
 // An import writes the artifact into a staging directory and publishes it with
 // one rename, so a process killed before the rename leaves a half-written
-// artifact there. With a barrier the import encrypts as it streams, so the
-// orphan is CIPHERTEXT; it is plaintext only on a shard with no barrier (an
+// artifact there. With an encrypting barrier the import encrypts as it
+// streams, so the orphan is CIPHERTEXT; it is plaintext on a shard with no
+// barrier or with a barrier that uses seal.NewNoneStrategy, whose encryptor
+// frames the plaintext unchanged (an
 // exported artifact is decrypted before it is written, so an import never
 // carries ciphertext of its own).
 //

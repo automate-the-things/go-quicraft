@@ -5595,10 +5595,12 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// rename; a process killed before the rename leaves a half-written artifact
 	// under a name NOTHING else on the host enumerates (that invisibility is
 	// what keeps a half-written import out of snapshot GC and the DEK
-	// purge-floor scan), so without this sweep it is never reclaimed. With a
-	// barrier the import encrypts as it streams, so the orphan is CIPHERTEXT
-	// and a disk leak; the staging directory holds plaintext only on a shard
-	// with no barrier, whose at-rest form is plaintext anyway.
+	// purge-floor scan), so without this sweep it is never reclaimed. With an
+	// encrypting barrier the import encrypts as it streams, so the orphan is
+	// CIPHERTEXT and a disk leak. The staging directory holds plaintext on a
+	// shard with no barrier, and on one whose barrier uses
+	// seal.NewNoneStrategy, whose encryptor frames the plaintext unchanged;
+	// in both the at-rest form is plaintext anyway.
 	//
 	// A live staging directory is indistinguishable from an orphaned one by
 	// name, so the sweep runs only where no import can be in flight: this
