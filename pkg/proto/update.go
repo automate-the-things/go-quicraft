@@ -84,6 +84,17 @@ func (uc *UpdateCommit) Reset() {
 	uc.ReadyToRead = 0
 }
 
+// LogHold is a log hold carried by an Update to the commit worker: the
+// replica must not vote or campaign until its durable log holds Index at
+// Term. Index math.MaxUint64 with Term 0 means the target is not known yet.
+// Cause is one of the logdb.LogHoldCause constants. A zero LogHold carries
+// nothing.
+type LogHold struct {
+	Index uint64
+	Term  uint64
+	Cause uint64
+}
+
 // Update represents a batch of changes produced by a Raft step for a
 // single shard. It is the primary data structure that flows between the
 // engine and LogDB. Update is an internal struct that does not require
@@ -120,6 +131,14 @@ type Update struct {
 	// read-only updates, avoiding unnecessary LogDB writes and goroutine
 	// hops that would otherwise add ~300us per ReadIndex request.
 	ReadOnly bool
+	// LogHold, when its Index is not 0, is a log hold the commit worker
+	// saves before the State of this update, with the ordered answers sent
+	// after both. It is never on the wire.
+	LogHold LogHold
+	// LogHoldEnd asks the commit worker to end the replica's log hold once
+	// the entries of this update are durable. The replica stays held until
+	// the end is on disk. It is never on the wire.
+	LogHoldEnd bool
 	// committedEntriesPooled is the pooled slice backing CommittedEntries.
 	// When non-nil, the apply worker returns this to proto.PutEntrySlice
 	// after applying entries to reclaim the allocation. This field is
@@ -166,4 +185,6 @@ func (u *Update) Reset() {
 	u.UpdateCommit.Reset()
 	u.LastApplied = 0
 	u.ReadOnly = false
+	u.LogHold = LogHold{}
+	u.LogHoldEnd = false
 }

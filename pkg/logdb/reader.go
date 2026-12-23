@@ -657,6 +657,19 @@ func (lr *LogReader) NodeState() (proto.State, proto.Membership) {
 	return lr.state, lr.membership
 }
 
+
+// LogHold returns the log hold the LogDB keeps for this replica; the bool
+// reports whether there is one. A LogDB that keeps no holds (no
+// LogHoldStore), or none at all, has none. The raft layer reads it once, when
+// the replica is built, and a hold returned here is in force from then on.
+func (lr *LogReader) LogHold() (LogHold, bool, error) {
+	holds, ok := lr.logdb.(LogHoldStore)
+	if !ok {
+		return LogHold{}, false, nil
+	}
+	return holds.GetLogHold(lr.shardID, lr.replicaID)
+}
+
 // SetMembership sets the initial cluster membership. This must be called
 // before the Peer is created from this LogReader, so that the Raft state
 // machine knows about all cluster members for quorum calculations.
