@@ -470,7 +470,7 @@ func TestRemoteSnapshotRetryTable(t *testing.T) {
 	}
 	armed := func(r *remote) {
 		owed(r)
-		r.armSnapshotProbe(wait, 13)
+		r.armSnapshotProbe(wait, 13, false)
 	}
 	answer := func(index uint64) func(*remote) {
 		return func(r *remote) {
@@ -504,11 +504,11 @@ func TestRemoteSnapshotRetryTable(t *testing.T) {
 		{"snapshot acknowledgement after the transfer", func(r *remote) { r.becomeSnapshot(10, 1); r.snapshotDone(wait) },
 			func(r *remote) { r.update(12); r.respondedTo() }, remoteProbe, true, 0, 12},
 		{"first probe arms the timer", owed,
-			func(r *remote) { r.armSnapshotProbe(wait, 13) }, remoteProbe, false, wait, 0},
+			func(r *remote) { r.armSnapshotProbe(wait, 13, false) }, remoteProbe, false, wait, 0},
 		{"later probe leaves the timer", armed,
-			func(r *remote) { r.tickSnapshotProbe(); r.armSnapshotProbe(wait, 14) }, remoteProbe, false, wait - 1, 0},
+			func(r *remote) { r.tickSnapshotProbe(); r.armSnapshotProbe(wait, 14, false) }, remoteProbe, false, wait - 1, 0},
 		{"probe with no retry owed", func(r *remote) { r.becomeProbe() },
-			func(r *remote) { r.armSnapshotProbe(wait, 13) }, remoteProbe, false, 0, 0},
+			func(r *remote) { r.armSnapshotProbe(wait, 13, false) }, remoteProbe, false, 0, 0},
 		{"timer runs", armed, func(r *remote) { r.tickSnapshotProbe() }, remoteProbe, false, wait - 1, 0},
 		{"answer covering the probe's entries", armed, answer(13), remoteReplicate, false, 0, 13},
 		{"answer to the checked entry only", armed, answer(10), remoteProbe, false, wait, 10},
@@ -518,7 +518,7 @@ func TestRemoteSnapshotRetryTable(t *testing.T) {
 		{"duplicate snapshot acknowledgement", inSnapshot,
 			func(r *remote) { answer(10)(r); answer(10)(r) }, remoteProbe, true, 0, 10},
 		{"duplicate acknowledgement then the first probe", inSnapshot,
-			func(r *remote) { answer(10)(r); answer(10)(r); r.armSnapshotProbe(wait, 13) },
+			func(r *remote) { answer(10)(r); answer(10)(r); r.armSnapshotProbe(wait, 13, false) },
 			remoteProbe, false, wait, 10},
 		{"owed answer older than the probe", owed, answer(8), remoteProbe, true, 0, 8},
 		{"probe from replicate owes nothing", func(r *remote) { r.becomeReplicate() },
