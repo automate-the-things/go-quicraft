@@ -821,23 +821,31 @@ jobs:
           IMAGE_NAMESPACE: ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}
           TAG: ${{ github.ref_name }}
           APPROVED: ${{ needs.validate.outputs.approved_sha }}
+          AUTOMATIC_ALPHA: ${{ needs.validate.outputs.automatic_alpha }}
         run: |
           set -euo pipefail
           : "${GH_TOKEN:?missing GitHub token for remote tag lookup}"
           # Recheck the peeled remote tag immediately before and after each
           # registry upload. A tag move during a push fails publication and
           # prevents the next upload or the creation of a GitHub release.
+          # An automatic alpha also publishes the nested modules' tags.
           check_tag() {
-            local refs remote
-            refs="$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")"
-            remote="$(printf '%s\n' "$refs" | awk -v t="refs/tags/$TAG^{}" '$2==t{print $1}')"
-            if [ -z "$remote" ]; then
-              remote="$(printf '%s\n' "$refs" | awk -v t="refs/tags/$TAG" '$2==t{print $1}')"
+            local name names refs remote
+            names=("$TAG")
+            if [ "${AUTOMATIC_ALPHA:-}" = true ]; then
+              names+=("contrib/dragonboat/$TAG" "test/performance/$TAG")
             fi
-            if [ -z "$APPROVED" ] || [ -z "$TAG" ] || [ "$remote" != "$APPROVED" ] || [ "$(git rev-parse HEAD)" != "$APPROVED" ]; then
-              echo "FAIL: tag $TAG does not name the approved checkout"
-              exit 1
-            fi
+            for name in "${names[@]}"; do
+              refs="$(git ls-remote --tags origin "refs/tags/$name" "refs/tags/$name^{}")"
+              remote="$(printf '%s\n' "$refs" | awk -v t="refs/tags/$name^{}" '$2==t{print $1}')"
+              if [ -z "$remote" ]; then
+                remote="$(printf '%s\n' "$refs" | awk -v t="refs/tags/$name" '$2==t{print $1}')"
+              fi
+              if [ -z "$APPROVED" ] || [ -z "$TAG" ] || [ "$remote" != "$APPROVED" ] || [ "$(git rev-parse HEAD)" != "$APPROVED" ]; then
+                echo "FAIL: tag $name does not name the approved checkout"
+                exit 1
+              fi
+            done
           }
           check_tag
           for id in "$TOOLCHAIN_IMAGE_ID" "$IT_IMAGE_ID"; do
@@ -857,8 +865,23 @@ jobs:
             esac
             ref="$namespace/$family:$TAG"
             docker tag "$id" "$ref"
-            check_tag
-            docker push "$ref"
+            # ghcr.io at times denies the push that creates a new package and
+            # takes the same push later (scripts/ci-image-cache.sh): a bounded
+            # retry, with the tag checked again before every attempt.
+            try=1
+            while :; do
+              check_tag
+              if docker push "$ref"; then
+                break
+              fi
+              if [ "$try" -ge "${RELEASE_PUSH_TRIES:-4}" ]; then
+                echo "FAIL: ghcr.io refused the push of $ref $try times; if the package exists, an organization owner adds this repository with the Write role under the package's Manage Actions access"
+                exit 1
+              fi
+              echo "ghcr.io refused the push of $ref (attempt $try); retrying in ${RELEASE_PUSH_WAIT:-30}s"
+              sleep "${RELEASE_PUSH_WAIT:-30}"
+              try=$((try + 1))
+            done
             check_tag
             printf -- '- %s (image ID %s)\n' "$ref" "$id" >> release-notes.md
           done
@@ -875,6 +898,7 @@ jobs:
           GIT_TERMINAL_PROMPT: '0'
           APPROVED: ${{ needs.validate.outputs.approved_sha }}
           TAG: ${{ github.ref_name }}
+          AUTOMATIC_ALPHA: ${{ needs.validate.outputs.automatic_alpha }}
         run: |
           set -euo pipefail
           : "${GH_TOKEN:?missing GitHub token for remote tag lookup}"
@@ -914,6 +938,22 @@ jobs:
             echo "about to be published. Not falling back to the approved commit -- a"
             echo "human needs to see this."
             exit 1
+          fi
+          # An automatic alpha publishes the nested modules under their own
+          # tags of the same commit; each must still name it.
+          if [ "${AUTOMATIC_ALPHA:-}" = true ]; then
+            for name in "contrib/dragonboat/$TAG" "test/performance/$TAG"; do
+              refs="$(git ls-remote --tags origin "refs/tags/$name" "refs/tags/$name^{}")"
+              nested="$(printf '%s\n' "$refs" | awk -v t="refs/tags/$name^{}" '$2==t{print $1}')"
+              if [ -z "$nested" ]; then
+                nested="$(printf '%s\n' "$refs" | awk -v t="refs/tags/$name" '$2==t{print $1}')"
+              fi
+              if [ -z "$nested" ] || [ "$(printf '%s\n' "$nested" | wc -l)" -ne 1 ] || [ "$nested" != "$APPROVED" ]; then
+                echo "FAIL: nested module tag $name is missing, ambiguous or moved after validation:"
+                printf '%s\n' "$refs"
+                exit 1
+              fi
+            done
           fi
           echo "OK: $TAG still points at the commit validate approved ($APPROVED)"
       # This guard must stay immediately before the publish step, with no
