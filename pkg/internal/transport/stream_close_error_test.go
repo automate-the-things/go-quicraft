@@ -57,10 +57,13 @@ func waitDone(t *testing.T, done <-chan struct{}, what string) {
 
 // TestStreamCloseErrorWriteAfterResetAndClose pins the error a write returns
 // on a stream the peer reset with QUICStreamErrFrameRejected when the peer has
-// also closed the connection since. quic-go v0.67.0 returns the stream's
-// *quic.StreamError, so the send path sees a frame rejection; v0.66.0 returned
-// the connection's error. The send path's handling of either result is
-// covered by TestStreamCloseErrorNextSendRedials.
+// also closed the connection since: the stream's *quic.StreamError, which the
+// send path reads as a frame rejection. quic-go v0.67.0 moved the stream's
+// reset ahead of the connection's error only in the check a write makes after
+// waiting, which a write reaches with both recorded only when both land while
+// it waits; a write that starts, or one that is waiting, when the reset
+// arrives returns the reset on v0.66.0 too. The send path's handling of either
+// result is covered by TestStreamCloseErrorNextSendRedials.
 func TestStreamCloseErrorWriteAfterResetAndClose(t *testing.T) {
 	src := newTLSSource(t, testMTLSConfig(t))
 	ln, err := quic.ListenAddr("127.0.0.1:0", src.listenerTLS(), &quic.Config{
