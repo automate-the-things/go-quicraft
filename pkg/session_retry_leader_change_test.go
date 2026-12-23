@@ -195,18 +195,6 @@ func (c *sessionRetryCluster) awaitApplied(leader int, want uint64) {
 	}
 }
 
-// proposeOnce proposes cmd on h with session and returns its result without
-// advancing the session, as a client does whose reply it has not yet acted
-// on: the next call on the session reuses the same series.
-func proposeOnce(t *testing.T, h *Host, session *Session, cmd []byte) RequestResult {
-	t.Helper()
-	r, err := tryProposeOnce(h, session, cmd)
-	if err != nil {
-		t.Fatalf("ProposeWithSession: %v", err)
-	}
-	return r
-}
-
 // tryProposeOnce proposes cmd on h with session and waits up to five
 // seconds for its result; a refused proposal or a missing result is the
 // returned error.
@@ -251,6 +239,26 @@ func (c *sessionRetryCluster) proposeOnLeader(idx int, session *Session, cmd []b
 	}
 }
 
+// proposeSeries proposes each cmd, in order, as the next series of session,
+// starting on replica idx, and completes each series once its result is in.
+// It returns the results and the replica that answered the last one.
+func (c *sessionRetryCluster) proposeSeries(idx int, session *Session, cmds ...string) ([]RequestResult, int) {
+	c.t.Helper()
+	results := make([]RequestResult, 0, len(cmds))
+	for _, cmd := range cmds {
+		r, err := tryProposeOnce(c.nodes[idx].host, session, []byte(cmd))
+		if err != nil {
+			c.t.Fatalf("series %q on replica %d: %v", cmd, idx+1, err)
+		}
+		if r.Err != nil {
+			c.t.Fatalf("series %q on replica %d: %v", cmd, idx+1, r.Err)
+		}
+		session.ProposalCompleted()
+		results = append(results, r)
+	}
+	return results, idx
+}
+
 func newRetrySession(t *testing.T, c *sessionRetryCluster) (*Session, int) {
 	t.Helper()
 	// Resolve the initial leader before the registration deadline starts:
@@ -289,7 +297,7 @@ func TestSessionRetry_LeaderChangeAppliesOnce(t *testing.T) {
 	session, old := newRetrySession(t, c)
 	series := session.SeriesID()
 
-	first := proposeOnce(t, c.nodes[old].host, session, []byte("once"))
+	first, old := c.proposeOnLeader(old, session, []byte("once"))
 	if first.Err != nil {
 		t.Fatalf("first attempt: %v", first.Err)
 	}
@@ -313,13 +321,8 @@ func TestSessionRetry_LeaderChangeAppliesOnce(t *testing.T) {
 
 	// A later series on the new leader applies, which also shows every
 	// replica has applied past the retry without applying it again.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	r, err := c.nodes[next].host.SyncProposeWithSession(ctx, session, []byte("after"))
-	if err != nil {
-		t.Fatalf("next series: %v", err)
-	}
-	if r.Value != retryResultBase+2 {
+	after, next := c.proposeSeries(next, session, "after")
+	if r := after[0]; r.Value != retryResultBase+2 {
 		t.Fatalf("next series result = %d, want %d", r.Value, retryResultBase+2)
 	}
 	c.awaitApplied(next, 2)
@@ -331,22 +334,11 @@ func TestSessionRetry_LeaderChangeAppliesOnce(t *testing.T) {
 func TestSessionRetry_BelowRespondedToIsSessionExpired(t *testing.T) {
 	c := newSessionRetryCluster(t)
 	session, old := newRetrySession(t, c)
-	h := c.nodes[old].host
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if _, err := h.SyncProposeWithSession(ctx, session, []byte("one")); err != nil {
-		t.Fatalf("series 1: %v", err)
-	}
 	// Series 2 carries RespondedTo=1, so every replica evicts series 1.
-	if _, err := h.SyncProposeWithSession(ctx, session, []byte("two")); err != nil {
-		t.Fatalf("series 2: %v", err)
-	}
 	// Series 3 carries RespondedTo=2, so the replicated watermark is 2 and
 	// the series-1 retry below falls strictly below it, not on it.
-	if _, err := h.SyncProposeWithSession(ctx, session, []byte("three")); err != nil {
-		t.Fatalf("series 3: %v", err)
-	}
+	_, old = c.proposeSeries(old, session, "one", "two", "three")
 	if session.RespondedTo() < SeriesIDFirstProposal+2 {
 		t.Fatalf("RespondedTo = %d, want at least %d", session.RespondedTo(), SeriesIDFirstProposal+2)
 	}
@@ -369,12 +361,26 @@ func TestSessionRetry_BelowRespondedToIsSessionExpired(t *testing.T) {
 
 	// The live session is unaffected: its next series applies once, after
 	// the refused entry on every replica.
-	r2, err := c.nodes[next].host.SyncProposeWithSession(ctx, session, []byte("four"))
-	if err != nil {
-		t.Fatalf("series 4: %v", err)
-	}
-	if r2.Value != retryResultBase+4 {
+	four, next := c.proposeSeries(next, session, "four")
+	if r2 := four[0]; r2.Value != retryResultBase+4 {
 		t.Fatalf("series 4 result = %d, want %d", r2.Value, retryResultBase+4)
 	}
 	c.awaitApplied(next, 4)
+}
+
+// Leadership that moves between registration and the first proposal does not
+// fail the setup: each series is proposed again on the replica that leads now,
+// with the same session and series, and applies once on every replica.
+func TestSessionRetry_SetupFollowsLeaderMovedBeforeFirstProposal(t *testing.T) {
+	c := newSessionRetryCluster(t)
+	session, old := newRetrySession(t, c)
+	c.transfer(old)
+
+	results, at := c.proposeSeries(old, session, "one", "two")
+	for i, r := range results {
+		if want := uint64(retryResultBase + i + 1); r.Value != want {
+			t.Fatalf("series %d result = %d, want %d", i+1, r.Value, want)
+		}
+	}
+	c.awaitApplied(at, 2)
 }
