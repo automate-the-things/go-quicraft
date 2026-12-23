@@ -189,3 +189,89 @@ func TestSnapshotFrameLimit_OverheadAtLimitSavesAndRecovers(t *testing.T) {
 		t.Fatalf("recovered LastApplied = %d, want 100", got)
 	}
 }
+
+// shortSnapshotter saves its index followed by padding, shortSnapshotSize
+// bytes in all, and recovers by checking every byte.
+type shortSnapshotter struct {
+	snapshotTestSnapshotter
+}
+
+const shortSnapshotSize = 100
+
+func shortSnapshotBytes(index uint64) []byte {
+	out := make([]byte, shortSnapshotSize)
+	binary.LittleEndian.PutUint64(out, index)
+	for i := 8; i < len(out); i++ {
+		out[i] = byte(i * 3)
+	}
+	return out
+}
+
+func (s *shortSnapshotter) SaveSnapshot(_ context.Context, w io.Writer, _ <-chan struct{}) error {
+	_, err := w.Write(shortSnapshotBytes(s.lastApplied.Load()))
+	return err
+}
+
+func (s *shortSnapshotter) SaveSnapshotGated(ctx context.Context, w io.Writer, stopper <-chan struct{}, afterCapture func()) error {
+	if err := s.SaveSnapshot(ctx, w, stopper); err != nil {
+		return err
+	}
+	if afterCapture != nil {
+		afterCapture()
+	}
+	return nil
+}
+
+func (s *shortSnapshotter) RecoverFromSnapshot(_ context.Context, r io.Reader, _ <-chan struct{}) error {
+	got, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	if len(got) != shortSnapshotSize {
+		return fmt.Errorf("recovered %d bytes, want %d", len(got), shortSnapshotSize)
+	}
+	index := binary.LittleEndian.Uint64(got)
+	if !bytes.Equal(got, shortSnapshotBytes(index)) {
+		return errors.New("recovered bytes differ from the saved ones")
+	}
+	s.state.Store(index)
+	s.lastApplied.Store(index)
+	return nil
+}
+
+// TestSnapshotFrameLimit_ShortSnapshotUnderLimitSavesAndRecovers pins that
+// the limit is a fixed frame size, not a surplus per chunk: a snapshot smaller
+// than one chunk, sealed by a barrier adding more than maxSnapshotFrameOverhead
+// bytes, stays under the limit and saves and recovers byte for byte.
+func TestSnapshotFrameLimit_ShortSnapshotUnderLimitSavesAndRecovers(t *testing.T) {
+	tmpDir := t.TempDir()
+	p, ldb := newFrameLimitPool(t, maxSnapshotFrameOverhead+44)
+
+	cfg := config.Config{ShardID: 23, ReplicaID: 1, CompactionOverhead: 50}
+	ss := &shortSnapshotter{}
+	ss.lastApplied.Store(100)
+	saveNode := NewNode(nil, nil, nil, cfg, ss, tmpDir, nil)
+	if err := p.requestSnapshot(snapshotRequest{shardID: 23, replicaID: 1, node: saveNode, save: true}); err != nil {
+		t.Fatalf("save request: %v", err)
+	}
+	if result := awaitSnapshotResult(t, p, "save"); result.err != nil {
+		t.Fatalf("save of a %d-byte snapshot with a 300-byte frame overhead failed: %v",
+			shortSnapshotSize, result.err)
+	}
+	snap, err := ldb.GetSnapshot(23, 1)
+	if err != nil || snap.Index != 100 {
+		t.Fatalf("recorded snapshot = (%d, %v), want index 100", snap.Index, err)
+	}
+
+	recoverSS := &shortSnapshotter{}
+	recoverNode := NewNode(nil, nil, nil, cfg, recoverSS, tmpDir, nil)
+	if err := p.requestSnapshot(snapshotRequest{shardID: 23, replicaID: 1, node: recoverNode}); err != nil {
+		t.Fatalf("recover request: %v", err)
+	}
+	if result := awaitSnapshotResult(t, p, "recover"); result.err != nil {
+		t.Fatalf("recover failed: %v", result.err)
+	}
+	if got := recoverNode.LastApplied(); got != 100 {
+		t.Fatalf("recovered LastApplied = %d, want 100", got)
+	}
+}
