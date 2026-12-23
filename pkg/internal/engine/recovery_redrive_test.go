@@ -346,6 +346,63 @@ func TestRecoveryRedrive_PoolBusyDoesNotStorm(t *testing.T) {
 	}
 }
 
+
+// TestRecoveryRedrive_DeferSnapshotRecoveryCountsNoAttempt pins that a receive
+// handing its recovery to the re-drive (a save held the slot past its retry
+// budget) arms a re-drive without consuming any of the episode's attempts,
+// however often it is called.
+func TestRecoveryRedrive_DeferSnapshotRecoveryCountsNoAttempt(t *testing.T) {
+	node, peer := newRecoveryTestNode(t, 1, 1, newSnapshotTestSnapshotter(0))
+	installSnapshotIntoLog(t, node, peer, redriveSnapshotIndex, 7)
+	e := &Engine{workSignal: NewWorkSignal(1)}
+
+	for range 2 * maxRecoveryAttempts {
+		if !e.DeferSnapshotRecovery(node) {
+			t.Fatal("DeferSnapshotRecovery refused a node holding an adopted snapshot")
+		}
+	}
+	node.redrive.mu.Lock()
+	rejected, armed := node.redrive.rejected, node.redrive.armed.Load()
+	node.redrive.mu.Unlock()
+	if !armed {
+		t.Fatal("DeferSnapshotRecovery armed no re-drive")
+	}
+	if rejected != 0 {
+		t.Fatalf("rejected = %d after deferred recoveries, want 0: nothing ran", rejected)
+	}
+	if !e.workSignal.HasWork(0) {
+		t.Fatal("DeferSnapshotRecovery did not wake the node's step worker")
+	}
+}
+
+// TestRecoveryRedrive_DeferSnapshotRecoveryLeavesIdleAndStoppedNodesAlone pins
+// that a node holding no adopted snapshot, or one that has stopped, is not
+// armed.
+func TestRecoveryRedrive_DeferSnapshotRecoveryLeavesIdleAndStoppedNodesAlone(t *testing.T) {
+	e := &Engine{workSignal: NewWorkSignal(1)}
+
+	idle, _ := newRecoveryTestNode(t, 1, 1, newSnapshotTestSnapshotter(0))
+	if e.DeferSnapshotRecovery(idle) {
+		t.Fatal("DeferSnapshotRecovery armed a node holding no adopted snapshot")
+	}
+	if idle.redrive.pending() {
+		t.Fatal("a node holding no adopted snapshot was left armed")
+	}
+
+	stopped, peer := newRecoveryTestNode(t, 2, 1, newSnapshotTestSnapshotter(0))
+	installSnapshotIntoLog(t, stopped, peer, redriveSnapshotIndex, 7)
+	stopped.Stop()
+	if e.DeferSnapshotRecovery(stopped) {
+		t.Fatal("DeferSnapshotRecovery armed a stopped node")
+	}
+	if stopped.redrive.pending() {
+		t.Fatal("a stopped node was left armed")
+	}
+	if e.DeferSnapshotRecovery(nil) {
+		t.Fatal("DeferSnapshotRecovery armed a nil node")
+	}
+}
+
 // rejectingCallback runs onRejected inside OnSnapshotRejected, on whatever
 // goroutine reports the rejection.
 type rejectingCallback struct {
