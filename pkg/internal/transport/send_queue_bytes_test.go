@@ -159,7 +159,8 @@ func waitQueueBytesZero(t *testing.T, sq *sendQueue) {
 // stopping transport) gives back the bytes its messages were counted for,
 // with producers racing the worker.
 func TestSendQueue_ByteCountReturnsToZero(t *testing.T) {
-	size := uint64(bytesMsg(1, 2048).Size())
+	m := bytesMsg(1, 2048)
+	size := uint64(m.Size())
 
 	t.Run("drain_drop_and_retire", func(t *testing.T) {
 		tr, _ := newDropTransport(t, withSendQueueBytes(16*size), func(c *Config) {
