@@ -1806,6 +1806,8 @@ type testRaftMetrics struct {
 	proposalLatencies  sync.Map // shardID -> *atomic.Int64 (count)
 	commitLatencies    sync.Map // shardID -> *atomic.Int64 (count)
 	applyLatencies     sync.Map // shardID -> *atomic.Int64 (count)
+	lastCommitLatency  sync.Map // shardID -> *atomic.Int64 (last duration, ns)
+	lastApplyLatency   sync.Map // shardID -> *atomic.Int64 (last duration, ns)
 	proposalBatchSizes sync.Map // shardID -> []int
 	commitBatchSizes   []int
 	commitBatchSizesMu sync.Mutex
@@ -1824,14 +1826,28 @@ func (m *testRaftMetrics) ObserveProposalLatency(shardID uint64, _ time.Duration
 	v.(*atomic.Int64).Add(1)
 }
 
-func (m *testRaftMetrics) ObserveCommitLatency(shardID uint64, _ time.Duration) {
+func (m *testRaftMetrics) ObserveCommitLatency(shardID uint64, d time.Duration) {
+	last, _ := m.lastCommitLatency.LoadOrStore(shardID, new(atomic.Int64))
+	last.(*atomic.Int64).Store(int64(d))
 	v, _ := m.commitLatencies.LoadOrStore(shardID, new(atomic.Int64))
 	v.(*atomic.Int64).Add(1)
 }
 
-func (m *testRaftMetrics) ObserveApplyLatency(shardID uint64, _ time.Duration) {
+func (m *testRaftMetrics) ObserveApplyLatency(shardID uint64, d time.Duration) {
+	last, _ := m.lastApplyLatency.LoadOrStore(shardID, new(atomic.Int64))
+	last.(*atomic.Int64).Store(int64(d))
 	v, _ := m.applyLatencies.LoadOrStore(shardID, new(atomic.Int64))
 	v.(*atomic.Int64).Add(1)
+}
+
+// lastLatency returns the last duration recorded in last for shardID and
+// whether one was recorded.
+func lastLatency(last *sync.Map, shardID uint64) (time.Duration, bool) {
+	v, ok := last.Load(shardID)
+	if !ok {
+		return 0, false
+	}
+	return time.Duration(v.(*atomic.Int64).Load()), true
 }
 
 func (m *testRaftMetrics) IncProposalDropped(shardID uint64) {
@@ -2000,6 +2016,124 @@ func TestApplyWorker_Metrics_ApplyLatency(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("expected 1 apply latency observation, got %d", count)
 	}
+}
+
+// TestCommitAndApplyLatency_ReportDurations checks the values the commit and
+// apply latency metrics carry, not only that they are observed. The commit
+// latency spans from the step worker producing the update (commitTimes) to
+// SaveState completing; the test dates the update commitDelay in the past by
+// waiting that long before processBatch, so the value must be at least
+// commitDelay and less than the test's whole run time. The apply latency is
+// the time the state machine's Apply took; a state machine that sleeps
+// applyDelay must report at least applyDelay. A zero or a wrong unit fails.
+func TestCommitAndApplyLatency_ReportDurations(t *testing.T) {
+	const (
+		commitDelay = 20 * time.Millisecond
+		applyDelay  = 20 * time.Millisecond
+	)
+	testStart := time.Now()
+	metrics := newTestRaftMetrics()
+
+	t.Run("commit", func(t *testing.T) {
+		ldb := newTestLogDB()
+		commitC := make(chan *commitItem, 16)
+		applyC := make(chan *applyItem, 16)
+		applyPool := &sync.Pool{New: func() interface{} { return &applyItem{} }}
+		stopC := make(chan struct{})
+		cw := newCommitWorker(0, ldb, nil, commitC, applyC, applyPool, NewWorkSignal(1), nil, stopC, metrics)
+		cw.noRetryDelay = true
+
+		peer, lr := newTestPeer(t, 1, 1)
+		cfg := config.Config{ShardID: 1, ReplicaID: 1}
+		cfg.SetDefaults()
+		node := NewNode(peer, newTestApplier(newTestSM()), lr, cfg, nil, "", nil)
+		node.commitPending.Store(true)
+		tickPeerToLeader(peer)
+
+		initial, err := peer.GetUpdate(true, 0)
+		if err != nil {
+			t.Fatalf("GetUpdate (initial) failed: %v", err)
+		}
+		if err := peer.Commit(initial); err != nil {
+			t.Fatalf("Commit (initial) failed: %v", err)
+		}
+		if _, err := peer.Propose([]proto.Entry{{Cmd: []byte("latency")}}); err != nil {
+			t.Fatalf("propose failed: %v", err)
+		}
+		update, err := peer.GetUpdate(true, 0)
+		if err != nil {
+			t.Fatalf("GetUpdate failed: %v", err)
+		}
+
+		// The update was produced at createdAt; processBatch runs at least
+		// commitDelay later, so persist-to-commit time is at least that.
+		createdAt := time.Now()
+		cw.batch = append(cw.batch[:0], update)
+		cw.batchNodes = []*Node{node}
+		cw.commitTimes[1] = createdAt
+		time.Sleep(commitDelay) // the delay is the measured quantity, not a wait for a result
+		cw.processBatch()
+		runTime := time.Since(testStart)
+
+		if ldb.saveCount.Load() != 1 {
+			t.Fatalf("expected 1 SaveState call, got %d", ldb.saveCount.Load())
+		}
+		got, ok := lastLatency(&metrics.lastCommitLatency, 1)
+		if !ok {
+			t.Fatal("no commit latency observed after a successful SaveState")
+		}
+		if got < commitDelay || got >= runTime {
+			t.Fatalf("commit latency = %v, want >= %v and < %v (the test's run time)", got, commitDelay, runTime)
+		}
+	})
+
+	t.Run("apply", func(t *testing.T) {
+		applyC := make(chan *applyItem, 16)
+		applyPool := &sync.Pool{New: func() interface{} { return &applyItem{} }}
+		var wg sync.WaitGroup
+		stopC := make(chan struct{})
+		aw := newApplyWorker(0, applyC, applyPool, 4, &wg, nil, nil, NewWorkSignal(1), stopC, metrics)
+
+		slow := &slowTestSM{delay: applyDelay, concurrent: new(atomic.Int64), maxConcurrent: new(atomic.Int64)}
+		cfg := config.Config{ShardID: 2, ReplicaID: 1}
+		node := NewNode(nil, newTestApplier(slow), nil, cfg, nil, "", nil)
+		node.commitPending.Store(true)
+
+		item := applyPool.Get().(*applyItem)
+		item.update = proto.Update{
+			ShardID:          2,
+			ReplicaID:        1,
+			CommittedEntries: []proto.Entry{{Term: 1, Index: 1, Cmd: []byte("cmd")}},
+		}
+		item.node = node
+		applyStart := time.Now()
+		applyC <- item
+
+		runDone := make(chan struct{})
+		go func() {
+			aw.run()
+			close(runDone)
+		}()
+		waitFor(t, 5*time.Second, time.Millisecond,
+			"timed out waiting for apply latency to be recorded",
+			func() bool { return metrics.getApplyLatencyCount(2) >= 1 })
+		window := time.Since(applyStart)
+		close(stopC)
+		select {
+		case <-runDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("run() did not stop within timeout")
+		}
+		wg.Wait()
+
+		got, ok := lastLatency(&metrics.lastApplyLatency, 2)
+		if !ok {
+			t.Fatal("no apply latency observed after an apply")
+		}
+		if got < applyDelay || got > window {
+			t.Fatalf("apply latency = %v, want >= %v (the state machine's Apply time) and <= %v", got, applyDelay, window)
+		}
+	})
 }
 
 // --- GAP-1: Ordered Message Sending After WAL Persist Tests ---
