@@ -359,7 +359,18 @@ the tag and HEAD while its `version` line is unchanged. The one exception is
 written into the script: the pair of fingerprints between v1.0.0-rc.1's golden,
 which has no `derivation` line, and the first `encoded-fixtures` one passes when
 the pinned encoded fixtures in `pkg/proto/testdata/golden/` are unchanged since
-the tag. The `release` and
+the tag. Before those checks, so an unchanged or missing golden at the tag
+skips none of them, it also compares the transport's pinned frames, the rows of
+[Pinned layouts](#pinned-layouts-and-their-golden-fixtures) under
+`pkg/internal/transport/testdata/golden/`, with the tag: a frame absent at the
+tag is reported as new and passes, one removed at HEAD fails, and changed bytes
+of `frame.bin` or `snapshot-header.bin` pass only when `WireVersion` in
+`pkg/internal/transport/frame.go` (the frame header's version, not
+`proto.WireVersion`) is higher at HEAD. Changed bytes of
+`peer_proof_frame.bin` pass only when `PeerProofVersion` is higher, or when
+that `WireVersion` is higher and only the frame-version byte differs. A
+version that is not an integer literal on both sides fails a changed frame.
+The `release` and
 `release-candidate` targets run it against the newest non-alpha `v*` tag and
 skip it when there is none.
 
