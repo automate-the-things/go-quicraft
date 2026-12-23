@@ -126,7 +126,8 @@ jobs:
               # 44k–176k execs/min: each of these opens or replays real WAL
               # state rather than decoding a buffer.
               FuzzRecordRoundTrip|FuzzRecordDecodeCrash|FuzzSegmentReplayCrash|\
-              FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash) echo 20000 ;;
+              FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash|\
+              FuzzReadWALFormat) echo 20000 ;;
               *) echo "${EXECS}" ;;
             esac
           }
