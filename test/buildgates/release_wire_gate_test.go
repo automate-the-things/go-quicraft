@@ -4,10 +4,13 @@
 package buildgates
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -206,6 +209,114 @@ func (f *releaseFixture) pushWireBaseline(tag string) {
 	f.git("-c", "tag.gpgsign=false", "tag", tag)
 	f.git("push", "-q", fixtureRemote, "refs/tags/"+tag)
 	f.git("tag", "-d", tag)
+}
+
+// TestReleaseChecksMainBeforeAnyGate pins the order of make release and make
+// release-candidate (#1465): the version form, the branch, a clean tree and a
+// local main equal to the release remote's main are checked before any gate
+// runs a script from the checkout. The fixture's gate scripts write a marker
+// file when they run, so a refused release must leave no marker. When the
+// checks pass, the gate scripts run in a detached temporary worktree of the
+// checked commit, not in the checkout, and the worktree is gone afterwards.
+func TestReleaseChecksMainBeforeAnyGate(t *testing.T) {
+	const maintainer = "release@example.invalid"
+	key, pub := newSigningKey(t)
+
+	for _, tc := range []struct{ target, version, heading string }{
+		{"release", "v0.9.5", "\n## [0.9.5] - 2026-01-02\n\n- fixture stable\n"},
+		{"release-candidate", "v0.9.5-rc.2", "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n"},
+	} {
+		for _, sc := range []struct {
+			name string
+			want string // "" when the checks pass and the gate must run
+			prep func(f *releaseFixture)
+		}{
+			{"dirty tree", "working tree not clean", func(f *releaseFixture) {
+				f.pushMain()
+				// An uncommitted edit to a gate script: it must never run.
+				appendFile(t, filepath.Join(f.dir, "scripts/check-wire-version.sh"), "echo edited >> \"$marker\"\n")
+			}},
+			{"main the remote does not hold", "is not " + fixtureRemote + "'s main", func(f *releaseFixture) {
+				f.pushMain()
+				appendFile(t, filepath.Join(f.dir, "scripts/check-wire-version.sh"), "echo local >> \"$marker\"\n")
+				f.git("add", ".")
+				f.git("commit", "-qm", "a gate script change that never landed")
+			}},
+			{"checked main runs the gate in a worktree", "", func(f *releaseFixture) {
+				f.pushMain()
+			}},
+		} {
+			t.Run(tc.target+"/"+sc.name, func(t *testing.T) {
+				f := newReleaseFixture(t, true)
+				f.signWith(maintainer, key, true, true)
+				signers := writeSigners(t, maintainer+" "+pub)
+				marker := filepath.Join(t.TempDir(), "marker")
+				gate := func(name string, rc int) string {
+					return "#!/usr/bin/env bash\nmarker=" + strconv.Quote(marker) + "\n" +
+						"printf '%s %s %s\\n' " + name + " \"$(pwd -P)\" \"$(git rev-parse HEAD)\" >> \"$marker\"\n" +
+						"test \"$#\" -gt 0 || exit 1\n" +
+						"[ " + strconv.Itoa(rc) + " -eq 0 ] || exit " + strconv.Itoa(rc) + "\n"
+				}
+				writeFile(t, filepath.Join(f.dir, "scripts/check-wire-version.sh"), gate("wire", 0), 0o755)
+				writeFile(t, filepath.Join(f.dir, "scripts/check-disk-format.sh"), gate("disk", 1), 0o755)
+				writeFile(t, filepath.Join(f.dir, "test/upgrade/previous-candidate.sh"), gate("upgrade", 1), 0o755)
+				appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), tc.heading)
+				f.git("add", ".")
+				f.git("commit", "-qm", "gate scripts that leave a marker")
+				f.pushWireBaseline("v0.9.4")
+				sc.prep(f)
+				pushed := f.remoteRefs()
+				before := f.version()
+				main := strings.TrimSpace(f.git("rev-parse", "refs/heads/main"))
+
+				out, err := f.make(tc.target, "VERSION="+tc.version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
+				if err == nil {
+					t.Fatalf("%s SUCCEEDED; every case here must be refused:\n%s", tc.target, out)
+				}
+				ran, rerr := os.ReadFile(marker)
+				if sc.want != "" {
+					if !strings.Contains(out, sc.want) || !strings.Contains(out, "Nothing has been written") {
+						t.Errorf("%s was not refused by the check (want %q):\n%s", tc.target, sc.want, out)
+					}
+					if rerr == nil {
+						t.Errorf("%s ran a gate script before refusing:\n%s\noutput:\n%s", tc.target, ran, out)
+					}
+				} else {
+					if rerr != nil {
+						t.Fatalf("%s did not run the gate scripts: %v\n%s", tc.target, rerr, out)
+					}
+					lines := strings.Split(strings.TrimSpace(string(ran)), "\n")
+					if len(lines) != 2 || !strings.HasPrefix(lines[0], "wire ") || !strings.HasPrefix(lines[1], "disk ") {
+						t.Errorf("gate scripts ran as %q, want the wire gate then the disk gate", lines)
+					}
+					dir, err := filepath.EvalSymlinks(f.dir)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, l := range lines {
+						fields := strings.Fields(l)
+						if len(fields) != 3 || fields[1] == dir || fields[2] != main {
+							t.Errorf("gate script ran as %q, want it in a worktree other than %s, at main %s", l, dir, main)
+						}
+						if len(fields) == 3 {
+							if _, err := os.Stat(fields[1]); !errors.Is(err, fs.ErrNotExist) {
+								t.Errorf("the gate's worktree %s is still there after the release stopped (%v)", fields[1], err)
+							}
+						}
+					}
+					if wt := strings.Count(f.git("worktree", "list", "--porcelain"), "worktree "); wt != 1 {
+						t.Errorf("git lists %d worktrees after the release stopped, want the checkout alone", wt)
+					}
+				}
+				if got := f.version(); got != before {
+					t.Errorf("VERSION = %q after a refused release, want %q", got, before)
+				}
+				if refs := f.remoteRefs(); refs != pushed {
+					t.Errorf("the remote changed after a refused release:\n%s\nwant:\n%s", refs, pushed)
+				}
+			})
+		}
+	}
 }
 
 // TestReleaseWireGateFailureStopsTheRelease pins that a failed wire gate stops
