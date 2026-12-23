@@ -99,7 +99,8 @@ func TestApply_AcceptsContiguousAndReplayedBatches(t *testing.T) {
 	}
 
 	// An on-disk state machine may be re-offered entries it already applied.
-	// That is a replay, not a hole, and stays a no-op.
+	// That is a replay, not a hole, and is not refused. The replayed entry
+	// is passed to Update again; only lastApplied does not go back.
 	replay := []proto.Entry{{Index: 2, Cmd: makeCmd("b", "2")}}
 	if err := s.Apply(replay, make([]sm.Result, 1)); err != nil {
 		t.Fatalf("replay of an already-applied index = %v, want nil: the guard "+
