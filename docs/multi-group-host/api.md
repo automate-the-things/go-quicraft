@@ -80,6 +80,7 @@ transport listener are running before it returns.
 | `WithMetrics(c)` | `MetricsCollector` | Metrics collection |
 | `WithLogger(l)` | `*slog.Logger` | Custom logger. Default: built from `LogConfig` |
 | `WithoutTransport()` | | No-op sender; messages are dropped. Single-node testing only |
+| `WithPeerVerifier(v)` | `PeerVerifier` | The one peer-verification hook every transport connection runs, in both directions, before any Raft message; see [Peer verification](../quic-transport/api.md#peer-verification). `NewHost` refuses a nil `v` (`ErrNilPeerVerifier`) and the option with `WithoutTransport` (`ErrPeerVerifierWithoutTransport`) |
 
 **At-rest encryption is stated, never defaulted.** Every host passes
 `WithBarrier`, `WithShardBarriers` or `WithoutEncryption`. `NewHost` returns
@@ -2049,6 +2050,7 @@ the cardinality budget is in [user.md](user.md#metrics-cardinality)):
 | logdb | `quicraft_logdb_fsync_latency_seconds` | Histogram | none |
 | logdb | `quicraft_logdb_compaction_latency_seconds` | Histogram | none |
 | logdb | `quicraft_logdb_write_bytes_total` | Counter | none |
+| logdb | `quicraft_logdb_memory_bytes` | Gauge | none |
 | transport | `quicraft_transport_send_latency_seconds` | Histogram | none |
 | transport | `quicraft_transport_messages_sent_total` | Counter | none |
 | transport | `quicraft_transport_messages_received_total` | Counter | none |
@@ -2546,6 +2548,7 @@ System events:
 | `OnNodeHostShuttingDown` | none | host shutdown started |
 | `OnConnectionEstablished` | `ConnectionInfo` | a QUIC connection to a peer was established |
 | `OnConnectionFailed` | `ConnectionInfo` | a QUIC connection to a peer failed to establish or was lost |
+| `OnPeerVerificationFailed` | `ConnectionInfo` | the peer-verification hook (`WithPeerVerifier`) refused a peer, inbound or outbound; `Err` is a `*PeerVerificationError` |
 | `OnSnapshotSendStarted` | `SnapshotInfo` | a snapshot transfer started |
 | `OnSnapshotSent` | `SnapshotInfo` | a snapshot transfer was sent |
 | `OnSnapshotSendAborted` | `SnapshotInfo` | a snapshot transfer was abandoned |
@@ -2659,6 +2662,7 @@ type ShardInfo struct {
     LastApplied          uint64            `json:"last_applied"`
     ConfigChangeIndex    uint64            `json:"config_change_index"`
     Paused               bool              `json:"paused"`
+    LogMemory            uint64            `json:"log_memory"`
     Replicas             []ReplicaProgress `json:"replicas,omitempty"`
 }
 ```

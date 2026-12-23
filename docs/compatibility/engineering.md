@@ -32,8 +32,10 @@ refused, not misparsed. There is no per-connection negotiation: a shard sends
 the version its membership committed, which moves only by the switch in
 [Rolling upgrade](#rolling-upgrade-what-v100-carries).
 
-Under the pinning policy a `BinVer` match does not mean two binaries agree on
-the bytes. A rolling upgrade across a pre-release layout change does not work
+Between releases a `BinVer` match does not mean two binaries agree on the
+bytes: the version moves only at a release
+([Format versioning](architecture.md#format-versioning)). A rolling upgrade
+across an unreleased layout change does not work
 and does not announce itself: nodes from different commits fail to decode each
 other's batches or, for a length-preserving change, disagree about what a field
 means. A message type one side does not know (`LeaderExec` and
@@ -174,12 +176,23 @@ chunk; the chunk framing is the `WALFORMAT` marker's job.
 | `0x0c` | retired | fatal: policy tail without the committed `WireVersion` |
 | `0x0d` | `payloadTypeState` | current: `Term`, `Vote`, `Commit`, `VoteWindow` (48-byte record) |
 | `0x0e` | `payloadTypeSnapshot` | current: artifact `Compression` in the fixed region, four-field session policy tail followed by the committed `WireVersion` |
+| `0x0f` | `payloadTypeLogHold` | current: a replica's log hold, `Index`, `Term`, `Cause` (40-byte record; all-zero ends the hold) |
 
 Retired bytes are left unallocated, not named, so `replayRecord`'s default case
-refuses them. The next layout change takes `0x0f`.
+refuses them. The next layout change takes `0x10`.
 
-Every fatal error names the remedy: restore from a snapshot, or re-sync from
-peers. With every version number pinned, the ladder is the only thing that
+`0x0f` is new after rc.2. An rc.2 build refuses a log that holds a `0x0f`
+record with `ErrUnknownPayloadType`, as it refuses any byte it does not know,
+so going back to rc.2 after a hold was written is a cold downgrade: the
+replica's data directory has to be replaced. Nothing writes a hold yet; the
+first build that sets one is the boundary.
+
+Every fatal error names the remedy: restore from a snapshot, or [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
+After an upgrade across a boundary the
+[notes by release](user.md#upgrade-notes-by-release) mark as a wipe, the
+remedy is the whole-cluster wipe and restore of the
+[cold upgrade](user.md#upgrade-path), never a replacement one node at a time.
+With every version number pinned, the ladder is the only thing that
 detects a record-layout change, which is why a layout change must take a new
 byte.
 
@@ -203,7 +216,7 @@ A record without the magic is refused with `ErrSnapshotMetaCorrupt` whatever
 its size; no positional layout is read. Recovery refuses it
 (`ErrSnapshotCorrupt`) exactly as it refuses a missing record, and the DEK
 purge-floor scan treats its epoch as unknown and does not purge. The remedy is
-to wipe and re-sync from peers.
+to [replace the replica under a new replica ID](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
 
 An older binary reads a current record as corrupt. That fails safe (it
 suppresses DEK purging), but it means a downgrade is a wipe and restore.
@@ -279,6 +292,10 @@ barrier unsealed, or `StampSealedStateMACWithRootKey(rootKey, deploymentID,
 sealed)` when only the root key is in hand.
 
 ## Rolling upgrade: what v1.0.0 carries
+
+Which formats may change before v1.0.0, and what a release candidate must read,
+is the rule in [Format versioning](architecture.md#format-versioning). This
+section is what a v1.0 node carries for the upgrade after it.
 
 [Architecture question 3](architecture.md#open-questions-for-the-owner) binds
 a rolling upgrade across one MINOR by a fixed window and a switch committed
@@ -450,6 +467,7 @@ the owning package's `testdata/golden/`.
 | transport frame header | `transport.MarshalFrame` | `transport.ReadFrameHeader` | `pkg/internal/transport/testdata/golden/frame.bin` |
 | snapshot stream header | `(*SnapshotHeader).MarshalTo` | `(*SnapshotHeader).UnmarshalFrom` | `pkg/internal/transport/testdata/golden/snapshot-header.bin` |
 | `WALFORMAT` marker | `writeWALFormat` | `readWALFormat` | `pkg/logdb/waldb/testdata/golden/walformat.bin` |
+| WAL log hold record (`0x0f`) | `(*walShard).writeLogHold` | `(*walShard).replayLogHold` | `pkg/logdb/waldb/testdata/golden/log_hold.golden` |
 | WAL chunk framing | `encodeRecord` | `decodeRecord` | `pkg/logdb/waldb/testdata/golden/chunk.bin` |
 | WAL entries record (`0x0b`) | `(*walShard).writeEntries` | `(*walShard).replayEntries` | `pkg/logdb/waldb/testdata/golden/record-entries.bin` |
 | WAL state record (`0x0d`) | `(*walShard).writeState` | `(*walShard).replayState` | `pkg/logdb/waldb/testdata/golden/record-state.bin` |
@@ -461,6 +479,7 @@ the owning package's `testdata/golden/`.
 | `snapshot.meta` | `engine.MarshalSnapshotMeta` | `engine.ParseSnapshotMeta` | `pkg/internal/engine/testdata/golden/snapshot-meta.bin` |
 | at-rest snapshot frame context (`QRSNAP1`) | `(*SnapshotAAD).Frame` | rebuilt by the reader and authenticated | `pkg/internal/engine/testdata/golden/snapshot-frame-aad.bin` |
 | exported artifact (`QRSNAP01` header, payload, `QRSNTRLR` trailer) | `marshalSnapshotArtifactHeader`, `snapshotArtifactTrailer.marshal` | `readSnapshotArtifactHeader`, `parseSnapshotArtifactTrailer` | `pkg/testdata/golden/export-artifact.bin` |
+| `NodeHostDir/host.identity` (`QRHOSTID`) | `marshalHostIdentity` | `parseHostIdentity`, read on every start by `checkHostIdentity` | `pkg/testdata/golden/host-identity.bin` |
 | barrier ciphertext frame (epoch, algorithm, nonce, ciphertext and tag) | `(*Barrier).encryptLocked` | `(*Barrier).decryptLocked` | `pkg/seal/testdata/golden/barrier-frame.bin` |
 | sealed root key ciphertext (salt, nonce, wrapped key and tag) | `(*SoftwareStrategy).sealedFromCipher` | `(*SoftwareStrategy).UnsealRootKey` | `pkg/seal/testdata/golden/sealed-root-key.bin` |
 | sealed state MAC (version 2) | `sealedStateMAC` | `verifySealedStateMAC` | `pkg/seal/testdata/golden/sealed-state-mac.bin` |
@@ -473,7 +492,10 @@ map in a waldb input holds at most one entry, because the bootstrap and
 membership-section encoders walk Go maps in iteration order. Each test checks
 both directions: encoding the input reproduces the fixture byte for byte, and
 decoding the fixture yields the input field for field and encodes back to it.
-The shared helper is `pkg/internal/golden`.
+The shared helper is `pkg/internal/golden`. The disk format gate
+(`scripts/disk-compat-tests.go`) accepts its `Load` and `Check` in a
+compatibility test or literally named subtest: they are handed the test's `t`
+but start no subtest, unlike any other call of another package handed a `t`.
 
 The encrypted layouts (barrier frame, sealed root key) are written through
 `fixedNonceAEAD`, a test-only AEAD in `pkg/seal/golden_test.go` with the

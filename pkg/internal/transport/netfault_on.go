@@ -42,3 +42,46 @@ type netFaultAction = netfault.Action
 func netFaultDecide(shardID, from, to uint64) netFaultAction {
 	return netfault.Decide(shardID, from, to)
 }
+
+// netFaultSent registers with the injector that the send it identified id in
+// plan generation gen, and numbered seq on the link from->to, is on its way,
+// so the receiver's report of id can be judged against that send alone.
+func netFaultSent(from, to, id, gen, seq uint64) { netfault.Sent(from, to, id, gen, seq) }
+
+// netFaultReceived tells the injector the receiver of the link from->to took
+// the send identified id in plan generation gen, so it can count reordering
+// as received.
+func netFaultReceived(from, to, id, gen uint64) { netfault.Received(from, to, id, gen) }
+
+// netFaultRelease tells the injector a held copy was written or discarded.
+func netFaultRelease() { netfault.Release() }
+
+// netFaultSnapshotStarted asks the injector whether a snapshot stream from->to
+// may start: if its link is cut it may not (ok false); otherwise it returns the
+// identity the stream carries to its receiver. The check and the identity are
+// one step against cut changes.
+func netFaultSnapshotStarted(from, to uint64) (uint64, bool) {
+	return netfault.SnapshotStarted(from, to)
+}
+
+// netFaultSnapshotChunkWrite runs write, the write of a chunk of the snapshot
+// stream identified stream from->to, unless its link is cut, and reports
+// whether the chunk cleared the cut. The final chunk is checked, written and
+// recorded finished in one step against cut changes.
+func netFaultSnapshotChunkWrite(from, to, stream uint64, final bool, write func() error) (bool, error) {
+	return netfault.SnapshotChunkWrite(from, to, stream, final, write)
+}
+
+// netFaultSnapshotReceived tells the injector the receiver of the link
+// from->to received every chunk of the snapshot stream identified stream,
+// before the final chunk's rate-limit sleep and its handler run.
+func netFaultSnapshotReceived(from, to, stream uint64) {
+	netfault.SnapshotReceived(from, to, stream)
+}
+
+// netFaultSnapshotDelivered tells the injector the receiver of the link
+// from->to completed the snapshot stream identified stream and is about to
+// hand it to the recovery path.
+func netFaultSnapshotDelivered(from, to, stream uint64) {
+	netfault.SnapshotDelivered(from, to, stream)
+}

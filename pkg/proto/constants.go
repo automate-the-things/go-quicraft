@@ -21,38 +21,40 @@
 // with a 4-byte count prefix and entries sorted by key ascending for
 // deterministic output.
 //
-// # Compatibility contract: every format version is PINNED pre-release
+// # Compatibility contract: format versions were PINNED until v1.0.0-rc.1
 //
-// go-quicraft has not released v1.0.0. Until it does, EVERY wire and persisted
-// format version in this repository is pinned at its current value.
-// Most sit at 1:
+// Before v1.0.0-rc.1, EVERY wire and persisted format version in this
+// repository was pinned at its value then. Most sit at 1:
 // WireVersion, membershipFormatVersion, internal/transport.WireVersion,
 // logdb/waldb.membershipSectionVersion, logdb/waldb.walFormatVersion and
-// internal/engine.snapshotMetaVersion. Two sit at 2 and stay there: the
-// exported snapshot artifact (snapshotArtifactVersion in package quicraft) and
-// the sealed-state MAC (seal.sealedStateMACVersion). The rest of this comment
-// speaks of the formats this package owns, which sit at 1 and whose decoders
-// gate on EXACT equality with 1.
+// internal/engine.snapshotMetaVersion. Two sit at 2: the exported snapshot
+// artifact (snapshotArtifactVersion in package quicraft) and the sealed-state
+// MAC (seal.sealedStateMACVersion). The rest of this comment speaks of the
+// formats this package owns, whose decoders gate on EXACT equality.
 //
-// A layout change during this period is made IN PLACE, at the pinned version,
-// and the consuming repositories (go-qrdb and any other embedder) are
-// updated to match in the same change. Development clusters are WIPED and
-// re-synced rather than migrated. There is no dual-read path, no migration
-// window, and no legacy decode case, because there is no deployed data and no
-// deployed peer whose bytes anyone has promised to keep reading.
+// A layout change in that period was made IN PLACE, at the pinned version,
+// and the consuming repositories (go-qrdb and any other embedder) were
+// updated to match in the same change. Development clusters were WIPED and
+// re-synced rather than migrated. There was no dual-read path, no migration
+// window, and no legacy decode case, because there was no deployed data and
+// no deployed peer whose bytes anyone had promised to keep reading.
 //
 // The consequence is blunt and intended: two binaries built from different
-// pre-release commits may be mutually unreadable while BOTH stamp version 1.
-// Mixing them — over the wire, or over a data directory one of them wrote —
-// is unsupported, and the failure it produces is a decode error, not a
-// version mismatch that names itself. Rebuild every node and every consuming
-// repo from the same commit.
+// commits before v1.0.0-rc.1 may be mutually unreadable while BOTH stamp
+// version 1. Mixing them — over the wire, or over a data directory one of
+// them wrote — is unsupported, and the failure it produces is a decode
+// error, not a version mismatch that names itself. Data directories written
+// by v1.0.0-rc.1 or any earlier build are wiped, not upgraded: v1.0.0-rc.2
+// does not open them.
 //
-// The persisted formats freeze at v1.0.0: from that release none changes in
-// place, and a persisted version increments only under the rule the
-// compatibility documents state. From that point a bump means what it
-// normally means: a decoder that must be taught the old layout, a migration
-// story, and a supported window that widens rather than moves.
+// # Disk formats from v1.0.0-rc.2: the retained-directory rule
+//
+// From v1.0.0-rc.2 a persisted format never changes in place: a layout
+// change bumps that format's version, and the new build decodes both the old
+// and the new number. Each candidate after v1.0.0-rc.2, and v1.0.0 after the
+// last candidate, therefore opens the data directories written by the
+// candidate before it. A bump means what it normally means: a decoder taught
+// the old layout, and a supported window that widens rather than moves.
 //
 // # The transport pin ends at v1.0.0-rc.1
 //
@@ -66,14 +68,14 @@
 // wire_layout.golden fingerprints the reachable layout with the WireVersion it
 // was recorded at, TestWireLayoutGolden fails when the two disagree, and
 // scripts/check-wire-version.sh fails a release whose fingerprint moved since
-// the last release while the version did not. The persisted formats stay
-// pinned as described above until v1.0.0, where they freeze.
+// the last release while the version did not. The persisted formats follow
+// the retained-directory rule above.
 //
 // # Why the version byte stays
 //
 // Pinning the VALUE is not the same as removing the mechanism. Every format
-// still writes its version and still refuses anything that is not 1, for two
-// reasons. It is what makes the 1.0 bump possible at all: a format with no
+// still writes its version and still refuses any value it does not read, for
+// two reasons. It is what makes a bump possible at all: a format with no
 // discriminator cannot be superseded in band, which is exactly the state
 // Membership was in before it grew a leading byte, and a section with no
 // version byte is byte-indistinguishable from one whose first field happens to
@@ -138,7 +140,9 @@ import (
 // ErrUnsupportedVersion.
 //
 // It was pinned at 1 for the pre-release period, and the pin ends at
-// v1.0.0-rc.1: from that release onward, every release whose diff changes the
+// v1.0.0-rc.1, under the format versioning rule in
+// docs/compatibility/architecture.md: from that release onward, every release
+// whose diff changes the
 // layout of any type reachable from MessageBatch or SnapshotChunk bumps it
 // and sets PreviousWireVersion to the value it replaced. The release gate
 // (TestWireLayoutGolden and scripts/check-wire-version.sh) fails a release

@@ -79,6 +79,21 @@ API requests and per-tenant settings.
 | `seal.MustNewBarrier(cfg)` | `*Barrier`, panics | configuration from compile-time constants |
 | `seal.NewEpochBarrier` / `seal.MustNewEpochBarrier` | aliases | the same functions under the epoch-barrier name |
 
+## Testing against the next wire version
+
+`quicraft.WithNextWireWindow()` starts a host on the wire window the next build
+will run: current version `proto.WireVersion+1`, with this build's version as
+previous, for both the batch and the frame header. Hosts on it interoperate
+with hosts on this build until a shard of them commits the switch to the next
+version; after that a host on this build's window refuses their traffic with a
+`*WireVersionMismatchError` naming the sending peer and its version. An
+embedder uses it to test a mixed-version cluster and that refusal in its own
+test suite. No version constant changes.
+
+The option is for test binaries only: in any other binary `NewHost` returns
+`*NextWireWindowOutsideTestError` (`errors.Is` `ErrNextWireWindowOutsideTest`)
+before it touches the disk.
+
 ## Errors the version checks return
 
 Every one is fatal for the operation and none is retried. The remedy for each
@@ -103,6 +118,7 @@ format error is in [user.md](user.md#upgrade-path).
 | `ErrMemberIdentityRequired` | `pkg` | a member is added without an identity |
 | `ErrDuplicateMemberIdentity` | `pkg` | one identity is bound to two replicas |
 | `*InvalidMemberError` | `pkg` | `StartShard` member identities are incomplete or inconsistent |
+| `ErrNextWireWindowOutsideTest` (`*NextWireWindowOutsideTestError`) | `pkg` | `NewHost` is given `WithNextWireWindow` in a binary that is not a test binary |
 
 ## Versioning and deprecation
 
@@ -113,8 +129,8 @@ format error is in [user.md](user.md#upgrade-path).
 - There is no deprecation window. A deprecated alias lives at most until the
   next minor version; `seal.ProtectedCredentials` was removed in 0.17.0 that
   way.
-- Every format version constant is pinned until 1.0
-  ([architecture.md](architecture.md#format-versions-are-pinned-until-the-first-production-release)).
+- Every format version constant follows the
+  [format versioning rule](architecture.md#format-versioning).
   None of them is exported for an embedder to compare against except
   `proto.WireVersion`.
 - `Membership.WireVersion` reports the shard's committed wire version (zero:

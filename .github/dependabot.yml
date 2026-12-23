@@ -78,6 +78,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # #1506: bincode 3.0.0 is a compile_error-only release; the crate uses the 1.x API.
+    ignore:
+      - dependency-name: bincode
+        versions: [">= 2"]
     groups:
       cargo-dependencies:
         patterns: ["*"]

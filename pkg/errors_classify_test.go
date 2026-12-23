@@ -73,6 +73,7 @@ func sentinelTable() []sentinelClassification {
 		{"ErrRejected", ErrRejected, false},
 		{"ErrAtRestEncryptionUnspecified", ErrAtRestEncryptionUnspecified, false},
 		{"ErrAtRestEncryptionConflict", ErrAtRestEncryptionConflict, false},
+		{"ErrNextWireWindowOutsideTest", ErrNextWireWindowOutsideTest, false},
 		{"ErrDirLocked", ErrDirLocked, false},
 		{"ErrHostIdentityMismatch", ErrHostIdentityMismatch, false},
 		{"ErrBarrierPlaintextLogDB", ErrBarrierPlaintextLogDB, false},
@@ -151,6 +152,9 @@ func sentinelTable() []sentinelClassification {
 		// operator supplies different material.
 		{"ErrMTLSReload", ErrMTLSReload, false},
 		{"ErrNodeIdentityChanged", ErrNodeIdentityChanged, false},
+		{"ErrNilPeerVerifier", ErrNilPeerVerifier, false},
+		{"ErrPeerVerifierWithoutTransport", ErrPeerVerifierWithoutTransport, false},
+		{"ErrPeerVerification", ErrPeerVerification, false},
 		{"ErrIncompleteMTLSConfig", ErrIncompleteMTLSConfig, false},
 		{"ErrInvalidCACert", ErrInvalidCACert, false},
 		{"ErrNoLocalCertificate", ErrNoLocalCertificate, false},
@@ -160,6 +164,7 @@ func sentinelTable() []sentinelClassification {
 		{"ErrNonVotingRoleInMembers", ErrNonVotingRoleInMembers, false},
 		{"ErrImportLayoutUnknown", ErrImportLayoutUnknown, false},
 		{"ErrImportMembershipInvalid", ErrImportMembershipInvalid, false},
+		{"ErrImportMembershipUnsafe", ErrImportMembershipUnsafe, false},
 		{"ErrImportDataDirMismatch", ErrImportDataDirMismatch, false},
 		{"ErrImportSnapshotDirExists", ErrImportSnapshotDirExists, false},
 

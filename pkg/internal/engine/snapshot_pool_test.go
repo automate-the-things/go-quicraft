@@ -2555,8 +2555,6 @@ func TestSnapshotPool_SaveSnapshot_MembershipMultiNode(t *testing.T) {
 
 	// Create a 3-node membership via LogReader and Peer.
 	var shardID, replicaID uint64 = 30, 1
-	ldb2 := newTestLogDB()
-	lr := logdb.NewLogReader(shardID, replicaID, ldb2)
 	ms := proto.Membership{
 		ConfigChangeID: 5,
 		Addresses: map[uint64]string{
@@ -2568,17 +2566,16 @@ func TestSnapshotPool_SaveSnapshot_MembershipMultiNode(t *testing.T) {
 			4: "observer1:9000",
 		},
 	}
-	lr.ApplySnapshot(proto.Snapshot{
-		Index:      0,
-		Term:       0,
-		Membership: ms,
-	})
+	// The state machine stands at 200, so the log holds, commits and folds
+	// entries 1..200 as a running shard's would before a save at 200.
+	lr := newCommittedTestLogReader(t, shardID, replicaID, ms, 200)
 	cfg := config.Config{ShardID: shardID, ReplicaID: replicaID, CompactionOverhead: 50}
 	cfg.SetDefaults()
 	peer, err := raft.NewPeer(cfg, lr, nil)
 	if err != nil {
 		t.Fatalf("failed to create peer: %v", err)
 	}
+	foldTestPeerThrough(t, peer, 200)
 
 	ss := newSnapshotTestSnapshotter(200)
 	node := NewNode(peer, nil, lr, cfg, ss, tmpDir, nil)

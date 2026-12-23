@@ -56,6 +56,14 @@ Rejected before any work: a done context, a closed or draining host, an unknown
 shard, a witness, a full disk, an oversized command, and no known leader, which
 returns `*NotLeaderError` at once rather than waiting for a timeout.
 
+The leader checks every proposed entry again before it appends it: an entry
+over the shard's payload limit, or whose type is not one a caller may propose,
+is refused alone, and the other proposals batched with it are appended and
+apply. A proposal made on the leader gets the refusal at once. A proposal a
+follower forwarded to the leader is not: the leader does not report the
+refusal to the follower, and the caller sees its context deadline expire
+(`ErrTimeout`).
+
 Session-bearing variants are in
 [`../client-sessions/api.md`](../client-sessions/api.md).
 

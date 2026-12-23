@@ -18,7 +18,7 @@
 //
 // Run:
 //
-//	make fuzz-raft                              # both targets, FUZZ_TIME each
+//	make fuzz-raft                              # every target, FUZZ_TIME each
 //	go test -tags=quicraft_fuzz -run=Fuzz -fuzz=FuzzRaftStepSequence \
 //	    -fuzztime=120s ./pkg/internal/raft/
 //
@@ -83,5 +83,38 @@ func FuzzRaftLogRecovery(f *testing.F) {
 	f.Fuzz(func(t *testing.T, first, count, entryTerm, snapIndex, snapTerm, commit uint64) {
 		runLogRecoveryCase(t, randomLogRecoveryCase(
 			first, count, entryTerm, snapIndex, snapTerm, commit))
+	})
+}
+
+// FuzzConfigFold fuzzes a follower through appends, commits, replaced tails,
+// read failures, restarts and snapshots (see runConfigFoldSequence) and
+// asserts after every step that the fold marker is never above the commit
+// index and that the membership is the plain fold of the committed entries 1
+// to the marker. The harness and its seeds live in config_fold_test.go, which
+// carries no build tag: TestConfigFold_Seeds replays them on every ordinary
+// test run.
+func FuzzConfigFold(f *testing.F) {
+	quietLogs(f)
+	for _, seed := range configFoldSeeds() {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		runConfigFoldSequence(t, data)
+	})
+}
+
+// FuzzConfigFoldInFlight fuzzes the fold case of FuzzConfigFold with a
+// heartbeat of the leader stepped between every GetUpdate and its Commit (see
+// runFoldInFlightSequence), and asserts that the heartbeat never folds past the
+// index already delivered to Commit. The harness and its seeds live in
+// fold_retry_test.go, which carries no build tag: TestFoldRetry_InFlightSeeds
+// replays them on every ordinary test run.
+func FuzzConfigFoldInFlight(f *testing.F) {
+	quietLogs(f)
+	for _, seed := range foldInFlightSeeds() {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		runFoldInFlightSequence(t, data)
 	})
 }

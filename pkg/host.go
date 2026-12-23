@@ -35,6 +35,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
@@ -215,9 +216,17 @@ type hostOptions struct {
 	fsys              snapshotFS
 	// wire is the host's wire window; zero means transport.DefaultWireWindow.
 	wire transport.WireWindow
+	// nextWireWindow is set by WithNextWireWindow; NewHost refuses it
+	// outside a test binary.
+	nextWireWindow bool
 	// wireSwitchFault, when set, is consulted before each wire-version switch
 	// proposal and refuses it with the error it returns. Only tests set it.
 	wireSwitchFault func() error
+	// peerVerifier is the transport's peer-verification hook; nil runs no
+	// exchange. Set only by WithPeerVerifier, which also sets
+	// peerVerifierSet so NewHost can refuse WithPeerVerifier(nil).
+	peerVerifier    transport.PeerVerifier
+	peerVerifierSet bool
 }
 
 // HostOption configures optional Host dependencies.
@@ -386,6 +395,51 @@ func WithoutTransport() HostOption {
 func withWireWindow(w transport.WireWindow) HostOption {
 	return func(o *hostOptions) {
 		o.wire = w
+	}
+}
+
+// WithPeerVerifier sets the host's one peer-verification hook. On every
+// transport connection, in both directions, after the TLS 1.3 handshake and
+// before any Raft message is accepted, each end sends the proof v.Prove made
+// over the connection's TLS exporter value for its direction and passes the
+// proof it received, with the peer's verified certificate chain and the same
+// value, to v.Verify. A peer whose proof is missing, refused or made for
+// another connection is refused with a *PeerVerificationError and none of its
+// Raft messages is processed; EventListener.OnPeerVerificationFailed reports
+// it. The transport treats the proof as bytes: it names no algorithm.
+//
+// The hook is set once and is never changed while the host runs. Without
+// this option no proof is sent or expected. A host with a hook and a host
+// without one refuse each other, so a running cluster is converted with every
+// node at once, not by rolling restart (docs/quic-transport/user.md, "Peer
+// verification"). NewHost refuses a nil v (ErrNilPeerVerifier) and the
+// option on a host without a transport (ErrPeerVerifierWithoutTransport).
+func WithPeerVerifier(v PeerVerifier) HostOption {
+	return func(o *hostOptions) {
+		o.peerVerifier = v
+		o.peerVerifierSet = true
+	}
+}
+
+// isTestBinary reports whether this process is a test binary. A variable so
+// a test can take the release-binary path of NewHost.
+var isTestBinary = testing.Testing
+
+// WithNextWireWindow starts the host on the wire window the next build will
+// run: current version WireVersion+1 with this build's version as previous,
+// for the batch and the frame header alike. It emulates the next release in
+// one process, so an embedder can test a mixed-version cluster and its
+// refusal of a peer outside the window. It is for tests only: NewHost
+// refuses it with *NextWireWindowOutsideTestError (errors.Is
+// ErrNextWireWindowOutsideTest) in a binary that is not a test binary.
+func WithNextWireWindow() HostOption {
+	return func(o *hostOptions) {
+		o.wire = transport.WireWindow{
+			Proto:         proto.WireWindow{Current: proto.WireVersion + 1, Previous: proto.WireVersion},
+			FrameCurrent:  transport.WireVersion + 1,
+			FramePrevious: transport.WireVersion,
+		}
+		o.nextWireWindow = true
 	}
 }
 
@@ -2268,13 +2322,17 @@ func (c *hostEngineCallback) OnApplied(shardID uint64, entries []proto.Entry, re
 	}
 }
 
-// completeAppliedReads stores newLastApplied as ns's applied index and
-// completes every confirmed pending read it satisfies, both under
-// pendingReadsMu (see OnApplied for why the store and the scan share the
-// lock). The completed reads' latencies are observed after the lock is
-// released, each after its read was completed: the MetricsCollector is user
-// code and must neither run under pendingReadsMu nor stand between a
-// confirmed read and its caller.
+// completeAppliedReads raises ns's applied index to newLastApplied and
+// completes every confirmed pending read the resulting index satisfies, both
+// under pendingReadsMu (see OnApplied for why the store and the scan share
+// the lock). The applied index only rises, never falls (#1600): a
+// compare-and-swap loop stores newLastApplied only when it is above the
+// current value, so the apply that follows a snapshot recovery below the
+// current index leaves it unchanged, and the reads are completed against the
+// resulting (maximum) applied index. The completed reads' latencies are
+// observed after the lock is released, each after its read was completed:
+// the MetricsCollector is user code and must neither run under
+// pendingReadsMu nor stand between a confirmed read and its caller.
 func (c *hostEngineCallback) completeAppliedReads(ns *nodeState, shardID, newLastApplied uint64) {
 	var latencyBuf [8]time.Duration
 	latencies := func() []time.Duration {
@@ -2282,9 +2340,16 @@ func (c *hostEngineCallback) completeAppliedReads(ns *nodeState, shardID, newLas
 		observe := c.h.metrics != nil
 		ns.pendingReadsMu.Lock()
 		defer ns.pendingReadsMu.Unlock()
-		ns.lastApplied.Store(newLastApplied)
+		applied := ns.lastApplied.Load()
+		for newLastApplied > applied {
+			if ns.lastApplied.CompareAndSwap(applied, newLastApplied) {
+				applied = newLastApplied
+				break
+			}
+			applied = ns.lastApplied.Load()
+		}
 		for key, pr := range ns.pendingReads {
-			if pr.confirmed && newLastApplied >= pr.readIndex {
+			if pr.confirmed && applied >= pr.readIndex {
 				// Read before the release, after which rs may be recycled.
 				createdAt := pr.rs.createdAt
 				pr.rs.complete(RequestResult{Value: pr.readIndex})
@@ -2850,6 +2915,17 @@ func (c *hostEngineCallback) OnSnapshotCompleted(shardID uint64, index uint64, o
 	// entries in hand, so compacting them afterwards loses nothing.
 	if err == nil && op == engine.SnapshotRecover {
 		c.reconcileMembershipFromPeer(shardID, ns)
+		// The recovered state machine reflects index, and nothing else
+		// may move the applied index: a replica caught up by
+		// InstallSnapshot alone has no entry past the snapshot, so
+		// OnApplied never fires and a read confirmed at or below index
+		// (SyncGetShardMembership's fence) would wait to its deadline.
+		// The snapshot pool wakes the step worker before this callback,
+		// so OnApplied may already be advancing past index: the
+		// comparison and the store share pendingReadsMu (the raise in
+		// completeAppliedReads), and neither an older snapshot nor a
+		// racing apply above this one is ever overwritten by it.
+		c.completeAppliedReads(ns, shardID, index)
 	}
 
 	// Fire event listener callbacks — dispatched, never inline: see
@@ -3506,6 +3582,13 @@ func translateSnapshotError(err error) error {
 		// means and why it classifies as Temporary. A retry takes the snapshot.
 		return ErrAborted
 	}
+	if errors.Is(err, engine.ErrSnapshotMembershipBehind) {
+		// The save was refused because the membership fold had not yet read
+		// every committed config change at or below the snapshot's index. The
+		// peer's next tick reads the window, so it clears on its
+		// own, like the case above. A retry takes the snapshot.
+		return ErrAborted
+	}
 	var tooLarge *engine.SnapshotTooLargeError
 	if errors.As(err, &tooLarge) {
 		return &SnapshotTooLargeError{ShardID: tooLarge.ShardID, MaxSize: tooLarge.Limit}
@@ -3555,10 +3638,13 @@ type Host struct {
 	// warning fires once per shard instead of once per snapshot operation.
 	barrierFallbackWarned sync.Map // map[uint64]struct{}
 	metrics               MetricsCollector
-	engine                *engine.Engine
-	registry              *registry.Registry
-	sender                engine.MessageSender
-	transport             *transport.QUICTransport // nil when transport is disabled
+	// logMemSrc is the log-memory source this host installed on metrics,
+	// nil when the collector or the LogDB does not report log memory.
+	logMemSrc *logMemorySource
+	engine    *engine.Engine
+	registry  *registry.Registry
+	sender    engine.MessageSender
+	transport *transport.QUICTransport // nil when transport is disabled
 	// msgHandler is the handler installed on transport, nil without one.
 	msgHandler *hostMessageHandler
 	// dirLock is the exclusive lock on NodeHostDir (hostLockFileName),
@@ -4026,6 +4112,12 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 		opt(options)
 	}
 
+	// The next build's wire window exists for tests only. Checked before
+	// anything touches the disk, so a refused host leaves no directories.
+	if options.nextWireWindow && !isTestBinary() {
+		return nil, ErrNextWireWindowOutsideTest
+	}
+
 	// At-rest encryption is a decision the caller states, never one it
 	// reaches by omission. Checked before anything touches the disk, so a
 	// refused host leaves no directories behind.
@@ -4063,6 +4155,19 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	// flag: otherwise the field would silently do nothing but disable the
 	// mTLS check, which is exactly backwards.
 	transportDisabled := options.disableTransport || cfg.TransportConfig.TransportDisabled
+
+	// A peer-verification hook is a security decision the caller states: a
+	// nil one would silently run no exchange, and one on a host without a
+	// transport would check nothing. Both are refused before anything
+	// touches the disk.
+	if options.peerVerifierSet {
+		switch {
+		case options.peerVerifier == nil:
+			return nil, ErrNilPeerVerifier
+		case transportDisabled:
+			return nil, ErrPeerVerifierWithoutTransport
+		}
+	}
 
 	cfg.SetDefaults()
 	if err := cfg.Validate(); err != nil {
@@ -4237,6 +4342,7 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	if !transportDisabled {
 		trCfg := buildTransportConfig(cfg)
 		trCfg.Wire = wire
+		trCfg.PeerVerifier = options.peerVerifier
 		// Wire transport metrics when a MetricsCollector is provided. The
 		// transport's internal TransportMetrics interface matches the
 		// public MetricsCollector's TransportMetrics methods.
@@ -4405,6 +4511,21 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	cb := &hostEngineCallback{h: h}
 	eng.SetCallback(cb)
 
+	// Report the log store's in-memory entry bytes before the engine and the
+	// listener start: the collector is embedder code, and a callback that
+	// panics or calls runtime.Goexit here ends NewHost with nothing started
+	// that no host could close. The cleanup is deferred before the setter
+	// runs, and it runs on a panic or a runtime.Goexit too: a failed NewHost
+	// revokes the source it handed the collector, so a collector that kept
+	// the callback can neither reach the failed host's log store nor read
+	// its bytes. Close detaches it.
+	defer func() {
+		if !started {
+			h.detachLogMemorySource()
+		}
+	}()
+	h.attachLogMemorySource()
+
 	// Start the engine worker pipeline.
 	eng.Start()
 
@@ -4486,6 +4607,175 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 
 	started = true
 	return h, nil
+}
+
+// logMemorySource is the revocable log-memory callback one host hands its
+// metrics collector. The collector may keep the callback for as long as it
+// likes: once the host revokes it, it reads 0 and no longer references the
+// host's log store.
+type logMemorySource struct {
+	rep atomic.Pointer[logdb.LogMemoryReporter]
+}
+
+// total reads the log store's in-memory entry bytes, 0 once revoked.
+func (s *logMemorySource) total() uint64 {
+	rep := s.rep.Load()
+	if rep == nil {
+		return 0
+	}
+	return (*rep).TotalLogMemory()
+}
+
+// revoke drops the log store: the callback reads 0 from now on.
+func (s *logMemorySource) revoke() { s.rep.Store(nil) }
+
+// logMemoryOwners maps a collector, as logMemoryCollector returns it, to
+// the source of the host that owns its log-memory gauge: the first host that
+// installs its source on the collector owns the gauge until it closes. A
+// later host on the same collector installs nothing, and closing the owner
+// clears the gauge. The lock guards the map only: no collector call runs
+// with it held, so a collector that closes another host from its setter
+// does not deadlock.
+var logMemoryOwners struct {
+	mu     sync.Mutex
+	owners map[any]*logMemorySource
+}
+
+// logMemoryCollector returns the collector under the panic guard and the
+// sampling wrappers: the one whose gauge a host's source ends up in, which
+// hosts sharing it have in common whatever wraps it.
+func logMemoryCollector(c MetricsCollector) any {
+	for {
+		switch w := c.(type) {
+		case *safeMetricsCollector:
+			if w == nil {
+				return nil
+			}
+			c = w.inner
+		case *SampledMetricsCollector:
+			if w == nil {
+				return nil
+			}
+			c = w.MetricsCollector
+		default:
+			if c == nil {
+				return nil
+			}
+			return c
+		}
+	}
+}
+
+// setLogMemorySource hands total to the collector and reports whether its
+// setter returned normally: one that panicked installed nothing the host
+// can count on.
+func setLogMemorySource(lm LogMemoryMetrics, total func() uint64) bool {
+	if safe, ok := lm.(*safeMetricsCollector); ok {
+		return safe.setLogMemorySource(total)
+	}
+	lm.SetLogMemorySource(total)
+	return true
+}
+
+// logMemoryKey returns the map key of the host's collector, false when the
+// collector value cannot be a map key: such a host installs and clears its
+// own source without an owner record.
+func logMemoryKey(c MetricsCollector) (any, bool) {
+	k := logMemoryCollector(c)
+	if k == nil || !reflect.ValueOf(k).Comparable() {
+		return nil, false
+	}
+	return k, true
+}
+
+// attachLogMemorySource points the collector's log-memory gauge at the log
+// store when both support it. The host keeps its source before the
+// collector sees it, so cleanup can revoke a source whose install was
+// interrupted by a panic or a runtime.Goexit. The first host to install on a
+// collector owns its gauge; a later host on the same collector installs
+// nothing and logs that once. An install that panics or calls
+// runtime.Goexit does not make the host the owner.
+func (h *Host) attachLogMemorySource() {
+	lm, ok := h.metrics.(LogMemoryMetrics)
+	if !ok {
+		return
+	}
+	rep, ok := h.logdb.(logdb.LogMemoryReporter)
+	if !ok {
+		return
+	}
+	src := &logMemorySource{}
+	src.rep.Store(&rep)
+	h.logMemSrc = src
+	key, keyed := logMemoryKey(h.metrics)
+	if !keyed {
+		setLogMemorySource(lm, src.total)
+		return
+	}
+	logMemoryOwners.mu.Lock()
+	if _, owned := logMemoryOwners.owners[key]; owned {
+		logMemoryOwners.mu.Unlock()
+		h.logger.Warn("host installs no log-memory source: another host on the same metrics collector owns the gauge")
+		return
+	}
+	if logMemoryOwners.owners == nil {
+		logMemoryOwners.owners = make(map[any]*logMemorySource)
+	}
+	logMemoryOwners.owners[key] = src
+	logMemoryOwners.mu.Unlock()
+
+	installed := false
+	// Deferred, so it runs too when the setter ends this goroutine with
+	// runtime.Goexit: a failed install is not the owner.
+	defer func() {
+		if installed {
+			return
+		}
+		logMemoryOwners.mu.Lock()
+		if logMemoryOwners.owners[key] == src {
+			delete(logMemoryOwners.owners, key)
+		}
+		logMemoryOwners.mu.Unlock()
+	}()
+	installed = setLogMemorySource(lm, src.total)
+}
+
+// detachLogMemorySource revokes the host's log-memory source, so a closed or
+// failed host reports no bytes and the collector no longer reaches its log
+// store, whether or not the collector kept the callback. Only the host that
+// owns the collector's gauge clears it. A callback that panics or calls
+// runtime.Goexit ends only itself.
+func (h *Host) detachLogMemorySource() {
+	src := h.logMemSrc
+	if src == nil {
+		return
+	}
+	src.revoke()
+	lm, ok := h.metrics.(LogMemoryMetrics)
+	if !ok {
+		return
+	}
+	key, keyed := logMemoryKey(h.metrics)
+	if keyed {
+		logMemoryOwners.mu.Lock()
+		owner := logMemoryOwners.owners[key] == src
+		logMemoryOwners.mu.Unlock()
+		if !owner {
+			return
+		}
+	}
+	// The collector is embedder code running inside Close's stopOnce: a
+	// panic guard cannot stop a runtime.Goexit from ending this goroutine
+	// before the LogDB, the barriers and the directory lock are released,
+	// so the call runs isolated.
+	supervise.RunEach(1, func(int) { lm.SetLogMemorySource(nil) })
+	if keyed {
+		logMemoryOwners.mu.Lock()
+		if logMemoryOwners.owners[key] == src {
+			delete(logMemoryOwners.owners, key)
+		}
+		logMemoryOwners.mu.Unlock()
+	}
 }
 
 // copyIdentityMap returns a deep copy of a replicaID -> node identity map,
@@ -8899,9 +9189,9 @@ type importOptions struct {
 	identities    map[uint64]string
 }
 
-// WithImportMembership REPLACES the membership carried by the artifact with the
-// one given, so a shard whose quorum is permanently lost can be reconstituted
-// from the replicas that survive.
+// WithImportMembership REPLACES the membership carried by the artifact with a
+// new member list naming only the importing replica, so a shard whose quorum
+// is permanently lost can be restarted from the best replica that survives.
 //
 // # When this is the only option left
 //
@@ -8913,10 +9203,22 @@ type importOptions struct {
 // configuration. Without this option the data is intact on disk and permanently
 // unreachable.
 //
-// The recovery is: stop every surviving replica, export a snapshot from the most
-// up-to-date one, and import it on each survivor with the same membership map
-// naming only the survivors. Each then restarts into a configuration whose
-// quorum it can actually form.
+// # The recovery
+//
+// Stop every surviving replica and export a snapshot from the most up-to-date
+// one. Import it on a host holding no data for the shard, under a NEW replica
+// ID, with a member list naming only that replica. Start it, check the data,
+// then add the other replicas back with new IDs one at a time (RequestAddNode),
+// each on a host whose old data for the shard has been removed; each catches up
+// from the restored replica.
+//
+// The import refuses, with *ImportMembershipUnsafeError and before anything is
+// written, a member list naming more than the importing replica, and an
+// importing replica whose log goes past the snapshot. Two replicas restarted
+// from one list can each elect under it with different logs, and a replica
+// whose log runs past the snapshot keeps entries and votes the new
+// configuration never agreed on. The remedy for both is the one above: remove
+// the replica's data and import under a new replica ID.
 //
 // # This is unsafe, and deliberately so
 //
@@ -8926,31 +9228,20 @@ type importOptions struct {
 // silently lost, which is a Leader Completeness violation performed on purpose.
 // It is the correct trade only when the alternative is losing the shard
 // entirely, and only when the operator has established that the excluded
-// replicas are permanently gone rather than merely unreachable — a partitioned
-// replica that returns to a configuration it was written out of will be told it
-// is not a member, while still holding entries the new configuration never saw.
-//
-// Every surviving replica must be given the SAME map. Importing different
-// memberships on different survivors creates two configurations that each
-// believe they are authoritative, which is split-brain by construction.
+// replicas are permanently gone rather than merely unreachable. A survivor that
+// is not the import's source must not be started under its old replica ID
+// again: its data is removed and it rejoins under a new one.
 //
 // # What it replaces
 //
-// The map is the complete new VOTING membership: replicaID to raft address.
-// Observers and witnesses from the artifact are dropped, because a
-// disaster-recovery configuration should name exactly the replicas the operator
-// has verified. Shard POLICY carried by the artifact — session limits, witness
-// policy — is preserved; it is not membership.
+// The map is the complete new VOTING membership: the importing replica's ID to
+// its raft address. Observers and witnesses from the artifact are dropped.
+// Shard POLICY carried by the artifact — session limits, witness policy — is
+// preserved; it is not membership.
 //
-// The importing replica must appear in the map. Importing a configuration that
-// excludes the very replica doing the import produces a replica that cannot
-// participate in the shard it just restored, which is never what was meant.
-//
-// Identities travel separately (WithImportMemberIdentities). A survivor the
-// artifact already holds an identity for keeps it; a survivor it does not —
-// a replica that moved to a new keypair as part of the recovery — must be
-// given one, because on a host with a transport every member of the restored
-// configuration must have an identity or the import is refused.
+// Identities travel separately (WithImportMemberIdentities). On a host with a
+// transport the importing replica must have an identity, and it must be this
+// host's (Host.NodeIdentity), or the import is refused.
 func WithImportMembership(members map[uint64]string) ImportOption {
 	return func(o *importOptions) {
 		// Copy: the caller's map must not be able to change under the import,
@@ -8987,16 +9278,49 @@ func WithImportMemberIdentities(identities map[uint64]string) ImportOption {
 //
 // Split out of ImportSnapshot only to keep that function under the cyclomatic
 // limit; it sits at the threshold and this was the branch that tipped it.
+// importRecoveredMembership resolves the membership an import records
+// (importMembershipFor) and refuses the two values this host could not run
+// the shard on afterwards:
+//
+//   - the importing replica's own committed identity must be this host's, for
+//     the same reason StartShard checks its own entry: a wrong value here is
+//     persisted and every peer refuses this replica afterwards, and
+//   - a committed wire version outside this host's wire window is refused with
+//     *ImportWireVersionError: StartShard refuses a shard switched past the
+//     window, so the import would replace the snapshot and advance the log
+//     floor of a shard that then never starts.
+func (h *Host) importRecoveredMembership(
+	shardID, replicaID uint64,
+	artifact proto.Membership,
+	iopts importOptions,
+) (proto.Membership, error) {
+	ms, err := importMembershipFor(shardID, replicaID, artifact, iopts, h.transport != nil)
+	if err != nil {
+		return proto.Membership{}, err
+	}
+	if own := h.NodeIdentity(); own != "" {
+		if self := ms.Identities[replicaID]; self != "" && self != own {
+			return proto.Membership{}, &ImportMembershipInvalidError{
+				ShardID: shardID, ReplicaID: replicaID,
+				Reason: "the importing replica's identity in the membership is not this " +
+					"host's (Host.NodeIdentity); peers would refuse every message it sends",
+			}
+		}
+	}
+	if v, w := ms.WireVersion, h.WireWindow(); v != 0 && !w.Accepts(v) {
+		return proto.Membership{}, &ImportWireVersionError{
+			ShardID: shardID, ReplicaID: replicaID, WireVersion: v, Local: w,
+		}
+	}
+	return ms, nil
+}
+
 func importMembershipFor(
 	shardID, replicaID uint64,
 	artifact proto.Membership,
-	opts []ImportOption,
+	iopts importOptions,
 	requireIdentities bool,
 ) (proto.Membership, error) {
-	var iopts importOptions
-	for _, opt := range opts {
-		opt(&iopts)
-	}
 	ms, err := resolveImportMembership(shardID, replicaID, artifact, iopts)
 	if err != nil {
 		return proto.Membership{}, err
@@ -9391,22 +9715,26 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	// staged. A rejected override is an operator typo in a disaster-recovery
 	// runbook, and the operator should learn that without first having a
 	// partially written snapshot tree to reason about.
-	recoveredMembership, err := importMembershipFor(shardID, replicaID, header.Membership, opts,
-		h.transport != nil)
+	// The options are resolved once, here, and this one value is what every
+	// step below reads: the member list the one-replica rule is asked of is
+	// then the list the import records.
+	var iopts importOptions
+	for _, opt := range opts {
+		opt(&iopts)
+	}
+
+	recoveredMembership, err := h.importRecoveredMembership(shardID, replicaID, header.Membership, iopts)
 	if err != nil {
 		return err
 	}
-	// The importing replica's own committed identity must be this host's, for
-	// the same reason StartShard checks its own entry: a wrong value here is
-	// persisted and every peer refuses this replica afterwards.
-	if own := h.NodeIdentity(); own != "" {
-		if self := recoveredMembership.Identities[replicaID]; self != "" && self != own {
-			return &ImportMembershipInvalidError{
-				ShardID: shardID, ReplicaID: replicaID,
-				Reason: "the importing replica's identity in the membership is not this " +
-					"host's (Host.NodeIdentity); peers would refuse every message it sends",
-			}
-		}
+
+	// Refuse, before the first write, everything the log store would refuse
+	// to record. The hard state is written before the snapshot, so a refusal
+	// that came only from SaveSnapshot would leave the stored term raised to
+	// a value the replica cannot start with.
+	if err := checkImportSnapshotRecordable(shardID, replicaID, header.Index,
+		max(header.Term, 1), recoveredMembership); err != nil {
+		return err
 	}
 
 	// Serialise imports for this shard. Everything from here on reasons about
@@ -9425,12 +9753,28 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	// record must all describe this snapshot identically.
 	term := max(header.Term, 1)
 
+	// A new member list restarts one replica, which holds nothing past the
+	// snapshot. Asked before the recorded retry below, so a retry is held to
+	// the same rule, and before the first write, so a refusal leaves nothing.
+	if err := h.checkImportMemberList(shardID, replicaID, header.Index, iopts); err != nil {
+		return err
+	}
+	if iopts.membershipSet {
+		// The library sees one host only, so the rule that matters most here
+		// is the operator's to keep: exactly one host restores this shard.
+		h.logger.Warn("quicraft: importing a new member list; exactly one host restores "+
+			"this shard: before retrying on another host, stop this one and remove its "+
+			"data for this shard (SyncRemoveData), and after the restore add the other "+
+			"survivors as new replicas",
+			"shard", shardID, "replica", replicaID)
+	}
+
 	// The retry of an import that recorded this very snapshot and then failed
 	// while advancing the log floor. The snapshot and its directory are already
 	// in place; only the floor advance is left, and no later compaction would
 	// perform it, so the retry completes it instead of being refused below.
 	if done, err := h.completeRecordedImport(ctx, shardID, replicaID, header.Index, term,
-		header.OnDiskIndex, recoveredMembership, rawHeader, r, opts); err != nil || done {
+		header.OnDiskIndex, recoveredMembership, rawHeader, r, iopts); err != nil || done {
 		return err
 	}
 
@@ -9448,44 +9792,15 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 		return mapContextError(err)
 	}
 
-	snapBaseDir, snapDir, err := h.importSnapshotDir(shardID, replicaID, header.Index, opts)
+	snapBaseDir, snapDir, err := h.importSnapshotDir(shardID, replicaID, header.Index, iopts)
 	if err != nil {
 		return err
 	}
 
 	fsys := h.snapshotFsys()
-	// A destination that already exists is a directory this import did not
-	// create. It may be a retained snapshot the shard still recovers from, so
-	// neither writing into it nor removing it is permissible.
-	if _, statErr := fsys.Stat(snapDir); statErr == nil {
-		return &ImportSnapshotDirExistsError{
-			ShardID:   shardID,
-			ReplicaID: replicaID,
-			Index:     header.Index,
-			Dir:       snapDir,
-		}
-	} else if !os.IsNotExist(statErr) {
-		// The destination's existence is indeterminate; fail closed rather
-		// than proceed towards a rename that might clobber it.
-		return statErr
-	}
-
-	// Record the deepest pre-existing ancestor BEFORE MkdirAll: the directory
-	// fsync below must cover every directory this call creates (same
-	// bookkeeping as ReencryptSnapshotFile).
-	syncRoot := fsutil.DeepestExistingAncestorWith(fsys.Stat, snapDir)
-	stageParent := filepath.Dir(snapDir)
-	if mkdirErr := fsys.MkdirAll(stageParent, 0o750); mkdirErr != nil {
-		return mkdirErr
-	}
-
-	// Stage in a directory this call provably owns. The name cannot parse as
-	// "snapshot-<index>", so engine.listSnapshotDirs — and with it snapshot GC,
-	// the recovery fallback and the DEK purge-floor scan — never sees a
-	// half-written import.
-	stageDir, tempErr := fsys.MkdirTemp(stageParent, importStageDirPattern)
-	if tempErr != nil {
-		return tempErr
+	syncRoot, stageDir, err := h.prepareImportStageDir(fsys, shardID, replicaID, header.Index, snapDir)
+	if err != nil {
+		return err
 	}
 
 	fileSize, epoch, unpin, stageErr := h.stageImportedArtifact(
@@ -9584,6 +9899,12 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	// recoveredMembership was resolved before staging: the artifact's own,
 	// unless the operator is reconstituting a shard whose quorum is
 	// permanently lost.
+	//
+	// The hard state takes the snapshot's term first, so no crash point leaves
+	// the snapshot recorded under a lower stored term.
+	if termErr := h.importStoreSnapshotTerm(shardID, replicaID, term); termErr != nil {
+		return termErr
+	}
 	logdbSnap := logdb.Snapshot{
 		Index:       header.Index,
 		Term:        term,
@@ -9608,6 +9929,48 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	h.gcShardSnapshots(snapBaseDir, shardID, replicaID)
 
 	return h.finishImportLogFloor(shardID, replicaID, header.Index, snapDir)
+}
+
+// prepareImportStageDir checks that an import's destination snapDir does not
+// yet exist, creates its parent, and creates the staging directory the
+// artifact is written into before it is published. It returns the deepest
+// directory that existed before the call (the root of the directory fsync
+// chain) and the staging directory.
+func (h *Host) prepareImportStageDir(fsys snapshotFS, shardID, replicaID, index uint64, snapDir string) (string, string, error) {
+	// A destination that already exists is a directory this import did not
+	// create. It may be a retained snapshot the shard still recovers from, so
+	// neither writing into it nor removing it is permissible.
+	if _, statErr := fsys.Stat(snapDir); statErr == nil {
+		return "", "", &ImportSnapshotDirExistsError{
+			ShardID:   shardID,
+			ReplicaID: replicaID,
+			Index:     index,
+			Dir:       snapDir,
+		}
+	} else if !os.IsNotExist(statErr) {
+		// The destination's existence is indeterminate; fail closed rather
+		// than proceed towards a rename that might clobber it.
+		return "", "", statErr
+	}
+
+	// Record the deepest pre-existing ancestor BEFORE MkdirAll: the directory
+	// fsync below must cover every directory this call creates (same
+	// bookkeeping as ReencryptSnapshotFile).
+	syncRoot := fsutil.DeepestExistingAncestorWith(fsys.Stat, snapDir)
+	stageParent := filepath.Dir(snapDir)
+	if mkdirErr := fsys.MkdirAll(stageParent, 0o750); mkdirErr != nil {
+		return "", "", mkdirErr
+	}
+
+	// Stage in a directory this call provably owns. The name cannot parse as
+	// "snapshot-<index>", so engine.listSnapshotDirs — and with it snapshot GC,
+	// the recovery fallback and the DEK purge-floor scan — never sees a
+	// half-written import.
+	stageDir, tempErr := fsys.MkdirTemp(stageParent, importStageDirPattern)
+	if tempErr != nil {
+		return "", "", tempErr
+	}
+	return syncRoot, stageDir, nil
 }
 
 // advanceImportLogFloor advances the log compaction floor of a stopped shard
@@ -9839,6 +10202,46 @@ func (h *Host) checkImportAdvancesSnapshot(shardID, replicaID, index uint64) err
 	}
 }
 
+// checkImportMemberList refuses, before anything is written, an import whose
+// new member list (WithImportMembership) could not be restarted safely: a list
+// naming more than the importing replica, or an importing replica whose log
+// goes past the snapshot. An import that keeps the artifact's membership is
+// not a new member list and is not asked.
+//
+// A rewritten list is safe for exactly one replica holding nothing the
+// snapshot does not. Two replicas restarted from one list can each elect
+// under it while holding different logs, and entries past the snapshot are
+// entries, and votes, the new configuration never agreed on. Both have the
+// same remedy, which the error names: remove the replica's data and import
+// under a new replica ID.
+func (h *Host) checkImportMemberList(shardID, replicaID, index uint64, iopts importOptions) error {
+	if !iopts.membershipSet {
+		return nil
+	}
+	if n := len(iopts.membership); n > 1 {
+		return &ImportMembershipUnsafeError{
+			ShardID: shardID, ReplicaID: replicaID,
+			Reason: fmt.Sprintf("the member list names %d replicas; a new member list "+
+				"restarts one replica, as the only member", n),
+		}
+	}
+	first, count, err := h.logdb.EntryRange(shardID, replicaID)
+	if err != nil {
+		return err
+	}
+	if count > 0 {
+		if last := first + count - 1; last > index {
+			return &ImportMembershipUnsafeError{
+				ShardID: shardID, ReplicaID: replicaID,
+				Reason: fmt.Sprintf("the replica's log ends at index %d, past the snapshot's "+
+					"index %d; those entries were never part of the new configuration",
+					last, index),
+			}
+		}
+	}
+	return nil
+}
+
 // importAwaitsLogFloor reports whether an import of the snapshot (index, term,
 // onDiskIndex) is the retry of an earlier import that recorded this same
 // snapshot and then failed while advancing the log floor: the recorded
@@ -9903,7 +10306,7 @@ func logdbMembershipEqual(a, b logdb.Membership) bool {
 // normal import path.
 func (h *Host) completeRecordedImport(ctx context.Context, shardID, replicaID, index, term,
 	onDiskIndex uint64, membership proto.Membership, rawHeader []byte, r io.Reader,
-	opts []ImportOption) (done bool, err error) {
+	iopts importOptions) (done bool, err error) {
 	snapDir, pending, err := h.importAwaitsLogFloor(shardID, replicaID, index, term, onDiskIndex,
 		protoMembershipToLogDB(membership))
 	if err != nil || pending == nil {
@@ -9915,15 +10318,11 @@ func (h *Host) completeRecordedImport(ctx context.Context, shardID, replicaID, i
 	// refuses it, rather than completing an import under a layout it never
 	// used. importSnapshotDir itself refuses a declaration that contradicts
 	// the bootstrap record, and one that is missing when there is none.
-	_, wantDir, err := h.importSnapshotDir(shardID, replicaID, index, opts)
+	_, wantDir, err := h.importSnapshotDir(shardID, replicaID, index, iopts)
 	if err != nil {
 		return true, err
 	}
 	if filepath.Clean(wantDir) != filepath.Clean(snapDir) {
-		var iopts importOptions
-		for _, opt := range opts {
-			opt(&iopts)
-		}
 		// No bootstrap record states the layout, so the recorded snapshot
 		// directory is the only record of it.
 		return true, &ImportDataDirMismatchError{
@@ -9961,6 +10360,11 @@ func (h *Host) completeRecordedImport(ctx context.Context, shardID, replicaID, i
 			return true, refuse
 		}
 		return true, &SnapshotArtifactError{Reason: "artifact differs from the recorded import it retries"}
+	}
+	// The recorded import stored the snapshot's term before the snapshot;
+	// storing it again is a no-op unless the record predates that step.
+	if err := h.importStoreSnapshotTerm(shardID, replicaID, term); err != nil {
+		return true, err
 	}
 	return true, h.finishImportLogFloor(shardID, replicaID, index, snapDir)
 }
@@ -10032,6 +10436,79 @@ func readImportFloorPending(fsys snapshotFS, dir string) ([]byte, error) {
 	return b, nil
 }
 
+// importStoreSnapshotTerm stores at least term, the imported snapshot's term, in
+// the replica's hard state, durably, before the import records the snapshot.
+//
+// A replica's term is never below the term of anything in its log, the
+// snapshot included, and newRaft takes the term from the stored hard state
+// alone. Storing the snapshot's term here keeps every entry a restored shard
+// writes at a term above its snapshot's, which is what Raft's log comparison
+// relies on.
+//
+// A stored term at or above the snapshot's is kept as it is, so the term never
+// moves backwards. When the term is raised the vote is cleared: a vote belongs
+// to the term it was cast in, and the replica has cast none in the snapshot's
+// term. Commit and VoteWindow are kept.
+func (h *Host) importStoreSnapshotTerm(shardID, replicaID, term uint64) error {
+	state, _, err := h.logdb.ReadState(shardID, replicaID)
+	if err != nil && !errors.Is(err, logdb.ErrNoState) {
+		return err
+	}
+	if state.Term >= term {
+		return nil
+	}
+	state.Term = term
+	state.Vote = 0
+	return h.logdb.SaveState([]logdb.Update{{ShardID: shardID, ReplicaID: replicaID, State: state}})
+}
+
+// importTermHeadroom is how many terms an imported snapshot's term must stay
+// below proto.MaxTerm. raft.step refuses a message at or above proto.MaxTerm,
+// so a replica that imports a snapshot must keep room to campaign many times
+// (each campaign takes a new term) before it reaches that bound.
+const importTermHeadroom = 1 << 20
+
+// checkImportSnapshotRecordable refuses, before the import writes anything,
+// a snapshot the log store's SaveSnapshot would refuse: a position at or
+// above proto.MaxLogIndex / proto.MaxTerm, or a membership map larger than
+// the format holds. The import stores the snapshot's term in the hard state
+// before it records the snapshot, so a refusal that arrived only with the
+// second write would leave the first in place: a stored term the replica
+// cannot start with. term is the term the import records (already floored).
+//
+// It also refuses a term within importTermHeadroom of proto.MaxTerm, the bound
+// raft.step checks (raft's maxAdoptableTerm): a replica that stored such a
+// term would have too few campaigns left before every peer drops its
+// messages. The log store would record such a snapshot; the import does not.
+// The retry of a recorded import passes through here too, before it writes
+// the term.
+func checkImportSnapshotRecordable(shardID, replicaID, index, term uint64, m proto.Membership) error {
+	if err := (&proto.Snapshot{Index: index, Term: term}).CheckBounds(); err != nil {
+		return &SnapshotArtifactError{Reason: "snapshot position out of range", Err: err}
+	}
+	if term >= proto.MaxTerm-importTermHeadroom {
+		return &SnapshotArtifactError{
+			Reason: fmt.Sprintf("snapshot term %d leaves fewer than %d campaign terms "+
+				"before %d; an import accepts a term below %d", term, importTermHeadroom,
+				proto.MaxTerm, proto.MaxTerm-importTermHeadroom),
+			Err: proto.ErrTermOutOfRange,
+		}
+	}
+	for _, n := range []int{
+		len(m.Addresses), len(m.Observers), len(m.Witnesses),
+		len(m.Removed), len(m.Identities), len(m.RemovedIdentities),
+	} {
+		if n > proto.MaxMembershipEntries {
+			return &ImportMembershipInvalidError{
+				ShardID: shardID, ReplicaID: replicaID,
+				Reason: fmt.Sprintf("a membership map has %d entries; the membership format "+
+					"accepts at most %d", n, proto.MaxMembershipEntries),
+			}
+		}
+	}
+	return nil
+}
+
 // finishImportLogFloor advances the log floor and then clears the pending
 // marker. Only a failed floor advance is returned; once the floor is durable a
 // failed marker removal or directory fsync is logged and the import succeeds.
@@ -10084,11 +10561,7 @@ func (h *Host) finishImportLogFloor(shardID, replicaID, index uint64, snapDir st
 // The base is what engine.GCSnapshotDirs takes, and deriving it back out of the
 // destination path would re-hard-code the very layout this function exists to
 // keep in one place.
-func (h *Host) importSnapshotDir(shardID, replicaID, index uint64, opts []ImportOption) (baseDir, snapDir string, err error) {
-	var iopts importOptions
-	for _, opt := range opts {
-		opt(&iopts)
-	}
+func (h *Host) importSnapshotDir(shardID, replicaID, index uint64, iopts importOptions) (baseDir, snapDir string, err error) {
 	// The layout comes from what StartShard RECORDED, not from what the caller
 	// remembered to declare. resolveImportDataDir fails closed when it can
 	// prove neither.
@@ -10715,7 +11188,8 @@ func (h *Host) Close() error {
 		h.admitMu.Unlock() //nolint:staticcheck // empty critical section is the admission barrier
 		h.removeDataWG.Wait()
 
-		// Close LogDB.
+		// Close LogDB, after detaching it from the metrics collector.
+		h.detachLogMemorySource()
 		if h.logdb != nil {
 			if err := h.logdb.Close(); err != nil {
 				closeErr = errors.Join(closeErr, err)
@@ -10907,6 +11381,19 @@ func (h *Host) addPendingOp() {
 	h.pendingOps.Add(1)
 }
 
+// completePendingOpHook, when set, runs in completePendingOp after its CAS
+// has taken one from pendingOps and before it reads the draining flag. Tests
+// set it to hold a completion between those two steps; it is nil in
+// production, costing one atomic load per completion.
+var completePendingOpHook atomic.Pointer[func()]
+
+// runCompletePendingOpHook runs completePendingOpHook if one is set.
+func runCompletePendingOpHook() {
+	if hook := completePendingOpHook.Load(); hook != nil {
+		(*hook)()
+	}
+}
+
 // completePendingOp decrements the outstanding pending operations counter.
 // When the counter reaches 0 and the host is draining, the drain
 // notification channel is closed to unblock Drain().
@@ -10924,17 +11411,9 @@ func (h *Host) completePendingOp() {
 			return
 		}
 		if h.pendingOps.CompareAndSwap(current, current-1) {
+			runCompletePendingOpHook()
 			if current-1 <= 0 && h.draining.Load() {
-				h.drainCMu.Lock()
-				if h.drainC != nil {
-					select {
-					case <-h.drainC:
-						// Already closed.
-					default:
-						close(h.drainC)
-					}
-				}
-				h.drainCMu.Unlock()
+				h.releaseDrainIfIdle()
 			}
 			return
 		}
@@ -10942,6 +11421,36 @@ func (h *Host) completePendingOp() {
 		// under extreme contention from concurrent completePendingOp
 		// callers.
 		runtime.Gosched()
+	}
+}
+
+// releaseDrainIfIdle closes drainC when no operation is pending. A completion
+// calls it after its CAS reached zero and it then saw the draining flag, but
+// that zero may predate the flag: between the CAS and the flag check a new
+// operation can be admitted and Drain can start waiting for it, and closing
+// drainC on the old zero would let Drain return nil with that operation
+// pending (#1084). So pendingOps is read again here under admitMu.RLock: the
+// flag is raised under admitMu.Lock and admissions check it under RLock, so
+// once the flag is seen no further operation can be counted, and a read
+// taken under the lock after it is final. If it is above zero, the
+// completion of a still-pending operation closes drainC instead.
+//
+// Callers must not hold admitMu or drainCMu.
+func (h *Host) releaseDrainIfIdle() {
+	h.admitMu.RLock()
+	defer h.admitMu.RUnlock()
+	if h.pendingOps.Load() > 0 {
+		return
+	}
+	h.drainCMu.Lock()
+	defer h.drainCMu.Unlock()
+	if h.drainC != nil {
+		select {
+		case <-h.drainC:
+			// Already closed.
+		default:
+			close(h.drainC)
+		}
 	}
 }
 
@@ -12835,6 +13344,10 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 		leaderID, isLeader = 0, false
 	}
 	lastApplied := ns.lastApplied.Load()
+	var logMemory uint64
+	if rep, ok := h.logdb.(logdb.LogMemoryReporter); ok {
+		logMemory = rep.LogMemory(ns.shardID, ns.replicaID)
+	}
 
 	return &ShardInfo{
 		ShardID:              ns.shardID,
@@ -12847,6 +13360,7 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 		StateMachineType:     ns.smType,
 		StateMachineTypeName: proto.StateMachineTypeName(ns.smType),
 		Pending:              pending,
+		LogMemory:            logMemory,
 		Nodes:                nodesCopy,
 		Health:               h.shardHealth(ns, leaderID, lastApplied),
 		LastApplied:          lastApplied,
@@ -13138,6 +13652,7 @@ func buildTransportConfig(hc config.HostConfig) transport.Config {
 		MaxSnapshotReceiveMemory:  tc.MaxSnapshotReceiveMemory,
 		MaxMessageReceiveMemory:   tc.MaxMessageReceiveMemory,
 		SendBatchMaxSize:          tc.SendBatchMaxSize,
+		MaxSendQueueBytes:         hc.MaxSendQueueSize,
 		MaxDecompressedSize:       tc.MaxDecompressedSize,
 		MaxIncomingConnections:    tc.MaxIncomingConnections,
 		MaxConnectionsPerIP:       tc.MaxConnectionsPerIP,
@@ -13469,7 +13984,27 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 		}
 	}
 
-	return persisted, nil
+	// Step 4: a log hold alone is a restart. A replica whose log, state and
+	// snapshot are gone but whose hold survived lost acknowledged entries; it
+	// is not the shard's first start, and the bootstrap entry must not be
+	// written again over the log it lost.
+	held, holdErr := h.logHeld(shardID, replicaID)
+	if holdErr != nil {
+		return false, holdErr
+	}
+
+	return persisted || held, nil
+}
+
+// logHeld reports whether the replica has a log hold. A LogDB that is no
+// logdb.LogHoldStore can hold no hold.
+func (h *Host) logHeld(shardID, replicaID uint64) (bool, error) {
+	holds, ok := h.logdb.(logdb.LogHoldStore)
+	if !ok {
+		return false, nil
+	}
+	_, held, err := holds.GetLogHold(shardID, replicaID)
+	return held, err
 }
 
 // logdbMembershipToProto converts a logdb.Membership to a proto.Membership.

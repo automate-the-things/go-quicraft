@@ -11,9 +11,10 @@ a layout. The third is where the damage happens.
 ## Before you start
 
 - Go 1.27.4 or later, and `github.com/jeremyhahn/go-quicraft` as a dependency.
-- Every node and every consuming repository built from the same commit. Until
-  the first production release, format versions are pinned and layouts change
-  in place, so two binaries from different pre-release commits may be mutually
+- Every node and every consuming repository built from the same commit. Between
+  releases layouts change in place without a version move
+  ([format versioning](../compatibility/architecture.md#format-versioning)), so
+  two binaries from different unreleased commits may be mutually
   unreadable while both stamp the same version. The failure is a decode error, not a version
   mismatch that names itself.
 

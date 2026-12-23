@@ -16,6 +16,7 @@ package quicraft
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -78,7 +79,30 @@ const (
 	// leaderExecSealed: refused before execution by the leader of the
 	// request's term; its shard's barrier is sealed.
 	leaderExecSealed
+	// leaderExecTooLarge: refused before execution by the ready leader of
+	// the request's term; the request exceeds that leader's payload limit.
+	// The payload is the request size and the limit (leaderExecSizePayload).
+	leaderExecTooLarge
 )
+
+// leaderExecSizePayload encodes a leaderExecTooLarge refusal: the request
+// size and the leader's payload limit, big-endian.
+func leaderExecSizePayload(size, limit uint64) []byte {
+	return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, size), limit)
+}
+
+// leaderExecSizeRefusal decodes a leaderExecTooLarge payload into the error
+// the caller gets. A payload of any other length still reports the refusal,
+// without the sizes.
+func leaderExecSizeRefusal(payload []byte) error {
+	if len(payload) != 16 {
+		return &EntryTooLargeError{}
+	}
+	return &EntryTooLargeError{
+		Size:    binary.BigEndian.Uint64(payload[:8]),
+		MaxSize: binary.BigEndian.Uint64(payload[8:]),
+	}
+}
 
 // leaderExecOutcome is the answer to one attempt: its status and the reply
 // (or the handler's error text).
@@ -122,6 +146,9 @@ var leaderExecVerdicts = map[uint64]leaderExecVerdict{
 	}},
 	leaderExecSealed: {fail: func(_, _, _ uint64, _ []byte) error {
 		return ErrBarrierSealed
+	}},
+	leaderExecTooLarge: {fail: func(_, _, _ uint64, payload []byte) error {
+		return leaderExecSizeRefusal(payload)
 	}},
 }
 
@@ -626,6 +653,14 @@ func (h *Host) executeLeaderRequest(ctx context.Context, ns *nodeState, term uin
 		case <-ctx.Done():
 			return leaderExecOutcome{status: leaderExecNotLeader}
 		}
+	}
+	// The request is held to this leader's own payload limit, as a local
+	// caller's is in ExecuteOnLeader; a remote caller's limit may differ.
+	// Judged only once this replica is the ready leader of the request's
+	// term: a former leader answers as not leading, so the caller moves on
+	// to the leader that may take the request.
+	if limit := effectiveMaxPayload(ns.cfg.MaxProposalPayloadSize, ns.cfg.MaxEntrySize); uint64(len(request)) > limit {
+		return leaderExecOutcome{status: leaderExecTooLarge, payload: leaderExecSizePayload(uint64(len(request)), limit)}
 	}
 	// Only the leader of the request's term reports a missing handler: from
 	// any other replica the caller would take the configuration error for

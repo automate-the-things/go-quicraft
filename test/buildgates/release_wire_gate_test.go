@@ -4,6 +4,8 @@
 package buildgates
 
 import (
+	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -204,4 +206,71 @@ func (f *releaseFixture) pushWireBaseline(tag string) {
 	f.git("-c", "tag.gpgsign=false", "tag", tag)
 	f.git("push", "-q", fixtureRemote, "refs/tags/"+tag)
 	f.git("tag", "-d", tag)
+}
+
+// TestReleaseWireGateFailureStopsTheRelease pins that a failed wire gate stops
+// make release and make release-candidate even when the disk gate, which runs
+// after it, passes (#1505). The fixture carries the disk gate and every disk
+// fixture, unchanged since the baseline, and is otherwise releasable: the
+// remote holds main and the CHANGELOG names the version. Only the moved wire
+// layout stands between it and a published tag.
+func TestReleaseWireGateFailureStopsTheRelease(t *testing.T) {
+	const maintainer = "release@example.invalid"
+	key, pub := newSigningKey(t)
+
+	list := exec.CommandContext(t.Context(), "bash", diskGateScript, "--list")
+	list.Dir = repoRoot
+	listed, err := list.Output()
+	if err != nil {
+		t.Fatalf("%s --list: %v", diskGateScript, err)
+	}
+	carried := append([]string{diskGateScript}, strings.Fields(string(listed))...)
+
+	for _, tc := range []struct{ target, version, heading string }{
+		{"release", "v0.9.5", "\n## [0.9.5] - 2026-01-02\n\n- fixture stable\n"},
+		{"release-candidate", "v0.9.5-rc.2", "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n"},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			f := newReleaseFixture(t, true)
+			f.signWith(maintainer, key, true, true)
+			signers := writeSigners(t, maintainer+" "+pub)
+			for _, name := range carried {
+				p := filepath.Join(f.dir, name)
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatalf("mkdir %s: %v", name, err)
+				}
+				writeFile(t, p, readFile(t, filepath.Join(repoRoot, name)), 0o644)
+			}
+			f.git("add", ".")
+			f.git("commit", "-qm", "carry the disk gate and its fixtures")
+			f.pushWireBaseline("v0.9.4")
+
+			golden := filepath.Join(f.dir, "pkg/proto/testdata/wire_layout.golden")
+			moved := regexp.MustCompile(`(?m)^sha256 .*$`).ReplaceAllString(readFile(t, golden), "sha256 "+strings.Repeat("0", 64))
+			writeFile(t, golden, moved, 0o644)
+			appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), tc.heading)
+			f.git("add", ".")
+			f.git("commit", "-qm", "move the wire layout without a version bump")
+			f.git("push", "-q", fixtureRemote, "refs/heads/main:refs/heads/main")
+			pushed := f.remoteRefs()
+			before := f.version()
+
+			out, err := f.make(tc.target, "VERSION="+tc.version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
+			if err == nil {
+				t.Fatalf("%s SUCCEEDED with the wire layout moved and the disk layouts unchanged:\n%s\nremote:\n%s", tc.target, out, f.remoteRefs())
+			}
+			if !strings.Contains(out, "WireVersion did not") {
+				t.Errorf("%s failed, but not at the wire gate:\n%s", tc.target, out)
+			}
+			if strings.Contains(out, "check-disk-format:") {
+				t.Errorf("%s ran the disk gate after the wire gate failed:\n%s", tc.target, out)
+			}
+			if got := f.version(); got != before {
+				t.Errorf("VERSION = %q after a refused release, want %q", got, before)
+			}
+			if refs := f.remoteRefs(); refs != pushed {
+				t.Errorf("the remote changed after a refused release:\n%s\nwant:\n%s", refs, pushed)
+			}
+		})
+	}
 }

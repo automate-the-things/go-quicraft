@@ -34,6 +34,8 @@ RELEASE_ALLOWED_SIGNERS ?= .release-allowed-signers
 RELEASE_REMOTE          ?= dev
 unexport VERSION RELEASE_REMOTE RELEASE_GIT RELEASE_ALLOWED_SIGNERS
 unexport BUILD_VERSION GIT_COMMIT BUILD_DATE
+# test-upgrade's UPGRADE_FROM is caller-supplied the same way (#1512).
+unexport UPGRADE_FROM
 override BUILD_VERSION := $(shell cat VERSION 2>/dev/null || echo "0.0.1-alpha")
 override GIT_COMMIT    := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 override BUILD_DATE    := $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -197,6 +199,12 @@ CLUSTERPROOF_DIR := ./test/clusterproof
 # every integration target and shard beside INT_TEST_DIR.
 DURABLE_DIR     := ./test/durable
 IT_TEST_DIRS    := $(INT_TEST_DIR) $(CLUSTERPROOF_DIR) $(DURABLE_DIR)
+# The rolling-upgrade harness (#1465): integration-tagged, but run only by
+# test-upgrade, which builds the previous build first; not in IT_TEST_DIRS.
+UPGRADE_DIR     := ./test/upgrade
+# UPGRADE_FROM is the previous build test-upgrade upgrades from: a tag or a
+# commit. Empty picks the newest v*-rc.* tag not at HEAD.
+UPGRADE_FROM    ?=
 
 # Performance comparison paths
 PERF_DIR        := ./test/performance
@@ -355,6 +363,34 @@ integration-test-clusterproof-ci:
 	$(GOTEST) -timeout=120s -run '^TestClusterproofCI|^TestCIGateTiersMatchTheJobs$$' ./test/buildgates/
 	$(MAKE) test-clusterproof
 
+# The release SBOM feature uses host Go builds, a temporary signing fixture
+# and the actual release generator on a clean checkout (no Docker or private
+# release key is needed for this proof).
+.PHONY: integration-test-sbom
+integration-test-sbom:
+	$(call run-tests,./test/buildgates,^TestReleaseSBOM)
+	@set -eu; \
+	work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; \
+	read -r version < VERSION; \
+	commit=$$(git rev-parse HEAD); \
+	python3 scripts/release-sbom.py generate "$$work/sboms" "v$$version" "$$commit"
+
+# test-upgrade: builds the node program against UPGRADE_FROM and against this
+# tree, then restarts three replicas from the old build onto the new one over
+# the same directories under constant writes; every acknowledged write must
+# be on every replica (#1465). Fails, never skips, when UPGRADE_FROM does not
+# resolve (git fetch --tags first).
+# UPGRADE_FROM reaches the recipe as data: exported through $(value ...) and
+# read as the quoted shell variable UPGRADE_REF, never substituted into the
+# recipe text, so neither make nor the shell runs any part of it (#1512).
+.PHONY: test-upgrade
+test-upgrade: export override UPGRADE_REF := $(value UPGRADE_FROM)
+test-upgrade:
+	@out=$$(mktemp -d) && trap 'rm -rf "$$out"' EXIT && \
+	envs=$$(./test/upgrade/build.sh "$$UPGRADE_REF" "$$out") && \
+	echo "$$envs" && \
+	env $$envs $(GOTEST) -tags=integration -timeout=1200s $(UPGRADE_DIR)/...
+
 # ============================================================================
 # Integration tests (always run in devcontainer)
 # ============================================================================
@@ -436,19 +472,47 @@ ci-integration:
 #
 # NETFAULT_PKGS lists every package with a quicraft_netfault test. Packages run
 # whole (no -run filter); the recipe fails if a tagged package is missing here.
-NETFAULT_PKGS := $(INT_TEST_DIR)/e2e/... $(INT_TEST_DIR)/host/...
+# NETFAULT_EVIDENCE_RUN picks the tests of FAULT_LIN_PKGS that start no
+# cluster (the recovery evidence checks), so a pull request runs them; the
+# real-time fault cases stay in ci-fault-linearizability. The recipe fails if
+# the pattern matches no test.
+# The transport's netfault tests are untagged files that switch on the tagged
+# netfault_on.go, so the check scans NETFAULT_SRC_DIRS for any tagged file.
+NETFAULT_SRC_DIRS := ./pkg/internal/transport
+NETFAULT_EVIDENCE_RUN := ^TestFaults_(Recovery|CountingJoiner)
+NETFAULT_PKGS := $(INT_TEST_DIR)/e2e/... $(INT_TEST_DIR)/host/... ./pkg/internal/transport/...
 
 .PHONY: ci-netfault
 ci-netfault:
 	@missing=""; \
-	for d in $$(grep -rl --include='*_test.go' '^//go:build.*quicraft_netfault' $(INT_TEST_DIR) | xargs -r -n1 dirname | sort -u); do \
-		case " $(NETFAULT_PKGS) " in *" $$d/... "*) ;; *) missing="$$missing $$d" ;; esac; \
+	for d in $$( { grep -rl --include='*_test.go' '^//go:build.*quicraft_netfault' $(INT_TEST_DIR); grep -rl --include='*.go' '^//go:build.*quicraft_netfault' $(NETFAULT_SRC_DIRS); } | xargs -r -n1 dirname | sort -u); do \
+		case " $(NETFAULT_PKGS) $(FAULT_LIN_PKGS) " in *" $$d/... "*) ;; *) missing="$$missing $$d" ;; esac; \
 	done; \
 	if [ -n "$$missing" ]; then \
 		echo "FAIL: quicraft_netfault tests in packages missing from NETFAULT_PKGS:$$missing"; exit 1; \
 	fi
+	@set -e; \
+	listed=$$($(GO) test -tags='integration quicraft_netfault' -list '$(NETFAULT_EVIDENCE_RUN)' $(FAULT_LIN_PKGS) | grep '^Test' || true); \
+	if [ -z "$$listed" ]; then \
+		echo "FAIL: NETFAULT_EVIDENCE_RUN matches no test in $(FAULT_LIN_PKGS)"; exit 1; \
+	fi; \
+	echo "==> fault-evidence tests that start no cluster:"; echo "$$listed" | sed 's/^/    /'
 	$(GO) test -race -count=1 -tags='integration quicraft_netfault' -timeout=1800s -p 1 \
 		$(NETFAULT_PKGS)
+	$(GO) test -race -count=1 -tags='integration quicraft_netfault' -timeout=300s -p 1 \
+		-run '$(NETFAULT_EVIDENCE_RUN)' $(FAULT_LIN_PKGS)
+
+# Linearizability under live faults (docs/plans/1466.md slice 3): loss, delay,
+# duplication, reordering and partitions between live replicas, with
+# membership churn, snapshot recovery and leadership transfer. Real-time
+# faults, so not in the pull-request gate: ci-netfault leaves this package to
+# this target. Replay a failure with QUICRAFT_FAULT_SEED=<logged seed>.
+FAULT_LIN_PKGS := $(INT_TEST_DIR)/linearizability/...
+
+.PHONY: ci-fault-linearizability
+ci-fault-linearizability:
+	$(GO) test -v -race -count=1 -tags='integration quicraft_netfault' -timeout=1800s -p 1 \
+		-run '^TestFaults_' $(FAULT_LIN_PKGS)
 
 # ============================================================================
 # Benchmarks
@@ -727,6 +791,34 @@ errfs-waldb:
 .PHONY: ci-errfs
 ci-errfs:
 	$(GO) test -race -count=1 $(ERRFS_TAGS) $(ERRFS_PKGS)
+
+# The mixed-version (rolling upgrade) test: three hosts on this build's wire
+# window restarted one at a time onto the next build's. CI runs it when a pull
+# request changes the transport, pkg/proto, pkg/wireswitch.go or the raft
+# package, and on the full tier; release.yml runs it as a gate (#1465).
+.PHONY: ci-nextwire
+#
+# `go test` passes when -run matches nothing (a dropped tag, a renamed test),
+# so the tagged build lists its selection first and every required test must
+# be in it; then the run counts the passes (docs/testing/infrastructure.md).
+NEXTWIRE_TESTS := TestNextWire_RollingUpgradeSwitchesOnlyOnceEveryReplicaRunsIt \
+	TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts
+.PHONY: ci-nextwire
+ci-nextwire:
+	@listing=$$($(GO) test -race -tags=quicraft_nextwire -list='^TestNextWire_' ./pkg/) || { printf '%s\n' "$$listing"; exit 1; }; \
+	for t in $(NEXTWIRE_TESTS); do \
+		if ! printf '%s\n' "$$listing" | grep -qx "$$t"; then \
+			echo "FAIL: -tags=quicraft_nextwire ./pkg/ does not discover $$t"; exit 1; \
+		fi; \
+	done
+	@out=$$($(GO) test -race -count=1 -v -tags=quicraft_nextwire ./pkg/ -run '^TestNextWire_' 2>&1); rc=$$?; \
+	printf '%s\n' "$$out" | grep -E '^(--- |ok|FAIL|PASS)'; \
+	[ $$rc -eq 0 ] || { printf '%s\n' "$$out" | tail -n 200; exit $$rc; }; \
+	for t in $(NEXTWIRE_TESTS); do \
+		if ! printf '%s\n' "$$out" | grep -qx -- "--- PASS: $$t ([0-9.]*s)"; then \
+			echo "FAIL: $$t did not pass under -tags=quicraft_nextwire"; exit 1; \
+		fi; \
+	done
 
 # ============================================================================
 # Performance Comparison Benchmarks
@@ -1252,9 +1344,9 @@ check-lint-toolchain:
 # ============================================================================
 
 .PHONY: ci-full
-ci-full: ci ci-modules ci-cross ci-errfs ci-fuzz-seeds ci-fuzz-mutation ci-integration ci-netfault \
+ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutation ci-integration ci-netfault \
         build-fips verify-fips verify-fips-exempt
-	@echo "Full CI pipeline passed (untagged + integration + netfault + errfs + fuzz seeds + fuzz mutation + all modules on every platform + FIPS)"
+	@echo "Full CI pipeline passed (untagged + integration + netfault + errfs + nextwire + fuzz seeds + fuzz mutation + all modules on every platform + FIPS)"
 
 # ============================================================================
 # Heavyweight test offload to a remote build host
@@ -2089,6 +2181,7 @@ help:
 	@echo "                         This is what .github/workflows/ci.yml runs."
 	@echo "  ci-integration         Integration suite on the host (-tags=integration, -p 1)"
 	@echo "  ci-errfs               ErrorFS fault injection (-tags=quicraft_errfs)"
+	@echo "  ci-nextwire            Mixed-version upgrade test (-tags=quicraft_nextwire)"
 	@echo "  ci-fuzz-seeds          Every fuzz target vs its seeds + committed corpus"
 	@echo "  ci-modules             Build and vet every go.mod in the tree"
 	@echo "  ci-cross               Build and vet every module for each of CROSS_PLATFORMS"
@@ -2213,6 +2306,9 @@ export GOWORK=off
 # (empty) and turns pruning off, as release-wire-gate's fetches do, so a
 # configured remote.<name>.fetch mapping cannot move or delete a local ref.
 #
+# In release-candidate (REL_UPGRADE_GATE), the release commit is written only
+# on top of the main commit release-upgrade-gate recorded as tested.
+#
 # The write, verify, push and read-back steps run as one shell, so the object
 # IDs resolved after the writes are the ones verified, pushed and compared.
 #
@@ -2265,6 +2361,7 @@ local_main="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" && remote_
 test "$$local_main" = "$$remote_main" || { echo "ERROR: the local main $$local_main is not $$REL_REMOTE's main $$remote_main. A release is cut from the main the remote holds, which landed through a PR and passed its CI; publishing a local commit the remote does not hold would put it on main untested. Bring the local main to $$REL_REMOTE's main and run the release again. Nothing has been written."; exit 1; }
 @url="$$(git remote get-url "$$REL_REMOTE")" && base="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" || { echo "ERROR: could not resolve $$REL_REMOTE's URL or main before writing anything"; exit 1; }; \
 relgit() { printf '%s\n' "$$REL_GIT $$*"; $$REL_GIT "$$@"; }; \
+if [ -n "$$REL_UPGRADE_GATE" ]; then tested="$$(cat "$$(git rev-parse --git-path quicraft-release-upgrade-tested)" 2>/dev/null)"; test -n "$$tested" && test "$$base" = "$$tested" || { echo "ERROR: main $$base is not the commit the upgrade gate tested ($${tested:-none recorded}). Refusing to publish a commit the upgrade test did not pass on. Nothing has been written."; exit 1; }; fi; \
 cmod=contrib/dragonboat/go.mod; \
 printf '%s\n' "$${REL_VERSION#v}" > VERSION || exit 1; \
 $(release-contrib-pin) "$$cmod" > "$$cmod.release" && mv "$$cmod.release" "$$cmod" || { rm -f "$$cmod.release"; echo "ERROR: could not pin $$cmod to $$REL_VERSION. Nothing has been committed. Reset with: git checkout -- VERSION $$cmod"; exit 1; }; \
@@ -2311,9 +2408,12 @@ test $$rc -eq 0 || { echo "ERROR: RELEASE_GIT reported a successful push, but $$
 echo "Released $$REL_VERSION (signed, annotated; root, test/performance and contrib/dragonboat tags pushed atomically and read back from $$url)"
 endef
 
-# release-wire-gate runs scripts/check-wire-version.sh against the newest
-# non-alpha v* tag the release remote $$REL_REMOTE advertises, before release
-# and release-candidate write anything. The remote's v* tags are fetched into
+# release-wire-gate runs scripts/check-wire-version.sh and then
+# scripts/check-disk-format.sh (the persisted disk layouts, judged for the
+# version being released, $$REL_VERSION) against the newest non-alpha v* tag
+# the release remote $$REL_REMOTE advertises, before release and
+# release-candidate write anything. The disk gate is skipped only in a tree
+# holding neither the script nor pkg/proto/testdata/golden/. The remote's v* tags are fetched into
 # refs/release-baseline/ and the baseline is chosen from that namespace only,
 # so a local-only tag (even one sorting higher) is never the baseline, and a
 # --no-tags or single-branch clone does not skip the gate. Both fetches turn
@@ -2337,7 +2437,69 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 	if [ -z "$$tag" ] && [ -e pkg/proto/testdata/wire_layout.golden ]; then echo "ERROR: $$REL_REMOTE advertises no non-alpha v* release tag to use as the wire version baseline, but this tree holds pkg/proto/testdata/wire_layout.golden, so it has a wire layout to protect. Refusing to continue: push the baseline release tag to $$REL_REMOTE first. Nothing has been written."; exit 1; \
 	elif [ -z "$$tag" ]; then echo "check-wire-version: no non-alpha v* release tag yet; skipping the wire version gate"; \
 	else git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --no-prune --no-prune-tags "$$REL_REMOTE" "refs/tags/$$tag:refs/tags/$$tag" || { echo "ERROR: could not fetch the wire version baseline tag $$tag from $$REL_REMOTE into refs/tags/$$tag (a local tag of that name that differs from the remote's refuses). Nothing has been written."; exit 1; }; \
-	bash scripts/check-wire-version.sh "$$tag"; fi; \
+	bash scripts/check-wire-version.sh "$$tag" || exit 1; \
+	if [ -e scripts/check-disk-format.sh ] || [ -d pkg/proto/testdata/golden ]; then bash scripts/check-disk-format.sh "$$tag" "$$REL_VERSION" || exit 1; \
+	else echo "check-disk-format: no disk layout fixtures in this tree; skipping the disk format gate"; fi; fi; \
+	fi
+
+# release-upgrade-gate runs the two-build upgrade test (test-upgrade, #1512) in
+# release-candidate, after release-wire-gate and before release-body writes
+# VERSION or pushes anything. test/upgrade/previous-candidate.sh picks the
+# release to upgrade from among the release remote's tags as release-wire-gate
+# fetched them into refs/release-baseline/ (PREVIOUS_CANDIDATE_TAGS), never a
+# local-only tag: the base line, the newest release tag that is not an alpha
+# ordering below $$REL_VERSION at a commit other than HEAD. A $$REL_VERSION at
+# or before v1.0.0-rc.2 has no base line (the disk formats' wipe boundary,
+# docs/compatibility/architecture.md): the selector says so, and the gate
+# records the commit and passes without the test. Any other $$REL_VERSION with
+# no base line, or a failing upgrade test, refuses. release.yml's upgrade job runs the same test again
+# before Publish. An empty or unresolved $$REL_REMOTE, or a $$REL_VERSION not
+# of the target's form, is left to release-body, which refuses it.
+#
+# The test builds and runs the chosen release, so it is authenticated first,
+# as release-body authenticates its own tags: it must be an annotated tag
+# object of a commit, named $$from inside the object (a signed tag pushed
+# under another candidate's name refuses), whose tagger is a principal in
+# $$REL_SIGNERS and whose SSH signature verifies against a key that file lists
+# for that principal alone (OpenPGP and X.509 verification disabled). Only the
+# commit the verified tag object names reaches test-upgrade, as environment
+# data (UPGRADE_FROM), never as recipe text.
+#
+# The gate runs only on a clean main and builds the new side from a temporary
+# git worktree of main's commit, never the live checkout, so a branch change
+# in between does not change what is built; a trap removes the worktree on
+# every exit, a failure included. The sub-make runs there under env -i with a
+# short list: PATH, a temporary HOME and TMPDIR, GOCACHE, GOMODCACHE and
+# UPGRADE_FROM. No token, SSH agent or MAKEFLAGS reaches it, so neither a
+# caller's credentials nor a command-line UPGRADE_FROM does. The gate records
+# the commit it tested in the git directory
+# (quicraft-release-upgrade-tested). It refuses if main, the branch or the
+# tree changed while the test ran, and release-body (REL_UPGRADE_GATE) writes
+# the release commit only on top of that recorded commit, so the candidate
+# published is the commit the upgrade test passed on.
+release-upgrade-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 && printf '%s\n' "$$REL_VERSION" | grep -Eq -- "$$REL_PATTERN"; then \
+	tested_file="$$(git rev-parse --git-path quicraft-release-upgrade-tested)" && rm -f "$$tested_file" || { echo "ERROR: could not clear the upgrade gate's record of the tested commit. Nothing has been written."; exit 1; }; \
+	test "$$(git rev-parse --abbrev-ref HEAD)" = main && test -z "$$(git status --porcelain)" || { echo "ERROR: the upgrade test runs on a clean main, the commit the release publishes; you are on $$(git rev-parse --abbrev-ref HEAD) or the working tree is not clean. Nothing has been written."; exit 1; }; \
+	tested="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" || { echo "ERROR: could not resolve main before the upgrade test. Nothing has been written."; exit 1; }; \
+	from="$$(PREVIOUS_CANDIDATE_TAGS=refs/release-baseline bash test/upgrade/previous-candidate.sh "$$REL_VERSION" HEAD)" || { echo "ERROR: could not choose the release to upgrade from: $$REL_REMOTE advertises no base line for $$REL_VERSION (a candidate or final from v1.0.0-rc.2 on, ordering below it, at a commit other than HEAD). Refusing to continue: the upgrade test never skips. Nothing has been written."; exit 1; }; \
+	if test -z "$$from"; then echo "release-upgrade-gate: $$REL_VERSION has no base line, so there is no upgrade to test; recording main ($$tested)"; printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; exit 0; fi; \
+	test -f "$$REL_SIGNERS" && test -r "$$REL_SIGNERS" || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the allowed-signers file $$REL_SIGNERS is missing or unreadable. Refusing to build or run it. Nothing has been written."; exit 1; }; \
+	tagobj="$$(git rev-parse --verify -q "refs/release-baseline/$$from")" && test "$$(git cat-file -t "$$tagobj")" = tag || { echo "ERROR: could not authenticate the release to upgrade from, $$from: $$REL_REMOTE's tag is not an annotated tag object, so it carries no signature. Refusing to build or run it. Nothing has been written."; exit 1; }; \
+	git cat-file tag "$$tagobj" | awk -v n="tag $$from" 'NR == 2 { b = ($$0 == "type commit") } NR == 3 { c = ($$0 == n) } END { exit !(b && c) }' || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the tag object $$tagobj is not a tag of a commit named $$from. Refusing to build or run it. Nothing has been written."; exit 1; }; \
+	tagger="$$(git for-each-ref --format='%(taggeremail)' "refs/release-baseline/$$from" | tr -d '<>')"; \
+	pinned="$$(mktemp)" || exit 1; trap 'rm -f "$$pinned"' EXIT; \
+	awk -v who="$$tagger" '/^[[:space:]]*(\#|$$)/ { next } { n = split($$1, p, ","); for (i = 1; i <= n; i++) if (p[i] == who) { print; next } }' "$$REL_SIGNERS" > "$$pinned" || exit 1; \
+	test -n "$$tagger" && test -s "$$pinned" || { echo "ERROR: could not authenticate the release to upgrade from, $$from: its tagger <$$tagger> is not a principal in $$REL_SIGNERS. Refusing to build or run it. Nothing has been written."; exit 1; }; \
+	git -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false -c gpg.ssh.allowedSignersFile="$$pinned" verify-tag "$$tagobj" >/dev/null 2>&1 || { echo "ERROR: could not authenticate the release to upgrade from, $$from: its signature does not verify against a key $$REL_SIGNERS lists for <$$tagger>. Refusing to build or run it. Nothing has been written."; exit 1; }; \
+	fromcommit="$$(git rev-parse --verify -q "$$tagobj^{commit}")" || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the verified tag does not peel to a commit. Nothing has been written."; exit 1; }; \
+	echo "release-upgrade-gate: upgrading from $$from ($$fromcommit, signed tag verified against $$REL_SIGNERS) to main ($$tested)"; \
+	work="$$(mktemp -d)" || { echo "ERROR: could not make the upgrade test's temporary directory. Nothing has been written."; exit 1; }; \
+	trap 'git worktree remove --force "$$work/tree" >/dev/null 2>&1; rm -rf "$$work"; rm -f "$$pinned"' EXIT; \
+	mkdir "$$work/home" "$$work/tmp" && git worktree add -q --detach "$$work/tree" "$$tested" || { echo "ERROR: could not make a worktree of the tested commit $$tested. Nothing has been written."; exit 1; }; \
+	gocache="$$($(GO) env GOCACHE)" && gomodcache="$$($(GO) env GOMODCACHE)" || { echo "ERROR: could not read the Go cache locations. Nothing has been written."; exit 1; }; \
+	( cd "$$work/tree" && env -i PATH="$$PATH" HOME="$$work/home" TMPDIR="$$work/tmp" GOCACHE="$$gocache" GOMODCACHE="$$gomodcache" UPGRADE_FROM="$$fromcommit" $(MAKE) --no-print-directory test-upgrade ) || { echo "ERROR: the upgrade test from $$from failed. Refusing to continue. Nothing has been written."; exit 1; }; \
+	test "$$(git rev-parse --abbrev-ref HEAD)" = main && test "$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" = "$$tested" && test -z "$$(git status --porcelain)" || { echo "ERROR: main, the branch or the working tree changed while the upgrade test ran: main is $$(git rev-parse --verify -q 'refs/heads/main^{commit}'), not the commit the upgrade gate tested ($$tested). Refusing to continue. Nothing has been written."; exit 1; }; \
+	printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; \
 	fi
 
 release-alpha: export override REL_VERSION := $(if $(filter command line,$(origin VERSION)),$(value VERSION),)
@@ -2349,6 +2511,48 @@ release-alpha: export override REL_FORM    := vX.Y.Z-alpha
 release-alpha: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha$$
 release-alpha:
 	$(release-body)
+
+# QuicRaft is a Go library. Publish its compiled package archive for each
+# supported Linux release architecture, and a checksum manifest.
+.PHONY: release-artifacts
+release-artifacts:
+	mkdir -p "$(BUILD_DIR)/release"
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -buildmode=archive -o "$(BUILD_DIR)/release/go-quicraft-linux-amd64.a" ./pkg
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -buildmode=archive -o "$(BUILD_DIR)/release/go-quicraft-linux-arm64.a" ./pkg
+	cd "$(BUILD_DIR)/release" && sha256sum go-quicraft-linux-amd64.a go-quicraft-linux-arm64.a > SHA256SUMS
+
+# Green main pushes use the same vX.Y.Z-alpha form as release-alpha.
+# The selector is read-only; the workflow creates the tag on the CI commit.
+.PHONY: next-alpha-version
+next-alpha-version:
+	@set -eu; \
+	tags=$$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname); \
+	latest=$$(printf '%s\n' "$$tags" | head -1); \
+	latest=$${latest:-v0.0.0}; \
+	printf '%s\n' "$$latest" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$$' || { echo "Invalid highest tag: $$latest" >&2; exit 1; }; \
+	base=$${latest%%-*}; patch=$${base##*.}; next=$$((patch + 1)); \
+	test "$$next" -gt "$$patch" || { echo "Patch overflow: $$latest" >&2; exit 1; }; \
+	printf '%s.%s-alpha\n' "$${base%.*}" "$$next"
+
+# Exercise the same version selector the green-main release workflow uses.
+.PHONY: check-next-alpha-version
+check-next-alpha-version:
+	@set -eu; \
+	work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; \
+	git init -q "$$work"; \
+	git -C "$$work" -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m test; \
+	check() { \
+		actual=$$(GIT_DIR="$$work/.git" GIT_WORK_TREE="$$work" $(MAKE) -s --no-print-directory next-alpha-version) || exit 1; \
+		test "$$actual" = "$$1" || { echo "Expected $$1, got $$actual"; exit 1; }; \
+	}; \
+	check v0.0.1-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.9.9; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.10.9-rc.2; \
+	check v1.10.10-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v1.10.10-alpha; \
+	check v1.10.11-alpha; \
+	git -C "$$work" -c tag.gpgSign=false tag v2.0.0; \
+	check v2.0.1-alpha
 
 # release cuts a stable version (no -alpha suffix).
 release: export override REL_VERSION := $(if $(filter command line,$(origin VERSION)),$(value VERSION),)
@@ -2373,8 +2577,10 @@ release-candidate: export override REL_SIGNERS := $(value RELEASE_ALLOWED_SIGNER
 release-candidate: export override REL_TARGET  := release-candidate
 release-candidate: export override REL_FORM    := vX.Y.Z-rc.N
 release-candidate: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$$
+release-candidate: export override REL_UPGRADE_GATE := 1
 release-candidate:
 	$(release-wire-gate)
+	$(release-upgrade-gate)
 	$(release-body)
 
 deps-latest:

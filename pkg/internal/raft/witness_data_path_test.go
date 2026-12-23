@@ -225,9 +225,9 @@ func TestWitnessDataPath_RestartSeedRepairedByCommittedConfigChange(t *testing.T
 	if _, mErr := cc.MarshalTo(ccCmd); mErr != nil {
 		t.Fatalf("marshalling the config change: %v", mErr)
 	}
-	p.processConfigChanges([]proto.Entry{
-		{Index: 5, Term: 1, Type: proto.EntryConfigChange, Cmd: ccCmd},
-	})
+	p.processConfigChanges(commitInLog(t, p,
+		proto.Entry{Index: 5, Term: 1, Type: proto.EntryConfigChange, Cmd: ccCmd},
+	))
 
 	if p.membership.isVoter(4) {
 		t.Fatalf("replica 4 is still in the voting set after its committed "+

@@ -58,6 +58,21 @@ func deliverEvent(calls ...func()) {
 	supervise.RunEach(len(live), func(i int) { live[i]() })
 }
 
+// peerVerificationEvent returns the call delivering a peer refused by the
+// peer-verification exchange to OnPeerVerificationFailed, or nil when no such
+// callback is installed. address is the dialed target or, inbound, the
+// connection's remote address; err is the *PeerVerificationError.
+func (t *QUICTransport) peerVerificationEvent(address string, err error) func() {
+	if t.eventListener == nil {
+		return nil
+	}
+	cb := t.eventListener.OnPeerVerificationFailed
+	if cb == nil {
+		return nil
+	}
+	return func() { cb(config.ConnectionInfo{Address: address, Err: err}) }
+}
+
 // snapshotEvent returns the call delivering info to the listener callback
 // pick selects, or nil when no such callback is installed.
 func (t *QUICTransport) snapshotEvent(pick func(*config.EventListener) func(config.SnapshotInfo), info config.SnapshotInfo) func() {

@@ -79,6 +79,9 @@ type PrometheusMetricsCollector struct {
 http.Handle("/metrics", promhttp.HandlerFor(c.Registry, promhttp.HandlerOpts{}))
 ```
 
+Use one collector per host, and pass it to `WithMetrics` by pointer, as the
+constructors return it.
+
 `NewPrometheusMetricsCollector()` uses the zero `config.MetricsConfig`, so
 per-shard metrics are off. The label mode cannot change after construction.
 
@@ -138,7 +141,7 @@ optional callback; nil fields are skipped.
 | | `OnSnapshotRejected` | `SnapshotInfo` |
 | System | `OnNodeHostShuttingDown` | none |
 | | `OnNodeReady`, `OnNodeUnloaded`, `OnNodeDeleted`, `OnMembershipChanged`, `OnLogCompacted`, `OnLogDBCompacted` | `EventShardInfo` |
-| | `OnConnectionEstablished`, `OnConnectionFailed` | `ConnectionInfo` |
+| | `OnConnectionEstablished`, `OnConnectionFailed`, `OnPeerVerificationFailed` | `ConnectionInfo` |
 | | `OnSnapshotSendStarted`, `OnSnapshotSent`, `OnSnapshotSendAborted`, `OnSnapshotReceived`, `OnSnapshotRecovered`, `OnSnapshotCreated`, `OnSnapshotCompacted` | `SnapshotInfo` |
 | Failure | `OnShardFailed` | `ShardFailedInfo` |
 | | `OnLogDBDiskWarning`, `OnLogDBDiskFull` | `DiskInfo` |

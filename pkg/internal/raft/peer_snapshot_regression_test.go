@@ -68,6 +68,9 @@ func localInstallSnapshotMsg(ss proto.Snapshot) proto.Message {
 // with ErrSnapshotOutOfDate, which fails the shard in Peer.Commit), and the
 // entries in (A.Index, B.Index] are never emitted for apply because processed
 // already moved past them.
+//
+// B is refused with ErrSnapshotPending while A waits to be saved, so the
+// update ships A and the leader resends B once A is saved.
 func TestPeer_InstallSnapshot_PendingSnapshotIsNeverSuperseded(t *testing.T) {
 	cfg := testConfig()
 	cfg.PreVote = config.BoolPtr(false)
@@ -121,23 +124,26 @@ func TestPeer_InstallSnapshot_PendingSnapshotIsNeverSuperseded(t *testing.T) {
 			Addresses:      map[uint64]string{1: "addr1", 2: "addr2", 3: "addr3"},
 		},
 	}
-	if err := p.Handle(installSnapshotMsg(snapB)); err != nil {
-		t.Fatalf("InstallSnapshot B: %v", err)
+	// B is refused while A waits to be saved: keeping the entries above B
+	// would advance past A before the engine has it, and restoring from B
+	// would drop entries 11 and 12, already acknowledged. The leader resends
+	// B once A is saved.
+	if err := p.Handle(installSnapshotMsg(snapB)); !errors.Is(err, ErrSnapshotPending) {
+		t.Fatalf("InstallSnapshot B: err = %v, want %v", err, ErrSnapshotPending)
 	}
 
-	if ss := p.r.log.pendingSnapshot(); ss == nil || ss.Index != snapB.Index {
-		t.Fatalf("pending snapshot must advance to the newest snapshot %d, got %+v",
-			snapB.Index, ss)
+	if ss := p.r.log.pendingSnapshot(); ss == nil || ss.Index != snapA.Index {
+		t.Fatalf("pending snapshot must stay %d while it waits to be saved, got %+v",
+			snapA.Index, ss)
 	}
 
 	update, err := p.GetUpdate(true, 0)
 	if err != nil {
 		t.Fatalf("GetUpdate: %v", err)
 	}
-	if update.Snapshot.Index != snapB.Index {
-		t.Fatalf("GetUpdate emitted snapshot %d, want the newest snapshot %d "+
-			"(processed=%d): a superseded snapshot rewinds the LogReader and "+
-			"fails the shard", update.Snapshot.Index, snapB.Index, p.r.log.processed)
+	if update.Snapshot.Index != snapA.Index {
+		t.Fatalf("GetUpdate emitted snapshot %d, want the pending snapshot %d (processed=%d)",
+			update.Snapshot.Index, snapA.Index, p.r.log.processed)
 	}
 	// The emitted snapshot must cover everything the log already counts as
 	// applied; anything below it would leave a permanent apply hole.

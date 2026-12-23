@@ -256,6 +256,17 @@ type StateMachine struct {
 	// LOCK ORDER: readGuard, then applyMu, then streamGuard.
 	applyMu sync.Mutex
 
+	// applyAborted is set, under applyMu, when an Apply exits abnormally (a
+	// panic or runtime.Goexit out of the user state machine). The engine's
+	// panic recovery fails the shard but leaves its applied index and term
+	// at the previous batch, while every sub-batch flushed before the fault
+	// has already advanced LastApplied. A snapshot captured now would pair
+	// that newer index with the engine's older term, and across a term
+	// boundary persist an index-term pair no replica's log holds. So
+	// SaveSnapshotGated refuses with ErrApplyAborted until a successful
+	// RecoverFromSnapshot replaces the state with a trustworthy one.
+	applyAborted bool
+
 	// streamGuard blocks Close for as long as a snapshot is STREAMING, without
 	// blocking Apply.
 	//
@@ -285,6 +296,13 @@ type StateMachine struct {
 	// closure and would otherwise return stale data post-Close).
 	closed bool
 }
+
+// ErrApplyAborted is returned by SaveSnapshot and SaveSnapshotGated after an
+// Apply exited abnormally (a panic or runtime.Goexit out of the user state
+// machine) and before a successful RecoverFromSnapshot. The index this
+// replica has applied is then ahead of the index and term the engine
+// recorded, so a snapshot of it could carry the wrong Raft term.
+var ErrApplyAborted = errors.New("rsm: snapshot refused after an aborted apply")
 
 // NewStateMachine creates a managed state machine wrapper using the
 // given factory function. The factory must return one of StateMachine,
@@ -577,6 +595,27 @@ func (s *StateMachine) Apply(entries []proto.Entry, results []sm.Result) error {
 	// wait out an in-flight Apply rather than closing the SM under it.
 	s.lockApply()
 	defer s.unlockApply()
+
+	// An Apply that does not return — a panic or runtime.Goexit out of the
+	// user state machine's Update — leaves this replica's state unknown to
+	// the engine: the sub-batches flushed before the fault are in the user
+	// SM and LastApplied names them, but the engine's applied index and
+	// term still name the previous batch. Mark it so no snapshot pairs the
+	// two (see applyAborted). An Apply that returns, error or not, is
+	// settled by the engine from LastApplied and leaves the mark alone.
+	returned := false
+	defer func() {
+		if !returned {
+			s.applyAborted = true
+		}
+	}()
+	err := s.applyLocked(entries, results)
+	returned = true
+	return err
+}
+
+// applyLocked is the body of Apply, run with readGuard and applyMu held.
+func (s *StateMachine) applyLocked(entries []proto.Entry, results []sm.Result) error {
 	if s.closed {
 		return ErrClosed
 	}
@@ -711,43 +750,53 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 	smResults := s.smResultBuf[:0]
 	indexMap := s.indexMapBuf[:0]
 
-	// admittedThisBatch counts, per client, the new session-managed series
-	// admitted earlier in this batch. RecordResult runs only after the
-	// batched user-SM Update, so the capacity gate below must account for
-	// peers already queued in the same batch to avoid a batch of new series
-	// collectively overflowing the response cache. nil until first use to
-	// avoid an allocation for batches with no session-managed entries.
-	var admittedThisBatch map[uint64]uint64
+	// pending holds the clients that have an entry admitted to the current
+	// sub-batch. Session checks (CheckDuplicate, CanRecord) read the session
+	// table, and RecordResult writes it only after the user-SM Update, so a
+	// second session entry of the same client must not be checked until the
+	// first has been applied and recorded. Before such an entry the admitted
+	// sub-batch is flushed, which gives every client-session entry the same
+	// outcome as applying the log one entry at a time, whatever the batch
+	// shape. Entries of different clients still share one Update call. nil
+	// until first use to avoid an allocation for batches with no
+	// session-managed entries.
+	var pending map[uint64]struct{}
 
-	// batchSeen maps (clientID, seriesID) to the entry index of the FIRST
-	// occurrence of that proposal within this batch. A client may retry a
-	// request whose original proposal has not yet committed; if both the
-	// original and the retry commit and land in the same apply batch, both
-	// carry the same (clientID, seriesID) and neither is yet in the session
-	// table — so CheckDuplicate reports both as new. Applying both would run
-	// the user operation twice, violating at-most-once delivery. batchSeen
-	// lets us detect the second (and later) occurrence and mirror the first
-	// occurrence's result without re-applying. nil until first use, local to
-	// this call, never leaked across Apply invocations.
-	var batchSeen map[uint64]map[uint64]int
-	// mirrors maps an in-batch duplicate's entry index to the entry index of
-	// the first occurrence whose result it must copy. Resolved after the
-	// user-SM Update populates results for the first occurrences.
-	var mirrors map[int]int
-
-	// sessionLifecycleAt maps a clientID to the entry index of the most
-	// recent session lifecycle transition (successful Register or Unregister)
-	// in this batch. RecordResult runs only after the batched user-SM Update,
-	// so an entry admitted earlier in the batch may reach it after the session
-	// it was admitted against is gone — replaced or removed by a later entry
-	// in the SAME batch. An entry whose clientID has a transition at a HIGHER
-	// entry index than its own must not record a response: for a closed
-	// session the cache is moot, and for a re-registered clientID caching into
-	// the replacement session would deduplicate a future proposal of that
-	// series which the replacement session never applied. The absent-key zero
-	// value is a valid "no transition" marker: index 0 can only ever precede
-	// the entries it would invalidate. nil until the first transition.
-	var sessionLifecycleAt map[uint64]int
+	// flush applies the admitted sub-batch to the user SM, copies the results
+	// back, records session-managed results in the session cache and then
+	// records every entry before entries[upTo] as applied. Recording the
+	// applied index at each flush, not once for the whole call, is what keeps
+	// it true when a later Update fails: the entries flushed so far are in
+	// the user SM, so LastApplied — the index a snapshot of this replica is
+	// saved at — must name them, and the engine answers their proposals with
+	// their results. When Update fails, the entries before the failed
+	// sub-batch are still recorded: they were all handled before its first
+	// entry was admitted.
+	flush := func(upTo int) error {
+		if len(smEntries) > 0 {
+			err := s.flushSubBatch(entries, results, smEntries, smResults, indexMap)
+			// The scratch buffers outlive this call: drop their references
+			// to the commands and results, so an applied sub-batch's
+			// payloads are not kept alive while the engine decodes the next
+			// part of its batch.
+			clear(smEntries)
+			clear(smResults)
+			if err != nil {
+				if first := indexMap[0]; first > 0 {
+					s.advanceLastApplied(entries[first-1].Index)
+				}
+				return err
+			}
+			smEntries = smEntries[:0]
+			smResults = smResults[:0]
+			indexMap = indexMap[:0]
+			clear(pending)
+		}
+		if upTo > 0 {
+			s.advanceLastApplied(entries[upTo-1].Index)
+		}
+		return nil
+	}
 
 	for i := range entries {
 		entry := &entries[i]
@@ -781,6 +830,26 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 			continue
 		}
 
+		// Flush the admitted sub-batch first when this entry would be
+		// checked against the session state of an entry still in it (a
+		// session entry of a pending client: see pending), or would change
+		// the session table (registration, removal, a cached retry that
+		// moves its session's last-active index). Every change to the table
+		// then happens with the entries before it applied, so when an Update
+		// fails, nothing after the failing entry has touched the table and
+		// the replica holds exactly what one entry per call leaves.
+		if len(smEntries) > 0 {
+			_, isPending := pending[entry.ClientID]
+			mustFlush := entry.IsNewSessionRequest() || entry.IsEndOfSessionRequest() ||
+				(entry.IsSessionManaged() && (isPending ||
+					s.sessions.IsCachedDuplicate(entry.ClientID, entry.SeriesID, entry.Index)))
+			if mustFlush {
+				if err := flush(i); err != nil {
+					return err
+				}
+			}
+		}
+
 		// Handle session registration: register the client and return
 		// the clientID as the result Value. Skip user SM.
 		if entry.IsNewSessionRequest() {
@@ -797,21 +866,6 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 				// registration for the caller.
 				results[i] = sm.Result{}
 			} else {
-				if sessionLifecycleAt == nil {
-					sessionLifecycleAt = make(map[uint64]int)
-				}
-				sessionLifecycleAt[entry.ClientID] = i
-				// A fresh session incarnation for this clientID starts its
-				// (clientID, seriesID) numbering over. Discard any in-batch
-				// dedup bookkeeping from a PRIOR incarnation that was
-				// unregistered/re-registered earlier in this same batch:
-				// otherwise the new session's first proposal could collide
-				// with a stale batchSeen entry (mirrored to the prior
-				// incarnation's result instead of applied) or be spuriously
-				// rejected by a stale admittedThisBatch count. delete on a nil
-				// map is a safe no-op.
-				delete(batchSeen, entry.ClientID)
-				delete(admittedThisBatch, entry.ClientID)
 				results[i] = sm.Result{Value: entry.ClientID}
 			}
 			continue
@@ -826,15 +880,6 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 				// translates this to ErrSessionExpired → ErrRejected.
 				results[i] = sm.Result{Value: sm.ResultSessionExpired}
 			} else {
-				if sessionLifecycleAt == nil {
-					sessionLifecycleAt = make(map[uint64]int)
-				}
-				sessionLifecycleAt[entry.ClientID] = i
-				// The session is gone; its in-batch dedup bookkeeping must not
-				// survive to bind a later re-registration of the same clientID
-				// in this batch. delete on a nil map is a safe no-op.
-				delete(batchSeen, entry.ClientID)
-				delete(admittedThisBatch, entry.ClientID)
 				results[i] = sm.Result{Value: entry.ClientID}
 			}
 			continue
@@ -875,22 +920,6 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 				results[i] = cached
 				continue
 			}
-			// In-batch duplicate detection. This MUST run before the CanRecord
-			// capacity gate and before admittedThisBatch is incremented: a retry
-			// that lands in the same batch as its original consumes no new cache
-			// slot (the first occurrence already accounts for it), so gating it
-			// could spuriously reject it as "cache full" and, worse, applying it
-			// would mutate the user SM a second time. Record this entry as a
-			// mirror of the first occurrence and skip the user-SM path entirely.
-			if seriesMap, ok := batchSeen[entry.ClientID]; ok {
-				if firstIdx, seen := seriesMap[entry.SeriesID]; seen {
-					if mirrors == nil {
-						mirrors = make(map[int]int)
-					}
-					mirrors[i] = firstIdx
-					continue
-				}
-			}
 			// Capacity gate: reject a new series that could not be cached
 			// BEFORE applying it to the user SM. If the response cache is
 			// already full (a misbehaving client not advancing respondedTo),
@@ -902,8 +931,7 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 			// the state machine. The check is deterministic across replicas
 			// (index/series driven, no wall clock).
 			if err := s.sessions.CanRecord(
-				entry.ClientID, entry.RespondedTo,
-				admittedThisBatch[entry.ClientID]); err != nil {
+				entry.ClientID, entry.RespondedTo, 0); err != nil {
 				slog.Warn("rsm: session response cache full, returning SESSION_EXPIRED",
 					"shardID", s.shardID,
 					"replicaID", s.replicaID,
@@ -915,22 +943,10 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 				results[i] = sm.Result{Value: sm.ResultSessionExpired}
 				continue
 			}
-			if admittedThisBatch == nil {
-				admittedThisBatch = make(map[uint64]uint64)
+			if pending == nil {
+				pending = make(map[uint64]struct{})
 			}
-			admittedThisBatch[entry.ClientID]++
-			// Record this as the first occurrence of (clientID, seriesID) in the
-			// batch so a later retry in the same batch is detected as an in-batch
-			// duplicate and mirrors this entry's result.
-			if batchSeen == nil {
-				batchSeen = make(map[uint64]map[uint64]int)
-			}
-			seriesMap := batchSeen[entry.ClientID]
-			if seriesMap == nil {
-				seriesMap = make(map[uint64]int)
-				batchSeen[entry.ClientID] = seriesMap
-			}
-			seriesMap[entry.SeriesID] = i
+			pending[entry.ClientID] = struct{}{}
 		}
 
 		// Non-session or new session proposal — forward to user SM.
@@ -953,89 +969,9 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 		indexMap = append(indexMap, i)
 	}
 
-	// Apply non-duplicate entries to the user SM if any exist.
-	if len(smEntries) > 0 {
-		ctx := context.Background()
-		if err := s.sm.Update(ctx, smEntries, smResults); err != nil {
-			return err
-		}
-
-		// Copy results back and record in session cache.
-		for j, origIdx := range indexMap {
-			results[origIdx] = smResults[j]
-			entry := &entries[origIdx]
-
-			if entry.IsSessionManaged() {
-				// The session this entry was admitted against was closed or
-				// replaced by a later entry in this same batch. The entry was
-				// legally applied (it precedes the transition in the log), so
-				// its result stands, but it must not be cached: see
-				// sessionLifecycleAt.
-				if sessionLifecycleAt[entry.ClientID] > origIdx {
-					continue
-				}
-				cached := smResults[j]
-				// Deep-copy the Result Data before caching it. Two independent
-				// aliasing hazards make this mandatory regardless of
-				// zeroCopyEntryCmd:
-				//   1. The SAME smResults[j].Data was just handed to the client
-				//      via results[origIdx] above → OnApplied → RequestResult.
-				//      Application mutation of that returned buffer would
-				//      corrupt the replica-local dedup cache and, via MarshalTo,
-				//      the snapshot — a determinism hazard.
-				//   2. In zero-copy mode the user SM may have returned Data that
-				//      aliases the engine's pooled CommittedEntries buffer, which
-				//      the engine recycles after Apply returns.
-				// The client keeps the original buffer (results[origIdx] is left
-				// untouched); only the cached copy is owned.
-				if len(cached.Data) > 0 {
-					owned := make([]byte, len(cached.Data))
-					copy(owned, cached.Data)
-					cached.Data = owned
-				}
-				if err := s.sessions.RecordResult(
-					entry.ClientID,
-					entry.SeriesID,
-					entry.RespondedTo,
-					entry.Index,
-					cached,
-				); err != nil {
-					// A missing session is a property of the committed log, not
-					// an infrastructure failure: returning it would fail the
-					// shard deterministically on every replica. The
-					// sessionLifecycleAt check above already covers every
-					// in-batch removal path; this is defence in depth against
-					// any future path that drops a session mid-batch. The
-					// response cache of a session that no longer exists is
-					// moot, so dropping the record is safe and deterministic.
-					// Any other error is an invariant violation (the CanRecord
-					// gate makes ErrResponseLimitExceeded unreachable here) and
-					// stays fatal.
-					if !errors.Is(err, session.ErrSessionNotFound) {
-						return err
-					}
-					slog.Warn("rsm: session removed within apply batch, response not cached",
-						"shardID", s.shardID,
-						"replicaID", s.replicaID,
-						"clientID", entry.ClientID,
-						"seriesID", entry.SeriesID,
-						"index", entry.Index,
-					)
-				}
-			}
-		}
-	}
-
-	// Resolve in-batch duplicates: each mirror copies the result of its
-	// first occurrence, which the user-SM Update + RecordResult loop above
-	// has now populated in results[]. The first occurrence's RecordResult
-	// already cached the (clientID, seriesID) response, so a mirror must NOT
-	// call RecordResult again (it would be redundant and could push a
-	// genuine new series out of the cache). This preserves at-most-once: the
-	// operation was applied exactly once, and every duplicate observes the
-	// identical result.
-	for mirrorIdx, firstIdx := range mirrors {
-		results[mirrorIdx] = results[firstIdx]
+	// Apply the last sub-batch.
+	if err := flush(len(entries)); err != nil {
+		return err
 	}
 
 	// Retain grown buffers for the next applyBatch() call.
@@ -1043,6 +979,74 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 	s.smResultBuf = smResults
 	s.indexMapBuf = indexMap
 
+	return nil
+}
+
+// flushSubBatch hands an admitted sub-batch to the user SM, copies its
+// results to results through indexMap and records the results of
+// session-managed entries in the session cache.
+func (s *StateMachine) flushSubBatch(entries []proto.Entry, results []sm.Result,
+	smEntries []sm.Entry, smResults []sm.Result, indexMap []int) error {
+	if err := s.sm.Update(context.Background(), smEntries, smResults); err != nil {
+		return err
+	}
+
+	// Copy results back and record in session cache.
+	for j, origIdx := range indexMap {
+		results[origIdx] = smResults[j]
+		entry := &entries[origIdx]
+		if !entry.IsSessionManaged() {
+			continue
+		}
+		cached := smResults[j]
+		// Deep-copy the Result Data before caching it. Two independent
+		// aliasing hazards make this mandatory regardless of
+		// zeroCopyEntryCmd:
+		//   1. The SAME smResults[j].Data was just handed to the client
+		//      via results[origIdx] above → OnApplied → RequestResult.
+		//      Application mutation of that returned buffer would
+		//      corrupt the replica-local dedup cache and, via MarshalTo,
+		//      the snapshot — a determinism hazard.
+		//   2. In zero-copy mode the user SM may have returned Data that
+		//      aliases the engine's pooled CommittedEntries buffer, which
+		//      the engine recycles after Apply returns.
+		// The client keeps the original buffer (results[origIdx] is left
+		// untouched); only the cached copy is owned.
+		if len(cached.Data) > 0 {
+			owned := make([]byte, len(cached.Data))
+			copy(owned, cached.Data)
+			cached.Data = owned
+		}
+		if err := s.sessions.RecordResult(
+			entry.ClientID,
+			entry.SeriesID,
+			entry.RespondedTo,
+			entry.Index,
+			cached,
+		); err != nil {
+			// A missing session is a property of the committed log, not
+			// an infrastructure failure: returning it would fail the
+			// shard deterministically on every replica. The flush
+			// before a client's session lifecycle entry already covers
+			// every in-batch removal path; this is defence in depth
+			// against any future path that drops a session mid-batch. The
+			// response cache of a session that no longer exists is
+			// moot, so dropping the record is safe and deterministic.
+			// Any other error is an invariant violation (the CanRecord
+			// gate makes ErrResponseLimitExceeded unreachable here) and
+			// stays fatal.
+			if !errors.Is(err, session.ErrSessionNotFound) {
+				return err
+			}
+			slog.Warn("rsm: session removed within apply batch, response not cached",
+				"shardID", s.shardID,
+				"replicaID", s.replicaID,
+				"clientID", entry.ClientID,
+				"seriesID", entry.SeriesID,
+				"index", entry.Index,
+			)
+		}
+	}
 	return nil
 }
 
@@ -1276,6 +1280,9 @@ func (s *StateMachine) SaveSnapshotGated(ctx context.Context, w io.Writer, stopp
 	if s.closed {
 		return ErrClosed
 	}
+	if s.applyAborted {
+		return ErrApplyAborted
+	}
 
 	// Check for cancellation before starting.
 	select {
@@ -1372,6 +1379,10 @@ func (s *StateMachine) RecoverFromSnapshot(ctx context.Context, r io.Reader, sto
 	}
 
 	s.sessions = staged
+	// The user state and the session table now both describe the
+	// snapshot's index, so a fault of an earlier Apply no longer taints a
+	// capture (see applyAborted).
+	s.applyAborted = false
 	return nil
 }
 

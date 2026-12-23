@@ -622,6 +622,9 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 		initCap = maxInitialChunkCap
 	}
 	chunks := make([]proto.SnapshotChunk, 0, initCap)
+	// nfStream is the stream identity an integration build's sender stamps
+	// on each chunk frame (see netFaultStampChunk); 0 in a normal build.
+	var nfStream uint64
 	// totalBytes counts WIRE bytes: it drives the throughput floor and the
 	// bytes-received metric. charged counts what was reserved against the
 	// memory budget, which is the wire bytes PLUS the retained struct header
@@ -758,12 +761,20 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 		}
 
 		var chunk proto.SnapshotChunk
-		if _, err := chunk.UnmarshalFromWindow(buf, sr.wire.Proto); err != nil {
+		used, err := chunk.UnmarshalFromWindow(buf, sr.wire.Proto)
+		if err != nil {
 			// Unmarshal failed. Same as above: restore inline since
 			// this chunk is not yet tracked in charged.
 			sr.releaseChunkMemory(peerKey, chunkCharge)
 			sr.rejectSnapshot(hdr, snapshotRejectMalformed, "chunk unmarshal failed", totalBytes, err)
 			return
+		}
+		if netFaultEnabled {
+			// The decoder ignores bytes past the chunk, so a frame is
+			// decoded the same with or without the stream trailer an
+			// integration sender stamps; the trailer is read only when
+			// the frame carries one.
+			nfStream = netFaultChunkStream(buf, used)
 		}
 
 		// Validate chunk fields (including consistency with the stream
@@ -790,6 +801,15 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 					Budget:      sr.maxMemory,
 				})
 			return
+		}
+
+		// The final expected chunk arrived and passed validation: report
+		// the reception now (integration builds only), before its
+		// rate-limit sleep and before the handler, either of which can run
+		// past a rejoin. The leak check judges this report;
+		// SnapshotDelivered below counts recoveries.
+		if uint64(len(chunks)) == hdr.ChunkCount {
+			netFaultSnapshotReception(hdr.From, hdr.ReplicaID, nfStream)
 		}
 
 		// Apply rate limiting: sleep proportional to chunk size, capped so a
@@ -855,6 +875,14 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 					"shard", hdr.ShardID, "replica", hdr.ReplicaID, "chunks", n, "error", err)
 			})
 		} else {
+			// Report the stream only once the handler accepted its
+			// snapshot, so a transfer the handler rejected is never
+			// counted as delivered (integration builds only). A test ties
+			// a recovery to the stream that supplied it by the snapshot
+			// itself, not by the order of this report and the recovery.
+			if netFaultEnabled {
+				netFaultSnapshotDelivered(hdr.From, hdr.ReplicaID, nfStream)
+			}
 			// The snapshot is handed off; its report is diagnostics,
 			// contained, then OnSnapshotReceived and the metric, each
 			// isolated so neither can end this receive goroutine.

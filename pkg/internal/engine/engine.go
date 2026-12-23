@@ -138,7 +138,7 @@ func NewEngine(cfg config.HostConfig, ldb logdb.LogDB, sender MessageSender, bar
 	}
 
 	var globalRL *server.RateLimiter
-	if cfg.MaxTotalInMemLogSize > 0 {
+	if cfg.MaxTotalInMemLogSize > 0 && cfg.MaxTotalInMemLogSize != config.NoLimit {
 		globalRL = server.NewRateLimiter(cfg.MaxTotalInMemLogSize)
 	}
 
@@ -241,6 +241,13 @@ func NewEngine(cfg config.HostConfig, ldb logdb.LogDB, sender MessageSender, bar
 	// barrier. Without this, a single shard's purge could delete a DEK still
 	// needed by another shard's retained snapshot.
 	snapshots.nodes = e.loadedNodes
+
+	// The host's log limit lets the snapshot pool ask the shard holding the
+	// most stored bytes for a snapshot once the host passes half of it. 0 and
+	// NoLimit leave that check off.
+	if cfg.MaxTotalInMemLogSize != config.NoLimit {
+		snapshots.hostLogBytesLimit = cfg.MaxTotalInMemLogSize
+	}
 
 	return e
 }
@@ -444,6 +451,9 @@ func (e *Engine) UnloadNode(shardID uint64) {
 		// incarnation's work, and keep an engine shutdown's.
 		node.unloaded.Store(true)
 		node.Stop()
+		// Drop the byte-snapshot retry record after the mark, so a snapshot
+		// finishing now cannot record one again.
+		e.snapshots.forgetByteRetry(node)
 		// A snapshot receive writing on this incarnation's behalf — its
 		// publish, or the record of an install raft adopted — finishes before
 		// a new incarnation can load LogDB and the snapshot tree.

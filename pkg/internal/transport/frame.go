@@ -39,9 +39,10 @@ const (
 	MagicByte1 byte = 0x43
 
 	// WireVersion is the frame header's wire format version. Like every other
-	// format in this repository it is PINNED at 1 for the whole pre-release
-	// period: a layout change is made in place and every peer is rebuilt, so
-	// the number does not move for it. Receivers gate on EXACT equality; see
+	// format in this repository it was PINNED at 1 until v1.0.0-rc.1: a layout
+	// change was made in place and every peer was rebuilt. From v1.0.0-rc.1 it
+	// bumps with every frame layout change, as the transport version does.
+	// Receivers gate on EXACT equality; see
 	// ValidateFrameHeader and docs/compatibility/architecture.md.
 	WireVersion byte = 0x01
 
@@ -261,6 +262,8 @@ func ValidateFrameHeaderWindow(buf []byte, w WireWindow) error {
 	}
 	// An undefined bit (from a peer, or a later build that adds a flag)
 	// would have the body parsed under the old meaning; refuse it instead.
+	// FlagPeerProof is left out on purpose: only readPeerProofFrame reads a
+	// proof frame, so on a message or snapshot stream it is refused here.
 	if FrameFlags(buf[3])&^(FlagCompressed|FlagSnapshot) != 0 {
 		return ErrUnknownFrameFlags
 	}
