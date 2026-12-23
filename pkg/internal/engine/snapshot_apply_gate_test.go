@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -35,9 +37,12 @@ import (
 // on-disk state machine's PrepareSnapshot), and on the concurrent and on-disk
 // tiers applies resume while SaveSnapshot streams.
 //
-// Two mechanisms hold applies during the capture, and each is probed on its
-// own: the engine's saving gate (the apply worker's path), and the adapter's
-// apply lock (a direct Apply that bypasses the gate).
+// Two mechanisms hold applies during the capture: the engine's saving gate,
+// which parks the apply worker before it calls into the adapter, and the
+// adapter's apply lock, which the capture holds and every Apply takes. The
+// apply worker's path meets both, so a held entry alone does not prove the
+// gate: the worker test also observes the worker parked in the gate's wait.
+// A direct Apply that bypasses the gate probes the lock on its own.
 
 const (
 	// applyGateDeadline bounds every wait for something that must happen.
@@ -326,9 +331,33 @@ var captureStep = map[string]string{
 	"disk":       gateStepPrepare,
 }
 
+// applySleepers returns the ids of the goroutines asleep in the gate wait of
+// runShardApply, its only time.Sleep.
+func applySleepers() map[string]bool {
+	buf := make([]byte, 1<<16)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	ids := map[string]bool{}
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		id := strings.Fields(g)[1]
+		if goroutineSleepingIn(id, "runShardApply") {
+			ids[id] = true
+		}
+	}
+	return ids
+}
+
 // TestApplyGate_CaptureHoldsWorkerApplies: an entry the apply worker receives
 // while the capture is held reaches Update only after the release, and the
-// engine's saving gate is what holds it.
+// engine's saving gate holds it: the worker is parked in the gate's wait in
+// runShardApply, not blocked on the adapter's apply lock, which the capture
+// also holds and which alone would keep the entry from Update.
 func TestApplyGate_CaptureHoldsWorkerApplies(t *testing.T) {
 	for _, tier := range []string{"regular", "concurrent", "disk"} {
 		t.Run(tier, func(t *testing.T) {
@@ -340,7 +369,19 @@ func TestApplyGate_CaptureHoldsWorkerApplies(t *testing.T) {
 			if !h.node.IsSaving() {
 				t.Fatal("the apply gate is not set while the snapshot capture runs")
 			}
+			// Sleepers left by earlier tests are not this harness's worker.
+			before := applySleepers()
 			h.feed(2)
+			waitFor(t, applyGateDeadline, time.Millisecond,
+				"the apply worker did not park in the saving gate's wait while the capture was held",
+				func() bool {
+					for id := range applySleepers() {
+						if !before[id] {
+							return true
+						}
+					}
+					return false
+				})
 			h.expectNotApplied("apply worker")
 
 			user.unblock()
