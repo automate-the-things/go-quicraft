@@ -506,6 +506,10 @@ type transportSender struct {
 	shardBarriers func(shardID uint64) Barrier
 	logger        *slog.Logger
 	snapshotWg    sync.WaitGroup // tracks in-flight snapshot sends
+	// streamsMu guards streams, the (shard, target) pairs with a snapshot
+	// transfer running. At most one runs per pair; see SendSnapshot.
+	streamsMu sync.Mutex
+	streams   map[snapshotStreamKey]struct{}
 	// fsys routes snapshot decrypt-for-send I/O; nil means the real
 	// filesystem. Test-only injection, mirroring Host.fsys.
 	fsys snapshotFS
@@ -894,11 +898,26 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 	//
 	// The send is registered with the shard's pause first: a paused leader
 	// sends no snapshot, and a PauseShard that lands mid-send waits for it.
+	//
+	// Only one transfer runs per shard and target replica. The leader asks
+	// again when its transfer backstop (snapshotTransferTicks) expires and
+	// the follower rejects the probe that follows, which happens while a slow
+	// transfer is still streaming; a second stream to the same replica would
+	// race the first in the receiver and double the load that made it slow.
+	// The request is refused as rejected instead, so the leader waits out its
+	// retry countdown and asks again; once the running transfer has ended,
+	// that request starts a new one with the leader's current snapshot.
+	key := snapshotStreamKey{shardID: msg.ShardID, to: msg.To}
+	if !s.beginSnapshotStream(key) {
+		s.safeNotifySnapshotRejected(msg.ShardID, msg.From, msg.To, msg.Hint)
+		return
+	}
 	var node *engine.Node
 	if s.engine != nil {
 		node = s.engine.GetNode(msg.ShardID)
 	}
 	if node != nil && !node.BeginSnapshotTransfer() {
+		s.endSnapshotStream(key)
 		s.safeNotifySnapshotRejected(msg.ShardID, msg.From, msg.To, msg.Hint)
 		return
 	}
@@ -910,6 +929,7 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 	s.snapshotWg.Add(1)
 	go func() {
 		defer s.snapshotWg.Done()
+		defer s.endSnapshotStream(key)
 		if node != nil {
 			defer node.EndSnapshotTransfer()
 		}
@@ -968,6 +988,35 @@ func (s *transportSender) safeNotifySnapshotRejected(shardID, from, to, transfer
 		}
 	}()
 	s.notifySnapshotStatus(shardID, from, to, transferSeq, true)
+}
+
+
+// snapshotStreamKey names the target of a snapshot transfer.
+type snapshotStreamKey struct {
+	shardID uint64
+	to      uint64
+}
+
+// beginSnapshotStream claims key for a new transfer. It reports false when
+// a transfer to the same shard and replica is still running.
+func (s *transportSender) beginSnapshotStream(key snapshotStreamKey) bool {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	if _, running := s.streams[key]; running {
+		return false
+	}
+	if s.streams == nil {
+		s.streams = make(map[snapshotStreamKey]struct{})
+	}
+	s.streams[key] = struct{}{}
+	return true
+}
+
+// endSnapshotStream releases a key claimed by beginSnapshotStream.
+func (s *transportSender) endSnapshotStream(key snapshotStreamKey) {
+	s.streamsMu.Lock()
+	delete(s.streams, key)
+	s.streamsMu.Unlock()
 }
 
 // Wait blocks until all in-flight snapshot sends complete. Called by
