@@ -913,6 +913,14 @@ func (w *applyWorker) runShardApply(ch <-chan *applyItem) {
 						}
 					}
 				}
+				// Byte trigger: the shard's stored log bytes have reached
+				// SnapshotLogBytes, however few entries were applied. A
+				// snapshot already in flight (above) makes it a no-op. The
+				// step worker's tick makes the same check, for a shard that
+				// applies nothing new.
+				if w.snapshotPool != nil {
+					w.snapshotPool.maybeSnapshotByBytes(node)
+				}
 			}()
 			normalReturn = true
 		}()
