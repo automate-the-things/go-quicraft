@@ -95,7 +95,7 @@ func (f *recordSyncFile) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	if f.fs.armed.Load() {
-		off, err := f.File.Seek(0, io.SeekCurrent)
+		off, err := f.Seek(0, io.SeekCurrent)
 		if err != nil {
 			return 0, err
 		}
