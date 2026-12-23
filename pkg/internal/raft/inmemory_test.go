@@ -559,6 +559,53 @@ func TestInMemory_AppliedLogTo_NoCompactionBelowThreshold(t *testing.T) {
 	}
 }
 
+
+// TestInMemory_AppliedLogTo_LetsGoOfAppliedCommands checks that after a
+// partial apply no dropped slot of the array the log still uses holds a
+// command, and that a slice handed out before the apply still reads its
+// entries intact (the slots are not cleared under a reader).
+func TestInMemory_AppliedLogTo_LetsGoOfAppliedCommands(t *testing.T) {
+	im := newInMemory(0)
+	entries := makeEntries(1, 11, 1)
+	for i := range entries {
+		entries[i].Cmd = []byte{byte(entries[i].Index)}
+	}
+	im.merge(entries)
+	im.savedLogTo(10, 1)
+	initial := im.entries
+	handedOut, err := im.getEntries(1, 11)
+	if err != nil {
+		t.Fatalf("getEntries: %v", err)
+	}
+
+	im.appliedLogTo(4)
+
+	if len(im.entries) != 6 || im.entries[0].Index != 5 {
+		t.Fatalf("live entries: len=%d first=%d, want 6 from 5", len(im.entries), im.entries[0].Index)
+	}
+	if &im.entries[0] == &initial[4] {
+		for i := range initial[:4] {
+			if initial[i].Cmd != nil {
+				t.Fatalf("dropped slot of entry %d still holds a command", initial[i].Index)
+			}
+		}
+	}
+	for i := range handedOut {
+		want := uint64(i + 1)
+		if handedOut[i].Index != want || len(handedOut[i].Cmd) != 1 || handedOut[i].Cmd[0] != byte(want) {
+			t.Fatalf("handed-out entry %d changed by the apply: %+v", want, handedOut[i])
+		}
+	}
+	for i := range im.entries {
+		if want := uint64(i + 5); len(im.entries[i].Cmd) != 1 || im.entries[i].Cmd[0] != byte(want) {
+			t.Fatalf("live entry %d lost its command", want)
+		}
+	}
+	if im.wastedCmdBytes != 0 {
+		t.Fatalf("wastedCmdBytes = %d after the apply, want 0", im.wastedCmdBytes)
+	}
+}
+
 // TestInMemory_AppliedLogTo_CompactsAtAbsoluteThreshold verifies that
 // compaction triggers when both the absolute threshold (wastedPrefix >=
 // entrySliceSize) and the proportional gate (wastedPrefix >= 2*live)

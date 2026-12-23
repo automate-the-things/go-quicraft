@@ -81,6 +81,16 @@ type inMemory struct {
 	// indicating the slice may benefit from reallocation on the next
 	// resize opportunity.
 	shrunk bool
+	// wastedCmdBytes is the total length of the commands still referenced by
+	// the dropped prefix slots of the backing array (entries truncated by
+	// appliedLogTo). Those slots cannot be cleared in place: slices of the
+	// same array handed out by getEntries (outbound messages not yet drained
+	// from raft.msgs, CommittedEntries on their way to the apply worker) and
+	// entriesToSave may still be read. Any non-zero value makes
+	// resizeIfNeeded copy the live entries into a fresh array, so the log
+	// stops holding applied commands at once; the old array goes when the
+	// last handed-out slice is dropped.
+	wastedCmdBytes uint64
 	// rl is the per-shard in-memory rate limiter. Nil when rate limiting
 	// is disabled (MaxInMemLogSize == 0).
 	rl *server.InMemRateLimiter
@@ -334,6 +344,9 @@ func (im *inMemory) appliedLogTo(index uint64) {
 
 	newMarkerIndex := index + 1
 	truncated := newMarkerIndex - im.markerIndex
+	for i := range im.entries[:truncated] {
+		im.wastedCmdBytes += uint64(len(im.entries[i].Cmd))
+	}
 	im.entries = im.entries[truncated:]
 	im.wastedPrefix += truncated
 	im.markerIndex = newMarkerIndex
@@ -351,6 +364,7 @@ func (im *inMemory) restore(ss proto.Snapshot) {
 	im.appliedToTerm.Store(ss.Term)
 	im.shrunk = false
 	im.wastedPrefix = 0
+	im.wastedCmdBytes = 0
 	im.entries = nil
 	im.savedTo = ss.Index
 	if im.rl != nil {
@@ -387,6 +401,7 @@ func (im *inMemory) merge(entries []proto.Entry) {
 		im.markerIndex = firstNewIndex
 		im.shrunk = false
 		im.wastedPrefix = 0
+		im.wastedCmdBytes = 0
 		im.entries = im.newEntrySlice(entries)
 		im.savedTo = firstNewIndex - 1
 		if im.rl != nil || im.globalRL != nil {
@@ -403,6 +418,7 @@ func (im *inMemory) merge(entries []proto.Entry) {
 		offset := firstNewIndex - im.markerIndex
 		im.shrunk = false
 		im.wastedPrefix = 0
+		im.wastedCmdBytes = 0
 		if offset > uint64(len(im.entries)) {
 			// Only legal when there are no buffered entries (post
 			// snapshot restore); with a non-empty buffer this would
@@ -448,6 +464,7 @@ func (im *inMemory) merge(entries []proto.Entry) {
 func (im *inMemory) resize() {
 	im.shrunk = false
 	im.wastedPrefix = 0
+	im.wastedCmdBytes = 0
 	n := len(im.entries)
 	newCap := n + minEntrySliceFreeSize
 	if newCap < minEntrySliceFreeSize*2 {
@@ -479,6 +496,14 @@ func (im *inMemory) resizeIfNeeded() {
 		im.entries = nil
 		im.shrunk = false
 		im.wastedPrefix = 0
+		im.wastedCmdBytes = 0
+		return
+	}
+	// Applied commands are let go of at once: a dropped slot that still
+	// references a command forces a copy of the live entries (see
+	// wastedCmdBytes for why the slots are not cleared in place).
+	if im.wastedCmdBytes > 0 {
+		im.resize()
 		return
 	}
 	// Only compact when wasted prefix exceeds the absolute threshold.
