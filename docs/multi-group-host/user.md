@@ -83,8 +83,9 @@ The first start also records the `DeploymentID` and `RaftAddress` in
 `NodeHostDir/host.identity`. A later start under a different `DeploymentID`
 fails with `ErrHostIdentityMismatch`, naming both IDs, before the log is
 opened: the directory holds another deployment's Raft state. Configure the
-recorded ID, or give the host fresh, empty `NodeHostDir` and `WALDir` and let
-it re-sync from its peers. A changed `RaftAddress` is logged and allowed, since
+recorded ID. If this host's data cannot be kept, replace each of its replicas
+as [Replace a replica whose storage is lost](#replace-a-replica-whose-storage-is-lost)
+describes. A changed `RaftAddress` is logged and allowed, since
 a member may restart at a new address.
 
 ## Form a multi-node shard
@@ -209,6 +210,16 @@ identity in the shard, so the same keypair is refused under any replica ID
 (`ErrRemovedMemberIdentity`). To bring the machine back, give it a new replica ID
 and a new key.
 
+### Replace a replica whose storage is lost
+
+When a replica's storage is lost or damaged, or must be emptied, do not start
+the replica again under its old replica ID. Remove it from the shard as above,
+then add it back as a new replica, with a new replica ID and a new key, on empty
+storage ([Join a new replica](#join-a-new-replica)); it catches up from the
+leader. When the shard has lost its majority, follow the
+[quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum)
+instead.
+
 ## Read and write
 
 | You need | Use |
@@ -258,7 +269,7 @@ decisions most deployments need to make:
 
 | Setting | Default | Decide |
 |---|---|---|
-| `RTTMillisecond` | 200 | your network's round trip: 1 to 5 on a LAN |
+| `RTTMillisecond` | 200 | your network's round trip, but keep the election timeout (`ElectionRTT` × `RTTMillisecond`) at 100 ms or more on a small or loaded host |
 | `ElectionRTT` / `HeartbeatRTT` | 10 / 1 | election timeout and heartbeat in RTT multiples; minimum `ElectionRTT` is 5 |
 | `MaxTotalInMemLogSize` | 0 (off) | set it, or one client can grow memory until the process dies |
 | `MaxInMemLogSize` | 0 (off) | per-shard backpressure |
@@ -268,6 +279,16 @@ decisions most deployments need to make:
 | `SessionExpiryEntries` | 100000 | idle-session expiry, in applied entries. `config.SessionExpiryDisabled` turns it off |
 | `MaxTotalSessions` / `MaxSessionsPerOwner` | 16384 / 128 | session caps. Fixed when the shard is created |
 | `NoSyncWAL` | false | never in production: it gives up Raft's durability guarantee |
+
+The election timeout must exceed, with margin, the worst scheduling or GC
+pause the host can see. With `RTTMillisecond` 1 and the default `ElectionRTT`
+of 10, a 10 ms timeout, a loaded 2-CPU host was measured scheduling campaigns
+10 to 30 ms apart: leaders lost quorum within milliseconds, the term climbed
+into the hundreds in 30 s, and nothing committed. On a small or loaded host
+(few CPUs, CPU-bound neighbours, containers with CPU quotas) keep the election
+timeout at 100 ms or more. With the default `ElectionRTT`, that means
+`RTTMillisecond` 10 or more, even on a LAN whose real round trip is 1 ms. A
+low `RTTMillisecond` pays off only on a host with idle CPUs.
 
 Witness policy and the four session settings (`SessionExpiryEntries`,
 `MaxTotalSessions`, `MaxResponsesPerSession` and `MaxSessionsPerOwner`) are
@@ -578,8 +599,15 @@ demand and exports it to a file.
 
 To restore onto a host:
 
-1. Stop the shard on that host.
-2. Import the artifact. On a host where the shard has run before, the layout is
+1. Keep the artifact outside every directory the restore empties or writes:
+   the host's `WALDir` and `NodeHostDir`, and the shard's `Config.DataDir`,
+   which can be an external path. Resolve the artifact's path and each of
+   those directories with symbolic links followed (`realpath`) and confirm
+   the artifact's path is none of them and lies beneath none of them, then
+   confirm its contents are the copy you verified (for example by its
+   SHA-256 digest) before you empty anything.
+2. Stop the shard on that host.
+3. Import the artifact. On a host where the shard has run before, the layout is
    known:
 
    ```go
@@ -598,19 +626,30 @@ To restore onto a host:
    contradicts the shard's record fails with `ErrImportDataDirMismatch`. Both
    fail before anything is written. Keep each shard's `DataDir` with your
    restore procedure.
-3. `StartShard` with the same `Config.DataDir`.
-4. Confirm: `ShardInfo` shows `LastApplied` reaching the snapshot index and
+4. `StartShard` with the same `Config.DataDir`.
+5. Confirm: `ShardInfo` shows `LastApplied` reaching the snapshot index and
    `Health` leaving `recovering`.
 
 An import refuses an artifact that is not newer than the shard's current
 snapshot, a destination directory that already exists, and an artifact with a
 damaged or missing trailer. Artifacts exported by older builds have no trailer;
-export them again.
+export them again. A replica that holds an import made with an earlier build
+and not yet started is not started again: remove it from the membership and add
+it as a new replica with a new replica ID
+([Replace a replica whose storage is lost](#replace-a-replica-whose-storage-is-lost)).
+When the shard has lost its majority, follow the quorum-loss runbook below. An
+import also refuses a snapshot whose term is at or above `proto.MaxTerm - 2^20`,
+so that the replica keeps room to campaign.
 
 If a shard has permanently lost a majority of its voters, follow the
 [quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum).
-It rewrites membership on import and can lose acknowledged writes, so read it in
-full first.
+It restores the shard on one replica, under a new replica ID as the only
+member, and adds the others back one at a time; it can lose acknowledged
+writes, so read it in full first. An import with a new member list naming more
+than the importing replica, or on a replica whose log goes past the snapshot,
+is refused with `ErrImportMembershipUnsafe`. Exactly one host restores: before
+trying again on another host, stop the first and remove its data for the shard
+(`SyncRemoveData`).
 
 ## Shut down
 
@@ -649,7 +688,7 @@ limit, so a state machine that blocks in `Update` blocks shutdown.
 | `StartShard` fails with "was started with DataDir ..., refusing DataDir ..." | the replica's records place its data under another `Config.DataDir`; restart with the recorded one the error names |
 | `StartShard` returns `*ReplicaRetiredError` | `RemoveData` retired the ID; use a new replica ID |
 | `StartShard` returns `ErrImportInProgress` or `ErrShardNotReady` | an import, another start or a stop of the shard is running; retry |
-| `NewHost` fails opening the WAL with `ErrUnknownPayloadType` | usually an encrypted WAL opened without its barrier; otherwise data from an incompatible build, which must be wiped and re-synced |
+| `NewHost` fails opening the WAL with `ErrUnknownPayloadType` | usually an encrypted WAL opened without its barrier; otherwise data from an incompatible build: after an upgrade across a wipe boundary, wipe and restore the whole cluster ([Compatibility and upgrades](../compatibility/user.md#upgrade-path)); on a single node, replace the replica under a new replica ID ([Replace a replica whose storage is lost](#replace-a-replica-whose-storage-is-lost)) |
 | new replica never catches up, `unknown_member` drops on it | its `MemberIdentities` anchor does not name the replica sending to it; name the leader |
 | `ErrSystemBusy` or `*BusyError` from `Propose` | memory limits reached; back off and retry |
 | `ErrDropped` from `Propose` | the shard's proposal queue is full; back off and retry |

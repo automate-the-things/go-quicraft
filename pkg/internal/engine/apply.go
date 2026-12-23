@@ -192,7 +192,17 @@ type applyWorker struct {
 
 	// metrics collects raft-level metrics. Nil when disabled.
 	metrics RaftMetrics
+
+	// decodedBatchLimit bounds the decoded payload bytes of a committed batch
+	// held at once. The raft log bounds a batch by its stored (compressed)
+	// bytes, so a batch of compressible entries can decode to far more; a
+	// batch above this limit is decoded and applied in parts, in log order.
+	decodedBatchLimit int
 }
+
+// maxDecodedApplyBatchSize is the default decodedBatchLimit. It is at least
+// proto.MaxEntrySize, so a part always holds at least one whole entry.
+const maxDecodedApplyBatchSize = 64 * 1024 * 1024 // 64MB
 
 // newApplyWorker creates an apply worker with the given concurrency limit.
 // The snapshotPool parameter may be nil to disable auto-snapshot triggering.
@@ -231,6 +241,8 @@ func newApplyWorker(
 		stopC:       stopC,
 		joinedC:     make(chan struct{}),
 		metrics:     metrics,
+
+		decodedBatchLimit: maxDecodedApplyBatchSize,
 	}
 }
 
@@ -759,72 +771,114 @@ func (w *applyWorker) runShardApply(ch <-chan *applyItem) {
 				if cap(results) < len(entries) {
 					results = make([]sm.Result, len(entries))
 				}
-				results = results[:len(entries)]
 
 				// Decompress entry payloads before applying to the state
 				// machine. The maxSize limit prevents decompression bomb
-				// attacks from malicious entries in the log.
-				maxDecompressSize := int(node.cfg.MaxEntrySize)
-				err := checkDecompressedSize(entries, maxDecompressSize)
-				if err == nil {
-					err = raft.DecompressEntries(entries, maxDecompressSize)
-				}
-				if err != nil {
-					// Fail-fast: a decompression error means these committed
-					// entries cannot be applied. Skipping them while advancing
-					// lastApplied would silently diverge this state machine
-					// from its peers, violating Raft's state-machine safety
-					// property. Instead, fail pending proposals, mark the shard
-					// failed (lastApplied is NOT advanced), and take it offline
-					// until reload/snapshot recovery — mirroring the SM-panic
-					// recovery path above.
+				// attacks from malicious entries in the log. The bound is
+				// the wire limit proto.MaxEntrySize, shared by every
+				// replica, never the local Config.MaxEntrySize: a replica
+				// configured smaller than the leader must still apply every
+				// entry the leader committed.
+				//
+				// Fail-fast on any decompression error: these committed
+				// entries cannot be applied. Skipping them while advancing
+				// lastApplied would silently diverge this state machine from
+				// its peers, violating Raft's state-machine safety property.
+				// Instead, fail pending proposals, mark the shard failed
+				// (lastApplied is NOT advanced), and take it offline until
+				// reload/snapshot recovery — mirroring the SM-panic recovery
+				// path above.
+				maxDecompressSize := int(proto.MaxEntrySize)
+				if err := checkDecompressedSize(entries, maxDecompressSize); err != nil {
 					w.failApply(node, entries, err)
 					return
 				}
 
+				// The raft log bounds a batch by its stored bytes, which for
+				// compressed entries can be far below their decoded size. The
+				// batch is therefore decoded and applied in parts of at most
+				// decodedBatchLimit decoded bytes, in log order, and a part's
+				// decoded payloads are released once it is applied, so at most
+				// one part is held decoded at a time. A batch within the limit
+				// is a single part. entries always names the batch's unapplied
+				// remainder, so every failure path (the panic recovery above
+				// included) fails only entries that were not applied.
+				//
 				// applyElapsed is reported once the batch is applied and
 				// recorded (below), outside the window in which the state
 				// machine has applied it but lastApplied does not show it.
 				var applyElapsed time.Duration
-				// Acquire the semaphore to limit concurrent Apply calls and
-				// release it via defer relative to the Apply call, so a
-				// panicking user SM.Apply (recovered above) cannot leak the
-				// slot. Leaking enough slots across distinct panicking shards
-				// would deadlock all applies.
-				func() {
-					w.sem <- struct{}{}
-					defer func() { <-w.sem }()
-					applyStart := time.Now()
-					err = node.sm.Apply(entries, results)
-					applyElapsed = time.Since(applyStart)
-					slog.Debug("state machine apply completed",
-						"shard", node.shardID,
-						"replica", node.replicaID,
-						"entries", len(entries),
-						"apply_ns", applyElapsed.Nanoseconds(),
-					)
-				}()
+				var lastEntry proto.Entry
+				for len(entries) > 0 {
+					part, err := decodedPart(entries, w.decodedBatchLimit)
+					if err == nil {
+						err = raft.DecompressEntries(part, maxDecompressSize)
+					}
+					if err != nil {
+						w.failApply(node, entries, err)
+						return
+					}
+					partResults := results[:len(part)]
 
-				if err != nil {
-					// Fail-fast: an SM.Apply error is terminal. See the
-					// decompression path above for the safety rationale.
-					w.failApply(node, entries, err)
-					return
+					// Acquire the semaphore to limit concurrent Apply calls and
+					// release it via defer relative to the Apply call, so a
+					// panicking user SM.Apply (recovered above) cannot leak the
+					// slot. Leaking enough slots across distinct panicking
+					// shards would deadlock all applies.
+					func() {
+						w.sem <- struct{}{}
+						defer func() { <-w.sem }()
+						applyStart := time.Now()
+						err = node.sm.Apply(part, partResults)
+						elapsed := time.Since(applyStart)
+						applyElapsed += elapsed
+						slog.Debug("state machine apply completed",
+							"shard", node.shardID,
+							"replica", node.replicaID,
+							"entries", len(part),
+							"apply_ns", elapsed.Nanoseconds(),
+						)
+					}()
+
+					if err != nil {
+						// Fail-fast: an SM.Apply error is terminal. See the
+						// decompression path above for the safety rationale.
+						// Entries the state machine records as applied before
+						// the error are not failed: see appliedPrefix.
+						if n := appliedPrefix(node.sm, part); n > 0 {
+							if w.callback != nil {
+								w.callback.OnApplied(node.shardID, part[:n], partResults[:n])
+							}
+							node.lastApplied.Store(part[n-1].Index)
+							node.lastAppliedTerm.Store(part[n-1].Term)
+							entries = entries[n:]
+						}
+						w.failApply(node, entries, err)
+						return
+					}
+					// Notify callback before resetting circuit breaker state.
+					// This allows the Host to complete pending proposals with
+					// the apply results before any other state changes.
+					if w.callback != nil {
+						w.callback.OnApplied(node.shardID, part, partResults)
+					}
+					// Update lastApplied (and its term) to the highest index in
+					// the part. The term is stored together with the index so
+					// the snapshot pool can read a consistent (index, term) pair
+					// for the snapshot point while applies are quiesced.
+					lastEntry = part[len(part)-1]
+					node.lastApplied.Store(lastEntry.Index)
+					node.lastAppliedTerm.Store(lastEntry.Term)
+					entries = entries[len(part):]
+					if len(entries) > 0 {
+						// Release the applied part's decoded payloads before
+						// the next part is decoded.
+						for i := range part {
+							part[i].Cmd = nil
+						}
+					}
 				}
-				// Notify callback before resetting circuit breaker state.
-				// This allows the Host to complete pending proposals with
-				// the apply results before any other state changes.
-				if w.callback != nil {
-					w.callback.OnApplied(node.shardID, entries, results[:len(entries)])
-				}
-				// Update lastApplied (and its term) to the highest index in the
-				// batch. The term is stored together with the index so the snapshot
-				// pool can read a consistent (index, term) pair for the snapshot
-				// point while applies are quiesced.
-				lastEntry := &entries[len(entries)-1]
 				lastIdx := lastEntry.Index
-				node.lastApplied.Store(lastIdx)
-				node.lastAppliedTerm.Store(lastEntry.Term)
 				if w.metrics != nil {
 					w.metrics.ObserveApplyLatency(node.shardID, applyElapsed)
 				}
@@ -859,10 +913,40 @@ func (w *applyWorker) runShardApply(ch <-chan *applyItem) {
 						}
 					}
 				}
+				// Byte trigger: the shard's stored log bytes have reached
+				// SnapshotLogBytes, however few entries were applied. A
+				// snapshot already in flight (above) makes it a no-op. The
+				// step worker's tick makes the same check, for a shard that
+				// applies nothing new.
+				if w.snapshotPool != nil {
+					w.snapshotPool.maybeSnapshotByBytes(node)
+				}
 			}()
 			normalReturn = true
 		}()
 	}
+}
+
+// appliedPrefix returns how many leading entries of a batch whose Apply
+// failed the state machine records as applied. rsm.StateMachine hands a batch
+// to the user state machine in sub-batches and records each one as applied
+// once its Update returns, so an Update error part-way through leaves the
+// entries before it applied, with their results, and its LastApplied naming
+// them. A snapshot of the failed shard is saved at that index, so the node's
+// applied markers must name them too, and their proposals are answered with
+// their results rather than failed. A state machine that does not report its
+// applied index has applied nothing of a failed batch.
+func appliedPrefix(a Applier, entries []proto.Entry) int {
+	la, ok := a.(interface{ LastApplied() uint64 })
+	if !ok {
+		return 0
+	}
+	applied := la.LastApplied()
+	n := 0
+	for n < len(entries) && entries[n].Index <= applied {
+		n++
+	}
+	return n
 }
 
 // checkDecompressedSize rejects decompression bombs BEFORE any output buffer
@@ -889,6 +973,44 @@ func checkDecompressedSize(entries []proto.Entry, maxSize int) error {
 		}
 	}
 	return nil
+}
+
+// decodedPart returns the longest prefix of entries such that the decoded
+// payloads resident while it is applied total at most limit bytes, and never
+// fewer than one entry. Resident are the prefix's payloads once decoded and
+// the uncompressed commands of the rest of entries, which are held whether or
+// not they are in the part. A compressed entry counts its declared decoded
+// length, read from the frame header without decoding; any other entry counts
+// its payload length. limit <= 0 returns every entry. Payloads of parts
+// already applied are not counted: the caller releases them, and so must the
+// Applier (rsm.StateMachine clears its scratch entries after each Update).
+func decodedPart(entries []proto.Entry, limit int) ([]proto.Entry, error) {
+	if limit <= 0 {
+		return entries, nil
+	}
+	// Uncompressed commands are decoded payloads already resident, in the
+	// part and in the suffix alike: moving one into the part adds nothing.
+	// A compressed entry adds its decoded length once it joins the part.
+	total := 0
+	for i := range entries {
+		if entries[i].Type&proto.EntryCompressFlag == 0 {
+			total += len(entries[i].Cmd)
+		}
+	}
+	for i := range entries {
+		if entries[i].Type&proto.EntryCompressFlag == 0 {
+			continue
+		}
+		d, err := snappy.DecodedLen(entries[i].Cmd)
+		if err != nil {
+			return nil, &raft.DecompressError{Err: err}
+		}
+		total += d
+		if total > limit && i > 0 {
+			return entries[:i], nil
+		}
+	}
+	return entries, nil
 }
 
 // failApply handles a terminal apply or decompression error for a shard

@@ -27,9 +27,6 @@ const (
 	// fuzzMaxPlaintextSize caps fuzzed plaintext to prevent excessive memory
 	// usage during long fuzzing sessions.
 	fuzzMaxPlaintextSize = 64 * 1024 // 64 KiB
-
-	// fuzzKDFMemoryKiB is a small Argon2id memory cost so per-input barriers stay fast; TestMain bypasses the work factor anyway.
-	fuzzKDFMemoryKiB = 1024 // 1 MiB
 )
 
 // fuzzPassphrase is a fixed passphrase used by all fuzz helpers for the

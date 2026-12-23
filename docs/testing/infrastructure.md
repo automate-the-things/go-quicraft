@@ -277,6 +277,50 @@ election safety. `TestElectionSafety_SpentTermCannotBeWonTwice`, under
 `quicraft_netfault`, spends a term's votes on a candidate that cannot win and
 asserts nothing else wins that term.
 
+### Simulated cluster
+
+`pkg/internal/raft/cluster_sim_test.go` (untagged, `make test-raft`) drives
+three to seven real `Peer`s over an in-memory network from one seed: message
+loss, duplication and reordering, partitions, crashes, torn persists, withheld
+committed entries, membership changes and leadership transfer. It checks
+election safety at every delivered message and tick, and log matching,
+committed entries and state machine safety after every step. Each replica's
+store is checked, up or down, against the highest commit index it ever
+persisted, so a committed entry lost across a restart cannot hide behind a
+lower recovered commit index.
+
+A run has a seed and a gate mode: `gated` (the production stale configuration
+gate), `prefix` (the gate as before the `campaign-config-current` fix, #1473:
+the startup watermark is resolved but never raised) and `nogate` (no gate). A
+failure prints the seed, the mode, the step, the invariant and its replay
+command:
+
+```bash
+go test ./pkg/internal/raft -run 'TestClusterSim_Replay$' -sim.seed=1348 -sim.mode=prefix
+```
+
+The known seeds also replay one at a time as subtests:
+`-run 'TestClusterSim_KnownSeeds/seed=1348$'` (gated),
+`-run 'TestClusterSim_KnownSeedsFailWithoutTheCampaignConfigFix/seed=1348$'`
+(prefix) and `-run 'TestClusterSim_FindsTwoLeadersWithoutTheConfigGate/seed=1348$'`
+(nogate). `TestClusterSim_RandomSchedules/seed=N` covers seeds 1 to 16 only.
+
+Gated, every known seed must commit entries and a membership change, and its
+gate must meet a campaign whose log proves a config change committed above
+the watermark `NewPeer` armed; a gate that refused every campaign fails there.
+The negative control keeps the startup gate and undoes only #1473. Observed on
+2026-12-17, 4000 steps:
+
+| Seed | Failing step (prefix) | Invariant |
+|---|---|---|
+| 1348 | 2225 | election safety: replicas 4 and 3 both led term 9 |
+| 1376 | 2956 | election safety: replicas 1 and 3 both led term 8 |
+| 2817 | 1298 | election safety: replicas 3 and 2 both led term 6 |
+| 3020 | 2783 | election safety: replicas 1 and 4 both led term 6 |
+| 3575 | 2265 | election safety: replicas 7 and 3 both led term 4 |
+| 363 | 960 | committed entries durable: leader 2 of term 4 lacks committed index 25 |
+| 1021 | 785 | committed entries durable: leader 4 of term 3 lacks committed index 22 |
+
 ## Shared test packages
 
 Every directory under `test/`:

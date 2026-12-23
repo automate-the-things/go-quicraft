@@ -522,7 +522,7 @@ func TestSoak_LeaderCloseDoesNotStallWrites(t *testing.T) {
 	defer cluster.close()
 
 	cluster.startShard(shardID)
-	leaderIdx := cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
+	cluster.waitForClusterLeader(shardID, leaderElectionTimeout)
 	warmupCluster(t, cluster, shardID)
 
 	// The leader is closed mid-write and a new one takes over: exactly the
@@ -560,7 +560,7 @@ func TestSoak_LeaderCloseDoesNotStallWrites(t *testing.T) {
 	}
 
 	// Close the current leader, polling for one since a loaded host may be mid-election.
-	leaderIdx = cluster.findLeader(shardID)
+	leaderIdx := cluster.findLeader(shardID)
 	if leaderIdx < 0 {
 		leaderWaitStart := time.Now()
 		waitForCondition(t, failoverTimeout, "a leader at the end of the steady-state phase", func() bool {

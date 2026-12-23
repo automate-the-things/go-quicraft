@@ -239,6 +239,7 @@ otherwise the series is a host-level aggregate.
 | `quicraft_logdb_fsync_latency_seconds` | histogram | none |
 | `quicraft_logdb_compaction_latency_seconds` | histogram | none |
 | `quicraft_logdb_write_bytes_total` | counter | none |
+| `quicraft_logdb_memory_bytes` | gauge | none |
 | `quicraft_transport_send_latency_seconds` | histogram | none |
 | `quicraft_transport_messages_sent_total` | counter | none |
 | `quicraft_transport_messages_received_total` | counter | none |

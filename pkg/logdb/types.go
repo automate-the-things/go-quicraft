@@ -224,6 +224,46 @@ type Bootstrap struct {
 	DataDir string
 }
 
+// LogHold is a replica's durable log hold: the replica must not vote or
+// campaign until its durable log reaches Index. It is a record of its own,
+// apart from the hard state, written with LogDB.SaveLogHold.
+type LogHold struct {
+	// Index is the log index the replica must reach. It is never 0 in a
+	// stored hold; math.MaxUint64 means the replica is held and the index is
+	// not known yet.
+	Index uint64
+	// Term is the term of the leader's entry at Index, 0 while Index is not
+	// known.
+	Term uint64
+	// Cause records why the hold was set: one of the LogHoldCause constants.
+	Cause uint64
+}
+
+// The causes of a log hold, the values of LogHold.Cause. A stored hold
+// carries one of them; any other value is refused.
+const (
+	// LogHoldCauseCommitAboveLog: the recovered commit index is above the
+	// recovered log.
+	LogHoldCauseCommitAboveLog uint64 = 1
+	// LogHoldCauseLostAcknowledged: the replica lost entries it had
+	// acknowledged beyond its saved commit index.
+	LogHoldCauseLostAcknowledged uint64 = 2
+	// LogHoldCauseRepair: the log was repaired and may have lost entries.
+	LogHoldCauseRepair uint64 = 3
+	// LogHoldCauseEmptyDirectory: the replica started on an empty directory
+	// in a shard that already knows it.
+	LogHoldCauseEmptyDirectory uint64 = 4
+	// LogHoldCauseNewReplica: a replica added to a running shard, held until
+	// it has caught up.
+	LogHoldCauseNewReplica uint64 = 5
+)
+
+// ValidLogHold reports whether h is a hold a store may keep: a non-zero
+// Index and one of the LogHoldCause constants.
+func ValidLogHold(h LogHold) bool {
+	return h.Index != 0 && h.Cause >= LogHoldCauseCommitAboveLog && h.Cause <= LogHoldCauseNewReplica
+}
+
 // Update represents a batch of state changes for a single shard
 // to be persisted atomically.
 type Update struct {

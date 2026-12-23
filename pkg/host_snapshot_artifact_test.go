@@ -32,12 +32,17 @@ func TestStartShard_DataDirChangeKeepsRecordedSnapshotsRemovable(t *testing.T) {
 			t.Fatalf("StartShard[%d]: %v", i, err)
 		}
 	}
-	all := []int{0, 1, 2}
-	c.propose(all, "before", 60)
-	c.waitHashMatch(f, all)
-	fh := c.hosts[f]
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// Every wait is bounded by the test's own context and ends on an event
+	// (a leader that commits, the follower at the leader's state), never on
+	// a fixed deadline: under -race on a loaded machine the first election
+	// alone can outlast one proposal timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	all := []int{0, 1, 2}
+	c.waitServing(ctx, all)
+	c.proposeCtx(ctx, all, "before", 60)
+	c.waitMatchCtx(ctx, f, all, true)
+	fh := c.hosts[f]
 	if _, err := fh.SyncRequestSnapshot(ctx, removeDataShard, SnapshotOption{}); err != nil {
 		t.Fatalf("SyncRequestSnapshot under DataDir A: %v", err)
 	}

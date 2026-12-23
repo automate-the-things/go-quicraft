@@ -189,8 +189,10 @@ var (
 	// Epoch is below BarrierConfig.MinEpoch. Authentication cannot detect the
 	// REPLAY of an older, genuinely authenticated blob; only a floor the
 	// embedder derives from data the attacker would have to roll back in the
-	// same step can. Resurrecting a retired epoch re-runs a spent DEK under a
-	// fresh invocation counter and an empty nonce tracker.
+	// same step can. After a replayed blob, Unseal (default counter, with a
+	// StatePersister) rotates to the next epoch, whose DEK is re-derived from
+	// the same root key and salt: a key already used, counted again from zero
+	// with an empty nonce tracker.
 	ErrSealedEpochRollback = errors.New("quicraft/seal: sealed root key epoch is below the configured rollback floor")
 
 	// ErrInvocationBudgetUnknown is logged (not returned) when a restart cannot

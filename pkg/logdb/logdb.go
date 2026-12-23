@@ -68,6 +68,14 @@ type LogDB interface {
 	// batch is rejected without storing any of it. Those indexes are already
 	// deleted, so honouring the write would replace the live suffix above the
 	// floor with entries nothing can serve; see the sentinel's documentation.
+	//
+	// A stored hard state never goes back. An Update whose State has a lower
+	// term than the one it replaces, or in the same term changes a vote that
+	// is set, is refused, and the whole batch is rejected without storing any
+	// of it. The error names the refused shard. A wrapper that returns its own
+	// error shows every refused shard through a RefusedShard method or
+	// through Unwrap, so the engine still finds each one. Replay does not
+	// check this, so a log whose history goes back still opens.
 	SaveState(updates []Update) error
 
 	// IterateEntries returns log entries in the range [low, high) for the
@@ -338,4 +346,42 @@ type AtRestProtectedLogDB interface {
 	// depend on the records currently stored: an empty encrypted store still
 	// reports AtRestBarrierEncrypted.
 	AtRestProtection() AtRestProtection
+}
+
+// LogHoldStore is an optional interface a LogDB implements to keep a
+// replica's log hold (see LogHold). It is separate from LogDB so that adding
+// it changed no LogDB implementation outside this module. waldb and memdb
+// implement it. A LogDB that does not implement it can hold no hold: the host
+// reads that as no hold, and a caller that must set a hold refuses such a
+// LogDB rather than going on without one.
+type LogHoldStore interface {
+	// SaveLogHold durably records a log hold for a node, replacing any
+	// earlier one, and returns only once it is on disk. A hold with a zero
+	// Index or an unknown Cause is refused with ErrInvalidLogHold.
+	SaveLogHold(shardID uint64, replicaID uint64, hold LogHold) error
+
+	// GetLogHold returns the node's log hold. The bool reports whether the
+	// node is held.
+	GetLogHold(shardID uint64, replicaID uint64) (LogHold, bool, error)
+
+	// ClearLogHold durably ends the node's log hold and returns only once
+	// that is on disk. It writes nothing for a node that holds no hold.
+	ClearLogHold(shardID uint64, replicaID uint64) error
+}
+
+// LogMemoryReporter is an optional interface a LogDB implements to report how
+// many bytes of log entries it holds in memory. Each entry counts as
+// proto.Entry.Size (the fixed header plus the command payload), the measure the raft in-memory log and rate limiter use.
+//
+// Both methods read atomic counters and take no lock, so a caller never waits
+// behind a write or an fsync to read them. A LogDB that does not implement
+// the interface is treated as reporting 0.
+type LogMemoryReporter interface {
+	// LogMemory returns the bytes of the given replica's entries held in
+	// memory, or 0 when the store holds none for it.
+	LogMemory(shardID, replicaID uint64) uint64
+
+	// TotalLogMemory returns the bytes of every replica's entries held in
+	// memory.
+	TotalLogMemory() uint64
 }

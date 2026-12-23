@@ -9,8 +9,15 @@ import (
 
 // conflictFixture appends entries 1..20 at term 1 through the follower path,
 // with a config change at each index in ccAt, then lets a term-2 leader
-// overwrite the tail from index 10.
+// overwrite the tail from index 10 with a normal entry.
 func conflictFixture(t *testing.T, ccAt ...uint64) *raft {
+	t.Helper()
+	return conflictFixtureWith(t, proto.EntryNormal, ccAt...)
+}
+
+// conflictFixtureWith is conflictFixture with the replacement entry at index
+// 10 of the given type.
+func conflictFixtureWith(t *testing.T, replacement uint64, ccAt ...uint64) *raft {
 	t.Helper()
 	r := newTestRaft(1)
 	isCC := make(map[uint64]bool, len(ccAt))
@@ -29,7 +36,7 @@ func conflictFixture(t *testing.T, ccAt ...uint64) *raft {
 		t.Fatalf("fixture: initial append ok=%v err=%v", ok, err)
 	}
 	r.term = 2
-	last, ok, truncated, err := r.log.tryAppend(9, 1, []proto.Entry{{Index: 10, Term: 2}})
+	last, ok, truncated, err := r.log.tryAppend(9, 1, []proto.Entry{{Index: 10, Term: 2, Type: replacement}})
 	if !ok || err != nil || !truncated || last != 10 {
 		t.Fatalf("fixture: overwrite last=%d ok=%v truncated=%v err=%v", last, ok, truncated, err)
 	}
@@ -87,5 +94,28 @@ func TestConfChangeMarker_KeepsUnappliedChangeBelowConflict(t *testing.T) {
 	r.becomeLeader()
 	if err := r.step(addNodeProposal(t)); !errors.Is(err, ErrPendingConfigChange) {
 		t.Fatalf("membership change accepted over an unapplied config change: %v", err)
+	}
+}
+
+// A config change among the replacement entries is in the log; lowering the
+// marker for the overwritten tail must not erase it. With entries applied
+// through 9 and the replacement config change at 10 unapplied, a replica
+// elected now must refuse a second membership change.
+func TestConfChangeMarker_KeepsReplacementChangeUnapplied(t *testing.T) {
+	r := conflictFixtureWith(t, proto.EntryConfigChange, 20)
+	r.log.commitTo(10)
+	r.log.appliedTo(9)
+	if r.log.confChangeIndex < 10 {
+		t.Fatalf("marker at %d below the replacement config change at 10", r.log.confChangeIndex)
+	}
+	if !r.hasConfigChangeToApply() {
+		t.Fatalf("the gate opened with the replacement config change at 10 unapplied "+
+			"(confChangeIndex=%d processed=%d)", r.log.confChangeIndex, r.log.processed)
+	}
+
+	r.becomeCandidate()
+	r.becomeLeader()
+	if err := r.step(addNodeProposal(t)); !errors.Is(err, ErrPendingConfigChange) {
+		t.Fatalf("membership change accepted over the unapplied replacement config change: %v", err)
 	}
 }

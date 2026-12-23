@@ -15,302 +15,403 @@
 package raft
 
 import (
-	"encoding/binary"
+	"errors"
 	"fmt"
-	"hash/fnv"
-	"math"
-	"strings"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
-// The simulated cluster is judged after every step, on the replica the step
-// touched, by four properties of the Raft paper (Figure 3):
+// ---------------------------------------------------------------------------
+// Invariants of the simulated cluster (cluster_sim_test.go)
+// ---------------------------------------------------------------------------
 //
-//	Election Safety       at most one leader in a term
-//	Log Matching          one (index, term) is one entry with one predecessor
-//	Leader Completeness   a new leader holds every entry committed before it,
-//	                      and a committed index never changes its entry
-//	State Machine Safety  every replica applies the same entries in order, and
-//	                      so reaches the same state at the same index
+// The simulation records, after every step, one view per replica and every
+// entry each replica applies. simHistory checks four Raft safety properties
+// over that record:
+//
+//   - election safety: at most one leader per term, across the whole run;
+//   - log matching: two logs holding an entry with the same index and term
+//     hold the same entries up to and including it;
+//   - committed entries are durable: an entry, once some replica reports it
+//     committed, is never changed in any replica that reports it committed,
+//     and every leader holds it (leader completeness);
+//   - state machine safety: every replica applies the same entry at a given
+//     index.
+//
+// The checks see only the record, never a Peer, so each is unit-tested below
+// on a hand-built history that breaks it.
 
-// simViolation is a broken property, as opposed to a panic in the code.
-type simViolation struct{ msg string }
+// Names of the four invariants, as a violation reports them.
+const (
+	invElectionSafety     = "election safety"
+	invLogMatching        = "log matching"
+	invCommittedDurable   = "committed entries durable"
+	invStateMachineSafety = "state machine safety"
+)
 
-func (v *simViolation) Error() string { return v.msg }
-
-type simPosition struct{ index, term uint64 }
-
-type simRecord struct {
-	fingerprint uint64
-	prevTerm    uint64
+// simEntry is the identity of one log entry: everything but its index, which
+// is its position.
+type simEntry struct {
+	Term uint64
+	Type uint64
+	Cmd  string
 }
 
-type simCommitted struct {
-	term        uint64
-	fingerprint uint64
-	// by is the term of the replica first seen to have committed the entry.
-	// Only a leader of a later term owes it.
-	by uint64
+func simEntryOf(e proto.Entry) simEntry {
+	return simEntry{Term: e.Term, Type: e.Type, Cmd: string(e.Cmd)}
 }
 
-// simObserved is how far one incarnation of a replica has been checked.
-type simObserved struct {
-	commit  uint64
-	last    simPosition
-	ledTerm uint64
+// simReplicaView is one replica's state after a step: its term, whether it is
+// leader, its log (Log[0] is at FirstIndex) and its commit index.
+type simReplicaView struct {
+	ID         uint64
+	Term       uint64
+	Leader     bool
+	FirstIndex uint64
+	Log        []simEntry
+	Committed  uint64
 }
 
-type simInvariants struct {
-	leaders   map[uint64]uint64
-	log       map[simPosition]simRecord
-	committed map[uint64]simCommitted
-	states    map[uint64]uint64
-	maxCommit uint64
+func (v *simReplicaView) lastIndex() uint64 {
+	return v.FirstIndex + uint64(len(v.Log)) - 1
 }
 
-func newSimInvariants() *simInvariants {
-	return &simInvariants{
-		leaders:   map[uint64]uint64{},
-		log:       map[simPosition]simRecord{},
-		committed: map[uint64]simCommitted{},
-		states:    map[uint64]uint64{},
+func (v *simReplicaView) entryAt(index uint64) (simEntry, bool) {
+	if len(v.Log) == 0 || index < v.FirstIndex || index > v.lastIndex() {
+		return simEntry{}, false
+	}
+	return v.Log[index-v.FirstIndex], true
+}
+
+// simViolation is a broken invariant.
+type simViolation struct {
+	Invariant string
+	Detail    string
+}
+
+func (v *simViolation) Error() string {
+	return "invariant violated: " + v.Invariant + ": " + v.Detail
+}
+
+func violation(invariant, format string, args ...any) error {
+	return &simViolation{Invariant: invariant, Detail: fmt.Sprintf(format, args...)}
+}
+
+// simHistory accumulates what a run has shown so far.
+type simHistory struct {
+	leaders   map[uint64]uint64   // term -> the replica seen leading it
+	committed map[uint64]simEntry // index -> the entry committed there
+	// committedSeen is, per committed index, the term of the replica that
+	// first reported it committed. The entry was committed in that term or an
+	// earlier one, so every leader of that term or a later one must hold it.
+	committedSeen map[uint64]uint64
+	maxCommitted  uint64
+	applied       map[uint64]simEntry // index -> the entry applied there
+	appliedBy     map[uint64]uint64   // index -> the replica that applied it first
+}
+
+func newSimHistory() *simHistory {
+	return &simHistory{
+		leaders:       make(map[uint64]uint64),
+		committed:     make(map[uint64]simEntry),
+		committedSeen: make(map[uint64]uint64),
+		applied:       make(map[uint64]simEntry),
+		appliedBy:     make(map[uint64]uint64),
 	}
 }
 
-func (c *clusterSim) fail(format string, args ...any) {
-	panic(&simViolation{msg: fmt.Sprintf(format, args...)})
+// observe checks the views taken after one step against each other and
+// against everything observed before.
+func (h *simHistory) observe(views []simReplicaView) error {
+	if err := h.checkElectionSafety(views); err != nil {
+		return err
+	}
+	if err := checkLogMatching(views); err != nil {
+		return err
+	}
+	return h.checkCommitted(views)
 }
 
-func simHash(seed uint64, words []uint64, data []byte) uint64 {
-	h := fnv.New64a()
-	var b [8]byte
-	binary.LittleEndian.PutUint64(b[:], seed)
-	_, _ = h.Write(b[:]) // a hash never returns an error
-	for _, w := range words {
-		binary.LittleEndian.PutUint64(b[:], w)
-		_, _ = h.Write(b[:])
-	}
-	_, _ = h.Write(data)
-	return h.Sum64()
-}
-
-func simFingerprint(e *proto.Entry) uint64 {
-	return simHash(0, []uint64{uint64(e.Type)}, e.Cmd)
-}
-
-// check judges a replica after a step, and folds what it sees into the trace.
-func (c *clusterSim) check(n *simNode) {
-	if n.peer == nil {
-		return
-	}
-	r := n.peer.r
-	c.trace = simHash(c.trace, []uint64{
-		uint64(c.step), n.id, r.term, r.vote, r.leaderID, uint64(r.state),
-		r.log.committed, r.log.lastIndex(), n.lastApplied, uint64(len(c.net)),
-	}, nil)
-	c.checkLog(n)
-	c.checkCommitted(n)
-	c.checkLeader(n)
-}
-
-func (c *clusterSim) checkLeader(n *simNode) {
-	r := n.peer.r
-	if r.state != leader || n.observed.ledTerm == r.term {
-		return
-	}
-	n.observed.ledTerm = r.term
-	if other, ok := c.inv.leaders[r.term]; ok {
-		c.fail("Election Safety: replicas %d and %d both lead term %d (voters of %d: %v)",
-			other, n.id, r.term, n.id, n.peer.GetMembership().Addresses)
-	}
-	c.inv.leaders[r.term] = n.id
-	c.cov.elections++
-
-	first := r.log.firstIndex()
-	for i := first; i <= c.inv.maxCommit; i++ {
-		want, ok := c.inv.committed[i]
-		if !ok || want.by >= r.term {
+func (h *simHistory) checkElectionSafety(views []simReplicaView) error {
+	for i := range views {
+		v := &views[i]
+		if !v.Leader {
 			continue
 		}
-		term, err := r.log.term(i)
-		if err != nil || term != want.term {
-			c.fail("Leader Completeness: replica %d leads term %d without entry %d "+
-				"of term %d, committed in term %d (it holds term %d, %v)",
-				n.id, r.term, i, want.term, want.by, term, err)
+		if err := h.recordLeader(v.ID, v.Term); err != nil {
+			return err
 		}
 	}
+	return nil
 }
 
-// readLog returns the entries [low, high] of a replica's log.
-func (c *clusterSim) readLog(n *simNode, low, high uint64) []proto.Entry {
-	var out []proto.Entry
-	for low <= high {
-		entries, err := n.peer.r.log.entries(low, high+1, math.MaxUint64)
-		if err != nil || len(entries) == 0 {
-			c.fail("replica %d cannot read its log at %d of %d: %v", n.id, low, high, err)
-		}
-		out = append(out, entries...)
-		low = entries[len(entries)-1].Index + 1
+// recordLeader records that a replica led a term. The simulation calls it the
+// moment a replica becomes leader, not only from the views of a step.
+func (h *simHistory) recordLeader(id, term uint64) error {
+	if prev, ok := h.leaders[term]; ok && prev != id {
+		return violation(invElectionSafety, "replicas %d and %d both led term %d", prev, id, term)
 	}
-	return out
+	h.leaders[term] = id
+	return nil
 }
 
-func (c *clusterSim) checkLog(n *simNode) {
-	l := n.peer.r.log
-	last := simPosition{index: l.lastIndex()}
-	first := l.firstIndex()
-	if last.index < first {
-		return
-	}
-	term, err := l.term(last.index)
-	if err != nil {
-		c.fail("replica %d cannot read the term of its last entry %d: %v", n.id, last.index, err)
-	}
-	last.term = term
-	// By Log Matching itself, an unchanged last position is an unchanged log.
-	if last == n.observed.last {
-		return
-	}
-	n.observed.last = last
-	entries := c.readLog(n, first, last.index)
-	for i := range entries {
-		e := &entries[i]
-		pos := simPosition{e.Index, e.Term}
-		rec := simRecord{fingerprint: simFingerprint(e)}
-		if i > 0 {
-			rec.prevTerm = entries[i-1].Term
-		} else if rec.prevTerm, err = l.term(e.Index - 1); err != nil {
-			continue // the predecessor was compacted away
-		}
-		if have, ok := c.inv.log[pos]; !ok {
-			c.inv.log[pos] = rec
-		} else if have != rec {
-			c.fail("Log Matching: entry %d of term %d on replica %d is %+v, elsewhere %+v",
-				e.Index, e.Term, n.id, rec, have)
-		}
-	}
-}
-
-func (c *clusterSim) checkCommitted(n *simNode) {
-	l := n.peer.r.log
-	if l.committed <= n.observed.commit {
-		return
-	}
-	// A snapshot commits indexes the log no longer holds.
-	low := max(n.observed.commit+1, l.firstIndex())
-	n.observed.commit = l.committed
-	if low > l.committed {
-		return
-	}
-	entries := c.readLog(n, low, l.committed)
-	for i := range entries {
-		e := &entries[i]
-		fp := simFingerprint(e)
-		have, ok := c.inv.committed[e.Index]
-		if !ok {
-			c.inv.committed[e.Index] = simCommitted{e.Term, fp, n.peer.r.term}
-			c.inv.maxCommit = max(c.inv.maxCommit, e.Index)
-			c.cov.commits++
-			continue
-		}
-		if have.term != e.Term || have.fingerprint != fp {
-			c.fail("committed entry %d changed: term %d on replica %d, term %d before",
-				e.Index, e.Term, n.id, have.term)
-		}
-	}
-}
-
-// applied judges one applied entry and returns the state it leads to.
-func (inv *simInvariants) applied(n *simNode, e *proto.Entry) uint64 {
-	if e.Index != n.lastApplied+1 {
-		panic(&simViolation{msg: fmt.Sprintf(
-			"State Machine Safety: replica %d applies entry %d after %d", n.id, e.Index, n.lastApplied)})
-	}
-	state := simHash(n.stateHash, []uint64{e.Index, e.Term, uint64(e.Type)}, e.Cmd)
-	if have, ok := inv.states[e.Index]; ok && have != state {
-		panic(&simViolation{msg: fmt.Sprintf(
-			"State Machine Safety: replica %d reaches another state at entry %d (term %d)",
-			n.id, e.Index, e.Term)})
-	}
-	inv.states[e.Index] = state
-	return state
-}
-
-// stateAt is the state a snapshot at index carries. It was recorded when the
-// replica that took the snapshot applied the entry.
-func (inv *simInvariants) stateAt(index uint64) uint64 {
-	state, ok := inv.states[index]
-	if !ok {
-		panic(&simViolation{msg: fmt.Sprintf("snapshot at %d, which no replica applied", index)})
-	}
-	return state
-}
-
-// TestClusterSim_InvariantsReport breaks each property by hand and requires
-// its report: a check that never fires would make every seed pass.
-func TestClusterSim_InvariantsReport(t *testing.T) {
-	quietLogs(t)
-	entry := func(index, term uint64, cmd string) proto.Entry {
-		return proto.Entry{Index: index, Term: term, Type: proto.EntryNormal, Cmd: []byte(cmd)}
-	}
-	// replica starts with the given log, all of it committed up to commit.
-	replica := func(c *clusterSim, id, commit uint64, entries ...proto.Entry) *simNode {
-		n := c.addNode(id, false)
-		n.disk.entries = entries
-		n.disk.state = proto.State{Term: entries[len(entries)-1].Term, Commit: commit}
-		c.start(n)
-		return n
-	}
-	for _, tc := range []struct {
-		name, want string
-		run        func(c *clusterSim)
-	}{
-		{"two leaders", "Election Safety", func(c *clusterSim) {
-			for id := uint64(1); id <= 2; id++ {
-				n := replica(c, id, 0, entry(1, 1, "a"))
-				n.peer.r.state = leader
-				c.check(n)
+// checkLogMatching compares every pair of logs. For one pair it is enough to
+// find the highest index both hold with the same term and require the two
+// prefixes up to it to be equal: every lower index with equal terms lies in
+// that prefix.
+func checkLogMatching(views []simReplicaView) error {
+	for i := range views {
+		for j := i + 1; j < len(views); j++ {
+			if err := matchPair(&views[i], &views[j]); err != nil {
+				return err
 			}
-		}},
-		{"different entry at one position", "Log Matching", func(c *clusterSim) {
-			replica(c, 1, 0, entry(1, 1, "a"))
-			replica(c, 2, 0, entry(1, 1, "b"))
-		}},
-		{"different predecessor", "Log Matching", func(c *clusterSim) {
-			replica(c, 1, 0, entry(1, 1, "a"), entry(2, 3, "c"))
-			replica(c, 2, 0, entry(1, 2, "a"), entry(2, 3, "c"))
-		}},
-		{"committed entry changed", "committed entry 1 changed", func(c *clusterSim) {
-			replica(c, 1, 1, entry(1, 1, "a"))
-			replica(c, 2, 1, entry(1, 2, "a"))
-		}},
-		{"leader without a committed entry", "Leader Completeness", func(c *clusterSim) {
-			replica(c, 1, 2, entry(1, 1, "a"), entry(2, 1, "b"))
-			n := replica(c, 2, 1, entry(1, 1, "a"))
-			n.peer.r.term, n.peer.r.state = 2, leader
-			c.check(n)
-		}},
-		{"different state", "another state at entry 1", func(c *clusterSim) {
-			a, b := entry(1, 1, "a"), entry(1, 1, "b")
-			c.inv.applied(&simNode{id: 1}, &a)
-			c.inv.applied(&simNode{id: 2}, &b)
-		}},
-		{"skipped entry", "applies entry 2 after 0", func(c *clusterSim) {
-			b := entry(2, 1, "b")
-			c.inv.applied(&simNode{id: 1}, &b)
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			defer func() {
-				v, ok := recover().(*simViolation)
-				if !ok || !strings.Contains(v.msg, tc.want) {
-					t.Fatalf("got %v, want a report of %q", v, tc.want)
-				}
-			}()
-			c := newClusterSim(1, simOptions{})
-			tc.run(c)
-		})
+		}
 	}
+	return nil
+}
+
+func matchPair(a, b *simReplicaView) error {
+	if len(a.Log) == 0 || len(b.Log) == 0 {
+		return nil
+	}
+	low := max(a.FirstIndex, b.FirstIndex)
+	high := min(a.lastIndex(), b.lastIndex())
+	for idx := high; idx >= low && idx > 0; idx-- {
+		ea, _ := a.entryAt(idx)
+		eb, _ := b.entryAt(idx)
+		if ea.Term != eb.Term {
+			continue
+		}
+		for k := low; k <= idx; k++ {
+			pa, _ := a.entryAt(k)
+			pb, _ := b.entryAt(k)
+			if pa != pb {
+				return violation(invLogMatching,
+					"replicas %d and %d agree on term %d at index %d but differ "+
+						"at index %d (%+v vs %+v)", a.ID, b.ID, ea.Term, idx, k, pa, pb)
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
+func (h *simHistory) checkCommitted(views []simReplicaView) error {
+	for i := range views {
+		v := &views[i]
+		through := min(v.Committed, v.lastIndex())
+		for idx := v.FirstIndex; idx <= through && len(v.Log) > 0; idx++ {
+			e, _ := v.entryAt(idx)
+			if rec, ok := h.committed[idx]; ok {
+				if rec != e {
+					return violation(invCommittedDurable,
+						"replica %d holds %+v at committed index %d, committed "+
+							"earlier as %+v", v.ID, e, idx, rec)
+				}
+				continue
+			}
+			h.committed[idx] = e
+			h.committedSeen[idx] = v.Term
+			h.maxCommitted = max(h.maxCommitted, idx)
+		}
+	}
+	// Leader completeness: a leader holds every entry committed in its term or
+	// an earlier one. A deposed leader that has not yet heard of a later term
+	// may lack what that later term committed.
+	for i := range views {
+		v := &views[i]
+		if !v.Leader {
+			continue
+		}
+		for idx := max(v.FirstIndex, 1); idx <= h.maxCommitted; idx++ {
+			rec, ok := h.committed[idx]
+			if !ok || h.committedSeen[idx] > v.Term {
+				continue
+			}
+			e, held := v.entryAt(idx)
+			if !held {
+				return violation(invCommittedDurable,
+					"leader %d of term %d lost committed index %d (log ends at %d)",
+					v.ID, v.Term, idx, v.lastIndex())
+			}
+			if e != rec {
+				return violation(invCommittedDurable,
+					"leader %d of term %d holds %+v at committed index %d, "+
+						"committed as %+v", v.ID, v.Term, e, idx, rec)
+			}
+		}
+	}
+	return nil
+}
+
+// checkDurable checks one replica's durable store, whether the replica is up
+// or down: it still holds every entry through the highest commit index it ever
+// persisted, each equal to what was committed there. The live views alone
+// cannot see a store that lost such an entry: recovery then starts from a
+// lower commit index, and a follower never reports the lost index committed.
+func (h *simHistory) checkDurable(v simReplicaView) error {
+	for idx := max(v.FirstIndex, 1); idx <= v.Committed; idx++ {
+		e, held := v.entryAt(idx)
+		if !held {
+			return violation(invCommittedDurable,
+				"replica %d lost durable committed index %d: its store holds %d entries from %d",
+				v.ID, idx, len(v.Log), v.FirstIndex)
+		}
+		if rec, ok := h.committed[idx]; ok && rec != e {
+			return violation(invCommittedDurable,
+				"replica %d stores %+v at durable committed index %d, committed as %+v",
+				v.ID, e, idx, rec)
+		}
+	}
+	return nil
+}
+
+// apply records the entries one replica applied, in order, and requires each
+// to equal what any replica applied at the same index before.
+func (h *simHistory) apply(replica uint64, entries []proto.Entry) error {
+	for i := range entries {
+		e := simEntryOf(entries[i])
+		idx := entries[i].Index
+		if rec, ok := h.applied[idx]; ok {
+			if rec != e {
+				return violation(invStateMachineSafety,
+					"replica %d applied %+v at index %d, replica %d applied %+v",
+					replica, e, idx, h.appliedBy[idx], rec)
+			}
+			continue
+		}
+		h.applied[idx] = e
+		h.appliedBy[idx] = replica
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Each check must see a history that breaks it.
+// ---------------------------------------------------------------------------
+
+// testView builds a view whose log holds one entry per term in terms, from
+// index 1, each with a command derived from its index and term.
+func testView(id, term uint64, leader bool, committed uint64, terms ...uint64) simReplicaView {
+	v := simReplicaView{ID: id, Term: term, Leader: leader, FirstIndex: 1, Committed: committed}
+	for i, t := range terms {
+		v.Log = append(v.Log, simEntry{Term: t, Cmd: fmt.Sprintf("i%d-t%d", i+1, t)})
+	}
+	return v
+}
+
+func requireViolation(t *testing.T, err error, invariant string) {
+	t.Helper()
+	var v *simViolation
+	if !errors.As(err, &v) {
+		t.Fatalf("want a %q violation, got %v", invariant, err)
+	}
+	if v.Invariant != invariant {
+		t.Fatalf("want a %q violation, got %v", invariant, v)
+	}
+}
+
+func TestClusterSim_InvariantConsistentHistoryPasses(t *testing.T) {
+	h := newSimHistory()
+	steps := [][]simReplicaView{
+		{testView(1, 1, true, 1, 1, 1), testView(2, 1, false, 0, 1), testView(3, 1, false, 0)},
+		{testView(1, 2, false, 2, 1, 1), testView(2, 2, true, 2, 1, 1, 2), testView(3, 2, false, 2, 1, 1)},
+	}
+	for i, views := range steps {
+		if err := h.observe(views); err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+	}
+	e := []proto.Entry{{Index: 1, Term: 1, Cmd: []byte("i1-t1")}}
+	for _, id := range []uint64{1, 2, 3} {
+		if err := h.apply(id, e); err != nil {
+			t.Fatalf("apply on %d: %v", id, err)
+		}
+	}
+}
+
+func TestClusterSim_InvariantReportsTwoLeadersInOneTerm(t *testing.T) {
+	h := newSimHistory()
+	// Same step.
+	err := h.observe([]simReplicaView{testView(1, 3, true, 0), testView(2, 3, true, 0)})
+	requireViolation(t, err, invElectionSafety)
+
+	// Different steps: the first leader has stepped down by the second.
+	h = newSimHistory()
+	if err := h.observe([]simReplicaView{testView(1, 3, true, 0), testView(2, 3, false, 0)}); err != nil {
+		t.Fatalf("first step: %v", err)
+	}
+	err = h.observe([]simReplicaView{testView(1, 3, false, 0), testView(2, 3, true, 0)})
+	requireViolation(t, err, invElectionSafety)
+
+	// One leader per term over successive terms is fine.
+	h = newSimHistory()
+	for term, id := range []uint64{1, 2, 3} {
+		if err := h.observe([]simReplicaView{testView(id, uint64(term)+1, true, 0)}); err != nil {
+			t.Fatalf("term %d: %v", term+1, err)
+		}
+	}
+}
+
+func TestClusterSim_InvariantReportsDivergentPrefix(t *testing.T) {
+	a := testView(1, 2, false, 0, 1, 1, 2)
+	b := testView(2, 2, false, 0, 1, 1, 2)
+	b.Log[0].Cmd = "other"
+	err := newSimHistory().observe([]simReplicaView{a, b})
+	requireViolation(t, err, invLogMatching)
+
+	// Logs that diverge only after their last common term are fine.
+	a = testView(1, 3, false, 0, 1, 2, 2)
+	b = testView(2, 3, false, 0, 1, 3)
+	if err := newSimHistory().observe([]simReplicaView{a, b}); err != nil {
+		t.Fatalf("legal divergence reported: %v", err)
+	}
+}
+
+func TestClusterSim_InvariantReportsChangedCommittedEntry(t *testing.T) {
+	h := newSimHistory()
+	if err := h.observe([]simReplicaView{testView(1, 1, false, 2, 1, 1)}); err != nil {
+		t.Fatalf("first step: %v", err)
+	}
+	changed := testView(1, 2, false, 2, 1, 2)
+	err := h.observe([]simReplicaView{changed})
+	requireViolation(t, err, invCommittedDurable)
+}
+
+func TestClusterSim_InvariantReportsCommittedEntryLostByLeader(t *testing.T) {
+	h := newSimHistory()
+	if err := h.observe([]simReplicaView{testView(1, 1, false, 3, 1, 1, 1)}); err != nil {
+		t.Fatalf("first step: %v", err)
+	}
+	// A leader whose log ends before the committed index.
+	err := h.observe([]simReplicaView{testView(2, 2, true, 1, 1, 1)})
+	requireViolation(t, err, invCommittedDurable)
+
+	// A leader holding a different entry at a committed index.
+	h = newSimHistory()
+	if err := h.observe([]simReplicaView{testView(1, 1, false, 2, 1, 1)}); err != nil {
+		t.Fatalf("first step: %v", err)
+	}
+	err = h.observe([]simReplicaView{testView(2, 2, true, 1, 1, 2)})
+	requireViolation(t, err, invCommittedDurable)
+
+	// A deposed leader of an older term need not hold what a later term
+	// committed.
+	h = newSimHistory()
+	if err := h.observe([]simReplicaView{testView(1, 5, true, 3, 1, 1, 5)}); err != nil {
+		t.Fatalf("first step: %v", err)
+	}
+	if err := h.observe([]simReplicaView{testView(2, 4, true, 1, 1, 1)}); err != nil {
+		t.Fatalf("stale leader of an older term reported: %v", err)
+	}
+}
+
+func TestClusterSim_InvariantReportsDifferentAppliedEntry(t *testing.T) {
+	h := newSimHistory()
+	if err := h.apply(1, []proto.Entry{{Index: 1, Term: 1, Cmd: []byte("x")}}); err != nil {
+		t.Fatalf("first apply: %v", err)
+	}
+	err := h.apply(2, []proto.Entry{{Index: 1, Term: 1, Cmd: []byte("y")}})
+	requireViolation(t, err, invStateMachineSafety)
 }

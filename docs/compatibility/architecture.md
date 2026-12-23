@@ -41,7 +41,7 @@ anything, and many have broken the on-disk format.
 | Exported Go API (`pkg`, `pkg/config`, `pkg/sm`, `pkg/seal`, `pkg/logdb`, ...) | None between minor versions. Breaks are listed in the CHANGELOG under BREAKING. |
 | Run-time behaviour of an unchanged signature | None between minor versions. A change that compiles but alters what a caller observes (for example 0.21.0-rc.1's `ShardInfo.Replicas`) is listed under BREAKING too. |
 | On-disk formats (WAL chunk framing and records, snapshots, `snapshot.meta`, exported artifacts, sealed root key) | None between minor versions. A format break means wipe and re-sync; see [the upgrade path](user.md#upgrade-path). |
-| Wire format between nodes | Pinned and changed in place, so binaries from different pre-release commits may not interoperate. Each gate already reads a closed `{current, previous}` set with one member; from the first release after v1.0.0 it spans one MINOR and a shard switches through its Raft log ([engineering.md](engineering.md#rolling-upgrade-what-v100-carries)). |
+| Wire format between nodes | Pinned and changed in place before v1.0.0-rc.1, so binaries from different commits before it may not interoperate; from v1.0.0-rc.1 `WireVersion` bumps with every layout change. From v1.0.0-rc.1 each gate reads the closed two-version window `{current, previous}`. Where the data directories carry over, from a release of v1.0.0-rc.2 or later to the release right after it, a release is rolled out one node at a time from the release before it and a shard switches through its Raft log; the upgrade from v1.0.0-rc.1 to v1.0.0-rc.2 wipes every data directory, so it is a whole-cluster cold upgrade, not a rolling one ([engineering.md](engineering.md#rolling-upgrade-what-v100-carries), [user.md](user.md#upgrade-path)). |
 | Patch releases | No intentional API or format break. Read the CHANGELOG anyway. |
 
 There is no long-term-support line, no deprecation window and no compatibility
@@ -64,19 +64,78 @@ shim. Pin an exact version and upgrade deliberately.
 - A future v2+ line takes the `/v2` module path suffix; the release workflow
   refuses a v2+ tag without it.
 
-## Format versions are pinned until the first production release
+## Format versioning
 
-Every wire and persisted format version is pinned at its current value for the
-whole pre-release period: 1 for every version number except the exported
-artifact header and the sealed-state MAC, which are pinned at 2. Every decoder
-gates on exact equality.
+<a id="format-versions-are-pinned-until-the-first-production-release"></a>
 
-- A layout change is made in place. The number does not move.
+This is the one statement of the versioning rule for every wire and persisted
+format. Every other text links here instead of restating it.
+
+- **The wire version moves with its layout since v1.0.0-rc.1.** A release whose
+  diff changes the layout of any type reachable from `MessageBatch` or
+  `SnapshotChunk` bumps `proto.WireVersion` and sets `proto.PreviousWireVersion`
+  to the value it replaced (see
+  [The transport version is a supremum](#the-transport-version-is-a-supremum)).
+  `scripts/check-wire-version.sh` refuses a release whose wire layout moved
+  while the version did not.
+- **The peer-proof frame has its own version.** The frame of the
+  peer-verification exchange (`FlagPeerProof`) is no part of `MessageBatch` or
+  `SnapshotChunk`, so it does not move `proto.WireVersion`. Its payload starts
+  with a proof-version byte (`0x01`); a change to the frame or to one of its two
+  TLS exporter labels is a new proof version, and a peer refuses a version it
+  does not know (`docs/quic-transport/engineering.md`, "Frame flags").
+- **Disk formats were changed in place up to and including v1.0.0-rc.1.**
+  Data directories written by v1.0.0-rc.1 or any earlier build are wiped, not
+  upgraded: v1.0.0-rc.2 does not open them.
+- **From v1.0.0-rc.2 on, the next candidate reads what the last one wrote.**
+  No disk layout changes in place: a layout change bumps that format's
+  version (its version number, magic or WAL payload-type byte), and the new
+  build decodes both the old and the new layout, so each candidate after
+  v1.0.0-rc.2, v1.0.0 after the last candidate, and every release after
+  v1.0.0 opens the data directories written by the release before it. An
+  operator upgrading from the release immediately before
+  keeps every node's data directories ([upgrade path](user.md#upgrade-path)). Directories
+  written by v1.0.0-rc.2 are the earliest the retention guarantee covers. The
+  guarantee is one step: an upgrade that skips a candidate is supported only
+  by upgrading through each skipped candidate in turn.
+- **The upgrade gate proves the one step, and only where it is promised.**
+  Each release from v1.0.0-rc.3 on runs the two-build upgrade test
+  (`make test-upgrade`) from its base line: the newest earlier
+  `vX.Y.Z-rc.N` or `vX.Y.Z` tag from v1.0.0-rc.2 on, never an alpha
+  (`test/upgrade/previous-candidate.sh`). An alpha, and a target at or before
+  v1.0.0-rc.2, has no base line and the gate passes without the test: the
+  alpha line does not support rolling upgrades, and nothing before the wipe
+  boundary is upgraded. Any other target with no base line fails.
+  `make release-candidate` runs the base line only after its annotated tag
+  verifies against the release signers file, builds that verified commit and
+  the tested `main` from a pinned clean snapshot under a cleared environment
+  (no release credentials), and refuses to tag unless `main` is still the
+  commit the test passed on. release.yml's upgrade job runs the same test
+  again before it publishes.
+- **The disk gate enforces exactly this rule.** `scripts/check-disk-format.sh`
+  compares the golden fixture of every persisted layout
+  ([the pinned layouts](engineering.md#pinned-layouts-and-their-golden-fixtures))
+  with the last release's. Against a v1.0.0-rc.2 or later tag, a changed
+  fixture passes only with both a version bump (a discriminator the gate
+  lists for that layout is declared differently than at the tag) and the
+  tag's bytes kept beside the new fixture with a test that decodes them
+  through the production reader; the gate refuses a change without both, at
+  every release, v1.0.0 and later included. Against an earlier tag it
+  reports an in-place change and passes, since those directories are wiped.
+
+The persisted version numbers today are 1 for every format except the exported
+artifact header and the sealed-state MAC, which are 2. Every decoder refuses a
+number it does not read.
+
+- Up to and including v1.0.0-rc.1 a disk layout change was made in place: the
+  number did not move and the old layout was not read. From v1.0.0-rc.2 a
+  layout change moves the number, and the decoder keeps reading the old number
+  with the old layout.
 - Every consuming repository is updated in lockstep to read and write the new
   layout.
-- Development clusters are wiped and re-synced, never migrated. There is no
-  dual-read path and no legacy decode case, because no deployed data or peer is
-  promised to stay readable.
+- Data that no rule above keeps readable is not migrated: development clusters
+  holding it are wiped and re-synced. There is no dual-read path for it and no
+  legacy decode case.
 - When a layout change must stay detectable, the record's payload-type byte is
   retired and the next free byte allocated. A retired byte is never reallocated,
   so a stale record falls through to the standard `ErrUnknownPayloadType`.
@@ -84,19 +143,22 @@ gates on exact equality.
   every stale layout is the same.
 - A new message type extends the type range in place, as `LeaderExec` (28) and
   `LeaderExecResp` (29) did in 0.21.0-rc.1. It changes no version number.
-- Version numbers start incrementing at 1.0. From then a bump means a decoder
-  that reads the old layout, a migration story, and a supported window.
+- Persisted version numbers start incrementing at v1.0.0-rc.2. From then a
+  bump means a decoder that reads the old layout and a supported window that
+  widens rather than moves.
 
-The consequence: **two binaries built from different pre-release commits may be
-mutually unreadable while both stamp the same version.** Mixing them over the
-wire or over a data directory is unsupported, and the failure is a decode or
-recovery error rather than a version mismatch that names itself. Build every
-node, and every consuming repository, from the same commit.
+The consequence: **two binaries built from different commits before
+v1.0.0-rc.1, or from different unreleased commits, may be mutually unreadable
+while both stamp the same version.** Mixing them over the wire or over a data
+directory is unsupported, and the failure is a decode or recovery error rather
+than a version mismatch that names itself. Build every node, and every
+consuming repository, from the same commit.
 
-The version byte is kept even though its value never moves, because it is what
-makes the 1.0 bump possible. A format with no in-band discriminator cannot be
-superseded, and refusing anything but the pinned value turns some commit skews
-into a clean refusal instead of fields read at the wrong offsets.
+The version byte is kept in every format, even while its value does not move,
+because it is what makes a bump possible. A format with no in-band
+discriminator cannot be superseded, and refusing any value the build does not
+read turns a skew into a clean refusal instead of fields read at the wrong
+offsets.
 
 ### One discriminator per thing it protects
 
@@ -113,7 +175,7 @@ transport bytes.
 > **From v1.0.0-rc.1 onward:** every release that changes the layout of any
 > type reachable from `MessageBatch` or `SnapshotChunk`, including the embedded
 > persisted ones, bumps `proto.WireVersion` and sets `PreviousWireVersion` to
-> the value it replaced. The pre-release pin ends there.
+> the value it replaced. The transport pin ends there.
 
 ### The wire window and its refusal
 
@@ -209,18 +271,23 @@ go-quicraft sits directly above go-enclave, so a break here starts the walk:
 
 ### Format versions start moving
 
-The pinning rule above ends when v1 ships. Until the first stable production
-v1 release, every format version stays at its current value, and none moves
-without the owner's explicit approval, asked for and granted each time
-([CLAUDE.md](../../CLAUDE.md)). The constants this governs are those in
+The pinning rule above ended at v1.0.0-rc.1, not at the stable v1.0.0: the
+rules of [Format versioning](#format-versioning)
+apply to every release candidate as well as to every stable release. From
+v1.0.0-rc.1, every release that changes the wire layout bumps
+`proto.WireVersion` under the supremum rule
+([above](#the-transport-version-is-a-supremum)), sets `PreviousWireVersion` to
+the value it replaced, and keeps that value in its read window; a release
+candidate is never shipped with a changed wire layout under an unchanged wire
+version. The constants this governs are those in
 [engineering.md](engineering.md#version-discriminators): `proto.WireVersion`,
 `transport.WireVersion`, the `Membership` section version and `waldb`
 `membershipSectionVersion`, `walFormatVersion` (the `WALFORMAT` marker),
 `snapshotMetaVersion`, `snapshotArtifactVersion`, and the sealed root key
-versions and `sealedStateMACVersion`. After v1 the version numbers start
-incrementing, and the supremum rule for `proto.WireVersion`
-([above](#the-transport-version-is-a-supremum)) takes effect. The first
-post-1.0 bump of any of them is still the owner's to approve.
+versions and `sealedStateMACVersion`. A disk discriminator moves only under the
+disk rule above: the new build reads the old layout. Every bump of any of them
+is still the owner's to approve, asked for and granted each time
+([CLAUDE.md](../../CLAUDE.md)).
 
 ### Migration discipline
 
@@ -451,7 +518,7 @@ The procedure is in [user.md](user.md#bootstrapping-and-growing-a-cluster).
 
 | Alternative | Why not |
 |---|---|
-| Bump a version number on every pre-release layout change | v1 would ship at an arbitrary high version recording layout churn no deployment ever depended on. |
+| Bump a version number on every layout change before v1.0.0-rc.2 | v1 would ship at an arbitrary high version recording layout churn no deployment ever depended on. |
 | A migration or dual-read path for each old layout | No pre-release data is promised to stay readable, and every migration is code that has to stay correct for a layout nobody runs. Wipe and re-sync is the one remedy. |
 | A named constant or error type per retired layout | A maintenance burden with no payoff, since every stale layout has the same remedy. One standard error (`ErrUnknownPayloadType`) is the whole contract. |
 | One format version for everything | A transport-only change would make a node unable to replay its own log. |
@@ -461,7 +528,13 @@ The procedure is in [user.md](user.md#bootstrapping-and-growing-a-cluster).
 
 ## What this does not do
 
-- No rolling upgrade: a new node and an old node never exchange traffic.
+- No rolling upgrade across a boundary where the data directories do not
+  carry over: up to and including the upgrade from v1.0.0-rc.1 to
+  v1.0.0-rc.2, a new node and an old node never exchange traffic, and the
+  upgrade is a whole-cluster wipe and restore. From v1.0.0-rc.2, an upgrade to
+  the release right after the running one may be rolled out one node at a
+  time ([Stability guarantee](#stability-guarantee)). Which data a new build
+  reads is [Format versioning](#format-versioning).
 - No downgrade at any boundary.
 - No migration of a data directory, by any tool. `waldb.Reencrypt` changes the
   barrier a WAL is encrypted under; it is not a format migration.

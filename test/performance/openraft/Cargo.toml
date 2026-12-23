@@ -16,5 +16,7 @@ chrono = "0.4"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
-bincode = "3"
+# bincode 1: the code uses the 1.x serialize/deserialize API, and 3.0.0 is a
+# compile_error!-only release (#1506 found the crate had stopped building).
+bincode = "1"
 tempfile = "3"
