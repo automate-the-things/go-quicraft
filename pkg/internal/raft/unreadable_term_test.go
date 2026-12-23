@@ -618,3 +618,184 @@ func TestAppend_NthTermReadFailsNeverAnswersFalsely(t *testing.T) {
 		})
 	}
 }
+
+// TestSnapshotProbe_AnsweredAtUnreadableCommittedIndex: the follower's log
+// ends at its commit index, 5, and the term there cannot be read. It
+// acknowledges a snapshot at 3, below its commit index, with 5. The probe the
+// leader sends next checks the entry at 5. That entry is committed, so it
+// matches every later leader's entry at 5: the follower answers the probe, the
+// leader moves it to replicate and sends no snapshot again.
+func TestSnapshotProbe_AnsweredAtUnreadableCommittedIndex(t *testing.T) {
+	cfg := testConfig()
+	cfg.ReplicaID = 2
+	cfg.PreVote = config.BoolPtr(false)
+	llr := newTestLogReader(makeEntries(1, 10, 2), proto.State{Term: 2, Commit: 8})
+	llr.membership = threeNodeMembership()
+	llr.snapshot = proto.Snapshot{Index: 3, Term: 2, Membership: threeNodeMembership()}
+	lp, err := NewPeer(cfg, llr, nil)
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+	setTestLeaseClock(lp.r)
+	electLeader(lp.r)
+	lr := lp.r
+	if lr.state != leader {
+		t.Fatalf("replica 2 is %s, want leader", lr.state)
+	}
+
+	follower := newUnreadableTermPeer(t, makeEntries(1, 6, 2), 5, 5)
+
+	toFollower := func() []proto.Message {
+		var out []proto.Message
+		for _, m := range lr.msgs {
+			if m.To == 1 {
+				out = append(out, m)
+			}
+		}
+		lr.msgs = nil
+		return out
+	}
+	// toLeader steps the follower's responses on the leader.
+	toLeader := func() {
+		resps := follower.r.msgs
+		follower.r.msgs = nil
+		for _, m := range resps {
+			if m.To != 2 {
+				continue
+			}
+			m.From, m.Term = 1, lr.term
+			if err := lr.step(m); err != nil {
+				t.Fatalf("leader step %d: %v", m.Type, err)
+			}
+		}
+	}
+	snapshots := 0
+	// deliver hands every leader message to the follower and its answers
+	// back, failing on a dropped append.
+	deliver := func() {
+		for _, m := range toFollower() {
+			follower.r.msgs = nil
+			switch m.Type {
+			case proto.InstallSnapshot:
+				snapshots++
+				msg := installSnapshotMsg(m.Snapshot)
+				msg.Term = lr.term
+				if err := follower.Handle(msg); err != nil {
+					t.Fatalf("InstallSnapshot at %d: %v", m.Snapshot.Index, err)
+				}
+			case proto.Replicate:
+				m.From, m.ShardID, m.Term = 2, 1, lr.term
+				if err := follower.Handle(m); err != nil {
+					t.Fatalf("append at %d dropped: %v", m.LogIndex, err)
+				}
+				if len(ackedIndexes(follower.r.msgs)) == 0 {
+					t.Fatalf("append at %d not acknowledged: %+v", m.LogIndex, follower.r.msgs)
+				}
+			default:
+				continue
+			}
+			toLeader()
+		}
+	}
+
+	rm := lr.remotes[1]
+	lr.msgs = nil
+	lr.sendSnapshot(1)
+	deliver()
+	if snapshots != 1 {
+		t.Fatalf("snapshots delivered = %d, want 1", snapshots)
+	}
+	if rm.match != 5 {
+		t.Fatalf("leader's match after the snapshot ack = %d, want 5", rm.match)
+	}
+
+	lr.readIndexCtx = 2
+	heartbeats := func() {
+		for _, hint := range []uint64{0, 1, 0, 2} {
+			if err := lr.step(proto.Message{Type: proto.HeartbeatResp, From: 1, To: 2, Term: lr.term, Hint: hint}); err != nil {
+				t.Fatalf("heartbeat response: %v", err)
+			}
+		}
+	}
+	retry := snapshotAckWaitMultiplier * lr.electionTimeout
+	for tick := 0; tick <= retry+1; tick++ {
+		heartbeats()
+		deliver()
+		lr.tickSnapshotWaits()
+	}
+	deliver()
+	if snapshots != 1 {
+		t.Fatalf("snapshots delivered = %d, want 1: the probe went unanswered", snapshots)
+	}
+	last := lr.log.lastIndex()
+	if rm.state != remoteReplicate || rm.match != last {
+		t.Fatalf("remote = %s, want Replicate with match %d", rm, last)
+	}
+	if got := follower.r.log.lastIndex(); got != last {
+		t.Fatalf("follower's last index = %d, want %d", got, last)
+	}
+}
+
+// TestAppend_AtUnreadableCommittedIndex covers the append whose previous entry
+// is the follower's committed entry and whose term the follower cannot read,
+// and the cases around it that keep today's handling.
+func TestAppend_AtUnreadableCommittedIndex(t *testing.T) {
+	tests := []struct {
+		name     string
+		log      []proto.Entry
+		commit   uint64
+		bad      []uint64
+		prev     uint64
+		prevTerm uint64
+		entries  []proto.Entry
+		wantErr  error
+		wantAck  []uint64
+		wantRej  bool
+		wantLast uint64
+	}{
+		{name: "probe without entries", log: makeEntries(1, 6, 2), commit: 5, bad: []uint64{5},
+			prev: 5, prevTerm: 2, wantAck: []uint64{5}, wantLast: 5},
+		{name: "append with entries", log: makeEntries(1, 6, 2), commit: 5, bad: []uint64{5},
+			prev: 5, prevTerm: 2, entries: makeEntries(6, 8, 2), wantAck: []uint64{7}, wantLast: 7},
+		{name: "entries over a matching tail", log: makeEntries(1, 7, 2), commit: 5, bad: []uint64{5},
+			prev: 5, prevTerm: 2, entries: makeEntries(6, 8, 2), wantAck: []uint64{7}, wantLast: 7},
+		{name: "readable different term at commit", log: makeEntries(1, 6, 2), commit: 5,
+			prev: 5, prevTerm: 3, wantRej: true, wantLast: 5},
+		{name: "unreadable term above commit", log: makeEntries(1, 7, 2), commit: 5, bad: []uint64{6},
+			prev: 6, prevTerm: 2, wantErr: errTestTermRead, wantLast: 6},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newUnreadableTermPeer(t, tt.log, tt.commit, tt.bad...)
+			p.r.msgs = nil
+			err := p.Handle(proto.Message{
+				Type: proto.Replicate, From: 2, To: 1, ShardID: 1, Term: 2,
+				LogIndex: tt.prev, LogTerm: tt.prevTerm, Commit: tt.commit, Entries: tt.entries,
+			})
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tt.wantErr)
+			}
+			if got := ackedIndexes(p.r.msgs); fmt.Sprint(got) != fmt.Sprint(tt.wantAck) {
+				t.Fatalf("acks = %v, want %v", got, tt.wantAck)
+			}
+			rejected := false
+			for _, m := range p.r.msgs {
+				if m.Type == proto.ReplicateResp && m.Reject {
+					rejected = true
+				}
+			}
+			if rejected != tt.wantRej {
+				t.Fatalf("rejected = %v, want %v (%+v)", rejected, tt.wantRej, p.r.msgs)
+			}
+			if tt.wantErr != nil && len(p.r.msgs) != 0 {
+				t.Fatalf("dropped append was answered: %+v", p.r.msgs)
+			}
+			if got := p.r.log.lastIndex(); got != tt.wantLast {
+				t.Fatalf("last index = %d, want %d", got, tt.wantLast)
+			}
+			if p.r.log.committed != tt.commit {
+				t.Fatalf("committed = %d, want %d", p.r.log.committed, tt.commit)
+			}
+		})
+	}
+}
