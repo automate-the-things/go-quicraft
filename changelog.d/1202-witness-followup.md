@@ -3,7 +3,8 @@
 - Role-mismatched replicas (#1202): a full replica that the shard's membership
   lists as a witness refuses `StaleRead`, `QueryLocalNode` and `StaleReadBuf`
   from the moment the shard is published by `StartShard`, not only once the
-  engine has loaded it.
+  engine has loaded it, and `ShardMembership` never shows the replica listed
+  as a witness before the refusal applies.
 - Local reads (#1202): `FollowerRead`, `StaleRead`, `StaleReadBuf` and
   `QueryLocalNode` drop an answer whose lookup ran while the membership named
   the replica a witness and return `ErrInvalidOperation`; `StaleReadBuf`
