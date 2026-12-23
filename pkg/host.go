@@ -3771,6 +3771,11 @@ type Host struct {
 	// this host has in flight to a remote leader, and the bound on the
 	// requests it is executing for remote callers. See ExecuteOnLeader.
 	leaderExec *leaderExecRouter
+
+	// stopReplicaCheckedHook, when set, runs in StopReplica after it has
+	// matched the replica ID and before it stops the shard. Tests only; nil
+	// in production.
+	stopReplicaCheckedHook func()
 }
 
 // acquireImportLock takes the shard's exclusive import lock, waiting until it
@@ -6318,7 +6323,14 @@ func (h *Host) StopShard(shardID uint64) error {
 			ActualValue:  v,
 		}
 	}
+	return h.stopNode(ns, shardID)
+}
 
+// stopNode stops the shard incarnation ns, which the caller loaded from
+// nodes for shardID. StopShard and StopReplica both end here, so StopReplica
+// stops exactly the replica it checked. It returns ErrShardNotFound when ns
+// was already stopped.
+func (h *Host) stopNode(ns *nodeState, shardID uint64) error {
 	// Atomically claim teardown: only the goroutine that flips stopped from
 	// false to true performs UnloadNode/rsm.Close/Delete and decrements
 	// activeNodes. Without this, two concurrent StopShard calls (or a StopShard
@@ -12822,7 +12834,7 @@ func (h *Host) SyncRemoveData(ctx context.Context, shardID, replicaID uint64) er
 
 // StopReplica stops a specific replica on a shard. Since each host runs
 // at most one replica per shard, this validates the replicaID matches
-// and delegates to the shard stop logic.
+// and stops that replica through the shard stop logic.
 func (h *Host) StopReplica(shardID, replicaID uint64) error {
 	if h.closed.Load() {
 		return ErrClosed
@@ -12843,8 +12855,15 @@ func (h *Host) StopReplica(shardID, replicaID uint64) error {
 	if ns.replicaID != replicaID {
 		return &ReplicaNotFoundError{ShardID: shardID, ReplicaID: replicaID}
 	}
+	if hook := h.stopReplicaCheckedHook; hook != nil {
+		hook()
+	}
 
-	return h.StopShard(shardID)
+	// Stop the nodeState that was checked, not whatever nodes holds for the
+	// shard now: a lookup here would stop another replica of the shard started
+	// since the check. A checked replica stopped in between has already lost
+	// the teardown claim and returns ErrShardNotFound.
+	return h.stopNode(ns, shardID)
 }
 
 // RequestCompaction triggers explicit log compaction for the given
