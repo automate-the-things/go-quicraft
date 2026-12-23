@@ -49,7 +49,7 @@ ci-full` compiles and runs every tag. It leaves out `make test-upgrade`,
 |---|---|---|
 | Unit | `unit` (4 shards), then `coverage` | `release.yml` |
 | Integration | `integration` (package shards, plus WAL-sync legs) | `release.yml` (`test/integration/` only) |
-| Process crashes | `toolchain-suites` | none |
+| Process crashes | `toolchain-suites` | `consensus-nightly.yml`, 50 cycles |
 | Rolling upgrade | `toolchain-suites` | `release.yml`, for a tag after `v1.0.0-rc.2` that is not an alpha |
 | Mixed wire versions | `toolchain-suites` | `release.yml` |
 | I/O fault injection | `toolchain-suites` | `release.yml` |
@@ -70,9 +70,10 @@ wire-version paths. Without the label the merge queue is the first run of these
 suites.
 
 `consensus-nightly.yml` runs daily at 02:35 UTC: fresh simulated-cluster seeds
-for 30 minutes, `make ci-netfault`, `make ci-fault-linearizability`, and the
-raft, session and engine fuzz targets for `FUZZ_TIME=180s` each. A failure opens
-or updates one issue, with the commands that replay the failing seeds.
+for 30 minutes, `make ci-netfault`, `make ci-fault-linearizability`, each raft,
+session and engine fuzz target alone for `FUZZ_TIME=360s`, and 50 cycles of
+`make test-clusterproof` on a fresh seed. A failure opens or updates one issue,
+with the commands that replay the failing seeds.
 `nightly.yml` holds the dependency and vulnerability scans; it runs no test
 suite.
 
@@ -275,7 +276,7 @@ being trusted.
 
 | Workflow | Starts | Targets | Budget per target |
 |---|---|---|---|
-| `consensus-nightly.yml` | daily | `fuzz-raft`, `fuzz-session`, `fuzz-engine` | 180s |
+| `consensus-nightly.yml` | daily | every raft, session and engine target, one at a time (`fuzz-one`) | 360s |
 | `fuzz.yml` | by hand | the twelve packages in the table above | a calibrated execution count, or the `execs` input |
 | `batch.yml`, `fuzz` job | by hand, `jobs` set to `all` or `fuzz` | every target, over 8 shards | the `fuzztime` input, default 20m |
 

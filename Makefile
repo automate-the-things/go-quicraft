@@ -345,9 +345,12 @@ test-crypto:
 # restarted per cycle under concurrent writes; every acknowledged write must
 # be on every replica (#1301). Flags via CLUSTERPROOF_ARGS, e.g.
 # CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'.
+# CLUSTERPROOF_TIMEOUT is go test's -timeout: 600s fits the default 10
+# cycles; the consensus nightly passes a longer one for its 50.
+CLUSTERPROOF_TIMEOUT ?= 600s
 .PHONY: test-clusterproof
 test-clusterproof:
-	$(GOTEST) -tags=integration -timeout=600s $(CLUSTERPROOF_DIR)/... $(if $(CLUSTERPROOF_ARGS),-args $(CLUSTERPROOF_ARGS))
+	$(GOTEST) -tags=integration -timeout=$(CLUSTERPROOF_TIMEOUT) $(CLUSTERPROOF_DIR)/... $(if $(CLUSTERPROOF_ARGS),-args $(CLUSTERPROOF_ARGS))
 
 # integration-test-clusterproof-harness: the SPEC row's feature target; the
 # harness runs its replicas as host processes, so it needs no container.
@@ -657,6 +660,24 @@ define fuzz-pkg
 		fuzz_run $(1) "$$t" -fuzztime=$(FUZZ_TIME) || exit 1; \
 	done
 endef
+
+# fuzz-list and fuzz-one: one package's fuzz targets, and one target alone,
+# for a caller that runs each target by itself, so that a target which stops
+# keeps the rest of its package from running no less (the consensus nightly).
+#   make -s fuzz-list FUZZ_PKG=./pkg/internal/raft
+#   make fuzz-one FUZZ_PKG=./pkg/internal/raft FUZZ_TARGET=FuzzX FUZZ_TIME=360s
+.PHONY: fuzz-list
+fuzz-list:
+	@set -u; $(FUZZ_SH); \
+	if [ -z "$(FUZZ_PKG)" ]; then echo "fuzz-list: FUZZ_PKG is required" >&2; exit 2; fi; \
+	fuzz_targets "$(FUZZ_PKG)"
+
+.PHONY: fuzz-one
+fuzz-one:
+	@set -u; $(FUZZ_SH); \
+	if [ -z "$(FUZZ_PKG)" ] || [ -z "$(FUZZ_TARGET)" ]; then echo "fuzz-one: FUZZ_PKG and FUZZ_TARGET are required" >&2; exit 2; fi; \
+	echo "==> $(FUZZ_PKG) $(FUZZ_TARGET)"; \
+	fuzz_run "$(FUZZ_PKG)" "$(FUZZ_TARGET)" -fuzztime=$(FUZZ_TIME)
 
 .PHONY: fuzz-proto
 fuzz-proto:
