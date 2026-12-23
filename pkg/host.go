@@ -13667,6 +13667,7 @@ func buildTransportConfig(hc config.HostConfig) transport.Config {
 		MaxSnapshotReceiveMemory:  tc.MaxSnapshotReceiveMemory,
 		MaxMessageReceiveMemory:   tc.MaxMessageReceiveMemory,
 		SendBatchMaxSize:          tc.SendBatchMaxSize,
+		MaxSendQueueBytes:         hc.MaxSendQueueSize,
 		MaxDecompressedSize:       tc.MaxDecompressedSize,
 		MaxIncomingConnections:    tc.MaxIncomingConnections,
 		MaxConnectionsPerIP:       tc.MaxConnectionsPerIP,

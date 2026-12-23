@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/session.go`,
 > `pkg/internal/session`, and the session fields of `pkg/proto` ·
-> Last verified: 2026-10-13
+> Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem

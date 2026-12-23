@@ -1,13 +1,12 @@
 # Snapshots — CLI
 
 > **Status: NORMATIVE** · Scope: go-quicraft snapshot creation, streaming,
-> import/export and re-encryption · Last verified: 2026-11-12
+> import/export and re-encryption · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 **No CLI surface.** go-quicraft is a library and ships no binaries: there is no
 `cmd/` directory, and `make build` runs `go build ./...`. This feature is used
-through the Go API in [api.md](api.md) and contributes no `CommandDefinition` to
-any parity suite.
+through the Go API in [api.md](api.md).
 
 Export, import and re-encryption are operator procedures, but each needs state a
 command line does not have:
