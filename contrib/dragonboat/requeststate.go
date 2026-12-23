@@ -266,7 +266,7 @@ func translateResultCode(err error) RequestResultCode {
 		return RequestCompleted
 	}
 
-	for _, m := range resultCodeMappings {
+	for _, m := range &resultCodeMappings {
 		if errors.Is(err, m.target) {
 			if m.code == RequestDropped && quicraft.MaybeApplied(err) {
 				// The entry may have been submitted: a retry without a
