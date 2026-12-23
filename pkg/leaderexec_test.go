@@ -951,12 +951,39 @@ func TestExecuteOnLeader_LeaderPausedDuringTheHandlerWithholdsTheAnswer(t *testi
 			register(c, gate1)
 			c.elect(1, 5, 1, 2, 3)
 
+			// The attempt the caller makes, run from the test goroutine:
+			// the view stays on term 5, so the attempt returns only with
+			// the execution's own answer, which must be the withheld one.
+			type attempt struct {
+				out leaderExecOutcome
+				err error
+			}
+			direct := make(chan attempt, 1)
+			ns := c.nodes[1]
+			changed := ns.leaderChanged()
+			go func() {
+				out, _, err := c.hosts[1].executeInProcess(context.Background(), ns, 5, []byte("req"), changed)
+				direct <- attempt{out, err}
+			}()
+			c.awaitStarted(1)
+			ns.paused.Store(true)
+			close(gate1)
+			if a := <-direct; a.err != nil || a.out.status != leaderExecDeposed {
+				t.Fatalf("paused leader's attempt gave status %d (%q), err %v, want status %d",
+					a.out.status, a.out.payload, a.err, leaderExecDeposed)
+			}
+			awaitLocalExecutions(t, c.hosts[1])
+
+			// End to end, on a fresh cluster: no reply from the paused
+			// leader, then the reply of the term 6 leader.
+			c = newExecCluster(t)
+			gate1 = make(chan struct{})
+			register(c, gate1)
+			c.elect(1, 5, 1, 2, 3)
 			res := c.execute(context.Background(), 1, "req")
 			c.awaitStarted(1)
 			c.nodes[1].paused.Store(true)
 			close(gate1)
-			// Once the execution has ended its answer, withheld, leaves the
-			// caller waiting for a new term.
 			awaitLocalExecutions(t, c.hosts[1])
 			select {
 			case r := <-res:
