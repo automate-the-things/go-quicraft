@@ -899,11 +899,12 @@ once the artifact is complete and durable.
 **Layout discovery.** The snapshot tree root comes from the `Config.DataDir`
 that `StartShard` recorded in the LogDB bootstrap record. `StartShard` writes
 that record for `join=true` as well, so a replica that joined on this host
-after the record carried `DataDir` needs no option once stopped. Three cases
-have no recorded layout: a shard never started on this host, a replica that
-joined before `StartShard` recorded joins, and a record written before the
-field existed. They fail closed with `ErrImportLayoutUnknown` unless you state
-the layout with `WithImportDataDir`.
+after the record carried `DataDir` needs no option once stopped. A shard never
+started on this host has no record at all: the import returns
+`ErrShardNotFound`, whatever options you pass. When the host holds data for the
+replica but no bootstrap record (a replica that joined before `StartShard`
+recorded joins), the import fails closed with `ErrImportLayoutUnknown` unless
+you state the layout with `WithImportDataDir`.
 `WithImportDataDir("")` asserts the shard has no `DataDir`. A value that
 contradicts the recorded one is refused.
 
@@ -919,9 +920,10 @@ does not hold, or for an identity the artifact's tombstones hold, is refused.
 |---|---|
 | `ErrClosed` | Host closed |
 | `ErrInvalidOperation` (wrapped) | The shard is running (including one started while the import waited for its lock), there is no LogDB, or this host holds data for more than one replica of the shard. Remove the stale replica's data (`RemoveData`) first. Also returned while an earlier `RemoveData` of the replica is pending (it failed or crashed after recording its intent): retry `RemoveData` to finish it |
+| `ErrShardNotFound` | This host has no record of the shard. Start it here once, stop it, then import. No option replaces the record |
 | `*ImportLayoutUnknownError` | Layout not discoverable and none supplied |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` disagrees with the recorded `DataDir` |
-| `*ImportSnapshotOutOfDateError` | The artifact's index does not advance the recorded snapshot. Repeating an import that recorded its snapshot and then failed is not refused: with the same artifact it finishes the earlier one |
+| `*ImportSnapshotOutOfDateError` | The artifact's index does not advance the recorded snapshot. Repeating an import that recorded its snapshot and then failed is not refused: with the same artifact and options it finishes the earlier one |
 | `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create |
 | `*ImportMembershipInvalidError` | `WithImportMembership` or `WithImportMemberIdentities` broke a rule, or a member lacks a required identity |
 | `*ImportMembershipUnsafeError` | `WithImportMembership` names a replica other than the importing one, or this replica's log goes past the snapshot. Nothing is written |
@@ -946,14 +948,18 @@ committed writes can be lost. Use it only when the alternative is losing the
 shard, and only once you know the excluded replicas are permanently gone rather
 than unreachable.
 
-The member list may name only the importing replica, and that replica may hold
-nothing the snapshot does not. Two replicas restarted from one rewritten list
-could each elect a leader while holding different logs, so the import refuses
-both cases with `*ImportMembershipUnsafeError`. The steps below are a summary.
-Follow the full
-[quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum),
-which also shows how to prove that the artifact holds every entry the survivors
-know to be committed:
+The member list may name only the importing replica, and that replica's log may
+not go past the snapshot. Two replicas restarted from one rewritten list could
+each elect a leader while holding different logs, so the import refuses both
+cases with `*ImportMembershipUnsafeError`. If the refused replica is a survivor
+of the lost shard, do not remove its data yet: its log may hold the last copy of
+a committed write. Remove it only at step 6 of the runbook, after the artifact is
+shown to cover every survivor's stored log and the restored data has been read
+back.
+
+Follow every step of the full
+[quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum):
+an import made without its checks can lose acknowledged writes. In summary:
 
 1. Isolate the most up-to-date survivor from the others, take a snapshot and
    export it while the shard is still loaded. `ExportSnapshot` returns
@@ -962,16 +968,21 @@ know to be committed:
 3. Choose exactly one host that holds no data for the shard. Start the shard
    there once under a **new** replica ID, as its only member, then stop it.
    Without that record the import returns `ErrShardNotFound`.
-4. Import there with a member list that names only that replica.
-5. Confirm that the artifact covers the committed boundary the runbook records,
-   then start the shard and check its data.
+4. Import there with a member list that names only that replica. Go on only after
+   the import has returned nil.
+5. Confirm that the artifact covers the boundary the runbook records, which is at
+   or past the end of every survivor's stored log, then start the shard and check
+   its data.
 6. Only then, on each other host, remove the old replica's data and add the host
    back under a new replica ID, one at a time, with `RequestAddNodeWithIdentity`
    and `StartShard` with `join=true`.
 
-The artifact's observers and witnesses are dropped; shard policy (session
-limits, witness policy) is kept. On a host with a transport, supply the
-importing replica's identity with `WithImportMemberIdentities`.
+The map is the complete new voting set. The artifact's observers and witnesses
+are dropped; shard policy (session limits, witness policy) is kept. On a host
+with a transport, supply this host's own identity (`Host.NodeIdentity`) for the
+importing replica with `WithImportMemberIdentities`: the artifact has none for a
+new replica ID, and without it the import is refused with
+`*ImportMembershipInvalidError`.
 
 ### Leader-executed requests
 
@@ -2365,7 +2376,7 @@ Source: `pkg/config/config.go`.
 | `SnapshotEntries` | `uint64` | `100000` | applied entries between automatic snapshots. `config.SnapshotsDisabled` turns them off |
 | `CompactionOverhead` | `uint64` | `5000` | entries kept after compaction |
 | `MaxInMemLogSize` | `uint64` | `0` (disabled) | per-shard rate limit in bytes; `config.NoLimit` sets no limit |
-| `SnapshotLogBytes` | `uint64` | half of `MaxInMemLogSize` when that is a limit, otherwise `0` (off) | in-memory log size meant to trigger a snapshot. Validated, but nothing reads it yet, so it triggers nothing. `config.NoLimit` is off; any other value must be below a set `MaxInMemLogSize` |
+| `SnapshotLogBytes` | `uint64` | half of `MaxInMemLogSize` when that is a limit, otherwise `0` (off) | bytes the log store holds for the shard at which it asks for a snapshot; checked on apply and on every tick. `config.NoLimit` is off; any other value must be below a set `MaxInMemLogSize` |
 | `MaxProposalPayloadSize` | `uint64` | `8 MiB` | user-facing proposal cap; may not exceed `proto.MaxEntrySize` |
 | `MaxEntrySize` | `uint64` | `8 MiB` | entry cap and the decompression ceiling on apply; may not exceed `proto.MaxEntrySize` |
 | `MaxApplyEntrySize` | `uint64` | `16711672` | entry bytes one outbound replication message carries; may not exceed `config.MaxReplicationPayloadBytes`, the most a frame can carry. Despite the name it does not bound an `SM.Update` batch, which a fixed internal 64 MiB limit governs |
@@ -2768,8 +2779,9 @@ type EventListener struct { /* 27 optional func fields */ }
 Set only the callbacks you need; nil callbacks are not invoked. Engine events
 (leader updates, leader read readiness, leader loss, campaign launches, shard failure, log and
 LogDB compaction, snapshot creation, compaction and recovery, snapshot rejection) are delivered in FIFO order on one
-dispatcher goroutine that holds no engine lock, so a handler may call any Host method, including
-`StopShard`. The dispatcher's queue is bounded: when it is full, a leader
+dispatcher goroutine that holds no engine lock, so a handler may call any Host method
+except `Close`, including `StopShard`. `Close` waits for the dispatcher, so a handler that calls it
+waits for itself; close the host from another goroutine. The dispatcher's queue is bounded: when it is full, a leader
 change or readiness notification is re-published on the next tick, and any
 other dispatched notification is dropped and logged at ERROR
 (`listener notification dropped`, naming the event). Other callbacks run synchronously on the goroutine that produced
@@ -3166,7 +3178,7 @@ http.Handle("/metrics", promhttp.HandlerFor(metrics.Registry, promhttp.HandlerOp
 ### Snapshot export and import
 
 ```go
-// Source host: the shard may be running.
+// Source host: the shard must be started; a stopped one returns ErrShardNotFound.
 f, err := os.Create("/backup/shard-7.snap")
 if err != nil {
     return err

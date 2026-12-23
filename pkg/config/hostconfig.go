@@ -147,7 +147,9 @@ type MetricsConfig struct {
 // OnSnapshotRecovered, OnLogCompacted, OnLogDBCompacted and OnSnapshotRejected
 // (whether the snapshot pool or the snapshot receiver rejected) — run on a
 // dedicated dispatcher goroutine that holds no engine lock, so a listener may
-// call any Host API from them, including the synchronous StopShard. They are
+// call any Host API from them except Close, including the synchronous
+// StopShard. Close waits for the dispatcher, so a listener that calls it waits
+// for itself. They are
 // delivered FIFO by that one goroutine and are therefore ordered per shard.
 // The queue is bounded and never blocks the producer: a refused leader change
 // or readiness is re-published on the next tick, and any other refused

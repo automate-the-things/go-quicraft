@@ -153,7 +153,7 @@ func (b *Barrier) DecryptForEpochContext(dst, ciphertext []byte, epoch uint64, c
 |---|---|
 | Request | ciphertext, and the exact context bytes used at encrypt time |
 | Response | plaintext |
-| Errors | `ErrBarrierSealed`, and `ErrDecryptionFailed` for everything else, a short frame included. A strategy with its own encryptor returns that encryptor's errors; `StrategyNone` returns `ErrCiphertextTooShort` for a short frame |
+| Errors | `ErrBarrierSealed`, and `ErrDecryptionFailed` for everything else, a short frame included. A strategy with its own encryptor returns that encryptor's errors; `StrategyNone` returns `ErrCiphertextTooShort` for a short frame and `ErrNoneStrategyEncryptedData` for a frame an encrypting strategy wrote |
 | Permission | none |
 
 `ErrDecryptionFailed` is deliberately generic: unknown epoch, authentication

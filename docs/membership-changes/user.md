@@ -175,9 +175,12 @@ if err != nil {
     return err
 }
 removeErr := leaderHost.SyncRequestRemoveNode(ctx, shardID, replicaID, m.ConfigChangeID)
-if removeErr != nil && !quicraft.MaybeApplied(removeErr) {
-    return removeErr // refused: the replica is still a member
+if removeErr != nil && !quicraft.MaybeApplied(removeErr) &&
+    !errors.Is(removeErr, quicraft.ErrNodeNotFound) {
+    return removeErr // refused: this call changed nothing
 }
+// ErrNodeNotFound: not a member, perhaps removed by an earlier attempt.
+// The check below settles it.
 
 // Confirm the committed membership before you delete anything. Use a new
 // context: ctx may have expired while the removal was pending.

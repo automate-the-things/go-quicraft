@@ -432,7 +432,8 @@ makes single-writer a guarantee.
   length, so the error type cannot be used as an oracle. Only a sealed barrier
   (`ErrBarrierSealed`) is told apart. This holds when the barrier encrypts
   itself. A strategy that supplies its own encryptor returns that encryptor's
-  errors: with `StrategyNone`, a short frame is `ErrCiphertextTooShort`.
+  errors: with `StrategyNone`, a short frame is `ErrCiphertextTooShort` and a
+  frame an encrypting strategy wrote is `ErrNoneStrategyEncryptedData`.
 - **Metadata leaks.** The outer WAL framing (`CRC32`, `Length`, `Type`,
   `DurSeq`, `GenStart`) and the frame's `Epoch` and `AlgID` are unencrypted, so a reader of the file sees record size
   distribution, record type, and rotation epoch. Accepted: an attacker with

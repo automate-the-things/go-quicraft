@@ -143,7 +143,8 @@ The options:
   **This can lose acknowledged writes.** Any committed entry the artifact lacks
   is gone. Use it only when the lost replicas are gone for good, and follow the
   [quorum-loss runbook](../multi-group-host/engineering.md#runbook-recovering-a-shard-that-has-lost-quorum).
-  It shows how to check that the artifact covers every committed write. Do not
+  Follow every step of it: it shows how to check that the artifact covers every
+  entry the survivors stored. Do not
   remove any surviving replica's data before that check passes and you have
   read the restored data back.
 

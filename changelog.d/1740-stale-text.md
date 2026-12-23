@@ -15,3 +15,12 @@
   accepts one value; and
   go-enclave's `Destroy` reports detected corruption as an error rather than
   a panic.
+- The quorum-loss recovery text (#1556): the `WithImportMembership` and
+  `ImportSnapshot` doc comments and the API reference give the steps the import
+  accepts (export while the shard is loaded, start the new replica once before
+  the import), and say to keep every survivor's data until the restored data
+  has been checked. The `*ImportMembershipUnsafeError` message no longer says
+  to remove the refused replica's data. The runbook says what to do when an
+  import is interrupted.
+- The listener documentation says that a dispatched callback must not call
+  `Host.Close`, which waits for the goroutine the callback runs on (#1740).

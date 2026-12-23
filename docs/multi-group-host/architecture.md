@@ -381,13 +381,22 @@ deadlock that shard and every other shard on the same worker. Stopping a failed
 shard is the obvious handler to write.
 
 The dispatcher holds no engine lock, so a listener may call any Host method
-from a dispatched notification, including the synchronous `StopShard`.
+except `Close` from a dispatched notification, including the synchronous
+`StopShard`. `Close` waits for the dispatcher to finish, so a listener that
+calls it waits for itself; close the host from another goroutine.
+
 `OnSnapshotReceived` and the snapshot-send events are not dispatched. The
 transport runs them synchronously with the transfer and waits for them to
-return, so they must not block or close the host. Notifications are FIFO on a single
+return, so they must not block or close the host. Every other `EventListener`
+callback (connection and disk events, `OnMembershipChanged`, `OnNodeReady`,
+`OnNodeUnloaded`, `OnNodeDeleted`, `OnProposalDropped`, `OnReadIndexDropped`,
+`OnNodeHostShuttingDown`) also runs synchronously, on the goroutine that
+produced the event, and must not block.
+
+Dispatched notifications are FIFO on a single
 consumer, which gives a total order and therefore a per-shard order. There is
-no ordering guarantee between dispatched notifications and the callbacks that
-stay synchronous (`OnApplied`, `OnCommitted`, `OnReadyToRead`,
+no ordering guarantee between dispatched notifications and the engine's internal
+callbacks that stay synchronous (`OnApplied`, `OnCommitted`, `OnReadyToRead`,
 `OnProposalFailed`, `OnReadIndexBatched`, `OnReadIndexFailed`). Those resolve
 pending client requests and have happens-before requirements against
 `Peer.Handle`, so they cannot queue behind user code.

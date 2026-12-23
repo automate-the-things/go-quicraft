@@ -648,6 +648,13 @@ Procedure:
    that failed part-way) is refused with an error matching `ErrInvalidOperation`;
    retry `RemoveData` to finish it first.
 
+   Go on only after `ImportSnapshot` has returned nil: a replica started without
+   the import elects itself **empty**. If it returned an error or the host
+   crashed, repeat the import with the same artifact and options before any
+   start. If the repeat returns `*ImportSnapshotDirExistsError`, remove this new
+   replica's data with `SyncRemoveData` and begin step 4 again under another new
+   replica ID.
+
 5. **Check the artifact, start it and check the data.** Before anything is
    removed, read the index recorded in the header of the artifact this host
    imported (`artifactIndex`, step 2.6) and confirm it covers the boundary `B`
@@ -684,6 +691,13 @@ Procedure:
        return err
    }
    ```
+
+   Open each closed host again with `NewHost` before `SyncRemoveData`, which a
+   closed host refuses with `ErrClosed`. If step 2.1 used a network block, lift
+   it only after that host's old data is removed. Once the first add commits, the
+   shard needs both replicas for quorum, so start the joiner at once. If you are
+   interrupted before that start, start the same new replica ID; do not add
+   another one and do not remove data.
 
 `TestE2E_QuorumLossRunbook` (`test/integration/e2e`) walks these steps on a
 five-replica shard left with one survivor and with two. It reads `K` before the
