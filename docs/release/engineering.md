@@ -74,7 +74,8 @@ already hold a section for the version. The recipe:
 `upgrade` job makes that check on the tag. `make release-alpha` runs neither
 step 1 nor step 2. Separately, `release-on-push.yml` publishes an alpha from
 each push to `main` whose CI run passed. Its tags are made by the workflow and
-are not signed.
+are not signed. Rerunning a CI run whose release is already published
+dispatches nothing and ends successfully.
 
 ### What `release.yml` does with the tag
 
@@ -129,6 +130,10 @@ ssh-keygen -Y verify -f sbom-allowed-signers \
 The same command applies to each module's `.cdx.json` and `.cdx.json.sig`
 asset pair, and to the `toolchain.cdx.json` and `integration.cdx.json` image
 SBOMs the publish job builds, scans and signs before it pushes the images. The
+registry at times denies the first push of a new package, so each image push is
+tried up to four times, 30 seconds apart, with the tag checked again before
+every attempt. On an automatic alpha the tags of the nested modules are checked
+with the root tag, before each push and just before the release is created. The
 module paths are encoded in the asset names. On a clean
 checkout, `make integration-test-sbom` exercises SBOM generation for the
 actual modules and signature verification with a temporary test key.
