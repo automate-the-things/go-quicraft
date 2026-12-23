@@ -1337,6 +1337,69 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 	}
 }
 
+// TestDiskFormatGate_NamesLayoutsWithoutBaselineFixture checks that a tracked
+// layout whose fixture the tag lacks is never passed over in silence: when the
+// tag already declares a discriminator of the layout, the tag wrote it and the
+// gate compares the discriminator's value; otherwise it names the layout as
+// new since the tag.
+func TestDiskFormatGate_NamesLayoutsWithoutBaselineFixture(t *testing.T) {
+	const (
+		recordState = "pkg/logdb/waldb/testdata/golden/record-state.bin"
+		hostID      = "pkg/testdata/golden/host-identity.bin"
+		movedState  = "package waldb\n\nconst (\n\tpayloadTypeState byte = 0x0e\n\tpayloadTypeEntries byte = 0x0b\n)\n"
+	)
+	t.Run("layout the tag wrote is compared by its discriminator", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.commit("no layout change")
+		out, err := r.gate("1.0.0-rc.3")
+		if err != nil {
+			t.Fatalf("gate failed on an unchanged tree: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, recordState+" has no fixture at "+diskGateBaseline) || !strings.Contains(out, "payloadTypeState n:13 unchanged") {
+			t.Errorf("gate does not name %s and the discriminator it compared:\n%s", recordState, out)
+		}
+	})
+	t.Run("layout new since the tag is named", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.commit("no layout change")
+		out, err := r.gate("1.0.0-rc.3")
+		if err != nil {
+			t.Fatalf("gate failed on an unchanged tree: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, hostID+" has no fixture at "+diskGateBaseline+"; its layout is new since "+diskGateBaseline) {
+			t.Errorf("gate does not name %s as new since %s:\n%s", hostID, diskGateBaseline, out)
+		}
+	})
+	t.Run("moved discriminator of a layout the tag wrote without a fixture fails", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.write(diskGateDiscriminator, movedState)
+		r.commit("move the state payload type")
+		out, err := r.gate("1.0.0-rc.3")
+		if err == nil {
+			t.Fatalf("gate passed a moved discriminator of a layout %s wrote and no fixture pins:\n%s", diskGateBaseline, out)
+		}
+		if !strings.Contains(out, recordState) || !strings.Contains(out, "payloadTypeState n:13 -> n:14") {
+			t.Errorf("failure does not name %s and its moved discriminator:\n%s", recordState, out)
+		}
+	})
+	t.Run("moved discriminator since a tag before rc.2 is reported and passes", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.git("-c", "tag.gpgsign=false", "tag", "v1.0.0-rc.1", diskGateBaseline)
+		r.write(diskGateDiscriminator, movedState)
+		r.commit("move the state payload type")
+		out, err := r.gateAt("v1.0.0-rc.1", "1.0.0-rc.2")
+		if err != nil {
+			t.Fatalf("gate refused a moved discriminator since v1.0.0-rc.1: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, recordState) || !strings.Contains(out, "payloadTypeState n:13 -> n:14") {
+			t.Errorf("gate does not report %s and its moved discriminator:\n%s", recordState, out)
+		}
+		if !strings.Contains(out, hostID+" has no fixture at v1.0.0-rc.1; its layout is new since v1.0.0-rc.1") {
+			t.Errorf("gate does not name %s as new since v1.0.0-rc.1:\n%s", hostID, out)
+		}
+	})
+}
+
 // TestDiskFormatGate_ComparesEvaluatedDiscriminators pins that the version
 // bump is a change of the discriminator's value, the byte that is persisted,
 // and not of its source text: a comment or a change of numeric form is no
