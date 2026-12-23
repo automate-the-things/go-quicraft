@@ -1331,8 +1331,10 @@ rather than report success while a snapshot remains. `StartShard` refuses the
 same replica with `*SnapshotOutsideDataDirError` and reads nothing from either
 tree. To repair, copy the replica's tree from the directory holding the error's
 `SnapshotDir` into the `DataDir` the bootstrap record states, call
-`RelocateReplica` with that `DataDir`, and start the replica; `RemoveData` then
-removes the one tree the records name. No record references the old tree any
+`RelocateReplica` with that `DataDir`, and start the replica. To remove it
+later, stop the replica and wait until the stop has finished (`StopShard` has
+returned) before calling `RemoveData`, which then removes the one tree the
+records name. No record references the old tree any
 more, so it can be deleted.
 
 ### Relocating a replica
