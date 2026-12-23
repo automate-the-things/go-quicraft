@@ -262,3 +262,25 @@ func TestPercentileAboveOneClampedToMax(t *testing.T) {
 		t.Fatalf("expected max value for percentile > 1.0, got %v", got)
 	}
 }
+
+
+// TestRecordErrorCountsWithoutSampling pins that a failed operation is counted
+// but leaves no sample, and that Reset clears the count with the samples: a
+// benchmark resets between calibration rounds, and a count carried over from
+// a discarded round would be reported against the final one.
+func TestRecordErrorCountsWithoutSampling(t *testing.T) {
+	r := NewLatencyRecorder(4)
+	r.Record(time.Millisecond)
+	r.RecordError()
+	r.RecordError()
+	if got := r.Errors(); got != 2 {
+		t.Fatalf("Errors() = %d, want 2", got)
+	}
+	if got := r.Count(); got != 1 {
+		t.Fatalf("Count() = %d, want 1: a failure must not add a sample", got)
+	}
+	r.Reset()
+	if got := r.Errors(); got != 0 {
+		t.Fatalf("Errors() after Reset = %d, want 0", got)
+	}
+}
