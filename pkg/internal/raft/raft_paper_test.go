@@ -105,7 +105,9 @@ func TestPaper_NodeStartsAsFollower(t *testing.T) {
 // Raft Section 5.1: "If a candidate or leader discovers that its term is
 // out of date, it immediately reverts to follower state."
 func TestPaper_FollowerUpdatesTermFromHigherTermMessage(t *testing.T) {
-	r := newPaperRaft(1)
+	// A log past the bootstrap entry: an empty-log replica does not follow a
+	// leader it did not vote for.
+	r := newPaperRaftWithLog(1, makeEntries(1, 3, 1))
 	initialTerm := r.term
 
 	// Receive a heartbeat from a leader in a higher term.
@@ -136,7 +138,9 @@ func TestPaper_FollowerUpdatesTermFromHigherTermMessage(t *testing.T) {
 // Raft Section 5.1: "If a candidate or leader discovers that its term
 // is out of date, it immediately reverts to follower state."
 func TestPaper_CandidateUpdatesTermFromHigherTermMessage(t *testing.T) {
-	r := newPaperRaft(1)
+	// A log past the bootstrap entry: an empty-log replica does not follow a
+	// leader it did not vote for.
+	r := newPaperRaftWithLog(1, makeEntries(1, 3, 1))
 	r.becomeCandidate()
 	candidateTerm := r.term
 
@@ -419,7 +423,9 @@ func TestPaper_FollowerVoteOncePerTerm(t *testing.T) {
 // server claiming to be leader [...] it recognizes the leader as
 // legitimate and returns to follower state."
 func TestPaper_CandidateFallsBackToFollower(t *testing.T) {
-	r := newPaperRaft(1)
+	// A log past the bootstrap entry: the candidate voted for itself, and an
+	// empty-log replica follows only a leader it voted for.
+	r := newPaperRaftWithLog(1, makeEntries(1, 3, 1))
 	r.becomeCandidate()
 	candidateTerm := r.term
 	r.drainMessages()
@@ -557,6 +563,7 @@ func TestPaper_FollowerAppendsEntries(t *testing.T) {
 	}
 	r := newPaperRaftWithLog(1, entries)
 	r.becomeFollower(1, 2)
+	votedForLeader(r, 1, 2)
 	r.drainMessages()
 
 	// Leader sends new entries with matching prevLog.
@@ -686,6 +693,7 @@ func TestPaper_LeaderSyncsFollowerLog(t *testing.T) {
 			// Create the follower with its divergent log.
 			f := newPaperRaftWithLog(1, tt.followerEntries)
 			f.becomeFollower(8, 2) // Leader is at term 8 (higher than any entry).
+			votedForLeader(f, 8, 2)
 
 			// Simulate the leader probing backward from its last index.
 			// The leader sends Replicate messages with decreasing

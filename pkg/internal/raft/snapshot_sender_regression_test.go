@@ -195,6 +195,7 @@ func TestInstallSnapshot_NoLeaderYetStillInstalls(t *testing.T) {
 
 	r := newTestRaftPreVoteDisabled(1)
 	r.becomeFollower(5, noLeader)
+	votedForLeader(r, 5, 3)
 	r.drainMessages()
 
 	if err := r.step(proto.Message{

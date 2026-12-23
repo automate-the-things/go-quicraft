@@ -110,6 +110,7 @@ func TestSafety_StateTransitionCandidateToLeader(t *testing.T) {
 // This enforces the Raft invariant that at most one leader exists per term.
 func TestSafety_StateTransitionCandidateToFollower(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
+	r.log.append(makeEntries(1, 3, 1))
 	r.becomeCandidate()
 	candidateTerm := r.term
 
@@ -147,6 +148,14 @@ func TestSafety_StateTransitionCandidateToFollower(t *testing.T) {
 func TestSafety_StateTransitionLeaderToFollower(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
+	// The leader's log ends past the bootstrap entry, so the empty-log rule
+	// does not decide what it does with a higher-term leader's message.
+	if err := r.step(proto.Message{
+		Type: proto.Propose, Origin: proto.OriginLocal,
+		Entries: []proto.Entry{{Cmd: []byte("x")}},
+	}); err != nil {
+		t.Fatalf("propose: %v", err)
+	}
 	leaderTerm := r.term
 
 	// Receive a heartbeat from another node claiming a higher term.
@@ -734,6 +743,14 @@ func TestSafety_LeaderTransferBlocksProposals(t *testing.T) {
 func TestSafety_LeaderTransferInterruptedByHigherTerm(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
+	// The leader's log ends past the bootstrap entry, so the empty-log rule
+	// does not decide what it does with a higher-term leader's message.
+	if err := r.step(proto.Message{
+		Type: proto.Propose, Origin: proto.OriginLocal,
+		Entries: []proto.Entry{{Cmd: []byte("x")}},
+	}); err != nil {
+		t.Fatalf("propose: %v", err)
+	}
 	r.drainMessages()
 	r.remotes[2].match = 0
 
@@ -1070,6 +1087,14 @@ func TestSafety_ReadIndexResetOnStateChange(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
 	commitNoOp(r)
+	// The leader's log ends past the bootstrap entry, so the empty-log rule
+	// does not decide what it does with a higher-term leader's message.
+	if err := r.step(proto.Message{
+		Type: proto.Propose, Origin: proto.OriginLocal,
+		Entries: []proto.Entry{{Cmd: []byte("x")}},
+	}); err != nil {
+		t.Fatalf("propose: %v", err)
+	}
 	r.drainMessages()
 
 	// Issue a ReadIndex that creates a pending entry.

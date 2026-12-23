@@ -251,6 +251,7 @@ func TestHandleAppend_RefusesEntryTermsAboveTheLeaders(t *testing.T) {
 		t.Fatalf("newRaft: %v", err)
 	}
 	r.becomeFollower(3, 2)
+	votedForLeader(r, 3, 2)
 	for name, entries := range map[string][]proto.Entry{
 		"above the leader's term": {{Index: 1, Term: 3, Type: proto.EntryNormal}, {Index: 2, Term: 4, Type: proto.EntryNormal}},
 		"near the ceiling":        {{Index: 1, Term: math.MaxUint64 - 1, Type: proto.EntryNormal}},

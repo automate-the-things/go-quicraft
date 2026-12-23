@@ -605,6 +605,7 @@ func TestDragonboat_SnapshotFailureResetToProbe(t *testing.T) {
 func TestDragonboat_RestoreFromSnapMsg(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	r.becomeFollower(1, 2)
+	votedForLeader(r, 2, 2)
 	r.drainMessages()
 
 	ss := proto.Snapshot{
@@ -1140,6 +1141,7 @@ func TestDragonboat_LeaderElectionOverwriteNewerLogs(t *testing.T) {
 	// entries at a lower term, then rejoin.
 	r2 := newTestRaftPreVoteDisabled(2)
 	r2.becomeFollower(leaderTerm-1, 0) // term lower than leader
+	votedForLeader(r2, leaderTerm, 1)
 	r2.drainMessages()
 
 	// When r (leader) sends Replicate to r2, it will overwrite r2's
