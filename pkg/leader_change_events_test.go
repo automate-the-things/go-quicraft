@@ -370,11 +370,9 @@ func (c *leaderEventsCluster) tryLastUpdate(ctx context.Context, leaderID, term 
 	return pollLastUpdate(ctx, 5*time.Millisecond, c.lastUpdates(), leaderID, term)
 }
 
-// TestLeaderChangeEvents_TransferFiresDocumentedEvents moves leadership on
-// a three-Host cluster with RequestLeaderTransfer and checks the events each
-// Host's EventListener receives against their documentation.
 // leaderTransferRetry requests a leader transfer and waits for the replicas
-// to agree on its outcome, retrying a superseded or unagreed attempt. Every
+// to agree on its outcome, retrying a superseded or unagreed attempt (a
+// request refused with ErrNotLeader is superseded). Every
 // wait it makes is bounded by wait (the request by requestWait), never by
 // the caller's whole context alone, so one attempt whose replicas keep
 // disagreeing costs at most requestWait+2*wait and the retries still run.
@@ -456,6 +454,14 @@ func (r leaderTransferRetry) run(ctx context.Context, leaderID, fromTerm uint64)
 		tctx, tcancel := context.WithTimeout(ctx, r.requestWait)
 		err := r.request(tctx, leaderID, target)
 		tcancel()
+		if errors.Is(err, ErrNotLeader) {
+			// Leadership moved between agreement and the request: the
+			// attempt is superseded, and the next one re-reads the leader.
+			last = fmt.Sprintf("RequestLeaderTransfer from %d to %d at term %d: %v", leaderID, target, fromTerm, err)
+			r.logf("transfer to %d: %s; retrying", target, last)
+			known = false
+			continue
+		}
 		if err != nil {
 			return 0, 0, 0, 0, fmt.Errorf("RequestLeaderTransfer from %d to %d at term %d: %w", leaderID, target, fromTerm, err)
 		}
@@ -492,6 +498,9 @@ func (r leaderTransferRetry) run(ctx context.Context, leaderID, fromTerm uint64)
 	return 0, 0, 0, 0, fmt.Errorf("transfer: superseded or unagreed %d times (last: %s)", r.attempts, last)
 }
 
+// TestLeaderChangeEvents_TransferFiresDocumentedEvents moves leadership on
+// a three-Host cluster with RequestLeaderTransfer and checks the events each
+// Host's EventListener receives against their documentation.
 func TestLeaderChangeEvents_TransferFiresDocumentedEvents(t *testing.T) {
 	c := newLeaderEventsCluster(t)
 	et := c.electionTimeout()
