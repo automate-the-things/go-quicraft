@@ -145,6 +145,12 @@ func TestRunnerTemplateScripts(t *testing.T) {
 	ciJSON := workflowJSON(t, ci)
 	for _, c := range cases {
 		t.Run(c[0], func(t *testing.T) {
+			// Every script works only in temporary directories of its own
+			// (tempfile), reads the checkout without writing to it, binds no
+			// fixed port (code-review-v5200's socket is in its temporary
+			// directory) and has no deadline near its run time, so the
+			// scripts run in parallel (#1202).
+			t.Parallel()
 			// -B: ci-v185-tests.py and ci-v186-tests.py import ci_data.py; no
 			// __pycache__ is left in the checkout.
 			args := append([]string{"-I", "-B"}, c...)
