@@ -7893,7 +7893,9 @@ func (h *Host) NewSessionWithOwner(
 // silent loop.
 const clientIDRerollLimit = 8
 
-// newClientID draws a session client ID from the system CSPRNG, rejecting zero.
+// newClientID draws a session client ID from the system CSPRNG, rejecting the
+// two reserved values: zero and sm.ResultSessionExpired, the value a
+// registration's apply answer would be mistaken for as an expired session.
 //
 // Zero is proto.NotSessionManagedClientID — the value that marks an entry as
 // carrying NO session. A session minted with it is structurally a no-op
@@ -7939,10 +7941,13 @@ var ErrEntropyDegenerate = errors.New(
 // with caller-specified client IDs (e.g., the dragonboat compatibility
 // layer).
 //
-// The session must have a non-zero client ID and must belong to the
-// specified shard. On success the session is prepared for normal proposals.
+// The session's client ID must be neither of the reserved values, zero and
+// sm.ResultSessionExpired, and the session must belong to the specified
+// shard. On success the session is prepared for normal proposals.
 //
-// It returns ErrSessionsUnsupportedOnDisk on a shard backed by an
+// It returns ErrInvalidOperation, with the session left as it was, on a
+// witness and on a replica the membership lists with a witness role its
+// configuration does not have. It returns ErrSessionsUnsupportedOnDisk on a shard backed by an
 // sm.DiskStateMachine, for the reason given on that error.
 func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session, error) {
 	if h.closed.Load() {

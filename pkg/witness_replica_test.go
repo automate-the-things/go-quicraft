@@ -502,3 +502,69 @@ func observerServes(t *testing.T, h *Host) error {
 	defer release()
 	return check("StaleReadBuf", buf, err)
 }
+
+// sessionPosition is what a refused session call must leave unchanged.
+type sessionPosition struct {
+	series, respondedTo uint64
+	validForProposal    bool
+}
+
+func positionOf(s *Session) sessionPosition {
+	return sessionPosition{s.SeriesID(), s.RespondedTo(), s.ValidForProposal(s.ShardID())}
+}
+
+// proposingSession is a registered session on shard 1 that has completed two
+// proposals and been answered up to the first.
+func proposingSession() *Session {
+	s := newSession(1, 0x5E551, 0)
+	s.PrepareForPropose()
+	s.ProposalCompleted()
+	s.SetRespondedTo(SeriesIDFirstProposal)
+	s.ProposalCompleted()
+	return s
+}
+
+// TestRegisterSession_WitnessRefusalKeepsSession checks that RegisterSession
+// on a witness refuses before it touches the caller's session: the series,
+// the responded-to position and ValidForProposal are as they were.
+func TestRegisterSession_WitnessRefusalKeepsSession(t *testing.T) {
+	h := newTestHost(t)
+	addTestNodeState(h, 1, 1)
+	testLoadNode(h, 1).cfg.IsWitness = true
+
+	s := proposingSession()
+	before := positionOf(s)
+	if !before.validForProposal {
+		t.Fatalf("fixture: the session is not valid for a proposal: %+v", before)
+	}
+	if _, err := h.RegisterSession(context.Background(), s); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("RegisterSession on a witness = %v, want ErrInvalidOperation", err)
+	}
+	if got := positionOf(s); got != before {
+		t.Fatalf("session after a refused RegisterSession = %+v, want %+v", got, before)
+	}
+}
+
+// TestCloseSession_WitnessRefusalKeepsSession is the CloseSession half of
+// TestRegisterSession_WitnessRefusalKeepsSession.
+func TestCloseSession_WitnessRefusalKeepsSession(t *testing.T) {
+	h := newTestHost(t)
+	addTestNodeState(h, 1, 1)
+	testLoadNode(h, 1).cfg.IsWitness = true
+
+	s := proposingSession()
+	before := positionOf(s)
+	if !before.validForProposal {
+		t.Fatalf("fixture: the session is not valid for a proposal: %+v", before)
+	}
+	rs, err := h.CloseSession(context.Background(), 1, s)
+	if rs != nil {
+		rs.Release()
+	}
+	if !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("CloseSession on a witness = %v, want ErrInvalidOperation", err)
+	}
+	if got := positionOf(s); got != before {
+		t.Fatalf("session after a refused CloseSession = %+v, want %+v", got, before)
+	}
+}
