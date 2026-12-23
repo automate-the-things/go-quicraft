@@ -1616,7 +1616,7 @@ func partitionPlan(rng *rand.Rand, phases, numNodes int) []partitionPhase {
 	order := rng.Perm(partitionKinds)
 	plan := make([]partitionPhase, phases)
 	for p := range plan {
-		kind := 0
+		var kind int
 		if p < partitionKinds {
 			kind = order[p]
 		} else {
