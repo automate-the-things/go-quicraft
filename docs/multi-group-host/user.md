@@ -453,10 +453,11 @@ per bucket plus two, so per-shard labels multiply quickly:
 
 | Mode | Series per active shard | 10,000 shards |
 |---|---:|---:|
-| default (`PerShardMetrics: false`) | 6 | about 60,000 |
-| `PerShardMetrics: true` | 113 | about 1,130,000 |
+| default (`PerShardMetrics: false`) | 2 | about 20,000 |
+| `PerShardMetrics: true` | 116 | about 1,160,000 |
 
-A million series from one host can destabilize a shared Prometheus for every
+Each distinct proposal drop reason a shard reports adds one more. A million
+series from one host can destabilize a shared Prometheus for every
 tenant on it. Turn per-shard labels on for small deployments or while chasing one
 shard's latency:
 

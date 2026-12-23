@@ -2,8 +2,8 @@
 
 > **Generated file.** `perfcompare generate` deletes and rewrites this
 > document from `results/*.json`; edits made here are lost on the next
-> run. Written analysis belongs in [analysis.md](analysis.md), which the
-> generator never touches.
+> run. Written analysis belongs in an `analysis.md` beside this file, which
+> the generator never touches.
 
 | | |
 |---|---|
@@ -101,4 +101,4 @@ The Etcd harness implements no equivalent scenario.
 | Election RTT | 10 ticks | 10 ticks |
 | Heartbeat RTT | 1 ticks | 1 ticks |
 
-Written analysis of these numbers lives in [analysis.md](analysis.md).
+This profile has no `analysis.md`, so these numbers carry no written analysis.

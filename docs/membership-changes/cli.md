@@ -1,6 +1,6 @@
 # Membership changes: CLI
 
-> **Status: NORMATIVE** · Scope: go-quicraft membership · Last verified: 2026-11-12
+> **Status: NORMATIVE** · Scope: go-quicraft membership · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 **No CLI surface: go-quicraft is a library and ships no binaries.** There is no
@@ -8,7 +8,6 @@
 executable. Membership changes are made through the `Host` methods in
 [`api.md`](api.md).
 
-This feature contributes no `CommandDefinition` to any integration parity suite.
 A membership change needs a `configChangeIndex` read from the current membership
 and must be sent to the current leader; a command line that guessed either would
 mostly produce `*StaleConfigChangeError`.

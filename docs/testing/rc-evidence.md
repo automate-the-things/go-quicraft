@@ -1,7 +1,6 @@
 # Pre-RC evidence
 
-> **Status: ARCHIVE** · Scope: the pre-RC pass of v1.0.0 bar row V1-M (#464),
-> run on `main` · Recorded: 2026-10-21
+> **Status: ARCHIVE** · Scope: one pre-RC pass, run on `main` · Recorded: 2026-10-21
 
 The pre-RC pass collects, in one place, the evidence a release candidate is
 cut on: the drafts this code implements are still at their pinned revision, the
@@ -15,7 +14,7 @@ the same time; the benchmark section says what that does to the numbers.
 ## Draft pins
 
 Commit: `cd4cb4f`. Method: fetch `https://datatracker.ietf.org/doc/<name>/`
-and read the current revision (the repository has no `scripts/draftrev.sh`).
+and read the current revision.
 
 | Draft | Pinned | Latest on the datatracker | Result |
 |---|---|---|---|
@@ -142,8 +141,8 @@ make bench-compare BASELINE=75559bd BENCH_PKGS="./pkg/internal/raft/ ./pkg/inter
 The three large deltas overlap in their raw samples. `TryCommit` ranged
 92–136 ns at the baseline and 73–125 ns at main, and `TryCommit_2Witnesses`
 119–194 ns at the baseline and 159–230 ns at main. The only commits between the
-two that touch the Raft core are #398 (heartbeat during a WAL fsync stall) and
-#456 (the rolling-upgrade wire window). `TryCommit` was therefore re-run with
+two that touch the Raft core are the heartbeat during a WAL fsync stall and the
+rolling-upgrade wire window. `TryCommit` was therefore re-run with
 ten times the iterations and twice the rounds:
 
 ```sh
@@ -212,9 +211,6 @@ The remaining packages reported `ok ... [no tests to run]`: 20 under
 
 ## Batch run
 
-The full batch on `cd4cb4f`: fuzz for 20 minutes per target, the full race
-suite, and a 480-minute soak.
-
-Run: 60277
-
-result: pending
+This record holds no result for the batch run on `cd4cb4f` (20 minutes of
+fuzzing per target, the full race suite and a 480-minute soak), so it is not
+evidence for any of them.
