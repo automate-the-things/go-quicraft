@@ -641,8 +641,8 @@ func TestPeerProof_ZeroRTTRefused(t *testing.T) {
 
 // heldReadsConn is a dialer's UDP socket that hands quic-go no datagram until
 // releaseReads, so a resumed handshake cannot complete while it is held, and
-// that counts the 0-RTT packets in the datagrams it wrote without error. It exposes only the
-// net.PacketConn methods, so quic-go reads through ReadFrom.
+// that counts the 0-RTT packets in the datagrams it wrote without error. It
+// exposes only the net.PacketConn methods, so quic-go reads through ReadFrom.
 type heldReadsConn struct {
 	conn      net.PacketConn
 	release   chan struct{}
@@ -689,9 +689,6 @@ func (c *heldReadsConn) SetDeadline(t time.Time) error      { return c.conn.SetD
 func (c *heldReadsConn) SetReadDeadline(t time.Time) error  { return c.conn.SetReadDeadline(t) }
 func (c *heldReadsConn) SetWriteDeadline(t time.Time) error { return c.conn.SetWriteDeadline(t) }
 
-// zeroRTTPackets returns the number of 0-RTT packets coalesced in datagram b (RFC 9000 section 17.2; RFC 9369 section 3.2 for
-// the QUIC v2 type). Header protection leaves the type bits and the Length
-// field in the clear.
 // zeroRTTStreamTrace is a quic-go qlog trace that records, per stream, the
 // byte ranges of the STREAM frames in the 0-RTT packets the connection sent,
 // and how many 0-RTT packets it sent.
@@ -752,6 +749,9 @@ func (z *zeroRTTStreamTrace) covered(id, n int64) (bool, int64) {
 	return end >= n, packets
 }
 
+// zeroRTTPackets returns the number of 0-RTT packets coalesced in datagram b
+// (RFC 9000 section 17.2; RFC 9369 section 3.2 for the QUIC v2 type). Header
+// protection leaves the type bits and the Length field in the clear.
 func zeroRTTPackets(b []byte) int {
 	total := 0
 	for len(b) >= 7 && b[0]&0x80 != 0 {
