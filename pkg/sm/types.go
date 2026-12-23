@@ -44,6 +44,12 @@ const (
 // Result is returned from state machine Update operations. The Value field
 // is an application-defined result code. The Data field carries optional
 // result data that is returned to the caller through RequestState.Result().
+//
+// For an entry proposed under a client session, the result is cached in the
+// session table until the client acknowledges it, and the cache goes into
+// every snapshot. Keep its Data at or below 64 MiB, the limit the snapshot
+// reader enforces: while a cached Data is longer, every snapshot of the shard
+// fails, until the client acknowledges that result or its session ends.
 type Result struct {
 	Value uint64
 	Data  []byte

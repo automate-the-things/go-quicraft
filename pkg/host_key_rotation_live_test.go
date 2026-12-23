@@ -75,7 +75,7 @@ func (s *liveSealedStore) load() *seal.SealedRootKey {
 // the barrier is returned unsealed.
 func newLiveRotationBarrier(ctx context.Context, t *testing.T, store *liveSealedStore, prior *seal.SealedRootKey) *seal.Barrier {
 	t.Helper()
-	_ = seal.AllowWeakKDFParams()
+	t.Cleanup(seal.AllowWeakKDFParams())
 	cfg := seal.DefaultBarrierConfig(1)
 	cfg.StatePersister = store.persist
 	b := seal.MustNewBarrier(cfg)

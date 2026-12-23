@@ -4539,19 +4539,26 @@ func TestOnReadyToRead_WaitsForApplyThenCompletes(t *testing.T) {
 		// Expected: no result yet.
 	}
 
-	// Verify the pending read is still present and confirmed.
+	// Verify the pending read is still present and confirmed. The fields
+	// are copied under the lock and checked after it is released, so a
+	// failed check does not leave pendingReadsMu held.
 	ns.pendingReadsMu.Lock()
 	pr, ok := ns.pendingReads[200]
+	var confirmed bool
+	var readIndex uint64
+	if ok {
+		confirmed, readIndex = pr.confirmed, pr.readIndex
+	}
+	ns.pendingReadsMu.Unlock()
 	if !ok {
 		t.Fatal("pendingRead should still exist")
 	}
-	if !pr.confirmed {
+	if !confirmed {
 		t.Error("pendingRead should be marked confirmed")
 	}
-	if pr.readIndex != 10 {
-		t.Errorf("pendingRead.readIndex = %d, want 10", pr.readIndex)
+	if readIndex != 10 {
+		t.Errorf("pendingRead.readIndex = %d, want 10", readIndex)
 	}
-	ns.pendingReadsMu.Unlock()
 
 	// Simulate OnApplied advancing lastApplied to 10 (entries up to index 10).
 	// OnApplied checks confirmed pending reads and completes those where
@@ -4569,10 +4576,11 @@ func TestOnReadyToRead_WaitsForApplyThenCompletes(t *testing.T) {
 
 	// The pending read should be removed.
 	ns.pendingReadsMu.Lock()
-	if len(ns.pendingReads) != 0 {
-		t.Errorf("expected 0 pendingReads after OnApplied, got %d", len(ns.pendingReads))
-	}
+	remaining := len(ns.pendingReads)
 	ns.pendingReadsMu.Unlock()
+	if remaining != 0 {
+		t.Errorf("expected 0 pendingReads after OnApplied, got %d", remaining)
+	}
 	rs.Release()
 }
 
@@ -8956,14 +8964,19 @@ func TestImportSnapshot_MonotonicCounterConcurrent(t *testing.T) {
 	var wg sync.WaitGroup
 	dirs := make([]string, n)
 	errs := make([]error, n)
+	// Built on the test goroutine: the builder fails the test with
+	// t.Fatal, which must not run on the import goroutines.
+	artifacts := make([][]byte, n)
+	for i := range artifacts {
+		artifacts[i] = buildSnapshotArtifact(t, 1, 1, 0, proto.Membership{}, []byte("data"))
+	}
 
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			shardID := uint64(idx + 1)
-			artifact := buildSnapshotArtifact(t, 1, 1, 0, proto.Membership{}, []byte("data"))
-			errs[idx] = h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifact), WithImportDataDir(""))
+			errs[idx] = h.ImportSnapshot(context.Background(), shardID, bytes.NewReader(artifacts[idx]), WithImportDataDir(""))
 			if errs[idx] == nil {
 				db.mu.Lock()
 				snap := db.snapshots[mockNodeKey{shardID, shardID}]
@@ -17747,12 +17760,16 @@ func TestStartShard_LosesRaceWithClose(t *testing.T) {
 
 	var smClosed atomic.Bool
 	entered := make(chan struct{})
-	release := make(chan struct{})
+	releaseC := make(chan struct{})
 	create := func(_, _ uint64) interface{} {
 		close(entered)
-		<-release
+		<-releaseC
 		return &gatedStateMachine{closed: &smClosed}
 	}
+	// A failed check releases the parked create, so StartShard ends.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseC) }) }
+	defer release()
 
 	startErr := make(chan error, 1)
 	go func() {
@@ -17766,14 +17783,30 @@ func TestStartShard_LosesRaceWithClose(t *testing.T) {
 	}()
 
 	// StartShard is now past its closed/draining entry check.
-	<-entered
+	select {
+	case <-entered:
+	case err := <-startErr:
+		_ = h.Close()
+		t.Fatalf("StartShard returned (%v) before it created the state machine", err)
+	case <-time.After(30 * time.Second):
+		release()
+		_ = h.Close()
+		t.Fatal("StartShard never created the state machine")
+	}
 
-	if err := h.Close(); err != nil {
-		t.Fatalf("Close failed: %v", err)
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- h.Close() }()
+	select {
+	case err := <-closeErr:
+		if err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Close did not return while StartShard was creating the state machine")
 	}
 
 	// Let StartShard run to completion against the closed host.
-	close(release)
+	release()
 
 	select {
 	case err := <-startErr:

@@ -64,8 +64,8 @@ measured 2026-10-04. Numbers from different profiles are not comparable.
 From the repository root:
 
 ```bash
-make perf-run PERF_PROFILE=<name> PERF_SYSTEMS=quicraft,dragonboat
-make perf-generate PERF_PROFILE=<name> PERF_SYSTEMS=quicraft,dragonboat
+make perf-run PERF_PROFILE=<name> PERF_SYSTEMS="quicraft dragonboat"
+make perf-generate PERF_PROFILE=<name> PERF_SYSTEMS="quicraft dragonboat"
 ```
 
 Or build and run the container directly; the build context must be the

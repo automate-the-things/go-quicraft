@@ -32,6 +32,9 @@ type byteLogDB struct {
 	entriesShard uint64
 	// failRemoves is how many RemoveEntriesTo calls still fail.
 	failRemoves int
+	// returned counts the Cmd bytes IterateEntries has returned, which a
+	// production store copies.
+	returned atomic.Uint64
 }
 
 // testEntryBytes is the bytes the store counts for an entry with a Cmd of n
@@ -63,7 +66,7 @@ func (db *byteLogDB) setEntries(shardID, first uint64, lens []int) {
 	db.perShard[shardID] = total
 }
 
-func (db *byteLogDB) IterateEntries(entries []logdb.Entry, size uint64, shardID, _, low, high, _ uint64) ([]logdb.Entry, uint64, error) {
+func (db *byteLogDB) IterateEntries(entries []logdb.Entry, size uint64, shardID, _, low, high, maxSize uint64) ([]logdb.Entry, uint64, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if db.cmdLens == nil || shardID != db.entriesShard {
@@ -75,10 +78,19 @@ func (db *byteLogDB) IterateEntries(entries []logdb.Entry, size uint64, shardID,
 	if high > db.first+uint64(len(db.cmdLens)) {
 		return entries, size, logdb.ErrUnavailable
 	}
+	// maxSize as the logdb.LogDB contract states it: at least one entry,
+	// then none that would push the charged total past maxSize.
+	var charged uint64
 	for i := low; i < high; i++ {
 		n := db.cmdLens[i-db.first]
+		cost := logdb.EntryOverheadBytes + uint64(n)
+		if maxSize != 0 && i > low && charged+cost > maxSize {
+			break
+		}
+		charged += cost
 		entries = append(entries, logdb.Entry{Index: i, Term: 1, Cmd: db.cmd[:n]})
 		size += uint64(n)
+		db.returned.Add(uint64(n))
 	}
 	return entries, size, nil
 }
