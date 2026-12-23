@@ -23,7 +23,8 @@
 #   - fuzz: mutation fuzzing of the consensus packages (pkg/internal/raft,
 #     session, engine) for a fixed wall-clock time, FUZZ_TIME per target,
 #     each target alone through `make fuzz-one`, so one that stops skips no
-#     other; a target that ran less than FUZZ_TIME fails the night. A duration
+#     other; a target that fuzzed less than FUZZ_TIME, by the test process's
+#     own count, fails the night. A duration
 #     budget, not ci-fuzz-mutation's execution counts, because the SPEC row
 #     asks for a fixed time. A failing input is printed in the log and
 #     uploaded; committed under the same path it replays as a unit test.
@@ -77,9 +78,12 @@ jobs:
     timeout-minutes: 60
     env:
       SIM_BUDGET_SECONDS: "1800"
-    # The fresh seeds that failed or hung, space-separated digits.
+    # The seeds that failed, space-separated: a fixed seed as
+    # <test>/seed=<digits>, a fresh one (failed or hung) as digits. The fresh
+    # step runs only when the fixed seeds passed, so at most one step has
+    # seeds to give.
     outputs:
-      seeds: ${{ steps.fresh.outputs.seeds }}
+      seeds: ${{ steps.fixed.outputs.seeds || steps.fresh.outputs.seeds }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,8 +95,28 @@ jobs:
 
       # The same fixed seeds and known-defect cases the pull-request run
       # checks, so a red night is never only a new seed's fault.
+      # A failed fixed seed is a subtest <test>/seed=<n>, named in its
+      # "--- FAIL:" line; each goes to the job's seeds output, so the failure
+      # issue names it with the command that reruns that subtest.
       - name: Simulated cluster, the pull-request seeds
-        run: go test -count=1 -timeout=900s -run '^TestClusterSim_' ./pkg/internal/raft/
+        id: fixed
+        run: |
+          set -uo pipefail
+          log="$RUNNER_TEMP/cluster-sim-fixed.log"
+          rc=0
+          go test -count=1 -timeout=900s -run '^TestClusterSim_' ./pkg/internal/raft/ 2>&1 | tee "$log" || rc=$?
+          failed=""
+          while IFS= read -r line; do
+            if [[ $line =~ ^[[:space:]]*---\ FAIL:\ (TestClusterSim_[A-Za-z0-9_]+)/seed=([0-9]+)[[:space:]] ]]; then
+              echo "::error::simulated cluster failed at fixed seed ${BASH_REMATCH[2]}: rerun with go test -count=1 ./pkg/internal/raft/ -run '^${BASH_REMATCH[1]}\$/^seed=${BASH_REMATCH[2]}\$'"
+              failed="$failed ${BASH_REMATCH[1]}/seed=${BASH_REMATCH[2]}"
+            fi
+          done < "$log"
+          if [ -n "$failed" ]; then
+            echo "Failing fixed seeds:$failed" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "seeds=${failed# }" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
 
       # More seeds than the pull-request run: each is replayed alone, so the
       # one that fails is named with the command that reproduces it.
@@ -187,6 +211,7 @@ jobs:
           # in its === RUN, CONT and NAME lines, and each case logs
           # "netfault seed <n> (replay with QUICRAFT_FAULT_SEED=<n>)".
           declare -A seed_of=()
+          declare -A ended=()
           cur=""
           failed=""
           while IFS= read -r line; do
@@ -194,19 +219,21 @@ jobs:
               cur=${BASH_REMATCH[2]}
             elif [[ $line =~ netfault\ seed\ ([0-9]+)\ \(replay ]] && [ -n "$cur" ]; then
               seed_of[$cur]=${BASH_REMATCH[1]}
-            elif [[ $line =~ ^[[:space:]]*---\ FAIL:\ ([^[:space:]]+) ]]; then
-              name=${BASH_REMATCH[1]}
-              if [ -n "${seed_of[$name]:-}" ]; then
+            elif [[ $line =~ ^[[:space:]]*---\ (PASS|FAIL|SKIP):\ ([^[:space:]]+) ]]; then
+              name=${BASH_REMATCH[2]}
+              ended[$name]=1
+              if [ "${BASH_REMATCH[1]}" = FAIL ] && [ -n "${seed_of[$name]:-}" ]; then
                 failed="$failed $name=${seed_of[$name]}"
               fi
             fi
           done < "$log"
-          # A test binary that times out or crashes prints no --- FAIL: line
-          # for the case it was running: report the seed of the case that
-          # last started, so it still reaches the failure issue.
-          if [ "$rc" -ne 0 ] && [ -z "$failed" ] && [ -n "$cur" ] && [ -n "${seed_of[$cur]:-}" ]; then
-            echo "::error::the run failed with no failed case recorded; the running case was $cur, seed ${seed_of[$cur]}"
-            failed=" $cur=${seed_of[$cur]}"
+          # A test binary that times out or crashes prints no --- line for
+          # the case it was running: report the seed of the case that last
+          # started and never ended, so it still reaches the failure issue,
+          # also after earlier cases failed normally.
+          if [ "$rc" -ne 0 ] && [ -n "$cur" ] && [ -z "${ended[$cur]:-}" ] && [ -n "${seed_of[$cur]:-}" ]; then
+            echo "::error::the run crashed or timed out in $cur, which printed no result; its seed is ${seed_of[$cur]}"
+            failed="$failed $cur=${seed_of[$cur]}"
           fi
           if [ -n "$failed" ]; then
             echo "Failing seeds:$failed" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -235,8 +262,9 @@ jobs:
 
       # Each target runs alone (make fuzz-one, one log each), so a target
       # that stops keeps no other target from running. The 60 minutes need
-      # every target for its full FUZZ_TIME: a target that ends before it,
-      # whatever its status, fails the job once every target has run. A
+      # every target for its full FUZZ_TIME of fuzzing, as the test process
+      # counts it (not the build): a target that fuzzed less, whatever its
+      # status, fails the job once every target has run. A
       # deadline error with no failing input after the full FUZZ_TIME is the
       # budget ending, not a finding.
       - name: Fuzz each consensus target for FUZZ_TIME
@@ -262,22 +290,34 @@ jobs:
             fi
             for target in $targets; do
               log="fuzz-logs/${pkg##*/}-$target.log"
-              start=$(date +%s)
               status=0
               make fuzz-one FUZZ_PKG="$pkg" FUZZ_TARGET="$target" FUZZ_TIME="$FUZZ_TIME" > "$log" 2>&1 || status=$?
-              took=$(( $(date +%s) - start ))
+              # The fuzzing time is the test process's own count, never the
+              # wall clock around make, which includes the build: the last
+              # "fuzz: elapsed: <d>, ..." line Go prints (every 3s and once
+              # at the end). Go rounds it to the nearest whole second and
+              # starts its clock before the -fuzztime deadline, so a target
+              # that fuzzed its full FUZZ_TIME prints at least FUZZ_TIME; one
+              # that printed exactly FUZZ_TIME may have stopped up to half a
+              # second short, and counts as complete. No such line: 0s.
+              took=0
+              while IFS= read -r line; do
+                if [[ $line =~ ^[[:space:]]*fuzz:\ elapsed:\ (([0-9]+)h)?(([0-9]+)m)?([0-9]+)s, ]]; then
+                  took=$(( ${BASH_REMATCH[2]:-0} * 3600 + ${BASH_REMATCH[4]:-0} * 60 + BASH_REMATCH[5] ))
+                fi
+              done < "$log"
               if [ "$status" -ne 0 ] && grep -q 'Failing input written to' "$log"; then
                 tail -n 80 "$log"
                 echo "::error::$pkg $target failed; its failing input is printed below and uploaded"
               elif [ "$took" -lt "$need" ]; then
                 tail -n 40 "$log"
-                echo "::error::$pkg $target ended after ${took}s (status $status), before its FUZZ_TIME $FUZZ_TIME: the required fuzzing is incomplete; the other targets still run"
+                echo "::error::$pkg $target fuzzed ${took}s by its own count (status $status), under its FUZZ_TIME $FUZZ_TIME: the required fuzzing is incomplete; the other targets still run"
               elif [ "$status" -eq 0 ]; then
-                echo "ok $pkg $target (${took}s)"
+                echo "ok $pkg $target (fuzzed ${took}s)"
                 full=$(( full + 1 ))
                 continue
               elif grep -q 'context deadline exceeded' "$log"; then
-                echo "::warning::$pkg $target ended on its FUZZ_TIME deadline after ${took}s with no failing input (not a finding)"
+                echo "::warning::$pkg $target ended on its FUZZ_TIME deadline after fuzzing ${took}s with no failing input (not a finding)"
                 full=$(( full + 1 ))
                 continue
               else
@@ -402,8 +442,10 @@ jobs:
           for s in $SIM_SEEDS; do
             if [[ $s =~ ^[0-9]+$ ]]; then
               lines+="- \`cluster-sim\` seed $s: \`go test ./pkg/internal/raft/ -run '^TestClusterSim_Replay\$' -sim.seed=$s\`"$'\n'
+            elif [[ $s =~ ^(TestClusterSim_[A-Za-z0-9_]+)/seed=([0-9]+)$ ]]; then
+              lines+="- \`cluster-sim\` fixed seed ${BASH_REMATCH[2]} of \`${BASH_REMATCH[1]}\`: \`go test -count=1 ./pkg/internal/raft/ -run '^${BASH_REMATCH[1]}\$/^seed=${BASH_REMATCH[2]}\$'\`"$'\n'
             else
-              echo "::warning::a cluster-sim seed is not digits; skipped"
+              echo "::warning::a cluster-sim seed is not digits or <test>/seed=<digits>; skipped"
             fi
           done
           for pair in $FAULT_SEEDS; do
