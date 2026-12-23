@@ -13042,21 +13042,16 @@ func (h *Host) RequestCompaction(shardID, replicaID uint64) error {
 // HasNodeInfo checks whether bootstrap information exists for the given
 // shard/replica pair in the LogDB. Returns false if the host is closed
 // or the node has never been bootstrapped on this host.
+//
+// It asks for the bootstrap record itself. A store lists a node it holds
+// anything for, so a replica with only a compaction floor, a snapshot or a
+// stored state is listed without ever having been bootstrapped here.
 func (h *Host) HasNodeInfo(shardID, replicaID uint64) bool {
-	if h.closed.Load() {
+	if h.closed.Load() || h.logdb == nil {
 		return false
 	}
-
-	nodes, err := h.logdb.ListNodeInfo()
-	if err != nil {
-		return false
-	}
-	for _, ni := range nodes {
-		if ni.ShardID == shardID && ni.ReplicaID == replicaID {
-			return true
-		}
-	}
-	return false
+	_, found, err := h.logdb.GetBootstrap(shardID, replicaID)
+	return err == nil && found
 }
 
 // LogReader returns a read-only view of the Raft log for the given
@@ -14018,7 +14013,13 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	if err != nil && !errors.Is(err, logdb.ErrNoSnapshot) {
 		return false, err
 	}
-	if err == nil && ss.Index > 0 {
+	if err != nil {
+		// "No snapshot" is the answer, whatever metadata came with it: the
+		// gap repair below reads ss.Index, and a stale index there would
+		// delete entries no snapshot covers.
+		ss = logdb.Snapshot{}
+	}
+	if ss.Index > 0 {
 		persisted = true
 		// Resolve the snapshot data file path and size so the raft
 		// layer can send InstallSnapshot to followers after recovery.
