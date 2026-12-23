@@ -2535,20 +2535,60 @@ func TestTryEnqueue_RetirementWaitsForAnOfferInProgress(t *testing.T) {
 		retiredC := make(chan struct{})
 		started := false
 		retiredDuringOffer := false
+		blockedDuringOffer := false
+		var blockedStack string
 		tr.enqueueOfferHook = func(addr string) {
 			if started {
 				return
 			}
 			started = true
+			idC := make(chan uint64, 1)
 			go func() {
+				idC <- goroutineID()
 				tr.retireSendQueue(addr)
 				close(retiredC)
 			}()
-			// Give the retirement every chance to complete inside the offer.
-			select {
-			case <-retiredC:
-				retiredDuringOffer = true
-			case <-time.After(100 * time.Millisecond):
+			// The hook runs under the read lock that the deferred Stop's
+			// write lock also needs: it must return, so it records what it
+			// saw and never fails the test itself. Wait until the retirement
+			// either completed inside the offer or is seen blocked on the
+			// lock, so a late-starting goroutine cannot pass the test.
+			deadline := time.NewTimer(10 * time.Second)
+			defer deadline.Stop()
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			var id uint64
+			haveID := false
+			for {
+				if !haveID {
+					select {
+					case id = <-idC:
+						haveID = true
+					default:
+					}
+				}
+				select {
+				case <-retiredC:
+					retiredDuringOffer = true
+					return
+				default:
+				}
+				if haveID {
+					g := goroutineStack(id)
+					if goroutineBlockedIn(g, "retireSendQueue") {
+						blockedDuringOffer = true
+						return
+					}
+					blockedStack = g
+				}
+				select {
+				case <-ticker.C:
+				case <-retiredC:
+					retiredDuringOffer = true
+					return
+				case <-deadline.C:
+					return
+				}
 			}
 		}
 		m := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2}
@@ -2556,6 +2596,9 @@ func TestTryEnqueue_RetirementWaitsForAnOfferInProgress(t *testing.T) {
 		tr.enqueueOfferHook = nil
 		if !started {
 			t.Fatalf("%s: the offer hook never ran", tc.name)
+		}
+		if !retiredDuringOffer && !blockedDuringOffer {
+			t.Fatalf("%s: the retirement was neither completed nor seen blocked in retireSendQueue during the offer within 10s; stack:\n%s", tc.name, blockedStack)
 		}
 		select {
 		case <-retiredC:
