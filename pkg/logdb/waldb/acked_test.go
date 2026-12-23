@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -258,10 +259,14 @@ func TestAcked_EveryCrashPointNeverHolds(t *testing.T) {
 				if keep {
 					cfs.setWriteback(0, func(string, int) bool { return true })
 				}
+				// Shards flush in parallel: the hook counts under a lock.
+				var mu sync.Mutex
 				var ops int
 				var crashed atomic.Bool
 				var where string
 				cfs.setHook(func(op crashOp, path string) {
+					mu.Lock()
+					defer mu.Unlock()
 					ops++
 					if ops == k {
 						where = fmt.Sprintf("op %d before %d on %s", k, op, path)
@@ -271,7 +276,10 @@ func TestAcked_EveryCrashPointNeverHolds(t *testing.T) {
 					}
 				})
 				werr := ackedWorkload(cfs, dir)
-				if !crashed.Load() {
+				mu.Lock() // orders the hook's writes before the reads below
+				hit := crashed.Load()
+				mu.Unlock()
+				if !hit {
 					if werr != nil {
 						t.Fatalf("workload without a crash: %v", werr)
 					}
