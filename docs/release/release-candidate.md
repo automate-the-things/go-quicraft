@@ -54,7 +54,9 @@ ssh-keygen -Y verify -f sbom-allowed-signers \
 ```
 
 The same command applies to each module's `.cdx.json` and `.cdx.json.sig`
-asset pair. The module paths are encoded in the asset names. On a clean
+asset pair, and to the `toolchain.cdx.json` and `integration.cdx.json` image
+SBOMs the publish job builds, scans and signs before it pushes the images. The
+module paths are encoded in the asset names. On a clean
 checkout, `make integration-test-sbom` exercises SBOM generation for the
 actual modules and signature verification with a temporary test key.
 
