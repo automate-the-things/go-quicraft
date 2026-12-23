@@ -8887,9 +8887,12 @@ func (e *SnapshotArtifactError) Unwrap() error { return e.Err }
 //
 // ErrSnapshotNotFound means no snapshot is recorded (the log store's
 // logdb.ErrNoSnapshot is reported as ErrSnapshotNotFound) or its data file
-// does not exist. Any other error from the log store is returned as it is.
+// does not exist. Any other error from the first lookup is returned as it is.
 // If snapshot GC removed the file between the lookup and the open, the lookup
-// is repeated once and a newer recorded snapshot is exported instead.
+// is repeated once and a newer recorded snapshot is exported instead; any
+// other log store error from that second lookup is returned wrapped with the
+// data path, and still matches the log store's error with errors.Is and
+// errors.As.
 // Any other filesystem error from opening the file is returned wrapped, so a
 // permission, descriptor-limit or I/O failure is not mistaken for "none".
 func (h *Host) ExportSnapshot(ctx context.Context, shardID uint64, w io.Writer) error {
