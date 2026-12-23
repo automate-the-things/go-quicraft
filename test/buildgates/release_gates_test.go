@@ -159,7 +159,7 @@ type gatesJob struct {
 	Needs           yaml.Node `yaml:"needs"`
 	If              string    `yaml:"if"`
 	ContinueOnError any       `yaml:"continue-on-error"`
-	Strategy struct {
+	Strategy        struct {
 		Matrix struct {
 			Package []string `yaml:"package"`
 		} `yaml:"matrix"`
@@ -587,7 +587,6 @@ func TestPerfSystemsIsOneForm(t *testing.T) {
 		t.Error("a perf-generate that passes PERF_SYSTEMS unconverted went unnoticed")
 	}
 }
-
 
 // perfRemoteStubs are the commands on PATH for TestPerfSystemsIsOneForm_Remote.
 // ssh reads its stdin, logs the remote command, reports no perfcompare running
