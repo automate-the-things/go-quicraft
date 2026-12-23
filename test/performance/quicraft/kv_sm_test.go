@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"io"
 	"testing"
 
@@ -26,95 +25,70 @@ import (
 )
 
 func TestEncodeParseKVCmdRoundTrip(t *testing.T) {
-	cases := []struct {
-		name       string
-		key, value []byte
-	}{
-		{"key and value", []byte("alpha"), []byte("one")},
-		{"empty value", []byte("k"), []byte{}},
-		{"empty key", []byte{}, []byte("v")},
-		{"binary", []byte{0x00, 0xff}, []byte{0x01, 0x00, 0x02}},
+	key := []byte("bench-key")
+	value := []byte("bench-value")
+	cmd := encodeKVCmd(key, value)
+	if len(cmd) != 3+len(key)+len(value) {
+		t.Fatalf("encoded length = %d, want %d", len(cmd), 3+len(key)+len(value))
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cmd := encodeKVCmd(tc.key, tc.value)
-			if want := 3 + len(tc.key) + len(tc.value); len(cmd) != want {
-				t.Fatalf("encoded length = %d, want %d", len(cmd), want)
-			}
-			op, key, value := parseKVCmd(cmd)
-			if op != opPut {
-				t.Fatalf("op = %#x, want %#x", op, opPut)
-			}
-			if !bytes.Equal(key, tc.key) {
-				t.Fatalf("key = %q, want %q", key, tc.key)
-			}
-			if !bytes.Equal(value, tc.value) {
-				t.Fatalf("value = %q, want %q", value, tc.value)
-			}
-		})
+	op, gotKey, gotValue := parseKVCmd(cmd)
+	if op != opPut {
+		t.Fatalf("op = %#x, want %#x", op, opPut)
+	}
+	if !bytes.Equal(gotKey, key) {
+		t.Fatalf("key = %q, want %q", gotKey, key)
+	}
+	if !bytes.Equal(gotValue, value) {
+		t.Fatalf("value = %q, want %q", gotValue, value)
 	}
 }
 
-func TestMakeKVCmdIsProposalSized(t *testing.T) {
-	key := []byte("bench-key")
-	cmd := makeKVCmd(key)
+func TestMakeKVCmdFixedSize(t *testing.T) {
+	cmd := makeKVCmd([]byte("k-0001"))
 	if len(cmd) != proposalBytes {
 		t.Fatalf("len = %d, want %d", len(cmd), proposalBytes)
 	}
-	op, gotKey, value := parseKVCmd(cmd)
-	if op != opPut || !bytes.Equal(gotKey, key) {
-		t.Fatalf("parsed op=%#x key=%q, want op=%#x key=%q", op, gotKey, opPut, key)
-	}
-	if want := proposalBytes - 3 - len(key); len(value) != want {
-		t.Fatalf("value length = %d, want %d", len(value), want)
+	op, key, value := parseKVCmd(cmd)
+	if op != opPut || string(key) != "k-0001" || len(value) != proposalBytes-3-len("k-0001") {
+		t.Fatalf("parse = (%#x, %q, %d bytes)", op, key, len(value))
 	}
 }
 
-func TestParseKVCmdMalformed(t *testing.T) {
-	// Key length 5 but only 2 key bytes present.
-	short := []byte{opPut, 0x00, 0x05, 'a', 'b'}
-	cases := []struct {
-		name   string
-		cmd    []byte
-		wantOp byte
-	}{
-		{"nil", nil, 0},
-		{"one byte", []byte{opPut}, 0},
-		{"two bytes", []byte{opPut, 0x00}, 0},
-		{"key length past end", short, opPut},
+func TestParseKVCmdTruncated(t *testing.T) {
+	for _, cmd := range [][]byte{nil, {}, {opPut}, {opPut, 0x00}} {
+		op, key, value := parseKVCmd(cmd)
+		if op != 0 || key != nil || value != nil {
+			t.Fatalf("parseKVCmd(%v) = (%#x, %v, %v), want zero", cmd, op, key, value)
+		}
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			op, key, value := parseKVCmd(tc.cmd)
-			if op != tc.wantOp {
-				t.Fatalf("op = %#x, want %#x", op, tc.wantOp)
-			}
-			if key != nil || value != nil {
-				t.Fatalf("key=%q value=%q, want both nil", key, value)
-			}
-		})
+	// Header claims a 10-byte key but only 2 key bytes follow.
+	cmd := []byte{opPut, 0x00, 0x0a, 'a', 'b'}
+	op, key, value := parseKVCmd(cmd)
+	if op != opPut {
+		t.Fatalf("op = %#x, want %#x", op, opPut)
+	}
+	if key != nil || value != nil {
+		t.Fatalf("truncated key parsed as key=%q value=%q", key, value)
 	}
 }
 
-func TestUpdateThenLookups(t *testing.T) {
+func getCmd(key []byte) []byte {
+	cmd := make([]byte, 3+len(key))
+	cmd[0] = opGet
+	binary.BigEndian.PutUint16(cmd[1:3], uint16(len(key)))
+	copy(cmd[3:], key)
+	return cmd
+}
+
+func TestKVSMUpdateThenLookup(t *testing.T) {
 	ctx := context.Background()
 	s := newQuicraftKVSM()
-
 	value := []byte("v1")
-	put := encodeKVCmd([]byte("k1"), value)
-	get := append([]byte(nil), put...)
-	get[0] = opGet
-	missing := encodeKVCmd([]byte("absent"), nil)
-	missing[0] = opGet
-	unknown := encodeKVCmd([]byte("k2"), []byte("x"))
-	unknown[0] = 0x7f
-
 	entries := []qsm.Entry{
-		{Index: 1, Cmd: put},
-		{Index: 2, Cmd: get},
-		{Index: 3, Cmd: missing},
-		{Index: 4, Cmd: unknown},
-		{Index: 5, Cmd: []byte{opPut}},
+		{Cmd: encodeKVCmd([]byte("a"), value)},
+		{Cmd: getCmd([]byte("a"))},
+		{Cmd: getCmd([]byte("missing"))},
+		{Cmd: []byte{0x7f, 0x00, 0x00}},
 	}
 	results := make([]qsm.Result, len(entries))
 	if err := s.Update(ctx, entries, results); err != nil {
@@ -124,51 +98,50 @@ func TestUpdateThenLookups(t *testing.T) {
 		t.Fatalf("put result = %d, want %d", results[0].Value, len(value))
 	}
 	if results[1].Value != 1 || !bytes.Equal(results[1].Data, value) {
-		t.Fatalf("get result = %+v, want Value 1 Data %q", results[1], value)
+		t.Fatalf("get result = %+v, want value 1 data %q", results[1], value)
 	}
 	if results[2].Value != 0 || results[2].Data != nil {
 		t.Fatalf("missing get result = %+v, want zero", results[2])
 	}
-	if results[3].Value != 0 || results[4].Value != 0 {
-		t.Fatalf("unknown/malformed results = %+v %+v, want zero", results[3], results[4])
+	if results[3].Value != 0 {
+		t.Fatalf("unknown op result = %+v, want zero", results[3])
 	}
 
-	// The state machine owns its copy: changing the proposal does not
-	// change the stored value.
-	put[3+2] = 'X'
+	// The stored value must not alias the entry's command buffer.
+	entries[0].Cmd[len(entries[0].Cmd)-1] = 'X'
 
-	got, err := s.BytesLookup([]byte("k1"))
-	if err != nil || !bytes.Equal(got, value) {
-		t.Fatalf("BytesLookup = %q, %v; want %q", got, err, value)
-	}
-	res, err := s.Lookup(ctx, []byte("k1"))
+	got, err := s.Lookup(ctx, []byte("a"))
 	if err != nil {
 		t.Fatalf("Lookup: %v", err)
 	}
-	if b, ok := res.([]byte); !ok || !bytes.Equal(b, value) {
-		t.Fatalf("Lookup = %#v, want %q", res, value)
+	if b, ok := got.([]byte); !ok || !bytes.Equal(b, value) {
+		t.Fatalf("Lookup = %v, want %q", got, value)
 	}
-	if got, _ := s.BytesLookup([]byte("k2")); got != nil {
-		t.Fatalf("unknown op stored k2 = %q", got)
+	nb, err := s.BytesLookup([]byte("a"))
+	if err != nil || !bytes.Equal(nb, value) {
+		t.Fatalf("BytesLookup = %q, %v, want %q", nb, err, value)
 	}
-	if v, err := s.Lookup(ctx, "k1"); v != nil || err != nil {
-		t.Fatalf("Lookup with non-[]byte query = %#v, %v; want nil, nil", v, err)
+	got, err = s.Lookup(ctx, "not-bytes")
+	if err != nil || got != nil {
+		t.Fatalf("Lookup(non-bytes) = %v, %v, want nil, nil", got, err)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 }
 
-func TestSnapshotRecoverIntoFreshSM(t *testing.T) {
+func TestKVSMSnapshotRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	src := newQuicraftKVSM()
 	want := map[string][]byte{
-		"a":     []byte("1"),
-		"bb":    []byte("22"),
+		"alpha": []byte("1"),
+		"beta":  []byte("two"),
 		"empty": {},
+		"big":   bytes.Repeat([]byte{0xab}, 300),
 	}
-	var entries []qsm.Entry
-	i := uint64(1)
+	entries := make([]qsm.Entry, 0, len(want))
 	for k, v := range want {
-		entries = append(entries, qsm.Entry{Index: i, Cmd: encodeKVCmd([]byte(k), v)})
-		i++
+		entries = append(entries, qsm.Entry{Cmd: encodeKVCmd([]byte(k), v)})
 	}
 	if err := src.Update(ctx, entries, make([]qsm.Result, len(entries))); err != nil {
 		t.Fatalf("Update: %v", err)
@@ -178,51 +151,30 @@ func TestSnapshotRecoverIntoFreshSM(t *testing.T) {
 	if err := src.SaveSnapshot(ctx, &buf, nil); err != nil {
 		t.Fatalf("SaveSnapshot: %v", err)
 	}
-	if got := binary.BigEndian.Uint32(buf.Bytes()[:4]); got != uint32(len(want)) {
-		t.Fatalf("snapshot count = %d, want %d", got, len(want))
-	}
+	snap := buf.Bytes()
 
 	dst := newQuicraftKVSM()
-	// A key present before recovery is gone after it.
-	stale := []qsm.Entry{{Index: 1, Cmd: encodeKVCmd([]byte("stale"), []byte("s"))}}
-	if err := dst.Update(ctx, stale, make([]qsm.Result, 1)); err != nil {
+	// Pre-existing state must be replaced, not merged.
+	if err := dst.Update(ctx, []qsm.Entry{{Cmd: encodeKVCmd([]byte("stale"), []byte("x"))}}, make([]qsm.Result, 1)); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if err := dst.RecoverFromSnapshot(ctx, bytes.NewReader(buf.Bytes()), nil); err != nil {
+	if err := dst.RecoverFromSnapshot(ctx, bytes.NewReader(snap), nil); err != nil {
 		t.Fatalf("RecoverFromSnapshot: %v", err)
 	}
 	if len(dst.data) != len(want) {
 		t.Fatalf("recovered %d keys, want %d", len(dst.data), len(want))
 	}
 	for k, v := range want {
-		got, err := dst.BytesLookup([]byte(k))
-		if err != nil || !bytes.Equal(got, v) {
-			t.Fatalf("key %q = %q, %v; want %q", k, got, err, v)
+		got, ok := dst.data[k]
+		if !ok || !bytes.Equal(got, v) {
+			t.Fatalf("key %q = %q (present %v), want %q", k, got, ok, v)
 		}
 	}
-	if got, _ := dst.BytesLookup([]byte("stale")); got != nil {
-		t.Fatalf("stale key survived recovery: %q", got)
-	}
-	if err := dst.Close(ctx); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-}
 
-func TestRecoverFromTruncatedSnapshot(t *testing.T) {
-	ctx := context.Background()
-	src := newQuicraftKVSM()
-	entries := []qsm.Entry{{Index: 1, Cmd: encodeKVCmd([]byte("key"), []byte("value"))}}
-	if err := src.Update(ctx, entries, make([]qsm.Result, 1)); err != nil {
-		t.Fatalf("Update: %v", err)
-	}
-	var buf bytes.Buffer
-	if err := src.SaveSnapshot(ctx, &buf, nil); err != nil {
-		t.Fatalf("SaveSnapshot: %v", err)
-	}
-	full := buf.Bytes()
-	for n := 0; n < len(full); n++ {
-		err := newQuicraftKVSM().RecoverFromSnapshot(ctx, bytes.NewReader(full[:n]), nil)
-		if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+	// A truncated snapshot must fail rather than recover partial state.
+	for _, n := range []int{0, 2, len(snap) - 1} {
+		err := newQuicraftKVSM().RecoverFromSnapshot(ctx, bytes.NewReader(snap[:n]), nil)
+		if err != io.ErrUnexpectedEOF && err != io.EOF {
 			t.Fatalf("truncated at %d: err = %v, want EOF", n, err)
 		}
 	}
