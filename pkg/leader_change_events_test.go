@@ -16,6 +16,7 @@ package quicraft
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -659,6 +660,11 @@ type fakeTransferCluster struct {
 	// misreport, when nonzero, is the replica ID Host 2's event recorder
 	// wrongly reports in every update.
 	misreport uint64
+	// refuse, when it has an entry for a request number, is the error that
+	// request returns instead of transferring. A refused request still
+	// applies winner when it has an entry: leadership moved before the
+	// request arrived.
+	refuse map[int]error
 }
 
 // replicaLeaders returns one leader reader per replica: each names leader
@@ -753,11 +759,17 @@ func (f *fakeTransferCluster) retry(t *testing.T, wait time.Duration) leaderTran
 			defer f.mu.Unlock()
 			f.requests++
 			f.sent = append(f.sent, fmt.Sprintf("%d->%d (leader %d term %d)", from, to, f.leader, f.term))
+			refusal, refused := f.refuse[f.requests]
 			if w, ok := f.winner[f.requests]; ok {
 				to = w
+			} else if refused {
+				return refusal
 			}
 			f.leader, f.term = to, f.term+1
 			f.seenLeader, f.seenTerm = f.leader, f.term
+			if refused {
+				return refusal
+			}
 			return nil
 		},
 		agree: f.agree,
@@ -986,4 +998,99 @@ func TestLeaderTransferRetry_PersistentDisagreementFailsWithinAttempts(t *testin
 	if el := time.Since(start); el > 50*wait {
 		t.Fatalf("took %v for %d bounded attempts", el, 3)
 	}
+}
+
+// A request refused with ErrNotLeader because leadership moved after the
+// replicas agreed is a superseded attempt: the retry re-reads the leader
+// and asks it, and the transfer lands.
+func TestLeaderTransferRetry_NotLeaderRefusalIsRetried(t *testing.T) {
+	const wait = 2 * time.Second
+	// Replica 3 won term 3 before the first request (1 -> 2) arrived, so
+	// replica 1 refuses it.
+	f := &fakeTransferCluster{
+		leader: 1, term: 2, seenLeader: 1, seenTerm: 2,
+		winner: map[int]uint64{1: 3},
+		refuse: map[int]error{1: fmt.Errorf("shard %d: %w", leaderEventsShard, ErrNotLeader)},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	from, fromTerm, target, newTerm, err := f.retry(t, wait).run(ctx, 1, 2)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("the retry spent the caller's context: %v", ctx.Err())
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if from != 3 || fromTerm != 3 || target != 1 || newTerm != 4 {
+		t.Fatalf("landed from %d term %d to %d term %d, want from 3 term 3 to 1 term 4", from, fromTerm, target, newTerm)
+	}
+	f.assertSent(t, "1->2 (leader 1 term 2)", "3->1 (leader 3 term 3)")
+	if f.begins != 2 {
+		t.Fatalf("begins = %d, want 2 (the refused attempt retried)", f.begins)
+	}
+	want := []string{"3@3"}
+	if fmt.Sprint(f.adoptions) != fmt.Sprint(want) {
+		t.Fatalf("adoptions %q, want %q", f.adoptions, want)
+	}
+}
+
+// A request refused with ErrNotLeader on every attempt exhausts the
+// attempts, and the error names the last refusal.
+func TestLeaderTransferRetry_NotLeaderOnEveryAttemptFailsWithinAttempts(t *testing.T) {
+	const wait = 2 * time.Second
+	refusal := fmt.Errorf("shard %d: %w", leaderEventsShard, ErrNotLeader)
+	f := &fakeTransferCluster{
+		leader: 1, term: 2, seenLeader: 1, seenTerm: 2,
+		refuse: map[int]error{1: refusal, 2: refusal, 3: refusal},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	start := time.Now()
+	_, _, _, _, err := f.retry(t, wait).run(ctx, 1, 2)
+	if err == nil {
+		t.Fatal("run succeeded although every request was refused")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("the attempts spent the caller's context: %v", ctx.Err())
+	}
+	if el := time.Since(start); el >= wait {
+		t.Fatalf("took %v, want well under one wait bound %v", el, wait)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "superseded or unagreed 3 times") || !strings.Contains(msg, ErrNotLeader.Error()) {
+		t.Fatalf("err = %q, want the exhausted attempts and the last refusal %q", msg, ErrNotLeader)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.requests != 3 || f.begins != 3 {
+		t.Fatalf("requests = %d, begins = %d, want 3 and 3 (one per attempt)", f.requests, f.begins)
+	}
+	f.assertSent(t, "1->2 (leader 1 term 2)", "1->2 (leader 1 term 2)", "1->2 (leader 1 term 2)")
+}
+
+// A request error other than ErrNotLeader fails the transfer on the
+// first attempt, with no retry.
+func TestLeaderTransferRetry_OtherRequestErrorFailsAtOnce(t *testing.T) {
+	const wait = 2 * time.Second
+	f := &fakeTransferCluster{
+		leader: 1, term: 2, seenLeader: 1, seenTerm: 2,
+		refuse: map[int]error{1: ErrClosed, 2: ErrClosed, 3: ErrClosed},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	_, _, _, _, err := f.retry(t, wait).run(ctx, 1, 2)
+	if !errors.Is(err, ErrClosed) {
+		t.Fatalf("err = %v, want %v", err, ErrClosed)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.requests != 1 || f.begins != 1 {
+		t.Fatalf("requests = %d, begins = %d, want 1 and 1 (no attempt after the error)", f.requests, f.begins)
+	}
+	f.assertSent(t, "1->2 (leader 1 term 2)")
 }
