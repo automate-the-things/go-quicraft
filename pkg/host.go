@@ -5541,6 +5541,13 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// configuration tail go to the sink the operator configured, not the
 	// process slog default.
 	peer.SetLogger(h.logger)
+	// The shard limit counts the entries the log store holds for this
+	// replica as well as the unapplied ones.
+	if rep, ok := h.logdb.(logdb.LogMemoryReporter); ok {
+		shardID, replicaID := cfg.ShardID, cfg.ReplicaID
+		peer.SetLogMemorySource(func() uint64 { return rep.LogMemory(shardID, replicaID) })
+	}
+	h.logShardLimitBelowTwoFrames(cfg)
 	// A recovered membership already switched past this build's window is
 	// a shard this build cannot rejoin; refuse it before it runs.
 	if err := peer.SetWireWindow(h.wire.Proto); err != nil {
@@ -6247,6 +6254,29 @@ func (h *Host) logRecoveryClamp(shardID, replicaID uint64, c raft.RecoveryClamp)
 			"recovered_commit", c.RecoveredCommit,
 			"last_index", c.LastIndex,
 			"snapshot_index", c.SnapshotIndex)
+	})
+}
+
+// shardLimitBelowTwoFramesMsg is the message logged when a shard's log
+// memory limit is below two maximum transport frames.
+const shardLimitBelowTwoFramesMsg = "shard log memory limit is below two maximum frames; one large entry fills the shard until a snapshot frees it"
+
+// logShardLimitBelowTwoFrames logs one line when a set shard limit is below
+// two maximum frames. Such a limit is valid: a shard whose counted bytes
+// are zero always admits one entry, however large, so it cannot wedge, but
+// it refuses most proposals until its log is compacted.
+func (h *Host) logShardLimitBelowTwoFrames(cfg config.Config) {
+	limit := cfg.MaxInMemLogSize
+	if limit == 0 || limit >= 2*uint64(transport.MaxFrameSize) {
+		return
+	}
+	logger := h.logger
+	supervise.LogContained(func() {
+		logger.Warn(shardLimitBelowTwoFramesMsg,
+			"shard", cfg.ShardID,
+			"replica", cfg.ReplicaID,
+			"limit", limit,
+			"two_frames", 2*uint64(transport.MaxFrameSize))
 	})
 }
 
@@ -7041,7 +7071,7 @@ func (h *Host) proposeEntry(ctx context.Context, ns *nodeState, shardID uint64, 
 		if shardRL := peer.RateLimiter(); shardRL != nil && shardRL.IsLimited() {
 			return nil, &BusyError{
 				ShardID:     shardID,
-				CurrentSize: shardRL.Get(),
+				CurrentSize: shardRL.HeldBytes(),
 				MaxSize:     shardRL.MaxSize(),
 			}
 		}
@@ -13099,11 +13129,8 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 		}
 	}
 
-	// Check global rate limiter.
-	if globalRL := h.engine.GlobalRateLimiter(); globalRL != nil && globalRL.RateLimited() {
-		return nil, ErrSystemBusy
-	}
-
+	// No log memory limit refuses a membership change: an operator must be
+	// able to remove a dead replica from a full shard or host.
 	engNode := h.engine.GetNode(shardID)
 	if engNode == nil || engNode.Peer() == nil {
 		return nil, ErrShardNotReady

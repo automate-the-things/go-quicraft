@@ -1,0 +1,175 @@
+// Copyright 2026 Jeremy Hahn
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package quicraft
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport"
+)
+
+// newLogMemoryHost builds a memory-store host with the given host limit
+// and logger.
+func newLogMemoryHost(t *testing.T, hostLimit uint64, logger *slog.Logger) *Host {
+	t.Helper()
+	cfg := testHostConfig(t)
+	cfg.MaxTotalInMemLogSize = hostLimit
+	opts := []HostOption{WithMemoryLogDB(), WithoutTransport(), WithoutEncryption()}
+	if logger != nil {
+		opts = append(opts, WithLogger(logger))
+	}
+	h, err := NewHost(cfg, opts...)
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	t.Cleanup(func() { h.Close() })
+	return h
+}
+
+// startLimitedShard starts a single-replica shard with the given shard
+// limit and waits for its leader.
+func startLimitedShard(t *testing.T, h *Host, shardID, shardLimit uint64) {
+	t.Helper()
+	cfg := testShardConfig(shardID, 1)
+	cfg.MaxInMemLogSize = shardLimit
+	members := map[uint64]string{1: "127.0.0.1:5000"}
+	if err := h.StartShard(members, false, testCreateFunc, cfg); err != nil {
+		t.Fatalf("StartShard(%d): %v", shardID, err)
+	}
+	waitForLeader(t, h, shardID)
+}
+
+// proposeUntilRefused proposes 4 KiB commands until one is refused and
+// returns that error. It fails the test when none is refused in time.
+func proposeUntilRefused(t *testing.T, h *Host, shardID uint64) error {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	cmd := make([]byte, 4096)
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, err := h.SyncPropose(ctx, shardID, cmd)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	t.Fatal("no proposal was refused before the deadline")
+	return nil
+}
+
+func TestPropose_RefusedWhenStoredLogIsFull(t *testing.T) {
+	t.Run("shard", func(t *testing.T) {
+		h := newLogMemoryHost(t, 0, nil)
+		const shardID = 71
+		startLimitedShard(t, h, shardID, 16*1024)
+		err := proposeUntilRefused(t, h, shardID)
+		var busy *BusyError
+		if !errors.As(err, &busy) {
+			t.Fatalf("refusal = %v, want *BusyError", err)
+		}
+		if busy.ShardID != shardID || busy.MaxSize != 16*1024 || busy.CurrentSize <= busy.MaxSize {
+			t.Fatalf("BusyError = %+v, want shard %d, max 16 KiB, current above it", busy, shardID)
+		}
+	})
+	t.Run("host", func(t *testing.T) {
+		h := newLogMemoryHost(t, 16*1024, nil)
+		const shardID = 72
+		startLimitedShard(t, h, shardID, 0)
+		if err := proposeUntilRefused(t, h, shardID); !errors.Is(err, ErrSystemBusy) {
+			t.Fatalf("refusal = %v, want ErrSystemBusy", err)
+		}
+	})
+}
+
+func TestConfigChange_AdmittedWhenFull(t *testing.T) {
+	h := newLogMemoryHost(t, 1, nil)
+	const shardID = 73
+	startLimitedShard(t, h, shardID, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := h.SyncPropose(ctx, shardID, []byte("x")); !errors.Is(err, ErrSystemBusy) {
+		t.Fatalf("Propose on a full host = %v, want ErrSystemBusy", err)
+	}
+	if err := h.SyncRequestAddObserver(ctx, shardID, 2, "127.0.0.1:5002", 0); err != nil {
+		t.Fatalf("add replica on a full host: %v", err)
+	}
+	if err := h.SyncRequestRemoveNode(ctx, shardID, 2, 0); err != nil {
+		t.Fatalf("remove replica on a full host: %v", err)
+	}
+}
+
+// lockedBuffer is a bytes.Buffer safe for a concurrent slog handler.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) lines() [][]byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return bytes.Split(bytes.TrimSpace(b.buf.Bytes()), []byte("\n"))
+}
+
+func TestShardLimit_LogsBelowTwoFrames(t *testing.T) {
+	out := &lockedBuffer{}
+	logger := slog.New(slog.NewJSONHandler(out, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	h := newLogMemoryHost(t, 0, logger)
+	twoFrames := uint64(2 * transport.MaxFrameSize)
+	limits := map[uint64]uint64{
+		81: 1 << 20,
+		82: twoFrames,
+		83: 0,
+		84: config.NoLimit,
+	}
+	for shardID, limit := range limits {
+		startLimitedShard(t, h, shardID, limit)
+	}
+	counts := make(map[uint64]int)
+	for _, line := range out.lines() {
+		var rec struct {
+			Msg       string `json:"msg"`
+			ShardID   uint64 `json:"shard"`
+			ReplicaID uint64 `json:"replica"`
+			Limit     uint64 `json:"limit"`
+		}
+		if json.Unmarshal(line, &rec) != nil || rec.Msg != shardLimitBelowTwoFramesMsg {
+			continue
+		}
+		if rec.ReplicaID != 1 || rec.Limit != limits[rec.ShardID] {
+			t.Fatalf("log line = %s, want replica 1 and limit %d", line, limits[rec.ShardID])
+		}
+		counts[rec.ShardID]++
+	}
+	want := map[uint64]int{81: 1}
+	for shardID := range limits {
+		if counts[shardID] != want[shardID] {
+			t.Fatalf("shard %d (limit %d): %d log lines, want %d", shardID, limits[shardID], counts[shardID], want[shardID])
+		}
+	}
+}

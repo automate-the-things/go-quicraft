@@ -2724,6 +2724,16 @@ func (p *Peer) RateLimiter() *server.InMemRateLimiter {
 	return p.r.rl
 }
 
+// SetLogMemorySource sets the function that reports the bytes the log
+// store holds for this replica. The shard limiter counts them with its
+// unapplied entries. No-op when the shard has no limit. Call before the
+// peer runs; fn must be cheap and safe for concurrent use.
+func (p *Peer) SetLogMemorySource(fn func() uint64) {
+	if p.r.rl != nil {
+		p.r.rl.SetStoredSource(fn)
+	}
+}
+
 // AppliedToTerm returns the term of the last applied entry tracked by the
 // in-memory log. This is reliable even after compaction because it is
 // cached in inMemory.appliedToTerm and never requires a LogDB lookup.
