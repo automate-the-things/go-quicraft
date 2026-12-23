@@ -20,8 +20,10 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
+	"github.com/jeremyhahn/go-quicraft/test/proposer"
 )
 
 // TestHostAPI_SyncRead_ThreeNode writes via leader then reads back with
@@ -264,17 +266,42 @@ func TestHostAPI_ProposeToFollower_Forwarded(t *testing.T) {
 	trackers := cluster.startShard(1)
 	cluster.waitForClusterLeader(1, leaderElectionTimeout)
 
-	// Wait for a follower that knows the leader so it can forward proposals.
-	followerIdx := cluster.waitForFollower(1, leaderElectionTimeout)
+	// Leadership can move under a proposal on a loaded machine: the proposal
+	// is then rejected with ErrNotLeader, or commits without proving where it
+	// went. Only an attempt under one leader and term counts. The command is
+	// an idempotent put, so a second attempt is safe.
+	var lastErr error
+	forwarded := false
+	for deadline := time.Now().Add(defaultTimeout); !forwarded; {
+		if time.Now().After(deadline) {
+			t.Fatalf("no proposal was forwarded under one leader within %v (last error: %v)", defaultTimeout, lastErr)
+		}
+		// A follower that knows the leader, so it can forward proposals.
+		follower := cluster.hosts[cluster.waitForFollower(1, leaderElectionTimeout)]
+		before, err := follower.ShardInfo(1)
+		if err != nil {
+			t.Fatalf("ShardInfo on the follower: %v", err)
+		}
+		if before.IsLeader || before.LeaderID == 0 {
+			continue
+		}
 
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
-	defer cancel()
-
-	// Propose via follower — this should succeed via leader forwarding.
-	//quicraft:direct-propose the FOLLOWER is the subject: this asserts leader forwarding
-	_, err := cluster.hosts[followerIdx].SyncPropose(ctx, 1, encodeKVPut("fwd-key", "fwd-val"))
-	if err != nil {
-		t.Fatalf("SyncPropose via follower failed: %v", err)
+		// Propose via follower — this should succeed via leader forwarding.
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		//quicraft:direct-propose the FOLLOWER is the subject: this asserts leader forwarding
+		_, err = follower.SyncPropose(ctx, 1, encodeKVPut("fwd-key", "fwd-val"))
+		cancel()
+		after, infoErr := follower.ShardInfo(1)
+		if infoErr != nil {
+			t.Fatalf("ShardInfo on the follower: %v", infoErr)
+		}
+		steady := after.LeaderID == before.LeaderID && after.Term == before.Term
+		if err != nil && !proposer.IsNotLeaderRejection(err) {
+			t.Fatalf("SyncPropose via follower failed under leader %d of term %d: %v",
+				before.LeaderID, before.Term, err)
+		}
+		lastErr = err
+		forwarded = err == nil && steady
 	}
 
 	// Verify the value was committed and replicated.
