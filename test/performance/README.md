@@ -41,7 +41,7 @@ you the log tail, not the run.
 ```bash
 # Knobs
 make perf-remote PERF_HOST=user@host PERF_PROFILE=<profile> \
-     BENCHTIME=30s PERF_TIMEOUT=7200s PERF_SYSTEMS=quicraft,dragonboat
+     BENCHTIME=30s PERF_TIMEOUT=7200s PERF_SYSTEMS="quicraft dragonboat"
 
 # Reattach to a run already in flight
 make perf-remote-status PERF_HOST=user@host PERF_PROFILE=<profile>
@@ -125,7 +125,7 @@ results, so a partial comparison is never published as a whole one. Narrow it
 explicitly when a gap is intended:
 
 ```bash
-make perf-generate PERF_PROFILE=<profile> PERF_SYSTEMS=quicraft,dragonboat,openraft
+make perf-generate PERF_PROFILE=<profile> PERF_SYSTEMS="quicraft dragonboat openraft"
 ```
 
 ## Where the analysis lives
