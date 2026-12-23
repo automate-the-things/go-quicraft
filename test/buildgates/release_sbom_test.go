@@ -28,9 +28,12 @@ import (
 
 func TestReleaseSBOMAssets(t *testing.T) {
 	var workflow struct {
+		Env  map[string]string `yaml:"env"`
 		Jobs map[string]struct {
-			Environment string    `yaml:"environment"`
-			Needs       yaml.Node `yaml:"needs"`
+			Environment string            `yaml:"environment"`
+			Permissions map[string]string `yaml:"permissions"`
+			Env         map[string]string `yaml:"env"`
+			Needs       yaml.Node         `yaml:"needs"`
 			Steps       []struct {
 				Name string            `yaml:"name"`
 				Env  map[string]string `yaml:"env"`
@@ -42,10 +45,17 @@ func TestReleaseSBOMAssets(t *testing.T) {
 	if err := yaml.Unmarshal([]byte(readFile(t, filepath.Join(repoRoot, ".github/workflows/release.yml"))), &workflow); err != nil {
 		t.Fatal(err)
 	}
+	if _, ok := workflow.Env["RELEASE_SIGNING_KEY"]; ok {
+		t.Fatal("release signing secret exposed at workflow scope")
+	}
 	build := workflow.Jobs["release-build"]
 	publisher := workflow.Jobs["release"]
 	if publisher.Environment != "release" || build.Environment != "" {
 		t.Fatal("signing and publication require an isolated release environment")
+	}
+	if !reflect.DeepEqual(build.Permissions, map[string]string{"contents": "read"}) ||
+		!reflect.DeepEqual(publisher.Permissions, map[string]string{"contents": "write", "packages": "write"}) {
+		t.Fatal("unsigned build and protected publisher must have only their required permissions")
 	}
 	var publishNeeds []string
 	if err := publisher.Needs.Decode(&publishNeeds); err != nil || !slices.Contains(publishNeeds, "release-build") {
@@ -61,6 +71,9 @@ func TestReleaseSBOMAssets(t *testing.T) {
 		t.Fatal("unsigned build does not invoke the SBOM builder")
 	}
 	for jobName, job := range workflow.Jobs {
+		if _, ok := job.Env["RELEASE_SIGNING_KEY"]; ok {
+			t.Fatalf("release signing secret exposed at job scope in %s", jobName)
+		}
 		for _, step := range job.Steps {
 			if _, ok := step.Env["RELEASE_SIGNING_KEY"]; ok && (jobName != "release" || step.Name != "Sign and verify release SBOMs") {
 				t.Fatalf("release signing secret exposed in %s/%s", jobName, step.Name)
@@ -77,10 +90,34 @@ func TestReleaseSBOMAssets(t *testing.T) {
 			if !strings.Contains(step.Run, "release-sbom.py sign") {
 				t.Fatal("signing does not invoke the SBOM signer")
 			}
-		case "Push release images":
-			push = i
-		case "Refuse a tag that moved after validation":
-			guard = i
+			for key, want := range map[string]string{
+				"RELEASE_SIGNING_KEY":          "$" + "{{ secrets.RELEASE_SIGNING_KEY }}",
+				"RELEASE_SBOM_ALLOWED_SIGNERS": "$" + "{{ vars.RELEASE_SBOM_ALLOWED_SIGNERS }}",
+				"RELEASE_ALLOWED_SIGNERS":      "$" + "{{ vars.RELEASE_ALLOWED_SIGNERS }}",
+			} {
+				if step.Env[key] != want {
+					t.Fatalf("signing step lacks release environment setting %s", key)
+				}
+			}
+		case "Push release images", "Refuse a tag that moved after validation":
+			if step.Name == "Push release images" {
+				push = i
+			} else {
+				guard = i
+			}
+			for key, want := range map[string]string{
+				"GH_TOKEN":         "$" + "{{ secrets.GITHUB_TOKEN }}",
+				"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "credential.helper",
+				"GIT_CONFIG_KEY_1": "credential.helper", "GIT_CONFIG_VALUE_1": "!gh auth git-credential",
+				"GIT_TERMINAL_PROMPT": "0",
+			} {
+				if step.Env[key] != want {
+					t.Fatalf("%s: missing authenticated remote tag lookup setting %s", step.Name, key)
+				}
+			}
+			if value, ok := step.Env["GIT_CONFIG_VALUE_0"]; !ok || value != "" {
+				t.Fatal("remote tag lookup must reset inherited credential helpers")
+			}
 		case "Create GitHub Release":
 			publish = i
 			files := step.With["files"]
@@ -191,6 +228,7 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(testOnly, "fixture_test.go"), "package testonly\n", 0o644)
 	key, pub := newSigningKey(t)
+	writeFile(t, filepath.Join(root, ".release-allowed-signers"), "fixture@example.test "+pub+"\n", 0o644)
 	allowedSigners := "go-quicraft-release " + pub + "\n"
 	run("git", "init", "-q")
 	run("git", "add", ".")
@@ -311,7 +349,15 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 	if err := sign(key, ""); err == nil {
 		t.Fatal("missing public release verifier accepted")
 	}
-	otherKey, _ := newSigningKey(t)
+	otherKey, otherPub := newSigningKey(t)
+	t.Setenv("RELEASE_ALLOWED_SIGNERS", "unrelated@example.test "+otherPub)
+	if err := sign(otherKey, "go-quicraft-release "+otherPub); err == nil {
+		t.Fatal("unrelated private key and matching verifier bypassed the release trust anchor")
+	}
+	twoSigners := allowedSigners + "go-quicraft-release " + otherPub
+	if err := sign(key, twoSigners); err == nil {
+		t.Fatal("published verifier accepted an additional untrusted key")
+	}
 	if err := sign(otherKey, allowedSigners); err == nil {
 		t.Fatal("untrusted release key signed SBOMs")
 	}
@@ -348,6 +394,34 @@ func TestReleaseSBOMBuildAndSign(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%s: signature verification: %v\n%s", dir, err, out)
 		}
+	}
+
+	// A public export omits the tracked Git trust anchor. Its independently
+	// configured canonical release verifier is required.
+	run("git", "rm", ".release-allowed-signers")
+	run("git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "public export")
+	for _, dir := range dirs {
+		name := "root"
+		if dir != "." {
+			name = strings.ReplaceAll(dir, "/", "-")
+		}
+		if err := os.Remove(filepath.Join(output, name+".cdx.json.sig")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(filepath.Join(output, "sbom-allowed-signers")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RELEASE_ALLOWED_SIGNERS", "")
+	if err := sign(key, allowedSigners); err == nil {
+		t.Fatal("public export accepted signing without a canonical release verifier")
+	}
+	t.Setenv("RELEASE_ALLOWED_SIGNERS", "fixture@example.test "+pub)
+	if err := sign(otherKey, "go-quicraft-release "+otherPub); err == nil {
+		t.Fatal("public export accepted an unrelated release key")
+	}
+	if err := sign(key, allowedSigners); err != nil {
+		t.Fatalf("public export refused canonical release key: %v", err)
 	}
 
 	// A failure in the actual module build must stop generation.
@@ -559,6 +633,7 @@ func TestReleaseSBOMImagePushGuard(t *testing.T) {
 		{"wrong-head", 0},
 		{"missing-tag", 0},
 		{"missing-approved", 0},
+		{"missing-token", 0},
 		{"login-error", 0},
 		{"tag-error", 0},
 		{"push-error", 1},
@@ -607,7 +682,7 @@ esac
 			cmd.Dir = root
 			cmd.Env = append(os.Environ(), "PATH="+root+":"+os.Getenv("PATH"),
 				"TAG=v1.2.3-alpha", "APPROVED="+strings.Repeat("a", 40), "OTHER="+strings.Repeat("b", 40),
-				"GHCR_TOKEN=fixture", "GITHUB_ACTOR=fixture", "IMAGE_NAMESPACE=ghcr.io/Example/Quicraft",
+				"GHCR_TOKEN=fixture", "GH_TOKEN=fixture", "GITHUB_ACTOR=fixture", "IMAGE_NAMESPACE=ghcr.io/Example/Quicraft",
 				"TOOLCHAIN_IMAGE_ID="+image, "IT_IMAGE_ID=sha256:"+strings.Repeat("2", 64),
 				"MODE="+tc.name, "TRACE="+trace)
 			switch tc.name {
@@ -615,6 +690,8 @@ esac
 				cmd.Env = append(cmd.Env, "TAG=")
 			case "missing-approved":
 				cmd.Env = append(cmd.Env, "APPROVED=")
+			case "missing-token":
+				cmd.Env = append(cmd.Env, "GH_TOKEN=")
 			}
 			out, err := cmd.CombinedOutput()
 			if (err == nil) != (tc.name == "success") {
@@ -637,6 +714,43 @@ esac
 				if string(pushed) != want {
 					t.Fatalf("pushed %q, want %q", pushed, want)
 				}
+			}
+		})
+	}
+}
+
+func TestReleaseSBOMFinalTagGuard(t *testing.T) {
+	step := releaseWorkflowStep(t, "release", "Refuse a tag that moved after validation")
+	for _, mode := range []string{"success", "no-token", "auth-failure", "moved", "missing", "ambiguous"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, filepath.Join(root, "git"), `#!/bin/bash
+set -eu
+[ "$1" = ls-remote ] && [ "$2" = --tags ] && [ "$3" = origin ] || exit 2
+[ "$GH_TOKEN" = fixture ] || exit 2
+case "$MODE" in
+  auth-failure) exit 1 ;;
+  missing) exit 0 ;;
+  moved) printf '%s\trefs/tags/%s\n' "$OTHER" "$TAG" ;;
+  ambiguous) printf '%s\trefs/tags/%s\n' "$APPROVED" "$TAG" "$OTHER" "$TAG" ;;
+  *) printf '%s\trefs/tags/%s\n' "$APPROVED" "$TAG" ;;
+esac
+`, 0o755)
+			token := "fixture"
+			if mode == "no-token" {
+				token = ""
+			}
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", step)
+			cmd.Dir = root
+			cmd.Env = append(os.Environ(), "PATH="+root+":"+os.Getenv("PATH"),
+				"TAG=v1.2.3-alpha", "APPROVED="+strings.Repeat("a", 40), "OTHER="+strings.Repeat("b", 40),
+				"GH_TOKEN="+token, "MODE="+mode)
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != (mode == "success") {
+				t.Fatalf("final tag guard result = %v, output: %s", err, out)
+			}
+			if mode == "no-token" && !strings.Contains(string(out), "missing GitHub token") {
+				t.Fatalf("missing token did not stop the remote lookup: %s", out)
 			}
 		})
 	}
