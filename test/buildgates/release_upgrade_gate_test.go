@@ -12,8 +12,8 @@ import (
 )
 
 // TestReleaseUpgradeGateRunsBeforeReleaseBody pins the order of make
-// release-candidate's recipe (#1512): the wire gate, then the two-build
-// upgrade test, then release-body, which is the first step that writes
+// release-candidate's recipe (#1512): release-preflight (#1465), the wire
+// gate, then the two-build upgrade test, then release-body, which is the first step that writes
 // VERSION or pushes anything. The gate picks its source with
 // test/upgrade/previous-candidate.sh and runs make test-upgrade.
 func TestReleaseUpgradeGateRunsBeforeReleaseBody(t *testing.T) {
@@ -27,9 +27,9 @@ func TestReleaseUpgradeGateRunsBeforeReleaseBody(t *testing.T) {
 	for _, line := range strings.Split(strings.TrimRight(recipe[1], "\n"), "\n") {
 		steps = append(steps, strings.TrimSpace(line))
 	}
-	want := []string{"$(release-wire-gate)", "$(release-upgrade-gate)", "$(release-body)"}
+	want := []string{"$(release-preflight)", "$(release-wire-gate)", "$(release-upgrade-gate)", "$(release-body)"}
 	if strings.Join(steps, " ") != strings.Join(want, " ") {
-		t.Errorf("release-candidate runs %q, want %q: the upgrade test must run after the wire gate and before release-body writes anything", steps, want)
+		t.Errorf("release-candidate runs %q, want %q: the checks of the version, the branch, the tree and main come first (#1465), and the upgrade test runs after the wire gate and before release-body writes anything", steps, want)
 	}
 
 	def := regexp.MustCompile(`(?m)^release-upgrade-gate = (?:.*\\\n)*.*\n`).FindString(mk)
@@ -50,7 +50,7 @@ func TestReleaseUpgradeGateRunsBeforeReleaseBody(t *testing.T) {
 // upgrades from (a lightweight tag, a tag signed by a key the allowed-signers
 // file does not list, a signed tag object pushed under another candidate's
 // name), and when main moves to a commit the gate did not test while the
-// upgrade test runs (another terminal pulls the remote's main). Each refuses
+// upgrade test runs (another terminal commits on it). Each refuses
 // with VERSION and the release remote unchanged; an unauthenticated candidate
 // is never built or run.
 func TestReleaseUpgradeGateFailureStopsTheCandidate(t *testing.T) {
@@ -63,8 +63,8 @@ func TestReleaseUpgradeGateFailureStopsTheCandidate(t *testing.T) {
 		name string
 		want string
 		prep func(f *releaseFixture)
-		// after runs once main is on the remote, before the release.
-		after func(f *releaseFixture)
+		// movesHead is set when the upgrade test moves HEAD on purpose.
+		movesHead bool
 	}{
 		{"no earlier tag at another commit", "could not choose the release to upgrade from", func(f *releaseFixture) {
 			// The only candidate is at HEAD, the commit being released. The
@@ -73,50 +73,45 @@ func TestReleaseUpgradeGateFailureStopsTheCandidate(t *testing.T) {
 				f.git("push", "-q", fixtureRemote, "HEAD~1:refs/tags/"+decoy)
 			}
 			f.pushWireBaseline(upgradeFromRC)
-		}, nil},
+		}, false},
 		{"upgrade test fails", "the upgrade test from " + upgradeFromRC + " failed", func(f *releaseFixture) {
 			f.pushUpgradeBaseline()
 			writeFile(t, filepath.Join(f.dir, "test/upgrade/fixture_test.go"),
 				"package upgrade\n\nimport \"testing\"\n\nfunc TestFixture(t *testing.T) { t.Fatal(\"fixture upgrade failure\") }\n", 0o644)
 			f.git("add", ".")
 			f.git("commit", "-qm", "an upgrade that fails")
-		}, nil},
+		}, false},
 		{"lightweight previous candidate", unauthenticated, func(f *releaseFixture) {
 			f.pushWireBaseline(upgradeFromRC)
 			f.git("commit", "-q", "--allow-empty", "-m", "the candidate")
-		}, nil},
+		}, false},
 		{"previous candidate signed by an unlisted key", unauthenticated, func(f *releaseFixture) {
 			f.git("-c", "user.signingkey="+strangerKey, "tag", "-s", "-m", upgradeFromRC, upgradeFromRC)
 			f.git("push", "-q", fixtureRemote, "refs/tags/"+upgradeFromRC)
 			f.git("tag", "-d", upgradeFromRC)
 			f.git("commit", "-q", "--allow-empty", "-m", "the candidate")
-		}, nil},
+		}, false},
 		{"signed tag pushed under another candidate's name", unauthenticated, func(f *releaseFixture) {
 			const older = "v1.9.3-rc.1"
 			f.git("tag", "-s", "-m", older, older)
 			f.git("push", "-q", fixtureRemote, "refs/tags/"+older+":refs/tags/"+upgradeFromRC)
 			f.git("tag", "-d", older)
 			f.git("commit", "-q", "--allow-empty", "-m", "the candidate")
-		}, nil},
+		}, false},
 		{"main moves during the upgrade test", "not the commit the upgrade gate tested", func(f *releaseFixture) {
 			f.pushUpgradeBaseline()
-			// Another terminal brings the local main up to the remote's
-			// while the upgrade test runs.
+			// Another terminal commits on the local main while the upgrade
+			// test runs. release-preflight has already checked main against
+			// the remote's, so only the gate's own recheck can see it.
 			writeFile(t, filepath.Join(f.dir, "test/upgrade/fixture_test.go"),
 				"package upgrade\n\nimport (\n\t\"os/exec\"\n\t\"testing\"\n)\n\n"+
 					"func TestFixture(t *testing.T) {\n"+
-					"\tfor _, args := range [][]string{{\"fetch\", \"-q\", \"--no-tags\", \""+fixtureRemote+"\", \"main\"}, {\"merge\", \"-q\", \"--ff-only\", \"FETCH_HEAD\"}} {\n"+
-					"\t\tif out, err := exec.Command(\"git\", append([]string{\"-C\", "+strconv.Quote(f.dir)+"}, args...)...).CombinedOutput(); err != nil {\n"+
-					"\t\t\tt.Fatalf(\"git %v: %v\\n%s\", args, err, out)\n\t\t}\n\t}\n}\n", 0o644)
+					"\targs := []string{\"-C\", "+strconv.Quote(f.dir)+", \"-c\", \"commit.gpgsign=false\", \"-c\", \"user.name=t\", \"-c\", \"user.email=t@t\", \"commit\", \"-q\", \"--allow-empty\", \"-m\", \"committed after the gate started\"}\n"+
+					"\tif out, err := exec.Command(\"git\", args...).CombinedOutput(); err != nil {\n"+
+					"\t\tt.Fatalf(\"git %v: %v\\n%s\", args, err, out)\n\t}\n}\n", 0o644)
 			f.git("add", ".")
 			f.git("commit", "-qm", "the tested commit")
-		}, func(f *releaseFixture) {
-			// The remote's main moves one commit past the tested one,
-			// which the local main is left at.
-			f.git("commit", "-q", "--allow-empty", "-m", "landed after the gate started")
-			f.pushMain()
-			f.git("reset", "-q", "--hard", "HEAD~1")
-		}},
+		}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newReleaseFixture(t, true)
@@ -127,9 +122,6 @@ func TestReleaseUpgradeGateFailureStopsTheCandidate(t *testing.T) {
 			f.git("commit", "-qm", "changelog for the candidate")
 			tc.prep(f)
 			f.pushMain()
-			if tc.after != nil {
-				tc.after(f)
-			}
 			pushed := f.remoteRefs()
 			before := f.version()
 			head := f.git("rev-parse", "HEAD")
@@ -151,7 +143,7 @@ func TestReleaseUpgradeGateFailureStopsTheCandidate(t *testing.T) {
 				t.Errorf("VERSION = %q after a refused candidate, want %q", got, before)
 			}
 			// The moving-main case's other terminal moves HEAD on purpose.
-			if got := f.git("rev-parse", "HEAD"); tc.after == nil && got != head {
+			if got := f.git("rev-parse", "HEAD"); !tc.movesHead && got != head {
 				t.Errorf("a refused candidate moved HEAD: %s -> %s", strings.TrimSpace(head), strings.TrimSpace(got))
 			}
 			if refs := f.remoteRefs(); refs != pushed {
