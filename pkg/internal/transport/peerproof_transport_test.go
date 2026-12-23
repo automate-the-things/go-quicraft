@@ -920,7 +920,7 @@ func TestEarlyData_ResumingNodeSendsNone(t *testing.T) {
 		t.Helper()
 		pollUntil(t, peerProofTestDeadline, 20*time.Millisecond, what, func() bool {
 			a.replicate(1, 2)
-			return int64(b.h.batchCount.Load()) > after
+			return b.h.batchCount.Load() > after
 		})
 	}
 	delivered(0, "no message reached the peer over the first connection")
@@ -932,7 +932,7 @@ func TestEarlyData_ResumingNodeSendsNone(t *testing.T) {
 	if !a.tr.CloseTarget(target) {
 		t.Fatal("CloseTarget found no connection to close")
 	}
-	before := int64(b.h.batchCount.Load())
+	before := b.h.batchCount.Load()
 	delivered(before, "no message reached the peer over the resumed connection")
 	a.tr.connMu.Lock()
 	conn := a.tr.conns[target]
