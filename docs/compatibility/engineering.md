@@ -476,7 +476,7 @@ the owning package's `testdata/golden/`.
 | peer-proof frame | `transport.writePeerProofFrame` | `transport.readPeerProofFrame` | `pkg/internal/transport/testdata/golden/peer_proof_frame.bin` |
 | snapshot stream header | `(*SnapshotHeader).MarshalTo` | `(*SnapshotHeader).UnmarshalFrom` | `pkg/internal/transport/testdata/golden/snapshot-header.bin` |
 | `WALFORMAT` marker | `writeWALFormat` | `readWALFormat` | `pkg/logdb/waldb/testdata/golden/walformat.bin` |
-| WAL log hold record (`0x0f`) | `(*walShard).writeLogHold` | `(*walShard).replayLogHold` | `pkg/logdb/waldb/testdata/golden/log_hold.golden` |
+| WAL log hold record (`0x0f`) | `(*walShard).writeLogHold` | `(*walShard).replayLogHold` | `pkg/logdb/waldb/testdata/golden/record-log-hold.bin` |
 | WAL chunk framing | `encodeRecord` | `decodeRecord` | `pkg/logdb/waldb/testdata/golden/chunk.bin` |
 | WAL entries record (`0x0b`) | `(*walShard).writeEntries` | `(*walShard).replayEntries` | `pkg/logdb/waldb/testdata/golden/record-entries.bin` |
 | WAL state record (`0x0d`) | `(*walShard).writeState` | `(*walShard).replayState` | `pkg/logdb/waldb/testdata/golden/record-state.bin` |
