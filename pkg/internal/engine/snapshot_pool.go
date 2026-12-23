@@ -162,6 +162,12 @@ type snapshotRequest struct {
 	// maybeSnapshotByBytes). Its outcome sets or clears the shard's retry
 	// backoff (noteByteSnapshotOutcome).
 	byteTriggered bool
+	// hostTriggered marks a byte-triggered save asked for because the host's
+	// stored bytes passed half its limit (maybeSnapshotForHost). Its
+	// compaction keeps no more than the host needs freed
+	// (byteRetentionBudget), and it succeeds only when the host is below
+	// that trigger again (byteGoalMet).
+	hostTriggered bool
 }
 
 // snapshotResult is the outcome of a snapshot operation, sent on a test's
@@ -711,16 +717,28 @@ func (p *snapshotPool) settlePanickedRequest(req snapshotRequest, value any, pro
 	// Clear in-flight and the node's snapshotting flag so the next request
 	// for this shard can be accepted — unless they were already released, in
 	// which case they may now belong to the next request.
-	if !released {
-		p.releaseInFlight(req)
-		req.node.snapshotting.Store(false)
-	}
 	// The panic is the cause the rejection reports.
 	var cause error = &SnapshotSavePanicError{
 		ShardID:   req.shardID,
 		ReplicaID: req.replicaID,
 		Value:     value,
 		Stack:     stack,
+	}
+	if !released {
+		// A byte-triggered save records its outcome before its slots are
+		// released, as on the normal path, so the next tick that finds them
+		// free also finds the backoff: a save that panics every time cannot
+		// take a snapshot worker on every tick. One that completed before a
+		// later callback panicked is judged by its own result.
+		if req.byteTriggered && req.save {
+			outcome := cause
+			if completed {
+				outcome = progress.err
+			}
+			p.noteByteSnapshotOutcome(req, outcome)
+		}
+		p.releaseInFlight(req)
+		req.node.snapshotting.Store(false)
 	}
 	// A recovery the panic stopped before the restore is settled like one
 	// rejected with an error (settleRejectedRecovery): re-driven, or, once the
@@ -1181,6 +1199,14 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 					"snapshot_index", snapshotIndex,
 					"recorded_index", rec.Index,
 				)
+				// A byte-triggered save is asked for the log it frees, not
+				// for a newer snapshot: compact against the recorded one,
+				// which covers snapshotIndex (rec.Index >= snapshotIndex). It
+				// retries a removal that failed after that snapshot was
+				// made, with nothing applied since.
+				if req.byteTriggered {
+					return 0, p.compactAgainstRecorded(req, node, snapshotIndex), nil
+				}
 				return 0, LogCompaction{}, nil
 			case rec.Index != snapshotIndex:
 				// The artifact is gone, but a save at THIS index resolves to a
@@ -1979,77 +2005,12 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 	// Update the node's last snapshot index.
 	node.lastSnapshotIndex.Store(snapshotIndex)
 
-	// Log compaction: remove log entries covered by the snapshot, keeping
-	// CompactionOverhead entries for follower catch-up, or fewer when they
-	// would hold more than the shard's byte bound (compactionOverheadByBytes).
-	// When the request carries an override, use it instead of the
-	// shard-level config value.
-	if p.logdb != nil {
-		overhead := p.compactionOverheadByBytes(req, node.Config())
-		if req.overrideCompaction {
-			overhead = req.compactionOverhead
-		}
-		if snapshotIndex > overhead {
-			compactIndex := snapshotIndex - overhead
-			// Advance the LogReader's compaction marker BEFORE the LogDB
-			// removal. LogReader.Compact resolves the term at compactIndex,
-			// which stops being readable once RemoveEntriesTo has run — the
-			// reverse order fails with ErrCompacted and silently leaves
-			// markerIndex stale, so raft keeps probing for entries the
-			// LogDB has already discarded.
-			// advanced records whether THIS save moved the marker. Only then did
-			// it compact anything: ErrCompacted means an earlier snapshot, a
-			// received one or an import already took the marker past
-			// compactIndex, and a nil reader cannot say either way, so neither
-			// is reported to OnLogCompacted.
-			advanced := false
-			if lr := node.LogReader(); lr != nil {
-				moved, lrErr := lr.CompactTo(compactIndex)
-				advanced = lrErr == nil && moved
-				if lrErr != nil && !errors.Is(lrErr, logdb.ErrCompacted) {
-					slog.Warn("log reader compaction failed, skipping LogDB removal",
-						"shard_id", req.shardID,
-						"replica_id", req.replicaID,
-						"compact_index", compactIndex,
-						"error", lrErr,
-					)
-					// The marker did NOT advance. Removing the entries anyway
-					// produces exactly the stale-markerIndex state the ordering
-					// five lines above exists to prevent: raft keeps probing for
-					// entries the LogDB has discarded. Compaction is discretionary
-					// — the snapshot is durable, recorded and published — so skip
-					// the whole removal and let the next snapshot retry against a
-					// marker it can advance. ErrCompacted is not an error here: it
-					// means the marker is already at or past compactIndex.
-					return snapshotIndex, compaction, nil
-				}
-			}
-			p.carryBootstrapForward(req.shardID, req.replicaID)
-			removeErr := p.logdb.RemoveEntriesTo(req.shardID, req.replicaID, compactIndex)
-			if removeErr != nil {
-				slog.Warn("log compaction remove failed",
-					"shard_id", req.shardID,
-					"replica_id", req.replicaID,
-					"compact_index", compactIndex,
-					"error", removeErr,
-				)
-			}
-			compactErr := p.logdb.Compact(req.shardID, req.replicaID)
-			if compactErr != nil {
-				slog.Warn("log compaction failed",
-					"shard_id", req.shardID,
-					"replica_id", req.replicaID,
-					"error", compactErr,
-				)
-			}
-			if advanced {
-				compaction = LogCompaction{
-					Index:  compactIndex,
-					Reader: true,
-					LogDB:  removeErr == nil && compactErr == nil,
-				}
-			}
-		}
+	// Log compaction (compactCoveredLog). A reader marker that could not be
+	// advanced skips the removal; the next snapshot retries it.
+	if c, ok := p.compactCoveredLog(req, node, snapshotIndex); ok {
+		compaction = c
+	} else {
+		return snapshotIndex, compaction, nil
 	}
 
 	// Purge old barrier epoch DEKs after compaction and GC. This ensures
@@ -2075,6 +2036,104 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 // quiescent shard keeps re-saving at the same index, so refusing it would
 // block that shard's snapshots for good, and GC never reclaims the newest
 // directory. A record that cannot be read fails the publish closed.
+// compactCoveredLog removes the log entries the durable snapshot at
+// snapshotIndex covers, keeping CompactionOverhead entries for follower
+// catch-up, or fewer when they would hold more bytes than the byte bound
+// allows (compactionOverheadByBytes). When the request carries an override,
+// it is used instead of the shard-level config value. snapshotIndex must be
+// covered by a durable snapshot: it never compacts past it. The caller holds
+// the node's write lease. It reports what was compacted, and false when the
+// log reader's marker could not be advanced, so nothing was removed.
+//
+// It runs after a save publishes its snapshot, and again for a byte-triggered
+// save that cannot advance past the recorded snapshot, so a removal that
+// failed after the snapshot was made is retried against that snapshot with
+// no new entry applied.
+// compactAgainstRecorded runs compactCoveredLog up to snapshotIndex, which
+// the recorded durable snapshot covers, under the node's write lease. A node
+// that has stopped refuses the lease, and nothing is compacted.
+func (p *snapshotPool) compactAgainstRecorded(req snapshotRequest, node *Node, snapshotIndex uint64) LogCompaction {
+	if !node.AcquireWriteLease() {
+		return LogCompaction{}
+	}
+	defer node.ReleaseWriteLease()
+	compaction, _ := p.compactCoveredLog(req, node, snapshotIndex)
+	return compaction
+}
+
+func (p *snapshotPool) compactCoveredLog(req snapshotRequest, node *Node, snapshotIndex uint64) (LogCompaction, bool) {
+	var compaction LogCompaction
+	if p.logdb == nil {
+		return compaction, true
+	}
+	overhead := p.compactionOverheadByBytes(req, node.Config(), snapshotIndex)
+	if req.overrideCompaction {
+		overhead = req.compactionOverhead
+	}
+	if snapshotIndex > overhead {
+		compactIndex := snapshotIndex - overhead
+		// Advance the LogReader's compaction marker BEFORE the LogDB
+		// removal. LogReader.Compact resolves the term at compactIndex,
+		// which stops being readable once RemoveEntriesTo has run — the
+		// reverse order fails with ErrCompacted and silently leaves
+		// markerIndex stale, so raft keeps probing for entries the
+		// LogDB has already discarded.
+		// advanced records whether THIS save moved the marker. Only then did
+		// it compact anything: ErrCompacted means an earlier snapshot, a
+		// received one or an import already took the marker past
+		// compactIndex, and a nil reader cannot say either way, so neither
+		// is reported to OnLogCompacted.
+		advanced := false
+		if lr := node.LogReader(); lr != nil {
+			moved, lrErr := lr.CompactTo(compactIndex)
+			advanced = lrErr == nil && moved
+			if lrErr != nil && !errors.Is(lrErr, logdb.ErrCompacted) {
+				slog.Warn("log reader compaction failed, skipping LogDB removal",
+					"shard_id", req.shardID,
+					"replica_id", req.replicaID,
+					"compact_index", compactIndex,
+					"error", lrErr,
+				)
+				// The marker did NOT advance. Removing the entries anyway
+				// produces exactly the stale-markerIndex state the ordering
+				// five lines above exists to prevent: raft keeps probing for
+				// entries the LogDB has discarded. Compaction is discretionary
+				// — the snapshot is durable, recorded and published — so skip
+				// the whole removal and let the next snapshot retry against a
+				// marker it can advance. ErrCompacted is not an error here: it
+				// means the marker is already at or past compactIndex.
+				return compaction, false
+			}
+		}
+		p.carryBootstrapForward(req.shardID, req.replicaID)
+		removeErr := p.logdb.RemoveEntriesTo(req.shardID, req.replicaID, compactIndex)
+		if removeErr != nil {
+			slog.Warn("log compaction remove failed",
+				"shard_id", req.shardID,
+				"replica_id", req.replicaID,
+				"compact_index", compactIndex,
+				"error", removeErr,
+			)
+		}
+		compactErr := p.logdb.Compact(req.shardID, req.replicaID)
+		if compactErr != nil {
+			slog.Warn("log compaction failed",
+				"shard_id", req.shardID,
+				"replica_id", req.replicaID,
+				"error", compactErr,
+			)
+		}
+		if advanced {
+			compaction = LogCompaction{
+				Index:  compactIndex,
+				Reader: true,
+				LogDB:  removeErr == nil && compactErr == nil,
+			}
+		}
+	}
+	return compaction, true
+}
+
 func (p *snapshotPool) publishStagedSave(stageDir, canonicalDir string, index uint64, req snapshotRequest, rebuilding bool) error {
 	if _, statErr := os.Stat(canonicalDir); statErr == nil {
 		if req.node.IsSnapshotDirClaimed(index) || req.node.IsSnapshotDirPinned(canonicalDir) {
@@ -3931,37 +3990,56 @@ func (p *snapshotPool) releaseInFlight(req snapshotRequest) {
 
 // compactionOverheadByBytes returns how many entries compaction keeps below
 // the snapshot index: cfg.CompactionOverhead, or fewer when those would hold
-// more than a quarter of the shard's log limit (cfg.MaxInMemLogSize) in
-// bytes, so that the kept log stays well below the byte trigger
-// (cfg.SnapshotLogBytes, half the limit by default). The kept entries' bytes
-// are estimated from the mean size of the entries the store holds for the
-// shard, read from its counters (logdb.LogMemoryReporter) and its stored range.
-// With no shard limit, or a store that does not report its bytes, it is
-// cfg.CompactionOverhead, as before. It can be 0 (an entry larger than the
-// bound), so the compaction stops at the snapshot index and never past it.
-func (p *snapshotPool) compactionOverheadByBytes(req snapshotRequest, cfg config.Config) uint64 {
+// more bytes than byteRetentionBudget allows. The kept entries are the newest
+// at or below snapshotIndex, counted by their real bytes from the newest
+// down, so a suffix of large entries cannot hide behind a mean. They are read
+// only when the shard's stored bytes pass the budget, on the snapshot worker,
+// never on the trigger's path. With no byte bound, or a store that does not
+// report its bytes, it is cfg.CompactionOverhead, as before. It can be 0 (an
+// entry larger than the budget, or entries that cannot be read), so the
+// compaction stops at the snapshot index and never past it.
+func (p *snapshotPool) compactionOverheadByBytes(req snapshotRequest, cfg config.Config, snapshotIndex uint64) uint64 {
 	overhead := cfg.CompactionOverhead
-	limit := cfg.MaxInMemLogSize
-	if limit == 0 || limit == config.NoLimit || overhead == 0 {
-		return overhead
-	}
 	r := p.logMemory()
-	if r == nil {
+	if r == nil || overhead == 0 {
 		return overhead
 	}
 	stored := r.LogMemory(req.shardID, req.replicaID)
-	_, count, err := p.logdb.EntryRange(req.shardID, req.replicaID)
-	if err != nil || count == 0 || stored == 0 {
+	budget, bounded := p.byteRetentionBudget(req, &cfg, r, stored)
+	if !bounded || stored <= budget {
+		// What is kept is at most what is stored.
 		return overhead
 	}
-	mean := stored / count
-	if mean == 0 {
-		mean = 1
+	low := uint64(1)
+	if snapshotIndex > overhead {
+		low = snapshotIndex - overhead + 1
 	}
-	if byBytes := (limit / 4) / mean; byBytes < overhead {
-		return byBytes
+	first, count, err := p.logdb.EntryRange(req.shardID, req.replicaID)
+	if err != nil || count == 0 {
+		return 0
 	}
-	return overhead
+	low = max(low, first)
+	if low > snapshotIndex {
+		// Nothing is stored at or below the snapshot index.
+		return overhead
+	}
+	ents, _, err := p.logdb.IterateEntries(nil, 0, req.shardID, req.replicaID, low, snapshotIndex+1, 0)
+	if err != nil || uint64(len(ents)) != snapshotIndex+1-low {
+		// The kept bytes cannot be told: keep none, which never compacts past
+		// the snapshot index.
+		return 0
+	}
+	var kept, n uint64
+	for i := len(ents) - 1; i >= 0; i-- {
+		e := proto.Entry{Cmd: ents[i].Cmd}
+		size := uint64(e.Size())
+		if kept+size > budget {
+			break
+		}
+		kept += size
+		n++
+	}
+	return n
 }
 
 // logMemory returns the pool's LogDB as a logdb.LogMemoryReporter, or nil
@@ -3998,19 +4076,18 @@ func (p *snapshotPool) maybeSnapshotByBytes(node *Node) bool {
 	if r == nil || r.LogMemory(node.shardID, node.replicaID) < trigger {
 		return false
 	}
-	return p.requestByteSnapshot(node)
+	return p.requestByteSnapshot(node, false)
 }
 
 // maybeSnapshotForHost asks the shard whose store holds the most bytes for a
 // snapshot when the bytes every shard's store holds have passed half the
 // host's log limit (hostLogBytesLimit), whether or not any shard is at its
-// own trigger. A shard with its byte trigger turned off (NoLimit), with
-// nothing applied past its last snapshot, already snapshotting or backing off
-// is passed over. One shard is asked per call. Reports whether a request was
-// submitted.
+// own trigger. A shard with its byte trigger turned off (NoLimit), or that
+// byteSnapshotMayRun refuses, is passed over. One shard is asked per call.
+// Reports whether a request was submitted.
 func (p *snapshotPool) maybeSnapshotForHost() bool {
-	limit := p.hostLogBytesLimit
-	if limit == 0 || limit == config.NoLimit || p.nodes == nil {
+	limit := p.hostLogLimit()
+	if limit == 0 || p.nodes == nil {
 		return false
 	}
 	r := p.logMemory()
@@ -4020,27 +4097,49 @@ func (p *snapshotPool) maybeSnapshotForHost() bool {
 	var best *Node
 	var bestBytes uint64
 	for _, n := range p.nodes() {
-		if n.cfg.SnapshotLogBytes == config.NoLimit || n.IsFailed() || n.paused.Load() ||
-			n.snapshotting.Load() || n.lastApplied.Load() <= n.lastSnapshotIndex.Load() {
+		if n.cfg.SnapshotLogBytes == config.NoLimit {
 			continue
 		}
-		if b := r.LogMemory(n.shardID, n.replicaID); b > bestBytes && !p.byteRetryPending(n) {
+		if b := r.LogMemory(n.shardID, n.replicaID); b > bestBytes && p.byteSnapshotMayRun(n) {
 			best, bestBytes = n, b
 		}
 	}
 	if best == nil {
 		return false
 	}
-	return p.requestByteSnapshot(best)
+	return p.requestByteSnapshot(best, true)
 }
 
-// requestByteSnapshot submits a byte-triggered save of node's shard, unless
-// nothing is applied past its last snapshot (a snapshot would free nothing),
-// one is in flight, or the shard is backing off after a byte-triggered save
-// that failed or freed too little. Reports whether a request was submitted.
-func (p *snapshotPool) requestByteSnapshot(node *Node) bool {
-	if node.lastApplied.Load() <= node.lastSnapshotIndex.Load() ||
-		node.snapshotting.Load() || p.byteRetryPending(node) {
+// hostLogLimit returns the host's log limit, or 0 when it has none.
+func (p *snapshotPool) hostLogLimit() uint64 {
+	if p.hostLogBytesLimit == config.NoLimit {
+		return 0
+	}
+	return p.hostLogBytesLimit
+}
+
+// byteSnapshotMayRun is the one rule for whether a byte-triggered save of
+// node may be asked now, by the shard trigger or the host trigger: the shard
+// is running (not failed or paused), has no snapshot in flight, and is not
+// backing off after a byte-triggered save whose outcome byteGoalMet judged
+// short. Nothing else is asked: in particular not whether anything is applied
+// past node.lastSnapshotIndex. That marker is seeded with the recovered
+// applied index on restart, where no snapshot need exist at it, and it moves
+// before the save's compaction, which can fail; the save itself consults the
+// durable record, and compacts against it when it cannot advance
+// (saveSnapshotCompacting). A request that frees nothing is judged by its
+// outcome, and backs off. It reads atomics and takes byteRetryMu, which no
+// write or fsync holds.
+func (p *snapshotPool) byteSnapshotMayRun(node *Node) bool {
+	return !node.IsFailed() && !node.paused.Load() && !node.snapshotting.Load() &&
+		!p.byteRetryPending(node)
+}
+
+// requestByteSnapshot submits a byte-triggered save of node's shard, host
+// marking one asked by the host trigger, when byteSnapshotMayRun allows it.
+// Reports whether a request was submitted.
+func (p *snapshotPool) requestByteSnapshot(node *Node, host bool) bool {
+	if !p.byteSnapshotMayRun(node) {
 		return false
 	}
 	if !node.snapshotting.CompareAndSwap(false, true) {
@@ -4059,6 +4158,7 @@ func (p *snapshotPool) requestByteSnapshot(node *Node) bool {
 		appliedToTerm: term,
 		save:          true,
 		byteTriggered: true,
+		hostTriggered: host,
 	}); err != nil {
 		// Rejected (pool full or a duplicate): a later call asks again.
 		node.snapshotting.Store(false)
@@ -4095,19 +4195,15 @@ func (p *snapshotPool) forgetByteRetry(node *Node) {
 	}
 }
 
-// noteByteSnapshotOutcome records the outcome of a byte-triggered save. A
-// save that failed, or that left the shard's stored bytes at its trigger (the
-// log held could not be freed, for instance entries not yet applied), backs
-// the shard off for a delay that doubles with each such outcome, so the
-// trigger neither gives up nor asks on every tick. A save that brought the
-// bytes below the trigger clears the backoff.
+// noteByteSnapshotOutcome records the outcome of a byte-triggered save, on
+// every exit of the snapshot worker: its normal return (handleRequest) and a
+// panic or runtime.Goexit (settlePanickedRequest). A save that failed, or
+// that byteGoalMet judges short (the log held could not be freed, for
+// instance entries not yet applied), backs the shard off for a delay that
+// doubles with each such outcome, so the trigger neither gives up nor asks on
+// every tick. A save that met its goal clears the backoff.
 func (p *snapshotPool) noteByteSnapshotOutcome(req snapshotRequest, err error) {
-	freed := false
-	if err == nil {
-		trigger := byteSnapshotTrigger(&req.node.cfg)
-		r := p.logMemory()
-		freed = trigger == 0 || r == nil || r.LogMemory(req.shardID, req.replicaID) < trigger
-	}
+	freed := err == nil && p.byteGoalMet(req)
 	p.byteRetryMu.Lock()
 	defer p.byteRetryMu.Unlock()
 	// Checked under byteRetryMu: forgetByteRetry takes it after the unload
@@ -4131,6 +4227,59 @@ func (p *snapshotPool) noteByteSnapshotOutcome(req snapshotRequest, err error) {
 		"retry_in", delay,
 		"error", err,
 	)
+}
+
+// byteGoalMet reports whether a byte-triggered save freed what it was asked
+// for: the shard's stored bytes are below its own trigger, if it has one,
+// and, for a host-triggered save, the host's are below half its limit. A
+// store that does not report its bytes has nothing to judge, and is met.
+func (p *snapshotPool) byteGoalMet(req snapshotRequest) bool {
+	r := p.logMemory()
+	if r == nil {
+		return true
+	}
+	if t := byteSnapshotTrigger(&req.node.cfg); t != 0 && r.LogMemory(req.shardID, req.replicaID) >= t {
+		return false
+	}
+	if limit := p.hostLogLimit(); req.hostTriggered && limit != 0 && r.TotalLogMemory() >= limit/2 {
+		return false
+	}
+	return true
+}
+
+// byteRetentionBudget returns the most bytes compaction may keep below the
+// snapshot index, and false when no byte bound applies. It is the smallest
+// of: a quarter of the shard's log limit (cfg.MaxInMemLogSize); half the
+// shard's byte trigger, so the kept log is never what triggers the next
+// snapshot (half the trigger is the quarter of the limit when the trigger is
+// the default); and, for a host-triggered save, what the shard may keep
+// once the host is brought down to a quarter of its limit, so the host check
+// that asked is met by this shard if its applied log can do it. stored is
+// the shard's stored bytes, r the store's counters.
+func (p *snapshotPool) byteRetentionBudget(req snapshotRequest, cfg *config.Config, r logdb.LogMemoryReporter, stored uint64) (uint64, bool) {
+	var budget uint64
+	bounded := false
+	bound := func(b uint64) {
+		if !bounded || b < budget {
+			budget, bounded = b, true
+		}
+	}
+	if limit := cfg.MaxInMemLogSize; limit != 0 && limit != config.NoLimit {
+		bound(limit / 4)
+	}
+	if t := byteSnapshotTrigger(cfg); t != 0 {
+		bound(t / 2)
+	}
+	if limit := p.hostLogLimit(); req.hostTriggered && limit != 0 {
+		if total, target := r.TotalLogMemory(), limit/4; total > target {
+			if excess := total - target; excess >= stored {
+				bound(0)
+			} else {
+				bound(stored - excess)
+			}
+		}
+	}
+	return budget, bounded
 }
 
 // byteRetryDelay returns base doubled for each failure after the first,
