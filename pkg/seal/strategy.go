@@ -315,9 +315,14 @@ type SealedRootKey struct {
 	// zero with an empty nonce tracker, giving two independent random-nonce
 	// sequences under one key.
 	//
-	// Stamped by Initialize, Rotate and PurgeEpochsBefore (every operation that
-	// changes the covered fields), verified by Unseal once the root key is
-	// recovered. NOT covered: StateMAC itself; FailedAttempts and
+	// Stamped by Initialize, Rotate and PurgeEpochsBefore, and by Unseal itself:
+	// a software-barrier unseal with a StatePersister claims the blob by
+	// incrementing LoadGeneration, re-stamping the MAC and persisting the new
+	// blob before it derives a DEK, so an unseal changes persisted state and
+	// fails, with the barrier still sealed, if that write fails. An embedder
+	// that re-wraps the blob stamps it with StampSealedStateMAC or
+	// StampSealedStateMACWithRootKey. Verified by Unseal once the root key is
+	// recovered, before that claim. NOT covered: StateMAC itself; FailedAttempts and
 	// LastFailedUnixNano, which are written by persistBackoffState on a FAILED
 	// unseal, where no root key is available to re-MAC with; and KDFVersion,
 	// ShamirThreshold, ShamirTotal and CreatedAt.

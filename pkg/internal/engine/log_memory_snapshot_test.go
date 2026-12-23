@@ -23,6 +23,97 @@ type byteLogDB struct {
 	count    uint64
 	// reads counts LogMemory calls.
 	reads atomic.Int64
+	// cmdLens, when set by setEntries, are the Cmd lengths of the entries
+	// stored from first on, for the shard entriesShard: IterateEntries
+	// returns them, and RemoveEntriesTo drops them and moves the shard's
+	// counter with them.
+	cmdLens      []int
+	cmd          []byte
+	entriesShard uint64
+	// failRemoves is how many RemoveEntriesTo calls still fail.
+	failRemoves int
+}
+
+// testEntryBytes is the bytes the store counts for an entry with a Cmd of n
+// bytes (logmem.EntrySize).
+func testEntryBytes(n int) uint64 {
+	e := proto.Entry{Cmd: make([]byte, n)}
+	return uint64(e.Size())
+}
+
+// setEntries stores entries with the given Cmd lengths for shardID from
+// index first on, and sets the shard's counter to their bytes.
+func (db *byteLogDB) setEntries(shardID, first uint64, lens []int) {
+	maxLen := 0
+	sizes := make(map[int]uint64)
+	var total uint64
+	for _, n := range lens {
+		maxLen = max(maxLen, n)
+		if _, ok := sizes[n]; !ok {
+			sizes[n] = testEntryBytes(n)
+		}
+		total += sizes[n]
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	db.cmd = make([]byte, maxLen)
+	db.cmdLens = append([]int(nil), lens...)
+	db.entriesShard = shardID
+	db.first, db.count = first, uint64(len(lens))
+	db.perShard[shardID] = total
+}
+
+func (db *byteLogDB) IterateEntries(entries []logdb.Entry, size uint64, shardID, _, low, high, _ uint64) ([]logdb.Entry, uint64, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.cmdLens == nil || shardID != db.entriesShard {
+		return entries, size, nil
+	}
+	if low < db.first {
+		return entries, size, logdb.ErrCompacted
+	}
+	if high > db.first+uint64(len(db.cmdLens)) {
+		return entries, size, logdb.ErrUnavailable
+	}
+	for i := low; i < high; i++ {
+		n := db.cmdLens[i-db.first]
+		entries = append(entries, logdb.Entry{Index: i, Term: 1, Cmd: db.cmd[:n]})
+		size += uint64(n)
+	}
+	return entries, size, nil
+}
+
+func (db *byteLogDB) RemoveEntriesTo(shardID, replicaID, index uint64) error {
+	db.mu.Lock()
+	if db.failRemoves > 0 {
+		db.failRemoves--
+		db.mu.Unlock()
+		return errors.New("injected removal failure")
+	}
+	if db.cmdLens != nil && shardID == db.entriesShard {
+		for len(db.cmdLens) > 0 && db.first <= index {
+			db.perShard[shardID] -= testEntryBytes(db.cmdLens[0])
+			db.cmdLens = db.cmdLens[1:]
+			db.first++
+		}
+		db.count = uint64(len(db.cmdLens))
+	}
+	db.mu.Unlock()
+	return db.snapshotTestLogDB.RemoveEntriesTo(shardID, replicaID, index)
+}
+
+// storedBytes returns the shard's counter.
+func (db *byteLogDB) storedBytes(shardID uint64) uint64 {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return db.perShard[shardID]
+}
+
+// removedTo returns the last index RemoveEntriesTo removed to.
+func (db *byteLogDB) removedTo() uint64 {
+	db.snapshotTestLogDB.mu.Lock()
+	defer db.snapshotTestLogDB.mu.Unlock()
+	return db.snapshotTestLogDB.removedTo
 }
 
 func newByteLogDB() *byteLogDB {
@@ -131,13 +222,13 @@ func TestSnapshot_TriggeredByBytesWithNoNewEntries(t *testing.T) {
 		}
 	})
 
-	t.Run("tick with everything applied already snapshotted", func(t *testing.T) {
+	t.Run("tick with a snapshot in flight", func(t *testing.T) {
 		sw, p, ldb, node := newTicked(t, 1000)
-		node.lastSnapshotIndex.Store(10)
+		node.snapshotting.Store(true)
 		ldb.setBytes(1, 5000)
 		sw.tick()
 		if _, ok := takeRequest(p); ok {
-			t.Fatal("snapshot requested with nothing applied past the last snapshot")
+			t.Fatal("snapshot requested while one is in flight")
 		}
 	})
 
@@ -241,34 +332,38 @@ func TestSnapshot_FailedByteTriggerRetries(t *testing.T) {
 	}
 }
 
-// Compaction after a snapshot keeps CompactionOverhead entries or a quarter
-// of the shard limit in bytes, whichever is fewer entries, and never removes
-// past the snapshot index. Without a shard limit it keeps CompactionOverhead
-// entries, as before.
+// Compaction after a snapshot keeps CompactionOverhead entries or as many of
+// the newest entries as fit in a quarter of the shard limit, whichever is
+// fewer, and never removes past the snapshot index. Without a shard limit it
+// keeps CompactionOverhead entries, as before.
 func TestCompaction_OverheadBoundedByBytes(t *testing.T) {
 	const snapshotIndex = 50
+	perEntry := testEntryBytes(1000)
 	for _, tc := range []struct {
 		name      string
 		limit     uint64
 		overhead  uint64
-		stored    uint64 // bytes of the 60 stored entries
+		cmdLen    int // Cmd bytes of each of the 60 stored entries
 		wantRemTo uint64
 	}{
-		// 1000 bytes an entry; a quarter of 40000 is 10 entries.
-		{name: "bytes bound smaller", limit: 40000, overhead: 30, stored: 60000, wantRemTo: 40},
-		{name: "entry bound smaller", limit: 40000, overhead: 5, stored: 60000, wantRemTo: 45},
-		{name: "limit off", limit: 0, overhead: 30, stored: 60000, wantRemTo: 20},
-		{name: "no limit", limit: config.NoLimit, overhead: 30, stored: 60000, wantRemTo: 20},
+		// A quarter of the limit holds 10 entries.
+		{name: "bytes bound smaller", limit: 40 * perEntry, overhead: 30, cmdLen: 1000, wantRemTo: 40},
+		{name: "entry bound smaller", limit: 40 * perEntry, overhead: 5, cmdLen: 1000, wantRemTo: 45},
+		{name: "limit off", limit: 0, overhead: 30, cmdLen: 1000, wantRemTo: 20},
+		{name: "no limit", limit: config.NoLimit, overhead: 30, cmdLen: 1000, wantRemTo: 20},
 		// One entry is larger than a quarter of the limit: none is kept, and
 		// compaction stops at the snapshot index.
-		{name: "entries larger than the bound", limit: 40000, overhead: 30, stored: 6_000_000, wantRemTo: snapshotIndex},
+		{name: "entries larger than the bound", limit: 40 * perEntry, overhead: 30, cmdLen: 100_000, wantRemTo: snapshotIndex},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stopC := make(chan struct{})
 			defer close(stopC)
 			ldb := newByteLogDB()
-			ldb.first, ldb.count = 1, 60
-			ldb.setBytes(7, tc.stored)
+			lens := make([]int, 60)
+			for i := range lens {
+				lens[i] = tc.cmdLen
+			}
+			ldb.setEntries(7, 1, lens)
 			p := newSnapshotPool(1, ldb, nil, nil, nil, stopC, nil)
 			var wg sync.WaitGroup
 			p.start(&wg)
@@ -281,10 +376,7 @@ func TestCompaction_OverheadBoundedByBytes(t *testing.T) {
 			if res := awaitSnapshotResult(t, p, "snapshot"); res.err != nil || res.index != snapshotIndex {
 				t.Fatalf("snapshot = (%d, %v), want (%d, nil)", res.index, res.err, snapshotIndex)
 			}
-			ldb.snapshotTestLogDB.mu.Lock()
-			got := ldb.removedTo
-			ldb.snapshotTestLogDB.mu.Unlock()
-			if got != tc.wantRemTo {
+			if got := ldb.removedTo(); got != tc.wantRemTo {
 				t.Fatalf("compacted to %d, want %d", got, tc.wantRemTo)
 			}
 		})

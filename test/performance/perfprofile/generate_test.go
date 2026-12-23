@@ -162,11 +162,8 @@ func TestGenerateReportsUnmeasuredSystem(t *testing.T) {
 			t.Fatalf("dragonboat.md is missing %q; it did not render from the stored results", want)
 		}
 	}
-	// bench-02 has no written analysis, so its pages must not link to one;
-	// TestGeneratedLinksResolve covers both sides.
-	if strings.Contains(dragonboat, "("+AnalysisFile+")") {
-		t.Fatalf("dragonboat.md links to %s, which bench-02 does not have", AnalysisFile)
-	}
+	// Whether the pages link the written analysis is TestGeneratedLinksResolve's
+	// concern: the fixture copies the real profile, which may gain one.
 }
 
 // markdownLink matches the target of an inline Markdown link or image.
@@ -187,6 +184,10 @@ func TestGeneratedLinksResolve(t *testing.T) {
 			p := realBench02Profile(t)
 			if withAnalysis {
 				mkfile(t, p.AnalysisPath(), "# bench-02 analysis\n")
+			} else if err := os.Remove(p.AnalysisPath()); err != nil && !os.IsNotExist(err) {
+				// The fixture copies the real profile; a checked-in analysis
+				// must not turn this case into the other one.
+				t.Fatalf("remove %s from the fixture: %v", AnalysisFile, err)
 			}
 
 			result, err := p.Generate(generatedAt)
@@ -223,6 +224,65 @@ func TestGeneratedLinksResolve(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestGenerateRefusesAnalysisLookupError asserts that a lookup of analysis.md
+// that fails for a reason other than absence fails the run before anything is
+// written, instead of producing pages that say the profile has no analysis.
+func TestGenerateRefusesAnalysisLookupError(t *testing.T) {
+	p := realBench02Profile(t)
+	if err := os.Remove(p.AnalysisPath()); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("remove %s from the fixture: %v", AnalysisFile, err)
+	}
+	if err := os.RemoveAll(p.ChartsDir()); err != nil {
+		t.Fatalf("clear charts from the fixture: %v", err)
+	}
+	// A symlink to itself: resolving it fails with a loop error, not with
+	// "does not exist".
+	if err := os.Symlink(AnalysisFile, p.AnalysisPath()); err != nil {
+		t.Fatalf("seed looping %s: %v", AnalysisFile, err)
+	}
+	if _, err := os.Stat(p.AnalysisPath()); err == nil || os.IsNotExist(err) {
+		t.Fatalf("precondition: stat of the looping link = %v; want a non-absence error", err)
+	}
+
+	if _, err := p.Generate(generatedAt); err == nil {
+		t.Fatal("Generate succeeded although analysis.md could not be looked up")
+	}
+	for _, sys := range KnownSystems {
+		if _, err := os.Stat(p.DocPath(sys)); !os.IsNotExist(err) {
+			t.Fatalf("%s.md was written (%v) before the lookup error was returned", sys, err)
+		}
+	}
+	if _, err := os.Stat(p.ChartsDir()); !os.IsNotExist(err) {
+		t.Fatalf("charts were written (%v) before the lookup error was returned", err)
+	}
+}
+
+// TestGenerateIgnoresAnalysisDirectory asserts that a directory named
+// analysis.md is not linked as a written document.
+func TestGenerateIgnoresAnalysisDirectory(t *testing.T) {
+	p := realBench02Profile(t)
+	if err := os.RemoveAll(p.AnalysisPath()); err != nil {
+		t.Fatalf("remove %s from the fixture: %v", AnalysisFile, err)
+	}
+	if err := os.Mkdir(p.AnalysisPath(), 0755); err != nil {
+		t.Fatalf("seed %s directory: %v", AnalysisFile, err)
+	}
+
+	result, err := p.Generate(generatedAt)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if len(result.Generated) == 0 {
+		t.Fatal("Generate wrote no page")
+	}
+	for _, doc := range result.Generated {
+		body := readFile(t, filepath.Join(p.Dir(), doc))
+		if strings.Contains(body, "("+AnalysisFile+")") {
+			t.Fatalf("%s links %s, which is a directory, not a written analysis", doc, AnalysisFile)
+		}
 	}
 }
 

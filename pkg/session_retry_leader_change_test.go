@@ -60,6 +60,14 @@ type sessionRetryCluster struct {
 	nodes   []*retryNode
 	applied [3]atomic.Uint64
 	last    [3]atomic.Uint64
+	// refuseOnFollower makes proposeOnLeader refuse, as ErrNotLeader, an
+	// attempt on a replica that is not the leader, without submitting it.
+	// A follower that knows the leader forwards a proposal, so without
+	// this the retry path may never run.
+	refuseOnFollower bool
+	// retries counts the attempts proposeOnLeader moved to the current
+	// leader after one was refused.
+	retries int
 }
 
 func newSessionRetryCluster(t *testing.T) *sessionRetryCluster {
@@ -237,7 +245,13 @@ func (c *sessionRetryCluster) proposeOnLeader(idx int, session *Session, cmd []b
 	c.t.Helper()
 	const attempts = 5
 	for attempt := 1; ; attempt++ {
-		r, err := tryProposeOnce(c.nodes[idx].host, session, cmd)
+		var r RequestResult
+		var err error
+		if c.refuseOnFollower && !c.isLeader(idx) {
+			err = ErrNotLeader
+		} else {
+			r, err = tryProposeOnce(c.nodes[idx].host, session, cmd)
+		}
 		if err == nil && !errors.Is(r.Err, ErrNotLeader) {
 			return r, idx
 		}
@@ -248,8 +262,15 @@ func (c *sessionRetryCluster) proposeOnLeader(idx int, session *Session, cmd []b
 			c.t.Fatalf("ProposeWithSession on replica %d: not leader after %d attempts: %v %v", idx+1, attempts, err, r.Err)
 		}
 		c.t.Logf("ProposeWithSession on replica %d: not leader (%v %v); retrying on the current leader", idx+1, err, r.Err)
+		c.retries++
 		idx = c.leader()
 	}
+}
+
+// isLeader reports whether replica idx sees itself as the shard's leader.
+func (c *sessionRetryCluster) isLeader(idx int) bool {
+	info, err := c.nodes[idx].host.ShardInfo(retryShard)
+	return err == nil && info.IsLeader
 }
 
 // proposeSeries proposes each cmd, in order, as the next series of session,
@@ -391,7 +412,14 @@ func TestSessionRetry_SetupFollowsLeaderMovedBeforeFirstProposal(t *testing.T) {
 	session, old := newRetrySession(t, c)
 	c.transfer(old)
 
+	// The old leader would forward the proposal to the new one, and the
+	// retry would never run: refuse attempts on a follower so the first
+	// attempt on the old leader is refused and must be retried.
+	c.refuseOnFollower = true
 	results, at := c.proposeSeries(old, session, "one", "two")
+	if c.retries == 0 {
+		t.Fatalf("the first attempt on old leader %d was not refused: the retry never ran", old+1)
+	}
 	for i, r := range results {
 		if want := uint64(retryResultBase + i + 1); r.Value != want {
 			t.Fatalf("series %d result = %d, want %d", i+1, r.Value, want)

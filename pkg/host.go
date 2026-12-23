@@ -340,6 +340,23 @@ func isNilMetricsCollector(c MetricsCollector) bool {
 	}
 }
 
+// isNilPeerVerifier reports whether v is nil or a typed-nil interface
+// wrapping a nil pointer/map/etc., as isNilMetricsCollector does: a typed
+// nil would pass a plain nil check and then fail, or panic, on the first
+// connection.
+func isNilPeerVerifier(v PeerVerifier) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.Func, reflect.Slice, reflect.Interface:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 // WithMemoryLogDB uses an in-memory LogDB instead of the default
 // WAL-based storage. Suitable for benchmarks, CI/CD, and ephemeral
 // nodes where durability is not required.
@@ -4178,12 +4195,12 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	transportDisabled := options.disableTransport || cfg.TransportConfig.TransportDisabled
 
 	// A peer-verification hook is a security decision the caller states: a
-	// nil one would silently run no exchange, and one on a host without a
+	// nil one, or a nil pointer in the interface, would silently run no exchange, and one on a host without a
 	// transport would check nothing. Both are refused before anything
 	// touches the disk.
 	if options.peerVerifierSet {
 		switch {
-		case options.peerVerifier == nil:
+		case isNilPeerVerifier(options.peerVerifier):
 			return nil, ErrNilPeerVerifier
 		case transportDisabled:
 			return nil, ErrPeerVerifierWithoutTransport
@@ -5568,6 +5585,13 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// configuration tail go to the sink the operator configured, not the
 	// process slog default.
 	peer.SetLogger(h.logger)
+	// The shard limit counts the entries the log store holds for this
+	// replica as well as the unapplied ones.
+	if rep, ok := h.logdb.(logdb.LogMemoryReporter); ok {
+		shardID, replicaID := cfg.ShardID, cfg.ReplicaID
+		peer.SetLogMemorySource(func() uint64 { return rep.LogMemory(shardID, replicaID) })
+	}
+	h.logShardLimitBelowTwoFrames(cfg)
 	// A recovered membership already switched past this build's window is
 	// a shard this build cannot rejoin; refuse it before it runs.
 	if err := peer.SetWireWindow(h.wire.Proto); err != nil {
@@ -5622,10 +5646,12 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// rename; a process killed before the rename leaves a half-written artifact
 	// under a name NOTHING else on the host enumerates (that invisibility is
 	// what keeps a half-written import out of snapshot GC and the DEK
-	// purge-floor scan), so without this sweep it is never reclaimed. With a
-	// barrier the import encrypts as it streams, so the orphan is CIPHERTEXT
-	// and a disk leak; the staging directory holds plaintext only on a shard
-	// with no barrier, whose at-rest form is plaintext anyway.
+	// purge-floor scan), so without this sweep it is never reclaimed. With an
+	// encrypting barrier the import encrypts as it streams, so the orphan is
+	// CIPHERTEXT and a disk leak. The staging directory holds plaintext on a
+	// shard with no barrier, and on one whose barrier uses
+	// seal.NewNoneStrategy, whose encryptor frames the plaintext unchanged;
+	// in both the at-rest form is plaintext anyway.
 	//
 	// A live staging directory is indistinguishable from an orphaned one by
 	// name, so the sweep runs only where no import can be in flight: this
@@ -6274,6 +6300,29 @@ func (h *Host) logRecoveryClamp(shardID, replicaID uint64, c raft.RecoveryClamp)
 			"recovered_commit", c.RecoveredCommit,
 			"last_index", c.LastIndex,
 			"snapshot_index", c.SnapshotIndex)
+	})
+}
+
+// shardLimitBelowTwoFramesMsg is the message logged when a shard's log
+// memory limit is below two maximum transport frames.
+const shardLimitBelowTwoFramesMsg = "shard log memory limit is below two maximum frames; one large entry fills the shard until a snapshot frees it"
+
+// logShardLimitBelowTwoFrames logs one line when a set shard limit is below
+// two maximum frames. Such a limit is valid: a shard whose counted bytes
+// are zero always admits one entry, however large, so it cannot wedge, but
+// it refuses most proposals until its log is compacted.
+func (h *Host) logShardLimitBelowTwoFrames(cfg config.Config) {
+	limit := cfg.MaxInMemLogSize
+	if limit == 0 || limit >= 2*uint64(transport.MaxFrameSize) {
+		return
+	}
+	logger := h.logger
+	supervise.LogContained(func() {
+		logger.Warn(shardLimitBelowTwoFramesMsg,
+			"shard", cfg.ShardID,
+			"replica", cfg.ReplicaID,
+			"limit", limit,
+			"two_frames", 2*uint64(transport.MaxFrameSize))
 	})
 }
 
@@ -7068,7 +7117,7 @@ func (h *Host) proposeEntry(ctx context.Context, ns *nodeState, shardID uint64, 
 		if shardRL := peer.RateLimiter(); shardRL != nil && shardRL.IsLimited() {
 			return nil, &BusyError{
 				ShardID:     shardID,
-				CurrentSize: shardRL.Get(),
+				CurrentSize: shardRL.HeldBytes(),
 				MaxSize:     shardRL.MaxSize(),
 			}
 		}
@@ -9249,20 +9298,26 @@ type importOptions struct {
 //
 // # The recovery
 //
-// Stop every surviving replica and export a snapshot from the most up-to-date
-// one. Import it on a host holding no data for the shard, under a NEW replica
-// ID, with a member list naming only that replica. Start it, check the data,
-// then add the other replicas back with new IDs one at a time (RequestAddNode),
-// each on a host whose old data for the shard has been removed; each catches up
-// from the restored replica.
+// Follow the quorum-loss runbook in docs/multi-group-host/engineering.md; an
+// import made without its checks can lose acknowledged writes. In short:
+// isolate the most up-to-date survivor from the others and export a snapshot
+// from it while its shard is still loaded (ExportSnapshot refuses a stopped
+// shard), check that the artifact covers every entry the survivors stored, and
+// stop every survivor. On a host holding no data for the shard, start the shard
+// once under a NEW replica ID as its only member and stop it, then import with a
+// member list naming only that replica. Start it, check the data, and only then
+// remove the other replicas' data and add them back with new IDs one at a time
+// (RequestAddNodeWithIdentity); each catches up from the restored replica.
 //
 // The import refuses, with *ImportMembershipUnsafeError and before anything is
 // written, a member list naming more than the importing replica, and an
 // importing replica whose log goes past the snapshot. Two replicas restarted
 // from one list can each elect under it with different logs, and a replica
 // whose log runs past the snapshot keeps entries and votes the new
-// configuration never agreed on. The remedy for both is the one above: remove
-// the replica's data and import under a new replica ID.
+// configuration never agreed on. The remedy for both is the one above: import
+// under a new replica ID on a host holding no data for the shard. Do not remove
+// a survivor's data to get past the refusal: its log may hold the last copy of a
+// committed write.
 //
 // # This is unsafe, and deliberately so
 //
@@ -9615,8 +9670,9 @@ func resolveImportMembership(
 // the next PurgeEpochsBefore destroy the DEK it needs.
 //
 // The option remains meaningful for a shard whose layout cannot be discovered:
-// one with NO bootstrap record (never started on this host, joined or not).
-// It fails closed with ErrImportLayoutUnknown unless the caller states the
+// one this host holds data for but no bootstrap record (a replica that joined
+// before StartShard recorded joins). A shard never started here is refused with
+// ErrShardNotFound whatever the option. An unknown layout fails closed with ErrImportLayoutUnknown unless the caller states the
 // layout here, and the stated value is trusted because there is nothing to
 // cross-check it against.
 func WithImportDataDir(dir string) ImportOption {
@@ -9646,8 +9702,9 @@ func (h *Host) resolveImportDataDir(shardID, replicaID uint64, iopts importOptio
 	// With a record, its DataDir is authoritative: every bootstrap record
 	// states it ("" means the tree is rooted under NodeHostDir), and a
 	// WithImportDataDir that disagrees is a contradiction, refused below.
-	// Without one (a shard this host never started, joined or not), the
-	// layout is unknown.
+	// Without one (a replica that joined before StartShard recorded joins;
+	// importPreflight already refused a shard never started here), the layout
+	// is unknown.
 	if !ok {
 		// No recorded layout. Only the caller can supply it, and a wrong
 		// guess costs the artifact's DEK, so refuse rather than assume.
@@ -9699,10 +9756,11 @@ func (h *Host) resolveImportDataDir(shardID, replicaID uint64, iopts importOptio
 // floor.
 //
 // The shard's snapshot-tree root is DISCOVERED from the Config.DataDir
-// StartShard recorded in the LogDB bootstrap record. When there is no such
-// record (a shard started with join=true, or one this host has never started —
-// the disaster-recovery case), the layout cannot be discovered and the import
-// fails closed with ErrImportLayoutUnknown; pass WithImportDataDir to state it,
+// StartShard recorded in the LogDB bootstrap record. A shard this host has
+// never started is refused with ErrShardNotFound, whatever options are passed:
+// start it once and stop it first. When the host holds data for the replica but
+// no such record (it joined before StartShard recorded joins), the import fails
+// closed with ErrImportLayoutUnknown; pass WithImportDataDir to state the layout,
 // using WithImportDataDir("") to assert the shard has no DataDir. A supplied
 // value that contradicts the recorded one is refused with
 // ErrImportDataDirMismatch rather than silently resolved.
@@ -10220,7 +10278,8 @@ func (h *Host) gcShardSnapshots(baseDir string, shardID, replicaID uint64, spare
 // fallback — and to the DEK purge-floor scan.
 //
 // That same invisibility is why the pattern is NOT defined here: an orphaned
-// staging directory holds the imported state machine in PLAINTEXT and nothing
+// staging directory holds the imported state machine in its at-rest form
+// (plaintext on a shard with no encrypting barrier) and nothing
 // else on the host will ever enumerate it, so the name a writer creates must be
 // the name engine.SweepStaleImportStageDirs reclaims. The constant is shared
 // with the sweeper for exactly the reason the decrypt scratch prefixes are.
@@ -10270,8 +10329,9 @@ func (h *Host) checkImportAdvancesSnapshot(shardID, replicaID, index uint64) err
 // snapshot does not. Two replicas restarted from one list can each elect
 // under it while holding different logs, and entries past the snapshot are
 // entries, and votes, the new configuration never agreed on. Both have the
-// same remedy, which the error names: remove the replica's data and import
-// under a new replica ID.
+// same remedy, which the error names: import under a new replica ID on a host
+// holding no data for the shard, and keep every surviving replica's data until
+// the restored data has been checked.
 func (h *Host) checkImportMemberList(shardID, replicaID, index uint64, iopts importOptions) error {
 	if !iopts.membershipSet {
 		return nil
@@ -10638,10 +10698,11 @@ func (h *Host) importSnapshotDir(shardID, replicaID, index uint64, iopts importO
 // match its trailer, or that has none, fails here. The file is always closed;
 // on error the caller discards the whole directory.
 //
-// With a barrier the payload is streamed straight through
+// With an encrypting barrier the payload is streamed straight through
 // encryptSnapshotFrames, so the data file only ever receives CIPHERTEXT: the
 // artifact's plaintext is never materialized under any name, and a crash or
-// power loss at any point of the import leaves nothing readable on disk.
+// power loss at any point of the import leaves nothing readable on disk. A
+// barrier using seal.NewNoneStrategy frames the plaintext unchanged.
 // Writing the plaintext first and re-encrypting it afterwards left a complete,
 // fsynced plaintext copy of the state machine in the staging directory until
 // the re-encryption renamed over it — and for good if the process died in
@@ -10807,7 +10868,8 @@ func (h *Host) stageImportedArtifact(
 	// shard uses. The artifact's bytes are plaintext (ExportSnapshot decrypts
 	// before writing, so an import never carries ciphertext), and they are
 	// sealed as they are read — the same streaming form HandleSnapshot's
-	// receive uses — so no plaintext copy is ever written. A nil barrier leaves
+	// receive uses — so an encrypting barrier never writes a plaintext copy
+	// (seal.NewNoneStrategy frames the plaintext unchanged). A nil barrier leaves
 	// the snapshot plaintext (epoch 0); a barrier sealed after the precheck in
 	// importPreflight fails closed here, before the data file exists, rather
 	// than durably recording a plaintext artifact, as does a per-shard barrier
@@ -13145,11 +13207,8 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 		}
 	}
 
-	// Check global rate limiter.
-	if globalRL := h.engine.GlobalRateLimiter(); globalRL != nil && globalRL.RateLimited() {
-		return nil, ErrSystemBusy
-	}
-
+	// No log memory limit refuses a membership change: an operator must be
+	// able to remove a dead replica from a full shard or host.
 	engNode := h.engine.GetNode(shardID)
 	if engNode == nil || engNode.Peer() == nil {
 		return nil, ErrShardNotReady

@@ -81,7 +81,7 @@ Two things to hold in mind about the R640 set specifically:
   March build on that hardware, not today's `0.5.1-alpha`.
 - The benchmark harnesses themselves have changed since March (ten commits
   under `test/performance/`). The caveats in [Fairness and comparability](#fairness-and-comparability)
-  were read from the current harness; where one is known to apply to the March
+  were read from the harnesses of 2026-08-17; where one is known to apply to the March
   harness as well, it says so.
 
 ![Comparison](charts/comparison.svg)
@@ -314,8 +314,9 @@ See individual comparison documents for detailed analysis:
 
 ## Fairness and comparability
 
-> This section describes the harnesses as they were when this profile was
-> measured (2026-08). The current harnesses follow the rules in
+> The numbers above were measured on 2026-03-18. This section describes the
+> harnesses as audited on 2026-08-17, after that run; a caveat known to apply to
+> the March harness says so. The current harnesses follow the rules in
 > [Fairness](../../README.md#fairness).
 
 This section was rewritten on 2026-08-17 after auditing the four harnesses

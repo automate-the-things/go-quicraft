@@ -140,6 +140,13 @@ in [api.md](api.md#optional-interfaces). `waldb.DB` implements
 `AtRestProtectedLogDB` (reporting `AtRestNonDurable`), `LogHoldStore` and
 `LogMemoryReporter`.
 
+- `LogMemoryReporter` feeds admission. The shard limiter adds
+  `LogMemory(shard, replica)` to its unapplied bytes, and the host limiter adds
+  `TotalLogMemory()` to its own, on every limit check: both are atomic loads
+  with no lock, so a check never waits on an `fdatasync`. An entry not yet
+  applied is counted twice, once unapplied and once stored; the limit is
+  conservative by that much. A follower's report to its leader carries the
+  same sum.
 - `MinLiveEpoch` is what keeps the snapshot pool from purging a DEK that a live
   WAL record still needs; purging it would make the next recovery fail with
   `*WALDecryptError`.
@@ -1208,8 +1215,9 @@ file ([format](#the-durable-compaction-floors)). The ordering is the argument:
 After that, a prefix still missing below the floor is re-derived as
 `firstIndex - 1` from the rebuilt index when a recorded snapshot covers it, with
 a `WARN`. It never anchors on the snapshot index, because the snapshot pool
-keeps `CompactionOverhead` entries below the snapshot for follower catch-up,
-and anchoring there would mark them unreadable. When neither the file nor a
+keeps `CompactionOverhead` entries (or fewer, by their bytes; see
+[snapshots](../snapshots/engineering.md#4-configuration)) below the snapshot
+for follower catch-up, and anchoring there would mark them unreadable. When neither the file nor a
 snapshot covers the prefix, nothing is changed and nothing below the first
 entry is reported compacted: compaction cannot leave that shape, because every
 unlink waited for the file, so it is a node that legitimately starts at a high
