@@ -349,6 +349,10 @@ func IsRetryable(err error) bool {
 // LINEARIZABLE membership read. Both resolve the leader themselves at the
 // point of use, and both may report a transient error, which is treated as
 // "ask again".
+//
+// An attempt that returns nil is not taken at its word: Drive returns nil only
+// once a read within the same budget shows the change, as the Try functions
+// promise.
 func Drive(
 	desc string,
 	budget time.Duration,
@@ -365,7 +369,7 @@ func Drive(
 		err := attempt(ctx)
 		cancel()
 		if err == nil {
-			return nil
+			return confirmSuccess(desc, budget, deadline, readMembership, confirm)
 		}
 
 		// Latch the bit for the whole loop, not just this attempt: the entry
@@ -418,6 +422,46 @@ func attemptBudget(deadline time.Time) time.Duration {
 		remaining = RetryInterval
 	}
 	return remaining
+}
+
+// confirmSuccess is what Drive does after an attempt reported success: it
+// reads the membership until a read shows the change, within the loop's
+// deadline. A read that shows the change absent fails at once, because a
+// change that committed is in every linearizable read after it; a read that
+// fails is asked again, and a budget that runs out before any read settles it
+// is an ExhaustedError carrying the last read's error.
+func confirmSuccess(
+	desc string,
+	budget time.Duration,
+	deadline time.Time,
+	readMembership func(context.Context) (*quicraft.Membership, error),
+	confirm Confirm,
+) error {
+	lastErr := error(quicraft.ErrTimeout)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), attemptBudget(deadline))
+		m, err := readMembership(ctx)
+		cancel()
+		if err == nil {
+			landed, conflict := confirm(m)
+			if conflict != nil {
+				return &FailedError{Desc: desc, Err: conflict}
+			}
+			if landed {
+				return nil
+			}
+			if m != nil {
+				return &FailedError{Desc: desc, Err: errors.New(
+					"the attempt reported success but a linearizable read of the membership does not show the change")}
+			}
+		} else {
+			lastErr = err
+		}
+		if !time.Now().Before(deadline) {
+			return &ExhaustedError{Desc: desc, Budget: budget, Last: lastErr}
+		}
+		waitBriefly(RetryInterval)
+	}
 }
 
 // observe takes one linearizable membership read and asks confirm about it.
