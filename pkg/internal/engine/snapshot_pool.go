@@ -2392,8 +2392,8 @@ func (p *snapshotPool) recoverSnapshotIndex(req snapshotRequest) (index uint64, 
 	//
 	// The import-stage retry exists because StartShard sweeps first but only
 	// LOGS a failure — so without a retry one transient error left a
-	// plaintext copy of the imported state machine for as long as the shard
-	// ran.
+	// half-written imported artifact (plaintext on a shard with no barrier)
+	// for as long as the shard ran.
 	//
 	// Every sweep is fenced by this node's write lease, which the caller
 	// (runRecovery) holds for the whole recovery. While the lease is held
@@ -3545,13 +3545,14 @@ func IsSnapshotScratchTemp(name string) bool {
 // "snapshot-<index>" name.
 //
 // The prefix lives here, beside the decrypt scratch names, for the reason those
-// names do: the staging directory holds the artifact PLAINTEXT for the window
-// between the write and the re-encryption (an exported artifact carries
-// plaintext by construction), so a process killed inside that window leaves a
-// COMPLETE PLAINTEXT COPY of the state machine on disk. Unlike a partially
-// written canonical directory, which snapshot garbage collection eventually
-// reclaims, a staging directory is invisible to listSnapshotDirs — nothing else
-// on the host will ever look at it again. It must therefore be SWEPT, and the
+// names do: a process killed before the publishing rename leaves a
+// half-written artifact in the staging directory. With a barrier the import
+// encrypts as it streams, so that artifact is CIPHERTEXT; the directory holds
+// plaintext only when the shard has no barrier (an exported artifact carries
+// plaintext by construction, and a barrierless shard stores it as it is).
+// Unlike a partially written canonical directory, which snapshot garbage
+// collection eventually reclaims, a staging directory is invisible to
+// listSnapshotDirs — nothing else on the host will ever look at it again. It must therefore be SWEPT, and the
 // prefix a writer builds its name from must be the same prefix the sweeper
 // matches.
 const (
@@ -3588,7 +3589,7 @@ func IsSnapshotImportStage(name string) bool {
 // where no receive is possible — Host.StartShard, before the shard's node
 // exists to route an InstallSnapshot to.
 //
-// Unlike an import staging directory, this one holds CIPHERTEXT whenever the
+// Like an import staging directory, this one holds CIPHERTEXT whenever the
 // shard has a barrier: the receive encrypts inline as it writes. An orphan is
 // therefore a disk leak rather than a plaintext exposure — still worth
 // reclaiming, since nothing else enumerates the name.
@@ -3761,19 +3762,20 @@ func SweepStaleDecryptTmpTree(baseDir string, shardID, replicaID uint64) {
 // SweepStaleImportStageDirs removes orphaned import staging directories from a
 // shard/replica's snapshot tree.
 //
-// An import stages the artifact PLAINTEXT (an exported artifact is decrypted
-// before it is written, so an import never carries ciphertext) and re-encrypts
-// it under this host's own barrier immediately afterwards. A process killed
-// between the two leaves the complete plaintext state machine in the staging
-// directory.
+// An import writes the artifact into a staging directory and publishes it with
+// one rename, so a process killed before the rename leaves a half-written
+// artifact there. With a barrier the import encrypts as it streams, so the
+// orphan is CIPHERTEXT; it is plaintext only on a shard with no barrier (an
+// exported artifact is decrypted before it is written, so an import never
+// carries ciphertext of its own).
 //
 // Nothing else ever reclaims it. listSnapshotDirs — and with it snapshot
 // garbage collection, the recovery fallback and the DEK purge-floor scan — skips
 // every name without the "snapshot-" prefix, which is precisely the property
 // that keeps a half-written import out of those scans. Without this sweep the
-// staging name converts a plaintext exposure that GC would eventually have
-// reclaimed into a PERMANENT one, which is the outcome
-// staleDecryptSweepFailures exists to make visible.
+// staging name converts an orphan that GC would eventually have reclaimed —
+// on a barrierless shard a plaintext one — into a PERMANENT one, which is the
+// outcome staleDecryptSweepFailures exists to make visible.
 //
 // The sweep is strictly scoped: it only removes direct children of the
 // shard/replica base directory whose names match IsSnapshotImportStage, so it

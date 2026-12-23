@@ -18,7 +18,8 @@
 #     duplication, reordering and partitions. It is not in the pull-request
 #     gate: real-time faults are flaky on shared runners, so only this
 #     schedule runs them. Each case logs its QUICRAFT_FAULT_SEED, which fixes
-#     the fault schedule (not the timing).
+#     the fault schedule (not the timing). A run that times out or crashes
+#     names no failed case, so the seed of the case running then is reported.
 #   - fuzz: mutation fuzzing of the consensus packages (pkg/internal/raft,
 #     session, engine) for a fixed wall-clock time, FUZZ_TIME per target,
 #     through `make fuzz-raft fuzz-session fuzz-engine` (fuzz-pkg). A duration
@@ -184,6 +185,13 @@ jobs:
               fi
             fi
           done < "$log"
+          # A test binary that times out or crashes prints no --- FAIL: line
+          # for the case it was running: report the seed of the case that
+          # last started, so it still reaches the failure issue.
+          if [ "$rc" -ne 0 ] && [ -z "$failed" ] && [ -n "$cur" ] && [ -n "${seed_of[$cur]:-}" ]; then
+            echo "::error::the run failed with no failed case recorded; the running case was $cur, seed ${seed_of[$cur]}"
+            failed=" $cur=${seed_of[$cur]}"
+          fi
           if [ -n "$failed" ]; then
             echo "Failing seeds:$failed" | tee -a "$GITHUB_STEP_SUMMARY"
             echo "seeds=${failed# }" >> "$GITHUB_OUTPUT"
