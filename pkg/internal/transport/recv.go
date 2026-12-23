@@ -669,12 +669,7 @@ func (t *QUICTransport) recordProtocolViolation(msg string, conn *quic.Conn, err
 	if t.metrics != nil {
 		t.metrics.IncMessagesDropped(0, 0, dropReasonProtocolViolation)
 	}
-	now := time.Now().UnixNano()
-	last := t.lastProtocolViolationLog.Load()
-	if now-last < int64(protocolViolationLogInterval) {
-		return
-	}
-	if !t.lastProtocolViolationLog.CompareAndSwap(last, now) {
+	if !t.protocolViolationLogDue() {
 		return
 	}
 	remote := "<unknown>"
@@ -686,6 +681,18 @@ func (t *QUICTransport) recordProtocolViolation(msg string, conn *quic.Conn, err
 		"error", err,
 		"rate_limit", protocolViolationLogInterval,
 	)
+}
+
+// protocolViolationLogDue reports whether a protocol-violation warning may be
+// logged now, at most one per protocolViolationLogInterval, and takes the
+// turn when it may.
+func (t *QUICTransport) protocolViolationLogDue() bool {
+	now := time.Now().UnixNano()
+	last := t.lastProtocolViolationLog.Load()
+	if now-last < int64(protocolViolationLogInterval) {
+		return false
+	}
+	return t.lastProtocolViolationLog.CompareAndSwap(last, now)
 }
 
 // reportWireVersionRefused hands a frame or batch refused for its version
@@ -726,7 +733,7 @@ func (t *QUICTransport) verifyInboundPeer(conn *quic.Conn) bool {
 	defer cancel()
 	if err := verifyPeerInbound(ctx, conn, v, t.cfg.Wire); err != nil {
 		_ = conn.CloseWithError(QUICErrPeerProof, closeReasonRedacted)
-		t.reportPeerRefused(conn, err)
+		t.reportPeerRefused(remoteAddrOf(conn), err)
 		// A refused dial reaches OnPeerVerificationFailed with its
 		// connection report (connectionEvent); an inbound one here.
 		deliverEvent(t.peerVerificationEvent(remoteAddrOf(conn), err))
@@ -736,17 +743,33 @@ func (t *QUICTransport) verifyInboundPeer(conn *quic.Conn) bool {
 }
 
 // reportPeerRefused records one peer refused by the peer-verification
-// exchange: it counts it, logs it at the sampled rate of a protocol
-// violation with the full reason (the peer was sent only the redacted
-// phrase), and hands it to Config.OnPeerRefused under recover.
-func (t *QUICTransport) reportPeerRefused(conn *quic.Conn, err error) {
+// exchange: it counts it as a protocol violation, logs it at that sampled
+// rate with the full reason (the peer was sent only the redacted phrase),
+// and hands it to Config.OnPeerRefused. The metrics collector and
+// OnPeerRefused run under recover and the log line on the contained
+// diagnostics worker (supervise.LogContained), so none of the three can
+// stop the refusal or its events.
+func (t *QUICTransport) reportPeerRefused(remote string, err error) {
 	t.peerRefusals.Add(1)
-	t.recordProtocolViolation("transport: peer refused by peer verification", conn, err)
+	if m := t.metrics; m != nil {
+		func() {
+			defer func() { _ = recover() }()
+			m.IncMessagesDropped(0, 0, dropReasonProtocolViolation)
+		}()
+	}
+	if t.protocolViolationLogDue() {
+		supervise.LogContained(func() {
+			slog.Warn("transport: peer refused by peer verification",
+				"remote", remote,
+				"error", err,
+				"rate_limit", protocolViolationLogInterval,
+			)
+		})
+	}
 	cb := t.cfg.OnPeerRefused
 	if cb == nil {
 		return
 	}
-	remote := remoteAddrOf(conn)
 	defer func() { _ = recover() }()
 	cb(remote, err)
 }

@@ -348,7 +348,6 @@ func TestPeerProof_TimedOutRefused(t *testing.T) {
 	}
 }
 
-
 // TestPeerProof_HookCallsCapped: hooks that never return hold at most the
 // cap's slots, whatever the number of exchanges; a call that gets no slot
 // before its deadline is refused without reaching the hook, and a hook that

@@ -340,6 +340,23 @@ func isNilMetricsCollector(c MetricsCollector) bool {
 	}
 }
 
+// isNilPeerVerifier reports whether v is nil or a typed-nil interface
+// wrapping a nil pointer/map/etc., as isNilMetricsCollector does: a typed
+// nil would pass a plain nil check and then fail, or panic, on the first
+// connection.
+func isNilPeerVerifier(v PeerVerifier) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.Func, reflect.Slice, reflect.Interface:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 // WithMemoryLogDB uses an in-memory LogDB instead of the default
 // WAL-based storage. Suitable for benchmarks, CI/CD, and ephemeral
 // nodes where durability is not required.
@@ -4157,12 +4174,12 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	transportDisabled := options.disableTransport || cfg.TransportConfig.TransportDisabled
 
 	// A peer-verification hook is a security decision the caller states: a
-	// nil one would silently run no exchange, and one on a host without a
+	// nil one, or a nil pointer in the interface, would silently run no exchange, and one on a host without a
 	// transport would check nothing. Both are refused before anything
 	// touches the disk.
 	if options.peerVerifierSet {
 		switch {
-		case options.peerVerifier == nil:
+		case isNilPeerVerifier(options.peerVerifier):
 			return nil, ErrNilPeerVerifier
 		case transportDisabled:
 			return nil, ErrPeerVerifierWithoutTransport
