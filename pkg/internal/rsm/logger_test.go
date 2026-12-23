@@ -148,3 +148,63 @@ func TestLogPolicyDisagreement_AgreementIsSilent(t *testing.T) {
 		t.Fatalf("%d disagreement records for an agreeing policy, want 0", len(got))
 	}
 }
+
+
+// TestApplyMessages_FollowWithLogger pins that the apply path's messages go
+// to the logger given through WithLogger and, without one, to the process
+// slog default: the session-expired warning and the committed-entry-gap
+// error, each on both paths.
+func TestApplyMessages_FollowWithLogger(t *testing.T) {
+	const (
+		sessionMsg = "rsm: session error, returning SESSION_EXPIRED"
+		gapMsg     = "rsm: committed entry gap before apply"
+	)
+	createFn := sm.NewCreateFunc(func(shardID, replicaID uint64) sm.StateMachine {
+		return newTestKV()
+	})
+	drive := func(t *testing.T, opts ...Option) {
+		t.Helper()
+		s, err := NewStateMachine(1, 2, createFn, t.TempDir(), testPolicy(100, 100, 0), nil, false, opts...)
+		if err != nil {
+			t.Fatalf("NewStateMachine: %v", err)
+		}
+		defer s.Close()
+		// A session-managed entry for a client never registered.
+		results := make([]sm.Result, 1)
+		if err := s.Apply([]proto.Entry{{Index: 1, ClientID: 99, SeriesID: 5, Cmd: makeCmd("k", "v")}}, results); err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		// A batch that skips index 2.
+		_ = s.Apply([]proto.Entry{{Index: 3, Cmd: makeCmd("k", "v")}}, results)
+	}
+	want := func(t *testing.T, logs *policyLogs) {
+		t.Helper()
+		for _, msg := range []string{sessionMsg, gapMsg} {
+			if got := logs.matching(msg); len(got) != 1 {
+				t.Errorf("%d %q records, want 1", len(got), msg)
+			}
+		}
+	}
+
+	t.Run("WithLogger", func(t *testing.T) {
+		given, def := &policyLogs{}, &policyLogs{}
+		prev := slog.Default()
+		slog.SetDefault(slog.New(def))
+		defer slog.SetDefault(prev)
+		drive(t, WithLogger(slog.New(given)))
+		want(t, given)
+		for _, msg := range []string{sessionMsg, gapMsg} {
+			if got := def.matching(msg); len(got) != 0 {
+				t.Errorf("%d %q records reached the default logger, want 0", len(got), msg)
+			}
+		}
+	})
+	t.Run("default", func(t *testing.T) {
+		def := &policyLogs{}
+		prev := slog.Default()
+		slog.SetDefault(slog.New(def))
+		defer slog.SetDefault(prev)
+		drive(t)
+		want(t, def)
+	})
+}

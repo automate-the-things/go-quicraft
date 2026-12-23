@@ -15,6 +15,7 @@
 package quicraft
 
 import (
+	"fmt"
 	"sort"
 	"sync"
 	"testing"
@@ -1194,6 +1195,85 @@ func shardSeriesExists(t *testing.T, reg *prometheus.Registry, name, shardID str
 		}
 	}
 	return false
+}
+
+
+// touchEveryShardFamily drives every per-shard sample of the collector once
+// for shardID, so a gather shows every family that can carry its shard_id.
+func touchEveryShardFamily(c *PrometheusMetricsCollector, shardID uint64) {
+	c.ObserveProposalLatency(shardID, time.Millisecond)
+	c.ObserveCommitLatency(shardID, time.Millisecond)
+	c.ObserveApplyLatency(shardID, time.Millisecond)
+	c.ObserveReadIndexLatency(shardID, time.Millisecond)
+	c.IncProposalDropped(shardID)
+	c.ObserveProposalBatchSize(shardID, 4)
+	c.IncElection(shardID)
+	c.IncSnapshot(shardID)
+	c.IncPiggybackCommit(shardID)
+	c.IncMessagesSent(shardID, 2, 1)
+	c.IncMessagesReceived(shardID, 2, 1)
+	c.IncSnapshotsSent(shardID, 1024, time.Millisecond)
+	c.IncSnapshotsReceived(shardID, 1024, time.Millisecond)
+	c.IncSnapshotsRejected(shardID, "malformed")
+	c.IncMessagesDropped(shardID, 2, "queue_full")
+	c.IncUnauthorizedMessageDropped(shardID, 2, "not_member")
+	c.IncUnauthorizedSnapshotDropped(shardID, 2)
+}
+
+// shardFamilies gathers reg and returns the names of the families with at
+// least one series labelled shard_id=shardID.
+func shardFamilies(t *testing.T, reg *prometheus.Registry, shardID string) []string {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	var names []string
+	for _, mf := range families {
+	series:
+		for _, m := range mf.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "shard_id" && l.GetValue() == shardID {
+					names = append(names, mf.GetName())
+					break series
+				}
+			}
+		}
+	}
+	return names
+}
+
+// TestPrometheus_UnregisterShard_RemovesEveryShardSeries: UnregisterShard
+// removes every series carrying the shard's shard_id, the security counters
+// and the per-message counters included, and a late sample for the
+// unregistered shard does not create one again. The families are found by
+// gathering, so a family added later is covered without editing a list.
+func TestPrometheus_UnregisterShard_RemovesEveryShardSeries(t *testing.T) {
+	for _, perShard := range []bool{false, true} {
+		t.Run(fmt.Sprintf("PerShardMetrics=%v", perShard), func(t *testing.T) {
+			c := NewPrometheusMetricsCollectorWithConfig(config.MetricsConfig{PerShardMetrics: perShard})
+			c.EnablePerMessageMetrics = true
+			const shard = uint64(77)
+			const sid = "77"
+
+			c.RegisterShard(shard)
+			touchEveryShardFamily(c, shard)
+			before := shardFamilies(t, c.Registry, sid)
+			if len(before) == 0 {
+				t.Fatal("no gathered family carries the shard's shard_id before UnregisterShard")
+			}
+
+			c.UnregisterShard(shard)
+			if got := shardFamilies(t, c.Registry, sid); len(got) != 0 {
+				t.Fatalf("after UnregisterShard these families still carry shard_id=%s: %v (before: %v)", sid, got, before)
+			}
+
+			touchEveryShardFamily(c, shard)
+			if got := shardFamilies(t, c.Registry, sid); len(got) != 0 {
+				t.Fatalf("late samples re-created shard_id=%s series in: %v", sid, got)
+			}
+		})
+	}
 }
 
 // TestPrometheus_UnauthorizedMessageMetric_BoundedCardinality is a

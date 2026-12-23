@@ -5583,11 +5583,12 @@ func TestExportSnapshot_NoSnapshotInLogDB(t *testing.T) {
 		t.Fatalf("StartShard failed: %v", startErr)
 	}
 
-	// No snapshot saved in logdb, GetSnapshot returns ErrNoSnapshot.
+	// No snapshot saved in logdb: GetSnapshot returns ErrNoSnapshot, which
+	// ExportSnapshot reports as ErrSnapshotNotFound.
 	var buf bytes.Buffer
 	err = h.ExportSnapshot(context.Background(), 1, &buf)
-	if !errors.Is(err, logdb.ErrNoSnapshot) {
-		t.Errorf("ExportSnapshot error = %v, want logdb.ErrNoSnapshot", err)
+	if !errors.Is(err, ErrSnapshotNotFound) {
+		t.Errorf("ExportSnapshot error = %v, want ErrSnapshotNotFound", err)
 	}
 }
 
