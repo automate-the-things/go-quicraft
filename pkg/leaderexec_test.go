@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -905,6 +906,235 @@ func TestExecuteOnLeader_LeaderStoppedDuringTheHandlerWithholdsTheReply(t *testi
 	})
 }
 
+// TestExecuteOnLeader_LeaderPausedDuringTheHandlerWithholdsTheAnswer pauses
+// the leader while its handler runs. A paused leader's frozen Raft still
+// reports it leads, so only the pause flag tells the executor the pause is
+// handing leadership over: the answer, reply or failure, is withheld as a
+// deposed leader's, and the request goes to the next term's leader.
+func TestExecuteOnLeader_LeaderPausedDuringTheHandlerWithholdsTheAnswer(t *testing.T) {
+	for _, failing := range []bool{false, true} {
+		register := func(c *execCluster, gate1 chan struct{}) {
+			c.serve(map[uint64]chan struct{}{1: gate1})
+			if !failing {
+				return
+			}
+			c.hosts[1].UnregisterLeaderHandler(execShard)
+			if err := c.hosts[1].RegisterLeaderHandler(execShard, func(ctx context.Context, term uint64, _ []byte) ([]byte, error) {
+				c.mu.Lock()
+				c.runs[term] = append(c.runs[term], 1)
+				c.mu.Unlock()
+				c.started <- 1
+				<-gate1
+				return nil, errors.New("lease held by 7")
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Run(fmt.Sprintf("executor/failing=%v", failing), func(t *testing.T) {
+			c := newExecCluster(t)
+			gate1 := make(chan struct{})
+			register(c, gate1)
+			c.elect(1, 5, 1, 2, 3)
+			done := make(chan leaderExecOutcome, 1)
+			go c.hosts[1].executeLeaderRequest(context.Background(), c.nodes[1], 5, []byte("req"),
+				func(out leaderExecOutcome) { done <- out })
+			c.awaitStarted(1)
+			c.nodes[1].paused.Store(true)
+			close(gate1)
+			if out := <-done; out.status != leaderExecDeposed {
+				t.Fatalf("paused leader answered status %d (%q), want %d", out.status, out.payload, leaderExecDeposed)
+			}
+		})
+		t.Run(fmt.Sprintf("local/failing=%v", failing), func(t *testing.T) {
+			c := newExecCluster(t)
+			gate1 := make(chan struct{})
+			register(c, gate1)
+			c.elect(1, 5, 1, 2, 3)
+
+			// The attempt the caller makes, run from the test goroutine:
+			// the view stays on term 5, so the attempt returns only with
+			// the execution's own answer, which must be the withheld one.
+			type attempt struct {
+				out leaderExecOutcome
+				err error
+			}
+			direct := make(chan attempt, 1)
+			ns := c.nodes[1]
+			changed := ns.leaderChanged()
+			go func() {
+				out, _, err := c.hosts[1].executeInProcess(context.Background(), ns, 5, []byte("req"), changed)
+				direct <- attempt{out, err}
+			}()
+			c.awaitStarted(1)
+			ns.paused.Store(true)
+			close(gate1)
+			if a := <-direct; a.err != nil || a.out.status != leaderExecDeposed {
+				t.Fatalf("paused leader's attempt gave status %d (%q), err %v, want status %d",
+					a.out.status, a.out.payload, a.err, leaderExecDeposed)
+			}
+			awaitLocalExecutions(t, c.hosts[1])
+
+			// End to end, on a fresh cluster: no reply from the paused
+			// leader, then the reply of the term 6 leader.
+			c = newExecCluster(t)
+			gate1 = make(chan struct{})
+			register(c, gate1)
+			c.elect(1, 5, 1, 2, 3)
+			res := c.execute(context.Background(), 1, "req")
+			c.awaitStarted(1)
+			c.nodes[1].paused.Store(true)
+			close(gate1)
+			awaitLocalExecutions(t, c.hosts[1])
+			select {
+			case r := <-res:
+				t.Fatalf("paused leader answered: (%q, %v)", r.reply, r.err)
+			default:
+			}
+			c.quiet()
+
+			c.elect(3, 6, 1, 2, 3)
+			c.deliver(c.expect(proto.LeaderExec, 1, 3, 6))
+			c.deliver(c.expect(proto.LeaderExecResp, 3, 1, 6))
+			wantReply(t, c.result(res), "3@6:req")
+			c.wantRuns(map[uint64][]uint64{5: {1}, 6: {3}})
+		})
+		t.Run(fmt.Sprintf("remote/failing=%v", failing), func(t *testing.T) {
+			c := newExecCluster(t)
+			gate1 := make(chan struct{})
+			register(c, gate1)
+			c.elect(1, 5, 1, 2, 3)
+
+			res := c.execute(context.Background(), 2, "req")
+			c.deliver(c.expect(proto.LeaderExec, 2, 1, 5))
+			c.awaitStarted(1)
+			c.nodes[1].paused.Store(true)
+			close(gate1)
+
+			refusal := c.expect(proto.LeaderExecResp, 1, 2, 5)
+			if !refusal.Reject || refusal.LogIndex != leaderExecDeposed {
+				t.Fatalf("paused leader answered Reject %v status %d, want status %d",
+					refusal.Reject, refusal.LogIndex, leaderExecDeposed)
+			}
+			c.deliver(refusal)
+			c.quiet()
+
+			c.elect(3, 6, 2, 3)
+			c.deliver(c.expect(proto.LeaderExec, 2, 3, 6))
+			c.deliver(c.expect(proto.LeaderExecResp, 3, 2, 6))
+			wantReply(t, c.result(res), "3@6:req")
+			c.wantRuns(map[uint64][]uint64{5: {1}, 6: {3}})
+		})
+	}
+}
+
+// awaitLocalExecutions waits until every in-process execution h's router
+// counts has ended, its outcome delivered.
+func awaitLocalExecutions(t *testing.T, h *Host) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		h.leaderExec.local.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("in-process execution never ended")
+	}
+}
+
+// TestExecuteOnLeader_HandlerGoexitIsAFailure has the handler end its
+// goroutine with runtime.Goexit. The caller still gets an answer, a
+// *LeaderHandlerError, and the execution frees what it held: the slot of a
+// remote request, the count of a local one, so the router closes.
+func TestExecuteOnLeader_HandlerGoexitIsAFailure(t *testing.T) {
+	for _, caller := range []uint64{1, 2} {
+		t.Run(fmt.Sprintf("caller%d", caller), func(t *testing.T) {
+			c := newExecCluster(t)
+			if err := c.hosts[1].RegisterLeaderHandler(execShard, func(context.Context, uint64, []byte) ([]byte, error) {
+				runtime.Goexit()
+				return nil, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			c.elect(1, 5, 1, 2, 3)
+			res := c.execute(context.Background(), caller, "req")
+			if caller != 1 {
+				c.deliver(c.expect(proto.LeaderExec, 2, 1, 5))
+				c.deliver(c.expect(proto.LeaderExecResp, 1, 2, 5))
+			}
+			err := c.result(res).err
+			var failed *LeaderHandlerError
+			if !errors.As(err, &failed) || failed.LeaderID != 1 || failed.Term != 5 ||
+				!strings.Contains(failed.Message, "Goexit") {
+				t.Fatalf("err = %#v, want *LeaderHandlerError naming Goexit from replica 1 term 5", err)
+			}
+			r := c.hosts[1].leaderExec
+			if !waitUntil(10*time.Second, func() bool { return len(r.slots) == 0 }) {
+				t.Fatalf("execution slots held: %d", len(r.slots))
+			}
+			closed := make(chan struct{})
+			go func() {
+				r.close()
+				close(closed)
+			}()
+			select {
+			case <-closed:
+			case <-time.After(10 * time.Second):
+				t.Fatal("router close did not return")
+			}
+		})
+	}
+}
+
+// TestExecuteOnLeader_DefaultBound bounds a call whose ctx has no deadline
+// by the router's default bound, shortened here, and keeps a caller's own
+// deadline, however long.
+func TestExecuteOnLeader_DefaultBound(t *testing.T) {
+	const bound = 50 * time.Millisecond
+	t.Run("lost request", func(t *testing.T) {
+		c := newExecCluster(t)
+		c.serve(nil)
+		c.hosts[2].leaderExec.defaultBound = bound
+		c.elect(1, 5, 1, 2, 3)
+		res := c.execute(context.Background(), 2, "req")
+		if m := c.expect(proto.LeaderExec, 2, 1, 5); time.Duration(m.LogIndex) > bound {
+			t.Fatalf("forwarded budget %v, want at most %v", time.Duration(m.LogIndex), bound)
+		}
+		if r := c.result(res); !errors.Is(r.err, ErrTimeout) {
+			t.Fatalf("ExecuteOnLeader = (%q, %v), want ErrTimeout", r.reply, r.err)
+		}
+		c.quiet()
+	})
+	t.Run("no leader", func(t *testing.T) {
+		c := newExecCluster(t)
+		c.serve(nil)
+		c.hosts[2].leaderExec.defaultBound = bound
+		r := c.result(c.execute(context.Background(), 2, "req"))
+		var unavailable *LeaderUnavailableError
+		if !errors.As(r.err, &unavailable) || !errors.Is(r.err, ErrTimeout) {
+			t.Fatalf("ExecuteOnLeader = (%q, %v), want *LeaderUnavailableError matching ErrTimeout", r.reply, r.err)
+		}
+		c.quiet()
+	})
+	t.Run("caller deadline kept", func(t *testing.T) {
+		c := newExecCluster(t)
+		c.serve(nil)
+		c.hosts[2].leaderExec.defaultBound = bound
+		c.elect(1, 5, 1, 2, 3)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		defer cancel()
+		res := c.execute(ctx, 2, "req")
+		m := c.expect(proto.LeaderExec, 2, 1, 5)
+		if time.Duration(m.LogIndex) <= time.Minute {
+			t.Fatalf("forwarded budget %v, want the caller's hour", time.Duration(m.LogIndex))
+		}
+		c.deliver(m)
+		c.deliver(c.expect(proto.LeaderExecResp, 1, 2, 5))
+		wantReply(t, c.result(res), "1@5:req")
+	})
+}
+
 // TestExecuteOnLeader_FailedLeaderRefuses: a leader whose engine node has
 // failed steps no further Raft, and the latch leaves its leadership view as
 // it was. It neither executes nor answers with a reply: a remote caller is
@@ -1218,7 +1448,7 @@ func settleAttempts(ctx context.Context, t *testing.T, c *execCluster, n int,
 	for range n {
 		execCtx, cancel := h.leaderExec.bind(ctx)
 		done := make(chan leaderExecOutcome, 1)
-		done <- h.executeLeaderRequest(execCtx, ns, 5, []byte("req"))
+		h.executeLeaderRequest(execCtx, ns, 5, []byte("req"), func(out leaderExecOutcome) { done <- out })
 		cancel()
 		out, _, err := h.awaitAttempt(ctx, ns, 1, 5, done, ns.leaderChanged())
 		check(out, err)

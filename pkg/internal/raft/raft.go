@@ -1572,7 +1572,8 @@ func stepFollower(r *raft, msg proto.Message) error {
 // batch. Without this guard, multiple candidates can independently
 // reach quorum at the same term, violating Raft's safety property.
 // stepDownToFollower abandons a candidacy because a leader for this term (or
-// a later one) has made itself known.
+// a later one) has made itself known, or because a term-less local install
+// arrived (see below).
 //
 // It must never REGRESS the term. A locally injected message carries no term
 // -- the snapshot receive path builds InstallSnapshot with Term 0 -- and
@@ -1582,7 +1583,18 @@ func stepFollower(r *raft, msg proto.Message) error {
 // Election Safety violation: two leaders in one term. Reachable in production
 // whenever a follower catching up by snapshot has its election timer fire
 // mid-transfer and the install lands on the resulting candidate.
+//
+// A term-less InstallSnapshot is no evidence of who leads the current term, so
+// it steps down at the replica's own term with no leader: the term and the vote
+// are left as they are (becomeFollower clears the vote only when the term
+// changes), and handleSnapshot leaves the leader unrecorded. Every other
+// message, and any message that carries a term, steps down to max(msg.Term,
+// r.term) with msg.From as the leader.
 func (r *raft) stepDownToFollower(msg proto.Message) {
+	if msg.Type == proto.InstallSnapshot && msg.Term == 0 {
+		r.becomeFollower(r.term, noLeader)
+		return
+	}
 	term := msg.Term
 	if term < r.term {
 		term = r.term
@@ -2053,6 +2065,8 @@ func (r *raft) startElection() {
 			"replica", r.replicaID,
 			"term", r.term,
 			"last_index", r.log.lastIndex())
+		// Same stale-leaderID hazard as the refusing branches above.
+		r.leaderID = noLeader
 		return
 	}
 	if r.onCampaign != nil {
@@ -4178,8 +4192,9 @@ func votingBitsFor(addresses, witnesses, observers map[uint64]string, self uint6
 // chose. Election Safety says there is one leader per term, so a second claimant
 // at the current term is a stale duplicate or a forgery.
 //
-// The two unconditional writes below are why the gate has to come first rather
-// than only guarding the accepting branches. They run even on the REJECT path
+// The writes below (the timer reset, and the leader record) are why the gate
+// has to come first rather than only guarding the accepting branches. They run
+// even on the REJECT path
 // (a snapshot at or below the committed index), so before this gate any
 // authenticated shard member could hold a healthy follower's election timer at
 // zero indefinitely — and install itself as that follower's leaderID, which
@@ -4199,10 +4214,20 @@ func votingBitsFor(addresses, witnesses, observers map[uint64]string, self uint6
 // step()'s term gate does not run for it. Within raft the sender check below is
 // its only gate: the install is adopted only from the replica this one already
 // follows, or when it follows no one yet — the same power a member already has
-// through a higher-term message. stepCandidate
-// reaches the same state through stepDownToFollower. A replica with no leader
-// for this term yet (leaderID == noLeader) accepts, which is what keeps first
-// contact after an election working.
+// through a higher-term message. A replica with no leader for this term yet
+// (leaderID == noLeader) accepts, which is what keeps first contact after an
+// election working.
+//
+// LEADER RECORD. Only a message that carries a term names its sender as the
+// leader of that term. A term-less install accepted with no leader known
+// installs the snapshot, resets the election timer and answers the sender, but
+// leaves leaderID unset: the next Replicate or Heartbeat of the current term
+// records the leader. Recording the sender would name a leader for a term the
+// message says nothing about, and the leader-lease test would then deny
+// PreVotes and drop higher-term RequestVotes on its word, and refuse the real
+// leader of the term. stepCandidate reaches the same state through
+// stepDownToFollower, which steps down at the replica's own term with no
+// leader.
 //
 // LIVENESS: refusing costs at most one snapshot retry interval, and only in the
 // case where this replica has already accepted a DIFFERENT leader — which by
@@ -4272,7 +4297,13 @@ func (r *raft) handleSnapshot(msg proto.Message) error {
 	}
 
 	r.electionTick = 0
-	r.leaderID = msg.From
+	// Only a message that carries a term is evidence of who leads it. A
+	// term-less install (the host's local injection) reaches here only from
+	// the known leader, which stays recorded, or with no leader known, which
+	// stays so until a Replicate or Heartbeat of the current term names one.
+	if msg.Term != 0 {
+		r.leaderID = msg.From
+	}
 
 	ss := msg.Snapshot
 	if ss.Index <= r.log.committed {
