@@ -27,6 +27,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 )
@@ -575,6 +576,82 @@ func (f *syncFailFile) Sync() error {
 
 // TestAcked_FailedBatchLeavesTheMark: a batch whose flush fails is never
 // acknowledged, so its mark is never written.
+// countFS counts the writes and flushes made through each file it opens.
+type countFS struct {
+	FS
+	mu     sync.Mutex
+	writes map[string]int
+	syncs  map[string]int
+}
+
+type countFile struct {
+	File
+	fs   *countFS
+	name string
+}
+
+func (c *countFS) OpenFile(name string, flag int, perm fs.FileMode) (File, error) {
+	f, err := c.FS.OpenFile(name, flag, perm)
+	if err != nil {
+		return nil, err
+	}
+	return &countFile{File: f, fs: c, name: filepath.Base(name)}, nil
+}
+
+func (c *countFS) count(m map[string]int, name string) {
+	c.mu.Lock()
+	m[name]++
+	c.mu.Unlock()
+}
+
+func (f *countFile) WriteAt(b []byte, off int64) (int, error) {
+	f.fs.count(f.fs.writes, f.name)
+	return f.File.WriteAt(b, off)
+}
+
+func (f *countFile) Write(b []byte) (int, error) {
+	f.fs.count(f.fs.writes, f.name)
+	return f.File.Write(b)
+}
+
+func (f *countFile) Sync() error {
+	f.fs.count(f.fs.syncs, f.name)
+	return f.File.Sync()
+}
+
+// TestAcked_AppendBatchAddsNoFlush counts what the mark costs one append
+// batch: one slot write into the page cache, and no flush of its own beyond
+// one a second.
+func TestAcked_AppendBatchAddsNoFlush(t *testing.T) {
+	dir := t.TempDir()
+	cfs := &countFS{FS: DefaultFS(), writes: map[string]int{}, syncs: map[string]int{}}
+	db := openAckedDB(t, dir, WithFS(cfs), WithMaxFileSize(64<<20))
+	defer closeLogHoldDB(t, db)
+	saveAckedBatch(t, db, []uint64{1}, 1, 1)
+
+	cfs.mu.Lock()
+	clear(cfs.writes)
+	clear(cfs.syncs)
+	cfs.mu.Unlock()
+	const batches = 40
+	start := time.Now()
+	for i := uint64(0); i < batches; i++ {
+		saveAckedBatch(t, db, []uint64{1}, 2+i, 1)
+	}
+	elapsed := time.Since(start)
+
+	cfs.mu.Lock()
+	defer cfs.mu.Unlock()
+	t.Logf("%d batches in %v: ACKED writes %d, ACKED flushes %d, segment flushes %d",
+		batches, elapsed, cfs.writes[ackedFilename], cfs.syncs[ackedFilename], cfs.syncs["000000.log"])
+	if got := cfs.writes[ackedFilename]; got > batches {
+		t.Fatalf("ACKED written %d times for %d batches; want at most one slot write a batch", got, batches)
+	}
+	if got, limit := cfs.syncs[ackedFilename], 1+int(elapsed/ackedSyncInterval); got > limit {
+		t.Fatalf("ACKED flushed %d times in %v; want at most %d (one a second)", got, elapsed, limit)
+	}
+}
+
 func TestAcked_FailedBatchLeavesTheMark(t *testing.T) {
 	dir := t.TempDir()
 	sfs := &syncFailFS{FS: DefaultFS()}
