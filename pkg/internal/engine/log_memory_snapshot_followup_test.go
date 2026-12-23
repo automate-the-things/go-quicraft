@@ -27,7 +27,7 @@ func TestCompactionOverhead_ReadsSuffixWithinBudget(t *testing.T) {
 	req := snapshotRequest{shardID: 7, replicaID: 1, node: node, save: true}
 
 	got := p.compactionOverheadByBytes(req, cfg, 2000)
-	want := uint64(budget / testEntryBytes(1<<20))
+	want := budget / testEntryBytes(1<<20)
 	if got != want {
 		t.Fatalf("kept %d entries, want %d", got, want)
 	}
