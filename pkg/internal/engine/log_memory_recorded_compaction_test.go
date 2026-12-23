@@ -130,7 +130,7 @@ func TestRecordedCompaction_EmptyFilepathChecksResolvedArtifact(t *testing.T) {
 			bare := rec
 			bare.Filepath = ""
 			ldb.snapshotTestLogDB.mu.Lock()
-			ldb.snapshotTestLogDB.snapshots[7] = bare
+			ldb.snapshots[7] = bare
 			ldb.snapshotTestLogDB.mu.Unlock()
 			tc.break_(t, dir)
 
