@@ -120,6 +120,32 @@ func TestTranslateResultCode(t *testing.T) {
 		{name: "draining", err: quicraft.ErrDraining, want: RequestDropped},
 		{name: "shard_paused", err: quicraft.ErrShardPaused, want: RequestDropped},
 		{name: "unknown", err: errors.New("no mapping"), want: RequestAborted},
+		// An unknown outcome is never Dropped: Dropped promises nothing was
+		// submitted, and a retry without a session could apply it twice.
+		{name: "maybe_applied_not_leader", err: &quicraft.MaybeAppliedError{Err: quicraft.ErrNotLeader}, want: RequestTimeout},
+		{name: "maybe_applied_dropped", err: &quicraft.MaybeAppliedError{Err: quicraft.ErrDropped}, want: RequestTimeout},
+		{name: "maybe_applied_disk_full", err: &quicraft.MaybeAppliedError{Err: quicraft.ErrDiskFull}, want: RequestTimeout},
+		{name: "wrapped_maybe_applied_not_leader", err: fmt.Errorf("propose: %w", &quicraft.MaybeAppliedError{Err: quicraft.ErrNotLeader}), want: RequestTimeout},
+		{name: "maybe_applied_timeout", err: &quicraft.MaybeAppliedError{Err: quicraft.ErrTimeout}, want: RequestTimeout},
+		{name: "transfer_in_progress", err: quicraft.ErrTransferInProgress, want: RequestDropped},
+		// Membership refusals never entered the log: Rejected.
+		{name: "stale_config_change", err: quicraft.ErrStaleConfigChange, want: RequestRejected},
+		{name: "stale_config_change_typed", err: &quicraft.StaleConfigChangeError{ShardID: 1, Expected: 2, Got: 3}, want: RequestRejected},
+		{name: "node_already_exists", err: quicraft.ErrNodeAlreadyExists, want: RequestRejected},
+		{name: "node_not_found", err: quicraft.ErrNodeNotFound, want: RequestRejected},
+		{name: "node_removed", err: quicraft.ErrNodeRemoved, want: RequestRejected},
+		{name: "too_many_voting_members", err: quicraft.ErrTooManyVotingMembers, want: RequestRejected},
+		{name: "too_many_witnesses", err: quicraft.ErrTooManyWitnesses, want: RequestRejected},
+		{name: "remove_last_voter", err: quicraft.ErrRemoveLastVoter, want: RequestRejected},
+		{name: "remove_last_full_replica", err: quicraft.ErrRemoveLastFullReplica, want: RequestRejected},
+		{name: "breaks_full_replica_majority", err: quicraft.ErrBreaksFullReplicaMajority, want: RequestRejected},
+		{name: "zero_replica_id", err: quicraft.ErrZeroReplicaID, want: RequestRejected},
+		{name: "empty_address", err: quicraft.ErrEmptyAddress, want: RequestRejected},
+		{name: "removed_member_identity", err: quicraft.ErrRemovedMemberIdentity, want: RequestRejected},
+		{name: "duplicate_member_address", err: quicraft.ErrDuplicateMemberAddress, want: RequestRejected},
+		{name: "duplicate_member_identity", err: quicraft.ErrDuplicateMemberIdentity, want: RequestRejected},
+		{name: "member_identity_required", err: quicraft.ErrMemberIdentityRequired, want: RequestRejected},
+		{name: "wrapped_node_not_found", err: fmt.Errorf("shard 1: %w", quicraft.ErrNodeNotFound), want: RequestRejected},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

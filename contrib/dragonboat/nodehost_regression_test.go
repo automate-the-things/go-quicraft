@@ -27,6 +27,7 @@ import (
 
 	dbClient "github.com/jeremyhahn/go-quicraft/contrib/dragonboat/client"
 	dbConfig "github.com/jeremyhahn/go-quicraft/contrib/dragonboat/config"
+	dbSM "github.com/jeremyhahn/go-quicraft/contrib/dragonboat/statemachine"
 	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 )
 
@@ -1140,5 +1141,245 @@ func TestWriteRemovalMarker_MissingNodeHostDirIsReported(t *testing.T) {
 	}
 	if _, statErr := os.Stat(parent); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("NodeHostDir was recreated: stat = %v", statErr)
+	}
+}
+
+// blockingStateMachine blocks in Update on a "block" command until release
+// is closed, so a proposal stays in flight while the test acts.
+type blockingStateMachine struct {
+	testStateMachine
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (sm *blockingStateMachine) Update(entry dbSM.Entry) (dbSM.Result, error) {
+	if string(entry.Cmd) == "block" {
+		select {
+		case sm.entered <- struct{}{}:
+		default:
+		}
+		<-sm.release
+	}
+	return sm.testStateMachine.Update(entry)
+}
+
+// A proposal in flight when StopShard stops its shard ends with quicraft's
+// ErrAborted. Dragonboat reports a request ended by shard closure as
+// RequestTerminated, which is what RequestTerminated's comment promises.
+func TestStopShard_InFlightProposalReportsTerminated(t *testing.T) {
+	nh := newTestNodeHost(t)
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce bool
+	unblock := func() {
+		if !releaseOnce {
+			releaseOnce = true
+			close(release)
+		}
+	}
+	t.Cleanup(unblock)
+	startTestShardWith(t, nh, 1, 1, func(uint64, uint64) dbSM.IStateMachine {
+		return &blockingStateMachine{entered: entered, release: release}
+	})
+
+	// The first proposal holds the apply worker inside Update; the second
+	// is then in flight behind it when the shard stops.
+	first, err := nh.Propose(nh.GetNoOPSession(1), []byte("block"), 10*time.Second)
+	if err != nil {
+		t.Fatalf("Propose(block): %v", err)
+	}
+	defer first.Release()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("state machine never entered Update")
+	}
+	rs, err := nh.Propose(nh.GetNoOPSession(1), []byte("second"), 10*time.Second)
+	if err != nil {
+		t.Fatalf("Propose(second): %v", err)
+	}
+	defer rs.Release()
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- nh.StopShard(1) }()
+
+	var result RequestResult
+	select {
+	case result = <-rs.AppliedC():
+	case <-time.After(5 * time.Second):
+		unblock()
+		select {
+		case result = <-rs.AppliedC():
+		case <-time.After(5 * time.Second):
+			t.Fatal("in-flight proposal never resolved")
+		}
+	}
+	unblock()
+	if err := <-stopped; err != nil {
+		t.Fatalf("StopShard: %v", err)
+	}
+	if !result.Terminated() {
+		t.Fatalf("in-flight proposal on a stopped shard: got %v, want RequestTerminated", result.code)
+	}
+}
+
+// A snapshot request keeps RequestAborted for quicraft's ErrAborted: there it
+// also means a transient refusal that a retry clears.
+func TestStopShard_SnapshotWrapperKeepsAborted(t *testing.T) {
+	if got := translateResultCode(quicraft.ErrAborted); got != RequestAborted {
+		t.Fatalf("translateResultCode(ErrAborted) = %v, want RequestAborted", got)
+	}
+	rs := wrapShardRequestState(nil, 1, nil, false)
+	if !rs.abortTerminates {
+		t.Fatal("wrapShardRequestState: abortTerminates not set")
+	}
+	if wrapRequestState(nil, 1, nil, false).abortTerminates {
+		t.Fatal("wrapRequestState (snapshots): abortTerminates set")
+	}
+}
+
+// A session registration the state machine refuses (it returned a value
+// other than the client ID) is reported as RequestRejected, Dragonboat's
+// code for a refused session, not the generic RequestAborted.
+func TestTranslateResultCode_RegisterSessionRefused(t *testing.T) {
+	refused := &quicraft.SessionError{ClientID: 7, Op: "register", Err: quicraft.ErrInvalidOperation}
+	if got := registerSessionResult(refused).code; got != RequestRejected {
+		t.Fatalf("refused registration: got %v, want RequestRejected", got)
+	}
+	if got := registerSessionResult(quicraft.ErrTimeout).code; got != RequestTimeout {
+		t.Fatalf("registration timeout: got %v, want RequestTimeout", got)
+	}
+	other := &quicraft.SessionError{ClientID: 7, Op: "close", Err: quicraft.ErrInvalidOperation}
+	if got := registerSessionResult(other).code; got == RequestRejected {
+		t.Fatalf("a close error is not a refused registration: got %v", got)
+	}
+}
+
+// startUnreadyReplica starts replica 1 of a three-member shard on nh with
+// WaitReady set. The other two members never start, so no leader appears.
+func startUnreadyReplica(nh *NodeHost, shardID uint64) error {
+	members := map[uint64]Target{
+		1: nh.RaftAddress(),
+		2: "localhost:63998",
+		3: "localhost:63999",
+	}
+	cfg := dbConfig.Config{
+		ShardID:      shardID,
+		ReplicaID:    1,
+		ElectionRTT:  5,
+		HeartbeatRTT: 1,
+		CheckQuorum:  true,
+		WaitReady:    true,
+	}
+	return nh.StartReplica(members, false, testSMFactory(), cfg)
+}
+
+// WaitReady gives up after its timeout: the start returns nil, logs a
+// warning, and the shard still has no leader.
+func TestWaitReady_TimeoutReturnsNilWithoutLeader(t *testing.T) {
+	saved := waitReadyTimeout
+	waitReadyTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { waitReadyTimeout = saved })
+
+	nh := newTestNodeHost(t)
+	start := time.Now()
+	if err := startUnreadyReplica(nh, 1); err != nil {
+		t.Fatalf("StartReplica with WaitReady: %v, want nil after the timeout", err)
+	}
+	if elapsed := time.Since(start); elapsed < waitReadyTimeout {
+		t.Fatalf("StartReplica returned after %v, before the %v wait", elapsed, waitReadyTimeout)
+	}
+	if _, _, valid, err := nh.GetLeaderID(1); err != nil || valid {
+		t.Fatalf("GetLeaderID = valid %v, err %v; want no leader", valid, err)
+	}
+}
+
+// A shard stopped, or a host closed, while WaitReady polls never becomes
+// ready: the wait returns at once instead of running out its full timeout.
+func TestWaitReady_ReturnsWhenShardStoppedOrHostClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop func(nh *NodeHost) error
+	}{
+		{"StopShard", func(nh *NodeHost) error { return nh.StopShard(1) }},
+		{"Close", func(nh *NodeHost) error { nh.Close(); return nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if waitReadyTimeout < 20*time.Second {
+				t.Fatalf("waitReadyTimeout = %v; the test needs the long production wait", waitReadyTimeout)
+			}
+			nh := newTestNodeHost(t)
+			done := make(chan error, 1)
+			go func() { done <- startUnreadyReplica(nh, 1) }()
+
+			// Stop once the shard is registered and the wait is polling.
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				if _, err := nh.GetShardMembership(1); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("shard never registered")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			time.Sleep(50 * time.Millisecond)
+			if err := tc.stop(nh); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("StartReplica: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("WaitReady kept polling after the shard was stopped")
+			}
+		})
+	}
+}
+
+// A nil create function is refused with the invalid-config error before
+// anything is stored or registered; it must not panic in StartShard, and a
+// later start of the same replica with a real function succeeds.
+func TestStartShard_NilCreateFunctionRejected(t *testing.T) {
+	members := func(nh *NodeHost) map[uint64]Target { return map[uint64]Target{1: nh.RaftAddress()} }
+	cfg := dbConfig.Config{ShardID: 1, ReplicaID: 1, ElectionRTT: 5, HeartbeatRTT: 1}
+	for _, tc := range []struct {
+		name string
+		nil  func(nh *NodeHost) error
+		real func(nh *NodeHost) error
+	}{
+		{
+			"StartReplica",
+			func(nh *NodeHost) error { return nh.StartReplica(members(nh), false, nil, cfg) },
+			func(nh *NodeHost) error { return nh.StartReplica(members(nh), false, testSMFactory(), cfg) },
+		},
+		{
+			"StartConcurrentReplica",
+			func(nh *NodeHost) error { return nh.StartConcurrentReplica(members(nh), false, nil, cfg) },
+			func(nh *NodeHost) error {
+				return nh.StartConcurrentReplica(members(nh), false, testConcurrentSMFactory(), cfg)
+			},
+		},
+		{
+			"StartOnDiskReplica",
+			func(nh *NodeHost) error { return nh.StartOnDiskReplica(members(nh), false, nil, cfg) },
+			func(nh *NodeHost) error { return nh.StartOnDiskReplica(members(nh), false, testOnDiskSMFactory(), cfg) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nh := newTestNodeHost(t)
+			err := tc.nil(nh)
+			if !errors.Is(err, ErrInvalidShardSettings) {
+				t.Fatalf("%s(nil create) = %v, want ErrInvalidShardSettings", tc.name, err)
+			}
+			if _, ok := nh.shardConfigs.Load(uint64(1)); ok {
+				t.Fatalf("%s(nil create) stored the shard config", tc.name)
+			}
+			if err := tc.real(nh); err != nil {
+				t.Fatalf("%s with a real create function after the refusal: %v", tc.name, err)
+			}
+		})
 	}
 }
