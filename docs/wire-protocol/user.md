@@ -10,7 +10,7 @@ a layout. The third is where the damage happens.
 
 ## Before you start
 
-- Go 1.27.4 or later, and `github.com/jeremyhahn/go-quicraft` as a dependency.
+- Go 1.27.5 or later, and `github.com/jeremyhahn/go-quicraft` as a dependency.
 - Every node and every consuming repository built from the same commit. Between
   releases layouts change in place without a version move
   ([format versioning](../compatibility/architecture.md#format-versioning)), so

@@ -1,8 +1,8 @@
 <img src="assets/logo.svg" width="600">
 
-[![Go](https://img.shields.io/badge/Go-1.27.4-blue.svg)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.27.5-blue.svg)](https://go.dev/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-0.24.2--alpha-orange.svg)](VERSION)
+[![Version](https://img.shields.io/badge/Version-1.0.0--rc.2-orange.svg)](VERSION)
 
 QuicRaft is a multi-group Raft consensus library for Go. One process hosts
 many independent Raft groups (shards), replicas talk to each other over QUIC
@@ -33,7 +33,7 @@ client sessions for at-most-once proposals.
 
 ## Status
 
-The current version is **0.24.2-alpha**, a pre-release. QuicRaft has not had a
+The current version is **1.0.0-rc.2**, a release candidate. QuicRaft has not had a
 1.0 release, so:
 
 - The public API may still change between minor versions.
@@ -53,7 +53,7 @@ before upgrading.
 go get github.com/jeremyhahn/go-quicraft
 ```
 
-Requires Go 1.27.4 or later. The public API is under
+Requires Go 1.27.5 or later. The public API is under
 `github.com/jeremyhahn/go-quicraft/pkg` (imported as `quicraft` below).
 
 QuicRaft depends on [go-enclave](https://github.com/jeremyhahn/go-enclave) for
