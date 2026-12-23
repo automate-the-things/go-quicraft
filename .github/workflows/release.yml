@@ -268,7 +268,7 @@ jobs:
 
       - name: Upload Trivy SARIF
         if: always() && github.server_url == 'https://github.com'
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v3
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v3
         with:
           sarif_file: trivy-results.sarif
           category: trivy-fs-release
@@ -1013,7 +1013,7 @@ jobs:
       # executable step between: it only covers the window it precedes.
       - name: Create GitHub Release
         # LOCAL (go-quicraft): softprops/action-gh-release v3.0.5 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ github.ref_name }}
           name: v${{ needs.validate.outputs.version }}
