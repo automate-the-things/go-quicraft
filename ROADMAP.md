@@ -65,6 +65,7 @@ The [`v1.0.0 release candidate`](../../milestone/4) rows, in order; code on each
 - **consensus-fault-evidence** — linearizability checked against live replicas under network faults, membership changes, snapshot recovery and transfer — [#1466](../../issues/1466) — planned
 - **relocate-replica** — a stopped replica continues under another data directory with the same replica ID, identity and membership; adds log record type `0x10`, so it lands before formats freeze — [#1706](../../issues/1706) — planned
 - **peer-verification-hook** — a host-supplied hook proves and checks every transport peer over the TLS exporter before any Raft message is accepted; go-qrdb `pq-cluster-pki` fills it — [#1712](../../issues/1712) — planned
+- **docs-match-main** — the SPEC statuses, every `docs/<feature>/` folder, the README, the API and SDK reference and the operator guides describe what main does today — [#1740](../../issues/1740) — planned
 
 ## Later
 
