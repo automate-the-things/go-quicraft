@@ -86,7 +86,7 @@ func TestPeerProof_ClusterWithHooksElectsAndReplicates(t *testing.T) {
 			NoSyncWAL:       true,
 			TransportConfig: config.TransportConfig{MTLSConfig: leaves[i]},
 		}
-		h, err := NewHost(cfg, WithoutEncryption(), withPeerVerifier(v))
+		h, err := NewHost(cfg, WithoutEncryption(), WithPeerVerifier(v))
 		if err != nil {
 			t.Fatalf("NewHost[%d]: %v", i, err)
 		}

@@ -298,8 +298,11 @@ unknown flag.
   the redacted reason phrase. Locally the refusal is a `*PeerVerificationError`
   (`ErrPeerVerification`): the remote address, inbound or outbound, the reason
   and the cause, the hook's error included. Each refusal is counted
-  (`PeerRefusals`), logged at the sampled rate of a protocol violation, and
-  handed to `Config.OnPeerRefused(remote, err)`.
+  (`PeerRefusals`), logged at the sampled rate of a protocol violation,
+  handed to `Config.OnPeerRefused(remote, err)` and delivered to
+  `EventListener.OnPeerVerificationFailed`: an inbound refusal from the
+  accept side, a refused dial with its connection report, before
+  `OnConnectionFailed`.
 - **Mixed pairs.** A node with a hook and a node without refuse each other in
   both directions, so a running cluster cannot be converted by rolling restart
   without the two groups parting.
