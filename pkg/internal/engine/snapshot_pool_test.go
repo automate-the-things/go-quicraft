@@ -2806,7 +2806,6 @@ func TestSnapshotPool_Metrics_IncSnapshot(t *testing.T) {
 	}
 }
 
-
 // TestSnapshotPool_Metrics_IncSnapshot_NonAdvancingSaveNotCounted verifies
 // that a second save at the same applied index, which finds the recorded
 // snapshot current and writes nothing (index 0, no error), is not counted

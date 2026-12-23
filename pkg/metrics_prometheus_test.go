@@ -17,6 +17,7 @@ package quicraft
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -222,6 +223,47 @@ func TestNewPrometheusMetricsCollector(t *testing.T) {
 		if !found {
 			t.Errorf("expected metric family %q not found in registry", name)
 		}
+	}
+}
+
+// TestPrometheusMetrics_CommitAndApplyHelpDescribeObservedValue verifies,
+// in both the per-shard and the aggregated mode, that the gathered Help of
+// the commit and apply metrics describes what the engine observes: shard
+// updates per commit-worker save, hand-off to durable local save, and time
+// in the state machine's apply calls.
+func TestPrometheusMetrics_CommitAndApplyHelpDescribeObservedValue(t *testing.T) {
+	want := map[string]string{
+		"quicraft_raft_commit_batch_size":      "Number of shard updates in one commit-worker save, one per shard with work; not a number of log entries.",
+		"quicraft_raft_commit_latency_seconds": "Time from the step worker's hand-off of a shard update to the end of its durable local log save, on every replica; excludes proposal queueing and the quorum wait.",
+		"quicraft_raft_apply_latency_seconds":  "Time spent in the state machine's apply calls for one batch of committed entries; excludes the wait in the apply queue.",
+	}
+	for _, perShard := range []bool{true, false} {
+		t.Run(fmt.Sprintf("perShard=%v", perShard), func(t *testing.T) {
+			c := NewPrometheusMetricsCollectorWithConfig(config.MetricsConfig{PerShardMetrics: perShard})
+			c.ObserveCommitBatchSize(3)
+			c.ObserveCommitLatency(1, time.Millisecond)
+			c.ObserveApplyLatency(1, time.Millisecond)
+			families, err := c.Registry.Gather()
+			if err != nil {
+				t.Fatalf("Gather() failed: %v", err)
+			}
+			seen := 0
+			for _, mf := range families {
+				help, ok := want[mf.GetName()]
+				if !ok {
+					continue
+				}
+				seen++
+				// The aggregated mode appends a sentence naming the
+				// PerShardMetrics option; the description itself leads.
+				if got := mf.GetHelp(); got != help && (perShard || !strings.HasPrefix(got, help+" ")) {
+					t.Errorf("%s Help = %q, want %q", mf.GetName(), got, help)
+				}
+			}
+			if seen != len(want) {
+				t.Fatalf("gathered %d of the %d commit/apply families", seen, len(want))
+			}
+		})
 	}
 }
 

@@ -279,7 +279,7 @@ func NewPrometheusMetricsCollectorWithConfig(cfg config.MetricsConfig) *Promethe
 			Namespace: "quicraft",
 			Subsystem: "raft",
 			Name:      "commit_batch_size",
-			Help:      "Number of entries committed in a single batch.",
+			Help:      "Number of shard updates in one commit-worker save, one per shard with work; not a number of log entries.",
 			Buckets:   batchSizeBuckets,
 		}),
 
@@ -442,9 +442,9 @@ func NewPrometheusMetricsCollectorWithConfig(cfg config.MetricsConfig) *Promethe
 		c.proposalLatencyVec = newShardHistogramVec("raft", "proposal_latency_seconds",
 			"End-to-end proposal latency from Propose to Result.", latencyBuckets)
 		c.commitLatencyVec = newShardHistogramVec("raft", "commit_latency_seconds",
-			"Latency from proposal submission to commit confirmation.", latencyBuckets)
+			"Time from the step worker's hand-off of a shard update to the end of its durable local log save, on every replica; excludes proposal queueing and the quorum wait.", latencyBuckets)
 		c.applyLatencyVec = newShardHistogramVec("raft", "apply_latency_seconds",
-			"Latency from commit to state machine apply.", latencyBuckets)
+			"Time spent in the state machine's apply calls for one batch of committed entries; excludes the wait in the apply queue.", latencyBuckets)
 		c.readIndexLatencyVec = newShardHistogramVec("raft", "read_index_latency_seconds",
 			"End-to-end ReadIndex latency from submission to read confirmation.", latencyBuckets)
 		c.proposalBatchSizeVec = newShardHistogramVec("raft", "proposal_batch_size",
@@ -479,9 +479,9 @@ func NewPrometheusMetricsCollectorWithConfig(cfg config.MetricsConfig) *Promethe
 		c.proposalLatencyHost = newHostHistogram("raft", "proposal_latency_seconds",
 			"End-to-end proposal latency from Propose to Result.", latencyBuckets)
 		c.commitLatencyHost = newHostHistogram("raft", "commit_latency_seconds",
-			"Latency from proposal submission to commit confirmation.", latencyBuckets)
+			"Time from the step worker's hand-off of a shard update to the end of its durable local log save, on every replica; excludes proposal queueing and the quorum wait.", latencyBuckets)
 		c.applyLatencyHost = newHostHistogram("raft", "apply_latency_seconds",
-			"Latency from commit to state machine apply.", latencyBuckets)
+			"Time spent in the state machine's apply calls for one batch of committed entries; excludes the wait in the apply queue.", latencyBuckets)
 		c.readIndexLatencyHost = newHostHistogram("raft", "read_index_latency_seconds",
 			"End-to-end ReadIndex latency from submission to read confirmation.", latencyBuckets)
 		c.proposalBatchSizeHost = newHostHistogram("raft", "proposal_batch_size",
@@ -709,7 +709,10 @@ func (c *PrometheusMetricsCollector) ObserveProposalLatency(shardID uint64, d ti
 	observerFor(c.proposalLatencyVec, c.proposalLatencyHost, shardID).Observe(d.Seconds())
 }
 
-// ObserveCommitLatency records the commit latency for the given shard.
+// ObserveCommitLatency records, for the given shard, the time from the step
+// worker's hand-off of an update to the end of its durable local log save. It
+// is observed on every replica and excludes proposal queueing and the quorum
+// wait.
 func (c *PrometheusMetricsCollector) ObserveCommitLatency(shardID uint64, d time.Duration) {
 	if sm := c.getShard(shardID); sm != nil {
 		sm.commitLatency.Observe(d.Seconds())
@@ -721,7 +724,9 @@ func (c *PrometheusMetricsCollector) ObserveCommitLatency(shardID uint64, d time
 	observerFor(c.commitLatencyVec, c.commitLatencyHost, shardID).Observe(d.Seconds())
 }
 
-// ObserveApplyLatency records the apply latency for the given shard.
+// ObserveApplyLatency records, for the given shard, the time spent in the
+// state machine's apply calls for one batch of committed entries, excluding
+// the wait in the apply queue.
 func (c *PrometheusMetricsCollector) ObserveApplyLatency(shardID uint64, d time.Duration) {
 	if sm := c.getShard(shardID); sm != nil {
 		sm.applyLatency.Observe(d.Seconds())
@@ -772,8 +777,8 @@ func (c *PrometheusMetricsCollector) ObserveProposalBatchSize(shardID uint64, si
 	observerFor(c.proposalBatchSizeVec, c.proposalBatchSizeHost, shardID).Observe(float64(size))
 }
 
-// ObserveCommitBatchSize records the number of entries committed in a single
-// batch.
+// ObserveCommitBatchSize records the number of shard updates in one
+// commit-worker save: one per shard with work, not a number of log entries.
 func (c *PrometheusMetricsCollector) ObserveCommitBatchSize(size int) {
 	c.commitBatchSize.Observe(float64(size))
 }

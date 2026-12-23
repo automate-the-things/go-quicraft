@@ -1497,7 +1497,6 @@ func TestReceiveChunks_TruncatedTransferNotCommitted(t *testing.T) {
 	}
 }
 
-
 // incompleteTransferChunks builds n chunks of a transfer that declares
 // count chunks.
 func incompleteTransferChunks(n int, count uint64) []proto.SnapshotChunk {
