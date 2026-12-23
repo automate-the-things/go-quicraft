@@ -823,7 +823,7 @@ func (p *Peer) DrainFreeOrderMessages() []proto.Message {
 // heartbeatRespFreeOrder reports whether a HeartbeatResp may leave before the WAL write: hard state equals durableState, the log is unmoved, nothing is unpersisted.
 func (p *Peer) heartbeatRespFreeOrder() bool {
 	r := p.r
-	if p.stateUnpersisted || p.hasPendingSnapshot ||
+	if p.stateUnpersisted || p.hasPendingSnapshot || r.logHold.unsaved() ||
 		r.term != p.durableState.Term ||
 		r.vote != p.durableState.Vote ||
 		r.voteWindowOwed != p.durableState.VoteWindow ||
@@ -1714,6 +1714,10 @@ func (p *Peer) HasUpdate(lastApplied uint64) bool {
 	if p.configFault != nil {
 		return true
 	}
+	// A log hold not yet on disk, or the end of one, is an update of its own.
+	if p.r.logHoldOwed() {
+		return true
+	}
 	if len(p.r.msgs) > 0 {
 		return true
 	}
@@ -1834,7 +1838,9 @@ func (p *Peer) GetUpdate(moreEntriesToApply bool, lastApplied uint64) (proto.Upd
 	// persistence: no entries, no state change, no snapshot. The step
 	// worker uses this to bypass the commit/apply pipeline, eliminating
 	// unnecessary LogDB writes and goroutine hops for ReadIndex.
+	p.r.offerLogHold(&update, true)
 	update.ReadOnly = !stateChanged &&
+		update.LogHold.Index == 0 && !update.LogHoldEnd &&
 		len(update.EntriesToSave) == 0 &&
 		len(update.CommittedEntries) == 0 &&
 		update.Snapshot.Index == 0
@@ -1966,6 +1972,9 @@ func (p *Peer) GetPiggybackUpdate(lastApplied uint64) (proto.Update, error) {
 	if pooled != nil {
 		update.SetCommittedEntriesPooled(pooled)
 	}
+	// A log hold not yet on disk is saved before this hard state. The end
+	// of a hold is left to a full update, which carries the entries.
+	p.r.offerLogHold(&update, false)
 	// Drain pending messages produced by processCommitPendingInbox
 	// (e.g., broadcastAppend Replicate after tryCommit).
 	//
@@ -2164,6 +2173,8 @@ func (p *Peer) Commit(update proto.Update) error {
 	if !update.ReadOnly {
 		p.durableState = update.State
 	}
+	// The update's log hold, or the end of it, is on disk now too.
+	p.r.logHoldCommitted(&update)
 
 	// Persistence edge: tryCommit uses the leader's durable index
 	// (inmem.savedTo) as its own match, so a commit that was blocked only

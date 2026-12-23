@@ -655,6 +655,10 @@ type raft struct {
 	// Read only when the tick interval is set (setTickInterval), so it sits
 	// last, clear of the fields the step and tick paths touch.
 	leaseDriftPPM uint64
+
+	// logHold is this replica's log hold (log_hold.go): while it is in force
+	// the replica grants no vote, starts no campaign and refuses a transfer.
+	logHold logHoldState
 }
 
 // newRaft creates a new raft state machine with the given configuration
@@ -751,6 +755,14 @@ func newRaft(cfg config.Config, logdb LogReader) (*raft, error) {
 		r.vote = state.Vote
 	}
 	r.armVoteHoldDown(state.VoteWindow)
+	// A saved log hold is in force from construction. A commit index above
+	// the recovered log is evidence of its own: the replica is held before
+	// the lowered commit index can be written (the host saves that hold
+	// before it builds the peer, so it is normally loaded here).
+	if err := r.loadLogHold(logdb); err != nil {
+		return nil, err
+	}
+	r.logHoldOnRecoveryClamp()
 	// Start as follower.
 	r.becomeFollower(r.term, noLeader)
 
@@ -1402,6 +1414,12 @@ func (r *raft) step(msg proto.Message) error {
 		return nil
 	}
 
+	// The empty-log rule of the log hold (log_hold.go) decides on a leader
+	// message before its term is adopted.
+	if r.logHoldDropsLeaderMessage(msg) {
+		return nil
+	}
+
 	// A remote TimeoutNow at a higher term is checked against the leader and
 	// term this replica recognizes BEFORE the term handling below runs: that
 	// handling adopts a TimeoutNow sender as leader at the new term, after
@@ -1676,6 +1694,7 @@ func tickFollower(r *raft) {
 	}
 
 	r.tickRateLimit()
+	r.tickLogHold()
 
 	r.electionTick++
 	if r.electionTick >= r.randomizedElectionTimeout {
@@ -1707,6 +1726,7 @@ func tickFollower(r *raft) {
 // tickCandidate advances the candidate tick. Restarts the election if
 // the election timer expires.
 func tickCandidate(r *raft) {
+	r.tickLogHold()
 	r.electionTick++
 	if r.electionTick >= r.randomizedElectionTimeout {
 		slog.Debug("election timeout reached",
@@ -1902,6 +1922,12 @@ func (r *raft) configCurrentForCampaign() bool {
 
 // startElection starts an election (PreVote if enabled); never blocked on uncommitted log content, and never run by a removed replica.
 func (r *raft) startElection() {
+	// A held replica starts no campaign, also in a shard with one voter. It
+	// forgets the leader for the same reason as the branches below.
+	if r.logHeld() {
+		r.leaderID = noLeader
+		return
+	}
 	if r.isWitness || r.selfRemoved {
 		// Reaching here means the election timeout expired without a heartbeat.
 		// Forget the leader for the SAME reason the joining branch below does:
@@ -2273,6 +2299,20 @@ func (r *raft) handleVoteRequest(msg proto.Message) error {
 			"pre_vote", isPreVote)
 	}
 
+	// The log hold refuses every vote and pre-vote, transfer votes included,
+	// and an empty log grants none to a longer one (log_hold.go). Asked even
+	// when the vote is already refused: a longer log is evidence either way.
+	if r.logHoldRefusesVote(msg) && canVote {
+		canVote = false
+		slog.Warn("vote refused: this replica is held",
+			"shard", r.shardID,
+			"replica", r.replicaID,
+			"candidate", msg.From,
+			"term", r.term,
+			"msg_term", msg.Term,
+			"pre_vote", isPreVote)
+	}
+
 	// PreVote response term depends on the outcome:
 	//   - GRANT: echo the requested (prospective) term msg.Term so the
 	//     pre-candidate counts the grant at the term it is campaigning for.
@@ -2411,6 +2451,12 @@ func (r *raft) checkElectionResult() bool {
 	granted, _ := r.countVotes()
 	switch result {
 	case voteWon:
+		// A replica that became held during its campaign is made neither
+		// candidate nor leader.
+		if r.logHeld() {
+			r.becomeFollower(r.term, noLeader)
+			return true
+		}
 		if r.state == preCandidate {
 			// Won pre-vote: proceed to real election.
 			r.becomeCandidate()
@@ -3816,6 +3862,11 @@ func (r *raft) handleHeartbeat(msg proto.Message) error {
 			"term", r.term)
 		return ErrHeartbeatNotFromLeader
 	}
+	// A commit index above the last index is evidence of lost acknowledged
+	// entries: the replica is held and the heartbeat is processed no further.
+	if r.logHoldOnHeartbeat(msg) {
+		return nil
+	}
 
 	r.electionTick = 0
 	r.leaderID = msg.From
@@ -5220,6 +5271,15 @@ func (r *raft) resumeLeaseAfterTransfer() {
 func (r *raft) handleTimeoutNow(msg proto.Message) error {
 	// A removed or role-mismatched replica ignores TimeoutNow.
 	if r.isWitness || r.selfRemoved {
+		return nil
+	}
+	// A held replica refuses the transfer before its term moves.
+	if r.logHeld() {
+		slog.Warn("ignoring TimeoutNow: this replica is held",
+			"shard", r.shardID,
+			"replica", r.replicaID,
+			"from", msg.From,
+			"term", r.term)
 		return nil
 	}
 	// TimeoutNow campaigns IMMEDIATELY and bypasses PreVote, so a stale voting
