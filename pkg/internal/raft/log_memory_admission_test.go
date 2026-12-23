@@ -16,6 +16,7 @@ package raft
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/server"
@@ -159,6 +160,38 @@ func TestFollower_LearnsForwardedProposalRefused(t *testing.T) {
 	}
 	if r.rl.IsLimited() {
 		t.Fatalf("still limited %d ticks after the leader's last refusal", ticks)
+	}
+}
+
+// TestLimiter_QuiescedFollowsFreedBytes pins that a quiesced replica's
+// limiter still follows its held bytes: a full shard refuses every
+// proposal, so it goes idle and quiesces, and the snapshot that frees its
+// log must still end the refusals, or the shard stays full for good.
+func TestLimiter_QuiescedFollowsFreedBytes(t *testing.T) {
+	for _, role := range []string{"leader", "follower"} {
+		t.Run(role, func(t *testing.T) {
+			r := newTestRaftRateLimited(1, 1000)
+			var stored atomic.Uint64
+			stored.Store(1 << 30)
+			r.rl.SetStoredSource(stored.Load)
+			if role == "leader" {
+				electLeader(r)
+			} else {
+				r.becomeFollower(1, 2)
+			}
+			r.rateLimited()
+			if !r.rl.IsLimited() {
+				t.Fatal("not limited with the stored log full")
+			}
+			r.quiesce.active = true
+			stored.Store(10) // a snapshot compacted the log
+			for i := 0; i < int(server.ChangeTickThreshold)+2; i++ {
+				r.tickFunc(r)
+			}
+			if r.rl.IsLimited() {
+				t.Fatal("quiesced replica still limited after its stored log was freed")
+			}
+		})
 	}
 }
 

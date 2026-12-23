@@ -1739,6 +1739,8 @@ func tickLeader(r *raft) {
 	// quiesce early-return would freeze an armed countdown and strand
 	// the follower paused in snapshot state until the next proposal.
 	r.tickSnapshotWaits()
+	// The limiter ticks while quiesced too (see tickLimiter).
+	r.tickLimiter()
 
 	if r.quiesce.active {
 		// During quiesce, only send liveness probes.
@@ -1771,11 +1773,6 @@ func tickLeader(r *raft) {
 			}
 		}
 		return
-	}
-
-	if r.rl != nil {
-		r.rl.Tick()
-		r.rateLimited()
 	}
 
 	r.heartbeatTick++
@@ -4655,10 +4652,11 @@ func (r *raft) handleFollowerRateLimit(msg proto.Message) error {
 	return nil
 }
 
-// tickLimiter advances a non-leader's shard limiter, so a leader's report
-// expires and the cached limited state follows the held bytes. Runs in
-// quiesce too: a replica refusing proposals on a stale report would never
-// see the activity that ends quiesce.
+// tickLimiter advances the shard limiter, so a report expires and the
+// cached limited state follows the held bytes, which a snapshot can free
+// with no proposal in flight. Every role calls it on every tick, quiesced
+// or not: a replica that refuses proposals on a stale limited state never
+// sees the activity that ends quiesce, so it would refuse them for good.
 func (r *raft) tickLimiter() {
 	if r.rl == nil || !r.rl.Enabled() {
 		return

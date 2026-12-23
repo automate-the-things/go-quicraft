@@ -86,8 +86,12 @@ func TestPropose_RefusedWhenStoredLogIsFull(t *testing.T) {
 		if !errors.As(err, &busy) {
 			t.Fatalf("refusal = %v, want *BusyError", err)
 		}
-		if busy.ShardID != shardID || busy.MaxSize != 16*1024 || busy.CurrentSize <= busy.MaxSize {
-			t.Fatalf("BusyError = %+v, want shard %d, max 16 KiB, current above it", busy, shardID)
+		// The limiter leaves the limited state only below 70% of the
+		// limit, so the size it reports may already be below the limit.
+		// SyncPropose waits for apply, so without the stored bytes the
+		// counted size would be near zero and nothing refused.
+		if busy.ShardID != shardID || busy.MaxSize != 16*1024 || busy.CurrentSize < busy.MaxSize*7/10 {
+			t.Fatalf("BusyError = %+v, want shard %d, max 16 KiB, current at least 70%% of it", busy, shardID)
 		}
 	})
 	t.Run("host", func(t *testing.T) {
