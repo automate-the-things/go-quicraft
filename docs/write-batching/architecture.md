@@ -1,7 +1,7 @@
 # Write Batching — Architecture
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/batch`, `pkg/writemode` ·
-> Last verified: 2026-11-12
+> Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -27,9 +27,11 @@ entry. The state machine decodes the payload and applies the commands in order.
 ```
 
 A flush happens at whichever comes first: `MaxBatchSize` queued proposals,
-`MaxBatchBytes` encoded bytes, `FlushInterval` elapsed, or `Close`. Each shard's
-group is proposed concurrently, so a slow or leaderless shard does not hold up
-the others.
+`MaxBatchBytes` encoded bytes, `FlushInterval` elapsed, or `Close`. A flush hands
+each shard's group to that shard's own worker and does not wait for the
+propose, so a slow or leaderless shard does not hold up the others. A shard has
+at most one propose in flight; later groups for it are held and proposed in
+flush order.
 
 Payload format: each command prefixed with its length as a 4-byte big-endian
 `uint32`.
@@ -56,7 +58,8 @@ per-shard sizes would add hot-path bookkeeping to buy a slightly later flush.
 
 The aggregator proposes a raw batch with no client session, so nothing
 deduplicates it. It never re-proposes a batch itself. But when a propose times
-out or is cancelled, the outcome is unknown: the batch may already be
+out or is cancelled, or the host reports that the proposal may already be
+applied (`quicraft.MaybeApplied`), the outcome is unknown: the batch may already be
 replicated and may still apply. The caller gets a `*FlushError` with
 `Indeterminate` set, and retrying applies every command in that batch again.
 
@@ -90,8 +93,9 @@ would fail every unrelated command batched with it.
 
 A batch is proposed under its own context, derived from the aggregator's
 lifetime, never from one caller's: `min(latest live caller deadline,
-now + ProposeTimeout)`. The aggregator never proposes for longer than
-`ProposeTimeout`, and never cuts a waiting caller short of its own deadline.
+now + ProposeTimeout)`, or `now + ProposeTimeout` when a live caller has no
+deadline. Another caller's shorter deadline never cuts a waiting caller short;
+only `ProposeTimeout` does.
 Adopting one caller's context would let whichever caller happened to arrive
 first govern every other caller in the batch.
 
@@ -146,8 +150,11 @@ substitute any implementation, and `HostProposer` depends on a one-method
 ## What this feature deliberately does not do
 
 - No at-most-once, and no per-command result.
-- No ordering between batches. Commands in one batch keep submission order; two
-  batches are independent proposals.
+- No ordering across shards, and none across batches of one shard after a
+  failure. Commands in one batch keep the order they entered the queue, and one
+  shard's batches are proposed one after another in flush order; but a batch that
+  failed does not stop the next, and one with an indeterminate outcome may still
+  commit later.
 - No transactions. Whether a batch applies atomically is up to your state
   machine's `Update`.
 - No automatic use. The `Host` never batches on its own.

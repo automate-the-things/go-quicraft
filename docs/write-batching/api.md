@@ -1,7 +1,7 @@
 # Write Batching — API
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/batch`, `pkg/writemode` ·
-> Last verified: 2026-11-12
+> Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -69,16 +69,18 @@ func (a *Aggregator) SubmitNoCopy(ctx context.Context, shardID uint64, data []by
 
 | Cause | `Indeterminate` | Command committed? |
 |---|---|---|
-| your `ctx` ended while waiting | false if the flush had already dropped the command before encoding its batch; true otherwise | no when false; when true, no if its batch had not been encoded yet (the command is dropped), otherwise unknown |
+| your `ctx` ended while waiting, including while `Close` runs | false if the flush had already dropped the command before encoding its batch; true otherwise | no when false; when true, no if its batch had not been encoded yet (the command is dropped), otherwise unknown |
 | the propose timed out or was cancelled | true | unknown |
+| the proposer reported that the proposal may already be applied (`quicraft.MaybeApplied`: a leader change, a stopped shard or a persist failure after the hand-off to Raft) | true | unknown |
 | the proposer returned another error (for example `*NotLeaderError`, `*EntryTooLargeError`) | false | no |
 | the command cannot be encoded (`*EncodeError`, length above `math.MaxInt32`) | false | no |
 
 Retrying an indeterminate failure can apply the whole batch twice: delivery is
-at-least-once. In the rare case that `Close` races your call and your
-context ends while you wait for the flush goroutine to finish, the bare
-`ctx.Err()` is returned instead of a `*FlushError`; the command was enqueued,
-so its outcome is unknown, as for an indeterminate failure.
+at-least-once.
+
+`*QueueFullError` is returned without waiting, and nothing is enqueued, when
+the shard already has `QueueSize` commands without a result, when all shards
+together have `QueueSize + MaxBatchSize`, or when the queue itself is full.
 
 `Submit` copies `data`. `SubmitNoCopy` does not and takes ownership of the
 slice permanently, whatever it returns: the aggregator may read it later on the
@@ -93,7 +95,9 @@ func (a *Aggregator) Close() error  // always nil
 ```
 
 `Close` stops accepting proposals, drains the queue, flushes what is pending
-and waits for the flush goroutine. Later `Submit` calls return `*ClosedError`.
+and waits for every shard's flush, in flight or held behind another. It takes
+no context: a shard without a leader or quorum can hold it for up to
+`ProposeTimeout` per batch. Later `Submit` calls return `*ClosedError`.
 Calling it again is a no-op.
 
 ### Encode and decode a payload

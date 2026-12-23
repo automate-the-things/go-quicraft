@@ -1,14 +1,13 @@
 # State Machines — CLI
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/sm`, `pkg/sm/kv` ·
-> Last verified: 2026-10-11
+> Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 **No CLI surface.** go-quicraft is a library and ships no binaries (there is no
 `cmd/` directory). This feature is an interface you implement and the library
 calls: `Update` is driven by consensus, `SaveSnapshot` by the snapshot cadence,
-`RecoverFromSnapshot` by recovery. There is no operator verb to expose, so the
-feature contributes no `CommandDefinition` to any parity suite.
+`RecoverFromSnapshot` by recovery. There is no operator verb to expose.
 
 Operations that look like they belong here are the embedding application's:
 

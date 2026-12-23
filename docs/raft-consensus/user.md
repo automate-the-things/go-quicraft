@@ -1,7 +1,7 @@
 # Raft consensus: usage
 
 > **Status: NORMATIVE** · Scope: consensus behavior as an embedder experiences
-> it, through `pkg.Host` · Last verified: 2026-11-12
+> it, through `pkg.Host` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are fragments: they compile against the public API once `host`,
 > `ctx`, `shardID` and the other variables they name are in scope.
@@ -34,9 +34,10 @@ rs, err := host.Propose(ctx, shardID, cmd)
 ```
 
 Proposals are rejected at once rather than left to time out: a done context, a
-closed or draining host, an unknown shard, a witness replica, a full disk, an
-oversized command, and no known leader, which returns `*NotLeaderError`
-immediately.
+closed or draining host, an unknown shard, a witness replica, a full disk, a
+paused shard, a sealed barrier, an oversized command, a memory limit, a failed
+shard, a full proposal queue, and no known leader (`*NotLeaderError`). You may
+propose on a follower: it forwards the command to the leader.
 
 ```go
 if leaderID, ok := quicraft.NotLeader(err); ok {
@@ -60,9 +61,9 @@ if quicraft.MaybeApplied(err) {
 }
 ```
 
-A failure after the proposal reached Raft, such as its wait timing out, is
-`MaybeApplied`; a definite rejection such as `ErrSystemBusy`, and any read
-failure, is not. Checked by `ExampleMaybeApplied` in
+A failure after the shard's step worker took the proposal, such as its wait
+timing out, is `MaybeApplied`; a definite rejection such as `ErrSystemBusy`, and
+any read failure, is not. Checked by `ExampleMaybeApplied` in
 `pkg/example_raft_test.go`.
 
 After some failures the only honest answer is "unknown". If your command is not
@@ -102,19 +103,19 @@ so you do not need to batch them yourself.
 ```go
 cfg.LeaseRead   = true
 cfg.CheckQuorum = nil        // nil means enabled, which is required
-cfg.ElectionRTT = 10         // must be >= 5
+cfg.ElectionRTT = 10         // every shard needs at least 5
 ```
 
 Linearizable reads then resolve without a heartbeat round while the lease
 holds. Validation refuses `LeaseRead` with a
 `*config.LeaseReadRequiresCheckQuorumError` (matching
-`config.ErrLeaseReadRequiresCheckQuorum`) if `CheckQuorum` is off, and with a
-`*config.ValidationError` if `ElectionRTT < 5`. Checked by
+`config.ErrLeaseReadRequiresCheckQuorum`) if `CheckQuorum` is off. Checked by
 `ExampleHost_StartShard_leaseRead` in `pkg/example_raft_test.go`.
 
 The lease is measured on the leader's monotonic clock, so a leader that is
 paused or descheduled loses it and falls back to the heartbeat round. It
-assumes no two nodes' clocks run at rates more than 1% apart. Each follower
+assumes no two nodes' clocks run at rates further apart than `MaxClockDrift`
+(0 means 1%). Each follower
 states in its acknowledgements how long it will withhold its vote, so replicas
 configured differently stay safe; configure every replica with the same
 `ElectionRTT`, `RTTMillisecond` and `LeaseRead` for reads to stay fast.
@@ -129,7 +130,8 @@ later than without `LeaseRead`.
 
 ## Tune timing
 
-Everything is a multiple of `RTTMillisecond`:
+Everything is a multiple of `RTTMillisecond`. `ElectionRTT` must be at least 5
+and at least twice `HeartbeatRTT`:
 
 ```go
 hostCfg.RTTMillisecond = 200
@@ -149,24 +151,26 @@ to disable one.
 ## Set the rate limiter
 
 ```go
-hostCfg.MaxTotalInMemLogSize = 1 << 30   // 0 means disabled
+hostCfg.MaxTotalInMemLogSize = 1 << 30   // whole host, in bytes; 0 means disabled
+cfg.MaxInMemLogSize = 64 << 20           // one shard, in bytes; 0 means disabled
 ```
 
-Set this in production. Without it, a client that proposes faster than the
-cluster commits grows the in-memory log until the process dies. With it,
-proposals are rejected with `ErrSystemBusy` (which matches `ErrBusy`): back
-pressure instead of running out of memory.
+Set the host limit in production. Without it, a client that proposes faster than
+the cluster commits grows the in-memory log until the process dies. With it,
+proposals are rejected with `ErrSystemBusy`: back pressure instead of running out
+of memory. The shard limit rejects with `*BusyError`. Both match `ErrBusy`.
 
 ## Size the worker pool
 
 ```go
 hostCfg.NumWorkers        = uint64(runtime.NumCPU())   // step, commit and apply tiers
-hostCfg.MaxApplyWorkers   = runtime.NumCPU()           // apply semaphore
+hostCfg.MaxApplyWorkers   = runtime.NumCPU()           // shards applying at once, per apply worker
 hostCfg.CommitCBufferSize = 64
 ```
 
-These are the defaults. Raise `MaxApplyWorkers` when apply is CPU-bound and the
-pipeline is starving on it. Shards are assigned to workers by
+These are the defaults. The host runs at most `NumWorkers * MaxApplyWorkers`
+state machine updates at once. Raise `MaxApplyWorkers` when state machines wait
+on I/O and shards queue behind one another; lower it when they are CPU-bound. Shards are assigned to workers by
 `shardID % NumWorkers`, so a worker count that divides badly into your shard
 IDs leaves some workers busier than others.
 
@@ -194,10 +198,11 @@ hostCfg.EventListener = &config.EventListener{
 `OnLeaderUpdated`, `OnLeaderReady`, `OnLeaderLost`, `OnCampaignLaunched`,
 `OnShardFailed` and the snapshot and compaction notifications
 (`OnSnapshotCreated`, `OnSnapshotCompacted`, `OnSnapshotRecovered`,
-`OnLogCompacted`, `OnLogDBCompacted`, `OnSnapshotRejected`) run on a dedicated goroutine that holds no engine lock, so your handler may
-call any `Host` API, including the synchronous `StopShard`. The other
-`EventListener` callbacks run on internal worker goroutines and must return
-quickly without calling back into the `Host`. Do not assume any ordering
+`OnLogCompacted`, `OnLogDBCompacted`, `OnSnapshotRejected`) run on a dedicated
+goroutine that holds no engine lock, so your handler may call any `Host` API,
+including the synchronous `StopShard`. The other `EventListener` callbacks run on
+the goroutine that produced the event and must return quickly without calling
+back into the `Host`. Do not assume any ordering
 between the two groups.
 
 ### Wait for a shard to serve reads
@@ -211,8 +216,9 @@ arrives after the `OnLeaderUpdated` for the same leader and term, at most once
 per announcement, and the next `OnLeaderUpdated` ends it. That covers the same
 leader re-elected at a higher term, which `OnLeaderLost` does not. Witnesses
 never receive it. `host.ShardReadReady(shardID)` returns the same
-`(leaderID, term, ready, err)` without blocking; `err` carries the refusals a
-`ReadIndex` would make before reaching Raft.
+`(leaderID, term, ready, err)` without blocking; `err` is set on a closed or
+draining host and on a witness, unknown, unloaded or failed shard. A paused shard
+or a sealed barrier is not reported there: the read itself is refused.
 
 ## Diagnose a stuck shard
 
@@ -237,7 +243,10 @@ send-queue depth ([`../quic-transport/user.md`](../quic-transport/user.md))
 before assuming a node failed.
 
 **`ErrSystemBusy` / `ErrBusy`**: the in-memory log limit was reached. This is
-back pressure working; slow down or raise `MaxTotalInMemLogSize`.
+back pressure working; slow down, or raise `MaxTotalInMemLogSize`
+(`ErrSystemBusy`) or the shard's `MaxInMemLogSize` (`*BusyError`, which carries
+the shard, its size and the limit). On a read, `ErrSystemBusy` means too many
+reads are waiting.
 
 **`ErrDropped`**: the shard's proposal queue was full. Retry with back-off.
 
@@ -248,13 +257,25 @@ See [`../membership-changes/user.md`](../membership-changes/user.md).
 **`ErrTransferInProgress`**: a leadership transfer is running. It is temporary;
 retry.
 
-**`ErrDiskFull`**: the WAL disk monitor tripped. Proposals are refused rather
-than letting `fdatasync` hit ENOSPC and poison the store.
+**`ErrShardPaused`**: `host.PauseShard` stopped the shard on this replica. It is
+temporary; `host.ResumeShard` ends it.
 
-**`ErrShardFailed`, or a shard that will not progress**: a step, commit or
-apply failure marked it failed: an apply error or a state machine panic, a
+**`ErrBarrierSealed`**: the shard's barrier is sealed. Unseal it; the calls then
+work again.
+
+**`ErrReadIndexNotReady`**: the leader has not committed an entry of its term
+yet, or refused a forwarded read. It is temporary; wait as
+[above](#wait-for-a-shard-to-serve-reads).
+
+**`ErrDiskFull`**: use of the WAL's filesystem reached 90% of `MaxWALDiskSize`.
+Proposals are refused rather than letting `fdatasync` hit ENOSPC and poison the
+store. Free space or raise the limit.
+
+**`ErrShardFailed`, or a shard that will not progress**: a failure took it
+offline: an apply error, a state machine panic, a failed snapshot recovery, a
 `LogDB.SaveState` that still failed after its retries, or a committed entry the
-log could no longer read. There is no retry, by design. Check the
+log could no longer read. (A shard that stops while its barrier is sealed has not
+failed: it continues after the unseal.) There is no retry, by design. Check the
 `OnShardFailed` notification (`ShardFailedInfo.Err` names the cause), then stop
 and restart the shard.
 
@@ -266,10 +287,10 @@ can accept its guarantee.
 defect; report it.
 
 **Everything stalls after a listener callback, or `Host.Close` never returns**:
-a callback that runs on a worker goroutine is blocking or calling back into the
+a callback that does not run on the dispatcher is blocking or calling back into the
 `Host`. Only the dispatched callbacks listed above may do that. `Host.Close`
-also waits for every in-flight `Apply`, so a state machine that blocks in
-`Apply` blocks `Close`.
+also waits for every `Update` in progress, so a state machine that blocks in
+`Update` blocks `Close`.
 
 **Two replicas disagree about applied state**: not a consensus bug. Consensus
 guarantees the same entries in the same order; what a replica does with them is

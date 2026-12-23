@@ -1,7 +1,7 @@
 # Snapshots — Engineering Contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft snapshot creation, streaming,
-> import/export and re-encryption · Last verified: 2026-11-12
+> import/export and re-encryption · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 Design rationale, the frame format, the AAD layout and the scope fence are in
@@ -193,10 +193,12 @@ workers, so a large save or recovery cannot stall step, commit or apply.
 | `*SnapshotDestinationError` | a re-encryption destination already holds `snapshot.dat` (`fs.ErrExist`), cannot be looked up, or the source or destination path is not in clean form (`fs.ErrInvalid`); refused before anything is written | yes |
 | `*SnapshotCommittedNotDurableError` | see below | partially; read this one |
 | `*ImportSnapshotDirExistsError` | the import destination directory already exists | yes |
-| `*ImportSnapshotOutOfDateError` | the imported snapshot is older than what the replica holds | yes |
+| `*ImportSnapshotOutOfDateError` | the imported snapshot is not newer than the one the replica holds | yes |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` names a directory that is not this replica's | yes |
 | `*ImportLayoutUnknownError` | the on-disk layout cannot be determined | yes |
 | `*ImportMembershipInvalidError` | the membership or identities supplied are unusable | yes |
+| `*ImportMembershipUnsafeError` | `WithImportMembership` names more than the importing replica, or the replica's log goes past the snapshot; refused before anything is written | yes |
+| `*ImportWireVersionError` | the artifact's membership commits the shard to a wire version outside the host's window | yes |
 | `*ReplicaRetiredError` (`ErrReplicaRetired`) | the target replica ID was retired by `RemoveData` | yes |
 | `engine.ErrScratchNotUnlinked` | a decrypt scratch could not be unlinked; recovery or send is retried later | yes |
 
@@ -305,7 +307,7 @@ Run with `go test ./pkg/ ./pkg/internal/engine/` (both are part of `make test`).
 | `snapshot_recv_staging_test.go` | bounded receive and staging |
 | `snapshot_sender_test.go` | chunked send |
 | `snapshot_option_test.go` | `SnapshotOption.Validate` |
-| `host_import_*_test.go` (ten files) | import: artifact, compaction, layout, lock lifetime, membership, non-destructive, ordering, retry, staging sweep, start exclusion |
+| `host_import_*_test.go` | import: artifact, compaction, layout, lock lifetime, member list, membership, non-destructive, ordering, retry, staging sweep, start exclusion, term, typed errors |
 | `host_snapshot_catchup_wedge_test.go`, `host_snapshot_gc_test.go` | the catch-up wedge and snapshot GC |
 | `host_snapshot_failure_events_test.go`, `host_snapshot_noop_save_events_test.go` | a failed save does not fail the shard; a pre-restore recovery failure is rejected, not latched; a `SaveSnapshot` panic reaches the requester as a failed save; a no-op save fires no event |
 | `snapshot_listener_dispatch_test.go`, `host_snapshot_reject_dispatch_test.go` | the engine's snapshot callbacks reach the user's listener; an inbound transfer the receiver rejected is delivered on the listener dispatcher |

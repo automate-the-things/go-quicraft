@@ -1,7 +1,7 @@
 # Compatibility and upgrades: architecture
 
 > **Status: NORMATIVE** · Scope: go-quicraft, all persisted and wire formats ·
-> Last verified: 2026-10-20
+> Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 What this library promises across versions, what it does not, and why. The
@@ -27,42 +27,43 @@ Sources: `pkg/proto/constants.go`, `pkg/proto/membership.go`,
 `pkg/internal/engine/snapshot_meta.go`, `pkg/snapshot_artifact_trailer.go`,
 `pkg/host.go`, `pkg/seal/barrier.go`, `CHANGELOG.md`, `VERSION`.
 
-The current release is the one in `VERSION` at the repository root, an
-internal alpha; this document does not repeat the number, so it cannot go
+The current release is the one in `VERSION` at the repository root, a release
+candidate for 1.0.0; this document does not repeat the number, so it cannot go
 stale. The first stable release will be 1.0.0.
 
 ## Stability guarantee
 
 go-quicraft is pre-1.0. Under semantic versioning a minor version may break
-anything, and many have broken the on-disk format.
+anything. The disk and wire guarantees below hold already.
 
 | Surface | Guarantee before 1.0 |
 |---|---|
 | Exported Go API (`pkg`, `pkg/config`, `pkg/sm`, `pkg/seal`, `pkg/logdb`, ...) | None between minor versions. Breaks are listed in the CHANGELOG under BREAKING. |
-| Run-time behaviour of an unchanged signature | None between minor versions. A change that compiles but alters what a caller observes (for example 0.21.0-rc.1's `ShardInfo.Replicas`) is listed under BREAKING too. |
-| On-disk formats (WAL chunk framing and records, snapshots, `snapshot.meta`, exported artifacts, sealed root key) | None between minor versions. A format break means wipe and re-sync; see [the upgrade path](user.md#upgrade-path). |
-| Wire format between nodes | Pinned and changed in place before v1.0.0-rc.1, so binaries from different commits before it may not interoperate; from v1.0.0-rc.1 `WireVersion` bumps with every layout change. From v1.0.0-rc.1 each gate reads the closed two-version window `{current, previous}`. Where the data directories carry over, from a release of v1.0.0-rc.2 or later to the release right after it, a release is rolled out one node at a time from the release before it and a shard switches through its Raft log; the upgrade from v1.0.0-rc.1 to v1.0.0-rc.2 wipes every data directory, so it is a whole-cluster cold upgrade, not a rolling one ([engineering.md](engineering.md#rolling-upgrade-what-v100-carries), [user.md](user.md#upgrade-path)). |
-| Patch releases | No intentional API or format break. Read the CHANGELOG anyway. |
+| Run-time behaviour of an unchanged signature | None between minor versions. A change that compiles but alters what a caller observes is listed under BREAKING too. |
+| On-disk formats (WAL chunk framing and records, snapshots, `snapshot.meta`, exported artifacts, sealed root key) | Directories written by v1.0.0-rc.2 or a later candidate are read by the release right after it. Directories written by any earlier build are wiped and re-synced; see [the upgrade path](user.md#upgrade-path). |
+| Wire format between nodes | `WireVersion` bumps with every layout change, and each gate reads the closed window `{current, previous}`. Where the data directories carry over, a release is rolled out one node at a time from the release before it and a shard switches through its Raft log ([engineering.md](engineering.md#rolling-upgrade-what-v100-carries)). The upgrade from v1.0.0-rc.1 to v1.0.0-rc.2 wipes every data directory, so it is a whole-cluster cold upgrade ([user.md](user.md#upgrade-path)). Binaries built from different commits before v1.0.0-rc.1 may not interoperate. |
+| Alphas (`-alpha` tags) | None: no data carried over, no rolling upgrade. |
 
-There is no long-term-support line, no deprecation window and no compatibility
-shim. Pin an exact version and upgrade deliberately.
+There is no long-term-support line and, before 1.0, no deprecation window and
+no compatibility shim. Pin an exact version and upgrade deliberately.
 
 ### Released versions
 
-- `v0.4.0-alpha` and `v0.5.0-alpha` resolve as Go module versions, but their
-  release pipelines never completed and neither was published. The tags stay
-  where they are, because module versions are immutable and repointing a
-  checksummed tag breaks downstream builds. `v0.5.1-alpha` carries the same
-  library content as `v0.5.0-alpha`.
-- `v0.13.0-alpha` was tagged but not published; `v0.13.1-alpha` supersedes it
-  with one test fix.
-- From 0.16.0 to 0.21.0-rc.2 every release was a candidate for staging, not
-  a production release. A newer candidate supersedes the older ones.
-- From 0.22.0-alpha releases are internal alphas again: no release candidate
-  is cut until the stack is dev complete
-  ([release-versioning.md §1a](../../../handbook/software/conventions/release-versioning.md#1a-release-taxonomy)).
-- A future v2+ line takes the `/v2` module path suffix; the release workflow
-  refuses a v2+ tag without it.
+- An `-alpha` tag is an internal build of a commit that passed CI. The
+  `v1.0.N-alpha` tags are published automatically from `main`; `VERSION` and the
+  CHANGELOG do not move with them. No alpha is a supported source or target of
+  an upgrade that keeps data.
+- An `-rc.N` tag is a candidate for staging, not a production release. A newer
+  candidate supersedes the older ones.
+- A plain `vX.Y.Z` tag, from `v1.0.0`, is a production release.
+- Semantic version order is not release order: `v1.0.N-alpha` sorts above
+  `v1.0.0-rc.N`, so pin the exact version instead of `@latest`.
+- A published tag is never moved or deleted: module versions are immutable, and
+  repointing a checksummed tag breaks downstream builds. A tag whose release
+  pipeline did not complete (`v0.4.0-alpha`, `v0.5.0-alpha`, `v0.13.0-alpha`,
+  `v0.24.1-alpha`) still resolves as a module version; use the release after it.
+- A v2+ line takes the `/v2` module path suffix; the release workflow refuses a
+  v2+ tag without it.
 
 ## Format versioning
 
@@ -86,7 +87,9 @@ format. Every other text links here instead of restating it.
   does not know (`docs/quic-transport/engineering.md`, "Frame flags").
 - **Disk formats were changed in place up to and including v1.0.0-rc.1.**
   Data directories written by v1.0.0-rc.1 or any earlier build are wiped, not
-  upgraded: v1.0.0-rc.2 does not open them.
+  upgraded. No later build promises to read them, and none refuses them for
+  their age: v1.0.0-rc.1 stamped the same version numbers, so an open that
+  succeeds proves nothing.
 - **From v1.0.0-rc.2 on, the next candidate reads what the last one wrote.**
   No disk layout changes in place: a layout change bumps that format's
   version (its version number, magic or WAL payload-type byte), and the new
@@ -131,8 +134,8 @@ number it does not read.
   number did not move and the old layout was not read. From v1.0.0-rc.2 a
   layout change moves the number, and the decoder keeps reading the old number
   with the old layout.
-- Every consuming repository is updated in lockstep to read and write the new
-  layout.
+- A program that embeds the library or reads its formats is updated to the new
+  layout together with it.
 - Data that no rule above keeps readable is not migrated: development clusters
   holding it are wiped and re-synced. There is no dual-read path for it and no
   legacy decode case.
@@ -142,17 +145,17 @@ number it does not read.
   There are no per-layout constants or per-layout error types: the remedy for
   every stale layout is the same.
 - A new message type extends the type range in place, as `LeaderExec` (28) and
-  `LeaderExecResp` (29) did in 0.21.0-rc.1. It changes no version number.
-- Persisted version numbers start incrementing at v1.0.0-rc.2. From then a
-  bump means a decoder that reads the old layout and a supported window that
-  widens rather than moves.
+  `LeaderExecResp` (29) did. It changes no version number, so a shard sends it
+  only after its [wire switch](#open-questions-for-the-owner) (question 3).
+- A bump of a persisted version number means a decoder that reads the old
+  layout and a supported window that widens rather than moves.
 
 The consequence: **two binaries built from different commits before
 v1.0.0-rc.1, or from different unreleased commits, may be mutually unreadable
 while both stamp the same version.** Mixing them over the wire or over a data
 directory is unsupported, and the failure is a decode or recovery error rather
-than a version mismatch that names itself. Build every node, and every
-consuming repository, from the same commit.
+than a version mismatch that names itself. Outside a supported upgrade, build
+every node from the same commit.
 
 The version byte is kept in every format, even while its value does not move,
 because it is what makes a bump possible. A format with no in-band
@@ -211,257 +214,128 @@ compile-time guard and the test that hold this are in
 
 ## From v1.0.0
 
-> **Status: ACKNOWLEDGED (#404), EVERY ANSWER AS
-> WRITTEN.** This section restates what the company conventions already bind
-> for a post-1.0 release. Where the conventions are silent it lists the gap
-> under [Open questions for the owner](#open-questions-for-the-owner) with its
-> answer. The SPEC v1.0.0 bar requires the policy to be acknowledged
-> (release-versioning.md §1, §8); the owner acknowledged it, not the change
-> that wrote it.
-
-The binding source is
-[release-versioning.md](../../../handbook/software/conventions/release-versioning.md).
-Where this section and that document disagree, the handbook wins and this
-section is the defect.
+This policy binds from the `v1.0.0` tag on; the project owner has acknowledged
+it. The [format versioning](#format-versioning) rules bind already.
 
 ### Semantic versioning after 1.0
 
-The bump rules change at 1.0
-([§1](../../../handbook/software/conventions/release-versioning.md#1-semantic-versioning-with--alpha)):
-
-| Bump | Pre-1.0 (today) | Post-1.0 |
+| Bump | Before 1.0 | From 1.0 |
 |---|---|---|
 | PATCH | Bug fix, no API change | Bug fix |
 | MINOR | Added API or a breaking change | Added API, backward compatible |
-| MAJOR | Reserved for 1.0 | Breaking change. "The module path gains `/vN` and every consumer's imports change, so take a major deliberately, never mechanically." |
+| MAJOR | Reserved for 1.0 | Breaking change. The module path gains `/vN` and every consumer's imports change, so it is taken deliberately. |
 
-For go-quicraft a breaking change after 1.0 is any of the kinds this library
-already lists under BREAKING: an exported identifier removed or renamed, a
-signature changed, an observable run-time behaviour changed, or an on-disk or
-wire layout changed. Each is a MAJOR release under the `/vN` module path; the
-release workflow already refuses a v2+ tag without the suffix
-([Released versions](#released-versions)). A published tag is never moved or
-deleted, and a consumer's pin never decreases
-([§3](../../../handbook/software/conventions/release-versioning.md#3-version-monotonicity)).
+A breaking change is an exported identifier removed or renamed, a signature
+changed, an observable run-time behaviour changed, or an on-disk or wire layout
+changed outside the windows of [questions 2 and
+3](#open-questions-for-the-owner). A published tag is never moved or deleted,
+and a consumer's pinned version never decreases.
 
 ### The breaking-change protocol, bottom-up
 
-A breaking change follows
-[§8](../../../handbook/software/conventions/release-versioning.md#8-breaking-change-protocol):
-"Changes travel bottom-up (00 L6), in the build order of
-[../docs/02-dependency-graph.md](../../../handbook/software/docs/02-dependency-graph.md#build-order),
-and all consumers are updated before merging."
-go-quicraft sits directly above go-enclave, so a break here starts the walk:
+A breaking change travels from this module to the modules that depend on it, in
+dependency order:
 
 1. Land it here with a CHANGELOG entry carrying `BREAKING:` in its heading
-   (`### Changed — BREAKING: …`, §5), and get `go build ./... && go test ./...`
+   (`### Changed — BREAKING: …`), with `go build ./...` and `go test ./...`
    green.
 2. Tag go-quicraft.
-3. Walk up the graph through every consumer (go-qrdb, go-xkms, go-quicbaas,
-   go-trusted-ca and on up): "at each layer bump the pin, adapt, verify build
-   and tests, then move up. Never skip a layer or pin a consumer to a version
-   its own dependency lacks."
-4. Re-verify at the top: go-trusted-platform builds and passes.
+3. Walk up through every known consumer: at each layer bump the pin, adapt,
+   verify build and tests, then move up. Never skip a layer, and never pin a
+   consumer to a version its own dependency lacks.
+4. Verify again at the top of the walk.
 5. Update the documents the change falsifies, in the same change.
-6. "Never merge a partial walk. If a layer cannot be updated now, stop and
-   report the gap (00 L8)."
-
-§8 step 1 reads "bump MINOR", the pre-1.0 rule; how it reads after 1.0 is
-[open question 1](#open-questions-for-the-owner).
+6. Never merge a partial walk. If a layer cannot be updated, stop and report the
+   gap.
 
 ### Format versions start moving
 
-The pinning rule above ended at v1.0.0-rc.1, not at the stable v1.0.0: the
-rules of [Format versioning](#format-versioning)
-apply to every release candidate as well as to every stable release. From
-v1.0.0-rc.1, every release that changes the wire layout bumps
-`proto.WireVersion` under the supremum rule
-([above](#the-transport-version-is-a-supremum)), sets `PreviousWireVersion` to
-the value it replaced, and keeps that value in its read window; a release
-candidate is never shipped with a changed wire layout under an unchanged wire
-version. The constants this governs are those in
+The rules of [Format versioning](#format-versioning) apply to every release
+candidate as well as to every stable release. A release that changes the wire
+layout bumps `proto.WireVersion` under the
+[supremum rule](#the-transport-version-is-a-supremum), sets
+`PreviousWireVersion` to the value it replaced, and keeps that value in its read
+window; a release candidate never ships a changed wire layout under an unchanged
+wire version. The constants this governs are those in
 [engineering.md](engineering.md#version-discriminators): `proto.WireVersion`,
 `transport.WireVersion`, the `Membership` section version and `waldb`
 `membershipSectionVersion`, `walFormatVersion` (the `WALFORMAT` marker),
 `snapshotMetaVersion`, `snapshotArtifactVersion`, and the sealed root key
 versions and `sealedStateMACVersion`. A disk discriminator moves only under the
-disk rule above: the new build reads the old layout. Every bump of any of them
-is still the owner's to approve, asked for and granted each time
-([CLAUDE.md](../../CLAUDE.md)).
+disk rule: the new build reads the old layout. Every bump of any of them needs
+the project owner's approval, asked for and granted each time.
 
 ### Migration discipline
 
-§1: "Until a project's first public release, backward compatibility, data
-migrations and upgrade paths are non-goals." and "After the first public
-release, §8 and real migration discipline apply." Wipe and re-sync, the only
-[upgrade path](user.md#upgrade-path) today, stops being an acceptable answer
-for a released layout. The handbook does not yet say what "real migration
-discipline" consists of; the gaps are open questions 2 to 6 below.
+Wipe and re-sync is an answer only for directories no rule covers. For a
+released layout it is not: a release reads the layout of the release before it,
+under the rules of questions 2 to 5.
 
 ### What does not change
 
-- All transport is QUIC. There is no TCP fallback before or after 1.0
-  ([CLAUDE.md](../../CLAUDE.md): "All transport must use QUIC, never fall back
-  to TCP").
+- All transport is QUIC. There is no TCP fallback before or after 1.0.
 - Node identities stay mandatory on every host with a transport
   ([Node identities are mandatory](#node-identities-are-mandatory)).
 - One discriminator per thing it protects; the persisted `Membership` version
   is never derived from `proto.WireVersion`.
 - Every decoder fails closed on a layout it does not read.
 
-### Open questions for the owner
+<a id="open-questions-for-the-owner"></a>
 
-These are gaps in the conventions. Each carries an **answer**: a
-recommendation with its reason and its source, which the owner acknowledged
-as written (#404) and which now binds. Every answer takes the
-strict, simple option that keeps Raft safety,
-the fail-closed decoders and the pinned-format rule intact, and none removes a
-feature.
+### Policy by question
 
-Sources cited: the Go modules reference, [go.dev/ref/mod](https://go.dev/ref/mod)
-("Major version suffixes", the import compatibility rule, `retract`); the
-handbook; this repository's code; and etcd's and dragonboat's documented
-practice where it is known reliably. A claim about another engine that has not
-been checked against its current documentation is marked *practice to
-confirm*.
-
-1. **§8 after 1.0.** §8 step 1 says "bump MINOR"; the post-1.0 bump table says a
-   breaking change is MAJOR with a `/vN` path. Does §8 read MAJOR from 1.0, with
-   every consumer's walk changing imports to the `/vN` path?
-
-   **Answer: yes.** From v1.0.0, §8 step 1 reads "bump MAJOR and move
-   the module path to `/vN`", and every layer of the walk changes its imports.
-   A format bump that keeps the read window of question 2 and the upgrade
-   window of question 3 is not a break and ships as MINOR; one that drops
-   either window is MAJOR. *Why:* go.dev/ref/mod states the import
-   compatibility rule ("If an old package and a new package have the same
-   import path, the new package must be backwards compatible with the old
-   package") and requires a `/vN` suffix from v2; §1's own table already says
-   so, and only §8's wording predates it. The pre-publication exception (MINOR
-   with a `BREAKING` marker) ends at publication (§1), so nothing else can
-   carry a break after v1.0.0. The release workflow already refuses a v2+ tag
-   without the suffix. *Follow-up:* §8's wording is the handbook's to change,
-   not this repository's.
-
-2. **Supported read window.** After a bump of `walFormatVersion`, a WAL
-   payload-type layout, `snapshotMetaVersion`, `snapshotArtifactVersion` or a
-   sealed-root-key version, how many prior versions must a release still read,
-   and for how long?
-
-   **Answer: exactly one prior MINOR.** A release `N.M.x` reads every
-   layout that `N.(M-1)` wrote, and nothing older. It writes only its own
-   layouts (subject to question 3's gate). A MAJOR may drop the window and
-   says so under BREAKING. Data older than the window upgrades by stepping
-   through each MINOR in turn, or is re-synced from upgraded peers. Each
-   decoder still gates on exact equality, now against a closed set of two
-   values (current and previous), and refuses everything else as it does
-   today (`walFormatVersion` in `waldb/format.go`, `snapshotMetaVersion`,
-   `snapshotArtifactVersion` in `pkg/host.go`, `sealedStateMACVersion`).
-   *Why:* one prior version is the smallest window that makes a rolling
-   upgrade possible, and every extra version is a decoder that has to stay
-   correct for data nobody writes any more. The step-through rule is etcd's
-   documented upgrade path, one minor version at a time with no skipping.
-
-3. **Mixed-version clusters.** After a bump of `proto.WireVersion` or
-   `transport.WireVersion`, must a release interoperate with the previous wire
-   version so a cluster can be upgraded node by node (a rolling upgrade), and
-   if so, by negotiation or by accepting a fixed window? Today the check is
-   exact match and mixed-version clusters are unsupported.
-
-   **Answer: yes, a rolling upgrade across one MINOR, by a fixed
-   window and never by negotiation.** A release `N.M` accepts both its own
-   wire version and `N.(M-1)`'s. It keeps sending the previous version, and
-   writing the previous persisted layouts, until a cluster-wide switch is
-   committed through the Raft log once every member runs `N.M`. A new message
-   type (such as `LeaderExec` was) is sent only after that switch. The switch
-   never goes back. Across a MAJOR there is no rolling upgrade unless its
-   CHANGELOG says otherwise. *Why:* a committed switch is decided once, in the
-   log, so every replica applies it at the same index and replays it the same
-   way after a crash. Per-connection negotiation would let a leader send
+1. **How does a break ship?** As a MAJOR under a new `/vN` module path, and
+   every layer of the walk changes its imports. A format bump that keeps the
+   read window of question 2 and the upgrade window of question 3 is not a break
+   and ships as MINOR; one that drops either window is MAJOR. *Why:* the
+   [Go modules reference](https://go.dev/ref/mod) requires packages with one
+   import path to stay backward compatible, and a `/vN` suffix from v2.
+2. **How many prior layouts does a release read?** Exactly one prior MINOR: a
+   release `N.M.x` reads every layout that `N.(M-1)` wrote, and nothing older.
+   It writes only its own layouts, subject to question 3's switch. A MAJOR may
+   drop the window and says so under BREAKING. Data older than the window
+   upgrades by stepping through each MINOR in turn, or is re-synced from
+   upgraded peers. Each decoder gates on a closed set of two values, current and
+   previous, and refuses everything else. *Why:* one prior version is the
+   smallest window that makes a rolling upgrade possible, and every extra
+   version is a decoder that has to stay correct for data nobody writes.
+3. **Can a cluster run two versions?** Only during a rolling upgrade across one
+   MINOR, by a fixed window and never by negotiation. A release `N.M` accepts
+   its own wire version and `N.(M-1)`'s. It keeps sending the previous version,
+   and writing the previous persisted layouts, until a switch is committed
+   through the Raft log once every member runs `N.M`. A new message type is sent
+   only after that switch. The switch never goes back. Across a MAJOR there is
+   no rolling upgrade unless its CHANGELOG says otherwise. *Why:* a committed
+   switch is applied at the same index by every replica and replayed the same
+   way after a crash; per-connection negotiation would let a leader send
    different layouts to different followers on a decision that is not in the
-   log. Mixed versions stay confined to the upgrade itself. This is etcd's
-   model: a rolling upgrade one minor version at a time, with the cluster
-   version raised only when every member supports it. The exact-match checks
-   (`frame.go` `buf[2] != WireVersion`, `MessageBatch.BinVer` and
-   `SnapshotChunk.BinVer` against `proto.WireVersion`) widen to the same
-   two-value set and keep failing closed outside it.
-
-4. **Migration mechanism.** Is a migration done in place on open, by a
-   separate offline tool, or by re-sync from upgraded peers, and is a
-   migration allowed to be one-way?
-
-   **Answer: in place, by the library, after the switch of
-   question 3, and one-way.** The library reads the old layout and writes new
-   records, segments and snapshots in the new one. It never rewrites an
-   existing file in place: old records age out through compaction and
-   snapshots, so a crash mid-migration leaves only layouts the release reads.
-   Re-sync from an upgraded peer stays a valid remedy at every version. There
-   is no offline tool. *Why:* go-quicraft is a library and ships no binary
-   (this document's opening), so a tool would be a second product to keep
-   correct. Lazy, append-only migration reuses the WAL's existing crash
-   safety instead of adding a rewrite path with its own failure modes.
-   Dragonboat, which this library rewrites, refuses a data directory whose
-   binary version it does not match and offers no migration tool (*practice
-   to confirm* against its current release).
-
-5. **Downgrades.** Is any downgrade supported after 1.0?
-
-   **Answer: only to the previous MINOR, and only before the
-   question 3 switch is committed.** Until then no new layout has been
-   written, so a node can be replaced with the release it was upgraded from.
-   After the switch, no downgrade: the remedy is to restore a backup or
-   re-sync. *Why:* a downgrade after new layouts exist needs a reverse
-   migration that is code nobody runs in normal operation. The switch draws
-   the line at a point every replica agrees on. etcd added a cluster-wide
-   downgrade procedure in later releases (*practice to confirm*); this
-   answer stays stricter.
-
-6. **Deprecation.** The company release-versioning convention (§5) has no
-   deprecation policy yet; it is an open question there. Does a post-1.0
-   exported name get a deprecation window before a MAJOR removes it?
-
-   **Answer: yes.** A name is marked with a `// Deprecated:` comment
-   naming its replacement, in a MINOR release at least one release before the
-   MAJOR that removes it, and the CHANGELOG lists it under `### Deprecated`
-   (Keep a Changelog 1.1.0, which §5 already adopts). The name stays for the
-   rest of that MAJOR line, which semver already forces. A deprecation never
-   removes a capability without a replacement. *Why:* `// Deprecated:` is the
-   Go convention that gopls and staticcheck (SA1019) already report, and
-   Keep a Changelog already has the heading, so the policy adds no machinery.
-   *Follow-up:* the rule belongs in the company release-versioning
-   convention, where the question is open.
-
-7. **Payload-type retirement after 1.0.** Before 1.0 a detectable layout
-   change retires a payload-type byte instead of bumping a version. Does that
-   rule continue after 1.0, or does a released layout change bump
-   `walFormatVersion` instead?
-
-   **Answer: the rule continues, extended by the read window.** A
-   record layout change allocates the next free payload-type byte. The old
-   byte is still decoded for the window of question 2, then retired: left
-   unallocated, never reused, so a stale record falls through to
-   `ErrUnknownPayloadType`, still the one invalid-format error.
-   `walFormatVersion` moves only when the chunk or segment framing changes.
-   *Why:* one discriminator per thing it protects
-   ([above](#one-discriminator-per-thing-it-protects)): a record change
-   bumping the framing version would put every record type behind one switch.
-   The payload-type ladder in [engineering.md](engineering.md) already records
-   each byte's status.
-
-8. **Which event starts it.** §1 ties migration discipline to "the first public
-   release" and ends the pre-publication exception "when the module is pushed
-   to public GitHub"; CLAUDE.md pins format versions until "the first stable
-   production v1 release". Are these the same event, v1.0.0?
-
-   **Answer: yes, one event: the `v1.0.0` tag, published to GitHub
-   with it and not before.** §1a: "a plain `vX.Y.Z` is always production", so
-   `v1.0.0` is the first stable production release and every `-rc.N` and
-   `-alpha` before it stays pre-release. *Why:* if the module were pushed to
-   public GitHub earlier, §1 would start migration discipline while
-   CLAUDE.md still pins every format version, which leaves no way to version a
-   layout change. Making the two one event removes that conflict. If the
-   owner publishes earlier anyway, §1 governs as the handbook wins, and this
-   section is revised in the same change.
+   log.
+4. **How is data migrated?** In place, by the library, after the switch, and one
+   way. The library reads the old layout and writes new records, segments and
+   snapshots in the new one. It never rewrites an existing file in place: old
+   records age out through compaction and snapshots, so a crash mid-migration
+   leaves only layouts the release reads. Re-sync from an upgraded peer stays a
+   valid remedy at every version. There is no offline tool. *Why:* a tool would
+   be a second product to keep correct, and append-only migration reuses the
+   WAL's crash safety.
+5. **Is a downgrade supported?** Only to the previous MINOR, and only before the
+   switch is committed: until then no new layout has been written, so a node can
+   go back to the release it was upgraded from. After the switch, restore a
+   backup or re-sync. *Why:* the switch is a point every replica agrees on, and
+   a reverse migration is code nobody runs in normal operation.
+6. **Is there a deprecation window?** Yes. A name is marked with a
+   `// Deprecated:` comment naming its replacement in a MINOR release at least
+   one release before the MAJOR that removes it, and the CHANGELOG lists it
+   under `### Deprecated`. The name stays for the rest of that MAJOR line. A
+   deprecation never removes a capability without a replacement.
+7. **How does a WAL record layout change?** It allocates the next free
+   payload-type byte. The old byte is still decoded for the window of question
+   2, then retired: left unallocated and never reused, so a stale record falls
+   through to `ErrUnknownPayloadType`. `walFormatVersion` moves only when the
+   chunk or segment framing changes. *Why:* a record change bumping the framing
+   version would put every record type behind one switch.
+8. **Which event starts this policy?** The `v1.0.0` tag. A plain `vX.Y.Z` is
+   always production; every `-rc.N` and `-alpha` before it is a pre-release.
 
 ## Node identities are mandatory
 
@@ -519,7 +393,7 @@ The procedure is in [user.md](user.md#bootstrapping-and-growing-a-cluster).
 | Alternative | Why not |
 |---|---|
 | Bump a version number on every layout change before v1.0.0-rc.2 | v1 would ship at an arbitrary high version recording layout churn no deployment ever depended on. |
-| A migration or dual-read path for each old layout | No pre-release data is promised to stay readable, and every migration is code that has to stay correct for a layout nobody runs. Wipe and re-sync is the one remedy. |
+| A migration or dual-read path for each old layout | Outside the [one-step rule](#format-versioning) no pre-release data is promised to stay readable, and every migration is code that has to stay correct for a layout nobody runs. Wipe and re-sync is the one remedy. |
 | A named constant or error type per retired layout | A maintenance burden with no payoff, since every stale layout has the same remedy. One standard error (`ErrUnknownPayloadType`) is the whole contract. |
 | One format version for everything | A transport-only change would make a node unable to replay its own log. |
 | Deriving the persisted `Membership` version from `proto.WireVersion` | The first transport-only bump would change the byte every replica expects at log index 1. |
@@ -535,10 +409,12 @@ The procedure is in [user.md](user.md#bootstrapping-and-growing-a-cluster).
   the release right after the running one may be rolled out one node at a
   time ([Stability guarantee](#stability-guarantee)). Which data a new build
   reads is [Format versioning](#format-versioning).
-- No downgrade at any boundary.
-- No migration of a data directory, by any tool. `waldb.Reencrypt` changes the
+- No downgrade at any boundary before v1.0.0; from then, only what
+  [question 5](#open-questions-for-the-owner) allows.
+- No migration of a data directory by a tool. `waldb.Reencrypt` changes the
   barrier a WAL is encrypted under; it is not a format migration.
-- No deprecation window: a removed name is gone in the release that removes it.
+- No deprecation window before v1.0.0: a removed name is gone in the release
+  that removes it.
 
 ## Cross-references
 

@@ -195,7 +195,7 @@ func (p *Profile) writeCharts(suites map[string]*perfresult.BenchmarkSuite) erro
 // renderPairwise builds one generated comparison document. Everything a reader
 // needs in order to know which machine produced the numbers is inline: the
 // profile, the capture date, the hardware, and the link to the profile's
-// hand-written analysis.
+// hand-written analysis when the profile has one.
 func renderPairwise(p *Profile, env *Env, envCaptured bool,
 	baseline, other *perfresult.BenchmarkSuite, measured, notMeasured []string, now time.Time) string {
 
@@ -213,7 +213,15 @@ func renderPairwise(p *Profile, env *Env, envCaptured bool,
 
 	sb.WriteString("> **Generated file.** `perfcompare generate` deletes and rewrites this\n")
 	sb.WriteString("> document from `" + resultsDirName + "/*.json`; edits made here are lost on the next\n")
-	sb.WriteString("> run. Written analysis belongs in [" + AnalysisFile + "](" + AnalysisFile + "), which the\n")
+	// The analysis is hand-written and optional: link it only when this
+	// profile has one, so a page never carries a link to a missing file.
+	_, statErr := os.Stat(p.AnalysisPath())
+	hasAnalysis := statErr == nil
+	analysisRef := "`" + AnalysisFile + "`"
+	if hasAnalysis {
+		analysisRef = "[" + AnalysisFile + "](" + AnalysisFile + ")"
+	}
+	sb.WriteString("> run. Written analysis belongs in " + analysisRef + ", which the\n")
 	sb.WriteString("> generator never touches.\n\n")
 
 	hardware := UncapturedSummary
@@ -313,7 +321,11 @@ func renderPairwise(p *Profile, env *Env, envCaptured bool,
 	}
 	sb.WriteString("\n")
 
-	fmt.Fprintf(&sb, "Written analysis of these numbers lives in [%s](%s).\n", AnalysisFile, AnalysisFile)
+	if hasAnalysis {
+		fmt.Fprintf(&sb, "Written analysis of these numbers lives in [%s](%s).\n", AnalysisFile, AnalysisFile)
+	} else {
+		fmt.Fprintf(&sb, "This profile has no written analysis yet; it would live in `%s`.\n", AnalysisFile)
+	}
 
 	return sb.String()
 }

@@ -17,24 +17,34 @@ package raft
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
+// errTestOtherFault is a storage error that names no known cause.
+var errTestOtherFault = errors.New("test: unclassified storage fault")
+
 // errTestTermRead is the storage fault the unreadable-term reader returns.
-var errTestTermRead = errors.New("test: term read failed")
+var errTestTermRead = fmt.Errorf("test: term read failed: %w", ErrTermUnreadable)
 
 // unreadableTermReader is a testLogReader whose Term fails, with an error
-// other than compacted or unavailable, at the indexes in bad.
+// other than compacted or unavailable, at the indexes in bad. The error is
+// errTestTermRead unless err names another.
 type unreadableTermReader struct {
 	*testLogReader
 	bad map[uint64]bool
+	err error
 }
 
 func (lr *unreadableTermReader) Term(index uint64) (uint64, error) {
 	if lr.bad[index] {
+		if lr.err != nil {
+			return 0, lr.err
+		}
 		return 0, errTestTermRead
 	}
 	return lr.testLogReader.Term(index)
@@ -448,11 +458,17 @@ type nthTermReader struct {
 	armed  bool
 	failAt int
 	calls  int
+	// reads counts the lookups of each index made since arming.
+	reads map[uint64]int
 }
 
 func (lr *nthTermReader) Term(index uint64) (uint64, error) {
 	if lr.armed {
 		lr.calls++
+		if lr.reads == nil {
+			lr.reads = map[uint64]int{}
+		}
+		lr.reads[index]++
 		if lr.calls == lr.failAt {
 			return 0, errTestTermRead
 		}
@@ -745,6 +761,7 @@ func TestAppend_AtUnreadableCommittedIndex(t *testing.T) {
 		log      []proto.Entry
 		commit   uint64
 		bad      []uint64
+		termErr  error
 		prev     uint64
 		prevTerm uint64
 		entries  []proto.Entry
@@ -763,10 +780,23 @@ func TestAppend_AtUnreadableCommittedIndex(t *testing.T) {
 			prev: 5, prevTerm: 3, wantRej: true, wantLast: 5},
 		{name: "unreadable term above commit", log: makeEntries(1, 7, 2), commit: 5, bad: []uint64{6},
 			prev: 6, prevTerm: 2, wantErr: errTestTermRead, wantLast: 6},
+		{name: "missing entry at commit, probe", log: makeEntries(1, 6, 2), commit: 5, bad: []uint64{5},
+			termErr: logdb.ErrLogGapDetected, prev: 5, prevTerm: 2,
+			wantErr: logdb.ErrLogGapDetected, wantLast: 5},
+		{name: "missing entry at commit, append", log: makeEntries(1, 6, 2), commit: 5, bad: []uint64{5},
+			termErr: logdb.ErrLogGapDetected, prev: 5, prevTerm: 2, entries: makeEntries(6, 8, 2),
+			wantErr: logdb.ErrLogGapDetected, wantLast: 5},
+		{name: "missing entry at commit below a tail", log: makeEntries(1, 7, 2), commit: 5, bad: []uint64{5},
+			termErr: logdb.ErrLogGapDetected, prev: 5, prevTerm: 2, entries: makeEntries(6, 8, 2),
+			wantErr: logdb.ErrLogGapDetected, wantLast: 6},
+		{name: "unclassified fault at commit", log: makeEntries(1, 6, 2), commit: 5, bad: []uint64{5},
+			termErr: errTestOtherFault, prev: 5, prevTerm: 2, entries: makeEntries(6, 8, 2),
+			wantErr: errTestOtherFault, wantLast: 5},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p := newUnreadableTermPeer(t, tt.log, tt.commit, tt.bad...)
+			p.r.log.logdb.(*unreadableTermReader).err = tt.termErr
 			p.r.msgs = nil
 			err := p.Handle(proto.Message{
 				Type: proto.Replicate, From: 2, To: 1, ShardID: 1, Term: 2,
@@ -795,6 +825,123 @@ func TestAppend_AtUnreadableCommittedIndex(t *testing.T) {
 			}
 			if p.r.log.committed != tt.commit {
 				t.Fatalf("committed = %d, want %d", p.r.log.committed, tt.commit)
+			}
+		})
+	}
+}
+
+// TestAppend_NthTermReadAtCommittedIndex fails each term lookup in turn of an
+// append whose previous entry is the follower's committed entry, with and
+// without a tail above it. The previous entry's term is looked up once per
+// append, so a second lookup that fails or answers differently cannot change
+// the decision, and a failed lookup never produces a false answer: the
+// append is acknowledged at its last entry or dropped unanswered. The
+// message is stepped directly, so only the append's own lookups are counted
+// (Peer.Handle reads the committed term afterwards for read readiness).
+func TestAppend_NthTermReadAtCommittedIndex(t *testing.T) {
+	cases := []struct {
+		name    string
+		log     []proto.Entry
+		entries []proto.Entry
+		ackAt   uint64
+	}{
+		{"probe at the log end", makeEntries(1, 6, 2), nil, 5},
+		{"entries at the log end", makeEntries(1, 6, 2), makeEntries(6, 8, 2), 7},
+		{"entries over a matching tail", makeEntries(1, 8, 2), makeEntries(6, 9, 2), 8},
+	}
+	const commit = 5
+	replicate := func(ents []proto.Entry) proto.Message {
+		return proto.Message{
+			Type: proto.Replicate, From: 2, To: 1, ShardID: 1, Term: 2,
+			LogIndex: commit, LogTerm: 2, Commit: commit, Entries: ents,
+		}
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, lr := newNthTermPeer(t, tc.log, commit, 0)
+			lr.armed = true
+			if err := p.r.step(replicate(tc.entries)); err != nil {
+				t.Fatalf("Replicate with every lookup answered: %v", err)
+			}
+			if got := lr.reads[commit]; got != 1 {
+				t.Fatalf("previous entry looked up %d times, want once", got)
+			}
+			n := lr.calls
+			for failAt := 1; failAt <= n+1; failAt++ {
+				t.Run(fmt.Sprintf("fail lookup %d of %d", failAt, n), func(t *testing.T) {
+					p, lr := newNthTermPeer(t, tc.log, commit, failAt)
+					lastBefore := p.r.log.lastIndex()
+					p.r.msgs = nil
+					lr.armed = true
+					err := p.r.step(replicate(tc.entries))
+					if got := lr.reads[commit]; got != 1 {
+						t.Fatalf("previous entry looked up %d times, want once", got)
+					}
+					for idx, got := range lr.reads {
+						if got > 1 {
+							t.Fatalf("term at %d looked up %d times, want at most once", idx, got)
+						}
+					}
+					if p.r.log.committed != commit {
+						t.Fatalf("committed = %d, want %d", p.r.log.committed, commit)
+					}
+					if err != nil {
+						if !errors.Is(err, errTestTermRead) {
+							t.Fatalf("Replicate: err = %v, want the storage fault", err)
+						}
+						if len(p.r.msgs) != 0 {
+							t.Fatalf("dropped append was answered: %+v", p.r.msgs)
+						}
+						if got := p.r.log.lastIndex(); got != lastBefore {
+							t.Fatalf("log ends at %d after a dropped append, want %d", got, lastBefore)
+						}
+						return
+					}
+					if got := ackedIndexes(p.r.msgs); !slices.Equal(got, []uint64{tc.ackAt}) {
+						t.Fatalf("acks = %v (%+v), want [%d]", got, p.r.msgs, tc.ackAt)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestRestore_UnreadableLastEntryAdoptionIsCommitted: a snapshot at the
+// follower's last entry, whose term cannot be read, is acknowledged only
+// with a commit index that covers it. Were the acknowledgment sent with the
+// commit index behind, the leader would take it as declined.
+//
+//   - Last entry above the commit index: the snapshot replaces it, the commit
+//     index reaches the snapshot's index, and a snapshot is pending.
+//   - Last entry at the commit index: the snapshot is answered from the
+//     commit index, nothing is restored, nothing is pending.
+func TestRestore_UnreadableLastEntryAdoptionIsCommitted(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		commit  uint64
+		adopted bool
+	}{
+		{"above commit", 4, true},
+		{"committed tip", 5, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newUnreadableTermPeer(t, makeEntries(1, 6, 2), tc.commit, 5)
+			snap := proto.Snapshot{Index: 5, Term: 2, Membership: threeNodeMembership()}
+			if err := p.Handle(installSnapshotMsg(snap)); err != nil {
+				t.Fatalf("InstallSnapshot at the unreadable last entry: %v", err)
+			}
+			if acks := ackedIndexes(p.r.msgs); !slices.Equal(acks, []uint64{5}) {
+				t.Fatalf("acknowledged %v, want [5]", acks)
+			}
+			if got := p.r.log.committed; got != 5 {
+				t.Fatalf("committed %d, want 5", got)
+			}
+			pending := p.r.log.pendingSnapshot()
+			if tc.adopted && (pending == nil || pending.Index != 5) {
+				t.Fatalf("pending snapshot %v, want the restored one at 5", pending)
+			}
+			if !tc.adopted && pending != nil {
+				t.Fatalf("pending snapshot at %d after a refusal at the committed tip", pending.Index)
 			}
 		})
 	}

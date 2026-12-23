@@ -1,7 +1,7 @@
 # Testing infrastructure
 
 > **Status: NORMATIVE** · Scope: go-quicraft's test suites, build tags, injectors
-> and gates: `Makefile`, `test/`, `.github/workflows/ci.yml` · Last verified: 2026-10-13
+> and gates: `Makefile`, `test/`, `.github/workflows/` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 What each suite is built from, which build tag gates it, and why the gates are
@@ -28,42 +28,82 @@ passing quietly.
 | Suite | Tag | Where | Runner |
 |---|---|---|---|
 | Unit | none | `pkg/...`, plus the untagged tests under `test/` | `make test`, `make test-<pkg>` |
-| Integration | `integration` | `test/integration/{raft,host,e2e,linearizability}` | `make integration-test`, `make ci-integration` |
-| Network partition | `integration quicraft_netfault` | `test/integration/e2e`, `test/integration/host` | `make ci-netfault` |
+| Integration | `integration` | `test/integration/{raft,host,e2e,linearizability}`, `test/clusterproof`, `test/durable` | `make integration-test`, `make ci-integration` |
+| Process crashes | `integration` | `test/clusterproof` | `make test-clusterproof` |
+| Rolling upgrade | `integration` | `test/upgrade` | `make test-upgrade` |
+| Mixed wire versions | `quicraft_nextwire` | `./pkg/`, tests named `TestNextWire_` | `make ci-nextwire` |
+| Network partition | `integration quicraft_netfault` | `test/integration/e2e`, `test/integration/host`, `pkg/internal/transport` | `make ci-netfault` |
+| Linearizability under faults | `integration quicraft_netfault` | `test/integration/linearizability`, tests named `TestFaults_` | `make ci-fault-linearizability` |
 | I/O fault injection | `quicraft_errfs` | `test/errfs` | `make errfs-waldb`, `make ci-errfs` |
-| Fuzz | `quicraft_fuzz` | six packages under `pkg/` | `make fuzz-<pkg>`, `make ci-fuzz-seeds`, `make ci-fuzz-mutation` |
+| Fuzz | `quicraft_fuzz` | the packages listed under [Fuzzing](#fuzzing) | `make fuzz-<pkg>`, `make ci-fuzz-seeds`, `make ci-fuzz-mutation` |
 | FIPS | `fips` | `./...` | `make build-fips`, `make verify-fips`, `make verify-fips-exempt` |
 
 The Go toolchain does not warn when a build constraint excludes a file; it just
 compiles a smaller program. `make ci` runs only the untagged suite. `make
-ci-full` runs every tag and is the target to reproduce a red CI run with.
+ci-full` compiles and runs every tag. It leaves out `make test-upgrade`,
+`make ci-fault-linearizability` and the WAL-sync pass; run those by name.
+
+### Where each suite runs in CI
+
+| Suite | `ci.yml` job | Other workflows |
+|---|---|---|
+| Unit | `unit` (4 shards), then `coverage` | `release.yml` |
+| Integration | `integration` (package shards, plus WAL-sync legs) | `release.yml` (`test/integration/` only) |
+| Process crashes | `toolchain-suites` | none |
+| Rolling upgrade | `toolchain-suites` | `release.yml`, for a tag after `v1.0.0-rc.2` that is not an alpha |
+| Mixed wire versions | `toolchain-suites` | `release.yml` |
+| I/O fault injection | `toolchain-suites` | `release.yml` |
+| Network partition | `netfault` | `consensus-nightly.yml`, `release.yml` |
+| Linearizability under faults | none | `consensus-nightly.yml` |
+| Simulated cluster | `unit` | `consensus-nightly.yml`, with fresh seeds |
+| Fuzz seeds and corpus | `fuzz-seeds`, on the weekly schedule and by hand only | none |
+| Fuzz mutation | none | `consensus-nightly.yml`, `release.yml`, `fuzz.yml`, `batch.yml` |
+| FIPS | `fips` | `release.yml` |
+| Soak | `soak`, on the weekly schedule and by hand only | `batch.yml` |
+
+`ci.yml` runs on pull requests, in the merge queue, on pushes to `main`, by
+hand, and weekly (Thursday 05:00 UTC). On a pull request the `integration`,
+`netfault`, `toolchain-suites`, `cross-arch`, `contrib-dragonboat` and `fips`
+jobs start only with the `ci:full` label on a pull request that is not a draft;
+`toolchain-suites` also starts when the change touches the clusterproof or
+wire-version paths. Without the label the merge queue is the first run of these
+suites.
+
+`consensus-nightly.yml` runs daily at 02:35 UTC: fresh simulated-cluster seeds
+for 30 minutes, `make ci-netfault`, `make ci-fault-linearizability`, and the
+raft, session and engine fuzz targets for `FUZZ_TIME=180s` each. A failure opens
+or updates one issue, with the commands that replay the failing seeds.
+`nightly.yml` holds the dependency and vulnerability scans; it runs no test
+suite.
 
 ### Integration tests
 
-Four packages under `test/integration/`, all behind `//go:build integration`:
+Six packages, all behind `//go:build integration`:
 
-| Package | Tests | Covers |
-|---|---|---|
-| `raft/` | 31 | elections, replication, failover, snapshots, read paths, multi-shard, stress, 3N and 5N |
-| `host/` | 53 (+2 under `quicraft_netfault`) | public Host API, LeaseRead, membership change, observer promotion, rolling restart, snapshot under load |
-| `e2e/` | 64 (+5 under `quicraft_netfault`) | cluster formation, partitions, quorum loss, barrier encryption, node replacement |
-| `linearizability/` | 27 | Porcupine verification, chaos soaks, read-your-writes, proposal-key incarnations |
+| Package | Covers |
+|---|---|
+| `test/integration/raft/` | elections, replication, failover, snapshots, read paths, multi-shard, stress, 3N and 5N |
+| `test/integration/host/` | public Host API, LeaseRead, membership change, observer promotion, rolling restart, snapshot under load |
+| `test/integration/e2e/` | cluster formation, partitions, quorum loss, barrier encryption, node replacement |
+| `test/integration/linearizability/` | Porcupine verification, chaos soaks, read-your-writes, SIGKILL and restart, proposal-key incarnations |
+| `test/clusterproof/` | replicas in their own processes, killed and restarted; see [the harness](../clusterproof-harness/engineering.md) |
+| `test/durable/` | a host built from defaults syncs its WAL |
 
-Counts include each suite's budget pin test.
-
-`make integration-test` runs all four inside the devcontainer;
-`make ci-integration` runs the same suite on the host, with the same command as
-the `integration` job in `.github/workflows/ci.yml`.
+`make integration-test` runs them in the integration image and then repeats the
+linearizability package and the e2e partition tests with the WAL fsync on
+(`QUICRAFT_IT_WAL_SYNC=1`), which the harnesses otherwise skip.
+`make ci-integration` runs the six packages on the host, without that second
+pass. CI's `integration` job runs the same tests split into shards.
 
 Both pass `-p 1`, and that is load-bearing. Each package stands up multi-node
 QUIC clusters under `-race`; four at once starve the CPU enough that the
 30-second snapshot catch-up waits expire. Every package is stable standalone.
 Do not remove `-p 1` to shorten the job.
 
-Because `-p 1` makes every package share one deadline, the timeouts are large:
-900s in the devcontainer and 1800s in CI, where a shared runner is slower. A
-smaller cap fails the suite with a timeout panic and zero test failures, which
-reads as a product bug instead of a budget.
+Because `-p 1` makes every package share one deadline, the timeout is large:
+1800s, in the image and on the host. A smaller cap fails the suite with a
+timeout panic and zero test failures, which reads as a product bug instead of a
+budget.
 
 ### E2E in the devcontainer
 
@@ -74,11 +114,12 @@ under the hardened `integration` service of
 e2e package builds its own clusters (`newTestCluster`: real `quicraft.Host`
 instances over real QUIC with mTLS on loopback), so the container adds the
 pinned toolchain, not topology. There is no node server binary; the only
-`package main` in the tree is the benchmark orchestrator.
+`package main` in the tree that starts a replica is `test/upgrade/node`, which
+the upgrade test builds.
 
-The integration stage compiles the suites (`go vet -tags=integration`) while
-the image builds, so a broken build fails the image instead of passing with
-nothing tested. `test/buildgates/dockerfile_integration_test.go` pins that
+The integration stage compiles `test/integration/` (`go vet -tags=integration`)
+while the image builds, so a broken build fails the image instead of passing
+with nothing tested. `test/buildgates/dockerfile_integration_test.go` pins that
 shape.
 
 ### Network partition injection
@@ -88,10 +129,9 @@ replicas, behind the `quicraft_netfault` build tag.
 
 A process kill (`stopNode`) cannot build the most dangerous configuration in
 Raft: a live leader deposed by a quorum it can no longer reach. A killed node
-holds no leadership belief and comes back with cold state. With only
-`stopNode`, weakening the election quorum from a strict majority to `n/2`
-passed 18 of the 19 linearizability tests then in the suite; the partition
-primitive catches the same mutant in about a second.
+holds no leadership belief and comes back with cold state. A suite with only
+`stopNode` can pass with an election quorum of `n/2` instead of a strict
+majority; the partition primitive catches that mutant.
 
 | Primitive | Effect |
 |---|---|
@@ -119,14 +159,14 @@ on the scheduler and the network.
 
 Production cost is zero. `pkg/internal/transport/netfault_off.go` defines
 `netFaultEnabled` as a false constant, so the compiler removes every
-`if netFaultEnabled ...` site, and only `netfault_on.go`,
-itself behind the tag, imports `test/netfault`.
+`if netFaultEnabled ...` site. `netfault_on.go`, itself behind the tag, is the
+only production file that imports `test/netfault`.
 
-Every netfault test asserts `netfault.BlockedCount()` is non-zero before it
-proceeds, so building without the tag fails loudly instead of exercising a
-healthy cluster.
+Every cluster test that injects a fault asserts `netfault.BlockedCount()` before
+it proceeds, so a fault that did not take effect fails loudly instead of
+exercising a healthy cluster.
 
-Seven tests use it:
+The cluster tests that `make ci-netfault` runs:
 
 | Test | Package |
 |---|---|
@@ -138,20 +178,24 @@ Seven tests use it:
 | `TestNetPartition_ReadFromLeader_ResolvesPastAnIsolatedIncumbent` | host |
 | `TestLeaderReady_SameLeaderReelectedAtHigherTerm` | host |
 
-`make ci-netfault` and CI's `netfault` job run both packages (`NETFAULT_PKGS`),
-each whole rather than filtered by test name. The target fails if a package
-under `test/integration` carries the `quicraft_netfault` tag but is missing
-from that list.
+`make ci-netfault`, which is also CI's `netfault` job, runs the packages in
+`NETFAULT_PKGS` whole: e2e, host and `pkg/internal/transport`, whose
+`TestNetFault` cases cut snapshot streams. It then runs the `TestFaults_` checks
+that start no cluster. The target fails if a package under `test/integration`
+or `pkg/internal/transport` carries the `quicraft_netfault` tag and no netfault
+target runs it.
 
-The older partition tests (`partition_test.go`, `asymmetric_partition_test.go`,
-`quorum_loss_test.go`) still use `stopNode`. They are worth keeping but do not
-cover the deposed-live-leader case.
+`make ci-fault-linearizability` runs every `TestFaults_` case: partitions,
+loss with delay and reordering, membership churn, snapshot recovery, leadership
+transfer, and all of them at once, each under the Porcupine checker. Replay a
+failure with `QUICRAFT_FAULT_SEED=<logged seed>`.
 
-The injector's own seven tests in `test/netfault/netfault_test.go` are
-untagged and run under `make test`: `Drop` is false with nothing injected,
-`BlockLink` is directional, `Isolate` cuts both ways, `Partition` cuts across
-and not within, `Heal` clears everything, mutators are safe under concurrent
-reads, and the shard ID is not consulted.
+The tests in `partition_test.go`, `asymmetric_partition_test.go` and
+`quorum_loss_test.go` use `stopNode`, so they do not cover the
+deposed-live-leader case.
+
+The injector's own tests in `test/netfault/netfault_test.go` are untagged and
+run under `make test`.
 
 ### I/O fault injection
 
@@ -177,27 +221,34 @@ Two tiers:
 
 `make errfs-waldb` runs the tagged suite with `-v`, which you want when one
 fails: the test name is the only way to tell which injection point produced the
-failure. `make ci-errfs` is the same without `-v`, matching the `errfs` job in
-ci.yml and the `errfs` gate in release.yml. Both keep `-race`, because a torn
+failure. `make ci-errfs` is the same without `-v`; CI runs it in the
+`toolchain-suites` job and in release.yml's `errfs` gate. Both keep `-race`, because a torn
 recovery path shows up as a race rather than a wrong answer.
 
 ### Fuzzing
 
-37 targets behind `quicraft_fuzz`:
+Every package but the last has a `make fuzz-<pkg>` target and the
+`quicraft_fuzz` tag:
 
-| Package | Targets | Surface |
+| Package | Target | Surface |
 |---|---|---|
-| `pkg/proto` | 13 | Entry, Message, MessageBatch, State, Membership, ConfigChange, Snapshot, SnapshotChunk: round-trip and crash |
-| `pkg/logdb/waldb` | 9 | WAL record codec and recovery |
-| `pkg/internal/transport` | 5 | frame header round-trip and decode, heartbeat detection, frames with payload, and the message-frame receive path |
-| `pkg/internal/session` | 4 | session encoding boundaries |
-| `pkg/seal` | 4 | AEAD encrypt/decrypt across epochs |
-| `pkg/internal/raft` | 2 | adversarial step sequences, log recovery |
+| `pkg/proto` | `fuzz-proto` | Entry, Message, MessageBatch, State, Membership, ConfigChange, Snapshot, SnapshotChunk: round-trip and crash |
+| `pkg/logdb/waldb` | `fuzz-waldb` | WAL record codec and recovery |
+| `pkg/internal/transport` | `fuzz-transport` | frame headers, heartbeat detection, frames with payload, the message-frame receive path |
+| `pkg/internal/transport/revocation` | `fuzz-revocation` | certificate revocation list parsing |
+| `pkg/internal/session` | `fuzz-session` | session encoding boundaries |
+| `pkg/seal` | `fuzz-seal` | AEAD encrypt and decrypt across epochs |
+| `pkg/internal/raft` | `fuzz-raft` | adversarial step sequences, log recovery |
+| `pkg/internal/engine` | `fuzz-engine` | snapshot metadata |
+| `pkg/batch` | `fuzz-batch` | batch decoding |
+| `pkg/crypto/shamir` | `fuzz-shamir` | secret sharing |
+| `pkg/sm/kv` | `fuzz-kv` | KV command decoding, agreement between the two stores |
+| `pkg/internal/rsm` | none; untagged | client-session entries give the same results in any batch shape |
 
-Every target has `f.Add` seeds. The committed corpus is 310 files under
-`<pkg>/testdata/fuzz/<Target>/`: 169 in `pkg/internal/raft`, 86 in
-`pkg/proto` and 55 in `pkg/logdb/waldb`; nightly fuzzing uploads crashers as
-artifacts, and committing one makes it a permanent regression test.
+Every target has `f.Add` seeds. The committed corpus is under
+`<pkg>/testdata/fuzz/<Target>/`. The nightly run and `fuzz.yml` upload the
+inputs that failed as artifacts, and committing one makes it a permanent
+regression test.
 
 Three different things are called fuzzing here:
 
@@ -207,34 +258,43 @@ Three different things are called fuzzing here:
   target lists its package's targets and runs them one at a time, stopping at
   the first failure. `ci-fuzz-mutation` uses the same helpers.
 - `make ci-fuzz-seeds` runs `-run=Fuzz` without `-fuzz` over `./...`: each
-  target once per seed and once per corpus file, deterministically. It is the
-  PR gate. It walks `./...` so a new target in a seventh package cannot go
-  unrun.
+  target once per seed and once per corpus file, deterministically. It walks
+  `./...`, so a target in a new package cannot go unrun. CI runs it in the
+  `fuzz-seeds` job, on the weekly schedule and by hand; it does not gate pull
+  requests.
 - `make ci-fuzz-mutation` is the release gate: a smoke check, not a search. Each
-  target gets a fixed execution count (`-fuzztime=<N>x`), the nightly
-  campaign's per-target budget divided by `FUZZ_MUT_DIVISOR` (6). A package
+  target gets a fixed execution count (`-fuzztime=<N>x`), its calibrated
+  budget divided by `FUZZ_MUT_DIVISOR` (6). A package
   without a calibrated budget fails the gate instead of running unbounded.
 
-The unbounded search runs on dispatch, deliberately off the PR path: a crash it
-finds depends on the RNG schedule, and failing unrelated pull requests at random
-is how a gate stops being trusted. Neither workflow that runs it has a schedule:
-`.github/workflows/fuzz.yml` is dispatched by hand, and the `fuzz` job of
-`.github/workflows/batch.yml` (itself dispatched, with `jobs` set to `all` or
-`fuzz`) fuzzes every target for its `fuzztime` input on the batch runners.
-Both `fuzz.yml` and the release gate budget by execution count, not duration.
-With a duration budget Go installs a deadline context, and its coordinator can
-report a bare "context deadline exceeded" at shutdown that reads like a crash
-and is not one; with a count there is no deadline to race. `batch.yml` budgets
-by duration, so it reports a target that failed on the deadline with no failing
-input written as `deadline`, not as a finding.
+  The target covers the packages in `FUZZ_MUT_PKGS`; `release.yml` runs it for
+  proto, transport, session, raft, waldb and seal.
+
+The search stays off the pull-request path: a crash it finds depends on the RNG
+schedule, and failing unrelated pull requests at random is how a gate stops
+being trusted.
+
+| Workflow | Starts | Targets | Budget per target |
+|---|---|---|---|
+| `consensus-nightly.yml` | daily | `fuzz-raft`, `fuzz-session`, `fuzz-engine` | 180s |
+| `fuzz.yml` | by hand | the eleven tagged packages | a calibrated execution count, or the `execs` input |
+| `batch.yml`, `fuzz` job | by hand, `jobs` set to `all` or `fuzz` | every target, over 8 shards | the `fuzztime` input, default 20m |
+
+`fuzz.yml` and the release gate budget by execution count. With a duration
+budget Go installs a deadline context, and its coordinator can report a bare
+"context deadline exceeded" at shutdown that reads like a crash and is not one.
+The two workflows that budget by duration report a target that failed on the
+deadline with no failing input written separately, not as a finding.
 
 ### Linearizability
 
-`test/integration/linearizability`, Porcupine-based, 27 tests. Clients issue
+`test/integration/linearizability`, Porcupine-based. Clients issue
 put/get operations against a KV state machine while faults are applied, and the
 recorded history is checked for a valid sequential order.
 
-| Test | Nodes | Clients | Duration | Fault |
+Durations are for the default tick; they lengthen with the WAL fsync on.
+
+| Test (`TestLinearizability_…`) | Nodes | Clients | Duration | Fault |
 |---|---|---|---|---|
 | `3Node_Normal` | 3 | 8 | 5s | none |
 | `5Node_Normal` | 5 | 8 | 5s | none |
@@ -254,12 +314,15 @@ recorded history is checked for a valid sequential order.
 
 The rest of the package: `TestRestartedReplicaResumesReplication`
 (`catchup_probe_test.go`, a restarted replica starved by a full inflight
-window); three soaks in `soak_chaos_test.go` (`ChaosUnderSustainedLoad`,
-`RollingRestartUnderLoad`, `LeaderCloseDoesNotStallWrites`);
-`TestSoak_RollingRestart_ReadYourWrites`;
+window); the soaks in `soak_chaos_test.go` (`TestSoak_ChaosUnderSustainedLoad`,
+`TestSoak_RollingRestartUnderLoad`, `TestSoak_LeaderCloseDoesNotStallWrites`);
+`TestSoak_RollingRestart_ReadYourWrites`; `kill_restart_test.go`, which kills a
+child process with SIGKILL after acknowledgements, in mid-batch and during a
+snapshot, and restarts it on the same data;
 `TestRestart_ProposalKeysDoNotCollideAcrossIncarnations`, which pins that
-proposal keys stay unique across restarts; the history-pruning and
-partition-diagnosis tests behind the checker; and the budget pin test.
+proposal keys stay unique across restarts; the `TestFaults_` cases described
+above; the history-pruning and partition-diagnosis tests behind the checker;
+and the pin tests for the election budget and the WAL-sync mode.
 
 What makes the suite meaningful is the operation floor. An empty history, or
 one with only writes or only reads, is trivially linearizable.
@@ -290,26 +353,27 @@ persisted, so a committed entry lost across a restart cannot hide behind a
 lower recovered commit index.
 
 A run has a seed and a gate mode: `gated` (the production stale configuration
-gate), `prefix` (the gate as before the `campaign-config-current` fix, #1473:
-the startup watermark is resolved but never raised) and `nogate` (no gate). A
-failure prints the seed, the mode, the step, the invariant and its replay
-command:
+gate), `prefix` (the startup watermark is resolved but never raised) and
+`nogate` (no gate). A failure prints the seed, the mode, the step, the
+invariant and its replay command:
 
 ```bash
 go test ./pkg/internal/raft -run 'TestClusterSim_Replay$' -sim.seed=1348 -sim.mode=prefix
 ```
 
-The known seeds also replay one at a time as subtests:
-`-run 'TestClusterSim_KnownSeeds/seed=1348$'` (gated),
-`-run 'TestClusterSim_KnownSeedsFailWithoutTheCampaignConfigFix/seed=1348$'`
-(prefix) and `-run 'TestClusterSim_FindsTwoLeadersWithoutTheConfigGate/seed=1348$'`
-(nogate). `TestClusterSim_RandomSchedules/seed=N` covers seeds 1 to 16 only.
+The known seeds also replay one at a time as subtests: `-run
+'TestClusterSim_KnownSeeds/seed=1348$'` (gated), `-run
+'TestClusterSim_KnownSeedsFailWithoutTheCampaignConfigFix/seed=1348$'` (prefix)
+and `-run 'TestClusterSim_FindsTwoLeadersWithoutTheConfigGate/seed=1348$'`
+(nogate). `TestClusterSim_RandomSchedules/seed=N` covers seeds 1 to 16 only;
+the nightly run draws fresh seeds, numbered from its run ID, and stops after 30
+minutes.
 
 Gated, every known seed must commit entries and a membership change, and its
 gate must meet a campaign whose log proves a config change committed above
 the watermark `NewPeer` armed; a gate that refused every campaign fails there.
-The negative control keeps the startup gate and undoes only #1473. Observed on
-2026-12-17, 4000 steps:
+The negative control is `prefix`, where every known seed must break an
+invariant within 4000 steps:
 
 | Seed | Failing step (prefix) | Invariant |
 |---|---|---|
@@ -323,11 +387,12 @@ The negative control keeps the startup gate and undoes only #1473. Observed on
 
 ## Shared test packages
 
-Every directory under `test/`:
-
 | Directory | What it is |
 |---|---|
-| `integration/` | the four integration suites above |
+| `integration/` | the raft, host, e2e and linearizability suites |
+| `clusterproof/` | the process-crash harness: replicas in their own processes, killed with SIGKILL |
+| `durable/` | the test that a host built from defaults syncs its WAL |
+| `upgrade/` | the rolling-upgrade test, its node program, and the script that picks the previous candidate |
 | `errfs/` | the I/O fault-injecting filesystem and its suites |
 | `netfault/` | the live-replica partition injector |
 | `netport/` | reserves loopback UDP ports for hosts that do not exist yet, without the bind-close-rebind race of `127.0.0.1:0` |
@@ -351,46 +416,24 @@ engine tests.
 
 ### The coverage gate fails closed
 
-`COVER_MIN` is 91. Every `coverage-*` target and `make coverage` (`./...`) fail
-below it, and `make coverage-packages` applies it to every package under `pkg/`
-from the same profile. CI's `test` job runs the same total and per-package
-checks at `COVERAGE_THRESHOLD = 90`, one point lower so a single package's
-flaky test (which contributes no coverage when it fails) does not fail the gate
-twice. CI passes that value to `make coverage`, overriding the Makefile's
-`COVERAGE_THRESHOLD ?= 91`, so the tolerance is the workflow's, not the
-Makefile's.
+`COVER_MIN` is 91, from `COVERAGE_THRESHOLD`. Every `coverage-*` target and
+`make coverage` (`./...`) fail below it, and `make coverage` also applies it to
+every package under `pkg/` from the same profile.
 
-The tolerance stays (#438). It guards any package's flake, not a named one:
-the two #438 looked at were not open flakes. The `contrib/dragonboat` shard
-warmup already waits, under a deadline, for a linearizable membership read to
-succeed after the election (clean at `-count=20` and under `-race`), and
-`TestSnapshotOver0RTTRejected` was a race-detector skip, not a failure, and now
-runs under `-race`. Removing the point is a change to the CI template, not to
-this repository's Makefile.
+CI's `unit` job runs `make coverage-shard` and its `coverage` job runs
+`make coverage-merge`, the two halves of `make coverage`, with
+`COVERAGE_THRESHOLD=90`. The one point of tolerance is the workflow's, not the
+Makefile's: a single package's flaky test contributes no coverage when it
+fails, and must not fail the gate twice. `release.yml` holds the total to 91.
 
-The skip covered quic-go's `Conn.peerParams` race (a write from the
-connection's run goroutine against a read from the goroutine that opens an
-early-data stream). It was re-checked on quic-go v0.64.1 (#442, clean over 120
-race-detector runs) and again on quic-go v0.65.0 (#745), with Go 1.27:
-
-| Command | rc | Time |
-|---|---|---|
-| `go test -race -count=120 -run '^TestSnapshotOver0RTTRejected$' ./pkg/internal/transport/` | 0 | 37 s |
-| `go test -race -count=1 ./pkg/internal/transport/...` | 0 | 68 s |
-
-Neither run printed a `DATA RACE` report, so the test keeps running under
-`-race` with no skip. Repeat both commands after each quic-go bump.
-
-`check-coverage` fails on a missing or empty profile and on any value that is
-not a number before it compares. Without those guards an empty percentage made
-`bc` print nothing, the shell test degenerated to `[ -eq 1 ]`, and the gate
-passed exactly when it had no data. It reads the total with
-`awk '/^total:/'`, because `grep total` also matches functions whose names
-contain "total". CI duplicates the guards so the two gates cannot drift apart.
+The gate fails on a missing or empty profile and on any value that is not a
+number before it compares, because a comparison with an empty value can pass
+exactly when there is no data. It reads the total with `awk '/^total:/'`,
+because `grep total` also matches functions whose names contain "total".
 
 `-coverpkg=./...` is not passed. An untested package is already in the
 denominator at 0%; `-coverpkg` only adds credit for statements covered by
-another package's tests, which moved the same tree from 91.3% to 92.0%. Against
+another package's tests. Against
 an unchanged floor that loosens the gate, so adopting it is a threshold
 decision, not a wiring fix.
 
@@ -402,16 +445,15 @@ and fails on any hit.
 
 Mutation testing is how a fix is verified here, and it edits production code. A
 mutation that is never restored is invisible, because a disabled guard makes
-tests pass. An `if false {` around the WAL's rollback fsync once reached a
-commit with every suite green, because the site had no test, which is why it was
-being mutated. Test files are excluded: `if false` is legitimate there, and a
+tests pass. Test files are excluded: `if false` is legitimate there, and a
 mutation in a test cannot weaken production behaviour.
 
 ### The nested-module gate
 
 `make ci-modules` runs `go build` and `go vet` in every directory holding a
-`go.mod`, skipping the directories the go tool ignores (names starting with `.`
-or `_`, and `testdata`), and collecting failures instead of stopping at the first, so one broken
+`go.mod`, and `go test` in the nested ones, skipping `tools/` and the
+directories the go tool ignores (names starting with `.` or `_`, and
+`testdata`), and collecting failures instead of stopping at the first, so one broken
 module cannot hide a second.
 
 `GOWORK=off` is exported at the bottom of the Makefile and set in the workflow
@@ -419,9 +461,11 @@ env. Inside a workspace, nested modules resolve the root through the workspace
 instead of their own `require`/`replace` directives, and the `go` directive
 mismatch this gate exists to catch does not reproduce.
 
-The CI `modules` job discovers modules with a shell loop and fails if it finds
-fewer than `MODULE_FLOOR=6`, so a discovery that returns nothing cannot read as
-clean. Lower the floor in the same commit that removes a module on purpose.
+It fails if it finds fewer than `MODULE_FLOOR` (6) modules, so a discovery that
+returns nothing cannot read as clean. Lower the floor in the same commit that
+removes a module on purpose.
+
+CI runs it in the `toolchain-suites` job.
 
 The same discovery (`MODULE_DIRS` in the Makefile) drives two more gates.
 `make lint` and the CI lint step run golangci-lint in every module with the
@@ -452,9 +496,10 @@ operation against this repository's history.
 `make remote-tools` installs govulncheck, gosec, golangci-lint (pinned to
 `GOLANGCI_VERSION`) and trivy on the remote host, and seeds `known_hosts` for
 github.com and, when `FORGE_SSH_HOST` (with `FORGE_SSH_PORT`) names one, a
-private module forge. Every tool is installed unconditionally: an analyser of
-the wrong version gates on a different rule set from CI while looking like it
-passed.
+private module forge. The three analysers are always reinstalled at their pinned
+versions: one of the wrong version gates on a different rule set from CI while
+looking like it passed. trivy is installed only when the host has none, so check
+its version there yourself.
 
 ## Benchmarking
 
@@ -464,21 +509,6 @@ unreplicated runs and cannot detect a regression. `make bench-compare` is the
 gate: it interleaves baseline and current binaries across many rounds at a fixed
 iteration count and compares the distributions with benchstat. See
 [Benchmark regression testing](benchmarking.md).
-
-## Numbers (2026-11-12)
-
-- 4,919 top-level test functions across the 26 packages under `pkg/`; 5,080
-  across the module tree (default build tags)
-- 123 integration test functions: 116 under `integration`, 7 more under
-  `quicraft_netfault`
-- 37 fuzz targets in six packages, all seeded; 310 committed corpus files
-- 25 errfs tests: 15 injecting, 10 testing the injector
-- 27 linearizability tests; 7 netfault injector tests
-- Coverage floor 91% locally, 90% in CI, total and per package
-
-Counts drift. Regenerate with `go test -list '^Test'` over the package, adding
-`-tags` for the tagged tiers (`integration`, `quicraft_netfault`,
-`quicraft_errfs`).
 
 ## Cross-references
 
