@@ -57,6 +57,8 @@ func termLessInstall(index uint64) proto.Message {
 func checkTermLessInstall(t *testing.T, p *Peer) {
 	t.Helper()
 	term, vote := p.r.term, p.r.vote
+	// A running election timer, so the check below proves the install reset it.
+	p.r.electionTick = 3
 	if err := p.Handle(termLessInstall(50)); err != nil {
 		t.Fatalf("Handle install: %v", err)
 	}
@@ -132,6 +134,9 @@ func TestLeaderRecord_RejectedTermLessInstallNamesNoLeader(t *testing.T) {
 	p.r.leaderID = noLeader
 	p.r.drainMessages()
 	for _, index := range []uint64{50, 40} {
+		// A running election timer, so the check below proves the rejected
+		// install reset it.
+		p.r.electionTick = 3
 		if err := p.Handle(termLessInstall(index)); err != nil {
 			t.Fatalf("Handle install at %d: %v", index, err)
 		}
