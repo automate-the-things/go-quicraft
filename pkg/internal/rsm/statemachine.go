@@ -179,8 +179,8 @@ type StateMachine struct {
 	// made for each entry. This field mirrors Config.ZeroCopyEntryCmd.
 	zeroCopyEntryCmd bool
 
-	// logger receives the session-policy disagreement report
-	// (logPolicyDisagreement); nil means the process slog default. Set once,
+	// logger receives every message the StateMachine logs (see log); nil
+	// means the process slog default. Set once,
 	// at construction, through WithLogger.
 	logger *slog.Logger
 
@@ -226,8 +226,9 @@ type StateMachine struct {
 	//
 	// Cost on the basic tier: a local read parks behind an in-flight Apply,
 	// which during follower catch-up can carry up to maxEntriesToApplySize of
-	// entries, and sync.RWMutex has no context-aware acquire, so a deadline is
-	// not observed while blocked here. An implementation that needs
+	// entries. A read with a context (Lookup, NALookupBufContext) waits for the
+	// guard through rlockContext and returns when its context is done; once
+	// it holds the guard the lookup itself is not interrupted. An implementation that needs
 	// finer-grained concurrency should implement sm.ConcurrentStateMachine,
 	// which is exactly the choice the tiers exist to offer.
 	readGuard sync.RWMutex
@@ -380,6 +381,15 @@ func WithLogger(l *slog.Logger) Option {
 	}
 }
 
+// log returns the logger every message of the StateMachine goes to: the one
+// given with WithLogger, or the process slog default without one.
+func (s *StateMachine) log() *slog.Logger {
+	if s.logger != nil {
+		return s.logger
+	}
+	return slog.Default()
+}
+
 // effectiveSessionPolicy returns the policy the apply path must use: the
 // shard's replicated policy when one is known, this node's configuration
 // otherwise.
@@ -443,11 +453,7 @@ func (s *StateMachine) checkSessionPolicy(committed proto.SessionPolicy) error {
 	if err == nil {
 		return nil
 	}
-	logger := s.logger
-	if logger == nil {
-		logger = slog.Default()
-	}
-	logger.Error("rsm: refusing the shard: this node's session settings disagree "+
+	s.log().Error("rsm: refusing the shard: this node's session settings disagree "+
 		"with the shard's committed session policy",
 		"shardID", s.shardID,
 		"replicaID", s.replicaID,
@@ -645,7 +651,7 @@ func (s *StateMachine) applyLocked(entries []proto.Entry, results []sm.Result) e
 	// before checking, whereas an already-applied entry that reaches here is
 	// the documented on-disk replay case and stays a no-op.
 	if prev := s.lastApplied.Load(); entries[0].Index > prev+1 {
-		slog.Error("rsm: committed entry gap before apply",
+		s.log().Error("rsm: committed entry gap before apply",
 			"shardID", s.shardID,
 			"replicaID", s.replicaID,
 			"last_applied", prev,
@@ -739,7 +745,7 @@ func (s *StateMachine) advanceLastApplied(idx uint64) {
 // results must be pre-allocated with
 // len(results) == len(entries).
 //
-//nolint:gocyclo // the classification loop is not a per-entry function: it reads and mutates six pieces of BATCH-scoped state (admittedThisBatch, batchSeen, mirrors, sessionLifecycleAt and the three reused smEntries/smResults/indexMap buffers), and four of those are keyed by the entry's POSITION in the batch, which the second loop then resolves against. Extracting the body would have to thread all of it through the helper or hoist it into a struct — relocating the state rather than reducing it
+//nolint:gocyclo // the classification loop is not a per-entry function: it reads and mutates BATCH-scoped state it shares with the flush closure (the pending client set and the three reused smEntries/smResults/indexMap buffers), and indexMap holds each admitted entry's POSITION in the batch, which flushSubBatch resolves the results back against. Extracting the body would have to thread all of it through the helper or hoist it into a struct — relocating the state rather than reducing it
 func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) error {
 	// Build the filtered entry list and result mapping.
 	// We convert proto.Entry to sm.Entry for the user SM, skipping
@@ -894,7 +900,7 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 				// Both conditions map to SESSION_EXPIRED per Raft PhD Figure 6.1, step 3:
 				// "Reply SESSION_EXPIRED if no record of clientId or if response
 				// for client's sequenceNum already discarded."
-				slog.Warn("rsm: session error, returning SESSION_EXPIRED",
+				s.log().Warn("rsm: session error, returning SESSION_EXPIRED",
 					"shardID", s.shardID,
 					"replicaID", s.replicaID,
 					"clientID", entry.ClientID,
@@ -932,7 +938,7 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 			// (index/series driven, no wall clock).
 			if err := s.sessions.CanRecord(
 				entry.ClientID, entry.RespondedTo, 0); err != nil {
-				slog.Warn("rsm: session response cache full, returning SESSION_EXPIRED",
+				s.log().Warn("rsm: session response cache full, returning SESSION_EXPIRED",
 					"shardID", s.shardID,
 					"replicaID", s.replicaID,
 					"clientID", entry.ClientID,
@@ -1038,7 +1044,7 @@ func (s *StateMachine) flushSubBatch(entries []proto.Entry, results []sm.Result,
 			if !errors.Is(err, session.ErrSessionNotFound) {
 				return err
 			}
-			slog.Warn("rsm: session removed within apply batch, response not cached",
+			s.log().Warn("rsm: session removed within apply batch, response not cached",
 				"shardID", s.shardID,
 				"replicaID", s.replicaID,
 				"clientID", entry.ClientID,
