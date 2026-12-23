@@ -1391,9 +1391,11 @@ func TestRelocate_ExcludesShardOperationsDuringCall(t *testing.T) {
 
 // TestRelocate_RetentionPurgeWaitsForHold covers the scheduled key-rotation
 // purge: purgeRetainedEpochs computes the global safe floor and drops keys, so
-// it must wait for the same lock RelocateReplica holds. Without it a retention
-// purge scans the old directory while a replica moves and can retire the key
-// the relocated snapshot needs.
+// it must not run while RelocateReplica holds the purge lock. Without it a
+// retention purge scans the old directory while a replica moves and can
+// retire the key the relocated snapshot needs. It does not wait either (plan
+// 1706, R3): it returns at once, purges nothing, and is deferred to the next
+// rotation, which purges once the lock is free.
 func TestRelocate_RetentionPurgeWaitsForHold(t *testing.T) {
 	root, d := newRelocateDirs(t)
 	dirA := filepath.Join(root, "a")
@@ -1403,21 +1405,18 @@ func TestRelocate_RetentionPurgeWaitsForHold(t *testing.T) {
 	h.cfg.MaxRetainedEpochs = 1
 
 	release := holdPurgeLock(t, h)
+	defer release()
 	done := make(chan int, 1)
 	go func() {
 		done <- h.purgeRetainedEpochs(context.Background(), 5)
 	}()
 	select {
 	case n := <-done:
-		release()
-		t.Fatalf("purgeRetainedEpochs returned %d while RelocateReplica held the purge lock; want it to wait", n)
-	case <-time.After(200 * time.Millisecond):
-	}
-	release()
-	select {
-	case <-done:
+		if n != 0 {
+			t.Fatalf("purgeRetainedEpochs while RelocateReplica held the purge lock = %d, want 0 (nothing purged)", n)
+		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("purgeRetainedEpochs did not return after the purge lock was released")
+		t.Fatal("purgeRetainedEpochs waited for the purge lock RelocateReplica holds; want it deferred")
 	}
 }
 
@@ -1433,12 +1432,11 @@ func holdPurgeLock(t *testing.T, h *Host) func() {
 }
 
 // TestRetentionPurge_HeldLockEndsWithContext pins plan 1706, R3: the
-// rotation's retention purge waits for the purge lock under the rotation
-// context, so when a snapshot worker holds the lock while its barrier
-// provider blocks until shutdown, Close cancelling that context (it closes
-// keyRotStopC) ends the wait, and the rotation goroutine exits before the
-// engine stops. Without it the purge waits forever and Close never reaches
-// engine.Stop.
+// rotation's retention purge never waits for the purge lock, so when a
+// snapshot worker holds the lock while its barrier provider blocks until
+// shutdown, the rotation goroutine still exits before the engine stops. A
+// purge whose context has ended (Close closed keyRotStopC) is abandoned:
+// nothing is purged.
 func TestRetentionPurge_HeldLockEndsWithContext(t *testing.T) {
 	root, d := newRelocateDirs(t)
 	seedRelocateReplica(t, d, filepath.Join(root, "a"), true)
@@ -1448,25 +1446,17 @@ func TestRetentionPurge_HeldLockEndsWithContext(t *testing.T) {
 
 	release := holdPurgeLock(t, h)
 	defer release()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	done := make(chan int, 1)
 	go func() {
-		done <- h.purgeRetainedEpochs(ctx, 5)
+		done <- h.purgeRetainedEpochs(cancelledContext(), 5)
 	}()
-	select {
-	case n := <-done:
-		t.Fatalf("purgeRetainedEpochs returned %d while the purge lock was held and its context live; want it to wait", n)
-	case <-time.After(100 * time.Millisecond):
-	}
-	cancel()
 	select {
 	case n := <-done:
 		if n != 0 {
 			t.Fatalf("purgeRetainedEpochs after its context ended = %d, want 0 (nothing purged)", n)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("purgeRetainedEpochs still waiting for the purge lock after its context ended")
+		t.Fatal("purgeRetainedEpochs waited for the purge lock after its context ended")
 	}
 }
 

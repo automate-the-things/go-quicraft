@@ -308,10 +308,12 @@ func (e *Engine) SetPlaintextHostRoute() {
 // The wait ends with ctx: when ctx is done while the lock is held elsewhere,
 // HoldSnapshotPurge returns ctx's error and holds nothing. A holder whose
 // barrier provider blocks until shutdown therefore cannot stall a caller
-// that Close cancels. A free lock is taken even under a done ctx. release is
-// idempotent.
+// that Close cancels. A free lock is taken even under a done ctx, so a done
+// ctx makes the call a try that never waits. The snapshot worker's purge
+// after a save does not wait: it is skipped while the lock is held. release
+// is idempotent.
 func (e *Engine) HoldSnapshotPurge(ctx context.Context) (release func(), err error) {
-	if !e.snapshots.holdPurge(ctx.Done(), nil) {
+	if !e.snapshots.holdPurge(ctx.Done()) {
 		return nil, ctx.Err()
 	}
 	return sync.OnceFunc(e.snapshots.releasePurge), nil
