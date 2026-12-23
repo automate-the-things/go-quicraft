@@ -180,7 +180,16 @@ func TestConformanceRemoveNodeDataRefusesLaterWrites(t *testing.T) {
 		if removed, err := db.NodeRemoved(1, 1); err != nil || !removed {
 			t.Fatalf("NodeRemoved = %v, %v; want true, nil", removed, err)
 		}
-		err := db.SaveState([]logdb.Update{{ShardID: 1, ReplicaID: 1,
+		nodes, err := db.ListNodeInfo()
+		if err != nil {
+			t.Fatalf("ListNodeInfo: %v", err)
+		}
+		for _, n := range nodes {
+			if n == (logdb.NodeInfo{ShardID: 1, ReplicaID: 1}) {
+				t.Fatalf("ListNodeInfo lists a removed node: %v", nodes)
+			}
+		}
+		err = db.SaveState([]logdb.Update{{ShardID: 1, ReplicaID: 1,
 			State: logdb.State{Term: 1}, Entries: []logdb.Entry{{Index: 1, Term: 1}}}})
 		if !errors.Is(err, logdb.ErrReplicaRetired) {
 			t.Fatalf("SaveState after RemoveNodeData = %v, want ErrReplicaRetired", err)
