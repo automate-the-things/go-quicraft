@@ -262,7 +262,6 @@ func TestE2E_Barrier_FiveNode(t *testing.T) {
 		[]string{barrierCanary, expected["barrier5n-007"], expected["barrier5n-post-003"]})
 }
 
-
 // TestE2E_Barrier_SnapshotAlreadyCurrent pins the helper to the documented
 // RequestSnapshot contract: a request made when nothing has been applied since
 // the last recorded snapshot writes nothing and resolves with Value 0 and no
