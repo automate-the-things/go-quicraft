@@ -15,10 +15,16 @@
 package buildgates
 
 import (
+	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -43,6 +49,7 @@ var consensusSuites = []consensusSuite{
 	{name: "make ci-netfault", markers: []string{"make ci-netfault"}},
 	{name: "make ci-fault-linearizability", markers: []string{"make ci-fault-linearizability"}},
 	fuzzSuite,
+	clusterproofSuite,
 }
 
 // fuzzSuite is the mutation fuzzing of the SPEC row consensus-fault-evidence:
@@ -51,6 +58,13 @@ var consensusSuites = []consensusSuite{
 var fuzzSuite = consensusSuite{
 	name:    "mutation fuzzing of the consensus packages",
 	markers: []string{"make", "fuzz-raft", "fuzz-session", "fuzz-engine", "FUZZ_TIME="},
+}
+
+// clusterproofSuite is the SIGKILL-restart harness on a cycle count and a
+// seed of its own (docs/clusterproof-harness), CLUSTERPROOF_TIMEOUT long.
+var clusterproofSuite = consensusSuite{
+	name:    "the clusterproof harness",
+	markers: []string{"make test-clusterproof", "-clusterproof.cycles=", "-clusterproof.seed=", "CLUSTERPROOF_TIMEOUT="},
 }
 
 // replaySuite is the suite whose seeds are replayed one at a time.
@@ -62,7 +76,10 @@ const seedsJob = "failure-seeds"
 
 // seededJobs are the jobs whose failing seeds reach the failure issue, each
 // through its job output "seeds".
-var seededJobs = []string{"cluster-sim", "fault-linearizability"}
+var seededJobs = []string{"cluster-sim", "fault-linearizability", nightlyClusterproofJob}
+
+// nightlyClusterproofJob runs clusterproofSuite.
+const nightlyClusterproofJob = "clusterproof"
 
 type nightlyStep struct {
 	Name string            `yaml:"name"`
@@ -532,5 +549,229 @@ func replaceInRuns(wf *nightlyWorkflow, old, new string) {
 			j.Steps[i].Run = strings.ReplaceAll(j.Steps[i].Run, old, new)
 		}
 		wf.Jobs[name] = j
+	}
+}
+
+
+// The lengths of docs/plans/1466.md ("A nightly of its own"): 50 clusterproof
+// cycles and 60 minutes of mutation fuzzing every night.
+const (
+	nightlyClusterproofCycles = 50
+	nightlyFuzzBudget         = 60 * time.Minute
+	// A job's timeout-minutes must leave this much over its budget: the
+	// fuzz job one checkout, setup and build per target, the clusterproof
+	// job its build and the report of its seed before the job is cut.
+	nightlyFuzzHeadroom         = 20 * time.Minute
+	nightlyClusterproofHeadroom = 10 * time.Minute
+	// The least CLUSTERPROOF_TIMEOUT: one slow wait may last two minutes,
+	// so 50 cycles get well over their five.
+	nightlyClusterproofMinTimeout = 1200 * time.Second
+)
+
+var (
+	cyclesArg        = regexp.MustCompile(`-clusterproof\.cycles=(\d+)`)
+	seedArg          = regexp.MustCompile(`-clusterproof\.seed=(\S+)`)
+	fuzzPkgCall      = regexp.MustCompile(`\$\(call fuzz-pkg,\./([^)]+)\)`)
+	fuzzFuncDecl     = regexp.MustCompile(`(?m)^func Fuzz\w*\(`)
+	fuzzMakeTargetRe = regexp.MustCompile(`^fuzz-\w+$`)
+)
+
+// fuzzedPackages returns the packages the fuzz suite's make targets fuzz,
+// each from its Makefile recipe's $(call fuzz-pkg,./<pkg>).
+func fuzzedPackages(t *testing.T) []string {
+	t.Helper()
+	makefile := readRepoFile(t, filepath.Join(repoRoot, "Makefile"))
+	var pkgs []string
+	for _, m := range fuzzSuite.markers {
+		if !fuzzMakeTargetRe.MatchString(m) {
+			continue
+		}
+		found := false
+		for _, l := range makeRecipe(t, makefile, m) {
+			if sm := fuzzPkgCall.FindStringSubmatch(l); sm != nil {
+				pkgs = append(pkgs, sm[1])
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("Makefile target %s calls no fuzz-pkg", m)
+		}
+	}
+	return pkgs
+}
+
+// countFuzzTargets counts the func Fuzz targets in the test files of the
+// packages, which fuzz-pkg runs one after another for FUZZ_TIME each.
+func countFuzzTargets(t *testing.T, pkgs []string) int {
+	t.Helper()
+	n := 0
+	for _, p := range pkgs {
+		files, err := filepath.Glob(filepath.Join(repoRoot, p, "*_test.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range files {
+			b, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n += len(fuzzFuncDecl.FindAll(b, -1))
+		}
+	}
+	return n
+}
+
+// envOf returns a step's environment over its job's.
+func envOf(j nightlyJob, st nightlyStep) map[string]string {
+	env := maps.Clone(j.Env)
+	if env == nil {
+		env = map[string]string{}
+	}
+	maps.Copy(env, st.Env)
+	return env
+}
+
+// nightlyLengthProblems lists what keeps the nightly from its lengths: the
+// clusterproof job runs nightlyClusterproofCycles cycles on a seed of the
+// run, FUZZ_TIME times fuzzTargets is nightlyFuzzBudget, and each job's
+// timeout-minutes exceeds its budget by its headroom.
+func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
+	var problems []string
+
+	cp, ok := wf.Jobs[nightlyClusterproofJob]
+	if !ok {
+		problems = append(problems, "no "+nightlyClusterproofJob+" job")
+	} else {
+		ran := false
+		for _, st := range cp.Steps {
+			if !runsMarkers(st.Run, clusterproofSuite.markers) {
+				continue
+			}
+			ran = true
+			for _, l := range strings.Split(st.Run, "\n") {
+				if isMessageLine(l) || !strings.Contains(l, clusterproofSuite.markers[0]) {
+					continue
+				}
+				if m := cyclesArg.FindStringSubmatch(l); m == nil || m[1] != strconv.Itoa(nightlyClusterproofCycles) {
+					got := "none"
+					if m != nil {
+						got = m[1]
+					}
+					problems = append(problems, fmt.Sprintf("%s runs %s clusterproof cycles, want %d", nightlyClusterproofJob, got, nightlyClusterproofCycles))
+				}
+				if m := seedArg.FindStringSubmatch(l); m == nil || !strings.HasPrefix(strings.Trim(m[1], `"'`), "$") {
+					problems = append(problems, nightlyClusterproofJob+" passes no -clusterproof.seed taken from the run")
+				}
+			}
+			raw := envOf(cp, st)["CLUSTERPROOF_TIMEOUT"]
+			d, err := time.ParseDuration(raw)
+			switch {
+			case err != nil:
+				problems = append(problems, fmt.Sprintf("%s: CLUSTERPROOF_TIMEOUT %q is not a duration", nightlyClusterproofJob, raw))
+			case d < nightlyClusterproofMinTimeout:
+				problems = append(problems, fmt.Sprintf("%s: CLUSTERPROOF_TIMEOUT %s is under %s", nightlyClusterproofJob, d, nightlyClusterproofMinTimeout))
+			case time.Duration(cp.TimeoutMinutes)*time.Minute < d+nightlyClusterproofHeadroom:
+				problems = append(problems, fmt.Sprintf("%s: timeout-minutes %d does not exceed CLUSTERPROOF_TIMEOUT %s by %s", nightlyClusterproofJob, cp.TimeoutMinutes, d, nightlyClusterproofHeadroom))
+			}
+		}
+		if !ran {
+			problems = append(problems, nightlyClusterproofJob+" runs no "+clusterproofSuite.name)
+		}
+	}
+
+	fuzzed := false
+	for name, j := range wf.Jobs {
+		for _, st := range j.Steps {
+			if !runsMarkers(st.Run, fuzzSuite.markers) {
+				continue
+			}
+			fuzzed = true
+			raw := envOf(j, st)["FUZZ_TIME"]
+			per, err := time.ParseDuration(raw)
+			if err != nil {
+				problems = append(problems, fmt.Sprintf("job %s: FUZZ_TIME %q is not a duration", name, raw))
+				continue
+			}
+			total := per * time.Duration(fuzzTargets)
+			if total != nightlyFuzzBudget {
+				problems = append(problems, fmt.Sprintf("job %s: FUZZ_TIME %s x %d targets is %s of fuzzing, want %s", name, per, fuzzTargets, total, nightlyFuzzBudget))
+			}
+			if time.Duration(j.TimeoutMinutes)*time.Minute < total+nightlyFuzzHeadroom {
+				problems = append(problems, fmt.Sprintf("job %s: timeout-minutes %d does not exceed %s of fuzzing by %s", name, j.TimeoutMinutes, total, nightlyFuzzHeadroom))
+			}
+		}
+	}
+	if !fuzzed {
+		problems = append(problems, "no job fuzzes the consensus packages")
+	}
+	slices.Sort(problems)
+	return problems
+}
+
+// TestConsensusNightly_Lengths: the nightly runs 50 clusterproof cycles and
+// 60 minutes of fuzzing, counted over the fuzz targets on disk, so a target
+// added later fails this until FUZZ_TIME is set again; and no job's time
+// limit cuts it before its budget ends.
+func TestConsensusNightly_Lengths(t *testing.T) {
+	n := countFuzzTargets(t, fuzzedPackages(t))
+	if n == 0 {
+		t.Fatal("no func Fuzz target in the fuzzed packages")
+	}
+	for _, p := range nightlyLengthProblems(readConsensusNightly(t), n) {
+		t.Errorf("%s: %s", consensusNightlyFile, p)
+	}
+}
+
+// TestConsensusNightly_Lengths_FailOnChangedCopies: each length check fires
+// on the real workflow with that length changed.
+func TestConsensusNightly_Lengths_FailOnChangedCopies(t *testing.T) {
+	n := countFuzzTargets(t, fuzzedPackages(t))
+	setJob := func(wf *nightlyWorkflow, name string, fn func(j *nightlyJob)) {
+		j := wf.Jobs[name]
+		fn(&j)
+		wf.Jobs[name] = j
+	}
+	for _, c := range []struct {
+		want   string
+		mutate func(wf *nightlyWorkflow)
+	}{
+		{"runs 49 clusterproof cycles", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, "-clusterproof.cycles=50", "-clusterproof.cycles=49")
+		}},
+		{"no " + nightlyClusterproofJob + " job", func(wf *nightlyWorkflow) { delete(wf.Jobs, nightlyClusterproofJob) }},
+		{"passes no -clusterproof.seed taken from the run", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `-clusterproof.seed=$seed`, `-clusterproof.seed=0`)
+		}},
+		{"of fuzzing, want 1h0m0s", func(wf *nightlyWorkflow) {
+			setJob(wf, "fuzz", func(j *nightlyJob) { j.Env["FUZZ_TIME"] = "180s" })
+		}},
+		{"timeout-minutes 60 does not exceed 1h0m0s of fuzzing", func(wf *nightlyWorkflow) {
+			setJob(wf, "fuzz", func(j *nightlyJob) { j.TimeoutMinutes = 60 })
+		}},
+		{"does not exceed CLUSTERPROOF_TIMEOUT", func(wf *nightlyWorkflow) {
+			setJob(wf, nightlyClusterproofJob, func(j *nightlyJob) {
+				d, _ := time.ParseDuration(j.Env["CLUSTERPROOF_TIMEOUT"])
+				j.TimeoutMinutes = int(d/time.Minute) - 1
+			})
+		}},
+		{"CLUSTERPROOF_TIMEOUT 10m0s is under", func(wf *nightlyWorkflow) {
+			setJob(wf, nightlyClusterproofJob, func(j *nightlyJob) { j.Env["CLUSTERPROOF_TIMEOUT"] = "600s" })
+		}},
+	} {
+		t.Run(c.want, func(t *testing.T) {
+			wf := readConsensusNightly(t)
+			if got := nightlyLengthProblems(wf, n); len(got) != 0 {
+				t.Fatalf("the real workflow already has problems: %v", got)
+			}
+			c.mutate(wf)
+			got := strings.Join(nightlyLengthProblems(wf, n), "\n")
+			if !strings.Contains(got, c.want) {
+				t.Errorf("problems lack %q; got:\n%s", c.want, got)
+			}
+		})
+	}
+	// One target more without a new FUZZ_TIME is no longer 60 minutes.
+	if got := strings.Join(nightlyLengthProblems(readConsensusNightly(t), n+1), "\n"); !strings.Contains(got, "of fuzzing, want 1h0m0s") {
+		t.Errorf("an added fuzz target passed; got:\n%s", got)
 	}
 }
