@@ -463,7 +463,11 @@ mismatch this gate exists to catch does not reproduce.
 
 It fails if it finds fewer than `MODULE_FLOOR` (6) modules, so a discovery that
 returns nothing cannot read as clean. Lower the floor in the same commit that
-removes a module on purpose.
+removes a module on purpose. The floor checks only the count: `TestDependabotCoversEveryModule` and
+`TestDepsCheckCoversEveryModule` (test/buildgates) hold the gomod entries of
+`.github/dependabot.yml` and the Makefile's `DEPS_CHECK_MODULES` to every
+directory in the tree holding a `go.mod`, `tools/` included and `testdata/`
+left out, in both directions.
 
 CI runs it in the `toolchain-suites` job.
 
