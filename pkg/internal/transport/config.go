@@ -352,6 +352,13 @@ type Config struct {
 	// gets a buffer of the size it needs. Default: 64 KB.
 	SendBatchMaxSize int
 
+	// MaxSendQueueBytes bounds the bytes of the data messages one peer's send
+	// queue holds. A message that would pass it is dropped with reason
+	// queue_full and Raft resends it; a queue holding nothing always takes
+	// one message, however large. Heartbeats are not counted. 0 or
+	// math.MaxUint64 means no limit, and nothing is counted.
+	MaxSendQueueBytes uint64
+
 	// MaxDecompressedSize is the maximum allowed decompressed payload size.
 	// Prevents decompression bombs. It must equal MaxFrameSize; zero selects
 	// that value and anything else is rejected by Validate.

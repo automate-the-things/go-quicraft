@@ -1,6 +1,6 @@
 # Memory enclave: API
 
-> **Status: NORMATIVE** · Scope: go-quicraft's use of go-enclave protected memory · Last verified: 2026-11-12
+> **Status: NORMATIVE** · Scope: go-quicraft's use of go-enclave protected memory · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -22,13 +22,11 @@ feature exists to prevent.
 
 ## Go API
 
-Import: `github.com/jeremyhahn/go-enclave` (go-quicraft requires v0.13.5-alpha).
+Import: `github.com/jeremyhahn/go-enclave` (go-quicraft requires v0.13.6-alpha).
 
 All of the surface belongs to go-enclave. go-quicraft declares no
 protected-memory type, alias or wrapper, and re-exports nothing: consumers
-import go-enclave and call it directly. The only go-quicraft identifiers on this
-page are the ones in `pkg/seal` and `pkg/crypto/shamir` that take or return
-go-enclave types.
+import go-enclave and call it directly.
 
 ### Allocate locked memory
 
@@ -101,11 +99,14 @@ if err := f.Freeze(); err != nil { // a stray write faults from here
 return e, nil
 ```
 
-go-quicraft uses this shape for the unsealed root key, a Shamir share value and a
+go-quicraft uses this shape for the result of
+`ProtectedSealingStrategy.UnsealRootKeyProtected`, a Shamir share value and a
 reconstructed secret. `Sealed.Open` freezes its own result, so
-`Barrier.RootKeyProtected` needs no `Freeze` of its own. Do not freeze an enclave whose last act is to be consumed
-by `NewSealed` or `NewMemory`: those wipe what they are handed, and a wipe
-of frozen pages faults the process.
+`Barrier.RootKeyProtected` needs no `Freeze` of its own. Do not freeze an
+enclave whose bytes go to `NewSealed` or `NewMemory` next: both take ownership
+of the slice and wipe it. `NewSealed` refuses a read-only slice with
+`ErrSealSourceReadOnly`; `NewMemory` writes to the frozen pages, which faults
+the process.
 
 ### Hold a key encrypted at rest in process memory
 
@@ -117,7 +118,7 @@ func NewSealed(ctx context.Context, data []byte) (Sealed, error)
 |---|---|
 | Request | `ctx`, which bounds the seal and reaches the process sealer's provider; `data []byte`, the raw key material. `data` is wiped on every return path, failure and cancellation included, except a read-only `data`, which is refused with `ErrSealSourceReadOnly` and left as it was. |
 | Response | `Sealed`, an interface: ciphertext on the ordinary heap, holding no locked pages; a nil interface on failure |
-| Errors | `ErrEmptyEnclave`, `ErrMaterialTooLarge`, `ErrSealFailed`, `ErrLockedMemoryUnavailable`, `ErrSealerWiped`, `ErrSealerDestroyed` (after `Sealer.Destroy` on the process sealer). A context that has ended fails the seal with an error matching both `ErrSealFailed` and `ctx.Err()`. |
+| Errors | `ErrSealSourceReadOnly`, `ErrEmptyEnclave`, `ErrMaterialTooLarge`, `ErrSealFailed`, `ErrLockedMemoryUnavailable`, `ErrSealerWiped`, `ErrSealerDestroyed` (after `Sealer.Destroy` on the process sealer). A context that has ended fails the seal with an error matching both `ErrSealFailed` and `ctx.Err()`. |
 | Permission | none |
 
 ### Materialize the plaintext for a bounded window
@@ -140,7 +141,9 @@ Destroy() error // always nil today
 
 The plaintext never reaches the ordinary Go heap: the destination is allocated
 first and the AEAD decrypts into it in place, and the destination is frozen
-before it is returned. A write through the result faults, so code that needs a
+before it is returned. The key that encrypts it does: every seal and open leaves
+the expanded AES key schedule on the ordinary heap until the memory is reused,
+unless `enclave.KeyScheduleErasure()` reports true. A write through the result faults, so code that needs a
 writable copy allocates its own sized enclave and copies into it inside a
 borrow. A refused freeze fails the open closed: no enclave is returned and the
 destination is wiped.
@@ -171,7 +174,7 @@ Destroy() error
 |---|---|
 | Request | `WithBytes`: `fn`, called with a slice aliasing the protected region. `EqualTo`: the bytes to compare against; its timing reveals whether the lengths differ, never the contents. |
 | Response | `WithBytes`: `fn`'s error, unchanged. `EqualTo`: whether the contents match. |
-| Errors | Both return `ErrEnclaveDestroyed` if the enclave is destroyed; `WithBytes` then does not call `fn`. |
+| Errors | Both return `ErrEnclaveDestroyed` if the enclave is destroyed; `WithBytes` then does not call `fn`. `WithBytes` with a nil `fn` returns `ErrNilFunc`. |
 | Permission | none |
 
 `WithBytes` is the only way to read the bytes. The slice is valid for `fn`'s
@@ -222,6 +225,9 @@ var ErrSealFailed              = errors.New("enclave: could not seal material")
 var ErrOpenFailed              = errors.New("enclave: could not open sealed material")
 var ErrSealedAuthentication    = errors.New("enclave: sealed material failed authentication")
 ```
+
+These are the sentinels a caller of this surface meets most often; go-enclave
+declares the full set.
 
 Match with `errors.Is`. `LockedMemoryError` and `BudgetError` carry diagnostic
 detail and match their sentinels, so callers never need the types.

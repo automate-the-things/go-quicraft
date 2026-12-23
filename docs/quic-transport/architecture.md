@@ -30,8 +30,9 @@ QUIC 1.0 (RFC 9000) gives:
   of data, so a large replication batch cannot delay one past the election
   timeout.
 - A fixed pool of `StreamPoolSize` (16) stream indices per connection, index 0
-  for heartbeats and the rest for data keyed by shard, to cut mutex contention. `MaxStreamPoolSize` (256) is only the ceiling `Validate`
-  checks it against; the pool does not grow at runtime.
+  for heartbeats and the rest for data keyed by shard, to cut mutex contention.
+  `MaxStreamPoolSize` (256) is only the ceiling `Validate` checks it against;
+  the pool does not grow at runtime.
 - Pooled byte buffers on send and receive.
 - `singleflight.Group` coalescing concurrent dials to the same peer.
 
@@ -126,13 +127,13 @@ combines an ECDH exchange with FIPS 203 ML-KEM-768
 of replicated user data, and a classical handshake recorded today can be
 decrypted by a future quantum adversary; the hybrid's secret is at least as
 strong as its ECDH half if ML-KEM is ever broken. A full handshake costs about
-0.5 ms more than the classical list did (`BenchmarkQUICHandshake`, a 28%
+0.5 ms more than one over a classical group (`BenchmarkQUICHandshake`, a 28%
 increase in a standard build), paid once per connection, never per message.
 
 The standard list offers `X25519MLKEM768` first, the group two standard nodes
 always land on in one round trip, and `SecP256r1MLKEM768` second, the hybrid a
-FIPS build offers. The classical groups follow in their old order for a peer
-that offers no hybrid.
+FIPS build offers. The classical groups follow for a peer that offers no
+hybrid.
 
 The list is build-dependent because X25519 is not FIPS 140-3 approved.
 `tls_curves_fips.go` compiles every group with an X25519 half out of a
@@ -154,8 +155,8 @@ so the server asks for SecP256r1MLKEM768. In the other direction the FIPS
 client's share is for SecP256r1MLKEM768, which the standard server accepts
 rather than asking for its own first choice.
 
-An ML-KEM-768 key share adds about 1.2 KB, so a hybrid ClientHello no longer
-fits in one QUIC Initial packet. quic-go carries it in CRYPTO frames across two
+An ML-KEM-768 key share adds about 1.2 KB, so a hybrid ClientHello does not
+fit in one QUIC Initial packet. quic-go carries it in CRYPTO frames across two
 Initial packets and reassembles them; nothing in the transport configures that.
 
 An `[X25519]`-only list on either side would have an empty intersection with a
@@ -379,16 +380,16 @@ The QUIC transport itself is inside the approved-only gate.
 
 RFC 9001 §5.3 derives each packet's nonce by XOR-ing the packet number into a
 fixed IV, a caller-supplied IV that `cipher.NewGCMWithRandomNonce` cannot
-express. Before v0.60.0, `quic-go` reached that construction through the
-general `cipher.NewGCM`, which `fips140=only` declines, so a process panicked
+express. A `quic-go` below v0.60.0 reaches that construction through the
+general `cipher.NewGCM`, which `fips140=only` declines, so a process panics
 constructing the initial AEAD before any handshake.
 
 From v0.60.0, `quic-go` builds packet-protection AEADs through Go's TLS 1.3
-AES-GCM implementation instead. In v0.65.0 that is
+AES-GCM implementation instead. In v0.66.0 that is
 `internal/handshake/cipher_suite.go`, whose `aeadAESGCMTLS13` dispatches to
 `aeadAESGCMTLS13FIPS140` when `crypto/fips140.Enabled()`: the same approved
 path `crypto/tls` uses for its own records, for the same construction. The wire
-format did not change.
+format is the same on both paths.
 
 How it reaches that path matters to an assessor. The standard library does not
 yet export a constructor for it, so
@@ -398,23 +399,20 @@ unexported `crypto/tls.aeadAESGCMTLS13`. Three consequences:
 - The primitive executing is `crypto/tls`'s own AES-GCM, inside the Go
   Cryptographic Module. The linkname changes who can call it, not what it is.
 - It depends on a Go toolchain that has that symbol, not only on a `quic-go`
-  version. `quic-go` v0.65.0 declares `go 1.26.0`; this repository requires
-  Go 1.27.4.
+  version. `quic-go` v0.66.0 declares `go 1.26.0`; this repository requires
+  Go 1.27.5.
 - It is a stopgap. `quic-go`'s own comment cites
   [golang/go#79219](https://github.com/golang/go/issues/79219) and the pending
   `NewGCMForQUIC` constructor; when the standard library exports one, the
   linkname goes away. A toolchain bump is something to re-measure this gate
   against, which `make verify-fips` does on every nightly run.
 
-go-quicraft requires `quic-go` v0.65.0, and the dispatch, the linkname and the
-`go` directive above were re-read from that version's source. Measured
-with real QUIC handshakes over loopback:
+go-quicraft requires `quic-go` v0.66.0. The dispatch, the linkname and the `go`
+directive above are that version's.
 
-| | v0.59.1 | v0.62.0 |
-|---|---|---|
-| `pkg/internal/transport` under `fips140=only` | panics on the first dial | ok, 155.6s |
-
-Measured against live clusters as well. Under `GOFIPS140=latest
+`make verify-fips` proves it with real QUIC handshakes over loopback in
+`pkg/internal/transport`. The integration suite covers live clusters, outside
+that target: under `GOFIPS140=latest
 GODEBUG=fips140=only go test -tags integration,fips`, three- and five-node
 clusters form, elect a leader, agree on it across every node, and replicate:
 single entries, concurrent proposals, large values, multiple shards, and stale
@@ -470,12 +468,13 @@ reaches the same call, so it skips when `crypto/fips140.Enforced()` reports
 
 Four things, all checkable:
 
-1. `quic-go` at v0.60.0 or later. go-quicraft requires v0.65.0.
+1. `quic-go` at v0.60.0 or later. go-quicraft requires v0.66.0.
 2. Build with `-tags fips`. This is not for the curve list: Go filters X25519
    out of the offer under `fips140` mode by itself, and
-   `TestHandshakeCurves_InteroperateAcrossBuilds` passes untagged under `only`. The tag is for the seal layer: Argon2id and
-   ChaCha20-Poly1305 are compiled out rather than refused at runtime. It is
-   also the only combination `make verify-fips` exercises.
+   `TestHandshakeCurves_InteroperateAcrossBuilds` passes untagged under `only`.
+   The tag is for the seal layer: Argon2id and ChaCha20-Poly1305 are compiled
+   out rather than refused at runtime. It is also the only combination
+   `make verify-fips` exercises.
 3. Run with `GOFIPS140=latest GODEBUG=fips140=only`.
 4. Configure revocation `Mode: "crl"` with at least one CRL path, so the OCSP
    CertID is never computed.
@@ -488,10 +487,8 @@ assurance that what you shipped is what CI exercises. Keep it.
 
 ### Acceptance
 
-The exemption above is accepted for the FedRAMP claim. It was accepted when the
-residual covered two primitives; QUIC packet protection has since been removed
-outright, so the acceptance applies to a strictly smaller residual than the one
-it was granted for.
+The exemption above is accepted for the FedRAMP claim. It covers one primitive;
+QUIC packet protection is approved and needs no exemption.
 
 The grounds are the ones the table states: the OCSP CertID is an issuer
 identifier matched against a responder's index, and carries no regulated data.

@@ -1,9 +1,9 @@
 # Memory enclave: engineering contract
 
-> **Status: NORMATIVE** · Scope: go-quicraft's use of go-enclave protected memory · Last verified: 2026-11-12
+> **Status: NORMATIVE** · Scope: go-quicraft's use of go-enclave protected memory · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
-Import path: `github.com/jeremyhahn/go-enclave` (v0.13.5-alpha in `go.mod`).
+Import path: `github.com/jeremyhahn/go-enclave` (v0.13.6-alpha in `go.mod`).
 
 go-quicraft implements none of this. There is no `pkg/enclave` and no
 protected-memory type, alias or wrapper in this repository, and
@@ -43,7 +43,7 @@ func enclave.LockedSize(n int) int64
 var ErrEnclaveDestroyed, ErrEmptyEnclave, ErrInvalidSize,
     ErrLockedMemoryUnavailable, ErrReleasedWithoutWipe, ErrSealFailed,
     ErrEnclaveCorrupted, ErrOpenFailed, ErrSealedAuthentication,
-    ErrSealerWiped, ErrNilAllocator, ErrBudgetExhausted error
+    ErrSealSourceReadOnly, ErrSealerWiped, ErrNilAllocator, ErrBudgetExhausted error
 ```
 
 ## 2. Invariants
@@ -96,20 +96,24 @@ passes is valid for the callback alone.
   inside its `WithBytes`) is refused with `ErrSealSourceReadOnly` or
   `ErrSourceReadOnly` before anything is touched and left as it was, because
   wiping it would fault. A wrapper must not report that refusal as an error
-  whose contract says the source is wiped. Two named exceptions: `NewMemoryCopy` leaves its source alone, and
+  whose contract says the source is wiped. Two named exceptions:
+  `NewMemoryCopy` leaves its source alone, and
   `newSoftwareStrategy` copies before sealing because its public constructors take
   a passphrase the caller may still be using.
 - **`Destroy` erases, on both types.** A destroyed `Sealed` has its
   ciphertext and wrapped-key blob zeroed, not merely dereferenced, so
   `Barrier.seal()`, `PurgeEpochsBefore` and `SoftwareStrategy.Close` erase what
-  they release. The one un-erasable copy is the DEK inside a cached
-  `cipher.AEAD`'s key schedule, which no stdlib or `x/crypto` API can wipe.
+  they release. Two kinds of copy cannot be erased and stay on the ordinary heap
+  until the memory is reused: the DEK inside each epoch's cached `cipher.AEAD`,
+  which no stdlib or `x/crypto` API can wipe, and the AES key schedules
+  go-enclave uses for each seal and open, which only a build with
+  `enclave.KeyScheduleErasure()` true erases.
 - **A sized enclave is writable until frozen.** This repository freezes at every
   site where the material it generates is final: the share value, the
   reconstructed secret and the unsealed root key (`UnsealRootKeyProtected`). It
   deliberately does not freeze the root-key enclave `Initialize`/`Unseal` hold,
-  whose last act is to be consumed by `NewSealed`; a wipe of frozen pages faults
-  the process.
+  whose last act is to be consumed by `NewSealed`, which refuses a read-only
+  slice.
 - **`Sealed.Open` returns a FROZEN enclave.** go-enclave freezes the
   destination before returning it and fails the open closed when the kernel
   refuses the freeze, so `Barrier.RootKeyProtected` returns `Open`'s result as it
@@ -160,6 +164,7 @@ passes is valid for the callback alone.
 |---|---|---|---|
 | `ErrEnclaveDestroyed` | sentinel | any read on a destroyed enclave, either type | Yes; the callback is not called |
 | `ErrLockedMemoryUnavailable` | `*LockedMemoryError` | the kernel refuses to map, lock or mprotect the pages, usually at `RLIMIT_MEMLOCK`; from `ByteAccess.Destroy`, the kernel refused the release | Yes; that allocation alone fails, and a refused release keeps the pages for a retry |
+| `ErrSealSourceReadOnly` | sentinel | `NewSealed` was given a slice the process cannot write, such as a view into a frozen enclave | Yes; nothing is sealed and nothing is wiped |
 | `ErrEmptyEnclave` / `ErrInvalidSize` | sentinels | an enclave over no material, or a size no enclave can have | Yes; refused before anything is mapped |
 | `ErrSealFailed` | sentinel | the AEAD, the CSPRNG or the provider failed while sealing, or the seal's context ended | Yes |
 | `ErrOpenFailed` | sentinel | an open's context ended, or a `ModePerOperation` provider's infrastructure failed | Yes; the sealed value stays intact and can be opened again |
@@ -192,8 +197,8 @@ How `pkg/seal` and `pkg/crypto/shamir` translate them:
   caller's arithmetic, the second the machine's, and `MaxShareSetBytes` is priced
   so the first is decided before a single page is taken.
 
-There is no error path that yields a partially-protected key. Either the
-material is inside a protected container or the call failed.
+On every error path the operation installs nothing: either the key material is
+inside a protected container or the call failed.
 
 ## 4. Configuration
 
@@ -205,7 +210,7 @@ process or container with a low limit sees allocations fail with
 `ErrLockedMemoryUnavailable` once the limit is reached; only the allocation that
 reached the ceiling fails. Raise the limit rather than reduce the number of
 protected keys, and size it in pages: `enclave.LockedSize` reports what one
-enclave costs. Guard and canary pages are mapped `PROT_NONE` and never locked, so
+enclave costs. The guard pages are mapped `PROT_NONE` and never locked, so
 they consume address space rather than the limit.
 
 go-enclave's `Allocator` bounds what one code path may hold against that
@@ -215,8 +220,8 @@ illegal footprint it prices and refuses the whole operation up front instead
 (`MaxShareSetBytes` against `splitLockedBytes`). A consumer that buffers key
 material before authenticating a peer should admit those allocations through an
 `Allocator` at its own layer, and can pass the same allocator to
-`shamir.SplitProtectedWith`, `CombineProtectedWith`, `NewProtectedShareWith`\nand `UnmarshalShareSetWith` so its budget covers share
-material too. A nil allocator is refused there, never treated as unbudgeted.
+`shamir.SplitProtectedWith`, `CombineProtectedWith`, `NewProtectedShareWith`
+and `UnmarshalShareSetWith` so its budget covers share material too. A nil allocator is refused there, never treated as unbudgeted.
 `ProtectedShare.UnmarshalJSON` is the one share constructor that cannot take an
 allocator; a budgeted consumer decodes through `UnmarshalShareSetWith` instead.
 

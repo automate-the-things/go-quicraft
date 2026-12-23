@@ -1,7 +1,7 @@
 # Shamir primitive: engineering contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/crypto/shamir`, plus the
-> share-custody interfaces in `pkg/seal` · Last verified: 2026-11-12
+> share-custody interfaces in `pkg/seal` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 Import paths:
@@ -65,9 +65,9 @@ return as `enclave.ErrSourceReadOnly` itself because go-enclave wipes nothing
 for it.
 It is distinct from `*ValidationError` because the two say different things about
 who owns the caller's buffer afterwards (see `api.md`, "Error vocabulary").
-`SplitError` and `CombineError` cover logic failures, including the
-`MaxShareSetBytes` budget refusal, which is a rejected request rather than an
-exhausted host.
+`SplitError` and `CombineError` cover logic failures. The `MaxShareSetBytes`
+budget refusal is a `SplitError` when splitting and a `ValidationError` when
+decoding a set: it is a rejected request rather than an exhausted host.
 
 No combine form verifies anything.
 
@@ -104,9 +104,8 @@ depends on the share size, not on how many shares were submitted.
 its own wipeable buffers; `ProtectedShare` is for the caller that wants the
 buffer managed for it.
 
-The JSON a `ProtectedShare` marshals is byte-for-byte what a `Share` marshals, so
-the two are interchangeable on the wire and a consumer can migrate one call site
-at a time.
+The `"value"` a `ProtectedShare` marshals is byte-for-byte what `SplitBytes`
+returns for the same share, so the two forms are interchangeable on the wire.
 
 ### `pkg/seal`: custody interfaces declared, not implemented
 
@@ -157,9 +156,7 @@ provides that synchronization.
 There is no string-typed custody surface. A string-typed splitter would force an
 implementation that split into locked memory to copy every share back out into an
 immortal heap string to satisfy the signature, and a string-typed accumulator
-would receive a share already un-wipeable before any protected buffer existed. A
-consumer could then migrate to `SplitProtected`/`CombineProtected`, silence every
-`SA1019`, and leave the exposure exactly where it was.
+would receive a share already un-wipeable before any protected buffer existed.
 
 Both ends of the protected family are protected deliberately: `AddProtectedShare`
 takes ownership of a share already in locked memory (destroying it whether or not
@@ -196,7 +193,6 @@ type Credentials struct {
 }
 
 func NewCredentials(ctx context.Context, secret []byte) (Credentials, error) // moves and WIPES secret
-
 ```
 
 It answers a defect no implementer can avoid while the signature demands a
@@ -212,7 +208,7 @@ Implementation notes not obvious from the signatures:
   borrows the root-key enclave. Nesting the two is legal, but the order keeps the
   key-touching window as short as possible, and the AEAD it produces holds only
   an expanded key schedule in ordinary memory, which a borrow may touch freely.
-- **The plaintext never exists on the heap.** GCM's plaintext length is known
+- **The protected unseal writes no root-key plaintext to the heap.** GCM's plaintext length is known
   before decryption (payload minus nonce minus tag), so the enclave is allocated
   at exactly that size and `aead.Open` is handed the enclave's own storage as its
   destination. The result is frozen before it is returned.
@@ -224,9 +220,9 @@ Implementation notes not obvious from the signatures:
   `*UnsealError` wrapping `ErrInvalidSealedKey`.
 
 `NoneStrategy` implements the pair too. `UnsealRootKeyProtected` returns
-`ErrNoRootKeyAvailable`: no-encryption mode has no root key, a zero-length
-allocation is refused (`ErrEmptyEnclave`), and an enclave "holding" an empty key
-would be a protected wrapper around a fiction. Its `SealRootKeyProtected` checks
+`ErrNoRootKeyAvailable`: no-encryption mode has no root key, go-enclave refuses a
+zero-length allocation, and an enclave "holding" an empty key would be a
+protected wrapper around a fiction. Its `SealRootKeyProtected` checks
 the enclave's size even though it never reads the bytes, because a contract the
 reference implementation ignores is not a contract.
 
@@ -239,11 +235,14 @@ Every root-key method derives straight from the credential's sealed passphrase
 rather than building a temporary inner strategy from a plain slice, so a
 FIPS-unapproved KDF is refused at `DeriveKey`.
 
-The `Barrier` calls the `[]byte` root-key pair. It needs raw bytes for HKDF
-epoch-DEK derivation and the sealed-state HMAC, holds them in a locked enclave for
-the whole of `Initialize`/`Unseal`, and then seals them into a `Sealed`.
-That root-key enclave is deliberately left writable so `enclave.NewSealed` can
-consume it; a wipe of frozen pages faults the process.
+The `Barrier` calls the `[]byte` root-key pair, never the protected one, so in
+`Barrier.Unseal` the root key passes through the heap slice `UnsealRootKey`
+returns, which the `Barrier` moves into locked memory and wipes. It needs raw
+bytes for HKDF epoch-DEK derivation and the sealed-state HMAC, holds them in a
+locked enclave for the rest of `Initialize`/`Unseal`, and then seals them into a
+`Sealed`. That root-key enclave is deliberately left writable:
+`enclave.NewSealed` wipes what it consumes and refuses a read-only slice with
+`ErrSealSourceReadOnly`.
 
 ## 2. Wire format of a share
 
@@ -260,7 +259,8 @@ A share value is the base64 encoding of:
 | `y` | one byte per secret byte |
 
 Overhead is 2 bytes (`rawShareOverhead`). The `x` in the value, not `Index`, is
-what reconstruction uses, so a share string is self-contained.
+what reconstruction uses, so a share string is self-contained. No function
+compares the two: a share whose `Index` was changed still combines, under its `x`.
 
 `parseRawShare` is the single copy of these rules, shared by every
 reconstruction path, so they can never diverge on which shares they accept.
@@ -272,7 +272,8 @@ reconstruction path, so they can never diverge on which shares they accept.
 - Any `threshold` genuine shares of one split reconstruct the secret exactly.
 - Any `threshold - 1` shares reveal nothing about the secret, information
   theoretically, not just computationally.
-- Splitting is randomized: two splits of the same secret share no values.
+- Splitting is randomized: every split draws new coefficients from `crypto/rand`,
+  so shares of two splits of one secret cannot be mixed.
 - Every split form returns shares in `Index` order: `shares[i].Index == i+1`, and
   `SplitBytes` returns `values[i]` as the value of share `i+1`.
 
@@ -281,13 +282,14 @@ reconstruction path, so they can never diverge on which shares they accept.
 | Rule | Enforced in | Error |
 |---|---|---|
 | `threshold >= 2` | `SplitBytes`, `SplitProtected`, `CombineBytes`, `ProtectedShare.Validate` | `SplitError` / `CombineError` / `ValidationError` |
+| `1 <= index <= total` | `NewProtectedShare`, the decoders, `ProtectedShare.Validate` | `ValidationError` |
 | `total >= threshold` | `SplitBytes`, `SplitProtected`, `ProtectedShare.Validate` | as above |
 | `threshold <= 255`, `total <= 255` | `SplitBytes`, `SplitProtected` | `SplitError` |
 | `len(secret) > 0` | `SplitBytes`, `SplitProtected` | `SplitError` |
 | `len(secret) <= MaxSecretBytes` | `SplitBytes`, `SplitProtected` | `SplitError` |
 | page-rounded whole-set footprint `<= MaxShareSetBytes` | `SplitProtected` | `SplitError` |
 | page-rounded sum of share-value lengths `<= MaxShareSetBytes` | `UnmarshalShareSet`, `UnmarshalShareSetWith` | `ValidationError` |
-| `len(shares) <= 255` | `UnmarshalShareSet`, `UnmarshalShareSetWith` | `ValidationError` |
+| `1 <= len(shares) <= 255` | `UnmarshalShareSet`, `UnmarshalShareSetWith` | `ValidationError` |
 | `len(shares) <= 255` (`maxShares`) | `CombineBytes`, `CombineProtected` | `CombineError` |
 | payload `<= MaxSecretBytes` | `parseRawShare` | `CombineError` |
 | `x != 0` | `parseRawShare` | `CombineError` |
@@ -302,10 +304,10 @@ have been decoded and copied.
 
 **Nil safety**
 
-- `ProtectedShare.Validate()` is safe on a `nil` receiver
-  and report `ValidationError{Field: "share", Reason: "share is nil"}`. A JSON
-  `null` in a submitted share list decodes to a `nil` share, and operator input
-  must not panic the process.
+- `ProtectedShare.Validate()` is safe on a `nil` receiver and reports
+  `ValidationError{Field: "share", Reason: "share is nil"}`. `UnmarshalShareSet`
+  refuses a JSON `null` element by position; the generic decoder turns it into a
+  `nil` share, and operator input must not panic the process.
 - A `nil` element of `shares` in a combine, or of `otherShares` in `VerifyShare`,
   is reported as an error naming its position and is never dereferenced.
 
@@ -318,7 +320,7 @@ have been decoded and copied.
 
 **Protected-memory obligations**
 
-Three obligations, and one limit, come with `ProtectedShare`:
+These obligations and limits come with `ProtectedShare`:
 
 - **Every `ProtectedShare` must be `Destroy`ed, including one produced by
   `json.Unmarshal`**: decoding is a construction. An abandoned share holds a
@@ -328,11 +330,13 @@ Three obligations, and one limit, come with `ProtectedShare`:
   at the end of a ceremony.
 - **`Destroy` does not report a refused release.** go-enclave's
   `ByteAccess.Destroy` returns an error, and `ProtectedShare.Destroy` returns
-  nothing: a release the kernel refuses stays on go-enclave's `WipeAll` ledger
-  for a later retry, and a release that ran without a wipe (a denied
-  `mprotect`) has already returned the pages, which the kernel zeroes before
-  reuse. The package's internal cleanup paths drop the report the same way,
-  through one helper (`release`) whose comment records why nothing is lost.
+  nothing. A finished share value is frozen, so the wipe first makes its pages
+  writable. If the kernel denies that `mprotect`, the pages are unmapped without
+  a wipe and the kernel zeroes them before reuse; if it refuses the unmap too, the
+  pages stay locked and still hold the value until an `enclave.WipeAll` releases
+  them. Call `enclave.WipeAll` at shutdown: it retries held pages and reports
+  corruption that `Destroy` detected. The package's internal cleanup paths drop
+  the report the same way, through one helper (`release`).
 - **A share's value is read only inside `WithValue`.** The view it passes is
   valid for the callback alone: it holds the share open for the whole callback,
   so a concurrent `Destroy` blocks until it returns, and `Destroy` unmaps the
@@ -401,8 +405,8 @@ element is rejected.
 - **The value is priced, not the whole element**, which keeps this bound and
   `splitLockedBytes` comparable. An element carries about 48 bytes of JSON header,
   and when the encoded value lands on an exact page multiple that header would
-  push each element into a further page: a 171-share set of a 6142-byte secret
-  splits at 1,421,312 and, priced per element, would decode at 2,101,248,
+  push each element into a further page: a 2-of-171 split of a 6142-byte secret
+  costs 1,421,312 and, priced per element, would decode at 2,101,248,
   admitted by one guard and refused by the other on a set the library itself
   produced. Priced per value, the decode sum is exactly `splitLockedBytes`'
   `total*lockedBytes(encoded)` term, to which that function adds further positive
@@ -434,17 +438,24 @@ unauthenticated caller-supplied metadata.
 |---|---|---|
 | `*SplitError` | `Reason` | `SplitBytes`, `SplitProtected`: parameter and size violations, RNG failure, and (protected only) a whole-set footprint above `MaxShareSetBytes` |
 | `*CombineError` | `Reason` | `CombineBytes`, `CombineProtected`: set-level and per-share structural violations |
-| `*ValidationError` | `Field`, `Reason` | `ProtectedShare.Validate`, `VerifyShare`, `NewProtectedShare`, `UnmarshalShareSet`: per-field violations, positionally named |
+| `*ValidationError` | `Field`, `Reason` | `ProtectedShare.Validate`, `VerifyShare`, `NewProtectedShare`, `UnmarshalShareSet`, and marshalling a destroyed share: per-field violations, positionally named for a set |
 | `*ProtectedMemoryError` | `Op`, `Err` | every protected path and its `...With` form: a locked allocation the kernel (`enclave.ErrLockedMemoryUnavailable`) or the caller's allocator (`enclave.ErrBudgetExhausted`) refused; `UnmarshalShareSet` names the element in `Op` |
 
 - All four are concrete pointer types; match with `errors.As`.
 - `UnmarshalShareSet` returns a document that is not a JSON array as
-  `encoding/json`'s own error, unwrapped and outside the five; the bounds and the
+  `encoding/json`'s own error, unwrapped and outside the four; the bounds and the
   per-element checks run only once the array has decoded.
+- `WithValue` on a nil or destroyed share returns `enclave.ErrEnclaveDestroyed`,
+  and so does `CombineProtected` when another goroutine destroys a share while it
+  is being decoded. A share already destroyed when the call starts is a
+  `*CombineError`.
+- A nil allocator is `enclave.ErrNilAllocator`, unwrapped.
 - Error strings name the offending share by its position in the input slice
   (`"share 3 has zero x-coordinate"`), not by custodian identity; this package has
   no notion of one.
-- No error message ever contains share bytes or secret bytes.
+- No error message this package writes contains share bytes or secret bytes. An
+  `encoding/json` error it passes on can quote a character of a malformed
+  document.
 - **Fail-closed paths**: every validation in §3 returns before any field
   arithmetic runs. There is no partial reconstruction and no best-effort mode.
   Splitting fails closed on RNG error rather than proceeding with weak
@@ -472,7 +483,7 @@ ships no code that applies it.
 ## 6. Persistence
 
 Nothing in this repository persists a share: no WAL record, snapshot section,
-config file or log line. `Share` carries JSON tags and a `MarshalJSON` because the
+config file or log line. `ProtectedShare` has a `MarshalJSON` because the
 custody layer above serializes shares; that serialization is go-qrdb's, written
 to go-qrdb's store.
 
@@ -491,7 +502,7 @@ reach a logger instead:
 | `LogValue()` | `slog.Value` with the value redacted | `slog` resolves a `LogValuer` first; without one, `slog.JSONHandler` encodes through `json.Marshaler`, which would write the full share and never call `String` |
 | `MarshalJSON()` | full value | serialization path; see §6 |
 
-`Share` and `ProtectedShare` behave the same. A single leaked share is a
+A single leaked share is a
 permanent, unrevocable disclosure, so the redaction has to hold on every handler,
 not only the one that happens to use `fmt`.
 
@@ -500,7 +511,8 @@ Metrics for quorum progress belong to the accumulator implementation above;
 
 ## 8. Test strategy
 
-Unit only. Target: `make test-crypto` (runs `./pkg/crypto/...`).
+Unit tests: `make test-crypto` (runs `./pkg/crypto/...`). Fuzz targets:
+`make fuzz-shamir`.
 
 | File | Covers |
 |---|---|
@@ -515,6 +527,11 @@ Unit only. Target: `make test-crypto` (runs `./pkg/crypto/...`).
 | `protected_freeze_linux_test.go` | share values and reconstructed secrets are read-only after return |
 | `protected_share_race_test.go` | concurrent `WithValue`/`Destroy` |
 | `protected_borrow_test.go` | a borrow ends with its callback; split and combine release every scratch they borrow |
+| `combine_split_rejects_test.go` | a share too short for its header, mismatched payload lengths, a failed randomness read |
+| `fuzz_test.go` | the JSON decoders, `CombineBytes` and split/combine under arbitrary input |
+| `example_test.go`, `example_docs_test.go` | the compiled examples: bytes split, protected split, set decode, protected combine |
+| `threat_model_docs_test.go` | every shamir function the threat model names exists |
+| `split_testhelp_test.go` | helpers only |
 | `enclave_testhelp_test.go` | helpers only: copying a share value or an enclave out for comparison, building an enclave from bytes |
 
 **What a test here must always assert**: that combining a bad-but-structural

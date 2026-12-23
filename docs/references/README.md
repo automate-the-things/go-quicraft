@@ -1,10 +1,13 @@
 # Reference standards
 
-**Standards first** ([handbook documentation.md §9](../../../handbook/software/conventions/documentation.md#9-standards-first)):
-where an industry standard such as an RFC exists, go-quicraft implements it
-precisely and designs nothing in its place. The standard's text is copied into
-this directory, and a draft is adopted at one pinned revision, which
-[ROADMAP.md](../../ROADMAP.md) `## Dependencies` watches.
+> **Status: REFERENCE** · Scope: every standard this library implements, its
+> pinned copy and the package that implements it · Last verified: 2026-12-23
+
+**Standards first:** where an industry standard such as an RFC exists,
+go-quicraft implements it precisely and designs nothing in its place. The
+standard's text is copied into this directory. A draft is adopted at one pinned
+revision; [ROADMAP.md](../../ROADMAP.md#dependencies) `## Dependencies` watches
+the drafts that no RFC has replaced.
 
 A standard is listed only when go-quicraft code chooses, configures or
 implements it. One a library uses internally, without this code choosing it,
@@ -38,7 +41,7 @@ is not listed.
 | [NIST.FIPS.140-3.pdf](NIST.FIPS.140-3.pdf) | NIST FIPS 140-3, *Security Requirements for Cryptographic Modules*, March 2019 (`RequireFIPS`, the `fips` build) | [pkg/seal](../../pkg/seal), [pkg/internal/transport](../../pkg/internal/transport) | — |
 | not copied: the paper is published by the ACM and is not freely redistributable | Shamir, *How to Share a Secret*, Communications of the ACM 22(11):612–613, 1979, <https://doi.org/10.1145/359168.359176> | [pkg/crypto/shamir](../../pkg/crypto/shamir) | — |
 | [rfc4648.txt](rfc4648.txt) | RFC 4648, *The Base16, Base32, and Base64 Data Encodings*, October 2006 (§4 base64, the share encoding) | [pkg/crypto/shamir](../../pkg/crypto/shamir) | — |
-| [rfc7143.txt](rfc7143.txt) | RFC 7143, *Internet Small Computer System Interface (iSCSI) Protocol (Consolidated)*, April 2014 (§13.1: the CRC32C polynomial 0x11EDC6F41) | [pkg/logdb/waldb](../../pkg/logdb/waldb) | — |
+| [rfc7143.txt](rfc7143.txt) | RFC 7143, *Internet Small Computer System Interface (iSCSI) Protocol (Consolidated)*, April 2014 (§13.1: the CRC32C polynomial 0x11EDC6F41) | [pkg/logdb/waldb](../../pkg/logdb/waldb), [pkg](../../pkg) (the host identity file) | — |
 
 The CRC32C polynomial is Castagnoli, Brauer and Herrmann, *Optimization of
 Cyclic Redundancy-Check Codes with 24 and 32 Parity Bits*, IEEE Transactions on

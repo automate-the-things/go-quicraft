@@ -128,8 +128,11 @@ func lockSized(a enclave.Allocator, n int) (enclave.ByteAccess, error) {
 // consumer that must observe a refused release holds the enclave itself and
 // checks what Destroy returns.
 //
-// Detected canary corruption still panics inside Destroy, as go-enclave
-// documents; that is not dropped here.
+// Detected canary or guard-page corruption does not panic: Destroy still wipes
+// and releases the pages and returns ErrEnclaveCorrupted, which this drops with
+// the rest. Dropping it loses no record of the corruption: go-enclave counts
+// every enclave whose Destroy reported it, and the next WipeAll reports the
+// count in its SweepError.
 func release(e enclave.ByteAccess) {
 	if e == nil {
 		return

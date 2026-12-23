@@ -1,7 +1,7 @@
 # contrib/dragonboat
 
 > **Status: REFERENCE** · Scope: the Dragonboat-compatible shim over QuicRaft in
-> this directory · Last verified: 2026-10-20
+> this directory · Last verified: 2026-12-23
 
 A [Dragonboat](https://github.com/lni/dragonboat) v4 compatible layer for
 [QuicRaft](../../README.md). Its `NodeHost` exposes Dragonboat's method names
@@ -13,11 +13,13 @@ depend on Dragonboat or on [Pebble](https://github.com/cockroachdb/pebble).
 
 - A nested Go module, `github.com/jeremyhahn/go-quicraft/contrib/dragonboat`.
   Every release tags it `contrib/dragonboat/vX.Y.Z` beside the root `vX.Y.Z`,
-  and the release commit pins its `require` of the root module to that same
-  version, so `go get github.com/jeremyhahn/go-quicraft/contrib/dragonboat@vX.Y.Z`
-  works. Its `go.mod` also replaces the root module with `../..`; a consumer
-  ignores that, and in-tree builds use it to build against the QuicRaft tree
-  the module sits in. Applications written for QuicRaft use `pkg` directly.
+  so `go get github.com/jeremyhahn/go-quicraft/contrib/dragonboat@vX.Y.Z`
+  works. A release commit pins its `require` of the root module to that same
+  version; in an automatic `vX.Y.Z-alpha` pre-release the `require` still names
+  the last release before it. Its `go.mod` also replaces the root module with
+  `../..`; a consumer ignores that, and in-tree builds use it to build against
+  the QuicRaft tree the module sits in. Applications written for QuicRaft use
+  `pkg` directly.
 - Packages: `config` (`NodeHostConfig`, `Config`), `statemachine` (the regular,
   concurrent and on-disk state machine interfaces and their adapters),
   `client` (`Session`), and `raftio` (event listener and LogDB interfaces and
@@ -151,8 +153,8 @@ make test               # unit tests, race detector on
 make ci-integration     # multi-node integration suite (-tags=integration)
 ```
 
-CI runs both suites in a dedicated job, and the root `make ci-modules` builds
-and vets every nested module so a root change that breaks the shim fails there. The
-integration helpers resolve the current leader before config changes and
-leader-bound reads, so a retry against a stale leader cannot hide the
-forwarding the suite is meant to exercise.
+CI runs both suites in a dedicated job, and the root `make ci-modules` builds,
+vets and unit-tests every nested module, so a root change that breaks the shim
+fails there. The integration helpers resolve the current leader before config
+changes and leader-bound reads, so a retry against a stale leader cannot hide
+the forwarding the suite is meant to exercise.
