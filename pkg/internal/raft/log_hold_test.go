@@ -393,7 +393,6 @@ func TestLogHold_FreshFoundersElect(t *testing.T) {
 	}
 }
 
-
 // TestLogHold_ReplayNeverRestoresFoundingMembers: a held replica receives
 // entries it already folded again, the bootstrap entry among them. The
 // bootstrap entry replaces the whole membership, so folding it again would
