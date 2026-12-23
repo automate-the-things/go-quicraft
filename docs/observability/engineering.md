@@ -1,7 +1,7 @@
 # Observability: engineering contract
 
 > **Status: NORMATIVE** · Scope: go-quicraft metrics, logging and event
-> notifications · Last verified: 2026-10-13
+> notifications · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 Design rationale and the scope fence are in [`architecture.md`](architecture.md).
@@ -28,6 +28,11 @@ type NoOpMetricsCollector struct{}
 func NewPrometheusMetricsCollector() *PrometheusMetricsCollector
 func NewPrometheusMetricsCollectorWithConfig(cfg config.MetricsConfig) *PrometheusMetricsCollector
 func NewSampledMetricsCollector(inner MetricsCollector, sampleRate uint64) *SampledMetricsCollector
+
+// Optional interface of a collector (pkg/metrics.go)
+type LogMemoryMetrics interface {
+    SetLogMemorySource(total func() uint64)
+}
 
 // Logging (pkg/config/logging.go)
 func NewLogger(cfg LogConfig) *slog.Logger
@@ -110,6 +115,12 @@ with `waldb.WithMetrics`.
   - `IncUnauthorizedMessageDropped`: `removed_replica`, `removed_identity`,
     `misrouted`, `unknown_member`, `identity_mismatch`, `missing_identity`.
     `address_mismatch` and `shared_address` are retired and not reallocated.
+- **`LogMemoryMetrics` is optional.** `NewHost` calls `SetLogMemorySource` once
+  when the LogDB implements `logdb.LogMemoryReporter`.
+  `PrometheusMetricsCollector` implements it and `SampledMetricsCollector`
+  forwards it. The first host on a collector owns the gauge until it closes; a
+  later host on the same collector installs nothing and logs that once, so use
+  one collector per host.
 - **`IncUnauthorizedSnapshotDropped` reports `shardID` 0** when the snapshot
   named a shard this host has not loaded; that ID is unverified.
 - **The sender replica ID is never a Prometheus label** on the security
@@ -152,7 +163,23 @@ proposal.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `PerShardMetrics` | `false` | Label the volume-and-latency telemetry with `shard_id`. Off by default: measured, each active shard costs 113 series with it on and 6 with it off. |
+| `PerShardMetrics` | `false` | Label the volume-and-latency telemetry with `shard_id`. Off by default because of its series count, below. |
+
+Series each started shard adds to a scrape, counting every bucket (`+Inf`
+included), sum and count of a histogram:
+
+| Series | `false` | `true` |
+|---|---:|---:|
+| elections, proposals dropped | 2 | 2 |
+| four latency histograms, 17 each | 0 | 68 |
+| proposal batch size and two snapshot-size histograms, 14 each | 0 | 42 |
+| snapshots, piggyback commits, snapshots sent and received | 0 | 4 |
+| **total** | **2** | **116** |
+
+In both modes each distinct `reason` recorded for the shard adds one series:
+up to 9 on `messages_dropped`, 9 on `snapshots_rejected`, 6 on
+`unauthorized_messages_dropped`, and 1 for `unauthorized_snapshots_dropped`, so
+27 and 141 at most. Host-level series and the per-message counters are extra.
 
 `MetricsConfig` is passed to `NewPrometheusMetricsCollectorWithConfig`; it is
 not a `HostConfig` field. The mode is reported as
@@ -299,8 +326,10 @@ operator sees of it is:
   closed. A Goexit is reported as `supervise.ErrGoexit` and treated exactly as
   a panic.
 
-Log events a recovery emits (all ERROR, all through the contained queue, all
-carrying the recovered value as `panic` formatted with `fmt.Sprint`):
+Log events a recovery emits (all ERROR, all through the contained queue). All
+carry the recovered value as `panic`, formatted with `fmt.Sprint`, except
+`step worker panicked inside a snapshot install; failed the shard` and
+`shard halted: ...`, which carry `error`:
 
 | Message | Source | Extra attributes |
 |---|---|---|
@@ -314,7 +343,7 @@ carrying the recovered value as `panic` formatted with `fmt.Sprint`):
 | `shard failure report panicked while a failed batch was panicking` | node | |
 | `quicraft: panic recovered in MetricsCollector; metric discarded, consensus unaffected` | `safeMetricsCollector`, at the 1st, 2nd, 4th, 8th, ... panic | `op`, `recovered_panics`, `stack` |
 | `key rotation loop panic recovered, restarting`, `pending sweep loop panic recovered, restarting` | host | |
-| `shard halted: failure latch tripped, refusing reads and proposals until the shard is reloaded` | host | `shard_id` |
+| `shard halted: failure latch tripped, refusing reads and proposals until the shard is reloaded` | host | `shard_id`, `replica_id`, `error` |
 | `panic recovered in a resilient run; resuming it` | shutdown/cleanup paths | |
 
 A shard failure additionally reaches `EventListener.OnShardFailed` with the

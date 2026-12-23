@@ -294,8 +294,8 @@ func isolatedEnv() []string {
 		}
 		env = append(env, kv)
 	}
-	return append(env,
-		"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+	return gitFixtureEnv(append(env,
+		"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1"))
 }
 
 // git runs git in the fixture checkout and fails the test on error.

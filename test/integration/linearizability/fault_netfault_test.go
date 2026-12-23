@@ -740,8 +740,9 @@ type faultPhase struct {
 	// serving are the nodes that must complete operations within the
 	// window; nil means every node.
 	serving []int
-	// cut are the nodes the fault cut off; operations sent to them are
-	// counted as attempts, apart from the serving side.
+	// cut are the nodes the fault cut off; operations sent to them that
+	// overlap the window are counted as attempts, apart from the serving
+	// side.
 	cut []int
 	// settle, when set, marks a handoff phase (transferPhase): end is the
 	// mark taken as the new leader reported and settle the mark taken
@@ -1120,7 +1121,8 @@ func (w *faultWorkload) stop(minRun time.Duration, links linkFaultKind) {
 // window counts, for the window of p, the operations sent to p.serving (any
 // node when nil) that were called after p.begin, completed by p.end and kept
 // in the pruned history, and apart from them the attempts sent to p.cut that
-// were called within the window, whatever their outcome. For a handoff phase
+// overlap the window (called by p.end and not returned by p.begin, so one
+// already in flight when the cut began counts), whatever their outcome. For a handoff phase
 // (p.settle set) the attempts are the operations that overlap the transfer and
 // served those called after p.end and completed by p.settle. Call it only
 // after the clients stopped.
@@ -1139,11 +1141,15 @@ func (w *faultWorkload) window(p faultPhase, kept map[int]bool) (served, attempt
 			}
 			continue
 		}
-		if op.rec.callSeq <= p.begin || op.rec.callSeq > p.end {
+		if p.cut != nil && containsNode(p.cut, op.node) {
+			// An attempt overlaps the window: one already in flight when
+			// the cut began counts as much as one called within it.
+			if op.rec.callSeq <= p.end && (op.rec.endSeq == 0 || op.rec.endSeq > p.begin) {
+				attempts++
+			}
 			continue
 		}
-		if p.cut != nil && containsNode(p.cut, op.node) {
-			attempts++
+		if op.rec.callSeq <= p.begin || op.rec.callSeq > p.end {
 			continue
 		}
 		if !op.rec.determinate || op.rec.endSeq == 0 || op.rec.endSeq > p.end || !kept[op.rec.id] {
@@ -1517,6 +1523,9 @@ func TestFaults_MembershipChurn(t *testing.T) {
 	commitsPast(t, cluster, shardID, func() int { return cluster.findLeader(shardID) })
 	end()
 
+	// The link jitter must have reordered what a receiver got, as in
+	// TestFaults_LossDelayReorder; numNodes+1 counts the added node.
+	requireInversions(t, numNodes+1)
 	w.stop(testDur, lossyLinks)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur-4*time.Second))
 }
@@ -1556,6 +1565,8 @@ func TestFaults_SnapshotRecovery(t *testing.T) {
 	w.readBack(idx)
 	end()
 
+	// The other links' jitter must have reordered what a receiver got.
+	requireInversions(t, numNodes)
 	w.stop(testDur, losslessLinks)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/2))
 }
@@ -1598,6 +1609,8 @@ func TestFaults_LeadershipTransfer(t *testing.T) {
 		end()
 	}
 
+	// The link jitter must have reordered what a receiver got.
+	requireInversions(t, numNodes)
 	w.stop(testDur, lossyLinks)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/2))
 }
@@ -1699,6 +1712,33 @@ func TestFaults_AllAtOnce(t *testing.T) {
 // evidence isolateUntilSnapshot waits for needs a recovery that began after
 // the mark AND installed a snapshot above the index the replica rejoined at:
 // a recovery from an older snapshot does not satisfy it.
+// TestFaults_RecoveryWindow_CountsCutAttemptInFlight checks that window counts
+// as an attempt at the cut every operation sent to a cut node that overlaps
+// the window, including one already in flight when the cut began, and none
+// that ended before the window or was called after it. It starts no cluster,
+// so NETFAULT_EVIDENCE_RUN runs it in the pull-request gate.
+func TestFaults_RecoveryWindow_CountsCutAttemptInFlight(t *testing.T) {
+	const cutNode, servingNode = 3, 1
+	op := func(node int, id int, callSeq, endSeq int64) faultOp {
+		return faultOp{node: node, rec: &opRecord{id: id, callSeq: callSeq, endSeq: endSeq, determinate: endSeq != 0}}
+	}
+	w := &faultWorkload{recorder: &opRecorder{}}
+	w.ops = []faultOp{
+		op(cutNode, 1, 5, 0),       // in flight at the cut, never returned: attempt
+		op(cutNode, 2, 5, 12),      // in flight at the cut, returned within it: attempt
+		op(cutNode, 3, 5, 8),       // returned before the cut: not an attempt
+		op(cutNode, 4, 15, 0),      // called within the window: attempt
+		op(cutNode, 5, 25, 30),     // called after the window: not an attempt
+		op(servingNode, 6, 12, 18), // served within the window
+	}
+	p := faultPhase{name: "cut", begin: 10, end: 20, serving: []int{servingNode}, cut: []int{cutNode}}
+	kept := map[int]bool{1: true, 2: true, 3: true, 4: true, 5: true, 6: true}
+	served, attempts := w.window(p, kept)
+	if served != 1 || attempts != 3 {
+		t.Errorf("window = served %d, attempts %d; want served 1, attempts 3", served, attempts)
+	}
+}
+
 func TestFaults_RecoveryCounter_OldSnapshotIsNotEvidence(t *testing.T) {
 	const self, peer, serialMark = 3, 1, 10
 	var c recoveryCounter

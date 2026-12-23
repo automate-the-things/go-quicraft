@@ -1,6 +1,6 @@
 # Wire Protocol — Architecture
 
-> **Status: NORMATIVE** · Scope: go-quicraft `pkg/proto` · Last verified: 2026-10-13
+> **Status: NORMATIVE** · Scope: go-quicraft `pkg/proto` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -34,8 +34,8 @@ the standard library.
 ### Rejected: protobuf
 
 Protobuf buys schema evolution and cross-language readers. Neither is a
-requirement here: the only consumers are Go, and the evolution story is the
-pinning policy below. What it costs is a code-generation step in the build, a
+requirement here: the only consumers are Go, and layouts evolve by the version
+rules below. What it costs is a code-generation step in the build, a
 dependency in a library that keeps its dependencies near zero, and varint
 decoding on the hottest path in the repository. A heartbeat is 100 bytes and
 the step worker parses one per peer per tick.
@@ -49,7 +49,7 @@ and check it against the struct.
 ### Rejected: booleans as one byte
 
 They are widened to 8 so every field in a fixed-header struct stays 8-byte
-aligned. The three bytes per bool are cheaper than the alignment branch.
+aligned. The seven extra bytes per bool are cheaper than the alignment branch.
 
 ### Rejected: reserved padding for future fields
 
@@ -73,7 +73,7 @@ stated here rather than left in a code comment.
 
 Both are `1` today and **must not be derived from each other**. `Membership` is
 the bootstrap configuration at log index 1, so if the persisted version were
-derived from `WireVersion`, the first post-1.0 transport-only bump would
+derived from `WireVersion`, the first transport-only bump would
 simultaneously change the version byte every replica expects at index 1 and
 leave a released cluster unable to replay its own log.
 
@@ -81,14 +81,14 @@ leave a released cluster unable to replay its own log.
 
 Independent does not mean unrelated. `Membership` is embedded in `Snapshot`,
 which is embedded in `Message`, which is embedded in `MessageBatch`, and it is
-embedded directly in `SnapshotChunk`. Both of those gate on `BinVer ==
-WireVersion` by **exact** equality, so a `Membership` layout change alters the
-transport bytes without altering the discriminator that is supposed to describe
-them: two dialects stamping one version number.
+embedded directly in `SnapshotChunk`. Both of those gate on `BinVer` alone, so
+a `Membership` layout change with no `WireVersion` bump alters the transport
+bytes without altering the discriminator that is supposed to describe them: two
+dialects stamping one version number.
 
-**The rule, from v1.0.0-rc.1 onward: bump `WireVersion`
-whenever ANY type reachable from `MessageBatch` or `SnapshotChunk` changes
-layout, including the embedded persisted ones.** The transport number is the
+**The rule: bump `WireVersion` whenever ANY type reachable from `MessageBatch`
+or `SnapshotChunk` changes layout, including the embedded persisted ones, and
+set `PreviousWireVersion` to the value it replaced.** The transport number is the
 supremum of every layout version on the wire, never a number that tracks only
 the transport-only fields.
 
@@ -99,51 +99,37 @@ persisted byte alone. That asymmetry is why the compile-time assertion in
 retained precisely because it is what stops the two drifting apart at the bump
 that matters.
 
-## Pinning before v1.0.0-rc.1, and why the version byte stays anyway
+## How a layout changes
 
-Before v1.0.0-rc.1, **every** wire and persisted format version was pinned at
-its value then (1 for `WireVersion`, `membershipFormatVersion`, the transport
-frame header and the WAL's membership section version), and every decoder
-gated on exact equality.
+The full rule is in
+[format versioning](../compatibility/architecture.md#format-versioning). The two
+namespaces follow it separately:
 
-A layout change in that period was made **in place, at version 1**, and the
-consuming repositories were updated in the same change. Development clusters
-were wiped and re-synced rather than migrated. There was no dual-read path, no
-migration window, and no legacy decode case, because there was no deployed data
-and no deployed peer whose bytes anyone had promised to keep reading.
+- **Transport.** `WireVersion` bumps in every release that changes the layout of
+  a type reachable from `MessageBatch` or `SnapshotChunk` (the rule above). A
+  receiver accepts the closed set `{WireVersion, PreviousWireVersion}`, so two
+  adjacent releases read each other during a rolling restart.
+- **Disk.** No disk layout changes in place: a layout change bumps that format's
+  version, and the new build decodes both the old and the new number. Each
+  release therefore opens the data directories written by the release before it.
+  v1.0.0-rc.2 wrote the earliest directories this covers; those written by
+  v1.0.0-rc.1 or earlier are wiped, not upgraded.
 
-The consequence was blunt and intended: **two binaries built from different
-commits before v1.0.0-rc.1 may be mutually unreadable while both stamp version
-1.** Mixing them, over the wire or over a data directory one of them wrote, is
-unsupported, and the failure it produces is a decode error, not a version
-mismatch that names itself. Data directories written by v1.0.0-rc.1 or any
-earlier build are wiped, not upgraded: v1.0.0-rc.2 does not open them.
+**Two binaries built from different unreleased commits may be mutually
+unreadable while both stamp the same version.** Mixing them, over the wire or
+over a data directory one of them wrote, is unsupported, and the failure is a
+decode error, not a version mismatch that names itself.
 
-From v1.0.0-rc.1 the two namespaces follow two rules:
-
-- **Transport.** `WireVersion` bumps with every layout change of a type
-  reachable from `MessageBatch` or `SnapshotChunk` (the rule above).
-- **Disk.** From v1.0.0-rc.2 no disk layout changes in place: a layout change
-  bumps that format's version, and the new build decodes both the old and the
-  new number. Each candidate after v1.0.0-rc.2, and v1.0.0 after the last
-  candidate, therefore opens the data directories written by the candidate
-  before it; directories written by v1.0.0-rc.1 or earlier are wiped.
-
-Pinning the *value* is not the same as removing the *mechanism*. Every format
-still writes its version and still refuses any value it does not read, for two
+Every format writes its version and refuses any value it does not read, for two
 reasons:
 
 1. **It is what makes a bump possible at all.** A format with no
    discriminator cannot be superseded in band: a section with no version byte
    is byte-indistinguishable from one whose first field happens to start with
    the same value.
-2. **It turns a commit skew into a clean refusal instead of a misparse.** The
+2. **It turns a version skew into a clean refusal instead of a misparse.** The
    wrong bytes are rejected at the gate rather than interpreted at the wrong
    offsets.
-
-From v1.0.0-rc.1 the numbers mean what they normally mean: a
-bump implies a decoder taught the old layout, a migration story, and a supported
-window that widens rather than moves.
 
 ## Data flow
 
