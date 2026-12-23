@@ -1120,7 +1120,6 @@ func TestConsensusNightly_FuzzStepFailsOnIncompleteFuzzing(t *testing.T) {
 	}
 }
 
-
 // nightlyStubTool stands in for go or make when a seeded step runs in a test:
 // it prints $STUB_OUT and exits with $STUB_RC.
 const nightlyStubTool = `#!/usr/bin/env bash
