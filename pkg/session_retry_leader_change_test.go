@@ -241,15 +241,17 @@ func (c *sessionRetryCluster) proposeOnLeader(idx int, session *Session, cmd []b
 
 // proposeSeries proposes each cmd, in order, as the next series of session,
 // starting on replica idx, and completes each series once its result is in.
-// It returns the results and the replica that answered the last one.
+// Leadership can move at any time, the first election included: a series
+// refused with ErrNotLeader is proposed again with the same session and
+// series on the replica that leads now (proposeOnLeader), which is
+// idempotent, so the applied counts stay exact. It returns the results and
+// the replica that answered the last one.
 func (c *sessionRetryCluster) proposeSeries(idx int, session *Session, cmds ...string) ([]RequestResult, int) {
 	c.t.Helper()
 	results := make([]RequestResult, 0, len(cmds))
 	for _, cmd := range cmds {
-		r, err := tryProposeOnce(c.nodes[idx].host, session, []byte(cmd))
-		if err != nil {
-			c.t.Fatalf("series %q on replica %d: %v", cmd, idx+1, err)
-		}
+		var r RequestResult
+		r, idx = c.proposeOnLeader(idx, session, []byte(cmd))
 		if r.Err != nil {
 			c.t.Fatalf("series %q on replica %d: %v", cmd, idx+1, r.Err)
 		}
