@@ -2476,8 +2476,9 @@ const snapshotRecordBaseSize = 8 + 8 + 8 + 8 + 8 + 8 + 8 + 2 + 4 // 62 bytes
 const membershipSectionV1 byte = 1
 
 // membershipSectionVersion is the layout revision this binary WRITES for the
-// membership section of a snapshot record, stored as the section's first byte,
-// and — replay gating on exact equality — the only one it READS. It mirrors the
+// membership section of a snapshot record, stored as the section's first byte.
+// Replay READS it and previousMembershipSectionVersion, a closed set (see
+// acceptsMembershipSectionVersion). It mirrors the
 // proto.Membership version byte and moves in lockstep with payloadTypeSnapshot:
 // the payload type discriminates records, this byte discriminates the section
 // within a record.
@@ -2486,7 +2487,7 @@ const membershipSectionV1 byte = 1
 // reason the proto package comment gives: a format with no in-band
 // discriminator cannot be superseded at 1.0, and a section that skipped it
 // would begin at ConfigChangeID, whose low byte is indistinguishable from a
-// version. Refusing anything that is not this value turns a commit skew into a
+// version. Refusing anything outside that set turns a commit skew into a
 // clean recovery failure instead of fields read at the wrong offsets.
 const membershipSectionVersion byte = membershipSectionV1
 

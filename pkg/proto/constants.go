@@ -110,10 +110,11 @@
 //
 // Independent does not mean unrelated. Membership is embedded in Snapshot,
 // which is embedded in Message, which is embedded in MessageBatch, and it is
-// embedded directly in SnapshotChunk. Both of those gate on
-// BinVer == WireVersion by EXACT equality, so a Membership layout change
-// alters the transport bytes without altering the discriminator that is
-// supposed to describe them — two dialects stamping one version number.
+// embedded directly in SnapshotChunk. Both of those gate on BinVer alone
+// (a member of the WireWindow: the current or the previous WireVersion), so a
+// Membership layout change alters the transport bytes without altering the
+// discriminator that is supposed to describe them — two dialects stamping one
+// version number.
 //
 // THE RULE, from v1.0.0-rc.1 onward: bump WireVersion
 // whenever ANY type reachable from MessageBatch or SnapshotChunk changes
@@ -135,9 +136,9 @@ import (
 )
 
 // WireVersion is the TRANSPORT wire format version. It is written as the first
-// 8 bytes of MessageBatch and into SnapshotChunk.BinVer. Receivers validate it
-// for exact equality before unmarshaling; a mismatch is reported as
-// ErrUnsupportedVersion.
+// 8 bytes of MessageBatch and into SnapshotChunk.BinVer. Receivers accept it
+// before unmarshaling only when it is in their WireWindow, this value or
+// PreviousWireVersion; any other value is reported as ErrUnsupportedVersion.
 //
 // It was pinned at 1 for the pre-release period, and the pin ends at
 // v1.0.0-rc.1, under the format versioning rule in
@@ -233,9 +234,9 @@ const MaxBatchSize uint64 = 64 * 1024 * 1024 // 64MB
 //
 // It exists because a wire-byte budget is not a memory budget. The decoded form
 // of a frame is materially larger than the frame: a 100-byte heartbeat becomes a
-// 304-byte Message in a slice, and a membership map entry costs 12 bytes on the
-// wire and about 57 in a Go map (see mapAllocBytesPerEntry). A budget charged
-// in wire bytes describes bytes read rather than bytes held: 256 MB of admitted
+// 312-byte Message in a slice (on a 64-bit platform), and a membership map
+// entry costs 12 bytes on the wire and about 57 in a Go map (see
+// mapAllocBytesPerEntry). A budget charged in wire bytes describes bytes read rather than bytes held: 256 MB of admitted
 // frames can occupy up to 2 GB of heap. The QUIC transport therefore reserves
 // each frame's length MULTIPLIED by this factor against its aggregate
 // message-receive budget (MaxMessageReceiveMemory) before reading the body, so
@@ -437,7 +438,7 @@ const (
 )
 
 // maxConfigChangeType is the upper bound for valid ConfigChange.Type values.
-// Used in UnmarshalFrom validation instead of referencing AddWitness directly.
+// Used in UnmarshalFrom validation instead of naming the last type directly.
 const maxConfigChangeType = UpdateWireVersion
 
 // messageTypeNames maps message type constants to human-readable names.

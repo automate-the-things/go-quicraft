@@ -116,6 +116,13 @@ buffer follows the error type exactly:
   lock the value is gone anyway, because the locked-memory constructor wipes its
   source before reporting the refusal. Do not retry that error with the same
   buffer.
+- **`enclave.ErrSourceReadOnly`**, returned as itself: the source is memory this
+  process cannot write, such as a frozen enclave's view inside its `WithBytes`.
+  go-enclave refuses it before allocating anything, because wiping it would
+  fault, so the source is left as it was and its material is still resident.
+  The caller still owns it and must release it; pass a writable copy instead.
+  It is never a `*ProtectedMemoryError`, whose contract says the source is
+  gone.
 
 That split is the reason the two error types exist (see "Error vocabulary"). A
 ceremony that legitimately needs more than the budget does its own accounting
@@ -164,7 +171,8 @@ A budget refusal is recoverable and local to the call:
   returned by earlier calls, and the input shares to a combine, are untouched.
 - `NewProtectedShareWith` keeps `NewProtectedShare`'s ownership contract: a
   `*ProtectedMemoryError`, budget refusal included, means `value` has already
-  been wiped.
+  been wiped, and `enclave.ErrSourceReadOnly` means a read-only `value` was
+  left as it was.
 
 `MaxShareSetBytes` still bounds a single split, and a single set decode, up
 front (`UnmarshalShareSetWith` runs the 255-share and `MaxShareSetBytes` checks
@@ -260,7 +268,9 @@ never reached protected memory and is left untouched: every syntactic check runs
 before any locked memory is allocated. A `*ProtectedMemoryError` means the lock
 was refused, and by then the value has already been wiped, because go-enclave's
 constructor wipes its source before it reports a refusal. Do not retry with the
-same buffer; it is zeroes. It is also the error an operator can act on: the host
+same buffer; it is zeroes. The one refusal that wipes nothing, a read-only
+source, is `enclave.ErrSourceReadOnly` itself and never this type: the value is
+left as it was and is still the caller's. It is also the error an operator can act on: the host
 or container is out of locked memory, the input was fine. It unwraps to the
 allocator's own error, so `errors.Is` reaches go-enclave's sentinels:
 `enclave.ErrLockedMemoryUnavailable` for a kernel refusal and

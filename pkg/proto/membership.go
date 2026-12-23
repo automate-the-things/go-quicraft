@@ -77,8 +77,8 @@ func acceptsMembershipFormatVersion(v uint8) bool {
 // version must be at least the PERSISTED Membership version.
 //
 // Membership rides the wire inside Snapshot -> Message -> MessageBatch and
-// directly inside SnapshotChunk, and both of those gate on
-// BinVer == WireVersion by exact equality. A Membership layout bump that left
+// directly inside SnapshotChunk, and both of those accept BinVer only when it
+// is WireVersion or PreviousWireVersion. A Membership layout bump that left
 // WireVersion alone would therefore change the transport bytes while leaving
 // the transport discriminator unchanged — two dialects behind one version
 // number, which is exactly the ambiguity the version byte exists to remove.

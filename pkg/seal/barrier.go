@@ -2990,7 +2990,8 @@ func sealedStateMACAt(version byte, rootKey []byte, deploymentID uint64, s *Seal
 // A blob with NO tag is a blob written before the barrier authenticated its own
 // metadata. Accepting it would make the whole mechanism
 // optional at the attacker's discretion — strip the field, keep the forgery —
-// so it is refused, and the remedy is to wipe and reseal.
+// so it is refused. The remedy is to restore the genuine sealed state; wipe and
+// reseal only a blob in a format this build does not read.
 func (b *Barrier) verifySealedStateMAC(rootKey []byte) error {
 	if b.sealed == nil {
 		return ErrNilSealedData
@@ -2999,7 +3000,7 @@ func (b *Barrier) verifySealedStateMAC(rootKey []byte) error {
 		slog.Error("quicraft/seal: unseal refused; sealed root key carries no metadata MAC",
 			"epoch", b.sealed.Epoch,
 			"deployment_id", b.config.DeploymentID,
-			"remedy", "wipe and reseal",
+			"remedy", "restore the genuine sealed state; wipe and reseal only a blob in a format this build does not read",
 		)
 		return ErrSealedStateUnauthenticated
 	}
