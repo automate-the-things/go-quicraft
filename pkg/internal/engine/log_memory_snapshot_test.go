@@ -1,0 +1,326 @@
+package engine
+
+import (
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+)
+
+// byteLogDB is a snapshotTestLogDB that reports the bytes it holds through
+// logdb.LogMemoryReporter, from counters a test sets. EntryRange reports the
+// stored span the counters describe.
+type byteLogDB struct {
+	*snapshotTestLogDB
+	mu       sync.Mutex
+	perShard map[uint64]uint64
+	first    uint64
+	count    uint64
+	// reads counts LogMemory calls.
+	reads atomic.Int64
+}
+
+func newByteLogDB() *byteLogDB {
+	return &byteLogDB{snapshotTestLogDB: newSnapshotTestLogDB(), perShard: make(map[uint64]uint64)}
+}
+
+func (db *byteLogDB) setBytes(shardID, n uint64) {
+	db.mu.Lock()
+	db.perShard[shardID] = n
+	db.mu.Unlock()
+}
+
+func (db *byteLogDB) LogMemory(shardID, _ uint64) uint64 {
+	db.reads.Add(1)
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return db.perShard[shardID]
+}
+
+func (db *byteLogDB) TotalLogMemory() uint64 {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	var total uint64
+	for _, n := range db.perShard {
+		total += n
+	}
+	return total
+}
+
+func (db *byteLogDB) EntryRange(_, _ uint64) (uint64, uint64, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return db.first, db.count, nil
+}
+
+var _ logdb.LogMemoryReporter = (*byteLogDB)(nil)
+
+// takeRequest returns the request queued on the pool's (unstarted) request
+// channel, or false when none is queued.
+func takeRequest(p *snapshotPool) (snapshotRequest, bool) {
+	select {
+	case req := <-p.requestC:
+		return req, true
+	default:
+		return snapshotRequest{}, false
+	}
+}
+
+// A shard whose stored bytes have reached SnapshotLogBytes is asked for a
+// snapshot on a tick, though no entry is applied that could trigger one, and
+// on apply, though too few entries were applied for SnapshotEntries. Below the
+// trigger, or with the trigger off, nothing is asked.
+func TestSnapshot_TriggeredByBytesWithNoNewEntries(t *testing.T) {
+	newTicked := func(t *testing.T, snapshotLogBytes uint64) (*stepWorker, *snapshotPool, *byteLogDB, *Node) {
+		t.Helper()
+		stopC := make(chan struct{})
+		t.Cleanup(func() { close(stopC) })
+		ldb := newByteLogDB()
+		// Not started: a request stays on requestC for the test to read.
+		p := newSnapshotPool(1, ldb, nil, nil, nil, stopC, nil)
+		sw := newStepWorker(0, time.Millisecond, newTestSender(), NewWorkSignal(1), make(chan *commitItem, 16), nil, stopC, nil)
+		sw.snapshots = p
+		peer, lr := newTestVoterPeer(t, 1, 1, 3)
+		cfg := config.Config{ShardID: 1, ReplicaID: 1, SnapshotLogBytes: snapshotLogBytes}
+		cfg.SetDefaults()
+		node := NewNode(peer, newTestApplier(newTestSM()), lr, cfg, nil, "", nil)
+		// Applied entries the last snapshot does not cover.
+		node.lastApplied.Store(10)
+		sw.loadNode(node)
+		return sw, p, ldb, node
+	}
+
+	t.Run("tick at the trigger", func(t *testing.T) {
+		sw, p, ldb, node := newTicked(t, 1000)
+		ldb.setBytes(1, 1000)
+		sw.tick()
+		req, ok := takeRequest(p)
+		if !ok {
+			t.Fatal("no snapshot requested on a tick with stored bytes at SnapshotLogBytes")
+		}
+		if !req.save || !req.byteTriggered || req.node != node {
+			t.Fatalf("request = save %v byteTriggered %v, want a byte-triggered save of the node", req.save, req.byteTriggered)
+		}
+		if !node.snapshotting.Load() {
+			t.Fatal("snapshotting not set for the requested snapshot")
+		}
+	})
+
+	t.Run("tick below the trigger", func(t *testing.T) {
+		sw, p, ldb, _ := newTicked(t, 1000)
+		ldb.setBytes(1, 999)
+		sw.tick()
+		if _, ok := takeRequest(p); ok {
+			t.Fatal("snapshot requested below SnapshotLogBytes")
+		}
+	})
+
+	t.Run("tick with the trigger off", func(t *testing.T) {
+		for _, off := range []uint64{0, config.NoLimit} {
+			sw, p, ldb, _ := newTicked(t, off)
+			ldb.setBytes(1, 1<<40)
+			sw.tick()
+			if _, ok := takeRequest(p); ok {
+				t.Fatalf("snapshot requested with SnapshotLogBytes = %d", off)
+			}
+		}
+	})
+
+	t.Run("tick with everything applied already snapshotted", func(t *testing.T) {
+		sw, p, ldb, node := newTicked(t, 1000)
+		node.lastSnapshotIndex.Store(10)
+		ldb.setBytes(1, 5000)
+		sw.tick()
+		if _, ok := takeRequest(p); ok {
+			t.Fatal("snapshot requested with nothing applied past the last snapshot")
+		}
+	})
+
+	t.Run("apply at the trigger", func(t *testing.T) {
+		applyC := make(chan *applyItem, 16)
+		applyPool := &sync.Pool{New: func() interface{} { return &applyItem{} }}
+		var wg sync.WaitGroup
+		stopC := make(chan struct{})
+		ldb := newByteLogDB()
+		p := newSnapshotPool(1, ldb, nil, nil, nil, stopC, nil)
+		aw := newApplyWorker(0, applyC, applyPool, 4, &wg, nil, p, NewWorkSignal(1), stopC, nil)
+		cfg := config.Config{ShardID: 1, ReplicaID: 1, SnapshotEntries: 1000, SnapshotLogBytes: 64}
+		node := NewNode(nil, newTestApplier(newTestSM()), nil, cfg, nil, t.TempDir(), nil)
+		ldb.setBytes(1, 64)
+
+		node.commitPending.Store(true)
+		item := applyPool.Get().(*applyItem)
+		item.update = proto.Update{ShardID: 1, ReplicaID: 1,
+			CommittedEntries: []proto.Entry{{Term: 1, Index: 1, Cmd: []byte("a")}}}
+		item.node = node
+		applyC <- item
+		runDone := make(chan struct{})
+		go func() {
+			aw.run()
+			close(runDone)
+		}()
+		waitFor(t, 5*time.Second, time.Millisecond, "the batch was not applied",
+			func() bool { return !node.commitPending.Load() })
+		close(stopC)
+		<-runDone
+
+		req, ok := takeRequest(p)
+		if !ok || !req.byteTriggered {
+			t.Fatal("no byte-triggered snapshot requested on apply with stored bytes at SnapshotLogBytes")
+		}
+	})
+}
+
+// A byte-triggered snapshot that fails is retried, after a delay that doubles
+// with each failure, and not on every tick in between.
+func TestSnapshot_FailedByteTriggerRetries(t *testing.T) {
+	stopC := make(chan struct{})
+	defer close(stopC)
+	ldb := newByteLogDB()
+	p := newSnapshotPool(1, ldb, nil, nil, nil, stopC, nil)
+	var clock atomic.Int64
+	start := time.Unix(1_000_000, 0)
+	p.now = func() time.Time { return start.Add(time.Duration(clock.Load())) }
+	p.byteRetryBase = time.Second
+	p.byteRetryMax = time.Hour
+
+	// No snapshotter: every save fails.
+	cfg := config.Config{ShardID: 1, ReplicaID: 1, SnapshotLogBytes: 100}
+	node := NewNode(nil, nil, nil, cfg, nil, t.TempDir(), nil)
+	node.lastApplied.Store(10)
+	ldb.setBytes(1, 500)
+
+	fail := func(attempt int) {
+		t.Helper()
+		if !p.maybeSnapshotByBytes(node) {
+			t.Fatalf("attempt %d: no snapshot requested", attempt)
+		}
+		req, ok := takeRequest(p)
+		if !ok {
+			t.Fatalf("attempt %d: request not queued", attempt)
+		}
+		p.handleRequest(req)
+		res := awaitSnapshotResult(t, p, "attempt %d", attempt)
+		if res.err == nil {
+			t.Fatalf("attempt %d: save succeeded, want a failure", attempt)
+		}
+		if node.snapshotting.Load() {
+			t.Fatalf("attempt %d: snapshotting still set after the failure", attempt)
+		}
+	}
+	advance := func(d time.Duration) { clock.Add(int64(d)) }
+
+	fail(1)
+	if p.maybeSnapshotByBytes(node) {
+		t.Fatal("retried at once after a failure")
+	}
+	advance(time.Second - time.Nanosecond)
+	if p.maybeSnapshotByBytes(node) {
+		t.Fatal("retried before the first delay ended")
+	}
+	advance(time.Nanosecond)
+	fail(2)
+	advance(time.Second)
+	if p.maybeSnapshotByBytes(node) {
+		t.Fatal("second delay did not double")
+	}
+	advance(time.Second)
+	fail(3)
+
+	// A snapshot that brings the bytes below the trigger clears the backoff.
+	ldb.setBytes(1, 0)
+	p.noteByteSnapshotOutcome(snapshotRequest{shardID: 1, replicaID: 1, node: node, byteTriggered: true}, nil)
+	ldb.setBytes(1, 500)
+	if !p.maybeSnapshotByBytes(node) {
+		t.Fatal("backoff kept after a snapshot that freed the log")
+	}
+}
+
+// Compaction after a snapshot keeps CompactionOverhead entries or a quarter
+// of the shard limit in bytes, whichever is fewer entries, and never removes
+// past the snapshot index. Without a shard limit it keeps CompactionOverhead
+// entries, as before.
+func TestCompaction_OverheadBoundedByBytes(t *testing.T) {
+	const snapshotIndex = 50
+	for _, tc := range []struct {
+		name      string
+		limit     uint64
+		overhead  uint64
+		stored    uint64 // bytes of the 60 stored entries
+		wantRemTo uint64
+	}{
+		// 1000 bytes an entry; a quarter of 40000 is 10 entries.
+		{name: "bytes bound smaller", limit: 40000, overhead: 30, stored: 60000, wantRemTo: 40},
+		{name: "entry bound smaller", limit: 40000, overhead: 5, stored: 60000, wantRemTo: 45},
+		{name: "limit off", limit: 0, overhead: 30, stored: 60000, wantRemTo: 20},
+		{name: "no limit", limit: config.NoLimit, overhead: 30, stored: 60000, wantRemTo: 20},
+		// One entry is larger than a quarter of the limit: none is kept, and
+		// compaction stops at the snapshot index.
+		{name: "entries larger than the bound", limit: 40000, overhead: 30, stored: 6_000_000, wantRemTo: snapshotIndex},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stopC := make(chan struct{})
+			defer close(stopC)
+			ldb := newByteLogDB()
+			ldb.first, ldb.count = 1, 60
+			ldb.setBytes(7, tc.stored)
+			p := newSnapshotPool(1, ldb, nil, nil, nil, stopC, nil)
+			var wg sync.WaitGroup
+			p.start(&wg)
+
+			cfg := config.Config{ShardID: 7, ReplicaID: 1, CompactionOverhead: tc.overhead, MaxInMemLogSize: tc.limit}
+			node := NewNode(nil, nil, nil, cfg, newSnapshotTestSnapshotter(snapshotIndex), t.TempDir(), nil)
+			if err := p.requestSnapshot(snapshotRequest{shardID: 7, replicaID: 1, node: node, save: true}); err != nil {
+				t.Fatalf("requestSnapshot: %v", err)
+			}
+			if res := awaitSnapshotResult(t, p, "snapshot"); res.err != nil || res.index != snapshotIndex {
+				t.Fatalf("snapshot = (%d, %v), want (%d, nil)", res.index, res.err, snapshotIndex)
+			}
+			ldb.snapshotTestLogDB.mu.Lock()
+			got := ldb.removedTo
+			ldb.snapshotTestLogDB.mu.Unlock()
+			if got != tc.wantRemTo {
+				t.Fatalf("compacted to %d, want %d", got, tc.wantRemTo)
+			}
+		})
+	}
+}
+
+// When the host's stored bytes pass half its limit, the shard with the most
+// stored bytes is asked for a snapshot first, though no shard is at its own
+// trigger. Below half the limit, or with no host limit, nothing is asked.
+func TestSnapshot_HostPressureAsksLargestShardFirst(t *testing.T) {
+	stopC := make(chan struct{})
+	defer close(stopC)
+	ldb := newByteLogDB()
+	p := newSnapshotPool(1, ldb, nil, nil, nil, stopC, nil)
+	var nodes []*Node
+	for id, bytes := range map[uint64]uint64{1: 100, 2: 300, 3: 200} {
+		cfg := config.Config{ShardID: id, ReplicaID: 1}
+		n := NewNode(nil, nil, nil, cfg, nil, "", nil)
+		n.lastApplied.Store(5)
+		ldb.setBytes(id, bytes)
+		nodes = append(nodes, n)
+	}
+	p.nodes = func() []*Node { return nodes }
+
+	if p.maybeSnapshotForHost() {
+		t.Fatal("snapshot requested with no host limit")
+	}
+	p.hostLogBytesLimit = 1201 // half is 600.5; the host holds 600
+	if p.maybeSnapshotForHost() {
+		t.Fatal("snapshot requested below half the host limit")
+	}
+	p.hostLogBytesLimit = 1200
+	if !p.maybeSnapshotForHost() {
+		t.Fatal("no snapshot requested at half the host limit")
+	}
+	req, ok := takeRequest(p)
+	if !ok || req.shardID != 2 || !req.byteTriggered {
+		t.Fatalf("request for shard %d (queued %v), want a byte-triggered request for shard 2", req.shardID, ok)
+	}
+}
