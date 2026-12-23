@@ -224,8 +224,10 @@ type EventListener struct {
 	// OnConnectionEstablished fires when an outbound connection to a peer
 	// is established.
 	OnConnectionEstablished func(info ConnectionInfo)
-	// OnConnectionFailed fires when a connection to a peer fails to
-	// establish or is lost.
+	// OnConnectionFailed fires for every failed dial to a peer. For an
+	// established connection it fires only when the periodic connection
+	// sweep finds it closed: a loss that a send notices first is followed by
+	// a re-dial without this event.
 	OnConnectionFailed func(info ConnectionInfo)
 	// OnPeerVerificationFailed fires when the peer-verification exchange
 	// (WithPeerVerifier) refuses a peer on one connection, inbound or

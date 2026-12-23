@@ -210,6 +210,9 @@ The transport's internals are not exported. You see it through the
 - **`IncMessagesDropped` with `identity_mismatch`** is the outbound side: the
   peer at a replica's address does not present that replica's identity.
 - **`OnConnectionFailed`** fires for every failed dial, TLS refusals included.
+  For an established connection it fires only when the periodic connection
+  sweep (every 30 s) finds it closed: a loss that a send notices first is
+  followed by a re-dial without this event.
 - **`OnPeerVerificationFailed`** fires for every peer the peer-verification
   hook refused, in either direction; see the next task.
 
