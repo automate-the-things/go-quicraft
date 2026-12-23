@@ -50,7 +50,10 @@
 #     This rule lives in bumped, kept_and_read and retained below and nowhere
 #     else.
 #
-# A fixture absent at the tag is a new layout and has nothing to compare.
+# A fixture absent at the tag is never passed over in silence (unpinned
+# below): when the tag declares a discriminator of the layout, the tag wrote
+# it and the gate compares the discriminator values; otherwise the layout is
+# new since the tag, and the gate says so.
 # --list prints the fixture list, one path per line.
 # --discriminators prints "<fixture> <file> <identifier>", one per line.
 # --values prints "<fixture> <file> <identifier> <value>" at HEAD, one per line.
@@ -371,12 +374,86 @@ read_by_test() {
 	done <<<"$tests"
 }
 
+# unpinned <fixture> reports a tracked layout whose fixture the tag lacks, so
+# none is passed over in silence. Whether the tag already wrote the layout is
+# read from the tag itself: it did when the tag declares a discriminator of
+# the layout (host identity at v1.0.0-rc.2, which wrote it before its fixture
+# was added), and the layout is new since the tag when it declares none. A
+# layout the tag wrote is compared by its discriminators: unchanged values
+# pass. A moved value is a new version of a layout the tag wrote, and with no
+# fixture at the tag there are no bytes to keep and decode; it passes only
+# when a fixture sharing that discriminator is pinned at the tag and changed,
+# so its kept bytes are checked (bumped, kept_and_read), or when the tag is
+# before v1.0.0-rc.2 (directories it wrote are wiped).
+unpinned() {
+	local f=$1 fx file id now old wrote=0 rc=0 g covered
+	local same=() moved=()
+	while read -r fx file id; do
+		[ "$fx" = "$f" ] || continue
+		[ -n "$(decl "$tag" "$file" "$id")" ] || continue
+		wrote=1
+		if ! old=$(value "$tag" "$file" "$id"); then
+			echo "  $f: cannot evaluate $id in $file at $tag" >&2
+			return 1
+		fi
+		if [ -z "$(decl HEAD "$file" "$id")" ]; then
+			echo "  $f: $file declares $id at $tag but not at HEAD; fix the discriminators table" >&2
+			return 1
+		fi
+		if ! now=$(value HEAD "$file" "$id"); then
+			echo "  $f: cannot evaluate $id in $file at HEAD; declare it as an integer or string literal, or as another constant of that file" >&2
+			return 1
+		fi
+		if [ "$now" = "$old" ]; then
+			same+=("$id $now unchanged")
+			continue
+		fi
+		moved+=("$id $old -> $now")
+		covered=0
+		for g in "${changed[@]}"; do
+			[ "$g" != "$f" ] || continue
+			if printf '%s\n' "$discriminators" | grep -q -x -F -e "$g $file $id"; then
+				covered=1
+			fi
+		done
+		if [ $covered -eq 0 ] && $strict; then
+			echo "  $f: no fixture at $tag, and $id moved ($old -> $now): $tag wrote this layout and no kept bytes show the new build reads it; pin a fixture sharing $id at $tag" >&2
+			rc=1
+		fi
+	done <<<"$discriminators"
+	if [ $wrote -eq 0 ]; then
+		echo "check-disk-format: $f has no fixture at $tag; its layout is new since $tag"
+		return 0
+	fi
+	local IFS=,
+	if [ ${#moved[@]} -eq 0 ]; then
+		echo "check-disk-format: $f has no fixture at $tag, which wrote its layout; compared by discriminator: ${same[*]}"
+	else
+		echo "check-disk-format: $f has no fixture at $tag, which wrote its layout; discriminator moved: ${moved[*]}"
+	fi
+	return $rc
+}
+
 changed=()
+unpinned_fixtures=()
 for f in "${fixtures[@]}"; do
 	old=$(blob "$tag" "$f")
-	[ -n "$old" ] || continue
+	if [ -z "$old" ]; then
+		unpinned_fixtures+=("$f")
+		continue
+	fi
 	[ "$(blob HEAD "$f")" = "$old" ] || changed+=("$f")
 done
+strict=true
+versioned || strict=false
+rc=0
+for f in "${unpinned_fixtures[@]}"; do
+	unpinned "$f" || rc=1
+done
+if [ $rc -ne 0 ]; then
+	echo "check-disk-format: a disk layout $tag wrote, with no fixture at $tag, changed its discriminator since $tag." >&2
+	exit 1
+fi
 
 if ! versioned; then
 	if [ ${#changed[@]} -eq 0 ]; then
@@ -387,7 +464,6 @@ if ! versioned; then
 	printf '  %s\n' "${changed[@]}"
 	exit 0
 fi
-rc=0
 for f in "${fixtures[@]}"; do
 	retained "$f" || rc=1
 done
