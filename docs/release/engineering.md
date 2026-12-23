@@ -18,8 +18,9 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
   records it.
 - The check that nothing but `VERSION`, the changelog and `docs/` changed since
   the candidate (item 20). `make release` does not make it.
-- The linearizability suite under faults on the release tag. `release.yml` does
-  not run it.
+- The linearizability suite under faults (`make ci-fault-linearizability`) on
+  the release tag. `release.yml` does not run it; its process-crash gate runs
+  only `make test-clusterproof` and `test/durable`.
 - The seven green nights (item 6), the issue list (item 8), the benchmark
   comparison (item 16) and everything on go-qrdb's side (items 17 and 18): a
   person checks each one.

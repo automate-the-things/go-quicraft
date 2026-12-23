@@ -106,11 +106,13 @@ func acceptsWALFormatVersion(v uint32) bool {
 }
 
 // ErrWALFormatMalformed is returned when the WAL format marker exists but
-// cannot be parsed: wrong length, wrong magic, or an invalid block size. It fails
+// cannot be parsed: wrong length, wrong magic, or an invalid recorded block
+// size. A well-formed marker from an unknown version returns
+// *WALFormatVersionError (ErrWALFormatUnsupportedVersion) instead. It fails
 // the open rather than being ignored — a marker we cannot read is a geometry we
 // cannot verify, and proceeding would be exactly the unchecked assumption the
 // marker exists to remove.
-var ErrWALFormatMalformed = errors.New("waldb: WAL format marker is malformed or from an unknown version")
+var ErrWALFormatMalformed = errors.New("waldb: WAL format marker is malformed")
 
 // ErrWALFormatUnsupportedVersion is returned when the marker parses cleanly but
 // records a format version this build cannot read. It is deliberately distinct

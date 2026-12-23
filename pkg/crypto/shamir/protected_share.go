@@ -549,8 +549,10 @@ func newProtectedShare(a enclave.Allocator, index, threshold, total int, value [
 	held, err := lockValue(a, value)
 	if errors.Is(err, enclave.ErrSourceReadOnly) {
 		// Refused before anything was wiped: value is left as it was, so it
-		// is NOT a ProtectedMemoryError. See the contract above.
-		return nil, err
+		// is NOT a ProtectedMemoryError. See the contract above. The sentinel
+		// itself, not err: an Allocator that delegates may have wrapped it,
+		// and the contract promises a caller that compares with ==.
+		return nil, enclave.ErrSourceReadOnly
 	}
 	if err != nil {
 		// NOT a ValidationError: value is wiped by now. See the contract above.
