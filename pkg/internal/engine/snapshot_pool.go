@@ -156,6 +156,12 @@ type snapshotRequest struct {
 	// shard's snapshot slots are released. Zero means nobody waits on it:
 	// an automatic save or a recovery.
 	requestKey uint64
+
+	// byteTriggered marks an automatic save asked for because the shard's
+	// stored log bytes reached its trigger, or because the host's did (see
+	// maybeSnapshotByBytes). Its outcome sets or clears the shard's retry
+	// backoff (noteByteSnapshotOutcome).
+	byteTriggered bool
 }
 
 // snapshotResult is the outcome of a snapshot operation, sent on a test's
@@ -227,6 +233,39 @@ type snapshotPool struct {
 	// decrypts into. Nil means the real filesystem; tests substitute one to
 	// observe that the scratch name is gone before any plaintext is written.
 	scratchFS ScratchFS
+
+	// hostLogBytesLimit is the host's log memory limit
+	// (HostConfig.MaxTotalInMemLogSize). When the bytes every shard's store
+	// holds pass half of it, a tick asks the shard holding the most for a
+	// snapshot (maybeSnapshotForHost). 0 or config.NoLimit is off.
+	hostLogBytesLimit uint64
+
+	// byteRetry holds, per shard, the backoff of a byte-triggered snapshot
+	// that failed or freed too little (noteByteSnapshotOutcome). It is
+	// guarded by byteRetryMu, which is never held across a call out.
+	byteRetryMu sync.Mutex
+	byteRetry   map[uint64]byteSnapshotRetry
+	// byteRetryBase is the first retry delay; each further failure doubles
+	// it, up to byteRetryMax.
+	byteRetryBase time.Duration
+	byteRetryMax  time.Duration
+	// now reads the clock for the retry backoff; tests substitute one.
+	now func() time.Time
+}
+
+// Retry delays of a byte-triggered snapshot (see snapshotPool.byteRetryBase).
+const (
+	defaultByteSnapshotRetryBase = time.Second
+	defaultByteSnapshotRetryMax  = time.Minute
+)
+
+// byteSnapshotRetry is one shard's backoff after a byte-triggered snapshot
+// that failed, or that left the shard's stored bytes at its trigger. node is
+// the incarnation it was recorded for: a later incarnation starts afresh.
+type byteSnapshotRetry struct {
+	node      *Node
+	failures  uint32
+	notBefore time.Time
 }
 
 // scratchFsys returns the filesystem the recovery decrypt scratch is created
@@ -299,6 +338,11 @@ func newSnapshotPool(workers int, ldb logdb.LogDB, barrier SnapshotBarrier, call
 		workSignal: workSignal,
 		stopC:      stopC,
 		metrics:    metrics,
+
+		byteRetry:     make(map[uint64]byteSnapshotRetry),
+		byteRetryBase: defaultByteSnapshotRetryBase,
+		byteRetryMax:  defaultByteSnapshotRetryMax,
+		now:           time.Now,
 	}
 	if recordSnapshotResults {
 		p.completedC = make(chan snapshotResult, workers)
@@ -884,6 +928,11 @@ func (p *snapshotPool) handleRequest(req snapshotRequest) {
 	// compactions they made possible, in the order they happened.
 	if p.callback != nil && !abandoned && !rejected {
 		p.reportCompleted(req, index, compaction, err)
+	}
+	// Record a byte-triggered save's backoff before its slots are released,
+	// so the next tick that finds them free also finds the backoff.
+	if req.byteTriggered && req.save && !abandoned {
+		p.noteByteSnapshotOutcome(req, err)
 	}
 	// Release the slots so the next request for this shard can be accepted.
 	p.releaseInFlight(req)
@@ -1931,10 +1980,12 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 	node.lastSnapshotIndex.Store(snapshotIndex)
 
 	// Log compaction: remove log entries covered by the snapshot, keeping
-	// CompactionOverhead entries for follower catch-up. When the request
-	// carries an override, use it instead of the shard-level config value.
+	// CompactionOverhead entries for follower catch-up, or fewer when they
+	// would hold more than the shard's byte bound (compactionOverheadByBytes).
+	// When the request carries an override, use it instead of the
+	// shard-level config value.
 	if p.logdb != nil {
-		overhead := node.Config().CompactionOverhead
+		overhead := p.compactionOverheadByBytes(req, node.Config())
 		if req.overrideCompaction {
 			overhead = req.compactionOverhead
 		}
@@ -3874,6 +3925,210 @@ func (p *snapshotPool) claimInFlight(req snapshotRequest) bool {
 // holds it. A slot taken over by a later incarnation is left alone.
 func (p *snapshotPool) releaseInFlight(req snapshotRequest) {
 	p.inFlight.CompareAndDelete(req.shardID, req.node)
+}
+
+// compactionOverheadByBytes returns how many entries compaction keeps below
+// the snapshot index: cfg.CompactionOverhead, or fewer when those would hold
+// more than a quarter of the shard's log limit (cfg.MaxInMemLogSize) in
+// bytes, so that the kept log stays well below the byte trigger
+// (cfg.SnapshotLogBytes, half the limit by default). The kept entries' bytes
+// are estimated from the mean size of the entries the store holds for the
+// shard, read from its counters (logdb.LogMemoryReporter) and its stored range.
+// With no shard limit, or a store that does not report its bytes, it is
+// cfg.CompactionOverhead, as before. It can be 0 (an entry larger than the
+// bound), so the compaction stops at the snapshot index and never past it.
+func (p *snapshotPool) compactionOverheadByBytes(req snapshotRequest, cfg config.Config) uint64 {
+	overhead := cfg.CompactionOverhead
+	limit := cfg.MaxInMemLogSize
+	if limit == 0 || limit == config.NoLimit || overhead == 0 {
+		return overhead
+	}
+	r := p.logMemory()
+	if r == nil {
+		return overhead
+	}
+	stored := r.LogMemory(req.shardID, req.replicaID)
+	_, count, err := p.logdb.EntryRange(req.shardID, req.replicaID)
+	if err != nil || count == 0 || stored == 0 {
+		return overhead
+	}
+	mean := stored / count
+	if mean == 0 {
+		mean = 1
+	}
+	if byBytes := (limit / 4) / mean; byBytes < overhead {
+		return byBytes
+	}
+	return overhead
+}
+
+// logMemory returns the pool's LogDB as a logdb.LogMemoryReporter, or nil
+// when it has none or the LogDB does not report its bytes.
+func (p *snapshotPool) logMemory() logdb.LogMemoryReporter {
+	if p == nil || p.logdb == nil {
+		return nil
+	}
+	r, _ := p.logdb.(logdb.LogMemoryReporter)
+	return r
+}
+
+// byteSnapshotTrigger returns the stored log bytes at which a shard asks for
+// a snapshot, or 0 when its byte trigger is off (0 or config.NoLimit).
+func byteSnapshotTrigger(cfg *config.Config) uint64 {
+	if cfg.SnapshotLogBytes == config.NoLimit {
+		return 0
+	}
+	return cfg.SnapshotLogBytes
+}
+
+// maybeSnapshotByBytes asks for a snapshot of node's shard when the bytes its
+// store holds for it have reached Config.SnapshotLogBytes. It is called on
+// apply and on every tick, so a shard that is full, and so applies nothing
+// new, still gets the snapshot that frees its log. It reads the store's
+// counters, which take no lock a write or an fsync holds. Reports whether a
+// request was submitted.
+func (p *snapshotPool) maybeSnapshotByBytes(node *Node) bool {
+	trigger := byteSnapshotTrigger(&node.cfg)
+	if trigger == 0 {
+		return false
+	}
+	r := p.logMemory()
+	if r == nil || r.LogMemory(node.shardID, node.replicaID) < trigger {
+		return false
+	}
+	return p.requestByteSnapshot(node)
+}
+
+// maybeSnapshotForHost asks the shard whose store holds the most bytes for a
+// snapshot when the bytes every shard's store holds have passed half the
+// host's log limit (hostLogBytesLimit), whether or not any shard is at its
+// own trigger. A shard with its byte trigger turned off (NoLimit), with
+// nothing applied past its last snapshot, already snapshotting or backing off
+// is passed over. One shard is asked per call. Reports whether a request was
+// submitted.
+func (p *snapshotPool) maybeSnapshotForHost() bool {
+	limit := p.hostLogBytesLimit
+	if limit == 0 || limit == config.NoLimit || p.nodes == nil {
+		return false
+	}
+	r := p.logMemory()
+	if r == nil || r.TotalLogMemory() < limit/2 {
+		return false
+	}
+	var best *Node
+	var bestBytes uint64
+	for _, n := range p.nodes() {
+		if n.cfg.SnapshotLogBytes == config.NoLimit || n.IsFailed() || n.paused.Load() ||
+			n.snapshotting.Load() || n.lastApplied.Load() <= n.lastSnapshotIndex.Load() {
+			continue
+		}
+		if b := r.LogMemory(n.shardID, n.replicaID); b > bestBytes && !p.byteRetryPending(n) {
+			best, bestBytes = n, b
+		}
+	}
+	if best == nil {
+		return false
+	}
+	return p.requestByteSnapshot(best)
+}
+
+// requestByteSnapshot submits a byte-triggered save of node's shard, unless
+// nothing is applied past its last snapshot (a snapshot would free nothing),
+// one is in flight, or the shard is backing off after a byte-triggered save
+// that failed or freed too little. Reports whether a request was submitted.
+func (p *snapshotPool) requestByteSnapshot(node *Node) bool {
+	if node.lastApplied.Load() <= node.lastSnapshotIndex.Load() ||
+		node.snapshotting.Load() || p.byteRetryPending(node) {
+		return false
+	}
+	if !node.snapshotting.CompareAndSwap(false, true) {
+		return false
+	}
+	// The term is a fallback only (see Engine.RequestSnapshot); the read is
+	// race-free because inMemory.appliedToTerm is atomic.
+	var term uint64
+	if peer := node.Peer(); peer != nil {
+		term = peer.AppliedToTerm()
+	}
+	if err := p.requestSnapshot(snapshotRequest{
+		shardID:       node.shardID,
+		replicaID:     node.replicaID,
+		node:          node,
+		appliedToTerm: term,
+		save:          true,
+		byteTriggered: true,
+	}); err != nil {
+		// Rejected (pool full or a duplicate): a later call asks again.
+		node.snapshotting.Store(false)
+		return false
+	}
+	return true
+}
+
+// byteRetryPending reports whether node's shard is still backing off after a
+// byte-triggered save. A backoff recorded for another incarnation of the
+// shard is dropped.
+func (p *snapshotPool) byteRetryPending(node *Node) bool {
+	p.byteRetryMu.Lock()
+	defer p.byteRetryMu.Unlock()
+	st, ok := p.byteRetry[node.shardID]
+	if !ok {
+		return false
+	}
+	if st.node != node {
+		delete(p.byteRetry, node.shardID)
+		return false
+	}
+	return p.now().Before(st.notBefore)
+}
+
+// noteByteSnapshotOutcome records the outcome of a byte-triggered save. A
+// save that failed, or that left the shard's stored bytes at its trigger (the
+// log held could not be freed, for instance entries not yet applied), backs
+// the shard off for a delay that doubles with each such outcome, so the
+// trigger neither gives up nor asks on every tick. A save that brought the
+// bytes below the trigger clears the backoff.
+func (p *snapshotPool) noteByteSnapshotOutcome(req snapshotRequest, err error) {
+	freed := false
+	if err == nil {
+		trigger := byteSnapshotTrigger(&req.node.cfg)
+		r := p.logMemory()
+		freed = trigger == 0 || r == nil || r.LogMemory(req.shardID, req.replicaID) < trigger
+	}
+	p.byteRetryMu.Lock()
+	defer p.byteRetryMu.Unlock()
+	if freed {
+		delete(p.byteRetry, req.shardID)
+		return
+	}
+	st := p.byteRetry[req.shardID]
+	if st.node != req.node {
+		st = byteSnapshotRetry{node: req.node}
+	}
+	st.failures++
+	delay := byteRetryDelay(p.byteRetryBase, p.byteRetryMax, st.failures)
+	st.notBefore = p.now().Add(delay)
+	p.byteRetry[req.shardID] = st
+	slog.Debug("byte-triggered snapshot backing off",
+		"shard_id", req.shardID,
+		"replica_id", req.replicaID,
+		"attempts", st.failures,
+		"retry_in", delay,
+		"error", err,
+	)
+}
+
+// byteRetryDelay returns base doubled for each failure after the first,
+// capped at maxDelay.
+func byteRetryDelay(base, maxDelay time.Duration, failures uint32) time.Duration {
+	d := base
+	for i := uint32(1); i < failures && d < maxDelay; i++ {
+		d *= 2
+	}
+	if d > maxDelay {
+		d = maxDelay
+	}
+	return d
 }
 
 // snapshotSaveDir returns the directory path for saving a snapshot at

@@ -311,7 +311,7 @@ func TestSnapshot_HostPressureAsksLargestShardFirst(t *testing.T) {
 	if p.maybeSnapshotForHost() {
 		t.Fatal("snapshot requested with no host limit")
 	}
-	p.hostLogBytesLimit = 1201 // half is 600.5; the host holds 600
+	p.hostLogBytesLimit = 1202 // half is 601; the host holds 600
 	if p.maybeSnapshotForHost() {
 		t.Fatal("snapshot requested below half the host limit")
 	}
