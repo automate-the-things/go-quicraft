@@ -384,6 +384,7 @@ func TestVotingMemberCapRejectsSixtyFifthVoter(t *testing.T) {
 func TestSnapshotMembershipOverVotingCapIsRejected(t *testing.T) {
 	r := newTestRaft(1)
 	r.becomeFollower(1, 2)
+	votedForLeader(r, 1, 2)
 	remotesBefore := len(r.remotes)
 
 	addrs := make(map[uint64]string, maxVotingMembers+1)
@@ -437,6 +438,7 @@ func TestSnapshotMembershipAtVotingCapIsAccepted(t *testing.T) {
 	t.Run("64 voters including self is accepted", func(t *testing.T) {
 		r := newTestRaft(1)
 		r.becomeFollower(1, 2)
+		votedForLeader(r, 1, 2)
 
 		addrs := make(map[uint64]string, maxVotingMembers)
 		for id := uint64(1); id <= uint64(maxVotingMembers); id++ {
@@ -473,6 +475,7 @@ func TestSnapshotMembershipAtVotingCapIsAccepted(t *testing.T) {
 	t.Run("64 voters excluding self needs 65 bits and is rejected", func(t *testing.T) {
 		r := newTestRaft(1)
 		r.becomeFollower(1, 2)
+		votedForLeader(r, 1, 2)
 
 		addrs := make(map[uint64]string, maxVotingMembers)
 		for id := uint64(2); id <= uint64(maxVotingMembers)+1; id++ {
@@ -526,6 +529,7 @@ func TestSnapshotMembershipAtVotingCapIsAccepted(t *testing.T) {
 
 		r := newTestRaft(1)
 		r.becomeFollower(1, 2)
+		votedForLeader(r, 1, 2)
 		err := r.step(proto.Message{
 			Type:   proto.InstallSnapshot,
 			Origin: proto.OriginLocal,
@@ -685,7 +689,8 @@ func TestOverCapConfigChangeSurfacesThroughPeerCommit(t *testing.T) {
 	for id := uint64(1); id <= uint64(maxVotingMembers); id++ {
 		atCap.Addresses[id] = fmt.Sprintf("addr%d", id)
 	}
-	p := newTestPeer(t, testConfig(), proto.State{}, atCap)
+	// It voted for the leader that replicates to it below.
+	p := newTestPeer(t, testConfig(), proto.State{Term: 1, Vote: 2}, atCap)
 
 	// Seed the log so the Replicate below has a matching prevLogIndex.
 	p.r.log.inmem.merge([]proto.Entry{{Index: 1, Term: 1}})
