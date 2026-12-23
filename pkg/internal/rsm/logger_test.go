@@ -149,7 +149,6 @@ func TestLogPolicyDisagreement_AgreementIsSilent(t *testing.T) {
 	}
 }
 
-
 // TestApplyMessages_FollowWithLogger pins that the apply path's messages go
 // to the logger given through WithLogger and, without one, to the process
 // slog default: the session-expired warning and the committed-entry-gap

@@ -1197,7 +1197,6 @@ func shardSeriesExists(t *testing.T, reg *prometheus.Registry, name, shardID str
 	return false
 }
 
-
 // touchEveryShardFamily drives every per-shard sample of the collector once
 // for shardID, so a gather shows every family that can carry its shard_id.
 func touchEveryShardFamily(c *PrometheusMetricsCollector, shardID uint64) {
