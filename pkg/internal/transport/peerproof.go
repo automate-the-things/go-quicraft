@@ -471,6 +471,7 @@ func (b *boundedPeerVerifier) acquire(ctx context.Context) error {
 
 func (b *boundedPeerVerifier) release() { <-b.slots }
 
+// Prove calls v.Prove while holding a slot.
 func (b *boundedPeerVerifier) Prove(ctx context.Context, binding []byte) ([]byte, error) {
 	if err := b.acquire(ctx); err != nil {
 		return nil, err
@@ -479,6 +480,7 @@ func (b *boundedPeerVerifier) Prove(ctx context.Context, binding []byte) ([]byte
 	return b.v.Prove(ctx, binding)
 }
 
+// Verify calls v.Verify while holding a slot.
 func (b *boundedPeerVerifier) Verify(ctx context.Context, chain []*x509.Certificate, binding, proof []byte) error {
 	if err := b.acquire(ctx); err != nil {
 		return err
