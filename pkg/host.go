@@ -5591,11 +5591,14 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	}
 
 	// Reclaim an import staging directory orphaned by a crash. ImportSnapshot
-	// writes the artifact PLAINTEXT and re-encrypts it immediately afterwards;
-	// a process killed between the two leaves the complete plaintext state
-	// machine under a name NOTHING else on the host enumerates (that invisibility
-	// is what keeps a half-written import out of snapshot GC and the DEK
-	// purge-floor scan), so without this sweep the exposure is permanent.
+	// writes the artifact into a staging directory and publishes it with one
+	// rename; a process killed before the rename leaves a half-written artifact
+	// under a name NOTHING else on the host enumerates (that invisibility is
+	// what keeps a half-written import out of snapshot GC and the DEK
+	// purge-floor scan), so without this sweep it is never reclaimed. With a
+	// barrier the import encrypts as it streams, so the orphan is CIPHERTEXT
+	// and a disk leak; the staging directory holds plaintext only on a shard
+	// with no barrier, whose at-rest form is plaintext anyway.
 	//
 	// A live staging directory is indistinguishable from an orphaned one by
 	// name, so the sweep runs only where no import can be in flight: this
