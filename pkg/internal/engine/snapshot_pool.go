@@ -918,8 +918,10 @@ func (p *snapshotPool) handleRequest(req snapshotRequest) {
 	// on completedC. completedC unblocks the receiving
 	// goroutine, and the scheduler may context-switch to it
 	// before we execute the next line. By recording metrics
-	// first, consumers see a consistent state upon receive.
-	if p.metrics != nil && err == nil && req.save {
+	// first, consumers see a consistent state upon receive. A save that
+	// found nothing new to write returns index 0 and no error: it wrote no
+	// snapshot, so it is not counted.
+	if p.metrics != nil && err == nil && req.save && index > 0 {
 		p.metrics.IncSnapshot(req.shardID)
 	}
 	// Report the completion BEFORE the in-flight/snapshotting slots are
