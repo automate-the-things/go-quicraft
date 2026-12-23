@@ -49,7 +49,7 @@ ci-full` compiles and runs every tag. It leaves out `make test-upgrade`,
 |---|---|---|
 | Unit | `unit` (4 shards), then `coverage` | `release.yml` |
 | Integration | `integration` (package shards, plus WAL-sync legs) | `release.yml` (`test/integration/` only) |
-| Process crashes | `toolchain-suites` | none |
+| Process crashes | `toolchain-suites` | `release.yml` (`process-crash`, with `test/durable/`) |
 | Rolling upgrade | `toolchain-suites` | `release.yml`, for a tag after `v1.0.0-rc.2` that is not an alpha |
 | Mixed wire versions | `toolchain-suites` | `release.yml` |
 | I/O fault injection | `toolchain-suites` | `release.yml` |
