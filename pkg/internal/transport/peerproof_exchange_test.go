@@ -20,6 +20,8 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"errors"
+	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -94,11 +96,16 @@ func (h hookFunc) Verify(ctx context.Context, c []*x509.Certificate, b, p []byte
 type exchangeSide func(ctx context.Context, conn *quic.Conn) error
 
 func hooked(v PeerVerifier, dialer bool) exchangeSide {
+	return hookedAt(v, dialer, DefaultWireWindow())
+}
+
+// hookedAt is hooked for a build whose wire window is w.
+func hookedAt(v PeerVerifier, dialer bool, w WireWindow) exchangeSide {
 	return func(ctx context.Context, conn *quic.Conn) error {
 		if dialer {
-			return verifyPeerOutbound(ctx, conn, v, DefaultWireWindow())
+			return verifyPeerOutbound(ctx, conn, v, w)
 		}
-		return verifyPeerInbound(ctx, conn, v, DefaultWireWindow())
+		return verifyPeerInbound(ctx, conn, v, w)
 	}
 }
 
@@ -522,10 +529,14 @@ func TestPeerProof_RefusalSurvivesHostileCollectorAndLogger(t *testing.T) {
 				mtls := testMTLSConfig(t)
 				events := &pvEvents{}
 				opts := []func(*Config){func(c *Config) { c.EventListener = events.listener() }}
+				// called counts the hostile collector's, or the hostile log
+				// handler's, calls for a refusal.
+				var called *atomic.Int32
 				if hostile == "collector" {
-					opts = append(opts, func(c *Config) { c.Metrics = abnormalDropMetrics{} })
+					called = new(atomic.Int32)
+					opts = append(opts, func(c *Config) { c.Metrics = countingViolationMetrics{n: called} })
 				} else {
-					installHostileRecords(t, "transport: peer refused", hostileLogExits["panic"])
+					called = installHostileRecords(t, "transport: peer refused", hostileLogExits["panic"])
 				}
 				n := newPeerNode(t, mtls, newSharedKeyVerifier(t, nil), opts...)
 				peer := newPeerNode(t, mtls, newSharedKeyVerifier(t, nil)) // another key
@@ -541,9 +552,32 @@ func TestPeerProof_RefusalSurvivesHostileCollectorAndLogger(t *testing.T) {
 				if err := events.await(t, name); !errors.As(err, &pe) || pe.Inbound != inbound {
 					t.Fatalf("event error %v: want a *PeerVerificationError, inbound %v", err, inbound)
 				}
+				// The log line is written on the diagnostics worker, so
+				// it is waited for, with a bound.
+				awaitCount(t, called, 1, "the hostile "+hostile+" was never called for the refusal")
 			})
 		}
 	}
+}
+
+// countingViolationMetrics counts the protocol-violation drops it is told
+// of, then runs exit, or panics, as abnormalDropMetrics does; other drops it
+// ignores.
+type countingViolationMetrics struct {
+	noopTransportMetrics
+	n    *atomic.Int32
+	exit func() // nil: panic
+}
+
+func (c countingViolationMetrics) IncMessagesDropped(_, _ uint64, reason string) {
+	if reason != dropReasonProtocolViolation {
+		return
+	}
+	c.n.Add(1)
+	if c.exit != nil {
+		c.exit()
+	}
+	panic("metrics callback panicked")
 }
 
 // TestPeerProof_OutboundEventCarriesPeerVerificationError: the refused dial's
@@ -613,4 +647,296 @@ func TestPeerProof_NoMessageBeforeProof_StreamBeforeProofStream(t *testing.T) {
 		t.Fatalf("the handler received %d batches sent before the proof", got)
 	}
 	wantReason(t, "acceptor", node.refusals()[0], PeerVerificationNoProof)
+}
+
+// TestPeerProof_AdjacentWireWindows: the exchange passes in both directions
+// between a build that has moved to a new frame version and one a version
+// behind, as it must for a rolling upgrade: each proof frame carries the
+// window's previous version, which both read. The shifted pair, whose
+// versions both differ from this build's WireVersion, also catches a frame
+// stamped with the constant.
+func TestPeerProof_AdjacentWireWindows(t *testing.T) {
+	pairs := []struct{ newer, older WireWindow }{
+		{WireWindow{FrameCurrent: 2, FramePrevious: 1}, WireWindow{FrameCurrent: 1, FramePrevious: 1}},
+		{
+			WireWindow{FrameCurrent: WireVersion + 2, FramePrevious: WireVersion + 1},
+			WireWindow{FrameCurrent: WireVersion + 1, FramePrevious: WireVersion + 1},
+		},
+	}
+	for _, p := range pairs {
+		for _, newerDials := range []bool{true, false} {
+			name := fmt.Sprintf("newer{%d,%d}/older{%d,%d}/newer-dials=%v",
+				p.newer.FrameCurrent, p.newer.FramePrevious, p.older.FrameCurrent, p.older.FramePrevious, newerDials)
+			t.Run(name, func(t *testing.T) {
+				d, a := signingPair(t)
+				dw, aw := p.newer, p.older
+				if !newerDials {
+					dw, aw = aw, dw
+				}
+				dErr, aErr := runExchange(t, 10*time.Second, hookedAt(d, true, dw), hookedAt(a, false, aw))
+				if dErr != nil || aErr != nil {
+					t.Fatalf("dialer %v, acceptor %v", dErr, aErr)
+				}
+			})
+		}
+	}
+}
+
+// TestPeerProof_ConnectionLostIsNotRefusal: a connection one side closes
+// after the handshake and before its proof fails the exchange on both sides
+// with errPeerProofConnLost, never a *PeerVerificationError.
+func TestPeerProof_ConnectionLostIsNotRefusal(t *testing.T) {
+	for _, closer := range []string{"dialer", "acceptor"} {
+		t.Run(closer, func(t *testing.T) {
+			d, a := signingPair(t)
+			closing := func(side exchangeSide) exchangeSide {
+				return func(ctx context.Context, conn *quic.Conn) error {
+					_ = conn.CloseWithError(0, "going away")
+					return side(ctx, conn)
+				}
+			}
+			dial, accept := hooked(d, true), hooked(a, false)
+			if closer == "dialer" {
+				dial = closing(dial)
+			} else {
+				accept = closing(accept)
+			}
+			dErr, aErr := runExchange(t, 10*time.Second, dial, accept)
+			for side, err := range map[string]error{"dialer": dErr, "acceptor": aErr} {
+				if !errors.Is(err, errPeerProofConnLost) {
+					t.Fatalf("%s: err = %v, want errPeerProofConnLost", side, err)
+				}
+				if _, refused := errors.AsType[*PeerVerificationError](err); refused {
+					t.Fatalf("%s: a lost connection was reported as a refusal: %v", side, err)
+				}
+			}
+		})
+	}
+}
+
+// TestPeerProof_ConnectionLostNotReported_Transport: a dialer that closes
+// its connection after the handshake and before its proof, and an acceptor
+// that does the same to a hooked node's dial, leave the hooked node with no
+// refusal counted, no OnPeerRefused and no OnPeerVerificationFailed; the
+// outbound dial is not remembered as a refusal either.
+func TestPeerProof_ConnectionLostNotReported_Transport(t *testing.T) {
+	for _, inbound := range []bool{true, false} {
+		t.Run(map[bool]string{true: "inbound", false: "outbound"}[inbound], func(t *testing.T) {
+			mtls := testMTLSConfig(t)
+			events := &pvEvents{}
+			n := newPeerNode(t, mtls, newSharedKeyVerifier(t, nil),
+				func(c *Config) { c.EventListener = events.listener() })
+			pair, err := buildMTLSTLS(mtls, nil)
+			if err != nil {
+				t.Fatalf("buildMTLSTLS: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
+			defer cancel()
+			if inbound {
+				client := pair.client.Clone()
+				client.ClientSessionCache = nil
+				conn, err := quic.DialAddr(ctx, n.addr(), client, &quic.Config{HandshakeIdleTimeout: peerProofTestDeadline})
+				if err != nil {
+					t.Fatalf("dial: %v", err)
+				}
+				_ = conn.CloseWithError(0, "going away")
+			} else {
+				ln, err := quic.ListenAddr("127.0.0.1:0", pair.server, &quic.Config{HandshakeIdleTimeout: peerProofTestDeadline})
+				if err != nil {
+					t.Fatalf("quic.ListenAddr: %v", err)
+				}
+				defer func() { _ = ln.Close() }()
+				n.reg.Register(1, 2, ln.Addr().String())
+				n.replicate(1, 2)
+				conn, err := ln.Accept(ctx)
+				if err != nil {
+					t.Fatalf("accept: %v", err)
+				}
+				_ = conn.CloseWithError(0, "going away")
+			}
+			// Nothing signals an exchange that ended without a report, so
+			// the node is given time in which a report would have come.
+			time.Sleep(time.Second)
+			if got := n.tr.PeerRefusals(); got != 0 {
+				t.Fatalf("%d refusals counted for a connection that went away", got)
+			}
+			if r := n.refusals(); len(r) != 0 {
+				t.Fatalf("OnPeerRefused saw %v for a connection that went away", r)
+			}
+			events.mu.Lock()
+			got := append([]error(nil), events.errs...)
+			events.mu.Unlock()
+			if len(got) != 0 {
+				t.Fatalf("OnPeerVerificationFailed saw %v for a connection that went away", got)
+			}
+			n.tr.dialRefusals.Range(func(k, _ any) bool {
+				t.Fatalf("the lost dial was remembered as a refusal: %v", k)
+				return false
+			})
+		})
+	}
+}
+
+// pastDeadlineCtx reports a deadline already passed once passed is set,
+// while its Err stays nil: the window between a deadline and the timer that
+// cancels the context.
+type pastDeadlineCtx struct {
+	context.Context
+	passed atomic.Bool
+}
+
+func (c *pastDeadlineCtx) Deadline() (time.Time, bool) {
+	if c.passed.Load() {
+		return time.Now().Add(-time.Second), true
+	}
+	return c.Context.Deadline()
+}
+
+// TestPeerProof_DeadlinePassedBeforeCancelRefused: a hook that succeeds
+// after the exchange's deadline has passed, while ctx.Err is still nil, is
+// refused as timed out.
+func TestPeerProof_DeadlinePassedBeforeCancelRefused(t *testing.T) {
+	for _, dialer := range []bool{true, false} {
+		for _, hook := range []string{"prove", "verify"} {
+			name := map[bool]string{true: "dialer", false: "acceptor"}[dialer] + "/" + hook
+			t.Run(name, func(t *testing.T) {
+				d, a := signingPair(t)
+				own, other := PeerVerifier(a), PeerVerifier(d)
+				if dialer {
+					own, other = d, a
+				}
+				pc := &pastDeadlineCtx{}
+				late := hookFunc{
+					prove: func(ctx context.Context, b []byte) ([]byte, error) {
+						p, err := own.Prove(ctx, b)
+						if hook == "prove" {
+							pc.passed.Store(true)
+						}
+						return p, err
+					},
+					verify: func(ctx context.Context, c []*x509.Certificate, b, p []byte) error {
+						err := own.Verify(ctx, c, b, p)
+						if hook == "verify" {
+							pc.passed.Store(true)
+						}
+						return err
+					},
+				}
+				side := func(ctx context.Context, conn *quic.Conn) error {
+					pc.Context = ctx
+					err := hooked(late, dialer)(pc, conn)
+					if pc.Err() != nil {
+						t.Errorf("ctx.Err() = %v: the test needs it nil", pc.Err())
+					}
+					return err
+				}
+				var err error
+				if dialer {
+					err, _ = runExchange(t, 10*time.Second, side, hooked(other, false))
+				} else {
+					_, err = runExchange(t, 10*time.Second, hooked(other, true), side)
+				}
+				wantReason(t, name, err, PeerVerificationTimedOut)
+			})
+		}
+	}
+}
+
+// secondErrCtx is a context whose Err is nil on its first call and
+// context.Canceled after it, and whose Done never closes: an exchange that
+// ends between a slot's pre-check and the moment the slot is taken.
+type secondErrCtx struct {
+	context.Context
+	calls atomic.Int32
+}
+
+func (c *secondErrCtx) Err() error {
+	if c.calls.Add(1) > 1 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// TestPeerProof_SlotTakenAfterExchangeEnded: a hook slot taken after the
+// exchange ended is given back, and the hook is not called.
+func TestPeerProof_SlotTakenAfterExchangeEnded(t *testing.T) {
+	var called atomic.Int32
+	inner := hookFunc{
+		prove: func(context.Context, []byte) ([]byte, error) {
+			called.Add(1)
+			return []byte("p"), nil
+		},
+		verify: func(context.Context, []*x509.Certificate, []byte, []byte) error {
+			called.Add(1)
+			return nil
+		},
+	}
+	b := boundPeerVerifier(inner, 1).(*boundedPeerVerifier)
+	calls := map[string]func(ctx context.Context) error{
+		"prove": func(ctx context.Context) error {
+			_, err := b.Prove(ctx, []byte("binding"))
+			return err
+		},
+		"verify": func(ctx context.Context) error {
+			return b.Verify(ctx, nil, []byte("binding"), []byte("proof"))
+		},
+	}
+	for name, call := range calls {
+		ctx := &secondErrCtx{Context: context.Background()}
+		if err := call(ctx); !errors.Is(err, errPeerHookBusy) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("%s: err = %v, want errPeerHookBusy wrapping context.Canceled", name, err)
+		}
+		if got := called.Load(); got != 0 {
+			t.Fatalf("%s: the hook was called %d times after the exchange ended", name, got)
+		}
+		if got := len(b.slots); got != 0 {
+			t.Fatalf("%s: %d slots still held", name, got)
+		}
+	}
+}
+
+// TestPeerProof_RefusalReportSurvivesGoexit: an OnPeerRefused callback, or a
+// metrics collector, that calls runtime.Goexit for an outbound refusal skips
+// neither the dial's OnPeerVerificationFailed and OnConnectionFailed events
+// nor the refusal's cooldown.
+func TestPeerProof_RefusalReportSurvivesGoexit(t *testing.T) {
+	for _, exit := range []string{"OnPeerRefused", "collector"} {
+		t.Run(exit, func(t *testing.T) {
+			var verifyFailed, connFailed, exits atomic.Int32
+			opts := []func(*Config){func(c *Config) {
+				c.EventListener = &config.EventListener{
+					OnPeerVerificationFailed: func(config.ConnectionInfo) { verifyFailed.Add(1) },
+					OnConnectionFailed:       func(config.ConnectionInfo) { connFailed.Add(1) },
+				}
+			}}
+			if exit == "OnPeerRefused" {
+				opts = append(opts, func(c *Config) {
+					c.OnPeerRefused = func(string, error) {
+						exits.Add(1)
+						runtime.Goexit()
+					}
+				})
+			} else {
+				opts = append(opts, func(c *Config) {
+					c.Metrics = countingViolationMetrics{n: &exits, exit: runtime.Goexit}
+				})
+			}
+			mtls := testMTLSConfig(t)
+			n := newPeerNode(t, mtls, newSharedKeyVerifier(t, nil), opts...)
+			peer := newPeerNode(t, mtls, newSharedKeyVerifier(t, nil)) // another key
+			n.reg.Register(1, 2, peer.addr())
+			n.replicate(1, 2)
+			awaitCount(t, &exits, 1, "the exiting "+exit+" was never called")
+			awaitCount(t, &verifyFailed, 1, "no OnPeerVerificationFailed after the exit")
+			awaitCount(t, &connFailed, 1, "no OnConnectionFailed after the exit")
+			pollUntil(t, 5*time.Second, time.Millisecond, "the refusal's cooldown was skipped", func() bool {
+				remembered := false
+				n.tr.dialRefusals.Range(func(_, _ any) bool {
+					remembered = true
+					return false
+				})
+				return remembered
+			})
+		})
+	}
 }

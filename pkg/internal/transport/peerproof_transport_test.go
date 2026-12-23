@@ -700,7 +700,6 @@ func (c *heldReadsConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	return n, err
 }
 
-
 // errInjectedWrite is the error of a write failWrites fails.
 var errInjectedWrite = errors.New("injected UDP write failure")
 
@@ -849,7 +848,6 @@ func quicVarint(b []byte, pos int) (uint64, int) {
 	}
 	return v, n
 }
-
 
 // TestEarlyData_MessageFrameRefusedAndCounted: a Raft message frame that a
 // resumed client sends as 0-RTT early data to a node with Enable0RTT and no

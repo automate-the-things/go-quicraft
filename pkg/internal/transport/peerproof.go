@@ -413,10 +413,9 @@ func peerProofLate(ctx context.Context, step string) error {
 	return nil
 }
 
-
 // peerExchangeEnded returns why the exchange ctx bounds has ended, or nil
 // while it still runs. A deadline can pass before its timer cancels ctx, so
-// the deadline is compared with the clock as well as ctx.Err read.
+// the deadline is compared with the clock as well as ctx.Err.
 func peerExchangeEnded(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
