@@ -5627,15 +5627,23 @@ func (r *raft) drainMessages() []proto.Message {
 // inside processCommitPendingInbox, so reusing freeMsgBuf there would let one
 // worker overwrite the batch the other is still sending. Operating on the
 // caller's already-swapped drainMessages() slice keeps each worker on its own
-// storage while applying the identical proto.IsFreeOrder rule.
+// storage while applying the identical rule (releasable).
+//
+// holdOrdered withholds every ordered message; holdReplicate withholds every
+// Replicate, which is how a Replicate of a term not yet on stable storage
+// waits for the cycle that saves it. With both false nothing is withheld.
 //
 // The in-place compaction is safe because the write index never runs ahead of
 // the read index, and r.msgs is the OTHER half of the drainMessages double
 // buffer, so appending to it cannot alias msgs.
-func (r *raft) withholdOrderedMessages(msgs []proto.Message) []proto.Message {
+func (r *raft) withholdOrderedMessages(msgs []proto.Message, holdOrdered, holdReplicate bool) []proto.Message {
 	n := 0
 	for i := range msgs {
-		if proto.IsFreeOrder(&msgs[i]) {
+		keep := !holdOrdered || releasable(&msgs[i], !holdReplicate)
+		if msgs[i].Type == proto.Replicate {
+			keep = !holdReplicate
+		}
+		if keep {
 			msgs[n] = msgs[i]
 			n++
 		} else {
@@ -5666,6 +5674,26 @@ func (r *raft) requeueMessages(msgs []proto.Message) {
 
 // drainFreeOrderMessages extracts free-order messages, plus HeartbeatResp when heartbeatRespFree and not held, leaving ordered messages for the next GetUpdate.
 func (r *raft) drainFreeOrderMessages(heartbeatRespFree bool) []proto.Message {
+	return r.drainReleasable(heartbeatRespFree, true)
+}
+
+// releasable is the free-order rule this package applies on every drain and
+// split: proto.IsFreeOrder, except that a Replicate is ordered while
+// replicateFree is false, that is while the term or vote it is sent under is
+// not yet on stable storage (Peer.termDurable). Raft Figure 2 has a server
+// save currentTerm and votedFor before it responds to or sends any RPC, so a
+// leader must not hand out entries of a term it could forget in a crash.
+func releasable(m *proto.Message, replicateFree bool) bool {
+	if m.Type == proto.Replicate {
+		return replicateFree
+	}
+	return proto.IsFreeOrder(m)
+}
+
+// drainReleasable is drainFreeOrderMessages with the Replicate rule of
+// releasable: while replicateFree is false every Replicate stays in r.msgs,
+// in order, for the cycle that saves the term.
+func (r *raft) drainReleasable(heartbeatRespFree, replicateFree bool) []proto.Message {
 	if len(r.msgs) == 0 {
 		return nil
 	}
@@ -5673,7 +5701,7 @@ func (r *raft) drainFreeOrderMessages(heartbeatRespFree bool) []proto.Message {
 	r.freeMsgBuf = r.freeMsgBuf[:0]
 	n := 0
 	for i := range r.msgs {
-		if proto.IsFreeOrder(&r.msgs[i]) ||
+		if releasable(&r.msgs[i], replicateFree) ||
 			(heartbeatRespFree && i >= held && r.msgs[i].Type == proto.HeartbeatResp) {
 			r.freeMsgBuf = append(r.freeMsgBuf, r.msgs[i])
 		} else {
