@@ -35,6 +35,13 @@ const witnessReplicaShard uint64 = 1
 type witnessCountingSM struct {
 	mockStateMachine
 	applied *atomic.Int64
+	lookups *atomic.Int64
+}
+
+// Lookup counts the local reads that reach the state machine.
+func (s *witnessCountingSM) Lookup(ctx context.Context, query interface{}) (interface{}, error) {
+	s.lookups.Add(1)
+	return s.mockStateMachine.Lookup(ctx, query)
 }
 
 func (s *witnessCountingSM) Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error {
@@ -49,10 +56,11 @@ func (s *witnessCountingSM) Update(ctx context.Context, entries []sm.Entry, resu
 type witnessReplicaNode struct {
 	host    *Host
 	applied atomic.Int64
+	lookups atomic.Int64
 }
 
 func (n *witnessReplicaNode) create(_, _ uint64) interface{} {
-	return &witnessCountingSM{applied: &n.applied}
+	return &witnessCountingSM{applied: &n.applied, lookups: &n.lookups}
 }
 
 func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *testing.T) {
@@ -208,6 +216,9 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 		t.Fatalf("the witness's state machine applied %d user entries, want 0", got)
 	}
 
+	requireWitnessRefusesLocalReads(t, nodes[2])
+	requireWitnessRefusesSessionCalls(t, nodes[2].host, nodes[survivor].host)
+
 	// Add witnesses until the replicated policy refuses one.
 	var addErr error
 	for id := uint64(4); id < 10 && addErr == nil; id++ {
@@ -215,5 +226,75 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 	}
 	if !errors.Is(addErr, ErrTooManyWitnesses) && !errors.Is(addErr, ErrBreaksFullReplicaMajority) {
 		t.Fatalf("adding witnesses ended with %v, want ErrTooManyWitnesses or ErrBreaksFullReplicaMajority", addErr)
+	}
+}
+
+// requireWitnessRefusesLocalReads checks that every local read on the running
+// witness w returns ErrInvalidOperation without a call to its state machine.
+func requireWitnessRefusesLocalReads(t *testing.T, w *witnessReplicaNode) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	before := w.lookups.Load()
+	if _, err := w.host.StaleRead(ctx, witnessReplicaShard, "k"); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("StaleRead on a witness = %v, want ErrInvalidOperation", err)
+	}
+	if _, err := w.host.QueryLocalNode(ctx, witnessReplicaShard, "k"); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("QueryLocalNode on a witness = %v, want ErrInvalidOperation", err)
+	}
+	if _, release, err := w.host.StaleReadBuf(ctx, witnessReplicaShard, []byte("k")); !errors.Is(err, ErrInvalidOperation) {
+		release()
+		t.Fatalf("StaleReadBuf on a witness = %v, want ErrInvalidOperation", err)
+	}
+	if _, err := w.host.FollowerRead(ctx, witnessReplicaShard, "k"); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("FollowerRead on a witness = %v, want ErrInvalidOperation", err)
+	}
+	if got := w.lookups.Load() - before; got != 0 {
+		t.Fatalf("the witness's state machine served %d lookups, want 0", got)
+	}
+}
+
+// requireWitnessRefusesSessionCalls checks that every session call on the
+// witness host w returns ErrInvalidOperation at once and that the leader's
+// session table is unchanged: without the refusal the entry is forwarded and
+// applied on the leader while the caller only times out.
+func requireWitnessRefusesSessionCalls(t *testing.T, w, leader *Host) {
+	t.Helper()
+	ns, err := leader.getNode(witnessReplicaShard)
+	if err != nil {
+		t.Fatalf("getNode (leader): %v", err)
+	}
+	before := ns.rsm.Sessions().Count()
+	// A short deadline: a call that is forwarded instead of refused fails
+	// with a timeout, not ErrInvalidOperation.
+	call := func(what string, fn func(ctx context.Context) error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := fn(ctx); !errors.Is(err, ErrInvalidOperation) {
+			t.Fatalf("%s on a witness = %v, want ErrInvalidOperation", what, err)
+		}
+	}
+	call("NewSession", func(ctx context.Context) error {
+		_, err := w.NewSession(ctx, witnessReplicaShard)
+		return err
+	})
+	call("NewSessionWithOwner", func(ctx context.Context) error {
+		_, err := w.NewSessionWithOwner(ctx, witnessReplicaShard, 7)
+		return err
+	})
+	call("RegisterSession", func(ctx context.Context) error {
+		_, err := w.RegisterSession(ctx, NewSession(witnessReplicaShard, 0x5E551))
+		return err
+	})
+	call("CloseSession", func(ctx context.Context) error {
+		rs, err := w.CloseSession(ctx, witnessReplicaShard, NewSession(witnessReplicaShard, 0x5E552))
+		if rs != nil {
+			rs.Release()
+		}
+		return err
+	})
+	if got := ns.rsm.Sessions().Count(); got != before {
+		t.Fatalf("the leader holds %d sessions after the refused calls, want %d", got, before)
 	}
 }
