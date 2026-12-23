@@ -390,7 +390,7 @@ func perfGenerateSystems(t *testing.T, makefile, systems string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("make", "--no-print-directory", "-C", root, "-f", makefile, "-n",
+	cmd := exec.CommandContext(t.Context(), "make", "--no-print-directory", "-C", root, "-f", makefile, "-n",
 		"perf-generate", "PERF_PROFILE=probe", "PERF_SYSTEMS="+systems)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
