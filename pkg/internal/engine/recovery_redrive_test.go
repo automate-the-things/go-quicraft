@@ -346,7 +346,6 @@ func TestRecoveryRedrive_PoolBusyDoesNotStorm(t *testing.T) {
 	}
 }
 
-
 // TestRecoveryRedrive_DeferSnapshotRecoveryCountsNoAttempt pins that a receive
 // handing its recovery to the re-drive (a save held the slot past its retry
 // budget) arms a re-drive without consuming any of the episode's attempts,
