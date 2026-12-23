@@ -490,8 +490,13 @@ func TestSnapshotReceiver_EpochTracker_ConcurrencyLimitSkipsTracking(t *testing.
 		t.Fatalf("expected 0 registrations when at concurrency limit, got %d", tracker.totalReg.Load())
 	}
 
-	// Drain the semaphore.
-	<-sr.sem
+	// Drain the semaphore: the rejected receive must have left the slot
+	// this test holds in place.
+	select {
+	case <-sr.sem:
+	default:
+		t.Fatal("the semaphore slot this test filled is gone after a rejected receive")
+	}
 }
 
 // TestSnapshotReceiver_ShardEpochTrackers_RoutesByShard verifies that with a

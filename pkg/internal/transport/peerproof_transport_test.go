@@ -396,7 +396,11 @@ func TestPeerProof_AcceptLoopNotBlocked(t *testing.T) {
 	t.Cleanup(func() { close(stuckHook.block) })
 
 	go func() { _, _ = stuck.tr.getConnection(a.addr(), "") }()
+	proveDeadline := time.Now().Add(10 * time.Second)
 	for stuckHook.proves.Load() == 0 {
+		if time.Now().After(proveDeadline) {
+			t.Fatal("the stuck peer never began its proof exchange")
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	start := time.Now()
