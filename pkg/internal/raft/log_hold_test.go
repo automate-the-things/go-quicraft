@@ -53,6 +53,16 @@ func newLogHoldRaft(t *testing.T, id uint64, lr LogReader) *raft {
 	return r
 }
 
+// votedForLeader makes r a replica that voted for leader in term: the
+// fixture of a follower that took part in electing the leader whose messages
+// a test sends. The empty-log rule lets such a replica follow that leader at
+// once; without the vote an empty-log replica ignores leader messages for its
+// first two election timeouts.
+func votedForLeader(r *raft, term, leader uint64) {
+	r.term = term
+	r.vote = leader
+}
+
 func logHoldEntries(last, term uint64) []proto.Entry {
 	entries := make([]proto.Entry, 0, last)
 	for i := uint64(1); i <= last; i++ {
