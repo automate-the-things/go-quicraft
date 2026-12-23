@@ -40,6 +40,13 @@ func pooledOn(tr *QUICTransport, target string, conn *quic.Conn) map[streamKey]*
 	return out
 }
 
+// replacement is the connection a concurrent sender pooled in place of C1,
+// with the streams pooled on it at that moment.
+type replacement struct {
+	conn    *quic.Conn
+	streams map[streamKey]*quic.Stream
+}
+
 func pooledConn(tr *QUICTransport, target string) (*quic.Conn, bool) {
 	tr.connMu.RLock()
 	defer tr.connMu.RUnlock()
@@ -50,10 +57,11 @@ func pooledConn(tr *QUICTransport, target string) (*quic.Conn, bool) {
 // replaceUnderWrite installs a one-shot frameWriteHook that, with a write
 // already holding a stream on C1, closes C1 and has a concurrent sender
 // re-dial C2 for the same address and pool a stream on it at the same key.
-// The write then fails on C1. It returns a channel that yields C2.
-func replaceUnderWrite(t *testing.T, tr *QUICTransport, target string, c1 *quic.Conn, shardID uint64, isHeartbeat bool) <-chan *quic.Conn {
+// The write then fails on C1. It returns a channel that yields C2 and the
+// streams pooled on it before the failed write was settled.
+func replaceUnderWrite(t *testing.T, tr *QUICTransport, target string, c1 *quic.Conn, shardID uint64, isHeartbeat bool) <-chan replacement {
 	t.Helper()
-	c2C := make(chan *quic.Conn, 1)
+	c2C := make(chan replacement, 1)
 	var fired atomic.Bool
 	tr.frameWriteHook = func() {
 		if !fired.CompareAndSwap(false, true) {
@@ -63,15 +71,15 @@ func replaceUnderWrite(t *testing.T, tr *QUICTransport, target string, c1 *quic.
 		select {
 		case <-c1.Context().Done():
 		case <-time.After(5 * time.Second):
-			c2C <- nil
+			c2C <- replacement{}
 			return
 		}
 		if _, err := tr.getStream(target, shardID, isHeartbeat, ""); err != nil {
-			c2C <- nil
+			c2C <- replacement{}
 			return
 		}
 		c2, _ := pooledConn(tr, target)
-		c2C <- c2
+		c2C <- replacement{conn: c2, streams: pooledOn(tr, target, c2)}
 	}
 	t.Cleanup(func() { tr.frameWriteHook = nil })
 	return c2C
@@ -79,12 +87,12 @@ func replaceUnderWrite(t *testing.T, tr *QUICTransport, target string, c1 *quic.
 
 // assertReplacementSurvives checks that C2 is pooled, open, and keeps its
 // streams after a write failed on C1, then that a data send arrives over it.
-func assertReplacementSurvives(t *testing.T, t1 *QUICTransport, h2 *testHandler, target string, c1, c2 *quic.Conn) {
+func assertReplacementSurvives(t *testing.T, t1 *QUICTransport, h2 *testHandler, target string, c1 *quic.Conn, r replacement) {
 	t.Helper()
+	c2, streams := r.conn, r.streams
 	if c2 == nil || c2 == c1 {
 		t.Fatalf("no replacement C2 distinct from C1 was pooled (c2=%p c1=%p)", c2, c1)
 	}
-	streams := pooledOn(t1, target, c2)
 	if len(streams) == 0 {
 		t.Fatal("expected a stream pooled on C2 before the failed write was settled")
 	}
@@ -145,7 +153,7 @@ func TestSendFrame_WriteFailureKeepsReplacement(t *testing.T) {
 
 	t1.sendBatch(target, []proto.Message{{Type: proto.Replicate, ShardID: shardID, From: 1, To: 2, Term: 5}})
 
-	var c2 *quic.Conn
+	var c2 replacement
 	select {
 	case c2 = <-c2C:
 	default:
@@ -180,7 +188,7 @@ func TestSendHeartbeatBatch_WriteFailureKeepsReplacement(t *testing.T) {
 	msgs := []proto.Message{{Type: proto.Heartbeat, ShardID: 1, From: 1, To: 2}}
 	t1.sendHeartbeatBatch(target, "", msgs)
 
-	var c2 *quic.Conn
+	var c2 replacement
 	select {
 	case c2 = <-c2C:
 	default:
