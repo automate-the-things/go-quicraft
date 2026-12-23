@@ -13988,6 +13988,105 @@ func (h *Host) resolveRecoveredTerm(lr *logdb.LogReader, shardID, replicaID, ind
 	return 0, ErrRecoveredTermUnknown
 }
 
+// recoverEntryRange returns the replica's first log index and entry count,
+// repairing a stale prefix below the recorded snapshot at snapIndex (0 when
+// none is recorded) and refusing a log compacted past it. See
+// recoverLogReader.
+func (h *Host) recoverEntryRange(shardID, replicaID, snapIndex uint64) (uint64, uint64, error) {
+	firstIndex, entryCount, err := h.logdb.EntryRange(shardID, replicaID)
+	if err != nil {
+		// SELF-HEAL: a stale prefix left below a recorded snapshot.
+		//
+		// A replica whose log floor was never advanced past a snapshot it
+		// recorded holds {1..k} U {N+1..M} — a hole EntryRange correctly reports
+		// as ErrLogGapDetected, which otherwise makes StartShard fail FOREVER:
+		// nothing compacts it (SnapshotEntries has no default) and
+		// RequestCompaction cannot run on an unloaded shard. The way in is a
+		// crash inside ImportSnapshot between recording the snapshot and
+		// advancing the floor — a window that exists by construction — or a
+		// data directory written by a receive path that did not advance the
+		// floor.
+		//
+		// The snapshot subsumes every index at or below it, so removing that
+		// prefix loses nothing and is exactly what the writer should have done.
+		// Repairing here rescues replicas ALREADY wedged in the field, which a
+		// write-path fix alone cannot do.
+		//
+		// Strictly conditional: only when a snapshot is recorded (snapIndex > 0),
+		// only on ErrLogGapDetected. Any other error, or a gap with no snapshot
+		// covering it, still fails closed — a hole with nothing to subsume it is
+		// real data loss and must not be silently papered over.
+		if !errors.Is(err, logdb.ErrLogGapDetected) || snapIndex == 0 {
+			return 0, 0, err
+		}
+		h.logger.Warn("log entry index holed below a recorded snapshot; removing the "+
+			"subsumed prefix to repair recovery",
+			"shard_id", shardID, "replica_id", replicaID, "snapshot_index", snapIndex)
+		if rmErr := h.logdb.RemoveEntriesTo(shardID, replicaID, snapIndex); rmErr != nil {
+			// Report why the REPAIR failed, not the gap that prompted it.
+			// Returning the stale ErrLogGapDetected here would present a storage
+			// failure (a write-gate rejection, a failed fsync, a closed DB) as a
+			// permanent log hole, sending the operator after data corruption that
+			// did not happen while hiding the fault that actually blocked recovery.
+			return 0, 0, rmErr
+		}
+		firstIndex, entryCount, err = h.logdb.EntryRange(shardID, replicaID)
+		if err != nil {
+			return 0, 0, err
+		}
+		h.logger.Info("log entry index repaired",
+			"shard_id", shardID, "replica_id", replicaID,
+			"first_index", firstIndex, "entry_count", entryCount)
+	}
+
+	// Refuse a compaction floor above the recorded snapshot.
+	//
+	// Every entry at or below the floor is gone, and only a snapshot record
+	// at or above the floor stands in for them. Every writer of the floor
+	// records its snapshot first and never compacts past it: a local snapshot
+	// (internal/engine snapshot pool: SaveSnapshot, then compactCoveredLog
+	// at snapshotIndex minus the overhead), a receive (messagehandler: the
+	// record, then RemoveEntriesTo(snapshotIndex)), an import (the record,
+	// then advanceImportLogFloor(index)), the self-heal above
+	// (RemoveEntriesTo(ss.Index)) and a re-encryption (the record, then the
+	// source's floor). A crash between the two writes leaves the floor BELOW
+	// the record. A removed replica takes its floor with it and is refused
+	// before this point (refuseRetiredReplica). So a floor above the record
+	// means the record was lost after the floor was made durable — a WAL
+	// repair that cut the snapshot record while the separate floor file kept
+	// the floor — and starting would run an empty state machine over a log
+	// with no beginning.
+	//
+	// LogDB has no floor reader, but IterateEntries answers ErrCompacted for
+	// any index at or below the floor, so a read of the one index after the
+	// snapshot tells.
+	if err := h.refuseFloorAboveSnapshot(shardID, replicaID, snapIndex); err != nil {
+		return 0, 0, err
+	}
+	return firstIndex, entryCount, nil
+}
+
+// refuseFloorAboveSnapshot fails with an error wrapping
+// logdb.ErrLogGapDetected when the replica's log is compacted past snapIndex,
+// its recorded snapshot index (0 when none is recorded). See recoverLogReader.
+func (h *Host) refuseFloorAboveSnapshot(shardID, replicaID, snapIndex uint64) error {
+	if snapIndex == math.MaxUint64 {
+		return nil
+	}
+	_, _, err := h.logdb.IterateEntries(nil, 0, shardID, replicaID, snapIndex+1, snapIndex+2, 1)
+	switch {
+	case errors.Is(err, logdb.ErrCompacted):
+		return fmt.Errorf("shard %d replica %d: the log is compacted past "+
+			"index %d but no snapshot covers it (recorded snapshot index %d); "+
+			"restore the replica from a backup or an exported snapshot, or "+
+			"replace it with a new replica: %w",
+			shardID, replicaID, snapIndex+1, snapIndex, logdb.ErrLogGapDetected)
+	case err != nil && !errors.Is(err, logdb.ErrUnavailable):
+		return err
+	}
+	return nil
+}
+
 // recoverLogReader initializes a LogReader from persisted LogDB state on
 // restart. It applies the latest snapshot (setting the compaction boundary
 // and membership), restores the hard state, and sets the entry range so
@@ -14017,11 +14116,13 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	// Step 1: Restore snapshot metadata. This sets markerIndex,
 	// markerTerm, and membership on the LogReader.
 	ss, err := h.logdb.GetSnapshot(shardID, replicaID)
-	if err != nil && err != logdb.ErrNoSnapshot {
+	if err != nil && !errors.Is(err, logdb.ErrNoSnapshot) {
 		return false, err
 	}
+	var snapIndex uint64
 	if err == nil && ss.Index > 0 {
 		persisted = true
+		snapIndex = ss.Index
 		// Resolve the snapshot data file path and size so the raft
 		// layer can send InstallSnapshot to followers after recovery.
 		// The LogDB stores the snapshot directory; the data file is
@@ -14082,7 +14183,7 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 
 	// Step 2: Restore hard state (term, vote, commit).
 	state, membership, err := h.logdb.ReadState(shardID, replicaID)
-	if err != nil && err != logdb.ErrNoState {
+	if err != nil && !errors.Is(err, logdb.ErrNoState) {
 		return false, err
 	}
 	if err == nil {
@@ -14105,50 +14206,9 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	// Step 3: Restore the tracked entry range so LogReader knows which
 	// indices are available in LogDB. This is O(1) -- it does not load
 	// entry payloads.
-	firstIndex, entryCount, err := h.logdb.EntryRange(shardID, replicaID)
+	firstIndex, entryCount, err := h.recoverEntryRange(shardID, replicaID, snapIndex)
 	if err != nil {
-		// SELF-HEAL: a stale prefix left below a recorded snapshot.
-		//
-		// A replica whose log floor was never advanced past a snapshot it
-		// recorded holds {1..k} U {N+1..M} — a hole EntryRange correctly reports
-		// as ErrLogGapDetected, which otherwise makes StartShard fail FOREVER:
-		// nothing compacts it (SnapshotEntries has no default) and
-		// RequestCompaction cannot run on an unloaded shard. The way in is a
-		// crash inside ImportSnapshot between recording the snapshot and
-		// advancing the floor — a window that exists by construction — or a
-		// data directory written by a receive path that did not advance the
-		// floor.
-		//
-		// The snapshot subsumes every index at or below it, so removing that
-		// prefix loses nothing and is exactly what the writer should have done.
-		// Repairing here rescues replicas ALREADY wedged in the field, which a
-		// write-path fix alone cannot do.
-		//
-		// Strictly conditional: only when a snapshot is recorded (ss.Index > 0),
-		// only on ErrLogGapDetected. Any other error, or a gap with no snapshot
-		// covering it, still fails closed — a hole with nothing to subsume it is
-		// real data loss and must not be silently papered over.
-		if !errors.Is(err, logdb.ErrLogGapDetected) || ss.Index == 0 {
-			return false, err
-		}
-		h.logger.Warn("log entry index holed below a recorded snapshot; removing the "+
-			"subsumed prefix to repair recovery",
-			"shard_id", shardID, "replica_id", replicaID, "snapshot_index", ss.Index)
-		if rmErr := h.logdb.RemoveEntriesTo(shardID, replicaID, ss.Index); rmErr != nil {
-			// Report why the REPAIR failed, not the gap that prompted it.
-			// Returning the stale ErrLogGapDetected here would present a storage
-			// failure (a write-gate rejection, a failed fsync, a closed DB) as a
-			// permanent log hole, sending the operator after data corruption that
-			// did not happen while hiding the fault that actually blocked recovery.
-			return false, rmErr
-		}
-		firstIndex, entryCount, err = h.logdb.EntryRange(shardID, replicaID)
-		if err != nil {
-			return false, err
-		}
-		h.logger.Info("log entry index repaired",
-			"shard_id", shardID, "replica_id", replicaID,
-			"first_index", firstIndex, "entry_count", entryCount)
+		return false, err
 	}
 	if entryCount > 0 {
 		persisted = true

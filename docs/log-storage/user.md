@@ -294,9 +294,11 @@ Two consequences to plan for:
 - **The cut reaches more than one group.** A WAL shard holds every group with
   the same `shardID % 16`. All of them lose what was above the offset.
 - **A compacted group may need its snapshot back.** If the cut removed the record
-  of the snapshot its log was compacted to, repairing again does not help. Do
-  not start that group on the repaired store: restore it from a backup or an
-  exported snapshot first ([snapshots](../snapshots/user.md)).
+  of the snapshot its log was compacted to, repairing again does not help.
+  `StartShard` then fails with a `*quicraft.HostInitError` that wraps
+  `logdb.ErrLogGapDetected`, and applies nothing. Restore that replica from a
+  backup or an exported snapshot ([snapshots](../snapshots/user.md)), or replace
+  it with a new replica.
 
 ## Test against I/O failures
 

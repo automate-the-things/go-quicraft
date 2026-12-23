@@ -77,7 +77,31 @@ them wrong corrupts data silently instead of failing a test.
 `EntryOverheadBytes + len(Cmd)` against `maxSize`, and `maxSize` 0 means
 unlimited. Iteration stops before the entry that would cross the limit, except
 that one entry is always returned when the result slice is still empty, even if
-it alone exceeds `maxSize`.
+it alone exceeds `maxSize`. A non-empty slice passed in whose `size` has already
+used the budget gets nothing appended, and no error.
+
+**Writes.** A store that writes to disk returns from `SaveState` and
+`SaveSnapshot` only once the write is durable, and a crash may lose an
+`Update`'s state while keeping its entries, never the reverse. `Update.Entries`
+is ascending and without gaps, and a node's log starts at index 1. An `Update`
+whose first entry is already stored overwrites: every stored entry from that
+index on goes, higher ones included. A store may refuse an entry or a
+membership larger than it can hold; waldb does, and the whole batch is refused.
+
+**The compaction floor.** `RemoveEntriesTo(index)` makes `index` the node's
+floor. The floor never goes back, may be set past the last entry (which removes
+every entry), is recorded for a node the store has not seen, and outlives a
+restart of a store on disk. `IterateEntries` with `low` at or below it returns
+`ErrCompacted`; every node's floor starts at 0, so `low` 0 does too. A snapshot
+newer than the log removes no entry: only `RemoveEntriesTo` does.
+
+**Listing nodes.** `ListNodeInfo` returns every node that holds entries, a hard
+state, a snapshot, a bootstrap record or a log hold, in no order, and no node
+`RemoveNodeData` removed. Whether a node known only by its floor is listed
+differs between waldb and memdb.
+
+**Wrapped errors.** A store may wrap the errors below; the host matches them
+with `errors.Is`.
 
 **Retirement.** `RemoveNodeData` removes a node's data and retires its
 `(shardID, replicaID)` for good. `NodeRemoved` reports that from then on, across
@@ -97,7 +121,7 @@ snapshot silently.
 |---|---|
 | `ErrNoState` | no saved hard state for this node |
 | `ErrNoSnapshot` | no saved snapshot |
-| `ErrNoBootstrap` | no saved bootstrap record |
+| `ErrNoBootstrap` | no saved bootstrap record; `GetBootstrap` does not return it, it answers `(Bootstrap{}, false, nil)` |
 | `ErrClosed` | the store is closed |
 | `ErrCompacted` | `low` is at or below the node's compaction floor |
 | `ErrUnavailable` | unknown node, or a range holding no entries |
@@ -283,7 +307,9 @@ was written with. Every field of `RepairTarget` comes from the
 an offset that is not the clean-prefix end (`ErrRepairOffsetMismatch`,
 `*RepairOffsetMismatchError`), and a shard index out of range
 (`ErrRepairShardOutOfRange`). A repair discards data, which is why recovery
-never runs one on its own.
+never runs one on its own. A repair that fails after it has started deleting
+segments still returns, beside the error, a `RepairResult` whose
+`SegmentsDeleted` lists the segments already removed.
 
 ### Re-encrypt a WAL
 
@@ -295,6 +321,11 @@ type SnapshotReencryptFunc func(shardID, replicaID uint64, snap logdb.Snapshot) 
 ```
 
 Copies every node into an empty `dstDir` and returns how many nodes it copied.
+`dstDir` must be absent or empty; this is checked before anything is created
+or changed there, and any other destination is refused with a
+`*ReencryptError` whose `Op` is `"dest-not-empty"`, wrapping `fs.ErrExist`. A
+destination another opener holds is refused as before (`Op` `"open-dest"`,
+wrapping `fsutil.ErrDirLocked`).
 Either barrier may be nil for a plaintext side. `opts` apply to both sides, so
 pass the options the node normally opens its WAL with. This is the supported
 path for a sealing-strategy change; changing it in place across a restart is
