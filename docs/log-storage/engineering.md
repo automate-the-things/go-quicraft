@@ -140,6 +140,13 @@ in [api.md](api.md#optional-interfaces). `waldb.DB` implements
 `AtRestProtectedLogDB` (reporting `AtRestNonDurable`), `LogHoldStore` and
 `LogMemoryReporter`.
 
+- `LogMemoryReporter` feeds admission. The shard limiter adds
+  `LogMemory(shard, replica)` to its unapplied bytes, and the host limiter adds
+  `TotalLogMemory()` to its own, on every limit check: both are atomic loads
+  with no lock, so a check never waits on an `fdatasync`. An entry not yet
+  applied is counted twice, once unapplied and once stored; the limit is
+  conservative by that much. A follower's report to its leader carries the
+  same sum.
 - `MinLiveEpoch` is what keeps the snapshot pool from purging a DEK that a live
   WAL record still needs; purging it would make the next recovery fail with
   `*WALDecryptError`.
