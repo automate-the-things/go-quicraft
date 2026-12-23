@@ -22,14 +22,23 @@
 #     names no failed case, so the seed of the case running then is reported.
 #   - fuzz: mutation fuzzing of the consensus packages (pkg/internal/raft,
 #     session, engine) for a fixed wall-clock time, FUZZ_TIME per target,
-#     through `make fuzz-raft fuzz-session fuzz-engine` (fuzz-pkg). A duration
+#     each target alone through `make fuzz-one`, so one that stops skips no
+#     other; a target that ran less than FUZZ_TIME fails the night. A duration
 #     budget, not ci-fuzz-mutation's execution counts, because the SPEC row
 #     asks for a fixed time. A failing input is printed in the log and
 #     uploaded; committed under the same path it replays as a unit test.
+#     Ten targets at 360s: 60 minutes.
+#   - clusterproof: `make test-clusterproof`, three replica processes with a
+#     random one SIGKILLed and restarted per cycle under concurrent writes,
+#     for 50 cycles on a seed derived from the run, so each night runs a kill
+#     schedule no earlier night did. A failure names its seed and the
+#     CLUSTERPROOF_TIMEOUT and CLUSTERPROOF_ARGS that rerun it; the harness
+#     log is uploaded.
 #
 # A failed night opens or updates the workflow's ONE failure issue through
 # failure-issue.yml, which lists the failed jobs. failure-seeds then comments
-# the night's failing seeds of cluster-sim and fault-linearizability, each
+# the night's failing seeds of cluster-sim, fault-linearizability and
+# clusterproof, each
 # with the command that replays it, on that issue; a green night writes
 # nothing. A schedule only: nothing else starts it.
 # test/buildgates/consensus_nightly_test.go fails unless every suite above is
@@ -50,6 +59,13 @@ env:
   # Must match ci.yml's pin.
   GO_VERSION: "1.27.5"
   GOWORK: "off"
+  # go test's -timeout for clusterproof's 50 cycles: one measured run of
+  # them took about 5.5 minutes, so about 4.5 times that, never under 1200s.
+  # At workflow level so that the clusterproof job runs with it and both its
+  # replay commands (the job's error annotation, failure-seeds' comment)
+  # name it: a replay with the Makefile's 600s default could time out before
+  # the failure it replays.
+  CLUSTERPROOF_TIMEOUT: "1500s"
 
 jobs:
   cluster-sim:
@@ -201,10 +217,13 @@ jobs:
   fuzz:
     name: Mutation fuzzing of the consensus packages
     runs-on: ubuntu-latest
-    # About ten targets at FUZZ_TIME each, plus a build per target.
-    timeout-minutes: 75
+    # Ten targets (4 raft, 4 session, 2 engine) at FUZZ_TIME each make the
+    # 60 minutes of docs/plans/1466.md; 30 more for checkout, setup and a
+    # build per target. A new target needs a new FUZZ_TIME:
+    # TestConsensusNightly_Lengths counts them.
+    timeout-minutes: 90
     env:
-      FUZZ_TIME: "180s"
+      FUZZ_TIME: "360s"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -214,28 +233,65 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
 
-      # fuzz-pkg stops a package at its first failing target, so the failing
-      # input is the last thing its log prints. Each package runs even when
-      # an earlier one failed.
+      # Each target runs alone (make fuzz-one, one log each), so a target
+      # that stops keeps no other target from running. The 60 minutes need
+      # every target for its full FUZZ_TIME: a target that ends before it,
+      # whatever its status, fails the job once every target has run. A
+      # deadline error with no failing input after the full FUZZ_TIME is the
+      # budget ending, not a finding.
       - name: Fuzz each consensus target for FUZZ_TIME
         run: |
           set -u
           mkdir -p fuzz-logs
+          if [[ $FUZZ_TIME =~ ^([0-9]+)s$ ]]; then
+            need=${BASH_REMATCH[1]}
+          elif [[ $FUZZ_TIME =~ ^([0-9]+)m$ ]]; then
+            need=$(( BASH_REMATCH[1] * 60 ))
+          else
+            echo "::error::FUZZ_TIME $FUZZ_TIME is not whole seconds or minutes"
+            exit 1
+          fi
           rc=0
-          for target in fuzz-raft fuzz-session fuzz-engine; do
-            log="fuzz-logs/$target.log"
-            if make "$target" FUZZ_TIME="$FUZZ_TIME" > "$log" 2>&1; then
-              echo "ok $target"
-            elif grep -q 'context deadline exceeded' "$log" && ! grep -q 'Failing input written to' "$log"; then
-              # A duration budget can end on the deadline itself with no
-              # failing input written: no crasher, so not a finding.
-              echo "::warning::$target ended on its FUZZ_TIME deadline with no failing input (not a finding); its later targets did not run"
-            else
-              tail -n 80 "$log"
-              echo "::error::$target failed; its failing input is printed below and uploaded"
+          full=0
+          short=""
+          for pkg in ./pkg/internal/raft ./pkg/internal/session ./pkg/internal/engine; do
+            if ! targets=$(make -s --no-print-directory fuzz-list FUZZ_PKG="$pkg"); then
+              echo "::error::the fuzz targets of $pkg could not be listed"
               rc=1
+              continue
             fi
+            for target in $targets; do
+              log="fuzz-logs/${pkg##*/}-$target.log"
+              start=$(date +%s)
+              status=0
+              make fuzz-one FUZZ_PKG="$pkg" FUZZ_TARGET="$target" FUZZ_TIME="$FUZZ_TIME" > "$log" 2>&1 || status=$?
+              took=$(( $(date +%s) - start ))
+              if [ "$status" -ne 0 ] && grep -q 'Failing input written to' "$log"; then
+                tail -n 80 "$log"
+                echo "::error::$pkg $target failed; its failing input is printed below and uploaded"
+              elif [ "$took" -lt "$need" ]; then
+                tail -n 40 "$log"
+                echo "::error::$pkg $target ended after ${took}s (status $status), before its FUZZ_TIME $FUZZ_TIME: the required fuzzing is incomplete; the other targets still run"
+              elif [ "$status" -eq 0 ]; then
+                echo "ok $pkg $target (${took}s)"
+                full=$(( full + 1 ))
+                continue
+              elif grep -q 'context deadline exceeded' "$log"; then
+                echo "::warning::$pkg $target ended on its FUZZ_TIME deadline after ${took}s with no failing input (not a finding)"
+                full=$(( full + 1 ))
+                continue
+              else
+                tail -n 80 "$log"
+                echo "::error::$pkg $target failed (status $status)"
+              fi
+              short="$short $pkg:$target"
+              rc=1
+            done
           done
+          echo "Fuzzing: $full targets ran their full FUZZ_TIME $FUZZ_TIME" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -n "$short" ]; then
+            echo "Failed or incomplete targets:$short" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
           # Go writes a failing input to <pkg dir>/testdata/fuzz/<Target>/.
           git ls-files --others --exclude-standard -- '*/testdata/fuzz/*' > "$RUNNER_TEMP/fuzz-new.txt"
           while IFS= read -r f; do
@@ -254,11 +310,59 @@ jobs:
             fuzz-logs/
           retention-days: 30
 
+  clusterproof:
+    name: Clusterproof harness, 50 cycles (make test-clusterproof)
+    runs-on: ubuntu-latest
+    # CLUSTERPROOF_TIMEOUT plus the build, so the harness's own timeout
+    # fails the test, naming its seed, before the job is cut.
+    timeout-minutes: 40
+    # The seed of a failed run, digits.
+    outputs:
+      seeds: ${{ steps.run.outputs.seeds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: make test-clusterproof, 50 cycles on the night's seed
+        id: run
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -uo pipefail
+          log="$RUNNER_TEMP/clusterproof.log"
+          # Never 0, which would pick a seed from the clock; a rerun of the
+          # night gets a seed of its own.
+          seed=$(( RUN_ID * 100 + RUN_ATTEMPT ))
+          echo "==> clusterproof seed $seed"
+          rc=0
+          make test-clusterproof CLUSTERPROOF_TIMEOUT="$CLUSTERPROOF_TIMEOUT" CLUSTERPROOF_ARGS="-clusterproof.cycles=50 -clusterproof.seed=$seed" 2>&1 | tee "$log" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::clusterproof failed at seed $seed: rerun with make test-clusterproof CLUSTERPROOF_TIMEOUT=$CLUSTERPROOF_TIMEOUT CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=$seed'"
+            echo "Failing seed: $seed" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "seeds=$seed" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
+
+      - name: Upload the harness log
+        if: ${{ !cancelled() && steps.run.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: consensus-clusterproof-log
+          path: ${{ runner.temp }}/clusterproof.log
+          if-no-files-found: ignore
+          retention-days: 30
+
   # The workflow's ONE failure issue (failure-issue.yml v1.2): opened or
   # updated by a failed night, closed by a green one.
   failure-issue:
     name: Failure issue
-    needs: [cluster-sim, netfault, fault-linearizability, fuzz]
+    needs: [cluster-sim, netfault, fault-linearizability, fuzz, clusterproof]
     if: ${{ always() && github.server_url == 'https://github.com' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' }}
     permissions:
       issues: write
@@ -273,8 +377,8 @@ jobs:
   # name) before it is written.
   failure-seeds:
     name: Failing seeds on the failure issue
-    needs: [cluster-sim, fault-linearizability, failure-issue]
-    if: ${{ always() && github.server_url == 'https://github.com' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' && (needs.cluster-sim.outputs.seeds != '' || needs.fault-linearizability.outputs.seeds != '') }}
+    needs: [cluster-sim, fault-linearizability, clusterproof, failure-issue]
+    if: ${{ always() && github.server_url == 'https://github.com' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' && (needs.cluster-sim.outputs.seeds != '' || needs.fault-linearizability.outputs.seeds != '' || needs.clusterproof.outputs.seeds != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -287,6 +391,7 @@ jobs:
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       SIM_SEEDS: ${{ needs.cluster-sim.outputs.seeds }}
       FAULT_SEEDS: ${{ needs.fault-linearizability.outputs.seeds }}
+      CLUSTERPROOF_SEEDS: ${{ needs.clusterproof.outputs.seeds }}
     steps:
       - name: Comment the failing seeds on the failure issue
         run: |
@@ -308,6 +413,13 @@ jobs:
               lines+="- \`fault-linearizability\` \`$name\` seed $s: \`QUICRAFT_FAULT_SEED=$s go test -race -count=1 -tags='integration quicraft_netfault' -run '^$name\$' ./test/integration/linearizability/\`"$'\n'
             else
               echo "::warning::a fault-linearizability seed is not <test>=<digits>; skipped"
+            fi
+          done
+          for s in $CLUSTERPROOF_SEEDS; do
+            if [[ $s =~ ^[0-9]+$ ]]; then
+              lines+="- \`clusterproof\` seed $s: \`make test-clusterproof CLUSTERPROOF_TIMEOUT=$CLUSTERPROOF_TIMEOUT CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=$s'\`"$'\n'
+            else
+              echo "::warning::a clusterproof seed is not digits; skipped"
             fi
           done
           if [ -z "$lines" ]; then

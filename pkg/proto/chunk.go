@@ -60,7 +60,8 @@ type SnapshotChunk struct {
 	// DeploymentID identifies the deployment.
 	DeploymentID uint64
 	// BinVer is the transport wire format version. Senders stamp
-	// WireVersion; receivers require exact equality (see UnmarshalFrom).
+	// WireVersion; receivers accept only a version in their WireWindow (see
+	// UnmarshalFrom).
 	BinVer uint64
 	// Epoch is the barrier encryption epoch used when the snapshot was
 	// saved. Zero indicates no encryption (plaintext snapshot). The

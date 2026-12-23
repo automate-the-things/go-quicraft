@@ -124,7 +124,7 @@ v1.0.0 is tagged only on the owner's word, and only when all of this holds too:
 
 - go-enclave is at a public release, because its types are part of this
   library's public API (memory-enclave, #427). Not met: `go.mod` requires
-  v0.13.0-alpha.
+  v0.13.6-alpha.
 - go-trusted-platform is dev complete, every seam row its SPEC names on
   go-quicraft is shipped, and every library below it has a stable, complete
   API. Not met: it is decided outside this repository.
