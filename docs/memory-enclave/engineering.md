@@ -32,7 +32,7 @@ Sealed.IsAlive() bool
 Sealed.Destroy() error                  // WIPES the ciphertext; always nil today
 
 // Budgeted allocation (pkg/crypto/shamir's ...With entry points): the Allocator interface
-Allocator.New(data []byte) (ByteAccess, error)  // moves data in; wipes data on every path
+Allocator.New(data []byte) (ByteAccess, error)  // moves data in; wipes data on every path but ErrSourceReadOnly
 Allocator.NewSized(n int) (ByteAccess, error)   // writable; fill in place
 
 // Utility
@@ -91,8 +91,12 @@ passes is valid for the callback alone.
   plaintext resident for the life of the process and holds a whole page of
   `RLIMIT_MEMLOCK`, which makes later locks fail with `ErrLockedMemoryUnavailable`.
 - **Constructors consume their input.** `NewSealed(data)` and
-  `NewMemory(data)` wipe `data` on every return path, failures included.
-  Two named exceptions: `NewMemoryCopy` leaves its source alone, and
+  `NewMemory(data)` wipe `data` on every return path, failures included,
+  except one: a `data` this process cannot write (a frozen enclave's view
+  inside its `WithBytes`) is refused with `ErrSealSourceReadOnly` or
+  `ErrSourceReadOnly` before anything is touched and left as it was, because
+  wiping it would fault. A wrapper must not report that refusal as an error
+  whose contract says the source is wiped. Two named exceptions: `NewMemoryCopy` leaves its source alone, and
   `newSoftwareStrategy` copies before sealing because its public constructors take
   a passphrase the caller may still be using.
 - **`Destroy` erases, on both types.** A destroyed `Sealed` has its
