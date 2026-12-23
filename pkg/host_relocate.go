@@ -233,6 +233,15 @@ func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (Reloc
 		return RelocateResult{}, ErrImportInProgress
 	}
 	defer releaseImportLock()
+	// The arguments and the records are checked first, under the import lock
+	// alone: a refusal or an "Unchanged" answer writes nothing, so it does
+	// not wait for an epoch purge of another shard (plan 1706, R3).
+	if err := h.checkRelocateArguments(shardID, replicaID, dataDir); err != nil {
+		return RelocateResult{}, err
+	}
+	if _, result, done, err := h.planRelocate(shardID, replicaID, dataDir); err != nil || done {
+		return result, err
+	}
 	// An epoch purge in progress may have captured this replica at its old
 	// directory; it ends before the record moves, and no purge starts until
 	// the call returns, when a scan reads the new path from the LogDB. The
@@ -249,9 +258,8 @@ func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (Reloc
 		}
 		defer release()
 	}
-	if err := h.checkRelocateArguments(shardID, replicaID, dataDir); err != nil {
-		return RelocateResult{}, err
-	}
+	// The plan is read again under the purge lock, and only that plan is
+	// applied.
 	p, result, done, err := h.planRelocate(shardID, replicaID, dataDir)
 	if err != nil || done {
 		return result, err

@@ -1529,6 +1529,54 @@ func TestRelocate_HeldPurgeLockEndsAtClose(t *testing.T) {
 	}
 }
 
+// TestRelocate_RefusalAndUnchangedDoNotWaitForPurgeLock (plan 1706, R3): a
+// call that is refused or answers "Unchanged" writes nothing, so it returns
+// while another purge holds the engine's purge lock instead of waiting for it.
+func TestRelocate_RefusalAndUnchangedDoNotWaitForPurgeLock(t *testing.T) {
+	root, d := newRelocateDirs(t)
+	dirA := filepath.Join(root, "a")
+	seedRelocateReplica(t, d, dirA, true)
+	h := newRelocateHost(t, d)
+	defer mustCloseHost(t, h)
+
+	release := holdPurgeLock(t, h)
+	defer release()
+	for _, tc := range []struct {
+		name    string
+		dataDir string
+		refused bool
+	}{
+		{"Refused", "relative/dir", true},
+		{"Unchanged", dirA, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			type answer struct {
+				res RelocateResult
+				err error
+			}
+			done := make(chan answer, 1)
+			go func() {
+				res, err := h.RelocateReplica(relocateShard, relocateReplica, tc.dataDir)
+				done <- answer{res, err}
+			}()
+			select {
+			case a := <-done:
+				if tc.refused {
+					if !errors.Is(a.err, ErrInvalidOperation) {
+						t.Fatalf("RelocateReplica(%q) = %+v, %v; want ErrInvalidOperation", tc.dataDir, a.res, a.err)
+					}
+					return
+				}
+				if a.err != nil || a.res.Changed {
+					t.Fatalf("RelocateReplica(%q) = %+v, %v; want unchanged", tc.dataDir, a.res, a.err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("RelocateReplica(%q) waited for the purge lock another purge holds", tc.dataDir)
+			}
+		})
+	}
+}
+
 // TestRelocate_RunningShardRefused: a loaded replica is refused.
 func TestRelocate_RunningShardRefused(t *testing.T) {
 	_, d := newRelocateDirs(t)
