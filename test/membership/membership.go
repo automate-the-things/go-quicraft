@@ -437,7 +437,7 @@ func confirmSuccess(
 	readMembership func(context.Context) (*quicraft.Membership, error),
 	confirm Confirm,
 ) error {
-	lastErr := error(quicraft.ErrTimeout)
+	lastErr := quicraft.ErrTimeout
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), attemptBudget(deadline))
 		m, err := readMembership(ctx)
