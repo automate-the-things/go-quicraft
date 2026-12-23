@@ -428,7 +428,7 @@ func TestDecodesPrevious(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Decode([]byte("new")); err != nil {
+	if _, err := Decode(b); err != nil {
 		t.Fatal(err)
 	}
 	checkOld(t, b)
@@ -618,7 +618,7 @@ func TestDecodesPrevious(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Decode([]byte("new")); err != nil {
+	if _, err := Decode(b); err != nil {
 		t.Fatal(err)
 	}
 	h := extharness.H{}
@@ -644,7 +644,7 @@ func TestDecodesPrevious(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Decode([]byte("new")); err != nil {
+	if _, err := Decode(b); err != nil {
 		t.Fatal(err)
 	}
 	checkOld(t, b)
@@ -1332,6 +1332,212 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 			}
 			if !strings.Contains(string(out), "changed in place") {
 				t.Errorf("gate does not report the in-place change:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestDiskFormatGate_NamesLayoutsWithoutBaselineFixture checks that a tracked
+// layout whose fixture the tag lacks is never passed over in silence: when the
+// tag already declares a discriminator of the layout, the tag wrote it and the
+// gate compares the discriminator's value; otherwise it names the layout as
+// new since the tag.
+func TestDiskFormatGate_NamesLayoutsWithoutBaselineFixture(t *testing.T) {
+	const (
+		recordState = "pkg/logdb/waldb/testdata/golden/record-state.bin"
+		hostID      = "pkg/testdata/golden/host-identity.bin"
+		movedState  = "package waldb\n\nconst (\n\tpayloadTypeState byte = 0x0e\n\tpayloadTypeEntries byte = 0x0b\n)\n"
+	)
+	t.Run("layout the tag wrote is compared by its discriminator", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.commit("no layout change")
+		out, err := r.gate("1.0.0-rc.3")
+		if err != nil {
+			t.Fatalf("gate failed on an unchanged tree: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, recordState+" has no fixture at "+diskGateBaseline) || !strings.Contains(out, "payloadTypeState n:13 unchanged") {
+			t.Errorf("gate does not name %s and the discriminator it compared:\n%s", recordState, out)
+		}
+	})
+	t.Run("layout new since the tag is named", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.commit("no layout change")
+		out, err := r.gate("1.0.0-rc.3")
+		if err != nil {
+			t.Fatalf("gate failed on an unchanged tree: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, hostID+" has no fixture at "+diskGateBaseline+"; its layout is new since "+diskGateBaseline) {
+			t.Errorf("gate does not name %s as new since %s:\n%s", hostID, diskGateBaseline, out)
+		}
+	})
+	t.Run("moved discriminator of a layout the tag wrote without a fixture fails", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.write(diskGateDiscriminator, movedState)
+		r.commit("move the state payload type")
+		out, err := r.gate("1.0.0-rc.3")
+		if err == nil {
+			t.Fatalf("gate passed a moved discriminator of a layout %s wrote and no fixture pins:\n%s", diskGateBaseline, out)
+		}
+		if !strings.Contains(out, recordState) || !strings.Contains(out, "payloadTypeState n:13 -> n:14") {
+			t.Errorf("failure does not name %s and its moved discriminator:\n%s", recordState, out)
+		}
+	})
+	t.Run("moved discriminator since a tag before rc.2 is reported and passes", func(t *testing.T) {
+		r := newDiskGateRepo(t)
+		r.git("-c", "tag.gpgsign=false", "tag", "v1.0.0-rc.1", diskGateBaseline)
+		r.write(diskGateDiscriminator, movedState)
+		r.commit("move the state payload type")
+		out, err := r.gateAt("v1.0.0-rc.1", "1.0.0-rc.2")
+		if err != nil {
+			t.Fatalf("gate refused a moved discriminator since v1.0.0-rc.1: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, recordState) || !strings.Contains(out, "payloadTypeState n:13 -> n:14") {
+			t.Errorf("gate does not report %s and its moved discriminator:\n%s", recordState, out)
+		}
+		if !strings.Contains(out, hostID+" has no fixture at v1.0.0-rc.1; its layout is new since v1.0.0-rc.1") {
+			t.Errorf("gate does not name %s as new since v1.0.0-rc.1:\n%s", hostID, out)
+		}
+	})
+}
+
+// The kept bytes must reach the production reader: the cases below name the
+// kept file and call a reader, but only some feed what they read to it.
+const (
+	// unrelatedDecodeReadsKept reads the kept file and decodes other bytes.
+	unrelatedDecodeReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil || len(b) == 0 {
+		t.Fatal(err)
+	}
+	got, err := Decode([]byte("old bytes\x00\x01"))
+	if err != nil || got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q, %v", got, err)
+	}
+}
+`
+	// otherPackageDecodeReadsKept feeds the kept bytes to a function of
+	// another package that shares the production reader's name.
+	otherPackageDecodeReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+
+	"example.invalid/diskgate/pkg/proto/extcodec"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := extcodec.Decode(b)
+	if err != nil || got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q, %v", got, err)
+	}
+}
+`
+	extCodec = `package extcodec
+
+func Decode(b []byte) (string, error) { return string(b), nil }
+`
+	// localFlowReadsKept reaches the reader through local variables: the
+	// path, the bytes read from it and a slice of them.
+	localFlowReadsKept = `package proto
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	const name = "entry.` + diskGateBaseline + `.bin"
+	p := filepath.Join("testdata", "golden", name)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data []byte
+	data = b[:]
+	got, err := Decode(data)
+	if err != nil || got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q, %v", got, err)
+	}
+}
+`
+	// methodCodec adds a production reader method.
+	methodCodec = diskGateCodec + `
+type Reader struct{}
+
+func (Reader) Read(b []byte) (string, error) { return Decode(b) }
+`
+	// methodReadsKept feeds the kept bytes to the production method.
+	methodReadsKept = `package proto
+
+import (
+	"os"
+	"testing"
+)
+
+func TestDecodesPrevious(t *testing.T) {
+	b, err := os.ReadFile("testdata/golden/entry.` + diskGateBaseline + `.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Reader{}
+	got, err := r.Read(b)
+	if err != nil || got != "old bytes\x00\x01" {
+		t.Fatalf("decoded %q, %v", got, err)
+	}
+}
+`
+)
+
+// TestDiskFormatGate_KeptBytesReachTheReader checks that a compatibility
+// test counts only when the bytes it reads from the kept file, directly or
+// through local variables, are an argument of the package's own reader: a
+// test that reads the kept file and decodes other bytes, or feeds them to
+// another package's function of the reader's name, is refused.
+func TestDiskFormatGate_KeptBytesReachTheReader(t *testing.T) {
+	const version = "1.0.0-rc.3"
+	for _, tc := range []struct {
+		name     string
+		files    map[string]string
+		test     string
+		wantPass bool
+	}{
+		{"kept bytes read, other bytes decoded, is refused", nil, unrelatedDecodeReadsKept, false},
+		{"kept bytes fed to another package's function of the reader's name is refused",
+			map[string]string{"pkg/proto/extcodec/extcodec.go": extCodec}, otherPackageDecodeReadsKept, false},
+		{"kept bytes reaching the reader through local variables pass", nil, localFlowReadsKept, true},
+		{"kept bytes fed to a production method of a local value pass",
+			map[string]string{"pkg/proto/codec.go": methodCodec}, methodReadsKept, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newDiskGateRepo(t)
+			for rel, content := range tc.files {
+				r.write(rel, content)
+			}
+			r.change(true, tc.test)
+			out, err := r.gate(version)
+			if tc.wantPass && err != nil {
+				t.Fatalf("gate failed, want pass: %v\n%s", err, out)
+			}
+			if !tc.wantPass {
+				if err == nil {
+					t.Fatalf("gate passed, want refusal:\n%s", out)
+				}
+				if want := "no test in pkg/proto names " + diskGateKept; !strings.Contains(out, want) {
+					t.Errorf("failure is not the gate's refusal %q:\n%s", want, out)
+				}
 			}
 		})
 	}

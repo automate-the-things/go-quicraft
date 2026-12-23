@@ -15,6 +15,7 @@
 package buildgates
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -41,21 +42,46 @@ var consensusSuites = []consensusSuite{
 	{name: "the simulated cluster on more seeds than the pull-request run", markers: []string{"TestClusterSim_Replay", "-sim.seed="}},
 	{name: "make ci-netfault", markers: []string{"make ci-netfault"}},
 	{name: "make ci-fault-linearizability", markers: []string{"make ci-fault-linearizability"}},
+	fuzzSuite,
 }
 
+// fuzzSuite is the mutation fuzzing of the SPEC row consensus-fault-evidence:
+// the consensus packages' fuzz targets, each for FUZZ_TIME of wall clock,
+// through the Makefile's fuzz-pkg targets.
+var fuzzSuite = consensusSuite{
+	name:    "mutation fuzzing of the consensus packages",
+	markers: []string{"make", "fuzz-raft", "fuzz-session", "fuzz-engine", "FUZZ_TIME="},
+}
+
+// replaySuite is the suite whose seeds are replayed one at a time.
+var replaySuite = consensusSuites[1]
+
+// seedsJob comments a failed night's seeds and their replay commands on the
+// open failure issue, after failure-issue has opened or updated it.
+const seedsJob = "failure-seeds"
+
+// seededJobs are the jobs whose failing seeds reach the failure issue, each
+// through its job output "seeds".
+var seededJobs = []string{"cluster-sim", "fault-linearizability"}
+
 type nightlyStep struct {
-	Name string `yaml:"name"`
-	Uses string `yaml:"uses"`
-	Run  string `yaml:"run"`
+	Name string            `yaml:"name"`
+	Uses string            `yaml:"uses"`
+	Run  string            `yaml:"run"`
+	With map[string]string `yaml:"with"`
+	Env  map[string]string `yaml:"env"`
 }
 
 type nightlyJob struct {
-	Needs          yaml.Node     `yaml:"needs"`
-	If             string        `yaml:"if"`
-	Uses           string        `yaml:"uses"`
-	RunsOn         string        `yaml:"runs-on"`
-	TimeoutMinutes int           `yaml:"timeout-minutes"`
-	Steps          []nightlyStep `yaml:"steps"`
+	Needs          yaml.Node         `yaml:"needs"`
+	If             string            `yaml:"if"`
+	Uses           string            `yaml:"uses"`
+	RunsOn         string            `yaml:"runs-on"`
+	TimeoutMinutes int               `yaml:"timeout-minutes"`
+	Steps          []nightlyStep     `yaml:"steps"`
+	Permissions    map[string]string `yaml:"permissions"`
+	Outputs        map[string]string `yaml:"outputs"`
+	Env            map[string]string `yaml:"env"`
 }
 
 type nightlyWorkflow struct {
@@ -148,7 +174,9 @@ func consensusNightlyProblems(wf *nightlyWorkflow) []string {
 		if name == "failure-issue" {
 			continue
 		}
-		others = append(others, name)
+		if !slices.Contains(needsOf(j), "failure-issue") {
+			others = append(others, name)
+		}
 		if j.TimeoutMinutes <= 0 {
 			problems = append(problems, "job "+name+" has no timeout-minutes")
 		}
@@ -159,15 +187,7 @@ func consensusNightlyProblems(wf *nightlyWorkflow) []string {
 	if !hasFailureIssue {
 		problems = append(problems, "no failure-issue job: a failed night would be silent")
 	} else {
-		var needs []string
-		switch failureIssue.Needs.Kind {
-		case yaml.SequenceNode:
-			for _, n := range failureIssue.Needs.Content {
-				needs = append(needs, n.Value)
-			}
-		case yaml.ScalarNode:
-			needs = []string{failureIssue.Needs.Value}
-		}
+		needs := needsOf(failureIssue)
 		for _, o := range others {
 			if !slices.Contains(needs, o) {
 				problems = append(problems, "failure-issue does not need job "+o)
@@ -180,8 +200,123 @@ func consensusNightlyProblems(wf *nightlyWorkflow) []string {
 			problems = append(problems, "failure-issue does not run with always()")
 		}
 	}
+	problems = append(problems, evidenceProblems(wf)...)
 	slices.Sort(problems)
 	return problems
+}
+
+// needsOf returns the jobs a job needs.
+func needsOf(j nightlyJob) []string {
+	switch j.Needs.Kind {
+	case yaml.SequenceNode:
+		var needs []string
+		for _, n := range j.Needs.Content {
+			needs = append(needs, n.Value)
+		}
+		return needs
+	case yaml.ScalarNode:
+		return []string{j.Needs.Value}
+	}
+	return nil
+}
+
+// evidenceProblems lists what keeps a failed night from leaving its evidence:
+// a fuzz job that keeps no failing input, a seed replay with no bound or not
+// named before it runs, and failing seeds that never reach the failure issue.
+// Only failure-issue and the seeds job may write anything.
+func evidenceProblems(wf *nightlyWorkflow) []string {
+	var problems []string
+	for name, j := range wf.Jobs {
+		fuzzes, uploads := false, false
+		for _, st := range j.Steps {
+			if runsMarkers(st.Run, fuzzSuite.markers) {
+				fuzzes = true
+			}
+			if strings.HasPrefix(st.Uses, "actions/upload-artifact@") && strings.Contains(st.With["path"], "testdata/fuzz") {
+				uploads = true
+			}
+			// The seeds job names the replay command in its comment and
+			// replays nothing.
+			if name != seedsJob && runsMarkers(st.Run, replaySuite.markers) {
+				for _, p := range replayBoundProblems(st.Run) {
+					problems = append(problems, "job "+name+": "+p)
+				}
+			}
+		}
+		if fuzzes && !uploads {
+			problems = append(problems, "job "+name+" fuzzes but uploads no failing input (testdata/fuzz)")
+		}
+		for k, v := range j.Permissions {
+			if strings.Contains(v, "write") && name != "failure-issue" && name != seedsJob {
+				problems = append(problems, "job "+name+" grants "+k+": "+v)
+			}
+		}
+	}
+
+	sj, ok := wf.Jobs[seedsJob]
+	if !ok {
+		return append(problems, "no "+seedsJob+" job: the failure issue never names a failing seed")
+	}
+	needs := needsOf(sj)
+	for _, n := range append([]string{"failure-issue"}, seededJobs...) {
+		if !slices.Contains(needs, n) {
+			problems = append(problems, seedsJob+" does not need job "+n)
+		}
+	}
+	if !strings.Contains(sj.If, "always()") {
+		problems = append(problems, seedsJob+" does not run with always()")
+	}
+	if sj.Permissions["issues"] != "write" {
+		problems = append(problems, seedsJob+" does not grant issues: write")
+	}
+	env := maps.Clone(sj.Env)
+	for _, st := range sj.Steps {
+		if strings.Contains(st.Run, "${{") {
+			problems = append(problems, seedsJob+" interpolates an expression into its script; pass it through env")
+		}
+		maps.Copy(env, st.Env)
+	}
+	for _, n := range seededJobs {
+		if wf.Jobs[n].Outputs["seeds"] == "" {
+			problems = append(problems, "job "+n+" has no seeds output")
+		}
+		ref := "needs." + n + ".outputs.seeds"
+		if !slices.ContainsFunc(slices.Collect(maps.Values(env)), func(v string) bool { return strings.Contains(v, ref) }) {
+			problems = append(problems, seedsJob+" does not take "+ref+" through env")
+		}
+	}
+	return problems
+}
+
+// replayBoundProblems lists what keeps a seed-replay script from bounding
+// each seed: the seed is printed before it runs, and its run line passes
+// -test.timeout= and runs under timeout(1), whose larger limit kills a seed
+// that hangs past the test binary's own timeout.
+func replayBoundProblems(run string) []string {
+	named := false
+	for _, l := range strings.Split(run, "\n") {
+		if isMessageLine(l) {
+			if strings.Contains(l, "$seed") {
+				named = true
+			}
+			continue
+		}
+		if !strings.Contains(l, replaySuite.markers[0]) {
+			continue
+		}
+		var problems []string
+		if !named {
+			problems = append(problems, "the seed replay does not print its seed before it runs")
+		}
+		if !strings.Contains(l, "-test.timeout=") {
+			problems = append(problems, "the seed replay passes no -test.timeout")
+		}
+		if !strings.Contains(l, "timeout ") || strings.Index(l, "timeout ") > strings.Index(l, "\"$bin\"") {
+			problems = append(problems, "the seed replay does not run under timeout")
+		}
+		return problems
+	}
+	return []string{"no line runs the seed replay"}
 }
 
 func readConsensusNightly(t *testing.T) *nightlyWorkflow {
@@ -310,5 +445,92 @@ jobs:
 	}
 	if strings.Contains(got, "no step runs the simulated cluster tests ") {
 		t.Errorf("the pull-request seed step was not recognised; got:\n%s", got)
+	}
+}
+
+// TestConsensusNightly_EvidenceProblemsFire: each evidence check fires on
+// the real workflow with that evidence taken out.
+func TestConsensusNightly_EvidenceProblemsFire(t *testing.T) {
+	for _, c := range []struct {
+		want   string
+		mutate func(wf *nightlyWorkflow)
+	}{
+		{"fuzzes but uploads no failing input", func(wf *nightlyWorkflow) {
+			for name, j := range wf.Jobs {
+				j.Steps = slices.DeleteFunc(j.Steps, func(st nightlyStep) bool {
+					return strings.HasPrefix(st.Uses, "actions/upload-artifact@")
+				})
+				wf.Jobs[name] = j
+			}
+		}},
+		{"passes no -test.timeout", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, "-test.timeout=", "-test.v=")
+		}},
+		{"does not run under timeout", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, "timeout --kill-after=", "nice --adjustment=")
+		}},
+		{"does not print its seed before it runs", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, "echo \"==> seed $seed\"", ":")
+		}},
+		{"no " + seedsJob + " job", func(wf *nightlyWorkflow) { delete(wf.Jobs, seedsJob) }},
+		{seedsJob + " does not need job failure-issue", func(wf *nightlyWorkflow) {
+			j := wf.Jobs[seedsJob]
+			j.Needs = yaml.Node{Kind: yaml.SequenceNode, Content: []*yaml.Node{{Kind: yaml.ScalarNode, Value: "cluster-sim"}}}
+			wf.Jobs[seedsJob] = j
+		}},
+		{seedsJob + " interpolates an expression", func(wf *nightlyWorkflow) {
+			j := wf.Jobs[seedsJob]
+			j.Steps[0].Run += "\necho ${{ needs.cluster-sim.outputs.seeds }}"
+			wf.Jobs[seedsJob] = j
+		}},
+		{"job cluster-sim has no seeds output", func(wf *nightlyWorkflow) {
+			j := wf.Jobs["cluster-sim"]
+			delete(j.Outputs, "seeds")
+			wf.Jobs["cluster-sim"] = j
+		}},
+		{"does not take needs.fault-linearizability.outputs.seeds through env", func(wf *nightlyWorkflow) {
+			j := wf.Jobs[seedsJob]
+			for k, v := range j.Env {
+				if strings.Contains(v, "needs.fault-linearizability.outputs.seeds") {
+					delete(j.Env, k)
+				}
+			}
+			for i := range j.Steps {
+				for k, v := range j.Steps[i].Env {
+					if strings.Contains(v, "needs.fault-linearizability.outputs.seeds") {
+						delete(j.Steps[i].Env, k)
+					}
+				}
+			}
+			wf.Jobs[seedsJob] = j
+		}},
+		{"job cluster-sim grants issues: write", func(wf *nightlyWorkflow) {
+			j := wf.Jobs["cluster-sim"]
+			j.Permissions = map[string]string{"issues": "write"}
+			wf.Jobs["cluster-sim"] = j
+		}},
+	} {
+		t.Run(c.want, func(t *testing.T) {
+			wf := readConsensusNightly(t)
+			if got := consensusNightlyProblems(wf); len(got) != 0 {
+				t.Fatalf("the real workflow already has problems: %v", got)
+			}
+			c.mutate(wf)
+			got := strings.Join(consensusNightlyProblems(wf), "\n")
+			if !strings.Contains(got, c.want) {
+				t.Errorf("problems lack %q; got:\n%s", c.want, got)
+			}
+		})
+	}
+}
+
+// replaceInRuns replaces old with new in every step's run script, failing
+// nothing: a case whose text is absent then finds its problem missing.
+func replaceInRuns(wf *nightlyWorkflow, old, new string) {
+	for name, j := range wf.Jobs {
+		for i := range j.Steps {
+			j.Steps[i].Run = strings.ReplaceAll(j.Steps[i].Run, old, new)
+		}
+		wf.Jobs[name] = j
 	}
 }
