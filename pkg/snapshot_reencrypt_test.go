@@ -853,7 +853,7 @@ func TestReencryptSnapshotFile_ConcurrentDestinationIsExclusive(t *testing.T) {
 	select {
 	case <-aAtRename:
 	case <-doneA:
-		t.Fatalf("first call ended before publishing snapshot.dat: %v", errA)
+		t.Fatalf("first call ended without signalling its rename of snapshot.dat: %v", errA)
 	case <-time.After(10 * time.Second):
 		t.Fatal("first call did not reach the rename of snapshot.dat")
 	}
