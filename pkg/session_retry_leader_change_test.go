@@ -142,26 +142,39 @@ func (c *sessionRetryCluster) leaderNow() int {
 
 // transfer moves leadership from the replica at index from to another one and
 // returns the new leader's index.
+// transfer moves leadership off the replica at index from and returns the
+// new leader's index. It asks from to hand leadership to the next replica;
+// an election that takes leadership off from on its own (under load, after
+// a missed heartbeat) does the same job, so any leader other than from is
+// accepted rather than waiting on a transfer from a replica that no longer
+// leads.
 func (c *sessionRetryCluster) transfer(from int) int {
 	c.t.Helper()
 	to := (from + 1) % len(c.nodes)
+	moved := func() bool {
+		if cur := c.leaderNow(); cur >= 0 && cur != from {
+			to = cur
+			return true
+		}
+		return false
+	}
 	if !waitUntil(20*time.Second, func() bool {
+		if moved() {
+			return true
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		_ = c.nodes[from].host.RequestLeaderTransfer(ctx, retryShard, uint64(to+1))
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
-			if info, err := c.nodes[to].host.ShardInfo(retryShard); err == nil && info.IsLeader {
+			if moved() {
 				return true
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
 		return false
 	}) {
-		c.t.Fatalf("leadership never moved from replica %d to replica %d", from+1, to+1)
-	}
-	if got := c.leader(); got != to {
-		c.t.Fatalf("leader after transfer = replica %d, want replica %d", got+1, to+1)
+		c.t.Fatalf("leadership never moved off replica %d", from+1)
 	}
 	return to
 }
