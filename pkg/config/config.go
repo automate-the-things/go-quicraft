@@ -399,11 +399,10 @@ type Config struct {
 	// no minimum.
 	MaxInMemLogSize uint64
 
-	// SnapshotLogBytes triggers nothing yet: nothing reads it, so no snapshot
-	// is requested at any log size. It is reserved for the in-memory log size
-	// in bytes at which a shard will request a snapshot so the log can be
-	// compacted and its memory freed; the value is defaulted and validated
-	// today so a configuration that sets it stays valid when it is wired.
+	// SnapshotLogBytes is the size in bytes of the entries the log store holds
+	// for the shard, applied ones included, at which the shard requests a
+	// snapshot so the log can be compacted and its memory freed. It is checked
+	// when entries are applied and on ticks.
 	// Zero selects the default: half of MaxInMemLogSize when that limit is
 	// set, otherwise 0 (off). NoLimit turns the byte trigger off, as
 	// SnapshotsDisabled does for SnapshotEntries. When MaxInMemLogSize is
