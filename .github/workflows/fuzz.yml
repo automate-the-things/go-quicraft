@@ -29,7 +29,7 @@ jobs:
       # A crash in one package must not cancel the search in the others.
       fail-fast: false
       matrix:
-        # The six packages carrying `quicraft_fuzz` targets, one job per
+        # The twelve packages carrying `quicraft_fuzz` targets, one job per
         # package. `go test -fuzz` takes one target per invocation, so the step
         # enumerates them and picks up a new FuzzXxx without a workflow edit.
         package:
@@ -44,6 +44,7 @@ jobs:
           - ./pkg/internal/engine
           - ./pkg/internal/transport/revocation
           - ./pkg/sm/kv
+          - ./pkg/internal/rsm
     steps:
       # LOCAL (go-quicraft): actions/checkout v7.0.1 ahead of template ci-template v1.86.0, from Dependabot #1415; drop when an adoption reaches it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -83,6 +84,10 @@ jobs:
             ./pkg/internal/engine)    EXECS=480000 ;;
             ./pkg/internal/transport/revocation) EXECS=380000 ;;
             ./pkg/sm/kv)              EXECS=1500000 ;;
+            # 1 target, FuzzSessionBatchShape at 6.1k execs/min: every exec builds
+            # a random session log and applies it in each batch shape. About the
+            # same fraction of a minute's rate as the budgets above.
+            ./pkg/internal/rsm)       EXECS=1300 ;;
             *)
               echo "FAIL: no execution budget is calibrated for ${PACKAGE} — add one before adding the package to the matrix"
               exit 1

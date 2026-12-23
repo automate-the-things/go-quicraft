@@ -16,6 +16,7 @@ package buildgates
 
 import (
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,14 +40,6 @@ const processCrashJob = "process-crash"
 // releaseGateJobsAfterGates are the release.yml jobs that must wait for every
 // gate: the build and the job that publishes what it built.
 var releaseGateJobsAfterGates = []string{"release-build", "release"}
-
-// fuzzPendingCalibration lists the fuzz packages the bounded mutation gate
-// cannot take yet, each with its reason. Such a package must still have a
-// fuzz-<pkg> target in fuzz-all, and its seeds run in ci-fuzz-seeds (./...).
-var fuzzPendingCalibration = map[string]string{
-	"./pkg/internal/rsm": "no nightly calibration in fuzz.yml, which owns every budget " +
-		"(TestFuzzBudgetsAgreeBetweenTheNightlyAndTheReleaseGate)",
-}
 
 var fuzzFuncPattern = regexp.MustCompile(`(?m)^func Fuzz\w*\(`)
 
@@ -197,19 +190,31 @@ func gateNeeds(j gatesJob) []string {
 
 var fuzzPkgCall = regexp.MustCompile(`\$\(call fuzz-pkg,\s*([^)\s]+)\s*\)`)
 
-// fuzzGateProblems names every fuzz package that the release matrix,
-// FUZZ_MUT_PKGS or a fuzz-all target leaves out.
-func fuzzGateProblems(pkgs []string, releaseYML, makefile string) []string {
-	var problems []string
-	wf, err := parseGatesWorkflow(releaseYML)
+// fuzzMatrix returns the package matrix of the fuzz job of a workflow.
+func fuzzMatrix(name, workflow string) ([]string, []string) {
+	wf, err := parseGatesWorkflow(workflow)
 	if err != nil {
-		return []string{"parse release.yml: " + err.Error()}
+		return nil, []string{"parse " + name + ": " + err.Error()}
 	}
-	fuzzJob, ok := wf.Jobs["fuzz"]
+	job, ok := wf.Jobs["fuzz"]
 	if !ok {
-		return []string{"release.yml has no fuzz job"}
+		return nil, []string{name + " has no fuzz job"}
 	}
-	matrix := fuzzJob.Strategy.Matrix.Package
+	return job.Strategy.Matrix.Package, nil
+}
+
+// hasBudget reports whether a shell case arm `<pkg>) <key>=<count>` exists.
+func hasBudget(text, pkg, key string) bool {
+	return regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(pkg) + `\)\s+` + key + `=\d+ ;;`).MatchString(text)
+}
+
+// fuzzGateProblems names every fuzz package that release.yml's or fuzz.yml's
+// fuzz matrix, the budgets of either, FUZZ_MUT_PKGS or a fuzz-all target leaves
+// out.
+func fuzzGateProblems(pkgs []string, releaseYML, fuzzYML, makefile string) []string {
+	releaseMatrix, problems := fuzzMatrix("release.yml", releaseYML)
+	nightlyMatrix, p := fuzzMatrix("fuzz.yml", fuzzYML)
+	problems = append(problems, p...)
 
 	mutPkgs, ok := makeVariable(makefile, "FUZZ_MUT_PKGS")
 	if !ok {
@@ -238,60 +243,63 @@ func fuzzGateProblems(pkgs []string, releaseYML, makefile string) []string {
 		if !inFuzzAll[p] {
 			problems = append(problems, p+" has fuzz targets but no fuzz-<pkg> target in fuzz-all")
 		}
-		if _, pending := fuzzPendingCalibration[p]; pending {
-			continue
-		}
-		if !slices.Contains(matrix, p) {
+		if !slices.Contains(releaseMatrix, p) {
 			problems = append(problems, p+" has fuzz targets but is not in release.yml's fuzz matrix")
+		}
+		if !slices.Contains(nightlyMatrix, p) {
+			problems = append(problems, p+" has fuzz targets but is not in fuzz.yml's fuzz matrix")
 		}
 		if !slices.Contains(mutPkgs, p) {
 			problems = append(problems, p+" has fuzz targets but is not in FUZZ_MUT_PKGS")
 		}
-	}
-	for p := range fuzzPendingCalibration {
-		if !slices.Contains(pkgs, p) {
-			problems = append(problems, p+" is pending calibration but has no fuzz target; drop it from fuzzPendingCalibration")
+		if !hasBudget(makefile, p, "base") {
+			problems = append(problems, p+" has fuzz targets but no ci-fuzz-mutation budget in the Makefile")
 		}
-		if slices.Contains(matrix, p) && slices.Contains(mutPkgs, p) {
-			problems = append(problems, p+" is in the release gate now; drop it from fuzzPendingCalibration")
+		if !hasBudget(fuzzYML, p, "EXECS") {
+			problems = append(problems, p+" has fuzz targets but no EXECS budget in fuzz.yml")
 		}
 	}
 	return problems
 }
 
 // TestReleaseGates_FuzzEveryPackage fails if a package with a func Fuzz target
-// is missing from release.yml's fuzz matrix, from FUZZ_MUT_PKGS or from the
-// fuzz-<pkg> targets of fuzz-all: the tag would then publish a package whose
-// fuzz targets nothing ran on it.
+// is missing from release.yml's or fuzz.yml's fuzz matrix, from either one's
+// budgets, from FUZZ_MUT_PKGS or from the fuzz-<pkg> targets of fuzz-all: the
+// tag would then publish a package whose fuzz targets nothing ran on it.
 func TestReleaseGates_FuzzEveryPackage(t *testing.T) {
 	pkgs := fuzzPackagesInTree(t)
-	releaseYML := string(readWorkflow(t, "release.yml"))
-	makefile := readRepoFile(t, makefilePath)
+	files := map[string]string{
+		"release.yml": string(readWorkflow(t, "release.yml")),
+		"fuzz.yml":    string(readWorkflow(t, "fuzz.yml")),
+		"Makefile":    readRepoFile(t, makefilePath),
+	}
+	problems := func(f map[string]string) []string {
+		return fuzzGateProblems(pkgs, f["release.yml"], f["fuzz.yml"], f["Makefile"])
+	}
 
-	for _, p := range fuzzGateProblems(pkgs, releaseYML, makefile) {
+	for _, p := range problems(files) {
 		t.Error(p)
 	}
 
-	// The check must see a single package dropped from any of the three.
-	const probe = "./pkg/sm/kv"
+	// The check must see a single package dropped from any one place.
+	const probe = "./pkg/internal/rsm"
 	for _, tc := range []struct {
 		name, from, old, new string
 	}{
 		{"release matrix", "release.yml", "          - " + probe + "\n", ""},
-		{"FUZZ_MUT_PKGS", "Makefile", "./pkg/internal/transport/revocation " + probe, "./pkg/internal/transport/revocation"},
-		{"fuzz-all", "Makefile", "fuzz-revocation fuzz-kv", "fuzz-revocation"},
+		{"nightly matrix", "fuzz.yml", "          - " + probe + "\n", ""},
+		{"nightly budget", "fuzz.yml", probe + ")       EXECS=", "#" + probe + ")       EXECS="},
+		{"FUZZ_MUT_PKGS", "Makefile", "./pkg/sm/kv \\\n                 " + probe + "\n", "./pkg/sm/kv\n"},
+		{"mutation budget", "Makefile", probe + ")       base=", "#" + probe + ")       base="},
+		{"fuzz-all", "Makefile", "fuzz-kv fuzz-rsm\n", "fuzz-kv\n"},
 	} {
-		yml, mk := releaseYML, makefile
-		target := &mk
-		if tc.from == "release.yml" {
-			target = &yml
-		}
-		if !strings.Contains(*target, tc.old) {
+		if !strings.Contains(files[tc.from], tc.old) {
 			t.Errorf("%s: cannot drop %s from %s: %q not found", tc.name, probe, tc.from, tc.old)
 			continue
 		}
-		*target = strings.Replace(*target, tc.old, tc.new, 1)
-		if len(fuzzGateProblems(pkgs, yml, mk)) == 0 {
+		changed := maps.Clone(files)
+		changed[tc.from] = strings.Replace(files[tc.from], tc.old, tc.new, 1)
+		if len(problems(changed)) == 0 {
 			t.Errorf("%s: dropping %s from %s went unnoticed", tc.name, probe, tc.from)
 		}
 	}

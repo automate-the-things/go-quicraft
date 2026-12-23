@@ -729,7 +729,8 @@ ci-fuzz-seeds:
 FUZZ_MUT_PKGS ?= ./pkg/proto ./pkg/internal/transport ./pkg/internal/session \
                  ./pkg/internal/raft ./pkg/logdb/waldb ./pkg/seal ./pkg/batch \
                  ./pkg/crypto/shamir ./pkg/internal/engine \
-                 ./pkg/internal/transport/revocation ./pkg/sm/kv
+                 ./pkg/internal/transport/revocation ./pkg/sm/kv \
+                 ./pkg/internal/rsm
 # Each budget is the nightly's depth divided by FUZZ_MUT_DIVISOR.
 FUZZ_MUT_DIVISOR ?= 6
 
@@ -749,6 +750,7 @@ ci-fuzz-mutation:
 		  ./pkg/internal/engine)    base=480000 ;; \
 		  ./pkg/internal/transport/revocation) base=380000 ;; \
 		  ./pkg/sm/kv)              base=1500000 ;; \
+		  ./pkg/internal/rsm)       base=1300 ;; \
 		  *) echo "FAIL: no execution budget is calibrated for $$1 -- add one before adding the package to FUZZ_MUT_PKGS" >&2; return 1 ;; \
 		esac; \
 		case "$$2" in \
