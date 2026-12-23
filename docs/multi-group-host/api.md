@@ -505,9 +505,20 @@ not guaranteed to be monotonic. The two are the same operation; `StaleRead`
 names its guarantee, so prefer it.
 
 **Errors:** `ErrClosed`, `ErrShardNotFound`, `ErrShardNotReady`,
-`ErrShardPaused`, `ErrBarrierSealed`, `ErrCanceled` / `ErrTimeout` from `ctx`. Every read path checks for an
+`ErrShardPaused`, `ErrBarrierSealed`, `ErrInvalidOperation` (see below),
+`ErrCanceled` / `ErrTimeout` from `ctx`. Every read path checks for an
 already-done context before touching the state machine, so cancellation means
 the read does not execute.
+
+`ErrInvalidOperation` comes back, without a lookup, from a witness (it keeps
+no state machine data) and from a replica whose configured role disagrees
+with the replicated membership: a full replica the membership lists as a
+witness, or a witness it lists as a full replica. Such a replica's state
+machine does not hold what the membership says it holds, so it serves no
+local read until the two agree; the disagreement is read back from the
+persisted membership, so it survives a restart. A role change the
+membership agrees with, such as an observer promoted to voter, does not
+stop the replica serving.
 
 #### StaleReadBuf
 
@@ -517,6 +528,9 @@ func (h *Host) StaleReadBuf(ctx context.Context, shardID uint64, key []byte) (re
 
 Pooled-buffer variant of `StaleRead`, with the same buffer ownership and
 `sm.NALookupInto` fallback as `SyncReadBuf`.
+
+**Errors:** those of `StaleRead`, including `ErrInvalidOperation` on a
+witness or a role-mismatched replica.
 
 #### FollowerRead
 
@@ -534,7 +548,9 @@ The wait polls every 1 ms for the first 50 attempts, then every 20 ms. It ends
 on shard or host shutdown even when `ctx` has no deadline.
 
 **Errors:** `ErrClosed`, `ErrShardNotFound`, `ErrShardNotReady`,
-`ErrShardFailed` (at once, as for `ReadIndex`), `ErrInvalidOperation` (witness),
+`ErrShardFailed` (at once, as for `ReadIndex`), `ErrInvalidOperation` (a
+witness, or a role-mismatched replica as for `StaleRead`; also while the read
+waits, if the mismatch is learned then),
 `ErrShardPaused`, `ErrBarrierSealed`,
 `ErrTimeout` / `ErrCanceled` from `ctx`.
 
