@@ -18,6 +18,7 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"slices"
 )
 
 // compactor manages background removal of WAL segment files whose entries
@@ -32,6 +33,10 @@ type compactor struct {
 	// blockSize is the WAL block size used when opening segments for
 	// verification during garbage collection.
 	blockSize int
+	// survivors, when non-nil, receives the ID of every segment file the
+	// pass leaves on disk. It is complete only when GarbageCollect returns
+	// no error.
+	survivors map[uint64]bool
 }
 
 // newCompactor creates a compactor for the given WAL directory.
@@ -84,19 +89,14 @@ func (c *compactor) GarbageCollect(liveSegments map[uint64]bool, maxLiveID, maxC
 		}
 
 		// Never delete the active segment or any segment >= maxLiveID.
-		if segID >= maxLiveID {
-			continue
-		}
-
 		// Never delete a segment that has not yet committed its in-memory
-		// index/pins. Such a segment is durably written but invisible to
-		// liveSegments, so deleting it would lose its records on recovery.
-		if segID > maxCommittedID {
-			continue
-		}
-
-		// If the segment is still referenced by a live index, keep it.
-		if liveSegments[segID] {
+		// index/pins either: such a segment is durably written but invisible
+		// to liveSegments, so deleting it would lose its records on recovery.
+		// And keep a segment still referenced by a live index or pin.
+		if segID >= maxLiveID || segID > maxCommittedID || liveSegments[segID] {
+			if c.survivors != nil {
+				c.survivors[segID] = true
+			}
 			continue
 		}
 
@@ -109,6 +109,151 @@ func (c *compactor) GarbageCollect(liveSegments map[uint64]bool, maxLiveID, maxC
 	}
 
 	return deleted, nil
+}
+
+
+// suffixReplacement records that segment seg replaced a suffix of one
+// replica's log while older segments still held the replaced entries.
+// Replay reads segments in ID order, so the replaced entries stay replaced
+// only while seg outlives every one of older: removed alone, seg would let
+// a restart replay the older segments' entries with nothing after them to
+// replace them. The note keeps seg live (addReplacementsToLive) until a pass
+// has made the unlink of every older segment durable, or until the durable
+// compaction floor covers every replaced index (settleReplacementsLocked).
+// Nothing of it is on disk: replay rebuilds it from the records.
+type suffixReplacement struct {
+	// seg is the replacing segment.
+	seg uint64
+	// first is the lowest index the replacement wrote.
+	first uint64
+	// last is the highest index the replacement truncated.
+	last uint64
+	// older are the segments that must be gone before seg may go.
+	older []uint64
+}
+
+// noteReplacedSuffix records, before idx takes an append of key's entries
+// starting at first into segment seg, which segments hold the entries that
+// append truncates. An append that truncates nothing costs no allocation.
+// Caller holds s.mu, or runs in recovery.
+func (s *walShard) noteReplacedSuffix(key nodeKey, idx *index, first, seg uint64) {
+	var last uint64
+	s.replacedScratch, last = idx.replacedSuffix(first, seg, s.replacedScratch[:0])
+	if len(s.replacedScratch) == 0 {
+		return
+	}
+	s.addReplacement(key, suffixReplacement{
+		seg:   seg,
+		first: first,
+		last:  last,
+		older: slices.Clone(s.replacedScratch),
+	})
+}
+
+// addReplacement folds next into key's notes. A note of the same segment
+// merges into it. A note whose replacement wrote no index below next.first
+// is absorbed: next replaces everything that note's segment wrote, so that
+// segment and the segments it had to outlive must now be gone before
+// next.seg, and the absorbed segment itself no longer needs to stay. The
+// remaining notes therefore have strictly increasing first indexes, which
+// bounds them by the replica's log above its compaction floor.
+func (s *walShard) addReplacement(key nodeKey, next suffixReplacement) {
+	notes := s.replaced[key]
+	kept := notes[:0]
+	for _, n := range notes {
+		if n.seg != next.seg && n.first < next.first {
+			kept = append(kept, n)
+			continue
+		}
+		if n.seg != next.seg {
+			next.older = appendSegment(next.older, n.seg)
+		}
+		for _, o := range n.older {
+			if o != next.seg {
+				next.older = appendSegment(next.older, o)
+			}
+		}
+		next.first = min(next.first, n.first)
+		next.last = max(next.last, n.last)
+	}
+	clear(notes[len(kept):])
+	if s.replaced == nil {
+		s.replaced = make(map[nodeKey][]suffixReplacement)
+	}
+	s.replaced[key] = append(kept, next)
+}
+
+// appendSegment appends id to ids unless ids already holds it.
+func appendSegment(ids []uint64, id uint64) []uint64 {
+	if slices.Contains(ids, id) {
+		return ids
+	}
+	return append(ids, id)
+}
+
+// addReplacementsToLive keeps every segment that replaced a log suffix
+// while an older segment may still hold the replaced entries. Caller holds
+// s.mu.
+func (s *walShard) addReplacementsToLive(liveSegments map[uint64]bool) {
+	for _, notes := range s.replaced {
+		for _, n := range notes {
+			liveSegments[n.seg] = true
+		}
+	}
+}
+
+// replacementSurvivors returns the map a garbage-collection pass fills with
+// the segments it leaves on disk, or nil when no note needs it.
+func (s *walShard) replacementSurvivors() map[uint64]bool {
+	if len(s.replaced) == 0 {
+		return nil
+	}
+	return make(map[uint64]bool)
+}
+
+// settleReplacementsLocked forgets what a garbage-collection pass made
+// unnecessary. A note whose replaced indexes are all at or below the
+// replica's durable compaction floor goes: the open drops those entries
+// whatever segment replays them. When survivors is non-nil (the pass
+// completed and its unlinks are durable), older segments no longer on disk
+// leave their notes, and a note left with none goes, so the next pass may
+// reclaim its segment. Caller holds s.mu.
+func (s *walShard) settleReplacementsLocked(survivors map[uint64]bool) {
+	for key, notes := range s.replaced {
+		floor := s.durableFloors[key]
+		kept := notes[:0]
+		for _, n := range notes {
+			if n.last <= floor {
+				continue
+			}
+			if survivors != nil {
+				n.older = slices.DeleteFunc(n.older, func(id uint64) bool {
+					return !survivors[id]
+				})
+				if len(n.older) == 0 {
+					continue
+				}
+			}
+			kept = append(kept, n)
+		}
+		clear(notes[len(kept):])
+		if len(kept) == 0 {
+			delete(s.replaced, key)
+			continue
+		}
+		s.replaced[key] = kept
+	}
+}
+
+
+// durableSurvivors returns survivors when the pass that filled it completed
+// and its unlinks are durable, and nil otherwise, so an unproven unlink
+// never settles a note.
+func durableSurvivors(survivors map[uint64]bool, durable bool) map[uint64]bool {
+	if !durable {
+		return nil
+	}
+	return survivors
 }
 
 // segmentFilenameDigits is the canonical zero-padded width of a segment

@@ -16,6 +16,7 @@ package waldb
 
 import (
 	"log/slog"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -226,4 +227,29 @@ func (idx *index) AllSegmentIDs() map[uint64]bool {
 		result[e.SegmentID] = true
 	}
 	return result
+}
+
+
+// replacedSuffix reports what an append whose first index is first would
+// truncate: it appends to dst the IDs of the segments, other than seg, that
+// hold the truncated entries, and returns the highest truncated index (zero
+// when nothing is truncated). An append that truncates nothing returns dst
+// unchanged, so the write path pays no allocation for it.
+func (idx *index) replacedSuffix(first, seg uint64, dst []uint64) ([]uint64, uint64) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	n := len(idx.entries)
+	if n == 0 || first > idx.entries[n-1].Index {
+		return dst, 0
+	}
+	pos := sort.Search(n, func(i int) bool {
+		return idx.entries[i].Index >= first
+	})
+	for _, e := range idx.entries[pos:] {
+		if e.SegmentID != seg && !slices.Contains(dst, e.SegmentID) {
+			dst = append(dst, e.SegmentID)
+		}
+	}
+	return dst, idx.entries[n-1].Index
 }
