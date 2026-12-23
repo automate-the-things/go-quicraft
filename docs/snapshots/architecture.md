@@ -55,8 +55,9 @@ Snapshots are taken automatically every `SnapshotEntries` applied entries
 `MaxInMemLogSize` when that limit is set, otherwise off), or on request with
 `RequestSnapshot`. When the host's shards together hold half of
 `HostConfig.MaxTotalInMemLogSize`, the shard that holds the most is asked for
-one. That skips a shard that is not running, already has a snapshot in flight or
-is waiting to retry a failed one.
+one. That skips a shard that is not running, has `SnapshotLogBytes` set to
+`config.NoLimit`, already has a snapshot in flight or is waiting to retry a
+failed one.
 
 **`SnapshotEntries` zero does not disable it.** Zero means "unset" and selects
 the default; `config.SnapshotsDisabled` turns off the entry-count trigger, and
@@ -152,8 +153,8 @@ positions produce the same bytes. A wrong `ChunkSeq` (reordering), `SnapshotInde
 substitution) fails authentication.
 
 `NewSnapshotAAD` asks the barrier `SupportsContextAAD()` first. A barrier that
-cannot bind is not handed a context; the write fails closed instead of dropping
-the binding.
+cannot bind is handed no context: its frames are written without the positional
+binding, and one WARN per process says so.
 
 ### Truncation is caught where it can happen, by different means
 
@@ -228,7 +229,8 @@ and is refused as `*SnapshotArtifactError`.
    hash the file ─▶ snapshot.meta (DataLen, DataHash, Epoch = lowest frame epoch)
         ─▶ [ExportPath copy]
         ▼ under the node's write lease: rename stage ─▶ snapshot-<index>
-   LogDB.SaveSnapshot ─▶ epoch pins released ─▶ log compaction below index
+   LogDB.SaveSnapshot ─▶ old directories removed ─▶ log compaction below index
+        ─▶ old epochs purged ─▶ epoch pins released
 
  TRANSFER
    leader: open snapshot.dat, checking DataLen/DataHash as it reads

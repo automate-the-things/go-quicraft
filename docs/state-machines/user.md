@@ -154,7 +154,8 @@ func (c *Counter) GetHash() (uint64, error) { return c.n, nil }
 var _ sm.Hasher = (*Counter)(nil) // compile-time check
 ```
 
-Then compare replicas at the same applied index:
+Then compare replicas at the same applied index, while no proposals are in
+flight:
 
 ```go
 hash, appliedIndex, ok, err := host.StateMachineHash(shardID)

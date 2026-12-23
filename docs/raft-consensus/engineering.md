@@ -380,9 +380,9 @@ Four gates run before the grant decision.
    would grant to a candidate missing entries this replica has committed.
 
 2. **Candidate is in the configuration**: a vote is never granted to a replica
-   this configuration does not contain. Once the receive path is a
-   removed-node deny-list rather than a member allow-list (Section 9), refusing
-   the VOTE is what stops a replica that is not part of this shard from winning
+   this configuration does not contain. The receive path also
+   admits senders the committed configuration does not name yet (Section 9), so
+   refusing the VOTE is what stops a replica that is not part of this shard from winning
    a term. The test is skipped while `membershipKnown()` is false or while this
    replica is `joining`, because an incomplete configuration is not evidence of
    non-membership and denying from that state would strand a healthy shard.
@@ -1153,7 +1153,9 @@ quiesce:
 Countdown expiry falls back to probe, resuming the normal retry path including
 a fresh snapshot send. The first probe after leaving the Snapshot state arms
 its own wait of three election timeouts; if the follower does not answer it,
-`tickSnapshotWaits` sends the latest snapshot again. On the receiver, a re-sent snapshot that is already
+`tickSnapshotWaits` sends the latest snapshot again. If the only
+acknowledgement was at the index an empty probe checks, which may be the
+snapshot's own late one, the leader sends one more probe first. On the receiver, a re-sent snapshot that is already
 persisted is deduplicated: persistence is skipped, but the `InstallSnapshot`
 raft message is re-delivered from LogDB (`HandleSnapshot` dedup branch), so a
 follower whose original install delivery was dropped still advances and acks.
@@ -2388,7 +2390,7 @@ What prevents `Tick()` racing `Commit()` is the per-node `raftMu` mutex. Content
 
 **Deferred InstallSnapshot redelivery**: An `InstallSnapshot` that arrives while `commitPending` is set, or while the shard is recovering, is kept in `deferredSnapshots` rather than put back in the inbox (which would burn CPU in a drain-redeliver loop). Only the newest one per shard is kept; the sender of a superseded one is answered. When the shard becomes processable again, `redeliverDeferredSnapshots` puts it back in the inbox with its origin unchanged, and keeps it for a later retry if the inbox is full. Only an install the host itself submitted, after its chunked receive completed, is accepted: an `InstallSnapshot` of remote origin is dropped and logged at WARN. Pausing a shard discards its queued and deferred messages; the leader sends them again.
 
-**Batched proposal queue**: `pkg/internal/queue.EntryQueue` is MPSC with a *brief* `sync.Mutex`, not lock-free. Multiple producers take the lock only for a slice append; the single consumer takes it once per drain cycle to `Swap` the write buffer with a caller-provided read buffer, regardless of item count. That amortization (one acquisition per drain rather than per item) is what reduces step worker contention versus a shared proposals map. `maxLen` provides bounded backpressure: `Add`/`AddOne` return false at capacity and add nothing. A refused proposal surfaces as `ErrDropped` (with `IncProposalDropped` and the `OnProposalDropped` event); a refused ReadIndex surfaces as `ErrSystemBusy`. `ErrSystemBusy` is reserved for the global `MaxTotalInMemLogSize` rate limiter, so reporting it for a full per-shard proposal queue would send an operator to the wrong metric. `SwapBatch` returns the id of the batch it took, and the step worker declares it handed off (`HandOff`) only as it enters `Peer.Handle`; `Taken` reports a tracked proposal handed off from then on, and `Close` (a failed or stopped node) refuses every later hand-off, so a batch taken but not yet handed on is final and untaken.
+**Batched proposal queue**: `pkg/internal/queue.EntryQueue` is MPSC with a *brief* `sync.Mutex`, not lock-free. Multiple producers take the lock only for a slice append; the single consumer takes it once per drain cycle to `Swap` the write buffer with a caller-provided read buffer, regardless of item count. That amortization (one acquisition per drain rather than per item) is what reduces step worker contention versus a shared proposals map. `maxLen` provides bounded backpressure: `Add`/`AddOne` return false at capacity and add nothing. A refused proposal surfaces as `ErrDropped` (with `IncProposalDropped` and the `OnProposalDropped` event); a refused ReadIndex surfaces as `ErrSystemBusy`. A full proposal queue does not report `ErrSystemBusy`, because for a proposal that error means the `MaxTotalInMemLogSize` rate limiter. `SwapBatch` returns the id of the batch it took, and the step worker declares it handed off (`HandOff`) only as it enters `Peer.Handle`; `Taken` reports a tracked proposal handed off from then on, and `Close` (a failed or stopped node) refuses every later hand-off, so a batch taken but not yet handed on is final and untaken.
 
 **Critical windows.** A worker runs user code — metrics collectors, callbacks that reach listeners, `slog` handlers, the state machine, the barrier, a user LogDB — and some of it runs after internal state has advanced but before the matching hand-off. Each such window is either free of user code (observability moved after the hand-off: the proposal batch-size, commit batch-size and latency, piggyback, apply-latency and election metrics) or tracked on the worker and settled by its recovery, for a panic and a `runtime.Goexit` alike (`supervise.ClassifyExit`):
 
@@ -2473,10 +2475,10 @@ Each shard has a `Node` containing Raft state, state machine instance, message i
 | Queue | Element | maxLen | Producers |
 |-------|---------|--------|-----------|
 | `proposalQ` | `proto.Entry` | 256 | `Host.Propose` callers, via `DeliverProposal` |
-| `inboxQ` | `proto.Message` | 4096 | transport delivery goroutines, via `Deliver` |
+| `inboxQ` | `proto.Message` | 4096 | transport delivery goroutines, via `Deliver`; local control messages, via `DeliverLocal` |
 | `readIndexQ` | `uint64` (read key) | 4096 | `Host.ReadIndex` callers, via `DeliverReadIndex` |
 
-The queues drain in batches via `Swap` and reuse their slices, so steady state is allocation-free. Backpressure is by refusal at `maxLen`: dropping a Raft message is safe because the sender retransmits, and a refused proposal surfaces as `ErrDropped` rather than a silent loss. Proposals have their own queue so concurrent proposers do not serialize behind transport traffic; `inboxQ` carries only transport messages.
+The queues drain in batches via `Swap` and reuse their slices, so steady state is allocation-free. Backpressure is by refusal at `maxLen`: dropping a Raft message is safe because the sender retransmits, and a refused proposal surfaces as `ErrDropped` (a refused membership change as `ErrSystemBusy`) rather than a silent loss. Proposals have their own queue so concurrent proposers do not serialize behind transport traffic; `inboxQ` carries transport messages and the host's own control messages (a leader transfer request, a snapshot status).
 
 **Message origin**: `Deliver` stamps `proto.OriginRemote`, `DeliverLocal` stamps `OriginLocal`. `OriginRemote` is the zero value, so a message decoded from the wire or recycled through the pool is untrusted by construction. Local-origin messages carry no term and are exempt from the term gate in `raft.step`, so the exemption must not be reachable from the network: which is why the marshaller never reads or writes the field.
 
@@ -2767,12 +2769,12 @@ duration, so one number retunes a cluster for its network.
 
 | Field | Default | Effect |
 |---|---|---|
-| `ElectionRTT` | 10 | election timeout, in RTT multiples |
+| `ElectionRTT` | 10 | election timeout, in RTT multiples; at least 5 and at least twice `HeartbeatRTT` |
 | `HeartbeatRTT` | 1 | heartbeat interval, in RTT multiples |
 | `CheckQuorum` | `*bool`, nil = **enabled** | the leader steps down when quorum becomes unavailable |
 | `PreVote` | `*bool`, nil = **enabled** | the pre-vote extension, which stops a partitioned node disrupting a healthy term |
 | `OrderedConfigChange` | `*bool`, nil = **enabled** | no effect: membership changes are always serialised; `false` is accepted and logged |
-| `LeaseRead` | `false` | lease-based linearizable reads (PhD §6.4). Requires `CheckQuorum` (`ErrLeaseReadRequiresCheckQuorum`) and `ElectionRTT >= 5` (`*config.ValidationError`). |
+| `LeaseRead` | `false` | lease-based linearizable reads (PhD §6.4). Requires `CheckQuorum` (`ErrLeaseReadRequiresCheckQuorum`). |
 | `MaxClockDrift` | `0` = 1% | clock-RATE drift between replicas the lease tolerates, as a fraction (`leaseDriftDivisor` is the default). The leader shortens its lease by this fraction of the lease span; the bound is exact, as `lease_clock_rate_test.go` shows. Non-zero must be in `[1e-6, 0.5]` (`*config.ValidationError`). |
 | `MaxEntrySize` | 8 MB | entry cap checked at propose. May not exceed `proto.MaxEntrySize`, which is the decompression ceiling on apply. |
 | `MaxProposalPayloadSize` | 8 MB | user-facing cap; the effective limit at `Propose` is `min(MaxProposalPayloadSize, MaxEntrySize)` |

@@ -273,10 +273,12 @@ Surfaced by `Host.StateMachineHash(shardID) (hash, appliedIndex uint64, ok bool,
   half-applied batch reports a divergence that does not exist.
   `kv.ConcurrentStore` holds every bucket lock across `GetHash`, and its
   `Update` holds every affected bucket's lock across the batch.
-- `StateMachineHash` reads the applied index before the hash, so a concurrent
-  apply makes the pair conservative (older index, newer state) and a comparison
-  rejects it as "not the same index" rather than reporting false divergence.
-  Compare only replicas at the same `appliedIndex`.
+- `StateMachineHash` reads the applied index first and the hash second, and
+  nothing stops an apply in between. The hash can then cover a newer state than
+  `appliedIndex` says, so two healthy replicas can report the same
+  `appliedIndex` with different hashes. Compare replicas at the same
+  `appliedIndex`, while no proposals are in flight on the shard, and repeat a
+  mismatch on a quiet shard before you treat it as a divergence.
 
 ### `NALookup`
 
@@ -947,7 +949,7 @@ entry. The adapter logs at WARN when it answers a session-managed proposal
 | cross-replica divergence | `Host.StateMachineHash(shardID)`, which needs `sm.Hasher` |
 | last applied index | `Host.ShardInfo` (`ShardInfo.LastApplied`) |
 
-`StateMachineHash` is the one worth a periodic check: divergence from a
+`StateMachineHash` is the one worth a periodic check, on a quiet shard: divergence from a
 non-deterministic `Update` has no other symptom until a restart replays the log
 differently.
 

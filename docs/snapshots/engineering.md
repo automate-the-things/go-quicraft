@@ -123,8 +123,8 @@ encrypted artifact with no usable barrier is
 `ErrSnapshotEncryptedBarrierUnavailable`.
 
 **A barrier that cannot bind context is not handed one.** `NewSnapshotAAD` asks
-`SupportsContextAAD()` first, and the write fails closed instead of dropping the
-binding. `seal.Barrier`'s `ContextBinding()` and `IsPlaintextMode()` tell apart
+`SupportsContextAAD()` first. The frames are then written without the positional
+binding, and one WARN per process says so. `seal.Barrier`'s `ContextBinding()` and `IsPlaintextMode()` tell apart
 the two reasons a barrier cannot bind: no-encryption mode, where there is
 nothing a position could bind to, and a delegated encryptor that protects the
 data but cannot authenticate where it belongs. Only the second is a security
@@ -184,6 +184,8 @@ workers, so a large save or recovery cannot stall step, commit or apply.
 | `ErrSnapshotBarrierSealed` | a non-nil barrier on either side is sealed | yes; never falls through to plaintext |
 | `ErrSnapshotEncryptedBarrierUnavailable` | an encrypted artifact and no barrier able to open it | yes |
 | `ErrSnapshotCorrupt` | a frame or the file fails verification against `snapshot.meta`, or the record cannot vouch for the file | yes |
+| `ErrSnapshotSizeMismatch` | the data file's size differs from the size LogDB recorded, or a transfer's size differs from the one it declared | yes |
+| `ErrAborted` | the shard's membership does not match the index being saved yet; a retry takes the snapshot | n/a |
 | `ErrSnapshotInProgress` | a snapshot is already running for this shard | n/a |
 | `*SnapshotFailedError` | the save failed | yes |
 | `*SnapshotTooLargeError` | the state machine's output exceeds `MaxSnapshotSize`, measured after compression and before sealing | yes |
@@ -261,7 +263,8 @@ byte bound, counted by their real bytes: the smallest of a quarter of
 the shard may keep once the host is down to a quarter of its limit. The
 entries are read only when the shard's stored bytes pass the bound, on the
 snapshot worker; the trigger reads counters only. Compaction never passes the
-index a durable snapshot covers.
+index a durable snapshot covers. An explicit `OverrideCompactionOverhead` is
+used as given, without the byte bound.
 
 With compression and encryption both on, the order is compress, then encrypt.
 The compression an artifact was written with is recorded with it and travels on
@@ -354,7 +357,8 @@ Watch three things:
 
 - **Time since the newest snapshot, per shard.** A shard that has stopped
   snapshotting will not compact its log, and its old DEKs can never be purged.
-  Track it from `IncSnapshot` or the `OnSnapshotCreated` event.
+  Track it from the `OnSnapshotCreated` event. `IncSnapshot` also counts a save
+  that had nothing new to capture and wrote no snapshot.
 - **Rejected transfers** by reason.
 - **Any `ErrSnapshotCorrupt`**, which means a damaged or truncated artifact, not
   a transient error.
@@ -363,7 +367,8 @@ Watch three things:
 `OnSnapshotSendStarted`, `OnSnapshotSent`, `OnSnapshotSendAborted`, `OnSnapshotReceived`,
 `OnSnapshotRecovered` and `OnSnapshotCompacted` with `config.SnapshotInfo`
 (shard, replica, index, sender). A save with nothing new to capture writes no
-snapshot and fires no event. A recovery that fails or panics once the state
+snapshot and fires no event; with `ExportPath` set, such a request fails with
+`*SnapshotFailedError` instead. A recovery that fails or panics once the state
 machine's `RecoverFromSnapshot` has been invoked fails the shard and fires
 `OnShardFailed` once. An error or panic in a step before that (reading the
 snapshot record, artifact verification, barrier resolution, decryption, or the

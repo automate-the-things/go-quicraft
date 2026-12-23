@@ -1171,8 +1171,8 @@ not a deterministic function of the log. Consensus keeps agreeing on the entry
 sequence while replicas derive different state, and the first symptom is usually
 a linearizable read whose answer depends on which replica served it. `ok` is
 false when the state machine does not implement `sm.Hasher`, which is an absent
-facility rather than an error. Compare replicas at the same `appliedIndex`. The
-hash must be order-independent or it reports divergence that does not exist. It
+facility rather than an error. Compare replicas at the same `appliedIndex`,
+while no proposals are in flight on the shard. The hash must be order-independent or it reports divergence that does not exist. It
 hashes the whole state machine, so treat it as a diagnostic.
 
 ### Health check

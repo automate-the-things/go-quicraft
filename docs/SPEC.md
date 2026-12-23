@@ -76,7 +76,7 @@ folder `docs/<feature>/` is the detail behind its row; where a row links an
 | member-connection-close | planned | A host closes the live connections of one member, inbound and outbound, without removing the member. The next dial in either direction runs a full handshake and the peer proof again, and is refused if the hook refuses it. Early data (0-RTT) and TLS session resumption are not available between members. Acceptance: one member's connections close in both directions while the other members stay connected; a member its peers now refuse cannot reconnect; every reconnect is a full handshake. | [quic-transport/](quic-transport/), [#1734](../../../issues/1734) |
 | docs-match-main | in progress | The SPEC statuses, every `docs/<feature>/` folder, the README, the API and SDK reference and the operator guides describe what main does today. | none, [#1740](../../../issues/1740) |
 
-Every feature is shipped except `maintenance`, `lost-log-replica`, `log-memory-bounds`, `consensus-fault-evidence`, `relocate-replica`, `sbom` and `docs-match-main`, which are in progress, and `member-connection-close`, which is planned; no feature is future. Code on a planned row starts only after its plan is on main and accepted.
+Every feature is shipped except `maintenance`, `lost-log-replica`, `log-memory-bounds`, `rolling-upgrade-proof`, `consensus-fault-evidence`, `relocate-replica`, `sbom` and `docs-match-main`, which are in progress, and `member-connection-close`, which is planned; no feature is future. Code on a planned row starts only after its plan is on main and accepted.
 
 ## Interfaces
 
