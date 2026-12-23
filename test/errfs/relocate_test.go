@@ -14,10 +14,10 @@
 
 //go:build quicraft_errfs
 
-// Host.RelocateReplica killed at every log write and flush it issues. A
-// failed flush under LoseUnsyncedData leaves the medium as a crash at that
-// point would; the host is then closed and the replica started again on
-// fresh hosts. Whatever the step, the replica starts from the one directory
+// Host.RelocateReplica killed at every log write and flush it issues: the
+// machine loses power at the failed operation (errfs Crash), so neither the
+// log's rollback nor the close writes anything after it; the replica is then
+// started again on fresh hosts. Whatever the step, the replica starts from the one directory
 // the records name, with every value, and a start on the other is refused.
 // The destination copy's syncs run on the host's snapshot filesystem, which
 // only the package's own tests can replace; TestRelocate_KilledAtEveryDestinationSync
@@ -30,9 +30,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -216,9 +219,150 @@ func assertRefusedAt(t *testing.T, wal string, p relocPlace) {
 	}
 }
 
-// relocateKilledAt runs RelocateReplica on a fresh case with the first log
-// write, flush or rename at or after op at failing and losing what was not
-// flushed. It returns the op count that failed, or 0 when none did.
+// crashAtFaultFS is the log's file system in the sweep. The first injected
+// fault crashes the machine at that operation, before the error reaches the
+// log: errfs Crash drops every write no sync made durable and fails every
+// later operation, so the log's own rollback of the failed step, and any
+// later write, truncate or sync, cannot change what survives (plan 1706, I6).
+type crashAtFaultFS struct {
+	efs      *errfs.ErrorFS
+	once     sync.Once
+	fault    *errfs.InjectedError // the fault the machine crashed at
+	crashErr error
+	crashed  atomic.Bool
+	reached  atomic.Int64 // operations that succeeded after the crash
+}
+
+// check crashes the machine on the first injected fault and passes err on.
+// A fault after the crash wraps errfs.ErrCrashed, not errInjectedIO.
+func (c *crashAtFaultFS) check(err error) error {
+	var inj *errfs.InjectedError
+	switch {
+	case errors.Is(err, errInjectedIO) && errors.As(err, &inj):
+		c.once.Do(func() {
+			c.fault, c.crashErr = inj, c.efs.Crash()
+			c.crashed.Store(true)
+		})
+	case err == nil && c.crashed.Load():
+		c.reached.Add(1)
+	}
+	return err
+}
+
+func (c *crashAtFaultFS) file(f waldb.File, err error) (waldb.File, error) {
+	if err != nil {
+		return nil, c.check(err)
+	}
+	base := &crashAtFaultFile{File: f, c: c}
+	_, pre := f.(waldb.FilePreAllocator)
+	_, meta := f.(waldb.FileMetadataSyncer)
+	switch {
+	case pre && meta:
+		return crashAtFaultPreMetaFile{base}, nil
+	case pre:
+		return crashAtFaultPreFile{base}, nil
+	case meta:
+		return crashAtFaultMetaFile{base}, nil
+	}
+	return base, nil
+}
+
+func (c *crashAtFaultFS) OpenFile(name string, flag int, perm fs.FileMode) (waldb.File, error) {
+	return c.file(c.efs.OpenFile(name, flag, perm))
+}
+
+func (c *crashAtFaultFS) Open(name string) (waldb.File, error) { return c.file(c.efs.Open(name)) }
+
+func (c *crashAtFaultFS) MkdirAll(path string, perm fs.FileMode) error {
+	return c.check(c.efs.MkdirAll(path, perm))
+}
+
+func (c *crashAtFaultFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	e, err := c.efs.ReadDir(name)
+	return e, c.check(err)
+}
+
+func (c *crashAtFaultFS) Stat(name string) (fs.FileInfo, error) {
+	fi, err := c.efs.Stat(name)
+	return fi, c.check(err)
+}
+
+func (c *crashAtFaultFS) Remove(name string) error { return c.check(c.efs.Remove(name)) }
+
+func (c *crashAtFaultFS) Rename(oldpath, newpath string) error {
+	return c.check(c.efs.Rename(oldpath, newpath))
+}
+
+// crashAtFaultFile passes every operation of an errfs file through check.
+// The wrappers below keep the file's optional capabilities, so the log
+// issues the same operations it issues on the errfs file itself.
+type crashAtFaultFile struct {
+	waldb.File
+	c *crashAtFaultFS
+}
+
+func (f *crashAtFaultFile) Write(p []byte) (int, error) {
+	n, err := f.File.Write(p)
+	return n, f.c.check(err)
+}
+
+func (f *crashAtFaultFile) WriteAt(p []byte, off int64) (int, error) {
+	n, err := f.File.WriteAt(p, off)
+	return n, f.c.check(err)
+}
+
+func (f *crashAtFaultFile) Read(p []byte) (int, error) {
+	n, err := f.File.Read(p)
+	return n, f.c.check(err)
+}
+
+func (f *crashAtFaultFile) ReadAt(p []byte, off int64) (int, error) {
+	n, err := f.File.ReadAt(p, off)
+	return n, f.c.check(err)
+}
+
+func (f *crashAtFaultFile) Stat() (fs.FileInfo, error) {
+	fi, err := f.File.Stat()
+	return fi, f.c.check(err)
+}
+
+func (f *crashAtFaultFile) Truncate(size int64) error { return f.c.check(f.File.Truncate(size)) }
+
+func (f *crashAtFaultFile) Seek(offset int64, whence int) (int64, error) {
+	n, err := f.File.Seek(offset, whence)
+	return n, f.c.check(err)
+}
+
+func (f *crashAtFaultFile) Sync() error { return f.c.check(f.File.Sync()) }
+
+func (f *crashAtFaultFile) Close() error { return f.c.check(f.File.Close()) }
+
+func (f *crashAtFaultFile) preAllocate(size int64) error {
+	return f.c.check(f.File.(waldb.FilePreAllocator).PreAllocate(size))
+}
+
+func (f *crashAtFaultFile) syncMetadata() error {
+	return f.c.check(f.File.(waldb.FileMetadataSyncer).SyncMetadata())
+}
+
+type crashAtFaultPreFile struct{ *crashAtFaultFile }
+
+func (f crashAtFaultPreFile) PreAllocate(size int64) error { return f.preAllocate(size) }
+
+type crashAtFaultMetaFile struct{ *crashAtFaultFile }
+
+func (f crashAtFaultMetaFile) SyncMetadata() error { return f.syncMetadata() }
+
+type crashAtFaultPreMetaFile struct{ *crashAtFaultFile }
+
+func (f crashAtFaultPreMetaFile) PreAllocate(size int64) error { return f.preAllocate(size) }
+
+func (f crashAtFaultPreMetaFile) SyncMetadata() error { return f.syncMetadata() }
+
+// relocateKilledAt runs RelocateReplica on a fresh case with the power lost
+// at the first log write, flush or rename at or after op at: that operation
+// fails and the machine crashes at it, so nothing the log does after it
+// reaches the files. It returns the op count that failed, or 0 when none did.
 func relocateKilledAt(t *testing.T, setDataDir bool, at int64) (relocCase, int64) {
 	t.Helper()
 	c := newRelocCase(t, setDataDir)
@@ -227,7 +371,8 @@ func relocateKilledAt(t *testing.T, setDataDir bool, at int64) (relocCase, int64
 		LoseUnsyncedData().
 		Times(0).
 		TrackCrash()
-	db, err := waldb.Open(c.wal, waldb.WithFS(efs))
+	cfs := &crashAtFaultFS{efs: efs}
+	db, err := waldb.Open(c.wal, waldb.WithFS(cfs))
 	if err != nil {
 		t.Fatalf("waldb.Open: %v", err)
 	}
@@ -246,8 +391,8 @@ func relocateKilledAt(t *testing.T, setDataDir bool, at int64) (relocCase, int64
 			t.Fatalf("power loss at the return: %v", err)
 		}
 	}
-	// The process dies here: every later log write fails, so the close
-	// cannot make durable what the failed step did not.
+	// The machine is down: every later log operation, the close's
+	// included, fails.
 	_ = h.Close()
 
 	if !fired {
@@ -256,12 +401,18 @@ func relocateKilledAt(t *testing.T, setDataDir bool, at int64) (relocCase, int64
 		}
 		return c, 0
 	}
+	if cfs.crashErr != nil {
+		t.Fatalf("power loss at op %d: %v", at, cfs.crashErr)
+	}
+	if n := cfs.reached.Load(); n != 0 {
+		t.Fatalf("%d log operations reached the files after the power loss at op %d", n, at)
+	}
 	var inj *errfs.InjectedError
-	if !errors.As(callErr, &inj) {
+	if cfs.fault == nil || !errors.As(callErr, &inj) {
 		t.Fatalf("RelocateReplica with a failed log op at %d = %+v, %v; want the injected error", at, res, callErr)
 	}
-	t.Logf("killed at op %d (%s): %v", inj.OpCount, inj.Operation, callErr)
-	return c, inj.OpCount
+	t.Logf("killed at op %d (%s): %v", cfs.fault.OpCount, cfs.fault.Operation, callErr)
+	return c, cfs.fault.OpCount
 }
 
 // recordsNameNew reports whether the log's records name c's new place, and
