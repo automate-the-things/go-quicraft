@@ -3103,7 +3103,7 @@ func (r *raft) sendAppend(to uint64) {
 			// The first probe after the peer left the snapshot wait starts
 			// the retry timer and records the last entry it carried (see
 			// remote.armSnapshotProbe).
-			rm.armSnapshotProbe(snapshotAckWaitMultiplier*r.electionTimeout, lastSent(prevLogIndex, entries))
+			rm.armSnapshotProbe(snapshotAckWaitMultiplier*r.electionTimeout, lastSent(prevLogIndex, entries), len(entries) == 0)
 		}
 		return
 	}
@@ -3181,7 +3181,7 @@ func (r *raft) sendWitnessAppend(to uint64) {
 			// The first probe after the peer left the snapshot wait starts
 			// the retry timer and records the last entry it carried (see
 			// remote.armSnapshotProbe).
-			rm.armSnapshotProbe(snapshotAckWaitMultiplier*r.electionTimeout, lastSent(prevLogIndex, entries))
+			rm.armSnapshotProbe(snapshotAckWaitMultiplier*r.electionTimeout, lastSent(prevLogIndex, entries), len(entries) == 0)
 		}
 		return
 	}
@@ -3654,6 +3654,10 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 	answers := rm.answersSnapshotProbe(msg.LogIndex)
 	if answers {
 		rm.snapshotProbeAnswered()
+	} else {
+		// One at the index an empty probe checks leads to one more probe
+		// when the timer runs out (remote.noteSnapshotProbeAck).
+		rm.noteSnapshotProbeAck(msg.LogIndex)
 	}
 	updated := rm.update(msg.LogIndex)
 	if answers {
@@ -4459,9 +4463,23 @@ func (r *raft) handleSnapshotStatus(msg proto.Message) error {
 // heartbeats would re-send it for the rest of the term. Unanswered for the
 // interval, the leader sends its latest snapshot again.
 func (r *raft) tickSnapshotWaits() {
-	expire := func(peers map[uint64]*remote) {
+	expire := func(peers map[uint64]*remote, sendProbe func(uint64)) {
 		for id, rm := range peers {
 			if rm.tickSnapshotProbe() {
+				if rm.extraSnapshotProbe() {
+					// The probe was acknowledged only at the index it checks,
+					// which the snapshot's own acknowledgement also carries:
+					// one more probe, not the snapshot
+					// (remote.noteSnapshotProbeAck).
+					slog.Debug("probe after a snapshot acknowledged only at its index, probing again",
+						"shard", r.shardID,
+						"replica", r.replicaID,
+						"peer", id,
+						"next", rm.next,
+					)
+					sendProbe(id)
+					continue
+				}
 				slog.Warn("probe after a snapshot unanswered, sending the latest snapshot",
 					"shard", r.shardID,
 					"replica", r.replicaID,
@@ -4484,9 +4502,9 @@ func (r *raft) tickSnapshotWaits() {
 			}
 		}
 	}
-	expire(r.remotes)
-	expire(r.observers)
-	expire(r.witnesses)
+	expire(r.remotes, r.sendAppend)
+	expire(r.observers, r.sendAppend)
+	expire(r.witnesses, r.sendWitnessAppend)
 }
 
 // lastSent returns the index of the last entry of an append whose previous

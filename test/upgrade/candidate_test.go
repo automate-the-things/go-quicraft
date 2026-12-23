@@ -1,9 +1,11 @@
 package upgrade
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -23,10 +25,7 @@ func TestPreviousCandidate(t *testing.T) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), "git", args...)
 		cmd.Dir = repo
-		cmd.Env = append(os.Environ(),
-			"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
-			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
-			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
+		cmd.Env = candidateGitEnv()
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
@@ -221,5 +220,78 @@ func TestPreviousCandidate(t *testing.T) {
 	// A ten-digit field in the tag asked about is refused the same way.
 	if got, err := run("v1.0.0-rc.1234567890", "HEAD"); err == nil {
 		t.Errorf("previous-candidate.sh v1.0.0-rc.1234567890 HEAD passed with %q; want a refusal", got)
+	}
+}
+
+// candidateGitEnv is the environment of TestPreviousCandidate's git commands:
+// no global or system configuration, a fixed identity and gitFixtureSettings.
+func candidateGitEnv() []string {
+	return gitFixtureEnv(append(os.Environ(),
+		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
+		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
+		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid"))
+}
+
+// TestPreviousCandidateGitRunsNoBackgroundMaintenance: TestPreviousCandidate's
+// repository runs no background gc or maintenance (#1202).
+func TestPreviousCandidateGitRunsNoBackgroundMaintenance(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not on PATH")
+	}
+	requireGitFixtureSettings(t, "candidateGitEnv", candidateGitEnv())
+}
+
+// gitFixtureSettings switch off every background gc and maintenance path of
+// git (#1202). `git commit` and a push received by a bare repository can start
+// a detached `git maintenance run --auto` or `git gc --auto`, which goes on
+// writing into .git/objects after the command returns; t.TempDir's RemoveAll
+// then fails with "directory not empty".
+var gitFixtureSettings = [...][2]string{
+	{"gc.auto", "0"},
+	{"gc.autoDetach", "false"},
+	{"maintenance.auto", "false"},
+	{"receive.autogc", "false"},
+}
+
+// gitFixtureEnv returns env with gitFixtureSettings added as command-scope
+// configuration (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n),
+// after any pairs env already carries. Being environment, the settings also
+// reach every git a script under test runs. Every git command of a test
+// repository in this package runs with an environment built by it.
+func gitFixtureEnv(env []string) []string {
+	n := 0
+	out := make([]string, 0, len(env)+1+2*len(gitFixtureSettings))
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "GIT_CONFIG_COUNT="); ok {
+			if c, err := strconv.Atoi(v); err == nil {
+				n = c
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	for i, kv := range gitFixtureSettings {
+		out = append(out,
+			fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", n+i, kv[0]),
+			fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", n+i, kv[1]))
+	}
+	return append(out, fmt.Sprintf("GIT_CONFIG_COUNT=%d", n+len(gitFixtureSettings)))
+}
+
+// requireGitFixtureSettings fails t unless git, run in a scratch directory
+// under env, reads every gitFixtureSettings value.
+func requireGitFixtureSettings(t *testing.T, helper string, env []string) {
+	t.Helper()
+	dir := t.TempDir()
+	// The settings are listed again here, so the check does not shrink with
+	// gitFixtureSettings.
+	for _, kv := range [...][2]string{{"gc.auto", "0"}, {"gc.autoDetach", "false"}, {"maintenance.auto", "false"}, {"receive.autogc", "false"}} {
+		cmd := exec.CommandContext(t.Context(), "git", "config", "--get", kv[0])
+		cmd.Dir, cmd.Env = dir, env
+		out, err := cmd.Output()
+		if got := strings.TrimSpace(string(out)); err != nil || got != kv[1] {
+			t.Errorf("%s: git reads %s = %q (%v), want %q: a background gc or maintenance run "+
+				"can still write into .git/objects while t.TempDir removes it", helper, kv[0], got, err, kv[1])
+		}
 	}
 }

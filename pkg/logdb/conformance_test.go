@@ -325,12 +325,12 @@ func assertRemovedIdentities(t *testing.T, where string, got, want map[uint64]st
 			"follows the removal.\n"+
 			"If this fails for waldb only, the field did not reach the record "+
 			"encoding: waldb's snapshot record carries its OWN membership "+
-			"section (membershipSectionVersion, currently v5), independent of "+
+			"section (membershipSectionVersion, currently 1, one layout with "+
+			"every field written unconditionally), independent of "+
 			"proto.Membership. It must be counted in membershipSize, marshaled "+
-			"in walShard.writeSnapshot AFTER the v4 session-policy tail (so v3 "+
-			"and v4 sections keep their existing offsets), and read back in "+
-			"walShard.replaySnapshot under a sectionVersion >= v5 guard, ahead "+
-			"of that function's trailing-bytes check.",
+			"in walShard.writeSnapshot, and read back in "+
+			"walShard.replaySnapshot ahead of that function's trailing-bytes "+
+			"check.",
 			where, got, len(got), want, len(want))
 	}
 	for id, identity := range want {

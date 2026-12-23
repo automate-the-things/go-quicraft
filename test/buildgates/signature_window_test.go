@@ -30,14 +30,14 @@ func newSigFixture(t *testing.T) *sigFixture {
 	root := t.TempDir()
 	f := &sigFixture{
 		dir: filepath.Join(root, "repo"),
-		env: []string{
+		env: gitFixtureEnv([]string{
 			"PATH=/usr/local/bin:/usr/bin:/bin",
 			"HOME=" + root,
 			"GIT_CONFIG_NOSYSTEM=1",
 			"GIT_CONFIG_GLOBAL=" + os.DevNull,
 			"GIT_AUTHOR_NAME=Signer", "GIT_AUTHOR_EMAIL=" + sigFixtureEmail,
 			"GIT_COMMITTER_NAME=Signer", "GIT_COMMITTER_EMAIL=" + sigFixtureEmail,
-		},
+		}),
 	}
 	key := filepath.Join(root, "key")
 	f.run(t, root, "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", key)

@@ -180,8 +180,12 @@ fetch() {
 
 generate() {
   say "regenerating $PROFILE_REL documents"
+  # PERF_SYSTEMS is space-separated; --systems takes the names joined by commas.
+  local systems
+  # shellcheck disable=SC2086 # word splitting collapses runs of spaces
+  systems=$(echo $PERF_SYSTEMS | tr ' ' ',')
   ( cd "$PERF_DIR" && GOWORK=off go build -o perfcompare ./cmd/perfcompare/ && \
-    ./perfcompare generate --profile="$PROFILE_REL" --systems="$PERF_SYSTEMS" )
+    ./perfcompare generate --profile="$PROFILE_REL" --systems="$systems" )
 }
 
 # require_run_success leaves the local profile unchanged when the suite failed.
