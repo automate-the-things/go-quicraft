@@ -2,10 +2,10 @@ module github.com/jeremyhahn/go-quicraft/tools/gotestsum
 
 go 1.27.5
 
-tool (
-	github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod
-	gotest.tools/gotestsum
-)
+tool gotest.tools/gotestsum
+
+// Licence detection for make licence-check (scripts/licence-check.sh).
+tool github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod
 
 require (
 	dario.cat/mergo v1.0.0 // indirect
