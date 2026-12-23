@@ -734,6 +734,23 @@ func isSealedLogWrite(err error) bool {
 	return waldb.IsCleanRefusal(err, ErrBarrierSealed)
 }
 
+// importRecordMayBeDurable reports whether a failed SaveSnapshot of an import
+// may still have left its record on disk: the store is poisoned (its fdatasync
+// failed, so neither the record nor a rollback is known durable), or the
+// write was not rolled back cleanly. The import's directory must then stay,
+// since the record may replay at the next open and name it.
+func importRecordMayBeDurable(err error) bool {
+	if errors.Is(err, waldb.ErrDBPoisoned) {
+		return true
+	}
+	var batchErr *waldb.BatchWriteError
+	if errors.As(err, &batchErr) {
+		return true
+	}
+	var walErr *waldb.WALWriteError
+	return errors.As(err, &walErr)
+}
+
 // unsealNotifier is the optional Barrier capability the engine's sealed-write
 // hold waits on; seal.Barrier implements it.
 type unsealNotifier interface {
@@ -8409,7 +8426,7 @@ func (h *Host) PauseShard(ctx context.Context, shardID uint64) error {
 	// mean the shard is paused, and no holder keeps it longer than a
 	// leadership transfer.
 	ns.pauseGate.lock(nil)
-	if !ns.paused.Swap(true) && ns.isLeader.Load() {
+	if !ns.paused.Swap(true) && h.replicaLeads(ns, engNode) {
 		h.transferBeforePause(ctx, ns, engNode, "pause")
 	}
 	h.engine.BeginPause(engNode)
@@ -8424,11 +8441,28 @@ func (h *Host) PauseShard(ctx context.Context, shardID uint64) error {
 	return nil
 }
 
+// replicaLeads reports whether this replica leads the shard by the host's
+// view or by its Raft. The view is updated by the engine's leader callback,
+// which can lag Raft: a listener callback still running for an earlier event
+// holds it back. A failed node's Raft steps no further and may still report
+// it leads, so only a node that has not failed is asked.
+func (h *Host) replicaLeads(ns *nodeState, engNode *engine.Node) bool {
+	if ns.isLeader.Load() {
+		return true
+	}
+	if engNode == nil || engNode.IsFailed() {
+		return false
+	}
+	leaderID, _ := engNode.LeaderAndTerm()
+	return leaderID == ns.replicaID
+}
+
 // transferBeforePause hands a leader's shard to the reachable voter with the
 // highest replicated index and waits, bounded by ctx and one election
-// timeout, for this replica to step down. With no voter to hand to it waits
-// out the timeout; PauseShard proceeds either way. The engine node is not paused
-// yet, so the step worker still runs the transfer.
+// timeout, for this replica to step down by its view and its Raft
+// (replicaLeads). With no voter to hand to it waits out the timeout;
+// PauseShard proceeds either way. The engine node is not paused yet, so the
+// step worker still runs the transfer.
 func (h *Host) transferBeforePause(ctx context.Context, ns *nodeState, engNode *engine.Node, before string) {
 	timeout := time.Duration(ns.cfg.ElectionRTT*h.cfg.RTTMillisecond) * time.Millisecond
 	deadline := time.NewTimer(timeout)
@@ -8437,7 +8471,7 @@ func (h *Host) transferBeforePause(ctx context.Context, ns *nodeState, engNode *
 	defer tick.Stop()
 
 	requested := false
-	for ns.isLeader.Load() {
+	for h.replicaLeads(ns, engNode) {
 		if !requested {
 			// The progress view is published by the step worker once it is
 			// asked for, so the first read may still be empty.
@@ -8473,7 +8507,9 @@ func (h *Host) transferBeforePause(ctx context.Context, ns *nodeState, engNode *
 // shard waits at most its election timeout), all shards at once. Without it
 // a graceful Close stops a leader silently and the survivors sit out an
 // election timeout (and any leader lease) before they campaign. A paused
-// shard is skipped: its engine is not stepping. So is a shard with no other
+// shard is skipped: its engine is not stepping. A shard is handed over when
+// the host's view or its Raft says this replica leads (replicaLeads), since
+// the view can lag Raft. A shard with no other voter is skipped: no other
 // voter: no transfer target can appear. ctx ends the wait early: Close
 // bounds it by ShutdownTimeout.
 func (h *Host) transferBeforeClose(ctx context.Context) {
@@ -8483,11 +8519,11 @@ func (h *Host) transferBeforeClose(ctx context.Context) {
 	var wg sync.WaitGroup
 	h.nodes.Range(func(_, value any) bool {
 		ns, ok := value.(*nodeState)
-		if !ok || ns.stopped.Load() || ns.paused.Load() || !ns.isLeader.Load() {
+		if !ok || ns.stopped.Load() || ns.paused.Load() {
 			return true
 		}
 		engNode := h.engine.GetNode(ns.shardID)
-		if engNode == nil {
+		if engNode == nil || !h.replicaLeads(ns, engNode) {
 			return true
 		}
 		if m, err := h.getMembershipFromPeer(ns.shardID); err != nil || len(m.Nodes) < 2 {
@@ -10081,6 +10117,20 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 		Compression: header.Compression,
 	}
 	if saveErr := h.logdb.SaveSnapshot(shardID, replicaID, logdbSnap); saveErr != nil {
+		if importRecordMayBeDurable(saveErr) {
+			// The log store cannot say the record is absent: it may replay at
+			// the next open and name this directory, so the directory stays.
+			// A retry in this process is refused with
+			// *ImportSnapshotDirExistsError; after a restart it either
+			// completes the recorded import or is refused because the record
+			// did not survive.
+			published = false
+			h.logger.Warn("quicraft: import kept its snapshot directory: the log store "+
+				"failed while recording it and the record may be on disk; restart and "+
+				"repeat the import with the same artifact",
+				"shard", shardID, "replica", replicaID, "index", header.Index,
+				"dir", snapDir, "error", saveErr)
+		}
 		return saveErr
 	}
 	// Recorded: the directory is now the shard's snapshot and the rollback above
@@ -13986,6 +14036,105 @@ func (h *Host) resolveRecoveredTerm(lr *logdb.LogReader, shardID, replicaID, ind
 	return 0, ErrRecoveredTermUnknown
 }
 
+// recoverEntryRange returns the replica's first log index and entry count,
+// repairing a stale prefix below the recorded snapshot at snapIndex (0 when
+// none is recorded) and refusing a log compacted past it. See
+// recoverLogReader.
+func (h *Host) recoverEntryRange(shardID, replicaID, snapIndex uint64) (uint64, uint64, error) {
+	firstIndex, entryCount, err := h.logdb.EntryRange(shardID, replicaID)
+	if err != nil {
+		// SELF-HEAL: a stale prefix left below a recorded snapshot.
+		//
+		// A replica whose log floor was never advanced past a snapshot it
+		// recorded holds {1..k} U {N+1..M} — a hole EntryRange correctly reports
+		// as ErrLogGapDetected, which otherwise makes StartShard fail FOREVER:
+		// nothing compacts it (SnapshotEntries has no default) and
+		// RequestCompaction cannot run on an unloaded shard. The way in is a
+		// crash inside ImportSnapshot between recording the snapshot and
+		// advancing the floor — a window that exists by construction — or a
+		// data directory written by a receive path that did not advance the
+		// floor.
+		//
+		// The snapshot subsumes every index at or below it, so removing that
+		// prefix loses nothing and is exactly what the writer should have done.
+		// Repairing here rescues replicas ALREADY wedged in the field, which a
+		// write-path fix alone cannot do.
+		//
+		// Strictly conditional: only when a snapshot is recorded (snapIndex > 0),
+		// only on ErrLogGapDetected. Any other error, or a gap with no snapshot
+		// covering it, still fails closed — a hole with nothing to subsume it is
+		// real data loss and must not be silently papered over.
+		if !errors.Is(err, logdb.ErrLogGapDetected) || snapIndex == 0 {
+			return 0, 0, err
+		}
+		h.logger.Warn("log entry index holed below a recorded snapshot; removing the "+
+			"subsumed prefix to repair recovery",
+			"shard_id", shardID, "replica_id", replicaID, "snapshot_index", snapIndex)
+		if rmErr := h.logdb.RemoveEntriesTo(shardID, replicaID, snapIndex); rmErr != nil {
+			// Report why the REPAIR failed, not the gap that prompted it.
+			// Returning the stale ErrLogGapDetected here would present a storage
+			// failure (a write-gate rejection, a failed fsync, a closed DB) as a
+			// permanent log hole, sending the operator after data corruption that
+			// did not happen while hiding the fault that actually blocked recovery.
+			return 0, 0, rmErr
+		}
+		firstIndex, entryCount, err = h.logdb.EntryRange(shardID, replicaID)
+		if err != nil {
+			return 0, 0, err
+		}
+		h.logger.Info("log entry index repaired",
+			"shard_id", shardID, "replica_id", replicaID,
+			"first_index", firstIndex, "entry_count", entryCount)
+	}
+
+	// Refuse a compaction floor above the recorded snapshot.
+	//
+	// Every entry at or below the floor is gone, and only a snapshot record
+	// at or above the floor stands in for them. Every writer of the floor
+	// records its snapshot first and never compacts past it: a local snapshot
+	// (internal/engine snapshot pool: SaveSnapshot, then compactCoveredLog
+	// at snapshotIndex minus the overhead), a receive (messagehandler: the
+	// record, then RemoveEntriesTo(snapshotIndex)), an import (the record,
+	// then advanceImportLogFloor(index)), the self-heal above
+	// (RemoveEntriesTo(ss.Index)) and a re-encryption (the record, then the
+	// source's floor). A crash between the two writes leaves the floor BELOW
+	// the record. A removed replica takes its floor with it and is refused
+	// before this point (refuseRetiredReplica). So a floor above the record
+	// means the record was lost after the floor was made durable — a WAL
+	// repair that cut the snapshot record while the separate floor file kept
+	// the floor — and starting would run an empty state machine over a log
+	// with no beginning.
+	//
+	// LogDB has no floor reader, but IterateEntries answers ErrCompacted for
+	// any index at or below the floor, so a read of the one index after the
+	// snapshot tells.
+	if err := h.refuseFloorAboveSnapshot(shardID, replicaID, snapIndex); err != nil {
+		return 0, 0, err
+	}
+	return firstIndex, entryCount, nil
+}
+
+// refuseFloorAboveSnapshot fails with an error wrapping
+// logdb.ErrLogGapDetected when the replica's log is compacted past snapIndex,
+// its recorded snapshot index (0 when none is recorded). See recoverLogReader.
+func (h *Host) refuseFloorAboveSnapshot(shardID, replicaID, snapIndex uint64) error {
+	if snapIndex == math.MaxUint64 {
+		return nil
+	}
+	_, _, err := h.logdb.IterateEntries(nil, 0, shardID, replicaID, snapIndex+1, snapIndex+2, 1)
+	switch {
+	case errors.Is(err, logdb.ErrCompacted):
+		return fmt.Errorf("shard %d replica %d: the log is compacted past "+
+			"index %d but no snapshot covers it (recorded snapshot index %d); "+
+			"restore the replica from a backup or an exported snapshot, or "+
+			"replace it with a new replica: %w",
+			shardID, replicaID, snapIndex+1, snapIndex, logdb.ErrLogGapDetected)
+	case err != nil && !errors.Is(err, logdb.ErrUnavailable):
+		return err
+	}
+	return nil
+}
+
 // recoverLogReader initializes a LogReader from persisted LogDB state on
 // restart. It applies the latest snapshot (setting the compaction boundary
 // and membership), restores the hard state, and sets the entry range so
@@ -14018,8 +14167,10 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	if err != nil && !errors.Is(err, logdb.ErrNoSnapshot) {
 		return false, err
 	}
+	var snapIndex uint64
 	if err == nil && ss.Index > 0 {
 		persisted = true
+		snapIndex = ss.Index
 		// Resolve the snapshot data file path and size so the raft
 		// layer can send InstallSnapshot to followers after recovery.
 		// The LogDB stores the snapshot directory; the data file is
@@ -14103,50 +14254,9 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	// Step 3: Restore the tracked entry range so LogReader knows which
 	// indices are available in LogDB. This is O(1) -- it does not load
 	// entry payloads.
-	firstIndex, entryCount, err := h.logdb.EntryRange(shardID, replicaID)
+	firstIndex, entryCount, err := h.recoverEntryRange(shardID, replicaID, snapIndex)
 	if err != nil {
-		// SELF-HEAL: a stale prefix left below a recorded snapshot.
-		//
-		// A replica whose log floor was never advanced past a snapshot it
-		// recorded holds {1..k} U {N+1..M} — a hole EntryRange correctly reports
-		// as ErrLogGapDetected, which otherwise makes StartShard fail FOREVER:
-		// nothing compacts it (SnapshotEntries has no default) and
-		// RequestCompaction cannot run on an unloaded shard. The way in is a
-		// crash inside ImportSnapshot between recording the snapshot and
-		// advancing the floor — a window that exists by construction — or a
-		// data directory written by a receive path that did not advance the
-		// floor.
-		//
-		// The snapshot subsumes every index at or below it, so removing that
-		// prefix loses nothing and is exactly what the writer should have done.
-		// Repairing here rescues replicas ALREADY wedged in the field, which a
-		// write-path fix alone cannot do.
-		//
-		// Strictly conditional: only when a snapshot is recorded (ss.Index > 0),
-		// only on ErrLogGapDetected. Any other error, or a gap with no snapshot
-		// covering it, still fails closed — a hole with nothing to subsume it is
-		// real data loss and must not be silently papered over.
-		if !errors.Is(err, logdb.ErrLogGapDetected) || ss.Index == 0 {
-			return false, err
-		}
-		h.logger.Warn("log entry index holed below a recorded snapshot; removing the "+
-			"subsumed prefix to repair recovery",
-			"shard_id", shardID, "replica_id", replicaID, "snapshot_index", ss.Index)
-		if rmErr := h.logdb.RemoveEntriesTo(shardID, replicaID, ss.Index); rmErr != nil {
-			// Report why the REPAIR failed, not the gap that prompted it.
-			// Returning the stale ErrLogGapDetected here would present a storage
-			// failure (a write-gate rejection, a failed fsync, a closed DB) as a
-			// permanent log hole, sending the operator after data corruption that
-			// did not happen while hiding the fault that actually blocked recovery.
-			return false, rmErr
-		}
-		firstIndex, entryCount, err = h.logdb.EntryRange(shardID, replicaID)
-		if err != nil {
-			return false, err
-		}
-		h.logger.Info("log entry index repaired",
-			"shard_id", shardID, "replica_id", replicaID,
-			"first_index", firstIndex, "entry_count", entryCount)
+		return false, err
 	}
 	if entryCount > 0 {
 		persisted = true

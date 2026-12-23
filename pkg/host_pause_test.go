@@ -296,3 +296,16 @@ func TestPauseShard_ResumeBehindPauseHonoursCtx(t *testing.T) {
 		t.Fatal("ResumeShard left a flag set")
 	}
 }
+
+// TestPauseShard_RaftLeadsAheadOfTheView pauses a replica whose Raft leads
+// while its host's view does not yet, held so by a listener still running
+// for an earlier event: the pause hands leadership over all the same.
+func TestPauseShard_RaftLeadsAheadOfTheView(t *testing.T) {
+	c, x := newRaftAheadOfViewCluster(t)
+	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
+	defer cancel()
+	if err := c.hosts[x-1].PauseShard(ctx, transferShard); err != nil {
+		t.Fatalf("PauseShard: %v", err)
+	}
+	c.awaitHandedOver(x)
+}
