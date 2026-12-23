@@ -43,7 +43,7 @@ The transport is implemented in `pkg/internal/transport/` as a concrete
 `QUICTransport` type. There is no `Transport` interface: the engine holds
 `*QUICTransport` directly, because there is one implementation and the send path
 is hot. The underlying QUIC library is
-[quic-go](https://github.com/quic-go/quic-go) v0.65.0 (see `go.mod`).
+[quic-go](https://github.com/quic-go/quic-go) v0.66.0 (see `go.mod`).
 v0.60.0 is a hard floor, not merely the current requirement: below it, packet
 protection is built with the general `cipher.NewGCM` and a process panics under
 `GODEBUG=fips140=only`. See
@@ -61,6 +61,8 @@ Source files:
 | `flags.go`            | `FlagSnapshot` and `FlagPeerProof`, the frame flags defined outside `frame.go` |
 | `peerproof.go`        | Peer verification: the two TLS exporter values of a connection, the peer-proof frame and its reader |
 | `tls.go`              | mTLS config builder (`buildMTLSTLS`), CA bundle parsing, revocation callback |
+| `tls_reload.go`       | In-place swap of the certificate, key and CA pool            |
+| `tls_curves_fips.go` / `tls_curves_nofips.go` | The key-exchange groups of a `-tags fips` build and of a standard build |
 | `revocation/`         | CRL/OCSP checker with hot reload and negative caching       |
 | `config.go`           | Internal `Config`, defaults, validation, metric label sets  |
 | `handler.go`          | `MessageHandler` and `PeerAuth`                             |
@@ -68,6 +70,8 @@ Source files:
 | `snapshot_recv.go`    | Snapshot receiver: concurrency, memory, rate and liveness bounds |
 | `shutdown_tracker.go` | Lock-free in-flight counter that can reject new work atomically |
 | `errors.go`           | Typed transport errors and QUIC application error codes     |
+| `events.go`           | Runs event callbacks isolated from the transport's own goroutines |
+| `sockopt_unix.go` / `sockopt_windows.go` | Listener socket buffer sizes per platform |
 | `netfault_on.go` / `netfault_off.go` | Build-tagged (`quicraft_netfault`) partition injector; compiled away in normal builds |
 
 ## Connection management
@@ -521,7 +525,8 @@ Key properties:
   `TransportConfig.DisableCompression` turns it off entirely.
 - **Heartbeat fast path.** A heartbeat-only batch uses `sendHeartbeatBatch`,
   which writes through a `MessageBatch` header prefix pre-serialized once in
-  `Start` (`BinVer`, `DeploymentID`, `SourceEpoch`, `SourceAddress`), computes
+  `Start` (`BinVer`, `DeploymentID`, `SourceEpoch`, `MaxBinVer`,
+  `SourceAddress`), computes
   the frame size from the constant `proto.HeartbeatMessageSize` (100 bytes), and
   skips compression. The wire result is an ordinary `FlagNone` frame.
 - **Write deadline.** `sendWriteDeadline` is 2 s, kept short so a peer restart is
@@ -901,9 +906,7 @@ can reserve under the two reservations above, 128 MB at today's constants. The
 default is `config.DefaultMessageReceiveBudgetFrames` (4) of those, 512 MB, and
 `Validate` rejects a budget below one with `*MaxMessageReceiveMemoryTooSmallError`.
 Because the default and the receive path both build on `proto.DecodeCharge`, a
-change to the frame size or the decode factor moves both together. A fixed
-256 MB held two maximum-size frames, and the wire-byte per-peer cap let one
-peer hold both.
+change to the frame size or the decode factor moves both together.
 
 The sub-budget is keyed on the peer's authenticated node identity, not on
 `*quic.Conn`. A per-connection key bounds nothing: `MaxConnectionsPerIP` is 16,
@@ -1101,24 +1104,24 @@ Every message and snapshot chunk is wrapped in an 8-byte binary frame header:
 | Field   | Offset | Size   | Value                             |
 |---------|--------|--------|-----------------------------------|
 | Magic   | 0      | 2      | `0x51 0x43` ("QC" for QuicRaft)   |
-| Version | 2      | 1      | `0x01` exactly (`transport.WireVersion`) |
+| Version | 2      | 1      | `0x01` (`transport.WireVersion`)  |
 | Flags   | 3      | 1      | Bitfield (see below)              |
 | Length  | 4      | 4      | uint32 big-endian, max 16 MB      |
 
 Maximum frame payload: `MaxFrameSize = 16 * 1024 * 1024` (16 MB).
 
-**Version validation:** the byte is gated on **exact equality** with
-`transport.WireVersion` -- any other value, 0x00 and 0xFF alike, returns
-`ErrUnsupportedVersion`. Rejecting 0x00 keeps an uninitialized buffer from
-being read as a valid frame; rejecting everything above keeps a peer built from
-another commit from being misparsed rather than refused. There is no accepted
-range, because there is no version other than 1 to accept.
+**Version validation:** `ValidateFrameHeaderWindow` accepts the closed set
+`{transport.WireVersion, transport.PreviousWireVersion}`, both `0x01` today.
+Any other value, 0x00 and 0xFF alike, returns a `*FrameVersionError` naming the
+version found and the two accepted; it matches `ErrUnsupportedVersion` under
+`errors.Is`. Rejecting 0x00 keeps an uninitialized buffer from being read as a
+valid frame. The gate is a set and not a range, so it does not widen when the
+constant moves.
 
-`transport.WireVersion`, like every format version in this repository, is
-pinned at 1 until the first production release. A frame layout change before
-then is made in place and every peer is rebuilt, so the byte does not move for
-it, and two builds from different commits can disagree on layout while both
-stamp `0x01`. See [Compatibility](../compatibility/architecture.md).
+A release that changes the frame layout moves `transport.WireVersion` and sets
+`PreviousWireVersion` to the value it replaced. Two builds from different
+unreleased commits can still disagree on layout while both stamp `0x01`. See
+[format versioning](../compatibility/architecture.md#format-versioning).
 
 **Decompression limit:** Payloads are decompressed only if the decompressed
 size is within `MaxDecompressedSize`, which is PINNED to `MaxFrameSize` (16 MB)
@@ -1201,8 +1204,9 @@ bounds and version gates are specified once, in
 [`../wire-protocol/engineering.md`](../wire-protocol/engineering.md). The facts
 this layer depends on:
 
-- `MessageBatch.BinVer` must equal `proto.WireVersion` exactly, and
-  `DeploymentID` must equal this host's; a mismatch drops the whole batch.
+- `MessageBatch.BinVer` must be in this host's wire window,
+  `{proto.WireVersion, proto.PreviousWireVersion}`, and `DeploymentID` must
+  equal this host's; a mismatch drops the whole batch.
 - `SourceAddress` and `SourceEpoch` are in-band and unauthenticated by mTLS;
   see [Per-node SANs](#per-node-sans-are-a-hard-deployment-precondition).
 - A decoded `Entry.Cmd` aliases the receive buffer until the transport detaches
@@ -1536,6 +1540,7 @@ change.
 | `CompareAndRegister`  | `CompareAndSwap`: restore a prior mapping on rollback   |
 | `AddressInUse`        | Whether *any* shard still resolves a replica to an address |
 | `ReplicasAt`          | Every `(shardID, replicaID)` currently routed to an address |
+| `Addresses`           | Every distinct registered address; a certificate reload checks SAN exclusivity against each |
 | `Count`               | Number of registered nodes                              |
 
 The compare-and-swap variants are not conveniences. A sender the committed
@@ -1656,7 +1661,7 @@ Targets: `make test-transport`, `make bench-transport`, `make ci-fuzz-seeds`,
 | Layer | What it covers |
 |---|---|
 | **Unit** (`pkg/internal/transport/*_test.go`) | frame encode/decode, the stream pool, connection admission and per-IP limits, the mTLS config builder, node-identity derivation, the revocation checker's CRL reload and OCSP cache |
-| **Fuzz** (build tag `quicraft_fuzz`) | `FuzzFrameHeaderRoundTrip`, `FuzzFrameHeaderUnmarshalCrash`, `FuzzFrameWithPayload`, `FuzzMessageFrameDecode`, `FuzzHeartbeatDetection`: frame-header and payload decoding against arbitrary bytes. The transport is the one place in the repository where the input is genuinely adversarial. `make ci-fuzz-seeds` replays the seed corpora; `make ci-fuzz-mutation` runs a bounded mutation pass per target. |
+| **Fuzz** (build tag `quicraft_fuzz`) | `FuzzFrameHeaderRoundTrip`, `FuzzFrameHeaderUnmarshalCrash`, `FuzzFrameWithPayload`, `FuzzMessageFrameDecode`, `FuzzHeartbeatDetection`, `FuzzSnapshotHeaderRoundTrip`, `FuzzSnapshotHeaderUnmarshalCrash`, `FuzzSnapshotChunkRoundTrip`, `FuzzSnapshotChunkStreamCrash`, and `FuzzParseCRLs` in `revocation/`: frame, snapshot-stream, payload and CRL decoding against arbitrary bytes. The transport is the one place in the repository where the input is genuinely adversarial. `make ci-fuzz-seeds` replays the seed corpora; `make ci-fuzz-mutation` runs a bounded mutation pass per target. |
 | **Integration** (`test/integration`) | real QUIC connections between real hosts, with real certificates (one leaf per host from a per-cluster CA, `test/testpki`) |
 | **Fault injection** (`test/netfault`, `make ci-netfault`) | directed partitions between live replicas, run over the `test/integration/e2e` and `test/integration/host` suites with the `quicraft_netfault` build tag. It exercises what a process kill cannot: a live leader deposed by a quorum it can no longer reach. |
 
@@ -1671,8 +1676,9 @@ are about.
 **Fixtures**: certificates are generated per test run rather than checked in. A
 checked-in key is a real key.
 
-**Coverage**: the repository floor is `COVER_MIN = 91`, applied to the module total (`make coverage`) and to every
-package under `pkg/` (`make coverage-packages`).
+**Coverage**: the repository floor is `COVER_MIN = 91`, applied to the module
+total (`make coverage`) and to every package under `pkg/`
+(`make coverage-packages`).
 
 ## Observability
 
@@ -1719,6 +1725,6 @@ address, both of which are already public.
 - [Raft Protocol](../raft-consensus/engineering.md) -- snapshot state machine, `SnapshotStatus` sequencing, replication
 - [Engine Pipeline](../raft-consensus/engineering.md) -- step workers, ready loop, LogReader buffer ownership
 - [Encryption](../seal-barrier/architecture.md) -- barrier epochs, at-rest snapshot and WAL sealing
-- [Compatibility](../compatibility/architecture.md) -- wire-version pinning, node identities
+- [Compatibility](../compatibility/architecture.md) -- format versioning, node identities
 - [Session Deduplication](../client-sessions/engineering.md) -- Entry session fields and at-most-once delivery
 - [Deployment](../multi-group-host/user.md) -- certificate issuance, per-node SAN requirements

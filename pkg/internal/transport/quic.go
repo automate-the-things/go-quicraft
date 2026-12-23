@@ -130,6 +130,30 @@ type sendQueue struct {
 	ch     chan proto.Message
 	hbCh   chan proto.Message // high-priority heartbeat channel
 	closed atomic.Bool        // set under sendQueuesMu (write) by retirement or idle prune
+	// bytes is the size of the data messages ch holds, counted only while
+	// the transport has a send queue byte limit (sendQueueByteLimit).
+	// Heartbeats (hbCh) are not counted.
+	bytes atomic.Uint64
+}
+
+// reserve counts size bytes against limit for a message about to enter ch.
+// It refuses when the queue would pass limit, unless the queue counts
+// nothing, so one message larger than the whole limit still goes.
+func (sq *sendQueue) reserve(size, limit uint64) bool {
+	for {
+		cur := sq.bytes.Load()
+		if cur != 0 && (cur+size < cur || cur+size > limit) {
+			return false
+		}
+		if sq.bytes.CompareAndSwap(cur, cur+size) {
+			return true
+		}
+	}
+}
+
+// release gives back size bytes a message counted on its way in.
+func (sq *sendQueue) release(size uint64) {
+	sq.bytes.Add(^(size - 1))
 }
 
 // QUICTransport provides QUIC-based message delivery for the Raft engine.
@@ -1778,13 +1802,60 @@ func (t *QUICTransport) tryEnqueue(addr string, msg proto.Message) (*sendQueue, 
 		if t.enqueueOfferHook != nil {
 			t.enqueueOfferHook(addr)
 		}
+		var size uint64
+		limit := t.sendQueueByteLimit()
+		if limit != 0 && !hb {
+			size = uint64(msg.Size())
+			if !sq.reserve(size, limit) {
+				t.sendQueuesMu.RUnlock()
+				return nil, enqueueFull
+			}
+		}
 		select {
 		case ch <- msg:
 			t.sendQueuesMu.RUnlock()
 			return sq, enqueued
 		default:
+			if size != 0 {
+				sq.release(size)
+			}
 			t.sendQueuesMu.RUnlock()
 			return nil, enqueueFull
+		}
+	}
+}
+
+// sendQueueByteLimit is the byte limit of each send queue, 0 when queues
+// are not bounded by bytes (Config.MaxSendQueueBytes 0 or math.MaxUint64).
+func (t *QUICTransport) sendQueueByteLimit() uint64 {
+	if l := t.cfg.MaxSendQueueBytes; l != math.MaxUint64 {
+		return l
+	}
+	return 0
+}
+
+// tookQueued gives back the bytes msg was counted for when sq's worker
+// took it from sq.ch.
+func (t *QUICTransport) tookQueued(sq *sendQueue, msg proto.Message) {
+	if t.sendQueueByteLimit() != 0 {
+		sq.release(uint64(msg.Size()))
+	}
+}
+
+// closeSendQueue is the end of sq's worker for good: it releases the
+// netfault copies sq holds and, when queues are bounded by bytes, drops
+// the data messages sq still holds and gives back their bytes.
+func (t *QUICTransport) closeSendQueue(sq *sendQueue) {
+	t.netFaultDropQueue(sq)
+	if t.sendQueueByteLimit() == 0 {
+		return
+	}
+	for {
+		select {
+		case m := <-sq.ch:
+			t.tookQueued(sq, m)
+		default:
+			return
 		}
 	}
 }
@@ -1854,7 +1925,7 @@ func (t *QUICTransport) getOrCreateSendQueue(target string) *sendQueue {
 	// A worker a runtime.Goexit ended while the transport stops is not
 	// restarted: the supervisor's stopped callback releases the copies its
 	// queue still holds.
-	supervise.Supervise(&t.wg, t.stopC, func() { t.sendQueueWorker(target, sq) }, func() { t.netFaultDropQueue(sq) })
+	supervise.Supervise(&t.wg, t.stopC, func() { t.sendQueueWorker(target, sq) }, func() { t.closeSendQueue(sq) })
 	t.sendQueuesMu.Unlock()
 	return sq
 }
@@ -1904,7 +1975,7 @@ func (t *QUICTransport) sendQueueWorker(target string, sq *sendQueue) {
 			// Terminal exit after a panic: no worker drains sq again, so
 			// the copies it still holds are released. A restart keeps them
 			// queued for the next iteration.
-			t.netFaultDropQueue(sq)
+			t.closeSendQueue(sq)
 			return
 		}
 	}
@@ -1982,7 +2053,7 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 		// Blocking select: wait for any message type, stop signal, or idle timeout.
 		select {
 		case <-t.stopC:
-			t.netFaultDropQueue(sq)
+			t.closeSendQueue(sq)
 			return
 		case msg := <-sq.hbCh:
 			batch = append(batch[:0], msg)
@@ -2033,6 +2104,7 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 			slog.Debug("send queue idle pruned", "target", target)
 			return
 		case msg := <-sq.ch:
+			t.tookQueued(sq, msg)
 			batch = append(batch[:0], msg)
 
 			// Drain additional buffered messages for batching.
@@ -2040,6 +2112,7 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 			for range 255 {
 				select {
 				case m := <-sq.ch:
+					t.tookQueued(sq, m)
 					batch = append(batch, m)
 				default:
 					break drainLoop

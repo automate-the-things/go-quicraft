@@ -297,6 +297,18 @@ func (w *stepWorker) drainTick(ticker *time.Ticker) {
 // broadcast) and Commit() is ~200ns (marker updates, inmem truncation),
 // with both running at most once per RTT interval.
 func (w *stepWorker) tick() {
+	w.tickNodes()
+	// Host pressure: one worker asks, once per tick, the shard whose store
+	// holds the most log bytes for a snapshot when the host's total has passed
+	// half its limit. Outside nodesMu: the pool enumerates every worker's
+	// nodes.
+	if w.snapshots != nil && w.workerID == 0 {
+		w.snapshots.maybeSnapshotForHost()
+	}
+}
+
+// tickNodes ticks every node this worker owns (see tick).
+func (w *stepWorker) tickNodes() {
 	w.nodesMu.RLock()
 	defer w.nodesMu.RUnlock()
 	for shardID, node := range w.nodes {
@@ -323,6 +335,13 @@ func (w *stepWorker) tick() {
 			w.fireCampaign(shardID, node, campaignTerm)
 		}
 		w.publishLeaderChange(shardID, node)
+		// Byte trigger on a tick: a shard whose stored log bytes have
+		// reached SnapshotLogBytes is asked for a snapshot even when it
+		// applies nothing new, as a full shard that refuses proposals does.
+		// It reads the store's counters only, outside raftMu.
+		if w.snapshots != nil {
+			w.snapshots.maybeSnapshotByBytes(node)
+		}
 	}
 }
 

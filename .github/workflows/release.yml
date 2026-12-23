@@ -838,6 +838,9 @@ jobs:
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           RELEASE_SBOM_ALLOWED_SIGNERS: ${{ vars.RELEASE_SBOM_ALLOWED_SIGNERS }}
+          # Canonical Git release trust anchor for public source exports.
+          # The signer always prefers the anchor tracked in the approved tree.
+          RELEASE_ALLOWED_SIGNERS: ${{ vars.RELEASE_ALLOWED_SIGNERS }}
         run: |
           set -euo pipefail
           python3 scripts/release-sbom.py sign "$RUNNER_TEMP/release-sboms"
@@ -861,11 +864,19 @@ jobs:
       - name: Push release images
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GIT_CONFIG_COUNT: '2'
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: ''
+          GIT_CONFIG_KEY_1: credential.helper
+          GIT_CONFIG_VALUE_1: '!gh auth git-credential'
+          GIT_TERMINAL_PROMPT: '0'
           IMAGE_NAMESPACE: ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}
           TAG: ${{ github.ref_name }}
           APPROVED: ${{ needs.validate.outputs.approved_sha }}
         run: |
           set -euo pipefail
+          : "${GH_TOKEN:?missing GitHub token for remote tag lookup}"
           # Recheck the peeled remote tag immediately before and after each
           # registry upload. A tag move during a push fails publication and
           # prevents the next upload or the creation of a GitHub release.
@@ -908,10 +919,18 @@ jobs:
       # Require the remote tag, peeled, to point at the approved commit; fail on a missing, ambiguous or moved tag.
       - name: Refuse a tag that moved after validation
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GIT_CONFIG_COUNT: '2'
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: ''
+          GIT_CONFIG_KEY_1: credential.helper
+          GIT_CONFIG_VALUE_1: '!gh auth git-credential'
+          GIT_TERMINAL_PROMPT: '0'
           APPROVED: ${{ needs.validate.outputs.approved_sha }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          : "${GH_TOKEN:?missing GitHub token for remote tag lookup}"
           if [ -z "${APPROVED:-}" ]; then
             echo "FAIL: validate published no approved commit. Refusing to publish"
             echo "      an unverified tree; an empty guard is not a passing guard."

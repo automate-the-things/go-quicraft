@@ -1,12 +1,11 @@
 # Observability: CLI
 
 > **Status: NORMATIVE** · Scope: go-quicraft metrics, logging and event
-> notifications · Last verified: 2026-10-13
+> notifications · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 No CLI surface: go-quicraft is a library and ships no binaries (there is no
-`cmd/` directory, and `make build` runs `go build ./...`), so this feature
-contributes no `CommandDefinition` to any parity suite.
+`cmd/` directory, and `make build` runs `go build ./...`).
 
 The library serves no scrape endpoint and writes no log file. It hands the
 embedder a `prometheus.Registry` and an `*slog.Logger`; a `--metrics-port` flag
