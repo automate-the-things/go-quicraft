@@ -817,11 +817,15 @@ committed writes can be lost. Use it only when the alternative is losing the
 shard, and only once you know the excluded replicas are permanently gone rather
 than unreachable.
 
-The procedure: export from the most up-to-date survivor, stop every surviving
-replica, and import on another host with a map naming only the importing
-replica, under a replica ID the shard has never used. Check the data on it, then
-add the other replicas back with new IDs one at a time, each after removing its
-old replica's data. A map naming more than the importing replica, or a replica
+The procedure is the
+[quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum).
+Follow every step of it: it isolates the exporting replica from the other
+survivors and checks that the artifact covers the entries they stored, and an
+import made without those steps can lose acknowledged writes. One replica alone
+is imported, under a replica ID the shard has never used and with a map naming
+only itself; the others join it afterwards as new replicas.
+
+A map naming more than the importing replica, or a replica
 whose log reaches past the snapshot, is refused with
 `*ImportMembershipUnsafeError`. The map is the complete new voting set; the
 artifact's observers and witnesses are dropped, and shard policy (session
