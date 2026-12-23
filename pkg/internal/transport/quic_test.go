@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"runtime"
 	"slices"
 	"strings"
@@ -4120,10 +4121,20 @@ func TestNetFaultSnapshotReception_RejoinDuringRateLimitSleep(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the receiver never read the final chunk")
 	}
+	// The hook signals before the reception is recorded: wait for the
+	// record too, inside the rate-limit sleep, so the rejoin cannot land
+	// between the signal and the record.
+	recordedBy := time.Now().Add(sleep / 2)
 	select {
 	case <-received:
-	case <-time.After(sleep / 2):
+	case <-time.After(time.Until(recordedBy)):
 		t.Fatal("the reception was not reported before the final chunk's rate-limit sleep")
+	}
+	for !slices.Contains(netfault.SnapshotReceptions(replica, cut, math.MaxUint64), stream) {
+		if time.Now().After(recordedBy) {
+			t.Fatal("the reception was not recorded before the final chunk's rate-limit sleep ended")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	rejoin := netfault.RejoinMark(replica)
 	select {
