@@ -107,12 +107,13 @@ func (r *apiGateRepo) removePlanted(version string) {
 	r.write("VERSION", version+"\n")
 }
 
-// run executes the gate and returns its exit code and combined output.
-func (r *apiGateRepo) run(apidiff string) (int, string) {
+// run executes the gate with env added and returns its exit code and
+// combined output.
+func (r *apiGateRepo) run(apidiff string, env ...string) (int, string) {
 	r.t.Helper()
 	cmd := exec.CommandContext(r.t.Context(), "./scripts/api-check.sh")
 	cmd.Dir = r.dir
-	cmd.Env = append(r.env, "API_MODULES=.", "API_DIFF_BIN="+apidiff)
+	cmd.Env = append(append(r.env, "API_MODULES=.", "API_DIFF_BIN="+apidiff), env...)
 	out, err := cmd.CombinedOutput()
 	var exit *exec.ExitError
 	switch {
@@ -256,6 +257,24 @@ func TestAPICheckGate(t *testing.T) {
 		code, out := r.run(apidiff)
 		if code != 1 || !strings.Contains(out, "not approved") {
 			t.Fatalf("exit %d, want 1 with the removal not approved:\n%s", code, out)
+		}
+	})
+
+	// The approval list is the tracked file alone: a list named by the
+	// environment approves nothing.
+	t.Run("approval list from the environment is ignored", func(t *testing.T) {
+		r := newAPIGateRepo(t, "v1.0.0-rc.1")
+		r.removePlanted("1.0.0-rc.2")
+		r.write("elsewhere/approved.txt", approvePlanted)
+		code, out := r.run(apidiff, "API_APPROVED="+filepath.Join(r.dir, "elsewhere", "approved.txt"))
+		if code != 1 || !strings.Contains(out, "not approved") {
+			t.Fatalf("exit %d, want 1 with the removal not approved:\n%s", code, out)
+		}
+		r.write("scripts/api-approved.txt", approvePlanted)
+		r.write("elsewhere/approved.txt", "")
+		code, out = r.run(apidiff, "API_APPROVED="+filepath.Join(r.dir, "elsewhere", "approved.txt"))
+		if code != 0 || !strings.Contains(out, "is approved in scripts/api-approved.txt") {
+			t.Fatalf("exit %d, want 0 with the tracked approval:\n%s", code, out)
 		}
 	})
 

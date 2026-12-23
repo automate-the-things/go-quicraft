@@ -109,11 +109,14 @@ cd "$root"
 
 # An approved change: during the first pre-release cycle of a major, while
 # VERSION is MAJOR.0.0-pre and the base a pre-release of that same MAJOR.0.0,
-# a line "<base> <package> <apidiff line>" in the approved list lets that one
+# a line "<base> <package> <apidiff line>" in the tracked list
+# scripts/api-approved.txt lets that one
 # change pass against that one base. A stable base or a final release honours
 # no entry. An entry for this base that apidiff does not report fails, even
 # when nothing is reported, so the list never outlives the change it names.
-approved=${API_APPROVED:-scripts/api-approved.txt}
+# Only the tracked list is read, so an approval is always a reviewed change
+# to the tree, never a setting of the environment the check runs in.
+approved=scripts/api-approved.txt
 initial_prerelease=0
 case $version in
 "$base_major.0.0-"*)
