@@ -1078,11 +1078,18 @@ func (r *diskGateRepo) write(rel, content string) {
 	writeFile(r.t, p, content, 0o644)
 }
 
+// diskGateEnv is the environment of every git command of a diskGateRepo and
+// of the gate run in it: no global or system configuration, and no
+// background gc or maintenance (gitFixtureEnv).
+func diskGateEnv() []string {
+	return gitIsolatedEnv()
+}
+
 func (r *diskGateRepo) git(args ...string) string {
 	r.t.Helper()
 	cmd := exec.CommandContext(r.t.Context(), "git", args...)
 	cmd.Dir = r.dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = diskGateEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		r.t.Fatalf("git %v: %v\n%s", args, err, out)
@@ -1108,7 +1115,7 @@ func (r *diskGateRepo) gateAt(tag, version string) (string, error) {
 	r.t.Helper()
 	cmd := exec.CommandContext(r.t.Context(), "bash", diskGateScript, tag, version)
 	cmd.Dir = r.dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = diskGateEnv()
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -1120,7 +1127,7 @@ func (r *diskGateRepo) value(id string) string {
 	r.t.Helper()
 	cmd := exec.CommandContext(r.t.Context(), "bash", diskGateScript, "--values")
 	cmd.Dir = r.dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = diskGateEnv()
 	out, _ := cmd.Output()
 	for line := range strings.SplitSeq(string(out), "\n") {
 		if f := strings.SplitN(line, " ", 4); len(f) == 4 && f[2] == id {
@@ -1296,7 +1303,7 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 			r.commit("change the entry layout")
 			cmd := exec.CommandContext(t.Context(), "bash", diskGateScript, diskGateBaseline)
 			cmd.Dir = r.dir
-			cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+			cmd.Env = diskGateEnv()
 			out, err := cmd.CombinedOutput()
 			if tc.wantPass && err != nil {
 				t.Fatalf("%s: gate failed with VERSION 1.0.0: %v\n%s", tc.name, err, out)
@@ -1325,7 +1332,7 @@ func TestDiskFormatGate_VersionedFromRC2(t *testing.T) {
 			r.commit("change the entry layout in place")
 			cmd := exec.CommandContext(t.Context(), "bash", diskGateScript, tag, "1.0.0-rc.2")
 			cmd.Dir = r.dir
-			cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+			cmd.Env = diskGateEnv()
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("gate refused an in-place change since %s: %v\n%s", tag, err, out)

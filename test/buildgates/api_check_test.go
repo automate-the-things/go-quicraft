@@ -59,13 +59,13 @@ func newAPIGateRepo(t *testing.T, tag string) *apiGateRepo {
 	r := &apiGateRepo{t: t, dir: t.TempDir()}
 	// The repository is built with no global or system git configuration, so
 	// it needs no identity or signing setup of the host's.
-	r.env = append(os.Environ(),
+	r.env = gitFixtureEnv(append(os.Environ(),
 		"GIT_CONFIG_GLOBAL="+filepath.Join(r.dir, ".gitconfig-none"),
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_AUTHOR_NAME=gate", "GIT_AUTHOR_EMAIL=gate@example.com",
 		"GIT_COMMITTER_NAME=gate", "GIT_COMMITTER_EMAIL=gate@example.com",
 		"GOWORK=off", "GOFLAGS=-mod=mod",
-	)
+	))
 	r.write("go.mod", apiGateModule)
 	r.write("apigate.go", apiGateSource)
 	r.write("VERSION", strings.TrimPrefix(tag, "v")+"\n")

@@ -9,14 +9,16 @@ available.
 
 | Version | Supported |
 |---------|-----------|
-| The newest `0.x` minor release | Yes. Fixes ship as the next `0.x` release. |
-| Every earlier minor | No |
+| The newest release | Yes. Fixes ship as the next release. |
+| Every earlier release | No |
 
-QuicRaft has not reached 1.0. There is no long-term support branch and no
-backporting: a security fix is released as the next `0.x` version. Before 1.0,
-on-disk formats can change in place, so upgrading may mean wiping a replica's
-data directory and re-syncing it from peers. See [CHANGELOG.md](CHANGELOG.md)
-and [docs/compatibility/](docs/compatibility/architecture.md).
+QuicRaft is in the 1.0 release-candidate phase. There is no long-term support
+branch and no backporting: a security fix ships in the next release. That
+release opens data directories written by the release right before it, from
+v1.0.0-rc.2 on. Directories written by v1.0.0-rc.1 or earlier, or by an alpha,
+are wiped and re-synced or restored. See the
+[upgrade path](docs/compatibility/user.md#upgrade-path) and
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Reporting a vulnerability
 
@@ -26,8 +28,9 @@ Report privately through GitHub's private vulnerability reporting: open the
 repository's **Security** tab and choose **Report a vulnerability**. This
 creates a private advisory visible only to you and the maintainers.
 
-The security contact is the maintainer, Jeremy Hahn. If you cannot use the
-private reporting channel, contact him directly and say only that you have a
+The security contact is the maintainer, Jeremy Hahn, who owns the GitHub account
+in the module path, `github.com/jeremyhahn`. If you cannot use the private
+reporting channel, contact the maintainer directly and say only that you have a
 security report; do not include details until a private channel is
 established.
 
@@ -242,22 +245,24 @@ breached, so they are listed here:
   `Host.ExportSnapshot` and `SnapshotOption.ExportPath` write the state machine
   in plaintext, and an `ExportPath` save whose snapshot record carries a
   non-zero epoch (a `NoneStrategy` barrier included) also leaves a named
-  `.decrypt-*.tmp` scratch copy under the shard's snapshot directory until it
-  is removed. Removal of these leftovers is best effort: the sweep at shard
-  start and the sweep after a successful export log a removal that fails and
-  carry on (the export sweep also logs a directory it cannot list and removes
-  nothing from it), so a shard that starts or an export that succeeds does not prove a
-  plaintext copy is gone. Check that no `.decrypt-*.tmp`,
-  `.snapshot-export-*.tmp` or `.snapshot-export-prev-*` entry remains before
-  you relax access controls on, or back up, those directories (the threat
-  model, T3, lists which path leaves which file).
+  `.decrypt-*.tmp` scratch copy under the shard's snapshot directory, in the
+  save's own staging directory, until it is removed. Removal of these leftovers
+  is best effort: the sweep at shard start and the sweep after a successful
+  export log a removal that fails and carry on (the export sweep also logs a
+  directory it cannot list and removes nothing from it), so a shard that starts
+  or an export that succeeds does not prove a plaintext copy is gone. Check
+  that no `.decrypt-*.tmp`, `.snapshot-export-*.tmp` or
+  `.snapshot-export-prev-*` entry remains, at any depth, before you relax
+  access controls on, or back up, those directories ([threat
+  model](docs/threat-model.md#threats), T3, lists which path leaves which
+  file).
 - After a crash or failure during an export, check the export directory before
-  deleting anything. The export is published before the snapshot is recorded
-  in the log store, so a snapshot request that returns an error can already
-  have replaced the previous export and deleted its backup. An export moves the previous `snapshot.dat` and
-  `snapshot.meta` into a `.snapshot-export-prev-*` backup directory before it
-  publishes the new pair, so the only recoverable previous export can sit
-  wholly or partly in that backup. Verify the published pair; if it is
-  incomplete, move the previous pair back from the backup and verify it, and
-  only then delete the backup. Do this before the next export into that
-  directory, which deletes every `.snapshot-export-prev-*` it finds.
+  deleting anything. The export is published before the snapshot is recorded in
+  the log store, so a snapshot request that returns an error can already have
+  replaced the previous export and deleted its backup. An export moves the
+  previous `snapshot.dat` and `snapshot.meta` into a `.snapshot-export-prev-*`
+  backup directory before it publishes the new pair, so the only recoverable
+  previous export can sit wholly or partly in that backup. Verify the published
+  pair; if it is incomplete, move the previous pair back from the backup and
+  verify it, and only then delete the backup. Do this before the next export
+  into that directory, which deletes every `.snapshot-export-prev-*` it finds.

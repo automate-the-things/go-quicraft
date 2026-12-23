@@ -1,7 +1,7 @@
 # Snapshots — Usage
 
 > **Status: NORMATIVE** · Scope: go-quicraft snapshot creation, streaming,
-> import/export and re-encryption · Last verified: 2026-11-12
+> import/export and re-encryption · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 Snapshots happen on their own. You deal with them when you tune how often they
@@ -95,38 +95,78 @@ imported. On any error, discard what `w` received anyway.
 
 ## Import a snapshot
 
-**Read this first.** `ImportSnapshot` rewrites the replica's membership. It is
-an offline, deliberate, destructive operation.
+**Read this first.** An import replaces the replica's snapshot, membership and
+log. Use it to restore a shard whose replicas are all lost. To replace one
+replica of a shard that still has its majority, do not import:
+[replace the replica under a new replica ID](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
 
-```go
-err := host.ImportSnapshot(ctx, shardID, r,
-    quicraft.WithImportDataDir(dir),
-    quicraft.WithImportMembership(members),
-    quicraft.WithImportMemberIdentities(identities),
-)
-```
+An import needs the replica's record on this host. A host that has never run the
+replica refuses it with `ErrShardNotFound`, whatever options you pass. Run these
+steps on every replica:
 
-All three options are optional. Use `WithImportMembership` to restore into a
-different set of replicas, and `WithImportMemberIdentities` to supply the node
-identity (what each node's `host.NodeIdentity()` reports) of any member the
-artifact has none for: on a host with a transport, every member needs one.
+1. Keep the artifact outside the host's `WALDir` and `NodeHostDir` and the
+   shard's `Config.DataDir`.
+2. On a fresh or wiped host, call `StartShard` as the shard was first started:
+   the same replica ID, members, identities and `Config`, `DataDir` included. Do
+   this one host at a time, with steps 3 and 4 before the next host, so that no
+   quorum runs before the import.
+3. Stop the shard on this host with `StopShard`. A running shard refuses the
+   import with `ErrInvalidOperation`.
+4. Import the artifact. Name the shard's `Config.DataDir`, or `""` if it has
+   none:
 
-The shard must be stopped on this host, and this host must hold the replica's
-record: start it once (and stop it) before importing into a fresh host. Then
-start the shard again; it recovers from the imported snapshot.
-`ExampleHost_ImportSnapshot` in `pkg/example_snapshot_test.go` runs the whole
-flow: `ExportSnapshot` to a buffer on one host, `ImportSnapshot` with
-`WithImportDataDir("")` (the shard has no `DataDir`) on a fresh host, and a
-read of the exported key after the restart.
+   ```go
+   err := host.ImportSnapshot(ctx, shardID, r,
+       quicraft.WithImportDataDir(cfg.DataDir))
+   ```
+
+5. When every replica holds the import, call `StartShard` on each with the same
+   `Config`. Each recovers from the imported snapshot.
+6. Confirm with `ShardInfo`: `LastApplied` reaches the snapshot index and
+   `Health` leaves `recovering`.
+
+[Back up and restore](../multi-group-host/user.md#back-up-and-restore) covers the
+backup side and the checks to make on the artifact first.
+`ExampleHost_ImportSnapshot` in `pkg/example_snapshot_test.go` runs the sequence
+on one host and reads the exported key after the restart.
+
+The options:
+
+- `WithImportDataDir` is a check. The replica's record decides where the data
+  goes, and a value that contradicts it is refused.
+- `WithImportMemberIdentities` supplies the node identity (what each node's
+  `host.NodeIdentity()` reports) of any member the artifact has none for. On a
+  host with a transport, every member needs one.
+- `WithImportMembership` replaces the artifact's member list. It restarts
+  exactly one replica, as the only member, on exactly one host:
+
+  ```go
+  err := host.ImportSnapshot(ctx, shardID, r,
+      quicraft.WithImportDataDir(cfg.DataDir),
+      quicraft.WithImportMembership(map[uint64]string{replicaID: addr}),
+  )
+  ```
+
+  Start that replica, then add the others back one at a time as new replicas
+  with new replica IDs. Never import with this option on a second host: each
+  would run as a separate shard under the same shard ID. A list that names more
+  than the importing replica, or a replica whose log goes past the snapshot, is
+  refused with `*ImportMembershipUnsafeError`. Without the option the artifact's
+  own member list is kept, which is what a restore of every replica needs.
 
 The refusals are the safety net:
 
 | Error | Means |
 |---|---|
+| `ErrShardNotFound` | this host has no record of the replica; do steps 2 and 3 first |
+| `ErrInvalidOperation` | the shard is running on this host, this host holds data for more than one of its replicas, or a `RemoveData` is pending |
 | `*ImportSnapshotDirExistsError` | the destination already exists; it will not overwrite it |
-| `*ImportSnapshotOutOfDateError` | the snapshot is older than what this replica holds; it will not move you backwards |
+| `*ImportSnapshotOutOfDateError` | the snapshot is not newer than the one this replica holds; it will not move you backwards |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` names a directory that is not this replica's |
-| `*ImportMembershipInvalidError` | the membership or identities you passed cannot be used |
+| `*ImportLayoutUnknownError` | the replica's record does not say where its data lives; pass `WithImportDataDir` |
+| `*ImportMembershipInvalidError` | the membership or identities cannot be used |
+| `*ImportMembershipUnsafeError` | `WithImportMembership` names more than the importing replica, or the replica's log goes past the snapshot |
+| `*ImportWireVersionError` | the shard's committed wire version is outside the versions this host speaks |
 | `*ReplicaRetiredError` | this replica ID was retired by `RemoveData`; use a new one |
 | `*SnapshotArtifactError` | the artifact is malformed, truncated, damaged or has no trailer. Nothing was adopted. A damaged payload also matches `ErrSnapshotCorrupt`. |
 
