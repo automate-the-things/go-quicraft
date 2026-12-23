@@ -937,7 +937,7 @@ func (p *snapshotPool) handleRequest(req snapshotRequest) {
 	// goroutine, and the scheduler may context-switch to it
 	// before we execute the next line. By recording metrics
 	// first, consumers see a consistent state upon receive.
-	if p.metrics != nil && err == nil && req.save {
+	if p.metrics != nil && wroteSnapshot(req, index, err) {
 		p.metrics.IncSnapshot(req.shardID)
 	}
 	// Report the completion BEFORE the in-flight/snapshotting slots are
@@ -986,6 +986,13 @@ func (p *snapshotPool) handleRequest(req snapshotRequest) {
 		}
 	}
 	normalReturn = true
+}
+
+// wroteSnapshot reports whether a finished request saved a snapshot, which
+// is what IncSnapshot counts. A save that found nothing new to write returns
+// index 0 and no error: it wrote no snapshot, so it is not counted.
+func wroteSnapshot(req snapshotRequest, index uint64, err error) bool {
+	return req.save && err == nil && index > 0
 }
 
 // reportCompleted delivers a finished snapshot operation to the callback:
