@@ -390,16 +390,16 @@ var requiredScenarios = map[string][]string{
 		ScenarioElection3NWAL, ScenarioElection5NWAL),
 }
 
-// CheckComplete refuses a suite that cannot be scored: one with a scenario of
-// zero operations, or one without a scenario its harness always runs. The
-// error names every such scenario. A system with no required set (not one of
-// the comparison harnesses) is checked for empty scenarios only.
 // RequiredScenarios returns a copy of the scenarios the named system's harness
 // runs on every complete run, or nil for a system without a required set.
 func RequiredScenarios(system string) []string {
 	return append([]string(nil), requiredScenarios[system]...)
 }
 
+// CheckComplete refuses a suite that cannot be scored: one with a scenario of
+// zero operations, or one without a scenario its harness always runs. The
+// error names every such scenario. A system with no required set (not one of
+// the comparison harnesses) is checked for empty scenarios only.
 func CheckComplete(s *BenchmarkSuite) error {
 	var empty, missing []string
 	for name, r := range s.Results {
