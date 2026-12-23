@@ -17,7 +17,8 @@ import (
 const leaderRecordTerm = 6
 
 // leaderRecordPeer builds a three-member peer at leaderRecordTerm with no
-// leader and a vote for 3, in the given role.
+// leader, in the given role: a follower or pre-candidate that voted for 3, or
+// a candidate that voted for itself.
 func leaderRecordPeer(t *testing.T, role roleState) *Peer {
 	t.Helper()
 	quietLogs(t)
@@ -28,6 +29,8 @@ func leaderRecordPeer(t *testing.T, role roleState) *Peer {
 	p.r.vote = 3
 	switch role {
 	case candidate:
+		// Campaign into leaderRecordTerm, voting for itself.
+		p.r.becomeFollower(leaderRecordTerm-1, noLeader)
 		p.r.becomeCandidate()
 	case preCandidate:
 		p.r.becomePreCandidate()
