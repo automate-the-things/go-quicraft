@@ -389,7 +389,6 @@ func TestSnapshotResend_LostAnswerTimesOut(t *testing.T) {
 	}
 }
 
-
 // TestSnapshotRetrySurvivesLeadershipRegained pins how a leadership change
 // treats the retry after a snapshot. A transfer still unfinished when the
 // replica regains leadership owes the new term's first probe a retry, so an

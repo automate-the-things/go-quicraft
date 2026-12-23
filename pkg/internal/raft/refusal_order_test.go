@@ -290,7 +290,6 @@ func TestPeerHandle_MixedBatchRefusesOnlyInvalidChange(t *testing.T) {
 	}
 }
 
-
 // TestPeerHandle_TwoRefusedChangesReleasedBeforeWarn: with two bound,
 // malformed config changes in one batch, both bindings are released before
 // any per-entry diagnostic is written. A handler that watches both keys sees

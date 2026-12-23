@@ -3420,26 +3420,40 @@ func (r *raft) handleAppend(msg proto.Message) error {
 // Log Matching every entry below it matches as well. The append goes on from
 // it. Without this, a follower whose log ends at its commit index with that
 // term unreadable acknowledges a snapshot below the index (the "behind
-// committed index" branch of handleInstallSnapshot answers with the commit
-// index) and then drops each probe at the index, so the leader sends the
-// snapshot again every retry interval until a newer one covers the index.
+// committed index" branch of handleSnapshot answers with the commit index)
+// and then drops each probe at the index, so the leader sends the snapshot
+// again every retry interval until a newer one covers the index.
 //
-// Everything else keeps tryAppend's handling: a term read at the committed
-// index (matching or not), an unreadable term above it (dropped unanswered),
-// a compacted one. Entries above the committed index are checked as
-// tryAppend checks them, with the term read once, and nothing at or below
-// the committed index is ever replaced. When the entry after the committed
-// one cannot be read either, or holds another term, the append is dropped
-// unanswered as today: replacing a tail needs the conflict handling of
-// tryAppend, which a later append that reaches it gets.
+// The argument needs the entry to be there: only its term may be unknown.
+// The append goes on only when the lookup error is ErrTermUnreadable, which
+// says exactly that, and is not also one of the errors that say the entry is
+// missing (logdb.ErrLogGapDetected, logdb.ErrUnavailable) or compacted. Every
+// other error, a store's corruption error, a closed store and any error this
+// code does not know, is refused: it is returned as it is, nothing is
+// appended and handleAppend drops the message unanswered. An unknown error
+// goes to the refusal because refusing is always safe, the leader retries
+// or sends a snapshot, while appending above an entry that is missing would
+// leave a hole under entries the follower acknowledged.
+//
+// The committed entry's term is looked up once, and its result, a term or an
+// error, decides the path; the tryAppend checks then run on that result
+// (raftLog.appendAt) without a second lookup. Everything else keeps
+// tryAppend's handling: a term read at the committed index (matching or
+// not), an unreadable term above it (dropped unanswered), a compacted one.
+// Entries above the committed index are checked as tryAppend checks them,
+// with each term read once, and nothing at or below the committed index is
+// ever replaced. When the entry after the committed one cannot be read
+// either, or holds another term, the append is dropped unanswered: replacing
+// a tail needs the conflict handling of tryAppend, which a later append that
+// reaches it gets.
 func (r *raft) appendAfter(msg proto.Message) (lastIdx uint64, ok bool, truncated bool, err error) {
 	c := r.log.committed
 	if msg.LogIndex != c || c > r.log.lastIndex() {
 		return r.log.tryAppend(msg.LogIndex, msg.LogTerm, msg.Entries)
 	}
-	_, terr := r.log.term(c)
-	if terr == nil || errors.Is(terr, logdb.ErrCompacted) || errors.Is(terr, logdb.ErrUnavailable) {
-		return r.log.tryAppend(msg.LogIndex, msg.LogTerm, msg.Entries)
+	prevTerm, terr := r.log.term(c)
+	if !onlyTermUnreadable(terr) {
+		return r.log.appendAt(c, msg.LogTerm, prevTerm, terr, msg.Entries)
 	}
 	ents := msg.Entries
 	for i := range ents {
@@ -3463,7 +3477,8 @@ func (r *raft) appendAfter(msg proto.Message) (lastIdx uint64, ok bool, truncate
 		return ents[len(ents)-1].Index, true, false, nil
 	}
 	// The entry after the committed one is the new previous entry, read
-	// once: its term must match the batch's first entry.
+	// once: its term must match the batch's first entry, and the term read
+	// here is the one the rest of the append is checked against.
 	next, nerr := r.log.term(c + 1)
 	if nerr != nil {
 		return 0, false, false, nerr
@@ -3472,7 +3487,24 @@ func (r *raft) appendAfter(msg proto.Message) (lastIdx uint64, ok bool, truncate
 		return 0, false, false, fmt.Errorf("%w: term %d at %d above the unreadable committed entry, batch has %d",
 			terr, next, c+1, ents[0].Term)
 	}
-	return r.log.tryAppend(c+1, ents[0].Term, ents[1:])
+	return r.log.appendAt(c+1, ents[0].Term, next, nil, ents[1:])
+}
+
+// onlyTermUnreadable reports whether a term lookup failed only because the
+// entry's term cannot be read, the entry itself being held: the error is
+// ErrTermUnreadable and none of the errors that say the entry is missing or
+// compacted. It is an allow list, so an error it does not name, a new one
+// included, is refused (see appendAfter).
+func onlyTermUnreadable(err error) bool {
+	if err == nil || !errors.Is(err, ErrTermUnreadable) {
+		return false
+	}
+	for _, missing := range []error{logdb.ErrLogGapDetected, logdb.ErrUnavailable, logdb.ErrCompacted} {
+		if errors.Is(err, missing) {
+			return false
+		}
+	}
+	return true
 }
 
 // declineRemote handles a rejected AppendEntries response using the

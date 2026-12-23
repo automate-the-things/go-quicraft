@@ -29,7 +29,7 @@ import (
 var errTestOtherFault = errors.New("test: unclassified storage fault")
 
 // errTestTermRead is the storage fault the unreadable-term reader returns.
-var errTestTermRead = errors.New("test: term read failed")
+var errTestTermRead = fmt.Errorf("test: term read failed: %w", ErrTermUnreadable)
 
 // unreadableTermReader is a testLogReader whose Term fails, with an error
 // other than compacted or unavailable, at the indexes in bad. The error is
@@ -829,7 +829,6 @@ func TestAppend_AtUnreadableCommittedIndex(t *testing.T) {
 		})
 	}
 }
-
 
 // TestAppend_NthTermReadAtCommittedIndex fails each term lookup in turn of an
 // append whose previous entry is the follower's committed entry, with and
