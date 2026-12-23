@@ -350,8 +350,9 @@ func (h *Host) UnregisterLeaderHandler(shardID uint64) {
 // It waits, within ctx, for a leader to be known and for leadership to
 // settle. A ctx without a deadline is bounded to five minutes over the whole
 // call, as a proposal or a read is; a deadline of the caller's own is kept,
-// however long. When ctx or that bound ends first it returns a *LeaderUnavailableError whose
-// cause is ErrNoLeader or ErrLeadershipChanged; when ctx ends while an
+// however long. When ctx or that bound ends first it returns a
+// *LeaderUnavailableError whose cause is ErrNoLeader or ErrLeadershipChanged;
+// when ctx ends while an
 // attempt is in flight to a leader the view still names, ErrTimeout or
 // ErrCanceled. A failing handler, one that returns an error, panics or ends
 // its goroutine with runtime.Goexit, is reported as a *LeaderHandlerError, a
@@ -398,15 +399,50 @@ func (h *Host) ExecuteOnLeader(ctx context.Context, shardID uint64, request []by
 	}
 	// A ctx without a deadline gets the default bound over the whole call,
 	// waits and retries included; a caller's own deadline is kept as it is.
-	// The bound is a deadline, not the call's lifetime: its context is
-	// released once it has ended, never when the call returns, so an in-process execution the call
-	// abandoned keeps it, as it keeps a caller's own deadline.
+	// The bound is a deadline, not the call's lifetime: an in-process
+	// execution the call abandoned keeps it open, as it keeps a caller's own
+	// deadline. Its context and timer are released once the call has returned
+	// and its last in-process execution has ended, or when it expires.
+	var bound *leaderExecBound
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, h.leaderExec.defaultBound)
-		context.AfterFunc(ctx, cancel)
+		bound = newLeaderExecBound(cancel)
+		defer bound.release()
 	}
-	return h.executeOnLeader(ctx, ns, request)
+	return h.executeOnLeader(ctx, ns, bound, request)
+}
+
+// leaderExecBound is the default bound of one ExecuteOnLeader call. It is
+// held once by the call and once by each in-process execution the call
+// starts; each holder releases it exactly once, from a deferred call, and the
+// last release cancels its context. A nil bound, for a call whose ctx has a
+// deadline of its own, holds nothing.
+type leaderExecBound struct {
+	refs   atomic.Int64
+	cancel context.CancelFunc
+}
+
+// newLeaderExecBound returns a bound held by its call.
+func newLeaderExecBound(cancel context.CancelFunc) *leaderExecBound {
+	b := &leaderExecBound{cancel: cancel}
+	b.refs.Store(1)
+	return b
+}
+
+// hold takes a reference for an in-process execution. The caller must hold
+// one already, so the bound cannot have been released.
+func (b *leaderExecBound) hold() {
+	if b != nil {
+		b.refs.Add(1)
+	}
+}
+
+// release drops one reference and cancels the bound's context with the last.
+func (b *leaderExecBound) release() {
+	if b != nil && b.refs.Add(-1) == 0 {
+		b.cancel()
+	}
 }
 
 // executeOnLeader is ExecuteOnLeader past its preflight: one attempt per
@@ -416,7 +452,9 @@ func (h *Host) ExecuteOnLeader(ctx context.Context, shardID uint64, request []by
 // is made only under a term above it, which is what makes "never twice under
 // one term" structural: the executor checks the term, and no term is offered
 // to it twice once it might have been used.
-func (h *Host) executeOnLeader(ctx context.Context, ns *nodeState, request []byte) ([]byte, error) {
+func (h *Host) executeOnLeader(ctx context.Context, ns *nodeState, bound *leaderExecBound,
+	request []byte) ([]byte, error) {
+
 	r := h.leaderExec
 	var spent uint64
 	for {
@@ -432,7 +470,7 @@ func (h *Host) executeOnLeader(ctx context.Context, ns *nodeState, request []byt
 			continue
 		}
 
-		out, latest, err := h.attemptOnLeader(ctx, ns, leaderID, term, request, changed)
+		out, latest, err := h.attemptOnLeader(ctx, ns, bound, leaderID, term, request, changed)
 		if err != nil {
 			return nil, err
 		}
@@ -508,11 +546,11 @@ func (h *Host) leaderUnavailable(ns *nodeState, err error) error {
 // attemptOnLeader makes one attempt under (leaderID, term): in-process when
 // this replica is the leader, forwarded otherwise. It returns the outcome and
 // the newest leadership-change channel it holds.
-func (h *Host) attemptOnLeader(ctx context.Context, ns *nodeState, leaderID, term uint64,
-	request []byte, changed <-chan struct{}) (leaderExecOutcome, <-chan struct{}, error) {
+func (h *Host) attemptOnLeader(ctx context.Context, ns *nodeState, bound *leaderExecBound,
+	leaderID, term uint64, request []byte, changed <-chan struct{}) (leaderExecOutcome, <-chan struct{}, error) {
 
 	if leaderID == ns.replicaID {
-		return h.executeInProcess(ctx, ns, term, request, changed)
+		return h.executeInProcess(ctx, ns, bound, term, request, changed)
 	}
 	return h.forwardToLeader(ctx, ns, leaderID, term, request, changed)
 }
@@ -523,8 +561,9 @@ func (h *Host) attemptOnLeader(ctx context.Context, ns *nodeState, leaderID, ter
 // abandoned as leaderExecDeposed and its term spent, so a handler blocked on
 // a deposed leader does not hold the request there. The abandoned execution
 // runs on, bounded by ctx and the host, on its own copy of the request, and
-// its outcome is discarded.
-func (h *Host) executeInProcess(ctx context.Context, ns *nodeState, term uint64,
+// its outcome is discarded. It holds the call's default bound, if any, until
+// it ends.
+func (h *Host) executeInProcess(ctx context.Context, ns *nodeState, bound *leaderExecBound, term uint64,
 	request []byte, changed <-chan struct{}) (leaderExecOutcome, <-chan struct{}, error) {
 
 	r := h.leaderExec
@@ -538,8 +577,10 @@ func (h *Host) executeInProcess(ctx context.Context, ns *nodeState, term uint64,
 	request = append([]byte(nil), request...)
 	done := make(chan leaderExecOutcome, 1)
 	execCtx, cancel := r.bind(ctx)
+	bound.hold()
 	go func() {
 		defer r.local.Done()
+		defer bound.release()
 		defer cancel()
 		h.executeLeaderRequest(execCtx, ns, term, request, func(out leaderExecOutcome) { done <- out })
 	}()
@@ -658,15 +699,23 @@ func (h *Host) executeLeaderRequest(ctx context.Context, ns *nodeState, term uin
 	// known committed here. It does within a heartbeat or two.
 	for {
 		changed := ns.leaderChanged()
+		paused := ns.paused.Load()
 		_, current, isLeader, ready := ns.leaderTermReady()
-		if h.leaderExecShardDown(ns) != nil || !isLeader || current != term || !h.leaderExecRaftLeads(ns, term) {
+		// Raft may lead the request's term while the view, delivered
+		// asynchronously, is still at an earlier term: the view is waited
+		// for rather than refused, since the caller's view already names
+		// this replica in that term and no other replica can answer it.
+		lagging := current < term
+		if h.leaderExecShardDown(ns) != nil || (!lagging && (!isLeader || current != term)) ||
+			!h.leaderExecRaftLeads(ns, term) {
 			deliver(leaderExecOutcome{status: leaderExecNotLeader})
 			return
 		}
 		// A paused leader's frozen Raft still reports it leads, and the
 		// remote path never passes ExecuteOnLeader's preflight: the
-		// executor refuses as every client entry point does.
-		if ns.paused.Load() {
+		// executor refuses as every client entry point does. paused is read
+		// before and after Raft, so a pause between the two is seen.
+		if paused || ns.paused.Load() {
 			deliver(leaderExecOutcome{status: leaderExecPaused})
 			return
 		}
@@ -674,7 +723,7 @@ func (h *Host) executeLeaderRequest(ctx context.Context, ns *nodeState, term uin
 			deliver(leaderExecOutcome{status: leaderExecSealed})
 			return
 		}
-		if ready {
+		if ready && !lagging {
 			break
 		}
 		select {
@@ -720,8 +769,11 @@ func (h *Host) executeLeaderRequest(ctx context.Context, ns *nodeState, term uin
 func (h *Host) leaderExecAnswer(ns *nodeState, term uint64, reply []byte, failure string,
 	failed, ctxEnded bool) leaderExecOutcome {
 
+	// paused is read before and after Raft, so a pause that lands between
+	// the two is seen whichever way Raft answered.
+	paused := ns.paused.Load()
 	if _, current, isLeader, _ := ns.leaderTermReady(); h.leaderExecShardDown(ns) != nil ||
-		!isLeader || current != term || !h.leaderExecRaftLeads(ns, term) || ns.paused.Load() {
+		!isLeader || current != term || !h.leaderExecRaftLeads(ns, term) || paused || ns.paused.Load() {
 		return leaderExecOutcome{status: leaderExecDeposed}
 	}
 	if failed {
@@ -761,12 +813,17 @@ func callLeaderHandler(ctx context.Context, handler LeaderHandler, term uint64,
 		finish(nil, truncateFailure(failure), true, false)
 	}()
 	reply, err := handler(ctx, term, request)
-	returned = true
 	if err != nil {
+		// errors.Is and Error run the handler's code, which may panic too (a
+		// typed nil error): returned is set only once they are done, so such
+		// a panic is a handler panic.
 		ended := ctx.Err() != nil && errors.Is(err, ctx.Err())
-		finish(nil, truncateFailure(err.Error()), true, ended)
+		failure := truncateFailure(err.Error())
+		returned = true
+		finish(nil, failure, true, ended)
 		return
 	}
+	returned = true
 	finish(reply, "", false, false)
 }
 
@@ -827,6 +884,13 @@ func (h *Host) serveLeaderExec(msg *proto.Message) {
 		defer cancel()
 		h.executeLeaderRequest(ctx, ns, term, request, func(out leaderExecOutcome) {
 			cancel()
+			// A handler failure that is only its context ending because this
+			// host is closing is no answer of the handler's: the leader is
+			// leaving, so the caller is told it was deposed and retries on
+			// the next leader, the term spent.
+			if out.ctxEnded && r.ctx.Err() != nil {
+				out = leaderExecOutcome{status: leaderExecDeposed}
+			}
 			reply(out)
 		})
 	}()
