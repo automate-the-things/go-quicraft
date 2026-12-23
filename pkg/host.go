@@ -13874,8 +13874,10 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	if err != nil && err != logdb.ErrNoSnapshot {
 		return false, err
 	}
+	var snapIndex uint64
 	if err == nil && ss.Index > 0 {
 		persisted = true
+		snapIndex = ss.Index
 		// Resolve the snapshot data file path and size so the raft
 		// layer can send InstallSnapshot to followers after recovery.
 		// The LogDB stores the snapshot directory; the data file is
@@ -14008,6 +14010,41 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 		persisted = true
 		if rangeErr := lr.SetRange(firstIndex, entryCount); rangeErr != nil {
 			return false, rangeErr
+		}
+	}
+
+	// Step 3b: refuse a compaction floor above the recorded snapshot.
+	//
+	// Every entry at or below the floor is gone, and only a snapshot record
+	// at or above the floor stands in for them. Every writer of the floor
+	// records its snapshot first and never compacts past it: a local snapshot
+	// (internal/engine snapshot pool: SaveSnapshot, then compactCoveredLog
+	// at snapshotIndex minus the overhead), a receive (messagehandler: the
+	// record, then RemoveEntriesTo(snapshotIndex)), an import (the record,
+	// then advanceImportLogFloor(index)), the self-heal above
+	// (RemoveEntriesTo(ss.Index)) and a re-encryption (the record, then the
+	// source's floor). A crash between the two writes leaves the floor BELOW
+	// the record. A removed replica takes its floor with it and is refused
+	// before this point (refuseRetiredReplica). So a floor above the record
+	// means the record was lost after the floor was made durable — a WAL
+	// repair that cut the snapshot record while the separate floor file kept
+	// the floor — and starting would run an empty state machine over a log
+	// with no beginning.
+	//
+	// LogDB has no floor reader, but IterateEntries answers ErrCompacted for
+	// any index at or below the floor, so a read of the one index after the
+	// snapshot tells.
+	if snapIndex < math.MaxUint64 {
+		_, _, readErr := h.logdb.IterateEntries(nil, 0, shardID, replicaID, snapIndex+1, snapIndex+2, 1)
+		switch {
+		case errors.Is(readErr, logdb.ErrCompacted):
+			return false, fmt.Errorf("shard %d replica %d: the log is compacted past "+
+				"index %d but no snapshot covers it (recorded snapshot index %d); "+
+				"restore the replica from a backup or an exported snapshot, or "+
+				"replace it with a new replica: %w",
+				shardID, replicaID, snapIndex+1, snapIndex, logdb.ErrLogGapDetected)
+		case readErr != nil && !errors.Is(readErr, logdb.ErrUnavailable):
+			return false, readErr
 		}
 	}
 
