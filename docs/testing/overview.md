@@ -269,11 +269,14 @@ default; `REMOTE_USER` and `REMOTE_WORKDIR` are optional) and runs
 `make <target>` there:
 
 ```
-make remote-ci-full REMOTE_HOST=build-host.example
+make remote-ci-integration REMOTE_HOST=build-host.example
 make remote-integration-test REMOTE_HOST=build-host.example
 make remote-test REMOTE_HOST=build-host.example REMOTE_WORKDIR='~/ci/qr-myfeature'
 make remote-tools REMOTE_HOST=build-host.example   # one-time scanner install
 ```
+
+`.git` is not copied, so `remote-ci` and `remote-ci-full` fail:
+`check-tool-versions` reads git.
 
 Develop with targeted local runs; do final verification through the Makefile
 targets on the remote host. Why is in

@@ -112,6 +112,17 @@ jobs:
             fi
           done
 
+          # A rerun of a green CI run finds its release already published:
+          # nothing is dispatched twice. Only a missing release is retried;
+          # a failed lookup dispatches nothing.
+          if lookup="$(gh release view "$tag" --json tagName 2>&1)"; then
+            echo "Release $tag is already published; nothing to dispatch"
+            exit 0
+          elif [ "$lookup" != "release not found" ]; then
+            echo "FAIL: cannot tell whether release $tag exists: $lookup"
+            exit 1
+          fi
+
           # A tag pushed with GITHUB_TOKEN does not trigger release.yml. The
           # annotated tag above makes a failed dispatch retryable.
           gh workflow run release.yml --ref "$tag" -f automatic_alpha=true

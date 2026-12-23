@@ -266,9 +266,8 @@ Three different things are called fuzzing here:
   budget divided by `FUZZ_MUT_DIVISOR` (6). A package
   without a calibrated budget fails the gate instead of running unbounded.
 
-  The target covers the packages in `FUZZ_MUT_PKGS`; `release.yml` runs it, after
-  a seed pass, for each package in its `fuzz` matrix: the twelve in the table
-  above.
+  The target covers the packages in `FUZZ_MUT_PKGS`; `release.yml` runs it for
+  every package in the table above, `pkg/internal/rsm` included.
 
 The search stays off the pull-request path: a crash it finds depends on the RNG
 schedule, and failing unrelated pull requests at random is how a gate stops

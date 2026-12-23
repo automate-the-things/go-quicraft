@@ -474,5 +474,5 @@ embedder's identifiers.
 - [State machines](../state-machines/engineering.md): the adapter that drives `Apply`
 - [Wire protocol](../wire-protocol/engineering.md): `Entry` session fields and `SessionPolicy`
 - [Raft consensus](../raft-consensus/engineering.md): commit, apply and snapshot ordering
-- [Compatibility](../compatibility/architecture.md): format pinning
+- [Compatibility](../compatibility/architecture.md#format-versioning): format versioning
 - [Multi-group host](../multi-group-host/api.md): the `Host` session methods and proposal errors

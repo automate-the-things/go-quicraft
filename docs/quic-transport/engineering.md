@@ -297,7 +297,12 @@ unknown flag.
   arrive in time, or a connection that used 0-RTT is refused.
 - **Bounds.** Every `Prove` and `Verify` call runs under the exchange's
   context; a hook that does not return is left on its own goroutine and the
-  peer is refused (`PeerVerificationTimedOut`).
+  peer is refused (`PeerVerificationTimedOut`). One transport has at most 256
+  hook calls outstanding (`maxPeerHookCalls`): a call holds its slot until the
+  hook returns, so hooks that never return pin at most 256 goroutines, and a
+  call that gets no slot before the deadline is refused without reaching the
+  hook. A hook that succeeds after the deadline refuses the peer too: the
+  exchange checks its context after each hook and before it passes.
 - **Refusals.** The connection is closed with `QUICErrPeerProof` (`0xA`) and
   the redacted reason phrase. Locally the refusal is a `*PeerVerificationError`
   (`ErrPeerVerification`): the remote address, inbound or outbound, the reason
@@ -568,26 +573,41 @@ as cluster membership changes, a worker that sees no traffic for
 exits; the next `Send` to that target lazily recreates the queue.
 
 That idle-prune introduces a race: a producer may have already obtained the
-`*sendQueue` from `getOrCreateSendQueue` and enqueued into a channel whose worker
+`*sendQueue` from `getOrCreateSendQueue` and offer into a channel whose worker
 has just pruned the map entry and returned, leaving the message in an orphaned
-channel with no drainer. To close this without silently losing the message, each
-`sendQueue` carries a `closed atomic.Bool`:
+channel with no drainer. To close it, each `sendQueue` carries a
+`closed atomic.Bool`, set only under `sendQueuesMu` (write), and the offer
+(`tryEnqueue`) checks `closed` and sends under `sendQueuesMu` (read), so a
+message enters a queue only while it is open and enters exactly one queue:
 
-- The worker sets `closed = true` and deletes the map entry **under
-  `sendQueuesMu`**, immediately before exiting on idle timeout.
-- After a successful channel send, the enqueue path (`enqueueToTarget`) checks
-  `sq.closed`. If it observes `true`, the message was orphaned, so it re-acquires
-  a fresh queue via `getOrCreateSendQueue` (which starts a new worker) and
-  re-enqueues exactly once.
+- The idle prune checks that both channels are empty, sets `closed` and
+  deletes the map entry, all under the write lock, then exits.
+- `retireSendQueue` (a committed member removal) sets `closed` and deletes the
+  map entry under the write lock; the worker drains what is buffered and then
+  prunes itself.
+- The worker's close owns the end of a queue whose worker ends for good: the
+  worker on `Stop`, its terminal exit after a panic, and the supervisor's
+  stopped callback each call `closeSendQueue`, which sets `closed` under the
+  write lock **before** it releases the netfault copies and drains the data
+  channel. A producer that resolved the queue before `Stop` and offers after
+  that point finds it closed, asks for a fresh queue, and is refused because
+  the transport stopped. No caller holds `sendQueuesMu` when it calls
+  `closeSendQueue`.
 - `getOrCreateSendQueue` treats a `closed` queue as absent on both its RLock
   fast path and its write-locked double-check, so it never hands back a
-  mid-prune queue.
+  closed queue.
 
-The retry is bounded to a single attempt: a freshly created queue cannot have
-been pruned yet (its idle timer has not run), so a second orphaning is
-impossible. Best-effort delivery is preserved (full queues still drop and Raft
-retransmits), but a message cannot be silently lost into an orphaned
-channel.
+A producer that finds its queue closed takes a fresh one before it offers;
+the message is never sent and then re-sent. Best-effort delivery is preserved
+(full queues still drop and Raft retransmits), but a message cannot be
+silently lost into an orphaned channel.
+
+When `MaxSendQueueBytes` bounds the queues, each queue counts the encoded
+size of the data messages its channel holds (heartbeats are not counted).
+The offer reserves the bytes before the channel send and gives them back if
+the channel is full; the worker gives them back as it takes each message;
+`closeSendQueue` drops what the closed queue still holds and gives back its
+bytes, so a queue whose worker ended counts zero.
 
 ### Snapshot send
 

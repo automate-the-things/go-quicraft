@@ -153,7 +153,7 @@ func (b *Barrier) DecryptForEpochContext(dst, ciphertext []byte, epoch uint64, c
 |---|---|
 | Request | ciphertext, and the exact context bytes used at encrypt time |
 | Response | plaintext |
-| Errors | `ErrBarrierSealed`, `ErrCiphertextTooShort`, and `ErrDecryptionFailed` for everything else |
+| Errors | `ErrBarrierSealed`, and `ErrDecryptionFailed` for everything else, a short frame included. A strategy with its own encryptor returns that encryptor's errors; `StrategyNone` returns `ErrCiphertextTooShort` for a short frame and `ErrNoneStrategyEncryptedData` for a frame an encrypting strategy wrote |
 | Permission | none |
 
 `ErrDecryptionFailed` is deliberately generic: unknown epoch, authentication
@@ -178,7 +178,7 @@ func (b *Barrier) DeregisterInFlightEpoch(epoch uint64)
 | | |
 |---|---|
 | `Rotate` response | the new epoch |
-| `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, `ErrKnownEpochsExhausted` (the barrier tracks `MaxKnownEpochs` epochs; purge first), then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), `*Error{Strategy:"state-mac"}` (re-stamping the state MAC) and `*StatePersistError{Op:"rotate"}`, in that order |
+| `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, `ErrKnownEpochsExhausted` (the barrier tracks `MaxKnownEpochs` epochs; purge first), `ErrInvalidSealedEpoch` (the epoch is already the largest a `uint64` holds; nothing is derived or persisted), then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), `*Error{Strategy:"state-mac"}` (re-stamping the state MAC) and `*StatePersistError{Op:"rotate"}`, in that order |
 | `PurgeEpochsBefore` response | the number of epochs dropped |
 | `PurgeEpochsBefore` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrPurgeCurrentEpoch` (`minEpoch` above the current epoch), then, only when something would be purged, `ErrNilSealedData`, `ErrNoStatePersister`, a root-key open error, `*Error{Strategy:"state-mac"}` and `*StatePersistError{Op:"purge"}` |
 | Permission | none |

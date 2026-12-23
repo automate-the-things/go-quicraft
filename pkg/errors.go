@@ -1589,9 +1589,8 @@ var ErrImportLayoutUnknown = errors.New("quicraft: snapshot import cannot determ
 // shard's snapshot-tree root can be neither discovered nor asserted.
 //
 // StartShard records Config.DataDir in the shard's LogDB bootstrap record, so
-// the layout is normally discovered. A shard started with join=true records no
-// bootstrap, and a record written before the field existed carries no DataDir;
-// in those cases the import must be told explicitly with WithImportDataDir
+// the layout is normally discovered. A replica that joined before StartShard
+// recorded joins has no bootstrap record; in that case the import must be told explicitly with WithImportDataDir
 // (pass "" to assert the shard has no DataDir).
 //
 // It fails closed rather than assuming NodeHostDir because a wrong assumption
@@ -1665,9 +1664,11 @@ var ErrImportMembershipUnsafe = errors.New("quicraft: snapshot import with a new
 // votes it cast for them, that the new configuration never agreed on. The
 // import is refused before anything is written.
 //
-// The remedy is the same for both: remove the replica's data and import under
-// a new replica ID as the only member, then add the other replicas back, with
-// new IDs, one at a time.
+// The remedy is the same for both: import under a new replica ID as the only
+// member, on a host holding no data for the shard, then add the other replicas
+// back, with new IDs, one at a time. Keep every surviving replica's data until
+// the restored data has been checked: its log may hold the last copy of a
+// committed write.
 type ImportMembershipUnsafeError struct {
 	// ShardID is the shard the import was for.
 	ShardID uint64
@@ -1680,9 +1681,10 @@ type ImportMembershipUnsafeError struct {
 // Error returns a description of the refusal and its remedy.
 func (e *ImportMembershipUnsafeError) Error() string {
 	return fmt.Sprintf(
-		"quicraft: shard %d replica %d: WithImportMembership refused: %s; remove the "+
-			"replica's data and import under a new replica ID as the only member, then "+
-			"add the other replicas back with new IDs one at a time",
+		"quicraft: shard %d replica %d: WithImportMembership refused: %s; import under a "+
+			"new replica ID as the only member on a host holding no data for the shard, then "+
+			"add the other replicas back with new IDs one at a time; keep every surviving "+
+			"replica's data until the restored data has been checked",
 		e.ShardID, e.ReplicaID, e.Reason,
 	)
 }

@@ -181,6 +181,6 @@ started with other values is refused with `ErrSessionPolicyMismatch`.
 ## Versioning
 
 - The session fields are part of `proto.Entry`'s 68-byte fixed header and the
-  policy is part of `proto.Membership`. Both formats are pinned for the
-  pre-release period; see [`../wire-protocol/api.md`](../wire-protocol/api.md)
-  and [`../compatibility/`](../compatibility/architecture.md).
+  policy is part of `proto.Membership`. Both follow the
+  [format versioning](../compatibility/architecture.md#format-versioning) rule;
+  see also [`../wire-protocol/api.md`](../wire-protocol/api.md).

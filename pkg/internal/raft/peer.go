@@ -656,8 +656,9 @@ func (p *Peer) log() *slog.Logger {
 // electionTimeout` was permanently true: handleVoteRequest denied every
 // PreVote and dropHighTermVote discarded every higher-term RequestVote without
 // a response. Because the joining flag is cleared only by an InstallSnapshot,
-// a node that caught up by pure log replay (SnapshotEntries defaults to 0, so
-// the leader never compacts and never sends a snapshot) stayed in that state
+// a node that caught up by pure log replay (the leader sends a snapshot only to a
+// follower behind its compacted log, and with SnapshotEntries at its default
+// of 100000 a lagging node often is not) stayed in that state
 // for the life of the process — and a three-voter shard that lost its leader
 // could not elect a new one despite having a healthy quorum.
 func (p *Peer) Tick() {
@@ -800,7 +801,8 @@ func (p *Peer) DrainMessages() []proto.Message {
 }
 
 // DrainFreeOrderMessages extracts only free-order messages (Replicate,
-// Ping, Heartbeat, Quiesce) from the outbound buffer, leaving ordered
+// Ping, Heartbeat, Quiesce, RequestPreVote, RequestPreVoteResp and a
+// rejected ReadIndexResp) from the outbound buffer, leaving ordered
 // messages (VoteResp, HeartbeatResp, ReplicateResp, etc.) in place for
 // the next GetUpdate cycle. This is critical during commitPending: the
 // step worker must send heartbeats for leader liveness, but ordered
@@ -1041,13 +1043,13 @@ func (p *Peer) Handle(msg proto.Message) error {
 
 // Propose proposes new entries to the Raft log. The entries are wrapped
 // in a Propose message and routed through the raft state machine. Only
-// the leader accepts proposals; followers either reject or forward.
+// the leader accepts proposals; any other replica returns NotLeaderError.
 //
 // On success, returns the last log index assigned to the proposed entries.
 // The caller can use this index to track the proposal through the
 // commit/apply pipeline. On failure, returns 0 and the error.
 //
-// Only a leader can assign indices. A follower forwards the proposal and
+// Only a leader can assign indices. Were a follower to forward the proposal,
 // r.log.lastIndex() would then describe replicated entries the caller never
 // proposed, so this returns NotLeaderError instead of a fabricated index.
 func (p *Peer) Propose(entries []proto.Entry) (uint64, error) {
@@ -1478,7 +1480,7 @@ func (p *Peer) checkLeaderSelfRemoval() {
 	}
 }
 
-// applyMembershipEntry folds one committed entry into p.membership and reports
+// applyConfigEntry folds one committed entry into p.membership and reports
 // whether it changed the membership. It handles the two entry types that carry
 // configuration:
 //
@@ -2722,6 +2724,16 @@ func (p *Peer) RateLimited() bool {
 // rate limiting is disabled.
 func (p *Peer) RateLimiter() *server.InMemRateLimiter {
 	return p.r.rl
+}
+
+// SetLogMemorySource sets the function that reports the bytes the log
+// store holds for this replica. The shard limiter counts them with its
+// unapplied entries. No-op when the shard has no limit. Call before the
+// peer runs; fn must be cheap and safe for concurrent use.
+func (p *Peer) SetLogMemorySource(fn func() uint64) {
+	if p.r.rl != nil {
+		p.r.rl.SetStoredSource(fn)
+	}
 }
 
 // AppliedToTerm returns the term of the last applied entry tracked by the
