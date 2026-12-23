@@ -1510,6 +1510,8 @@ func stepFollower(r *raft, msg proto.Message) error {
 		return r.handleFollowerReadIndex(msg)
 	case proto.ReadIndexResp:
 		return r.handleReadIndexResp(msg)
+	case proto.RateLimit:
+		return r.handleFollowerRateLimit(msg)
 	case proto.Propose:
 		// Checked before the no-leader refusal so the binding is consumed
 		// either way, and before forwarding, which would drop it. A bound
@@ -1668,6 +1670,7 @@ func stepLeader(r *raft, msg proto.Message) error {
 // tickFollower advances the follower tick. Starts an election if the
 // election timer expires.
 func tickFollower(r *raft) {
+	r.tickLimiter()
 	if r.quiesce.active {
 		// In quiesce mode, use longer election timeout.
 		r.electionTick++
@@ -1711,6 +1714,7 @@ func tickFollower(r *raft) {
 // tickCandidate advances the candidate tick. Restarts the election if
 // the election timer expires.
 func tickCandidate(r *raft) {
+	r.tickLimiter()
 	r.electionTick++
 	if r.electionTick >= r.randomizedElectionTimeout {
 		slog.Debug("election timeout reached",
@@ -2622,9 +2626,18 @@ func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	}
 	// A forwarded proposal is checked against this leader's limits, not
 	// only the forwarding follower's. A membership change always passes: an
-	// operator must be able to remove a dead replica from a full shard.
-	if isForwardedPropose(msg) && r.logMemoryFull() && !hasConfigChange(msg.Entries) {
-		return ErrLogMemoryFull
+	// operator must be able to remove a dead replica from a full shard. The
+	// other entries of the batch are refused, and the forwarding replica is
+	// told, so it refuses its next proposals itself.
+	if isForwardedPropose(msg) && r.logMemoryFull() {
+		kept := configChangeEntries(msg.Entries)
+		if len(kept) < len(msg.Entries) {
+			r.sendLogMemoryFull(msg.From)
+		}
+		if len(kept) == 0 {
+			return ErrLogMemoryFull
+		}
+		msg.Entries = kept
 	}
 	// The log stops growing at the admission bound. A leader whose log would
 	// pass proto.MaxLogIndex with this batch — unreachable by running,
@@ -4585,14 +4598,73 @@ func isForwardedPropose(msg proto.Message) bool {
 	return !msg.Origin.IsLocal()
 }
 
-// hasConfigChange reports whether any entry is a membership change.
-func hasConfigChange(entries []proto.Entry) bool {
+// configChangeEntries returns the membership changes among entries. It
+// returns entries itself when every entry is one, and a new slice
+// otherwise, so the caller's buffer is never written.
+func configChangeEntries(entries []proto.Entry) []proto.Entry {
+	n := 0
 	for i := range entries {
 		if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
-			return true
+			n++
 		}
 	}
-	return false
+	if n == len(entries) {
+		return entries
+	}
+	if n == 0 {
+		return nil
+	}
+	kept := make([]proto.Entry, 0, n)
+	for i := range entries {
+		if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
+			kept = append(kept, entries[i])
+		}
+	}
+	return kept
+}
+
+// logMemoryFullHint is the size a leader reports to a replica whose
+// forwarded proposal it refused for log memory: larger than any limit, so
+// the replica's limiter is limited until the report expires.
+const logMemoryFullHint = ^uint64(0)
+
+// sendLogMemoryFull tells the replica that forwarded a refused proposal
+// that this leader is full. The replica records the report as it would a
+// follower's (handleFollowerRateLimit) and refuses its own proposals until
+// the report expires, two report intervals after the last refusal. A
+// replica built before this report existed ignores it, as followers always
+// ignored RateLimit.
+func (r *raft) sendLogMemoryFull(to uint64) {
+	r.send(proto.Message{
+		Type: proto.RateLimit,
+		To:   to,
+		Hint: logMemoryFullHint,
+	})
+}
+
+// handleFollowerRateLimit records the leader's report that it refused a
+// proposal this replica forwarded. Only the current leader's report
+// counts; without a shard limit there is no limiter to record it in, and
+// the refused proposal's caller learns at its deadline.
+func (r *raft) handleFollowerRateLimit(msg proto.Message) error {
+	if r.rl == nil || !r.rl.Enabled() || msg.From != r.leaderID {
+		return nil
+	}
+	r.rl.SetFollowerState(msg.From, msg.Hint)
+	r.rateLimited()
+	return nil
+}
+
+// tickLimiter advances a non-leader's shard limiter, so a leader's report
+// expires and the cached limited state follows the held bytes. Runs in
+// quiesce too: a replica refusing proposals on a stale report would never
+// see the activity that ends quiesce.
+func (r *raft) tickLimiter() {
+	if r.rl == nil || !r.rl.Enabled() {
+		return
+	}
+	r.rl.Tick()
+	r.rateLimited()
 }
 
 // --------------------------------------------------------------------------

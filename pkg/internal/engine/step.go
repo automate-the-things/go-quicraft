@@ -863,7 +863,16 @@ func (w *stepWorker) drainAndHandleInbox(shardID uint64, node *Node, recovering 
 		if localInstall {
 			node.signalInstallVerdict(msg.Snapshot.Index, installVerdictFor(node, msg.Snapshot.Index, w.inboxCommittedBefore, err))
 		}
-		if err != nil {
+		if errors.Is(err, raft.ErrLogMemoryFull) {
+			// A full leader refusing a forwarded proposal is load, not a
+			// fault: it is logged at Debug, and the forwarding replica is
+			// told by a RateLimit report.
+			slog.Debug("forwarded proposal refused: log memory full",
+				"shard_id", shardID,
+				"replica_id", node.ReplicaID(),
+				"msg_from", w.inboxBuf[i].From,
+			)
+		} else if err != nil {
 			slog.Warn("peer.Handle failed",
 				"shard_id", shardID,
 				"replica_id", node.ReplicaID(),

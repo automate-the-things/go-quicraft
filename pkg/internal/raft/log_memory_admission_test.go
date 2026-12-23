@@ -70,6 +70,11 @@ func TestLeader_RefusesForwardedProposalWhenFull(t *testing.T) {
 			if got := r.log.lastIndex(); got != last {
 				t.Fatalf("log grew from %d to %d on a refused forwarded propose", last, got)
 			}
+			// The forwarding replica is told the leader is full.
+			notes := collectMessages(r, proto.RateLimit)
+			if len(notes) != 1 || notes[0].To != 2 || notes[0].Hint != logMemoryFullHint {
+				t.Fatalf("RateLimit to the forwarder = %+v, want one to 2 with Hint %d", notes, logMemoryFullHint)
+			}
 
 			cc := proto.Entry{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(4)}
 			if err := r.step(forwardedPropose(r, cc)); err != nil {
@@ -89,6 +94,71 @@ func TestLeader_RefusesForwardedProposalWhenFull(t *testing.T) {
 				t.Fatalf("lastIndex after local propose = %d, want %d", got, last+2)
 			}
 		})
+	}
+}
+
+// TestLeader_FullKeepsOnlyMembershipChangesOfForwardedBatch pins that a
+// forwarded batch mixing a membership change with other entries appends
+// only the membership change when the leader is full: the change must
+// pass, and it must not carry the other entries past the limit.
+func TestLeader_FullKeepsOnlyMembershipChangesOfForwardedBatch(t *testing.T) {
+	r := newTestRaftRateLimited(1, 100)
+	r.rl.SetStoredSource(fullStoredSource)
+	electLeader(r)
+	r.drainMessages()
+	r.rateLimited()
+
+	last := r.log.lastIndex()
+	cc := proto.Entry{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(4)}
+	batch := []proto.Entry{{Cmd: []byte("a")}, cc, {Cmd: []byte("b")}}
+	if err := r.step(forwardedPropose(r, batch...)); err != nil {
+		t.Fatalf("forwarded mixed batch when full = %v, want nil", err)
+	}
+	if got := r.log.lastIndex(); got != last+1 {
+		t.Fatalf("lastIndex = %d, want %d: only the membership change is appended", got, last+1)
+	}
+	ents, err := r.log.entries(last+1, last+2, 0)
+	if err != nil || len(ents) != 1 || ents[0].Type&proto.EntryTypeMask != proto.EntryConfigChange {
+		t.Fatalf("appended = %+v (err %v), want the one membership change", ents, err)
+	}
+	if string(batch[0].Cmd) != "a" || batch[1].Type != proto.EntryConfigChange {
+		t.Fatal("the forwarded batch was written in place")
+	}
+	if notes := collectMessages(r, proto.RateLimit); len(notes) != 1 || notes[0].To != 2 {
+		t.Fatalf("RateLimit to the forwarder = %+v, want one to 2", notes)
+	}
+}
+
+// TestFollower_LearnsForwardedProposalRefused pins that a follower whose
+// forwarded proposal the leader refused is limited at once, so the host
+// refuses its next proposals with BusyError instead of forwarding them, and
+// that the report expires once the leader stops refusing. A report from a
+// replica that is not the leader is ignored.
+func TestFollower_LearnsForwardedProposalRefused(t *testing.T) {
+	r := newTestRaftRateLimited(1, 1000)
+	r.becomeFollower(1, 2)
+	r.rateLimited()
+
+	if err := r.step(proto.Message{Type: proto.RateLimit, From: 3, To: 1, Term: r.term, Hint: logMemoryFullHint}); err != nil {
+		t.Fatalf("step RateLimit from 3 = %v", err)
+	}
+	if r.rl.IsLimited() {
+		t.Fatal("limited by a report from a replica that is not the leader")
+	}
+	if err := r.step(proto.Message{Type: proto.RateLimit, From: 2, To: 1, Term: r.term, Hint: logMemoryFullHint}); err != nil {
+		t.Fatalf("step RateLimit from the leader = %v", err)
+	}
+	if !r.rl.IsLimited() {
+		t.Fatal("not limited after the leader refused a forwarded proposal")
+	}
+	// The report lives two report intervals; leaving the limited state
+	// then waits out the debounce.
+	ticks := 2*r.electionTimeout + int(server.ChangeTickThreshold) + 2
+	for i := 0; i < ticks; i++ {
+		r.tickFunc(r)
+	}
+	if r.rl.IsLimited() {
+		t.Fatalf("still limited %d ticks after the leader's last refusal", ticks)
 	}
 }
 
