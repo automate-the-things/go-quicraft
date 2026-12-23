@@ -398,10 +398,13 @@ func (h *Host) ExecuteOnLeader(ctx context.Context, shardID uint64, request []by
 	}
 	// A ctx without a deadline gets the default bound over the whole call,
 	// waits and retries included; a caller's own deadline is kept as it is.
+	// The bound is a deadline, not the call's lifetime: its context is
+	// released once it has ended, never when the call returns, so an in-process execution the call
+	// abandoned keeps it, as it keeps a caller's own deadline.
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, h.leaderExec.defaultBound)
-		defer cancel()
+		context.AfterFunc(ctx, cancel)
 	}
 	return h.executeOnLeader(ctx, ns, request)
 }
