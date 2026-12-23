@@ -137,7 +137,7 @@ actual modules and signature verification with a temporary test key.
 
 | # | What must be true | Proof | Exists |
 |---|---|---|---|
-| 14 | The long fault-injection run passes: 60 machine-hours, different seeds, no violation and no "unknown" | A run of `make ci-fault-linearizability` on `<rc>` for that time, and its record | the suite, not the long run or the record |
+| 14 | The long fault-injection run passes: 60 machine-hours, different seeds, no violation and no "unknown" | `make candidate-evidence` on `<rc>` as 12 jobs of 5 hours, joined into `docs/testing/rc-evidence/<rc>.md` ([testing](../testing/infrastructure.md#release-candidate-evidence)) | the run, the record and the gate that reads it, not the workflow that starts the jobs |
 | 15 | A cluster upgrades from rc.2 to `<rc>` on its own data, under load, with and without encryption | The `upgrade` job of `release.yml`; `make test-upgrade` on the tag | yes |
 | 16 | It is no slower than rc.2 on the append, commit and apply paths | `make bench-compare BASELINE=v1.0.0-rc.2` on a quiet machine, with benchstat. A loss above 5% is explained or fixed | yes |
 | 17 | go-qrdb is green on it | In go-qrdb, on a branch that requires `<rc>`: `make build`, `make lint`, `make test`, `make integration-test`, `make integration-test-features` | in go-qrdb |
@@ -156,6 +156,6 @@ item 17 needs `<rc>`.
 | # | What must be true | Proof | Exists |
 |---|---|---|---|
 | 19 | go-enclave has a public release: its types are part of go-quicraft's public API | The release | no |
-| 20 | Nothing but `VERSION`, the changelog and `docs/` changed since `<rc>` | A comparison with `<rc>`. If anything else changed, cut a new candidate and repeat B and C | by hand |
+| 20 | Nothing but `VERSION`, the changelog and `docs/` changed since `<rc>` | `scripts/check-rc-evidence.sh`, run by `make release`. If anything else changed, cut a new candidate and repeat B and C | yes |
 | 21 | Formats are frozen from this release | `TestWireLayoutGolden`, and a disk-format gate that treats v1.0.0 as the frozen baseline | only `TestWireLayoutGolden` |
 | 22 | The owner signs off | Then `make release VERSION=v1.0.0` | by hand |
