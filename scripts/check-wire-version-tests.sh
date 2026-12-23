@@ -13,9 +13,18 @@ set -euo pipefail
 root=$(git rev-parse --show-toplevel)
 gate="$root/scripts/check-wire-version.sh"
 golden=pkg/proto/testdata/wire_layout.golden
-# The v1.0.0-rc.1 golden: recorded before the derivation line existed.
-baseline_commit=eea5ebb8
-baseline=$(git -C "$root" show "$baseline_commit:$golden")
+# The v1.0.0-rc.1 golden, recorded before the derivation line existed. It is a
+# copy, so the cases also run in a shallow checkout, which has no such commit.
+baseline=$(
+	cat <<'GOLDEN'
+# Raft wire layout fingerprint: every type reachable from MessageBatch and
+# SnapshotChunk, by reflection. Regenerate with
+#   go test ./pkg/proto/ -run TestWireLayoutGolden -update
+# and, from v1.0.0-rc.1 on, bump WireVersion in the same release when it moves.
+version 1
+sha256 fbdf0062f194b1a5a23a19f06cf316c4193fcaacd5313f31d175ea347662b899
+GOLDEN
+)
 current=$(cat "$root/$golden")
 
 work=$(mktemp -d)
