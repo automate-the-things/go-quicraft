@@ -6498,8 +6498,10 @@ func runStartClaimHook() {
 //
 // A read the leader cannot serve yet (a new leader that has not committed
 // an entry of its term, a leadership transfer in progress, an overloaded
-// leader, a role that no longer permits the read) fails fast with
-// ErrReadIndexNotReady; see ReadIndex. A forwarded ReadIndex or response
+// leader, a role that no longer permits the read) fails fast; see ReadIndex
+// for which error. During a leadership transfer the leader refuses its own
+// reads with ErrTransferInProgress, and a read a follower forwarded to it
+// fails with ErrReadIndexNotReady. A forwarded ReadIndex or response
 // lost in transit is bounded only by ctx, so callers must pass a deadline.
 //
 // With LeaseRead disabled, SyncRead never answers from a replica that
@@ -7202,7 +7204,10 @@ func (h *Host) registerPendingProposal(ns *nodeState, engNode *engine.Node, key 
 // of the current term commit, and on a follower or observer when the
 // leader refuses the forwarded read (it has not yet committed an entry of
 // its term, a leadership transfer is in progress, it is overloaded, or the
-// replica's role no longer permits the read). Retry after a short backoff.
+// replica's role no longer permits the read). During a leadership transfer
+// the leader refuses its own reads with ErrTransferInProgress instead, and a
+// read a follower forwarded to it fails with ErrReadIndexNotReady, since the
+// refusal reason does not travel back. Retry after a short backoff.
 // A forwarded ReadIndex or its response that is lost in transit is not
 // answered by anything; that wait is bounded only by ctx.
 func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, error) {
@@ -8079,6 +8084,10 @@ func (h *Host) LeaderIDAndTerm(shardID uint64) (uint64, uint64, bool, error) {
 // errors: ErrClosed, ErrDraining, an unknown shard, ErrInvalidOperation for a
 // witness (it cannot serve reads), ErrShardNotReady before the replica is
 // running, and ErrShardFailed once its failure latch has tripped.
+//
+// It does not look at a paused shard or a sealed barrier, so a ReadIndex can
+// still be refused with ErrShardPaused (see PauseShard) or ErrBarrierSealed
+// when this reports ready.
 func (h *Host) ShardReadReady(shardID uint64) (leaderID, term uint64, ready bool, err error) {
 	if h.closed.Load() {
 		return 0, 0, false, ErrClosed
