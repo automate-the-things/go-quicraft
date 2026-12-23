@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"strings"
@@ -1584,6 +1585,68 @@ func waitForCondition(t *testing.T, timeout time.Duration, desc string, predicat
 			t.Fatalf("timed out after %v waiting for condition: %s", timeout, desc)
 			return
 		case <-ticker.C:
+		}
+	}
+}
+
+// partitionLeaseCeiling bounds a leader's read lease from above: the lease
+// is shorter than the election timeout, ElectionRTT ticks, so a cut that
+// outlasts this has outlasted any lease the cut-off leader held.
+var partitionLeaseCeiling = time.Duration(testElectionRTT) * raftTick
+
+// partitionKinds is the number of fault kinds a partition phase can be:
+// isolate the leader (0), split a minority from a majority (1), block one
+// link from the leader (2).
+const partitionKinds = 3
+
+// partitionPhase is one drawn phase of TestFaults_Partitions.
+type partitionPhase struct {
+	hold time.Duration
+	kind int
+	perm []int
+	to   int
+}
+
+// partitionPlan draws the phases of a partition case from rng. The first
+// partitionKinds phases run each kind once, in an order the seed chooses;
+// only the later phases draw their kind, so no seed leaves a kind out. Every
+// hold is at least 2s and at least twice partitionLeaseCeiling.
+func partitionPlan(rng *rand.Rand, phases, numNodes int) []partitionPhase {
+	minHold := max(2*time.Second, 2*partitionLeaseCeiling)
+	order := rng.Perm(partitionKinds)
+	plan := make([]partitionPhase, phases)
+	for p := range plan {
+		kind := 0
+		if p < partitionKinds {
+			kind = order[p]
+		} else {
+			kind = rng.IntN(partitionKinds)
+		}
+		plan[p] = partitionPhase{
+			hold: minHold + time.Duration(rng.Int64N(int64(2*time.Second))),
+			kind: kind,
+			perm: rng.Perm(numNodes),
+			to:   rng.IntN(numNodes - 1),
+		}
+	}
+	return plan
+}
+
+// TestPartitionPlan_RunsEveryKind requires every one of 1000 seeds to
+// plan each partition kind at least once, with every hold past the lease
+// ceiling.
+func TestPartitionPlan_RunsEveryKind(t *testing.T) {
+	for seed := range uint64(1000) {
+		plan := partitionPlan(rand.New(rand.NewPCG(seed, 0x1466)), 4, 5)
+		seen := make([]bool, partitionKinds)
+		for _, ph := range plan {
+			seen[ph.kind] = true
+			if ph.hold <= partitionLeaseCeiling {
+				t.Fatalf("seed %d: hold %v is not past the lease ceiling %v", seed, ph.hold, partitionLeaseCeiling)
+			}
+		}
+		if slices.Contains(seen, false) {
+			t.Fatalf("seed %d planned kinds %v, not all %d", seed, plan, partitionKinds)
 		}
 	}
 }
