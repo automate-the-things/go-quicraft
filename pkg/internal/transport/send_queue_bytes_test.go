@@ -204,3 +204,59 @@ func TestSendQueue_ByteCountReturnsToZero(t *testing.T) {
 		}
 	})
 }
+
+// TestSendQueue_OfferRacingStopIsRefused checks that a producer which
+// resolved a queue before the transport stopped, and offers after the
+// queue's worker closed it, is refused: the closed queue holds and counts
+// nothing.
+func TestSendQueue_OfferRacingStopIsRefused(t *testing.T) {
+	tr, _ := newDropTransport(t, withSendQueueBytes(1<<20))
+	sq := installIdleQueue(t, tr, sendQueueBytesTarget)
+	var once sync.Once
+	tr.enqueueRaceHook = func(string) {
+		once.Do(func() {
+			if err := tr.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+			// The worker of a stopped transport closes its queue on its
+			// first look at it, before the offer below.
+			tr.drainSendQueue(sendQueueBytesTarget, sq)
+		})
+	}
+	running, queued := tr.enqueue(sendQueueBytesTarget, bytesMsg(1, 2048), false)
+	if running || queued {
+		t.Fatalf("offer after the queue closed: running=%v queued=%v, want both false", running, queued)
+	}
+	if got := sq.bytes.Load(); got != 0 || len(sq.ch) != 0 {
+		t.Fatalf("closed queue counts %d bytes and holds %d messages", got, len(sq.ch))
+	}
+}
+
+// TestSendQueue_FullChannelGivesBytesBack checks that a message refused
+// because the channel is full, while the byte limit still has room, is not
+// counted: the queue counts exactly the messages it holds. Every offer is
+// the same message, so each counts the same size.
+func TestSendQueue_FullChannelGivesBytesBack(t *testing.T) {
+	m := bytesMsg(1, 16)
+	size := uint64(m.Size())
+	tr, rec := newDropTransport(t, withSendQueueBytes(1<<40))
+	sq := installIdleQueue(t, tr, sendQueueBytesTarget)
+	for i := 0; i < defaultSendQueueLen; i++ {
+		if _, queued := tr.enqueue(sendQueueBytesTarget, m, false); !queued {
+			t.Fatalf("message %d refused before the channel was full", i+1)
+		}
+	}
+	want := uint64(defaultSendQueueLen) * size
+	if got := sq.bytes.Load(); got != want {
+		t.Fatalf("queued bytes = %d, want %d", got, want)
+	}
+	if _, queued := tr.enqueue(sendQueueBytesTarget, m, false); queued {
+		t.Fatal("message queued on a full channel")
+	}
+	if got := sq.bytes.Load(); got != want {
+		t.Fatalf("queued bytes after the full-channel refusal = %d, want %d", got, want)
+	}
+	if _, ok := rec.firstDropWithReason(dropReasonQueueFull); !ok {
+		t.Fatal("no queue_full drop recorded")
+	}
+}
