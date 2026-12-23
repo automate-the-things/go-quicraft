@@ -393,6 +393,70 @@ func callPeerHook(ctx context.Context, call func() error) error {
 	}
 }
 
+
+// maxPeerHookCalls caps the peer-verification hook calls one transport has
+// outstanding. A hook that ignores its context is left running on its own
+// goroutine when the exchange gives up (callPeerHook), so without a cap a
+// peer that keeps connecting could pile those goroutines up without bound.
+// It is chosen above the legitimate peak: a node that restarts proves once
+// for each peer it dials and verifies, then proves, for each peer that
+// dials it, all at once, so 256 lets a full mesh of more than a hundred
+// peers run every exchange of a restart in parallel, while hooks that never
+// return pin at most 256 goroutines.
+const maxPeerHookCalls = 256
+
+// errPeerHookBusy refuses a hook call that got no slot before its deadline.
+var errPeerHookBusy = errors.New("transport: every peer verification hook slot is held")
+
+// boundedPeerVerifier passes each call to v while it holds one of slots,
+// from before the call until v returns, so at most cap(slots) calls into v
+// are outstanding, however many of them ignore their context. A call that
+// gets no slot before its context is done is refused without reaching v.
+type boundedPeerVerifier struct {
+	v     PeerVerifier
+	slots chan struct{}
+}
+
+// boundPeerVerifier returns v bounded at n outstanding calls, or nil for a
+// nil v.
+func boundPeerVerifier(v PeerVerifier, n int) PeerVerifier {
+	if v == nil {
+		return nil
+	}
+	return &boundedPeerVerifier{v: v, slots: make(chan struct{}, n)}
+}
+
+// acquire takes a slot, or fails once ctx is done.
+func (b *boundedPeerVerifier) acquire(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", errPeerHookBusy, err)
+	}
+	select {
+	case b.slots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", errPeerHookBusy, ctx.Err())
+	}
+}
+
+func (b *boundedPeerVerifier) release() { <-b.slots }
+
+func (b *boundedPeerVerifier) Prove(ctx context.Context, binding []byte) ([]byte, error) {
+	if err := b.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer b.release()
+	return b.v.Prove(ctx, binding)
+}
+
+func (b *boundedPeerVerifier) Verify(ctx context.Context, chain []*x509.Certificate, binding, proof []byte) error {
+	if err := b.acquire(ctx); err != nil {
+		return err
+	}
+	defer b.release()
+	return b.v.Verify(ctx, chain, binding, proof)
+}
+
 // boundPeerProofStream makes every read and write on the proof stream end
 // when ctx is done, and returns the function that releases the bound.
 func boundPeerProofStream(ctx context.Context, stream *quic.Stream) func() {

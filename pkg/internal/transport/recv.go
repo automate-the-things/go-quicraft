@@ -718,7 +718,7 @@ func (t *QUICTransport) reportWireVersionRefused(conn *quic.Conn, err error) {
 // reason, and the refusal is reported, OnPeerVerificationFailed included.
 // Without a verifier it reads nothing and returns true.
 func (t *QUICTransport) verifyInboundPeer(conn *quic.Conn) bool {
-	v := t.cfg.PeerVerifier
+	v := t.peerVerifier
 	if v == nil {
 		return true
 	}

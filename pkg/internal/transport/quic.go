@@ -468,6 +468,10 @@ type QUICTransport struct {
 	// in both directions; see reportPeerRefused.
 	peerRefusals atomic.Uint64
 
+	// peerVerifier is Config.PeerVerifier bounded at maxPeerHookCalls
+	// outstanding calls, or nil without a hook.
+	peerVerifier PeerVerifier
+
 	// Rate-limit stamps for the remaining peer-driven diagnostics on the
 	// inbound hot path. Every one of these lines is triggerable at the frame
 	// rate by one authenticated peer, and slog's default handler writes
@@ -730,6 +734,7 @@ func NewQUICTransport(
 	t.snapshotRecv.listener = cfg.EventListener
 	t.snapshotRecv.metrics = cfg.Metrics
 	t.revocationChecker = checker
+	t.peerVerifier = boundPeerVerifier(cfg.PeerVerifier, maxPeerHookCalls)
 
 	return t, nil
 }
