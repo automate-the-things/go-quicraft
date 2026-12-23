@@ -628,6 +628,11 @@ func (m *MemDB) IterateEntries(
 		return entries, size, err
 	}
 	if nd == nil {
+		// A node this store has not seen has the floor 0, so low 0 is at or
+		// below it: ErrCompacted, as waldb answers, and ErrUnavailable above.
+		if low == 0 {
+			return entries, size, logdb.ErrCompacted
+		}
 		return entries, size, logdb.ErrUnavailable
 	}
 
@@ -767,18 +772,18 @@ func (m *MemDB) RemoveEntriesTo(shardID uint64, replicaID uint64, index uint64) 
 		return err
 	}
 	defer m.removalMu.RUnlock()
-	if m.retired(shardID, replicaID) {
-		return logdb.ErrReplicaRetired
-	}
+	// A node this store has not seen is created, and the floor recorded for
+	// it, exactly as waldb records its compaction marker for any node it has
+	// not retired: a later write at or below the floor is refused by both.
+	// withNode refuses a retired node.
+	return m.withNode(shardID, replicaID, func(nd *nodeData) error {
+		return m.removeEntriesToLocked(nd, index)
+	})
+}
 
-	nd := m.getNode(shardID, replicaID)
-	if nd == nil {
-		return nil
-	}
-
-	nd.mu.Lock()
-	defer nd.mu.Unlock()
-
+// removeEntriesToLocked raises nd's compaction floor to index and drops the
+// entries at or below it. The caller holds nd.mu.
+func (m *MemDB) removeEntriesToLocked(nd *nodeData, index uint64) error {
 	// Record the compaction floor before touching the slice, and never let it
 	// go backwards. IterateEntries consults it ahead of the slice so a fully
 	// compacted node still reports ErrCompacted rather than ErrUnavailable.

@@ -3020,6 +3020,46 @@ func TestSnapshotPool_Metrics_IncSnapshot(t *testing.T) {
 	}
 }
 
+// TestSnapshotPool_Metrics_IncSnapshot_NonAdvancingSaveNotCounted verifies
+// that a second save at the same applied index, which finds the recorded
+// snapshot current and writes nothing (index 0, no error), is not counted
+// by IncSnapshot.
+func TestSnapshotPool_Metrics_IncSnapshot_NonAdvancingSaveNotCounted(t *testing.T) {
+	tmpDir := t.TempDir()
+	ldb := newSnapshotTestLogDB()
+	stopC := make(chan struct{})
+	defer close(stopC)
+	metrics := newSnapshotTestMetrics()
+
+	var wg sync.WaitGroup
+	p := newSnapshotPool(2, ldb, nil, nil, nil, stopC, metrics)
+	p.start(&wg)
+
+	snapshotter := newSnapshotTestSnapshotter(100)
+	cfg := config.Config{ShardID: 7, ReplicaID: 1}
+	node := NewNode(nil, nil, nil, cfg, nil, tmpDir, nil)
+	node.snapshotter = snapshotter
+
+	for i, wantIndex := range []uint64{100, 0} {
+		if err := p.requestSnapshot(snapshotRequest{
+			shardID: 7, replicaID: 1, node: node, save: true,
+		}); err != nil {
+			t.Fatalf("save %d: requestSnapshot failed: %v", i, err)
+		}
+		result := awaitSnapshotResult(t, p, "snapshot")
+		if result.err != nil {
+			t.Fatalf("save %d failed: %v", i, result.err)
+		}
+		if result.index != wantIndex {
+			t.Fatalf("save %d: index = %d, want %d", i, result.index, wantIndex)
+		}
+	}
+
+	if count := metrics.getSnapshotCount(7); count != 1 {
+		t.Fatalf("IncSnapshot count = %d after two saves at the same applied index, want 1", count)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Snapshot term resolved from Peer.AppliedToTerm, not LogReader
 // ---------------------------------------------------------------------------

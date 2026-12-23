@@ -301,8 +301,11 @@ unknown flag.
   hook calls outstanding (`maxPeerHookCalls`): a call holds its slot until the
   hook returns, so hooks that never return pin at most 256 goroutines, and a
   call that gets no slot before the deadline is refused without reaching the
-  hook. A hook that succeeds after the deadline refuses the peer too: the
-  exchange checks its context after each hook and before it passes.
+  hook; a slot taken after the exchange has ended is given back and the hook is
+  not called. A hook that succeeds after the deadline refuses the peer too: the
+  exchange checks its context after each hook and before it passes, comparing
+  the deadline with the clock as well as reading `ctx.Err`, since a deadline
+  can pass before its timer cancels the context.
 - **Refusals.** The connection is closed with `QUICErrPeerProof` (`0xA`) and
   the redacted reason phrase. Locally the refusal is a `*PeerVerificationError`
   (`ErrPeerVerification`): the remote address, inbound or outbound, the reason
@@ -311,7 +314,24 @@ unknown flag.
   handed to `Config.OnPeerRefused(remote, err)` and delivered to
   `EventListener.OnPeerVerificationFailed`: an inbound refusal from the
   accept side, a refused dial with its connection report, before
-  `OnConnectionFailed`.
+  `OnConnectionFailed`. The collector and `OnPeerRefused` run isolated
+  (`deliverEvent`), so one that panics or calls `runtime.Goexit` skips
+  neither the connection events nor the refusal's cooldown.
+- **Lost connections.** When the connection itself ends during the exchange
+  (the peer closed it, the network was lost, or this host is stopping), the
+  connection is not admitted, but no peer is refused: nothing is counted in
+  `PeerRefusals`, logged as a protocol violation, handed to `OnPeerRefused` or
+  delivered to `OnPeerVerificationFailed`. The exchange fails with
+  `errPeerProofConnLost` (`peerProofConnLost`), decided by the cause of
+  `conn.Context()`, never by an error's text, and only for a step that was
+  waiting for the peer's proof or ran out of time; a proof that arrived and
+  failed, a malformed frame and this side's own hook failing stay refusals.
+  A close by the peer with `QUICErrPeerProof` is the peer refusing this host
+  and is reported as `PeerVerificationRefusedByPeer`. A refused dial of this
+  kind is an ordinary failed dial (`OnConnectionFailed`), not remembered for
+  the cooldown, and this side closes with `QUICErrShutdown`, so the peer does
+  not read it as a refusal either. A peer that stays connected and sends no
+  proof, and a timeout with the connection still open, are refusals.
 - **Mixed pairs.** A node with a hook and a node without refuse each other in
   both directions, so a running cluster cannot be converted by rolling restart
   without the two groups parting.
@@ -1070,10 +1090,18 @@ close that:
 | `minSnapshotReceiveBytesPerSec` | 1024 | Average throughput required past the grace period; far below any real link, it only evicts a peer trickling bytes to hold a slot |
 | `maxConsecutiveZeroLengthFrames` | 8 | A legitimate sender emits none, so a run of them is a peer burning the declared `ChunkCount` |
 
-Every rejection routes through `rejectSnapshotStream`, which fires
-`OnSnapshotRejected` (delivered on the host's listener dispatcher, installed
-with `SetListenerDispatcher`) and increments `IncSnapshotsRejected` with a
-reason from a closed label set (`shutdown`, `concurrency_limit`, `memory_budget`, `liveness`,
+Every transfer the receiver refuses or discards fires `OnSnapshotRejected`
+exactly once (delivered on the host's listener dispatcher, installed with
+`SetListenerDispatcher`) and increments `IncSnapshotsRejected` exactly once.
+A refusal routes through `rejectStream` or `rejectSnapshot`, which do both. A
+transfer that ends before every declared chunk arrived does both too, with
+the reason `shutdown` when the transport is stopping, `malformed` when the
+header declared no chunks, and `io_error` otherwise (an early EOF or a failed
+read deadline). A complete transfer the host fails to store (the snapshot
+handler returns an error) is logged and counted as `io_error`, but does not
+fire `OnSnapshotRejected`, which reports only a transfer that did not
+complete; a handler that returns no error (a duplicate or a declined
+snapshot) is not counted. The reason comes from a closed label set (`shutdown`, `concurrency_limit`, `memory_budget`, `liveness`,
 `malformed`, `io_error`, `policy`, `unauthorized`, `not_accepting`). The set is
 closed deliberately: the label
 feeds Prometheus, and a per-transfer string would create unbounded child series.
@@ -1196,7 +1224,10 @@ byte, `PeerProofVersion` (`0x01`), followed by the proof: 1 to
 the length before it reads the payload, refuses a proof version it does not
 know (`errPeerProofVersion`), a longer proof (`errPeerProofTooLarge`) and a
 frame with no proof or any other flags (`errPeerProofMissing`). The writer
-refuses an empty or oversized proof and writes nothing.
+refuses an empty or oversized proof and writes nothing, and stamps the
+window's previous frame version (`FramePrevious`), the one a build a version
+behind reads too, so the exchange passes between two adjacent builds during a
+wire version change.
 
 Each end proves over, and checks with, a 32-byte TLS 1.3 exporter value
 (RFC 8446 section 7.5) read with an empty context and one of two fixed,

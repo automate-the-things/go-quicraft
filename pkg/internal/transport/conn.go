@@ -447,6 +447,15 @@ func (t *QUICTransport) dialAndPool(target, want string) (*quic.Conn, func(), er
 		// stream is handed out and no frame is sent on a connection whose
 		// peer has not passed. The dial's own context bounds it.
 		if perr := verifyPeerOutbound(ctx, conn, t.peerVerifier, t.cfg.Wire); perr != nil {
+			if lost := t.peerProofLost(perr); lost != nil {
+				// The connection went away, or this host is stopping:
+				// a failed dial, not a refused peer. The close carries no
+				// QUICErrPeerProof, so the peer does not read it as a
+				// refusal either.
+				_ = conn.CloseWithError(QUICErrShutdown, "connection ended during peer verification")
+				err = &DialError{Target: target, Err: lost}
+				return nil, t.connectionEvent(target, nil, err), err
+			}
 			_ = conn.CloseWithError(QUICErrPeerProof, closeReasonRedacted)
 			err = &DialError{Target: target, Err: perr}
 			// Reported with the dial's connection report, after the

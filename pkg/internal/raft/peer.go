@@ -157,6 +157,13 @@ type Peer struct {
 	// it would forward a ReadIndex to has reached it. See computeReadReady.
 	readReady atomic.Bool
 
+	// roleMismatch mirrors r.roleMismatch for the host's local read paths,
+	// which run outside the step worker: true while this replica's configured
+	// witness role disagrees with the replicated membership. Written by
+	// syncLeaderID and by syncRaftRemotesTo right after checkSelfRole (the
+	// apply path does not always reach syncLeaderID); read by RoleMismatch.
+	roleMismatch atomic.Bool
+
 	// readyTerm is the term computeReadReady last found ready, and
 	// readyProbeTerm/readyProbeCommit the (term, committed) it last found NOT
 	// ready. Readiness is monotonic within a term — the commit index never
@@ -1431,6 +1438,7 @@ func (p *Peer) syncRaftRemotesTo(m *membership) error {
 	p.r.checkSelfRole(m.isMember(p.replicaID),
 		m.isWitness(p.replicaID),
 		m.isObserver(p.replicaID))
+	p.roleMismatch.Store(p.r.roleMismatch)
 
 	// Drop vote records for replicas that just left. The election quorum is
 	// computed over the voting set this call just reshaped; a stale grant
@@ -2193,8 +2201,16 @@ func (p *Peer) LeaderID() uint64 {
 	return p.leaderID.Load()
 }
 
+// RoleMismatch reports whether this replica's configured witness role
+// disagrees with the replicated membership (started as a full replica but
+// listed as a witness, or the reverse). Such a replica serves no local read.
+// Safe for concurrent use: one atomic load.
+func (p *Peer) RoleMismatch() bool {
+	return p.roleMismatch.Load()
+}
+
 // IsLeader returns true if this peer believes it is the leader. Safe
-// for concurrent access.
+// for concurrent use.
 func (p *Peer) IsLeader() bool {
 	return p.leaderID.Load() == p.replicaID && p.replicaID != 0
 }
@@ -2846,6 +2862,7 @@ func (p *Peer) syncLeaderID() {
 	p.term.Store(p.r.term)
 	p.readReady.Store(ready)
 	p.leaderSeq.Add(1)
+	p.roleMismatch.Store(p.r.roleMismatch)
 }
 
 // computeReadReady reports whether the leader of the current term, as this

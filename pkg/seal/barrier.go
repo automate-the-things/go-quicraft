@@ -656,7 +656,6 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	// before the MAC below covers it, so the very first persisted state already
 	// carries a generation and the next loader has something to increment.
 	sealed.LoadGeneration = firstLoadGeneration
-	b.loadGeneration = firstLoadGeneration
 	// Record the DEK-derivation layout so a future version can still derive
 	// this deployment's keys after the layout changes again.
 	sealed.HKDFVersion = b.hkdfVersion
@@ -692,14 +691,10 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	if err := b.checkContextAADPolicy(binding); err != nil {
 		return err
 	}
-	b.binding = binding
-	b.strategyID = strategy.ID()
-	b.strategyHardwareBacked = strategy.HardwareBacked()
-	// Derived from the binding, not from the strategy ID alone: a strategy that
-	// names itself "none" but supplies no encryptor takes the real epoch-AEAD
-	// path, and reporting it as plaintext would be a lie in the direction that
-	// hides an actual capability.
-	b.plaintextMode = binding == ContextBindingPlaintext
+	// Nothing below until a commit section assigns barrier state: a failure
+	// on the way leaves the barrier exactly as it was, uninitialized, with no
+	// claimed load generation and an unresolved binding, so Initialize can be
+	// retried or a stored sealed key loaded instead.
 
 	if hwEnc != nil {
 		// Hardware mode: skip DEK derivation, use hardware encryptor.
@@ -729,6 +724,8 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 		b.epoch = initialEpoch
 		b.knownEpochs[initialEpoch] = struct{}{}
 		b.sealed = sealed
+		b.loadGeneration = firstLoadGeneration
+		b.commitInitialBinding(strategy, binding)
 		b.state = barrierUnsealed
 		b.setUnsealed(true)
 		b.firstBoot = true
@@ -771,6 +768,8 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 	b.ciphers[initialEpoch] = aead
 	b.knownEpochs[initialEpoch] = struct{}{}
 	b.sealed = sealed
+	b.loadGeneration = firstLoadGeneration
+	b.commitInitialBinding(strategy, binding)
 	b.state = barrierUnsealed
 	b.setUnsealed(true)
 	// This process created the epoch, so its counter starts at a known zero and
@@ -782,6 +781,21 @@ func (b *Barrier) initializeWithRootKey(ctx context.Context, strategy SealingStr
 
 	slog.Info("barrier initialized", "epoch", initialEpoch, "algorithm", b.config.Algorithm.String())
 	return nil
+}
+
+// commitInitialBinding records the strategy and context-binding fields of a
+// successful Initialize. It is called only from initializeWithRootKey's commit
+// sections, after every step that can fail, so a failed Initialize changes none
+// of them.
+func (b *Barrier) commitInitialBinding(strategy SealingStrategy, binding ContextBinding) {
+	b.binding = binding
+	b.strategyID = strategy.ID()
+	b.strategyHardwareBacked = strategy.HardwareBacked()
+	// Derived from the binding, not from the strategy ID alone: a strategy that
+	// names itself "none" but supplies no encryptor takes the real epoch-AEAD
+	// path, and reporting it as plaintext would be a lie in the direction that
+	// hides an actual capability.
+	b.plaintextMode = binding == ContextBindingPlaintext
 }
 
 // unsealPreconditionLocked reports why this barrier may not attempt an unseal
