@@ -266,6 +266,11 @@ node still has the directory open. Those refusals stop you truncating the wrong
 thing. Everything above the offset is lost, including the newest vote record in
 that shard.
 
+A repair can cut a replica's snapshot record while the log stays compacted past
+it. `StartShard` then fails with a `*quicraft.HostInitError` that wraps
+`logdb.ErrLogGapDetected`, and applies nothing. Restore that replica from a
+backup or an exported snapshot, or replace it with a new replica.
+
 ## Test against I/O failures
 
 ```sh
