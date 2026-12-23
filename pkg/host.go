@@ -8285,7 +8285,7 @@ func (h *Host) PauseShard(ctx context.Context, shardID uint64) error {
 	// mean the shard is paused, and no holder keeps it longer than a
 	// leadership transfer.
 	ns.pauseGate.lock(nil)
-	if !ns.paused.Swap(true) && ns.isLeader.Load() {
+	if !ns.paused.Swap(true) && h.replicaLeads(ns, engNode) {
 		h.transferBeforePause(ctx, ns, engNode, "pause")
 	}
 	h.engine.BeginPause(engNode)
@@ -8300,11 +8300,28 @@ func (h *Host) PauseShard(ctx context.Context, shardID uint64) error {
 	return nil
 }
 
+// replicaLeads reports whether this replica leads the shard by the host's
+// view or by its Raft. The view is updated by the engine's leader callback,
+// which can lag Raft: a listener callback still running for an earlier event
+// holds it back. A failed node's Raft steps no further and may still report
+// it leads, so only a node that has not failed is asked.
+func (h *Host) replicaLeads(ns *nodeState, engNode *engine.Node) bool {
+	if ns.isLeader.Load() {
+		return true
+	}
+	if engNode == nil || engNode.IsFailed() {
+		return false
+	}
+	leaderID, _ := engNode.LeaderAndTerm()
+	return leaderID == ns.replicaID
+}
+
 // transferBeforePause hands a leader's shard to the reachable voter with the
 // highest replicated index and waits, bounded by ctx and one election
-// timeout, for this replica to step down. With no voter to hand to it waits
-// out the timeout; PauseShard proceeds either way. The engine node is not paused
-// yet, so the step worker still runs the transfer.
+// timeout, for this replica to step down by its view and its Raft
+// (replicaLeads). With no voter to hand to it waits out the timeout;
+// PauseShard proceeds either way. The engine node is not paused yet, so the
+// step worker still runs the transfer.
 func (h *Host) transferBeforePause(ctx context.Context, ns *nodeState, engNode *engine.Node, before string) {
 	timeout := time.Duration(ns.cfg.ElectionRTT*h.cfg.RTTMillisecond) * time.Millisecond
 	deadline := time.NewTimer(timeout)
@@ -8313,7 +8330,7 @@ func (h *Host) transferBeforePause(ctx context.Context, ns *nodeState, engNode *
 	defer tick.Stop()
 
 	requested := false
-	for ns.isLeader.Load() {
+	for h.replicaLeads(ns, engNode) {
 		if !requested {
 			// The progress view is published by the step worker once it is
 			// asked for, so the first read may still be empty.
@@ -8349,7 +8366,9 @@ func (h *Host) transferBeforePause(ctx context.Context, ns *nodeState, engNode *
 // shard waits at most its election timeout), all shards at once. Without it
 // a graceful Close stops a leader silently and the survivors sit out an
 // election timeout (and any leader lease) before they campaign. A paused
-// shard is skipped: its engine is not stepping. So is a shard with no other
+// shard is skipped: its engine is not stepping. A shard is handed over when
+// the host's view or its Raft says this replica leads (replicaLeads), since
+// the view can lag Raft. A shard with no other voter is skipped: no other
 // voter: no transfer target can appear. ctx ends the wait early: Close
 // bounds it by ShutdownTimeout.
 func (h *Host) transferBeforeClose(ctx context.Context) {
@@ -8359,11 +8378,11 @@ func (h *Host) transferBeforeClose(ctx context.Context) {
 	var wg sync.WaitGroup
 	h.nodes.Range(func(_, value any) bool {
 		ns, ok := value.(*nodeState)
-		if !ok || ns.stopped.Load() || ns.paused.Load() || !ns.isLeader.Load() {
+		if !ok || ns.stopped.Load() || ns.paused.Load() {
 			return true
 		}
 		engNode := h.engine.GetNode(ns.shardID)
-		if engNode == nil {
+		if engNode == nil || !h.replicaLeads(ns, engNode) {
 			return true
 		}
 		if m, err := h.getMembershipFromPeer(ns.shardID); err != nil || len(m.Nodes) < 2 {
