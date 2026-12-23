@@ -300,6 +300,52 @@ func requireWitnessRefusesSessionCalls(t *testing.T, w, leader *Host) {
 	}
 }
 
+// startRoleMismatchedReplica starts three voters with k = v committed, adds
+// replica 4 as a witness and starts it as a full replica, so its configured
+// role disagrees with the membership. It returns the cluster, replica 4's node
+// and the shard config replica 4 was started with.
+func startRoleMismatchedReplica(t *testing.T) (*observerCluster, *observerNode, config.Config) {
+	t.Helper()
+	c := newObserverCluster(t)
+	c.startVoters()
+	c.put("k", "v")
+
+	// Replica 4 is added as a witness but started as a full replica.
+	n := c.nodes[observerID-1]
+	admitted := func(id uint64) bool {
+		m, err := c.host(id).ShardMembership(observerShard)
+		if err != nil || m == nil {
+			return false
+		}
+		_, ok := m.Witnesses[observerID]
+		return ok
+	}
+	var lastErr error
+	if !waitUntil(20*time.Second, func() bool {
+		id := c.leader()
+		if id == 0 {
+			return false
+		}
+		if admitted(id) {
+			return true
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		lastErr = c.host(id).SyncRequestAddWitnessWithIdentity(ctx, observerShard, observerID,
+			n.addr, c.ids[observerID], 0)
+		return lastErr == nil || admitted(id)
+	}) {
+		t.Fatalf("SyncRequestAddWitnessWithIdentity never committed: %v", lastErr)
+	}
+	scfg := testShardConfig(observerShard, observerID)
+	scfg.CheckQuorum = config.BoolPtr(false)
+	scfg.MemberIdentities = c.voterIdentities()
+	if err := n.host.StartShard(nil, true, kv.NewMemoryCreateFunc(), scfg); err != nil {
+		t.Fatalf("replica 4 StartShard(join=true): %v", err)
+	}
+	return c, n, scfg
+}
+
 // TestWitnessRoleMismatch_HostRefusesLocalReads runs the role latch on real
 // hosts. A full replica the membership lists as a witness refuses every local
 // read, and still refuses after its host restarts, because the latch comes
@@ -310,44 +356,18 @@ func requireWitnessRefusesSessionCalls(t *testing.T, w, leader *Host) {
 // covers it.
 func TestWitnessRoleMismatch_HostRefusesLocalReads(t *testing.T) {
 	t.Run("full replica added as a witness", func(t *testing.T) {
-		c := newObserverCluster(t)
-		c.startVoters()
-		c.put("k", "v")
-
-		// Replica 4 is added as a witness but started as a full replica.
-		n := c.nodes[observerID-1]
-		admitted := func(id uint64) bool {
-			m, err := c.host(id).ShardMembership(observerShard)
-			if err != nil || m == nil {
-				return false
-			}
-			_, ok := m.Witnesses[observerID]
-			return ok
-		}
-		var lastErr error
-		if !waitUntil(20*time.Second, func() bool {
-			id := c.leader()
-			if id == 0 {
-				return false
-			}
-			if admitted(id) {
-				return true
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			lastErr = c.host(id).SyncRequestAddWitnessWithIdentity(ctx, observerShard, observerID,
-				n.addr, c.ids[observerID], 0)
-			return lastErr == nil || admitted(id)
-		}) {
-			t.Fatalf("SyncRequestAddWitnessWithIdentity never committed: %v", lastErr)
-		}
-		scfg := testShardConfig(observerShard, observerID)
-		scfg.CheckQuorum = config.BoolPtr(false)
-		scfg.MemberIdentities = c.voterIdentities()
-		if err := n.host.StartShard(nil, true, kv.NewMemoryCreateFunc(), scfg); err != nil {
-			t.Fatalf("replica 4 StartShard(join=true): %v", err)
-		}
+		c, n, scfg := startRoleMismatchedReplica(t)
 		requireRoleMismatchRefusesReads(t, n.host)
+		requireRoleMismatchRefusesLinearizableReads(t, n.host)
+
+		// Stop the voters, so the restarted replica can only read its role
+		// from its own log and snapshot, not relearn it from a peer.
+		for id := uint64(1); id <= 3; id++ {
+			if err := c.host(id).Close(); err != nil {
+				t.Fatalf("Close replica %d: %v", id, err)
+			}
+			c.nodes[id-1].host = nil
+		}
 
 		// Restart replica 4's host on the same directories and address.
 		if err := n.host.Close(); err != nil {
@@ -468,6 +488,113 @@ func requireRoleMismatchRefusesReads(t *testing.T, h *Host) {
 	if _, release, err := h.StaleReadBuf(ctx, observerShard, []byte("k")); !errors.Is(err, ErrInvalidOperation) {
 		release()
 		t.Fatalf("StaleReadBuf on a role-mismatched replica = %v, want ErrInvalidOperation", err)
+	}
+}
+
+// requireRoleMismatchRefusesLinearizableReads requires ReadIndex, SyncRead and
+// SyncReadBuf on h's role-mismatched replica of observerShard to refuse with
+// ErrInvalidOperation. ReadIndex may refuse at submission or complete its
+// RequestState with the refusal.
+func requireRoleMismatchRefusesLinearizableReads(t *testing.T, h *Host) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rs, err := h.ReadIndex(ctx, observerShard)
+	if err == nil {
+		select {
+		case r := <-rs.ResultC():
+			err = r.Err
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+		rs.Release()
+	}
+	if !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("ReadIndex on a role-mismatched replica = %v, want ErrInvalidOperation", err)
+	}
+	if _, err := h.SyncRead(ctx, observerShard, []byte("k")); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("SyncRead on a role-mismatched replica = %v, want ErrInvalidOperation", err)
+	}
+	if _, release, err := h.SyncReadBuf(ctx, observerShard, []byte("k")); !errors.Is(err, ErrInvalidOperation) {
+		release()
+		t.Fatalf("SyncReadBuf on a role-mismatched replica = %v, want ErrInvalidOperation", err)
+	}
+}
+
+// leaderOf returns the host of the voter leading observerShard, waiting for
+// one to report itself leader.
+func leaderOf(t *testing.T, c *observerCluster) *Host {
+	t.Helper()
+	var id uint64
+	if !waitUntil(20*time.Second, func() bool {
+		id = c.leader()
+		return id != 0
+	}) {
+		t.Fatal("no voter reports itself leader")
+	}
+	return c.host(id)
+}
+
+// TestWitnessRoleMismatch_HostRefusesSessionCalls checks that a full replica
+// the membership lists as a witness refuses every session call at once, and
+// the leader neither registers a session nor applies an entry for them.
+func TestWitnessRoleMismatch_HostRefusesSessionCalls(t *testing.T) {
+	c, n, _ := startRoleMismatchedReplica(t)
+	requireRoleMismatchRefusesReads(t, n.host)
+	leader := leaderOf(t, c)
+	lns, err := leader.getNode(observerShard)
+	if err != nil {
+		t.Fatalf("getNode (leader): %v", err)
+	}
+	applied := lns.lastApplied.Load()
+	requireWitnessRefusesSessionCalls(t, n.host, leader)
+	if got := lns.lastApplied.Load(); got != applied {
+		t.Fatalf("the leader applied through %d after the refused calls, want %d", got, applied)
+	}
+}
+
+// TestWitnessRoleMismatch_HostRefusesWrites checks that a full replica the
+// membership lists as a witness refuses Propose, SyncPropose and
+// ProposeWithSession with ErrInvalidOperation, and the leader applies
+// nothing for them.
+func TestWitnessRoleMismatch_HostRefusesWrites(t *testing.T) {
+	c, n, _ := startRoleMismatchedReplica(t)
+	requireRoleMismatchRefusesReads(t, n.host)
+	leader := leaderOf(t, c)
+	lns, err := leader.getNode(observerShard)
+	if err != nil {
+		t.Fatalf("getNode (leader): %v", err)
+	}
+	applied := lns.lastApplied.Load()
+	cmd, err := kv.EncodePut([]byte("k"), []byte("w"))
+	if err != nil {
+		t.Fatalf("EncodePut: %v", err)
+	}
+	// A short deadline: a write that is forwarded instead of refused fails
+	// with a timeout, not ErrInvalidOperation.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	rs, err := n.host.Propose(ctx, observerShard, cmd)
+	if rs != nil {
+		rs.Release()
+	}
+	if !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("Propose on a role-mismatched replica = %v, want ErrInvalidOperation", err)
+	}
+	if _, err := n.host.SyncPropose(ctx, observerShard, cmd); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("SyncPropose on a role-mismatched replica = %v, want ErrInvalidOperation", err)
+	}
+	session := newSession(observerShard, 0x5E553, 0)
+	session.PrepareForPropose()
+	rs, err = n.host.ProposeWithSession(ctx, session, cmd)
+	if rs != nil {
+		rs.Release()
+	}
+	if !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("ProposeWithSession on a role-mismatched replica = %v, want ErrInvalidOperation", err)
+	}
+	if got := lns.lastApplied.Load(); got != applied {
+		t.Fatalf("the leader applied through %d after the refused writes, want %d", got, applied)
 	}
 }
 
