@@ -175,7 +175,9 @@ var (
 	// ErrSealedStateUnauthenticated is returned by Unseal when the persisted
 	// SealedRootKey's metadata does not authenticate under the root key: either
 	// the StateMAC does not match the metadata, or the blob carries no StateMAC
-	// at all. The remedy for a blob with no StateMAC is to wipe and reseal.
+	// at all. A wrong DeploymentID gives the same error. Check it first, then
+	// restore the genuine sealed state; wipe and reseal only a blob in a format
+	// this build does not read.
 	//
 	// Only the root-key CIPHERTEXT is covered by the wrapping AEAD; Epoch,
 	// KnownEpochs, Salt, HKDFVersion, Algorithm and Strategy sit beside it in
