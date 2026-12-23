@@ -285,13 +285,15 @@ run_types_case "the file removed at HEAD fails" 1 same \
 	'wire_types\.golden: missing at HEAD' "$set1" 1 absent 1
 run_types_case "the file absent on both sides with constants.go at HEAD fails" 1 same \
 	'wire_types\.golden: missing at HEAD' absent 1 absent 1
-run_types_case "the file absent on both sides without constants.go is no failure" 0 same '' \
+run_types_case "the file absent on both sides without constants.go is no failure" 0 same \
+	'no pkg/proto/testdata/wire_types\.golden at v0\.0\.0-test or HEAD and no pkg/proto/constants\.go at HEAD; no wire types to compare' \
 	absent absent absent absent
 run_types_case "a kind missing at HEAD fails" 1 same 'no entry line at HEAD' \
 	"$set1" 1 "$no_entry" 1
 run_types_case "a version not readable with a changed set fails" 1 same \
 	'not an integer literal on both sides \(v0\.0\.0-test: 1, HEAD: unreadable\)' "$set1" 1 "$more_msg" 1_+_1
-run_types_case "a version not readable with an unchanged set passes" 0 same '' \
+run_types_case "a version not readable with an unchanged set passes" 0 same \
+	'accepted wire types unchanged since v0\.0\.0-test' \
 	"$set1" 1 "$set1" 1_+_1
 run_types_case "a changed set fails while the layout golden is absent at the tag" 1 absent-at-tag \
 	'accepted message types changed' "$set1" 1 "$more_msg" 1

@@ -178,6 +178,7 @@ check_types() {
 			echo "  $types_golden: missing at HEAD; regenerate it with go test ./pkg/proto/ -run TestWireTypesGolden -update" >&2
 			return 1
 		fi
+		echo "check-wire-version: no $types_golden at $tag or HEAD and no $proto_version_file at HEAD; no wire types to compare"
 		return 0
 	fi
 	new=$(git show "HEAD:$types_golden")
