@@ -50,7 +50,7 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
 | # | What must be true | Proof | Exists |
 |---|---|---|---|
 | 12 | The candidate is signed and tagged, and its wire and disk layouts agree with the previous candidate | `make release-candidate VERSION=<rc>` | yes |
-| 13 | Every release gate passes on the tag, the upgrade and process-crash gates included | `release.yml` | all but the process-crash gate |
+| 13 | Every release gate passes on the tag, the upgrade and process-crash gates included | `release.yml`; the process-crash gate runs `make test-clusterproof` and `test/durable` | yes |
 
 ### The recipe
 
@@ -79,7 +79,7 @@ are not signed.
 ### What `release.yml` does with the tag
 
 The gates are lint, security, trivy, integration, netfault, errfs, mixed wire
-versions, upgrade, FIPS, 0-RTT, fuzz, the nested modules and
+versions, upgrade, process-crash, FIPS, 0-RTT, fuzz, the nested modules and
 `contrib/dragonboat`. The build job then runs the race suite with a 91% coverage
 floor.
 

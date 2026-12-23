@@ -1632,8 +1632,9 @@ func openVerifiedSnapshotFile(fsys snapshotFS, dataPath string) (*verifiedSnapsh
 // shardID/replicaID. ErrSnapshotNotFound means the file does not exist: when
 // the open reports fs.ErrNotExist the record is read once more, because
 // snapshot GC may have removed the file after a newer snapshot was recorded,
-// and the open is retried once against a different, valid record. Every
-// other open error, and an error from the re-read, is returned wrapped. It
+// and the open is retried once against a different, valid record; a re-read
+// that finds no snapshot recorded is ErrSnapshotNotFound too. Every other
+// open error, and any other error from the re-read, is returned wrapped. It
 // returns the opened file, the record it belongs to and its data path.
 func (h *Host) openExportSnapshotFile(
 	shardID, replicaID uint64, snap logdb.Snapshot,
@@ -1647,6 +1648,9 @@ func (h *Host) openExportSnapshotFile(
 		return nil, snap, dataPath, fmt.Errorf("quicraft: open snapshot %s: %w", dataPath, err)
 	}
 	latest, err := h.logdb.GetSnapshot(shardID, replicaID)
+	if errors.Is(err, logdb.ErrNoSnapshot) {
+		return nil, snap, dataPath, ErrSnapshotNotFound
+	}
 	if err != nil {
 		return nil, snap, dataPath, fmt.Errorf("quicraft: open snapshot %s: %w", dataPath, err)
 	}
@@ -4928,6 +4932,12 @@ func (h *Host) peerAddressCoveredLocked(addr string) error {
 // address for initial cluster members. join indicates whether this node
 // is joining an existing cluster. create is the state machine factory.
 // cfg provides per-shard Raft configuration.
+//
+// On a restart the membership comes from what this replica persisted, not
+// from members: from the latest snapshot's record when there is one, else
+// rebuilt from the committed log (its bootstrap membership entry, with the
+// committed config changes above it re-applied). members seeds the shard's
+// configuration only when neither holds one, as on a genuine first start.
 //
 // ShardID and ReplicaID are taken from cfg. Both must be greater than zero.
 //
@@ -8875,9 +8885,11 @@ func (e *SnapshotArtifactError) Unwrap() error { return e.Err }
 // never be imported, even by a caller that ignored the error. It is still not
 // an artifact and should be discarded.
 //
-// ErrSnapshotNotFound means no snapshot is recorded or its data file does not
-// exist. If snapshot GC removed the file between the lookup and the open, the
-// lookup is repeated once and a newer recorded snapshot is exported instead.
+// ErrSnapshotNotFound means no snapshot is recorded (the log store's
+// logdb.ErrNoSnapshot is reported as ErrSnapshotNotFound) or its data file
+// does not exist. Any other error from the log store is returned as it is.
+// If snapshot GC removed the file between the lookup and the open, the lookup
+// is repeated once and a newer recorded snapshot is exported instead.
 // Any other filesystem error from opening the file is returned wrapped, so a
 // permission, descriptor-limit or I/O failure is not mistaken for "none".
 func (h *Host) ExportSnapshot(ctx context.Context, shardID uint64, w io.Writer) error {
@@ -8898,6 +8910,9 @@ func (h *Host) ExportSnapshot(ctx context.Context, shardID uint64, w io.Writer) 
 	}
 
 	logdbSnap, err := h.logdb.GetSnapshot(shardID, ns.replicaID)
+	if errors.Is(err, logdb.ErrNoSnapshot) {
+		return ErrSnapshotNotFound
+	}
 	if err != nil {
 		return err
 	}

@@ -769,8 +769,15 @@ func TestRecovering_ElectionChecks(t *testing.T) {
 		}))
 		go r.deliver(proto.Message{Type: proto.RequestVoteResp, From: 2, To: 4, Term: 8})
 		<-entered
-		// The grant passed the old filter and is not recorded yet. The freeze
-		// must now wait for it.
+		// The grant passed the old filter and is not recorded yet. Nothing
+		// else touches the router, so the write lock is refused only because
+		// the delivery still holds its read lock inside the sink: a delivery
+		// that released it before entering the sink fails here, every run.
+		if r.mu.TryLock() {
+			r.mu.Unlock()
+			t.Fatal("the write lock was free while a delivery was inside the sink")
+		}
+		// The freeze must now wait for it.
 		frozen := make(chan struct{})
 		go func() {
 			r.setDrop(isElectionTraffic)

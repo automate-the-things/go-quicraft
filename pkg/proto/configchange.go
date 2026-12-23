@@ -36,7 +36,7 @@ type ConfigChange struct {
 	// ConfigChangeID is the log index that identifies this config change.
 	ConfigChangeID uint64
 	// Type is the change type: AddNode, RemoveNode, AddNonVoting,
-	// AddWitness, or UpdateWitnessPolicy.
+	// AddWitness, UpdateWitnessPolicy, or UpdateWireVersion.
 	Type uint64
 	// ReplicaID is the target replica for the membership change.
 	// Unused (zero) for UpdateWitnessPolicy.
