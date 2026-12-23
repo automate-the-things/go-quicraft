@@ -559,7 +559,6 @@ func TestInMemory_AppliedLogTo_NoCompactionBelowThreshold(t *testing.T) {
 	}
 }
 
-
 // TestInMemory_AppliedLogTo_LetsGoOfAppliedCommands checks that after a
 // partial apply no dropped slot of the array the log still uses holds a
 // command, and that a slice handed out before the apply still reads its
