@@ -1743,6 +1743,21 @@ func (p *Peer) HasUpdate(lastApplied uint64) bool {
 	return p.appliedReleasePending(lastApplied)
 }
 
+
+// LogHeld reports whether the replica is held: it may have lost log entries
+// it acknowledged, so it grants no vote and starts no campaign.
+func (p *Peer) LogHeld() bool {
+	return p.r.logHeld()
+}
+
+// EndLogHold asks to end a durable log hold. The next full update carries
+// the end; the replica stays held until an update that carried it is
+// committed with the end kept (Commit). It reports false when there is no
+// durable hold to end.
+func (p *Peer) EndLogHold() bool {
+	return p.r.endLogHold()
+}
+
 // appliedReleasePending reports whether the in-memory log still holds
 // entries at or below lastApplied that appliedLogTo would release.
 func (p *Peer) appliedReleasePending(lastApplied uint64) bool {

@@ -657,7 +657,6 @@ func (lr *LogReader) NodeState() (proto.State, proto.Membership) {
 	return lr.state, lr.membership
 }
 
-
 // LogHold returns the log hold the LogDB keeps for this replica; the bool
 // reports whether there is one. A LogDB that keeps no holds (no
 // LogHoldStore), or none at all, has none. The raft layer reads it once, when
