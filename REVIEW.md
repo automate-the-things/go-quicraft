@@ -1,10 +1,8 @@
 # Code review passes
 
-Copy this file to the repository root as `REVIEW.md` and edit the passes.
-The `code-review.yml` template (v5.13.0 and later, ruling 1142 (A)) reads it
-from the base branch, so a pull request cannot change its own review. It
-reads the first 16 KiB. With no `REVIEW.md`, the review makes the three
-passes below.
+The automated review of a pull request makes the passes below. It reads the
+first 16 KiB of this file from the base branch, so a pull request cannot
+change its own review.
 
 Give every finding a priority (P0 to P3), the file, and the line in the head.
 Only a P0 or P1 finding on a line the pull request changes requests changes.
