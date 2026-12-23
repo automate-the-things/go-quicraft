@@ -619,7 +619,6 @@ func TestAppend_NthTermReadFailsNeverAnswersFalsely(t *testing.T) {
 	}
 }
 
-
 // TestSnapshotProbe_AnsweredAtUnreadableCommittedIndex: the follower's log
 // ends at its commit index, 5, and the term there cannot be read. It
 // acknowledges a snapshot at 3, below its commit index, with 5. The probe the
@@ -728,11 +727,12 @@ func TestSnapshotProbe_AnsweredAtUnreadableCommittedIndex(t *testing.T) {
 	if snapshots != 1 {
 		t.Fatalf("snapshots delivered = %d, want 1: the probe went unanswered", snapshots)
 	}
-	if rm.state != remoteReplicate || rm.match != 9 {
-		t.Fatalf("remote = %s, want Replicate with match 9", rm)
+	last := lr.log.lastIndex()
+	if rm.state != remoteReplicate || rm.match != last {
+		t.Fatalf("remote = %s, want Replicate with match %d", rm, last)
 	}
-	if got := follower.r.log.lastIndex(); got != 9 {
-		t.Fatalf("follower's last index = %d, want 9", got)
+	if got := follower.r.log.lastIndex(); got != last {
+		t.Fatalf("follower's last index = %d, want %d", got, last)
 	}
 }
 
