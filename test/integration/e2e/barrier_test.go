@@ -261,3 +261,39 @@ func TestE2E_Barrier_FiveNode(t *testing.T) {
 	assertBarrierSealedEverything(t, cluster,
 		[]string{barrierCanary, expected["barrier5n-007"], expected["barrier5n-post-003"]})
 }
+
+
+// TestE2E_Barrier_SnapshotAlreadyCurrent pins the helper to the documented
+// RequestSnapshot contract: a request made when nothing has been applied since
+// the last recorded snapshot writes nothing and resolves with Value 0 and no
+// error. That is a correct answer, not a failure: the automatic trigger can
+// save at the last applied entry just before an explicit request, so the
+// helper must report the snapshot the replica already has recorded. The second
+// request below, with nothing applied after the first, is exactly that case,
+// and both must report the same index.
+func TestE2E_Barrier_SnapshotAlreadyCurrent(t *testing.T) {
+	cluster := newBarrierTestCluster(t, 3)
+	defer cluster.close()
+
+	trackers := cluster.startShardWithConfig(1, barrierSnapshotConfig)
+	leaderIdx := cluster.waitForClusterLeader(1, leaderElectionTimeout)
+
+	proposeAndWait(t, cluster.testCluster, trackers, 1, "warmup", "ok")
+	expected := map[string]string{"warmup": "ok"}
+	for i := range 5 {
+		key := fmt.Sprintf("barrier-current-%03d", i)
+		value := fmt.Sprintf("val-%s-barrier-current-%03d", barrierCanary, i)
+		proposeAndWait(t, cluster.testCluster, trackers, 1, key, value)
+		expected[key] = value
+	}
+	verifyAllData(t, cluster.testCluster, trackers, 1, expected)
+
+	host := cluster.hosts[leaderIdx]
+	first := requestSnapshotSync(t, host, 1)
+	second := requestSnapshotSync(t, host, 1)
+	if second != first {
+		t.Fatalf("a request with nothing applied since the snapshot at %d reported %d, want the same index",
+			first, second)
+	}
+	t.Logf("node[%d] reported the recorded snapshot at %d both times", leaderIdx, first)
+}
