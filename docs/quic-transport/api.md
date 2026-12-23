@@ -171,6 +171,46 @@ in the bundle at all is refused with `ErrNoIssuerCertificate` instead.
 The check is installed as `VerifyConnection`, so resumed sessions are checked
 too, and live connections are re-checked every 30 seconds.
 
+### Peer verification
+
+`quicraft.WithPeerVerifier(v quicraft.PeerVerifier) quicraft.HostOption` sets
+the host's one peer-verification hook. It is set once, when the host is built,
+and is never changed while it runs.
+
+```go
+type PeerVerifier interface {
+	// Prove returns the proof this node sends on one connection.
+	Prove(ctx context.Context, binding []byte) ([]byte, error)
+	// Verify checks the proof the peer sent on the same connection.
+	Verify(ctx context.Context, chain []*x509.Certificate, binding, proof []byte) error
+}
+```
+
+On every connection, in both directions, after the TLS 1.3 handshake and
+before any Raft message is accepted, each end sends the proof its `Prove` made
+over `binding`, a 32-byte TLS exporter value of its own direction, and passes
+the proof it received, with the peer's verified certificate chain (leaf first)
+and the value the peer proved over, to its `Verify`. A nil error accepts the
+peer. A proof is 1 to `quicraft.MaxPeerProofSize` (65,535) bytes the transport
+never reads: go-quicraft names no algorithm. Both calls run under the
+exchange's context, bounded by the transport's 5-second dial timeout, and may run
+concurrently for different connections; a call that outlives it refuses the
+peer. The exporter labels, `EXPERIMENTAL quicraft peer proof v1 dialer` and
+`EXPERIMENTAL quicraft peer proof v1 acceptor`, and the proof frame are fixed
+and versioned; see [Peer verification](engineering.md#peer-verification) and
+[Frame flags](engineering.md#frame-flags).
+
+Without the option nothing is sent or expected. A host with a hook and a host
+without one refuse each other in both directions; see
+[the usage guide](user.md#task-verify-every-peer-with-a-hook).
+
+`NewHost` refuses `WithPeerVerifier(nil)` with `quicraft.ErrNilPeerVerifier`,
+and the option on a host without a transport (`WithoutTransport` or
+`TransportConfig.TransportDisabled`) with
+`quicraft.ErrPeerVerifierWithoutTransport`, before it touches the disk.
+`ReloadMTLS` leaves live connections and their proofs alone; a connection made
+after it runs the exchange again.
+
 ## Errors and signals an embedder sees
 
 | Error or signal | Raised when |
@@ -182,7 +222,9 @@ too, and live connections are re-checked every 30 seconds.
 | `*quicraft.SnapshotSendError` / `*quicraft.SnapshotReceiveError` | a snapshot transfer failed |
 | `IncUnauthorizedMessageDropped` / `IncUnauthorizedSnapshotDropped` (metrics) | an inbound message or snapshot came from a peer whose identity no configuration this replica holds binds to the claimed sender. The handler refuses it with `*quicraft.UnauthorizedMessageError`, which is logged, not returned to the embedder. |
 | `IncMessagesDropped` (metrics) | the transport dropped an outbound or inbound message; the reason labels are in [`engineering.md`](engineering.md#transport-metrics) |
-| `EventListener.OnConnectionFailed` | an outbound dial failed, including TLS refusals and a peer presenting the wrong identity |
+| `EventListener.OnConnectionFailed` | an outbound dial failed, including TLS refusals, a peer presenting the wrong identity and a peer the peer-verification exchange refused |
+| `quicraft.ErrNilPeerVerifier`, `quicraft.ErrPeerVerifierWithoutTransport` | `NewHost` was given `WithPeerVerifier(nil)`, or the option on a host without a transport |
+| `EventListener.OnPeerVerificationFailed` (`ConnectionInfo.Err` is a `*quicraft.PeerVerificationError`, matching `quicraft.ErrPeerVerification`) | the peer-verification exchange refused a peer, inbound or outbound; `Reason` names the step (`PeerVerificationNoProof`, `PeerVerificationHookRefused`, `PeerVerificationProveFailed`, `PeerVerificationProofTooLarge`, `PeerVerificationUnknownVersion`, `PeerVerificationTimedOut`, `PeerVerificationRefusedByPeer`, `PeerVerificationZeroRTT`, `PeerVerificationNoBinding`) and `Err` the cause, the hook's own error included. The connection is closed with application code `0xA`, and none of the peer's Raft messages is processed. |
 
 Host-level errors and the full vocabulary are in
 [`../multi-group-host/api.md`](../multi-group-host/api.md).

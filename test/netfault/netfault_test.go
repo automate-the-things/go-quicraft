@@ -937,6 +937,66 @@ func TestSnapshotFinalWriteOrderedAgainstCut(t *testing.T) {
 	}
 }
 
+// TestSnapshotFinalWriteDoesNotHoldUpDecide stalls the final write of a
+// snapshot stream, puts a cut change in line behind it, and checks that
+// ordinary messages are still decided on every link while the cut waits: the
+// final write is ordered against cut changes without blocking Decide. The cut
+// still goes in only after the stream's finish.
+func TestSnapshotFinalWriteDoesNotHoldUpDecide(t *testing.T) {
+	reset(t)
+	stream, _ := SnapshotStarted(1, 3)
+	writing := make(chan struct{})
+	release := make(chan struct{})
+	wrote := make(chan bool, 1)
+	go func() {
+		ok, _ := SnapshotChunkWrite(1, 3, stream, true, func() error {
+			close(writing)
+			<-release
+			return nil
+		})
+		wrote <- ok
+	}()
+	<-writing
+	marked := make(chan uint64, 1)
+	go func() { marked <- IsolateMark(3) }()
+	select {
+	case <-marked:
+		close(release)
+		t.Fatal("a cut went in while the final chunk was being written")
+	case <-time.After(100 * time.Millisecond):
+	}
+	// The cut is waiting on the final write. Messages on a link the cut
+	// does not touch, and on the link the snapshot uses, are still decided.
+	for _, l := range []link{{from: 1, to: 2}, {from: 2, to: 1}, {from: 1, to: 3}} {
+		decided := make(chan Action, 1)
+		go func() { decided <- Decide(1, l.from, l.to) }()
+		select {
+		case a := <-decided:
+			if a.Drop {
+				close(release)
+				t.Fatalf("Decide(%d->%d) dropped a message before the cut went in", l.from, l.to)
+			}
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatalf("Decide(%d->%d) blocked behind a cut waiting on a final snapshot write", l.from, l.to)
+		}
+	}
+	close(release)
+	if ok := <-wrote; !ok {
+		t.Fatal("the final chunk that cleared the check reported refused")
+	}
+	cut := <-marked
+	streamsMu.Lock()
+	fin, ok := finished[stream]
+	streamsMu.Unlock()
+	if !ok || fin >= cut {
+		t.Fatalf("finish numbered %d (recorded %v), want before the cut's mark %d", fin, ok, cut)
+	}
+	if a := Decide(1, 1, 3); !a.Drop {
+		t.Fatal("Decide(1->3) after the cut went in did not drop")
+	}
+}
+
 // TestSnapshotReceptionOrderedAgainstRejoin checks that a reception report
 // and a partition change are one order: a rejoin cannot be published while a
 // reception is being numbered, so every reception falls on one side of the
@@ -946,18 +1006,18 @@ func TestSnapshotReceptionOrderedAgainstRejoin(t *testing.T) {
 	reset(t)
 	cut := IsolateMark(3)
 	// Stand in for a reception being numbered: SnapshotReceived holds
-	// decideMu shared while it does.
-	decideMu.RLock()
+	// snapMu shared while it does.
+	snapMu.RLock()
 	marked := make(chan uint64, 1)
 	go func() { marked <- RejoinMark(3) }()
 	select {
 	case <-marked:
-		decideMu.RUnlock()
+		snapMu.RUnlock()
 		t.Fatal("the rejoin was published while a reception was being numbered")
 	case <-time.After(100 * time.Millisecond):
 	}
 	seq := snapSeq.Add(1)
-	decideMu.RUnlock()
+	snapMu.RUnlock()
 	rejoin := <-marked
 	if seq <= cut || seq >= rejoin {
 		t.Fatalf("a reception numbered %d during the cut fell outside (%d, %d)", seq, cut, rejoin)
@@ -970,9 +1030,9 @@ func TestSnapshotReceptionOrderedAgainstRejoin(t *testing.T) {
 // cut returns covers every stream that started without seeing it.
 func TestCutWaitsForAStartingSnapshotStream(t *testing.T) {
 	reset(t)
-	// Stand in for a cut being published: every cut change holds decideMu
+	// Stand in for a cut being published: every cut change holds snapMu
 	// exclusively while it does.
-	decideMu.Lock()
+	snapMu.Lock()
 	type result struct {
 		id uint64
 		ok bool
@@ -984,7 +1044,7 @@ func TestCutWaitsForAStartingSnapshotStream(t *testing.T) {
 	}()
 	select {
 	case r := <-done:
-		decideMu.Unlock()
+		snapMu.Unlock()
 		t.Fatalf("SnapshotStarted returned %+v while a cut was being published", r)
 	case <-time.After(50 * time.Millisecond):
 	}
@@ -994,7 +1054,7 @@ func TestCutWaitsForAStartingSnapshotStream(t *testing.T) {
 		isolated: map[uint64]struct{}{3: {}},
 		links:    make(map[link]*linkPlan),
 	})
-	decideMu.Unlock()
+	snapMu.Unlock()
 	select {
 	case r := <-done:
 		if r.ok || r.id != 0 {

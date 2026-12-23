@@ -3,8 +3,9 @@
 > **Status: REFERENCE** · Scope: what may be published from this repository,
 > and the gate that enforces it · Last verified: 2026-10-20
 
-This repository ships publicly: as a Go module and as release archives built
-from a tagged commit. Everything tracked here is published, `.serena/` and
+This repository ships publicly as a Go module, release archives built from a
+tagged commit, and the toolchain and integration container images in the
+repository organisation's GHCR namespace. Everything tracked here is published, `.serena/` and
 the CI template's workflows included, except the private forge's own workflows
 and the private release trust anchor, which `.gitattributes` excludes (below). This page states the rule and the gate that
 enforces it.
@@ -80,8 +81,10 @@ github.com service file, inert on the private forge.
 The exclusion list is `.gitattributes`. Each entry is `export-ignore`, which
 every archive git builds applies: `git archive`, and the source tarball a forge
 serves for a tag. `.dockerignore` is a separate list: it keeps the agent files
-and the private forge's workflows out of every image build context as well,
-because an image runs the code and carries no development tooling.
+and the private forge's workflows out of every image build context as well.
+The release workflow checks both container images for fixed high or critical
+vulnerabilities and scans their history and configuration before any push.
+It attaches signed CycloneDX image inventories to the GitHub release.
 `test/releasability` enforces both:
 
 - `TestThePublishedTreeIsTheTrackedTreeLessThePrivateWorkflow`: the published

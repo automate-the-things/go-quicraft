@@ -1,0 +1,117 @@
+name: Release on green main push
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-on-push
+  cancel-in-progress: false
+
+jobs:
+  alpha:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Checkout the CI-approved commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+
+      - name: Tag and dispatch the release
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          CI_RUN_ID: ${{ github.event.workflow_run.id }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HEAD_SHA" ] || [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ] || ! [[ "$CI_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "FAIL: checkout or CI run identity is missing or inconsistent"
+            exit 1
+          fi
+          # Refresh both the main tip and the tags under the workflow's
+          # concurrency group. A fetch error must never allocate a version.
+          git fetch --tags origin refs/heads/main
+          if ! git merge-base --is-ancestor "$HEAD_SHA" FETCH_HEAD; then
+            echo "FAIL: CI commit $HEAD_SHA is no longer on main"
+            exit 1
+          fi
+
+          marker="Automatic alpha from main CI run $CI_RUN_ID"
+          existing="$(git tag --list 'v*' --points-at "$HEAD_SHA")"
+          if [ -n "$existing" ]; then
+            # Only the tag this CI run created can be redispatched. A hand
+            # tag (including an annotated alpha) stops the automatic release.
+            if [[ "$existing" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha$ ]] &&
+               [ "$(git cat-file -t "refs/tags/$existing")" = tag ] &&
+               [ "$(git for-each-ref --format='%(contents:subject)' "refs/tags/$existing")" = "$marker" ]; then
+              tag="$existing"
+              echo "Retrying release dispatch for $tag on $HEAD_SHA"
+            else
+              echo "$HEAD_SHA already has a release tag: $existing"
+              exit 0
+            fi
+          else
+            # A newer CI run can finish first. A version must never move
+            # backwards in main's history, even if that earlier run was green.
+            versions="$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname)"
+            latest="${versions%%$'\n'*}"
+            if [ -n "$latest" ]; then
+              latest_sha="$(git rev-parse --verify "refs/tags/$latest^{commit}")"
+              if git merge-base --is-ancestor "$latest_sha" "$HEAD_SHA"; then
+                :
+              elif git merge-base --is-ancestor "$HEAD_SHA" "$latest_sha"; then
+                echo "$HEAD_SHA predates release $latest; no version is allocated"
+                exit 0
+              else
+                echo "FAIL: release $latest and CI commit $HEAD_SHA have divergent histories"
+                exit 1
+              fi
+            fi
+
+            make check-next-alpha-version
+            tag="$(make -s next-alpha-version)"
+            if ! [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha$ ]]; then
+              echo "FAIL: invalid next alpha version: $tag"
+              exit 1
+            fi
+            # Match the manual release's independently importable module
+            # tags. The CI-tested tree is identical under all three names.
+            tag_refs=()
+            for name in "$tag" "contrib/dragonboat/$tag" "test/performance/$tag"; do
+              git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                tag -a "$name" "$HEAD_SHA" -m "$marker"
+              tag_refs+=("refs/tags/$name")
+            done
+            # An existing remote tag refuses the whole push; no tag is moved
+            # and no partial set of module versions can be published.
+            git push --atomic origin "${tag_refs[@]}"
+          fi
+
+          # Confirm all three tags on the remote before dispatch, including
+          # on a retry whose prior tag set might have been changed or deleted.
+          for name in "$tag" "contrib/dragonboat/$tag" "test/performance/$tag"; do
+            refs="$(git ls-remote --tags origin "refs/tags/$name" "refs/tags/$name^{}")"
+            remote="$(printf '%s\n' "$refs" | awk -v t="refs/tags/$name^{}" '$2==t{print $1}')"
+            if [ -z "$remote" ]; then
+              remote="$(printf '%s\n' "$refs" | awk -v t="refs/tags/$name" '$2==t{print $1}')"
+            fi
+            if [ "$remote" != "$HEAD_SHA" ]; then
+              echo "FAIL: remote tag $name does not name the CI commit"
+              exit 1
+            fi
+          done
+
+          # A tag pushed with GITHUB_TOKEN does not trigger release.yml. The
+          # annotated tag above makes a failed dispatch retryable.
+          gh workflow run release.yml --ref "$tag" -f automatic_alpha=true
