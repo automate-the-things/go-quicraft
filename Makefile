@@ -1361,7 +1361,7 @@ ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutat
 # a busy workstation the 30-second snapshot catch-up waits can flake. These
 # targets run any target on REMOTE_HOST instead. There is no default host.
 #
-#   make remote-ci-full REMOTE_HOST=build-host.example        # the full gate, off-box
+#   make remote-ci-integration REMOTE_HOST=build-host.example # one CI suite, off-box
 #   make remote-test REMOTE_HOST=build-host.example           # remote-<target> runs <target> there
 #   make remote-integration-test REMOTE_HOST=build-host.example REMOTE_USER=ci
 #
@@ -1370,7 +1370,8 @@ ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutat
 # `remote-sync` is an explicit rule, so it wins over the remote-% pattern.
 #
 # rsync --delete keeps the remote tree an exact mirror. .git is excluded: the
-# working tree, including uncommitted edits, is what ships.
+# working tree, including uncommitted edits, is what ships. A target that reads
+# git (check-tool-versions, so ci and ci-full) fails there.
 # ============================================================================
 
 REMOTE_HOST    ?=

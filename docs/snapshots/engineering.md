@@ -193,7 +193,7 @@ workers, so a large save or recovery cannot stall step, commit or apply.
 | `*SnapshotDestinationError` | a re-encryption destination already holds `snapshot.dat` (`fs.ErrExist`), cannot be looked up, or the source or destination path is not in clean form (`fs.ErrInvalid`); refused before anything is written | yes |
 | `*SnapshotCommittedNotDurableError` | see below | partially; read this one |
 | `*ImportSnapshotDirExistsError` | the import destination directory already exists | yes |
-| `*ImportSnapshotOutOfDateError` | the imported snapshot is not newer than the one the replica holds | yes |
+| `*ImportSnapshotOutOfDateError` | the imported snapshot is not newer than the one the replica holds. Exception: when an earlier import recorded the snapshot but failed to advance the log floor, a retry with the same artifact and options completes that import | yes |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` names a directory that is not this replica's | yes |
 | `*ImportLayoutUnknownError` | the on-disk layout cannot be determined | yes |
 | `*ImportMembershipInvalidError` | the membership or identities supplied are unusable | yes |

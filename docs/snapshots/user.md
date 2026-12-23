@@ -138,17 +138,45 @@ The options:
   `host.NodeIdentity()` reports) of any member the artifact has none for. On a
   host with a transport, every member needs one.
 - `WithImportMembership` replaces the artifact's member list. It restarts
-  exactly one replica, as the only member, on exactly one host:
+  exactly one replica, as the only member, on exactly one host.
+
+  **This can lose acknowledged writes.** Any committed entry the artifact lacks
+  is gone. Use it only when the lost replicas are gone for good, and follow the
+  [quorum-loss runbook](../multi-group-host/engineering.md#runbook-recovering-a-shard-that-has-lost-quorum).
+  Follow every step of it: it shows how to check that the artifact covers every
+  entry the survivors stored. Do not
+  remove any surviving replica's data before that check passes and you have
+  read the restored data back.
+
+  Pick a host that holds no data for the shard, and a replica ID the shard has
+  never used. Start the shard there once so the host records the replica, stop
+  it, then import. The artifact has no identity for a new replica ID, so a host
+  with a transport refuses the import unless you supply this host's own:
 
   ```go
-  err := host.ImportSnapshot(ctx, shardID, r,
+  alone := map[uint64]string{newReplicaID: addr}
+  identities := map[uint64]string{newReplicaID: host.NodeIdentity()}
+  cfg.ReplicaID = newReplicaID
+  cfg.MemberIdentities = identities
+
+  if err := host.StartShard(alone, false, create, cfg); err != nil {
+      return err
+  }
+  if err := host.StopShard(shardID); err != nil {
+      return err
+  }
+  if err := host.ImportSnapshot(ctx, shardID, r,
       quicraft.WithImportDataDir(cfg.DataDir),
-      quicraft.WithImportMembership(map[uint64]string{replicaID: addr}),
-  )
+      quicraft.WithImportMembership(alone),
+      quicraft.WithImportMemberIdentities(identities),
+  ); err != nil {
+      return err
+  }
+  return host.StartShard(alone, false, create, cfg)
   ```
 
-  Start that replica, then add the others back one at a time as new replicas
-  with new replica IDs. Never import with this option on a second host: each
+  Read the data back, then add the others one at a time as new replicas with
+  new replica IDs. Never import with this option on a second host: each
   would run as a separate shard under the same shard ID. A list that names more
   than the importing replica, or a replica whose log goes past the snapshot, is
   refused with `*ImportMembershipUnsafeError`. Without the option the artifact's
@@ -161,7 +189,7 @@ The refusals are the safety net:
 | `ErrShardNotFound` | this host has no record of the replica; do steps 2 and 3 first |
 | `ErrInvalidOperation` | the shard is running on this host, this host holds data for more than one of its replicas, or a `RemoveData` is pending |
 | `*ImportSnapshotDirExistsError` | the destination already exists; it will not overwrite it |
-| `*ImportSnapshotOutOfDateError` | the snapshot is not newer than the one this replica holds; it will not move you backwards |
+| `*ImportSnapshotOutOfDateError` | the snapshot is not newer than the one this replica holds; it will not move you backwards. If an import failed after it recorded the snapshot, retry with the same artifact and options: the retry completes that import and is not refused |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` names a directory that is not this replica's |
 | `*ImportLayoutUnknownError` | the replica's record does not say where its data lives; pass `WithImportDataDir` |
 | `*ImportMembershipInvalidError` | the membership or identities cannot be used |

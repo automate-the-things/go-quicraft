@@ -438,7 +438,9 @@ another. The suffix makes an algorithm change yield unrelated keys.
 `Initialize` always stamps `HKDFV2`. `SetSealedRootKey` rejects every other value
 with `ErrUnsupportedHKDFVersion`, 0 included: value 1 is never reallocated. The
 version applies to every epoch of a barrier; there is no per-epoch mixing. The
-remedy for a refused blob is to wipe and reseal.
+remedy for a refused blob is to restore the genuine sealed state, or to unseal
+it with the build that wrote it. Wipe and reseal only a format this build does
+not read, and only with a verified backup.
 
 ### Brute-force backoff
 
@@ -480,10 +482,10 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrBarrierNotInit` | never initialized |
 | `ErrBarrierAlreadyInit` | `Initialize` on an initialized barrier |
 | `ErrBarrierUnsealed` | `Unseal` or `Reset` while unsealed; `Initialize` returns `ErrBarrierAlreadyInit` instead |
-| `ErrDecryptionFailed` | **generic for** unknown epoch, authentication failure, wrong context and corruption |
+| `ErrDecryptionFailed` | **generic for** unknown epoch, authentication failure, wrong context, corruption and, when the barrier encrypts itself, a frame below the minimum length |
 | `ErrInvalidRootKeySize` | root key is not 32 bytes |
 | `ErrInvalidPassphrase` | empty passphrase to `SoftwareStrategy` |
-| `ErrCiphertextTooShort` | below the minimum frame length |
+| `ErrCiphertextTooShort` | with `StrategyNone`, a frame shorter than its 8-byte epoch prefix; from the passphrase strategy, a sealed root key ciphertext below 60 bytes (wrapped in `UnsealError`) |
 | `ErrUnsealBackoff` | brute-force backoff active |
 | `ErrPurgeCurrentEpoch` | `PurgeEpochsBefore` with `minEpoch` above the current epoch; a floor equal to it is accepted and still keeps the current epoch |
 | (no error) | an epoch with in-flight references is **skipped** by `PurgeEpochsBefore`, not refused; the caller deregisters and purges again later |
@@ -624,8 +626,10 @@ names no known KDF, is refused with `ErrKDFUnsupportedVersion` (wrapped in
 `UnsealError`) before any key derivation runs; there is no fallback to the
 strategy's own KDF. A sealed root key whose `Strategy` field is empty is
 refused with `ErrStrategyMismatch`, exactly like one naming another strategy:
-every blob the strategy writes names it. The remedy for both is to wipe the
-data directory and reseal.
+every blob the strategy writes names it. For both, first check that the barrier
+uses the strategy that sealed the blob, then restore the genuine sealed state.
+Wipe and reseal only a format this build does not read, and only with a verified
+backup.
 
 ### FIPS: runtime mode vs. build tag
 
