@@ -80,3 +80,24 @@ func (e *BoundsError) Error() string {
 func (e *BoundsError) Is(target error) bool {
 	return target == ErrSnapshotCorrupted
 }
+
+// responseTooLargeError reports a cached response whose data is longer than
+// the limit the snapshot reader enforces (maxResponseDataSize). MarshalTo
+// returns it, wrapped in a *MarshalError, before it writes the first byte, so
+// a snapshot that could never be read back is not written. It is a save-time
+// refusal of the local table, not a sign of corrupted input, so it does not
+// match ErrSnapshotCorrupted.
+type responseTooLargeError struct {
+	ClientID uint64
+	SeriesID uint64
+	Size     uint64
+	Limit    uint64
+}
+
+// Error returns a human-readable description of the oversized response.
+func (e *responseTooLargeError) Error() string {
+	return fmt.Sprintf(
+		"session: cached response of client %d series %d is %d bytes, above the snapshot limit of %d; snapshots fail until the client acknowledges it or its session ends",
+		e.ClientID, e.SeriesID, e.Size, e.Limit,
+	)
+}

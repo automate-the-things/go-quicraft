@@ -6741,6 +6741,10 @@ func (h *Host) StaleReadBuf(ctx context.Context, shardID uint64, key []byte) (re
 	if nsErr != nil {
 		return nil, nopHostRelease, nsErr
 	}
+	// Witnesses keep no state machine data and serve no read.
+	if ns.cfg.IsWitness {
+		return nil, nopHostRelease, ErrInvalidOperation
+	}
 	// Shard is stopping/stopped: its state machine may be closing.
 	if ns.stopped.Load() {
 		return nil, nopHostRelease, ErrClosed
@@ -6755,6 +6759,10 @@ func (h *Host) StaleReadBuf(ctx context.Context, shardID uint64, key []byte) (re
 	// Refused while sealed, as StaleRead is.
 	if ns.barrierSealed() {
 		return nil, nopHostRelease, ErrBarrierSealed
+	}
+	// Nor does a replica whose configured role disagrees with the membership.
+	if h.roleMismatch(shardID) {
+		return nil, nopHostRelease, ErrInvalidOperation
 	}
 	buf, rel, supported, lookupErr := ns.rsm.NALookupBufContext(ctx, key)
 	if lookupErr != nil {
@@ -7474,6 +7482,12 @@ func (h *Host) QueryLocalNode(ctx context.Context, shardID uint64, query interfa
 		return nil, err
 	}
 
+	// Witnesses vote but keep no state machine data; they serve no read
+	// (as ReadIndex and FollowerRead refuse).
+	if ns.cfg.IsWitness {
+		return nil, ErrInvalidOperation
+	}
+
 	// Shard is stopping/stopped: its state machine may be closing.
 	if ns.stopped.Load() {
 		return nil, ErrClosed
@@ -7490,9 +7504,32 @@ func (h *Host) QueryLocalNode(ctx context.Context, shardID uint64, query interfa
 	if ns.barrierSealed() {
 		return nil, ErrBarrierSealed
 	}
+	// A replica whose configured role disagrees with the membership serves
+	// no read until the two agree (see Host.roleMismatch).
+	if h.roleMismatch(shardID) {
+		return nil, ErrInvalidOperation
+	}
 
 	v, lookupErr := ns.rsm.Lookup(ctx, query)
 	return v, mapLocalReadError(lookupErr)
+}
+
+// roleMismatch reports whether the replica of shardID has a configured
+// witness role that disagrees with the replicated membership: it started as
+// a full replica but is listed as a witness, or the reverse. Such a replica
+// serves no local read until the two agree. A shard whose engine node or
+// peer is not there yet reports false and is handled as before. One sync.Map
+// load and one atomic load: no lock, no allocation.
+func (h *Host) roleMismatch(shardID uint64) bool {
+	if h.engine == nil {
+		return false
+	}
+	engNode := h.engine.GetNode(shardID)
+	if engNode == nil {
+		return false
+	}
+	peer := engNode.Peer()
+	return peer != nil && peer.RoleMismatch()
 }
 
 // StaleRead reads this replica's state machine directly, without any
@@ -7580,6 +7617,12 @@ func (h *Host) FollowerRead(ctx context.Context, shardID uint64, query interface
 	if engNode.IsFailed() {
 		return nil, ErrShardFailed
 	}
+	// A replica whose configured role disagrees with the membership serves
+	// no read until the two agree (see Host.roleMismatch).
+	peer := engNode.Peer()
+	if peer != nil && peer.RoleMismatch() {
+		return nil, ErrInvalidOperation
+	}
 
 	committed := engNode.CommittedIndex()
 
@@ -7606,6 +7649,11 @@ func (h *Host) FollowerRead(ctx context.Context, shardID uint64, query interface
 	for {
 		select {
 		case <-ticker.C:
+			// The role latch can also be set while this read waits; check it
+			// before each lookup.
+			if peer != nil && peer.RoleMismatch() {
+				return nil, ErrInvalidOperation
+			}
 			if ns.lastApplied.Load() >= committed {
 				v, lookupErr := ns.rsm.Lookup(ctx, query)
 				return v, mapLocalReadError(lookupErr)
@@ -7777,7 +7825,10 @@ func newClientID(entropy io.Reader) (uint64, error) {
 			return 0, &HostInitError{Field: "session_rand", Err: err}
 		}
 		clientID := binary.LittleEndian.Uint64(buf[:])
-		if clientID != proto.NotSessionManagedClientID {
+		// Zero marks an entry with no session, and a registration answers
+		// with the client ID itself, so the reserved ResultSessionExpired
+		// would read as an expired session: draw again for either.
+		if clientID != proto.NotSessionManagedClientID && clientID != sm.ResultSessionExpired {
 			return clientID, nil
 		}
 	}
@@ -7812,7 +7863,11 @@ func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session,
 	}
 
 	clientID := session.ClientID()
-	if clientID == 0 {
+	// Zero marks an entry with no session. sm.ResultSessionExpired is
+	// reserved too: the apply answer of a registration is the client ID
+	// itself, so a session with that ID would be reported as expired although
+	// it is registered. CloseSession still accepts it.
+	if clientID == 0 || clientID == sm.ResultSessionExpired {
 		return nil, &SessionError{
 			ClientID: clientID,
 			Op:       "register",
@@ -7920,6 +7975,14 @@ func (h *Host) proposeSession(ctx context.Context, ns *nodeState, session *Sessi
 	// proposal, so a sealed barrier refuses it the same way.
 	if ns.barrierSealed() {
 		return nil, ErrBarrierSealed
+	}
+
+	// A witness keeps no session table. Without this refusal the entry is
+	// forwarded to the leader and applied there while the caller, waiting on
+	// a replica that never applies it, only times out. This covers NewSession,
+	// NewSessionWithOwner, RegisterSession and CloseSession.
+	if ns.cfg.IsWitness {
+		return nil, ErrInvalidOperation
 	}
 
 	// If there is no known leader, fail fast. When a leader is known,

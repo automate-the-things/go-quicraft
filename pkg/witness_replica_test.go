@@ -24,6 +24,7 @@ import (
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
+	"github.com/jeremyhahn/go-quicraft/pkg/sm/kv"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
 
@@ -35,6 +36,13 @@ const witnessReplicaShard uint64 = 1
 type witnessCountingSM struct {
 	mockStateMachine
 	applied *atomic.Int64
+	lookups *atomic.Int64
+}
+
+// Lookup counts the local reads that reach the state machine.
+func (s *witnessCountingSM) Lookup(ctx context.Context, query interface{}) (interface{}, error) {
+	s.lookups.Add(1)
+	return s.mockStateMachine.Lookup(ctx, query)
 }
 
 func (s *witnessCountingSM) Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error {
@@ -49,10 +57,11 @@ func (s *witnessCountingSM) Update(ctx context.Context, entries []sm.Entry, resu
 type witnessReplicaNode struct {
 	host    *Host
 	applied atomic.Int64
+	lookups atomic.Int64
 }
 
 func (n *witnessReplicaNode) create(_, _ uint64) interface{} {
-	return &witnessCountingSM{applied: &n.applied}
+	return &witnessCountingSM{applied: &n.applied, lookups: &n.lookups}
 }
 
 func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *testing.T) {
@@ -208,6 +217,9 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 		t.Fatalf("the witness's state machine applied %d user entries, want 0", got)
 	}
 
+	requireWitnessRefusesLocalReads(t, nodes[2])
+	requireWitnessRefusesSessionCalls(t, nodes[2].host, nodes[survivor].host)
+
 	// Add witnesses until the replicated policy refuses one.
 	var addErr error
 	for id := uint64(4); id < 10 && addErr == nil; id++ {
@@ -216,4 +228,277 @@ func TestWitnessReplica_KeepsQuorumWithoutApplyingAndTheWitnessLimitHolds(t *tes
 	if !errors.Is(addErr, ErrTooManyWitnesses) && !errors.Is(addErr, ErrBreaksFullReplicaMajority) {
 		t.Fatalf("adding witnesses ended with %v, want ErrTooManyWitnesses or ErrBreaksFullReplicaMajority", addErr)
 	}
+}
+
+// requireWitnessRefusesLocalReads checks that every local read on the running
+// witness w returns ErrInvalidOperation without a call to its state machine.
+func requireWitnessRefusesLocalReads(t *testing.T, w *witnessReplicaNode) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	before := w.lookups.Load()
+	if _, err := w.host.StaleRead(ctx, witnessReplicaShard, "k"); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("StaleRead on a witness = %v, want ErrInvalidOperation", err)
+	}
+	if _, err := w.host.QueryLocalNode(ctx, witnessReplicaShard, "k"); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("QueryLocalNode on a witness = %v, want ErrInvalidOperation", err)
+	}
+	if _, release, err := w.host.StaleReadBuf(ctx, witnessReplicaShard, []byte("k")); !errors.Is(err, ErrInvalidOperation) {
+		release()
+		t.Fatalf("StaleReadBuf on a witness = %v, want ErrInvalidOperation", err)
+	}
+	if _, err := w.host.FollowerRead(ctx, witnessReplicaShard, "k"); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("FollowerRead on a witness = %v, want ErrInvalidOperation", err)
+	}
+	if got := w.lookups.Load() - before; got != 0 {
+		t.Fatalf("the witness's state machine served %d lookups, want 0", got)
+	}
+}
+
+// requireWitnessRefusesSessionCalls checks that every session call on the
+// witness host w returns ErrInvalidOperation at once and that the leader's
+// session table is unchanged: without the refusal the entry is forwarded and
+// applied on the leader while the caller only times out.
+func requireWitnessRefusesSessionCalls(t *testing.T, w, leader *Host) {
+	t.Helper()
+	ns, err := leader.getNode(witnessReplicaShard)
+	if err != nil {
+		t.Fatalf("getNode (leader): %v", err)
+	}
+	before := ns.rsm.Sessions().Count()
+	// A short deadline: a call that is forwarded instead of refused fails
+	// with a timeout, not ErrInvalidOperation.
+	call := func(what string, fn func(ctx context.Context) error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := fn(ctx); !errors.Is(err, ErrInvalidOperation) {
+			t.Fatalf("%s on a witness = %v, want ErrInvalidOperation", what, err)
+		}
+	}
+	call("NewSession", func(ctx context.Context) error {
+		_, err := w.NewSession(ctx, witnessReplicaShard)
+		return err
+	})
+	call("NewSessionWithOwner", func(ctx context.Context) error {
+		_, err := w.NewSessionWithOwner(ctx, witnessReplicaShard, 7)
+		return err
+	})
+	call("RegisterSession", func(ctx context.Context) error {
+		_, err := w.RegisterSession(ctx, NewSession(witnessReplicaShard, 0x5E551))
+		return err
+	})
+	call("CloseSession", func(ctx context.Context) error {
+		rs, err := w.CloseSession(ctx, witnessReplicaShard, NewSession(witnessReplicaShard, 0x5E552))
+		if rs != nil {
+			rs.Release()
+		}
+		return err
+	})
+	if got := ns.rsm.Sessions().Count(); got != before {
+		t.Fatalf("the leader holds %d sessions after the refused calls, want %d", got, before)
+	}
+}
+
+// TestWitnessRoleMismatch_HostRefusesLocalReads runs the role latch on real
+// hosts. A full replica the membership lists as a witness refuses every local
+// read, and still refuses after its host restarts, because the latch comes
+// back from the persisted membership. An observer promoted to voter changes
+// role without a witness disagreement, so it serves throughout. Serving again
+// once the roles agree needs a membership change no public call makes; the
+// raft test TestSyncRaftRemotes_ClearsWitnessRoleMismatchWhenRolesAgree
+// covers it.
+func TestWitnessRoleMismatch_HostRefusesLocalReads(t *testing.T) {
+	t.Run("full replica added as a witness", func(t *testing.T) {
+		c := newObserverCluster(t)
+		c.startVoters()
+		c.put("k", "v")
+
+		// Replica 4 is added as a witness but started as a full replica.
+		n := c.nodes[observerID-1]
+		admitted := func(id uint64) bool {
+			m, err := c.host(id).ShardMembership(observerShard)
+			if err != nil || m == nil {
+				return false
+			}
+			_, ok := m.Witnesses[observerID]
+			return ok
+		}
+		var lastErr error
+		if !waitUntil(20*time.Second, func() bool {
+			id := c.leader()
+			if id == 0 {
+				return false
+			}
+			if admitted(id) {
+				return true
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			lastErr = c.host(id).SyncRequestAddWitnessWithIdentity(ctx, observerShard, observerID,
+				n.addr, c.ids[observerID], 0)
+			return lastErr == nil || admitted(id)
+		}) {
+			t.Fatalf("SyncRequestAddWitnessWithIdentity never committed: %v", lastErr)
+		}
+		scfg := testShardConfig(observerShard, observerID)
+		scfg.CheckQuorum = config.BoolPtr(false)
+		scfg.MemberIdentities = c.voterIdentities()
+		if err := n.host.StartShard(nil, true, kv.NewMemoryCreateFunc(), scfg); err != nil {
+			t.Fatalf("replica 4 StartShard(join=true): %v", err)
+		}
+		requireRoleMismatchRefusesReads(t, n.host)
+
+		// Restart replica 4's host on the same directories and address.
+		if err := n.host.Close(); err != nil {
+			t.Fatalf("Close replica 4: %v", err)
+		}
+		n.host = nil
+		h, err := NewHost(observerHostConfig(n), WithoutEncryption())
+		if err != nil {
+			t.Fatalf("NewHost replica 4 after restart: %v", err)
+		}
+		n.host = h
+		if err := h.StartShard(nil, true, kv.NewMemoryCreateFunc(), scfg); err != nil {
+			t.Fatalf("replica 4 StartShard after restart: %v", err)
+		}
+		requireRoleMismatchRefusesReads(t, h)
+	})
+
+	t.Run("observer promoted to voter", func(t *testing.T) {
+		c := newObserverCluster(t)
+		c.startVoters()
+		c.put("k", "v")
+		c.admitObserver(t.Context(), t)
+		obs := c.host(observerID)
+		if !waitUntil(20*time.Second, func() bool {
+			return observerServes(t, obs) == nil
+		}) {
+			t.Fatalf("the observer never served k: %v", observerServes(t, obs))
+		}
+
+		// Read without pause while the promotion commits and applies.
+		stop := make(chan struct{})
+		refused := make(chan error, 1)
+		readerDone := make(chan struct{})
+		go func() {
+			defer close(readerDone)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := observerServes(t, obs); errors.Is(err, ErrInvalidOperation) {
+					refused <- err
+					return
+				}
+			}
+		}()
+		promoted := func(id uint64) bool {
+			m, err := c.host(id).ShardMembership(observerShard)
+			if err != nil || m == nil {
+				return false
+			}
+			_, ok := m.Nodes[observerID]
+			return ok
+		}
+		var lastErr error
+		if !waitUntil(20*time.Second, func() bool {
+			id := c.leader()
+			if id == 0 {
+				return false
+			}
+			if promoted(id) {
+				return true
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			lastErr = c.host(id).SyncRequestAddNodeWithIdentity(ctx, observerShard, observerID,
+				obs.RaftAddress(), c.ids[observerID], 0)
+			return lastErr == nil || promoted(id)
+		}) {
+			close(stop)
+			<-readerDone
+			t.Fatalf("promotion never committed: %v", lastErr)
+		}
+		if !waitUntil(20*time.Second, func() bool { return promoted(observerID) }) {
+			close(stop)
+			<-readerDone
+			t.Fatal("replica 4 never applied its promotion")
+		}
+		close(stop)
+		<-readerDone
+		select {
+		case err := <-refused:
+			t.Fatalf("the promoted observer refused a local read: %v", err)
+		default:
+		}
+		if err := observerServes(t, obs); err != nil {
+			t.Fatalf("the promoted voter does not serve k: %v", err)
+		}
+	})
+}
+
+// requireRoleMismatchRefusesReads waits until h's replica of observerShard
+// refuses StaleRead, then requires all four local reads to refuse with
+// ErrInvalidOperation.
+func requireRoleMismatchRefusesReads(t *testing.T, h *Host) {
+	t.Helper()
+	var lastErr error
+	if !waitUntil(20*time.Second, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, lastErr = h.StaleRead(ctx, observerShard, []byte("k"))
+		return errors.Is(lastErr, ErrInvalidOperation)
+	}) {
+		t.Fatalf("StaleRead on a role-mismatched replica = %v, want ErrInvalidOperation", lastErr)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := h.FollowerRead(ctx, observerShard, []byte("k")); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("FollowerRead on a role-mismatched replica = %v, want ErrInvalidOperation", err)
+	}
+	if _, err := h.StaleRead(ctx, observerShard, []byte("k")); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("StaleRead on a role-mismatched replica = %v, want ErrInvalidOperation", err)
+	}
+	if _, err := h.QueryLocalNode(ctx, observerShard, []byte("k")); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("QueryLocalNode on a role-mismatched replica = %v, want ErrInvalidOperation", err)
+	}
+	if _, release, err := h.StaleReadBuf(ctx, observerShard, []byte("k")); !errors.Is(err, ErrInvalidOperation) {
+		release()
+		t.Fatalf("StaleReadBuf on a role-mismatched replica = %v, want ErrInvalidOperation", err)
+	}
+}
+
+// observerServes returns nil when FollowerRead, StaleRead, QueryLocalNode
+// and StaleReadBuf on h all answer k = v, else the first error.
+func observerServes(t *testing.T, h *Host) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	check := func(name string, got any, err error) error {
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		if b, ok := got.([]byte); !ok || string(b) != "v" {
+			return fmt.Errorf("%s = %#v, want \"v\"", name, got)
+		}
+		return nil
+	}
+	v, err := h.FollowerRead(ctx, observerShard, []byte("k"))
+	if e := check("FollowerRead", v, err); e != nil {
+		return e
+	}
+	v, err = h.StaleRead(ctx, observerShard, []byte("k"))
+	if e := check("StaleRead", v, err); e != nil {
+		return e
+	}
+	v, err = h.QueryLocalNode(ctx, observerShard, []byte("k"))
+	if e := check("QueryLocalNode", v, err); e != nil {
+		return e
+	}
+	buf, release, err := h.StaleReadBuf(ctx, observerShard, []byte("k"))
+	defer release()
+	return check("StaleReadBuf", buf, err)
 }
