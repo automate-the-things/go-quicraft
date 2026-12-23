@@ -8,6 +8,9 @@
 #     The seeds start at a base derived from the run id, so each night covers
 #     seeds no earlier night did; a failing seed is printed with the command
 #     that replays it exactly.
+#     Each seed is printed before it runs and bounded twice: the test
+#     binary's -test.timeout, and timeout(1) a minute later should the binary
+#     not end itself. A hung seed is a failed seed and the loop goes on.
 #   - netfault: `make ci-netfault`, the live-fault suites on real QUIC
 #     (tags integration quicraft_netfault), as ci.yml runs them.
 #   - fault-linearizability: `make ci-fault-linearizability`, the
@@ -16,10 +19,18 @@
 #     gate: real-time faults are flaky on shared runners, so only this
 #     schedule runs them. Each case logs its QUICRAFT_FAULT_SEED, which fixes
 #     the fault schedule (not the timing).
+#   - fuzz: mutation fuzzing of the consensus packages (pkg/internal/raft,
+#     session, engine) for a fixed wall-clock time, FUZZ_TIME per target,
+#     through `make fuzz-raft fuzz-session fuzz-engine` (fuzz-pkg). A duration
+#     budget, not ci-fuzz-mutation's execution counts, because the SPEC row
+#     asks for a fixed time. A failing input is printed in the log and
+#     uploaded; committed under the same path it replays as a unit test.
 #
 # A failed night opens or updates the workflow's ONE failure issue through
-# failure-issue.yml, which lists the failed jobs; the job log carries the
-# seed. A schedule only: nothing else starts it.
+# failure-issue.yml, which lists the failed jobs. failure-seeds then comments
+# the night's failing seeds of cluster-sim and fault-linearizability, each
+# with the command that replays it, on that issue; a green night writes
+# nothing. A schedule only: nothing else starts it.
 # test/buildgates/consensus_nightly_test.go fails unless every suite above is
 # invoked.
 
@@ -29,7 +40,8 @@ on:
   schedule:
     - cron: '35 2 * * *'
 
-# Read-only by default; only failure-issue grants issues: write.
+# Read-only by default; only failure-issue and failure-seeds grant issues:
+# write.
 permissions:
   contents: read
 
@@ -42,11 +54,15 @@ jobs:
   cluster-sim:
     name: Simulated cluster
     runs-on: ubuntu-latest
-    # The pull-request seeds (a few minutes) plus SIM_BUDGET_SECONDS of fresh
-    # seeds, with headroom for the build.
-    timeout-minutes: 50
+    # The pull-request seeds (a few minutes, at most 900s) plus
+    # SIM_BUDGET_SECONDS of fresh seeds, plus one last seed's kill limit,
+    # with headroom for the builds.
+    timeout-minutes: 60
     env:
       SIM_BUDGET_SECONDS: "1800"
+    # The fresh seeds that failed or hung, space-separated digits.
+    outputs:
+      seeds: ${{ steps.fresh.outputs.seeds }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,8 +80,14 @@ jobs:
       # More seeds than the pull-request run: each is replayed alone, so the
       # one that fails is named with the command that reproduces it.
       - name: Simulated cluster, fresh seeds for the time budget
+        id: fresh
         env:
           RUN_ID: ${{ github.run_id }}
+          # A seed ends itself at SEED_TIMEOUT_SECONDS (the test binary's
+          # -test.timeout, with a goroutine dump); timeout(1) kills it at
+          # SEED_KILL_SECONDS, and 30s after that with SIGKILL.
+          SEED_TIMEOUT_SECONDS: "120"
+          SEED_KILL_SECONDS: "180"
         run: |
           set -u
           bin="$RUNNER_TEMP/raft.test"
@@ -77,9 +99,16 @@ jobs:
           seed=$base
           failed=""
           while [ "$(date +%s)" -lt "$deadline" ]; do
-            if ! out=$("$bin" -test.count=1 -test.run '^TestClusterSim_Replay$' -sim.seed="$seed" 2>&1); then
+            echo "==> seed $seed"
+            rc=0
+            out=$(timeout --kill-after=30 "$SEED_KILL_SECONDS" "$bin" -test.count=1 -test.timeout="${SEED_TIMEOUT_SECONDS}s" -test.run '^TestClusterSim_Replay$' -sim.seed="$seed" 2>&1) || rc=$?
+            if [ "$rc" -ne 0 ]; then
               printf '%s\n' "$out" | tail -n 60
-              echo "::error::simulated cluster failed at seed $seed: replay with go test ./pkg/internal/raft/ -run '^TestClusterSim_Replay\$' -sim.seed=$seed"
+              how="failed"
+              if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+                how="hung (killed after ${SEED_KILL_SECONDS}s)"
+              fi
+              echo "::error::simulated cluster $how at seed $seed: replay with go test ./pkg/internal/raft/ -run '^TestClusterSim_Replay\$' -sim.seed=$seed"
               failed="$failed $seed"
             fi
             seed=$(( seed + 1 ))
@@ -92,6 +121,7 @@ jobs:
           fi
           if [ -n "$failed" ]; then
             echo "Failing seeds:$failed" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "seeds=${failed# }" >> "$GITHUB_OUTPUT"
             exit 1
           fi
 
@@ -117,6 +147,9 @@ jobs:
     runs-on: ubuntu-latest
     # The target's go test timeout is 1800s.
     timeout-minutes: 45
+    # The failed cases with their seeds, space-separated <test>=<seed>.
+    outputs:
+      seeds: ${{ steps.run.outputs.seeds }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -127,16 +160,159 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
 
       - name: make ci-fault-linearizability
-        run: make ci-fault-linearizability
+        id: run
+        run: |
+          set -uo pipefail
+          log="$RUNNER_TEMP/fault-linearizability.log"
+          rc=0
+          make ci-fault-linearizability 2>&1 | tee "$log" || rc=$?
+          # The seed of each failed case: go test -v names the running test
+          # in its === RUN, CONT and NAME lines, and each case logs
+          # "netfault seed <n> (replay with QUICRAFT_FAULT_SEED=<n>)".
+          declare -A seed_of=()
+          cur=""
+          failed=""
+          while IFS= read -r line; do
+            if [[ $line =~ ^===\ (RUN|CONT|NAME|PAUSE)\ +([^[:space:]]+) ]]; then
+              cur=${BASH_REMATCH[2]}
+            elif [[ $line =~ netfault\ seed\ ([0-9]+)\ \(replay ]] && [ -n "$cur" ]; then
+              seed_of[$cur]=${BASH_REMATCH[1]}
+            elif [[ $line =~ ^[[:space:]]*---\ FAIL:\ ([^[:space:]]+) ]]; then
+              name=${BASH_REMATCH[1]}
+              if [ -n "${seed_of[$name]:-}" ]; then
+                failed="$failed $name=${seed_of[$name]}"
+              fi
+            fi
+          done < "$log"
+          if [ -n "$failed" ]; then
+            echo "Failing seeds:$failed" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "seeds=${failed# }" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
+
+  fuzz:
+    name: Mutation fuzzing of the consensus packages
+    runs-on: ubuntu-latest
+    # About ten targets at FUZZ_TIME each, plus a build per target.
+    timeout-minutes: 75
+    env:
+      FUZZ_TIME: "180s"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      # fuzz-pkg stops a package at its first failing target, so the failing
+      # input is the last thing its log prints. Each package runs even when
+      # an earlier one failed.
+      - name: Fuzz each consensus target for FUZZ_TIME
+        run: |
+          set -u
+          mkdir -p fuzz-logs
+          rc=0
+          for target in fuzz-raft fuzz-session fuzz-engine; do
+            log="fuzz-logs/$target.log"
+            if make "$target" FUZZ_TIME="$FUZZ_TIME" > "$log" 2>&1; then
+              echo "ok $target"
+            elif grep -q 'context deadline exceeded' "$log" && ! grep -q 'Failing input written to' "$log"; then
+              # A duration budget can end on the deadline itself with no
+              # failing input written: no crasher, so not a finding.
+              echo "::warning::$target ended on its FUZZ_TIME deadline with no failing input (not a finding); its later targets did not run"
+            else
+              tail -n 80 "$log"
+              echo "::error::$target failed; its failing input is printed below and uploaded"
+              rc=1
+            fi
+          done
+          # Go writes a failing input to <pkg dir>/testdata/fuzz/<Target>/.
+          git ls-files --others --exclude-standard -- '*/testdata/fuzz/*' > "$RUNNER_TEMP/fuzz-new.txt"
+          while IFS= read -r f; do
+            echo "Failing input $f (commit it at this path: go test -run replays it):"
+            sed 's/^/    /' "$f"
+          done < "$RUNNER_TEMP/fuzz-new.txt"
+          exit "$rc"
+
+      - name: Upload the failing inputs and logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: consensus-fuzz-findings
+          path: |
+            pkg/**/testdata/fuzz/**
+            fuzz-logs/
+          retention-days: 30
 
   # The workflow's ONE failure issue (failure-issue.yml v1.2): opened or
   # updated by a failed night, closed by a green one.
   failure-issue:
     name: Failure issue
-    needs: [cluster-sim, netfault, fault-linearizability]
+    needs: [cluster-sim, netfault, fault-linearizability, fuzz]
     if: ${{ always() && github.server_url == 'https://github.com' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' }}
     permissions:
       issues: write
     uses: ./.github/workflows/failure-issue.yml
     with:
       needs: ${{ toJSON(needs) }}
+
+  # The night's failing seeds, each with its replay command, as a comment on
+  # the failure issue failure-issue just opened or updated. Runs only when a
+  # seeded job reported a seed; the seeds come in through env, never into the
+  # script, and each is checked to be digits (a test name to be a Go test
+  # name) before it is written.
+  failure-seeds:
+    name: Failing seeds on the failure issue
+    needs: [cluster-sim, fault-linearizability, failure-issue]
+    if: ${{ always() && github.server_url == 'https://github.com' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' && (needs.cluster-sim.outputs.seeds != '' || needs.fault-linearizability.outputs.seeds != '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      WORKFLOW: ${{ github.workflow }}
+      REF_NAME: ${{ github.ref_name }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      SIM_SEEDS: ${{ needs.cluster-sim.outputs.seeds }}
+      FAULT_SEEDS: ${{ needs.fault-linearizability.outputs.seeds }}
+    steps:
+      - name: Comment the failing seeds on the failure issue
+        run: |
+          set -euo pipefail
+          # The seeds are split on spaces, never globbed.
+          set -f
+          lines=""
+          for s in $SIM_SEEDS; do
+            if [[ $s =~ ^[0-9]+$ ]]; then
+              lines+="- \`cluster-sim\` seed $s: \`go test ./pkg/internal/raft/ -run '^TestClusterSim_Replay\$' -sim.seed=$s\`"$'\n'
+            else
+              echo "::warning::a cluster-sim seed is not digits; skipped"
+            fi
+          done
+          for pair in $FAULT_SEEDS; do
+            name=${pair%%=*}
+            s=${pair#*=}
+            if [[ $name =~ ^Test[A-Za-z0-9_/]+$ ]] && [[ $s =~ ^[0-9]+$ ]]; then
+              lines+="- \`fault-linearizability\` \`$name\` seed $s: \`QUICRAFT_FAULT_SEED=$s go test -race -count=1 -tags='integration quicraft_netfault' -run '^$name\$' ./test/integration/linearizability/\`"$'\n'
+            else
+              echo "::warning::a fault-linearizability seed is not <test>=<digits>; skipped"
+            fi
+          done
+          if [ -z "$lines" ]; then
+            echo "no valid seed: nothing to comment"
+            exit 0
+          fi
+          title="[failure-issue] $WORKFLOW failed on $REF_NAME"
+          issue=$(gh api --paginate "repos/$REPO/issues?state=open&per_page=100" \
+            | jq -rs --arg t "$title" '[.[][] | select(.pull_request == null and .title == $t) | .number][0] // empty')
+          if [ -z "$issue" ]; then
+            echo "no open issue titled $title: nothing to comment"
+            exit 0
+          fi
+          body=$(printf 'Failing seeds of %s; each command replays its seed:\n\n%s' "$RUN_URL" "$lines")
+          jq -n --arg b "$body" '{body: $b}' | gh api "repos/$REPO/issues/$issue/comments" --input - >/dev/null
+          echo "commented the failing seeds on #$issue"
