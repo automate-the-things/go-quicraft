@@ -11,6 +11,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -18,7 +19,7 @@ import (
 // startTerm, the sole voter's election update, until release is closed. It
 // calls onReturn just before that SaveState returns.
 type electionGateLogDB struct {
-	*testLogDB
+	logdb.LogDB
 	startTerm uint64
 	armed     atomic.Bool
 	entered   chan struct{}
@@ -31,12 +32,12 @@ func (g *electionGateLogDB) SaveState(updates []logdb.Update) error {
 		if u.State.Term > g.startTerm && g.armed.CompareAndSwap(true, false) {
 			g.entered <- struct{}{}
 			<-g.release
-			err := g.testLogDB.SaveState(updates)
+			err := g.LogDB.SaveState(updates)
 			g.onReturn()
 			return err
 		}
 	}
-	return g.testLogDB.SaveState(updates)
+	return g.LogDB.SaveState(updates)
 }
 
 // replicatesOfTerm returns the Replicate messages of term among msgs, in
@@ -58,10 +59,12 @@ func replicatesOfTerm(msgs []proto.Message, term uint64) []proto.Message {
 // order.
 func TestEngine_SoleVoterSendsNoReplicateBeforeTermIsDurable(t *testing.T) {
 	const startTerm = 1
-	inner := newTestLogDB()
+	// The log DB must serve entries: once applied entries leave raft's
+	// in-memory log, a Replicate reads them back from it.
+	inner := memdb.New()
 	sender := newTestSender()
 	gate := &electionGateLogDB{
-		testLogDB: inner,
+		LogDB:     inner,
 		startTerm: startTerm,
 		entered:   make(chan struct{}, 1),
 		release:   make(chan struct{}),
@@ -155,27 +158,6 @@ func TestEngine_SoleVoterSendsNoReplicateBeforeTermIsDurable(t *testing.T) {
 			}
 		}
 		return false
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for !hasPayload() && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if !hasPayload() {
-		for _, m := range sender.sentMessages() {
-			t.Logf("DEBUG %s to=%d term=%d li=%d lt=%d n=%d commit=%d", proto.MessageTypeName(m.Type), m.To, m.Term, m.LogIndex, m.LogTerm, len(m.Entries), m.Commit)
-		}
-		for _, ent := range probe.Entries {
-			t.Logf("probe entry %d t%d %q", ent.Index, ent.Term, ent.Cmd)
-		}
-		ents, gerr := lr.GetRange(1, 10, 1<<20)
-		for _, ent := range ents {
-			t.Logf("log entry %d t%d type %d %q", ent.Index, ent.Term, ent.Type, ent.Cmd)
-		}
-		t.Logf("getrange err %v", gerr)
-		node.raftMu.Lock()
-		dt, dc, dp, dl, dm, ds := node.peer.DiagRaftState()
-		t.Logf("diag t%d c%d p%d last%d msgs%d %s remotes %+v", dt, dc, dp, dl, dm, ds, node.peer.DiagRemotes())
-		node.raftMu.Unlock()
 	}
 	waitFor(t, 10*time.Second, time.Millisecond, "the proposal made during the save was never sent", hasPayload)
 
