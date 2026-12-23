@@ -135,10 +135,11 @@ jobs:
               echo "FAIL: CHANGELOG.md has no '## [$VERSION]' section"
               exit 1
             fi
-            # A candidate or final tag sits on the release commit, which is
-            # pushed with the tag, so its own CI run has not finished. Check
-            # the main commit it was cut from: its only parent. A hand-made
-            # alpha is not checked.
+            # A candidate or final tag needs green main CI. A release commit
+            # that landed through a pull request has its own push run. One
+            # pushed with the tag has none yet, so the main commit it was cut
+            # from, its only parent, is checked. A hand-made alpha is not
+            # checked.
             case "$VERSION" in
               *-alpha) ;;
               *)
@@ -146,21 +147,23 @@ jobs:
                   echo "FAIL: no approved commit for v$VERSION"
                   exit 1
                 fi
-                if ! commit="$(gh api --method GET "repos/$GITHUB_REPOSITORY/commits/$APPROVED")"; then
-                  echo "FAIL: cannot read release commit $APPROVED"
-                  exit 1
-                fi
-                if ! parent="$(jq -er '
-                  if (.parents | length) == 1 and
-                     ([.files[].filename] | sort) == ["VERSION", "contrib/dragonboat/go.mod"]
-                  then .parents[0].sha else error("not a release commit") end
-                  ' <<< "$commit")" || ! [[ "$parent" =~ ^[0-9a-f]{40}$ ]]; then
-                  echo "FAIL: $APPROVED is not a release commit: it must have one parent and change only VERSION and contrib/dragonboat/go.mod"
-                  exit 1
-                fi
-                if ! main_ci_passed "$parent"; then
-                  echo "FAIL: no successful main push CI run for $parent, the commit v$VERSION was cut from, in $GITHUB_REPOSITORY. Get CI green on $parent and rerun this workflow."
-                  exit 1
+                if ! main_ci_passed "$APPROVED"; then
+                  if ! commit="$(gh api --method GET "repos/$GITHUB_REPOSITORY/commits/$APPROVED")"; then
+                    echo "FAIL: no successful main push CI run for $APPROVED, and the commit cannot be read"
+                    exit 1
+                  fi
+                  if ! parent="$(jq -er '
+                    if (.parents | length) == 1 and
+                       ([.files[].filename] | sort) == ["VERSION", "contrib/dragonboat/go.mod"]
+                    then .parents[0].sha else error("not a release commit") end
+                    ' <<< "$commit")" || ! [[ "$parent" =~ ^[0-9a-f]{40}$ ]]; then
+                    echo "FAIL: no successful main push CI run for $APPROVED, and it is not a release commit with one parent that changes only VERSION and contrib/dragonboat/go.mod"
+                    exit 1
+                  fi
+                  if ! main_ci_passed "$parent"; then
+                    echo "FAIL: no successful main push CI run in $GITHUB_REPOSITORY for the tagged commit $APPROVED or for $parent, the commit v$VERSION was cut from. Get CI green on $parent and rerun this workflow."
+                    exit 1
+                  fi
                 fi
                 ;;
             esac

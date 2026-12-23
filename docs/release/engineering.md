@@ -26,8 +26,9 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
 - The signature of the tag inside `release.yml`. The Makefile recipe verifies
   the signatures before it pushes; the workflow checks the tag's form, its
   `VERSION` file and its changelog section. For a candidate or final tag it
-  also requires a successful `main` push run of `ci.yml` on the commit the
-  release commit was cut from; a hand-made alpha is not checked.
+  also requires a successful `main` push run of `ci.yml` on the tagged commit
+  or, for a release commit pushed with its tag, on the commit it was cut from;
+  a hand-made alpha is not checked.
 
 ## A. Before the candidate is cut
 
@@ -81,8 +82,9 @@ are not signed.
 ### What `release.yml` does with the tag
 
 Before the gates, the `validate` job requires, for a candidate or final tag,
-a successful `main` push run of `ci.yml` on the commit the release commit was
-cut from; a hand-made alpha is not checked.
+a successful `main` push run of `ci.yml` on the tagged commit or, for a release
+commit pushed with its tag, on the commit it was cut from; a hand-made alpha is
+not checked.
 
 The gates are lint, security, trivy, integration, netfault, errfs, mixed wire
 versions, upgrade, process-crash, FIPS, 0-RTT, fuzz, the nested modules and

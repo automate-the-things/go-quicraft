@@ -24,14 +24,16 @@ import (
 // candidateCIFixture is one run of the Validate tag step for a hand-made tag.
 type candidateCIFixture struct {
 	commit    any    // the commits API document, or a raw string
-	runs      any    // the workflow runs API document, or a raw string
-	exitAPI   string // "commit" or "runs" makes that call fail
+	runs      any    // the runs API document for the parent, or a raw string
+	tagged    any    // the runs API document for the tagged commit; nil is no run
+	exitAPI   string // "commit", "runs" or "tagged" makes that call fail
 	overrides []string
 }
 
 // TestReleaseCandidateCIRequiresParentCI runs the Validate tag step against a
 // stub gh: a candidate or final tag is accepted only when ci.yml passed on
-// main for the commit the release commit was cut from.
+// main for the tagged commit or, for a release commit pushed with its tag,
+// for the commit it was cut from.
 func TestReleaseCandidateCIRequiresParentCI(t *testing.T) {
 	step := releaseWorkflowStep(t, "validate", "Validate tag")
 	start := strings.Index(step, `case "$VERSION" in`)
@@ -54,9 +56,16 @@ case "$4" in
   [ "$EXIT_API" != commit ] || exit 1
   printf '%s\n' "$COMMIT" ;;
 "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs")
-  [ "$5" = -f ] && [ "$6" = "head_sha=$PARENT" ] || exit 2
-  [ "$EXIT_API" != runs ] || exit 1
-  printf '%s\n' "$RUNS" ;;
+  [ "$5" = -f ] || exit 2
+  case "$6" in
+  "head_sha=$APPROVED")
+    [ "$EXIT_API" != runs ] && [ "$EXIT_API" != tagged ] || exit 1
+    printf '%s\n' "$TAGGED" ;;
+  "head_sha=$PARENT")
+    [ "$EXIT_API" != runs ] || exit 1
+    printf '%s\n' "$RUNS" ;;
+  *) exit 2 ;;
+  esac ;;
 *) exit 2 ;;
 esac
 `, 0o755)
@@ -87,6 +96,10 @@ esac
 		}}}
 	}
 	green := runOf("push", "main", "success", parent, repo)
+	taggedGreen := runOf("push", "main", "success", sha, repo)
+	// A release commit merged through a pull request also changes the changelog.
+	merged := commit([]string{parent}, "CHANGELOG.md", "VERSION", "contrib/dragonboat/go.mod")
+	none := map[string]any{"workflow_runs": []any{}}
 	encode := func(v any) string {
 		if s, ok := v.(string); ok {
 			return s
@@ -110,6 +123,11 @@ esac
 			"GITHUB_REF=refs/tags/v"+version, "GITHUB_REPOSITORY="+repo,
 			"GITHUB_OUTPUT="+filepath.Join(root, "outputs"), "CALLS="+calls,
 			"COMMIT="+encode(f.commit), "RUNS="+encode(f.runs), "EXIT_API="+f.exitAPI)
+		tagged := f.tagged
+		if tagged == nil {
+			tagged = none
+		}
+		cmd.Env = append(cmd.Env, "TAGGED="+encode(tagged))
 		cmd.Env = append(cmd.Env, f.overrides...)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
@@ -129,12 +147,19 @@ esac
 		name string
 		f    candidateCIFixture
 	}{
-		{"no CI runs", candidateCIFixture{commit: releaseCommit, runs: map[string]any{"workflow_runs": []any{}}}},
+		{"no CI runs", candidateCIFixture{commit: releaseCommit, runs: none}},
 		{"failed CI", candidateCIFixture{commit: releaseCommit, runs: runOf("push", "main", "failure", parent, repo)}},
 		{"pull request run", candidateCIFixture{commit: releaseCommit, runs: runOf("pull_request", "main", "success", parent, repo)}},
 		{"other branch", candidateCIFixture{commit: releaseCommit, runs: runOf("push", "feature", "success", parent, repo)}},
 		{"other repository", candidateCIFixture{commit: releaseCommit, runs: runOf("push", "main", "success", parent, "other/quicraft")}},
-		{"tagged commit only", candidateCIFixture{commit: releaseCommit, runs: runOf("push", "main", "success", sha, repo)}},
+		{"merged release commit, only the parent green", candidateCIFixture{commit: merged, runs: green}},
+		{"tagged: failed CI", candidateCIFixture{commit: merged, runs: none, tagged: runOf("push", "main", "failure", sha, repo)}},
+		{"tagged: pull request run", candidateCIFixture{commit: merged, runs: none, tagged: runOf("pull_request", "main", "success", sha, repo)}},
+		{"tagged: other branch", candidateCIFixture{commit: merged, runs: none, tagged: runOf("push", "feature", "success", sha, repo)}},
+		{"tagged: other repository", candidateCIFixture{commit: merged, runs: none, tagged: runOf("push", "main", "success", sha, "other/quicraft")}},
+		{"tagged: run for another commit", candidateCIFixture{commit: merged, runs: none, tagged: green}},
+		{"tagged: malformed JSON", candidateCIFixture{commit: merged, runs: none, tagged: "not JSON"}},
+		{"runs API error on both commits", candidateCIFixture{commit: releaseCommit, runs: green, tagged: taggedGreen, exitAPI: "runs"}},
 		{"commit API error", candidateCIFixture{commit: releaseCommit, runs: green, exitAPI: "commit"}},
 		{"runs API error", candidateCIFixture{commit: releaseCommit, runs: green, exitAPI: "runs"}},
 		{"malformed commit JSON", candidateCIFixture{commit: "not JSON", runs: green}},
@@ -149,6 +174,16 @@ esac
 		t.Run(version, func(t *testing.T) {
 			if out, err := run(step, version, candidateCIFixture{commit: releaseCommit, runs: green}); err != nil {
 				t.Fatalf("release commit on a green main parent refused: %v\n%s", err, out)
+			}
+			for name, f := range map[string]candidateCIFixture{
+				"tagged commit green":                  {commit: releaseCommit, runs: none, tagged: taggedGreen},
+				"merged release commit green":          {commit: merged, runs: none, tagged: taggedGreen},
+				"tagged runs API error, parent green":  {commit: releaseCommit, runs: green, exitAPI: "tagged"},
+				"tagged green, commit API unreachable": {commit: releaseCommit, runs: none, tagged: taggedGreen, exitAPI: "commit"},
+			} {
+				if out, err := run(step, version, f); err != nil {
+					t.Fatalf("%s refused: %v\n%s", name, err, out)
+				}
 			}
 			if got := readFile(t, filepath.Join(root, "outputs")); !strings.HasSuffix(got, "automatic_alpha=false\n") {
 				t.Fatalf("validated output missing: %q", got)
