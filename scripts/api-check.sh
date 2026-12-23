@@ -1,5 +1,5 @@
 #!/bin/sh
-# api-check.sh -- compare each public package's exported API with apidiff against the last release tag (or API_BASE); exit 0 compatible or allowed, 1 incompatible, 2 could not run.
+# api-check.sh -- compare each public package's exported API with apidiff against the last release or candidate tag (or API_BASE); exit 0 compatible or allowed, 1 incompatible, 2 could not run.
 
 set -eu
 
@@ -21,7 +21,13 @@ command -v git >/dev/null 2>&1 || fail "no git on PATH; refusing to report a pas
 
 base=${API_BASE:-}
 if [ -z "$base" ]; then
-	base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)
+	# v1.0.N-alpha tags are cut automatically from main, so one of them already
+	# holds the change to report. An alpha is the base only when no release or
+	# candidate is reachable.
+	base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-alpha*' HEAD 2>/dev/null || true)
+	if [ -z "$base" ]; then
+		base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)
+	fi
 fi
 if [ -z "$base" ]; then
 	echo "api-check: no release tag (v*) is reachable from HEAD; there is no released API to compare against"

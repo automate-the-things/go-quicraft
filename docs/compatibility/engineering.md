@@ -535,9 +535,12 @@ as a new record type, adds a row here and a fixture in the same commit.
 
 `make api-check` (`scripts/api-check.sh`), which `make lint` runs, compares the
 exported API of every public package of the root module and
-`contrib/dragonboat` with the last release tag. A public package is any
+`contrib/dragonboat` with the last release or candidate tag. A public package is any
 non-`main` package outside an `internal/` or `test/` directory. The base is the
-newest `v*` tag reachable from `HEAD`, or `API_BASE`. It is read with
+nearest `v*` tag reachable from `HEAD` that is not an `-alpha`, or `API_BASE`.
+The `v1.0.N-alpha` tags are cut automatically from `main`, so an alpha already
+holds the change to report; one is the base only when no other tag is
+reachable. The base is read with
 `git archive`, and both sides are compared with `apidiff`, which the root
 `go.mod` pins with a `tool` directive and the script builds into a temporary
 directory. Nothing is installed on the host.

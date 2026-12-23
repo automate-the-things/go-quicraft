@@ -212,6 +212,33 @@ func TestAPICheckGate(t *testing.T) {
 		}
 	})
 
+	// An automatic alpha tagged after the candidate already holds the removal,
+	// so taking it as the base would report nothing.
+	t.Run("a later alpha is not the base", func(t *testing.T) {
+		r := newAPIGateRepo(t, "v1.0.0-rc.1")
+		r.removePlanted("1.0.0-rc.1")
+		r.git("commit", "-q", "-a", "-m", "removal")
+		r.git("tag", "v1.0.1-alpha")
+		code, out := r.run(apidiff)
+		if code != 1 || !strings.Contains(out, "since v1.0.0-rc.1:") || !strings.Contains(out, "Planted: removed") {
+			t.Fatalf("exit %d, want 1 naming the removal since the candidate:\n%s", code, out)
+		}
+		r.write("scripts/api-approved.txt", approvePlanted)
+		code, out = r.run(apidiff)
+		if code != 0 || !strings.Contains(out, "is approved in") {
+			t.Fatalf("exit %d, want 0 with the removal approved against the candidate:\n%s", code, out)
+		}
+	})
+
+	t.Run("an alpha is the base when there is no other tag", func(t *testing.T) {
+		r := newAPIGateRepo(t, "v1.0.1-alpha")
+		r.removePlanted("1.0.1")
+		code, out := r.run(apidiff)
+		if code != 1 || !strings.Contains(out, "since v1.0.1-alpha:") {
+			t.Fatalf("exit %d, want 1 naming the removal since the alpha:\n%s", code, out)
+		}
+	})
+
 	t.Run("approval is not honoured by a final release", func(t *testing.T) {
 		r := newAPIGateRepo(t, "v1.0.0-rc.1")
 		r.removePlanted("1.0.0")
