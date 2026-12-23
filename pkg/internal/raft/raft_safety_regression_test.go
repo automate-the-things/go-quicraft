@@ -1300,6 +1300,70 @@ func TestSyncRaftRemotes_ClearsWitnessRoleMismatchWhenRolesAgree(t *testing.T) {
 	}
 }
 
+// Peer.RoleMismatch is how the host's local reads, which run outside the
+// step worker, learn of the latch. It must follow r.roleMismatch at
+// construction, when a committed AddWitness sets it on the apply path (which
+// may not reach syncLeaderID), and when the roles agree again; and a promoted
+// observer must never see it set.
+func TestPeer_RoleMismatch_PublishesTheLatch(t *testing.T) {
+	quietLogs(t)
+
+	// At start: listed as a witness, started as a full replica.
+	cfg := testConfigWithID(1, 4)
+	cfg.IsWitness = false
+	p := newTestPeer(t, cfg, proto.State{}, proto.Membership{
+		ConfigChangeID: 1,
+		Addresses:      map[uint64]string{1: "a1", 2: "a2", 3: "a3"},
+		Witnesses:      map[uint64]string{4: "a4"},
+	})
+	if !p.RoleMismatch() {
+		t.Fatal("RoleMismatch() = false at start, want the latch set at construction published")
+	}
+	// The roles agree again.
+	p.membership = newMembership(proto.Membership{
+		ConfigChangeID: 5,
+		Addresses:      map[uint64]string{1: "a1", 2: "a2", 3: "a3", 4: "a4"},
+	})
+	p.publishMembership()
+	p.syncRaftRemotes()
+	if p.RoleMismatch() {
+		t.Fatal("RoleMismatch() = true after the roles agree, want false")
+	}
+
+	// A committed AddWitness naming a joining full replica, applied without
+	// a syncLeaderID.
+	cfg2 := testConfigWithID(1, 4)
+	cfg2.IsWitness = false
+	q := newTestPeer(t, cfg2, proto.State{}, proto.Membership{
+		ConfigChangeID: 1,
+		Addresses:      map[uint64]string{1: "a1", 2: "a2", 3: "a3"},
+	})
+	if q.RoleMismatch() {
+		t.Fatal("fixture: a joining replica reports a role mismatch")
+	}
+	if err := q.membership.apply(proto.ConfigChange{
+		Type:      proto.AddWitness,
+		ReplicaID: 4,
+		Address:   "a4",
+	}, 2); err != nil {
+		t.Fatalf("apply AddWitness: %v", err)
+	}
+	q.syncRaftRemotes()
+	if !q.RoleMismatch() {
+		t.Fatal("RoleMismatch() = false after a committed AddWitness latched the mismatch")
+	}
+
+	// An observer promoted to voter never sets it.
+	o := promotionPeer(t)
+	if o.RoleMismatch() {
+		t.Fatal("fixture: an agreeing observer reports a role mismatch")
+	}
+	promote(t, o)
+	if o.RoleMismatch() {
+		t.Fatal("RoleMismatch() = true after an observer was promoted to voter")
+	}
+}
+
 // TG-10. The LEADER-side read gate.
 //
 // The follower gate (handleFollowerReadIndex) is covered; the leader gate is
