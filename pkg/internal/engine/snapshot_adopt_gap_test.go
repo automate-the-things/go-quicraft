@@ -47,6 +47,10 @@ const (
 // exactly as it does in production until the snapshot pool runs.
 func installAndCommitNext(t *testing.T, node *Node) {
 	t.Helper()
+	// The replica voted for 2, the leader that sends it both messages.
+	node.raftMu.Lock()
+	voteForLeader(t, node.peer, adoptSnapTerm, 2)
+	node.raftMu.Unlock()
 	if !node.DeliverLocal(installSnapshotMessage(node, adoptSnapIndex, adoptSnapTerm)) {
 		t.Fatal("fixture: inbox rejected the InstallSnapshot")
 	}
