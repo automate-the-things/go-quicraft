@@ -28,6 +28,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/invariant"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/server"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -3330,7 +3331,7 @@ func (r *raft) handleAppend(msg proto.Message) error {
 		}
 	}
 
-	lastIdx, ok, truncated, err := r.log.tryAppend(msg.LogIndex, msg.LogTerm, msg.Entries)
+	lastIdx, ok, truncated, err := r.appendAfter(msg)
 	if err != nil {
 		// The previous entry's term, or a term conflict detection
 		// needed, could not be read, or the batch is gapped. Drop the
@@ -3406,6 +3407,72 @@ func (r *raft) handleAppend(msg proto.Message) error {
 		})
 	}
 	return nil
+}
+
+// appendAfter runs the follower side of an append: tryAppend, except when the
+// previous entry is the follower's committed entry and only its term cannot
+// be read.
+//
+// That entry is known to match. It is committed, so every leader of a later
+// term holds it (Leader Completeness, Raft section 5.4.3), and the leader of
+// this term, which step admitted, holds it too if it committed it itself:
+// the term the leader names for it is the term it was committed at, and by
+// Log Matching every entry below it matches as well. The append goes on from
+// it. Without this, a follower whose log ends at its commit index with that
+// term unreadable acknowledges a snapshot below the index (the "behind
+// committed index" branch of handleInstallSnapshot answers with the commit
+// index) and then drops each probe at the index, so the leader sends the
+// snapshot again every retry interval until a newer one covers the index.
+//
+// Everything else keeps tryAppend's handling: a term read at the committed
+// index (matching or not), an unreadable term above it (dropped unanswered),
+// a compacted one. Entries above the committed index are checked as
+// tryAppend checks them, with the term read once, and nothing at or below
+// the committed index is ever replaced. When the entry after the committed
+// one cannot be read either, or holds another term, the append is dropped
+// unanswered as today: replacing a tail needs the conflict handling of
+// tryAppend, which a later append that reaches it gets.
+func (r *raft) appendAfter(msg proto.Message) (lastIdx uint64, ok bool, truncated bool, err error) {
+	c := r.log.committed
+	if msg.LogIndex != c || c > r.log.lastIndex() {
+		return r.log.tryAppend(msg.LogIndex, msg.LogTerm, msg.Entries)
+	}
+	_, terr := r.log.term(c)
+	if terr == nil || errors.Is(terr, logdb.ErrCompacted) || errors.Is(terr, logdb.ErrUnavailable) {
+		return r.log.tryAppend(msg.LogIndex, msg.LogTerm, msg.Entries)
+	}
+	ents := msg.Entries
+	for i := range ents {
+		if ents[i].Index != c+1+uint64(i) {
+			return 0, false, false, ErrGappedEntryBatch
+		}
+	}
+	slog.Warn("append continues from the committed entry whose term cannot be read",
+		"shard", r.shardID,
+		"replica", r.replicaID,
+		"from", msg.From,
+		"prev_log_index", msg.LogIndex,
+		"entries", len(ents),
+		"error", terr)
+	if len(ents) == 0 {
+		return c, true, false, nil
+	}
+	if r.log.lastIndex() == c {
+		// Nothing above the committed entry: a plain extension.
+		r.log.append(ents)
+		return ents[len(ents)-1].Index, true, false, nil
+	}
+	// The entry after the committed one is the new previous entry, read
+	// once: its term must match the batch's first entry.
+	next, nerr := r.log.term(c + 1)
+	if nerr != nil {
+		return 0, false, false, nerr
+	}
+	if next != ents[0].Term {
+		return 0, false, false, fmt.Errorf("%w: term %d at %d above the unreadable committed entry, batch has %d",
+			terr, next, c+1, ents[0].Term)
+	}
+	return r.log.tryAppend(c+1, ents[0].Term, ents[1:])
 }
 
 // declineRemote handles a rejected AppendEntries response using the
