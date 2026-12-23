@@ -51,11 +51,36 @@ func startLimitedShard(t *testing.T, h *Host, shardID, shardLimit uint64) {
 	t.Helper()
 	cfg := testShardConfig(shardID, 1)
 	cfg.MaxInMemLogSize = shardLimit
+	startShardWithConfig(t, h, cfg)
+}
+
+// startShardWithConfig starts a single-replica shard from cfg and waits
+// for its leader.
+func startShardWithConfig(t *testing.T, h *Host, cfg config.Config) {
+	t.Helper()
 	members := map[uint64]string{1: "127.0.0.1:5000"}
 	if err := h.StartShard(members, false, testCreateFunc, cfg); err != nil {
-		t.Fatalf("StartShard(%d): %v", shardID, err)
+		t.Fatalf("StartShard(%d): %v", cfg.ShardID, err)
 	}
-	waitForLeader(t, h, shardID)
+	waitForLeader(t, h, cfg.ShardID)
+}
+
+// proposeUntilAdmitted proposes cmd until one is admitted. It fails the
+// test when none is admitted in time.
+func proposeUntilAdmitted(t *testing.T, h *Host, shardID uint64, cmd []byte) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	var err error
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, err = h.SyncPropose(ctx, shardID, cmd)
+		cancel()
+		if err == nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("shard %d admitted no proposal before the deadline: %v", shardID, err)
 }
 
 // proposeUntilRefused proposes 4 KiB commands until one is refused and
@@ -80,7 +105,12 @@ func TestPropose_RefusedWhenStoredLogIsFull(t *testing.T) {
 	t.Run("shard", func(t *testing.T) {
 		h := newLogMemoryHost(t, 0, nil)
 		const shardID = 71
-		startLimitedShard(t, h, shardID, 16*1024)
+		// No byte trigger: a snapshot between the refusal and the check
+		// would drop the reported size below 70% of the limit.
+		cfg := testShardConfig(shardID, 1)
+		cfg.MaxInMemLogSize = 16 * 1024
+		cfg.SnapshotLogBytes = config.NoLimit
+		startShardWithConfig(t, h, cfg)
 		err := proposeUntilRefused(t, h, shardID)
 		var busy *BusyError
 		if !errors.As(err, &busy) {
@@ -107,7 +137,11 @@ func TestPropose_RefusedWhenStoredLogIsFull(t *testing.T) {
 func TestConfigChange_AdmittedWhenFull(t *testing.T) {
 	h := newLogMemoryHost(t, 1, nil)
 	const shardID = 73
-	startLimitedShard(t, h, shardID, 0)
+	// No byte trigger: a host-triggered snapshot would free the host and
+	// admit the proposal the test expects refused.
+	cfg := testShardConfig(shardID, 1)
+	cfg.SnapshotLogBytes = config.NoLimit
+	startShardWithConfig(t, h, cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if _, err := h.SyncPropose(ctx, shardID, []byte("x")); !errors.Is(err, ErrSystemBusy) {
@@ -119,6 +153,59 @@ func TestConfigChange_AdmittedWhenFull(t *testing.T) {
 	if err := h.SyncRequestRemoveNode(ctx, shardID, 2, 0); err != nil {
 		t.Fatalf("remove replica on a full host: %v", err)
 	}
+}
+
+// TestShardLimit_OneByteAdmitsAgainAfterSnapshot checks that a one-byte
+// shard limit gets a byte trigger: the first entry is admitted, the next is
+// refused, and once the snapshot compacts the log the shard admits again.
+func TestShardLimit_OneByteAdmitsAgainAfterSnapshot(t *testing.T) {
+	h := newLogMemoryHost(t, 0, nil)
+	const shardID = 74
+	startLimitedShard(t, h, shardID, 1)
+	var busy *BusyError
+	if err := proposeUntilRefused(t, h, shardID); !errors.As(err, &busy) {
+		t.Fatalf("refusal = %v, want *BusyError", err)
+	}
+	proposeUntilAdmitted(t, h, shardID, []byte("x"))
+}
+
+// TestHostLimit_AdmitsAgainAfterSnapshot checks that a host limit with no
+// shard limit, reached with far fewer entries than the compaction overhead,
+// is freed by the host-triggered snapshot.
+func TestHostLimit_AdmitsAgainAfterSnapshot(t *testing.T) {
+	h := newLogMemoryHost(t, 64*1024, nil)
+	const shardID = 75
+	startLimitedShard(t, h, shardID, 0)
+	if err := proposeUntilRefused(t, h, shardID); !errors.Is(err, ErrSystemBusy) {
+		t.Fatalf("refusal = %v, want ErrSystemBusy", err)
+	}
+	proposeUntilAdmitted(t, h, shardID, []byte("x"))
+}
+
+// TestShardLimit_AdmitsAgainAfterOversizedEntry checks that one entry of
+// twice the shard limit behind many small ones does not keep the shard
+// refusing: the kept suffix is bounded by bytes, not by entry count.
+func TestShardLimit_AdmitsAgainAfterOversizedEntry(t *testing.T) {
+	h := newLogMemoryHost(t, 0, nil)
+	const shardID = 76
+	const limit = 64 * 1024
+	startLimitedShard(t, h, shardID, limit)
+	small := make([]byte, 64)
+	for i := range 100 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := h.SyncPropose(ctx, shardID, small)
+		cancel()
+		if err != nil {
+			t.Fatalf("small proposal %d: %v", i, err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, err := h.SyncPropose(ctx, shardID, make([]byte, 2*limit))
+	cancel()
+	if err != nil {
+		t.Fatalf("oversized proposal: %v", err)
+	}
+	proposeUntilAdmitted(t, h, shardID, small)
 }
 
 // lines returns the buffer's log lines. lockedBuffer is declared in
