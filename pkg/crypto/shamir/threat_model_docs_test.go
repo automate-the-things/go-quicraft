@@ -93,7 +93,9 @@ func threatModelItem(doc, prefix string) (string, error) {
 				for next < len(rest) && strings.TrimSpace(rest[next]) == "" {
 					next++
 				}
-				if next == len(rest) || !(strings.HasPrefix(rest[next], "  ") || strings.HasPrefix(rest[next], "\t")) {
+				indented := next < len(rest) &&
+					(strings.HasPrefix(rest[next], "  ") || strings.HasPrefix(rest[next], "\t"))
+				if !indented {
 					break item
 				}
 				i = next
