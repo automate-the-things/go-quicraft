@@ -159,9 +159,11 @@ func (b *peerProofBindings) forRole(dialer bool) (own, peer []byte) {
 }
 
 // writePeerProofFrame writes one peer-proof frame carrying proof, in one
-// write, at the current frame version. An empty proof or one longer than
+// write, at the previous frame version of win: the version every member of
+// the window, and every build one version on either side of it, reads (see
+// WireWindow.sendVersions). An empty proof or one longer than
 // MaxPeerProofSize is refused and nothing is written.
-func writePeerProofFrame(w io.Writer, proof []byte) error {
+func writePeerProofFrame(w io.Writer, win WireWindow, proof []byte) error {
 	if len(proof) == 0 {
 		return fmt.Errorf("%w: the proof to send is empty", errPeerProofMissing)
 	}
@@ -171,7 +173,7 @@ func writePeerProofFrame(w io.Writer, proof []byte) error {
 	buf := make([]byte, FrameHeaderSize+1+len(proof))
 	buf[0] = MagicByte0
 	buf[1] = MagicByte1
-	buf[2] = WireVersion
+	buf[2] = win.FramePrevious
 	buf[3] = byte(FlagPeerProof)
 	binary.BigEndian.PutUint32(buf[4:FrameHeaderSize], uint32(1+len(proof)))
 	buf[FrameHeaderSize] = PeerProofVersion
@@ -239,11 +241,16 @@ var errPeerProofNoChain = errors.New("transport: no verified peer certificate ch
 // value, opens the connection's first stream, writes its proof frame, reads
 // the acceptor's and has v check it with the acceptor value. ctx bounds
 // every wait, hook calls included. A non-nil error is a
-// *PeerVerificationError; the caller closes conn with QUICErrPeerProof and
-// hands out no stream on it.
+// *PeerVerificationError, or errPeerProofConnLost when the connection itself
+// ended during the exchange (peerProofConnLost); either way the caller hands
+// out no stream on conn.
 func verifyPeerOutbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w WireWindow) error {
 	fail := func(reason PeerVerificationReason, err error) error {
-		return &PeerVerificationError{Remote: conn.RemoteAddr().String(), Inbound: false, Reason: peerProofReason(ctx, reason, err), Err: err}
+		reason = peerProofReason(ctx, reason, err)
+		if lost := peerProofConnLost(conn, reason, err); lost != nil {
+			return lost
+		}
+		return &PeerVerificationError{Remote: conn.RemoteAddr().String(), Inbound: false, Reason: reason, Err: err}
 	}
 	state := conn.ConnectionState().TLS
 	bindings, chain, err := peerProofInputs(state)
@@ -266,7 +273,7 @@ func verifyPeerOutbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w 
 		return fail(PeerVerificationNoProof, fmt.Errorf("open the proof stream: %w", err))
 	}
 	defer boundPeerProofStream(ctx, stream)()
-	if err := writePeerProofFrame(stream, proof); err != nil {
+	if err := writePeerProofFrame(stream, w, proof); err != nil {
 		reason := PeerVerificationNoProof
 		if errors.Is(err, errPeerProofMissing) || errors.Is(err, errPeerProofTooLarge) {
 			reason = PeerVerificationProveFailed
@@ -298,11 +305,16 @@ func verifyPeerOutbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w 
 // has v check it with the dialer value, and only then proves over the
 // acceptor value and writes its own proof frame, so a refused peer costs no
 // proof. ctx bounds every wait, hook calls included. A non-nil error is a
-// *PeerVerificationError; the caller closes conn with QUICErrPeerProof and
-// reads no other stream of it.
+// *PeerVerificationError, or errPeerProofConnLost when the connection itself
+// ended during the exchange (peerProofConnLost); either way the caller reads
+// no other stream of conn.
 func verifyPeerInbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w WireWindow) error {
 	fail := func(reason PeerVerificationReason, err error) error {
-		return &PeerVerificationError{Remote: conn.RemoteAddr().String(), Inbound: true, Reason: peerProofReason(ctx, reason, err), Err: err}
+		reason = peerProofReason(ctx, reason, err)
+		if lost := peerProofConnLost(conn, reason, err); lost != nil {
+			return lost
+		}
+		return &PeerVerificationError{Remote: conn.RemoteAddr().String(), Inbound: true, Reason: reason, Err: err}
 	}
 	select {
 	case <-conn.HandshakeComplete():
@@ -343,7 +355,7 @@ func verifyPeerInbound(ctx context.Context, conn *quic.Conn, v PeerVerifier, w W
 	if err := peerProofLate(ctx, "prove"); err != nil {
 		return fail(PeerVerificationTimedOut, err)
 	}
-	if err := writePeerProofFrame(stream, proof); err != nil {
+	if err := writePeerProofFrame(stream, w, proof); err != nil {
 		reason := PeerVerificationNoProof
 		if errors.Is(err, errPeerProofMissing) || errors.Is(err, errPeerProofTooLarge) {
 			reason = PeerVerificationProveFailed
@@ -384,7 +396,7 @@ func peerProofReason(ctx context.Context, step PeerVerificationReason, err error
 		return PeerVerificationUnknownVersion
 	case errors.As(err, &appErr) && appErr.Remote && appErr.ErrorCode == QUICErrPeerProof:
 		return PeerVerificationRefusedByPeer
-	case ctx.Err() != nil:
+	case peerExchangeEnded(ctx) != nil:
 		return PeerVerificationTimedOut
 	}
 	return step
@@ -395,10 +407,89 @@ func peerProofReason(ctx context.Context, step PeerVerificationReason, err error
 // can return success after ctx is done, and neither success may stand. step
 // names what finished late.
 func peerProofLate(ctx context.Context, step string) error {
-	if err := ctx.Err(); err != nil {
+	if err := peerExchangeEnded(ctx); err != nil {
 		return fmt.Errorf("%s finished after the deadline: %w", step, err)
 	}
 	return nil
+}
+
+
+// peerExchangeEnded returns why the exchange ctx bounds has ended, or nil
+// while it still runs. A deadline can pass before its timer cancels ctx, so
+// the deadline is compared with the clock as well as ctx.Err read.
+func peerExchangeEnded(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// errPeerProofConnLost ends an exchange whose connection went away under it:
+// the peer closed it, the network was lost, or this host is stopping. The
+// connection is not admitted, but the peer is not refused: it is not counted
+// in PeerRefusals, not logged as a protocol violation and not reported to
+// OnPeerVerificationFailed.
+var errPeerProofConnLost = errors.New("transport: the connection ended during the peer verification exchange")
+
+// peerProofLostGrace bounds the wait for a connection whose stream already
+// failed with the connection's close to report that close in its own
+// context.
+const peerProofLostGrace = 100 * time.Millisecond
+
+// peerProofConnLost returns errPeerProofConnLost, wrapping the connection's
+// own error, when the step that failed with err (reason, refined) failed
+// because conn itself ended, or nil when the failure stands as a refusal.
+// Only a failure to receive the proof, or to finish in time, can be a lost
+// connection: a proof that arrived and was refused, a malformed or foreign
+// frame, and a failure of this side's own hook stay refusals. The decision is
+// made by conn.Context's cause, never by an error's text, and a close by the
+// peer carrying QUICErrPeerProof is the peer refusing this host, which stays
+// a refusal too.
+func peerProofConnLost(conn *quic.Conn, reason PeerVerificationReason, err error) error {
+	if reason != PeerVerificationNoProof && reason != PeerVerificationTimedOut {
+		return nil
+	}
+	var frameErr *FrameVersionError
+	if errors.Is(err, ErrInvalidMagic) || errors.As(err, &frameErr) {
+		return nil
+	}
+	ended := conn.Context().Done()
+	select {
+	case <-ended:
+	default:
+		if !isQUICConnClose(err) {
+			return nil
+		}
+		// The stream reports the connection's close; its context may
+		// follow a moment later.
+		wait := time.NewTimer(peerProofLostGrace)
+		defer wait.Stop()
+		select {
+		case <-ended:
+		case <-wait.C:
+			return nil
+		}
+	}
+	cause := context.Cause(conn.Context())
+	var appErr *quic.ApplicationError
+	if errors.As(cause, &appErr) && appErr.Remote && appErr.ErrorCode == QUICErrPeerProof {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", errPeerProofConnLost, cause)
+}
+
+// isQUICConnClose reports whether err carries the close of a QUIC
+// connection, by either side, for any reason: isConnectionClosed's cases, a
+// stateless reset and the close of the QUIC transport under it.
+func isQUICConnClose(err error) bool {
+	if isConnectionClosed(err) {
+		return true
+	}
+	_, reset := errors.AsType[*quic.StatelessResetError](err)
+	return reset || errors.Is(err, quic.ErrTransportClosed)
 }
 
 // callPeerHook runs one hook call and waits for it no longer than ctx: a
@@ -456,13 +547,21 @@ func boundPeerVerifier(v PeerVerifier, n int) PeerVerifier {
 	return &boundedPeerVerifier{v: v, slots: make(chan struct{}, n)}
 }
 
-// acquire takes a slot, or fails once ctx is done.
+// acquire takes a slot, or fails once the exchange ctx bounds has ended
+// (peerExchangeEnded), before or after the slot is taken.
 func (b *boundedPeerVerifier) acquire(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
+	if err := peerExchangeEnded(ctx); err != nil {
 		return fmt.Errorf("%w: %w", errPeerHookBusy, err)
 	}
 	select {
 	case b.slots <- struct{}{}:
+		// The select may take the slot when ctx is done as well, and a
+		// deadline can pass before its timer cancels ctx: an exchange that
+		// has ended gives the slot back and never reaches the hook.
+		if err := peerExchangeEnded(ctx); err != nil {
+			b.release()
+			return fmt.Errorf("%w: %w", errPeerHookBusy, err)
+		}
 		return nil
 	case <-ctx.Done():
 		return fmt.Errorf("%w: %w", errPeerHookBusy, ctx.Err())

@@ -279,7 +279,7 @@ func TestPeerProof_ReturnedToItsMakerRefused(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		return writePeerProofFrame(s, proof)
+		return writePeerProofFrame(s, DefaultWireWindow(), proof)
 	}
 	dErr, aErr := runExchange(t, 10*time.Second, hooked(d, true), echo)
 	if aErr != nil {
@@ -300,7 +300,7 @@ func TestPeerProof_ReplayedFromAnotherConnectionRefused(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if err := writePeerProofFrame(s, captured); err != nil {
+		if err := writePeerProofFrame(s, DefaultWireWindow(), captured); err != nil {
 			return err
 		}
 		<-conn.Context().Done()
