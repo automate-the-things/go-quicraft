@@ -46,7 +46,7 @@ func TestEngineSizing_SnapshotPoolWorkers(t *testing.T) {
 			cfg := newTestHostConfig()
 			cfg.NumWorkers = tc.workers
 			e := NewEngine(cfg, newTestLogDB(), newTestSender(), nil, nil, nil)
-			if got := int(e.snapshots.workers); got != tc.want {
+			if got := e.snapshots.workers; got != tc.want {
 				t.Fatalf("NumWorkers %d: snapshot workers = %d, want %d", tc.workers, got, tc.want)
 			}
 		})
