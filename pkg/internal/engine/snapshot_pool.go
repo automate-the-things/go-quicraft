@@ -4342,22 +4342,32 @@ func publishSnapshotExport(exportPath, dataTmp, metaTmp, syncRoot string) (err e
 // removal or fsync that fails is warned and left: the export itself has
 // succeeded, and the next successful export sweeps again.
 func sweepExportOrphans(exportPath string) {
+	// List exportPath literally and match each entry's base name: exportPath
+	// is any absolute directory the caller names, and joined into a glob its
+	// own '*', '?', '[' or '\\' would be read as pattern syntax, so the sweep
+	// could miss this directory's leftovers and remove a sibling's.
+	entries, err := os.ReadDir(exportPath)
+	if err != nil {
+		slog.Warn("snapshot export: failed to list the export directory for a crashed export's leftovers",
+			"path", exportPath,
+			"error", err,
+		)
+		return
+	}
 	removed := false
-	for _, pattern := range []string{exportBackupPattern, exportTempPattern} {
-		matches, err := filepath.Glob(filepath.Join(exportPath, pattern))
-		if err != nil {
-			continue // only ErrBadPattern, and both patterns are constants
+	for _, entry := range entries {
+		if !isExportOrphanName(entry.Name()) {
+			continue
 		}
-		for _, orphan := range matches {
-			if rmErr := os.RemoveAll(orphan); rmErr != nil {
-				slog.Warn("snapshot export: failed to remove a crashed export's leftover",
-					"path", orphan,
-					"error", rmErr,
-				)
-				continue
-			}
-			removed = true
+		orphan := filepath.Join(exportPath, entry.Name())
+		if rmErr := os.RemoveAll(orphan); rmErr != nil {
+			slog.Warn("snapshot export: failed to remove a crashed export's leftover",
+				"path", orphan,
+				"error", rmErr,
+			)
+			continue
 		}
+		removed = true
 	}
 	if !removed {
 		return
@@ -4368,6 +4378,18 @@ func sweepExportOrphans(exportPath string) {
 			"error", err,
 		)
 	}
+}
+
+// isExportOrphanName reports whether name, a base name in an export
+// directory, is one an export stages or backs up under: exportBackupPattern
+// or exportTempPattern.
+func isExportOrphanName(name string) bool {
+	for _, pattern := range []string{exportBackupPattern, exportTempPattern} {
+		if ok, err := filepath.Match(pattern, name); err == nil && ok {
+			return true
+		}
+	}
+	return false
 }
 
 // exportBackup is a previous export's pair, moved aside while a new one is

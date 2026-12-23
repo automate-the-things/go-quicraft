@@ -803,6 +803,15 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 			return
 		}
 
+		// The final expected chunk arrived and passed validation: report
+		// the reception now (integration builds only), before its
+		// rate-limit sleep and before the handler, either of which can run
+		// past a rejoin. The leak check judges this report;
+		// SnapshotDelivered below counts recoveries.
+		if uint64(len(chunks)) == hdr.ChunkCount {
+			netFaultSnapshotReception(hdr.From, hdr.ReplicaID, nfStream)
+		}
+
 		// Apply rate limiting: sleep proportional to chunk size, capped so a
 		// pathologically small configured rate cannot sleep for days while
 		// holding the concurrency semaphore and memory budget.

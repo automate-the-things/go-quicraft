@@ -21,6 +21,8 @@
 package netfault
 
 import (
+	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -405,6 +407,99 @@ func decideN(n int) []Action {
 	return as
 }
 
+// TestCutDroppedCountsPerEdge checks that CutDropped counts a partition's
+// drops on the edge they happened on, ignores random loss, and survives Heal.
+func TestCutDroppedCountsPerEdge(t *testing.T) {
+	reset(t)
+	base12, base21, base13 := CutDropped(1, 2), CutDropped(2, 1), CutDropped(1, 3)
+	SetLinkFaults(1, 3, LinkFaults{Loss: 1})
+	if a := Decide(1, 1, 3); !a.Drop {
+		t.Fatalf("a link with loss 1 delivered: %+v", a)
+	}
+	BlockLink(1, 2)
+	Decide(1, 1, 2)
+	Decide(1, 1, 2)
+	Decide(1, 2, 1) // the reverse edge is not blocked
+	Heal()
+	if got := CutDropped(1, 2) - base12; got != 2 {
+		t.Fatalf("CutDropped(1, 2) rose by %d, want 2", got)
+	}
+	if got := CutDropped(2, 1) - base21; got != 0 {
+		t.Fatalf("CutDropped(2, 1) rose by %d on an open edge, want 0", got)
+	}
+	if got := CutDropped(1, 3) - base13; got != 0 {
+		t.Fatalf("CutDropped(1, 3) rose by %d for random loss, want 0", got)
+	}
+}
+
+// TestCutChangesWaitForOutstandingDecisions holds a decision open, as a send
+// that saw a blocked edge and has not yet counted its drop would, and checks
+// that lifting the cut (HealLink, Rejoin) and installing the next one wait for
+// it: an earlier cut's drop cannot land after the next cut's baseline.
+func TestCutChangesWaitForOutstandingDecisions(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cut, lift func()
+	}{
+		{"HealLink", func() { BlockLink(1, 2) }, func() { HealLink(1, 2) }},
+		{"Rejoin", func() { Isolate(2) }, func() { Rejoin(2) }},
+		{"BlockLink", func() {}, func() { BlockLink(1, 2) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reset(t)
+			tc.cut()
+			decideMu.RLock() // a decision under the current cut, still open
+			done := make(chan struct{})
+			go func() {
+				tc.lift()
+				close(done)
+			}()
+			select {
+			case <-done:
+				decideMu.RUnlock()
+				t.Fatalf("%s returned while a decision made under the earlier state was outstanding", tc.name)
+			case <-time.After(50 * time.Millisecond):
+			}
+			decideMu.RUnlock()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s never returned once the outstanding decision completed", tc.name)
+			}
+		})
+	}
+}
+
+// TestReceptionBindsToDecidingPlan checks that a message is judged only by the
+// plan that numbered it: messages decided before a SetSeed, registered after
+// it and received behind the new run's first message count no inversion, and
+// neither does a message decided under a plan that was then cleared and
+// reinstalled, received behind the new plan's message.
+func TestReceptionBindsToDecidingPlan(t *testing.T) {
+	reset(t)
+	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond})
+	old := decideN(3)
+	SetSeed(9)
+	fresh := Decide(1, 1, 2) // position 1 of the new run
+	sent(fresh)
+	received(fresh)
+	sent(old[2], old[0], old[1])
+	received(old[2], old[0], old[1])
+	if got := Inversions(1, 2); got != 0 {
+		t.Fatalf("Inversions(1, 2) = %d after messages decided before a reseed were registered and received, want 0", got)
+	}
+	stale := Decide(1, 1, 2)
+	SetLinkFaults(1, 2, LinkFaults{})
+	SetLinkFaults(1, 2, LinkFaults{Delay: time.Millisecond})
+	sent(stale)
+	next := decideN(3)[2] // sent after stale's position in its own run
+	sent(next)
+	received(next, stale)
+	if got := Inversions(1, 2); got != 0 {
+		t.Fatalf("Inversions(1, 2) = %d after a message of a cleared plan was received behind the new plan's, want 0", got)
+	}
+}
+
 // TestReceivedCountsFirstDeliveryOfDistinctMessages pins the receiver-side
 // reorder count: only the first reception of a message counts, so a late
 // duplicate of an earlier message is not an inversion; a reception the
@@ -682,7 +777,7 @@ func TestSnapshotStreamsCountPerReplica(t *testing.T) {
 // delivered; a delivery from a stream opened after the mark does.
 func TestSnapshotRecoveryNeedsAStreamOpenedAfterTheMark(t *testing.T) {
 	reset(t)
-	old := SnapshotStarted(1, 3)
+	old, _ := SnapshotStarted(1, 3)
 	mark := SnapshotMark()
 	if old == 0 || mark < old {
 		t.Fatalf("SnapshotStarted gave stream %d and SnapshotMark %d, want a non-zero stream at or below the mark", old, mark)
@@ -691,14 +786,14 @@ func TestSnapshotRecoveryNeedsAStreamOpenedAfterTheMark(t *testing.T) {
 	if SnapshotDeliveredAfter(3, mark) {
 		t.Fatal("a delivery from a stream opened before the mark satisfied the check")
 	}
-	attempt := SnapshotStarted(2, 3)
+	attempt, _ := SnapshotStarted(2, 3)
 	if attempt <= mark {
 		t.Fatalf("a stream started after the mark got identity %d, want above the mark %d", attempt, mark)
 	}
 	if SnapshotDeliveredAfter(3, mark) {
 		t.Fatal("a stream opened after the mark satisfied the check without delivering")
 	}
-	other := SnapshotStarted(1, 4)
+	other, _ := SnapshotStarted(1, 4)
 	SnapshotDelivered(1, 4, other)
 	if SnapshotDeliveredAfter(3, mark) {
 		t.Fatal("a delivery to another replica satisfied the check for replica 3")
@@ -706,6 +801,267 @@ func TestSnapshotRecoveryNeedsAStreamOpenedAfterTheMark(t *testing.T) {
 	SnapshotDelivered(2, 3, attempt)
 	if !SnapshotDeliveredAfter(3, mark) {
 		t.Fatal("a delivery from a stream opened after the mark did not satisfy the check")
+	}
+}
+
+// TestSnapshotStartRefusedOnACutLink checks that a stream whose link is cut
+// does not start: it takes no identity and is not counted, so a mark taken once
+// the cut is in place excludes it. A stream on a link the cut spares starts.
+func TestSnapshotStartRefusedOnACutLink(t *testing.T) {
+	reset(t)
+	Isolate(3)
+	mark, before := SnapshotMark(), SnapshotStreams(3)
+	if id, ok := SnapshotStarted(1, 3); ok || id != 0 {
+		t.Fatalf("SnapshotStarted(1, 3) with 3 isolated = (%d, %v), want (0, false)", id, ok)
+	}
+	if SnapshotMark() != mark || SnapshotStreams(3) != before {
+		t.Fatal("a refused stream took an identity or was counted")
+	}
+	if id, ok := SnapshotStarted(1, 2); !ok || id <= mark {
+		t.Fatalf("SnapshotStarted(1, 2) on a spared link = (%d, %v), want an identity above %d", id, ok, mark)
+	}
+}
+
+// TestSnapshotLeaksSplitsFinishedFromInProgress checks the record a cut
+// window is judged by: a stream whose final chunk was written before the cut
+// and that is received during it is no leak; a stream whose final chunk the
+// cut refused, and one whose final write failed, never finished, so their
+// receptions during the cut are leaks. A reception during the cut counts
+// even when its handler returns, and its delivery is reported, after the
+// rejoin. Receptions before the cut or after the rejoin, deliveries without a
+// reception, and unnamed streams are never judged.
+func TestSnapshotLeaksSplitsFinishedFromInProgress(t *testing.T) {
+	reset(t)
+	written := func() error { return nil }
+	finalWrite := func(stream uint64, write func() error) (bool, error) {
+		return SnapshotChunkWrite(1, 3, stream, true, write)
+	}
+	early, _ := SnapshotStarted(1, 3)
+	if ok, err := finalWrite(early, written); !ok || err != nil {
+		t.Fatalf("the final chunk on an uncut link = (%v, %v), want written", ok, err)
+	}
+	SnapshotReceived(1, 3, early) // before the cut: never judged
+	done, _ := SnapshotStarted(1, 3)
+	failed, _ := SnapshotStarted(1, 3)
+	open, _ := SnapshotStarted(1, 3)
+	if ok, err := finalWrite(done, written); !ok || err != nil {
+		t.Fatalf("the final chunk on an uncut link = (%v, %v), want written", ok, err)
+	}
+	broken := errors.New("write failed")
+	if ok, err := finalWrite(failed, func() error { return broken }); !ok || !errors.Is(err, broken) {
+		t.Fatalf("a failing final write = (%v, %v), want cleared with its error", ok, err)
+	}
+	SnapshotReceived(1, 3, 0)  // an unnamed stream: ignored
+	SnapshotDelivered(1, 3, 0) // ignored
+	cut := IsolateMark(3)
+	ran := false
+	if ok, err := finalWrite(open, func() error { ran = true; return nil }); ok || err != nil || ran {
+		t.Fatalf("the final chunk to an isolated replica = (%v, %v), write run %v; want refused unwritten", ok, err, ran)
+	}
+	SnapshotReceived(1, 3, done)
+	SnapshotReceived(1, 3, failed)
+	SnapshotReceived(1, 3, open)
+	SnapshotDelivered(1, 3, early) // a delivery is not a reception: never judged
+	rejoin := RejoinMark(3)
+	if rejoin <= cut {
+		t.Fatalf("RejoinMark = %d, not above the cut's %d", rejoin, cut)
+	}
+	SnapshotDelivered(1, 3, open) // its handler returned after the rejoin
+	after, _ := SnapshotStarted(1, 3)
+	SnapshotReceived(1, 3, after) // past the window: never judged
+	if in := SnapshotReceptions(3, cut, rejoin); !slices.Equal(in, []uint64{done, failed, open}) {
+		t.Fatalf("SnapshotReceptions = %v, want the three streams received during the cut", in)
+	}
+	want := []uint64{failed, open}
+	if leaks := SnapshotLeaks(3, cut, rejoin); !slices.Equal(leaks, want) {
+		t.Fatalf("SnapshotLeaks = %v, want %v: the stream finished before the cut is no leak; the one whose final write failed, and the one the cut refused, are", leaks, want)
+	}
+	SnapshotFinished(open) // a stream is recorded finished once
+	if leaks := SnapshotLeaks(3, cut, rejoin); !slices.Equal(leaks, want) {
+		t.Fatalf("SnapshotLeaks = %v after a late finish, want %v", leaks, want)
+	}
+}
+
+// TestSnapshotFinalWriteOrderedAgainstCut holds the write of a stream's final
+// chunk open and checks that a cut cannot go in until the write has returned
+// and the stream is recorded finished: no cut falls between a completed final
+// write and its finish, so the stream, received during the cut, is no leak.
+// The write of a chunk before the final one holds no cut back.
+func TestSnapshotFinalWriteOrderedAgainstCut(t *testing.T) {
+	reset(t)
+	stream, _ := SnapshotStarted(1, 3)
+	for _, final := range []bool{false, true} {
+		writing := make(chan struct{})
+		release := make(chan struct{})
+		wrote := make(chan bool, 1)
+		go func() {
+			ok, _ := SnapshotChunkWrite(1, 3, stream, final, func() error {
+				close(writing)
+				<-release
+				return nil
+			})
+			wrote <- ok
+		}()
+		<-writing
+		marked := make(chan uint64, 1)
+		go func() { marked <- IsolateMark(3) }()
+		var cut uint64
+		select {
+		case <-marked:
+			if final {
+				close(release)
+				t.Fatal("a cut went in while the final chunk was being written")
+			}
+		case <-time.After(100 * time.Millisecond):
+			if !final {
+				close(release)
+				t.Fatal("a cut waited on the write of a chunk before the final one")
+			}
+		}
+		close(release)
+		if ok := <-wrote; !ok {
+			t.Fatalf("final=%v: a chunk that cleared the check reported refused", final)
+		}
+		if final {
+			cut = <-marked
+			SnapshotReceived(1, 3, stream)
+			rejoin := RejoinMark(3)
+			if leaks := SnapshotLeaks(3, cut, rejoin); len(leaks) != 0 {
+				t.Fatalf("SnapshotLeaks = %v for a stream whose final write completed before the cut", leaks)
+			}
+			if in := SnapshotReceptions(3, cut, rejoin); !slices.Equal(in, []uint64{stream}) {
+				t.Fatalf("SnapshotReceptions = %v, want the stream received during the cut", in)
+			}
+		}
+		Rejoin(3)
+	}
+}
+
+// TestSnapshotFinalWriteDoesNotHoldUpDecide stalls the final write of a
+// snapshot stream, puts a cut change in line behind it, and checks that
+// ordinary messages are still decided on every link while the cut waits: the
+// final write is ordered against cut changes without blocking Decide. The cut
+// still goes in only after the stream's finish.
+func TestSnapshotFinalWriteDoesNotHoldUpDecide(t *testing.T) {
+	reset(t)
+	stream, _ := SnapshotStarted(1, 3)
+	writing := make(chan struct{})
+	release := make(chan struct{})
+	wrote := make(chan bool, 1)
+	go func() {
+		ok, _ := SnapshotChunkWrite(1, 3, stream, true, func() error {
+			close(writing)
+			<-release
+			return nil
+		})
+		wrote <- ok
+	}()
+	<-writing
+	marked := make(chan uint64, 1)
+	go func() { marked <- IsolateMark(3) }()
+	select {
+	case <-marked:
+		close(release)
+		t.Fatal("a cut went in while the final chunk was being written")
+	case <-time.After(100 * time.Millisecond):
+	}
+	// The cut is waiting on the final write. Messages on a link the cut
+	// does not touch, and on the link the snapshot uses, are still decided.
+	for _, l := range []link{{from: 1, to: 2}, {from: 2, to: 1}, {from: 1, to: 3}} {
+		decided := make(chan Action, 1)
+		go func() { decided <- Decide(1, l.from, l.to) }()
+		select {
+		case a := <-decided:
+			if a.Drop {
+				close(release)
+				t.Fatalf("Decide(%d->%d) dropped a message before the cut went in", l.from, l.to)
+			}
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatalf("Decide(%d->%d) blocked behind a cut waiting on a final snapshot write", l.from, l.to)
+		}
+	}
+	close(release)
+	if ok := <-wrote; !ok {
+		t.Fatal("the final chunk that cleared the check reported refused")
+	}
+	cut := <-marked
+	streamsMu.Lock()
+	fin, ok := finished[stream]
+	streamsMu.Unlock()
+	if !ok || fin >= cut {
+		t.Fatalf("finish numbered %d (recorded %v), want before the cut's mark %d", fin, ok, cut)
+	}
+	if a := Decide(1, 1, 3); !a.Drop {
+		t.Fatal("Decide(1->3) after the cut went in did not drop")
+	}
+}
+
+// TestSnapshotReceptionOrderedAgainstRejoin checks that a reception report
+// and a partition change are one order: a rejoin cannot be published while a
+// reception is being numbered, so every reception falls on one side of the
+// rejoin's mark and a leak check bounded by it covers the whole window up to
+// the rejoin.
+func TestSnapshotReceptionOrderedAgainstRejoin(t *testing.T) {
+	reset(t)
+	cut := IsolateMark(3)
+	// Stand in for a reception being numbered: SnapshotReceived holds
+	// snapMu shared while it does.
+	snapMu.RLock()
+	marked := make(chan uint64, 1)
+	go func() { marked <- RejoinMark(3) }()
+	select {
+	case <-marked:
+		snapMu.RUnlock()
+		t.Fatal("the rejoin was published while a reception was being numbered")
+	case <-time.After(100 * time.Millisecond):
+	}
+	seq := snapSeq.Add(1)
+	snapMu.RUnlock()
+	rejoin := <-marked
+	if seq <= cut || seq >= rejoin {
+		t.Fatalf("a reception numbered %d during the cut fell outside (%d, %d)", seq, cut, rejoin)
+	}
+}
+
+// TestCutWaitsForAStartingSnapshotStream holds a stream start mid-step and
+// checks that a cut cannot be published until it finishes: the start's check
+// and its identity are one step against cut changes, so a mark taken after the
+// cut returns covers every stream that started without seeing it.
+func TestCutWaitsForAStartingSnapshotStream(t *testing.T) {
+	reset(t)
+	// Stand in for a cut being published: every cut change holds snapMu
+	// exclusively while it does.
+	snapMu.Lock()
+	type result struct {
+		id uint64
+		ok bool
+	}
+	done := make(chan result, 1)
+	go func() {
+		id, ok := SnapshotStarted(1, 3)
+		done <- result{id, ok}
+	}()
+	select {
+	case r := <-done:
+		snapMu.Unlock()
+		t.Fatalf("SnapshotStarted returned %+v while a cut was being published", r)
+	case <-time.After(50 * time.Millisecond):
+	}
+	// The cut lands before the start can proceed, so the start must see it.
+	cur.Store(&state{
+		blocked:  make(map[link]struct{}),
+		isolated: map[uint64]struct{}{3: {}},
+		links:    make(map[link]*linkPlan),
+	})
+	snapMu.Unlock()
+	select {
+	case r := <-done:
+		if r.ok || r.id != 0 {
+			t.Fatalf("SnapshotStarted after the cut landed = %+v, want refused", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SnapshotStarted did not return after the cut was published")
 	}
 }
 
