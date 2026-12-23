@@ -449,10 +449,13 @@ func TestSnapshotResend_ExtraProbeUnansweredSendsSnapshot(t *testing.T) {
 		t.Fatalf("snapshots sent %v, want [%d]", sent, last)
 	}
 	drop := false
+	extraAt, extraWait := 0, 0
 	ticks := 3*snapshotAckWaitMultiplier*ld.electionTimeout + 2*ld.electionTimeout
-	for range ticks {
+	for tick := range ticks {
 		tickLeader(ld)
-		drop = drop || rm.snapshotProbeExtra
+		if !drop && rm.snapshotProbeExtra {
+			drop, extraAt, extraWait = true, tick, rm.snapshotProbeWait
+		}
 		for range 100 {
 			lm := slices.Clone(ld.drainMessages())
 			fm := slices.Clone(f.r.drainMessages())
@@ -470,6 +473,10 @@ func TestSnapshotResend_ExtraProbeUnansweredSendsSnapshot(t *testing.T) {
 					if m.Snapshot.Index != last {
 						t.Fatalf("snapshot at %d sent again, want %d", m.Snapshot.Index, last)
 					}
+					if want := snapshotAckWaitMultiplier * ld.electionTimeout; extraWait != want || tick-extraAt != want {
+						t.Fatalf("snapshot sent %d ticks after the extra probe (countdown %d), want %d",
+							tick-extraAt, extraWait, want)
+					}
 					return
 				}
 				_ = f.Handle(m)
@@ -485,6 +492,47 @@ func TestSnapshotResend_ExtraProbeUnansweredSendsSnapshot(t *testing.T) {
 		}
 	}
 	t.Fatalf("follower remote %s: the snapshot was never sent again (extra probe sent: %v)", rm, drop)
+}
+
+
+// TestSnapshotResend_ExtraProbeCarryingEntriesRecordsThem: the extra probe
+// after an empty probe acknowledged at its index can carry entries the first
+// did not. Its own last entry is recorded when it is sent, so the delayed
+// acknowledgement at the index the first probe checked does not answer it,
+// and the countdown it re-armed keeps running.
+func TestSnapshotResend_ExtraProbeCarryingEntriesRecordsThem(t *testing.T) {
+	const wait, snap = 4, 10
+	rm := newRemote(1, 8)
+	rm.becomeSnapshot(snap, 1)
+	rm.becomeProbe()
+	rm.armSnapshotProbe(wait, snap, true)
+	rm.noteSnapshotProbeAck(snap)
+	for range wait - 1 {
+		rm.tickSnapshotProbe()
+	}
+	if !rm.tickSnapshotProbe() || !rm.extraSnapshotProbe() {
+		t.Fatalf("remote %s: no extra probe at the end of the countdown", rm)
+	}
+	// The extra probe is sent with the entries proposed meanwhile.
+	rm.armSnapshotProbe(wait, snap+2, false)
+	if rm.snapshotProbeTicks != wait || !rm.snapshotProbeExtra {
+		t.Fatalf("remote %s: sending the extra probe changed its countdown (ticks %d, extra %v)",
+			rm, rm.snapshotProbeTicks, rm.snapshotProbeExtra)
+	}
+	if rm.answersSnapshotProbe(snap) {
+		t.Fatalf("acknowledgement at %d answers an extra probe carrying entries to %d", snap, snap+2)
+	}
+	if rm.answersSnapshotProbe(snap + 1) {
+		t.Fatalf("acknowledgement at %d answers an extra probe carrying entries to %d", snap+1, snap+2)
+	}
+	if !rm.answersSnapshotProbe(snap + 2) {
+		t.Fatalf("acknowledgement at %d does not answer the extra probe", snap+2)
+	}
+	// A later probe leaves the extra probe's record alone.
+	rm.armSnapshotProbe(wait, snap+5, false)
+	if !rm.answersSnapshotProbe(snap + 2) {
+		t.Fatal("a later probe replaced the extra probe's record")
+	}
 }
 
 // TestSnapshotRetrySurvivesLeadershipRegained pins how a leadership change
