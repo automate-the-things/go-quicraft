@@ -10236,8 +10236,9 @@ func (h *Host) checkImportAdvancesSnapshot(shardID, replicaID, index uint64) err
 // snapshot does not. Two replicas restarted from one list can each elect
 // under it while holding different logs, and entries past the snapshot are
 // entries, and votes, the new configuration never agreed on. Both have the
-// same remedy, which the error names: remove the replica's data and import
-// under a new replica ID.
+// same remedy, which the error names: import under a new replica ID on a host
+// holding no data for the shard, and keep every surviving replica's data until
+// the restored data has been checked.
 func (h *Host) checkImportMemberList(shardID, replicaID, index uint64, iopts importOptions) error {
 	if !iopts.membershipSet {
 		return nil

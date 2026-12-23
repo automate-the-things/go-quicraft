@@ -299,8 +299,9 @@ list can each elect under it while holding different logs, and a replica whose
 log runs past the snapshot keeps entries, and votes, the new configuration never
 agreed on. `ImportSnapshot` refuses both before it writes anything, with
 `*ImportMembershipUnsafeError` (matching `ErrImportMembershipUnsafe`), whose
-remedy is the procedure below: remove the replica's data and import under a new
-replica ID.
+remedy is the procedure below: import under a new replica ID, on a host holding
+no data for the shard. Keep every surviving replica's data until the restored
+data has been checked: its log may hold the last copy of a committed write.
 
 **Exactly one host restores.** The library sees one host at a time and cannot
 tell that a second host is restoring the same shard, so this rule is the
