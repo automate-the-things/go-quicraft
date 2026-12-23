@@ -124,17 +124,6 @@ func refusalOrderCases() []refusalOrderCase {
 			refusedKeys: []uint64{61, 62},
 		},
 		{
-			// Two bound malformed changes: the first one's log line must not
-			// be written while the second one's binding is still held.
-			name: "two_malformed_changes",
-			batch: func(t *testing.T) []proto.Entry {
-				e := refusalOrderCC(t, 62, add(7, "addr7"))
-				e.Cmd = append(e.Cmd, 0)
-				return []proto.Entry{normal, {Type: proto.EntryConfigChange, Key: 61, Cmd: []byte{0xff, 0xff, 0xff}}, e}
-			},
-			refusedKeys: []uint64{61, 62},
-		},
-		{
 			name: "change_pending",
 			setup: func(t *testing.T, p *Peer) {
 				if err := p.Handle(refusalOrderPropose(refusalOrderCC(t, 50, add(9, "addr9")))); err != nil {

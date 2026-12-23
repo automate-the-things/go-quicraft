@@ -28,7 +28,6 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/invariant"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/server"
-	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -765,7 +764,8 @@ func newRaft(cfg config.Config, logdb LogReader) (*raft, error) {
 }
 
 // checkPersistedBounds refuses recovered state whose term or log position
-// lies at or above proto.MaxTerm / proto.MaxLogIndex. See newRaft.
+// lies at or above persistedCeiling (math.MaxUint64 - 8), not the admission
+// bounds proto.MaxTerm / proto.MaxLogIndex. See newRaft.
 func checkPersistedBounds(logdb LogReader) error {
 	ss := logdb.Snapshot()
 	if ss.Index >= persistedCeiling {
@@ -1866,8 +1866,9 @@ func tickLeader(r *raft) {
 //
 // This is O(1). Scanning the whole unapplied range instead, from becomeLeader on
 // the step worker, does not scale: on a restart processed starts at the
-// snapshot index and Config.SnapshotEntries has no default, so a default
-// deployment never compacts and the range is the ENTIRE log — 200k unapplied
+// snapshot index and the range is every entry since the last snapshot, up to
+// Config.SnapshotEntries (100000 by default) and the ENTIRE log on a
+// deployment that disables snapshots — 200k unapplied
 // 1KB entries would mean ~200MB read synchronously before the first heartbeat
 // could go out, so the election that had just been won would time out again.
 // The bound is maintained incrementally by the log itself
@@ -3331,7 +3332,10 @@ func (r *raft) handleAppend(msg proto.Message) error {
 		}
 	}
 
-	lastIdx, ok, truncated, err := r.appendAfter(msg)
+	// The previous entry's term is looked up once: the append and, when it
+	// is rejected, the hint below are decided on this one result.
+	prevTerm, prevErr := r.log.term(msg.LogIndex)
+	lastIdx, ok, truncated, err := r.appendAfter(msg, prevTerm, prevErr)
 	if err != nil {
 		// The previous entry's term, or a term conflict detection
 		// needed, could not be read, or the batch is gapped. Drop the
@@ -3383,7 +3387,8 @@ func (r *raft) handleAppend(msg proto.Message) error {
 			// Term mismatch at msg.LogIndex. Include the conflicting
 			// term and the first index of that term for term-based
 			// backtracking.
-			conflictTerm, termErr := r.log.term(msg.LogIndex)
+			// The term read before the append, not a second lookup.
+			conflictTerm, termErr := prevTerm, prevErr
 			if termErr != nil {
 				// Entry compacted or unavailable; fall back to
 				// index-based hint.
@@ -3409,9 +3414,10 @@ func (r *raft) handleAppend(msg proto.Message) error {
 	return nil
 }
 
-// appendAfter runs the follower side of an append: tryAppend, except when the
-// previous entry is the follower's committed entry and only its term cannot
-// be read.
+// appendAfter runs the follower side of an append: tryAppend on prevTerm and
+// terr, the result of handleAppend's one lookup of the previous entry's term,
+// except when the previous entry is the follower's committed entry and only
+// its term cannot be read.
 //
 // That entry is known to match. It is committed, so every leader of a later
 // term holds it (Leader Completeness, Raft section 5.4.3), and the leader of
@@ -3434,8 +3440,9 @@ func (r *raft) handleAppend(msg proto.Message) error {
 //
 // The argument needs the entry to be there: only its term may be unknown.
 // The append goes on only when the lookup error is ErrTermUnreadable, which
-// says exactly that, and is not also one of the errors that say the entry is
-// missing (logdb.ErrLogGapDetected, logdb.ErrUnavailable) or compacted. Every
+// says exactly that, and carries no other cause (onlyTermUnreadable): not one
+// of the errors that say the entry is missing (logdb.ErrLogGapDetected,
+// logdb.ErrUnavailable) or compacted, and no other error joined to it. Every
 // other error, a store's corruption error, a closed store and any error this
 // code does not know, is refused: it is returned as it is, nothing is
 // appended and handleAppend drops the message unanswered. An unknown error
@@ -3443,9 +3450,10 @@ func (r *raft) handleAppend(msg proto.Message) error {
 // or sends a snapshot, while appending above an entry that is missing would
 // leave a hole under entries the follower acknowledged.
 //
-// The committed entry's term is looked up once, and its result, a term or an
-// error, decides the path; the tryAppend checks then run on that result
-// (raftLog.appendAt) without a second lookup. Everything else keeps
+// The previous entry's term is looked up once, by handleAppend, and its
+// result, a term or an error, decides the path; the tryAppend checks then run
+// on that result (raftLog.appendAt) without a second lookup, and a rejection
+// builds its hint from it too. Everything else keeps
 // tryAppend's handling: a term read at the committed index (matching or
 // not), an unreadable term above it (dropped unanswered), a compacted one.
 // Entries above the committed index are checked as tryAppend checks them,
@@ -3454,14 +3462,10 @@ func (r *raft) handleAppend(msg proto.Message) error {
 // either, or holds another term, the append is dropped unanswered: replacing
 // a tail needs the conflict handling of tryAppend, which a later append that
 // reaches it gets.
-func (r *raft) appendAfter(msg proto.Message) (lastIdx uint64, ok bool, truncated bool, err error) {
+func (r *raft) appendAfter(msg proto.Message, prevTerm uint64, terr error) (lastIdx uint64, ok bool, truncated bool, err error) {
 	c := r.log.committed
-	if msg.LogIndex != c || c > r.log.lastIndex() {
-		return r.log.tryAppend(msg.LogIndex, msg.LogTerm, msg.Entries)
-	}
-	prevTerm, terr := r.log.term(c)
-	if !onlyTermUnreadable(terr) {
-		return r.log.appendAt(c, msg.LogTerm, prevTerm, terr, msg.Entries)
+	if msg.LogIndex != c || c > r.log.lastIndex() || !onlyTermUnreadable(terr) {
+		return r.log.appendAt(msg.LogIndex, msg.LogTerm, prevTerm, terr, msg.Entries)
 	}
 	ents := msg.Entries
 	for i := range ents {
@@ -3499,20 +3503,31 @@ func (r *raft) appendAfter(msg proto.Message) (lastIdx uint64, ok bool, truncate
 }
 
 // onlyTermUnreadable reports whether a term lookup failed only because the
-// entry's term cannot be read, the entry itself being held: the error is
-// ErrTermUnreadable and none of the errors that say the entry is missing or
-// compacted. It is an allow list, so an error it does not name, a new one
-// included, is refused (see appendAfter).
+// entry's term cannot be read, the entry itself being held: every error the
+// chain ends in, following each wrapped error and each error of a joined one,
+// is ErrTermUnreadable itself. It is an allow list, so an error that carries
+// any other cause as well, one that says the entry is missing or compacted,
+// an unknown one or a new one, is refused (see appendAfter).
 func onlyTermUnreadable(err error) bool {
-	if err == nil || !errors.Is(err, ErrTermUnreadable) {
+	switch u := err.(type) {
+	case nil:
 		return false
-	}
-	for _, missing := range []error{logdb.ErrLogGapDetected, logdb.ErrUnavailable, logdb.ErrCompacted} {
-		if errors.Is(err, missing) {
+	case interface{ Unwrap() []error }:
+		errs := u.Unwrap()
+		if len(errs) == 0 {
 			return false
 		}
+		for _, e := range errs {
+			if !onlyTermUnreadable(e) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return onlyTermUnreadable(u.Unwrap())
+	default:
+		return err == ErrTermUnreadable
 	}
-	return true
 }
 
 // declineRemote handles a rejected AppendEntries response using the
@@ -3576,13 +3591,13 @@ func (r *raft) declineRemote(rm *remote, rejectedIndex, hintIndex, hintTerm uint
 		//
 		// Unclamped, a buggy or malicious follower replies with
 		// Hint: 1<<62 and drives next past the end of the leader's log.
-		// sendAppend's term() lookup then fails forever, and it falls through
-		// to sendSnapshot — which, on a shard that has never compacted,
-		// returns without touching rm.state or rm.next. No message is ever
-		// sent to that peer again, so no rejection can arrive to backtrack it:
-		// the replica removes itself from replication permanently while the
-		// leader still reports it healthy. remote.declineFrom already applies
-		// the identical clamp; this branch was the one that did not.
+		// sendAppend's term() lookup then fails, and it falls through to
+		// sendSnapshot, which on a shard that has never compacted has no
+		// snapshot to send and only resets the peer to probe at match+1
+		// (becomeProbe): the peer recovers, at the cost of a probe round
+		// and a warning per such reply. With the clamp, next stays at or
+		// below the rejected index, which the leader can read. remote.declineFrom
+		// applies the identical clamp.
 		rm.next = min(hintIndex, rejectedIndex)
 	}
 

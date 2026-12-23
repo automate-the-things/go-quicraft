@@ -124,12 +124,12 @@ type streamKey struct {
 
 // sendQueue is a per-target async send queue with a priority heartbeat
 // channel (hbCh). closed is set only under sendQueuesMu (write), by
-// retirement or the idle prune. A producer checks it and sends under the read
+// retirement, the idle prune or the worker's close (closeSendQueue). A producer checks it and sends under the read
 // lock, so a message enters exactly one queue (see tryEnqueue).
 type sendQueue struct {
 	ch     chan proto.Message
 	hbCh   chan proto.Message // high-priority heartbeat channel
-	closed atomic.Bool        // set under sendQueuesMu (write) by retirement or idle prune
+	closed atomic.Bool        // set under sendQueuesMu (write) by retirement, idle prune or close
 	// bytes is the size of the data messages ch holds, counted only while
 	// the transport has a send queue byte limit (sendQueueByteLimit).
 	// Heartbeats (hbCh) are not counted.
@@ -1842,10 +1842,20 @@ func (t *QUICTransport) tookQueued(sq *sendQueue, msg proto.Message) {
 	}
 }
 
-// closeSendQueue is the end of sq's worker for good: it releases the
-// netfault copies sq holds and, when queues are bounded by bytes, drops
-// the data messages sq still holds and gives back their bytes.
+// closeSendQueue is the end of sq's worker for good. It marks sq closed
+// under sendQueuesMu (write) before anything else, as retirement and the
+// idle prune do: a producer checks closed and offers under the read lock
+// (tryEnqueue), so after this point no message enters sq, and a producer
+// that still holds sq takes a fresh queue or, on a stopped transport, is
+// refused. It then releases the netfault copies sq holds and, when queues
+// are bounded by bytes, drops the data messages sq still holds and gives
+// back their bytes, so the count ends at zero. The caller must not hold
+// sendQueuesMu: the worker's stop path, its terminal exit after a panic
+// and the supervisor's stopped callback call it without the lock.
 func (t *QUICTransport) closeSendQueue(sq *sendQueue) {
+	t.sendQueuesMu.Lock()
+	sq.closed.Store(true)
+	t.sendQueuesMu.Unlock()
 	t.netFaultDropQueue(sq)
 	if t.sendQueueByteLimit() == 0 {
 		return
