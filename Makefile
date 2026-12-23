@@ -661,6 +661,24 @@ define fuzz-pkg
 	done
 endef
 
+# fuzz-list and fuzz-one: one package's fuzz targets, and one target alone,
+# for a caller that runs each target by itself, so that a target which stops
+# keeps the rest of its package from running no less (the consensus nightly).
+#   make -s fuzz-list FUZZ_PKG=./pkg/internal/raft
+#   make fuzz-one FUZZ_PKG=./pkg/internal/raft FUZZ_TARGET=FuzzX FUZZ_TIME=360s
+.PHONY: fuzz-list
+fuzz-list:
+	@set -u; $(FUZZ_SH); \
+	if [ -z "$(FUZZ_PKG)" ]; then echo "fuzz-list: FUZZ_PKG is required" >&2; exit 2; fi; \
+	fuzz_targets "$(FUZZ_PKG)"
+
+.PHONY: fuzz-one
+fuzz-one:
+	@set -u; $(FUZZ_SH); \
+	if [ -z "$(FUZZ_PKG)" ] || [ -z "$(FUZZ_TARGET)" ]; then echo "fuzz-one: FUZZ_PKG and FUZZ_TARGET are required" >&2; exit 2; fi; \
+	echo "==> $(FUZZ_PKG) $(FUZZ_TARGET)"; \
+	fuzz_run "$(FUZZ_PKG)" "$(FUZZ_TARGET)" -fuzztime=$(FUZZ_TIME)
+
 .PHONY: fuzz-proto
 fuzz-proto:
 	$(call fuzz-pkg,./pkg/proto)

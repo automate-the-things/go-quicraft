@@ -9,3 +9,9 @@
   `CLUSTERPROOF_TIMEOUT` (default 600s, as before).
   `TestConsensusNightly_Lengths` in `test/buildgates` pins both lengths,
   counting the fuzz targets on disk, and each job's time limit over them.
+- ci: the nightly fuzzes each target alone (new `make fuzz-list` and
+  `make fuzz-one`), so a target that stops skips no other, and fails when a
+  target ran less than its `FUZZ_TIME`. Both clusterproof replay commands
+  name the night's `CLUSTERPROOF_TIMEOUT`. The length gate reads the
+  effective command arguments and where the clusterproof seed comes from,
+  and runs the fuzz step against a stubbed `make`.
