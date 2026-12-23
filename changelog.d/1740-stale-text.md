@@ -23,4 +23,6 @@
   to remove the refused replica's data. The runbook says what to do when an
   import is interrupted.
 - The listener documentation says that a dispatched callback must not call
-  `Host.Close`, which waits for the goroutine the callback runs on (#1740).
+  `Host.Close`, which waits for the goroutine the callback runs on, nor wait
+  for a later notification, as `Host.ExecuteOnLeader` does while no leader is
+  known (#1740).

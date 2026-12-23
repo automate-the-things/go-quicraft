@@ -79,8 +79,10 @@ var newSizedProtectedMemory = enclave.NewMemorySized
 // the call.
 //
 // Both constructors take ownership of value and wipe it on every path,
-// including a budget refusal, so callers keep one ownership contract whichever
-// is chosen.
+// including a budget refusal, except one: a value this process cannot write is
+// refused with [enclave.ErrSourceReadOnly] and left as it was. The exception is
+// the same for both, so callers keep one ownership contract whichever is
+// chosen.
 func lockValue(a enclave.Allocator, value []byte) (enclave.ByteAccess, error) {
 	if a == nil {
 		return newProtectedMemory(value)
@@ -456,6 +458,12 @@ type ProtectedShare struct {
 //     value has ALREADY BEEN WIPED — the locked-memory constructor wipes its
 //     source before reporting a refusal. Do NOT retry with the same buffer; it
 //     is zeroes. This is why the two are different types.
+//   - [enclave.ErrSourceReadOnly], returned as itself, means value is memory
+//     this process cannot write, such as a frozen enclave's view inside its
+//     WithBytes. go-enclave refuses it before allocating anything, because it
+//     cannot wipe it, so the value is LEFT AS IT WAS and its material is still
+//     resident: the caller still owns it and must release it. Pass a writable
+//     copy instead.
 //
 // The value must be syntactically valid standard base64 and no longer than the
 // encoding of a MaxSecretBytes payload; both are checked BEFORE any locked
@@ -478,7 +486,8 @@ func NewProtectedShare(index, threshold, total int, value []byte) (*ProtectedSha
 // value would exceed a's budget it returns a *ProtectedMemoryError matching
 // [enclave.ErrBudgetExhausted] under errors.Is — decided before any locked
 // memory is requested, and, as for every *ProtectedMemoryError, with value
-// ALREADY WIPED. The refusal fails this call alone; shares built earlier, from
+// ALREADY WIPED. A read-only value is refused with [enclave.ErrSourceReadOnly]
+// and left as it was, exactly as NewProtectedShare does. The refusal fails this call alone; shares built earlier, from
 // a or anywhere else, are untouched.
 //
 // A nil a is refused with [enclave.ErrNilAllocator] before value is touched,
@@ -538,6 +547,11 @@ func newProtectedShare(a enclave.Allocator, index, threshold, total int, value [
 	// kernel can decline, a budget can be exhausted, and this constructor runs on
 	// operator-supplied JSON at a recovery ceremony.
 	held, err := lockValue(a, value)
+	if errors.Is(err, enclave.ErrSourceReadOnly) {
+		// Refused before anything was wiped: value is left as it was, so it
+		// is NOT a ProtectedMemoryError. See the contract above.
+		return nil, err
+	}
 	if err != nil {
 		// NOT a ValidationError: value is wiped by now. See the contract above.
 		return nil, &ProtectedMemoryError{Op: "locking share value", Err: err}

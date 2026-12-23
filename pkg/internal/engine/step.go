@@ -801,6 +801,27 @@ func (w *stepWorker) filterSnapshots(shardID uint64, node *Node, msgs []proto.Me
 	return filtered
 }
 
+// dropForwardedProposals removes Propose messages forwarded by other
+// replicas. Called only while a recovery owns the state machine: local
+// proposals stay queued then, and a forwarded one is not stepped either;
+// the forwarding caller's request ends at its deadline. Every other
+// message is kept, so replication, votes and snapshots keep flowing.
+func dropForwardedProposals(shardID uint64, msgs []proto.Message) []proto.Message {
+	kept := msgs[:0]
+	for i := range msgs {
+		if msgs[i].Type == proto.Propose && !msgs[i].Origin.IsLocal() {
+			slog.Debug("dropping forwarded proposal while recovering",
+				"shard_id", shardID,
+				"from", msgs[i].From,
+				"entries", len(msgs[i].Entries),
+			)
+			continue
+		}
+		kept = append(kept, msgs[i])
+	}
+	return kept
+}
+
 // drainAndHandleInbox drains transport messages (Replicate, Heartbeat,
 // ReadIndex, etc.) from inboxQ and handles them individually through
 // the Raft peer.
@@ -815,6 +836,7 @@ func (w *stepWorker) drainAndHandleInbox(shardID uint64, node *Node, recovering 
 	w.inboxBuf = node.DrainInbox(w.inboxBuf)
 	if recovering {
 		w.inboxBuf = w.filterSnapshots(shardID, node, w.inboxBuf)
+		w.inboxBuf = dropForwardedProposals(shardID, w.inboxBuf)
 	}
 	// Cleared explicitly after the loop, never by a defer: a deferred clear
 	// would run during a panic's unwind, before the recovery that reads it.
@@ -842,7 +864,17 @@ func (w *stepWorker) drainAndHandleInbox(shardID uint64, node *Node, recovering 
 		if localInstall {
 			node.signalInstallVerdict(msg.Snapshot.Index, installVerdictFor(node, msg.Snapshot.Index, w.inboxCommittedBefore, err))
 		}
-		if err != nil {
+		switch {
+		case errors.Is(err, raft.ErrLogMemoryFull):
+			// A full leader refusing a forwarded proposal is load, not a
+			// fault: it is logged at Debug, and the forwarding replica is
+			// told by a RateLimit report.
+			slog.Debug("forwarded proposal refused: log memory full",
+				"shard_id", shardID,
+				"replica_id", node.ReplicaID(),
+				"msg_from", w.inboxBuf[i].From,
+			)
+		case err != nil:
 			slog.Warn("peer.Handle failed",
 				"shard_id", shardID,
 				"replica_id", node.ReplicaID(),
@@ -850,7 +882,7 @@ func (w *stepWorker) drainAndHandleInbox(shardID uint64, node *Node, recovering 
 				"msg_from", w.inboxBuf[i].From,
 				"error", err,
 			)
-		} else if !handleStart.IsZero() {
+		case !handleStart.IsZero():
 			slog.Debug("message processed",
 				"type", proto.MessageTypeName(w.inboxBuf[i].Type),
 				"from", w.inboxBuf[i].From,
@@ -1556,6 +1588,9 @@ func (w *stepWorker) processCommitPendingInbox(shardID uint64, node *Node) {
 	// inbox. The buffer is re-injected into the inbox when commitPending
 	// clears and the normal processReady path runs.
 	w.inboxBuf = w.filterSnapshots(shardID, node, w.inboxBuf)
+	if node.IsRecovering() {
+		w.inboxBuf = dropForwardedProposals(shardID, w.inboxBuf)
+	}
 	if len(w.inboxBuf) == 0 && len(w.readKeyBuf) == 0 && len(w.commitProposeBuf) == 0 {
 		return
 	}

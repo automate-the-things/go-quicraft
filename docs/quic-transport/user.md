@@ -189,7 +189,10 @@ Two things people get wrong:
   `MaxIncomingConnections`.
 - **Raising `UDPRecvBufSize` above the kernel maximum silently clamps.** On
   Linux, check `net.core.rmem_max` and `net.core.wmem_max`; a refused
-  `setsockopt` is logged at WARN and the OS default is used.
+  `setsockopt` is logged at WARN and the OS default is used. The default
+  buffers are 7 MiB (7340032 bytes) each. Set both ceilings at least that high:
+  `sudo sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032`. To keep
+  them after a reboot, put the two settings in a file in `/etc/sysctl.d/`.
 
 Leave `Enable0RTT` off. 0-RTT data is replayable, the transport never sends
 early data, and it refuses message frames and snapshots that arrive over it,
@@ -211,10 +214,13 @@ The transport's internals are not exported. You see it through the
 - **`IncMessagesDropped` with `identity_mismatch`** is the outbound side: the
   peer at a replica's address does not present that replica's identity.
 - **`OnConnectionFailed`** fires for every failed dial, TLS refusals included.
-- **`OnPeerVerificationFailed`** fires for every peer the peer-verification
-  hook refused, in either direction; see the next task.
+- **`OnPeerVerificationFailed`** (not in 1.0.0-rc.2) fires for every peer the
+  peer-verification hook refused, in either direction; see the next task.
 
 ## Task: verify every peer with a hook
+
+**Not in 1.0.0-rc.2.** Builds of `main` after it have this hook; 1.0.0-rc.2
+has no `WithPeerVerifier`, so the code below does not compile against it.
 
 A host can require, on top of mTLS, that every peer proves something about
 the connection it is on: for example a post-quantum signature from the host's
@@ -306,9 +312,12 @@ go-quicraft is a library, so the build tag and the environment belong to your
 binary:
 
 ```bash
-go build -tags fips -o your-service ./cmd/your-service
-GOFIPS140=latest GODEBUG=fips140=only ./your-service
+GOFIPS140=latest go build -tags fips -o your-service ./cmd/your-service
+GODEBUG=fips140=only ./your-service
 ```
+
+`GOFIPS140` is read by `go build`, not by the running program.
+`go version -m your-service` shows the value the binary was built with.
 
 ```go
 cfg.TransportConfig.RevocationConfig = &config.RevocationConfig{
@@ -339,8 +348,8 @@ depth, and you want it anyway:
    environment or stored metadata can reach them. Untagged, they are present
    and refused at runtime (`ErrKDFNotFIPSApproved`). Absence beats refusal,
    and this is the only combination the project's gate tests.
-3. **`GODEBUG=fips140=only`** with `GOFIPS140=latest`. `on` loads the module
-   but still permits non-approved algorithms, so it proves less than it looks.
+3. **`GODEBUG=fips140=only`** in a binary built with `GOFIPS140`. `on` loads the
+   module but still permits non-approved algorithms, so it proves less than it looks.
 4. **Revocation `Mode: "crl"`.** This is the one that is easy to miss, because
    the default (`any`) reaches OCSP whenever a responder URL is configured.
 

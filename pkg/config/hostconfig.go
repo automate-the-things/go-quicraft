@@ -121,13 +121,13 @@ type MetricsConfig struct {
 	// It defaults to false because the cost is far higher than the count of
 	// shard-labelled metric NAMES suggests: a Prometheus histogram child is
 	// one series per bucket plus _sum and _count, so a shard's handful of
-	// latency histograms expand into dozens of series. Measured (see
-	// TestPrometheusMetrics_AggregatedModeSeriesBudget), each active shard
-	// costs 113 series with PerShardMetrics on and 6 with it off. At the
-	// 10,000-shard scale this library is designed for that is 1.13M active
-	// series from a single host versus 60k — enough to destabilise a shared
-	// Prometheus, a failure that lands on every other tenant of that
-	// Prometheus and not only on the operator who enabled it.
+	// latency histograms expand into dozens of series. Counted (see
+	// TestPrometheusMetrics_AggregatedModeSeriesBudget), a started shard
+	// costs 116 series with PerShardMetrics on and 2 with it off, plus one
+	// series per drop reason the shard has seen. At the 10,000-shard scale
+	// this library is designed for that is 1.16M active series from a single
+	// host versus 20k — enough to destabilise a shared Prometheus, a failure
+	// that lands on every other tenant of that Prometheus and not only on the operator who enabled it.
 	//
 	// Disabling it never costs an alert. The signals worth paging on keep
 	// their shard_id in BOTH modes: elections (leader change), dropped
@@ -149,7 +149,11 @@ type MetricsConfig struct {
 // dedicated dispatcher goroutine that holds no engine lock, so a listener may
 // call any Host API from them except Close, including the synchronous
 // StopShard. Close waits for the dispatcher, so a listener that calls it waits
-// for itself. They are
+// for itself. So does a listener that waits for a later notification, which
+// the same goroutine must deliver: Host.ExecuteOnLeader called from
+// OnLeaderUpdated with LeaderID 0 waits for the next OnLeaderUpdated, and
+// returns only when its context ends or the shard or host stops. Move work
+// that waits for a later notification to another goroutine. They are
 // delivered FIFO by that one goroutine and are therefore ordered per shard.
 // The queue is bounded and never blocks the producer: a refused leader change
 // or readiness is re-published on the next tick, and any other refused
@@ -306,13 +310,16 @@ type SnapshotInfo struct {
 	Index     uint64
 	From      uint64
 	// Err is the cause of an OnSnapshotRejected event when one is known: the
-	// snapshot pool's refusal (*SnapshotDuplicateError,
-	// *SnapshotPoolBusyError), an abandonment (ErrStopped, a save's
-	// *SnapshotSavePanicError), the error or panic that rejected a recovery
-	// before the state machine restore began, or the error behind an inbound
-	// transfer the receiver rejected. It is nil for every other event, and for
-	// a rejection without an underlying error (an incomplete transfer, a
-	// shutdown or policy refusal).
+	// snapshot pool's refusal (the shard already has a snapshot in flight, or
+	// the pool is busy), an abandonment because the node stopped, a save's
+	// panic (quicraft.SnapshotSavePanicError, matched with errors.As), the
+	// error or panic that rejected a recovery before the state machine
+	// restore began, or the error behind an inbound transfer the receiver
+	// rejected. The pool's refusals and the stop are internal values that no
+	// exported error matches (quicraft.ErrStopped does not), so read them as
+	// opaque causes. It is nil for every other event, and for a rejection
+	// without an underlying error (an incomplete transfer, a shutdown or
+	// policy refusal).
 	Err error
 }
 
@@ -486,8 +493,11 @@ type HostConfig struct {
 	// MaxRetainedEpochs is the maximum number of old encryption key
 	// epochs to retain after rotation. Epochs older than
 	// currentEpoch - MaxRetainedEpochs are purged from memory.
-	// Zero means retain all epochs (no automatic purging).
-	// Default: 0 (no purging for backward compatibility).
+	// An epoch that retained data still needs is never purged.
+	// Zero means a rotation purges nothing. Whatever the value, saving a
+	// snapshot purges the epochs that no retained log record or snapshot
+	// needs.
+	// Default: 0.
 	MaxRetainedEpochs uint64
 
 	// LogConfig controls structured logging format and verbosity.

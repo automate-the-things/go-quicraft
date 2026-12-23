@@ -173,7 +173,9 @@ type PrometheusMetricsCollector struct {
 	snapshotsRejectedVec *prometheus.CounterVec
 	messagesDroppedVec   *prometheus.CounterVec
 
-	// Security drop counters (alertable, low-frequency).
+	// Security drop counters (alertable, low-frequency). Like the transport
+	// drop counters they honor the tombstone and are deleted by
+	// UnregisterShard.
 	unauthorizedMessagesVec  *prometheus.CounterVec
 	unauthorizedSnapshotsVec *prometheus.CounterVec
 }
@@ -642,6 +644,15 @@ func (c *PrometheusMetricsCollector) UnregisterShard(shardID uint64) {
 	// set at a time. They keep shard_id in both modes.
 	c.snapshotsRejectedVec.DeletePartialMatch(prometheus.Labels{"shard_id": sid})
 	c.messagesDroppedVec.DeletePartialMatch(prometheus.Labels{"shard_id": sid})
+
+	// The security counters and the per-message counters carry shard_id as
+	// well (the per-message ones also a peer and a type), so they go with the
+	// shard too; a security alert for a stopped shard is answered by the log
+	// line the caller writes, not by a series that outlives it.
+	c.unauthorizedMessagesVec.DeletePartialMatch(prometheus.Labels{"shard_id": sid})
+	c.unauthorizedSnapshotsVec.DeletePartialMatch(prometheus.Labels{"shard_id": sid})
+	c.messagesSentVec.DeletePartialMatch(prometheus.Labels{"shard_id": sid})
+	c.messagesReceivedVec.DeletePartialMatch(prometheus.Labels{"shard_id": sid})
 }
 
 // getShard returns the pre-bound metrics for shardID, or nil if not registered.
@@ -843,7 +854,7 @@ func (c *PrometheusMetricsCollector) ObserveSendLatency(d time.Duration) {
 func (c *PrometheusMetricsCollector) IncMessagesSent(shardID, to uint64, msgType uint64) {
 	c.messagesSentTotal.Inc()
 
-	if c.EnablePerMessageMetrics {
+	if c.EnablePerMessageMetrics && c.fallbackAllowed(shardID) {
 		c.messagesSentVec.WithLabelValues(
 			strconv.FormatUint(shardID, 10),
 			strconv.FormatUint(to, 10),
@@ -859,7 +870,7 @@ func (c *PrometheusMetricsCollector) IncMessagesSent(shardID, to uint64, msgType
 func (c *PrometheusMetricsCollector) IncMessagesReceived(shardID, from uint64, msgType uint64) {
 	c.messagesReceivedTotal.Inc()
 
-	if c.EnablePerMessageMetrics {
+	if c.EnablePerMessageMetrics && c.fallbackAllowed(shardID) {
 		c.messagesReceivedVec.WithLabelValues(
 			strconv.FormatUint(shardID, 10),
 			strconv.FormatUint(from, 10),
@@ -928,6 +939,9 @@ func (c *PrometheusMetricsCollector) IncMessagesDropped(shardID, _ uint64, reaso
 // for the opposite reason: it is a closed set the handler chooses, never a
 // value the sender supplies.
 func (c *PrometheusMetricsCollector) IncUnauthorizedMessageDropped(shardID, _ uint64, reason string) {
+	if !c.fallbackAllowed(shardID) {
+		return
+	}
 	c.unauthorizedMessagesVec.WithLabelValues(strconv.FormatUint(shardID, 10), reason).Inc()
 }
 
@@ -935,6 +949,9 @@ func (c *PrometheusMetricsCollector) IncUnauthorizedMessageDropped(shardID, _ ui
 // failing authorization or TLS identity binding. The from replica id is
 // intentionally NOT used as a metric label (see IncUnauthorizedMessageDropped).
 func (c *PrometheusMetricsCollector) IncUnauthorizedSnapshotDropped(shardID, _ uint64) {
+	if !c.fallbackAllowed(shardID) {
+		return
+	}
 	c.unauthorizedSnapshotsVec.WithLabelValues(strconv.FormatUint(shardID, 10)).Inc()
 }
 

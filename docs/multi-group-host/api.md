@@ -1075,7 +1075,7 @@ once.
 | `*LeaderHandlerError` | The handler ran and failed, panicked, or returned a reply over the payload limit. Carries the leader, the term and the error text. |
 | `ErrLeaderHandlerNotRegistered` | The leader has no handler for the shard. |
 | `ErrBusy` | The leader is already executing 1024 remote requests. Nothing ran. |
-| `*EntryTooLargeError` | The request exceeds the shard's proposal payload limit. |
+| `*EntryTooLargeError` | The request exceeds the shard's proposal payload limit on this replica or on the leader. Nothing ran. 1.0.0-rc.2 checks only this replica's limit. |
 | `ErrStopped` | The shard or the host stopped while the request waited. |
 | `ErrShardFailed` | This replica's failure latch tripped (an apply or persistence failure). Permanent until the shard is reloaded. |
 | `ErrShardPaused`, `ErrBarrierSealed` | The shard is paused, or its barrier sealed, on this replica or on the leader. Nothing ran. |
@@ -2097,7 +2097,7 @@ Each type below implements `error`; those with an `Err` field implement
 | `InvalidMemberError` | `ShardID`, `ReplicaID`, `Address`, `Reason` | A member or identity failed validation; see `StartShard`. Matches `ErrInvalidMember` |
 | `NonVotingRoleInMembersError` | `ShardID`, `ReplicaID`, `Role` ("witness" or "observer") | A witness or observer named in the bootstrap members. Matches `ErrNonVotingRoleInMembers` |
 | `MaybeAppliedError` | `Err` | The request reached Raft before failing; see `MaybeApplied` |
-| `BootstrapEntryMissingError` | `Index`, `EntryType` | The log holds something other than the founding configuration at the bootstrap index. The log is damaged: restore this replica's data from backup, or wipe it and re-add the replica with `join=true`. Rebuilding membership from the `members` map would drop witnesses, observers, tombstones, identities and replicated policy |
+| `BootstrapEntryMissingError` | `Index`, `EntryType` | The log holds something other than the founding configuration at the bootstrap index. The log is damaged. Do not restore this replica's data from a backup, and do not start it again under its old replica ID, on empty storage either: it may have acknowledged entries or cast votes that it no longer holds. Remove it from the shard and add a new replica with a new replica ID and a new key ([Replace a replica whose storage is lost](user.md#replace-a-replica-whose-storage-is-lost)). If the shard has lost its majority, use the [quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum). Rebuilding membership from the `members` map would drop witnesses, observers, tombstones, identities and replicated policy |
 | `CorruptConfigEntryError` | `ShardID`, `Index`, `Kind`, `Err` | A committed configuration entry failed to decode. Surfaced through the shard's failure path, not returned from a call |
 | `ApplyError` | `ShardID`, `ReplicaID`, `Err` | A batch failed to apply: the state machine's own error, a `*DecompressError`, `ErrDecompressionBomb` or `ErrApplyGap`. Returned to the batch's proposals and delivered as `ShardFailedInfo.Err`. Does not match `ErrShardFailed` |
 | `SMPanicError` | `ShardID`, `ReplicaID`, `Value`, `Stack` | The state machine panicked during apply or snapshot recovery. `ShardFailedInfo.Err`; matches `ErrShardFailed`. An apply panic's batch proposals receive it, wrapped in `*MaybeAppliedError`, so `errors.As` reaches it and `errors.Is(err, ErrShardFailed)` holds |
@@ -2165,7 +2165,11 @@ labels on every hot-path call.
 
 `ObserveReadIndexLatency` covers the whole ReadIndex round-trip: the heartbeat
 quorum plus any wait for the state machine. A piggyback commit is one the commit
-worker detected and applied in the same cycle.
+worker detected and applied in the same cycle. `ObserveCommitLatency` covers the
+step worker's hand-off to the end of the durable local log save, not the quorum
+wait. `ObserveApplyLatency` covers the state machine's apply calls, not the wait
+in the apply queue. `ObserveCommitBatchSize` counts the shard updates in one
+commit-worker save, not log entries.
 
 `LogDBMetrics` (4 methods): `ObserveWriteLatency(d time.Duration)`,
 `ObserveFsyncLatency(d time.Duration)`, `ObserveCompactionLatency(d
@@ -2363,7 +2367,7 @@ Source: `pkg/config/hostconfig.go`.
 | `EventListener` | `*EventListener` | `nil` | event callbacks; nil costs nothing |
 | `TransportConfig` | `TransportConfig` | see below | transport tuning |
 | `KeyRotationInterval` | `time.Duration` | `0` | scheduled barrier rotation; a non-zero value must be at least 1s |
-| `MaxRetainedEpochs` | `uint64` | `0` (retain all) | old barrier epochs kept in memory |
+| `MaxRetainedEpochs` | `uint64` | `0` (no purge after a rotation) | old barrier epochs kept after a rotation; a saved snapshot purges the epochs no retained data needs whatever the value ([Purge old DEKs](../seal-barrier/user.md#purge-old-deks)) |
 | `LogConfig` | `LogConfig` | text, info | log format and level; see [Logging and other helpers](#logging-and-other-helpers) |
 
 `KeyRotationInterval` of 0 disables only scheduled rotation. Rotation at the
@@ -2403,7 +2407,7 @@ Source: `pkg/config/config.go`.
 | `SnapshotEntries` | `uint64` | `100000` | applied entries between automatic snapshots; must be greater than `CompactionOverhead`. `config.SnapshotsDisabled` turns them off |
 | `CompactionOverhead` | `uint64` | `5000` | entries kept after compaction |
 | `MaxInMemLogSize` | `uint64` | `0` (disabled) | per-shard rate limit in bytes; `config.NoLimit` sets no limit |
-| `SnapshotLogBytes` | `uint64` | half of `MaxInMemLogSize` when that is a limit, otherwise `0` (off) | bytes the log store holds for the shard at which it asks for a snapshot; checked on apply and on every tick. `config.NoLimit` is off; any other value must be below a set `MaxInMemLogSize` |
+| `SnapshotLogBytes` | `uint64` | half of `MaxInMemLogSize` when that is a limit, otherwise `0` (off) | bytes the log store holds for the shard at which it asks for a snapshot; checked on apply and on every tick. `config.NoLimit` is off; any other value must be below a set `MaxInMemLogSize`. It triggers nothing when the log store does not implement `logdb.LogMemoryReporter`; keep `SnapshotEntries` on with such a store |
 | `MaxProposalPayloadSize` | `uint64` | `8 MiB` | user-facing proposal cap; may not exceed `proto.MaxEntrySize` |
 | `MaxEntrySize` | `uint64` | `8 MiB` | entry cap checked when an entry is proposed; may not exceed `proto.MaxEntrySize`, which is what bounds decompression on apply on every replica |
 | `MaxApplyEntrySize` | `uint64` | `16711672` | entry bytes one outbound replication message carries; may not exceed `config.MaxReplicationPayloadBytes`, the most a frame can carry. Despite the name it does not bound an `SM.Update` batch, which a fixed internal 64 MiB limit governs |
@@ -2808,7 +2812,9 @@ Set only the callbacks you need; nil callbacks are not invoked. Engine events
 LogDB compaction, snapshot creation, compaction and recovery, snapshot rejection) are delivered in FIFO order on one
 dispatcher goroutine that holds no engine lock, so a handler may call any Host method
 except `Close`, including `StopShard`. `Close` waits for the dispatcher, so a handler that calls it
-waits for itself; close the host from another goroutine. The dispatcher's queue is bounded: when it is full, a leader
+waits for itself; close the host from another goroutine. A handler that waits for a later notification
+also waits for itself: `ExecuteOnLeader` called from `OnLeaderUpdated` with `LeaderID == 0` waits for the
+next `OnLeaderUpdated` until its context ends. Move such work to another goroutine. The dispatcher's queue is bounded: when it is full, a leader
 change or readiness notification is re-published on the next tick, and any
 other dispatched notification is dropped and logged at ERROR
 (`listener notification dropped`, naming the event). Other callbacks run synchronously with the operation that produced

@@ -108,7 +108,9 @@ return. Stopping a failed shard is the obvious handler to write.
 Cheaper by one channel hop, and unsafe for the reason above.
 
 The dispatcher goroutine holds no engine lock, so a listener may call any `Host`
-API except `Close`, including the synchronous `StopShard`. Notifications are FIFO on a single
+API except `Close`, including the synchronous `StopShard`. A listener must not
+wait for a later notification, as `ExecuteOnLeader` does while no leader is
+known; move such work to another goroutine. Notifications are FIFO on a single
 consumer, giving a total order and therefore a per-shard order.
 
 ## Read paths, and what each one costs

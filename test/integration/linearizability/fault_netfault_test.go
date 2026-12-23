@@ -153,13 +153,21 @@ func requireInstalled(t *testing.T) {
 	}
 }
 
+// inversionReporter is the part of a test requireInversions reports to.
+type inversionReporter interface {
+	Helper()
+	Logf(format string, args ...any)
+	Errorf(format string, args ...any)
+}
+
 // requireInversions logs, for every directed link among replicas 1..n, how
 // many messages the receiver first received after a distinct one sent later
 // on that link, judged at the receiver against each send's own identity and
-// not from the send queue, and fails the case when the jittered links
-// reordered nothing. Read it while the plans stand, so the inversions fall
-// within the fault window.
-func requireInversions(t *testing.T, n uint64) {
+// not from the send queue (inversions reads a link's count, netfault.Inversions
+// in the cases), and fails the case when the jittered links reordered nothing.
+// Read it while the plans stand, so the inversions fall within the fault
+// window: faultWorkload.stop reads it as the window ends, before the heal.
+func requireInversions(t inversionReporter, n uint64, inversions func(from, to uint64) uint64) {
 	t.Helper()
 	var total uint64
 	for from := uint64(1); from <= n; from++ {
@@ -167,7 +175,7 @@ func requireInversions(t *testing.T, n uint64) {
 			if from == to {
 				continue
 			}
-			inv := netfault.Inversions(from, to)
+			inv := inversions(from, to)
 			t.Logf("link %d->%d: %d messages first received out of send order", from, to, inv)
 			total += inv
 		}
@@ -740,8 +748,9 @@ type faultPhase struct {
 	// serving are the nodes that must complete operations within the
 	// window; nil means every node.
 	serving []int
-	// cut are the nodes the fault cut off; operations sent to them are
-	// counted as attempts, apart from the serving side.
+	// cut are the nodes the fault cut off; operations sent to them that
+	// overlap the window are counted as attempts, apart from the serving
+	// side.
 	cut []int
 	// settle, when set, marks a handoff phase (transferPhase): end is the
 	// mark taken as the new leader reported and settle the mark taken
@@ -1039,8 +1048,27 @@ func (w *faultWorkload) ackedKeys() []string {
 	return keys
 }
 
+// awaitFaultsEnd keeps the faults and the clients running until minRun less
+// faultObserveWindow has passed since the clients started, the end of the
+// fault window. With link faults, whose jitter reorders messages, it then
+// fails the case (requireInversions; inversions as there) unless a receiver
+// among replicas 1..replicas got a message out of send order at some point
+// of that whole window: it reads the counts after the wait and before stop
+// heals the faults. A case without link faults is not judged on reordering.
+func (w *faultWorkload) awaitFaultsEnd(t inversionReporter, minRun time.Duration, links linkFaultKind, replicas uint64, inversions func(from, to uint64) uint64) {
+	t.Helper()
+	if rest := minRun - faultObserveWindow - time.Since(w.start); rest > 0 {
+		sleepFor(rest)
+	}
+	if links != noLinkFaults {
+		requireInversions(t, replicas, inversions)
+	}
+}
+
 // stop keeps the faults and the clients running until minRun less
-// faultObserveWindow has passed since the clients started, then reads the
+// faultObserveWindow has passed since the clients started and, with link
+// faults, requires a reordering among replicas 1..replicas within that window
+// (awaitFaultsEnd), then reads the
 // fault counters (requireInjected; links as there), clears every fault
 // plan and partition and lets the delayed copies drain, and only then opens
 // the observation window: faultObserveWindow of a healed network, which must
@@ -1049,11 +1077,9 @@ func (w *faultWorkload) ackedKeys() []string {
 // with link faults the window of the link faults from the start of the clients
 // to the heal, holds faultWindowServed operations completed by its serving
 // side and an attempt at its cut side.
-func (w *faultWorkload) stop(minRun time.Duration, links linkFaultKind) {
+func (w *faultWorkload) stop(minRun time.Duration, links linkFaultKind, replicas uint64) {
 	w.t.Helper()
-	if rest := minRun - faultObserveWindow - time.Since(w.start); rest > 0 {
-		sleepFor(rest)
-	}
+	w.awaitFaultsEnd(w.t, minRun, links, replicas, netfault.Inversions)
 	requireInjected(w.t, links)
 	if links != noLinkFaults {
 		// The link faults stood on every link from the start of the
@@ -1120,7 +1146,8 @@ func (w *faultWorkload) stop(minRun time.Duration, links linkFaultKind) {
 // window counts, for the window of p, the operations sent to p.serving (any
 // node when nil) that were called after p.begin, completed by p.end and kept
 // in the pruned history, and apart from them the attempts sent to p.cut that
-// were called within the window, whatever their outcome. For a handoff phase
+// overlap the window (called by p.end and not returned by p.begin, so one
+// already in flight when the cut began counts), whatever their outcome. For a handoff phase
 // (p.settle set) the attempts are the operations that overlap the transfer and
 // served those called after p.end and completed by p.settle. Call it only
 // after the clients stopped.
@@ -1139,11 +1166,15 @@ func (w *faultWorkload) window(p faultPhase, kept map[int]bool) (served, attempt
 			}
 			continue
 		}
-		if op.rec.callSeq <= p.begin || op.rec.callSeq > p.end {
+		if p.cut != nil && containsNode(p.cut, op.node) {
+			// An attempt overlaps the window: one already in flight when
+			// the cut began counts as much as one called within it.
+			if op.rec.callSeq <= p.end && (op.rec.endSeq == 0 || op.rec.endSeq > p.begin) {
+				attempts++
+			}
 			continue
 		}
-		if p.cut != nil && containsNode(p.cut, op.node) {
-			attempts++
+		if op.rec.callSeq <= p.begin || op.rec.callSeq > p.end {
 			continue
 		}
 		if !op.rec.determinate || op.rec.endSeq == 0 || op.rec.endSeq > p.end || !kept[op.rec.id] {
@@ -1437,7 +1468,7 @@ func TestFaults_Partitions(t *testing.T) {
 		cluster.waitForClusterLeader(shardID, failoverTimeout)
 	}
 
-	w.stop(testDur, noLinkFaults)
+	w.stop(testDur, noLinkFaults, numNodes)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/2))
 }
 
@@ -1464,11 +1495,10 @@ func TestFaults_LossDelayReorder(t *testing.T) {
 	faultEveryLink(t, rng, numNodes, 0.10, 0.10, 3*time.Millisecond, 15*time.Millisecond)
 
 	w := startFaultWorkload(t, cluster, shardID, numClients, numKeys, recorder)
-	// The plans stay on every link until the observation window, so the
-	// inversions are read while they stand: stop clears them.
-	sleepFor(testDur - faultObserveWindow)
-	requireInversions(t, numNodes)
-	w.stop(testDur, lossyLinks)
+	// The plans stay on every link until the observation window; stop
+	// requires the jitter to have reordered what a receiver got before it
+	// clears them.
+	w.stop(testDur, lossyLinks, numNodes)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur))
 }
 
@@ -1517,7 +1547,9 @@ func TestFaults_MembershipChurn(t *testing.T) {
 	commitsPast(t, cluster, shardID, func() int { return cluster.findLeader(shardID) })
 	end()
 
-	w.stop(testDur, lossyLinks)
+	// stop requires the link jitter to have reordered what a receiver got,
+	// as in TestFaults_LossDelayReorder; numNodes+1 counts the added node.
+	w.stop(testDur, lossyLinks, numNodes+1)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur-4*time.Second))
 }
 
@@ -1556,7 +1588,9 @@ func TestFaults_SnapshotRecovery(t *testing.T) {
 	w.readBack(idx)
 	end()
 
-	w.stop(testDur, losslessLinks)
+	// stop requires the other links' jitter to have reordered what a
+	// receiver got.
+	w.stop(testDur, losslessLinks, numNodes)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/2))
 }
 
@@ -1598,7 +1632,8 @@ func TestFaults_LeadershipTransfer(t *testing.T) {
 		end()
 	}
 
-	w.stop(testDur, lossyLinks)
+	// stop requires the link jitter to have reordered what a receiver got.
+	w.stop(testDur, lossyLinks, numNodes)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/2))
 }
 
@@ -1688,10 +1723,9 @@ func TestFaults_AllAtOnce(t *testing.T) {
 	commitsPast(t, cluster, shardID, func() int { return cluster.findLeader(shardID) })
 	end()
 
-	// The link jitter must have reordered what a receiver got, as in
-	// TestFaults_LossDelayReorder; numNodes+1 counts the added node.
-	requireInversions(t, numNodes+1)
-	w.stop(testDur, lossyLinks)
+	// stop requires the link jitter to have reordered what a receiver got,
+	// as in TestFaults_LossDelayReorder; numNodes+1 counts the added node.
+	w.stop(testDur, lossyLinks, numNodes+1)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/4))
 }
 
@@ -1699,6 +1733,83 @@ func TestFaults_AllAtOnce(t *testing.T) {
 // evidence isolateUntilSnapshot waits for needs a recovery that began after
 // the mark AND installed a snapshot above the index the replica rejoined at:
 // a recovery from an older snapshot does not satisfy it.
+// TestFaults_RecoveryWindow_CountsCutAttemptInFlight checks that window counts
+// as an attempt at the cut every operation sent to a cut node that overlaps
+// the window, including one already in flight when the cut began, and none
+// that ended before the window or was called after it. It starts no cluster,
+// so NETFAULT_EVIDENCE_RUN runs it in the pull-request gate.
+func TestFaults_RecoveryWindow_CountsCutAttemptInFlight(t *testing.T) {
+	const cutNode, servingNode = 3, 1
+	op := func(node int, id int, callSeq, endSeq int64) faultOp {
+		return faultOp{node: node, rec: &opRecord{id: id, callSeq: callSeq, endSeq: endSeq, determinate: endSeq != 0}}
+	}
+	w := &faultWorkload{recorder: &opRecorder{}}
+	w.ops = []faultOp{
+		op(cutNode, 1, 5, 0),       // in flight at the cut, never returned: attempt
+		op(cutNode, 2, 5, 12),      // in flight at the cut, returned within it: attempt
+		op(cutNode, 3, 5, 8),       // returned before the cut: not an attempt
+		op(cutNode, 4, 15, 0),      // called within the window: attempt
+		op(cutNode, 5, 25, 30),     // called after the window: not an attempt
+		op(servingNode, 6, 12, 18), // served within the window
+	}
+	p := faultPhase{name: "cut", begin: 10, end: 20, serving: []int{servingNode}, cut: []int{cutNode}}
+	kept := map[int]bool{1: true, 2: true, 3: true, 4: true, 5: true, 6: true}
+	served, attempts := w.window(p, kept)
+	if served != 1 || attempts != 3 {
+		t.Errorf("window = served %d, attempts %d; want served 1, attempts 3", served, attempts)
+	}
+}
+
+// failRecorder is an inversionReporter that records a failure.
+type failRecorder struct {
+	failed bool
+	msgs   []string
+}
+
+func (r *failRecorder) Helper()             {}
+func (r *failRecorder) Logf(string, ...any) {}
+func (r *failRecorder) Errorf(f string, a ...any) {
+	r.failed = true
+	r.msgs = append(r.msgs, fmt.Sprintf(f, a...))
+}
+
+// TestFaults_Inversions_JudgedOverTheWholeFaultWindow checks that a case with
+// link faults is judged on reordering over its whole fault window: a link that
+// reorders only late in the window passes, a window with no reordering fails,
+// and a case without link faults is not judged. It starts no cluster.
+func TestFaults_Inversions_JudgedOverTheWholeFaultWindow(t *testing.T) {
+	const late = 100 * time.Millisecond
+	const replicas = 3
+	minRun := faultObserveWindow + late
+
+	w := &faultWorkload{start: time.Now()}
+	var lateReorder failRecorder
+	w.awaitFaultsEnd(&lateReorder, minRun, lossyLinks, replicas, func(from, to uint64) uint64 {
+		if from == 2 && to == 3 && time.Since(w.start) >= late {
+			return 1
+		}
+		return 0
+	})
+	if lateReorder.failed {
+		t.Errorf("a reordering late in the fault window was not counted: %v", lateReorder.msgs)
+	}
+
+	none := func(from, to uint64) uint64 { return 0 }
+	w = &faultWorkload{start: time.Now()}
+	var noReorder failRecorder
+	w.awaitFaultsEnd(&noReorder, minRun, losslessLinks, replicas, none)
+	if !noReorder.failed {
+		t.Error("a fault window with link faults and no reordering passed")
+	}
+
+	w = &faultWorkload{start: time.Now()}
+	var partitionsOnly failRecorder
+	w.awaitFaultsEnd(&partitionsOnly, minRun, noLinkFaults, replicas, none)
+	if partitionsOnly.failed {
+		t.Errorf("a case without link faults was judged on reordering: %v", partitionsOnly.msgs)
+	}
+}
+
 func TestFaults_RecoveryCounter_OldSnapshotIsNotEvidence(t *testing.T) {
 	const self, peer, serialMark = 3, 1, 10
 	var c recoveryCounter

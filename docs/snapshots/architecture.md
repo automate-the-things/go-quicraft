@@ -51,11 +51,17 @@ instead.
   consensus.
 
 Snapshots are taken automatically every `SnapshotEntries` applied entries
-(default 100000), or on request with `RequestSnapshot`.
+(default 100000), when the shard's stored log reaches `SnapshotLogBytes` (half of
+`MaxInMemLogSize` when that limit is set, otherwise off), or on request with
+`RequestSnapshot`. When the host's shards together hold half of
+`HostConfig.MaxTotalInMemLogSize`, the shard that holds the most is asked for
+one. That skips a shard that is not running, already has a snapshot in flight or
+is waiting to retry a failed one.
 
 **`SnapshotEntries` zero does not disable it.** Zero means "unset" and selects
-the default; `config.SnapshotsDisabled` turns it off. Never snapshotting also
-means never compacting the log, never reclaiming snapshot directories, never
+the default; `config.SnapshotsDisabled` turns off the entry-count trigger, and
+`SnapshotLogBytes = config.NoLimit` turns off the byte trigger. Never
+snapshotting also means never compacting the log, never reclaiming snapshot directories, never
 purging an old epoch's DEK, and never invoking the at-rest barrier.
 
 ## Rejected designs
@@ -212,7 +218,8 @@ and is refused as `*SnapshotArtifactError`.
 
 ```
  SAVE
-   apply worker: appliedIndex crosses SnapshotEntries
+   apply worker: appliedIndex crosses SnapshotEntries, or the stored log
+                 reaches SnapshotLogBytes (also checked on ticks)
         ▼ snapshot pool worker
    PrepareSnapshot (tiers 1, 2) ─▶ SM.SaveSnapshot(w)          [into a .save-* stage]
         w = [snappy ─▶] snapshot frame writer ─▶ snapshot.dat
@@ -317,8 +324,8 @@ nothing can vouch for its artifact, and there is no unverified path.
 - **No snapshot contents.** The state machine writes them; this library never
   parses them.
 - **No incremental or differential snapshots.** Each one is a full image.
-- **No scheduling beyond an applied-entry count.** No time-based cadence: a wall
-  clock would make replicas snapshot at different log positions.
+- **No scheduling beyond an applied-entry count and stored log bytes.** No
+  time-based cadence: a wall clock would make replicas snapshot at different log positions.
 - **No encryption in transit at this layer.** TLS covers it.
 - **No cross-node key sharing.** The receiver re-encrypts under its own barrier.
 - **No automatic import.** `ImportSnapshot` is an explicit, offline operation

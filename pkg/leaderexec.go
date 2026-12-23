@@ -340,7 +340,10 @@ func (h *Host) UnregisterLeaderHandler(shardID uint64) {
 //     term at most), so a handler must be idempotent across a leader change.
 //
 // It waits, within ctx, for a leader to be known and for leadership to
-// settle. When ctx ends first it returns a *LeaderUnavailableError whose
+// settle. The goroutine that runs OnLeaderUpdated and the other dispatched
+// notifications (see config.EventListener) delivers that change, so do not
+// call it from one of those callbacks; start another goroutine. When ctx ends
+// first it returns a *LeaderUnavailableError whose
 // cause is ErrNoLeader or ErrLeadershipChanged; when ctx ends while an
 // attempt is in flight to a leader the view still names, ErrTimeout or
 // ErrCanceled. A failing handler is reported as a *LeaderHandlerError, a

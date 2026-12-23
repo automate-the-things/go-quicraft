@@ -18,8 +18,8 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
   records it.
 - The check that nothing but `VERSION`, the changelog and `docs/` changed since
   the candidate (item 20). `make release` does not make it.
-- The process-crash suite, `test/durable` and the linearizability suite under
-  faults on the release tag. `release.yml` runs none of them.
+- The linearizability suite under faults on the release tag. `release.yml` does
+  not run it.
 - The seven green nights (item 6), the issue list (item 8), the benchmark
   comparison (item 16) and everything on go-qrdb's side (items 17 and 18): a
   person checks each one.
@@ -32,7 +32,7 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
 | # | What must be true | Proof | Exists |
 |---|---|---|---|
 | 1 | A replica never campaigns with an outdated membership | `make test-raft`; `TestClusterSim_FindsTwoLeadersWithoutTheConfigGate` | yes |
-| 2 | A replica that lost its log cannot cost acknowledged writes | `TestLostLog_*` in `make ci-netfault`; `TestRepair_*` in `make ci-errfs` | only `TestRepair_*` |
+| 2 | A replica that lost its log cannot cost acknowledged writes | `TestLostLog_*` in `make ci-netfault`; `TestRepair_*` in `make test` | only `TestRepair_*` |
 | 3 | Log memory is bounded by default, and a full shard recovers | `TestLogMemory_*` in `make test` and in `make ci-integration` | only the ones in `make test` |
 | 4 | The two-build upgrade test runs in CI, and so does a test for every build tag | `make ci-nextwire`, `make test-upgrade`, `TestEveryBuildTagIsRunByATarget` | yes |
 | 5 | The checker runs under live faults | `make ci-fault-linearizability` | yes |
@@ -50,7 +50,7 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
 | # | What must be true | Proof | Exists |
 |---|---|---|---|
 | 12 | The candidate is signed and tagged, and its wire and disk layouts agree with the previous candidate | `make release-candidate VERSION=<rc>` | yes |
-| 13 | Every release gate passes on the tag, the upgrade and process-crash gates included | `release.yml` | all but the process-crash gate |
+| 13 | Every release gate passes on the tag, the upgrade and process-crash gates included | `release.yml`; the process-crash gate runs `make test-clusterproof` and `test/durable` | yes |
 
 ### The recipe
 
@@ -59,8 +59,13 @@ the remote's `main`. `RELEASE_REMOTE` names the remote (default `dev`),
 `RELEASE_ALLOWED_SIGNERS` the allowed-signers file, and `CHANGELOG.md` must
 already hold a section for the version. The recipe:
 
+0. Checks the version's form, the branch, a clean tree and the local `main`
+   against the remote's `main` before any gate runs, and records that commit.
+   A failed check writes nothing.
 1. Checks the wire version and the on-disk formats against the newest published
-   tag that is not an alpha.
+   tag that is not an alpha. Both scripts run in a temporary worktree of the
+   recorded commit, never the checkout, so an uncommitted or unlanded edit to
+   a gate script cannot run.
 2. Runs the upgrade test from the previous candidate to this commit
    (`test/upgrade/previous-candidate.sh` picks it and its tag signature is
    verified). Only the tested commit can be released.
@@ -71,15 +76,17 @@ already hold a section for the version. The recipe:
    and reads them back.
 
 `make release` does the same for a final version, without step 2; the workflow's
-`upgrade` job makes that check on the tag. `make release-alpha` runs neither
-step 1 nor step 2. Separately, `release-on-push.yml` publishes an alpha from
+`upgrade` job makes that check on the tag. Step 3 makes every check of step 0
+again, because time passes while the gates run. `make release-alpha` runs none
+of steps 0, 1 and 2. Separately, `release-on-push.yml` publishes an alpha from
 each push to `main` whose CI run passed. Its tags are made by the workflow and
-are not signed.
+are not signed. Rerunning a CI run whose release is already published
+dispatches nothing and ends successfully.
 
 ### What `release.yml` does with the tag
 
 The gates are lint, security, trivy, integration, netfault, errfs, mixed wire
-versions, upgrade, FIPS, 0-RTT, fuzz, the nested modules and
+versions, upgrade, process-crash, FIPS, 0-RTT, fuzz, the nested modules and
 `contrib/dragonboat`. The build job then runs the race suite with a 91% coverage
 floor.
 
@@ -129,6 +136,10 @@ ssh-keygen -Y verify -f sbom-allowed-signers \
 The same command applies to each module's `.cdx.json` and `.cdx.json.sig`
 asset pair, and to the `toolchain.cdx.json` and `integration.cdx.json` image
 SBOMs the publish job builds, scans and signs before it pushes the images. The
+registry at times denies the first push of a new package, so each image push is
+tried up to four times, 30 seconds apart, with the tag checked again before
+every attempt. On an automatic alpha the tags of the nested modules are checked
+with the root tag, before each push and just before the release is created. The
 module paths are encoded in the asset names. On a clean
 checkout, `make integration-test-sbom` exercises SBOM generation for the
 actual modules and signature verification with a temporary test key.
@@ -150,6 +161,10 @@ and C in full. A fix is never carried on old evidence.
 
 Move go-qrdb to rc.2 before the candidate exists, so that only the last step of
 item 17 needs `<rc>`.
+
+The final candidate should already require a public go-enclave release (item 19).
+Moving to one later changes `go.mod`, and item 20 then asks for a new candidate
+and all of B and C again.
 
 ## D. Later, when go-trusted-platform is ready for v1
 

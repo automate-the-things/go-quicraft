@@ -313,7 +313,9 @@ error as always nil today.
 
 Check order in `rotateLocked`: sealed → superseded → hardware → nil sealed data
 → no persister → known-epoch set at `MaxKnownEpochs`
-(`ErrKnownEpochsExhausted`).
+(`ErrKnownEpochsExhausted`) → epoch already `math.MaxUint64`, which has no
+successor (`ErrInvalidSealedEpoch`, wrapped). All of them come before the root
+key is opened, so a refused rotation derives and persists nothing.
 
 ### Persist-then-drop (`PurgeEpochsBefore`)
 
@@ -491,6 +493,7 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrResetNotFirstBoot` | `Reset` on a barrier that loaded a blob via `SetSealedRootKey` or whose epoch advanced past 1 |
 | `ErrNoStatePersister` | `Rotate`, or a purging `PurgeEpochsBefore`, with no persister |
 | `ErrKnownEpochsExhausted` | `Rotate` while the barrier already tracks `MaxKnownEpochs` epochs; call `PurgeEpochsBefore` first |
+| `ErrInvalidSealedEpoch` (wrapped) | `Rotate` at epoch `math.MaxUint64`: there is no next epoch, and the barrier keeps the one it has |
 | `ErrUnsupportedHKDFVersion` | blob names a DEK-derivation layout this build lacks |
 | `ErrInvocationLimitExceeded` | SP 800-38D budget reached for the epoch |
 | `ErrNonceReuse` | tracker has already recorded this nonce for the epoch |
@@ -573,7 +576,7 @@ All on `BarrierConfig`. `DefaultBarrierConfig(deploymentID)` fills the defaults;
 | `NonceTracking` | `*bool` | nil ⇒ true | a `*bool` so the zero value means "unset", not "off"; with a plain `bool` every hand-built config would silently get no tracker. Read via `GetNonceTracking()`; disable with `BoolPtr(false)`. |
 | `InvocationLimit` | `int64` | 0 ⇒ 2^32; `-1` disables | SP 800-38D for random 96-bit nonces |
 | `RotationThreshold` | `float64` | 0 or out of range ⇒ 95.0 (`DefaultRotationThreshold`) | percentage of the limit at which `ShouldRotateKey()` turns true |
-| `StatePersister` | `StatePersister` | nil | **required** for `Rotate`, for a purging `PurgeEpochsBefore`, and for every post-restart `Unseal` |
+| `StatePersister` | `StatePersister` | nil | **required** for `Rotate` and for a purging `PurgeEpochsBefore`. Without it a post-restart `Unseal` still succeeds, but the load-generation fence is inert, and `Encrypt` is refused unless an `InvocationCounter` is injected or counting is disabled (`InvocationLimit: -1`) |
 | `InvocationCounter` | `InvocationCounter` | nil ⇒ in-memory | an injected counter owns cross-restart persistence and seeding; seeding too low is exactly as unsound as not counting |
 | `NonceTrackerProvider` | `NonceTrackerProvider` | nil ⇒ `InMemoryNonceTracker` | keys on the full nonce verbatim, with no truncation to a 12-byte prefix, so 24-byte XChaCha20 nonces sharing a prefix are never falsely rejected |
 | `AEADProvider` | `AEADProvider` | nil ⇒ `SoftwareAEADProvider` | injected code runs on the plaintext root key during derivation, which is why `rotateLocked` defers destruction of the root-key buffer: a panic in third-party provider code that some caller recovers would otherwise strand an `mlock`'d buffer holding the root key in the clear for the life of the process |

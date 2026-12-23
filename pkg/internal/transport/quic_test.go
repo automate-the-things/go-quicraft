@@ -1934,11 +1934,8 @@ func TestNetFaultHeldCopy_PendingUntilWrittenOrDiscarded(t *testing.T) {
 // exactly once after the write completes and the peer received it under its
 // identity, so a quiet window cannot open while a copy is being written.
 func TestNetFaultHeldCopy_PendingDuringAnActiveWrite(t *testing.T) {
-	t1, t2, _, _, cleanup := transportPair(t, 42)
-	defer cleanup()
-	if !netFaultEnabled || t1.netFault == nil {
-		t.Skip("held copies are tracked only in a quicraft_netfault build")
-	}
+	// The hooks are set before the transports start, so every goroutine of
+	// theirs sees them.
 	var released atomic.Int64
 	var mu sync.Mutex
 	var got []uint64
@@ -1950,6 +1947,11 @@ func TestNetFaultHeldCopy_PendingDuringAnActiveWrite(t *testing.T) {
 	}
 	netFaultReleaseCopy = func() { released.Add(1) }
 	t.Cleanup(func() { netFaultReceive, netFaultReleaseCopy = prevRecv, prevRelease })
+	t1, t2, _, _, cleanup := transportPair(t, 42)
+	defer cleanup()
+	if !netFaultEnabled || t1.netFault == nil {
+		t.Skip("held copies are tracked only in a quicraft_netfault build")
+	}
 
 	entered := make(chan struct{})
 	unblock := make(chan struct{})
@@ -2135,6 +2137,19 @@ func TestNetFaultIdentity_RoundTrip(t *testing.T) {
 // each worker must carry only the identities registered with its own queue,
 // so the receiver reports each copy under the identity its send was given.
 func TestNetFaultTracker_RetiredQueueKeepsItsOwnIdentities(t *testing.T) {
+	// The hooks are set before the transports start, so every goroutine of
+	// theirs sees them.
+	var mu sync.Mutex
+	var got []uint64
+	prevRecv, prevRelease := netFaultReceive, netFaultReleaseCopy
+	netFaultReceive = func(_, _, id, _ uint64) {
+		mu.Lock()
+		got = append(got, id)
+		mu.Unlock()
+	}
+	var released atomic.Int64
+	netFaultReleaseCopy = func() { released.Add(1) }
+	t.Cleanup(func() { netFaultReceive, netFaultReleaseCopy = prevRecv, prevRelease })
 	t1, t2, _, _, cleanup := transportPair(t, 42)
 	done := make(chan struct{})
 	started := false
@@ -2147,17 +2162,6 @@ func TestNetFaultTracker_RetiredQueueKeepsItsOwnIdentities(t *testing.T) {
 	if !netFaultEnabled || t1.netFault == nil {
 		t.Skip("send queues carry identities only in a quicraft_netfault build")
 	}
-	var mu sync.Mutex
-	var got []uint64
-	prevRecv, prevRelease := netFaultReceive, netFaultReleaseCopy
-	netFaultReceive = func(_, _, id, _ uint64) {
-		mu.Lock()
-		got = append(got, id)
-		mu.Unlock()
-	}
-	var released atomic.Int64
-	netFaultReleaseCopy = func() { released.Add(1) }
-	t.Cleanup(func() { netFaultReceive, netFaultReleaseCopy = prevRecv, prevRelease })
 	reports := func() []uint64 {
 		mu.Lock()
 		defer mu.Unlock()
@@ -2221,11 +2225,8 @@ func TestNetFaultTracker_RetiredQueueKeepsItsOwnIdentities(t *testing.T) {
 // reported under its own send's identity, the dropped one's never, and every
 // held copy, the dropped one's included, released once.
 func TestNetFaultTracker_IdentitiesFollowTheirMessagesAcrossFrames(t *testing.T) {
-	t1, t2, _, handler2, cleanup := transportPair(t, 42)
-	defer cleanup()
-	if !netFaultEnabled || t1.netFault == nil {
-		t.Skip("send queues carry identities only in a quicraft_netfault build")
-	}
+	// The hooks are set before the transports start, so every goroutine of
+	// theirs sees them.
 	var mu sync.Mutex
 	got := map[uint64]uint64{} // LogIndex of the received message -> identity
 	var order []uint64
@@ -2238,6 +2239,11 @@ func TestNetFaultTracker_IdentitiesFollowTheirMessagesAcrossFrames(t *testing.T)
 	var released atomic.Int64
 	netFaultReleaseCopy = func() { released.Add(1) }
 	t.Cleanup(func() { netFaultReceive, netFaultReleaseCopy = prevRecv, prevRelease })
+	t1, t2, _, handler2, cleanup := transportPair(t, 42)
+	defer cleanup()
+	if !netFaultEnabled || t1.netFault == nil {
+		t.Skip("send queues carry identities only in a quicraft_netfault build")
+	}
 
 	target := t2.Addr().String()
 	msgs := make([]proto.Message, 5)

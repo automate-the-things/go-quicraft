@@ -142,6 +142,13 @@ in [api.md](api.md#optional-interfaces). `waldb.DB` implements
 `AtRestProtectedLogDB` (reporting `AtRestNonDurable`), `LogHoldStore` and
 `LogMemoryReporter`.
 
+- `LogMemoryReporter` feeds admission. The shard limiter adds
+  `LogMemory(shard, replica)` to its unapplied bytes, and the host limiter adds
+  `TotalLogMemory()` to its own, on every limit check: both are atomic loads
+  with no lock, so a check never waits on an `fdatasync`. An entry not yet
+  applied is counted twice, once unapplied and once stored; the limit is
+  conservative by that much. A follower's report to its leader carries the
+  same sum.
 - `MinLiveEpoch` is what keeps the snapshot pool from purging a DEK that a live
   WAL record still needs; purging it would make the next recovery fail with
   `*WALDecryptError`.
@@ -804,6 +811,8 @@ file of another length is refused when the shard starts.
   snapshot (`logdb.ErrNoSnapshot`) is copied without one.
 - **`dstDir` must be empty.** The caller verifies the result and swaps the
   directories; a partial run never changes the source's Raft-visible content.
+  A destination left by a failed or interrupted run opens like a complete one,
+  so delete it and start again with an empty directory.
 - **Closing the destination is part of the migration.** Its error is reported
   (`Op` `"close-dest"`), because `DB.Close` completes every active segment and a
   swallowed error would report success for an unfinished WAL. The source's close
@@ -828,7 +837,8 @@ of a standalone write.
 
 `WithNoSync(true)` skips every `fdatasync` and directory sync. `Open` still
 creates a missing WAL root, without syncing it. Nothing is ever acknowledged,
-every chunk carries generation 0, and recovery may truncate anywhere. Tests only.
+every chunk carries generation 0, and recovery may truncate the
+highest-numbered segment anywhere. Tests only.
 
 ### Invariants recovery depends on
 
@@ -918,7 +928,9 @@ last writer wins, and are folded into the live set before collection.
 
 **Deletion durability.** After deleting, the shard directory is fsynced, or a
 metadata-lazy filesystem could resurrect a deleted segment after a crash. A
-failed directory fsync is logged at `WARN` and retried by the next compaction.
+failed directory fsync is logged at `WARN` and not retried on its own. The next
+fsync of that directory covers it, for example when a new segment is created,
+when a later compaction deletes a segment, or in `RemoveNodeData`.
 
 **The epoch floor is raised only on proven deletions.** After a successful
 collection and directory fsync, the shard recomputes its minimum live epoch from
@@ -1084,8 +1096,9 @@ boot, where the discard would delete every segment written since.
 - Rot inside the final generation is truncated, not refused, when its sync mark
   did not persist. That needs rot and a crash inside the writeback window after
   the last `fdatasync`.
-- Under `noSync`, truncation is always permitted, since nothing was ever
-  acknowledged.
+- Under `noSync`, truncation is permitted anywhere in the highest-numbered
+  segment, since nothing was ever acknowledged. Damage in a lower segment is
+  still refused with `ErrNonFinalSegmentCorruption`.
 
 ### Recovery error reference
 
@@ -1212,8 +1225,9 @@ file ([format](#the-durable-compaction-floors)). The ordering is the argument:
 After that, a prefix still missing below the floor is re-derived as
 `firstIndex - 1` from the rebuilt index when a recorded snapshot covers it, with
 a `WARN`. It never anchors on the snapshot index, because the snapshot pool
-keeps `CompactionOverhead` entries below the snapshot for follower catch-up,
-and anchoring there would mark them unreadable. When neither the file nor a
+keeps `CompactionOverhead` entries (or fewer, by their bytes; see
+[snapshots](../snapshots/engineering.md#4-configuration)) below the snapshot
+for follower catch-up, and anchoring there would mark them unreadable. When neither the file nor a
 snapshot covers the prefix, nothing is changed and nothing below the first
 entry is reported compacted: compaction cannot leave that shape, because every
 unlink waited for the file, so it is a node that legitimately starts at a high

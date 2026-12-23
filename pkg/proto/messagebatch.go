@@ -20,8 +20,8 @@ package proto
 //	[BinVer:8][DeploymentID:8][SourceEpoch:8][MaxBinVer:8]
 //	[SourceAddress:len+data][RequestsCount:4][requests...]
 //
-// BinVer is the FIRST field so the receiver can validate the wire version
-// before parsing the rest of the batch. UnmarshalFrom validates the
+// BinVer is the FIRST field so the receiver can check the wire version
+// against its WireWindow before parsing the rest of the batch. UnmarshalFrom validates the
 // requests count before allocating the slice and tracks cumulative bytes
 // to enforce MaxBatchSize.
 type MessageBatch struct {

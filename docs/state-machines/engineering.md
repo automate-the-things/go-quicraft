@@ -478,9 +478,10 @@ func NewStateMachine(
 
 The factory runs once and the type switch runs once; every later call is a
 direct method call on the concrete wrapper. The one `Option` is `WithLogger`,
-which sets the logger for a session policy mismatch; without it, or with `nil`,
-the process `slog` default is used. The adapter's other messages always go to
-the process `slog` default.
+which sets the logger for every message the adapter logs; without it, or with
+`nil`, the process `slog` default is used. `StartShard` always passes the host's
+logger: the one given to `quicraft.WithLogger`, or the one `NewHost` builds from
+`HostConfig.LogConfig`.
 
 `local` is this node's configuration, used only while the shard has no
 replicated policy (a `join=true` replica that has not yet received the shard's
@@ -830,8 +831,8 @@ change how a state machine is driven:
 | `MaxEntrySize` | 8 MiB | cap on one proposal payload, checked when it is proposed. Apply bounds decompression by `proto.MaxEntrySize` on every replica, not by this field; `Validate` rejects values above `proto.MaxEntrySize` (8 MiB) |
 | `MaxProposalPayloadSize` | `proto.MaxEntrySize` | user-facing propose limit; the effective limit is `min(MaxProposalPayloadSize, MaxEntrySize)` |
 | `MaxApplyEntrySize` | `config.MaxReplicationPayloadBytes` (16,711,672) | bounds one outbound replication message. Despite the name it does not bound an `Update` call; `Validate` refuses larger values. |
-| `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns automatic snapshots off, which also stops snapshot-directory GC, epoch purging and at-rest re-encryption. |
-| `CompactionOverhead` | 5000 | entries kept after compaction; `SnapshotEntries` must exceed it |
+| `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns this trigger off. When the byte triggers (`SnapshotLogBytes`, `HostConfig.MaxTotalInMemLogSize`) are off as well, no automatic snapshot runs, which also stops snapshot-directory GC, epoch purging and at-rest re-encryption. |
+| `CompactionOverhead` | 5000 | entries kept after compaction; `SnapshotEntries` must exceed it. With `MaxInMemLogSize` set, fewer are kept when they would hold more than a quarter of it. |
 | `MaxSnapshotSize` | 4 GiB | maximum snapshot file size |
 
 One `Update` call is bounded twice, each time by a fixed 64 MiB constant:

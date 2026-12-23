@@ -28,7 +28,6 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/invariant"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/server"
-	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -758,6 +757,7 @@ func newRaft(cfg config.Config, logdb LogReader) (*raft, error) {
 	// with the raftLog local variable 'rl'.
 	if cfg.MaxInMemLogSize > 0 && cfg.MaxInMemLogSize != config.NoLimit {
 		r.rl = server.NewInMemRateLimiter(cfg.MaxInMemLogSize)
+		r.rl.SetReportInterval(uint64(r.electionTimeout))
 		r.log.inmem.rl = r.rl
 	}
 
@@ -765,7 +765,8 @@ func newRaft(cfg config.Config, logdb LogReader) (*raft, error) {
 }
 
 // checkPersistedBounds refuses recovered state whose term or log position
-// lies at or above proto.MaxTerm / proto.MaxLogIndex. See newRaft.
+// lies at or above persistedCeiling (math.MaxUint64 - 8), not the admission
+// bounds proto.MaxTerm / proto.MaxLogIndex. See newRaft.
 func checkPersistedBounds(logdb LogReader) error {
 	ss := logdb.Snapshot()
 	if ss.Index >= persistedCeiling {
@@ -1194,6 +1195,9 @@ func (r *raft) becomeLeader() error {
 	// limiting during the new term.
 	if r.rl != nil {
 		r.rl.Reset()
+		// Count the unapplied entries this node still holds, whatever an
+		// earlier term's accounting left behind.
+		r.rl.Set(getEntrySliceInMemSize(r.log.inmem.entries))
 	}
 
 	// Reset lease tracking. The lease must be earned through the first
@@ -1506,6 +1510,8 @@ func stepFollower(r *raft, msg proto.Message) error {
 		return r.handleFollowerReadIndex(msg)
 	case proto.ReadIndexResp:
 		return r.handleReadIndexResp(msg)
+	case proto.RateLimit:
+		return r.handleFollowerRateLimit(msg)
 	case proto.Propose:
 		// Checked before the no-leader refusal so the binding is consumed
 		// either way, and before forwarding, which would drop it. A bound
@@ -1664,6 +1670,7 @@ func stepLeader(r *raft, msg proto.Message) error {
 // tickFollower advances the follower tick. Starts an election if the
 // election timer expires.
 func tickFollower(r *raft) {
+	r.tickLimiter()
 	if r.quiesce.active {
 		// In quiesce mode, use longer election timeout.
 		r.electionTick++
@@ -1707,6 +1714,7 @@ func tickFollower(r *raft) {
 // tickCandidate advances the candidate tick. Restarts the election if
 // the election timer expires.
 func tickCandidate(r *raft) {
+	r.tickLimiter()
 	r.electionTick++
 	if r.electionTick >= r.randomizedElectionTimeout {
 		slog.Debug("election timeout reached",
@@ -1731,6 +1739,8 @@ func tickLeader(r *raft) {
 	// quiesce early-return would freeze an armed countdown and strand
 	// the follower paused in snapshot state until the next proposal.
 	r.tickSnapshotWaits()
+	// The limiter ticks while quiesced too (see tickLimiter).
+	r.tickLimiter()
 
 	if r.quiesce.active {
 		// During quiesce, only send liveness probes.
@@ -1763,11 +1773,6 @@ func tickLeader(r *raft) {
 			}
 		}
 		return
-	}
-
-	if r.rl != nil {
-		r.rl.Tick()
-		r.rateLimited()
 	}
 
 	r.heartbeatTick++
@@ -1866,8 +1871,9 @@ func tickLeader(r *raft) {
 //
 // This is O(1). Scanning the whole unapplied range instead, from becomeLeader on
 // the step worker, does not scale: on a restart processed starts at the
-// snapshot index and Config.SnapshotEntries has no default, so a default
-// deployment never compacts and the range is the ENTIRE log — 200k unapplied
+// snapshot index and the range is every entry since the last snapshot, up to
+// Config.SnapshotEntries (100000 by default) and the ENTIRE log on a
+// deployment that disables snapshots — 200k unapplied
 // 1KB entries would mean ~200MB read synchronously before the first heartbeat
 // could go out, so the election that had just been won would time out again.
 // The bound is maintained incrementally by the log itself
@@ -2611,11 +2617,37 @@ func wholeConfigChange(e *proto.Entry) bool {
 	return err == nil && n == len(e.Cmd)
 }
 
+// admitForwardedEntries returns the entries of msg this leader takes under
+// its log memory limits. A forwarded proposal is checked against this
+// leader's limits, not only the forwarding follower's. A membership change
+// always passes: an operator must be able to remove a dead replica from a
+// full shard. The other entries of the batch are refused, and the forwarding
+// replica is told, so it refuses its next proposals itself. It returns
+// ErrLogMemoryFull when no entry is left.
+func (r *raft) admitForwardedEntries(msg proto.Message) ([]proto.Entry, error) {
+	if !isForwardedPropose(msg) || !r.logMemoryFull() {
+		return msg.Entries, nil
+	}
+	kept := configChangeEntries(msg.Entries)
+	if len(kept) < len(msg.Entries) {
+		r.sendLogMemoryFull(msg.From)
+	}
+	if len(kept) == 0 {
+		return nil, ErrLogMemoryFull
+	}
+	return kept, nil
+}
+
 // handleLeaderPropose handles a proposal on the leader.
 func (r *raft) handleLeaderPropose(msg proto.Message) error {
 	if r.transferTarget != noNode {
 		return ErrTransferInProgress
 	}
+	admitted, admitErr := r.admitForwardedEntries(msg)
+	if admitErr != nil {
+		return admitErr
+	}
+	msg.Entries = admitted
 	// The log stops growing at the admission bound. A leader whose log would
 	// pass proto.MaxLogIndex with this batch — unreachable by running,
 	// reachable only from admitted state just below it — must not append it,
@@ -3103,7 +3135,7 @@ func (r *raft) sendAppend(to uint64) {
 			// The first probe after the peer left the snapshot wait starts
 			// the retry timer and records the last entry it carried (see
 			// remote.armSnapshotProbe).
-			rm.armSnapshotProbe(snapshotAckWaitMultiplier*r.electionTimeout, lastSent(prevLogIndex, entries))
+			rm.armSnapshotProbe(snapshotAckWaitMultiplier*r.electionTimeout, lastSent(prevLogIndex, entries), len(entries) == 0)
 		}
 		return
 	}
@@ -3181,7 +3213,7 @@ func (r *raft) sendWitnessAppend(to uint64) {
 			// The first probe after the peer left the snapshot wait starts
 			// the retry timer and records the last entry it carried (see
 			// remote.armSnapshotProbe).
-			rm.armSnapshotProbe(snapshotAckWaitMultiplier*r.electionTimeout, lastSent(prevLogIndex, entries))
+			rm.armSnapshotProbe(snapshotAckWaitMultiplier*r.electionTimeout, lastSent(prevLogIndex, entries), len(entries) == 0)
 		}
 		return
 	}
@@ -3331,7 +3363,10 @@ func (r *raft) handleAppend(msg proto.Message) error {
 		}
 	}
 
-	lastIdx, ok, truncated, err := r.appendAfter(msg)
+	// The previous entry's term is looked up once: the append and, when it
+	// is rejected, the hint below are decided on this one result.
+	prevTerm, prevErr := r.log.term(msg.LogIndex)
+	lastIdx, ok, truncated, err := r.appendAfter(msg, prevTerm, prevErr)
 	if err != nil {
 		// The previous entry's term, or a term conflict detection
 		// needed, could not be read, or the batch is gapped. Drop the
@@ -3383,7 +3418,8 @@ func (r *raft) handleAppend(msg proto.Message) error {
 			// Term mismatch at msg.LogIndex. Include the conflicting
 			// term and the first index of that term for term-based
 			// backtracking.
-			conflictTerm, termErr := r.log.term(msg.LogIndex)
+			// The term read before the append, not a second lookup.
+			conflictTerm, termErr := prevTerm, prevErr
 			if termErr != nil {
 				// Entry compacted or unavailable; fall back to
 				// index-based hint.
@@ -3409,9 +3445,10 @@ func (r *raft) handleAppend(msg proto.Message) error {
 	return nil
 }
 
-// appendAfter runs the follower side of an append: tryAppend, except when the
-// previous entry is the follower's committed entry and only its term cannot
-// be read.
+// appendAfter runs the follower side of an append: tryAppend on prevTerm and
+// terr, the result of handleAppend's one lookup of the previous entry's term,
+// except when the previous entry is the follower's committed entry and only
+// its term cannot be read.
 //
 // That entry is known to match. It is committed, so every leader of a later
 // term holds it (Leader Completeness, Raft section 5.4.3), and the leader of
@@ -3434,8 +3471,9 @@ func (r *raft) handleAppend(msg proto.Message) error {
 //
 // The argument needs the entry to be there: only its term may be unknown.
 // The append goes on only when the lookup error is ErrTermUnreadable, which
-// says exactly that, and is not also one of the errors that say the entry is
-// missing (logdb.ErrLogGapDetected, logdb.ErrUnavailable) or compacted. Every
+// says exactly that, and carries no other cause (onlyTermUnreadable): not one
+// of the errors that say the entry is missing (logdb.ErrLogGapDetected,
+// logdb.ErrUnavailable) or compacted, and no other error joined to it. Every
 // other error, a store's corruption error, a closed store and any error this
 // code does not know, is refused: it is returned as it is, nothing is
 // appended and handleAppend drops the message unanswered. An unknown error
@@ -3443,9 +3481,10 @@ func (r *raft) handleAppend(msg proto.Message) error {
 // or sends a snapshot, while appending above an entry that is missing would
 // leave a hole under entries the follower acknowledged.
 //
-// The committed entry's term is looked up once, and its result, a term or an
-// error, decides the path; the tryAppend checks then run on that result
-// (raftLog.appendAt) without a second lookup. Everything else keeps
+// The previous entry's term is looked up once, by handleAppend, and its
+// result, a term or an error, decides the path; the tryAppend checks then run
+// on that result (raftLog.appendAt) without a second lookup, and a rejection
+// builds its hint from it too. Everything else keeps
 // tryAppend's handling: a term read at the committed index (matching or
 // not), an unreadable term above it (dropped unanswered), a compacted one.
 // Entries above the committed index are checked as tryAppend checks them,
@@ -3454,14 +3493,10 @@ func (r *raft) handleAppend(msg proto.Message) error {
 // either, or holds another term, the append is dropped unanswered: replacing
 // a tail needs the conflict handling of tryAppend, which a later append that
 // reaches it gets.
-func (r *raft) appendAfter(msg proto.Message) (lastIdx uint64, ok bool, truncated bool, err error) {
+func (r *raft) appendAfter(msg proto.Message, prevTerm uint64, terr error) (lastIdx uint64, ok bool, truncated bool, err error) {
 	c := r.log.committed
-	if msg.LogIndex != c || c > r.log.lastIndex() {
-		return r.log.tryAppend(msg.LogIndex, msg.LogTerm, msg.Entries)
-	}
-	prevTerm, terr := r.log.term(c)
-	if !onlyTermUnreadable(terr) {
-		return r.log.appendAt(c, msg.LogTerm, prevTerm, terr, msg.Entries)
+	if msg.LogIndex != c || c > r.log.lastIndex() || !onlyTermUnreadable(terr) {
+		return r.log.appendAt(msg.LogIndex, msg.LogTerm, prevTerm, terr, msg.Entries)
 	}
 	ents := msg.Entries
 	for i := range ents {
@@ -3499,20 +3534,31 @@ func (r *raft) appendAfter(msg proto.Message) (lastIdx uint64, ok bool, truncate
 }
 
 // onlyTermUnreadable reports whether a term lookup failed only because the
-// entry's term cannot be read, the entry itself being held: the error is
-// ErrTermUnreadable and none of the errors that say the entry is missing or
-// compacted. It is an allow list, so an error it does not name, a new one
-// included, is refused (see appendAfter).
+// entry's term cannot be read, the entry itself being held: every error the
+// chain ends in, following each wrapped error and each error of a joined one,
+// is ErrTermUnreadable itself. It is an allow list, so an error that carries
+// any other cause as well, one that says the entry is missing or compacted,
+// an unknown one or a new one, is refused (see appendAfter).
 func onlyTermUnreadable(err error) bool {
-	if err == nil || !errors.Is(err, ErrTermUnreadable) {
+	switch u := err.(type) {
+	case nil:
 		return false
-	}
-	for _, missing := range []error{logdb.ErrLogGapDetected, logdb.ErrUnavailable, logdb.ErrCompacted} {
-		if errors.Is(err, missing) {
+	case interface{ Unwrap() []error }:
+		errs := u.Unwrap()
+		if len(errs) == 0 {
 			return false
 		}
+		for _, e := range errs {
+			if !onlyTermUnreadable(e) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return onlyTermUnreadable(u.Unwrap())
+	default:
+		return err == ErrTermUnreadable
 	}
-	return true
 }
 
 // declineRemote handles a rejected AppendEntries response using the
@@ -3576,13 +3622,13 @@ func (r *raft) declineRemote(rm *remote, rejectedIndex, hintIndex, hintTerm uint
 		//
 		// Unclamped, a buggy or malicious follower replies with
 		// Hint: 1<<62 and drives next past the end of the leader's log.
-		// sendAppend's term() lookup then fails forever, and it falls through
-		// to sendSnapshot — which, on a shard that has never compacted,
-		// returns without touching rm.state or rm.next. No message is ever
-		// sent to that peer again, so no rejection can arrive to backtrack it:
-		// the replica removes itself from replication permanently while the
-		// leader still reports it healthy. remote.declineFrom already applies
-		// the identical clamp; this branch was the one that did not.
+		// sendAppend's term() lookup then fails, and it falls through to
+		// sendSnapshot, which on a shard that has never compacted has no
+		// snapshot to send and only resets the peer to probe at match+1
+		// (becomeProbe): the peer recovers, at the cost of a probe round
+		// and a warning per such reply. With the clamp, next stays at or
+		// below the rejected index, which the leader can read. remote.declineFrom
+		// applies the identical clamp.
 		rm.next = min(hintIndex, rejectedIndex)
 	}
 
@@ -3654,6 +3700,10 @@ func (r *raft) handleAppendResp(msg proto.Message) error {
 	answers := rm.answersSnapshotProbe(msg.LogIndex)
 	if answers {
 		rm.snapshotProbeAnswered()
+	} else {
+		// One at the index an empty probe checks leads to one more probe
+		// when the timer runs out (remote.noteSnapshotProbeAck).
+		rm.noteSnapshotProbeAck(msg.LogIndex)
 	}
 	updated := rm.update(msg.LogIndex)
 	if answers {
@@ -4459,9 +4509,23 @@ func (r *raft) handleSnapshotStatus(msg proto.Message) error {
 // heartbeats would re-send it for the rest of the term. Unanswered for the
 // interval, the leader sends its latest snapshot again.
 func (r *raft) tickSnapshotWaits() {
-	expire := func(peers map[uint64]*remote) {
+	expire := func(peers map[uint64]*remote, sendProbe func(uint64)) {
 		for id, rm := range peers {
 			if rm.tickSnapshotProbe() {
+				if rm.extraSnapshotProbe() {
+					// The probe was acknowledged only at the index it checks,
+					// which the snapshot's own acknowledgement also carries:
+					// one more probe, not the snapshot
+					// (remote.noteSnapshotProbeAck).
+					slog.Debug("probe after a snapshot acknowledged only at its index, probing again",
+						"shard", r.shardID,
+						"replica", r.replicaID,
+						"peer", id,
+						"next", rm.next,
+					)
+					sendProbe(id)
+					continue
+				}
 				slog.Warn("probe after a snapshot unanswered, sending the latest snapshot",
 					"shard", r.shardID,
 					"replica", r.replicaID,
@@ -4484,9 +4548,9 @@ func (r *raft) tickSnapshotWaits() {
 			}
 		}
 	}
-	expire(r.remotes)
-	expire(r.observers)
-	expire(r.witnesses)
+	expire(r.remotes, r.sendAppend)
+	expire(r.observers, r.sendAppend)
+	expire(r.witnesses, r.sendWitnessAppend)
 }
 
 // lastSent returns the index of the last entry of an append whose previous
@@ -4537,7 +4601,7 @@ func (r *raft) sendRateLimitMessage() {
 	r.send(proto.Message{
 		Type: proto.RateLimit,
 		To:   r.leaderID,
-		Hint: r.rl.Get(),
+		Hint: r.rl.HeldBytes(),
 	})
 }
 
@@ -4557,6 +4621,92 @@ func (r *raft) rateLimited() bool {
 		return false
 	}
 	return r.rl.RateLimited()
+}
+
+// logMemoryFull reports whether the shard or the host log memory limiter
+// is limited.
+func (r *raft) logMemoryFull() bool {
+	if r.rateLimited() {
+		return true
+	}
+	g := r.log.inmem.globalRL
+	return g != nil && g.RateLimited()
+}
+
+// isForwardedPropose reports whether a Propose came from another replica
+// over the wire rather than from this process.
+func isForwardedPropose(msg proto.Message) bool {
+	return !msg.Origin.IsLocal()
+}
+
+// configChangeEntries returns the membership changes among entries. It
+// returns entries itself when every entry is one, and a new slice
+// otherwise, so the caller's buffer is never written.
+func configChangeEntries(entries []proto.Entry) []proto.Entry {
+	n := 0
+	for i := range entries {
+		if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
+			n++
+		}
+	}
+	if n == len(entries) {
+		return entries
+	}
+	if n == 0 {
+		return nil
+	}
+	kept := make([]proto.Entry, 0, n)
+	for i := range entries {
+		if entries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
+			kept = append(kept, entries[i])
+		}
+	}
+	return kept
+}
+
+// logMemoryFullHint is the size a leader reports to a replica whose
+// forwarded proposal it refused for log memory: larger than any limit, so
+// the replica's limiter is limited until the report expires.
+const logMemoryFullHint = ^uint64(0)
+
+// sendLogMemoryFull tells the replica that forwarded a refused proposal
+// that this leader is full. The replica records the report as it would a
+// follower's (handleFollowerRateLimit) and refuses its own proposals until
+// the report expires, two report intervals after the last refusal. A
+// replica built before this report existed ignores it, as followers always
+// ignored RateLimit.
+func (r *raft) sendLogMemoryFull(to uint64) {
+	r.send(proto.Message{
+		Type: proto.RateLimit,
+		To:   to,
+		Hint: logMemoryFullHint,
+	})
+}
+
+// handleFollowerRateLimit records the leader's report that it refused a
+// proposal this replica forwarded. Only the current leader's report
+// counts; without a shard limit there is no limiter to record it in, and
+// the refused proposal's caller learns at its deadline.
+func (r *raft) handleFollowerRateLimit(msg proto.Message) error {
+	if r.rl == nil || !r.rl.Enabled() || msg.From != r.leaderID {
+		return nil
+	}
+	r.rl.SetFollowerState(msg.From, msg.Hint)
+	r.rateLimited()
+	return nil
+}
+
+// tickLimiter advances the shard limiter, so a report expires and the
+// cached limited state follows the held bytes, which a snapshot can free
+// with no proposal in flight. Every role calls it on every tick, quiesced
+// or not: a replica that refuses proposals on a stale limited state never
+// sees the activity that ends quiesce, so it would refuse them for good.
+func (r *raft) tickLimiter() {
+	if r.rl == nil || !r.rl.Enabled() {
+		return
+	}
+	r.rl.Tick()
+	r.rateLimited()
 }
 
 // --------------------------------------------------------------------------

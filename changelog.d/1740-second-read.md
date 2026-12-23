@@ -1,4 +1,7 @@
-- docs: a second read of the documentation and Go comments against the code
-  corrects claims about listeners and `Close`, snapshot triggers, the
+### Fixed
+
+- docs: the documentation and Go comments are corrected where they differed
+  from the code: claims about listeners and `Close`, snapshot triggers, the
   decompression limit, stored formats, defaults and returned errors. No
-  behaviour changes. (#1740)
+  behaviour changes. The published etcd comparison now records that the
+  etcd suite's 3-node and 5-node runs use mutual TLS. (#1740)

@@ -48,8 +48,8 @@ ci-full` compiles and runs every tag. It leaves out `make test-upgrade`,
 | Suite | `ci.yml` job | Other workflows |
 |---|---|---|
 | Unit | `unit` (4 shards), then `coverage` | `release.yml` |
-| Integration | `integration` (package shards, plus WAL-sync legs) | `release.yml` (`test/integration/` only) |
-| Process crashes | `toolchain-suites` | none |
+| Integration | `integration` (package shards, plus WAL-sync legs) | `release.yml` (`test/integration/` and `test/durable/`) |
+| Process crashes | `toolchain-suites` | `release.yml` |
 | Rolling upgrade | `toolchain-suites` | `release.yml`, for a tag after `v1.0.0-rc.2` that is not an alpha |
 | Mixed wire versions | `toolchain-suites` | `release.yml` |
 | I/O fault injection | `toolchain-suites` | `release.yml` |
@@ -268,7 +268,8 @@ Three different things are called fuzzing here:
   without a calibrated budget fails the gate instead of running unbounded.
 
   The target covers the packages in `FUZZ_MUT_PKGS`; `release.yml` runs it for
-  proto, transport, session, raft, waldb and seal.
+  the same twelve: proto, transport, transport/revocation, session, raft,
+  engine, rsm, waldb, seal, batch, shamir and sm/kv.
 
 The search stays off the pull-request path: a crash it finds depends on the RNG
 schedule, and failing unrelated pull requests at random is how a gate stops

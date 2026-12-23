@@ -340,6 +340,23 @@ func isNilMetricsCollector(c MetricsCollector) bool {
 	}
 }
 
+// isNilPeerVerifier reports whether v is nil or a typed-nil interface
+// wrapping a nil pointer/map/etc., as isNilMetricsCollector does: a typed
+// nil would pass a plain nil check and then fail, or panic, on the first
+// connection.
+func isNilPeerVerifier(v PeerVerifier) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.Func, reflect.Slice, reflect.Interface:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 // WithMemoryLogDB uses an in-memory LogDB instead of the default
 // WAL-based storage. Suitable for benchmarks, CI/CD, and ephemeral
 // nodes where durability is not required.
@@ -1632,8 +1649,9 @@ func openVerifiedSnapshotFile(fsys snapshotFS, dataPath string) (*verifiedSnapsh
 // shardID/replicaID. ErrSnapshotNotFound means the file does not exist: when
 // the open reports fs.ErrNotExist the record is read once more, because
 // snapshot GC may have removed the file after a newer snapshot was recorded,
-// and the open is retried once against a different, valid record. Every
-// other open error, and an error from the re-read, is returned wrapped. It
+// and the open is retried once against a different, valid record; a re-read
+// that finds no snapshot recorded is ErrSnapshotNotFound too. Every other
+// open error, and any other error from the re-read, is returned wrapped. It
 // returns the opened file, the record it belongs to and its data path.
 func (h *Host) openExportSnapshotFile(
 	shardID, replicaID uint64, snap logdb.Snapshot,
@@ -1647,6 +1665,9 @@ func (h *Host) openExportSnapshotFile(
 		return nil, snap, dataPath, fmt.Errorf("quicraft: open snapshot %s: %w", dataPath, err)
 	}
 	latest, err := h.logdb.GetSnapshot(shardID, replicaID)
+	if errors.Is(err, logdb.ErrNoSnapshot) {
+		return nil, snap, dataPath, ErrSnapshotNotFound
+	}
 	if err != nil {
 		return nil, snap, dataPath, fmt.Errorf("quicraft: open snapshot %s: %w", dataPath, err)
 	}
@@ -4157,12 +4178,12 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	transportDisabled := options.disableTransport || cfg.TransportConfig.TransportDisabled
 
 	// A peer-verification hook is a security decision the caller states: a
-	// nil one would silently run no exchange, and one on a host without a
+	// nil one, or a nil pointer in the interface, would silently run no exchange, and one on a host without a
 	// transport would check nothing. Both are refused before anything
 	// touches the disk.
 	if options.peerVerifierSet {
 		switch {
-		case options.peerVerifier == nil:
+		case isNilPeerVerifier(options.peerVerifier):
 			return nil, ErrNilPeerVerifier
 		case transportDisabled:
 			return nil, ErrPeerVerifierWithoutTransport
@@ -4929,6 +4950,12 @@ func (h *Host) peerAddressCoveredLocked(addr string) error {
 // is joining an existing cluster. create is the state machine factory.
 // cfg provides per-shard Raft configuration.
 //
+// On a restart the membership comes from what this replica persisted, not
+// from members: from the latest snapshot's record when there is one, else
+// rebuilt from the committed log (its bootstrap membership entry, with the
+// committed config changes above it re-applied). members seeds the shard's
+// configuration only when neither holds one, as on a genuine first start.
+//
 // ShardID and ReplicaID are taken from cfg. Both must be greater than zero.
 //
 // A replica configured as a witness (cfg.IsWitness) or an observer
@@ -5541,6 +5568,13 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// configuration tail go to the sink the operator configured, not the
 	// process slog default.
 	peer.SetLogger(h.logger)
+	// The shard limit counts the entries the log store holds for this
+	// replica as well as the unapplied ones.
+	if rep, ok := h.logdb.(logdb.LogMemoryReporter); ok {
+		shardID, replicaID := cfg.ShardID, cfg.ReplicaID
+		peer.SetLogMemorySource(func() uint64 { return rep.LogMemory(shardID, replicaID) })
+	}
+	h.logShardLimitBelowTwoFrames(cfg)
 	// A recovered membership already switched past this build's window is
 	// a shard this build cannot rejoin; refuse it before it runs.
 	if err := peer.SetWireWindow(h.wire.Proto); err != nil {
@@ -6250,6 +6284,29 @@ func (h *Host) logRecoveryClamp(shardID, replicaID uint64, c raft.RecoveryClamp)
 			"recovered_commit", c.RecoveredCommit,
 			"last_index", c.LastIndex,
 			"snapshot_index", c.SnapshotIndex)
+	})
+}
+
+// shardLimitBelowTwoFramesMsg is the message logged when a shard's log
+// memory limit is below two maximum transport frames.
+const shardLimitBelowTwoFramesMsg = "shard log memory limit is below two maximum frames; one large entry fills the shard until a snapshot frees it"
+
+// logShardLimitBelowTwoFrames logs one line when a set shard limit is below
+// two maximum frames. Such a limit is valid: a shard whose counted bytes
+// are zero always admits one entry, however large, so it cannot wedge, but
+// it refuses most proposals until its log is compacted.
+func (h *Host) logShardLimitBelowTwoFrames(cfg config.Config) {
+	limit := cfg.MaxInMemLogSize
+	if limit == 0 || limit >= 2*uint64(transport.MaxFrameSize) {
+		return
+	}
+	logger := h.logger
+	supervise.LogContained(func() {
+		logger.Warn(shardLimitBelowTwoFramesMsg,
+			"shard", cfg.ShardID,
+			"replica", cfg.ReplicaID,
+			"limit", limit,
+			"two_frames", 2*uint64(transport.MaxFrameSize))
 	})
 }
 
@@ -7045,7 +7102,7 @@ func (h *Host) proposeEntry(ctx context.Context, ns *nodeState, shardID uint64, 
 		if shardRL := peer.RateLimiter(); shardRL != nil && shardRL.IsLimited() {
 			return nil, &BusyError{
 				ShardID:     shardID,
-				CurrentSize: shardRL.Get(),
+				CurrentSize: shardRL.HeldBytes(),
 				MaxSize:     shardRL.MaxSize(),
 			}
 		}
@@ -8879,9 +8936,11 @@ func (e *SnapshotArtifactError) Unwrap() error { return e.Err }
 // never be imported, even by a caller that ignored the error. It is still not
 // an artifact and should be discarded.
 //
-// ErrSnapshotNotFound means no snapshot is recorded or its data file does not
-// exist. If snapshot GC removed the file between the lookup and the open, the
-// lookup is repeated once and a newer recorded snapshot is exported instead.
+// ErrSnapshotNotFound means no snapshot is recorded (the log store's
+// logdb.ErrNoSnapshot is reported as ErrSnapshotNotFound) or its data file
+// does not exist. Any other error from the log store is returned as it is.
+// If snapshot GC removed the file between the lookup and the open, the lookup
+// is repeated once and a newer recorded snapshot is exported instead.
 // Any other filesystem error from opening the file is returned wrapped, so a
 // permission, descriptor-limit or I/O failure is not mistaken for "none".
 func (h *Host) ExportSnapshot(ctx context.Context, shardID uint64, w io.Writer) error {
@@ -8902,6 +8961,9 @@ func (h *Host) ExportSnapshot(ctx context.Context, shardID uint64, w io.Writer) 
 	}
 
 	logdbSnap, err := h.logdb.GetSnapshot(shardID, ns.replicaID)
+	if errors.Is(err, logdb.ErrNoSnapshot) {
+		return ErrSnapshotNotFound
+	}
 	if err != nil {
 		return err
 	}
@@ -13116,11 +13178,8 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 		}
 	}
 
-	// Check global rate limiter.
-	if globalRL := h.engine.GlobalRateLimiter(); globalRL != nil && globalRL.RateLimited() {
-		return nil, ErrSystemBusy
-	}
-
+	// No log memory limit refuses a membership change: an operator must be
+	// able to remove a dead replica from a full shard or host.
 	engNode := h.engine.GetNode(shardID)
 	if engNode == nil || engNode.Peer() == nil {
 		return nil, ErrShardNotReady
@@ -14124,9 +14183,12 @@ func (e *HostInitError) Unwrap() error {
 // map — silently drops the witnesses, observers, Removed tombstones, committed
 // identities and replicated policies the shard agreed on.
 //
-// The remedy is operational: restore this replica's data directory from a
-// backup, or wipe it and re-add the replica with join=true so it receives the
-// configuration by replication.
+// The remedy is operational: replace the replica. Remove it from the shard and
+// add a new one with a new replica ID and a new key, started with join=true so
+// it receives the configuration by replication. Do not restore this replica's
+// data directory from a backup, and do not start it again under its old replica
+// ID, on empty storage either: it may have acknowledged entries or cast votes
+// that it no longer holds.
 type BootstrapEntryMissingError struct {
 	// Index is the log index inspected (raft.BootstrapMembershipIndex).
 	Index uint64

@@ -48,8 +48,10 @@ import (
 //   - Delivered by the listener dispatcher, on a goroutine holding no engine
 //     lock, in FIFO production order: OnLeaderUpdated, OnCampaignLaunched, and
 //     the node-level EventListener.OnShardFailed. These may call any Host API,
-//     including StopShard, except Close, which waits for the dispatcher. They
-//     are NOT ordered relative to the inline methods.
+//     including StopShard, except Close, which waits for the dispatcher, and
+//     must not wait for a later notification (Host.ExecuteOnLeader waits for
+//     one while no leader is known). They are NOT ordered relative to the
+//     inline methods.
 //   - Invoked INLINE on the producing worker: OnApplied, OnCommitted,
 //     OnReadyToRead, OnProposalFailed, OnReadIndexBatched, OnReadIndexFailed,
 //     OnShardFailed,

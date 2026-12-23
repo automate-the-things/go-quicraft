@@ -2291,7 +2291,7 @@ Source: `pkg/internal/engine/`
 
 ### Overview
 
-The engine drives Raft consensus through a three-stage pipeline: step worker (Raft logic), commit worker (persistence), apply worker (state machine). The design buys pipelining (free-order network I/O overlapped with disk I/O), batching, and one update in flight per shard, enforced by the `commitPending` atomic flag. A per-shard mutex, `raftMu`, serialises every call into the shard's Peer.
+The engine drives Raft consensus through a three-stage pipeline: step worker (Raft logic), commit worker (persistence), apply worker (state machine). The design buys pipelining (free-order network I/O overlapped with disk I/O), batching, and one update in flight per shard, enforced by the `commitPending` atomic flag. The flag also decides who may call the shard's Peer. While it is clear, the step worker owns the Peer alone. While it is set, the step and commit workers share it under a per-shard mutex, `raftMu`. `Tick` always takes `raftMu`.
 
 ```
 Host.Propose()  Host.ReadIndex()  transport
@@ -2366,7 +2366,7 @@ The commit worker's hand-off to apply is not cancelled by `commitStopC`: a persi
 
 **Source**: `step.go`
 
-Drains proposals from the MPSC `EntryQueue` and ReadIndex requests from the dedicated `readIndexQ`. For each input, calls `Peer.Handle()` under `raftMu` to process the Raft state change. Also drives Raft logical clocks via `Tick()` at intervals derived from `RTTMillisecond`. Produces `Update` (entries to persist, messages to send, committed entries) forwarded to commit worker.
+Drains proposals from the MPSC `EntryQueue` and ReadIndex requests from the dedicated `readIndexQ`. For each input, calls `Peer.Handle()` to process the Raft state change. It holds `raftMu` for that only while `commitPending` is set; otherwise the step worker owns the Peer alone. Also drives Raft logical clocks via `Tick()` at intervals derived from `RTTMillisecond`. Produces `Update` (entries to persist, messages to send, committed entries) forwarded to commit worker.
 
 **Main loop**: Woken by WorkSignal (message arrival, apply completion) or ticker. For each ready shard `processReady` drains the proposals, updates the global rate limiter, drains the read requests, redelivers deferred snapshots, steps the inbox, calls `Peer.FlushReadIndex`, and re-drives a rejected snapshot recovery. While the shard is recovering, proposals and reads stay queued. If `Peer.HasUpdate` then reports work, it takes the `Update` and sends it to the commit worker via `commitC` (blocking with `stopC` escape). When `commitC` is already full (`applyC` in memory mode), it extracts nothing and sends only the free-order messages.
 
@@ -2464,9 +2464,9 @@ A batch waits, without holding a semaphore slot, while its shard is paused, reco
 
 Each shard has a `Node` containing Raft state, state machine instance, message inbox, and ownership atomics.
 
-**Cache-line padding**: `commitPending` and `lastApplied` padded to 128 bytes (prefetch pair on x86/ARM) to prevent false sharing between step worker (reader) and apply worker (writer). Primary cross-worker communication path.
+**Cache-line padding**: `commitPending` and `lastApplied` padded to at least 128 bytes (prefetch pair on x86/ARM) to prevent false sharing between step worker (reader) and apply worker (writer). Primary cross-worker communication path.
 
-**`commitPending`**: the step worker sets it when it hands an `Update` to the commit worker. The commit or apply worker that finishes the cycle clears it and calls `workSignal.Notify()`. While it is set the step worker extracts no further `Update`. It is not a lock on the Peer: `raftMu` is, and every worker that calls the Peer holds it.
+**`commitPending`**: the step worker sets it when it hands an `Update` to the commit worker. The commit or apply worker that finishes the cycle clears it and calls `workSignal.Notify()`. While it is set the step worker extracts no further `Update`. While it is clear, the step worker owns the Peer alone and calls it without a lock, except for `Tick`, which always takes `raftMu`. While it is set, every worker that calls the Peer holds `raftMu`.
 
 **Three inbound queues**, all `pkg/internal/queue.EntryQueue` (MPSC, double-buffered, mutex-guarded):
 
@@ -2506,7 +2506,7 @@ User-visible cold-path notifications run on one dedicated goroutine rather than 
 
 The step worker holds `stepWorker.nodesMu.RLock` for the whole of `tick()` and `processReady()`, and `Host.StopShard` takes the same goroutine's `nodesMu.Lock()` via `Engine.UnloadNode` → `stepWorker.unloadNode`. Go's `RWMutex` is not reentrant, so a handler invoked inline that stopped the shard would deadlock permanently: every shard on that worker (`shardID % NumWorkers`) would stop ticking, and `Host.Close` would never return from `Engine.Stop`'s `stepWg.Wait()`. See [`architecture.md`](architecture.md#the-listener-dispatcher-prevents-a-deadlock).
 
-Moving the notification off the worker goroutine removes the class rather than the instance. The dispatcher goroutine holds no engine lock, so a listener may call any Host API except `Close`, including the synchronous `StopShard`. `Close` waits for the dispatcher to finish, so a listener that calls it waits for itself.
+Moving the notification off the worker goroutine removes the class rather than the instance. The dispatcher goroutine holds no engine lock, so a listener may call any Host API except `Close`, including the synchronous `StopShard`. `Close` waits for the dispatcher to finish, so a listener that calls it waits for itself. So does a listener that waits for a later notification, as `ExecuteOnLeader` does while no leader is known; that work belongs on another goroutine.
 
 **Ordering**: notifications are consumed by exactly one goroutine from a FIFO channel, so delivery follows the order the engine produced them: a total order, and therefore a per-shard order. There is deliberately no ordering guarantee against the callbacks that stay synchronous; those were already unordered with respect to each other, since they run on three different worker tiers.
 
@@ -2584,9 +2584,9 @@ When the LogDB record says `Epoch > 0`:
 
 ### Concurrency and safety
 
-**Peer access**: the Raft Peer is not thread-safe. Every call into it is made under the node's `raftMu`: the step worker's `Tick`, `Handle`, `HasUpdate` and `GetUpdate`, and the commit worker's `Commit` and `GetPiggybackUpdate`. The apply worker calls only the state machine.
+**Peer access**: the Raft Peer is not thread-safe. While `commitPending` is clear, the step worker owns it alone and calls `Handle`, `HasUpdate`, `GetUpdate` and, in memory mode, `Commit` without a lock. While `commitPending` is set, the step worker's inbox handling and the commit worker's `Commit` and `GetPiggybackUpdate` run under the node's `raftMu`. `Tick` always runs under it. The apply worker calls only the state machine.
 
-`commitPending` is separate: it limits a shard to one update in flight. When it is set, `processReady` does not extract an update and does not re-enqueue the shard, which avoids a spin loop; the shard is looked at again on the next tick or WorkSignal notification.
+`commitPending` also limits a shard to one update in flight. When it is set, `processReady` does not extract an update and does not re-enqueue the shard, which avoids a spin loop; the shard is looked at again on the next tick or WorkSignal notification.
 
 **Happens-before proof (commitIndex safety)**: the `commitPending` flag blocks the step worker from producing a new Update until the cycle finishes, so the entries an Update carries are persisted, and its committed entries applied, before the next Update is produced. It also prevents duplicate CommittedEntries: when `commitPending` is cleared, `lastApplied` has advanced past the committed entries, so the next `GetUpdate(lastApplied)` does not reproduce them.
 
@@ -2616,7 +2616,7 @@ Host.Propose(shardID, cmd)
   • workSignal.Notify() → wakes step worker
    ↓
 STEP WORKER (shardID % NumWorkers):
-  • Drain proposalQ / inboxQ / readIndexQ → peer.Handle() under raftMu
+  • Drain proposalQ / inboxQ / readIndexQ → peer.Handle() (under raftMu while commitPending)
   • peer.HasUpdate(lastApplied)? (not while commitPending)
   • peer.GetUpdate() → Update{EntriesToSave, CommittedEntries, Messages, ...}
   • OnLeaderUpdated       → listener dispatcher (if leader changed)
@@ -2893,7 +2893,8 @@ engine's `OnShardFailed`, and the snapshot and compaction events
 (`OnSnapshotCreated`, `OnSnapshotCompacted`, `OnSnapshotRecovered`,
 `OnLogCompacted`, `OnLogDBCompacted`, `OnSnapshotRejected`) are delivered on the listener dispatcher, which holds no engine
 lock, so a listener may call any `Host` API except `Close`, including the
-synchronous `StopShard`. Payloads are `LeaderInfo`, `ShardFailedInfo`, `SnapshotInfo`,
+synchronous `StopShard`, but must not wait for a later notification (see
+[Listener dispatcher](#listener-dispatcher)). Payloads are `LeaderInfo`, `ShardFailedInfo`, `SnapshotInfo`,
 `ConnectionInfo`, `DiskInfo` and `EventShardInfo`.
 
 **There is deliberately no ordering guarantee** between dispatched

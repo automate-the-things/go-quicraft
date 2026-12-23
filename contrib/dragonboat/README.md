@@ -45,6 +45,8 @@ depend on Dragonboat or on [Pebble](https://github.com/cockroachdb/pebble).
     `NewNodeHostWithOptions` with `quicraft.WithMetrics`, and are exposed by
     that collector. `config.NodeHostConfig.EnableMetrics` is accepted and
     ignored.
+  - `config.NodeHostConfig.MaxSendQueueSize` and `MaxReceiveQueueSize` are
+    accepted and ignored. QuicRaft sizes its transport queues itself.
   - External snapshot files. A state machine that adds a file to the
     `ISnapshotFileCollection` during `SaveSnapshot` fails the snapshot with
     `statemachine.ErrSnapshotFilesNotSupported` rather than producing one
@@ -114,10 +116,10 @@ this table or the table names one the package does not export.
 | `RequestCompaction` | yes | Runs synchronously; the `SysOpState` is already complete. A shard that is not loaded is not compacted to `MaxUint64`: segment GC follows the existing compaction markers. |
 | `RequestDeleteReplica` | yes | A change invalid against the current membership fails at once, with a nil `RequestState`. |
 | `RequestLeaderTransfer` | yes | |
-| `RequestSnapshot` | yes | |
+| `RequestSnapshot` | yes | A non-zero `SnapshotOption.CompactionIndex` is refused with `CompactionIndexNotSupportedError`; use `CompactionOverhead`. |
 | `SetQueryTimeout` | no | QuicRaft extension: sets `QueryTimeout`; zero or negative restores no deadline. |
 | `StaleRead` | yes | |
-| `StartConcurrentReplica` | yes | On a host with a transport, `config.Config.MemberIdentities` names the founding members' identities. |
+| `StartConcurrentReplica` | yes | On a host with a transport, `config.Config.MemberIdentities` names the founding members' identities. With `config.Config.WaitReady` the call waits at most 30 seconds for a known leader, then logs a warning and returns nil: a nil error does not mean the shard is ready. |
 | `StartOnDiskReplica` | yes | As `StartConcurrentReplica`. |
 | `StartReplica` | yes | As `StartConcurrentReplica`. |
 | `StopReplica` | yes | |
@@ -135,7 +137,7 @@ this table or the table names one the package does not export.
 | `SyncRequestAddWitness` | yes | Refused on a host with a transport, which needs `SyncRequestAddWitnessWithIdentity`. |
 | `SyncRequestAddWitnessWithIdentity` | no | QuicRaft extension: `SyncRequestAddWitness` with the member's identity. |
 | `SyncRequestDeleteReplica` | yes | |
-| `SyncRequestSnapshot` | yes | |
+| `SyncRequestSnapshot` | yes | As `RequestSnapshot`. |
 
 Dragonboat v4 `NodeHost` methods this package does not provide: none. The
 package-level `WriteHealthMetrics` exists but writes nothing (see "Not

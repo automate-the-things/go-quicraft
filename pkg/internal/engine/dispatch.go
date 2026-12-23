@@ -54,7 +54,9 @@ const listenerQueueSize = 1024
 // the instance: the dispatcher goroutine holds no engine lock, so a listener may
 // call any Host API, including the synchronous StopShard. The exception is
 // Host.Close: it waits for this goroutine, so a listener that calls it waits
-// for itself.
+// for itself. So does a listener that waits for a later notification, as
+// Host.ExecuteOnLeader does while no leader is known; that work belongs on
+// another goroutine.
 //
 // # Ordering guarantee
 //

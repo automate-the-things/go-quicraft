@@ -200,7 +200,10 @@ hostCfg.EventListener = &config.EventListener{
 (`OnSnapshotCreated`, `OnSnapshotCompacted`, `OnSnapshotRecovered`,
 `OnLogCompacted`, `OnLogDBCompacted`, `OnSnapshotRejected`) run on a dedicated
 goroutine that holds no engine lock, so your handler may call any `Host` API
-except `Close`, including the synchronous `StopShard`. The other `EventListener` callbacks run on
+except `Close`, including the synchronous `StopShard`. Move a call that waits
+for a later notification to another goroutine: `ExecuteOnLeader` waits for the
+next `OnLeaderUpdated` while no leader is known, and that cannot run until your
+handler returns. The other `EventListener` callbacks run on
 the goroutine that produced the event and must return quickly without calling
 back into the `Host`. Do not assume any ordering
 between the two groups.

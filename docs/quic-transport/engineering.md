@@ -40,9 +40,9 @@ receive path refuses any message frame or snapshot that arrived over 0-RTT.
 Turning it on only opens a replay surface for non-quicraft clients.
 
 The transport is implemented in `pkg/internal/transport/` as a concrete
-`QUICTransport` type. There is no `Transport` interface: the engine holds
-`*QUICTransport` directly, because there is one implementation and the send path
-is hot. The underlying QUIC library is
+`QUICTransport` type. There is no `Transport` interface: the `Host` holds
+`*QUICTransport` directly and gives the engine an internal `transportSender`
+that wraps it and satisfies the engine's `MessageSender`. The underlying QUIC library is
 [quic-go](https://github.com/quic-go/quic-go) v0.66.0 (see `go.mod`).
 v0.60.0 is a hard floor, not merely the current requirement: below it, packet
 protection is built with the general `cipher.NewGCM` and a process panics under
@@ -110,7 +110,7 @@ getConnection(target, want)
     |-- RLock: check conns[target]
     |   |-- alive? return
     |   |-- dead? removeConnection + evictStreamsOwnedBy
-    |-- dialGroup.Do(target+want, dialAndPool)   // runs no user code
+    |-- dialGroup.Do(target+want, dialAndPool)   // runs no listener or log handler
     |   |-- turn = dialReports.take(target+want)  // place in report order
     |   |-- net.ResolveUDPAddr
     |   |-- net.SplitHostPort(target) -> host   (empty host => ErrEmptyDialHost)
@@ -118,6 +118,7 @@ getConnection(target, want)
     |   |-- clientTLS.ServerName = host
     |   |-- quicTr.Dial(ctx, addr, clientTLS, quicCfg)
     |   |-- peer identity == want, or close    // exact pin (see Identity pinning)
+    |   |-- PeerVerifier exchange, if one is set, or close   // calls the verifier
     |   |-- Lock: re-check cache, then conns[target] = conn
     |   |             connEpoch[target] = dialEpoch
     |   |-- go preOpenHeartbeatStream(target, conn)
@@ -297,7 +298,12 @@ unknown flag.
   arrive in time, or a connection that used 0-RTT is refused.
 - **Bounds.** Every `Prove` and `Verify` call runs under the exchange's
   context; a hook that does not return is left on its own goroutine and the
-  peer is refused (`PeerVerificationTimedOut`).
+  peer is refused (`PeerVerificationTimedOut`). One transport has at most 256
+  hook calls outstanding (`maxPeerHookCalls`): a call holds its slot until the
+  hook returns, so hooks that never return pin at most 256 goroutines, and a
+  call that gets no slot before the deadline is refused without reaching the
+  hook. A hook that succeeds after the deadline refuses the peer too: the
+  exchange checks its context after each hook and before it passes.
 - **Refusals.** The connection is closed with `QUICErrPeerProof` (`0xA`) and
   the redacted reason phrase. Locally the refusal is a `*PeerVerificationError`
   (`ErrPeerVerification`): the remote address, inbound or outbound, the reason
@@ -505,6 +511,9 @@ Key properties:
   error that the worker's `recover` cannot catch.
 - **Best-effort drop on full.** A full channel drops the message, counts
   `queue_full`, and Raft retransmits on the next heartbeat or replicate cycle.
+  With `MaxSendQueueBytes` set, a data message that would take the queue past
+  that size is dropped the same way. A queue holding no counted bytes always
+  takes one message, and heartbeats are not counted.
 - **Per-target send queues.** Each target address gets its own buffered queue and
   a dedicated `sendQueueWorker`, so a slow target cannot block a fast one.
 - **A batch is a coalescing artifact, never all-or-nothing.** Messages whose
@@ -567,24 +576,42 @@ as cluster membership changes, a worker that sees no traffic for
 `sendQueueIdleTimeout` (60 s) removes its queue from the `sendQueues` map and
 exits; the next `Send` to that target lazily recreates the queue.
 
-That idle-prune could race a producer that already holds the `*sendQueue` from
-`getOrCreateSendQueue`: the message would go into a channel whose worker has
-returned. To prevent this, each `sendQueue` carries a `closed atomic.Bool`, and
-`sendQueuesMu` orders the check and the send against the prune:
+That idle-prune introduces a race: a producer may have already obtained the
+`*sendQueue` from `getOrCreateSendQueue` and offer into a channel whose worker
+has just pruned the map entry and returned, leaving the message in an orphaned
+channel with no drainer. To close it, each `sendQueue` carries a
+`closed atomic.Bool`, set only under `sendQueuesMu` (write), and the offer
+(`tryEnqueue`) checks `closed` and sends under `sendQueuesMu` (read), so a
+message enters a queue only while it is open and enters exactly one queue:
 
-- The worker takes the `sendQueuesMu` **write lock** on idle timeout. If either
-  channel holds a message it keeps the queue. Otherwise it sets
-  `closed = true`, deletes the map entry and exits.
-- The enqueue path (`tryEnqueue`) checks `sq.closed` and does the channel send
-  under the `sendQueuesMu` **read lock**. If the queue is closed, it offers the
-  message to a fresh queue from `getOrCreateSendQueue` instead.
+- The idle prune checks that both channels are empty, sets `closed` and
+  deletes the map entry, all under the write lock, then exits.
+- `retireSendQueue` (a committed member removal) sets `closed` and deletes the
+  map entry under the write lock; the worker drains what is buffered and then
+  prunes itself.
+- The worker's close owns the end of a queue whose worker ends for good: the
+  worker on `Stop`, its terminal exit after a panic, and the supervisor's
+  stopped callback each call `closeSendQueue`, which sets `closed` under the
+  write lock **before** it releases the netfault copies and drains the data
+  channel. A producer that resolved the queue before `Stop` and offers after
+  that point finds it closed, asks for a fresh queue, and is refused because
+  the transport stopped. No caller holds `sendQueuesMu` when it calls
+  `closeSendQueue`.
 - `getOrCreateSendQueue` treats a `closed` queue as absent on both its RLock
   fast path and its write-locked double-check, so it never hands back a
   closed queue.
 
-A message therefore enters exactly one queue, and never one that is already
-closed. Best-effort delivery is preserved: full queues still drop and Raft
-retransmits.
+A producer that finds its queue closed takes a fresh one before it offers;
+the message is never sent and then re-sent. Best-effort delivery is preserved
+(full queues still drop and Raft retransmits), but a message cannot be
+silently lost into an orphaned channel.
+
+When `MaxSendQueueBytes` bounds the queues, each queue counts the encoded
+size of the data messages its channel holds (heartbeats are not counted).
+The offer reserves the bytes before the channel send and gives them back if
+the channel is full; the worker gives them back as it takes each message;
+`closeSendQueue` drops what the closed queue still holds and gives back its
+bytes, so a queue whose worker ended counts zero.
 
 ### Snapshot send
 
@@ -804,9 +831,10 @@ rejects cannot grow the goroutine count through their diagnostics. The cleanup
 sweep releases the connection-pool lock by `defer`, so a panic in it cannot
 leave the pool locked for the restarted sweep and every sender.
 
-**Critical windows.** The transport runs user code at three kinds of point:
+**Critical windows.** The transport runs user code at four kinds of point:
 a slog handler (any log call), an `EventListener` callback or the revocation
-`OnCertRevoked` notification, and a `MetricsCollector`. None of it runs between
+`OnCertRevoked` notification, a `MetricsCollector`, and the `PeerVerifier` hook,
+which runs during connection setup on a contained goroutine. None of it runs between
 a state change and the cleanup or hand-off that settles it. Inside a window
 like that, a panic or `runtime.Goexit` would skip the settlement. Each window
 is closed one of three ways:
@@ -854,8 +882,8 @@ transfers can never starve acceptance of replication and heartbeat streams:
 - `snapSem` (sized to `MaxConcurrentSnapshotRecv`, default 4) bounds concurrent
   **snapshot** receives.
 
-Every accepted stream first acquires a `streamSem` slot and holds it only while
-`handleStream` reads the stream's first frame header. On detecting
+Every accepted stream first acquires a `streamSem` slot. A data stream holds it
+until `handleStream` returns; a snapshot stream gives it up early. On detecting
 `FlagSnapshot`, `handleStream` releases the `streamSem` slot and acquires a
 `snapSem` slot for the duration of the (potentially multi-second) transfer; a
 `streamSemHeld` flag tracks ownership so the slot is released exactly once and
@@ -1394,9 +1422,8 @@ revocation is still enforced on session resumption.
   handshake, so `revokeCheckConnections` re-runs the verdict against every live
   inbound and outbound leaf on the 30 s cleanup tick and closes any that is no
   longer admissible with `QUICErrRevoked`. A checker *error* is treated the same
-  as revoked, matching the handshake posture. A connection
-  therefore survives at most one tick after this node learns of the revocation
-  (at the next CRL reload, or when the cached OCSP answer expires).
+  as revoked, matching the handshake posture. Post-revocation survival is
+  therefore bounded by one tick rather than by the process lifetime.
   The verdict is logged locally and deliberately kept out of the
   CONNECTION_CLOSE reason phrase, which travels to the peer verbatim.
 

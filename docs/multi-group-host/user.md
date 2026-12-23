@@ -306,10 +306,10 @@ decisions most deployments need to make:
 |---|---|---|
 | `RTTMillisecond` | 200 | your network's round trip, but keep the election timeout (`ElectionRTT` × `RTTMillisecond`) at 100 ms or more on a small or loaded host |
 | `ElectionRTT` / `HeartbeatRTT` | 10 / 1 | election timeout and heartbeat in RTT multiples; `ElectionRTT` must be at least 5 and at least twice `HeartbeatRTT` |
-| `MaxTotalInMemLogSize` | 0 (off) | host-wide limit in bytes; set it, or one client can grow memory until the process dies |
-| `MaxInMemLogSize` | 0 (off) | per-shard backpressure, in bytes |
+| `MaxTotalInMemLogSize` | 0 (off) | host-wide limit in bytes on the log the host holds: unapplied entries plus the entries the log store keeps. Set it, or one client can grow memory until the process dies. Reaching it refuses proposals with `ErrSystemBusy`; membership changes still pass |
+| `MaxInMemLogSize` | 0 (off) | per-shard limit in bytes, counted the same way; reaching it refuses proposals with `*BusyError`. A limit below 32 MiB (two frames) is logged once at start. See [Log memory limits](#log-memory-limits) |
 | `MaxWALDiskSize` | 0 (off) | in bytes; set it, or the WAL can fill the volume. See [Manage disk](#manage-disk) |
-| `KeyRotationInterval` | 0 (off) | 24h is a reasonable production value with a barrier; the minimum is 1s. Set `MaxRetainedEpochs` with it: 0 keeps every old key |
+| `KeyRotationInterval` | 0 (off) | 24h is a reasonable production value with a barrier; the minimum is 1s. Set `MaxRetainedEpochs` with it: at 0 a rotation purges no old key, and only a saved snapshot does ([Purge old DEKs](../seal-barrier/user.md#purge-old-deks)) |
 | `SnapshotEntries` | 100000 | entries between snapshots. Zero means the default; `config.SnapshotsDisabled` means manual only. Must exceed `CompactionOverhead` |
 | `SessionExpiryEntries` | 100000 | idle-session expiry, in applied entries. `config.SessionExpiryDisabled` turns it off |
 | `MaxTotalSessions` / `MaxSessionsPerOwner` | 16384 / 128 | session caps. Fixed when the shard is created |
@@ -343,6 +343,26 @@ none to compare against, and each replica applies its own `Config`.
 
 `MaxResponsesPerSession` limits cached responses per session, not the number of
 sessions.
+
+### Log memory limits
+
+A limit counts what is held, not only what is unapplied, so a shard whose log
+store cannot compact is refused before memory grows. What is never refused:
+replication, votes, snapshots and membership changes, so an operator can still
+remove a dead replica from a full shard. The memory is freed by a snapshot,
+which a shard requests when its stored log passes `SnapshotLogBytes` (default
+half of `MaxInMemLogSize`); with that trigger off and snapshots disabled, a
+full shard stays full until `RequestSnapshot`. A shard that holds nothing
+always takes one entry, however large.
+
+A follower forwards a proposal to the leader, and the leader checks it against
+its own limits too. When the leader refuses it, the caller's `Propose` on the
+follower ends at its deadline (`ErrTimeout`, which also matches
+`context.DeadlineExceeded`), and the leader tells the
+follower: if the follower's shard has a `MaxInMemLogSize`, its next proposals
+are refused at once with `*BusyError` until two election timeouts pass without
+a refusal. A follower without a shard limit is not told; each of its forwarded
+proposals ends at its deadline.
 
 ### Tuning
 
@@ -535,7 +555,10 @@ cfg.EventListener = &config.EventListener{
 
 Leader, read-readiness, campaign, shard-failure, compaction, snapshot-created
 and snapshot-rejected events arrive in order on one goroutine, and a handler may
-call back into the host, even `StopShard`. Every callback must return quickly. The full list is in
+call back into the host, even `StopShard`, but not `Close`. Move a call that
+waits for a later event to another goroutine: `ExecuteOnLeader` waits for the
+next leader event while no leader is known, and that event cannot arrive until
+the handler returns. Every callback must return quickly. The full list is in
 [api.md](api.md#event-listener).
 
 `OnShardFailed` fires once each time a shard's failure latch trips, and the
@@ -704,9 +727,9 @@ It restores the shard on one replica, under a new replica ID as the only
 member, and adds the others back one at a time; it can lose acknowledged
 writes, so read it in full first. An import with a new member list naming more
 than the importing replica, or on a replica whose log goes past the snapshot,
-is refused with `ErrImportMembershipUnsafe`. Exactly one host restores: before
-trying again on another host, stop the first and remove its data for the shard
-(`SyncRemoveData`).
+is refused with `ErrImportMembershipUnsafe`; 1.0.0-rc.2 does not refuse it.
+Exactly one host restores: before trying again on another host, stop
+the first and remove its data for the shard (`SyncRemoveData`).
 
 ## Upgrade
 

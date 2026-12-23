@@ -45,7 +45,11 @@ func newEtcdSuite() *perfresult.BenchmarkSuite {
 	if err != nil {
 		log.Fatal(err)
 	}
-	return perfresult.NewBenchmarkSuite("etcd", version)
+	s := perfresult.NewBenchmarkSuite("etcd", version)
+	// The 3-node and 5-node clusters exchange raft messages over mutual
+	// TLS 1.3 (generateSharedTLS); a 1-node cluster sends no transport traffic.
+	s.Config.TLS = true
+	return s
 }
 
 // ---------------------------------------------------------------------------

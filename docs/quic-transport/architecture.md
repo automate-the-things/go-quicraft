@@ -246,8 +246,7 @@ responder.
 The check is installed as `VerifyConnection`, not `VerifyPeerCertificate`, so
 resumed sessions are checked too. Live connections are re-checked on the 30 s
 cleanup tick, so a certificate revoked after admission loses its session
-within one tick of this node learning of the revocation (the next CRL reload,
-or the expiry of a cached OCSP answer).
+within one tick.
 
 ### Memory is budgeted before it is committed
 
@@ -477,7 +476,7 @@ Four things, all checkable:
    The tag is for the seal layer: Argon2id and ChaCha20-Poly1305 are compiled
    out rather than refused at runtime. It is also the only combination
    `make verify-fips` exercises.
-3. Run with `GOFIPS140=latest GODEBUG=fips140=only`.
+3. Build with `GOFIPS140=latest` and run with `GODEBUG=fips140=only`.
 4. Configure revocation `Mode: "crl"` with at least one CRL path, so the OCSP
    CertID is never computed.
 

@@ -108,7 +108,7 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 | Request | the persisted blob, then the strategy and credentials |
 | Response | Unsealed, with a DEK re-derived for every known epoch |
 | Errors (`SetSealedRootKey`) | `ErrNilSealedData`, `ErrInvalidSealedEpoch`, `ErrSealedEpochRollback`, `ErrInvalidSealedSalt`, `ErrTooManyKnownEpochs`, `ErrKnownEpochAboveCurrent`, `ErrInvalidSealedEpochs`, `ErrUnsupportedHKDFVersion`, `*AlgorithmMismatchError`, `ErrBarrierSuperseded` |
-| Errors (`Unseal`) | `ErrBarrierNotInit`, `ErrBarrierUnsealed`, `ErrBarrierSuperseded`, `ErrUnsealBackoff`, `ErrSealedStateUnauthenticated`, `ErrContextAADUnsupported`, `*UnsealError`, `*StatePersistError{Op:"claim"}` |
+| Errors (`Unseal`) | `ErrBarrierNotInit`, `ErrBarrierUnsealed`, `ErrBarrierSuperseded`, `ErrUnsealBackoff`, `ErrSealedStateUnauthenticated`, `ErrContextAADUnsupported`, `*UnsealError`, `*StatePersistError{Op:"claim"}`, `ErrInvalidRootKeySize`, `ErrNoBarrierEncryptor`, `*Error{Strategy:"unseal"}`, `ctx.Err()`, and errors from the strategy or the `AEADProvider` |
 | Permission | the credential |
 
 **`Unseal` writes**: it claims the blob (`LoadGeneration+1`) before the barrier
@@ -130,7 +130,7 @@ func (b *Barrier) EncryptWithEpochPinnedContext(dst, plaintext, contextAAD []byt
 |---|---|
 | Request | `dst` (may be nil), `plaintext`, and for the `*Context` forms the positional context bytes |
 | Response | `[Epoch:8 BE ‖ AlgID:1 ‖ Nonce:N ‖ Ciphertext ‖ Tag:16]`; the `*Epoch*` forms also return the epoch used |
-| Errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrInvocationLimitExceeded`, `ErrNonceReuse`, `ErrPlaintextTooLarge`, `ErrHardwareMode` (non-empty context on an encryptor without AAD capability), `*CipherError` |
+| Errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrInvocationLimitExceeded`, `ErrNonceReuse`, `ErrPlaintextTooLarge`, `ErrHardwareMode` (non-empty context on an encryptor without AAD capability), `*Error{Strategy:"encrypt"}` (the random source failed); a strategy with its own encryptor can also return that encryptor's errors |
 | Permission | none |
 
 The `Pinned` forms seal the frame and register its epoch in-flight under one
@@ -153,7 +153,7 @@ func (b *Barrier) DecryptForEpochContext(dst, ciphertext []byte, epoch uint64, c
 |---|---|
 | Request | ciphertext, and the exact context bytes used at encrypt time |
 | Response | plaintext |
-| Errors | `ErrBarrierSealed`, and `ErrDecryptionFailed` for everything else, a short frame included. A strategy with its own encryptor returns that encryptor's errors; `StrategyNone` returns `ErrCiphertextTooShort` for a short frame and `ErrNoneStrategyEncryptedData` for a frame an encrypting strategy wrote |
+| Errors | `ErrBarrierSealed`, and `ErrDecryptionFailed` for everything else, a short frame included. A strategy with its own encryptor returns that encryptor's errors, except that `DecryptWithContext` and `DecryptForEpochContext` return `ErrHardwareMode` for a non-empty context, before they look at the frame, when the encryptor has no AAD capability (`StrategyNone` has none). Without a context, `StrategyNone` returns `ErrCiphertextTooShort` for a short frame and `ErrNoneStrategyEncryptedData` for a frame an encrypting strategy wrote |
 | Permission | none |
 
 `ErrDecryptionFailed` is deliberately generic: unknown epoch, authentication
@@ -178,7 +178,7 @@ func (b *Barrier) DeregisterInFlightEpoch(epoch uint64)
 | | |
 |---|---|
 | `Rotate` response | the new epoch |
-| `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, `ErrKnownEpochsExhausted` (the barrier tracks `MaxKnownEpochs` epochs; purge first), then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), `*Error{Strategy:"state-mac"}` (re-stamping the state MAC) and `*StatePersistError{Op:"rotate"}`, in that order |
+| `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, `ErrKnownEpochsExhausted` (the barrier tracks `MaxKnownEpochs` epochs; purge first), `ErrInvalidSealedEpoch` (the epoch is already the largest a `uint64` holds; nothing is derived or persisted), then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), `*Error{Strategy:"state-mac"}` (re-stamping the state MAC) and `*StatePersistError{Op:"rotate"}`, in that order |
 | `PurgeEpochsBefore` response | the number of epochs dropped |
 | `PurgeEpochsBefore` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrPurgeCurrentEpoch` (`minEpoch` above the current epoch), then, only when something would be purged, `ErrNilSealedData`, `ErrNoStatePersister`, a root-key open error, `*Error{Strategy:"state-mac"}` and `*StatePersistError{Op:"purge"}` |
 | Permission | none |
@@ -230,12 +230,21 @@ func (b *Barrier) LoadGeneration() uint64
 func (b *Barrier) Config() BarrierConfig
 func (b *Barrier) InvocationCounter() InvocationCounter
 func (b *Barrier) NonceTracker() NonceTrackerProvider
+func (b *Barrier) UnsealedC() <-chan struct{}
+
+func (c ContextBinding) Binds() bool
+func (c ContextBinding) Resolved() bool // false only for ContextBindingUnresolved
 ```
 
 `SupportsContextAAD()` is safe to ask at any time and unsafe to remember; see
 [`engineering.md`](engineering.md) §2. `IsHardwareMode()` is
-true for both `ContextBindingUnsupported` and `ContextBindingPlaintext`;
-`IsPlaintextMode()` separates them.
+true whenever the strategy supplied its own encryptor (`ContextBindingDelegated`,
+`ContextBindingUnsupported` and `ContextBindingPlaintext`); `IsPlaintextMode()`
+picks out the last.
+
+`UnsealedC()` returns a channel that is closed once the barrier is unsealed, and
+is already closed if it is unsealed now. Each sealed period has its own channel:
+a waiter that wakes and finds the barrier sealed again calls `UnsealedC` again.
 
 ### Root-key access (rare)
 
@@ -253,7 +262,13 @@ the caller's copy. Only the caller's copy is at stake, because each call
 decrypts into a fresh enclave. **Do not zero the borrowed bytes yourself before
 `Destroy`**: that is a write to a read-only region and faults; `Destroy` is the
 release. `RootKey` returns an ordinary slice the caller must zero itself.
-Both return `ErrNoRootKeyAvailable` in no-encryption mode.
+Both return `ErrBarrierSealed` on a sealed barrier and `ErrNoRootKeyAvailable`
+in no-encryption mode.
+
+`StampSealedStateMAC` returns `ErrNilSealedData` for a nil `sealed` and
+`ErrBarrierSealed` on a sealed barrier. `StampSealedStateMACWithRootKey` returns
+`ErrNilSealedData` for a nil `sealed` and `ErrNoRootKeyAvailable` for an empty
+`rootKey`. Both also return the error of a MAC computation that failed.
 
 All three open the sealed root key, and `ctx` bounds that open: go-enclave hands
 it to the process sealer's provider, which may block. A context that has ended
@@ -400,7 +415,54 @@ func NewInvocationCounter(enabled bool, limit int64, rotationThreshold float64) 
 func NewNonceTracker(enabled bool) *InMemoryNonceTracker
 func NewSoftwareAEADProvider() *SoftwareAEADProvider
 func BoolPtr(v bool) *bool
+func AllowWeakKDFParams() func() // test-only: panics outside a test binary
+
+func (a SymmetricAlgorithm) KeySize() int
+func (a SymmetricAlgorithm) NonceSize() int
+func (a SymmetricAlgorithm) MaxPlaintextSize() uint64
+func (a SymmetricAlgorithm) Valid() bool
+
+const DefaultInvocationLimit int64 = 1 << 32
+const DefaultRotationThreshold float64 = 95.0
+const DefaultMaxTrackedNonces int64 = 4 << 20
+const NonceSize = 12
 ```
+
+`*InMemoryInvocationCounter` implements `InvocationCounter`, and
+`*InMemoryNonceTracker` implements `NonceTrackerProvider`:
+
+```go
+type InvocationCounter interface {
+    Increment() error
+    Count() int64
+    Limit() int64
+    Seed(count int64)
+    ShouldRotate() bool
+    GetRotationThreshold() float64
+    GetUsagePercentage() float64
+    Reset() error
+    IsEnabled() bool
+    Close() error
+}
+
+type NonceTrackerProvider interface {
+    CheckAndRecordNonce(nonce []byte) error
+    Contains(nonce []byte) bool
+    Count() int
+    Clear() error
+    IsEnabled() bool
+    SetEnabled(enabled bool)
+    Close() error
+}
+
+func (nt *InMemoryNonceTracker) SetMaxTrackedNonces(max int64)
+func (nt *InMemoryNonceTracker) MaxTrackedNonces() int64
+func (nt *InMemoryNonceTracker) Saturated() bool
+```
+
+A saturated tracker admits no new nonces and still rejects a repeat of one it
+holds. The sentinel and typed errors of the package are listed in
+[`engineering.md`](engineering.md) §3, and the configuration fields in §4.
 
 | Algorithm | ID | Key | Nonce | Auto-selected |
 |---|---|---|---|---|

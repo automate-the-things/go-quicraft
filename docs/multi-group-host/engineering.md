@@ -139,8 +139,9 @@ StartShard(members, join, create, cfg)
   | 15. OnNodeReady, on the caller's goroutine
 ```
 
-Address routing uses the effective (recovered) membership, not the caller's
-map, which only supplies an address for a recovered member that has none.
+On a restart, address routing uses exactly the recovered membership (voters,
+observers and witnesses) and does not consult the caller's map. The map supplies
+addresses only when no membership was recovered.
 
 ## Crash recovery
 
@@ -355,8 +356,10 @@ Procedure:
       and committed. `StopShard` returns only once the commit worker will
       store nothing more for the old incarnation, and the new incarnation
       rebuilds its range from LogDB, so the value read after the restart
-      covers every entry the survivor stored. Anything the restarted
-      shard stores later only raises the value. Read after quorum was
+      covers every entry the survivor stored. What the restarted shard
+      stores later never removes a committed entry: it can replace
+      uncommitted entries at the end of the log, so a later reading may be
+      lower and still covers every committed entry. Read after quorum was
       lost, it covers every entry this survivor stored as one of a quorum
       that committed it: that quorum acknowledged the entry before it
       committed, and so before the loss. Then close the host, or stop the
@@ -649,12 +652,29 @@ Procedure:
    that failed part-way) is refused with an error matching `ErrInvalidOperation`;
    retry `RemoveData` to finish it first.
 
-   Go on only after `ImportSnapshot` has returned nil: a replica started without
-   the import elects itself **empty**. If it returned an error or the host
-   crashed, repeat the import with the same artifact and options before any
-   start. If the repeat returns `*ImportSnapshotDirExistsError`, remove this new
-   replica's data with `SyncRemoveData` and begin step 4 again under another new
-   replica ID.
+   Go on only after `ImportSnapshot` has returned nil, or after the completed
+   import described below: a replica started without the import elects itself
+   **empty**. If it returned an error or the host crashed, repeat the import with
+   the same artifact and options before any start. If the repeat returns
+   `*ImportSnapshotDirExistsError`, remove this new replica's data with
+   `SyncRemoveData` and begin step 4 again under another new replica ID.
+
+   The repeat can also return `*ImportSnapshotOutOfDateError`. Read its fields
+   with `errors.As`:
+
+   - `ReplicaID` is this step's new replica and `Recorded` equals `Index`: the
+     earlier import had finished, and the host crashed before you saw it return.
+     An unfinished import would have been completed by the repeat, which returns
+     nil. This holds only if the artifact and the options are the ones the
+     earlier import used. Go on to step 5. If you are not sure they are the
+     same, remove this new replica's data with `SyncRemoveData` and begin step 4
+     again under another new replica ID.
+   - Anything else is a real refusal: the host already held other data for the
+     shard. Do not start the replica and remove nothing. Begin step 4 again on a
+     host that holds no data for the shard, under a new replica ID.
+
+   In every case `SyncRemoveData` is only for the new replica this step created.
+   Keep the artifact and every survivor's data.
 
 5. **Check the artifact, start it and check the data.** Before anything is
    removed, read the index recorded in the header of the artifact this host
@@ -677,21 +697,36 @@ Procedure:
    identity of every replica already a member plus the new one, and wait until its membership lists
    the new member before adding the next. Each catches up from the restored
    replica. Replacements for the lost hosts are added the same way. The joiner's
-   `cfg.ReplicaID` is the new replica ID. This code is the body of
-   `rejoinReplica` in `pkg/host_rejoin_example_test.go`, which
-   `TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID` runs:
+   `cfg.ReplicaID` is the new replica ID. `rejoinReplica` in
+   `pkg/host_rejoin_example_test.go`, which
+   `TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID` runs, makes the same add
+   and start:
 
    ```go
    members[9] = joiner.NodeIdentity() // members: replica ID -> identity of every member
-   if err := leader.SyncRequestAddNodeWithIdentity(ctx, shardID, 9, joinerAddr, members[9], 0); err != nil {
-       return err
+   addErr := leader.SyncRequestAddNodeWithIdentity(ctx, shardID, 9, joinerAddr, members[9], 0)
+   if addErr != nil && !quicraft.MaybeApplied(addErr) {
+       return addErr // refused: this call changed nothing
    }
+   // The add committed, or it may have: start the joiner in both cases.
    cfg.ReplicaID = 9
    cfg.MemberIdentities = maps.Clone(members)
    if err := joiner.StartShard(nil, true, create, cfg); err != nil {
-       return err
+       return errors.Join(err, addErr)
    }
+   return addErr // not nil: reconcile the membership before any other add
    ```
+
+   When `MaybeApplied` is true for the add's error, the add may have committed or
+   may still commit. If it did, the restored replica needs the joiner for quorum,
+   and until the joiner runs even `SyncGetShardMembership` can time out. So start
+   the joiner first, with the replica ID, address and identity of the add. Then
+   call `SyncGetShardMembership` on the leader, with a new context, until it
+   answers. If `Nodes` lists the joiner, the add is done. If not, repeat the same
+   add, with the same replica ID, address and identity, and leave the joiner
+   running; `ErrNodeAlreadyExists` then means the first add has committed, so
+   read the membership again. Do not add another replica until `Nodes` lists
+   this one.
 
    Open each closed host again with `NewHost` before `SyncRemoveData`, which a
    closed host refuses with `ErrClosed`. If step 2.1 used a network block, lift
@@ -1156,7 +1191,7 @@ and rotation is between the other two from then on.
 ### Other hot-path structures
 
 - **Cache-line padding.** `Node.commitPending` and `Node.lastApplied` are each
-  padded to 128 bytes, the adjacent-line prefetch pair on x86 and ARM, so the
+  padded to at least 128 bytes, the adjacent-line prefetch pair on x86 and ARM, so the
   step worker's reads and the apply worker's writes do not share a line.
 - **`LogReader` term cache.** A fixed ring of `maxTermCacheEntries` (100,000)
   `(index, term)` pairs allocated once: O(1) append, O(log n) lookup and trim.
@@ -1212,7 +1247,7 @@ default is a trap:
 | `HostConfig.MaxWALDiskSize` | 0 (unbounded) | without it the WAL fills the volume and a failed `fdatasync` poisons the store |
 | `HostConfig.NoSyncWAL` | false | tests and container benchmarks only; outside a test binary `Validate` refuses it with `ErrNoSyncWALOutsideTest`, in one it logs a warning |
 | `HostConfig.KeyRotationInterval` | 0 | no scheduled rotation; 24h is a reasonable production value. Budget-driven rotation runs whenever a barrier is configured |
-| `HostConfig.MaxRetainedEpochs` | 0 (retain all) | see [seal-barrier](../seal-barrier/user.md) |
+| `HostConfig.MaxRetainedEpochs` | 0 (no purge after a rotation) | see [seal-barrier](../seal-barrier/user.md) |
 | `Config.SnapshotEntries` | 100000 | zero selects the default; use `config.SnapshotsDisabled` |
 | `Config.SessionExpiryEntries` | 100000 | zero selects the default; use `config.SessionExpiryDisabled` |
 | `Config.CheckQuorum`, `PreVote` | nil = enabled | use `config.BoolPtr(false)` to disable; each logs a warning |

@@ -46,7 +46,7 @@ folder `docs/<feature>/` is the detail behind its row; where a row links an
 | pq-key-exchange | shipped | The TLS 1.3 handshake offers a post-quantum hybrid group first, per RFC 10024 (ECDH plus FIPS 203 ML-KEM-768): `X25519MLKEM768` then `SecP256r1MLKEM768` in the non-FIPS build, `SecP256r1MLKEM768` in the FIPS build, which the Go fips140 module accepts under `fips140=only` (`TestFIPSOnlyNegotiatesHybrid`). The classical groups follow, X25519 never in a FIPS build; the two builds share `SecP256r1MLKEM768` and P-256, so a mixed fleet negotiates a hybrid. No quicraft format version changes. | [quic-transport/](quic-transport/), #412 |
 | wire-protocol | shipped | A fixed-layout binary wire format with no protobuf, in two version namespaces. The transport version bumps with every layout change, inside a two-release window. A disk layout changes only when the new build reads the old one, because every candidate opens the data directories of the candidate before it. Directories written by v1.0.0-rc.1 or earlier are wiped, not opened. [architecture.md](wire-protocol/architecture.md) | [wire-protocol/](wire-protocol/) |
 | log-storage | shipped | A 16-shard WAL (directory shard `shardID % 16`) with no embedded database; the `LogDB` interface, recovery, compaction and repair. [architecture.md](log-storage/architecture.md) | [log-storage/](log-storage/) |
-| snapshots | shipped | Snapshot creation, streaming over QUIC, import and export, and re-encryption. [architecture.md](snapshots/architecture.md) | [snapshots/](snapshots/), [#1600](../../../issues/1600), [#1604](../../../issues/1604) |
+| snapshots | shipped | Snapshot creation, streaming over QUIC, import and export, and re-encryption. [architecture.md](snapshots/architecture.md) | [snapshots/](snapshots/), [#1553](../../../issues/1553), [#1556](../../../issues/1556), [#1600](../../../issues/1600), [#1604](../../../issues/1604) |
 | state-machines | shipped | Three interfaces an embedder implements (in-memory, concurrent, on-disk), the RSM adapter, and the reference KV backends. [architecture.md](state-machines/architecture.md) | [state-machines/](state-machines/) |
 | client-sessions | shipped | At-most-once proposal delivery through client sessions. [architecture.md](client-sessions/architecture.md) | [client-sessions/](client-sessions/) |
 | write-batching | shipped | The proposal aggregator (at-least-once, no deduplication) and the write-durability modes. [architecture.md](write-batching/architecture.md) | [write-batching/](write-batching/) |
@@ -125,7 +125,7 @@ v1.0.0 is tagged only on the owner's word, and only when all of this holds too:
 
 - go-enclave is at a public release, because its types are part of this
   library's public API (memory-enclave, #427). Not met: `go.mod` requires
-  v0.13.0-alpha.
+  v0.13.6-alpha.
 - go-trusted-platform is dev complete, every seam row its SPEC names on
   go-quicraft is shipped, and every library below it has a stable, complete
   API. Not met: it is decided outside this repository.
@@ -137,7 +137,10 @@ v1.0.0 is tagged only on the owner's word, and only when all of this holds too:
 - The transport version bumps with every layout change, and a disk
   discriminator moves only when the new build reads the old layout
   ([compatibility/engineering.md](compatibility/engineering.md#version-discriminators)).
-- These stay true: no deprecated API and no legacy decoder; a sealed root key
+- These stay true: no deprecated API; a build decodes the current layout of
+  each format, the older layouts the release before it can have left in a data
+  directory and the two wire versions of its window, and nothing older; data
+  written by v1.0.0-rc.1 or earlier has no decoder; a sealed root key
   without metadata or with an unknown KDF is refused; the data directory has an
   exclusive lock and a host identity check; the compaction floor is durable and
   recovery with a missing log prefix fails closed; session settings agree

@@ -444,8 +444,8 @@ type Config struct {
 	// replicaID of shard shardID, or "" when none is bound. It pins outbound
 	// traffic to the replica it is for: a message, or a snapshot, is written
 	// only to a connection whose peer presents its destination's identity,
-	// and a dial is refused unless the peer presents the identity of some
-	// replica routed to the dialed address. The TLS handshake alone proves
+	// and a dial is kept only when the peer presents exactly that identity.
+	// The TLS handshake alone proves
 	// only a certificate from the cluster CA whose SAN covers the host, which
 	// a wildcard or shared-SAN certificate held by anyone on the path to that
 	// address also satisfies. Nil disables pinning; the host always sets it.

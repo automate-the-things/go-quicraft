@@ -38,10 +38,11 @@ type ConfigChange struct {
 	// AddWitness, UpdateWitnessPolicy, or UpdateWireVersion.
 	Type uint64
 	// ReplicaID is the target replica for the membership change.
-	// Unused (zero) for UpdateWitnessPolicy.
+	// Unused (zero) for UpdateWitnessPolicy and UpdateWireVersion.
 	ReplicaID uint64
 	// Address is the network address for the replica being added.
-	// Empty for RemoveNode and UpdateWitnessPolicy operations.
+	// Empty for RemoveNode, UpdateWitnessPolicy and UpdateWireVersion
+	// operations.
 	Address string
 	// Initialize indicates whether the replica needs initial state.
 	Initialize bool
@@ -56,8 +57,8 @@ type ConfigChange struct {
 	WireVersion uint64
 	// NodeIdentity is the stable cryptographic node identity to commit for
 	// the replica being added — the value quicraft.NodeIdentity derives from
-	// that node's leaf certificate. Empty for RemoveNode and
-	// UpdateWitnessPolicy, and empty for an add whose caller supplied none.
+	// that node's leaf certificate. Empty for RemoveNode, UpdateWitnessPolicy
+	// and UpdateWireVersion, and empty for an add whose caller supplied none.
 	//
 	// An empty value is a real, encoded state (a zero length prefix), never an
 	// absent field. There is no address-based authorization to fall back on:
