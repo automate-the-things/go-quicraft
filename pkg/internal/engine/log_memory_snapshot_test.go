@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -322,5 +323,65 @@ func TestSnapshot_HostPressureAsksLargestShardFirst(t *testing.T) {
 	req, ok := takeRequest(p)
 	if !ok || req.shardID != 2 || !req.byteTriggered {
 		t.Fatalf("request for shard %d (queued %v), want a byte-triggered request for shard 2", req.shardID, ok)
+	}
+}
+
+// NewEngine gives the snapshot pool the host's log limit, so the host check
+// can run; a limit of 0 or NoLimit leaves it off.
+func TestSnapshot_EngineWiresHostLogLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit uint64
+		want  uint64
+	}{
+		{"set", 1 << 20, 1 << 20},
+		{"zero", 0, 0},
+		{"no limit", config.NoLimit, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newTestHostConfig()
+			cfg.MaxTotalInMemLogSize = tc.limit
+			e := NewEngine(cfg, newByteLogDB(), newTestSender(), nil, nil, nil)
+			if got := e.snapshots.hostLogBytesLimit; got != tc.want {
+				t.Fatalf("host log limit %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// Unloading a shard removes its retry record, including one recorded by a
+// snapshot that finishes while the unload runs.
+func TestSnapshot_UnloadRemovesByteRetry(t *testing.T) {
+	cfg := newTestHostConfig()
+	cfg.NumWorkers = 1
+	e := NewEngine(cfg, nil, newTestSender(), nil, nil, nil)
+	p := e.snapshots
+	nodeCfg := config.Config{ShardID: 7, ReplicaID: 1}
+	nodeCfg.SetDefaults()
+	node := NewNode(nil, nil, nil, nodeCfg, nil, "", nil)
+	e.LoadNode(node)
+
+	req := snapshotRequest{shardID: 7, replicaID: 1, node: node, save: true, byteTriggered: true}
+	p.noteByteSnapshotOutcome(req, errors.New("save failed"))
+	if !p.byteRetryPending(node) {
+		t.Fatal("no retry recorded after a failed save")
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			p.noteByteSnapshotOutcome(req, errors.New("save failed"))
+		}
+	}()
+	e.UnloadNode(7)
+	wg.Wait()
+
+	p.byteRetryMu.Lock()
+	_, ok := p.byteRetry[7]
+	p.byteRetryMu.Unlock()
+	if ok {
+		t.Fatal("retry record kept after the shard unloaded")
 	}
 }
