@@ -1,10 +1,10 @@
 ### Changed
 
-- Dependencies (#1202): golang.org/x/crypto v0.59.0 -> v0.61.0,
+- Dependencies (#1202): golang.org/x/crypto v0.59.0 -> v0.62.0,
   golang.org/x/sys v0.50.0 -> v0.51.0,
   github.com/prometheus/common v0.72.0 -> v0.74.0 and
   github.com/prometheus/procfs v0.22.0 -> v0.23.0 (indirect), and
-  golang.org/x/net v0.62.0 -> v0.64.0 (indirect); the nested modules are
+  golang.org/x/net v0.62.0 -> v0.65.0 (indirect); the nested modules are
   tidied to match. The x/net that gosec is built with (`XNET_VERSION` in
   `scripts/tool-pins.sh`) is v0.65.0.
 - Base image: the pin in `scripts/tool-pins.sh` and

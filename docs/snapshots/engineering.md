@@ -283,11 +283,12 @@ value, never the current configuration.
 
 The tree roots at `<Config.DataDir>/shard-<N>/` for a shard with a `DataDir`.
 
-`snapshot.meta` is self-describing and grows only by appending body fields. The
-parser still reads older records for what they carry (the DEK purge-floor scan
-learns an epoch from one), but recovery refuses any record without
-`DataLen`/`DataHash`. The byte layout is in the `snapshot.meta` section of
-[Compatibility](../compatibility/engineering.md#6-snapshotmeta).
+`snapshot.meta` carries its own version and body length. A layout change bumps
+the version, and a version outside the supported set is refused. The parser
+still reads a shorter body of a supported version for what it carries (the DEK
+purge-floor scan learns an epoch from one), but recovery refuses any record
+without `DataLen`/`DataHash`. The byte layout is in the `snapshot.meta` section
+of [Compatibility](../compatibility/engineering.md#6-snapshotmeta).
 
 **`ExportPath` exports** write the same pair. Each file is staged as a temp in
 the export directory, fsynced, closed and renamed into place, `snapshot.dat`
@@ -404,16 +405,17 @@ lease, and its recovery never touches the state machine.
 
 A save holds no lease while it streams, so `UnloadNode` does not wait for a
 snapshot save to finish. That is deliberate. A save only reads the state
-machine, and it can stream for a long time after its capture point, so it
-should not hold up a shard stop. It takes the node's write lease only briefly,
-for each step that writes into the replica's snapshot tree: creating its
-`.save-*` stage, writing `snapshot.meta`, and the rename that publishes it. A
-node that has stopped refuses the lease and the save returns `ErrStopped`, so
-once `UnloadNode` returns no save can create or publish anything in a tree a
-later `RemoveData` deletes. The state machine adapter covers the save instead: the stream
-holds `streamGuard` until it ends, so `Close` waits for it, and a save that
-starts after `Close` returns `ErrClosed` (see
-[state-machines/engineering.md](../state-machines/engineering.md)).
+machine, and it can stream for a long time after its capture point, so it should
+not hold up a shard stop. It takes the node's write lease only briefly, for
+three steps: creating its `.save-*` stage, writing `snapshot.meta`, and the
+rename that publishes it. A node that has stopped refuses the lease and the save
+returns `ErrStopped`, so once `UnloadNode` returns no save can create a stage or
+publish a snapshot. The data file, and the temporary decrypted copy an
+`ExportPath` save makes, are written inside the existing stage without a lease,
+so a running save can still write there until it ends. The state machine adapter
+covers the save instead: the stream holds `streamGuard` until it ends, so
+`Close` waits for it, and a save that starts after `Close` returns `ErrClosed`
+(see [state-machines/engineering.md](../state-machines/engineering.md)).
 
 The re-drive bound matters because a replica holding entries
 still votes and can win an election, and as leader it commits entries it

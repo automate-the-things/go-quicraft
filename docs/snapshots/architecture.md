@@ -170,8 +170,9 @@ binding, and one WARN per process says so.
   artifact fails on the frame it now ends with, frames appended after a terminal
   frame fail on that terminal frame, and an artifact truncated to nothing is
   `ErrSnapshotCorrupt`, since a sealed artifact always has at least one frame. A
-  barrier that cannot bind context gets no positional binding and so only the
-  zero-frame rule.
+  barrier that cannot bind context gets no positional binding, so its frames
+  carry only the zero-frame rule, and truncation is otherwise caught by
+  `DataLen`/`DataHash`.
 
 ### Epoch pinning
 
@@ -240,9 +241,9 @@ and is refused as `*SnapshotArtifactError`.
    follower: reassemble ─▶ re-encrypt under the RECEIVER'S barrier
         ─▶ staged snapshot.dat + snapshot.meta, fsync ─▶ publish the directory
         ─▶ InstallSnapshot to raft ─▶ await raft's verdict
-             adopted:  LogDB.SaveSnapshot ─▶ log floor ─▶ state-machine recovery
+             adopted:  raft acknowledges the leader (ReplicateResp);
+                       LogDB.SaveSnapshot ─▶ log floor ─▶ state-machine recovery
              refused / declined / superseded: discard the unrecorded directory
-        ─▶ SnapshotReceived back to the leader
 
  RECOVER
    snapshot.meta must exist and carry DataLen + DataHash; verify them
@@ -301,9 +302,10 @@ nothing can vouch for its artifact, and there is no unverified path.
 - **A snapshot carries membership**, so importing one changes who this replica
   believes the cluster is. `ImportSnapshot` is therefore a deliberate,
   offline-only operation.
-- **No at-rest tail-truncation detection without positional binding.** The
-  `Final` flag needs a barrier that binds context; a plaintext `snapshot.dat` is
-  protected by `DataLen`/`DataHash` only.
+- **No authenticated tail-truncation detection without positional binding.** The
+  `Final` flag needs a barrier that binds context. Without one,
+  `DataLen`/`DataHash` still catch accidental truncation, but not a writer who
+  also rewrites `snapshot.meta`.
 
 ## Component boundaries
 

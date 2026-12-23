@@ -636,8 +636,9 @@ streams:
 
 **There is no in-stream acknowledgment.** The sender writes the chunks and
 closes; it does not wait for the receiver to confirm them. Delivery is confirmed
-at the raft layer instead, through the `SnapshotStatus` path described in
-[Snapshot transfer sequencing](#snapshot-transfer-sequencing).
+at the raft layer instead, by the follower's `ReplicateResp` once its raft has
+processed the install. `SnapshotStatus` tells the leader only how the send
+ended; see [Snapshot transfer sequencing](#snapshot-transfer-sequencing).
 
 **Deadlines.** Every chunk write is preceded by
 `SetWriteDeadline(now + snapshotChunkWriteDeadline)` (30 s), far longer than the
@@ -680,8 +681,10 @@ re-sends of the same snapshot *index*, which are otherwise indistinguishable.
 control messages `snapshotCtrlDeliverAttempts` (5) times with a
 `snapshotCtrlDeliverBackoff` (100 ms) pause, because these messages have no
 protocol-level retransmission: a dropped status leaves the leader's remote
-paused in snapshot state with no ack countdown armed. Full state-machine detail
-lives in [Raft Protocol](../raft-consensus/engineering.md).
+paused in snapshot state until the follower's acknowledgment arrives or the
+backstop countdown armed when the send began (`snapshotTransferTicks`, 60 ticks)
+runs out. Full state-machine detail lives in [Raft
+Protocol](../raft-consensus/engineering.md).
 
 ## Receive path
 
@@ -1093,11 +1096,12 @@ reason message frames are.
 **Rate-limit bounds:** A per-chunk sleep is capped at `maxRateLimitChunkSleep`
 (5 s) so a pathologically small configured rate cannot compute a multi-day sleep
 that holds the concurrency semaphore and memory budget for the entire duration.
-The configured rate is still honored on average across chunks. As a complementary
-guard at the config boundary, `TransportConfig.Validate` rejects any non-zero
-`MaxSnapshotReceiveRate` below `MinMaxSnapshotReceiveRate` (64 KB/s); a value of 0
-selects the default. The 5 s ceiling is a defense-in-depth backstop behind that
-minimum-rate floor.
+A chunk whose sleep is capped arrives faster than the configured rate, and the
+difference is not made up later: with 2 MiB chunks, rates below about 410 KiB/s
+are not reached. As a complementary guard at the config boundary,
+`TransportConfig.Validate` rejects any non-zero `MaxSnapshotReceiveRate` below
+`MinMaxSnapshotReceiveRate` (64 KB/s); a value of 0 selects the default. The 5 s
+ceiling is a defense-in-depth backstop behind that minimum-rate floor.
 
 **Memory budget safety:** `receiveChunks` uses a `defer` statement to restore
 `charged` to the memory budgets on all exit paths, including early returns
