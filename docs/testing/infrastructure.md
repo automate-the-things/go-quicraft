@@ -228,8 +228,7 @@ recovery path shows up as a race rather than a wrong answer.
 
 ### Fuzzing
 
-Every package but the last has a `make fuzz-<pkg>` target and the
-`quicraft_fuzz` tag:
+Every package has a `make fuzz-<pkg>` target and the `quicraft_fuzz` tag:
 
 | Package | Target | Surface |
 |---|---|---|
@@ -244,7 +243,7 @@ Every package but the last has a `make fuzz-<pkg>` target and the
 | `pkg/batch` | `fuzz-batch` | batch decoding |
 | `pkg/crypto/shamir` | `fuzz-shamir` | secret sharing |
 | `pkg/sm/kv` | `fuzz-kv` | KV command decoding, agreement between the two stores |
-| `pkg/internal/rsm` | none; untagged | client-session entries give the same results in any batch shape |
+| `pkg/internal/rsm` | `fuzz-rsm` | client-session entries give the same results in any batch shape |
 
 Every target has `f.Add` seeds. The committed corpus is under
 `<pkg>/testdata/fuzz/<Target>/`. The nightly run and `fuzz.yml` upload the
@@ -269,7 +268,7 @@ Three different things are called fuzzing here:
   without a calibrated budget fails the gate instead of running unbounded.
 
   The target covers the packages in `FUZZ_MUT_PKGS`; `release.yml` runs it for
-  proto, transport, session, raft, waldb and seal.
+  every package in the table above, `pkg/internal/rsm` included.
 
 The search stays off the pull-request path: a crash it finds depends on the RNG
 schedule, and failing unrelated pull requests at random is how a gate stops
@@ -278,7 +277,7 @@ being trusted.
 | Workflow | Starts | Targets | Budget per target |
 |---|---|---|---|
 | `consensus-nightly.yml` | daily | every raft, session and engine target, one at a time (`fuzz-one`) | 360s |
-| `fuzz.yml` | by hand | the eleven tagged packages | a calibrated execution count, or the `execs` input |
+| `fuzz.yml` | by hand | the twelve packages in the table above | a calibrated execution count, or the `execs` input |
 | `batch.yml`, `fuzz` job | by hand, `jobs` set to `all` or `fuzz` | every target, over 8 shards | the `fuzztime` input, default 20m |
 
 `fuzz.yml` and the release gate budget by execution count. With a duration

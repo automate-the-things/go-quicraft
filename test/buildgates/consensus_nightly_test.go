@@ -181,8 +181,35 @@ func runsSuite(run string, s consensusSuite) bool {
 // annotation naming the replay command.
 func isMessageLine(l string) bool {
 	l = strings.TrimSpace(l)
-	return strings.HasPrefix(l, "#") || l == "echo" || l == "printf" ||
-		strings.HasPrefix(l, "echo ") || strings.HasPrefix(l, "printf ")
+	if strings.HasPrefix(l, "#") {
+		return true
+	}
+	fields := strings.Fields(l)
+	return len(fields) > 0 && (fields[0] == "echo" || fields[0] == "printf")
+}
+
+// TestIsMessageLine_EchoAndPrintfAnyBlank verifies that a line printing a
+// suite's command with echo or printf, whether a space or a tab follows the
+// command word, does not count as a run of the suite, and that the bare
+// suite command does.
+func TestIsMessageLine_EchoAndPrintfAnyBlank(t *testing.T) {
+	suite := consensusSuites[2] // make ci-netfault
+	for _, tc := range []struct {
+		name string
+		run  string
+		want bool
+	}{
+		{"echo and a space", "echo make ci-netfault", false},
+		{"echo and a tab", "echo\tmake ci-netfault", false},
+		{"printf and a space", "printf '%s\\n' 'make ci-netfault'", false},
+		{"printf and a tab", "printf\t'%s\\n' 'make ci-netfault'", false},
+		{"indented echo and a tab", "  echo\t\"make ci-netfault\"", false},
+		{"the bare command", "make ci-netfault", true},
+	} {
+		if got := runsSuite(tc.run, suite); got != tc.want {
+			t.Errorf("%s: runsSuite(%q) = %v, want %v", tc.name, tc.run, got, tc.want)
+		}
+	}
 }
 
 // consensusNightlyProblems lists what keeps the workflow from being the

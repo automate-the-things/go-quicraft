@@ -270,8 +270,8 @@ blob whose field is empty or names another strategy with `ErrStrategyMismatch`.
 It records its KDF version in `SealedRootKey.Metadata[0]`.
 That byte is required: `UnsealRootKey` refuses metadata shorter than it, and a
 version byte naming no known KDF, with `ErrKDFUnsupportedVersion` before any key
-derivation runs. There is no fallback to the strategy's configured KDF, so such
-a blob is wiped and resealed.
+derivation runs. There is no fallback to the strategy's configured KDF: restore
+the genuine blob.
 
 A `LogDB` backend persists `DataDir` in every bootstrap record, so
 `Host.ImportSnapshot` takes a record's `DataDir`, `""` included, as the
@@ -287,7 +287,10 @@ it, so a tag over any other field set, including version 1, is refused with
 
 A blob with no MAC at all is refused with the same error, and there is no
 switch to accept it: accepting an absent MAC would be a downgrade an attacker
-triggers by deleting the field. The remedy for either is to wipe and reseal.
+triggers by deleting the field. A wrong `DeploymentID` gives the same error, so
+[check the configuration and the blob](../seal-barrier/user.md#troubleshooting)
+first. Wipe and reseal only a blob in an old format, and only with a verified
+backup.
 Embedders that re-wrap the root key themselves (password change, rekey, key
 import, Shamir re-split) must stamp the MAC last, after the ciphertext:
 `(*Barrier).StampSealedStateMAC(ctx, sealed)` with the barrier unsealed, or
@@ -417,7 +420,8 @@ unknown shard returns zero, which reads as previous. Only a shard committed
 at the build's current version sends the current pair. A batch mixing shards
 takes the lowest effective version among them, and a snapshot stream fixes
 its version when it starts, so a switch mid-transfer cannot split it. A message
-type new in the release is sent only on a switched shard.
+type new in the release is sent only on a switched shard, so a release that adds
+one bumps `proto.WireVersion` even when no layout changes.
 
 ### A v1.0 node meeting the next version
 

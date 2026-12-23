@@ -1348,6 +1348,91 @@ func TestPrometheus_UnregisterShard_DeletesSeries(t *testing.T) {
 	}
 }
 
+// TestPrometheus_UnregisterShard_OverlappingFallbackSampleStaysDeleted holds a
+// fallback sample between its tombstone check and its series lookup while
+// UnregisterShard runs. The teardown must wait for the lookup and then delete
+// what it created; if the check and the lookup were two steps, the teardown
+// would finish first and the sample would re-create the deleted series.
+func TestPrometheus_UnregisterShard_OverlappingFallbackSampleStaysDeleted(t *testing.T) {
+	c := newPerShardTestCollector()
+	const shard = uint64(43)
+	const name = "quicraft_raft_elections_total"
+
+	checked := make(chan struct{})
+	release := make(chan struct{})
+	c.afterFallbackCheck = func() {
+		close(checked)
+		<-release
+	}
+
+	sampled := make(chan struct{})
+	go func() {
+		defer close(sampled)
+		c.IncElection(shard)
+	}()
+	<-checked
+	c.afterFallbackCheck = nil
+
+	unregistered := make(chan struct{})
+	go func() {
+		defer close(unregistered)
+		c.UnregisterShard(shard)
+	}()
+	select {
+	case <-unregistered:
+		// The teardown did not wait for the lookup in flight. Let the
+		// sample finish; the assertion below reports the re-created series.
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	<-sampled
+	<-unregistered
+
+	if shardSeriesExists(t, c.Registry, name, "43") {
+		t.Fatal("a fallback sample overlapping UnregisterShard re-created the deleted series")
+	}
+	c.IncElection(shard)
+	if shardSeriesExists(t, c.Registry, name, "43") {
+		t.Fatal("a sample after UnregisterShard re-created the deleted series")
+	}
+}
+
+// TestPrometheus_RegisteredShardPathTakesNoLockAndDoesNotAllocate shows the
+// pre-bound path is untouched by the teardown lock: it records while the
+// lock is held for writing, and it allocates nothing.
+func TestPrometheus_RegisteredShardPathTakesNoLockAndDoesNotAllocate(t *testing.T) {
+	c := newPerShardTestCollector()
+	const shard = uint64(44)
+	c.RegisterShard(shard)
+	c.EnablePerMessageMetrics = false
+
+	record := func() {
+		c.ObserveProposalLatency(shard, time.Millisecond)
+		c.IncElection(shard)
+		c.IncSnapshot(shard)
+		c.IncSnapshotsSent(shard, 10, time.Millisecond)
+		c.IncMessagesSent(shard, 2, 3)
+	}
+
+	c.teardownMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		record()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		c.teardownMu.Unlock()
+		t.Fatal("the pre-bound path blocked on the teardown lock")
+	}
+	c.teardownMu.Unlock()
+
+	if allocs := testing.AllocsPerRun(100, record); allocs != 0 {
+		t.Fatalf("pre-bound path allocates %v times per run, want 0", allocs)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // TransportMetrics: Snapshots Rejected / Messages Dropped
 // ---------------------------------------------------------------------------

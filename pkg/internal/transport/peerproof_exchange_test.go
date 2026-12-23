@@ -26,6 +26,10 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/registry"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
 // signingVerifier is the test hook: it signs the binding with its own key
@@ -342,4 +346,271 @@ func TestPeerProof_TimedOutRefused(t *testing.T) {
 	if took := time.Since(start); took > 10*time.Second {
 		t.Fatalf("the exchange took %v, past its bound", took)
 	}
+}
+
+// TestPeerProof_HookCallsCapped: hooks that never return hold at most the
+// cap's slots, whatever the number of exchanges; a call that gets no slot
+// before its deadline is refused without reaching the hook, and a hook that
+// returns frees its slot for the next call.
+func TestPeerProof_HookCallsCapped(t *testing.T) {
+	const slots = 2
+	var inFlight, peak, entered atomic.Int32
+	release := make(chan struct{})
+	defer close(release)
+	inner := hookFunc{
+		prove: func(_ context.Context, binding []byte) ([]byte, error) {
+			entered.Add(1)
+			n := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+			}
+			if string(binding) == "block" {
+				<-release // ignores ctx on purpose
+			}
+			return []byte("p"), nil
+		},
+		verify: func(context.Context, []*x509.Certificate, []byte, []byte) error { return nil },
+	}
+	v := boundPeerVerifier(inner, slots)
+	call := func(bound time.Duration, binding string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), bound)
+		defer cancel()
+		return callPeerHook(ctx, func() error {
+			_, err := v.Prove(ctx, []byte(binding))
+			return err
+		})
+	}
+	for i := 0; i < 3*slots; i++ {
+		if err := call(50*time.Millisecond, "block"); err == nil {
+			t.Fatalf("call %d: a hook that never returns was not refused", i)
+		}
+	}
+	if got := peak.Load(); got > slots {
+		t.Fatalf("%d hook calls outstanding at once, cap %d", got, slots)
+	}
+	if got := entered.Load(); got != slots {
+		t.Fatalf("%d calls reached the hook, want %d: the rest had no slot", got, slots)
+	}
+	if err := call(50*time.Millisecond, "quick"); err == nil {
+		t.Fatal("a call with every slot held was not refused")
+	}
+	if got := entered.Load(); got != slots {
+		t.Fatalf("a call with no slot reached the hook (%d calls)", got)
+	}
+	release <- struct{}{} // one stuck hook returns
+	if err := call(peerProofTestDeadline, "quick"); err != nil {
+		t.Fatalf("the slot a returned hook freed was not reused: %v", err)
+	}
+	tr, err := NewQUICTransport(Config{
+		ListenAddress: "127.0.0.1:0",
+		DeploymentID:  42,
+		MTLSConfig:    testMTLSConfig(t),
+		PeerVerifier:  inner,
+	}, newTestHandler(), registry.NewRegistry())
+	if err != nil {
+		t.Fatalf("NewQUICTransport: %v", err)
+	}
+	b, ok := tr.peerVerifier.(*boundedPeerVerifier)
+	if !ok || cap(b.slots) != maxPeerHookCalls {
+		t.Fatalf("the transport's hook is %T, want one bounded at %d calls", tr.peerVerifier, maxPeerHookCalls)
+	}
+}
+
+// lateCtx is a context whose deadline passes while a hook runs: once late is
+// set its Err reports DeadlineExceeded, though its Done channel stays open,
+// so the exchange learns of the deadline only by checking.
+type lateCtx struct {
+	context.Context
+	late atomic.Bool
+}
+
+func (c *lateCtx) Err() error {
+	if c.late.Load() {
+		return context.DeadlineExceeded
+	}
+	return c.Context.Err()
+}
+
+// TestPeerProof_SuccessAfterDeadlineRefused: a hook that succeeds after the
+// exchange's deadline does not make the exchange succeed, for each hook on
+// each side.
+func TestPeerProof_SuccessAfterDeadlineRefused(t *testing.T) {
+	for _, dialer := range []bool{true, false} {
+		for _, hook := range []string{"prove", "verify"} {
+			name := map[bool]string{true: "dialer", false: "acceptor"}[dialer] + "/" + hook
+			t.Run(name, func(t *testing.T) {
+				d, a := signingPair(t)
+				own, other := PeerVerifier(a), PeerVerifier(d)
+				if dialer {
+					own, other = d, a
+				}
+				lc := &lateCtx{}
+				late := hookFunc{
+					prove: func(ctx context.Context, b []byte) ([]byte, error) {
+						p, err := own.Prove(ctx, b)
+						if hook == "prove" {
+							lc.late.Store(true)
+						}
+						return p, err
+					},
+					verify: func(ctx context.Context, c []*x509.Certificate, b, p []byte) error {
+						err := own.Verify(ctx, c, b, p)
+						if hook == "verify" {
+							lc.late.Store(true)
+						}
+						return err
+					},
+				}
+				side := func(ctx context.Context, conn *quic.Conn) error {
+					lc.Context = ctx
+					return hooked(late, dialer)(lc, conn)
+				}
+				var err error
+				if dialer {
+					err, _ = runExchange(t, 10*time.Second, side, hooked(other, false))
+				} else {
+					_, err = runExchange(t, 10*time.Second, hooked(other, true), side)
+				}
+				wantReason(t, name, err, PeerVerificationTimedOut)
+			})
+		}
+	}
+}
+
+// pvEvents records the errors OnPeerVerificationFailed delivered.
+type pvEvents struct {
+	mu   sync.Mutex
+	errs []error
+}
+
+func (e *pvEvents) listener() *config.EventListener {
+	return &config.EventListener{OnPeerVerificationFailed: func(info config.ConnectionInfo) {
+		e.mu.Lock()
+		e.errs = append(e.errs, info.Err)
+		e.mu.Unlock()
+	}}
+}
+
+// await waits for the first event and returns its error.
+func (e *pvEvents) await(t *testing.T, what string) error {
+	t.Helper()
+	deadline := time.Now().Add(peerProofTestDeadline)
+	for {
+		e.mu.Lock()
+		if len(e.errs) > 0 {
+			err := e.errs[0]
+			e.mu.Unlock()
+			return err
+		}
+		e.mu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: no OnPeerVerificationFailed event", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestPeerProof_RefusalSurvivesHostileCollectorAndLogger: a metrics collector
+// or a log handler that panics on a peer refusal does not stop the refusal
+// from reaching OnPeerRefused and OnPeerVerificationFailed, inbound or
+// outbound.
+func TestPeerProof_RefusalSurvivesHostileCollectorAndLogger(t *testing.T) {
+	for _, hostile := range []string{"collector", "logger"} {
+		for _, inbound := range []bool{true, false} {
+			name := hostile + "/" + map[bool]string{true: "inbound", false: "outbound"}[inbound]
+			t.Run(name, func(t *testing.T) {
+				mtls := testMTLSConfig(t)
+				events := &pvEvents{}
+				opts := []func(*Config){func(c *Config) { c.EventListener = events.listener() }}
+				if hostile == "collector" {
+					opts = append(opts, func(c *Config) { c.Metrics = abnormalDropMetrics{} })
+				} else {
+					installHostileRecords(t, "transport: peer refused", hostileLogExits["panic"])
+				}
+				n := newPeerNode(t, mtls, newSharedKeyVerifier(t, nil), opts...)
+				peer := newPeerNode(t, mtls, newSharedKeyVerifier(t, nil)) // another key
+				if inbound {
+					peer.reg.Register(1, 1, n.addr())
+					go keepSending(peer, 2, 1, peerProofRefusalWindow)
+				} else {
+					n.reg.Register(1, 2, peer.addr())
+					go keepSending(n, 1, 2, peerProofRefusalWindow)
+				}
+				waitPeerRefusals(t, n, name)
+				var pe *PeerVerificationError
+				if err := events.await(t, name); !errors.As(err, &pe) || pe.Inbound != inbound {
+					t.Fatalf("event error %v: want a *PeerVerificationError, inbound %v", err, inbound)
+				}
+			})
+		}
+	}
+}
+
+// TestPeerProof_OutboundEventCarriesPeerVerificationError: the refused dial's
+// OnPeerVerificationFailed event carries the *PeerVerificationError itself,
+// as config.EventListener promises, not the *DialError the dial returns.
+func TestPeerProof_OutboundEventCarriesPeerVerificationError(t *testing.T) {
+	mtls := testMTLSConfig(t)
+	events := &pvEvents{}
+	n := newPeerNode(t, mtls, newSharedKeyVerifier(t, nil), func(c *Config) { c.EventListener = events.listener() })
+	peer := newPeerNode(t, mtls, newSharedKeyVerifier(t, nil))
+	n.reg.Register(1, 2, peer.addr())
+	go keepSending(n, 1, 2, peerProofRefusalWindow)
+	err := events.await(t, "dialer")
+	pe, ok := err.(*PeerVerificationError)
+	if !ok {
+		t.Fatalf("event error is %T (%v), want *PeerVerificationError", err, err)
+	}
+	if pe.Inbound {
+		t.Fatalf("event error %v: want an outbound refusal", pe)
+	}
+}
+
+// TestPeerProof_NoMessageBeforeProof_StreamBeforeProofStream: a dialer that
+// opens a stream and writes a real message frame on it before it opens the
+// proof stream is refused: the acceptor takes the first stream as the proof
+// stream, finds no proof, and its message handler is never called.
+func TestPeerProof_NoMessageBeforeProof_StreamBeforeProofStream(t *testing.T) {
+	mtls := testMTLSConfig(t)
+	v := newSharedKeyVerifier(t, nil)
+	node := newPeerNode(t, mtls, newSharedKeyVerifier(t, v.key))
+	pair, err := buildMTLSTLS(mtls, nil)
+	if err != nil {
+		t.Fatalf("buildMTLSTLS: %v", err)
+	}
+	client := pair.client.Clone()
+	client.ClientSessionCache = nil
+	ctx, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
+	defer cancel()
+	conn, err := quic.DialAddr(ctx, node.addr(), client, &quic.Config{HandshakeIdleTimeout: peerProofTestDeadline})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.CloseWithError(0, "") }()
+	early, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open the early stream: %v", err)
+	}
+	mb := proto.MessageBatch{
+		BinVer:       proto.WireVersion,
+		DeploymentID: 42,
+		Requests:     []proto.Message{{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 1}},
+	}
+	payload := make([]byte, mb.Size())
+	m, err := mb.MarshalTo(payload)
+	if err != nil {
+		t.Fatalf("MarshalTo: %v", err)
+	}
+	if err := WriteFrame(early, payload[:m], FlagNone); err != nil {
+		t.Fatalf("write the early message frame: %v", err)
+	}
+	if err := verifyPeerOutbound(ctx, conn, v, DefaultWireWindow()); err == nil {
+		t.Fatal("a dialer whose first stream held a message passed the exchange")
+	}
+	waitPeerRefusals(t, node, "acceptor")
+	time.Sleep(500 * time.Millisecond)
+	if got := node.h.batchCount.Load(); got != 0 {
+		t.Fatalf("the handler received %d batches sent before the proof", got)
+	}
+	wantReason(t, "acceptor", node.refusals()[0], PeerVerificationNoProof)
 }

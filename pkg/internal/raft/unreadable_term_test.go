@@ -460,6 +460,8 @@ type nthTermReader struct {
 	calls  int
 	// reads counts the lookups of each index made since arming.
 	reads map[uint64]int
+	// errAt fails every lookup of an index it holds with its error.
+	errAt map[uint64]error
 }
 
 func (lr *nthTermReader) Term(index uint64) (uint64, error) {
@@ -472,6 +474,9 @@ func (lr *nthTermReader) Term(index uint64) (uint64, error) {
 		if lr.calls == lr.failAt {
 			return 0, errTestTermRead
 		}
+	}
+	if err := lr.errAt[index]; err != nil {
+		return 0, err
 	}
 	return lr.testLogReader.Term(index)
 }
@@ -769,13 +774,17 @@ func TestAppend_AtUnreadableCommittedIndex(t *testing.T) {
 		wantAck  []uint64
 		wantRej  bool
 		wantLast uint64
+		// wantCommit is the commit index after an accepted append; the
+		// leader's commit is two above the follower's, so it moves to the
+		// last entry the append covers. A refusal leaves it unchanged.
+		wantCommit uint64
 	}{
 		{name: "probe without entries", log: makeEntries(1, 6, 2), commit: 5, bad: []uint64{5},
-			prev: 5, prevTerm: 2, wantAck: []uint64{5}, wantLast: 5},
+			prev: 5, prevTerm: 2, wantAck: []uint64{5}, wantLast: 5, wantCommit: 5},
 		{name: "append with entries", log: makeEntries(1, 6, 2), commit: 5, bad: []uint64{5},
-			prev: 5, prevTerm: 2, entries: makeEntries(6, 8, 2), wantAck: []uint64{7}, wantLast: 7},
+			prev: 5, prevTerm: 2, entries: makeEntries(6, 8, 2), wantAck: []uint64{7}, wantLast: 7, wantCommit: 7},
 		{name: "entries over a matching tail", log: makeEntries(1, 7, 2), commit: 5, bad: []uint64{5},
-			prev: 5, prevTerm: 2, entries: makeEntries(6, 8, 2), wantAck: []uint64{7}, wantLast: 7},
+			prev: 5, prevTerm: 2, entries: makeEntries(6, 8, 2), wantAck: []uint64{7}, wantLast: 7, wantCommit: 7},
 		{name: "readable different term at commit", log: makeEntries(1, 6, 2), commit: 5,
 			prev: 5, prevTerm: 3, wantRej: true, wantLast: 5},
 		{name: "unreadable term above commit", log: makeEntries(1, 7, 2), commit: 5, bad: []uint64{6},
@@ -792,15 +801,25 @@ func TestAppend_AtUnreadableCommittedIndex(t *testing.T) {
 		{name: "unclassified fault at commit", log: makeEntries(1, 6, 2), commit: 5, bad: []uint64{5},
 			termErr: errTestOtherFault, prev: 5, prevTerm: 2, entries: makeEntries(6, 8, 2),
 			wantErr: errTestOtherFault, wantLast: 5},
+		{name: "unreadable term joined with another fault, append", log: makeEntries(1, 6, 2), commit: 5, bad: []uint64{5},
+			termErr: errors.Join(errTestTermRead, errTestOtherFault), prev: 5, prevTerm: 2, entries: makeEntries(6, 8, 2),
+			wantErr: errTestOtherFault, wantLast: 5},
+		{name: "unreadable term joined with another fault below a tail", log: makeEntries(1, 7, 1), commit: 5, bad: []uint64{5},
+			termErr: errors.Join(errTestTermRead, errTestOtherFault), prev: 5, prevTerm: 1, entries: makeEntries(6, 8, 2),
+			wantErr: errTestOtherFault, wantLast: 6},
+		{name: "unreadable term joined with another fault, probe", log: makeEntries(1, 7, 2), commit: 5, bad: []uint64{5},
+			termErr: errors.Join(errTestTermRead, errTestOtherFault), prev: 5, prevTerm: 2,
+			wantErr: errTestOtherFault, wantLast: 6},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p := newUnreadableTermPeer(t, tt.log, tt.commit, tt.bad...)
 			p.r.log.logdb.(*unreadableTermReader).err = tt.termErr
 			p.r.msgs = nil
+			tailBefore := tailTerms(t, p, tt.commit)
 			err := p.Handle(proto.Message{
 				Type: proto.Replicate, From: 2, To: 1, ShardID: 1, Term: 2,
-				LogIndex: tt.prev, LogTerm: tt.prevTerm, Commit: tt.commit, Entries: tt.entries,
+				LogIndex: tt.prev, LogTerm: tt.prevTerm, Commit: tt.commit + 2, Entries: tt.entries,
 			})
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tt.wantErr)
@@ -823,11 +842,32 @@ func TestAppend_AtUnreadableCommittedIndex(t *testing.T) {
 			if got := p.r.log.lastIndex(); got != tt.wantLast {
 				t.Fatalf("last index = %d, want %d", got, tt.wantLast)
 			}
-			if p.r.log.committed != tt.commit {
-				t.Fatalf("committed = %d, want %d", p.r.log.committed, tt.commit)
+			wantCommit := tt.wantCommit
+			if wantCommit == 0 {
+				wantCommit = tt.commit
+			}
+			if p.r.log.committed != wantCommit {
+				t.Fatalf("committed = %d, want %d", p.r.log.committed, wantCommit)
+			}
+			if len(tt.wantAck) == 0 {
+				if got := tailTerms(t, p, tt.commit); !slices.Equal(got, tailBefore) {
+					t.Fatalf("terms above the commit index %v after a refusal, want %v", got, tailBefore)
+				}
 			}
 		})
 	}
+}
+
+// tailTerms returns the terms of the entries above commit, which a refused
+// append must leave as they were; an unreadable one is recorded as 0.
+func tailTerms(t *testing.T, p *Peer, commit uint64) []uint64 {
+	t.Helper()
+	var terms []uint64
+	for i := commit + 1; i <= p.r.log.lastIndex(); i++ {
+		term, _ := p.r.log.term(i)
+		terms = append(terms, term)
+	}
+	return terms
 }
 
 // TestAppend_NthTermReadAtCommittedIndex fails each term lookup in turn of an
@@ -839,32 +879,58 @@ func TestAppend_AtUnreadableCommittedIndex(t *testing.T) {
 // message is stepped directly, so only the append's own lookups are counted
 // (Peer.Handle reads the committed term afterwards for read readiness).
 func TestAppend_NthTermReadAtCommittedIndex(t *testing.T) {
-	cases := []struct {
-		name    string
-		log     []proto.Entry
-		entries []proto.Entry
-		ackAt   uint64
-	}{
-		{"probe at the log end", makeEntries(1, 6, 2), nil, 5},
-		{"entries at the log end", makeEntries(1, 6, 2), makeEntries(6, 8, 2), 7},
-		{"entries over a matching tail", makeEntries(1, 8, 2), makeEntries(6, 9, 2), 8},
-	}
 	const commit = 5
-	replicate := func(ents []proto.Entry) proto.Message {
+	cases := []struct {
+		name     string
+		log      []proto.Entry
+		entries  []proto.Entry
+		prevTerm uint64
+		errAt    map[uint64]error
+		ackAt    uint64
+		// reject is the hint of the rejection the append draws; such a case
+		// asserts the one lookup on the reject path and is not failed in turn.
+		reject *proto.Message
+	}{
+		{name: "probe at the log end", log: makeEntries(1, 6, 2), prevTerm: 2, ackAt: 5},
+		{name: "entries at the log end", log: makeEntries(1, 6, 2), entries: makeEntries(6, 8, 2), prevTerm: 2, ackAt: 7},
+		{name: "entries over a matching tail", log: makeEntries(1, 8, 2), entries: makeEntries(6, 9, 2), prevTerm: 2, ackAt: 8},
+		{name: "term mismatch at the committed entry", log: makeEntries(1, 6, 1), prevTerm: 2,
+			reject: &proto.Message{Hint: 1, LogTerm: 1}},
+		{name: "compacted committed entry", log: makeEntries(1, 6, 2), prevTerm: 2,
+			errAt:  map[uint64]error{commit: logdb.ErrCompacted},
+			reject: &proto.Message{Hint: commit}},
+	}
+	replicate := func(prevTerm uint64, ents []proto.Entry) proto.Message {
 		return proto.Message{
 			Type: proto.Replicate, From: 2, To: 1, ShardID: 1, Term: 2,
-			LogIndex: commit, LogTerm: 2, Commit: commit, Entries: ents,
+			LogIndex: commit, LogTerm: prevTerm, Commit: commit, Entries: ents,
 		}
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p, lr := newNthTermPeer(t, tc.log, commit, 0)
+			lr.errAt = tc.errAt
+			p.r.msgs = nil
 			lr.armed = true
-			if err := p.r.step(replicate(tc.entries)); err != nil {
+			if err := p.r.step(replicate(tc.prevTerm, tc.entries)); err != nil {
 				t.Fatalf("Replicate with every lookup answered: %v", err)
 			}
 			if got := lr.reads[commit]; got != 1 {
 				t.Fatalf("previous entry looked up %d times, want once", got)
+			}
+			if tc.reject != nil {
+				var got []proto.Message
+				for _, m := range p.r.msgs {
+					if m.Type == proto.ReplicateResp {
+						got = append(got, m)
+					}
+				}
+				if len(got) != 1 || !got[0].Reject || got[0].LogIndex != commit ||
+					got[0].Hint != tc.reject.Hint || got[0].LogTerm != tc.reject.LogTerm {
+					t.Fatalf("responses %+v, want one rejection at %d with hint %d term %d",
+						got, commit, tc.reject.Hint, tc.reject.LogTerm)
+				}
+				return
 			}
 			n := lr.calls
 			for failAt := 1; failAt <= n+1; failAt++ {
@@ -873,7 +939,7 @@ func TestAppend_NthTermReadAtCommittedIndex(t *testing.T) {
 					lastBefore := p.r.log.lastIndex()
 					p.r.msgs = nil
 					lr.armed = true
-					err := p.r.step(replicate(tc.entries))
+					err := p.r.step(replicate(tc.prevTerm, tc.entries))
 					if got := lr.reads[commit]; got != 1 {
 						t.Fatalf("previous entry looked up %d times, want once", got)
 					}

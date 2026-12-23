@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
@@ -61,5 +63,61 @@ func TestExportSnapshot_NoRecordedSnapshotIsSnapshotNotFound(t *testing.T) {
 				t.Fatalf("ExportSnapshot wrote %d bytes for a missing snapshot", buf.Len())
 			}
 		})
+	}
+}
+
+// goneSnapshotLogDB records a snapshot whose data file does not exist for the
+// first GetSnapshot after it is armed, and no snapshot for every later one:
+// snapshot GC removed the file between the lookup and the open, and the
+// record with it.
+type goneSnapshotLogDB struct {
+	logdb.LogDB
+	armed   atomic.Bool
+	lookups atomic.Int32
+	dir     string
+}
+
+func (db *goneSnapshotLogDB) GetSnapshot(shardID, replicaID uint64) (logdb.Snapshot, error) {
+	if !db.armed.Load() {
+		return db.LogDB.GetSnapshot(shardID, replicaID)
+	}
+	if db.lookups.Add(1) == 1 {
+		return logdb.Snapshot{Index: 5, Term: 1, Filepath: db.dir}, nil
+	}
+	return logdb.Snapshot{}, logdb.ErrNoSnapshot
+}
+
+// TestExportSnapshot_FileGoneAndRecordGoneIsSnapshotNotFound: the first
+// lookup finds a snapshot, opening its data file reports fs.ErrNotExist, and
+// the second lookup finds no snapshot recorded. The export is
+// ErrSnapshotNotFound, not the log store's logdb.ErrNoSnapshot, and writes
+// nothing.
+func TestExportSnapshot_FileGoneAndRecordGoneIsSnapshotNotFound(t *testing.T) {
+	db := &goneSnapshotLogDB{
+		LogDB: memdb.New(),
+		dir:   filepath.Join(t.TempDir(), "snapshot-0000000005"),
+	}
+	cfg := testHostConfig(t)
+	h, err := NewHost(cfg, WithLogDB(db), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer h.Close()
+	members := map[uint64]string{1: "127.0.0.1:5000"}
+	if err := h.StartShard(members, false, testCreateFunc, testShardConfig(1, 1)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	db.armed.Store(true)
+
+	var buf bytes.Buffer
+	err = h.ExportSnapshot(context.Background(), 1, &buf)
+	if !errors.Is(err, ErrSnapshotNotFound) {
+		t.Fatalf("ExportSnapshot error = %v, want ErrSnapshotNotFound", err)
+	}
+	if got := db.lookups.Load(); got != 2 {
+		t.Fatalf("ExportSnapshot looked the snapshot up %d times, want 2 (lookup, open, lookup again)", got)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("ExportSnapshot wrote %d bytes for a missing snapshot", buf.Len())
 	}
 }

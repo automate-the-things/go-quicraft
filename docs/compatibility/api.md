@@ -116,7 +116,7 @@ format error is in [user.md](user.md#upgrade-path).
 | `*SnapshotArtifactError` | `pkg` | an imported artifact's trailer is missing, truncated or mismatched |
 | `ErrSealedStateUnauthenticated` | `pkg/seal` | a sealed root key has no state MAC, or one that does not verify |
 | `*AlgorithmMismatchError` | `pkg/seal` | a sealed root key's `Algorithm` disagrees with the barrier configuration |
-| `ErrKDFUnsupportedVersion` | `pkg/seal` | a passphrase-sealed root key carries no KDF version byte, or one naming no known KDF |
+| `ErrKDFUnsupportedVersion` | `pkg/seal` | a passphrase-sealed root key carries no KDF version byte, or one naming no known KDF; or a `-tags fips` build reads a key sealed under Argon2id |
 | `ErrStrategyMismatch` | `pkg/seal` | a sealed root key's `Strategy` is empty or names another strategy |
 | `ErrUnsupportedHKDFVersion` | `pkg/seal` | a sealed root key's `HKDFVersion` is not the current one |
 | `*WireVersionMismatchError` | `pkg` | logged, not returned to a caller: a peer's versions are outside this host's window; matches `proto.ErrUnsupportedVersion` |

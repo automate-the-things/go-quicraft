@@ -255,11 +255,18 @@ type ReplicaProgress struct {
 // read; the fields are not captured atomically together.
 type PipelineDiag struct {
 	// CommitPending is true while one Raft update of the shard is in flight:
-	// handed to the commit worker and not yet through persistence and apply.
-	// No second update is extracted until it clears. The shard still ticks
-	// and steps inbound messages meanwhile, so heartbeats, elections and
-	// ReadIndex quorum keep making progress; a true value is not by itself a
-	// stall.
+	// handed to the commit worker (or, in memory mode, committed inline and
+	// handed straight to the apply worker) and not yet through persistence
+	// and apply. No second update is extracted until it clears. The shard
+	// normally still ticks and steps inbound messages meanwhile, so
+	// heartbeats, elections and ReadIndex quorum keep making progress and a
+	// true value is not by itself a stall.
+	//
+	// The exception is a WAL write refused by a sealed barrier: the update is
+	// held with CommitPending still set and the shard frozen, so the step
+	// worker neither ticks it nor steps its inbox — it sends no heartbeats
+	// and may be deposed — until the barrier unseals and the write is
+	// retried.
 	CommitPending bool `json:"commit_pending"`
 
 	// ProposalQueueLen is the number of proposals queued for the step worker.

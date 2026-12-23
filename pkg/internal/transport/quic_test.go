@@ -1934,11 +1934,8 @@ func TestNetFaultHeldCopy_PendingUntilWrittenOrDiscarded(t *testing.T) {
 // exactly once after the write completes and the peer received it under its
 // identity, so a quiet window cannot open while a copy is being written.
 func TestNetFaultHeldCopy_PendingDuringAnActiveWrite(t *testing.T) {
-	t1, t2, _, _, cleanup := transportPair(t, 42)
-	defer cleanup()
-	if !netFaultEnabled || t1.netFault == nil {
-		t.Skip("held copies are tracked only in a quicraft_netfault build")
-	}
+	// The hooks are set before the transports start, so every goroutine of
+	// theirs sees them.
 	var released atomic.Int64
 	var mu sync.Mutex
 	var got []uint64
@@ -1950,6 +1947,11 @@ func TestNetFaultHeldCopy_PendingDuringAnActiveWrite(t *testing.T) {
 	}
 	netFaultReleaseCopy = func() { released.Add(1) }
 	t.Cleanup(func() { netFaultReceive, netFaultReleaseCopy = prevRecv, prevRelease })
+	t1, t2, _, _, cleanup := transportPair(t, 42)
+	defer cleanup()
+	if !netFaultEnabled || t1.netFault == nil {
+		t.Skip("held copies are tracked only in a quicraft_netfault build")
+	}
 
 	entered := make(chan struct{})
 	unblock := make(chan struct{})
@@ -2135,6 +2137,19 @@ func TestNetFaultIdentity_RoundTrip(t *testing.T) {
 // each worker must carry only the identities registered with its own queue,
 // so the receiver reports each copy under the identity its send was given.
 func TestNetFaultTracker_RetiredQueueKeepsItsOwnIdentities(t *testing.T) {
+	// The hooks are set before the transports start, so every goroutine of
+	// theirs sees them.
+	var mu sync.Mutex
+	var got []uint64
+	prevRecv, prevRelease := netFaultReceive, netFaultReleaseCopy
+	netFaultReceive = func(_, _, id, _ uint64) {
+		mu.Lock()
+		got = append(got, id)
+		mu.Unlock()
+	}
+	var released atomic.Int64
+	netFaultReleaseCopy = func() { released.Add(1) }
+	t.Cleanup(func() { netFaultReceive, netFaultReleaseCopy = prevRecv, prevRelease })
 	t1, t2, _, _, cleanup := transportPair(t, 42)
 	done := make(chan struct{})
 	started := false
@@ -2147,17 +2162,6 @@ func TestNetFaultTracker_RetiredQueueKeepsItsOwnIdentities(t *testing.T) {
 	if !netFaultEnabled || t1.netFault == nil {
 		t.Skip("send queues carry identities only in a quicraft_netfault build")
 	}
-	var mu sync.Mutex
-	var got []uint64
-	prevRecv, prevRelease := netFaultReceive, netFaultReleaseCopy
-	netFaultReceive = func(_, _, id, _ uint64) {
-		mu.Lock()
-		got = append(got, id)
-		mu.Unlock()
-	}
-	var released atomic.Int64
-	netFaultReleaseCopy = func() { released.Add(1) }
-	t.Cleanup(func() { netFaultReceive, netFaultReleaseCopy = prevRecv, prevRelease })
 	reports := func() []uint64 {
 		mu.Lock()
 		defer mu.Unlock()
@@ -2221,11 +2225,8 @@ func TestNetFaultTracker_RetiredQueueKeepsItsOwnIdentities(t *testing.T) {
 // reported under its own send's identity, the dropped one's never, and every
 // held copy, the dropped one's included, released once.
 func TestNetFaultTracker_IdentitiesFollowTheirMessagesAcrossFrames(t *testing.T) {
-	t1, t2, _, handler2, cleanup := transportPair(t, 42)
-	defer cleanup()
-	if !netFaultEnabled || t1.netFault == nil {
-		t.Skip("send queues carry identities only in a quicraft_netfault build")
-	}
+	// The hooks are set before the transports start, so every goroutine of
+	// theirs sees them.
 	var mu sync.Mutex
 	got := map[uint64]uint64{} // LogIndex of the received message -> identity
 	var order []uint64
@@ -2238,6 +2239,11 @@ func TestNetFaultTracker_IdentitiesFollowTheirMessagesAcrossFrames(t *testing.T)
 	var released atomic.Int64
 	netFaultReleaseCopy = func() { released.Add(1) }
 	t.Cleanup(func() { netFaultReceive, netFaultReleaseCopy = prevRecv, prevRelease })
+	t1, t2, _, handler2, cleanup := transportPair(t, 42)
+	defer cleanup()
+	if !netFaultEnabled || t1.netFault == nil {
+		t.Skip("send queues carry identities only in a quicraft_netfault build")
+	}
 
 	target := t2.Addr().String()
 	msgs := make([]proto.Message, 5)
@@ -2535,20 +2541,60 @@ func TestTryEnqueue_RetirementWaitsForAnOfferInProgress(t *testing.T) {
 		retiredC := make(chan struct{})
 		started := false
 		retiredDuringOffer := false
+		blockedDuringOffer := false
+		var blockedStack string
 		tr.enqueueOfferHook = func(addr string) {
 			if started {
 				return
 			}
 			started = true
+			idC := make(chan uint64, 1)
 			go func() {
+				idC <- goroutineID()
 				tr.retireSendQueue(addr)
 				close(retiredC)
 			}()
-			// Give the retirement every chance to complete inside the offer.
-			select {
-			case <-retiredC:
-				retiredDuringOffer = true
-			case <-time.After(100 * time.Millisecond):
+			// The hook runs under the read lock that the deferred Stop's
+			// write lock also needs: it must return, so it records what it
+			// saw and never fails the test itself. Wait until the retirement
+			// either completed inside the offer or is seen blocked on the
+			// lock, so a late-starting goroutine cannot pass the test.
+			deadline := time.NewTimer(10 * time.Second)
+			defer deadline.Stop()
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			var id uint64
+			haveID := false
+			for {
+				if !haveID {
+					select {
+					case id = <-idC:
+						haveID = true
+					default:
+					}
+				}
+				select {
+				case <-retiredC:
+					retiredDuringOffer = true
+					return
+				default:
+				}
+				if haveID {
+					g := goroutineStack(id)
+					if goroutineBlockedIn(g, "retireSendQueue") {
+						blockedDuringOffer = true
+						return
+					}
+					blockedStack = g
+				}
+				select {
+				case <-ticker.C:
+				case <-retiredC:
+					retiredDuringOffer = true
+					return
+				case <-deadline.C:
+					return
+				}
 			}
 		}
 		m := proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2}
@@ -2556,6 +2602,9 @@ func TestTryEnqueue_RetirementWaitsForAnOfferInProgress(t *testing.T) {
 		tr.enqueueOfferHook = nil
 		if !started {
 			t.Fatalf("%s: the offer hook never ran", tc.name)
+		}
+		if !retiredDuringOffer && !blockedDuringOffer {
+			t.Fatalf("%s: the retirement was neither completed nor seen blocked in retireSendQueue during the offer within 10s; stack:\n%s", tc.name, blockedStack)
 		}
 		select {
 		case <-retiredC:
