@@ -448,8 +448,13 @@ func (t *QUICTransport) dialAndPool(target, want string) (*quic.Conn, func(), er
 		// peer has not passed. The dial's own context bounds it.
 		if perr := verifyPeerOutbound(ctx, conn, t.peerVerifier, t.cfg.Wire); perr != nil {
 			_ = conn.CloseWithError(QUICErrPeerProof, closeReasonRedacted)
-			t.reportPeerRefused(conn, perr)
 			err = &DialError{Target: target, Err: perr}
+			// Reported with the dial's connection report, after the
+			// shared dial has settled: the collector, the logger and
+			// OnPeerRefused never run inside the dial every waiter on
+			// this destination shares.
+			remote, event := remoteAddrOf(conn), t.connectionEvent(target, nil, err)
+			return nil, func() { t.reportPeerRefused(remote, perr); event() }, err
 		}
 	}
 	if err != nil {
@@ -536,9 +541,11 @@ func (t *QUICTransport) connectionEvent(target string, conn *quic.Conn, err erro
 		if err != nil {
 			// A dial the peer-verification exchange refused is reported
 			// as that first, then as the failed dial it also is.
+			// The event carries the *PeerVerificationError
+			// config.EventListener promises, not the *DialError.
 			var refused func()
-			if _, ok := errors.AsType[*PeerVerificationError](err); ok {
-				refused = t.peerVerificationEvent(target, err)
+			if pe, ok := errors.AsType[*PeerVerificationError](err); ok {
+				refused = t.peerVerificationEvent(target, pe)
 			}
 			var failed func()
 			if cb := t.eventListener.OnConnectionFailed; cb != nil {
