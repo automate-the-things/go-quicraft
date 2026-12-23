@@ -598,7 +598,7 @@ While paused:
 | Area | Behaviour |
 |---|---|
 | Client calls | Proposals, sessions, membership changes, `ExecuteOnLeader`, `RequestLeaderTransfer`, `RequestSnapshot`, `RequestCompaction`, `ImportSnapshot` and every read (`ReadIndex`, `SyncRead`, `SyncReadBuf`, LeaseRead, `StaleRead`, `StaleReadBuf`, `FollowerRead`) return `ErrShardPaused`, which is `Temporary` |
-| Forwarded work | Proposals and reads forwarded by peers, like every inbound Raft message, are discarded. An `ExecuteOnLeader` request forwarded to a paused leader is refused before its handler runs, and the caller gets `ErrShardPaused` (`ErrBarrierSealed` from a leader whose barrier is sealed). A handler already running when the pause begins has its answer withheld, as a deposed leader's is, and the caller retries on the next leader |
+| Forwarded work | Proposals and reads forwarded by peers, like every inbound Raft message, are discarded. An `ExecuteOnLeader` request forwarded to a paused leader is refused before its handler runs, and the caller gets `ErrShardPaused` (`ErrBarrierSealed` from a leader whose barrier is sealed). A handler already running when the pause begins has its answer withheld, as a deposed leader's is: a caller on another replica retries on the next leader and gets its answer, and a caller on the paused replica itself, which has no other leader to turn to, waits until `ResumeShard` or the end of its `ctx` |
 | Raft | The replica neither campaigns, votes, replicates nor acknowledges |
 | Applies | Nothing applies, including committed entries already handed to the apply worker. They apply in log order after `ResumeShard` |
 | Snapshots | None is taken, sent, received, imported or recovered. A due snapshot or recovery runs after `ResumeShard`, and a refused recovery never counts toward the shard-failure limit |
@@ -1039,13 +1039,16 @@ Guarantees:
   well as on its cached leadership view, which the listener dispatcher updates
   asynchronously and which can still name a leader whose Raft has already
   stepped down. A new leader that is not yet ready holds the request until it
-  is, within the request's deadline.
+  is, within the request's deadline, and so does a leader whose Raft leads the
+  request's term while its own view is still at an earlier one.
 - **A deposed leader's reply is rejected.** The executor checks the term again
   when the handler returns and withholds the answer, reply or handler failure,
   if it no longer leads, or if its shard was stopped, paused or its failure
   latch tripped meanwhile. A paused leader's frozen Raft still reports that it
   leads, so the pause alone marks it deposed: the pause hands leadership over,
-  and the next leader's answer is the one returned. A replica whose
+  and a caller on another replica gets the next leader's answer. A caller on
+  the paused replica itself waits until `ResumeShard` or the end of its `ctx`.
+  A replica whose
   shard is stopped or failed never starts a handler: neither clears the cached
   leadership view, so it refuses as one that does not lead, and a caller on
   another replica retries on the leader the others elect. The caller discards
@@ -1071,10 +1074,12 @@ The handler's `ctx` ends with the caller's deadline (forwarded with the
 request, capped at five minutes) or when the host closes. A caller's `ctx`
 without a deadline is bounded to five minutes over the whole call, waits and
 retries included, as a proposal or a read is; a deadline of the caller's own
-is kept, however long. `Close` waits for
-every execution it is running, for remote and local callers, so a handler must
-honour `ctx`.
-Handlers run concurrently; one host executes at most 1024 remote requests at
+is kept, however long. The bound is released once the call has returned and
+its last in-process execution has ended: a handler the call abandoned keeps
+its `ctx` until it returns. `Close` waits for every execution it is running,
+for remote and local callers, so a handler must honour `ctx`; a remote caller
+whose handler ended because its leader's host closed is answered as by a
+deposed leader and retries on the next one. Handlers run concurrently; one host executes at most 1024 remote requests at
 once.
 
 **Errors:**
@@ -1082,10 +1087,10 @@ once.
 | Error | Meaning |
 |---|---|
 | `*LeaderUnavailableError` | `ctx`, or the five-minute bound of a `ctx` without a deadline, ended while waiting for a leader. `errors.Is` matches `ErrNoLeader` (none known) or `ErrLeadershipChanged` (leadership moving), and `ErrTimeout` or `ErrCanceled`. Temporary. |
-| `ErrTimeout` / `ErrCanceled` | `ctx` had already ended when the call was made, or ended with an attempt still in flight to a leader the view still names. `ErrTimeout` also ends a call whose `ctx` has no deadline after five minutes. |
+| `ErrTimeout` / `ErrCanceled` | `ctx` had already ended when the call was made, or ended with an attempt still in flight to a leader the view still names. `ErrTimeout` also ends a call whose `ctx` has no deadline after five minutes. The handler may have run. |
 | `*LeaderHandlerError` | The handler ran and failed, panicked, ended its goroutine with `runtime.Goexit`, or returned a reply over the payload limit. Carries the leader, the term and the error text. |
 | `ErrLeaderHandlerNotRegistered` | The leader has no handler for the shard. |
-| `ErrBusy` | The leader is already executing 1024 remote requests. Nothing ran. |
+| `ErrBusy` | The leader is already executing 1024 remote requests. This leader ran nothing; an attempt under an earlier term may have run. |
 | `*EntryTooLargeError` | The request exceeds the shard's proposal payload limit. |
 | `ErrStopped` | The shard or the host stopped while the request waited. |
 | `ErrShardFailed` | This replica's failure latch tripped (an apply or persistence failure). Permanent until the shard is reloaded. |
