@@ -172,18 +172,29 @@ samples, and alert on `OnLogDBDiskWarning` (85%).
 ## Limit the memory the log uses
 
 Every live log entry is also held in memory, so the log's memory grows until a
-snapshot lets it be compacted. No byte limit is set by default.
+snapshot lets it be compacted. No setting caps that memory in bytes yet.
+
+The two byte limits below count only entries that are not applied yet. An
+applied entry leaves the count, but the log store keeps it in memory until
+compaction. Messages waiting to be sent to peers are not counted either. So the
+limits slow down writers when applying falls behind; they do not cap the memory
+of the host. Leave room for the retained log and for those messages.
 
 | Setting | Default | Effect |
 |---|---|---|
-| `Config.MaxInMemLogSize` | 0, off | bytes one shard's log may hold in memory; above it proposals fail with `quicraft.ErrBusy` |
+| `Config.MaxInMemLogSize` | 0, off | bytes of unapplied entries one shard may hold; above it proposals fail with `quicraft.ErrBusy` |
 | `HostConfig.MaxTotalInMemLogSize` | 0, off | the same limit over all shards of the host; above it proposals fail with `quicraft.ErrSystemBusy` |
-| `Config.SnapshotLogBytes` | half of a set `MaxInMemLogSize`, otherwise off | checked by `Validate` (it must be below a set `MaxInMemLogSize`, or `config.NoLimit`), but it triggers no snapshot yet |
-| `Config.SnapshotEntries` | 100,000 | applied entries between automatic snapshots; what bounds the log today |
+| `Config.SnapshotLogBytes` (not in v1.0.0-rc.2) | half of a set `MaxInMemLogSize`, otherwise off | checked by `Validate` (it must be below a set `MaxInMemLogSize`, or `config.NoLimit`), but it triggers no snapshot yet |
+| `Config.SnapshotEntries` | 100,000 | applied entries between automatic snapshots; what lets the retained log be compacted today |
 
 `config.NoLimit` states explicitly that a limit is off. A set limit has no
 minimum. Keep `SnapshotEntries` on when you set a byte limit: only compaction
-frees the memory again.
+frees the memory of applied entries.
+
+`Config.SnapshotLogBytes` and `config.NoLimit` are on `main` only. The release
+that [First run](#first-run) installs, v1.0.0-rc.2, does not have them, and code
+that names them does not compile against it. There, leave a limit at 0 to turn it
+off.
 
 ## Encrypt it
 

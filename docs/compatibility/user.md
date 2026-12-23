@@ -13,9 +13,10 @@ are what they are is in [architecture.md](architecture.md).
 1. Read the breaking changes in every CHANGELOG entry between your version and
    the target, and the [notes by release](#upgrade-notes-by-release) below.
    Entries that are not released yet are in `changelog.d/`.
-2. Pin the exact target version. Pre-release tags do not sort in release order:
-   Go ranks `v1.0.N-alpha` above `v1.0.0-rc.N`, so `@latest` can resolve to an
-   alpha. An alpha carries no upgrade guarantee, as a source or as a target.
+2. Pin the exact target version. Until `v1.0.0` is tagged, `@latest` skips the
+   pre-releases and picks an older 0.x release. Do not pick the highest tag
+   either: `v1.0.N-alpha` sorts above `v1.0.0-rc.N`. An alpha carries no
+   upgrade guarantee, as a source or as a target.
 3. Choose the route: [carry over, step through, or wipe and
    restore](#upgrade-path).
 4. If the route wipes, a verified backup of every shard is required: step 1 of
@@ -283,7 +284,7 @@ Changes from 0.4.0 that compile but fail at run time on a jump from 0.3.x:
 
 | Symptom | Meaning | Remedy |
 |---|---|---|
-| `ErrSealedStateUnauthenticated` on first unseal | the sealed root key predates the state MAC, or carries a version-1 tag | wipe and restore the whole cluster by the [cold upgrade](#upgrade-path), initializing a fresh barrier on every node's empty storage |
+| `ErrSealedStateUnauthenticated` on first unseal | the sealed root key predates the state MAC, or carries a version-1 tag. A wrong `DeploymentID` or a damaged blob gives the same error: [rule those out first](../seal-barrier/user.md#troubleshooting) | for an old blob, wipe and restore the whole cluster by the [cold upgrade](#upgrade-path), initializing a fresh barrier on every node's empty storage |
 | `ErrSessionsUnsupportedOnDisk` | client sessions on an `sm.DiskStateMachine` shard; the session table lives only in the snapshot stream, which an on-disk state machine never recovers from on restart | use no-op sessions (`Host.NoOPSession`) and idempotent operations |
 | `ErrKDFNotFIPSApproved` on unseal | an Argon2id-wrapped blob under FIPS mode | unseal once with FIPS off, re-seal with `NewSoftwareStrategyFIPS` (PBKDF2-SHA256) |
 
@@ -358,8 +359,8 @@ whose storage is damaged or was written elsewhere.
 | `ErrWALFormatMissing` | segments from a build older than the marker, or a marker deleted while segments were kept | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrWALFormatUnsupportedVersion` | the directory was written by a build with another WAL format | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrUnknownPayloadType` | an encrypted WAL opened with no barrier, or records from an older layout | open with the barrier; otherwise [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
-| `ErrKDFUnsupportedVersion` on unseal | the passphrase-sealed root key carries no KDF version byte in its metadata, or one naming no known KDF | wipe and reseal |
-| `ErrStrategyMismatch` on unseal | the passphrase-sealed root key's `Strategy` field is empty or names another strategy | wipe and reseal |
+| `ErrKDFUnsupportedVersion` on unseal | the passphrase-sealed root key carries no KDF version byte in its metadata, or one naming no known KDF | restore the genuine sealed root key; if it is lost, [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `ErrStrategyMismatch` on unseal | the passphrase-sealed root key's `Strategy` field is empty or names another strategy | configure the strategy that sealed it, or restore the genuine sealed root key; if it is lost, [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrTruncatedBootstrapRecord` | a WAL bootstrap record ends at the address map without the `DataDir` field | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrDirLocked` | another host or a `waldb.Repair`, in this process or another, holds `host.lock` in `NodeHostDir` or `LOCK` in the WAL directory | stop the other opener; give each host its own directories |
 | `ErrHostIdentityMismatch` | `NodeHostDir/host.identity` records another `DeploymentID` | start with the recorded `DeploymentID`, or, if the directory belongs to another cluster, [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |

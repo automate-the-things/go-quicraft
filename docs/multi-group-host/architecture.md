@@ -370,9 +370,8 @@ loss or shard failure observed during teardown still reaches the listener.
 ### Listener dispatcher
 
 Engine notifications for user code (leader changes, read readiness, campaign
-launches, shard failure, log compaction, snapshot save, recovery, receipt and
-rejection) run
-on one dedicated goroutine rather than on the worker that produced them.
+launches, shard failure, log compaction, snapshot save, recovery and rejection)
+run on one dedicated goroutine rather than on the worker that produced them.
 
 The reason is deadlock, not throughput. The step worker fires callbacks while
 holding `stepWorker.nodesMu.RLock`, and `Host.StopShard` takes the same
@@ -381,8 +380,11 @@ reentrant, so a handler that stopped the shard from inside the callback would
 deadlock that shard and every other shard on the same worker. Stopping a failed
 shard is the obvious handler to write.
 
-The dispatcher holds no engine lock, so a listener may call any Host method,
-including the synchronous `StopShard`. Notifications are FIFO on a single
+The dispatcher holds no engine lock, so a listener may call any Host method
+from a dispatched notification, including the synchronous `StopShard`.
+`OnSnapshotReceived` and the snapshot-send events are not dispatched. The
+transport runs them synchronously with the transfer and waits for them to
+return, so they must not block or close the host. Notifications are FIFO on a single
 consumer, which gives a total order and therefore a per-shard order. There is
 no ordering guarantee between dispatched notifications and the callbacks that
 stay synchronous (`OnApplied`, `OnCommitted`, `OnReadyToRead`,

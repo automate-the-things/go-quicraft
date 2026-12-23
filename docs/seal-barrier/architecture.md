@@ -322,7 +322,9 @@ that number. Version 2 is the only one read.
 
 A blob with no MAC is refused with `ErrSealedStateUnauthenticated`; accepting an
 absent tag would make the mechanism optional at the attacker's discretion. There
-is no switch to accept one; the remedy is to wipe and reseal.
+is no switch to accept one. The remedy is to restore the genuine sealed state;
+wiping is only for a blob in a format this build does not read
+([Troubleshooting](user.md#troubleshooting)).
 
 ### `MinEpoch`: refusing replay
 
@@ -426,9 +428,11 @@ makes single-writer a guarantee.
   the epoch's sealed DEK has been wiped, but the cached AEAD's copy of it
   remains until garbage collection.
 - **`Decrypt` returns one generic error** (`ErrDecryptionFailed`) for an unknown
-  epoch, an authentication failure and corruption, so the error type cannot be
-  used as an oracle. Only a sealed barrier (`ErrBarrierSealed`) and a frame below
-  the minimum length (`ErrCiphertextTooShort`) are told apart.
+  epoch, an authentication failure, corruption and a frame below the minimum
+  length, so the error type cannot be used as an oracle. Only a sealed barrier
+  (`ErrBarrierSealed`) is told apart. This holds when the barrier encrypts
+  itself. A strategy that supplies its own encryptor returns that encryptor's
+  errors: with `StrategyNone`, a short frame is `ErrCiphertextTooShort`.
 - **Metadata leaks.** The outer WAL framing (`CRC32`, `Length`, `Type`,
   `DurSeq`, `GenStart`) and the frame's `Epoch` and `AlgID` are unencrypted, so a reader of the file sees record size
   distribution, record type, and rotation epoch. Accepted: an attacker with
