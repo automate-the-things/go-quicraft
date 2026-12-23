@@ -315,7 +315,6 @@ func TestGoldenRecordLogHold(t *testing.T) {
 	}
 }
 
-
 // TestLogHold_DoesNotPinTheEpochFloor: a hold record written under an old seal
 // epoch is rewritten when the log is cut, so it keeps the epoch floor down
 // only until the rewrite lands and its old segment is reclaimed.

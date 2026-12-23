@@ -1301,7 +1301,6 @@ func TestConformanceHardStateNeverGoesBack(t *testing.T) {
 	})
 }
 
-
 // TestConformanceHardStateCommitMayGoBack: the commit index is outside the
 // hard-state guard. A cut log or a capped piggyback lowers it legitimately, in
 // the same term and in a later one, and the lowered value survives a reopen.
