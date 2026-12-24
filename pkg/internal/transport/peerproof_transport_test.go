@@ -926,6 +926,77 @@ func TestEarlyData_MessageFrameRefusedAndCounted(t *testing.T) {
 	}
 }
 
+// TestEarlyData_Snapshot0RTTRefused pins the snapshot branch's refusal of
+// early data (processSnapshotHeader): a snapshot header that arrives over
+// 0-RTT is rejected as snapshotRejectPolicy, counted unattributed (shard 0),
+// and never reaches the handler. Snapshot data persists to disk and feeds
+// InstallSnapshot, so a replayed flight must not run. A member sends no
+// tickets, so the receiver is made to (issueTickets).
+func TestEarlyData_Snapshot0RTTRefused(t *testing.T) {
+	mtls := testMTLSConfig(t)
+	rec := &dropRecorder{}
+	receiver := newPeerNode(t, mtls, nil, func(c *Config) {
+		c.Enable0RTT = true
+		c.Metrics = rec
+	})
+	pair, err := buildMTLSTLS(mtls, nil)
+	if err != nil {
+		t.Fatalf("buildMTLSTLS: %v", err)
+	}
+	pair.client = issueTickets(receiver, pair.client)
+	addr := receiver.addr()
+	qcfg := &quic.Config{MaxIdleTimeout: 10 * time.Second, HandshakeIdleTimeout: 5 * time.Second, Allow0RTT: true}
+	ctx, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
+	defer cancel()
+
+	warm, err := quic.DialAddrEarly(ctx, addr, pair.client, qcfg)
+	if err != nil {
+		t.Fatalf("warm-up dial: %v", err)
+	}
+	<-warm.HandshakeComplete()
+	pollUntil(t, 5*time.Second, 5*time.Millisecond, "no session ticket cached after the warm-up handshake",
+		func() bool {
+			_, ok := pair.client.ClientSessionCache.Get("127.0.0.1")
+			return ok
+		})
+	_ = warm.CloseWithError(0, "warm-up done")
+
+	early, err := quic.DialAddrEarly(ctx, addr, pair.client, qcfg)
+	if err != nil {
+		t.Fatalf("early dial: %v", err)
+	}
+	defer func() { _ = early.CloseWithError(0, "done") }()
+	stream, err := early.OpenStream()
+	if err != nil {
+		t.Fatalf("open the snapshot stream: %v", err)
+	}
+	hdr := SnapshotHeader{ShardID: 7, ReplicaID: 1, Index: 10, Term: 1, ChunkCount: 1, From: 2}
+	var hdrBuf [SnapshotHeaderSize]byte
+	if _, err := hdr.MarshalTo(hdrBuf[:]); err != nil {
+		t.Fatalf("marshal the snapshot header: %v", err)
+	}
+	if err := WriteFrame(stream, hdrBuf[:], FlagSnapshot); err != nil {
+		t.Fatalf("write the early snapshot header: %v", err)
+	}
+	select {
+	case <-early.HandshakeComplete():
+	case <-ctx.Done():
+		t.Fatal("the resumed handshake never completed")
+	}
+	if !early.ConnectionState().Used0RTT {
+		t.Fatal("resumption did not use 0-RTT; the refusal cannot be exercised")
+	}
+	pollUntil(t, 5*time.Second, 5*time.Millisecond, "the early snapshot header was not rejected",
+		func() bool { return len(rec.rejects()) >= 1 })
+	got := rec.rejects()
+	if len(got) != 1 || got[0].shardID != 0 || got[0].reason != string(snapshotRejectPolicy) {
+		t.Fatalf("IncSnapshotsRejected calls = %+v, want one {shard 0, %q}", got, snapshotRejectPolicy)
+	}
+	if n := receiver.h.snapshotCount.Load(); n != 0 {
+		t.Fatalf("the handler received %d snapshots sent as early data", n)
+	}
+}
+
 // TestEarlyData_ReconnectingNodeSendsNone: a node with Enable0RTT that dials a
 // peer again neither resumes its TLS session nor sends early data: the new
 // connection is a full handshake that did not use 0-RTT, and the peer's
