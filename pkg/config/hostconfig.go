@@ -579,7 +579,7 @@ func (hc *HostConfig) Validate() error {
 		}
 	}
 	if hc.KeyRotationInterval > 0 && hc.MaxRetainedEpochs == 0 {
-		slog.Warn("KeyRotationInterval is set but MaxRetainedEpochs is 0: all epochs will be retained (unbounded growth)",
+		slog.Warn("KeyRotationInterval is set but MaxRetainedEpochs is 0: rotation purges nothing; only a snapshot save purges unneeded epochs",
 			"key_rotation_interval", hc.KeyRotationInterval,
 		)
 	}

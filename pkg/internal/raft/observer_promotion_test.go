@@ -308,8 +308,9 @@ func TestPromotion_WitnessRoleIsStillLatched(t *testing.T) {
 // the ack.
 //
 // It also pins the hold-down: a LeaseRead observer's post-restart hold-down
-// is sized from a zero promise, which holds votes down indefinitely. Promotion
-// must re-size it, or the promoted replica can never vote or campaign.
+// promises no window and lasts one election span. Promotion re-sizes it to
+// the window the voter now owes, and the promoted replica votes once that
+// has passed.
 func TestPromotion_LeaseReadPromiseIsRecordedBeforeAnyAck(t *testing.T) {
 	quietLogs(t)
 	cfg := raftTestCfgPreVote(1, 1, false)
