@@ -8607,8 +8607,8 @@ func (h *Host) transferBeforePause(ctx context.Context, ns *nodeState, engNode *
 // election timeout (and any leader lease) before they campaign. A paused
 // shard is skipped: its engine is not stepping. A shard is handed over when
 // the host's view or its Raft says this replica leads (replicaLeads), since
-// the view can lag Raft. A shard with no other voter is skipped: no other
-// voter: no transfer target can appear. ctx ends the wait early: Close
+// the view can lag Raft. A shard with no other voter is skipped: no transfer
+// target can appear. ctx ends the wait early: Close
 // bounds it by ShutdownTimeout.
 func (h *Host) transferBeforeClose(ctx context.Context) {
 	if h.engine == nil {
