@@ -4480,10 +4480,16 @@ func TestOnReadyToRead_CompletesReadWhenApplied(t *testing.T) {
 	cb := &hostEngineCallback{h: h}
 	cb.OnReadyToRead(1, []proto.ReadyToRead{{Key: 100, Index: 5}})
 
-	// The RS should be completed with the read index as the Value.
-	result, err := rs.Result()
-	if err != nil {
-		t.Fatalf("expected successful result, got error: %v", err)
+	// The RS should be completed with the read index as the Value. The
+	// request has no deadline, so the wait is bounded here.
+	var result RequestResult
+	select {
+	case result = <-rs.ResultC():
+	case <-time.After(10 * time.Second):
+		t.Fatal("OnReadyToRead did not complete the read at an applied read index within 10s")
+	}
+	if result.Err != nil {
+		t.Fatalf("expected successful result, got error: %v", result.Err)
 	}
 	if result.Value != 5 {
 		t.Errorf("result.Value = %d, want 5", result.Value)
@@ -4553,11 +4559,13 @@ func TestOnReadyToRead_WaitsForApplyThenCompletes(t *testing.T) {
 	if !ok {
 		t.Fatal("pendingRead should still exist")
 	}
+	// Fatal: an unconfirmed read is never completed by OnApplied, so the
+	// wait below could only time out.
 	if !confirmed {
-		t.Error("pendingRead should be marked confirmed")
+		t.Fatal("pendingRead should be marked confirmed")
 	}
 	if readIndex != 10 {
-		t.Errorf("pendingRead.readIndex = %d, want 10", readIndex)
+		t.Fatalf("pendingRead.readIndex = %d, want 10", readIndex)
 	}
 
 	// Simulate OnApplied advancing lastApplied to 10 (entries up to index 10).
@@ -4565,10 +4573,16 @@ func TestOnReadyToRead_WaitsForApplyThenCompletes(t *testing.T) {
 	// newLastApplied >= readIndex.
 	cb.OnApplied(1, []proto.Entry{{Index: 10, Key: 999}}, []sm.Result{{Value: 10}})
 
-	// The RS should now be completed with the read index as Value.
-	result, err := rs.Result()
-	if err != nil {
-		t.Fatalf("expected successful result after OnApplied, got error: %v", err)
+	// The RS should now be completed with the read index as Value. The
+	// request has no deadline, so the wait is bounded here.
+	var result RequestResult
+	select {
+	case result = <-rs.ResultC():
+	case <-time.After(10 * time.Second):
+		t.Fatal("OnApplied did not complete the confirmed read within 10s of applying its read index")
+	}
+	if result.Err != nil {
+		t.Fatalf("expected successful result after OnApplied, got error: %v", result.Err)
 	}
 	if result.Value != 10 {
 		t.Errorf("result.Value = %d, want 10", result.Value)

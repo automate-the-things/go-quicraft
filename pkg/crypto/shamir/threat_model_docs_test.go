@@ -17,9 +17,10 @@ import (
 const threatModelPath = "../../../docs/threat-model.md"
 
 // backtickName matches a backticked Go identifier, bare or qualified by a
-// package name: `SplitBytes`, `combineBytes`, `shamir.Missing`,
-// `enclave.Allocator` and `shamir` all match.
-var backtickName = regexp.MustCompile("`((?:[A-Za-z_][A-Za-z0-9_]*\\.)?[A-Za-z_][A-Za-z0-9_]*)`")
+// package name, and written with or without a call's parentheses:
+// `SplitBytes`, `combineBytes`, `shamir.Missing`, `Gone()`,
+// `SplitBytes(secret, n, k)`, `enclave.Allocator` and `shamir` all match.
+var backtickName = regexp.MustCompile("`((?:[A-Za-z_][A-Za-z0-9_]*\\.)?[A-Za-z_][A-Za-z0-9_]*)(?:\\([^`()]*\\))?`")
 
 // notFunctionNames are the backticked words of the checked threat model text
 // that are not function names, each with the reason. Any other backticked
@@ -64,8 +65,10 @@ func exportedFuncs(t *testing.T) map[string]bool {
 
 // threatModelItem returns the threat model's list item or table row that
 // starts with prefix, with the continuation lines of a list item: the lines
-// after it up to a blank line, a heading, a table row or the next unindented
-// list item. It fails unless exactly one line starts with prefix.
+// after it up to a heading, a table row or the next unindented list item. A
+// blank line ends the item unless the next non-blank line is indented by at
+// least two spaces or a tab, which makes it a further paragraph of the item.
+// It fails unless exactly one line starts with prefix.
 func threatModelItem(doc, prefix string) (string, error) {
 	lines := strings.Split(doc, "\n")
 	at := -1
@@ -82,11 +85,25 @@ func threatModelItem(doc, prefix string) (string, error) {
 	}
 	item := []string{lines[at]}
 	if strings.HasPrefix(prefix, "- ") {
-		for _, line := range lines[at+1:] {
-			if strings.TrimSpace(line) == "" || listItemStart.MatchString(line) {
+		rest := lines[at+1:]
+	item:
+		for i := 0; i < len(rest); i++ {
+			if strings.TrimSpace(rest[i]) == "" {
+				next := i + 1
+				for next < len(rest) && strings.TrimSpace(rest[next]) == "" {
+					next++
+				}
+				indented := next < len(rest) &&
+					(strings.HasPrefix(rest[next], "  ") || strings.HasPrefix(rest[next], "\t"))
+				if !indented {
+					break item
+				}
+				i = next
+			}
+			if listItemStart.MatchString(rest[i]) {
 				break
 			}
-			item = append(item, line)
+			item = append(item, rest[i])
 		}
 	}
 	return strings.Join(item, "\n"), nil
@@ -213,6 +230,12 @@ func TestThreatModelNameCheckReadsEveryName(t *testing.T) {
 			[]string{"lists `Gone`"}},
 		{"an omitted function", "`SplitBytes` and `CombineBytes`.", "",
 			[]string{"exports VerifyShare"}},
+		{"an indented second paragraph", "`SplitBytes`, `CombineBytes`, `VerifyShare`.", "\n  A second paragraph names `shamir.Missing`.",
+			[]string{"lists `Missing`"}},
+		{"an unindented paragraph after a blank line", "`SplitBytes`, `CombineBytes`, `VerifyShare`.", "\nA paragraph after the list names `Absent`.",
+			nil},
+		{"a name with parentheses", "`SplitBytes`, `CombineBytes`, `VerifyShare` and `Gone()`.", "",
+			[]string{"lists `Gone`"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := threatModelNameProblems(doc(tc.first, tc.more), funcs)
