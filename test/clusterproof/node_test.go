@@ -301,8 +301,8 @@ func nodeHandler(h *quicraft.Host) http.Handler {
 }
 
 // putHandler serves POST /put with propose, which commits put(k, v) and
-// returns its result. A proposal that fails is a 503 the harness retries; a
-// result that is not the hash of this put's own key and value (another
+// returns its result. A proposal that fails is a 503: the harness does not
+// count the put as acknowledged and goes on to its next write. A result that is not the hash of this put's own key and value (another
 // entry's result) is a fault, not unavailability: die ends the process
 // (nodeDie in a replica), so the harness fails the run on an exit it did
 // not cause.
@@ -324,7 +324,7 @@ func putHandler(propose func(k, v string) (uint64, error), die func(format strin
 
 // TestClusterproof_CheckerPutResult: a wrong put result ends the replica
 // process (die is called and nothing is answered), while a failed proposal
-// stays a retryable 503 and a correct result a 200.
+// stays a 503 and a correct result a 200.
 func TestClusterproof_CheckerPutResult(t *testing.T) {
 	serve := func(got uint64, err error) (*httptest.ResponseRecorder, string) {
 		var died string
