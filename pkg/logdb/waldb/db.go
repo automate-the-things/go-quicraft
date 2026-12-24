@@ -1502,7 +1502,8 @@ func (s *walShard) recover() error {
 				//
 				// NOTE: reaching here means i == len(segIDs)-1 (the non-final
 				// check above returned otherwise), so segIDs[i+1:] is always
-				// EMPTY and this discard is a no-op today. It is kept because the
+				// EMPTY and this discard removes nothing today; its directory
+				// fsync is still needed (below). It is kept because the
 				// prefix rule and the discard are separate invariants: whatever
 				// set of segments recovery decides is unreachable must be gone
 				// before the low segment is cut, and encoding that here means a
