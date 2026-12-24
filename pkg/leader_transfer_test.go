@@ -51,6 +51,23 @@ func newTransferCluster(t *testing.T) *transferCluster {
 	return newTransferClusterWith(t, nil)
 }
 
+// TestRequestLeaderTransfer_FailedShardReportsShardFailed: a transfer asked of
+// a leader whose shard has failed, to a valid voter, reports ErrShardFailed.
+// The failed shard's inbox is closed, so without the check the refused
+// delivery was reported as the retryable ErrSystemBusy.
+func TestRequestLeaderTransfer_FailedShardReportsShardFailed(t *testing.T) {
+	c := newTransferCluster(t)
+	leaderID, _ := c.agreedLeader(transferWait)
+	h := c.hosts[leaderID-1]
+	h.engine.FailShard(h.engine.GetNode(transferShard), errors.New("latched for the test"))
+	target := leaderID%3 + 1
+	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
+	defer cancel()
+	if err := h.RequestLeaderTransfer(ctx, transferShard, target); !errors.Is(err, ErrShardFailed) {
+		t.Fatalf("RequestLeaderTransfer to voter %d on a failed leader = %v, want ErrShardFailed", target, err)
+	}
+}
+
 // newTransferClusterWith is newTransferCluster with hosts[i] given the event
 // listener listener(i); a nil listener func gives none.
 func newTransferClusterWith(t *testing.T, listener func(i int) *config.EventListener) *transferCluster {
