@@ -179,8 +179,10 @@ type TransportConfig struct {
 	// plus a small per-chunk overhead.
 	//
 	// 0 uses the default. A value above 0 must be at least the memory one
-	// largest legal chunk needs (proto.MaxSnapshotChunkDataLen plus 64 KiB);
-	// Validate refuses a smaller one, which would refuse every large chunk.
+	// largest legal chunk needs (proto.MaxSnapshotChunkDataLen, 8 MiB, plus
+	// 64 KiB); Validate refuses a smaller one, which cannot hold one chunk of
+	// the largest legal size. A host with a smaller value must raise it even
+	// if its snapshots were small enough so far.
 	// Default: 1 GB.
 	MaxSnapshotReceiveMemory int64
 
@@ -311,7 +313,6 @@ type TransportConfig struct {
 	TransportDisabled bool
 }
 
-// SetDefaults fills zero-valued fields with their documented defaults.
 // snapshotChunkReceiveAllowance is the memory one snapshot chunk needs beyond
 // its Data payload: the chunk's frame header and fixed fields, the longest
 // file path it may name (4 KiB) and the retained struct header the receiver
@@ -319,12 +320,15 @@ type TransportConfig struct {
 const snapshotChunkReceiveAllowance int64 = 64 * 1024
 
 // minSnapshotReceiveMemory is the smallest non-zero MaxSnapshotReceiveMemory
-// Validate accepts: the memory one largest legal chunk needs. The receiver
-// refuses a chunk its budget cannot hold, so a smaller budget refuses every
-// large chunk on every attempt. The transport package tests that this floor
-// is at or above the receiver's own largest-chunk charge.
+// Validate accepts: the memory one chunk of the largest legal size
+// (proto.MaxSnapshotChunkDataLen, 8 MiB) needs. The receiver refuses a chunk
+// its budget cannot hold, so a smaller budget cannot hold such a chunk, and a
+// host with a smaller value must raise it even if its snapshots were small
+// enough so far. The transport package tests that this floor is at or above
+// the receiver's own largest-chunk charge.
 const minSnapshotReceiveMemory = int64(proto.MaxSnapshotChunkDataLen) + snapshotChunkReceiveAllowance
 
+// SetDefaults fills zero-valued fields with their documented defaults.
 func (tc *TransportConfig) SetDefaults() {
 	if tc.StreamPoolSize == 0 {
 		tc.StreamPoolSize = DefaultStreamPoolSize
@@ -423,8 +427,9 @@ func (tc *TransportConfig) validateLimits() error {
 	if tc.MaxSnapshotReceiveMemory > 0 && tc.MaxSnapshotReceiveMemory < minSnapshotReceiveMemory {
 		return newValidationError("TransportConfig.MaxSnapshotReceiveMemory",
 			"must be 0 (use default) or at least the memory one largest snapshot "+
-				"chunk needs (proto.MaxSnapshotChunkDataLen plus 64 KiB): a smaller "+
-				"budget refuses every large chunk")
+				"chunk needs (proto.MaxSnapshotChunkDataLen, 8 MiB, plus 64 KiB): a "+
+				"smaller budget cannot hold one chunk of the largest legal size; "+
+				"raise it even if snapshots were small enough so far")
 	}
 	if tc.MaxDecompressedSize != DefaultMaxDecompressedSize {
 		return newValidationError("TransportConfig.MaxDecompressedSize",
