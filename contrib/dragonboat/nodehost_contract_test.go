@@ -440,6 +440,36 @@ func TestContract_RequestSnapshotAsync(t *testing.T) {
 	}
 }
 
+// TestContract_RequestSnapshotExportNothingNew checks the documented outcome
+// of an export that finds nothing new since the last snapshot: the
+// asynchronous form resolves as Aborted and the Sync form returns an
+// *AdapterError wrapping *quicraft.SnapshotFailedError.
+func TestContract_RequestSnapshotExportNothingNew(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancel()
+	nh := newSingleContractHost(ctx, t, recordingFactory)
+	export := SnapshotOption{Exported: true, ExportPath: t.TempDir()}
+	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("x")); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
+	}
+	if _, err := nh.SyncRequestSnapshot(ctx, contractShardID, SnapshotOption{}); err != nil {
+		t.Fatalf("SyncRequestSnapshot: %v", err)
+	}
+	rs, err := nh.RequestSnapshot(contractShardID, export, contractTimeout)
+	if err != nil {
+		t.Fatalf("export with nothing new: RequestSnapshot: %v", err)
+	}
+	if r := awaitResult(t, "export with nothing new", rs); !r.Aborted() {
+		t.Fatalf("export with nothing new: result %v, want Aborted", r)
+	}
+	_, err = nh.SyncRequestSnapshot(ctx, contractShardID, export)
+	var adapterErr *AdapterError
+	var failed *quicraft.SnapshotFailedError
+	if !errors.As(err, &adapterErr) || !errors.As(err, &failed) {
+		t.Fatalf("Sync export with nothing new = %v (%T), want an *AdapterError wrapping *quicraft.SnapshotFailedError", err, err)
+	}
+}
+
 // stopUnderRequests starts a shard whose apply worker is held inside
 // Update, runs issue to put requests in flight behind it, then stops the
 // shard with StopShard while they are pending. It returns once StopShard

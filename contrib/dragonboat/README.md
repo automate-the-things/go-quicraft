@@ -74,8 +74,8 @@ depend on Dragonboat or on [Pebble](https://github.com/cockroachdb/pebble).
   committed batch the engine discards unapplied because its shard is being
   unloaded: Dragonboat reports that as `Terminated()`, the shim as
   `Timeout()`, because the host's error for it does not say that the shard
-  stopped. Two unknown outcomes keep another code: a request `StopShard`
-  ended reports `Terminated()`, and a session error (`quicraft.ErrSessionExpired`
+  stopped. Two unknown outcomes keep another code: a request that `StopShard`
+  or `Close` ended reports `Terminated()` and may still have been applied, and a session error (`quicraft.ErrSessionExpired`
   and the other session refusals) reports `Rejected()`. A config change
   refused as stale (`OrderedConfigChange`) or by the membership rules
   (`quicraft.ErrNodeAlreadyExists`, `quicraft.ErrNodeNotFound`,
@@ -86,8 +86,10 @@ depend on Dragonboat or on [Pebble](https://github.com/cockroachdb/pebble).
   refusal as an error with a nil `RequestState`, where Dragonboat returns a
   `RequestState` that resolves as `Rejected()`. A leadership transfer in
   flight reports `Dropped()`. A proposal, read or config change in flight
-  when `StopShard` stops its shard reports `Terminated()`, and its `Sync…`
-  form returns `ErrShardClosed`; a snapshot request reports `Aborted()`,
+  when `StopShard` stops its shard or `Close` closes the host reports
+  `Terminated()`, and its `Sync…` form returns `ErrShardClosed` after
+  `StopShard` or `ErrClosed` after `Close`; such a
+  proposal may still have been applied; a snapshot request reports `Aborted()`,
   because there `quicraft.ErrAborted` also means "retry".
 - `statemachine.Result.Value` has one reserved value, `math.MaxUint64 - 2`
   (QuicRaft's `sm.ResultSessionExpired`). An `Update` that returns it reaches
@@ -152,7 +154,7 @@ this table or the table names one the package does not export.
 | `RequestCompaction` | yes | Runs synchronously; the `SysOpState` is already complete. A shard that is not loaded is not compacted to `MaxUint64`: segment GC follows the existing compaction markers. |
 | `RequestDeleteReplica` | yes | A change invalid against the current membership fails at once, with a nil `RequestState`. On a shard with `OrderedConfigChange`, a `configChangeIndex` of 0 is not ordered: the native remove call takes no config change option, so the delete is not refused as stale. |
 | `RequestLeaderTransfer` | yes | |
-| `RequestSnapshot` | yes | A request that finds nothing new since the last snapshot resolves as `Rejected()`, also when `Exported` is set: an export of an idle shard right after an automatic snapshot fails, where Dragonboat exports it. `ExportSnapshot` streams that latest snapshot. |
+| `RequestSnapshot` | yes | An ordinary request that finds nothing new since the last snapshot resolves as `Rejected()`. An export (`Exported` set) that finds nothing new resolves as `Aborted()`, where Dragonboat exports the shard; an export of a shard that has applied nothing yet resolves as `Rejected()`. Asking again does not help until the shard has applied a new entry; `ExportSnapshot` streams the latest snapshot instead. |
 | `SetQueryTimeout` | no | QuicRaft extension: sets `QueryTimeout`; zero or negative restores no deadline. |
 | `StaleRead` | yes | |
 | `StartConcurrentReplica` | yes | On a host with a transport, `config.Config.MemberIdentities` names the founding members' identities. |
@@ -173,7 +175,7 @@ this table or the table names one the package does not export.
 | `SyncRequestAddWitness` | yes | Refused on a host with a transport, which needs `SyncRequestAddWitnessWithIdentity`. |
 | `SyncRequestAddWitnessWithIdentity` | no | QuicRaft extension: `SyncRequestAddWitness` with the member's identity. |
 | `SyncRequestDeleteReplica` | yes | As `RequestDeleteReplica` for a `configChangeIndex` of 0. |
-| `SyncRequestSnapshot` | yes | As `RequestSnapshot`: nothing new since the last snapshot returns `ErrRejected`, also for an export. |
+| `SyncRequestSnapshot` | yes | As `RequestSnapshot`: an ordinary request with nothing new since the last snapshot returns `ErrRejected`; an export with nothing new returns an `*AdapterError` wrapping `*quicraft.SnapshotFailedError`, and an export of a shard that has applied nothing yet returns `ErrRejected`. |
 
 Dragonboat v4 `NodeHost` methods this package does not provide: none. The
 package-level `WriteHealthMetrics` exists but writes nothing (see "Not

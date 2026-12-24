@@ -134,6 +134,7 @@ func TestTranslateResultCode(t *testing.T) {
 		{name: "maybe_applied_apply_error", err: &quicraft.MaybeAppliedError{Err: &quicraft.ApplyError{ShardID: 1, Err: errors.New("discarded")}}, want: RequestTimeout},
 		{name: "maybe_applied_aborted", err: &quicraft.MaybeAppliedError{Err: quicraft.ErrAborted}, want: RequestAborted},
 		{name: "maybe_applied_stopped", err: &quicraft.MaybeAppliedError{Err: quicraft.ErrStopped}, want: RequestTerminated},
+		{name: "maybe_applied_closed", err: &quicraft.MaybeAppliedError{Err: quicraft.ErrClosed}, want: RequestTerminated},
 		{name: "maybe_applied_session_expired", err: &quicraft.MaybeAppliedError{Err: quicraft.ErrSessionExpired}, want: RequestRejected},
 		{name: "transfer_in_progress", err: quicraft.ErrTransferInProgress, want: RequestDropped},
 		// Membership refusals never entered the log: Rejected.
