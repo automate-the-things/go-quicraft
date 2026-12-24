@@ -283,10 +283,10 @@ func TestFindWinnerAllZeroValues(t *testing.T) {
 		"b": {OpsPerSec: 0},
 	}
 	mc := metricComparators["throughput"]
-	winner := findWinner(results, mc)
-	// All values are 0, so no winner should be found.
-	if winner != "" {
-		t.Fatalf("expected empty winner for all-zero values, got %q", winner)
+	winner, tied := findWinner(results, mc)
+	// All values are 0, so there is no data to win or tie on.
+	if winner != "" || tied {
+		t.Fatalf("expected no winner and no tie for all-zero values, got %q, tied %t", winner, tied)
 	}
 }
 
