@@ -12461,15 +12461,15 @@ const (
 // the member that presents identity, in both directions, and returns how many
 // it closed. The member stays a member: its send queue, its registry entry
 // and its shards on this host are untouched. Its next connection, in either
-// direction, runs a full handshake and the peer proof again, and is refused
-// if the PeerVerifier now refuses it.
+// direction, runs a new handshake and, with a PeerVerifier, the peer proof
+// again, and is refused if the PeerVerifier now refuses it.
 //
 // Order: change what the PeerVerifier answers for the member first, then
-// call. Every connection with the member that exists once the call returns
-// is judged by a Verify call that starts after the call started; a caller
-// that calls first and changes the answer afterwards lets the member straight
-// back in. A caller that only wants a new proof calls without changing
-// anything.
+// call. A connection not yet registered when the call sweeps the connections
+// is not closed; with a PeerVerifier configured, its Verify starts after the
+// sweep and sees the new answer. A caller that calls first and changes the
+// answer afterwards can let the member straight back in. A caller that only
+// wants a new proof calls without changing anything.
 //
 // The call is local to this host: it closes this host's connections only.
 // Each host that must drop the member makes the call itself.
