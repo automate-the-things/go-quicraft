@@ -18,4 +18,6 @@
 - host: a config change refused because the proposal queue is full now counts
   in `proposals_dropped`.
 - host: `Close` unregisters each still-running shard from the metrics
-  collector once, after engine and transport have stopped.
+  collector once, after engine and transport have stopped. `Close` does not
+  wait for a `StartShard` that is still inside the collector's
+  `RegisterShard`; that start unregisters the shard once `RegisterShard` ends.

@@ -5042,9 +5042,11 @@ func (h *Host) detachLogMemorySource() {
 // only itself, and the shards after it are still unregistered.
 //
 // A node whose start is in registerShardMetrics is left to that start, which
-// finds ns.stopped set and calls unregisterMetricsAfterClose. Close must not
-// wait for it: the collector's RegisterShard, which holds ns.lifecycleMu, may
-// be what called Close.
+// finds the node stopped, there or in StartShard's check after the engine load,
+// and calls unregisterMetricsAfterClose; registerShardMetrics calls it when the
+// collector ends the start's goroutine. Close must not wait for the start: the
+// collector's RegisterShard, which runs under ns.lifecycleMu, may be what
+// called Close.
 func (h *Host) unregisterStoppedShardMetrics(stopped []*nodeState) {
 	if h.metrics == nil {
 		return
@@ -6613,6 +6615,16 @@ func (h *Host) logStartAborted(shardID, replicaID uint64) {
 // teardownShard's barrier forever. The lock is not ns.nodesMu, because
 // RegisterShard may call ShardInfo, which takes that one.
 func (h *Host) registerShardMetrics(ns *nodeState, shardID uint64) bool {
+	returned := false
+	// Runs last, with the lock released and metricsRegistering cleared. When
+	// RegisterShard ends this goroutine, StartShard does not get to undo the
+	// registration for a Close that left it to this start; a Close that has
+	// not looked yet finds metricsRegistering clear and does it itself.
+	defer func() {
+		if !returned {
+			h.unregisterMetricsAfterClose(ns, shardID)
+		}
+	}()
 	ns.lifecycleMu.Lock()
 	defer ns.lifecycleMu.Unlock()
 	// Set before stopped is read: Close sets stopped before it reads this, so
@@ -6621,6 +6633,7 @@ func (h *Host) registerShardMetrics(ns *nodeState, shardID uint64) bool {
 	ns.metricsRegistering.Store(true)
 	defer ns.metricsRegistering.Store(false)
 	if ns.stopped.Load() {
+		returned = true
 		return false
 	}
 	if h.metrics != nil {
@@ -6629,6 +6642,7 @@ func (h *Host) registerShardMetrics(ns *nodeState, shardID uint64) bool {
 		ns.metricsRegistered = true
 		h.metrics.RegisterShard(shardID)
 	}
+	returned = true
 	// Read again: a StopShard or Close can claim the shard while the
 	// collector runs, and the engine must not load a shard it claimed.
 	return !ns.stopped.Load()
@@ -12004,7 +12018,8 @@ func (h *Host) Close() error {
 
 		// Unregister the shards this Close stopped from the metrics
 		// collector, now that engine and transport have stopped and nothing
-		// records for them any more. A shard stopped before was unregistered
+		// records for them any more. A shard still in its metrics
+		// registration is left to its start. A shard stopped before was unregistered
 		// by its own teardown and is not in stoppedNodes, so no shard is
 		// unregistered twice.
 		h.unregisterStoppedShardMetrics(stoppedNodes)
