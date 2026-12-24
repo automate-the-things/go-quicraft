@@ -9277,7 +9277,10 @@ func (e *SnapshotArtifactError) Unwrap() error { return e.Err }
 //
 // The on-disk bytes are checked against the length and hash recorded in the
 // snapshot's snapshot.meta as they are read, the check recovery makes, and an
-// artifact that fails it returns ErrSnapshotCorrupt. The trailer is computed
+// artifact that fails it returns ErrSnapshotCorrupt. Before any byte is
+// written, the data file's size is checked against the FileSize the LogDB
+// record states, as recovery checks it, and a different size returns an
+// error matching ErrSnapshotSizeMismatch. The trailer is computed
 // over the payload as it is WRITTEN, so damage at rest that the export let
 // through would be sealed into a trailer that matches it; an export is the
 // last point at which damage at rest can be caught. A
@@ -9347,6 +9350,27 @@ func (h *Host) ExportSnapshot(ctx context.Context, shardID uint64, w io.Writer) 
 				"error", closeErr)
 		}
 	}()
+
+	// The FileSize the record claims is checked as recovery checks it: the
+	// meta hash lives beside the artifact, so a snapshot.dat replaced
+	// together with its snapshot.meta passes the hash, and only the size in
+	// LogDB tells it from the file that was recorded. A record without a
+	// size (zero) claims nothing and is not checked. The size is read from
+	// the handle already open, not the path, so the file measured is the
+	// file the export streams even if the path is replaced in between.
+	if logdbSnap.FileSize != 0 {
+		info, statErr := f.Stat()
+		if statErr != nil {
+			return fmt.Errorf("quicraft: stat snapshot %s: %w", dataPath, statErr)
+		}
+		if uint64(info.Size()) != logdbSnap.FileSize {
+			return &engine.SnapshotSizeMismatchError{
+				Path:     dataPath,
+				Recorded: logdbSnap.FileSize,
+				OnDisk:   uint64(info.Size()),
+			}
+		}
+	}
 
 	// Resolve the at-rest barrier for THIS shard. With WithShardBarriers the
 	// snapshot was encrypted under the per-shard key, so the host-wide
@@ -10564,15 +10588,23 @@ func (h *Host) importPreflight(ctx context.Context, shardID uint64) (uint64, err
 		return 0, err
 	}
 	// A pending removal intent names the tree RemoveData's retry deletes.
-	// An import records its snapshot in the tree resolveImportDataDir picks,
-	// which with no bootstrap record need not be that one, so importing now
-	// could record a snapshot the retry orphans: it retires the replica,
-	// drops the record and deletes only the intent's tree. The second call,
-	// under the import lock RemoveData also holds, is the binding check.
-	if p, pending, err := h.readRemoveDataIntent(shardID, replicaID); err != nil {
+	// An import records its snapshot in the tree resolveImportDataDir picks.
+	// With a bootstrap record that is the record's DataDir, which is also the
+	// tree the retry resolves first (it rewrites the intent from the record),
+	// and RelocateReplica refuses while the intent is pending, so the import
+	// proceeds: a removal whose retirement failed leaves the replica whole.
+	// With no bootstrap record the import's tree need not be the intent's, so
+	// importing could record a snapshot the retry orphans: it retires the
+	// replica, drops the record and deletes only the intent's tree. The second
+	// call, under the import lock RemoveData also holds, is the binding check.
+	if _, hasBootstrap, err := h.logdb.GetBootstrap(shardID, replicaID); err != nil {
 		return 0, err
-	} else if pending {
-		return 0, &removalPendingError{ShardID: shardID, ReplicaID: replicaID, Dir: p}
+	} else if !hasBootstrap {
+		if p, pending, err := h.readRemoveDataIntent(shardID, replicaID); err != nil {
+			return 0, err
+		} else if pending {
+			return 0, &removalPendingError{ShardID: shardID, ReplicaID: replicaID, Dir: p}
+		}
 	}
 
 	// A CONFIGURED but SEALED barrier means at-rest encryption is temporarily
