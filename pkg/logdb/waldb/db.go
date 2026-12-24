@@ -4458,13 +4458,6 @@ func syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, dirtyCount
 	return nil
 }
 
-// saveUpdate writes a single Update to this shard's WAL and stages in-memory
-// updates into pending. The caller applies pending updates only after all
-// shards succeed and sync completes, preventing phantom reads on failure.
-//
-// The checkpoint parameter is captured lazily for shards that had no active
-// segment at the start of the batch (lazy shards). After ensureActiveSegment
-// creates the segment, the checkpoint is captured before any data is written.
 // saveBatchedUpdate is saveUpdate in batchMode: the records are written
 // without their fdatasync, which the batch issues once for every shard
 // (syncDirtyShardsLocked). batchMode is reset in a defer, so a write that
@@ -4476,6 +4469,13 @@ func (s *walShard) saveBatchedUpdate(u *logdb.Update, pending *pendingMemUpdates
 	return s.saveUpdate(u, pending, cp)
 }
 
+// saveUpdate writes a single Update to this shard's WAL and stages in-memory
+// updates into pending. The caller applies pending updates only after all
+// shards succeed and sync completes, preventing phantom reads on failure.
+//
+// The checkpoint parameter is captured lazily for shards that had no active
+// segment at the start of the batch (lazy shards). After ensureActiveSegment
+// creates the segment, the checkpoint is captured before any data is written.
 func (s *walShard) saveUpdate(u *logdb.Update, pending *pendingMemUpdates, cp *shardCheckpoint) error {
 	key := nodeKey{ShardID: u.ShardID, ReplicaID: u.ReplicaID}
 

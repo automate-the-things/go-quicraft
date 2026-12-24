@@ -61,16 +61,21 @@ func TestUnsupportedSnapshotCompression_WALRefusesAndWritesNothing(t *testing.T)
 			if err != nil {
 				t.Fatalf("Open: %v", err)
 			}
+			closed := false
+			t.Cleanup(func() {
+				if !closed {
+					_ = db.Close()
+				}
+			})
 			base := sink.snapshot()
 			if err := write(db); !errors.Is(err, ErrUnsupportedSnapshotCompression) {
-				_ = db.Close()
 				t.Fatalf("%s = %v, want ErrUnsupportedSnapshotCompression", name, err)
 			}
 			if got := sink.snapshot().delta(base); got.bytes != 0 || got.byteCalls != 0 {
-				_ = db.Close()
 				t.Fatalf("%s wrote %d bytes in %d writes, want none", name, got.bytes, got.byteCalls)
 			}
 			checkNoSnapshot(t, db)
+			closed = true
 			if err := db.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
@@ -78,7 +83,7 @@ func TestUnsupportedSnapshotCompression_WALRefusesAndWritesNothing(t *testing.T)
 			if err != nil {
 				t.Fatalf("reopen: %v", err)
 			}
-			defer func() { _ = db.Close() }()
+			t.Cleanup(func() { _ = db.Close() })
 			checkNoSnapshot(t, db)
 		})
 	}
