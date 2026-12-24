@@ -1018,9 +1018,12 @@ metadata-lazy filesystem could resurrect a deleted segment after a crash.
   `ErrDBPoisoned`, and for the purge of retired replicas at open, whose failed
   flush fails the open.
 
-A pass that deletes nothing, with no earlier unlink left to make durable,
-issues no flush and so cannot stop the store. A collection that stops partway
-still flushes the unlinks it made.
+A pass that issues no removal, with no earlier unlink left to make durable,
+issues no flush and so cannot stop the store. A collection stops at the first
+removal that reports an error. The directory is flushed after it, also when it
+was the first of the pass: the error does not prove that the file is still
+there. A collection that could not list the directory removed nothing and
+flushes nothing of its own.
 
 **The epoch floor is raised only on proven deletions.** After a successful
 collection and directory fsync, the shard recomputes its minimum live epoch from
