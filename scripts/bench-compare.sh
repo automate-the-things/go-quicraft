@@ -288,7 +288,8 @@ else
 	CUR_SRC_DIR="$REPO_ROOT"
 	CURRENT_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD)"
 	CURRENT_DIRTY="clean"
-	git -C "$REPO_ROOT" diff --quiet HEAD -- || CURRENT_DIRTY="dirty (uncommitted changes)"
+	# status --porcelain, not diff: an untracked file changes the build too.
+	if ! tree_status="$(git -C "$REPO_ROOT" status --porcelain)" || [[ -n "$tree_status" ]]; then CURRENT_DIRTY="dirty (uncommitted or untracked changes)"; fi
 	if [[ "$MODE" == baseline && "$CURRENT_DIRTY" != clean ]]; then
 		warn "recording a baseline from a DIRTY working tree; it will not be reproducible."
 		warn "Pin a committed revision instead: BASELINE_REF=<sha|tag> make bench-baseline"

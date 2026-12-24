@@ -614,7 +614,7 @@ bench-baseline:
 .PHONY: install-benchstat
 install-benchstat:
 	@echo "==> Installing benchstat..."
-	$(GO) install golang.org/x/perf/cmd/benchstat@latest
+	$(GO) install golang.org/x/perf/cmd/benchstat@$(BENCHSTAT_VERSION)
 
 # ============================================================================
 # Fuzz Testing
@@ -1384,7 +1384,7 @@ ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutat
 #
 #   make remote-ci-integration REMOTE_HOST=build-host.example # one CI suite, off-box
 #   make remote-test REMOTE_HOST=build-host.example           # remote-<target> runs <target> there
-#   make remote-integration-test REMOTE_HOST=build-host.example REMOTE_USER=ci
+#   make remote-lint REMOTE_HOST=build-host.example REMOTE_USER=ci
 #
 # REMOTE_USER is optional. REMOTE_WORKDIR is where the tree lands; it is not
 # named REMOTE_DIR because test/performance/run-remote.sh already uses that.
@@ -1392,7 +1392,11 @@ ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutat
 #
 # rsync --delete keeps the remote tree an exact mirror. .git is excluded: the
 # working tree, including uncommitted edits, is what ships. A target that reads
-# git (check-tool-versions, so ci and ci-full) fails there.
+# git fails there: check-tool-versions (so ci and ci-full) and every target
+# that names the integration image (integration-test*, docker-build-it,
+# it-image, trivy-image), whose tag hashes the files `git ls-files` lists.
+# The build output under $(BUILD_DIR) stays behind, but $(BUILD_DIR)/docker
+# (the devcontainer the image targets build from) ships.
 # ============================================================================
 
 REMOTE_HOST    ?=
@@ -1409,7 +1413,8 @@ REMOTE_ENV_PATH := test -x $(REMOTE_GO_SDK)/bin/go || { \
 	export PATH=$(REMOTE_GO_SDK)/bin:$$HOME/go/bin:$$PATH
 REMOTE_SSH      = ssh -o BatchMode=yes -o ConnectTimeout=10 $(REMOTE_DEST)
 RSYNC_EXCLUDE  := --exclude .git --exclude .build-cache --exclude $(COVER_DIR) \
-                  --exclude $(BUILD_DIR) --exclude '*.test' --exclude '*.prof' \
+                  --include '/$(BUILD_DIR)/docker/***' --exclude '/$(BUILD_DIR)/*' \
+                  --exclude '*.test' --exclude '*.prof' \
                   --exclude '*.out' --exclude test/performance/openraft/target
 
 # Internal: refuse to run a remote target with no host named.
@@ -1433,8 +1438,11 @@ remote-%: remote-sync
 	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); cd $(REMOTE_WORKDIR) && make $*'
 
 # Install the scanners on the remote host (once, or after a toolchain bump).
-# Tools are installed unconditionally so a stale binary already on PATH is
-# replaced; golangci-lint is pinned to GOLANGCI_VERSION.
+# govulncheck, gosec and golangci-lint are installed unconditionally, at their
+# pins, so a stale binary already on PATH is replaced; trivy is installed only
+# when the host has none, so its version there is not checked. The install
+# shell runs under `set -e`, so a failed install stops the target, and the
+# closing listing fails it when any tool is still missing from PATH.
 #
 # FORGE_SSH_HOST optionally names a private forge that the remote host's git
 # insteadOf rewrites module fetches to; its host key is seeded with github.com's.
@@ -1444,7 +1452,7 @@ FORGE_SSH_PORT ?= 22
 .PHONY: remote-tools
 remote-tools:
 	$(REQUIRE_REMOTE_HOST)
-	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); \
+	@$(REMOTE_SSH) 'set -e; $(REMOTE_ENV_PATH); \
 		go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION); \
 		$(call GOSEC_INSTALL,go); \
 		go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION); \
@@ -1460,8 +1468,10 @@ remote-tools:
 		done; \
 		sort -u $$HOME/.ssh/known_hosts -o $$HOME/.ssh/known_hosts; \
 		chmod 600 $$HOME/.ssh/known_hosts; echo "  known_hosts seeded"'
-	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); for t in go golangci-lint gosec govulncheck trivy; do \
-		printf "  %-14s %s\n" "$$t" "$$(command -v $$t || echo MISSING)"; done'
+	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); missing=; for t in go golangci-lint gosec govulncheck trivy; do \
+		p=$$(command -v $$t) || { p=MISSING; missing="$$missing $$t"; }; \
+		printf "  %-14s %s\n" "$$t" "$$p"; done; \
+		if [ -n "$$missing" ]; then echo "remote-tools: not on the remote PATH:$$missing" >&2; exit 1; fi'
 
 # ============================================================================
 # Multi-module build
@@ -1698,17 +1708,19 @@ modverify:
 	$(GO) mod verify
 
 .PHONY: deps-check
-# Fail when a direct dependency of any module here is behind its newest
-# release, once that release is 7 days old (a younger one is reported as NEW
-# and does not fail). deps-latest, by contrast, only updates github.com/jeremyhahn/*.
-# Runs nightly rather than in the push gate, since an upstream release does not
-# make a commit wrong. Needs only a go toolchain and network.
+# Fail when a direct dependency of any module in DEPS_CHECK_MODULES is behind
+# its newest release, once that release is 7 days old (a younger one is
+# reported as NEW and does not fail). deps-latest, by contrast, only updates
+# github.com/jeremyhahn/*. Not in the push or pull-request gate, since an
+# upstream release does not make a commit wrong: nightly.yml and scans.yml's
+# bump job run it. Needs a go toolchain, network and govulncheck (GOVULNCHECK).
 # deps-check and deps-bump: the shared depscheck v1.0.0 (handbook
-# templates/deps/depscheck, ruling 640). With DEPS_CHECK_BASE (ci.yml passes
-# the PR base or the push's before) a lag fails only on a go.mod line the
-# change adds or bumps; -vuln fails a vulnerable version of a go.mod
-# requirement. deps-bump moves every failing requirement to latest; the
-# daily bump PR from scans.yml carries it.
+# templates/deps/depscheck, ruling 640) in scripts/depscheck. With
+# DEPS_CHECK_BASE a lag fails only on a go.mod line the change adds or bumps;
+# unset, every lag counts. -vuln fails a vulnerable version of a go.mod
+# requirement. deps-bump moves every failing requirement to latest; the daily
+# bump PR from scans.yml carries it. DEPS_CHECK_MODULES must name every
+# directory holding a go.mod (TestDepsCheckCoversEveryModule).
 DEPS_CHECK_MODULES ?= . contrib/dragonboat test/performance test/performance/dragonboat test/performance/etcd test/performance/quicraft tools/gotestsum
 
 deps-check:
@@ -1760,12 +1772,14 @@ check-trivy:
 
 # Nancy scans dependencies against Sonatype OSS Index, which needs credentials
 # (~/.oss-index-config or OSSI_USERNAME / OSSI_TOKEN). An installed nancy fails
-# closed on findings or errors; a missing one is skipped because govulncheck and
-# trivy cover the same ground.
+# closed on findings or errors, and on a failed `go list`, whose empty output
+# would otherwise reach nancy as a module list with nothing to flag; a missing
+# nancy is skipped because govulncheck and trivy cover the same ground.
 .PHONY: nancy
 nancy:
 	@if command -v nancy >/dev/null 2>&1; then \
-		$(GO) list -json -m all | nancy sleuth --quiet; \
+		mods="$$($(GO) list -json -m all)" || { echo "nancy: go list -m all failed" >&2; exit 1; }; \
+		printf '%s\n' "$$mods" | nancy sleuth --quiet; \
 	else \
 		echo "nancy not installed, skipping (govulncheck and trivy cover this)"; \
 	fi
@@ -1827,7 +1841,7 @@ install-trivy:
 
 .PHONY: install-nancy
 install-nancy:
-	$(GO) install github.com/sonatype-nexus-community/nancy@latest
+	$(GO) install github.com/sonatype-nexus-community/nancy@$(NANCY_VERSION)
 
 # golangci-lint comes from install-lint, which builds it with the local Go
 # rather than downloading a release binary built by an older toolchain.
@@ -1909,8 +1923,12 @@ DEVCONTAINER_DIR     := build/docker/devcontainer
 DEVCONTAINER_COMPOSE := $(DEVCONTAINER_DIR)/compose.yaml
 # The toolchain image tag, hashed from everything the image is built from, so a
 # changed pin, Dockerfile or module list is a new tag (`make toolchain-image`).
-# Recursive: only the targets that use it pay for the hash.
-TOOLCHAIN_TAG   = $(shell cat $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum | sha256sum | cut -c1-16)
+# Recursive: only the targets that use it pay for the hash. TOOLCHAIN_INPUTS
+# names every file the toolchain stage and the stages it builds from copy from
+# the context (test/buildgates/image_inputs_test.go); a missing one fails the
+# target instead of hashing what is left.
+TOOLCHAIN_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum tools/gotestsum/go.mod tools/gotestsum/go.sum
+TOOLCHAIN_TAG   = $(or $(shell cat $(TOOLCHAIN_INPUTS) >/dev/null 2>&1 && cat $(TOOLCHAIN_INPUTS) | sha256sum | cut -c1-16),$(error TOOLCHAIN_TAG: a file of $(TOOLCHAIN_INPUTS) is missing; the toolchain image tag hashes them all))
 TOOLCHAIN_IMAGE = go-quicraft-toolchain:$(TOOLCHAIN_TAG)
 # The integration image tag, hashed from everything the integration stage is
 # built from (handbook ci-standard.md §9): the GO_IMAGE build argument, the
@@ -1921,9 +1939,11 @@ TOOLCHAIN_IMAGE = go-quicraft-toolchain:$(TOOLCHAIN_TAG)
 # ci-template v1.29 (ruling 220(5), devcontainer.md §6): APK_INDEX_SUM, the
 # Alpine package index checksum CI reads with scripts/apk-index-sum.sh, joins
 # the hash, so a new Alpine package release is a new tag and a rebuild. Unset,
-# as on a workstation that has not read it, it hashes as empty.
-IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum pkg test
-IT_TAG    = $(shell { echo 'GO_IMAGE=$(GO_IMAGE)'; echo 'APK_INDEX_SUM=$(APK_INDEX_SUM)'; git ls-files -co --exclude-standard -- $(IT_INPUTS) | LC_ALL=C sort -u | xargs -r -d '\n' sha256sum 2>/dev/null; } | sha256sum | cut -c1-16)
+# as on a workstation that has not read it, it hashes as empty. When git lists
+# no file (no .git, as in the tree remote-% ships, or no git), the target
+# fails instead of hashing the build arguments alone.
+IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum pkg test tools/gotestsum/go.mod tools/gotestsum/go.sum
+IT_TAG    = $(or $(shell files="$$(git ls-files -co --exclude-standard -- $(IT_INPUTS) 2>/dev/null | LC_ALL=C sort -u)" && [ -n "$$files" ] && { echo 'GO_IMAGE=$(GO_IMAGE)'; echo 'APK_INDEX_SUM=$(APK_INDEX_SUM)'; printf '%s\n' "$$files" | xargs -r -d '\n' sha256sum 2>/dev/null; } | sha256sum | cut -c1-16),$(error IT_TAG: git lists no file of $(IT_INPUTS); the integration image tag needs a git checkout))
 # The integration image and the compose project it runs under. CI names the
 # project per run so that concurrent runs on one daemon never meet, and
 # scripts/reap-stale-ci-stacks.sh removes what a killed run left, the image
