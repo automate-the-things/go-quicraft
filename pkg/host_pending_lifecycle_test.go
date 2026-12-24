@@ -321,16 +321,32 @@ func TestOnReadIndexBatched_BatchKeyAlreadyRemovedPromotesAlias(t *testing.T) {
 	ns.lastApplied.Store(10)
 	pool := NewRequestStatePool()
 
+	now := time.Now()
+	batchRS := newRequestState(pool, 300, now.Add(-time.Second), true)
 	aliasRS := newRequestState(pool, 301, time.Time{}, true)
-	alias2RS := newRequestState(pool, 302, time.Now().Add(time.Hour), true)
-	for _, rs := range []*RequestState{aliasRS, alias2RS} {
+	alias2RS := newRequestState(pool, 302, now.Add(time.Hour), true)
+	for _, rs := range []*RequestState{batchRS, aliasRS, alias2RS} {
 		rs.acquireRef()
 		h.addPendingOp()
 	}
 	ns.pendingReadsMu.Lock()
-	ns.pendingReads[301] = &pendingRead{rs: aliasRS} // batch key 300 absent
+	ns.pendingReads[300] = &pendingRead{rs: batchRS}
+	ns.pendingReads[301] = &pendingRead{rs: aliasRS}
 	ns.pendingReads[302] = &pendingRead{rs: alias2RS}
 	ns.pendingReadsMu.Unlock()
+
+	// The batch key expires before its aliases are attached.
+	h.sweepPendingReads(ns, now)
+	if result, err := batchRS.Result(); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("batch key read: result = %+v, err = %v, want ErrTimeout", result, err)
+	}
+	ns.pendingReadsMu.Lock()
+	_, batchKept := ns.pendingReads[300]
+	ns.pendingReadsMu.Unlock()
+	if batchKept {
+		t.Fatal("expired batch key with no aliases yet was kept by the sweep")
+	}
+	batchRS.Release()
 
 	cb := &hostEngineCallback{h: h}
 	cb.OnReadIndexBatched(1, 300, []uint64{301, 302})
