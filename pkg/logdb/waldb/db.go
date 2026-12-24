@@ -3181,15 +3181,10 @@ func (s *walShard) rotateSegment() error {
 	if s.activeSegment != nil {
 		// Sync to stable storage BEFORE closing. In batchMode, this is the
 		// path that ensures the old segment's data survives a crash.
-		if !s.opts.noSync {
-			if err := s.activeSegment.Sync(); err != nil {
-				if s.poison != nil {
-					s.poison(err)
-				}
-				return err
-			}
+		if err := s.syncSegment(); err != nil {
+			return err
 		}
-		if err := s.activeSegment.Close(); err != nil {
+		if err := s.closeActiveSegment(true); err != nil {
 			// segment.Close marks the segment closed before it can fail,
 			// so keeping it installed would wedge the shard: every later
 			// write would hit ErrClosed with no recovery path. Drop the
@@ -3199,11 +3194,8 @@ func (s *walShard) rotateSegment() error {
 			// and a failed truncate only leaves pre-allocated zero space,
 			// which replays to nothing. A failed closing fdatasync is the
 			// exception: it is a Sync failure by another name, and gets
-			// the same fail-stop.
+			// the same fail-stop (closeActiveSegment poisons on it).
 			s.activeSegment = nil
-			if errors.Is(err, errSegmentCloseSync) && s.poison != nil {
-				s.poison(err)
-			}
 			slog.Warn("waldb: segment close failed during rotation; discarding segment handle",
 				"dir", s.dir,
 				"segment_id", s.activeSegmentID,
@@ -3512,21 +3504,23 @@ func (s *walShard) writeRecord(data []byte) (recordLanding, error) {
 	if !s.opts.noSync && !s.batchMode {
 		fsyncStart := time.Now()
 		syncErr := s.activeSegment.Sync()
-		if s.metrics != nil {
-			s.metrics.ObserveFsyncLatency(time.Since(fsyncStart))
-		}
+		fsyncLatency := time.Since(fsyncStart)
 		if syncErr != nil {
 			// The record was written but its durability cannot be
 			// established. Fail-stop: see DB.poison. The caller returns
 			// without reaching its commit point, so apply the epoch here —
 			// the record may be on disk and its DEK must stay retained.
+			// Both happen before the collector is called (observeFsync),
+			// so an abnormal exit of the collector cannot skip them.
 			s.commitEpoch(landing)
 			landing.pinnedEpoch = 0 // consumed by commitEpoch
 			if s.poison != nil {
 				s.poison(syncErr)
 			}
+			s.observeFsync(fsyncLatency)
 			return landing, syncErr
 		}
+		s.observeFsync(fsyncLatency)
 	}
 	return landing, nil
 }
@@ -3541,18 +3535,39 @@ func (s *walShard) writeRecord(data []byte) (recordLanding, error) {
 // truncation can be established (fsyncgate). Rolling back is therefore
 // insufficient; the only safe continuation is crash recovery.
 func (s *walShard) syncSegment() error {
+	d, synced, err := s.syncActiveSegment()
+	if synced {
+		s.observeFsync(d)
+	}
+	return err
+}
+
+// syncActiveSegment is syncSegment without the metrics collector: it fsyncs
+// the active segment, poisons the DB when the sync fails, and returns the
+// sync's latency for the caller to observe (observeFsync) once it holds every
+// result it waits for. synced is false when no sync was issued (noSync, or
+// no active segment). The caller must hold s.mu.
+func (s *walShard) syncActiveSegment() (d time.Duration, synced bool, err error) {
 	if s.opts.noSync || s.activeSegment == nil {
-		return nil
+		return 0, false, nil
 	}
 	fsyncStart := time.Now()
-	syncErr := s.activeSegment.Sync()
+	err = s.activeSegment.Sync()
+	d = time.Since(fsyncStart)
+	if err != nil && s.poison != nil {
+		s.poison(err)
+	}
+	return d, true, err
+}
+
+// observeFsync hands one fsync latency to the metrics collector. It is called
+// only once the state the sync decides is settled (the shard poisoned on a
+// failed sync, every parallel result collected), so a collector that panics
+// or exits its goroutine loses no result and skips no fail-stop.
+func (s *walShard) observeFsync(d time.Duration) {
 	if s.metrics != nil {
-		s.metrics.ObserveFsyncLatency(time.Since(fsyncStart))
+		s.metrics.ObserveFsyncLatency(d)
 	}
-	if syncErr != nil && s.poison != nil {
-		s.poison(syncErr)
-	}
-	return syncErr
 }
 
 // close closes the active segment and releases resources. It takes s.mu so
@@ -3568,11 +3583,29 @@ func (s *walShard) close() error {
 	s.closed = true
 	s.releaseHeldPins()
 	if s.activeSegment != nil {
-		err := s.activeSegment.Close()
+		err := s.closeActiveSegment(false)
 		s.activeSegment = nil
 		return err
 	}
 	return nil
+}
+
+// closeActiveSegment closes the active segment and, when the close issues an
+// fdatasync (not noSync), observes its latency as an fsync's: segment.Close
+// makes the segment's last sync mark durable with one, and the sample spans
+// that close (flush, fdatasync and truncate). The collector is called after
+// the close has returned and, when poisonSync is set and the closing
+// fdatasync failed, after the DB is poisoned. The caller must hold s.mu.
+func (s *walShard) closeActiveSegment(poisonSync bool) error {
+	start := time.Now()
+	err := s.activeSegment.Close()
+	if poisonSync && errors.Is(err, errSegmentCloseSync) && s.poison != nil {
+		s.poison(err)
+	}
+	if !s.opts.noSync {
+		s.observeFsync(time.Since(start))
+	}
+	return err
 }
 
 // releaseHeldPins releases every seal pin the shard holds (see pinnedEpochs).
@@ -4256,6 +4289,15 @@ func truncateClosedSegment(ds *walShard, segID uint64, size int64) error {
 // distinct shard whose lock the caller holds (excluding all other accessors),
 // and the go statement establishes happens-before from the Phase 1 writes, so
 // the concurrent syncSegment calls are race-free.
+// shardSyncResult is one shard's result in syncDirtyShardsLocked's parallel
+// sync.
+type shardSyncResult struct {
+	shard   *walShard
+	latency time.Duration
+	synced  bool
+	err     error
+}
+
 func syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, dirtyCount int) error {
 	if dirtyCount == 1 {
 		// Fast path: single shard, avoid goroutine overhead.
@@ -4268,18 +4310,32 @@ func syncDirtyShardsLocked(dirtyShards *[DefaultShardCount]*walShard, dirtyCount
 	}
 	if dirtyCount > 1 {
 		// Parallel sync across shards — each fdatasync runs concurrently.
-		errCh := make(chan error, dirtyCount)
+		// The goroutines call no metrics collector: a collector that panicked
+		// in one would end the process, and one that called runtime.Goexit
+		// would leave its result unsent and this loop waiting forever. Each
+		// failed shard is poisoned inside its goroutine (syncActiveSegment),
+		// and the latencies are observed here once every result is in.
+		resCh := make(chan shardSyncResult, dirtyCount)
 		for i := range dirtyShards {
 			if dirtyShards[i] != nil {
 				go func(s *walShard) {
-					errCh <- s.syncSegment()
+					d, synced, err := s.syncActiveSegment()
+					resCh <- shardSyncResult{shard: s, latency: d, synced: synced, err: err}
 				}(dirtyShards[i])
 			}
 		}
+		results := make([]shardSyncResult, 0, dirtyCount)
 		var firstErr error
 		for range dirtyCount {
-			if err := <-errCh; err != nil && firstErr == nil {
-				firstErr = err
+			r := <-resCh
+			results = append(results, r)
+			if r.err != nil && firstErr == nil {
+				firstErr = r.err
+			}
+		}
+		for _, r := range results {
+			if r.synced {
+				r.shard.observeFsync(r.latency)
 			}
 		}
 		return firstErr
