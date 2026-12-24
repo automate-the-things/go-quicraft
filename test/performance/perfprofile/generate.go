@@ -17,6 +17,7 @@ package perfprofile
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -115,6 +116,11 @@ func (p *Profile) Generate(now time.Time) (*GenerateResult, error) {
 		env = &Env{Profile: p.name}
 	}
 
+	hasAnalysis, err := p.hasAnalysis()
+	if err != nil {
+		return nil, err
+	}
+
 	if err := p.writeCharts(suites); err != nil {
 		return nil, err
 	}
@@ -143,7 +149,7 @@ func (p *Profile) Generate(now time.Time) (*GenerateResult, error) {
 			}
 			continue
 		}
-		doc := renderPairwise(p, env, envCaptured, baseline, other,
+		doc := renderPairwise(p, env, envCaptured, hasAnalysis, baseline, other,
 			result.Measured, result.NotMeasured, now)
 		if err := writeDoc(path, doc); err != nil {
 			return nil, err
@@ -192,11 +198,26 @@ func (p *Profile) writeCharts(suites map[string]*perfresult.BenchmarkSuite) erro
 	return nil
 }
 
+// hasAnalysis reports whether the profile has a hand-written analysis to link.
+// Only a missing file means there is none, and only a regular file (through
+// any symlink) counts as one; any other lookup failure is returned, so a
+// filesystem error never renders as "this profile has no written analysis".
+func (p *Profile) hasAnalysis() (bool, error) {
+	info, err := os.Stat(p.AnalysisPath())
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("look up %s: %w", AnalysisFile, err)
+	}
+	return info.Mode().IsRegular(), nil
+}
+
 // renderPairwise builds one generated comparison document. Everything a reader
 // needs in order to know which machine produced the numbers is inline: the
 // profile, the capture date, the hardware, and the link to the profile's
-// hand-written analysis.
-func renderPairwise(p *Profile, env *Env, envCaptured bool,
+// hand-written analysis when the profile has one.
+func renderPairwise(p *Profile, env *Env, envCaptured, hasAnalysis bool,
 	baseline, other *perfresult.BenchmarkSuite, measured, notMeasured []string, now time.Time) string {
 
 	sys := other.System
@@ -213,8 +234,15 @@ func renderPairwise(p *Profile, env *Env, envCaptured bool,
 
 	sb.WriteString("> **Generated file.** `perfcompare generate` deletes and rewrites this\n")
 	sb.WriteString("> document from `" + resultsDirName + "/*.json`; edits made here are lost on the next\n")
-	sb.WriteString("> run. Written analysis belongs in [" + AnalysisFile + "](" + AnalysisFile + "), which the\n")
-	sb.WriteString("> generator never touches.\n\n")
+	// The analysis is hand-written and optional: it is linked only when this
+	// profile has one, so a page never carries a link to a missing file.
+	if hasAnalysis {
+		sb.WriteString("> run. Written analysis belongs in [" + AnalysisFile + "](" + AnalysisFile + "), which the\n")
+		sb.WriteString("> generator never touches.\n\n")
+	} else {
+		sb.WriteString("> run. Written analysis belongs in an `" + AnalysisFile + "` beside this file, which\n")
+		sb.WriteString("> the generator never touches.\n\n")
+	}
 
 	hardware := UncapturedSummary
 	capturedAt := NotCaptured
@@ -313,7 +341,11 @@ func renderPairwise(p *Profile, env *Env, envCaptured bool,
 	}
 	sb.WriteString("\n")
 
-	fmt.Fprintf(&sb, "Written analysis of these numbers lives in [%s](%s).\n", AnalysisFile, AnalysisFile)
+	if hasAnalysis {
+		fmt.Fprintf(&sb, "Written analysis of these numbers lives in [%s](%s).\n", AnalysisFile, AnalysisFile)
+	} else {
+		fmt.Fprintf(&sb, "This profile has no `%s`, so these numbers carry no written analysis.\n", AnalysisFile)
+	}
 
 	return sb.String()
 }
@@ -354,8 +386,8 @@ func writeExclusive(sb *strings.Builder, heading string, scenarios []*perfresult
 	sb.WriteString("| Scenario | Throughput | Latency |\n|---|---|---|\n")
 	for _, sc := range scenarios {
 		r := sc.Results[system]
-		fmt.Fprintf(sb, "| %s | %s ops/s | %s |\n",
-			scenarioLabel(sc.Scenario), perfresult.FormatOps(r.OpsPerSec), latencies(r))
+		fmt.Fprintf(sb, "| %s | %s ops/s | %s%s |\n",
+			scenarioLabel(sc.Scenario), perfresult.FormatOps(r.OpsPerSec), latencies(r), failedSuffix(r))
 	}
 	sb.WriteString("\n")
 }
@@ -386,7 +418,17 @@ func cell(r *perfresult.ScenarioResult) string {
 	if r == nil {
 		return notMeasuredCell
 	}
-	return perfresult.FormatOps(r.OpsPerSec) + " ops/s, " + latencies(r)
+	return perfresult.FormatOps(r.OpsPerSec) + " ops/s, " + latencies(r) + failedSuffix(r)
+}
+
+// failedSuffix returns ", N failed" for a result that recorded N > 0 failed
+// operations, and "" otherwise. Every table that renders a result uses it, so
+// a failure shows wherever the figure does.
+func failedSuffix(r *perfresult.ScenarioResult) string {
+	if n := r.FailedOps(); n > 0 {
+		return ", " + strconv.FormatInt(n, 10) + " failed"
+	}
+	return ""
 }
 
 // latencies renders the percentile summary carried in every result cell.

@@ -172,6 +172,7 @@ func (db *snapshotTestLogDB) ListNodeInfo() ([]logdb.NodeInfo, error) {
 }
 
 func (db *snapshotTestLogDB) SaveBootstrap(_, _ uint64, _ logdb.Bootstrap) error { return nil }
+func (db *snapshotTestLogDB) RelocateNode(_, _ uint64, _, _ string) error        { return nil }
 
 func (db *snapshotTestLogDB) GetBootstrap(_, _ uint64) (logdb.Bootstrap, bool, error) {
 	return logdb.Bootstrap{}, false, nil
@@ -921,13 +922,16 @@ func TestWriteSnapshotMetaFile_RewriteReplacesRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(data, MarshalSnapshotMeta(want)) {
-		t.Fatalf("snapshot.meta is %d bytes after the rewrite, want exactly the %d-byte new record",
-			len(data), len(MarshalSnapshotMeta(want)))
-	}
 	got, err := ParseSnapshotMeta(data)
 	if err != nil {
 		t.Fatalf("ParseSnapshotMeta: %v", err)
+	}
+	// The writer stamps the record with the current second. Take the stamp
+	// from the record: a second one read here can be the next second.
+	want.CreatedAt = got.CreatedAt
+	if !bytes.Equal(data, MarshalSnapshotMeta(want)) {
+		t.Fatalf("snapshot.meta is %d bytes after the rewrite, want exactly the %d-byte new record",
+			len(data), len(MarshalSnapshotMeta(want)))
 	}
 	if got.Index != want.Index || got.Term != want.Term || got.ShardID != want.ShardID ||
 		got.ReplicaID != want.ReplicaID || got.Epoch != want.Epoch ||
@@ -1833,7 +1837,7 @@ func TestSnapshotPool_PurgeOldEpochs_NoBarrier(t *testing.T) {
 	p := newSnapshotPool(2, nil, nil, nil, nil, stopC, nil)
 
 	// Should not panic when barrier is nil.
-	p.purgeOldEpochs(tmpDir, 1, 1)
+	p.purgeOldEpochs(tmpDir, 1)
 }
 
 func TestSnapshotPool_PurgeOldEpochs_SealedBarrier(t *testing.T) {
@@ -1844,7 +1848,7 @@ func TestSnapshotPool_PurgeOldEpochs_SealedBarrier(t *testing.T) {
 	p := newSnapshotPool(2, nil, barrier, nil, nil, stopC, nil)
 
 	// Should not call PurgeEpochsBefore when sealed.
-	p.purgeOldEpochs(tmpDir, 1, 1)
+	p.purgeOldEpochs(tmpDir, 1)
 	if barrier.PurgeCallCount() != 0 {
 		t.Fatalf("expected 0 purge calls, got %d", barrier.PurgeCallCount())
 	}
@@ -1937,7 +1941,7 @@ func TestSnapshotPool_PurgeOldEpochs_Floor(t *testing.T) {
 				}
 			}
 
-			p.purgeOldEpochs(tmpDir, 1, 1)
+			p.purgeOldEpochs(tmpDir, 1)
 
 			if tc.wantFloor == 0 {
 				if n := barrier.PurgeCallCount(); n != 0 {
@@ -2017,7 +2021,7 @@ func TestSnapshotPool_PurgeOldEpochs_DurableNonEpochAwareLogDBBlocksPurge(t *tes
 					"reports an epoch floor nor declares its records non-durable")
 			}
 
-			p.purgeOldEpochs(tmpDir, 1, 1)
+			p.purgeOldEpochs(tmpDir, 1)
 			if barrier.PurgeCallCount() != 0 {
 				t.Fatalf("purge ran %d time(s); a durable non-epoch-aware LogDB must "+
 					"suppress it", barrier.PurgeCallCount())
@@ -2072,7 +2076,7 @@ func TestSnapshotPool_PurgeOldEpochs_CrossShardFloor(t *testing.T) {
 	// Trigger the purge via shard B's GC path (the higher-epoch shard).
 	// The pre-fix per-shard scan would compute floor=5 and purge epoch 2's
 	// DEK, bricking shard A's snapshot. The global floor must be 2.
-	p.purgeOldEpochs(tmpDir, 2, 1)
+	p.purgeOldEpochs(tmpDir, 2)
 
 	if barrier.PurgedBefore() != 2 {
 		t.Fatalf("purgedBefore = %d, want 2 (global cross-shard floor); "+
@@ -2110,10 +2114,220 @@ func TestSnapshotPool_PurgeOldEpochs_CrossShardWALFloor(t *testing.T) {
 		snapshotDirNode(tmpDir, 2, 1),
 	)
 
-	p.purgeOldEpochs(tmpDir, 1, 1)
+	p.purgeOldEpochs(tmpDir, 1)
 
 	if barrier.PurgedBefore() != 3 {
 		t.Fatalf("purgedBefore = %d, want 3 (global WAL floor below snapshots)", barrier.PurgedBefore())
+	}
+}
+
+// TestSnapshotPool_PurgeWaitsForHold: HoldSnapshotPurge keeps a purge from
+// scanning until it is released, so a replica that moves while it is held is
+// never read at a directory that is gone.
+func TestSnapshotPool_PurgeWaitsForHold(t *testing.T) {
+	tmpDir := t.TempDir()
+	barrier := newTestBarrier(8)
+	stopC := make(chan struct{})
+	defer close(stopC)
+	p := newSnapshotPool(2, newEpochAwareTestLogDB(3), barrier, nil, nil, stopC, nil)
+	e := &Engine{snapshots: p}
+	dir := snapshotSaveDir(tmpDir, 1, 1, 100)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := writeTestSnapshotMetadata(dir, 100, 1, 1, 1, 4, config.NoCompression); err != nil {
+		t.Fatalf("write metadata: %v", err)
+	}
+	wireSnapshotNodes(p, snapshotDirNode(tmpDir, 1, 1))
+
+	release, err := e.HoldSnapshotPurge(context.Background())
+	if err != nil {
+		t.Fatalf("HoldSnapshotPurge: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		p.purgeOldEpochs(tmpDir, 1)
+		close(done)
+	}()
+	select {
+	case <-done:
+		release()
+		t.Fatal("purgeOldEpochs ran while HoldSnapshotPurge was held")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if n := barrier.PurgeCallCount(); n != 0 {
+		release()
+		t.Fatalf("purge calls while held = %d, want 0", n)
+	}
+	release()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("purgeOldEpochs did not run after the hold was released")
+	}
+	if barrier.PurgedBefore() != 3 {
+		t.Fatalf("purgedBefore after release = %d, want 3", barrier.PurgedBefore())
+	}
+}
+
+// TestHoldSnapshotPurge_EndsWithContext pins plan 1706, R3: a wait for the
+// purge lock ends with its context and holds nothing; a free lock is taken
+// even under a done context; release is idempotent.
+func TestHoldSnapshotPurge_EndsWithContext(t *testing.T) {
+	stopC := make(chan struct{})
+	defer close(stopC)
+	p := newSnapshotPool(2, newEpochAwareTestLogDB(3), newTestBarrier(8), nil, nil, stopC, nil)
+	e := &Engine{snapshots: p}
+
+	release, err := e.HoldSnapshotPurge(context.Background())
+	if err != nil {
+		t.Fatalf("HoldSnapshotPurge: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		r, hErr := e.HoldSnapshotPurge(ctx)
+		if r != nil {
+			r()
+		}
+		done <- hErr
+	}()
+	select {
+	case hErr := <-done:
+		t.Fatalf("second HoldSnapshotPurge returned %v while the lock was held", hErr)
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case hErr := <-done:
+		if !errors.Is(hErr, context.Canceled) {
+			t.Fatalf("HoldSnapshotPurge after cancel = %v, want context.Canceled", hErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("HoldSnapshotPurge still waiting after its context ended")
+	}
+	release()
+	release() // idempotent: a second call must not block or free a later holder
+
+	// Only a wait ends with the context: a free lock is taken under a done
+	// one, and the purge under it honours the cancellation itself.
+	again, err := e.HoldSnapshotPurge(ctx)
+	if err != nil {
+		t.Fatalf("HoldSnapshotPurge of a free lock under a done context: %v", err)
+	}
+	third := make(chan struct{})
+	go func() {
+		if r, hErr := e.HoldSnapshotPurge(context.Background()); hErr == nil {
+			r()
+		}
+		close(third)
+	}()
+	select {
+	case <-third:
+		t.Fatal("a stale release freed the lock for a third holder")
+	case <-time.After(100 * time.Millisecond):
+	}
+	again()
+	<-third
+}
+
+// TestSnapshotPool_PurgeWaitEndsAtStop pins plan 1706, R3: a snapshot
+// worker's purge waits for the lock only until the pool stops, and then
+// purges nothing, so a lock held across shutdown cannot stall engine.Stop.
+func TestSnapshotPool_PurgeWaitEndsAtStop(t *testing.T) {
+	tmpDir := t.TempDir()
+	barrier := newTestBarrier(8)
+	stopC := make(chan struct{})
+	p := newSnapshotPool(2, newEpochAwareTestLogDB(3), barrier, nil, nil, stopC, nil)
+	e := &Engine{snapshots: p}
+	dir := snapshotSaveDir(tmpDir, 1, 1, 100)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := writeTestSnapshotMetadata(dir, 100, 1, 1, 1, 4, config.NoCompression); err != nil {
+		t.Fatalf("write metadata: %v", err)
+	}
+	wireSnapshotNodes(p, snapshotDirNode(tmpDir, 1, 1))
+
+	release, err := e.HoldSnapshotPurge(context.Background())
+	if err != nil {
+		t.Fatalf("HoldSnapshotPurge: %v", err)
+	}
+	defer release()
+	done := make(chan struct{})
+	go func() {
+		p.purgeOldEpochs(tmpDir, 1)
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("purgeOldEpochs ran while the purge lock was held")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(stopC)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("purgeOldEpochs still waiting for the purge lock after the pool stopped")
+	}
+	if n := barrier.PurgeCallCount(); n != 0 {
+		t.Fatalf("purge calls after the wait ended at stop = %d, want 0", n)
+	}
+}
+
+// TestSnapshotPool_HeldPurgeLockDoesNotBlockUnloadOfAnotherShard pins plan
+// 1706, R3: a save purges under its node's write lease, and another shard's
+// purge whose barrier provider blocks holds the purge lock meanwhile (here the
+// lock is held for it). Unloading the saving node closes its stopC and waits
+// out its write leases; the save's wait for the lock must end there, so the
+// unload finishes while the lock is still held.
+func TestSnapshotPool_HeldPurgeLockDoesNotBlockUnloadOfAnotherShard(t *testing.T) {
+	stopC := make(chan struct{})
+	t.Cleanup(func() { close(stopC) })
+	ldb := newSnapshotTestLogDB()
+	p := newSnapshotPool(2, ldb, nil, nil, nil, stopC, nil)
+	var wg sync.WaitGroup
+	p.start(&wg)
+	e := &Engine{snapshots: p}
+
+	// The lock is held as a purge of shard 20 holds it while its barrier
+	// provider blocks.
+	release, err := e.HoldSnapshotPurge(context.Background())
+	if err != nil {
+		t.Fatalf("HoldSnapshotPurge: %v", err)
+	}
+	defer release()
+
+	cfg := config.Config{ShardID: 10, ReplicaID: 1, CompactionOverhead: 50}
+	node := NewNode(nil, nil, nil, cfg, newSnapshotTestSnapshotter(100), t.TempDir(), nil)
+	if err := p.requestSnapshot(snapshotRequest{shardID: 10, replicaID: 1, node: node, save: true}); err != nil {
+		t.Fatalf("requestSnapshot: %v", err)
+	}
+	// The save records its snapshot under the write lease it holds through
+	// the purge, so once the record exists the lease is held until the purge
+	// wait ends.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, gErr := ldb.GetSnapshot(10, 1); gErr == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the save never recorded its snapshot")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	unloaded := make(chan struct{})
+	go func() {
+		node.Stop()
+		node.awaitWriteLeases()
+		close(unloaded)
+	}()
+	select {
+	case <-unloaded:
+	case <-time.After(5 * time.Second):
+		release()
+		t.Fatal("unloading shard 10 waited for the purge lock another shard holds")
 	}
 }
 
@@ -2131,7 +2345,7 @@ func TestSnapshotPool_GlobalSafePurgeFloor_NilEnumerator(t *testing.T) {
 	}
 
 	// And purgeOldEpochs must not call PurgeEpochsBefore.
-	p.purgeOldEpochs("", 1, 1)
+	p.purgeOldEpochs("", 1)
 	if barrier.PurgeCallCount() != 0 {
 		t.Fatalf("expected 0 purge calls with nil enumerator, got %d", barrier.PurgeCallCount())
 	}
@@ -2161,7 +2375,7 @@ func TestSnapshotPool_GlobalSafePurgeFloor_ScanError(t *testing.T) {
 	if floor, ok := p.globalSafePurgeFloor(); ok {
 		t.Fatalf("globalSafePurgeFloor on scan error = (%d, true), want (_, false)", floor)
 	}
-	p.purgeOldEpochs(tmpDir, 1, 1)
+	p.purgeOldEpochs(tmpDir, 1)
 	if barrier.PurgeCallCount() != 0 {
 		t.Fatalf("expected 0 purge calls on scan error, got %d", barrier.PurgeCallCount())
 	}
@@ -2555,8 +2769,6 @@ func TestSnapshotPool_SaveSnapshot_MembershipMultiNode(t *testing.T) {
 
 	// Create a 3-node membership via LogReader and Peer.
 	var shardID, replicaID uint64 = 30, 1
-	ldb2 := newTestLogDB()
-	lr := logdb.NewLogReader(shardID, replicaID, ldb2)
 	ms := proto.Membership{
 		ConfigChangeID: 5,
 		Addresses: map[uint64]string{
@@ -2568,17 +2780,16 @@ func TestSnapshotPool_SaveSnapshot_MembershipMultiNode(t *testing.T) {
 			4: "observer1:9000",
 		},
 	}
-	lr.ApplySnapshot(proto.Snapshot{
-		Index:      0,
-		Term:       0,
-		Membership: ms,
-	})
+	// The state machine stands at 200, so the log holds, commits and folds
+	// entries 1..200 as a running shard's would before a save at 200.
+	lr := newCommittedTestLogReader(t, shardID, replicaID, ms, 200)
 	cfg := config.Config{ShardID: shardID, ReplicaID: replicaID, CompactionOverhead: 50}
 	cfg.SetDefaults()
 	peer, err := raft.NewPeer(cfg, lr, nil)
 	if err != nil {
 		t.Fatalf("failed to create peer: %v", err)
 	}
+	foldTestPeerThrough(t, peer, 200)
 
 	ss := newSnapshotTestSnapshotter(200)
 	node := NewNode(peer, nil, lr, cfg, ss, tmpDir, nil)
@@ -2806,6 +3017,46 @@ func TestSnapshotPool_Metrics_IncSnapshot(t *testing.T) {
 	count := metrics.getSnapshotCount(7)
 	if count != 1 {
 		t.Fatalf("expected 1 snapshot metric, got %d", count)
+	}
+}
+
+// TestSnapshotPool_Metrics_IncSnapshot_NonAdvancingSaveNotCounted verifies
+// that a second save at the same applied index, which finds the recorded
+// snapshot current and writes nothing (index 0, no error), is not counted
+// by IncSnapshot.
+func TestSnapshotPool_Metrics_IncSnapshot_NonAdvancingSaveNotCounted(t *testing.T) {
+	tmpDir := t.TempDir()
+	ldb := newSnapshotTestLogDB()
+	stopC := make(chan struct{})
+	defer close(stopC)
+	metrics := newSnapshotTestMetrics()
+
+	var wg sync.WaitGroup
+	p := newSnapshotPool(2, ldb, nil, nil, nil, stopC, metrics)
+	p.start(&wg)
+
+	snapshotter := newSnapshotTestSnapshotter(100)
+	cfg := config.Config{ShardID: 7, ReplicaID: 1}
+	node := NewNode(nil, nil, nil, cfg, nil, tmpDir, nil)
+	node.snapshotter = snapshotter
+
+	for i, wantIndex := range []uint64{100, 0} {
+		if err := p.requestSnapshot(snapshotRequest{
+			shardID: 7, replicaID: 1, node: node, save: true,
+		}); err != nil {
+			t.Fatalf("save %d: requestSnapshot failed: %v", i, err)
+		}
+		result := awaitSnapshotResult(t, p, "snapshot")
+		if result.err != nil {
+			t.Fatalf("save %d failed: %v", i, result.err)
+		}
+		if result.index != wantIndex {
+			t.Fatalf("save %d: index = %d, want %d", i, result.index, wantIndex)
+		}
+	}
+
+	if count := metrics.getSnapshotCount(7); count != 1 {
+		t.Fatalf("IncSnapshot count = %d after two saves at the same applied index, want 1", count)
 	}
 }
 

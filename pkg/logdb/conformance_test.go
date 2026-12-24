@@ -26,6 +26,7 @@ import (
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/hardstate"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
 )
@@ -324,12 +325,12 @@ func assertRemovedIdentities(t *testing.T, where string, got, want map[uint64]st
 			"follows the removal.\n"+
 			"If this fails for waldb only, the field did not reach the record "+
 			"encoding: waldb's snapshot record carries its OWN membership "+
-			"section (membershipSectionVersion, currently v5), independent of "+
+			"section (membershipSectionVersion, currently 1, one layout with "+
+			"every field written unconditionally), independent of "+
 			"proto.Membership. It must be counted in membershipSize, marshaled "+
-			"in walShard.writeSnapshot AFTER the v4 session-policy tail (so v3 "+
-			"and v4 sections keep their existing offsets), and read back in "+
-			"walShard.replaySnapshot under a sectionVersion >= v5 guard, ahead "+
-			"of that function's trailing-bytes check.",
+			"in walShard.writeSnapshot, and read back in "+
+			"walShard.replaySnapshot ahead of that function's trailing-bytes "+
+			"check.",
 			where, got, len(got), want, len(want))
 	}
 	for id, identity := range want {
@@ -1213,4 +1214,160 @@ func TestConformanceCompactPreservesEverythingAboveTheFloor(t *testing.T) {
 		}
 		assertIntact("floor 4", 5)
 	})
+}
+
+// TestConformanceHardStateNeverGoesBack pins the hard-state guard: a stored
+// state refuses a successor with a lower term, and in the same term any
+// change of a vote that is set, to none as well. The commit index and the
+// vote window are not compared: a lower commit is saved (the recovery clamp
+// saves one on purpose). The refusal leaves the stored state as it was.
+func TestConformanceHardStateNeverGoesBack(t *testing.T) {
+	const replicaID = uint64(1)
+	seed := logdb.State{Term: 5, Vote: 2, Commit: 7}
+
+	refused := []struct {
+		name string
+		next logdb.State
+	}{
+		{"lower term", logdb.State{Term: 4, Vote: 2, Commit: 7}},
+		{"vote 2 to 3", logdb.State{Term: 5, Vote: 3, Commit: 7}},
+		{"vote 2 to none", logdb.State{Term: 5, Vote: 0, Commit: 7}},
+		{"vote changed with a lower commit", logdb.State{Term: 5, Vote: 3, Commit: 6}},
+	}
+	for i, tc := range refused {
+		t.Run(tc.name, func(t *testing.T) {
+			forEachBackend(t, func(t *testing.T, db logdb.LogDB) {
+				shardID := uint64(10 + i)
+				if err := db.SaveState([]logdb.Update{{ShardID: shardID, ReplicaID: replicaID, State: seed}}); err != nil {
+					t.Fatalf("SaveState(seed): %v", err)
+				}
+				err := db.SaveState([]logdb.Update{{ShardID: shardID, ReplicaID: replicaID, State: tc.next}})
+				assertRegression(t, err, shardID, replicaID, seed, tc.next)
+				got, gerr := readHardState(db, shardID, replicaID)
+				if gerr != nil {
+					t.Fatalf("GetState: %v", gerr)
+				}
+				if got != seed {
+					t.Fatalf("stored state = %+v after a refused successor, want %+v", got, seed)
+				}
+			})
+		})
+	}
+
+	t.Run("inside one batch", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T, db logdb.LogDB) {
+			const shardID = uint64(20)
+			next := logdb.State{Term: 5, Vote: 3}
+			err := db.SaveState([]logdb.Update{
+				{ShardID: shardID, ReplicaID: replicaID, State: seed},
+				{ShardID: shardID, ReplicaID: replicaID, State: next},
+			})
+			assertRegression(t, err, shardID, replicaID, seed, next)
+			if _, gerr := readHardState(db, shardID, replicaID); !errors.Is(gerr, logdb.ErrNoState) {
+				t.Fatalf("GetState after a refused batch = %v, want ErrNoState", gerr)
+			}
+		})
+	})
+
+	t.Run("legal successors pass", func(t *testing.T) {
+		forEachBackend(t, func(t *testing.T, db logdb.LogDB) {
+			const shardID = uint64(30)
+			steps := []logdb.State{
+				{Term: 5, Vote: 0, Commit: 1},
+				{Term: 5, Vote: 2, Commit: 1},                // vote none to 2
+				{Term: 5, Vote: 2, Commit: 1},                // equal
+				{Term: 5, Vote: 2, Commit: 1, VoteWindow: 9}, // the vote window is not compared
+				{Term: 6, Vote: 0, Commit: 3},                // higher term without a vote
+				{Term: 6, Vote: 0, Commit: 2},                // commit lowered
+				{Term: 7, Vote: 1, Commit: 0},                // commit lowered in a higher term
+			}
+			for _, st := range steps {
+				if err := db.SaveState([]logdb.Update{{ShardID: shardID, ReplicaID: replicaID, State: st}}); err != nil {
+					t.Fatalf("SaveState(%+v): %v", st, err)
+				}
+			}
+			// An all-zero state is no state: it changes nothing and is not compared.
+			if err := db.SaveState([]logdb.Update{{ShardID: shardID, ReplicaID: replicaID}}); err != nil {
+				t.Fatalf("SaveState(zero state): %v", err)
+			}
+			got, err := readHardState(db, shardID, replicaID)
+			if err != nil {
+				t.Fatalf("GetState: %v", err)
+			}
+			if want := steps[len(steps)-1]; got != want {
+				t.Fatalf("GetState = %+v, want %+v", got, want)
+			}
+		})
+	})
+}
+
+// TestConformanceHardStateRegressionRefusesTheWholeBatch pins that a hard
+// state going back refuses the whole batch: the entries of a healthy replica
+// listed before it are not stored either.
+func TestConformanceHardStateRegressionRefusesTheWholeBatch(t *testing.T) {
+	forEachReopenableBackend(t, func(t *testing.T, r *reopener) {
+		const replicaID = uint64(1)
+		const goodShard, badShard = uint64(1), uint64(2)
+		seed := logdb.State{Term: 5, Vote: 2}
+		if err := r.DB().SaveState([]logdb.Update{{ShardID: badShard, ReplicaID: replicaID, State: seed}}); err != nil {
+			t.Fatalf("SaveState(seed): %v", err)
+		}
+		next := logdb.State{Term: 4}
+		err := r.DB().SaveState([]logdb.Update{
+			{ShardID: goodShard, ReplicaID: replicaID,
+				Entries: []logdb.Entry{{Index: 1, Term: 1, Cmd: []byte("first")}}},
+			{ShardID: badShard, ReplicaID: replicaID, State: next},
+		})
+		assertRegression(t, err, badShard, replicaID, seed, next)
+		assertRefusedBatchAbsent(t, "after the refusal", r.DB(), goodShard, badShard, replicaID, seed)
+		// A backend that wrote the refused batch to its log and only kept it
+		// out of memory would bring it back on the next open: check again
+		// after a close and reopen.
+		assertRefusedBatchAbsent(t, "after reopen", r.Reopen(t), goodShard, badShard, replicaID, seed)
+	})
+}
+
+// assertRefusedBatchAbsent checks that nothing of the batch refused in
+// TestConformanceHardStateRegressionRefusesTheWholeBatch is stored: the
+// healthy replica holds no entry and the other keeps its seed state.
+func assertRefusedBatchAbsent(t *testing.T, where string, db logdb.LogDB, goodShard, badShard, replicaID uint64, seed logdb.State) {
+	t.Helper()
+	first, span, err := db.EntryRange(goodShard, replicaID)
+	if err != nil {
+		t.Fatalf("EntryRange(goodShard) %s: %v", where, err)
+	}
+	if first != 0 || span != 0 {
+		t.Fatalf("the healthy replica holds [%d,%d] %s a batch refused for a "+
+			"hard state going back: the refusal was applied per update", first, first+span-1, where)
+	}
+	got, err := readHardState(db, badShard, replicaID)
+	if err != nil {
+		t.Fatalf("ReadState(badShard) %s: %v", where, err)
+	}
+	if got != seed {
+		t.Fatalf("hard state %s = %+v, want the seed %+v", where, got, seed)
+	}
+}
+
+// assertRegression checks err is the hard-state regression of the named
+// replica, stored and refused state included.
+func assertRegression(t *testing.T, err error, shardID, replicaID uint64, stored, refused logdb.State) {
+	t.Helper()
+	if !errors.Is(err, hardstate.ErrHardStateRegression) {
+		t.Fatalf("SaveState = %v, want ErrHardStateRegression", err)
+	}
+	var re *hardstate.RegressionError
+	if !errors.As(err, &re) {
+		t.Fatalf("SaveState = %T, want *RegressionError", err)
+	}
+	want := hardstate.RegressionError{ShardID: shardID, ReplicaID: replicaID, Stored: stored, Refused: refused}
+	if *re != want {
+		t.Fatalf("RegressionError = %+v, want %+v", *re, want)
+	}
+}
+
+// readHardState returns the stored hard state of a replica.
+func readHardState(db logdb.LogDB, shardID, replicaID uint64) (logdb.State, error) {
+	st, _, err := db.ReadState(shardID, replicaID)
+	return st, err
 }

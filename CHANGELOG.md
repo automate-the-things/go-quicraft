@@ -287,8 +287,10 @@ the MINOR position; no format version constant changes).
   `ErrSealedStateUnauthenticated`, and `BarrierConfig.AllowUnauthenticatedSealedState`
   is removed. A `snapshot.meta` record without the `QRSNAPMD` magic (the 40-,
   48- and 56-byte positional layouts) is refused with `ErrSnapshotMetaCorrupt`.
-  No format version constant changes value. Remedy for all of them: wipe and
-  reseal the barrier, and re-sync the node's data from peers.
+  No format version constant changes value. Remedy for all of them: reseal the
+  barrier on empty storage and replace the node's replicas under new replica
+  IDs (see "Replace a replica whose storage is lost" in
+  `docs/multi-group-host/user.md`).
 
 ### Fixed
 
@@ -385,7 +387,7 @@ breaking change takes the MINOR position).
 ## [0.22.0-alpha] - 2026-10-14
 
 The planned 0.21.0-rc.3. Release candidates now wait until the whole stack is
-dev complete (owner ruling 2026-10-14), so this is an alpha, and a MINOR bump
+dev complete, so this is an alpha, and a MINOR bump
 so that it sorts above 0.21.0-rc.2.
 
 ### Added
@@ -1761,9 +1763,10 @@ in place.
 - The chunk header grows from 11 to 15 bytes in place (`walFormatVersion`
   stays 1). **A `0.12.x` data directory is NOT refused: every chunk fails the
   new CRC, recovery truncates to an empty log with no hard state, and a quorum
-  member upgraded in place can vote twice in one term.** Stop the node, wipe
-  its WAL and NodeHost directories, upgrade and re-sync from peers, one replica
-  at a time; see the `WALFORMAT` marker in `docs/log-storage/engineering.md`.
+  member upgraded in place can vote twice in one term.** Do not upgrade such a
+  node in place: one node at a time, remove its replicas and add them back
+  under new replica IDs on the upgraded build with empty WAL and NodeHost
+  directories; see the `WALFORMAT` marker in `docs/log-storage/engineering.md`.
 - `WithMaxFileSize` above 4 GiB − 1 returns `ErrInvalidMaxFileSize`.
 
 ### Changed — contrib/dragonboat
@@ -3316,7 +3319,9 @@ is **not compatible with `0.2.0-alpha` data directories**: the WAL record
 framing, the snapshot-record membership section, `snapshot.meta` and the
 at-rest AEAD binding all changed. The engine fails closed with a named error on
 each rather than misparsing, but there is **no migration**: wipe the data
-directories, or re-sync each node from its peers.
+directories of every node, or replace each node's replicas under new replica
+IDs, one node at a time (see "Replace a replica whose storage is lost" in
+`docs/multi-group-host/user.md`).
 
 Source compatibility is better than the format break suggests. The interface
 additions under BREAKING affect only embedders that implement those interfaces.
@@ -3353,7 +3358,7 @@ additions under BREAKING affect only embedders that implement those interfaces.
 
   Cost, measured A/B interleaved on an idle bench node: +1.1 ns/op on `encodeRecord` for a 48-byte payload and +4 bytes per record, against a ~2.5 ms `fdatasync`. Allocations unchanged; write amplification stays 1.0x.
 
-  Segments with no format marker are now fatal (`ErrWALFormatMissing`), since parsing a pre-marker segment would truncate the whole log to zero. A v1 marker returns `*WALFormatVersionError` naming both versions. The `payloadType` values are unchanged. **There is no migration: wipe existing data directories, or re-sync the node from its peers.**
+  Segments with no format marker are now fatal (`ErrWALFormatMissing`), since parsing a pre-marker segment would truncate the whole log to zero. A v1 marker returns `*WALFormatVersionError` naming both versions. The `payloadType` values are unchanged. **There is no migration: wipe existing data directories, or replace the node's replicas under new replica IDs.**
 
 - **An inbound peer whose certificate also covers this node's host is refused at the transport**, before it occupies a connection slot or opens a stream. A certificate that covers this member covers every member. Peers on the same machine (the same host under any spelling, or any loopback address) are exempt, since a certificate is matched on host alone. **A cluster running one wildcard or shared-SAN certificate across distinct hosts will stop connecting.** The check runs once per connection, not per message.
 
@@ -3363,7 +3368,7 @@ additions under BREAKING affect only embedders that implement those interfaces.
 
   The binding is unconditional with no on-disk marker, so there is no weaker fallback for an attacker to select; a reader never retries with a weaker AAD. Both framings are otherwise byte-identical.
 
-  **There is no migration: wipe existing data directories, or re-sync the node from its peers.** `waldb.Reencrypt` produces correctly bound output for a barrier migration. Barriers in hardware mode (`IsHardwareMode`) keep epoch-only binding as a logged capability limitation, decided once at construction.
+  **There is no migration: wipe existing data directories, or replace the node's replicas under new replica IDs.** `waldb.Reencrypt` produces correctly bound output for a barrier migration. Barriers in hardware mode (`IsHardwareMode`) keep epoch-only binding as a logged capability limitation, decided once at construction.
 
   API: `Barrier` gained `EncryptWithEpochContext`, `DecryptWithContext` and `IsHardwareMode` (already present on `*seal.Barrier`); `ReencryptSnapshotFile` gained `shardID, replicaID, index` parameters, which a `SnapshotReencryptFunc` already receives. A `Barrier` that does not support caller-supplied AAD is refused when the WAL opens.
 

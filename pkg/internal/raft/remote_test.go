@@ -16,6 +16,8 @@ package raft
 
 import (
 	"testing"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
 // Unit tests of the per-peer replication state machine. The snapshot
@@ -447,5 +449,167 @@ func TestTickSnapshotWaitNotArmed(t *testing.T) {
 	r.becomeProbe()
 	if r.tickSnapshotWait() {
 		t.Fatal("countdown must not fire outside snapshot state")
+	}
+}
+
+// TestRemoteSnapshotRetryTable pins the retry owed after a snapshot and its
+// timer across the remote states: every path from the snapshot wait into
+// probe owes the retry, the first probe sent arms the timer and records the
+// last entry it carried, and only an answer covering that entry settles the
+// retry; an older answer moves match and leaves it running.
+func TestRemoteSnapshotRetryTable(t *testing.T) {
+	const wait = 4
+	inSnapshot := func(r *remote) {
+		r.becomeSnapshot(10, 1)
+	}
+	owed := func(r *remote) {
+		r.becomeSnapshot(10, 1)
+		r.snapshotDone(1)
+		r.tickSnapshotWait()
+		r.becomeProbe()
+	}
+	armed := func(r *remote) {
+		owed(r)
+		r.armSnapshotProbe(wait, 13, false)
+	}
+	answer := func(index uint64) func(*remote) {
+		return func(r *remote) {
+			answers := r.answersSnapshotProbe(index)
+			if answers {
+				r.snapshotProbeAnswered()
+			}
+			r.update(index)
+			if answers {
+				r.respondedTo()
+			}
+		}
+	}
+	tests := []struct {
+		name      string
+		setup     func(*remote)
+		event     func(*remote)
+		wantState remoteState
+		wantOwed  bool
+		wantTicks int
+		wantMatch uint64
+	}{
+		{"snapshot wait expiry", func(r *remote) { r.becomeSnapshot(10, 1); r.snapshotDone(1) },
+			func(r *remote) {
+				if r.tickSnapshotWait() {
+					r.becomeProbe()
+				}
+			}, remoteProbe, true, 0, 0},
+		{"snapshot acknowledgement", inSnapshot,
+			func(r *remote) { r.update(10); r.respondedTo() }, remoteProbe, true, 0, 10},
+		{"snapshot acknowledgement after the transfer", func(r *remote) { r.becomeSnapshot(10, 1); r.snapshotDone(wait) },
+			func(r *remote) { r.update(12); r.respondedTo() }, remoteProbe, true, 0, 12},
+		{"first probe arms the timer", owed,
+			func(r *remote) { r.armSnapshotProbe(wait, 13, false) }, remoteProbe, false, wait, 0},
+		{"later probe leaves the timer", armed,
+			func(r *remote) { r.tickSnapshotProbe(); r.armSnapshotProbe(wait, 14, false) }, remoteProbe, false, wait - 1, 0},
+		{"probe with no retry owed", func(r *remote) { r.becomeProbe() },
+			func(r *remote) { r.armSnapshotProbe(wait, 13, false) }, remoteProbe, false, 0, 0},
+		{"timer runs", armed, func(r *remote) { r.tickSnapshotProbe() }, remoteProbe, false, wait - 1, 0},
+		{"answer covering the probe's entries", armed, answer(13), remoteReplicate, false, 0, 13},
+		{"answer to the checked entry only", armed, answer(10), remoteProbe, false, wait, 10},
+		{"answer older than the probe", armed, answer(8), remoteProbe, false, wait, 8},
+		{"owed answer at the checked entry", owed, answer(10), remoteProbe, true, 0, 10},
+		{"owed answer past the checked entry", owed, answer(12), remoteProbe, true, 0, 12},
+		{"duplicate snapshot acknowledgement", inSnapshot,
+			func(r *remote) { answer(10)(r); answer(10)(r) }, remoteProbe, true, 0, 10},
+		{"duplicate acknowledgement then the first probe", inSnapshot,
+			func(r *remote) { answer(10)(r); answer(10)(r); r.armSnapshotProbe(wait, 13, false) },
+			remoteProbe, false, wait, 10},
+		{"owed answer older than the probe", owed, answer(8), remoteProbe, true, 0, 8},
+		{"probe from replicate owes nothing", func(r *remote) { r.becomeReplicate() },
+			func(r *remote) { r.becomeProbe() }, remoteProbe, false, 0, 0},
+		{"leaving probe clears the retry", armed,
+			func(r *remote) { r.becomeReplicate() }, remoteReplicate, false, 0, 0},
+		{"a new snapshot clears the retry", armed,
+			func(r *remote) { r.becomeSnapshot(20, 2) }, remoteSnapshot, false, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newRemote(1, 8)
+			tt.setup(r)
+			tt.event(r)
+			if r.state != tt.wantState || r.snapshotProbeOwed != tt.wantOwed ||
+				r.snapshotProbeTicks != tt.wantTicks || r.match != tt.wantMatch {
+				t.Fatalf("state %v owed %v ticks %d match %d, want %v %v %d %d",
+					r.state, r.snapshotProbeOwed, r.snapshotProbeTicks, r.match,
+					tt.wantState, tt.wantOwed, tt.wantTicks, tt.wantMatch)
+			}
+		})
+	}
+}
+
+// TestRemoteSnapshotRetry_PartialAckThroughSenders drives the retry after a
+// snapshot through the real replication path, for each append sender: the
+// snapshot wait expires into probe, the sender sends a probe carrying
+// entries past the one it checks, and the leader steps the follower's
+// answers. An acknowledgement of the probe's first entry, at or above the
+// index the probe checks but below the last entry it carried, moves match
+// and leaves the retry armed; only one covering that last entry settles it.
+func TestRemoteSnapshotRetry_PartialAckThroughSenders(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		send func(r *raft, to uint64)
+	}{
+		{"sendAppend", (*raft).sendAppend},
+		{"sendWitnessAppend", (*raft).sendWitnessAppend},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ld, _ := newResendLeader(t)
+			rm := ld.remotes[1]
+			expireSnapshotWait(t, ld)
+
+			tt.send(ld, 1)
+			var probe *proto.Message
+			for _, m := range ld.drainMessages() {
+				if m.To == 1 && m.Type == proto.Replicate {
+					probe = &m
+				}
+			}
+			if probe == nil {
+				t.Fatalf("follower remote %s, want a probe sent", rm)
+			}
+			checked := probe.LogIndex
+			if len(probe.Entries) < 2 {
+				t.Fatalf("probe carries %d entries, want at least 2", len(probe.Entries))
+			}
+			last := probe.Entries[len(probe.Entries)-1].Index
+			retry := snapshotAckWaitMultiplier * ld.electionTimeout
+			if rm.snapshotProbeTicks != retry {
+				t.Fatalf("retry countdown = %d after the probe, want %d", rm.snapshotProbeTicks, retry)
+			}
+
+			ack := func(index uint64) {
+				t.Helper()
+				if err := ld.step(proto.Message{
+					Type: proto.ReplicateResp, From: 1, To: 2, Term: ld.term, LogIndex: index,
+				}); err != nil {
+					t.Fatalf("ReplicateResp at %d: %v", index, err)
+				}
+			}
+
+			// A partial acknowledgement: the probe's first entry only.
+			partial := checked + 1
+			ack(partial)
+			if rm.match != partial {
+				t.Fatalf("match after a partial acknowledgement = %d, want %d", rm.match, partial)
+			}
+			if rm.state != remoteProbe || rm.snapshotProbeTicks != retry {
+				t.Fatalf("follower remote %s, countdown %d after acknowledging %d of a probe carrying %d..%d, want probe with the retry armed at %d",
+					rm, rm.snapshotProbeTicks, partial, checked+1, last, retry)
+			}
+
+			// The acknowledgement of the last entry the probe carried
+			// settles the retry.
+			ack(last)
+			if rm.state != remoteReplicate || rm.snapshotProbeTicks != 0 || rm.match != last {
+				t.Fatalf("follower remote %s, countdown %d after acknowledging %d, want replicate with match %d and no countdown",
+					rm, rm.snapshotProbeTicks, last, last)
+			}
+		})
 	}
 }

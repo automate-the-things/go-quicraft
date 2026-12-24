@@ -266,7 +266,7 @@ func TestApplyPath_StillAcceptsACommittedDuplicateIdentity(t *testing.T) {
 		Identities: map[uint64]string{1: "identity-1"},
 	})
 
-	if err := p.processConfigChanges([]proto.Entry{{
+	if err := p.processConfigChanges(commitInLog(t, p, proto.Entry{
 		Index: 2, Term: 1, Type: proto.EntryConfigChange,
 		Cmd: marshalConfigChange(t, proto.ConfigChange{
 			Type:         proto.AddNode,
@@ -274,7 +274,7 @@ func TestApplyPath_StillAcceptsACommittedDuplicateIdentity(t *testing.T) {
 			Address:      "addr7",
 			NodeIdentity: "identity-1",
 		}),
-	}}); err != nil {
+	})); err != nil {
 		t.Fatalf("the apply path refused a COMMITTED config change: %v. Refusing "+
 			"one leaves this replica holding a membership no peer shares, and "+
 			"configChangeID never advances past it", err)

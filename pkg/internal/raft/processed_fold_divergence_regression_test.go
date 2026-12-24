@@ -70,8 +70,8 @@ func staleTailFixture(t *testing.T) (*Peer, *failingReadLogReader) {
 	if err != nil {
 		t.Fatalf("NewPeer: %v", err)
 	}
-	if p.staleConfigThrough != 31 {
-		t.Fatalf("fixture: staleConfigThrough = %d, want 31", p.staleConfigThrough)
+	if p.configStaleThrough() != 31 {
+		t.Fatalf("fixture: staleConfigThrough = %d, want 31", p.configStaleThrough())
 	}
 	return p, lr
 }
@@ -105,7 +105,7 @@ func TestSetProcessedIndex_UnfoldedWindowStillSuppressesTheCampaign(t *testing.T
 	if p.membership.isVoter(4) {
 		t.Fatal("fixture: the unreadable fold must not have added replica 4")
 	}
-	if p.staleConfigThrough == 0 {
+	if p.configStaleThrough() == 0 {
 		t.Fatal("SetProcessedIndex cleared the staleness watermark after a fold " +
 			"that read nothing: the replica now believes its configuration is " +
 			"current when it is the recovered BASE")
@@ -150,9 +150,9 @@ func TestSetProcessedIndex_FoldedWindowStillAllowsTheCampaign(t *testing.T) {
 		t.Fatal("a readable fold did not add replica 4: SetProcessedIndex must " +
 			"still fold the window the state machine skipped")
 	}
-	if p.staleConfigThrough != 0 {
+	if p.configStaleThrough() != 0 {
 		t.Fatalf("staleConfigThrough = %d after a complete fold: the watermark "+
-			"latched and this replica can never campaign", p.staleConfigThrough)
+			"latched and this replica can never campaign", p.configStaleThrough())
 	}
 	targets := tickToCampaign(t, p)
 	if !slices.Equal(targets, []uint64{2, 3, 4}) {
@@ -182,7 +182,7 @@ func TestSetProcessedIndex_RecoveryAfterTheReadFaultClears(t *testing.T) {
 		t.Fatalf("solicited %v, want [2 3 4]: the replica stayed suppressed after "+
 			"the read fault cleared (watermark %d, folded_through %d), so the gate "+
 			"latched instead of retrying",
-			targets, p.staleConfigThrough, p.configFoldedThrough)
+			targets, p.configStaleThrough(), p.configFoldedThrough)
 	}
 }
 
@@ -200,7 +200,6 @@ func TestResolveStaleStartupConfig_ResumesFromTheFoldMarkerNotProcessed(t *testi
 		t.Fatalf("processConfigChanges: %v", err)
 	}
 	p.r.log.processed = 31
-	p.staleConfigThrough = 31
 
 	lr.reads = 0
 	lr.readLows = nil

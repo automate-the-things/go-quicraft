@@ -261,6 +261,53 @@ func TestWriteSnapshotExport_ReplacesThePreviousPair(t *testing.T) {
 	assertOnlyExportPair(t, exportPath)
 }
 
+// TestWriteSnapshotExport_PreviousPairRemovalIsDurable: an export over a
+// previous one fsyncs the export directory once the previous pair's backup is
+// removed, not only while the backup is still there.
+func TestWriteSnapshotExport_PreviousPairRemovalIsDurable(t *testing.T) {
+	exportPath := filepath.Join(t.TempDir(), "export")
+	oldSrc, oldMeta := exportPairSource(t, []byte("the previous export"))
+	if err := writeSnapshotExport(oldSrc, exportPath, oldMeta); err != nil {
+		t.Fatalf("previous export: %v", err)
+	}
+
+	newData := []byte("the newer export, published over it")
+	removedDurably := false
+	withExportSyncDir(t, func(dir string) error {
+		if filepath.Clean(dir) == exportPath {
+			entries, err := os.ReadDir(exportPath)
+			if err != nil {
+				return err
+			}
+			backupLeft := false
+			for _, e := range entries {
+				ok, err := filepath.Match(exportBackupPattern, e.Name())
+				if err != nil {
+					return err
+				}
+				backupLeft = backupLeft || ok
+			}
+			// snapshot.dat is absent while the previous pair is moved aside.
+			data, err := os.ReadFile(filepath.Join(exportPath, snapshotDataFile))
+			if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			if !backupLeft && bytes.Equal(data, newData) {
+				removedDurably = true
+			}
+		}
+		return fsutil.SyncDir(dir)
+	})
+	newSrc, newMeta := exportPairSource(t, newData)
+	if err := writeSnapshotExport(newSrc, exportPath, newMeta); err != nil {
+		t.Fatalf("newer export: %v", err)
+	}
+	assertOnlyExportPair(t, exportPath)
+	if !removedDurably {
+		t.Fatal("the export directory was not fsynced after the previous pair was removed")
+	}
+}
+
 // TestWriteSnapshotExport_SweepsACrashedExportsLeftovers: an export that
 // crashes after moving the previous pair aside — or while its temps are
 // staged — leaves a backup directory or a temp file that its own cleanup
@@ -340,5 +387,49 @@ func TestWriteSnapshotExport_FailedPublishSweepsNothing(t *testing.T) {
 	}
 	if _, err := os.Stat(orphanBackup); err != nil {
 		t.Fatalf("a failed export removed a crashed export's backup: %v", err)
+	}
+}
+
+// TestWriteSnapshotExport_SweepTakesTheExportPathLiterally: an export path is
+// any absolute directory, and one whose name holds glob syntax must still have
+// its own leftovers swept and no other directory's. "exp[1]" read as a glob
+// names the sibling "exp1", whose backup holds that directory's previous pair.
+func TestWriteSnapshotExport_SweepTakesTheExportPathLiterally(t *testing.T) {
+	parent := t.TempDir()
+	exportPath := filepath.Join(parent, "exp[1]")
+	sibling := filepath.Join(parent, "exp1")
+	for _, dir := range []string{exportPath, sibling} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	siblingBackup, err := os.MkdirTemp(sibling, exportBackupPattern)
+	if err != nil {
+		t.Fatalf("stage the sibling's backup: %v", err)
+	}
+	ownBackup, err := os.MkdirTemp(exportPath, exportBackupPattern)
+	if err != nil {
+		t.Fatalf("stage the export directory's orphan backup: %v", err)
+	}
+	ownTemp, err := os.CreateTemp(exportPath, exportTempPattern)
+	if err != nil {
+		t.Fatalf("stage the export directory's orphan temp: %v", err)
+	}
+	if err := ownTemp.Close(); err != nil {
+		t.Fatalf("close orphan temp: %v", err)
+	}
+
+	src, meta := exportPairSource(t, []byte("an export into a directory named with glob syntax"))
+	if err := writeSnapshotExport(src, exportPath, meta); err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	assertOnlyExportPair(t, exportPath)
+	for _, gone := range []string{ownBackup, ownTemp.Name()} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("the export directory's leftover %s was not swept: %v", gone, err)
+		}
+	}
+	if _, err := os.Stat(siblingBackup); err != nil {
+		t.Fatalf("the sweep removed a sibling directory's backup: %v", err)
 	}
 }

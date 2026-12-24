@@ -21,38 +21,40 @@
 // with a 4-byte count prefix and entries sorted by key ascending for
 // deterministic output.
 //
-// # Compatibility contract: every format version is PINNED pre-release
+// # Compatibility contract: format versions were PINNED until v1.0.0-rc.1
 //
-// go-quicraft has not released v1.0.0. Until it does, EVERY wire and persisted
-// format version in this repository is pinned at its current value.
-// Most sit at 1:
+// Before v1.0.0-rc.1, EVERY wire and persisted format version in this
+// repository was pinned at its value then. Most sit at 1:
 // WireVersion, membershipFormatVersion, internal/transport.WireVersion,
 // logdb/waldb.membershipSectionVersion, logdb/waldb.walFormatVersion and
-// internal/engine.snapshotMetaVersion. Two sit at 2 and stay there: the
-// exported snapshot artifact (snapshotArtifactVersion in package quicraft) and
-// the sealed-state MAC (seal.sealedStateMACVersion). The rest of this comment
-// speaks of the formats this package owns, which sit at 1 and whose decoders
-// gate on EXACT equality with 1.
+// internal/engine.snapshotMetaVersion. Two sit at 2: the exported snapshot
+// artifact (snapshotArtifactVersion in package quicraft) and the sealed-state
+// MAC (seal.sealedStateMACVersion). The rest of this comment speaks of the
+// formats this package owns, whose decoders gate on EXACT equality.
 //
-// A layout change during this period is made IN PLACE, at the pinned version,
-// and the consuming repositories (go-qrdb and any other embedder) are
-// updated to match in the same change. Development clusters are WIPED and
-// re-synced rather than migrated. There is no dual-read path, no migration
-// window, and no legacy decode case, because there is no deployed data and no
-// deployed peer whose bytes anyone has promised to keep reading.
+// A layout change in that period was made IN PLACE, at the pinned version,
+// and the consuming repositories (go-qrdb and any other embedder) were
+// updated to match in the same change. Development clusters were WIPED and
+// re-synced rather than migrated. There was no dual-read path, no migration
+// window, and no legacy decode case, because there was no deployed data and
+// no deployed peer whose bytes anyone had promised to keep reading.
 //
 // The consequence is blunt and intended: two binaries built from different
-// pre-release commits may be mutually unreadable while BOTH stamp version 1.
-// Mixing them — over the wire, or over a data directory one of them wrote —
-// is unsupported, and the failure it produces is a decode error, not a
-// version mismatch that names itself. Rebuild every node and every consuming
-// repo from the same commit.
+// commits before v1.0.0-rc.1 may be mutually unreadable while BOTH stamp
+// version 1. Mixing them — over the wire, or over a data directory one of
+// them wrote — is unsupported, and the failure it produces is a decode
+// error, not a version mismatch that names itself. Data directories written
+// by v1.0.0-rc.1 or any earlier build are wiped, not upgraded: v1.0.0-rc.2
+// does not open them.
 //
-// The persisted formats freeze at v1.0.0: from that release none changes in
-// place, and a persisted version increments only under the rule the
-// compatibility documents state. From that point a bump means what it
-// normally means: a decoder that must be taught the old layout, a migration
-// story, and a supported window that widens rather than moves.
+// # Disk formats from v1.0.0-rc.2: the retained-directory rule
+//
+// From v1.0.0-rc.2 a persisted format never changes in place: a layout
+// change bumps that format's version, and the new build decodes both the old
+// and the new number. Each candidate after v1.0.0-rc.2, and v1.0.0 after the
+// last candidate, therefore opens the data directories written by the
+// candidate before it. A bump means what it normally means: a decoder taught
+// the old layout, and a supported window that widens rather than moves.
 //
 // # The transport pin ends at v1.0.0-rc.1
 //
@@ -66,14 +68,14 @@
 // wire_layout.golden fingerprints the reachable layout with the WireVersion it
 // was recorded at, TestWireLayoutGolden fails when the two disagree, and
 // scripts/check-wire-version.sh fails a release whose fingerprint moved since
-// the last release while the version did not. The persisted formats stay
-// pinned as described above until v1.0.0, where they freeze.
+// the last release while the version did not. The persisted formats follow
+// the retained-directory rule above.
 //
 // # Why the version byte stays
 //
 // Pinning the VALUE is not the same as removing the mechanism. Every format
-// still writes its version and still refuses anything that is not 1, for two
-// reasons. It is what makes the 1.0 bump possible at all: a format with no
+// still writes its version and still refuses any value it does not read, for
+// two reasons. It is what makes a bump possible at all: a format with no
 // discriminator cannot be superseded in band, which is exactly the state
 // Membership was in before it grew a leading byte, and a section with no
 // version byte is byte-indistinguishable from one whose first field happens to
@@ -108,10 +110,11 @@
 //
 // Independent does not mean unrelated. Membership is embedded in Snapshot,
 // which is embedded in Message, which is embedded in MessageBatch, and it is
-// embedded directly in SnapshotChunk. Both of those gate on
-// BinVer == WireVersion by EXACT equality, so a Membership layout change
-// alters the transport bytes without altering the discriminator that is
-// supposed to describe them — two dialects stamping one version number.
+// embedded directly in SnapshotChunk. Both of those gate on BinVer alone
+// (a member of the WireWindow: the current or the previous WireVersion), so a
+// Membership layout change alters the transport bytes without altering the
+// discriminator that is supposed to describe them — two dialects stamping one
+// version number.
 //
 // THE RULE, from v1.0.0-rc.1 onward: bump WireVersion
 // whenever ANY type reachable from MessageBatch or SnapshotChunk changes
@@ -133,9 +136,9 @@ import (
 )
 
 // WireVersion is the TRANSPORT wire format version. It is written as the first
-// 8 bytes of MessageBatch and into SnapshotChunk.BinVer. Receivers validate it
-// for exact equality before unmarshaling; a mismatch is reported as
-// ErrUnsupportedVersion.
+// 8 bytes of MessageBatch and into SnapshotChunk.BinVer. Receivers accept it
+// before unmarshaling only when it is in their WireWindow, this value or
+// PreviousWireVersion; any other value is reported as ErrUnsupportedVersion.
 //
 // It was pinned at 1 for the pre-release period, and the pin ends at
 // v1.0.0-rc.1, under the format versioning rule in
@@ -231,9 +234,9 @@ const MaxBatchSize uint64 = 64 * 1024 * 1024 // 64MB
 //
 // It exists because a wire-byte budget is not a memory budget. The decoded form
 // of a frame is materially larger than the frame: a 100-byte heartbeat becomes a
-// 304-byte Message in a slice, and a membership map entry costs 12 bytes on the
-// wire and about 57 in a Go map (see mapAllocBytesPerEntry). A budget charged
-// in wire bytes describes bytes read rather than bytes held: 256 MB of admitted
+// 312-byte Message in a slice (on a 64-bit platform), and a membership map
+// entry costs 12 bytes on the wire and about 57 in a Go map (see
+// mapAllocBytesPerEntry). A budget charged in wire bytes describes bytes read rather than bytes held: 256 MB of admitted
 // frames can occupy up to 2 GB of heap. The QUIC transport therefore reserves
 // each frame's length MULTIPLIED by this factor against its aggregate
 // message-receive budget (MaxMessageReceiveMemory) before reading the body, so
@@ -435,7 +438,7 @@ const (
 )
 
 // maxConfigChangeType is the upper bound for valid ConfigChange.Type values.
-// Used in UnmarshalFrom validation instead of referencing AddWitness directly.
+// Used in UnmarshalFrom validation instead of naming the last type directly.
 const maxConfigChangeType = UpdateWireVersion
 
 // messageTypeNames maps message type constants to human-readable names.
@@ -529,6 +532,16 @@ func ConfigChangeTypeName(t uint64) string {
 // storage. Violating this invariant can cause split-brain: a follower
 // could grant VoteResp before persisting its vote, crash, then vote
 // again for a different candidate in the same term.
+//
+// Replicate is free-order only once the leader's term and vote are on stable
+// storage. The reason is Log Matching: a leader that forgets its term in a
+// crash can win the same term again and send a different entry at the same
+// index and term. Raft Figure 2 asks only that currentTerm and votedFor be
+// saved before a server responds to RPCs. Every leader but a sole voter saved
+// them before its RequestVote left; a sole voter wins inside the step that
+// raised its term. The raft package holds a Replicate as ordered while its
+// term is not durable (see IsFreeOrder); this predicate, which sees only the
+// type, cannot.
 func IsFreeOrderMessage(msgType uint64) bool {
 	return msgType == Replicate || msgType == Ping ||
 		msgType == Heartbeat || msgType == Quiesce ||
@@ -552,6 +565,17 @@ func IsFreeOrderMessage(msgType uint64) bool {
 // vote, owed vote window and log at their durable values. That needs
 // the follower's durable state, which no message predicate can see, so the
 // decision lives in the raft package.
+//
+// Replicate is the reverse case: free-order here, but ordered while the
+// leader's term or vote differs from its hard state on stable storage. A
+// leader sends no entry of a term it could forget in a crash: it could win
+// the same term again and send a different entry at the same index and term,
+// which breaks Log Matching. Every drain in the engine, and every split but
+// one, asks the raft package (Peer.FreeOrder, Peer.DrainFreeOrderMessages),
+// which applies this predicate plus that rule. executePiggyback
+// (engine/commit.go) splits a piggyback update with IsFreeOrder alone; that
+// is safe because GetPiggybackUpdate has already withheld every Replicate of
+// a term not yet durable, so none reaches that split.
 func IsFreeOrder(m *Message) bool {
 	return IsFreeOrderMessage(m.Type) || (m.Type == ReadIndexResp && m.Reject)
 }

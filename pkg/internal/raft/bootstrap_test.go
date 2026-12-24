@@ -164,7 +164,7 @@ func TestJoiningClearsWhenBootstrapEntryApplied(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build bootstrap entry: %v", err)
 	}
-	p.processConfigChanges([]proto.Entry{entry})
+	p.processConfigChanges(commitInLog(t, p, entry))
 
 	if p.joining.Load() {
 		t.Fatal("joining was NOT cleared after applying the bootstrap membership " +
@@ -199,7 +199,7 @@ func TestJoiningDoesNotClearBeforeLeaderIsKnown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build bootstrap entry: %v", err)
 	}
-	p.processConfigChanges([]proto.Entry{bootstrap})
+	p.processConfigChanges(commitInLog(t, p, bootstrap))
 
 	if !p.joining.Load() {
 		t.Fatal("the joiner left the joining window after learning only the FOUNDING " +
@@ -219,9 +219,9 @@ func TestJoiningDoesNotClearBeforeLeaderIsKnown(t *testing.T) {
 	if _, err := cc.MarshalTo(ccBuf); err != nil {
 		t.Fatalf("marshal AddNode: %v", err)
 	}
-	p.processConfigChanges([]proto.Entry{{
+	p.processConfigChanges(commitInLog(t, p, proto.Entry{
 		Index: 2, Term: 1, Type: proto.EntryConfigChange, Cmd: ccBuf,
-	}})
+	}))
 
 	if p.joining.Load() {
 		t.Fatal("the joiner did NOT clear the bypass after learning the leader 5 is a " +
@@ -260,10 +260,10 @@ func TestJoiningClearsOnRestartReplayWithoutLeader(t *testing.T) {
 	if _, err := cc.MarshalTo(ccBuf); err != nil {
 		t.Fatalf("marshal AddNode: %v", err)
 	}
-	p.processConfigChanges([]proto.Entry{
+	p.processConfigChanges(commitInLog(t, p,
 		bootstrap,
-		{Index: 2, Term: 1, Type: proto.EntryConfigChange, Cmd: ccBuf},
-	})
+		proto.Entry{Index: 2, Term: 1, Type: proto.EntryConfigChange, Cmd: ccBuf},
+	))
 
 	if p.joining.Load() {
 		t.Fatal("a join=true replica that replayed its FULL membership on restart " +
@@ -307,11 +307,11 @@ func TestJoiningClearsWhenReplayRemovesSelf(t *testing.T) {
 		}
 		return proto.Entry{Index: index, Term: t2, Type: proto.EntryConfigChange, Cmd: buf}
 	}
-	p.processConfigChanges([]proto.Entry{
+	p.processConfigChanges(commitInLog(t, p,
 		bootstrap,
 		ccEntry(2, 1, proto.ConfigChange{Type: proto.AddNode, ReplicaID: 4, Address: "d"}),
 		ccEntry(3, 1, proto.ConfigChange{Type: proto.RemoveNode, ReplicaID: 4}),
-	})
+	))
 
 	if p.membership.isMember(4) {
 		t.Fatal("fixture: replica 4 should have been removed by the replayed RemoveNode")
@@ -351,11 +351,11 @@ func TestJoiningDoesNotClearOnSelfOnlyMembership(t *testing.T) {
 	p.r.leaderID = noLeader
 
 	// The only membership-bearing entry this replica has is its own addition.
-	p.processConfigChanges([]proto.Entry{configChangeEntry(t, 10, proto.ConfigChange{
+	p.processConfigChanges(commitInLog(t, p, configChangeEntry(t, 10, proto.ConfigChange{
 		Type:      proto.AddNode,
 		ReplicaID: 6,
 		Address:   "f",
-	})})
+	})))
 
 	if !p.membership.isMember(6) {
 		t.Fatal("precondition: the AddNode for self should have applied")
@@ -371,11 +371,11 @@ func TestJoiningDoesNotClearOnSelfOnlyMembership(t *testing.T) {
 
 	// Once a second member is named, the configuration can authorize somebody
 	// and the bypass correctly ends.
-	p.processConfigChanges([]proto.Entry{configChangeEntry(t, 11, proto.ConfigChange{
+	p.processConfigChanges(commitInLog(t, p, configChangeEntry(t, 11, proto.ConfigChange{
 		Type:      proto.AddNode,
 		ReplicaID: 2,
 		Address:   "b",
-	})})
+	})))
 	if p.joining.Load() {
 		t.Fatal("the bypass should end once the configuration names a member besides self")
 	}

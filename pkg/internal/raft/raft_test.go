@@ -5995,50 +5995,6 @@ func TestStepFollower_Propose_ExitsQuiesce(t *testing.T) {
 	}
 }
 
-func TestStepFollower_Propose_NoLeader_DoesNotExitQuiesce(t *testing.T) {
-	cfg := raftTestCfgQuiesce(1, 1)
-	members := map[uint64]string{
-		1: "addr1",
-		2: "addr2",
-		3: "addr3",
-	}
-	logdb := newTestLogReaderWithMembership(members)
-	r, err := newRaft(cfg, logdb)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	// Follower with no known leader.
-	r.becomeFollower(1, noLeader)
-
-	// Force quiesce active state.
-	r.quiesce.active = true
-
-	// Send a Propose message - should fail because no leader.
-	err = r.step(proto.Message{
-		Type:   proto.Propose,
-		From:   1,
-		Origin: proto.OriginLocal,
-		Entries: []proto.Entry{
-			{Term: 1, Index: 1, Cmd: []byte("data")},
-		},
-	})
-	// Should return a NotLeaderError.
-	if err == nil {
-		t.Fatal("expected error when proposing with no leader")
-	}
-	var nle *NotLeaderError
-	if !errors.As(err, &nle) {
-		t.Fatalf("expected NotLeaderError, got %T: %v", err, err)
-	}
-
-	// Quiesce should still be active because the proposal was rejected
-	// before recordActivity could be called.
-	if !r.quiesce.active {
-		t.Fatal("expected quiesce.active to remain true when no leader")
-	}
-}
-
 // ---------------------------------------------------------------------------
 // checkReadIndexQuorum resolves out-of-order (no HOL blocking)
 // ---------------------------------------------------------------------------
@@ -7192,9 +7148,16 @@ func TestLeaseRead_FallbackToHeartbeatWhenLeaseExpired(t *testing.T) {
 	electLeader(r)
 	commitNoOp(r)
 
-	// Do NOT grant lease. Advance the clock a full lease so that nothing
-	// recorded before this point could still count.
+	// Grant a lease, then advance the clock a full lease so that nothing
+	// recorded before this point could still count: expiry alone ends it.
+	grantLease(r)
+	if !r.hasValidLease() {
+		t.Fatal("fixture: no lease after a quorum of acks")
+	}
 	advanceLeaseClock(r, r.leaseDuration)
+	if r.hasValidLease() {
+		t.Fatal("lease still valid a full lease after its acks")
+	}
 
 	// Submit a ReadIndex request.
 	if err := r.step(proto.Message{
@@ -7303,12 +7266,15 @@ func TestLeaseRead_AckWithoutRoundDoesNotRenew(t *testing.T) {
 	commitNoOp(r)
 	round := sendLeaseRound(r)
 
+	// Each ack carries a window that backs the lease (ackBacksLease), so
+	// only the round it names can be why it is not recorded.
 	for _, idx := range []uint64{0, round + 1, round + leaseRoundWindow} {
 		if err := r.step(proto.Message{
 			Type:     proto.HeartbeatResp,
 			From:     2,
 			Term:     r.term,
 			LogIndex: idx,
+			LogTerm:  testLeaseWindow,
 		}); err != nil {
 			t.Fatalf("HeartbeatResp LogIndex=%d: %v", idx, err)
 		}
@@ -7796,31 +7762,19 @@ func TestLeaseRead_NonLeaseRaftIgnoresTransferRestore(t *testing.T) {
 }
 
 func TestLeaseRead_DisabledBehavesAsReadIndex(t *testing.T) {
-	// With LeaseRead=false (default), even with recent heartbeat acks,
-	// ReadIndex must use the heartbeat-based path.
-	r := newTestRaftPreVoteDisabled(1)
+	// With LeaseRead off, even with recent heartbeat acks that would hold a
+	// lease, ReadIndex must use the heartbeat-based path. The lease is
+	// earned first and then only the setting is turned off, so the setting
+	// alone is what refuses it.
+	r := newTestRaftLeaseRead(1)
 	electLeader(r)
 	commitNoOp(r)
-
-	// Verify leaseRead is false.
-	if r.leaseRead {
-		t.Fatal("expected leaseRead to be false for default config")
+	grantLease(r)
+	if !r.hasValidLease() {
+		t.Fatal("fixture: no lease after a quorum of acks")
 	}
 
-	// Send heartbeat acks from all followers.
-	for _, from := range []uint64{2, 3} {
-		if err := r.step(proto.Message{
-			Type: proto.HeartbeatResp,
-			From: from,
-			Term: r.term,
-			Hint: 0,
-		}); err != nil {
-			t.Fatalf("HeartbeatResp from %d: %v", from, err)
-		}
-	}
-	r.drainMessages()
-
-	// hasValidLease should return false.
+	r.leaseRead = false
 	if r.hasValidLease() {
 		t.Fatal("expected hasValidLease to be false when LeaseRead is disabled")
 	}
@@ -7979,6 +7933,7 @@ func TestLeaseRead_PartialAckNotQuorum(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newRaft: %v", err)
 	}
+	setTestLeaseClock(r)
 	electLeader(r)
 
 	// 5-node cluster needs 3 acks to commit. Send from 2 and 3.
@@ -7996,16 +7951,22 @@ func TestLeaseRead_PartialAckNotQuorum(t *testing.T) {
 	r.drainMessages()
 	r.readStates = nil
 
-	// Send ack from only follower 2.
+	// Send an ack that backs the lease from only follower 2.
+	round := sendLeaseRound(r)
 	if err := r.step(proto.Message{
-		Type: proto.HeartbeatResp,
-		From: 2,
-		Term: r.term,
-		Hint: 0,
+		Type:     proto.HeartbeatResp,
+		From:     2,
+		Term:     r.term,
+		Hint:     0,
+		LogIndex: round,
+		LogTerm:  testLeaseWindow,
 	}); err != nil {
 		t.Fatalf("HeartbeatResp: %v", err)
 	}
 	r.drainMessages()
+	if _, ok := r.remoteLastAck[2]; !ok {
+		t.Fatal("fixture: follower 2's ack was not recorded toward the lease")
+	}
 
 	// Unified quorum for 5-node: (4+1)/2+1 = 3. Self + 1 = 2. Not quorum.
 	if r.hasValidLease() {
@@ -8030,10 +7991,17 @@ func TestLeaseRead_PartialAckNotQuorum(t *testing.T) {
 
 func TestLeaseRead_HasValidLease_NotLeaderReturnsFalse(t *testing.T) {
 	// hasValidLease should return false if the node is not the leader,
-	// even if leaseRead is enabled.
+	// even if leaseRead is enabled and its acks would still count. The
+	// state is changed alone, so only the leader check can end the lease.
 	r := newTestRaftLeaseRead(1)
+	electLeader(r)
+	commitNoOp(r)
+	grantLease(r)
+	if !r.hasValidLease() {
+		t.Fatal("fixture: no lease after a quorum of acks")
+	}
 
-	// Node starts as follower.
+	r.state = follower
 	if r.hasValidLease() {
 		t.Fatal("expected hasValidLease to be false for follower")
 	}
@@ -8041,16 +8009,21 @@ func TestLeaseRead_HasValidLease_NotLeaderReturnsFalse(t *testing.T) {
 
 func TestLeaseRead_HeartbeatAckDoesNotTrackWhenDisabled(t *testing.T) {
 	// When LeaseRead is false, heartbeat responses should not populate
-	// remoteLastAck.
+	// remoteLastAck, even an ack that names a real round and carries a
+	// window that backs a lease on a shard with a known tick interval.
 	r := newTestRaftPreVoteDisabled(1)
+	setTestLeaseClock(r)
 	electLeader(r)
 	commitNoOp(r)
 
+	round := sendLeaseRound(r)
 	if err := r.step(proto.Message{
-		Type: proto.HeartbeatResp,
-		From: 2,
-		Term: r.term,
-		Hint: 0,
+		Type:     proto.HeartbeatResp,
+		From:     2,
+		Term:     r.term,
+		Hint:     0,
+		LogIndex: round,
+		LogTerm:  testLeaseWindow,
 	}); err != nil {
 		t.Fatalf("HeartbeatResp: %v", err)
 	}
@@ -8113,34 +8086,77 @@ func TestLeaseRead_LeaseExpiresOnlyForStaleAcks(t *testing.T) {
 	}
 }
 
-func TestLeaseRead_ElectionTickWrapResetsLeaseAcks(t *testing.T) {
-	// Verify that when electionTick wraps to 0 during checkQuorum, the
-	// remoteLastAck map is cleared so the lease must be re-earned through
-	// fresh heartbeat acks each CheckQuorum window.
-	r := newTestRaftLeaseRead(1)
+func TestLeaseRead_QuiescedLeaderProbesAndResetsLeaseAcks(t *testing.T) {
+	// A quiesced leader's own work, driven through tickFunc: the quiesced
+	// CheckQuorum window restarts at quiesce entry, no heartbeat goes out
+	// until the liveness interval, then one goes to every peer; a leader
+	// whose peers are active stays leader at the window's close, and its
+	// lease acks are cleared so the lease must be re-earned. The clock is
+	// frozen, so only that reset can end the lease.
+	cfg := raftTestCfgQuiesce(1, 1)
+	cfg.LeaseRead = true
+	cfg.HeartbeatRTT = 1
+	cfg.CheckQuorum = config.BoolPtr(true)
+	cfg.PreVote = config.BoolPtr(false)
+	r, err := newRaft(cfg, newTestLogReaderWithMembership(map[uint64]string{1: "addr1", 2: "addr2", 3: "addr3"}))
+	if err != nil {
+		t.Fatalf("newRaft: %v", err)
+	}
+	setTestLeaseClock(r)
 	electLeader(r)
 	commitNoOp(r)
 
+	// Put the CheckQuorum count out of step with the idle count, so a window
+	// that did not restart at quiesce entry would close early.
+	const offset = 3
+	for range offset {
+		grantLease(r)
+		r.tickFunc(r)
+	}
+	r.recordActivity()
+	for i := 0; !r.quiesce.active; i++ {
+		if i > r.quiesce.threshold {
+			t.Fatalf("leader not quiesced after %d ticks", i)
+		}
+		grantLease(r)
+		r.tickFunc(r)
+	}
+	if r.state != leader {
+		t.Fatalf("state %s at quiesce entry, want leader", r.state)
+	}
+	r.drainMessages()
+
+	// The peers answer once in the window: they are active, and the lease
+	// is valid until the window closes.
 	grantLease(r)
 	if !r.hasValidLease() {
-		t.Fatal("expected valid lease after acks")
+		t.Fatal("fixture: no lease after a quorum of acks while quiesced")
 	}
-
-	// Simulate the checkQuorum cycle wrap: tickLeader resets electionTick
-	// to 0 and calls resetLeaseAcks.
-	r.resetLeaseAcks()
-	r.electionTick = 0
-
-	// Lease must NOT be valid after the wrap because acks were cleared.
+	for i := 1; i < r.quiesce.livenessInterval; i++ {
+		r.tickFunc(r)
+		if hb := collectMessages(r, proto.Heartbeat); len(hb) != 0 {
+			t.Fatalf("quiesced tick %d sent %d heartbeats before the liveness interval", i, len(hb))
+		}
+		if !r.hasValidLease() {
+			t.Fatalf("lease ended at quiesced tick %d, before the window closed", i)
+		}
+	}
+	r.tickFunc(r)
+	if r.state != leader {
+		t.Fatalf("state %s at the close of a quiesced window with active peers, want leader", r.state)
+	}
+	to := map[uint64]bool{}
+	for _, m := range collectMessages(r, proto.Heartbeat) {
+		to[m.To] = true
+	}
+	if len(to) != 2 || !to[2] || !to[3] {
+		t.Fatalf("liveness probe went to %v, want one to each of 2 and 3", to)
+	}
 	if r.hasValidLease() {
-		t.Fatal("expected invalid lease after electionTick wrap; " +
-			"stale ack values should have been cleared")
+		t.Fatal("lease acks survived the close of the quiesced window")
 	}
-
-	// Re-earn the lease through fresh acks.
-	grantLease(r)
-	if !r.hasValidLease() {
-		t.Fatal("expected valid lease after re-earned acks")
+	if !r.quiesce.active {
+		t.Fatal("leader left quiesce at the close of its window")
 	}
 }
 
@@ -9230,7 +9246,7 @@ func TestRaft_ReadIndex_BlockedDuringTransfer(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Witness ack must not satisfy ReadIndex quorum
+// A witness ack counts toward the ReadIndex quorum: witnesses vote
 // ---------------------------------------------------------------------------
 
 func TestRaft_Witness_HeartbeatAckCountsForReadIndexQuorum(t *testing.T) {
@@ -9396,7 +9412,7 @@ func TestRaft_Witness_ReadIndexQuorum_WitnessAckSufficientSmallCluster(t *testin
 }
 
 // ---------------------------------------------------------------------------
-// Witness ack must not satisfy lease quorum
+// A witness ack counts toward the lease quorum: witnesses vote
 // ---------------------------------------------------------------------------
 
 func TestRaft_Witness_HeartbeatAckCountsForLeaseQuorum(t *testing.T) {
@@ -11504,21 +11520,19 @@ func TestRaft_Figure8_PreviousTermEntryNotCommittedDirectly(t *testing.T) {
 }
 
 // TestRaft_HandleLeaderPropose_ConfigChangeWithTypeMask verifies that
-// handleLeaderPropose correctly detects a config change entry even when
-// additional type flags (e.g., EntryCompressFlag) are set in the upper
-// bits. Without masking via EntryTypeMask the comparison would fail,
-// allowing a second config change to be proposed while the first is
-// still pending.
+// handleLeaderPropose refuses a proposed config change whose Type carries a
+// bit above EntryTypeMask (e.g., EntryCompressFlag) with ErrReservedEntryType,
+// without arming pendingConfigChange, and accepts the same change without it.
 func TestRaft_HandleLeaderPropose_ConfigChangeWithTypeMask(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
 	r.drainMessages()
 
-	// Propose a config change entry with the compression flag set.
-	// The lower 4 bits still encode EntryConfigChange; the upper bit
-	// is EntryCompressFlag. handleLeaderPropose must mask before
-	// comparing so it recognises this as a config change.
+	// Propose a config change entry with the compression flag set. The bits
+	// above EntryTypeMask are the leader's to set after validation, so the
+	// proposal is refused whole and arms no pending config change.
 	compressedCC := proto.EntryConfigChange | proto.EntryCompressFlag
+	last := r.log.lastIndex()
 
 	err := r.step(proto.Message{
 		Type: proto.Propose, Origin: proto.OriginLocal,
@@ -11526,37 +11540,43 @@ func TestRaft_HandleLeaderPropose_ConfigChangeWithTypeMask(t *testing.T) {
 			{Type: compressedCC, Cmd: testConfigChangeCmd(15)},
 		},
 	})
-	if err != nil {
-		t.Fatalf("config change with compress flag should succeed, got %v", err)
+	if !errors.Is(err, ErrReservedEntryType) {
+		t.Fatalf("config change with compress flag: got %v, want ErrReservedEntryType", err)
 	}
-	if !r.pendingConfigChange {
-		t.Fatal("pendingConfigChange should be true after proposing a compressed config change")
+	if r.pendingConfigChange {
+		t.Fatal("pendingConfigChange must stay false after a refused config change")
+	}
+	if got := r.log.lastIndex(); got != last {
+		t.Fatalf("lastIndex %d -> %d on a refused config change", last, got)
 	}
 
-	// A second config change (also with extra flags) must be rejected
-	// because there is already a pending config change.
-	err = r.step(proto.Message{
+	// The same change without the flag is still accepted.
+	if err := r.step(proto.Message{
 		Type: proto.Propose, Origin: proto.OriginLocal,
 		Entries: []proto.Entry{
-			{Type: compressedCC, Cmd: []byte("cc2-compressed")},
+			{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(15)},
 		},
-	})
-	if !errors.Is(err, ErrPendingConfigChange) {
-		t.Fatalf("expected ErrPendingConfigChange for second compressed config change, got %v", err)
+	}); err != nil {
+		t.Fatalf("config change without flag should succeed, got %v", err)
+	}
+	if !r.pendingConfigChange {
+		t.Fatal("pendingConfigChange should be true after proposing a config change")
 	}
 }
 
 // TestRaft_HandleLeaderPropose_ConfigChangeWithTypeMask_NormalEntryNotBlocked
-// verifies that a normal entry with the compress flag set is not mistakenly
-// treated as a config change.
+// verifies that a proposed normal entry with the compress flag set is refused
+// with ErrReservedEntryType and is not mistakenly treated as a config change.
 func TestRaft_HandleLeaderPropose_ConfigChangeWithTypeMask_NormalEntryNotBlocked(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
 	r.drainMessages()
 
-	// Propose a normal entry with the compression flag set. This must
-	// NOT set pendingConfigChange.
+	// Propose a normal entry with the compression flag set. The flag is the
+	// leader's to set after validation, so the proposal is refused and it
+	// must NOT set pendingConfigChange.
 	compressedNormal := proto.EntryNormal | proto.EntryCompressFlag
+	last := r.log.lastIndex()
 
 	err := r.step(proto.Message{
 		Type: proto.Propose, Origin: proto.OriginLocal,
@@ -11564,11 +11584,14 @@ func TestRaft_HandleLeaderPropose_ConfigChangeWithTypeMask_NormalEntryNotBlocked
 			{Type: compressedNormal, Cmd: []byte("data")},
 		},
 	})
-	if err != nil {
-		t.Fatalf("normal compressed entry should succeed, got %v", err)
+	if !errors.Is(err, ErrReservedEntryType) {
+		t.Fatalf("normal entry with compress flag: got %v, want ErrReservedEntryType", err)
 	}
 	if r.pendingConfigChange {
 		t.Fatal("pendingConfigChange should remain false for a normal entry with compress flag")
+	}
+	if got := r.log.lastIndex(); got != last {
+		t.Fatalf("lastIndex %d -> %d on a refused entry", last, got)
 	}
 }
 
@@ -11682,52 +11705,95 @@ func TestRaft_LeaderTransfer_ObserverReturnsNotVoter(t *testing.T) {
 // Batch config change does not leave pendingConfigChange stuck
 // ---------------------------------------------------------------------------
 
-// TestRaft_BatchConfigChange_DoesNotStickPendingFlag verifies that proposing
-// two config change entries in a single batch returns ErrPendingConfigChange
-// but does NOT leave pendingConfigChange permanently true. A subsequent
-// single config change proposal must succeed.
+// TestRaft_BatchConfigChange_DoesNotStickPendingFlag verifies that a batch
+// of two config change entries appends the first and refuses only the
+// second with ErrPendingConfigChange (one change at a time), and that a
+// batch whose only config change is refused does NOT leave
+// pendingConfigChange true.
 func TestRaft_BatchConfigChange_DoesNotStickPendingFlag(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
 	r.drainMessages()
 
-	// Batch two config change entries in one proposal. This must be
-	// rejected because only one config change can be pending at a time.
+	// A refused-only membership change must not arm the flag.
 	err := r.step(proto.Message{
 		Type: proto.Propose, Origin: proto.OriginLocal,
 		Entries: []proto.Entry{
-			{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(11)},
-			{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(12)},
+			{Type: proto.EntryConfigChange, Cmd: []byte("not a config change")},
 		},
 	})
-	if !errors.Is(err, ErrPendingConfigChange) {
-		t.Fatalf("expected ErrPendingConfigChange for dual-CC batch, got %v", err)
+	if !errors.Is(err, ErrConfigChangeUnmarshal) {
+		t.Fatalf("expected ErrConfigChangeUnmarshal for an undecodable change, got %v", err)
 	}
-	// Critical: pendingConfigChange must NOT be stuck true.
 	if r.pendingConfigChange {
-		t.Fatal("pendingConfigChange stuck true after rejected dual-CC batch")
+		t.Fatal("pendingConfigChange stuck true after a refused config change")
+	}
+
+	// Two changes in one batch: the first is appended, the second refused.
+	last := r.log.lastIndex()
+	err = r.step(proto.Message{
+		Type: proto.Propose, Origin: proto.OriginLocal,
+		Entries: []proto.Entry{
+			{Key: 11, Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(11)},
+			{Key: 12, Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(12)},
+		},
+	})
+	var refused *ProposalEntriesRefusedError
+	if !errors.As(err, &refused) || !errors.Is(err, ErrPendingConfigChange) {
+		t.Fatalf("expected a *ProposalEntriesRefusedError wrapping ErrPendingConfigChange for dual-CC batch, got %v", err)
+	}
+	if len(refused.Refused) != 1 || refused.Refused[0].Entry.Key != 12 || refused.Refused[0].Pos != 1 {
+		t.Fatalf("refused %+v, want only key 12 at position 1", refused.Refused)
+	}
+	if got := r.log.lastIndex(); got != last+1 {
+		t.Fatalf("lastIndex %d -> %d, want %d", last, got, last+1)
+	}
+	if !r.pendingConfigChange {
+		t.Fatal("pendingConfigChange should be true after the first change was appended")
 	}
 }
 
-// TestRaft_BatchConfigChange_SubsequentSingleSucceeds verifies that after
-// rejecting a batch with two config changes, a subsequent single config
-// change proposal succeeds.
+// TestRaft_BatchConfigChange_SubsequentSingleSucceeds verifies that a batch
+// whose config changes are all refused, each alone with its own error and
+// batch position, appends nothing and leaves no change pending, so a
+// subsequent single config change proposal succeeds. Each change decodes but
+// carries bytes past its encoding: neither is judged a change, so neither
+// holds the other back with ErrPendingConfigChange.
 func TestRaft_BatchConfigChange_SubsequentSingleSucceeds(t *testing.T) {
 	r := newTestRaftPreVoteDisabled(1)
 	electLeader(r)
 	r.drainMessages()
 
-	// Reject dual-CC batch.
-	_ = r.step(proto.Message{
+	last := r.log.lastIndex()
+	err := r.step(proto.Message{
 		Type: proto.Propose, Origin: proto.OriginLocal,
 		Entries: []proto.Entry{
-			{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(11)},
-			{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(12)},
+			{Key: 11, Type: proto.EntryConfigChange, Cmd: append(testConfigChangeCmd(11), 0)},
+			{Key: 12, Type: proto.EntryConfigChange, Cmd: append(testConfigChangeCmd(12), 0)},
 		},
 	})
+	var refused *ProposalEntriesRefusedError
+	if !errors.As(err, &refused) {
+		t.Fatalf("batch of two changes with trailing bytes: err = %v, want *ProposalEntriesRefusedError", err)
+	}
+	if len(refused.Refused) != 2 {
+		t.Fatalf("refused %+v, want both changes", refused.Refused)
+	}
+	for i, re := range refused.Refused {
+		if re.Pos != i || re.Entry.Key != uint64(11+i) || !errors.Is(re.Err, ErrConfigChangeUnmarshal) {
+			t.Fatalf("refused[%d] = key %d at %d with %v, want key %d at %d with %v",
+				i, re.Entry.Key, re.Pos, re.Err, 11+i, i, ErrConfigChangeUnmarshal)
+		}
+	}
+	if got := r.log.lastIndex(); got != last {
+		t.Fatalf("lastIndex %d -> %d after a fully refused batch, want unchanged", last, got)
+	}
+	if r.pendingConfigChange {
+		t.Fatal("pendingConfigChange true after a fully refused batch")
+	}
 
 	// Single config change must succeed after rejection.
-	err := r.step(proto.Message{
+	err = r.step(proto.Message{
 		Type: proto.Propose, Origin: proto.OriginLocal,
 		Entries: []proto.Entry{
 			{Type: proto.EntryConfigChange, Cmd: testConfigChangeCmd(14)},
@@ -11735,6 +11801,9 @@ func TestRaft_BatchConfigChange_SubsequentSingleSucceeds(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("single config change after batch rejection should succeed, got %v", err)
+	}
+	if got := r.log.lastIndex(); got != last+1 {
+		t.Fatalf("lastIndex %d -> %d after the single change, want %d", last, got, last+1)
 	}
 	if !r.pendingConfigChange {
 		t.Fatal("pendingConfigChange should be true after successful single config change")
@@ -12117,6 +12186,48 @@ func TestLeaseRead_ElectionQuorumWithWitnesses_InvalidInput(t *testing.T) {
 	// Unknown ack should not be stored.
 	if _, found := r.remoteLastAck[99]; found {
 		t.Fatal("unknown node 99 must not be tracked in remoteLastAck")
+	}
+}
+
+// TestLeaseRead_ObserverAckDoesNotCountTowardLease pins the member filter in
+// recordLeaseAck: an observer's ack that names a real round and carries a
+// window that would back the lease is still not recorded, while the same ack
+// from a voter is. A running observer sends window 0, which ackBacksLease
+// refuses first; the filter is the second guard.
+func TestLeaseRead_ObserverAckDoesNotCountTowardLease(t *testing.T) {
+	cfg := raftTestCfgLeaseRead(1, 1)
+	cfg.PreVote = config.BoolPtr(false)
+	logdb := newTestLogReaderWithMembership(map[uint64]string{1: "addr1", 2: "addr2", 3: "addr3"})
+	logdb.membership.Observers = map[uint64]string{4: "addr4"}
+	r, err := newRaft(cfg, logdb)
+	if err != nil {
+		t.Fatalf("newRaft: %v", err)
+	}
+	setTestLeaseClock(r)
+	electLeader(r)
+	commitNoOp(r)
+	if _, ok := r.observers[4]; !ok {
+		t.Fatal("fixture: replica 4 is not an observer")
+	}
+
+	round := sendLeaseRound(r)
+	for _, from := range []uint64{4, 2} {
+		if err := r.step(proto.Message{
+			Type:     proto.HeartbeatResp,
+			From:     from,
+			Term:     r.term,
+			LogIndex: round,
+			LogTerm:  testLeaseWindow,
+		}); err != nil {
+			t.Fatalf("HeartbeatResp from %d: %v", from, err)
+		}
+	}
+	r.drainMessages()
+	if _, ok := r.remoteLastAck[4]; ok {
+		t.Fatal("observer 4's ack was recorded toward the lease")
+	}
+	if _, ok := r.remoteLastAck[2]; !ok {
+		t.Fatal("fixture: voter 2's identical ack was not recorded")
 	}
 }
 

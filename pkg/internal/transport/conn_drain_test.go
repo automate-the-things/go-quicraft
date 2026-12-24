@@ -88,6 +88,11 @@ func TestEvictStaleOutboundOnRecv_LiveOutboundDrainsWrittenVote(t *testing.T) {
 	h2 := newGatedHandler()
 	t1, t2, cleanup := transportPairWith(t, 42, newTestHandler(), h2)
 	defer cleanup()
+	// Deferred after cleanup, so it runs first: a failed check releases the
+	// parked handler and the transport stop does not block on it.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(h2.release) }) }
+	defer release()
 
 	target := t2.Addr().String()
 	outbound, err := t1.getConnection(target, "")
@@ -100,7 +105,7 @@ func TestEvictStaleOutboundOnRecv_LiveOutboundDrainsWrittenVote(t *testing.T) {
 	}
 
 	// The first vote parks the receiver's read loop for this stream.
-	t1.sendBatch(target, "", vote(1))
+	t1.sendBatch(target, vote(1))
 	select {
 	case <-h2.entered:
 	case <-time.After(30 * time.Second):
@@ -108,7 +113,7 @@ func TestEvictStaleOutboundOnRecv_LiveOutboundDrainsWrittenVote(t *testing.T) {
 	}
 	// The second is written (sendBatch returns after stream.Write) but cannot
 	// be read on the far side until the handler is released.
-	t1.sendBatch(target, "", vote(2))
+	t1.sendBatch(target, vote(2))
 
 	inbound, err := t2.getConnection(t1.Addr().String(), "")
 	if err != nil {
@@ -124,7 +129,7 @@ func TestEvictStaleOutboundOnRecv_LiveOutboundDrainsWrittenVote(t *testing.T) {
 			"traffic would keep using a connection of unproven provenance", n)
 	}
 
-	close(h2.release)
+	release()
 	deadline := time.After(10 * time.Second)
 	for {
 		if terms := h2.received(); len(terms) == 2 {

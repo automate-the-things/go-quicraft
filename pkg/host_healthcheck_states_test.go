@@ -21,6 +21,7 @@ var shardInfoJSONKeys = []string{
 	"shard_id", "replica_id", "leader_id", "term", "is_leader", "is_observer",
 	"is_witness", "state_machine_type", "state_machine_type_name", "pending",
 	"nodes", "health", "last_applied", "config_change_index", "paused",
+	"log_memory",
 }
 
 // wantShard is the expected entry for one shard in HealthStatus.Shards.

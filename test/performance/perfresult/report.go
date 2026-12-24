@@ -145,6 +145,9 @@ func (cr *ComparisonReport) renderTerminal(w *strings.Builder) {
 				FormatDurationNs(r.Latency.P99Ns),
 				FormatDurationNs(r.Latency.P999Ns),
 				FormatDurationNs(r.Latency.MeanNs))
+			if n := r.FailedOps(); n > 0 {
+				fmt.Fprintf(w, "  %-20s %d failed operations: not in the percentiles, their time is in Ops/sec\n", "", n)
+			}
 		}
 
 		// Winner row (only shown when 2+ systems have results for this scenario).

@@ -1,6 +1,6 @@
 # Wire Protocol — Engineering Contract
 
-> **Status: NORMATIVE** · Scope: go-quicraft `pkg/proto` · Last verified: 2026-10-13
+> **Status: NORMATIVE** · Scope: go-quicraft `pkg/proto` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 Import path: `github.com/jeremyhahn/go-quicraft/pkg/proto`
@@ -415,7 +415,10 @@ leader-exec router and never reach Raft. They reuse the fixed fields:
 Refusal statuses: 1 not leader in that term, or shard stopped or failed (not
 executed), 2 deposed, or shard stopped or failed, while executing (term spent), 3 no handler registered (sent only by the
 ready leader of that term), 4 handler failed (text in `Cmd`), 5 busy (not
-executed). A caller treats an unknown status as 2, and discards any answer,
+executed), 6 shard paused and 7 barrier sealed (both not executed), 8 request
+over the leader's payload limit (not executed; sent only by the ready leader
+of that term; `Cmd` is the request size and the limit, 8 bytes each,
+big-endian). A caller treats an unknown status as 2, and discards any answer,
 whatever its status, for a term older than the latest it has seen. Adding
 the two types extended the type range in place; no format version moved.
 
@@ -541,8 +544,8 @@ The receiver validates fields in order during `UnmarshalFrom`:
    `ErrTooManyMessages`. The count is then checked for consistency with the
    bytes remaining in the frame (`ReqCount * minMessageWireSize`, 100,
    must not exceed them), so a short frame claiming thousands of requests
-   cannot drive the slice allocation before failing. Without it a 32-byte
-   frame claiming 10,000 requests allocates roughly 2.8 MB before the
+   cannot drive the slice allocation before failing. Without it a 40-byte
+   frame claiming 10,000 requests allocates roughly 3 MB before the
    decode fails, and the transport's receive-memory budget charges only the
    frame length.
 
@@ -705,7 +708,7 @@ The layout, at version **1**:
  +-----+-------------------+-------------------+-------------------+
 25                       33                  41                  49
  +-------------------------+-------------------+-------------------+
- | SessionExpiryEntries(8) | MaxTotalSessions  | MaxSessionsPerCli |
+ | SessionExpiryEntries(8) | MaxTotalSessions  | MaxRespPerSession |
  +-------------------------+-------------------+-------------------+
 49                       57                  65
  +-------------------------+-------------------+
@@ -819,25 +822,23 @@ nothing crosses a wire. A missing entry is never a permission.
 
 ### Version compatibility
 
-`Membership`'s decoder accepts **exactly version 1** and refuses every other
-byte value with an `*UnsupportedMembershipVersionError` (which matches
+`Membership`'s decoder accepts the closed set `{membershipFormatVersion,
+previousMembershipFormatVersion}`, both 1 today, and refuses every other byte
+value with an `*UnsupportedMembershipVersionError` (which matches
 `ErrUnsupportedVersion` under `errors.Is`), before a single field is
-interpreted. There is no range, no per-version decode path and no legacy
-layout.
+interpreted. With one accepted version there is one decode path.
 
-That is the pre-release pinning policy: every wire and persisted format in
-this repository stays at version 1 until the first production release, a
-layout change is made IN PLACE and the consuming repos are rebuilt to match,
-and development clusters are wiped and re-synced rather than migrated. See
-[Compatibility](../compatibility/architecture.md#format-versions-are-pinned-until-the-first-production-release)
-for the full policy and its consequences, chiefly that two binaries from
-different pre-release commits may be mutually unreadable while both stamp 1.
+The section is written to disk, so its layout never changes in place: a change
+bumps `membershipFormatVersion`, and the new build decodes both the old and the
+new layout. See
+[format versioning](../compatibility/architecture.md#format-versioning) for the
+full rule and its consequences, chiefly that two binaries from different
+unreleased commits may be mutually unreadable while both stamp the same version.
 
-The version byte itself is **kept**, and only its value is pinned. It is the
-mechanism that makes the 1.0 bump possible: a format with no in-band
+The version byte is what makes that bump possible: a format with no in-band
 discriminator cannot be superseded, and a section without one would begin at
 `ConfigChangeID`, whose low byte is indistinguishable from a version. It also
-turns a commit skew into a clean refusal rather than fields read at the wrong
+turns a version skew into a clean refusal rather than fields read at the wrong
 offsets.
 
 `UnmarshalFrom` is **all or nothing**: decoding runs into a local value and
@@ -852,7 +853,7 @@ even though both are 1. The two namespaces have different scopes:
 `WireVersion` is transport-scoped and never read back off disk, while the
 Membership version byte is written into the bootstrap entry at log index 1
 and outlives the binary that wrote it. If the persisted version were
-`uint8(WireVersion)`, the first post-1.0 transport-only bump would change the
+`uint8(WireVersion)`, the first transport-only bump would change the
 version byte every replica expects at log index 1 and a released cluster
 could not replay its own log. A source-level test enforces the separation.
 
@@ -961,8 +962,8 @@ identity beside a new target.
 replica being added. It travels through consensus alongside `Address` so the
 receive-side gate reads a value no inbound message can write. It is supplied
 by the operator through the Host API, never captured from a connection.
-It is empty for `RemoveNode`, `UpdateWitnessPolicy` and `UpdateWireVersion`. An add without one is
-refused on a host with a transport (`ErrMemberIdentityRequired`), both by the
+It is empty for `RemoveNode`, `UpdateWitnessPolicy` and `UpdateWireVersion`. An
+add without one is refused on a host with a transport (`ErrMemberIdentityRequired`), both by the
 Host API and by the leader's propose-time validator, unless the configuration
 already binds an identity to that replica: a role change such as an observer
 promotion keeps the existing binding, so only a net-new binding is refused.
@@ -1323,7 +1324,7 @@ All errors are package-level sentinel values (not `fmt.Errorf`):
 | `ErrBufferTooSmall`            | Input buffer shorter than required                |
 | `ErrInvalidEntryType`          | Unknown `Entry.Type` (after masking)              |
 | `ErrInvalidMessageType`        | Unknown `Message.Type`                            |
-| `ErrInvalidConfigChangeType`   | `ConfigChange.Type` above `UpdateWitnessPolicy`   |
+| `ErrInvalidConfigChangeType`   | `ConfigChange.Type` above `UpdateWireVersion`     |
 | `ErrAddressTooLong`            | Address string exceeds `MaxAddressLength`         |
 | `ErrNodeIdentityTooLong`       | Node identity exceeds `MaxNodeIdentityLength`     |
 | `ErrFilepathTooLong`           | Filepath exceeds `MaxFilepathLen`                 |
@@ -1338,14 +1339,15 @@ All errors are package-level sentinel values (not `fmt.Errorf`):
 | `ErrSnapshotWithoutPosition`   | `Message.MarshalTo`: the embedded `Snapshot` has content but zero `Index` and `Term` |
 | `ErrLogIndexOutOfRange`        | `Snapshot.CheckBounds`: `Index` at or above `MaxLogIndex` |
 | `ErrTermOutOfRange`            | `Snapshot.CheckBounds`: `Term` at or above `MaxTerm` |
-| `ErrUnsupportedVersion`        | `BinVer != WireVersion`, or a `Membership` section version byte that is not 1 |
+| `ErrUnsupportedVersion`        | `BinVer` outside the wire window, or a `Membership` section version byte outside its accepted set |
 
-One error is typed rather than sentinel, and it matches a sentinel under
+Two errors are typed rather than sentinel, and each matches a sentinel under
 `errors.Is`:
 
 | Error                                 | Matches                    | Condition                                          |
 |---------------------------------------|----------------------------|----------------------------------------------------|
-| `*UnsupportedMembershipVersionError`  | `ErrUnsupportedVersion`    | Membership version byte is not `1`; names the version found and the one supported |
+| `*UnsupportedMembershipVersionError`  | `ErrUnsupportedVersion`    | Membership version byte is outside the accepted set; names the version found and the one supported |
+| `*BatchVersionError`                  | `ErrUnsupportedVersion`    | `MessageBatch.BinVer` is outside the window; names `BinVer`, `MaxBinVer` when the header is complete, and the window |
 
 ## Zero-Copy Semantics
 
@@ -1482,10 +1484,10 @@ is 8 MB. Using `uint64` would add 4 bytes to every entry for a limit that
 is 500x beyond the configured maximum, so `uint32` saves 4 bytes per entry
 on the hot path.
 
-`Entry` carries no version byte of its own, so widening the prefix would be
-an in-place layout change like any other: every consumer rebuilt in lockstep
-pre-release, or a `WireVersion` bump plus a persisted discriminator after
-1.0. Nothing about the current encoding makes it cheap.
+`Entry` carries no version byte of its own, so widening the prefix takes a
+`WireVersion` bump and a bump of the WAL record that holds the entry, with a
+decode path for both layouts. Nothing about the current encoding makes it
+cheap.
 
 Source: `pkg/proto/constants.go` -- `MaxEntrySize uint32 = 8 * 1024 * 1024`
 
@@ -1518,19 +1520,15 @@ Source: `pkg/proto/messagebatch.go`, `pkg/proto/constants.go`
 
 ## Wire format versioning
 
-**Every version in this package is pinned at 1 for the whole pre-release
-period, and every gate on it tests membership of a closed set
-`{current, previous}` whose two members are equal until the first release
-after v1.0.0, so each set has exactly one member.** A layout change is made IN
-PLACE at version 1, the consuming repos are rebuilt to match, and dev
-clusters are wiped and re-synced rather than migrated. The numbers increment
-for the first time at the first production release. The consequence is
-intended and worth stating plainly: two binaries from different pre-release
-commits may be mutually unreadable while both stamp 1. See
-[Compatibility](../compatibility/architecture.md#format-versions-are-pinned-until-the-first-production-release).
+**Every version in this package is 1 today, and every gate on it tests
+membership of a closed set `{current, previous}` whose two members are equal,
+so each set has exactly one member.** A release that changes a layout moves
+that layout's version and sets the previous one to the value it replaced. Two
+binaries from different unreleased commits may still be mutually unreadable
+while both stamp the same version. The full rule is
+[format versioning](../compatibility/architecture.md#format-versioning).
 
-Within that, the package still carries **two independent version
-namespaces**. Neither may be derived from the other, and a bump to one must
+The package carries **two independent version namespaces**. Neither may be derived from the other, and a bump to one must
 never change how the other is read.
 
 **Transport-scoped: `proto.WireVersion` = 1.** Stamped into
@@ -1546,7 +1544,7 @@ frame header that wraps a marshaled `MessageBatch`
 (`[Magic:2][Version:1][Flags:1][Length:4]`). It is a separate constant that
 happens to hold the same value, gated on the closed set
 `{transport.WireVersion, transport.PreviousWireVersion}` by
-`ValidateFrameHeader`, and is documented in
+`ValidateFrameHeaderWindow`, and is documented in
 [Transport](../quic-transport/engineering.md).
 
 **Persisted-scoped: the `Membership` version byte = 1.** Written into the
@@ -1560,7 +1558,7 @@ separate layout and a separate version byte
 
 The distinction is not stylistic, and it is why the two survive as separate
 constants while holding the same value. If the persisted version were derived
-from `WireVersion`, the first post-1.0 transport-only bump would
+from `WireVersion`, the first transport-only bump would
 simultaneously make every existing node unable to replay its own log, with
 no dual-read path and no migration, a permanently unstartable cluster.
 
@@ -1569,8 +1567,9 @@ no dual-read path and no migration, a permanently unstartable cluster.
 Independent does not mean unrelated. `Membership` is embedded in `Snapshot`,
 which is embedded in `Message`, which is embedded in `MessageBatch`, and it
 is embedded directly in `SnapshotChunk`. Both of those gate on the wire
-version alone, so a `Membership` layout change alters the transport bytes without
-altering the discriminator that is supposed to describe them.
+version alone, so a `Membership` layout change with no `WireVersion` bump
+alters the transport bytes without altering the discriminator that is supposed
+to describe them.
 
 **The rule: bump `WireVersion` whenever any type reachable from
 `MessageBatch` or `SnapshotChunk` changes layout, including the embedded
@@ -1579,7 +1578,7 @@ version on the wire, never a number that only tracks the transport-only
 fields. A compile-time constant assertion in `membership.go` enforces
 `WireVersion >= membershipFormatVersion`, so the `Membership` half of that is
 mechanical rather than remembered. It holds trivially at `1 >= 1` and is kept
-for exactly that future bump.
+for the first bump of either constant.
 
 The converse does not hold: `WireVersion` may move without the persisted
 version moving, because a transport-only change leaves every persisted byte
@@ -1587,8 +1586,8 @@ alone. That asymmetry is why the assertion is `>=` and not `==`.
 
 ### Upgrade strategy
 
-From the first release after v1.0.0 a `WireVersion` bump is crossed by a
-**rolling restart**, one MINOR at a time, by a fixed window and never by
+A `WireVersion` bump is crossed by a
+**rolling restart**, one release at a time, by a fixed window and never by
 negotiation. A build reads its own wire version and the previous one, and
 a shard moves from one to the other through its Raft log:
 
@@ -1614,12 +1613,12 @@ a shard moves from one to the other through its Raft log:
    cannot read the committed version stops the shard rather than apply it,
    so a switched data directory is never run by an older build.
 
-A build whose window holds one version, every build up to and including
-v1.0.0, records no advertisements and never proposes.
+A build whose window holds one version, as this one's does, records no
+advertisements and never proposes.
 
-Pre-release, a LAYOUT change is made in place without moving the number, so
-it does not announce itself as a version mismatch: the procedure wipes each
-node's data directory rather than relying on the gate to catch the skew.
+A layout difference between two unreleased builds does not announce itself as a
+version mismatch, because both stamp the same number: do not mix such builds in
+a cluster or open one's data directory with the other.
 
 See [Compatibility](../compatibility/user.md#upgrade-notes-by-release) for the authoritative
 per-release procedure and the version history.
@@ -1627,9 +1626,8 @@ per-release procedure and the version history.
 ### No reserved padding
 
 The fixed-layout encoding does not include reserved padding bytes for
-future fields. Pre-release, a new field is added by changing the layout in
-place and rebuilding every consumer; after 1.0 it will mean a version bump
-and a decode path for the old layout. Padding would waste space on every
+future fields. A new field means a version bump and a decode path for the old
+layout. Padding would waste space on every
 entry in the hot path: at 100K entries/sec, even 8 bytes of padding equals
 800 KB/sec of wasted I/O and storage.
 
@@ -1665,12 +1663,15 @@ Targets: `make test-proto`, `make bench-proto`, `make ci-fuzz-seeds`,
 |---|---|
 | `encoding_test.go` | the scalar, string, bytes and map primitives, including the `math.MaxInt32` guard |
 | `allocbounds_test.go` | that limits are checked **before** allocation |
-| `amplification_test.go` | `TestDecodeMemoryAmplification` builds the densest frames the format admits and fails if any exceeds `MaxDecodeMemoryFactor`. The measured worst case is 5.2x; the bound has already been exceeded once at 9.8x by a decoder that clamped its map size hint. |
+| `amplification_test.go` | `TestDecodeMemoryAmplification` builds the densest frames the format admits and fails if any exceeds `MaxDecodeMemoryFactor`. The measured worst case is 5.2x; a decoder that clamps its map size hint can exceed the bound. |
 | `partial_decode_test.go` | truncated buffers at every field boundary |
 | `session_owner_layout_test.go` | the 68-byte `Entry` header offsets, `OwnerID` included |
 | `hardening_regression_test.go` | the hardening findings, kept as regressions |
 | `pool_test.go` | `GetEntrySlice` / `PutEntrySlice` reuse |
 | `constants_test.go` | the exported limits and the name/value helpers |
+| `golden_test.go` | the encoded bytes of each layout against `testdata/golden/` |
+| `wire_layout_test.go` | the transport layout fingerprint and the `WireVersion` it was recorded at |
+| `wireversion_test.go`, `wirewindow_test.go` | both version namespaces, their accepted sets and the window rules |
 
 **Fuzz** (build tag `quicraft_fuzz`). Thirteen targets:
 
@@ -1711,7 +1712,7 @@ transport-level counters that count them are in
 ## Cross-references
 
 - [Architecture Overview](../multi-group-host/architecture.md) -- system overview and data flow
-- [Compatibility](../compatibility/architecture.md) -- the version-pinning policy and per-release upgrade procedure
+- [Compatibility](../compatibility/architecture.md) -- the format versioning rule and per-release upgrade procedure
 - [WAL Persistence](../log-storage/engineering.md) -- how serialized entries are stored
 - [Engine Pipeline](../raft-consensus/engineering.md) -- Update flow between workers
 - [Transport](../quic-transport/engineering.md) -- how MessageBatch frames are sent via QUIC

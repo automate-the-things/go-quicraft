@@ -43,11 +43,12 @@ var (
 // Sentinel errors specific to the crypto package.
 var (
 	// ErrBarrierAlreadyInit is returned when Initialize is called on a
-	// barrier that has already been initialized.
+	// barrier that has already been initialized, whether it is sealed or
+	// unsealed.
 	ErrBarrierAlreadyInit = errors.New("quicraft/seal: barrier already initialized")
 
-	// ErrBarrierUnsealed is returned when Initialize or Unseal is called
-	// on a barrier that is already unsealed.
+	// ErrBarrierUnsealed is returned when Unseal or Reset is called on a
+	// barrier that is already unsealed.
 	ErrBarrierUnsealed = errors.New("quicraft/seal: barrier already unsealed")
 
 	// ErrInvalidSealedKey is returned when a SealedRootKey argument is
@@ -175,7 +176,9 @@ var (
 	// ErrSealedStateUnauthenticated is returned by Unseal when the persisted
 	// SealedRootKey's metadata does not authenticate under the root key: either
 	// the StateMAC does not match the metadata, or the blob carries no StateMAC
-	// at all. The remedy for a blob with no StateMAC is to wipe and reseal.
+	// at all. A wrong DeploymentID gives the same error. Check it first, then
+	// restore the genuine sealed state; wipe and reseal only a blob in a format
+	// this build does not read.
 	//
 	// Only the root-key CIPHERTEXT is covered by the wrapping AEAD; Epoch,
 	// KnownEpochs, Salt, HKDFVersion, Algorithm and Strategy sit beside it in
@@ -189,8 +192,10 @@ var (
 	// Epoch is below BarrierConfig.MinEpoch. Authentication cannot detect the
 	// REPLAY of an older, genuinely authenticated blob; only a floor the
 	// embedder derives from data the attacker would have to roll back in the
-	// same step can. Resurrecting a retired epoch re-runs a spent DEK under a
-	// fresh invocation counter and an empty nonce tracker.
+	// same step can. After a replayed blob, Unseal (default counter, with a
+	// StatePersister) rotates to the next epoch, whose DEK is re-derived from
+	// the same root key and salt: a key already used, counted again from zero
+	// with an empty nonce tracker.
 	ErrSealedEpochRollback = errors.New("quicraft/seal: sealed root key epoch is below the configured rollback floor")
 
 	// ErrInvocationBudgetUnknown is logged (not returned) when a restart cannot

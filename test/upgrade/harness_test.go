@@ -12,17 +12,24 @@ package upgrade
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,8 +59,11 @@ const (
 	// writes and a lagging replica must catch up from a snapshot.
 	snapshotEntries = 200
 	rttMillisecond  = 20
-	writers         = 4
-	readers         = 2
+	// isolationWait is how long an isolated replica runs before its
+	// transport boundary is checked: several election timeouts of 50 ticks.
+	isolationWait = 5 * time.Second
+	writers       = 4
+	readers       = 2
 )
 
 // The environment build.sh prints; `make test-upgrade` passes it.
@@ -113,6 +123,9 @@ type nodeSpec struct {
 	Encrypted       bool
 	SealedKeyFile   string
 	Passphrase      string
+	// Isolated starts the host without a transport: the replica neither
+	// sends to nor hears from a peer (the isolated spec).
+	Isolated bool `json:",omitempty"`
 }
 
 // snapStatus is the node's GET /snap answer.
@@ -124,6 +137,14 @@ type snapStatus struct {
 	Applied      uint64
 }
 
+// termStatus is a replica's GET /term answer: its view of the shard's
+// leader and term.
+type termStatus struct {
+	Leader uint64
+	Term   uint64
+	Valid  bool
+}
+
 // replica is one replica; start runs it again, on either build, with the
 // same spec.
 type replica struct {
@@ -131,6 +152,13 @@ type replica struct {
 	spec     nodeSpec
 	specPath string
 	logPath  string
+	// isolatedSpecPath is spec with Isolated set: started on it, the
+	// replica serves only what it recovered from its directories, and
+	// nothing it does reaches a peer.
+	isolatedSpecPath string
+	// logStart is the replica log's size when the current process started;
+	// its checkpoints are read from there.
+	logStart int64
 	proc     *proc
 	build    build // the build of the current (or last) process
 }
@@ -302,12 +330,17 @@ func newHarness(t *testing.T, encrypted bool) *harness {
 			specPath: filepath.Join(dir, fmt.Sprintf("replica-%d.json", i+1)),
 			logPath:  filepath.Join(dir, fmt.Sprintf("replica-%d.log", i+1)),
 		}
-		b, err := json.Marshal(r.spec)
-		if err != nil {
-			t.Fatalf("encode spec: %v", err)
-		}
-		if err := os.WriteFile(r.specPath, b, 0o600); err != nil {
-			t.Fatalf("write spec: %v", err)
+		r.isolatedSpecPath = strings.TrimSuffix(r.specPath, ".json") + "-isolated.json"
+		isolated := r.spec
+		isolated.Isolated = true
+		for path, sp := range map[string]nodeSpec{r.specPath: r.spec, r.isolatedSpecPath: isolated} {
+			b, err := json.Marshal(sp)
+			if err != nil {
+				t.Fatalf("encode spec: %v", err)
+			}
+			if err := os.WriteFile(path, b, 0o600); err != nil {
+				t.Fatalf("write spec: %v", err)
+			}
 		}
 		h.reps[i] = r
 	}
@@ -368,19 +401,460 @@ func probeIdentity(t *testing.T, files testpki.Files) string {
 // start runs replica r on build b; the caller waits for it to serve.
 func (h *harness) start(r *replica, b build) {
 	h.t.Helper()
+	h.startSpec(r, b, r.specPath, "", "")
+}
+
+// startIsolated starts r on build b on its isolated spec: its host has no
+// transport, so it neither sends to nor hears from a peer.
+func (h *harness) startIsolated(r *replica, b build) {
+	h.t.Helper()
+	h.startSpec(r, b, r.isolatedSpecPath, ", isolated from its peers", "")
+}
+
+// startIsolatedHeld starts r on build b on its isolated spec, held at
+// checkpoint hold: the process blocks there until the harness kills it
+// (killAtCheckpoint).
+func (h *harness) startIsolatedHeld(r *replica, b build, hold string) {
+	h.t.Helper()
+	h.startSpec(r, b, r.isolatedSpecPath, ", isolated from its peers, held at checkpoint "+hold, hold)
+}
+
+// startSpec starts r's node program of build b, handing it the spec at
+// specPath on stdin; a non-empty hold names the checkpoint the process
+// blocks at (holdEnv).
+func (h *harness) startSpec(r *replica, b build, specPath, how, hold string) {
+	h.t.Helper()
 	logFile, err := os.OpenFile(r.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		h.t.Fatalf("open replica log: %v", err)
 	}
-	fmt.Fprintf(logFile, "=== harness: start on the %s build (%s)\n", b.name, b.ref)
-	cmd := exec.CommandContext(h.t.Context(), b.bin, r.specPath)
+	st, err := logFile.Stat()
+	if err != nil {
+		logFile.Close()
+		h.t.Fatalf("stat replica log: %v", err)
+	}
+	spec, err := os.ReadFile(specPath)
+	if err != nil {
+		logFile.Close()
+		h.t.Fatalf("read replica spec: %v", err)
+	}
+	fmt.Fprintf(logFile, "=== harness: start on the %s build (%s)%s\n", b.name, b.ref, how)
+	cmd := exec.CommandContext(h.t.Context(), b.bin)
+	cmd.Stdin = bytes.NewReader(spec)
+	cmd.Env = append(os.Environ(), holdEnv+"="+hold)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	p, err := startProc(cmd, logFile)
 	if err != nil {
 		logFile.Close()
 		h.t.Fatalf("start replica %d: %v", r.id+1, err)
 	}
-	r.proc, r.build = p, b
+	r.proc, r.build, r.logStart = p, b, st.Size()
+}
+
+// holdEnv is the node program's variable naming the checkpoint at which it
+// blocks until killed (test/upgrade/node).
+const holdEnv = "UPGRADE_NODE_HOLD"
+
+// waitLog waits until r's current process logs line.
+func (h *harness) waitLog(r *replica, line, what string) {
+	h.t.Helper()
+	want := []byte(line)
+	deadline := time.Now().Add(serveWait)
+	for {
+		if b, err := os.ReadFile(r.logPath); err == nil && int64(len(b)) >= r.logStart &&
+			bytes.Contains(b[r.logStart:], want) {
+			return
+		}
+		select {
+		case <-r.proc.exited:
+			h.fatalf("replica %d (%s build) exited before %s: %v", r.id+1, r.build.name, what, r.proc.err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			h.fatalf("replica %d (%s build) reached no %s within %v", r.id+1, r.build.name, what, serveWait)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// killAtCheckpoint SIGKILLs r, started held at checkpoint name
+// (startIsolatedHeld), once it reports that it holds there, and requires
+// that the SIGKILL is what ended it and that it logged no later checkpoint:
+// the kill lands at that step, not after it (#1537).
+func (h *harness) killAtCheckpoint(r *replica, name string) {
+	h.t.Helper()
+	h.waitLog(r, "upgrade node: holding at "+name+" until killed\n", "the hold at checkpoint "+name)
+	// Held there, its shard keeps running: after several of its election
+	// timeouts it must own no UDP socket, as the restart after it must
+	// (assertIsolated), or a campaign of this process could reach a peer
+	// (#1537).
+	time.Sleep(isolationWait)
+	h.assertNoUDPSockets(r, "held at checkpoint "+name)
+	h.kill(r)
+	var ee *exec.ExitError
+	if !errors.As(r.proc.err, &ee) {
+		h.fatalf("replica %d (%s build) killed at checkpoint %s: exit %v, want SIGKILL", r.id+1, r.build.name, name, r.proc.err)
+	}
+	if ws, ok := ee.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
+		h.fatalf("replica %d (%s build) killed at checkpoint %s: %v, want SIGKILL", r.id+1, r.build.name, name, r.proc.err)
+	}
+	b, err := os.ReadFile(r.logPath)
+	if err != nil || int64(len(b)) < r.logStart {
+		h.fatalf("read replica %d's log: %v", r.id+1, err)
+	}
+	if err := checkpointKillLog(b[r.logStart:], name); err != nil {
+		h.fatalf("replica %d (%s build) killed at checkpoint %s: %v", r.id+1, r.build.name, name, err)
+	}
+}
+
+// checkpointKillLog checks the log of a replica killed while held at
+// checkpoint name: it reached the checkpoint and its hold, and logged neither
+// passage beyond the hold nor a later checkpoint before the SIGKILL (#1537).
+func checkpointKillLog(log []byte, name string) error {
+	mark := []byte("upgrade node: checkpoint " + name + "\n")
+	i := bytes.Index(log, mark)
+	if i < 0 {
+		return fmt.Errorf("no checkpoint %s in the log", name)
+	}
+	rest := log[i+len(mark):]
+	hold := []byte("upgrade node: holding at " + name + " until killed\n")
+	j := bytes.Index(rest, hold)
+	if j < 0 {
+		return fmt.Errorf("no hold at checkpoint %s after it in the log", name)
+	}
+	if bytes.Contains(rest[j+len(hold):], []byte("upgrade node: past checkpoint ")) {
+		return fmt.Errorf("the hold at %s returned before the SIGKILL: the log has passage beyond it", name)
+	}
+	if bytes.Contains(rest, []byte("upgrade node: checkpoint ")) {
+		return fmt.Errorf("a later checkpoint was logged after %s before the SIGKILL", name)
+	}
+	return nil
+}
+
+// TestCheckpointKillLog: a log held at the checkpoint passes; one with the
+// past-checkpoint line after the hold, a later checkpoint, or no hold fails.
+func TestCheckpointKillLog(t *testing.T) {
+	const (
+		cp   = "upgrade node: checkpoint shard-started\n"
+		hold = "upgrade node: holding at shard-started until killed\n"
+		past = "upgrade node: past checkpoint shard-started\n"
+	)
+	for _, tc := range []struct {
+		name, log string
+		pass      bool
+	}{
+		{"held", "upgrade node: checkpoint host-open\n" + cp + "noise\n" + hold, true},
+		{"past the hold", cp + hold + past, false},
+		{"past the hold, then more", cp + hold + past + "upgrade node: serving\n", false},
+		{"later checkpoint", cp + hold + "upgrade node: checkpoint later\n", false},
+		{"no hold", cp, false},
+		{"no checkpoint", hold, false},
+	} {
+		err := checkpointKillLog([]byte(tc.log), "shard-started")
+		if (err == nil) != tc.pass {
+			t.Errorf("%s: checkpointKillLog = %v, want pass %v", tc.name, err, tc.pass)
+		}
+	}
+}
+
+// local reads k from r's own state machine (GET /local), with no leader.
+func (h *harness) local(r *replica, k string) (string, bool, error) {
+	code, b, err := h.do(http.MethodGet, r, "/local", url.Values{"k": {k}})
+	if err != nil {
+		return "", false, err
+	}
+	switch code {
+	case http.StatusOK:
+		return string(b), true, nil
+	case http.StatusNotFound:
+		return "", false, nil
+	default:
+		return "", false, fmt.Errorf("local read of %s on replica %d: %d: %s", k, r.id+1, code, strings.TrimSpace(string(b)))
+	}
+}
+
+// waitLocal waits until r's own state machine holds k=v. On an isolated
+// replica that is a write it recovered from its own directories.
+func (h *harness) waitLocal(r *replica, k, v, what string) {
+	h.t.Helper()
+	deadline := time.Now().Add(serveWait)
+	var (
+		got   string
+		found bool
+		err   error
+	)
+	for {
+		select {
+		case <-r.proc.exited:
+			h.fatalf("%s: replica %d (%s build) exited: %v", what, r.id+1, r.build.name, r.proc.err)
+		default:
+		}
+		got, found, err = h.local(r, k)
+		if err == nil && found && got == v {
+			return
+		}
+		if time.Now().After(deadline) {
+			h.fatalf("%s: replica %d (%s build) holds (%q, found=%v, err=%v) for %s after %v, want %q recovered from its own directories",
+				what, r.id+1, r.build.name, got, found, err, k, serveWait, v)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// holdRaftAddr binds r's raft address (QUIC, UDP) in the harness while r
+// runs isolated, so the transport boundary r would listen on is the
+// harness's: a peer's packet for r lands here, never in r, and the bind fails
+// if anything, r included, already holds the address.
+func (h *harness) holdRaftAddr(r *replica, what string) net.PacketConn {
+	h.t.Helper()
+	pc, err := (&net.ListenConfig{}).ListenPacket(h.t.Context(), "udp", r.spec.RaftAddr)
+	if err != nil {
+		h.fatalf("%s: bind replica %d's raft address %s before its isolated start: %v", what, r.id+1, r.spec.RaftAddr, err)
+	}
+	// A fatal error before assertIsolated runs must not leave the address
+	// bound until the process exits; closing it twice is harmless.
+	h.t.Cleanup(func() { _ = pc.Close() })
+	return pc
+}
+
+// assertIsolated checks, at the transport boundary, that the isolated
+// replica r reached none of its peers and heard from none of them: after
+// isolationWait, several of r's election timeouts, the harness still holds
+// r's raft address (held, from holdRaftAddr), so nothing r runs listens
+// there, and r's process owns no UDP socket at all, so it has no QUIC
+// endpoint to send or receive on (#1537). Those two checks are what covers a
+// campaign of r: with no socket and its address held, no vote request of r
+// leaves its process. A peer's term is not asserted unchanged: the two
+// connected peers may elect between themselves while r runs isolated, which
+// moves their term without r reaching either. What is asserted is the one
+// campaign the harness can attribute to r: no peer names r as its leader,
+// which it could only do had r's campaign reached it. terms (peerTerms, taken
+// before r's isolated start) is reported beside it. It also checks that r
+// does not hold k, which the peers committed while r was stopped. It closes
+// held.
+func (h *harness) assertIsolated(r *replica, k string, held net.PacketConn, terms map[int]uint64, what string) {
+	h.t.Helper()
+	defer held.Close()
+	time.Sleep(isolationWait)
+	select {
+	case <-r.proc.exited:
+		h.fatalf("%s: isolated replica %d exited: %v", what, r.id+1, r.proc.err)
+	default:
+	}
+	if got := held.LocalAddr().String(); got != r.spec.RaftAddr {
+		h.fatalf("%s: the harness holds %s, not replica %d's raft address %s", what, got, r.id+1, r.spec.RaftAddr)
+	}
+	h.assertNoUDPSockets(r, what)
+	for _, p := range h.reps {
+		if p == r {
+			continue
+		}
+		was, ok := terms[p.id]
+		if !ok {
+			h.fatalf("%s: no term of replica %d recorded before replica %d's isolated start", what, p.id+1, r.id+1)
+		}
+		now, err := h.status(p)
+		if err != nil {
+			h.fatalf("%s: term of replica %d: %v", what, p.id+1, err)
+		}
+		if now.Valid && now.Leader == r.spec.ReplicaID {
+			h.fatalf("%s: the isolated replica reached a peer: replica %d names replica %d as its leader at term %d (term %d before the isolated start)", what, p.id+1, r.id+1, now.Term, was)
+		}
+	}
+	got, found, err := h.local(r, k)
+	if err != nil {
+		h.fatalf("%s: local read of %s on isolated replica %d: %v", what, k, r.id+1, err)
+	}
+	if found {
+		h.fatalf("%s: isolated replica %d holds %s=%q, written while it was stopped: a peer reached it", what, r.id+1, k, got)
+	}
+}
+
+// assertNoUDPSockets checks that r's running process owns no UDP socket, so
+// it has no QUIC endpoint to send or receive on, once the detector passes
+// its positive control (#1537).
+func (h *harness) assertNoUDPSockets(r *replica, what string) {
+	h.t.Helper()
+	select {
+	case <-r.proc.exited:
+		h.fatalf("%s: isolated replica %d exited: %v", what, r.id+1, r.proc.err)
+	default:
+	}
+	if err := udpDetectorControl(h.t.Context()); err != nil {
+		h.fatalf("%s: the UDP socket detector fails its positive control: %v", what, err)
+	}
+	socks, err := udpSockets(h.t.Context(), r.proc.cmd.Process.Pid)
+	if err != nil {
+		h.fatalf("%s: list isolated replica %d's UDP sockets: %v", what, r.id+1, err)
+	}
+	if len(socks) > 0 {
+		h.fatalf("%s: isolated replica %d owns UDP sockets %v: it has a transport endpoint a peer could reach", what, r.id+1, socks)
+	}
+}
+
+// udpSockets returns the local addresses of the UDP sockets process pid
+// holds open. On Linux they are as /proc/net/udp{,6} prints them: its socket
+// descriptors in /proc/<pid>/fd matched by inode against the host's UDP
+// socket tables. Elsewhere (macOS, the BSDs: the release gate on a
+// developer's host) lsof lists them (lsofUDPSockets).
+func udpSockets(ctx context.Context, pid int) ([]string, error) {
+	if runtime.GOOS != "linux" {
+		return lsofUDPSockets(ctx, pid)
+	}
+	fdDir := fmt.Sprintf("/proc/%d/fd", pid)
+	fds, err := os.ReadDir(fdDir)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(fds))
+	for _, fd := range fds {
+		names = append(names, fd.Name())
+	}
+	inodes, err := socketInodes(fdDir, names, os.Readlink)
+	if err != nil {
+		return nil, err
+	}
+	var socks []string
+	for _, table := range []string{"/proc/net/udp", "/proc/net/udp6"} {
+		raw, err := os.ReadFile(table)
+		if err != nil {
+			return nil, err
+		}
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		for _, line := range lines[1:] {
+			// sl local_address rem_address st tx_queue:rx_queue tr:tm->when
+			// retrnsmt uid timeout inode ...
+			f := strings.Fields(line)
+			if len(f) > 9 && inodes[f[9]] {
+				socks = append(socks, f[1])
+			}
+		}
+	}
+	return socks, nil
+}
+
+// lsofUDPSockets is udpSockets off Linux: lsof lists process pid's UDP
+// sockets (-a -p pid -i UDP), numeric (-n -P), one name field each (-F n),
+// whose local address is the part before any "->". lsof exits 1 with no
+// output when the process has none; any other failure is returned, so the
+// isolation check fails rather than passing on sockets it could not see.
+func lsofUDPSockets(ctx context.Context, pid int) ([]string, error) {
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, "lsof", "-n", "-P", "-a", "-p", strconv.Itoa(pid), "-i", "UDP", "-F", "n")
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ExitCode() == 1 && stdout.Len() == 0 && stderr.Len() == 0 {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lsof -p %d: %w: %s", pid, err, strings.TrimSpace(stderr.String()))
+	}
+	var socks []string
+	for line := range strings.Lines(stdout.String()) {
+		if name, ok := strings.CutPrefix(strings.TrimSpace(line), "n"); ok {
+			local, _, _ := strings.Cut(name, "->")
+			socks = append(socks, local)
+		}
+	}
+	return socks, nil
+}
+
+// udpDetectorControl is udpSockets's positive control: a UDP socket this
+// process opens must be reported for this process, and gone once closed, so
+// a detector that finds nothing (wrong /proc table, wrong inode column, an
+// empty fd list) cannot pass the isolation check (#1537).
+func udpDetectorControl(ctx context.Context) error {
+	conn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("open the control socket: %w", err)
+	}
+	addr := conn.LocalAddr().(*net.UDPAddr)
+	// /proc/net/udp's local_address column: hex IPv4 in host order, hex port;
+	// off Linux, lsof's numeric address:port.
+	want := fmt.Sprintf("0100007F:%04X", addr.Port)
+	if runtime.GOOS != "linux" {
+		want = addr.String()
+	}
+	has := func() (bool, error) {
+		socks, err := udpSockets(ctx, os.Getpid())
+		if err != nil {
+			return false, err
+		}
+		return slices.Contains(socks, want), nil
+	}
+	seen, err := has()
+	if cerr := conn.Close(); cerr != nil && err == nil {
+		err = fmt.Errorf("close the control socket: %w", cerr)
+	}
+	if err != nil {
+		return err
+	}
+	if !seen {
+		return fmt.Errorf("the detector does not report the control socket %s (%s) this process holds", addr, want)
+	}
+	if seen, err = has(); err != nil {
+		return err
+	}
+	if seen {
+		return fmt.Errorf("the detector still reports the control socket %s (%s) after it was closed", addr, want)
+	}
+	return nil
+}
+
+// TestUDPDetectorControl: the detector sees a UDP socket this process opens
+// and stops seeing it once closed.
+func TestUDPDetectorControl(t *testing.T) {
+	if err := udpDetectorControl(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// socketInodes returns the inodes of the sockets among the descriptors
+// names in fdDir, read with readlink. A descriptor closed since the listing
+// (fs.ErrNotExist) is skipped; any other error is returned, so the isolation
+// check fails rather than passing on a socket it could not see (#1537).
+func socketInodes(fdDir string, names []string, readlink func(string) (string, error)) (map[string]bool, error) {
+	inodes := make(map[string]bool)
+	for _, name := range names {
+		link, err := readlink(filepath.Join(fdDir, name))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // closed since the listing
+		}
+		if err != nil {
+			return nil, err
+		}
+		if ino, ok := strings.CutPrefix(link, "socket:["); ok {
+			inodes[strings.TrimSuffix(ino, "]")] = true
+		}
+	}
+	return inodes, nil
+}
+
+// TestSocketInodesFailsOnReadlinkError: only a descriptor closed since the
+// listing is skipped; any other readlink error fails the isolation check
+// instead of hiding a socket from it (#1537).
+func TestSocketInodesFailsOnReadlinkError(t *testing.T) {
+	links := map[string]string{"3": "socket:[42]", "4": "/dev/null"}
+	errs := map[string]error{"5": fs.ErrNotExist, "6": &fs.PathError{Op: "readlink", Path: "6", Err: syscall.ENOENT}}
+	readlink := func(p string) (string, error) {
+		n := filepath.Base(p)
+		if err, ok := errs[n]; ok {
+			return "", err
+		}
+		return links[n], nil
+	}
+	got, err := socketInodes("/proc/1/fd", []string{"3", "4", "5", "6"}, readlink)
+	if err != nil {
+		t.Fatalf("socketInodes skipping closed descriptors: %v", err)
+	}
+	if len(got) != 1 || !got["42"] {
+		t.Fatalf("socketInodes = %v, want only inode 42", got)
+	}
+	errs["7"] = &fs.PathError{Op: "readlink", Path: "7", Err: syscall.EACCES}
+	if _, err := socketInodes("/proc/1/fd", []string{"3", "7"}, readlink); !errors.Is(err, syscall.EACCES) {
+		t.Fatalf("socketInodes on a permission error: %v, want EACCES", err)
+	}
 }
 
 // kill SIGKILLs replica r and waits for it to be gone.
@@ -475,6 +949,48 @@ func (h *harness) snap(r *replica) (snapStatus, error) {
 		return s, fmt.Errorf("snap on replica %d: %d: %s", r.id+1, code, strings.TrimSpace(string(b)))
 	}
 	return s, json.Unmarshal(b, &s)
+}
+
+// term asks replica r for its view of the shard's term.
+func (h *harness) term(r *replica) (uint64, error) {
+	s, err := h.status(r)
+	return s.Term, err
+}
+
+// status asks replica r for its view of the shard's leader and term.
+func (h *harness) status(r *replica) (termStatus, error) {
+	var s termStatus
+	code, b, err := h.do(http.MethodGet, r, "/term", nil)
+	if err != nil {
+		return s, err
+	}
+	if code != http.StatusOK {
+		return s, fmt.Errorf("term on replica %d: %d: %s", r.id+1, code, strings.TrimSpace(string(b)))
+	}
+	if err := json.Unmarshal(b, &s); err != nil {
+		return termStatus{}, err
+	}
+	return s, nil
+}
+
+// peerTerms records the term of every replica but r, by replica id, before
+// r's isolated start; assertIsolated reports it beside a peer that names r
+// as its leader. A peer term that moves alone proves nothing about r: the
+// connected peers may elect between themselves.
+func (h *harness) peerTerms(r *replica, what string) map[int]uint64 {
+	h.t.Helper()
+	terms := make(map[int]uint64, len(h.reps)-1)
+	for _, p := range h.reps {
+		if p == r {
+			continue
+		}
+		t, err := h.term(p)
+		if err != nil {
+			h.fatalf("%s: term of replica %d: %v", what, p.id+1, err)
+		}
+		terms[p.id] = t
+	}
+	return terms
 }
 
 // waitSnap waits until replica r's snapshot record satisfies ok.
@@ -614,9 +1130,9 @@ func (h *harness) reader(n int) {
 
 // readAfterStep commits a fresh write through replica r and requires a
 // linearizable read of it on every replica to return it.
-func (h *harness) readAfterStep(r *replica, step string) {
+func (h *harness) readAfterStep(r *replica, step string) (k, v string) {
 	h.t.Helper()
-	k, v := fmt.Sprintf("step-%d", h.seq.Add(1)), strings.ReplaceAll(step, " ", "_")
+	k, v = fmt.Sprintf("step-%d", h.seq.Add(1)), strings.ReplaceAll(step, " ", "_")
 	deadline := time.Now().Add(serveWait)
 	for {
 		err := h.put(r, k, v)
@@ -650,6 +1166,7 @@ func (h *harness) readAfterStep(r *replica, step string) {
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
+	return k, v
 }
 
 func isDone(p *proc) bool {

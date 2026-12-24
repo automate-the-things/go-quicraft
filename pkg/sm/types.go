@@ -22,7 +22,9 @@ package sm
 // Reserved Result.Value constants used internally by the RSM layer to
 // signal session-related conditions back through the apply pipeline.
 // These values occupy the high end of the uint64 range (alongside the
-// session series ID sentinels) and must not be used by application code.
+// session series ID sentinels). Application code must not return
+// ResultSessionExpired. A state machine returns ResultInvalidCommand for an
+// entry it cannot decode, and only then.
 const (
 	// ResultSessionExpired is the reserved Result.Value set by the RSM
 	// when a session-managed entry references an unregistered clientID.
@@ -44,6 +46,12 @@ const (
 // Result is returned from state machine Update operations. The Value field
 // is an application-defined result code. The Data field carries optional
 // result data that is returned to the caller through RequestState.Result().
+//
+// For an entry proposed under a client session, the result is cached in the
+// session table until the client acknowledges it, and the cache goes into
+// every snapshot. Keep its Data at or below 64 MiB, the limit the snapshot
+// reader enforces: while a cached Data is longer, every snapshot of the shard
+// fails, until the client acknowledges that result or its session ends.
 type Result struct {
 	Value uint64
 	Data  []byte

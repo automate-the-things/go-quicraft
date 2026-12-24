@@ -2,9 +2,9 @@
 
 > **Status: PROPOSED** · Scope: go-quicraft's part of the P2P control plane:
 > the proposed `fault-model` and `formal-model` rows, built on the shipped
-> `compatibility` and `membership-changes` rows · Last verified: 2026-12-04
+> `compatibility` and `membership-changes` rows · Last verified: 2026-12-23
 > This page is design only. No SPEC.md row exists for `fault-model` or
-> `formal-model` yet; the rows are added in a separate change.
+> `formal-model` yet.
 
 The P2P control plane runs go-qrdb cells whose operators are assumed hostile
 to availability: an operator may stop a node, wipe it, restore an old copy of
@@ -75,36 +75,36 @@ so rather than inventing them.
 | Side | Row | What crosses the seam |
 |---|---|---|
 | Provider (go-quicraft) | `fault-model` | the fault table; a typed refusal when a replica detects that its data directory was rolled back; the detection state in the value `Host.HealthCheck()` returns |
-| Embedder (go-qrdb) | to be named in Pass 2 | the refusal and health state, re-exported under go-qrdb's SDK; what a cell does with a rolled-back node (repair from peers or wipe and rejoin) |
-| Re-export (go-quicbaas) | to be named in Pass 2 | the same, re-exported |
-| Consumer (go-trusted-platform) | to be named in Pass 2 | the stated fault model, quoted as a product guarantee; the operator signal for a rolled-back node |
+| Embedder (go-qrdb) | not named yet | the refusal and health state, re-exported under go-qrdb's SDK; what a cell does with a rolled-back node (repair from peers or wipe and rejoin) |
+| Re-export (go-quicbaas) | not named yet | the same, re-exported |
+| Consumer (go-trusted-platform) | not named yet | the stated fault model, quoted as a product guarantee; the operator signal for a rolled-back node |
 
 ### `formal-model` (new)
 
 | Side | Row | What crosses the seam |
 |---|---|---|
 | Provider (go-quicraft) | `formal-model` | the model, the properties it states, and the check that runs it; no runtime surface |
-| Embedder (go-qrdb) | to be named in Pass 2 | the properties go-qrdb relies on when it forms a cell and changes its members (one change at a time, each change named by the configuration index it follows) |
-| Re-export (go-quicbaas) | to be named in Pass 2 | none expected beyond citing the provider row; to be confirmed in Pass 2 |
-| Consumer (go-trusted-platform) | to be named in Pass 2 | the properties, quoted as a product guarantee |
+| Embedder (go-qrdb) | not named yet | the properties go-qrdb relies on when it forms a cell and changes its members (one change at a time, each change named by the configuration index it follows) |
+| Re-export (go-quicbaas) | not named yet | none expected beyond citing the provider row; to be confirmed |
+| Consumer (go-trusted-platform) | not named yet | the properties, quoted as a product guarantee |
 
 ### `compatibility` (shipped; change only if rollback detection persists new state)
 
 | Side | Row | What crosses the seam |
 |---|---|---|
 | Provider (go-quicraft) | `compatibility` | unchanged policy: `{current, previous}` wire versions from v1.0.0. If rollback detection adds persisted state, that state gets its own discriminator under this row's rules |
-| Embedder (go-qrdb) | to be named in Pass 2 | the upgrade order for a cell, one node at a time inside the wire window |
-| Re-export (go-quicbaas) | to be named in Pass 2 | the same, re-exported |
-| Consumer (go-trusted-platform) | to be named in Pass 2 | the supported upgrade path |
+| Embedder (go-qrdb) | not named yet | the upgrade order for a cell, one node at a time inside the wire window |
+| Re-export (go-quicbaas) | not named yet | the same, re-exported |
+| Consumer (go-trusted-platform) | not named yet | the supported upgrade path |
 
 ### `membership-changes` (shipped; no change proposed)
 
 | Side | Row | What crosses the seam |
 |---|---|---|
 | Provider (go-quicraft) | `membership-changes` | unchanged: the `RequestAdd*WithIdentity` requests, `RequestRemoveNode`, `*StaleConfigChangeError`, `*ReplicaRetiredError`. A change is proposed only if `formal-model` finds a defect |
-| Embedder (go-qrdb) | to be named in Pass 2 | discovery, quorum checks and the member map handed to `StartShard`, all go-qrdb's |
-| Re-export (go-quicbaas) | to be named in Pass 2 | the same, re-exported |
-| Consumer (go-trusted-platform) | to be named in Pass 2 | adding and removing cell members as a product operation |
+| Embedder (go-qrdb) | not named yet | discovery, quorum checks and the member map handed to `StartShard`, all go-qrdb's |
+| Re-export (go-quicbaas) | not named yet | the same, re-exported |
+| Consumer (go-trusted-platform) | not named yet | adding and removing cell members as a product operation |
 
 ## Rejected alternatives
 
@@ -196,7 +196,7 @@ Every prerequisite is a shipped row of [SPEC.md](../SPEC.md), by its exact name.
 - **No runtime surface for `formal-model`.** It is a design artifact and a
   check, not code an embedder calls.
 - **No SPEC.md change in this page.** The `fault-model` and `formal-model` rows
-  are written in a separate change.
+  do not exist until SPEC.md carries them.
 
 ## Open questions for the owner
 

@@ -150,11 +150,13 @@ func extractIP(addr net.Addr) string {
 // released exactly once, and only once no admission can follow.
 func (t *QUICTransport) acceptLoop(sem chan struct{}, ipTracker *ipConnTracker) {
 	for !t.stopped.Load() {
-		// On a recovered panic, back off before re-entering to avoid a tight
-		// CPU loop and log flood, mirroring sendQueueWorker and
-		// connectionCleanup. A normal iteration (no panic) re-enters
+		// On a recovered panic or an Accept error, back off before
+		// re-entering to avoid a tight CPU loop and log flood, mirroring
+		// sendQueueWorker and connectionCleanup: a listener that failed for
+		// good (closed under a running transport) returns its error at once
+		// on every call. A successful accept and a refused admission re-enter
 		// immediately so accept latency is unaffected.
-		if panicked := t.acceptLoopIteration(sem, ipTracker); panicked && !supervise.AwaitRestart(t.stopC) {
+		if backoff := t.acceptLoopIteration(sem, ipTracker); backoff && !supervise.AwaitRestart(t.stopC) {
 			break
 		}
 	}
@@ -193,11 +195,12 @@ func logRecovered(msg string, recovered any, stack []byte, attrs ...any) {
 // returns control to the outer for-loop, which checks the stopped flag
 // and re-enters the next iteration. This ensures the accept loop is
 // never permanently killed by a panic. It returns true if a panic was
-// recovered so the caller can apply a restart backoff.
-func (t *QUICTransport) acceptLoopIteration(sem chan struct{}, ipTracker *ipConnTracker) (panicked bool) {
+// recovered, or Accept failed while the transport was not stopped, so the
+// caller can apply a restart backoff.
+func (t *QUICTransport) acceptLoopIteration(sem chan struct{}, ipTracker *ipConnTracker) (backoff bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			panicked = true
+			backoff = true
 			logRecovered("panic recovered in acceptLoop, restarting", r, debug.Stack())
 		}
 	}()
@@ -207,9 +210,13 @@ func (t *QUICTransport) acceptLoopIteration(sem chan struct{}, ipTracker *ipConn
 		if t.stopped.Load() {
 			return
 		}
-		// Transient error, log and continue.
+		// The transport is running, but Accept failed. quic-go returns an
+		// error only once the listener is closed (or its context is done),
+		// and then on every call, so this is not known to be transient: log
+		// it and have acceptLoop wait before trying again, so a listener that
+		// failed for good costs one attempt per restart delay, not a spin.
 		supervise.LogContained(func() { slog.Warn("transport accept error", "error", err) })
-		return
+		return true
 	}
 
 	// From here until a handler goroutine takes them over, this goroutine
@@ -371,6 +378,13 @@ func (t *QUICTransport) handleConnection(conn *quic.Conn, activity *inboundConnS
 	// connection, which MaxConnectionsPerIP would otherwise multiply straight
 	// back out.
 	t.acquirePeerMsgBudgetRef(conn)
+
+	// The peer-verification exchange runs here, on this connection's own
+	// goroutine and never on the accept loop, before the stream loop: no
+	// stream reaches handleStream until the peer has passed.
+	if !t.verifyInboundPeer(conn) {
+		return
+	}
 
 	// streamWG tracks the per-connection stream goroutines. The transport-wide
 	// t.wg does not bound them to this connection's lifetime.
@@ -662,12 +676,7 @@ func (t *QUICTransport) recordProtocolViolation(msg string, conn *quic.Conn, err
 	if t.metrics != nil {
 		t.metrics.IncMessagesDropped(0, 0, dropReasonProtocolViolation)
 	}
-	now := time.Now().UnixNano()
-	last := t.lastProtocolViolationLog.Load()
-	if now-last < int64(protocolViolationLogInterval) {
-		return
-	}
-	if !t.lastProtocolViolationLog.CompareAndSwap(last, now) {
+	if !t.protocolViolationLogDue() {
 		return
 	}
 	remote := "<unknown>"
@@ -679,6 +688,18 @@ func (t *QUICTransport) recordProtocolViolation(msg string, conn *quic.Conn, err
 		"error", err,
 		"rate_limit", protocolViolationLogInterval,
 	)
+}
+
+// protocolViolationLogDue reports whether a protocol-violation warning may be
+// logged now, at most one per protocolViolationLogInterval, and takes the
+// turn when it may.
+func (t *QUICTransport) protocolViolationLogDue() bool {
+	now := time.Now().UnixNano()
+	last := t.lastProtocolViolationLog.Load()
+	if now-last < int64(protocolViolationLogInterval) {
+		return false
+	}
+	return t.lastProtocolViolationLog.CompareAndSwap(last, now)
 }
 
 // reportWireVersionRefused hands a frame or batch refused for its version
@@ -704,6 +725,106 @@ func (t *QUICTransport) reportWireVersionRefused(conn *quic.Conn, err error) {
 	cb(remote, err)
 }
 
+// verifyInboundPeer runs the acceptor's side of the peer-verification
+// exchange on conn when a PeerVerifier is set, bounded by DialTimeout and by
+// the connection's life. It reports whether conn may carry streams; a
+// refused peer's connection is closed with QUICErrPeerProof and a redacted
+// reason, and the refusal is reported, OnPeerVerificationFailed included.
+// Without a verifier it reads nothing and returns true.
+func (t *QUICTransport) verifyInboundPeer(conn *quic.Conn) bool {
+	v := t.peerVerifier
+	if v == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(conn.Context(), t.cfg.DialTimeout)
+	defer cancel()
+	if err := verifyPeerInbound(ctx, conn, v, t.cfg.Wire); err != nil {
+		if t.peerProofLost(err) != nil {
+			// The connection went away, or this host is stopping: not
+			// admitted, and not reported as a refused peer.
+			_ = conn.CloseWithError(QUICErrShutdown, "connection ended during peer verification")
+			return false
+		}
+		t.refuseInboundPeer(conn, err)
+		return false
+	}
+	return true
+}
+
+// refuseInboundPeer closes an inbound connection whose proof exchange failed
+// with QUICErrPeerProof and reports the refusal. A CloseMember that closed the
+// connection first, after the exchange judged it and before this close, wins:
+// the call and not the proof ended the connection, so nothing is counted or
+// reported.
+func (t *QUICTransport) refuseInboundPeer(conn *quic.Conn, err error) {
+	_ = conn.CloseWithError(QUICErrPeerProof, closeReasonRedacted)
+	if closedByMemberClose(conn) {
+		return
+	}
+	t.reportPeerRefused(remoteAddrOf(conn), err)
+	// A refused dial reaches OnPeerVerificationFailed with its
+	// connection report (connectionEvent); an inbound one here.
+	deliverEvent(t.peerVerificationEvent(remoteAddrOf(conn), err))
+}
+
+// closedByMemberClose reports whether this end closed conn with
+// QUICErrMemberClosed. A close made first wins, so a later CloseWithError
+// does not change the cause.
+func closedByMemberClose(conn *quic.Conn) bool {
+	var appErr *quic.ApplicationError
+	if !errors.As(context.Cause(conn.Context()), &appErr) {
+		return false
+	}
+	return !appErr.Remote && appErr.ErrorCode == QUICErrMemberClosed
+}
+
+// peerProofLost returns the error of a peer-verification exchange that
+// ended because its connection did (errPeerProofConnLost) or because this
+// host is stopping, or nil when err is the peer's refusal. Such a
+// connection is not admitted, but its peer is not reported as refused.
+func (t *QUICTransport) peerProofLost(err error) error {
+	if errors.Is(err, errPeerProofConnLost) {
+		return err
+	}
+	if cause := context.Cause(t.shutdownCtx); cause != nil {
+		return fmt.Errorf("%w: this host is stopping: %w", errPeerProofConnLost, cause)
+	}
+	return nil
+}
+
+// reportPeerRefused records one peer refused by the peer-verification
+// exchange: it counts it as a protocol violation, logs it at that sampled
+// rate with the full reason (the peer was sent only the redacted phrase),
+// and hands it to Config.OnPeerRefused. The metrics collector and
+// OnPeerRefused run isolated (deliverEvent) and the log line on the
+// contained diagnostics worker (supervise.LogContained), so a panic or
+// runtime.Goexit in any of the three can stop neither the refusal nor the
+// events and the cooldown its caller settles after it.
+func (t *QUICTransport) reportPeerRefused(remote string, err error) {
+	t.peerRefusals.Add(1)
+	if m := t.metrics; m != nil {
+		deliverEvent(func() { m.IncMessagesDropped(0, 0, dropReasonProtocolViolation) })
+	}
+	if t.protocolViolationLogDue() {
+		supervise.LogContained(func() {
+			slog.Warn("transport: peer refused by peer verification",
+				"remote", remote,
+				"error", err,
+				"rate_limit", protocolViolationLogInterval,
+			)
+		})
+	}
+	if cb := t.cfg.OnPeerRefused; cb != nil {
+		deliverEvent(func() { cb(remote, err) })
+	}
+}
+
+// PeerRefusals returns how many peers the peer-verification exchange has
+// refused, in both directions, since the transport was built.
+func (t *QUICTransport) PeerRefusals() uint64 {
+	return t.peerRefusals.Load()
+}
+
 // isProtocolViolation reports whether err indicates a peer that is speaking a
 // protocol this node cannot accept, as opposed to a transient transport error.
 func isProtocolViolation(err error) bool {
@@ -713,6 +834,7 @@ func isProtocolViolation(err error) bool {
 		errors.Is(err, ErrFrameTooLarge),
 		errors.Is(err, ErrBufferTooSmall),
 		errors.Is(err, ErrPeerIdentityMismatch),
+		errors.Is(err, ErrPeerVerification),
 		errors.Is(err, ErrDecompressedSizeLimitExceeded),
 		errors.Is(err, ErrDecompressionMismatch),
 		errors.Is(err, ErrUnknownFrameFlags):
@@ -1234,14 +1356,14 @@ func (t *QUICTransport) processSnapshotHeader(inboundConn *quic.Conn, r io.Reade
 
 	var hdrBuf [SnapshotHeaderSize]byte
 	if _, err := io.ReadFull(r, hdrBuf[:]); err != nil {
-		t.snapshotRecv.rejectSnapshotStream(snapshotRejectIO, "header read failed", nil, err)
+		t.snapshotRecv.rejectSnapshotStream(readFailureReason(t.stopC), "header read failed", nil, err)
 		return
 	}
 	// Discard any remaining (forward-compat) header bytes without allocating
 	// the declared size: io.Discard copies through a small internal buffer.
 	if headerLen > SnapshotHeaderSize {
 		if _, err := io.CopyN(io.Discard, r, int64(headerLen-SnapshotHeaderSize)); err != nil {
-			t.snapshotRecv.rejectSnapshotStream(snapshotRejectIO, "forward-compat header discard failed", nil, err)
+			t.snapshotRecv.rejectSnapshotStream(readFailureReason(t.stopC), "forward-compat header discard failed", nil, err)
 			return
 		}
 	}

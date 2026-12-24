@@ -65,11 +65,6 @@ func encodeKVPut(key, value string) []byte {
 	return buf
 }
 
-// encodeKVGet encodes a get query key for kvStateMachine.Lookup.
-func encodeKVGet(key string) []byte {
-	return []byte(key)
-}
-
 // ---------------------------------------------------------------------------
 // Apply-Order Violations
 // ---------------------------------------------------------------------------
@@ -496,21 +491,6 @@ func kvCreateFunc() (sm.CreateFunc, *smTracker) {
 	return createFn, tracker
 }
 
-// counterCreateFunc returns a sm.CreateFunc that produces counterStateMachine instances.
-func counterCreateFunc() (sm.CreateFunc, *counterTracker) {
-	tracker := &counterTracker{
-		machines: make(map[smKey]*counterStateMachine),
-	}
-	createFn := func(shardID, replicaID uint64) interface{} {
-		machine := &counterStateMachine{}
-		tracker.mu.Lock()
-		tracker.machines[smKey{shardID, replicaID}] = machine
-		tracker.mu.Unlock()
-		return machine
-	}
-	return createFn, tracker
-}
-
 // smKey identifies a state machine by shard and replica.
 type smKey struct {
 	shardID   uint64
@@ -524,18 +504,6 @@ type smTracker struct {
 }
 
 func (t *smTracker) Get(shardID, replicaID uint64) *kvStateMachine {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.machines[smKey{shardID, replicaID}]
-}
-
-// counterTracker tracks counterStateMachine instances.
-type counterTracker struct {
-	mu       sync.Mutex
-	machines map[smKey]*counterStateMachine
-}
-
-func (t *counterTracker) Get(shardID, replicaID uint64) *counterStateMachine {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.machines[smKey{shardID, replicaID}]
@@ -561,28 +529,6 @@ func waitForLeader(t *testing.T, h *quicraft.Host, shardID uint64, timeout time.
 		select {
 		case <-deadline.C:
 			t.Fatalf("timed out after %v waiting for leader on shard %d", timeout, shardID)
-			return
-		case <-ticker.C:
-		}
-	}
-}
-
-// waitForApplied polls the host until the shard's last applied index
-// reaches or exceeds the target index.
-func waitForApplied(t *testing.T, h *quicraft.Host, shardID, targetIndex uint64, timeout time.Duration) {
-	t.Helper()
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	for {
-		info, err := h.ShardInfo(shardID)
-		if err == nil && info.LastApplied >= targetIndex {
-			return
-		}
-		select {
-		case <-deadline.C:
-			t.Fatalf("timed out after %v waiting for shard %d to apply index %d", timeout, shardID, targetIndex)
 			return
 		case <-ticker.C:
 		}
@@ -665,10 +611,6 @@ var (
 	electionRound         = electionbudget.Round(testElectionRTT, testRTTMillisecond)
 	leaderElectionTimeout = electionbudget.LeaderElection(testElectionRTT, testRTTMillisecond)
 )
-
-// coldStartElectionRounds is re-exposed under its long-standing local name so
-// the suites' log lines keep naming the round count.
-const coldStartElectionRounds = electionbudget.ColdStartRounds
 
 // pollInterval is the cadence of every retry loop in this file that waits on
 // something outside its own goroutine. It is one constant, and a ticker rather

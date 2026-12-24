@@ -250,8 +250,10 @@ type opRecord struct {
 	output    kvOutput
 	callSeq   int64
 	returnSeq int64
-	// endSeq is the recorder's clock when the client stopped waiting on the
-	// operation, determinate or not; 0 while it is in flight.
+	// endSeq stamps when the call returned to the client, determinate or
+	// not; zero while it has not returned. events() ignores it: an
+	// indeterminate call stays open to the end of the history for the model,
+	// but a fault phase that began after it returned did not span it.
 	endSeq      int64
 	determinate bool
 	err         error
@@ -309,21 +311,6 @@ func (r *opRecorder) ackedSince(mark int64) (writes, reads int) {
 	return writes, reads
 }
 
-// activeBetween counts the operations, determinate or not, that a client
-// had in flight at some point between marks from and to: begun by to, and
-// not given up on by from.
-func (r *opRecorder) activeBetween(from, to int64) int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	n := 0
-	for _, op := range r.ops {
-		if op.callSeq <= to && (op.endSeq == 0 || op.endSeq > from) {
-			n++
-		}
-	}
-	return n
-}
-
 // requireServedSince fails the test unless the cluster acknowledged at least
 // one write and one read that began after mark, so a failover test cannot
 // pass on traffic from before the recovery it is meant to exercise.
@@ -367,13 +354,15 @@ func (r *opRecorder) finish(rec *opRecord, output kvOutput) {
 }
 
 // indeterminate records an operation whose outcome is unknown. The record
-// stays in the history; events() emits its return at the very end.
+// stays in the history; events() emits its return at the very end, while
+// endSeq records when the call actually returned to the client.
 func (r *opRecorder) indeterminate(rec *opRecord, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.seq++
+	rec.endSeq = r.seq
 	rec.err = err
 	rec.determinate = false
-	rec.endSeq = r.seq
 	if err == nil {
 		return
 	}
@@ -737,6 +726,16 @@ func formatPartition(part []porcupine.Event) string {
 	return sb.String()
 }
 
+// pruneHistory applies the checker's two exact reductions in the order
+// checkLinearizability applies them, returning the history the checker
+// decides and the number of puts and gets each dropped. A case that counts
+// operations "after the checker has pruned the history" counts in its result.
+func pruneHistory(events []porcupine.Event) (pruned []porcupine.Event, puts, gets int) {
+	pruned, puts = pruneNeverReadIndeterminatePuts(events)
+	pruned, gets = pruneIndeterminateGets(pruned)
+	return pruned, puts, gets
+}
+
 // pruneNeverReadIndeterminatePuts drops every indeterminate PUT whose value no
 // determinate GET in the same partition ever returned. It is an EXACT
 // reduction: the pruned history is linearizable iff the original is.
@@ -897,12 +896,11 @@ func checkLinearizability(t *testing.T, recorder *opRecorder, floor opsFloor) {
 			reads, floor.reads, leaderGapSummary(t))
 	}
 
-	events, pruned := pruneNeverReadIndeterminatePuts(recorder.events())
+	events, pruned, prunedGets := pruneHistory(recorder.events())
 	if pruned > 0 {
 		t.Logf("pruned %d indeterminate put(s) whose value no get ever returned; "+
 			"see pruneNeverReadIndeterminatePuts for why that cannot change the verdict", pruned)
 	}
-	events, prunedGets := pruneIndeterminateGets(events)
 	if prunedGets > 0 {
 		t.Logf("pruned %d indeterminate get(s) that never returned; "+
 			"see pruneIndeterminateGets for why that cannot change the verdict", prunedGets)
@@ -1061,37 +1059,6 @@ func clientWorker(
 	done <-chan struct{},
 ) {
 	deadline := time.Now().Add(duration)
-	driveClient(t, shardID, clientID, numKeys, recorder, done, clientDrive{
-		active: func() bool { return time.Now().Before(deadline) },
-		pick:   func() *quicraft.Host { return findAnyLiveHost(cluster, shardID) },
-		window: duration.String(),
-	})
-}
-
-// clientDrive is what varies between client workloads: how long a client
-// issues operations and which replica each attempt goes to.
-type clientDrive struct {
-	// active reports whether the client starts another attempt.
-	active func() bool
-	// pick returns the replica of the next attempt, or nil when none is live.
-	pick func() *quicraft.Host
-	// window names the active window in the wedge error.
-	window string
-	// mayStall skips the wedge check, for a client pinned to replicas a
-	// cut leaves without quorum.
-	mayStall bool
-}
-
-// driveClient is the client loop of clientWorker under a clientDrive.
-func driveClient(
-	t *testing.T,
-	shardID uint64,
-	clientID int,
-	numKeys int,
-	recorder *opRecorder,
-	done <-chan struct{},
-	d clientDrive,
-) {
 	opIdx := 0
 	attempt := 0
 	completed := 0
@@ -1102,12 +1069,12 @@ func driveClient(
 	// is a wedge, not slow progress. The aggregate floor can be met by the
 	// other clients while one is stuck, so each client asserts for itself.
 	defer func() {
-		if completed == 0 && !d.mayStall && !d.active() {
-			t.Errorf("client %d completed no operations in %s", clientID, d.window)
+		if completed == 0 && time.Now().After(deadline) {
+			t.Errorf("client %d completed no operations in %v", clientID, duration)
 		}
 	}()
 
-	for d.active() {
+	for time.Now().Before(deadline) {
 		select {
 		case <-done:
 			return
@@ -1129,7 +1096,7 @@ func driveClient(
 		// write-only history is linearizable no matter what the cluster does
 		// with the writes.
 		key := fmt.Sprintf("key-%d", (opIdx/2)%numKeys)
-		host := d.pick()
+		host := findAnyLiveHost(cluster, shardID)
 		if host == nil {
 			pause(10*time.Millisecond, done)
 			continue
@@ -1252,6 +1219,7 @@ func sessionClientWorker(
 	duration time.Duration,
 	recorder *opRecorder,
 	done <-chan struct{},
+	dups *atomic.Int64,
 ) {
 	deadline := time.Now().Add(duration)
 
@@ -1302,7 +1270,7 @@ func sessionClientWorker(
 			// Every sessionDupEvery-th append is issued TWICE under the same
 			// seriesID to prove the dedup cache actually dedups.
 			retrySameSeries := opIdx%(2*sessionDupEvery) == 0
-			value, err := proposeAppend(host, session, key, token, retrySameSeries, recorder)
+			value, err := proposeAppend(host, session, key, token, retrySameSeries, recorder, dups)
 			if err != nil {
 				recorder.indeterminate(rec, err)
 				open = rec
@@ -1402,6 +1370,7 @@ func proposeAppend(
 	key, token string,
 	retrySameSeries bool,
 	recorder *opRecorder,
+	dups *atomic.Int64,
 ) (string, error) {
 	cmd := encodeKVAppend(key, token)
 
@@ -1412,12 +1381,15 @@ func proposeAppend(
 
 	if retrySameSeries {
 		seriesID := session.SeriesID()
+		// The retry itself is allowed to fail transiently: the original
+		// already succeeded, so the operation's outcome stands and a retry
+		// error is not the operation's error. Only a retry that succeeds is
+		// checked, for a second apply of the same series.
 		second, retryErr := proposeOnce(host, session, cmd)
-		switch {
-		case retryErr != nil:
-			// The retry itself is allowed to fail transiently; the original
-			// already succeeded, so the operation's outcome stands.
-		case string(second.Data) != string(first.Data) || second.Value != first.Value:
+		if retryErr == nil {
+			dups.Add(1)
+		}
+		if retryErr == nil && (string(second.Data) != string(first.Data) || second.Value != first.Value) {
 			recorder.violation(
 				"session retry of clientID=%d seriesID=%d was applied again: first result (Value=%d, Data=%q), retry result (Value=%d, Data=%q)",
 				session.ClientID(), seriesID,
@@ -1461,6 +1433,17 @@ func proposeOnce(host *quicraft.Host, session *quicraft.Session, cmd []byte) (sm
 // (required for ReadIndex per PhD 6.4).
 func warmupCluster(t *testing.T, cluster *testCluster, shardID uint64) {
 	t.Helper()
+	warmupRecorded(t, cluster, shardID, nil)
+}
+
+// warmupClientID is the client id the warmup operations are recorded under,
+// one no workload client uses.
+const warmupClientID = 1 << 20
+
+// warmupRecorded is warmupCluster recording its puts and its read in rec,
+// when rec is not nil, so the checker sees the state the workload starts from.
+func warmupRecorded(t *testing.T, cluster *testCluster, shardID uint64, rec *opRecorder) {
+	t.Helper()
 
 	if cluster.findLeader(shardID) < 0 {
 		t.Fatal("no leader found for warmup")
@@ -1472,9 +1455,16 @@ func warmupCluster(t *testing.T, cluster *testCluster, shardID uint64) {
 	// is exactly when leadership is most likely to move.
 	for i := range 3 {
 		key := fmt.Sprintf("warmup-%d", i)
+		var op *opRecord
+		if rec != nil {
+			op = rec.begin(warmupClientID, kvInput{Op: "put", Key: key, Value: "ok"})
+		}
 		result := proposeToLeader(t, cluster, shardID, encodeKVPut(key, "ok"), defaultTimeout)
 		if result.Value != uint64(len("ok")) {
 			t.Fatalf("warmup proposal %d returned Value=%d, want %d", i, result.Value, len("ok"))
+		}
+		if rec != nil {
+			rec.finish(op, kvOutput{Value: "ok", Ok: true})
 		}
 	}
 
@@ -1488,10 +1478,17 @@ func warmupCluster(t *testing.T, cluster *testCluster, shardID uint64) {
 	// the same gap the proposals above closed, only narrower: this helper runs
 	// at the start of nearly every test in this package, immediately after an
 	// election, which is exactly when leadership is most likely to move.
+	var op *opRecord
+	if rec != nil {
+		op = rec.begin(warmupClientID, kvInput{Op: "get", Key: "warmup-0"})
+	}
 	result := proposer.Read(t, cluster.leaderHost, shardID, encodeKVGet("warmup-0"), defaultTimeout)
 	val, ok := result.(string)
 	if !ok || val != "ok" {
 		t.Fatalf("warmup read returned unexpected value: %v", result)
+	}
+	if rec != nil {
+		rec.finish(op, kvOutput{Value: val})
 	}
 }
 
@@ -1658,6 +1655,7 @@ func TestLinearizability_4Node_ElectionSafety(t *testing.T) {
 	warmupCluster(t, cluster, shardID)
 
 	recorder := &opRecorder{}
+	clientsEnd := time.Now().Add(testDur)
 	wait := runClients(t, cluster, shardID, numClients, numKeys, testDur, recorder)
 
 	// Kill the leader at killAt: the surviving 3 of 4 replicas are exactly
@@ -1680,13 +1678,7 @@ func TestLinearizability_4Node_ElectionSafety(t *testing.T) {
 	t.Logf("restarting old leader node[%d]", leaderIdx)
 	cluster.restartNode(leaderIdx, shardID)
 
-	waitForCondition(t, failoverTimeout, "old leader rejoins", func() bool {
-		cluster.hostsMu.RLock()
-		h := cluster.hosts[leaderIdx]
-		cluster.hostsMu.RUnlock()
-		_, err := h.ShardInfo(shardID)
-		return err == nil
-	})
+	waitForCatchUpUntil(t, cluster, shardID, leaderIdx, clientsEnd)
 	rejoined := recorder.mark()
 
 	wait()
@@ -1834,6 +1826,17 @@ func TestLinearizability_3Node_SingleKeyContention(t *testing.T) {
 	checkLinearizability(t, recorder, floorFor(numClients, testDur))
 }
 
+// waitForCatchUpUntil waits, through waitForCatchUp, until node idx has
+// caught up with the shard's current leader: within its lag window while the
+// clients still write (they stop at clientsEnd), exactly once they have
+// stopped.
+func waitForCatchUpUntil(t *testing.T, cluster *testCluster, shardID uint64, idx int, clientsEnd time.Time) {
+	t.Helper()
+	leaderIdx := cluster.waitForClusterLeader(shardID, failoverTimeout)
+	waitForCatchUp(t, cluster, shardID, idx, leaderIdx, failoverTimeout,
+		func() bool { return time.Now().Before(clientsEnd) })
+}
+
 // TestLinearizability_3Node_FollowerRestart verifies that WAL recovery and
 // log catchup maintain linearizability. A follower is stopped while clients
 // continue writing, then restarted using the same WAL/NodeHost directories.
@@ -1866,6 +1869,7 @@ func TestLinearizability_3Node_FollowerRestart(t *testing.T) {
 	}
 
 	recorder := &opRecorder{}
+	clientsEnd := time.Now().Add(testDur)
 	wait := runClients(t, cluster, shardID, numClients, numKeys, testDur, recorder)
 
 	// At 2s, stop the follower.
@@ -1883,16 +1887,7 @@ func TestLinearizability_3Node_FollowerRestart(t *testing.T) {
 	cluster.restartNode(followerIdx, shardID)
 
 	// Wait for the restarted node to rejoin and catch up.
-	waitForCondition(t, failoverTimeout, "restarted follower catches up", func() bool {
-		if cluster.stopped[followerIdx].Load() {
-			return false
-		}
-		cluster.hostsMu.RLock()
-		h := cluster.hosts[followerIdx]
-		cluster.hostsMu.RUnlock()
-		_, err := h.ShardInfo(shardID)
-		return err == nil
-	})
+	waitForCatchUpUntil(t, cluster, shardID, followerIdx, clientsEnd)
 	t.Logf("follower node[%d] has rejoined the cluster", followerIdx)
 
 	wait()
@@ -1933,6 +1928,7 @@ func TestLinearizability_5Node_RollingRestart(t *testing.T) {
 	}
 
 	recorder := &opRecorder{}
+	clientsEnd := time.Now().Add(testDur)
 	wait := runClients(t, cluster, shardID, numClients, numKeys, testDur, recorder)
 
 	for round, followerIdx := range followers[:3] {
@@ -1948,15 +1944,7 @@ func TestLinearizability_5Node_RollingRestart(t *testing.T) {
 		t.Logf("round %d: restarting follower node[%d]", round, followerIdx)
 		cluster.restartNode(followerIdx, shardID)
 
-		waitForCondition(t, failoverTimeout,
-			fmt.Sprintf("follower node[%d] catches up", followerIdx),
-			func() bool {
-				cluster.hostsMu.RLock()
-				h := cluster.hosts[followerIdx]
-				cluster.hostsMu.RUnlock()
-				_, err := h.ShardInfo(shardID)
-				return err == nil
-			})
+		waitForCatchUpUntil(t, cluster, shardID, followerIdx, clientsEnd)
 		t.Logf("round %d: follower node[%d] has rejoined", round, followerIdx)
 	}
 
@@ -1998,9 +1986,17 @@ func TestLinearizability_3Node_SnapshotDuringLoad(t *testing.T) {
 	warmupCluster(t, cluster, shardID)
 
 	recorder := &opRecorder{}
+	saved := cluster.timeline.snapshotsCreated.Load()
 	wait := runClients(t, cluster, shardID, numClients, numKeys, testDur, recorder)
 	wait()
 
+	// The case is about snapshots taken under load: a run in which no save
+	// completed while the clients ran checked nothing it names.
+	if n := cluster.timeline.snapshotsCreated.Load() - saved; n == 0 {
+		t.Fatalf("no snapshot save completed during the load (SnapshotEntries=50, %d operations)", recorder.completed())
+	} else {
+		t.Logf("%d snapshot saves completed during the load", n)
+	}
 	checkLinearizability(t, recorder, floorFor(numClients, testDur))
 }
 
@@ -2034,6 +2030,7 @@ func TestLinearizability_3Node_LeaderRestart(t *testing.T) {
 	warmupCluster(t, cluster, shardID)
 
 	recorder := &opRecorder{}
+	clientsEnd := time.Now().Add(testDur)
 	wait := runClients(t, cluster, shardID, numClients, numKeys, testDur, recorder)
 
 	// At killAt, stop the leader.
@@ -2055,16 +2052,7 @@ func TestLinearizability_3Node_LeaderRestart(t *testing.T) {
 	t.Logf("restarting old leader node[%d]", leaderIdx)
 	cluster.restartNode(leaderIdx, shardID)
 
-	waitForCondition(t, failoverTimeout, "old leader rejoins as follower", func() bool {
-		if cluster.stopped[leaderIdx].Load() {
-			return false
-		}
-		cluster.hostsMu.RLock()
-		h := cluster.hosts[leaderIdx]
-		cluster.hostsMu.RUnlock()
-		_, err := h.ShardInfo(shardID)
-		return err == nil
-	})
+	waitForCatchUpUntil(t, cluster, shardID, leaderIdx, clientsEnd)
 	t.Logf("old leader node[%d] has rejoined the cluster", leaderIdx)
 	rejoined := recorder.mark()
 
@@ -2103,6 +2091,7 @@ func TestLinearizability_5Node_MembershipAddRemove(t *testing.T) {
 	warmupCluster(t, cluster, shardID)
 
 	recorder := &opRecorder{}
+	clientsEnd := time.Now().Add(testDur)
 	wait := runClients(t, cluster, shardID, numClients, numKeys, testDur, recorder)
 
 	// At 3s, add a 6th node.
@@ -2113,13 +2102,7 @@ func TestLinearizability_5Node_MembershipAddRemove(t *testing.T) {
 	t.Logf("added node[%d] to cluster", newIdx)
 
 	// Wait for the new node to catch up.
-	waitForCondition(t, failoverTimeout, "new node catches up", func() bool {
-		cluster.hostsMu.RLock()
-		h := cluster.hosts[newIdx]
-		cluster.hostsMu.RUnlock()
-		_, err := h.ShardInfo(shardID)
-		return err == nil
-	})
+	waitForCatchUpUntil(t, cluster, shardID, newIdx, clientsEnd)
 	t.Logf("node[%d] has joined and caught up", newIdx)
 
 	// At 8s, remove a follower (not the leader, not the newly added node).
@@ -2190,18 +2173,27 @@ func TestLinearizability_3Node_SessionProposal(t *testing.T) {
 
 	recorder := &opRecorder{}
 	done := make(chan struct{})
+	var dups atomic.Int64
 
 	var wg sync.WaitGroup
 	for i := range numClients {
 		wg.Add(1)
 		go func(clientID int) {
 			defer wg.Done()
-			sessionClientWorker(t, cluster, shardID, clientID, numKeys, testDur, recorder, done)
+			sessionClientWorker(t, cluster, shardID, clientID, numKeys, testDur, recorder, done, &dups)
 		}(i)
 	}
 
 	wg.Wait()
 	close(done)
+
+	// The dedup check runs only on a duplicate that returned: a run in which
+	// every duplicate failed proved nothing about the dedup cache.
+	if n := dups.Load(); n == 0 {
+		t.Fatalf("no duplicate proposal under a reused series ran to a result (%d operations)", recorder.completed())
+	} else {
+		t.Logf("%d duplicate proposals under a reused series ran to a result", n)
+	}
 
 	// Session proposals are slower than raw proposals: every eighth write
 	// costs an extra round trip, and session registration eats into the run.

@@ -141,6 +141,17 @@ const (
 	// no special case: the apply path's trigger is a >= comparison against a
 	// threshold no applied index can reach.
 	SnapshotsDisabled uint64 = math.MaxUint64
+
+	// NoLimit removes a log memory limit. Assign it to
+	// Config.MaxInMemLogSize or HostConfig.MaxTotalInMemLogSize; leaving
+	// either field zero selects its default instead, following
+	// SnapshotsDisabled — an unset field cannot mean both "I did not choose"
+	// and "never limit this".
+	//
+	// Choosing it means accepting that the in-memory log, and with it the
+	// process's memory, can grow without bound while followers lag or
+	// snapshots fall behind. No rate limiter is created for it.
+	NoLimit uint64 = math.MaxUint64
 )
 
 // Bounds Validate places on a non-zero Config.MaxClockDrift. Below the floor
@@ -383,8 +394,23 @@ type Config struct {
 	CompactionOverhead uint64
 
 	// MaxInMemLogSize is the maximum in-memory Raft log size in bytes
-	// before rate limiting. Default: 0 (disabled).
+	// before rate limiting. Zero selects DefaultMaxInMemLogSize, which is
+	// currently 0 (disabled). Assign NoLimit for no limit. A set limit has
+	// no minimum.
 	MaxInMemLogSize uint64
+
+	// SnapshotLogBytes is the size in bytes of the entries the log store holds
+	// for the shard, applied ones included, at which the shard requests a
+	// snapshot so the log can be compacted and its memory freed. It is checked
+	// when entries are applied and on ticks.
+	// Zero selects the default: half of MaxInMemLogSize, and at least 1,
+	// when that limit is set, otherwise 0 (off). NoLimit turns the byte trigger off, as
+	// SnapshotsDisabled does for SnapshotEntries. When MaxInMemLogSize is
+	// set (neither 0 nor NoLimit), Validate requires NoLimit or a value
+	// below it (or 1 under a one-byte limit): a trigger at or above the limit would leave a full shard
+	// refusing the proposals whose apply triggers the snapshot that frees
+	// it.
+	SnapshotLogBytes uint64
 
 	// MaxProposalPayloadSize is the maximum size of a single proposal payload
 	// in bytes. Proposals exceeding this limit are rejected at Propose() with
@@ -412,9 +438,11 @@ type Config struct {
 	// a tighter user-facing limit while keeping MaxEntrySize at the
 	// transport default.
 	//
-	// MaxEntrySize is also the decompression ceiling on the apply path, so
-	// it may not exceed proto.MaxEntrySize (8 MB); Validate rejects larger
-	// values with *MaxEntrySizeExceededError.
+	// MaxEntrySize is a propose-time limit only: the apply path bounds
+	// decompression by proto.MaxEntrySize, the same on every replica, so a
+	// replica configured smaller than the leader still applies every
+	// committed entry. It may not exceed proto.MaxEntrySize (8 MB); Validate
+	// rejects larger values with *MaxEntrySizeExceededError.
 	//
 	// Default: 8 MB.
 	MaxEntrySize uint64
@@ -495,7 +523,12 @@ type Config struct {
 	EntryCompressionType CompressionType
 
 	// Quiesce enables quiescence for idle shards, reducing CPU usage when
-	// there are no pending proposals.
+	// there are no pending proposals. A shard is idle when its leader has
+	// seen no proposal, read or replication for ten election timeouts; it
+	// then sends one liveness heartbeat every ten election timeouts instead
+	// of one every heartbeat interval. The cost is that a dead leader is
+	// noticed later: a quiesced follower campaigns only after thirty
+	// election timeouts without a probe, instead of one to two.
 	Quiesce bool
 
 	// OrderedConfigChange has no effect. Membership changes are always
@@ -721,6 +754,17 @@ func (c *Config) SetDefaults() {
 	if c.SessionExpiryEntries == 0 {
 		c.SessionExpiryEntries = DefaultSessionExpiryEntries
 	}
+	if c.MaxInMemLogSize == 0 {
+		c.MaxInMemLogSize = DefaultMaxInMemLogSize
+	}
+	// The snapshot trigger follows the per-shard limit: half of it when the
+	// limit is set, off when the limit is off (0) or removed (NoLimit). A
+	// set limit always gets a trigger of at least 1: half of a one-byte
+	// limit is 0, which would turn the trigger off and leave the shard full
+	// after the one entry it admits.
+	if c.SnapshotLogBytes == 0 && c.MaxInMemLogSize != 0 && c.MaxInMemLogSize != NoLimit {
+		c.SnapshotLogBytes = max(c.MaxInMemLogSize/2, 1)
+	}
 }
 
 // Validate checks all cross-field constraints. It returns a
@@ -855,6 +899,16 @@ func (c *Config) validateSizeLimits() error {
 	if c.SnapshotEntries > 0 && c.SnapshotEntries <= c.CompactionOverhead {
 		return newValidationError("SnapshotEntries", "must be > CompactionOverhead when non-zero")
 	}
+	// A byte trigger at or above a set shard log limit is never reached
+	// before the shard refuses proposals, so the log could not be freed.
+	// The one exception is a trigger of 1 under a one-byte limit, the only
+	// trigger that limit has: the shard admits one entry when it holds
+	// nothing, and any entry it then stores reaches the trigger.
+	if c.MaxInMemLogSize != 0 && c.MaxInMemLogSize != NoLimit &&
+		c.SnapshotLogBytes != NoLimit && c.SnapshotLogBytes >= c.MaxInMemLogSize &&
+		c.SnapshotLogBytes > 1 {
+		return newValidationError("SnapshotLogBytes", "must be < MaxInMemLogSize")
+	}
 	if c.MaxProposalPayloadSize == 0 {
 		return newValidationError("MaxProposalPayloadSize", "must be > 0")
 	}
@@ -867,9 +921,9 @@ func (c *Config) validateSizeLimits() error {
 	if c.MaxEntrySize == 0 {
 		return newValidationError("MaxEntrySize", "must be > 0")
 	}
-	// MaxEntrySize doubles as the decompression ceiling on the apply path,
-	// so an operator-raised value above the protocol maximum would let a
-	// small compressed entry expand to an arbitrary size in memory.
+	// MaxEntrySize bounds proposals only; proto.MaxEntrySize bounds
+	// apply-path decompression, the same on every replica. A value above
+	// the protocol maximum would admit proposals no replica can carry.
 	if c.MaxEntrySize > uint64(proto.MaxEntrySize) {
 		return &MaxEntrySizeExceededError{
 			Configured:      c.MaxEntrySize,

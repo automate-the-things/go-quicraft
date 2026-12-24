@@ -87,6 +87,44 @@ func TestSyncRequestRemoveNode_RemovesObserver(t *testing.T) {
 	}
 }
 
+// TestMembershipChanges_NotHeldToProposalPayloadLimit verifies that the
+// proposal payload limit bounds application payloads only: with a limit
+// smaller than any encoded membership change, an observer is still added and
+// removed.
+func TestMembershipChanges_NotHeldToProposalPayloadLimit(t *testing.T) {
+	h := newTestHost(t)
+	scfg := testShardConfig(1, 1)
+	scfg.CheckQuorum = config.BoolPtr(false)
+	scfg.MaxProposalPayloadSize = 63
+	if err := h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, scfg); err != nil {
+		t.Fatalf("StartShard failed: %v", err)
+	}
+	waitForLeader(t, h, 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := h.SyncRequestAddObserver(ctx, 1, 10, "127.0.0.1:6000", 0); err != nil {
+		t.Fatalf("SyncRequestAddObserver: %v", err)
+	}
+	added, err := h.SyncGetShardMembership(ctx, 1)
+	if err != nil {
+		t.Fatalf("SyncGetShardMembership after add: %v", err)
+	}
+	if _, ok := added.Observers[10]; !ok {
+		t.Fatalf("observer 10 missing from membership after add: %+v", added.Observers)
+	}
+	if err := h.SyncRequestRemoveNode(ctx, 1, 10, added.ConfigChangeID); err != nil {
+		t.Fatalf("SyncRequestRemoveNode: %v", err)
+	}
+	removed, err := h.SyncGetShardMembership(ctx, 1)
+	if err != nil {
+		t.Fatalf("SyncGetShardMembership after remove: %v", err)
+	}
+	if _, ok := removed.Observers[10]; ok {
+		t.Fatalf("observer 10 still present after removal: %+v", removed.Observers)
+	}
+}
+
 // TestSyncRequestRemoveNode_ContextEndsUncommittedWait verifies that a removal
 // which cannot commit does not block the caller forever: the call is bounded
 // by the caller's context and reports ErrCanceled / ErrTimeout accordingly.

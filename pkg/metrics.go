@@ -22,12 +22,16 @@ type RaftMetrics interface {
 	// from Propose to Result for the given shard.
 	ObserveProposalLatency(shardID uint64, d time.Duration)
 
-	// ObserveCommitLatency records the time from proposal submission
-	// to commit confirmation for the given shard.
+	// ObserveCommitLatency records, for the given shard, the time from the
+	// step worker's hand-off of an update to the end of the commit worker's
+	// save of its batch to the log store, retries included. How durable that
+	// save is depends on the log store. It is observed on every replica,
+	// leader or follower, and excludes proposal queueing and the quorum wait.
 	ObserveCommitLatency(shardID uint64, d time.Duration)
 
-	// ObserveApplyLatency records the time from commit to state machine
-	// apply for the given shard.
+	// ObserveApplyLatency records, for the given shard, the time spent in
+	// the state machine's apply calls for one batch of committed entries.
+	// It excludes the wait in the apply queue.
 	ObserveApplyLatency(shardID uint64, d time.Duration)
 
 	// ObserveReadIndexLatency records the end-to-end ReadIndex latency
@@ -44,8 +48,9 @@ type RaftMetrics interface {
 	// in a single Raft append for the given shard.
 	ObserveProposalBatchSize(shardID uint64, size int)
 
-	// ObserveCommitBatchSize records the number of entries committed
-	// in a single batch.
+	// ObserveCommitBatchSize records the number of shard updates in one
+	// commit-worker save: one per shard with work, not a number of log
+	// entries.
 	ObserveCommitBatchSize(size int)
 
 	// IncElection increments the election counter for the given shard.
@@ -98,7 +103,13 @@ type TransportMetrics interface {
 	IncSnapshotsReceived(shardID uint64, bytes int64, d time.Duration)
 
 	// IncSnapshotsRejected counts an inbound snapshot transfer discarded
-	// before it reached the state machine. reason comes from a closed set
+	// before it reached the state machine: one the transport refused or that
+	// ended early, and also a complete transfer whose snapshot handler
+	// returned an error (counted as "io_error"): a refused chunk set, a
+	// refusal (paused or stopped shard, sender not a member, identity
+	// mismatch, superseded install), a failure to store the snapshot, or a
+	// recovery that could not be queued after the snapshot was recorded. A duplicate or declined snapshot is
+	// not counted, and a read cut short by a stop counts as "shutdown". reason comes from a closed set
 	// defined by the transport: "shutdown", "concurrency_limit",
 	// "memory_budget", "liveness", "malformed", "io_error", "policy",
 	// "unauthorized", "not_accepting".
@@ -178,6 +189,22 @@ type MetricsCollector interface {
 	// UnregisterShard is called when a shard is stopped on this host.
 	// Implementations should clean up any pre-bound metrics for this shard.
 	UnregisterShard(shardID uint64)
+}
+
+// LogMemoryMetrics is an optional interface a MetricsCollector implements to
+// report the bytes of log entries the log store holds in memory. NewHost
+// calls SetLogMemorySource once when the LogDB implements
+// logdb.LogMemoryReporter; the collector calls total whenever it reads the
+// value, so total must be cheap and safe for concurrent use. A closed or
+// failed host revokes its callback, which then reads 0 and no longer
+// references the host's log store. The first host that installs its source
+// on a collector owns the gauge until it closes, and closing it clears the
+// gauge; a later host on the same collector installs nothing and logs that
+// once. Use one collector per host when the gauge matters.
+type LogMemoryMetrics interface {
+	// SetLogMemorySource sets the function the collector calls to read the
+	// total bytes of log entries the log store holds in memory.
+	SetLogMemorySource(total func() uint64)
 }
 
 // NoOpMetricsCollector is a MetricsCollector where all methods are no-ops.

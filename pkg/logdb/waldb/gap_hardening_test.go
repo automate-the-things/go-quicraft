@@ -22,6 +22,7 @@
 package waldb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"os"
@@ -386,6 +387,68 @@ func TestReencryptPropagatesCompactionFloor(t *testing.T) {
 	if len(got) != 6 || got[0].Index != 5 || got[5].Index != 10 {
 		t.Fatalf("live suffix = %d entries [%d..], want 6 entries [5..10]",
 			len(got), got[0].Index)
+	}
+}
+
+// TestReencrypt_KeepsAFloorOnlyNode pins that a node known only by its
+// compaction floor is copied: ListNodeInfo does not return it, and a copy
+// without the floor would no longer report that its log was compacted.
+func TestReencrypt_KeepsAFloorOnlyNode(t *testing.T) {
+	srcDir := filepath.Join(t.TempDir(), "src")
+	dstDir := filepath.Join(t.TempDir(), "dst")
+
+	src, err := Open(srcDir, WithNoSync(true))
+	if err != nil {
+		t.Fatalf("Open src: %v", err)
+	}
+	if err := src.RemoveEntriesTo(1, 1, 7); err != nil {
+		t.Fatalf("RemoveEntriesTo of the floor-only node: %v", err)
+	}
+	if err := src.SaveEntries(2, 1, makeEntries(1, 4, 1)); err != nil {
+		t.Fatalf("SaveEntries: %v", err)
+	}
+	if err := src.RemoveEntriesTo(3, 1, 5); err != nil {
+		t.Fatalf("RemoveEntriesTo of the retired node: %v", err)
+	}
+	if err := src.RemoveNodeData(3, 1); err != nil {
+		t.Fatalf("RemoveNodeData: %v", err)
+	}
+	if err := src.Close(); err != nil {
+		t.Fatalf("close src: %v", err)
+	}
+
+	n, err := Reencrypt(srcDir, nil, dstDir, nil, nil)
+	if err != nil {
+		t.Fatalf("Reencrypt: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("re-encrypted %d nodes, want 2 (the floor-only node counts)", n)
+	}
+
+	for round := 0; round < 2; round++ {
+		dst, err := Open(dstDir, WithNoSync(true))
+		if err != nil {
+			t.Fatalf("round %d: Open dst: %v", round, err)
+		}
+		floor, err := dst.CompactedTo(1, 1)
+		if err != nil {
+			t.Fatalf("round %d: CompactedTo: %v", round, err)
+		}
+		if floor != 7 {
+			t.Fatalf("round %d: the floor-only node's floor = %d in the copy, want 7", round, floor)
+		}
+		if _, _, err := dst.IterateEntries(nil, 0, 1, 1, 3, 8, 0); !errors.Is(err, logdb.ErrCompacted) {
+			t.Fatalf("round %d: IterateEntries below the floor = %v, want ErrCompacted", round, err)
+		}
+		if floor, err := dst.CompactedTo(3, 1); err != nil || floor != 0 {
+			t.Fatalf("round %d: the retired node's floor = %d, %v in the copy, want 0, nil", round, floor, err)
+		}
+		if removed, err := dst.NodeRemoved(3, 1); err != nil || !removed {
+			t.Fatalf("round %d: NodeRemoved(3, 1) = %v, %v in the copy, want true, nil", round, removed, err)
+		}
+		if err := dst.Close(); err != nil {
+			t.Fatalf("round %d: close dst: %v", round, err)
+		}
 	}
 }
 
@@ -786,5 +849,85 @@ func TestReplaySnapshotRoundTripsEveryMembershipField(t *testing.T) {
 		if !m.Removed[k] {
 			t.Fatalf("Removed[%d] lost in round trip", k)
 		}
+	}
+}
+
+// TestCrashBetweenStateAndSnapshotOfOneUpdate pins what a crash between the
+// state record and the snapshot record of one Update leaves behind. saveUpdate
+// writes an Update's entries, then its state, then its snapshot, and a torn
+// WAL keeps a prefix, so the state can survive without the snapshot written
+// with it. The test cuts the segment right after the state record: the store
+// then reads back the new state, no snapshot, and the entries of the earlier
+// Update. Recovery is what lowers the commit index to what the log holds.
+//
+// The cut offset comes from a twin directory that receives the same writes
+// with the snapshot left out of the last Update; Close truncates a segment to
+// its written size, so the twin's length is the end of the state record.
+func TestCrashBetweenStateAndSnapshotOfOneUpdate(t *testing.T) {
+	const shardID, replicaID = 3, 1
+	opts := []Option{WithNoSync(true), WithBlockSize(1024), WithMaxFileSize(64 * 1024)}
+	write := func(dir string, withSnapshot bool) {
+		db, err := Open(dir, opts...)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if err := db.SaveState([]logdb.Update{{
+			ShardID: shardID, ReplicaID: replicaID,
+			Entries: []logdb.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 1}, {Index: 3, Term: 1}},
+			State:   logdb.State{Term: 1, Vote: replicaID, Commit: 3},
+		}}); err != nil {
+			t.Fatalf("SaveState(entries 1..3): %v", err)
+		}
+		u := logdb.Update{
+			ShardID: shardID, ReplicaID: replicaID,
+			State: logdb.State{Term: 1, Vote: replicaID, Commit: 5},
+		}
+		if withSnapshot {
+			u.Snapshot = logdb.Snapshot{Index: 5, Term: 1}
+		}
+		if err := db.SaveState([]logdb.Update{u}); err != nil {
+			t.Fatalf("SaveState(state and snapshot at 5): %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}
+
+	stateOnlyDir, fullDir := t.TempDir(), t.TempDir()
+	write(stateOnlyDir, false)
+	write(fullDir, true)
+
+	stateEnd, err := os.ReadFile(filepath.Join(stateOnlyDir, soleSegmentRel(t, stateOnlyDir, shardID)))
+	if err != nil {
+		t.Fatalf("read twin segment: %v", err)
+	}
+	fullPath := filepath.Join(fullDir, soleSegmentRel(t, fullDir, shardID))
+	full, err := os.ReadFile(fullPath)
+	if err != nil {
+		t.Fatalf("read segment: %v", err)
+	}
+	if len(full) <= len(stateEnd) || !bytes.Equal(full[:len(stateEnd)], stateEnd) {
+		t.Fatalf("fixture: the twin segment (%d bytes) is not a prefix of the full one (%d bytes)",
+			len(stateEnd), len(full))
+	}
+	if err := os.Truncate(fullPath, int64(len(stateEnd))); err != nil {
+		t.Fatalf("cut the snapshot record: %v", err)
+	}
+
+	db, err := Open(fullDir, opts...)
+	if err != nil {
+		t.Fatalf("Open after the cut: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	st, _, err := db.ReadState(shardID, replicaID)
+	if err != nil || st.Commit != 5 {
+		t.Fatalf("ReadState = (commit %d, %v), want commit 5: the state record precedes the cut", st.Commit, err)
+	}
+	if _, err := db.GetSnapshot(shardID, replicaID); !errors.Is(err, logdb.ErrNoSnapshot) {
+		t.Fatalf("GetSnapshot = %v, want ErrNoSnapshot: the snapshot record was cut", err)
+	}
+	first, n, err := db.EntryRange(shardID, replicaID)
+	if err != nil || first != 1 || n != 3 {
+		t.Fatalf("EntryRange = (%d, %d, %v), want (1, 3, nil)", first, n, err)
 	}
 }

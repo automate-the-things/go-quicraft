@@ -1,6 +1,6 @@
 # Seal and barrier: architecture
 
-> **Status: NORMATIVE** · Scope: go-quicraft `pkg/seal` · Last verified: 2026-10-13
+> **Status: NORMATIVE** · Scope: go-quicraft `pkg/seal` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -15,7 +15,7 @@ The barrier keeps those two problems fully separate, so they compose freely:
 
 | Layer | Responsibility |
 |---|---|
-| **`Barrier`** | derives DEKs from a root key via HKDF-SHA256, encrypts and decrypts every at-rest byte with an AEAD, manages epoch rotation, and enforces the AEAD safety bounds |
+| **`Barrier`** | derives DEKs from a root key via HKDF-SHA256, encrypts and decrypts WAL records and snapshot frames with an AEAD, manages epoch rotation, and enforces the AEAD safety bounds |
 | **`SealingStrategy`** | protects the root key at rest. Anything that can wrap and unwrap 32 bytes qualifies. |
 
 A TPM-wrapped root key in a Raft-backed store, a passphrase-wrapped key in a
@@ -35,9 +35,9 @@ ceremony live in go-qrdb; this repository holds only the GF(256) primitive (see
 ```
 ┌──────────────────────────── Node ────────────────────────────┐
 │                                                              │
-│   WAL records      Snapshot frames      (SM files)           │
-│        │                  │                  │               │
-│        └──────────┬───────┴──────────────────┘               │
+│   WAL records      Snapshot frames                           │
+│        │                  │                                  │
+│        └──────────┬───────┘                                  │
 │                   ▼                                          │
 │            ┌─────────────┐   epoch DEK = HKDF(root, salt,    │
 │            │   Barrier   │      deploymentID, epoch, alg)    │
@@ -51,13 +51,20 @@ ceremony live in go-qrdb; this repository holds only the GF(256) primitive (see
 └──────────────────────────────────────────────────────────────┘
 ```
 
+**What it does not cover.** Files a state machine writes itself are not
+encrypted by the barrier, an exported snapshot is plaintext, and the framing
+around a record or snapshot frame stays readable (see
+[Trust boundaries](#trust-boundaries)).
+
 **Per-node, not clustered.** Each node manages its own barrier and root key.
 QUIC/mTLS protects data in transit; the barrier protects it at rest. Nodes cannot
 decrypt each other's at-rest data: a snapshot sent between nodes is decrypted
 for transport and re-encrypted by the receiver under its own key.
 
 **The barrier writes nothing to disk.** It holds sealed state in memory and
-hands it to a caller-supplied `StatePersister` when that state changes.
+hands it to a caller-supplied `StatePersister` when that state changes, except
+after `Initialize` and `Reset`, where saving or removing the blob is the
+caller's step.
 Durability, exclusivity, permissions and backup of the sealed blob belong to the
 embedder. That is the Layer-1 boundary: `pkg/seal` is the encryptor, go-qrdb is
 the custodian.
@@ -80,8 +87,8 @@ Ciphertext frame:
 
 The epoch and algorithm ID are unencrypted because both must be known before any
 key material is touched: the epoch selects the DEK, the algorithm ID gives the
-nonce length. `N` is the algorithm's nonce size (12 for the AES-GCM family, 24
-for XChaCha20-Poly1305), so the header is not a fixed width.
+nonce length. `N` is the algorithm's nonce size (12 for the AES-GCM family and
+ChaCha20-Poly1305, 24 for XChaCha20-Poly1305), so the header is not a fixed width.
 
 The endianness split is deliberate: the epoch is big-endian in the header, for
 readability when inspecting raw ciphertext, and little-endian in the AAD. They
@@ -297,9 +304,13 @@ bookkeeping go-qrdb owns; and `KDFVersion`, which `pkg/seal` neither reads nor
 writes (the software strategy records its KDF version in `Metadata[0]`, which is
 covered).
 
-The field that matters most is `Epoch`: rewriting it downward resurrects a spent
-DEK alongside a zeroed invocation counter and an empty nonce tracker: two
-independent random-nonce sequences under one key.
+The field that matters most is `Epoch`, and the MAC refuses an edited one. What
+it cannot refuse is a replayed genuine blob (see `MinEpoch` below). The barrier
+never encrypts under a loaded epoch with the default counter, so the replayed
+epoch's own key gets no fresh count; Unseal rotates to its successor, one epoch
+above it, whose key the node already used after it first rotated past the
+replayed epoch, now with a zeroed invocation counter and an empty nonce
+tracker: two independent random-nonce sequences under one key.
 
 A MAC failure is deliberately not counted as a failed unseal attempt. The
 credential was correct and the state is not, and driving brute-force backoff
@@ -307,12 +318,13 @@ from a file an attacker can write would hand them a lockout primitive.
 
 The covered-field encoding is versioned by a leading byte, currently 2, which
 covers `LoadGeneration` because the barrier refuses to encrypt on the strength of
-that number. Version 2 is the only one read: a tag over the version-1 field set
-(which lacks `LoadGeneration`) is refused.
+that number. Version 2 is the only one read.
 
 A blob with no MAC is refused with `ErrSealedStateUnauthenticated`; accepting an
 absent tag would make the mechanism optional at the attacker's discretion. There
-is no switch to accept one; the remedy is to wipe and reseal.
+is no switch to accept one. The remedy is to restore the genuine sealed state;
+wiping is only for a blob in a format this build does not read
+([Troubleshooting](user.md#troubleshooting)).
 
 ### `MinEpoch`: refusing replay
 
@@ -320,9 +332,34 @@ A MAC cannot detect replay: an attacker with write access can restore an older,
 genuinely-MACed copy. Only state the attacker cannot roll back in the same step
 catches that, and the barrier holds none; the embedder does.
 `BarrierConfig.MinEpoch` is that floor, and the effective floor is
-`max(MinEpoch, b.epoch)`. Set it to the highest epoch any live WAL segment or
-retained snapshot still references; the engine already computes exactly this as
-its global safe-purge floor.
+`max(MinEpoch, b.epoch)`. Set it to the barrier's current epoch, read from a
+record the attacker cannot roll back in the same step as the sealed blob, and
+raise that record durably and only ever upward, never lower it: `CurrentEpoch`
+after `Initialize` of a fresh barrier is its first value, and after every
+rotation the value `Rotate` returns is the epoch to raise it to, but only from
+a `Rotate` whose starting epoch was established independently of the blob: by
+`Initialize`, or by an `Unseal` of the state in hand with no
+`SetSealedRootKey` since. `SetSealedRootKey` on an unsealed barrier (a live
+reload) adopts the blob's epoch without verifying its `StateMAC`, which only
+`Unseal` checks, and a `Rotate` from that epoch, the host's scheduled or
+threshold rotation included, persists its successor with a valid MAC, so
+raising the record from that return value can make the genuine recovery blob
+unloadable. That value is
+not a trusted floor: `rotateLocked` takes `b.epoch + 1` and derives its DEK
+from the loaded blob's root key and salt, so after a replayed blob unseals,
+`Rotate` can name an epoch whose key the node already used, and raising the
+record does not detect or undo a replay at or above the floor. A replayed
+blob at or above `MinEpoch` authenticates and unseals, so the epoch read after
+`Unseal`, including the successor its restart rotation installs, can derive
+from that blob: after `Unseal` it must not raise the record beyond what it
+already holds. Known limit (tracked in #1659): the barrier cannot tell an
+honest restart from a replay at or above the floor, so after a restart the
+floor stays where the record holds it until the next `Rotate`; and the
+`StatePersister` can be handed an epoch that unseal has not verified, so it
+must not raise the record from what it receives. Do not derive it from the epochs live WAL
+segments or retained snapshots reference, such as the engine's global
+safe-purge floor: that is the value for `PurgeEpochsBefore`, it lags the current
+epoch, and every replayed sealed state at or above it is accepted.
 
 ### The load-generation fence: detecting a competing claim
 
@@ -372,7 +409,8 @@ makes single-writer a guarantee.
   heap. `Unseal` copies it into locked memory and wipes the heap copy at once,
   before MAC verification, encryptor resolution or DEK derivation, and a deferred
   wipe covers every other return.
-- **Epoch DEKs are protected the same way and are never opened.** Each is held in
+- **Epoch DEKs are protected the same way and are never opened.** Derivation
+  puts a DEK in an ordinary heap slice briefly; sealing it wipes that slice. Each is held in
   its own `Sealed` so a DEK can be re-derived, but neither `Encrypt` nor
   `Decrypt` touches one: both run off the `cipher.AEAD` cached per epoch in
   `b.ciphers`. Opening a key is a setup, rotation and rekey cost, not a per-frame
@@ -389,11 +427,15 @@ makes single-writer a guarantee.
   `PurgeEpochsBefore` returns, the barrier can no longer decrypt the epoch, and
   the epoch's sealed DEK has been wiped, but the cached AEAD's copy of it
   remains until garbage collection.
-- **`Decrypt` returns one generic error** (`ErrDecryptionFailed`) for every
-  failure mode (unknown epoch, authentication failure, corruption), so the error
-  type cannot be used as an oracle.
-- **Metadata leaks.** The outer WAL framing (`CRC32`, `Length`, `Type`) and the
-  `Epoch` are unencrypted, so a reader of the file sees record size
+- **`Decrypt` returns one generic error** (`ErrDecryptionFailed`) for an unknown
+  epoch, an authentication failure, corruption and a frame below the minimum
+  length, so the error type cannot be used as an oracle. Only a sealed barrier
+  (`ErrBarrierSealed`) is told apart. This holds when the barrier encrypts
+  itself. A strategy that supplies its own encryptor returns that encryptor's
+  errors: with `StrategyNone`, a short frame is `ErrCiphertextTooShort` and a
+  frame an encrypting strategy wrote is `ErrNoneStrategyEncryptedData`.
+- **Metadata leaks.** The outer WAL framing (`CRC32`, `Length`, `Type`,
+  `DurSeq`, `GenStart`) and the frame's `Epoch` and `AlgID` are unencrypted, so a reader of the file sees record size
   distribution, record type, and rotation epoch. Accepted: an attacker with
   local file read access is already high-privilege.
 - **Compress-then-encrypt** (Snappy → AEAD) when both are on. CRIME/BREACH-style
@@ -418,15 +460,25 @@ makes single-writer a guarantee.
 
 The host-wide choice and the per-shard choice are two independent axes
 (`WithBarrier` / `WithoutEncryption` for the first, `WithShardBarriers` for the
-second). Exactly one host-wide statement is required, and `WithoutEncryption`
+second). `NewHost` requires at least one of the three
+(`ErrAtRestEncryptionUnspecified`), and `WithoutEncryption`
 conflicts only with `WithBarrier` (`ErrAtRestEncryptionConflict`), so
 `WithShardBarriers` combines with either:
 
-- A shard whose resolver returns a barrier is encrypted under it, snapshots
-  and log alike, in every host-wide posture, including `WithoutEncryption` and
-  a `WithBarrier` barrier still in plaintext mode.
+- A shard whose resolver returns a barrier has its snapshots written under
+  it in every host-wide posture, including `WithoutEncryption`; they are
+  encrypted only when that barrier's strategy encrypts (a barrier built on
+  `NoneStrategy` encrypts nothing). Its log records
+  are under that barrier only on a multiplexing LogDB supplied through
+  `WithLogDB` that keeps a log per barrier: the default write-ahead log writes
+  every shard's log records through the `WithBarrier` barrier, so the per-shard
+  key then protects snapshots only (see the LogDB bullet below for what
+  `NewHost` and `StartShard` refuse).
 - A shard whose resolver returns `nil` takes the host-wide route: the
-  `WithBarrier` barrier, or plaintext when `WithoutEncryption` declared it.
+  `WithBarrier` barrier, or, under `WithoutEncryption`, no barrier from the
+  host. Its snapshots are then plaintext, and so are its log records on the
+  default write-ahead log; a LogDB supplied through `WithLogDB` keeps its
+  records as that store does.
   With neither, `StartShard` fails closed with `ErrShardBarrierUnresolved`.
 - A resolved barrier that is sealed fails `StartShard` with `ErrBarrierSealed`.
 - The LogDB must actually hold the shard under that barrier
@@ -475,8 +527,7 @@ A paused leader first hands off through the ordinary leader-transfer path to
 the active voter with the highest match index, bounded by one election timeout;
 otherwise it simply stops heartbeating. `ResumeShard` makes the replica a
 follower at its current term with a fresh, randomised election timeout; the
-term is unchanged, so nothing is persisted for it. No message type, field, or
-format version was added.
+term is unchanged, so nothing is persisted for it.
 
 A pause lives in memory only. A barrier sealed without a pause keeps the
 sealed-write hold described in [user.md](user.md#serve-requests-while-sealed).

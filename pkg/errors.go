@@ -98,6 +98,18 @@ var (
 	ErrAtRestEncryptionConflict = errors.New(
 		"quicraft: WithoutEncryption cannot be combined with WithBarrier")
 
+	// ErrNilPeerVerifier is returned by NewHost when WithPeerVerifier is
+	// given a nil hook, which would run no peer-verification exchange.
+	ErrNilPeerVerifier = errors.New(
+		"quicraft: WithPeerVerifier was given a nil PeerVerifier")
+
+	// ErrPeerVerifierWithoutTransport is returned by NewHost when
+	// WithPeerVerifier is combined with WithoutTransport (or
+	// TransportConfig.TransportDisabled): a host without a transport has no
+	// peer connection for the hook to check.
+	ErrPeerVerifierWithoutTransport = errors.New(
+		"quicraft: WithPeerVerifier cannot be combined with a disabled transport")
+
 	// ErrBarrierPlaintextLogDB is returned by NewHost when WithBarrier is
 	// configured together with a caller-supplied LogDB that does not encrypt
 	// at rest. The host-wide barrier is wired only into the DEFAULT WAL, so a
@@ -334,12 +346,24 @@ var (
 	// in progress for the shard.
 	ErrSnapshotInProgress = errors.New("quicraft: snapshot already in progress")
 
-	// ErrImportInProgress is returned by StartShard when an ImportSnapshot
-	// for the same shard is in progress. An import records a snapshot and
-	// compacts the log beneath it, so a node started over the shard's durable
-	// state mid-import would run on a log removed underneath it. The identical
-	// StartShard succeeds once the import returns.
+	// ErrImportInProgress is returned by StartShard, RemoveData and
+	// RelocateReplica when an ImportSnapshot, RemoveData or RelocateReplica of
+	// the same shard is in progress. An import records a snapshot and compacts
+	// the log beneath it, so a node started over the shard's durable state
+	// mid-import would run on a log removed underneath it; a node started
+	// mid-removal would run on data that is being deleted. The refused call
+	// changed nothing and is retried once the running one returns. After an
+	// import the identical StartShard succeeds; after a RemoveData that retired
+	// the replica, StartShard of that replica ID returns ErrReplicaRetired;
+	// after a relocation, StartShard must name the new DataDir.
 	ErrImportInProgress = errors.New("quicraft: snapshot import in progress for shard")
+
+	// ErrRelocateStale is returned by Host.RelocateReplica when the new
+	// directory does not hold the replica's recorded snapshot. The log is
+	// compacted up to that snapshot, so a copy without it misses state that
+	// exists nowhere else on this host. Copy the current directory again and
+	// repeat the call.
+	ErrRelocateStale = errors.New("quicraft: relocation target does not hold the recorded snapshot")
 
 	// ErrStopped is returned when an operation is interrupted because the
 	// shard or the engine stopped underneath it — a snapshot save or recovery
@@ -364,7 +388,8 @@ var (
 
 	// ErrLeaderHandlerNotRegistered is returned by ExecuteOnLeader when the
 	// shard's leader has no LeaderHandler registered for the shard (see
-	// Host.RegisterLeaderHandler). The request was not executed.
+	// Host.RegisterLeaderHandler). This leader did not execute the request;
+	// an attempt under an earlier term may have.
 	ErrLeaderHandlerNotRegistered = errors.New("quicraft: no leader handler registered for shard")
 
 	// ErrDraining is returned when a new proposal or read-index request
@@ -393,7 +418,8 @@ var (
 	// FileSize the snapshot's LogDB record claims. The second is the cause
 	// inside a *HostInitError with Field "snapshot_integrity" from StartShard;
 	// a runtime recovery that meets it is rejected rather than failing the shard
-	// (see SnapshotError). It is the engine's own sentinel, so both match.
+	// (see SnapshotError). ExportSnapshot refuses such a file too, before it
+	// writes anything. It is the engine's own sentinel, so both match.
 	ErrSnapshotSizeMismatch = engine.ErrSnapshotSizeMismatch
 
 	// ErrSnapshotCorrupt is returned when an encrypted snapshot frame has a
@@ -451,6 +477,11 @@ var (
 	// when a member in the initial members map has a zero replica ID or an
 	// empty address.
 	ErrInvalidMember = errors.New("quicraft: invalid member")
+
+	// ErrInvalidNodeIdentity is returned by Host.CloseMemberConnections when
+	// the identity is not "spki:" followed by 64 hex digits, the form
+	// Host.NodeIdentity and NodeIdentityFromCertificate return.
+	ErrInvalidNodeIdentity = errors.New("quicraft: invalid node identity")
 
 	// ErrSnapshotTooLarge is the sentinel form of SnapshotTooLargeError,
 	// returned when an imported snapshot artifact exceeds the configured
@@ -636,6 +667,66 @@ var ErrNodeIdentityChanged = transport.ErrNodeIdentityChanged
 // NodeIdentityChangedError is the error behind ErrNodeIdentityChanged,
 // naming the identity in force and the refused one.
 type NodeIdentityChangedError = transport.NodeIdentityChangedError
+
+// PeerVerifier is the host's peer-verification hook, set with
+// WithPeerVerifier. Prove returns the proof this node sends on one connection,
+// made over binding, the 32-byte TLS exporter value of its direction; the
+// proof is at most MaxPeerProofSize bytes and never empty. Verify checks the
+// proof the peer sent on the same connection: chain is the peer's verified
+// certificate chain, leaf first, and binding the exporter value the peer
+// proved over. A nil error accepts the peer. Both calls are bounded by the
+// exchange's context (the transport's 5-second dial timeout) and may run concurrently
+// for different connections. It is an alias of the transport interface.
+type PeerVerifier = transport.PeerVerifier
+
+// MaxPeerProofSize is the largest proof a PeerVerifier may return or a peer
+// may send, in bytes.
+const MaxPeerProofSize = transport.MaxPeerProofSize
+
+// ErrPeerVerification is matched by every *PeerVerificationError: a peer the
+// peer-verification exchange refused on one connection. It is the value the
+// internal transport package returns, so errors.Is matches through any
+// wrapping.
+var ErrPeerVerification = transport.ErrPeerVerification
+
+// PeerVerificationError is the error behind ErrPeerVerification: the remote
+// address, the direction, the step that refused the peer (Reason) and the
+// cause, the hook's own error included. EventListener.OnPeerVerificationFailed
+// carries it in ConnectionInfo.Err, and a dial it refused returns it wrapped.
+type PeerVerificationError = transport.PeerVerificationError
+
+// PeerVerificationReason names the step of the peer-verification exchange
+// that refused a peer.
+type PeerVerificationReason = transport.PeerVerificationReason
+
+// The reasons a *PeerVerificationError can carry.
+const (
+	// PeerVerificationNoProof: the peer sent no proof frame, another frame
+	// first, an empty proof or a malformed frame.
+	PeerVerificationNoProof = transport.PeerVerificationNoProof
+	// PeerVerificationHookRefused: this node's PeerVerifier.Verify refused
+	// the peer's proof.
+	PeerVerificationHookRefused = transport.PeerVerificationHookRefused
+	// PeerVerificationProveFailed: this node's PeerVerifier.Prove returned an
+	// error, an empty proof or one longer than MaxPeerProofSize.
+	PeerVerificationProveFailed = transport.PeerVerificationProveFailed
+	// PeerVerificationProofTooLarge: the peer's proof frame declares a proof
+	// longer than MaxPeerProofSize.
+	PeerVerificationProofTooLarge = transport.PeerVerificationProofTooLarge
+	// PeerVerificationUnknownVersion: the peer's proof carries a proof
+	// version this build does not know.
+	PeerVerificationUnknownVersion = transport.PeerVerificationUnknownVersion
+	// PeerVerificationTimedOut: the exchange did not finish within its bound.
+	PeerVerificationTimedOut = transport.PeerVerificationTimedOut
+	// PeerVerificationRefusedByPeer: the peer closed the connection because
+	// it refused this node's proof.
+	PeerVerificationRefusedByPeer = transport.PeerVerificationRefusedByPeer
+	// PeerVerificationZeroRTT: the connection used 0-RTT.
+	PeerVerificationZeroRTT = transport.PeerVerificationZeroRTT
+	// PeerVerificationNoBinding: the connection's TLS state gave no exporter
+	// value or no verified peer chain.
+	PeerVerificationNoBinding = transport.PeerVerificationNoBinding
+)
 
 // The remaining causes a *MTLSReloadError can carry, for errors.Is matching.
 var (
@@ -1041,6 +1132,12 @@ type SnapshotSizeMismatchError struct {
 // Error returns a human-readable description of the size mismatch.
 func (e *SnapshotSizeMismatchError) Error() string {
 	return fmt.Sprintf("quicraft: snapshot reassembled size %d does not match declared FileSize %d", e.Actual, e.Declared)
+}
+
+// Is reports whether target is ErrSnapshotSizeMismatch, so a caller matching
+// the sentinel finds a size mismatch however it was detected.
+func (e *SnapshotSizeMismatchError) Is(target error) bool {
+	return target == ErrSnapshotSizeMismatch
 }
 
 // SnapshotFailedError reports a snapshot operation the engine's snapshot pool
@@ -1517,9 +1614,8 @@ var ErrImportLayoutUnknown = errors.New("quicraft: snapshot import cannot determ
 // shard's snapshot-tree root can be neither discovered nor asserted.
 //
 // StartShard records Config.DataDir in the shard's LogDB bootstrap record, so
-// the layout is normally discovered. A shard started with join=true records no
-// bootstrap, and a record written before the field existed carries no DataDir;
-// in those cases the import must be told explicitly with WithImportDataDir
+// the layout is normally discovered. A replica that joined before StartShard
+// recorded joins has no bootstrap record; in that case the import must be told explicitly with WithImportDataDir
 // (pass "" to assert the shard has no DataDir).
 //
 // It fails closed rather than assuming NodeHostDir because a wrong assumption
@@ -1576,6 +1672,51 @@ func (e *ImportMembershipInvalidError) Error() string {
 // Is reports whether target matches the sentinel ErrImportMembershipInvalid.
 func (e *ImportMembershipInvalidError) Is(target error) bool {
 	return target == ErrImportMembershipInvalid
+}
+
+// ErrImportMembershipUnsafe is the sentinel for *ImportMembershipUnsafeError.
+var ErrImportMembershipUnsafe = errors.New("quicraft: snapshot import with a new member list is unsafe on this replica")
+
+// ImportMembershipUnsafeError is returned by Host.ImportSnapshot when
+// WithImportMembership is asked for a member list that cannot be restarted
+// safely: one naming more replicas than the importing one, or an importing
+// replica whose log goes past the snapshot.
+//
+// A rewritten member list is safe only when exactly one replica starts from
+// it, and that replica holds nothing the snapshot does not. Several replicas
+// restarted from one list can each elect under it while holding different
+// logs, and a replica whose log runs past the snapshot keeps entries, and the
+// votes it cast for them, that the new configuration never agreed on. The
+// import is refused before anything is written.
+//
+// The remedy is the same for both: import under a new replica ID as the only
+// member, on a host holding no data for the shard, then add the other replicas
+// back, with new IDs, one at a time. Keep every surviving replica's data until
+// the restored data has been checked: its log may hold the last copy of a
+// committed write.
+type ImportMembershipUnsafeError struct {
+	// ShardID is the shard the import was for.
+	ShardID uint64
+	// ReplicaID is the importing replica.
+	ReplicaID uint64
+	// Reason states which of the two rules the import broke.
+	Reason string
+}
+
+// Error returns a description of the refusal and its remedy.
+func (e *ImportMembershipUnsafeError) Error() string {
+	return fmt.Sprintf(
+		"quicraft: shard %d replica %d: WithImportMembership refused: %s; import under a "+
+			"new replica ID as the only member on a host holding no data for the shard, then "+
+			"add the other replicas back with new IDs one at a time; keep every surviving "+
+			"replica's data until the restored data has been checked",
+		e.ShardID, e.ReplicaID, e.Reason,
+	)
+}
+
+// Is reports whether target matches the sentinel ErrImportMembershipUnsafe.
+func (e *ImportMembershipUnsafeError) Is(target error) bool {
+	return target == ErrImportMembershipUnsafe
 }
 
 // ImportWireVersionError is returned by Host.ImportSnapshot when the
@@ -1654,15 +1795,13 @@ var errRemoveDataLayoutConflict = errors.New("quicraft: RemoveData refused: the 
 // replica and report success while its snapshot survives in the other tree,
 // so RemoveData refuses before anything is retired, deleted or recorded.
 //
-// To repair, start the replica again under the DataDir its bootstrap record
-// states and make sure a new entry has been committed and applied on it (for
-// example propose a no-op or any write to the shard and wait for this replica
-// to apply it): a snapshot request on a replica whose applied index has not
-// advanced past its latest snapshot takes nothing and returns index 0, which
-// leaves the snapshot record in the old tree. Then request a snapshot and
-// confirm it reports an index greater than the one the old record held; only
-// then stop the replica and retry RemoveData. Finally delete SnapshotDir,
-// which no record references any more. It matches ErrInvalidOperation under errors.Is.
+// StartShard refuses such a replica, so it cannot be repaired by starting it.
+// To repair, copy the replica's directory from the tree that holds
+// SnapshotDir to the same place under the DataDir the bootstrap record
+// states, keeping the original, and call Host.RelocateReplica with that
+// DataDir: it checks the copy against the recorded snapshot and moves the
+// snapshot record into the bootstrap record's tree. Then retry RemoveData,
+// and finally delete the original tree, which no record references any more. It matches ErrInvalidOperation under errors.Is.
 type removeDataLayoutConflictError struct {
 	// ShardID is the shard whose data removal was refused.
 	ShardID uint64

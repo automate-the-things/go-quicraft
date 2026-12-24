@@ -31,6 +31,10 @@ var (
 	// is already in progress.
 	ErrTransferInProgress = errors.New("raft: leadership transfer in progress")
 
+	// ErrLogMemoryFull is returned when a leader refuses a forwarded
+	// proposal because its shard or host log memory limit is reached.
+	ErrLogMemoryFull = errors.New("raft: log memory limit reached")
+
 	// ErrNodeNotFound is returned when the target node is not in the
 	// current cluster membership.
 	ErrNodeNotFound = errors.New("raft: target node not found in membership")
@@ -267,14 +271,19 @@ var (
 	ErrReadIndexRespNotFromLeader = errors.New("raft: read index response from a replica that is not the leader")
 
 	// ErrReservedEntryType is returned when a Propose carries an entry whose
-	// masked type is not one a client may propose. Only EntryNormal,
-	// EntryConfigChange, and EntryEncodedEntry originate from legitimate
-	// Host-side construction. EntryInitialMembership and EntryMetadata are
-	// produced only internally (bootstrap seeding and the leader's witness
-	// metadata path); a follower-forwarded wire Propose carrying one would
-	// otherwise wedge membership changes (an injected EntryInitialMembership
-	// keeps hasConfigChangeToApply true) or land a payload-less metadata entry
-	// in the durable log. The batch is rejected before any state mutation.
+	// type is not one a client may propose: any Type with a bit outside
+	// proto.EntryTypeMask is refused outright (no masking first), and the
+	// remaining value must be EntryNormal, EntryConfigChange, or
+	// EntryEncodedEntry, the only types legitimate Host-side construction
+	// produces. EntryInitialMembership and EntryMetadata are produced only
+	// internally (bootstrap seeding and the leader's witness metadata path); a
+	// follower-forwarded wire Propose carrying one would otherwise wedge
+	// membership changes (an injected EntryInitialMembership keeps
+	// hasConfigChangeToApply true) or land a payload-less metadata entry in the
+	// durable log. The invalid entry is refused alone, before it touches any
+	// state: the other entries of the batch are appended in order, and the
+	// leader reports the refusal in a ProposalEntriesRefusedError that pairs
+	// each refused entry with this error (a forwarded proposer is not told).
 	ErrReservedEntryType = errors.New("raft: proposed entry carries a reserved entry type")
 
 	// ErrHeartbeatNotFromLeader is returned when a Heartbeat names a sender
@@ -322,6 +331,22 @@ var (
 	// replica with no leader yet (leaderID == noLeader) accepts, which keeps
 	// first contact after an election and the candidate step-down path working.
 	ErrSnapshotNotFromLeader = errors.New("raft: install snapshot from a replica that is not this shard's leader")
+
+	// ErrSnapshotLogUnreadable is returned when an InstallSnapshot above the
+	// commit index arrives and the term of this replica's log entry at the
+	// snapshot's index cannot be read. Without that term there is no proof the
+	// entry conflicts with the snapshot, and entries above it may already have
+	// been acknowledged, so the snapshot is refused: no acknowledgement is sent
+	// and nothing is recorded. The leader sends it again later.
+	ErrSnapshotLogUnreadable = errors.New("raft: install snapshot refused, the log's term at the snapshot index cannot be read")
+
+	// ErrSnapshotPending is returned when an InstallSnapshot matches this
+	// replica's log in term at its index while another snapshot is still
+	// waiting to be saved. Keeping the entries above it would advance the
+	// log past a snapshot the engine has not been handed, and restoring would
+	// drop entries that may already have been acknowledged, so the snapshot is
+	// refused. The leader sends it again; by then the first one is saved.
+	ErrSnapshotPending = errors.New("raft: install snapshot refused, another snapshot is waiting to be saved")
 
 	// ErrReadIndexContextNotIssued is returned when a HeartbeatResp echoes a
 	// ReadIndex correlation context greater than any this leader has issued.

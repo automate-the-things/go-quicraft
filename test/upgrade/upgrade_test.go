@@ -5,7 +5,6 @@ package upgrade
 import (
 	"fmt"
 	"testing"
-	"time"
 )
 
 // bothModes runs fn once without and once with at-rest encryption.
@@ -41,9 +40,16 @@ func finish(h *harness) {
 }
 
 // rollingUpgrade restarts each replica in turn on the new build over its
-// directories, under constant writes. With killed set, every second replica
-// is SIGKILLed instead of stopped, and the first is SIGKILLed again right
-// after its first start on the new build.
+// directories, under constant writes. Each first starts on the new build
+// isolated from its peers (no transport) and must serve a write it applied
+// before it stopped, recovered from its own directories, while the transport
+// boundary shows it reached none of them: the harness holds its raft address
+// and it owns no UDP socket, and it lacks a write they committed while it was
+// stopped (#1512, #1537). With killed set, every second replica is SIGKILLed
+// instead of stopped, and the first is SIGKILLed again on its first
+// new-build start, held at the checkpoint after StartShard has returned (its
+// WAL open, its shard started) and before it serves, and must have died by
+// that SIGKILL.
 func rollingUpgrade(t *testing.T, encrypted, killed bool) {
 	oldB, newB := builds(t)
 	h := newHarness(t, encrypted)
@@ -51,6 +57,10 @@ func rollingUpgrade(t *testing.T, encrypted, killed bool) {
 	for i, r := range h.reps {
 		ids := dirIDs(t, r)
 		before := h.puts.Load()
+		step := fmt.Sprintf("upgrade of replica %d", r.id+1)
+		// The marker is applied on r (a linearizable read on r saw it) before
+		// it stops; it must come back from r's own directories.
+		mk, mv := h.readAfterStep(r, "marker before the "+step)
 		how := "stopped"
 		if killed && i%2 == 1 {
 			h.kill(r)
@@ -58,22 +68,33 @@ func rollingUpgrade(t *testing.T, encrypted, killed bool) {
 		} else {
 			h.shutdown(r)
 		}
-		h.start(r, newB)
+		// A write the peers commit while r is stopped: the isolated r must
+		// not hold it. From r's first new-build start until the isolation
+		// check, the harness holds r's raft address, r's transport boundary.
+		peer := h.reps[(i+1)%len(h.reps)]
+		ik, _ := h.readAfterStep(peer, "write while replica stopped in the "+step)
+		terms := h.peerTerms(r, step)
+		held := h.holdRaftAddr(r, step)
 		if killed && i == 0 {
-			time.Sleep(150 * time.Millisecond)
-			h.kill(r)
-			h.start(r, newB)
-			how += ", then SIGKILLed right after its first start on the new build"
+			h.startIsolatedHeld(r, newB, "shard-started")
+			h.killAtCheckpoint(r, "shard-started")
+			how += ", then SIGKILLed on the new build held after StartShard had returned, before it served"
 		}
+		// Isolated from its peers, the new build must serve the marker from
+		// what it recovered locally; only then does it rejoin.
+		h.startIsolated(r, newB)
+		h.waitLocal(r, mk, mv, step)
+		h.assertIsolated(r, ik, held, terms, step)
+		h.shutdown(r)
+		h.start(r, newB)
 		h.waitServing(r)
 		if got := dirIDs(t, r); got != ids {
 			h.fatalf("replica %d came back on other directories: %s, was %s", r.id+1, got, ids)
 		}
-		step := fmt.Sprintf("upgrade of replica %d", r.id+1)
 		h.readAfterStep(r, step)
 		h.waitAcks(10, "after the "+step)
 		n := h.converge(step)
-		t.Logf("%s: %s, restarted on the new build over %s; %d writes acknowledged during the step; all %d acknowledged writes on every replica",
+		t.Logf("%s: %s, recovered its marker write on the new build isolated from its peers, restarted over %s; %d writes acknowledged during the step; all %d acknowledged writes on every replica",
 			step, how, ids, h.puts.Load()-before, n)
 	}
 	for _, r := range h.reps {

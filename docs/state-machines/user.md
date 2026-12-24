@@ -1,7 +1,7 @@
 # State Machines — Usage
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/sm`, `pkg/sm/kv` ·
-> Last verified: 2026-10-11
+> Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 This is the part of go-quicraft you write code against. You implement one
@@ -10,7 +10,7 @@ snapshotting and recovery.
 
 ## Before you start
 
-- Go 1.27 or later, with `github.com/jeremyhahn/go-quicraft` as a dependency.
+- Go 1.27.5 or later, with `github.com/jeremyhahn/go-quicraft` as a dependency.
 - Make sure your `Update` is deterministic. Every replica applies the same
   entries in the same order and must reach the same state: no clock, no random
   source, no network call, no dependence on map iteration order. Nothing checks
@@ -29,6 +29,14 @@ Start with `StateMachine`. Moving up a tier later is a contained change.
 ## Write a basic state machine
 
 ```go
+import (
+	"context"
+	"encoding/binary"
+	"io"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/sm"
+)
+
 type Counter struct{ n uint64 }
 
 func (c *Counter) Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error {
@@ -58,7 +66,8 @@ func (c *Counter) RecoverFromSnapshot(ctx context.Context, r io.Reader, stopper 
 func (c *Counter) Close(ctx context.Context) error { return nil }
 ```
 
-Register it:
+Register it. `host`, `members` and `cfg` come from
+[`../multi-group-host/user.md`](../multi-group-host/user.md):
 
 ```go
 err := host.StartShard(members, false,
@@ -77,7 +86,11 @@ Use the typed wrapper for your tier (`NewCreateFunc`, `NewConcurrentCreateFunc`,
 calls, so write every `results[i]`. What you write comes back to the proposer
 through `RequestState.Result()`.
 
-- `Data` is optional.
+- `Data` is optional. For an entry proposed under a client session, keep it at
+  or below 64 MiB: the session table caches the result until the client
+  acknowledges it, and the snapshot reader refuses a longer one, so while such
+  a result is cached every snapshot of the shard fails, until the client
+  acknowledges it or its session ends.
 - A payload you cannot decode gets `sm.ResultInvalidCommand`, with your state
   left unchanged. Do not return an error for it: the entry is committed, so an
   error would fail the shard on every replica.
@@ -231,8 +244,9 @@ Other shards keep running. `OnShardFailed` fires once. Return errors instead of
 panicking. A panic in `SaveSnapshot` is different: the shard keeps running and
 the snapshot request fails.
 
-**Lookups block during writes.** On the basic tier that is guaranteed. If you
-need concurrent reads, implement `ConcurrentStateMachine`.
+**Lookups block during writes.** On the basic tier that is guaranteed; a read
+gives up waiting when its context is done. If you need concurrent reads,
+implement `ConcurrentStateMachine`.
 
 **Hash mismatches between replicas at the same index on a concurrent state
 machine.** `GetHash` is reading part-way through a batch. Hold the same lock

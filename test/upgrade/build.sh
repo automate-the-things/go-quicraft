@@ -21,14 +21,19 @@ root=$(git rev-parse --show-toplevel)
 
 # resolve prints the commit a ref names, or nothing.
 resolve() {
-	git -C "$root" rev-parse -q --verify "$1^{commit}" 2>/dev/null || true
+	# --end-of-options: a ref starting with - is a name, never an option.
+	git -C "$root" rev-parse -q --verify --end-of-options "$1^{commit}" 2>/dev/null || true
 }
 
 fetched=0
 fetch_tags() {
 	[ "$fetched" -eq 0 ] || return 0
 	fetched=1
-	git -C "$root" fetch --tags -q 2>/dev/null ||
+	# A shallow clone (CI's checkout) stays shallow: the build needs only the
+	# tagged commit's tree, not its history.
+	depth=
+	[ "$(git -C "$root" rev-parse --is-shallow-repository)" != true ] || depth=--depth=1
+	git -C "$root" fetch --tags -q $depth 2>/dev/null ||
 		echo "test/upgrade/build.sh: git fetch --tags failed; using the local refs" >&2
 }
 
@@ -58,7 +63,7 @@ out=$(cd "$out" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
-git -C "$root" archive --format=tar "$old" | tar -x -C "$tmp" || fail "cannot unpack UPGRADE_FROM=$ref ($old)"
+git -C "$root" archive --format=tar "$old" -- | tar -x -C "$tmp" || fail "cannot unpack UPGRADE_FROM=$ref ($old)"
 rm -rf "$tmp/test/upgrade/node"
 mkdir -p "$tmp/test/upgrade"
 cp -R "$root/test/upgrade/node" "$tmp/test/upgrade/node"

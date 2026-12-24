@@ -27,8 +27,8 @@ import (
 // Frame layout: [Magic:2 | Version:1 | Flags:1 | Length:4 | Payload:Length]
 //
 // Magic:   0x51 0x43 ("QC" for QuicRaft)
-// Version: 0x01
-// Flags:   bitfield for compression, batching hints, etc.
+// Version: WireVersion; receivers accept it or PreviousWireVersion
+// Flags:   FlagCompressed, FlagSnapshot; FlagPeerProof alone on a proof frame
 // Length:  uint32 big-endian, max 16MB
 // Payload: serialized proto.MessageBatch or other data
 const (
@@ -39,9 +39,10 @@ const (
 	MagicByte1 byte = 0x43
 
 	// WireVersion is the frame header's wire format version. Like every other
-	// format in this repository it is PINNED at 1 for the whole pre-release
-	// period: a layout change is made in place and every peer is rebuilt, so
-	// the number does not move for it. Receivers gate on EXACT equality; see
+	// format in this repository it was PINNED at 1 until v1.0.0-rc.1: a layout
+	// change was made in place and every peer was rebuilt. From v1.0.0-rc.1 it
+	// bumps with every frame layout change, as the transport version does.
+	// Receivers accept it or PreviousWireVersion, a closed set; see
 	// ValidateFrameHeader and docs/compatibility/architecture.md.
 	WireVersion byte = 0x01
 
@@ -87,10 +88,15 @@ const (
 const MaxReplicationPayloadBytes = int(MaxFrameSize) - FrameHeaderSize - batchFramingReserve
 
 // config.MaxReplicationPayloadBytes duplicates this value because this package
-// imports pkg/config (so config cannot import back). This assertion fails the
-// build if the two ever drift: config uses it to reject a MaxApplyEntrySize
-// that would make raft build replication batches this transport cannot frame.
-const _ = uint64(MaxReplicationPayloadBytes) - config.MaxReplicationPayloadBytes
+// imports pkg/config (so config cannot import back). These two assertions fail
+// the build if the two ever drift: each subtraction overflows uint64 when its
+// right side is the larger value. config uses the value to reject a
+// MaxApplyEntrySize that would make raft build replication batches this
+// transport cannot frame.
+const (
+	_ = uint64(MaxReplicationPayloadBytes) - config.MaxReplicationPayloadBytes
+	_ = config.MaxReplicationPayloadBytes - uint64(MaxReplicationPayloadBytes)
+)
 
 // Send-side framing admission control.
 //
@@ -261,6 +267,8 @@ func ValidateFrameHeaderWindow(buf []byte, w WireWindow) error {
 	}
 	// An undefined bit (from a peer, or a later build that adds a flag)
 	// would have the body parsed under the old meaning; refuse it instead.
+	// FlagPeerProof is left out on purpose: only readPeerProofFrame reads a
+	// proof frame, so on a message or snapshot stream it is refused here.
 	if FrameFlags(buf[3])&^(FlagCompressed|FlagSnapshot) != 0 {
 		return ErrUnknownFrameFlags
 	}

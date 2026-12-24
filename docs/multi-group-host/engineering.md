@@ -107,15 +107,19 @@ StartShard(members, join, create, cfg)
   |     sealed one fails (ErrBarrierSealed), and the LogDB must hold the
   |     shard under it (ErrShardBarrierLogDBMismatch)
   |  5. Refuse: already running (ErrShardAlreadyExists), a concurrent start
-  |     (ErrShardNotReady), an import in progress (ErrImportInProgress), a
+  |     or a close still finishing (ErrShardNotReady), an import in progress (ErrImportInProgress), a
   |     retired replica ID (*ReplicaRetiredError), a cfg.DataDir other than
   |     the one the replica's bootstrap record, pending RemoveData intent or
-  |     snapshot record names (matches ErrInvalidOperation)
+  |     snapshot record names (matches ErrInvalidOperation), a recorded
+  |     snapshot outside the tree cfg.DataDir or NodeHostDir selects
+  |     (*SnapshotOutsideDataDirError)
   |  6. recoverLogReader (see Crash recovery)
   |  7. Membership:
   |     - recovered from a snapshot: used as is
-  |     - persisted entries but no snapshot: reconstructed from the
-  |       committed log (the index-1 entry plus committed config changes)
+  |     - persisted entries but no snapshot: read from the
+  |       committed index-1 entry; any other entry type there is refused
+  |       (*BootstrapEntryMissingError). Later committed config changes
+  |       are applied as the committed entries are replayed
   |     - first start: seeded from members, Config.Witness,
   |       Config.MemberIdentities and the session policy, and written as
   |       EntryInitialMembership at index 1
@@ -126,7 +130,8 @@ StartShard(members, join, create, cfg)
   |  9. Create the replica's snapshot directory; rsm.NewStateMachine(...)
   |     (type detection DiskSM > ConcurrentSM > StateMachine); Open
   | 10. Recover the recorded snapshot, if any: in-memory tiers always, an
-  |     on-disk state machine only when Open returned 0
+  |     on-disk state machine only when Open returned 0 or an index below
+  |     the snapshot's
   | 11. Save the bootstrap record with DataDir: the members' addresses on a
   |     non-join start, Join set and no addresses on a join
   | 12. engine.NewNode(...); engine.LoadNode(node), on step worker
@@ -176,17 +181,19 @@ with no decryption every record reads as payload type `0x00`. Skipping them
 would boot the node as an empty replica that votes with no memory of its prior
 votes. Check the barrier wiring before suspecting the disk. The other cause is a
 directory written by a build whose record layout differs (a retired payload type
-is never reallocated, so it lands here too); wipe and re-sync.
+is never reallocated, so it lands here too); replace the node's replicas under
+new replica IDs ([Replace a replica whose storage is lost](user.md#replace-a-replica-whose-storage-is-lost)).
 
 ### On-disk state machines
 
 `rsm.StateMachine.Open` delegates to the user's `DiskStateMachine.Open`, which
-returns its last applied index. A non-zero index makes the state machine's own
-database authoritative: `StartShard` does not recover the recorded snapshot,
-which would roll the database back to the snapshot index, and seeds the applied
-markers from `Open`'s index, clamped to the recovered commit index. When `Open`
-returns 0 and a snapshot is recorded (an import, or a lost database), the
-snapshot is recovered exactly as for the in-memory tiers below.
+returns its last applied index. An index at or above the recorded snapshot's
+makes the state machine's own database authoritative: `StartShard` does not
+recover the snapshot, which would roll the database back to the snapshot index,
+and seeds the applied markers from `Open`'s index, clamped to the recovered
+commit index. When `Open` returns 0 or an index below the recorded snapshot's (an
+import, a lost or older database), the snapshot is recovered exactly as for the
+in-memory tiers below.
 
 ### In-memory state machines
 
@@ -282,14 +289,29 @@ intact on disk and unreachable.
 
 **This loses data by design.** Rewriting membership discards Raft's safety
 argument. The excluded replicas may hold committed entries the imported snapshot
-lacks, and nothing will reconcile that: acknowledged writes can be lost. Two
-preconditions are yours to establish:
+lacks, and nothing will reconcile that: acknowledged writes can be lost. The
+excluded replicas must be permanently gone: a partitioned replica that comes
+back to a configuration it was written out of is told it is not a member while
+still holding entries the new configuration never saw.
 
-1. The excluded replicas are permanently gone. A partitioned replica that comes
-   back to a configuration it was written out of is told it is not a member
-   while still holding entries the new configuration never saw.
-2. Every survivor gets the same membership map. Different maps create two
-   configurations that each believe they are authoritative: split-brain.
+**One replica restarts from the snapshot; the others are added back.** A new
+member list (`WithImportMembership`) names only the importing replica, and that
+replica's log must not go past the snapshot. Several replicas restarted from one
+list can each elect under it while holding different logs, and a replica whose
+log runs past the snapshot keeps entries, and votes, the new configuration never
+agreed on. `ImportSnapshot` refuses both before it writes anything, with
+`*ImportMembershipUnsafeError` (matching `ErrImportMembershipUnsafe`), whose
+remedy is the procedure below: import under a new replica ID, on a host holding
+no data for the shard. Keep every surviving replica's data until the restored
+data has been checked: its log may hold the last copy of a committed write.
+
+**Exactly one host restores.** The library sees one host at a time and cannot
+tell that a second host is restoring the same shard, so this rule is the
+operator's. Before a second attempt on another host, stop the first and remove
+its data for this shard (`SyncRemoveData`). After the restore, the other
+survivors join the restored replica as new replicas (step 6); none of them
+imports. `ImportSnapshot` logs a warning naming this rule on every import with
+a new member list.
 
 Procedure:
 
@@ -299,11 +321,265 @@ Procedure:
    advanced replica is lost.
 2. **Export a snapshot from it while its shard is still loaded.**
    `ExportSnapshot` refuses a stopped shard with `ErrShardNotFound`. It exports
-   the latest snapshot recorded in LogDB, not the log after it, so request a
-   snapshot on it first (`RequestSnapshot`; a snapshot is local and needs no
-   quorum) for the artifact to hold everything it has applied.
+   the latest snapshot recorded in LogDB, not the log after it, and step 6
+   deletes this replica's log, which may hold acknowledged writes the artifact
+   lacks. So the artifact must cover every entry the replica knows to be
+   committed, and that **committed boundary** must be one the replica has
+   finished applying and can no longer move past. A stationary
+   `ShardInfo.LastApplied` alone is not that boundary: committed entries can
+   wait in the apply pipeline for longer than several election timeouts and
+   apply after the last check, up to `StopShard`. Nor is a `DiagRaftState`
+   copy on its own: it carries no publication time, and a step worker held
+   in synchronous work (a metrics callback, say) keeps returning its last
+   copy while a message that raises the commit index waits in its inbox.
+   Snapshots run on the snapshot pool, not the step worker, so a successful
+   `SyncRequestSnapshot` or `ExportSnapshot` shows nothing about it either.
+   1. **Isolate the exporter.** A peer can tell the exporter of a higher
+      commit index, so the exporter must stop hearing from every other
+      survivor before step 2.2 starts. `StopShard` on a peer is not enough:
+      it unloads the shard but leaves the host's transport running, and
+      messages the shard already handed to it, or that are already on the
+      wire, can still reach the exporter after `StopShard` returns. Close
+      each other survivor's host (`Host.Close`). Close stops the host's
+      transport last: from then on it sends nothing, and its connections to
+      the exporter are closed. A host that serves other shards and must stay
+      up instead gets its traffic to the exporter's Raft address blocked at
+      the network, after `StopShard` on this shard. Before closing or blocking each other survivor,
+      fence its writes and read the end of the log it stored:
+      `StopShard(7)`, then `StartShard` under its old replica ID with its
+      old member list and `cfg`, then read `LogRange(7)` and keep its
+      `LastIndex` (see 2.3, "Compare `B` with the stored logs"). Do not
+      read `LogRange` on the running shard instead: it reports the range
+      the shard has registered in memory, and the commit worker
+      acknowledges an append (`ReplicateResp`) once it is stored but
+      before it registers it there, so a delayed commit worker leaves the
+      in-memory range below an entry that is already stored, acknowledged
+      and committed. `StopShard` returns only once the commit worker will
+      store nothing more for the old incarnation, and the new incarnation
+      rebuilds its range from LogDB, so the value read after the restart
+      covers every entry the survivor stored. Anything the restarted
+      shard stores later only raises the value. Read after quorum was
+      lost, it covers every entry this survivor stored as one of a quorum
+      that committed it: that quorum acknowledged the entry before it
+      committed, and so before the loss. Then close the host, or stop the
+      shard again and put the block in place.
+      Start step 2.2 only after every `Close` has returned, or the block is
+      in place. Messages the
+      exporter received before that are handled by the fence of 2.2.
+      Nothing then commits on the exporter: it has no quorum and hears from
+      nobody. Until step 6 removes data, a closed survivor may still be
+      started again under its old replica ID if the procedure is abandoned.
+   2. **Record the known commit index, then fence the step worker: restart
+      the exporter's shard.** First run the drain check of 2.3 once and keep
+      the value it settles on as `K`: the commit index the exporter knows
+      before the restart. A stale copy can only make `K` lower than what the
+      replica knew, never higher. Then `StopShard(7)` on the exporter, and
+      `StartShard` under its old replica ID with its old member list and
+      `cfg`, on the same host. `StopShard` returns only
+      once the step worker has let go of the shard, so a worker held in
+      synchronous work holds the stop, and the procedure, with it. The new
+      incarnation recovers its commit index from LogDB, and its
+      `DiagRaftState` reads `Committed` 0 until its own step worker first
+      publishes, so every non-zero copy read from here on was published by
+      the new incarnation. With every peer cut off in 2.1, nothing can raise
+      that commit index again, so a copy whose `Processed` has reached its
+      `Committed` cannot fall behind the replica. The restart keeps only the
+      commit index the replica stored. An index it had learned but not yet
+      stored when it stopped is gone, and the entries up to it would be
+      missing from the artifact. The step worker can learn a higher commit
+      index, and enter synchronous callbacks, before it hands the update to
+      the commit worker; `StopShard` marks the incarnation unloaded first,
+      and the commit worker then drops that update unstored. Its
+      `DiagRaftState` copy, published only from a tick, may never have
+      shown the higher index, so `K` can equal `B` and still miss it. `K` is
+      only a floor. What catches the dropped index is the stored log. A
+      committed entry is stored on each replica of the quorum that
+      committed it, and a replica stores an entry no later than a commit
+      index covering it. So an entry the exporter learned was committed is,
+      after the restart, in its own stored log or, when it was not yet
+      stored there, in the stored log of a survivor read in 2.1 (or only on
+      a lost replica, from which nothing recovers it). 2.3 refuses a
+      boundary below the end of any survivor's stored log. An entry the
+      replica never learned was committed is not in the artifact either way.
+      If the check before the restart does not settle, or `StopShard` does
+      not return, there is no boundary (see below).
+   3. **Wait for the apply pipeline to drain.** Read `DiagRaftState(7)`,
+      `DiagShardGates(7)` and `ShardInfo(7)` until `Committed`, `Processed`
+      (the highest index handed to the apply pipeline) and `LastApplied` are
+      one value, `ApplyInFlight` is 0, and all of it holds across reads
+      spanning several election timeouts. `Committed` reads 0 until the
+      replica first publishes its diagnostics; keep reading. That value is
+      the boundary `B`: the replica's known committed index, fully applied.
+
+      **Compare `B` with `K`.** If `B` is below `K`, stop and export
+      nothing: the restart dropped a commit index the replica knew, the
+      artifact would lack the entries between `B` and `K`, and step 6 would
+      delete the last copy of them. Keep every survivor's data (see below)
+      and begin again from step 1. `K` stays a floor for every later
+      attempt, whichever survivor exports: a boundary below it is refused
+      the same way. If no survivor reaches `K`, the survivors alone cannot
+      restore the shard without losing committed writes. Bring a lost
+      replica back with its data so the shard regains quorum instead.
+
+      **Compare `B` with the stored logs.** `K` comes from a diagnostics
+      copy and can miss a commit index the replica learned but never
+      stored (see 2.2), so it cannot show on its own that nothing was
+      dropped. The stored logs can: read the exporter's `LogRange(7)` once
+      `B` has settled, and take `L`, the highest `LastIndex` among it and
+      the values read from the other survivors in 2.1. `LastIndex` is read
+      from the log the new incarnation recovered from LogDB, so a dropped
+      update cannot hide from it, and nothing appends to it: the exporter
+      is isolated and cannot lead. If `B` is below `L`, stop and export
+      nothing, as for `K`: an entry between `B` and `L` may be one the
+      replica knew was committed, and no call tells it from an entry that
+      never committed, so step 6 could delete the last copy of a committed
+      write. Keep every survivor's data and bring a lost replica back with
+      its data so the shard regains quorum instead. `L` stays a floor for
+      every later attempt, as `K` does. A boundary of at least `L` loses no
+      entry any survivor stored.
+
+      `DiagRaftState` is a copy the shard publishes from its tick, and a
+      shard that is failed, paused or held on a sealed log write is not
+      ticked, so its `Committed` and `Processed` hold still without the
+      replica being drained. A read counts towards the quiet window only
+      when all of these hold; any other read starts the window again:
+      - `ShardInfo(7).Health` is not `ShardError` (a failed shard). Do not
+        take a boundary from a failed replica.
+      - `ShardInfo(7).Paused` is false. Resume a paused shard
+        (`ResumeShard`) first.
+      - The barrier that guards this shard's log reads unsealed. That is
+        `host.IsSealed()` on a host with one barrier. On a host built with
+        `WithShardBarriers`, it is `IsSealed()` of the barrier the resolver
+        returns for shard 7 (the host barrier only when it returns nil);
+        `host.IsSealed()` reports the host barrier alone and says nothing
+        about a shard barrier. Unseal first.
+
+      These conditions, with the fence of 2.2, are how a read knows its
+      `DiagRaftState` copy is fresh: no call reports when the copy was
+      published, and a shard publishes only while it is ticked and its step
+      worker is free. The fence rules out a copy older than the restart; the
+      conditions rule out a shard that stopped publishing since. Without the
+      fence, the conditions alone can accept a stale copy from a stalled
+      worker. A failed shard stops publishing, so
+      its last copy can predate an entry that committed and then failed to
+      apply; `LastApplied` stays below that entry, `ApplyInFlight` returns
+      to 0, and the frozen `Committed` and `Processed` can agree with
+      `LastApplied` indefinitely on an obsolete boundary. So in each read,
+      take `ShardInfo(7)` after `DiagRaftState(7)` and `DiagShardGates(7)`:
+      a shard that failed before its copy was read then reports
+      `ShardError` in the same read. A replica that reads `ShardError` at
+      any point of step 2, before or after the export, yields no boundary.
+      `SyncRequestSnapshot` and `ExportSnapshot` can still succeed on a
+      failed shard; their success shows nothing about its boundary.
+
+      **A shard held on a sealed write gives no boundary.** A held shard is
+      frozen: it is not ticked and publishes nothing, so its `Committed`,
+      `Processed` and `LastApplied` can agree and stand still while entries
+      wait behind the refused write. No exported call reports one shard as
+      held, so the check rests on the barrier alone. A read taken while
+      the barrier reads sealed is not used, and it starts the window again.
+      Once the barrier is unsealed, a held shard stays frozen until its
+      commit worker retries the refused write. It retries at once when the
+      barrier signals the unseal, and within one second when it does not.
+      So the quiet window starts only after the barrier first reads
+      unsealed, and spans several election timeouts of the shard's
+      configured timing (`ElectionRTT` ticks of `RTTMillisecond`), measured
+      from the first read to the last, and never less than a few seconds.
+      Keep the barrier unsealed from the start of 2.3 until the exporter
+      stops in 2.7. If it is sealed at any point of that span,
+      or the host logs `log write refused: barrier sealed; shard held until
+      unseal` for shard 7, the reads give no boundary: discard `B` and any
+      artifact, unseal, and start again from 2.2.
+   4. Take a snapshot (a snapshot is local and needs no quorum) and **wait for
+      it to finish**: `RequestSnapshot` is asynchronous, and an export started
+      while its save is still running succeeds with the older snapshot already
+      recorded. Use `SyncRequestSnapshot`, and retry it on
+      `ErrSnapshotInProgress` (an automatic snapshot already running). It
+      returns `(0, nil)` when a snapshot already recorded covers the applied
+      index and there is nothing to save: that is success, the export ships
+      the recorded snapshot, and asking again returns `(0, nil)` again.
+   5. Export, then repeat the drain check of 2.3, its `ShardError`, `Paused`
+      and barrier conditions included: if `Committed`, `Processed` or
+      `LastApplied` is no longer `B`, `ApplyInFlight` is not 0, the shard
+      reads `ShardError`, or its barrier was sealed at any point since 2.3
+      started, discard the artifact and start over from 2.2.
+   6. **Read the artifact's index from its header** and require it to be at
+      least `B`. The header is laid out in `docs/snapshots/architecture.md`
+      ("The portable export artifact"): an 8-byte magic, a `u32` version,
+      then `Index` as a little-endian `u64` at bytes 12 to 19. Neither the
+      index `SyncRequestSnapshot` returned (0 when it saved nothing) nor any
+      `ShardInfo` read stands in for it.
+   7. Stop the exporter (`StopShard`). Isolated, fenced and drained, it has
+      nothing left to commit or apply between the check of 2.5 and the stop.
+
+   Step 5 checks the artifact's header index against `B` again on the
+   importing host before step 6 removes anything.
+
+   **When no boundary can be established, keep every survivor's data.** If
+   the fence's `StopShard` or `StartShard` does not complete, the boundary
+   after the fence is below `K` or below the end `L` of a survivor's stored
+   log, the exporter
+   reads `ShardError`, never drains, was held on a sealed
+   write while step 2 ran, or no artifact's header
+   index reaches `B`, stop the procedure: discard the artifact, import
+   nothing, run no `SyncRemoveData` and start no survivor under a new
+   replica ID. The survivors were only stopped or closed; their logs and snapshots
+   are the only copy of the committed entries the artifact would lack.
+   Repair the failure (a failed shard is stopped and started again under
+   its old replica ID) and begin again from step 1.
 
    ```go
+   // drainedBoundary reads DiagRaftState(7), DiagShardGates(7) and
+   // ShardInfo(7) until Committed == Processed == LastApplied with no apply
+   // in flight, the shard neither failed nor paused and its barrier unsealed,
+   // unchanged across several election timeouts, and returns it. It reads
+   // ShardInfo(7) last in each read and returns an error once it reads
+   // ShardError: a failed replica yields no boundary, and its survivors'
+   // data is kept.
+   //
+   // L: the highest LogRange(7).LastIndex read from each other survivor
+   // after its restart in 2.1, before it was closed: the running shard's
+   // range can lag an entry it stored and acknowledged.
+   stored := peersLastIndex
+   // K: the commit index the exporter knows before the fence. A floor only:
+   // the copy can miss an index the step worker learned and never stored.
+   known, err := drainedBoundary(host, 7)
+   if err != nil {
+       return err
+   }
+   // The fence of 2.2: a stopped shard's step worker has let go of it, and
+   // the restarted incarnation publishes its own diagnostics.
+   if err := host.StopShard(7); err != nil {
+       return err
+   }
+   if err := host.StartShard(oldMembers, false, create, cfg); err != nil {
+       return err
+   }
+   // B: the drained boundary of the new incarnation, never below K.
+   boundary, err := drainedBoundary(host, 7)
+   if err != nil {
+       return err
+   }
+   if boundary < known {
+       return fmt.Errorf("boundary %d after the fence is below the commit index %d "+
+           "known before it: export nothing and keep every survivor's data", boundary, known)
+   }
+   // The exporter's stored log, recovered from LogDB by the new incarnation:
+   // a commit index the fence dropped unstored leaves its entries here or
+   // in another survivor's stored log, past B.
+   lr, err := host.LogRange(7)
+   if err != nil {
+       return err
+   }
+   stored = max(stored, lr.LastIndex)
+   if boundary < stored {
+       return fmt.Errorf("boundary %d is below the end %d of a survivor's stored log: "+
+           "the entries past it may be committed; export nothing and keep every survivor's data",
+           boundary, stored)
+   }
+   if _, err := host.SyncRequestSnapshot(ctx, 7, quicraft.SnapshotOption{}); err != nil {
+       return err // on ErrSnapshotInProgress, wait and retry
+   }
    f, err := os.Create("/var/backups/shard-7.artifact")
    if err != nil {
        return err
@@ -315,43 +591,149 @@ Procedure:
    if err := f.Close(); err != nil {
        return err
    }
+   if after, err := drainedBoundary(host, 7); err != nil || after != boundary {
+       return fmt.Errorf("committed boundary moved from %d during the export: "+
+           "discard the artifact and start over", boundary)
+   }
+   index, err := artifactIndex("/var/backups/shard-7.artifact")
+   if err != nil {
+       return err
+   }
+   if index < boundary {
+       return fmt.Errorf("artifact index %d does not cover committed boundary %d: "+
+           "discard the artifact and start over", index, boundary)
+   }
+   return host.StopShard(7)
    ```
 
-3. **Stop every surviving replica.** `ImportSnapshot` refuses a loaded shard
-   with `ErrInvalidOperation`.
-4. **Import it on every survivor**, naming only the survivors:
+   `artifactIndex` reads the index the header records:
 
    ```go
-   survivors := map[uint64]string{
-       3: "node3.example.com:63100",
-       4: "node4.example.com:63100",
+   func artifactIndex(path string) (uint64, error) {
+       f, err := os.Open(path)
+       if err != nil {
+           return 0, err
+       }
+       defer f.Close()
+       var hdr [20]byte // magic[8] | version:u32 | Index:u64
+       if _, err := io.ReadFull(f, hdr[:]); err != nil {
+           return 0, err
+       }
+       if string(hdr[:8]) != "QRSNAP01" {
+           return 0, fmt.Errorf("%s is not a snapshot artifact", path)
+       }
+       return binary.LittleEndian.Uint64(hdr[12:20]), nil
    }
-   err := host.ImportSnapshot(ctx, 7, artifact,
-       quicraft.WithImportMembership(survivors),
-       quicraft.WithImportMemberIdentities(survivorIdentities))
    ```
 
-   The map is the complete new voting membership. The artifact's observers and
-   witnesses are dropped; shard policy (session limits, witness policy) is kept.
-   The importing replica must be in the map. On a host with a transport every
-   survivor needs an identity: the artifact's is kept unless
-   `WithImportMemberIdentities` overrides it. Every refusal matches
-   `ErrImportMembershipInvalid`; none is silently resolved, because a
-   configuration accepted by accident cannot be detected afterwards.
-   Separately, an artifact whose index does not advance the replica's recorded
-   snapshot is refused with `*ImportSnapshotOutOfDateError`; that includes the
-   survivor it was exported from, which already records that index. A replica
-   with a pending `RemoveData` (one that failed part-way) is refused with an
-   error matching `ErrInvalidOperation`; retry `RemoveData` to finish it first.
+3. **Stop every surviving replica** (the others closed in 2.1, the exporter
+   stopped in 2.7), and do not start any of them again under its old replica
+   ID.
+4. **Import on another host as the only member.** Pick a host holding no data
+   for the shard and a replica ID the shard has never used. Start the shard there
+   once with that replica as its only member, so the host records it, and stop
+   it. Then import the artifact with a member list naming only that replica:
 
-5. **Restart the survivors** with `StartShard(survivors, false, create, cfg)`,
-   with `cfg.MemberIdentities` naming the survivors' identities. The shard elects
-   among them and resumes.
-6. **Add replacements normally** with `RequestAddNodeWithIdentity` once the
-   shard has a leader.
+   ```go
+   alone := map[uint64]string{8: "node8.example.com:63100"}
+   err := host.ImportSnapshot(ctx, 7, artifact,
+       quicraft.WithImportMembership(alone),
+       quicraft.WithImportMemberIdentities(map[uint64]string{8: host.NodeIdentity()}))
+   ```
+
+   The artifact's observers and witnesses are dropped; shard policy (session
+   limits, witness policy) is kept. On a host with a transport the replica needs
+   an identity, and it must be this host's. A member list that is unusable (empty,
+   missing the importing replica, an empty address, an identity that is not this
+   host's) is refused with `ErrImportMembershipInvalid`. An artifact whose index
+   does not advance the replica's recorded snapshot is refused with
+   `*ImportSnapshotOutOfDateError`. A replica with no bootstrap record (one joined
+   before joins were recorded) and a pending `RemoveData` (one that failed
+   part-way) is refused with an error matching `ErrInvalidOperation`; retry
+   `RemoveData` to finish it first. With a bootstrap record the import goes into
+   the tree that record names, which a later `RemoveData` also removes.
+
+   Go on only after `ImportSnapshot` has returned nil: a replica started without
+   the import elects itself **empty**. If it returned an error or the host
+   crashed, repeat the import with the same artifact and options before any
+   start. If the repeat returns `*ImportSnapshotDirExistsError`, remove this new
+   replica's data with `SyncRemoveData` and begin step 4 again under another new
+   replica ID.
+
+5. **Check the artifact, start it and check the data.** Before anything is
+   removed, read the index recorded in the header of the artifact this host
+   imported (`artifactIndex`, step 2.6) and confirm it covers the boundary `B`
+   from step 2. If it is below `B`, stop: the artifact lacks committed writes,
+   and no survivor's data may be removed. Do not infer the index from the
+   started replica: `LastApplied` advances on its own while leadership is
+   published asynchronously, so a `LeaderID` of 0 does not show that the new
+   leader's empty entry is still unapplied. Then
+   `StartShard(alone, false, create, cfg)`, with `cfg.MemberIdentities` naming
+   its identity. It elects itself. Before anything is proposed to it, read the
+   data back (`SyncRead`) and confirm it is what the shard should hold before
+   anything else joins.
+6. **Add the other replicas back with new IDs, one at a time.** On each
+   survivor's host, and only once step 5 has confirmed that the artifact's
+   header index covers the exporter's committed boundary, remove the old replica's data (`SyncRemoveData` with its old
+   replica ID). Add it through the leader with `SyncRequestAddNodeWithIdentity`
+   under a replica ID the shard has never used, start it with
+   `StartShard(nil, true, create, cfg)`, where `cfg.MemberIdentities` names the
+   identity of every replica already a member plus the new one, and wait until its membership lists
+   the new member before adding the next. Each catches up from the restored
+   replica. Replacements for the lost hosts are added the same way. The joiner's
+   `cfg.ReplicaID` is the new replica ID. This code is the body of
+   `rejoinReplica` in `pkg/host_rejoin_example_test.go`, which
+   `TestRejoinExample_AddsTheJoinerUnderItsNewReplicaID` runs:
+
+   ```go
+   members[9] = joiner.NodeIdentity() // members: replica ID -> identity of every member
+   if err := leader.SyncRequestAddNodeWithIdentity(ctx, shardID, 9, joinerAddr, members[9], 0); err != nil {
+       return err
+   }
+   cfg.ReplicaID = 9
+   cfg.MemberIdentities = maps.Clone(members)
+   if err := joiner.StartShard(nil, true, create, cfg); err != nil {
+       return err
+   }
+   ```
+
+   Open each closed host again with `NewHost` before `SyncRemoveData`, which a
+   closed host refuses with `ErrClosed`. If step 2.1 used a network block, lift
+   it only after that host's old data is removed. Once the first add commits, the
+   shard needs both replicas for quorum, so start the joiner at once. If you are
+   interrupted before that start, start the same new replica ID; do not add
+   another one and do not remove data.
 
 `TestE2E_QuorumLossRunbook` (`test/integration/e2e`) walks these steps on a
-seven-replica shard that loses four.
+five-replica shard left with one survivor and with two. It reads `K` before the
+fence and checks that `B` is not below it. With the exporter's apply held open
+across the quorum loss, it checks that the drain check refuses until the apply
+completes. With the exporter's step worker stalled, it checks that the fence's
+`StopShard` does not return until the worker resumes. It restarts each other
+survivor's shard, reads its `LogRange(7).LastIndex` and closes it, reads the
+exporter's after the fence, and checks that `B` is below neither `K` nor `L`.
+`TestLogRange_RestartReadsStoredEnd` (`pkg`) is the regression for reading a
+survivor's stored end: entries stored but not yet registered with the log
+reader are missing from the running shard's `LogRange`, and present once the
+shard is restarted.
+`TestE2E_QuorumLossRunbook_UnpublishedCommitAdvance` is the regression for a
+commit index the step worker learned and the fence dropped unstored: with `K`
+equal to `B` and the committed entries past `B` in the exporter's stored log,
+or only in another survivor's, it checks that 2.3 refuses, which comparing `B`
+with `K` alone does not. `TestE2E_QuorumLossRunbook_StoredLogFloor` checks that
+2.3 refuses a `B` below `L` whichever survivor holds `L`, and passes one at or
+above it. Both run the comparisons of 2.3 on given indexes: no test drives a
+real step worker to drop a learned commit index at the fence.
+`TestE2E_QuorumLossRunbook_DrainCheckRefusals` freezes a replica's diagnostics
+at a stale boundary by pausing it, sealing its barrier or failing its state
+machine, and checks that the drain check of 2.3 refuses each for that reason.
+In its last case the barrier is sealed while the replica receives an entry and
+unsealed before the first read, so no read finds it sealed. The test captures
+the host's log and checks that the drain check refuses on the `log write
+refused: barrier sealed; shard held until unseal` line for the shard. These
+tests use the host barrier (`host.IsSealed()`) only and build no host with
+`WithShardBarriers`. On such a host, read `IsSealed()` on the barrier the
+resolver returns for shard 7, as 2.3 says.
 
 To verify, `ShardInfo.Replicas` on the leader reports each remote member's `Role`
 (`voter`, `observer`, `witness`), `Match`, `Next`, `State` (`probe`, `replicate`, `snapshot`), `Paused`, `Active` and
@@ -369,13 +751,19 @@ returns the same error.
 ```
 Host.Close()
   |  1. Fire OnNodeHostShuttingDown; set the closed flag
-  |  2. Drain(): reject new work with ErrDraining, wait up to ShutdownTimeout.
-  |     A timeout is logged and joined into Close's error
+  |     (new work is refused with ErrClosed)
+  |  2. Hand leadership of every led, unpaused shard with at least two members
+  |     to another member, then drain: wait for accepted work. Both share one
+  |     ShutdownTimeout. An incomplete drain is logged and joined into
+  |     Close's error
   |  3. Stop key rotation: close(keyRotStopC), <-keyRotDone
   |  4. Stop the pending-request sweeper: close(sweepStopC), <-sweepDone
   |  5. Close the leader-exec router: local callers get ErrStopped, handlers
-  |     serving remote callers see their context end, and Close waits for them
-  |  6. engine.Stop() (ordered, below)
+  |     serving remote callers see their context end, and Close waits for them;
+  |     a remote caller whose handler ended so is answered as deposed and
+  |     retries on the next leader
+  |  6. engine.Stop() (ordered, below), then wait for wire-version switches
+  |     in progress
   |  7. transportSender.Wait(): join snapshot sends the step workers started
   |  8. transport.Stop()
   |  9. For each shard: claim teardown (a concurrent StopShard owns a shard it
@@ -385,9 +773,10 @@ Host.Close()
   |     the first; close each state machine. Then take and release admitMu
   |     (a barrier for a RemoveData between its closed check and its count)
   |     and wait for every admitted RemoveData (removeDataWG.Wait())
-  | 10. logdb.Close()
+  | 10. Detach the log-memory source; logdb.Close()
   | 11. Seal the host-wide barrier and every distinct per-shard barrier the
   |     host was given; an already-sealed barrier is not an error
+  | 12. Release the NodeHostDir lock
 ```
 
 **The engine stops before the transport, and the transport stops last.** The
@@ -398,11 +787,13 @@ transport first would allow `WaitGroup.Add` concurrent with `Wait`, and send
 goroutines touching a torn-down transport.
 
 `Close` returns the `errors.Join` of an incomplete drain, each state machine's
-`Close`, the LogDB `Close` and each barrier's `Seal`. A transport stop failure is
+`Close`, the LogDB `Close`, each barrier's `Seal` and the directory lock's
+release. A transport stop failure is
 only logged, at DEBUG. Returning nil after abandoning accepted work would tell the application its
 shutdown was clean when it was not.
 
-`ShutdownTimeout` bounds the drain only. `Close` waits, with no timeout, for
+`ShutdownTimeout` bounds the leadership hand-off and the drain together, and
+nothing after them. `Close` waits, with no timeout, for
 every in-flight `SM.Apply` to return, so a state machine that blocks in `Apply`
 blocks `Close`. When the wait has lasted 2 seconds, each apply worker logs the
 shards it is still waiting on at WARN (`apply worker still waiting for in-flight
@@ -542,8 +933,9 @@ it is closed.
 ```
 Client
   | Host.Propose(ctx, shardID, cmd)
-  |   checks: context, closed, draining, shard, witness, disk, size, leader,
-  |   rate limiters, failure latch
+  |   checks: context, closed, draining, shard, witness, disk, paused,
+  |   sealed barrier, size, known leader, global rate limiter, node ready,
+  |   failure latch, per-shard rate limiter
   |   registers a RequestState under a random key; delivers to proposalQ
   v
 Step worker (tick or work notification)
@@ -621,11 +1013,11 @@ fail with `ErrDropped`.
 
 ## Key invariants
 
-1. **Single-owner peer.** `Peer` is not thread-safe. Ownership moves through
-   `commitPending`: the step worker owns it while false, the commit and apply
-   pipeline while true, and the step worker skips a shard with
-   `commitPending=true` in `tick()` and `processReady()`. It does not re-enqueue
-   skipped shards, which would spin and starve the downstream workers.
+1. **One caller of the peer, one update in flight.** `Peer` is not thread-safe:
+   every call is made under the node's `raftMu`. `commitPending` limits a shard to
+   one update in flight. While it is true, `tick()` still advances Raft's clock,
+   but `processReady()` does not call `GetUpdate`. It does not re-enqueue
+   the shard, which would spin and starve the downstream workers.
 2. **Ordered shutdown.** Per-tier stop channels and WaitGroups drain each tier
    before stopping the next. One shared `stopC` would let apply workers exit
    before commit workers finish forwarding.
@@ -703,9 +1095,9 @@ With encryption on, the order is compress, then encrypt.
 
 **Per shard (`InMemRateLimiter`, `Config.MaxInMemLogSize`).** Tracks the
 in-memory log size and follower reports, with hysteresis: limited when any
-tracked size exceeds 100% of the limit, released when all are below 70%, with at
-least `ChangeTickThreshold` (10) ticks between changes. Follower entries
-not refreshed for `gcTick` (3) ticks are dropped. Mutations run on the Raft
+tracked size exceeds 100% of the limit, released when all are below 70%, with more
+than `ChangeTickThreshold` (10) ticks between changes. Follower entries
+not refreshed for more than `gcTick` (3) ticks are dropped. Mutations run on the Raft
 goroutine; `IsLimited()` reads a published atomic.
 
 **Global (`RateLimiter`, `HostConfig.MaxTotalInMemLogSize`).** Tracks the sum
@@ -843,9 +1235,8 @@ are in each feature folder's `cli.md`.
 
 | Layer | Command | Covers |
 |---|---|---|
-| unit | `make test` | every package (`go test ./...`, no build tags) |
-| race | `go test -race` | the lock-free claims above |
-| fuzz | `make fuzz-all` | 37 targets across proto, transport, waldb, seal, session, raft |
+| unit | `make test` | every package, under the race detector (`go test -race ./...`, no build tags) |
+| fuzz | `make fuzz-all` | every `Fuzz*` target of the proto, transport, waldb, seal, session, raft, batch, shamir, engine, revocation and kv packages |
 | integration | `make integration-test` | real clusters in containers |
 | linearizability | `make integration-test-linearizability` | observed histories are linearizable |
 | I/O faults | `make ci-errfs` | the `test/errfs` harness |

@@ -1,7 +1,7 @@
 # Shamir primitive: API
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/crypto/shamir`, plus the
-> share-custody interfaces in `pkg/seal` · Last verified: 2026-11-12
+> share-custody interfaces in `pkg/seal` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -67,7 +67,7 @@ func CombineProtected(shares []*ProtectedShare) (enclave.ByteAccess, error)
 |---|---|
 | Request | `shares`: at least `threshold` shares of one split; `Threshold` is taken from `shares[0]` and is unauthenticated |
 | Response | the reconstructed secret in a frozen `enclave.ByteAccess` |
-| Errors | `*CombineError` on any bound violation, duplicate/zero x-coordinate, ragged share set, or a share destroyed mid-reconstruction; `*ProtectedMemoryError` when a lock is refused |
+| Errors | `*CombineError` on any bound violation, duplicate/zero x-coordinate, ragged share set, or a share already destroyed; `enclave.ErrEnclaveDestroyed` when another goroutine destroys a share while it is being decoded; `*ProtectedMemoryError` when a lock is refused |
 | Permission | none; in-process call |
 | Caller obligation | `Destroy` the returned enclave, and the input shares |
 
@@ -87,7 +87,7 @@ Shares are unauthenticated by construction, so a recovery endpoint decodes
 whatever it is handed. The generic decoder allocates one locked buffer per
 element as it visits them, which lets the submission rather than the service
 choose how much locked memory to take, exhausting a process-wide resource every
-other caller depends on. `UnmarshalShareSet` bounds the element count (255) and
+other caller depends on. `UnmarshalShareSet` bounds the element count (1 to 255) and
 the page-rounded locked cost of the share values (`MaxShareSetBytes`) before
 allocating, and destroys the accepted prefix if a later element is rejected. A
 share whose locked memory is refused fails the set with a `*ProtectedMemoryError`
@@ -116,6 +116,13 @@ buffer follows the error type exactly:
   lock the value is gone anyway, because the locked-memory constructor wipes its
   source before reporting the refusal. Do not retry that error with the same
   buffer.
+- **`enclave.ErrSourceReadOnly`**, returned as itself: the source is memory this
+  process cannot write, such as a frozen enclave's view inside its `WithBytes`.
+  go-enclave refuses it before allocating anything, because wiping it would
+  fault, so the source is left as it was and its material is still resident.
+  The caller still owns it and must release it; pass a writable copy instead.
+  It is never a `*ProtectedMemoryError`, whose contract says the source is
+  gone.
 
 That split is the reason the two error types exist (see "Error vocabulary"). A
 ceremony that legitimately needs more than the budget does its own accounting
@@ -132,9 +139,9 @@ func UnmarshalShareSetWith(a enclave.Allocator, data []byte) ([]*ProtectedShare,
 
 | | |
 |---|---|
-| Request | as the allocator-less form, plus `a`, a go-enclave `*Allocator`, normally `enclave.ProcessAllocator()` |
+| Request | as the allocator-less form, plus `a`, a go-enclave `Allocator`, normally the one `enclave.ProcessAllocator()` returns |
 | Response | as the allocator-less form; every locked region the call makes is charged to `a` until it is `Destroy`ed |
-| Errors | as the allocator-less form, plus `enclave.ErrNilAllocator` for a nil `a` (decided before the input is read: nothing allocated, `value`/`data` untouched) and a `*ProtectedMemoryError` matching `enclave.ErrBudgetExhausted` under `errors.Is` when an allocation would exceed `a`'s budget |
+| Errors | as the allocator-less form, plus `enclave.ErrNilAllocator` for a nil `a` (decided before the input is read: nothing allocated, `value`/`data` untouched) and a `*ProtectedMemoryError` matching `enclave.ErrBudgetExhausted` under `errors.Is` when an allocation would exceed `a`'s budget, or `enclave.ErrAllocatorNotConstructed` when go-enclave did not build `a` |
 | Permission | none; in-process call |
 | Caller obligation | as the allocator-less form |
 
@@ -153,7 +160,7 @@ share set" for the budgeted route.
 go-enclave's own unbudgeted constructors do not consult
 `enclave.ProcessAllocator()`, so neither does this package implicitly: the
 budget is opted into by passing it, and a nil allocator is refused rather than
-treated as "unbudgeted", exactly as `Sealed.OpenIn` refuses a typed-nil `*Allocator`.
+treated as "unbudgeted", exactly as `Sealed.OpenIn` refuses a nil `Allocator`.
 
 A budget refusal is recoverable and local to the call:
 
@@ -164,7 +171,8 @@ A budget refusal is recoverable and local to the call:
   returned by earlier calls, and the input shares to a combine, are untouched.
 - `NewProtectedShareWith` keeps `NewProtectedShare`'s ownership contract: a
   `*ProtectedMemoryError`, budget refusal included, means `value` has already
-  been wiped.
+  been wiped, and `enclave.ErrSourceReadOnly` means a read-only `value` was
+  left as it was.
 
 `MaxShareSetBytes` still bounds a single split, and a single set decode, up
 front (`UnmarshalShareSetWith` runs the 255-share and `MaxShareSetBytes` checks
@@ -187,6 +195,13 @@ func CombineBytes(values [][]byte, threshold int) ([]byte, error)
 
 Every decoded buffer is wiped on every return path, including partially decoded
 and validation-rejected shares.
+
+The two paths do not agree on line breaks. `CombineBytes` decodes with
+`base64.StdEncoding`, which skips `\r` and `\n`, so a value with a line break
+in it (a trailing newline from a file, say) combines. `NewProtectedShare`
+refuses the same value with a `*ValidationError`: its value goes into a JSON
+string literal unescaped, so it must be the bare standard alphabet. Strip line
+breaks before handing a value to `NewProtectedShare`.
 
 **No combine form verifies the result.** With fewer than threshold genuine shares, a
 corrupted share, a share from another split, or a mislabelled `Threshold`, the
@@ -238,6 +253,10 @@ The redaction asymmetry is deliberate: `String` and `LogValue` reach humans and
 logs, `MarshalJSON` reaches storage and distribution.
 See [`engineering.md`](engineering.md) §7.
 
+`MarshalJSON` returns the share value in an ordinary heap buffer the caller must
+wipe. Call the method itself: `json.Marshal` copies its result through buffers of
+its own that nothing wipes. `Metadata` and the three integers are ordinary memory.
+
 ### Error vocabulary
 
 ```go
@@ -256,7 +275,9 @@ never reached protected memory and is left untouched: every syntactic check runs
 before any locked memory is allocated. A `*ProtectedMemoryError` means the lock
 was refused, and by then the value has already been wiped, because go-enclave's
 constructor wipes its source before it reports a refusal. Do not retry with the
-same buffer; it is zeroes. It is also the error an operator can act on: the host
+same buffer; it is zeroes. The one refusal that wipes nothing, a read-only
+source, is `enclave.ErrSourceReadOnly` itself and never this type: the value is
+left as it was and is still the caller's. It is also the error an operator can act on: the host
 or container is out of locked memory, the input was fine. It unwraps to the
 allocator's own error, so `errors.Is` reaches go-enclave's sentinels:
 `enclave.ErrLockedMemoryUnavailable` for a kernel refusal and
@@ -337,7 +358,10 @@ bounds. It is not charged to an allocator (`json.Unmarshaler` fixes its
 signature); a caller under a budget decodes the `"shares"` member itself, as a
 `json.RawMessage`, through `shamir.UnmarshalShareSetWith`. A rejected document
 leaves the receiver unchanged, and a reused receiver's old shares are destroyed
-before the new set replaces them.
+before the new set replaces them. Marshalling the result copies every share value
+into ordinary heap buffers, some of them inside `encoding/json` where nothing
+wipes them: marshal immediately before the bytes leave, wipe the bytes once they
+are written, and call `Destroy` on the result.
 
 Implementer obligations: `ProtectedShareAccumulator` handles deduplication,
 ordering and TTL expiration, and is not required to be safe for concurrent use.
@@ -362,7 +386,6 @@ type ProtectedSealingStrategy interface {
 type Credentials struct {
     Secret enclave.Sealed
 }
-
 ```
 
 It exists because the `[]byte` signatures force an implementation to retain the
@@ -381,14 +404,8 @@ cannot hold nothing.
 
 ## Versioning and deprecation
 
-- **Share format**: the `version` byte is `0x01`, gated on exact equality. Until
-  the first production release a layout change is made in place at version 1 and
-  consumers are updated in the same change (see
-  [`../wire-protocol/architecture.md`](../wire-protocol/architecture.md)).
-- **No string-custody form.** The deprecated struct-and-string share API was
-  removed before v1.0.0; `CHANGELOG.md` lists each removed name with its
-  replacement. The share JSON encoding is unchanged. `seal.ProtectedCredentials` and `seal.NewProtectedCredentials`
-  were removed in 0.17.0; use `seal.Credentials` and `seal.NewCredentials`.
+- **Share format**: the `version` byte is `0x01`, gated on exact equality. A share
+  with any other value is refused.
 - A signature change to `ProtectedShareSplitter`, `ProtectedShareAccumulator` or
   `ProtectedSealingStrategy` breaks go-qrdb's implementations. Sequence such
   changes bottom-up.

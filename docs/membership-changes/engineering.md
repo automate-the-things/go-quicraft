@@ -3,7 +3,7 @@
 > **Status: NORMATIVE** · Scope: go-quicraft membership: `pkg/membership.go`,
 > the `Host` replica methods, `proto.ConfigChange`, `proto.Membership`,
 > `config.WitnessConfig`, and the membership half of `pkg/internal/raft` ·
-> Last verified: 2026-11-12
+> Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 > Go blocks are excerpts: abridged from the source they describe, they do not
 > compile on their own.
@@ -35,7 +35,7 @@ different witness policy (or different member addresses) produce byte-DIFFERENT
 entries at the same `(index=1, term=1)`, AppendEntries matches on
 `(index, term)` only, and the divergence is never reconciled.
 
-`applyMembershipEntry` refuses an `EntryInitialMembership` at any index other
+`applyConfigEntry` refuses an `EntryInitialMembership` at any index other
 than 1. Applying one elsewhere would REPLACE the membership wholesale,
 discarding every config change committed since bootstrap. The refusal is a pure
 function of the entry's index, so every replica reaches it identically.
@@ -47,7 +47,8 @@ config-carrying entry that does not decode is FATAL on both paths
 differs from the rest of the shard. A partial fold is not a degraded
 membership, it is a different one. A zero-length `EntryConfigChange` payload is
 a silent no-op on both paths: every replica reads the same nothing and skips
-identically.
+identically. An `EntryInitialMembership` away from index 1 is skipped on both
+paths, and a wire version outside this build's window is fatal on both.
 
 ## One-at-a-time configuration (PhD 4.1, Paper Section 6)
 
@@ -89,8 +90,10 @@ failed read has to be treated as "a change might be pending".
 
 Membership changes take effect when the config change entry COMMITS, not when
 it is appended (the etcd/dragonboat model, diverging from PhD 4.1's append-time
-rule). The single application point is
-`Peer.Commit -> processConfigChanges -> applyMembershipEntry`: when an update's
+rule). The single application point is the configuration fold,
+`advanceConfigFold -> applyConfigEntry` (see "The configuration fold" below).
+On the commit path it is reached as
+`Peer.Commit -> processConfigChanges -> advanceConfigFold`: when an update's
 `CommittedEntries` contain config-carrying entries, they are applied to the
 membership, the immutable snapshot is republished, and `syncRaftRemotes()`
 adds and removes remote trackers, identically on leaders and followers.
@@ -111,6 +114,107 @@ never truncated, conflict-driven log truncation cannot remove an applied config
 change. No rollback or log-rescan machinery exists; an appended-but-uncommitted
 config change that gets truncated was never applied in the first place.
 
+The campaign view (below) is the one structure built from entries above the
+commit index, and it is never part of the membership: when the log at or below
+its last index is replaced, it is dropped and raft's voting maps are rebuilt
+from the membership.
+
+## The configuration fold
+
+Two rules hold the membership and the log together:
+
+1. **A replica never drops log entries it may have acknowledged, unless it has
+   read a conflict.** A term that cannot be read is not a conflict: a snapshot
+   restore or an append that meets one is refused, and the leader sends again.
+2. **The membership is a fold over a gapless prefix of the committed log.** Its
+   end is the fold marker, `Peer.configFoldedThrough`, and the marker is never
+   above the commit index.
+
+The fold lives in `pkg/internal/raft/config_fold.go`. Two methods write the
+membership and the marker, and nothing else does:
+
+| Method | Called from | Effect |
+|---|---|---|
+| `advanceConfigFold(to, batch)` | `processConfigChanges` (commit), `SetProcessedIndex` (start), `resolveStaleStartupConfig` (campaign), `retryConfigFold` (tick) | The only method that moves the marker forward. It starts at marker + 1, takes entries from the committed batch where the batch holds them and reads the rest from the log, and stops at the first entry it cannot get. `to` is cut to the commit index |
+| `rebaseConfigFold(membership, index)` | `NewPeer`, an adopted snapshot | Replaces both, and drops a campaign view |
+
+- Entries at or below the marker are skipped, so every config entry is offered
+  to the membership once. The bootstrap entry at index 1 is folded once.
+- A gap is not an answer. A read error, an empty read, a "compacted" read and
+  an entry returned out of order all stop the fold with the marker below the
+  gap. No error is raised: the next tick, commit batch or campaign reads the
+  gap again. `SetProcessedIndex` records an unread gap in `UnfoldedConfig`.
+- **The base at start** is the snapshot's index when the recovered membership
+  is the snapshot's, otherwise the membership's `ConfigChangeID` (0 for the
+  bootstrap membership, so the fold starts at index 1). It is never above the
+  commit index.
+- **An adopted snapshot** always replaces the membership and sets the marker to
+  the snapshot's index. An accepted snapshot lies above the commit index, and
+  so above the marker.
+- **Publication order.** `advanceConfigFold` publishes the membership once, at
+  its end, and then the marker (`configFoldedPub`, atomic). The snapshot pool
+  reads them on another goroutine in the opposite order, the marker
+  (`Peer.ConfigFoldedThrough`) first and then the membership.
+
+### Proven changes count for a campaign only
+
+A config change followed by a later one in the same log is committed: a leader
+accepts the second only after the first was applied (the
+`confChangeIndex > processed` gate above). The log can therefore prove a
+change committed before this replica's commit index reaches it.
+
+Before a campaign, `resolveStaleStartupConfig` runs, in order: the stored
+fault (below); `advanceConfigFold` up to the commit index, or up to the last
+processed index while a committed batch is still on its way through `Commit`
+(the campaign is then refused); the proof scan over
+the rest of the log (`provenCommittedConfigIndex`); and, if the scan proves
+changes, the **campaign view**: a copy of the membership with the proven
+changes applied, plus its last index. Raft's voting maps are built from the
+view. Each step that fails refuses this campaign, and the next timeout tries
+again. Both campaign entry points call it, because `handleTimeoutNow` bypasses
+`startElection`.
+
+The view never touches the membership, the marker, the commit index,
+`GetMembership`, a snapshot or the receive gate. It is dropped, and the voting
+maps are rebuilt from the membership, when
+
+- the marker reaches the view's last index (both are then equal), or
+- the log at or below that index is replaced (`raftLog` records the lowest
+  index replaced by `tryAppend` or `restore`; `Peer.Handle` reads it after
+  each step), or a snapshot is adopted.
+
+A commit batch that arrives during an election advances the fold; the voting
+maps stay on the view until the marker reaches the view's index.
+
+**The commit index is never raised from the proof.** After a quorum-loss
+import (`ImportSnapshot` with `WithImportMembership`), the survivors keep their
+log above the imported index. Two changes in such a tail prove the first
+committed by the OLD voters; the new voters may elect a leader without it and
+commit something else at that index. A replica that raised its commit index
+would apply the old entry and then report that commit index to the new
+leader, which counts as an acknowledgement of an entry it does not hold. A
+view built from that tail ends when the tail is replaced.
+
+### Who may do what while the fold is behind
+
+| | Rule |
+|---|---|
+| Campaign, and `TimeoutNow` | Only with the marker at the commit index and a complete proof scan |
+| Vote | Not limited by the fold. A vote compares logs, and rule 1 keeps every acknowledged entry in the log that is compared |
+| Commit batch behind a gap | `advanceConfigFold` reads the gap first. If that fails, the marker stays and entries are applied as usual |
+| Save a snapshot | Only when the marker has reached the snapshot's index. Otherwise the save is refused with `SnapshotMembershipBehindError` (retryable; the Host reports `ErrAborted`) and taken later, like the existing `SnapshotMembershipAheadError` case |
+
+### Configuration faults fail the shard
+
+A committed or proven config entry that does not decode, a wire version
+outside this build's window, and a membership the raft mirror cannot hold
+(`ErrTooManyVotingMembers`) are configuration faults. Whoever finds one (the
+commit path, the start path, the campaign gate or `syncRaftRemotes`) stores it
+in the Peer, and the first one stays. While it is set there is no campaign,
+`HasUpdate` is true, and `GetUpdate` and `Commit` return it. The engine fails
+the shard on either error, so a fault found before a campaign reaches
+`failShard` without a commit or a message.
+
 ## Dispatch tables
 
 Config change handling uses map-based dispatch (`membership.go`), with a
@@ -123,17 +227,22 @@ var configChangeHandlers = map[uint64]configChangeHandler{
     proto.AddNonVoting:        handleAddNonVoting,
     proto.AddWitness:          handleAddWitness,
     proto.UpdateWitnessPolicy: handleUpdateWitnessPolicy,
+    proto.UpdateWireVersion:   handleUpdateWireVersion,
 }
 ```
 
 `configChangeValidators` mirrors it one-for-one. An unknown type is
-`ErrInvalidConfigChangeType`. Every type except `UpdateWitnessPolicy` must name
-a non-zero target replica (`ErrZeroReplicaID`); `UpdateWitnessPolicy` targets
-the shard.
+`ErrInvalidConfigChangeType`. `UpdateWitnessPolicy` and `UpdateWireVersion`
+target the shard; every other type must name a non-zero target replica
+(`ErrZeroReplicaID`).
+
+`UpdateWireVersion` has no Host method. The leader proposes it itself
+(`pkg/wireswitch.go`) once every other member has advertised that it can read
+the newer version, and the committed version never moves back.
 
 The handlers update `addresses`, `observers`, `witnesses`, `removed`,
-`identities`, `removedIdentities`, the two witness-policy fields, and
-`configChangeID`.
+`identities`, `removedIdentities`, the two witness-policy fields,
+`wireVersion`, and `configChangeID`.
 
 ## Replay guard
 
@@ -148,6 +257,15 @@ state.
 
 The initial membership's `ConfigChangeID` is left at 0, so a caller observes 0
 until the first real membership change.
+
+At propose time the guard is the caller's `configChangeIndex`
+(`checkConfigChangeBound`, `ErrStaleConfigChange`). The Host tests it when it
+takes the request, and the leader's step worker tests it again before the entry
+enters the log. An index of 0 is not tested unless the change carries
+`MustMatchConfigChangeID`, the in-memory marker `WithBoundConfigChangeIndex`
+sets. A bound change that reaches a replica which no longer leads is refused
+(`ErrBoundConfigChangeNotLeader`) and never forwarded, because the encoded entry
+does not carry the marker.
 
 ## Node types
 
@@ -236,6 +354,8 @@ replica ID. Nothing is ever evicted from `removedIdentities`.
 Validate-time (`configChangeValidators`), evaluated on the leader before the
 entry is proposed:
 
+- Cannot name a `configChangeIndex` the shard has moved past
+  (`ErrStaleConfigChange`; see "Replay guard").
 - Cannot remove the last full (non-witness) replica (`ErrRemoveLastFullReplica`).
 - Cannot remove the last voting member (`ErrRemoveLastVoter`).
 - Cannot add a previously removed node (`ErrNodeRemoved`).
@@ -327,10 +447,14 @@ a `Removed` tombstone and the two role transitions the seed can never
 manufacture.
 
 This is required because a membership is not always built purely from committed
-entries. `Host.StartShard` seeds `Membership.Addresses` from the caller's
-`members` map whenever recovery restored nothing, which is the ordinary state
-of a caught-up replica that has never snapshotted, since membership is
-persisted only alongside a snapshot record. That map is the operator's list of
+entries. A restart takes its membership from the snapshot, or without one from
+the committed log (`reconstructShardMembership`). When neither yields one,
+because the persisted commit index does not cover the entry at index 1 or the
+log does not hold that entry (`logdb.ErrCompacted`, `logdb.ErrUnavailable`),
+`Host.StartShard` seeds `Membership.Addresses` from the caller's `members` map.
+Any other failure makes `StartShard` return an error and never uses the seed: a
+storage read error, an entry that does not decode, or another entry type at
+index 1 (`*BootstrapEntryMissingError`). The `members` map is the operator's list of
 replica IDs and records no roles, so **every witness and observer in it is
 seeded as a full voter**, including the local replica (`join=false` requires
 self to be listed). The committed `AddWitness` / `AddNonVoting` entries that
@@ -363,8 +487,9 @@ on every replica, or that the seed can only LOOSEN:
   are committed replicated state every peer can read and this replica cannot,
   so continuing means running on a configuration that differs from the rest of
   the shard, silently, and durably once the next snapshot persists it.
-  `Peer.Commit` propagates it and the engine's `failCommit` turns it into a
-  shard fault. Recovery treats the identical bytes as fatal, and the two paths
+  The fold stores it as the Peer's configuration fault; `Peer.Commit` and
+  `GetUpdate` return it, and the engine turns it into a shard fault
+  (`failCommit`, or the step worker on `GetUpdate`). Recovery treats the identical bytes as fatal, and the two paths
   must agree. Whatever was
   folded before the corrupt entry is published first, so the shard's last
   coherent configuration is what its readers see.

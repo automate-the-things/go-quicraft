@@ -32,10 +32,8 @@ func TestHostAPI_SessionCatchUp_SameResults(t *testing.T) {
 	cluster, nodeConfigs := newTestClusterWithRestart(t, 3)
 	t.Cleanup(func() { cluster.close() })
 
-	const (
-		shardID  uint64 = 1
-		nEntries        = 200
-	)
+	const shardID uint64 = 1
+	const nEntries = 200
 
 	trackers := cluster.startShard(shardID)
 	leaderIdx := cluster.waitForClusterLeader(shardID, leaderElectionTimeout)

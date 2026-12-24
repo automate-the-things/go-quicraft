@@ -2888,9 +2888,14 @@ func TestPeer_IsMember_ConcurrentReadDuringConfigChange(t *testing.T) {
 	p.syncLeaderID()
 
 	done := make(chan struct{})
-	// Start concurrent readers.
-	for i := 0; i < 8; i++ {
+	// Start concurrent readers. Each reports its first read, and the writer
+	// does not make its last change before every reader has read once.
+	const readers = 8
+	var read sync.WaitGroup
+	read.Add(readers)
+	for i := 0; i < readers; i++ {
 		go func() {
+			first := true
 			for {
 				select {
 				case <-done:
@@ -2901,6 +2906,10 @@ func TestPeer_IsMember_ConcurrentReadDuringConfigChange(t *testing.T) {
 					p.IsMember(3)
 					p.IsMember(999)
 					_ = p.GetMembership()
+					if first {
+						first = false
+						read.Done()
+					}
 				}
 			}
 		}()
@@ -2916,14 +2925,17 @@ func TestPeer_IsMember_ConcurrentReadDuringConfigChange(t *testing.T) {
 		buf := make([]byte, cc.Size())
 		_, _ = cc.MarshalTo(buf)
 		entries := []proto.Entry{{
-			// Distinct, increasing index per change: membership.apply
-			// skips logIndex <= configChangeID as replay.
-			Index: p.r.log.lastIndex() + 1 + (i - 10),
+			// The next log index: each change is a new committed entry,
+			// and membership.apply skips logIndex <= configChangeID as replay.
+			Index: p.r.log.lastIndex() + 1,
 			Term:  p.r.term,
 			Type:  proto.EntryConfigChange,
 			Cmd:   buf,
 		}}
-		p.processConfigChanges(entries)
+		if i == 19 {
+			read.Wait()
+		}
+		p.processConfigChanges(commitInLog(t, p, entries...))
 	}
 
 	close(done)
@@ -3134,12 +3146,18 @@ func TestPeer_Handle_InstallSnapshot_MatchAdoptsNewerMembership(t *testing.T) {
 }
 
 func TestPeer_Handle_InstallSnapshot_MatchRetainsMembership(t *testing.T) {
-	// When a snapshot matches (same index+term in the log) and its
-	// membership is NOT strictly newer (equal ConfigChangeID here), the
-	// local membership wins: an equal ID means the same configuration, and
-	// a locally-higher ID means config changes were already applied above
-	// the snapshot index. A strictly newer snapshot IS adopted — see
-	// TestPeer_Handle_InstallSnapshot_MatchAdoptsNewerMembership.
+	// When a snapshot matches (same index+term in the log), the entries above
+	// it are kept and the snapshot's membership is adopted, with the fold
+	// marker at the snapshot's index. The snapshot's membership is the
+	// shard's membership at its index; this log holds no config change
+	// through 10, so it is the same 3-node membership the replica has, and
+	// nothing the kept entries 11-12 hold is folded until they commit.
+	//
+	// The test used to give the snapshot a DIFFERENT membership with the same
+	// ConfigChangeID and expect the local one to win. No shard can hold two
+	// memberships with one ConfigChangeID, so that case is gone: an adopted
+	// snapshot always rebases the fold (TestPeer_Handle_InstallSnapshot_
+	// MatchAdoptsNewerMembership covers a newer one).
 	cfg := testConfig()
 	cfg.PreVote = config.BoolPtr(false)
 	initialMs := proto.Membership{
@@ -3157,9 +3175,8 @@ func TestPeer_Handle_InstallSnapshot_MatchRetainsMembership(t *testing.T) {
 		p.r.log.inmem.merge([]proto.Entry{{Index: i, Term: 2}})
 	}
 
-	// Install a snapshot at index 10 with term 2 (matches) but with
-	// a DIFFERENT membership (only 2 nodes). Since the log matches,
-	// entries 11-12 are retained and membership should NOT be overwritten.
+	// Install a snapshot at index 10 with term 2 (matches), carrying the
+	// shard's membership at that index.
 	snap := proto.Snapshot{
 		Index: 10,
 		Term:  2,
@@ -3167,7 +3184,7 @@ func TestPeer_Handle_InstallSnapshot_MatchRetainsMembership(t *testing.T) {
 			Addresses: map[uint64]string{
 				1: "addr1",
 				2: "addr2",
-				// Node 3 is missing from snapshot membership.
+				3: "addr3",
 			},
 		},
 	}
@@ -3189,15 +3206,18 @@ func TestPeer_Handle_InstallSnapshot_MatchRetainsMembership(t *testing.T) {
 		t.Fatalf("expected lastIndex >= 12, got %d", p.r.log.lastIndex())
 	}
 
-	// The peer's membership should retain the original 3-node membership,
-	// NOT the snapshot's 2-node membership.
+	// The peer's membership is the snapshot's, and the fold resumes above it.
 	m := p.GetMembership()
 	if len(m.Addresses) != 3 {
-		t.Fatalf("expected 3 members (original retained), got %d: %v",
+		t.Fatalf("expected 3 members, got %d: %v",
 			len(m.Addresses), m.Addresses)
 	}
 	if _, ok := m.Addresses[3]; !ok {
-		t.Fatal("expected node 3 to still be in membership (retained entries may have config changes)")
+		t.Fatal("expected node 3 in the adopted membership")
+	}
+	if p.configFoldedThrough != 10 {
+		t.Fatalf("fold marker %d after adopting a snapshot at 10, want 10",
+			p.configFoldedThrough)
 	}
 }
 
@@ -3305,7 +3325,7 @@ func TestPeer_processConfigChanges_UndecodableEntryFaultsTheShard(t *testing.T) 
 		{Index: 2, Term: 1, Type: proto.EntryConfigChange, Cmd: []byte{0xFF}},
 		{Index: 3, Term: 1, Type: proto.EntryConfigChange, Cmd: ccBuf},
 	}
-	err := p.processConfigChanges(entries)
+	err := p.processConfigChanges(commitInLog(t, p, entries...))
 	if !errors.Is(err, ErrCorruptConfigEntry) {
 		t.Fatalf("processConfigChanges returned %v, want ErrCorruptConfigEntry: an "+
 			"undecodable COMMITTED config entry must fault the shard, not be skipped",
@@ -3346,13 +3366,13 @@ func TestPeer_processConfigChanges_DeterministicRefusalIsStillIgnored(t *testing
 		Type: proto.AddNode, ReplicaID: 9, Address: "addr9",
 	})
 
-	if err := p.processConfigChanges([]proto.Entry{
-		{Index: 2, Term: 1, Type: proto.EntryConfigChange, Cmd: add7},
-		{Index: 3, Term: 1, Type: proto.EntryConfigChange, Cmd: remove7},
+	if err := p.processConfigChanges(commitInLog(t, p,
+		proto.Entry{Index: 2, Term: 1, Type: proto.EntryConfigChange, Cmd: add7},
+		proto.Entry{Index: 3, Term: 1, Type: proto.EntryConfigChange, Cmd: remove7},
 		// Refused: replica 7 carries a Removed tombstone now.
-		{Index: 4, Term: 1, Type: proto.EntryConfigChange, Cmd: add7},
-		{Index: 5, Term: 1, Type: proto.EntryConfigChange, Cmd: add9},
-	}); err != nil {
+		proto.Entry{Index: 4, Term: 1, Type: proto.EntryConfigChange, Cmd: add7},
+		proto.Entry{Index: 5, Term: 1, Type: proto.EntryConfigChange, Cmd: add9},
+	)); err != nil {
 		t.Fatalf("processConfigChanges returned %v for a deterministic apply "+
 			"refusal: only an undecodable payload may fault the shard", err)
 	}
@@ -3378,11 +3398,16 @@ func TestPeer_processConfigChanges_SkipsEmptyCmd(t *testing.T) {
 	ms := singleNodeMembership()
 	p := newTestPeer(t, cfg, proto.State{}, ms)
 
-	// An empty Cmd config change entry is skipped silently.
-	entries := []proto.Entry{
-		{Index: 2, Term: 1, Type: proto.EntryConfigChange, Cmd: nil},
+	// An empty Cmd config change entry is skipped silently. It is committed,
+	// so the fold offers it to the membership.
+	entries := commitInLog(t, p,
+		proto.Entry{Index: p.r.log.lastIndex() + 1, Term: 1, Type: proto.EntryConfigChange, Cmd: nil})
+	if err := p.processConfigChanges(entries); err != nil {
+		t.Fatalf("processConfigChanges: %v", err)
 	}
-	p.processConfigChanges(entries)
+	if got, want := p.configFoldedThrough, entries[0].Index; got != want {
+		t.Fatalf("fold marker %d, want %d: the empty entry was not offered", got, want)
+	}
 
 	// Membership should be unchanged (only replica 1 from initial setup).
 	m := p.GetMembership()
@@ -5120,4 +5145,47 @@ func TestLeaderAndTermIsAConsistentPair(t *testing.T) {
 		t.Fatal("fixture: no reads were performed")
 	}
 	t.Logf("%d consistent pair reads under a concurrent writer", reads)
+}
+
+// TestPeer_PublishMembership_LatchesRoleFirst checks that a membership listing
+// this full replica as a witness is never readable before the refusal: the
+// latch is stored by publishMembership itself, before the snapshot, and not
+// only by the syncRaftRemotes call that follows it. A membership that does not
+// list the replica, or lists it with its own role, sets nothing.
+func TestPeer_PublishMembership_LatchesRoleFirst(t *testing.T) {
+	quietLogs(t)
+
+	cfg := testConfigWithID(1, 4)
+	cfg.IsWitness = false
+	p := newTestPeer(t, cfg, proto.State{}, proto.Membership{
+		ConfigChangeID: 1,
+		Addresses:      map[uint64]string{1: "a1", 2: "a2", 3: "a3"},
+	})
+	if p.RoleMismatch() {
+		t.Fatal("fixture: a joining replica reports a role mismatch")
+	}
+
+	// Listed with its own role: nothing is latched.
+	p.membership = newMembership(proto.Membership{
+		ConfigChangeID: 2,
+		Addresses:      map[uint64]string{1: "a1", 2: "a2", 3: "a3", 4: "a4"},
+	})
+	p.publishMembership()
+	if p.RoleMismatch() {
+		t.Fatal("RoleMismatch() = true after a membership listing the replica with its own role")
+	}
+
+	// Listed as a witness: latched by the publication alone.
+	p.membership = newMembership(proto.Membership{
+		ConfigChangeID: 3,
+		Addresses:      map[uint64]string{1: "a1", 2: "a2", 3: "a3"},
+		Witnesses:      map[uint64]string{4: "a4"},
+	})
+	p.publishMembership()
+	if _, ok := p.GetMembership().Witnesses[4]; !ok {
+		t.Fatal("fixture: the published membership does not list replica 4 as a witness")
+	}
+	if !p.RoleMismatch() {
+		t.Fatal("RoleMismatch() = false once the membership listing the replica as a witness is published")
+	}
 }

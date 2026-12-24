@@ -37,6 +37,20 @@ import (
 // readers into believing MaxApplyEntrySize sizes the apply batch.
 const maxEntriesToApplySize uint64 = 64 * 1024 * 1024 // 64MB
 
+// ErrTermUnreadable is the error a LogReader's Term returns, or wraps, when
+// the entry at the index is held but its term cannot be read. It is the only
+// lookup failure that says nothing about the entry itself: a missing or
+// damaged entry is reported with its own error (logdb.ErrLogGapDetected,
+// logdb.ErrUnavailable, or a store's corruption error), and must never be
+// reported as ErrTermUnreadable. The raft log continues an append from an
+// unreadable committed entry only on this error (see raft.appendAfter).
+//
+// Neither store of this repository returns it today. logdb.LogReader.Term
+// reads the term from the entry's own record (memdb and waldb), so for those
+// stores a term that cannot be read means the entry is missing or damaged,
+// or the store is closed, and the append is refused.
+var ErrTermUnreadable = errors.New("raft: entry held but its term cannot be read")
+
 // LogReader is the interface for reading from persistent storage (LogDB).
 // It provides access to persisted log entries, terms, snapshots, and
 // cluster state. Implementations must be safe for concurrent access
@@ -44,7 +58,9 @@ const maxEntriesToApplySize uint64 = 64 * 1024 * 1024 // 64MB
 type LogReader interface {
 	// GetRange returns entries in [low, high) up to maxSize bytes.
 	GetRange(low, high, maxSize uint64) ([]proto.Entry, error)
-	// Term returns the term for the entry at index.
+	// Term returns the term for the entry at index. An entry that is held
+	// but whose term cannot be read is reported with ErrTermUnreadable; any
+	// other failure is taken to say the entry may be missing or damaged.
 	Term(index uint64) (uint64, error)
 	// SetRange updates the LogReader to reflect newly available entries
 	// starting at firstIndex with the given length. Returns an error
@@ -107,6 +123,11 @@ type raftLog struct {
 	// at or below that index, so the bound stays an upper bound, and a
 	// truncated-away change no longer blocks proposals until the log regrows.
 	confChangeIndex uint64
+
+	// replacedFrom is the lowest index replaced or dropped (tryAppend's
+	// overwrite, restore) since the last takeReplaced; zero when none was.
+	// Peer.Handle reads it to drop a campaign view built on replaced entries.
+	replacedFrom uint64
 
 	// pendingAdds is every (replica, identity) a config-carrying entry IN THIS
 	// LOG admits, keyed by the entry's index. It is the PENDING configuration
@@ -912,7 +933,28 @@ func (l *raftLog) isUpToDate(lastIndex, lastTerm uint64) (upToDate, readable boo
 // detection encounters a compacted or unavailable entry, returns the error
 // so the caller can drop the message (the leader will retransmit).
 func (l *raftLog) tryAppend(prevLogIndex, prevLogTerm uint64, ents []proto.Entry) (lastIndex uint64, ok bool, truncated bool, err error) {
-	if !l.matchTerm(prevLogIndex, prevLogTerm) {
+	prevTerm, termErr := l.term(prevLogIndex)
+	return l.appendAt(prevLogIndex, prevLogTerm, prevTerm, termErr, ents)
+}
+
+// appendAt is tryAppend with the previous entry's term already looked up:
+// prevTerm and termErr are the result of that one lookup. A caller that had
+// to read the term to choose its path passes what it read, so the decision
+// never rests on a second lookup that could fail or answer differently.
+func (l *raftLog) appendAt(prevLogIndex, prevLogTerm, prevTerm uint64, termErr error, ents []proto.Entry) (lastIndex uint64, ok bool, truncated bool, err error) {
+	// Above the end of the log there is no entry, and a compacted entry sits
+	// at or below the commit index: both are an ordinary rejection. Inside
+	// the log, a term that cannot be read proves neither a match nor a
+	// mismatch, so it is neither acknowledged nor rejected: the error is
+	// returned, handleAppend drops the message without an answer and the
+	// leader retries.
+	if termErr != nil {
+		if prevLogIndex > l.lastIndex() || errors.Is(termErr, logdb.ErrCompacted) {
+			return 0, false, false, nil
+		}
+		return 0, false, false, termErr
+	}
+	if prevTerm != prevLogTerm {
 		return 0, false, false, nil
 	}
 	// Reject non-contiguous batches before any log mutation: the offset
@@ -950,6 +992,7 @@ func (l *raftLog) tryAppend(prevLogIndex, prevLogTerm uint64, ents []proto.Entry
 	if isOverwrite {
 		// Entries from conflictIdx on are gone; their replacements re-record what they admit.
 		l.dropPendingAbove(conflictIdx - 1)
+		l.noteReplaced(conflictIdx)
 		// The pending membership-change marker follows the replaced tail. It
 		// stays an upper bound: any config change still in the log sits at or
 		// below conflictIdx-1, and append below raises it again for a config
@@ -1137,6 +1180,24 @@ func (l *raftLog) restore(ss proto.Snapshot) {
 	// and every entry above it was just discarded. Nothing is pending.
 	l.confChangeIndex = 0
 	l.clearPendingAdds()
+	l.noteReplaced(ss.Index + 1)
+}
+
+// noteReplaced records that the entries from index on were replaced or
+// dropped. Only the lowest such index since the last takeReplaced is kept.
+func (l *raftLog) noteReplaced(index uint64) {
+	if l.replacedFrom == 0 || index < l.replacedFrom {
+		l.replacedFrom = index
+	}
+}
+
+// takeReplaced returns the lowest index replaced since the last call, or zero
+// when nothing was, and clears the record. Peer.Handle reads it after every
+// step to drop a campaign view that rested on replaced entries.
+func (l *raftLog) takeReplaced() uint64 {
+	from := l.replacedFrom
+	l.replacedFrom = 0
+	return from
 }
 
 // getConflictIndex finds where the given entries first conflict with the
@@ -1149,8 +1210,6 @@ func (l *raftLog) restore(ss proto.Snapshot) {
 // a transient artifact (e.g., stale retransmission after leader change
 // within the same inbox drain batch, or a concurrent term cache miss)
 // and must not be treated as a real conflict.
-//
-//nolint:unparam // Error is always nil but signature kept for consistency with tryAppend
 func (l *raftLog) getConflictIndex(entries []proto.Entry) (uint64, error) {
 	for i := range entries {
 		// Committed entries cannot conflict. The Raft safety property
@@ -1167,10 +1226,17 @@ func (l *raftLog) getConflictIndex(entries []proto.Entry) (uint64, error) {
 				// persisted, so it cannot conflict. Skip it.
 				continue
 			}
-			// logdb.ErrUnavailable: entry is beyond our log. This is the
-			// first genuinely new entry that needs to be appended.
-			// Report it as a conflict so tryAppend appends from here.
-			return entries[i].Index, nil
+			if entries[i].Index > l.lastIndex() {
+				// Entry is beyond our log. This is the first genuinely new
+				// entry that needs to be appended. Report it as a conflict
+				// so tryAppend appends from here.
+				return entries[i].Index, nil
+			}
+			// Inside the log, a term that cannot be read proves no
+			// conflict: truncating here could drop entries already
+			// acknowledged. Return the error; handleAppend drops the
+			// message without an answer and the leader retries.
+			return 0, err
 		}
 		if t != entries[i].Term {
 			return entries[i].Index, nil

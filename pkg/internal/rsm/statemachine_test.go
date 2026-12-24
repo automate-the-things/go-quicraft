@@ -42,6 +42,53 @@ func testPolicy(maxTotalSessions, maxResponses, expiryEntries uint64) proto.Sess
 	}
 }
 
+// closeCountingKV is a testKV that counts its Close calls.
+type closeCountingKV struct {
+	*testKV
+	closes atomic.Int32
+}
+
+func (kv *closeCountingKV) Close(_ context.Context) error {
+	kv.closes.Add(1)
+	return nil
+}
+
+// TestNewStateMachine_SessionPolicyMismatchClosesTheUserSM verifies that a
+// NewStateMachine refused for a session policy mismatch closes the state
+// machine the factory made, once, since the caller never receives it, and that
+// a retry with the corrected policy builds a working state machine.
+func TestNewStateMachine_SessionPolicyMismatchClosesTheUserSM(t *testing.T) {
+	committed := testPolicy(50, 100, 0)
+	refused := &closeCountingKV{testKV: newTestKV()}
+	_, err := NewStateMachine(1, 1, func(_, _ uint64) interface{} { return refused },
+		t.TempDir(), testPolicy(100, 100, 0), func() proto.SessionPolicy { return committed }, false)
+	if !errors.Is(err, ErrSessionPolicyMismatch) {
+		t.Fatalf("NewStateMachine = %v, want ErrSessionPolicyMismatch", err)
+	}
+	if n := refused.closes.Load(); n != 1 {
+		t.Fatalf("refused state machine closed %d times, want 1", n)
+	}
+
+	retry := &closeCountingKV{testKV: newTestKV()}
+	rsm, err := NewStateMachine(1, 1, func(_, _ uint64) interface{} { return retry },
+		t.TempDir(), committed, func() proto.SessionPolicy { return committed }, false)
+	if err != nil {
+		t.Fatalf("NewStateMachine with the committed policy: %v", err)
+	}
+	if n := retry.closes.Load(); n != 0 {
+		t.Fatalf("accepted state machine closed %d times before Close, want 0", n)
+	}
+	if err := rsm.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if n := retry.closes.Load(); n != 1 {
+		t.Fatalf("accepted state machine closed %d times after Close, want 1", n)
+	}
+	if n := refused.closes.Load(); n != 1 {
+		t.Fatalf("refused state machine closed %d times after the retry, want 1", n)
+	}
+}
+
 // testKV is a simple in-memory key-value store implementing StateMachine.
 type testKV struct {
 	mu   sync.Mutex
@@ -1293,6 +1340,78 @@ func TestApply_AllocationTracking(t *testing.T) {
 			t.Errorf("smEntryBuf len = %d, want 0 after session-only batch", len(rsm.smEntryBuf))
 		}
 	})
+}
+
+// failAfterSM is aliasingSM whose Update fails once it has been called ok
+// times.
+type failAfterSM struct {
+	aliasingSM
+	ok    int
+	calls int
+}
+
+func (f *failAfterSM) Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error {
+	f.calls++
+	if f.calls > f.ok {
+		return errors.New("update failed")
+	}
+	return f.aliasingSM.Update(ctx, entries, results)
+}
+
+// TestApply_ScratchBuffersReleaseCommands checks that the reused scratch
+// buffers hold no reference to a command or a result once Apply returns,
+// whether Update succeeded or failed. A retained reference would keep an
+// applied part's decoded payloads alive while the engine decodes the next
+// part of a batch, past its decoded-payload bound.
+func TestApply_ScratchBuffersReleaseCommands(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		zeroCopy bool
+		ok       int
+	}{
+		{"copy", false, 2},
+		{"zero copy", true, 2},
+		{"update error", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := &failAfterSM{ok: tc.ok}
+			createFn := sm.NewCreateFunc(func(shardID, replicaID uint64) sm.StateMachine {
+				return user
+			})
+			rsm, err := NewStateMachine(1, 1, createFn, t.TempDir(), testPolicy(100, 100, 0), nil, tc.zeroCopy)
+			if err != nil {
+				t.Fatalf("NewStateMachine = %v", err)
+			}
+			defer rsm.Close()
+
+			// The first Apply grows the scratch buffers; the second reuses
+			// them, and fails in the update error case.
+			var entries []proto.Entry
+			for call := 1; call <= 2; call++ {
+				entries = make([]proto.Entry, 8)
+				for i := range entries {
+					entries[i] = proto.Entry{Index: uint64(8*(call-1) + i + 1), Cmd: makeCmd("k", "v")}
+				}
+				err = rsm.Apply(entries, make([]sm.Result, len(entries)))
+				if wantErr := call > tc.ok; (err != nil) != wantErr {
+					t.Fatalf("Apply %d = %v, want error %v", call, err, wantErr)
+				}
+			}
+			if cap(rsm.smEntryBuf) < len(entries) {
+				t.Fatalf("smEntryBuf cap = %d, want >= %d", cap(rsm.smEntryBuf), len(entries))
+			}
+			for i, e := range rsm.smEntryBuf[:cap(rsm.smEntryBuf)] {
+				if e.Cmd != nil {
+					t.Fatalf("smEntryBuf[%d] still references its command", i)
+				}
+			}
+			for i, r := range rsm.smResultBuf[:cap(rsm.smResultBuf)] {
+				if r.Data != nil {
+					t.Fatalf("smResultBuf[%d] still references its result data", i)
+				}
+			}
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -2602,6 +2721,120 @@ func TestStateMachine_NALookupBufContext_CancelledWhileGuardHeldLeavesNoWaiter(t
 		t.Fatalf("NALookupBufContext after release = (%q, supported=%v, %v), want (val, true, nil)", r, ok, lookupErr)
 	}
 	rel()
+}
+
+// abortingLookupSM is an in-memory state machine whose byte lookup either
+// panics or calls runtime.Goexit; abortingIntoSM and abortingNASM choose which
+// byte lookup it offers.
+type abortingLookupSM struct {
+	*testKV
+	goexit bool
+}
+
+func (a *abortingLookupSM) abort() {
+	if a.goexit {
+		runtime.Goexit()
+	}
+	panic("lookup panicked")
+}
+
+// abortingIntoSM offers NALookupInto (which embeds NALookup; its NALookup is
+// never reached, since NALookupInto answers first).
+type abortingIntoSM struct{ abortingLookupSM }
+
+func (a *abortingIntoSM) BytesLookup(_ []byte) ([]byte, error) {
+	return nil, nil
+}
+
+func (a *abortingIntoSM) BytesLookupInto(_, _ []byte) ([]byte, error) {
+	a.abort()
+	return nil, nil
+}
+
+// abortingNASM offers NALookup only.
+type abortingNASM struct{ abortingLookupSM }
+
+func (a *abortingNASM) BytesLookup(_ []byte) ([]byte, error) {
+	a.abort()
+	return nil, nil
+}
+
+// TestStateMachine_NALookupBufContext_AbortedLookupReleasesGuard pins that a
+// state machine whose NALookupInto or NALookup panics, or calls
+// runtime.Goexit, leaves the read guard free: an apply on the in-memory tier
+// and Close both finish, and the panic still reaches the caller.
+func TestStateMachine_NALookupBufContext_AbortedLookupReleasesGuard(t *testing.T) {
+	const bound = 5 * time.Second
+	for _, tc := range []struct {
+		name   string
+		into   bool
+		goexit bool
+	}{
+		{"NALookupInto panic", true, false},
+		{"NALookupInto Goexit", true, true},
+		{"NALookup panic", false, false},
+		{"NALookup Goexit", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := abortingLookupSM{testKV: newTestKV(), goexit: tc.goexit}
+			var user interface{}
+			if tc.into {
+				user = &abortingIntoSM{base}
+			} else {
+				user = &abortingNASM{base}
+			}
+			rsm, err := NewStateMachine(1, 1, func(_, _ uint64) interface{} { return user },
+				t.TempDir(), testPolicy(0, 0, 0), nil, false)
+			if err != nil {
+				t.Fatalf("NewStateMachine: %v", err)
+			}
+
+			recovered := make(chan interface{}, 1)
+			go func() {
+				defer func() { recovered <- recover() }()
+				_, rel, _, _ := rsm.NALookupBufContext(context.Background(), []byte("k"))
+				rel()
+			}()
+			select {
+			case r := <-recovered:
+				if tc.goexit && r != nil {
+					t.Fatalf("Goexit lookup recovered %v, want nil", r)
+				}
+				if !tc.goexit && r == nil {
+					t.Fatal("lookup panic did not propagate to the caller")
+				}
+			case <-time.After(bound):
+				t.Fatalf("NALookupBufContext did not end within %v", bound)
+			}
+
+			applied := make(chan error, 1)
+			go func() {
+				results := make([]sm.Result, 1)
+				applied <- rsm.Apply([]proto.Entry{{
+					Index:    1,
+					ClientID: 42,
+					SeriesID: proto.SessionSeriesIDForRegister,
+					Type:     proto.EntryNormal,
+				}}, results)
+			}()
+			select {
+			case err := <-applied:
+				if err != nil {
+					t.Fatalf("Apply after aborted lookup: %v", err)
+				}
+			case <-time.After(bound):
+				t.Fatalf("Apply after aborted lookup did not finish within %v: read guard held", bound)
+			}
+
+			closed := make(chan error, 1)
+			go func() { closed <- rsm.Close() }()
+			select {
+			case <-closed:
+			case <-time.After(bound):
+				t.Fatalf("Close after aborted lookup did not finish within %v: read guard held", bound)
+			}
+		})
+	}
 }
 
 // TestStateMachine_NALookupBufContext_LiveContextFreeGuardReturnsResult pins

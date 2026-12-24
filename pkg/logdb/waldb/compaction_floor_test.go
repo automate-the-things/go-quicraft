@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/internal/logmem"
 )
 
 // floorTestDB opens a DB whose segments rotate every few entries, so a
@@ -239,6 +240,27 @@ func TestCompactionFloors_CrashAfterPublishBeforeUnlink(t *testing.T) {
 			first, count, floor+1, last-floor)
 	}
 	assertFloorReads(t, db2, shardID, replicaID, floor, last)
+
+	// The torn marker cannot subtract the compacted entries on replay, so the
+	// recount after the durable floor is what drops them from the counters:
+	// both reports charge only the entries above the floor.
+	held, _, err := db2.IterateEntries(nil, 0, shardID, replicaID, floor+1, last+1, 0)
+	if err != nil {
+		t.Fatalf("IterateEntries: %v", err)
+	}
+	var want uint64
+	for i := range held {
+		want += logmem.EntrySize(&held[i])
+	}
+	if want == 0 {
+		t.Fatal("no entries above the floor to account for")
+	}
+	if got := db2.LogMemory(shardID, replicaID); got != want {
+		t.Fatalf("LogMemory after reopen = %d, want %d: compacted entries still counted", got, want)
+	}
+	if got := db2.TotalLogMemory(); got != want {
+		t.Fatalf("TotalLogMemory after reopen = %d, want %d: compacted entries still counted", got, want)
+	}
 }
 
 // TestCompactionFloors_CrashAtPublishUnlinksNothing is the other crash

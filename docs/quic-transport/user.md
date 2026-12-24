@@ -120,6 +120,30 @@ mode with no usable source refuses connections rather than treating them as
 unrevoked, in every mode including `"crl"`. That is the correct behaviour, and
 it will take your cluster down if the CRL file goes missing.
 
+Every CA in the bundle that issues peer leaves needs its CRL loaded, as its
+own file in `CRLPaths` or as another PEM block in a configured file. Under
+enforcement a leaf whose issuer signed none of the loaded CRLs is refused
+with `ErrNoCRLForIssuer`. A running node reads only the `CRLPaths` it started
+with, so a new path needs a restart; a new block in a configured file is
+read at the next poll. See
+[A CRL error per mode](api.md#a-crl-error-per-mode) for what each mode does.
+
+A CRL matches its CA by the exact bytes of its issuer name against the CA's
+subject, and by the CA's signature, as Go's chain building matches a leaf to
+its CA. A CA reissued with a subject that is equal but encoded differently
+(another string type, letter case or spacing) needs a CRL signed under the
+new encoding: a CRL under the old encoding does not cover the new CA, and
+fails the load with `ErrCRLSignature` once no CA in the bundle carries the
+old encoding.
+A CRL carrying a critical extension the checker does not handle, such as the
+Issuing Distribution Point of a partitioned CRL, is refused with
+`ErrCRLUnhandledCriticalExtension`. A delta CRL, a CRL with an Issuing
+Distribution Point, or an indirect CRL entry is refused with
+`ErrCRLScopeExtension` even when the extension is marked non-critical;
+publish one complete CRL per CA. A refused load keeps the previous set,
+marked stale, and adds every revocation a configured CA signed, so OCSP mode
+still refuses a certificate a CRL revokes.
+
 Validation rejects a configuration with no source at startup, so the common
 failure is a CRL that disappears later. If you ship CRLs separately from the
 binary, have them present before the process starts and keep them present.
@@ -186,6 +210,94 @@ The transport's internals are not exported. You see it through the
 - **`IncMessagesDropped` with `identity_mismatch`** is the outbound side: the
   peer at a replica's address does not present that replica's identity.
 - **`OnConnectionFailed`** fires for every failed dial, TLS refusals included.
+  For an established connection it fires only when the periodic connection
+  sweep (every 30 s) finds it closed: a loss that a send notices first is
+  followed by a re-dial without this event.
+- **`OnPeerVerificationFailed`** fires for every peer the peer-verification
+  exchange refused, in either direction: a proof that is missing, malformed,
+  too large or of an unknown version, a hook that refuses or fails, an
+  exchange that runs out of time with the connection still open, a 0-RTT
+  connection, and a peer that refused this host (`PeerVerificationRefusedByPeer`).
+  It does not fire when the connection itself ends during the exchange: the
+  peer closed it, the network was lost, or this host is stopping. Such a
+  connection is still not admitted, but it is not logged or counted as a
+  protocol violation; a dial that ends this way is reported to
+  `OnConnectionFailed` only. See the next task.
+
+## Task: verify every peer with a hook
+
+A host can require, on top of mTLS, that every peer proves something about
+the connection it is on: for example a post-quantum signature from the host's
+own PKI. Supply one hook when you build the host:
+
+```go
+host, err := quicraft.NewHost(cfg, quicraft.WithBarrier(b), quicraft.WithPeerVerifier(v))
+```
+
+`v` is a `quicraft.PeerVerifier`. On every connection each end calls
+`v.Prove` over a 32-byte value both ends of that one connection read from its
+TLS session, sends the proof, and calls `v.Verify` on the proof it received,
+with the peer's certificate chain and the value the peer proved over. A
+missing proof, a refused one, or one made for another connection or returned
+to the side that made it refuses the peer: its connection is closed and none
+of its Raft messages is processed. The API guide names the error and the
+reasons: [Peer verification](api.md#peer-verification).
+
+Things to plan for:
+
+- **Every member needs the hook, from the start.** A host with a hook and a
+  host without one refuse each other in both directions, so a running cluster
+  cannot be converted by rolling restart: while the restarted nodes run the
+  hook and the others do not, the two groups cannot reach each other, and a
+  three-replica shard cannot commit while its middle node restarts. Build a
+  cluster that must not pause with the hook from the start, or convert it
+  with every node stopped.
+- **Stay inside the dial timeout.** `Prove` and `Verify` run once per
+  connection, bounded by the transport's 5-second dial timeout. A node that restarts
+  makes one proof for each peer in each direction at once; a signer slower
+  than the timeout refuses every peer (`PeerVerificationTimedOut`).
+- **Checked once per connection.** A proof is not checked again while the
+  connection lives. To cut a peer off later and keep it a member, make the
+  hook refuse its identity, then close its connections (next task). To cut
+  it off for good, revoke its certificate or remove it from the membership.
+  `ReloadMTLS` does not re-run the exchange on live connections; the next
+  connection runs it under the new material.
+- **Watch `OnPeerVerificationFailed`.** On an ordinary cluster it never
+  fires; each event carries a `*quicraft.PeerVerificationError` naming the
+  peer, the direction, the reason and the hook's own error. The peer is told
+  only that it was refused.
+
+`NewHost` refuses a nil hook (`ErrNilPeerVerifier`) and a hook on a host
+without a transport (`ErrPeerVerifierWithoutTransport`).
+
+## Task: cut one member off
+
+To make a member prove itself again, or to shut it out while it stays a
+member, close its connections on each host:
+
+```go
+v.Refuse(identity) // your hook: Verify now refuses this identity
+n, err := host.CloseMemberConnections(identity)
+```
+
+Change what the hook answers first, then call: a connection that was not yet
+registered when the call looked for connections of its kind (dialed or accepted)
+is not closed, but its `Verify` starts after that look, which can be before the
+call returns, and sees the new answer. In `Verify`,
+`quicraft.NodeIdentityFromCertificate(chain[0])` names the peer, in the form
+`Host.NodeIdentity()` reports. The call closes connections with that one
+member only, in both directions, and only on the host it runs on; call it on
+every host to cut the member off from all of them. A string that is not an
+identity returns `ErrInvalidNodeIdentity`.
+
+What the member sees: its connections close with code `0xB`; its next send
+dials at once. The same holds for a dial of its own that the call caught in the
+proof exchange: it fails as a lost connection, not as a refusal, unless the
+member's own hook refused or failed, or its connection was more than 100 ms late
+in reporting the close; then it waits one second. If the host now refuses it, it
+is refused at the proof exchange (code `0xA`) and dials again once a second. A snapshot being sent to it is
+aborted and sent again. Once the hook accepts it again it reconnects and
+catches up; nothing has to be added back.
 
 ## Task: run without a transport
 
@@ -215,8 +327,8 @@ If you deploy into a FIPS-regulated environment, this is the decision to make.
 
 ### What works, measured
 
-Measured with `quic-go` v0.62.0, `-tags fips`, real handshakes and
-live three- and five-node clusters:
+Measured with `-tags fips`, real handshakes and live three- and five-node
+clusters:
 
 | | `fips140=on` | `fips140=only` |
 |---|---|---|
@@ -256,7 +368,7 @@ checking at all. That is a security tradeoff, not a FIPS one; see
 Four requirements. Three make it approved-only; the second is defence in
 depth, and you want it anyway:
 
-1. **`quic-go` v0.60.0 or later.** go-quicraft requires v0.65.0. Below v0.60.0
+1. **`quic-go` v0.60.0 or later.** go-quicraft requires v0.67.0. Below v0.60.0
    the process panics constructing the initial packet-protection AEAD, before
    any handshake.
 2. **`-tags fips`.** Not for the curve list: Go filters X25519 out of the
@@ -396,7 +508,7 @@ outside the stream pool, so they do not block replication, but they use the
 bandwidth you allow them.
 
 **The process panics inside the QUIC library under `GODEBUG=fips140=only`.**
-Your `quic-go` is older than v0.60.0. go-quicraft requires v0.65.0, so this
+Your `quic-go` is older than v0.60.0. go-quicraft requires v0.67.0, so this
 means a `replace` directive or a downgrade in the embedding module.
 
 **The process panics with `crypto/sha1: use of SHA-1 is not allowed` under
@@ -405,7 +517,10 @@ revocation `Mode: "crl"` and it is never computed. See
 [Choose a FIPS mode](#task-choose-a-fips-mode).
 
 **`inbound frame header rejected` with an unsupported version, or decode
-errors between nodes.** The two binaries were built from different commits.
-Until the first production release, formats are pinned at version 1 and changed
-in place, so builds from different commits may disagree on layout while both
-stamp 1. Rebuild every node from one commit.
+errors between nodes.** The two binaries do not read each other's wire format.
+Each build accepts its own wire version and the previous one; a release that
+changes a layout moves the version, so an unsupported version means the two
+releases are too far apart. A decode error under a matching version means a node
+runs an unreleased build: two such builds can differ in layout and stamp the
+same version. Run one release on every node; see
+[format versioning](../compatibility/architecture.md#format-versioning).

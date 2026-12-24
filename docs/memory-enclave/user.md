@@ -1,6 +1,6 @@
 # Memory enclave: usage
 
-> **Status: NORMATIVE** · Scope: go-quicraft's use of go-enclave protected memory · Last verified: 2026-11-12
+> **Status: NORMATIVE** · Scope: go-quicraft's use of go-enclave protected memory · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 Use protected memory whenever your code holds a key, password, passphrase or
@@ -12,7 +12,7 @@ go-quicraft does.
 
 ## Before you start
 
-- Go 1.27.4 or later, and `github.com/jeremyhahn/go-enclave` as a dependency.
+- Go 1.27.5 or later, and `github.com/jeremyhahn/go-enclave` as a dependency.
 - A process memory-lock limit (`RLIMIT_MEMLOCK`) large enough for the keys you
   hold. Containers often ship with a small default; if allocations report a
   locked-memory failure, raise the limit rather than reduce protection.
@@ -28,14 +28,16 @@ go-quicraft does.
 
 go-quicraft holds its root key, every epoch DEK and every passphrase as
 `Sealed`s, and opens a `ByteAccess` only for the window in which the
-bytes are read.
+bytes are read. It also keeps one `cipher.AEAD` per epoch while a barrier is
+unsealed, and each holds its key in ordinary memory; see
+[`architecture.md`](architecture.md#trust-boundary).
 
 ## Hold a key for the life of a service
 
 ```go
 import "github.com/jeremyhahn/go-enclave"
 
-// keyBytes came from a KDF, a file read, or a KMS response.
+// keyBytes is a []byte from a KDF, a file read, or a KMS response.
 key, err := enclave.NewSealed(ctx, keyBytes)
 if err != nil {
 	return err
@@ -54,7 +56,8 @@ Store `key` in your struct. Its material is ciphertext until you open it.
 
 ## Use the key
 
-Open it, use it, destroy the opened copy, every time:
+Open it, use it, destroy the opened copy, every time. This one encrypts
+`plaintext` with AES-GCM under a fresh 12-byte `nonce`:
 
 ```go
 buf, err := key.Open(ctx)
@@ -121,8 +124,8 @@ key.Destroy()
 
 After this, `Open` returns `ErrEnclaveDestroyed` (checked by
 `Example_enclaveWithBytes`). Calling `Destroy` twice is
-fine, it is safe on a nil handle, and it is safe while another goroutine is in
-`Open`. It does not wait for that call: an open already in flight completes
+fine, and so is calling it while another goroutine is in `Open`. A constructor
+that fails returns a nil interface, and calling `Destroy` on that panics. It does not wait for that call: an open already in flight completes
 against the envelope it pinned, and the last open out wipes the ciphertext.
 
 `Destroy` wipes the ciphertext and the wrapped-key blob before releasing them.
@@ -134,7 +137,8 @@ destroy.
 When the key is produced rather than received (a KDF writing into a
 destination, a CSPRNG read, a Shamir share being encoded), allocate locked memory
 first and fill it where it lies. The material then never exists on the ordinary
-heap:
+heap. Here `deriveInto` is your own `func([]byte) error` that fills the slice it
+is given:
 
 ```go
 buf, err := enclave.NewMemorySized(32)
@@ -169,9 +173,9 @@ slice corrupt the material instead of faulting. `Freeze` is idempotent and
 irreversible. A refused freeze leaves the enclave alive and writable, so destroy
 it rather than hand back material whose protection was not established.
 
-Do not freeze an enclave whose last act is to be consumed: `NewSealed` and
-`NewMemory` wipe what they are handed, and a wipe of frozen pages faults
-the process.
+Do not freeze an enclave whose bytes go to `NewSealed` or `NewMemory` next:
+both wipe the slice they are given. `NewSealed` refuses a read-only slice with
+`ErrSealSourceReadOnly`, and `NewMemory` faults the process.
 
 ## Clean up a slice you could not avoid
 

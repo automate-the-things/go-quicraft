@@ -16,6 +16,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -296,6 +297,18 @@ func (w *stepWorker) drainTick(ticker *time.Ticker) {
 // broadcast) and Commit() is ~200ns (marker updates, inmem truncation),
 // with both running at most once per RTT interval.
 func (w *stepWorker) tick() {
+	w.tickNodes()
+	// Host pressure: one worker asks, once per tick, the shard whose store
+	// holds the most log bytes for a snapshot when the host's total has passed
+	// half its limit. Outside nodesMu: the pool enumerates every worker's
+	// nodes.
+	if w.snapshots != nil && w.workerID == 0 {
+		w.snapshots.maybeSnapshotForHost()
+	}
+}
+
+// tickNodes ticks every node this worker owns (see tick).
+func (w *stepWorker) tickNodes() {
 	w.nodesMu.RLock()
 	defer w.nodesMu.RUnlock()
 	for shardID, node := range w.nodes {
@@ -322,6 +335,13 @@ func (w *stepWorker) tick() {
 			w.fireCampaign(shardID, node, campaignTerm)
 		}
 		w.publishLeaderChange(shardID, node)
+		// Byte trigger on a tick: a shard whose stored log bytes have
+		// reached SnapshotLogBytes is asked for a snapshot even when it
+		// applies nothing new, as a full shard that refuses proposals does.
+		// It reads the store's counters only, outside raftMu.
+		if w.snapshots != nil {
+			w.snapshots.maybeSnapshotByBytes(node)
+		}
 	}
 }
 
@@ -597,7 +617,8 @@ func (w *stepWorker) processReady() {
 		// is owed a hard-state write that GetUpdate has already optimistically
 		// marked as done (it advanced prevState at extraction). If the
 		// goroutine unwinds in between, discardExtractedUpdate takes that
-		// claim back. See Peer.InvalidatePersistedState.
+		// claim back and ends the batch GetUpdate marked in flight. See
+		// Peer.InvalidatePersistedState and Peer.DiscardCommitInFlight.
 		w.extractedNode = node
 		// The read states GetUpdate took from the Peer exist nowhere else
 		// until OnReadyToRead delivers them (processCallbacks clears this).
@@ -779,6 +800,27 @@ func (w *stepWorker) filterSnapshots(shardID uint64, node *Node, msgs []proto.Me
 	return filtered
 }
 
+// dropForwardedProposals removes Propose messages forwarded by other
+// replicas. Called only while a recovery owns the state machine: local
+// proposals stay queued then, and a forwarded one is not stepped either;
+// the forwarding caller's request ends at its deadline. Every other
+// message is kept, so replication, votes and snapshots keep flowing.
+func dropForwardedProposals(shardID uint64, msgs []proto.Message) []proto.Message {
+	kept := msgs[:0]
+	for i := range msgs {
+		if msgs[i].Type == proto.Propose && !msgs[i].Origin.IsLocal() {
+			slog.Debug("dropping forwarded proposal while recovering",
+				"shard_id", shardID,
+				"from", msgs[i].From,
+				"entries", len(msgs[i].Entries),
+			)
+			continue
+		}
+		kept = append(kept, msgs[i])
+	}
+	return kept
+}
+
 // drainAndHandleInbox drains transport messages (Replicate, Heartbeat,
 // ReadIndex, etc.) from inboxQ and handles them individually through
 // the Raft peer.
@@ -793,6 +835,7 @@ func (w *stepWorker) drainAndHandleInbox(shardID uint64, node *Node, recovering 
 	w.inboxBuf = node.DrainInbox(w.inboxBuf)
 	if recovering {
 		w.inboxBuf = w.filterSnapshots(shardID, node, w.inboxBuf)
+		w.inboxBuf = dropForwardedProposals(shardID, w.inboxBuf)
 	}
 	// Cleared explicitly after the loop, never by a defer: a deferred clear
 	// would run during a panic's unwind, before the recovery that reads it.
@@ -820,7 +863,17 @@ func (w *stepWorker) drainAndHandleInbox(shardID uint64, node *Node, recovering 
 		if localInstall {
 			node.signalInstallVerdict(msg.Snapshot.Index, installVerdictFor(node, msg.Snapshot.Index, w.inboxCommittedBefore, err))
 		}
-		if err != nil {
+		switch {
+		case errors.Is(err, raft.ErrLogMemoryFull):
+			// A full leader refusing a forwarded proposal is load, not a
+			// fault: it is logged at Debug, and the forwarding replica is
+			// told by a RateLimit report.
+			slog.Debug("forwarded proposal refused: log memory full",
+				"shard_id", shardID,
+				"replica_id", node.ReplicaID(),
+				"msg_from", w.inboxBuf[i].From,
+			)
+		case err != nil:
 			slog.Warn("peer.Handle failed",
 				"shard_id", shardID,
 				"replica_id", node.ReplicaID(),
@@ -828,7 +881,7 @@ func (w *stepWorker) drainAndHandleInbox(shardID uint64, node *Node, recovering 
 				"msg_from", w.inboxBuf[i].From,
 				"error", err,
 			)
-		} else if !handleStart.IsZero() {
+		case !handleStart.IsZero():
 			slog.Debug("message processed",
 				"type", proto.MessageTypeName(w.inboxBuf[i].Type),
 				"from", w.inboxBuf[i].From,
@@ -990,11 +1043,15 @@ func (w *stepWorker) enqueueForCommit(shardID uint64, node *Node, update proto.U
 
 	// Split messages: free-order sent now, ordered deferred. Reuse
 	// pre-allocated buffers to avoid the msgs[:0:0] allocation pattern.
+	// Peer.FreeOrder, not the message type alone, decides: a Replicate of a
+	// term this update is the first to save waits for that save. The step
+	// worker still has the peer to itself here; the commit worker receives
+	// the item only below.
 	item.orderedMsgs = item.orderedMsgs[:0]
 	if len(update.Messages) > 0 {
 		w.freeOrderBuf = w.freeOrderBuf[:0]
 		for i := range update.Messages {
-			if proto.IsFreeOrder(&update.Messages[i]) {
+			if node.peer.FreeOrder(&update.Messages[i]) {
 				w.freeOrderBuf = append(w.freeOrderBuf, update.Messages[i])
 			} else {
 				item.orderedMsgs = append(item.orderedMsgs, update.Messages[i])
@@ -1010,6 +1067,7 @@ func (w *stepWorker) enqueueForCommit(shardID uint64, node *Node, update proto.U
 		w.enqueuingNode = nil
 		return false
 	case <-w.stopC:
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		w.enqueuingNode = nil
 		return true
@@ -1047,20 +1105,19 @@ func (w *stepWorker) drainAndHandleProposals(shardID uint64, node *Node) {
 		Origin:  proto.OriginLocal,
 	})
 	if err != nil {
-		// Raft validates the whole batch before appending any of it, so
-		// the refusal is definite. Notify the host so it can complete
-		// pending proposals with the error instead of leaving callers
-		// blocked until their context deadline.
-		w.inFlight.handed = false
+		// The refusal is definite: raft refused the batch, or the entries
+		// named by a *raft.ProposalEntriesRefusedError, before appending
+		// them. Notify the host so it can complete those proposals with the
+		// error instead of leaving callers blocked until their context
+		// deadline. Entries raft appended stay handed off.
+		w.inFlight.recordProposeRefusal(err)
 		slog.Warn("batched proposal failed",
 			"shard_id", shardID,
 			"replica_id", node.ReplicaID(),
 			"num_entries", len(batch),
 			"error", err,
 		)
-		if w.callback != nil {
-			w.callback.OnProposalRejected(shardID, batch, err)
-		}
+		w.rejectRefusedProposals(shardID, batch, err)
 	}
 	w.inFlight = stepInFlight{}
 	// Observability last, outside the window: user code that exits
@@ -1371,7 +1428,7 @@ func (w *stepWorker) commitMemoryMode(node *Node, update proto.Update) bool {
 	w.orderedMsgBuf = w.orderedMsgBuf[:0]
 	if len(update.Messages) > 0 {
 		for i := range update.Messages {
-			if proto.IsFreeOrder(&update.Messages[i]) {
+			if node.peer.FreeOrder(&update.Messages[i]) {
 				w.freeOrderBuf = append(w.freeOrderBuf, update.Messages[i])
 			} else {
 				w.orderedMsgBuf = append(w.orderedMsgBuf, update.Messages[i])
@@ -1422,6 +1479,7 @@ func (w *stepWorker) commitMemoryMode(node *Node, update proto.Update) bool {
 	case <-w.stopC:
 		// Shutdown drop: the entries are released here, not by a recovery.
 		w.memCommitted, w.memCommittedUpdate = nil, proto.Update{}
+		discardCommitInFlight(node)
 		node.commitPending.Store(false)
 		// Return the pooled committed-entries slice BEFORE the item:
 		// releaseApplyItem clears the update with a plain struct assignment, so
@@ -1450,8 +1508,10 @@ func (w *stepWorker) commitMemoryMode(node *Node, update proto.Update) bool {
 //  4. Proposals (pipelining)
 //  5. Other inbox messages
 //
-// InstallSnapshot messages are explicitly filtered out and re-delivered to
-// the inbox. handleSnapshot triggers log.restore() which resets committed,
+// InstallSnapshot messages are explicitly filtered out and deferred to the
+// node's deferredSnapshots (deferSnapshot), not re-delivered to the inbox;
+// redeliverDeferredSnapshots hands them back once the pipeline drains.
+// handleSnapshot triggers log.restore() which resets committed,
 // processed, and entries. If the apply worker has in-flight entries from
 // the current commit cycle, processing InstallSnapshot here would cause
 // lastApplied to regress when the apply worker finishes its stale entries.
@@ -1532,6 +1592,9 @@ func (w *stepWorker) processCommitPendingInbox(shardID uint64, node *Node) {
 	// inbox. The buffer is re-injected into the inbox when commitPending
 	// clears and the normal processReady path runs.
 	w.inboxBuf = w.filterSnapshots(shardID, node, w.inboxBuf)
+	if node.IsRecovering() {
+		w.inboxBuf = dropForwardedProposals(shardID, w.inboxBuf)
+	}
 	if len(w.inboxBuf) == 0 && len(w.readKeyBuf) == 0 && len(w.commitProposeBuf) == 0 {
 		return
 	}
@@ -1633,10 +1696,10 @@ func (w *stepWorker) runCommitPendingPhase2(shardID uint64, node *Node, otherMsg
 	// Notify the host so it can complete pending proposals with the error
 	// instead of leaving callers blocked. Fired first among the post-unlock
 	// callbacks, preserving the order the locked version had. The refusal is
-	// definite: raft refused the batch before appending it, or the closed
-	// queue refused the hand-off.
-	if proposeErr != nil && w.callback != nil {
-		w.callback.OnProposalRejected(shardID, w.commitProposeBuf, proposeErr)
+	// definite: raft refused the batch, or the entries it names, before
+	// appending them, or the closed queue refused the hand-off.
+	if proposeErr != nil {
+		w.rejectRefusedProposals(shardID, w.commitProposeBuf, proposeErr)
 	}
 	// The proposals are raft's, or refused; the further read states and the
 	// refused reads are in flight until delivered below.
@@ -1803,9 +1866,10 @@ func (w *stepWorker) commitPendingPhase2Locked(
 				Entries: w.commitProposeBuf,
 				Origin:  proto.OriginLocal,
 			}); err != nil {
-				// Raft validates the whole batch before appending any of
-				// it, so the refusal is definite.
-				w.inFlight.handed = false
+				// The refusal is definite for every entry it names (see
+				// rejectRefusedProposals); entries raft appended stay
+				// handed off.
+				w.inFlight.recordProposeRefusal(err)
 				slog.Warn("batched proposal failed (commitPending)",
 					"shard_id", shardID,
 					"replica_id", node.ReplicaID(),
@@ -1905,53 +1969,77 @@ func (w *stepWorker) sendMessages(msgs []proto.Message) {
 	}
 }
 
-// clearStepCommitPending unwedges the ONE node that was mid hand-off to the
-// commit pipeline (enqueueForCommit or commitMemoryMode) when a step-worker
-// panic hit: its commitPending is set but its item never reached commitC/applyC,
-// so nothing else will ever clear it. Called by the engine's restart loop; it is
-// the ONLY thing that recovery does to the pipeline, because items already in
-// commitC are owned by the commit worker and are committed normally after the
-// restart.
-//
-// It is deliberately NOT a blanket clear over every owned node. A node whose
-// item is in the commit worker's in-flight batch legitimately holds
-// commitPending across SaveState; clearing it there would let the restarted step
-// worker GetUpdate again while the first update is still in flight (double
-// extraction, double apply, double ReleaseCommittedEntries).
-//
-// Runs on the step-worker goroutine during the panic unwind, the same goroutine
-// that writes enqueuingNode, so no locking is required.
-// recoverAbnormalExit settles what a panic or runtime.Goexit cut short on
-// this worker, before it is restarted. cause is the *WorkerPanicError the
-// recovery built. It runs on the unwinding step-worker goroutine.
-//
-// commitC is deliberately NOT drained. A queued item cannot let the restarted
-// worker reuse the shard's commitItem slot and enqueue the same pointer twice:
-// getCommitSlot has exactly one caller (enqueueForCommit), reachable only when
-// commitPending is false; commitPending is set BEFORE the commitC send and is
-// cleared only by paths that have already RECEIVED the item from the channel.
-// Draining would race the commit worker consuming the same channel and fail
-// every unrelated healthy shard whose item it happened to win.
 // stepInFlight is what a step worker holds between taking it out of a node
 // and handing it on. See stepWorker.inFlight.
 type stepInFlight struct {
 	node *Node
 	// proposals is the batch taken from the proposal queue; handed reports
 	// whether Peer.Handle was entered with it (HandOffProposals succeeded).
+	// Once raft refuses part of the batch, proposals holds only the entries
+	// raft appended (see recordProposeRefusal).
 	proposals []proto.Entry
 	handed    bool
+	// refused are the entries of the batch raft refused definitely, each
+	// with its own error: never appended, so never maybe-applied.
+	refused []raft.RefusedEntry
+	// refusal is the error raft refused the whole batch with, when it did:
+	// proposals are then not handed off and are refused with it.
+	refusal error
 	// readKeys are ReadIndex keys drained and not yet given to Peer.Handle.
 	readKeys []uint64
 	// readStates were taken from the Peer and not yet delivered.
 	readStates []proto.ReadyToRead
 }
 
-// settleInFlight resolves what an abnormal exit left in w.inFlight, so none
-// of it is lost silently. A proposal batch Peer.Handle never received is
-// refused definitely (OnProposalRejected): it is not marked handed off, so
-// the host's drains agree. One Peer.Handle had begun may have been appended,
-// so it is failed maybe-applied with cause (OnProposalFailed). ReadIndex keys and read
-// states are failed: a read has no side effect, and its caller may retry.
+// recordProposeRefusal records, in the in-flight batch, what raft's refusal
+// err of the Propose decided, before any logging or callback runs: a
+// *raft.ProposalEntriesRefusedError splits the batch into the entries raft
+// refused definitely (refused, each with its own error) and those it
+// appended (proposals, still handed off); any other error refused the whole
+// batch, which is then no longer handed off and is recorded with err. An
+// abnormal exit after this point (settleInFlight) refuses the refused
+// entries definitely, each with its own error, and fails only the appended
+// ones maybe-applied.
+func (f *stepInFlight) recordProposeRefusal(err error) {
+	var refused *raft.ProposalEntriesRefusedError
+	if !errors.As(err, &refused) {
+		f.handed = false
+		f.refusal = err
+		return
+	}
+	appended := make([]proto.Entry, 0, len(f.proposals))
+	next := 0
+	for i := range f.proposals {
+		if next < len(refused.Refused) && refused.Refused[next].Pos == i {
+			next++
+			continue
+		}
+		appended = append(appended, f.proposals[i])
+	}
+	f.proposals = appended
+	f.refused = refused.Refused
+	f.handed = len(appended) > 0
+}
+
+// rejectRefusedProposals completes, through OnProposalRejected, the local
+// proposals of batch that raft refused with err. A
+// *raft.ProposalEntriesRefusedError names the entries the leader refused
+// alone (the rest were appended and complete as they apply), and each is
+// completed with its own refusal; any other error refused the whole batch.
+func (w *stepWorker) rejectRefusedProposals(shardID uint64, batch []proto.Entry, err error) {
+	if w.callback == nil {
+		return
+	}
+	var refused *raft.ProposalEntriesRefusedError
+	if !errors.As(err, &refused) {
+		w.callback.OnProposalRejected(shardID, batch, err)
+		return
+	}
+	for i := range refused.Refused {
+		w.callback.OnProposalRejected(shardID, []proto.Entry{refused.Refused[i].Entry}, refused.Refused[i].Err)
+	}
+}
+
 // handOffRefusal is the definite refusal for a drained proposal batch whose
 // hand-off a closed queue refused: the shard halted (ErrShardFailed, the same
 // answer the host's halt drain gives) or the node stopped (ErrStopped).
@@ -1963,6 +2051,15 @@ func handOffRefusal(node *Node) error {
 	return ErrStopped
 }
 
+// settleInFlight resolves what an abnormal exit left in w.inFlight, so none
+// of it is lost silently. A proposal batch Peer.Handle never received is
+// refused definitely (OnProposalRejected): it is not marked handed off, so
+// the host's drains agree. One Peer.Handle had begun may have been appended,
+// so it is failed maybe-applied with cause (OnProposalFailed), except the
+// entries raft refused definitely (recordProposeRefusal), which are refused
+// with their own errors, and a batch raft refused whole, which is refused
+// with raft's error. ReadIndex keys and read
+// states are failed: a read has no side effect, and its caller may retry.
 func (w *stepWorker) settleInFlight(cause error) {
 	f := w.inFlight
 	w.inFlight = stepInFlight{}
@@ -1970,11 +2067,18 @@ func (w *stepWorker) settleInFlight(cause error) {
 		return
 	}
 	shardID := f.node.shardID
+	for i := range f.refused {
+		w.callback.OnProposalRejected(shardID, []proto.Entry{f.refused[i].Entry}, f.refused[i].Err)
+	}
 	if len(f.proposals) > 0 {
 		if f.handed {
 			w.callback.OnProposalFailed(shardID, f.proposals, cause)
 		} else {
-			w.callback.OnProposalRejected(shardID, f.proposals, ErrDropped)
+			refusal := f.refusal
+			if refusal == nil {
+				refusal = ErrDropped
+			}
+			w.callback.OnProposalRejected(shardID, f.proposals, refusal)
 		}
 	}
 	keys := make([]uint64, 0, len(f.readKeys)+len(f.readStates))
@@ -2006,6 +2110,17 @@ func (w *stepWorker) settleMemCommitted(cause error) {
 	u.ReleaseCommittedEntries()
 }
 
+// recoverAbnormalExit settles what a panic or runtime.Goexit cut short on
+// this worker, before it is restarted. cause is the *WorkerPanicError the
+// recovery built. It runs on the unwinding step-worker goroutine.
+//
+// commitC is deliberately NOT drained. A queued item cannot let the restarted
+// worker reuse the shard's commitItem slot and enqueue the same pointer twice:
+// getCommitSlot has exactly one caller (enqueueForCommit), reachable only when
+// commitPending is false; commitPending is set BEFORE the commitC send and is
+// cleared only by paths that have already RECEIVED the item from the channel.
+// Draining would race the commit worker consuming the same channel and fail
+// every unrelated healthy shard whose item it happened to win.
 func (w *stepWorker) recoverAbnormalExit(cause error) {
 	// Whatever was taken out of a node and not yet handed on is resolved
 	// first, so nothing the exit interrupted is lost silently.
@@ -2024,12 +2139,29 @@ func (w *stepWorker) recoverAbnormalExit(cause error) {
 	w.answerDroppedInstalls(cause)
 }
 
+// clearStepCommitPending unwedges the ONE node that was mid hand-off to the
+// commit pipeline (enqueueForCommit or commitMemoryMode) when a step-worker
+// panic hit: its commitPending is set but its item never reached commitC/applyC,
+// so nothing else will ever clear it. Called by the engine's restart loop; it is
+// the ONLY thing that recovery does to the pipeline, because items already in
+// commitC are owned by the commit worker and are committed normally after the
+// restart.
+//
+// It is deliberately NOT a blanket clear over every owned node. A node whose
+// item is in the commit worker's in-flight batch legitimately holds
+// commitPending across SaveState; clearing it there would let the restarted step
+// worker GetUpdate again while the first update is still in flight (double
+// extraction, double apply, double ReleaseCommittedEntries).
+//
+// Runs on the step-worker goroutine during the panic unwind, the same goroutine
+// that writes enqueuingNode, so no locking is required.
 func (w *stepWorker) clearStepCommitPending() {
 	node := w.enqueuingNode
 	if node == nil {
 		return
 	}
 	w.enqueuingNode = nil
+	discardCommitInFlight(node)
 	node.commitPending.Store(false)
 	if w.workSignal != nil {
 		w.workSignal.Notify(node.shardID)
@@ -2037,7 +2169,8 @@ func (w *stepWorker) clearStepCommitPending() {
 }
 
 // discardExtractedUpdate withdraws the durability claim GetUpdate made on
-// behalf of an update that the panic just destroyed.
+// behalf of an update that the panic just destroyed, and ends the commit batch
+// GetUpdate marked in flight for it (Peer.DiscardCommitInFlight).
 //
 // GetUpdate advances prevState when it hands an update out, not when the engine
 // persists it. If the update never reaches SaveState, prevState is left
@@ -2062,6 +2195,16 @@ func (w *stepWorker) discardExtractedUpdate() {
 	}
 	w.extractedNode = nil
 	node.peer.InvalidatePersistedState()
+	// GetUpdate marked the update's committed entries in flight, and they
+	// never reach Peer.Commit either: the batch it marked in flight ends
+	// here, or every later fold stops short of it. When the exit came before
+	// enqueueForCommit recorded the node there is no hand-off for
+	// clearStepCommitPending to undo: without this the fold paths and the
+	// campaign gate keep waiting on a batch that will never reach Commit. No
+	// newer update exists to be confused with: only this goroutine extracts,
+	// and it is unwinding. Every raftMu hold on this goroutine is deferred,
+	// so the unwind has released it.
+	discardCommitInFlight(node)
 	if w.workSignal != nil {
 		w.workSignal.Notify(node.shardID)
 	}
