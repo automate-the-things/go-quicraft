@@ -1085,9 +1085,12 @@ its `ctx` until it returns. `Close` waits for every execution it is running,
 for remote and local callers, so a handler must honour `ctx`. A remote caller
 whose handler returned its `ctx`'s error because its leader's host closed is
 answered as by a deposed leader and retries on the next one. `Close` refuses
-host calls with `ErrClosed` before it ends handler contexts, so a handler that
-returns another error, such as an `ErrClosed` from a host call, is a handler
-failure: the caller gets a `*LeaderHandlerError`, even after its `ctx` ended.
+host calls with `ErrClosed` before it ends handler contexts, and hands
+leadership over first: a handler result given after the replica stopped
+leading the request's term is answered as by a deposed leader too. So only a
+remote caller, and only while that replica still leads the term, gets a
+`*LeaderHandlerError` from a handler that returns another error, such as an
+`ErrClosed` from a host call, even after the handler's `ctx` ended.
 Handlers run concurrently; one host executes at most 1024 remote requests at
 once.
 
@@ -1102,7 +1105,7 @@ once.
 | `ErrBusy` | The leader is already executing 1024 remote requests. This leader ran nothing; an attempt under an earlier term may have run. |
 | `ErrShardPaused` | This replica's shard, or the leader's, is paused by `PauseShard`. That leader did not run the request; an attempt under an earlier term may have. `Temporary` |
 | `ErrBarrierSealed` | This replica's barrier, or the leader's, is sealed. That leader did not run the request; an attempt under an earlier term may have. |
-| `*EntryTooLargeError` | The request exceeds the shard's proposal payload limit. This leader ran nothing; an attempt under an earlier term may have run. |
+| `*EntryTooLargeError` | The request exceeds the proposal payload limit of this replica or of the leader. Over this replica's limit, it is refused before anything is sent. Over the leader's, that leader did not run the request; an attempt under an earlier term may have. |
 | `ErrStopped` | The shard or the host stopped while the request waited. The handler may have run. |
 | `ErrShardFailed` | This replica's failure latch tripped (an apply or persistence failure). Permanent until the shard is reloaded. The handler may have run. |
 | `ErrClosed`, `ErrDraining`, `ErrShardNotFound` | Refused before anything was sent. |

@@ -337,12 +337,15 @@ func TestConcurrentPropose_ProposalToStoppedFormerLeader(t *testing.T) {
 		if err := proposer.engine.AwaitPause(ctx, pnode); err != nil {
 			t.Fatalf("AwaitPause: %v", err)
 		}
+		// The view and the proposer's Raft must both name the leader: a
+		// resumed follower forwards through its Raft's leader.
 		got := pns.leaderID.Load()
-		if got == leaderID {
+		raftLeader, _ := pnode.LeaderAndTerm()
+		if got == leaderID && raftLeader == leaderID {
 			break
 		}
-		t.Logf("the proposer named leader %d, not %d, when its clock froze; resuming and resolving the leader again",
-			got, leaderID)
+		t.Logf("the proposer named leader %d (view) and %d (Raft), not %d, when its clock froze; resuming and resolving the leader again",
+			got, raftLeader, leaderID)
 		proposer.engine.ResumeNode(pnode)
 		if err := other.ResumeShard(ctx, concurrentProposeShard); err != nil {
 			t.Fatalf("ResumeShard(replica %d): %v", otherID, err)
