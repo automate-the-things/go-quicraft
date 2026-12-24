@@ -22,8 +22,9 @@ package proto
 //	[MaxWitnesses:8][RequireFullReplicaMajority:8][WireVersion:8]
 //	[NodeIdentity:len+data]
 //
-// The type carries no version byte. There is one layout to decode, so there is
-// nothing for a discriminator to discriminate: a payload that does not
+// The type carries no version byte and needs none. Under the pre-release
+// pinning policy (see the package comment) there is one layout to decode, so
+// there is nothing for a discriminator to discriminate: a payload that does not
 // span the whole layout is refused rather than read as an earlier one. An
 // absent NodeIdentity is spelled as a four-byte zero LENGTH PREFIX, not as a
 // short buffer — the field is always present, and only its content may be
@@ -32,17 +33,18 @@ package proto
 // That distinction is the reason the layout is fixed rather than
 // length-discriminated. See UnmarshalFrom.
 type ConfigChange struct {
-	// ConfigChangeID is the log index that identifies this config change.
+	// ConfigChangeID names the configuration this change is made against. A
+	// change made against another configuration is refused. It is not the
+	// log index of the change.
 	ConfigChangeID uint64
 	// Type is the change type: AddNode, RemoveNode, AddNonVoting,
 	// AddWitness, UpdateWitnessPolicy, or UpdateWireVersion.
 	Type uint64
 	// ReplicaID is the target replica for the membership change.
-	// Unused (zero) for UpdateWitnessPolicy and UpdateWireVersion.
+	// Unused (zero) for UpdateWitnessPolicy.
 	ReplicaID uint64
 	// Address is the network address for the replica being added.
-	// Empty for RemoveNode, UpdateWitnessPolicy and UpdateWireVersion
-	// operations.
+	// Empty for RemoveNode and UpdateWitnessPolicy operations.
 	Address string
 	// Initialize indicates whether the replica needs initial state.
 	Initialize bool
@@ -57,8 +59,8 @@ type ConfigChange struct {
 	WireVersion uint64
 	// NodeIdentity is the stable cryptographic node identity to commit for
 	// the replica being added — the value quicraft.NodeIdentity derives from
-	// that node's leaf certificate. Empty for RemoveNode, UpdateWitnessPolicy
-	// and UpdateWireVersion, and empty for an add whose caller supplied none.
+	// that node's leaf certificate. Empty for RemoveNode and
+	// UpdateWitnessPolicy, and empty for an add whose caller supplied none.
 	//
 	// An empty value is a real, encoded state (a zero length prefix), never an
 	// absent field. There is no address-based authorization to fall back on:

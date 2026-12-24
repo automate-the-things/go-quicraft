@@ -243,9 +243,7 @@ systems too. Leave it unset for all of them.
 cannot be interpreted. `make perf-remote` stages the tree on the target, runs
 `capture-env.sh` there to record `env.json`, runs the suite in Docker, fetches
 results into `test/performance/profiles/<profile>/`, and regenerates that
-profile's documents. The run is detached. `make perf-remote-status`
-prints the end of its log and lists its results, and
-`test/performance/run-remote.sh wait` follows the log until the run ends.
+profile's documents. The run is detached; `make perf-remote-status` reattaches.
 
 Inside a profile, `<system>.md` and `charts/` are generated, while
 `analysis.md` is hand-written and never touched by a tool. Generation refuses

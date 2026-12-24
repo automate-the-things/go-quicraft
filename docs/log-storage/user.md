@@ -192,18 +192,9 @@ messages queued for each peer.
 `config.NoLimit` states explicitly that a limit is off. A set limit has no
 minimum. Keep a snapshot trigger on (`SnapshotEntries` or `SnapshotLogBytes`)
 when you set a byte limit: only compaction frees the memory of applied entries.
-Both byte triggers, `SnapshotLogBytes` and the one at half of
-`MaxTotalInMemLogSize`, need a log store that implements the optional
-`logdb.LogMemoryReporter`. The built-in stores do. With a custom store that does
-not, they never ask for a snapshot, so keep `SnapshotEntries` on.
-
-With such a store and `MaxInMemLogSize` set, compaction keeps
-`CompactionOverhead` entries or about a quarter of that limit in bytes, whichever
-is fewer (not in v1.0.0-rc.2). A follower that is far behind may then need a
-snapshot sooner.
 
 `Config.SnapshotLogBytes`, `HostConfig.MaxSendQueueSize` and `config.NoLimit`
-are all in `v1.0.15-alpha` and later `v1.0.N-alpha` tags. The release
+are on `main` only. The release
 that [First run](#first-run) installs, v1.0.0-rc.2, does not have them, and code
 that names them does not compile against it. There, leave a limit at 0 to turn it
 off.
@@ -289,16 +280,15 @@ node still has the directory open. Those refusals stop you truncating the wrong
 thing. Everything above the offset is lost, including the newest vote record in
 that shard.
 
-Two consequences to plan for:
-
-- **The cut reaches more than one group.** A WAL shard holds every group with
-  the same `shardID % 16`. All of them lose what was above the offset.
-- **A compacted group may need its snapshot back.** If the cut removed the record
-  of the snapshot its log was compacted to, repairing again does not help.
-  `StartShard` then fails with a `*quicraft.HostInitError` that wraps
-  `logdb.ErrLogGapDetected`, and applies nothing. Restore that replica from a
-  backup or an exported snapshot ([snapshots](../snapshots/user.md)), or replace
-  it with a new replica.
+A repair can cut a replica's snapshot record while the log stays compacted past
+it. `StartShard` then fails with a `*quicraft.HostInitError` that wraps
+`logdb.ErrLogGapDetected`, and applies nothing. Restore that replica from a
+backup or from an exported snapshot whose index is at or above the index the
+log is compacted to; otherwise replace it with a new replica. An exported
+snapshot below that index is imported without an error, but the next start is
+refused again. The import refuses to overwrite a snapshot directory it did not
+create, so remove the directory a lost snapshot record named before importing
+a snapshot at the same index.
 
 ## Test against I/O failures
 

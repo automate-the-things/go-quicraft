@@ -59,6 +59,35 @@ func newRealBarrier(t *testing.T) realBarrier {
 	return realBarrier{Barrier: b, strategy: strategy}
 }
 
+// TestWeakKDFBypassEndsWithTheFixture runs each barrier fixture that turns on
+// the test-only weak key-derivation bypass (newRealBarrier and the barrier of TestCommitWorker_InvocationLimitShardStaysFailedAfterRealRotation) in a subtest, and
+// then wants the bypass off again: a fixture that stopped restoring it would
+// let every later test in the binary derive keys below the production floor
+// without noticing. It changes the key-derivation setting, so it does not run
+// in parallel.
+func TestWeakKDFBypassEndsWithTheFixture(t *testing.T) {
+	requireWeakKDFRefused := func(t *testing.T, why string) {
+		t.Helper()
+		_, err := seal.DeriveKey([]byte("passphrase"), make([]byte, 16), seal.KDFPbkdf2SHA256,
+			seal.KDFParams{KeyLen: 32, Iterations: 1})
+		if !errors.Is(err, seal.ErrKDFWeakParams) {
+			t.Fatalf("seal.DeriveKey with 1 PBKDF2 iteration = %v, want seal.ErrKDFWeakParams: %s", err, why)
+		}
+	}
+	requireWeakKDFRefused(t, "an earlier test left the weak key-derivation setting on")
+	for _, fx := range []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{"newRealBarrier", func(t *testing.T) { newRealBarrier(t) }},
+		{"TestCommitWorker_InvocationLimitShardStaysFailedAfterRealRotation",
+			TestCommitWorker_InvocationLimitShardStaysFailedAfterRealRotation},
+	} {
+		t.Run(fx.name, fx.run)
+		requireWeakKDFRefused(t, "the "+fx.name+" fixture did not restore the weak key-derivation setting when its test ended")
+	}
+}
+
 func (b realBarrier) unseal(t *testing.T) {
 	t.Helper()
 	if err := b.Unseal(context.Background(), b.strategy, seal.Credentials{}); err != nil {

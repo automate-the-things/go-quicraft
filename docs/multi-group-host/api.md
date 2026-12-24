@@ -242,9 +242,7 @@ refused under any other.
 **Errors:** the option and encryption errors above; a `pkg/config` validation
 error (see [Validation errors](#validation-errors)); otherwise `*HostInitError`
 wrapping the cause, with `Field` naming the component: `NodeHostDir`, `WALDir`,
-`host_identity`, `logdb`, `host_id`, `transport` or `transport_start`. Two
-causes to match (`ErrHostIdentityMismatch` comes back without the
-`*HostInitError`):
+`logdb`, `transport` or `transport_start`. Two causes to match:
 
 | Cause | Condition |
 |---|---|
@@ -292,7 +290,8 @@ other replica as its anchor, and no identity may be bound to two replicas. See
 | `ErrShardNotReady` | A concurrent `StartShard` of the same shard is still in progress, or a stop of the shard is still closing its state machine (transient) |
 | `ErrImportInProgress` | An `ImportSnapshot` of this shard is running (transient) |
 | `*ReplicaRetiredError` | `RemoveData` retired this replica ID on this host. Rejoin under a new ID |
-| `ErrInvalidOperation` (match with `errors.Is`; the message names the recorded and the requested `DataDir`) | `cfg.DataDir` differs from the `DataDir` this replica was first started with (its bootstrap record, or for a replica with none, a pending `RemoveData` removal intent or else its snapshot record). Its snapshots stay under the recorded tree: restart with the recorded `DataDir` |
+| `ErrInvalidOperation` (match with `errors.Is`; the message names the recorded and the requested `DataDir`) | `cfg.DataDir` differs from the `DataDir` this replica was first started with (its bootstrap record, or for a replica with none, a pending `RemoveData` removal intent or else its snapshot record). Its snapshots stay under the recorded tree: restart with the recorded `DataDir`, or [relocate the replica](#relocating-a-replica) first |
+| `*SnapshotOutsideDataDirError` | The recorded snapshot lies outside the tree `cfg.DataDir` (or `NodeHostDir`) selects. Matches `ErrInvalidOperation`; see [Relocating a replica](#relocating-a-replica) |
 | `*EmptyMembersError` | Bootstrap with an empty `members` map |
 | `*SelfNotInMembersError` | `cfg.ReplicaID` absent from `members` on a bootstrap |
 | `*InvalidMemberError` | A member has a zero replica ID, an empty or malformed address, or a duplicate address; a required identity is missing or bound twice; a joiner names no anchor; `MemberIdentities` contradicts the recovered membership; there are more than 64 voting members; or the map, an address or an identity exceeds its `pkg/proto` size limit (`MaxMembershipEntries`, `MaxAddressLength`). Matches `ErrInvalidMember` |
@@ -303,7 +302,6 @@ other replica as its anchor, and no identity may be bound to two replicas. See
 | `ErrSessionPolicyMismatch` | The session settings disagree with the policy the shard committed; see [Membership validation errors](#membership-validation-errors) |
 | `*BootstrapEntryMissingError` (inside `*HostInitError`, `membership_reconstruct`) | The durable log holds something other than the founding configuration at the bootstrap index |
 | `ErrInvalidSMType` | `CreateFunc` returned nil or a type implementing none of the three SM interfaces |
-| `ErrSnapshotEncryptedBarrierUnavailable` (inside `*HostInitError`, `snapshot_decrypt`) | The recorded snapshot is encrypted and the shard has no barrier, or a sealed one, to read it with |
 | `ErrRecoveredTermUnknown` (inside `*HostInitError`, `recovered_term`) | An on-disk SM recovered to an index whose Raft term cannot be resolved |
 | `*HostInitError` | Log recovery, membership reconstruction, peer, state machine, snapshot recovery or bootstrap persistence failed. `Field` is one of `log_recovery`, `membership_reconstruct`, `config_replay`, `bootstrap_membership`, `bootstrap_persist`, `peer`, `wire_version`, `recovered_term`, `state_machine`, `state_machine_open`, `snapshot_dir`, `snapshot_open`, `snapshot_integrity`, `snapshot_decrypt`, `snapshot_compression`, `snapshot_recovery`, `snapshot_close` |
 | `ErrLogDBWrite` | The bootstrap record could not be saved |
@@ -323,10 +321,9 @@ Safe for concurrent calls with different shard IDs.
 func (h *Host) StopShard(shardID uint64) error
 ```
 
-Stops this host's replica of the shard: the engine node is unloaded, every
-proposal, read and snapshot still pending completes with `ErrAborted`, and the
-shard's registry entries are removed. Work that finishes while the node unloads
-completes normally. A non-nil return after teardown began is the state
+Stops this host's replica of the shard: every pending proposal, read and
+snapshot completes with `ErrAborted`, then the engine node is unloaded and its
+registry entries removed. A non-nil return after teardown began is the state
 machine's `Close` error, which for an on-disk state machine is its backing
 store's final flush.
 
@@ -359,7 +356,7 @@ an election (the ReadIndex warmup of Raft PhD §6.4).
 | `ErrClosed` | Host closed |
 | `ErrDraining` | Host in drain mode |
 | `ErrShardNotFound` | Shard not loaded |
-| `ErrInvalidOperation` | This replica is a witness; witnesses store no log data |
+| `ErrInvalidOperation` | This replica is a witness, or a replica the membership lists as a witness although it was started as a full replica; neither stores the log data the write needs, so nothing is proposed |
 | `ErrDiskFull` | usage of the WAL's filesystem reached the proposal threshold (90% of `MaxWALDiskSize`, sampled every 10 proposals); the WAL itself refuses writes at 95% |
 | `ErrShardPaused` | The shard is paused by `PauseShard` |
 | `ErrBarrierSealed` | The shard's barrier is sealed |
@@ -435,8 +432,9 @@ index; its `Value` is that read index. Observers and followers forward the
 request to the leader. Witnesses cannot serve reads.
 
 **Errors:** `ErrCanceled` / `ErrTimeout` (context already done), `ErrClosed`,
-`ErrDraining`, `ErrShardNotFound`, `ErrInvalidOperation` (witness),
-`ErrShardPaused`, `ErrBarrierSealed`, `ErrShardNotReady`, `ErrShardFailed`,
+`ErrDraining`, `ErrShardNotFound`, `ErrInvalidOperation` (a witness, or
+a replica the membership lists as a witness although it was started as a full replica; a read the membership change overtakes
+completes with it), `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardNotReady`, `ErrShardFailed`,
 `ErrSystemBusy` (the shard's read queue is full; `OnReadIndexDropped` fires). `ErrShardFailed` is returned at once when the failure latch has
 tripped, and is also delivered to a read already pending when it trips: a halted
 shard never applies again, so the read could otherwise only time out. There is
@@ -482,11 +480,10 @@ Pooled-buffer variant of `SyncRead` for `[]byte` keys. You must call `release()`
 when done, after which `result` must not be touched. Use it where the result is
 consumed immediately, such as being written into a response.
 
-The pooled-buffer path needs the state machine to implement
+The allocation-free path needs the state machine to implement
 `sm.NALookupInto`. Without it the call falls back to `Lookup` and allocates.
-`ErrInvalidOperation` comes back when that fallback returns something other
-than `[]byte` (such a query belongs on `SyncRead`), and on a witness, as from
-`ReadIndex`.
+`ErrInvalidOperation` comes back only when that fallback returns something other
+than `[]byte`; such a query belongs on `SyncRead`.
 
 ```go
 result, release, err := host.SyncReadBuf(ctx, shardID, key)
@@ -582,8 +579,8 @@ worker where it can only be logged.
 | unknown to this shard | `*ReplicaNotFoundError` |
 
 **Errors:** the table above, plus `ErrClosed`, `ErrShardNotFound`,
-`*NotLeaderError`, `ErrShardNotReady`, `ErrSystemBusy`, `ErrShardPaused`, and
-`ErrCanceled` / `ErrTimeout` from `ctx`.
+`*NotLeaderError`, `ErrShardNotReady`, `ErrShardFailed` (on a leader whose shard has
+failed, whatever the target), `ErrSystemBusy`, `ErrShardPaused`, and `ErrCanceled` / `ErrTimeout` from `ctx`.
 
 ### Pause and resume
 
@@ -603,7 +600,7 @@ While paused:
 | Area | Behaviour |
 |---|---|
 | Client calls | Proposals, sessions, membership changes, `ExecuteOnLeader`, `RequestLeaderTransfer`, `RequestSnapshot`, `RequestCompaction`, `ImportSnapshot` and every read (`ReadIndex`, `SyncRead`, `SyncReadBuf`, LeaseRead, `StaleRead`, `StaleReadBuf`, `FollowerRead`) return `ErrShardPaused`, which is `Temporary` |
-| Forwarded work | Proposals and reads forwarded by peers, like every inbound Raft message, are discarded. An `ExecuteOnLeader` request forwarded to a paused leader is refused before its handler runs, and the caller gets `ErrShardPaused` (`ErrBarrierSealed` from a leader whose barrier is sealed). A handler already running when the pause begins has its answer withheld, as a deposed leader's is, and the caller retries on the next leader |
+| Forwarded work | Proposals and reads forwarded by peers, like every inbound Raft message, are discarded. An `ExecuteOnLeader` request forwarded to a paused leader is refused before its handler runs, and the caller gets `ErrShardPaused` (`ErrBarrierSealed` from a leader whose barrier is sealed). A handler already running when the pause begins has its answer withheld, as a deposed leader's is: a caller on another replica retries on the next leader and gets its answer. A caller on the paused replica itself gets the next leader's answer when this replica learned of that leader before the pause took hold; otherwise it waits until `ResumeShard` or the end of its `ctx` |
 | Raft | The replica neither campaigns, votes, replicates nor acknowledges |
 | Applies | Nothing applies, including committed entries already handed to the apply worker. They apply in log order after `ResumeShard` |
 | Snapshots | None is taken, sent, received, imported or recovered. A due snapshot or recovery runs after `ResumeShard`, and a refused recovery never counts toward the shard-failure limit |
@@ -715,7 +712,7 @@ Match these with `errors.Is`; they match through any wrapping:
 
 **Other errors:** the delivery errors `Propose` returns (`ErrClosed`,
 `ErrDraining`, `ErrShardNotFound`, `ErrShardPaused`, `ErrBarrierSealed`,
-`ErrShardNotReady`, `ErrShardFailed`, `ErrSystemBusy`, `ErrCanceled` / `ErrTimeout` for an already-done context), plus
+`ErrShardNotReady`, `ErrSystemBusy`, `ErrCanceled` / `ErrTimeout` for an already-done context), plus
 `*NotLeaderError`: unlike a proposal, a config change is refused on a
 non-leader rather than forwarded. `*StaleConfigChangeError` when
 `configChangeIndex` does not match. `*HostInitError` when serialization fails.
@@ -782,9 +779,7 @@ seeds it at bootstrap; editing it on a running node changes nothing.
 
 The new policy must hold for the current membership. Tightening a policy the
 shard already violates is rejected with `ErrTooManyWitnesses` or
-`ErrBreaksFullReplicaMajority`; reshape the membership first. A negative
-`MaxWitnesses` is refused with `*HostInitError` (`Field` `witness_policy`)
-wrapping a `*config.ValidationError`.
+`ErrBreaksFullReplicaMajority`; reshape the membership first.
 
 #### Synchronous config changes
 
@@ -884,8 +879,7 @@ written last, only once every check has passed. **On any error, discard what
 **Errors:** `ErrClosed`, `ErrShardNotFound`, `ErrSnapshotNotFound`,
 `ErrSnapshotCorrupt`, `ErrSnapshotEncryptedBarrierUnavailable` (the snapshot is
 encrypted but no barrier is configured or it is sealed; the export fails rather
-than emitting ciphertext), `ErrShardBarrierUnresolved`, `ErrCanceled` /
-`ErrTimeout` when `ctx` ends, plus barrier decryption, file and `w` errors.
+than emitting ciphertext), plus barrier decryption and `ctx` errors.
 
 #### ImportSnapshot
 
@@ -945,17 +939,12 @@ does not hold, or for an identity the artifact's tombstones hold, is refused.
 | Error | Condition |
 |---|---|
 | `ErrClosed` | Host closed |
-| `ErrCanceled` / `ErrTimeout` | `ctx` had already ended |
-| `ErrDiskFull` | The WAL volume is reported full |
-| `ErrShardPaused` | The shard is loaded and paused |
-| `*ReplicaRetiredError` | `RemoveData` retired this host's replica of the shard |
-| `ErrSnapshotBarrierSealed`, `ErrShardBarrierUnresolved` | The shard's barrier is sealed, or cannot be resolved |
-| `ErrInvalidOperation` (wrapped) | The shard is running (including one started while the import waited for its lock), there is no LogDB, or this host holds data for more than one replica of the shard. Remove the stale replica's data (`RemoveData`) first. Also returned while an earlier `RemoveData` of the replica is pending (it failed or crashed after recording its intent): retry `RemoveData` to finish it |
+| `ErrInvalidOperation` (wrapped) | The shard is running (including one started while the import waited for its lock), there is no LogDB, or this host holds data for more than one replica of the shard. Remove the stale replica's data (`RemoveData`) first. Also returned while an earlier `RemoveData` of a replica that has no bootstrap record (one joined before joins were recorded) is pending (it failed or crashed after recording its intent): retry `RemoveData` to finish it. A replica with a bootstrap record imports into the tree that record names, which is the one a later `RemoveData` removes |
 | `ErrShardNotFound` | This host has no record of the shard. Start it here once, stop it, then import. No option replaces the record |
 | `*ImportLayoutUnknownError` | Layout not discoverable and none supplied |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` disagrees with the recorded `DataDir` |
 | `*ImportSnapshotOutOfDateError` | The artifact's index does not advance the recorded snapshot. Repeating an import that recorded its snapshot and then failed is not refused: with the same artifact and options it finishes the earlier one |
-| `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create. An import that failed with `waldb.ErrDBPoisoned` keeps its directory, because its record may be on disk: restart the process and repeat the import with the same artifact. It completes if the record survived; refused with this error after the restart, the record did not survive and the directory can be removed |
+| `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create. An import whose snapshot record failed with `waldb.ErrDBPoisoned` keeps its directory, because its record may be on disk: restart the process and repeat the import with the same artifact. It completes if the record survived; refused with this error after the restart, the record did not survive and the directory can be removed. An import that failed earlier, while storing the snapshot's term, removes its directory, as does one that the built-in `waldb` store, having already failed, refused before writing the record; repeat either after the restart. With any other log store (`WithLogDB`), one that wraps `waldb` included, an import whose snapshot record failed with `waldb.ErrDBPoisoned` always keeps its directory |
 | `*ImportMembershipInvalidError` | `WithImportMembership` or `WithImportMemberIdentities` broke a rule, or a member lacks a required identity |
 | `*ImportMembershipUnsafeError` | `WithImportMembership` names a replica other than the importing one, or this replica's log goes past the snapshot. Nothing is written |
 | `*ImportWireVersionError` | The artifact's membership commits a wire version outside this host's `WireWindow`. Matches `proto.ErrUnsupportedVersion`. Nothing is written |
@@ -1052,13 +1041,21 @@ Guarantees:
   well as on its cached leadership view, which the listener dispatcher updates
   asynchronously and which can still name a leader whose Raft has already
   stepped down. A new leader that is not yet ready holds the request until it
-  is, within the request's deadline.
+  is, within the request's deadline, and so does a leader whose Raft leads the
+  request's term while its own view still trails it: at an earlier term, or at
+  that term naming no leader yet, as a transfer target that campaigns at once
+  publishes before it names itself. A view naming another leader in the term
+  is refused.
 - **A deposed leader's reply is rejected.** The executor checks the term again
   when the handler returns and withholds the answer, reply or handler failure,
   if it no longer leads, or if its shard was stopped, paused or its failure
   latch tripped meanwhile. A paused leader's frozen Raft still reports that it
   leads, so the pause alone marks it deposed: the pause hands leadership over,
-  and the next leader's answer is the one returned. A replica whose
+  and a caller on another replica gets the next leader's answer. A caller on
+  the paused replica itself gets the next leader's answer when this replica
+  learned of that leader before the pause took hold; otherwise it waits until
+  `ResumeShard` or the end of its `ctx`.
+  A replica whose
   shard is stopped or failed never starts a handler: neither clears the cached
   leadership view, so it refuses as one that does not lead, and a caller on
   another replica retries on the leader the others elect. The caller discards
@@ -1084,25 +1081,28 @@ The handler's `ctx` ends with the caller's deadline (forwarded with the
 request, capped at five minutes) or when the host closes. A caller's `ctx`
 without a deadline is bounded to five minutes over the whole call, waits and
 retries included, as a proposal or a read is; a deadline of the caller's own
-is kept, however long. `Close` waits for
-every execution it is running, for remote and local callers, so a handler must
-honour `ctx`.
-Handlers run concurrently; one host executes at most 1024 remote requests at
+is kept, however long. The bound is released once the call has returned and
+its last in-process execution has ended: a handler the call abandoned keeps
+its `ctx` until it returns. `Close` waits for every execution it is running,
+for remote and local callers, so a handler must honour `ctx`; a remote caller
+whose handler ended because its leader's host closed is answered as by a
+deposed leader and retries on the next one. Handlers run concurrently; one host executes at most 1024 remote requests at
 once.
 
 **Errors:**
 
 | Error | Meaning |
 |---|---|
-| `*LeaderUnavailableError` | `ctx`, or the five-minute bound of a `ctx` without a deadline, ended while waiting for a leader. `errors.Is` matches `ErrNoLeader` (none known) or `ErrLeadershipChanged` (leadership moving), and `ErrTimeout` or `ErrCanceled`. Temporary. |
-| `ErrTimeout` / `ErrCanceled` | `ctx` had already ended when the call was made, or ended with an attempt still in flight to a leader the view still names. `ErrTimeout` also ends a call whose `ctx` has no deadline after five minutes. |
+| `*LeaderUnavailableError` | `ctx`, or the five-minute bound of a `ctx` without a deadline, ended while waiting for a leader. `errors.Is` matches `ErrNoLeader` (none known) or `ErrLeadershipChanged` (leadership moving), and `ErrTimeout` or `ErrCanceled`. Temporary. The handler may have run under an earlier term. |
+| `ErrTimeout` / `ErrCanceled` | `ctx` had already ended when the call was made, or ended with an attempt still in flight to a leader the view still names. `ErrTimeout` also ends a call whose `ctx` has no deadline after five minutes. The handler may have run. |
 | `*LeaderHandlerError` | The handler ran and failed, panicked, ended its goroutine with `runtime.Goexit`, or returned a reply over the payload limit. Carries the leader, the term and the error text. |
-| `ErrLeaderHandlerNotRegistered` | The leader has no handler for the shard. |
-| `ErrBusy` | The leader is already executing 1024 remote requests. Nothing ran. |
-| `*EntryTooLargeError` | The request exceeds the shard's proposal payload limit on this replica or on the leader. Nothing ran. 1.0.0-rc.2 checks only this replica's limit. |
+| `ErrLeaderHandlerNotRegistered` | The leader has no handler for the shard. This leader did not run the request; an attempt under an earlier term may have. |
+| `ErrBusy` | The leader is already executing 1024 remote requests. This leader ran nothing; an attempt under an earlier term may have run. |
+| `ErrShardPaused` | This replica's shard, or the leader's, is paused by `PauseShard`. That leader did not run the request; an attempt under an earlier term may have. `Temporary` |
+| `ErrBarrierSealed` | This replica's barrier, or the leader's, is sealed. That leader did not run the request; an attempt under an earlier term may have. |
+| `*EntryTooLargeError` | The request exceeds the shard's proposal payload limit. |
 | `ErrStopped` | The shard or the host stopped while the request waited. |
 | `ErrShardFailed` | This replica's failure latch tripped (an apply or persistence failure). Permanent until the shard is reloaded. |
-| `ErrShardPaused`, `ErrBarrierSealed` | The shard is paused, or its barrier sealed, on this replica or on the leader. Nothing ran. |
 | `ErrClosed`, `ErrDraining`, `ErrShardNotFound` | Refused before anything was sent. |
 
 `RegisterLeaderHandler` returns `ErrClosed` on a closed host and
@@ -1140,6 +1140,43 @@ Calls are serialised; it is safe alongside all other Host methods. The
 procedure for replacing a CA is the
 [CA rollover runbook](../quic-transport/ca-rollover.md).
 
+### Close one member's connections
+
+```go
+func (h *Host) CloseMemberConnections(identity string) (int, error)
+func NodeIdentityFromCertificate(leaf *x509.Certificate) string
+```
+
+`CloseMemberConnections` closes every connection this host holds with the
+member presenting `identity`, in both directions, including a dial or an
+inbound connection still in its peer-proof exchange, and leaves every other
+connection alone. It returns how many open connections it closed. The member
+stays a member: membership is not consulted or changed, the call does not
+check that the identity belongs to any shard, and the member's next connection
+runs the TLS handshake and the [peer proof](../quic-transport/api.md#peer-verification)
+again. The call is local to this host; to cut a member off from a whole
+cluster, call it on every host.
+
+To refuse the member, change what the `PeerVerifier` answers for it first,
+then call. A connection that was not yet registered when the call swept the
+connections is not closed; its `Verify` starts after the sweep and sees the
+new answer.
+
+The identity is `"spki:"` followed by 64 hex digits, the form `NodeIdentity`
+returns. Upper-case hex is accepted and lowered. Any other string returns
+`ErrInvalidNodeIdentity`. A closed host returns `ErrClosed`. A host without a
+transport, or one with no connection to that identity, returns `(0, nil)`.
+
+`NodeIdentityFromCertificate` returns the identity of a leaf certificate, the
+value a `PeerVerifier` compares against: in `Verify`,
+`NodeIdentityFromCertificate(chain[0])` names the peer. It returns `""` for a
+nil leaf.
+
+The member that is cut off sees its connections close with application code
+`0xB`. Its next send dials at once. If this host now refuses it, the refusal
+is remembered and it dials again once a second. A snapshot being sent to it is
+aborted and sent again on a new connection.
+
 ### Informational
 
 ```go
@@ -1167,14 +1204,17 @@ served (Raft thesis §6.4). It is the readiness most recently delivered to the
 listener, never ahead of it, and it never blocks. A `ReadIndex` issued on the
 replica while it reports ready is not refused with `ErrReadIndexNotReady` for
 that term; a later leader change can still make it fail in the ordinary ways.
-It returns `ErrClosed`, `ErrDraining`, `ErrShardNotFound`,
-`ErrInvalidOperation` on a witness, `ErrShardNotReady` before the shard is in the
-engine, and `ErrShardFailed` once the failure latch has tripped. It does not
-check for a paused shard or a sealed barrier, which `ReadIndex` refuses with
-`ErrShardPaused` and `ErrBarrierSealed`.
+It refuses as `ReadIndex` does before reaching Raft: `ErrClosed`, `ErrDraining`,
+`ErrShardNotFound`, `ErrInvalidOperation` on a witness and on a replica whose
+configured witness role disagrees with the membership, `ErrShardNotReady`
+before the shard is in the engine, and `ErrShardFailed` once the failure latch
+has tripped.
 `NodeHostInfo` returns a snapshot of all loaded shards; pass
 `NodeHostInfoOption{SkipLogInfo: true}` to skip the per-shard log info, which is
-the expensive part.
+the expensive part. `LogInfo` lists the replicas the log store holds data for,
+loaded on this host or not, by shard and replica identifier only. It is nil with
+`SkipLogInfo` and also nil when the log store's listing failed; the host logs a
+failed listing at WARN.
 
 `WireWindow` returns the wire versions this host speaks: `Current`, the newest it
 advertises, and `Previous`, the oldest it still reads and sends.
@@ -1195,8 +1235,8 @@ not a deterministic function of the log. Consensus keeps agreeing on the entry
 sequence while replicas derive different state, and the first symptom is usually
 a linearizable read whose answer depends on which replica served it. `ok` is
 false when the state machine does not implement `sm.Hasher`, which is an absent
-facility rather than an error. Compare replicas at the same `appliedIndex`,
-while no proposals are in flight on the shard. The hash must be order-independent or it reports divergence that does not exist. It
+facility rather than an error. Compare replicas at the same `appliedIndex`. The
+hash must be order-independent or it reports divergence that does not exist. It
 hashes the whole state machine, so treat it as a diagnostic.
 
 ### Health check
@@ -1230,7 +1270,14 @@ A point-in-time assessment. Precedence is fixed, so a sealed barrier reports
 
 A shard in `ShardLagging`, `ShardRecovering` or `ShardSnapshotting`, or in
 `ShardNoLeader` for less than that time, leaves the host `"ok"`; inspect `Shards`
-to alert on those. `DiskOK` is reported but does not affect `Status`.
+to alert on those. A shard held on a log write its own sealed barrier refused
+is reported without a leader (`LeaderID` 0, `ShardNoLeader`), but that does not
+by itself make the host `"not-ready"`: the not-ready window follows the
+replica's own view of the leader, which the hold freezes, so while the hold
+lasts it opens no leaderless window. Each retry of the refused write lets the
+replica step again and may change that view (to no leader, for one), and the
+window then follows it as for any replica. `DiskOK` is
+reported but does not affect `Status`.
 
 `DiagnosticsDropped` counts the library's log records dropped since the
 process started because the handler installed through `slog.SetDefault` was
@@ -1247,14 +1294,10 @@ func (h *Host) EmergencySeal() error
 func (h *Host) IsSealed() bool
 ```
 
-`EmergencySeal` seals the host-wide barrier immediately, without waiting for
-in-flight work. Operations that need key material then fail with
-`ErrBarrierSealed`. It is for incident response, so the abruptness is intended.
-It does not seal per-shard barriers, and returns `ErrBarrierNotInit` when there
-is no host-wide one. After `Close` has completed it returns `ErrClosed` if every
-barrier is sealed; otherwise it seals them all again, per-shard ones included,
-and returns the joined errors. `IsSealed` returns false when no barrier is
-configured.
+`EmergencySeal` seals the barrier immediately, without waiting for in-flight
+work. Operations that need key material then fail with `ErrBarrierSealed`. It is
+for incident response, so the abruptness is intended. `IsSealed` returns false
+when no barrier is configured.
 
 `*seal.Barrier` satisfies the `Barrier` interface. Its methods: `IsSealed`, `Seal`,
 `Encrypt`, `Decrypt`, `DecryptWithContext`, `EncryptWithEpoch`,
@@ -1347,14 +1390,13 @@ its replica ID on this host, across restarts: `StartShard` refuses it with
 are gone with its data and it could otherwise vote twice in one term. Rejoin
 under a new replica ID. If the replica is loaded on this host it must be stopped
 first, and the stop finished: a replica whose `StopShard` has not yet returned
-is still refused, with `ErrShardNotReady` until it is unloaded and then with
-`*ShardNotStoppedError` until its state machine has closed. A shard that is not loaded needs
+is still refused with `*ShardNotStoppedError`. A shard that is not loaded needs
 nothing. `SyncRemoveData` behaves
 identically, except that it first returns `ErrTimeout` or `ErrCanceled` for a
 `ctx` that has already ended, and exists for naming consistency.
 
 **Errors:** `ErrClosed`, `*ShardNotStoppedError`, `ErrShardNotReady` (a
-`StartShard` or `StopShard` for the shard is in progress), `ErrImportInProgress` (an
+`StartShard` for the shard is in progress), `ErrImportInProgress` (an
 `ImportSnapshot` for the shard is in progress), an error matching
 `ErrInvalidOperation` when the replica's snapshot record lies outside every
 replica layout or disagrees with its bootstrap record (below), a storage-step
@@ -1365,19 +1407,106 @@ Retry the two transient refusals. After a storage-step error, retry
 deleted, tells the retry which snapshot directory to finish removing.
 
 `RemoveData` removes the one snapshot directory the replica's records agree on.
-When the bootstrap record states one `DataDir` and the snapshot record points
-into another tree, it refuses with an error matching `ErrInvalidOperation` that
-names the shard, replica, `BootstrapDir` and `SnapshotDir`. Nothing is retired,
-deleted or recorded. To repair:
+A release before v1.0.0 let a replica that had snapshotted under one `DataDir`
+restart under another: the bootstrap record then states the new `DataDir` while
+the snapshot record still points into the old tree. `RemoveData` refuses that
+replica with an error matching `ErrInvalidOperation` that names the shard,
+replica, bootstrap and snapshot directories, before anything is retired, deleted or recorded,
+rather than report success while a snapshot remains. `StartShard` refuses the
+same replica with `*SnapshotOutsideDataDirError` and reads nothing from either
+tree. To repair, copy the replica's tree from the directory holding the error's
+`SnapshotDir` into the `DataDir` the bootstrap record states, call
+`RelocateReplica` with that `DataDir`, and start the replica. To remove it
+later, stop the replica and wait until the stop has finished (`StopShard` has
+returned) before calling `RemoveData`, which then removes the one tree the
+records name. No record references the old tree any
+more, so it can be deleted.
 
-1. Start the replica with the `DataDir` its bootstrap record states
-   (`BootstrapDir` lies under it).
-2. Commit a new entry, for example an empty proposal, and wait for this replica
-   to apply it. A replica with nothing new to snapshot takes none and returns
-   index 0.
-3. Request a snapshot and confirm that its index is greater than the recorded one.
-4. Stop the replica and retry `RemoveData`.
-5. Delete `SnapshotDir`, which no record references any more.
+### Relocating a replica
+
+```go
+func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (RelocateResult, error)
+
+type RelocateResult struct {
+	Changed              bool   // false: the records already named dataDir; nothing was written
+	PreviousDataDir      string // the bootstrap record's DataDir before the call (without one, the DataDir whose tree holds the snapshot)
+	PreviousSnapshotPath string // the snapshot record's path before the call ("" without one)
+	SnapshotPath         string // the snapshot record's path after the call
+}
+```
+
+Records that a stopped replica's data now lives under `dataDir`, after the
+operator has made an independent copy of it there. The original stays in
+place until the relocated replica has started and caught up with the shard:
+the call holds the copy's snapshot to the recorded one byte for byte, and
+refuses with `ErrInvalidOperation` when the original is gone and with
+`ErrRelocateStale` when the two differ. `dataDir` is the shard `Config.DataDir`
+the replica will start with; `""` selects the snapshot tree under the host's
+`NodeHostDir`, which is how a replica of a host whose `NodeHostDir` moved is
+repaired. The call moves the snapshot directory's records only: the replica's
+log stays in the host's `WALDir`, which is never copied or moved, and a host
+reopened on a new `NodeHostDir` is opened with the same `WALDir` as before. The call finds the snapshot the record names at the same place under
+`dataDir`, checks it as `StartShard` would (artifact checksum and recorded
+size) and against the original, flushes it, its directories and every new
+directory above `dataDir` to disk, and then rewrites the bootstrap
+`DataDir` and the snapshot path in one atomic log record. It copies, moves and
+deletes nothing, apart from plaintext scratch files a crashed decrypt left in
+the old tree. Remove the old directory only once every replica whose
+records name it has been relocated, started from its new place and caught
+up: a `NodeHostDir` holds the snapshots of every shard without a `DataDir`,
+and each of their relocations needs its original. A `dataDir` (or, for `""`, a `NodeHostDir`)
+inside the old one, or containing it, is refused with `ErrInvalidOperation`:
+removing the original would remove the copy.
+
+The call is idempotent: when the records already name `dataDir` and the same
+replica directory it returns `Changed: false` and writes nothing, so a
+deployment can make it before every start. A replica with neither a bootstrap
+record nor a snapshot record naming a file is unchanged too (nothing is
+written to a log that holds no record of the replica), unless the snapshot tree
+under `dataDir` holds a snapshot of the replica: the host is then open on
+another log than the replica's, and the call refuses with `ErrInvalidOperation`.
+Unchanged too is a snapshot path in no layout this release writes that lies inside the shard's
+snapshot tree under `dataDir` (or `NodeHostDir`), when `dataDir` equals the
+recorded `DataDir` (or the replica has no bootstrap record): `StartShard`
+accepts exactly those. The call never answers unchanged for a replica the
+start refuses. A replica that
+joined before joins were recorded has a snapshot record and no bootstrap
+record: the call moves its snapshot path alone, reports the `DataDir` whose
+tree held the snapshot as `PreviousDataDir`, and creates no bootstrap record. A process killed during the call
+leaves either the old records or the new ones: the replica starts from the
+directory the records name and `StartShard` refuses the other. A log I/O error
+from the call does not say which: the record may have reached the disk before
+the failure. Call again once the log is healthy (after a restart if it was
+poisoned); `Changed: false` then means the first call took.
+
+`StartShard` refuses a replica whose recorded snapshot lies in another tree than
+its `Config.DataDir` (or `NodeHostDir`) selects with
+`*SnapshotOutsideDataDirError`, which matches `ErrInvalidOperation`, and a
+replica started under another `DataDir` than its bootstrap record states. Both
+errors name `RelocateReplica`, and both refusals come before anything is read
+from either directory. The same directory reached through a symbolic link or a
+bind mount is not a move and starts. A recorded snapshot path in no layout this
+release writes starts only when it lies inside the shard's snapshot tree under
+that `DataDir` (or `NodeHostDir`); elsewhere it is refused the same way.
+
+**Errors:** `ErrClosed`; `ErrInvalidOperation` for a host without a LogDB;
+`*ShardNotStoppedError` while the replica is loaded or still stopping;
+`ErrShardNotReady` while a `StartShard` for the shard is in progress;
+`ErrImportInProgress` while an `ImportSnapshot` runs; `*ReplicaRetiredError`
+for a replica `RemoveData` retired; LogDB errors; and `*RelocateReplicaError`,
+which names the step and path and wraps the cause. It matches
+`ErrInvalidOperation` for a pending `RemoveData`, a relative `dataDir`, a
+snapshot of a replica the host's log has no record of, a
+`dataDir` that is not a directory, old and new trees nested in each other, a
+snapshot path in no known layout moved to another `DataDir`, or one outside the
+shard's snapshot tree under `dataDir` (it then also wraps the
+`*SnapshotOutsideDataDirError` `StartShard` would return). It matches
+`ErrRelocateStale` when the recorded snapshot is not under `dataDir`, or its
+`snapshot.meta` names an encryption epoch below the one the log records or
+above one its frames are sealed under (copy the directory again and retry; a
+snapshot the engine rebuilt under a newer epoch than its record relocates); otherwise it wraps the error of the integrity check,
+the flush, or a `Stat` (for example `fs.ErrNotExist` for a missing `dataDir`).
+No refusal changes any record.
 
 ### Replica management
 
@@ -1453,8 +1582,8 @@ type ShardGatesDiag struct {
 }
 ```
 
-For incident response, not monitoring. Each returns `ErrClosed` on a closed
-host and `ErrShardNotReady` when the shard is not loaded on this host. The structs carry JSON tags, so they can be
+For incident response, not monitoring. Each returns `ErrShardNotReady` when the
+shard is not loaded on this host. The structs carry JSON tags, so they can be
 logged or served as they are.
 
 `DiagPipelineState` shows commit queuing, proposal queue depth, inbox backlog
@@ -1466,7 +1595,8 @@ human-readable role with its timers (`leader(hb=1 et=4)`), followed by
 `DiagRemotes` read the snapshot the step worker publishes each tick; the first
 call enables publication, so it reports `(diagnostics warming up)`.
 `RemotesDiag.Text` renders the leader's view of each remote, and is
-`not leader` elsewhere; use `ShardInfo.Replicas` for the same state structured.
+`not leader` elsewhere, including on a paused replica and on one held on a log
+write the sealed barrier refused; use `ShardInfo.Replicas` for the same state structured.
 Neither `State` nor `Text` is a format to parse.
 
 `DiagShardGates` reports the two gates that suspend state machine work. While
@@ -1490,9 +1620,7 @@ changes are rejected with `ErrDraining`, and in-flight work may finish. It block
 until pending proposals, reads and snapshots complete, or returns
 `ErrShutdownTimeout` when `ShutdownTimeout` expires. There is one drain attempt:
 a concurrent caller waits for it and gets the same result, and a later call
-returns the recorded result at once. A `Close` that starts during the wait
-shortens it to its own deadline. Once `Close` has completed, `Drain` returns
-`ErrClosed`.
+returns the recorded result at once.
 
 Drain is irreversible; a host that must accept proposals again has to be
 recreated. The wait is event-driven off a pending-operation counter.
@@ -1505,8 +1633,8 @@ func (h *Host) Close() error
 
 Shuts the host down. Shutdown always runs to completion. The returned error is
 the `errors.Join` of everything that failed: an incomplete drain, each state
-machine's `Close`, the LogDB `Close`, each barrier `Seal` and the release of the
-`NodeHostDir` lock. `errors.Is` reaches each cause.
+machine's `Close`, the LogDB `Close` and each barrier `Seal`. `errors.Is` reaches
+each cause.
 
 Treat a non-nil return as a durability signal. For an on-disk state machine its
 `Close` is the backing store's final flush, so this is the last chance to learn
@@ -1516,15 +1644,12 @@ A concurrent or repeated `Close` blocks until the running shutdown finishes, the
 returns the same error.
 
 Order: mark the host closed and fire `OnNodeHostShuttingDown` (first caller
-only), hand off leadership of the shards this host leads that have another
-voter and are not paused, drain (`ShutdownTimeout` bounds the hand-off and the
-drain together), stop key rotation, stop the pending-request sweeper, end every
+only), drain, stop key rotation, stop the pending-request sweeper, end every
 leader-executed request (local callers get `ErrStopped`, and the handlers
 running for remote callers see their `ctx` end and are waited for), stop the
 engine, drain in-flight snapshot sends, stop the transport, fail pending
-requests with `ErrClosed`, close state machines, wait for running `RemoveData`
-calls, close LogDB, seal the host-wide barrier and every per-shard barrier the
-resolver returned (each once), release the `NodeHostDir` lock.
+requests with `ErrClosed`, close state machines, close LogDB, seal the host-wide
+barrier and every per-shard barrier the resolver returned (each once).
 The engine stops before the transport because its step workers are the only
 producers of snapshot sends; stopping them first means the send drain races no
 new sends while the transport is still up.
@@ -1632,8 +1757,9 @@ func (s *Session) IsNoOPSession() bool
 
 Fields are unexported so deduplication cannot be broken by mutation.
 
-`NewSession` creates a tracked session. The client ID must not be zero, which is
-reserved for no-op sessions. The session must be registered through Raft before
+`NewSession` creates a tracked session. The client ID must be neither zero, which
+is reserved for no-op sessions, nor `sm.ResultSessionExpired`, which a
+registration's apply answer would be mistaken for. The session must be registered through Raft before
 use.
 
 `NewSessionWithOwner` declares a principal, so the session counts against the
@@ -1653,7 +1779,8 @@ func (h *Host) NewSession(ctx context.Context, shardID uint64) (*Session, error)
 func (h *Host) NewSessionWithOwner(ctx context.Context, shardID, ownerID uint64) (*Session, error)
 ```
 
-1. Draw a client ID from `crypto/rand`, rejecting zero.
+1. Draw a client ID from `crypto/rand`, rejecting the reserved values zero and
+   `sm.ResultSessionExpired`.
 2. Set `seriesID = SeriesIDForRegister`.
 3. Propose the registration through Raft and wait until it is applied.
 4. Check the result carries the expected client ID.
@@ -1662,11 +1789,14 @@ func (h *Host) NewSessionWithOwner(ctx context.Context, shardID, ownerID uint64)
 Zero is rejected because it is the "no session" marker on the wire. A session
 minted with it would be a no-op session that looked registered, and at-most-once
 delivery would be silently off. If the CSPRNG returns zero on every attempt, the
-call fails with `ErrEntropyDegenerate` instead of looping.
+call fails with `ErrEntropyDegenerate` instead of looping. `sm.ResultSessionExpired`
+is rejected because the apply answer of a registration is the client ID itself,
+so a session with that ID would be reported as expired although it is registered.
 
 **Errors:** `ErrClosed`, `ErrDraining`, `ErrShardNotFound`,
 `ErrShardNotReady`, `ErrShardFailed`, `ErrShardPaused`, `ErrBarrierSealed`,
-`ErrSessionsUnsupportedOnDisk`, `*NotLeaderError`, `ErrBusy` / `ErrSystemBusy`,
+`ErrSessionsUnsupportedOnDisk`, `ErrInvalidOperation` (unwrapped, before anything
+is proposed, on a witness or on a replica the membership lists as a witness although it was started as a full replica), `*NotLeaderError`, `ErrBusy` / `ErrSystemBusy`,
 `ErrDropped`, `ErrTimeout` / `ErrCanceled` from `ctx`, `*HostInitError` (field
 `session_rand`, wrapping `ErrEntropyDegenerate` or the random source's read
 error), and `*SessionError` wrapping `ErrInvalidOperation` when the
@@ -1678,10 +1808,12 @@ func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session,
 ```
 
 Registers a pre-created session through Raft, keeping its client ID. Used by
-adapters that choose client IDs themselves. The session must have a non-zero
-client ID. On success it is ready for proposals. **Errors:** those of
-`NewSession`, `ErrInvalidSession` for a nil session, and `*SessionError` wrapping
-`ErrInvalidSession` for client ID 0.
+adapters that choose client IDs themselves. The client ID must be neither of the
+reserved values, zero and `sm.ResultSessionExpired`. On success it is ready for
+proposals. **Errors:** those of `NewSession`, `ErrInvalidSession` for a nil
+session, and `*SessionError` wrapping `ErrInvalidSession` for either reserved
+client ID. The `ErrInvalidOperation` refusal on a witness or a mismatched replica
+leaves the session as it was.
 
 ```go
 func (h *Host) CloseSession(ctx context.Context, shardID uint64, session *Session) (*RequestState, error)
@@ -1690,8 +1822,8 @@ func (h *Host) CloseSession(ctx context.Context, shardID uint64, session *Sessio
 Proposes unregistration (`seriesID = SeriesIDForUnregister`). The
 `RequestState` resolves when it is applied. **Errors:** `ErrClosed`,
 `ErrDraining`, `ErrShardNotFound`, `ErrSessionsUnsupportedOnDisk`,
-`ErrInvalidOperation` (nil session), `ErrInvalidSession` (wrong shard, or a no-op
-session), `ErrShardPaused`, `ErrBarrierSealed`, `*NotLeaderError`, `ErrTimeout` /
+`ErrInvalidOperation` (nil session; or a witness, or a replica the membership lists as a witness although it was started as a full replica, with the session left as it was), `ErrInvalidSession` (wrong
+shard, or a no-op session), `ErrShardPaused`, `ErrBarrierSealed`, `*NotLeaderError`, `ErrTimeout` /
 `ErrCanceled` when `ctx` has already ended, and the other submission errors of
 `Propose`.
 
@@ -1936,7 +2068,7 @@ Request outcome:
 | `ErrRejected` | the proposal was rejected, for example a config change already in progress |
 | `ErrAborted` | an internal transition such as a leadership change or `StopShard` |
 | `ErrDropped` | the request was dropped before it reached Raft: queue overflow or shutdown, or a proposal, ReadIndex or read result an engine worker took out of the shard and could not hand on because user code it ran (a metrics collector, a callback, a logger) panicked or called `runtime.Goexit`. Never `MaybeApplied` |
-| `ErrReleased` | `Result` on a released `RequestState` |
+| `ErrReleased` | `Result` or `ResultC` on a released `RequestState` |
 
 Shard state:
 
@@ -1947,8 +2079,9 @@ Shard state:
 | `ErrShardNotReady` | the shard is initializing or starting |
 | `ErrShardAlreadyExists` | `StartShard` for a running shard |
 | `ErrShardNotStopped` | `RemoveData` on a loaded shard |
-| `ErrReplicaRetired` | `StartShard` or `ImportSnapshot` of a replica ID `RemoveData` retired |
+| `ErrReplicaRetired` | `StartShard` of a replica ID `RemoveData` retired |
 | `ErrImportInProgress` | `StartShard` or `RemoveData` while an import of the shard runs |
+| `ErrRelocateStale` | `RelocateReplica` to a directory that does not hold the recorded snapshot |
 | `ErrShardFailed` | the shard's failure latch tripped. A `*SMPanicError` matches it |
 | `ErrReplicaNotFound` | the replica ID does not match the replica on this host |
 | `ErrInvalidShardHealth` | `ShardHealth.UnmarshalJSON` got an unrecognized value |
@@ -1970,7 +2103,7 @@ Leader-executed requests (see [Leader-executed requests](#leader-executed-reques
 |---|---|
 | `ErrNoLeader` | cause inside a `*LeaderUnavailableError`: `ctx` ended while the shard had no known leader |
 | `ErrLeadershipChanged` | cause inside a `*LeaderUnavailableError`: `ctx` ended while leadership was moving and no leader of a later term answered |
-| `ErrLeaderHandlerNotRegistered` | the shard's leader has no `LeaderHandler` for the shard. Nothing ran |
+| `ErrLeaderHandlerNotRegistered` | the shard's leader has no `LeaderHandler` for the shard. That leader did not run the request; an attempt under an earlier term may have |
 
 Validation:
 
@@ -1983,6 +2116,7 @@ Validation:
 | `ErrSessionBusy` | the session already has a proposal in flight |
 | `ErrInvalidRange` | log query with `firstIndex >= lastIndex` or `maxSize == 0` |
 | `ErrInvalidMember` | sentinel form of `*InvalidMemberError` |
+| `ErrInvalidNodeIdentity` | `CloseMemberConnections` was given a string that is not `"spki:"` and 64 hex digits |
 | `ErrEntryTooLarge` | sentinel form of `*EntryTooLargeError` |
 | `ErrStaleConfigChange` | sentinel form of `*StaleConfigChangeError` |
 | `ErrNonVotingRoleInMembers` | sentinel form of `*NonVotingRoleInMembersError` |
@@ -2060,14 +2194,14 @@ Encryption and storage:
 |---|---|
 | `ErrBarrierSealed` | encrypt or decrypt while the barrier is sealed. Re-exported from `pkg/seal` |
 | `ErrShardPaused` | any client call on a shard paused by `PauseShard`. `Temporary` |
-| `ErrBarrierNotInit` | the barrier has no sealing strategy, or `EmergencySeal` on a host with no host-wide barrier. Re-exported from `pkg/seal` |
+| `ErrBarrierNotInit` | the barrier has no sealing strategy. Re-exported from `pkg/seal` |
 | `ErrDecryptionFailed` | corrupted ciphertext or wrong key. Re-exported from `pkg/seal` |
 | `ErrBarrierPlaintextLogDB` | `WithBarrier` over a supplied LogDB that would store plaintext |
 | `ErrShardBarriersPlaintextWAL` | `WithShardBarriers` over a LogDB that would store plaintext |
 | `ErrShardBarrierUnresolved` | the per-shard resolver returned nil and there is no declared host-wide route (`WithBarrier` or `WithoutEncryption`) |
 | `ErrShardBarrierLogDBMismatch` | the LogDB stores this shard under a different barrier than the resolver returned |
 | `ErrLogDBWrite` | a LogDB write failed |
-| `ErrDecompressionBomb` | a decompressed payload exceeds `proto.MaxEntrySize` (8 MiB, not configurable). Proposals in the failed batch receive it; `ShardFailedInfo.Err` is a `*ApplyError` wrapping it |
+| `ErrDecompressionBomb` | a decompressed payload exceeds the configured limit. Proposals in the failed batch receive it; `ShardFailedInfo.Err` is a `*ApplyError` wrapping it |
 
 Engine, Raft and transport causes. These reach a caller inside a failed
 proposal's `*ApplyError` or `*CommitError`, inside `ShardFailedInfo.Err`, or
@@ -2096,11 +2230,13 @@ Each type below implements `error`; those with an `Err` field implement
 | `LeaderHandlerError` | `ShardID`, `LeaderID`, `Term`, `Message` | The leader's `LeaderHandler` ran and failed, panicked, ended its goroutine with `runtime.Goexit`, or returned a reply over the payload limit. The request was executed, by `LeaderID` under `Term`. `Message` is the error text, which is all that crosses the transport. No `Unwrap` |
 | `EntryTooLargeError` | `Size`, `MaxSize` | `len(cmd)` exceeded the effective limit; `MaxSize` is that limit. Matches `ErrEntryTooLarge` |
 | `BusyError` | `ShardID`, `CurrentSize`, `MaxSize`, unexported message | Per-shard rate limit. `ErrSystemBusy` is itself a `*BusyError`, so one `errors.Is(err, ErrBusy)` catches both limiters |
-| `SessionError` | `ClientID`, `Op` ("register" or "unregister"), `Err` | A session registration failed: `ErrInvalidOperation` when it was refused (a session cap), `ErrInvalidSession` when `RegisterSession` was given client ID 0. A client ID that could not be minted is a `*HostInitError` wrapping `ErrEntropyDegenerate` instead |
+| `SessionError` | `ClientID`, `Op` ("register" or "unregister"), `Err` | A session registration failed: `ErrInvalidOperation` when the shard refused the registration (shard full, owner at its cap, or the client ID already registered), `ErrInvalidSession` when `RegisterSession` was given a zero client ID or the reserved `sm.ResultSessionExpired`. A client ID that could not be minted is a `*HostInitError` wrapping `ErrEntropyDegenerate` instead. A witness, or a replica the membership lists as a witness although it was started as a full replica, refuses with a bare `ErrInvalidOperation` before anything is proposed, not a `SessionError` |
 | `SessionExpiredError` | `ShardID`, `ClientID` | A session-managed proposal named a client ID whose session is no longer registered. Matches `ErrSessionExpired` |
 | `ShardNotStoppedError` | `ShardID`, `ReplicaID` | `RemoveData` on a running shard. Matches `ErrShardNotStopped` |
 | `ReplicaNotFoundError` | `ShardID`, `ReplicaID` | The replica ID does not match the local replica (`StopReplica`, `RequestCompaction`) or names no member (`RequestLeaderTransfer`). Matches `ErrReplicaNotFound` |
-| `ReplicaRetiredError` | `ShardID`, `ReplicaID` | `StartShard` or `ImportSnapshot` of a retired replica ID. Matches `ErrReplicaRetired` |
+| `ReplicaRetiredError` | `ShardID`, `ReplicaID` | `StartShard` of a retired replica ID. Matches `ErrReplicaRetired` |
+| `RelocateReplicaError` | `ShardID`, `ReplicaID`, `Op`, `Path`, `Err` | `RelocateReplica` could not check the new directory, or it does not qualify; see [Relocating a replica](#relocating-a-replica) |
+| `SnapshotOutsideDataDirError` | `ShardID`, `ReplicaID`, `RecordedDir`, `ConfiguredDir` | `StartShard` of a replica whose recorded snapshot lies in another tree than the Config selects. Matches `ErrInvalidOperation` |
 | `StaleConfigChangeError` | `ShardID`, `Expected`, `Got` | The `configChangeIndex` guard failed. Matches `ErrStaleConfigChange`. Re-read membership; the identical request fails forever |
 | `HostInitError` | `Field`, `Err` | A component failed in `NewHost` or `StartShard`; `Field` names it. Session registration also returns one, `session_rand`, when no client ID could be drawn. `Err` is a public value: a stdlib or `pkg/logdb`/`pkg/proto`/`pkg/config` error, the state machine's own error, or one of the re-exports in this section (for example `snapshot_integrity` carries `*SnapshotMetaInvalidError` or `ErrSnapshotSizeMismatch`, `snapshot_decrypt` a `*SnapshotEncryptError`, `transport` a `*CACertificateParseError` or `ErrInvalidCertKeyPair`) |
 | `SnapshotSendError` | `ShardID`, `ReplicaID`, `Op`, `Err` | A snapshot send failed; `Op` names the step |
@@ -2121,7 +2257,7 @@ Each type below implements `error`; those with an `Err` field implement
 | `InvalidMemberError` | `ShardID`, `ReplicaID`, `Address`, `Reason` | A member or identity failed validation; see `StartShard`. Matches `ErrInvalidMember` |
 | `NonVotingRoleInMembersError` | `ShardID`, `ReplicaID`, `Role` ("witness" or "observer") | A witness or observer named in the bootstrap members. Matches `ErrNonVotingRoleInMembers` |
 | `MaybeAppliedError` | `Err` | The request reached Raft before failing; see `MaybeApplied` |
-| `BootstrapEntryMissingError` | `Index`, `EntryType` | The log holds something other than the founding configuration at the bootstrap index. The log is damaged. Do not restore this replica's data from a backup, and do not start it again under its old replica ID, on empty storage either: it may have acknowledged entries or cast votes that it no longer holds. Remove it from the shard and add a new replica with a new replica ID and a new key ([Replace a replica whose storage is lost](user.md#replace-a-replica-whose-storage-is-lost)). If the shard has lost its majority, use the [quorum-loss runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum). Rebuilding membership from the `members` map would drop witnesses, observers, tombstones, identities and replicated policy |
+| `BootstrapEntryMissingError` | `Index`, `EntryType` | The log holds something other than the founding configuration at the bootstrap index. The log is damaged: restore this replica's data from backup, or wipe it and re-add the replica with `join=true`. Rebuilding membership from the `members` map would drop witnesses, observers, tombstones, identities and replicated policy |
 | `CorruptConfigEntryError` | `ShardID`, `Index`, `Kind`, `Err` | A committed configuration entry failed to decode. Surfaced through the shard's failure path, not returned from a call |
 | `ApplyError` | `ShardID`, `ReplicaID`, `Err` | A batch failed to apply: the state machine's own error, a `*DecompressError`, `ErrDecompressionBomb` or `ErrApplyGap`. Returned to the batch's proposals and delivered as `ShardFailedInfo.Err`. Does not match `ErrShardFailed` |
 | `SMPanicError` | `ShardID`, `ReplicaID`, `Value`, `Stack` | The state machine panicked during apply or snapshot recovery. `ShardFailedInfo.Err`; matches `ErrShardFailed`. An apply panic's batch proposals receive it, wrapped in `*MaybeAppliedError`, so `errors.As` reaches it and `errors.Is(err, ErrShardFailed)` holds |
@@ -2189,11 +2325,7 @@ labels on every hot-path call.
 
 `ObserveReadIndexLatency` covers the whole ReadIndex round-trip: the heartbeat
 quorum plus any wait for the state machine. A piggyback commit is one the commit
-worker detected and applied in the same cycle. `ObserveCommitLatency` covers the
-step worker's hand-off to the end of the durable local log save, not the quorum
-wait. `ObserveApplyLatency` covers the state machine's apply calls, not the wait
-in the apply queue. `ObserveCommitBatchSize` counts the shard updates in one
-commit-worker save, not log entries.
+worker detected and applied in the same cycle.
 
 `LogDBMetrics` (4 methods): `ObserveWriteLatency(d time.Duration)`,
 `ObserveFsyncLatency(d time.Duration)`, `ObserveCompactionLatency(d
@@ -2362,7 +2494,7 @@ except `DefaultMaxConcurrentSnapshotRecv`:
 | Set | Constants |
 |---|---|
 | `Config` | `DefaultElectionRTT`, `DefaultHeartbeatRTT`, `DefaultSnapshotEntries`, `DefaultCompactionOverhead`, `DefaultMaxInMemLogSize`, `DefaultMaxEntrySize`, `DefaultMaxApplyEntrySize`, `DefaultMaxSnapshotSize`, `DefaultMaxResponsesPerSession`, `DefaultMaxTotalSessions`, `DefaultMaxSessionsPerOwner`, `DefaultSessionExpiryEntries` |
-| `HostConfig` | `DefaultRTTMillisecond`, `DefaultNumWorkers` and `DefaultMaxApplyWorkers` (both 0, meaning `runtime.NumCPU()`), `DefaultCommitCBufferSize`, `DefaultShutdownTimeout`, `DefaultMaxTotalInMemLogSize`, `DefaultMaxSendQueueSize` |
+| `HostConfig` | `DefaultRTTMillisecond`, `DefaultNumWorkers` and `DefaultMaxApplyWorkers` (both 0, meaning `runtime.NumCPU()`), `DefaultCommitCBufferSize`, `DefaultShutdownTimeout`, `DefaultMaxTotalInMemLogSize` |
 | `TransportConfig` | `DefaultStreamPoolSize`, `DefaultMaxStreamPoolSize`, `DefaultMaxStreamsPerConnection`, `DefaultStreamReadIdleTimeout`, `DefaultMaxSnapshotReceiveRate`, `DefaultMaxConcurrentSnapshotRecv`, `DefaultMaxSnapshotReceiveMemory`, `DefaultMessageReceiveBudgetFrames`, `DefaultMaxDecompressedSize`, `DefaultMaxConnectionsPerIP`, `DefaultMaxIncomingConnections`, `DefaultSendBatchMaxSize`, `DefaultUDPRecvBufSize`, `DefaultUDPSendBufSize` |
 
 ### HostConfig
@@ -2382,16 +2514,15 @@ Source: `pkg/config/hostconfig.go`.
 | `NumWorkers` | `uint64` | `runtime.NumCPU()` | workers per tier |
 | `MaxApplyWorkers` | `int` | `runtime.NumCPU()` | state machine `Update` calls one apply worker runs at once, across its shards; the host-wide bound is `NumWorkers * MaxApplyWorkers`, and one shard's updates always run one at a time |
 | `CommitCBufferSize` | `int` | `64` | commit channel buffer per worker |
-| `ShutdownTimeout` | `time.Duration` | `30s` | bounds `Drain`, and the leadership hand-off and drain inside `Close`; see below |
-| `MaxWALDiskSize` | `uint64` | `0` (unlimited) | disk ceiling in bytes, compared with the used space of the whole filesystem that holds `WALDir`, not with the WAL's own size; see `OnLogDBDiskWarning` and `OnLogDBDiskFull` under [Event listener](#event-listener) |
+| `ShutdownTimeout` | `time.Duration` | `30s` | bounds `Drain` only; see below |
+| `MaxWALDiskSize` | `uint64` | `0` (unlimited) | WAL size budget in bytes |
 | `NoSyncWAL` | `bool` | `false` | skip WAL `fdatasync`; testing only: outside a test binary `Validate` refuses it with `ErrNoSyncWALOutsideTest`; in one it logs a warning |
 | `MaxTotalInMemLogSize` | `uint64` | `0` (disabled) | global rate limiter threshold in bytes; `config.NoLimit` sets no limit |
-| `MaxSendQueueSize` | `uint64` | `0` (no limit) | maximum bytes of Raft messages queued for one peer. A message that would pass it is dropped and counted as `queue_full`, and Raft sends it again. An empty queue always takes one message. Heartbeats have their own queue and are not counted. `config.NoLimit` also sets no limit |
 | `NotifyCommit` | `bool` | `false` | enables `RequestState.CommittedC()` |
 | `EventListener` | `*EventListener` | `nil` | event callbacks; nil costs nothing |
 | `TransportConfig` | `TransportConfig` | see below | transport tuning |
 | `KeyRotationInterval` | `time.Duration` | `0` | scheduled barrier rotation; a non-zero value must be at least 1s |
-| `MaxRetainedEpochs` | `uint64` | `0` (no purge after a rotation) | old barrier epochs kept after a rotation; a saved snapshot purges the epochs no retained data needs whatever the value ([Purge old DEKs](../seal-barrier/user.md#purge-old-deks)) |
+| `MaxRetainedEpochs` | `uint64` | `0` (retain all) | old barrier epochs kept in memory |
 | `LogConfig` | `LogConfig` | text, info | log format and level; see [Logging and other helpers](#logging-and-other-helpers) |
 
 `KeyRotationInterval` of 0 disables only scheduled rotation. Rotation at the
@@ -2400,8 +2531,7 @@ configured. 24 hours is a reasonable production value. It applies to the
 `WithBarrier` barrier and is ignored otherwise. `Validate` warns when it is set
 and `MaxRetainedEpochs` is 0.
 
-`ShutdownTimeout` bounds `Drain`. In `Close` it bounds the leadership hand-off
-and the drain together, and nothing after them. `Close` also waits, with no timeout, for
+`ShutdownTimeout` bounds `Drain` only. `Close` also waits, with no timeout, for
 every in-flight `SM.Apply` to return, so a state machine that blocks in `Apply`
 blocks `Close` indefinitely. Abandoning that wait would let `Close` return while
 an apply goroutine still touches state the caller is about to free.
@@ -2428,12 +2558,12 @@ Source: `pkg/config/config.go`.
 | `OrderedConfigChange` | `*bool` | nil = on | no effect: membership changes are always serialised (one at a time). `false` is accepted and logged |
 | `ElectionRTT` | `uint64` | `10` | election timeout in `RTTMillisecond` multiples; at least 5 and at least `2 * HeartbeatRTT` |
 | `HeartbeatRTT` | `uint64` | `1` | heartbeat interval in `RTTMillisecond` multiples |
-| `SnapshotEntries` | `uint64` | `100000` | applied entries between automatic snapshots; must be greater than `CompactionOverhead`. `config.SnapshotsDisabled` turns them off |
+| `SnapshotEntries` | `uint64` | `100000` | applied entries between automatic snapshots. `config.SnapshotsDisabled` turns them off |
 | `CompactionOverhead` | `uint64` | `5000` | entries kept after compaction |
 | `MaxInMemLogSize` | `uint64` | `0` (disabled) | per-shard rate limit in bytes; `config.NoLimit` sets no limit |
-| `SnapshotLogBytes` | `uint64` | half of `MaxInMemLogSize` when that is a limit, otherwise `0` (off) | bytes the log store holds for the shard at which it asks for a snapshot; checked on apply and on every tick. `config.NoLimit` is off; any other value must be below a set `MaxInMemLogSize`. It triggers nothing when the log store does not implement `logdb.LogMemoryReporter`; keep `SnapshotEntries` on with such a store |
+| `SnapshotLogBytes` | `uint64` | half of `MaxInMemLogSize` when that is a limit, otherwise `0` (off) | bytes the log store holds for the shard at which it asks for a snapshot; checked on apply and on every tick. `config.NoLimit` is off; any other value must be below a set `MaxInMemLogSize` |
 | `MaxProposalPayloadSize` | `uint64` | `8 MiB` | user-facing proposal cap; may not exceed `proto.MaxEntrySize` |
-| `MaxEntrySize` | `uint64` | `8 MiB` | entry cap checked when an entry is proposed; may not exceed `proto.MaxEntrySize`, which is what bounds decompression on apply on every replica |
+| `MaxEntrySize` | `uint64` | `8 MiB` | entry cap and the decompression ceiling on apply; may not exceed `proto.MaxEntrySize` |
 | `MaxApplyEntrySize` | `uint64` | `16711672` | entry bytes one outbound replication message carries; may not exceed `config.MaxReplicationPayloadBytes`, the most a frame can carry. Despite the name it does not bound an `SM.Update` batch, which a fixed internal 64 MiB limit governs |
 | `MaxSnapshotSize` | `uint64` | `4 GiB` | maximum snapshot file size |
 | `MaxResponsesPerSession` | `uint64` | `128` | cached responses per session. Bootstrap seed; replicated |
@@ -2772,7 +2902,7 @@ Detected by type assertion on the state machine:
 |---|---|---|
 | `Hasher` | `GetHash() (uint64, error)` | backs `Host.StateMachineHash` |
 | `NALookup` | `BytesLookup(key []byte) ([]byte, error)` | byte-key reads without `interface{}` boxing |
-| `NALookupInto` | `NALookup` plus `BytesLookupInto(key, dst []byte) ([]byte, error)` | the pooled-buffer path behind `SyncReadBuf` and `StaleReadBuf` |
+| `NALookupInto` | `NALookup` plus `BytesLookupInto(key, dst []byte) ([]byte, error)` | the allocation-free path behind `SyncReadBuf` and `StaleReadBuf` |
 
 These signatures must match exactly. Detection is by type assertion, so a wrong
 signature compiles and is never called.
@@ -2836,14 +2966,11 @@ Set only the callbacks you need; nil callbacks are not invoked. Engine events
 LogDB compaction, snapshot creation, compaction and recovery, snapshot rejection) are delivered in FIFO order on one
 dispatcher goroutine that holds no engine lock, so a handler may call any Host method
 except `Close`, including `StopShard`. `Close` waits for the dispatcher, so a handler that calls it
-waits for itself; close the host from another goroutine. A handler that waits for a later notification
-also waits for itself: `ExecuteOnLeader` called from `OnLeaderUpdated` with `LeaderID == 0` waits for the
-next `OnLeaderUpdated` until its context ends. Move such work to another goroutine. The dispatcher's queue is bounded: when it is full, a leader
+waits for itself; close the host from another goroutine. The dispatcher's queue is bounded: when it is full, a leader
 change or readiness notification is re-published on the next tick, and any
 other dispatched notification is dropped and logged at ERROR
-(`listener notification dropped`, naming the event). Other callbacks run synchronously with the operation that produced
-them; connection and snapshot-transfer callbacks run on a helper goroutine that the
-transport waits for. Every callback must return promptly.
+(`listener notification dropped`, naming the event). Other callbacks run synchronously on the goroutine that produced
+them. Every callback must return promptly.
 
 Raft events:
 
@@ -2898,7 +3025,7 @@ System events:
 | `OnSnapshotReceived` | `SnapshotInfo` | a snapshot transfer was received |
 | `OnSnapshotRecovered` | `SnapshotInfo` | a snapshot recovery completed. `Index` is the restored snapshot's index, 0 when the replica had no snapshot to restore |
 | `OnSnapshotCreated` | `SnapshotInfo` | an on-demand or automatic snapshot was written. A save with nothing new to capture writes none and fires nothing |
-| `OnSnapshotCompacted` | `SnapshotInfo` | a snapshot was written; fires right after `OnSnapshotCreated`, with the same payload |
+| `OnSnapshotCompacted` | `SnapshotInfo` | old snapshot directories were reclaimed |
 | `OnLogCompacted` | `EventShardInfo` | log compaction completed; `Index` is the compaction point |
 | `OnLogDBCompacted` | `EventShardInfo` | LogDB compaction completed; `Index` is the compaction point |
 
@@ -2907,7 +3034,7 @@ Failure events:
 | Callback | Payload | Fired when |
 |---|---|---|
 | `OnShardFailed` | `ShardFailedInfo` | the shard's failure latch tripped, once per shard incarnation, reporting the failure that tripped it; failures that race it are not reported again. Causes: SM error or panic, commit or save-state failure, a step-worker `GetUpdate` error, a snapshot recovery that failed or panicked once the state machine's `RecoverFromSnapshot` was invoked, a recovery whose every re-driven attempt was rejected before the restore (`*SnapshotRecoveryExhaustedError`), a corrupt committed config entry. The shard is offline until reloaded. Not fired for a failed snapshot save, which leaves the shard running (it is logged and returned to the `RequestSnapshot` caller), for a recovery that failed before `RecoverFromSnapshot` was invoked while attempts remain (rejected through `OnSnapshotRejected` and re-driven), nor when the engine declines a stale snapshot recovery, since the shard is already past that snapshot |
-| `OnLogDBDiskWarning` | `DiskInfo` | usage of the WAL's filesystem crossed 85% of `HostConfig.MaxWALDiskSize`; requires `MaxWALDiskSize > 0` |
+| `OnLogDBDiskWarning` | `DiskInfo` | WAL usage crossed 85% of `HostConfig.MaxWALDiskSize`; requires `MaxWALDiskSize > 0` |
 | `OnLogDBDiskFull` | `DiskInfo` | usage of the WAL's filesystem reached 90% of `MaxWALDiskSize` (the proposal gate, sampled every 10 proposals) or 95% (the WAL, sampled every 100 writes), whichever comes first; fires once per crossing. From 90% new proposals are refused with `ErrDiskFull` and `HealthCheck` reports `DiskOK` false until a sample sees usage below 90%; at 95% the WAL refuses writes. Requires `MaxWALDiskSize > 0` |
 
 Payload types:
@@ -3019,8 +3146,16 @@ true between `PauseShard` and `ResumeShard`.
 
 `Replicas` covers every remote member the leader tracks: voters, observers
 (learners) and witnesses, each tagged with its `Role`. It is empty on a
-follower, which tracks no such state, and on the first call for a shard, because
-it is published on the next tick. Callers that want voters only, for quorum or
+follower, which tracks no such state, on a paused replica and on one held on a
+log write the sealed barrier refused, which lead nothing, and on the first call
+for a shard, because it is published on the next tick. A held replica, like a
+paused one, reports `LeaderID` 0, `IsLeader` false and, unless a snapshot or the
+failure latch says more, `Health` `ShardNoLeader` until the refused write is
+retried after the unseal. A barrier that gives no unseal notification is retried
+once a second, so the held report lasts at least until the next retry finds it
+unsealed. During each retry the replica is briefly not held and reports its
+own view until the write is refused again, so a single read can land in one.
+Callers that want voters only, for quorum or
 health arithmetic, filter on `Role`.
 
 ### ReplicaProgress
@@ -3061,7 +3196,7 @@ type NodeHostInfoOption struct {
 type NodeHostInfo struct {
     RaftAddress   string           `json:"raft_address"`
     ShardInfoList []ShardInfo      `json:"shard_info_list"`
-    LogInfo       []logdb.NodeInfo `json:"log_info,omitempty"` // nil with SkipLogInfo
+    LogInfo       []logdb.NodeInfo `json:"log_info,omitempty"` // nil with SkipLogInfo or a failed listing
 }
 
 type LogRange struct {

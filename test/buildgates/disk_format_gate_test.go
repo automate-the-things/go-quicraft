@@ -1898,12 +1898,32 @@ func pinnedLayoutFixtures(doc string) ([]string, error) {
 	rows := 0
 	for _, line := range strings.Split(section, "\n") {
 		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "|") {
+		if rows == 0 && !strings.HasPrefix(line, "|") {
+			// Prose before the table.
 			continue
 		}
+		if line == "" {
+			// The table ends at the first blank line; prose may follow.
+			break
+		}
+		// From its first line to the next blank line, every line of the table
+		// starts with a pipe: a row without one would otherwise be skipped,
+		// and its fixture never compared.
+		if !strings.HasPrefix(line, "|") {
+			return nil, fmt.Errorf("line %q of the %q table does not start with |", line, pinnedLayoutsHeading)
+		}
 		rows++
-		// Row 1 is the header and row 2 the delimiter row.
-		if rows <= 2 {
+		// Row 1 is the header and row 2 the delimiter row. A header without a
+		// leading pipe would make the delimiter row look like the header and
+		// the first data row like the delimiter; the check below refuses it.
+		if rows == 1 {
+			continue
+		}
+		if rows == 2 {
+			if strings.Trim(line, "|-: ") != "" {
+				return nil, fmt.Errorf("line %q of the %q table is not the delimiter row (is the header missing its leading |?)",
+					line, pinnedLayoutsHeading)
+			}
 			continue
 		}
 		cells := strings.Split(strings.TrimSuffix(line, "|"), "|")
@@ -1944,6 +1964,24 @@ func TestPinnedLayoutFixtures_RefusesUnpinnedRow(t *testing.T) {
 	}
 	if _, err := pinnedLayoutFixtures("# Doc\n"); err == nil {
 		t.Error("a document without the table parsed")
+	}
+	// Every line of the table starts with a pipe, and its second line is the
+	// delimiter row: otherwise a row is skipped, or a data row taken for the
+	// delimiter, and its fixture is never compared.
+	for name, doc := range map[string]string{
+		"row without the leading pipe": head + "b | `enc` | `dec` | `pkg/b/testdata/golden/b.bin` |\n",
+		"row without both outer pipes": head + "b | `enc` | `dec` | `pkg/b/testdata/golden/b.bin`\n",
+		"header without the leading pipe": pinnedLayoutsHeading + "\n\nLayout | Encoder | Decoder | Fixture |\n|---|---|---|---|\n" +
+			"| a | `enc` | `dec` | `pkg/a/testdata/golden/a.bin` |\n" +
+			"| b | `enc` | `dec` | `pkg/b/testdata/golden/b.bin` |\n",
+	} {
+		if got, err := pinnedLayoutFixtures(doc); err == nil {
+			t.Errorf("%s: parsed as %v, want an error", name, got)
+		}
+	}
+	got, err = pinnedLayoutFixtures(head + "\nProse after the table | with a pipe.\n")
+	if err != nil || !slices.Equal(got, []string{"pkg/a/testdata/golden/a.bin"}) {
+		t.Errorf("prose after a blank line: got %v, %v", got, err)
 	}
 }
 

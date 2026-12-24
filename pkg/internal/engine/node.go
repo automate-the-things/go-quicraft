@@ -112,8 +112,8 @@ const defaultReadIndexQueueSize = 4096
 // pipeline and the commitPending atomic flag. At any point in time,
 // exactly one worker tier owns the node's mutable state.
 //
-// The inboxQ queue is the exception: it is written by the transport
-// (any goroutine) and drained by the step worker. The queue's own locking
+// The inboxC channel is the exception: it is written by the transport
+// (any goroutine) and read by the step worker. The buffered channel
 // provides the synchronization boundary.
 //
 // The commitPending and lastApplied fields are cache-line padded to
@@ -550,7 +550,8 @@ func (n *Node) DrainProposals(buf []proto.Entry) []proto.Entry {
 
 // Deliver sends a WIRE-RECEIVED Raft message to this node's inbox for
 // processing by the step worker. Returns true if the message was accepted,
-// false if the inbox queue is at capacity. Dropped messages are safe because
+// false if the inbox queue is at capacity or the node has failed (markFailed
+// closes the inbox: nothing would ever step the message). Dropped messages are safe because
 // Raft handles retransmission via heartbeat/replicate cycles.
 //
 // The message is stamped OriginRemote. Local and wire messages share one
@@ -723,6 +724,14 @@ func (n *Node) IsFailed() bool {
 	return n.failed.Load()
 }
 
+// IsSealHeld reports whether the commit worker holds this shard on a log
+// write the sealed barrier refused. A held shard is frozen until the write is
+// retried after the unseal: it steps, ticks and campaigns nothing, so it leads
+// nothing and follows no leader while held.
+func (n *Node) IsSealHeld() bool {
+	return n.sealHeld.Load()
+}
+
 // failShard is the one latch-and-report path for a shard failure, in this
 // order:
 //
@@ -774,7 +783,7 @@ func failShard(node *Node, cb Callback, err error, failBatch func()) bool {
 					slog.Error("shard failure report panicked while a failed batch was panicking",
 						"shard", shardID,
 						"replica", replicaID,
-						"panic", p,
+						"panic", fmt.Sprint(p),
 					)
 				})
 				return
@@ -838,6 +847,15 @@ func (n *Node) markFailed() bool {
 	// queued proposal's fate final (ProposalTaken) before the failure is
 	// reported and the host fails what is pending.
 	n.proposalQ.Close()
+	// Nothing drains a failed node's inbox or read queue again, so release
+	// what they hold, and close the inbox so a peer's later messages are
+	// refused (Deliver reports false) rather than queued for nobody. The
+	// inbox is closed and emptied under one lock: a message accepted between
+	// a separate drain and close would stay held until the shard is
+	// unloaded. A read key released here is still answered: the host fails
+	// every request pending on the shard when failShard reports.
+	n.inboxQ.CloseAndDrop()
+	n.readIndexQ.Swap(nil)
 	n.abandonInstallVerdicts()
 	return true
 }
@@ -1046,8 +1064,9 @@ func (n *Node) SetCommittedIndex(idx uint64) {
 }
 
 // handleError reports an error for this shard. It invokes the event
-// listener if configured. This does not stop the shard; the circuit
-// breaker in the apply worker handles permanent failure escalation.
+// listener if configured. It does not stop the shard: failing one is the
+// permanent fail latch (markFailed), set once and never reset; there is no
+// circuit breaker that closes again.
 //
 // The listener is NOT run on the calling goroutine once the node is loaded into
 // an engine. handleError is reachable from the step worker (a GetUpdate error,

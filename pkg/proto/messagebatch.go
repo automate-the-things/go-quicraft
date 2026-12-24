@@ -17,8 +17,7 @@ package proto
 // MessageBatch is a batch of Raft messages for transport. One batch per
 // network frame. The wire format is:
 //
-//	[BinVer:8][DeploymentID:8][SourceEpoch:8][MaxBinVer:8]
-//	[SourceAddress:len+data][RequestsCount:4][requests...]
+//	[BinVer:8][DeploymentID:8][SourceEpoch:8][MaxBinVer:8][SourceAddress:len+data][RequestsCount:4][requests...]
 //
 // BinVer is the FIRST field so the receiver can check the wire version
 // against its WireWindow before parsing the rest of the batch. UnmarshalFrom validates the
@@ -109,7 +108,8 @@ func (mb *MessageBatch) MarshalTo(buf []byte) (int, error) {
 }
 
 // UnmarshalFrom reads the message batch from buf and returns bytes
-// consumed. Validates BinVer against DefaultWireWindow, request count against
+// consumed. Validates that BinVer is in this build's WireWindow (the current
+// or the previous WireVersion), request count against
 // MaxMessagesPerBatch, and cumulative size against MaxBatchSize.
 // Returns ErrUnsupportedVersion, ErrTooManyMessages,
 // ErrBatchSizeLimitExceeded, or ErrBufferTooSmall as appropriate.
@@ -162,11 +162,10 @@ func (mb *MessageBatch) UnmarshalFromWindow(buf []byte, w WireWindow) (int, erro
 		return 0, ErrTooManyMessages
 	}
 	// The count alone drives the allocation below, so it must also be
-	// consistent with what is left in the buffer: a 40-byte frame claiming
-	// 10000 requests would otherwise allocate ~3.1 MB before failing. The
-	// transport's receive-memory budget charges the frame length times
-	// MaxDecodeMemoryFactor (DecodeCharge), and that factor bounds the
-	// allocation only because of this check.
+	// consistent with what is left in the buffer: a 32-byte frame claiming
+	// 10000 requests would otherwise allocate ~2.8 MB before failing. The
+	// transport's receive-memory budget charges only the frame length, so
+	// this check is the only bound on that amplification.
 	if uint64(reqCount)*minMessageWireSize > uint64(len(buf)-offset) {
 		return 0, ErrBufferTooSmall
 	}

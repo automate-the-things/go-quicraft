@@ -22,11 +22,10 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
-// heartbeatBatchFixedPrefix is the fixed part of the pre-serialized
-// MessageBatch header for heartbeat frames: BinVer(8) + DeploymentID(8) +
-// SourceEpoch(8) + MaxBinVer(8) + SourceAddrLen(4), followed by SourceAddr(N).
-// The RequestsCount(4) is appended per-send since the number of messages
-// varies.
+// heartbeatBatchPrefixSize is the size of the pre-serialized MessageBatch
+// header for heartbeat frames: BinVer(8) + DeploymentID(8) + SourceAddrLen(4)
+// + SourceAddr(N). The RequestsCount(4) is appended per-send since the
+// number of messages varies.
 //
 // The full prefix size is computed at runtime from the local address length.
 const heartbeatBatchFixedPrefix = 8 + 8 + 8 + 8 + 4 // 36 bytes: BinVer+DeploymentID+SourceEpoch+MaxBinVer+AddrLen
@@ -37,13 +36,12 @@ const heartbeatBatchFixedPrefix = 8 + 8 + 8 + 8 + 4 // 36 bytes: BinVer+Deployme
 const heartbeatWriteDeadline = 2 * time.Second
 
 // initHeartbeatPrefix pre-serializes the MessageBatch header fields that
-// are identical for every heartbeat frame: DeploymentID, SourceEpoch,
-// MaxBinVer and SourceAddress, plus a default BinVer that each send
-// overwrites. Called once from Start() after the local address is known.
+// are identical for every heartbeat frame: BinVer, DeploymentID, and
+// SourceAddress. Called once from Start() after the local address is known.
 //
 // Wire layout of the prefix (must match proto.MessageBatch's fixed region):
 //
-//	[BinVer:8][DeploymentID:8][SourceEpoch:8][MaxBinVer:8][SourceAddrLen:4][SourceAddr:N]
+//	[BinVer:8][DeploymentID:8][SourceEpoch:8][SourceAddrLen:4][SourceAddr:N]
 func (t *QUICTransport) initHeartbeatPrefix() {
 	addr := t.localAddr()
 	prefixLen := heartbeatBatchFixedPrefix + len(addr)

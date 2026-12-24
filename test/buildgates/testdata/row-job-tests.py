@@ -97,9 +97,11 @@ def shape(text, job):
 
 
 def git(repo, *args):
-    subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True,
-                   env={**ENV, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
-                        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"})
+    """Runs git in repo under ENV, never the caller's environment, and
+    returns its standard output; a failed command raises."""
+    return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True,
+                          text=True, env={**ENV, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                                          "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}).stdout
 
 
 # GIT_FIXTURE_SETTINGS are gitFixtureSettings of git_fixture_test.go (#1202):
@@ -140,7 +142,7 @@ def repo(tmp):
         f.write("# ROADMAP\n\n## v1.2\n\n- Barrier rework (#88)\n")
     git(r, "add", "-A")
     git(r, "commit", "-qm", "base")
-    base = subprocess.run(["git", "-C", r, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    base = git(r, "rev-parse", "HEAD").strip()
     with open(os.path.join(r, "docs", "SPEC.md"), "a") as f:
         f.write("| New | #99 | open |\n")
     git(r, "commit", "-qam", "head adds row 99")

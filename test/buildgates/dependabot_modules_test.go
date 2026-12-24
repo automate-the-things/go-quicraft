@@ -15,6 +15,7 @@
 package buildgates
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -61,7 +62,11 @@ func goModuleDirsUnder(root string) ([]string, error) {
 				return filepath.SkipDir
 			}
 		}
-		if _, err := os.Stat(filepath.Join(p, "go.mod")); err == nil {
+		fi, err := os.Stat(filepath.Join(p, "go.mod"))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if err == nil && fi.Mode().IsRegular() {
 			rel, err := filepath.Rel(root, p)
 			if err != nil {
 				return err
@@ -116,6 +121,12 @@ func dependabotGomodDirs(text string) (dirs, problems []string) {
 			continue
 		}
 		for _, r := range raw {
+			if strings.TrimSpace(r) == "" {
+				problems = append(problems, fmt.Sprintf(
+					"gomod entry %d of %s has an empty directory; give it the module directory, \"/\" for the root",
+					i+1, dependabotFile))
+				continue
+			}
 			if strings.ContainsAny(r, "*?[{") {
 				problems = append(problems, fmt.Sprintf(
 					"gomod directory %q in %s is a pattern; list each module directory by path",
@@ -216,7 +227,9 @@ func makeDepsCheckModules(t *testing.T) []string {
 		"--eval", "print-deps-check-modules-for-test: ; @printf '%s\\n' $(DEPS_CHECK_MODULES)",
 		"print-deps-check-modules-for-test")
 	cmd.Dir = repoRoot
-	for _, kv := range os.Environ() {
+	// goTestPkgsEnv drops MAKEFLAGS and the other variables through which a
+	// parent make passes its command-line variables down.
+	for _, kv := range goTestPkgsEnv(false) {
 		if !strings.HasPrefix(kv, "DEPS_CHECK_MODULES=") {
 			cmd.Env = append(cmd.Env, kv)
 		}
@@ -230,6 +243,25 @@ func makeDepsCheckModules(t *testing.T) []string {
 
 func TestDepsCheckCoversEveryModule(t *testing.T) {
 	reportModuleProblems(t, moduleListProblems(treeModuleDirs(t), makeDepsCheckModules(t), depsCheckListName))
+}
+
+// TestDepsCheckModulesIgnoresParentMake proves that a DEPS_CHECK_MODULES given
+// on a parent make's command line, which reaches a child make through
+// MAKEFLAGS, does not replace the Makefile's own list. It uses t.Setenv, so it
+// does not run in parallel.
+func TestDepsCheckModulesIgnoresParentMake(t *testing.T) {
+	t.Setenv("MAKEFLAGS", "")
+	t.Setenv("DEPS_CHECK_MODULES", "")
+	own := makeDepsCheckModules(t)
+	if len(own) == 0 {
+		t.Fatal("the Makefile's DEPS_CHECK_MODULES is empty")
+	}
+	t.Setenv("MAKEFLAGS", "-- DEPS_CHECK_MODULES=only-this")
+	t.Setenv("DEPS_CHECK_MODULES", "from-the-environment")
+	got := makeDepsCheckModules(t)
+	if !slices.Equal(got, own) {
+		t.Fatalf("with a parent make's DEPS_CHECK_MODULES the list is %q, want the Makefile's own %q", got, own)
+	}
 }
 
 func writeTreeFiles(t *testing.T, root string, files []string) {
@@ -247,23 +279,45 @@ func writeTreeFiles(t *testing.T, root string, files []string) {
 
 func TestDependabotModulesWalk(t *testing.T) {
 	cases := []struct {
-		name  string
-		files []string
-		want  []string
+		name    string
+		files   []string
+		want    []string
+		setup   func(t *testing.T, root string)
+		wantErr bool
 	}{
-		{"empty", nil, nil},
-		{"root only", []string{"go.mod"}, []string{"."}},
+		{"empty", nil, nil, nil, false},
+		{"root only", []string{"go.mod"}, []string{"."}, nil, false},
 		{"nested and tools", []string{"go.mod", "a/go.mod", "a/b/go.mod", "tools/x/go.mod"},
-			[]string{".", "a", "a/b", "tools/x"}},
+			[]string{".", "a", "a/b", "tools/x"}, nil, false},
 		{"skipped dirs", []string{"go.mod", "testdata/m/go.mod", "p/testdata/go.mod",
 			"vendor/v/go.mod", "node_modules/n/go.mod", ".hidden/go.mod", "_old/go.mod"},
-			[]string{"."}},
+			[]string{"."}, nil, false},
+		// A directory named go.mod is not a module.
+		{"go.mod directory", []string{"go.mod", "a/go.mod/x"}, []string{"."}, nil, false},
+		// A go.mod that cannot be read is an error, not a missing module.
+		{"go.mod symlink loop", []string{"go.mod"}, nil, func(t *testing.T, root string) {
+			if err := os.MkdirAll(filepath.Join(root, "b"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("go.mod", filepath.Join(root, "b", "go.mod")); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			writeTreeFiles(t, root, tc.files)
+			if tc.setup != nil {
+				tc.setup(t, root)
+			}
 			got, err := goModuleDirsUnder(root)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("got %v and no error, want an error", got)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -294,6 +348,12 @@ func TestDependabotModulesParse(t *testing.T) {
 		{"pattern", "updates:\n  - package-ecosystem: gomod\n    directories: [\"/test/*\"]\n",
 			nil, []string{"is a pattern"}},
 		{"does not parse", "updates: [\n", nil, []string{"does not parse"}},
+		{"empty directory", "updates:\n  - package-ecosystem: gomod\n    directory: \"\"\n",
+			nil, []string{"has an empty directory"}},
+		{"blank directory", "updates:\n  - package-ecosystem: gomod\n    directory: \"   \"\n",
+			nil, []string{"has an empty directory"}},
+		{"empty directories item", "updates:\n  - package-ecosystem: gomod\n    directories: [\"/a\", \"\"]\n",
+			[]string{"a"}, []string{"has an empty directory"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

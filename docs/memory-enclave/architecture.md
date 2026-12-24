@@ -258,8 +258,7 @@ short would only leave encryption refused.
 
 `enclave.NewSealed` and `enclave.NewMemory` wipe their argument on every
 return path, failures included. The one exception is a read-only slice, which
-both refuse and leave as it was: `NewSealed` with `ErrSealSourceReadOnly`,
-`NewMemory` with `ErrSourceReadOnly`. A caller that hands over key bytes then holds no
+`NewSealed` refuses with `ErrSealSourceReadOnly`. A caller that hands over key bytes then holds no
 second copy it has to remember to clear, which is the most common way a key
 leaks. `seal.NewCredentials` inherits this: the passphrase a caller supplies is
 gone from the caller's slice by the time the constructor returns.
