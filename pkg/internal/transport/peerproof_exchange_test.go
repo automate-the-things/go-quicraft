@@ -403,8 +403,16 @@ func TestPeerProof_TimedOutRefused(t *testing.T) {
 			return nil
 		},
 	}
+	// The dialer outlives the acceptor's bound: a dialer that timed out at
+	// the same moment could close with the proof-refused code first, and the
+	// acceptor would then rightly report the peer's refusal.
+	dial := func(_ context.Context, conn *quic.Conn) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return verifyPeerOutbound(ctx, conn, d, DefaultWireWindow())
+	}
 	start := time.Now()
-	_, aErr := runExchange(t, 300*time.Millisecond, hooked(d, true), hooked(stuck, false))
+	_, aErr := runExchange(t, 300*time.Millisecond, dial, hooked(stuck, false))
 	wantReason(t, "acceptor", aErr, PeerVerificationTimedOut)
 	if took := time.Since(start); took > 10*time.Second {
 		t.Fatalf("the exchange took %v, past its bound", took)
