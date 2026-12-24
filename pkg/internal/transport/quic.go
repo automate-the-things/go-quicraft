@@ -2164,8 +2164,9 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 const maxHeartbeatsPerWrite = 16
 
 // sendHeartbeatsFrom writes first and up to min(limit, maxHeartbeatsPerWrite)-1
-// more heartbeats waiting in sq.hbCh as one batch, then clears the batch, and
-// returns the number of heartbeats it wrote. Only sq's worker calls it.
+// more heartbeats waiting in sq.hbCh as one batch, then clears the batch. It
+// returns the number of heartbeats it took, first included, whether or not the
+// write succeeded. Only sq's worker calls it.
 func (t *QUICTransport) sendHeartbeatsFrom(target string, sq *sendQueue, first proto.Message, limit int) int {
 	limit = min(limit, maxHeartbeatsPerWrite)
 	hb := sq.hbBatch[:0]
@@ -2188,17 +2189,17 @@ drain:
 
 // sendHeartbeatsBetweenFrames writes every heartbeat waiting in sq.hbCh when
 // it is called, in groups of at most maxHeartbeatsPerWrite, between two data
-// frames of the batch sq's worker is writing: a
-// heartbeat then waits for at most the data frame being written, not for the
-// whole batch. A nil sq (a batch no worker took, or a heartbeat batch) does
-// nothing. The data frames keep their order, and each keeps its own netfault
+// frames of the batch sq's worker is writing: a heartbeat then waits for at
+// most the data frame being written, not for the whole batch. A nil sq (a
+// batch no worker took, or a heartbeat batch) does nothing. The data frames keep their order, and each keeps its own netfault
 // identities: the heartbeats take theirs from sq in a flight of their own.
 func (t *QUICTransport) sendHeartbeatsBetweenFrames(target string, sq *sendQueue) {
 	if sq == nil {
 		return
 	}
 	// The count is read once: heartbeats queued while these are written wait
-	// for the next frame, so a fast producer cannot hold the data frames back.
+	// for the next frame, so a fast producer cannot hold back the data frames
+	// left in this batch.
 	for n := len(sq.hbCh); n > 0; {
 		select {
 		case m := <-sq.hbCh:

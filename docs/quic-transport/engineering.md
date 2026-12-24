@@ -603,9 +603,11 @@ Key properties:
 - **Heartbeats between data frames.** The one worker per peer writes both data
   and heartbeats. After each data frame of a batch it writes every heartbeat
   waiting in `hbCh` when it looks (in writes of at most 16), so a heartbeat
-  waits for at most the data frame being written; heartbeats queued meanwhile
-  wait for the next frame, so a fast producer cannot hold the data back. Data order is unchanged, and each frame keeps
-  its own netfault identities.
+  waits for at most the data frame being written. Heartbeats queued while those
+  are written wait for the next frame, so a fast producer cannot hold back the
+  data frames left in that batch. Before a batch starts, waiting heartbeats
+  still go first. Data order is unchanged, and each frame keeps its own
+  netfault identities.
 - **Write deadline.** `sendWriteDeadline` is 2 s, kept short so a peer restart is
   detected quickly instead of stalling replication. `heartbeatWriteDeadline` is
   the same 2 s. One frame is one `Write` under that deadline, so the link must

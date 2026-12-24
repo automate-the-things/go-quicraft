@@ -21,12 +21,18 @@ type sentRecorder struct {
 	mu        sync.Mutex
 	types     []uint64
 	latencies atomic.Int64
+	// onHeartbeat, when set before the first send, runs after each heartbeat
+	// is counted, on the goroutine that wrote it.
+	onHeartbeat func()
 }
 
 func (r *sentRecorder) IncMessagesSent(_, _, msgType uint64) {
 	r.mu.Lock()
 	r.types = append(r.types, msgType)
 	r.mu.Unlock()
+	if msgType == proto.Heartbeat && r.onHeartbeat != nil {
+		r.onHeartbeat()
+	}
 }
 
 func (r *sentRecorder) ObserveSendLatency(time.Duration) { r.latencies.Add(1) }
@@ -175,8 +181,18 @@ func TestSendWorker_ClearsBatchAfterSend(t *testing.T) {
 // TestSendWorker_AllWaitingHeartbeatsBetweenDataFrames holds the first of
 // three data frames of one batch in its write and queues more heartbeats than
 // one heartbeat write takes: every one of them must be written before the
-// second data frame.
+// second data frame. Heartbeats queued while those are written must wait until
+// after the second data frame.
 func TestSendWorker_AllWaitingHeartbeatsBetweenDataFrames(t *testing.T) {
+	t.Run("none queued meanwhile", func(t *testing.T) { testHeartbeatsBetweenDataFrames(t, 0) })
+	t.Run("one queued per heartbeat written", func(t *testing.T) { testHeartbeatsBetweenDataFrames(t, 40) })
+}
+
+// testHeartbeatsBetweenDataFrames queues 40 heartbeats during the first data
+// frame's write, and one more after each heartbeat written until it has queued
+// late of them. late is at most 40, so that all of them are queued before the
+// second data frame.
+func testHeartbeatsBetweenDataFrames(t *testing.T, late int) {
 	const heartbeats = 40
 	rec := &sentRecorder{}
 	h2 := newTestHandler()
@@ -185,6 +201,14 @@ func TestSendWorker_AllWaitingHeartbeatsBetweenDataFrames(t *testing.T) {
 	stop := stopOnce(t, cleanup)
 	target := t2.Addr().String()
 	q, start, done := startIdleWorker(t1, target)
+	heartbeat := proto.Message{Type: proto.Heartbeat, ShardID: 1, From: 1, To: 2, Term: 1}
+	queued := 0 // only the send worker touches it
+	rec.onHeartbeat = func() {
+		if queued < late {
+			queued++
+			q.hbCh <- heartbeat // never full: at most 40 wait in its 64 slots
+		}
+	}
 
 	entered := make(chan struct{})
 	unblock := make(chan struct{})
@@ -211,20 +235,24 @@ func TestSendWorker_AllWaitingHeartbeatsBetweenDataFrames(t *testing.T) {
 		t.Fatal("the first data frame's write never started")
 	}
 	for range heartbeats {
-		q.hbCh <- proto.Message{Type: proto.Heartbeat, ShardID: 1, From: 1, To: 2, Term: 1}
+		q.hbCh <- heartbeat
 	}
 	close(unblock)
 
-	waitForMessageCount(t, h2, 3+heartbeats, 60*time.Second)
+	waitForMessageCount(t, h2, 3+heartbeats+late, 60*time.Second)
 	stop()
 	waitForChan(t, done, 10*time.Second, "the send worker did not return after Stop")
 	want := []uint64{proto.Replicate}
 	for range heartbeats {
 		want = append(want, proto.Heartbeat)
 	}
-	want = append(want, proto.Replicate, proto.Replicate)
+	want = append(want, proto.Replicate)
+	for range late {
+		want = append(want, proto.Heartbeat)
+	}
+	want = append(want, proto.Replicate)
 	if got := rec.sent(); !slices.Equal(got, want) {
-		t.Fatalf("messages sent in order %v, want %v: every waiting heartbeat must follow the data frame being written", got, want)
+		t.Fatalf("messages sent in order %v, want %v: the heartbeats waiting when a data frame ends follow it, later ones the next frame", got, want)
 	}
 }
 
