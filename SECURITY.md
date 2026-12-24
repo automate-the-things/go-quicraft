@@ -90,7 +90,8 @@ read the linked material before reporting:
 - **A host declared `WithoutEncryption()`, or one whose barrier is plaintext
   (`seal.NoneStrategy`), provides no at-rest confidentiality or integrity on
   the paths that declaration or barrier covers.** Snapshot artifacts in
-  particular have no integrity check there. A shard with an encrypting
+  particular have no tamper check there: the length and xxhash64 they carry
+  find accidental damage, not a deliberate change. A shard with an encrypting
   `WithShardBarriers` barrier of its own keeps its snapshots encrypted; under
   `WithoutEncryption` that needs a log store supplied through `WithLogDB`,
   since `NewHost` refuses per-shard barriers over the default write-ahead log
