@@ -185,9 +185,9 @@ type harness struct {
 	wg    sync.WaitGroup
 	puts  atomic.Int64 // acknowledged writes
 	reads atomic.Int64 // answered linearizable reads of acknowledged writes
-	// down counts the writes and reads called while a replica is down
-	// that were answered before its restart.
-	down   downWindow
+	// down is the open window that counts the clients' writes and reads
+	// during an outage or a recovery, nil when none is open.
+	down   atomic.Pointer[downWindow]
 	failMu sync.Mutex
 	// clientErr is the first violation or harness error a client goroutine
 	// saw; the main goroutine fails the test with it.
@@ -339,48 +339,75 @@ func (h *harness) waitAcks(before int64, what string) {
 	}
 }
 
-// downWindow counts the client operations called after a kill that were
-// answered before the restart. open starts a window and close ends it; an
-// operation counts only when begin and done see the same open window, so
-// one called before the kill, or answered after the restart, does not.
+// downWindow is one outage's count of the client operations called and
+// answered while it is open. Every window is its own object, and its counts
+// are reachable only through it: an operation that ends after its window
+// closed cannot add to a later one.
 type downWindow struct {
-	gen           atomic.Uint64 // odd while a window is open
-	writes, reads atomic.Int64
+	mu            sync.Mutex
+	closed        bool
+	writes, reads int64
+	firstWrite    time.Time // when the first write was counted
 }
 
-// open starts a window with both counts at zero; the previous one must be
-// closed.
-func (d *downWindow) open() {
-	d.writes.Store(0)
-	d.reads.Store(0)
-	d.gen.Add(1)
+// openDown makes a new window the current one and returns it; the previous
+// one must be closed.
+func (h *harness) openDown() *downWindow {
+	d := &downWindow{}
+	h.down.Store(d)
+	return d
 }
 
-func (d *downWindow) close() { d.gen.Add(1) }
+// closeDown closes the current window; none is open afterwards.
+func (h *harness) closeDown() {
+	if d := h.down.Swap(nil); d != nil {
+		d.mu.Lock()
+		d.closed = true
+		d.mu.Unlock()
+	}
+}
 
-// begin is called before an operation is sent; done, once it was answered,
-// with begin's token.
-func (d *downWindow) begin() uint64 { return d.gen.Load() }
+// beginDown is called before an operation is sent and returns the window it
+// belongs to, nil when none is open; done is called on that window once the
+// operation was answered.
+func (h *harness) beginDown() *downWindow { return h.down.Load() }
 
-func (d *downWindow) done(tok uint64, write bool) {
-	if tok%2 == 0 || d.gen.Load() != tok {
+// done counts an answered operation, unless it was called with no window
+// open (d is nil) or its window has closed since.
+func (d *downWindow) done(write bool) {
+	if d == nil {
 		return
 	}
-	if write {
-		d.writes.Add(1)
-	} else {
-		d.reads.Add(1)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch {
+	case d.closed:
+	case write:
+		if d.writes == 0 {
+			d.firstWrite = time.Now()
+		}
+		d.writes++
+	default:
+		d.reads++
 	}
 }
 
-// hold waits until at least minDown has passed since start and the open
-// window has counted a write and, with needReads, a read; it returns the
+// counts returns the writes and reads counted so far and the time of the
+// first write, zero when there is none.
+func (d *downWindow) counts() (writes, reads int64, firstWrite time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.writes, d.reads, d.firstWrite
+}
+
+// hold waits until at least minDown has passed since start and the window
+// has counted a write and, with needReads, a read; it returns the
 // counts. Past limit from start it returns them with an error. check runs
 // on every poll.
 func (d *downWindow) hold(start time.Time, minDown, limit time.Duration, needReads bool, check func()) (int64, int64, error) {
 	for {
 		check()
-		w, r := d.writes.Load(), d.reads.Load()
+		w, r, _ := d.counts()
 		if time.Since(start) >= minDown && w > 0 && (r > 0 || !needReads) {
 			return w, r, nil
 		}
@@ -396,12 +423,12 @@ func (d *downWindow) hold(start time.Time, minDown, limit time.Duration, needRea
 // called before the window opened, or answered after it closed, does not
 // count; a window with a write and a read answered passes.
 func TestClusterproof_CheckerDownLoad(t *testing.T) {
-	var d downWindow
-	early := d.begin()
-	d.open()
-	blocked := d.begin() // a write that is never answered while down
-	d.done(early, true)
-	d.done(d.begin(), false)
+	h := &harness{t: t}
+	early := h.beginDown()
+	d := h.openDown()
+	blocked := h.beginDown() // a write that is never answered while down
+	early.done(true)
+	h.beginDown().done(false)
 	w, r, err := d.hold(time.Now(), 0, 100*time.Millisecond, true, func() {})
 	if err == nil || !strings.Contains(err.Error(), "called after the kill were answered before the restart") {
 		t.Fatalf("hold with writes blocked = (%d, %d, %v), want the down-load failure", w, r, err)
@@ -409,19 +436,19 @@ func TestClusterproof_CheckerDownLoad(t *testing.T) {
 	if w != 0 || r != 1 {
 		t.Fatalf("hold counted %d writes and %d reads, want 0 and 1", w, r)
 	}
-	d.close()
-	d.done(blocked, true)
-	if n := d.writes.Load(); n != 0 {
+	h.closeDown()
+	blocked.done(true)
+	if n, _, _ := d.counts(); n != 0 {
 		t.Fatalf("a write answered after the restart counted: %d", n)
 	}
 
-	d.open()
-	d.done(d.begin(), true)
-	d.done(d.begin(), false)
+	d = h.openDown()
+	h.beginDown().done(true)
+	h.beginDown().done(false)
 	if w, r, err := d.hold(time.Now(), 0, time.Second, true, func() {}); err != nil || w != 1 || r != 1 {
 		t.Fatalf("hold with a write and a read answered = (%d, %d, %v), want (1, 1, nil)", w, r, err)
 	}
-	d.close()
+	h.closeDown()
 }
 
 func (h *harness) url(r *replica, path string, q url.Values) string {
@@ -604,15 +631,15 @@ func (h *harness) writer(w int) {
 				return
 			}
 			h.puts.Add(1)
-			tok := h.down.begin()
+			win := h.beginDown()
 			if h.put(r, k, v) != nil {
 				time.Sleep(20 * time.Millisecond)
 			} else {
-				h.down.done(tok, true)
+				win.done(true)
 			}
 			continue
 		}
-		tok := h.down.begin()
+		win := h.beginDown()
 		if err := h.put(r, k, v); err != nil {
 			time.Sleep(20 * time.Millisecond)
 			continue
@@ -621,7 +648,7 @@ func (h *harness) writer(w int) {
 			h.clientFail(fmt.Errorf("ack log: %w", err))
 			return
 		}
-		h.down.done(tok, true)
+		win.done(true)
 		h.puts.Add(1)
 	}
 }
@@ -639,7 +666,7 @@ func (h *harness) reader(n int) {
 			continue
 		}
 		r := h.reps[rng.IntN(replicas)]
-		tok := h.down.begin()
+		win := h.beginDown()
 		got, found, err := h.get(r, k)
 		if err != nil {
 			time.Sleep(20 * time.Millisecond)
@@ -650,7 +677,7 @@ func (h *harness) reader(n int) {
 				k, r.id+1, got, found, want))
 			return
 		}
-		h.down.done(tok, false)
+		win.done(false)
 		h.reads.Add(1)
 	}
 }
@@ -967,9 +994,9 @@ func TestClusterproof_SIGKILL(t *testing.T) {
 		// write and (with readers on) a read called after the kill were
 		// answered by the other two: proof the cluster served while it
 		// was down.
-		h.down.open()
-		writes, reads, err := h.down.hold(time.Now(), down, serveWait, *flagReaders > 0, h.checkClients)
-		h.down.close()
+		win := h.openDown()
+		writes, reads, err := win.hold(time.Now(), down, serveWait, *flagReaders > 0, h.checkClients)
+		h.closeDown()
 		if err != nil {
 			h.fatalf("cycle %d: replica %d down: %v", c, victim.id+1, err)
 		}
