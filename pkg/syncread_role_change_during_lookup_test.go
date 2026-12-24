@@ -193,11 +193,11 @@ func (f *roleChangeFixture) newRedirectedReadHost(t *testing.T) *Host {
 	}
 	waitForLeader(t, x, observerShard)
 	own := testLoadNode(x, observerShard)
-	hook := func() { x.nodes.Store(uint64(observerShard), f.ns) }
+	hook := func() { x.nodes.Store(observerShard, f.ns) }
 	syncReadLookupHook.Store(&hook)
 	t.Cleanup(func() {
 		syncReadLookupHook.Store(nil)
-		x.nodes.Store(uint64(observerShard), own)
+		x.nodes.Store(observerShard, own)
 	})
 	return x
 }
