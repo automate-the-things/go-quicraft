@@ -436,7 +436,9 @@ const (
 // gateHook which gate the writer passed.
 //
 // Its poisoned refusal is the BARE ErrDBPoisoned sentinel, and it is the only
-// place in this package that returns the sentinel unjoined. Every write calls
+// place in this package where a write returns the sentinel unjoined (Open,
+// which is no write, fails with it in a *DBOpenError when its purge of retired
+// replicas stopped the store: openAndRecover). Every write calls
 // a gate before it writes a byte, so a bare ErrDBPoisoned from any write means
 // the write was refused and nothing of it reached a segment. A failure after a
 // byte was written (a failed fdatasync in SaveState's sync phase or a
@@ -1041,9 +1043,9 @@ func Open(dir string, opts ...Option) (*DB, error) {
 // the directory lock from here: every path out of it either returns the
 // store or releases the lock.
 func (db *DB) openAndRecover(dir string, o dbOptions, releaseLock func()) (*DB, error) {
-	// An open that does not return, because a collector called below
-	// panicked or ended its goroutine, closes the shards it opened and
-	// releases the lock, so the directory can be opened again. Every
+	// An open that does not return, because a collector or a file system
+	// call below panicked or ended its goroutine, closes the shards it
+	// opened and releases the lock, so the directory can be opened again. Every
 	// return below sets finished, and each failure path cleans up itself.
 	finished := false
 	defer func() {
@@ -4027,10 +4029,10 @@ func (db *DB) SaveState(updates []logdb.Update) error {
 		}
 	}()
 	// The batch's byte count and fsync latencies (each shard's sync, and the
-	// sync and close of a segment a write rotated out) are observed only here, after the
-	// batch is committed or rolled back and before the locks are released:
-	// a collector that panics or exits its goroutine then leaves no shard
-	// half rotated and no batch half applied.
+	// sync and close of a segment a write rotated out) are observed only
+	// here, after the batch is committed or rolled back and before the locks
+	// are released: a collector that panics or exits its goroutine then
+	// leaves no shard half rotated and no batch half applied.
 	defer func() {
 		for idx := 0; idx < DefaultShardCount; idx++ {
 			if touched[idx] {
