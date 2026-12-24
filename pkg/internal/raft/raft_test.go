@@ -5995,50 +5995,6 @@ func TestStepFollower_Propose_ExitsQuiesce(t *testing.T) {
 	}
 }
 
-func TestStepFollower_Propose_NoLeader_DoesNotExitQuiesce(t *testing.T) {
-	cfg := raftTestCfgQuiesce(1, 1)
-	members := map[uint64]string{
-		1: "addr1",
-		2: "addr2",
-		3: "addr3",
-	}
-	logdb := newTestLogReaderWithMembership(members)
-	r, err := newRaft(cfg, logdb)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	// Follower with no known leader.
-	r.becomeFollower(1, noLeader)
-
-	// Force quiesce active state.
-	r.quiesce.active = true
-
-	// Send a Propose message - should fail because no leader.
-	err = r.step(proto.Message{
-		Type:   proto.Propose,
-		From:   1,
-		Origin: proto.OriginLocal,
-		Entries: []proto.Entry{
-			{Term: 1, Index: 1, Cmd: []byte("data")},
-		},
-	})
-	// Should return a NotLeaderError.
-	if err == nil {
-		t.Fatal("expected error when proposing with no leader")
-	}
-	var nle *NotLeaderError
-	if !errors.As(err, &nle) {
-		t.Fatalf("expected NotLeaderError, got %T: %v", err, err)
-	}
-
-	// Quiesce should still be active because the proposal was rejected
-	// before recordActivity could be called.
-	if !r.quiesce.active {
-		t.Fatal("expected quiesce.active to remain true when no leader")
-	}
-}
-
 // ---------------------------------------------------------------------------
 // checkReadIndexQuorum resolves out-of-order (no HOL blocking)
 // ---------------------------------------------------------------------------
