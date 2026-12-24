@@ -418,6 +418,49 @@ func TestPeerProof_AcceptLoopNotBlocked(t *testing.T) {
 	}
 }
 
+// verifyUntilClosedVerifier proves like sharedKeyVerifier and blocks in Verify
+// until its exchange ends, which for the acceptor is the connection's close.
+type verifyUntilClosedVerifier struct {
+	*sharedKeyVerifier
+	entered atomic.Bool
+}
+
+func (v *verifyUntilClosedVerifier) Verify(ctx context.Context, _ []*x509.Certificate, _, _ []byte) error {
+	v.entered.Store(true)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestPeerProof_DialerRefusalDuringAcceptorHookIsRefusedByPeer: the dialer
+// gives up on the exchange and closes with the proof-refused code while the
+// acceptor is still inside its Verify hook. The acceptor's hook then returns
+// the ended ctx, not the close, and the refusal must still be reported as
+// refused by the peer, read from the cause of the connection's context, and
+// not as timed out.
+func TestPeerProof_DialerRefusalDuringAcceptorHookIsRefusedByPeer(t *testing.T) {
+	mtls := testMTLSConfig(t)
+	key := newSharedKeyVerifier(t, nil).key
+	hook := &verifyUntilClosedVerifier{sharedKeyVerifier: newSharedKeyVerifier(t, key)}
+	acceptor := newPeerNode(t, mtls, hook, func(c *Config) { c.DialTimeout = 4 * peerProofTestDeadline })
+	dialer := newPeerNode(t, mtls, newSharedKeyVerifier(t, key), func(c *Config) { c.DialTimeout = time.Second })
+
+	if _, err := dialer.tr.getConnection(acceptor.addr(), ""); err == nil {
+		t.Fatal("the dial succeeded while the acceptor's Verify hook never returned")
+	}
+	if !hook.entered.Load() {
+		t.Fatal("the acceptor never entered its Verify hook: the dial failed for another reason")
+	}
+	waitPeerRefusals(t, acceptor, "acceptor whose hook the dialer's refusal interrupted")
+	var pve *PeerVerificationError
+	if errs := acceptor.refusals(); !errors.As(errs[0], &pve) || !pve.Inbound {
+		t.Fatalf("acceptor refusal = %v, want an inbound *PeerVerificationError", errs[0])
+	}
+	if pve.Reason != PeerVerificationRefusedByPeer {
+		t.Fatalf("acceptor refusal reason = %v, want %v: the dialer's proof-refused "+
+			"close is reported as the hook's ended ctx", pve.Reason, PeerVerificationRefusedByPeer)
+	}
+}
+
 // TestPeerProof_WithoutHookNothingSent: a transport without a hook writes, as
 // the first bytes of its first stream, an ordinary message frame, as it did
 // before this row: no proof frame, nothing new.
