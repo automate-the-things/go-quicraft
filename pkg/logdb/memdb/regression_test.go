@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"errors"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -520,6 +521,10 @@ func TestRemoveNodeDataWaitsForAnInFlightBatch(t *testing.T) {
 	db := New()
 	b := db.getOrCreateNode(2, 1)
 	b.mu.Lock()
+	// A failed check unlocks B on its way out, so the batch goroutine ends.
+	var unlockOnce sync.Once
+	unlockB := func() { unlockOnce.Do(b.mu.Unlock) }
+	defer unlockB()
 
 	saved := make(chan error, 1)
 	go func() {
@@ -534,19 +539,17 @@ func TestRemoveNodeDataWaitsForAnInFlightBatch(t *testing.T) {
 	waitForRemovalLock(t, "RemoveNodeData waits for the removal lock", db.removalWriterQueued)
 	select {
 	case err := <-saved:
-		b.mu.Unlock()
 		t.Fatalf("SaveState completed (%v) while B's lock was held: the batch never reached B", err)
 	case err := <-removed:
-		b.mu.Unlock()
 		t.Fatalf("RemoveNodeData completed (%v) while a batch naming its node was in flight", err)
 	default:
 	}
-	b.mu.Unlock()
+	unlockB()
 
-	if err := <-saved; err != nil {
+	if err := recvErrWithin(t, saved, "SaveState after B was unlocked"); err != nil {
 		t.Fatalf("SaveState: %v", err)
 	}
-	if err := <-removed; err != nil {
+	if err := recvErrWithin(t, removed, "RemoveNodeData after the batch ended"); err != nil {
 		t.Fatalf("RemoveNodeData: %v", err)
 	}
 	if st, _, err := db.ReadState(1, 1); err != nil || st.Term != 3 {
@@ -569,6 +572,10 @@ func TestCloseWaitsForAnInFlightBatch(t *testing.T) {
 	db := New()
 	b := db.getOrCreateNode(2, 1)
 	b.mu.Lock()
+	// A failed check unlocks B on its way out, so the batch goroutine ends.
+	var unlockOnce sync.Once
+	unlockB := func() { unlockOnce.Do(b.mu.Unlock) }
+	defer unlockB()
 
 	saved := make(chan error, 1)
 	go func() {
@@ -583,19 +590,17 @@ func TestCloseWaitsForAnInFlightBatch(t *testing.T) {
 	waitForRemovalLock(t, "Close waits for the removal lock", db.removalWriterQueued)
 	select {
 	case err := <-saved:
-		b.mu.Unlock()
 		t.Fatalf("SaveState completed (%v) while B's lock was held: the batch never reached B", err)
 	case err := <-closed:
-		b.mu.Unlock()
 		t.Fatalf("Close completed (%v) while a batch was in flight", err)
 	default:
 	}
-	b.mu.Unlock()
+	unlockB()
 
-	if err := <-saved; err != nil {
+	if err := recvErrWithin(t, saved, "SaveState after B was unlocked"); err != nil {
 		t.Fatalf("SaveState: %v", err)
 	}
-	if err := <-closed; err != nil {
+	if err := recvErrWithin(t, closed, "Close after the batch ended"); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if err := db.SaveState([]logdb.Update{{ShardID: 3, ReplicaID: 1, State: logdb.State{Term: 1}}}); !errors.Is(err, logdb.ErrClosed) {
@@ -606,6 +611,19 @@ func TestCloseWaitsForAnInFlightBatch(t *testing.T) {
 	db.mu.RUnlock()
 	if n != 0 {
 		t.Fatalf("Close left %d nodes in the map: a write in flight across it repopulated the released data", n)
+	}
+}
+
+// recvErrWithin receives from c, failing the test if what has not returned
+// within ten seconds.
+func recvErrWithin(t *testing.T, c <-chan error, what string) error {
+	t.Helper()
+	select {
+	case err := <-c:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s did not return within 10s", what)
+		return nil
 	}
 }
 

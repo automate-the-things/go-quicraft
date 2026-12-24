@@ -234,9 +234,10 @@ make perf-compare-all                                         # terminal report 
 make perf-compare SYSTEMS="quicraft etcd"
 ```
 
-`PERF_SYSTEMS` takes names separated by spaces for `perf-run` and by commas for
-`perf-generate`. `perf-all` and `perf-remote` pass one value to both, so give
-them a single system or leave it empty for all of them.
+`PERF_SYSTEMS` takes names separated by spaces, for every target:
+`PERF_SYSTEMS="quicraft dragonboat"`. `perf-generate` and `run-remote.sh` join
+them with commas for `--systems`, so `perf-all` and `perf-remote` take several
+systems too. Leave it unset for all of them.
 
 `PERF_PROFILE` has no default, because a throughput number without its machine
 cannot be interpreted. `make perf-remote` stages the tree on the target, runs

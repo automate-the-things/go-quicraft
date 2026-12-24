@@ -13,9 +13,18 @@ set -euo pipefail
 root=$(git rev-parse --show-toplevel)
 gate="$root/scripts/check-wire-version.sh"
 golden=pkg/proto/testdata/wire_layout.golden
-# The v1.0.0-rc.1 golden: recorded before the derivation line existed.
-baseline_commit=eea5ebb8
-baseline=$(git -C "$root" show "$baseline_commit:$golden")
+# The v1.0.0-rc.1 golden, recorded before the derivation line existed. It is a
+# copy, so the cases also run in a shallow checkout, which has no such commit.
+baseline=$(
+	cat <<'GOLDEN'
+# Raft wire layout fingerprint: every type reachable from MessageBatch and
+# SnapshotChunk, by reflection. Regenerate with
+#   go test ./pkg/proto/ -run TestWireLayoutGolden -update
+# and, from v1.0.0-rc.1 on, bump WireVersion in the same release when it moves.
+version 1
+sha256 fbdf0062f194b1a5a23a19f06cf316c4193fcaacd5313f31d175ea347662b899
+GOLDEN
+)
 current=$(cat "$root/$golden")
 
 work=$(mktemp -d)
@@ -72,6 +81,115 @@ run_case "later encoding change with a version bump passes" 0 \
 	"$baseline" "$(golden_with 2 encoded-fixtures "$later_sha")"
 run_case "unknown derivation change without a version bump fails" 1 \
 	"$current" "$(golden_with 1 other-derivation "$later_sha")"
+
+# The transport fixtures. A side is described by words key=value: wire= and
+# proof= are the declarations of WireVersion in frame.go and PeerProofVersion
+# in peerproof.go (the right-hand side, spaces as _), frame=, snap= and pp=
+# the bytes of frame.bin, snapshot-header.bin and peer_proof_frame.bin as
+# comma-separated hex. A key left out leaves its file out.
+tdir=pkg/internal/transport
+# write_side <repo> <spec>
+write_side() {
+	local repo=$1 word key val
+	rm -rf "${repo:?}/$tdir"
+	mkdir -p "$repo/$tdir/testdata/golden"
+	for word in $2; do
+		key=${word%%=*}
+		val=${word#*=}
+		case $key in
+		wire) printf 'package transport\n\nconst (\n\t// WireVersion is the frame version.\n\tWireVersion byte = %s\n\tPreviousWireVersion byte = WireVersion\n)\n' "${val//_/ }" >"$repo/$tdir/frame.go" ;;
+		proof) printf 'package transport\n\nconst (\n\tPeerProofVersion byte = %s\n)\n' "${val//_/ }" >"$repo/$tdir/peerproof.go" ;;
+		frame) printf "$(printf '\\x%s' ${val//,/ })" >"$repo/$tdir/testdata/golden/frame.bin" ;;
+		snap) printf "$(printf '\\x%s' ${val//,/ })" >"$repo/$tdir/testdata/golden/snapshot-header.bin" ;;
+		pp) printf "$(printf '\\x%s' ${val//,/ })" >"$repo/$tdir/testdata/golden/peer_proof_frame.bin" ;;
+		*) echo "write_side: unknown key $key" >&2; exit 2 ;;
+		esac
+	done
+}
+
+# run_fixture_case <name> <want-exit> <golden: same|absent-at-tag> <want-text>
+#   <tag-side> <head-side>
+# want-text, when not empty, is an extended regular expression the gate's
+# output must match.
+run_fixture_case() {
+	local name=$1 want=$2 mode=$3 text=$4 tagside=$5 headside=$6
+	local repo="$work/fx-$(printf '%s' "$name" | tr -c 'a-zA-Z0-9' '-')"
+	mkdir -p "$repo/pkg/proto/testdata/golden"
+	git -C "$repo" init -q
+	git -C "$repo" config user.name test
+	git -C "$repo" config user.email test@example.invalid
+	git -C "$repo" config commit.gpgsign false
+	git -C "$repo" config tag.gpgsign false
+	printf 'fixture\n' >"$repo/pkg/proto/testdata/golden/f.bin"
+	if [ "$mode" = same ]; then printf '%s\n' "$current" >"$repo/$golden"; fi
+	write_side "$repo" "$tagside"
+	git -C "$repo" add -A
+	git -C "$repo" commit -q -m tag
+	git -C "$repo" tag v0.0.0-test
+	printf '%s\n' "$current" >"$repo/$golden"
+	write_side "$repo" "$headside"
+	git -C "$repo" add -A
+	git -C "$repo" commit -q --allow-empty -m head
+	local got=0
+	(cd "$repo" && bash "$gate" v0.0.0-test) >"$repo.log" 2>&1 || got=$?
+	if [ "$got" -ne "$want" ]; then
+		echo "FAIL: $name: exit $got, want $want" >&2
+		tail -n 5 "$repo.log" >&2
+		fails=$((fails + 1))
+	elif [ -n "$text" ] && ! grep -q -E -e "$text" "$repo.log"; then
+		echo "FAIL: $name: output does not match /$text/" >&2
+		tail -n 5 "$repo.log" >&2
+		fails=$((fails + 1))
+	else
+		echo "ok: $name"
+	fi
+}
+
+fr=51,43,01,01,00,00,00,01,aa
+fr2=51,43,01,01,00,00,00,01,ab
+fr_v2=51,43,02,01,00,00,00,01,aa
+sh=01,02,03
+pp=51,43,01,04,00,00,00,02,01,bb
+pp_v2=51,43,02,04,00,00,00,02,01,bb
+pp_body=51,43,01,04,00,00,00,02,01,bc
+pp_both=51,43,02,04,00,00,00,02,01,bc
+v1="wire=0x01 proof=0x01"
+base="$v1 frame=$fr snap=$sh pp=$pp"
+
+run_fixture_case "transport fixtures unchanged pass" 0 same 'frame.bin unchanged' \
+	"$base" "$base"
+run_fixture_case "frame changed without a bump fails while the golden is unchanged" 1 same \
+	'frame\.bin: changed, but WireVersion in pkg/internal/transport/frame\.go is not higher \(v0\.0\.0-test: 1, HEAD: 1\)' \
+	"$base" "$v1 frame=$fr2 snap=$sh pp=$pp"
+run_fixture_case "frame changed without a bump fails while the golden is absent at the tag" 1 absent-at-tag \
+	'frame\.bin: changed' "$base" "$v1 frame=$fr2 snap=$sh pp=$pp"
+run_fixture_case "snapshot header changed without a bump fails" 1 same 'snapshot-header\.bin: changed' \
+	"$base" "$v1 frame=$fr snap=01,02,04 pp=$pp"
+run_fixture_case "frame changed with a bump passes" 0 same 'frame\.bin changed since v0\.0\.0-test with a version bump' \
+	"$base" "wire=2 proof=0x01 frame=$fr_v2 snap=$sh pp=$pp_v2"
+run_fixture_case "a fixture absent at the tag passes as new" 0 same \
+	'peer_proof_frame\.bin has no fixture at v0\.0\.0-test; its layout is new' \
+	"wire=0x01 frame=$fr snap=$sh" "$base"
+run_fixture_case "a fixture removed at HEAD fails" 1 same 'snapshot-header\.bin: present at v0\.0\.0-test, removed at HEAD' \
+	"$base" "$v1 frame=$fr pp=$pp"
+run_fixture_case "proof frame changed only in the frame-version byte with a frame bump passes" 0 same \
+	'peer_proof_frame\.bin changed since v0\.0\.0-test with a version bump' \
+	"$base" "wire=0x02 proof=0x01 frame=$fr_v2 snap=$sh pp=$pp_v2"
+run_fixture_case "proof frame changed only in the frame-version byte without a bump fails" 1 same \
+	'peer_proof_frame\.bin: changed, but WireVersion' "$base" "$v1 frame=$fr snap=$sh pp=$pp_v2"
+run_fixture_case "proof frame changed elsewhere with only a frame bump fails" 1 same \
+	'peer_proof_frame\.bin: changed, but PeerProofVersion in pkg/internal/transport/peerproof\.go is not higher \(v0\.0\.0-test: 1, HEAD: 1\)' \
+	"$base" "wire=0x02 proof=0x01 frame=$fr_v2 snap=$sh pp=$pp_both"
+run_fixture_case "proof frame changed elsewhere with a proof bump passes" 0 same \
+	'peer_proof_frame\.bin changed since v0\.0\.0-test with a version bump' \
+	"$base" "wire=0x01 proof=2 frame=$fr snap=$sh pp=$pp_body"
+run_fixture_case "a version not readable as an integer literal fails a changed fixture" 1 same \
+	'frame\.bin: WireVersion in pkg/internal/transport/frame\.go is not an integer literal on both sides \(v0\.0\.0-test: 1, HEAD: unreadable\)' \
+	"$base" "wire=1_+_1 proof=0x01 frame=$fr_v2 snap=$sh pp=$pp"
+run_fixture_case "a version not readable leaves an unchanged fixture passing" 0 same '' \
+	"$base" "wire=1_+_1 proof=0x01 frame=$fr snap=$sh pp=$pp"
+run_fixture_case "a fixture absent on both sides is no failure" 0 same '' \
+	"$v1" "$v1"
 
 if [ "$fails" -ne 0 ]; then
 	echo "check-wire-version-tests: $fails case(s) failed" >&2

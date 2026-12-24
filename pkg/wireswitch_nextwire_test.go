@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -325,21 +326,7 @@ func (c *nextWireCluster) rollingUpgrade() {
 		// the window exercise the guard that refuses it early.
 		c.leadOn(i)
 		c.propose(fmt.Sprintf("mixed-%d", i))
-		// Kept: the absence of a switch in this window is the behaviour under test.
-		// Give an upgraded leader time to see every advertisement and, if it
-		// wrongly would, propose: a switch while a replica runs the old build
-		// would cut it off.
-		time.Sleep(3 * wireSwitchRetryInterval)
-		if l := c.leader(); l < 0 || l > i {
-			t.Fatalf("after upgrading %d of 3, leadership left the upgraded replicas during the window (leader %d)",
-				i+1, l+1)
-		}
-		for j, n := range c.nodes {
-			if v := n.host.engine.GetNode(nextWireShard).Peer().WireVersion(); v != previous {
-				t.Fatalf("after upgrading %d of 3, replica %d committed WireVersion %d, want %d",
-					i+1, j+1, v, previous)
-			}
-		}
+		c.mixedWindows(i, previous)
 	}
 
 	c.upgrade(2)
@@ -357,6 +344,62 @@ func (c *nextWireCluster) rollingUpgrade() {
 	for i := range 3 {
 		c.propose(fmt.Sprintf("after-%d", i))
 	}
+}
+
+// nextWireMaxWindows bounds how many observation windows one mixed step of
+// rollingUpgrade runs before it gives up on an upgraded replica leading for
+// a whole one.
+const nextWireMaxWindows = 5
+
+// leaderTerm is the index of the replica that reports itself leader and the
+// term of the leadership it published, or -1 and 0.
+func (c *nextWireCluster) leaderTerm() (int, uint64) {
+	for i, n := range c.nodes {
+		if info, err := n.host.ShardInfo(nextWireShard); err == nil && info.IsLeader {
+			return i, info.Term
+		}
+	}
+	return -1, 0
+}
+
+// mixedWindows runs the observation window of the mixed step in which
+// replicas 0..i run the next build. A window counts only when one upgraded
+// replica led for all of it, the same leader in the same term at its start
+// and its end: only an upgraded leader can propose the switch, so only then
+// does the window exercise the guard that refuses it early. An election on
+// a slow machine can move leadership to an old replica; the window is then
+// repeated, with leadership moved back, up to nextWireMaxWindows times.
+// After every window, one that held or not, no replica may have committed a
+// WireVersion other than previous.
+func (c *nextWireCluster) mixedWindows(i int, previous uint64) {
+	t := c.t
+	t.Helper()
+	var seen []string
+	for w := range nextWireMaxWindows {
+		if w > 0 {
+			c.leadOn(i)
+		}
+		startLeader, startTerm := c.leaderTerm()
+		// Kept: the absence of a switch in this window is the behaviour under test.
+		// Give an upgraded leader time to see every advertisement and, if it
+		// wrongly would, propose: a switch while a replica runs the old build
+		// would cut it off.
+		time.Sleep(3 * wireSwitchRetryInterval)
+		endLeader, endTerm := c.leaderTerm()
+		for j, n := range c.nodes {
+			if v := n.host.engine.GetNode(nextWireShard).Peer().WireVersion(); v != previous {
+				t.Fatalf("after upgrading %d of 3, replica %d committed WireVersion %d, want %d (window %d)",
+					i+1, j+1, v, previous, w+1)
+			}
+		}
+		if startLeader >= 0 && startLeader <= i && endLeader == startLeader && endTerm == startTerm {
+			return
+		}
+		seen = append(seen, fmt.Sprintf("window %d: leader %d term %d at start, leader %d term %d at end",
+			w+1, startLeader+1, startTerm, endLeader+1, endTerm))
+	}
+	t.Fatalf("after upgrading %d of 3, no upgraded replica led for a whole window in %d windows (leader 0 = none): %s",
+		i+1, nextWireMaxWindows, strings.Join(seen, "; "))
 }
 
 // nextWireKeySM records every applied command as a key. Lookup takes the

@@ -246,6 +246,16 @@ func TestPause_WaitsForInFlightApply(t *testing.T) {
 	fa := appliers[follower]
 	f := c.replicas[follower]
 	var key uint64
+	// Registered after pauseCluster's cleanup, so it runs first: a failed
+	// check unblocks the apply and the engine stop does not wait on it.
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			fa.block.Store(false)
+			close(fa.release)
+		})
+	}
+	t.Cleanup(release)
 
 	fa.block.Store(true)
 	proposeOn(t, c, leader, 1, &key)
@@ -263,8 +273,7 @@ func TestPause_WaitsForInFlightApply(t *testing.T) {
 		t.Fatal("a pause whose ctx expired must leave the node paused")
 	}
 
-	fa.block.Store(false)
-	close(fa.release)
+	release()
 	if err := f.engine.PauseNode(pauseCtx(t, 10*time.Second), f.node); err != nil {
 		t.Fatalf("second PauseNode: %v", err)
 	}
