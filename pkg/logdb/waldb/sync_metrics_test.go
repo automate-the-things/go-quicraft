@@ -462,3 +462,48 @@ func TestClose_AbnormalCollector(t *testing.T) {
 		})
 	}
 }
+
+
+// TestOpen_AbnormalCollectorOnMergedState opens a log whose last state
+// record went back, so the open writes and syncs the merged state
+// (persistMergedStates), with a collector that panics or calls
+// runtime.Goexit on the open's first fsync sample. The open must not end
+// holding the directory lock or the shards: a second open in the same
+// process succeeds and replays the merged state.
+func TestOpen_AbnormalCollectorOnMergedState(t *testing.T) {
+	for _, exit := range []abnormalExit{exitPanic, exitGoexit} {
+		t.Run(exit.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			opts := []Option{WithBlockSize(1024), WithMaxFileSize(64 * 1024)}
+			db, err := Open(dir, opts...)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			writeRawStateRecord(t, db, 1, 1, logdb.State{Term: 5, Vote: 2, Commit: 4})
+			writeRawStateRecord(t, db, 1, 1, logdb.State{Term: 3, Vote: 1, Commit: 6})
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			sink := &trippingMetrics{exit: exit}
+			sink.arm(1)
+			runAbnormal(t, "Open", func() {
+				if got, err := Open(dir, append(opts, WithMetrics(sink))...); err == nil {
+					_ = got.Close()
+				}
+			})
+			if !sink.fired.Load() {
+				t.Fatal("the collector was never called during the open")
+			}
+			db2, err := Open(dir, opts...)
+			if err != nil {
+				t.Fatalf("Open after the collector ended an open abnormally: %v", err)
+			}
+			defer func() { _ = db2.Close() }()
+			want := logdb.State{Term: 5, Vote: 2, Commit: 6}
+			if got, err := db2.GetState(1, 1); err != nil || got != want {
+				t.Fatalf("GetState = %+v, %v; want %+v", got, err, want)
+			}
+		})
+	}
+}

@@ -701,12 +701,16 @@ func segmentNames(t *testing.T, dir string) map[string]bool {
 	return names
 }
 
-// TestOpen_PurgeRetiredFlushFailureLeavesNoSegment is the open of
+// TestOpen_PurgeRetiredFlushFailureKeepsSegmentNumber is the open of
 // TestOpen_PurgeRetiredFlushFailureFailsOpen: the open that fails because the
-// purge's directory flush failed leaves no segment file it created.
-func TestOpen_PurgeRetiredFlushFailureLeavesNoSegment(t *testing.T) {
+// purge's directory flush failed removes the empty segment it created in
+// every shard but the one whose unlinks the flush did not prove. There the
+// segment stays, so the next open writes above every unlinked segment, which
+// a crash could bring back.
+func TestOpen_PurgeRetiredFlushFailureKeepsSegmentNumber(t *testing.T) {
 	dir := t.TempDir()
-	shardDir := filepath.Join(dir, shardDirName(int(replacedShardID%DefaultShardCount)))
+	affected := shardDirName(int(replacedShardID % DefaultShardCount))
+	shardDir := filepath.Join(dir, affected)
 	rfs := &removeFailFS{FS: defaultFS()}
 	db := openReplacedDB(t, dir, WithFS(rfs))
 	mustSave(t, db, replicaA, taggedEntries(1, 3, 1, "a", 64))
@@ -736,9 +740,44 @@ func TestOpen_PurgeRetiredFlushFailureLeavesNoSegment(t *testing.T) {
 	if !errors.Is(err, ErrDBPoisoned) {
 		t.Fatalf("Open = %v, want ErrDBPoisoned", err)
 	}
-	for name := range segmentNames(t, dir) {
-		if !before[name] {
-			t.Errorf("the failed open left segment %s it created", name)
+	after := segmentNames(t, dir)
+	var unlinked []uint64
+	for name := range before {
+		if filepath.Dir(name) != affected || after[name] {
+			continue
+		}
+		id, _ := parseSegmentFilename(filepath.Base(name))
+		unlinked = append(unlinked, id)
+	}
+	if len(unlinked) == 0 {
+		t.Fatal("fixture: the failed open's purge unlinked no segment of the affected shard")
+	}
+	kept := 0
+	for name := range after {
+		if before[name] {
+			continue
+		}
+		if filepath.Dir(name) != affected {
+			t.Errorf("the failed open left segment %s it created in a shard whose unlinks were flushed", name)
+			continue
+		}
+		kept++
+	}
+	if kept != 1 {
+		t.Fatalf("the failed open left %d new segments in the shard whose flush failed, want 1: "+
+			"its number keeps the next open above the unlinked segments %v", kept, unlinked)
+	}
+
+	db = openReplacedDB(t, dir)
+	defer func() { _ = db.Close() }()
+	mustSave(t, db, replicaA+1, taggedEntries(1, 1, 1, "c", 64))
+	shard := db.getShard(replacedShardID)
+	shard.mu.Lock()
+	active := shard.activeSegmentID
+	shard.mu.Unlock()
+	for _, id := range unlinked {
+		if active <= id {
+			t.Errorf("the reopened store writes to segment %d, not above unlinked segment %d", active, id)
 		}
 	}
 }

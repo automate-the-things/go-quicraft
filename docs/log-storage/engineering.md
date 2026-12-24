@@ -1076,7 +1076,14 @@ Open(dir)
 `recover()` takes no locks: the shard is not reachable by any caller yet. After
 recovery, a shard that had segments gets a fresh active segment. If `Open` fails,
 each shard already opened unlinks the empty segment it created, so repeated
-failed opens during diagnosis do not pile up files.
+failed opens during diagnosis do not pile up files. The exception is a shard
+whose segment collection unlinked segments without a directory flush proving
+the unlinks: it keeps its new segment, whose number is the only record that
+the numbers below it were used. A crash can bring an unlinked segment back,
+and the next open must still write above it. An open that does not return,
+because a metrics collector panicked or ended its goroutine, closes its
+shards and releases the directory lock the same way; the samples the open
+queued reach the collector only after it has finished.
 
 ### Scanning a segment
 
