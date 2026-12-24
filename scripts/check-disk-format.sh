@@ -75,6 +75,7 @@ fixtures=(
 	pkg/logdb/waldb/testdata/golden/record-snapshot.bin
 	pkg/logdb/waldb/testdata/golden/record-bootstrap.bin
 	pkg/logdb/waldb/testdata/golden/record-compact.bin
+	pkg/logdb/waldb/testdata/golden/record-relocate.bin
 	pkg/logdb/waldb/testdata/golden/retired.bin
 	pkg/logdb/waldb/testdata/golden/floors.bin
 	pkg/logdb/waldb/testdata/golden/record-log-hold.bin
@@ -106,6 +107,7 @@ pkg/logdb/waldb/testdata/golden/record-snapshot.bin pkg/logdb/waldb/db.go payloa
 pkg/logdb/waldb/testdata/golden/record-snapshot.bin pkg/logdb/waldb/db.go membershipSectionVersion
 pkg/logdb/waldb/testdata/golden/record-bootstrap.bin pkg/logdb/waldb/db.go payloadTypeBootstrap
 pkg/logdb/waldb/testdata/golden/record-compact.bin pkg/logdb/waldb/db.go payloadTypeCompact
+pkg/logdb/waldb/testdata/golden/record-relocate.bin pkg/logdb/waldb/db.go payloadTypeRelocate
 pkg/logdb/waldb/testdata/golden/retired.bin pkg/logdb/waldb/retired.go retiredMagic
 pkg/logdb/waldb/testdata/golden/floors.bin pkg/logdb/waldb/compaction_floor.go floorsMagic
 pkg/logdb/waldb/testdata/golden/record-log-hold.bin pkg/logdb/waldb/db.go payloadTypeLogHold
