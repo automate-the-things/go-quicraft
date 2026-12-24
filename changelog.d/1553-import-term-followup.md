@@ -5,12 +5,10 @@
   `proto.MaxTerm - 2^20` (#1553). A replica that imports a snapshot keeps room
   to campaign many times before it reaches the bound raft refuses. The retry
   of a recorded import is refused the same way.
-- docs: a replica that holds an import made with an earlier build and not yet
-  started is not started again. Remove it from the shard's membership and add
-  it back as a new replica, with a new replica ID, on empty storage; when the
-  shard has lost its majority, follow the quorum-loss runbook (#1553). This
-  replaces the "on an empty directory" advice in the entry for the import term
-  change.
+- docs: a replica that holds an import made with an earlier build, started or
+  not, is started at the snapshot's term with its vote cleared, and the start
+  logs one warning naming the old and new term (#1553). This replaces the "on
+  an empty directory" advice in the entry for the import term change.
 - docs: a wipe-and-restore upgrade keeps every verified backup on storage that
   no node of the cluster mounts (another machine, or a disk taken off the
   node), and compares its SHA-256 digest with the one taken at verification

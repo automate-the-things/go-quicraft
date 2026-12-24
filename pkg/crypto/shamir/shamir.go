@@ -296,6 +296,11 @@ func interpolateSecret(xs []byte, ys [][]byte, secretLen int) []byte {
 // Every decoded buffer — including partially decoded or validation-rejected
 // shares — is wiped on every return path; the caller still owns (and must
 // wipe) the input buffers.
+//
+// A value is decoded with base64.StdEncoding, which skips '\r' and '\n', so a
+// value with a line break in it combines here. NewProtectedShare refuses the
+// same value (see isStandardBase64): a value bound for a ProtectedShare must
+// have its line breaks stripped first.
 func CombineBytes(values [][]byte, threshold int) ([]byte, error) {
 	if threshold < 2 {
 		return nil, &CombineError{Reason: fmt.Sprintf("threshold must be at least 2, got %d", threshold)}

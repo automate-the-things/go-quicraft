@@ -738,6 +738,23 @@ func isSealedLogWrite(err error) bool {
 	return waldb.IsCleanRefusal(err, ErrBarrierSealed)
 }
 
+// importRecordMayBeDurable reports whether a failed SaveSnapshot of an import
+// may still have left its record on disk: the store is poisoned (its fdatasync
+// failed, so neither the record nor a rollback is known durable), or the
+// write was not rolled back cleanly. The import's directory must then stay,
+// since the record may replay at the next open and name it.
+func importRecordMayBeDurable(err error) bool {
+	if errors.Is(err, waldb.ErrDBPoisoned) {
+		return true
+	}
+	var batchErr *waldb.BatchWriteError
+	if errors.As(err, &batchErr) {
+		return true
+	}
+	var walErr *waldb.WALWriteError
+	return errors.As(err, &walErr)
+}
+
 // unsealNotifier is the optional Barrier capability the engine's sealed-write
 // hold waits on; seal.Barrier implements it.
 type unsealNotifier interface {
@@ -10161,6 +10178,20 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 		Compression: header.Compression,
 	}
 	if saveErr := h.logdb.SaveSnapshot(shardID, replicaID, logdbSnap); saveErr != nil {
+		if importRecordMayBeDurable(saveErr) {
+			// The log store cannot say the record is absent: it may replay at
+			// the next open and name this directory, so the directory stays.
+			// A retry in this process is refused with
+			// *ImportSnapshotDirExistsError; after a restart it either
+			// completes the recorded import or is refused because the record
+			// did not survive.
+			published = false
+			h.logger.Warn("quicraft: import kept its snapshot directory: the log store "+
+				"failed while recording it and the record may be on disk; restart and "+
+				"repeat the import with the same artifact",
+				"shard", shardID, "replica", replicaID, "index", header.Index,
+				"dir", snapDir, "error", saveErr)
+		}
 		return saveErr
 	}
 	// Recorded: the directory is now the shard's snapshot and the rollback above
@@ -13122,21 +13153,16 @@ func (h *Host) RequestCompaction(shardID, replicaID uint64) error {
 // HasNodeInfo checks whether bootstrap information exists for the given
 // shard/replica pair in the LogDB. Returns false if the host is closed
 // or the node has never been bootstrapped on this host.
+//
+// It asks for the bootstrap record itself. A store lists a node it holds
+// anything for, so a replica with only a compaction floor, a snapshot or a
+// stored state is listed without ever having been bootstrapped here.
 func (h *Host) HasNodeInfo(shardID, replicaID uint64) bool {
-	if h.closed.Load() {
+	if h.closed.Load() || h.logdb == nil {
 		return false
 	}
-
-	nodes, err := h.logdb.ListNodeInfo()
-	if err != nil {
-		return false
-	}
-	for _, ni := range nodes {
-		if ni.ShardID == shardID && ni.ReplicaID == replicaID {
-			return true
-		}
-	}
-	return false
+	_, found, err := h.logdb.GetBootstrap(shardID, replicaID)
+	return err == nil && found
 }
 
 // LogReader returns a read-only view of the Raft log for the given
@@ -14197,8 +14223,14 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	if err != nil && !errors.Is(err, logdb.ErrNoSnapshot) {
 		return false, err
 	}
+	if err != nil {
+		// "No snapshot" is the answer, whatever metadata came with it: a
+		// stale index would make the entry-range recovery below delete
+		// entries no snapshot covers.
+		ss = logdb.Snapshot{}
+	}
 	var snapIndex uint64
-	if err == nil && ss.Index > 0 {
+	if ss.Index > 0 {
 		persisted = true
 		snapIndex = ss.Index
 		// Resolve the snapshot data file path and size so the raft
@@ -14259,26 +14291,14 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 		}
 	}
 
-	// Step 2: Restore hard state (term, vote, commit).
-	state, membership, err := h.logdb.ReadState(shardID, replicaID)
-	if err != nil && !errors.Is(err, logdb.ErrNoState) {
+	// Step 2: Restore hard state (term, vote, commit), at or above the
+	// recorded snapshot's term.
+	hasState, err := h.recoverHardState(lr, shardID, replicaID, ss)
+	if err != nil {
 		return false, err
 	}
-	if err == nil {
+	if hasState {
 		persisted = true
-		lr.SetState(proto.State{
-			Term:       state.Term,
-			Vote:       state.Vote,
-			Commit:     state.Commit,
-			VoteWindow: state.VoteWindow,
-		})
-		// If ReadState returned a membership (from the latest snapshot
-		// in waldb), apply it. This is the same membership that
-		// ApplySnapshot already set, but ReadState may return it even
-		// when there is no separate snapshot record.
-		if membership.ConfigChangeID > 0 || len(membership.Addresses) > 0 {
-			lr.SetMembership(logdbMembershipToProto(membership))
-		}
 	}
 
 	// Step 3: Restore the tracked entry range so LogReader knows which
@@ -14305,6 +14325,76 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	}
 
 	return persisted || held, nil
+}
+
+// recoverHardState restores the replica's hard state (term, vote, commit and
+// vote window) and the membership ReadState returns into lr, and reports
+// whether a hard state is stored. ss is the recorded snapshot, Index 0 when
+// there is none.
+//
+// The stored term is kept at or above ss.Term: when the hard state is missing
+// (term 0) or below it, recoverStartTermFloor stores the snapshot's term first.
+// A stored term at or above the snapshot's is not written, and a snapshot
+// recorded without a term (term 0) never triggers the write.
+func (h *Host) recoverHardState(lr *logdb.LogReader, shardID, replicaID uint64, ss logdb.Snapshot) (bool, error) {
+	state, membership, err := h.logdb.ReadState(shardID, replicaID)
+	if err != nil && !errors.Is(err, logdb.ErrNoState) {
+		return false, err
+	}
+	found := err == nil
+	if found {
+		lr.SetState(proto.State{
+			Term:       state.Term,
+			Vote:       state.Vote,
+			Commit:     state.Commit,
+			VoteWindow: state.VoteWindow,
+		})
+		// If ReadState returned a membership (from the latest snapshot
+		// in waldb), apply it. This is the same membership that
+		// ApplySnapshot already set, but ReadState may return it even
+		// when there is no separate snapshot record.
+		if membership.ConfigChangeID > 0 || len(membership.Addresses) > 0 {
+			lr.SetMembership(logdbMembershipToProto(membership))
+		}
+	}
+	if ss.Index > 0 && ss.Term > state.Term {
+		if floorErr := h.recoverStartTermFloor(lr, shardID, replicaID, state.Term, ss.Term); floorErr != nil {
+			return false, floorErr
+		}
+		found = true
+	}
+	return found, nil
+}
+
+// recoverStartTermFloor stores snapTerm, the recorded snapshot's term, in the
+// replica's hard state and gives lr the stored result. storedTerm is the term
+// the hard state held, 0 when there was none, and is below snapTerm.
+//
+// A replica's term is never below the term of anything in its log, and newRaft
+// takes the term from the hard state alone, so a replica whose snapshot was
+// recorded without its term reaching the hard state (an import on
+// 1.0.0-rc.2) would otherwise elect, and write entries, at terms below its
+// snapshot's. The write goes through importStoreSnapshotTerm: it raises the
+// term and clears the vote, keeping commit and vote window. A failed write
+// fails the start.
+func (h *Host) recoverStartTermFloor(lr *logdb.LogReader, shardID, replicaID, storedTerm, snapTerm uint64) error {
+	if err := h.importStoreSnapshotTerm(shardID, replicaID, snapTerm); err != nil {
+		return err
+	}
+	raised, _, err := h.logdb.ReadState(shardID, replicaID)
+	if err != nil {
+		return err
+	}
+	h.logger.Warn("stored term below the recorded snapshot's term; raising it",
+		"shard_id", shardID, "replica_id", replicaID,
+		"old_term", storedTerm, "new_term", raised.Term)
+	lr.SetState(proto.State{
+		Term:       raised.Term,
+		Vote:       raised.Vote,
+		Commit:     raised.Commit,
+		VoteWindow: raised.VoteWindow,
+	})
+	return nil
 }
 
 // logHeld reports whether the replica has a log hold. A LogDB that is no

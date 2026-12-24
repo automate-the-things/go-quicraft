@@ -87,7 +87,25 @@ type hostMessageHandler struct {
 	// entry and released at exit; the duplicate takes the same early-return
 	// path as the LogDB dedup.
 	inflightSnapshotRecv sync.Map
+
+	// recoveryRetryAttempts and recoveryRetryBackoff bound how long
+	// requestRecoveryWithRetry tries to queue a recovery itself before it
+	// leaves it to the engine's re-drive. Zero takes the defaults; tests
+	// shorten them.
+	recoveryRetryAttempts int
+	recoveryRetryBackoff  time.Duration
 }
+
+// recoveryDeferrer is the engine's DeferSnapshotRecovery, which
+// requestRecoveryWithRetry uses when the engine behind the handler has it.
+type recoveryDeferrer interface {
+	DeferSnapshotRecovery(node *engine.Node) bool
+}
+
+const (
+	defaultRecoveryRetryAttempts = 100
+	defaultRecoveryRetryBackoff  = 50 * time.Millisecond
+)
 
 // snapshotRecvKey identifies one in-flight snapshot receive by target
 // replica and snapshot index.
@@ -119,9 +137,10 @@ const (
 // (SnapshotStatus, or a re-delivered InstallSnapshot) to the shard inbox,
 // retrying briefly when the inbox is transiently full. Unlike regular raft
 // traffic, these messages have no protocol-level retransmission: dropping a
-// status leaves the leader's remote paused in snapshot state with no ack
-// countdown armed, and dropping an install leaves the follower's raft log
-// behind a snapshot it already persisted.
+// status leaves the leader's remote paused in snapshot state until the
+// follower acknowledges or the snapshotTransferTicks backstop runs out, and
+// dropping an install leaves the follower's raft log behind a snapshot it
+// already persisted.
 //
 // Callers run on goroutines of their own, never on an engine worker, so the
 // bounded sleep is safe. They are the goroutines SendSnapshot starts, which
@@ -1252,9 +1271,9 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 	// same index would otherwise both O_TRUNC and interleave writes into the
 	// same snapshot.dat, and the loser's !committed cleanup would RemoveAll a
 	// directory the winner may already have recorded in LogDB. The duplicate
-	// takes the same early-return path as the dedup: drop it and rely on the
-	// leader's ack-timeout re-send, which lands after the winner finishes and
-	// is then answered from LogDB by the dedup branch.
+	// takes the same early-return path as the dedup: drop it. The winner's
+	// receive answers the leader; a leader that sends this snapshot again
+	// before it is acknowledged is answered from LogDB by the dedup branch.
 	recvKey := snapshotRecvKey{shardID: shardID, replicaID: replicaID, index: snapshotIndex}
 	if _, inflight := h.inflightSnapshotRecv.LoadOrStore(recvKey, struct{}{}); inflight {
 		slog.Debug("concurrent receive of same snapshot in flight, dropping duplicate",
@@ -1355,12 +1374,12 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 				)
 			}
 			// Re-arm state-machine recovery when the persisted snapshot
-			// is ahead of the applied state. This makes the leader's
-			// ack-timeout re-send self-healing for the case where the
-			// original delivery persisted and installed the snapshot but
-			// recovery could not be queued: without this, the dedup path
-			// would swallow every retransmission and the state machine
-			// would stay behind the snapshot forever.
+			// is ahead of the applied state, for a delivery of a snapshot
+			// already recorded whose recovery could not be queued: without
+			// this, the dedup path would swallow the delivery and the state
+			// machine would stay behind the snapshot. While a save holds the
+			// slot past the retry budget the recovery is left owed on the
+			// engine's re-drive, as on a first delivery.
 			if existing.Index > node.LastApplied() {
 				if err := h.requestRecoveryWithRetry(shardID, replicaID, node); err != nil {
 					return err
@@ -2033,8 +2052,9 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 			// the first..last span, correctly reports ErrLogGapDetected, and
 			// recoverLogReader turns that into a StartShard failure — so the replica
 			// is permanently unstartable after the next restart. There is no
-			// self-heal (SnapshotEntries has no default, so this replica never
-			// compacts on its own) and no repair path (RequestCompaction on an
+			// self-heal for a shard configured with SnapshotsDisabled, which
+			// never compacts on its own (SnapshotEntries otherwise has a
+			// default), and no repair path (RequestCompaction on an
 			// unloaded shard only runs segment GC). This is reachable through
 			// entirely normal operation: leader compacts, follower lags, follower
 			// catches up, follower restarts.
@@ -2044,14 +2064,11 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 			// in between leaves the pre-existing shape (recoverable by the next
 			// successful receive or a local snapshot), whereas removing first would
 			// discard entries with no snapshot recorded to cover them.
-			// NON-FATAL, and the placement is the reason: this runs inside the block
-			// that precedes committed = true, so returning an error here would send
-			// the deferred rollback through RemoveAll on the very directory the
-			// SaveSnapshot one line above already durably recorded. That destroys a
-			// committed snapshot: the shard then cannot start (its LogDB record points
-			// at a deleted directory) and every leader re-send is refused by the dedup
-			// branch — a permanent wedge, the exact failure this floor advance exists
-			// to prevent.
+			// NON-FATAL. This runs after committed is set, so an error returned
+			// here would not remove the directory, but it would report as failed a
+			// transfer whose snapshot is durably recorded and whose install raft
+			// has adopted, and skip the recovery below that the adoption makes
+			// owed.
 			//
 			// Failing to advance the floor is recoverable and self-healing: the
 			// snapshot is durably recorded, so the hole left below it is precisely the
@@ -2073,8 +2090,8 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 		//
 		// The receive path creates one directory per InstallSnapshot and, until
 		// this call, reclaimed none of them: saveSnapshot was the only caller of
-		// the GC, and a shard with SnapshotEntries == 0 — a supported setting with
-		// no default, so the out-of-the-box state — never runs saveSnapshot at all.
+		// the GC, and a shard with SnapshotsDisabled never runs an automatic
+		// saveSnapshot at all.
 		// A follower that repeatedly fell behind the leader's compaction floor
 		// therefore accumulated one full state-machine image per catch-up forever,
 		// and every retained directory folds into the host-wide DEK purge floor, so
@@ -2101,10 +2118,11 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 	// be best-effort: raft now treats every entry at or below the snapshot
 	// index as applied, so if recovery is never queued the state machine
 	// silently misses the snapshot contents and diverges from its peers.
-	// A concurrent auto-save briefly holds the snapshotting slot, so retry
-	// until the slot frees; if the retry budget is exhausted, report the
-	// transfer failed so the leader re-sends and the dedup branch above
-	// re-arms recovery from the persisted snapshot.
+	// A concurrent save holds the snapshotting slot, an automatic one until
+	// its stream ends, so retry until the slot frees. The leader does not send
+	// an acknowledged snapshot again, so when the retry budget ends the
+	// recovery is left owed on the engine's re-drive rather than reported as a
+	// failed transfer (see requestRecoveryWithRetry).
 	//
 	// On the node that ADOPTED the install, not whichever node holds the shard
 	// now: after a StopShard/StartShard in between, the new node's raft never
@@ -2131,13 +2149,18 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 // raft-installed snapshot, retrying while a concurrent snapshot save
 // holds the node's snapshotting slot or the snapshot pool is briefly
 // full. Recovery is mandatory once InstallSnapshot has been delivered
-// (see HandleSnapshot); a request that cannot be queued within the retry
-// budget is a snapshot receive failure, not a warning.
+// (see HandleSnapshot). When the budget ends with the slot still held, the
+// recovery is left owed on the engine's re-drive (Engine.DeferSnapshotRecovery)
+// and the receive succeeds; only a recovery the engine cannot take over (the
+// node has stopped, or holds no adopted snapshot) fails the receive.
 func (h *hostMessageHandler) requestRecoveryWithRetry(shardID, replicaID uint64, engNode *engine.Node) error {
-	const (
-		attempts = 100
-		backoff  = 50 * time.Millisecond
-	)
+	attempts, backoff := h.recoveryRetryAttempts, h.recoveryRetryBackoff
+	if attempts <= 0 {
+		attempts = defaultRecoveryRetryAttempts
+	}
+	if backoff <= 0 {
+		backoff = defaultRecoveryRetryBackoff
+	}
 	for i := 0; i < attempts; i++ {
 		if engNode.TryStartSnapshot() {
 			err := h.engine.RequestSnapshotRecovery(shardID, replicaID, engNode)
@@ -2154,6 +2177,18 @@ func (h *hostMessageHandler) requestRecoveryWithRetry(shardID, replicaID uint64,
 			)
 		}
 		time.Sleep(backoff)
+	}
+	// A save still holds the slot: an automatic one holds it until its stream
+	// ends, which can outlast any fixed budget. Raft has acknowledged the
+	// install, so the leader will not send this snapshot again; the recovery
+	// stays owed on the engine's re-drive, which the step worker runs once
+	// the slot is free.
+	if d, ok := h.engine.(recoveryDeferrer); ok && d.DeferSnapshotRecovery(engNode) {
+		slog.Info("snapshot recovery waits for the running snapshot save",
+			"shard", shardID,
+			"replica", replicaID,
+		)
+		return nil
 	}
 	return &SnapshotReceiveError{
 		ShardID:   shardID,

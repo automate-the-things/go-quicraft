@@ -942,7 +942,7 @@ does not hold, or for an identity the artifact's tombstones hold, is refused.
 | `*ImportLayoutUnknownError` | Layout not discoverable and none supplied |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` disagrees with the recorded `DataDir` |
 | `*ImportSnapshotOutOfDateError` | The artifact's index does not advance the recorded snapshot. Repeating an import that recorded its snapshot and then failed is not refused: with the same artifact and options it finishes the earlier one |
-| `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create |
+| `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create. An import that failed with `waldb.ErrDBPoisoned` keeps its directory, because its record may be on disk: restart the process and repeat the import with the same artifact. It completes if the record survived; refused with this error after the restart, the record did not survive and the directory can be removed |
 | `*ImportMembershipInvalidError` | `WithImportMembership` or `WithImportMemberIdentities` broke a rule, or a member lacks a required identity |
 | `*ImportMembershipUnsafeError` | `WithImportMembership` names a replica other than the importing one, or this replica's log goes past the snapshot. Nothing is written |
 | `*ImportWireVersionError` | The artifact's membership commits a wire version outside this host's `WireWindow`. Matches `proto.ErrUnsupportedVersion`. Nothing is written |
@@ -2856,7 +2856,7 @@ System events:
 | `OnNodeDeleted` | `EventShardInfo` | a replica's data was removed |
 | `OnNodeHostShuttingDown` | none | host shutdown started |
 | `OnConnectionEstablished` | `ConnectionInfo` | a QUIC connection to a peer was established |
-| `OnConnectionFailed` | `ConnectionInfo` | a QUIC connection to a peer failed to establish or was lost |
+| `OnConnectionFailed` | `ConnectionInfo` | every failed dial to a peer; for an established connection, only when the periodic connection sweep finds it closed, so a loss that a send notices first is followed by a re-dial without this event |
 | `OnPeerVerificationFailed` | `ConnectionInfo` | the peer-verification hook (`WithPeerVerifier`) refused a peer, inbound or outbound; `Err` is a `*PeerVerificationError` |
 | `OnSnapshotSendStarted` | `SnapshotInfo` | a snapshot transfer started |
 | `OnSnapshotSent` | `SnapshotInfo` | a snapshot transfer was sent |

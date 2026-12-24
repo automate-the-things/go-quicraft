@@ -15,10 +15,17 @@
 package buildgates
 
 import (
+	"fmt"
 	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -48,14 +55,30 @@ var consensusSuites = []consensusSuite{
 	{name: "make ci-netfault", markers: []string{"make ci-netfault"}, oneLine: true},
 	{name: "make ci-fault-linearizability", markers: []string{"make ci-fault-linearizability"}, oneLine: true},
 	fuzzSuite,
+	clusterproofSuite,
 }
 
 // fuzzSuite is the mutation fuzzing of the SPEC row consensus-fault-evidence:
-// the consensus packages' fuzz targets, each for FUZZ_TIME of wall clock,
-// through the Makefile's fuzz-pkg targets.
+// every fuzz target of the consensus packages, each run alone for FUZZ_TIME
+// of wall clock (make fuzz-list, then make fuzz-one per target), so a target
+// that stops does not skip the rest of its package.
 var fuzzSuite = consensusSuite{
 	name:    "mutation fuzzing of the consensus packages",
-	markers: []string{"make", "fuzz-raft", "fuzz-session", "fuzz-engine", "FUZZ_TIME="},
+	markers: append([]string{"make", "fuzz-list", "fuzz-one", "FUZZ_TIME="}, nightlyFuzzPackages...),
+}
+
+// nightlyFuzzPackages are the consensus packages the nightly fuzzes.
+var nightlyFuzzPackages = []string{"./pkg/internal/raft", "./pkg/internal/session", "./pkg/internal/engine"}
+
+// nightlyFuzzMakeTargets are the Makefile targets that fuzz the consensus
+// packages (fuzz-all runs them); the nightly fuzzes the same packages.
+var nightlyFuzzMakeTargets = []string{"fuzz-raft", "fuzz-session", "fuzz-engine"}
+
+// clusterproofSuite is the SIGKILL-restart harness on a cycle count and a
+// seed of its own (docs/clusterproof-harness), CLUSTERPROOF_TIMEOUT long.
+var clusterproofSuite = consensusSuite{
+	name:    "the clusterproof harness",
+	markers: []string{"make test-clusterproof", "-clusterproof.cycles=", "-clusterproof.seed=", "CLUSTERPROOF_TIMEOUT="},
 }
 
 // replaySuite is the suite whose seeds are replayed one at a time.
@@ -66,10 +89,11 @@ var replaySuite = consensusSuites[1]
 var faultLinearizabilitySuite = consensusSuites[3]
 
 // crashSeedMarkers are what the fault-linearizability script's one line
-// holds when it reports the running case's seed after the run failed with
-// no case recorded: a test binary that times out or crashes prints no
-// "--- FAIL:" line for the case it was running.
-var crashSeedMarkers = []string{`"$rc"`, `-z "$failed"`, `seed_of[$cur]`}
+// holds when it reports the running case's seed after the run failed: a test
+// binary that times out or crashes prints no "--- FAIL:" line for the case
+// it was running, so that case is the one that started and never ended,
+// whether or not earlier cases failed.
+var crashSeedMarkers = []string{`"$rc"`, `ended[$cur]`, `seed_of[$cur]`}
 
 // seedsJob comments a failed night's seeds and their replay commands on the
 // open failure issue, after failure-issue has opened or updated it.
@@ -77,9 +101,13 @@ const seedsJob = "failure-seeds"
 
 // seededJobs are the jobs whose failing seeds reach the failure issue, each
 // through its job output "seeds".
-var seededJobs = []string{"cluster-sim", "fault-linearizability"}
+var seededJobs = []string{"cluster-sim", "fault-linearizability", nightlyClusterproofJob}
+
+// nightlyClusterproofJob runs clusterproofSuite.
+const nightlyClusterproofJob = "clusterproof"
 
 type nightlyStep struct {
+	ID   string            `yaml:"id"`
 	Name string            `yaml:"name"`
 	Uses string            `yaml:"uses"`
 	Run  string            `yaml:"run"`
@@ -101,6 +129,7 @@ type nightlyJob struct {
 
 type nightlyWorkflow struct {
 	On          yaml.Node             `yaml:"on"`
+	Env         map[string]string     `yaml:"env"`
 	Permissions map[string]string     `yaml:"permissions"`
 	Jobs        map[string]nightlyJob `yaml:"jobs"`
 }
@@ -611,5 +640,641 @@ func replaceInRuns(wf *nightlyWorkflow, old, new string) {
 			j.Steps[i].Run = strings.ReplaceAll(j.Steps[i].Run, old, new)
 		}
 		wf.Jobs[name] = j
+	}
+}
+
+// The lengths of docs/plans/1466.md ("A nightly of its own"): 50 clusterproof
+// cycles and 60 minutes of mutation fuzzing every night.
+const (
+	nightlyClusterproofCycles = 50
+	nightlyFuzzBudget         = 60 * time.Minute
+	// A job's timeout-minutes must leave this much over its budget: the
+	// fuzz job one checkout, setup and build per target, the clusterproof
+	// job its build and the report of its seed before the job is cut.
+	nightlyFuzzHeadroom         = 20 * time.Minute
+	nightlyClusterproofHeadroom = 10 * time.Minute
+	// The least CLUSTERPROOF_TIMEOUT: one slow wait may last two minutes,
+	// so 50 cycles get well over their five.
+	nightlyClusterproofMinTimeout = 1200 * time.Second
+)
+
+var (
+	cyclesArg          = regexp.MustCompile(`-clusterproof\.cycles=(\d+)`)
+	seedArg            = regexp.MustCompile(`-clusterproof\.seed=(\S+)`)
+	nightlyFuzzPkgCall = regexp.MustCompile(`\$\(call fuzz-pkg,\./([^)]+)\)`)
+	fuzzFuncDecl       = regexp.MustCompile(`(?m)^func Fuzz\w*\(`)
+	// shellRef is a value that is one shell variable: $NAME or ${NAME}.
+	shellRef = regexp.MustCompile(`^\$\{?(\w+)\}?$`)
+)
+
+// fuzzedPackages returns the packages nightlyFuzzMakeTargets fuzz, each from
+// its Makefile recipe's $(call fuzz-pkg,./<pkg>).
+func fuzzedPackages(t *testing.T) []string {
+	t.Helper()
+	makefile := readRepoFile(t, filepath.Join(repoRoot, "Makefile"))
+	var pkgs []string
+	for _, m := range nightlyFuzzMakeTargets {
+		found := false
+		for _, l := range makeRecipe(t, makefile, m) {
+			if sm := nightlyFuzzPkgCall.FindStringSubmatch(l); sm != nil {
+				pkgs = append(pkgs, sm[1])
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("Makefile target %s calls no fuzz-pkg", m)
+		}
+	}
+	return pkgs
+}
+
+// countFuzzTargets counts the func Fuzz targets in the test files of the
+// packages, which fuzz-pkg runs one after another for FUZZ_TIME each.
+func countFuzzTargets(t *testing.T, pkgs []string) int {
+	t.Helper()
+	n := 0
+	for _, p := range pkgs {
+		files, err := filepath.Glob(filepath.Join(repoRoot, p, "*_test.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range files {
+			b, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n += len(fuzzFuncDecl.FindAll(b, -1))
+		}
+	}
+	return n
+}
+
+// envOf returns a step's environment over its job's over the workflow's.
+func envOf(wf *nightlyWorkflow, j nightlyJob, st nightlyStep) map[string]string {
+	env := maps.Clone(wf.Env)
+	if env == nil {
+		env = map[string]string{}
+	}
+	maps.Copy(env, j.Env)
+	maps.Copy(env, st.Env)
+	return env
+}
+
+// assignedArg returns the value a command line assigns to name (name=value,
+// as a make argument or a command prefix), without its quotes. A line that
+// assigns name more than once gives the last value: GNU make takes the last
+// of its command-line assignments, and a make argument overrides a prefix.
+func assignedArg(line, name string) (string, bool) {
+	re := regexp.MustCompile(`(?:^|[\s` + "`" + `])` + regexp.QuoteMeta(name) + `=("[^"]*"|'[^']*'|[^\s` + "`" + `]+)`)
+	all := re.FindAllStringSubmatch(line, -1)
+	if len(all) == 0 {
+		return "", false
+	}
+	return strings.Trim(all[len(all)-1][1], `"'`), true
+}
+
+// effectiveValue returns the value of name for the command on line: the
+// line's own name= argument, a $VAR in it resolved through env, else the
+// environment's name, which make takes for a ?= variable. ok is false when
+// the value cannot be resolved.
+func effectiveValue(line, name string, env map[string]string) (string, bool) {
+	v, assigned := assignedArg(line, name)
+	if !assigned {
+		v, ok := env[name]
+		return v, ok
+	}
+	if ref := shellRef.FindStringSubmatch(v); ref != nil {
+		r, ok := env[ref[1]]
+		return r, ok
+	}
+	return v, !strings.Contains(v, "$")
+}
+
+// seedFromRun reports whether a seed argument's value comes from the run:
+// it is an environment variable set from github.run_id, or a script
+// variable whose last assignment before the command uses one.
+func seedFromRun(run, line, val string, env map[string]string) bool {
+	ref := shellRef.FindStringSubmatch(strings.Trim(val, `"'`))
+	if ref == nil {
+		return false
+	}
+	var runVars []string
+	for k, v := range env {
+		if strings.Contains(v, "github.run_id") {
+			runVars = append(runVars, k)
+		}
+	}
+	if slices.Contains(runVars, ref[1]) {
+		return true
+	}
+	assign := regexp.MustCompile(`^\s*` + regexp.QuoteMeta(ref[1]) + `=(.*)$`)
+	rhs := ""
+	for _, l := range strings.Split(run, "\n") {
+		if l == line {
+			break
+		}
+		if m := assign.FindStringSubmatch(l); m != nil && !isMessageLine(l) {
+			rhs = m[1]
+		}
+	}
+	return slices.ContainsFunc(runVars, func(v string) bool {
+		return regexp.MustCompile(`\b` + regexp.QuoteMeta(v) + `\b`).MatchString(rhs)
+	})
+}
+
+// nightlyLengthProblems lists what keeps the nightly from its lengths: the
+// clusterproof job runs nightlyClusterproofCycles cycles on a seed of the
+// run, FUZZ_TIME times fuzzTargets is nightlyFuzzBudget, and each job's
+// timeout-minutes exceeds its budget by its headroom.
+func nightlyLengthProblems(wf *nightlyWorkflow, fuzzTargets int) []string {
+	var problems []string
+
+	cp, ok := wf.Jobs[nightlyClusterproofJob]
+	runTimeout := ""
+	if !ok {
+		problems = append(problems, "no "+nightlyClusterproofJob+" job")
+	} else {
+		ran := false
+		for _, st := range cp.Steps {
+			if !runsMarkers(st.Run, clusterproofSuite.markers) {
+				continue
+			}
+			env := envOf(wf, cp, st)
+			for _, l := range strings.Split(st.Run, "\n") {
+				if isMessageLine(l) || !strings.Contains(l, clusterproofSuite.markers[0]) {
+					continue
+				}
+				ran = true
+				if m := cyclesArg.FindStringSubmatch(l); m == nil || m[1] != strconv.Itoa(nightlyClusterproofCycles) {
+					got := "none"
+					if m != nil {
+						got = m[1]
+					}
+					problems = append(problems, fmt.Sprintf("%s runs %s clusterproof cycles, want %d", nightlyClusterproofJob, got, nightlyClusterproofCycles))
+				}
+				if m := seedArg.FindStringSubmatch(l); m == nil || !seedFromRun(st.Run, l, m[1], env) {
+					problems = append(problems, nightlyClusterproofJob+" passes no -clusterproof.seed taken from the run")
+				}
+				// The timeout make test-clusterproof gets: the command's
+				// own CLUSTERPROOF_TIMEOUT=, else the environment's.
+				raw, ok := effectiveValue(l, "CLUSTERPROOF_TIMEOUT", env)
+				d, err := time.ParseDuration(raw)
+				switch {
+				case !ok || err != nil:
+					problems = append(problems, fmt.Sprintf("%s: CLUSTERPROOF_TIMEOUT %q is not a duration", nightlyClusterproofJob, raw))
+				case d < nightlyClusterproofMinTimeout:
+					problems = append(problems, fmt.Sprintf("%s: CLUSTERPROOF_TIMEOUT %s is under %s", nightlyClusterproofJob, d, nightlyClusterproofMinTimeout))
+				case time.Duration(cp.TimeoutMinutes)*time.Minute < d+nightlyClusterproofHeadroom:
+					problems = append(problems, fmt.Sprintf("%s: timeout-minutes %d does not exceed CLUSTERPROOF_TIMEOUT %s by %s", nightlyClusterproofJob, cp.TimeoutMinutes, d, nightlyClusterproofHeadroom))
+				default:
+					runTimeout = raw
+				}
+			}
+		}
+		if !ran {
+			problems = append(problems, nightlyClusterproofJob+" runs no "+clusterproofSuite.name)
+		}
+	}
+	if runTimeout != "" {
+		problems = append(problems, clusterproofReplayProblems(wf, runTimeout)...)
+	}
+
+	fuzzed := false
+	for name, j := range wf.Jobs {
+		for _, st := range j.Steps {
+			if !runsMarkers(st.Run, fuzzSuite.markers) {
+				continue
+			}
+			fuzzed = true
+			env := envOf(wf, j, st)
+			calls := 0
+			for _, l := range strings.Split(st.Run, "\n") {
+				if isMessageLine(l) || !strings.Contains(l, "make ") || !strings.Contains(l, "fuzz-one") {
+					continue
+				}
+				calls++
+				// The time each target gets: the command's own FUZZ_TIME=,
+				// else the environment's.
+				raw, _ := effectiveValue(l, "FUZZ_TIME", env)
+				per, err := time.ParseDuration(raw)
+				if err != nil {
+					problems = append(problems, fmt.Sprintf("job %s: FUZZ_TIME %q is not a duration", name, raw))
+					continue
+				}
+				total := per * time.Duration(fuzzTargets)
+				if total != nightlyFuzzBudget {
+					problems = append(problems, fmt.Sprintf("job %s: FUZZ_TIME %s x %d targets is %s of fuzzing, want %s", name, per, fuzzTargets, total, nightlyFuzzBudget))
+				}
+				if time.Duration(j.TimeoutMinutes)*time.Minute < total+nightlyFuzzHeadroom {
+					problems = append(problems, fmt.Sprintf("job %s: timeout-minutes %d does not exceed %s of fuzzing by %s", name, j.TimeoutMinutes, total, nightlyFuzzHeadroom))
+				}
+			}
+			if calls == 0 {
+				problems = append(problems, fmt.Sprintf("job %s: no line runs make fuzz-one", name))
+			}
+		}
+	}
+	if !fuzzed {
+		problems = append(problems, "no job fuzzes the consensus packages")
+	}
+	slices.Sort(problems)
+	return problems
+}
+
+// clusterproofReplayProblems lists the clusterproof replay commands (the
+// error annotation of the clusterproof job and the line seedsJob comments)
+// that do not name the timeout the night ran with: without it a replay gets
+// the Makefile's shorter default and can time out before the failure.
+func clusterproofReplayProblems(wf *nightlyWorkflow, runTimeout string) []string {
+	var problems []string
+	for _, job := range []string{nightlyClusterproofJob, seedsJob} {
+		j, ok := wf.Jobs[job]
+		if !ok {
+			continue
+		}
+		replays := 0
+		for _, st := range j.Steps {
+			env := envOf(wf, j, st)
+			for _, l := range strings.Split(st.Run, "\n") {
+				if !strings.Contains(l, clusterproofSuite.markers[0]) || (!isMessageLine(l) && !strings.Contains(l, "lines+=")) {
+					continue
+				}
+				replays++
+				if _, named := assignedArg(l, "CLUSTERPROOF_TIMEOUT"); !named {
+					problems = append(problems, fmt.Sprintf("job %s: a clusterproof replay command names no CLUSTERPROOF_TIMEOUT, so it replays with the default", job))
+					continue
+				}
+				if v, ok := effectiveValue(l, "CLUSTERPROOF_TIMEOUT", env); !ok || v != runTimeout {
+					problems = append(problems, fmt.Sprintf("job %s: a clusterproof replay command names CLUSTERPROOF_TIMEOUT %q, not the night's %s", job, v, runTimeout))
+				}
+			}
+		}
+		if replays == 0 {
+			problems = append(problems, fmt.Sprintf("job %s: no clusterproof replay command", job))
+		}
+	}
+	return problems
+}
+
+// TestConsensusNightly_Lengths: the nightly runs 50 clusterproof cycles and
+// 60 minutes of fuzzing, counted over the fuzz targets on disk, so a target
+// added later fails this until FUZZ_TIME is set again; and no job's time
+// limit cuts it before its budget ends.
+func TestConsensusNightly_Lengths(t *testing.T) {
+	pkgs := fuzzedPackages(t)
+	for _, p := range pkgs {
+		if !slices.Contains(nightlyFuzzPackages, "./"+p) {
+			t.Errorf("the nightly does not fuzz %s, which a Makefile target of %v fuzzes", p, nightlyFuzzMakeTargets)
+		}
+	}
+	n := countFuzzTargets(t, pkgs)
+	if n == 0 {
+		t.Fatal("no func Fuzz target in the fuzzed packages")
+	}
+	for _, p := range nightlyLengthProblems(readConsensusNightly(t), n) {
+		t.Errorf("%s: %s", consensusNightlyFile, p)
+	}
+}
+
+// TestConsensusNightly_Lengths_FailOnChangedCopies: each length check fires
+// on the real workflow with that length changed.
+func TestConsensusNightly_Lengths_FailOnChangedCopies(t *testing.T) {
+	n := countFuzzTargets(t, fuzzedPackages(t))
+	setJob := func(wf *nightlyWorkflow, name string, fn func(j *nightlyJob)) {
+		j := wf.Jobs[name]
+		fn(&j)
+		wf.Jobs[name] = j
+	}
+	for _, c := range []struct {
+		want   string
+		mutate func(wf *nightlyWorkflow)
+	}{
+		{"runs 49 clusterproof cycles", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, "-clusterproof.cycles=50", "-clusterproof.cycles=49")
+		}},
+		{"no " + nightlyClusterproofJob + " job", func(wf *nightlyWorkflow) { delete(wf.Jobs, nightlyClusterproofJob) }},
+		{"passes no -clusterproof.seed taken from the run", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `-clusterproof.seed=$seed`, `-clusterproof.seed=0`)
+		}},
+		{"of fuzzing, want 1h0m0s", func(wf *nightlyWorkflow) {
+			setJob(wf, "fuzz", func(j *nightlyJob) { j.Env["FUZZ_TIME"] = "180s" })
+		}},
+		// The command's own FUZZ_TIME= is what make uses, whatever the
+		// environment says.
+		{"FUZZ_TIME 3m0s x", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `FUZZ_TIME="$FUZZ_TIME"`, `FUZZ_TIME=180s`)
+		}},
+		{"CLUSTERPROOF_TIMEOUT 10m0s is under", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `CLUSTERPROOF_TIMEOUT="$CLUSTERPROOF_TIMEOUT"`, `CLUSTERPROOF_TIMEOUT=600s`)
+		}},
+		// make takes the last of two assignments: one appended after the
+		// night's value is the one the harness runs with.
+		{"CLUSTERPROOF_TIMEOUT 10m0s is under", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `CLUSTERPROOF_TIMEOUT="$CLUSTERPROOF_TIMEOUT" `, `CLUSTERPROOF_TIMEOUT="$CLUSTERPROOF_TIMEOUT" CLUSTERPROOF_TIMEOUT=600s `)
+		}},
+		{"FUZZ_TIME 3m0s x", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `FUZZ_TIME="$FUZZ_TIME"`, `FUZZ_TIME="$FUZZ_TIME" FUZZ_TIME=180s`)
+		}},
+		// A seed variable assigned a constant is the same seed every night.
+		{"passes no -clusterproof.seed taken from the run", func(wf *nightlyWorkflow) {
+			replaceInRuns(wf, `seed=$(( RUN_ID * 100 + RUN_ATTEMPT ))`, `seed=7`)
+		}},
+		{"job " + nightlyClusterproofJob + ": a clusterproof replay command names no CLUSTERPROOF_TIMEOUT", func(wf *nightlyWorkflow) {
+			setJob(wf, nightlyClusterproofJob, func(j *nightlyJob) {
+				for i := range j.Steps {
+					j.Steps[i].Run = strings.ReplaceAll(j.Steps[i].Run, `rerun with make test-clusterproof CLUSTERPROOF_TIMEOUT=$CLUSTERPROOF_TIMEOUT `, `rerun with make test-clusterproof `)
+				}
+			})
+		}},
+		{"job " + seedsJob + ": a clusterproof replay command names no CLUSTERPROOF_TIMEOUT", func(wf *nightlyWorkflow) {
+			setJob(wf, seedsJob, func(j *nightlyJob) {
+				for i := range j.Steps {
+					j.Steps[i].Run = strings.ReplaceAll(j.Steps[i].Run, `make test-clusterproof CLUSTERPROOF_TIMEOUT=$CLUSTERPROOF_TIMEOUT `, `make test-clusterproof `)
+				}
+			})
+		}},
+		{"names CLUSTERPROOF_TIMEOUT \"600s\", not the night's", func(wf *nightlyWorkflow) {
+			setJob(wf, seedsJob, func(j *nightlyJob) {
+				for i := range j.Steps {
+					j.Steps[i].Run = strings.ReplaceAll(j.Steps[i].Run, `CLUSTERPROOF_TIMEOUT=$CLUSTERPROOF_TIMEOUT `, `CLUSTERPROOF_TIMEOUT=600s `)
+				}
+			})
+		}},
+		{"timeout-minutes 60 does not exceed 1h0m0s of fuzzing", func(wf *nightlyWorkflow) {
+			setJob(wf, "fuzz", func(j *nightlyJob) { j.TimeoutMinutes = 60 })
+		}},
+		{"does not exceed CLUSTERPROOF_TIMEOUT", func(wf *nightlyWorkflow) {
+			setJob(wf, nightlyClusterproofJob, func(j *nightlyJob) {
+				d, _ := time.ParseDuration(wf.Env["CLUSTERPROOF_TIMEOUT"])
+				j.TimeoutMinutes = int(d/time.Minute) - 1
+			})
+		}},
+		{"CLUSTERPROOF_TIMEOUT 10m0s is under", func(wf *nightlyWorkflow) {
+			wf.Env["CLUSTERPROOF_TIMEOUT"] = "600s"
+		}},
+	} {
+		t.Run(c.want, func(t *testing.T) {
+			wf := readConsensusNightly(t)
+			if got := nightlyLengthProblems(wf, n); len(got) != 0 {
+				t.Fatalf("the real workflow already has problems: %v", got)
+			}
+			c.mutate(wf)
+			got := strings.Join(nightlyLengthProblems(wf, n), "\n")
+			if !strings.Contains(got, c.want) {
+				t.Errorf("problems lack %q; got:\n%s", c.want, got)
+			}
+		})
+	}
+	// One target more without a new FUZZ_TIME is no longer 60 minutes.
+	if got := strings.Join(nightlyLengthProblems(readConsensusNightly(t), n+1), "\n"); !strings.Contains(got, "of fuzzing, want 1h0m0s") {
+		t.Errorf("an added fuzz target passed; got:\n%s", got)
+	}
+}
+
+// fuzzStepStubMake stands in for make when the nightly's fuzz step runs in a
+// test: fuzz-list prints two targets, FuzzStop and FuzzRun; fuzz-one records
+// the target in $STUB_RAN and, for FuzzRun, prints Go's "fuzz: elapsed:"
+// lines of one second's fuzzing. FuzzStop does what $STUB_STOP says: early
+// (a deadline error after 0s of fuzzing, no failing input), quick (status 0
+// after 0s), late (a deadline error after its second), slowbuild (two seconds
+// of wall clock, as a slow build takes, then a deadline error after 0s of
+// fuzzing), minutes (status 0 after 1m0s), crash (a failing input), or, when
+// empty, what FuzzRun does.
+const fuzzStepStubMake = `#!/usr/bin/env bash
+pkg=""; target=""; goal=""
+for a in "$@"; do
+  case "$a" in
+    FUZZ_PKG=*) pkg=${a#FUZZ_PKG=} ;;
+    FUZZ_TARGET=*) target=${a#FUZZ_TARGET=} ;;
+    fuzz-*) goal=$a ;;
+  esac
+done
+case "$goal" in
+  fuzz-list) echo "FuzzStop FuzzRun"; exit 0 ;;
+  fuzz-one) ;;
+  *) echo "stub make: unexpected $*" >&2; exit 2 ;;
+esac
+echo "$pkg $target" >> "$STUB_RAN"
+how=""
+if [ "$target" = FuzzStop ]; then how=$STUB_STOP; fi
+echo "fuzz: elapsed: 0s, gathering baseline coverage: 0/3 completed"
+case "$how" in
+  early) echo "context deadline exceeded"; exit 1 ;;
+  quick) exit 0 ;;
+  late) echo "fuzz: elapsed: 1s, execs: 90 (90/sec), new interesting: 0 (total: 3)"; echo "context deadline exceeded"; exit 1 ;;
+  slowbuild) sleep 2; echo "context deadline exceeded"; exit 1 ;;
+  minutes) echo "fuzz: elapsed: 1m0s, execs: 90 (2/sec), new interesting: 0 (total: 3)"; exit 0 ;;
+  crash) echo "Failing input written to testdata/fuzz/FuzzStop/0"; exit 1 ;;
+esac
+echo "fuzz: elapsed: 1s, execs: 90 (90/sec), new interesting: 0 (total: 3)"
+`
+
+// fuzzStepScript returns the run script of the nightly's fuzz step.
+func fuzzStepScript(t *testing.T) string {
+	t.Helper()
+	for _, j := range readConsensusNightly(t).Jobs {
+		for _, st := range j.Steps {
+			if runsMarkers(st.Run, fuzzSuite.markers) {
+				return st.Run
+			}
+		}
+	}
+	t.Fatal("no step runs " + fuzzSuite.name)
+	return ""
+}
+
+// TestConsensusNightly_FuzzStepFailsOnIncompleteFuzzing runs the nightly's
+// fuzz step with make stubbed and FUZZ_TIME=1s: a target that stops before
+// its time is up keeps no other target from running, and the step fails; a
+// target that ran its full time passes, even when it ends on the deadline.
+func TestConsensusNightly_FuzzStepFailsOnIncompleteFuzzing(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	script := fuzzStepScript(t)
+	pkgs := nightlyFuzzPackages
+	for _, c := range []struct {
+		stop   string
+		passes bool
+	}{
+		{"", true},
+		{"late", true},
+		{"minutes", true},
+		{"early", false},
+		{"quick", false},
+		// The wall clock counts the build; only the test's own count is
+		// fuzzing time.
+		{"slowbuild", false},
+		{"crash", false},
+	} {
+		t.Run("FuzzStop="+c.stop, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bin")
+			if err := os.Mkdir(bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bin, "make"), []byte(fuzzStepStubMake), 0o755); err != nil { // #nosec G306 -- a test stub that must run
+				t.Fatal(err)
+			}
+			ran := filepath.Join(dir, "ran")
+			cmd := exec.CommandContext(t.Context(), bash, "-c", script) // #nosec G204 -- the workflow's own step
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(),
+				"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"FUZZ_TIME=1s",
+				"STUB_STOP="+c.stop,
+				"STUB_RAN="+ran,
+				"RUNNER_TEMP="+dir,
+				"GITHUB_STEP_SUMMARY="+filepath.Join(dir, "summary"),
+			)
+			out, err := cmd.CombinedOutput()
+			if c.passes != (err == nil) {
+				t.Fatalf("passes=%v, want %v (err %v); output:\n%s", err == nil, c.passes, err, out)
+			}
+			b, _ := os.ReadFile(ran)
+			for _, p := range pkgs {
+				for _, target := range []string{"FuzzStop", "FuzzRun"} {
+					if !strings.Contains(string(b), p+" "+target+"\n") {
+						t.Errorf("%s %s did not run; ran:\n%s\noutput:\n%s", p, target, b, out)
+					}
+				}
+			}
+			if !c.passes && !strings.Contains(string(out), "::error::") {
+				t.Errorf("a failed step printed no error annotation; output:\n%s", out)
+			}
+		})
+	}
+}
+
+// nightlyStubTool stands in for go or make when a seeded step runs in a test:
+// it prints $STUB_OUT and exits with $STUB_RC.
+const nightlyStubTool = `#!/usr/bin/env bash
+printf '%s' "$STUB_OUT"
+exit "${STUB_RC:-0}"
+`
+
+// nightlyStepRun is what one step script did under stub tools.
+type nightlyStepRun struct {
+	out    string
+	passed bool
+	seeds  string // the seeds= the step wrote to GITHUB_OUTPUT
+}
+
+// runNightlyStep runs the real script of step id in job under bash, with the
+// named stub tools first on PATH and env added to the environment.
+func runNightlyStep(t *testing.T, job, id string, stubs map[string]string, env ...string) nightlyStepRun {
+	t.Helper()
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	script := ""
+	for _, st := range readConsensusNightly(t).Jobs[job].Steps {
+		if st.ID == id {
+			script = st.Run
+		}
+	}
+	if script == "" {
+		t.Fatalf("job %s has no step with id %s", job, id)
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range stubs {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil { // #nosec G306 -- a test stub that must run
+			t.Fatal(err)
+		}
+	}
+	output := filepath.Join(dir, "output")
+	cmd := exec.CommandContext(t.Context(), bash, "-c", script) // #nosec G204 -- the workflow's own step
+	cmd.Dir = dir
+	cmd.Env = append(append(os.Environ(),
+		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"RUNNER_TEMP="+dir,
+		"GITHUB_OUTPUT="+output,
+		"GITHUB_STEP_SUMMARY="+filepath.Join(dir, "summary"),
+	), env...)
+	out, err := cmd.CombinedOutput()
+	r := nightlyStepRun{out: string(out), passed: err == nil}
+	b, _ := os.ReadFile(output)
+	for _, l := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(l, "seeds="); ok {
+			r.seeds = v
+		}
+	}
+	return r
+}
+
+// TestConsensusNightly_FixedSeedReachesTheIssue: a fixed seed of the
+// pull-request run that fails goes to cluster-sim's seeds output, and the
+// failure issue's comment names it with the command that reruns it.
+func TestConsensusNightly_FixedSeedReachesTheIssue(t *testing.T) {
+	stubs := map[string]string{"go": nightlyStubTool}
+	for _, c := range []struct {
+		name, out, rc string
+		passes        bool
+		seeds         string
+	}{
+		{"a failing fixed seed", "--- FAIL: TestClusterSim_KnownSeeds (0.50s)\n    --- FAIL: TestClusterSim_KnownSeeds/seed=1459 (0.10s)\n        cluster_sim_test.go:9: seed=1459 mode=gated step=12: two leaders\nFAIL\n", "1", false, "TestClusterSim_KnownSeeds/seed=1459"},
+		{"a failure with no seed", "--- FAIL: TestClusterSim_InvariantReportsDivergentPrefix (0.00s)\nFAIL\n", "1", false, ""},
+		{"no failure", "ok  \tgithub.com/x/pkg/internal/raft\t1.2s\n", "0", true, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := runNightlyStep(t, "cluster-sim", "fixed", stubs, "STUB_OUT="+c.out, "STUB_RC="+c.rc)
+			if r.passed != c.passes || r.seeds != c.seeds {
+				t.Fatalf("passed=%v seeds=%q, want %v %q; output:\n%s", r.passed, r.seeds, c.passes, c.seeds, r.out)
+			}
+		})
+	}
+	ref := "steps.fixed.outputs.seeds"
+	if got := readConsensusNightly(t).Jobs["cluster-sim"].Outputs["seeds"]; !strings.Contains(got, ref) {
+		t.Errorf("cluster-sim's seeds output %q does not take %s", got, ref)
+	}
+
+	// The seeds job comments the seed with the command that reruns it.
+	dir := t.TempDir()
+	body := filepath.Join(dir, "body")
+	r := runNightlyStep(t, seedsJob, "", map[string]string{
+		"gh": "#!/usr/bin/env bash\ncat >> \"$STUB_BODY\"\n",
+		"jq": "#!/usr/bin/env bash\ncase \"$1\" in -rs) cat > /dev/null; echo 7 ;; -n) printf '%s' \"$4\" ;; esac\n",
+	}, "STUB_BODY="+body, "SIM_SEEDS=TestClusterSim_KnownSeeds/seed=1459", "FAULT_SEEDS=", "CLUSTERPROOF_SEEDS=",
+		"CLUSTERPROOF_TIMEOUT=1500s", "REPO=o/r", "WORKFLOW=w", "REF_NAME=main", "RUN_URL=u")
+	b, _ := os.ReadFile(body)
+	want := `-run '^TestClusterSim_KnownSeeds$/^seed=1459$'`
+	if !r.passed || !strings.Contains(string(b), want) {
+		t.Errorf("passed=%v, the comment lacks %q; comment:\n%s\noutput:\n%s", r.passed, want, b, r.out)
+	}
+}
+
+// TestConsensusNightly_CrashedCaseSeedReachesTheIssue: a fault-linearizability
+// run that crashes or times out exports the seed of the case it was running,
+// which printed no result line, whether or not an earlier case failed, and
+// never the seed of a case that ended.
+func TestConsensusNightly_CrashedCaseSeedReachesTheIssue(t *testing.T) {
+	const (
+		runA  = "=== RUN   TestLinA\n    a_test.go:1: netfault seed 11 (replay with QUICRAFT_FAULT_SEED=11)\n"
+		runB  = "=== RUN   TestLinB\n    b_test.go:1: netfault seed 22 (replay with QUICRAFT_FAULT_SEED=22)\n"
+		crash = "panic: test timed out after 30m0s\n"
+	)
+	stubs := map[string]string{"make": nightlyStubTool}
+	for _, c := range []struct {
+		name, out, rc string
+		passes        bool
+		seeds         string
+	}{
+		{"a crash with no earlier failure", runA + "--- PASS: TestLinA (1.00s)\n" + runB + crash, "2", false, "TestLinB=22"},
+		{"a crash after an earlier failure", runA + "--- FAIL: TestLinA (1.00s)\n" + runB + crash, "2", false, "TestLinA=11 TestLinB=22"},
+		{"a failure and no crash", runA + "--- FAIL: TestLinA (1.00s)\n" + runB + "--- PASS: TestLinB (1.00s)\nFAIL\n", "1", false, "TestLinA=11"},
+		{"no failure", runA + "--- PASS: TestLinA (1.00s)\nPASS\n", "0", true, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := runNightlyStep(t, "fault-linearizability", "run", stubs, "STUB_OUT="+c.out, "STUB_RC="+c.rc)
+			if r.passed != c.passes || r.seeds != c.seeds {
+				t.Fatalf("passed=%v seeds=%q, want %v %q; output:\n%s", r.passed, r.seeds, c.passes, c.seeds, r.out)
+			}
+		})
 	}
 }

@@ -178,7 +178,7 @@ func (b *Barrier) DeregisterInFlightEpoch(epoch uint64)
 | | |
 |---|---|
 | `Rotate` response | the new epoch |
-| `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, `ErrKnownEpochsExhausted` (the barrier tracks `MaxKnownEpochs` epochs; purge first), `ErrInvalidSealedEpoch` (the epoch is already the largest a `uint64` holds; nothing is derived or persisted), then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), `*Error{Strategy:"state-mac"}` (re-stamping the state MAC) and `*StatePersistError{Op:"rotate"}`, in that order |
+| `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, `ErrInvalidSealedEpoch` (the epoch is already the largest a `uint64` holds; nothing is derived or persisted, and no purge helps, so it is reported even when the epoch set is also full), `ErrKnownEpochsExhausted` (the barrier tracks `MaxKnownEpochs` epochs; purge first), then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), `*Error{Strategy:"state-mac"}` (re-stamping the state MAC) and `*StatePersistError{Op:"rotate"}`, in that order |
 | `PurgeEpochsBefore` response | the number of epochs dropped |
 | `PurgeEpochsBefore` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrPurgeCurrentEpoch` (`minEpoch` above the current epoch), then, only when something would be purged, `ErrNilSealedData`, `ErrNoStatePersister`, a root-key open error, `*Error{Strategy:"state-mac"}` and `*StatePersistError{Op:"purge"}` |
 | Permission | none |
@@ -319,6 +319,16 @@ supplied. An encryptor that cannot bind AAD must implement **only**
 `ErrHardwareMode` (loudly, at the write) and `RequireContextAAD` refuses the
 deployment at setup. The declaration is verified behaviourally at `Initialize`
 and `Unseal`.
+
+**A snapshot frame sealed through a delegated encryptor may be at most 65,792
+bytes long** (a full 64 KiB plaintext chunk plus 256), whatever the length of
+the chunk it seals. The snapshot reader refuses a longer frame before reading
+it, so a save whose frame exceeds the limit fails with an encrypt error, and
+publishes and records nothing, instead of recording a snapshot that could never
+be recovered. The limit is a fixed size, not a surplus per chunk: a snapshot
+smaller than one chunk does not reveal an encryptor whose overhead exceeds 256
+bytes, because its one short frame stays under the limit and it saves and
+recovers; a snapshot of a full chunk or more fails.
 
 ```go
 type AEADProvider interface {

@@ -99,3 +99,21 @@ type UnknownSystemError struct {
 func (e *UnknownSystemError) Error() string {
 	return "unknown system: " + e.System + " (known: " + strings.Join(KnownSystems, ", ") + ")"
 }
+
+// IncompleteResultsError reports a stored result file that cannot be scored:
+// Err (a *perfresult.IncompleteSuiteError) names each empty or missing
+// scenario. Generating from it would publish a comparison over different rows
+// for different engines, or a row measured over no operations.
+type IncompleteResultsError struct {
+	Path string
+	Err  error
+}
+
+// Error implements the error interface.
+func (e *IncompleteResultsError) Error() string {
+	return e.Path + ": " + e.Err.Error() +
+		"; re-run that system rather than generating from a partial run"
+}
+
+// Unwrap returns the underlying incompleteness.
+func (e *IncompleteResultsError) Unwrap() error { return e.Err }
