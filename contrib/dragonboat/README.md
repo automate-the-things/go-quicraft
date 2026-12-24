@@ -65,7 +65,31 @@ depend on Dragonboat or on [Pebble](https://github.com/cockroachdb/pebble).
   retryable set: `ErrSystemBusy`, `ErrShardNotReady`, `ErrTimeout`,
   `ErrShardClosed`, `ErrShardNotInitialized`, `ErrClosed`, `ErrAborted`,
   `ErrNotLeader` and `quicraft.ErrShardPaused` (a paused shard, which reaches
-  the caller wrapped in `AdapterError`).
+  the caller wrapped in `AdapterError`). `quicraft.ErrTransferInProgress` (a
+  leadership transfer in flight) is translated to `ErrShardNotReady`, so it is
+  retryable too.
+- Result codes. `Dropped()` means nothing was submitted, so a retry is safe.
+  A request whose outcome is unknown (`quicraft.MaybeApplied` is true, for
+  example a proposal whose leader was lost after it was accepted) reports
+  `Timeout()`, never `Dropped()`, even when the cause would otherwise map to
+  `Dropped()`: retry it only with a session. A config change refused as stale
+  (`OrderedConfigChange`) or by the membership rules
+  (`quicraft.ErrNodeAlreadyExists`, `quicraft.ErrNodeNotFound`,
+  `quicraft.ErrRemoveLastVoter` and the other membership refusals), and a
+  session registration the state machine refuses, report `Rejected()`. A
+  leadership transfer in flight reports `Dropped()`. A proposal, read or
+  config change in flight when `StopShard` stops its shard reports
+  `Terminated()`; a snapshot request reports `Aborted()`, because there
+  `quicraft.ErrAborted` also means "retry".
+- `config.Config.SnapshotEntries` 0 turns off only the entry-count trigger.
+  The byte triggers stay on: a shard still snapshots when its log reaches half
+  of `MaxInMemLogSize`, or when the host's logs pass half of the host-wide log
+  limit. `NewNodeHost` never builds an in-memory log or skips the transport;
+  use `NewNodeHostWithOptions` with `quicraft.WithMemoryLogDB` and
+  `quicraft.WithoutTransport` for that.
+- `Config.WaitReady` waits up to 30 seconds for a leader, and returns at once
+  when the host is closed or the shard is stopped. A wait that times out logs
+  a warning and the start still succeeds.
 - The shim's `Get`-prefixed methods (`GetLeaderID`, `GetShardMembership`,
   `GetNoOPSession`, …) keep Dragonboat's names; the `quicraft.Host` methods
   behind them carry no prefix (`LeaderID`, `ShardMembership`, `NoOPSession`).

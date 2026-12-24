@@ -154,7 +154,8 @@ which are 2. Every decoder refuses a number it does not read.
   [wire switch](#open-questions-for-the-owner) (question 3), and a switch exists
   only between two distinct versions: without the bump, nothing tells a member
   that cannot decode the type from one that can. `scripts/check-wire-version.sh`
-  compares layouts only, so it does not catch a missing bump here. `LeaderExec`
+  refuses a release whose set of accepted message, entry or config-change types
+  changed since the last release without the bump. `LeaderExec`
   (28) and `LeaderExecResp` (29) were added without one, before v1.0.0-rc.1.
 - A bump of a persisted version number means a decoder that reads the old
   layout and a supported window that widens rather than moves.
