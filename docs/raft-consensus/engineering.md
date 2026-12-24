@@ -2272,14 +2272,16 @@ witness) and `ErrResponseLimitExceeded` (`pkg/internal/session/errors.go`).
 
 Some outbound messages may be released before the state they depend on is
 durable, and some may not (Paper Figure 2: state is "updated on stable storage
-before responding to RPCs"). `proto.IsFreeOrder` is the single predicate; it is
-`proto.IsFreeOrderMessage` on the type, plus one case the type cannot decide:
+before responding to RPCs"). `raft.IsFreeOrder` is the single predicate; it is
+`proto.IsFreeOrderMessage` on the type, plus two cases the type cannot decide:
 
 **Free-order** (may be released early): `Replicate`, `Ping`, `Heartbeat`,
 `Quiesce`, `RequestPreVote`, `RequestPreVoteResp`. None of them acknowledges
 anything about this replica's durable state, and PreVote never advances a term.
 A `ReadIndexResp` with `Reject` set is free-order too: it refuses a forwarded
-read, names no index and depends on nothing the leader persists.
+read, names no index and depends on nothing the leader persists. The same holds
+for a leader's log-memory refusal, a `RateLimit` whose `Hint` is
+`logMemoryFullHint`; a follower's own size report stays ordered.
 
 **Ordered** (everything else, including `RequestVoteResp`, `HeartbeatResp`,
 `ReplicateResp`, an accepted `ReadIndexResp`, `InstallSnapshot`): these either grant a vote
@@ -2319,7 +2321,7 @@ full, and the piggyback path). Held messages keep their order per target and
 are neither lost nor sent twice. Once the term is durable a `Replicate` is
 free-order again, so pipelining for a leader that already saved its term is
 unchanged. Heartbeats stay free-order: they carry no entries.
-`proto.IsFreeOrder` cannot decide this from the message, so the raft package
+`raft.IsFreeOrder` cannot decide this from the message, so the raft package
 decides it (`releasable`).
 
 Three drains apply the rule:
@@ -2446,7 +2448,7 @@ Drains proposals from the MPSC `EntryQueue` and ReadIndex requests from the dedi
 
 What prevents `Tick()` racing `Commit()` is the per-node `raftMu` mutex. Contention is small: both are short counter and marker updates. `raftMu` is **not reentrant**: event callbacks such as `OnLeaderUpdated` are invoked outside it, because a callback running under `raftMu` would block the commit worker for every shard that worker owns.
 
-`Peer.DrainFreeOrderMessages()` extracts only the free-order set (`Replicate`, `Ping`, `Heartbeat`, `Quiesce`, `RequestPreVote`, `RequestPreVoteResp`), plus a `HeartbeatResp` whose step left the hard state and log unchanged (Section 18); a `Replicate` stays while the leader's term is not yet durable (Section 18), and leaves ordered messages in the outbound buffer for the next `GetUpdate` cycle. Using the plain `DrainMessages()` here would silently drop a `RequestVoteResp` produced by `processCommitPendingInbox`, so elections could not complete during a commit+apply cycle. Nothing ordered is ever sent before the WAL persist completes.
+`Peer.DrainFreeOrderMessages()` extracts only the free-order set (`Replicate`, `Ping`, `Heartbeat`, `Quiesce`, `RequestPreVote`, `RequestPreVoteResp`, a rejected `ReadIndexResp`, a log-memory refusal), plus a `HeartbeatResp` whose step left the hard state and log unchanged (Section 18); a `Replicate` stays while the leader's term is not yet durable (Section 18), and leaves ordered messages in the outbound buffer for the next `GetUpdate` cycle. Using the plain `DrainMessages()` here would silently drop a `RequestVoteResp` produced by `processCommitPendingInbox`, so elections could not complete during a commit+apply cycle. Nothing ordered is ever sent before the WAL persist completes.
 
 **Deferred InstallSnapshot redelivery**: An `InstallSnapshot` that arrives while `commitPending` is set, or while the shard is recovering, is kept in `deferredSnapshots` rather than put back in the inbox (which would burn CPU in a drain-redeliver loop). Only the newest one per shard is kept; the sender of a superseded one is answered. When the shard becomes processable again, `redeliverDeferredSnapshots` puts it back in the inbox with its origin unchanged, and keeps it for a later retry if the inbox is full. Only an install the host itself submitted, after its chunked receive completed, is accepted: an `InstallSnapshot` of remote origin is dropped and logged at WARN. Pausing a shard discards its queued and deferred messages; the leader sends them again.
 
