@@ -11481,8 +11481,8 @@ func (h *Host) Close() error {
 		h.admitMu.Unlock() //nolint:staticcheck // empty critical section is the admission barrier
 		h.removeDataWG.Wait()
 
-		// The key rotation loop has stopped, so nothing purges after this: the
-		// pins of imports that kept their directory are released here.
+		// The host's own key rotation loop has stopped, so the pins of imports
+		// that kept their directory are released here.
 		h.releaseImportPins()
 
 		// Close LogDB, after detaching it from the metrics collector.
