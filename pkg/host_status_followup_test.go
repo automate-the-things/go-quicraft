@@ -310,6 +310,9 @@ func (h *sweepGoexitHandler) WithGroup(string) slog.Handler { return h }
 // its goroutine on a log line of the pending sweep ends the sweep goroutine.
 // The sweep is restarted, so a later expired proposal still times out.
 func TestHostStatus_PendingSweepRestartsAfterGoexit(t *testing.T) {
+	// Each wait spans the sweep's interval and its restart, with room for a
+	// loaded machine.
+	const sweepWait = 3 * pendingSweepInterval
 	handler := &sweepGoexitHandler{
 		exitOn: "sweepExpiredPending: nodes map value type assertion failed",
 		exited: make(chan struct{}),
@@ -322,7 +325,7 @@ func TestHostStatus_PendingSweepRestartsAfterGoexit(t *testing.T) {
 	h.nodes.Store(malformed, "malformed")
 	select {
 	case <-handler.exited:
-	case <-time.After(transferWait):
+	case <-time.After(sweepWait):
 		t.Fatal("the pending sweep never logged the malformed nodes entry")
 	}
 	h.nodes.Delete(malformed)
@@ -340,7 +343,7 @@ func TestHostStatus_PendingSweepRestartsAfterGoexit(t *testing.T) {
 		if !errors.Is(res.Err, ErrTimeout) {
 			t.Fatalf("expired proposal ended with %v; want ErrTimeout", res.Err)
 		}
-	case <-time.After(transferWait):
+	case <-time.After(sweepWait):
 		t.Fatal("an expired proposal never timed out after the sweep goroutine ended")
 	}
 }
