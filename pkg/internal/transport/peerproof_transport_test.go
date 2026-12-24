@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -480,12 +481,24 @@ func TestPeerProof_WithoutHookNothingSent(t *testing.T) {
 	}
 }
 
+// issueTickets makes n's listener send session tickets again, as a member of
+// the previous build does, and returns a copy of client that keeps them. A
+// member's own configs send and keep none, so this is the only way a test can
+// still reach the early-data refusals, which stay as defense in depth.
+func issueTickets(n *peerNode, client *tls.Config) *tls.Config {
+	cur := n.tr.currentTLS()
+	n.tr.tlsState.Store(&tlsPair{server: ticketServer(cur.server), client: cur.client, leaf: cur.leaf})
+	cc, _ := cachingClient(client)
+	return cc
+}
+
 // TestPeerProof_ZeroRTTRefused shows that the acceptor refuses a connection
 // that used 0-RTT before it reads any stream of it, even when the dialer then
 // sends an honest proof over that connection's own dialer value. The
 // connection is a real resumed QUIC connection: a warm-up connection passes
 // the exchange and leaves a session ticket, and the second one carries a Raft
-// message frame as early data, so nothing about it is replay-safe.
+// message frame as early data, so nothing about it is replay-safe. A member
+// sends no tickets, so the acceptor is made to (issueTickets).
 //
 // Only the accept side can meet 0-RTT. Used0RTT is set on a client connection
 // only when it sent early data, which only DialEarly does; dialAndPool dials
@@ -498,6 +511,7 @@ func TestPeerProof_ZeroRTTRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildMTLSTLS: %v", err)
 	}
+	pair.client = issueTickets(acceptor, pair.client)
 	addr := acceptor.addr()
 	qcfg := &quic.Config{MaxIdleTimeout: 10 * time.Second, HandshakeIdleTimeout: 5 * time.Second, Allow0RTT: true}
 	ctx, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
@@ -856,7 +870,8 @@ func quicVarint(b []byte, pos int) (uint64, int) {
 // TestEarlyData_MessageFrameRefusedAndCounted: a Raft message frame that a
 // resumed client sends as 0-RTT early data to a node with Enable0RTT and no
 // peer-verification hook is refused by handleStream's own 0-RTT check and
-// counted there, and never reaches the handler.
+// counted there, and never reaches the handler. A member sends no tickets, so
+// the node is made to (issueTickets).
 func TestEarlyData_MessageFrameRefusedAndCounted(t *testing.T) {
 	mtls := testMTLSConfig(t)
 	receiver := newPeerNode(t, mtls, nil, func(c *Config) { c.Enable0RTT = true })
@@ -864,6 +879,7 @@ func TestEarlyData_MessageFrameRefusedAndCounted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildMTLSTLS: %v", err)
 	}
+	pair.client = issueTickets(receiver, pair.client)
 	addr := receiver.addr()
 	qcfg := &quic.Config{MaxIdleTimeout: 10 * time.Second, HandshakeIdleTimeout: 5 * time.Second, Allow0RTT: true}
 	ctx, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
@@ -910,10 +926,11 @@ func TestEarlyData_MessageFrameRefusedAndCounted(t *testing.T) {
 	}
 }
 
-// TestEarlyData_ResumingNodeSendsNone: a node with Enable0RTT that dials a
-// peer again resumes its TLS session but sends no early data: the resumed
-// connection did not use 0-RTT, and the peer's message path refused nothing.
-func TestEarlyData_ResumingNodeSendsNone(t *testing.T) {
+// TestEarlyData_ReconnectingNodeSendsNone: a node with Enable0RTT that dials a
+// peer again neither resumes its TLS session nor sends early data: the new
+// connection is a full handshake that did not use 0-RTT, and the peer's
+// message path refused nothing.
+func TestEarlyData_ReconnectingNodeSendsNone(t *testing.T) {
 	mtls := testMTLSConfig(t)
 	zeroRTT := func(c *Config) { c.Enable0RTT = true }
 	a := newPeerNode(t, mtls, nil, zeroRTT)
@@ -928,16 +945,11 @@ func TestEarlyData_ResumingNodeSendsNone(t *testing.T) {
 		})
 	}
 	delivered(0, "no message reached the peer over the first connection")
-	pollUntil(t, 5*time.Second, 5*time.Millisecond, "no session ticket cached after the first connection",
-		func() bool {
-			_, ok := a.tr.currentTLS().client.ClientSessionCache.Get("127.0.0.1")
-			return ok
-		})
 	if !a.tr.CloseTarget(target) {
 		t.Fatal("CloseTarget found no connection to close")
 	}
 	before := b.h.batchCount.Load()
-	delivered(before, "no message reached the peer over the resumed connection")
+	delivered(before, "no message reached the peer over the second connection")
 	a.tr.connMu.Lock()
 	conn := a.tr.conns[target]
 	a.tr.connMu.Unlock()
@@ -945,11 +957,11 @@ func TestEarlyData_ResumingNodeSendsNone(t *testing.T) {
 		t.Fatal("no pooled connection after the second dial")
 	}
 	cs := conn.ConnectionState()
-	if !cs.TLS.DidResume {
-		t.Fatal("the second dial did not resume the session; early data cannot be exercised")
+	if cs.TLS.DidResume {
+		t.Fatal("the second dial resumed the TLS session")
 	}
 	if cs.Used0RTT {
-		t.Fatal("the resumed connection sent early data")
+		t.Fatal("the second connection sent early data")
 	}
 	if got := b.tr.zeroRTTRefusals.Load(); got != 0 {
 		t.Fatalf("the peer refused %d message frames that arrived as early data", got)

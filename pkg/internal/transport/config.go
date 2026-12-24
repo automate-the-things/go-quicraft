@@ -286,6 +286,10 @@ type Config struct {
 	// Enable0RTT enables QUIC 0-RTT for reduced latency reconnects.
 	// Default: false.
 	//
+	// It has no effect: early data needs a resumed TLS session, and no
+	// session is resumed between members (buildMTLSTLS keeps no session
+	// cache and issues no tickets), so no connection carries early data.
+	//
 	// WARNING: 0-RTT data is replayable (RFC 9001 Section 8). Requires
 	// MTLSConfig to be set; returns ErrInsecure0RTT otherwise.
 	// Raft's internal idempotency (duplicate detection, term/index
@@ -440,8 +444,8 @@ type Config struct {
 	// RevocationConfig holds optional certificate revocation checking
 	// configuration. When non-nil, a revocation.Checker is created and
 	// wired into the TLS VerifyConnection callback to reject revoked peer
-	// certificates. VerifyConnection, not VerifyPeerCertificate: the latter
-	// is skipped on resumed sessions, so resumption would bypass revocation.
+	// certificates. VerifyConnection runs on every handshake, and no session
+	// is resumed between members, so every connection is checked.
 	// CRL files are periodically reloaded from disk for hot-reload support.
 	RevocationConfig *revocation.Config
 

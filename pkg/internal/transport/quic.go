@@ -590,8 +590,8 @@ func NewQUICTransport(
 	}
 
 	// Create the revocation checker when configured. The checker is
-	// passed to buildMTLSTLS to wire VerifyConnection (not
-	// VerifyPeerCertificate, which resumed sessions skip) on both
+	// passed to buildMTLSTLS to wire VerifyConnection, which runs on
+	// every handshake (no session is resumed between members), on both
 	// server and client TLS configs. The WHOLE CA bundle is parsed and
 	// handed to the checker, which selects the actual issuer per leaf and
 	// per CRL: TLS verifies against every block in the bundle

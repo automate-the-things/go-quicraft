@@ -151,7 +151,6 @@ func runExchange(t *testing.T, bound time.Duration, dial, accept exchangeSide) (
 		_ = conn.CloseWithError(0, "")
 	}()
 	client := pair.client.Clone()
-	client.ClientSessionCache = nil
 	conn, err := quic.DialAddr(outer, ln.Addr().String(), client, &quic.Config{HandshakeIdleTimeout: peerProofTestDeadline})
 	if err != nil {
 		t.Fatalf("dial: %v", err)
@@ -613,7 +612,6 @@ func TestPeerProof_NoMessageBeforeProof_StreamBeforeProofStream(t *testing.T) {
 		t.Fatalf("buildMTLSTLS: %v", err)
 	}
 	client := pair.client.Clone()
-	client.ClientSessionCache = nil
 	ctx, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
 	defer cancel()
 	conn, err := quic.DialAddr(ctx, node.addr(), client, &quic.Config{HandshakeIdleTimeout: peerProofTestDeadline})
@@ -734,7 +732,6 @@ func TestPeerProof_ConnectionLostNotReported_Transport(t *testing.T) {
 			defer cancel()
 			if inbound {
 				client := pair.client.Clone()
-				client.ClientSessionCache = nil
 				conn, err := quic.DialAddr(ctx, n.addr(), client, &quic.Config{HandshakeIdleTimeout: peerProofTestDeadline})
 				if err != nil {
 					t.Fatalf("dial: %v", err)

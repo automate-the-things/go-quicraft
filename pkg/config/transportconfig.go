@@ -76,10 +76,11 @@ type MTLSConfig struct {
 // RevocationConfig holds certificate revocation checking configuration.
 // When set on TransportConfig, the transport installs a VerifyConnection
 // callback that rejects revoked peer certificates at TLS handshake time.
-// VerifyConnection rather than VerifyPeerCertificate is deliberate: the
-// latter is skipped on resumed TLS sessions, which would let a peer whose
-// certificate was revoked after its first handshake keep reconnecting. CRL files are periodically reloaded from disk
-// for hot-reload support without requiring a restart.
+// No TLS session is resumed between members, so every connection, a
+// reconnect included, is a full handshake and is checked: a peer whose
+// certificate was revoked after its first handshake cannot reconnect. CRL
+// files are periodically reloaded from disk for hot-reload support without
+// requiring a restart.
 type RevocationConfig struct {
 	// CRLPaths are file paths to PEM-encoded CRL files. These files are
 	// watched for content changes on each CheckInterval tick using
@@ -254,7 +255,14 @@ type TransportConfig struct {
 	UDPSendBufSize int
 
 	// Enable0RTT enables QUIC 0-RTT reconnection for reduced latency on
-	// resumed connections. Disabled by default because 0-RTT data is
+	// resumed connections.
+	//
+	// It has no effect: early data needs a resumed TLS session, and no
+	// session is resumed between members (members keep no session cache and
+	// issue no session tickets), so no connection carries early data
+	// whatever the value.
+	//
+	// Disabled by default because 0-RTT data is
 	// inherently replayable per RFC 9001 Section 8: an attacker who
 	// captures a 0-RTT flight can replay it to the server.
 	//

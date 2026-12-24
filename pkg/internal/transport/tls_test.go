@@ -89,13 +89,64 @@ func TestBuildMTLSTLSPairValid(t *testing.T) {
 			t.Fatalf("%s: NextProtos should contain %q", tc.name, tlsALPN)
 		}
 	}
-	if pair.client.ClientSessionCache == nil {
-		t.Fatal("client ClientSessionCache should be non-nil for session resumption")
+	// Session tickets and the client cache: TestMTLSConfig_NoTicketsNoCache.
+}
+
+// TestMTLSConfig_NoTicketsNoCache: no TLS configuration a member serves or
+// dials with resumes a session. The built pair, the listener's clone, the
+// config GetConfigForClient returns, and the pair after ReloadMTLS each have
+// session tickets disabled, no ticket hooks and no client session cache, and
+// keep VerifyConnection installed on both sides.
+func TestMTLSConfig_NoTicketsNoCache(t *testing.T) {
+	ca := newReloadCA(t, "ca")
+	key := newReloadKey(t)
+	rev := &revocation.Config{OCSPResponderURL: "http://ocsp.example.com"}
+	tr := newReloadTransport(t, mtlsFor(t, ca, key, 700, ca), rev)
+	check := func(what string, server, client *tls.Config) {
+		t.Helper()
+		if !server.SessionTicketsDisabled {
+			t.Errorf("%s: the server config issues session tickets", what)
+		}
+		if server.WrapSession != nil || server.UnwrapSession != nil {
+			t.Errorf("%s: the server config has session ticket hooks", what)
+		}
+		if server.ClientSessionCache != nil {
+			t.Errorf("%s: the server config has a client session cache", what)
+		}
+		if server.VerifyConnection == nil {
+			t.Errorf("%s: the server config has no VerifyConnection", what)
+		}
+		if client == nil {
+			return
+		}
+		if client.ClientSessionCache != nil {
+			t.Errorf("%s: the client config keeps a session cache", what)
+		}
+		if client.VerifyConnection == nil {
+			t.Errorf("%s: the client config has no VerifyConnection", what)
+		}
 	}
-	// Only clients resume sessions.
-	if pair.server.ClientSessionCache != nil {
-		t.Fatal("server ClientSessionCache should be nil")
+	served := func(what string, ln *tls.Config) {
+		t.Helper()
+		check(what+" (listener clone)", ln, nil)
+		got, err := ln.GetConfigForClient(&tls.ClientHelloInfo{})
+		if err != nil || got == nil {
+			t.Fatalf("%s: GetConfigForClient = %v, %v", what, got, err)
+		}
+		check(what+" (GetConfigForClient)", got, nil)
 	}
+
+	pair := tr.currentTLS()
+	check("built pair", pair.server, pair.client)
+	ln := tr.listenerTLS()
+	served("before the reload", ln)
+	if err := tr.ReloadMTLS(mtlsFor(t, ca, key, 701, ca), "", nil); err != nil {
+		t.Fatalf("ReloadMTLS: %v", err)
+	}
+	pair = tr.currentTLS()
+	check("pair after ReloadMTLS", pair.server, pair.client)
+	served("after the reload", ln)
+	served("listener built after the reload", tr.listenerTLS())
 }
 
 // TestTLSALPNConstant pins the ALPN protocol identifier. It is a wire

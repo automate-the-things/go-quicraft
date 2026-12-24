@@ -281,9 +281,9 @@ func (t *QUICTransport) acceptLoopIteration(sem chan struct{}, ipTracker *ipConn
 	// why it is answered once per connection rather than per message.
 	//
 	// The handshake has completed by the time Accept returns, so the peer
-	// certificate is verified and present here, and this runs on RESUMED
-	// sessions too — Accept yields every inbound connection regardless of
-	// whether its TLS session was resumed.
+	// certificate is verified and present here. Every inbound connection is a
+	// full handshake (no TLS session is resumed between members), and Accept
+	// yields each one, so this runs on every connection.
 	refuse := t.refuseInboundPromiscuousCert
 	if t.inboundRefusalForTest != nil {
 		refuse = t.inboundRefusalForTest
