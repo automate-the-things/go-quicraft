@@ -5327,6 +5327,32 @@ func (db *DB) removedNodes() []logdb.NodeInfo {
 	return result
 }
 
+// floorOnlyNodes lists the nodes that hold a compaction floor but that
+// ListNodeInfo does not return, because they have no entries, state,
+// bootstrap, snapshot or log hold. Such a node still carries information: its
+// floor is what refuses a start on a log that was compacted. A retired node is
+// left out, its floor must not come back through a copy.
+func (db *DB) floorOnlyNodes(listed []logdb.NodeInfo) []logdb.NodeInfo {
+	known := make(map[nodeKey]bool, len(listed))
+	for _, ni := range listed {
+		known[nodeKey{ShardID: ni.ShardID, ReplicaID: ni.ReplicaID}] = true
+	}
+	var result []logdb.NodeInfo
+	for i := 0; i < DefaultShardCount; i++ {
+		shard := db.shards[i]
+		shard.dataMu.RLock()
+		for key, floor := range shard.compactedTo {
+			if floor == 0 || known[key] || db.retired.contains(key) {
+				continue
+			}
+			known[key] = true
+			result = append(result, logdb.NodeInfo{ShardID: key.ShardID, ReplicaID: key.ReplicaID})
+		}
+		shard.dataMu.RUnlock()
+	}
+	return result
+}
+
 // ListNodeInfo returns all NodeInfo entries in the LogDB.
 func (db *DB) ListNodeInfo() ([]logdb.NodeInfo, error) {
 	if db.closed.Load() {

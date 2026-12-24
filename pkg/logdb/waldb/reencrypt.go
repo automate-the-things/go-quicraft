@@ -211,6 +211,9 @@ func ReencryptSized(srcDir string, srcBarrier WALBarrier, dstDir string, dstBarr
 	if err != nil {
 		return 0, &ReencryptError{Op: "list-nodes", Err: err}
 	}
+	// A node known only by its compaction floor is not listed, but its floor
+	// is what refuses a start on the compacted log: copy it too.
+	nodes = append(nodes, src.floorOnlyNodes(nodes)...)
 
 	barrierInvolved := srcBarrier != nil || dstBarrier != nil
 	for _, ni := range nodes {

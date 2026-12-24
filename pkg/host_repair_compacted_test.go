@@ -336,3 +336,33 @@ func TestRepairCompacted_UndamagedCompactedShardStarts(t *testing.T) {
 	h, _, _ = repairCompactedRun(t, open)
 	requireRepairCompactedKeys(t, h, 30)
 }
+
+// TestRepairCompacted_ReencryptedFloorOnlyShardRefusesTheStart copies a WAL
+// whose replica is known only by its compaction floor: no entry, state or
+// snapshot record survives, so the floor is all that tells the log was
+// compacted. The copy keeps the floor, and the start on it is refused.
+func TestRepairCompacted_ReencryptedFloorOnlyShardRefusesTheStart(t *testing.T) {
+	cfg := testHostConfig(t)
+	srcDir := filepath.Join(t.TempDir(), "src")
+
+	src, err := waldb.Open(srcDir)
+	if err != nil {
+		t.Fatalf("waldb.Open of the source: %v", err)
+	}
+	if err := src.RemoveEntriesTo(repairCompactedShard, 1, 25); err != nil {
+		t.Fatalf("RemoveEntriesTo: %v", err)
+	}
+	if err := src.Close(); err != nil {
+		t.Fatalf("close of the source: %v", err)
+	}
+	if err := os.RemoveAll(cfg.WALDir); err != nil {
+		t.Fatalf("clear the WAL directory: %v", err)
+	}
+	if _, err := waldb.Reencrypt(srcDir, nil, cfg.WALDir, nil, nil); err != nil {
+		t.Fatalf("Reencrypt: %v", err)
+	}
+
+	h, _, _ := openImportTermWALHost(t, cfg)
+	requireRepairCompactedRefused(t, h)
+	requireRepairCompactedRefused(t, h)
+}
