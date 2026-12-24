@@ -12351,7 +12351,10 @@ func (h *Host) ShardCount() int {
 //   - "degraded"  if any shard has ShardError health (HTTP 503)
 //   - "not-ready" if no shard has ShardError health but a started,
 //     unpaused shard has had no leader for longer than its election
-//     window; NotReadyShards lists them (HTTP 503)
+//     window; NotReadyShards lists them (HTTP 503). A shard held on a
+//     log write its own sealed barrier refused is reported without a
+//     leader, but that does not by itself make the host not-ready: the
+//     window follows the replica's own leader view, which the hold freezes
 //   - "ok"        if all shards are healthy (HTTP 200)
 func (h *Host) HealthCheck() *HealthStatus {
 	sealed := h.barrier != nil && h.barrier.IsSealed()
