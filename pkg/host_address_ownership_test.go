@@ -5,6 +5,7 @@ package quicraft
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -145,8 +146,12 @@ func TestAddressOwner_StopShardRemovesSpeculativeAddress(t *testing.T) {
 }
 
 // TestAddressOwner_LateRollbackLeavesRestartedShard checks that a rollback of
-// a stopped incarnation changes no address of the restarted shard.
+// a stopped incarnation changes no address of the restarted shard. Two checks
+// of the rollback refuse it, either of which is enough: the incarnation is
+// stopped, and its teardown dropped the record.
 func TestAddressOwner_LateRollbackLeavesRestartedShard(t *testing.T) {
+	// Guards an address that has committed in the restarted shard: the late
+	// rollback must not take it for the equal one its own proposal registered.
 	t.Run("same address added again", func(t *testing.T) {
 		const addr = "127.0.0.1:6302"
 		h := startSingleVoterShard(t)
@@ -170,37 +175,45 @@ func TestAddressOwner_LateRollbackLeavesRestartedShard(t *testing.T) {
 		requireAddress(t, h, 2, addr, "after the late rollback")
 	})
 
-	t.Run("member removed", func(t *testing.T) {
-		const addr = "127.0.0.1:6303"
+	// Guards an address only an uncommitted promotion registered in the
+	// restarted shard: the late rollback must not put the committed one, which
+	// was its own prior, in its place.
+	t.Run("later promotion not committed", func(t *testing.T) {
+		const committed, promoted = "127.0.0.1:6303", "127.0.0.1:6304"
 		h := startSingleVoterShard(t)
 		ns := testLoadNode(h, 1)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*addressOwnerWait)
 		defer cancel()
-		if err := h.SyncRequestAddObserver(ctx, 1, 2, addr, 0); err != nil {
+		if err := h.SyncRequestAddObserver(ctx, 1, 2, committed, 0); err != nil {
 			t.Fatalf("SyncRequestAddObserver: %v", err)
 		}
 
-		var held *heldRollback
 		beforeNextDelivery(t, func() {
-			held = sweepAndHoldRollback(t, h, ns)
+			held := sweepAndHoldRollback(t, h, ns)
 			restartSingleVoterShard(t, h)
-			if err := h.SyncRequestRemoveNode(ctx, 1, 2, 0); err != nil {
-				t.Errorf("SyncRequestRemoveNode on the restarted shard: %v", err)
+			requireAddress(t, h, 2, committed, "after the restart")
+			beforeNextDelivery(t, func() {
+				held.finish(t)
+				requireAddress(t, h, 2, promoted, "after the late rollback")
+			})
+			rs, err := h.RequestAddNode(ctx, 1, 2, promoted, 0)
+			if err != nil {
+				t.Errorf("RequestAddNode on the restarted shard: %v", err)
+				return
 			}
+			rs.Release()
 		})
-		if rs, err := h.RequestAddNode(ctx, 1, 2, "127.0.0.1:6304", 0); err == nil {
+		if rs, err := h.RequestAddNode(ctx, 1, 2, promoted, 0); err == nil {
 			rs.Release()
 			t.Error("the promotion on the stopped incarnation succeeded, want an error")
 		}
-		held.finish(t)
-		requireAddress(t, h, 2, "", "after the late rollback")
 	})
 }
 
 // TestAddressOwner_LaterProposalOwnsAddress registers the address of one
 // replica from two proposals of the same incarnation. The first one's late
 // rollback must leave the second one's address, and the second one's rollback
-// must not put the first one's back, because it never committed.
+// must not put the first one's back, because that one has failed.
 func TestAddressOwner_LaterProposalOwnsAddress(t *testing.T) {
 	const firstAddr = "127.0.0.1:6305"
 	for _, tc := range []struct{ name, addr string }{
@@ -237,12 +250,98 @@ func TestAddressOwner_LaterProposalOwnsAddress(t *testing.T) {
 				t.Fatalf("first RequestAddObserver: %v", err)
 			}
 			rs.Release()
-			ns.lifecycleMu.Lock()
-			defer ns.lifecycleMu.Unlock()
-			if n := len(ns.speculativeAddrs); n != 0 {
-				t.Errorf("%d speculative addresses recorded after both proposals failed, want 0", n)
-			}
+			requireSpeculativeRecords(t, ns, 0)
 		})
+	}
+}
+
+// TestAddressOwner_RefusedAddKeepsPendingAddress keeps an add appended and
+// uncommitted while the leader refuses a second add of the same replica. The
+// pending add can still commit, so its address must stay registered until it
+// fails too.
+func TestAddressOwner_RefusedAddKeepsPendingAddress(t *testing.T) {
+	const pendingAddr = "127.0.0.1:6308"
+	for _, tc := range []struct{ name, addr string }{
+		{"same address", pendingAddr},
+		{"other address", "127.0.0.1:6309"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := startSingleVoterShard(t)
+			ns := testLoadNode(h, 1)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*addressOwnerWait)
+			defer cancel()
+			// A second voter that does not run: nothing commits from here on.
+			if err := h.SyncRequestAddNode(ctx, 1, 3, "127.0.0.1:6310", 0); err != nil {
+				t.Fatalf("SyncRequestAddNode: %v", err)
+			}
+
+			pending, err := h.RequestAddObserver(ctx, 1, 2, pendingAddr, 0)
+			if err != nil {
+				t.Fatalf("RequestAddObserver: %v", err)
+			}
+			defer pending.Release()
+			if err := h.SyncRequestAddObserver(ctx, 1, 2, tc.addr, 0); err == nil || ctx.Err() != nil {
+				t.Fatalf("the second add = %v, want a refusal by the leader", err)
+			}
+			requireAddress(t, h, 2, pendingAddr, "after the refused add")
+			if ns.peer.IsMember(2) {
+				t.Fatal("fixture: the pending add committed")
+			}
+
+			h.sweepPendingProposals(ns, time.Now().Add(time.Hour))
+			requireAddress(t, h, 2, "", "after the pending add failed")
+			requireSpeculativeRecords(t, ns, 0)
+		})
+	}
+}
+
+// requireSpeculativeRecords checks how many records ns holds for replica 2,
+// the owner of the entry and those it displaced.
+func requireSpeculativeRecords(t *testing.T, ns *nodeState, want int) {
+	t.Helper()
+	ns.lifecycleMu.Lock()
+	defer ns.lifecycleMu.Unlock()
+	n := 0
+	for rec := ns.speculativeAddrs[2]; rec != nil; rec = rec.displaced {
+		n++
+	}
+	if n != want || ns.speculativeCount.Load() != int64(min(want, 1)) {
+		t.Errorf("%d records and count %d, want %d records", n, ns.speculativeCount.Load(), want)
+	}
+}
+
+// TestAddressOwner_ChainOfThreeFailsInAnyOrder registers three proposals for
+// one replica and rolls them back in every order. After each step the address
+// is that of the latest proposal that has not failed, and only the proposals
+// that have not failed keep a record.
+func TestAddressOwner_ChainOfThreeFailsInAnyOrder(t *testing.T) {
+	addrs := [3]string{"127.0.0.1:6311", "127.0.0.1:6312", "127.0.0.1:6313"}
+	h := startSingleVoterShard(t)
+	ns := testLoadNode(h, 1)
+	for _, order := range [][3]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}} {
+		var recs [3]*speculativeAddress
+		for i, addr := range addrs {
+			rec, err := h.preRegisterAddress(ns, ns.peer, proto.ConfigChange{Type: proto.AddNonVoting, ReplicaID: 2, Address: addr})
+			if err != nil {
+				t.Fatalf("preRegisterAddress: %v", err)
+			}
+			recs[i] = rec
+		}
+		failed := [3]bool{}
+		for step, i := range order {
+			// Twice: a failed delivery can run the rollback a second time.
+			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, recs[i])
+			h.rollbackPreRegisteredAddress(ns, ns.peer, 2, recs[i])
+			failed[i] = true
+			want := ""
+			for j, addr := range addrs {
+				if !failed[j] {
+					want = addr
+				}
+			}
+			requireAddress(t, h, 2, want, fmt.Sprintf("in order %v after step %d", order, step))
+			requireSpeculativeRecords(t, ns, 2-step)
+		}
 	}
 }
 
@@ -273,6 +372,32 @@ func (s *updateGateSM) waitEntered(t *testing.T) {
 	}
 }
 
+// holdApplyWith commits the change request proposes in one batch with an entry
+// whose apply then waits at the gate, and returns while it waits. A shard
+// commits nothing new while a batch applies, so both are proposed while an
+// earlier entry holds the apply.
+func (s *updateGateSM) holdApplyWith(ctx context.Context, t *testing.T, h *Host, request func() (*RequestState, error)) *RequestState {
+	t.Helper()
+	for _, cmd := range []string{"first", "second"} {
+		rs, err := h.Propose(ctx, 1, []byte(cmd))
+		if err != nil {
+			t.Fatalf("Propose(%s): %v", cmd, err)
+		}
+		t.Cleanup(rs.Release)
+		if cmd == "first" {
+			s.waitEntered(t)
+		}
+	}
+	change, err := request()
+	if err != nil {
+		t.Fatalf("the membership change: %v", err)
+	}
+	t.Cleanup(change.Release)
+	s.release <- struct{}{}
+	s.waitEntered(t)
+	return change
+}
+
 // TestAddressOwner_CommittedAddressStaysBeforeApply expires an add after it
 // committed and while an earlier entry still holds the apply. The host has not
 // recorded the member then, but the rollback must leave its address.
@@ -294,27 +419,9 @@ func TestAddressOwner_CommittedAddressStaysBeforeApply(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*addressOwnerWait)
 	defer cancel()
 
-	// A shard commits nothing new while a batch applies, so the add has to
-	// commit in one batch with an entry that holds the apply: both are proposed
-	// while the first entry holds it.
-	for _, cmd := range []string{"first", "second"} {
-		rs, err := h.Propose(ctx, 1, []byte(cmd))
-		if err != nil {
-			t.Fatalf("Propose(%s): %v", cmd, err)
-		}
-		defer rs.Release()
-		if cmd == "first" {
-			gate.waitEntered(t)
-		}
-	}
-
-	add, err := h.RequestAddObserver(ctx, 1, 2, addr, 0)
-	if err != nil {
-		t.Fatalf("RequestAddObserver: %v", err)
-	}
-	defer add.Release()
-	gate.release <- struct{}{}
-	gate.waitEntered(t)
+	add := gate.holdApplyWith(ctx, t, h, func() (*RequestState, error) {
+		return h.RequestAddObserver(ctx, 1, 2, addr, 0)
+	})
 	if !waitUntil(addressOwnerWait, func() bool { return ns.peer.IsMember(2) }) {
 		t.Fatalf("the add did not commit within %v", addressOwnerWait)
 	}
@@ -334,4 +441,55 @@ func TestAddressOwner_CommittedAddressStaysBeforeApply(t *testing.T) {
 	open()
 	waitAddApplied(t, ns, 0, 2, addr, addressOwnerWait)
 	requireAddress(t, h, 2, addr, "after the apply")
+}
+
+// TestAddressOwner_RemovalReleasesConnectionAfterRollback removes a connected
+// member and lets a promotion of it fail after the removal committed and before
+// it applied. The rollback takes the address out of the registry then, and the
+// apply must still close the connection to it.
+func TestAddressOwner_RemovalReleasesConnectionAfterRollback(t *testing.T) {
+	c := newObserverCluster(t)
+	h, addr, identity := c.host(1), c.nodes[1].addr, c.ids[2]
+	gate := &updateGateSM{entered: make(chan struct{}, 8), release: make(chan struct{})}
+	open := sync.OnceFunc(func() { close(gate.release) })
+	t.Cleanup(open)
+	scfg := testShardConfig(1, 1)
+	scfg.CheckQuorum = config.BoolPtr(false)
+	scfg.MemberIdentities = map[uint64]string{1: c.ids[1]}
+	if err := h.StartShard(map[uint64]string{1: c.nodes[0].addr}, false,
+		func(_, _ uint64) interface{} { return gate }, scfg); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	waitForLeader(t, h, 1)
+	ns := testLoadNode(h, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*addressOwnerWait)
+	defer cancel()
+
+	if err := h.SyncRequestAddObserverWithIdentity(ctx, 1, 2, addr, identity, 0); err != nil {
+		t.Fatalf("SyncRequestAddObserverWithIdentity: %v", err)
+	}
+	if !waitUntil(addressOwnerWait, func() bool { return h.transport.ConnectionCount() == 1 }) {
+		t.Fatalf("%d connections after the add, want 1", h.transport.ConnectionCount())
+	}
+
+	beforeNextDelivery(t, func() {
+		gate.holdApplyWith(ctx, t, h, func() (*RequestState, error) {
+			return h.RequestRemoveNode(ctx, 1, 2, 0)
+		})
+		if !waitUntil(addressOwnerWait, func() bool { return ns.peer.IsRemoved(2) }) {
+			t.Fatalf("the removal did not commit within %v", addressOwnerWait)
+		}
+		h.sweepPendingProposals(ns, time.Now().Add(time.Hour))
+		requireAddress(t, h, 2, "", "after the rollback of the promotion")
+		if n := h.transport.ConnectionCount(); n != 1 {
+			t.Errorf("fixture: %d connections before the removal applied, want 1", n)
+		}
+	})
+	if rs, err := h.RequestAddNodeWithIdentity(ctx, 1, 2, addr, identity, 0); err == nil {
+		rs.Release()
+	}
+	open()
+	if !waitUntil(addressOwnerWait, func() bool { return h.transport.ConnectionCount() == 0 }) {
+		t.Errorf("%d connections after the removal applied, want 0", h.transport.ConnectionCount())
+	}
 }
