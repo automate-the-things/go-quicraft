@@ -131,6 +131,12 @@ func TestReleaseSBOMAssets(t *testing.T) {
 			if !strings.Contains(files, "*.cdx.json") || !strings.Contains(files, "*.cdx.json.sig") || !strings.Contains(files, "sbom-allowed-signers") || step.With["fail_on_unmatched_files"] != "true" {
 				t.Fatalf("release must require both SBOM and signature assets: %v", step.With)
 			}
+			// Updating an existing release, the action keeps its draft state
+			// unless the input is set: a retry of a release whose draft
+			// exists would end with the draft still unpublished.
+			if step.With["draft"] != "false" {
+				t.Fatalf("the publish step must set draft: false, so a retry publishes an existing draft: %v", step.With)
+			}
 			for _, family := range []string{"toolchain", "integration"} {
 				asset := "/release-image-sboms/" + family + ".cdx.json"
 				if !strings.Contains(files, asset+"\n") || !strings.Contains(files, asset+".sig") {

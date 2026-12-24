@@ -1109,6 +1109,9 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: v${{ needs.validate.outputs.version }}
           prerelease: ${{ needs.validate.outputs.prerelease }}
+          # Set explicitly: on an existing release the action keeps its draft
+          # state otherwise, and a retry would leave the draft unpublished.
+          draft: false
           body_path: release-notes.md
           fail_on_unmatched_files: true
           files: |
