@@ -263,6 +263,26 @@ func (m *memLogDB) GetBootstrap(shardID, replicaID uint64) (Bootstrap, bool, err
 	return b, ok, nil
 }
 
+func (m *memLogDB) RelocateNode(shardID, replicaID uint64, dataDir, snapshotPath string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrClosed
+	}
+	key := nodeKey{shardID, replicaID}
+	b, ok := m.bootstrap[key]
+	if !ok {
+		return ErrNoBootstrap
+	}
+	b.DataDir = dataDir
+	m.bootstrap[key] = b
+	if ss, ok := m.snapshots[key]; ok {
+		ss.Filepath = snapshotPath
+		m.snapshots[key] = ss
+	}
+	return nil
+}
+
 func (m *memLogDB) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -2543,6 +2563,22 @@ func TestLogReaderIndexRangeWithEntriesAfterSnapshot(t *testing.T) {
 	first, last := lr.IndexRange()
 	if first != 101 || last != 105 {
 		t.Errorf("IndexRange() = (%d, %d), want (101, 105)", first, last)
+	}
+}
+
+// TestLogReaderIndexRangeSnapshotOnly pins the empty range a snapshot leaves:
+// after ApplySnapshot at N with no entry past it, IndexRange returns
+// (N+1, N), first above last, and not the (0, 0) of a reader that has
+// neither entries nor a snapshot.
+func TestLogReaderIndexRangeSnapshotOnly(t *testing.T) {
+	db := newMemLogDB()
+	lr := NewLogReader(1, 1, db)
+	if err := lr.ApplySnapshot(proto.Snapshot{Index: 100, Term: 5}); err != nil {
+		t.Fatalf("ApplySnapshot: %v", err)
+	}
+	first, last := lr.IndexRange()
+	if first != 101 || last != 100 {
+		t.Errorf("IndexRange() after a snapshot at 100 = (%d, %d), want (101, 100)", first, last)
 	}
 }
 

@@ -34,8 +34,9 @@ package proto
 // length-discriminated. See UnmarshalFrom.
 type ConfigChange struct {
 	// ConfigChangeID is the configuration the change is made against: the
-	// current Membership.ConfigChangeID. A mismatch is refused as stale, and
-	// 0 skips the check unless MustMatchConfigChangeID is set.
+	// current Membership.ConfigChangeID. A nonzero ID that does not match is
+	// refused as stale; 0 skips the check unless MustMatchConfigChangeID is
+	// set. It is not the log index of the change.
 	ConfigChangeID uint64
 	// Type is the change type: AddNode, RemoveNode, AddNonVoting,
 	// AddWitness, UpdateWitnessPolicy, or UpdateWireVersion.

@@ -155,8 +155,12 @@ type TransportConfig struct {
 	// above it.
 	MaxStreamPoolSize int
 
-	// MaxSnapshotReceiveRate is the maximum inbound snapshot bandwidth in
-	// bytes per second per connection. Default: 256 MB/s.
+	// MaxSnapshotReceiveRate is the target inbound snapshot bandwidth in
+	// bytes per second for each snapshot transfer, not for each connection.
+	// The receiver waits after each chunk to hold it, at most 5 seconds per
+	// chunk, so a transfer of large chunks can run faster than a low rate.
+	// Transfers are limited one by one, so the total inbound rate can reach
+	// this value times MaxConcurrentSnapshotReceives. Default: 256 MB/s.
 	MaxSnapshotReceiveRate int64
 
 	// MaxConcurrentSnapshotReceives is the maximum number of concurrent
@@ -244,13 +248,17 @@ type TransportConfig struct {
 	// buffers prevent packet drops under burst traffic, especially in
 	// multi-node clusters where many QUIC connections share the same
 	// socket. Default: 7 MB; SetDefaults replaces 0 with it. A negative
-	// value leaves SO_RCVBUF unset, so the socket keeps the OS default.
+	// value makes go-quicraft set nothing, but quic-go still tries to raise
+	// a small buffer itself. Linux cuts a request above net.core.rmem_max
+	// to that maximum and reports no error.
 	UDPRecvBufSize int
 
 	// UDPSendBufSize is the SO_SNDBUF size for the UDP socket. Larger
 	// buffers allow more outbound packets to be queued before blocking.
-	// Default: 7 MB; SetDefaults replaces 0 with it. A negative value leaves
-	// SO_SNDBUF unset, so the socket keeps the OS default.
+	// Default: 7 MB; SetDefaults replaces 0 with it. A negative value makes
+	// go-quicraft set nothing, but quic-go still tries to raise a small
+	// buffer itself. Linux cuts a request above net.core.wmem_max to that
+	// maximum and reports no error.
 	UDPSendBufSize int
 
 	// Enable0RTT enables QUIC 0-RTT reconnection for reduced latency on
