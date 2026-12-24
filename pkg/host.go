@@ -4456,8 +4456,8 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 		return nil, err
 	}
 
-	// Shared disk full flag set by the WAL's disk monitor callback and
-	// read by Host.HealthCheck(). Allocated before the WAL is opened so
+	// Shared disk full flag, published by diskFullState from the WAL's
+	// monitor and the proposal gate, read by Host.HealthCheck(). Allocated before the WAL is opened so
 	// the callback closure captures the same atomic as the Host struct.
 	var diskFullFlag atomic.Bool
 	// diskGate refuses proposals below the WAL's own full threshold; built
@@ -10769,6 +10769,18 @@ func (h *Host) advanceImportLogFloor(shardID, replicaID, index uint64) error {
 	// the floor is already advanced (a re-import of the same artifact is then
 	// refused as out of date). Log it for the operator instead.
 	if compactErr := h.logdb.Compact(shardID, replicaID); compactErr != nil {
+		// A compaction that stopped the log store (a failed directory flush
+		// after its unlinks) still leaves the restore complete, but the whole
+		// store has stopped: every later write of every shard of this host is
+		// refused until the host restarts. Say so: the
+		// warning below would read as if nothing needed doing.
+		if errors.Is(compactErr, waldb.ErrDBPoisoned) {
+			h.logger.Error("imported snapshot recorded and log floor advanced, but "+
+				"the log store has stopped after WAL segment garbage collection; "+
+				"no shard of this host can write until the host is restarted",
+				"shard_id", shardID, "replica_id", replicaID, "error", compactErr)
+			return nil
+		}
 		h.logger.Warn("imported snapshot recorded and log floor advanced, but WAL "+
 			"segment garbage collection failed; the restore is complete and the "+
 			"obsolete segments will be reclaimed by a later compaction",
@@ -15570,9 +15582,10 @@ func newProposalDiskGate(cfg config.HostConfig, gateOpts []waldb.DiskMonitorOpti
 // and then reads the flag either monitor sets. It does not republish the
 // gate's refusal into the flag: a stale refusal stored after a concurrent
 // recovery would keep the flag set with no transition left to clear it. The
-// gate publishes its own transitions under its mutex, and HealthCheck reads
-// the gate's Full state, so DiskOK stays false while the gate refuses even
-// after the WAL's monitor (with its higher threshold) has recovered.
+// gate publishes its own transitions under its mutex. HealthCheck reads only
+// the flag, the state diskFullState reconciles from both monitors' newest
+// samples, so DiskOK can recover on a newer healthy WAL sample while the
+// gate's latch still refuses until the next proposal re-samples it.
 func (h *Host) proposalDiskFull() bool {
 	if h.diskGate != nil && h.diskGate.MaybeCheck() != nil {
 		return true
