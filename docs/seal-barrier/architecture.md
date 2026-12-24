@@ -236,9 +236,10 @@ deployments you are in:
 | `(nil, nil)` | the **root key only**; the barrier derives epoch DEKs and encrypts itself | fully active |
 | a non-nil `SymmetricEncrypter` | the **entire data path**; the root key need never enter process memory | entirely bypassed |
 
-`(nil, nil)` is correct and intended, not an unimplemented stub. Every
-non-hardware strategy returns it, including this repository's `SoftwareStrategy`
-and `NoneStrategy`.
+`(nil, nil)` is correct and intended, not an unimplemented stub.
+`SoftwareStrategy` returns it. `NoneStrategy` does not: it returns a non-nil
+identity encryptor, and a strategy with the ID `StrategyNone` that returns nil
+is refused by `Unseal` with `ErrNoBarrierEncryptor`.
 
 Delegation is total. A non-nil encryptor bypasses epoch DEK derivation, the
 `[epoch][algID]` header, the nonce-reuse tracker, the SP 800-38D invocation
@@ -434,8 +435,9 @@ makes single-writer a guarantee.
   itself. A strategy that supplies its own encryptor returns that encryptor's
   errors: with `StrategyNone` and no context, a short frame is
   `ErrCiphertextTooShort` and a frame an encrypting strategy wrote is
-  `ErrNoneStrategyEncryptedData`. A non-empty context on an encryptor without
-  AAD capability, `StrategyNone` included, is `ErrHardwareMode`.
+  `ErrNoneStrategyEncryptedData`. A non-empty context is `ErrHardwareMode` on a
+  delegated encryptor with no AAD capability, `StrategyNone` included, or one
+  that declares it and failed the probe.
 - **Metadata leaks.** The outer WAL framing (`CRC32`, `Length`, `Type`,
   `DurSeq`, `GenStart`) and the frame's `Epoch` and `AlgID` are unencrypted, so a reader of the file sees record size
   distribution, record type, and rotation epoch. Accepted: an attacker with

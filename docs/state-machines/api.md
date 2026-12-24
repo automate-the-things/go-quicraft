@@ -169,8 +169,11 @@ func (c *CachedDiskStateMachine) CacheStats() (hits, misses uint64)
 | Response | a `DiskStateMachine` that also implements `NALookup` and `Hasher` |
 | Errors | `*CacheMaxEntriesError` (`MaxEntries` not positive), `*InvalidCacheConfigError` (`ExtractKV` nil) |
 
-- Affected keys are invalidated before the inner write, so a racing read
-  misses instead of returning a stale value.
+- The one key `ExtractKV` returns for a command is invalidated before the inner
+  write, so a racing read misses instead of returning a stale value. Any other
+  key the command changes is not invalidated: do not use the cache with commands
+  that change more than one key. An empty key skips the entry; a key with a nil
+  value is treated as a delete.
 - Cache hits return an owned copy.
 - A state machine with conditional operations (compare-and-set, put-if-absent,
   delete-if-match) must set `EntryApplied`. The cache is filled from the value

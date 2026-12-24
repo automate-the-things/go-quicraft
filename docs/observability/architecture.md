@@ -111,7 +111,7 @@ so `IncUnauthorizedMessageDropped` separates the cases:
 | Reason | Meaning |
 |---|---|
 | `unknown_member` | No configuration this replica holds (committed, pending in its own log, or `Config.MemberIdentities`) names the sender. Transient during a membership change. If it persists for a leader, this replica missed the change that added it: restart it with a `Config.MemberIdentities` that names the leader. |
-| `identity_mismatch` | Committed membership records a node identity for the claimed replica and the connection presented a different one, so the sender does not hold that replica's private key. A forged `From`, or a stale identity after a key rotation. Never routine. |
+| `identity_mismatch` | The connection's identity is not the one held for the claimed replica by the committed membership, a config change pending in this replica's log, or `Config.MemberIdentities`; or the committed membership binds that identity to another replica. A forged `From`, a stale identity after a key rotation, or a wrong `Config.MemberIdentities` entry. Never routine. |
 | `removed_identity` | The connection's authenticated identity belongs to a replica the shard removed, and it is claiming some other replica's ID. No accident produces this shape; alert on it. |
 | `removed_replica` | A removed replica that has not yet learned of its removal. Usually benign. |
 | `missing_identity` | Committed membership records no identity for a replica the configuration names. Admission requires one on every host with a transport, so the configuration was written without it; wipe and re-bootstrap. |
@@ -158,8 +158,11 @@ logged at ERROR with the shard and event.
 The remaining callbacks run inline on the goroutine that produced the event and
 must not block: connection events and the other snapshot-transfer events
 (`OnSnapshotReceived`, `OnSnapshotSendStarted`, `OnSnapshotSent`,
-`OnSnapshotSendAborted`) on transport goroutines, disk events on the WAL write path, `OnMembershipChanged` on the
-apply path, and `OnNodeReady`, `OnNodeUnloaded`, `OnNodeDeleted`,
+`OnSnapshotSendAborted`) on transport goroutines, `OnLogDBDiskWarning` on the WAL
+write path, `OnLogDBDiskFull` on the WAL write path or on the goroutine calling
+a propose method or `ImportSnapshot` (whichever disk check trips first),
+`OnMembershipChanged` on the apply path, and `OnNodeReady`, `OnNodeUnloaded`,
+`OnNodeDeleted`,
 `OnProposalDropped`, `OnReadIndexDropped` and `OnNodeHostShuttingDown` on the
 goroutine calling the `Host` method that caused them.
 

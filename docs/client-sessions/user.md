@@ -63,7 +63,7 @@ defer rs.Release()
 
 r := <-rs.ResultC()
 if r.Err != nil {
-	return r.Err // the session is unchanged; retry with it
+	return r.Err // the session is unchanged; retry the same command with it
 }
 session.ProposalCompleted() // advance to the next series
 ```

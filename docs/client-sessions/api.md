@@ -58,8 +58,8 @@ func (h *Host) SyncProposeWithSession(ctx context.Context, session *Session, cmd
 
 - A session serves one proposal at a time. `ProposeWithSession` reserves the
   session's current series for the returned `RequestState`; the reservation is
-  released by `session.ProposalCompleted()`, by an error result, or by
-  `RequestState.Release()`.
+  released by `session.ProposalCompleted()`, by an error result, by
+  `RequestState.Release()`, or at once when the submit itself is refused.
 - After a successful `ProposeWithSession` result, call
   `session.ProposalCompleted()` to advance the series. `SyncProposeWithSession`
   does this for you.
