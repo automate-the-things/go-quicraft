@@ -78,6 +78,7 @@ fixtures=(
 	pkg/logdb/waldb/testdata/golden/record-relocate.bin
 	pkg/logdb/waldb/testdata/golden/retired.bin
 	pkg/logdb/waldb/testdata/golden/floors.bin
+	pkg/logdb/waldb/testdata/golden/record-log-hold.bin
 	pkg/internal/engine/testdata/golden/snapshot-meta.bin
 	pkg/internal/engine/testdata/golden/snapshot-frame-aad.bin
 	pkg/testdata/golden/export-artifact.bin
@@ -109,6 +110,7 @@ pkg/logdb/waldb/testdata/golden/record-compact.bin pkg/logdb/waldb/db.go payload
 pkg/logdb/waldb/testdata/golden/record-relocate.bin pkg/logdb/waldb/db.go payloadTypeRelocate
 pkg/logdb/waldb/testdata/golden/retired.bin pkg/logdb/waldb/retired.go retiredMagic
 pkg/logdb/waldb/testdata/golden/floors.bin pkg/logdb/waldb/compaction_floor.go floorsMagic
+pkg/logdb/waldb/testdata/golden/record-log-hold.bin pkg/logdb/waldb/db.go payloadTypeLogHold
 pkg/internal/engine/testdata/golden/snapshot-meta.bin pkg/internal/engine/snapshot_meta.go snapshotMetaVersion
 pkg/internal/engine/testdata/golden/snapshot-frame-aad.bin pkg/internal/engine/snapshot_meta.go snapshotAADMagic
 pkg/testdata/golden/export-artifact.bin pkg/host.go snapshotArtifactVersion

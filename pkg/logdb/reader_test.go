@@ -1068,7 +1068,11 @@ func TestLogReaderConcurrentReadersAndWriter(t *testing.T) {
 		for i := uint64(51); i <= 150; i++ {
 			newEntries := makeEntries(i, 1, 2)
 			db.addEntries(shardID, replicaID, newEntries)
-			mustSetRange(t, lr, i, 1)
+			// t.Fatal must not be called off the test goroutine.
+			if err := lr.SetRange(i, 1); err != nil {
+				t.Errorf("concurrent SetRange(%d, 1) error: %v", i, err)
+				return
+			}
 			lr.SetState(proto.State{Term: 2, Vote: 1, Commit: i})
 		}
 	}()

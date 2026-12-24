@@ -1166,11 +1166,14 @@ func (s *StateMachine) NALookupBufContext(ctx context.Context, key []byte) (resu
 		return nil, nopRelease, false, ErrClosed
 	}
 
-	// Fast path: try NALookupInto with a pooled buffer.
+	// Fast path: try NALookupInto with a pooled buffer. lookupNAGuarded
+	// releases the read guard with defer, so a lookup that panics or calls
+	// runtime.Goexit leaves no lock held; the panic still propagates, and the
+	// pooled buffer the panicking lookup was writing into is not returned.
 	poolBuf := lookupBufPool.Get().(*[]byte)
-	filled, ok, lookupErr := s.sm.NALookupInto(key, *poolBuf)
-	if ok {
-		s.readGuard.RUnlock()
+	filled, path, lookupErr := s.lookupNAGuarded(key, poolBuf)
+	switch path {
+	case naPathInto:
 		if lookupErr != nil {
 			// Return the pool buffer unused on error.
 			*poolBuf = (*poolBuf)[:0]
@@ -1192,18 +1195,47 @@ func (s *StateMachine) NALookupBufContext(ctx context.Context, key []byte) (resu
 			})
 		}
 		return filled, rel, true, nil
+	case naPathAlloc:
+		return filled, nopRelease, true, lookupErr
+	default:
+		return nil, nopRelease, false, nil
 	}
+}
 
+// naLookupPath says which state machine call answered lookupNAGuarded.
+type naLookupPath uint8
+
+const (
+	// naPathNone: neither NALookupInto nor NALookup is supported.
+	naPathNone naLookupPath = iota
+	// naPathInto: NALookupInto answered into the pooled buffer.
+	naPathInto
+	// naPathAlloc: NALookupInto is not supported and NALookup answered
+	// with a buffer of its own; the pooled buffer is already back in the pool.
+	naPathAlloc
+)
+
+// lookupNAGuarded runs the state machine's NALookupInto into poolBuf and,
+// when that is not supported, returns poolBuf to the pool and runs NALookup.
+// The caller holds the read guard; lookupNAGuarded releases it with defer, so
+// it is released before the result reaches the caller and also when the
+// state machine panics or calls runtime.Goexit. A panic propagates, and
+// poolBuf is then not returned to the pool: the state machine may still hold
+// it.
+func (s *StateMachine) lookupNAGuarded(key []byte, poolBuf *[]byte) ([]byte, naLookupPath, error) {
+	defer s.readGuard.RUnlock()
+	filled, ok, err := s.sm.NALookupInto(key, *poolBuf)
+	if ok {
+		return filled, naPathInto, err
+	}
 	// NALookupInto not supported — return the pool buffer unused.
 	lookupBufPool.Put(poolBuf)
-
 	// Slow path: fall back to standard NALookup (allocates).
-	result2, ok2, err2 := s.sm.NALookup(key)
-	s.readGuard.RUnlock()
-	if ok2 {
-		return result2, nopRelease, true, err2
+	result, ok, err := s.sm.NALookup(key)
+	if ok {
+		return result, naPathAlloc, err
 	}
-	return nil, nopRelease, false, nil
+	return nil, naPathNone, nil
 }
 
 // nopRelease is a no-op release function returned when no pool buffer was used.
