@@ -414,6 +414,12 @@ type HostConfig struct {
 	// while an apply goroutine still touches state the caller is about to free
 	// — so this is a documented limit rather than a bug to configure around.
 	// The shards still applying at shutdown are logged before the wait begins.
+	//
+	// Close also waits, with no timeout, for every snapshot send still
+	// running when the engine has stopped (each ends when it completes or a
+	// chunk deadline passes; Close logs a WARN when the wait passes 2s), for
+	// a StopShard or StopReplica still closing its state machine, and for an
+	// ImportSnapshot it cancelled whose reader is still blocked in Read.
 	ShutdownTimeout time.Duration
 
 	// MaxWALDiskSize is a disk ceiling in bytes for the filesystem holding
