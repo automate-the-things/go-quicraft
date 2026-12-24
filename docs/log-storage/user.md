@@ -284,7 +284,11 @@ A repair can cut a replica's snapshot record while the log stays compacted past
 it. `StartShard` then fails with a `*quicraft.HostInitError` that wraps
 `logdb.ErrLogGapDetected`, and applies nothing. Restore that replica from a
 backup or from an exported snapshot whose index is at or above the index the
-log is compacted to; otherwise replace it with a new replica. An exported
+log is compacted to; otherwise replace it with a new replica. The error reports
+only a lower bound of that index (the snapshot index + 1); to read the exact
+index, open the stopped node's WAL with `waldb.Open` and call
+`(*waldb.DB).CompactedTo(shardID, replicaID)` before you choose the snapshot to
+import. An exported
 snapshot below that index is imported without an error, but the next start is
 refused again. The import refuses to overwrite a snapshot directory it did not
 create, so remove the directory a lost snapshot record named before importing
