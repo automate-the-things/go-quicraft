@@ -6563,6 +6563,10 @@ func (h *Host) teardownShard(ns *nodeState, shardID uint64, pendingErr error) er
 // SyncPropose proposes cmd through Raft consensus and blocks until the
 // result is available or ctx is cancelled. Handles RequestState lifecycle
 // internally.
+//
+// The host keeps cmd without copying it: the caller must not change the
+// slice's contents after the call, even once it has returned, because the
+// entry may still be held in the in-memory log or in flight to peers.
 func (h *Host) SyncPropose(ctx context.Context, shardID uint64, cmd []byte) (sm.Result, error) {
 	rs, err := h.Propose(ctx, shardID, cmd)
 	if err != nil {
@@ -6865,6 +6869,10 @@ func nopHostRelease() {}
 
 // Propose submits an asynchronous proposal through Raft. Returns a
 // RequestState that the caller must poll via Result and release via Release.
+//
+// The host keeps cmd without copying it: the caller must not change the
+// slice's contents after the call returns, because the entry may still be
+// queued, held in the in-memory log or in flight to peers.
 func (h *Host) Propose(ctx context.Context, shardID uint64, cmd []byte) (*RequestState, error) {
 	// A context that is ALREADY done must not submit work. Without this the
 	// caller's outcome is decided by a select over two ready cases — the
