@@ -22,6 +22,7 @@
 package waldb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"os"
@@ -848,5 +849,85 @@ func TestReplaySnapshotRoundTripsEveryMembershipField(t *testing.T) {
 		if !m.Removed[k] {
 			t.Fatalf("Removed[%d] lost in round trip", k)
 		}
+	}
+}
+
+// TestCrashBetweenStateAndSnapshotOfOneUpdate pins what a crash between the
+// state record and the snapshot record of one Update leaves behind. saveUpdate
+// writes an Update's entries, then its state, then its snapshot, and a torn
+// WAL keeps a prefix, so the state can survive without the snapshot written
+// with it. The test cuts the segment right after the state record: the store
+// then reads back the new state, no snapshot, and the entries of the earlier
+// Update. Recovery is what lowers the commit index to what the log holds.
+//
+// The cut offset comes from a twin directory that receives the same writes
+// with the snapshot left out of the last Update; Close truncates a segment to
+// its written size, so the twin's length is the end of the state record.
+func TestCrashBetweenStateAndSnapshotOfOneUpdate(t *testing.T) {
+	const shardID, replicaID = 3, 1
+	opts := []Option{WithNoSync(true), WithBlockSize(1024), WithMaxFileSize(64 * 1024)}
+	write := func(dir string, withSnapshot bool) {
+		db, err := Open(dir, opts...)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if err := db.SaveState([]logdb.Update{{
+			ShardID: shardID, ReplicaID: replicaID,
+			Entries: []logdb.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 1}, {Index: 3, Term: 1}},
+			State:   logdb.State{Term: 1, Vote: replicaID, Commit: 3},
+		}}); err != nil {
+			t.Fatalf("SaveState(entries 1..3): %v", err)
+		}
+		u := logdb.Update{
+			ShardID: shardID, ReplicaID: replicaID,
+			State: logdb.State{Term: 1, Vote: replicaID, Commit: 5},
+		}
+		if withSnapshot {
+			u.Snapshot = logdb.Snapshot{Index: 5, Term: 1}
+		}
+		if err := db.SaveState([]logdb.Update{u}); err != nil {
+			t.Fatalf("SaveState(state and snapshot at 5): %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}
+
+	stateOnlyDir, fullDir := t.TempDir(), t.TempDir()
+	write(stateOnlyDir, false)
+	write(fullDir, true)
+
+	stateEnd, err := os.ReadFile(filepath.Join(stateOnlyDir, soleSegmentRel(t, stateOnlyDir, shardID)))
+	if err != nil {
+		t.Fatalf("read twin segment: %v", err)
+	}
+	fullPath := filepath.Join(fullDir, soleSegmentRel(t, fullDir, shardID))
+	full, err := os.ReadFile(fullPath)
+	if err != nil {
+		t.Fatalf("read segment: %v", err)
+	}
+	if len(full) <= len(stateEnd) || !bytes.Equal(full[:len(stateEnd)], stateEnd) {
+		t.Fatalf("fixture: the twin segment (%d bytes) is not a prefix of the full one (%d bytes)",
+			len(stateEnd), len(full))
+	}
+	if err := os.Truncate(fullPath, int64(len(stateEnd))); err != nil {
+		t.Fatalf("cut the snapshot record: %v", err)
+	}
+
+	db, err := Open(fullDir, opts...)
+	if err != nil {
+		t.Fatalf("Open after the cut: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	st, _, err := db.ReadState(shardID, replicaID)
+	if err != nil || st.Commit != 5 {
+		t.Fatalf("ReadState = (commit %d, %v), want commit 5: the state record precedes the cut", st.Commit, err)
+	}
+	if _, err := db.GetSnapshot(shardID, replicaID); !errors.Is(err, logdb.ErrNoSnapshot) {
+		t.Fatalf("GetSnapshot = %v, want ErrNoSnapshot: the snapshot record was cut", err)
+	}
+	first, n, err := db.EntryRange(shardID, replicaID)
+	if err != nil || first != 1 || n != 3 {
+		t.Fatalf("EntryRange = (%d, %d, %v), want (1, 3, nil)", first, n, err)
 	}
 }

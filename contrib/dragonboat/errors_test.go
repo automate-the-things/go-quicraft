@@ -116,6 +116,9 @@ func TestIsTempError_TemporaryErrors(t *testing.T) {
 		// A raw quicraft not-leader error reaching a migrated retry loop must
 		// not be treated as fatal: an election is a routine, temporary state.
 		{"ErrNotLeader", ErrNotLeader},
+		// A leadership transfer in flight ends on its own; the translated
+		// error must be retryable.
+		{"translated ErrTransferInProgress", translateError(quicraft.ErrTransferInProgress)},
 		{"wrapped ErrTimeout", fmt.Errorf("context: %w", ErrTimeout)},
 	}
 
@@ -190,6 +193,7 @@ func TestTranslateError_MapsQuicraftToDragonboat(t *testing.T) {
 		{"InvalidRange", quicraft.ErrInvalidRange, ErrInvalidRange},
 		{"ReplicaNotFound", quicraft.ErrReplicaNotFound, ErrReplicaNotFound},
 		{"NotLeader", quicraft.ErrNotLeader, ErrShardNotReady},
+		{"TransferInProgress", quicraft.ErrTransferInProgress, ErrShardNotReady},
 		{"StaleConfigChange", quicraft.ErrStaleConfigChange, ErrStaleConfigChange},
 		{"SnapshotNotFound", quicraft.ErrSnapshotNotFound, ErrSnapshotNotFound},
 		{"SnapshotInProgress", quicraft.ErrSnapshotInProgress, ErrSnapshotInProgress},
@@ -326,7 +330,7 @@ func TestTranslateError_PackageLevelMappings(t *testing.T) {
 		t.Fatal("errorMappings package-level variable must not be nil")
 	}
 
-	const expectedCount = 42
+	const expectedCount = 43
 	if len(errorMappings) != expectedCount {
 		t.Errorf("errorMappings has %d entries, want %d", len(errorMappings), expectedCount)
 	}

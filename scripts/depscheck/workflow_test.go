@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -208,7 +209,43 @@ func newForge(t *testing.T) *forge {
 // testGitEnv is the environment of every git command of a test repository in
 // this package: no global or system configuration, and gitFixtureSettings.
 func testGitEnv() []string {
-	return gitFixtureEnv(append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"))
+	var env []string
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if slices.Contains(gitRepositoryVars, name) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return gitFixtureEnv(append(env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"))
+}
+
+// gitRepositoryVars name a repository, a work tree or a part of one: set by
+// the caller (a git hook, a make run inside a worktree), they would point the
+// fixture's git at the caller's repository instead of the temporary one.
+var gitRepositoryVars = []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+	"GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"}
+
+// TestWorkflowGitFixtureIgnoresCallerRepository runs the fixture's `git init` with GIT_DIR set to an empty
+// directory: testGitEnv drops it, so the repository is made in the
+// fixture's directory and the caller's is not touched. It uses t.Setenv, so
+// it does not run in parallel.
+func TestWorkflowGitFixtureIgnoresCallerRepository(t *testing.T) {
+	callerDir := t.TempDir()
+	t.Setenv("GIT_DIR", callerDir)
+	dir := t.TempDir()
+	cmd := exec.CommandContext(t.Context(), "git", "init", "-q")
+	cmd.Dir = dir
+	cmd.Env = testGitEnv()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		t.Errorf("git init made no .git in the fixture's directory: %v", err)
+	}
+	if entries, err := os.ReadDir(callerDir); err != nil || len(entries) != 0 {
+		t.Errorf("git init wrote into the caller's GIT_DIR %s (%d entries, err %v)", callerDir, len(entries), err)
+	}
 }
 
 // TestGitFixturesRunNoBackgroundMaintenance: TestGitBase's repository and the

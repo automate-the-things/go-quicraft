@@ -197,18 +197,37 @@ func TestMessageBatchReset(t *testing.T) {
 	mb := MessageBatch{
 		BinVer:        WireVersion,
 		DeploymentID:  1,
+		SourceEpoch:   2,
+		MaxBinVer:     WireVersion,
 		SourceAddress: "addr",
 		Requests:      []Message{{Type: Heartbeat}},
 	}
 	mb.Reset()
-	if mb.BinVer != 0 || mb.DeploymentID != 0 || mb.SourceAddress != "" {
-		t.Fatal("Reset did not clear scalar fields")
+	if mb.BinVer != 0 {
+		t.Fatalf("Reset: BinVer = %d, want 0", mb.BinVer)
+	}
+	if mb.DeploymentID != 0 {
+		t.Fatalf("Reset: DeploymentID = %d, want 0", mb.DeploymentID)
+	}
+	if mb.SourceEpoch != 0 {
+		t.Fatalf("Reset: SourceEpoch = %d, want 0", mb.SourceEpoch)
+	}
+	if mb.MaxBinVer != 0 {
+		t.Fatalf("Reset: MaxBinVer = %d, want 0", mb.MaxBinVer)
+	}
+	if mb.SourceAddress != "" {
+		t.Fatalf("Reset: SourceAddress = %q, want empty", mb.SourceAddress)
 	}
 	if len(mb.Requests) != 0 {
 		t.Fatalf("Reset: len(Requests) = %d, want 0", len(mb.Requests))
 	}
 	if cap(mb.Requests) == 0 {
 		t.Fatal("Reset: cap(Requests) = 0, want preserved capacity")
+	}
+	// Every field of the struct must be covered above: a field added later
+	// without a check here fails this count.
+	if n := reflect.TypeOf(mb).NumField(); n != 6 {
+		t.Fatalf("MessageBatch has %d fields, the test checks 6: extend it", n)
 	}
 }
 

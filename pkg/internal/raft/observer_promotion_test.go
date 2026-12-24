@@ -324,14 +324,21 @@ func TestPromotion_LeaseReadPromiseIsRecordedBeforeAnyAck(t *testing.T) {
 	}
 	r.setTickInterval(10 * time.Millisecond)
 	anchor := r.voteHoldStart
-	r.now = func() time.Time { return anchor.Add(time.Hour) }
+	span := r.electionSpan
+	// Promote halfway through the observer's own hold-down, which lasts one
+	// election span: the promise must still be recorded, and the hold-down
+	// must still end.
+	r.now = func() time.Time { return anchor.Add(span / 2) }
 
 	if w := r.voteWindow(); w != 0 {
 		t.Fatalf("fixture: an observer promised a vote window of %d", w)
 	}
+	if got := r.hardState().VoteWindow; got != 0 {
+		t.Fatalf("fixture: an observer recorded a vote window of %d", got)
+	}
 	if !r.voteHeldDown() {
 		t.Fatal("fixture: a LeaseRead observer's hold-down was expected to be " +
-			"unsized (held indefinitely); the test would prove nothing")
+			"running at promotion; the test would prove nothing")
 	}
 
 	r.checkSelfRole(true, false, false) // the committed promotion
@@ -347,9 +354,10 @@ func TestPromotion_LeaseReadPromiseIsRecordedBeforeAnyAck(t *testing.T) {
 		t.Fatalf("hard state VoteWindow after promotion = %d, want %d: the "+
 			"promise the next ack makes is not durable", got, want)
 	}
+	r.now = func() time.Time { return anchor.Add(span) }
 	if r.voteHeldDown() {
-		t.Fatal("the promoted replica's vote hold-down never ends: it can " +
-			"neither vote nor campaign")
+		t.Fatal("the promoted replica's vote hold-down outlasts the window it " +
+			"owes: it can neither vote nor campaign")
 	}
 }
 

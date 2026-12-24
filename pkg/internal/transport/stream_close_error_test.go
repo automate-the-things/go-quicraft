@@ -1,0 +1,287 @@
+// Copyright 2026 Jeremy Hahn
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package transport
+
+import (
+	"context"
+	"io"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/registry"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+)
+
+// streamCloseWait bounds each wait for a QUIC state change in these tests.
+const streamCloseWait = 5 * time.Second
+
+// newTLSSource returns an unstarted transport on mtls whose TLS configuration
+// the tests below use for a bare QUIC listener and a bare QUIC dialer.
+func newTLSSource(t *testing.T, mtls *MTLSConfig) *QUICTransport {
+	t.Helper()
+	tr, err := NewQUICTransport(Config{
+		ListenAddress: "127.0.0.1:0",
+		DeploymentID:  42,
+		MTLSConfig:    mtls,
+	}, newTestHandler(), registry.NewRegistry())
+	if err != nil {
+		t.Fatalf("NewQUICTransport failed: %v", err)
+	}
+	return tr
+}
+
+// waitDone fails the test unless done is closed within streamCloseWait.
+func waitDone(t *testing.T, done <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(streamCloseWait):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// TestStreamCloseErrorWriteAfterResetAndClose pins the error a write returns
+// on a stream the peer reset with QUICStreamErrFrameRejected when the peer has
+// also closed the connection since: the stream's *quic.StreamError, which the
+// send path reads as a frame rejection. quic-go v0.67.0 moved the stream's
+// reset ahead of the connection's error only in the check a write makes after
+// waiting, which a write reaches with both recorded only when both land while
+// it waits; a write that starts, or one that is waiting, when the reset
+// arrives returns the reset on v0.66.0 too. The send path's handling of either
+// result is covered by TestStreamCloseErrorNextSendRedials.
+func TestStreamCloseErrorWriteAfterResetAndClose(t *testing.T) {
+	src := newTLSSource(t, testMTLSConfig(t))
+	ln, err := quic.ListenAddr("127.0.0.1:0", src.listenerTLS(), &quic.Config{
+		HandshakeIdleTimeout: 3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), streamCloseWait)
+	defer cancel()
+	cc := src.currentTLS().client.Clone()
+	cc.ServerName = "127.0.0.1"
+	conn, err := quic.DialAddr(ctx, ln.Addr().String(), cc, &quic.Config{
+		HandshakeIdleTimeout: 3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.CloseWithError(0, "") }()
+
+	str, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	if _, err := str.Write([]byte{1}); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+
+	peerConn, err := ln.Accept(ctx)
+	if err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	peerStr, err := peerConn.AcceptStream(ctx)
+	if err != nil {
+		t.Fatalf("accept stream: %v", err)
+	}
+	if _, err := io.ReadFull(peerStr, make([]byte, 1)); err != nil {
+		t.Fatalf("peer read: %v", err)
+	}
+
+	peerStr.CancelRead(QUICStreamErrFrameRejected)
+	waitDone(t, str.Context().Done(), "the sender's stream context to end after the reset")
+	_ = peerConn.CloseWithError(0, "")
+	waitDone(t, conn.Context().Done(), "the sender's connection context to end after the close")
+
+	_, err = str.Write([]byte{2})
+	if err == nil {
+		t.Fatal("write on a reset stream of a closed connection succeeded")
+	}
+	if !isPeerFrameRejection(err) {
+		t.Fatalf("write error %v (%T) is not a peer frame rejection", err, err)
+	}
+}
+
+// frameArrival is one whole frame a rawFrameListener read.
+type frameArrival struct {
+	connSeq int64
+	conn    *quic.Conn
+	stream  *quic.Stream
+}
+
+// rawFrameListener is a bare QUIC listener that reads the transport's frames
+// on every stream of every connection and reports each one, numbering the
+// connections in the order they were accepted, from 1.
+type rawFrameListener struct {
+	ln       *quic.Listener
+	arrivals chan frameArrival
+	conns    atomic.Int64
+}
+
+func newRawFrameListener(t *testing.T, src *QUICTransport) *rawFrameListener {
+	t.Helper()
+	ln, err := quic.ListenAddr("127.0.0.1:0", src.listenerTLS(), &quic.Config{
+		HandshakeIdleTimeout: 3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	r := &rawFrameListener{ln: ln, arrivals: make(chan frameArrival, 64)}
+	t.Cleanup(func() { _ = ln.Close() })
+	go r.acceptConns()
+	return r
+}
+
+func (r *rawFrameListener) acceptConns() {
+	for {
+		conn, err := r.ln.Accept(context.Background())
+		if err != nil {
+			return
+		}
+		seq := r.conns.Add(1)
+		go func() {
+			for {
+				str, err := conn.AcceptStream(context.Background())
+				if err != nil {
+					return
+				}
+				go r.readFrames(seq, conn, str)
+			}
+		}()
+	}
+}
+
+func (r *rawFrameListener) readFrames(seq int64, conn *quic.Conn, str *quic.Stream) {
+	for {
+		length, _, err := ReadFrameHeader(str)
+		if err != nil {
+			return
+		}
+		if _, err := io.CopyN(io.Discard, str, int64(length)); err != nil {
+			return
+		}
+		select {
+		case r.arrivals <- frameArrival{connSeq: seq, conn: conn, stream: str}:
+		default:
+		}
+	}
+}
+
+// next returns the next frame read on connection seq, skipping frames on
+// other connections, or fails the test after timeout.
+func (r *rawFrameListener) next(t *testing.T, seq int64, timeout time.Duration) frameArrival {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case a := <-r.arrivals:
+			if a.connSeq == seq {
+				return a
+			}
+		case <-deadline:
+			t.Fatalf("no frame arrived on connection %d within %v (connections accepted: %d)",
+				seq, timeout, r.conns.Load())
+			return frameArrival{}
+		}
+	}
+}
+
+// pooledStream returns the sender's pooled stream for the key a send on
+// shardID uses, or nil.
+func pooledStream(tr *QUICTransport, target string, shardID uint64, isHeartbeat bool) *quic.Stream {
+	idx := tr.streamIndexFor(shardID, isHeartbeat)
+	shard := &tr.streamShards[idx&(streamShardCount-1)]
+	shard.mu.RLock()
+	defer shard.mu.RUnlock()
+	return shard.streams[streamKey{target: target, idx: idx}]
+}
+
+// TestStreamCloseErrorNextSendRedials checks that once the peer has reset the
+// pooled stream with QUICStreamErrFrameRejected and then closed the
+// connection, the next send to that target dials a second connection and its
+// frame arrives well inside the write deadline, on the data path and on the
+// heartbeat path. It must hold whichever error the quic-go version returns
+// from a write on that stream (see TestStreamCloseErrorWriteAfterResetAndClose).
+func TestStreamCloseErrorNextSendRedials(t *testing.T) {
+	cases := []struct {
+		name        string
+		isHeartbeat bool
+		deadline    time.Duration
+		msg         proto.Message
+	}{
+		{
+			name:     "data",
+			deadline: sendWriteDeadline,
+			msg:      proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 1},
+		},
+		{
+			name:        "heartbeat",
+			isHeartbeat: true,
+			deadline:    heartbeatWriteDeadline,
+			msg:         proto.Message{Type: proto.Heartbeat, ShardID: 1, From: 1, To: 2, Term: 1},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mtls := testMTLSConfig(t)
+			src := newTLSSource(t, mtls)
+			peer := newRawFrameListener(t, src)
+			target := peer.ln.Addr().String()
+
+			reg := registry.NewRegistry()
+			sender, err := NewQUICTransport(Config{
+				ListenAddress: "127.0.0.1:0",
+				DeploymentID:  42,
+				MTLSConfig:    mtls,
+			}, newTestHandler(), reg)
+			if err != nil {
+				t.Fatalf("NewQUICTransport(sender) failed: %v", err)
+			}
+			if err := sender.Start(); err != nil {
+				t.Fatalf("sender.Start failed: %v", err)
+			}
+			defer func() { _ = sender.Stop() }()
+			reg.Register(1, 2, target)
+
+			sender.Send([]proto.Message{tc.msg})
+			first := peer.next(t, 1, streamCloseWait)
+
+			str := pooledStream(sender, target, tc.msg.ShardID, tc.isHeartbeat)
+			if str == nil {
+				t.Fatal("the first send left no pooled stream")
+			}
+			conn, ok := pooledConn(sender, target)
+			if !ok {
+				t.Fatal("the first send left no pooled connection")
+			}
+
+			first.stream.CancelRead(QUICStreamErrFrameRejected)
+			waitDone(t, str.Context().Done(), "the pooled stream's context to end after the reset")
+			_ = first.conn.CloseWithError(0, "")
+			waitDone(t, conn.Context().Done(), "the pooled connection's context to end after the close")
+
+			start := time.Now()
+			sender.Send([]proto.Message{tc.msg})
+			peer.next(t, 2, tc.deadline/2)
+			t.Logf("frame on the second connection after %v", time.Since(start))
+		})
+	}
+}
