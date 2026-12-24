@@ -1138,12 +1138,22 @@ func (t *QUICTransport) CloseMember(identity string) int {
 	var (
 		pooled []pooledConn
 		others []*quic.Conn
+		// live counts the connections not yet closed when collected: one
+		// that an earlier call, its peer or a stop already closed may stay
+		// in a map until its owner removes it, and is not counted again.
+		live int
 	)
+	countLive := func(conn *quic.Conn) {
+		if conn.Context().Err() == nil {
+			live++
+		}
+	}
 	t.connMu.Lock()
 	for target, conn := range t.conns {
 		if t.connPeer[conn] != identity {
 			continue
 		}
+		countLive(conn)
 		pooled = append(pooled, pooledConn{target: target, conn: conn})
 		delete(t.connPeer, conn)
 		delete(t.conns, target)
@@ -1153,6 +1163,7 @@ func (t *QUICTransport) CloseMember(identity string) int {
 	// closeAfterDrain finds the entry gone and does not close it again.
 	for conn := range t.draining {
 		if peerNodeIdentity(conn) == identity {
+			countLive(conn)
 			others = append(others, conn)
 			delete(t.draining, conn)
 		}
@@ -1160,6 +1171,7 @@ func (t *QUICTransport) CloseMember(identity string) int {
 	// A pending dial whose entry is gone is never pooled: see dialAndPool.
 	for conn, presented := range t.pending {
 		if presented == identity {
+			countLive(conn)
 			others = append(others, conn)
 			delete(t.pending, conn)
 		}
@@ -1171,6 +1183,7 @@ func (t *QUICTransport) CloseMember(identity string) int {
 	// matched here too.
 	t.inboundConns.Range(func(k, _ any) bool {
 		if conn, ok := k.(*quic.Conn); ok && peerNodeIdentity(conn) == identity {
+			countLive(conn)
 			others = append(others, conn)
 		}
 		return true
@@ -1185,7 +1198,7 @@ func (t *QUICTransport) CloseMember(identity string) int {
 	for _, p := range pooled {
 		t.evictStreamsOwnedBy(p.target, p.conn)
 	}
-	closed := len(pooled) + len(others)
+	closed := live
 	if closed > 0 {
 		supervise.LogContained(func() {
 			slog.Info("closed connections of member", "identity", identity, "connections", closed)
