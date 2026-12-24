@@ -130,7 +130,9 @@ type MetricsConfig struct {
 	// that lands on every other tenant of that Prometheus and not only on the operator who enabled it.
 	//
 	// Disabling it never costs an alert. The signals worth paging on keep
-	// their shard_id in BOTH modes: elections (leader change), dropped
+	// their shard_id in BOTH modes: elections (rounds of vote requests
+	// sent; a pre-vote and a vote round each count one, and a single-voter
+	// shard sends none), dropped
 	// proposals, transport message and snapshot drops, and every security
 	// counter. What aggregates is the volume-and-latency telemetry, whose
 	// per-shard breakdown is a debugging luxury rather than an alerting

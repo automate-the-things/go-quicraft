@@ -2919,10 +2919,11 @@ func (s *walShard) replaySnapshot(data []byte, segID uint64) error {
 // For each addr: [ReplicaID:8][AddrLen:4][Addr:N]
 // [DataDirLen:4][DataDir:N]
 //
-// The DataDir field is a TRAILING extension: records written before it existed
-// end at the address map, and replayBootstrap treats that as DataDir "". A
-// record written by this version always carries the length prefix, so a
-// zero-length DataDir is still explicit on the wire.
+// The DataDir field is the record's last field, and every record this
+// version writes carries its length prefix, so a zero-length DataDir is
+// explicit on the wire. A record that ends at the address map, without the
+// field, is refused by replayBootstrap as truncated
+// (ErrTruncatedBootstrapRecord), never read as DataDir "".
 const bootstrapRecordBaseSize = 8 + 8 + 1 + 8 + 4 // 29 bytes
 
 // bootstrapDataDirLenSize is the length prefix of the trailing DataDir field.
