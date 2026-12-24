@@ -1020,26 +1020,32 @@ func TestLocalReads_RoleMismatchOfSubstituteRefused(t *testing.T) {
 		name    string
 		pooled  bool
 		viaHook bool
-		call    func(ctx context.Context) error
+		call    func(ctx context.Context) (interface{}, error)
+	}
+	// bufValue keeps a nil slice an untyped nil: a nil []byte inside an
+	// interface is not nil.
+	bufValue := func(b []byte) interface{} {
+		if b == nil {
+			return nil
+		}
+		return b
 	}
 	reads := []read{
-		{"SyncRead", false, true, func(ctx context.Context) error {
-			_, err := h.SyncRead(ctx, 1, []byte("k"))
-			return err
+		{"SyncRead", false, true, func(ctx context.Context) (interface{}, error) {
+			return h.SyncRead(ctx, 1, []byte("k"))
 		}},
-		{"SyncReadBuf", true, true, func(ctx context.Context) error {
-			_, rel, err := h.SyncReadBuf(ctx, 1, []byte("k"))
+		{"SyncReadBuf", true, true, func(ctx context.Context) (interface{}, error) {
+			b, rel, err := h.SyncReadBuf(ctx, 1, []byte("k"))
 			rel()
-			return err
+			return bufValue(b), err
 		}},
-		{"StaleReadBuf", true, false, func(ctx context.Context) error {
-			_, rel, err := h.StaleReadBuf(ctx, 1, []byte("k"))
+		{"StaleReadBuf", true, false, func(ctx context.Context) (interface{}, error) {
+			b, rel, err := h.StaleReadBuf(ctx, 1, []byte("k"))
 			rel()
-			return err
+			return bufValue(b), err
 		}},
-		{"FollowerRead", false, false, func(ctx context.Context) error {
-			_, err := h.FollowerRead(ctx, 1, []byte("k"))
-			return err
+		{"FollowerRead", false, false, func(ctx context.Context) (interface{}, error) {
+			return h.FollowerRead(ctx, 1, []byte("k"))
 		}},
 	}
 	for _, rd := range reads {
@@ -1074,9 +1080,12 @@ func TestLocalReads_RoleMismatchOfSubstituteRefused(t *testing.T) {
 
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				err := rd.call(ctx)
+				v, err := rd.call(ctx)
 				if !errors.Is(err, ErrInvalidOperation) {
 					t.Fatalf("%s = %v, want ErrInvalidOperation", name, err)
+				}
+				if v != nil {
+					t.Fatalf("%s returned %v with the refusal, want nil", name, v)
 				}
 				lookups := sub.sm.lookups.Load()
 				if moved {
