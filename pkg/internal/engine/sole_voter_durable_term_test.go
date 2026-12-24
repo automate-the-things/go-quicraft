@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -139,10 +140,13 @@ func TestEngine_SoleVoterSendsNoReplicateBeforeTermIsDurable(t *testing.T) {
 		e.NotifyWork(1)
 		waitFor(t, 10*time.Second, time.Millisecond, "the observer's "+what+" was never stepped", node.inboxQ.Empty)
 	}
-	stepInbox("HeartbeatResp")
-	// A second message is taken only after the step of the first has ended:
-	// the step worker steps one shard's inbox at a time.
-	stepInbox("second HeartbeatResp")
+	// Each message is taken only after the step of the one before has ended:
+	// the step worker steps one shard's inbox at a time. The first resumes the
+	// probe; the others find it still waiting and must not queue a copy.
+	const heartbeatResps = 20
+	for i := 0; i < heartbeatResps; i++ {
+		stepInbox(fmt.Sprintf("HeartbeatResp %d", i))
+	}
 	node.raftMu.Lock()
 	node.raftMu.Unlock() //nolint:staticcheck // an empty critical section waits out the step
 	// Ticks keep running meanwhile; a Replicate of the unsaved term would be
@@ -157,6 +161,26 @@ func TestEngine_SoleVoterSendsNoReplicateBeforeTermIsDurable(t *testing.T) {
 	})
 	if n := sentAtReturn.Load(); n != 0 {
 		t.Fatalf("%d Replicate of term %d sent before its SaveState returned", n, term)
+	}
+	// The election's probe and the one the HeartbeatResps resumed leave once
+	// the term is saved; no observer answer has been delivered since, so
+	// nothing else may be sent to it.
+	toObserver := func() int {
+		n := 0
+		for _, m := range replicatesOfTerm(sender.sentMessages(), term) {
+			if m.To == 2 {
+				n++
+			}
+		}
+		return n
+	}
+	waitFor(t, 10*time.Second, time.Millisecond, "the held probe never left after the save", func() bool {
+		return toObserver() >= 2
+	})
+	node.raftMu.Lock()
+	node.raftMu.Unlock() //nolint:staticcheck // an empty critical section waits out the step
+	if n := toObserver(); n > 2 {
+		t.Fatalf("%d Replicate of term %d sent to the observer after %d HeartbeatResp, want at most 2", n, term, heartbeatResps)
 	}
 	probe := replicatesOfTerm(sender.sentMessages(), term)[0]
 	if probe.To != 2 || len(probe.Entries) == 0 {

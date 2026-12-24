@@ -398,3 +398,38 @@ func TestDurableTerm_HigherTermBeforeCommitKeepsOldReplicateHeld(t *testing.T) {
 		t.Fatalf("term %d not durable after its save", term+1)
 	}
 }
+
+// While a sole voter's new term is being saved, every Replicate it makes is
+// held. The observer's heartbeat replies go on arriving meanwhile; each must
+// not queue another copy of the probe that has not left yet.
+func TestDurableTerm_HeartbeatRespsQueueOneProbe(t *testing.T) {
+	p := durableTermPeer(t, 1, false, soleVoterWithObserver(), proto.State{Term: 1})
+	electSingleNodeLeader(t, p)
+	term := p.r.term
+	u, err := p.GetUpdate(true, 0)
+	if err != nil {
+		t.Fatalf("GetUpdate: %v", err)
+	}
+	if u.State.Term != term {
+		t.Fatalf("election update saves term %d, want %d", u.State.Term, term)
+	}
+	resp := proto.Message{Type: proto.HeartbeatResp, From: 2, To: 1, Term: term, Origin: proto.OriginRemote}
+	for i := 0; i < 50; i++ {
+		mustHandle(t, p, resp)
+		if got := replicatesIn(p.DrainFreeOrderMessages()); len(got) != 0 {
+			t.Fatalf("HeartbeatResp %d: drain released %d Replicate of unsaved term %d", i, len(got), term)
+		}
+	}
+	if got := len(replicatesIn(p.r.msgs)); got != 1 {
+		t.Fatalf("after 50 HeartbeatResp %d Replicate wait in the buffer, want 1", got)
+	}
+	mustCommit(t, p, u)
+	if got := replicatesIn(p.DrainFreeOrderMessages()); len(got) != 1 || got[0].To != 2 {
+		t.Fatalf("drain after the save released %+v, want one Replicate to 2", got)
+	}
+	// The probe has left: the next HeartbeatResp repeats it, in case it was lost.
+	mustHandle(t, p, resp)
+	if got := replicatesIn(p.DrainFreeOrderMessages()); len(got) != 1 || got[0].To != 2 {
+		t.Fatalf("drain after a HeartbeatResp released %+v, want one Replicate to 2", got)
+	}
+}

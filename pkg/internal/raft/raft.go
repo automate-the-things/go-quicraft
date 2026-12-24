@@ -3105,6 +3105,17 @@ func (r *raft) broadcastAppend() {
 // This reduces replication catch-up from O(N/batch) round-trips to
 // O(N/batch/inflights) by filling the pipeline window immediately.
 // In Probe state, only one message is sent (probeSent guard).
+// replicateQueued reports whether a Replicate of the current term to the
+// given peer still waits in the outbound buffer.
+func (r *raft) replicateQueued(to uint64) bool {
+	for i := range r.msgs {
+		if r.msgs[i].Type == proto.Replicate && r.msgs[i].To == to && r.msgs[i].Term == r.term {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *raft) sendAppend(to uint64) {
 	rm := r.getRemote(to)
 	if rm == nil {
@@ -4028,6 +4039,11 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 	// to send pending entries:
 	//   - Probe: clear probeSent to unblock the single in-flight probe.
 	//     The original MsgApp may have been lost during connection setup.
+	//     A probe that has not left yet cannot have been lost, so while a
+	//     Replicate of this term to the peer still waits in r.msgs (held
+	//     until the term is durable, see drainReleasable) it is not
+	//     repeated; the term check keeps a leftover of an older term from
+	//     suppressing the current probe.
 	//   - Replicate with stalled inflights: the leader has optimistically
 	//     advanced next past the last log entry but still has unacknowledged
 	//     in-flight messages. This means the transport silently dropped
@@ -4073,7 +4089,9 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 	forceSend := false
 	switch {
 	case rm.state == remoteProbe:
-		rm.probeSent = false
+		if !r.replicateQueued(msg.From) {
+			rm.probeSent = false
+		}
 	case rm.state == remoteReplicate &&
 		rm.next > r.log.lastIndex() &&
 		rm.inflights.Count() > 0:
