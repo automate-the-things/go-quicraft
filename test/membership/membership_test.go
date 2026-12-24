@@ -386,6 +386,78 @@ func TestRetry_PendingConfigChangeIsRetried(t *testing.T) {
 	}
 }
 
+// TestRetry_SuccessWithoutTheChangeFails: an attempt that returns nil while a
+// read shows the membership without the replica is not a success.
+func TestRetry_SuccessWithoutTheChangeFails(t *testing.T) {
+	cases := map[string]struct {
+		m       *quicraft.Membership
+		confirm membership.Confirm
+	}{
+		"add": {
+			m:       &quicraft.Membership{Nodes: map[uint64]string{1: "127.0.0.1:1"}},
+			confirm: membership.AddNodeLanded(11, "127.0.0.1:59436"),
+		},
+		"observer": {
+			m:       &quicraft.Membership{Nodes: map[uint64]string{1: "127.0.0.1:1"}},
+			confirm: membership.AddObserverLanded(11, "127.0.0.1:59436"),
+		},
+		"delete": {
+			m:       &quicraft.Membership{Nodes: map[uint64]string{1: "127.0.0.1:1", 3: "127.0.0.1:3"}},
+			confirm: membership.DeleteNodeLanded(3),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			err := membership.Drive(name, 2*time.Second,
+				scriptedAttempt(&calls, nil),
+				fixedMembership(tc.m),
+				tc.confirm)
+			var failed *membership.FailedError
+			if !errors.As(err, &failed) {
+				t.Fatalf("an attempt that returned nil without the change in the membership must fail, got %T: %v", err, err)
+			}
+			if calls != 1 {
+				t.Errorf("a success the read refutes is not retried, attempts = %d", calls)
+			}
+		})
+	}
+}
+
+// TestRetry_SuccessConfirmedAfterAFailedRead: after an attempt that returned
+// nil, a failed read is asked again, and the change shown by the next read is
+// the success.
+func TestRetry_SuccessConfirmedAfterAFailedRead(t *testing.T) {
+	calls := 0
+	m := &quicraft.Membership{Nodes: map[uint64]string{11: "127.0.0.1:59436"}}
+	err := membership.Drive("add", 2*time.Second,
+		scriptedAttempt(&calls, nil),
+		scriptedMembership(m, quicraft.ErrNotLeader, quicraft.ErrTimeout),
+		membership.AddNodeLanded(11, "127.0.0.1:59436"))
+	if err != nil {
+		t.Fatalf("a success the next read shows must be returned as nil, got: %v", err)
+	}
+}
+
+// TestRetry_SuccessNeverReadIsExhausted: an attempt that returned nil, and no
+// read that succeeds within the budget, is an ExhaustedError carrying the
+// read's error.
+func TestRetry_SuccessNeverReadIsExhausted(t *testing.T) {
+	calls := 0
+	read := func(context.Context) (*quicraft.Membership, error) { return nil, quicraft.ErrNotLeader }
+	err := membership.Drive("add", 300*time.Millisecond,
+		scriptedAttempt(&calls, nil),
+		read,
+		membership.AddNodeLanded(11, "127.0.0.1:59436"))
+	var exhausted *membership.ExhaustedError
+	if !errors.As(err, &exhausted) {
+		t.Fatalf("a success no read confirms must exhaust the budget, got %T: %v", err, err)
+	}
+	if !errors.Is(exhausted.Last, quicraft.ErrNotLeader) {
+		t.Errorf("the exhausted error must carry the read's error, got: %v", exhausted.Last)
+	}
+}
+
 // TestRetry_FailedReadIsNotEvidence: a membership read that errors neither
 // confirms nor refutes; the loop keeps going and lands on the next read.
 func TestRetry_FailedReadIsNotEvidence(t *testing.T) {
