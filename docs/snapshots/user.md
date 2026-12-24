@@ -320,14 +320,18 @@ A recovering follower uses whatever bandwidth you allow. Snapshot transfers run
 outside the stream pool, so they do not block ordinary replication, but they do
 compete for the link.
 
-A whole snapshot is held in memory while it is received, and one sending host
-may use only part of `MaxSnapshotReceiveMemory`: half of it with the default of
-4 concurrent receives. With the defaults, a snapshot larger than about 512 MiB
-is refused every time, and the follower that needs it cannot catch up. Keep the
-default concurrency and set `MaxSnapshotReceiveMemory` on every host to more
-than twice the size of your largest snapshot, and make sure the host has that
-memory. The refusal is counted in the rejected-transfers metric with the reason
-`memory_budget`.
+A whole snapshot transfer is held in memory while it is received. With
+n = `MaxConcurrentSnapshotReceives`, one sending host may use ceil(n/2) of the
+n receive slots and the same share, ceil(n/2)/n, of `MaxSnapshotReceiveMemory`:
+512 MiB at the defaults (n = 4, 1 GiB). A snapshot larger than that share is
+refused on every attempt, and the follower that needs it cannot catch up. To
+size the setting, take your largest snapshot and multiply by n/ceil(n/2), which
+is about 2: keep the default concurrency and set `MaxSnapshotReceiveMemory` on
+every host to more than twice the size of your largest snapshot, and make sure
+the host has that memory. Validate refuses a value above 0 but below the memory
+one largest chunk needs (`proto.MaxSnapshotChunkDataLen` plus 64 KiB); 0 selects
+the default. The refusal is logged naming `MaxSnapshotReceiveMemory` and counted
+in the rejected-transfers metric with the reason `memory_budget`.
 
 ## Watch the right things
 

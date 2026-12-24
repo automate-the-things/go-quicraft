@@ -322,7 +322,7 @@ decisions most deployments need to make:
 | `MaxInMemLogSize` | 0 (off) | per-shard limit in bytes, counted the same way; reaching it refuses proposals with `*BusyError`. A limit below 32 MiB (two frames) is logged once at start. See [Log memory limits](#log-memory-limits) |
 | `MaxWALDiskSize` | 0 (off) | in bytes, the used space allowed on the whole filesystem that holds the WAL; set it, or the WAL can fill the volume. See [Manage disk](#manage-disk) |
 | `KeyRotationInterval` | 0 (off) | 24h is a reasonable production value with a barrier; the minimum is 1s. Set `MaxRetainedEpochs` with it: at 0 a rotation purges no old key, and only a saved snapshot does ([Purge old DEKs](../seal-barrier/user.md#purge-old-deks)) |
-| `SnapshotEntries` | 100000 | entries between snapshots. Zero means the default; `config.SnapshotsDisabled` means manual only. Must exceed `CompactionOverhead` |
+| `SnapshotEntries` | 100000 | entries between snapshots. Zero means the default; `config.SnapshotsDisabled` turns off this trigger only: `SnapshotLogBytes` (default half of `MaxInMemLogSize` when set) and `MaxTotalInMemLogSize` still trigger snapshots; manual only needs `SnapshotLogBytes = config.NoLimit` as well. Must exceed `CompactionOverhead` |
 | `SessionExpiryEntries` | 100000 | idle-session expiry, in applied entries. `config.SessionExpiryDisabled` turns it off |
 | `MaxTotalSessions` / `MaxSessionsPerOwner` | 16384 / 128 | session caps. Fixed when the shard is created |
 | `NoSyncWAL` | false | tests only: `NewHost` refuses it outside a `go test` binary with `config.ErrNoSyncWALOutsideTest` |

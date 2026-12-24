@@ -231,10 +231,10 @@ Per shard, on `config.Config`:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns this trigger off. |
+| `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns this trigger off; `SnapshotLogBytes` (default half of `MaxInMemLogSize` when that is set) and `MaxTotalInMemLogSize` still trigger snapshots. Manual-only needs `SnapshotsDisabled` plus `SnapshotLogBytes = config.NoLimit`. |
 | `CompactionOverhead` | 5000 | entries kept below the snapshot when the log is compacted, or fewer when their bytes pass the byte bound (below) |
 | `SnapshotLogBytes` | half `MaxInMemLogSize` | stored log bytes at which a snapshot is asked for, on apply and on every tick. 0 with no shard limit, or `config.NoLimit`, turns it off. |
-| `MaxSnapshotSize` | 4 GiB | measured on the state machine's output after compression and before sealing, not on the framed ciphertext. An import does not use it: its limit is fixed at 4 GiB |
+| `MaxSnapshotSize` | 4 GiB | measured on the state machine's output after compression and before sealing, not on the framed ciphertext. An import does not use it: its limit is fixed at 4 GiB. A received snapshot must also fit one sending host's share of `MaxSnapshotReceiveMemory` |
 | `SnapshotCompressionType` | `config.NoCompression` | `NoCompression` (0) or `Snappy` (1) |
 
 Per host, on `config.TransportConfig`:
@@ -243,9 +243,11 @@ Per host, on `config.TransportConfig`:
 |---|---|---|
 | `MaxSnapshotReceiveRate` | 256 MiB/s | inbound bandwidth limit of each transfer |
 | `MaxConcurrentSnapshotReceives` | 4 | concurrent inbound transfers |
-| `MaxSnapshotReceiveMemory` | 1 GiB | total receive buffer pool. One sending host may use only its share: half, at the default concurrency |
+| `MaxSnapshotReceiveMemory` | 1 GiB | total receive buffer pool; a transfer is held in memory. One sending host gets ceil(n/2) of the n receive slots and the same share of this pool. Validate refuses a value above 0 but below one chunk (`proto.MaxSnapshotChunkDataLen` plus 64 KiB) |
 
-With the defaults, a snapshot over about 512 MiB is therefore refused. The
+With the defaults that share is 512 MiB, and a larger snapshot is refused on
+every attempt. Size the pool at more than n/ceil(n/2) (about 2) times the
+largest snapshot. The
 per-peer limits are in
 [the transport engineering doc](../quic-transport/engineering.md#snapshot-receive).
 

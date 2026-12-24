@@ -60,7 +60,7 @@ Zero-valued fields take the defaults below (`SetDefaults`).
 | `MessageReceiveBudgetFrames` | `int` | 4 | maximum-size frames the derived `MaxMessageReceiveMemory` default admits at once; ignored when `MaxMessageReceiveMemory` is set |
 | `MaxSnapshotReceiveRate` | `int64` | 256 MB/s | inbound bandwidth of each snapshot transfer, not of the host; the host-wide ceiling is this times `MaxConcurrentSnapshotReceives`. A non-zero value below 64 KB/s is rejected. The wait per chunk is at most 5 s, so with 2 MB chunks a rate below about 410 KB/s is exceeded. |
 | `MaxConcurrentSnapshotReceives` | `int` | 4 | concurrent inbound snapshot transfers |
-| `MaxSnapshotReceiveMemory` | `int64` | 1 GB | in-flight snapshot chunk memory |
+| `MaxSnapshotReceiveMemory` | `int64` | 1 GB | in-flight snapshot chunk memory; a transfer is held in memory, and one peer gets ceil(n/2) of the n = `MaxConcurrentSnapshotReceives` slots and the same share (512 MiB at the defaults), so a larger snapshot is refused on every attempt. Set it to more than about twice your largest snapshot; a value above 0 but below one chunk (`proto.MaxSnapshotChunkDataLen` plus 64 KiB) is refused |
 | `MaxDecompressedSize` | `uint32` | 16 MB | Snappy decompression ceiling; must equal the transport's frame size, any other value is rejected |
 | `SendBatchMaxSize` | `int` | 64 KB | initial capacity of pooled send buffers; it does not cap a batch |
 | `UDPRecvBufSize` / `UDPSendBufSize` | `int` | 7 MB each | socket buffers. Zero takes the default. A negative value skips go-quicraft's own `setsockopt`, but `quic-go` still tries to raise a smaller buffer to 7 MiB, so these settings are useful only to ask for more. |
@@ -122,11 +122,11 @@ pool. Replacing a CA is the [CA rollover runbook](ca-rollover.md).
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `CRLPaths` | `[]string` | none | PEM CRL files, hot-reloaded on SHA-256 content change |
+| `CRLPaths` | `[]string` | none | PEM CRL files, read and verified again at every `CheckInterval`; the SHA-256 content hash only decides whether `CRL reloaded` is logged |
 | `OCSPResponderURL` | `string` | none | OCSP responder |
 | `OCSPCacheSeconds` | `int` | 300 | response cache TTL; the cache holds 4096 entries |
 | `OCSPTimeoutSeconds` | `int` | 5 | per-query HTTP timeout |
-| `CheckInterval` | `time.Duration` | 60s | CRL reload poll |
+| `CheckInterval` | `time.Duration` | 60s | interval at which every CRL file is re-read and re-verified |
 | `Mode` | `string` | `"any"` | `"crl"`, `"ocsp"`, `"both"`, `"any"`; any other value is rejected |
 | `AllowSoftFail` | `bool` | false | Unknown status fails closed by default. Setting this admits peers whose status cannot be determined. |
 | `OnCertRevoked` | `func(serial string)` | nil | called with the lowercase hex serial when a handshake finds a revoked certificate |
@@ -262,7 +262,7 @@ snapshot being sent to it is aborted and sent again. See
 | `*quicraft.SnapshotSendError` / `*quicraft.SnapshotReceiveError` | a snapshot transfer failed |
 | `IncUnauthorizedMessageDropped` / `IncUnauthorizedSnapshotDropped` (metrics) | an inbound message or snapshot came from a peer whose identity no configuration this replica holds binds to the claimed sender. The handler refuses it with `*quicraft.UnauthorizedMessageError`, which is logged, not returned to the embedder. |
 | `IncMessagesDropped` (metrics) | the transport dropped an outbound or inbound message; the reason labels are in [`engineering.md`](engineering.md#transport-metrics) |
-| `EventListener.OnConnectionFailed` | an outbound dial failed, including TLS refusals, a peer presenting the wrong identity and a peer the peer-verification exchange refused; or the periodic connection sweep found an established outbound closed. A loss that a send notices first is followed by a re-dial without this event |
+| `EventListener.OnConnectionFailed` | an outbound dial that failed after the address was resolved, including TLS refusals, a peer presenting the wrong identity and a peer the peer-verification exchange refused; or the periodic connection sweep found an established outbound closed. A loss that a send notices first is followed by a re-dial without this event |
 | `quicraft.ErrInvalidNodeIdentity` | `Host.CloseMemberConnections` was given a string that is not `"spki:"` and 64 hex digits |
 | `quicraft.ErrNilPeerVerifier`, `quicraft.ErrPeerVerifierWithoutTransport` | `NewHost` was given `WithPeerVerifier(nil)`, or the option on a host without a transport |
 | `EventListener.OnPeerVerificationFailed` (`ConnectionInfo.Err` is a `*quicraft.PeerVerificationError`, matching `quicraft.ErrPeerVerification`) | the peer-verification exchange refused a peer, inbound or outbound; `Reason` names the step (`PeerVerificationNoProof`, `PeerVerificationHookRefused`, `PeerVerificationProveFailed`, `PeerVerificationProofTooLarge`, `PeerVerificationUnknownVersion`, `PeerVerificationTimedOut`, `PeerVerificationRefusedByPeer`, `PeerVerificationZeroRTT`, `PeerVerificationNoBinding`) and `Err` the cause, the hook's own error included. The connection is closed with application code `0xA`, and none of the peer's Raft messages is processed. |
