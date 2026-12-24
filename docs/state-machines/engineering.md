@@ -560,7 +560,9 @@ engine's apply worker with a pre-sized results slice.
    A hole means committed entries were dropped or `lastApplied` was never
    seeded. The engine's apply worker makes the same check against its own
    counter as an equality; the adapter's is an upper bound because an
-   already-applied entry reaching it is the on-disk replay case and is a no-op.
+   already-applied entry can reach it on the on-disk replay path. Such an entry
+   is accepted: it reaches your `Update` again, and `lastApplied` does not move
+   back.
 3. **Policy.** Adopt the shard's replicated session policy, or return
    `ErrSessionPolicyMismatch` when it differs from this node's configuration;
    the shard fails.
@@ -870,9 +872,10 @@ These live in the internal package to avoid an import cycle with `pkg`.
   failures is wrapped in `*MaybeAppliedError` and `MaybeApplied(err)` is true.
   Pending reads get the bare error. Requests arriving after the shard has
   failed are refused with the bare `ErrShardFailed`.
-- A panic in `SaveSnapshot` is the exception: it only reads your state, so the
-  shard keeps running, and the requester gets a `*SnapshotSavePanicError` inside
-  its save error, which does not match `ErrShardFailed`.
+- A panic in `Sync`, `PrepareSnapshot` or `SaveSnapshot` is the exception:
+  these only read your state, so the shard keeps running, and the requester
+  gets a `*SnapshotSavePanicError` inside its save error, which does not match
+  `ErrShardFailed`.
 - `ErrApplyGap` fails the shard, deliberately.
 - Session register and unregister failures are per-entry results, never fatal:
   they are expected on replay (a duplicate register after recovery, a double

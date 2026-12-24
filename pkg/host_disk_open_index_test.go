@@ -164,7 +164,7 @@ func readOpenIndex(t *testing.T, h *Host, key, want string) {
 }
 
 // TestDiskOpenIndex_RecoversOnlyWhenBehindSnapshot pins the restart rule of
-// docs/state-machines (engineering.md, "On-disk state machines"): an index
+// docs/state-machines (engineering.md, "The interfaces", "DiskStateMachine"): an index
 // from Open below the local snapshot means the store is behind it, and
 // StartShard recovers the store from the snapshot exactly once; an index at
 // the snapshot means the store already holds it, and RecoverFromSnapshot is
