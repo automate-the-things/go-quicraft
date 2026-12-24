@@ -745,7 +745,21 @@ func isSealedLogWrite(err error) bool {
 // failed, so neither the record nor a rollback is known durable), or the
 // write was not rolled back cleanly. The import's directory must then stay,
 // since the record may replay at the next open and name it.
+//
+// One poisoned answer is not such a failure: the store's write gate refusing
+// the call because an earlier write had already poisoned it. waldb's gate runs
+// before SaveSnapshot writes anything and returns the bare ErrDBPoisoned
+// sentinel, while every failure after a byte of the record was written (a
+// failed fdatasync, a rollback that could not be proven durable) joins the
+// sentinel with its cause (see DB.gate). Only that bare sentinel, reached
+// through single-error wrapping alone, counts as a refusal that recorded
+// nothing; any joined or multi-cause chain keeps the directory. A
+// caller-supplied LogDB owes its errors in the same shape: the contract of
+// logdb.LogDB's SaveSnapshot states it.
 func importRecordMayBeDurable(err error) bool {
+	if isBareStoreRefusal(err, waldb.ErrDBPoisoned) {
+		return false
+	}
 	if errors.Is(err, waldb.ErrDBPoisoned) {
 		return true
 	}
@@ -755,6 +769,48 @@ func importRecordMayBeDurable(err error) bool {
 	}
 	var walErr *waldb.WALWriteError
 	return errors.As(err, &walErr)
+}
+
+// retainImportPins keeps an import's epoch pins until the host closes; see
+// Host.importPins. After Close released the held pins it releases at once.
+func (h *Host) retainImportPins(unpin func()) {
+	h.importPinsMu.Lock()
+	if h.importPinsReleased {
+		h.importPinsMu.Unlock()
+		unpin()
+		return
+	}
+	h.importPins = append(h.importPins, unpin)
+	h.importPinsMu.Unlock()
+}
+
+// releaseImportPins releases every pin retainImportPins holds, once.
+func (h *Host) releaseImportPins() {
+	h.importPinsMu.Lock()
+	pins := h.importPins
+	h.importPins = nil
+	h.importPinsReleased = true
+	h.importPinsMu.Unlock()
+	for _, unpin := range pins {
+		unpin()
+	}
+}
+
+// isBareStoreRefusal reports that err is sentinel itself, or sentinel reached
+// through a chain of single-error wrappers: no error on the way carries a
+// second cause. A joined error, or one whose Unwrap returns several errors, is
+// never bare.
+func isBareStoreRefusal(err, sentinel error) bool {
+	for err != nil {
+		if err == sentinel { //nolint:errorlint // identity is the point: a wrapped or joined sentinel is not bare
+			return true
+		}
+		if _, multi := err.(interface{ Unwrap() []error }); multi { //nolint:errorlint // the shape of this link, not the chain
+			return false
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
 }
 
 // unsealNotifier is the optional Barrier capability the engine's sealed-write
@@ -1894,6 +1950,13 @@ type nodeState struct {
 	stopped     atomic.Bool
 	rsm         *rsm.StateMachine // for local reads (Lookup)
 
+	// peer is the shard's raft peer, set before the nodeState is published
+	// and never changed. The role checks read it (see Host.roleMismatch):
+	// the engine has no node for the shard until LoadNode, which comes after
+	// the publication, and a check through the engine answered "no
+	// mismatch" in that window.
+	peer *raft.Peer
+
 	// openStopper is closed to cancel an in-progress DiskStateMachine.Open()
 	// call during Host.Close() or StopShard(). For in-memory state machines
 	// it is closed immediately after the no-op Open returns.
@@ -2449,11 +2512,19 @@ func (c *hostEngineCallback) completeAppliedReads(ns *nodeState, shardID, newLas
 			}
 			applied = ns.lastApplied.Load()
 		}
+		// A replica the membership now lists as a witness answers no read,
+		// including one confirmed before the change: a direct ReadIndex
+		// caller looks up on its own after this completion.
+		mismatch := c.h.roleMismatch(ns)
 		for key, pr := range ns.pendingReads {
 			if pr.confirmed && applied >= pr.readIndex {
 				// Read before the release, after which rs may be recycled.
 				createdAt := pr.rs.createdAt
-				pr.rs.complete(RequestResult{Value: pr.readIndex})
+				if mismatch {
+					pr.rs.complete(RequestResult{Err: ErrInvalidOperation})
+				} else {
+					pr.rs.complete(RequestResult{Value: pr.readIndex})
+				}
 				delete(ns.pendingReads, key)
 				pr.rs.releaseRef()
 				c.h.completePendingOp()
@@ -2677,10 +2748,17 @@ func (c *hostEngineCallback) confirmReadyReads(ns *nodeState, readyToRead []prot
 	ns.pendingReadsMu.Lock()
 	defer ns.pendingReadsMu.Unlock()
 	observe := c.h.metrics != nil
+	// As in completeAppliedReads: a replica the membership now lists as a
+	// witness completes the read with a refusal, not an index to read at.
+	mismatch := c.h.roleMismatch(ns)
 	complete := func(key uint64, pr *pendingRead, index uint64) {
 		// Read before the release: the RequestState may be recycled after it.
 		createdAt := pr.rs.createdAt
-		pr.rs.complete(RequestResult{Value: index})
+		if mismatch {
+			pr.rs.complete(RequestResult{Err: ErrInvalidOperation})
+		} else {
+			pr.rs.complete(RequestResult{Value: index})
+		}
 		delete(ns.pendingReads, key)
 		pr.rs.releaseRef()
 		c.h.completePendingOp()
@@ -3559,6 +3637,13 @@ func (h *Host) translateProposalError(ns *nodeState, err error) error {
 	if errors.Is(err, raft.ErrReadIndexNotReady) {
 		return ErrReadIndexNotReady
 	}
+	if errors.Is(err, raft.ErrWitnessRoleMismatch) {
+		// The configured witness role disagrees with the replicated
+		// membership: the replica refuses the call, as the host's own role
+		// check does. The internal sentinel cannot be matched from outside
+		// the module, so it is mapped to the public one.
+		return ErrInvalidOperation
+	}
 	if errors.Is(err, raft.ErrDecompressionBomb) {
 		// A committed entry whose snappy header declares an expansion beyond
 		// MaxEntrySize. The apply worker fails the whole batch with it, so it
@@ -3848,6 +3933,16 @@ type Host struct {
 	// evaluated against a tree the other call is midway through changing. The
 	// lock makes the check-then-write sequence atomic per shard.
 	importLocks shardLocks
+
+	// importPins holds the epoch pins of imports that kept their published
+	// snapshot directory because the record naming it may be durable
+	// (importRecordMayBeDurable). The record may replay at the next open, so
+	// the DEKs of those epochs must survive a purge until then; Close releases
+	// them (releaseImportPins). importPinsReleased is set by that release, after
+	// which a late retain releases at once. Guarded by importPinsMu.
+	importPinsMu       sync.Mutex
+	importPins         []func()
+	importPinsReleased bool
 
 	// startingShards holds the shard IDs a StartShard is between its early
 	// duplicate check and its return (map[uint64]struct{}). StartShard holds
@@ -4296,7 +4391,9 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	// created by MkdirAll survives a crash only once every directory in the
 	// created chain is fsynced; without this a crash can lose the directory a
 	// durably-written WAL lives in, which is the identical defect the WAL
-	// layer closes one level down for its own subdirectories.
+	// layer closes one level down for its own subdirectories. The levels are
+	// created top-down, each after the entry above it is durable, so a repeat
+	// after a failed or killed creation makes every level durable.
 	if err := fsutil.MkdirAllSynced(cfg.NodeHostDir, 0o750); err != nil {
 		return nil, &HostInitError{Field: "NodeHostDir", Err: err}
 	}
@@ -6078,6 +6175,7 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 		nodes:            routingNodes,
 		requestPool:      NewRequestStatePool(),
 		rsm:              stateMachine,
+		peer:             peer,
 		openStopper:      openStopper,
 		pendingReads:     make(map[uint64]*pendingRead),
 		pendingSnapshots: make(map[uint64]*RequestState),
@@ -6722,7 +6820,17 @@ lookup:
 	if ns.rsm == nil {
 		return nil, ErrShardNotReady
 	}
+	// The read index was confirmed before the membership named this replica
+	// a witness, or the change landed while the read waited: the local state
+	// machine is no longer one this replica may answer from. Checked again
+	// after the lookup, which the change can also overtake.
+	if h.roleMismatch(ns) {
+		return nil, ErrInvalidOperation
+	}
 	result, lookupErr := ns.rsm.Lookup(ctx, query)
+	if h.roleMismatch(ns) {
+		return nil, ErrInvalidOperation
+	}
 	if lookupErr != nil {
 		return nil, mapLocalReadError(lookupErr)
 	}
@@ -6785,15 +6893,26 @@ lookup:
 	if ns.rsm == nil {
 		return nil, nopHostRelease, ErrShardNotReady
 	}
+	// As SyncRead: a role change before or during the lookup drops the read.
+	if h.roleMismatch(ns) {
+		return nil, nopHostRelease, ErrInvalidOperation
+	}
 	buf, rel, supported, lookupErr := ns.rsm.NALookupBufContext(ctx, key)
 	if lookupErr != nil {
 		return nil, nopHostRelease, mapLocalReadError(lookupErr)
 	}
 	if supported {
+		if h.roleMismatch(ns) {
+			rel()
+			return nil, nopHostRelease, ErrInvalidOperation
+		}
 		return buf, rel, nil
 	}
 	// Fall back to the generic Lookup path (result is []byte or interface{}).
 	v, lookupErr2 := ns.rsm.Lookup(ctx, key)
+	if h.roleMismatch(ns) {
+		return nil, nopHostRelease, ErrInvalidOperation
+	}
 	if lookupErr2 != nil {
 		return nil, nopHostRelease, mapLocalReadError(lookupErr2)
 	}
@@ -6845,7 +6964,7 @@ func (h *Host) StaleReadBuf(ctx context.Context, shardID uint64, key []byte) (re
 		return nil, nopHostRelease, ErrBarrierSealed
 	}
 	// Nor does a replica whose configured role disagrees with the membership.
-	if h.roleMismatch(shardID) {
+	if h.roleMismatch(ns) {
 		return nil, nopHostRelease, ErrInvalidOperation
 	}
 	buf, rel, supported, lookupErr := ns.rsm.NALookupBufContext(ctx, key)
@@ -6853,9 +6972,18 @@ func (h *Host) StaleReadBuf(ctx context.Context, shardID uint64, key []byte) (re
 		return nil, nopHostRelease, mapLocalReadError(lookupErr)
 	}
 	if supported {
+		// The membership can name this replica a witness while the lookup
+		// runs; an answer read across that change is dropped and released.
+		if h.roleMismatch(ns) {
+			rel()
+			return nil, nopHostRelease, ErrInvalidOperation
+		}
 		return buf, rel, nil
 	}
 	v, lookupErr2 := ns.rsm.Lookup(ctx, key)
+	if h.roleMismatch(ns) {
+		return nil, nopHostRelease, ErrInvalidOperation
+	}
 	if lookupErr2 != nil {
 		return nil, nopHostRelease, mapLocalReadError(lookupErr2)
 	}
@@ -6913,9 +7041,12 @@ func (h *Host) Propose(ctx context.Context, shardID uint64, cmd []byte) (*Reques
 	// current-term committed entry after an election (PhD 6.4 ReadIndex
 	// warmup) without inventing a throwaway payload.
 
-	// Witnesses vote but don't store log data; they cannot propose.
-	if ns.cfg.IsWitness {
-		return nil, ErrInvalidOperation
+	// Witnesses vote but don't store log data; they cannot propose. Nor can
+	// a replica the membership lists as a witness (see Host.roleMismatch):
+	// the leader would apply the entry while this replica, which never
+	// applies it, leaves the caller to time out.
+	if err := h.refuseSessionOp(ns); err != nil {
+		return nil, err
 	}
 
 	// Reject proposals when the WAL disk is full to prevent unbounded
@@ -7008,9 +7139,12 @@ func (h *Host) ProposeWithSession(ctx context.Context, session *Session, cmd []b
 		return nil, err
 	}
 
-	// Witnesses vote but don't store log data; they cannot propose.
-	if ns.cfg.IsWitness {
-		return nil, ErrInvalidOperation
+	// Witnesses vote but don't store log data; they cannot propose. Nor can
+	// a replica the membership lists as a witness (see Host.roleMismatch):
+	// the leader would apply the entry while this replica, which never
+	// applies it, leaves the caller to time out.
+	if err := h.refuseSessionOp(ns); err != nil {
+		return nil, err
 	}
 
 	// A session-managed proposal on an on-disk state machine is refused HERE,
@@ -7594,30 +7728,42 @@ func (h *Host) QueryLocalNode(ctx context.Context, shardID uint64, query interfa
 	}
 	// A replica whose configured role disagrees with the membership serves
 	// no read until the two agree (see Host.roleMismatch).
-	if h.roleMismatch(shardID) {
+	if h.roleMismatch(ns) {
 		return nil, ErrInvalidOperation
 	}
 
 	v, lookupErr := ns.rsm.Lookup(ctx, query)
+	// The membership can name this replica a witness while the lookup runs;
+	// an answer read across that change is dropped (see Host.roleMismatch).
+	if h.roleMismatch(ns) {
+		return nil, ErrInvalidOperation
+	}
 	return v, mapLocalReadError(lookupErr)
 }
 
-// roleMismatch reports whether the replica of shardID has a configured
-// witness role that disagrees with the replicated membership: it started as
-// a full replica but is listed as a witness, or the reverse. Such a replica
-// serves no local read until the two agree. A shard whose engine node or
-// peer is not there yet reports false and is handled as before. One sync.Map
-// load and one atomic load: no lock, no allocation.
-func (h *Host) roleMismatch(shardID uint64) bool {
-	if h.engine == nil {
-		return false
+// roleMismatch reports whether the replica of ns has a configured witness
+// role that disagrees with the replicated membership: it started as a full
+// replica but is listed as a witness, or the reverse. Such a replica serves no
+// local read, session call or write until the two agree. The role is read
+// from the peer the nodeState carries, which is there from the moment the
+// nodeState is published, so a start has no window in which the check
+// answers before the peer can; a nodeState without a peer reports false. One
+// atomic load: no lock, no allocation.
+func (h *Host) roleMismatch(ns *nodeState) bool {
+	return ns.peer != nil && ns.peer.RoleMismatch()
+}
+
+// refuseSessionOp returns ErrInvalidOperation when the replica of ns keeps no
+// state machine data: it is configured as a witness, or the membership lists
+// it with a witness role its configuration does not have (see roleMismatch).
+// A session call or a write on such a replica would be applied by the leader
+// while the caller, waiting on a replica that never applies it, only times
+// out; a read would be answered from data the replica has no right to serve.
+func (h *Host) refuseSessionOp(ns *nodeState) error {
+	if ns.cfg.IsWitness || h.roleMismatch(ns) {
+		return ErrInvalidOperation
 	}
-	engNode := h.engine.GetNode(shardID)
-	if engNode == nil {
-		return false
-	}
-	peer := engNode.Peer()
-	return peer != nil && peer.RoleMismatch()
+	return nil
 }
 
 // StaleRead reads this replica's state machine directly, without any
@@ -7707,8 +7853,7 @@ func (h *Host) FollowerRead(ctx context.Context, shardID uint64, query interface
 	}
 	// A replica whose configured role disagrees with the membership serves
 	// no read until the two agree (see Host.roleMismatch).
-	peer := engNode.Peer()
-	if peer != nil && peer.RoleMismatch() {
+	if h.roleMismatch(ns) {
 		return nil, ErrInvalidOperation
 	}
 
@@ -7716,8 +7861,7 @@ func (h *Host) FollowerRead(ctx context.Context, shardID uint64, query interface
 
 	// Fast path: SM has already applied up to the committed index.
 	if ns.lastApplied.Load() >= committed {
-		v, lookupErr := ns.rsm.Lookup(ctx, query)
-		return v, mapLocalReadError(lookupErr)
+		return h.followerReadLookup(ctx, ns, query)
 	}
 
 	// Slow path: poll until lastApplied catches up, the shard or host shuts
@@ -7739,12 +7883,11 @@ func (h *Host) FollowerRead(ctx context.Context, shardID uint64, query interface
 		case <-ticker.C:
 			// The role latch can also be set while this read waits; check it
 			// before each lookup.
-			if peer != nil && peer.RoleMismatch() {
+			if h.roleMismatch(ns) {
 				return nil, ErrInvalidOperation
 			}
 			if ns.lastApplied.Load() >= committed {
-				v, lookupErr := ns.rsm.Lookup(ctx, query)
-				return v, mapLocalReadError(lookupErr)
+				return h.followerReadLookup(ctx, ns, query)
 			}
 			if ns.stopped.Load() || h.closed.Load() {
 				return nil, ErrClosed
@@ -7762,6 +7905,17 @@ func (h *Host) FollowerRead(ctx context.Context, shardID uint64, query interface
 			return nil, mapContextError(ctx.Err())
 		}
 	}
+}
+
+// followerReadLookup runs FollowerRead's lookup and drops its answer when the
+// membership named this replica a witness while the lookup ran (see
+// Host.roleMismatch).
+func (h *Host) followerReadLookup(ctx context.Context, ns *nodeState, query interface{}) (interface{}, error) {
+	v, lookupErr := ns.rsm.Lookup(ctx, query)
+	if h.roleMismatch(ns) {
+		return nil, ErrInvalidOperation
+	}
+	return v, mapLocalReadError(lookupErr)
 }
 
 // ErrSessionsUnsupportedOnDisk is returned by every client-session entry point
@@ -7848,6 +8002,11 @@ func (h *Host) NewSessionWithOwner(
 	if err := rejectSessionsOnDisk(ns); err != nil {
 		return nil, err
 	}
+	// A witness, or a replica the membership lists as one, keeps no session
+	// table (see refuseSessionOp).
+	if err := h.refuseSessionOp(ns); err != nil {
+		return nil, err
+	}
 
 	clientID, err := newClientID(rand.Reader)
 	if err != nil {
@@ -7890,7 +8049,9 @@ func (h *Host) NewSessionWithOwner(
 // silent loop.
 const clientIDRerollLimit = 8
 
-// newClientID draws a session client ID from the system CSPRNG, rejecting zero.
+// newClientID draws a session client ID from the system CSPRNG, rejecting the
+// two reserved values: zero and sm.ResultSessionExpired, the value a
+// registration's apply answer would be mistaken for as an expired session.
 //
 // Zero is proto.NotSessionManagedClientID — the value that marks an entry as
 // carrying NO session. A session minted with it is structurally a no-op
@@ -7936,10 +8097,13 @@ var ErrEntropyDegenerate = errors.New(
 // with caller-specified client IDs (e.g., the dragonboat compatibility
 // layer).
 //
-// The session must have a non-zero client ID and must belong to the
-// specified shard. On success the session is prepared for normal proposals.
+// The session's client ID must be neither of the reserved values, zero and
+// sm.ResultSessionExpired, and the session must belong to the specified
+// shard. On success the session is prepared for normal proposals.
 //
-// It returns ErrSessionsUnsupportedOnDisk on a shard backed by an
+// It returns ErrInvalidOperation, with the session left as it was, on a
+// witness and on a replica the membership lists with a witness role its
+// configuration does not have. It returns ErrSessionsUnsupportedOnDisk on a shard backed by an
 // sm.DiskStateMachine, for the reason given on that error.
 func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session, error) {
 	if h.closed.Load() {
@@ -7969,6 +8133,11 @@ func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session,
 		return nil, err
 	}
 	if err := rejectSessionsOnDisk(ns); err != nil {
+		return nil, err
+	}
+	// Refused before PrepareForRegister, so the caller's session is left as
+	// it was (see refuseSessionOp).
+	if err := h.refuseSessionOp(ns); err != nil {
 		return nil, err
 	}
 
@@ -8027,6 +8196,11 @@ func (h *Host) CloseSession(ctx context.Context, shardID uint64, session *Sessio
 	if !session.ValidForSessionOp(shardID) {
 		return nil, ErrInvalidSession
 	}
+	// Refused before PrepareForUnregister, so the caller's session is left
+	// as it was (see refuseSessionOp).
+	if err := h.refuseSessionOp(ns); err != nil {
+		return nil, err
+	}
 
 	session.PrepareForUnregister()
 
@@ -8063,14 +8237,6 @@ func (h *Host) proposeSession(ctx context.Context, ns *nodeState, session *Sessi
 	// proposal, so a sealed barrier refuses it the same way.
 	if ns.barrierSealed() {
 		return nil, ErrBarrierSealed
-	}
-
-	// A witness keeps no session table. Without this refusal the entry is
-	// forwarded to the leader and applied there while the caller, waiting on
-	// a replica that never applies it, only times out. This covers NewSession,
-	// NewSessionWithOwner, RegisterSession and CloseSession.
-	if ns.cfg.IsWitness {
-		return nil, ErrInvalidOperation
 	}
 
 	// If there is no known leader, fail fast. When a leader is known,
@@ -10076,8 +10242,19 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	fileSize, epoch, unpin, stageErr := h.stageImportedArtifact(
 		ctx, fsys, shardID, replicaID, header, rawHeader, term, stageDir, r)
 	// The epoch pin must live until the SaveSnapshot below records it, so it is
-	// released on THIS function's return rather than the helper's.
-	defer unpin()
+	// released on THIS function's return rather than the helper's. An import
+	// that keeps its directory because the record may be durable hands the pin
+	// to the host instead, which holds it until Close: the record may replay at
+	// the next open and name a snapshot encrypted under these epochs, so a key
+	// rotation and purge before the restart must not destroy their DEKs.
+	keepPins := false
+	defer func() {
+		if keepPins {
+			h.retainImportPins(unpin)
+			return
+		}
+		unpin()
+	}()
 	if stageErr != nil {
 		return stageErr
 	}
@@ -10196,6 +10373,7 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 			// completes the recorded import or is refused because the record
 			// did not survive.
 			published = false
+			keepPins = true
 			h.logger.Warn("quicraft: import kept its snapshot directory: the log store "+
 				"failed while recording it and the record may be on disk; restart and "+
 				"repeat the import with the same artifact",
@@ -11475,6 +11653,10 @@ func (h *Host) Close() error {
 		h.admitMu.Lock()
 		h.admitMu.Unlock() //nolint:staticcheck // empty critical section is the admission barrier
 		h.removeDataWG.Wait()
+
+		// The host's own key rotation loop has stopped, so the pins of imports
+		// that kept their directory are released here.
+		h.releaseImportPins()
 
 		// Close LogDB, after detaching it from the metrics collector.
 		h.detachLogMemorySource()
@@ -14266,14 +14448,16 @@ func (h *Host) recoverEntryRange(shardID, replicaID, snapIndex uint64) (uint64, 
 	// records its snapshot first and never compacts past it: a local snapshot
 	// (internal/engine snapshot pool: SaveSnapshot, then compactCoveredLog
 	// at snapshotIndex minus the overhead), a receive (messagehandler: the
-	// record, then RemoveEntriesTo(snapshotIndex)), an import (the record,
-	// then advanceImportLogFloor(index)), the self-heal above
+	// record, then RemoveEntriesTo(snapshotIndex)), the self-heal above
 	// (RemoveEntriesTo(ss.Index)) and a re-encryption (the record, then the
 	// source's floor). A crash between the two writes leaves the floor BELOW
-	// the record. A removed replica takes its floor with it and is refused
-	// before this point (refuseRetiredReplica). So a floor above the record
-	// means the record was lost after the floor was made durable — a WAL
-	// repair that cut the snapshot record while the separate floor file kept
+	// the record. An import (the record, then advanceImportLogFloor(index))
+	// does not compact past its own record either, but it does not lower a
+	// floor already above it: an import below the floor leaves the floor
+	// above the record, and this check refuses the next start again. A removed replica takes its floor with it and is refused
+	// before this point (refuseRetiredReplica). So, short of such an import, a
+	// floor above the record means the record was lost after the floor was
+	// made durable — a WAL repair that cut the snapshot record while the separate floor file kept
 	// the floor — and starting would run an empty state machine over a log
 	// with no beginning.
 	//
@@ -14288,7 +14472,11 @@ func (h *Host) recoverEntryRange(shardID, replicaID, snapIndex uint64) (uint64, 
 
 // refuseFloorAboveSnapshot fails with an error wrapping
 // logdb.ErrLogGapDetected when the replica's log is compacted past snapIndex,
-// its recorded snapshot index (0 when none is recorded). See recoverLogReader.
+// its recorded snapshot index (0 when none is recorded). The error tells the
+// operator that an exported snapshot restores the replica only at or above
+// the index the log is compacted to: an import below it is accepted but
+// leaves the floor above the record, so the next start is refused again.
+// See recoverLogReader.
 func (h *Host) refuseFloorAboveSnapshot(shardID, replicaID, snapIndex uint64) error {
 	if snapIndex == math.MaxUint64 {
 		return nil
@@ -14298,7 +14486,9 @@ func (h *Host) refuseFloorAboveSnapshot(shardID, replicaID, snapIndex uint64) er
 	case errors.Is(err, logdb.ErrCompacted):
 		return fmt.Errorf("shard %d replica %d: the log is compacted past "+
 			"index %d but no snapshot covers it (recorded snapshot index %d); "+
-			"restore the replica from a backup or an exported snapshot, or "+
+			"restore the replica from a backup or from an exported snapshot "+
+			"whose index is at or above the index the log is compacted to "+
+			"(a lower one is imported but this start is refused again), or "+
 			"replace it with a new replica: %w",
 			shardID, replicaID, snapIndex+1, snapIndex, logdb.ErrLogGapDetected)
 	case err != nil && !errors.Is(err, logdb.ErrUnavailable):

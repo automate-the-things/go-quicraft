@@ -126,6 +126,38 @@ func TestLogMemory_MatchesHeldEntries(t *testing.T) {
 	})
 }
 
+// TestLogMemory_OverwriteBelowTheFirstEntry pins that an overwrite starting
+// below the first stored entry releases the entries it truncates: the log
+// 10..20 overwritten from 5 holds 5..6 only, live and after a reopen.
+func TestLogMemory_OverwriteBelowTheFirstEntry(t *testing.T) {
+	const shardID, replicaID = 9, 1
+	forEachReopenableBackend(t, func(t *testing.T, r *reopener) {
+		check := func(step string) {
+			t.Helper()
+			rep, ok := r.DB().(logdb.LogMemoryReporter)
+			if !ok {
+				t.Fatalf("%T does not implement logdb.LogMemoryReporter", r.DB())
+			}
+			first, n, err := r.DB().EntryRange(shardID, replicaID)
+			if err != nil || first != 5 || n != 2 {
+				t.Fatalf("%s: EntryRange = (%d, %d, %v), want (5, 2, nil)", step, first, n, err)
+			}
+			want := heldEntryBytes(t, r.DB(), shardID, replicaID)
+			if got := rep.LogMemory(shardID, replicaID); got != want {
+				t.Fatalf("%s: LogMemory = %d, want %d, the bytes of the entries 5..6 held", step, got, want)
+			}
+			if got := rep.TotalLogMemory(); got != want {
+				t.Fatalf("%s: TotalLogMemory = %d, want %d", step, got, want)
+			}
+		}
+		saveSized(t, r.DB(), shardID, replicaID, 10, 11, 1, 100)
+		saveSized(t, r.DB(), shardID, replicaID, 5, 2, 2, 30)
+		check("overwrite")
+		r.Reopen(t)
+		check("reopen")
+	})
+}
+
 // TestLogMemory_TotalSpansWALPartitions writes under shard IDs that waldb
 // places in different WAL partitions (shardID % 16), so TotalLogMemory must
 // sum every partition's figure, before and after the segments are replayed.

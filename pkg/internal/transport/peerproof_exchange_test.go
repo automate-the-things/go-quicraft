@@ -633,7 +633,11 @@ func TestPeerProof_NoMessageBeforeProof_StreamBeforeProofStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MarshalTo: %v", err)
 	}
-	if err := WriteFrame(early, payload[:m], FlagNone); err != nil {
+	// The node refuses the connection as soon as it reads bytes that are no
+	// proof, which can be before this call has written the whole frame.
+	var refused *quic.ApplicationError
+	if err := WriteFrame(early, payload[:m], FlagNone); err != nil &&
+		(!errors.As(err, &refused) || !refused.Remote || refused.ErrorCode != QUICErrPeerProof) {
 		t.Fatalf("write the early message frame: %v", err)
 	}
 	if err := verifyPeerOutbound(ctx, conn, v, DefaultWireWindow()); err == nil {
