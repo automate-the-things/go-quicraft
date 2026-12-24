@@ -1831,13 +1831,6 @@ type nodeState struct {
 	stopped     atomic.Bool
 	rsm         *rsm.StateMachine // for local reads (Lookup)
 
-	// peer is the shard's raft peer, set before the nodeState is published
-	// and never changed. The role checks read it (see Host.roleMismatch):
-	// the engine has no node for the shard until LoadNode, which comes after
-	// the publication, and a check through the engine answered "no
-	// mismatch" in that window.
-	peer *raft.Peer
-
 	// openStopper is closed to cancel an in-progress DiskStateMachine.Open()
 	// call during Host.Close() or StopShard(). For in-memory state machines
 	// it is closed immediately after the no-op Open returns.
@@ -2393,19 +2386,11 @@ func (c *hostEngineCallback) completeAppliedReads(ns *nodeState, shardID, newLas
 			}
 			applied = ns.lastApplied.Load()
 		}
-		// A replica the membership now lists as a witness answers no read,
-		// including one confirmed before the change: a direct ReadIndex
-		// caller looks up on its own after this completion.
-		mismatch := c.h.roleMismatch(ns)
 		for key, pr := range ns.pendingReads {
 			if pr.confirmed && applied >= pr.readIndex {
 				// Read before the release, after which rs may be recycled.
 				createdAt := pr.rs.createdAt
-				if mismatch {
-					pr.rs.complete(RequestResult{Err: ErrInvalidOperation})
-				} else {
-					pr.rs.complete(RequestResult{Value: pr.readIndex})
-				}
+				pr.rs.complete(RequestResult{Value: pr.readIndex})
 				delete(ns.pendingReads, key)
 				pr.rs.releaseRef()
 				c.h.completePendingOp()
@@ -2629,17 +2614,10 @@ func (c *hostEngineCallback) confirmReadyReads(ns *nodeState, readyToRead []prot
 	ns.pendingReadsMu.Lock()
 	defer ns.pendingReadsMu.Unlock()
 	observe := c.h.metrics != nil
-	// As in completeAppliedReads: a replica the membership now lists as a
-	// witness completes the read with a refusal, not an index to read at.
-	mismatch := c.h.roleMismatch(ns)
 	complete := func(key uint64, pr *pendingRead, index uint64) {
 		// Read before the release: the RequestState may be recycled after it.
 		createdAt := pr.rs.createdAt
-		if mismatch {
-			pr.rs.complete(RequestResult{Err: ErrInvalidOperation})
-		} else {
-			pr.rs.complete(RequestResult{Value: index})
-		}
+		pr.rs.complete(RequestResult{Value: index})
 		delete(ns.pendingReads, key)
 		pr.rs.releaseRef()
 		c.h.completePendingOp()
@@ -3517,13 +3495,6 @@ func (h *Host) translateProposalError(ns *nodeState, err error) error {
 	}
 	if errors.Is(err, raft.ErrReadIndexNotReady) {
 		return ErrReadIndexNotReady
-	}
-	if errors.Is(err, raft.ErrWitnessRoleMismatch) {
-		// The configured witness role disagrees with the replicated
-		// membership: the replica refuses the call, as the host's own role
-		// check does. The internal sentinel cannot be matched from outside
-		// the module, so it is mapped to the public one.
-		return ErrInvalidOperation
 	}
 	if errors.Is(err, raft.ErrDecompressionBomb) {
 		// A committed entry whose snappy header declares an expansion beyond
@@ -6044,7 +6015,6 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 		nodes:            routingNodes,
 		requestPool:      NewRequestStatePool(),
 		rsm:              stateMachine,
-		peer:             peer,
 		openStopper:      openStopper,
 		pendingReads:     make(map[uint64]*pendingRead),
 		pendingSnapshots: make(map[uint64]*RequestState),
@@ -6689,17 +6659,7 @@ lookup:
 	if ns.rsm == nil {
 		return nil, ErrShardNotReady
 	}
-	// The read index was confirmed before the membership named this replica
-	// a witness, or the change landed while the read waited: the local state
-	// machine is no longer one this replica may answer from. Checked again
-	// after the lookup, which the change can also overtake.
-	if h.roleMismatch(ns) {
-		return nil, ErrInvalidOperation
-	}
 	result, lookupErr := ns.rsm.Lookup(ctx, query)
-	if h.roleMismatch(ns) {
-		return nil, ErrInvalidOperation
-	}
 	if lookupErr != nil {
 		return nil, mapLocalReadError(lookupErr)
 	}
@@ -6762,26 +6722,15 @@ lookup:
 	if ns.rsm == nil {
 		return nil, nopHostRelease, ErrShardNotReady
 	}
-	// As SyncRead: a role change before or during the lookup drops the read.
-	if h.roleMismatch(ns) {
-		return nil, nopHostRelease, ErrInvalidOperation
-	}
 	buf, rel, supported, lookupErr := ns.rsm.NALookupBufContext(ctx, key)
 	if lookupErr != nil {
 		return nil, nopHostRelease, mapLocalReadError(lookupErr)
 	}
 	if supported {
-		if h.roleMismatch(ns) {
-			rel()
-			return nil, nopHostRelease, ErrInvalidOperation
-		}
 		return buf, rel, nil
 	}
 	// Fall back to the generic Lookup path (result is []byte or interface{}).
 	v, lookupErr2 := ns.rsm.Lookup(ctx, key)
-	if h.roleMismatch(ns) {
-		return nil, nopHostRelease, ErrInvalidOperation
-	}
 	if lookupErr2 != nil {
 		return nil, nopHostRelease, mapLocalReadError(lookupErr2)
 	}
@@ -6833,7 +6782,7 @@ func (h *Host) StaleReadBuf(ctx context.Context, shardID uint64, key []byte) (re
 		return nil, nopHostRelease, ErrBarrierSealed
 	}
 	// Nor does a replica whose configured role disagrees with the membership.
-	if h.roleMismatch(ns) {
+	if h.roleMismatch(shardID) {
 		return nil, nopHostRelease, ErrInvalidOperation
 	}
 	buf, rel, supported, lookupErr := ns.rsm.NALookupBufContext(ctx, key)
@@ -6841,18 +6790,9 @@ func (h *Host) StaleReadBuf(ctx context.Context, shardID uint64, key []byte) (re
 		return nil, nopHostRelease, mapLocalReadError(lookupErr)
 	}
 	if supported {
-		// The membership can name this replica a witness while the lookup
-		// runs; an answer read across that change is dropped and released.
-		if h.roleMismatch(ns) {
-			rel()
-			return nil, nopHostRelease, ErrInvalidOperation
-		}
 		return buf, rel, nil
 	}
 	v, lookupErr2 := ns.rsm.Lookup(ctx, key)
-	if h.roleMismatch(ns) {
-		return nil, nopHostRelease, ErrInvalidOperation
-	}
 	if lookupErr2 != nil {
 		return nil, nopHostRelease, mapLocalReadError(lookupErr2)
 	}
@@ -6910,12 +6850,9 @@ func (h *Host) Propose(ctx context.Context, shardID uint64, cmd []byte) (*Reques
 	// current-term committed entry after an election (PhD 6.4 ReadIndex
 	// warmup) without inventing a throwaway payload.
 
-	// Witnesses vote but don't store log data; they cannot propose. Nor can
-	// a replica the membership lists as a witness (see Host.roleMismatch):
-	// the leader would apply the entry while this replica, which never
-	// applies it, leaves the caller to time out.
-	if err := h.refuseSessionOp(ns); err != nil {
-		return nil, err
+	// Witnesses vote but don't store log data; they cannot propose.
+	if ns.cfg.IsWitness {
+		return nil, ErrInvalidOperation
 	}
 
 	// Reject proposals when the WAL disk is full to prevent unbounded
@@ -7008,12 +6945,9 @@ func (h *Host) ProposeWithSession(ctx context.Context, session *Session, cmd []b
 		return nil, err
 	}
 
-	// Witnesses vote but don't store log data; they cannot propose. Nor can
-	// a replica the membership lists as a witness (see Host.roleMismatch):
-	// the leader would apply the entry while this replica, which never
-	// applies it, leaves the caller to time out.
-	if err := h.refuseSessionOp(ns); err != nil {
-		return nil, err
+	// Witnesses vote but don't store log data; they cannot propose.
+	if ns.cfg.IsWitness {
+		return nil, ErrInvalidOperation
 	}
 
 	// A session-managed proposal on an on-disk state machine is refused HERE,
@@ -7597,42 +7531,30 @@ func (h *Host) QueryLocalNode(ctx context.Context, shardID uint64, query interfa
 	}
 	// A replica whose configured role disagrees with the membership serves
 	// no read until the two agree (see Host.roleMismatch).
-	if h.roleMismatch(ns) {
+	if h.roleMismatch(shardID) {
 		return nil, ErrInvalidOperation
 	}
 
 	v, lookupErr := ns.rsm.Lookup(ctx, query)
-	// The membership can name this replica a witness while the lookup runs;
-	// an answer read across that change is dropped (see Host.roleMismatch).
-	if h.roleMismatch(ns) {
-		return nil, ErrInvalidOperation
-	}
 	return v, mapLocalReadError(lookupErr)
 }
 
-// roleMismatch reports whether the replica of ns has a configured witness
-// role that disagrees with the replicated membership: it started as a full
-// replica but is listed as a witness, or the reverse. Such a replica serves no
-// local read, session call or write until the two agree. The role is read
-// from the peer the nodeState carries, which is there from the moment the
-// nodeState is published, so a start has no window in which the check
-// answers before the peer can; a nodeState without a peer reports false. One
-// atomic load: no lock, no allocation.
-func (h *Host) roleMismatch(ns *nodeState) bool {
-	return ns.peer != nil && ns.peer.RoleMismatch()
-}
-
-// refuseSessionOp returns ErrInvalidOperation when the replica of ns keeps no
-// state machine data: it is configured as a witness, or the membership lists
-// it with a witness role its configuration does not have (see roleMismatch).
-// A session call or a write on such a replica would be applied by the leader
-// while the caller, waiting on a replica that never applies it, only times
-// out; a read would be answered from data the replica has no right to serve.
-func (h *Host) refuseSessionOp(ns *nodeState) error {
-	if ns.cfg.IsWitness || h.roleMismatch(ns) {
-		return ErrInvalidOperation
+// roleMismatch reports whether the replica of shardID has a configured
+// witness role that disagrees with the replicated membership: it started as
+// a full replica but is listed as a witness, or the reverse. Such a replica
+// serves no local read until the two agree. A shard whose engine node or
+// peer is not there yet reports false and is handled as before. One sync.Map
+// load and one atomic load: no lock, no allocation.
+func (h *Host) roleMismatch(shardID uint64) bool {
+	if h.engine == nil {
+		return false
 	}
-	return nil
+	engNode := h.engine.GetNode(shardID)
+	if engNode == nil {
+		return false
+	}
+	peer := engNode.Peer()
+	return peer != nil && peer.RoleMismatch()
 }
 
 // StaleRead reads this replica's state machine directly, without any
@@ -7722,7 +7644,8 @@ func (h *Host) FollowerRead(ctx context.Context, shardID uint64, query interface
 	}
 	// A replica whose configured role disagrees with the membership serves
 	// no read until the two agree (see Host.roleMismatch).
-	if h.roleMismatch(ns) {
+	peer := engNode.Peer()
+	if peer != nil && peer.RoleMismatch() {
 		return nil, ErrInvalidOperation
 	}
 
@@ -7730,7 +7653,8 @@ func (h *Host) FollowerRead(ctx context.Context, shardID uint64, query interface
 
 	// Fast path: SM has already applied up to the committed index.
 	if ns.lastApplied.Load() >= committed {
-		return h.followerReadLookup(ctx, ns, query)
+		v, lookupErr := ns.rsm.Lookup(ctx, query)
+		return v, mapLocalReadError(lookupErr)
 	}
 
 	// Slow path: poll until lastApplied catches up, the shard or host shuts
@@ -7752,11 +7676,12 @@ func (h *Host) FollowerRead(ctx context.Context, shardID uint64, query interface
 		case <-ticker.C:
 			// The role latch can also be set while this read waits; check it
 			// before each lookup.
-			if h.roleMismatch(ns) {
+			if peer != nil && peer.RoleMismatch() {
 				return nil, ErrInvalidOperation
 			}
 			if ns.lastApplied.Load() >= committed {
-				return h.followerReadLookup(ctx, ns, query)
+				v, lookupErr := ns.rsm.Lookup(ctx, query)
+				return v, mapLocalReadError(lookupErr)
 			}
 			if ns.stopped.Load() || h.closed.Load() {
 				return nil, ErrClosed
@@ -7774,17 +7699,6 @@ func (h *Host) FollowerRead(ctx context.Context, shardID uint64, query interface
 			return nil, mapContextError(ctx.Err())
 		}
 	}
-}
-
-// followerReadLookup runs FollowerRead's lookup and drops its answer when the
-// membership named this replica a witness while the lookup ran (see
-// Host.roleMismatch).
-func (h *Host) followerReadLookup(ctx context.Context, ns *nodeState, query interface{}) (interface{}, error) {
-	v, lookupErr := ns.rsm.Lookup(ctx, query)
-	if h.roleMismatch(ns) {
-		return nil, ErrInvalidOperation
-	}
-	return v, mapLocalReadError(lookupErr)
 }
 
 // ErrSessionsUnsupportedOnDisk is returned by every client-session entry point
@@ -7871,11 +7785,6 @@ func (h *Host) NewSessionWithOwner(
 	if err := rejectSessionsOnDisk(ns); err != nil {
 		return nil, err
 	}
-	// A witness, or a replica the membership lists as one, keeps no session
-	// table (see refuseSessionOp).
-	if err := h.refuseSessionOp(ns); err != nil {
-		return nil, err
-	}
 
 	clientID, err := newClientID(rand.Reader)
 	if err != nil {
@@ -7918,9 +7827,7 @@ func (h *Host) NewSessionWithOwner(
 // silent loop.
 const clientIDRerollLimit = 8
 
-// newClientID draws a session client ID from the system CSPRNG, rejecting the
-// two reserved values: zero and sm.ResultSessionExpired, the value a
-// registration's apply answer would be mistaken for as an expired session.
+// newClientID draws a session client ID from the system CSPRNG, rejecting zero.
 //
 // Zero is proto.NotSessionManagedClientID — the value that marks an entry as
 // carrying NO session. A session minted with it is structurally a no-op
@@ -7966,13 +7873,10 @@ var ErrEntropyDegenerate = errors.New(
 // with caller-specified client IDs (e.g., the dragonboat compatibility
 // layer).
 //
-// The session's client ID must be neither of the reserved values, zero and
-// sm.ResultSessionExpired, and the session must belong to the specified
-// shard. On success the session is prepared for normal proposals.
+// The session must have a non-zero client ID and must belong to the
+// specified shard. On success the session is prepared for normal proposals.
 //
-// It returns ErrInvalidOperation, with the session left as it was, on a
-// witness and on a replica the membership lists with a witness role its
-// configuration does not have. It returns ErrSessionsUnsupportedOnDisk on a shard backed by an
+// It returns ErrSessionsUnsupportedOnDisk on a shard backed by an
 // sm.DiskStateMachine, for the reason given on that error.
 func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session, error) {
 	if h.closed.Load() {
@@ -8002,11 +7906,6 @@ func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session,
 		return nil, err
 	}
 	if err := rejectSessionsOnDisk(ns); err != nil {
-		return nil, err
-	}
-	// Refused before PrepareForRegister, so the caller's session is left as
-	// it was (see refuseSessionOp).
-	if err := h.refuseSessionOp(ns); err != nil {
 		return nil, err
 	}
 
@@ -8065,11 +7964,6 @@ func (h *Host) CloseSession(ctx context.Context, shardID uint64, session *Sessio
 	if !session.ValidForSessionOp(shardID) {
 		return nil, ErrInvalidSession
 	}
-	// Refused before PrepareForUnregister, so the caller's session is left
-	// as it was (see refuseSessionOp).
-	if err := h.refuseSessionOp(ns); err != nil {
-		return nil, err
-	}
 
 	session.PrepareForUnregister()
 
@@ -8106,6 +8000,14 @@ func (h *Host) proposeSession(ctx context.Context, ns *nodeState, session *Sessi
 	// proposal, so a sealed barrier refuses it the same way.
 	if ns.barrierSealed() {
 		return nil, ErrBarrierSealed
+	}
+
+	// A witness keeps no session table. Without this refusal the entry is
+	// forwarded to the leader and applied there while the caller, waiting on
+	// a replica that never applies it, only times out. This covers NewSession,
+	// NewSessionWithOwner, RegisterSession and CloseSession.
+	if ns.cfg.IsWitness {
+		return nil, ErrInvalidOperation
 	}
 
 	// If there is no known leader, fail fast. When a leader is known,
@@ -12026,6 +11928,9 @@ func (h *Host) rotateBarrierKey(ctx context.Context) {
 		// configured retention (clamped to the global safe floor, exactly
 		// as after a rotation) and retry once when that freed an epoch.
 		// Without retention, or with nothing purgeable, the refusal stands.
+		// The purge does not wait for a held purge lock: it is deferred, the
+		// refusal stands for this attempt, and the next rotation attempt,
+		// scheduled or by threshold, purges again before it retries.
 		if h.purgeRetainedEpochs(ctx, h.barrier.CurrentEpoch()) > 0 {
 			newEpoch, err = h.barrier.Rotate(ctx)
 		}
@@ -12059,12 +11964,43 @@ func (h *Host) rotateBarrierKey(ctx context.Context) {
 // window ending at epoch, clamped to the global safe-purge floor, and returns
 // how many epochs it dropped. It does nothing (returns 0) without retention
 // configured, when epoch is still inside the window, or when the floor is
-// unknown.
+// unknown. It returns 0 too when another purge holds the engine's purge lock:
+// the purge is then deferred to the next rotation.
 func (h *Host) purgeRetainedEpochs(ctx context.Context, epoch uint64) int {
 	if h.cfg.MaxRetainedEpochs == 0 || epoch <= h.cfg.MaxRetainedEpochs {
 		return 0
 	}
 	purgeThreshold := epoch - h.cfg.MaxRetainedEpochs
+
+	// Hold the engine's purge lock from the floor scan to the key purge, as
+	// the snapshot worker's purge does: RelocateReplica holds it while it
+	// moves a stopped replica, and a floor computed across the move can miss
+	// that replica's snapshot and retire the key it needs.
+	// The rotation does not wait for the lock (plan 1706, R3): another
+	// shard's purge whose barrier provider blocks may hold it, and a wait
+	// would stop scheduled and threshold rotations with it. A held lock
+	// defers the purge to the next rotation, whose window covers this one;
+	// skipping keeps every key, so nothing is purged below the floor. A free
+	// lock is taken: HoldSnapshotPurge takes a free lock whatever its context
+	// says, so an ended context makes it a try that never waits.
+	tryCtx, endTry := context.WithCancel(context.Background())
+	endTry()
+	release, holdErr := h.engine.HoldSnapshotPurge(tryCtx)
+	if holdErr != nil {
+		if ctx.Err() != nil {
+			h.logger.Debug("epoch purge after rotation abandoned: host is closing",
+				"purge_threshold", purgeThreshold,
+				"error", ctx.Err(),
+			)
+			return 0
+		}
+		h.logger.Info("epoch purge after rotation deferred: another epoch purge holds the purge lock; the next rotation purges",
+			"epoch", epoch,
+			"purge_threshold", purgeThreshold,
+		)
+		return 0
+	}
+	defer release()
 
 	// Clamp the retention-based threshold to the GLOBAL safe-purge
 	// floor: the minimum epoch still needed by ANY shard's retained

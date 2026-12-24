@@ -28,7 +28,7 @@ func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session,
 |---|---|
 | Request | the shard; for the owner form, the embedder's principal ID; for `RegisterSession`, a session built with `NewSession` or `NewSessionWithOwner` |
 | Response | a registered `*Session`, ready for its first proposal |
-| Errors | `ErrSessionsUnsupportedOnDisk`; `*SessionError` wrapping `ErrInvalidOperation` when the shard refused the registration (shard full, owner at its cap, or the client ID already registered); `*SessionError` wrapping `ErrInvalidSession` for a zero client ID or the reserved `sm.ResultSessionExpired` (`RegisterSession`; `NewSession` never draws either); `ErrInvalidOperation`, unwrapped and before anything is proposed, on a witness, which keeps no session table, and on a replica the membership lists as a witness although it was started as a full replica; `ErrInvalidSession` for a nil session (`RegisterSession`); `*HostInitError` wrapping `ErrEntropyDegenerate` when the system CSPRNG returns only zeros (`NewSession`, `NewSessionWithOwner`); the proposal errors below; `ErrTimeout` or `ErrCanceled` |
+| Errors | `ErrSessionsUnsupportedOnDisk`; `*SessionError` wrapping `ErrInvalidOperation` when the shard refused the registration (shard full, owner at its cap, or the client ID already registered); `*SessionError` wrapping `ErrInvalidSession` for a zero client ID or the reserved `sm.ResultSessionExpired` (`RegisterSession`; `NewSession` never draws either); `ErrInvalidOperation`, unwrapped and before anything is proposed, on a witness, which keeps no session table; `ErrInvalidSession` for a nil session (`RegisterSession`); `*HostInitError` wrapping `ErrEntropyDegenerate` when the system CSPRNG returns only zeros (`NewSession`, `NewSessionWithOwner`); the proposal errors below; `ErrTimeout` or `ErrCanceled` |
 | Permission | none; `ClientID` and `OwnerID` are not authenticated by this library |
 
 `NewSession` draws the client ID from the system CSPRNG (never zero) and
@@ -39,8 +39,7 @@ own restart.
 
 A witness keeps no session table, so it refuses these calls and `CloseSession`
 at once with `ErrInvalidOperation`: it would never apply the entry its caller
-waits for. So does a replica the membership lists as a witness although it was started as a full replica.
-The refusal leaves the caller's session as it was. Call the session API on a full replica.
+waits for. Call the session API on a full replica.
 
 ### Propose under a session
 
@@ -53,7 +52,7 @@ func (h *Host) SyncProposeWithSession(ctx context.Context, session *Session, cmd
 |---|---|
 | Request | a registered session and the command |
 | Response | a `*RequestState` (async) or the `sm.Result` (sync) |
-| Errors at submit | `ErrSessionBusy` (another proposal is in flight on this session; `Temporary`), `ErrInvalidSession` (a no-op, unregistered or wrong-shard session), `ErrSessionsUnsupportedOnDisk`, `ErrInvalidOperation` (on a witness, or on a replica the membership lists as a witness although it was started as a full replica), `*EntryTooLargeError`, `ErrDiskFull`, `ErrShardPaused`, `ErrBarrierSealed`, `*NotLeaderError`, `ErrClosed`, `ErrDraining`, and the other proposal errors in [`../multi-group-host/api.md`](../multi-group-host/api.md) |
+| Errors at submit | `ErrSessionBusy` (another proposal is in flight on this session; `Temporary`), `ErrInvalidSession` (a no-op, unregistered or wrong-shard session), `ErrSessionsUnsupportedOnDisk`, `ErrInvalidOperation` (on a witness), `*EntryTooLargeError`, `ErrDiskFull`, `ErrShardPaused`, `ErrBarrierSealed`, `*NotLeaderError`, `ErrClosed`, `ErrDraining`, and the other proposal errors in [`../multi-group-host/api.md`](../multi-group-host/api.md) |
 | Errors in the result | `*SessionExpiredError` (`errors.Is` matches `ErrSessionExpired`), or the proposal's own failure |
 | Permission | none |
 
@@ -87,8 +86,7 @@ func (h *Host) CloseSession(ctx context.Context, shardID uint64, session *Sessio
 Proposes the unregister entry and returns a `RequestState` that completes when
 it is applied, releasing the session's cache and owner slot. Errors:
 `ErrSessionsUnsupportedOnDisk`, `ErrInvalidOperation` for a nil session and
-on a witness or a replica the membership lists as a witness although it was started as a full replica (nothing is
-proposed, and the session is unchanged),
+on a witness (nothing is proposed),
 `ErrInvalidSession` for a no-op or wrong-shard session, and the proposal errors
 above.
 Unregistering a session the shard no longer has completes with

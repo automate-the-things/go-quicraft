@@ -74,6 +74,28 @@ type metaSegments struct {
 	hasSnapshot  bool
 	hasBootstrap bool
 	hasCompact   bool
+
+	// relocate pins the segment of the node's last relocation record
+	// (payloadTypeRelocate), which changes the bootstrap and snapshot
+	// records before it on replay. It stays pinned until a later bootstrap
+	// record (when the node had a bootstrap record) and, when the
+	// relocation changed a snapshot path, a later snapshot record have
+	// been written: only then does replay no longer need it.
+	relocate                bool
+	relocateSeg             uint64
+	relocateAwaitsBootstrap bool
+	relocateAwaitsSnapshot  bool
+	// relocateMissingSnapshot is set when replay found the relocation
+	// record without the snapshot record at the index it names, and
+	// relocateMissingBootstrap when it found a record whose
+	// relocateFlagBootstrap says the node had a bootstrap record without
+	// one. Compaction takes either only once a later record of the same kind
+	// replaced it, so only that later record clears the mark; a record of the
+	// other kind does not. Open refuses a node that still has one at the end
+	// of replay and is not retired. A record written for a node that joined
+	// before joins were recorded has no bootstrap flag and needs none.
+	relocateMissingBootstrap bool
+	relocateMissingSnapshot  bool
 	// hasHold pins the segment of the node's latest log-hold record, an
 	// ended one included: while an ended record is the latest, an older
 	// hold record still on disk must not be the last one replay reads.
@@ -996,6 +1018,21 @@ func (db *DB) openShards(dir string, o dbOptions) error {
 				db.shards[j].closeAfterFailedOpen()
 			}
 			return &DBOpenError{Dir: filepath.Join(dir, shardDirName(i)), Err: err}
+		}
+	}
+	// A relocation record replay could not apply names a directory the log
+	// cannot place. A retired node is dropped by purgeRetired; any other node
+	// would start from a directory nobody recorded, so the open fails.
+	for i, shard := range db.shards {
+		for _, key := range shard.unresolvedRelocations() {
+			if db.retired.contains(key) {
+				continue
+			}
+			for j := range db.shards {
+				db.shards[j].closeAfterFailedOpen()
+			}
+			return &DBOpenError{Dir: filepath.Join(dir, shardDirName(i)), Err: &RelocateError{
+				ShardID: key.ShardID, ReplicaID: key.ReplicaID, Err: ErrRelocateRecordUnresolved}}
 		}
 	}
 	return nil
@@ -2149,6 +2186,10 @@ const (
 	// section carries a four-field session policy tail followed by the
 	// committed WireVersion.
 	payloadTypeSnapshot byte = 0x0e
+	// payloadTypeRelocate records that a stopped node continues under
+	// another data directory: it replaces the bootstrap record's DataDir and
+	// the snapshot record's Filepath in one record (DB.RelocateNode).
+	payloadTypeRelocate byte = 0x10
 	// payloadTypeLogHold is a node's log hold (logHoldRecordSize): ShardID,
 	// ReplicaID, Index, Term and Cause. The last record for a node counts; an
 	// all-zero Index, Term and Cause means the hold ended.
@@ -2211,6 +2252,12 @@ func (s *walShard) replayRecord(rec []byte, segID uint64) (skipped int, reason s
 		}
 	case payloadTypeCompact:
 		if rerr := s.replayCompaction(data, segID); rerr != nil {
+			return 0, "", rerr
+		}
+	case payloadTypeRelocate:
+		// Fatal: skipping it would start the node from the directory it was
+		// moved away from.
+		if rerr := s.replayRelocate(data, segID); rerr != nil {
 			return 0, "", rerr
 		}
 	case payloadTypeLogHold:
@@ -5820,6 +5867,9 @@ func (s *walShard) setSnapshotSegment(key nodeKey, segID uint64) {
 	m := s.metaSegments[key]
 	m.snapshot = segID
 	m.hasSnapshot = true
+	m.relocateAwaitsSnapshot = false
+	m.relocateMissingSnapshot = false
+	m.releaseRelocatePin()
 	s.metaSegments[key] = m
 }
 
@@ -5833,7 +5883,46 @@ func (s *walShard) setBootstrapSegment(key nodeKey, segID uint64) {
 	m := s.metaSegments[key]
 	m.bootstrap = segID
 	m.hasBootstrap = true
+	m.relocateAwaitsBootstrap = false
+	m.relocateMissingBootstrap = false
+	m.releaseRelocatePin()
 	s.metaSegments[key] = m
+}
+
+// setRelocateSegment records segID as the segment holding the latest durable
+// relocation record for key. The pin stays until a later bootstrap record
+// and, when changedSnapshot, a later snapshot record replace what the
+// relocation changed: a later bootstrap record only when changedBootstrap
+// (the node had a bootstrap record), a later snapshot record only when
+// changedSnapshot. missingBootstrap and missingSnapshot mark records replay
+// found absent (relocateMissingBootstrap, relocateMissingSnapshot). Caller
+// must hold s.mu and s.dataMu for writing, except on the recover() path (see
+// walShard).
+func (s *walShard) setRelocateSegment(key nodeKey, segID uint64, changedBootstrap, changedSnapshot, missingBootstrap, missingSnapshot bool) {
+	if s.metaSegments == nil {
+		s.metaSegments = make(map[nodeKey]metaSegments)
+	}
+	m := s.metaSegments[key]
+	m.relocate = true
+	m.relocateSeg = segID
+	m.relocateAwaitsBootstrap = changedBootstrap
+	m.relocateAwaitsSnapshot = changedSnapshot
+	m.relocateMissingBootstrap = missingBootstrap
+	m.relocateMissingSnapshot = missingSnapshot
+	s.metaSegments[key] = m
+}
+
+// releaseRelocatePin drops the relocation pin once a later bootstrap record
+// and, if it is awaited, a later snapshot record have replaced what the
+// relocation record changed. A record of one kind never resolves the other:
+// a half replay marked missing stays marked, and pinned, until a record of
+// its own kind clears it (setBootstrapSegment, setSnapshotSegment).
+func (m *metaSegments) releaseRelocatePin() {
+	if m.relocate && !m.relocateAwaitsBootstrap && !m.relocateAwaitsSnapshot &&
+		!m.relocateMissingBootstrap && !m.relocateMissingSnapshot {
+		m.relocate = false
+		m.relocateSeg = 0
+	}
 }
 
 // setCompactSegment records segID as the segment holding the latest durable
@@ -5891,11 +5980,19 @@ func (s *walShard) clearMetaSegmentPins(segID uint64) {
 			m.compact = 0
 			m.hasCompact = false
 		}
+		if m.relocate && m.relocateSeg == segID {
+			m.relocate = false
+			m.relocateSeg = 0
+			m.relocateAwaitsBootstrap = false
+			m.relocateAwaitsSnapshot = false
+			m.relocateMissingBootstrap = false
+			m.relocateMissingSnapshot = false
+		}
 		if m.hasHold && m.hold == segID {
 			m.hold = 0
 			m.hasHold = false
 		}
-		if !m.hasState && !m.hasSnapshot && !m.hasBootstrap && !m.hasCompact && !m.hasHold {
+		if !m.hasState && !m.hasSnapshot && !m.hasBootstrap && !m.hasCompact && !m.relocate && !m.hasHold {
 			delete(s.metaSegments, key)
 		} else {
 			s.metaSegments[key] = m
@@ -5933,6 +6030,9 @@ func (s *walShard) addMetaSegmentsToLive(liveSegments map[uint64]bool) {
 		}
 		if m.hasCompact {
 			liveSegments[m.compact] = true
+		}
+		if m.relocate {
+			liveSegments[m.relocateSeg] = true
 		}
 		if m.hasHold {
 			liveSegments[m.hold] = true

@@ -1569,7 +1569,7 @@ lint: check-lint-toolchain
 	exit $$rc
 
 # The repository's own gates: actionlint over the workflows and the API check
-# against the last release tag. CI runs this in the Lint Gates job beside the
+# against the last release or candidate tag. CI runs this in the Lint Gates job beside the
 # image job's make lint (ci-template v1.27), so each gate runs once. Both are
 # attempted even after a failure, as in lint.
 .PHONY: lint-gates
@@ -1580,7 +1580,7 @@ lint-gates:
 	exit $$rc
 
 # Compares the exported API of every public package (root module and
-# contrib/dragonboat) with the last release tag, using apidiff pinned by the
+# contrib/dragonboat) with the last release or candidate tag, using apidiff pinned by the
 # root go.mod's tool directive. Before v1.0.0 incompatible changes are
 # printed and pass; from v1.0.0 one fails unless VERSION is a new major. See
 # scripts/api-check.sh and docs/compatibility/engineering.md.
