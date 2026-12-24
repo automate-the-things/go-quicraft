@@ -691,6 +691,45 @@ func TestCloseMember_ClosedConnectionIsNotCountedAgain(t *testing.T) {
 	}
 }
 
+// TestCloseMember_OverlappingCallsCountOnce: two calls that overlap on one
+// inbound connection count it once between them. The overlap cannot be forced
+// from outside, so both calls start from one barrier, over a bounded number of
+// fresh connections.
+func TestCloseMember_OverlappingCallsCountOnce(t *testing.T) {
+	const rounds = 25
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	for round := range rounds {
+		// Only B dials, so the inbound is A's one connection with B.
+		ba := b.dial(t, a)
+		inbound := a.awaitInbound(t, b)
+
+		start := make(chan struct{})
+		counts := make(chan int, 2)
+		for range 2 {
+			go func() {
+				<-start
+				counts <- a.tr.CloseMember(b.id)
+			}()
+		}
+		close(start)
+		total := 0
+		for range 2 {
+			select {
+			case n := <-counts:
+				total += n
+			case <-time.After(peerProofTestDeadline):
+				t.Fatalf("round %d: an overlapping CloseMember did not return", round)
+			}
+		}
+		if total != 1 {
+			t.Fatalf("round %d: two overlapping CloseMember calls counted %d connections, want 1", round, total)
+		}
+		wantClosedWith(t, "A's inbound from B", inbound, false)
+		wantClosedWith(t, "B's outbound to A", ba, true)
+	}
+}
+
 // TestCloseMember_SweptDialIsNotARefusal: a dial whose dialer waits for the
 // remote proof frame when the call runs on the dialer fails with
 // errMemberClosed, is not remembered as a refusal, and is not counted as one.
