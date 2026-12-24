@@ -88,7 +88,6 @@ func TestOrderedConfigChange_Index0RefusedAfterChange(t *testing.T) {
 	}
 }
 
-
 // TestOrderedConfigChange_DeleteIndex0NotOrdered pins the one difference
 // README.md lists for RequestDeleteReplica: the native remove call takes no
 // config change option, so a delete with configChangeIndex 0 is not ordered
