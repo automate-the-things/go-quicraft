@@ -140,8 +140,8 @@ GOVULNCHECK   := govulncheck
 #         crypto/rand, and is not a security primitive
 GOSEC_EXCLUDE := G103,G104,G115,G301,G304,G306,G404
 
-# `make install-trivy` and `make remote-tools` install TRIVY_VERSION into
-# TOOLS_BIN; the toolchain image carries the same release.
+# `make install-trivy` installs TRIVY_VERSION into TOOLS_BIN; the toolchain
+# image carries the same release.
 # The scanner every trivy target runs: the repo-local install first, then PATH.
 # Recursive for the same reason as GOLANGCI_BIN; empty when there is none, which
 # check-trivy turns into a failure.
@@ -1402,8 +1402,8 @@ ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutat
 # working tree, including uncommitted edits, is what ships. A target that reads
 # git (check-tool-versions, so ci and ci-full) fails there. The integration
 # image tag is hashed from git's file listing, so remote-<target> passes the
-# one computed here, with the APK_INDEX_SUM it covers. Of $(BUILD_DIR) only the
-# tracked docker/ is sent.
+# one given or computed here, with the APK_INDEX_SUM it covers. Of $(BUILD_DIR)
+# only the tracked docker/ is sent.
 # ============================================================================
 
 REMOTE_HOST    ?=
@@ -1424,9 +1424,10 @@ RSYNC_EXCLUDE  := --exclude .git --exclude .build-cache --exclude $(COVER_DIR) \
                   --exclude '/$(BUILD_DIR)/*' --exclude $(BUILD_DIR) --exclude '*.test' --exclude '*.prof' \
                   --exclude '*.out' --exclude test/performance/openraft/target
 
-# Internal: the make variables a remote target gets. Empty where the tag cannot
-# be computed, so a target that does not use it still runs.
-REMOTE_MAKE_VARS = $(addprefix IT_TAG=,$(IT_HASH)) $(addprefix APK_INDEX_SUM=,$(APK_INDEX_SUM))
+# Internal: the make variables a remote target gets: the IT_TAG given to this
+# make, else IT_HASH. Empty where the tag cannot be computed, so a target that
+# does not use it still runs; the default of IT_TAG would stop make there.
+REMOTE_MAKE_VARS = $(addprefix IT_TAG=,$(or $(if $(filter-out file,$(origin IT_TAG)),$(IT_TAG)),$(IT_HASH))) $(addprefix APK_INDEX_SUM=,$(APK_INDEX_SUM))
 
 # Internal: refuse to run a remote target with no host named.
 REQUIRE_REMOTE_HOST = @if [ -z "$(REMOTE_HOST)" ]; then \
@@ -1449,10 +1450,11 @@ remote-%: remote-sync
 	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); cd $(REMOTE_WORKDIR) && make $* $(REMOTE_MAKE_VARS)'
 
 # Install the scanners on the remote host (once, or after a toolchain bump).
-# Tools are installed unconditionally so a stale binary already on PATH is
-# replaced; golangci-lint is pinned to GOLANGCI_VERSION. The first install that
-# fails fails the target. trivy's install script is downloaded to a file before
-# it runs, because a pipe would hide a failed download.
+# The Go tools are installed unconditionally so a stale binary already on PATH is
+# replaced; golangci-lint is pinned to GOLANGCI_VERSION. A trivy already on PATH
+# is kept, whatever its version. The first install that fails fails the target.
+# trivy's install script is downloaded to a file before it runs, because a pipe
+# would hide a failed download.
 #
 # FORGE_SSH_HOST optionally names a private forge that the remote host's git
 # insteadOf rewrites module fetches to; its host key is seeded with github.com's.
@@ -1948,7 +1950,13 @@ TOOLCHAIN_IMAGE = go-quicraft-toolchain:$(TOOLCHAIN_TAG)
 IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum $(GOTESTSUM_MODULE) pkg test
 IT_HASH   = $(shell files="$$(git ls-files -co --exclude-standard -- $(IT_INPUTS))" && [ -n "$$files" ] && \
 	{ echo 'GO_IMAGE=$(GO_IMAGE)'; echo 'APK_INDEX_SUM=$(APK_INDEX_SUM)'; printf '%s\n' "$$files" | LC_ALL=C sort -u | xargs -r -d '\n' sha256sum 2>/dev/null; } | sha256sum | cut -c1-16)
+# An IT_TAG from the command line or the environment is used as given. An empty
+# one in the environment is not exported: make would expand the default for
+# every shell it starts, the one that computes it included.
+ifeq ($(IT_TAG),)
+unexport IT_TAG
 IT_TAG    = $(or $(IT_HASH),$(error the integration image tag needs git to list its inputs ($(IT_INPUTS)); in a tree without .git pass IT_TAG=<hash>))
+endif
 # The integration image and the compose project it runs under. CI names the
 # project per run so that concurrent runs on one daemon never meet, and
 # scripts/reap-stale-ci-stacks.sh removes what a killed run left, the image

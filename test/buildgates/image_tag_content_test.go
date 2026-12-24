@@ -42,7 +42,7 @@ func imageTagExec(t *testing.T, dir string, env []string, name string, args ...s
 	cmd.Env = append(slices.DeleteFunc(envWithoutGit(), func(kv string) bool {
 		key, _, _ := strings.Cut(kv, "=")
 		return slices.Contains([]string{"MAKEFLAGS", "MFLAGS", "MAKELEVEL",
-			"MAKEOVERRIDES", "APK_INDEX_SUM", "GO_IMAGE"}, key)
+			"MAKEOVERRIDES", "APK_INDEX_SUM", "GO_IMAGE", "IT_TAG"}, key)
 	}), env...)
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
