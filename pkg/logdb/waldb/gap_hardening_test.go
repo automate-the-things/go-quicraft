@@ -870,7 +870,6 @@ func TestCrashBetweenStateAndSnapshotOfOneUpdate(t *testing.T) {
 	}
 }
 
-
 // TestRemoveEntriesToZeroOnUnknownNodeWritesNothing checks that a floor of 0
 // for a node the store holds nothing for writes no record and creates no
 // node, as in memdb: the log does not grow, and ListNodeInfo lists nothing,
