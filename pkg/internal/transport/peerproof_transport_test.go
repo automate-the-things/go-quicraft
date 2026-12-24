@@ -431,8 +431,8 @@ func (v *verifyUntilClosedVerifier) Verify(ctx context.Context, _ []*x509.Certif
 	return ctx.Err()
 }
 
-// TestPeerProof_DialerRefusalDuringAcceptorHookIsRefusedByPeer: the dialer
-// gives up on the exchange and closes with the proof-refused code while the
+// TestPeerProof_DialerRefusalDuringAcceptorHookIsRefusedByPeer: the dialer,
+// a raw connection whose exchange the test drives, gives up and closes with the proof-refused code while the
 // acceptor is still inside its Verify hook. The acceptor's hook then returns
 // the ended ctx, not the close, and the refusal must still be reported as
 // refused by the peer, read from the cause of the connection's context, and
@@ -442,14 +442,24 @@ func TestPeerProof_DialerRefusalDuringAcceptorHookIsRefusedByPeer(t *testing.T) 
 	key := newSharedKeyVerifier(t, nil).key
 	hook := &verifyUntilClosedVerifier{sharedKeyVerifier: newSharedKeyVerifier(t, key)}
 	acceptor := newPeerNode(t, mtls, hook, func(c *Config) { c.DialTimeout = 4 * peerProofTestDeadline })
-	dialer := newPeerNode(t, mtls, newSharedKeyVerifier(t, key), func(c *Config) { c.DialTimeout = time.Second })
-
-	if _, err := dialer.tr.getConnection(acceptor.addr(), ""); err == nil {
-		t.Fatal("the dial succeeded while the acceptor's Verify hook never returned")
+	pair, err := buildMTLSTLS(mtls, nil)
+	if err != nil {
+		t.Fatalf("buildMTLSTLS: %v", err)
 	}
-	if !hook.entered.Load() {
-		t.Fatal("the acceptor never entered its Verify hook: the dial failed for another reason")
+	// The dialer's exchange is bounded by a deadline long enough to hold
+	// under load; the dialer refuses by its close, not by that deadline.
+	ctx, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
+	defer cancel()
+	conn, err := quic.DialAddr(ctx, acceptor.addr(), pair.client, &quic.Config{HandshakeIdleTimeout: peerProofTestDeadline})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
 	}
+	defer func() { _ = conn.CloseWithError(0, "") }()
+	dialDone := make(chan error, 1)
+	go func() { dialDone <- verifyPeerOutbound(ctx, conn, newSharedKeyVerifier(t, key), DefaultWireWindow()) }()
+	pollUntil(t, peerProofTestDeadline, 5*time.Millisecond, "the acceptor never entered its Verify hook", hook.entered.Load)
+	// The dialer gives up on the exchange with the proof-refused close.
+	_ = conn.CloseWithError(QUICErrPeerProof, closeReasonRedacted)
 	waitPeerRefusals(t, acceptor, "acceptor whose hook the dialer's refusal interrupted")
 	var pve *PeerVerificationError
 	if errs := acceptor.refusals(); !errors.As(errs[0], &pve) || !pve.Inbound {
@@ -458,6 +468,14 @@ func TestPeerProof_DialerRefusalDuringAcceptorHookIsRefusedByPeer(t *testing.T) 
 	if pve.Reason != PeerVerificationRefusedByPeer {
 		t.Fatalf("acceptor refusal reason = %v, want %v: the dialer's proof-refused "+
 			"close is reported as the hook's ended ctx", pve.Reason, PeerVerificationRefusedByPeer)
+	}
+	select {
+	case <-dialDone:
+	case <-ctx.Done():
+		t.Fatal("the dialer's exchange did not end at its own close")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the test waited for the dial deadline: the refusal did not end the exchange")
 	}
 }
 

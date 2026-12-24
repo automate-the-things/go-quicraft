@@ -216,6 +216,63 @@ func TestPeerProof_FailingProofRefused_Inbound(t *testing.T) {
 	}
 }
 
+
+// TestPeerProof_PeerRefusalDuringDialerVerify: the acceptor closes with the
+// proof-refused code while the dialer's Verify hook still runs. A hook that
+// sees the close and returns its own refusal keeps the hook's reason; a hook
+// that waits until the exchange ctx ends reports the peer's refusal.
+func TestPeerProof_PeerRefusalDuringDialerVerify(t *testing.T) {
+	cases := []struct {
+		name  string
+		bound time.Duration
+		// wait returns once the hook has waited out the peer's close.
+		wait func(ctx context.Context, conn *quic.Conn) error
+		want PeerVerificationReason
+	}{
+		{"hook returns its own refusal", 10 * time.Second, func(_ context.Context, conn *quic.Conn) error {
+			<-conn.Context().Done()
+			return errors.New("refused by the dialer's hook")
+		}, PeerVerificationHookRefused},
+		{"hook ended by the ctx", 2 * time.Second, func(ctx context.Context, _ *quic.Conn) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}, PeerVerificationRefusedByPeer},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, a := signingPair(t)
+			entered := make(chan struct{})
+			var dconn *quic.Conn
+			dv := hookFunc{
+				prove: d.Prove,
+				verify: func(ctx context.Context, _ []*x509.Certificate, _, _ []byte) error {
+					close(entered)
+					return tc.wait(ctx, dconn)
+				},
+			}
+			dial := func(ctx context.Context, conn *quic.Conn) error {
+				dconn = conn
+				return verifyPeerOutbound(ctx, conn, dv, DefaultWireWindow())
+			}
+			accept := func(ctx context.Context, conn *quic.Conn) error {
+				go func() { _ = verifyPeerInbound(ctx, conn, a, DefaultWireWindow()) }()
+				select {
+				case <-entered:
+				case <-ctx.Done():
+					return fmt.Errorf("the dialer never entered its Verify hook: %w", ctx.Err())
+				}
+				_ = conn.CloseWithError(QUICErrPeerProof, closeReasonRedacted)
+				return nil
+			}
+			dErr, aErr := runExchange(t, tc.bound, dial, accept)
+			if aErr != nil {
+				t.Fatal(aErr)
+			}
+			wantReason(t, "dialer", dErr, tc.want)
+		})
+	}
+}
+
 // The dialer refuses the acceptor's proof.
 func TestPeerProof_FailingProofRefused_Outbound(t *testing.T) {
 	d, a := signingPair(t)
