@@ -673,12 +673,14 @@ type walShard struct {
 	batchMode bool
 
 	// pendingFsync holds fsync latencies (a rotation's sync and close, a
-	// batch's sync) not yet handed to the metrics collector. They are
-	// observed (observePendingFsync) only once the write that took them is
-	// settled, so a collector that panics or exits its goroutine cannot
-	// leave a segment half rotated or a batch half committed. Protected by
-	// mu.
-	pendingFsync []time.Duration
+	// write's or a batch's sync) and pendingWriteBytes the bytes written to
+	// segments, neither yet handed to the metrics collector. They are
+	// observed (observePendingMetrics) only once the write that took them is
+	// settled or rolled back, so a collector that panics or exits its
+	// goroutine cannot leave a segment half rotated, a batch half written or
+	// a write short of its commit point. Protected by mu.
+	pendingFsync      []time.Duration
+	pendingWriteBytes int64
 
 	// closed marks the shard shut down. DB.Close only samples db.closed
 	// at a writer's entry, so a writer already past that gate can still
@@ -1005,9 +1007,15 @@ func Open(dir string, opts ...Option) (*DB, error) {
 	db.purgeRetired()
 	// The purge's reclaim stops the store when a directory flush after an
 	// unlink fails (reclaimSegmentsLocked). A store that stopped before it
-	// was returned is no store to return: close it and fail the open.
+	// was returned is no store to return: close every shard, unlinking the
+	// empty segment this open created in it, release the lock and fail the
+	// open, as the other failure paths of the open do.
 	if db.poisoned.Load() {
-		_ = db.Close()
+		db.closed.Store(true)
+		for i := range db.shards {
+			db.shards[i].closeAfterFailedOpen()
+		}
+		releaseLock()
 		return nil, &DBOpenError{Dir: dir, Err: ErrDBPoisoned}
 	}
 
@@ -1657,6 +1665,8 @@ func (s *walShard) persistMergedStates(retired func(nodeKey) bool) error {
 	})
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Metrics are reported once the write is committed or rolled back.
+	defer s.observePendingMetrics()
 	var pending pendingMemUpdates
 	var cp shardCheckpoint
 	for _, key := range keys {
@@ -3433,12 +3443,6 @@ func (s *walShard) reserveLanding(framedLen int) error {
 // record recovery still has to decrypt is the one direction that breaks the
 // node (WALDecryptError at startup) rather than merely retaining a key.
 func (s *walShard) writeRecord(data []byte) (recordLanding, error) {
-	if !s.batchMode {
-		// Outside a batch the record is settled when this returns; a
-		// rotation's and the record's fsync latencies are observed then.
-		// In a batch, SaveState observes them once the batch is settled.
-		defer s.observePendingFsync()
-	}
 	if err := s.ensureActiveSegment(); err != nil {
 		return recordLanding{}, err
 	}
@@ -3530,9 +3534,9 @@ func (s *walShard) writeRecord(data []byte) (recordLanding, error) {
 	// above, so this names the segment that actually holds the record.
 	landing := recordLanding{segID: s.activeSegmentID, epoch: writeEpoch, pinnedEpoch: pinnedEpoch}
 
-	if s.metrics != nil {
-		s.metrics.IncWriteBytes(int64(len(writeData)))
-	}
+	// Queued, not reported: the caller reports it with the fsync samples
+	// once it has committed the write or rolled it back.
+	s.pendingWriteBytes += int64(len(writeData))
 
 	if !s.opts.noSync && !s.batchMode {
 		fsyncStart := time.Now()
@@ -3604,14 +3608,20 @@ func (s *walShard) observeFsync(d time.Duration) {
 	}
 }
 
-// observePendingFsync hands every queued fsync latency (pendingFsync) to the
-// metrics collector. The queue is emptied before the first call, so a
-// collector that ends abnormally drops the remaining samples and nothing
-// else. The caller must hold s.mu and call it only once its write is
-// settled.
-func (s *walShard) observePendingFsync() {
+// observePendingMetrics hands the queued byte count (pendingWriteBytes) and
+// every queued fsync latency (pendingFsync) to the metrics collector. Both
+// queues are emptied before the first call, so a collector that ends
+// abnormally drops the remaining samples and nothing else. writeRecord only
+// queues them: every caller holding s.mu calls this (deferred, before the
+// unlock) once its write is committed or rolled back.
+func (s *walShard) observePendingMetrics() {
 	pending := s.pendingFsync
 	s.pendingFsync = nil
+	n := s.pendingWriteBytes
+	s.pendingWriteBytes = 0
+	if n != 0 && s.metrics != nil {
+		s.metrics.IncWriteBytes(n)
+	}
 	for _, d := range pending {
 		s.observeFsync(d)
 	}
@@ -3908,15 +3918,15 @@ func (db *DB) SaveState(updates []logdb.Update) error {
 			}
 		}
 	}()
-	// The batch's fsync latencies (each shard's sync, and the sync and close
-	// of a segment a write rotated out) are observed only here, after the
+	// The batch's byte count and fsync latencies (each shard's sync, and the
+	// sync and close of a segment a write rotated out) are observed only here, after the
 	// batch is committed or rolled back and before the locks are released:
 	// a collector that panics or exits its goroutine then leaves no shard
 	// half rotated and no batch half applied.
 	defer func() {
 		for idx := 0; idx < DefaultShardCount; idx++ {
 			if touched[idx] {
-				db.shards[idx].observePendingFsync()
+				db.shards[idx].observePendingMetrics()
 			}
 		}
 	}()
@@ -5192,6 +5202,8 @@ func (db *DB) RemoveEntriesTo(shardID, replicaID, index uint64) error {
 
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	// Metrics are reported once the write is committed or rolled back.
+	defer shard.observePendingMetrics()
 	if err := db.writeGateLocked(); err != nil {
 		return err
 	}
@@ -5429,6 +5441,8 @@ func (db *DB) SaveSnapshot(shardID, replicaID uint64, snapshot logdb.Snapshot) e
 
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	// Metrics are reported once the write is committed or rolled back.
+	defer shard.observePendingMetrics()
 	if err := db.writeGateLocked(); err != nil {
 		return err
 	}
@@ -5700,6 +5714,8 @@ func (db *DB) saveBootstrap(shardID, replicaID uint64, bootstrap logdb.Bootstrap
 
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	// Metrics are reported once the write is committed or rolled back.
+	defer shard.observePendingMetrics()
 	if err := db.writeGateLocked(); err != nil {
 		return err
 	}
@@ -5772,6 +5788,8 @@ func (db *DB) saveLogHold(shardID, replicaID uint64, hold logdb.LogHold) error {
 
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	// Metrics are reported once the write is committed or rolled back.
+	defer shard.observePendingMetrics()
 	if err := db.writeGateLocked(); err != nil {
 		return err
 	}
