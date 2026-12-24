@@ -1952,9 +1952,10 @@ type nodeState struct {
 	lifecycleMu sync.Mutex
 	// speculativeAddrs records, per replica, the last address a membership
 	// proposal of this incarnation registered before its change applied. The
-	// proposal whose record is in the map owns the registry entry; its
-	// rollback, the apply of a change of that replica, and the teardown of the
-	// shard remove the record. Guarded by lifecycleMu.
+	// proposal whose record is in the map owns the registry entry; the records
+	// it displaced hang off it (see speculativeAddress.displaced). A record goes
+	// with its rollback; all of a replica's go with the apply of a change of
+	// that replica and with the teardown of the shard. Guarded by lifecycleMu.
 	speculativeAddrs map[uint64]*speculativeAddress
 	// speculativeCount is len(speculativeAddrs), written under lifecycleMu.
 	// The apply path reads it first, so that with no proposal in flight it
@@ -2642,14 +2643,19 @@ func (c *hostEngineCallback) applyMembershipRouting(ns *nodeState, shardID uint6
 			// RemoveNode config change carries no Address (RequestRemoveNode
 			// sets only ReplicaID), and membership tombstones are replica-ID
 			// keyed and address-free, so this is the last point at which the
-			// removed member's address is knowable.
+			// removed member's address is knowable. The rollback of an add
+			// that failed after this removal committed has removed the entry
+			// already; ns.nodes still has the member's address then.
 			ns.dropSpeculativeAddress(cc.ReplicaID)
 			removedAddr, addrErr := c.h.registry.Resolve(shardID, cc.ReplicaID)
 			ns.nodesMu.Lock()
+			if addrErr != nil || removedAddr == "" {
+				removedAddr = ns.nodes[cc.ReplicaID]
+			}
 			delete(ns.nodes, cc.ReplicaID)
 			ns.nodesMu.Unlock()
 			c.h.registry.Remove(shardID, cc.ReplicaID)
-			if addrErr == nil && removedAddr != "" {
+			if removedAddr != "" {
 				c.h.releaseRemovedMemberConn(shardID, cc.ReplicaID, removedAddr)
 			}
 		}
@@ -6551,6 +6557,11 @@ type speculativeAddress struct {
 	// committed is the replica's address in the committed membership when
 	// prior was read, empty when it was no member.
 	committed string
+	// displaced is the record this one took the entry over from, nil if none
+	// is left. Only records whose proposal has not failed are linked: a
+	// rollback unlinks its own, so the list is no longer than the number of
+	// unfinished proposals for the replica.
+	displaced *speculativeAddress
 }
 
 // preRegisterAddress registers cc's address before cc commits and records the
@@ -6569,8 +6580,11 @@ func (h *Host) preRegisterAddress(ns *nodeState, peer *raft.Peer, cc proto.Confi
 	if addr, err := h.registry.Resolve(ns.shardID, cc.ReplicaID); err == nil && addr != "" {
 		rec.prior, rec.hadPrior = addr, true
 	}
-	if last := ns.speculativeAddrs[cc.ReplicaID]; last != nil && rec.prior == last.addr && rec.committed != last.addr {
-		rec.prior, rec.hadPrior, rec.committed = last.prior, last.hadPrior, last.committed
+	if last := ns.speculativeAddrs[cc.ReplicaID]; last != nil && rec.prior == last.addr {
+		rec.displaced = last
+		if rec.committed != last.addr {
+			rec.prior, rec.hadPrior, rec.committed = last.prior, last.hadPrior, last.committed
+		}
 	}
 	if ns.speculativeAddrs == nil {
 		ns.speculativeAddrs = make(map[uint64]*speculativeAddress)
@@ -6582,36 +6596,56 @@ func (h *Host) preRegisterAddress(ns *nodeState, peer *raft.Peer, cc proto.Confi
 }
 
 // rollbackPreRegisteredAddress takes back the address rec registered for
-// replicaID. It does nothing when ns is stopped, because the teardown removes
-// the speculative addresses, or when rec no longer owns the entry: a later
-// proposal took it over, or a change of the replica applied. It may run more
-// than once.
+// replicaID. When rec displaced the address of a proposal that has not failed,
+// that proposal gets the entry back, because its change can still commit;
+// otherwise the address from before the proposals returns. It changes no
+// address when ns is stopped, because the teardown removes the speculative
+// ones, or when rec no longer owns the entry: a later proposal took it over, or
+// a change of the replica applied. It may run more than once.
 func (h *Host) rollbackPreRegisteredAddress(ns *nodeState, peer *raft.Peer, replicaID uint64, rec *speculativeAddress) {
 	ns.lifecycleMu.Lock()
 	defer ns.lifecycleMu.Unlock()
-	if ns.stopped.Load() || ns.speculativeAddrs[replicaID] != rec {
+	if ns.stopped.Load() {
 		return
 	}
-	// Removed last, so an apply that follows a commit missed below waits in
-	// dropSpeculativeAddress and publishes its address after this rollback.
-	defer ns.deleteSpeculativeAddressLocked(replicaID)
+	if owner := ns.speculativeAddrs[replicaID]; owner != rec {
+		// Failed before the proposals that displaced it: unlinked, so that none
+		// of them puts its address back.
+		for ; owner != nil; owner = owner.displaced {
+			if owner.displaced == rec {
+				owner.displaced = rec.displaced
+				return
+			}
+		}
+		return
+	}
 
 	// The peer publishes the membership when a change commits, before the
 	// change applies, so a committed member is seen here ahead of ns.nodes.
 	member, isMember := peer.MemberBinding(replicaID)
 	switch {
-	case isMember && member.Address == rec.addr:
-		// Committed: the address stays.
-	case isMember && (member.Address != rec.committed || !rec.hadPrior):
+	case !isMember && peer.IsRemoved(replicaID):
+		h.registry.CompareAndRemove(ns.shardID, replicaID, rec.addr)
+	case isMember && member.Address != rec.committed:
+		// A change of the replica committed since: its address stays.
 		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, member.Address)
-	case rec.hadPrior && !peer.IsRemoved(replicaID):
+	case rec.displaced != nil:
+		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, rec.displaced.addr)
+		ns.speculativeAddrs[replicaID] = rec.displaced
+		return
+	case isMember && (member.Address == rec.addr || !rec.hadPrior):
+		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, member.Address)
+	case rec.hadPrior:
 		h.registry.CompareAndRegister(ns.shardID, replicaID, rec.addr, rec.prior)
 	default:
 		h.registry.CompareAndRemove(ns.shardID, replicaID, rec.addr)
 	}
+	// Removed last, so an apply that follows a commit missed above waits in
+	// dropSpeculativeAddress and publishes its address after this rollback.
+	ns.deleteSpeculativeAddressLocked(replicaID)
 }
 
-// dropSpeculativeAddress removes the record of a speculative address of
+// dropSpeculativeAddress removes the records of the speculative addresses of
 // replicaID, whose committed address the caller is about to publish or remove.
 // The caller holds neither lifecycleMu nor nodesMu. A record written after the
 // count is read belongs to a proposal whose rollback sees the caller's change
@@ -6625,7 +6659,7 @@ func (ns *nodeState) dropSpeculativeAddress(replicaID uint64) {
 	ns.deleteSpeculativeAddressLocked(replicaID)
 }
 
-// deleteSpeculativeAddressLocked removes replicaID's record. The caller holds
+// deleteSpeculativeAddressLocked removes replicaID's records. The caller holds
 // lifecycleMu.
 func (ns *nodeState) deleteSpeculativeAddressLocked(replicaID uint64) {
 	delete(ns.speculativeAddrs, replicaID)
