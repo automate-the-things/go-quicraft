@@ -488,9 +488,12 @@ type HostConfig struct {
 
 	// MaxRetainedEpochs is the maximum number of old encryption key
 	// epochs to retain after rotation. Epochs older than
-	// currentEpoch - MaxRetainedEpochs are purged from memory.
-	// Zero means retain all epochs (no automatic purging).
-	// Default: 0 (no purging for backward compatibility).
+	// currentEpoch - MaxRetainedEpochs are purged from memory, except those
+	// a retained snapshot or a live log record still needs.
+	// Zero disables only the purge after a rotation: rotation purges
+	// nothing. It does not disable the purge a snapshot save makes, which
+	// purges unneeded epochs whatever this value is.
+	// Default: 0.
 	MaxRetainedEpochs uint64
 
 	// LogConfig controls structured logging format and verbosity.
