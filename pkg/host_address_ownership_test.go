@@ -398,15 +398,13 @@ func (s *updateGateSM) holdApplyWith(ctx context.Context, t *testing.T, h *Host,
 	return change
 }
 
-// TestAddressOwner_CommittedAddressStaysBeforeApply expires an add after it
-// committed and while an earlier entry still holds the apply. The host has not
-// recorded the member then, but the rollback must leave its address.
-func TestAddressOwner_CommittedAddressStaysBeforeApply(t *testing.T) {
-	const addr = "127.0.0.1:6307"
-	gate := &updateGateSM{entered: make(chan struct{}, 8), release: make(chan struct{})}
-	open := sync.OnceFunc(func() { close(gate.release) })
-
-	h := newTestHost(t)
+// startGatedShard starts shard 1 as a single voter on a new host, with a state
+// machine whose applies wait at the returned gate until open is called.
+func startGatedShard(t *testing.T) (h *Host, gate *updateGateSM, open func()) {
+	t.Helper()
+	gate = &updateGateSM{entered: make(chan struct{}, 8), release: make(chan struct{})}
+	open = sync.OnceFunc(func() { close(gate.release) })
+	h = newTestHost(t)
 	t.Cleanup(open)
 	scfg := testShardConfig(1, 1)
 	scfg.CheckQuorum = config.BoolPtr(false)
@@ -415,6 +413,15 @@ func TestAddressOwner_CommittedAddressStaysBeforeApply(t *testing.T) {
 		t.Fatalf("StartShard: %v", err)
 	}
 	waitForLeader(t, h, 1)
+	return h, gate, open
+}
+
+// TestAddressOwner_CommittedAddressStaysBeforeApply expires an add after it
+// committed and while an earlier entry still holds the apply. The host has not
+// recorded the member then, but the rollback must leave its address.
+func TestAddressOwner_CommittedAddressStaysBeforeApply(t *testing.T) {
+	const addr = "127.0.0.1:6307"
+	h, gate, open := startGatedShard(t)
 	ns := testLoadNode(h, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*addressOwnerWait)
 	defer cancel()
@@ -441,6 +448,61 @@ func TestAddressOwner_CommittedAddressStaysBeforeApply(t *testing.T) {
 	open()
 	waitAddApplied(t, ns, 0, 2, addr, addressOwnerWait)
 	requireAddress(t, h, 2, addr, "after the apply")
+}
+
+// TestAddressOwner_CommittedLaterAddressStaysBeforeApply expires a second add
+// of a replica after it committed and before it applied, while the rollback of
+// the first add, whose address it displaced, is still outstanding. The rollback
+// of the second add must keep its committed address and not put the first one's
+// back.
+func TestAddressOwner_CommittedLaterAddressStaysBeforeApply(t *testing.T) {
+	const firstAddr, secondAddr = "127.0.0.1:6314", "127.0.0.1:6315"
+	h, gate, open := startGatedShard(t)
+	ns := testLoadNode(h, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*addressOwnerWait)
+	defer cancel()
+
+	// All checks run before the first add is delivered to raft.
+	checked := false
+	beforeNextDelivery(t, func() {
+		held := sweepAndHoldRollback(t, h, ns)
+		second := gate.holdApplyWith(ctx, t, h, func() (*RequestState, error) {
+			return h.RequestAddObserver(ctx, 1, 2, secondAddr, 0)
+		})
+		if !waitUntil(addressOwnerWait, func() bool {
+			member, ok := ns.peer.MemberBinding(2)
+			return ok && member.Address == secondAddr
+		}) {
+			t.Fatalf("the second add did not commit within %v", addressOwnerWait)
+		}
+		ns.nodesMu.RLock()
+		_, applied := ns.nodes[2]
+		ns.nodesMu.RUnlock()
+		if applied {
+			t.Fatal("fixture: the second add applied while the apply was held")
+		}
+		requireSpeculativeRecords(t, ns, 2)
+
+		h.sweepPendingProposals(ns, time.Now().Add(time.Hour))
+		if _, err := second.Result(); err == nil {
+			t.Error("the expired second add succeeded, want an error")
+		}
+		requireAddress(t, h, 2, secondAddr, "after the rollback of the committed second add")
+		requireSpeculativeRecords(t, ns, 0)
+
+		held.finish(t)
+		requireAddress(t, h, 2, secondAddr, "after the rollback of the first add")
+		open()
+		waitAddApplied(t, ns, 0, 2, secondAddr, addressOwnerWait)
+		requireAddress(t, h, 2, secondAddr, "after the apply")
+		checked = true
+	})
+	if rs, err := h.RequestAddObserver(ctx, 1, 2, firstAddr, 0); err == nil {
+		rs.Release()
+	}
+	if !checked {
+		t.Error("the checks did not run")
+	}
 }
 
 // TestAddressOwner_RemovalReleasesConnectionAfterRollback removes a connected
