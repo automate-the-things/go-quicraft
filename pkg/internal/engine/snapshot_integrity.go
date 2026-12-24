@@ -211,8 +211,8 @@ func (v *SnapshotDataVerifier) Write(p []byte) (int, error) {
 }
 
 // Verify compares every byte written so far against the recorded length and
-// hash. It returns ErrSnapshotCorrupt on a mismatch, and nil when the policy
-// finds nothing recorded to check against.
+// hash. It returns ErrSnapshotCorrupt on a mismatch, and refuses a missing or
+// unreadable snapshot.meta record with *SnapshotMetaInvalidError.
 func (v *SnapshotDataVerifier) Verify() error {
 	return checkSnapshotArtifact(v.dir, v.meta, v.metaErr, func() (uint64, uint64, error) {
 		return v.digest.Sum64(), v.n, nil

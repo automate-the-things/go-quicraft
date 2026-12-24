@@ -155,9 +155,10 @@ COVERAGE_THRESHOLD ?= 91
 COVER_MIN     := $(COVERAGE_THRESHOLD)
 
 # Docker
-# The docker-* images are tagged per checkout (host and directory), so two
-# checkouts sharing a daemon -- including a remote one reached through
-# DOCKER_HOST -- never build over each other's images. Derived, hence override.
+# DOCKER_TAG names the checkout (host and directory) in docker compose project
+# names only, so two checkouts sharing a daemon -- including a remote one
+# reached through DOCKER_HOST -- never share a compose project. Images are
+# tagged by their inputs (TOOLCHAIN_TAG, IT_TAG). Derived, hence override.
 override DOCKER_TAG := checkout-$(shell printf '%s:%s' "$$(uname -n)" "$$(pwd)" | cksum | cut -d' ' -f1)
 # The one file that holds module credentials for the project forge (format:
 # .devcontainer/.env.example). Gitignored and excluded from every build context.
@@ -1468,9 +1469,10 @@ remote-tools:
 #
 # contrib/dragonboat and the harnesses under test/performance/ are separate
 # modules that require or replace the root, so a root change can break them.
-# Every go.mod is discovered from the tree (MODULE_DIRS). ci-modules mirrors the
-# `modules` job in .github/workflows/ci.yml; ci-cross mirrors the `cross-arch`
-# job, building and vetting every module for each of CROSS_PLATFORMS.
+# Every go.mod is discovered from the tree (MODULE_DIRS). The `toolchain-suites`
+# job in .github/workflows/ci.yml runs `make ci-modules`; ci-cross mirrors the
+# `cross-arch` job, building and vetting every module for each of
+# CROSS_PLATFORMS.
 # ci-cross sets CGO_ENABLED=0 because the toolchain image enables cgo for
 # -race, and a cgo cross build needs a C cross compiler the image lacks.
 #

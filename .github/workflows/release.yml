@@ -509,9 +509,10 @@ jobs:
           cache: ${{ runner.environment != 'self-hosted' }}
           go-version: ${{ env.GO_VERSION }}
 
-      # Publish runs `go test -race`, and this test skips under the race
-      # detector (the race is inside quic-go's DialAddrEarly path). This gate
-      # verifies that a snapshot arriving as 0-RTT early data is refused.
+      # Publish runs `go test -race`, which executes this test too (it does not
+      # skip under the race detector), but quic-go's DialAddrEarly path has an
+      # unsynchronised field the detector reports. This gate verifies, without
+      # the detector, that a snapshot arriving as 0-RTT early data is refused.
       - name: Run the 0-RTT tests without the race detector
         run: go test -count=1 -run '0RTT' ./pkg/internal/transport/
 
