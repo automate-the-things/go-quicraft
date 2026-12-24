@@ -202,8 +202,9 @@ run_fixture_case "a fixture absent on both sides is no failure" 0 same '' \
 # The accepted wire types. A side is a types spec and a version: the spec is
 # the lines of wire_types.golden with | for a newline, or "absent"; the version
 # is the right-hand side of proto.WireVersion in pkg/proto/constants.go (spaces
-# as _), or "absent". The cases hold their own sets and never read the live
-# wire_types.golden.
+# as _), optionally followed by /<n>, the right-hand side of
+# PreviousWireVersion, which is WireVersion itself without it; or "absent".
+# The cases hold their own sets and never read the live wire_types.golden.
 types_golden=pkg/proto/testdata/wire_types.golden
 # write_types <repo> <spec> <version>
 write_types() {
@@ -213,8 +214,13 @@ write_types() {
 		printf '# test types\n%s\n' "${spec//|/$'\n'}" >"$repo/$types_golden"
 	fi
 	if [ "$version" != absent ]; then
-		printf 'package proto\n\n// WireVersion is the wire version.\nconst WireVersion uint64 = %s\n\nconst PreviousWireVersion uint64 = WireVersion\n' \
-			"${version//_/ }" >"$repo/pkg/proto/constants.go"
+		local previous=WireVersion
+		if [[ $version == */* ]]; then
+			previous=${version#*/}
+			version=${version%%/*}
+		fi
+		printf 'package proto\n\n// WireVersion is the wire version.\nconst WireVersion uint64 = %s\n\nconst PreviousWireVersion uint64 = %s\n' \
+			"${version//_/ }" "$previous" >"$repo/pkg/proto/constants.go"
 	fi
 }
 
@@ -274,7 +280,17 @@ run_types_case "a removed type without a bump fails" 1 same \
 run_types_case "the failure names both versions and the bump" 1 same \
 	'WireVersion in pkg/proto/constants\.go is not higher \(v0\.0\.0-test: 1, HEAD: 1\)' "$set1" 1 "$more_msg" 1
 run_types_case "a new type with a bump passes" 0 same \
-	'accepted message types changed since v0\.0\.0-test with a WireVersion bump' "$set1" 1 "$more_msg" 2
+	'accepted types changed since v0\.0\.0-test with a WireVersion bump \(values: message; names: none\)' \
+	"$set1" 1 "$more_msg" 2/1
+run_types_case "a bump that keeps PreviousWireVersion the replaced value passes" 0 same \
+	'WireVersion 1 -> 2 with PreviousWireVersion 1' "$set1" 1 "$set1" 2/1
+run_types_case "a bump with PreviousWireVersion left equal to WireVersion fails" 1 same \
+	'WireVersion went from 1 \(v0\.0\.0-test\) to 2 \(HEAD\), but PreviousWireVersion is 2, not 1' \
+	"$set1" 1 "$more_msg" 2
+run_types_case "both version constants raised to the same value fails" 1 same \
+	'but PreviousWireVersion is 2, not 1, the value it replaced' "$set1" 1 "$set1" 2/2
+run_types_case "a bump with an unreadable PreviousWireVersion fails" 1 same \
+	'but PreviousWireVersion is unreadable, not 1' "$set1" 1 "$set1" 2/1+0
 run_types_case "a lower version does not pass a changed set" 1 same \
 	'is not higher \(v0\.0\.0-test: 2, HEAD: 1\)' "$set1" 2 "$more_msg" 1
 run_types_case "the tag lacks the file and HEAD holds the first set passes" 0 same \
@@ -297,6 +313,26 @@ run_types_case "a version not readable with an unchanged set passes" 0 same \
 	"$set1" 1 "$set1" 1_+_1
 run_types_case "a changed set fails while the layout golden is absent at the tag" 1 absent-at-tag \
 	'accepted message types changed' "$set1" 1 "$more_msg" 1
+
+# The names. Two message types that swap values keep the set and change the
+# names.
+named='message 0-1|message-name 0 LocalTick|message-name 1 Election|entry 0|entry-name 0 EntryNormal|config-change 0|config-change-name 0 AddNode'
+swapped='message 0-1|message-name 0 Election|message-name 1 LocalTick|entry 0|entry-name 0 EntryNormal|config-change 0|config-change-name 0 AddNode'
+unnamed='message 0-1|entry 0|config-change 0'
+no_msg_names='message 0-1|entry 0|entry-name 0 EntryNormal|config-change 0|config-change-name 0 AddNode'
+
+run_types_case "names unchanged pass" 0 same 'accepted wire types unchanged' \
+	"$named" 1 "$named" 1
+run_types_case "two message types that swap values without a bump fail" 1 same \
+	'the message type names changed' "$named" 1 "$swapped" 1
+run_types_case "the swap failure lists the changed names" 1 same \
+	'^> message-name 0 Election$' "$named" 1 "$swapped" 1
+run_types_case "two message types that swap values with a bump pass" 0 same \
+	'with a WireVersion bump \(values: none; names: message\)' "$named" 1 "$swapped" 2/1
+run_types_case "names removed at HEAD fail" 1 same \
+	'no message-name lines at HEAD' "$named" 1 "$no_msg_names" 1
+run_types_case "a baseline without names is compared by value" 0 same \
+	'accepted wire types unchanged' "$unnamed" 1 "$named" 1
 
 if [ "$fails" -ne 0 ]; then
 	echo "check-wire-version-tests: $fails case(s) failed" >&2

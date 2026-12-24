@@ -360,8 +360,14 @@ with a `derivation` line; regenerate it with
 The accepted message, entry and config-change types, as `MarshalTo` and
 `UnmarshalFrom` report them, are recorded apart in
 `pkg/proto/testdata/wire_types.golden` (regenerate with
-`go test ./pkg/proto/ -run TestWireTypesGolden -update`); the script fails a
-changed set unless `proto.WireVersion` is higher at HEAD.
+`go test ./pkg/proto/ -run TestWireTypesGolden -update`), each accepted value
+with the name of its constant in `pkg/proto`, so two types that swap values
+change the file; the script fails a changed set or a changed name unless
+`proto.WireVersion` is higher at HEAD. A baseline recorded without names is
+compared by value only. When `proto.WireVersion` is higher at HEAD,
+`PreviousWireVersion` at HEAD must equal the baseline's `proto.WireVersion`,
+the value it replaced: a bump that also moves `PreviousWireVersion` to the new
+value leaves the two releases no common version, and fails.
 `scripts/check-wire-version.sh <tag>` fails when the golden differs between
 the tag and HEAD while its `version` line is not higher. The one exception is
 written into the script: the pair of fingerprints between v1.0.0-rc.1's golden,
@@ -379,8 +385,10 @@ of `frame.bin` or `snapshot-header.bin` pass only when `WireVersion` in
 that `WireVersion` is higher and only the frame-version byte differs. A
 version that is not an integer literal on both sides fails a changed frame.
 The `release` and
-`release-candidate` targets run it against the newest non-alpha `v*` tag and
-skip it when there is none.
+`release-candidate` targets run it against the newest non-alpha `v*` tag. When
+the release remote has none, they skip it only for a tree without
+`pkg/proto/testdata/wire_layout.golden`; a tree that holds that file has a wire
+layout to protect, and they refuse until the baseline tag is pushed.
 
 ### Member-version knowledge
 
