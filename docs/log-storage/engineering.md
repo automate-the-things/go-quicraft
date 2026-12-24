@@ -720,8 +720,14 @@ Directory fsyncs:
   may create several levels, and POSIX durability needs each new directory's
   parent synced, or a crash after an acknowledged write can take the tree with
   it and the node boots with no term and no vote. The walk is
-  `fsutil.MkdirAllSyncedWith`, run through the database's `FS`, and it reaches
-  the filesystem root when nothing above the WAL root existed.
+  `fsutil.MkdirAllSyncedWith`, run through the database's `FS`. It fsyncs the
+  parent of the deepest existing ancestor, then creates the missing levels
+  top-down, fsyncing the directory that holds each new entry before it creates
+  the next level, and fsyncs the WAL root last; it reaches the filesystem root
+  when nothing above the WAL root existed. A level is created only after the
+  entry above it is durable, so an `Open` repeated after one that failed or was
+  killed part way makes every level durable, unless the parent of the deepest
+  existing level cannot be opened for lack of permission, which is tolerated.
 - When a lazy shard creates its directory, the WAL root is fsynced.
 - After each new segment is created, the shard directory is fsynced. If that
   fails, the segment is closed and the write fails.
@@ -825,6 +831,9 @@ file of another length is refused when the shard starts.
    write.
 3. Per node: log hold, bootstrap, latest snapshot metadata, compaction floor, the live
    entry range in 64 MiB batches (`reencryptBatchBytes`), then hard state.
+   A node known only by its compaction floor, which `ListNodeInfo` does not
+   return, is copied too and counted like any node: its floor is what refuses a
+   start on the compacted log. A retired replica's floor is not copied.
 
 - **Hard state goes last.** Each step is fsynced and the destination recovers at
   a prefix, so a crash mid-migration can lose state while keeping entries, never
@@ -844,8 +853,9 @@ file of another length is refused when the shard starts.
   `Reencrypt` fails with `ErrSnapshotReencryptRequired` rather than copy
   metadata pointing at a file the destination cannot decrypt. A node with no
   snapshot (`logdb.ErrNoSnapshot`) is copied without one.
-- **`dstDir` must be absent or empty.** It is checked before anything is
-  created or changed there; a destination holding anything is refused
+- **`dstDir` must be absent or empty.** A lock file left by an earlier open
+  does not count. It is checked before anything is created or changed there;
+  a destination holding anything else is refused
   (`Op` `"dest-not-empty"`, wrapping `fs.ErrExist`). The caller verifies the result and swaps the
   directories; a partial run never changes the source's Raft-visible content.
 - **Closing the destination is part of the migration.** Its error is reported

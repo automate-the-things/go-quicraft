@@ -2566,6 +2566,22 @@ func TestLogReaderIndexRangeWithEntriesAfterSnapshot(t *testing.T) {
 	}
 }
 
+// TestLogReaderIndexRangeSnapshotOnly pins the empty range a snapshot leaves:
+// after ApplySnapshot at N with no entry past it, IndexRange returns
+// (N+1, N), first above last, and not the (0, 0) of a reader that has
+// neither entries nor a snapshot.
+func TestLogReaderIndexRangeSnapshotOnly(t *testing.T) {
+	db := newMemLogDB()
+	lr := NewLogReader(1, 1, db)
+	if err := lr.ApplySnapshot(proto.Snapshot{Index: 100, Term: 5}); err != nil {
+		t.Fatalf("ApplySnapshot: %v", err)
+	}
+	first, last := lr.IndexRange()
+	if first != 101 || last != 100 {
+		t.Errorf("IndexRange() after a snapshot at 100 = (%d, %d), want (101, 100)", first, last)
+	}
+}
+
 // --- Snapshot tests ---
 
 func TestLogReaderSnapshotEmptyReader(t *testing.T) {
