@@ -498,13 +498,6 @@ func (sr *snapshotReceiver) transferBudget(chunkCount uint64) time.Duration {
 	return budget
 }
 
-// cancelSnapshotReadOnStop arms a watcher that resets the read side of an
-// inbound snapshot stream when the transport begins shutting down. receiveChunks
-// only observes stopC at loop boundaries and during the rate-limit sleep; while
-// it is blocked in ReadFrameHeader or io.ReadFull nothing else cancels it, so
-// Stop()'s ShutdownAndWait would stall behind the 30s per-frame deadline. This
-// mirrors cancelSnapshotWriteOnStop on the send side. The returned release func
-// must be called when the transfer ends.
 // readFailureReason is the reason a failed stream read is counted under:
 // shutdown when stopC is closed, because a stop of the transport cancels a
 // blocked read (see cancelSnapshotReadOnStop), and io_error otherwise.
@@ -517,6 +510,13 @@ func readFailureReason(stopC <-chan struct{}) snapshotRejectReason {
 	}
 }
 
+// cancelSnapshotReadOnStop arms a watcher that resets the read side of an
+// inbound snapshot stream when the transport begins shutting down. receiveChunks
+// only observes stopC at loop boundaries and during the rate-limit sleep; while
+// it is blocked in ReadFrameHeader or io.ReadFull nothing else cancels it, so
+// Stop()'s ShutdownAndWait would stall behind the 30s per-frame deadline. This
+// mirrors cancelSnapshotWriteOnStop on the send side. The returned release func
+// must be called when the transfer ends.
 func cancelSnapshotReadOnStop(stream *quic.Stream, stopC <-chan struct{}) func() {
 	if stream == nil {
 		return func() {}
@@ -726,7 +726,14 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 				truncated = true
 				break
 			}
-			sr.rejectSnapshot(hdr, readFailureReason(stopC), "chunk frame read failed", totalBytes, err)
+			// The header was read in full when its validation fails (bad
+			// magic, version, flags or length): that is a malformed frame
+			// from the peer, also while the transport is stopping.
+			reason := readFailureReason(stopC)
+			if isProtocolViolation(err) {
+				reason = snapshotRejectMalformed
+			}
+			sr.rejectSnapshot(hdr, reason, "chunk frame read failed", totalBytes, err)
 			return
 		}
 		// Chunk frames are always written with FlagNone; a compressed one
