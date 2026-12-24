@@ -18,6 +18,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -677,6 +678,77 @@ func TestOpen_PurgeRetiredFlushFailureFailsOpen(t *testing.T) {
 	db = openReplacedDB(t, dir)
 	defer db.Close()
 	assertLog(t, db, replicaA, nil)
+}
+
+// abnormalRemoveFS ends the first Remove of a file in one directory while
+// armed abnormally (a panic or runtime.Goexit), before the file is removed,
+// and then disarms.
+type abnormalRemoveFS struct {
+	FS
+	exit    abnormalExit
+	mu      sync.Mutex
+	failDir string
+	fired   bool
+}
+
+func (f *abnormalRemoveFS) Remove(name string) error {
+	f.mu.Lock()
+	trip := f.failDir != "" && filepath.Dir(name) == f.failDir
+	if trip {
+		f.failDir, f.fired = "", true
+	}
+	f.mu.Unlock()
+	if trip {
+		if f.exit == exitGoexit {
+			runtime.Goexit()
+		}
+		panic("abnormal remove")
+	}
+	return f.FS.Remove(name)
+}
+
+// TestOpen_PurgeRetiredAbnormalRemove opens a store holding a retired
+// replica whose segments the purge at open reclaims, with a file system
+// whose first Remove in the shard directory panics or calls runtime.Goexit.
+// The purge must not end holding the shard lock: the open returns, and a
+// second open on the plain file system succeeds with no record of the
+// retired replica.
+func TestOpen_PurgeRetiredAbnormalRemove(t *testing.T) {
+	for _, exit := range []abnormalExit{exitPanic, exitGoexit} {
+		t.Run(exit.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			shardDir := filepath.Join(dir, shardDirName(int(replacedShardID%DefaultShardCount)))
+			rfs := &removeFailFS{FS: defaultFS()}
+			db := openReplacedDB(t, dir, WithFS(rfs))
+			mustSave(t, db, replicaA, taggedEntries(1, 3, 1, "a", 64))
+			rotateTo(t, db, replacedShardID)
+			rfs.set(true)
+			if err := db.RemoveNodeData(replacedShardID, replicaA); err != nil {
+				t.Fatalf("RemoveNodeData: %v", err)
+			}
+			rfs.set(false)
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			afs := &abnormalRemoveFS{FS: defaultFS(), exit: exit, failDir: shardDir}
+			runAbnormal(t, "Open", func() {
+				if got, err := Open(dir, WithBlockSize(1024), WithMaxFileSize(64*1024), WithFS(afs)); err == nil {
+					_ = got.Close()
+				}
+			})
+			afs.mu.Lock()
+			fired := afs.fired
+			afs.mu.Unlock()
+			if !fired {
+				t.Fatal("the open removed nothing in the shard directory; the test did not reach the purge")
+			}
+
+			db = openReplacedDB(t, dir)
+			defer db.Close()
+			assertLog(t, db, replicaA, nil)
+		})
+	}
 }
 
 // segmentNames returns every segment file under the shard directories of dir,

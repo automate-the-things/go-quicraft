@@ -1121,24 +1121,37 @@ func (db *DB) openShards(dir string, o dbOptions) error {
 func (db *DB) purgeRetired() {
 	var affected [DefaultShardCount]bool
 	for _, key := range db.retired.keys() {
-		shard := db.getShard(key.ShardID)
-		shard.mu.Lock()
-		shard.dataMu.Lock()
-		if shard.dropNodeLocked(key) {
+		if db.purgeRetiredNode(key) {
 			affected[key.ShardID%DefaultShardCount] = true
 		}
-		shard.dataMu.Unlock()
-		shard.mu.Unlock()
 	}
 	for i, hit := range affected {
-		if !hit {
-			continue
+		if hit {
+			db.shards[i].reclaimAfterPurge()
 		}
-		shard := db.shards[i]
-		shard.mu.Lock()
-		shard.reclaimSegmentsLocked("purging retired replicas")
-		shard.mu.Unlock()
 	}
+}
+
+// purgeRetiredNode drops the in-memory state of one retired replica and
+// reports whether its shard held any. The locks are released on every exit,
+// so a deferred clean-up after an abnormal exit can take them.
+func (db *DB) purgeRetiredNode(key nodeKey) bool {
+	shard := db.getShard(key.ShardID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	shard.dataMu.Lock()
+	defer shard.dataMu.Unlock()
+	return shard.dropNodeLocked(key)
+}
+
+// reclaimAfterPurge reclaims the segments of a shard from which purgeRetired
+// dropped a replica. shard.mu is released on every exit: the reclaim calls
+// the file system, and a panic or runtime.Goexit there must not leave the
+// lock to the deferred clean-up of Open.
+func (s *walShard) reclaimAfterPurge() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reclaimSegmentsLocked("purging retired replicas")
 }
 
 // dropNodeLocked removes every in-memory record of key — its entry index and
