@@ -252,6 +252,11 @@ func (o SnapshotOption) Validate() error {
 // check before starting the snapshot request.
 func checkExportPath(o SnapshotOption) error {
 	if o.ExportPath == "" {
+		if o.Exported {
+			// Dragonboat checks the export directory whenever Exported is
+			// set; an empty path names no directory.
+			return ErrDirNotExist
+		}
 		return nil
 	}
 	info, err := os.Stat(o.ExportPath)
@@ -1711,6 +1716,11 @@ func (nh *NodeHost) SyncRequestSnapshot(ctx context.Context, shardID uint64, opt
 	if err != nil {
 		return 0, translateError(err)
 	}
+	if idx == 0 {
+		// Nothing new since the last snapshot, so none was taken:
+		// dragonboat reports this as ErrRejected.
+		return 0, ErrRejected
+	}
 	return idx, nil
 }
 
@@ -1734,8 +1744,9 @@ func (nh *NodeHost) RequestSnapshot(shardID uint64, opt SnapshotOption, timeout 
 		return nil, translateError(err)
 	}
 	// Not wrapShardRequestState: a snapshot's ErrAborted also means a
-	// transient refusal that a retry clears, so it stays RequestAborted.
-	return wrapRequestState(rs, shardID, cancel, nh.config.NotifyCommit), nil
+	// transient refusal that a retry clears, so it stays RequestAborted. A
+	// request that found nothing new to save reports RequestRejected.
+	return wrapSnapshotRequestState(rs, shardID, cancel, nh.config.NotifyCommit), nil
 }
 
 // ExportSnapshot streams the latest snapshot data for the given shard

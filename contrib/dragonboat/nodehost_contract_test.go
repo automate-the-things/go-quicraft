@@ -17,8 +17,10 @@ package dragonboat_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -26,6 +28,7 @@ import (
 	dragonboat "github.com/jeremyhahn/go-quicraft/contrib/dragonboat"
 	"github.com/jeremyhahn/go-quicraft/contrib/dragonboat/config"
 	sm "github.com/jeremyhahn/go-quicraft/contrib/dragonboat/statemachine"
+	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
 
@@ -294,5 +297,95 @@ func TestContract_QueryRaftLogCommittedOnly(t *testing.T) {
 	}
 	if r = queryLog(ctx, t, nh, pending, pending+1); !r.RequestOutOfRange() {
 		t.Fatalf("QueryRaftLog of only the uncommitted entry: result %v, want RequestOutOfRange", r)
+	}
+}
+
+// newSingleContractHost starts a one-replica shard on a NodeHost with an
+// in-memory log and no transport, and waits for its leader.
+func newSingleContractHost(ctx context.Context, t *testing.T, factory sm.CreateStateMachineFunc) *dragonboat.NodeHost {
+	t.Helper()
+	dir := t.TempDir()
+	nh, err := dragonboat.NewNodeHostWithOptions(config.NodeHostConfig{
+		DeploymentID:   1,
+		WALDir:         filepath.Join(dir, "wal"),
+		NodeHostDir:    filepath.Join(dir, "data"),
+		RaftAddress:    "localhost:63002",
+		ListenAddress:  "localhost:0",
+		RTTMillisecond: 1,
+	}, quicraft.WithMemoryLogDB(), quicraft.WithoutTransport(), quicraft.WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewNodeHostWithOptions: %v", err)
+	}
+	t.Cleanup(nh.Close)
+	if err := nh.StartReplica(map[uint64]dragonboat.Target{1: nh.RaftAddress()}, false, factory, config.Config{
+		ShardID:      contractShardID,
+		ReplicaID:    1,
+		ElectionRTT:  5,
+		HeartbeatRTT: 1,
+		CheckQuorum:  true,
+	}); err != nil {
+		t.Fatalf("StartReplica: %v", err)
+	}
+	for {
+		if _, _, valid, err := nh.GetLeaderID(contractShardID); err == nil && valid {
+			return nh
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("the single replica elected no leader before the deadline")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+func recordingFactory(uint64, uint64) sm.IStateMachine { return &recordingSM{} }
+
+// TestContract_ExportedEmptyPath: Dragonboat checks the export directory
+// whenever Exported is set, so an empty ExportPath is ErrDirNotExist.
+func TestContract_ExportedEmptyPath(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancel()
+	nh := newSingleContractHost(ctx, t, recordingFactory)
+	opt := dragonboat.SnapshotOption{Exported: true}
+	if _, err := nh.SyncRequestSnapshot(ctx, contractShardID, opt); !errors.Is(err, dragonboat.ErrDirNotExist) {
+		t.Fatalf("SyncRequestSnapshot(Exported, no path) = %v, want ErrDirNotExist", err)
+	}
+	if rs, err := nh.RequestSnapshot(contractShardID, opt, contractTimeout); !errors.Is(err, dragonboat.ErrDirNotExist) {
+		if rs != nil {
+			rs.Release()
+		}
+		t.Fatalf("RequestSnapshot(Exported, no path) = %v, want ErrDirNotExist", err)
+	}
+}
+
+// TestContract_RepeatSnapshotRejected: a snapshot request that finds
+// nothing new since the last snapshot takes none, which Dragonboat
+// reports as ErrRejected (Sync) and RequestRejected (async).
+func TestContract_RepeatSnapshotRejected(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancel()
+	nh := newSingleContractHost(ctx, t, recordingFactory)
+	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("x")); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
+	}
+	idx, err := nh.SyncRequestSnapshot(ctx, contractShardID, dragonboat.SnapshotOption{})
+	if err != nil || idx == 0 {
+		t.Fatalf("first SyncRequestSnapshot = %d, %v, want a snapshot", idx, err)
+	}
+	if idx, err := nh.SyncRequestSnapshot(ctx, contractShardID, dragonboat.SnapshotOption{}); !errors.Is(err, dragonboat.ErrRejected) {
+		t.Fatalf("repeat SyncRequestSnapshot = %d, %v, want ErrRejected", idx, err)
+	}
+	rs, err := nh.RequestSnapshot(contractShardID, dragonboat.SnapshotOption{}, contractTimeout)
+	if err != nil {
+		t.Fatalf("repeat RequestSnapshot: %v", err)
+	}
+	defer rs.Release()
+	select {
+	case r := <-rs.ResultC():
+		if !r.Rejected() {
+			t.Fatalf("repeat RequestSnapshot: result %v, want Rejected", r)
+		}
+	case <-ctx.Done():
+		t.Fatal("repeat RequestSnapshot: no result before the deadline")
 	}
 }

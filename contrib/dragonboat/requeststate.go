@@ -378,6 +378,11 @@ type RequestState struct {
 	// dragonboat reports as RequestTerminated. A snapshot request leaves it
 	// unset: there ErrAborted also means a transient state, retry.
 	abortTerminates bool
+
+	// snapshotRejects0 is set for a snapshot request issued through a
+	// NodeHost: a request that completes at index 0 found nothing new to
+	// save, which dragonboat reports as RequestRejected.
+	snapshotRejects0 bool
 }
 
 // wrapRequestState is the single internal constructor behind the exported
@@ -402,14 +407,34 @@ func wrapShardRequestState(inner *quicraft.RequestState, shardID uint64, cancel 
 // newWrappedRequestState builds the wrapper. abortTerminates is set before
 // the bridge goroutine starts, so the goroutine reads it without a race.
 func newWrappedRequestState(inner *quicraft.RequestState, shardID uint64, cancel context.CancelFunc, notifyCommit, abortTerminates bool) *RequestState {
-	rs := &RequestState{
+	return startWrappedRequestState(&RequestState{
 		inner:           inner,
 		shardID:         shardID,
 		cancelFunc:      cancel,
 		notifyCommit:    notifyCommit,
 		doneC:           make(chan struct{}),
 		abortTerminates: abortTerminates,
-	}
+	})
+}
+
+// wrapSnapshotRequestState wraps a snapshot request issued by a NodeHost.
+// It keeps the snapshot mapping of wrapRequestState, and reports a request
+// that found nothing new to save (index 0, no error) as RequestRejected,
+// as dragonboat does.
+func wrapSnapshotRequestState(inner *quicraft.RequestState, shardID uint64, cancel context.CancelFunc, notifyCommit bool) *RequestState {
+	return startWrappedRequestState(&RequestState{
+		inner:            inner,
+		shardID:          shardID,
+		cancelFunc:       cancel,
+		notifyCommit:     notifyCommit,
+		doneC:            make(chan struct{}),
+		snapshotRejects0: true,
+	})
+}
+
+// startWrappedRequestState starts the apply bridge of rs. Every field the
+// bridge reads is set before it starts, so it reads them without a race.
+func startWrappedRequestState(rs *RequestState) *RequestState {
 	rs.CompletedC = rs.makeAdaptedChannel()
 	return rs
 }
@@ -615,6 +640,10 @@ func (rs *RequestState) makeAdaptedChannel() chan RequestResult {
 			if rs.abortTerminates && r.code == RequestAborted && errors.Is(qr.Err, quicraft.ErrAborted) {
 				// The shard was stopped with this request in flight.
 				r.code = RequestTerminated
+			}
+			if rs.snapshotRejects0 && r.code == RequestCompleted && qr.Value == 0 {
+				// Nothing new since the last snapshot: none was taken.
+				r.code = RequestRejected
 			}
 			rs.latched.Store(&r)
 			out <- r
