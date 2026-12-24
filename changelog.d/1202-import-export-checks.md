@@ -8,3 +8,7 @@
 - `ExportSnapshot` checks the data file's size against the size the log
   store recorded, as recovery does, and refuses a different size with an
   error matching `ErrSnapshotSizeMismatch` before writing anything (#1202).
+- A snapshot request with an `ExportPath` on a replica that has applied
+  nothing returns a `*SnapshotError` matching `ErrSnapshotIndexNotAdvanced`
+  instead of reporting success with no export written (#1202). A request
+  without an export path still returns index 0 and no error.
