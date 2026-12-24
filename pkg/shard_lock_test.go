@@ -127,8 +127,13 @@ func TestShardLocks_CancelledWaiterReleasesItsReference(t *testing.T) {
 	}()
 	waitForShardLockRefs(t, &l, 9, 2)
 	cancel()
-	if err := <-errC; !errors.Is(err, ErrCanceled) {
-		t.Fatalf("cancelled acquire = %v, want ErrCanceled", err)
+	select {
+	case err := <-errC:
+		if !errors.Is(err, ErrCanceled) {
+			t.Fatalf("cancelled acquire = %v, want ErrCanceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a cancelled acquire did not return")
 	}
 	if refs := shardLockRefs(&l, 9); refs != 1 {
 		t.Fatalf("refs after the waiter gave up = %d, want 1 (the holder)", refs)
@@ -177,8 +182,13 @@ func TestShardLocks_NoLostWakeup(t *testing.T) {
 	waitForShardLockRefs(t, &l, 11, 3)
 
 	cancelQuitter()
-	if err := <-quitErrC; !errors.Is(err, ErrCanceled) {
-		t.Fatalf("quitter acquire = %v, want ErrCanceled", err)
+	select {
+	case err := <-quitErrC:
+		if !errors.Is(err, ErrCanceled) {
+			t.Fatalf("quitter acquire = %v, want ErrCanceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the cancelled quitter's acquire did not return")
 	}
 	select {
 	case <-acquiredC:

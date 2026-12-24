@@ -845,7 +845,22 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 	// hdr.ChunkCount == 0 is named explicitly: the count comparison alone
 	// (0 != 0) is false, so an empty transfer would otherwise fall through to
 	// a silent return with no log and no listener callback.
+	//
+	// None of the paths that reach here called rejectSnapshot (each of those
+	// returns at once), so the transfer is counted here exactly once: as
+	// shutdown when the transport is stopping, as malformed when the header
+	// declared no chunks, and otherwise as an I/O failure (early EOF or a
+	// failed read deadline).
 	if truncated || hdr.ChunkCount == 0 || uint64(len(chunks)) != hdr.ChunkCount {
+		reason := snapshotRejectIO
+		select {
+		case <-stopC:
+			reason = snapshotRejectShutdown
+		default:
+			if hdr.ChunkCount == 0 {
+				reason = snapshotRejectMalformed
+			}
+		}
 		// The rejection is reported before its diagnostic, which is
 		// contained (see rejectStream).
 		sr.notifyRejected(config.SnapshotInfo{
@@ -864,16 +879,27 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 				"expected_chunks", hdr.ChunkCount,
 			)
 		})
+		if sr.metrics != nil {
+			sr.metrics.IncSnapshotsRejected(hdr.ShardID, string(reason))
+		}
 		return
 	}
 
 	if len(chunks) > 0 {
 		if err := sr.handler.HandleSnapshot(chunks, peer); err != nil {
+			// The transfer completed but the host failed to store it: it is
+			// logged and counted as an I/O failure, but OnSnapshotRejected
+			// is not fired, because that event reports a transfer that did
+			// not complete. A nil return (a duplicate or declined snapshot)
+			// is not a failure and is not counted.
 			n := len(chunks)
 			supervise.LogContained(func() {
 				slog.Warn("snapshot handler failed",
 					"shard", hdr.ShardID, "replica", hdr.ReplicaID, "chunks", n, "error", err)
 			})
+			if sr.metrics != nil {
+				sr.metrics.IncSnapshotsRejected(hdr.ShardID, string(snapshotRejectIO))
+			}
 		} else {
 			// Report the stream only once the handler accepted its
 			// snapshot, so a transfer the handler rejected is never

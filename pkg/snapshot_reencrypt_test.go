@@ -22,7 +22,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"syscall"
 	"testing"
@@ -785,12 +784,21 @@ func TestReencryptSnapshotFile_ConcurrentDestinationIsExclusive(t *testing.T) {
 			case 1: // A, before publishing its snapshot.dat.
 				close(aAtRename)
 				// Wait for B to pass the destination check, or to block on
-				// A's claim; either way B has run as far as it can.
+				// A's claim, or to end; either way B has run as far as it can.
+				deadline := time.Now().Add(10 * time.Second)
 				for {
 					select {
 					case <-bAtRename:
+					case <-bDone:
 					default:
 						if reencryptDestinationWaiters(dstDir) == 0 {
+							if time.Now().After(deadline) {
+								t.Error("B neither reached the rename, waited on A's claim nor ended")
+								mu.Lock()
+								aReleased = true
+								mu.Unlock()
+								return nil
+							}
 							time.Sleep(time.Millisecond)
 							continue
 						}
@@ -802,7 +810,11 @@ func TestReencryptSnapshotFile_ConcurrentDestinationIsExclusive(t *testing.T) {
 				}
 			case 2: // B, after A hashed its snapshot.dat, if B got this far.
 				close(bAtRename)
-				<-aHashed
+				select {
+				case <-aHashed:
+				case <-time.After(10 * time.Second):
+					t.Error("A did not hash its snapshot.dat while B was held at its rename")
+				}
 			}
 		case op == opCreateTemp && path == dstDir:
 			mu.Lock()
@@ -819,7 +831,11 @@ func TestReencryptSnapshotFile_ConcurrentDestinationIsExclusive(t *testing.T) {
 				select {
 				case <-bAtRename:
 					close(aHashed)
-					<-bDone
+					select {
+					case <-bDone:
+					case <-time.After(10 * time.Second):
+						t.Error("B did not finish while A was held before its snapshot.meta")
+					}
 				default:
 				}
 			}
@@ -834,14 +850,25 @@ func TestReencryptSnapshotFile_ConcurrentDestinationIsExclusive(t *testing.T) {
 		_, errA = reencryptSnapshotFile(cfs, srcPath, dstPath,
 			testSnapShardID, testSnapReplicaID, testSnapIndex, srcBarrier, dstBarrier)
 	}()
-	<-aAtRename
+	select {
+	case <-aAtRename:
+	case <-doneA:
+		t.Fatalf("first call ended without signalling its rename of snapshot.dat: %v", errA)
+	case <-time.After(10 * time.Second):
+		t.Fatal("first call did not reach the rename of snapshot.dat")
+	}
 	go func() {
 		defer close(bDone)
 		_, errB = reencryptSnapshotFile(cfs, srcPath, dstPath,
 			testSnapShardID, testSnapReplicaID, testSnapIndex, srcBarrier, dstBarrier)
 	}()
-	<-doneA
-	<-bDone
+	for name, done := range map[string]chan struct{}{"first": doneA, "second": bDone} {
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s call did not return", name)
+		}
+	}
 	cfs.setHook(nil)
 
 	if errA != nil {
@@ -951,6 +978,7 @@ func TestReencryptDestinationClaim_DanglingAliasSharesTheClaim(t *testing.T) {
 	release := reencryptDestinationClaims.acquire(realDir)
 	acquired := make(chan func(), 1)
 	go func() { acquired <- reencryptDestinationClaims.acquire(aliasDir) }()
+	deadline := time.Now().Add(10 * time.Second)
 	for reencryptDestinationWaiters(realDir) == 0 {
 		select {
 		case r := <-acquired:
@@ -958,11 +986,20 @@ func TestReencryptDestinationClaim_DanglingAliasSharesTheClaim(t *testing.T) {
 			release()
 			t.Fatal("the dangling alias acquired a separate claim while the target's was held")
 		default:
-			runtime.Gosched()
 		}
+		if time.Now().After(deadline) {
+			release()
+			t.Fatal("the call on the dangling alias neither waited nor acquired")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	release()
-	(<-acquired)()
+	select {
+	case r := <-acquired:
+		r()
+	case <-time.After(10 * time.Second):
+		t.Fatal("the call on the dangling alias did not acquire after the target's claim was released")
+	}
 }
 
 // EncryptWithEpochPinnedContext is the path every snapshot frame now takes:
