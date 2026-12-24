@@ -43,6 +43,7 @@ type repairCrashFS struct {
 	failTrunc  map[string]error
 	failSync   map[string]error
 	failRemove map[string]error
+	failStat   map[string]error
 }
 
 func newRepairCrashFS(cfs *crashFS) *repairCrashFS {
@@ -51,6 +52,7 @@ func newRepairCrashFS(cfs *crashFS) *repairCrashFS {
 		failTrunc:  make(map[string]error),
 		failSync:   make(map[string]error),
 		failRemove: make(map[string]error),
+		failStat:   make(map[string]error),
 	}
 }
 
@@ -102,6 +104,9 @@ func (r *repairCrashFS) ReadDir(name string) ([]fs.DirEntry, error) {
 func (r *repairCrashFS) Stat(name string) (fs.FileInfo, error) {
 	if r.dead.Load() {
 		return nil, errCrashedFS
+	}
+	if err := r.failStat[filepath.Clean(name)]; err != nil {
+		return nil, err
 	}
 	return r.crashFS.Stat(name)
 }
@@ -518,6 +523,53 @@ func TestRepair_DiscardFailureReportsSegmentsRemovedSoFar(t *testing.T) {
 		}
 		if !bytes.Equal(cfs.nodes[c.segPath].live, c.original) {
 			t.Fatal("the named segment was cut although the discard failed")
+		}
+	})
+	t.Run("a segment emptied before the failure", func(t *testing.T) {
+		c := newRepairCrashCase(t)
+		if len(c.orphans) < 2 {
+			t.Fatalf("the case has %d orphans, want at least 2", len(c.orphans))
+		}
+		cfs := loadIntoCrashFS(t, c.dir)
+		rfs := newRepairCrashFS(cfs)
+		emptied := c.orphans[0]
+		rfs.failRemove[c.orphanPath(emptied)] = errors.New("simulated EIO removing the segment")
+		stuck := c.orphans[len(c.orphans)-1]
+		injected := errors.New("simulated EIO on the stuck segment")
+		rfs.failRemove[c.orphanPath(stuck)] = injected
+		rfs.failTrunc[c.orphanPath(stuck)] = injected
+
+		res, err := Repair(c.dir, c.target, c.opts(rfs)...)
+		if !errors.Is(err, injected) {
+			t.Fatalf("Repair = %v, want the injected failure", err)
+		}
+		if n, ok := cfs.nodes[c.orphanPath(emptied)]; !ok || len(n.live) != 0 {
+			t.Fatalf("segment %d was not emptied: the test would prove nothing", emptied)
+		}
+		want := c.orphans[:len(c.orphans)-1]
+		if !slices.Equal(res.SegmentsDeleted, want) {
+			t.Fatalf("failed Repair reported deleted segments %v, want %v", res.SegmentsDeleted, want)
+		}
+	})
+	t.Run("removed segments that cannot be looked at", func(t *testing.T) {
+		c := newRepairCrashCase(t)
+		cfs := loadIntoCrashFS(t, c.dir)
+		rfs := newRepairCrashFS(cfs)
+		stuck := c.orphans[len(c.orphans)-1]
+		injected := errors.New("simulated EIO on the stuck segment")
+		rfs.failRemove[c.orphanPath(stuck)] = injected
+		rfs.failTrunc[c.orphanPath(stuck)] = injected
+		want := c.orphans[:len(c.orphans)-1]
+		for _, id := range want {
+			rfs.failStat[c.orphanPath(id)] = errors.New("simulated EIO on stat")
+		}
+
+		res, err := Repair(c.dir, c.target, c.opts(rfs)...)
+		if !errors.Is(err, injected) {
+			t.Fatalf("Repair = %v, want the injected failure", err)
+		}
+		if !slices.Equal(res.SegmentsDeleted, want) {
+			t.Fatalf("failed Repair reported deleted segments %v, want %v", res.SegmentsDeleted, want)
 		}
 	})
 	t.Run("the shard directory fsync", func(t *testing.T) {
