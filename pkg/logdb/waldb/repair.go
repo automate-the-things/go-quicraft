@@ -109,9 +109,10 @@ type RepairResult struct {
 	// the same shard. They sit above a truncation point, so they are
 	// unreachable by the prefix-validity rule whatever they contain. A Repair
 	// that fails after it has started deleting still lists the segments
-	// already removed or emptied, beside the error. After a *DirSyncError the
-	// listed removals are not proven durable and may not survive a crash; run
-	// the Repair again before the node is started.
+	// already removed or emptied, beside the error. After any error of the
+	// removal step, a *DirSyncError or a *RecoveryError, the listed removals
+	// are not proven durable and may not survive a crash; run the Repair again
+	// before the node is started.
 	SegmentsDeleted []uint64
 }
 
@@ -203,8 +204,10 @@ func Repair(dir string, target RepairTarget, opts ...Option) (RepairResult, erro
 
 	// High to low, for the same reason recovery repairs in that order: the
 	// segments above the truncation point go first and their unlinks are made
-	// durable (discardSegmentsAbove fsyncs the directory and reports a failure
-	// to do so), and only then is the named segment cut. A crash between the two
+	// durable (discardSegmentsAbove fsyncs the directory, also when there is
+	// none above, so the removals of an earlier run whose fsync failed are made
+	// durable too, and reports a failure to do so), and only then is the named
+	// segment cut. A crash between the two
 	// leaves the corrupt segment still corrupt, so a re-run of the repair finds
 	// the same clean end and does the same thing. Cutting first would leave a
 	// segment that ends at a clean record boundary with CRC-valid segments still
@@ -216,20 +219,11 @@ func Repair(dir string, target RepairTarget, opts ...Option) (RepairResult, erro
 	// A failure from here on is reported with the segments already gone, so
 	// the operator's record of what this node lost is complete even when the
 	// repair stopped part way: a failed discard lists the segments it removed
-	// or emptied before it stopped (removed or emptied, but not proven durable,
-	// when the directory fsync is what failed), and a failed truncation lists
-	// them all.
+	// or emptied before it stopped (removed or emptied, but not proven
+	// durable, since the directory fsync never ran or failed), and a failed
+	// truncation lists them all.
 	if discarded, err := shard.discardSegmentsAbove(orphans); err != nil {
 		return RepairResult{SegmentsDeleted: discarded}, err
-	}
-	// With no segment above, discardSegmentsAbove syncs nothing, but an
-	// earlier Repair may have removed the segments above and failed at the
-	// directory fsync: a re-run then finds none, and its cut must not become
-	// durable before those removals do.
-	if len(orphans) == 0 {
-		if err := syncDirFS(shard.fs, shard.dir); err != nil {
-			return RepairResult{}, err
-		}
 	}
 	// A failed Sync or Close after a successful truncation still reports the
 	// bytes cut, so the record of what this node lost stays complete.

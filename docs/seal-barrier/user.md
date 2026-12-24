@@ -548,9 +548,11 @@ replicas are not exposed by this one's key):
    its WAL with and a `snapFn` that returns the `(epoch, fileSize, err)` of
    `quicraft.ReencryptSnapshotFileSized` for each snapshot, so the migrated record
    carries the re-encrypted file's size ([log storage](../log-storage/user.md),
-   [snapshots](../snapshots/user.md)). If the copy fails, delete the partial
-   destination before you try again: a second run refuses a destination that
-   is not empty.
+   [snapshots](../snapshots/user.md)). If the copy fails part way, delete the
+   partial destination before you try again: a second run refuses a
+   destination that is not empty. A run refused because the destination was
+   not empty (`dest-not-empty`) or locked (`ErrDirLocked`) wrote nothing
+   there; check what that directory holds and do not delete it.
 3. Verify the destination, swap it into place, persist the new barrier's
    sealed blob (`SealedRootKeyData`), then destroy the old blob and every backup of it. Snapshot
    artifacts exported by `ExportSnapshot` are plaintext and are not covered
