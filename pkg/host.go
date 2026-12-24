@@ -12664,6 +12664,11 @@ var testHookBeforeConfigChangeDeliver func(cc proto.ConfigChange)
 // registration is rolled back. Tests only.
 var testHookBeforePreRegisterRollback func(cc proto.ConfigChange)
 
+// testHookBeforePreRegister, when non-nil, runs in a config change after the
+// node and engine lookups and before the speculative address registration.
+// Tests only.
+var testHookBeforePreRegister func(cc proto.ConfigChange)
+
 // boundConfigChange reports whether opts carry WithBoundConfigChangeIndex.
 func boundConfigChange(opts []ConfigChangeOption) bool {
 	var o configChangeOptions
@@ -13508,6 +13513,9 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 	var priorAddr string
 	var hadPrior bool
 	if preRegistered {
+		if hook := testHookBeforePreRegister; hook != nil {
+			hook(cc)
+		}
 		if addr, resolveErr := h.registry.Resolve(shardID, cc.ReplicaID); resolveErr == nil && addr != "" {
 			priorAddr, hadPrior = addr, true
 		}
@@ -13536,12 +13544,23 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 	// and leaves the registry alone. The check holds nodesMu across the
 	// compare-and-remove, so the apply cannot record the member between the
 	// two; registry operations call no user code.
+	//
+	// Once the shard is stopped no address of it is kept: a StopShard that
+	// ran to its end between the node lookup above and the pre-registration
+	// removed the shard's addresses before this call wrote its own, so the
+	// rollback removes it whatever ns.nodes still holds. The teardown sets
+	// ns.stopped before its removal loop, so a rollback that sees it clear
+	// runs before that loop, which then removes the address itself.
 	rollbackPreRegister := func() {
 		if !preRegistered {
 			return
 		}
 		if hook := testHookBeforePreRegisterRollback; hook != nil {
 			hook(cc)
+		}
+		if ns.stopped.Load() {
+			h.registry.CompareAndRemove(shardID, cc.ReplicaID, cc.Address)
+			return
 		}
 		ns.nodesMu.RLock()
 		defer ns.nodesMu.RUnlock()
