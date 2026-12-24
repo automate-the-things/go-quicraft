@@ -277,7 +277,7 @@ make remote-tools REMOTE_HOST=build-host.example   # one-time scanner install
 
 `.git` is not copied, so a target that reads git does not work there: `ci`,
 `ci-full`, `test`, `coverage` and the container `integration-test` targets are
-among those that fail. The full list is in
+among those that fail. The list of common testing targets that fail is in
 [infrastructure.md](infrastructure.md#running-heavyweight-suites-off-box).
 
 Develop with targeted local runs; do final verification through the Makefile
@@ -365,7 +365,7 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 |---|---|
 | `docker-build` | builds the `toolchain` and `integration` stages of `build/docker/devcontainer/Dockerfile`, with every pin from `scripts/tool-pins.sh` |
 | `docker-run CMD=…` | `CMD` (default `make build`) in the toolchain image as the invoking user, checkout bind-mounted (compose service `toolchain`) |
-| `toolchain-image` | prints the toolchain image tag, hashed from the Dockerfile, the pin file, `go.mod` and `go.sum` |
+| `toolchain-image` | prints the toolchain image tag, hashed from the Dockerfile, the pin file, `go.mod`, `go.sum`, `tools/gotestsum/go.mod` and `tools/gotestsum/go.sum` |
 | `it-image` | prints the integration image tag |
 | `integration-test` | the integration suites in the integration image (compose service `integration`: read-only, no network, no capabilities) |
 | `docker-make` | `make $(DOCKER_MAKE_TARGET)` (default `ci`) in the toolchain image against a copy of the checkout; nothing is bind-mounted, so it honours `DOCKER_HOST`. `DOCKER_MAKE_NETWORK=none` runs it offline |

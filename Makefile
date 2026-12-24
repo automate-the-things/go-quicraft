@@ -1400,9 +1400,10 @@ ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutat
 #
 # rsync --delete keeps the remote tree an exact mirror. .git is excluded: the
 # working tree, including uncommitted edits, is what ships. So a target that
-# reads git does not work there. These fail: check-tool-versions (so ci and
-# ci-full); test, coverage and coverage-shard, which run test/releasability;
-# test-upgrade; integration-test-sbom; and every target that names the
+# reads git does not work there. Among the common testing targets these fail:
+# check-tool-versions (so ci and ci-full); test, coverage and coverage-shard,
+# which run test/releasability; bench-compare and bench-baseline; test-upgrade;
+# integration-test-sbom; and every target that names the
 # integration image (the container integration-test targets, docker-build,
 # docker-build-it, docker-clean, docker-integration-down, it-image,
 # trivy-image), whose tag hashes the files `git ls-files` lists. api-check
@@ -1944,18 +1945,51 @@ TOOLCHAIN_TAG   = $(or $(shell cat $(TOOLCHAIN_INPUTS) >/dev/null 2>&1 && cat $(
 TOOLCHAIN_IMAGE = go-quicraft-toolchain:$(TOOLCHAIN_TAG)
 # The integration image tag, hashed from everything the integration stage is
 # built from (handbook ci-standard.md §9): the GO_IMAGE build argument, the
-# Dockerfile and every path its stages COPY from the context, tracked or
-# untracked but not ignored, so a changed file is a new tag and runs of one
-# tree on one daemon share one image (`make it-image`). A deleted tracked file
-# drops out of the hash. Recursive: only the targets that use it pay for it.
+# Dockerfile and every path its stages COPY from the context, so a changed file
+# is a new tag and runs of one tree on one daemon share one image
+# (`make it-image`). Recursive: only the targets that use it pay for it.
 # ci-template v1.29 (ruling 220(5), devcontainer.md §6): APK_INDEX_SUM, the
 # Alpine package index checksum CI reads with scripts/apk-index-sum.sh, joins
 # the hash, so a new Alpine package release is a new tag and a rebuild. Unset,
-# as on a workstation that has not read it, it hashes as empty. When git lists
-# no file (no .git, as in the tree remote-% ships, or no git), the target
-# fails instead of hashing the build arguments alone.
+# as on a workstation that has not read it, it hashes as empty.
+# Under pkg and test every tracked file counts, and every untracked one that
+# .dockerignore does not exclude, whether git ignores it or not: Docker copies
+# it. A tracked file deleted from the working tree is left out, which changes
+# the tag. A missing file or directory of IT_INPUTS, a listing git cannot give
+# (no .git, as in the tree remote-% ships, or no git) and a file that cannot be
+# hashed each fail the target.
 IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum pkg test tools/gotestsum/go.mod tools/gotestsum/go.sum
-IT_TAG    = $(or $(shell files="$$(git ls-files -co --exclude-standard -- $(IT_INPUTS) 2>/dev/null | LC_ALL=C sort -u)" && [ -n "$$files" ] && { echo 'GO_IMAGE=$(GO_IMAGE)'; echo 'APK_INDEX_SUM=$(APK_INDEX_SUM)'; printf '%s\n' "$$files" | xargs -r -d '\n' sha256sum 2>/dev/null; } | sha256sum | cut -c1-16),$(error IT_TAG: git lists no file of $(IT_INPUTS); the integration image tag needs a git checkout))
+IT_DIRS   = pkg test
+# Docker anchors a .dockerignore pattern at the context root, and git one
+# without a slash at any depth, so each is handed to git with a leading slash;
+# without its trailing slash it excludes a file too, as in Docker. Git cannot
+# re-include below an excluded directory, so a `!` pattern is refused. A name
+# git prints quoted stays in the list, where the hash fails on it.
+IT_TAG_HASH = \
+	for f in $(filter-out $(IT_DIRS),$(IT_INPUTS)); do \
+		[ -f "$$f" ] || { echo "IT_TAG: $$f is missing" >&2; exit 1; }; \
+	done; \
+	for d in $(IT_DIRS); do \
+		[ -d "$$d" ] || { echo "IT_TAG: directory $$d is missing" >&2; exit 1; }; \
+	done; \
+	set --; \
+	while read -r p || [ -n "$$p" ]; do \
+		case "$$p" in \
+			(''|'\#'*) ;; \
+			('!'*) echo "IT_TAG: .dockerignore pattern $$p is not supported" >&2; exit 1 ;; \
+			(*) p="$${p\#/}"; set -- "$$@" "--exclude=/$${p%/}" ;; \
+		esac; \
+	done < .dockerignore || exit 1; \
+	files="$$(git -c core.quotePath=false ls-files -co "$$@" -- $(IT_INPUTS))" && [ -n "$$files" ] || \
+		{ echo "IT_TAG: git cannot list the files of $(IT_DIRS)" >&2; exit 1; }; \
+	files="$$(printf '%s\n' "$$files" | LC_ALL=C sort -u)" || exit 1; \
+	files="$$(printf '%s\n' "$$files" | while IFS= read -r f; do \
+		if [ -e "$$f" ] || [ -L "$$f" ] || [ "$${f\#\"}" != "$$f" ]; then printf '%s\n' "$$f"; fi; \
+	done)" || exit 1; \
+	sums="$$(printf '%s\n' "$$files" | xargs -r -d '\n' sha256sum)" || \
+		{ echo "IT_TAG: a listed file cannot be hashed" >&2; exit 1; }; \
+	{ echo 'GO_IMAGE=$(GO_IMAGE)'; echo 'APK_INDEX_SUM=$(APK_INDEX_SUM)'; printf '%s\n' "$$sums"; } | sha256sum | cut -c1-16
+IT_TAG    = $(or $(shell $(IT_TAG_HASH)),$(error IT_TAG: no integration image tag: an input is missing or cannot be listed or hashed (see above); the tag needs a git checkout))
 # The integration image and the compose project it runs under. CI names the
 # project per run so that concurrent runs on one daemon never meet, and
 # scripts/reap-stale-ci-stacks.sh removes what a killed run left, the image

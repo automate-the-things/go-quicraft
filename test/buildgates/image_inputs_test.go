@@ -270,42 +270,213 @@ func TestStageClosureFollowsFromAndCopyFrom(t *testing.T) {
 	}
 }
 
-// TestIntegrationTagFailsWithoutGit runs `make it-image` in a copy of the
-// Makefile outside any git repository: IT_TAG lists its inputs with git, and
-// with nothing listed it must fail rather than hash the build arguments alone.
-func TestIntegrationTagFailsWithoutGit(t *testing.T) {
+// itTagTree makes a git repository in a temporary directory with this tree's
+// Makefile and .dockerignore, every file IT_INPUTS names and a few files under
+// pkg and test, all in the index, and returns its path.
+func itTagTree(t *testing.T) string {
+	t.Helper()
 	requireTools(t, "make", "git", "sha256sum")
 	dir := t.TempDir()
-	for _, f := range []string{"Makefile", "scripts/tool-pins.sh"} {
-		p := filepath.Join(dir, filepath.FromSlash(f))
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
+	files := map[string]string{
+		".gitignore":        "pkg/generated_*.go\n*.log\ndata/\ntarget/\ngo.work\nCLAUDE.md\n",
+		"pkg/a/a.go":        "package a\n",
+		"pkg/a/b.go":        "package a\n",
+		"test/t/t_test.go":  "package t\n",
+		"scripts/unused.sh": "\n",
+	}
+	copied := []string{"Makefile", ".dockerignore"}
+	for _, in := range makeWords(t, repoRoot, "IT_INPUTS", os.Environ()) {
+		if in != "pkg" && in != "test" {
+			copied = append(copied, in)
 		}
-		writeFile(t, p, readRepoFile(t, filepath.Join(repoRoot, f)), 0o644)
 	}
-	env := childMakeEnv(os.Environ(), "GIT_DIR", "GIT_WORK_TREE", "IT_IMAGE", "IT_TAG")
-	env = append(env, "GIT_CEILING_DIRECTORIES="+filepath.Dir(dir))
+	for _, f := range copied {
+		files[f] = readRepoFile(t, filepath.Join(repoRoot, filepath.FromSlash(f)))
+	}
+	for f, body := range files {
+		writeTreeFile(t, dir, f, body)
+	}
+	runTreeGit(t, dir, "init", "-q")
+	runTreeGit(t, dir, "add", "-A")
+	return dir
+}
 
-	out, errOut, err := runChildMake(t, dir, env, "it-image")
-	if err == nil {
-		t.Fatalf("make it-image passed in a tree without .git:\n%s%s", out, errOut)
+// writeTreeFile writes the slash path f under dir, with its directories.
+func writeTreeFile(t *testing.T, dir, f, body string) {
+	t.Helper()
+	p := filepath.Join(dir, filepath.FromSlash(f))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(errOut, "IT_TAG: git lists no file") {
-		t.Fatalf("make it-image failed without naming the missing git listing:\n%s%s", out, errOut)
+	writeFile(t, p, body, 0o644)
+}
+
+// removeTreePath removes the slash path f under dir, a directory with its
+// content.
+func removeTreePath(t *testing.T, dir, f string) {
+	t.Helper()
+	p := filepath.Join(dir, filepath.FromSlash(f))
+	if _, err := os.Lstat(p); err != nil {
+		t.Fatal(err)
 	}
+	if err := os.RemoveAll(p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runTreeGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = gitIsolatedEnv()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %s: %v (context: %v)\n%s", strings.Join(args, " "), err, ctx.Err(), out)
+	}
+}
+
+// runItImage runs `make it-image` in dir, apart from the caller's repository
+// and image variables.
+func runItImage(t *testing.T, dir string) (stdout, stderr string, err error) {
+	t.Helper()
+	env := childMakeEnv(gitIsolatedEnv(), "IT_IMAGE", "IT_TAG", "IT_INPUTS")
+	return runChildMake(t, dir, append(env, "GIT_CEILING_DIRECTORIES="+filepath.Dir(dir)), "it-image")
+}
+
+var itImageLine = regexp.MustCompile(`^go-quicraft-ci-it:[0-9a-f]{16}\n$`)
+
+// itImage returns the image name `make it-image` prints in dir.
+func itImage(t *testing.T, dir string) string {
+	t.Helper()
+	out, errOut, err := runItImage(t, dir)
+	if err != nil {
+		t.Fatalf("make it-image failed: %v\n%s%s", err, out, errOut)
+	}
+	if !itImageLine.MatchString(out) {
+		t.Fatalf("make it-image printed %q, want go-quicraft-ci-it:<16 hex>", out)
+	}
+	return out
+}
+
+// requireNoItImage fails t unless `make it-image` in dir fails, prints no
+// image name and names the cause.
+func requireNoItImage(t *testing.T, dir, cause string) {
+	t.Helper()
+	out, errOut, err := runItImage(t, dir)
+	if err == nil || strings.Contains(out, "go-quicraft-ci-it:") {
+		t.Fatalf("make it-image gave a tag (err %v), want a failure naming %q:\n%s%s", err, cause, out, errOut)
+	}
+	if !strings.Contains(errOut, cause) {
+		t.Fatalf("make it-image failed without naming %q:\n%s%s", cause, out, errOut)
+	}
+}
+
+// TestIntegrationTagFailsOnAMissingInput deletes each input of the integration
+// image, from the working tree only and from the index too: Docker's COPY
+// would fail on it, so there is no image for a tag to name.
+func TestIntegrationTagFailsOnAMissingInput(t *testing.T) {
+	for _, in := range makeWords(t, repoRoot, "IT_INPUTS", os.Environ()) {
+		t.Run(in, func(t *testing.T) {
+			cause := in + " is missing"
+			if in == "scripts/tool-pins.sh" {
+				cause = in // the Makefile includes it, so make itself stops first
+			}
+			dir := itTagTree(t)
+			itImage(t, dir)
+			removeTreePath(t, dir, in)
+			requireNoItImage(t, dir, cause)
+			runTreeGit(t, dir, "rm", "-r", "-q", "--cached", "--", in)
+			requireNoItImage(t, dir, cause)
+		})
+	}
+}
+
+// TestIntegrationTagFailsOnAFailedListingOrHash breaks one step of the tag at
+// a time, in a tree whose required files are all present.
+func TestIntegrationTagFailsOnAFailedListingOrHash(t *testing.T) {
+	for _, tc := range []struct {
+		name, cause string
+		breakTree   func(t *testing.T, dir string)
+	}{
+		{"unreadable index", "IT_TAG: git cannot list", func(t *testing.T, dir string) {
+			writeTreeFile(t, dir, ".git/index", "not an index")
+		}},
+		{"dangling symlink", "IT_TAG: a listed file cannot be hashed", func(t *testing.T, dir string) {
+			if err := os.Symlink("nowhere", filepath.Join(dir, "pkg", "a", "aa.go")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"name git quotes", "IT_TAG: a listed file cannot be hashed", func(t *testing.T, dir string) {
+			writeTreeFile(t, dir, "pkg/a/tab\there.go", "package a\n")
+		}},
+		{"missing .dockerignore", ".dockerignore", func(t *testing.T, dir string) {
+			removeTreePath(t, dir, ".dockerignore")
+		}},
+		{"re-including .dockerignore pattern", "pattern !pkg/a/data is not supported", func(t *testing.T, dir string) {
+			appendFile(t, filepath.Join(dir, ".dockerignore"), "!pkg/a/data\n")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := itTagTree(t)
+			itImage(t, dir)
+			tc.breakTree(t, dir)
+			requireNoItImage(t, dir, tc.cause)
+		})
+	}
+}
+
+// TestIntegrationTagFollowsWhatDockerCopies adds, changes or deletes one file
+// under pkg or test: the tag changes when Docker's copy does, by .dockerignore
+// and not by .gitignore, and stays when it does not.
+func TestIntegrationTagFollowsWhatDockerCopies(t *testing.T) {
+	for _, tc := range []struct {
+		name, file string
+		remove     bool
+		changes    bool
+	}{
+		{name: "tracked file changed", file: "pkg/a/a.go", changes: true},
+		{name: "tracked file deleted", file: "pkg/a/b.go", remove: true, changes: true},
+		{name: "untracked file", file: "pkg/a/new.go", changes: true},
+		{name: "untracked file with a non-ASCII name", file: "pkg/a/é.go", changes: true},
+		{name: "file git ignores", file: "pkg/generated_x.go", changes: true},
+		{name: "file git ignores under test", file: "test/t/run.log", changes: true},
+		{name: "root-only .dockerignore pattern below the root", file: "pkg/a/go.work", changes: true},
+		{name: "directory .dockerignore excludes", file: "pkg/a/data/x.go"},
+		{name: "file .dockerignore excludes", file: "test/t/CLAUDE.md"},
+		{name: "path .dockerignore excludes", file: "test/performance/openraft/target/x"},
+		{name: "file no stage copies", file: "scripts/unused.sh"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := itTagTree(t)
+			before := itImage(t, dir)
+			if tc.remove {
+				removeTreePath(t, dir, tc.file)
+			} else {
+				writeTreeFile(t, dir, tc.file, "package changed\n")
+			}
+			after := itImage(t, dir)
+			if changed := after != before; changed != tc.changes {
+				t.Fatalf("%s: tag changed = %v, want %v (before %safter %s)", tc.file, changed, tc.changes, before, after)
+			}
+		})
+	}
+}
+
+// TestIntegrationTagFailsWithoutGit runs `make it-image` in a tree with every
+// input but no git repository: IT_TAG lists its inputs with git, and without a
+// listing it must fail rather than hash the build arguments alone.
+func TestIntegrationTagFailsWithoutGit(t *testing.T) {
+	dir := itTagTree(t)
+	removeTreePath(t, dir, ".git")
+	requireNoItImage(t, dir, "IT_TAG: git cannot list")
 
 	// The tree remote-% ships, or a source archive, has no .git: there the
 	// checkout half has nothing to list and would fail for that reason alone.
 	if _, statErr := os.Stat(filepath.Join(repoRoot, ".git")); statErr != nil {
 		t.Skipf("the checkout half needs a git checkout; %s has no .git", repoRoot)
 	}
-	out, errOut, err = runChildMake(t, repoRoot, env, "it-image")
-	if err != nil {
-		t.Fatalf("make it-image failed in the checkout: %v\n%s%s", err, out, errOut)
-	}
-	if !regexp.MustCompile(`^go-quicraft-ci-it:[0-9a-f]{16}\n$`).MatchString(out) {
-		t.Fatalf("make it-image in the checkout printed %q, want go-quicraft-ci-it:<16 hex>", out)
-	}
+	itImage(t, repoRoot)
 }
 
 // TestDockerfileMultiCommandRunsSetEU requires `set -eu` first in every RUN
