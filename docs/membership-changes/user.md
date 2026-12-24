@@ -102,7 +102,10 @@ Choose by what you want:
   the log.
 - A **witness** is a tiebreaker. It stores no log, so it is cheap to run, and it
   lets a two-node cluster elect. Proposing to a witness or reading from one
-  returns `ErrInvalidOperation`.
+  returns `ErrInvalidOperation`. A witness counts toward the commit quorum
+  without storing the payload, so a commit can rest on one full copy of it,
+  the leader's, when the other full replicas lag. Losing that one copy for good
+  loses the entry.
 
 Start the new replica with `join = true`, as for a voter, with `IsObserver` or
 `IsWitness` set in its own `Config` (never both). Do not list it in a founding

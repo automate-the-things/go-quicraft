@@ -302,7 +302,11 @@ write is acknowledged only after a quorum of voting members has fsynced it to
 the WAL. Every setting that acknowledges earlier is opt-in and named:
 `HostConfig.NoSyncWAL` (refused outside a `go test` binary),
 `HostConfig.NotifyCommit` (`CommittedC()` fires on local WAL persistence) and
-`writemode.WALDurable`. Tests in `pkg/config` and `pkg/writemode` fail if a
+`writemode.WALDurable`, and two store options: `WithMemoryLogDB()` (nothing
+reaches disk) and `WithLogDB(l)` (the store's own guarantee replaces the WAL's).
+Witnesses vote in the commit quorum but store no log payload, so with a
+witness in the shard a commit can rest on the leader's copy of the payload
+alone. Tests in `pkg/config` and `pkg/writemode` fail if a
 default weakens durability or a new setting is left unclassified.
 [docs/durable-by-default/README.md](docs/durable-by-default/README.md) lists
 what each setting gives up.
