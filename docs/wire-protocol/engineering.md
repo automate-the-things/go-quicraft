@@ -546,8 +546,8 @@ The receiver validates fields in order during `UnmarshalFrom`:
    must not exceed them), so a short frame claiming thousands of requests
    cannot drive the slice allocation before failing. Without it a 40-byte
    frame claiming 10,000 requests allocates roughly 3 MB before the
-   decode fails, and the transport's receive-memory budget charges only the
-   frame length.
+   decode fails, while the transport's receive-memory budget charges that
+   frame only 320 bytes (eight times its length).
 
 4. **Cumulative size**: after unmarshaling each message, the running byte
    offset is checked against `MaxBatchSize` (64 MB). Exceeding returns

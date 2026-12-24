@@ -201,8 +201,9 @@ returns once the request is queued, before leadership has moved: poll
 `Host.LeaderID` until it names the target. Naming the current leader is a no-op
 that succeeds. A target that is 0, removed, an observer or a witness is refused
 with `*InvalidMemberError`, and one the shard does not know with
-`*ReplicaNotFoundError`. It also returns `*NotLeaderError` and
-`ErrShardPaused`.
+`*ReplicaNotFoundError`. It also returns `*NotLeaderError`, `ErrShardPaused`,
+`ErrShardNotReady`, `ErrSystemBusy`, `ErrShardNotFound`, `ErrClosed`, and
+`ErrCanceled` or `ErrTimeout` when `ctx` has ended.
 
 ### Errors
 

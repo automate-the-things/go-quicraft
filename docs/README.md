@@ -17,6 +17,11 @@ go-quicraft is a library and ships no binaries. Where a feature's `cli.md`
 exists, it explains why the feature has no operator verb and where the
 consuming surface is.
 
+These guides describe `main`. The latest release, 1.0.0-rc.2, lacks some of what
+they show. The "Unreleased" row of the
+[upgrade notes](compatibility/user.md#upgrade-notes-by-release) lists what
+changes for you between the two.
+
 ## Start here
 
 | If you are | Read |
@@ -51,7 +56,6 @@ consuming surface is.
 | compatibility | the format-version rule (a version changes with its layout), every version discriminator, the interface requirements for embedders, and upgrade notes for each release | [architecture](compatibility/architecture.md), [engineering](compatibility/engineering.md), [api](compatibility/api.md), [user](compatibility/user.md) |
 | clusterproof-harness | the test that kills replica processes under load and checks that no acknowledged write is lost | [engineering](clusterproof-harness/engineering.md) |
 | durable-by-default | what the default write path guarantees, and every setting that weakens it | [README](durable-by-default/README.md) |
-| p2p-control-plane | a proposal, not a feature: this library's part of the P2P control plane, the stated fault model (disk rollback included) and a formal model of membership change. Nothing in it is built, so it has no SPEC row | [architecture](p2p-control-plane/architecture.md) |
 
 ## Cross-feature documents
 
@@ -67,7 +71,8 @@ outside the feature folders.
 | [Release candidate](release/engineering.md) | what must be true for the final release candidate, with the proof of each item; the release SBOMs and how to verify them |
 | [Pre-RC evidence](testing/rc-evidence.md) | archived record of the evidence pass run before the first v1.0.0 candidate |
 | [Threat model](threat-model.md) | the security properties, the trust boundaries and the threats |
-| [Plans](plans/) | the implementation plan of a SPEC row, one file per issue number: [1110](plans/1110.md) multi-group-host, [1202](plans/1202.md) maintenance, [1463](plans/1463.md) lost-log-replica, [1464](plans/1464.md) log-memory-bounds, [1465](plans/1465.md) rolling-upgrade-proof, [1466](plans/1466.md) consensus-fault-evidence, [1706](plans/1706.md) relocate-replica, [1712](plans/1712.md) peer-verification-hook |
+| [Plans](plans/) | the implementation plan of a SPEC row, one file per issue number: [1110](plans/1110.md) multi-group-host, [1202](plans/1202.md) maintenance, [1463](plans/1463.md) lost-log-replica, [1464](plans/1464.md) log-memory-bounds, [1465](plans/1465.md) rolling-upgrade-proof, [1466](plans/1466.md) consensus-fault-evidence, [1706](plans/1706.md) relocate-replica, [1712](plans/1712.md) peer-verification-hook, [1721](plans/1721.md) sbom, [1734](plans/1734.md) member-connection-close |
+| [P2P control plane](plans/p2p-control-plane.md) | a proposal, not a feature: this library's part of the P2P control plane, the stated fault model (disk rollback included) and a formal model of membership change. Nothing in it is built, so it has no SPEC row |
 
 Per-feature test strategy lives in each feature's `engineering.md`; the testing
 overview, infrastructure and benchmark documents describe the harnesses that serve all of them.

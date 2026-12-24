@@ -176,6 +176,10 @@ and C in full. A fix is never carried on old evidence.
 Move go-qrdb to rc.2 before the candidate exists, so that only the last step of
 item 17 needs `<rc>`.
 
+The final candidate should already require a public go-enclave release (item 19).
+Moving to one later changes `go.mod`, and item 20 then asks for a new candidate
+and all of B and C again.
+
 ## D. Later, when go-trusted-platform is ready for v1
 
 | # | What must be true | Proof | Exists |
