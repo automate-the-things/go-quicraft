@@ -377,13 +377,18 @@ func TestStreamCloseErrorWaitingWriteResetAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}
-	if err := str.SetWriteDeadline(time.Now().Add(streamCloseWait)); err != nil {
+	deadline := time.Now().Add(streamCloseWait)
+	if err := str.SetWriteDeadline(deadline); err != nil {
 		t.Fatalf("set write deadline: %v", err)
 	}
-	writeErr := make(chan error, 1)
+	type writeResult struct {
+		err error
+		at  time.Time
+	}
+	written := make(chan writeResult, 1)
 	go func() {
 		_, err := str.Write(make([]byte, largeWrite))
-		writeErr <- err
+		written <- writeResult{err: err, at: time.Now()}
 	}()
 
 	peerConn, err := ln.Accept(ctx)
@@ -403,11 +408,16 @@ func TestStreamCloseErrorWaitingWriteResetAndClose(t *testing.T) {
 	peerStr.CancelRead(QUICStreamErrFrameRejected)
 	_ = peerConn.CloseWithError(0, "")
 
+	var res writeResult
 	select {
-	case err = <-writeErr:
+	case res = <-written:
 	case <-time.After(2 * streamCloseWait):
 		t.Fatal("the waiting write never returned")
 	}
+	if !res.at.Before(deadline) {
+		t.Fatalf("the waiting write returned %s after its deadline: %v", res.at.Sub(deadline), res.err)
+	}
+	err = res.err
 	if err == nil {
 		t.Fatal("a waiting write on a reset stream of a closed connection succeeded")
 	}
