@@ -125,6 +125,11 @@ func contractMTLSHost(t *testing.T, files testpki.Files, addr string) *NodeHost 
 	return nh
 }
 
+// newContractCluster starts a three-replica shard whose leader keeps its
+// office however slow the machine is. Without CheckQuorum a leader cut off
+// from its followers does not step down, so a test may stop them and take
+// any time over its next step. With PreVote, and an election timeout of at
+// least a second, a follower that is short of CPU does not depose it.
 func newContractCluster(ctx context.Context, t *testing.T) *contractCluster {
 	t.Helper()
 	ca := testpki.NewCA(t)
@@ -147,12 +152,19 @@ func newContractCluster(ctx context.Context, t *testing.T) *contractCluster {
 			ShardID:          contractShardID,
 			ReplicaID:        id,
 			MemberIdentities: identities,
-			ElectionRTT:      10,
+			ElectionRTT:      50,
 			HeartbeatRTT:     1,
-			CheckQuorum:      true,
+			PreVote:          true,
 		}); err != nil {
 			t.Fatalf("StartReplica %d: %v", id, err)
 		}
+		// Runs before the hosts close. A leader still holding a proposal it
+		// cannot commit would make Close wait for its whole drain timeout.
+		t.Cleanup(func() {
+			if err := nh.StopShard(contractShardID); err != nil && !errors.Is(err, ErrShardNotFound) {
+				t.Errorf("StopShard on replica %d at the end of the test: %v", id, err)
+			}
+		})
 	}
 	return c
 }
@@ -646,6 +658,11 @@ func TestContract_StopShardEndsRead(t *testing.T) {
 	c := newContractCluster(ctx, t)
 	leaderID := c.leader(ctx, t)
 	nh := c.hosts[leaderID]
+	// A leader refuses reads until it has committed an entry of its term,
+	// which it cannot do once its followers are stopped.
+	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("committed")); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
+	}
 	for id, h := range c.hosts {
 		if id != leaderID {
 			if err := h.StopShard(contractShardID); err != nil {

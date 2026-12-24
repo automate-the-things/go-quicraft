@@ -136,6 +136,7 @@ func TestRemoteSync_HandsOverTheFilterAndTheTag(t *testing.T) {
 		env, args    []string
 		noGit        bool
 		tag          string // the IT_TAG handed on; empty for the local hash
+		goImage      string // the GO_IMAGE handed on; empty for none
 	}{
 		{name: "computed tag", target: "it-image"},
 		{name: "tag on the command line", target: "it-image", args: []string{"IT_TAG=given"}, tag: "given"},
@@ -143,6 +144,7 @@ func TestRemoteSync_HandsOverTheFilterAndTheTag(t *testing.T) {
 		{name: "empty tag in the environment", target: "it-image", env: []string{"IT_TAG="}},
 		{name: "given tag without .git", target: "it-image", args: []string{"IT_TAG=given"}, noGit: true, tag: "given"},
 		{name: "no tag without .git", target: "help", noGit: true},
+		{name: "GO_IMAGE on the command line", target: "it-image", args: []string{"GO_IMAGE=example.com/go:other"}, goImage: "example.com/go:other"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newRemoteHost(t, "mkdir")
@@ -155,10 +157,17 @@ func TestRemoteSync_HandsOverTheFilterAndTheTag(t *testing.T) {
 			case tc.tag != "":
 				want += " IT_TAG=" + tc.tag
 			case !tc.noGit:
-				local := imageTagRun(t, dir, "make", "-s", "--no-print-directory", "it-image", "APK_INDEX_SUM="+sum)
+				vars := []string{"-s", "--no-print-directory", "it-image", "APK_INDEX_SUM=" + sum}
+				if tc.goImage != "" {
+					vars = append(vars, "GO_IMAGE="+tc.goImage)
+				}
+				local := imageTagRun(t, dir, "make", vars...)
 				want += " IT_TAG=" + strings.TrimPrefix(local, "go-quicraft-ci-it:")
 			}
 			want += " APK_INDEX_SUM=" + sum
+			if tc.goImage != "" {
+				want += " GO_IMAGE=" + tc.goImage
+			}
 			if tc.noGit {
 				if err := os.RemoveAll(filepath.Join(dir, ".git")); err != nil {
 					t.Fatalf("remove the fixture's repository: %v", err)

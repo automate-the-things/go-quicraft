@@ -281,8 +281,9 @@ n, err := host.CloseMemberConnections(identity)
 ```
 
 Change what the hook answers first, then call: a connection that was not yet
-registered when the call ran is not closed, but its `Verify` starts after the
-call and sees the new answer. In `Verify`,
+registered when the call looked for connections of its kind (dialed or accepted)
+is not closed, but its `Verify` starts after that look, which can be before the
+call returns, and sees the new answer. In `Verify`,
 `quicraft.NodeIdentityFromCertificate(chain[0])` names the peer, in the form
 `Host.NodeIdentity()` reports. The call closes connections with that one
 member only, in both directions, and only on the host it runs on; call it on
@@ -290,8 +291,11 @@ every host to cut the member off from all of them. A string that is not an
 identity returns `ErrInvalidNodeIdentity`.
 
 What the member sees: its connections close with code `0xB`; its next send
-dials at once. If the host now refuses it, it is refused at the proof
-exchange and dials again once a second. A snapshot being sent to it is
+dials at once. The same holds for a dial of its own that the call caught in the
+proof exchange: it fails as a lost connection, not as a refusal, unless the
+member's own hook refused or failed, or its connection was more than 100 ms late
+in reporting the close; then it waits one second. If the host now refuses it, it
+is refused at the proof exchange (code `0xA`) and dials again once a second. A snapshot being sent to it is
 aborted and sent again. Once the hook accepts it again it reconnects and
 catches up; nothing has to be added back.
 

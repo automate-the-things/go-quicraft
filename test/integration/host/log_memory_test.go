@@ -17,11 +17,13 @@
 package host_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -281,8 +283,8 @@ type lmSave struct {
 }
 
 // snapshotControlSM wraps kvStateMachine so a test can fail or hold its
-// SaveSnapshot and count the calls. fail and calls are read and changed
-// under mu. Each call is sent on saves, which is buffered; a send that does
+// SaveSnapshot and count the calls and the saves that returned without
+// error. fail, calls and saved are read and changed under mu. Each call is sent on saves, which is buffered; a send that does
 // not fit is dropped rather than stall the snapshot worker, and the count
 // under mu stays exact.
 type snapshotControlSM struct {
@@ -291,6 +293,7 @@ type snapshotControlSM struct {
 	mu    sync.Mutex
 	fail  bool
 	calls int
+	saved int
 	// gate, when not nil, holds a save that does not fail until it is
 	// closed or the snapshot is stopped.
 	gate  <-chan struct{}
@@ -327,7 +330,13 @@ func (s *snapshotControlSM) SaveSnapshot(ctx context.Context, w io.Writer, stopp
 			return errors.New("logmemory test: held snapshot stopped")
 		}
 	}
-	return s.kvStateMachine.SaveSnapshot(ctx, w, stopper)
+	if err := s.kvStateMachine.SaveSnapshot(ctx, w, stopper); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.saved++
+	s.mu.Unlock()
+	return nil
 }
 
 // setFail sets the flag and returns the number of calls made so far.
@@ -345,9 +354,70 @@ func (s *snapshotControlSM) callCount() int {
 	return s.calls
 }
 
+// counts returns the number of calls made so far and how many of them
+// returned without error, read together.
+func (s *snapshotControlSM) counts() (calls, saved int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls, s.saved
+}
+
 // singleSM is a CreateFunc that always returns machine.
 func singleSM(machine *snapshotControlSM) sm.CreateFunc {
 	return func(_, _ uint64) interface{} { return machine }
+}
+
+// lmRecorderSM wraps kvStateMachine and records the value number of every
+// write to lmKey it is handed, in order. numbers is read and changed under mu.
+type lmRecorderSM struct {
+	*kvStateMachine
+
+	mu      sync.Mutex
+	numbers []int
+}
+
+// Update records the entries and applies them as kvStateMachine does. It
+// records first, so a write counted in LastApplied is already recorded.
+func (s *lmRecorderSM) Update(ctx context.Context, entries []sm.Entry, results []sm.Result) error {
+	prefix := encodeKVPut(lmKey, "v")
+	s.mu.Lock()
+	for _, e := range entries {
+		rest, ok := bytes.CutPrefix(e.Cmd, prefix)
+		if !ok {
+			continue
+		}
+		digits, _, _ := bytes.Cut(rest, []byte(":"))
+		n, err := strconv.Atoi(string(digits))
+		if err != nil {
+			n = -1
+		}
+		s.numbers = append(s.numbers, n)
+	}
+	s.mu.Unlock()
+	return s.kvStateMachine.Update(ctx, entries, results)
+}
+
+// checkWrites returns an error unless every number from 0 to want-1 was
+// recorded, in order of first occurrence, and no other. A repeat is allowed:
+// a write whose answer was lost is sent again.
+func (s *lmRecorderSM) checkWrites(want int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := 0
+	for pos, n := range s.numbers {
+		switch {
+		case n < 0 || n >= want:
+			return fmt.Errorf("applied write %d holds value number %d, outside 0 to %d", pos, n, want-1)
+		case n > next:
+			return fmt.Errorf("value %d is missing: value %d was applied before it", next, n)
+		case n == next:
+			next++
+		}
+	}
+	if next != want {
+		return fmt.Errorf("value %d is missing: %d writes applied, want values 0 to %d", next, len(s.numbers), want-1)
+	}
+	return nil
 }
 
 // lmWriteAvoiding writes cmd through the shard's leader under lmGuard. A
@@ -425,10 +495,14 @@ func lmWaitTick(t *testing.T, guard <-chan time.Time, what string) {
 
 // TestLogMemory_LargeProposalsFollowerDown writes sixteen times the host
 // limit through a leader whose one follower is down, and checks that the
-// leader passes the limit only by proposals already admitted, that writes
-// keep resuming, that the heap stays bounded, and that the follower catches
-// up by snapshot when it comes back. After a change of leader, samples do
-// not count until the first one at or below the limit.
+// leader's stored log passes the limit only by proposals already admitted,
+// that writes keep resuming, that the heap stays bounded, and that the
+// follower catches up by snapshot when it comes back. The leader is sampled
+// before the first write, at or below the limit, so its growth is checked
+// from that write on; after a change of leader, samples do not count until
+// the first one at or below the limit. The test fails when it checked too few
+// samples, or none while the log was past half the limit. It does not require
+// a refusal: snapshots may keep the log below the limit here.
 func TestLogMemory_LargeProposalsFollowerDown(t *testing.T) {
 	const (
 		shardID   = 1
@@ -467,8 +541,27 @@ func TestLogMemory_LargeProposalsFollowerDown(t *testing.T) {
 		unresolved int
 		settled    bool
 		unsettled  int
-		lastErr    error
+		// grown counts the checked samples past half the limit.
+		grown int
+		// infoErrs counts the failed ShardInfo reads of the current leader.
+		infoErrs int
+		lastErr  error
 	)
+	waitForConditionDiag(t, lmGuard,
+		fmt.Sprintf("a leader is sampled at or below the %d byte limit before the first write", uint64(limit)),
+		func() bool {
+			idx := c.findLeader(shardID)
+			if idx < 0 {
+				return false
+			}
+			info, err := lmHost(c, idx).ShardInfo(shardID)
+			if err != nil || !info.IsLeader || info.LogMemory > limit {
+				return false
+			}
+			trackIdx, trackTerm, settled = idx, info.Term, true
+			return true
+		},
+		func() string { return shardStateDump(c, shardID) })
 	writes := total / lmValueSize
 	for i := 0; i < writes; i++ {
 		cmd := lmCmd(i)
@@ -492,7 +585,9 @@ func TestLogMemory_LargeProposalsFollowerDown(t *testing.T) {
 
 			// Sample the leader after every proposal. The proposal just
 			// sent counts as unresolved until this sample is taken.
-			if info, ierr := h.ShardInfo(shardID); ierr == nil {
+			if info, ierr := h.ShardInfo(shardID); ierr != nil {
+				infoErrs++
+			} else {
 				if idx != trackIdx || info.Term != trackTerm {
 					trackIdx, trackTerm, unresolved, settled = idx, info.Term, 0, false
 				}
@@ -507,6 +602,9 @@ func TestLogMemory_LargeProposalsFollowerDown(t *testing.T) {
 				} else if info.IsLeader {
 					bound := lmBound(limit, unresolved+1, entry)
 					samples++
+					if info.LogMemory > limit/2 {
+						grown++
+					}
 					if info.LogMemory > peak {
 						peak, peakBound = info.LogMemory, bound
 					}
@@ -539,8 +637,17 @@ func TestLogMemory_LargeProposalsFollowerDown(t *testing.T) {
 	if acked != total {
 		t.Fatalf("acknowledged %d bytes, want %d", acked, uint64(total))
 	}
-	t.Logf("leader peak LogMemory %d bytes against bound %d (limit %d) over %d samples (%d samples above the limit after a change of leader)",
-		peak, peakBound, uint64(limit), samples, unsettled)
+	t.Logf("leader peak LogMemory %d bytes against bound %d (limit %d) over %d samples, %d of them past half the limit "+
+		"(%d samples above the limit after a change of leader, %d failed ShardInfo reads)",
+		peak, peakBound, uint64(limit), samples, grown, unsettled, infoErrs)
+	if samples < writes/2 {
+		t.Fatalf("only %d samples of the leader were checked over %d writes, want at least %d (%d unsettled, %d failed ShardInfo reads)",
+			samples, writes, writes/2, unsettled, infoErrs)
+	}
+	if grown == 0 {
+		t.Fatalf("no checked sample of the leader came after its log had grown past half the %d byte limit (peak %d over %d samples)",
+			uint64(limit), peak, samples)
+	}
 
 	heap := lmLiveHeap()
 	growth := int64(heap) - int64(baseline)
@@ -578,15 +685,23 @@ func TestLogMemory_LargeProposalsFollowerDown(t *testing.T) {
 
 // TestLogMemory_SnapshotsFailingThenRecovering fills a single replica while
 // every snapshot save fails, checks that it refuses proposals and stays under
-// its limit through three failed saves, and that a proposal is accepted
-// within two saves of the failure ending.
+// its limit through three failed saves, that it still refuses while the first
+// good save is held, and that a proposal is accepted once a save has returned
+// without error, within two saves of the failure ending.
 func TestLogMemory_SnapshotsFailingThenRecovering(t *testing.T) {
 	const (
 		shardID = 1
 		limit   = 4 << 20
 	)
 	c, _ := newLogMemoryCluster(t, []lmSpec{{hostLimit: limit, noSync: true}})
-	machine := newSnapshotControlSM(true, nil)
+	// The gate holds the first save that does not fail, so no save can
+	// complete between a count read and the proposal it is checked against.
+	gate := make(chan struct{})
+	var gateOnce sync.Once
+	openGate := func() { gateOnce.Do(func() { close(gate) }) }
+	// Cleanups run last-in first-out: the gate opens before the host closes.
+	t.Cleanup(openGate)
+	machine := newSnapshotControlSM(true, gate)
 	lmStartShard(t, c, 0, singleSM(machine), testShardConfig(shardID, 1))
 	c.waitForClusterLeader(shardID, lmGuard)
 	h := lmHost(c, 0)
@@ -662,31 +777,53 @@ func TestLogMemory_SnapshotsFailingThenRecovering(t *testing.T) {
 	before := machine.setFail(false)
 	guard := time.NewTimer(lmGuard)
 	defer guard.Stop()
-	for {
-		err := lmProposeWithin(h, shardID, cmd, lmGuard)
-		calls := machine.callCount() - before
-		if err == nil {
-			if calls > 2 {
-				t.Fatalf("a proposal was accepted only after %d SaveSnapshot calls once saves stopped failing, want at most 2", calls)
-			}
-			t.Logf("accepted after %d further SaveSnapshot calls", calls)
-			return
-		}
-		if !errors.Is(err, quicraft.ErrSystemBusy) {
-			t.Fatalf("proposal after saves recovered returned %v", err)
-		}
-		if calls >= 3 {
-			t.Fatalf("%d SaveSnapshot calls began after saves stopped failing and proposals are still refused (LogMemory %d)",
-				calls, lmLogMemory(c, 0, shardID))
-		}
+	for held := false; !held; {
 		select {
-		case <-machine.saves:
-		case <-time.After(10 * time.Millisecond):
+		case s := <-machine.saves:
+			held = !s.failed
 		case <-guard.C:
-			t.Fatalf("no proposal accepted within %v after saves stopped failing (%d calls, LogMemory %d)",
-				lmGuard, calls, lmLogMemory(c, 0, shardID))
+			t.Fatalf("no save began within %v after saves stopped failing (%d calls so far)", lmGuard, machine.callCount())
 		}
 	}
+	if err := lmPropose(h, shardID, cmd); !errors.Is(err, quicraft.ErrSystemBusy) {
+		t.Fatalf("while the first good save is held a proposal returned %v, want ErrSystemBusy (LogMemory %d)",
+			err, lmLogMemory(c, 0, shardID))
+	}
+	if _, saved := machine.counts(); saved != 0 {
+		t.Fatalf("%d saves returned without error while the gate was closed, want 0", saved)
+	}
+	openGate()
+
+	for {
+		calls, saved := machine.counts()
+		calls -= before
+		var err error
+		if saved > 0 {
+			err = lmProposeWithin(h, shardID, cmd, lmGuard)
+			if err == nil {
+				if calls > 2 {
+					t.Fatalf("a proposal was accepted only after %d SaveSnapshot calls once saves stopped failing, want at most 2", calls)
+				}
+				t.Logf("accepted after %d further SaveSnapshot calls, %d of them returned without error", calls, saved)
+				break
+			}
+			if !errors.Is(err, quicraft.ErrSystemBusy) {
+				t.Fatalf("proposal after saves recovered returned %v", err)
+			}
+		}
+		if calls >= 3 {
+			t.Fatalf("%d SaveSnapshot calls began after saves stopped failing, %d returned without error, and no proposal is accepted (last error %v, LogMemory %d)",
+				calls, saved, err, lmLogMemory(c, 0, shardID))
+		}
+		lmWaitTick(t, guard.C, fmt.Sprintf("no proposal accepted after saves stopped failing (%d calls, %d returned without error, last error %v, LogMemory %d)",
+			calls, saved, err, lmLogMemory(c, 0, shardID)))
+	}
+	waitForConditionDiag(t, lmGuard, "the host holds less than its limit after a completed save",
+		func() bool {
+			info, err := h.ShardInfo(shardID)
+			return err == nil && info.LogMemory < limit
+		},
+		func() string { return fmt.Sprintf("LogMemory=%d", lmLogMemory(c, 0, shardID)) })
 }
 
 // TestLogMemory_RestartAboveLimitRefusesUntilSnapshot restarts a replica
@@ -711,6 +848,10 @@ func TestLogMemory_RestartAboveLimitRefusesUntilSnapshot(t *testing.T) {
 		}
 	}
 	last := lmValue(writes - 1)
+	before, err := lmHost(c, 0).LogRange(shardID)
+	if err != nil {
+		t.Fatalf("LogRange before the restart: %v", err)
+	}
 	c.stopNode(0)
 
 	gate := make(chan struct{})
@@ -722,6 +863,33 @@ func TestLogMemory_RestartAboveLimitRefusesUntilSnapshot(t *testing.T) {
 	nodes[0].hostLimit = limit
 	machine := newSnapshotControlSM(false, gate)
 	h := lmReopen(t, c, nodes, 0, singleSM(machine), testShardConfig(shardID, 1))
+
+	// The replica has every entry back when its log store ends where it did
+	// before the restart. The applied value cannot show that here: applies
+	// wait while a save runs, so a save that began during the replay holds
+	// the rest of the replay with it.
+	var (
+		lastIndex uint64
+		stored    uint64
+		readErr   error
+	)
+	waitForConditionDiag(t, lmGuard,
+		fmt.Sprintf("the restarted replica's log reaches index %d and holds more than its %d byte limit", before.LastIndex, uint64(limit)),
+		func() bool {
+			lr, err := h.LogRange(shardID)
+			if err != nil {
+				readErr = err
+				return false
+			}
+			info, err := h.ShardInfo(shardID)
+			if err != nil {
+				readErr = err
+				return false
+			}
+			lastIndex, stored, readErr = lr.LastIndex, info.LogMemory, nil
+			return lastIndex >= before.LastIndex && stored > limit
+		},
+		func() string { return fmt.Sprintf("last index=%d LogMemory=%d error=%v", lastIndex, stored, readErr) })
 
 	enter := time.NewTimer(lmGuard)
 	select {
@@ -751,12 +919,16 @@ func TestLogMemory_RestartAboveLimitRefusesUntilSnapshot(t *testing.T) {
 		lmWaitTick(t, guard.C, fmt.Sprintf("restarted host neither refuses nor accepts (last error %v)", err))
 	}
 
+	if info := lmInfo(t, c, 0, shardID); info.LogMemory <= limit {
+		t.Fatalf("after the refusal, with the save held, the host holds %d log bytes, want more than its %d byte limit",
+			info.LogMemory, uint64(limit))
+	}
+
+	openGate()
 	waitForCondition(t, lmGuard, "the restarted replica replays the last value written before the restart", func() bool {
 		v, ok := machine.Get(lmKey)
 		return ok && v == last
 	})
-
-	openGate()
 	for {
 		err := lmProposeWithin(h, shardID, lmCmd(writes), lmGuard)
 		if err == nil {
@@ -776,8 +948,8 @@ func TestLogMemory_RestartAboveLimitRefusesUntilSnapshot(t *testing.T) {
 }
 
 // TestLogMemory_FullFollowerStillReplicates fills a follower that cannot free
-// its log and checks that it still takes every replicated entry and can lead,
-// while refusing proposals of its own.
+// its log and checks that it still applies every replicated write, in order
+// and without a snapshot, and can lead, while refusing proposals of its own.
 func TestLogMemory_FullFollowerStillReplicates(t *testing.T) {
 	const (
 		shardID = 1
@@ -789,15 +961,20 @@ func TestLogMemory_FullFollowerStillReplicates(t *testing.T) {
 	specs[full].hostLimit = limit
 	c, nodes := newLogMemoryCluster(t, specs)
 	trackers := make([]*smTracker, len(nodes))
+	recorder := &lmRecorderSM{kvStateMachine: newKVStateMachine()}
 	for i := range nodes {
 		create, tr := kvCreateFunc()
-		trackers[i] = tr
 		cfg := testShardConfig(shardID, uint64(i+1))
 		if i == full {
+			create = func(_, _ uint64) interface{} { return recorder }
+			tr = &smTracker{machines: map[smKey]*kvStateMachine{
+				{shardID, uint64(i + 1)}: recorder.kvStateMachine,
+			}}
 			// Neither snapshot trigger runs for this replica, so nothing
 			// frees its log.
 			cfg.SnapshotLogBytes = config.NoLimit
 		}
+		trackers[i] = tr
 		lmStartShard(t, c, i, create, cfg)
 	}
 	c.trackers = trackers
@@ -837,6 +1014,12 @@ func TestLogMemory_FullFollowerStillReplicates(t *testing.T) {
 			return fmt.Sprintf("replicated entries never arrived: follower applied through %d of %d (LogMemory %d)\n%s",
 				machine.LastApplied(), leaderApplied, lmLogMemory(c, full, shardID), shardStateDump(c, shardID))
 		})
+	if err := recorder.checkWrites(2 * writes); err != nil {
+		t.Fatalf("full follower node[%d] did not apply every write in order: %v", full, err)
+	}
+	if n := machine.Recoveries(); n != 0 {
+		t.Fatalf("full follower node[%d] recovered from a snapshot %d times, want 0: a snapshot skips entries", full, n)
+	}
 	t.Logf("full follower holds %d log bytes against a %d byte limit and applied through %d",
 		lmLogMemory(c, full, shardID), uint64(limit), machine.LastApplied())
 

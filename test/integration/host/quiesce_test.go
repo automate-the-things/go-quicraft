@@ -5,6 +5,7 @@ package host_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -199,26 +200,22 @@ func assertActiveCadence(t *testing.T, c *testCluster, ms []*quiesceMetrics, lea
 	}
 }
 
-// quiesceCadenceWindow is how long assertQuiesced watches the followers'
-// heartbeats once the leader has broadcast Quiesce. An active leader
+// quiesceCadenceWindow is how long each follower's heartbeats must stay
+// suppressed for assertQuiesced once the leader has broadcast Quiesce. An active leader
 // heartbeats each follower every heartbeat RTT (one tick), about
 // 3*testElectionRTT heartbeats per follower in the window; a quiesced leader
 // sends one liveness probe per follower per quiesceLivenessInterval, which is
 // longer than the window, so at most one per follower falls inside it.
 const quiesceCadenceWindow = 3 * quiesceElectionTimeout
 
-// quiesceEntrySettle is how long assertQuiesced waits, once Quiesce has
-// arrived, for the heartbeats of the entry tick to be counted. With
-// quiesceCadenceWindow it stays inside the first quiesceLivenessInterval.
-const quiesceEntrySettle = quiesceElectionTimeout
-
 // assertQuiesced waits until the shard has entered quiesce since snap and
 // then checks the heartbeat cadence is suppressed. Entry is observed as the
 // leader sending a Quiesce message to every live follower and every live
 // follower receiving one; suppression as every live follower receiving at
-// most one heartbeat over quiesceCadenceWindow. With Quiesce off,
-// or its configuration not reaching the raft layer, no Quiesce message is
-// ever sent and the wait fails.
+// most one heartbeat over a full quiesceCadenceWindow, within
+// quiesceLivenessInterval of entry. With Quiesce off, or its configuration
+// not reaching the raft layer, no Quiesce message is ever sent and the first
+// wait fails.
 func assertQuiesced(t *testing.T, c *testCluster, ms []*quiesceMetrics, snap quiesceCounts, leaderIdx int, phase string) {
 	t.Helper()
 	live := c.liveNodeIndexes()
@@ -248,20 +245,51 @@ func assertQuiesced(t *testing.T, c *testCluster, ms []*quiesceMetrics, snap qui
 	)
 	// On its entry tick the leader sends its normal heartbeat round, Quiesce,
 	// and one more heartbeat round. Heartbeats travel on their own stream, so
-	// Quiesce can be counted before both. Let them land before counting.
-	time.Sleep(quiesceEntrySettle)
-	before := quiesceMetricsSnapshot(ms)
-	time.Sleep(quiesceCadenceWindow)
-	after := quiesceMetricsSnapshot(ms)
+	// Quiesce can be counted before both, and nothing marks their arrival.
+	// Each follower's window therefore starts again whenever a second
+	// heartbeat lands in it. One is allowed: a liveness probe may fall in it.
+	type cadence struct {
+		start time.Time
+		count uint64
+	}
+	windows := make(map[int]cadence, followers)
+	restart := func(i int) {
+		// The count is read first, so no heartbeat after start is missed.
+		count := ms[i].heartbeatsReceived.Load()
+		windows[i] = cadence{start: time.Now(), count: count}
+	}
 	for _, i := range live {
-		if i == leaderIdx {
-			continue
-		}
-		if got := after.heartbeatsReceived[i] - before.heartbeatsReceived[i]; got > 1 {
-			t.Fatalf("%s: follower host[%d] received %d heartbeats from the quiesced leader in %v, want at most 1 (one liveness probe)",
-				phase, i, got, quiesceCadenceWindow)
+		if i != leaderIdx {
+			restart(i)
 		}
 	}
+	waitForConditionDiag(t, quiesceLivenessInterval,
+		fmt.Sprintf("%s: heartbeat cadence suppressed: every live follower receives at most 1 heartbeat from the quiesced leader over %v",
+			phase, quiesceCadenceWindow),
+		func() bool {
+			quiet := true
+			for i, w := range windows {
+				age := time.Since(w.start)
+				if ms[i].heartbeatsReceived.Load()-w.count > 1 {
+					restart(i)
+					quiet = false
+				} else if age < quiesceCadenceWindow {
+					quiet = false
+				}
+			}
+			return quiet
+		},
+		func() string {
+			var b strings.Builder
+			for _, i := range live {
+				if w, ok := windows[i]; ok {
+					fmt.Fprintf(&b, "follower host[%d]: %d heartbeats in its current window of %v\n",
+						i, ms[i].heartbeatsReceived.Load()-w.count, time.Since(w.start))
+				}
+			}
+			return b.String() + shardStateDump(c, quiesceShard)
+		},
+	)
 	t.Logf("%s: quiesce entered; heartbeat cadence suppressed over %v", phase, quiesceCadenceWindow)
 }
 

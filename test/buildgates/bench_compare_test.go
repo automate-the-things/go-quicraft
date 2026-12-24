@@ -32,13 +32,16 @@ test)
 esac
 `
 
-// benchFailingListGit is git with a failing `ls-files`; %REAL% is the real one.
+// benchFailingListGit is git with a failing `status`; %REAL% is the real one.
 const benchFailingListGit = `#!/bin/sh
 for a in "$@"; do
-	[ "$a" != ls-files ] || exit 128
+	[ "$a" != status ] || exit 128
 done
 exec '%REAL%' "$@"
 `
+
+// benchDirty is what the script records for a tree that is not its commit.
+const benchDirty = "dirty (uncommitted or untracked changes)"
 
 // envWithoutGit is the process environment without any GIT_* variable, plus
 // the settings every fixture git runs with.
@@ -49,9 +52,10 @@ func envWithoutGit() []string {
 	return gitFixtureEnv(append(env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1"))
 }
 
-// TestBenchCompare_UntrackedGoFileIsDirty: `go test -c` compiles untracked
-// source, so a baseline recorded with one present is not the commit it names.
-func TestBenchCompare_UntrackedGoFileIsDirty(t *testing.T) {
+// TestBenchCompare_UntrackedFileIsDirty: `go test -c` compiles untracked source
+// and embeds or reads other files, so a baseline recorded with one present is
+// not the commit it names.
+func TestBenchCompare_UntrackedFileIsDirty(t *testing.T) {
 	requireTools(t, "bash", "git")
 	realGit, err := exec.LookPath("git")
 	if err != nil {
@@ -63,11 +67,11 @@ func TestBenchCompare_UntrackedGoFileIsDirty(t *testing.T) {
 		want        string
 	}{
 		{name: "no untracked file", want: "clean"},
-		{name: "untracked Go file", file: "pkg/new_test.go", want: "dirty (untracked Go files)"},
-		{name: "untracked assembly file", file: "pkg/new_amd64.s", want: "dirty (untracked Go files)"},
-		{name: "untracked text file", file: "pkg/notes.txt", want: "clean"},
+		{name: "untracked Go file", file: "pkg/new_test.go", want: benchDirty},
+		{name: "untracked assembly file", file: "pkg/new_amd64.s", want: benchDirty},
+		{name: "untracked text file", file: "pkg/notes.txt", want: benchDirty},
 		{name: "ignored Go file", file: "pkg/skipped.go", want: "clean"},
-		{name: "failed listing", failListing: true, want: "dirty (untracked Go files)"},
+		{name: "failed listing", failListing: true, want: benchDirty},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, bin := t.TempDir(), t.TempDir()
