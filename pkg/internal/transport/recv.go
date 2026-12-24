@@ -665,9 +665,10 @@ func LogSampled(stamp *atomic.Int64, interval time.Duration) bool {
 // silent stream teardown and re-dial churn. Ordinary end-of-stream and I/O
 // errors are not violations and are skipped.
 //
-// The frame is discarded before its batch is parsed, so neither the shard nor
-// the target replica is known; the counter is attributed to shard 0, target 0.
-// The counter is incremented before the log rate limit so it reflects every
+// The violation belongs to a whole frame, not to one message: most are found
+// before the batch is decoded, and a decoded batch can name several shards
+// and targets. The counter is therefore attributed to shard 0, target 0. The
+// counter is incremented before the log rate limit so it reflects every
 // violation rather than the sampled subset the warning shows.
 func (t *QUICTransport) recordProtocolViolation(msg string, conn *quic.Conn, err error) {
 	if err == nil || !isProtocolViolation(err) {
@@ -1142,7 +1143,7 @@ func (t *QUICTransport) handleMessageFrame(inboundConn *quic.Conn, stream io.Rea
 		}
 	}
 
-	// Validate deployment ID FIRST, before any connection-state mutation, so
+	// Validate the deployment ID before any connection-state mutation, so
 	// a foreign-deployment (or replayed) batch cannot perturb our epoch
 	// tracking / evict a live outbound. mTLS already authenticated the peer;
 	// this adds deployment isolation as a precondition for trusting the batch.

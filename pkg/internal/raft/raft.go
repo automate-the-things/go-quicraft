@@ -360,10 +360,10 @@ type raft struct {
 	// (drainFreeOrderMessages). Reset when msgs is handed out whole.
 	orderedHeld int
 
-	// Read index state. readIndexCtx is pre-incremented before use so
-	// the first ReadIndex ctx is 1, reserving ctx=0 for regular heartbeats
-	// (broadcastHeartbeat). This prevents regular heartbeat responses from
-	// falsely satisfying ReadIndex quorum checks.
+	// Read index state. readIndexCtx is pre-incremented before use so the
+	// first ReadIndex ctx is 1: ctx=0 marks a heartbeat sent with no read
+	// pending (broadcastHeartbeat), so a response to one never counts
+	// toward a read's quorum.
 	readStates       []proto.ReadyToRead
 	pendingReadIndex []readIndexStatus
 	readIndexCtx     uint64
@@ -4108,8 +4108,9 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 	// pending ReadIndex requests with ctx <= the response ctx. This is safe
 	// because ctx is monotonically increasing within a term: a heartbeat
 	// response confirming leadership at ctx X also confirms leadership at
-	// all earlier ctx values. Regular heartbeats use ctx=0 and ReadIndex
-	// entries have ctx >= 1, so <= 0 never matches any ReadIndex entry.
+	// all earlier ctx values. A heartbeat sent with no read pending carries
+	// ctx=0 and ReadIndex entries have ctx >= 1, so <= 0 never matches any
+	// ReadIndex entry.
 	//
 	// That reasoning holds only for a context this leader ISSUED. r.readIndexCtx
 	// is the highest one ever assigned in this tenure — becomeLeader zeroes it,
@@ -5131,9 +5132,9 @@ func (r *raft) handleLeaderReadIndex(msg proto.Message) error {
 		return ErrReadIndexOverloaded
 	}
 
-	// Pre-increment so the first ReadIndex ctx is 1, reserving
-	// ctx=0 for regular heartbeats (broadcastHeartbeat). This prevents
-	// regular heartbeat responses from falsely satisfying ReadIndex quorum.
+	// Pre-increment so the first ReadIndex ctx is 1: ctx=0 marks a
+	// heartbeat sent with no read pending (broadcastHeartbeat), so a
+	// response to one never counts toward a read's quorum.
 	r.readIndexCtx++
 	if r.readIndexCtx == 0 {
 		r.readIndexCtx = 1
@@ -6070,8 +6071,8 @@ func (r *raft) rebuildReplicaToBit() error {
 		r.pendingReadIndex[i].ackCount = selfAcks
 	}
 	// Arm a fresh confirmation heartbeat round: responses to the previous
-	// round may have all arrived already (and were just discarded), and
-	// regular heartbeats carry ctx=0 which never confirms ReadIndex.
+	// round may have all arrived already (and were just discarded), and the
+	// next periodic heartbeat may be a whole heartbeat interval away.
 	if len(r.pendingReadIndex) > 0 {
 		r.readIndexBroadcastPending = true
 	}

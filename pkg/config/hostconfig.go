@@ -178,10 +178,11 @@ type EventListener struct {
 	// OnLeaderReady fires when the shard's leader for info.Term, as this
 	// replica knows it, has committed an entry of that term — the condition
 	// Raft requires before a leader may serve ReadIndex (§6.4 of the Raft
-	// thesis). From then until the next OnLeaderUpdated for the shard, a
-	// ReadIndex issued on this replica is not refused with
-	// ErrReadIndexNotReady: on the leader it is served, and on a follower or
-	// observer it is forwarded to a leader that will serve it.
+	// thesis). From then until the next OnLeaderUpdated for the shard, that
+	// condition no longer refuses a ReadIndex issued on this replica. The
+	// leader can still refuse one for another reason, such as a leadership
+	// transfer or too many pending reads; a follower or observer reports every
+	// such refusal as ErrReadIndexNotReady, and the read can be retried.
 	//
 	// It is delivered after the OnLeaderUpdated carrying the same LeaderID and
 	// Term, with no other OnLeaderUpdated for the shard in between, and at most
