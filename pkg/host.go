@@ -5446,8 +5446,11 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 			return barrierErr
 		}
 		if shardBarrier != nil && shardBarrier.IsSealed() {
-			h.logger.Error("refusing to start shard: its at-rest barrier is sealed",
-				"shard_id", cfg.ShardID)
+			logger, shardID := h.logger, cfg.ShardID
+			supervise.LogContained(func() {
+				logger.Error("refusing to start shard: its at-rest barrier is sealed",
+					"shard_id", shardID)
+			})
 			return ErrBarrierSealed
 		}
 		if err := h.verifyShardLogDBBarrier(cfg.ShardID, shardBarrier); err != nil {
@@ -5947,8 +5950,11 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	defer func() {
 		if !smPublished {
 			if cerr := stateMachine.Close(); cerr != nil {
-				h.logger.Warn("state machine close failed during StartShard rollback",
-					"shard_id", cfg.ShardID, "error", cerr)
+				logger, shardID := h.logger, cfg.ShardID
+				supervise.LogContained(func() {
+					logger.Warn("state machine close failed during StartShard rollback",
+						"shard_id", shardID, "error", cerr)
+				})
 			}
 		}
 	}()
@@ -6145,10 +6151,13 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 			recoverReader, readerErr := engine.DecompressingSnapshotReader(f, ss.Compression)
 			if readerErr != nil {
 				if closeErr := f.Close(); closeErr != nil {
-					h.logger.Debug("snapshot file close failed after reader build error",
-						"shard_id", cfg.ShardID,
-						"replica_id", cfg.ReplicaID,
-						"error", closeErr)
+					logger, shardID, replicaID := h.logger, cfg.ShardID, cfg.ReplicaID
+					supervise.LogContained(func() {
+						logger.Debug("snapshot file close failed after reader build error",
+							"shard_id", shardID,
+							"replica_id", replicaID,
+							"error", closeErr)
+					})
 				}
 				return &HostInitError{Field: "snapshot_compression", Err: readerErr}
 			}
@@ -6429,15 +6438,21 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 			// usable — so the state machine's Close error is logged rather
 			// than returned in its place.
 			if cerr := h.teardownShard(ns, cfg.ShardID, ErrClosed); cerr != nil {
-				h.logger.Warn("state machine close failed while aborting shard start",
-					"shard_id", cfg.ShardID, "error", cerr)
+				logger, shardID := h.logger, cfg.ShardID
+				supervise.LogContained(func() {
+					logger.Warn("state machine close failed while aborting shard start",
+						"shard_id", shardID, "error", cerr)
+				})
 			}
 			h.closingShards.CompareAndDelete(cfg.ShardID, ns)
 		} else {
 			h.engine.UnloadNode(cfg.ShardID)
 		}
-		h.logger.Warn("shard start aborted: host is closing or the shard was stopped",
-			"shard_id", cfg.ShardID, "replica_id", cfg.ReplicaID)
+		logger, shardID, replicaID := h.logger, cfg.ShardID, cfg.ReplicaID
+		supervise.LogContained(func() {
+			logger.Warn("shard start aborted: host is closing or the shard was stopped",
+				"shard_id", shardID, "replica_id", replicaID)
+		})
 		return ErrClosed
 	}
 
@@ -6458,8 +6473,11 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// shard: the check above saw stopped false, so its UnloadNode runs after
 	// LoadNode and there is nothing to undo.
 	if !h.registerStartedShard(ns, cfg.ShardID, effectiveNodes) {
-		h.logger.Warn("shard start aborted: host is closing or the shard was stopped",
-			"shard_id", cfg.ShardID, "replica_id", cfg.ReplicaID)
+		logger, shardID, replicaID := h.logger, cfg.ShardID, cfg.ReplicaID
+		supervise.LogContained(func() {
+			logger.Warn("shard start aborted: host is closing or the shard was stopped",
+				"shard_id", shardID, "replica_id", replicaID)
+		})
 		return ErrClosed
 	}
 
@@ -6475,13 +6493,19 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 		})
 	}
 
-	h.logger.Info("shard started",
-		"shard_id", cfg.ShardID,
-		"replica_id", cfg.ReplicaID,
-		"sm_type", proto.StateMachineTypeName(ns.smType),
-		"members", len(members),
-		"join", join,
-	)
+	// The embedder's logger is user code: a handler that panics or blocks on
+	// this line must not unwind or hold a start whose shard already runs.
+	logger, shardID, replicaID := h.logger, cfg.ShardID, cfg.ReplicaID
+	smType, memberCount, joined := proto.StateMachineTypeName(ns.smType), len(members), join
+	supervise.LogContained(func() {
+		logger.Info("shard started",
+			"shard_id", shardID,
+			"replica_id", replicaID,
+			"sm_type", smType,
+			"members", memberCount,
+			"join", joined,
+		)
+	})
 
 	return nil
 }
@@ -6782,8 +6806,12 @@ func (h *Host) teardownShard(ns *nodeState, shardID uint64, pendingErr error) er
 	if ns.rsm != nil {
 		if err := ns.rsm.Close(); err != nil {
 			smCloseErr = err
-			h.logger.Warn("state machine close failed during shard teardown",
-				"shard_id", shardID, "error", err)
+			// Contained: a panic here would skip the unregistration below.
+			logger := h.logger
+			supervise.LogContained(func() {
+				logger.Warn("state machine close failed during shard teardown",
+					"shard_id", shardID, "error", err)
+			})
 		}
 		// Do NOT nil ns.rsm: a concurrent reader (SyncRead/StaleRead/etc.)
 		// may still hold this nodeState and read the field. The node is
@@ -14630,9 +14658,12 @@ func (h *Host) recoverEntryRange(shardID, replicaID, snapIndex uint64) (uint64, 
 		if !errors.Is(err, logdb.ErrLogGapDetected) || snapIndex == 0 {
 			return 0, 0, err
 		}
-		h.logger.Warn("log entry index holed below a recorded snapshot; removing the "+
-			"subsumed prefix to repair recovery",
-			"shard_id", shardID, "replica_id", replicaID, "snapshot_index", snapIndex)
+		logger := h.logger
+		supervise.LogContained(func() {
+			logger.Warn("log entry index holed below a recorded snapshot; removing the "+
+				"subsumed prefix to repair recovery",
+				"shard_id", shardID, "replica_id", replicaID, "snapshot_index", snapIndex)
+		})
 		if rmErr := h.logdb.RemoveEntriesTo(shardID, replicaID, snapIndex); rmErr != nil {
 			// Report why the REPAIR failed, not the gap that prompted it.
 			// Returning the stale ErrLogGapDetected here would present a storage
@@ -14645,9 +14676,12 @@ func (h *Host) recoverEntryRange(shardID, replicaID, snapIndex uint64) (uint64, 
 		if err != nil {
 			return 0, 0, err
 		}
-		h.logger.Info("log entry index repaired",
-			"shard_id", shardID, "replica_id", replicaID,
-			"first_index", firstIndex, "entry_count", entryCount)
+		repairedFirst, repairedCount := firstIndex, entryCount
+		supervise.LogContained(func() {
+			logger.Info("log entry index repaired",
+				"shard_id", shardID, "replica_id", replicaID,
+				"first_index", repairedFirst, "entry_count", repairedCount)
+		})
 	}
 
 	// Refuse a compaction floor above the recorded snapshot.
@@ -14740,8 +14774,9 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	}
 	if err != nil {
 		// "No snapshot" is the answer, whatever metadata came with it: a
-		// stale index would make the entry-range recovery below delete
-		// entries no snapshot covers.
+		// stale index or term would make the steps below delete entries no
+		// snapshot covers, or raise the stored term to that of a snapshot
+		// that does not exist.
 		ss = logdb.Snapshot{}
 	}
 	var snapIndex uint64
@@ -14891,7 +14926,8 @@ func (h *Host) recoverHardState(lr *logdb.LogReader, shardID, replicaID uint64, 
 // 1.0.0-rc.2) would otherwise elect, and write entries, at terms below its
 // snapshot's. The write goes through importStoreSnapshotTerm: it raises the
 // term and clears the vote, keeping commit and vote window. A failed write
-// fails the start.
+// fails the start. The warning is contained: the logger is user code and must
+// not be able to fail or stall the start.
 func (h *Host) recoverStartTermFloor(lr *logdb.LogReader, shardID, replicaID, storedTerm, snapTerm uint64) error {
 	if err := h.importStoreSnapshotTerm(shardID, replicaID, snapTerm); err != nil {
 		return err
@@ -14900,14 +14936,18 @@ func (h *Host) recoverStartTermFloor(lr *logdb.LogReader, shardID, replicaID, st
 	if err != nil {
 		return err
 	}
-	h.logger.Warn("stored term below the recorded snapshot's term; raising it",
-		"shard_id", shardID, "replica_id", replicaID,
-		"old_term", storedTerm, "new_term", raised.Term)
 	lr.SetState(proto.State{
 		Term:       raised.Term,
 		Vote:       raised.Vote,
 		Commit:     raised.Commit,
 		VoteWindow: raised.VoteWindow,
+	})
+	logger := h.logger
+	newTerm := raised.Term
+	supervise.LogContained(func() {
+		logger.Warn("stored term below the recorded snapshot's term; raising it",
+			"shard_id", shardID, "replica_id", replicaID,
+			"old_term", storedTerm, "new_term", newTerm)
 	})
 	return nil
 }
