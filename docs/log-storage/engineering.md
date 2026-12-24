@@ -815,6 +815,8 @@ file of another length is refused when the shard starts.
   a destination holding anything else is refused
   (`Op` `"dest-not-empty"`, wrapping `fs.ErrExist`). The caller verifies the result and swaps the
   directories; a partial run never changes the source's Raft-visible content.
+  It does leave a partial destination, which a retry refuses as not empty, so
+  the caller deletes it before trying again.
 - **Closing the destination is part of the migration.** Its error is reported
   (`Op` `"close-dest"`), because `DB.Close` completes every active segment and a
   swallowed error would report success for an unfinished WAL. The source's close
