@@ -204,10 +204,13 @@ func pollUntil(budget time.Duration, cond func() bool) bool {
 
 // catchUpCycle runs one restart cycle and reports whether it counts, with the
 // reason. A leader that loses its term ends the cycle at the next poll, with
-// the victim restarted if it was down. It counts only when one leader in one term held from before the
-// stop to the end of the catch-up, the leader was more than maxLag entries
-// past the stopped replica at the restart, and the replica then reached the
-// leader's applied index of the moment of restart. A replica that does not
+// the victim restarted if it was down. It counts only when one leader in one
+// term held from before the stop to the end of the catch-up, the leader was
+// more than maxLag entries past the stopped replica at the restart, the
+// replica then reached the leader's applied index of the moment of restart,
+// and the replica is in that same term once it has caught up: a replica that
+// took its entries from a later leader carries that leader's higher term,
+// while the old leader may not have heard of it yet. A replica that does not
 // catch up under a leader that held fails the test.
 func catchUpCycle(t *testing.T, c *testCluster, shardID uint64, p catchUpParams, recorder *opRecorder) (bool, string) {
 	t.Helper()
@@ -325,8 +328,46 @@ func catchUpCycle(t *testing.T, c *testCluster, shardID uint64, p catchUpParams,
 			"with leader node[%d] holding term %d (%d ops)",
 			victim, last.applied, target, p.catchUpBudget, leaderIdx, leader.term, recorder.completed())
 	}
+	// A new view of the victim, taken before the leader's: ShardInfo reads the
+	// term before the applied index, so the view of the poll can pair an old
+	// term with the index a later leader sent.
+	vv, vok := viewOf(c, victim, shardID)
+	lv, _ := held()
+	if !vok || !sameLeadership(lv, vv, leader.term) {
+		return false, fmt.Sprintf("node[%d] caught up in term %d, not under leader node[%d] term %d",
+			victim, vv.term, leaderIdx, leader.term)
+	}
 	return true, fmt.Sprintf("node[%d] reached index %d (backlog %d) in %v under leader node[%d] term %d",
 		victim, target, target-base, took.Round(time.Millisecond), leaderIdx, leader.term)
+}
+
+// sameLeadership reports whether the leader still leads term and the victim
+// is in that same term.
+func sameLeadership(leader, victim replicaView, term uint64) bool {
+	return leader.isLeader && leader.term == term && victim.term == term
+}
+
+// TestCatchUpCycle_SameLeadership checks the term check of catchUpCycle
+// without a cluster.
+func TestCatchUpCycle_SameLeadership(t *testing.T) {
+	tests := []struct {
+		name   string
+		leader replicaView
+		victim replicaView
+		want   bool
+	}{
+		{"leader and victim in term 3", replicaView{term: 3, isLeader: true}, replicaView{term: 3}, true},
+		{"leader claims term 3, victim in term 4", replicaView{term: 3, isLeader: true}, replicaView{term: 4}, false},
+		{"leader in term 4", replicaView{term: 4, isLeader: true}, replicaView{term: 4}, false},
+		{"leader stepped down", replicaView{term: 3}, replicaView{term: 3}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sameLeadership(tt.leader, tt.victim, 3); got != tt.want {
+				t.Fatalf("sameLeadership(%+v, %+v, 3) = %v, want %v", tt.leader, tt.victim, got, tt.want)
+			}
+		})
+	}
 }
 
 // peerState returns the replication state ("probe", "replicate" or
