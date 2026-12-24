@@ -12,16 +12,19 @@
 
 - `ExecuteOnLeader`: a leader paused while its handler runs withholds the
   answer, reply or handler failure, as a deposed leader does (#1202). A caller
-  on another replica gets the next leader's answer; a caller on the paused
-  replica itself waits until `ResumeShard` or the end of its `ctx`.
+  on another replica gets the next leader's answer. A caller on the paused
+  replica itself gets the next leader's answer when this replica learned of
+  that leader before the pause took hold; otherwise it waits until
+  `ResumeShard` or the end of its `ctx`.
 - `ExecuteOnLeader`: a handler that ends its goroutine with `runtime.Goexit` is
   reported as a `*LeaderHandlerError` to a local or a remote caller, which
   used to wait for an answer that never came (#1202). So is a handler error
   whose `Error` method panics, such as a typed nil error, which used to take
   the process down.
 - `ExecuteOnLeader`: a leader whose Raft leads the request's term while its
-  host's leadership view still trails waits for the view instead of refusing
-  as not leading, and a remote caller whose handler ended because the
+  host's leadership view still trails, at an earlier term or at that term
+  naming no leader yet, waits for the view instead of refusing as not
+  leading, and a remote caller whose handler ended because the
   leader's host closed retries on the next leader instead of getting a
   `*LeaderHandlerError` (#1202).
 - `PauseShard` and `Close` hand leadership over when the replica's Raft leads

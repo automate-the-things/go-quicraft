@@ -2075,9 +2075,58 @@ func TestExecuteOnLeader_RaftLeadsAheadOfTheViewIsAwaited(t *testing.T) {
 	c.wantRuns(map[uint64][]uint64{5: {1}})
 }
 
-// TestServeLeaderExec_HostCloseDuringTheHandlerIsDeposed: a handler that ends
-// because its leader's host is closing answers a remote caller as deposed,
-// not as a handler failure, so the caller retries on the next leader.
+// TestExecuteOnLeader_RaftLeadsWhileTheViewNamesNoLeaderIsAwaited: a transfer
+// target that campaigns at once publishes "no leader, new term" before "this
+// replica, new term". A request for that term arriving between the two is
+// waited for while Raft leads the term, and refused when it does not.
+func TestExecuteOnLeader_RaftLeadsWhileTheViewNamesNoLeaderIsAwaited(t *testing.T) {
+	t.Run("RaftLeads", func(t *testing.T) {
+		c := newExecCluster(t)
+		c.serve(nil)
+		c.view(1, 2, 4)
+		c.raft(1, 1, 5)
+		c.hosts[1].updateNodeLeader(execShard, 0, 5)
+		c.elect(1, 5, 2)
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		res := c.execute(ctx, 2, "req")
+		c.deliver(c.expect(proto.LeaderExec, 2, 1, 5))
+		time.Sleep(50 * time.Millisecond)
+		c.quiet()
+		c.wantRuns(map[uint64][]uint64{})
+
+		c.elect(1, 5, 1)
+		c.deliver(c.expect(proto.LeaderExecResp, 1, 2, 5))
+		wantReply(t, c.result(res), "1@5:req")
+		c.wantRuns(map[uint64][]uint64{5: {1}})
+	})
+	t.Run("RaftDoesNotLead", func(t *testing.T) {
+		c := newExecCluster(t)
+		c.serve(nil)
+		c.view(1, 2, 4)
+		c.raft(1, 3, 5)
+		c.hosts[1].updateNodeLeader(execShard, 0, 5)
+		c.elect(1, 5, 2)
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		res := c.execute(ctx, 2, "req")
+		c.deliver(c.expect(proto.LeaderExec, 2, 1, 5))
+		refusal := c.expect(proto.LeaderExecResp, 1, 2, 5)
+		if !refusal.Reject || refusal.LogIndex != leaderExecNotLeader {
+			t.Fatalf("replica whose Raft does not lead answered Reject %v status %d, want status %d",
+				refusal.Reject, refusal.LogIndex, leaderExecNotLeader)
+		}
+		c.deliver(refusal)
+		cancel()
+		if r := c.result(res); r.err == nil {
+			t.Fatalf("ExecuteOnLeader = %q, want an error", r.reply)
+		}
+		c.wantRuns(map[uint64][]uint64{})
+	})
+}
+
 // TestExecuteOnLeader_BusyRefusalAfterAnExecution: a refusal says only that
 // the leader giving it ran nothing. The handler ran under term 5, the leader
 // of term 6 refuses as busy, and the caller gets ErrBusy with the execution
