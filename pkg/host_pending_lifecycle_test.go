@@ -208,8 +208,8 @@ func TestSweepPendingReads_KeptBatchKeyEndsDeadlineLessAlias(t *testing.T) {
 	for i, rs := range []*RequestState{aliasRS, soonRS} {
 		select {
 		case result := <-rs.ResultC():
-			if result.Err == nil {
-				t.Errorf("alias %d: want the batch's failure, got success", i)
+			if !errors.Is(result.Err, ErrReadIndexNotReady) {
+				t.Errorf("alias %d: err = %v, want the batch's failure ErrReadIndexNotReady", i, result.Err)
 			}
 		default:
 			t.Fatalf("alias %d was not failed through the kept batch key", i)
@@ -377,6 +377,155 @@ func TestOnReadIndexBatched_BatchKeyAlreadyRemovedPromotesAlias(t *testing.T) {
 		}
 		rs.Release()
 	}
+	ns.pendingReadsMu.Lock()
+	remaining := len(ns.pendingReads)
+	ns.pendingReadsMu.Unlock()
+	if remaining != 0 {
+		t.Errorf("pendingReads has %d entries, want 0", remaining)
+	}
+	if got := h.pendingOps.Load(); got != 0 {
+		t.Errorf("pendingOps = %d, want 0", got)
+	}
+}
+
+
+// registerTestRead registers a pending read for key on ns, as the read path
+// does: one reference and one pending operation per read.
+func registerTestRead(h *Host, ns *nodeState, pool *sync.Pool, key uint64, deadline time.Time) *RequestState {
+	rs := newRequestState(pool, key, deadline, true)
+	rs.acquireRef()
+	h.addPendingOp()
+	ns.pendingReadsMu.Lock()
+	ns.pendingReads[key] = &pendingRead{rs: rs}
+	ns.pendingReadsMu.Unlock()
+	return rs
+}
+
+// assertAliasWaitsForBatch attaches alias to the absent batchKey and checks
+// that the alias keeps waiting, that the batch's confirmation completes it,
+// and that its reference and pending operation are released once.
+func assertAliasWaitsForBatch(t *testing.T, h *Host, ns *nodeState, batchKey, aliasKey uint64, aliasRS *RequestState) {
+	t.Helper()
+	cb := &hostEngineCallback{h: h}
+	cb.OnReadIndexBatched(1, batchKey, []uint64{aliasKey})
+	select {
+	case result := <-aliasRS.ResultC():
+		t.Fatalf("alias ended before the batch was answered: %v", result.Err)
+	default:
+	}
+	ns.pendingReadsMu.Lock()
+	_, underBatch := ns.pendingReads[batchKey]
+	ns.pendingReadsMu.Unlock()
+	if !underBatch {
+		t.Fatal("no entry under the batch key: the confirmation could reach no alias")
+	}
+	cb.OnReadyToRead(1, []proto.ReadyToRead{{Key: batchKey, Index: 4}})
+	select {
+	case result := <-aliasRS.ResultC():
+		if result.Err != nil || result.Value != 4 {
+			t.Errorf("alias: result = %+v, want read index 4", result)
+		}
+	default:
+		t.Fatal("alias was not completed by the batch's confirmation")
+	}
+	aliasRS.Release()
+	ns.pendingReadsMu.Lock()
+	remaining := len(ns.pendingReads)
+	ns.pendingReadsMu.Unlock()
+	if remaining != 0 {
+		t.Errorf("pendingReads has %d entries, want 0", remaining)
+	}
+	if got := h.pendingOps.Load(); got != 0 {
+		t.Errorf("pendingOps = %d, want 0", got)
+	}
+}
+
+// TestOnReadIndexBatched_BatchKeySweptEarlierPromotesAlias: a batch key an
+// earlier sweep than the latest removed still has its confirmation coming
+// (the key is submitted to raft after the aliases attach), so a later read
+// of the batch waits for it instead of ending with ErrTimeout.
+func TestOnReadIndexBatched_BatchKeySweptEarlierPromotesAlias(t *testing.T) {
+	h := newTestHost(t)
+	addTestNodeState(h, 1, 1)
+	ns := testLoadNode(h, 1)
+	ns.lastApplied.Store(10)
+	pool := NewRequestStatePool()
+
+	now := time.Now()
+	aRS := registerTestRead(h, ns, pool, 400, now.Add(-time.Second))
+	bRS := registerTestRead(h, ns, pool, 401, now.Add(time.Hour))
+	h.sweepPendingReads(ns, now)
+	h.sweepPendingReads(ns, now)
+	if _, err := aRS.Result(); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("batch key read: err = %v, want ErrTimeout", err)
+	}
+	aRS.Release()
+	assertAliasWaitsForBatch(t, h, ns, 400, 401, bRS)
+}
+
+// TestOnReadIndexBatched_BatchKeyFailedByLeaderChangePromotesAlias: a batch
+// key a leader change failed while it was still queued is submitted to raft
+// after the aliases attach, so a later read of the batch waits for that
+// submission's confirmation instead of ending with ErrTimeout.
+func TestOnReadIndexBatched_BatchKeyFailedByLeaderChangePromotesAlias(t *testing.T) {
+	h := newTestHost(t)
+	addTestNodeState(h, 1, 1)
+	ns := testLoadNode(h, 1)
+	ns.lastApplied.Store(10)
+	pool := NewRequestStatePool()
+
+	aRS := registerTestRead(h, ns, pool, 410, time.Now().Add(time.Hour))
+	h.failLeaderChangeRequests(ns, &NotLeaderError{ShardID: 1, LeaderID: 2})
+	var nle *NotLeaderError
+	if _, err := aRS.Result(); !errors.As(err, &nle) {
+		t.Fatalf("batch key read: err = %v, want NotLeaderError", err)
+	}
+	aRS.Release()
+	cRS := registerTestRead(h, ns, pool, 411, time.Now().Add(time.Hour))
+	assertAliasWaitsForBatch(t, h, ns, 410, 411, cRS)
+}
+
+
+// TestOnReadIndexBatched_PromotedExpiredReadEndsAtSweep: a promoted read whose
+// deadline has passed ends at the next sweep while a later read attached to
+// it still waits for the batch's confirmation; each reference and pending
+// operation is released once.
+func TestOnReadIndexBatched_PromotedExpiredReadEndsAtSweep(t *testing.T) {
+	h := newTestHost(t)
+	addTestNodeState(h, 1, 1)
+	ns := testLoadNode(h, 1)
+	ns.lastApplied.Store(10)
+	pool := NewRequestStatePool()
+
+	now := time.Now()
+	aRS := registerTestRead(h, ns, pool, 420, now.Add(-time.Second))
+	h.sweepPendingReads(ns, now)
+	aRS.Release()
+	bRS := registerTestRead(h, ns, pool, 421, now.Add(time.Second))
+	cRS := registerTestRead(h, ns, pool, 422, now.Add(time.Hour))
+	cb := &hostEngineCallback{h: h}
+	cb.OnReadIndexBatched(1, 420, []uint64{421, 422})
+
+	h.sweepPendingReads(ns, now.Add(2*time.Second))
+	if _, err := bRS.Result(); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("promoted read past its deadline: err = %v, want ErrTimeout", err)
+	}
+	bRS.Release()
+	select {
+	case result := <-cRS.ResultC():
+		t.Fatalf("later read ended with the promoted one: %v", result.Err)
+	default:
+	}
+	cb.OnReadyToRead(1, []proto.ReadyToRead{{Key: 420, Index: 4}})
+	select {
+	case result := <-cRS.ResultC():
+		if result.Err != nil || result.Value != 4 {
+			t.Errorf("later read: result = %+v, want read index 4", result)
+		}
+	default:
+		t.Fatal("later read was not completed by the batch's confirmation")
+	}
+	cRS.Release()
 	ns.pendingReadsMu.Lock()
 	remaining := len(ns.pendingReads)
 	ns.pendingReadsMu.Unlock()

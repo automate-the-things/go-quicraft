@@ -16,6 +16,7 @@ package quicraft
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -73,8 +74,9 @@ func (s *incarnationKV) Lookup(_ context.Context, query interface{}) (interface{
 // startIncarnationShard starts shard 1 on a fresh host, writes key "k" and
 // adds observer 2, and installs syncReadLookupHook so that the first read to
 // reach its lookup stage restarts the shard, with the new incarnation's
-// apply held back, between its confirmed read index and its lookup.
-func startIncarnationShard(t *testing.T) *Host {
+// apply held back, between its confirmed read index and its lookup. The
+// returned flag is set once the hook has restarted the shard.
+func startIncarnationShard(t *testing.T) (*Host, *atomic.Bool) {
 	t.Helper()
 	gate := &incarnationGate{release: make(chan struct{})}
 	var created atomic.Int64
@@ -100,8 +102,10 @@ func startIncarnationShard(t *testing.T) *Host {
 	}
 
 	var once sync.Once
+	ran := new(atomic.Bool)
 	hook := func() {
 		once.Do(func() {
+			ran.Store(true)
 			if err := h.StopShard(1); err != nil {
 				t.Errorf("StopShard in the lookup stage: %v", err)
 				return
@@ -114,14 +118,14 @@ func startIncarnationShard(t *testing.T) *Host {
 	}
 	syncReadLookupHook.Store(&hook)
 	t.Cleanup(func() { syncReadLookupHook.Store(nil) })
-	return h
+	return h, ran
 }
 
 // TestSyncRead_ShardRestartedBeforeLookup_NeverReadsLaterIncarnation: a
 // linearizable read whose shard restarts between the confirmed read index
-// and the lookup answers from the node it was confirmed on, or fails; it
-// never answers from the restarted incarnation, which has not applied the
-// confirmed index and has no "k".
+// and the lookup is answered by the node it was confirmed on, which was
+// stopped, so it fails with ErrClosed; it never answers from the restarted
+// incarnation, which has not applied the confirmed index and has no "k".
 func TestSyncRead_ShardRestartedBeforeLookup_NeverReadsLaterIncarnation(t *testing.T) {
 	reads := map[string]func(ctx context.Context, h *Host) ([]byte, error){
 		"SyncRead": func(ctx context.Context, h *Host) ([]byte, error) {
@@ -138,30 +142,33 @@ func TestSyncRead_ShardRestartedBeforeLookup_NeverReadsLaterIncarnation(t *testi
 	}
 	for name, read := range reads {
 		t.Run(name, func(t *testing.T) {
-			h := startIncarnationShard(t)
+			h, ran := startIncarnationShard(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			v, err := read(ctx, h)
-			if err == nil && string(v) != "v" {
-				t.Fatalf("%s returned %q and no error: the confirmed write is missing", name, v)
+			if !ran.Load() {
+				t.Fatalf("%s did not reach the lookup stage hook", name)
+			}
+			if !errors.Is(err, ErrClosed) {
+				t.Fatalf("%s returned %q, err = %v, want ErrClosed: the node the read was confirmed on was stopped", name, v, err)
 			}
 		})
 	}
 }
 
 // TestSyncGetShardMembership_ShardRestartedBeforeRead_NeverReadsLaterIncarnation:
-// the membership read answers from the node its read index was confirmed
-// on, or fails; it never returns the restarted incarnation's membership,
+// the membership read is answered by the node its read index was confirmed
+// on, which was stopped, so it fails with ErrClosed; it never returns the restarted incarnation's membership,
 // which lacks the committed observer.
 func TestSyncGetShardMembership_ShardRestartedBeforeRead_NeverReadsLaterIncarnation(t *testing.T) {
-	h := startIncarnationShard(t)
+	h, ran := startIncarnationShard(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	m, err := h.SyncGetShardMembership(ctx, 1)
-	if err != nil {
-		return
+	if !ran.Load() {
+		t.Fatal("SyncGetShardMembership did not reach the lookup stage hook")
 	}
-	if _, ok := m.Observers[2]; !ok {
-		t.Fatalf("SyncGetShardMembership returned %+v and no error: the committed observer is missing", m)
+	if !errors.Is(err, ErrClosed) {
+		t.Fatalf("SyncGetShardMembership returned %+v, err = %v, want ErrClosed: the node the read was confirmed on was stopped", m, err)
 	}
 }
