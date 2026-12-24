@@ -16,6 +16,7 @@ package waldb
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -676,6 +677,70 @@ func TestOpen_PurgeRetiredFlushFailureFailsOpen(t *testing.T) {
 	db = openReplacedDB(t, dir)
 	defer db.Close()
 	assertLog(t, db, replicaA, nil)
+}
+
+// segmentNames returns every segment file under the shard directories of dir,
+// as shard-directory/file names.
+func segmentNames(t *testing.T, dir string) map[string]bool {
+	t.Helper()
+	names := make(map[string]bool)
+	for i := 0; i < DefaultShardCount; i++ {
+		des, err := os.ReadDir(filepath.Join(dir, shardDirName(i)))
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			t.Fatalf("ReadDir: %v", err)
+		}
+		for _, de := range des {
+			if _, ok := parseSegmentFilename(de.Name()); ok {
+				names[filepath.Join(shardDirName(i), de.Name())] = true
+			}
+		}
+	}
+	return names
+}
+
+// TestOpen_PurgeRetiredFlushFailureLeavesNoSegment is the open of
+// TestOpen_PurgeRetiredFlushFailureFailsOpen: the open that fails because the
+// purge's directory flush failed leaves no segment file it created.
+func TestOpen_PurgeRetiredFlushFailureLeavesNoSegment(t *testing.T) {
+	dir := t.TempDir()
+	shardDir := filepath.Join(dir, shardDirName(int(replacedShardID%DefaultShardCount)))
+	rfs := &removeFailFS{FS: defaultFS()}
+	db := openReplacedDB(t, dir, WithFS(rfs))
+	mustSave(t, db, replicaA, taggedEntries(1, 3, 1, "a", 64))
+	// A second WAL shard with a segment, so the open recovers more than one.
+	if err := db.SaveState([]logdb.Update{{ShardID: replacedShardID + 1, ReplicaID: 1,
+		State: logdb.State{Term: 1, Commit: 1}, Entries: taggedEntries(1, 1, 1, "b", 64)}}); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+	rotateTo(t, db, replacedShardID)
+	rfs.set(true)
+	if err := db.RemoveNodeData(replacedShardID, replicaA); err != nil {
+		t.Fatalf("RemoveNodeData: %v", err)
+	}
+	rfs.set(false)
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	before := segmentNames(t, dir)
+
+	ffs := &unlinkDirFailFS{FS: defaultFS(), flush: true}
+	ffs.arm(shardDir)
+	got, err := Open(dir, WithBlockSize(1024), WithMaxFileSize(64*1024), WithFS(ffs))
+	if err == nil {
+		_ = got.Close()
+		t.Fatal("Open whose purge failed its directory flush returned a store")
+	}
+	if !errors.Is(err, ErrDBPoisoned) {
+		t.Fatalf("Open = %v, want ErrDBPoisoned", err)
+	}
+	for name := range segmentNames(t, dir) {
+		if !before[name] {
+			t.Errorf("the failed open left segment %s it created", name)
+		}
+	}
 }
 
 // TestCompact_ReplacementAtOrBelowEarlier writes a second replacement, in a
