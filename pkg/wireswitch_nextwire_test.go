@@ -586,11 +586,6 @@ func (c *nextWireCluster) rollingUpgrade() {
 // a whole one.
 const nextWireMaxWindows = 5
 
-// leaderTerm reads the leader and term straight from every replica's Raft
-// peer, not from ShardInfo, whose leader and term are published later and
-// may still describe an earlier term, and returns the index of the replica
-// agreedLeader finds and that term, or -1 and 0. A replica whose host or
-// shard is not open reports no leader in term 0.
 // leaderReport is what one replica's Raft peer says: the replica ID of the
 // leader it knows, 0 for none, and its current term.
 type leaderReport struct {
@@ -634,6 +629,11 @@ func agreedLeader(reports []leaderReport) (uint64, uint64) {
 	return leader, term
 }
 
+// leaderTerm reads the leader and term straight from every replica's Raft
+// peer, not from ShardInfo, whose leader and term are published later and
+// may still describe an earlier term, and returns the index of the replica
+// agreedLeader finds and that term, or -1 and 0. A replica whose host or
+// shard is not open reports no leader in term 0.
 func (c *nextWireCluster) leaderTerm() (int, uint64) {
 	reports := make([]leaderReport, len(c.nodes))
 	for i, n := range c.nodes {

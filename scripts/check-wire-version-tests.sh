@@ -200,7 +200,8 @@ run_fixture_case "a fixture absent on both sides is no failure" 0 same '' \
 	"$v1" "$v1"
 
 # The accepted wire types. A side is a types spec and a version: the spec is
-# the lines of wire_types.golden with | for a newline, or "absent"; the version
+# the lines of wire_types.golden with | for a newline and ! for a | inside a
+# line, or "absent"; the version
 # is the right-hand side of proto.WireVersion in pkg/proto/constants.go (spaces
 # as _), optionally followed by /<n>, the right-hand side of
 # PreviousWireVersion, which is WireVersion itself without it; or "absent".
@@ -211,7 +212,8 @@ write_types() {
 	local repo=$1 spec=$2 version=$3
 	rm -f "$repo/$types_golden" "$repo/pkg/proto/constants.go"
 	if [ "$spec" != absent ]; then
-		printf '# test types\n%s\n' "${spec//|/$'\n'}" >"$repo/$types_golden"
+		spec=${spec//|/$'\n'}
+		printf '# test types\n%s\n' "${spec//!/|}" >"$repo/$types_golden"
 	fi
 	if [ "$version" != absent ]; then
 		local previous=WireVersion
@@ -293,10 +295,38 @@ run_types_case "a bump with an unreadable PreviousWireVersion fails" 1 same \
 	'but PreviousWireVersion is unreadable, not 1' "$set1" 1 "$set1" 2/1+0
 run_types_case "a lower version does not pass a changed set" 1 same \
 	'is not higher \(v0\.0\.0-test: 2, HEAD: 1\)' "$set1" 2 "$more_msg" 1
+# The set v1.0.0-rc.1 and rc.2 accept, with the names, which the gate holds
+# for a tag without the file.
+rc_msg_names=(LocalTick Election LeaderHeartbeat ConfigChangeEvent NoOP Ping Pong
+	Propose SnapshotStatus Unreachable CheckQuorum BatchedReadIndex Replicate
+	ReplicateResp RequestVote RequestVoteResp InstallSnapshot Heartbeat
+	HeartbeatResp ReadIndex ReadIndexResp Quiesce SnapshotReceived LeaderTransfer
+	TimeoutNow RequestPreVote RequestPreVoteResp RateLimit LeaderExec LeaderExecResp)
+rc_entry_names=(EntryNormal EntryConfigChange EntryEncodedEntry EntryMetadata EntryInitialMembership)
+rc_cc_names=(AddNode RemoveNode AddNonVoting AddWitness UpdateWitnessPolicy UpdateWireVersion)
+# rc_types <message names...> prints the rc set with these message names.
+rc_types() {
+	local i out="message 0-$(($# - 1))"
+	for ((i = 1; i <= $#; i++)); do out+="|message-name $((i - 1)) ${!i}"; done
+	out+="|entry 0-4,16-20"
+	for i in "${!rc_entry_names[@]}"; do out+="|entry-name $i ${rc_entry_names[$i]}"; done
+	for i in "${!rc_entry_names[@]}"; do out+="|entry-name $((i + 16)) ${rc_entry_names[$i]}!EntryCompressFlag"; done
+	out+="|config-change 0-5"
+	for i in "${!rc_cc_names[@]}"; do out+="|config-change-name $i ${rc_cc_names[$i]}"; done
+	printf '%s' "$out"
+}
+rc_set=$(rc_types "${rc_msg_names[@]}")
+rc_more=$(rc_types "${rc_msg_names[@]}" NewType)
+rc_swapped=$(rc_types Election LocalTick "${rc_msg_names[@]:2}")
+
 run_types_case "the tag lacks the file and HEAD holds the first set passes" 0 same \
-	'accepted wire types unchanged' absent 1 "$set1" 1
+	'accepted wire types unchanged' absent 1 "$rc_set" 1
 run_types_case "the tag lacks the file and HEAD holds a higher message type without a bump fails" 1 same \
-	'HEAD: 0-30' absent 1 "$more_msg" 1
+	'HEAD: 0-30' absent 1 "$rc_more" 1
+run_types_case "the tag lacks the file and HEAD swaps two message names without a bump fails" 1 same \
+	'^> message-name 0 Election$' absent 1 "$rc_swapped" 1
+run_types_case "the tag lacks the file and HEAD holds no names fails" 1 same \
+	'no message-name lines at HEAD' absent 1 "$set1" 1
 run_types_case "the file removed at HEAD fails" 1 same \
 	'wire_types\.golden: missing at HEAD' "$set1" 1 absent 1
 run_types_case "the file absent on both sides with constants.go at HEAD fails" 1 same \
@@ -308,9 +338,15 @@ run_types_case "a kind missing at HEAD fails" 1 same 'no entry line at HEAD' \
 	"$set1" 1 "$no_entry" 1
 run_types_case "a version not readable with a changed set fails" 1 same \
 	'not an integer literal on both sides \(v0\.0\.0-test: 1, HEAD: unreadable\)' "$set1" 1 "$more_msg" 1_+_1
-run_types_case "a version not readable with an unchanged set passes" 0 same \
-	'accepted wire types unchanged since v0\.0\.0-test' \
+run_types_case "a version not readable at HEAD fails with an unchanged set" 1 same \
+	'WireVersion is 1 at v0\.0\.0-test but not an integer literal at HEAD' \
 	"$set1" 1 "$set1" 1_+_1
+run_types_case "a tag at 1 and HEAD spelled 1+1 with unchanged types fails" 1 same \
+	'WireVersion is 1 at v0\.0\.0-test but not an integer literal at HEAD' \
+	"$set1" 1 "$set1" 1+1
+run_types_case "a version not readable on both sides with an unchanged set passes" 0 same \
+	'accepted wire types unchanged since v0\.0\.0-test' \
+	"$set1" 1+1 "$set1" 1+1
 run_types_case "a changed set fails while the layout golden is absent at the tag" 1 absent-at-tag \
 	'accepted message types changed' "$set1" 1 "$more_msg" 1
 

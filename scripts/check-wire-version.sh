@@ -21,8 +21,8 @@
 # message or entry type it does not know, and stores a config change of a
 # type it does not know and fails the shard when it applies it, so the type
 # waits for the wire switch. A tag without the file is compared with the set
-# v1.0.0-rc.1 and rc.2 accept (types_before_golden below); a tag whose file
-# has no names is compared by value only. The file missing at HEAD fails when
+# v1.0.0-rc.1 and rc.2 accept, names included (types_before_golden below); a
+# tag whose file has no names is compared by value only. The file missing at HEAD fails when
 # the tag has it or when pkg/proto/constants.go exists at HEAD.
 #
 # Whenever proto.WireVersion is higher at HEAD than at the tag, for any
@@ -172,10 +172,58 @@ proto_version_file=pkg/proto/constants.go
 proto_version_id=WireVersion
 proto_previous_id=PreviousWireVersion
 # v1.0.0-rc.1 and v1.0.0-rc.2 predate wire_types.golden and accept exactly
-# these types; a tag without the file is compared with them.
+# these types, under these names (the type constants and name maps in
+# pkg/proto/constants.go are the same at both tags and at the commit that
+# added the file); a tag without the file is compared with them.
 types_before_golden='message 0-29
+message-name 0 LocalTick
+message-name 1 Election
+message-name 2 LeaderHeartbeat
+message-name 3 ConfigChangeEvent
+message-name 4 NoOP
+message-name 5 Ping
+message-name 6 Pong
+message-name 7 Propose
+message-name 8 SnapshotStatus
+message-name 9 Unreachable
+message-name 10 CheckQuorum
+message-name 11 BatchedReadIndex
+message-name 12 Replicate
+message-name 13 ReplicateResp
+message-name 14 RequestVote
+message-name 15 RequestVoteResp
+message-name 16 InstallSnapshot
+message-name 17 Heartbeat
+message-name 18 HeartbeatResp
+message-name 19 ReadIndex
+message-name 20 ReadIndexResp
+message-name 21 Quiesce
+message-name 22 SnapshotReceived
+message-name 23 LeaderTransfer
+message-name 24 TimeoutNow
+message-name 25 RequestPreVote
+message-name 26 RequestPreVoteResp
+message-name 27 RateLimit
+message-name 28 LeaderExec
+message-name 29 LeaderExecResp
 entry 0-4,16-20
-config-change 0-5'
+entry-name 0 EntryNormal
+entry-name 1 EntryConfigChange
+entry-name 2 EntryEncodedEntry
+entry-name 3 EntryMetadata
+entry-name 4 EntryInitialMembership
+entry-name 16 EntryNormal|EntryCompressFlag
+entry-name 17 EntryConfigChange|EntryCompressFlag
+entry-name 18 EntryEncodedEntry|EntryCompressFlag
+entry-name 19 EntryMetadata|EntryCompressFlag
+entry-name 20 EntryInitialMembership|EntryCompressFlag
+config-change 0-5
+config-change-name 0 AddNode
+config-change-name 1 RemoveNode
+config-change-name 2 AddNonVoting
+config-change-name 3 AddWitness
+config-change-name 4 UpdateWitnessPolicy
+config-change-name 5 UpdateWireVersion'
 
 # check_types prints why and fails when the accepted wire types or their names
 # changed since the tag without a proto.WireVersion bump, or when the record
@@ -271,12 +319,17 @@ previousval() {
 
 # check_previous prints why and fails when proto.WireVersion is higher at HEAD
 # than at the tag while PreviousWireVersion at HEAD is not the tag's
-# proto.WireVersion, the value it replaced. A WireVersion that is not an
-# integer literal on both sides is judged by the checks that read it, not here.
+# proto.WireVersion, the value it replaced. It also fails when the tag's
+# WireVersion is an integer literal and HEAD's is not, since no bump can then
+# be shown; a tag whose WireVersion is not one is judged by the checks that
+# read it, not here.
 check_previous() {
 	local old new prev
 	old=$(intval "$tag" "$proto_version_file" "$proto_version_id") || return 0
-	new=$(intval HEAD "$proto_version_file" "$proto_version_id") || return 0
+	if ! new=$(intval HEAD "$proto_version_file" "$proto_version_id"); then
+		echo "  $proto_version_file: WireVersion is $old at $tag but not an integer literal at HEAD, so neither the version nor $proto_previous_id can be checked; write it as a decimal literal" >&2
+		return 1
+	fi
 	[ "$new" -gt "$old" ] || return 0
 	prev=$(previousval HEAD) || prev=unreadable
 	if [ "$prev" != "$old" ]; then
