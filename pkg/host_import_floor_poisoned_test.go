@@ -63,7 +63,7 @@ func TestAdvanceImportLogFloor_PoisonedCompactSaysRestart(t *testing.T) {
 			out := buf.String()
 			restart := strings.Contains(out, "level=ERROR") &&
 				strings.Contains(out, "log store has stopped") &&
-				strings.Contains(out, "host must be restarted")
+				strings.Contains(out, "no shard of this host can write until the host is restarted")
 			if restart != tc.restart {
 				t.Fatalf("restart message logged = %v, want %v; log:\n%s", restart, tc.restart, out)
 			}
