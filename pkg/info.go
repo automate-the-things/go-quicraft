@@ -174,7 +174,8 @@ type ShardInfo struct {
 
 	// LogMemory is the bytes of this replica's log entries the log store
 	// holds in memory, as logdb.LogMemoryReporter reports them. It is 0 when
-	// the store does not report. Nothing is limited by it.
+	// the store does not report. These bytes count toward
+	// config.Config.MaxInMemLogSize and config.Config.SnapshotLogBytes.
 	LogMemory uint64 `json:"log_memory"`
 
 	// Replicas reports how far each remote member has replicated, as this

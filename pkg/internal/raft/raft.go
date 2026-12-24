@@ -2924,8 +2924,10 @@ func (r *raft) validateProposedConfigChange(key uint64, cmd []byte) (logRefusal 
 // a Propose carrying a config change bound on this replica
 // (BindConfigChange). The binding is in-memory and the encoded entry carries
 // ConfigChangeID 0, so forwarding it would let the leader admit it as an
-// unbound change, perhaps after another membership change committed. The
-// whole batch is refused, nothing is forwarded, and the binding is consumed.
+// unbound change, perhaps after another membership change committed. Only
+// that entry is refused and its binding consumed; the other entries of the
+// batch are forwarded to the leader, or refused with NotLeaderError when no
+// leader is known.
 // It matches ErrStaleConfigChange with errors.Is: the caller re-reads the
 // membership and retries, against the current leader.
 var ErrBoundConfigChangeNotLeader = fmt.Errorf("%w: bound config change proposed on a replica that is not the leader", ErrStaleConfigChange)

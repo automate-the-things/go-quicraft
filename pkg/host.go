@@ -4316,8 +4316,9 @@ func identitiesOf(members, identities map[uint64]string) map[uint64]string {
 
 // IsShardJoining reports whether shardID is still in its join bootstrap
 // window: started locally with join=true and not yet given its first
-// snapshot. Once a snapshot is accepted the shard leaves this window
-// permanently for the life of the process. Callers (e.g. qrdb's placement
+// snapshot. While the shard runs, only an accepted snapshot clears the mark;
+// StopShard clears it too, and every StartShard with join=true sets it again,
+// also on a restart of an established replica. Callers (e.g. qrdb's placement
 // reconciler) use this to know when a dynamically added replica has caught
 // up enough to be treated as an established member on future restarts.
 func (h *Host) IsShardJoining(shardID uint64) bool {
@@ -15750,7 +15751,10 @@ func (h *Host) snapshotRecordMayName(shardID, replicaID uint64, dir string) bool
 //
 // Compare across replicas at the SAME applied index — the returned index is
 // what makes that possible. Two replicas at different indexes are expected to
-// differ, so a comparison that ignores it is meaningless.
+// differ, so a comparison that ignores it is meaningless. The index is read
+// just before the hash and nothing stops an apply in between, so the hash can
+// cover a newer state than the index says, and healthy replicas can report
+// one index with different hashes. Compare with no proposals in flight.
 //
 // This is a diagnostic, not a hot path: it hashes the whole state machine.
 func (h *Host) StateMachineHash(shardID uint64) (hash uint64, appliedIndex uint64, ok bool, err error) {
@@ -15764,11 +15768,10 @@ func (h *Host) StateMachineHash(shardID uint64) (hash uint64, appliedIndex uint6
 	if ns.rsm == nil {
 		return 0, 0, false, ErrShardNotFound
 	}
-	// The index is read FIRST so it can never be newer than the state the hash
-	// covers: a concurrent apply between the two reads then makes the pair
-	// conservative (an older index for newer state), which a comparison
-	// rejects as "not at the same index" rather than accepting as a false
-	// divergence.
+	// The index is read just before the hash, and nothing stops an apply in
+	// between: the hash can then cover a newer state than the index says, so
+	// healthy replicas can report one index with different hashes. Callers
+	// compare with no proposals in flight.
 	appliedIndex = ns.rsm.LastApplied()
 	hash, ok, err = ns.rsm.GetHash()
 	if err != nil {

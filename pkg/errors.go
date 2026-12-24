@@ -818,10 +818,11 @@ var (
 // ErrShardFailed; Err is the more specific answer.
 type ApplyError = engine.ApplyError
 
-// SMPanicError reports a state machine that panicked while applying a batch.
-// Value is the recovered panic value and Stack the goroutine stack. The shard
-// is failed: it is config.ShardFailedInfo.Err and matches ErrShardFailed. The
-// batch's proposals receive ErrShardFailed itself.
+// SMPanicError reports a state machine that panicked while applying a batch
+// or during snapshot recovery. Value is the recovered panic value and Stack
+// the goroutine stack. The shard is failed: it is config.ShardFailedInfo.Err
+// and matches ErrShardFailed. The proposals of a batch whose apply panicked
+// receive it wrapped in *MaybeAppliedError, not ErrShardFailed itself.
 type SMPanicError = engine.SMPanicError
 
 // SnapshotSavePanicError reports a state machine whose SaveSnapshot panicked.
