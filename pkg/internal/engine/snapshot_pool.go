@@ -1066,22 +1066,6 @@ func (p *snapshotPool) saveSnapshot(req snapshotRequest) (uint64, error) {
 	return index, err
 }
 
-// nothingAppliedError is what a snapshot request on a replica that has applied
-// nothing returns: nil for a save, which then has nothing to do, and for an
-// export the *SnapshotError with ErrSnapshotIndexNotAdvanced a non-advancing
-// export returns, since no artifact is written at its exportPath.
-func nothingAppliedError(req snapshotRequest) error {
-	if req.exportPath == "" {
-		return nil
-	}
-	return &SnapshotError{
-		ShardID:   req.shardID,
-		ReplicaID: req.replicaID,
-		Save:      true,
-		Err:       ErrSnapshotIndexNotAdvanced,
-	}
-}
-
 // saveSnapshotCompacting saves the state machine state to a snapshot directory,
 // writes metadata, persists snapshot info to LogDB, garbage collects
 // old snapshots, and compacts the log. Returns the snapshot index on
@@ -1102,11 +1086,9 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 		}
 	}
 
-	// Cheap early-out: nothing applied yet means nothing to snapshot. A save
-	// is then a no-op, but an export is refused: its caller asked for an
-	// artifact at exportPath, and none is written.
+	// Cheap early-out: nothing applied yet means nothing to snapshot.
 	if snapshotter.LastApplied() == 0 {
-		return 0, LogCompaction{}, nothingAppliedError(req)
+		return 0, LogCompaction{}, nil
 	}
 
 	// A CONFIGURED barrier that is SEALED means encryption is temporarily
@@ -1166,7 +1148,7 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 	// term (which would corrupt raft log matching on InstallSnapshot).
 	snapshotIndex := snapshotter.LastApplied()
 	if snapshotIndex == 0 {
-		return 0, LogCompaction{}, nothingAppliedError(req)
+		return 0, LogCompaction{}, nil
 	}
 
 	// A non-advancing index is a NO-OP, and it must be decided here, before any
