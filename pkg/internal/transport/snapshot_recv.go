@@ -726,7 +726,14 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 				truncated = true
 				break
 			}
-			sr.rejectSnapshot(hdr, readFailureReason(stopC), "chunk frame read failed", totalBytes, err)
+			// The header was read in full when its validation fails (bad
+			// magic, version, flags or length): that is a malformed frame
+			// from the peer, also while the transport is stopping.
+			reason := readFailureReason(stopC)
+			if isProtocolViolation(err) {
+				reason = snapshotRejectMalformed
+			}
+			sr.rejectSnapshot(hdr, reason, "chunk frame read failed", totalBytes, err)
 			return
 		}
 		// Chunk frames are always written with FlagNone; a compressed one
