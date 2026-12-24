@@ -15,6 +15,8 @@
 package engine
 
 import (
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -36,7 +38,7 @@ func TestCommitAfterRemoval_EngineAppliesRecountedEntries(t *testing.T) {
 	const bound = 30 * time.Second
 	deadline := time.Now().Add(bound)
 	for attempt := 1; ; attempt++ {
-		if commitAfterRemovalRound(t, deadline) {
+		if commitAfterRemovalRound(t, attempt, deadline) {
 			return
 		}
 		t.Logf("round %d: the leader or its term changed; starting a new round", attempt)
@@ -47,7 +49,7 @@ func TestCommitAfterRemoval_EngineAppliesRecountedEntries(t *testing.T) {
 // TestCommitAfterRemoval_EngineAppliesRecountedEntries on a fresh cluster. It
 // returns false when the leader or its term changed during the round, and
 // fails the test at the deadline or on a fault.
-func commitAfterRemovalRound(t *testing.T, deadline time.Time) bool {
+func commitAfterRemovalRound(t *testing.T, round int, deadline time.Time) bool {
 	t.Helper()
 	const (
 		shardID = 1
@@ -65,7 +67,14 @@ func commitAfterRemovalRound(t *testing.T, deadline time.Time) bool {
 	var leaderID, term uint64
 	for leaderID == 0 {
 		if time.Now().After(deadline) {
-			t.Fatal("no leader applied its committed entries and an entry of its own term")
+			var states []string
+			for id := uint64(1); id <= 2; id++ {
+				st := c.replicaState(id)
+				states = append(states, fmt.Sprintf("replica %d: leader %d term %d committed %d applied %d applied term %d",
+					id, st.leaderID, st.term, st.committed, st.applied, appliers[id].appliedTerm.Load()))
+			}
+			t.Fatalf("round %d: no leader applied its committed entries and an entry of its own term; %s",
+				round, strings.Join(states, "; "))
 		}
 		for id := uint64(1); id <= 2; id++ {
 			st := c.replicaState(id)
@@ -87,7 +96,7 @@ func commitAfterRemovalRound(t *testing.T, deadline time.Time) bool {
 	}
 	// await polls cond until it holds, and returns false as soon as the
 	// leader or its term changed.
-	await := func(msg string, cond func() bool) bool {
+	await := func(msg string, want uint64, cond func() bool) bool {
 		t.Helper()
 		for {
 			if !current() {
@@ -97,7 +106,9 @@ func commitAfterRemovalRound(t *testing.T, deadline time.Time) bool {
 				return true
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for %s", msg)
+				_, last := leader.node.logReader.IndexRange()
+				t.Fatalf("round %d: timed out waiting for %s: leader %d term %d committed %d applied %d last index %d, want index %d",
+					round, msg, leaderID, term, leader.node.CommittedIndex(), leader.node.LastApplied(), last, want)
 			}
 			time.Sleep(poll) // poll interval: the deadline is checked above
 		}
@@ -141,7 +152,7 @@ func commitAfterRemovalRound(t *testing.T, deadline time.Time) bool {
 		t.Fatal("the proposal queue refused the removal")
 	}
 	leader.engine.NotifyWork(shardID)
-	if !await("the follower's acknowledgement of the removal", func() bool {
+	if !await("the follower's acknowledgement of the removal", removal, func() bool {
 		return heldAck() != nil
 	}) {
 		return false
@@ -156,7 +167,7 @@ func commitAfterRemovalRound(t *testing.T, deadline time.Time) bool {
 	// the commit worker to finish the update that saved it, so the removal
 	// commits after that save and the re-count that follows it is the one
 	// after the configuration change.
-	if !await("the leader to save the later entry", func() bool {
+	if !await("the leader to save the later entry", later, func() bool {
 		_, last := leader.node.logReader.IndexRange()
 		return last >= later && !leader.node.commitPending.Load()
 	}) {
@@ -172,7 +183,7 @@ func commitAfterRemovalRound(t *testing.T, deadline time.Time) bool {
 	if !leader.engine.DeliverMessage(shardID, *heldAck()) {
 		t.Fatal("the leader refused the follower's acknowledgement of the removal")
 	}
-	return await("the leader to apply the entry after the removal with no further proposal or acknowledgement", func() bool {
+	return await("the leader to apply the entry after the removal with no further proposal or acknowledgement", later, func() bool {
 		return leader.node.LastApplied() >= later
 	})
 }

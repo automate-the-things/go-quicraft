@@ -361,12 +361,15 @@ func (h *Host) UnregisterLeaderHandler(shardID uint64) {
 // is paused or sealed as ErrShardPaused or ErrBarrierSealed, as this
 // replica's own are: the leader giving ErrLeaderHandlerNotRegistered, ErrBusy,
 // ErrShardPaused or ErrBarrierSealed did not run the request, though an
-// attempt under an earlier term may have. The request is held to the shard's
-// proposal payload limit (EntryTooLargeError, from which too an attempt under
-// an earlier term may have run), and so is the reply. ErrStopped means the
-// shard or the host stopped while the request waited, and ErrShardFailed that
-// this replica's failure latch tripped; after either, the handler may have
-// run. A leader whose shard stops or fails refuses or withholds as a deposed
+// attempt under an earlier term may have. The request is held to the
+// proposal payload limit of this replica and of the leader
+// (EntryTooLargeError): over this replica's limit it is refused before
+// anything is sent; over the leader's, that leader did not run the request,
+// though an attempt under an earlier term may have. The reply is held to the
+// leader's limit too; a reply over it is a *LeaderHandlerError. ErrStopped
+// means the shard or the host stopped while the request waited, and
+// ErrShardFailed that this replica's failure latch tripped; after either, the
+// handler may have run. A leader whose shard stops or fails refuses or withholds as a deposed
 // one does, so a caller elsewhere retries on the next leader.
 //
 // Called on the leader, the handler runs on its own goroutine and the caller

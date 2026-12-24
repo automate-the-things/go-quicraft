@@ -28,7 +28,9 @@
   because the leader's host closed retries on the next leader instead of
   getting a `*LeaderHandlerError` (#1202). A handler that returns another
   error, such as the `ErrClosed` a host call gives once `Close` has begun,
-  is still reported as a `*LeaderHandlerError`.
+  is still reported to a remote caller as a `*LeaderHandlerError` while that
+  replica leads the request's term; once `Close` has handed leadership over,
+  the caller retries on the next leader.
 - `PauseShard` and `Close` hand leadership over when the replica's Raft leads
   while the host's leadership view, which a listener callback still running
   can hold back, does not yet say so (#1202).
