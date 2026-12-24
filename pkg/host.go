@@ -8331,7 +8331,8 @@ func (h *Host) LeaderIDAndTerm(shardID uint64) (uint64, uint64, bool, error) {
 //
 // The refusals ReadIndex makes before reaching Raft are returned as the same
 // errors: ErrClosed, ErrDraining, an unknown shard, ErrInvalidOperation for a
-// witness (it cannot serve reads), ErrShardNotReady before the replica is
+// witness (it cannot serve reads) or a replica whose membership role does not
+// match its configuration, ErrShardNotReady before the replica is
 // running, and ErrShardFailed once its failure latch has tripped.
 //
 // It does not look at a paused shard or a sealed barrier, so a ReadIndex can
@@ -8348,8 +8349,8 @@ func (h *Host) ShardReadReady(shardID uint64) (leaderID, term uint64, ready bool
 	if err != nil {
 		return 0, 0, false, err
 	}
-	if ns.cfg.IsWitness {
-		return 0, 0, false, ErrInvalidOperation
+	if err := h.refuseSessionOp(ns); err != nil {
+		return 0, 0, false, err
 	}
 	engNode := h.engine.GetNode(shardID)
 	if engNode == nil || engNode.Peer() == nil {
