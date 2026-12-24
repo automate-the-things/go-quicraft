@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport`,
 > `pkg/internal/transport/revocation`, `pkg/internal/registry`,
-> `pkg/internal/netaddr` · Last verified: 2026-10-13
+> `pkg/internal/netaddr` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## The problem
@@ -269,9 +269,10 @@ A peer must not be able to make this process allocate by asserting a size.
 
 ### Embedder code runs after the transport has settled
 
-The transport calls code it does not own in three places: a `slog` handler, an
+The transport calls code it does not own in four places: a `slog` handler, an
 `EventListener` callback (including the revocation `OnCertRevoked`
-notification), and a `MetricsCollector`. None of it runs between a state change
+notification), a `MetricsCollector`, and the `PeerVerifier` hook, which runs
+during connection setup on a contained goroutine. None of it runs between a state change
 and the cleanup that settles it, because a panic or `runtime.Goexit` there would
 skip that cleanup and leave a slot taken, a dead connection pooled or a lock
 held. Structural work finishes first. Diagnostics on a path that still has work
@@ -475,7 +476,7 @@ Four things, all checkable:
    The tag is for the seal layer: Argon2id and ChaCha20-Poly1305 are compiled
    out rather than refused at runtime. It is also the only combination
    `make verify-fips` exercises.
-3. Run with `GOFIPS140=latest GODEBUG=fips140=only`.
+3. Build with `GOFIPS140=latest` and run with `GODEBUG=fips140=only`.
 4. Configure revocation `Mode: "crl"` with at least one CRL path, so the OCSP
    CertID is never computed.
 

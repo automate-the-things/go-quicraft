@@ -196,7 +196,7 @@ Delivery comes in two classes:
 
 | Class | Callbacks | Runs on | You may |
 |---|---|---|---|
-| dispatched | `OnLeaderUpdated`, `OnLeaderReady`, `OnLeaderLost`, `OnCampaignLaunched`, `OnShardFailed`, `OnSnapshotCreated`, `OnSnapshotCompacted`, `OnSnapshotRecovered`, `OnLogCompacted`, `OnLogDBCompacted`, `OnSnapshotRejected` | one dispatcher goroutine holding no engine lock, FIFO | call any `Host` API, including `StopShard` |
+| dispatched | `OnLeaderUpdated`, `OnLeaderReady`, `OnLeaderLost`, `OnCampaignLaunched`, `OnShardFailed`, `OnSnapshotCreated`, `OnSnapshotCompacted`, `OnSnapshotRecovered`, `OnLogCompacted`, `OnLogDBCompacted`, `OnSnapshotRejected` | one dispatcher goroutine holding no engine lock, FIFO | call any `Host` API, including `StopShard`, except `Close`, which waits for the dispatcher; move a call that waits for a later notification (`ExecuteOnLeader` while no leader is known) to another goroutine |
 | inline | every other callback | the goroutine that produced the event | return quickly; do not call a synchronous `Host` API that stops or unloads a shard |
 
 There is no ordering guarantee between the two classes.

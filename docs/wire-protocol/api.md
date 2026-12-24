@@ -209,10 +209,13 @@ See [`../client-sessions/engineering.md`](../client-sessions/engineering.md).
 
 ```go
 type MessageOrigin uint8
-const OriginRemote MessageOrigin = iota
+const (
+    OriginRemote MessageOrigin = iota // decoded from the wire (the zero value)
+    OriginLocal                       // injected by this process; exempt from the term gate
+)
 ```
 
-`Message.Origin` is a twelfth field that `MarshalTo` never writes,
+`Message.Origin` is the one field that `MarshalTo` never writes,
 `UnmarshalFrom` sets to `OriginRemote`, and `Reset` zeroes. `OriginRemote` is
 the zero value, so a message decoded from the network, or recycled through the
 pool, is never mistaken for a locally generated one. Putting it on the wire

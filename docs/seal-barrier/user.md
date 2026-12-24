@@ -25,6 +25,10 @@ You also need:
   `go get github.com/jeremyhahn/go-quicraft/pkg@v1.0.0-rc.2`.
 - An `RLIMIT_MEMLOCK` large enough for the protected key buffers. Containers
   often ship with a small default.
+  `ulimit -l` in the shell that starts the process shows the limit in KiB. Under
+  systemd set `LimitMEMLOCK=` in the unit's `[Service]` section; with Docker pass
+  `--ulimit memlock=BYTES:BYTES`. Restart the process afterwards: a running
+  process keeps its old limit.
 - A decision about the algorithm. Read the next section before writing any
   code; it is the mistake that is expensive to undo.
 
@@ -152,9 +156,17 @@ func main() {
 		if err := persistSealedState(barrier.SealedRootKeyData()); err != nil {
 			log.Fatal(err)
 		}
+		// Record the first epoch durably before the host writes anything:
+		// from here on, a missing blob is a lost one and not a first boot.
+		if err := raise(barrier.CurrentEpoch()); err != nil {
+			log.Fatal(err)
+		}
 	case err != nil:
 		log.Fatal(err)
 	default:
+		if protectedCurrentEpoch == 0 {
+			log.Fatal("sealed state without an epoch record")
+		}
 		sealed := new(seal.SealedRootKey)
 		if err := json.Unmarshal(blob, sealed); err != nil {
 			log.Fatal(err)
@@ -180,10 +192,18 @@ func main() {
 }
 ```
 
-`deploymentID`, `readPassphrase`, `hostCfg` and `protectedCurrentEpoch` are
-yours to supply. `protectedCurrentEpoch` is the epoch your independent record
-holds, zero before the first boot; if you keep no such record, the missing
-blob alone cannot tell a first boot from a lost one.
+`deploymentID`, `readPassphrase`, `hostCfg`, `protectedCurrentEpoch` and `raise`
+are yours to supply. `protectedCurrentEpoch` is the epoch your independent
+record holds, zero before the first boot, and `raise` writes a higher epoch to
+that record and returns only once the write is durable. If you keep no such
+record, leave out the two checks and the `raise` call; the missing blob alone
+then cannot tell a first boot from a lost one.
+
+A first boot that stops between the blob and the record leaves a blob beside a
+record of zero, and the next start refuses. The host had not started, so
+nothing is encrypted under that key: when the node's data directories hold no
+log and no snapshot, delete the blob and start again. When they do hold data,
+the record is what was lost: keep the blob and restore the record.
 
 The persist and restart path of this block is compiled and run as
 `ExampleBarrier_SetSealedRootKey` in `pkg/seal/example_persist_test.go`: a
@@ -422,8 +442,18 @@ func (b *recordingBarrier) Rotate(ctx context.Context) (uint64, error) {
 	return epoch, nil
 }
 
-h, err := quicraft.NewHost(cfg, quicraft.WithBarrier(&recordingBarrier{Barrier: barrier, record: raise}))
+wrapped := &recordingBarrier{Barrier: barrier, record: raise}
+h, err := quicraft.NewHost(cfg, quicraft.WithBarrier(wrapped))
 ```
+
+Build one wrapper per barrier and hand out that same pointer everywhere: a
+`WithShardBarriers` resolver must return `wrapped`, not `barrier`, for a shard
+under this key, and a LogDB you supply through `WithLogDB` must be opened with
+`wrapped`. The host tells barriers apart by pointer, so it takes the wrapper
+and the barrier inside it for two barriers, although they share their keys. A
+purge through one then does not count the snapshots of the shards that use the
+other, and can remove a key such a snapshot still needs. Nothing refuses that
+setup.
 
 Call `Rotate` on the wrapper, not on the inner barrier, for your own rotations
 too, so every rotation passes the same `record`. An error from `record` comes
@@ -510,11 +540,21 @@ every encrypting write fails with `ErrInvocationLimitExceeded` until you purge
 and rotate. A node in a crash loop gets there quickly. The barrier logs at ERROR
 once the set passes half the bound.
 
-The host purges the `WithBarrier` barrier itself only when
-`HostConfig.MaxRetainedEpochs` is set: after each rotation it performs, and
-when a rotation is refused because the epoch set is full, clamped to the
-oldest epoch retained data still needs. Without it, and for every per-shard
-barrier, call `PurgeEpochsBefore` yourself on a schedule.
+The host also purges, at two moments, and never an epoch that retained log
+records or snapshots still need:
+
+- **After a snapshot is saved**, whatever `HostConfig.MaxRetainedEpochs` says:
+  every epoch older than the oldest one retained data still needs. This covers
+  the shard's own barrier, a `WithShardBarriers` one included. It removes
+  nothing while that oldest epoch cannot be established, for example because a
+  snapshot directory cannot be read.
+- **After a rotation the host performs**, and when one is refused because the
+  epoch set is full: only the `WithBarrier` barrier, and only when
+  `MaxRetainedEpochs` is set, epochs further back than that number.
+
+So `MaxRetainedEpochs` of 0 does not keep old keys until you purge them. Shards
+that save no snapshot trigger no purge of the first kind; for their barrier,
+call `PurgeEpochsBefore` yourself on a schedule.
 
 Understand what a purge buys: the barrier can no longer decrypt the epoch. It is
 not crypto-shredding. The purge wipes the barrier's sealed copy of each purged
@@ -548,7 +588,8 @@ replicas are not exposed by this one's key):
    its WAL with and a `snapFn` that returns the `(epoch, fileSize, err)` of
    `quicraft.ReencryptSnapshotFileSized` for each snapshot, so the migrated record
    carries the re-encrypted file's size ([log storage](../log-storage/user.md),
-   [snapshots](../snapshots/user.md)).
+   [snapshots](../snapshots/user.md)). If the copy fails or is interrupted,
+   delete the destination and start again: a partial copy opens without an error.
 3. Verify the destination, swap it into place, persist the new barrier's
    sealed blob (`SealedRootKeyData`), then destroy the old blob and every backup of it. Snapshot
    artifacts exported by `ExportSnapshot` are plaintext and are not covered
@@ -603,9 +644,9 @@ root key wrapped under Argon2id.
 
 `NewNoneStrategy()` gives you `StrategyNone`: the identity encrypter, which
 preserves the 8-byte epoch prefix so downstream readers stay well-formed but
-encrypts nothing. Snapshot artifacts then carry no integrity check at all, and
-WAL records are protected only by CRC32, which detects accidental corruption, not
-tampering.
+encrypts nothing. Snapshot artifacts are then protected only by their recorded
+length and xxhash64, and WAL records only by CRC32: both detect accidental
+corruption, not tampering.
 
 `RequireContextAAD` refuses a `StrategyNone` barrier outright rather than
 treating it as "nothing to bind", because requiring authenticated positional

@@ -2,7 +2,7 @@
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport`,
 > `pkg/internal/transport/revocation`, `pkg/internal/registry`,
-> `pkg/internal/netaddr` · Last verified: 2026-10-13
+> `pkg/internal/netaddr` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 These packages are internal: they are not importable from outside the
@@ -40,9 +40,9 @@ receive path refuses any message frame or snapshot that arrived over 0-RTT.
 Turning it on only opens a replay surface for non-quicraft clients.
 
 The transport is implemented in `pkg/internal/transport/` as a concrete
-`QUICTransport` type. There is no `Transport` interface: the engine holds
-`*QUICTransport` directly, because there is one implementation and the send path
-is hot. The underlying QUIC library is
+`QUICTransport` type. There is no `Transport` interface: the `Host` holds
+`*QUICTransport` directly and gives the engine an internal `transportSender`
+that wraps it and satisfies the engine's `MessageSender`. The underlying QUIC library is
 [quic-go](https://github.com/quic-go/quic-go) v0.66.0 (see `go.mod`).
 v0.60.0 is a hard floor, not merely the current requirement: below it, packet
 protection is built with the general `cipher.NewGCM` and a process panics under
@@ -109,8 +109,8 @@ shared result. The dial deadline is `Config.DialTimeout` (default
 getConnection(target, want)
     |-- RLock: check conns[target]
     |   |-- alive? return
-    |   |-- dead? removeConnection + evictStreamsForTarget
-    |-- dialGroup.Do(target+want, dialAndPool)   // runs no user code
+    |   |-- dead? removeConnection + evictStreamsOwnedBy
+    |-- dialGroup.Do(target+want, dialAndPool)   // runs no listener or log handler
     |   |-- turn = dialReports.take(target+want)  // place in report order
     |   |-- net.ResolveUDPAddr
     |   |-- net.SplitHostPort(target) -> host   (empty host => ErrEmptyDialHost)
@@ -118,6 +118,7 @@ getConnection(target, want)
     |   |-- clientTLS.ServerName = host
     |   |-- quicTr.Dial(ctx, addr, clientTLS, quicCfg)
     |   |-- peer identity == want, or close    // exact pin (see Identity pinning)
+    |   |-- PeerVerifier exchange, if one is set, or close   // calls the verifier
     |   |-- Lock: re-check cache, then conns[target] = conn
     |   |             connEpoch[target] = dialEpoch
     |   |-- go preOpenHeartbeatStream(target, conn)
@@ -545,7 +546,7 @@ sendBatch(target, msgs)
     |   |-- sendFrame(target, msgs[:n], payloadSize)
     v
 sendFrame
-    |-- build MessageBatch{BinVer, DeploymentID, SourceEpoch, SourceAddress, Requests}
+    |-- build MessageBatch{BinVer, DeploymentID, SourceEpoch, MaxBinVer, SourceAddress, Requests}
     |-- bufPtr = getBuf(size + FrameHeaderSize)   // sync.Pool
     |-- mb.MarshalTo(payloadBuf)
     |-- non-heartbeat && !DisableCompression: Snappy encode; keep only if smaller
@@ -567,6 +568,9 @@ Key properties:
   error that the worker's `recover` cannot catch.
 - **Best-effort drop on full.** A full channel drops the message, counts
   `queue_full`, and Raft retransmits on the next heartbeat or replicate cycle.
+  With `MaxSendQueueBytes` set, a data message that would take the queue past
+  that size is dropped the same way. A queue holding no counted bytes always
+  takes one message, and heartbeats are not counted.
 - **Per-target send queues.** Each target address gets its own buffered queue and
   a dedicated `sendQueueWorker`, so a slow target cannot block a fast one.
 - **A batch is a coalescing artifact, never all-or-nothing.** Messages whose
@@ -588,9 +592,9 @@ Key properties:
 - **Heartbeat fast path.** A heartbeat-only batch uses `sendHeartbeatBatch`,
   which writes through a `MessageBatch` header prefix pre-serialized once in
   `Start` (`BinVer`, `DeploymentID`, `SourceEpoch`, `MaxBinVer`,
-  `SourceAddress`), computes
-  the frame size from the constant `proto.HeartbeatMessageSize` (100 bytes), and
-  skips compression. The wire result is an ordinary `FlagNone` frame.
+  `SourceAddress`), overwrites its `BinVer` with the lowest committed wire
+  version among the batch's shards, computes the frame size from the constant
+  `proto.HeartbeatMessageSize` (100 bytes), and skips compression. The wire result is an ordinary `FlagNone` frame.
 - **Write deadline.** `sendWriteDeadline` is 2 s, kept short so a peer restart is
   detected quickly instead of stalling replication.
 
@@ -689,8 +693,9 @@ streams:
 
 **There is no in-stream acknowledgment.** The sender writes the chunks and
 closes; it does not wait for the receiver to confirm them. Delivery is confirmed
-at the raft layer instead, through the `SnapshotStatus` path described in
-[Snapshot transfer sequencing](#snapshot-transfer-sequencing).
+at the raft layer instead, by the follower's `ReplicateResp` once its raft has
+processed the install. `SnapshotStatus` tells the leader only how the send
+ended; see [Snapshot transfer sequencing](#snapshot-transfer-sequencing).
 
 **Deadlines.** Every chunk write is preceded by
 `SetWriteDeadline(now + snapshotChunkWriteDeadline)` (30 s), far longer than the
@@ -733,8 +738,10 @@ re-sends of the same snapshot *index*, which are otherwise indistinguishable.
 control messages `snapshotCtrlDeliverAttempts` (5) times with a
 `snapshotCtrlDeliverBackoff` (100 ms) pause, because these messages have no
 protocol-level retransmission: a dropped status leaves the leader's remote
-paused in snapshot state with no ack countdown armed. Full state-machine detail
-lives in [Raft Protocol](../raft-consensus/engineering.md).
+paused in snapshot state until the follower's acknowledgment arrives or the
+backstop countdown armed when the send began (`snapshotTransferTicks`, 60 ticks)
+runs out. Full state-machine detail lives in [Raft
+Protocol](../raft-consensus/engineering.md).
 
 ## Receive path
 
@@ -887,9 +894,10 @@ rejects cannot grow the goroutine count through their diagnostics. The cleanup
 sweep releases the connection-pool lock by `defer`, so a panic in it cannot
 leave the pool locked for the restarted sweep and every sender.
 
-**Critical windows.** The transport runs user code at three kinds of point:
+**Critical windows.** The transport runs user code at four kinds of point:
 a slog handler (any log call), an `EventListener` callback or the revocation
-`OnCertRevoked` notification, and a `MetricsCollector`. None of it runs between
+`OnCertRevoked` notification, a `MetricsCollector`, and the `PeerVerifier` hook,
+which runs during connection setup on a contained goroutine. None of it runs between
 a state change and the cleanup or hand-off that settles it. Inside a window
 like that, a panic or `runtime.Goexit` would skip the settlement. Each window
 is closed one of three ways:
@@ -910,7 +918,7 @@ is closed one of three ways:
 | inbound batch delivered | receive metrics are recorded after `HandleMessage` |
 | dead connections removed from the pool, before their streams are evicted and `OnConnectionFailed` delivered | every eviction runs first; then the logs (contained), then one isolated callback per target |
 | revoked, idle, removed or shutting-down connection found | closed before its log, which is contained |
-| stale outbound found on the receive path | closed, unpooled and its streams evicted before the log |
+| stale outbound found on the receive path | unpooled, handed to its drain goroutine and its streams evicted before the log; closed after `staleOutboundDrainGrace` (1 s), so frames already written still arrive |
 | write failure on the send or heartbeat path | buffer returned and connection or stream evicted before the drop metric and log |
 | stream dropped from the pool, before it is closed | every dropped stream is closed before any log |
 | dial complete, before senders coalesced on it are released | the connection event is reported after `singleflight.Do` returns, by the dialing goroutine only |
@@ -937,8 +945,8 @@ transfers can never starve acceptance of replication and heartbeat streams:
 - `snapSem` (sized to `MaxConcurrentSnapshotRecv`, default 4) bounds concurrent
   **snapshot** receives.
 
-Every accepted stream first acquires a `streamSem` slot and holds it only while
-`handleStream` reads the stream's first frame header. On detecting
+Every accepted stream first acquires a `streamSem` slot. A data stream holds it
+until `handleStream` returns; a snapshot stream gives it up early. On detecting
 `FlagSnapshot`, `handleStream` releases the `streamSem` slot and acquires a
 `snapSem` slot for the duration of the (potentially multi-second) transfer; a
 `streamSemHeld` flag tracks ownership so the slot is released exactly once and
@@ -1153,7 +1161,9 @@ declined snapshot) is not counted. The reason comes from a closed label set (`sh
 closed deliberately: the label
 feeds Prometheus, and a per-transfer string would create unbounded child series.
 A silent return would leave the sender waiting out its ack timeout with no local
-record of why the transfer never landed.
+record of why the transfer never landed. A transfer that ends early (the peer
+closes the stream, or the transport stops) fires `OnSnapshotRejected` and logs a
+warning, but does not increment the counter.
 
 **0-RTT snapshots are refused** under the `policy` reason, for the same replay
 reason message frames are.
@@ -1161,14 +1171,15 @@ reason message frames are.
 **Rate-limit bounds:** A per-chunk sleep is capped at `maxRateLimitChunkSleep`
 (5 s) so a pathologically small configured rate cannot compute a multi-day sleep
 that holds the concurrency semaphore and memory budget for the entire duration.
-The configured rate is still honored on average across chunks. As a complementary
-guard at the config boundary, `TransportConfig.Validate` rejects any non-zero
-`MaxSnapshotReceiveRate` below `MinMaxSnapshotReceiveRate` (64 KB/s); a value of 0
-selects the default. The 5 s ceiling is a defense-in-depth backstop behind that
-minimum-rate floor.
+A chunk whose sleep is capped arrives faster than the configured rate, and the
+difference is not made up later: with 2 MiB chunks, rates below about 410 KiB/s
+are not reached. As a complementary guard at the config boundary,
+`TransportConfig.Validate` rejects any non-zero `MaxSnapshotReceiveRate` below
+`MinMaxSnapshotReceiveRate` (64 KB/s); a value of 0 selects the default. The 5 s
+ceiling is a defense-in-depth backstop behind that minimum-rate floor.
 
 **Memory budget safety:** `receiveChunks` uses a `defer` statement to restore
-`totalBytes` to the memory budget on all exit paths, including early returns
+`charged` to the memory budgets on all exit paths, including early returns
 on error. Without this, early returns after processing N>0 chunks would
 permanently leak the budget for those chunks, eventually starving other
 snapshot receives.
@@ -1253,8 +1264,8 @@ receiver decompresses before unmarshaling.
 `FlagSnapshot` marks **only the first frame** of a snapshot stream, the one
 carrying the `SnapshotHeader`. It is what routes the stream to
 `handleSnapshotStream`. Every subsequent chunk frame on that stream is written
-with `FlagNone`: both `SendSnapshot` and `SendSnapshotStreaming` call
-`WriteFrame(stream, chunkBuf[:chunkN], FlagNone)`.
+with `FlagNone`: both `SendSnapshot` and `SendSnapshotStreaming` write it through
+`writeSnapshotChunkFrame`.
 
 `FlagPeerProof` marks the one peer-proof frame of the peer-verification
 exchange (SPEC row `peer-verification-hook`, plan `docs/plans/1712.md`), sent
@@ -1411,14 +1422,15 @@ at-rest side.
   session until it reconnects. See the [CA rollover runbook](ca-rollover.md).
 - **Issuers of established sessions**: `Checker.SetIssuers` moves an issuer
   the new bundle drops into a retained set instead of forgetting it. The
-  handshake path calls `IsRevoked`, which resolves against the trusted set
-  only, so a retained issuer never admits a connection. The sweep in
+  handshake path calls `IsRevokedUnder`, which resolves against the bundle of
+  the `tls.Config` that verified the chain, so a retained issuer never admits a
+  new handshake. The sweep in
   `revokeCheckConnections` calls `IsRevokedEstablished`, which falls back to
   the retained set, so an old-CA session keeps its issuer-scoped CRL entries
   and its OCSP lookups instead of being closed for want of an issuer. CRL
   signatures verify against both sets. After each sweep
-  `PruneRetainedIssuers` keeps only the retained issuers a surviving leaf
-  needs (`TestReloadMTLS_CADropKeepsSessionUnderEnforcedOCSP`,
+  `PruneRetainedIssuers` keeps only the retained issuers that a surviving leaf
+  needs or that signed a loaded CRL (`TestReloadMTLS_CADropKeepsSessionUnderEnforcedOCSP`,
   `TestReloadMTLS_CADropStillRevokesUnderIssuerScopedCRL`).
 - **Reload against admission**: `Host.ReloadMTLS` and peer admission
   (`StartShard`, a membership add) share `Host.peerAdmitMu`. Admission checks
@@ -1706,9 +1718,10 @@ is dropped at Debug level and counted as `unresolved_target`.
 
 The internal `transport.Config` adds fields the public struct does not
 expose. The host supplies `ListenAddress`, `AdvertiseAddress` (its
-`RaftAddress`), `DeploymentID` and `EventListener` from `HostConfig`, and
-`Metrics` and `ReplicaIdentity` from its own wiring; `DialTimeout` is left at
-its 5 s default. `AdvertiseAddress` takes priority over the OS-reported
+`RaftAddress`), `DeploymentID`, `EventListener` and `MaxSendQueueBytes` (its
+`MaxSendQueueSize`) from `HostConfig`; `Wire`, `PeerVerifier` and `Metrics` from
+its host options; and `ReplicaIdentity` and `OnWireVersionRefused` from its own
+wiring. `DialTimeout` is left at its 5 s default. `AdvertiseAddress` takes priority over the OS-reported
 socket address when stamping `MessageBatch.SourceAddress`, which is what lets a
 node behind NAT or in a container advertise a reachable external address rather
 than `0.0.0.0` or `[::]`.
