@@ -512,8 +512,9 @@ The sync uses `--delete`, so a file removed locally cannot linger remotely and
 turn a broken build green. `.git` is excluded: the target ships the working
 tree including uncommitted edits, so a target that reads git fails on the
 remote: `check-tool-versions` (and so `ci` and `ci-full`) and every target that
-names the integration image (`integration-test*`, `docker-build-it`,
-`it-image`, `trivy-image`), whose tag hashes the files `git ls-files` lists.
+names the integration image (`integration-test*`, `docker-build`,
+`docker-build-it`, `docker-clean`, `docker-integration-down`, `it-image`,
+`trivy-image`), whose tag hashes the files `git ls-files` lists.
 The build output under `build/` stays behind, but `build/docker`, which the
 image targets build from, ships.
 

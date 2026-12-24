@@ -121,6 +121,19 @@ func TestRemoteToolsPassesWithEveryTool(t *testing.T) {
 	}
 }
 
+// TestToolchainImageInstallsRsync requires rsync in the toolchain image's
+// package step: CI runs this package there, and without rsync
+// TestRemoteSyncSendsBuildDocker skips instead of checking the sync rules.
+func TestToolchainImageInstallsRsync(t *testing.T) {
+	pkgs := toolchainApkPackages(readRepoFile(t, filepath.Join(repoRoot, toolchainDockerfile)))
+	for _, p := range pkgs {
+		if name, _, _ := strings.Cut(p, "="); name == "rsync" {
+			return
+		}
+	}
+	t.Fatalf("the toolchain stage of %s does not install rsync; packages: %v", toolchainDockerfile, pkgs)
+}
+
 // TestRemoteSyncSendsBuildDocker dry-runs the remote-sync rsync, with the
 // Makefile's RSYNC_EXCLUDE, over a tree holding the devcontainer and some
 // build output.

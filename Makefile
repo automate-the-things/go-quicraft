@@ -1384,7 +1384,7 @@ ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutat
 #
 #   make remote-ci-integration REMOTE_HOST=build-host.example # one CI suite, off-box
 #   make remote-test REMOTE_HOST=build-host.example           # remote-<target> runs <target> there
-#   make remote-lint REMOTE_HOST=build-host.example REMOTE_USER=ci
+#   make remote-build REMOTE_HOST=build-host.example REMOTE_USER=ci
 #
 # REMOTE_USER is optional. REMOTE_WORKDIR is where the tree lands; it is not
 # named REMOTE_DIR because test/performance/run-remote.sh already uses that.
@@ -1393,8 +1393,9 @@ ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutat
 # rsync --delete keeps the remote tree an exact mirror. .git is excluded: the
 # working tree, including uncommitted edits, is what ships. A target that reads
 # git fails there: check-tool-versions (so ci and ci-full) and every target
-# that names the integration image (integration-test*, docker-build-it,
-# it-image, trivy-image), whose tag hashes the files `git ls-files` lists.
+# that names the integration image (integration-test*, docker-build,
+# docker-build-it, docker-clean, docker-integration-down, it-image,
+# trivy-image), whose tag hashes the files `git ls-files` lists.
 # The build output under $(BUILD_DIR) stays behind, but $(BUILD_DIR)/docker
 # (the devcontainer the image targets build from) ships.
 # ============================================================================
