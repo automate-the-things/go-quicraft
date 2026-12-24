@@ -488,11 +488,10 @@ type HostConfig struct {
 
 	// MaxRetainedEpochs is the maximum number of old encryption key
 	// epochs to retain after rotation. Epochs older than
-	// currentEpoch - MaxRetainedEpochs are purged from memory, except those
-	// a retained snapshot or a live log record still needs.
-	// Zero disables only the purge after a rotation: rotation purges
-	// nothing. It does not disable the purge a snapshot save makes, which
-	// purges unneeded epochs whatever this value is.
+	// currentEpoch - MaxRetainedEpochs are purged from memory.
+	// Zero means a rotation purges nothing: only a snapshot save of a shard
+	// that uses the WithBarrier barrier purges epochs, those it no longer
+	// needs. When every shard has a barrier of its own, none is purged.
 	// Default: 0.
 	MaxRetainedEpochs uint64
 
