@@ -42,6 +42,53 @@ func testPolicy(maxTotalSessions, maxResponses, expiryEntries uint64) proto.Sess
 	}
 }
 
+// closeCountingKV is a testKV that counts its Close calls.
+type closeCountingKV struct {
+	*testKV
+	closes atomic.Int32
+}
+
+func (kv *closeCountingKV) Close(_ context.Context) error {
+	kv.closes.Add(1)
+	return nil
+}
+
+// TestNewStateMachine_SessionPolicyMismatchClosesTheUserSM verifies that a
+// NewStateMachine refused for a session policy mismatch closes the state
+// machine the factory made, once, since the caller never receives it, and that
+// a retry with the corrected policy builds a working state machine.
+func TestNewStateMachine_SessionPolicyMismatchClosesTheUserSM(t *testing.T) {
+	committed := testPolicy(50, 100, 0)
+	refused := &closeCountingKV{testKV: newTestKV()}
+	_, err := NewStateMachine(1, 1, func(_, _ uint64) interface{} { return refused },
+		t.TempDir(), testPolicy(100, 100, 0), func() proto.SessionPolicy { return committed }, false)
+	if !errors.Is(err, ErrSessionPolicyMismatch) {
+		t.Fatalf("NewStateMachine = %v, want ErrSessionPolicyMismatch", err)
+	}
+	if n := refused.closes.Load(); n != 1 {
+		t.Fatalf("refused state machine closed %d times, want 1", n)
+	}
+
+	retry := &closeCountingKV{testKV: newTestKV()}
+	rsm, err := NewStateMachine(1, 1, func(_, _ uint64) interface{} { return retry },
+		t.TempDir(), committed, func() proto.SessionPolicy { return committed }, false)
+	if err != nil {
+		t.Fatalf("NewStateMachine with the committed policy: %v", err)
+	}
+	if n := retry.closes.Load(); n != 0 {
+		t.Fatalf("accepted state machine closed %d times before Close, want 0", n)
+	}
+	if err := rsm.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if n := retry.closes.Load(); n != 1 {
+		t.Fatalf("accepted state machine closed %d times after Close, want 1", n)
+	}
+	if n := refused.closes.Load(); n != 1 {
+		t.Fatalf("refused state machine closed %d times after the retry, want 1", n)
+	}
+}
+
 // testKV is a simple in-memory key-value store implementing StateMachine.
 type testKV struct {
 	mu   sync.Mutex
