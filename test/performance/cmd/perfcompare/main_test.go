@@ -69,7 +69,10 @@ func writeSuiteJSON(t *testing.T, dir, system string) {
 	suite := perfresult.NewBenchmarkSuite(system, "test")
 	rec := perfresult.NewLatencyRecorder(1)
 	rec.Record(time.Millisecond)
-	suite.AddResult(perfresult.ScenarioProposeSEQWAL, 1, time.Millisecond, rec)
+	// Every scenario the harness always runs, or reading refuses the suite.
+	for _, scenario := range perfresult.RequiredScenarios(system) {
+		suite.AddResult(scenario, 1, time.Millisecond, rec)
+	}
 
 	data, err := json.MarshalIndent(suite, "", "  ")
 	if err != nil {
@@ -154,6 +157,39 @@ func TestGenerateSucceedsWhenAllRequestedSystemsPresent(t *testing.T) {
 	for _, sys := range []string{"etcd", "dragonboat", "openraft"} {
 		if _, err := os.Stat(filepath.Join(profileDir, sys+".md")); err != nil {
 			t.Fatalf("expected report %s.md: %v", sys, err)
+		}
+	}
+}
+
+// TestGenerateRefusesIncompleteSuite pins that generation refuses a stored
+// suite with one zero-operation row and one missing row, and names both.
+func TestGenerateRefusesIncompleteSuite(t *testing.T) {
+	profileDir := newProfileDir(t, knownSystems...)
+	path := filepath.Join(profileDir, "results", "etcd.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read etcd suite: %v", err)
+	}
+	var suite perfresult.BenchmarkSuite
+	if err := json.Unmarshal(data, &suite); err != nil {
+		t.Fatalf("parse etcd suite: %v", err)
+	}
+	suite.Results[perfresult.ScenarioCommitLatencyWAL].Ops = 0
+	delete(suite.Results, perfresult.ScenarioElection5NWAL)
+	if data, err = json.Marshal(&suite); err != nil {
+		t.Fatalf("marshal etcd suite: %v", err)
+	}
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatalf("write etcd suite: %v", err)
+	}
+
+	err = runGenerate([]string{"--profile=" + profileDir})
+	if err == nil {
+		t.Fatal("runGenerate accepted a suite with an empty and a missing scenario")
+	}
+	for _, name := range []string{perfresult.ScenarioCommitLatencyWAL, perfresult.ScenarioElection5NWAL} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("error does not name %s: %v", name, err)
 		}
 	}
 }
