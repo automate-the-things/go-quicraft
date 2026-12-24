@@ -196,3 +196,141 @@ func TestEngine_SoleVoterSendsNoReplicateBeforeTermIsDurable(t *testing.T) {
 		}
 	}
 }
+
+
+// soleVoterWorker is a sole voter with an observer, loaded on a step worker
+// that the test drives by hand. Nothing reads commitC, so an update the
+// worker extracts is never saved: the term the voter wins stays not durable.
+type soleVoterWorker struct {
+	sw      *stepWorker
+	node    *Node
+	sender  *testSender
+	commitC chan *commitItem
+	term    uint64 // the term the voter wins
+}
+
+func newSoleVoterWorker(t *testing.T, commitCap int) *soleVoterWorker {
+	t.Helper()
+	const startTerm = 1
+	lr := logdb.NewLogReader(1, 1, memdb.New())
+	if err := lr.ApplySnapshot(proto.Snapshot{Membership: proto.Membership{
+		Addresses: map[uint64]string{1: "localhost:0"},
+		Observers: map[uint64]string{2: "localhost:0"},
+	}}); err != nil {
+		t.Fatalf("ApplySnapshot: %v", err)
+	}
+	lr.SetState(proto.State{Term: startTerm})
+	cfg := config.Config{ShardID: 1, ReplicaID: 1, ElectionRTT: 10, HeartbeatRTT: 1}
+	cfg.SetDefaults()
+	peer, err := raft.NewPeer(cfg, lr, nil)
+	if err != nil {
+		t.Fatalf("NewPeer: %v", err)
+	}
+	stopC := make(chan struct{})
+	t.Cleanup(func() { close(stopC) })
+	v := &soleVoterWorker{
+		sender:  newTestSender(),
+		commitC: make(chan *commitItem, commitCap),
+		term:    startTerm + 1,
+	}
+	v.sw = newStepWorker(0, time.Millisecond, v.sender, NewWorkSignal(1), v.commitC, nil, stopC, nil)
+	v.node = NewNode(peer, newTestApplier(newTestSM()), lr, cfg, nil, "", nil)
+	v.sw.loadNode(v.node)
+	return v
+}
+
+// winElection ticks the voter until it leads; the election and its probe to
+// the observer happen inside one tick.
+func (v *soleVoterWorker) winElection(t *testing.T) {
+	t.Helper()
+	for i := 0; i < 100 && !v.node.peer.IsLeader(); i++ {
+		v.sw.tick()
+	}
+	if !v.node.peer.IsLeader() || v.node.peer.Term() != v.term {
+		t.Fatalf("the sole voter does not lead at term %d (leader %v, term %d)",
+			v.term, v.node.peer.IsLeader(), v.node.peer.Term())
+	}
+}
+
+// heldOrFail fails the test when a Replicate of the unsaved term has been sent.
+func (v *soleVoterWorker) heldOrFail(t *testing.T, after string) {
+	t.Helper()
+	if got := replicatesOfTerm(v.sender.sentMessages(), v.term); len(got) != 0 {
+		t.Fatalf("%s: %d Replicate of term %d sent before its SaveState", after, len(got), v.term)
+	}
+}
+
+// extractElection runs processReady until the election update is handed to
+// the commit worker, which leaves commitPending set: the save is in flight.
+func (v *soleVoterWorker) extractElection(t *testing.T) {
+	t.Helper()
+	v.sw.processReady()
+	if !v.node.commitPending.Load() || len(v.commitC) == 0 {
+		t.Fatal("processReady did not hand the election update to the commit worker")
+	}
+}
+
+// resumeProbe steps the observer's HeartbeatResp of the new term, which
+// resumes the unanswered probe: raft makes a Replicate of the unsaved term.
+func (v *soleVoterWorker) resumeProbe(t *testing.T) {
+	t.Helper()
+	if !v.node.Deliver(proto.Message{Type: proto.HeartbeatResp, ShardID: 1, From: 2, To: 1, Term: v.term}) {
+		t.Fatal("Deliver refused the observer's HeartbeatResp")
+	}
+	v.sw.processCommitPendingInbox(1, v.node)
+}
+
+// TestStepWorker_FullCommitChannelHoldsReplicateOfUnsavedTerm: while the
+// commit channel is full, processReady skips the update and sends only
+// free-order messages (step.go, the outCap check). A Replicate of a term
+// not yet saved is not one of them.
+func TestStepWorker_FullCommitChannelHoldsReplicateOfUnsavedTerm(t *testing.T) {
+	v := newSoleVoterWorker(t, 1)
+	v.commitC <- &commitItem{} // the commit worker is behind
+	v.winElection(t)
+	v.sw.processReady()
+	v.heldOrFail(t, "processReady with a full commit channel")
+	if v.node.commitPending.Load() {
+		t.Fatal("processReady extracted an update into a full commit channel")
+	}
+}
+
+// TestStepWorker_CommitPendingPhase2HoldsReplicateOfUnsavedTerm: a proposal
+// that arrives after the HeartbeatResp is stepped in phase 2 of the
+// commit-pending path, whose free-order drain must hold the Replicate the
+// HeartbeatResp made.
+func TestStepWorker_CommitPendingPhase2HoldsReplicateOfUnsavedTerm(t *testing.T) {
+	v := newSoleVoterWorker(t, 4)
+	v.winElection(t)
+	v.extractElection(t)
+	v.resumeProbe(t)
+	v.heldOrFail(t, "phase 1 after the HeartbeatResp")
+	var at uint64
+	if !v.node.DeliverTrackedProposal([]proto.Entry{{Cmd: []byte("after")}}, &at) {
+		t.Fatal("DeliverTrackedProposal refused the proposal")
+	}
+	v.sw.processCommitPendingInbox(1, v.node)
+	if taken, _ := v.node.ProposalTaken(&at); !taken {
+		t.Fatal("phase 2 did not hand the proposal to raft")
+	}
+	v.heldOrFail(t, "phase 2 after the second proposal")
+}
+
+// TestStepWorker_TickHoldsReplicateOfUnsavedTerm: while commitPending is set
+// every tick drains free-order messages (tickNodeLocked). The Replicate the
+// HeartbeatResp made is waiting in raft then, and no tick may send it.
+func TestStepWorker_TickHoldsReplicateOfUnsavedTerm(t *testing.T) {
+	v := newSoleVoterWorker(t, 4)
+	v.winElection(t)
+	v.extractElection(t)
+	v.resumeProbe(t)
+	v.heldOrFail(t, "phase 1 after the HeartbeatResp")
+	before := len(v.sender.sentMessages())
+	for range 5 {
+		v.sw.tick()
+	}
+	if len(v.sender.sentMessages()) == before {
+		t.Fatal("five ticks of a leader under commitPending sent no heartbeat")
+	}
+	v.heldOrFail(t, "ticks under commitPending")
+}
