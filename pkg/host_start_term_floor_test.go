@@ -295,6 +295,49 @@ func TestRecoverEntryRange_PanickingLoggerDoesNotFailTheRepair(t *testing.T) {
 	}
 }
 
+// TestStartTermFloor_PanickingLoggerOnShardStartedDoesNotFailTheStart: the
+// "shard started" line is logged after the shard is published. A handler
+// that panics on it must not unwind StartShard, which returns nil, and the
+// shard serves a proposal.
+func TestStartTermFloor_PanickingLoggerOnShardStartedDoesNotFailTheStart(t *testing.T) {
+	const shardID uint64 = 65
+	handler := &termFloorPanicHandler{message: "shard started", seen: make(chan struct{}, 1)}
+	h, err := NewHost(testHostConfig(t), WithLogDB(memdb.New()), WithoutTransport(), WithoutEncryption(),
+		WithLogger(slog.New(handler)))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer h.Close()
+
+	members := map[uint64]string{1: "127.0.0.1:5000"}
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		err = h.StartShard(members, false, kv.NewMemoryCreateFunc(), testShardConfig(shardID, 1))
+	}()
+	if recovered != nil {
+		t.Fatalf("StartShard let the logger's panic reach the caller: %v", recovered)
+	}
+	if err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	select {
+	case <-handler.seen:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the shard started line was not emitted within 10s")
+	}
+	waitForLeader(t, h, shardID)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd, err := kv.EncodePut([]byte("after-start"), []byte("v"))
+	if err != nil {
+		t.Fatalf("EncodePut: %v", err)
+	}
+	if _, err := h.SyncPropose(ctx, shardID, cmd); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
+	}
+}
+
 // TestStartTermFloor_ImportedReplicaProposesAboveTheSnapshotTerm reproduces
 // what an import on 1.0.0-rc.2 left: the snapshot recorded and the log floor
 // advanced, the hard state still at the replica's own lower term. A start

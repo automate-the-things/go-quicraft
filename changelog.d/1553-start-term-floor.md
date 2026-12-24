@@ -9,7 +9,11 @@
   snapshot's, whether or not it was started on 1.0.0-rc.2, as long as that
   snapshot is still the one its log store records. A replica that has since
   recorded a newer snapshot at a lower term is not raised.
-- host: a logger that panics or stalls on the term-floor warning, or on the
-  warnings of the log gap repair, no longer fails or stalls `StartShard`: the
-  start logs them through the contained path, as it does its other recovery
-  warnings.
+- host: a logger that panics or stalls on any line `StartShard` logs no
+  longer fails or stalls the start: the term-floor warning, the two lines of
+  the log gap repair, the "shard started" line, the "shard start aborted"
+  lines, the sealed-barrier refusal and the state machine and snapshot file
+  close failures of a failed or aborted start all go through the contained
+  path, as the start's other recovery warnings do. A handler that panics or
+  blocks on "shard started" no longer unwinds or holds a start whose shard
+  already runs.

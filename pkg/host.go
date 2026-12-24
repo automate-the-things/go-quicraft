@@ -5287,8 +5287,11 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 			return barrierErr
 		}
 		if shardBarrier != nil && shardBarrier.IsSealed() {
-			h.logger.Error("refusing to start shard: its at-rest barrier is sealed",
-				"shard_id", cfg.ShardID)
+			logger, shardID := h.logger, cfg.ShardID
+			supervise.LogContained(func() {
+				logger.Error("refusing to start shard: its at-rest barrier is sealed",
+					"shard_id", shardID)
+			})
 			return ErrBarrierSealed
 		}
 		if err := h.verifyShardLogDBBarrier(cfg.ShardID, shardBarrier); err != nil {
@@ -5799,8 +5802,11 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	defer func() {
 		if !smPublished {
 			if cerr := stateMachine.Close(); cerr != nil {
-				h.logger.Warn("state machine close failed during StartShard rollback",
-					"shard_id", cfg.ShardID, "error", cerr)
+				logger, shardID := h.logger, cfg.ShardID
+				supervise.LogContained(func() {
+					logger.Warn("state machine close failed during StartShard rollback",
+						"shard_id", shardID, "error", cerr)
+				})
 			}
 		}
 	}()
@@ -5977,10 +5983,13 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 			recoverReader, readerErr := engine.DecompressingSnapshotReader(f, ss.Compression)
 			if readerErr != nil {
 				if closeErr := f.Close(); closeErr != nil {
-					h.logger.Debug("snapshot file close failed after reader build error",
-						"shard_id", cfg.ShardID,
-						"replica_id", cfg.ReplicaID,
-						"error", closeErr)
+					logger, shardID, replicaID := h.logger, cfg.ShardID, cfg.ReplicaID
+					supervise.LogContained(func() {
+						logger.Debug("snapshot file close failed after reader build error",
+							"shard_id", shardID,
+							"replica_id", replicaID,
+							"error", closeErr)
+					})
 				}
 				return &HostInitError{Field: "snapshot_compression", Err: readerErr}
 			}
@@ -6254,15 +6263,21 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 			// usable — so the state machine's Close error is logged rather
 			// than returned in its place.
 			if cerr := h.teardownShard(ns, cfg.ShardID, ErrClosed); cerr != nil {
-				h.logger.Warn("state machine close failed while aborting shard start",
-					"shard_id", cfg.ShardID, "error", cerr)
+				logger, shardID := h.logger, cfg.ShardID
+				supervise.LogContained(func() {
+					logger.Warn("state machine close failed while aborting shard start",
+						"shard_id", shardID, "error", cerr)
+				})
 			}
 			h.closingShards.CompareAndDelete(cfg.ShardID, ns)
 		} else {
 			h.engine.UnloadNode(cfg.ShardID)
 		}
-		h.logger.Warn("shard start aborted: host is closing or the shard was stopped",
-			"shard_id", cfg.ShardID, "replica_id", cfg.ReplicaID)
+		logger, shardID, replicaID := h.logger, cfg.ShardID, cfg.ReplicaID
+		supervise.LogContained(func() {
+			logger.Warn("shard start aborted: host is closing or the shard was stopped",
+				"shard_id", shardID, "replica_id", replicaID)
+		})
 		return ErrClosed
 	}
 
@@ -6283,8 +6298,11 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// shard: the check above saw stopped false, so its UnloadNode runs after
 	// LoadNode and there is nothing to undo.
 	if !h.registerStartedShard(ns, cfg.ShardID, effectiveNodes) {
-		h.logger.Warn("shard start aborted: host is closing or the shard was stopped",
-			"shard_id", cfg.ShardID, "replica_id", cfg.ReplicaID)
+		logger, shardID, replicaID := h.logger, cfg.ShardID, cfg.ReplicaID
+		supervise.LogContained(func() {
+			logger.Warn("shard start aborted: host is closing or the shard was stopped",
+				"shard_id", shardID, "replica_id", replicaID)
+		})
 		return ErrClosed
 	}
 
@@ -6300,13 +6318,19 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 		})
 	}
 
-	h.logger.Info("shard started",
-		"shard_id", cfg.ShardID,
-		"replica_id", cfg.ReplicaID,
-		"sm_type", proto.StateMachineTypeName(ns.smType),
-		"members", len(members),
-		"join", join,
-	)
+	// The embedder's logger is user code: a handler that panics or blocks on
+	// this line must not unwind or hold a start whose shard already runs.
+	logger, shardID, replicaID := h.logger, cfg.ShardID, cfg.ReplicaID
+	smType, memberCount, joined := proto.StateMachineTypeName(ns.smType), len(members), join
+	supervise.LogContained(func() {
+		logger.Info("shard started",
+			"shard_id", shardID,
+			"replica_id", replicaID,
+			"sm_type", smType,
+			"members", memberCount,
+			"join", joined,
+		)
+	})
 
 	return nil
 }
