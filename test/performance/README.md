@@ -130,7 +130,9 @@ make perf-generate PERF_PROFILE=<profile> PERF_SYSTEMS="quicraft dragonboat open
 
 Reading a results file, and generating from one, also refuses a suite with a
 scenario that recorded zero operations or that is missing from the set its
-system runs, and names each such scenario. The documented exceptions below
+system runs, and names each such scenario. It also refuses a file whose suite
+names another system than the file does, and perfcompare refuses such a run
+before saving it. The documented exceptions below
 (OpenRaft has no single-node election rows) are not counted as missing.
 
 Latency percentiles cover successful operations only. A failed operation is
@@ -262,7 +264,7 @@ hidden:
 | etcd-io/raft | A timed election bootstraps a new group. | QuicRaft and Dragonboat restart an existing group instead; the etcd election rows do not time the same path. |
 | etcd-io/raft | The library leaves transport, storage and the event loop to the user. The harness follows etcd's own pattern: one `fsync` per Ready, and the leader sends while it persists. | Measures etcd/raft used the way etcd uses it. |
 | QuicRaft, Dragonboat, etcd-io/raft, OpenRaft | QuicRaft's single-node sequential loops (proposal, `SyncRead`, stale read, commit latency), Dragonboat's single-node `SyncRead` loop and both of its stale-read loops, the etcd sequential loops (single proposal, commit latency) and every OpenRaft loop stop at the first failed operation. | A failure there ends the benchmark instead of appearing as `, N failed`. |
-| QuicRaft, etcd-io/raft, Dragonboat | QuicRaft's multi-node and concurrent loops and the etcd concurrent loops count every kind of error up to the shared floor; Dragonboat's other proposal and read loops count only errors `tolerable` classifies as transient and stop at a permanent one. | A permanent error fails such a Dragonboat run at once, where the QuicRaft and etcd loops named here count it toward the floor. |
+| QuicRaft, etcd-io/raft, Dragonboat | QuicRaft's multi-node and concurrent proposal and read loops and the etcd concurrent proposal loops count every kind of error up to the shared floor; Dragonboat's other proposal and read loops count only errors `tolerable` classifies as transient and stop at a permanent one. | A permanent error fails such a Dragonboat run at once, where the QuicRaft and etcd loops named here count it toward the floor. |
 
 `bench-02` was measured before the current fairness rules; its numbers do not
 follow every row of the tables above. `bench-01` was measured before the etcd

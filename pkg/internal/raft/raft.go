@@ -3117,6 +3117,17 @@ func (r *raft) broadcastAppend() {
 	}
 }
 
+// replicateQueued reports whether a Replicate of the current term to the
+// given peer still waits in the outbound buffer.
+func (r *raft) replicateQueued(to uint64) bool {
+	for i := range r.msgs {
+		if r.msgs[i].Type == proto.Replicate && r.msgs[i].To == to && r.msgs[i].Term == r.term {
+			return true
+		}
+	}
+	return false
+}
+
 // sendAppend sends append (Replicate) messages to the given peer. In
 // Replicate state, multiple batches are sent in a pipeline loop: after
 // each send, optimisticUpdate advances rm.next, so the next iteration
@@ -4048,6 +4059,11 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 	// to send pending entries:
 	//   - Probe: clear probeSent to unblock the single in-flight probe.
 	//     The original MsgApp may have been lost during connection setup.
+	//     A probe that has not left yet cannot have been lost, so while a
+	//     Replicate of this term to the peer still waits in r.msgs (held
+	//     until the term is durable, see drainReleasable) it is not
+	//     repeated; the term check keeps a leftover of an older term from
+	//     suppressing the current probe.
 	//   - Replicate with stalled inflights: the leader has optimistically
 	//     advanced next past the last log entry but still has unacknowledged
 	//     in-flight messages. This means the transport silently dropped
@@ -4093,7 +4109,9 @@ func (r *raft) handleHeartbeatResp(msg proto.Message) error {
 	forceSend := false
 	switch {
 	case rm.state == remoteProbe:
-		rm.probeSent = false
+		if !r.replicateQueued(msg.From) {
+			rm.probeSent = false
+		}
 	case rm.state == remoteReplicate &&
 		rm.next > r.log.lastIndex() &&
 		rm.inflights.Count() > 0:
@@ -5854,9 +5872,11 @@ func (r *raft) drainFreeOrderMessages(heartbeatRespFree bool) []proto.Message {
 // releasable is the free-order rule this package applies on every drain and
 // split: IsFreeOrder, except that a Replicate is ordered while
 // replicateFree is false, that is while the term or vote it is sent under is
-// not yet on stable storage (Peer.termDurable). Raft Figure 2 has a server
-// save currentTerm and votedFor before it responds to or sends any RPC, so a
-// leader must not hand out entries of a term it could forget in a crash.
+// not yet on stable storage (Peer.termDurable). The reason is Log Matching: a
+// leader that forgets its term in a crash can win the same term again and
+// hand out a different entry at the same index and term. Raft Figure 2 asks
+// only that currentTerm and votedFor be saved before a server responds to
+// RPCs.
 func releasable(m *proto.Message, replicateFree bool) bool {
 	if m.Type == proto.Replicate {
 		return replicateFree

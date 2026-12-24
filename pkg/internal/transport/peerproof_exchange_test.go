@@ -127,10 +127,12 @@ func runExchange(t *testing.T, bound time.Duration, dial, accept exchangeSide) (
 	outer, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
 	defer cancel()
 	acceptDone := make(chan error, 1)
-	// accepted closes once the listener hands the connection over, always
-	// before the acceptor's result goes to acceptDone (a failed Accept sends
-	// to acceptDone without closing it). The dialing side waits for it
-	// before its exchange: quic-go surfaces a
+	// acceptFailed takes only an error of ln.Accept. An accepting side that
+	// finishes at once must not be taken for one: its result can be ready
+	// together with accepted.
+	acceptFailed := make(chan error, 1)
+	// accepted closes once the listener hands the connection over. The
+	// dialing side waits for it before its exchange: quic-go surfaces a
 	// server connection only when the server's handshake completes, and a
 	// dialer that refuses at once (a failing Prove) would otherwise close the
 	// connection before then, so ln.Accept would wait out the whole test.
@@ -138,7 +140,7 @@ func runExchange(t *testing.T, bound time.Duration, dial, accept exchangeSide) (
 	go func() {
 		conn, err := ln.Accept(outer)
 		if err != nil {
-			acceptDone <- err
+			acceptFailed <- err
 			return
 		}
 		close(accepted)
@@ -161,17 +163,8 @@ func runExchange(t *testing.T, bound time.Duration, dial, accept exchangeSide) (
 	defer func() { _ = conn.CloseWithError(0, "") }()
 	select {
 	case <-accepted:
-	case err := <-acceptDone:
-		// The acceptor closes accepted before it can fill acceptDone, so both
-		// may be ready here and select picks either. A closed accepted means
-		// the listener did surface the connection: put the acceptor's result
-		// back for the wait below.
-		select {
-		case <-accepted:
-			acceptDone <- err
-		default:
-			t.Fatalf("the listener never surfaced the connection: %v", err)
-		}
+	case err := <-acceptFailed:
+		t.Fatalf("the listener never surfaced the connection: %v", err)
 	}
 	ctx, c := context.WithTimeout(outer, bound)
 	defer c()
