@@ -12355,6 +12355,7 @@ func (h *Host) ShardCount() int {
 //     log write its own sealed barrier refused is reported without a
 //     leader, but that does not by itself make the host not-ready: the
 //     window follows the replica's own leader view, which the hold freezes
+//     while it lasts; a retry of the refused write can change that view
 //   - "ok"        if all shards are healthy (HTTP 200)
 func (h *Host) HealthCheck() *HealthStatus {
 	sealed := h.barrier != nil && h.barrier.IsSealed()

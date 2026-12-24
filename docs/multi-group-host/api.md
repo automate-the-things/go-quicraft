@@ -1222,8 +1222,10 @@ A shard in `ShardLagging`, `ShardRecovering` or `ShardSnapshotting`, or in
 to alert on those. A shard held on a log write its own sealed barrier refused
 is reported without a leader (`LeaderID` 0, `ShardNoLeader`), but that does not
 by itself make the host `"not-ready"`: the not-ready window follows the
-replica's own view of the leader, which the hold freezes, so the hold alone
-opens no leaderless window. `DiskOK` is
+replica's own view of the leader, which the hold freezes, so while the hold
+lasts it opens no leaderless window. Each retry of the refused write lets the
+replica step again and may change that view (to no leader, for one), and the
+window then follows it as for any replica. `DiskOK` is
 reported but does not affect `Status`.
 
 `DiagnosticsDropped` counts the library's log records dropped since the
@@ -3092,7 +3094,9 @@ paused one, reports `LeaderID` 0, `IsLeader` false and, unless a snapshot or the
 failure latch says more, `Health` `ShardNoLeader` until the refused write is
 retried after the unseal. A barrier that gives no unseal notification is retried
 once a second, so the held report lasts at least until the next retry finds it
-unsealed. Callers that want voters only, for quorum or
+unsealed. During each retry the replica is briefly not held and reports its
+own view until the write is refused again, so a single read can land in one.
+Callers that want voters only, for quorum or
 health arithmetic, filter on `Role`.
 
 ### ReplicaProgress
