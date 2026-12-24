@@ -197,7 +197,6 @@ func TestEngine_SoleVoterSendsNoReplicateBeforeTermIsDurable(t *testing.T) {
 	}
 }
 
-
 // soleVoterWorker is a sole voter with an observer, loaded on a step worker
 // that the test drives by hand. Nothing reads commitC, so an update the
 // worker extracts is never saved: the term the voter wins stays not durable.
@@ -333,4 +332,60 @@ func TestStepWorker_TickHoldsReplicateOfUnsavedTerm(t *testing.T) {
 		t.Fatal("five ticks of a leader under commitPending sent no heartbeat")
 	}
 	v.heldOrFail(t, "ticks under commitPending")
+}
+
+
+// takeCommit takes the update the step worker handed to the commit worker.
+func (v *soleVoterWorker) takeCommit(t *testing.T) *commitItem {
+	t.Helper()
+	select {
+	case item := <-v.commitC:
+		return item
+	default:
+		t.Fatal("the step worker handed no update to the commit worker")
+		return nil
+	}
+}
+
+// TestCommitWorker_SealedSaveHoldsReplicateOfUnsavedTerm: the barrier refuses
+// the election update's save, so the commit worker holds the shard
+// (holdSealed) and releases it on unseal (releaseHeld). Neither the hold nor
+// the release saves the term: no Replicate of it may leave until the update
+// the step worker derives again is saved.
+func TestCommitWorker_SealedSaveHoldsReplicateOfUnsavedTerm(t *testing.T) {
+	v := newSoleVoterWorker(t, 4)
+	f := newSealHoldFixture(t, 1)
+	v.winElection(t)
+	v.extractElection(t)
+	item := v.takeCommit(t)
+	f.submit([]*Node{v.node}, []proto.Update{item.update})
+	f.cw.processBatch()
+	if v.node.IsFailed() || !v.node.sealHeld.Load() {
+		t.Fatal("the sealed save of the election update did not hold the shard")
+	}
+	v.resumeProbe(t)
+	v.sw.tick()
+	v.heldOrFail(t, "the shard held after the refused save")
+
+	close(f.unsealC)
+	f.awaitWake(t)
+	if v.node.sealHeld.Load() || v.node.commitPending.Load() {
+		t.Fatal("the unseal did not release the shard")
+	}
+	v.resumeProbe(t)
+	v.sw.processReady()
+	v.heldOrFail(t, "the release, before the save")
+
+	// The update derived again is saved now; then the Replicate may go.
+	item = v.takeCommit(t)
+	f.ldb.sealed.Store(false)
+	f.submit([]*Node{v.node}, []proto.Update{item.update})
+	f.cw.processBatch()
+	if v.node.IsFailed() || v.node.sealHeld.Load() {
+		t.Fatal("the save after the unseal did not go through")
+	}
+	v.resumeProbe(t)
+	if got := replicatesOfTerm(v.sender.sentMessages(), v.term); len(got) == 0 {
+		t.Fatalf("no Replicate of term %d after its SaveState", v.term)
+	}
 }
