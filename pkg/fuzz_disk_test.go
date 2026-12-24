@@ -81,8 +81,11 @@ func FuzzParseHostIdentity(f *testing.F) {
 
 // FuzzReadSnapshotArtifactHeader feeds arbitrary bytes to
 // readSnapshotArtifactHeader. A refusal is a *SnapshotArtifactError with a
-// zero header and no raw bytes. An accepted header has a non-zero index and a
-// compression this binary reads, and its raw bytes are the input's prefix.
+// zero header and no raw bytes. An accepted input starts with the artifact
+// magic and a version this binary reads. Its header holds the index, term,
+// on-disk index and compression at their offsets in the input, with a non-zero
+// index and a compression this binary reads, and its raw bytes are the input's
+// prefix, as long as the fixed header plus the membership length it declares.
 // The decode allocates at most proto.MaxDecodeMemoryFactor bytes per input
 // byte, plus the membership buffer the header declares when that is within
 // maxSnapshotArtifactMembLen (the buffer is sized before it is read), plus a
@@ -104,6 +107,12 @@ func FuzzReadSnapshotArtifactHeader(f *testing.F) {
 	atCap := append([]byte(nil), oversize...)
 	binary.LittleEndian.PutUint32(atCap[38:42], maxSnapshotArtifactMembLen)
 	f.Add(atCap)
+	badMagic := append([]byte(nil), fixture...)
+	badMagic[0] ^= 0xFF
+	f.Add(badMagic)
+	nextVersion := append([]byte(nil), fixture...)
+	binary.LittleEndian.PutUint32(nextVersion[8:12], snapshotArtifactVersion+1)
+	f.Add(nextVersion)
 	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, in []byte) {
@@ -134,6 +143,27 @@ func FuzzReadSnapshotArtifactHeader(f *testing.F) {
 				t.Fatalf("refusal returned header %+v and %d raw bytes", hdr, len(raw))
 			}
 			return
+		}
+		if !bytes.Equal(in[0:8], snapshotArtifactMagic[:]) {
+			t.Fatalf("accepted magic %x", in[0:8])
+		}
+		if v := binary.LittleEndian.Uint32(in[8:12]); v != snapshotArtifactVersion && v != previousSnapshotArtifactVersion {
+			t.Fatalf("accepted version %d; supported are %d and %d", v, snapshotArtifactVersion, previousSnapshotArtifactVersion)
+		}
+		if want := binary.LittleEndian.Uint64(in[12:20]); hdr.Index != want {
+			t.Fatalf("Index = %d, the input holds %d", hdr.Index, want)
+		}
+		if want := binary.LittleEndian.Uint64(in[20:28]); hdr.Term != want {
+			t.Fatalf("Term = %d, the input holds %d", hdr.Term, want)
+		}
+		if want := binary.LittleEndian.Uint64(in[28:36]); hdr.OnDiskIndex != want {
+			t.Fatalf("OnDiskIndex = %d, the input holds %d", hdr.OnDiskIndex, want)
+		}
+		if want := binary.LittleEndian.Uint16(in[36:38]); uint16(hdr.Compression) != want {
+			t.Fatalf("Compression = %d, the input holds %d", hdr.Compression, want)
+		}
+		if want := snapshotArtifactFixedHeaderSize + int(binary.LittleEndian.Uint32(in[38:42])); len(raw) != want {
+			t.Fatalf("raw header is %d bytes, the input declares %d", len(raw), want)
 		}
 		if hdr.Index == 0 {
 			t.Fatalf("accepted a header with index zero")

@@ -407,9 +407,6 @@ func TestImportSnapshot_CleanRecordFailuresStillRemoveTheDirectory(t *testing.T)
 		{"term write poisoned", func(r logdb.LogDB) *saveSnapshotErrDB {
 			return &saveSnapshotErrDB{LogDB: r, stateErr: errors.Join(waldb.ErrDBPoisoned, errRecordSyncEIO)}
 		}},
-		{"refused by the gate", func(r logdb.LogDB) *saveSnapshotErrDB {
-			return &saveSnapshotErrDB{LogDB: r, snapErr: waldb.ErrDBPoisoned}
-		}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -511,11 +508,78 @@ func TestImportSnapshot_StoreAlreadyPoisonedRemovesTheDirectory(t *testing.T) {
 	}
 }
 
+// bareAfterRecordLogDB records the snapshot in the store it embeds and then
+// returns the bare ErrDBPoisoned, as an application's store that ignores the
+// error shape SaveSnapshot asks for may do.
+type bareAfterRecordLogDB struct {
+	logdb.LogDB
+}
+
+func (d *bareAfterRecordLogDB) SaveSnapshot(shardID, replicaID uint64, ss logdb.Snapshot) error {
+	if err := d.LogDB.SaveSnapshot(shardID, replicaID, ss); err != nil {
+		return err
+	}
+	return waldb.ErrDBPoisoned
+}
+
+// TestImportSnapshot_BarePoisonFromAnotherStoreKeepsTheDirectory pins that the
+// bare ErrDBPoisoned means "nothing was written" only from the built-in store.
+// This store recorded the snapshot first, so the directory its record names
+// stays, and after a restart the same import completes.
+func TestImportSnapshot_BarePoisonFromAnotherStoreKeepsTheDirectory(t *testing.T) {
+	cfg := testHostConfig(t)
+	wal, err := waldb.Open(cfg.WALDir)
+	if err != nil {
+		t.Fatalf("waldb.Open: %v", err)
+	}
+	h, err := NewHost(cfg, WithLogDB(&bareAfterRecordLogDB{LogDB: wal}),
+		WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		_ = wal.Close()
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer h.Close()
+	if err := wal.SaveBootstrap(recordSyncShard, recordSyncReplica, logdb.Bootstrap{
+		Addresses: map[uint64]string{recordSyncReplica: "127.0.0.1:5000"},
+	}); err != nil {
+		t.Fatalf("SaveBootstrap: %v", err)
+	}
+	f := &recordSyncFixture{
+		cfg: cfg,
+		artifact: buildSnapshotArtifact(t, recordSyncIndex, 5, 0, proto.Membership{},
+			snapshotEnvelope(recordSyncData)),
+		snapDir: engine.SnapshotSaveDir(shardSnapshotBaseDir(cfg.NodeHostDir, "", recordSyncShard),
+			recordSyncShard, recordSyncReplica, recordSyncIndex),
+	}
+	if err := h.ImportSnapshot(context.Background(), recordSyncShard,
+		bytes.NewReader(f.artifact)); !errors.Is(err, waldb.ErrDBPoisoned) {
+		t.Fatalf("ImportSnapshot = %v, want ErrDBPoisoned", err)
+	}
+	rec, err := wal.GetSnapshot(recordSyncShard, recordSyncReplica)
+	if err != nil || rec.Index != recordSyncIndex || rec.Filepath != f.snapDir {
+		t.Fatalf("snapshot record = %+v, %v; want index %d at %s",
+			rec, err, recordSyncIndex, f.snapDir)
+	}
+	if tree := snapshotTree(t, f.snapDir); tree[snapshotDataFile] == 0 {
+		t.Fatalf("the import removed the file its record names in %s: %v", f.snapDir, tree)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	h2 := f.openHost(t)
+	if err := h2.ImportSnapshot(context.Background(), recordSyncShard,
+		bytes.NewReader(f.artifact)); err != nil {
+		t.Fatalf("the repeat of the import after a restart = %v, want it to complete", err)
+	}
+}
+
 // keptRecordLogDB records every snapshot in the shared mockLogDB but reports
-// the next SaveSnapshot as a failed fdatasync, as a store whose record
+// the next SaveSnapshot as failed with failErr, as a store whose record
 // survived the failure does. Close leaves the mock open for the next host.
 type keptRecordLogDB struct {
 	*mockLogDB
+	failErr  error
 	failNext atomic.Bool
 }
 
@@ -524,7 +588,7 @@ func (d *keptRecordLogDB) SaveSnapshot(shardID, replicaID uint64, ss logdb.Snaps
 		return err
 	}
 	if d.failNext.CompareAndSwap(true, false) {
-		return errors.Join(waldb.ErrDBPoisoned, errRecordSyncEIO)
+		return d.failErr
 	}
 	return nil
 }
@@ -560,8 +624,21 @@ func (b *pinCountBarrier) DeregisterInFlightEpoch(epoch uint64) {
 // the epochs of that snapshot pinned until the host closes. A key rotation and
 // purge of the shard's own barrier before the restart then leaves their DEKs,
 // and the restarted host opens the snapshot the record names. A second import
-// of the shard before the close takes no pin it does not release.
+// of the shard before the close takes no pin it does not release. This store is
+// not the built-in one, so the bare ErrDBPoisoned holds the pins as well.
 func TestImportSnapshot_KeptDirectoryEpochsSurviveARotationUntilClose(t *testing.T) {
+	t.Run("joined with its cause", func(t *testing.T) {
+		testKeptDirectoryEpochs(t, errors.Join(waldb.ErrDBPoisoned, errRecordSyncEIO))
+	})
+	t.Run("bare", func(t *testing.T) {
+		testKeptDirectoryEpochs(t, waldb.ErrDBPoisoned)
+	})
+}
+
+// testKeptDirectoryEpochs runs the pin test with a store that records the
+// snapshot and then fails the call with failErr.
+func testKeptDirectoryEpochs(t *testing.T, failErr error) {
+	t.Helper()
 	ctx := context.Background()
 	store := &liveSealedStore{}
 	shardB := &pinCountBarrier{Barrier: newLiveRotationBarrier(ctx, t, store, nil)}
@@ -590,7 +667,7 @@ func TestImportSnapshot_KeptDirectoryEpochsSurviveARotationUntilClose(t *testing
 		return h
 	}
 
-	kdb := &keptRecordLogDB{mockLogDB: db}
+	kdb := &keptRecordLogDB{mockLogDB: db, failErr: failErr}
 	h1 := open(shardB, kdb)
 	artifact := buildSnapshotArtifact(t, recordSyncIndex, 5, 0, proto.Membership{},
 		snapshotEnvelope(recordSyncData))

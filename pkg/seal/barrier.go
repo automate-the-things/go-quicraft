@@ -382,8 +382,9 @@ type Barrier struct {
 // is an operator who can see that mprotect or munmap is being denied, or that
 // RLIMIT_MEMLOCK is being held, and that a sweep at shutdown is owed.
 //
-// Detected canary corruption still panics inside Destroy; that is go-enclave's
-// one deliberate panic and is not caught here.
+// Detected canary corruption is returned by Destroy as an error, not a panic
+// (go-enclave's Destroy never panics), and is logged here like any other
+// refused release.
 func releaseEnclave(e enclave.ByteAccess, what string) {
 	if e == nil {
 		return

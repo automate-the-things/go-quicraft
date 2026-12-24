@@ -221,16 +221,26 @@ func TestSyncDirWith(t *testing.T) {
 		}
 	})
 
-	t.Run("sync error wins and the handle is still closed", func(t *testing.T) {
+	t.Run("sync and close errors are both reported and the handle is closed", func(t *testing.T) {
 		var log []string
 		err := SyncDirWith(func(string) (*recordingDir, error) {
 			return &recordingDir{log: &log, syncErr: errSync, closeErr: errClose}, nil
 		}, "/d")
-		if !errors.Is(err, errSync) {
-			t.Fatalf("got %v, want the sync error", err)
+		if !errors.Is(err, errSync) || !errors.Is(err, errClose) {
+			t.Fatalf("got %v, want the sync error and the close error", err)
 		}
 		if want := []string{"sync", "close"}; !reflect.DeepEqual(log, want) {
 			t.Fatalf("calls %v, want %v", log, want)
+		}
+	})
+
+	t.Run("sync error alone is returned unwrapped", func(t *testing.T) {
+		var log []string
+		err := SyncDirWith(func(string) (*recordingDir, error) {
+			return &recordingDir{log: &log, syncErr: errSync}, nil
+		}, "/d")
+		if err != errSync { //nolint:errorlint // identity is the contract under test
+			t.Fatalf("got %v, want the sync error itself", err)
 		}
 	})
 
@@ -303,7 +313,7 @@ func (s *seamFS) syncDir(dir string) error {
 
 // TestMkdirAllSyncedWith covers the composition every durable directory
 // creation needs: record the deepest pre-existing ancestor, fsync its parent,
-// then create each missing level top-down, fsyncing the directory that holds
+// then the ancestor itself, then create each missing level top-down, fsyncing the directory that holds
 // its entry before the next level is created, and finally fsync the leaf.
 func TestMkdirAllSyncedWith(t *testing.T) {
 	t.Run("new chain is created top-down, each entry synced before the next level", func(t *testing.T) {
@@ -311,7 +321,7 @@ func TestMkdirAllSyncedWith(t *testing.T) {
 		if err := MkdirAllSyncedWith(s, s.syncDir, filepath.FromSlash("/data/a/b"), 0o750); err != nil {
 			t.Fatalf("MkdirAllSyncedWith: %v", err)
 		}
-		want := []string{"sync /", "mkdir /data/a", "sync /data", "mkdir /data/a/b", "sync /data/a", "sync /data/a/b"}
+		want := []string{"sync /", "sync /data", "mkdir /data/a", "sync /data", "mkdir /data/a/b", "sync /data/a", "sync /data/a/b"}
 		if !reflect.DeepEqual(s.log, want) {
 			t.Fatalf("calls %v, want %v", s.log, want)
 		}
@@ -339,7 +349,8 @@ func TestMkdirAllSyncedWith(t *testing.T) {
 			if err := s.syncDir(dir); err != nil {
 				return err
 			}
-			if dir == filepath.FromSlash("/data") && !failed {
+			// Fail the sync that follows the creation, not the one before it.
+			if dir == filepath.FromSlash("/data") && !failed && s.present[filepath.FromSlash("/data/a")] {
 				failed = true
 				return boom
 			}
@@ -409,7 +420,8 @@ func TestMkdirAllSyncedWith(t *testing.T) {
 			if err := s.syncDir(dir); err != nil {
 				return err
 			}
-			if dir == filepath.FromSlash("/data") {
+			// Fail the sync that follows the creation, not the one before it.
+			if dir == filepath.FromSlash("/data") && s.present[filepath.FromSlash("/data/a")] {
 				if !failed {
 					failed = true
 					return boom
@@ -438,7 +450,7 @@ func TestMkdirAllSyncedWith(t *testing.T) {
 		if err := MkdirAllSyncedWith(s, s.syncDir, filepath.FromSlash("/data/a/b"), 0o700); err != nil {
 			t.Fatalf("MkdirAllSyncedWith: %v", err)
 		}
-		want := []string{"sync /data", "mkdir /data/a/b", "sync /data/a", "sync /data/a/b"}
+		want := []string{"sync /data", "sync /data/a", "mkdir /data/a/b", "sync /data/a", "sync /data/a/b"}
 		if !reflect.DeepEqual(s.log, want) {
 			t.Fatalf("calls %v, want %v: /data, which holds the entry for /data/a, must be synced", s.log, want)
 		}
@@ -497,14 +509,14 @@ func TestMkdirAllSyncedWith(t *testing.T) {
 		}
 	})
 
-	t.Run("mkdir error propagates and nothing is synced", func(t *testing.T) {
+	t.Run("mkdir error propagates and nothing is synced after it", func(t *testing.T) {
 		boom := errors.New("mkdir failed")
 		s := newSeamFS("/")
 		s.mkdirErr = boom
 		if err := MkdirAllSyncedWith(s, s.syncDir, filepath.FromSlash("/a"), 0o700); !errors.Is(err, boom) {
 			t.Fatalf("got %v, want the mkdir error", err)
 		}
-		if want := []string{"mkdir /a"}; !reflect.DeepEqual(s.log, want) {
+		if want := []string{"sync /", "mkdir /a"}; !reflect.DeepEqual(s.log, want) {
 			t.Fatalf("calls %v, want %v", s.log, want)
 		}
 	})
@@ -517,6 +529,102 @@ func TestMkdirAllSyncedWith(t *testing.T) {
 			t.Fatalf("got %v, want the sync error", err)
 		}
 	})
+}
+
+// TestMkdirAllSyncedWith_RefusesBeforeCreating verifies that a deepest
+// existing directory that cannot be opened refuses the first call and its
+// repeat, and that neither creates a level.
+func TestMkdirAllSyncedWith_RefusesBeforeCreating(t *testing.T) {
+	s := newSeamFS("/", "/data")
+	base := filepath.FromSlash("/data")
+	syncDir := func(dir string) error {
+		if dir == base {
+			return &fs.PathError{Op: "open", Path: dir, Err: fs.ErrPermission}
+		}
+		return s.syncDir(dir)
+	}
+	for _, call := range []string{"first call", "repeat"} {
+		err := MkdirAllSyncedWith(s, syncDir, filepath.FromSlash("/data/a/b"), 0o700)
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("%s: got %v, want the open error of /data", call, err)
+		}
+		for _, level := range []string{"/data/a", "/data/a/b"} {
+			if s.present[filepath.FromSlash(level)] {
+				t.Errorf("%s: %s was created under a directory that cannot be synced", call, level)
+			}
+		}
+	}
+}
+
+// TestMkdirAllSyncedWith_RefusesEmptyPath verifies that an empty path is
+// refused before anything is created or flushed.
+func TestMkdirAllSyncedWith_RefusesEmptyPath(t *testing.T) {
+	s := newSeamFS(".")
+	if err := MkdirAllSyncedWith(s, s.syncDir, "", 0o700); !errors.Is(err, fs.ErrInvalid) {
+		t.Errorf("got %v, want fs.ErrInvalid", err)
+	}
+	if len(s.log) != 0 {
+		t.Errorf("calls %v, want none for an empty path", s.log)
+	}
+}
+
+// TestMkdirAllSyncedWith_ParentErrors verifies which errors of the parent of
+// an existing directory are tolerated: an unsupported flush, but not the same
+// errno from the open or the close, nor a close that failed with the flush.
+func TestMkdirAllSyncedWith_ParentErrors(t *testing.T) {
+	pathErr := func(op string, err error) error {
+		return &fs.PathError{Op: op, Path: "/data", Err: err}
+	}
+	cases := []struct {
+		name      string
+		err       error
+		tolerated bool
+	}{
+		{"flush EINVAL", pathErr("sync", syscall.EINVAL), true},
+		{"flush ENOTSUP", pathErr("sync", syscall.ENOTSUP), true},
+		{"bare EINVAL", syscall.EINVAL, true},
+		{"open EINVAL", pathErr("open", syscall.EINVAL), false},
+		{"open ENOTSUP", pathErr("open", syscall.ENOTSUP), false},
+		{"close EINVAL", pathErr("close", syscall.EINVAL), false},
+		{"close ENOTSUP", pathErr("close", syscall.ENOTSUP), false},
+		{"flush EIO and close EINVAL",
+			errors.Join(pathErr("sync", syscall.EIO), pathErr("close", syscall.EINVAL)), false},
+		{"flush EINVAL and close EIO",
+			errors.Join(pathErr("sync", syscall.EINVAL), pathErr("close", syscall.EIO)), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSeamFS("/", "/data", "/data/a")
+			err := MkdirAllSyncedWith(s, func(dir string) error {
+				if dir == filepath.FromSlash("/data") {
+					return tc.err
+				}
+				return nil
+			}, filepath.FromSlash("/data/a"), 0o700)
+			if tc.tolerated && err != nil {
+				t.Fatalf("got %v, want the parent's error tolerated", err)
+			}
+			if !tc.tolerated && !errors.Is(err, tc.err) {
+				t.Fatalf("got %v, want the parent's error %v", err, tc.err)
+			}
+		})
+	}
+}
+
+// TestSyncDir_FlushErrorNamesSync pins the Op os.File.Sync reports, which
+// tells an error of the flush from one of the open or the close.
+func TestSyncDir_FlushErrorNamesSync(t *testing.T) {
+	d, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	var pathErr *fs.PathError
+	if err := d.Sync(); !errors.As(err, &pathErr) || pathErr.Op != "sync" {
+		t.Fatalf("got %v, want a *fs.PathError with Op sync", err)
+	}
 }
 
 // TestMkdirAllSynced_RealFilesystem exercises the os-backed entry points end

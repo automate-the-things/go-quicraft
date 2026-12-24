@@ -275,7 +275,10 @@ verifier configured, such a connection's `Verify` starts after the sweep, so a
 caller that means to refuse the member changes what its hook answers first, then
 calls. `CloseMember` returns the number of connections it closed that were still
 open when it collected them, so a second call right after the first returns 0
-even while a closed connection is still being torn down.
+even while a closed connection is still being torn down. Calls that overlap count
+each connection once between them: a map entry taken under `connMu` belongs to one
+call, and an inbound entry, which stays until its owner removes it, is claimed in
+its `inboundConnState` by the call that counts it.
 
 ### Connection close codes
 
@@ -296,7 +299,7 @@ the code stays distinct per verdict because that is the protocol contract.
 | `0x8` | `QUICErrPeerRemoved` | A committed membership change removed this peer |
 | `0x9` | `QUICErrDialIdentity` | The peer did not present the identity bound to the destination: a fresh dial that failed the pin, or a pooled connection whose peer is no longer bound at the address (`replaceUnboundPeer`) |
 | `0xA` | `QUICErrPeerProof` | The peer-verification exchange refused the peer: no proof, a proof the hook refused, a late frame, or a connection that used 0-RTT (see [Peer verification](#peer-verification)) |
-| `0xB` | `QUICErrMemberClosed` | `CloseMember` closed this member's connections; it stays a member and its next connection runs the handshake and peer proof again. The end that closes does not count a proof exchange it cut as a refusal; the remote end of a swept exchange can report a refusal of its own (a dial whose exchange ends that way) and then waits its 1 s `dialRefusalCooldown` before dialing again |
+| `0xB` | `QUICErrMemberClosed` | `CloseMember` closed this member's connections; it stays a member and its next connection runs the handshake and peer proof again. The end that closes does not count a proof exchange it cut as a refusal; nor does a remote dialer whose exchange it ends: that is a lost connection (`errPeerProofConnLost`), a failed dial that is not remembered, so its next send dials at once. The dialer still records a refusal, and waits its 1 s `dialRefusalCooldown`, if its own hook refused or failed, or if its stream reported the close and the connection's context did not follow within `peerProofLostGrace` (100 ms). Only `0xA` is a refusal by the peer |
 
 Stream-level codes: `QUICStreamErrReceiverGone` (`0x1`) means this receiver has
 abandoned the stream, `QUICStreamErrShutdown` (`0x2`) cancels a snapshot write
@@ -1141,18 +1144,22 @@ close that:
 | `minSnapshotReceiveBytesPerSec` | 1024 | Average throughput required past the grace period; far below any real link, it only evicts a peer trickling bytes to hold a slot |
 | `maxConsecutiveZeroLengthFrames` | 8 | A legitimate sender emits none, so a run of them is a peer burning the declared `ChunkCount` |
 
-Two drops come before the header is read and are neither reported nor
-counted here: a stream over the per-connection limit (`recv.go`) and a stream
-whose connection closed or whose transport is stopping at the hand-off to the
-snapshot budget. Every transfer whose header was read and that the receiver
-refuses or discards fires `OnSnapshotRejected` exactly once (delivered on the
-host's listener dispatcher, installed with `SetListenerDispatcher`) and
-increments `IncSnapshotsRejected` exactly once. A full listener queue loses
-the event, which is logged, not the count. A failed header read is counted
-too.
-A refusal routes through `rejectStream` or `rejectSnapshot`, which do both. A
-stream read that fails while the transport is stopping (a stop cancels a
-blocked read) counts as `shutdown`, not `io_error`. A transfer that ends
+Two drops come before the snapshot header is read and neither increments
+`IncSnapshotsRejected` nor fires `OnSnapshotRejected`: a stream over the
+per-connection snapshot limit (`recv.go`), which is logged at a sampled rate,
+and a stream whose connection has ended or whose transport is stopping when it
+is handed to the snapshot budget. Every other transfer that does not complete, including one whose
+header could not be read (counted under shard 0), increments
+`IncSnapshotsRejected` exactly once and submits `OnSnapshotRejected` exactly
+once (delivered on the host's listener dispatcher, installed with
+`SetListenerDispatcher`). When the
+listener queue is full that notification is dropped, logged and counted in
+`ListenerNotificationsDropped`; the rejection counter still counts the
+transfer. A refusal routes through `rejectStream` or `rejectSnapshot`, which
+do both. A stream read that fails while the transport is stopping (a stop
+cancels a blocked read) counts as `shutdown`, not `io_error`. A frame header
+that was read in full but is invalid (bad magic, version, flags or length)
+counts as `malformed`, also while the transport is stopping. A transfer that ends
 before every declared chunk arrived does both too, with the reason `shutdown`
 when the transport is stopping, `malformed` when the header declared no
 chunks, and `io_error` otherwise (an early EOF or a failed read deadline). A
