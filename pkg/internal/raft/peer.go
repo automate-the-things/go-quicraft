@@ -681,7 +681,8 @@ func (p *Peer) log() *slog.Logger {
 func (p *Peer) Tick() {
 	// Ends a post-restart vote hold-down on time even on a replica that sees
 	// no vote traffic, so the owed window it lowers reaches the hard state
-	// (voteHeldDown). A no-op once the hold-down is over.
+	// (voteHeldDown), and once it is over lowers that window as a running
+	// promise runs out (lowerVoteWindowOwed).
 	p.r.voteHeldDown()
 	if p.foldRequested.Swap(false) {
 		p.retryConfigFold()

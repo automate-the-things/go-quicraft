@@ -2566,6 +2566,22 @@ func TestLogReaderIndexRangeWithEntriesAfterSnapshot(t *testing.T) {
 	}
 }
 
+// TestLogReaderIndexRangeSnapshotOnly pins the empty range a snapshot leaves:
+// after ApplySnapshot at N with no entry past it, IndexRange returns
+// (N+1, N), first above last, and not the (0, 0) of a reader that has
+// neither entries nor a snapshot.
+func TestLogReaderIndexRangeSnapshotOnly(t *testing.T) {
+	db := newMemLogDB()
+	lr := NewLogReader(1, 1, db)
+	if err := lr.ApplySnapshot(proto.Snapshot{Index: 100, Term: 5}); err != nil {
+		t.Fatalf("ApplySnapshot: %v", err)
+	}
+	first, last := lr.IndexRange()
+	if first != 101 || last != 100 {
+		t.Errorf("IndexRange() after a snapshot at 100 = (%d, %d), want (101, 100)", first, last)
+	}
+}
+
 // --- Snapshot tests ---
 
 func TestLogReaderSnapshotEmptyReader(t *testing.T) {
@@ -3284,5 +3300,28 @@ func TestLogReaderRefreshSnapshotFileSize(t *testing.T) {
 	}
 	if got := lr.Snapshot().FileSize; got != 4096 {
 		t.Fatalf("a refused refresh changed FileSize to %d", got)
+	}
+}
+
+// TestLogReader_SnapshotIndexZero pins the index-0 cases ErrSnapshotOutOfDate
+// documents: an index-0 snapshot is accepted while none is recorded and
+// refused once one is, and RefreshSnapshotFileSize refuses index 0 even when
+// the recorded index is 0.
+func TestLogReader_SnapshotIndexZero(t *testing.T) {
+	lr := NewLogReader(1, 1, newMemLogDB())
+	if err := lr.CreateSnapshot(proto.Snapshot{}); err != nil {
+		t.Fatalf("CreateSnapshot(index 0) on a fresh reader = %v, want nil", err)
+	}
+	if err := lr.ApplySnapshot(proto.Snapshot{}); err != nil {
+		t.Fatalf("ApplySnapshot(index 0) on a fresh reader = %v, want nil", err)
+	}
+	if err := lr.RefreshSnapshotFileSize(0, 1); !errors.Is(err, ErrSnapshotOutOfDate) {
+		t.Fatalf("RefreshSnapshotFileSize(0) with none recorded = %v, want ErrSnapshotOutOfDate", err)
+	}
+	if err := lr.ApplySnapshot(proto.Snapshot{Index: 5, Term: 1}); err != nil {
+		t.Fatalf("ApplySnapshot(index 5): %v", err)
+	}
+	if err := lr.CreateSnapshot(proto.Snapshot{}); !errors.Is(err, ErrSnapshotOutOfDate) {
+		t.Fatalf("CreateSnapshot(index 0) with index 5 recorded = %v, want ErrSnapshotOutOfDate", err)
 	}
 }

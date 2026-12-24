@@ -255,8 +255,8 @@ func TestPendingReadRole_LateAliasRefuses(t *testing.T) {
 
 // TestOnLeaderReadyRole_MismatchNotAnnounced checks that the listener is not
 // told of readiness on a replica whose configured witness role disagrees with
-// the membership, while the cached pair is still marked ready: the mismatch
-// can clear, and ShardReadReady checks the role when it is called.
+// the membership, while the cached pair is still marked ready: the mark only
+// mirrors the engine's pair, and ShardReadReady checks the role itself.
 func TestOnLeaderReadyRole_MismatchNotAnnounced(t *testing.T) {
 	f := newPendingReadRoleHost(t)
 	const leader, term = 2, 1 << 40 // a term no real event reaches

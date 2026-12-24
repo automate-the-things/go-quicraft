@@ -23,6 +23,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,12 +36,38 @@ import (
 // sharedKeyVerifier is a test peer-verification hook: it signs the binding
 // with a key every hooked host shares and accepts a proof that verifies under
 // it. It counts its calls so a test can show the hook ran on the hosts' own
-// connections. No test here names a post-quantum algorithm: go-quicraft
-// treats the proof as bytes.
+// connections. It refuses the identities in refused, and counts the Verify
+// calls for each identity in seen, both under mu. No test here names a
+// post-quantum algorithm: go-quicraft treats the proof as bytes.
 type sharedKeyVerifier struct {
 	key      ed25519.PrivateKey
 	proves   atomic.Int32
 	verifies atomic.Int32
+
+	mu      sync.Mutex
+	refused map[string]bool
+	seen    map[string]int
+}
+
+// refuse makes the hook refuse identity (on) or accept it again (off).
+func (v *sharedKeyVerifier) refuse(identity string, on bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.refused == nil {
+		v.refused = make(map[string]bool)
+	}
+	if on {
+		v.refused[identity] = true
+	} else {
+		delete(v.refused, identity)
+	}
+}
+
+// verifiesOf returns how many Verify calls judged identity.
+func (v *sharedKeyVerifier) verifiesOf(identity string) int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.seen[identity]
 }
 
 func (v *sharedKeyVerifier) Prove(_ context.Context, binding []byte) ([]byte, error) {
@@ -48,8 +75,22 @@ func (v *sharedKeyVerifier) Prove(_ context.Context, binding []byte) ([]byte, er
 	return ed25519.Sign(v.key, binding), nil
 }
 
-func (v *sharedKeyVerifier) Verify(_ context.Context, _ []*x509.Certificate, binding, proof []byte) error {
+func (v *sharedKeyVerifier) Verify(_ context.Context, chain []*x509.Certificate, binding, proof []byte) error {
 	v.verifies.Add(1)
+	identity := ""
+	if len(chain) > 0 {
+		identity = quicraft.NodeIdentityFromCertificate(chain[0])
+	}
+	v.mu.Lock()
+	if v.seen == nil {
+		v.seen = make(map[string]int)
+	}
+	v.seen[identity]++
+	refused := v.refused[identity]
+	v.mu.Unlock()
+	if refused {
+		return errors.New("identity refused by the test hook")
+	}
 	if !ed25519.Verify(v.key.Public().(ed25519.PublicKey), binding, proof) {
 		return errors.New("proof does not verify under the shared key")
 	}

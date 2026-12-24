@@ -841,11 +841,12 @@ func (n *Node) markFailed() bool {
 	n.proposalQ.Close()
 	// Nothing drains a failed node's inbox or read queue again, so release
 	// what they hold, and close the inbox so a peer's later messages are
-	// refused (Deliver reports false) rather than queued for nobody. A read
-	// key released here is still answered: the host fails every request
-	// pending on the shard when failShard reports.
-	n.inboxQ.Swap(nil)
-	n.inboxQ.Close()
+	// refused (Deliver reports false) rather than queued for nobody. The
+	// inbox is closed and emptied under one lock: a message accepted between
+	// a separate drain and close would stay held until the shard is
+	// unloaded. A read key released here is still answered: the host fails
+	// every request pending on the shard when failShard reports.
+	n.inboxQ.CloseAndDrop()
 	n.readIndexQ.Swap(nil)
 	n.abandonInstallVerdicts()
 	return true

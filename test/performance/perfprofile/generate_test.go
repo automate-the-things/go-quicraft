@@ -528,6 +528,31 @@ func TestGeneratedRowShowsFailedOperations(t *testing.T) {
 	}
 }
 
+// TestExclusiveTableShowsFailedOperations pins that a scenario only one
+// system measured shows its failure count too: one result with Errors=1
+// renders "1 failed" in the table of that system's own scenarios.
+func TestExclusiveTableShowsFailedOperations(t *testing.T) {
+	suite := perfresult.NewBenchmarkSuite(BaselineSystem, "test")
+	rec := perfresult.NewLatencyRecorder(2)
+	rec.Record(time.Millisecond)
+	rec.RecordError()
+	suite.AddResult(perfresult.ScenarioProposeSEQWAL, 1, 10*time.Millisecond, rec)
+	r := suite.Results[perfresult.ScenarioProposeSEQWAL]
+	if r.FailedOps() != 1 {
+		t.Fatalf("FailedOps = %d; want 1", r.FailedOps())
+	}
+	sc := &perfresult.ScenarioComparison{
+		Scenario: perfresult.ScenarioProposeSEQWAL,
+		Results:  map[string]*perfresult.ScenarioResult{BaselineSystem: r},
+	}
+	var sb strings.Builder
+	writeExclusive(&sb, "Measured for QuicRaft only", []*perfresult.ScenarioComparison{sc},
+		BaselineSystem, "why")
+	if got := sb.String(); !strings.Contains(got, ", 1 failed |") {
+		t.Fatalf("exclusive table does not show the failure:\n%s", got)
+	}
+}
+
 // TestGenerateRefusesIncompleteResults pins that generation refuses a stored
 // suite with a zero-operation row and a missing row, names both, and writes
 // nothing.
@@ -562,6 +587,39 @@ func TestGenerateRefusesIncompleteResults(t *testing.T) {
 		if _, statErr := os.Stat(p.DocPath(sys)); statErr == nil {
 			t.Errorf("%s.md was written despite the refusal", sys)
 		}
+	}
+}
+
+// TestLoadResultsRefusesMisnamedSuite pins that a stored suite whose system
+// name is not its file's name is refused even when it has no rows: an empty
+// name has no required scenarios, so the completeness check alone passes it.
+func TestLoadResultsRefusesMisnamedSuite(t *testing.T) {
+	p := realBench02Profile(t)
+	path := filepath.Join(p.ResultsDir(), "dragonboat.json")
+	var suite perfresult.BenchmarkSuite
+	if err := json.Unmarshal([]byte(readFile(t, path)), &suite); err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	suite.System = ""
+	suite.Results = map[string]*perfresult.ScenarioResult{}
+	data, err := json.Marshal(&suite)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	_, err = p.LoadResults()
+	if err == nil {
+		t.Fatal("LoadResults accepted a suite with an empty system name and no rows")
+	}
+	var mismatch *perfresult.SystemMismatchError
+	if !errors.As(err, &mismatch) {
+		t.Fatalf("error = %T (%v); want a *perfresult.SystemMismatchError", err, err)
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Errorf("error does not name %s: %v", path, err)
 	}
 }
 
