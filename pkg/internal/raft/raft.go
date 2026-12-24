@@ -3097,14 +3097,6 @@ func (r *raft) broadcastAppend() {
 	}
 }
 
-// sendAppend sends append (Replicate) messages to the given peer. In
-// Replicate state, multiple batches are sent in a pipeline loop: after
-// each send, optimisticUpdate advances rm.next, so the next iteration
-// picks up where the previous left off. The loop continues while more
-// entries exist beyond rm.next and the inflight window has capacity.
-// This reduces replication catch-up from O(N/batch) round-trips to
-// O(N/batch/inflights) by filling the pipeline window immediately.
-// In Probe state, only one message is sent (probeSent guard).
 // replicateQueued reports whether a Replicate of the current term to the
 // given peer still waits in the outbound buffer.
 func (r *raft) replicateQueued(to uint64) bool {
@@ -3116,6 +3108,14 @@ func (r *raft) replicateQueued(to uint64) bool {
 	return false
 }
 
+// sendAppend sends append (Replicate) messages to the given peer. In
+// Replicate state, multiple batches are sent in a pipeline loop: after
+// each send, optimisticUpdate advances rm.next, so the next iteration
+// picks up where the previous left off. The loop continues while more
+// entries exist beyond rm.next and the inflight window has capacity.
+// This reduces replication catch-up from O(N/batch) round-trips to
+// O(N/batch/inflights) by filling the pipeline window immediately.
+// In Probe state, only one message is sent (probeSent guard).
 func (r *raft) sendAppend(to uint64) {
 	rm := r.getRemote(to)
 	if rm == nil {
