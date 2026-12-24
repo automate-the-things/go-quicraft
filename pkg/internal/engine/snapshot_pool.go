@@ -184,6 +184,17 @@ type snapshotResult struct {
 // the need for reflect.Select. Per-shard dedup via sync.Map ensures
 // only one snapshot per shard is in-flight at a time.
 type snapshotPool struct {
+	// purgeMu is held across each epoch purge, from the floor scan to the
+	// purge it decides, and by HoldSnapshotPurge. A purge scan captures the
+	// loaded replicas and their snapshot directories up front; a replica that
+	// moves while the scan runs would be read at a directory that may be gone.
+	// It is a one-slot semaphore rather than a mutex so that a wait for it
+	// can end with its caller's context or the pool's stopC (holdPurge), and
+	// a save's own purge can skip it when it is held (tryHoldPurge): a holder
+	// whose barrier provider blocks must not stall Close, nor the unload of
+	// another shard's node.
+	purgeSem chan struct{}
+
 	workers int
 	logdb   logdb.LogDB
 	barrier SnapshotBarrier
@@ -336,6 +347,7 @@ func newSnapshotPool(workers int, ldb logdb.LogDB, barrier SnapshotBarrier, call
 		workers = 2
 	}
 	p := &snapshotPool{
+		purgeSem:   make(chan struct{}, 1),
 		workers:    workers,
 		logdb:      ldb,
 		barrier:    barrier,
@@ -2044,7 +2056,7 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 	// Purge old barrier epoch DEKs after compaction and GC. This ensures
 	// key material for epochs no longer referenced by any retained
 	// snapshot or WAL segment is zeroed from memory.
-	p.purgeOldEpochs(node.SnapshotDir(), req.shardID, req.replicaID)
+	p.purgeAfterSave(req.shardID, req.replicaID)
 
 	return snapshotIndex, compaction, nil
 }
@@ -2083,16 +2095,26 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 // that does not verify removes nothing and is returned as the save's error,
 // so the byte trigger backs off; the record is kept.
 func (p *snapshotPool) compactAgainstRecorded(req snapshotRequest, node *Node, rec logdb.Snapshot, snapshotIndex uint64) (LogCompaction, error) {
+	// Whether any entry can go is told first, from the store's range and
+	// the kept suffix, before the artifact is read: the retries of a shard
+	// whose removal already succeeded find nothing to remove, and must not
+	// read the whole recorded snapshot every time they ask.
+	if !p.recordedCompactionRemoves(req, node, snapshotIndex) {
+		return LogCompaction{}, nil
+	}
 	// recordedArtifactExists is enough to skip a save, not to remove the log
 	// the recorded snapshot is to replace: verify the artifact as recovery
 	// would, its metadata, integrity and recorded size, before any entry
-	// goes. A record with no artifact (a witness snapshot) has nothing to
-	// verify. The check runs before the write lease is taken, so no write
+	// goes. The check runs before the write lease is taken, so no write
 	// waits for it. A recorded directory the GC removes meanwhile was
 	// replaced by a newer record, which covers more of the log than this one.
-	if rec.Filepath != "" {
-		dataPath := filepath.Join(rec.Filepath, snapshotDataFile)
-		if err := verifyRecoveryArtifact(rec.Filepath, dataPath, rec); err != nil {
+	dir, err := p.recordedArtifactDir(req, node, rec)
+	if err != nil {
+		return LogCompaction{}, err
+	}
+	if dir != "" {
+		dataPath := filepath.Join(dir, snapshotDataFile)
+		if err := verifyRecoveryArtifact(dir, dataPath, rec); err != nil {
 			return LogCompaction{}, err
 		}
 	}
@@ -2102,6 +2124,59 @@ func (p *snapshotPool) compactAgainstRecorded(req snapshotRequest, node *Node, r
 	defer node.ReleaseWriteLease()
 	compaction, _ := p.compactCoveredLog(req, node, snapshotIndex)
 	return compaction, nil
+}
+
+// recordedCompactionRemoves reports whether compacting against a recorded
+// snapshot at snapshotIndex can remove any stored entry: whether the store
+// holds an entry at or below the compaction point, snapshotIndex less the
+// kept suffix. A store that cannot tell its range is asked to compact, as
+// before. compactCoveredLog computes the kept suffix again under the write
+// lease; this one only decides whether the artifact is read at all.
+func (p *snapshotPool) recordedCompactionRemoves(req snapshotRequest, node *Node, snapshotIndex uint64) bool {
+	if p.logdb == nil {
+		return true
+	}
+	first, count, err := p.logdb.EntryRange(req.shardID, req.replicaID)
+	if err != nil {
+		return true
+	}
+	if count == 0 || first > snapshotIndex {
+		return false
+	}
+	overhead := p.compactionOverheadByBytes(req, node.Config(), snapshotIndex)
+	if req.overrideCompaction {
+		overhead = req.compactionOverhead
+	}
+	return snapshotIndex > overhead && first <= snapshotIndex-overhead
+}
+
+// recordedArtifactDir returns the directory of the recorded snapshot's
+// artifact, resolved as recovery resolves it (chooseRecoverySnapshot): the
+// recorded Filepath, or, for a record without one, the directory on disk
+// named for the recorded index. Recovery replaces removed entries from that
+// directory, so it is checked before any entry goes. Only a replica with
+// no snapshotter (a witness) has no artifact; it returns "". A record with
+// no Filepath and no directory for its index is ErrSnapshotNotFound, as it
+// is for recovery: nothing could replace what compaction removed.
+func (p *snapshotPool) recordedArtifactDir(req snapshotRequest, node *Node, rec logdb.Snapshot) (string, error) {
+	if rec.Filepath != "" {
+		return rec.Filepath, nil
+	}
+	if node.Snapshotter() == nil {
+		return "", nil
+	}
+	node.LockSnapshotDir()
+	dirs, err := listSnapshotDirs(node.SnapshotDir(), req.shardID, req.replicaID)
+	node.UnlockSnapshotDir()
+	if err != nil {
+		return "", err
+	}
+	for _, d := range dirs {
+		if d.index == rec.Index {
+			return d.path, nil
+		}
+	}
+	return "", ErrSnapshotNotFound
 }
 
 func (p *snapshotPool) compactCoveredLog(req snapshotRequest, node *Node, snapshotIndex uint64) (LogCompaction, bool) {
@@ -3401,7 +3476,37 @@ func (p *snapshotPool) carryBootstrapForward(shardID, replicaID uint64) {
 // keep purging normally. In single-barrier mode every shard shares one keyring,
 // so there is no smaller scope to fall back to — suppression is host-wide by
 // construction, not by conservatism.
-func (p *snapshotPool) purgeOldEpochs(_ string, shardID, replicaID uint64) {
+//
+// It takes no replica ID: the purge depends only on the shard's barrier, and a
+// caller outside a node's save has no replica to name in the log (0).
+func (p *snapshotPool) purgeOldEpochs(_ string, shardID uint64) {
+	// It waits for the purge lock; the pool stopping ends the wait.
+	if !p.holdPurge(p.stopC) {
+		return
+	}
+	defer p.releasePurge()
+	p.purgeOldEpochsHeld(shardID, 0)
+}
+
+// purgeAfterSave is the epoch purge a snapshot save runs under its node's
+// write lease. It is discretionary (plan 1706, R3): when another purge, or
+// RelocateReplica, holds the purge lock it is skipped, not waited for, and the
+// next save purges. A wait would hold the saving node's write lease, and with
+// it that node's unload, behind another shard's purge whose barrier provider
+// may block; skipping keeps every key, so no purge runs below the floor.
+func (p *snapshotPool) purgeAfterSave(shardID, replicaID uint64) {
+	if !p.tryHoldPurge() {
+		slog.Debug("epoch purge after snapshot skipped: the purge lock is held; the next snapshot purges",
+			"shard_id", shardID, "replica_id", replicaID)
+		return
+	}
+	defer p.releasePurge()
+	p.purgeOldEpochsHeld(shardID, replicaID)
+}
+
+// purgeOldEpochsHeld is the purge itself, for a caller that holds the purge
+// lock from the floor scan to the purge.
+func (p *snapshotPool) purgeOldEpochsHeld(shardID, replicaID uint64) {
 	if p.shardBarriers == nil {
 		// Original global single-barrier path, unchanged.
 		if p.barrier == nil || p.barrier.IsSealed() {
@@ -3426,6 +3531,38 @@ func (p *snapshotPool) purgeOldEpochs(_ string, shardID, replicaID uint64) {
 		return // fail safe: floor unknown or nothing encrypted retained for this barrier
 	}
 	p.applyPurge(barrier, purgeFloor, shardID, replicaID)
+}
+
+// holdPurge takes the purge lock (purgeSem), or gives up and returns false,
+// holding nothing, when done closes while it waits; a nil channel never ends
+// the wait. A free lock is taken whatever done says: only a wait ends with
+// it, and the purge under the lock honours its own cancellation.
+func (p *snapshotPool) holdPurge(done <-chan struct{}) bool {
+	if p.tryHoldPurge() {
+		return true
+	}
+	select {
+	case p.purgeSem <- struct{}{}:
+		return true
+	case <-done:
+		return false
+	}
+}
+
+// tryHoldPurge takes the purge lock if it is free and reports whether it did;
+// it never waits.
+func (p *snapshotPool) tryHoldPurge() bool {
+	select {
+	case p.purgeSem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// releasePurge releases the purge lock holdPurge took.
+func (p *snapshotPool) releasePurge() {
+	<-p.purgeSem
 }
 
 // lifetimeContext returns a context cancelled when the pool's stopC closes, for
@@ -4109,6 +4246,11 @@ func (p *snapshotPool) keptSuffixByBytes(req snapshotRequest, low, high, budget 
 		return true
 	}
 	for high > low {
+		if kept >= budget {
+			// No entry fits any more, and a read of what is left would be
+			// unbounded: IterateEntries takes a size of 0 as no limit.
+			return n, true
+		}
 		lo := low
 		if high-low > keptSuffixBatch {
 			lo = high - keptSuffixBatch
