@@ -196,6 +196,13 @@ func CombineBytes(values [][]byte, threshold int) ([]byte, error)
 Every decoded buffer is wiped on every return path, including partially decoded
 and validation-rejected shares.
 
+The two paths do not agree on line breaks. `CombineBytes` decodes with
+`base64.StdEncoding`, which skips `\r` and `\n`, so a value with a line break
+in it (a trailing newline from a file, say) combines. `NewProtectedShare`
+refuses the same value with a `*ValidationError`: its value goes into a JSON
+string literal unescaped, so it must be the bare standard alphabet. Strip line
+breaks before handing a value to `NewProtectedShare`.
+
 **No combine form verifies the result.** With fewer than threshold genuine shares, a
 corrupted share, a share from another split, or a mislabelled `Threshold`, the
 return is `(indistinguishable garbage, nil)`. The canonical out-of-band check is

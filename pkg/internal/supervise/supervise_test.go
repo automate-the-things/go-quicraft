@@ -16,8 +16,11 @@ package supervise
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"math"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -127,6 +130,10 @@ func TestSupervise_StoppedRunsInsteadOfRestart(t *testing.T) {
 func TestRunResilient_PublishesBeforeLogging(t *testing.T) {
 	for exitName, exit := range hostileExits {
 		t.Run(exitName, func(t *testing.T) {
+			// The diagnostic is submitted after the outcome is published:
+			// wait for it, so a later test does not receive it.
+			awaitIdle(t, math.MaxInt)
+			baseline := runtime.NumGoroutine()
 			installHostileLogger(t, exit)
 			done := make(chan struct{})
 			go func() {
@@ -140,6 +147,7 @@ func TestRunResilient_PublishesBeforeLogging(t *testing.T) {
 				})
 			}()
 			await(t, done, "RunResilient never returned: its diagnostic ran before the outcome was published")
+			awaitIdle(t, baseline)
 		})
 	}
 }
@@ -147,6 +155,10 @@ func TestRunResilient_PublishesBeforeLogging(t *testing.T) {
 // TestRunResilient_ResumesAfterGoexit: a run ended by runtime.Goexit is run
 // again until it returns normally.
 func TestRunResilient_ResumesAfterGoexit(t *testing.T) {
+	// The diagnostic is submitted after the outcome is published: wait for
+	// it, so a later test does not receive it.
+	awaitIdle(t, math.MaxInt)
+	baseline := runtime.NumGoroutine()
 	var runs atomic.Int32
 	RunResilient(func() {
 		if runs.Add(1) == 1 {
@@ -156,6 +168,7 @@ func TestRunResilient_ResumesAfterGoexit(t *testing.T) {
 	if got := runs.Load(); got != 2 {
 		t.Fatalf("fn ran %d times, want 2", got)
 	}
+	awaitIdle(t, baseline)
 }
 
 // TestRunEach_IsolatesEveryCall: a call that panics or calls runtime.Goexit
@@ -164,6 +177,12 @@ func TestRunResilient_ResumesAfterGoexit(t *testing.T) {
 func TestRunEach_IsolatesEveryCall(t *testing.T) {
 	for exitName, exit := range hostileExits {
 		t.Run(exitName, func(t *testing.T) {
+			// Records earlier tests left queued go to their own handlers
+			// first; the subtest then waits for its own goroutines, the
+			// caller below and the diagnostics worker, to end.
+			awaitIdle(t, math.MaxInt)
+			baseline := runtime.NumGoroutine()
+			defer awaitIdle(t, baseline)
 			var order []int
 			done := make(chan struct{})
 			go func() {
@@ -180,5 +199,89 @@ func TestRunEach_IsolatesEveryCall(t *testing.T) {
 				t.Fatalf("calls ran as %v, want [0 1 2 3]", order)
 			}
 		})
+	}
+}
+
+// recordingHandler is a slog handler that keeps every record it is given as
+// its message followed by its attributes' values.
+type recordingHandler struct {
+	mu      *sync.Mutex
+	records *[]string
+}
+
+func (h recordingHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h recordingHandler) Handle(_ context.Context, r slog.Record) error {
+	line := r.Message
+	r.Attrs(func(a slog.Attr) bool {
+		line += " " + a.Value.String()
+		return true
+	})
+	h.mu.Lock()
+	*h.records = append(*h.records, line)
+	h.mu.Unlock()
+	return nil
+}
+func (h recordingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h recordingHandler) WithGroup(string) slog.Handler      { return h }
+
+// TestRunEach_ReportsGoexit: a callback that calls runtime.Goexit ends only
+// itself, every other callback runs, and the run gives exactly one contained
+// diagnostic, which names ErrGoexit, as a panic gives one naming its value.
+func TestRunEach_ReportsGoexit(t *testing.T) {
+	// Records earlier tests left queued go to their own handlers first.
+	awaitIdle(t, math.MaxInt)
+	baseline := runtime.NumGoroutine()
+	var mu sync.Mutex
+	var records []string
+	prev := slog.Default()
+	slog.SetDefault(slog.New(recordingHandler{mu: &mu, records: &records}))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	var order []int
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RunEach(3, func(i int) {
+			order = append(order, i)
+			if i == 1 {
+				runtime.Goexit()
+			}
+		})
+	}()
+	await(t, done, "RunEach never returned")
+	if fmt.Sprint(order) != "[0 1 2]" {
+		t.Fatalf("calls ran as %v, want [0 1 2]", order)
+	}
+	// The record is written by the contained-diagnostics worker, after
+	// RunEach returns: poll for it, then let the worker drain so that a
+	// second record would be seen too.
+	deadline := time.After(5 * time.Second)
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		mu.Lock()
+		n := len(records)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("no record of the Goexit within five seconds")
+		case <-tick.C:
+		}
+	}
+	awaitIdle(t, baseline)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(records) != 1 {
+		t.Fatalf("records %q, want exactly one naming ErrGoexit", records)
+	}
+	if !strings.Contains(records[0], ErrGoexit.Error()) {
+		t.Fatalf("record %q does not name ErrGoexit", records[0])
+	}
+	// docs/observability/engineering.md catalogues this message.
+	if msg := "user code ended a resilient run; resuming it"; !strings.HasPrefix(records[0], msg) {
+		t.Fatalf("record %q does not start with %q", records[0], msg)
 	}
 }

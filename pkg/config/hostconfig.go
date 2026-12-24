@@ -130,7 +130,9 @@ type MetricsConfig struct {
 	// that lands on every other tenant of that Prometheus and not only on the operator who enabled it.
 	//
 	// Disabling it never costs an alert. The signals worth paging on keep
-	// their shard_id in BOTH modes: elections (leader change), dropped
+	// their shard_id in BOTH modes: elections (rounds of vote requests
+	// sent; a pre-vote and a vote round each count one, and a single-voter
+	// shard sends none), dropped
 	// proposals, transport message and snapshot drops, and every security
 	// counter. What aggregates is the volume-and-latency telemetry, whose
 	// per-shard breakdown is a debugging luxury rather than an alerting
@@ -178,10 +180,11 @@ type EventListener struct {
 	// OnLeaderReady fires when the shard's leader for info.Term, as this
 	// replica knows it, has committed an entry of that term — the condition
 	// Raft requires before a leader may serve ReadIndex (§6.4 of the Raft
-	// thesis). From then until the next OnLeaderUpdated for the shard, a
-	// ReadIndex issued on this replica is not refused with
-	// ErrReadIndexNotReady: on the leader it is served, and on a follower or
-	// observer it is forwarded to a leader that will serve it.
+	// thesis). From then until the next OnLeaderUpdated for the shard, that
+	// condition no longer refuses a ReadIndex issued on this replica. The
+	// leader can still refuse one for another reason, such as a leadership
+	// transfer or too many pending reads; a follower or observer reports every
+	// such refusal as ErrReadIndexNotReady, and the read can be retried.
 	//
 	// It is delivered after the OnLeaderUpdated carrying the same LeaderID and
 	// Term, with no other OnLeaderUpdated for the shard in between, and at most
@@ -226,8 +229,10 @@ type EventListener struct {
 	// OnConnectionEstablished fires when an outbound connection to a peer
 	// is established.
 	OnConnectionEstablished func(info ConnectionInfo)
-	// OnConnectionFailed fires when a connection to a peer fails to
-	// establish or is lost.
+	// OnConnectionFailed fires for every failed dial to a peer. For an
+	// established connection it fires only when the periodic connection
+	// sweep finds it closed: a loss that a send notices first is followed by
+	// a re-dial without this event.
 	OnConnectionFailed func(info ConnectionInfo)
 	// OnPeerVerificationFailed fires when the peer-verification exchange
 	// (WithPeerVerifier) refuses a peer on one connection, inbound or
@@ -487,8 +492,10 @@ type HostConfig struct {
 	// MaxRetainedEpochs is the maximum number of old encryption key
 	// epochs to retain after rotation. Epochs older than
 	// currentEpoch - MaxRetainedEpochs are purged from memory.
-	// Zero means retain all epochs (no automatic purging).
-	// Default: 0 (no purging for backward compatibility).
+	// Zero means a rotation purges nothing: only a snapshot save of a shard
+	// that uses the WithBarrier barrier purges epochs, those it no longer
+	// needs. When every shard has a barrier of its own, none is purged.
+	// Default: 0.
 	MaxRetainedEpochs uint64
 
 	// LogConfig controls structured logging format and verbosity.
@@ -577,7 +584,7 @@ func (hc *HostConfig) Validate() error {
 		}
 	}
 	if hc.KeyRotationInterval > 0 && hc.MaxRetainedEpochs == 0 {
-		slog.Warn("KeyRotationInterval is set but MaxRetainedEpochs is 0: all epochs will be retained (unbounded growth)",
+		slog.Warn("KeyRotationInterval is set but MaxRetainedEpochs is 0: rotation purges nothing; only a snapshot save of a shard that uses this barrier purges unneeded epochs, which otherwise accumulate",
 			"key_rotation_interval", hc.KeyRotationInterval,
 		)
 	}

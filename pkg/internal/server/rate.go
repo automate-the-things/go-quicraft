@@ -278,6 +278,20 @@ func (r *InMemRateLimiter) SetFollowerState(replicaID, sz uint64) {
 	}
 }
 
+// LimitNow records an explicit refusal: the replica is limited at once,
+// whatever the debounce. Called when the leader refused a forwarded
+// proposal for log memory, with a report that names more bytes than any
+// limit. The limited state then follows the counted sizes as usual, so it
+// lasts while that report is kept.
+func (r *InMemRateLimiter) LimitNow() {
+	if !r.Enabled() {
+		return
+	}
+	r.limited = true
+	r.tickLimited = r.tick
+	r.cachedLimited.Store(true)
+}
+
 // RateLimited returns whether proposals should be rate-limited. Uses
 // hysteresis with tick-based debouncing to prevent thrashing.
 //
@@ -290,11 +304,14 @@ func (r *InMemRateLimiter) RateLimited() bool {
 	}
 	counted := r.countedBytes()
 	if counted == 0 {
-		// Nothing is held anywhere: admit at once, debounce aside.
-		if r.limited {
-			r.limited = false
-			r.tickLimited = r.tick
-		}
+		// Nothing is held anywhere: admit at once, debounce aside. The
+		// release leaves no debounce behind it either: the one entry it
+		// admits may fill the shard, and the next check must be able to
+		// limit it at once.
+		// That holds also when the limiter released earlier, below 70
+		// percent, and left that release's tick as the debounce.
+		r.limited = false
+		r.tickLimited = 0
 		r.cachedLimited.Store(false)
 		return false
 	}

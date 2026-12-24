@@ -560,7 +560,10 @@ engine's apply worker with a pre-sized results slice.
    A hole means committed entries were dropped or `lastApplied` was never
    seeded. The engine's apply worker makes the same check against its own
    counter as an equality; the adapter's is an upper bound because an
-   already-applied entry reaching it is the on-disk replay case and is a no-op.
+   already-applied entry can reach it, the on-disk replay case. Such an entry is
+   a no-op only for the applied index, which never moves back: the adapter does
+   not filter it, so `Update` is called again for an entry at or below
+   `lastApplied`.
 3. **Policy.** Adopt the shard's replicated session policy, or return
    `ErrSessionPolicyMismatch` when it differs from this node's configuration;
    the shard fails.

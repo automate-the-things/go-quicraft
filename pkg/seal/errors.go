@@ -142,6 +142,10 @@ var (
 	// sealed key with Epoch == 0, or with 0 among its KnownEpochs. Epochs start
 	// at 1 (Initialize) and only ever increment, so nothing was sealed under
 	// epoch 0 and a DEK for it can never be legitimate.
+	//
+	// Rotate returns it too (wrapped) when the active epoch is the largest one
+	// (math.MaxUint64), also when the set of known epochs is full: there is no
+	// next epoch, so the remedy there is a new barrier, not another blob.
 	ErrInvalidSealedEpoch = errors.New("quicraft/seal: sealed root key has invalid epoch (must be > 0)")
 
 	// ErrInvalidSealedSalt is returned when SetSealedRootKey receives a

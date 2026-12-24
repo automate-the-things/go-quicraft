@@ -283,7 +283,7 @@ func NewPrometheusMetricsCollectorWithConfig(cfg config.MetricsConfig) *Promethe
 			"Total number of dropped proposals."),
 
 		electionsVec: newShardCounterVec("raft", "elections_total",
-			"Total number of elections triggered."),
+			"Total number of rounds of vote requests this replica sent: a pre-vote round and a vote round each count one, and a single-voter shard sends none."),
 
 		commitBatchSize: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Namespace: "quicraft",
@@ -452,7 +452,7 @@ func NewPrometheusMetricsCollectorWithConfig(cfg config.MetricsConfig) *Promethe
 		c.proposalLatencyVec = newShardHistogramVec("raft", "proposal_latency_seconds",
 			"End-to-end proposal latency from Propose to Result.", latencyBuckets)
 		c.commitLatencyVec = newShardHistogramVec("raft", "commit_latency_seconds",
-			"Time from the step worker's hand-off of a shard update to the end of its durable local log save, on every replica; excludes proposal queueing and the quorum wait.", latencyBuckets)
+			"Time from the step worker's hand-off of a shard update to the end of the commit worker's save of its batch to the log store, retries included, on every replica; excludes proposal queueing and the quorum wait.", latencyBuckets)
 		c.applyLatencyVec = newShardHistogramVec("raft", "apply_latency_seconds",
 			"Time spent in the state machine's apply calls for one batch of committed entries; excludes the wait in the apply queue.", latencyBuckets)
 		c.readIndexLatencyVec = newShardHistogramVec("raft", "read_index_latency_seconds",
@@ -489,7 +489,7 @@ func NewPrometheusMetricsCollectorWithConfig(cfg config.MetricsConfig) *Promethe
 		c.proposalLatencyHost = newHostHistogram("raft", "proposal_latency_seconds",
 			"End-to-end proposal latency from Propose to Result.", latencyBuckets)
 		c.commitLatencyHost = newHostHistogram("raft", "commit_latency_seconds",
-			"Time from the step worker's hand-off of a shard update to the end of its durable local log save, on every replica; excludes proposal queueing and the quorum wait.", latencyBuckets)
+			"Time from the step worker's hand-off of a shard update to the end of the commit worker's save of its batch to the log store, retries included, on every replica; excludes proposal queueing and the quorum wait.", latencyBuckets)
 		c.applyLatencyHost = newHostHistogram("raft", "apply_latency_seconds",
 			"Time spent in the state machine's apply calls for one batch of committed entries; excludes the wait in the apply queue.", latencyBuckets)
 		c.readIndexLatencyHost = newHostHistogram("raft", "read_index_latency_seconds",
@@ -742,9 +742,10 @@ func (c *PrometheusMetricsCollector) ObserveProposalLatency(shardID uint64, d ti
 }
 
 // ObserveCommitLatency records, for the given shard, the time from the step
-// worker's hand-off of an update to the end of its durable local log save. It
-// is observed on every replica and excludes proposal queueing and the quorum
-// wait.
+// worker's hand-off of an update to the end of the commit worker's save of its
+// batch to the log store, retries included. How durable that save is depends
+// on the log store. It is observed on every replica and excludes proposal
+// queueing and the quorum wait.
 func (c *PrometheusMetricsCollector) ObserveCommitLatency(shardID uint64, d time.Duration) {
 	if sm := c.getShard(shardID); sm != nil {
 		sm.commitLatency.Observe(d.Seconds())

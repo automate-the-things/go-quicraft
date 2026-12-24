@@ -183,6 +183,13 @@ const (
 	// a malformed proof frame, a hook error or a timeout. See
 	// verifyPeerOutbound and verifyPeerInbound (peerproof.go).
 	QUICErrPeerProof quic.ApplicationErrorCode = 0xA
+
+	// QUICErrMemberClosed closes every connection, inbound, outbound, draining
+	// or still in its peer-verification exchange, that presents the node
+	// identity a CloseMember call names. The member stays a member: its next
+	// connection runs the handshake and the peer proof again. Sent with the
+	// redacted reason. See CloseMember.
+	QUICErrMemberClosed quic.ApplicationErrorCode = 0xB
 )
 
 // closeReasonRedacted is the CONNECTION_CLOSE reason phrase used for every
@@ -206,6 +213,11 @@ const (
 // cost the peer the ability to tell a policy close from a resource limit — so
 // this narrows the disclosure to its coarsest form rather than removing it.
 const closeReasonRedacted = ""
+
+// errMemberClosed is the cause of a dial whose connection CloseMember closed
+// while its peer proof exchange ran. It is not a refusal and is not
+// remembered: the next send dials again at once.
+var errMemberClosed = errors.New("transport: connection closed by CloseMember before it was pooled")
 
 // Stream-level QUIC error codes, sent in STOP_SENDING / RESET_STREAM frames
 // via Stream.CancelRead / Stream.CancelWrite. These are distinct from the

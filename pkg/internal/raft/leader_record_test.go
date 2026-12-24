@@ -57,6 +57,8 @@ func termLessInstall(index uint64) proto.Message {
 func checkTermLessInstall(t *testing.T, p *Peer) {
 	t.Helper()
 	term, vote := p.r.term, p.r.vote
+	// A running election timer, so the check below proves the install reset it.
+	p.r.electionTick = 3
 	if err := p.Handle(termLessInstall(50)); err != nil {
 		t.Fatalf("Handle install: %v", err)
 	}
@@ -126,12 +128,21 @@ func TestLeaderRecord_TermLessInstallNamesNoLeader(t *testing.T) {
 
 func TestLeaderRecord_RejectedTermLessInstallNamesNoLeader(t *testing.T) {
 	p := leaderRecordPeer(t, follower)
+	// A running election timer before every install, this one included, so
+	// that each check of it proves the install reset it.
+	p.r.electionTick = 3
 	if err := p.Handle(termLessInstall(50)); err != nil {
 		t.Fatalf("Handle first install: %v", err)
+	}
+	if p.r.electionTick != 0 {
+		t.Fatalf("first install: electionTick = %d, want 0", p.r.electionTick)
 	}
 	p.r.leaderID = noLeader
 	p.r.drainMessages()
 	for _, index := range []uint64{50, 40} {
+		// A running election timer, so the check below proves the rejected
+		// install reset it.
+		p.r.electionTick = 3
 		if err := p.Handle(termLessInstall(index)); err != nil {
 			t.Fatalf("Handle install at %d: %v", index, err)
 		}
@@ -148,11 +159,13 @@ func TestLeaderRecord_RejectedTermLessInstallNamesNoLeader(t *testing.T) {
 func TestLeaderRecord_KnownLeaderStaysRecorded(t *testing.T) {
 	p := leaderRecordPeer(t, follower)
 	p.r.becomeFollower(leaderRecordTerm, 2)
+	p.r.electionTick = 3
 	if err := p.Handle(termLessInstall(50)); err != nil {
 		t.Fatalf("Handle: %v", err)
 	}
-	if p.r.leaderID != 2 || p.r.log.committed != 50 {
-		t.Fatalf("leaderID=%d committed=%d, want 2 and 50", p.r.leaderID, p.r.log.committed)
+	if p.r.leaderID != 2 || p.r.log.committed != 50 || p.r.electionTick != 0 {
+		t.Fatalf("leaderID=%d committed=%d electionTick=%d, want 2, 50 and 0",
+			p.r.leaderID, p.r.log.committed, p.r.electionTick)
 	}
 }
 

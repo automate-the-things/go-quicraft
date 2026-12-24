@@ -155,9 +155,10 @@ COVERAGE_THRESHOLD ?= 91
 COVER_MIN     := $(COVERAGE_THRESHOLD)
 
 # Docker
-# The docker-* images are tagged per checkout (host and directory), so two
-# checkouts sharing a daemon -- including a remote one reached through
-# DOCKER_HOST -- never build over each other's images. Derived, hence override.
+# DOCKER_TAG names the checkout (host and directory) in docker compose project
+# names only, so two checkouts sharing a daemon -- including a remote one
+# reached through DOCKER_HOST -- never share a compose project. Images are
+# tagged by their inputs (TOOLCHAIN_TAG, IT_TAG). Derived, hence override.
 override DOCKER_TAG := checkout-$(shell printf '%s:%s' "$$(uname -n)" "$$(pwd)" | cksum | cut -d' ' -f1)
 # The one file that holds module credentials for the project forge (format:
 # .devcontainer/.env.example). Gitignored and excluded from every build context.
@@ -341,13 +342,17 @@ test-batch:
 test-crypto:
 	$(call run-tests,$(PKG_CRYPTO))
 
-# test-clusterproof: three replica processes, a random one SIGKILLed and
-# restarted per cycle under concurrent writes; every acknowledged write must
-# be on every replica (#1301). Flags via CLUSTERPROOF_ARGS, e.g.
+# test-clusterproof: three replica processes, one random replica SIGKILLed
+# and restarted per cycle and all three at once in every fourth cycle, under
+# concurrent writes and reads; every acknowledged write must be on every
+# replica (#1301). Flags via CLUSTERPROOF_ARGS, e.g.
 # CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'.
+# CLUSTERPROOF_TIMEOUT is go test's -timeout: 600s fits the default 10
+# cycles; the consensus nightly passes a longer one for its 50.
+CLUSTERPROOF_TIMEOUT ?= 600s
 .PHONY: test-clusterproof
 test-clusterproof:
-	$(GOTEST) -tags=integration -timeout=600s $(CLUSTERPROOF_DIR)/... $(if $(CLUSTERPROOF_ARGS),-args $(CLUSTERPROOF_ARGS))
+	$(GOTEST) -tags=integration -timeout=$(CLUSTERPROOF_TIMEOUT) $(CLUSTERPROOF_DIR)/... $(if $(CLUSTERPROOF_ARGS),-args $(CLUSTERPROOF_ARGS))
 
 # integration-test-clusterproof-harness: the SPEC row's feature target; the
 # harness runs its replicas as host processes, so it needs no container.
@@ -611,7 +616,7 @@ bench-baseline:
 .PHONY: install-benchstat
 install-benchstat:
 	@echo "==> Installing benchstat..."
-	$(GO) install golang.org/x/perf/cmd/benchstat@latest
+	$(GO) install golang.org/x/perf/cmd/benchstat@$(BENCHSTAT_VERSION)
 
 # ============================================================================
 # Fuzz Testing
@@ -657,6 +662,24 @@ define fuzz-pkg
 		fuzz_run $(1) "$$t" -fuzztime=$(FUZZ_TIME) || exit 1; \
 	done
 endef
+
+# fuzz-list and fuzz-one: one package's fuzz targets, and one target alone,
+# for a caller that runs each target by itself, so that a target which stops
+# keeps the rest of its package from running no less (the consensus nightly).
+#   make -s fuzz-list FUZZ_PKG=./pkg/internal/raft
+#   make fuzz-one FUZZ_PKG=./pkg/internal/raft FUZZ_TARGET=FuzzX FUZZ_TIME=360s
+.PHONY: fuzz-list
+fuzz-list:
+	@set -u; $(FUZZ_SH); \
+	if [ -z "$(FUZZ_PKG)" ]; then echo "fuzz-list: FUZZ_PKG is required" >&2; exit 2; fi; \
+	fuzz_targets "$(FUZZ_PKG)"
+
+.PHONY: fuzz-one
+fuzz-one:
+	@set -u; $(FUZZ_SH); \
+	if [ -z "$(FUZZ_PKG)" ] || [ -z "$(FUZZ_TARGET)" ]; then echo "fuzz-one: FUZZ_PKG and FUZZ_TARGET are required" >&2; exit 2; fi; \
+	echo "==> $(FUZZ_PKG) $(FUZZ_TARGET)"; \
+	fuzz_run "$(FUZZ_PKG)" "$(FUZZ_TARGET)" -fuzztime=$(FUZZ_TIME)
 
 .PHONY: fuzz-proto
 fuzz-proto:
@@ -706,8 +729,12 @@ fuzz-kv:
 fuzz-rsm:
 	$(call fuzz-pkg,./pkg/internal/rsm)
 
+.PHONY: fuzz-host
+fuzz-host:
+	$(call fuzz-pkg,./pkg)
+
 .PHONY: fuzz-all
-fuzz-all: fuzz-proto fuzz-transport fuzz-waldb fuzz-seal fuzz-session fuzz-raft \
+fuzz-all: fuzz-host fuzz-proto fuzz-transport fuzz-waldb fuzz-seal fuzz-session fuzz-raft \
           fuzz-batch fuzz-shamir fuzz-engine fuzz-revocation fuzz-kv fuzz-rsm
 
 # CI parity: identical to the `fuzz-seeds` job in .github/workflows/ci.yml.
@@ -720,18 +747,18 @@ ci-fuzz-seeds:
 # ============================================================================
 # Bounded mutation fuzzing — the release gate
 #
-# A short regression pass per target, not a search; the nightly fuzz.yml does
-# the searching. The budget is an execution count (-fuzztime=<N>x) because a
+# A short regression pass per target, not a search; fuzz.yml, dispatched by
+# hand, does the searching. The budget is an execution count (-fuzztime=<N>x) because a
 # duration budget can end in a spurious "context deadline exceeded" at shutdown.
 # -parallel=2 keeps concurrent gates on one runner from starving each other.
 # ============================================================================
 
-FUZZ_MUT_PKGS ?= ./pkg/proto ./pkg/internal/transport ./pkg/internal/session \
+FUZZ_MUT_PKGS ?= ./pkg ./pkg/proto ./pkg/internal/transport ./pkg/internal/session \
                  ./pkg/internal/raft ./pkg/logdb/waldb ./pkg/seal ./pkg/batch \
                  ./pkg/crypto/shamir ./pkg/internal/engine \
                  ./pkg/internal/transport/revocation ./pkg/sm/kv \
                  ./pkg/internal/rsm
-# Each budget is the nightly's depth divided by FUZZ_MUT_DIVISOR.
+# Each budget is fuzz.yml's depth divided by FUZZ_MUT_DIVISOR.
 FUZZ_MUT_DIVISOR ?= 6
 
 .PHONY: ci-fuzz-mutation
@@ -751,6 +778,7 @@ ci-fuzz-mutation:
 		  ./pkg/internal/transport/revocation) base=380000 ;; \
 		  ./pkg/sm/kv)              base=1500000 ;; \
 		  ./pkg/internal/rsm)       base=6000 ;; \
+		  ./pkg)                    base=160000 ;; \
 		  *) echo "FAIL: no execution budget is calibrated for $$1 -- add one before adding the package to FUZZ_MUT_PKGS" >&2; return 1 ;; \
 		esac; \
 		case "$$2" in \
@@ -758,7 +786,8 @@ ci-fuzz-mutation:
 		  FuzzFrameHeaderUnmarshalCrash) base=4500 ;; \
 		  FuzzSplitCombine) base=25000 ;; \
 		  FuzzRecordRoundTrip|FuzzRecordDecodeCrash|FuzzSegmentReplayCrash|\
-		  FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash) base=20000 ;; \
+		  FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash|FuzzReadWALFormat) base=20000 ;; \
+		  FuzzReplayRecord|FuzzReplayMapBounds) base=400000 ;; \
 		esac; \
 		n=$$((base / $(FUZZ_MUT_DIVISOR))); \
 		if [ "$$n" -lt 1 ]; then n=1; fi; \
@@ -808,7 +837,9 @@ ci-errfs:
 # so the tagged build lists its selection first and every required test must
 # be in it; then the run counts the passes (docs/testing/infrastructure.md).
 NEXTWIRE_TESTS := TestNextWire_RollingUpgradeSwitchesOnlyOnceEveryReplicaRunsIt \
-	TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts
+	TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts \
+	TestNextWire_DowngradeBeforeTheSwitch \
+	TestNextWire_RollingUpgradeEncrypted
 .PHONY: ci-nextwire
 ci-nextwire:
 	@listing=$$($(GO) test -race -tags=quicraft_nextwire -list='^TestNextWire_' ./pkg/) || { printf '%s\n' "$$listing"; exit 1; }; \
@@ -1362,16 +1393,25 @@ ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutat
 # targets run any target on REMOTE_HOST instead. There is no default host.
 #
 #   make remote-ci-integration REMOTE_HOST=build-host.example # one CI suite, off-box
-#   make remote-test REMOTE_HOST=build-host.example           # remote-<target> runs <target> there
-#   make remote-integration-test REMOTE_HOST=build-host.example REMOTE_USER=ci
+#   make remote-test-raft REMOTE_HOST=build-host.example      # remote-<target> runs <target> there
+#   make remote-build REMOTE_HOST=build-host.example REMOTE_USER=ci
 #
 # REMOTE_USER is optional. REMOTE_WORKDIR is where the tree lands; it is not
 # named REMOTE_DIR because test/performance/run-remote.sh already uses that.
 # `remote-sync` is an explicit rule, so it wins over the remote-% pattern.
 #
 # rsync --delete keeps the remote tree an exact mirror. .git is excluded: the
-# working tree, including uncommitted edits, is what ships. A target that reads
-# git (check-tool-versions, so ci and ci-full) fails there.
+# working tree, including uncommitted edits, is what ships. So a target that
+# reads git does not work there. Among the common testing targets these fail:
+# check-tool-versions (so ci and ci-full); test, coverage and coverage-shard,
+# which run test/releasability; bench-compare and bench-baseline; test-upgrade;
+# integration-test-sbom; and every target that names the
+# integration image (the container integration-test targets, docker-build,
+# docker-build-it, docker-clean, docker-integration-down, it-image,
+# trivy-image), whose tag hashes the files `git ls-files` lists. api-check
+# passes there without comparing anything: it finds no release tag.
+# The build output under $(BUILD_DIR) stays behind, but $(BUILD_DIR)/docker
+# (the devcontainer the image targets build from) ships.
 # ============================================================================
 
 REMOTE_HOST    ?=
@@ -1388,7 +1428,8 @@ REMOTE_ENV_PATH := test -x $(REMOTE_GO_SDK)/bin/go || { \
 	export PATH=$(REMOTE_GO_SDK)/bin:$$HOME/go/bin:$$PATH
 REMOTE_SSH      = ssh -o BatchMode=yes -o ConnectTimeout=10 $(REMOTE_DEST)
 RSYNC_EXCLUDE  := --exclude .git --exclude .build-cache --exclude $(COVER_DIR) \
-                  --exclude $(BUILD_DIR) --exclude '*.test' --exclude '*.prof' \
+                  --include '/$(BUILD_DIR)/docker/***' --exclude '/$(BUILD_DIR)/*' \
+                  --exclude '*.test' --exclude '*.prof' \
                   --exclude '*.out' --exclude test/performance/openraft/target
 
 # Internal: refuse to run a remote target with no host named.
@@ -1412,8 +1453,11 @@ remote-%: remote-sync
 	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); cd $(REMOTE_WORKDIR) && make $*'
 
 # Install the scanners on the remote host (once, or after a toolchain bump).
-# Tools are installed unconditionally so a stale binary already on PATH is
-# replaced; golangci-lint is pinned to GOLANGCI_VERSION.
+# govulncheck, gosec and golangci-lint are installed unconditionally, at their
+# pins, so a stale binary already on PATH is replaced; trivy is installed only
+# when the host has none, so its version there is not checked. The install
+# shell runs under `set -e`, so a failed install stops the target, and the
+# closing listing fails it when any tool is still missing from PATH.
 #
 # FORGE_SSH_HOST optionally names a private forge that the remote host's git
 # insteadOf rewrites module fetches to; its host key is seeded with github.com's.
@@ -1423,7 +1467,7 @@ FORGE_SSH_PORT ?= 22
 .PHONY: remote-tools
 remote-tools:
 	$(REQUIRE_REMOTE_HOST)
-	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); \
+	@$(REMOTE_SSH) 'set -e; $(REMOTE_ENV_PATH); \
 		go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION); \
 		$(call GOSEC_INSTALL,go); \
 		go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION); \
@@ -1439,17 +1483,20 @@ remote-tools:
 		done; \
 		sort -u $$HOME/.ssh/known_hosts -o $$HOME/.ssh/known_hosts; \
 		chmod 600 $$HOME/.ssh/known_hosts; echo "  known_hosts seeded"'
-	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); for t in go golangci-lint gosec govulncheck trivy; do \
-		printf "  %-14s %s\n" "$$t" "$$(command -v $$t || echo MISSING)"; done'
+	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); missing=; for t in go golangci-lint gosec govulncheck trivy; do \
+		p=$$(command -v $$t) || { p=MISSING; missing="$$missing $$t"; }; \
+		printf "  %-14s %s\n" "$$t" "$$p"; done; \
+		if [ -n "$$missing" ]; then echo "remote-tools: not on the remote PATH:$$missing" >&2; exit 1; fi'
 
 # ============================================================================
 # Multi-module build
 #
 # contrib/dragonboat and the harnesses under test/performance/ are separate
 # modules that require or replace the root, so a root change can break them.
-# Every go.mod is discovered from the tree (MODULE_DIRS). ci-modules mirrors the
-# `modules` job in .github/workflows/ci.yml; ci-cross mirrors the `cross-arch`
-# job, building and vetting every module for each of CROSS_PLATFORMS.
+# Every go.mod is discovered from the tree (MODULE_DIRS). The `toolchain-suites`
+# job in .github/workflows/ci.yml runs `make ci-modules`; ci-cross mirrors the
+# `cross-arch` job, building and vetting every module for each of
+# CROSS_PLATFORMS.
 # ci-cross sets CGO_ENABLED=0 because the toolchain image enables cgo for
 # -race, and a cgo cross build needs a C cross compiler the image lacks.
 #
@@ -1677,17 +1724,19 @@ modverify:
 	$(GO) mod verify
 
 .PHONY: deps-check
-# Fail when a direct dependency of any module here is behind its newest
-# release, once that release is 7 days old (a younger one is reported as NEW
-# and does not fail). deps-latest, by contrast, only updates github.com/jeremyhahn/*.
-# Runs nightly rather than in the push gate, since an upstream release does not
-# make a commit wrong. Needs only a go toolchain and network.
+# Fail when a direct dependency of any module in DEPS_CHECK_MODULES is behind
+# its newest release, once that release is 7 days old (a younger one is
+# reported as NEW and does not fail). deps-latest, by contrast, only updates
+# github.com/jeremyhahn/*. Not in the push or pull-request gate, since an
+# upstream release does not make a commit wrong: nightly.yml and scans.yml's
+# bump job run it. Needs a go toolchain, network and govulncheck (GOVULNCHECK).
 # deps-check and deps-bump: the shared depscheck v1.0.0 (handbook
-# templates/deps/depscheck, ruling 640). With DEPS_CHECK_BASE (ci.yml passes
-# the PR base or the push's before) a lag fails only on a go.mod line the
-# change adds or bumps; -vuln fails a vulnerable version of a go.mod
-# requirement. deps-bump moves every failing requirement to latest; the
-# daily bump PR from scans.yml carries it.
+# templates/deps/depscheck, ruling 640) in scripts/depscheck. With
+# DEPS_CHECK_BASE a lag fails only on a go.mod line the change adds or bumps;
+# unset, every lag counts. -vuln fails a vulnerable version of a go.mod
+# requirement. deps-bump moves every failing requirement to latest; the daily
+# bump PR from scans.yml carries it. DEPS_CHECK_MODULES must name every
+# directory holding a go.mod (TestDepsCheckCoversEveryModule).
 DEPS_CHECK_MODULES ?= . contrib/dragonboat test/performance test/performance/dragonboat test/performance/etcd test/performance/quicraft tools/gotestsum
 
 deps-check:
@@ -1739,12 +1788,14 @@ check-trivy:
 
 # Nancy scans dependencies against Sonatype OSS Index, which needs credentials
 # (~/.oss-index-config or OSSI_USERNAME / OSSI_TOKEN). An installed nancy fails
-# closed on findings or errors; a missing one is skipped because govulncheck and
-# trivy cover the same ground.
+# closed on findings or errors, and on a failed `go list`, whose empty output
+# would otherwise reach nancy as a module list with nothing to flag; a missing
+# nancy is skipped because govulncheck and trivy cover the same ground.
 .PHONY: nancy
 nancy:
 	@if command -v nancy >/dev/null 2>&1; then \
-		$(GO) list -json -m all | nancy sleuth --quiet; \
+		mods="$$($(GO) list -json -m all)" || { echo "nancy: go list -m all failed" >&2; exit 1; }; \
+		printf '%s\n' "$$mods" | nancy sleuth --quiet; \
 	else \
 		echo "nancy not installed, skipping (govulncheck and trivy cover this)"; \
 	fi
@@ -1806,7 +1857,7 @@ install-trivy:
 
 .PHONY: install-nancy
 install-nancy:
-	$(GO) install github.com/sonatype-nexus-community/nancy@latest
+	$(GO) install github.com/sonatype-nexus-community/nancy@$(NANCY_VERSION)
 
 # golangci-lint comes from install-lint, which builds it with the local Go
 # rather than downloading a release binary built by an older toolchain.
@@ -1888,21 +1939,60 @@ DEVCONTAINER_DIR     := build/docker/devcontainer
 DEVCONTAINER_COMPOSE := $(DEVCONTAINER_DIR)/compose.yaml
 # The toolchain image tag, hashed from everything the image is built from, so a
 # changed pin, Dockerfile or module list is a new tag (`make toolchain-image`).
-# Recursive: only the targets that use it pay for the hash.
-TOOLCHAIN_TAG   = $(shell cat $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum | sha256sum | cut -c1-16)
+# Recursive: only the targets that use it pay for the hash. TOOLCHAIN_INPUTS
+# names every file the toolchain stage and the stages it builds from copy from
+# the context (test/buildgates/image_inputs_test.go); a missing one fails the
+# target instead of hashing what is left.
+TOOLCHAIN_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum tools/gotestsum/go.mod tools/gotestsum/go.sum
+TOOLCHAIN_TAG   = $(or $(shell cat $(TOOLCHAIN_INPUTS) >/dev/null 2>&1 && cat $(TOOLCHAIN_INPUTS) | sha256sum | cut -c1-16),$(error TOOLCHAIN_TAG: a file of $(TOOLCHAIN_INPUTS) is missing; the toolchain image tag hashes them all))
 TOOLCHAIN_IMAGE = go-quicraft-toolchain:$(TOOLCHAIN_TAG)
 # The integration image tag, hashed from everything the integration stage is
 # built from (handbook ci-standard.md §9): the GO_IMAGE build argument, the
-# Dockerfile and every path its stages COPY from the context, tracked or
-# untracked but not ignored, so a changed file is a new tag and runs of one
-# tree on one daemon share one image (`make it-image`). A deleted tracked file
-# drops out of the hash. Recursive: only the targets that use it pay for it.
+# Dockerfile and every path its stages COPY from the context, so a changed file
+# is a new tag and runs of one tree on one daemon share one image
+# (`make it-image`). Recursive: only the targets that use it pay for it.
 # ci-template v1.29 (ruling 220(5), devcontainer.md §6): APK_INDEX_SUM, the
 # Alpine package index checksum CI reads with scripts/apk-index-sum.sh, joins
 # the hash, so a new Alpine package release is a new tag and a rebuild. Unset,
 # as on a workstation that has not read it, it hashes as empty.
-IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum pkg test
-IT_TAG    = $(shell { echo 'GO_IMAGE=$(GO_IMAGE)'; echo 'APK_INDEX_SUM=$(APK_INDEX_SUM)'; git ls-files -co --exclude-standard -- $(IT_INPUTS) | LC_ALL=C sort -u | xargs -r -d '\n' sha256sum 2>/dev/null; } | sha256sum | cut -c1-16)
+# Under pkg and test every tracked file counts, and every untracked one that
+# .dockerignore does not exclude, whether git ignores it or not: Docker copies
+# it. A tracked file deleted from the working tree is left out, which changes
+# the tag. A missing file or directory of IT_INPUTS, a listing git cannot give
+# (no .git, as in the tree remote-% ships, or no git) and a file that cannot be
+# hashed each fail the target.
+IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum pkg test tools/gotestsum/go.mod tools/gotestsum/go.sum
+IT_DIRS   = pkg test
+# Docker anchors a .dockerignore pattern at the context root, and git one
+# without a slash at any depth, so each is handed to git with a leading slash;
+# without its trailing slash it excludes a file too, as in Docker. Git cannot
+# re-include below an excluded directory, so a `!` pattern is refused. A name
+# git prints quoted stays in the list, where the hash fails on it.
+IT_TAG_HASH = \
+	for f in $(filter-out $(IT_DIRS),$(IT_INPUTS)); do \
+		[ -f "$$f" ] || { echo "IT_TAG: $$f is missing" >&2; exit 1; }; \
+	done; \
+	for d in $(IT_DIRS); do \
+		[ -d "$$d" ] || { echo "IT_TAG: directory $$d is missing" >&2; exit 1; }; \
+	done; \
+	set --; \
+	while read -r p || [ -n "$$p" ]; do \
+		case "$$p" in \
+			(''|'\#'*) ;; \
+			('!'*) echo "IT_TAG: .dockerignore pattern $$p is not supported" >&2; exit 1 ;; \
+			(*) p="$${p\#/}"; set -- "$$@" "--exclude=/$${p%/}" ;; \
+		esac; \
+	done < .dockerignore || exit 1; \
+	files="$$(git -c core.quotePath=false ls-files -co "$$@" -- $(IT_INPUTS))" && [ -n "$$files" ] || \
+		{ echo "IT_TAG: git cannot list the files of $(IT_DIRS)" >&2; exit 1; }; \
+	files="$$(printf '%s\n' "$$files" | LC_ALL=C sort -u)" || exit 1; \
+	files="$$(printf '%s\n' "$$files" | while IFS= read -r f; do \
+		if [ -e "$$f" ] || [ -L "$$f" ] || [ "$${f\#\"}" != "$$f" ]; then printf '%s\n' "$$f"; fi; \
+	done)" || exit 1; \
+	sums="$$(printf '%s\n' "$$files" | xargs -r -d '\n' sha256sum)" || \
+		{ echo "IT_TAG: a listed file cannot be hashed" >&2; exit 1; }; \
+	{ echo 'GO_IMAGE=$(GO_IMAGE)'; echo 'APK_INDEX_SUM=$(APK_INDEX_SUM)'; printf '%s\n' "$$sums"; } | sha256sum | cut -c1-16
+IT_TAG    = $(or $(shell $(IT_TAG_HASH)),$(error IT_TAG: no integration image tag: an input is missing or cannot be listed or hashed (see above); the tag needs a git checkout))
 # The integration image and the compose project it runs under. CI names the
 # project per run so that concurrent runs on one daemon never meet, and
 # scripts/reap-stale-ci-stacks.sh removes what a killed run left, the image
@@ -2124,6 +2214,7 @@ help:
 	@echo ""
 	@echo "Fuzz Testing:"
 	@echo "  fuzz-all               Run all fuzz targets (FUZZ_TIME=60s)"
+	@echo "  fuzz-host              Fuzz the host identity file and snapshot artifact header and trailer"
 	@echo "  fuzz-proto             Fuzz proto codec round-trips"
 	@echo "  fuzz-transport         Fuzz transport frame decoding and the message-frame receive path"
 	@echo "  fuzz-waldb             Fuzz WAL record decoding"
@@ -2313,8 +2404,11 @@ export GOWORK=off
 # (empty) and turns pruning off, as release-wire-gate's fetches do, so a
 # configured remote.<name>.fetch mapping cannot move or delete a local ref.
 #
-# In release-candidate (REL_UPGRADE_GATE), the release commit is written only
-# on top of the main commit release-upgrade-gate recorded as tested.
+# In release and release-candidate (REL_ONE_COMMIT), the release commit is
+# written only on top of the main commit release-preflight recorded
+# (quicraft-release-validated); a missing or empty record refuses. In
+# release-candidate (REL_UPGRADE_GATE), it must also be the commit
+# release-upgrade-gate recorded as tested.
 #
 # The write, verify, push and read-back steps run as one shell, so the object
 # IDs resolved after the writes are the ones verified, pushed and compared.
@@ -2344,7 +2438,7 @@ release-contrib-pin = awk -v v="$$REL_VERSION" '$$1 == "require" && $$2 == "gith
 # after it.
 define release-entry-checks
 @test -n "$$REL_VERSION" || { echo "ERROR: state the version explicitly: make $$REL_TARGET VERSION=$$REL_FORM (release-versioning.md decides patch/minor/major -- the recipe refuses to guess)"; exit 1; }
-@printf '%s' "$$REL_VERSION" | grep -Eq "$$REL_PATTERN" || { echo "ERROR: VERSION is not of the form $$REL_FORM (no leading zeroes): $$REL_VERSION"; exit 1; }
+@test "$$(printf '%s\n' "$$REL_VERSION" | grep -c '')" = 1 && printf '%s' "$$REL_VERSION" | grep -Eq "$$REL_PATTERN" || { echo "ERROR: VERSION is not of the form $$REL_FORM (no leading zeroes, one line, nothing before or after it): $$REL_VERSION"; exit 1; }
 @test "$$(git rev-parse --abbrev-ref HEAD)" = main || { echo "ERROR: releases are cut from main; you are on $$(git rev-parse --abbrev-ref HEAD). 'push $$REL_REMOTE HEAD' would publish this branch."; exit 1; }
 @set -- $$REL_GIT; test $$# -gt 0 && command -v "$$1" >/dev/null 2>&1 || { echo 'ERROR: RELEASE_GIT does not name an executable command -- every git write in this recipe runs through it, and a bad command must fail before VERSION is written'; exit 1; }
 @test -f "$$REL_SIGNERS" && test -r "$$REL_SIGNERS" || { echo "ERROR: the allowed-signers file $$REL_SIGNERS is missing or unreadable. It is the trust anchor the release is verified against; set RELEASE_ALLOWED_SIGNERS to a git allowed-signers file listing your signing key. Nothing has been written."; exit 1; }
@@ -2361,13 +2455,20 @@ test "$$local_main" = "$$remote_main" || { echo "ERROR: the local main $$local_m
 # tree and release-main-check. It records the checked main commit in the git
 # directory (quicraft-release-validated), and release-wire-gate runs its
 # scripts only from a worktree of that recorded commit. A failed check leaves
-# no record. release-body still makes every check itself afterwards, because
-# time passes while the gates run; release-alpha runs no gate and no
-# preflight.
+# no record, and the record of an earlier run is removed as the first step,
+# before release-entry-checks, so no later run reads it. A git status that
+# fails refuses: a state that cannot be read is not a clean tree. release-body still makes
+# every check itself afterwards, because time passes while the gates run, and
+# in release and release-candidate (REL_ONE_COMMIT) it writes nothing unless
+# main is still the recorded commit: every gate and the release parent use
+# one checked commit. release-alpha runs no gate and no preflight, and reads
+# no record.
 define release-preflight
+@validated_file="$$(git rev-parse --git-path quicraft-release-validated)" && rm -f "$$validated_file" || { echo "ERROR: could not clear the record of the checked main commit. Nothing has been written."; exit 1; }
 $(release-entry-checks)
-@test -z "$$(git status --porcelain)" || { echo 'ERROR: working tree not clean. The release gates run scripts of the commit being released, so they run only on a clean main that the release remote holds. Nothing has been written.'; exit 1; }
-@validated_file="$$(git rev-parse --git-path quicraft-release-validated)" && rm -f "$$validated_file" || { echo "ERROR: could not clear the record of the checked main commit. Nothing has been written."; exit 1; }; \
+@st="$$(git status --porcelain)" || { echo 'ERROR: could not read the working tree state: git status failed. A state that cannot be read is not a clean tree, so the release gates do not run. Nothing has been written.'; exit 1; }; \
+test -z "$$st" || { echo 'ERROR: working tree not clean. The release gates run scripts of the commit being released, so they run only on a clean main that the release remote holds. Nothing has been written.'; exit 1; }
+@validated_file="$$(git rev-parse --git-path quicraft-release-validated)" || { echo "ERROR: could not locate the record of the checked main commit. Nothing has been written."; exit 1; }; \
 $(release-main-check); \
 printf '%s\n' "$$local_main" > "$$validated_file" || { echo "ERROR: could not record the checked main commit. Nothing has been written."; exit 1; }
 endef
@@ -2381,7 +2482,8 @@ case "$$rc" in \
   2) : ;; \
   *) echo "ERROR: could not reach $$REL_REMOTE to check whether tag $$REL_VERSION exists. Refusing to continue: an unreachable remote is not an absent tag"; exit 1 ;; \
 esac
-@test -z "$$(git status --porcelain)" || { echo 'ERROR: working tree not clean'; exit 1; }
+@st="$$(git status --porcelain)" || { echo 'ERROR: could not read the working tree state: git status failed. A state that cannot be read is not a clean tree. Nothing has been written.'; exit 1; }; \
+test -z "$$st" || { echo 'ERROR: working tree not clean'; exit 1; }
 @ver="## [$${REL_VERSION#v}]"; awk -v ver="$$ver" 'index($$0, ver) == 1 { f = 1 } END { exit f ? 0 : 1 }' CHANGELOG.md || { echo "ERROR: CHANGELOG.md has no \"$$ver\" section heading. Matched LITERALLY and anchored at the line start, at least as strictly as .github/workflows/release.yml matches it -- an unanchored prose mention does not count, and neither does a near-miss heading"; exit 1; }
 @$(release-contrib-pin) contrib/dragonboat/go.mod >/dev/null || { echo "ERROR: contrib/dragonboat/go.mod does not hold exactly one 'require github.com/jeremyhahn/go-quicraft <version>' line. The release commit pins it to $$REL_VERSION so the contrib/dragonboat/$$REL_VERSION tag is importable; nothing has been written."; exit 1; }
 @! git rev-parse -q --verify "refs/tags/contrib/dragonboat/$$REL_VERSION" >/dev/null || { echo "ERROR: tag contrib/dragonboat/$$REL_VERSION already exists locally"; exit 1; }
@@ -2397,6 +2499,7 @@ done
 @$(release-main-check)
 @url="$$(git remote get-url "$$REL_REMOTE")" && base="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" || { echo "ERROR: could not resolve $$REL_REMOTE's URL or main before writing anything"; exit 1; }; \
 relgit() { printf '%s\n' "$$REL_GIT $$*"; $$REL_GIT "$$@"; }; \
+if [ -n "$$REL_ONE_COMMIT" ]; then validated="$$(cat "$$(git rev-parse --git-path quicraft-release-validated)" 2>/dev/null)"; test -n "$$validated" && test "$$base" = "$$validated" || { echo "ERROR: main $$base is not the commit release-preflight checked and the release gates ran on ($${validated:-none recorded}). Every gate and the release parent use one checked commit; run the release again from the start. Nothing has been written."; exit 1; }; fi; \
 if [ -n "$$REL_UPGRADE_GATE" ]; then tested="$$(cat "$$(git rev-parse --git-path quicraft-release-upgrade-tested)" 2>/dev/null)"; test -n "$$tested" && test "$$base" = "$$tested" || { echo "ERROR: main $$base is not the commit the upgrade gate tested ($${tested:-none recorded}). Refusing to publish a commit the upgrade test did not pass on. Nothing has been written."; exit 1; }; fi; \
 cmod=contrib/dragonboat/go.mod; \
 printf '%s\n' "$${REL_VERSION#v}" > VERSION || exit 1; \
@@ -2509,8 +2612,10 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 # commit the verified tag object names reaches test-upgrade, as environment
 # data (UPGRADE_FROM), never as recipe text.
 #
-# The gate runs only on a clean main and builds the new side from a temporary
-# git worktree of main's commit, never the live checkout, so a branch change
+# The gate runs only on a clean main at the commit release-preflight recorded
+# (quicraft-release-validated), the commit the wire gate ran on, and refuses
+# when main is another one or no record exists. It builds the new side from a
+# temporary git worktree of that commit, never the live checkout, so a branch change
 # in between does not change what is built; a trap removes the worktree on
 # every exit, a failure included. The sub-make runs there under env -i with a
 # short list: PATH, a temporary HOME and TMPDIR, GOCACHE, GOMODCACHE and
@@ -2524,9 +2629,10 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 release-upgrade-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 && printf '%s\n' "$$REL_VERSION" | grep -Eq -- "$$REL_PATTERN"; then \
 	tested_file="$$(git rev-parse --git-path quicraft-release-upgrade-tested)" && rm -f "$$tested_file" || { echo "ERROR: could not clear the upgrade gate's record of the tested commit. Nothing has been written."; exit 1; }; \
 	test "$$(git rev-parse --abbrev-ref HEAD)" = main && test -z "$$(git status --porcelain)" || { echo "ERROR: the upgrade test runs on a clean main, the commit the release publishes; you are on $$(git rev-parse --abbrev-ref HEAD) or the working tree is not clean. Nothing has been written."; exit 1; }; \
-	tested="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" || { echo "ERROR: could not resolve main before the upgrade test. Nothing has been written."; exit 1; }; \
+	validated="$$(cat "$$(git rev-parse --git-path quicraft-release-validated)" 2>/dev/null)"; tested="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')"; \
+	test -n "$$validated" && test "$$tested" = "$$validated" || { echo "ERROR: the upgrade test runs only on the main commit release-preflight checked and the wire gate ran on ($${validated:-none recorded}); main is $${tested:-unresolved}. Refusing to continue. Nothing has been written."; exit 1; }; \
 	from="$$(PREVIOUS_CANDIDATE_TAGS=refs/release-baseline bash test/upgrade/previous-candidate.sh "$$REL_VERSION" HEAD)" || { echo "ERROR: could not choose the release to upgrade from: $$REL_REMOTE advertises no base line for $$REL_VERSION (a candidate or final from v1.0.0-rc.2 on, ordering below it, at a commit other than HEAD). Refusing to continue: the upgrade test never skips. Nothing has been written."; exit 1; }; \
-	if test -z "$$from"; then echo "release-upgrade-gate: $$REL_VERSION has no base line, so there is no upgrade to test; recording main ($$tested)"; printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; exit 0; fi; \
+	if test -z "$$from"; then test "$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" = "$$tested" || { echo "ERROR: main changed while the upgrade gate chose its base line: it is no longer the commit release-preflight checked ($$tested). Refusing to continue. Nothing has been written."; exit 1; }; echo "release-upgrade-gate: $$REL_VERSION has no base line, so there is no upgrade to test; recording main ($$tested)"; printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; exit 0; fi; \
 	test -f "$$REL_SIGNERS" && test -r "$$REL_SIGNERS" || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the allowed-signers file $$REL_SIGNERS is missing or unreadable. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	tagobj="$$(git rev-parse --verify -q "refs/release-baseline/$$from")" && test "$$(git cat-file -t "$$tagobj")" = tag || { echo "ERROR: could not authenticate the release to upgrade from, $$from: $$REL_REMOTE's tag is not an annotated tag object, so it carries no signature. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	git cat-file tag "$$tagobj" | awk -v n="tag $$from" 'NR == 2 { b = ($$0 == "type commit") } NR == 3 { c = ($$0 == n) } END { exit !(b && c) }' || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the tag object $$tagobj is not a tag of a commit named $$from. Refusing to build or run it. Nothing has been written."; exit 1; }; \
@@ -2553,6 +2659,8 @@ release-alpha: export override REL_SIGNERS := $(value RELEASE_ALLOWED_SIGNERS)
 release-alpha: export override REL_TARGET  := release-alpha
 release-alpha: export override REL_FORM    := vX.Y.Z-alpha
 release-alpha: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha$$
+release-alpha: export override REL_ONE_COMMIT :=
+release-alpha: export override REL_UPGRADE_GATE :=
 release-alpha:
 	$(release-body)
 
@@ -2606,6 +2714,8 @@ release: export override REL_SIGNERS := $(value RELEASE_ALLOWED_SIGNERS)
 release: export override REL_TARGET  := release
 release: export override REL_FORM    := vX.Y.Z
 release: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$
+release: export override REL_ONE_COMMIT := 1
+release: export override REL_UPGRADE_GATE :=
 release:
 	$(release-preflight)
 	$(release-wire-gate)
@@ -2623,6 +2733,7 @@ release-candidate: export override REL_TARGET  := release-candidate
 release-candidate: export override REL_FORM    := vX.Y.Z-rc.N
 release-candidate: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$$
 release-candidate: export override REL_UPGRADE_GATE := 1
+release-candidate: export override REL_ONE_COMMIT := 1
 release-candidate:
 	$(release-preflight)
 	$(release-wire-gate)

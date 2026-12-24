@@ -86,8 +86,11 @@ it alone exceeds `maxSize`. A non-empty slice passed in whose `size` has already
 used the budget gets nothing appended, and no error.
 
 **Writes.** A store that writes to disk returns from `SaveState` and
-`SaveSnapshot` only once the write is durable, and a crash may lose an
-`Update`'s state while keeping its entries, never the reverse. `Update.Entries`
+`SaveSnapshot` only once the write is durable. Of an `Update`'s entries and
+state, a crash may lose the state while keeping the entries, never the reverse.
+A crash may also keep an `Update`'s state and lose its snapshot; recovery then
+lowers the commit index to what the log and any surviving snapshot hold.
+`Update.Entries`
 is ascending and without gaps, and a node's log starts at index 1. An `Update`
 whose first entry is already stored overwrites: every stored entry from that
 index on goes, higher ones included. A store may refuse an entry or a
@@ -196,7 +199,11 @@ persistence change independently. Every field must be persisted; see
 is dropped.
 
 `LogReader` (`NewLogReader(shardID, replicaID, logdb)`) is the read-side
-adapter the Raft peer uses.
+adapter the Raft peer uses. Its `IndexRange` returns the first and last
+available entry indices. The reader holds no entries when the first is above
+the last, as after a snapshot at N with nothing past it, where it returns
+(N+1, N), or when both are 0, for a reader with neither entries nor a
+snapshot.
 
 ```go
 const EntryOverheadBytes = 84
@@ -289,7 +296,7 @@ an offset that is not the clean-prefix end (`ErrRepairOffsetMismatch`,
 (`ErrRepairShardOutOfRange`). A repair discards data, which is why recovery
 never runs one on its own. A repair that fails after it has started deleting
 segments still returns, beside the error, a `RepairResult` whose
-`SegmentsDeleted` lists the segments already removed.
+`SegmentsDeleted` lists the segments already removed or emptied.
 
 ### Re-encrypt a WAL
 
@@ -301,7 +308,8 @@ type SnapshotReencryptFunc func(shardID, replicaID uint64, snap logdb.Snapshot) 
 ```
 
 Copies every node into an empty `dstDir` and returns how many nodes it copied.
-`dstDir` must be absent or empty; this is checked before anything is created
+`dstDir` must be absent or empty (a lock file left by an earlier open does
+not count); this is checked before anything is created
 or changed there, and any other destination is refused with a
 `*ReencryptError` whose `Op` is `"dest-not-empty"`, wrapping `fs.ErrExist`. A
 destination another opener holds is refused as before (`Op` `"open-dest"`,

@@ -29,6 +29,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/registry"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+	"github.com/quic-go/quic-go"
 )
 
 // testEpochTracker records RegisterInFlightEpoch and DeregisterInFlightEpoch
@@ -1407,7 +1408,7 @@ func TestReceiveChunks_HandleSnapshotError(t *testing.T) {
 	if got := rejected.Load(); got != 0 {
 		t.Fatalf("OnSnapshotRejected fired %d times, want 0: the transfer itself was complete", got)
 	}
-	// ...and the failure to store it is counted once, as an I/O failure.
+	// ...and the handler's error is counted once, as io_error.
 	if got := rec.rejects(); len(got) != 1 || got[0].shardID != 1 || got[0].reason != string(snapshotRejectIO) {
 		t.Fatalf("IncSnapshotsRejected calls = %+v, want one {shard 1, %q}", got, snapshotRejectIO)
 	}
@@ -1585,6 +1586,101 @@ func TestReceiveChunks_StopMidStreamCountedAsShutdown(t *testing.T) {
 // whose header declares no chunks is counted once as malformed.
 func TestReceiveChunks_EmptyTransferCountedAsMalformed(t *testing.T) {
 	assertIncompleteTransferCounted(t, &testChunkReader{}, 0, make(chan struct{}), snapshotRejectMalformed)
+}
+
+// TestReceiveChunks_StopDuringBlockedReadCountedAsShutdown verifies that a
+// chunk read that fails because the transport is stopping (a stop cancels a
+// blocked read) is counted once as shutdown, and that the same failed read
+// with the transport running is counted once as io_error. The reader closes
+// stopC inside the failing read, after the loop's own stop check.
+func TestReceiveChunks_StopDuringBlockedReadCountedAsShutdown(t *testing.T) {
+	chunks := incompleteTransferChunks(2, 3)
+	full := buildChunkFrames(t, chunks)
+	first := len(buildChunkFrames(t, chunks[:1]))
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		// One whole chunk frame, then one byte of the next frame header.
+		{"frame header", full[:first+1]},
+		// One whole chunk frame, then the whole next header and part of
+		// its body.
+		{"body", full[:len(full)-1]},
+	}
+	cancelled := func() error {
+		return &quic.StreamError{ErrorCode: QUICStreamErrShutdown}
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+" stopping", func(t *testing.T) {
+			stopC := make(chan struct{})
+			reader := &testChunkReader{data: tc.data, mark: len(tc.data), reached: stopC, readErr: cancelled()}
+			assertIncompleteTransferCounted(t, reader, 3, stopC, snapshotRejectShutdown)
+		})
+		t.Run(tc.name+" running", func(t *testing.T) {
+			reader := &testChunkReader{data: tc.data, mark: len(tc.data), reached: make(chan struct{}), readErr: cancelled()}
+			assertIncompleteTransferCounted(t, reader, 3, make(chan struct{}), snapshotRejectIO)
+		})
+	}
+}
+
+// TestReceiveChunks_InvalidFrameHeaderCountedAsMalformed verifies that a
+// chunk frame header that was read in full but fails validation (here a bad
+// magic byte) is counted once as malformed, whether or not the transport is
+// stopping: the read succeeded, so the stop did not cause the failure.
+func TestReceiveChunks_InvalidFrameHeaderCountedAsMalformed(t *testing.T) {
+	chunks := incompleteTransferChunks(2, 3)
+	data := buildChunkFrames(t, chunks)
+	first := len(buildChunkFrames(t, chunks[:1]))
+	data[first] ^= 0xFF
+	t.Run("stopping", func(t *testing.T) {
+		stopC := make(chan struct{})
+		reader := &testChunkReader{data: data, mark: first + FrameHeaderSize, reached: stopC}
+		assertIncompleteTransferCounted(t, reader, 3, stopC, snapshotRejectMalformed)
+	})
+	t.Run("running", func(t *testing.T) {
+		assertIncompleteTransferCounted(t, &testChunkReader{data: data}, 3, make(chan struct{}), snapshotRejectMalformed)
+	})
+}
+
+// TestProcessSnapshotHeader_StopCountedAsShutdown verifies that a snapshot
+// header read, or the discard of its extended header, that fails while the
+// transport is stopping is counted once as shutdown, unattributed (shard 0).
+func TestProcessSnapshotHeader_StopCountedAsShutdown(t *testing.T) {
+	cases := []struct {
+		name      string
+		data      []byte
+		headerLen uint32
+	}{
+		// The snapshot header itself cannot be read.
+		{"header", make([]byte, 5), SnapshotHeaderSize},
+		// The header is read, then the discard of the extended header
+		// fails.
+		{"extended header discard", make([]byte, SnapshotHeaderSize+4), SnapshotHeaderSize + 16},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &dropRecorder{}
+			tr, err := NewQUICTransport(Config{
+				ListenAddress: ":0",
+				DeploymentID:  42,
+				MTLSConfig:    testMTLSConfig(t),
+				Metrics:       rec,
+			}, newTestHandler(), registry.NewRegistry())
+			if err != nil {
+				t.Fatalf("NewQUICTransport: %v", err)
+			}
+			tr.snapshotRecv.metrics = rec
+			close(tr.stopC)
+
+			reader := &errReader{data: tc.data, err: &quic.StreamError{ErrorCode: QUICStreamErrShutdown}}
+			tr.processSnapshotHeader(nil, reader, tc.headerLen)
+
+			got := rec.rejects()
+			if len(got) != 1 || got[0].shardID != 0 || got[0].reason != string(snapshotRejectShutdown) {
+				t.Fatalf("IncSnapshotsRejected calls = %+v, want one {shard 0, %q}", got, snapshotRejectShutdown)
+			}
+		})
+	}
 }
 
 // TestReceiveChunks_HandlerNilReturnNotCounted verifies that a complete

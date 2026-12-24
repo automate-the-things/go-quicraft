@@ -1291,11 +1291,12 @@ func shareSetLockedBytes(raw []json.RawMessage) int {
 // carries ~48 bytes of JSON header on top of its value, and when the encoded
 // value is an exact multiple of the page size that header pushes every element
 // into an extra page. Priced per element, a 171-share set of 6142-byte secrets
-// costs 2,101,248 here and 1,429,504 in splitLockedBytes: SplitProtected admits
+// (threshold 2, 4 KiB pages) costs 2,101,248 here and 1,421,312 in
+// splitLockedBytes: SplitProtected admits
 // it and this refuses it, so a ceremony cannot read back a set the library
 // itself produced. Priced per value the two agree by construction — this sum is
 // exactly splitLockedBytes' total*lockedBytes(encoded) term, and that function
-// adds four more positive terms on top — so whatever a split admits, this
+// adds three more positive terms on top — so whatever a split admits, this
 // admits.
 //
 // The value is read out as a RAW token, so its length is the length of the
@@ -1495,9 +1496,12 @@ func validateShareHeader(index, threshold, total int) error {
 // second plaintext copy of the share payload, which is the one thing this type
 // exists to avoid, and the grammar is decidable from the encoded form alone.
 //
-// The grammar checked is exactly the one base64.StdEncoding.Decode accepts, so
-// a value that passes here is a value the combine paths can decode. That
-// includes non-canonical trailing bits in the final quantum (the low bits
+// The grammar checked is the one base64.StdEncoding.Decode accepts, less the
+// line breaks: the decoder skips '\r' and '\n' anywhere in its input, and this
+// refuses them, because MarshalJSON writes the value into a JSON string literal
+// unescaped. So CombineBytes accepts a value with a line break and
+// NewProtectedShare refuses it; every value that passes here is one the
+// combine paths can decode. The grammar includes non-canonical trailing bits in the final quantum (the low bits
 // dropped by the padding), which the standard-library decoder tolerates and
 // only StdEncoding.Strict rejects: refusing them here would reject shares the
 // decoder — and therefore CombineBytes — accepts, splitting the byte and

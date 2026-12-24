@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 const wantRelativeExportPathMsg = "quicraft: invalid snapshot option ExportPath: must be an absolute path"
+
+const wantMissingExportPathMsg = "quicraft: invalid snapshot option ExportPath: an export needs a destination directory"
 
 // requestSnapshotOptionValidate calls RequestSnapshot on shard 99 and checks
 // that no RequestState is returned with the error.
@@ -21,7 +24,7 @@ func requestSnapshotOptionValidate(ctx context.Context, t *testing.T, h *Host, o
 	return err
 }
 
-func TestSnapshotOptionValidate_AcceptsZeroDefaultAndBareExported(t *testing.T) {
+func TestSnapshotOptionValidate_AcceptsZeroAndDefault(t *testing.T) {
 	zero := SnapshotOption{}
 	if err := zero.Validate(); err != nil {
 		t.Errorf("SnapshotOption{}.Validate() = %v, want nil", err)
@@ -29,15 +32,32 @@ func TestSnapshotOptionValidate_AcceptsZeroDefaultAndBareExported(t *testing.T) 
 	if err := DefaultSnapshotOption.Validate(); err != nil {
 		t.Errorf("DefaultSnapshotOption.Validate() = %v, want nil", err)
 	}
-	bare := SnapshotOption{Exported: true}
-	if err := bare.Validate(); err != nil {
-		t.Errorf("SnapshotOption{Exported: true}.Validate() = %v, want nil", err)
-	}
 	if DefaultSnapshotOption != (SnapshotOption{}) {
 		t.Errorf("DefaultSnapshotOption = %+v, want SnapshotOption{}", DefaultSnapshotOption)
 	}
 	if DefaultSnapshotOption.IsExport() {
 		t.Error("DefaultSnapshotOption.IsExport() = true, want false")
+	}
+}
+
+func TestSnapshotOptionValidate_ExportedWithoutPathIsRefused(t *testing.T) {
+	opt := SnapshotOption{Exported: true}
+	err := opt.Validate()
+	var optErr *SnapshotOptionError
+	if !errors.As(err, &optErr) {
+		t.Fatalf("Validate(%+v) = %v (%T), want *SnapshotOptionError", opt, err, err)
+	}
+	if optErr.Field != "ExportPath" {
+		t.Errorf("Validate(%+v) Field = %q, want %q", opt, optErr.Field, "ExportPath")
+	}
+	if got := err.Error(); got != wantMissingExportPathMsg {
+		t.Errorf("Validate(%+v).Error() = %q, want %q", opt, got, wantMissingExportPathMsg)
+	}
+	for _, exported := range []bool{false, true} {
+		opt := SnapshotOption{ExportPath: t.TempDir(), Exported: exported}
+		if err := opt.Validate(); err != nil {
+			t.Errorf("Validate(%+v) = %v, want nil", opt, err)
+		}
 	}
 }
 
@@ -106,6 +126,25 @@ func TestHost_RequestSnapshot_OptionValidateBeforeShardLookup(t *testing.T) {
 	err = requestSnapshotOptionValidate(ctx, t, h, SnapshotOption{ExportPath: abs})
 	if !errors.Is(err, ErrShardNotFound) {
 		t.Errorf("absolute path on missing shard: err = %v, want ErrShardNotFound", err)
+	}
+}
+
+// The shard runs, so a request that passed the validation would be accepted.
+func TestHost_RequestSnapshot_ExportedWithoutPathIsRefused(t *testing.T) {
+	h := newTestHost(t)
+	members := map[uint64]string{1: "127.0.0.1:5000"}
+	if err := h.StartShard(members, false, testCreateFunc, testShardConfig(99, 1)); err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	opt := SnapshotOption{Exported: true}
+	if err := requestSnapshotOptionValidate(ctx, t, h, opt); !errors.Is(err, ErrInvalidSnapshotOption) {
+		t.Errorf("RequestSnapshot(%+v) = %v, want ErrInvalidSnapshotOption", opt, err)
+	}
+	if idx, err := h.SyncRequestSnapshot(ctx, 99, opt); !errors.Is(err, ErrInvalidSnapshotOption) || idx != 0 {
+		t.Errorf("SyncRequestSnapshot(%+v) = (%d, %v), want (0, ErrInvalidSnapshotOption)", opt, idx, err)
 	}
 }
 

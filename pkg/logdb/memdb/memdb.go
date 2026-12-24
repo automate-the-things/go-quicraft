@@ -227,9 +227,14 @@ func (m *MemDB) saveStateOnce(updates []logdb.Update) (retry bool, err error) {
 		nd := held[nodeKey{shardID: u.ShardID, replicaID: u.ReplicaID}]
 		// A snapshot travels through SaveState as well as SaveSnapshot, and
 		// the protocol bound has to hold on both doors (see SaveSnapshot).
+		// Each refusal that concerns one shard names it (RefuseShard), so the
+		// engine fails that shard alone and saves the rest of the batch.
 		if u.Snapshot.Index > 0 {
 			if err := u.Snapshot.CheckBounds(); err != nil {
-				return false, err
+				return false, hardstate.RefuseShard(u.ShardID, err)
+			}
+			if !u.Snapshot.Compression.IsValid() {
+				return false, hardstate.RefuseShard(u.ShardID, hardstate.ErrUnsupportedSnapshotCompression)
 			}
 		}
 		if err := checkHardState(updates, i, nd); err != nil {
@@ -239,12 +244,12 @@ func (m *MemDB) saveStateOnce(updates []logdb.Update) (retry bool, err error) {
 			continue
 		}
 		if first := u.Entries[0].Index; first <= nd.compactedTo {
-			return false, &logdb.EntriesBelowCompactionFloorError{
+			return false, hardstate.RefuseShard(u.ShardID, &logdb.EntriesBelowCompactionFloorError{
 				ShardID:     u.ShardID,
 				ReplicaID:   u.ReplicaID,
 				FirstIndex:  first,
 				CompactedTo: nd.compactedTo,
-			}
+			})
 		}
 	}
 	if m.batchValidatedHook != nil {
@@ -378,7 +383,7 @@ func (m *MemDB) lockBatchNodes(updates []logdb.Update) (map[nodeKey]*nodeData, [
 	for _, k := range keys {
 		for {
 			if m.retired(k.shardID, k.replicaID) {
-				return held, created, logdb.ErrReplicaRetired
+				return held, created, hardstate.RefuseShard(k.shardID, logdb.ErrReplicaRetired)
 			}
 			nd := m.getNode(k.shardID, k.replicaID)
 			if m.batchLockHook != nil {
@@ -402,7 +407,7 @@ func (m *MemDB) lockBatchNodes(updates []logdb.Update) (map[nodeKey]*nodeData, [
 			m.mu.RUnlock()
 			if retired {
 				nd.mu.Unlock()
-				return held, created, logdb.ErrReplicaRetired
+				return held, created, hardstate.RefuseShard(k.shardID, logdb.ErrReplicaRetired)
 			}
 			if !live {
 				nd.mu.Unlock()
@@ -772,6 +777,14 @@ func (m *MemDB) RemoveEntriesTo(shardID uint64, replicaID uint64, index uint64) 
 		return err
 	}
 	defer m.removalMu.RUnlock()
+	// A floor of 0 is no floor: it changes nothing, so it creates no node,
+	// which ListNodeInfo would then list. A retired node is still refused.
+	if index == 0 {
+		if m.retired(shardID, replicaID) {
+			return logdb.ErrReplicaRetired
+		}
+		return nil
+	}
 	// A node this store has not seen is created, and the floor recorded for
 	// it, exactly as waldb records its compaction marker for any node it has
 	// not retired: a later write at or below the floor is refused by both.
@@ -861,6 +874,11 @@ func (m *MemDB) SaveSnapshot(shardID uint64, replicaID uint64, snapshot logdb.Sn
 	// cannot rely on the callers having applied it.
 	if err := snapshot.CheckBounds(); err != nil {
 		return err
+	}
+	// A compression no reader exists for is refused as waldb refuses it, so
+	// the two backends of the LogDB interface agree.
+	if !snapshot.Compression.IsValid() {
+		return hardstate.ErrUnsupportedSnapshotCompression
 	}
 
 	return m.withNode(shardID, replicaID, func(nd *nodeData) error {

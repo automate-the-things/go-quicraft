@@ -353,7 +353,7 @@ configuration (same timing, keys, warmup, durability and TLS; Dragonboat on its
 Tan LogDB). QuicRaft led Dragonboat in 12 of 18 head-to-head scenarios,
 etcd-io/raft in 10 of 16 and OpenRaft in 10 of 14. Dragonboat was ahead on
 concurrent writes, multi-node linearizable reads and the single-node election; etcd-io/raft
-on elections (all four within 4%, effectively even) and single-node in-memory
+on elections (all four within 5%, effectively even) and single-node in-memory
 writes; and OpenRaft on single-node in-memory writes and 5-node sequential
 proposals.
 Treat these as one machine's numbers, and read the

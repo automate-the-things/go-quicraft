@@ -210,6 +210,9 @@ The transport's internals are not exported. You see it through the
 - **`IncMessagesDropped` with `identity_mismatch`** is the outbound side: the
   peer at a replica's address does not present that replica's identity.
 - **`OnConnectionFailed`** fires for every failed dial, TLS refusals included.
+  For an established connection it fires only when the periodic connection
+  sweep (every 30 s) finds it closed: a loss that a send notices first is
+  followed by a re-dial without this event.
 - **`OnPeerVerificationFailed`** fires for every peer the peer-verification
   exchange refused, in either direction: a proof that is missing, malformed,
   too large or of an unknown version, a hook that refuses or fails, an
@@ -254,9 +257,11 @@ Things to plan for:
   makes one proof for each peer in each direction at once; a signer slower
   than the timeout refuses every peer (`PeerVerificationTimedOut`).
 - **Checked once per connection.** A proof is not checked again while the
-  connection lives. To cut a peer off later, revoke its certificate or remove
-  it from the membership. `ReloadMTLS` does not re-run the exchange on live
-  connections; the next connection runs it under the new material.
+  connection lives. To cut a peer off later and keep it a member, make the
+  hook refuse its identity, then close its connections (next task). To cut
+  it off for good, revoke its certificate or remove it from the membership.
+  `ReloadMTLS` does not re-run the exchange on live connections; the next
+  connection runs it under the new material.
 - **Watch `OnPeerVerificationFailed`.** On an ordinary cluster it never
   fires; each event carries a `*quicraft.PeerVerificationError` naming the
   peer, the direction, the reason and the hook's own error. The peer is told
@@ -264,6 +269,35 @@ Things to plan for:
 
 `NewHost` refuses a nil hook (`ErrNilPeerVerifier`) and a hook on a host
 without a transport (`ErrPeerVerifierWithoutTransport`).
+
+## Task: cut one member off
+
+To make a member prove itself again, or to shut it out while it stays a
+member, close its connections on each host:
+
+```go
+v.Refuse(identity) // your hook: Verify now refuses this identity
+n, err := host.CloseMemberConnections(identity)
+```
+
+Change what the hook answers first, then call: a connection that was not yet
+registered when the call looked for connections of its kind (dialed or accepted)
+is not closed, but its `Verify` starts after that look, which can be before the
+call returns, and sees the new answer. In `Verify`,
+`quicraft.NodeIdentityFromCertificate(chain[0])` names the peer, in the form
+`Host.NodeIdentity()` reports. The call closes connections with that one
+member only, in both directions, and only on the host it runs on; call it on
+every host to cut the member off from all of them. A string that is not an
+identity returns `ErrInvalidNodeIdentity`.
+
+What the member sees: its connections close with code `0xB`; its next send
+dials at once. The same holds for a dial of its own that the call caught in the
+proof exchange: it fails as a lost connection, not as a refusal, unless the
+member's own hook refused or failed, or its connection was more than 100 ms late
+in reporting the close; then it waits one second. If the host now refuses it, it
+is refused at the proof exchange (code `0xA`) and dials again once a second. A snapshot being sent to it is
+aborted and sent again. Once the hook accepts it again it reconnects and
+catches up; nothing has to be added back.
 
 ## Task: run without a transport
 
@@ -334,7 +368,7 @@ checking at all. That is a security tradeoff, not a FIPS one; see
 Four requirements. Three make it approved-only; the second is defence in
 depth, and you want it anyway:
 
-1. **`quic-go` v0.60.0 or later.** go-quicraft requires v0.66.0. Below v0.60.0
+1. **`quic-go` v0.60.0 or later.** go-quicraft requires v0.67.0. Below v0.60.0
    the process panics constructing the initial packet-protection AEAD, before
    any handshake.
 2. **`-tags fips`.** Not for the curve list: Go filters X25519 out of the
@@ -474,7 +508,7 @@ outside the stream pool, so they do not block replication, but they use the
 bandwidth you allow them.
 
 **The process panics inside the QUIC library under `GODEBUG=fips140=only`.**
-Your `quic-go` is older than v0.60.0. go-quicraft requires v0.66.0, so this
+Your `quic-go` is older than v0.60.0. go-quicraft requires v0.67.0, so this
 means a `replace` directive or a downgrade in the embedding module.
 
 **The process panics with `crypto/sha1: use of SHA-1 is not allowed` under

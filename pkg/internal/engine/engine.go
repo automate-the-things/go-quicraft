@@ -376,10 +376,7 @@ func (e *Engine) Start() {
 		supervise.Supervise(&e.commitWg, cw.stopC,
 			func() { e.runCommitWorkerLoop(cw) },
 			func() {
-				supervise.RunResilient(func() {
-					for e.runCommitWorkerOnce(cw) {
-					}
-				})
+				supervise.RunResilient(func() { e.finishStoppedCommitWorker(cw) })
 			})
 	}
 
@@ -540,8 +537,8 @@ func releaseGlobalRateLimitLocked(node *Node) {
 
 // DeliverMessage routes a WIRE-RECEIVED Raft message to the target shard's
 // node inbox for processing by the step worker. Returns true if the
-// message was delivered, false if the shard is not loaded or the
-// inbox is full.
+// message was delivered, false if the shard is not loaded, its node has
+// failed, or the inbox is full.
 //
 // This is the transport's entry point and the message is stamped
 // OriginRemote (see Node.Deliver). Locally injected control messages must
@@ -558,7 +555,8 @@ func (e *Engine) DeliverMessage(shardID uint64, msg proto.Message) bool {
 
 // DeliverLocal routes a message injected by this process to the target
 // shard's node inbox, stamping it OriginLocal. Returns true if the message
-// was delivered, false if the shard is not loaded or the inbox is full.
+// was delivered, false if the shard is not loaded, has failed (its inbox is
+// closed) or the inbox is full.
 //
 // Safe for concurrent use by multiple goroutines.
 func (e *Engine) DeliverLocal(shardID uint64, msg proto.Message) bool {
@@ -574,7 +572,8 @@ func (e *Engine) DeliverLocal(shardID uint64, msg proto.Message) bool {
 // it for an install whose verdict it awaits on that node: delivering by shard
 // ID lets a StopShard/StartShard during the receive hand the install to the
 // NEW node, which adopts it while the receive, waiting on the old one, is told
-// it was abandoned. A stopped node accepts nothing.
+// it was abandoned. A stopped or failed node accepts nothing: it reports
+// false, as it does for a full inbox.
 func (e *Engine) DeliverLocalTo(node *Node, msg proto.Message) bool {
 	if node == nil || node.IsStopped() {
 		return false
@@ -794,12 +793,26 @@ func settleWorkerExit(workerType string, workerID int, r any, settle func(cause 
 // panic. If the worker panics, the loop logs the panic with a full stack
 // trace, unblocks the nodes whose updates died with the panicking batch,
 // and restarts the worker after a brief delay. The loop exits cleanly when
-// the commit stop channel is closed.
+// the commit stop channel is closed; a stop that arrives while a panicked
+// worker is down still runs the shutdown drain (finishStoppedCommitWorker).
 func (e *Engine) runCommitWorkerLoop(cw *commitWorker) {
 	for e.runCommitWorkerOnce(cw) {
 		if !supervise.AwaitRestart(cw.stopC) {
+			e.finishStoppedCommitWorker(cw)
 			return
 		}
+	}
+}
+
+// finishStoppedCommitWorker runs a panicked commit worker's stop path until a
+// run ends normally: run sees stopC closed and drains commitC, persisting and
+// forwarding every queued update, then returns. A run that panics again drops
+// only the batch it held (its recovery unblocks those nodes), so the next run
+// drains what is left. Returning straight from runCommitWorkerLoop instead
+// left every update still queued in commitC unpersisted at shutdown, the drain
+// the engine's stop promises.
+func (e *Engine) finishStoppedCommitWorker(cw *commitWorker) {
+	for e.runCommitWorkerOnce(cw) {
 	}
 }
 
@@ -982,6 +995,29 @@ func (e *Engine) RequestSnapshot(shardID, replicaID uint64, node *Node, opt Snap
 // it to the state machine via Snapshotter.RecoverFromSnapshot.
 func (e *Engine) RequestSnapshotRecovery(shardID, replicaID uint64, node *Node) error {
 	return e.snapshots.requestRecovery(shardID, replicaID, node)
+}
+
+// DeferSnapshotRecovery leaves the recovery of the snapshot node's Raft log
+// adopted to the step worker, for a receive that could not queue it because a
+// running save holds the node's snapshotting slot. Raft has acknowledged the
+// install, so the leader does not send the snapshot again: without this the
+// replica would hold every entry above it, and apply nothing, until a restart.
+//
+// It arms node's recovery re-drive through recoveryRedrive.deferred, which
+// counts no attempt, and wakes the step worker; the worker queues the
+// recovery once the slot is free. It reports false, and arms nothing, when
+// node has stopped or holds no adopted snapshot ahead of its state machine.
+// Safe from any goroutine.
+func (e *Engine) DeferSnapshotRecovery(node *Node) bool {
+	if node == nil || node.IsStopped() {
+		return false
+	}
+	if _, holding := adoptedSnapshotIndex(node); !holding {
+		return false
+	}
+	node.redrive.deferred(time.Now())
+	e.workSignal.Notify(node.shardID)
+	return true
 }
 
 // FailShard trips node's shard-failure latch for a fault detected outside the
