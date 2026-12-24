@@ -723,7 +723,6 @@ func (n *Node) IsFailed() bool {
 	return n.failed.Load()
 }
 
-
 // IsSealHeld reports whether the commit worker holds this shard on a log
 // write the sealed barrier refused. A held shard is frozen until the write is
 // retried after the unseal: it steps, ticks and campaigns nothing, so it leads
