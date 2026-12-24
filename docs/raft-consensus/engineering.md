@@ -1552,7 +1552,8 @@ Quiesce Mode
   |     |
   |     +-- recordActivity() --> exit()
   |
-  +-- a role change, or a leader that becomes unknown or another one
+  +-- a role change, a new term (even under the same leader), or a
+  |   leader that becomes unknown or another one
   |     |
   |     +-- become*() --> exitQuiesce()
   |
@@ -1569,10 +1570,12 @@ follower paused in snapshot state until the next proposal.
 During quiesce the leader sends liveness probes (plain `broadcastHeartbeat`)
 instead of the normal heartbeat cadence, and **CheckQuorum keeps running**,
 paced by `livenessInterval` rather than `electionTimeout`. Freezing
-`electionTick` there would freeze the read lease as well: acks recorded before
-or during quiesce would never age, `hasValidLease` would compute a negative
-expiry and accept all of them, and a partitioned leader would keep answering
-ReadIndex from a stale committed index for the whole partition. Losing quorum
+`electionTick` there would freeze the step-down: a leader cut off from its
+peers must still find that it has lost its quorum and step down, or it would
+stay leader, and keep the clients that reach it waiting, for the whole
+partition. The read lease does not depend on it: `hasValidLease` ages each ack
+by the time elapsed since its round was sent and does not read `electionTick`,
+so the lease lapses between probes on its own. Losing quorum
 steps the leader down exactly as in the normal path, and out of quiesce (see
 role changes below), so it campaigns after the normal election timeout.
 
@@ -1586,7 +1589,7 @@ leader whose peers are all alive would find no quorum and step down.
 Quiesce entry is BLOCKED while a leader transfer is active, because
 `transferElapsed` would never increment and the transfer timer would stall
 indefinitely, leaving the leader rejecting proposals with
-`ErrTransferInProgress` until restarted.
+`ErrTransferInProgress` until something woke it.
 
 **Follower tick**: uses `quiesceElectionTimeout()`. If the timer expires while
 quiesced, the follower exits quiesce and starts an election.
@@ -1608,10 +1611,15 @@ election timers once normal ticking resumes. Activity is recorded in five
 places:
 
 1. **Follower proposals** (`stepFollower`): a `Propose` at a follower exits
-   quiesce before it is forwarded, or refused for want of a leader, so its
-   election timer runs at normal speed while client proposals wait.
+   quiesce before it is forwarded, so its election timer runs at normal speed
+   while client proposals wait. A follower with no leader is never quiesced
+   (every path that clears the leader leaves quiesce first); for it the call
+   restarts the idle count, and the exit is a second guard.
 2. **Leader proposals** (`handleLeaderPropose`), which covers config-change
-   proposals since they arrive as `Propose` entries.
+   proposals since they arrive as `Propose` entries. It is recorded first,
+   before any refusal (a transfer in progress, a full log memory limit), as
+   for a read: the follower that forwarded a refused proposal is awake, and a
+   leader left asleep would see it campaign.
 3. **Follower append** (`handleAppend`): inbound replication is client work
    reaching this replica.
 4. **Leader ReadIndex** (`handleLeaderReadIndex`).
@@ -1620,12 +1628,17 @@ places:
 
 A leader that wakes does not tell its followers: there is no wake message.
 A follower stays quiesced until its own activity, an inbound `Replicate`, or
-its quiesced election timeout wakes it.
+its quiesced election timeout wakes it. The reverse also holds: a follower
+woken by a read whose message to the leader is lost runs its normal election
+timer while the leader stays quiesced and sends only liveness probes, so it
+can campaign; an observer woken this way does not campaign, but it refuses
+reads until the leader's next probe names the leader again.
 
 **Role changes**: `becomeFollower` exits quiesce, and resets the idle count,
-when the replica was not a follower or when the leader becomes unknown or
-another one; `becomePreCandidate`, `becomeCandidate` and `becomeLeader` always
-do. The quiesced clock belongs to the leader that quiesced the shard, so a
+when the replica was not a follower, when the term changes (even under the
+same leader), or when the leader becomes unknown or another one;
+`becomePreCandidate`, `becomeCandidate` and `becomeLeader` always do. The
+quiesced clock belongs to the leader that quiesced the shard in its term, so a
 leader that steps down for lack of a quorum, or a follower whose leader is
 gone, runs the normal election timeout, and a new leader counts its idle
 ticks from its election.
@@ -2109,7 +2122,8 @@ counts F1's pre-restart ack and serves reads that miss F2's writes.
 `voteHeldDown` closes it. A restarted replica withholds every vote and
 pre-vote, transfer-hinted ones included, from the moment it is constructed, for
 the longer of two windows: the one its previous incarnation recorded as owed,
-and the one it now promises. The refusal takes the ordinary rejection
+and the one it now promises. On a `LeaseRead` shard it also lasts at least one
+election span, whatever the role, once the tick interval is known. The refusal takes the ordinary rejection
 path (a rejected `RequestVoteResp`, or a `RequestPreVoteResp` at the
 responder's own term), and a refused higher-term `RequestVote` still advances
 the replica's term in `step()`. Replication and heartbeats are accepted
@@ -2126,7 +2140,14 @@ the new incarnation are covered by the ordinary election-timer denial.
   made. Once the hold-down has run, every earlier promise has been outlived and
   the record is lowered to the current promise (on the next vote request or
   tick, `Peer.Tick`, and persisted with the next update), so a replica moved
-  off `LeaseRead` stops paying for it after one restart.
+  off `LeaseRead` stops paying for it after one restart. While a promise this
+  incarnation made still runs (`votePromised`) the record is lowered no
+  further than one election span, which is how long each such promise lasts:
+  a follower whose live leader renews its promise on every heartbeat still
+  lowers a longer record left by an earlier incarnation, and a voter demoted
+  to observer late in its hold-down, which promises nothing any more while
+  the leader it acked still counts that ack, keeps its record until the
+  promise has run out.
 - **Window length.** Every pre-restart ack promised at most the recorded window,
   was sent before construction, and answered a round sent no later, so the
   hold-down ends at least that window, on the replica's clock, after any such
@@ -2156,7 +2177,7 @@ the new incarnation are covered by the ordinary election-timer denial.
   makes its vote count), so on a `LeaseRead` shard its hold-down lasts one
   election span once the tick interval is known, like a voter's, and then
   ends; a restarted observer with a window recorded from before the restart
-  holds until that window ends. A single-voter
+  holds for the longer of that window and one election span. A single-voter
   shard holds no lease (its reads are served without one), but its own
   campaign still waits out the window, which again is about its election
   timeout.

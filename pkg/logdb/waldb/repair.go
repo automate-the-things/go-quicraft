@@ -16,7 +16,6 @@ package waldb
 
 import (
 	"errors"
-	"io/fs"
 	"log/slog"
 	"path/filepath"
 	"sort"
@@ -104,11 +103,11 @@ type RepairResult struct {
 	// BytesDiscarded is how much of the named segment was cut away.
 	BytesDiscarded int64
 
-	// SegmentsDeleted lists the higher-numbered segments removed from the same
-	// shard. They sit above a truncation point, so they are unreachable by the
-	// prefix-validity rule whatever they contain. A Repair that fails after it
-	// has started deleting still lists the segments already removed, beside
-	// the error.
+	// SegmentsDeleted lists the higher-numbered segments removed or emptied in
+	// the same shard. They sit above a truncation point, so they are
+	// unreachable by the prefix-validity rule whatever they contain. A Repair
+	// that fails after it has started deleting still lists the segments
+	// already removed or emptied, beside the error.
 	SegmentsDeleted []uint64
 }
 
@@ -213,10 +212,11 @@ func Repair(dir string, target RepairTarget, opts ...Option) (RepairResult, erro
 	// A failure from here on is reported with the segments already gone, so
 	// the operator's record of what this node lost is complete even when the
 	// repair stopped part way: a failed discard lists the segments it removed
-	// before it stopped (removed, but not proven durable, when the directory
-	// fsync is what failed), and a failed truncation lists them all.
-	if err := shard.discardSegmentsAbove(orphans); err != nil {
-		return RepairResult{SegmentsDeleted: shard.segmentsGone(orphans)}, err
+	// or emptied before it stopped (removed or emptied, but not proven durable,
+	// when the directory fsync is what failed), and a failed truncation lists
+	// them all.
+	if discarded, err := shard.discardSegmentsAbove(orphans); err != nil {
+		return RepairResult{SegmentsDeleted: discarded}, err
 	}
 	if err := shard.truncateCorruptSegment(target.SegmentID, cleanEnd); err != nil {
 		return RepairResult{SegmentsDeleted: orphans}, &RecoveryError{SegmentID: target.SegmentID, Err: err}
@@ -332,21 +332,6 @@ func (s *walShard) segmentIDsAbove(segID uint64) ([]uint64, error) {
 	}
 	sort.Slice(above, func(i, j int) bool { return above[i] < above[j] })
 	return above, nil
-}
-
-// segmentsGone returns the IDs, in the order given, whose segment files no
-// longer exist in the shard directory. A failed Repair reports them so the
-// result names every segment it destroyed before it stopped; a file whose
-// absence cannot be confirmed is not listed.
-func (s *walShard) segmentsGone(ids []uint64) []uint64 {
-	var gone []uint64
-	for _, id := range ids {
-		_, err := s.fs.Stat(filepath.Join(s.dir, segmentFilename(id)))
-		if errors.Is(err, fs.ErrNotExist) {
-			gone = append(gone, id)
-		}
-	}
-	return gone
 }
 
 // RepairOffsetMismatchError reports a repair whose TruncateAt is not the clean
