@@ -30,7 +30,7 @@ var fuzzWorkflowPath = filepath.Join(workflowsDir, "fuzz.yml")
 //
 //	./pkg/proto)              EXECS=4000000 ;;      (fuzz.yml)
 //	./pkg/proto)              base=4000000 ;;       (Makefile)
-var pkgBudget = regexp.MustCompile(`(\./pkg/[a-z/]+)\)\s+(?:EXECS|base)=(\d+)`)
+var pkgBudget = regexp.MustCompile(`(\./pkg(?:/[a-z/]+)?)\)\s+(?:EXECS|base)=(\d+)`)
 
 // targetBudget matches a per-target override in either file:
 //
@@ -83,6 +83,16 @@ func budgets(t *testing.T, path string) (pkgs, targets map[string]int) {
 func TestFuzzBudgetsAgreeBetweenTheNightlyAndTheReleaseGate(t *testing.T) {
 	nightlyPkgs, nightlyTargets := budgets(t, fuzzWorkflowPath)
 	releasePkgs, releaseTargets := budgets(t, makefilePath)
+
+	// The root package's line ends at `./pkg)`, which a pattern that wants a
+	// subdirectory would skip in both files, and the comparison would then
+	// pass without ever reading its budget.
+	_, inNightly := nightlyPkgs["./pkg"]
+	_, inRelease := releasePkgs["./pkg"]
+	if !inNightly && !inRelease {
+		t.Fatal("found no budget for ./pkg in fuzz.yml or the Makefile; the root " +
+			"package's fuzz targets would go unchecked by this gate")
+	}
 
 	// The divisor the Makefile documents.
 	raw, err := os.ReadFile(makefilePath)

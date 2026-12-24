@@ -290,7 +290,8 @@ other replica as its anchor, and no identity may be bound to two replicas. See
 | `ErrShardNotReady` | A concurrent `StartShard` of the same shard is still in progress, or a stop of the shard is still closing its state machine (transient) |
 | `ErrImportInProgress` | An `ImportSnapshot` of this shard is running (transient) |
 | `*ReplicaRetiredError` | `RemoveData` retired this replica ID on this host. Rejoin under a new ID |
-| `ErrInvalidOperation` (match with `errors.Is`; the message names the recorded and the requested `DataDir`) | `cfg.DataDir` differs from the `DataDir` this replica was first started with (its bootstrap record, or for a replica with none, a pending `RemoveData` removal intent or else its snapshot record). Its snapshots stay under the recorded tree: restart with the recorded `DataDir` |
+| `ErrInvalidOperation` (match with `errors.Is`; the message names the recorded and the requested `DataDir`) | `cfg.DataDir` differs from the `DataDir` this replica was first started with (its bootstrap record, or for a replica with none, a pending `RemoveData` removal intent or else its snapshot record). Its snapshots stay under the recorded tree: restart with the recorded `DataDir`, or [relocate the replica](#relocating-a-replica) first |
+| `*SnapshotOutsideDataDirError` | The recorded snapshot lies outside the tree `cfg.DataDir` (or `NodeHostDir`) selects. Matches `ErrInvalidOperation`; see [Relocating a replica](#relocating-a-replica) |
 | `*EmptyMembersError` | Bootstrap with an empty `members` map |
 | `*SelfNotInMembersError` | `cfg.ReplicaID` absent from `members` on a bootstrap |
 | `*InvalidMemberError` | A member has a zero replica ID, an empty or malformed address, or a duplicate address; a required identity is missing or bound twice; a joiner names no anchor; `MemberIdentities` contradicts the recovered membership; there are more than 64 voting members; or the map, an address or an identity exceeds its `pkg/proto` size limit (`MaxMembershipEntries`, `MaxAddressLength`). Matches `ErrInvalidMember` |
@@ -578,8 +579,8 @@ worker where it can only be logged.
 | unknown to this shard | `*ReplicaNotFoundError` |
 
 **Errors:** the table above, plus `ErrClosed`, `ErrShardNotFound`,
-`*NotLeaderError`, `ErrShardNotReady`, `ErrSystemBusy`, `ErrShardPaused`, and
-`ErrCanceled` / `ErrTimeout` from `ctx`.
+`*NotLeaderError`, `ErrShardNotReady`, `ErrShardFailed` (on a leader whose shard has
+failed, whatever the target), `ErrSystemBusy`, `ErrShardPaused`, and `ErrCanceled` / `ErrTimeout` from `ctx`.
 
 ### Pause and resume
 
@@ -938,12 +939,12 @@ does not hold, or for an identity the artifact's tombstones hold, is refused.
 | Error | Condition |
 |---|---|
 | `ErrClosed` | Host closed |
-| `ErrInvalidOperation` (wrapped) | The shard is running (including one started while the import waited for its lock), there is no LogDB, or this host holds data for more than one replica of the shard. Remove the stale replica's data (`RemoveData`) first. Also returned while an earlier `RemoveData` of the replica is pending (it failed or crashed after recording its intent): retry `RemoveData` to finish it |
+| `ErrInvalidOperation` (wrapped) | The shard is running (including one started while the import waited for its lock), there is no LogDB, or this host holds data for more than one replica of the shard. Remove the stale replica's data (`RemoveData`) first. Also returned while an earlier `RemoveData` of a replica that has no bootstrap record (one joined before joins were recorded) is pending (it failed or crashed after recording its intent): retry `RemoveData` to finish it. A replica with a bootstrap record imports into the tree that record names, which is the one a later `RemoveData` removes |
 | `ErrShardNotFound` | This host has no record of the shard. Start it here once, stop it, then import. No option replaces the record |
 | `*ImportLayoutUnknownError` | Layout not discoverable and none supplied |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` disagrees with the recorded `DataDir` |
 | `*ImportSnapshotOutOfDateError` | The artifact's index does not advance the recorded snapshot. Repeating an import that recorded its snapshot and then failed is not refused: with the same artifact and options it finishes the earlier one |
-| `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create. An import that failed with `waldb.ErrDBPoisoned` keeps its directory, because its record may be on disk: restart the process and repeat the import with the same artifact. It completes if the record survived; refused with this error after the restart, the record did not survive and the directory can be removed |
+| `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create. An import whose snapshot record failed with `waldb.ErrDBPoisoned` keeps its directory, because its record may be on disk: restart the process and repeat the import with the same artifact. It completes if the record survived; refused with this error after the restart, the record did not survive and the directory can be removed. An import that failed earlier, while storing the snapshot's term, removes its directory, as does one that the built-in `waldb` store, having already failed, refused before writing the record; repeat either after the restart. With any other log store (`WithLogDB`), one that wraps `waldb` included, an import whose snapshot record failed with `waldb.ErrDBPoisoned` always keeps its directory |
 | `*ImportMembershipInvalidError` | `WithImportMembership` or `WithImportMemberIdentities` broke a rule, or a member lacks a required identity |
 | `*ImportMembershipUnsafeError` | `WithImportMembership` names a replica other than the importing one, or this replica's log goes past the snapshot. Nothing is written |
 | `*ImportWireVersionError` | The artifact's membership commits a wire version outside this host's `WireWindow`. Matches `proto.ErrUnsupportedVersion`. Nothing is written |
@@ -1139,6 +1140,43 @@ Calls are serialised; it is safe alongside all other Host methods. The
 procedure for replacing a CA is the
 [CA rollover runbook](../quic-transport/ca-rollover.md).
 
+### Close one member's connections
+
+```go
+func (h *Host) CloseMemberConnections(identity string) (int, error)
+func NodeIdentityFromCertificate(leaf *x509.Certificate) string
+```
+
+`CloseMemberConnections` closes every connection this host holds with the
+member presenting `identity`, in both directions, including a dial or an
+inbound connection still in its peer-proof exchange, and leaves every other
+connection alone. It returns how many open connections it closed. The member
+stays a member: membership is not consulted or changed, the call does not
+check that the identity belongs to any shard, and the member's next connection
+runs the TLS handshake and the [peer proof](../quic-transport/api.md#peer-verification)
+again. The call is local to this host; to cut a member off from a whole
+cluster, call it on every host.
+
+To refuse the member, change what the `PeerVerifier` answers for it first,
+then call. A connection that was not yet registered when the call swept the
+connections is not closed; its `Verify` starts after the sweep and sees the
+new answer.
+
+The identity is `"spki:"` followed by 64 hex digits, the form `NodeIdentity`
+returns. Upper-case hex is accepted and lowered. Any other string returns
+`ErrInvalidNodeIdentity`. A closed host returns `ErrClosed`. A host without a
+transport, or one with no connection to that identity, returns `(0, nil)`.
+
+`NodeIdentityFromCertificate` returns the identity of a leaf certificate, the
+value a `PeerVerifier` compares against: in `Verify`,
+`NodeIdentityFromCertificate(chain[0])` names the peer. It returns `""` for a
+nil leaf.
+
+The member that is cut off sees its connections close with application code
+`0xB`. Its next send dials at once. If this host now refuses it, the refusal
+is remembered and it dials again once a second. A snapshot being sent to it is
+aborted and sent again on a new connection.
+
 ### Informational
 
 ```go
@@ -1167,12 +1205,16 @@ listener, never ahead of it, and it never blocks. A `ReadIndex` issued on the
 replica while it reports ready is not refused with `ErrReadIndexNotReady` for
 that term; a later leader change can still make it fail in the ordinary ways.
 It refuses as `ReadIndex` does before reaching Raft: `ErrClosed`, `ErrDraining`,
-`ErrShardNotFound`, `ErrInvalidOperation` on a witness, `ErrShardNotReady`
+`ErrShardNotFound`, `ErrInvalidOperation` on a witness and on a replica whose
+configured witness role disagrees with the membership, `ErrShardNotReady`
 before the shard is in the engine, and `ErrShardFailed` once the failure latch
 has tripped.
 `NodeHostInfo` returns a snapshot of all loaded shards; pass
 `NodeHostInfoOption{SkipLogInfo: true}` to skip the per-shard log info, which is
-the expensive part.
+the expensive part. `LogInfo` lists the replicas the log store holds data for,
+loaded on this host or not, by shard and replica identifier only. It is nil with
+`SkipLogInfo` and also nil when the log store's listing failed; the host logs a
+failed listing at WARN.
 
 `WireWindow` returns the wire versions this host speaks: `Current`, the newest it
 advertises, and `Previous`, the oldest it still reads and sends.
@@ -1228,7 +1270,14 @@ A point-in-time assessment. Precedence is fixed, so a sealed barrier reports
 
 A shard in `ShardLagging`, `ShardRecovering` or `ShardSnapshotting`, or in
 `ShardNoLeader` for less than that time, leaves the host `"ok"`; inspect `Shards`
-to alert on those. `DiskOK` is reported but does not affect `Status`.
+to alert on those. A shard held on a log write its own sealed barrier refused
+is reported without a leader (`LeaderID` 0, `ShardNoLeader`), but that does not
+by itself make the host `"not-ready"`: the not-ready window follows the
+replica's own view of the leader, which the hold freezes, so while the hold
+lasts it opens no leaderless window. Each retry of the refused write lets the
+replica step again and may change that view (to no leader, for one), and the
+window then follows it as for any replica. `DiskOK` is
+reported but does not affect `Status`.
 
 `DiagnosticsDropped` counts the library's log records dropped since the
 process started because the handler installed through `slog.SetDefault` was
@@ -1358,19 +1407,106 @@ Retry the two transient refusals. After a storage-step error, retry
 deleted, tells the retry which snapshot directory to finish removing.
 
 `RemoveData` removes the one snapshot directory the replica's records agree on.
-When the bootstrap record states one `DataDir` and the snapshot record points
-into another tree, it refuses with an error matching `ErrInvalidOperation` that
-names the shard, replica, `BootstrapDir` and `SnapshotDir`. Nothing is retired,
-deleted or recorded. To repair:
+A release before v1.0.0 let a replica that had snapshotted under one `DataDir`
+restart under another: the bootstrap record then states the new `DataDir` while
+the snapshot record still points into the old tree. `RemoveData` refuses that
+replica with an error matching `ErrInvalidOperation` that names the shard,
+replica, bootstrap and snapshot directories, before anything is retired, deleted or recorded,
+rather than report success while a snapshot remains. `StartShard` refuses the
+same replica with `*SnapshotOutsideDataDirError` and reads nothing from either
+tree. To repair, copy the replica's tree from the directory holding the error's
+`SnapshotDir` into the `DataDir` the bootstrap record states, call
+`RelocateReplica` with that `DataDir`, and start the replica. To remove it
+later, stop the replica and wait until the stop has finished (`StopShard` has
+returned) before calling `RemoveData`, which then removes the one tree the
+records name. No record references the old tree any
+more, so it can be deleted.
 
-1. Start the replica with the `DataDir` its bootstrap record states
-   (`BootstrapDir` lies under it).
-2. Commit a new entry, for example an empty proposal, and wait for this replica
-   to apply it. A replica with nothing new to snapshot takes none and returns
-   index 0.
-3. Request a snapshot and confirm that its index is greater than the recorded one.
-4. Stop the replica and retry `RemoveData`.
-5. Delete `SnapshotDir`, which no record references any more.
+### Relocating a replica
+
+```go
+func (h *Host) RelocateReplica(shardID, replicaID uint64, dataDir string) (RelocateResult, error)
+
+type RelocateResult struct {
+	Changed              bool   // false: the records already named dataDir; nothing was written
+	PreviousDataDir      string // the bootstrap record's DataDir before the call (without one, the DataDir whose tree holds the snapshot)
+	PreviousSnapshotPath string // the snapshot record's path before the call ("" without one)
+	SnapshotPath         string // the snapshot record's path after the call
+}
+```
+
+Records that a stopped replica's data now lives under `dataDir`, after the
+operator has made an independent copy of it there. The original stays in
+place until the relocated replica has started and caught up with the shard:
+the call holds the copy's snapshot to the recorded one byte for byte, and
+refuses with `ErrInvalidOperation` when the original is gone and with
+`ErrRelocateStale` when the two differ. `dataDir` is the shard `Config.DataDir`
+the replica will start with; `""` selects the snapshot tree under the host's
+`NodeHostDir`, which is how a replica of a host whose `NodeHostDir` moved is
+repaired. The call moves the snapshot directory's records only: the replica's
+log stays in the host's `WALDir`, which is never copied or moved, and a host
+reopened on a new `NodeHostDir` is opened with the same `WALDir` as before. The call finds the snapshot the record names at the same place under
+`dataDir`, checks it as `StartShard` would (artifact checksum and recorded
+size) and against the original, flushes it, its directories and every new
+directory above `dataDir` to disk, and then rewrites the bootstrap
+`DataDir` and the snapshot path in one atomic log record. It copies, moves and
+deletes nothing, apart from plaintext scratch files a crashed decrypt left in
+the old tree. Remove the old directory only once every replica whose
+records name it has been relocated, started from its new place and caught
+up: a `NodeHostDir` holds the snapshots of every shard without a `DataDir`,
+and each of their relocations needs its original. A `dataDir` (or, for `""`, a `NodeHostDir`)
+inside the old one, or containing it, is refused with `ErrInvalidOperation`:
+removing the original would remove the copy.
+
+The call is idempotent: when the records already name `dataDir` and the same
+replica directory it returns `Changed: false` and writes nothing, so a
+deployment can make it before every start. A replica with neither a bootstrap
+record nor a snapshot record naming a file is unchanged too (nothing is
+written to a log that holds no record of the replica), unless the snapshot tree
+under `dataDir` holds a snapshot of the replica: the host is then open on
+another log than the replica's, and the call refuses with `ErrInvalidOperation`.
+Unchanged too is a snapshot path in no layout this release writes that lies inside the shard's
+snapshot tree under `dataDir` (or `NodeHostDir`), when `dataDir` equals the
+recorded `DataDir` (or the replica has no bootstrap record): `StartShard`
+accepts exactly those. The call never answers unchanged for a replica the
+start refuses. A replica that
+joined before joins were recorded has a snapshot record and no bootstrap
+record: the call moves its snapshot path alone, reports the `DataDir` whose
+tree held the snapshot as `PreviousDataDir`, and creates no bootstrap record. A process killed during the call
+leaves either the old records or the new ones: the replica starts from the
+directory the records name and `StartShard` refuses the other. A log I/O error
+from the call does not say which: the record may have reached the disk before
+the failure. Call again once the log is healthy (after a restart if it was
+poisoned); `Changed: false` then means the first call took.
+
+`StartShard` refuses a replica whose recorded snapshot lies in another tree than
+its `Config.DataDir` (or `NodeHostDir`) selects with
+`*SnapshotOutsideDataDirError`, which matches `ErrInvalidOperation`, and a
+replica started under another `DataDir` than its bootstrap record states. Both
+errors name `RelocateReplica`, and both refusals come before anything is read
+from either directory. The same directory reached through a symbolic link or a
+bind mount is not a move and starts. A recorded snapshot path in no layout this
+release writes starts only when it lies inside the shard's snapshot tree under
+that `DataDir` (or `NodeHostDir`); elsewhere it is refused the same way.
+
+**Errors:** `ErrClosed`; `ErrInvalidOperation` for a host without a LogDB;
+`*ShardNotStoppedError` while the replica is loaded or still stopping;
+`ErrShardNotReady` while a `StartShard` for the shard is in progress;
+`ErrImportInProgress` while an `ImportSnapshot` runs; `*ReplicaRetiredError`
+for a replica `RemoveData` retired; LogDB errors; and `*RelocateReplicaError`,
+which names the step and path and wraps the cause. It matches
+`ErrInvalidOperation` for a pending `RemoveData`, a relative `dataDir`, a
+snapshot of a replica the host's log has no record of, a
+`dataDir` that is not a directory, old and new trees nested in each other, a
+snapshot path in no known layout moved to another `DataDir`, or one outside the
+shard's snapshot tree under `dataDir` (it then also wraps the
+`*SnapshotOutsideDataDirError` `StartShard` would return). It matches
+`ErrRelocateStale` when the recorded snapshot is not under `dataDir`, or its
+`snapshot.meta` names an encryption epoch below the one the log records or
+above one its frames are sealed under (copy the directory again and retry; a
+snapshot the engine rebuilt under a newer epoch than its record relocates); otherwise it wraps the error of the integrity check,
+the flush, or a `Stat` (for example `fs.ErrNotExist` for a missing `dataDir`).
+No refusal changes any record.
 
 ### Replica management
 
@@ -1459,7 +1595,8 @@ human-readable role with its timers (`leader(hb=1 et=4)`), followed by
 `DiagRemotes` read the snapshot the step worker publishes each tick; the first
 call enables publication, so it reports `(diagnostics warming up)`.
 `RemotesDiag.Text` renders the leader's view of each remote, and is
-`not leader` elsewhere; use `ShardInfo.Replicas` for the same state structured.
+`not leader` elsewhere, including on a paused replica and on one held on a log
+write the sealed barrier refused; use `ShardInfo.Replicas` for the same state structured.
 Neither `State` nor `Text` is a format to parse.
 
 `DiagShardGates` reports the two gates that suspend state machine work. While
@@ -1944,6 +2081,7 @@ Shard state:
 | `ErrShardNotStopped` | `RemoveData` on a loaded shard |
 | `ErrReplicaRetired` | `StartShard` of a replica ID `RemoveData` retired |
 | `ErrImportInProgress` | `StartShard` or `RemoveData` while an import of the shard runs |
+| `ErrRelocateStale` | `RelocateReplica` to a directory that does not hold the recorded snapshot |
 | `ErrShardFailed` | the shard's failure latch tripped. A `*SMPanicError` matches it |
 | `ErrReplicaNotFound` | the replica ID does not match the replica on this host |
 | `ErrInvalidShardHealth` | `ShardHealth.UnmarshalJSON` got an unrecognized value |
@@ -1978,6 +2116,7 @@ Validation:
 | `ErrSessionBusy` | the session already has a proposal in flight |
 | `ErrInvalidRange` | log query with `firstIndex >= lastIndex` or `maxSize == 0` |
 | `ErrInvalidMember` | sentinel form of `*InvalidMemberError` |
+| `ErrInvalidNodeIdentity` | `CloseMemberConnections` was given a string that is not `"spki:"` and 64 hex digits |
 | `ErrEntryTooLarge` | sentinel form of `*EntryTooLargeError` |
 | `ErrStaleConfigChange` | sentinel form of `*StaleConfigChangeError` |
 | `ErrNonVotingRoleInMembers` | sentinel form of `*NonVotingRoleInMembersError` |
@@ -2096,6 +2235,8 @@ Each type below implements `error`; those with an `Err` field implement
 | `ShardNotStoppedError` | `ShardID`, `ReplicaID` | `RemoveData` on a running shard. Matches `ErrShardNotStopped` |
 | `ReplicaNotFoundError` | `ShardID`, `ReplicaID` | The replica ID does not match the local replica (`StopReplica`, `RequestCompaction`) or names no member (`RequestLeaderTransfer`). Matches `ErrReplicaNotFound` |
 | `ReplicaRetiredError` | `ShardID`, `ReplicaID` | `StartShard` of a retired replica ID. Matches `ErrReplicaRetired` |
+| `RelocateReplicaError` | `ShardID`, `ReplicaID`, `Op`, `Path`, `Err` | `RelocateReplica` could not check the new directory, or it does not qualify; see [Relocating a replica](#relocating-a-replica) |
+| `SnapshotOutsideDataDirError` | `ShardID`, `ReplicaID`, `RecordedDir`, `ConfiguredDir` | `StartShard` of a replica whose recorded snapshot lies in another tree than the Config selects. Matches `ErrInvalidOperation` |
 | `StaleConfigChangeError` | `ShardID`, `Expected`, `Got` | The `configChangeIndex` guard failed. Matches `ErrStaleConfigChange`. Re-read membership; the identical request fails forever |
 | `HostInitError` | `Field`, `Err` | A component failed in `NewHost` or `StartShard`; `Field` names it. Session registration also returns one, `session_rand`, when no client ID could be drawn. `Err` is a public value: a stdlib or `pkg/logdb`/`pkg/proto`/`pkg/config` error, the state machine's own error, or one of the re-exports in this section (for example `snapshot_integrity` carries `*SnapshotMetaInvalidError` or `ErrSnapshotSizeMismatch`, `snapshot_decrypt` a `*SnapshotEncryptError`, `transport` a `*CACertificateParseError` or `ErrInvalidCertKeyPair`) |
 | `SnapshotSendError` | `ShardID`, `ReplicaID`, `Op`, `Err` | A snapshot send failed; `Op` names the step |
@@ -3005,8 +3146,16 @@ true between `PauseShard` and `ResumeShard`.
 
 `Replicas` covers every remote member the leader tracks: voters, observers
 (learners) and witnesses, each tagged with its `Role`. It is empty on a
-follower, which tracks no such state, and on the first call for a shard, because
-it is published on the next tick. Callers that want voters only, for quorum or
+follower, which tracks no such state, on a paused replica and on one held on a
+log write the sealed barrier refused, which lead nothing, and on the first call
+for a shard, because it is published on the next tick. A held replica, like a
+paused one, reports `LeaderID` 0, `IsLeader` false and, unless a snapshot or the
+failure latch says more, `Health` `ShardNoLeader` until the refused write is
+retried after the unseal. A barrier that gives no unseal notification is retried
+once a second, so the held report lasts at least until the next retry finds it
+unsealed. During each retry the replica is briefly not held and reports its
+own view until the write is refused again, so a single read can land in one.
+Callers that want voters only, for quorum or
 health arithmetic, filter on `Role`.
 
 ### ReplicaProgress
@@ -3047,7 +3196,7 @@ type NodeHostInfoOption struct {
 type NodeHostInfo struct {
     RaftAddress   string           `json:"raft_address"`
     ShardInfoList []ShardInfo      `json:"shard_info_list"`
-    LogInfo       []logdb.NodeInfo `json:"log_info,omitempty"` // nil with SkipLogInfo
+    LogInfo       []logdb.NodeInfo `json:"log_info,omitempty"` // nil with SkipLogInfo or a failed listing
 }
 
 type LogRange struct {

@@ -110,7 +110,9 @@ StartShard(members, join, create, cfg)
   |     or a close still finishing (ErrShardNotReady), an import in progress (ErrImportInProgress), a
   |     retired replica ID (*ReplicaRetiredError), a cfg.DataDir other than
   |     the one the replica's bootstrap record, pending RemoveData intent or
-  |     snapshot record names (matches ErrInvalidOperation)
+  |     snapshot record names (matches ErrInvalidOperation), a recorded
+  |     snapshot outside the tree cfg.DataDir or NodeHostDir selects
+  |     (*SnapshotOutsideDataDirError)
   |  6. recoverLogReader (see Crash recovery)
   |  7. Membership:
   |     - recovered from a snapshot: used as is
@@ -645,9 +647,11 @@ Procedure:
    missing the importing replica, an empty address, an identity that is not this
    host's) is refused with `ErrImportMembershipInvalid`. An artifact whose index
    does not advance the replica's recorded snapshot is refused with
-   `*ImportSnapshotOutOfDateError`. A replica with a pending `RemoveData` (one
-   that failed part-way) is refused with an error matching `ErrInvalidOperation`;
-   retry `RemoveData` to finish it first.
+   `*ImportSnapshotOutOfDateError`. A replica with no bootstrap record (one joined
+   before joins were recorded) and a pending `RemoveData` (one that failed
+   part-way) is refused with an error matching `ErrInvalidOperation`; retry
+   `RemoveData` to finish it first. With a bootstrap record the import goes into
+   the tree that record names, which a later `RemoveData` also removes.
 
    Go on only after `ImportSnapshot` has returned nil: a replica started without
    the import elects itself **empty**. If it returned an error or the host

@@ -1042,6 +1042,50 @@ func (m *MemDB) GetBootstrap(shardID uint64, replicaID uint64) (logdb.Bootstrap,
 	return boot, true, nil
 }
 
+// RelocateNode replaces the DataDir of the node's bootstrap record and the
+// Filepath of its snapshot record together, under the node's lock, with the
+// refusals waldb makes (see logdb.LogDB.RelocateNode).
+func (m *MemDB) RelocateNode(shardID uint64, replicaID uint64, dataDir string, snapshotPath string) error {
+	if m.closed.Load() {
+		return logdb.ErrClosed
+	}
+	if err := m.beginWrite(); err != nil {
+		return err
+	}
+	defer m.removalMu.RUnlock()
+
+	// A node with no record at all has no bootstrap: refuse it before
+	// withNode would create an empty one.
+	if m.retired(shardID, replicaID) {
+		return logdb.ErrReplicaRetired
+	}
+	nd, err := m.readNode(shardID, replicaID)
+	if err != nil {
+		return err
+	}
+	if nd == nil {
+		return logdb.ErrNoBootstrap
+	}
+	return m.withNode(shardID, replicaID, func(nd *nodeData) error {
+		recordedPath := nd.hasSnap && nd.snapshot.Filepath != ""
+		// A node with a snapshot path and no bootstrap record joined
+		// before joins were recorded: its snapshot path relocates alone.
+		if !nd.hasBoot && !recordedPath {
+			return logdb.ErrNoBootstrap
+		}
+		if recordedPath != (snapshotPath != "") {
+			return logdb.ErrRelocateSnapshotPath
+		}
+		if nd.hasBoot {
+			nd.bootstrap.DataDir = dataDir
+		}
+		if nd.hasSnap {
+			nd.snapshot.Filepath = snapshotPath
+		}
+		return nil
+	})
+}
+
 // SaveLogHold records a log hold for the node, replacing any earlier one. A
 // hold with a zero Index or an unknown Cause is refused with
 // logdb.ErrInvalidLogHold, as waldb refuses it.

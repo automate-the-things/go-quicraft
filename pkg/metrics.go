@@ -107,8 +107,8 @@ type TransportMetrics interface {
 	// ended early, and also a complete transfer whose snapshot handler
 	// returned an error (counted as "io_error"): a refused chunk set, a
 	// refusal (paused or stopped shard, sender not a member, identity
-	// mismatch, superseded install), or a recovery that could not be queued
-	// after the snapshot was recorded. A duplicate or declined snapshot is
+	// mismatch, superseded install), a failure to store the snapshot, or a
+	// recovery that could not be queued after the snapshot was recorded. A duplicate or declined snapshot is
 	// not counted, and a read cut short by a stop counts as "shutdown". reason comes from a closed set
 	// defined by the transport: "shutdown", "concurrency_limit",
 	// "memory_budget", "liveness", "malformed", "io_error", "policy",

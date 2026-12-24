@@ -130,7 +130,7 @@ func ClassifyExit(recovered any, normalReturn bool) (value any, abnormal bool) {
 // It supervises every long-lived goroutine that runs user code or callbacks:
 // the engine's apply, commit and step workers, each per-shard apply
 // goroutine, the snapshot pool workers and the listener dispatcher, the
-// host's key-rotation loop, and the transport's send-queue workers,
+// host's key-rotation loop and pending-sweep loop, and the transport's send-queue workers,
 // connection cleanup and accept loop, and the contained-diagnostics worker
 // (LogContained).
 func Supervise(wg *sync.WaitGroup, stopC <-chan struct{}, loop, stopped func()) {
