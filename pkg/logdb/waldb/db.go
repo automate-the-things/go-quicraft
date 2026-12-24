@@ -1508,14 +1508,18 @@ func (s *walShard) recover() error {
 				// before the low segment is cut, and encoding that here means a
 				// future relaxation of the non-final rule cannot silently skip
 				// it. Repair, which shares this code, does pass a non-empty set.
+				// Even with the set empty the discard fsyncs the directory
+				// before the cut, so removals an earlier run left undurable
+				// cannot come back above the cut segment after a crash.
 				if _, dErr := s.discardSegmentsAbove(segIDs[i+1:]); dErr != nil {
 					return dErr
 				}
 				if _, tErr := s.truncateCorruptSegment(segID, cleanEnd); tErr != nil {
 					return &RecoveryError{SegmentID: segID, Err: tErr}
 				}
-				// The deletions are made durable by discardSegmentsAbove's own
-				// directory fsync and the truncation by the file fsync inside
+				// The deletions, and any earlier removal still pending, are made
+				// durable by discardSegmentsAbove's directory fsync before the
+				// cut, and the truncation by the file fsync inside
 				// truncateCorruptSegment, so this is belt and braces rather than
 				// the only proof. It is kept because an unproven repair replays
 				// as corruption again on the next restart, and a second fsync of
@@ -1739,9 +1743,6 @@ func (s *walShard) reconcileCompactionFloors() error {
 // Phase-3 commit point, after a successful durable write, so a rolled-back
 // batch never reached the point of setting a pin in the first place.
 func (s *walShard) discardSegmentsAbove(orphans []uint64) ([]uint64, error) {
-	if len(orphans) == 0 {
-		return nil, nil
-	}
 	discarded := make([]uint64, 0, len(orphans))
 	for _, segID := range orphans {
 		delete(s.knownSegments, segID)
@@ -1771,6 +1772,11 @@ func (s *walShard) discardSegmentsAbove(orphans []uint64) ([]uint64, error) {
 	// records ABOVE the offset the operator authorized truncating at, which is
 	// the term/vote regression (a node voting twice in one term) that the
 	// directory fsync exists to prevent. Reporting it lets both callers stop.
+	//
+	// The fsync runs also when there is no segment to discard. Removals made
+	// earlier but never made durable — a Repair whose directory fsync failed —
+	// are invisible to ReadDir and so absent from orphans, yet a crash brings
+	// them back; the caller's cut must not reach the disk before they do.
 	if err := syncDirFS(s.fs, s.dir); err != nil {
 		slog.Error("waldb: could not make the discard of orphaned WAL segments "+
 			"durable; their deletion may not survive a crash",

@@ -288,9 +288,9 @@ never runs one on its own. A repair that fails after it has started deleting
 segments still returns, beside the error, a `RepairResult` whose
 `SegmentsDeleted` lists the segments already removed or emptied, and a failed
 `Sync` or `Close` after the cut still reports the bytes cut in
-`BytesDiscarded`. After a `*DirSyncError` the listed removals are not proven
-durable and may not survive a crash: run the repair again before the node is
-started.
+`BytesDiscarded`. After any error of the removal step, a `*DirSyncError` or a
+`*RecoveryError`, the listed removals are not proven durable and may not
+survive a crash: run the repair again before the node is started.
 
 ### Re-encrypt a WAL
 
@@ -311,8 +311,10 @@ wrapping `fsutil.ErrDirLocked`).
 Either barrier may be nil for a plaintext side. `opts` apply to both sides, so
 pass the options the node normally opens its WAL with. This is the supported
 path for a sealing-strategy change; changing it in place across a restart is
-not. After a failed run, delete the partial destination before you try again:
-the next run refuses it as not empty.
+not. After a run that failed part way, delete the partial destination before
+you try again: the next run refuses it as not empty. A run refused with `Op`
+`"dest-not-empty"` or with `fsutil.ErrDirLocked` wrote nothing there; check
+what that directory holds and do not delete it.
 
 `Reencrypt` carries over the snapshot file length recorded in the source. When
 re-encryption can change that length, plaintext to sealed or back included, use
