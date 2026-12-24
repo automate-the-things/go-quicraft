@@ -171,7 +171,8 @@ func SyncDirChainWith(syncDir func(string) error, leaf, stopAt string) error {
 // every new directory entry is durable. For an existing path it fsyncs path
 // and its parent, so a call repeated after one that failed before the
 // parent's sync makes the entry naming path durable; a parent that cannot be
-// opened for lack of permission is tolerated, and a path without a parent
+// opened for lack of permission, or whose filesystem answers a directory
+// sync with EINVAL or ENOTSUP, is tolerated, and a path without a parent
 // (the root, ".") is synced once. Ancestors above the parent are not synced
 // on such a repeat: when the failed call created several levels, the repeat
 // makes durable only path and the entry that names it.
