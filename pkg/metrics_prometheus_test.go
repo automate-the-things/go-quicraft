@@ -229,12 +229,13 @@ func TestNewPrometheusMetricsCollector(t *testing.T) {
 // TestPrometheusMetrics_CommitAndApplyHelpDescribeObservedValue verifies,
 // in both the per-shard and the aggregated mode, that the gathered Help of
 // the commit and apply metrics describes what the engine observes: shard
-// updates per commit-worker save, hand-off to durable local save, and time
+// updates per commit-worker save, hand-off to the end of the commit worker's
+// save to the log store, and time
 // in the state machine's apply calls.
 func TestPrometheusMetrics_CommitAndApplyHelpDescribeObservedValue(t *testing.T) {
 	want := map[string]string{
 		"quicraft_raft_commit_batch_size":      "Number of shard updates in one commit-worker save, one per shard with work; not a number of log entries.",
-		"quicraft_raft_commit_latency_seconds": "Time from the step worker's hand-off of a shard update to the end of its durable local log save, on every replica; excludes proposal queueing and the quorum wait.",
+		"quicraft_raft_commit_latency_seconds": "Time from the step worker's hand-off of a shard update to the end of the commit worker's save of its batch to the log store, retries included, on every replica; excludes proposal queueing and the quorum wait.",
 		"quicraft_raft_apply_latency_seconds":  "Time spent in the state machine's apply calls for one batch of committed entries; excludes the wait in the apply queue.",
 	}
 	for _, perShard := range []bool{true, false} {

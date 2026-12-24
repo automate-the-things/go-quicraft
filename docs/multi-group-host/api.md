@@ -2856,7 +2856,7 @@ System events:
 | `OnNodeDeleted` | `EventShardInfo` | a replica's data was removed |
 | `OnNodeHostShuttingDown` | none | host shutdown started |
 | `OnConnectionEstablished` | `ConnectionInfo` | a QUIC connection to a peer was established |
-| `OnConnectionFailed` | `ConnectionInfo` | a QUIC connection to a peer failed to establish or was lost |
+| `OnConnectionFailed` | `ConnectionInfo` | every failed dial to a peer; for an established connection, only when the periodic connection sweep finds it closed, so a loss that a send notices first is followed by a re-dial without this event |
 | `OnPeerVerificationFailed` | `ConnectionInfo` | the peer-verification hook (`WithPeerVerifier`) refused a peer, inbound or outbound; `Err` is a `*PeerVerificationError` |
 | `OnSnapshotSendStarted` | `SnapshotInfo` | a snapshot transfer started |
 | `OnSnapshotSent` | `SnapshotInfo` | a snapshot transfer was sent |
