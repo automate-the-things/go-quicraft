@@ -491,7 +491,6 @@ func TestTransferInProgress_IsTemporaryAndNotMaybeApplied(t *testing.T) {
 	}
 }
 
-
 // TestClassify_SnapshotSizeMismatchErrorMatchesSentinel checks that the typed
 // size mismatch a snapshot receive reports matches ErrSnapshotSizeMismatch,
 // bare and wrapped, and stays permanent as the sentinel is.

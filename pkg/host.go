@@ -13721,7 +13721,6 @@ func (h *Host) replicaProgress(shardID uint64) []ReplicaProgress {
 	return out
 }
 
-
 // shardSealHeld reports whether shardID's engine node is held on a log write
 // the sealed barrier refused (see engine.Node.IsSealHeld).
 func (h *Host) shardSealHeld(shardID uint64) bool {
