@@ -249,8 +249,8 @@ func nodeHandler(h *quicraft.Host) http.Handler {
 		// a follower, which forwards to the leader), and Temporary retries
 		// only what clears on its own, an election in flight included.
 		res, err := proposer.TryWith(proposer.Pinned(h), shardID, encodePut(k, v), nodeOpTimeout, quicraft.Temporary)
-		if err == nil && res.Value != uint64(len(v)) {
-			err = fmt.Errorf("put(%s) acknowledged with Value=%d, want %d", k, res.Value, len(v))
+		if err == nil {
+			err = checkPutResult(k, v, res.Value)
 		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
