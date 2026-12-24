@@ -5641,6 +5641,10 @@ func (s *walShard) reclaimSegmentsLocked(op string, logAttrs ...any) {
 	}
 	comp := newCompactor(s.fs, s.dir, s.opts.blockSize)
 	comp.survivors = s.replacementSurvivors()
+	// Until the directory sync below succeeds no unlink is proven durable.
+	// The flag is set first so that it also holds when a call below ends
+	// abnormally: the clean-up of a failed open then keeps the segment number.
+	s.unlinkUnsynced = true
 	_, gcErr := comp.GarbageCollect(liveSegments, s.activeSegmentID, s.committedSegmentHWM)
 	if gcErr != nil {
 		slog.Warn("waldb: garbage collection failed after "+op,
@@ -5656,7 +5660,6 @@ func (s *walShard) reclaimSegmentsLocked(op string, logAttrs ...any) {
 	// the next compaction, exactly as in Compact (syncDirAfterUnlink).
 	dirSynced := true
 	if flushFailed, err := syncDirAfterUnlink(s.fs, s.dir); err != nil {
-		s.unlinkUnsynced = true
 		dirSynced = false
 		slog.Warn("waldb: directory sync failed after "+op+"; "+
 			"skipping epoch-floor recompute so an unproven deletion cannot purge a live DEK",
