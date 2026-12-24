@@ -7,4 +7,6 @@
   proposal or a read at a follower wakes it before it is forwarded. A leader
   entering quiesce sends one round of heartbeats, so with `HeartbeatRTT`
   above 1 its first quorum check sees the peers that are alive and it no
-  longer steps down from a healthy idle shard.
+  longer steps down from a healthy idle shard. A new term ends quiesce too,
+  even under the same leader, so a follower never keeps the quiesced clock
+  of an earlier term.

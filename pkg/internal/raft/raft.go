@@ -1063,13 +1063,15 @@ func (r *raft) recordUnreadableLogVoteDenial(from uint64) {
 // receiving AppendEntries from the winning leader), the vote must be
 // preserved to prevent double-voting.
 func (r *raft) becomeFollower(term, leaderID uint64) {
-	// A role change, and a leader that is unknown or another than the one
-	// this replica followed, ends quiesce and restarts the idle count: the
-	// quiesced clock belongs to the leader that quiesced the shard. A leader
+	// A role change, a new term (even under the same leader), and a leader
+	// that is unknown or another than the one this replica followed, end
+	// quiesce and restart the idle count: the quiesced clock belongs to the
+	// leader that quiesced the shard in its term. The term is compared
+	// before it is updated below. A leader
 	// that steps down for lack of a quorum while quiesced would otherwise
 	// wait the quiesced election timeout (30 election timeouts) before it
 	// campaigns.
-	if r.state != follower || leaderID == noLeader || leaderID != r.leaderID {
+	if r.state != follower || term != r.term || leaderID == noLeader || leaderID != r.leaderID {
 		r.exitQuiesce()
 	}
 	r.stepFunc = stepFollower

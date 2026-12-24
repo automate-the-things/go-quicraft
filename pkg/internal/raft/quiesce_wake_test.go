@@ -334,6 +334,20 @@ func TestQuiesceWake_TransitionsEndQuiesce(t *testing.T) {
 			transition: func(t *testing.T, r *raft) { r.becomeFollower(r.term, 3) },
 		},
 		{
+			name:       "leader becomes unknown",
+			start:      quiescedFollower,
+			transition: func(t *testing.T, r *raft) { r.becomeFollower(r.term, noLeader) },
+		},
+		{
+			name:  "same leader in a newer term",
+			start: quiescedFollower,
+			transition: func(t *testing.T, r *raft) {
+				if err := r.step(proto.Message{Type: proto.Heartbeat, From: 1, Term: r.term + 2}); err != nil {
+					t.Fatalf("heartbeat: %v", err)
+				}
+			},
+		},
+		{
 			name:       "same leader again",
 			start:      quiescedFollower,
 			transition: func(t *testing.T, r *raft) { r.becomeFollower(r.term, 1) },

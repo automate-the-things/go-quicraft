@@ -1544,7 +1544,8 @@ Quiesce Mode
   |     |
   |     +-- recordActivity() --> exit()
   |
-  +-- a role change, or a leader that becomes unknown or another one
+  +-- a role change, a new term (even under the same leader), or a
+  |   leader that becomes unknown or another one
   |     |
   |     +-- become*() --> exitQuiesce()
   |
@@ -1626,9 +1627,10 @@ can campaign; an observer woken this way does not campaign, but it refuses
 reads until the leader's next probe names the leader again.
 
 **Role changes**: `becomeFollower` exits quiesce, and resets the idle count,
-when the replica was not a follower or when the leader becomes unknown or
-another one; `becomePreCandidate`, `becomeCandidate` and `becomeLeader` always
-do. The quiesced clock belongs to the leader that quiesced the shard, so a
+when the replica was not a follower, when the term changes (even under the
+same leader), or when the leader becomes unknown or another one;
+`becomePreCandidate`, `becomeCandidate` and `becomeLeader` always do. The
+quiesced clock belongs to the leader that quiesced the shard in its term, so a
 leader that steps down for lack of a quorum, or a follower whose leader is
 gone, runs the normal election timeout, and a new leader counts its idle
 ticks from its election.
@@ -2104,7 +2106,8 @@ counts F1's pre-restart ack and serves reads that miss F2's writes.
 `voteHeldDown` closes it. A restarted replica withholds every vote and
 pre-vote, transfer-hinted ones included, from the moment it is constructed, for
 the longer of two windows: the one its previous incarnation recorded as owed,
-and the one it now promises. The refusal takes the ordinary rejection
+and the one it now promises. On a `LeaseRead` shard it also lasts at least one
+election span, whatever the role, once the tick interval is known. The refusal takes the ordinary rejection
 path (a rejected `RequestVoteResp`, or a `RequestPreVoteResp` at the
 responder's own term), and a refused higher-term `RequestVote` still advances
 the replica's term in `step()`. Replication and heartbeats are accepted
@@ -2158,7 +2161,7 @@ the new incarnation are covered by the ordinary election-timer denial.
   makes its vote count), so on a `LeaseRead` shard its hold-down lasts one
   election span once the tick interval is known, like a voter's, and then
   ends; a restarted observer with a window recorded from before the restart
-  holds until that window ends. A single-voter
+  holds for the longer of that window and one election span. A single-voter
   shard holds no lease (its reads are served without one), but its own
   campaign still waits out the window, which again is about its election
   timeout.

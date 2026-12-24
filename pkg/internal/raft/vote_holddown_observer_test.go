@@ -137,6 +137,40 @@ func TestVoteHoldDown_RestartedObserverHonoursRecordedWindow(t *testing.T) {
 	checkObserverVotes(t, r, false, "after the recorded window")
 }
 
+// TestVoteHoldDown_ObserverWithShorterRecordedWindowHoldsForElectionSpan
+// checks that a restarted LeaseRead observer whose recorded window is shorter
+// than one election span still holds votes down for the full span: the hold
+// lasts the longer of the recorded window and the span.
+func TestVoteHoldDown_ObserverWithShorterRecordedWindowHoldsForElectionSpan(t *testing.T) {
+	quietLogs(t)
+	t0 := time.Unix(1_700_000_000, 0)
+	probe := newHoldDownObserver(t, proto.State{}, t0)
+	probe.setTickInterval(testLeaseTick)
+	span := probe.electionSpan
+	if span <= 0 {
+		t.Fatal("fixture: no election span after setTickInterval")
+	}
+	owed := span / 2
+
+	r := newHoldDownObserver(t, proto.State{Term: holdDownTestTerm, VoteWindow: uint64(owed)}, t0)
+	r.setTickInterval(testLeaseTick)
+	if r.voteHoldDuration != span {
+		t.Fatalf("hold-down lasts %v, want one election span %v", r.voteHoldDuration, span)
+	}
+
+	advanceLeaseClock(r, owed)
+	checkObserverVotes(t, r, true, "after the recorded window, inside one election span")
+
+	advanceLeaseClock(r, span-owed-time.Millisecond)
+	checkObserverVotes(t, r, true, "inside one election span")
+
+	advanceLeaseClock(r, time.Millisecond)
+	checkObserverVotes(t, r, false, "after one election span")
+	if got := r.hardState().VoteWindow; got != 0 {
+		t.Fatalf("an observer recorded a vote window of %d after its hold-down", got)
+	}
+}
+
 // TestVoteHoldDown_UnpromotedReplicaLetsTheShardElect: voters 1, 2, 3 and
 // replica 4, promoted in their configuration but still an observer in its
 // own because the promotion has not reached it. Once leader 1 stops, 2 and 3
@@ -281,7 +315,9 @@ func TestVoteHoldDown_ObserverPromotedAfterHoldDownRecordsWindow(t *testing.T) {
 	}
 	// Later ticks do not lower it while it is the current promise.
 	advanceLeaseClock(r, 10*r.electionSpan)
-	r.voteHeldDown()
+	if r.voteHeldDown() {
+		t.Fatal("the promoted voter still holds votes down ten election spans after its hold-down ended")
+	}
 	if got := r.hardState().VoteWindow; got != want {
 		t.Fatalf("hard state VoteWindow = %d after the hold-down, want %d", got, want)
 	}
