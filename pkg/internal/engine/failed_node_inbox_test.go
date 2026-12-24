@@ -67,6 +67,11 @@ func TestNode_MarkFailedDropsConcurrentDeliveries(t *testing.T) {
 				}
 			}()
 		}
+		// markFailed must meet deliveries in flight, so wait until one has
+		// reached the inbox.
+		waitFor(t, 10*time.Second, time.Millisecond, "no delivery reached the inbox before markFailed", func() bool {
+			return node.inboxQ.Len() > 0
+		})
 		node.markFailed()
 		close(stop)
 		wg.Wait()

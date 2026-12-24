@@ -52,19 +52,29 @@ func newTransferCluster(t *testing.T) *transferCluster {
 }
 
 // TestRequestLeaderTransfer_FailedShardReportsShardFailed: a transfer asked of
-// a leader whose shard has failed, to a valid voter, reports ErrShardFailed.
-// The failed shard's inbox is closed, so without the check the refused
-// delivery was reported as the retryable ErrSystemBusy.
+// a leader whose shard has failed reports ErrShardFailed, whatever the target:
+// a valid voter or the leader's own replica, whose transfer is otherwise a
+// no-op success. The failed shard's inbox is closed, so without the check the
+// refused delivery was reported as the retryable ErrSystemBusy.
 func TestRequestLeaderTransfer_FailedShardReportsShardFailed(t *testing.T) {
 	c := newTransferCluster(t)
 	leaderID, _ := c.agreedLeader(transferWait)
 	h := c.hosts[leaderID-1]
 	h.engine.FailShard(h.engine.GetNode(transferShard), errors.New("latched for the test"))
-	target := leaderID%3 + 1
-	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
-	defer cancel()
-	if err := h.RequestLeaderTransfer(ctx, transferShard, target); !errors.Is(err, ErrShardFailed) {
-		t.Fatalf("RequestLeaderTransfer to voter %d on a failed leader = %v, want ErrShardFailed", target, err)
+	for _, tc := range []struct {
+		name   string
+		target uint64
+	}{
+		{"another voter", leaderID%3 + 1},
+		{"its own replica", leaderID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), transferWait)
+			defer cancel()
+			if err := h.RequestLeaderTransfer(ctx, transferShard, tc.target); !errors.Is(err, ErrShardFailed) {
+				t.Fatalf("RequestLeaderTransfer to %s (%d) on a failed leader = %v, want ErrShardFailed", tc.name, tc.target, err)
+			}
+		})
 	}
 }
 
@@ -682,8 +692,6 @@ func newRaftAheadOfViewCluster(t *testing.T) (*transferCluster, int) {
 			v.free()
 		}
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
-	defer cancel()
 
 	leaderID, _ := c.agreedLeader(transferWait)
 	x := 1 + int(leaderID)%3 // a follower
@@ -711,7 +719,11 @@ func newRaftAheadOfViewCluster(t *testing.T) (*transferCluster, int) {
 		return leader, term
 	}
 	// Hand leadership to y and hold x's listener on the event naming it.
+	// Each wait has its own context, so that a slow first wait does not use
+	// up the second one's time.
 	holds[x-1].want.Store(uint64(y))
+	ctxY, cancelY := context.WithTimeout(context.Background(), transferWait)
+	defer cancelY()
 	var yTerm uint64
 	var yLeadSince time.Time
 	if !waitUntil(transferWait, func() bool {
@@ -724,14 +736,14 @@ func newRaftAheadOfViewCluster(t *testing.T) (*transferCluster, int) {
 		switch {
 		case lead == 0:
 		case lead != uint64(y):
-			_ = c.hosts[lead-1].RequestLeaderTransfer(ctx, transferShard, uint64(y))
+			_ = c.hosts[lead-1].RequestLeaderTransfer(ctxY, transferShard, uint64(y))
 		case term != yTerm:
 			yTerm, yLeadSince = term, time.Now()
 		case time.Since(yLeadSince) > c.electionTimeout():
 			// y leads, but x's listener has not seen it within an election
 			// timeout: the event naming y came before the hold was armed.
 			// Move leadership away so that a new event names y.
-			_ = c.hosts[y-1].RequestLeaderTransfer(ctx, transferShard, uint64(z))
+			_ = c.hosts[y-1].RequestLeaderTransfer(ctxY, transferShard, uint64(z))
 		}
 		return false
 	}) {
@@ -742,12 +754,14 @@ func newRaftAheadOfViewCluster(t *testing.T) (*transferCluster, int) {
 		id, _ := hx.engine.GetNode(transferShard).LeaderAndTerm()
 		return id == uint64(x)
 	}
+	ctxX, cancelX := context.WithTimeout(context.Background(), transferWait)
+	defer cancelX()
 	if !waitUntil(transferWait, func() bool {
 		if raftLeads() {
 			return true
 		}
 		if lead, _ := raftLeader(); lead != 0 && lead != uint64(x) {
-			_ = c.hosts[lead-1].RequestLeaderTransfer(ctx, transferShard, uint64(x))
+			_ = c.hosts[lead-1].RequestLeaderTransfer(ctxX, transferShard, uint64(x))
 		}
 		return false
 	}) {

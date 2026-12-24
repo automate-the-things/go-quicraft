@@ -534,10 +534,10 @@ func ConfigChangeTypeName(t uint64) string {
 // again for a different candidate in the same term.
 //
 // Replicate is free-order only once the leader's term and vote are on stable
-// storage. The reason is Log Matching; Raft Figure 2 asks only for the save
-// before a server responds to RPCs: a leader that forgets
-// its term in a crash can win the same term again and send a different entry
-// at the same index and term. Every leader but a sole voter saved them before
+// storage. The reason is Log Matching: a leader that forgets its term in a
+// crash can win the same term again and send a different entry at the same
+// index and term. Raft Figure 2 asks only that currentTerm and votedFor be
+// saved before a server responds to RPCs. Every leader but a sole voter saved them before
 // its RequestVote left; a sole voter wins inside the step that raised its
 // term. The raft package holds a Replicate as ordered while its term is not
 // durable (see IsFreeOrder); this predicate, which sees only the type, cannot.

@@ -53,13 +53,13 @@ func replicatesOfTerm(msgs []proto.Message, term uint64) []proto.Message {
 }
 
 // TestEngine_SoleVoterSendsNoReplicateBeforeTermIsDurable: a sole voter with
-// an observer wins its election inside one step. Nothing of the new term may
-// reach the observer before SaveState of that term returns, a proposal that
-// arrives meanwhile included; afterwards everything is sent, in log order
-// with no gap. A proposal made during the save reaches the observer only through a
-// Replicate made in a step that runs during the save (the observer's
-// HeartbeatResp resumes its unanswered probe), so the step worker's
-// free-order drain is what must hold it back.
+// an observer wins its election inside one step. No Replicate of the new term
+// may reach the observer before SaveState of that term returns, a proposal
+// that arrives meanwhile included; afterwards everything is sent, in log
+// order with no gap. A proposal made during the save reaches the observer
+// only through a Replicate made in a step that runs during the save (the
+// observer's HeartbeatResp resumes its unanswered probe), so the step
+// worker's free-order drain is what must hold it back.
 func TestEngine_SoleVoterSendsNoReplicateBeforeTermIsDurable(t *testing.T) {
 	const startTerm = 1
 	// The log DB must serve entries: once applied entries leave raft's
