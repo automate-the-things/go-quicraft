@@ -3310,6 +3310,11 @@ func TestCloseTargetUnknownAddressIsNoOp(t *testing.T) {
 	t1.Send([]proto.Message{{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 1}})
 	handler2.waitBatch(t, 10*time.Second)
 
+	// The dial pre-opens a heartbeat stream in the background. Wait for it and
+	// the data stream, so the count below cannot change on its own.
+	pollUntil(t, 5*time.Second, 5*time.Millisecond, "heartbeat stream not pre-opened", func() bool {
+		return countStreamsForTarget(t1, target) == 2
+	})
 	streamsBefore := t1.StreamCount()
 
 	if t1.CloseTarget("127.0.0.1:1") {
@@ -3413,12 +3418,21 @@ func TestCloseTargetRefusesDuringSnapshotTransfer(t *testing.T) {
 	t1.Send([]proto.Message{{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 1}})
 	handler2.waitBatch(t, 10*time.Second)
 
+	// The dial pre-opens a heartbeat stream in the background. Wait for it and
+	// the data stream, so the count below cannot change on its own.
+	pollUntil(t, 5*time.Second, 5*time.Millisecond, "heartbeat stream not pre-opened", func() bool {
+		return countStreamsForTarget(t1, target) == 2
+	})
 	streamsBefore := t1.StreamCount()
 
 	// Occupy a snapshot slot exactly as SendSnapshot does.
 	if !t1.snapshotTracker.TryAdd() {
 		t.Fatal("snapshotTracker refused an operation on a running transport")
 	}
+	// Release the slot on a failure too: Stop waits for it in cleanup, so a
+	// failed assertion would otherwise hang the package until its timeout.
+	transferDone := sync.OnceFunc(t1.snapshotTracker.Done)
+	defer transferDone()
 
 	if t1.CloseTarget(target) {
 		t.Fatal("CloseTarget aborted a connection with a snapshot transfer in flight")
@@ -3434,7 +3448,7 @@ func TestCloseTargetRefusesDuringSnapshotTransfer(t *testing.T) {
 	}
 
 	// The transfer completes; teardown is no longer vetoed.
-	t1.snapshotTracker.Done()
+	transferDone()
 
 	if !t1.CloseTarget(target) {
 		t.Fatal("CloseTarget refused after the snapshot transfer completed")

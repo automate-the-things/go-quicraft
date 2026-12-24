@@ -697,7 +697,7 @@ func TestSendSnapshot_WitnessInAnEncryptedClusterIsMetadataOnly(t *testing.T) {
 // restart, so the barrier refuses it.
 func createTestBarrier(t *testing.T) *seal.Barrier {
 	t.Helper()
-	_ = seal.AllowWeakKDFParams()
+	t.Cleanup(seal.AllowWeakKDFParams())
 	cfg := seal.DefaultBarrierConfig(1)
 	cfg.StatePersister = func(*seal.SealedRootKey) error { return nil }
 	b := seal.MustNewBarrier(cfg)

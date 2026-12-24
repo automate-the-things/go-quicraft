@@ -165,10 +165,12 @@ func (t *QUICTransport) getConnection(target, want string) (*quic.Conn, error) {
 	slog.Debug("initiating connection dial",
 		"target", target,
 	)
-	// The coalesced dial runs no user code: the connection event is reported
-	// by the goroutine that ran the dial, after Do has returned, so a listener
-	// that re-enters the transport finds no singleflight entry held (see
-	// dialAndPool). report stays nil on a goroutine whose Do only waited for
+	// The coalesced dial runs no event listener and no log handler: the
+	// connection event is reported by the goroutine that ran the dial, after
+	// Do has returned, so a listener that re-enters the transport finds no
+	// singleflight entry held (see dialAndPool). A configured PeerVerifier
+	// does run inside the dial, since the verification exchange is part of
+	// establishing the connection, so it runs while the flight is held. report stays nil on a goroutine whose Do only waited for
 	// another's dial; that goroutine waits on reported, which the dialing
 	// goroutine closes once report has returned.
 	//
@@ -322,7 +324,7 @@ func (t *QUICTransport) replaceUnboundPeer(target string, conn *quic.Conn, prese
 	t.connMu.Unlock()
 	if removed {
 		_ = conn.CloseWithError(QUICErrDialIdentity, closeReasonRedacted)
-		t.evictStreamsForTarget(target)
+		t.evictStreamsOwnedBy(target, conn)
 	}
 	return nil
 }
@@ -447,6 +449,15 @@ func (t *QUICTransport) dialAndPool(target, want string) (*quic.Conn, func(), er
 		// stream is handed out and no frame is sent on a connection whose
 		// peer has not passed. The dial's own context bounds it.
 		if perr := verifyPeerOutbound(ctx, conn, t.peerVerifier, t.cfg.Wire); perr != nil {
+			if lost := t.peerProofLost(perr); lost != nil {
+				// The connection went away, or this host is stopping:
+				// a failed dial, not a refused peer. The close carries no
+				// QUICErrPeerProof, so the peer does not read it as a
+				// refusal either.
+				_ = conn.CloseWithError(QUICErrShutdown, "connection ended during peer verification")
+				err = &DialError{Target: target, Err: lost}
+				return nil, t.connectionEvent(target, nil, err), err
+			}
 			_ = conn.CloseWithError(QUICErrPeerProof, closeReasonRedacted)
 			err = &DialError{Target: target, Err: perr}
 			// Reported with the dial's connection report, after the
@@ -1598,8 +1609,16 @@ func (t *QUICTransport) cleanStaleConnections() {
 	// The scan releases connMu by defer: a panic in it must not leave the
 	// pool locked for the sweep the cleanup loop restarts, and for every
 	// sender after it.
-	deadTargets := func() []string {
-		var dead []string
+	//
+	// Each dead connection is kept with its address, so the eviction below
+	// drops only that connection's streams: a stream already pooled on a
+	// connection that replaced it for the same address is not touched.
+	type deadConn struct {
+		target string
+		conn   *quic.Conn
+	}
+	dead := func() []deadConn {
+		var dead []deadConn
 		t.connMu.Lock()
 		defer t.connMu.Unlock()
 		for addr, conn := range t.conns {
@@ -1608,12 +1627,16 @@ func (t *QUICTransport) cleanStaleConnections() {
 				delete(t.connPeer, conn)
 				delete(t.conns, addr)
 				delete(t.connEpoch, addr)
-				dead = append(dead, addr)
+				dead = append(dead, deadConn{target: addr, conn: conn})
 			default:
 			}
 		}
 		return dead
 	}()
+	deadTargets := make([]string, len(dead))
+	for i := range dead {
+		deadTargets[i] = dead[i].target
+	}
 
 	// Evict all pooled streams belonging to dead connections, then notify.
 	// This must happen outside connMu to avoid lock ordering issues with
@@ -1633,8 +1656,8 @@ func (t *QUICTransport) cleanStaleConnections() {
 	// that record (see removeConnection). They age out through
 	// reapPeerIncarnations instead, which only forgets an address that has
 	// been both disconnected and silent for a long window.
-	for _, target := range deadTargets {
-		t.evictStreamsForTarget(target)
+	for _, d := range dead {
+		t.evictStreamsOwnedBy(d.target, d.conn)
 	}
 	t.reapPeerIncarnations(time.Now())
 
@@ -2466,6 +2489,47 @@ func (t *QUICTransport) evictStream(target string, shardID uint64, isHeartbeat b
 		supervise.LogContained(func() {
 			slog.Debug("transport: stream close failed during single-stream eviction",
 				"target", target, "shard_id", shardID, "error", closeErr)
+		})
+	}
+}
+
+// dropFailedStreamConn tears down the connection a stream write failed on,
+// and only that connection. The failed stream's owner is read from its shard
+// first; the shard lock is released before connMu is taken (the two are
+// never nested) and every close runs with neither held.
+//
+//   - Still pooled with a known owner: the owner is unpooled by
+//     compare-and-delete, so a healthy connection that replaced it for the
+//     same address stays pooled, then closed, and only its streams are
+//     evicted.
+//   - No longer pooled: another path already dropped it, and every such path
+//     dealt with its connection (an eviction that unpooled it, a sweep or
+//     getConnection that found it dead, or a peer frame rejection that proved
+//     it alive), so there is nothing to do; tearing down whatever is pooled
+//     for the address now could close the connection that replaced it.
+//   - Pooled with no owner (only test-injected raw streams): the address's
+//     pooled connection and all its streams go, as they always have.
+func (t *QUICTransport) dropFailedStreamConn(target string, key streamKey, failed *quic.Stream, reason string) {
+	shard := &t.streamShards[key.idx&(streamShardCount-1)]
+	shard.mu.RLock()
+	cached, pooled := shard.streams[key]
+	owner := shard.owners[key]
+	shard.mu.RUnlock()
+	if !pooled || cached != failed {
+		return
+	}
+	if owner == nil {
+		t.removeAndCloseConnection(target, reason)
+		t.evictStreamsForTarget(target)
+		return
+	}
+	t.removeConnection(target, owner)
+	closeErr := owner.CloseWithError(0, reason)
+	t.evictStreamsOwnedBy(target, owner)
+	if closeErr != nil {
+		supervise.LogContained(func() {
+			slog.Debug("transport: connection close failed after a stream write failure",
+				"target", target, "error", closeErr)
 		})
 	}
 }

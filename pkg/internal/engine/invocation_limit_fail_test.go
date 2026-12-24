@@ -80,7 +80,7 @@ func TestCommitWorker_InvocationLimitFailsShardPastRotation(t *testing.T) {
 // ErrShardFailed: rotation does not restore it, a stop and start does.
 func TestCommitWorker_InvocationLimitShardStaysFailedAfterRealRotation(t *testing.T) {
 	ctx := context.Background()
-	_ = seal.AllowWeakKDFParams()
+	t.Cleanup(seal.AllowWeakKDFParams())
 	strategy, err := seal.NewSoftwareStrategyFIPS(ctx, []byte("invocation-limit"), 1000)
 	if err != nil {
 		t.Fatalf("NewSoftwareStrategyFIPS: %v", err)
