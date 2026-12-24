@@ -278,8 +278,6 @@ func importTermRequireAnsweredTerm(t *testing.T, c *removeDataCluster, live []in
 	}
 }
 
-// importTermWaitCaughtUp waits until host i's replica has applied through the
-// highest commit index the hosts in others report when it is called.
 // importTermRaftState returns host i's Raft state once its replica reports one:
 // the first read of a started replica only asks for the state, which the
 // replica publishes at its next tick.
@@ -294,6 +292,8 @@ func importTermRaftState(ctx context.Context, t *testing.T, c *removeDataCluster
 	}
 }
 
+// importTermWaitCaughtUp waits until host i's replica has applied through the
+// highest commit index the hosts in others report when it is called.
 func importTermWaitCaughtUp(ctx context.Context, t *testing.T, c *removeDataCluster, i int, others []int) {
 	t.Helper()
 	var commit uint64
