@@ -283,7 +283,7 @@ an offset that is not the clean-prefix end (`ErrRepairOffsetMismatch`,
 (`ErrRepairShardOutOfRange`). A repair discards data, which is why recovery
 never runs one on its own. A repair that fails after it has started deleting
 segments still returns, beside the error, a `RepairResult` whose
-`SegmentsDeleted` lists the segments already removed.
+`SegmentsDeleted` lists the segments already removed or emptied.
 
 ### Re-encrypt a WAL
 

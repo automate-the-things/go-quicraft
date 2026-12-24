@@ -1508,7 +1508,7 @@ func (s *walShard) recover() error {
 				// before the low segment is cut, and encoding that here means a
 				// future relaxation of the non-final rule cannot silently skip
 				// it. Repair, which shares this code, does pass a non-empty set.
-				if dErr := s.discardSegmentsAbove(segIDs[i+1:]); dErr != nil {
+				if _, dErr := s.discardSegmentsAbove(segIDs[i+1:]); dErr != nil {
 					return dErr
 				}
 				if tErr := s.truncateCorruptSegment(segID, cleanEnd); tErr != nil {
@@ -1727,6 +1727,10 @@ func (s *walShard) reconcileCompactionFloors() error {
 // segment before replay, so even a lingering orphan can never be ordered
 // after freshly written segments.
 //
+// It returns the IDs, in the order given, of the orphans it removed, found
+// absent or emptied, also when it fails: Repair reports them as the segments
+// it destroyed before it stopped. recover() needs only the error.
+//
 // Clearing meta pins is purely tidiness. A pin set during replay of a
 // now-discarded higher segment would otherwise survive as a phantom: a
 // non-existent segment ID that addMetaSegmentsToLive folds into liveSegments,
@@ -1734,23 +1738,26 @@ func (s *walShard) reconcileCompactionFloors() error {
 // rollbackShard does NOT need this same cleanup: meta pins are set only at the
 // Phase-3 commit point, after a successful durable write, so a rolled-back
 // batch never reached the point of setting a pin in the first place.
-func (s *walShard) discardSegmentsAbove(orphans []uint64) error {
+func (s *walShard) discardSegmentsAbove(orphans []uint64) ([]uint64, error) {
 	if len(orphans) == 0 {
-		return nil
+		return nil, nil
 	}
+	discarded := make([]uint64, 0, len(orphans))
 	for _, segID := range orphans {
 		delete(s.knownSegments, segID)
 		s.clearMetaSegmentPins(segID)
 		name := filepath.Join(s.dir, segmentFilename(segID))
 		err := s.fs.Remove(name)
 		if err == nil || errors.Is(err, fs.ErrNotExist) {
+			discarded = append(discarded, segID)
 			continue
 		}
 		slog.Warn("waldb: failed to delete orphaned segment after truncation recovery; truncating to zero length",
 			"dir", s.dir, "segment", segID, "error", err)
 		if tErr := s.truncateOrphanToZero(name); tErr != nil {
-			return &RecoveryError{SegmentID: segID, Err: tErr}
+			return discarded, &RecoveryError{SegmentID: segID, Err: tErr}
 		}
+		discarded = append(discarded, segID)
 	}
 	// The unlinks are not durable until the directory entry updates are, and
 	// this failure is FATAL rather than a warning. recover() happens to repeat
@@ -1764,9 +1771,9 @@ func (s *walShard) discardSegmentsAbove(orphans []uint64) error {
 		slog.Error("waldb: could not make the discard of orphaned WAL segments "+
 			"durable; their deletion may not survive a crash",
 			"dir", s.dir, "orphans", orphans, "error", err)
-		return err
+		return discarded, err
 	}
-	return nil
+	return discarded, nil
 }
 
 // truncateCorruptSegment cuts a segment back to the clean prefix that recovery
