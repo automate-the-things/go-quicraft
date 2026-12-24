@@ -261,7 +261,8 @@ A peer must not be able to make this process allocate by asserting a size.
   same unit, and never below one maximum-size frame.
 - `MaxSnapshotReceiveMemory` (1 GB), `MaxConcurrentSnapshotReceives` (4) and
   `MaxSnapshotReceiveRate` (256 MB/s) bound snapshot receives independently,
-  with per-peer sub-limits.
+  with per-peer sub-limits. The rate paces each transfer separately, so the
+  host-wide ceiling is the rate times `MaxConcurrentSnapshotReceives`.
 - `MaxIncomingConnections` (256), `MaxConnectionsPerIP` (16) and
   `MaxStreamsPerConnection` (256) bound the connection surface.
 - `StreamReadIdleTimeout` (30s) bounds how long a read waits at a clean frame
@@ -269,9 +270,10 @@ A peer must not be able to make this process allocate by asserting a size.
 
 ### Embedder code runs after the transport has settled
 
-The transport calls code it does not own in four places: a `slog` handler, an
+The transport calls code it does not own at these points: a `slog` handler, an
 `EventListener` callback (including the revocation `OnCertRevoked`
-notification), a `MetricsCollector`, and the `PeerVerifier` hook, which runs
+notification), a `MetricsCollector`, the host's identity resolver and refusal
+callbacks, and the `PeerVerifier` hook, which runs
 during connection setup on a contained goroutine. None of it runs between a state change
 and the cleanup that settles it, because a panic or `runtime.Goexit` there would
 skip that cleanup and leave a slot taken, a dead connection pooled or a lock

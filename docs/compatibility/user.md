@@ -23,14 +23,10 @@ are what they are is in [architecture.md](architecture.md).
    the [cold upgrade](#upgrade-path). If it does not and you want a restore
    point, take a snapshot of each shard with `Host.SyncRequestSnapshot` and
    export it with `Host.ExportSnapshot(ctx, shardID, w)` on the old version.
-5. Start every shard you imported with `Host.ImportSnapshot` once on the old
-   version. A replica whose import is recorded but not yet started must not be
-   started on a build after v1.0.0-rc.2: that build does not refuse it, and the
-   replica would run at a term below its snapshot's.
-6. If you enforce certificate revocation in a mode that reads CRLs, load a
+5. If you enforce certificate revocation in a mode that reads CRLs, load a
    complete CRL for every trusted issuer first. The builds after v1.0.0-rc.2
    refuse every peer whose issuer has none (`ErrNoCRLForIssuer`).
-7. Rehearse on scratch storage: run the route once with the target version
+6. Rehearse on scratch storage: run the route once with the target version
    on copies of the directories, or on empty ones for a wipe.
 
 ## Upgrade path
@@ -94,8 +90,9 @@ must do:
       after a majority has acknowledged newer writes. Taken after the writers
       drained, the barrier covers every acknowledged write.
    3. Wait until the backup source, the replica you back up from, has applied
-      through it: its `Host.ShardInfo(shardID).LastApplied` is at or above
-      the committed index.
+      through it: its `Host.ShardInfo(shardID).LastApplied`
+      (`Host.GetShardInfo` before 0.24.0-alpha) is at or above the committed
+      index.
    4. Take the backup from that replica: an application-level backup, or a
       snapshot (`Host.SyncRequestSnapshot`, whose returned index must be
       at or above the committed index) exported with `Host.ExportSnapshot`.
@@ -158,11 +155,14 @@ must do:
    looks the replica up in the LogDB before it reads the artifact, and on an
    empty store it returns `ErrShardNotFound`, with or without
    `WithImportDataDir`. So on each destination, one node at a time:
-   1. `StartShard` the replica as the shard was first started: the replica ID it
-      had on that node before the wipe, the shard's initial members and member
-      identities, and the same `Config`, above all the same `Config.DataDir`
-      (or the fresh path chosen above), which fixes where the import lays out
-      the snapshot.
+   1. `StartShard` the replica as that replica was first started: the replica ID
+      it had on that node before the wipe and the same `Config`, above all the
+      same `Config.DataDir` (or the fresh path chosen above), which fixes where
+      the import lays out the snapshot. A founding voter starts with
+      `join=false`, the shard's initial members and their member identities. A
+      replica added later, and every observer or witness, starts with
+      `join=true` and a `Config.MemberIdentities` that names another replica of
+      the shard.
    2. `StopShard` it as soon as `StartShard` returns, before the next node is
       bootstrapped, so that no quorum of the shard runs and nothing commits
       before the import.
@@ -228,7 +228,7 @@ change a format, not that a rolling upgrade is supported.
 
 | Target | Data directories | What changes for an embedder |
 |---|---|---|
-| **Unreleased** | carry over from 1.0.0-rc.2. New WAL record type `0x0f` (log hold); 1.0.0-rc.2 refuses a log that holds one with `ErrUnknownPayloadType`, but no code path of the host writes one yet. | **Before the upgrade:** load a complete CRL for every trusted issuer if you enforce revocation with CRLs. A peer whose issuer has none is refused (`ErrNoCRLForIssuer`); a CRL matches its CA by the exact DER bytes of the issuer name, so a re-encoded name does not match; delta, partitioned and indirect CRLs and CRLs with an unhandled critical extension are refused at load (`*CRLScopeExtensionError`, `*CRLCriticalExtensionError`). These three errors are internal: they show in logs and error text, and code outside the module cannot match them. Start every imported replica once on the old build: do not start a replica on the new build if its import was never started. Nothing refuses it, and it would run at a term below its snapshot's. Remove it and add it under a new replica ID, on empty storage. If you set `MaxInMemLogSize` or `HostConfig.MaxTotalInMemLogSize`, shards now also take snapshots by stored bytes, including shards with `SnapshotEntries` disabled; set `SnapshotLogBytes = config.NoLimit` on a shard that must not. **At start:** opening the write-ahead log can write and sync one state record per replica, for a replica whose stored term or vote once went back. **At run time:** `ImportSnapshot` refuses a snapshot term at or above `proto.MaxTerm - 2^20`, and a `WithImportMembership` list naming more than the importing replica or given to a replica whose log goes past the snapshot (`ErrImportMembershipUnsafe`), and an artifact whose committed wire version this build cannot read (`*ImportWireVersionError`, matching `proto.ErrUnsupportedVersion`): import it with a build that reads that version. `ExportSnapshot` returns `ErrSnapshotNotFound`, not `logdb.ErrNoSnapshot`, when the shard has no recorded snapshot; a snapshot request can return `ErrAborted` for a moment after a membership change, so retry it. `ExecuteOnLeader` returns `*EntryTooLargeError` when the request exceeds the leader's payload limit, not only the caller's; a 1.0.0-rc.2 caller does not know that answer and waits for a later term or the end of its context, so keep `MaxProposalPayloadSize` and `MaxEntrySize` equal on every host. `shamir.NewProtectedShare` and `NewProtectedShareWith` return `enclave.ErrSourceReadOnly`, not `*ProtectedMemoryError`, for a read-only value and leave it unwiped. The Prometheus collector removes a stopped shard's `quicraft_security_*` and per-message series, so an alert on one of them loses its data when the shard stops. A committed entry is bounded on apply by `proto.MaxEntrySize`, not by the local `Config.MaxEntrySize`. A custom LogDB's `SaveState` must refuse a term that goes back or a changed vote in one term, store nothing of that batch, and return an error that has a `RefusedShard() uint64` method or unwraps to one that has it. **Added:** `WithPeerVerifier` (nodes with the hook and nodes without it refuse each other, so a rolling restart cannot turn it on), `EventListener.OnPeerVerificationFailed`, `config.NoLimit`, `Config.SnapshotLogBytes` (half of a set `MaxInMemLogSize` by default; a shard with that limit may keep fewer entries than `CompactionOverhead`), `HostConfig.MaxSendQueueSize`, `ShardInfo.LogMemory`, `LogMemoryMetrics`, the optional store interfaces `logdb.LogMemoryReporter` and `logdb.LogHoldStore`, `WithNextWireWindow` for tests. Go 1.27.5 and go-enclave v0.13.6-alpha. |
+| **Unreleased** | carry over from 1.0.0-rc.2. New WAL record type `0x0f` (log hold); 1.0.0-rc.2 refuses a log that holds one with `ErrUnknownPayloadType`, but no code path of the host writes one yet. | **Before the upgrade:** load a complete CRL for every trusted issuer if you enforce revocation with CRLs. A peer whose issuer has none is refused (`ErrNoCRLForIssuer`); a CRL matches its CA by the exact DER bytes of the issuer name, so a re-encoded name does not match; delta, partitioned and indirect CRLs and CRLs with an unhandled critical extension are refused at load (`*CRLScopeExtensionError`, `*CRLCriticalExtensionError`). These three errors are internal: they show in logs and error text, and code outside the module cannot match them. If you set `MaxInMemLogSize` or `HostConfig.MaxTotalInMemLogSize`, shards now also take snapshots by stored bytes, including shards with `SnapshotEntries` disabled; set `SnapshotLogBytes = config.NoLimit` on a shard that must not. **At start:** a replica whose stored term is below its recorded snapshot's term, as an import on 1.0.0-rc.2 leaves it, whether started there or not, is started at the snapshot's term with its vote cleared, and one WARN names the old and new term; it needs no step before or after the upgrade. Opening the write-ahead log can write and sync one state record per replica, for a replica whose stored term or vote once went back. A replica whose log is compacted past its recorded snapshot, as a repair can leave it, fails `StartShard` with `logdb.ErrLogGapDetected`. **At run time:** `ImportSnapshot` refuses a snapshot term at or above `proto.MaxTerm - 2^20`, and a `WithImportMembership` list naming more than the importing replica or given to a replica whose log goes past the snapshot (`ErrImportMembershipUnsafe`), and an artifact whose committed wire version this build cannot read (`*ImportWireVersionError`, matching `proto.ErrUnsupportedVersion`): import it with a build that reads that version. `ExportSnapshot` returns `ErrSnapshotNotFound`, not `logdb.ErrNoSnapshot`, when the shard has no recorded snapshot; a snapshot request can return `ErrAborted` for a moment after a membership change, so retry it. `ExecuteOnLeader` returns `*EntryTooLargeError` when the request exceeds the leader's payload limit, not only the caller's; a 1.0.0-rc.2 caller does not know that answer and waits for a later term or the end of its context, so keep `MaxProposalPayloadSize` and `MaxEntrySize` equal on every host. `shamir.NewProtectedShare` and `NewProtectedShareWith` return `enclave.ErrSourceReadOnly`, not `*ProtectedMemoryError`, for a read-only value and leave it unwiped. The Prometheus collector removes a stopped shard's `quicraft_security_*` and per-message series, so an alert on one of them loses its data when the shard stops. A committed entry is bounded on apply by `proto.MaxEntrySize`, not by the local `Config.MaxEntrySize`. A custom LogDB's `SaveState` must refuse a term that goes back or a changed vote in one term, store nothing of that batch, and return an error that has a `RefusedShard() uint64` method or unwraps to one that has it. **Added:** `WithPeerVerifier` (nodes with the hook and nodes without it refuse each other, so a rolling restart cannot turn it on), `EventListener.OnPeerVerificationFailed`, `config.NoLimit`, `Config.SnapshotLogBytes` (half of a set `MaxInMemLogSize` by default; a shard with that limit may keep fewer entries than `CompactionOverhead`), `HostConfig.MaxSendQueueSize`, `ShardInfo.LogMemory`, `LogMemoryMetrics`, the optional store interfaces `logdb.LogMemoryReporter` and `logdb.LogHoldStore`, `WithNextWireWindow` for tests. Go 1.27.5 and go-enclave v0.13.6-alpha. |
 | **1.0.0-rc.2** | **wipe** directories of 1.0.0-rc.1 and every earlier build (see [Upgrade path](#upgrade-path)). Directories 1.0.0-rc.2 writes are the first the upgrade guarantee covers. | From here no disk layout changes in place: a layout change bumps that format's version and the next release reads the old one. `BarrierConfig.RequireFIPS` needs an active FIPS 140-3 module and fails with `ErrFIPSUnavailable` when only the `GOFIPS140` environment variable is set. On a running shard, recovery from a snapshot record without a file path fails when the directory at the recorded index is missing, instead of using the newest directory; the error is internal, and `errors.Is` with the public `ErrSnapshotNotFound` does not match it. An unreadable or malformed `host.id` fails `NewHost` with `*HostInitError`. `waldb.Repair` takes the directory lock and fails with `ErrDirLocked` beside a running host. `Barrier.Rotate` is refused with `ErrKnownEpochsExhausted` at its epoch limit. A frame with an unknown flag is refused. Added `RequestState.Wait`. |
 | **1.0.0-rc.1** | **wipe** directories of every earlier build. | Every release from here that changes the wire layout bumps the wire version, and a peer outside the window is refused with `*WireVersionMismatchError`. With revocation enforced in a mode that reads CRLs, a peer whose issuer is not in the trusted bundle is refused (`ErrNoIssuerCertificate`). `QueryRaftLog` returns `ErrBarrierSealed` on a sealed shard. `StartShard` refuses a `Config.DataDir` other than the recorded one; `RemoveData` refuses a replica that is still stopping. `Host.HealthCheck` reports `not-ready` for a shard without a leader and names it in `HealthStatus.NotReadyShards`. Added `WithBoundConfigChangeIndex` and `ReencryptSnapshotFileSized`. go-enclave is v0.12.0-alpha. |
 | **0.24.2-alpha** | carry over from 0.24.0-alpha | build fix only. `v0.24.1-alpha` was tagged but not published. |
@@ -264,11 +264,12 @@ Term and vote regress, so a quorum member upgraded in place can vote twice in
 one term. Do not upgrade such a node in place, and do not replace nodes one at
 a time: the boundary is a wipe, so the whole cluster takes the
 wipe-and-restore route of the [cold upgrade](#upgrade-path). Stop writes and
-take a verified backup of every shard on the old build, stored off the
-cluster; stop every node; start the upgraded build on empty directories; and
-import the backup. A shard founded without member identities has none in its
-artifact, so import it with `WithImportMemberIdentities`, mapping each replica
-ID to the `Host.NodeIdentity()` value its node reports on the upgraded build.
+take a verified application-level backup of every shard on the old build, stored
+off the cluster; stop every node; start the upgraded build on empty directories;
+found each shard again with `Config.MemberIdentities`, mapping each replica ID to
+the `Host.NodeIdentity()` value its node reports on the upgraded build; and
+restore the application-level backup into it. A snapshot artifact exported by
+such a build does not import.
 
 ### Releases before 0.6.0
 
@@ -359,9 +360,13 @@ whose storage is damaged or was written elsewhere.
 |---|---|---|
 | `ErrWALFormatMissing` | segments from a build older than the marker, or a marker deleted while segments were kept | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrWALFormatUnsupportedVersion` | the directory was written by a build with another WAL format | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `ErrWALFormatMalformed` | the `WALFORMAT` marker is damaged | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrUnknownPayloadType` | an encrypted WAL opened with no barrier, or records from an older layout | open with the barrier; otherwise [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrKDFUnsupportedVersion` on unseal | the passphrase-sealed root key carries no KDF version byte in its metadata, or one naming no known KDF; or the binary was built with `-tags fips` and the key was sealed under Argon2id | for an Argon2id key in a `-tags fips` build, unseal once with a non-FIPS build and re-seal with `NewSoftwareStrategyFIPS`; otherwise restore the genuine sealed root key; if it is lost, [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrStrategyMismatch` on unseal | the passphrase-sealed root key's `Strategy` field is empty or names another strategy | configure the strategy that sealed it, or restore the genuine sealed root key; if it is lost, [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `ErrUnsupportedHKDFVersion` | the sealed root key names an HKDF version this build does not use: 1 is retired, 0 was never written | restore the genuine sealed root key; if it is lost, or an older build wrote it, [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
+| `*AlgorithmMismatchError` | the CPU would select another AEAD than the one the data was encrypted with | set `BarrierConfig.Algorithm` to the recorded value |
+| `waldb.ErrTruncatedSnapshotRecord`, `waldb.ErrUnsupportedMembershipVersion` | a WAL snapshot record is damaged, or was written in another membership layout | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrTruncatedBootstrapRecord` | a WAL bootstrap record ends at the address map without the `DataDir` field | [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
 | `ErrDirLocked` | another host or a `waldb.Repair`, in this process or another, holds `host.lock` in `NodeHostDir` or `LOCK` in the WAL directory | stop the other opener; give each host its own directories |
 | `ErrHostIdentityMismatch` | `NodeHostDir/host.identity` records another `DeploymentID` | start with the recorded `DeploymentID`, or, if the directory belongs to another cluster, [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost) |
@@ -371,5 +376,5 @@ whose storage is damaged or was written elsewhere.
 | `*WireVersionMismatchError` in the log | the peer it names runs a release outside this host's wire window | bring that node to a release inside the window |
 | peers refused with `ErrNoCRLForIssuer` | revocation is enforced and no loaded CRL is signed by the peer's issuer | load a complete CRL for every trusted issuer |
 | `ErrSessionPolicyMismatch` (from `StartShard`, or `OnShardFailed` on a joiner) | the replica's session settings disagree with the policy its shard committed | start the replica with the shard's values |
-| `*SnapshotArtifactError` on import | the artifact has no trailer, or was damaged | export it again with a current build |
+| `*SnapshotArtifactError` on import | the artifact has no trailer, was damaged, or was written in an artifact version this build does not read | export it again with a build of 0.24.0-alpha or later that can still open the shard's data; from an older build, restore an application-level backup |
 | every message from a member dropped as `missing_identity` | the data was written by a build that did not require identities, or by a host without a transport | wipe and re-sync from a cluster founded with `Config.MemberIdentities` |

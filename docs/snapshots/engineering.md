@@ -188,11 +188,11 @@ workers, so a large save or recovery cannot stall step, commit or apply.
 | `ErrAborted` | the shard's membership does not match the index being saved yet; a retry takes the snapshot | n/a |
 | `ErrSnapshotInProgress` | a snapshot is already running for this shard | n/a |
 | `*SnapshotFailedError` | the save failed | yes |
-| `*SnapshotTooLargeError` | the state machine's output exceeds `MaxSnapshotSize`, measured after compression and before sealing | yes |
+| `*SnapshotTooLargeError` | the state machine's output exceeds `MaxSnapshotSize`, measured after compression and before sealing; or an import artifact holds more than 4 GiB of data, whatever `MaxSnapshotSize` is | yes |
 | `*SnapshotSendError` / `*SnapshotReceiveError` | the transfer failed | yes |
 | `*SnapshotArtifactError` | an export artifact is malformed or fails verification: bad header, missing or malformed trailer, or a payload that does not match its trailer (which also matches `ErrSnapshotCorrupt`) | yes |
 | `*SnapshotOptionError` (`ErrInvalidSnapshotOption`) | `SnapshotOption.Validate` rejected the request | yes |
-| `*SnapshotDestinationError` | a re-encryption destination already holds `snapshot.dat` (`fs.ErrExist`), cannot be looked up, or the source or destination path is not in clean form (`fs.ErrInvalid`); refused before anything is written | yes |
+| `*SnapshotDestinationError` | the source has a `snapshot.meta` and the re-encryption destination already holds `snapshot.dat` (`fs.ErrExist`), the destination cannot be looked up, or the source or destination path is not in clean form (`fs.ErrInvalid`); refused before anything is written | yes |
 | `*SnapshotCommittedNotDurableError` | see below | partially; read this one |
 | `*ImportSnapshotDirExistsError` | the import destination directory already exists | yes |
 | `*ImportSnapshotOutOfDateError` | the imported snapshot is not newer than the one the replica holds. Exception: when an earlier import recorded the snapshot but failed to advance the log floor, a retry with the same artifact and options completes that import | yes |
@@ -207,9 +207,9 @@ workers, so a large save or recovery cannot stall step, commit or apply.
 ### The one error that is not simply a failure
 
 `*SnapshotCommittedNotDurableError` reports a re-encryption whose destination is
-committed but not yet durable: the rename succeeded, so `dstPath` already holds
-the migrated artifact sealed at `Epoch`, and only the directory fsync that makes
-the rename survive a crash failed.
+committed but not finished: the rename succeeded, so `dstPath` already holds the
+migrated artifact sealed at `Epoch`, but writing its `snapshot.meta`, or the
+directory fsync that makes the rename survive a crash, failed. `Err` says which.
 
 It exists because the `(epoch, fileSize, err)` triple `ReencryptSnapshotFileSized`
 returns cannot carry this case on its own: the usual
@@ -219,7 +219,8 @@ delivers.
 **A caller that gets this error must record `Epoch`**, and the `fileSize`
 returned beside it as the record's `FileSize`. Dropping the epoch lets the next
 DEK purge orphan the artifact's key, and the artifact can then never be opened.
-Treat the migration as unverified until the destination is checked again.
+Do not start a shard from the destination: re-encrypt the source again into a
+new, empty directory and record the values of that call.
 
 Every other failure before the rename removes the temp file and leaves both
 `srcPath` and `dstPath` untouched.
@@ -233,16 +234,20 @@ Per shard, on `config.Config`:
 | `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns this trigger off. |
 | `CompactionOverhead` | 5000 | entries kept below the snapshot when the log is compacted, or fewer when their bytes pass the byte bound (below) |
 | `SnapshotLogBytes` | half `MaxInMemLogSize` | stored log bytes at which a snapshot is asked for, on apply and on every tick. 0 with no shard limit, or `config.NoLimit`, turns it off. |
-| `MaxSnapshotSize` | 4 GiB | measured on the state machine's output after compression and before sealing, not on the framed ciphertext |
+| `MaxSnapshotSize` | 4 GiB | measured on the state machine's output after compression and before sealing, not on the framed ciphertext. An import does not use it: its limit is fixed at 4 GiB |
 | `SnapshotCompressionType` | `config.NoCompression` | `NoCompression` (0) or `Snappy` (1) |
 
 Per host, on `config.TransportConfig`:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `MaxSnapshotReceiveRate` | 256 MiB/s | inbound bandwidth limit |
+| `MaxSnapshotReceiveRate` | 256 MiB/s | inbound bandwidth limit of each transfer |
 | `MaxConcurrentSnapshotReceives` | 4 | concurrent inbound transfers |
-| `MaxSnapshotReceiveMemory` | 1 GiB | total receive buffer pool |
+| `MaxSnapshotReceiveMemory` | 1 GiB | total receive buffer pool. One sending host may use only its share: half, at the default concurrency |
+
+With the defaults, a snapshot over about 512 MiB is therefore refused. The
+per-peer limits are in
+[the transport engineering doc](../quic-transport/engineering.md#snapshot-receive).
 
 **Snapshots by stored log bytes.** One rule decides when a byte-triggered save
 may be asked, by the shard's trigger or by the host's (half of
@@ -267,9 +272,10 @@ index a durable snapshot covers. An explicit `OverrideCompactionOverhead` is
 used as given, without the byte bound.
 
 With compression and encryption both on, the order is compress, then encrypt.
-The compression an artifact was written with is recorded with it and travels on
-the wire as `proto.Snapshot.Compression`; recovery always uses the recorded
-value, never the current configuration.
+The compression an artifact was written with is recorded with it. A transfer does
+not carry it: the receiver works it out from the first bytes of the data and
+records it. Recovery always uses the recorded value, never the current
+configuration.
 
 ## 5. Persistence
 
@@ -321,18 +327,21 @@ Run with `go test ./pkg/ ./pkg/internal/engine/` (both are part of `make test`).
 
 | File (in `pkg/` unless noted) | Pins |
 |---|---|
-| `snapshot_durability_test.go` | the temp, fsync, rename, fsync-directory sequence |
-| `snapshot_crashfs_test.go`, `snapshot_fsfailure_test.go` | crash and I/O failure at each step of that sequence |
-| `snapshot_integrity_test.go` | `DataLen`/`DataHash` verification, and refusal of missing or unusable metadata |
+| `snapshot_durability_test.go` | the temp, fsync, rename, fsync-directory sequence, with crashes and I/O failures injected: receive, import and re-encryption |
+| `snapshot_crashfs_test.go` | the crash-simulating filesystem the other tests use |
+| `snapshot_fsfailure_test.go` | I/O failures of the decrypt scratch and of opening the file an export reads |
+| `snapshot_integrity_test.go` | the recorded file size, repeated delivery, empty files, and export and import across compression settings |
+| `internal/engine/snapshot_integrity_test.go` | `DataLen`/`DataHash` verification, and refusal of missing or unusable metadata |
 | `internal/engine/snapshot_stamp_export_test.go` | a hash failure fails the save before publish, record or compaction; export metadata is required and verifiable |
 | `snapshot_frames_test.go` | the length-prefixed frame layout |
 | `snapshot_artifact_trailer_test.go` | the export trailer: round trip, and refusal of truncated, damaged (payload or header), trailerless and failed-export artifacts with nothing adopted |
-| `snapshot_decrypt_sweep_test.go` | decryption across epoch combinations |
+| `snapshot_decrypt_sweep_test.go` | decrypt scratch files left by a crash are swept at start |
 | `snapshot_pin_balance_test.go` | every in-flight pin is released on every path, error paths included |
 | `snapshot_reencrypt_test.go`, `snapshot_reencrypt_commit_test.go` | migration, including the committed-not-durable case |
-| `snapshot_recv_staging_test.go` | bounded receive and staging |
+| `snapshot_recv_staging_test.go` | staging and publishing a received snapshot |
+| `internal/transport/snapshot_recv_test.go` | the bounds on a receive: chunk checks, memory budget, truncated transfers |
 | `snapshot_sender_test.go` | chunked send |
-| `snapshot_option_test.go` | `SnapshotOption.Validate` |
+| `snapshot_option_validate_test.go` | `SnapshotOption.Validate` |
 | `host_import_*_test.go` | import: artifact, compaction, layout, lock lifetime, member list, membership, non-destructive, ordering, retry, staging sweep, start exclusion, term, typed errors |
 | `host_snapshot_catchup_wedge_test.go`, `host_snapshot_gc_test.go` | the catch-up wedge and snapshot GC |
 | `host_snapshot_failure_events_test.go`, `host_snapshot_noop_save_events_test.go` | a failed save does not fail the shard; a pre-restore recovery failure is rejected, not latched; a `SaveSnapshot` panic reaches the requester as a failed save; a no-op save fires no event |
@@ -341,9 +350,10 @@ Run with `go test ./pkg/ ./pkg/internal/engine/` (both are part of `make test`).
 
 Fault-injection seams: the host's snapshot filesystem is an interface, so the
 crash-simulating filesystem (`snapshot_crashfs_test.go`) and the failing
-filesystems in `snapshot_fsfailure_test.go` reach every save, receive, import
-and recovery path, including the decrypt scratch. The `test/errfs` and
-`test/netfault` suites do not exercise snapshots.
+filesystems in `snapshot_fsfailure_test.go` reach the host's own snapshot I/O:
+receive, import, re-encryption and the decrypt scratch. The engine's save path
+uses the real filesystem. The `test/errfs` and `test/netfault` suites do not
+exercise snapshots.
 
 **Never delete `snapshot_pin_balance_test.go`.** A leaked pin has no symptom
 until a DEK purge silently does nothing, and by then the cause is weeks old.
@@ -426,19 +436,25 @@ the snapshot pool's runtime recovery only: `StartShard` restores on its own path
 and still returns integrity failures as `*HostInitError` (`ErrSnapshotCorrupt`).
 A save that returns an error fires no event, because the
 shard keeps running: it is logged at WARN and returned to the `RequestSnapshot`
-caller as a `*SnapshotFailedError`; for automatic saves, alert on the log line
-or on `OnSnapshotCreated` going quiet. `OnSnapshotRejected` covers the other
+caller as a `*SnapshotFailedError`, or as the more specific error in
+[section 3](#3-error-semantics); for automatic saves, alert on the log line
+or on `OnSnapshotCreated` going quiet. A save taken off the queue while its shard
+is paused fires no event either: a requested one returns `ErrShardPaused`, an
+automatic one is requested again on resume. `OnSnapshotRejected` covers the other
 save outcomes: a request the pool refuses (one already in flight, or a full queue; the
 requester sees `ErrSnapshotInProgress` or `ErrBusy`, and `SnapshotInfo.Err` the
 engine's internal duplicate or pool-busy error), an accepted
-request abandoned when the pool stops (`ErrStopped`), and a save whose
+request abandoned when the pool stops (the engine's internal stop error, which
+`quicraft.ErrStopped` does not match), and a save whose
 `SaveSnapshot` panicked (`*SnapshotSavePanicError`; the shard keeps running).
-It carries the cause in `SnapshotInfo.Err`, is delivered on the listener
-dispatcher whatever produced it (the pool or the snapshot receiver), so a
-listener may call `StopShard` from it, and also reports an inbound transfer the
+It carries the cause in `SnapshotInfo.Err` when there is one; `Err` is nil for an
+incomplete transfer and for a shutdown or policy refusal. It is delivered on the
+listener dispatcher whatever produced it (the pool or the snapshot receiver), so
+a listener may call `StopShard` from it, and also reports an inbound transfer the
 receiver rejected.
 
 **Logging** uses `log/slog`. Failed saves and recoveries, verification failures,
 receive verdicts (declined, abandoned, kept) and epoch purges are logged with
-the shard, replica and index. No snapshot contents, key material or nonce appears
+the shard and replica; the index, directory or purge floor is included where the
+message has it. No snapshot contents, key material or nonce appears
 in any log line.

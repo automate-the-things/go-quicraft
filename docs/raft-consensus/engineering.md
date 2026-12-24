@@ -53,9 +53,9 @@ The five Raft safety properties and where each is enforced:
    set in `tallyVotes`/`countVotes`.
 2. **Leader Append-Only**. `raftLog.append` asserts
    `entries[0].Index > committed`; a leader never truncates its own log.
-3. **Log Matching**. `raftLog.tryAppend` verifies
-   `matchTerm(prevLogIndex, prevLogTerm)` before any mutation and rejects
-   non-contiguous batches.
+3. **Log Matching**. `raftLog.appendAt` (`tryAppend` is its wrapper) verifies
+   that the term at `prevLogIndex` equals `prevLogTerm` before any mutation and
+   rejects non-contiguous batches.
 4. **Leader Completeness**. The up-to-date check plus the unified quorum
    (Section 6): every election-winning coalition intersects every commit
    quorum in a replica holding the entry.
@@ -294,9 +294,13 @@ only, while:
   reached the commit index because a committed batch is still in flight;
 - the uncommitted tail cannot be read for the proof below.
 
-One case does not clear. A committed configuration entry that does not decode
-is `ErrCorruptConfigEntry`; it latches, and `GetUpdate` and `Commit` return it,
-so the shard fails rather than run on a membership it cannot know.
+Three faults do not clear: a committed or proven configuration entry that does
+not decode (`ErrCorruptConfigEntry`), a wire-version switch outside this
+build's window (`proto.ErrUnsupportedVersion`), and a configuration with more
+voting members than the ReadIndex `ackBits` word holds
+(`ErrTooManyVotingMembers`). The first one found latches, and `GetUpdate` and
+`Commit` return it, so the shard fails rather than run on a membership it
+cannot know or track.
 
 **Proven configuration changes.** A leader has at most one configuration change
 in flight, so when the uncommitted tail holds two or more, every one but the
@@ -581,8 +585,9 @@ Follower processing of AppendEntries:
    (`proto.ErrLogIndexOutOfRange`), or when any entry's term is 0 or above
    `msg.Term` (`proto.ErrTermOutOfRange`): no leader can have written such an
    entry, and persisting one would poison `lastTerm` across restarts.
-4. Call `appendAfter`, which runs
-   `log.tryAppend(msg.LogIndex, msg.LogTerm, msg.Entries)`. One case differs:
+4. Look up the term at `msg.LogIndex` once and call `appendAfter`, which runs
+   `log.appendAt`: the checks of `tryAppend` (below) on that one result. One
+   case differs:
    when `msg.LogIndex == committed` and the lookup of that entry's term fails
    with `ErrTermUnreadable`, the append goes ahead without the term lookup,
    because a committed entry matches in every later leader's log. It is refused
@@ -602,8 +607,9 @@ The follower builds one of two hint shapes:
   `Hint = lastIndex`, `LogTerm = 0`.
 - term mismatch at `msg.LogIndex`: `LogTerm = conflictTerm` and
   `Hint = firstIndexOfTerm(conflictTerm)`, so the leader can skip the entire
-  conflicting term in one round-trip. If the term at `msg.LogIndex` cannot be
-  read, it falls back to `Hint = msg.LogIndex`, `LogTerm = 0`.
+  conflicting term in one round-trip. If the entry at `msg.LogIndex` is
+  compacted, it falls back to `Hint = msg.LogIndex`, `LogTerm = 0`; any other
+  failed term lookup gets no response (step 4 above).
 
 `raft.declineRemote` consumes it on the leader:
 
@@ -665,7 +671,9 @@ index (Paper 5.1 guarantees committed entries match across all servers). This
 prevents falsely identifying committed entries as conflicts when the same batch
 drain advances the committed index partway through processing multiple
 `Replicate` messages. A compacted index is skipped for the same reason; only
-`logdb.ErrUnavailable` (past the end of the log) is reported as the append point.
+an index past the end of the log (above `lastIndex`) is reported as the append
+point. A term inside the log that cannot be read is returned as an error:
+nothing is truncated, and `handleAppend` drops the message without a response.
 
 ### Replication chunking
 
@@ -1044,9 +1052,10 @@ Processes `InstallSnapshot` on a follower (Paper Figure 13).
    proposals are bounded by the propose-time validators, bootstrap and import
    by the Host's `MaxVotingMembers` checks, and a snapshot's membership by
    nothing between the wire and `rebuildRemotesFromMembership` (proto decodes
-   up to `MaxMembershipEntries`). Accepting one would install the whole map
-   and return success, and the damage would surface later as
-   `rebuildReplicaToBit` failing the next time this replica won an election. It is a REJECTION rather
+   up to `MaxMembershipEntries`). Accepting one would restore the log to
+   a configuration this replica cannot track: `Peer.Handle` would then fail in
+   `syncRaftRemotes` with `ErrTooManyVotingMembers`, which latches and fails
+   the shard. It is a REJECTION rather
    than a clamp because dropping members to make the configuration fit computes
    quorum over a set no committed entry put there, which is a split-brain, not
    a degradation.
@@ -1061,9 +1070,11 @@ Processes `InstallSnapshot` on a follower (Paper Figure 13).
    any authenticated shard member could hold a healthy follower's election
    timer at zero indefinitely, and install itself as that follower's
    `leaderID`, simply by retransmitting one long-obsolete snapshot. Suppressing
-   an election is not a lesser power than winning one. The term dimension is
-   covered upstream: `step` drops a lower-term `InstallSnapshot` and, for a
-   higher term, calls `becomeFollower(msg.Term, msg.From)`.
+   an election is not a lesser power than winning one. The term is not
+   checked here or in `step`: both places that build an `InstallSnapshot` leave
+   the message term at 0, so the lower-term and higher-term branches of `step`
+   do not run for it. What bounds a stale install is its index: step 5 rejects
+   one at or below the committed index.
 4. Reset `electionTick`. Record `leaderID = msg.From` only when the message
    carries a term. The installs the host injects after receiving a snapshot
    carry none (message term 0) and are no evidence of who leads the current
@@ -1106,6 +1117,11 @@ Processes `InstallSnapshot` on a follower (Paper Figure 13).
    `committed = processed = ss.Index`, and clears the pending config-change
    bound; then `rebuildRemotesFromMembership(ss.Membership)`.
 9. Respond with `ReplicateResp` carrying the snapshot index.
+
+On both accepting branches (steps 7 and 8) `Peer.Handle` then adopts the
+snapshot's membership as the configuration at `ss.Index` (`rebaseConfigFold`),
+brings the remotes into line with it (`syncRaftRemotes`) and clears `joining`.
+Configuration changes retained above `ss.Index` are folded when they commit.
 
 `handleSnapshot` is idempotent for an already-applied snapshot: step 5 rejects
 it and answers with the committed index.
@@ -1320,9 +1336,11 @@ otherwise still be answered.
 responses, so concurrent batches are tracked independently.
 
 **Context reservation**: `readIndexCtx` is pre-incremented before use, so the
-first ReadIndex ctx is 1 (and wraps to 1, never 0). Context 0 is reserved for
-regular heartbeats (`broadcastHeartbeat` passes ctx=0), which prevents regular
-heartbeat responses from falsely satisfying a ReadIndex quorum check.
+first ReadIndex ctx is 1 (and wraps to 1, never 0). Context 0 means
+that no ReadIndex is pending: `broadcastHeartbeat` passes ctx=0 only while
+`pendingReadIndex` is empty, so the response to such a heartbeat never counts
+for a read. While reads are pending it passes the latest `readIndexCtx`, so
+each regular heartbeat also repeats their confirmation round.
 
 **Unissued context refusal**: `handleHeartbeatResp` refuses a response whose
 `Hint` exceeds `r.readIndexCtx` (`ErrReadIndexContextNotIssued`). The `<=`
@@ -1681,18 +1699,30 @@ configured at shard startup (`Config.MaxInMemLogSize`; nil when that is zero or
 `config.NoLimit`). A
 separate cross-shard `RateLimiter` is shared by every shard on the host.
 
+`tickLimiter()` (`rl.Tick()` and `rateLimited()`) runs on every tick in every
+role, quiesced or not, so a report expires and the limited state follows the
+held bytes.
+
 ### Leader side
 
-- `rl.Tick()` and `rateLimited()` run every non-quiesced leader tick.
 - `handleLeaderRateLimit` records follower in-memory sizes reported via
   `RateLimit` messages (`msg.Hint` carries the size).
 - `rateLimited()` reports whether the threshold is exceeded.
+- `admitForwardedEntries` checks a proposal forwarded by a follower against this
+  leader's shard and host limits. When either is reached it admits only
+  membership changes, refuses the other entries, and sends the follower a
+  `RateLimit` message with the largest possible size.
 
 ### Follower side
 
 - `tickRateLimit()` runs every non-quiesced follower tick and sends the local
   in-memory log size to the leader every `electionTimeout` ticks via a
   `RateLimit` message.
+- `handleFollowerRateLimit` records the leader's refusal of a forwarded proposal
+  when the message comes from the current leader and the shard has a limit. The
+  follower then refuses its own proposals until the report expires, two report
+  intervals after the last refusal. Without a shard limit nothing is recorded,
+  and the refused caller learns at its deadline.
 
 ### InMemory tracking
 
@@ -1709,8 +1739,10 @@ truncated after apply).
 Admission is asymmetric by design: `Host.proposeEntry` refuses with
 `ErrSystemBusy` when the global limiter is engaged and with a `*BusyError` when
 the shard's own limiter is, while `Host.ReadIndex` performs no rate-limit check
-at all, so reads are not blocked during write backpressure. The only
-backpressure a read sees is a full `readIndexQ`.
+at all, so reads are not blocked during write backpressure. A read
+sees backpressure only from a full `readIndexQ` or from raft's own caps on
+pending and resolved reads (`ErrReadIndexOverloaded`); both reach the caller as
+`ErrSystemBusy`.
 
 ## 13. Peer API and concurrency model
 
@@ -1747,9 +1779,9 @@ the `leaderSeq` seqlock by `syncLeaderID()`, plus `joining`, `foldRequested`
 
 ### Core methods
 
-**Tick()**: retries a requested configuration fold, replays a deferred
-`TimeoutNow`, advances the logical clock via `r.tickFunc(r)`, then syncs
-`leaderID`/`term`.
+**Tick()**: ends a vote hold-down whose window has passed, retries a requested
+configuration fold, replays a deferred `TimeoutNow`, advances the logical clock
+via `r.tickFunc(r)`, then syncs `leaderID`/`term`.
 
 **Handle(msg)**: routes an inbound message to `r.step(msg)`. It refuses any
 `TimeoutNow` delivered through this path while `joining` is set, before
@@ -1804,15 +1836,16 @@ outbound buffer after the engine failed to establish the durability they were
 waiting on. Dropping them is not equivalent: a lost `RequestVoteResp` stalls an
 election until the next timeout.
 
-**Commit(update)**: acknowledges engine persistence, in this order:
+**Commit(update)**: acknowledges engine persistence, in this order. A
+configuration fault stored earlier is returned at once.
 
-1. `logReader.ApplySnapshot` and `logReader.Append`. These are the only
-   fallible steps, and they run FIRST so an error leaves the batch fully
+1. `logReader.ApplySnapshot` and `logReader.Append`. These run FIRST so an
+   error leaves the batch fully
    re-deliverable (the processed marker has not moved). `Append` also updates
    the term cache, without which the leader's `sendAppend` cannot resolve
    `term(prevLogIndex)` for slow followers after inmem truncation.
-2. `log.appliedTo(lastProcessed)`, advancing the processed marker. Everything
-   from here on is infallible.
+2. `log.appliedTo(lastProcessed)`, advancing the processed marker. From here
+   on the only possible error is a configuration fault, which fails the shard.
 3. `processConfigChanges(update.CommittedEntries)`: the point where membership
    takes effect. A fatal decode error is returned here, past `appliedTo`, which
    is correct: retrying would decode the same bytes.
@@ -2354,7 +2387,7 @@ Host.Propose()  Host.ReadIndex()  transport
 
 ### Engine lifecycle
 
-**Initialization**: `NumWorkers` (workers per tier: step/commit/apply, 0 means `runtime.NumCPU()`), `MaxApplyWorkers` (apply semaphore), `CommitCBufferSize` (commit channel, default 64) and a derived apply channel buffer of `max(CommitCBufferSize*4, 256)`, `RTTMillisecond` (tick interval). The snapshot pool gets `max(NumWorkers/2, 2)` workers. Tick interval derived from RTTMillisecond maps Raft election/heartbeat timeouts to real network latency.
+**Initialization**: `NumWorkers` (workers per tier: step/commit/apply, 0 means `runtime.NumCPU()`), `MaxApplyWorkers` (apply semaphore of each apply worker), `CommitCBufferSize` (commit channel, default 64) and a derived apply channel buffer of `max(CommitCBufferSize*4, 256)`, `RTTMillisecond` (tick interval). The snapshot pool gets `max(NumWorkers/2, 2)` workers. Tick interval derived from RTTMillisecond maps Raft election/heartbeat timeouts to real network latency.
 
 **Memory mode**: when the LogDB is nil, step workers set `memoryMode` and inline `Peer.Commit`, forwarding straight to `applyC`. The commit worker goroutine is bypassed and the pipeline is two hops instead of three.
 
@@ -2374,7 +2407,7 @@ The dispatcher is stopped LAST, once every tier that can produce a notification 
 
 The commit worker's hand-off to apply is not cancelled by `commitStopC`: a persisted entry must be applied. It waits for room in `applyC` and gives up only once the apply workers have been told to stop, which ordered shutdown does after every commit worker has exited.
 
-**Node management**: `LoadNode` adds to `allNodes`, tells the commit and apply workers of the reload, and adds the node to the step worker at partition `shardID % NumWorkers`. `UnloadNode` reverses it: it stops the node, waits for its snapshot write leases, removes it from the step worker, then sends an unload request on the commit and apply workers' `membershipC` channels and waits for each to take effect. `DeliverMessage` (transport boundary) looks up the node in the `allNodes` `sync.Map` and calls `node.Deliver(msg)`, which stamps the message `OriginRemote`.
+**Node management**: `LoadNode` tells the commit and apply workers of the reload, adds the node to the step worker at partition `shardID % NumWorkers`, and adds it to `allNodes` last. `UnloadNode` reverses it: it stops the node, waits for its snapshot write leases, removes it from the step worker, then sends an unload request on the commit and apply workers' `membershipC` channels and waits for each to take effect. `DeliverMessage` (transport boundary) looks up the node in the `allNodes` `sync.Map` and calls `node.Deliver(msg)`, which stamps the message `OriginRemote`.
 
 
 ### Step worker
@@ -2383,7 +2416,7 @@ The commit worker's hand-off to apply is not cancelled by `commitStopC`: a persi
 
 Drains proposals from the MPSC `EntryQueue` and ReadIndex requests from the dedicated `readIndexQ`. For each input, calls `Peer.Handle()` to process the Raft state change. It holds `raftMu` for that only while `commitPending` is set; otherwise the step worker owns the Peer alone. Also drives Raft logical clocks via `Tick()` at intervals derived from `RTTMillisecond`. Produces `Update` (entries to persist, messages to send, committed entries) forwarded to commit worker.
 
-**Main loop**: Woken by WorkSignal (message arrival, apply completion) or ticker. For each ready shard `processReady` drains the proposals, updates the global rate limiter, drains the read requests, redelivers deferred snapshots, steps the inbox, calls `Peer.FlushReadIndex`, and re-drives a rejected snapshot recovery. While the shard is recovering, proposals and reads stay queued. If `Peer.HasUpdate` then reports work, it takes the `Update` and sends it to the commit worker via `commitC` (blocking with `stopC` escape). When `commitC` is already full (`applyC` in memory mode), it extracts nothing and sends only the free-order messages.
+**Main loop**: Woken by WorkSignal (message arrival, apply completion) or ticker. For each ready shard `processReady` drains the proposals, updates the global rate limiter, drains the read requests, redelivers deferred snapshots, steps the inbox, calls `Peer.FlushReadIndex`, and re-drives a rejected snapshot recovery. While the shard is recovering, local proposals and reads stay queued; a proposal forwarded by another replica is dropped, and its caller learns at the deadline. If `Peer.HasUpdate` then reports work, it takes the `Update` and sends it to the commit worker via `commitC` (blocking with `stopC` escape). When `commitC` is already full (`applyC` in memory mode), it extracts nothing and sends only the free-order messages.
 
 **ReadIndex batching**: ReadIndex requests accumulated in dedicated MPSC queue, drained as a batch with single key used as batchKey for coalescing. The other callers' keys are registered as aliases of the batch key through `OnReadIndexBatched`, before `Peer.Handle`; all of them complete when `OnReadyToRead` reports the batch key.
 
@@ -2436,13 +2469,13 @@ Receives `Update` from step worker, persists entries to LogDB (sharded WAL with 
 
 **Piggyback commit**: On a multi-node proposal, entries are persisted in cycle 1 and the commit index advances during the `commitPending` window via `processCommitPendingInbox`. Rather than making those entries wait for a second full pipeline traversal, `Peer.GetPiggybackUpdate(lastApplied)` extracts the newly committable entries, the commit worker persists the new commit index, and the entries go to apply in the same cycle. It is deliberately narrower than `GetUpdate`: it writes no `EntriesToSave` (the entries it applies are clamped to the durable marker), leaves `readStates` and pending snapshots alone, releases only the messages the durability rules permit, and does not advance `prevState`: the engine does that through `NotePiggybackPersisted` once the hard state is on disk, so a failed persist re-emits it. A piggyback persist that still fails after its retries does not fail the shard: its ordered messages are put back and the next cycle tries again.
 
-**CommitNotify**: When `HostConfig.NotifyCommit` is enabled, the commit worker fires `Callback.OnCommitted(shardID, entries)` after `SaveState` succeeds and before the apply forward, once per update that carries entries, so the callback is scoped to one shard. This lets a caller learn an entry is WAL-durable before it is applied.
+**CommitNotify**: When `HostConfig.NotifyCommit` is enabled, the commit worker fires `Callback.OnCommitted(shardID, entries)` after `SaveState` succeeds and before the apply forward, once per update that saves entries, and once more for the entries a piggyback commit releases, so the same entry can be reported twice. Each call is scoped to one shard. This lets a caller learn an entry is WAL-durable before it is applied. The event means durable on this replica, not committed by a quorum.
 
-**SaveState retry**: 5 attempts with 4 inter-attempt waits — 10ms, 50ms, 200ms, 500ms, for ~760ms of pre-failure grace. The final attempt is not followed by a wait, which is why the schedule has one fewer element than there are attempts. Both terminal outcomes — retry exhaustion AND shutdown cancellation (`stopC` fired during a retry backoff) — funnel through the shared `failBatchSaveState` helper. For every node in the batch it marks `failed = true`, clears `commitPending`, reports a `SaveStateError` via `handleError`, and fails the batch's pending proposals via `OnProposalFailed`, so callers see an immediate error rather than blocking until their context deadline. The batch's entries were extracted but never persisted, so the node is left permanently failed (recover by reloading the shard) to avoid acknowledging unpersisted entries.
+**SaveState retry**: 5 attempts with 4 inter-attempt waits — 10ms, 50ms, 200ms, 500ms, for ~760ms of pre-failure grace. The final attempt is not followed by a wait, which is why the schedule has one fewer element than there are attempts. Both terminal outcomes — retry exhaustion AND shutdown cancellation (`stopC` fired during a retry backoff) — funnel through the shared `failBatchSaveState` helper. For every node in the batch it marks `failed = true`, fails the batch's pending proposals via `OnProposalFailed`, reports a `SaveStateError` via `handleError`, and then clears `commitPending`, so callers see an immediate error rather than blocking until their context deadline. The batch's entries were extracted but never persisted, so the node is left permanently failed (recover by reloading the shard) to avoid acknowledging unpersisted entries.
 
 Two refusals are not retried. A store that refuses because the encryption barrier is **sealed** fails nothing: the commit worker holds the shard's update with its ordered messages (`holdSealed`) and saves it after the unseal; the shard makes no progress until then. A store that refuses **one shard's** update out of a batch fails that shard only: each remaining update is saved on its own.
 
-**Peer.Commit()**: Advances internal Peer state (log truncation, stable storage markers). Populates the `LogReader`'s term cache (`termBuf`, a `termRingBuffer`: O(log n) binary search term lookups, zero GC pressure) for efficient term resolution on restart.
+**Peer.Commit()**: Advances internal Peer state (log truncation, stable storage markers). Populates the `LogReader`'s term cache (`termBuf`, a `termRingBuffer`: O(log n) binary search term lookups, zero GC pressure) so the leader can still resolve the term of an entry already truncated from the in-memory log. The cache is empty after a restart; those lookups read the log store.
 
 **Forward to apply**: After a successful persist, sends the `applyItem` to the apply worker with a blocking send that `commitStopC` does not cancel, because dropping a persisted entry leaves committed-but-unapplied state. While it waits it still serves its own `membershipC`, so an unload cannot deadlock against a full `applyC`. It gives up, logging at WARN, only when the apply workers have been told to stop; ordered shutdown never does that before the commit workers have exited.
 
@@ -2451,15 +2484,15 @@ Two refusals are not retried. A store that refuses because the encryption barrie
 
 **Source**: `apply.go`
 
-Per-shard goroutines gated by semaphore (MaxApplyWorkers limit). Fan-out dispatcher reads from `applyC` and routes each item to per-shard goroutine via `shardChans[shardID]`. Each shard applies committed entries sequentially to RSM adapter.
+Per-shard goroutines gated by the apply worker's own semaphore (`MaxApplyWorkers` slots per worker, so `NumWorkers * MaxApplyWorkers` on the host). Fan-out dispatcher reads from `applyC` and routes each item to per-shard goroutine via `shardChans[shardID]`. Each shard applies committed entries sequentially to RSM adapter.
 
 **RSM adapter routing**: Session register/unregister entries routed to `session.Manager`, normal entries forwarded to state machine. Register/unregister proposed through Raft (not local-only stub). Routing is by the `proto.Entry.SeriesID` sentinels `proto.SessionSeriesIDForRegister` (`math.MaxUint64 - 1`) and `proto.SessionSeriesIDForUnregister` (`math.MaxUint64`).
 
 **Entry decompression**: Before each `SM.Apply()` call, decompresses entries that were compressed on the propose path (Snappy). An entry whose decoded size exceeds `proto.MaxEntrySize` is refused, which stops a decompression bomb. A batch is applied in parts so that the decoded entries of one `SM.Apply()` call stay within 64 MiB.
 
-**Semaphore per-call (not per-goroutine)**: Acquired for each `SM.Apply()` call, released after. Idle shard goroutines do not hold slots, preventing deadlock when shards > MaxApplyWorkers.
+**Semaphore per-call (not per-goroutine)**: Acquired for each `SM.Apply()` call, released after. Idle shard goroutines do not hold slots, preventing deadlock when a worker owns more shards than `MaxApplyWorkers`.
 
-**Fail-fast on apply error**: Any `SM.Apply()` or decompression error is terminal. The shared `failApply` helper fails the batch's pending proposals via `OnProposalFailed`, sets `node.failed = true` immediately (on the FIRST error: no retry counting), and reports an `ApplyError` via `handleError`. `lastApplied` is deliberately NOT advanced over an entry that was not applied: skipping entries while advancing the watermark would silently diverge this state machine from its peers, violating Raft's state-machine safety property. When the error names a prefix of the batch that the state machine did apply, that prefix is completed normally and `lastApplied` moves to its end; the rest fail. The step worker then skips the shard (`IsFailed()` check) until operator intervention (reload or snapshot recovery). This mirrors the SM-panic recovery path, which already took the shard offline on the first panic.
+**Fail-fast on apply error**: Any `SM.Apply()` or decompression error is terminal. The shared `failApply` helper fails the batch's pending proposals via `OnProposalFailed`, sets `node.failed = true` immediately (on the FIRST error: no retry counting), and reports an `ApplyError` via `handleError`. `lastApplied` is deliberately NOT advanced over an entry that was not applied: skipping entries while advancing the watermark would silently diverge this state machine from its peers, violating Raft's state-machine safety property. When the error names a prefix of the batch that the state machine did apply, that prefix is completed normally and `lastApplied` moves to its end; the rest fail. The step worker then skips the shard (`IsFailed()` check) until the shard is reloaded: nothing clears `failed` on a loaded node, so a snapshot recovery does not bring it back. This mirrors the SM-panic recovery path, which already took the shard offline on the first panic.
 
 **Post-apply flow**:
 1. Callback delivers results to Host layer for completing pending proposals
@@ -2495,7 +2528,7 @@ The queues drain in batches via `Swap` and reuse their slices, so steady state i
 
 **Message origin**: `Deliver` stamps `proto.OriginRemote`, `DeliverLocal` stamps `OriginLocal`. `OriginRemote` is the zero value, so a message decoded from the wire or recycled through the pool is untrusted by construction. Local-origin messages carry no term and are exempt from the term gate in `raft.step`, so the exemption must not be reachable from the network: which is why the marshaller never reads or writes the field.
 
-**Failed shard gate**: On any SM.Apply or decompression error (and on SM panic), the apply worker sets `failed = true` immediately: there is no retry counting and no retry budget to configure. The step worker checks `IsFailed()` in both `tick()` and `processReady()` and skips the node entirely, removing it from the pipeline until operator intervention (reload or snapshot recovery).
+**Failed shard gate**: On any SM.Apply or decompression error (and on SM panic), the apply worker sets `failed = true` immediately: there is no retry counting and no retry budget to configure. The step worker checks `IsFailed()` in both `tick()` and `processReady()` and skips the node entirely, removing it from the pipeline until the shard is reloaded.
 
 **Snapshot adoption gate**: A received `InstallSnapshot` moves the raft log's committed AND processed markers to the snapshot index the instant the step worker steps it, but the state machine adopts that index only when the snapshot pool finishes `RecoverFromSnapshot` and seeds `lastApplied`. Between the two, raft offers committed entries from `snapshotIndex+1` over a `lastApplied` that is still behind — a batch the apply worker refuses as `ErrApplyGap`, taking a replica that had just finished joining permanently out of apply. The `recovering` flag does not cover that window: the pool raises it from its own goroutine and cannot do so until it has observed the install. So both extraction sites — `processReady`'s `GetUpdate` and the commit worker's piggyback — additionally check `snapshotAdoptionPending()` (raft `processed` > `lastApplied`) on the Peer's owning goroutine. Withholding cannot wedge the log: extraction is the only thing that advances `processed`, so the entries are re-offered once the marker is seeded.
 
@@ -2640,7 +2673,6 @@ STEP WORKER (shardID % NumWorkers):
   • OnReadyToRead         → inline (if reads confirmed)
   • sendMessages() [FREE-ORDER ONLY: send BEFORE persist]
     - Replicate/Heartbeat/PreVote → sender.Send()
-    - InstallSnapshot → sender.SendSnapshot() (chunked streaming)
     - Ordered msgs held on commitItem.orderedMsgs
   • ReadOnly? → skip commit/apply entirely
   • commitPending.Store(true)
@@ -2650,7 +2682,8 @@ COMMIT WORKER (same partition):
   • Batch drain (non-blocking collect accumulated items)
   • protoUpdatesToLogDBReuse() → Convert batch
   • logdb.SaveState(batch) [5 attempts; waits 10ms, 50ms, 200ms, 500ms]
-  • Send ORDERED msgs — only now is the state they promise durable
+  • Send ORDERED msgs, InstallSnapshot via sender.SendSnapshot() among them:
+    only now is the state they promise durable
   • OnCommitted (if NotifyCommit)
   • For each update:
     - peer.Commit() → Advance peer state, populate termRingBuffer
@@ -2662,7 +2695,7 @@ APPLY DISPATCHER (same partition):
    ↓
 PER-SHARD GOROUTINE:
   • DecompressEntries() (if Snappy compressed)
-  • sem ← (acquire, blocks if MaxApplyWorkers reached)
+  • sem ← (acquire, blocks if this worker's MaxApplyWorkers slots are taken)
   • sm.Apply(entries, results) → State machine update
   • ← sem (release)
   • OnApplied callback (deliver results, complete proposals)
@@ -2677,7 +2710,7 @@ Step worker re-processes shard (inner loop)
 **Error paths**: every one goes through `failShard`, which trips the latch first, then fails the caller's own batch of proposals with its specific error (OnProposalFailed), then, once per shard, reports (handleError, OnShardFailed, with which the host fails every other pending proposal with `ErrShardFailed` wrapped as maybe-applied, and every pending read with the bare sentinel). Once a path wins the latch its reports are made from a deferred call, each isolated from the other, so a panic in the batch or in one report cannot suppress them; the panic is re-raised afterwards for the worker's recovery. Latch first, because failing a proposal wakes its caller, and a retry admitted before the latch would wait on a shard that never answers. The latch also closes the node's proposal queue (as `Node.Stop` does), so nothing still queued is handed to raft afterwards and a queued proposal's fate is final when the host drains it: taken from the queue means handed off (maybe-applied), never taken means definite. Each report is its own deferred call, so a `runtime.Goexit` in one, which `recover` cannot see, still lets the other run. Every long-lived goroutine that runs user code or callbacks — the apply, commit and step worker loops, each per-shard apply goroutine, the snapshot pool workers, the listener dispatcher, and the host's key-rotation loop, as well as the transport's accept loop, connection cleanup and send-queue workers — runs under `supervise.Supervise` (`pkg/internal/supervise`, the standard-library-only package the engine, transport and host share), which restarts it on a fresh goroutine, after the panic-restart delay and with the same wait-group accounting, when a `runtime.Goexit` ends it. Each one's own recovery treats a run that neither returned nor panicked as such an exit (`supervise.ClassifyExit`, value `supervise.ErrGoexit`) and settles it as a panic: a per-shard apply fails the shard, and a snapshot recovery fails the shard too, since whether its restore began is unknown. The host's pending sweep runs no user code and is not supervised.
 - SaveState exhausts retries OR shutdown cancels mid-backoff: `failBatchSaveState` fails the shard with SaveStateError, then clears commitPending
 - Peer.Commit fails (log gap): `failCommit` fails the shard with CommitError, then clears commitPending
-- DecompressEntries fails: fail-fast. `failApply` fails the shard with ApplyError; lastApplied NOT advanced; step worker skips shard until operator intervention
+- DecompressEntries fails: fail-fast. `failApply` fails the shard with ApplyError; lastApplied NOT advanced; step worker skips shard until it is reloaded
 - SM.Apply fails: fail-fast, the same `failApply` path as decompression (shard offline on first error, no retry counting)
 - SM.Apply panics: recovered, node failed, SMPanicError to handleError, step worker skips node
 - Peer.GetUpdate fails (the raft log cannot read committed entries it owes the state machine): node failed through `failShard`, the log's error reported once (handleError, OnShardFailed), step worker skips node
@@ -2699,7 +2732,8 @@ Step worker re-processes shard (inner loop)
 | `SnapshotPoolBusyError`   | Snapshot pool request channel full      | Request rejected (retry)  |
 | `SnapshotError`           | Snapshot save/recover fails             | Reported via callback     |
 | `SnapshotTooLargeError`   | Snapshot exceeds MaxSnapshotSize        | Staging dir cleaned up    |
-| `MessageHandleError`      | Peer.Handle() returns error             | Logged at slog.Warn       |
+
+An error from `Peer.Handle` on an incoming message is logged at WARN and has no type of its own; a forwarded proposal refused for log memory (`ErrLogMemoryFull`) is logged at DEBUG.
 
 Sentinels: `ErrShardFailed` (shard taken offline; `SMPanicError` matches it via `errors.Is`. `ApplyError`, `SaveStateError` and `CommitError` also set `node.failed` but are distinct typed errors), `ErrStopped` (stopped), `ErrSnapshotCorrupt` (corrupt frame).
 
@@ -2762,7 +2796,7 @@ incarnation is taken over by the next one. A request abandoned because its node
 stopped is fenced from shared state by the write lease, so it can neither
 refuse the restarted shard nor clear the restarted shard's claim.
 
-No callback reports a refused election: every campaign-refusal branch in `startElection` and `handleTimeoutNow` logs and returns without notifying the engine, so `selfRemoved`, `roleMismatch`, `joining`, an unresolved stale config tail and an unreadable own-log term all produce no event. Detect a leaderless shard from the leader ID or shard health.
+No callback reports a refused election: every campaign-refusal branch in `startElection` and `handleTimeoutNow` logs and returns without notifying the engine, so `selfRemoved`, `roleMismatch`, `joining`, a vote held down or promised to a read lease, an unresolved stale config tail and an unreadable own-log term all produce no event. Detect a leaderless shard from the leader ID or shard health.
 
 *Via the listener dispatcher*: `OnLeaderUpdated(shardID, leaderID, term)`, `OnLeaderReady(shardID, replicaID, leaderID, term)`, `OnCampaignLaunched(shardID, replicaID, term)`, and the node-level `EventListener.OnShardFailed` (`Node.handleError`). Their queue-full policies differ: a refused `OnLeaderUpdated` leaves the step worker's published-leader bookkeeping uncommitted, so the change is re-published on the next tick and never lost. `OnLeaderReady` is read from the same `Peer.LeaderTermReady` triple as the leader change it follows, sent only after that change was accepted and at most once per announced pair (`prevReadyTerms`, cleared by every accepted leader change), and retried on refusal in the same way. `OnCampaignLaunched` is a cold path (elections are seconds apart), so a full queue drops it (counted and logged at ERROR) rather than reporting the election at the wrong time later. The election metric is incremented inline either way, so the counter stays exact.
 

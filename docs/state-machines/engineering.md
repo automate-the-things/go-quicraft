@@ -565,7 +565,8 @@ engine's apply worker with a pre-sized results slice.
    A hole means committed entries were dropped or `lastApplied` was never
    seeded. The engine's apply worker makes the same check against its own
    counter as an equality; the adapter's is an upper bound because an
-   already-applied entry reaching it is the on-disk replay case and is a no-op.
+   already-applied entry reaching it is the on-disk replay case: it is passed
+   to `Update` again, which must be idempotent, and `lastApplied` does not move.
 3. **Policy.** Adopt the shard's replicated session policy, or return
    `ErrSessionPolicyMismatch` when it differs from this node's configuration;
    the shard fails.
@@ -871,7 +872,7 @@ These live in the internal package to avoid an import cycle with `pkg`.
   `*ApplyError` (`ShardID`, `ReplicaID`, `Err`) that unwraps to yours, so
   `errors.Is` finds your sentinel. Proposals that an earlier `Update` call of
   the same batch applied get their results.
-- A panic in your code is recovered by the apply worker, logged with its stack,
+- A panic in `Update` is recovered by the apply worker, logged with its stack,
   and fails the shard; every proposal in the batch fails with the `*SMPanicError`
   itself (`Value`, `Stack`), which matches `ErrShardFailed`. In a batch split at
   64 MiB, proposals in parts already applied keep their results. Every other
@@ -880,9 +881,16 @@ These live in the internal package to avoid an import cycle with `pkg`.
   failures is wrapped in `*MaybeAppliedError` and `MaybeApplied(err)` is true.
   Pending reads get the bare error. Requests arriving after the shard has
   failed are refused with the bare `ErrShardFailed`.
-- A panic in `SaveSnapshot` is the exception: it only reads your state, so the
-  shard keeps running, and the requester gets a `*SnapshotSavePanicError` inside
-  its save error, which does not match `ErrShardFailed`.
+- A panic in `RecoverFromSnapshot` on a running shard is recovered by the
+  snapshot worker and fails the shard with an `*SMPanicError`.
+- A panic in `Sync`, `PrepareSnapshot` or `SaveSnapshot` during a save fails
+  only the save: the shard keeps running, and the requester gets a
+  `*SnapshotSavePanicError` inside its save error, which does not match
+  `ErrShardFailed`.
+- A panic in `Lookup`, `NALookup`, `GetHash`, `Open`, `Close` or the
+  `RecoverFromSnapshot` of a shard start is not recovered. These run on the
+  goroutine that called the `Host` method, so the panic reaches your caller, and
+  ends the process if nothing there recovers it. Return an error instead.
 - `ErrApplyGap` fails the shard, deliberately.
 - Session register and unregister failures are per-entry results, never fatal:
   they are expected on replay (a duplicate register after recovery, a double

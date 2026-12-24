@@ -128,9 +128,10 @@ key.Destroy()
 
 After this, `Open` returns `ErrEnclaveDestroyed` (checked by
 `Example_enclaveWithBytes`). Calling `Destroy` twice is
-fine, and so is calling it while another goroutine is in `Open`. A constructor
-that fails returns a nil interface, and calling `Destroy` on that panics. It does not wait for that call: an open already in flight completes
-against the envelope it pinned, and the last open out wipes the ciphertext.
+fine, and so is calling it while another goroutine is in `Open`. It does not
+wait for that `Open`: an open already in flight completes against the envelope
+it pinned, and the last open out wipes the ciphertext. A constructor that fails
+returns a nil interface, and calling `Destroy` on that panics.
 
 `Destroy` wipes the ciphertext and the wrapped-key blob before releasing them.
 Enclaves a previous `Open` handed out are not affected; those are yours to

@@ -52,6 +52,9 @@ shard, a witness, a full disk, a paused shard, a sealed barrier, an oversized
 command, no known leader (`*NotLeaderError`), a memory limit, a failed shard and
 a full proposal queue. None of them waits for a timeout.
 
+A proposal made with a context that has no deadline ends with a timeout after 5
+minutes at the latest.
+
 The leader checks every proposed entry again before it appends it: an entry
 over the shard's payload limit, or whose type is not one a caller may propose,
 is refused alone, and the other proposals batched with it are appended and
@@ -78,12 +81,12 @@ func (h *Host) StaleReadBuf(ctx context.Context, shardID uint64, key []byte) (re
 | Method | Guarantee |
 |---|---|
 | `SyncRead`, `ReadIndex`, `SyncReadBuf` | linearizable: a confirmed read index, then the state machine |
-| `FollowerRead` | waits until local apply reaches the local commit index; no leadership check, so it may lag the leader during a partition |
+| `FollowerRead` | waits until local apply reaches the local commit index; no leadership check, so it may lag the leader, without bound during a partition |
 | `StaleRead`, `QueryLocalNode`, `StaleReadBuf` | this replica's applied state, no guarantee. `StaleRead` is the preferred name; `QueryLocalNode` is the same call. |
 
 | | |
 |---|---|
-| Errors | `*NotLeaderError`, `ErrReadIndexNotReady`, `ErrSystemBusy` (too many reads waiting), `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardFailed`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrTransferInProgress`, `ErrInvalidOperation` on a witness (it stores no log data), `ErrClosed`, `ErrDraining`, `ErrTimeout` / `ErrCanceled` |
+| Errors | `*NotLeaderError`, `ErrReadIndexNotReady`, `ErrSystemBusy` (too many reads waiting), `ErrShardPaused`, `ErrBarrierSealed`, `ErrShardFailed`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrTransferInProgress`, `ErrInvalidOperation` on a witness (it stores no log data) and from the `*Buf` forms as described below, `ErrClosed`, `ErrDraining`, `ErrTimeout` / `ErrCanceled` |
 | Permission | none |
 
 `ErrReadIndexNotReady` means this replica has not yet seen an entry of the
@@ -96,7 +99,12 @@ host still serves them. A shard whose failure latch has tripped still answers
 
 The `*Buf` forms return a pooled buffer plus a `release` function. **Call
 `release`.** They avoid the allocation when the state machine implements
-`sm.NALookupInto` and fall back to an ordinary `Lookup` otherwise.
+`sm.NALookupInto` and fall back to an ordinary `Lookup` otherwise. When that
+`Lookup` returns a value that is not a `[]byte`, they return
+`ErrInvalidOperation`: use `SyncRead` or `StaleRead` then.
+
+An error that the state machine's `Lookup` returns is passed through unchanged,
+except that a context error becomes `ErrTimeout` or `ErrCanceled`.
 
 Concurrent linearizable readers on one shard share a single heartbeat round;
 see [`architecture.md`](architecture.md).
@@ -123,9 +131,10 @@ implement `sm.Hasher`.
 (`[]ReplicaProgress`) is the leader's progress view of every remote member it
 tracks: voters, observers (learners) and witnesses, each with a `Role`
 (`ReplicaRoleVoter`, `ReplicaRoleObserver` or `ReplicaRoleWitness`), `Match`,
-`Next` and `State`. It is empty on a follower. Only voters and witnesses count
-toward quorum, so a caller computing quorum or health figures filters on
-`Role`. The type is in
+`Next` and `State`. It is empty on a follower, and on the leader's first call for
+a shard: that call asks for the view and the step worker publishes it on its
+next tick, so ask again. Only voters and witnesses count toward quorum, so a
+caller computing quorum or health figures filters on `Role`. The type is in
 [`../multi-group-host/api.md`](../multi-group-host/api.md#replicaprogress).
 
 `ShardReadReady` reports, without blocking, whether the shard's leader for
@@ -167,7 +176,7 @@ While a transfer is active the leader refuses proposals and its own reads with
 ### `RequestState` and error classification
 
 ```go
-type RequestState struct{ ... }   // await via ResultC() or Result(); call Release()
+type RequestState struct{ ... }   // await via Wait(ctx), ResultC() or Result(); call Release()
 type RequestResult struct{ ... }
 func NewRequestStatePool() *sync.Pool
 
@@ -176,8 +185,15 @@ func Temporary(err error) bool
 func MaybeApplied(err error) bool
 ```
 
-`NotLeader` extracts the leader to redirect to, when one is known.
-`Temporary` reports whether a retry is reasonable.
+`Wait` returns a `*MaybeAppliedError` when its context ends after the proposal
+may have been handed to Raft, and a definite `ErrTimeout` or `ErrCanceled` when
+it was not. A caller's own `select` on `ResultC()` and the context does not tell
+the two cases apart.
+
+`NotLeader` extracts the leader to redirect to. The leader ID is 0 when none is
+known. `Temporary` reports whether a retry can succeed, not whether it is safe: a
+proposal's timeout is both `Temporary` and `MaybeApplied`, so check
+`MaybeApplied` first.
 
 **`MaybeApplied` needs deliberate handling.** It reports that the proposal may
 or may not have been applied. A caller that treats it as "failed" and retries a
@@ -193,8 +209,8 @@ definite; the full list is in
 
 ### Error vocabulary
 
-Sentinels: `ErrBusy`, `ErrSystemBusy`, `ErrDropped`, `ErrRejected`,
-`ErrInvalidOperation`, `ErrDiskFull`, `ErrShardFailed`,
+Sentinels: `ErrNotLeader`, `ErrBusy`, `ErrSystemBusy`, `ErrDropped`,
+`ErrRejected`, `ErrInvalidOperation`, `ErrDiskFull`, `ErrShardFailed`,
 `ErrTransferInProgress`, `ErrReadIndexNotReady`, `ErrShardPaused`,
 `ErrBarrierSealed`, `ErrShardNotFound`, `ErrShardNotReady`, `ErrClosed`, `ErrDraining`, `ErrTimeout`, `ErrCanceled`, `ErrEntropyDegenerate`,
 `ErrSessionsUnsupportedOnDisk`, `ErrInvalidShardHealth`.
@@ -225,7 +241,10 @@ ordering guarantee between the two groups.
 committed an entry of that term, the ReadIndex precondition of Raft thesis §6.4,
 on the leader and on every follower and observer whose commit index reaches such
 an entry. From then until the next `OnLeaderUpdated`, a `ReadIndex` on that
-replica is not refused with `ErrReadIndexNotReady`. It follows the
+replica is not refused for that reason. A read that a follower or observer
+forwards can still end with `ErrReadIndexNotReady` when the leader refuses it
+for another one: a leadership transfer, or too many reads waiting. The event
+follows the
 `OnLeaderUpdated` for the same leader and term, at most once per announcement;
 the next `OnLeaderUpdated` (always a different pair, including the same leader
 re-elected at a higher term, which `OnLeaderLost` misses), `OnShardFailed` and

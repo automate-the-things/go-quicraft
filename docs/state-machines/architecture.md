@@ -106,7 +106,7 @@ shipped to followers. `StateMachineHash` needs `sm.Hasher`.
         │  committed entries, in order
         ▼
    rsm adapter
-        │  config changes, no-ops, session lifecycle ── handled here, SM not called
+        │  config changes, no-ops and empty commands, session lifecycle ── handled here, SM not called
         │  session duplicate? ──────────────────────── cached result, SM not called
         ▼
    your Update(ctx, entries []sm.Entry, results []sm.Result) error
