@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -368,6 +369,47 @@ func TestMkdirAllSyncedWith(t *testing.T) {
 		}
 		if err := MkdirAllSyncedWith(s, syncDir, filepath.FromSlash("/data/a"), 0o700); err != nil {
 			t.Fatalf("MkdirAllSyncedWith: %v, want the permission error on the parent tolerated", err)
+		}
+	})
+
+	t.Run("existing directory tolerates a parent without directory sync", func(t *testing.T) {
+		for _, errno := range []syscall.Errno{syscall.EINVAL, syscall.ENOTSUP} {
+			s := newSeamFS("/", "/data", "/data/a")
+			syncDir := func(dir string) error {
+				if dir == filepath.FromSlash("/data") {
+					return &fs.PathError{Op: "sync", Path: dir, Err: errno}
+				}
+				return nil
+			}
+			if err := MkdirAllSyncedWith(s, syncDir, filepath.FromSlash("/data/a"), 0o700); err != nil {
+				t.Fatalf("MkdirAllSyncedWith: %v, want %v on the parent tolerated", err, errno)
+			}
+		}
+	})
+
+	t.Run("existing directory returns EIO from its parent", func(t *testing.T) {
+		s := newSeamFS("/", "/data", "/data/a")
+		syncDir := func(dir string) error {
+			if dir == filepath.FromSlash("/data") {
+				return &fs.PathError{Op: "sync", Path: dir, Err: syscall.EIO}
+			}
+			return nil
+		}
+		if err := MkdirAllSyncedWith(s, syncDir, filepath.FromSlash("/data/a"), 0o700); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("got %v, want the parent's EIO", err)
+		}
+	})
+
+	t.Run("existing directory returns EINVAL from itself", func(t *testing.T) {
+		s := newSeamFS("/", "/data", "/data/a")
+		syncDir := func(dir string) error {
+			if dir == filepath.FromSlash("/data/a") {
+				return &fs.PathError{Op: "sync", Path: dir, Err: syscall.EINVAL}
+			}
+			return nil
+		}
+		if err := MkdirAllSyncedWith(s, syncDir, filepath.FromSlash("/data/a"), 0o700); !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("got %v, want the directory's own EINVAL", err)
 		}
 	})
 
