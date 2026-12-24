@@ -505,6 +505,18 @@ func (sr *snapshotReceiver) transferBudget(chunkCount uint64) time.Duration {
 // Stop()'s ShutdownAndWait would stall behind the 30s per-frame deadline. This
 // mirrors cancelSnapshotWriteOnStop on the send side. The returned release func
 // must be called when the transfer ends.
+// readFailureReason is the reason a failed stream read is counted under:
+// shutdown when stopC is closed, because a stop of the transport cancels a
+// blocked read (see cancelSnapshotReadOnStop), and io_error otherwise.
+func readFailureReason(stopC <-chan struct{}) snapshotRejectReason {
+	select {
+	case <-stopC:
+		return snapshotRejectShutdown
+	default:
+		return snapshotRejectIO
+	}
+}
+
 func cancelSnapshotReadOnStop(stream *quic.Stream, stopC <-chan struct{}) func() {
 	if stream == nil {
 		return func() {}
@@ -714,7 +726,7 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 				truncated = true
 				break
 			}
-			sr.rejectSnapshot(hdr, snapshotRejectIO, "chunk frame read failed", totalBytes, err)
+			sr.rejectSnapshot(hdr, readFailureReason(stopC), "chunk frame read failed", totalBytes, err)
 			return
 		}
 		// Chunk frames are always written with FlagNone; a compressed one
@@ -760,7 +772,7 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 			// Read failed. This chunk was deducted from budget but
 			// not yet added to charged, so restore it inline.
 			sr.releaseChunkMemory(peerKey, chunkCharge)
-			sr.rejectSnapshot(hdr, snapshotRejectIO, "chunk body read failed", totalBytes, err)
+			sr.rejectSnapshot(hdr, readFailureReason(stopC), "chunk body read failed", totalBytes, err)
 			return
 		}
 
@@ -852,18 +864,13 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 	//
 	// None of the paths that reach here called rejectSnapshot (each of those
 	// returns at once), so the transfer is counted here exactly once: as
-	// shutdown when the transport is stopping, as malformed when the header
-	// declared no chunks, and otherwise as an I/O failure (early EOF or a
-	// failed read deadline).
+	// shutdown when the transport is stopping, otherwise as malformed when
+	// the header declared no chunks, and otherwise as an I/O failure (early
+	// EOF or a failed read deadline).
 	if truncated || hdr.ChunkCount == 0 || uint64(len(chunks)) != hdr.ChunkCount {
-		reason := snapshotRejectIO
-		select {
-		case <-stopC:
-			reason = snapshotRejectShutdown
-		default:
-			if hdr.ChunkCount == 0 {
-				reason = snapshotRejectMalformed
-			}
+		reason := readFailureReason(stopC)
+		if reason != snapshotRejectShutdown && hdr.ChunkCount == 0 {
+			reason = snapshotRejectMalformed
 		}
 		// The rejection is reported before its diagnostic, which is
 		// contained (see rejectStream).
@@ -891,10 +898,13 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 
 	if len(chunks) > 0 {
 		if err := sr.handler.HandleSnapshot(chunks, peer); err != nil {
-			// The transfer completed but the host failed to store it: it is
-			// logged and counted as an I/O failure, but OnSnapshotRejected
-			// is not fired, because that event reports a transfer that did
-			// not complete. A nil return (a duplicate or declined snapshot)
+			// The transfer completed but the handler returned an error: a
+			// refused chunk set, a refusal (paused or stopped shard, sender
+			// not a member, identity mismatch, superseded install), or a
+			// recovery that could not be queued after the snapshot was
+			// recorded. It is logged and counted as io_error, but
+			// OnSnapshotRejected is not fired: that event fires only for a
+			// transfer that did not complete. A nil return (a duplicate or declined snapshot)
 			// is not a failure and is not counted.
 			n := len(chunks)
 			supervise.LogContained(func() {
