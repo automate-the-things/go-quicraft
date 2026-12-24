@@ -880,6 +880,41 @@ func TestRetryStreamOnFreshConn_UnpooledEntryIsReplaced(t *testing.T) {
 	if pooled != stream || owner != current {
 		t.Fatalf("pooled stream is the returned one: %v, owned by the pooled connection: %v; want both", pooled == stream, owner == current)
 	}
+	// The replaced entry's stream is closed, not only dropped: a dropped
+	// stream left open holds a stream credit on C0 for good.
+	select {
+	case <-staleStream.Context().Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the replaced stale stream was not closed")
+	}
+}
+
+// TestGetStream_ReadPooledJudgesLivenessAndIdentityTogether pins the combined
+// read getStream and retryStreamOnFreshConn judge a pooled entry by: while the
+// owner is pooled it is live and serves its own peer, and once it leaves the
+// pool the same read reports it not live, so no caller goes on to judge it by
+// the identity its removal deleted.
+func TestGetStream_ReadPooledJudgesLivenessAndIdentityTogether(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	target := b.addr()
+
+	c0 := a.dial(t, b)
+	v := a.tr.readPooled(target, c0, b.id)
+	if !v.ok || v.conn != c0 || !v.ownerLive || !v.ownerServes || !v.connServes {
+		t.Fatalf("pooled owner read as %+v, want pooled, live and serving %q", v, b.id)
+	}
+	if v := a.tr.readPooled(target, c0, "another-peer"); !v.ownerLive || v.ownerServes || v.connServes {
+		t.Fatalf("pooled owner read for another peer as %+v, want live and not serving", v)
+	}
+
+	a.tr.removeConnection(target, c0)
+	if v := a.tr.readPooled(target, c0, b.id); v.ok || v.ownerLive {
+		t.Fatalf("removed owner read as %+v, want not pooled and not live", v)
+	}
+	if v := a.tr.readPooled(target, nil, b.id); v.ownerLive {
+		t.Fatalf("nil owner read as live: %+v", v)
+	}
 }
 
 // TestPreOpenHeartbeatStream_UnpooledConnectionIsNotInserted verifies that a
