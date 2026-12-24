@@ -390,6 +390,68 @@ func TestReencryptPropagatesCompactionFloor(t *testing.T) {
 	}
 }
 
+// TestReencrypt_KeepsAFloorOnlyNode pins that a node known only by its
+// compaction floor is copied: ListNodeInfo does not return it, and a copy
+// without the floor would no longer report that its log was compacted.
+func TestReencrypt_KeepsAFloorOnlyNode(t *testing.T) {
+	srcDir := filepath.Join(t.TempDir(), "src")
+	dstDir := filepath.Join(t.TempDir(), "dst")
+
+	src, err := Open(srcDir, WithNoSync(true))
+	if err != nil {
+		t.Fatalf("Open src: %v", err)
+	}
+	if err := src.RemoveEntriesTo(1, 1, 7); err != nil {
+		t.Fatalf("RemoveEntriesTo of the floor-only node: %v", err)
+	}
+	if err := src.SaveEntries(2, 1, makeEntries(1, 4, 1)); err != nil {
+		t.Fatalf("SaveEntries: %v", err)
+	}
+	if err := src.RemoveEntriesTo(3, 1, 5); err != nil {
+		t.Fatalf("RemoveEntriesTo of the retired node: %v", err)
+	}
+	if err := src.RemoveNodeData(3, 1); err != nil {
+		t.Fatalf("RemoveNodeData: %v", err)
+	}
+	if err := src.Close(); err != nil {
+		t.Fatalf("close src: %v", err)
+	}
+
+	n, err := Reencrypt(srcDir, nil, dstDir, nil, nil)
+	if err != nil {
+		t.Fatalf("Reencrypt: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("re-encrypted %d nodes, want 2 (the floor-only node counts)", n)
+	}
+
+	for round := 0; round < 2; round++ {
+		dst, err := Open(dstDir, WithNoSync(true))
+		if err != nil {
+			t.Fatalf("round %d: Open dst: %v", round, err)
+		}
+		floor, err := dst.CompactedTo(1, 1)
+		if err != nil {
+			t.Fatalf("round %d: CompactedTo: %v", round, err)
+		}
+		if floor != 7 {
+			t.Fatalf("round %d: the floor-only node's floor = %d in the copy, want 7", round, floor)
+		}
+		if _, _, err := dst.IterateEntries(nil, 0, 1, 1, 3, 8, 0); !errors.Is(err, logdb.ErrCompacted) {
+			t.Fatalf("round %d: IterateEntries below the floor = %v, want ErrCompacted", round, err)
+		}
+		if floor, err := dst.CompactedTo(3, 1); err != nil || floor != 0 {
+			t.Fatalf("round %d: the retired node's floor = %d, %v in the copy, want 0, nil", round, floor, err)
+		}
+		if removed, err := dst.NodeRemoved(3, 1); err != nil || !removed {
+			t.Fatalf("round %d: NodeRemoved(3, 1) = %v, %v in the copy, want true, nil", round, removed, err)
+		}
+		if err := dst.Close(); err != nil {
+			t.Fatalf("round %d: close dst: %v", round, err)
+		}
+	}
+}
+
 // --- Retired snapshot payload types fail loud ---
 
 // TestOpenFailsOnRetiredSnapshotPayloadType verifies that a snapshot record

@@ -17,6 +17,7 @@ package quicraft
 import (
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -33,6 +34,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -506,6 +508,10 @@ type transportSender struct {
 	shardBarriers func(shardID uint64) Barrier
 	logger        *slog.Logger
 	snapshotWg    sync.WaitGroup // tracks in-flight snapshot sends
+	// streamsMu guards streams, the (shard, target) pairs with a snapshot
+	// transfer running. At most one runs per pair; see SendSnapshot.
+	streamsMu sync.Mutex
+	streams   map[snapshotStreamKey]struct{}
 	// fsys routes snapshot decrypt-for-send I/O; nil means the real
 	// filesystem. Test-only injection, mirroring Host.fsys.
 	fsys snapshotFS
@@ -739,7 +745,21 @@ func isSealedLogWrite(err error) bool {
 // failed, so neither the record nor a rollback is known durable), or the
 // write was not rolled back cleanly. The import's directory must then stay,
 // since the record may replay at the next open and name it.
+//
+// One poisoned answer is not such a failure: the store's write gate refusing
+// the call because an earlier write had already poisoned it. waldb's gate runs
+// before SaveSnapshot writes anything and returns the bare ErrDBPoisoned
+// sentinel, while every failure after a byte of the record was written (a
+// failed fdatasync, a rollback that could not be proven durable) joins the
+// sentinel with its cause (see DB.gate). Only that bare sentinel, reached
+// through single-error wrapping alone, counts as a refusal that recorded
+// nothing; any joined or multi-cause chain keeps the directory. A
+// caller-supplied LogDB owes its errors in the same shape: the contract of
+// logdb.LogDB's SaveSnapshot states it.
 func importRecordMayBeDurable(err error) bool {
+	if isBareStoreRefusal(err, waldb.ErrDBPoisoned) {
+		return false
+	}
 	if errors.Is(err, waldb.ErrDBPoisoned) {
 		return true
 	}
@@ -749,6 +769,48 @@ func importRecordMayBeDurable(err error) bool {
 	}
 	var walErr *waldb.WALWriteError
 	return errors.As(err, &walErr)
+}
+
+// retainImportPins keeps an import's epoch pins until the host closes; see
+// Host.importPins. After Close released the held pins it releases at once.
+func (h *Host) retainImportPins(unpin func()) {
+	h.importPinsMu.Lock()
+	if h.importPinsReleased {
+		h.importPinsMu.Unlock()
+		unpin()
+		return
+	}
+	h.importPins = append(h.importPins, unpin)
+	h.importPinsMu.Unlock()
+}
+
+// releaseImportPins releases every pin retainImportPins holds, once.
+func (h *Host) releaseImportPins() {
+	h.importPinsMu.Lock()
+	pins := h.importPins
+	h.importPins = nil
+	h.importPinsReleased = true
+	h.importPinsMu.Unlock()
+	for _, unpin := range pins {
+		unpin()
+	}
+}
+
+// isBareStoreRefusal reports that err is sentinel itself, or sentinel reached
+// through a chain of single-error wrappers: no error on the way carries a
+// second cause. A joined error, or one whose Unwrap returns several errors, is
+// never bare.
+func isBareStoreRefusal(err, sentinel error) bool {
+	for err != nil {
+		if err == sentinel { //nolint:errorlint // identity is the point: a wrapped or joined sentinel is not bare
+			return true
+		}
+		if _, multi := err.(interface{ Unwrap() []error }); multi { //nolint:errorlint // the shape of this link, not the chain
+			return false
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
 }
 
 // unsealNotifier is the optional Barrier capability the engine's sealed-write
@@ -911,12 +973,40 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 	//
 	// The send is registered with the shard's pause first: a paused leader
 	// sends no snapshot, and a PauseShard that lands mid-send waits for it.
+	//
+	// Only one transfer runs per shard and target replica. The leader asks
+	// again when its transfer backstop (snapshotTransferTicks) expires and
+	// the follower rejects the probe that follows, which happens while a slow
+	// transfer is still streaming; a second stream to the same replica would
+	// race the first in the receiver and double the load that made it slow.
+	// The request is refused as rejected instead, so the leader waits out its
+	// retry countdown and asks again; once the running transfer has ended,
+	// that request starts a new one with the leader's current snapshot.
+	//
+	// SendSnapshot runs on the engine's step and commit workers, so a refusal
+	// must not wait on the shard's inbox there: reporting it retries with a
+	// sleep while the inbox is full. The report is made from a goroutine
+	// snapshotWg tracks, like the transfer itself, and the caller returns at
+	// once.
+	refuse := func() {
+		s.snapshotWg.Add(1)
+		go func() {
+			defer s.snapshotWg.Done()
+			s.safeNotifySnapshotRejected(msg.ShardID, msg.From, msg.To, msg.Hint)
+		}()
+	}
+	key := snapshotStreamKey{shardID: msg.ShardID, to: msg.To}
+	if !s.beginSnapshotStream(key) {
+		refuse()
+		return
+	}
 	var node *engine.Node
 	if s.engine != nil {
 		node = s.engine.GetNode(msg.ShardID)
 	}
 	if node != nil && !node.BeginSnapshotTransfer() {
-		s.safeNotifySnapshotRejected(msg.ShardID, msg.From, msg.To, msg.Hint)
+		s.endSnapshotStream(key)
+		refuse()
 		return
 	}
 	var src *verifiedSnapshotFile
@@ -927,6 +1017,7 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 	s.snapshotWg.Add(1)
 	go func() {
 		defer s.snapshotWg.Done()
+		defer s.endSnapshotStream(key)
 		if node != nil {
 			defer node.EndSnapshotTransfer()
 		}
@@ -985,6 +1076,34 @@ func (s *transportSender) safeNotifySnapshotRejected(shardID, from, to, transfer
 		}
 	}()
 	s.notifySnapshotStatus(shardID, from, to, transferSeq, true)
+}
+
+// snapshotStreamKey names the target of a snapshot transfer.
+type snapshotStreamKey struct {
+	shardID uint64
+	to      uint64
+}
+
+// beginSnapshotStream claims key for a new transfer. It reports false when
+// a transfer to the same shard and replica is still running.
+func (s *transportSender) beginSnapshotStream(key snapshotStreamKey) bool {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	if _, running := s.streams[key]; running {
+		return false
+	}
+	if s.streams == nil {
+		s.streams = make(map[snapshotStreamKey]struct{})
+	}
+	s.streams[key] = struct{}{}
+	return true
+}
+
+// endSnapshotStream releases a key claimed by beginSnapshotStream.
+func (s *transportSender) endSnapshotStream(key snapshotStreamKey) {
+	s.streamsMu.Lock()
+	delete(s.streams, key)
+	s.streamsMu.Unlock()
 }
 
 // Wait blocks until all in-flight snapshot sends complete. Called by
@@ -3815,6 +3934,16 @@ type Host struct {
 	// lock makes the check-then-write sequence atomic per shard.
 	importLocks shardLocks
 
+	// importPins holds the epoch pins of imports that kept their published
+	// snapshot directory because the record naming it may be durable
+	// (importRecordMayBeDurable). The record may replay at the next open, so
+	// the DEKs of those epochs must survive a purge until then; Close releases
+	// them (releaseImportPins). importPinsReleased is set by that release, after
+	// which a late retain releases at once. Guarded by importPinsMu.
+	importPinsMu       sync.Mutex
+	importPins         []func()
+	importPinsReleased bool
+
 	// startingShards holds the shard IDs a StartShard is between its early
 	// duplicate check and its return (map[uint64]struct{}). StartShard holds
 	// the shard's import lock for that span too, so without this a second,
@@ -4262,7 +4391,9 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	// created by MkdirAll survives a crash only once every directory in the
 	// created chain is fsynced; without this a crash can lose the directory a
 	// durably-written WAL lives in, which is the identical defect the WAL
-	// layer closes one level down for its own subdirectories.
+	// layer closes one level down for its own subdirectories. The levels are
+	// created top-down, each after the entry above it is durable, so a repeat
+	// after a failed or killed creation makes every level durable.
 	if err := fsutil.MkdirAllSynced(cfg.NodeHostDir, 0o750); err != nil {
 		return nil, &HostInitError{Field: "NodeHostDir", Err: err}
 	}
@@ -6563,6 +6694,10 @@ func (h *Host) teardownShard(ns *nodeState, shardID uint64, pendingErr error) er
 // SyncPropose proposes cmd through Raft consensus and blocks until the
 // result is available or ctx is cancelled. Handles RequestState lifecycle
 // internally.
+//
+// The host keeps cmd without copying it: the caller must not change the
+// slice's contents after the call, even once it has returned, because the
+// entry may still be held in the in-memory log or in flight to peers.
 func (h *Host) SyncPropose(ctx context.Context, shardID uint64, cmd []byte) (sm.Result, error) {
 	rs, err := h.Propose(ctx, shardID, cmd)
 	if err != nil {
@@ -6865,6 +7000,10 @@ func nopHostRelease() {}
 
 // Propose submits an asynchronous proposal through Raft. Returns a
 // RequestState that the caller must poll via Result and release via Release.
+//
+// The host keeps cmd without copying it: the caller must not change the
+// slice's contents after the call returns, because the entry may still be
+// queued, held in the in-memory log or in flight to peers.
 func (h *Host) Propose(ctx context.Context, shardID uint64, cmd []byte) (*RequestState, error) {
 	// A context that is ALREADY done must not submit work. Without this the
 	// caller's outcome is decided by a select over two ready cases — the
@@ -8610,8 +8749,8 @@ func (h *Host) transferBeforePause(ctx context.Context, ns *nodeState, engNode *
 // election timeout (and any leader lease) before they campaign. A paused
 // shard is skipped: its engine is not stepping. A shard is handed over when
 // the host's view or its Raft says this replica leads (replicaLeads), since
-// the view can lag Raft. A shard with no other voter is skipped: no other
-// voter: no transfer target can appear. ctx ends the wait early: Close
+// the view can lag Raft. A shard with no other voter is skipped: no transfer
+// target can appear. ctx ends the wait early: Close
 // bounds it by ShutdownTimeout.
 func (h *Host) transferBeforeClose(ctx context.Context) {
 	if h.engine == nil {
@@ -10106,8 +10245,19 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	fileSize, epoch, unpin, stageErr := h.stageImportedArtifact(
 		ctx, fsys, shardID, replicaID, header, rawHeader, term, stageDir, r)
 	// The epoch pin must live until the SaveSnapshot below records it, so it is
-	// released on THIS function's return rather than the helper's.
-	defer unpin()
+	// released on THIS function's return rather than the helper's. An import
+	// that keeps its directory because the record may be durable hands the pin
+	// to the host instead, which holds it until Close: the record may replay at
+	// the next open and name a snapshot encrypted under these epochs, so a key
+	// rotation and purge before the restart must not destroy their DEKs.
+	keepPins := false
+	defer func() {
+		if keepPins {
+			h.retainImportPins(unpin)
+			return
+		}
+		unpin()
+	}()
 	if stageErr != nil {
 		return stageErr
 	}
@@ -10226,6 +10376,7 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 			// completes the recorded import or is refused because the record
 			// did not survive.
 			published = false
+			keepPins = true
 			h.logger.Warn("quicraft: import kept its snapshot directory: the log store "+
 				"failed while recording it and the record may be on disk; restart and "+
 				"repeat the import with the same artifact",
@@ -11506,6 +11657,10 @@ func (h *Host) Close() error {
 		h.admitMu.Unlock() //nolint:staticcheck // empty critical section is the admission barrier
 		h.removeDataWG.Wait()
 
+		// The host's own key rotation loop has stopped, so the pins of imports
+		// that kept their directory are released here.
+		h.releaseImportPins()
+
 		// Close LogDB, after detaching it from the metrics collector.
 		h.detachLogMemorySource()
 		if h.logdb != nil {
@@ -12021,6 +12176,9 @@ func (h *Host) rotateBarrierKey(ctx context.Context) {
 		// configured retention (clamped to the global safe floor, exactly
 		// as after a rotation) and retry once when that freed an epoch.
 		// Without retention, or with nothing purgeable, the refusal stands.
+		// The purge does not wait for a held purge lock: it is deferred, the
+		// refusal stands for this attempt, and the next rotation attempt,
+		// scheduled or by threshold, purges again before it retries.
 		if h.purgeRetainedEpochs(ctx, h.barrier.CurrentEpoch()) > 0 {
 			newEpoch, err = h.barrier.Rotate(ctx)
 		}
@@ -12054,12 +12212,43 @@ func (h *Host) rotateBarrierKey(ctx context.Context) {
 // window ending at epoch, clamped to the global safe-purge floor, and returns
 // how many epochs it dropped. It does nothing (returns 0) without retention
 // configured, when epoch is still inside the window, or when the floor is
-// unknown.
+// unknown. It returns 0 too when another purge holds the engine's purge lock:
+// the purge is then deferred to the next rotation.
 func (h *Host) purgeRetainedEpochs(ctx context.Context, epoch uint64) int {
 	if h.cfg.MaxRetainedEpochs == 0 || epoch <= h.cfg.MaxRetainedEpochs {
 		return 0
 	}
 	purgeThreshold := epoch - h.cfg.MaxRetainedEpochs
+
+	// Hold the engine's purge lock from the floor scan to the key purge, as
+	// the snapshot worker's purge does: RelocateReplica holds it while it
+	// moves a stopped replica, and a floor computed across the move can miss
+	// that replica's snapshot and retire the key it needs.
+	// The rotation does not wait for the lock (plan 1706, R3): another
+	// shard's purge whose barrier provider blocks may hold it, and a wait
+	// would stop scheduled and threshold rotations with it. A held lock
+	// defers the purge to the next rotation, whose window covers this one;
+	// skipping keeps every key, so nothing is purged below the floor. A free
+	// lock is taken: HoldSnapshotPurge takes a free lock whatever its context
+	// says, so an ended context makes it a try that never waits.
+	tryCtx, endTry := context.WithCancel(context.Background())
+	endTry()
+	release, holdErr := h.engine.HoldSnapshotPurge(tryCtx)
+	if holdErr != nil {
+		if ctx.Err() != nil {
+			h.logger.Debug("epoch purge after rotation abandoned: host is closing",
+				"purge_threshold", purgeThreshold,
+				"error", ctx.Err(),
+			)
+			return 0
+		}
+		h.logger.Info("epoch purge after rotation deferred: another epoch purge holds the purge lock; the next rotation purges",
+			"epoch", epoch,
+			"purge_threshold", purgeThreshold,
+		)
+		return 0
+	}
+	defer release()
 
 	// Clamp the retention-based threshold to the GLOBAL safe-purge
 	// floor: the minimum epoch still needed by ANY shard's retained
@@ -12538,6 +12727,78 @@ func (h *Host) NodeIdentity() string {
 		return ""
 	}
 	return h.transport.LocalNodeIdentity()
+}
+
+// NodeIdentityFromCertificate returns the node identity of a leaf
+// certificate, in the form Host.NodeIdentity and the membership calls use:
+// "spki:" and the lower-case hex SHA-256 of its SubjectPublicKeyInfo. A
+// PeerVerifier that holds only the chain passed to Verify uses it on the leaf,
+// chain[0], to name the member. It returns "" for a nil certificate.
+func NodeIdentityFromCertificate(leaf *x509.Certificate) string {
+	return transport.NodeIdentityFromCertificate(leaf)
+}
+
+// nodeIdentityPrefix and nodeIdentityHexLen give the form of a node identity:
+// the prefix and the hex SHA-256 that follows it.
+const (
+	nodeIdentityPrefix = "spki:"
+	nodeIdentityHexLen = 64
+)
+
+// CloseMemberConnections closes every live connection between this host and
+// the member that presents identity, in both directions, and returns how many
+// it closed. The member stays a member: its send queue, its registry entry
+// and its shards on this host are untouched. Its next connection, in either
+// direction, runs a new handshake and, with a PeerVerifier, the peer proof
+// again, and is refused if the PeerVerifier now refuses it.
+//
+// Order: change what the PeerVerifier answers for the member first, then
+// call. A connection not yet registered when the call sweeps the connections
+// is not closed; with a PeerVerifier configured, its Verify starts after the
+// sweep and sees the new answer. A caller that calls first and changes the
+// answer afterwards can let the member straight back in. A caller that only
+// wants a new proof calls without changing anything.
+//
+// The call is local to this host: it closes this host's connections only.
+// Each host that must drop the member makes the call itself.
+//
+// identity is a node identity as Host.NodeIdentity and
+// NodeIdentityFromCertificate return it: "spki:" and 64 hex digits. Upper-case
+// hex is accepted; it is lowered before the lookup, since connections present
+// lower case. Membership is not consulted: the call closes what presents the
+// identity, member or not. A snapshot in flight to or from the member is
+// aborted, and is sent again once it has a connection; transfers to other
+// members are not touched.
+//
+// It returns ErrClosed when the host is closed, ErrInvalidNodeIdentity when
+// identity has another form, and (0, nil) when the host runs without a
+// transport or holds no connection with the identity.
+func (h *Host) CloseMemberConnections(identity string) (int, error) {
+	if h.closed.Load() {
+		return 0, ErrClosed
+	}
+	normalized, ok := normalizeNodeIdentity(identity)
+	if !ok {
+		return 0, ErrInvalidNodeIdentity
+	}
+	if h.transport == nil {
+		return 0, nil
+	}
+	return h.transport.CloseMember(normalized), nil
+}
+
+// normalizeNodeIdentity reports whether identity is "spki:" and 64 hex
+// digits, and returns it with the digits in lower case.
+func normalizeNodeIdentity(identity string) (string, bool) {
+	digits, ok := strings.CutPrefix(identity, nodeIdentityPrefix)
+	if !ok || len(digits) != nodeIdentityHexLen {
+		return "", false
+	}
+	digits = strings.ToLower(digits)
+	if _, err := hex.DecodeString(digits); err != nil {
+		return "", false
+	}
+	return nodeIdentityPrefix + digits, true
 }
 
 // ReloadMTLS replaces this host's TLS certificate, key and CA pool without a
@@ -14193,14 +14454,16 @@ func (h *Host) recoverEntryRange(shardID, replicaID, snapIndex uint64) (uint64, 
 	// records its snapshot first and never compacts past it: a local snapshot
 	// (internal/engine snapshot pool: SaveSnapshot, then compactCoveredLog
 	// at snapshotIndex minus the overhead), a receive (messagehandler: the
-	// record, then RemoveEntriesTo(snapshotIndex)), an import (the record,
-	// then advanceImportLogFloor(index)), the self-heal above
+	// record, then RemoveEntriesTo(snapshotIndex)), the self-heal above
 	// (RemoveEntriesTo(ss.Index)) and a re-encryption (the record, then the
 	// source's floor). A crash between the two writes leaves the floor BELOW
-	// the record. A removed replica takes its floor with it and is refused
-	// before this point (refuseRetiredReplica). So a floor above the record
-	// means the record was lost after the floor was made durable — a WAL
-	// repair that cut the snapshot record while the separate floor file kept
+	// the record. An import (the record, then advanceImportLogFloor(index))
+	// does not compact past its own record either, but it does not lower a
+	// floor already above it: an import below the floor leaves the floor
+	// above the record, and this check refuses the next start again. A removed replica takes its floor with it and is refused
+	// before this point (refuseRetiredReplica). So, short of such an import, a
+	// floor above the record means the record was lost after the floor was
+	// made durable — a WAL repair that cut the snapshot record while the separate floor file kept
 	// the floor — and starting would run an empty state machine over a log
 	// with no beginning.
 	//
@@ -14215,7 +14478,11 @@ func (h *Host) recoverEntryRange(shardID, replicaID, snapIndex uint64) (uint64, 
 
 // refuseFloorAboveSnapshot fails with an error wrapping
 // logdb.ErrLogGapDetected when the replica's log is compacted past snapIndex,
-// its recorded snapshot index (0 when none is recorded). See recoverLogReader.
+// its recorded snapshot index (0 when none is recorded). The error tells the
+// operator that an exported snapshot restores the replica only at or above
+// the index the log is compacted to: an import below it is accepted but
+// leaves the floor above the record, so the next start is refused again.
+// See recoverLogReader.
 func (h *Host) refuseFloorAboveSnapshot(shardID, replicaID, snapIndex uint64) error {
 	if snapIndex == math.MaxUint64 {
 		return nil
@@ -14225,7 +14492,9 @@ func (h *Host) refuseFloorAboveSnapshot(shardID, replicaID, snapIndex uint64) er
 	case errors.Is(err, logdb.ErrCompacted):
 		return fmt.Errorf("shard %d replica %d: the log is compacted past "+
 			"index %d but no snapshot covers it (recorded snapshot index %d); "+
-			"restore the replica from a backup or an exported snapshot, or "+
+			"restore the replica from a backup or from an exported snapshot "+
+			"whose index is at or above the index the log is compacted to "+
+			"(a lower one is imported but this start is refused again), or "+
 			"replace it with a new replica: %w",
 			shardID, replicaID, snapIndex+1, snapIndex, logdb.ErrLogGapDetected)
 	case err != nil && !errors.Is(err, logdb.ErrUnavailable):

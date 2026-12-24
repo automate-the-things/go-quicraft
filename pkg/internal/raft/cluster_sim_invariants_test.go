@@ -37,7 +37,8 @@ import (
 //     committed, is never changed in any replica that reports it committed,
 //     and every leader holds it (leader completeness);
 //   - state machine safety: every replica applies the same entry at a given
-//     index.
+//     index, and applies index after index: the next index it applies is its
+//     last applied index plus one.
 //
 // The checks see only the record, never a Peer, so each is unit-tested below
 // on a hand-built history that breaks it.
@@ -269,10 +270,16 @@ func (h *simHistory) checkDurable(v simReplicaView) error {
 
 // apply records the entries one replica applied, in order, and requires each
 // to equal what any replica applied at the same index before.
-func (h *simHistory) apply(replica uint64, entries []proto.Entry) error {
+func (h *simHistory) apply(replica, lastApplied uint64, entries []proto.Entry) error {
 	for i := range entries {
 		e := simEntryOf(entries[i])
 		idx := entries[i].Index
+		if want := lastApplied + 1; idx != want {
+			return violation(invStateMachineSafety,
+				"replica %d applied index %d after index %d, want %d next",
+				replica, idx, lastApplied, want)
+		}
+		lastApplied = idx
 		if rec, ok := h.applied[idx]; ok {
 			if rec != e {
 				return violation(invStateMachineSafety,
@@ -325,7 +332,7 @@ func TestClusterSim_InvariantConsistentHistoryPasses(t *testing.T) {
 	}
 	e := []proto.Entry{{Index: 1, Term: 1, Cmd: []byte("i1-t1")}}
 	for _, id := range []uint64{1, 2, 3} {
-		if err := h.apply(id, e); err != nil {
+		if err := h.apply(id, 0, e); err != nil {
 			t.Fatalf("apply on %d: %v", id, err)
 		}
 	}
@@ -409,9 +416,25 @@ func TestClusterSim_InvariantReportsCommittedEntryLostByLeader(t *testing.T) {
 
 func TestClusterSim_InvariantReportsDifferentAppliedEntry(t *testing.T) {
 	h := newSimHistory()
-	if err := h.apply(1, []proto.Entry{{Index: 1, Term: 1, Cmd: []byte("x")}}); err != nil {
+	if err := h.apply(1, 0, []proto.Entry{{Index: 1, Term: 1, Cmd: []byte("x")}}); err != nil {
 		t.Fatalf("first apply: %v", err)
 	}
-	err := h.apply(2, []proto.Entry{{Index: 1, Term: 1, Cmd: []byte("y")}})
+	err := h.apply(2, 0, []proto.Entry{{Index: 1, Term: 1, Cmd: []byte("y")}})
 	requireViolation(t, err, invStateMachineSafety)
+}
+
+// TestClusterSim_InvariantReportsAnApplyThatSkipsAnIndex checks that a
+// replica applying index 1 and then index 3 is a violation: a state machine
+// applies the log index after index, from its last applied one.
+func TestClusterSim_InvariantReportsAnApplyThatSkipsAnIndex(t *testing.T) {
+	h := newSimHistory()
+	if err := h.apply(1, 0, []proto.Entry{{Index: 1, Term: 1, Cmd: []byte("a")}}); err != nil {
+		t.Fatalf("apply 1: %v", err)
+	}
+	err := h.apply(1, 1, []proto.Entry{{Index: 3, Term: 1, Cmd: []byte("c")}})
+	requireViolation(t, err, invStateMachineSafety)
+	// Index 2 after 1 is the next one and passes.
+	if err := h.apply(1, 1, []proto.Entry{{Index: 2, Term: 1, Cmd: []byte("b")}}); err != nil {
+		t.Fatalf("apply 2 after 1: %v", err)
+	}
 }
