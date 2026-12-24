@@ -36,9 +36,13 @@ SEED_SPAN = 1_000_000
 # Each fault case logs its seed when it starts and its verdict when it ends.
 CASE = re.compile(r"netfault seed \d+ \(replay with")
 VERDICT = re.compile(r"porcupine result: (\S+) \(checked (\d+) events")
+# These check the lease probe itself: they start faults but record no history.
+PROBE_TESTS = {"TestFaults_LeaseProbe_DecisionIsSeen", "TestFaults_LeaseProbe_StepDownIsNotEvidence"}
 
-# The result lines of go test -v: one per test, then one per package.
-TEST = re.compile(r"^--- (PASS|SKIP): (\S+)", re.M)
+# What go test -v prints: the test whose output follows, one result per test
+# and subtest, then one line per package.
+OUTPUT_OF = re.compile(r"^=== \w+ +(\S+)$", re.M)
+TEST = re.compile(r"^ *--- (PASS|SKIP): (\S+)", re.M)
 PACKAGE = re.compile(r"^ok\s+(\S+)\s", re.M)
 
 # The packages make ci-netfault runs; each must pass at least one test.
@@ -98,6 +102,20 @@ def tests(text, result):
     return {name for verdict, name in TEST.findall(text) if verdict == result}
 
 
+def fault_cases(text):
+    """The seeds started and the verdicts reached, by test, but the probe's own."""
+    seeds, verdicts = {}, {}
+    parts = OUTPUT_OF.split(text)
+    for name, output in zip([""] + parts[1::2], parts[::2]):
+        if name.split("/")[0] in PROBE_TESTS:
+            continue
+        for found, pattern in ((seeds, CASE), (verdicts, VERDICT)):
+            n = len(pattern.findall(output))
+            if n:
+                found[name] = found.get(name, 0) + n
+    return seeds, verdicts
+
+
 def packages_that_ran(text):
     """The packages of a go test -v log that passed at least one test."""
     ran, start = set(), 0
@@ -139,7 +157,7 @@ class Job:
                      env={"QUICRAFT_FAULT_SEED": str(seed)})
         text = read(log)
         verdicts = VERDICT.findall(text)
-        cases = len(CASE.findall(text))
+        cases, checked = fault_cases(text)
         self.passed |= tests(text, "PASS")
         self.skipped |= tests(text, "SKIP")
         self.counts["fault_rounds"] += 1
@@ -147,8 +165,9 @@ class Job:
         self.counts["operations"] += sum(int(n) for _, n in verdicts) // 2
         # A case without a verdict was not checked, and any verdict but Ok
         # ("Unknown" included) is a failure, whatever the exit code says.
-        if rc != 0 or cases == 0 or len(verdicts) != cases or any(v != "Ok" for v, _ in verdicts):
-            self.fail(f"linearizability under faults (exit {rc}, {cases} cases, {len(verdicts)} verdicts)", log, replay)
+        if rc != 0 or not cases or checked != cases or any(v != "Ok" for v, _ in verdicts):
+            self.fail(f"linearizability under faults (exit {rc}, {sum(cases.values())} cases, "
+                      f"{len(verdicts)} verdicts)", log, replay)
         else:
             os.remove(log)
 

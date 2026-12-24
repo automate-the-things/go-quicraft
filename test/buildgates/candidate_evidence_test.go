@@ -293,6 +293,9 @@ type evidenceStubs struct {
 }
 
 const (
+	stubCaseA = "=== RUN   TestFaults_A\n"
+	stubCaseB = "=== RUN   TestFaults_B\n"
+	stubProbe = "=== RUN   TestFaults_LeaseProbe_StepDownIsNotEvidence\n"
 	stubSeed  = "    x_test.go:1: netfault seed 41 (replay with QUICRAFT_FAULT_SEED=41)\n"
 	stubOk    = "    y_test.go:1: porcupine result: Ok (checked 200 events in 1ms)\n"
 	stubFixed = "--- PASS: TestClusterSim_RandomSchedules (0.00s)\n--- PASS: TestClusterSim_KnownSeeds (0.00s)\n--- SKIP: TestClusterSim_Replay (0.00s)\n"
@@ -300,14 +303,15 @@ const (
 )
 
 // passingStubs is a job in which every suite passes: two fault cases of 200
-// events, and one test in each live-fault package.
+// events beside a test of the lease probe, which has a seed and no history,
+// and one test in each live-fault package.
 func passingStubs() evidenceStubs {
 	var netfault strings.Builder
 	for _, pkg := range evidenceNetfaultPackages {
 		fmt.Fprintf(&netfault, "--- PASS: TestX (0.00s)\nPASS\nok  \texample.invalid/%s\t1.0s\n", pkg)
 	}
 	return evidenceStubs{
-		fault: stubSeed + stubOk + stubSeed + stubOk, fixed: stubFixed, sim: "--- PASS: TestClusterSim_Replay (0.00s)\n",
+		fault: stubCaseA + stubSeed + stubOk + stubCaseB + stubSeed + stubOk + stubProbe + stubSeed, fixed: stubFixed, sim: "--- PASS: TestClusterSim_Replay (0.00s)\n",
 		netfault: netfault.String(), fuzz: stubFuzz,
 	}
 }
@@ -398,12 +402,18 @@ func TestCandidateEvidenceRun(t *testing.T) {
 		suite, replay string
 	}{
 		{"unknown verdict", func(s *evidenceStubs) { s.fault = stubSeed + strings.Replace(stubOk, "Ok", "Unknown", 1) }, lin, seed41},
-		{"case without a verdict", func(s *evidenceStubs) { s.fault += stubSeed }, lin, seed41},
+		{"case without a verdict", func(s *evidenceStubs) { s.fault += "=== RUN   TestFaults_C\n" + stubSeed }, lin, seed41},
+		{"a second verdict does not stand for a missing one", func(s *evidenceStubs) {
+			s.fault = stubCaseA + stubSeed + stubOk + stubOk + stubCaseB + stubSeed
+		}, lin, seed41},
+		{"only the probe's tests ran", func(s *evidenceStubs) { s.fault = stubProbe + stubSeed }, lin, seed41},
 		{"no case ran", func(s *evidenceStubs) { s.fault = "ok\n" }, lin, seed41},
 		{"no operations", func(s *evidenceStubs) { s.fault = stubSeed + strings.Replace(stubOk, "200", "0", 1) }, "no operations", ""},
 		{"fault suite fails", func(s *evidenceStubs) { s.failing = "ci-fault-linearizability" }, lin, seed41},
 		{"fault suite hangs", func(s *evidenceStubs) { s.hanging = "ci-fault-linearizability" }, "(exit 124", seed41},
-		{"fault case always skipped", func(s *evidenceStubs) { s.fault += "--- SKIP: TestFaults_Partitions (9.00s)\n" }, "TestFaults_Partitions was skipped", ""},
+		{"fault case always skipped", func(s *evidenceStubs) {
+			s.fault += "--- PASS: TestFaults_Partitions (9.00s)\n    --- SKIP: TestFaults_Partitions/LeaseRead (9.00s)\n"
+		}, "TestFaults_Partitions/LeaseRead was skipped", ""},
 		{"fixed seeds skipped", func(s *evidenceStubs) { s.fixed = "testing: warning: no tests to run\nPASS\n" }, "fixed seeds", "^TestClusterSim_"},
 		{"a fixed simulation test skipped", func(s *evidenceStubs) { s.fixed += "--- SKIP: TestClusterSim_X (0.00s)\n" }, "fixed seeds", "^TestClusterSim_"},
 		{"simulation skipped", func(s *evidenceStubs) { s.sim = "--- SKIP: TestClusterSim_Replay (0.00s)\n" }, "simulated cluster", "-sim.seed=41"},
@@ -456,6 +466,11 @@ func TestCandidateEvidenceSuitesExist(t *testing.T) {
 	for _, name := range []string{"TestClusterSim_RandomSchedules", "TestClusterSim_KnownSeeds", "TestClusterSim_Replay"} {
 		requireIn(evidenceRunScript, script, `"`+name+`"`)
 		requireIn("cluster_sim_test.go", sim, "\nfunc "+name+"(")
+	}
+	probe := readFile(t, filepath.Join(repoRoot, "test/integration/linearizability/lease_probe_netfault_test.go"))
+	for _, name := range []string{"TestFaults_LeaseProbe_DecisionIsSeen", "TestFaults_LeaseProbe_StepDownIsNotEvidence"} {
+		requireIn(evidenceRunScript, script, `"`+name+`"`)
+		requireIn("lease_probe_netfault_test.go", probe, "\nfunc "+name+"(")
 	}
 	requireIn("cluster_sim_test.go", sim, `"sim.seed"`)
 	for _, pkg := range evidenceNetfaultPackages {

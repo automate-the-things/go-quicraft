@@ -424,7 +424,8 @@ The logs and `job-<n>.json` go to `EVIDENCE_OUT`.
 
 A run is evidence for one commit, so it refuses a tree with uncommitted
 changes. It counts passes: a skipped suite, a fault case without a Porcupine
-verdict, or zero operations fails the job, and so does a suite that hangs. One
+verdict, or zero operations fails the job, and so does a suite that hangs. The
+two tests of the lease probe itself record no history and need no verdict. A
 fault case may skip a round that could not test its property, but it must pass
 in another round of the job.
 
