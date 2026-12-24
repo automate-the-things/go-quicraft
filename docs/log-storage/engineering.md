@@ -1211,7 +1211,9 @@ or tampering.
 **Repair runs high to low.** Segments above the damage are deleted first and the
 directory fsynced; only then is the damaged segment truncated to its clean end
 and fsynced. Only `waldb.Repair` finds segments above the damage; `Open` refuses
-damage in any segment but the highest, so for it the first step is empty.
+damage in any segment but the highest, so it deletes nothing. It still fsyncs
+the directory before the cut, because an earlier repair may have deleted higher
+segments and then failed to fsync it.
 Every intermediate crash state is still a valid prefix: the damaged
 segment keeps its damaged tail, so the next recovery stops at the same offset
 and repeats the same repair. Truncating first would let a restart replay the cut

@@ -844,10 +844,10 @@ queued.
 
 ```go
 type SnapshotOption struct {
-    ExportPath                 string // absolute dir; also marks the snapshot as exported
+    ExportPath                 string // absolute dir; makes the request an export
     CompactionOverhead         uint64 // used only when OverrideCompactionOverhead is true
     OverrideCompactionOverhead bool
-    Exported                   bool   // set from ExportPath; callers rarely set it
+    Exported                   bool   // implied by ExportPath; refused without one
 }
 
 func (o *SnapshotOption) IsExport() bool
@@ -858,8 +858,9 @@ var DefaultSnapshotOption = SnapshotOption{}
 
 The zero value uses shard defaults. With `ExportPath` set, the snapshot is
 written to that directory as well as the standard snapshot directory, so log
-compaction still advances. `Validate` returns `*SnapshotOptionError`, which
-matches `ErrInvalidSnapshotOption`.
+compaction still advances. `Validate` refuses a relative `ExportPath`, and
+`Exported` without an `ExportPath`, with `*SnapshotOptionError`, which matches
+`ErrInvalidSnapshotOption`.
 
 When nothing was applied since the latest snapshot, no snapshot is taken and
 `Value` is 0; with `ExportPath` set the request fails instead.
