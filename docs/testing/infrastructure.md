@@ -510,11 +510,14 @@ the machine CI runs on, so a local failure and a CI failure mean the same thing.
 
 The sync uses `--delete`, so a file removed locally cannot linger remotely and
 turn a broken build green. `.git` is excluded: the target ships the working
-tree including uncommitted edits, so a target that reads git fails on the
-remote: `check-tool-versions` (and so `ci` and `ci-full`) and every target that
-names the integration image (`integration-test*`, `docker-build`,
+tree including uncommitted edits, so a target that reads git does not work on
+the remote. These fail: `check-tool-versions` (and so `ci` and `ci-full`);
+`test`, `coverage` and `coverage-shard`, which run `test/releasability`;
+`test-upgrade`; `integration-test-sbom`; and every target that names the
+integration image (the container `integration-test` targets, `docker-build`,
 `docker-build-it`, `docker-clean`, `docker-integration-down`, `it-image`,
-`trivy-image`), whose tag hashes the files `git ls-files` lists.
+`trivy-image`), whose tag hashes the files `git ls-files` lists. `api-check`
+passes there without comparing anything, because it finds no release tag.
 The build output under `build/` stays behind, but `build/docker`, which the
 image targets build from, ships.
 

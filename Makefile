@@ -1383,7 +1383,7 @@ ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutat
 # targets run any target on REMOTE_HOST instead. There is no default host.
 #
 #   make remote-ci-integration REMOTE_HOST=build-host.example # one CI suite, off-box
-#   make remote-test REMOTE_HOST=build-host.example           # remote-<target> runs <target> there
+#   make remote-test-raft REMOTE_HOST=build-host.example      # remote-<target> runs <target> there
 #   make remote-build REMOTE_HOST=build-host.example REMOTE_USER=ci
 #
 # REMOTE_USER is optional. REMOTE_WORKDIR is where the tree lands; it is not
@@ -1391,11 +1391,14 @@ ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutat
 # `remote-sync` is an explicit rule, so it wins over the remote-% pattern.
 #
 # rsync --delete keeps the remote tree an exact mirror. .git is excluded: the
-# working tree, including uncommitted edits, is what ships. A target that reads
-# git fails there: check-tool-versions (so ci and ci-full) and every target
-# that names the integration image (integration-test*, docker-build,
+# working tree, including uncommitted edits, is what ships. So a target that
+# reads git does not work there. These fail: check-tool-versions (so ci and
+# ci-full); test, coverage and coverage-shard, which run test/releasability;
+# test-upgrade; integration-test-sbom; and every target that names the
+# integration image (the container integration-test targets, docker-build,
 # docker-build-it, docker-clean, docker-integration-down, it-image,
-# trivy-image), whose tag hashes the files `git ls-files` lists.
+# trivy-image), whose tag hashes the files `git ls-files` lists. api-check
+# passes there without comparing anything: it finds no release tag.
 # The build output under $(BUILD_DIR) stays behind, but $(BUILD_DIR)/docker
 # (the devcontainer the image targets build from) ships.
 # ============================================================================
