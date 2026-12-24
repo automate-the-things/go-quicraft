@@ -325,7 +325,7 @@ meet the per-package coverage floor. `GO_TEST_PKGS=./pkg/seal` narrows `test`,
 | `ci-nextwire` | `quicraft_nextwire` | the `TestNextWire_` cases of `./pkg/`: replicas on two wire versions in one cluster |
 | `ci-netfault` | `integration quicraft_netfault` | `./test/integration/e2e/...`, `./test/integration/host/...` and `./pkg/internal/transport/...`; then the `TestFaults_` evidence checks that start no cluster |
 | `ci-fault-linearizability` | `integration quicraft_netfault` | every `TestFaults_` case: loss, delay, duplication, reordering and partitions under a linearizability check. `QUICRAFT_FAULT_SEED=<logged seed>` replays one |
-| `fuzz-proto`, `fuzz-transport`, `fuzz-waldb`, `fuzz-seal`, `fuzz-session`, `fuzz-raft`, `fuzz-batch`, `fuzz-shamir`, `fuzz-engine`, `fuzz-revocation`, `fuzz-kv` | `quicraft_fuzz` | every target in the package, one at a time, for `FUZZ_TIME` (60s) each |
+| `fuzz-host`, `fuzz-proto`, `fuzz-transport`, `fuzz-waldb`, `fuzz-seal`, `fuzz-session`, `fuzz-raft`, `fuzz-batch`, `fuzz-shamir`, `fuzz-engine`, `fuzz-revocation`, `fuzz-kv`, `fuzz-rsm` | `quicraft_fuzz` | every target in the package, one at a time, for `FUZZ_TIME` (60s) each |
 | `fuzz-all` | `quicraft_fuzz` | all of the above |
 | `ci-fuzz-seeds` | `quicraft_fuzz` | `-run=Fuzz` over `./...`: seeds and committed corpus only |
 | `ci-fuzz-mutation` | `quicraft_fuzz` | a fixed execution count per target, over the packages in `FUZZ_MUT_PKGS` |

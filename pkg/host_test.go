@@ -841,12 +841,18 @@ func TestHostClose_HandoffIsBoundedByShutdownTimeout(t *testing.T) {
 // that Drain wins drainOnce with its own ShutdownTimeout. Close and Drain
 // share Close's deadline: Close must still return within ShutdownTimeout
 // plus slack, not wait out the later Drain's full timer.
+//
+// The slack covers the teardown after the drain, which on a loaded host can
+// take a few hundred milliseconds by itself. The fault this guards against
+// returns at drainAfter plus a full ShutdownTimeout (2.9 s here), well past
+// ShutdownTimeout plus slack (2.5 s), so a slow teardown passes and the fault
+// still fails.
 func TestHostClose_ConcurrentDrainKeepsCloseDeadline(t *testing.T) {
 	const (
 		electionRTT     = 400 // 4s at transferRTTMillis
-		shutdownTimeout = 300 * time.Millisecond
-		drainAfter      = 250 * time.Millisecond
-		slack           = 150 * time.Millisecond
+		shutdownTimeout = 1500 * time.Millisecond
+		drainAfter      = 1400 * time.Millisecond
+		slack           = 1000 * time.Millisecond
 	)
 	c := newCloseCluster(t, electionRTT, shutdownTimeout)
 	leaderID, _ := c.agreedLeader(30 * time.Second)

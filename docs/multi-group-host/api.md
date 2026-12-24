@@ -579,8 +579,8 @@ worker where it can only be logged.
 | unknown to this shard | `*ReplicaNotFoundError` |
 
 **Errors:** the table above, plus `ErrClosed`, `ErrShardNotFound`,
-`*NotLeaderError`, `ErrShardNotReady`, `ErrSystemBusy`, `ErrShardPaused`,
-`ErrShardFailed` once the shard's failure latch has tripped, and `ErrCanceled` / `ErrTimeout` from `ctx`.
+`*NotLeaderError`, `ErrShardNotReady`, `ErrShardFailed` (on a leader whose shard has
+failed, whatever the target), `ErrSystemBusy`, `ErrShardPaused`, and `ErrCanceled` / `ErrTimeout` from `ctx`.
 
 ### Pause and resume
 
