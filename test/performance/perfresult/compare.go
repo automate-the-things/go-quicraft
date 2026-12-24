@@ -47,6 +47,9 @@ type ScenarioComparison struct {
 	ThroughputWinner string
 	// LatencyWinner is the system name with lowest P99 latency, empty on a tie.
 	LatencyWinner string
+	// ThroughputTie and LatencyTie tell a shared best value from missing data
+	// when there is no winner.
+	ThroughputTie, LatencyTie bool
 	// ThroughputSpeedups maps system name to speedup ratio vs the slowest.
 	ThroughputSpeedups map[string]float64
 }
@@ -100,8 +103,8 @@ func (ct *ComparisonTable) Compare() *ComparisonReport {
 
 		// Only compute winners/speedups when comparing 2+ systems.
 		if len(sc.Results) > 1 {
-			sc.ThroughputWinner = findWinner(sc.Results, metricComparators["throughput"])
-			sc.LatencyWinner = findWinner(sc.Results, metricComparators["p99_latency"])
+			sc.ThroughputWinner, sc.ThroughputTie = findWinner(sc.Results, metricComparators["throughput"])
+			sc.LatencyWinner, sc.LatencyTie = findWinner(sc.Results, metricComparators["p99_latency"])
 			computeSpeedups(sc)
 		}
 
@@ -134,11 +137,11 @@ func (ct *ComparisonTable) orderedSystems() []string {
 }
 
 // findWinner returns the system name that wins for the given metric comparator,
-// or "" when no system has a value or the best value is shared.
-func findWinner(results map[string]*ScenarioResult, mc metricComparator) string {
-	var winner string
+// or "" when no system has a value or the best value is shared, which tied
+// reports.
+func findWinner(results map[string]*ScenarioResult, mc metricComparator) (winner string, tied bool) {
 	var winnerVal float64
-	first, tied := true, false
+	first := true
 
 	for sys, r := range results {
 		val := mc.extract(r)
@@ -156,9 +159,9 @@ func findWinner(results map[string]*ScenarioResult, mc metricComparator) string 
 		}
 	}
 	if tied {
-		return ""
+		return "", true
 	}
-	return winner
+	return winner, false
 }
 
 // computeSpeedups calculates throughput speedup ratios relative to the
