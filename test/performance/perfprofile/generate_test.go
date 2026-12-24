@@ -528,7 +528,6 @@ func TestGeneratedRowShowsFailedOperations(t *testing.T) {
 	}
 }
 
-
 // TestExclusiveTableShowsFailedOperations pins that a scenario only one
 // system measured shows its failure count too: one result with Errors=1
 // renders "1 failed" in the table of that system's own scenarios.
