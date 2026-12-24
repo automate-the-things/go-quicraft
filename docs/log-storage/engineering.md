@@ -720,8 +720,13 @@ Directory fsyncs:
   may create several levels, and POSIX durability needs each new directory's
   parent synced, or a crash after an acknowledged write can take the tree with
   it and the node boots with no term and no vote. The walk is
-  `fsutil.MkdirAllSyncedWith`, run through the database's `FS`, and it reaches
-  the filesystem root when nothing above the WAL root existed.
+  `fsutil.MkdirAllSyncedWith`, run through the database's `FS`. It fsyncs the
+  parent of the deepest existing ancestor, then creates the missing levels
+  top-down, fsyncing the directory that holds each new entry before it creates
+  the next level, and fsyncs the WAL root last; it reaches the filesystem root
+  when nothing above the WAL root existed. A level is created only after the
+  entry above it is durable, so an `Open` repeated after one that failed or was
+  killed part way makes every level durable.
 - When a lazy shard creates its directory, the WAL root is fsynced.
 - After each new segment is created, the shard directory is fsynced. If that
   fails, the segment is closed and the write fails.
