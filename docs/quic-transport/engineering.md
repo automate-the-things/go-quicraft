@@ -601,9 +601,10 @@ Key properties:
   with `IncMessagesSent` and observes one `ObserveSendLatency` per write, as
   `sendFrame` does for data, without an allocation per heartbeat.
 - **Heartbeats between data frames.** The one worker per peer writes both data
-  and heartbeats. After each data frame of a batch it writes the heartbeats
-  waiting in `hbCh` (at most 16 per write), so a heartbeat waits for at most
-  the data frame being written. Data order is unchanged, and each frame keeps
+  and heartbeats. After each data frame of a batch it writes every heartbeat
+  waiting in `hbCh` when it looks (in writes of at most 16), so a heartbeat
+  waits for at most the data frame being written; heartbeats queued meanwhile
+  wait for the next frame, so a fast producer cannot hold the data back. Data order is unchanged, and each frame keeps
   its own netfault identities.
 - **Write deadline.** `sendWriteDeadline` is 2 s, kept short so a peer restart is
   detected quickly instead of stalling replication. `heartbeatWriteDeadline` is
