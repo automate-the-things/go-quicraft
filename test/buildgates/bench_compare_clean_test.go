@@ -43,7 +43,8 @@ func benchCompareCleanCheck(t *testing.T) string {
 
 // TestBenchCompareCountsUntrackedFiles runs the script's own clean check in
 // a throwaway repository (#1202): an untracked file changes what the
-// benchmark builds, so a tree holding one is not clean.
+// benchmark builds, so a tree holding one is not clean, even when the
+// repository's config hides untracked files from `git status`.
 func TestBenchCompareCountsUntrackedFiles(t *testing.T) {
 	requireTools(t, "bash", "git")
 	check := benchCompareCleanCheck(t)
@@ -84,6 +85,10 @@ func TestBenchCompareCountsUntrackedFiles(t *testing.T) {
 	}{
 		{"committed tree", func(*testing.T, string) {}, true},
 		{"one untracked file", func(t *testing.T, dir string) {
+			writeFile(t, filepath.Join(dir, "untracked.go"), "package probe\n", 0o644)
+		}, false},
+		{"untracked file hidden by status.showUntrackedFiles=no", func(t *testing.T, dir string) {
+			tagGuardGit(t, dir, env, "config", "status.showUntrackedFiles", "no")
 			writeFile(t, filepath.Join(dir, "untracked.go"), "package probe\n", 0o644)
 		}, false},
 		{"modified tracked file", func(t *testing.T, dir string) {

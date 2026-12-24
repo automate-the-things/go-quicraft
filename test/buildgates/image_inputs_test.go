@@ -32,30 +32,50 @@ import (
 // the context but the tag leaves out changes the image without changing the
 // tag, and a held image of the old content answers for the new tree.
 
+// childMakeEnv returns env without MAKEFLAGS and MFLAGS, which a `make test`
+// run passes down: with them the child make would take the caller's flags
+// (-n, -k, -e, command-line variables) and its output would not be what the
+// test reads. Each name in drop is removed too.
+func childMakeEnv(env []string, drop ...string) []string {
+	drop = append(drop, "MAKEFLAGS", "MFLAGS")
+	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
+		name, _, _ := strings.Cut(kv, "=")
+		return slices.Contains(drop, name)
+	})
+}
+
+// runChildMake runs make with args in dir under env and returns its stdout;
+// stderr is kept apart, so a warning cannot become part of a value, and is
+// returned for the failure message.
+func runChildMake(t *testing.T, dir string, env []string, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "make", append([]string{"-s", "--no-print-directory"}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = env
+	var outBuf, errBuf strings.Builder
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err = cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("make %s did not finish within 60s", strings.Join(args, " "))
+	}
+	return outBuf.String(), errBuf.String(), err
+}
+
 // makeWords returns the words of a make variable as the Makefile in dir
 // evaluates it, with the variable removed from the environment so a value
 // there cannot win over a ?= default.
 func makeWords(t *testing.T, dir, name string, env []string) []string {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "make", "-s", "--no-print-directory",
+	out, errOut, err := runChildMake(t, dir, childMakeEnv(env, name),
 		"--eval", "print-var-for-test: ; @printf '%s\\n' $("+name+")",
 		"print-var-for-test")
-	cmd.Dir = dir
-	for _, kv := range env {
-		if !strings.HasPrefix(kv, name+"=") {
-			cmd.Env = append(cmd.Env, kv)
-		}
-	}
-	out, err := cmd.CombinedOutput()
-	if ctx.Err() != nil {
-		t.Fatalf("make print %s did not finish within 60s", name)
-	}
 	if err != nil {
-		t.Fatalf("make print %s: %v\n%s", name, err, out)
+		t.Fatalf("make print %s: %v\n%s%s", name, err, out, errOut)
 	}
-	return strings.Fields(string(out))
+	return strings.Fields(out)
 }
 
 // dockerInstruction is one Dockerfile instruction with its continuation
@@ -263,36 +283,25 @@ func TestIntegrationTagFailsWithoutGit(t *testing.T) {
 		}
 		writeFile(t, p, readRepoFile(t, filepath.Join(repoRoot, f)), 0o644)
 	}
-	env := append(os.Environ(), "GIT_CEILING_DIRECTORIES="+filepath.Dir(dir))
-	env = slices.DeleteFunc(env, func(kv string) bool {
-		return strings.HasPrefix(kv, "GIT_DIR=") || strings.HasPrefix(kv, "GIT_WORK_TREE=") ||
-			strings.HasPrefix(kv, "IT_IMAGE=") || strings.HasPrefix(kv, "IT_TAG=")
-	})
+	env := childMakeEnv(os.Environ(), "GIT_DIR", "GIT_WORK_TREE", "IT_IMAGE", "IT_TAG")
+	env = append(env, "GIT_CEILING_DIRECTORIES="+filepath.Dir(dir))
 
-	run := func(dir string) (string, error) {
-		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "make", "-s", "--no-print-directory", "it-image")
-		cmd.Dir = dir
-		cmd.Env = env
-		out, err := cmd.CombinedOutput()
-		if ctx.Err() != nil {
-			t.Fatalf("make it-image did not finish within 60s")
-		}
-		return string(out), err
-	}
-
-	out, err := run(dir)
+	out, errOut, err := runChildMake(t, dir, env, "it-image")
 	if err == nil {
-		t.Fatalf("make it-image passed in a tree without .git:\n%s", out)
+		t.Fatalf("make it-image passed in a tree without .git:\n%s%s", out, errOut)
 	}
-	if !strings.Contains(out, "IT_TAG: git lists no file") {
-		t.Fatalf("make it-image failed without naming the missing git listing:\n%s", out)
+	if !strings.Contains(errOut, "IT_TAG: git lists no file") {
+		t.Fatalf("make it-image failed without naming the missing git listing:\n%s%s", out, errOut)
 	}
 
-	out, err = run(repoRoot)
+	// The tree remote-% ships, or a source archive, has no .git: there the
+	// checkout half has nothing to list and would fail for that reason alone.
+	if _, statErr := os.Stat(filepath.Join(repoRoot, ".git")); statErr != nil {
+		t.Skipf("the checkout half needs a git checkout; %s has no .git", repoRoot)
+	}
+	out, errOut, err = runChildMake(t, repoRoot, env, "it-image")
 	if err != nil {
-		t.Fatalf("make it-image failed in the checkout: %v\n%s", err, out)
+		t.Fatalf("make it-image failed in the checkout: %v\n%s%s", err, out, errOut)
 	}
 	if !regexp.MustCompile(`^go-quicraft-ci-it:[0-9a-f]{16}\n$`).MatchString(out) {
 		t.Fatalf("make it-image in the checkout printed %q, want go-quicraft-ci-it:<16 hex>", out)
