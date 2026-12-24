@@ -481,7 +481,7 @@ func newTagGuardRepos(t *testing.T) (work, remote string, env []string) {
 	if err := os.WriteFile(globalCfg, nil, 0o644); err != nil {
 		t.Fatalf("write gitconfig: %v", err)
 	}
-	env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+globalCfg)
+	env = gitFixtureEnv(append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+globalCfg))
 	tagGuardGit(t, base, env, "init", "-q", "--bare", remote)
 	tagGuardGit(t, work, env, "init", "-q", "-b", "main", ".")
 	// No background gc or maintenance on either side: a detached gc left

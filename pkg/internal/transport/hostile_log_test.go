@@ -130,7 +130,11 @@ func TestSendQueueWorker_SurvivesAbnormalExits(t *testing.T) {
 
 			sq := tr.getOrCreateSendQueue("127.0.0.1:9")
 			sq.ch <- proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2}
-			<-exiting
+			select {
+			case <-exiting:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the send queue worker never resolved the first message")
+			}
 			sq.ch <- proto.Message{Type: proto.Replicate, ShardID: 1, From: 1, To: 2, Term: 2}
 			select {
 			case <-resolved:

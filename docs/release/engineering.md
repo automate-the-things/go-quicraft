@@ -1,0 +1,191 @@
+# The final release candidate
+
+> **Status: REFERENCE** · Scope: what must be true before, at and after the
+> final v1.0.0 release candidate, how it is cut, and what `release.yml`
+> publishes · Last verified: 2026-12-23
+
+go-quicraft stops at its release candidate: nothing is tagged v1 before
+go-trusted-platform is ready. The v1.0.0 conditions are in
+[SPEC.md, Release criteria](../SPEC.md#release-criteria).
+
+`VERSION` is 1.0.0-rc.2, so the final candidate is v1.0.0-rc.3 or later. `<rc>`
+below is its tag. The **Exists** column says whether the proof is in this
+repository today; the rows' plans are in [`docs/plans/`](../plans/).
+
+## What is not automated
+
+- The long fault-injection run of item 14. No workflow runs it and no script
+  records it.
+- The check that nothing but `VERSION`, the changelog and `docs/` changed since
+  the candidate (item 20). `make release` does not make it.
+- The linearizability suite under faults (`make ci-fault-linearizability`) on
+  the release tag. `release.yml` does not run it; its process-crash gate runs
+  only `make test-clusterproof` and `test/durable`.
+- The seven green nights (item 6), the issue list (item 8), the benchmark
+  comparison (item 16) and everything on go-qrdb's side (items 17 and 18): a
+  person checks each one.
+- The signature of the tag inside `release.yml`. The Makefile recipe verifies
+  the signatures before it pushes; the workflow checks the tag's form, its
+  `VERSION` file and its changelog section. For a candidate or final tag it
+  also requires a successful `main` push run of `ci.yml` on the tagged commit
+  or, for a release commit pushed with its tag, on the commit it was cut from;
+  a hand-made alpha is not checked.
+
+## A. Before the candidate is cut
+
+| # | What must be true | Proof | Exists |
+|---|---|---|---|
+| 1 | A replica never campaigns with an outdated membership | `make test-raft`; `TestClusterSim_FindsTwoLeadersWithoutTheConfigGate` | yes |
+| 2 | A replica that lost its log cannot cost acknowledged writes | `TestLostLog_*` in `make ci-netfault`; `TestRepair_*` in `make test` | only `TestRepair_*` |
+| 3 | Log memory is bounded by default, and a full shard recovers | `TestLogMemory_*` in `make test` and in `make ci-integration` | only the ones in `make test` |
+| 4 | The two-build upgrade test runs in CI, and so does a test for every build tag | `make ci-nextwire`, `make test-upgrade`, `TestEveryBuildTagIsRunByATarget` | yes |
+| 5 | The checker runs under live faults | `make ci-fault-linearizability` | yes |
+| 5a | A stopped replica continues under another data directory with the same replica ID, and a moved directory started without the call is refused (adds record type `0x10` before formats freeze) | `TestRelocate*` in `make test`, `TestRelocate_KilledAtEveryStep` in `make ci-errfs`, `TestRelocate_ThreeReplicasUnderLoad` in `make ci-integration` | no |
+| 5b | With a peer-verification hook on both sides a cluster elects and replicates; a peer with no proof, a failing proof or a proof from another connection is refused; a build with no hook and rc.2 still form one cluster | `TestPeerProof_*` in `make test`, `TestPeerVerifier_*` in `make ci-integration`; `make test-upgrade` | yes |
+| 6 | The consensus nightly is green 7 nights in a row on `main` | `consensus-nightly.yml` | yes |
+| 7 | The scan nightly is green | `nightly.yml`; its failures are dependency updates and scans, and each is landed or refused | yes |
+| 8 | No open issue or pull request is major or serious | The issue list | by hand |
+| 9 | Every suite passes on one `main` commit | `make ci-full`, `make test-clusterproof`, and the `CI Gate` of that commit; `release.yml` checks the CI run of that commit | yes |
+| 10 | The public API is final | `API_BASE=v1.0.0-rc.2 make api-check`, every listed change reviewed | yes |
+| 11 | All texts give one rule for formats and upgrades, and every row says what is true | `docs/SPEC.md`, the changelog and the runbooks are read once against the code | by hand |
+
+## B. Cutting it
+
+| # | What must be true | Proof | Exists |
+|---|---|---|---|
+| 12 | The candidate is signed and tagged, and its wire and disk layouts agree with the previous candidate | `make release-candidate VERSION=<rc>` | yes |
+| 13 | Every release gate passes on the tag, the upgrade and process-crash gates included | `release.yml`; the process-crash gate runs `make test-clusterproof` and `test/durable` | yes |
+
+### The recipe
+
+`make release-candidate VERSION=vX.Y.Z-rc.N` runs on a clean `main` that equals
+the remote's `main`. `RELEASE_REMOTE` names the remote (default `dev`),
+`RELEASE_ALLOWED_SIGNERS` the allowed-signers file, and `CHANGELOG.md` must
+already hold a section for the version. The recipe:
+
+0. Checks the version's form, the branch, a clean tree and the local `main`
+   against the remote's `main` before any gate runs, and records that commit.
+   The record of an earlier run is removed first, before any check, so no
+   later run reads it. A failed check writes nothing, and so does a `git status` that fails or a
+   version that is more than one line of the target's form.
+1. Checks the wire version and the on-disk formats against the newest published
+   tag that is not an alpha. Both scripts run in a temporary worktree of the
+   recorded commit, never the checkout, so an uncommitted or unlanded edit to
+   a gate script cannot run.
+2. Runs the upgrade test from the previous candidate to this commit
+   (`test/upgrade/previous-candidate.sh` picks it and its tag signature is
+   verified). Only the tested commit can be released.
+3. Writes `VERSION`, pins the root requirement in `contrib/dragonboat/go.mod`,
+   and makes one signed commit and three signed tags: `<rc>`,
+   `test/performance/<rc>` and `contrib/dragonboat/<rc>`.
+4. Verifies the signatures, pushes the commit and the tags in one atomic push,
+   and reads them back.
+
+`make release` does the same for a final version, without step 2; the workflow's
+`upgrade` job makes that check on the tag. Step 3 makes every check of step 0
+again, because time passes while the gates run. One commit is checked, gated
+and released: the upgrade test runs only on the recorded commit, and step 3
+writes nothing unless `main` is still that commit, so a `main` that moves while
+the gates run, locally or on the remote, stops the release before `VERSION` is
+written. A missing record stops it too. The record is one file in the
+checkout's git directory, so only one release may run in a checkout at a
+time: a second run removes and rewrites the first one's record. `make
+release-alpha` runs none of steps 0, 1 and 2 and reads no record, and neither
+it nor `make release` runs the upgrade test's check of step 3, even with
+`REL_UPGRADE_GATE` set in the environment. Separately, `release-on-push.yml` publishes an alpha from
+each push to `main` whose CI run passed. Its tags are made by the workflow and
+are not signed. Rerunning a CI run whose release is already published
+dispatches nothing and ends successfully.
+
+### What `release.yml` does with the tag
+
+Before the gates, the `validate` job requires, for a candidate or final tag,
+a successful `main` push run of `ci.yml` on the tagged commit or, for a release
+commit pushed with its tag, on the commit it was cut from; a hand-made alpha is
+not checked.
+
+The gates are lint, security, trivy, integration, netfault, errfs, mixed wire
+versions, upgrade, process-crash, FIPS, 0-RTT, fuzz, the nested modules and
+`contrib/dragonboat`. The build job then runs the race suite with a 91% coverage
+floor.
+
+The build job also generates a CycloneDX JSON SBOM for each source module and
+uploads them, unsigned, to the workflow run. A separate publish job in the
+`release` Actions environment signs each SBOM and attaches it with its detached
+SSH signature to the GitHub release. Configure that environment to require
+release-owner approval and to allow only protected release tags. The release
+owner provisions the environment secret `RELEASE_SIGNING_KEY` with the release
+private key and the environment variable `RELEASE_SBOM_ALLOWED_SIGNERS` with
+the corresponding public allowed-signers line, using principal
+`go-quicraft-release`. That line has exactly three fields (principal, key type,
+key); a trailing key comment fails publication. The signing key must also be authorized by the
+canonical Git release trust anchor, `.release-allowed-signers` in the
+approved commit. For a public source export, the release owner provisions
+the environment variable `RELEASE_ALLOWED_SIGNERS` with the contents of
+the same allowed-signers file used for the maintainer's Git release.
+The tracked anchor takes precedence when present. A missing verifier or
+a missing or untrusted key fails publication.
+
+The GitHub release holds:
+
+| Asset | Signed |
+|---|---|
+| `go-quicraft-linux-amd64.a`, `go-quicraft-linux-arm64.a` | no |
+| `SHA256SUMS`, over the two archives | no |
+| one `.cdx.json` per source module, and one each for the `toolchain` and `integration` images | yes, a `.cdx.json.sig` beside each |
+| `sbom-allowed-signers` | no; compare its key as described below |
+
+The images go to `ghcr.io/<owner>/<repository>/toolchain:<tag>` and
+`integration:<tag>`, after a vulnerability scan and a scan of their history. An
+alpha, beta or rc tag is published as a prerelease.
+
+### Verify an SBOM
+
+The GitHub release includes the public `sbom-allowed-signers` file as an asset.
+Obtain the trusted release-key fingerprint from the release owner independently
+of the release download and confirm that the public key in that file matches
+it. To verify a downloaded SBOM and its adjacent signature, use:
+
+```sh
+ssh-keygen -Y verify -f sbom-allowed-signers \
+  -I go-quicraft-release -n go-quicraft-sbom \
+  -s root.cdx.json.sig < root.cdx.json
+```
+
+The same command applies to each module's `.cdx.json` and `.cdx.json.sig`
+asset pair, and to the `toolchain.cdx.json` and `integration.cdx.json` image
+SBOMs the publish job builds, scans and signs before it pushes the images. The
+registry at times denies the first push of a new package, so each image push is
+tried up to four times, 30 seconds apart, with the tag checked again before
+every attempt. On an automatic alpha the tags of the nested modules are checked
+with the root tag, before each push and just before the release is created. The
+module paths are encoded in the asset names. On a clean
+checkout, `make integration-test-sbom` exercises SBOM generation for the
+actual modules and signature verification with a temporary test key.
+
+## C. On the candidate's own commit
+
+| # | What must be true | Proof | Exists |
+|---|---|---|---|
+| 14 | The long fault-injection run passes: 60 machine-hours, different seeds, no violation and no "unknown" | A run of `make ci-fault-linearizability` on `<rc>` for that time, and its record | the suite, not the long run or the record |
+| 15 | A cluster upgrades from rc.2 to `<rc>` on its own data, under load, with and without encryption | The `upgrade` job of `release.yml`; `make test-upgrade` on the tag | yes |
+| 16 | It is no slower than rc.2 on the append, commit and apply paths | `make bench-compare BASELINE=v1.0.0-rc.2` on a quiet machine, with benchstat. A loss above 5% is explained or fixed | yes |
+| 17 | go-qrdb is green on it | In go-qrdb, on a branch that requires `<rc>`: `make build`, `make lint`, `make test`, `make integration-test`, `make integration-test-features` | in go-qrdb |
+| 18 | go-qrdb runs on it in staging for 7 days without a Raft fault, with one node replaced and one upgrade from its current release | go-qrdb's staging record; no shard failure, no lost write, no unexplained election | in go-qrdb |
+
+When C passes, the candidate is final.
+
+**If an item in C fails:** fix it on `main`, cut the next candidate and repeat B
+and C in full. A fix is never carried on old evidence.
+
+Move go-qrdb to rc.2 before the candidate exists, so that only the last step of
+item 17 needs `<rc>`.
+
+## D. Later, when go-trusted-platform is ready for v1
+
+| # | What must be true | Proof | Exists |
+|---|---|---|---|
+| 19 | go-enclave has a public release: its types are part of go-quicraft's public API | The release | no |
+| 20 | Nothing but `VERSION`, the changelog and `docs/` changed since `<rc>` | A comparison with `<rc>`. If anything else changed, cut a new candidate and repeat B and C | by hand |
+| 21 | Formats are frozen from this release | `TestWireLayoutGolden`, and a disk-format gate that treats v1.0.0 as the frozen baseline | only `TestWireLayoutGolden` |
+| 22 | The owner signs off | Then `make release VERSION=v1.0.0` | by hand |

@@ -247,8 +247,10 @@ func buildMTLSTLS(mtls *MTLSConfig, checker *revocation.Checker) (*tlsPair, erro
 		MinVersion:       tls.VersionTLS13,
 		CurvePreferences: curves,
 		VerifyConnection: verifyConn,
-		// Session cache enables TLS session ticket resumption, reducing
-		// reconnect handshakes from 2 RTTs to 1 RTT. The LRU cache size
+		// Session cache enables TLS session ticket resumption. A TLS 1.3
+		// handshake takes one round trip with and without resumption;
+		// resumption saves the certificate exchange and its signature
+		// work. The LRU cache size
 		// of 256 covers typical cluster sizes with headroom for churn.
 		ClientSessionCache: tls.NewLRUClientSessionCache(256),
 	}

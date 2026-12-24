@@ -206,8 +206,8 @@ func TestInMemRateLimiter_FollowerGC(t *testing.T) {
 	rl.SetFollowerState(2, 101)
 	rl.SetFollowerState(3, 50)
 
-	// Advance past gcTick to trigger GC.
-	for i := 0; i <= int(gcTick)+1; i++ {
+	// Advance past two report intervals to trigger GC.
+	for i := 0; i <= 2*int(DefaultReportInterval)+1; i++ {
 		rl.Tick()
 	}
 
@@ -233,7 +233,7 @@ func TestInMemRateLimiter_FollowerGC(t *testing.T) {
 
 func TestInMemRateLimiter_Reset(t *testing.T) {
 	rl := NewInMemRateLimiter(100)
-	rl.Set(101)
+	rl.Set(50)
 	rl.SetFollowerState(2, 200)
 	// Advance past debounce.
 	for i := 0; i < int(ChangeTickThreshold)+2; i++ {
@@ -245,12 +245,11 @@ func TestInMemRateLimiter_Reset(t *testing.T) {
 	}
 	tick := rl.GetTick()
 
-	// Reset clears follower states, the limited flag, and the local size.
-	// The local size belongs to the previous term, so backpressure
-	// accounting starts clean after a leadership transition.
+	// Reset clears follower states and the limited flag, and keeps the
+	// local size: the entries it counts are still in memory.
 	rl.Reset()
-	if rl.Get() != 0 {
-		t.Fatalf("Get = %d, want 0 after reset", rl.Get())
+	if rl.Get() != 50 {
+		t.Fatalf("Get = %d, want 50 after reset", rl.Get())
 	}
 	if rl.IsLimited() {
 		t.Fatal("IsLimited should be false after Reset")

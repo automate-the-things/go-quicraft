@@ -103,9 +103,11 @@ type RepairResult struct {
 	// BytesDiscarded is how much of the named segment was cut away.
 	BytesDiscarded int64
 
-	// SegmentsDeleted lists the higher-numbered segments removed from the same
-	// shard. They sit above a truncation point, so they are unreachable by the
-	// prefix-validity rule whatever they contain.
+	// SegmentsDeleted lists the higher-numbered segments removed or emptied in
+	// the same shard. They sit above a truncation point, so they are
+	// unreachable by the prefix-validity rule whatever they contain. A Repair
+	// that fails after it has started deleting still lists the segments
+	// already removed or emptied, beside the error.
 	SegmentsDeleted []uint64
 }
 
@@ -206,6 +208,7 @@ func Repair(dir string, target RepairTarget, opts ...Option) (RepairResult, erro
 	// — readmitting exactly the records the operator authorized destroying, with
 	// a hole where the cut was. That is the double-vote case syncDirFS exists
 	// for, arrived at from the one code path an operator drives by hand.
+	//
 	// The cut destroys acknowledged records, so the shard's acknowledged mark
 	// is left ahead of the log first: the next Open holds every replica of the
 	// shard (see acked.go). A crash before the cut leaves the corruption, and
@@ -213,11 +216,25 @@ func Repair(dir string, target RepairTarget, opts ...Option) (RepairResult, erro
 	if err := markRepairedShard(o.fs, dir, target.ShardIndex, target.SegmentID, cleanEnd); err != nil {
 		return RepairResult{}, err
 	}
-	if err := shard.discardSegmentsAbove(orphans); err != nil {
-		return RepairResult{}, err
+	// A failure from here on is reported with the segments already gone, so
+	// the operator's record of what this node lost is complete even when the
+	// repair stopped part way: a failed discard lists the segments it removed
+	// or emptied before it stopped (removed or emptied, but not proven durable,
+	// when the directory fsync is what failed), and a failed truncation lists
+	// them all.
+	if discarded, err := shard.discardSegmentsAbove(orphans); err != nil {
+		return RepairResult{SegmentsDeleted: discarded}, err
+	}
+	// With nothing to discard, discardSegmentsAbove returns without an fsync.
+	// An earlier repair may have unlinked the segments and then failed to
+	// fsync the directory, so it is fsynced here before the cut.
+	if len(orphans) == 0 {
+		if err := syncDirFS(shard.fs, shard.dir); err != nil {
+			return RepairResult{}, err
+		}
 	}
 	if err := shard.truncateCorruptSegment(target.SegmentID, cleanEnd); err != nil {
-		return RepairResult{}, &RecoveryError{SegmentID: target.SegmentID, Err: err}
+		return RepairResult{SegmentsDeleted: orphans}, &RecoveryError{SegmentID: target.SegmentID, Err: err}
 	}
 
 	slog.Warn("waldb: WAL repair complete; this node has lost its most recent "+

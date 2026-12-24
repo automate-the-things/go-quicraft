@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/raft"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
@@ -593,8 +594,9 @@ func (w *commitWorker) processBatch() {
 
 // saveBatch writes the batch to LogDB, retrying a failed SaveState with the
 // backoff schedule. It never retries the sealed barrier's refusal, which no
-// retry clears before the unseal, nor a shard's refused hard state, which is
-// refused again on any retry; processBatch settles both. cancelled reports
+// retry clears before the unseal, nor a refusal that names its shard
+// (isShardRefusal), which is refused again on any retry; processBatch settles
+// both. cancelled reports
 // that shutdown fired during a backoff, with saveErr the last failure. In
 // memory mode (logdb == nil) nothing is converted or persisted.
 func (w *commitWorker) saveBatch() (cancelled bool, saveErr error) {
@@ -1146,10 +1148,6 @@ func (w *commitWorker) recoverAbnormalExit(cause error, workSignal *WorkSignal) 
 	w.clearBatch()
 }
 
-// invalidatePersistedStateLocked gives back the hard-state durability claim
-// GetUpdate took for node's extracted update, with node.raftMu held: the
-// commit worker reaches the Peer only under it. A node without a Peer has no
-// claim to give back.
 // discardCommitInFlight tells node's peer that the update commitPending
 // covers will not reach Peer.Commit (raft.Peer.DiscardCommitInFlight), so the
 // fold paths stop waiting on that batch. Every site that clears commitPending
@@ -1167,6 +1165,10 @@ func discardCommitInFlight(node *Node) {
 	node.peer.DiscardCommitInFlight()
 }
 
+// invalidatePersistedStateLocked gives back the hard-state durability claim
+// GetUpdate took for node's extracted update, with node.raftMu held: the
+// commit worker reaches the Peer only under it. A node without a Peer has no
+// claim to give back.
 func invalidatePersistedStateLocked(node *Node) {
 	if node == nil || node.peer == nil {
 		return
@@ -1264,7 +1266,7 @@ func (w *commitWorker) executePiggyback(node *Node, piggyback proto.Update) bool
 	w.orderedMsgSplitBuf = w.orderedMsgSplitBuf[:0]
 	if len(piggyback.Messages) > 0 {
 		for j := range piggyback.Messages {
-			if proto.IsFreeOrder(&piggyback.Messages[j]) {
+			if raft.IsFreeOrder(&piggyback.Messages[j]) {
 				w.freeOrderBuf = append(w.freeOrderBuf, piggyback.Messages[j])
 			} else {
 				w.orderedMsgSplitBuf = append(w.orderedMsgSplitBuf, piggyback.Messages[j])
@@ -1296,8 +1298,9 @@ func (w *commitWorker) executePiggyback(node *Node, piggyback proto.Update) bool
 			return true
 		}
 		if saveErr != nil && isShardRefusal(saveErr) {
-			// The store refused this shard's hard state: no retry changes
-			// it, so the shard fails as a refused batch save does. Nothing
+			// The store refused this shard's update with a refusal that
+			// names its shard: no retry changes it, so the shard fails as a
+			// refused batch save does. Nothing
 			// is requeued and the step worker is not woken: the ordered
 			// messages are owed to the refused write and are dropped.
 			w.failSaveState(node, piggyback, shardCause(saveErr, piggyback.ShardID))
@@ -1410,8 +1413,8 @@ func (w *commitWorker) executePiggyback(node *Node, piggyback proto.Update) bool
 // savePiggybackState persists the piggyback's hard state. It retries with the
 // same backoff schedule as the batch path — a transient fsync hiccup should
 // not give up on the first attempt — but never retries the sealed barrier's
-// refusal, which no retry can clear before the unseal, nor a refused hard
-// state (isShardRefusal), which no retry clears at all.
+// refusal, which no retry can clear before the unseal, nor a refusal that
+// names its shard (isShardRefusal), which no retry clears at all.
 func (w *commitWorker) savePiggybackState(piggyback *proto.Update) error {
 	stateUpdate := []logdb.Update{{
 		ShardID:   piggyback.ShardID,

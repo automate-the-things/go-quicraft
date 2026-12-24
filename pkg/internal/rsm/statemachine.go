@@ -28,6 +28,7 @@ import (
 	"sync/atomic"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/session"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/supervise"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 )
@@ -179,8 +180,8 @@ type StateMachine struct {
 	// made for each entry. This field mirrors Config.ZeroCopyEntryCmd.
 	zeroCopyEntryCmd bool
 
-	// logger receives the session-policy disagreement report
-	// (logPolicyDisagreement); nil means the process slog default. Set once,
+	// logger receives every message the StateMachine logs (see log); nil
+	// means the process slog default. Set once,
 	// at construction, through WithLogger.
 	logger *slog.Logger
 
@@ -226,8 +227,9 @@ type StateMachine struct {
 	//
 	// Cost on the basic tier: a local read parks behind an in-flight Apply,
 	// which during follower catch-up can carry up to maxEntriesToApplySize of
-	// entries, and sync.RWMutex has no context-aware acquire, so a deadline is
-	// not observed while blocked here. An implementation that needs
+	// entries. A read with a context (Lookup, NALookupBufContext) waits for the
+	// guard through rlockContext and returns when its context is done; once
+	// it holds the guard the lookup itself is not interrupted. An implementation that needs
 	// finer-grained concurrency should implement sm.ConcurrentStateMachine,
 	// which is exactly the choice the tiers exist to offer.
 	readGuard sync.RWMutex
@@ -361,6 +363,16 @@ func NewStateMachine(
 	// session manager with limits it is about to replace.
 	s.sessionPolicy = s.effectiveSessionPolicy()
 	if err := s.checkSessionPolicy(s.sessionPolicy); err != nil {
+		// The factory may already hold resources (a store it opened in the
+		// constructor); the caller never gets this StateMachine to close, so
+		// close what the factory made here. Open was never called on it.
+		if cerr := wrapper.Close(context.Background()); cerr != nil {
+			logger := s.log()
+			supervise.LogContained(func() {
+				logger.Warn("state machine close failed after a session policy mismatch",
+					"shard_id", shardID, "replica_id", replicaID, "error", cerr)
+			})
+		}
 		return nil, err
 	}
 	s.sessions = session.NewManager(
@@ -378,6 +390,15 @@ func WithLogger(l *slog.Logger) Option {
 	return func(s *StateMachine) {
 		s.logger = l
 	}
+}
+
+// log returns the logger every message of the StateMachine goes to: the one
+// given with WithLogger, or the process slog default without one.
+func (s *StateMachine) log() *slog.Logger {
+	if s.logger != nil {
+		return s.logger
+	}
+	return slog.Default()
 }
 
 // effectiveSessionPolicy returns the policy the apply path must use: the
@@ -438,21 +459,24 @@ func (s *StateMachine) refreshSessionPolicy() error {
 // MaxTotalSessions and MaxResponsesPerSession bound this process's memory, and a
 // committed value above the local one is a resource decision taken elsewhere.
 // The error names the first disagreeing config.Config setting and both values.
+//
+// The refusal is also logged, through supervise.LogContained: the logger is
+// user code, and it must not hold the shard start or the apply path that is
+// being refused.
 func (s *StateMachine) checkSessionPolicy(committed proto.SessionPolicy) error {
 	err := sessionPolicyMismatch(s.localPolicy, committed)
 	if err == nil {
 		return nil
 	}
-	logger := s.logger
-	if logger == nil {
-		logger = slog.Default()
-	}
-	logger.Error("rsm: refusing the shard: this node's session settings disagree "+
-		"with the shard's committed session policy",
-		"shardID", s.shardID,
-		"replicaID", s.replicaID,
-		"error", err,
-	)
+	logger, shardID, replicaID := s.log(), s.shardID, s.replicaID
+	supervise.LogContained(func() {
+		logger.Error("rsm: refusing the shard: this node's session settings disagree "+
+			"with the shard's committed session policy",
+			"shardID", shardID,
+			"replicaID", replicaID,
+			"error", err,
+		)
+	})
 	return err
 }
 
@@ -642,10 +666,13 @@ func (s *StateMachine) applyLocked(entries []proto.Entry, results []sm.Result) e
 	// down against its own counter (internal/engine, ErrApplyGap), stated as
 	// an upper bound rather than an equality because the two layers see
 	// different streams: the worker filters entries at or below its marker
-	// before checking, whereas an already-applied entry that reaches here is
-	// the documented on-disk replay case and stays a no-op.
+	// before checking, whereas an already-applied entry can reach here: the
+	// documented on-disk replay case. It is a no-op only for the applied
+	// index, which never moves back (advanceLastApplied); the entry is not
+	// filtered, so the user state machine's Update is called again for an
+	// entry at or below lastApplied and must tolerate it.
 	if prev := s.lastApplied.Load(); entries[0].Index > prev+1 {
-		slog.Error("rsm: committed entry gap before apply",
+		s.log().Error("rsm: committed entry gap before apply",
 			"shardID", s.shardID,
 			"replicaID", s.replicaID,
 			"last_applied", prev,
@@ -739,7 +766,7 @@ func (s *StateMachine) advanceLastApplied(idx uint64) {
 // results must be pre-allocated with
 // len(results) == len(entries).
 //
-//nolint:gocyclo // the classification loop is not a per-entry function: it reads and mutates six pieces of BATCH-scoped state (admittedThisBatch, batchSeen, mirrors, sessionLifecycleAt and the three reused smEntries/smResults/indexMap buffers), and four of those are keyed by the entry's POSITION in the batch, which the second loop then resolves against. Extracting the body would have to thread all of it through the helper or hoist it into a struct — relocating the state rather than reducing it
+//nolint:gocyclo // the classification loop is not a per-entry function: it reads and mutates BATCH-scoped state it shares with the flush closure (the pending client set and the three reused smEntries/smResults/indexMap buffers), and indexMap holds each admitted entry's POSITION in the batch, which flushSubBatch resolves the results back against. Extracting the body would have to thread all of it through the helper or hoist it into a struct — relocating the state rather than reducing it
 func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) error {
 	// Build the filtered entry list and result mapping.
 	// We convert proto.Entry to sm.Entry for the user SM, skipping
@@ -894,7 +921,7 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 				// Both conditions map to SESSION_EXPIRED per Raft PhD Figure 6.1, step 3:
 				// "Reply SESSION_EXPIRED if no record of clientId or if response
 				// for client's sequenceNum already discarded."
-				slog.Warn("rsm: session error, returning SESSION_EXPIRED",
+				s.log().Warn("rsm: session error, returning SESSION_EXPIRED",
 					"shardID", s.shardID,
 					"replicaID", s.replicaID,
 					"clientID", entry.ClientID,
@@ -932,7 +959,7 @@ func (s *StateMachine) applyBatch(entries []proto.Entry, results []sm.Result) er
 			// (index/series driven, no wall clock).
 			if err := s.sessions.CanRecord(
 				entry.ClientID, entry.RespondedTo, 0); err != nil {
-				slog.Warn("rsm: session response cache full, returning SESSION_EXPIRED",
+				s.log().Warn("rsm: session response cache full, returning SESSION_EXPIRED",
 					"shardID", s.shardID,
 					"replicaID", s.replicaID,
 					"clientID", entry.ClientID,
@@ -1038,7 +1065,7 @@ func (s *StateMachine) flushSubBatch(entries []proto.Entry, results []sm.Result,
 			if !errors.Is(err, session.ErrSessionNotFound) {
 				return err
 			}
-			slog.Warn("rsm: session removed within apply batch, response not cached",
+			s.log().Warn("rsm: session removed within apply batch, response not cached",
 				"shardID", s.shardID,
 				"replicaID", s.replicaID,
 				"clientID", entry.ClientID,
@@ -1160,11 +1187,14 @@ func (s *StateMachine) NALookupBufContext(ctx context.Context, key []byte) (resu
 		return nil, nopRelease, false, ErrClosed
 	}
 
-	// Fast path: try NALookupInto with a pooled buffer.
+	// Fast path: try NALookupInto with a pooled buffer. lookupNAGuarded
+	// releases the read guard with defer, so a lookup that panics or calls
+	// runtime.Goexit leaves no lock held; the panic still propagates, and the
+	// pooled buffer the panicking lookup was writing into is not returned.
 	poolBuf := lookupBufPool.Get().(*[]byte)
-	filled, ok, lookupErr := s.sm.NALookupInto(key, *poolBuf)
-	if ok {
-		s.readGuard.RUnlock()
+	filled, path, lookupErr := s.lookupNAGuarded(key, poolBuf)
+	switch path {
+	case naPathInto:
 		if lookupErr != nil {
 			// Return the pool buffer unused on error.
 			*poolBuf = (*poolBuf)[:0]
@@ -1186,18 +1216,47 @@ func (s *StateMachine) NALookupBufContext(ctx context.Context, key []byte) (resu
 			})
 		}
 		return filled, rel, true, nil
+	case naPathAlloc:
+		return filled, nopRelease, true, lookupErr
+	default:
+		return nil, nopRelease, false, nil
 	}
+}
 
+// naLookupPath says which state machine call answered lookupNAGuarded.
+type naLookupPath uint8
+
+const (
+	// naPathNone: neither NALookupInto nor NALookup is supported.
+	naPathNone naLookupPath = iota
+	// naPathInto: NALookupInto answered into the pooled buffer.
+	naPathInto
+	// naPathAlloc: NALookupInto is not supported and NALookup answered
+	// with a buffer of its own; the pooled buffer is already back in the pool.
+	naPathAlloc
+)
+
+// lookupNAGuarded runs the state machine's NALookupInto into poolBuf and,
+// when that is not supported, returns poolBuf to the pool and runs NALookup.
+// The caller holds the read guard; lookupNAGuarded releases it with defer, so
+// it is released before the result reaches the caller and also when the
+// state machine panics or calls runtime.Goexit. A panic propagates, and
+// poolBuf is then not returned to the pool: the state machine may still hold
+// it.
+func (s *StateMachine) lookupNAGuarded(key []byte, poolBuf *[]byte) ([]byte, naLookupPath, error) {
+	defer s.readGuard.RUnlock()
+	filled, ok, err := s.sm.NALookupInto(key, *poolBuf)
+	if ok {
+		return filled, naPathInto, err
+	}
 	// NALookupInto not supported — return the pool buffer unused.
 	lookupBufPool.Put(poolBuf)
-
 	// Slow path: fall back to standard NALookup (allocates).
-	result2, ok2, err2 := s.sm.NALookup(key)
-	s.readGuard.RUnlock()
-	if ok2 {
-		return result2, nopRelease, true, err2
+	result, ok, err := s.sm.NALookup(key)
+	if ok {
+		return result, naPathAlloc, err
 	}
-	return nil, nopRelease, false, nil
+	return nil, naPathNone, nil
 }
 
 // nopRelease is a no-op release function returned when no pool buffer was used.

@@ -1,11 +1,14 @@
 # Seal and barrier: usage
 
-> **Status: NORMATIVE** · Scope: go-quicraft `pkg/seal` · Last verified: 2026-10-20
+> **Status: NORMATIVE** · Scope: go-quicraft `pkg/seal` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 This page is for someone embedding go-quicraft and turning on at-rest
-encryption. Encryption is opt-in: a `Host` built without a barrier writes
-plaintext WAL records and snapshots.
+encryption. `NewHost` makes you choose: pass `WithBarrier` (and, for per-shard
+keys, `WithShardBarriers`) to encrypt WAL records and snapshots, or
+`WithoutEncryption` to declare that they are plaintext. With none of the three
+it fails with `ErrAtRestEncryptionUnspecified`; with both `WithBarrier` and
+`WithoutEncryption` it fails with `ErrAtRestEncryptionConflict`.
 
 ## Before you start
 
@@ -18,7 +21,8 @@ You are making two independent decisions, and they compose freely.
 
 You also need:
 
-- Go 1.27.4 or later.
+- Go 1.27.5 or later, and the module:
+  `go get github.com/jeremyhahn/go-quicraft/pkg@v1.0.0-rc.2`.
 - An `RLIMIT_MEMLOCK` large enough for the protected key buffers. Containers
   often ship with a small default.
 - A decision about the algorithm. Read the next section before writing any
@@ -218,7 +222,7 @@ if err := barrier.Reset(); err != nil {
 // Delete any blob you already persisted, then Initialize again.
 ```
 
-`Reset` only works on a first boot: a key this process created with
+`barrier.Reset` only works on a first boot: a key this process created with
 `Initialize`, with no blob loaded since and no rotation. It never touches what
 you persisted, and the next `Initialize` creates an unrelated root key, so
 anything encrypted under the discarded one is unreadable.
@@ -231,10 +235,13 @@ host, err := quicraft.NewHost(cfg, quicraft.WithBarrier(barrier))
 if err != nil {
     return err
 }
+```
 
-// Per-shard barriers, for per-tenant snapshot keys. The default write-ahead log
-// keeps one key, so the host-wide barrier goes alongside the resolver and
-// encrypts every shard's log records:
+Or per-shard barriers, for a separate snapshot key per shard. The default write-ahead log
+keeps one key, so the host-wide barrier goes alongside the resolver and encrypts
+every shard's log records. `barriers` is your own `map[uint64]*seal.Barrier`:
+
+```go
 host, err := quicraft.NewHost(cfg,
     quicraft.WithBarrier(barrier),
     quicraft.WithShardBarriers(func(shardID uint64) quicraft.Barrier {
@@ -492,12 +499,16 @@ minEpoch := min(minWALEpoch, minSnapshotEpoch, minInFlightEpoch)
 n, err := barrier.PurgeEpochsBefore(ctx, minEpoch)
 ```
 
+The three inputs are yours: the oldest epoch any retained WAL segment, any
+retained snapshot and any transfer in progress still needs.
+
 **Do this.** It is not housekeeping. Every restart without an injected
-invocation counter costs you one epoch, `KnownEpochs` grows by one each time,
-and `SetSealedRootKey` refuses a blob naming more than 4096 epochs. A node in a
-crash loop reaches that in minutes rather than years and then cannot start at
-all, needing bespoke tooling to recover. The barrier logs at ERROR once the
-set passes half the bound.
+invocation counter costs you one epoch, and `KnownEpochs` grows by one each
+time. At 4096 epochs `Rotate` is refused with `ErrKnownEpochsExhausted`; the
+next restart then cannot rotate either, so the node still loads and decrypts but
+every encrypting write fails with `ErrInvocationLimitExceeded` until you purge
+and rotate. A node in a crash loop gets there quickly. The barrier logs at ERROR
+once the set passes half the bound.
 
 The host purges the `WithBarrier` barrier itself only when
 `HostConfig.MaxRetainedEpochs` is set: after each rotation it performs, and
@@ -604,15 +615,36 @@ request.
 ## Troubleshooting
 
 **Every `Encrypt` returns `ErrInvocationLimitExceeded` right after a restart**:
-you have no `StatePersister`. The invocations already spent under the loaded
+`Unseal` could not rotate to a fresh epoch. You have no `StatePersister`, the
+persister returned an error, or the known-epoch set is full
+(`ErrKnownEpochsExhausted`, below). The invocations already spent under the loaded
 epoch are unknowable, and the barrier will not encrypt against a budget nobody
 can prove, so it seeds the counter to the full limit. `Decrypt` still works: the
-node serves its data but cannot add to it. Fix by wiring a persister, or by
+node serves its data but cannot add to it. Without a persister, wire one, or fix it by
 injecting an `InvocationCounter` that persists its own count. That counter then
 owns the correctness of the count, and seeding it too low is exactly as unsound
 as not counting at all.
 
-**`ErrNoStatePersister` from `Rotate`**: same cause, same fix.
+**`ErrNoStatePersister` from `Rotate`**: the barrier has no `StatePersister`.
+Wire one.
+
+**`ErrKnownEpochsExhausted` from `Rotate`**: the barrier tracks 4096 epochs. Call
+`PurgeEpochsBefore` with the oldest epoch your data still needs, then `Rotate`.
+
+**`ErrInvalidSealedEpoch` from `Rotate`**: the epoch is already the largest
+value it can hold, so there is no next one. Nothing was derived or persisted,
+and the current key keeps decrypting. `Rotate` reports this before
+`ErrKnownEpochsExhausted`, because a purge cannot help here. The key encrypts
+only while its invocation budget lasts. With the default invocation counter,
+that budget counts as spent after a restart, so writes are refused. With
+counting disabled (`InvocationLimit` of -1), nothing is enforced and writes
+continue. With your own `InvocationCounter`, the barrier trusts that counter's
+state, so writes continue until that counter reaches its limit. In every case,
+initialize a new barrier and re-encrypt the data under it. The new barrier
+starts at epoch 1, below the `MinEpoch` of the old one, so it needs its own
+protected epoch record for `MinEpoch` (see [Set `MinEpoch`](#set-minepoch)).
+Switch to that record at the same time as the migrated data and the new sealed
+blob.
 
 **`ErrBarrierSuperseded`**: another process loaded the same sealed blob. This
 barrier has stopped encrypting, permanently, and sealing and unsealing again
@@ -627,9 +659,19 @@ older than the state the barrier already holds. Either you restored a backup, or
 someone rolled the file back. Do not lower `MinEpoch` to make it load.
 
 **`ErrSealedStateUnauthenticated`**: the blob has no `StateMAC`, or its MAC does
-not verify. A MAC that is present but wrong is tampering or corruption. A blob
-written before the state MAC, or tagged at version 1, is not read by this build:
-wipe and reseal.
+not verify. Do not delete anything: the data is often recoverable. Check in this
+order:
+
+1. **The configuration.** A genuine blob gives this error when
+   `BarrierConfig.DeploymentID` is not the one it was sealed under. Correct it
+   and unseal again.
+2. **The blob.** If it was edited, corrupted, or re-wrapped without a new MAC,
+   restore the newest genuine copy of the sealed state.
+3. **The format.** Wipe and reseal only if the
+   [notes by release](../compatibility/user.md#upgrade-notes-by-release) say
+   this build does not read a blob from the build that wrote it. First take a
+   backup with that older build and verify it: without the old root key, the
+   data in the directory cannot be read again.
 
 **`ErrResetNotFirstBoot`**: you called `Reset` on a barrier that loaded a blob or
 rotated past epoch 1. `Reset` is only a first-boot rollback; there is no way to
@@ -642,10 +684,9 @@ will not tell you which; that is the anti-oracle design. Check
 `SealedRootKey.Algorithm` against `BarrierConfig.Algorithm` first, then the
 context bytes. **Never** retry the decrypt without the context.
 
-**`ErrTooManyKnownEpochs` and the node will not start**: `KnownEpochs` passed
-4096. You were not calling `PurgeEpochsBefore`, or the node was crash-looping.
-Recovery needs bespoke tooling: unwrap the root key, trim `KnownEpochs`,
-re-stamp the MAC. Prevent it rather than fix it.
+**`ErrTooManyKnownEpochs` and the node will not start**: the blob names more
+than 4096 epochs. `Rotate` never writes such a blob, so it was edited, corrupted
+or written by something else. Restore the genuine sealed state.
 
 **`ErrContextAADUnsupported` at startup**: `RequireContextAAD` is set and the
 barrier cannot bind. Ask `ContextBinding()` for which of the three reasons:
@@ -660,16 +701,17 @@ Fix the encryptor; do not work around the probe. It runs at `Initialize` and
 `Unseal` only, never on the data path.
 
 **`ErrUnsealBackoff`**: five or more consecutive failed unseals. Backoff doubles
-from 1s to a 60s cap. A failed `Unseal` records the count in the in-memory blob
-but does not call your `StatePersister`, so it survives a restart only if you
-persist `SealedRootKeyData()` after the failure. A `StateMAC` failure, a
+from 1s to a 60s cap. Each counted failure is written through your
+`StatePersister`, so the backoff survives a restart. If that write fails, the
+barrier logs `unseal backoff state was not persisted` at WARN and the count
+resets on restart. Without a persister, persist `SealedRootKeyData()` yourself
+after the failure. A `StateMAC` failure, a
 superseded barrier, the empty key of a no-encryption barrier and a cancelled or
 timed-out `Unseal` deliberately do not count toward it.
 
-**Unseal is slow (~90 ms)**: that is the Argon2id KDF, once at startup, and it
-is the primary defence against offline attack on the sealed blob. The defaults
-deliberately exceed OWASP 2024 minimums because the sealed root key is a
-high-value target.
+**Unseal is slow**: that is the Argon2id KDF (4 passes over 128 MiB, 4 threads
+by default), once at startup, and it is the primary defence against offline
+attack on the sealed blob.
 
 **`SupportsContextAAD()` returned false and my consumer disabled binding
 forever**: do not cache that answer. False means either "cannot bind" or

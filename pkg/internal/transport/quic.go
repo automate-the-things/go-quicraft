@@ -124,12 +124,36 @@ type streamKey struct {
 
 // sendQueue is a per-target async send queue with a priority heartbeat
 // channel (hbCh). closed is set only under sendQueuesMu (write), by
-// retirement or the idle prune. A producer checks it and sends under the read
+// retirement, the idle prune or the worker's close (closeSendQueue). A producer checks it and sends under the read
 // lock, so a message enters exactly one queue (see tryEnqueue).
 type sendQueue struct {
 	ch     chan proto.Message
 	hbCh   chan proto.Message // high-priority heartbeat channel
-	closed atomic.Bool        // set under sendQueuesMu (write) by retirement or idle prune
+	closed atomic.Bool        // set under sendQueuesMu (write) by retirement, idle prune or close
+	// bytes is the size of the data messages ch holds, counted only while
+	// the transport has a send queue byte limit (sendQueueByteLimit).
+	// Heartbeats (hbCh) are not counted.
+	bytes atomic.Uint64
+}
+
+// reserve counts size bytes against limit for a message about to enter ch.
+// It refuses when the queue would pass limit, unless the queue counts
+// nothing, so one message larger than the whole limit still goes.
+func (sq *sendQueue) reserve(size, limit uint64) bool {
+	for {
+		cur := sq.bytes.Load()
+		if cur != 0 && (cur+size < cur || cur+size > limit) {
+			return false
+		}
+		if sq.bytes.CompareAndSwap(cur, cur+size) {
+			return true
+		}
+	}
+}
+
+// release gives back size bytes a message counted on its way in.
+func (sq *sendQueue) release(size uint64) {
+	sq.bytes.Add(^(size - 1))
 }
 
 // QUICTransport provides QUIC-based message delivery for the Raft engine.
@@ -202,6 +226,17 @@ type QUICTransport struct {
 	// CloseTarget can close a removed peer's draining outbounds at once
 	// rather than leave them to the grace timer. Guarded by connMu.
 	draining map[*quic.Conn]string
+
+	// pending holds the outbound connections dialAndPool has dialed and
+	// pinned but not yet pooled: each is added once its handshake and the
+	// identity pin pass, before the peer proof exchange starts, so
+	// CloseMember sees a dial that is still being verified. The value is the
+	// node identity the connection presented. dialAndPool pools a connection
+	// only if its entry is still here, in the same critical section that
+	// removes it; an entry CloseMember took out is a connection it has
+	// closed, and the dial fails. Every other exit of dialAndPool removes the
+	// entry. Guarded by connMu.
+	pending map[*quic.Conn]string
 
 	dialGroup singleflight.Group
 
@@ -362,9 +397,10 @@ type QUICTransport struct {
 	// prune must not be able to enter.
 	enqueueOfferHook func(addr string)
 
-	// frameWriteHook, when set (tests only), runs in sendFrame on the worker
-	// that writes a frame, after its stream is resolved and right before the
-	// frame is written: a test blocks it to hold a write in progress.
+	// frameWriteHook, when set (tests only), runs in sendFrame and
+	// sendHeartbeatBatch on the worker that writes a frame, after its stream
+	// is resolved and right before the frame is written: a test blocks it to
+	// hold a write in progress, or changes the pool under it.
 	frameWriteHook func()
 
 	// revocationChecker performs CRL/OCSP certificate revocation checking.
@@ -443,6 +479,10 @@ type QUICTransport struct {
 	// peerRefusals counts peers refused by the peer-verification exchange,
 	// in both directions; see reportPeerRefused.
 	peerRefusals atomic.Uint64
+
+	// peerVerifier is Config.PeerVerifier bounded at maxPeerHookCalls
+	// outstanding calls, or nil without a hook.
+	peerVerifier PeerVerifier
 
 	// Rate-limit stamps for the remaining peer-driven diagnostics on the
 	// inbound hot path. Every one of these lines is triggerable at the frame
@@ -648,6 +688,7 @@ func NewQUICTransport(
 		connPeer:        make(map[*quic.Conn]string),
 		connEpoch:       make(map[string]uint64),
 		draining:        make(map[*quic.Conn]string),
+		pending:         make(map[*quic.Conn]string),
 		bootEpoch:       newBootEpoch(),
 		peerEpoch:       make(map[string]*peerIncarnation),
 		sendQueues:      make(map[string]*sendQueue),
@@ -706,6 +747,7 @@ func NewQUICTransport(
 	t.snapshotRecv.listener = cfg.EventListener
 	t.snapshotRecv.metrics = cfg.Metrics
 	t.revocationChecker = checker
+	t.peerVerifier = boundPeerVerifier(cfg.PeerVerifier, maxPeerHookCalls)
 
 	return t, nil
 }
@@ -1778,13 +1820,70 @@ func (t *QUICTransport) tryEnqueue(addr string, msg proto.Message) (*sendQueue, 
 		if t.enqueueOfferHook != nil {
 			t.enqueueOfferHook(addr)
 		}
+		var size uint64
+		limit := t.sendQueueByteLimit()
+		if limit != 0 && !hb {
+			size = uint64(msg.Size())
+			if !sq.reserve(size, limit) {
+				t.sendQueuesMu.RUnlock()
+				return nil, enqueueFull
+			}
+		}
 		select {
 		case ch <- msg:
 			t.sendQueuesMu.RUnlock()
 			return sq, enqueued
 		default:
+			if size != 0 {
+				sq.release(size)
+			}
 			t.sendQueuesMu.RUnlock()
 			return nil, enqueueFull
+		}
+	}
+}
+
+// sendQueueByteLimit is the byte limit of each send queue, 0 when queues
+// are not bounded by bytes (Config.MaxSendQueueBytes 0 or math.MaxUint64).
+func (t *QUICTransport) sendQueueByteLimit() uint64 {
+	if l := t.cfg.MaxSendQueueBytes; l != math.MaxUint64 {
+		return l
+	}
+	return 0
+}
+
+// tookQueued gives back the bytes msg was counted for when sq's worker
+// took it from sq.ch.
+func (t *QUICTransport) tookQueued(sq *sendQueue, msg proto.Message) {
+	if t.sendQueueByteLimit() != 0 {
+		sq.release(uint64(msg.Size()))
+	}
+}
+
+// closeSendQueue is the end of sq's worker for good. It marks sq closed
+// under sendQueuesMu (write) before anything else, as retirement and the
+// idle prune do: a producer checks closed and offers under the read lock
+// (tryEnqueue), so after this point no message enters sq, and a producer
+// that still holds sq takes a fresh queue or, on a stopped transport, is
+// refused. It then releases the netfault copies sq holds and, when queues
+// are bounded by bytes, drops the data messages sq still holds and gives
+// back their bytes, so the count ends at zero. The caller must not hold
+// sendQueuesMu: the worker's stop path, its terminal exit after a panic
+// and the supervisor's stopped callback call it without the lock.
+func (t *QUICTransport) closeSendQueue(sq *sendQueue) {
+	t.sendQueuesMu.Lock()
+	sq.closed.Store(true)
+	t.sendQueuesMu.Unlock()
+	t.netFaultDropQueue(sq)
+	if t.sendQueueByteLimit() == 0 {
+		return
+	}
+	for {
+		select {
+		case m := <-sq.ch:
+			t.tookQueued(sq, m)
+		default:
+			return
 		}
 	}
 }
@@ -1854,7 +1953,7 @@ func (t *QUICTransport) getOrCreateSendQueue(target string) *sendQueue {
 	// A worker a runtime.Goexit ended while the transport stops is not
 	// restarted: the supervisor's stopped callback releases the copies its
 	// queue still holds.
-	supervise.Supervise(&t.wg, t.stopC, func() { t.sendQueueWorker(target, sq) }, func() { t.netFaultDropQueue(sq) })
+	supervise.Supervise(&t.wg, t.stopC, func() { t.sendQueueWorker(target, sq) }, func() { t.closeSendQueue(sq) })
 	t.sendQueuesMu.Unlock()
 	return sq
 }
@@ -1904,7 +2003,7 @@ func (t *QUICTransport) sendQueueWorker(target string, sq *sendQueue) {
 			// Terminal exit after a panic: no worker drains sq again, so
 			// the copies it still holds are released. A restart keeps them
 			// queued for the next iteration.
-			t.netFaultDropQueue(sq)
+			t.closeSendQueue(sq)
 			return
 		}
 	}
@@ -1982,7 +2081,7 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 		// Blocking select: wait for any message type, stop signal, or idle timeout.
 		select {
 		case <-t.stopC:
-			t.netFaultDropQueue(sq)
+			t.closeSendQueue(sq)
 			return
 		case msg := <-sq.hbCh:
 			batch = append(batch[:0], msg)
@@ -2033,6 +2132,7 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 			slog.Debug("send queue idle pruned", "target", target)
 			return
 		case msg := <-sq.ch:
+			t.tookQueued(sq, msg)
 			batch = append(batch[:0], msg)
 
 			// Drain additional buffered messages for batching.
@@ -2040,6 +2140,7 @@ func (t *QUICTransport) drainSendQueue(target string, sq *sendQueue) {
 			for range 255 {
 				select {
 				case m := <-sq.ch:
+					t.tookQueued(sq, m)
 					batch = append(batch, m)
 				default:
 					break drainLoop
@@ -2443,8 +2544,7 @@ func (t *QUICTransport) sendFrame(target, want string, msgs []proto.Message, pay
 	err = stream.SetWriteDeadline(time.Now().Add(sendWriteDeadline))
 	if err != nil {
 		t.putBuf(bufPtr)
-		t.removeAndCloseConnection(target, "write deadline failure")
-		t.evictStreamsForTarget(target)
+		t.dropFailedStreamConn(target, streamKey{target: target, idx: t.streamIndexFor(shardID, isHeartbeat)}, stream, "write deadline failure")
 		t.incBatchDropped(msgs, dropReasonWriteFailed)
 		return
 	}
@@ -2469,12 +2569,13 @@ func (t *QUICTransport) sendFrame(target, want string, msgs []proto.Message, pay
 			return
 		}
 		// Stream write failed — likely a dead connection. Close and evict
-		// the connection and all its streams so the next send attempt dials
-		// fresh. Without this, other cached streams on the same dead
-		// connection would each hang for the full write deadline before
-		// failing, compounding latency on every message type.
-		t.removeAndCloseConnection(target, "stream write failure")
-		t.evictStreamsForTarget(target)
+		// the connection the stream was on, and all its streams, so the next
+		// send attempt dials fresh. Without this, other cached streams on the
+		// same dead connection would each hang for the full write deadline
+		// before failing, compounding latency on every message type. Only
+		// that connection goes: one that already replaced it for this
+		// address is healthy and stays pooled (see dropFailedStreamConn).
+		t.dropFailedStreamConn(target, streamKey{target: target, idx: t.streamIndexFor(shardID, isHeartbeat)}, stream, "stream write failure")
 		// Debug level: a dead peer fails every in-flight batch until eviction
 		// completes; Raft retransmits the dropped messages.
 		if debugOn {

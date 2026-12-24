@@ -1,7 +1,7 @@
 # Seal and barrier: API
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/seal` ·
-> Last verified: 2026-10-13
+> Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -58,7 +58,7 @@ func (b *Barrier) SealedRootKeyData() *SealedRootKey
 |---|---|
 | Request | a strategy and its credentials |
 | Response | barrier is Unsealed at epoch 1 |
-| Errors | `ErrBarrierAlreadyInit`, `ErrBarrierUnsealed`, `ErrContextAADUnsupported`, strategy errors (`*Error`) |
+| Errors | `ErrBarrierAlreadyInit` (sealed or unsealed), `ErrContextAADUnsupported`, strategy errors (`*Error`) |
 | Permission | none in this library; the credential is the authorization |
 
 **`Initialize` does not call `StatePersister`.** Persist
@@ -108,11 +108,12 @@ func (b *Barrier) Unseal(ctx context.Context, strategy SealingStrategy, creds Cr
 | Request | the persisted blob, then the strategy and credentials |
 | Response | Unsealed, with a DEK re-derived for every known epoch |
 | Errors (`SetSealedRootKey`) | `ErrNilSealedData`, `ErrInvalidSealedEpoch`, `ErrSealedEpochRollback`, `ErrInvalidSealedSalt`, `ErrTooManyKnownEpochs`, `ErrKnownEpochAboveCurrent`, `ErrInvalidSealedEpochs`, `ErrUnsupportedHKDFVersion`, `*AlgorithmMismatchError`, `ErrBarrierSuperseded` |
-| Errors (`Unseal`) | `ErrUnsealBackoff`, `ErrSealedStateUnauthenticated`, `ErrContextAADUnsupported`, `*UnsealError`, `*StatePersistError{Op:"claim"}` |
+| Errors (`Unseal`) | `ErrBarrierNotInit`, `ErrBarrierUnsealed`, `ErrBarrierSuperseded`, `ErrUnsealBackoff`, `ErrSealedStateUnauthenticated`, `ErrContextAADUnsupported`, `*UnsealError`, `*StatePersistError{Op:"claim"}` |
 | Permission | the credential |
 
 **`Unseal` writes**: it claims the blob (`LoadGeneration+1`) before the barrier
-will encrypt, and usually rotates. Both need a `StatePersister`.
+will encrypt, and usually rotates. Both need a `StatePersister`. A counted failed
+attempt also writes its backoff counters through the persister.
 
 ### Encrypt at rest
 
@@ -152,7 +153,7 @@ func (b *Barrier) DecryptForEpochContext(dst, ciphertext []byte, epoch uint64, c
 |---|---|
 | Request | ciphertext, and the exact context bytes used at encrypt time |
 | Response | plaintext |
-| Errors | `ErrBarrierSealed`, `ErrCiphertextTooShort`, and `ErrDecryptionFailed` for everything else |
+| Errors | `ErrBarrierSealed`, and `ErrDecryptionFailed` for everything else, a short frame included. A strategy with its own encryptor returns that encryptor's errors; `StrategyNone` returns `ErrCiphertextTooShort` for a short frame and `ErrNoneStrategyEncryptedData` for a frame an encrypting strategy wrote |
 | Permission | none |
 
 `ErrDecryptionFailed` is deliberately generic: unknown epoch, authentication
@@ -177,7 +178,7 @@ func (b *Barrier) DeregisterInFlightEpoch(epoch uint64)
 | | |
 |---|---|
 | `Rotate` response | the new epoch |
-| `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), `*Error{Strategy:"state-mac"}` (re-stamping the state MAC) and `*StatePersistError{Op:"rotate"}`, in that order |
+| `Rotate` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrNilSealedData`, `ErrNoStatePersister`, `ErrInvalidSealedEpoch` (the epoch is already the largest a `uint64` holds; nothing is derived or persisted, and no purge helps, so it is reported even when the epoch set is also full), `ErrKnownEpochsExhausted` (the barrier tracks `MaxKnownEpochs` epochs; purge first), then a root-key open error, `*KeyDerivationError` or the `AEADProvider`'s own error (building the new epoch's cipher), `*Error{Strategy:"rotate"}` (sealing the new DEK), `*Error{Strategy:"state-mac"}` (re-stamping the state MAC) and `*StatePersistError{Op:"rotate"}`, in that order |
 | `PurgeEpochsBefore` response | the number of epochs dropped |
 | `PurgeEpochsBefore` errors | `ErrBarrierSealed`, `ErrBarrierSuperseded`, `ErrHardwareMode`, `ErrPurgeCurrentEpoch` (`minEpoch` above the current epoch), then, only when something would be purged, `ErrNilSealedData`, `ErrNoStatePersister`, a root-key open error, `*Error{Strategy:"state-mac"}` and `*StatePersistError{Op:"purge"}` |
 | Permission | none |
@@ -319,6 +320,16 @@ supplied. An encryptor that cannot bind AAD must implement **only**
 deployment at setup. The declaration is verified behaviourally at `Initialize`
 and `Unseal`.
 
+**A snapshot frame sealed through a delegated encryptor may be at most 65,792
+bytes long** (a full 64 KiB plaintext chunk plus 256), whatever the length of
+the chunk it seals. The snapshot reader refuses a longer frame before reading
+it, so a save whose frame exceeds the limit fails with an encrypt error, and
+publishes and records nothing, instead of recording a snapshot that could never
+be recovered. The limit is a fixed size, not a surplus per chunk: a snapshot
+smaller than one chunk does not reveal an encryptor whose overhead exceeds 256
+bytes, because its one short frame stays under the limit and it saves and
+recovers; a snapshot of a full chunk or more fails.
+
 ```go
 type AEADProvider interface {
     NewAEAD(alg SymmetricAlgorithm, key []byte) (cipher.AEAD, error)
@@ -416,16 +427,15 @@ func BoolPtr(v bool) *bool
   produce the same frame layout, which `legacy_format_test.go` checks against
   checked-in bytes.
 - **`SealedRootKey.Version`**: the sealed-blob format version.
-- **`HKDFVersion`**: `HKDFV2` is the only value read. `0`, the retired `1` and
-  anything newer are refused with `ErrUnsupportedHKDFVersion`.
+- **`HKDFVersion`**: `HKDFV2` is the only value read. Every other value is
+  refused with `ErrUnsupportedHKDFVersion`.
 - **`StateMAC` covered-field encoding**: version byte `2`, the only one read. A
   tag over the version-1 field set, or no tag, is refused with
   `ErrSealedStateUnauthenticated`.
 - **`KDFVersion`**: `KDFArgon2id` (1) and `KDFPbkdf2SHA256` (2). Both identifiers
   stay defined in every build because they appear in data already on disk.
-- **Removed in 0.17.0**: `ProtectedCredentials` and `NewProtectedCredentials`,
-  the deprecated aliases for `Credentials` and `NewCredentials`. `EpochBarrier`, `NewEpochBarrier` and
-  `MustNewEpochBarrier` are supported aliases, not legacy names.
+- **Aliases**: `EpochBarrier`, `NewEpochBarrier` and `MustNewEpochBarrier` are
+  supported, not legacy names.
 - A signature change to `SealingStrategy`, `SymmetricEncrypter` or
   `AADSymmetricEncrypter` breaks go-xkms and go-qrdb implementations. Sequence
   such changes bottom-up.

@@ -30,9 +30,18 @@ var (
 	// has been persisted for the requested node.
 	ErrNoSnapshot = errors.New("logdb: no saved snapshot")
 
-	// ErrNoBootstrap is returned by GetBootstrap when no bootstrap
-	// information has been saved for the requested node.
+	// ErrNoBootstrap reports that no bootstrap information has been saved
+	// for a node. GetBootstrap does not return it: it reports a missing
+	// record as (Bootstrap{}, false, nil).
 	ErrNoBootstrap = errors.New("logdb: no bootstrap info")
+
+	// ErrRelocateSnapshotPath is returned by RelocateNode when the snapshot
+	// path it is given does not match the recorded snapshot: a path for a
+	// node with no snapshot path recorded, or no path for a node that has
+	// one. A relocation changes the directory and the snapshot path together
+	// or not at all.
+	ErrRelocateSnapshotPath = errors.New(
+		"logdb: relocation snapshot path does not match the recorded snapshot")
 
 	// ErrClosed is returned when an operation is attempted on a LogDB
 	// instance that has already been closed.
@@ -43,16 +52,23 @@ var (
 	// LogDB.RemoveNodeData), so no record is ever written for it again.
 	ErrReplicaRetired = errors.New("logdb: replica ID retired by RemoveNodeData")
 
-	// ErrCompacted is returned when a requested log entry has already
-	// been removed by compaction.
+	// ErrCompacted is returned by IterateEntries when a requested log entry
+	// is at or below the node's compaction floor (see RemoveEntriesTo),
+	// whether or not the store ever held it. LogReader returns it too, from
+	// GetRange, Term and Compact, for an index it has compacted away.
 	ErrCompacted = errors.New("logdb: entry compacted")
 
 	// ErrUnavailable is returned when requested log entries are beyond
 	// the available range (index exceeds last known entry).
 	ErrUnavailable = errors.New("logdb: entry unavailable")
 
-	// ErrSnapshotOutOfDate is returned when a snapshot is older than
-	// or equal to the currently recorded snapshot.
+	// ErrSnapshotOutOfDate is returned by SaveSnapshot when a snapshot is
+	// older than or equal to the currently recorded snapshot, or at index 0.
+	// LogReader returns it too: from CreateSnapshot and ApplySnapshot for a
+	// snapshot at or below its marker or its recorded snapshot, except that a
+	// snapshot at index 0 is accepted while none is recorded; and from
+	// RefreshSnapshotFileSize for index 0 and for any index that is not the
+	// recorded one.
 	ErrSnapshotOutOfDate = errors.New("logdb: snapshot out of date")
 
 	// ErrLogGapDetected is returned when a hole in the stored log is

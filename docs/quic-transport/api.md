@@ -1,7 +1,7 @@
 # QUIC Transport — API
 
 > **Status: NORMATIVE** · Scope: go-quicraft `pkg/internal/transport` and its
-> configuration surface in `pkg/config` · Last verified: 2026-10-13
+> configuration surface in `pkg/config` · Last verified: 2026-12-23
 > Conflicts with this document are defects. Fix them here first.
 
 ## Transport coverage
@@ -25,16 +25,18 @@ package. There is deliberately no `Transport` interface, no exported transport
 type, and no way to substitute an implementation; see
 [`architecture.md`](architecture.md).
 
-What an embedder controls is configuration and one host option:
+What an embedder controls is configuration and two host options:
 
 ```go
 func WithoutTransport() HostOption
+func WithPeerVerifier(v PeerVerifier) HostOption
 ```
 
-It disables the transport entirely: the QUIC transport is not constructed, and
-mTLS validation is skipped because there is nothing to validate. This is "no
-transport", not "QUIC without TLS". Use it for single-node embedded deployments
-and tests.
+`WithoutTransport` disables the transport entirely: the QUIC transport is not
+constructed, and mTLS validation is skipped because there is nothing to
+validate. This is "no transport", not "QUIC without TLS". Use it for
+single-node embedded deployments and tests. `WithPeerVerifier` installs a check
+of each peer that runs after the mTLS handshake.
 
 ## Configuration surface
 
@@ -148,12 +150,18 @@ A CRL is matched to its issuer by the exact DER bytes of its issuer name
 against the CA's subject plus its signature, the rule Go applies between a
 leaf and its CA. A CA reissued with a differently encoded subject needs a CRL
 signed under the new encoding; a CRL whose issuer name matches no CA in the
-bundle byte for byte fails the load with `ErrCRLSignature`. A CRL, or a CRL entry, carrying a critical
-extension the checker does not handle (an Issuing Distribution Point, as in a
-partitioned CRL, a Certificate Issuer entry, as in an indirect CRL, or a
-Delta CRL Indicator) fails the load with a `*CRLCriticalExtensionError`,
-which matches `ErrCRLUnhandledCriticalExtension` and `ErrInvalidCRL` under
-`errors.Is`. Either failure keeps the previous set and marks it stale, so the
+bundle byte for byte fails the load with `ErrCRLSignature`.
+
+A CRL must cover every certificate of its issuer. One whose scope is narrower
+(an Issuing Distribution Point, as in a partitioned CRL, a Certificate Issuer
+entry, as in an indirect CRL, or a Delta CRL Indicator) fails the load whether
+or not the extension is marked critical. A critical extension the checker does
+not handle, these three included, gives a `*CRLCriticalExtensionError`, which
+matches `ErrCRLUnhandledCriticalExtension` and `ErrInvalidCRL` under
+`errors.Is`. A non-critical one of the three gives a `*CRLScopeExtensionError`,
+which matches `ErrCRLScopeExtension` and `ErrInvalidCRL`.
+
+Each of these failures keeps the previous set and marks it stale, so the
 refused CRL never counts as its issuer's coverage.
 
 | `Mode` | CRL error under enforcement | With `AllowSoftFail` |
@@ -211,6 +219,29 @@ and the option on a host without a transport (`WithoutTransport` or
 `ReloadMTLS` leaves live connections and their proofs alone; a connection made
 after it runs the exchange again.
 
+### Closing one member's connections
+
+`Host.CloseMemberConnections(identity string) (int, error)` closes every
+connection this host holds with the member presenting `identity`, in both
+directions and including those still in the proof exchange, with application
+code `0xB` (`QUICErrMemberClosed`), and returns how many open connections it
+closed. Connections with every other peer are not touched, and membership is
+not consulted or changed. The call is local to the host it runs on.
+`quicraft.NodeIdentityFromCertificate(leaf)` gives a leaf's identity, so a
+`Verify` names its peer with `NodeIdentityFromCertificate(chain[0])`.
+
+The order is: change what the hook answers for the member first, then call.
+A connection not yet registered when the call sweeps is not closed; its
+`Verify` starts after the sweep. The identity must be `"spki:"` and 64 hex
+digits (upper case is lowered), else `quicraft.ErrInvalidNodeIdentity`; a
+closed host returns `ErrClosed`; a host without a transport or without such a
+connection returns `(0, nil)`.
+
+The member that is cut off dials again at its next send. If the host now
+refuses it, it is refused like any other peer and tries once a second. A
+snapshot being sent to it is aborted and sent again. See
+[the Host API](../multi-group-host/api.md#close-one-members-connections).
+
 ## Errors and signals an embedder sees
 
 | Error or signal | Raised when |
@@ -222,7 +253,8 @@ after it runs the exchange again.
 | `*quicraft.SnapshotSendError` / `*quicraft.SnapshotReceiveError` | a snapshot transfer failed |
 | `IncUnauthorizedMessageDropped` / `IncUnauthorizedSnapshotDropped` (metrics) | an inbound message or snapshot came from a peer whose identity no configuration this replica holds binds to the claimed sender. The handler refuses it with `*quicraft.UnauthorizedMessageError`, which is logged, not returned to the embedder. |
 | `IncMessagesDropped` (metrics) | the transport dropped an outbound or inbound message; the reason labels are in [`engineering.md`](engineering.md#transport-metrics) |
-| `EventListener.OnConnectionFailed` | an outbound dial failed, including TLS refusals, a peer presenting the wrong identity and a peer the peer-verification exchange refused |
+| `EventListener.OnConnectionFailed` | an outbound dial failed, including TLS refusals, a peer presenting the wrong identity and a peer the peer-verification exchange refused; or the periodic connection sweep found an established outbound closed. A loss that a send notices first is followed by a re-dial without this event |
+| `quicraft.ErrInvalidNodeIdentity` | `Host.CloseMemberConnections` was given a string that is not `"spki:"` and 64 hex digits |
 | `quicraft.ErrNilPeerVerifier`, `quicraft.ErrPeerVerifierWithoutTransport` | `NewHost` was given `WithPeerVerifier(nil)`, or the option on a host without a transport |
 | `EventListener.OnPeerVerificationFailed` (`ConnectionInfo.Err` is a `*quicraft.PeerVerificationError`, matching `quicraft.ErrPeerVerification`) | the peer-verification exchange refused a peer, inbound or outbound; `Reason` names the step (`PeerVerificationNoProof`, `PeerVerificationHookRefused`, `PeerVerificationProveFailed`, `PeerVerificationProofTooLarge`, `PeerVerificationUnknownVersion`, `PeerVerificationTimedOut`, `PeerVerificationRefusedByPeer`, `PeerVerificationZeroRTT`, `PeerVerificationNoBinding`) and `Err` the cause, the hook's own error included. The connection is closed with application code `0xA`, and none of the peer's Raft messages is processed. |
 
@@ -233,7 +265,8 @@ Host-level errors and the full vocabulary are in
 
 `proto.MessageBatch`, and on a snapshot stream a 56-byte `SnapshotHeader`
 followed by `proto.SnapshotChunk` frames, each framed by this layer. The frame
-header carries `transport.WireVersion` (`0x01`), gated by exact match. See
+header carries `transport.WireVersion` (`0x01`); the receiver accepts the
+current and the previous frame version and nothing else. See
 [`../wire-protocol/api.md`](../wire-protocol/api.md).
 
 Node identity is derived from the mTLS leaf, never from the message body:
@@ -244,13 +277,13 @@ Node identity is derived from the mTLS leaf, never from the message body:
 
 ## Versioning and deprecation
 
-- `transport.WireVersion` = `0x01`, transport-scoped, exact match. Like every
-  format version in this repository, it stays at its current value until the
-  first production release: a frame layout change before then is made in place,
-  with every peer rebuilt from the same commit, and the byte does not move.
-- From the first production release, the transport version moves whenever
-  any type reachable from `MessageBatch` or `SnapshotChunk` changes layout,
-  including the embedded persisted ones; see
+- `transport.WireVersion` = `0x01`, transport-scoped. A receiver accepts the
+  closed set `{WireVersion, PreviousWireVersion}`; both are `0x01` today.
+- The transport version moves in every release that changes the layout of any
+  type reachable from `MessageBatch` or `SnapshotChunk`, including the embedded
+  persisted ones. See the
+  [format versioning rule](../compatibility/architecture.md#format-versioning)
+  and
   [`../wire-protocol/architecture.md`](../wire-protocol/architecture.md#the-transport-version-is-a-supremum).
 - Nothing here is deprecated. There is no setting that relaxes sender
   authorization: a member is authorized by its committed node identity and by

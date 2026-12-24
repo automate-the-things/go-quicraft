@@ -502,6 +502,36 @@ func TestAcked_NewShardDirectoryHasMarkFirst(t *testing.T) {
 	}
 }
 
+// TestAcked_NewShardDirectoryMarkSyncFailurePoisons checks that a failed
+// directory sync while a new shard directory gets its mark is fail-stop, like
+// the sync of the WAL root before it: a later sync that succeeds would prove
+// nothing about the mark's directory entry.
+func TestAcked_NewShardDirectoryMarkSyncFailurePoisons(t *testing.T) {
+	dir := t.TempDir()
+	ffs := &dirSyncFailFS{FS: defaultFS()}
+	db := openAckedDB(t, dir, WithFS(ffs))
+	defer db.Close()
+
+	shardDir := ackedShardDir(dir)
+	ffs.mu.Lock()
+	ffs.failDir = shardDir
+	ffs.syncErr = errors.New("simulated directory sync failure")
+	ffs.mu.Unlock()
+	if err := db.SaveState(ackedBatch([]uint64{1}, 1, 1)); !errors.Is(err, ErrDBPoisoned) {
+		t.Fatalf("SaveState = %v, want ErrDBPoisoned", err)
+	}
+	if segs, err := filepath.Glob(filepath.Join(shardDir, "*.log")); err != nil || len(segs) != 0 {
+		t.Fatalf("segments beside a mark that is not durable: %v (%v)", segs, err)
+	}
+
+	ffs.mu.Lock()
+	ffs.failDir = ""
+	ffs.mu.Unlock()
+	if err := db.SaveState(ackedBatch([]uint64{1}, 1, 1)); !errors.Is(err, ErrDBPoisoned) {
+		t.Fatalf("SaveState after the failed directory sync = %v, want ErrDBPoisoned", err)
+	}
+}
+
 // TestAcked_GarbageCollectionMovesTheMark: before garbage collection deletes
 // the segment the mark names, it moves the mark and flushes it.
 func TestAcked_GarbageCollectionMovesTheMark(t *testing.T) {
