@@ -4995,8 +4995,7 @@ func publishSnapshotExport(exportPath, dataTmp, metaTmp, syncRoot string) (err e
 			backup.restore(exportPath, published)
 			return
 		}
-		backup.discard()
-		sweepExportOrphans(exportPath)
+		sweepExportOrphans(exportPath, backup.discard())
 	}()
 
 	if err = exportRename(dataTmp, filepath.Join(exportPath, snapshotDataFile)); err != nil {
@@ -5022,11 +5021,13 @@ func publishSnapshotExport(exportPath, dataTmp, metaTmp, syncRoot string) (err e
 // temp cleanup only know their own export's names. Exports into one
 // directory are not run concurrently, so every such entry is an orphan.
 //
-// The removals are made durable with an fsync of exportPath, so a power loss
-// after the export returns cannot bring a removed plaintext leftover back. A
+// removed reports whether the caller already removed an entry of exportPath,
+// the previous pair's backup. That removal and the sweep's own are made
+// durable with one fsync of exportPath, so a power loss after the export
+// returns cannot bring a removed plaintext leftover back. A
 // removal or fsync that fails is warned and left: the export itself has
 // succeeded, and the next successful export sweeps again.
-func sweepExportOrphans(exportPath string) {
+func sweepExportOrphans(exportPath string, removed bool) {
 	// List exportPath literally and match each entry's base name: exportPath
 	// is any absolute directory the caller names, and joined into a glob its
 	// own '*', '?', '[' or '\\' would be read as pattern syntax, so the sweep
@@ -5037,9 +5038,9 @@ func sweepExportOrphans(exportPath string) {
 			"path", exportPath,
 			"error", err,
 		)
-		return
+		// entries holds what was read before the failure; a removal already
+		// made still needs the fsync below.
 	}
-	removed := false
 	for _, entry := range entries {
 		if !isExportOrphanName(entry.Name()) {
 			continue
@@ -5058,7 +5059,7 @@ func sweepExportOrphans(exportPath string) {
 		return
 	}
 	if err := exportSyncDir(exportPath); err != nil {
-		slog.Warn("snapshot export: removing a crashed export's leftovers is not durable",
+		slog.Warn("snapshot export: removing the previous export or a crashed export's leftovers is not durable",
 			"path", exportPath,
 			"error", err,
 		)
@@ -5176,17 +5177,20 @@ func (b *exportBackup) restore(exportPath string, published []string) {
 }
 
 // discard removes the backup once the new pair is durable. A backup that
-// cannot be removed is warned: it holds the previous export's plaintext.
-func (b *exportBackup) discard() {
+// cannot be removed is warned: it holds the previous export's plaintext. It
+// reports whether a backup was removed; the caller fsyncs the export directory.
+func (b *exportBackup) discard() bool {
 	if b.dir == "" {
-		return
+		return false
 	}
 	if err := os.RemoveAll(b.dir); err != nil {
 		slog.Warn("snapshot export: failed to remove the previous export's backup",
 			"path", b.dir,
 			"error", err,
 		)
+		return false
 	}
+	return true
 }
 
 // writeExportTemp copies r into a new temp file in dir, fsyncs and closes it,
