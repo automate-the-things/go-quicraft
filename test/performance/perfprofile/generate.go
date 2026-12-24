@@ -418,7 +418,11 @@ func cell(r *perfresult.ScenarioResult) string {
 	if r == nil {
 		return notMeasuredCell
 	}
-	return perfresult.FormatOps(r.OpsPerSec) + " ops/s, " + latencies(r)
+	out := perfresult.FormatOps(r.OpsPerSec) + " ops/s, " + latencies(r)
+	if n := r.FailedOps(); n > 0 {
+		out += ", " + strconv.FormatInt(n, 10) + " failed"
+	}
+	return out
 }
 
 // latencies renders the percentile summary carried in every result cell.

@@ -319,14 +319,82 @@ func TestMkdirAllSyncedWith(t *testing.T) {
 		}
 	})
 
-	t.Run("existing directory syncs only itself", func(t *testing.T) {
+	t.Run("existing directory syncs itself and its parent", func(t *testing.T) {
 		s := newSeamFS("/", "/data", "/data/a")
 		if err := MkdirAllSyncedWith(s, s.syncDir, filepath.FromSlash("/data/a"), 0o700); err != nil {
 			t.Fatalf("MkdirAllSyncedWith: %v", err)
 		}
-		want := []string{"mkdir /data/a", "sync /data/a"}
+		want := []string{"mkdir /data/a", "sync /data/a", "sync /data"}
 		if !reflect.DeepEqual(s.log, want) {
 			t.Fatalf("calls %v, want %v", s.log, want)
+		}
+	})
+
+	t.Run("repeat after a failed parent sync syncs the parent", func(t *testing.T) {
+		boom := errors.New("fsync failed")
+		s := newSeamFS("/", "/data")
+		failed := false
+		syncDir := func(dir string) error {
+			if err := s.syncDir(dir); err != nil {
+				return err
+			}
+			if dir == filepath.FromSlash("/data") && !failed {
+				failed = true
+				return boom
+			}
+			return nil
+		}
+		path := filepath.FromSlash("/data/a")
+		if err := MkdirAllSyncedWith(s, syncDir, path, 0o700); !errors.Is(err, boom) {
+			t.Fatalf("first call: got %v, want the parent's sync error", err)
+		}
+		s.log = nil
+		if err := MkdirAllSyncedWith(s, syncDir, path, 0o700); err != nil {
+			t.Fatalf("repeated call: %v", err)
+		}
+		want := []string{"mkdir /data/a", "sync /data/a", "sync /data"}
+		if !reflect.DeepEqual(s.log, want) {
+			t.Fatalf("repeated call made %v, want %v: the entry naming the directory was never synced", s.log, want)
+		}
+	})
+
+	t.Run("existing directory tolerates a parent it may not open", func(t *testing.T) {
+		s := newSeamFS("/", "/data", "/data/a")
+		syncDir := func(dir string) error {
+			if dir == filepath.FromSlash("/data") {
+				return &fs.PathError{Op: "open", Path: dir, Err: fs.ErrPermission}
+			}
+			return nil
+		}
+		if err := MkdirAllSyncedWith(s, syncDir, filepath.FromSlash("/data/a"), 0o700); err != nil {
+			t.Fatalf("MkdirAllSyncedWith: %v, want the permission error on the parent tolerated", err)
+		}
+	})
+
+	t.Run("existing directory returns any other parent sync error", func(t *testing.T) {
+		boom := errors.New("fsync failed")
+		s := newSeamFS("/", "/data", "/data/a")
+		syncDir := func(dir string) error {
+			if dir == filepath.FromSlash("/data") {
+				return boom
+			}
+			return nil
+		}
+		if err := MkdirAllSyncedWith(s, syncDir, filepath.FromSlash("/data/a"), 0o700); !errors.Is(err, boom) {
+			t.Fatalf("got %v, want the parent's sync error", err)
+		}
+	})
+
+	t.Run("existing path without a parent is synced once", func(t *testing.T) {
+		for _, path := range []string{string(filepath.Separator), "."} {
+			s := newSeamFS(path)
+			if err := MkdirAllSyncedWith(s, s.syncDir, path, 0o700); err != nil {
+				t.Fatalf("MkdirAllSyncedWith(%q): %v", path, err)
+			}
+			want := []string{"mkdir " + filepath.ToSlash(path), "sync " + filepath.ToSlash(path)}
+			if !reflect.DeepEqual(s.log, want) {
+				t.Fatalf("calls %v, want %v", s.log, want)
+			}
 		}
 	})
 

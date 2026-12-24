@@ -186,12 +186,14 @@ func (t *QUICTransport) sendHeartbeatBatch(target, want string, msgs []proto.Mes
 
 	if err := stream.SetWriteDeadline(time.Now().Add(heartbeatWriteDeadline)); err != nil {
 		t.putBuf(bufPtr)
-		t.removeAndCloseConnection(target, "heartbeat write deadline failure")
-		t.evictStreamsForTarget(target)
+		t.dropFailedStreamConn(target, streamKey{target: target, idx: t.streamIndexFor(shardID, true)}, stream, "heartbeat write deadline failure")
 		t.incBatchDropped(msgs, dropReasonWriteFailed)
 		return
 	}
 
+	if t.frameWriteHook != nil {
+		t.frameWriteHook()
+	}
 	_, err = stream.Write(buf[:frameSize])
 	t.putBuf(bufPtr)
 	if err != nil {
@@ -206,8 +208,7 @@ func (t *QUICTransport) sendHeartbeatBatch(target, want string, msgs []proto.Mes
 			t.recordPeerFrameRejection(target, shardID, msgCount, err)
 			return
 		}
-		t.removeAndCloseConnection(target, "heartbeat stream write failure")
-		t.evictStreamsForTarget(target)
+		t.dropFailedStreamConn(target, streamKey{target: target, idx: t.streamIndexFor(shardID, true)}, stream, "heartbeat stream write failure")
 		// Debug level: a dead peer fails every heartbeat until eviction
 		// completes; the next tick retries on a fresh connection.
 		if debugEnabled() {

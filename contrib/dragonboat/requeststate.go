@@ -199,6 +199,13 @@ type resultCodeMapping struct {
 
 // resultCodeMappings is the package-level translation table used by
 // translateResultCode. Order matters: the first match wins.
+//
+// RequestDropped promises that nothing was submitted, so a retry is safe.
+// errors.Is matches through a *quicraft.MaybeAppliedError, whose outcome is
+// unknown: the entry may still commit and apply. translateResultCode
+// therefore reports a Dropped match that quicraft.MaybeApplied marks as
+// RequestTimeout, dragonboat's "outcome unknown" code; a bare refusal stays
+// RequestDropped.
 var resultCodeMappings = [...]resultCodeMapping{
 	// Session failures. Dragonboat documents Rejected() as "the client
 	// session is not registered or has been evicted on the server side",
@@ -207,6 +214,26 @@ var resultCodeMappings = [...]resultCodeMapping{
 	{quicraft.ErrSessionExpired, RequestRejected},
 	{quicraft.ErrSessionNotFound, RequestRejected},
 	{quicraft.ErrSessionAlreadyExists, RequestRejected},
+	// Membership refusals. A config change refused by the ordered-change
+	// check (stale ConfigChangeID) or by the membership rules never entered
+	// the log; the identical request fails again until the caller re-reads
+	// the membership. Dragonboat reports such a refusal as Rejected(), and
+	// the generic RequestAborted default would hide it.
+	{quicraft.ErrStaleConfigChange, RequestRejected},
+	{quicraft.ErrNodeAlreadyExists, RequestRejected},
+	{quicraft.ErrNodeNotFound, RequestRejected},
+	{quicraft.ErrNodeRemoved, RequestRejected},
+	{quicraft.ErrTooManyVotingMembers, RequestRejected},
+	{quicraft.ErrTooManyWitnesses, RequestRejected},
+	{quicraft.ErrRemoveLastVoter, RequestRejected},
+	{quicraft.ErrRemoveLastFullReplica, RequestRejected},
+	{quicraft.ErrBreaksFullReplicaMajority, RequestRejected},
+	{quicraft.ErrZeroReplicaID, RequestRejected},
+	{quicraft.ErrEmptyAddress, RequestRejected},
+	{quicraft.ErrRemovedMemberIdentity, RequestRejected},
+	{quicraft.ErrDuplicateMemberAddress, RequestRejected},
+	{quicraft.ErrDuplicateMemberIdentity, RequestRejected},
+	{quicraft.ErrMemberIdentityRequired, RequestRejected},
 	// Leader-unavailable / shard-not-ready failures. Dragonboat documents
 	// Dropped() as "the leader is unavailable or not ready yet ... can
 	// usually be retried", which is exactly what these report; mapping them
@@ -217,6 +244,9 @@ var resultCodeMappings = [...]resultCodeMapping{
 	{quicraft.ErrShardNotReady, RequestDropped},
 	{quicraft.ErrDiskFull, RequestDropped},
 	{quicraft.ErrShardPaused, RequestDropped},
+	// A leadership transfer in flight refuses the request before it enters
+	// the log; the identical request succeeds once the transfer ends.
+	{quicraft.ErrTransferInProgress, RequestDropped},
 	{quicraft.ErrTimeout, RequestTimeout},
 	{quicraft.ErrRejected, RequestRejected},
 	{quicraft.ErrDropped, RequestDropped},
@@ -236,14 +266,38 @@ func translateResultCode(err error) RequestResultCode {
 		return RequestCompleted
 	}
 
-	for _, m := range resultCodeMappings {
+	// Default: treat unknown errors as aborted.
+	code := RequestAborted
+	for _, m := range &resultCodeMappings {
 		if errors.Is(err, m.target) {
-			return m.code
+			code = m.code
+			break
 		}
 	}
+	if quicraft.MaybeApplied(err) && hidesUnknownOutcome(code, err) {
+		// The entry may have been submitted: a retry without a session
+		// could apply it twice, so the outcome is reported as unknown.
+		return RequestTimeout
+	}
+	return code
+}
 
-	// Default: treat unknown errors as aborted.
-	return RequestAborted
+// hidesUnknownOutcome reports whether code, for an error whose outcome is
+// unknown, would tell the caller that nothing happened. Dropped promises that
+// nothing was submitted, and Aborted reads as "retry"; both become Timeout.
+// An ErrAborted keeps Aborted, which a NodeHost request turns into Terminated
+// (RequestState.abortTerminates): StopShard ended it, and Dragonboat reports
+// that as Terminated whether or not the entry was applied. Terminated and
+// Rejected are kept as they are.
+func hidesUnknownOutcome(code RequestResultCode, err error) bool {
+	switch code {
+	case RequestDropped:
+		return true
+	case RequestAborted:
+		return !errors.Is(err, quicraft.ErrAborted)
+	default:
+		return false
+	}
 }
 
 // translateResult converts a quicraft RequestResult into a dragonboat
@@ -336,6 +390,18 @@ type RequestState struct {
 	// per the dragonboat contract the caller has already drained the
 	// channel, so a second receive would block forever.
 	latched atomic.Pointer[RequestResult]
+
+	// abortTerminates is set for a proposal, read or config change issued
+	// through a NodeHost. For those requests quicraft's ErrAborted means
+	// the shard was stopped while the request was in flight, which
+	// dragonboat reports as RequestTerminated. A snapshot request leaves it
+	// unset: there ErrAborted also means a transient state, retry.
+	abortTerminates bool
+
+	// snapshotRejects0 is set for a snapshot request issued through a
+	// NodeHost: a request that completes at index 0 found nothing new to
+	// save, which dragonboat reports as RequestRejected.
+	snapshotRejects0 bool
 }
 
 // wrapRequestState is the single internal constructor behind the exported
@@ -347,13 +413,47 @@ type RequestState struct {
 // the deprecated CompletedC field is read directly by callers; the
 // ResultC aggregate is created on first use.
 func wrapRequestState(inner *quicraft.RequestState, shardID uint64, cancel context.CancelFunc, notifyCommit bool) *RequestState {
-	rs := &RequestState{
-		inner:        inner,
-		shardID:      shardID,
-		cancelFunc:   cancel,
-		notifyCommit: notifyCommit,
-		doneC:        make(chan struct{}),
-	}
+	return newWrappedRequestState(inner, shardID, cancel, notifyCommit, false)
+}
+
+// wrapShardRequestState wraps a proposal, read or config change issued by
+// a NodeHost: one that StopShard ends with ErrAborted, reported as
+// RequestTerminated. See RequestState.abortTerminates.
+func wrapShardRequestState(inner *quicraft.RequestState, shardID uint64, cancel context.CancelFunc, notifyCommit bool) *RequestState {
+	return newWrappedRequestState(inner, shardID, cancel, notifyCommit, true)
+}
+
+// newWrappedRequestState builds the wrapper. abortTerminates is set before
+// the bridge goroutine starts, so the goroutine reads it without a race.
+func newWrappedRequestState(inner *quicraft.RequestState, shardID uint64, cancel context.CancelFunc, notifyCommit, abortTerminates bool) *RequestState {
+	return startWrappedRequestState(&RequestState{
+		inner:           inner,
+		shardID:         shardID,
+		cancelFunc:      cancel,
+		notifyCommit:    notifyCommit,
+		doneC:           make(chan struct{}),
+		abortTerminates: abortTerminates,
+	})
+}
+
+// wrapSnapshotRequestState wraps a snapshot request issued by a NodeHost.
+// It keeps the snapshot mapping of wrapRequestState, and reports a request
+// that found nothing new to save (index 0, no error) as RequestRejected,
+// as dragonboat does.
+func wrapSnapshotRequestState(inner *quicraft.RequestState, shardID uint64, cancel context.CancelFunc, notifyCommit bool) *RequestState {
+	return startWrappedRequestState(&RequestState{
+		inner:            inner,
+		shardID:          shardID,
+		cancelFunc:       cancel,
+		notifyCommit:     notifyCommit,
+		doneC:            make(chan struct{}),
+		snapshotRejects0: true,
+	})
+}
+
+// startWrappedRequestState starts the apply bridge of rs. Every field the
+// bridge reads is set before it starts, so it reads them without a race.
+func startWrappedRequestState(rs *RequestState) *RequestState {
 	rs.CompletedC = rs.makeAdaptedChannel()
 	return rs
 }
@@ -556,6 +656,14 @@ func (rs *RequestState) makeAdaptedChannel() chan RequestResult {
 				return
 			}
 			r := translateResult(qr)
+			if rs.abortTerminates && r.code == RequestAborted && errors.Is(qr.Err, quicraft.ErrAborted) {
+				// The shard was stopped with this request in flight.
+				r.code = RequestTerminated
+			}
+			if rs.snapshotRejects0 && r.code == RequestCompleted && qr.Value == 0 {
+				// Nothing new since the last snapshot: none was taken.
+				r.code = RequestRejected
+			}
 			rs.latched.Store(&r)
 			out <- r
 		case <-rs.doneC:

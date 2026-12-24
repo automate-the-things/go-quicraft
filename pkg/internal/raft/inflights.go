@@ -29,23 +29,23 @@ type inflights struct {
 }
 
 // newInflights creates an inflights tracker with the given maximum capacity.
-// The buffer is lazily allocated on the first add to avoid memory overhead
-// for peers that have not yet received any messages.
+// The buffer is allocated at its full size on the first add, so a peer that
+// has not yet been sent anything costs no buffer.
 func newInflights(size int) *inflights {
 	return &inflights{
 		size: size,
 	}
 }
 
-// add records a new in-flight message for the given log index. The buffer
-// grows lazily up to the configured size. Returns ErrInflightsFull if the
+// add records a new in-flight message for the given log index. The first
+// call allocates the whole buffer at the configured size. Returns ErrInflightsFull if the
 // buffer is already at capacity. Callers should check full() before calling
 // add as a fast-path guard; this error return is a defensive backstop.
 func (in *inflights) add(index uint64) error {
 	if in.full() {
 		return ErrInflightsFull
 	}
-	// Lazy allocation: allocate on first use to avoid memory for idle peers.
+	// Allocate the full buffer on first use, never before.
 	if len(in.buffer) == 0 {
 		in.buffer = make([]uint64, in.size)
 	}
@@ -59,8 +59,10 @@ func (in *inflights) add(index uint64) error {
 }
 
 // freeTo acknowledges all in-flight messages up to and including the given
-// index. Entries are freed from the oldest (start) position forward. If the
-// index is not found in the buffer, no entries are freed.
+// index. Entries are freed from the oldest (start) position forward, through
+// the newest one at or below index. The index need not be one the buffer
+// holds: an index between two recorded ones frees every record below it, and
+// an index below the oldest record frees nothing.
 func (in *inflights) freeTo(index uint64) {
 	if in.count == 0 {
 		return
