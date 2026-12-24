@@ -225,9 +225,6 @@ func TestStandaloneSyncFailureReportsPoisoned(t *testing.T) {
 	}
 }
 
-// TestStandaloneCleanRollbackIsNotPoisoned pins the other side: a standalone
-// write that fails before its record reaches a file is rolled back and
-// reports the bare error, not ErrDBPoisoned, and the store stays writable.
 // TestPoisonedGateRefusalIsTheBareSentinel pins the distinction DB.gate
 // documents: the write whose fdatasync fails reports ErrDBPoisoned joined with
 // its cause, never the bare sentinel, and every later write the gate refuses,
@@ -276,6 +273,9 @@ func TestPoisonedGateRefusalIsTheBareSentinel(t *testing.T) {
 	}
 }
 
+// TestStandaloneCleanRollbackIsNotPoisoned pins the other side: a standalone
+// write that fails before its record reaches a file is rolled back and
+// reports the bare error, not ErrDBPoisoned, and the store stays writable.
 func TestStandaloneCleanRollbackIsNotPoisoned(t *testing.T) {
 	fsys := &failingCreateFS{FS: DefaultFS(), createErr: errors.New("simulated EIO on create")}
 	db, err := Open(t.TempDir(), WithBlockSize(4096), WithMaxFileSize(64*1024), WithFS(fsys))
