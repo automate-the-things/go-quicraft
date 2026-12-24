@@ -506,9 +506,20 @@ not guaranteed to be monotonic. The two are the same operation; `StaleRead`
 names its guarantee, so prefer it.
 
 **Errors:** `ErrClosed`, `ErrShardNotFound`, `ErrShardNotReady`,
-`ErrShardPaused`, `ErrBarrierSealed`, `ErrCanceled` / `ErrTimeout` from `ctx`. Every read path checks for an
+`ErrShardPaused`, `ErrBarrierSealed`, `ErrInvalidOperation` (see below),
+`ErrCanceled` / `ErrTimeout` from `ctx`. Every read path checks for an
 already-done context before touching the state machine, so cancellation means
 the read does not execute.
+
+`ErrInvalidOperation` comes back, without a lookup, from a witness (it keeps
+no state machine data) and from a replica whose configured role disagrees
+with the replicated membership: a full replica the membership lists as a
+witness, or a witness it lists as a full replica. Such a replica's state
+machine does not hold what the membership says it holds, so it serves no
+local read until the two agree; the disagreement is read back from the
+persisted membership, so it survives a restart. A role change the
+membership agrees with, such as an observer promoted to voter, does not
+stop the replica serving.
 
 #### StaleReadBuf
 
@@ -518,6 +529,9 @@ func (h *Host) StaleReadBuf(ctx context.Context, shardID uint64, key []byte) (re
 
 Pooled-buffer variant of `StaleRead`, with the same buffer ownership and
 `sm.NALookupInto` fallback as `SyncReadBuf`.
+
+**Errors:** those of `StaleRead`, including `ErrInvalidOperation` on a
+witness or a role-mismatched replica.
 
 #### FollowerRead
 
@@ -535,7 +549,9 @@ The wait polls every 1 ms for the first 50 attempts, then every 20 ms. It ends
 on shard or host shutdown even when `ctx` has no deadline.
 
 **Errors:** `ErrClosed`, `ErrShardNotFound`, `ErrShardNotReady`,
-`ErrShardFailed` (at once, as for `ReadIndex`), `ErrInvalidOperation` (witness),
+`ErrShardFailed` (at once, as for `ReadIndex`), `ErrInvalidOperation` (a
+witness, or a role-mismatched replica as for `StaleRead`; also while the read
+waits, if the mismatch is learned then),
 `ErrShardPaused`, `ErrBarrierSealed`,
 `ErrTimeout` / `ErrCanceled` from `ctx`.
 
@@ -583,7 +599,7 @@ While paused:
 | Area | Behaviour |
 |---|---|
 | Client calls | Proposals, sessions, membership changes, `ExecuteOnLeader`, `RequestLeaderTransfer`, `RequestSnapshot`, `RequestCompaction`, `ImportSnapshot` and every read (`ReadIndex`, `SyncRead`, `SyncReadBuf`, LeaseRead, `StaleRead`, `StaleReadBuf`, `FollowerRead`) return `ErrShardPaused`, which is `Temporary` |
-| Forwarded work | Proposals and reads forwarded by peers, like every inbound Raft message, are discarded. An `ExecuteOnLeader` request forwarded to a paused leader is refused before its handler runs, and the caller gets `ErrShardPaused` (`ErrBarrierSealed` from a leader whose barrier is sealed) |
+| Forwarded work | Proposals and reads forwarded by peers, like every inbound Raft message, are discarded. An `ExecuteOnLeader` request forwarded to a paused leader is refused before its handler runs, and the caller gets `ErrShardPaused` (`ErrBarrierSealed` from a leader whose barrier is sealed). A handler already running when the pause begins has its answer withheld, as a deposed leader's is, and the caller retries on the next leader |
 | Raft | The replica neither campaigns, votes, replicates nor acknowledges |
 | Applies | Nothing applies, including committed entries already handed to the apply worker. They apply in log order after `ResumeShard` |
 | Snapshots | None is taken, sent, received, imported or recovered. A due snapshot or recovery runs after `ResumeShard`, and a refused recovery never counts toward the shard-failure limit |
@@ -594,7 +610,9 @@ maybe-applied `*NotLeaderError` if leadership moves.
 
 A paused leader first hands leadership to the active voter with the highest
 replicated index, through the same path as `RequestLeaderTransfer`, and waits up
-to one election timeout for it to take over. If no voter can take over in time,
+to one election timeout for it to take over. A replica counts as leader when its
+host's leadership view or its Raft says so: the view, updated through the
+listener dispatcher, can lag Raft. The same holds for the hand-off `Close` makes. If no voter can take over in time,
 the pause proceeds and the old leader stops heartbeating, so the other voters
 elect a leader of their own.
 
@@ -925,7 +943,7 @@ does not hold, or for an identity the artifact's tombstones hold, is refused.
 | `*ImportLayoutUnknownError` | Layout not discoverable and none supplied |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` disagrees with the recorded `DataDir` |
 | `*ImportSnapshotOutOfDateError` | The artifact's index does not advance the recorded snapshot. Repeating an import that recorded its snapshot and then failed is not refused: with the same artifact and options it finishes the earlier one |
-| `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create |
+| `*ImportSnapshotDirExistsError` | The destination directory exists. Clearing it is an operator decision; an import never removes a directory it did not create. An import that failed with `waldb.ErrDBPoisoned` keeps its directory, because its record may be on disk: restart the process and repeat the import with the same artifact. It completes if the record survived; refused with this error after the restart, the record did not survive and the directory can be removed |
 | `*ImportMembershipInvalidError` | `WithImportMembership` or `WithImportMemberIdentities` broke a rule, or a member lacks a required identity |
 | `*ImportMembershipUnsafeError` | `WithImportMembership` names a replica other than the importing one, or this replica's log goes past the snapshot. Nothing is written |
 | `*ImportWireVersionError` | The artifact's membership commits a wire version outside this host's `WireWindow`. Matches `proto.ErrUnsupportedVersion`. Nothing is written |
@@ -1024,8 +1042,11 @@ Guarantees:
   stepped down. A new leader that is not yet ready holds the request until it
   is, within the request's deadline.
 - **A deposed leader's reply is rejected.** The executor checks the term again
-  when the handler returns and withholds the reply if it no longer leads, or if
-  its shard was stopped or its failure latch tripped meanwhile. A replica whose
+  when the handler returns and withholds the answer, reply or handler failure,
+  if it no longer leads, or if its shard was stopped, paused or its failure
+  latch tripped meanwhile. A paused leader's frozen Raft still reports that it
+  leads, so the pause alone marks it deposed: the pause hands leadership over,
+  and the next leader's answer is the one returned. A replica whose
   shard is stopped or failed never starts a handler: neither clears the cached
   leadership view, so it refuses as one that does not lead, and a caller on
   another replica retries on the leader the others elect. The caller discards
@@ -1048,7 +1069,10 @@ leader cut off from its quorum keeps executing until it steps down.
 `Config.CheckQuorum` bounds that to an election timeout.
 
 The handler's `ctx` ends with the caller's deadline (forwarded with the
-request, capped at five minutes) or when the host closes. `Close` waits for
+request, capped at five minutes) or when the host closes. A caller's `ctx`
+without a deadline is bounded to five minutes over the whole call, waits and
+retries included, as a proposal or a read is; a deadline of the caller's own
+is kept, however long. `Close` waits for
 every execution it is running, for remote and local callers, so a handler must
 honour `ctx`.
 Handlers run concurrently; one host executes at most 1024 remote requests at
@@ -1058,9 +1082,9 @@ once.
 
 | Error | Meaning |
 |---|---|
-| `*LeaderUnavailableError` | `ctx` ended while waiting for a leader. `errors.Is` matches `ErrNoLeader` (none known) or `ErrLeadershipChanged` (leadership moving), and `ErrTimeout` or `ErrCanceled`. Temporary. |
-| `ErrTimeout` / `ErrCanceled` | `ctx` had already ended when the call was made, or ended with an attempt still in flight to a leader the view still names. |
-| `*LeaderHandlerError` | The handler ran and failed, panicked, or returned a reply over the payload limit. Carries the leader, the term and the error text. |
+| `*LeaderUnavailableError` | `ctx`, or the five-minute bound of a `ctx` without a deadline, ended while waiting for a leader. `errors.Is` matches `ErrNoLeader` (none known) or `ErrLeadershipChanged` (leadership moving), and `ErrTimeout` or `ErrCanceled`. Temporary. |
+| `ErrTimeout` / `ErrCanceled` | `ctx` had already ended when the call was made, or ended with an attempt still in flight to a leader the view still names. `ErrTimeout` also ends a call whose `ctx` has no deadline after five minutes. |
+| `*LeaderHandlerError` | The handler ran and failed, panicked, ended its goroutine with `runtime.Goexit`, or returned a reply over the payload limit. Carries the leader, the term and the error text. |
 | `ErrLeaderHandlerNotRegistered` | The leader has no handler for the shard. |
 | `ErrBusy` | The leader is already executing 1024 remote requests. Nothing ran. |
 | `*EntryTooLargeError` | The request exceeds the shard's proposal payload limit. |
@@ -2133,7 +2157,7 @@ Each type below implements `error`; those with an `Err` field implement
 |---|---|---|
 | `NotLeaderError` | `ShardID`, `LeaderID` (0 if unknown), `LeaderAddress` (empty if unknown) | Returned by membership calls and `RequestLeaderTransfer` on a non-leader, and by `Propose` when no leader is known. Matches `ErrNotLeader`. Prefer `NotLeader(err)`, which also matches the bare sentinel |
 | `LeaderUnavailableError` | `ShardID`, `Cause`, `Err` | `ExecuteOnLeader`'s `ctx` ended before a leader answered. `Unwrap() []error` returns `Cause` (`ErrNoLeader` or `ErrLeadershipChanged`) and `Err` (`ErrTimeout` or `ErrCanceled`), so `errors.Is` matches both and `Temporary` is true |
-| `LeaderHandlerError` | `ShardID`, `LeaderID`, `Term`, `Message` | The leader's `LeaderHandler` ran and failed, panicked, or returned a reply over the payload limit. The request was executed, by `LeaderID` under `Term`. `Message` is the error text, which is all that crosses the transport. No `Unwrap` |
+| `LeaderHandlerError` | `ShardID`, `LeaderID`, `Term`, `Message` | The leader's `LeaderHandler` ran and failed, panicked, ended its goroutine with `runtime.Goexit`, or returned a reply over the payload limit. The request was executed, by `LeaderID` under `Term`. `Message` is the error text, which is all that crosses the transport. No `Unwrap` |
 | `EntryTooLargeError` | `Size`, `MaxSize` | `len(cmd)` exceeded the effective limit; `MaxSize` is that limit. Matches `ErrEntryTooLarge` |
 | `BusyError` | `ShardID`, `CurrentSize`, `MaxSize`, unexported message | Per-shard rate limit. `ErrSystemBusy` is itself a `*BusyError`, so one `errors.Is(err, ErrBusy)` catches both limiters |
 | `SessionError` | `ClientID`, `Op` ("register" or "unregister"), `Err` | A session registration failed: `ErrInvalidOperation` when it was refused (a session cap), `ErrInvalidSession` when `RegisterSession` was given client ID 0. A client ID that could not be minted is a `*HostInitError` wrapping `ErrEntropyDegenerate` instead |

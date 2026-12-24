@@ -16,6 +16,9 @@ package waldb
 
 import (
 	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
 )
@@ -101,8 +104,12 @@ var ErrSnapshotReencryptRequired = errors.New(
 // with ErrSnapshotReencryptRequired — it never copies snapshot metadata pointing
 // at a source-sealed file the destination cannot decrypt.
 //
-// Either barrier may be nil for a plaintext side. dstDir must be empty; the
-// caller verifies the result and performs the atomic directory swap, so a
+// Either barrier may be nil for a plaintext side. dstDir must be absent or
+// empty, and this is checked before anything is created or changed in it: a
+// directory that already holds a shard directory, a segment or a marker file
+// (anything but the lock file) is refused with a ReencryptError, Op
+// "dest-not-empty", wrapping fs.ErrExist, so a second run into the same
+// directory cannot mix two copies. The caller verifies the result and performs the atomic directory swap, so a
 // partial run never changes the Raft-visible content of the source.
 //
 // Closing the DESTINATION is part of the migration and its failure is reported
@@ -153,6 +160,10 @@ func Reencrypt(srcDir string, srcBarrier WALBarrier, dstDir string, dstBarrier W
 // the hook's epoch, so it describes the re-encrypted file even when the
 // re-encryption changed its length.
 func ReencryptSized(srcDir string, srcBarrier WALBarrier, dstDir string, dstBarrier WALBarrier, snapFn SnapshotReencryptSizedFunc, opts ...Option) (count int, err error) {
+	if err := checkReencryptDest(dstDir, opts); err != nil {
+		return 0, err
+	}
+
 	srcOpts := make([]Option, 0, len(opts)+1)
 	srcOpts = append(srcOpts, opts...)
 	if srcBarrier != nil {
@@ -209,6 +220,59 @@ func ReencryptSized(srcDir string, srcBarrier WALBarrier, dstDir string, dstBarr
 		count++
 	}
 	return count, nil
+}
+
+// checkReencryptDest refuses a destination that already holds anything a WAL
+// writes: a shard directory, a segment, a marker file. A second run into the
+// same directory, or a run into another store's WAL, would otherwise replay
+// what is there and write this source's records beside it, and the caller's
+// next act is to swap that mixture into place. An absent directory, or one
+// that holds nothing but the lock file, is accepted.
+//
+// It reads the directory through the configured file system and changes
+// nothing in it. A destination another opener holds is not reported as
+// merely non-empty: its lock is probed (an existing lock file is opened, never
+// created) and a held lock is refused as Open refuses it, Op "open-dest"
+// wrapping the lock error, as it was before this check existed.
+func checkReencryptDest(dstDir string, opts []Option) error {
+	o := defaultDBOptions()
+	for _, opt := range opts {
+		opt(&o)
+	}
+	entries, err := o.fs.ReadDir(dstDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return &ReencryptError{Op: "open-dest", Err: &DBOpenError{Dir: dstDir, Err: err}}
+	}
+	var found string
+	hasLock := false
+	for _, de := range entries {
+		if de.Name() == walLockFilename && !de.IsDir() {
+			hasLock = true
+			continue
+		}
+		if found == "" {
+			found = de.Name()
+		}
+	}
+	if found == "" {
+		return nil
+	}
+	if locker, ok := o.fs.(DirLocker); ok && hasLock {
+		lock, lerr := locker.LockDir(dstDir, walLockFilename)
+		if lerr != nil {
+			return &ReencryptError{Op: "open-dest", Err: &DBOpenError{Dir: dstDir, Err: lerr}}
+		}
+		if cerr := lock.Close(); cerr != nil {
+			slog.Debug("waldb: releasing the probe lock on a re-encryption destination failed",
+				"dir", dstDir, "error", cerr)
+		}
+	}
+	return &ReencryptError{Op: "dest-not-empty", Err: fmt.Errorf(
+		"waldb: re-encryption destination %s is not empty (it holds %q): %w",
+		dstDir, found, fs.ErrExist)}
 }
 
 // closeReencryptSource closes the source DB of a Reencrypt and leaves its

@@ -949,7 +949,7 @@ func (p *snapshotPool) handleRequest(req snapshotRequest) {
 	// goroutine, and the scheduler may context-switch to it
 	// before we execute the next line. By recording metrics
 	// first, consumers see a consistent state upon receive.
-	if p.metrics != nil && err == nil && req.save {
+	if p.metrics != nil && wroteSnapshot(req, index, err) {
 		p.metrics.IncSnapshot(req.shardID)
 	}
 	// Report the completion BEFORE the in-flight/snapshotting slots are
@@ -998,6 +998,13 @@ func (p *snapshotPool) handleRequest(req snapshotRequest) {
 		}
 	}
 	normalReturn = true
+}
+
+// wroteSnapshot reports whether a finished request saved a snapshot, which
+// is what IncSnapshot counts. A save that found nothing new to write returns
+// index 0 and no error: it wrote no snapshot, so it is not counted.
+func wroteSnapshot(req snapshotRequest, index uint64, err error) bool {
+	return req.save && err == nil && index > 0
 }
 
 // reportCompleted delivers a finished snapshot operation to the callback:
@@ -1216,8 +1223,20 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 				// which covers snapshotIndex (rec.Index >= snapshotIndex). It
 				// retries a removal that failed after that snapshot was
 				// made, with nothing applied since.
+				// The artifact is verified first, with applies released: the
+				// check reads the whole file.
 				if req.byteTriggered {
-					return 0, p.compactAgainstRecorded(req, node, snapshotIndex), nil
+					release()
+					compaction, verifyErr := p.compactAgainstRecorded(req, node, rec, snapshotIndex)
+					if verifyErr != nil {
+						return 0, LogCompaction{}, &SnapshotError{
+							ShardID:   req.shardID,
+							ReplicaID: req.replicaID,
+							Save:      true,
+							Err:       verifyErr,
+						}
+					}
+					return 0, compaction, nil
 				}
 				return 0, LogCompaction{}, nil
 			case rec.Index != snapshotIndex:
@@ -2063,14 +2082,29 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 // no new entry applied.
 // compactAgainstRecorded runs compactCoveredLog up to snapshotIndex, which
 // the recorded durable snapshot covers, under the node's write lease. A node
-// that has stopped refuses the lease, and nothing is compacted.
-func (p *snapshotPool) compactAgainstRecorded(req snapshotRequest, node *Node, snapshotIndex uint64) LogCompaction {
+// that has stopped refuses the lease, and nothing is compacted. An artifact
+// that does not verify removes nothing and is returned as the save's error,
+// so the byte trigger backs off; the record is kept.
+func (p *snapshotPool) compactAgainstRecorded(req snapshotRequest, node *Node, rec logdb.Snapshot, snapshotIndex uint64) (LogCompaction, error) {
+	// recordedArtifactExists is enough to skip a save, not to remove the log
+	// the recorded snapshot is to replace: verify the artifact as recovery
+	// would, its metadata, integrity and recorded size, before any entry
+	// goes. A record with no artifact (a witness snapshot) has nothing to
+	// verify. The check runs before the write lease is taken, so no write
+	// waits for it. A recorded directory the GC removes meanwhile was
+	// replaced by a newer record, which covers more of the log than this one.
+	if rec.Filepath != "" {
+		dataPath := filepath.Join(rec.Filepath, snapshotDataFile)
+		if err := verifyRecoveryArtifact(rec.Filepath, dataPath, rec); err != nil {
+			return LogCompaction{}, err
+		}
+	}
 	if !node.AcquireWriteLease() {
-		return LogCompaction{}
+		return LogCompaction{}, nil
 	}
 	defer node.ReleaseWriteLease()
 	compaction, _ := p.compactCoveredLog(req, node, snapshotIndex)
-	return compaction
+	return compaction, nil
 }
 
 func (p *snapshotPool) compactCoveredLog(req snapshotRequest, node *Node, snapshotIndex uint64) (LogCompaction, bool) {
@@ -4089,6 +4123,10 @@ func (p *snapshotPool) compactionOverheadByBytes(req snapshotRequest, cfg config
 		// What is kept is at most what is stored.
 		return overhead
 	}
+	if budget == 0 {
+		// No entry fits: nothing need be read to tell.
+		return 0
+	}
 	low := uint64(1)
 	if snapshotIndex > overhead {
 		low = snapshotIndex - overhead + 1
@@ -4102,23 +4140,74 @@ func (p *snapshotPool) compactionOverheadByBytes(req snapshotRequest, cfg config
 		// Nothing is stored at or below the snapshot index.
 		return overhead
 	}
-	ents, _, err := p.logdb.IterateEntries(nil, 0, req.shardID, req.replicaID, low, snapshotIndex+1, 0)
-	if err != nil || uint64(len(ents)) != snapshotIndex+1-low {
+	kept, ok := p.keptSuffixByBytes(req, low, snapshotIndex+1, budget)
+	if !ok {
 		// The kept bytes cannot be told: keep none, which never compacts past
 		// the snapshot index.
 		return 0
 	}
+	return kept
+}
+
+// keptSuffixBatch is how many entries keptSuffixByBytes asks for at once.
+const keptSuffixBatch = 64
+
+// keptSuffixByBytes returns how many of the newest entries in [low, high)
+// fit within budget bytes, counted newest first and stopping at the first
+// that does not fit. It reads from the newest end in batches, each bounded
+// by the budget still free, so what the store copies out is about the
+// budget, not the suffix: both production stores copy every payload they
+// return. A batch the bound cuts short holds only the oldest of its
+// entries, so that batch is read again one entry at a time from its newest
+// end. ok is false when the entries cannot be read.
+func (p *snapshotPool) keptSuffixByBytes(req snapshotRequest, low, high, budget uint64) (uint64, bool) {
 	var kept, n uint64
-	for i := len(ents) - 1; i >= 0; i-- {
-		e := proto.Entry{Cmd: ents[i].Cmd}
-		size := uint64(e.Size())
+	var buf []logdb.Entry
+	// fits counts one entry against the budget; false once it does not fit.
+	fits := func(e logdb.Entry) bool {
+		size := uint64((&proto.Entry{Cmd: e.Cmd}).Size())
 		if kept+size > budget {
-			break
+			return false
 		}
 		kept += size
 		n++
+		return true
 	}
-	return n
+	for high > low {
+		lo := low
+		if high-low > keptSuffixBatch {
+			lo = high - keptSuffixBatch
+		}
+		ents, _, err := p.logdb.IterateEntries(buf[:0], 0, req.shardID, req.replicaID, lo, high, budget-kept)
+		if err != nil {
+			return 0, false
+		}
+		if uint64(len(ents)) == high-lo {
+			for i := len(ents) - 1; i >= 0; i-- {
+				if !fits(ents[i]) {
+					return n, true
+				}
+			}
+			buf, high = ents, lo
+			continue
+		}
+		// Cut short: the batch holds more than the budget still free, so the
+		// first entry that does not fit is in it.
+		for i := high; i > lo; i-- {
+			one, _, err := p.logdb.IterateEntries(buf[:0], 0, req.shardID, req.replicaID, i-1, i, 0)
+			if err != nil || len(one) != 1 {
+				return 0, false
+			}
+			if !fits(one[0]) {
+				return n, true
+			}
+			buf = one
+		}
+		// The store charges an entry more than it is counted here, so the
+		// whole batch fitted after all: go on to the older entries.
+		high = lo
+	}
+	return n, true
 }
 
 // logMemory returns the pool's LogDB as a logdb.LogMemoryReporter, or nil
@@ -4283,29 +4372,50 @@ func (p *snapshotPool) forgetByteRetry(node *Node) {
 // every tick. A save that met its goal clears the backoff.
 func (p *snapshotPool) noteByteSnapshotOutcome(req snapshotRequest, err error) {
 	freed := err == nil && p.byteGoalMet(req)
-	p.byteRetryMu.Lock()
-	defer p.byteRetryMu.Unlock()
-	// Checked under byteRetryMu: forgetByteRetry takes it after the unload
-	// mark, so either it sees this record or this sees the mark.
-	if freed || req.node.isUnloaded() {
-		delete(p.byteRetry, req.shardID)
+	var (
+		backedOff bool
+		attempts  uint32
+		delay     time.Duration
+	)
+	func() {
+		p.byteRetryMu.Lock()
+		defer p.byteRetryMu.Unlock()
+		st, ok := p.byteRetry[req.shardID]
+		// Checked under byteRetryMu: forgetByteRetry takes it after the unload
+		// mark, so either it sees this record or this sees the mark. Only
+		// this node's record is removed: one a later incarnation of the shard
+		// made is that node's to keep, and an unloaded node never records or
+		// replaces one.
+		if freed || req.node.isUnloaded() {
+			if ok && st.node == req.node {
+				delete(p.byteRetry, req.shardID)
+			}
+			return
+		}
+		if st.node != req.node {
+			st = byteSnapshotRetry{node: req.node}
+		}
+		st.failures++
+		delay = byteRetryDelay(p.byteRetryBase, p.byteRetryMax, st.failures)
+		st.notBefore = p.now().Add(delay)
+		p.byteRetry[req.shardID] = st
+		backedOff, attempts = true, st.failures
+	}()
+	if !backedOff {
 		return
 	}
-	st := p.byteRetry[req.shardID]
-	if st.node != req.node {
-		st = byteSnapshotRetry{node: req.node}
-	}
-	st.failures++
-	delay := byteRetryDelay(p.byteRetryBase, p.byteRetryMax, st.failures)
-	st.notBefore = p.now().Add(delay)
-	p.byteRetry[req.shardID] = st
-	slog.Debug("byte-triggered snapshot backing off",
-		"shard_id", req.shardID,
-		"replica_id", req.replicaID,
-		"attempts", st.failures,
-		"retry_in", delay,
-		"error", err,
-	)
+	// Logged after the record is made and the lock released, and contained:
+	// the caller releases the snapshot slots next, and nothing a log handler
+	// does may keep them held or stop the process.
+	supervise.LogContained(func() {
+		slog.Debug("byte-triggered snapshot backing off",
+			"shard_id", req.shardID,
+			"replica_id", req.replicaID,
+			"attempts", attempts,
+			"retry_in", delay,
+			"error", err,
+		)
+	})
 }
 
 // byteGoalMet reports whether a byte-triggered save freed what it was asked
