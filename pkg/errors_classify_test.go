@@ -490,3 +490,23 @@ func TestTransferInProgress_IsTemporaryAndNotMaybeApplied(t *testing.T) {
 		t.Error("wrapping made it MaybeApplied")
 	}
 }
+
+
+// TestClassify_SnapshotSizeMismatchErrorMatchesSentinel checks that the typed
+// size mismatch a snapshot receive reports matches ErrSnapshotSizeMismatch,
+// bare and wrapped, and stays permanent as the sentinel is.
+func TestClassify_SnapshotSizeMismatchErrorMatchesSentinel(t *testing.T) {
+	typed := &SnapshotSizeMismatchError{Declared: 4096, Actual: 1024}
+	wrapped := &SnapshotReceiveError{ShardID: 1, ReplicaID: 2, Op: "validate", Err: typed}
+	for _, err := range []error{typed, wrapped, fmt.Errorf("outer: %w", wrapped)} {
+		if !errors.Is(err, ErrSnapshotSizeMismatch) {
+			t.Errorf("errors.Is(%v, ErrSnapshotSizeMismatch) = false, want true", err)
+		}
+		if errors.Is(err, ErrSnapshotCorrupt) {
+			t.Errorf("errors.Is(%v, ErrSnapshotCorrupt) = true, want false", err)
+		}
+		if Temporary(err) {
+			t.Errorf("Temporary(%v) = true, want false: a size mismatch is permanent", err)
+		}
+	}
+}
