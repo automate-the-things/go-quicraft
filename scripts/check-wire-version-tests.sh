@@ -9,8 +9,14 @@
 # against the tag, and checks the exit status. Run from the repository root:
 #   bash scripts/check-wire-version-tests.sh
 set -euo pipefail
+# The fixture repositories must not see the caller's Git configuration (a
+# global hooksPath or signing rule would refuse their commits).
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+unset GIT_CONFIG_PARAMETERS
 
-root=$(git rev-parse --show-toplevel)
+# The root is taken from this script's path, not from git: with the caller's
+# global configuration withheld, git may refuse a checkout another user owns.
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 gate="$root/scripts/check-wire-version.sh"
 golden=pkg/proto/testdata/wire_layout.golden
 # The v1.0.0-rc.1 golden, recorded before the derivation line existed. It is a
@@ -25,11 +31,6 @@ version 1
 sha256 fbdf0062f194b1a5a23a19f06cf316c4193fcaacd5313f31d175ea347662b899
 GOLDEN
 )
-current=$(cat "$root/$golden")
-
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-fails=0
 
 # golden_with <version> <derivation-or-empty> <sha256>
 golden_with() {
@@ -37,6 +38,15 @@ golden_with() {
 	if [ -n "$2" ]; then printf 'derivation %s\n' "$2"; fi
 	printf 'sha256 %s\n' "$3"
 }
+
+# The first encoded-fixtures golden, the migration_to fingerprint the gate
+# names, frozen at version 1. No case reads the live wire_layout.golden, so the
+# cases keep passing after a later WireVersion bump.
+current=$(golden_with 1 encoded-fixtures 28b9142a380d437c1f2efd5ed388bcbd0bfce5ce5fe7e6f302a71be6cad62a36)
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+fails=0
 
 # run_case <name> <want-exit> <tag-golden> <head-golden> [<fixture-change>]
 run_case() {
@@ -81,6 +91,8 @@ run_case "later encoding change with a version bump passes" 0 \
 	"$baseline" "$(golden_with 2 encoded-fixtures "$later_sha")"
 run_case "unknown derivation change without a version bump fails" 1 \
 	"$current" "$(golden_with 1 other-derivation "$later_sha")"
+run_case "encoding change with a lower version fails" 1 \
+	"$(golden_with 2 encoded-fixtures "$later_sha")" "$current"
 
 # The transport fixtures. A side is described by words key=value: wire= and
 # proof= are the declarations of WireVersion in frame.go and PeerProofVersion
@@ -190,6 +202,177 @@ run_fixture_case "a version not readable leaves an unchanged fixture passing" 0 
 	"$base" "wire=1_+_1 proof=0x01 frame=$fr snap=$sh pp=$pp"
 run_fixture_case "a fixture absent on both sides is no failure" 0 same '' \
 	"$v1" "$v1"
+
+# The accepted wire types. A side is a types spec and a version: the spec is
+# the lines of wire_types.golden with | for a newline and ! for a | inside a
+# line, or "absent"; the version
+# is the right-hand side of proto.WireVersion in pkg/proto/constants.go (spaces
+# as _), optionally followed by /<n>, the right-hand side of
+# PreviousWireVersion, which is WireVersion itself without it; or "absent".
+# The cases hold their own sets and never read the live wire_types.golden.
+types_golden=pkg/proto/testdata/wire_types.golden
+# write_types <repo> <spec> <version>
+write_types() {
+	local repo=$1 spec=$2 version=$3
+	rm -f "$repo/$types_golden" "$repo/pkg/proto/constants.go"
+	if [ "$spec" != absent ]; then
+		spec=${spec//|/$'\n'}
+		printf '# test types\n%s\n' "${spec//!/|}" >"$repo/$types_golden"
+	fi
+	if [ "$version" != absent ]; then
+		local previous=WireVersion
+		if [[ $version == */* ]]; then
+			previous=${version#*/}
+			version=${version%%/*}
+		fi
+		printf 'package proto\n\n// WireVersion is the wire version.\nconst WireVersion uint64 = %s\n\nconst PreviousWireVersion uint64 = %s\n' \
+			"${version//_/ }" "$previous" >"$repo/pkg/proto/constants.go"
+	fi
+}
+
+# run_types_case <name> <want-exit> <golden: same|absent-at-tag> <want-text>
+#   <tag-spec> <tag-version> <head-spec> <head-version>
+run_types_case() {
+	local name=$1 want=$2 mode=$3 text=$4
+	local repo="$work/ty-$(printf '%s' "$name" | tr -c 'a-zA-Z0-9' '-')"
+	mkdir -p "$repo/pkg/proto/testdata/golden"
+	git -C "$repo" init -q
+	git -C "$repo" config user.name test
+	git -C "$repo" config user.email test@example.invalid
+	git -C "$repo" config commit.gpgsign false
+	git -C "$repo" config tag.gpgsign false
+	printf 'fixture\n' >"$repo/pkg/proto/testdata/golden/f.bin"
+	if [ "$mode" = same ]; then printf '%s\n' "$current" >"$repo/$golden"; fi
+	write_types "$repo" "$5" "$6"
+	git -C "$repo" add -A
+	git -C "$repo" commit -q -m tag
+	git -C "$repo" tag v0.0.0-test
+	printf '%s\n' "$current" >"$repo/$golden"
+	write_types "$repo" "$7" "$8"
+	git -C "$repo" add -A
+	git -C "$repo" commit -q --allow-empty -m head
+	local got=0
+	(cd "$repo" && bash "$gate" v0.0.0-test) >"$repo.log" 2>&1 || got=$?
+	if [ "$got" -ne "$want" ]; then
+		echo "FAIL: $name: exit $got, want $want" >&2
+		tail -n 5 "$repo.log" >&2
+		fails=$((fails + 1))
+	elif [ -n "$text" ] && ! grep -q -E -e "$text" "$repo.log"; then
+		echo "FAIL: $name: output does not match /$text/" >&2
+		tail -n 5 "$repo.log" >&2
+		fails=$((fails + 1))
+	else
+		echo "ok: $name"
+	fi
+}
+
+set1='message 0-29|entry 0-4,16-20|config-change 0-5'
+more_msg='message 0-30|entry 0-4,16-20|config-change 0-5'
+more_entry='message 0-29|entry 0-5,16-20|config-change 0-5'
+more_cc='message 0-29|entry 0-4,16-20|config-change 0-6'
+less_msg='message 0-28|entry 0-4,16-20|config-change 0-5'
+no_entry='message 0-29|config-change 0-5'
+
+run_types_case "types unchanged pass" 0 same 'accepted wire types unchanged' \
+	"$set1" 1 "$set1" 1
+run_types_case "one higher message type without a bump fails" 1 same \
+	'accepted message types changed: v0\.0\.0-test: 0-29, HEAD: 0-30' "$set1" 1 "$more_msg" 1
+run_types_case "one more entry type without a bump fails" 1 same \
+	'accepted entry types changed: v0\.0\.0-test: 0-4,16-20, HEAD: 0-5,16-20' "$set1" 1 "$more_entry" 1
+run_types_case "one more config-change type without a bump fails" 1 same \
+	'accepted config-change types changed' "$set1" 1 "$more_cc" 1
+run_types_case "a removed type without a bump fails" 1 same \
+	'accepted message types changed: v0\.0\.0-test: 0-29, HEAD: 0-28' "$set1" 1 "$less_msg" 1
+run_types_case "the failure names both versions and the bump" 1 same \
+	'WireVersion in pkg/proto/constants\.go is not higher \(v0\.0\.0-test: 1, HEAD: 1\)' "$set1" 1 "$more_msg" 1
+run_types_case "a new type with a bump passes" 0 same \
+	'accepted types changed since v0\.0\.0-test with a WireVersion bump \(values: message; names: none\)' \
+	"$set1" 1 "$more_msg" 2/1
+run_types_case "a bump that keeps PreviousWireVersion the replaced value passes" 0 same \
+	'WireVersion 1 -> 2 with PreviousWireVersion 1' "$set1" 1 "$set1" 2/1
+run_types_case "a bump with PreviousWireVersion left equal to WireVersion fails" 1 same \
+	'WireVersion went from 1 \(v0\.0\.0-test\) to 2 \(HEAD\), but PreviousWireVersion is 2, not 1' \
+	"$set1" 1 "$more_msg" 2
+run_types_case "both version constants raised to the same value fails" 1 same \
+	'but PreviousWireVersion is 2, not 1, the value it replaced' "$set1" 1 "$set1" 2/2
+run_types_case "a bump with an unreadable PreviousWireVersion fails" 1 same \
+	'but PreviousWireVersion is unreadable, not 1' "$set1" 1 "$set1" 2/1+0
+run_types_case "a lower version does not pass a changed set" 1 same \
+	'is not higher \(v0\.0\.0-test: 2, HEAD: 1\)' "$set1" 2 "$more_msg" 1
+# The set v1.0.0-rc.1 and rc.2 accept, with the names, which the gate holds
+# for a tag without the file.
+rc_msg_names=(LocalTick Election LeaderHeartbeat ConfigChangeEvent NoOP Ping Pong
+	Propose SnapshotStatus Unreachable CheckQuorum BatchedReadIndex Replicate
+	ReplicateResp RequestVote RequestVoteResp InstallSnapshot Heartbeat
+	HeartbeatResp ReadIndex ReadIndexResp Quiesce SnapshotReceived LeaderTransfer
+	TimeoutNow RequestPreVote RequestPreVoteResp RateLimit LeaderExec LeaderExecResp)
+rc_entry_names=(EntryNormal EntryConfigChange EntryEncodedEntry EntryMetadata EntryInitialMembership)
+rc_cc_names=(AddNode RemoveNode AddNonVoting AddWitness UpdateWitnessPolicy UpdateWireVersion)
+# rc_types <message names...> prints the rc set with these message names.
+rc_types() {
+	local i out="message 0-$(($# - 1))"
+	for ((i = 1; i <= $#; i++)); do out+="|message-name $((i - 1)) ${!i}"; done
+	out+="|entry 0-4,16-20"
+	for i in "${!rc_entry_names[@]}"; do out+="|entry-name $i ${rc_entry_names[$i]}"; done
+	for i in "${!rc_entry_names[@]}"; do out+="|entry-name $((i + 16)) ${rc_entry_names[$i]}!EntryCompressFlag"; done
+	out+="|config-change 0-5"
+	for i in "${!rc_cc_names[@]}"; do out+="|config-change-name $i ${rc_cc_names[$i]}"; done
+	printf '%s' "$out"
+}
+rc_set=$(rc_types "${rc_msg_names[@]}")
+rc_more=$(rc_types "${rc_msg_names[@]}" NewType)
+rc_swapped=$(rc_types Election LocalTick "${rc_msg_names[@]:2}")
+
+run_types_case "the tag lacks the file and HEAD holds the first set passes" 0 same \
+	'accepted wire types unchanged' absent 1 "$rc_set" 1
+run_types_case "the tag lacks the file and HEAD holds a higher message type without a bump fails" 1 same \
+	'HEAD: 0-30' absent 1 "$rc_more" 1
+run_types_case "the tag lacks the file and HEAD swaps two message names without a bump fails" 1 same \
+	'^> message-name 0 Election$' absent 1 "$rc_swapped" 1
+run_types_case "the tag lacks the file and HEAD holds no names fails" 1 same \
+	'no message-name lines at HEAD' absent 1 "$set1" 1
+run_types_case "the file removed at HEAD fails" 1 same \
+	'wire_types\.golden: missing at HEAD' "$set1" 1 absent 1
+run_types_case "the file absent on both sides with constants.go at HEAD fails" 1 same \
+	'wire_types\.golden: missing at HEAD' absent 1 absent 1
+run_types_case "the file absent on both sides without constants.go is no failure" 0 same \
+	'no pkg/proto/testdata/wire_types\.golden at v0\.0\.0-test or HEAD and no pkg/proto/constants\.go at HEAD; no wire types to compare' \
+	absent absent absent absent
+run_types_case "a kind missing at HEAD fails" 1 same 'no entry line at HEAD' \
+	"$set1" 1 "$no_entry" 1
+run_types_case "a version not readable with a changed set fails" 1 same \
+	'not an integer literal on both sides \(v0\.0\.0-test: 1, HEAD: unreadable\)' "$set1" 1 "$more_msg" 1_+_1
+run_types_case "a version not readable at HEAD fails with an unchanged set" 1 same \
+	'WireVersion is 1 at v0\.0\.0-test but not an integer literal at HEAD' \
+	"$set1" 1 "$set1" 1_+_1
+run_types_case "a tag at 1 and HEAD spelled 1+1 with unchanged types fails" 1 same \
+	'WireVersion is 1 at v0\.0\.0-test but not an integer literal at HEAD' \
+	"$set1" 1 "$set1" 1+1
+run_types_case "a version not readable on both sides with an unchanged set passes" 0 same \
+	'accepted wire types unchanged since v0\.0\.0-test' \
+	"$set1" 1+1 "$set1" 1+1
+run_types_case "a changed set fails while the layout golden is absent at the tag" 1 absent-at-tag \
+	'accepted message types changed' "$set1" 1 "$more_msg" 1
+
+# The names. Two message types that swap values keep the set and change the
+# names.
+named='message 0-1|message-name 0 LocalTick|message-name 1 Election|entry 0|entry-name 0 EntryNormal|config-change 0|config-change-name 0 AddNode'
+swapped='message 0-1|message-name 0 Election|message-name 1 LocalTick|entry 0|entry-name 0 EntryNormal|config-change 0|config-change-name 0 AddNode'
+unnamed='message 0-1|entry 0|config-change 0'
+no_msg_names='message 0-1|entry 0|entry-name 0 EntryNormal|config-change 0|config-change-name 0 AddNode'
+
+run_types_case "names unchanged pass" 0 same 'accepted wire types unchanged' \
+	"$named" 1 "$named" 1
+run_types_case "two message types that swap values without a bump fail" 1 same \
+	'the message type names changed' "$named" 1 "$swapped" 1
+run_types_case "the swap failure lists the changed names" 1 same \
+	'^> message-name 0 Election$' "$named" 1 "$swapped" 1
+run_types_case "two message types that swap values with a bump pass" 0 same \
+	'with a WireVersion bump \(values: none; names: message\)' "$named" 1 "$swapped" 2/1
+run_types_case "names removed at HEAD fail" 1 same \
+	'no message-name lines at HEAD' "$named" 1 "$no_msg_names" 1
+run_types_case "a baseline without names is compared by value" 0 same \
+	'accepted wire types unchanged' "$unnamed" 1 "$named" 1
 
 if [ "$fails" -ne 0 ]; then
 	echo "check-wire-version-tests: $fails case(s) failed" >&2

@@ -169,6 +169,39 @@ func TestConformanceOverwriteTruncates(t *testing.T) {
 	})
 }
 
+// TestConformanceSaveStateIndexZeroIsRefused pins that an entry at index 0 is
+// refused on a node with no recorded floor: every floor starts at 0 and a log
+// starts at index 1. The whole batch is refused, the update before the bad
+// one included, and a later write from index 1 is stored.
+func TestConformanceSaveStateIndexZeroIsRefused(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, db logdb.LogDB) {
+		err := db.SaveState([]logdb.Update{
+			{ShardID: 1, ReplicaID: 1, Entries: []logdb.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 1}}},
+			{ShardID: 2, ReplicaID: 1, Entries: []logdb.Entry{{Index: 0, Term: 1}, {Index: 1, Term: 1}}},
+		})
+		var below *logdb.EntriesBelowCompactionFloorError
+		if !errors.As(err, &below) {
+			t.Fatalf("SaveState from index 0 = %v, want *logdb.EntriesBelowCompactionFloorError", err)
+		}
+		if below.ShardID != 2 || below.ReplicaID != 1 || below.FirstIndex != 0 || below.CompactedTo != 0 {
+			t.Fatalf("refusal = %+v, want shard 2 replica 1, first index 0, floor 0", *below)
+		}
+		for _, shardID := range []uint64{1, 2} {
+			if _, n, err := db.EntryRange(shardID, 1); err != nil || n != 0 {
+				t.Fatalf("EntryRange(%d, 1) after the refused batch = %d entries, %v, want 0, nil", shardID, n, err)
+			}
+		}
+		if err := db.SaveState([]logdb.Update{{ShardID: 2, ReplicaID: 1, Entries: []logdb.Entry{
+			{Index: 1, Term: 1}, {Index: 2, Term: 1},
+		}}}); err != nil {
+			t.Fatalf("SaveState from index 1 after the refusal: %v", err)
+		}
+		if first, n, err := db.EntryRange(2, 1); err != nil || first != 1 || n != 2 {
+			t.Fatalf("EntryRange(2, 1) = (%d, %d, %v), want (1, 2, nil)", first, n, err)
+		}
+	})
+}
+
 // TestConformanceRemoveNodeDataRefusesLaterWrites pins that a node removed
 // by RemoveNodeData takes no further record.
 func TestConformanceRemoveNodeDataRefusesLaterWrites(t *testing.T) {
