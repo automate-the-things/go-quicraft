@@ -387,7 +387,7 @@ func TestReclaim_MissedRecomputeIsMadeUpFor(t *testing.T) {
 func assertEpochFloor(t *testing.T, db *DB, want uint64) {
 	t.Helper()
 	got, err := db.MinLiveEpoch()
-	if err != nil || uint64(got) != want {
+	if err != nil || got != want {
 		t.Fatalf("MinLiveEpoch = %d, %v; want %d, nil", got, err, want)
 	}
 }
