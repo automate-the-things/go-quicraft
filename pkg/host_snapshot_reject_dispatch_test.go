@@ -72,7 +72,8 @@ func TestNewHost_InboundSnapshotRejectionIsDispatched(t *testing.T) {
 	}
 	// Registered first so it runs last: the listener must be free before B's
 	// Close drains the dispatcher, including when an assertion below fails.
-	t.Cleanup(func() { _ = b.Close() })
+	// Bounded: when B's transport Stop hangs, Close waits for the same Stop.
+	newBoundedCloser(t, b, 10*time.Second)
 	t.Cleanup(unblock)
 
 	a, err := NewHost(hostConfig(0), WithMemoryLogDB(), WithoutEncryption())

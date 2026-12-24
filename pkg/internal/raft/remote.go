@@ -228,9 +228,16 @@ func (r *remote) becomeProbe() {
 // match froze, and it silently stopped contributing to the commit quorum while
 // the leader still reported it healthy. Only a leadership change recovered it.
 //
-// The bound is generous because it is a backstop, not a schedule: a real
-// status report overwrites it (snapshotDone/snapshotFailed SET this field
-// rather than adding to it), so this only fires when the report never arrives.
+// The bound is a backstop, not a schedule: a real status report overwrites it
+// (snapshotDone/snapshotFailed SET this field rather than adding to it). It
+// fires when the report is lost, and also when the transfer is merely slower
+// than the bound: nothing cancels the stream, which keeps running in the host
+// while the remote falls back to probe. A follower still behind rejects that
+// probe and the leader asks for a snapshot again. The host does not open a
+// second stream to the same replica while one runs; it reports the request
+// rejected, the remote waits out its retry countdown, and the next request
+// after the running transfer ended starts a new one. The running transfer's
+// own report carries the older snapshotSeq and is ignored as stale.
 const snapshotTransferTicks = 60
 
 func (r *remote) becomeSnapshot(snapshotIndex, seq uint64) {

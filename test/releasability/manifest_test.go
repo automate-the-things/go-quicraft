@@ -22,6 +22,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -55,8 +56,42 @@ func isPrivateWorkflowFile(name string) bool {
 func gitCommand(ctx context.Context, root string, args ...string) *exec.Cmd {
 	full := append([]string{"-c", "safe.directory=" + root, "-C", root}, args...)
 	cmd := exec.CommandContext(ctx, "git", full...)
-	cmd.Env = gitFixtureEnv(os.Environ())
+	var env []string
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if slices.Contains(gitRepositoryVars, name) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = gitFixtureEnv(env)
 	return cmd
+}
+
+// gitRepositoryVars name a repository, a work tree or a part of one: set by
+// the caller (a git hook, a make run inside a worktree), they would point the
+// fixture's git at the caller's repository instead of the temporary one.
+var gitRepositoryVars = []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+	"GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"}
+
+// TestManifestGitFixtureIgnoresCallerRepository runs the fixture's `git init` with GIT_DIR set to an empty
+// directory: gitCommand drops it, so the repository is made in the
+// fixture's directory and the caller's is not touched. It uses t.Setenv, so
+// it does not run in parallel.
+func TestManifestGitFixtureIgnoresCallerRepository(t *testing.T) {
+	callerDir := t.TempDir()
+	t.Setenv("GIT_DIR", callerDir)
+	dir := t.TempDir()
+	cmd := gitCommand(t.Context(), dir, "init", "-q")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		t.Errorf("git init made no .git in the fixture's directory: %v", err)
+	}
+	if entries, err := os.ReadDir(callerDir); err != nil || len(entries) != 0 {
+		t.Errorf("git init wrote into the caller's GIT_DIR %s (%d entries, err %v)", callerDir, len(entries), err)
+	}
 }
 
 // TestGitCommandRunsNoBackgroundMaintenance: gitCommand, which builds every
