@@ -18,6 +18,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
@@ -396,4 +397,287 @@ func TestCompact_ReplacedSuffixCrashDuringReclaim(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 	}
+}
+
+// replacedOlder writes the older segment of the tests below: replicaB and
+// replicaC keep it alive, and replicaA writes entries 50..lastA at term 1.
+// It returns the segment.
+func replacedOlder(t *testing.T, db *DB, lastA uint64) uint64 {
+	t.Helper()
+	mustSave(t, db, replicaB, makeEntries(1, 10, 1))
+	mustSave(t, db, replicaC, makeEntries(1, 10, 1))
+	mustSaveState(t, db, replicaA, 1, 50)
+	mustSave(t, db, replicaA, makeEntries(50, lastA-49, 1))
+	return segmentOf(t, db, replacedShardID, replicaA, lastA)
+}
+
+// taggedEntries is makeEntries with a command that names the write, so an
+// entry replayed from an older write is told apart from the last one.
+func taggedEntries(start, count, term uint64, tag string, size int) []logdb.Entry {
+	entries := makeEntries(start, count, term)
+	for i := range entries {
+		cmd := make([]byte, max(size, len(tag)))
+		copy(cmd, tag)
+		entries[i].Cmd = cmd
+	}
+	return entries
+}
+
+// assertLog checks that replicaID's log above its floor is exactly want,
+// entry by entry: index, term and command.
+func assertLog(t *testing.T, db *DB, replicaID uint64, want []logdb.Entry) {
+	t.Helper()
+	first, count, err := db.EntryRange(replacedShardID, replicaID)
+	if err != nil {
+		t.Fatalf("EntryRange: %v", err)
+	}
+	if count != uint64(len(want)) {
+		t.Fatalf("replica %d holds %d entries from %d, want %d", replicaID, count, first, len(want))
+	}
+	if count == 0 {
+		return
+	}
+	if first != want[0].Index {
+		t.Fatalf("replica %d first index %d, want %d", replicaID, first, want[0].Index)
+	}
+	got, err := db.GetEntries(replacedShardID, replicaID, first, first+count, ^uint64(0))
+	if err != nil {
+		t.Fatalf("GetEntries: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("GetEntries returned %d entries, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i].Index != want[i].Index || got[i].Term != want[i].Term || string(got[i].Cmd) != string(want[i].Cmd) {
+			t.Fatalf("replica %d entry %d: got index %d term %d cmd %.8q, want index %d term %d cmd %.8q",
+				replicaID, i, got[i].Index, got[i].Term, got[i].Cmd, want[i].Index, want[i].Term, want[i].Cmd)
+		}
+	}
+}
+
+// finishReplaced moves replicaA's state to a later segment, raises its floor
+// to floor and compacts, then checks replicaA's log against want before and
+// after a restart. It returns the reopened DB.
+func finishReplaced(t *testing.T, db *DB, dir string, floor uint64, want []logdb.Entry) *DB {
+	t.Helper()
+	rotateTo(t, db, replacedShardID)
+	mustSaveState(t, db, replicaA, 9, floor)
+	mustRemoveTo(t, db, replicaA, floor)
+	mustCompact(t, db)
+	assertLog(t, db, replicaA, want)
+	db = reopenReplacedDB(t, db, dir)
+	assertLog(t, db, replicaA, want)
+	return db
+}
+
+// TestCompact_ReplacementNoteDroppedWhenFloorPasses verifies a note goes once
+// the durable floor covers every index it replaced, so its segment may be
+// reclaimed, and that the log is intact after a restart.
+func TestCompact_ReplacementNoteDroppedWhenFloorPasses(t *testing.T) {
+	dir := t.TempDir()
+	db := openReplacedDB(t, dir)
+	replacedOlder(t, db, 100)
+	replacing := rotateTo(t, db, replacedShardID)
+	mustSave(t, db, replicaA, taggedEntries(61, 2, 2, "replace", 0))
+	rotateTo(t, db, replacedShardID)
+	tail := taggedEntries(63, 48, 2, "tail", 0)
+	mustSave(t, db, replicaA, tail)
+	if n := replacementNotes(db); len(n) != 1 || n[0].seg != replacing || n[0].last != 100 {
+		t.Fatalf("notes = %+v, want one of segment %d up to 100", n, replacing)
+	}
+	// The floor passes the note's last replaced index (100).
+	rotateTo(t, db, replacedShardID)
+	mustSaveState(t, db, replicaA, 9, 105)
+	mustRemoveTo(t, db, replicaA, 105)
+	mustCompact(t, db)
+	if n := replacementNotes(db); len(n) != 0 {
+		t.Fatalf("notes after the floor passed them = %+v, want none", n)
+	}
+	want := tail[106-63:]
+	assertLog(t, db, replicaA, want)
+	db = reopenReplacedDB(t, db, dir)
+	defer db.Close()
+	assertLog(t, db, replicaA, want)
+	// Replay may rebuild the note from the segments; the next compaction
+	// drops it again.
+	mustCompact(t, db)
+	if n := replacementNotes(db); len(n) != 0 {
+		t.Fatalf("notes after a restart and a compaction = %+v, want none", n)
+	}
+	assertLog(t, db, replicaA, want)
+}
+
+// unlinkDirFailFS fails the directory sync that follows an unlink in one
+// directory while armed: with flush set the directory opens and its flush
+// fails, otherwise the open fails. Syncs before the first unlink (the floor
+// publication) succeed.
+type unlinkDirFailFS struct {
+	FS
+	mu       sync.Mutex
+	failDir  string
+	flush    bool
+	unlinked bool
+}
+
+func (f *unlinkDirFailFS) arm(dir string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failDir, f.unlinked = dir, false
+}
+
+func (f *unlinkDirFailFS) Remove(name string) error {
+	err := f.FS.Remove(name)
+	f.mu.Lock()
+	if f.failDir != "" && filepath.Dir(name) == f.failDir {
+		f.unlinked = true
+	}
+	f.mu.Unlock()
+	return err
+}
+
+func (f *unlinkDirFailFS) Open(name string) (File, error) {
+	f.mu.Lock()
+	fail := f.unlinked && name == f.failDir
+	f.mu.Unlock()
+	if fail && !f.flush {
+		return nil, errors.New("simulated directory open failure")
+	}
+	file, err := f.FS.Open(name)
+	if err != nil || !fail {
+		return file, err
+	}
+	return &failingSyncFile{File: file, syncErr: errors.New("simulated directory sync failure")}, nil
+}
+
+// TestCompact_ReplacedSuffixDirSyncFailsAfterUnlink unlinks the older
+// segment of a replacement in a pass whose directory sync fails. The note
+// stays either way. A failed flush stops the store; a directory that cannot
+// be opened is reported, the store stays writable and the next compaction
+// makes the unlink durable and settles the note. After a restart the
+// replaced entries stay replaced.
+func TestCompact_ReplacedSuffixDirSyncFailsAfterUnlink(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop bool
+	}{
+		{"flush fails", true},
+		{"open fails", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			shardDir := filepath.Join(dir, shardDirName(int(replacedShardID%DefaultShardCount)))
+			fsys := &unlinkDirFailFS{FS: defaultFS(), flush: tc.stop}
+			arm := func(on bool) {
+				if on {
+					fsys.arm(shardDir)
+				} else {
+					fsys.arm("")
+				}
+			}
+			db, older, _, _ := buildReplacedSuffix(t, openReplacedDB(t, dir, WithFS(fsys)), nil)
+			if db.getShard(replacedShardID).dir != shardDir {
+				t.Fatalf("shard directory %q, want %q", db.getShard(replacedShardID).dir, shardDir)
+			}
+			mustRemoveTo(t, db, replicaB, 10)
+			mustRemoveTo(t, db, replicaC, 10)
+
+			arm(true)
+			err := db.Compact(replacedShardID, replicaA)
+			arm(false)
+			if err == nil {
+				t.Fatal("Compact after a failed directory sync returned nil")
+			}
+			if got := errors.Is(err, ErrDBPoisoned); got != tc.stop {
+				t.Fatalf("Compact = %v; ErrDBPoisoned %v, want %v", err, got, tc.stop)
+			}
+			if db.poisoned.Load() != tc.stop {
+				t.Fatalf("poisoned = %v, want %v", db.poisoned.Load(), tc.stop)
+			}
+			if n := replacementNotes(db); len(n) != 1 || !slices.Contains(n[0].older, older) {
+				t.Fatalf("notes after an unproven unlink = %+v, want one naming segment %d", n, older)
+			}
+			if !tc.stop {
+				mustCompact(t, db)
+				if n := replacementNotes(db); len(n) != 0 {
+					t.Fatalf("notes after the retried sync = %+v, want none", n)
+				}
+			}
+			assertLog(t, db, replicaA, nil)
+			db = reopenReplacedDB(t, db, dir)
+			defer db.Close()
+			assertLog(t, db, replicaA, nil)
+			assertLog(t, db, replicaB, nil)
+		})
+	}
+}
+
+// TestCompact_ReplacementAtOrBelowEarlier writes a second replacement, in a
+// later segment, that starts at or below the first one: it absorbs the first
+// note, and the replaced entries of both stay replaced across compaction and
+// a restart.
+func TestCompact_ReplacementAtOrBelowEarlier(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		first uint64
+	}{
+		{"below", 55},
+		{"at", 61},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			db := openReplacedDB(t, dir)
+			older := replacedOlder(t, db, 100)
+			first := rotateTo(t, db, replacedShardID)
+			mustSave(t, db, replicaA, taggedEntries(61, 2, 2, "first", 0))
+			second := rotateTo(t, db, replacedShardID)
+			mustSave(t, db, replicaA, taggedEntries(tc.first, 2, 3, "second", 0))
+			n := replacementNotes(db)
+			if len(n) != 1 || n[0].seg != second || n[0].first != tc.first || n[0].last != 100 ||
+				!slices.Contains(n[0].older, older) || !slices.Contains(n[0].older, first) {
+				t.Fatalf("notes = %+v, want one of segment %d from %d to 100 outliving %d and %d",
+					n, second, tc.first, older, first)
+			}
+			db = finishReplaced(t, db, dir, tc.first+1, nil)
+			db.Close()
+		})
+	}
+}
+
+// TestCompact_TwoReplacementsInOneSegment writes two replacements into one
+// segment; their notes merge, and the replaced entries stay replaced.
+func TestCompact_TwoReplacementsInOneSegment(t *testing.T) {
+	dir := t.TempDir()
+	db := openReplacedDB(t, dir)
+	older := replacedOlder(t, db, 100)
+	replacing := rotateTo(t, db, replacedShardID)
+	mustSave(t, db, replicaA, taggedEntries(61, 2, 2, "first", 0))
+	mustSave(t, db, replicaA, taggedEntries(55, 2, 3, "second", 0))
+	if got := segmentOf(t, db, replacedShardID, replicaA, 55); got != replacing {
+		t.Fatalf("second replacement landed in segment %d, want %d", got, replacing)
+	}
+	n := replacementNotes(db)
+	if len(n) != 1 || n[0].seg != replacing || n[0].first != 55 || n[0].last != 100 || !slices.Contains(n[0].older, older) {
+		t.Fatalf("notes = %+v, want one of segment %d from 55 to 100 outliving %d", n, replacing, older)
+	}
+	db = finishReplaced(t, db, dir, 56, nil)
+	db.Close()
+}
+
+// TestCompact_ReplacingBatchSplitAcrossSegments writes a replacement whose
+// batch fills one segment and goes on in the next: every segment holding a
+// part of it outlives the older one, and the replaced entries stay replaced.
+func TestCompact_ReplacingBatchSplitAcrossSegments(t *testing.T) {
+	dir := t.TempDir()
+	db := openReplacedDB(t, dir)
+	replacedOlder(t, db, 150)
+	rotateTo(t, db, replacedShardID)
+	// 40 entries of 4 KiB do not fit one 64 KiB segment.
+	mustSave(t, db, replicaA, taggedEntries(61, 40, 2, "split", 4096))
+	lo, hi := segmentOf(t, db, replacedShardID, replicaA, 61), segmentOf(t, db, replacedShardID, replicaA, 100)
+	if lo == hi {
+		t.Fatalf("the replacing batch landed in one segment (%d); it must span two", lo)
+	}
+	// The floor covers every replacing entry but not the replaced 101..150.
+	db = finishReplaced(t, db, dir, 100, nil)
+	db.Close()
 }

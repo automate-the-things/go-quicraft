@@ -3717,6 +3717,35 @@ func syncDirFS(filesystem FS, dir string) error {
 	return nil
 }
 
+// syncDirAfterUnlink is syncDirFS for the directory sync that makes a
+// garbage-collection pass's unlinks durable, and tells its failures apart.
+// flushFailed reports that the directory was opened and its flush failed:
+// the kernel may then have dropped the dirty directory state, so no later
+// sync that succeeds proves the unlinks durable (fsyncgate), and the caller
+// poisons the DB. An open that fails (or a close after a flush that
+// succeeded) changes nothing on disk and issues no flush, so it is returned
+// with flushFailed false and the sync is tried again at the next compaction.
+func syncDirAfterUnlink(filesystem FS, dir string) (flushFailed bool, err error) {
+	d, err := filesystem.Open(dir)
+	if err != nil {
+		return false, &DirSyncError{Dir: dir, Err: err}
+	}
+	var syncErr error
+	if ms, ok := d.(FileMetadataSyncer); ok {
+		syncErr = ms.SyncMetadata()
+	} else {
+		syncErr = d.Sync()
+	}
+	closeErr := d.Close()
+	if syncErr != nil {
+		return true, &DirSyncError{Dir: dir, Err: syncErr}
+	}
+	if closeErr != nil {
+		return false, &DirSyncError{Dir: dir, Err: closeErr}
+	}
+	return false, nil
+}
+
 // getShard returns the WAL shard for the given Raft shardID.
 func (db *DB) getShard(shardID uint64) *walShard {
 	return db.shards[shardID%DefaultShardCount]
@@ -5223,10 +5252,15 @@ func (db *DB) Compact(shardID, _ uint64) error {
 	// fatal WALDecryptError with the DEK already gone — the node cannot start
 	// at all. Deferring the floor raise is always safe; raising it on an
 	// unproven deletion is not.
-	// An earlier pass whose sync failed left unlinks to make durable too.
+	// An earlier pass whose directory could not be opened left unlinks to
+	// make durable too. A flush that failed is fail-stop (syncDirAfterUnlink):
+	// a later flush that succeeds would be taken as proof that these unlinks
+	// are durable, raising the epoch floor and settling the replacement notes
+	// on it, and it proves nothing. An open that failed issued no flush, so
+	// it is returned and tried again at the next compaction.
 	dirSynced := true
 	if deleted > 0 || shard.unlinkUnsynced {
-		syncErr := syncDirFS(shard.fs, shard.dir)
+		flushFailed, syncErr := syncDirAfterUnlink(shard.fs, shard.dir)
 		shard.unlinkUnsynced = syncErr != nil
 		if syncErr != nil {
 			dirSynced = false
@@ -5234,8 +5268,14 @@ func (db *DB) Compact(shardID, _ uint64) error {
 				"skipping epoch-floor recompute so an unproven deletion cannot purge a live DEK",
 				"shard_dir", shard.dir,
 				"shard_id", shardID,
+				"flush_failed", flushFailed,
 				"error", syncErr,
 			)
+			if flushFailed {
+				db.poison(syncErr)
+				syncErr = errors.Join(ErrDBPoisoned, syncErr)
+			}
+			err = errors.Join(err, syncErr)
 		}
 	}
 
@@ -5440,13 +5480,18 @@ func (s *walShard) reclaimSegmentsLocked(op string, logAttrs ...any) {
 	// rationale in Compact: raising the floor on an unlink that a crash can
 	// undo lets the engine purge a DEK the resurrected segment still needs,
 	// and the next restart fails with WALDecryptError.
+	// A flush that failed is fail-stop, an open that failed is tried again at
+	// the next compaction, exactly as in Compact (syncDirAfterUnlink).
 	dirSynced := true
-	if err := syncDirFS(s.fs, s.dir); err != nil {
+	if flushFailed, err := syncDirAfterUnlink(s.fs, s.dir); err != nil {
 		s.unlinkUnsynced = true
 		dirSynced = false
 		slog.Warn("waldb: directory sync failed after "+op+"; "+
 			"skipping epoch-floor recompute so an unproven deletion cannot purge a live DEK",
-			append([]any{"shard_dir", s.dir, "error", err}, logAttrs...)...)
+			append([]any{"shard_dir", s.dir, "flush_failed", flushFailed, "error", err}, logAttrs...)...)
+		if flushFailed && s.poison != nil {
+			s.poison(err)
+		}
 	}
 
 	// Recompute minWriteEpoch from the segments that actually survived ON

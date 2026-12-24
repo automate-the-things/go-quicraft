@@ -953,8 +953,10 @@ func TestCompact_DirSyncFailureKeepsEpochFloor(t *testing.T) {
 	ffs.syncErr = errors.New("simulated EIO on directory fsync")
 	ffs.mu.Unlock()
 
-	if err := db.Compact(nodeA, 1); err != nil {
-		t.Fatalf("Compact: %v", err)
+	// A flush that failed is fail-stop: no later flush could prove the
+	// unlinks durable.
+	if err := db.Compact(nodeA, 1); !errors.Is(err, ErrDBPoisoned) {
+		t.Fatalf("Compact = %v, want ErrDBPoisoned", err)
 	}
 
 	epoch, err := db.MinLiveEpoch()
@@ -1006,8 +1008,13 @@ func TestRemoveNodeData_DirSyncFailureKeepsEpochFloor(t *testing.T) {
 	ffs.syncErr = errors.New("simulated EIO on directory fsync")
 	ffs.mu.Unlock()
 
+	// The removal itself is durable in the registry; the failed flush of the
+	// reclaim behind it is fail-stop.
 	if err := db.RemoveNodeData(nodeA, 1); err != nil {
 		t.Fatalf("RemoveNodeData: %v", err)
+	}
+	if !db.poisoned.Load() {
+		t.Fatal("a failed directory flush after the reclaim left the DB writable")
 	}
 
 	epoch, err := db.MinLiveEpoch()
