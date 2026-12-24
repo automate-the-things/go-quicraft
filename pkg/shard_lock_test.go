@@ -48,12 +48,17 @@ func TestShardLocks_Excludes(t *testing.T) {
 	var l shardLocks
 	var inside, maxInside atomic.Int32
 	var wg sync.WaitGroup
+	// A lock that never frees fails acquire within this bound instead of
+	// hanging the package. release also receives from the lock channel, so
+	// the wait for the group below has its own, longer bound.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	for range 32 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for range 50 {
-				release, err := l.acquire(context.Background(), 7)
+				release, err := l.acquire(ctx, 7)
 				if err != nil {
 					t.Errorf("acquire: %v", err)
 					return
@@ -70,7 +75,16 @@ func TestShardLocks_Excludes(t *testing.T) {
 			}
 		}()
 	}
-	wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(40 * time.Second):
+		t.Fatalf("callers did not finish within 40s; %d hold or wait on the lock", shardLockRefs(&l, 7))
+	}
 	if m := maxInside.Load(); m != 1 {
 		t.Fatalf("%d callers held the lock at once, want 1", m)
 	}

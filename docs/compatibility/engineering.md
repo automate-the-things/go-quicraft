@@ -360,10 +360,22 @@ offset moves it. It is recorded in `pkg/proto/testdata/wire_layout.golden`
 with a `derivation` line; regenerate it with
 `go test ./pkg/proto/ -run TestWireLayoutGolden -update`.
 The accepted message, entry and config-change types, as `MarshalTo` and
-`UnmarshalFrom` report them, are recorded apart in
+`UnmarshalFrom` report them for every value from 0 to 1023 and each of those
+with one higher bit set (a value accepted only with two or more bits above
+bit 9 set is not seen), are recorded apart in
 `pkg/proto/testdata/wire_types.golden` (regenerate with
-`go test ./pkg/proto/ -run TestWireTypesGolden -update`); the script fails a
-changed set unless `proto.WireVersion` is higher at HEAD.
+`go test ./pkg/proto/ -run TestWireTypesGolden -update`), each accepted value
+with the name of its constant in `pkg/proto`, so two types that swap values
+change the file; the script fails a changed set or a changed name unless
+`proto.WireVersion` is higher at HEAD. A tag without the file, such as
+v1.0.0-rc.1 or v1.0.0-rc.2, is compared with the types and names those two
+releases accept, which the script holds, so a swap since then fails too; a
+tag whose file has no names is compared by value only. When
+`proto.WireVersion` is higher at HEAD, `PreviousWireVersion` at HEAD must
+equal the baseline's `proto.WireVersion`, the value it replaced: a bump that
+also moves `PreviousWireVersion` to the new value leaves the two releases no
+common version, and fails. A `proto.WireVersion` that is an integer literal at
+the tag and not at HEAD fails as well, since no bump can be shown.
 `scripts/check-wire-version.sh <tag>` fails when the golden differs between
 the tag and HEAD while its `version` line is not higher. The one exception is
 written into the script: the pair of fingerprints between v1.0.0-rc.1's golden,
@@ -381,8 +393,10 @@ of `frame.bin` or `snapshot-header.bin` pass only when `WireVersion` in
 that `WireVersion` is higher and only the frame-version byte differs. A
 version that is not an integer literal on both sides fails a changed frame.
 The `release` and
-`release-candidate` targets run it against the newest non-alpha `v*` tag and
-skip it when there is none.
+`release-candidate` targets run it against the newest non-alpha `v*` tag. When
+the release remote has none, they skip it only for a tree without
+`pkg/proto/testdata/wire_layout.golden`; a tree that holds that file has a wire
+layout to protect, and they refuse until the baseline tag is pushed.
 
 ### Member-version knowledge
 
