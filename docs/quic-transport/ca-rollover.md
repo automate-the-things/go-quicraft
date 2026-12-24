@@ -40,7 +40,8 @@ is step 2 on its own, using the current CA.
   entries and OCSP lookups keep resolving against it, so after step 3 such a
   session stays up while its leaf is good and is closed by the next 30-second
   sweep once its leaf is revoked. The dropped CA admits no new handshake. The
-  checker releases it after the last such connection closes. In a mode that
+  checker releases it once the last such connection has closed and no loaded
+  CRL is signed by it. In a mode that
   consults CRLs, each issuer needs its own CRL loaded: under enforcement a
   leaf whose issuer signed none of the loaded CRLs is refused with
   `ErrNoCRLForIssuer`, and a live session of such a leaf is closed by the

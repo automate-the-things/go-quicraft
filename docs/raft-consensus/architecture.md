@@ -108,7 +108,9 @@ return. Stopping a failed shard is the obvious handler to write.
 Cheaper by one channel hop, and unsafe for the reason above.
 
 The dispatcher goroutine holds no engine lock, so a listener may call any `Host`
-API including the synchronous `StopShard`. Notifications are FIFO on a single
+API except `Close`, including the synchronous `StopShard`. A listener must not
+wait for a later notification, as `ExecuteOnLeader` does while no leader is
+known; move such work to another goroutine. Notifications are FIFO on a single
 consumer, giving a total order and therefore a per-shard order.
 
 ## Read paths, and what each one costs
@@ -260,7 +262,7 @@ Deliberately **not**, and this is stated so nobody "fixes" it:
 - **A message from a sender not authorized for the shard is dropped** and
   counted before it reaches `Peer`; an unauthorized snapshot transfer is
   refused with `*UnauthorizedMessageError`. The gate is in
-  [`../membership-changes/engineering.md`](../membership-changes/engineering.md#per-shard-authorization-is-a-deny-list).
+  [`../membership-changes/engineering.md`](../membership-changes/engineering.md#per-shard-authorization).
 - **Rate limiting is two-level**: a global in-memory-log limiter
   (`MaxTotalInMemLogSize`, `ErrSystemBusy`) and a per-shard one
   (`MaxInMemLogSize`, `*BusyError`), both applied before a proposal is accepted.
@@ -304,7 +306,8 @@ All are `internal/`; the embedder drives them only through `pkg.Host`.
   waits on channels and selects. The exceptions are fixed backoffs: on the
   snapshot paths, a 50 µs yield while an apply drains around snapshot recovery,
   and retry backoffs (100 ms, 50 ms) when a snapshot control message or a
-  recovery request meets a full queue; on the commit path, the waits between
+  recovery request meets a full queue, or a snapshot save holds the shard's
+  snapshot slot; on the commit path, the waits between
   `LogDB.SaveState` retries (10, 50, 200, 500 ms, five attempts) before the
   shard is failed.
 - **No multi-Raft transactions.** Each shard is independent; there is no

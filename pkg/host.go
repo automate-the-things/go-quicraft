@@ -5753,7 +5753,8 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 
 	// Recover SM state from a persisted snapshot on restart.
 	//
-	// There are three cases, distinguished by SM kind and Open()'s result:
+	// There are four cases, distinguished by SM kind, Open()'s result and
+	// the local snapshot record:
 	//
 	//  1. On-disk SM whose Open() returns lastApplied > 0. Its database is
 	//     authoritative and already reflects every applied entry. The local
@@ -6668,7 +6669,8 @@ lookup:
 // after which result MUST NOT be used.
 //
 // Use SyncReadBuf on hot paths where the result is immediately consumed (e.g.,
-// serialized into a response) to eliminate per-call heap allocation. For
+// serialized into a response) to avoid allocating the result buffer on each
+// call. The call still makes small allocations, such as the release function. For
 // queries that are not []byte or where the underlying SM does not implement
 // sm.NALookupInto, the method falls back to a standard allocation.
 //
@@ -7367,8 +7369,8 @@ func (h *Host) ReadIndex(ctx context.Context, shardID uint64) (*RequestState, er
 
 	// Generate a unique key for correlating this read request through
 	// the raft pipeline. The key is carried in the ReadIndex message's
-	// Hint field and returned in ReadyToRead.Key. Uses a dedicated
-	// counter separate from proposals and snapshots to avoid contention.
+	// Hint field and returned in ReadyToRead.Key. It is a random draw (see
+	// nextRequestKey).
 	readKey := nextRequestKey()
 
 	deadline := pendingDeadline(ctx)
@@ -14469,9 +14471,12 @@ func (e *HostInitError) Unwrap() error {
 // map — silently drops the witnesses, observers, Removed tombstones, committed
 // identities and replicated policies the shard agreed on.
 //
-// The remedy is operational: restore this replica's data directory from a
-// backup, or wipe it and re-add the replica with join=true so it receives the
-// configuration by replication.
+// The remedy is operational: replace the replica. Remove it from the shard and
+// add a new one with a new replica ID and a new key, started with join=true so
+// it receives the configuration by replication. Do not restore this replica's
+// data directory from a backup, and do not start it again under its old replica
+// ID, on empty storage either: it may have acknowledged entries or cast votes
+// that it no longer holds.
 type BootstrapEntryMissingError struct {
 	// Index is the log index inspected (raft.BootstrapMembershipIndex).
 	Index uint64

@@ -219,6 +219,8 @@ func DecodeCommand(data []byte) (Command, error)
 
 type Command   struct{ Op byte; Key, Value []byte }
 type ListQuery struct{ Prefix string }
+
+type KeyTooLongError struct{ Length int } // a key above MaxKeyLength
 ```
 
 Errors: `*KeyNotFoundError`, `*KeyTooLongError`, `*InvalidCommandError`,
