@@ -5756,9 +5756,11 @@ func (r *raft) drainFreeOrderMessages(heartbeatRespFree bool) []proto.Message {
 // releasable is the free-order rule this package applies on every drain and
 // split: proto.IsFreeOrder, except that a Replicate is ordered while
 // replicateFree is false, that is while the term or vote it is sent under is
-// not yet on stable storage (Peer.termDurable). Raft Figure 2 has a server
-// save currentTerm and votedFor before it responds to or sends any RPC, so a
-// leader must not hand out entries of a term it could forget in a crash.
+// not yet on stable storage (Peer.termDurable). The reason is Log Matching: a
+// leader that forgets its term in a crash can win the same term again and
+// hand out a different entry at the same index and term. Raft Figure 2 asks
+// only that currentTerm and votedFor be saved before a server responds to
+// RPCs.
 func releasable(m *proto.Message, replicateFree bool) bool {
 	if m.Type == proto.Replicate {
 		return replicateFree
