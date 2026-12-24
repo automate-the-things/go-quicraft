@@ -34,12 +34,18 @@ import (
 // requires both a RequireFloor call and a tolerable classification in the
 // same function body -- the floor bounds HOW MANY errors, tolerable bounds
 // WHICH, and a loop with only one of them is wrong in the other direction.
+// It also requires a RecordError call beside each counter, so the result's
+// error count includes every tolerated failure.
 func TestEveryTolerantLoopIsFloored(t *testing.T) {
 	loops, err := benchutil.TolerantLoops("dragonboat_bench.go")
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
 	for _, loop := range loops {
+		if !loop.Recorded {
+			t.Errorf("%s counts a failed operation without calling RecordError beside it: "+
+				"the result's error count would miss that failure", loop.Func)
+		}
 		if !loop.Floored {
 			t.Errorf("%s counts tolerated errors but never calls benchutil.RequireFloor: "+
 				"a run in which every operation failed would report no samples and pass "+

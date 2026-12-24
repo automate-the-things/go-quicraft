@@ -726,7 +726,8 @@ Directory fsyncs:
   the next level, and fsyncs the WAL root last; it reaches the filesystem root
   when nothing above the WAL root existed. A level is created only after the
   entry above it is durable, so an `Open` repeated after one that failed or was
-  killed part way makes every level durable.
+  killed part way makes every level durable, unless the parent of the deepest
+  existing level cannot be opened for lack of permission, which is tolerated.
 - When a lazy shard creates its directory, the WAL root is fsynced.
 - After each new segment is created, the shard directory is fsynced. If that
   fails, the segment is closed and the write fails.

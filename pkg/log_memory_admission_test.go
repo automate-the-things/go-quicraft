@@ -20,11 +20,15 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport"
+	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
 // newLogMemoryHost builds a memory-store host with the given host limit
@@ -163,6 +167,118 @@ func TestConfigChange_AdmittedWhenFull(t *testing.T) {
 	if err := h.SyncRequestRemoveNode(ctx, shardID, 2, 0); err != nil {
 		t.Fatalf("remove replica on a full host: %v", err)
 	}
+}
+
+// TestLogMemory_HostHeldBytesBounded checks the total admission itself reads,
+// the tracked unapplied bytes plus the stored ones: with one proposer and no
+// snapshots it passes the host limit by at most the one entry already
+// admitted, which may be counted both as unapplied and as stored.
+func TestLogMemory_HostHeldBytesBounded(t *testing.T) {
+	const (
+		shardID = 77
+		limit   = 1 << 20
+		// raftSlack covers the entries Raft adds itself, which no proposal
+		// accounts for.
+		raftSlack = 4 << 10
+		guard     = 30 * time.Second
+	)
+	h := newLogMemoryHost(t, limit, nil)
+	startFullLogShard(t, h, shardID, 0)
+	rl := h.engine.GlobalRateLimiter()
+
+	cmd := make([]byte, 64<<10)
+	entry := uint64((&proto.Entry{Cmd: cmd}).Size())
+	most := limit + 2*entry + raftSlack
+
+	// The sampler reads the total while proposals run. HeldBytes adds two
+	// counters read one after the other, so a sample is checked only when no
+	// proposal began and the tracked bytes did not change while it was read:
+	// any other sum may be one the host never held.
+	var (
+		started atomic.Uint64
+		checked atomic.Uint64
+		peak    atomic.Uint64
+		wg      sync.WaitGroup
+	)
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			n, tracked := started.Load(), rl.Get()
+			held := rl.HeldBytes()
+			if n > 0 && rl.Get() == tracked && started.Load() == n {
+				checked.Add(1)
+				peak.Store(max(peak.Load(), held))
+			}
+			runtime.Gosched()
+		}
+	}()
+	stopSampler := sync.OnceFunc(func() {
+		close(stop)
+		wg.Wait()
+	})
+	defer stopSampler()
+
+	deadline := time.Now().Add(guard)
+	var admitted, refusals uint64
+	for {
+		started.Add(1)
+		ctx, cancel := context.WithTimeout(context.Background(), guard)
+		_, err := h.SyncPropose(ctx, shardID, cmd)
+		cancel()
+		held, stored := rl.HeldBytes(), rl.Stored()
+		if held > most {
+			t.Fatalf("host holds %d bytes after proposal %d, over the bound %d (limit %d + 2 entries of %d bytes + %d)",
+				held, started.Load(), most, uint64(limit), entry, uint64(raftSlack))
+		}
+		if err == nil {
+			admitted++
+			if admitted*entry > 2*limit {
+				t.Fatalf("no lasting refusal after %d entries of %d bytes, twice the %d byte limit (held %d)",
+					admitted, entry, uint64(limit), held)
+			}
+			continue
+		}
+		if !errors.Is(err, ErrSystemBusy) {
+			t.Fatalf("proposal %d = %v, want admission or ErrSystemBusy", started.Load(), err)
+		}
+		refusals++
+		// An entry still counted twice can refuse a proposal at the edge, and
+		// that refusal passes once the entry is no longer tracked. The one
+		// that lasts is the one the stored bytes alone cause.
+		if stored > limit {
+			if held <= limit {
+				t.Fatalf("refused while the host holds %d bytes, want more than the %d byte limit", held, uint64(limit))
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("still refused after %v with %d bytes held and %d stored, under the %d byte limit",
+				guard, held, stored, uint64(limit))
+		}
+		runtime.Gosched()
+	}
+	// The sampler may not have run yet on a loaded machine; the host is full
+	// and idle now, so this ends as soon as it does.
+	for checked.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the sampler checked no sample within %v", guard)
+		}
+		runtime.Gosched()
+	}
+	stopSampler()
+	if p := peak.Load(); p > most {
+		t.Fatalf("host held %d bytes during the workload, over the bound %d (limit %d + 2 entries of %d bytes + %d)",
+			p, most, uint64(limit), entry, uint64(raftSlack))
+	}
+	t.Logf("peak %d bytes over %d concurrent samples, bound %d; %d entries admitted, %d refusals",
+		peak.Load(), checked.Load(), most, admitted, refusals)
 }
 
 // TestShardLimit_OneByteAdmitsAgainAfterSnapshot checks that a one-byte

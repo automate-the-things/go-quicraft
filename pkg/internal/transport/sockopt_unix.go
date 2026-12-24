@@ -25,7 +25,7 @@ import (
 // setListenerSockopts configures the UDP listener socket fd before it is
 // bound: SO_RCVBUF/SO_SNDBUF when recvBuf/sendBuf are positive. A failure is
 // logged rather than returned: the setsockopt call failed and the socket keeps
-// the OS default. On Linux a request above net.core.rmem_max/wmem_max is not a
+// its current buffer size. On Linux a request above net.core.rmem_max/wmem_max is not a
 // failure: the kernel cuts it to the maximum without an error.
 //
 // SO_REUSEADDR is deliberately not set. UDP has no TIME_WAIT, so it buys
@@ -35,13 +35,13 @@ import (
 func setListenerSockopts(fd uintptr, recvBuf, sendBuf int) {
 	if recvBuf > 0 {
 		if err := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, recvBuf); err != nil {
-			slog.Warn("SO_RCVBUF setsockopt failed; using the OS default",
+			slog.Warn("SO_RCVBUF setsockopt failed; the socket keeps its current buffer size",
 				"requested", recvBuf, "error", err)
 		}
 	}
 	if sendBuf > 0 {
 		if err := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF, sendBuf); err != nil {
-			slog.Warn("SO_SNDBUF setsockopt failed; using the OS default",
+			slog.Warn("SO_SNDBUF setsockopt failed; the socket keeps its current buffer size",
 				"requested", sendBuf, "error", err)
 		}
 	}

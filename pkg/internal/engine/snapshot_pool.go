@@ -1042,6 +1042,23 @@ func (p *snapshotPool) handleSnapshot(req snapshotRequest) (uint64, LogCompactio
 	return index, LogCompaction{}, err
 }
 
+// exportNothingAppliedErr is the answer of a save on a replica that has
+// applied nothing. A plain save has nothing to snapshot and reports success
+// with index 0. An export cannot be served: its caller asked for an artifact
+// at exportPath and none can exist, so it fails as an export that advances
+// nothing does, with ErrSnapshotIndexNotAdvanced.
+func exportNothingAppliedErr(req snapshotRequest) error {
+	if req.exportPath == "" {
+		return nil
+	}
+	return &SnapshotError{
+		ShardID:   req.shardID,
+		ReplicaID: req.replicaID,
+		Save:      true,
+		Err:       ErrSnapshotIndexNotAdvanced,
+	}
+}
+
 func recordedArtifactExists(rec logdb.Snapshot) bool {
 	if rec.Filepath == "" {
 		// A metadata-only record (a witness snapshot) has no artifact to lose.
@@ -1088,7 +1105,7 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 
 	// Cheap early-out: nothing applied yet means nothing to snapshot.
 	if snapshotter.LastApplied() == 0 {
-		return 0, LogCompaction{}, nil
+		return 0, LogCompaction{}, exportNothingAppliedErr(req)
 	}
 
 	// A CONFIGURED barrier that is SEALED means encryption is temporarily
@@ -1148,7 +1165,7 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 	// term (which would corrupt raft log matching on InstallSnapshot).
 	snapshotIndex := snapshotter.LastApplied()
 	if snapshotIndex == 0 {
-		return 0, LogCompaction{}, nil
+		return 0, LogCompaction{}, exportNothingAppliedErr(req)
 	}
 
 	// A non-advancing index is a NO-OP, and it must be decided here, before any
@@ -1481,10 +1498,11 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 	// deferred guard enforces it rather than a removal per branch — which is
 	// how four early returns once came to leak a directory apiece. The stage
 	// is this save's own and no record can name it, so removing it needs no
-	// lease and cannot destroy anything else. Before the frame writer runs,
-	// its bytes are a partial PLAINTEXT copy of the state machine; the name
-	// keeps it out of GC and the purge-floor scan, so nothing else would ever
-	// reclaim it short of a restart's sweep.
+	// lease and cannot destroy anything else. Before the rename the directory
+	// is still the stage, whose name keeps it out of GC and the purge-floor
+	// scan, so nothing else would ever reclaim it short of a restart's sweep.
+	// With a barrier its bytes are sealed frames; without one they are a
+	// partial plaintext copy of the state machine.
 	published := false
 	defer func() {
 		if published {
@@ -2061,34 +2079,6 @@ func (p *snapshotPool) saveSnapshotCompacting(req snapshotRequest) (uint64, LogC
 	return snapshotIndex, compaction, nil
 }
 
-// publishStagedSave renames a save's staged artifact onto its canonical
-// snapshot-<index> directory. The caller holds the node's write lease and its
-// snapshot-directory lock.
-//
-// An occupant of the canonical name is replaced only when it is an orphan —
-// no receive claims it (Node.ClaimSnapshotDir) and no LogDB record names it —
-// or when it is the recorded artifact this save is rebuilding. A claimed
-// directory is a receive's published artifact still awaiting raft's verdict:
-// unrecorded now and possibly recorded a moment later, so the record alone
-// cannot tell it from an orphan. A recorded one is raft's. Both are refused
-// with ErrSnapshotIndexNotAdvanced. A true orphan — a crash between a save's
-// rename and its record, or a failed receive's leftovers — is replaced; a
-// quiescent shard keeps re-saving at the same index, so refusing it would
-// block that shard's snapshots for good, and GC never reclaims the newest
-// directory. A record that cannot be read fails the publish closed.
-// compactCoveredLog removes the log entries the durable snapshot at
-// snapshotIndex covers, keeping CompactionOverhead entries for follower
-// catch-up, or fewer when they would hold more bytes than the byte bound
-// allows (compactionOverheadByBytes). When the request carries an override,
-// it is used instead of the shard-level config value. snapshotIndex must be
-// covered by a durable snapshot: it never compacts past it. The caller holds
-// the node's write lease. It reports what was compacted, and false when the
-// log reader's marker could not be advanced, so nothing was removed.
-//
-// It runs after a save publishes its snapshot, and again for a byte-triggered
-// save that cannot advance past the recorded snapshot, so a removal that
-// failed after the snapshot was made is retried against that snapshot with
-// no new entry applied.
 // compactAgainstRecorded runs compactCoveredLog up to snapshotIndex, which
 // the recorded durable snapshot covers, under the node's write lease. A node
 // that has stopped refuses the lease, and nothing is compacted. An artifact
@@ -2179,6 +2169,19 @@ func (p *snapshotPool) recordedArtifactDir(req snapshotRequest, node *Node, rec 
 	return "", ErrSnapshotNotFound
 }
 
+// compactCoveredLog removes the log entries the durable snapshot at
+// snapshotIndex covers, keeping CompactionOverhead entries for follower
+// catch-up, or fewer when they would hold more bytes than the byte bound
+// allows (compactionOverheadByBytes). When the request carries an override,
+// it is used instead of the shard-level config value. snapshotIndex must be
+// covered by a durable snapshot: it never compacts past it. The caller holds
+// the node's write lease. It reports what was compacted, and false when the
+// log reader's marker could not be advanced, so nothing was removed.
+//
+// It runs after a save publishes its snapshot, and again for a byte-triggered
+// save that cannot advance past the recorded snapshot, so a removal that
+// failed after the snapshot was made is retried against that snapshot with
+// no new entry applied.
 func (p *snapshotPool) compactCoveredLog(req snapshotRequest, node *Node, snapshotIndex uint64) (LogCompaction, bool) {
 	var compaction LogCompaction
 	if p.logdb == nil {
@@ -2252,6 +2255,21 @@ func (p *snapshotPool) compactCoveredLog(req snapshotRequest, node *Node, snapsh
 	return compaction, true
 }
 
+// publishStagedSave renames a save's staged artifact onto its canonical
+// snapshot-<index> directory. The caller holds the node's write lease and its
+// snapshot-directory lock.
+//
+// An occupant of the canonical name is replaced only when it is an orphan —
+// no receive claims it (Node.ClaimSnapshotDir) and no LogDB record names it —
+// or when it is the recorded artifact this save is rebuilding. A claimed
+// directory is a receive's published artifact still awaiting raft's verdict:
+// unrecorded now and possibly recorded a moment later, so the record alone
+// cannot tell it from an orphan. A recorded one is raft's. Both are refused
+// with ErrSnapshotIndexNotAdvanced. A true orphan — a crash between a save's
+// rename and its record, or a failed receive's leftovers — is replaced; a
+// quiescent shard keeps re-saving at the same index, so refusing it would
+// block that shard's snapshots for good, and GC never reclaims the newest
+// directory. A record that cannot be read fails the publish closed.
 func (p *snapshotPool) publishStagedSave(stageDir, canonicalDir string, index uint64, req snapshotRequest, rebuilding bool) error {
 	if _, statErr := os.Stat(canonicalDir); statErr == nil {
 		if req.node.IsSnapshotDirClaimed(index) || req.node.IsSnapshotDirPinned(canonicalDir) {
@@ -3666,10 +3684,13 @@ const (
 	// CIPHERTEXT.
 	ReencryptTempPrefix = ".reencrypt-snapshot-"
 
-	// SaveEncryptTempPrefix is the prefix for the scratch file saveSnapshot
-	// encrypts a freshly captured snapshot into before renaming it over
-	// snapshot.dat. It holds CIPHERTEXT, so an orphan is a disk leak rather than
-	// a confidentiality one — but it is the same unswept-name class, and the
+	// SaveEncryptTempPrefix marks the scratch file an earlier build's
+	// saveSnapshot encrypted a freshly captured snapshot into before renaming
+	// it over snapshot.dat. A save now seals as it writes and renames no
+	// encrypted scratch file; the prefix is kept so the sweeper still reclaims
+	// files an earlier build left. Such a file holds CIPHERTEXT, so an orphan
+	// is a disk leak rather than a confidentiality one — but it is the same
+	// unswept-name class, and the
 	// invariant that makes the sweeper trustworthy is that a name which can be
 	// CREATED is by construction a name that can be RECLAIMED.
 	SaveEncryptTempPrefix = ".encrypt-"
@@ -4995,8 +5016,7 @@ func publishSnapshotExport(exportPath, dataTmp, metaTmp, syncRoot string) (err e
 			backup.restore(exportPath, published)
 			return
 		}
-		backup.discard()
-		sweepExportOrphans(exportPath)
+		sweepExportOrphans(exportPath, backup.discard())
 	}()
 
 	if err = exportRename(dataTmp, filepath.Join(exportPath, snapshotDataFile)); err != nil {
@@ -5022,11 +5042,13 @@ func publishSnapshotExport(exportPath, dataTmp, metaTmp, syncRoot string) (err e
 // temp cleanup only know their own export's names. Exports into one
 // directory are not run concurrently, so every such entry is an orphan.
 //
-// The removals are made durable with an fsync of exportPath, so a power loss
-// after the export returns cannot bring a removed plaintext leftover back. A
+// removed reports whether the caller already removed an entry of exportPath,
+// the previous pair's backup. That removal and the sweep's own are made
+// durable with one fsync of exportPath, so a power loss after the export
+// returns cannot bring a removed plaintext leftover back. A
 // removal or fsync that fails is warned and left: the export itself has
 // succeeded, and the next successful export sweeps again.
-func sweepExportOrphans(exportPath string) {
+func sweepExportOrphans(exportPath string, removed bool) {
 	// List exportPath literally and match each entry's base name: exportPath
 	// is any absolute directory the caller names, and joined into a glob its
 	// own '*', '?', '[' or '\\' would be read as pattern syntax, so the sweep
@@ -5037,9 +5059,9 @@ func sweepExportOrphans(exportPath string) {
 			"path", exportPath,
 			"error", err,
 		)
-		return
+		// entries holds what was read before the failure; a removal already
+		// made still needs the fsync below.
 	}
-	removed := false
 	for _, entry := range entries {
 		if !isExportOrphanName(entry.Name()) {
 			continue
@@ -5058,7 +5080,7 @@ func sweepExportOrphans(exportPath string) {
 		return
 	}
 	if err := exportSyncDir(exportPath); err != nil {
-		slog.Warn("snapshot export: removing a crashed export's leftovers is not durable",
+		slog.Warn("snapshot export: removing the previous export or a crashed export's leftovers is not durable",
 			"path", exportPath,
 			"error", err,
 		)
@@ -5176,17 +5198,20 @@ func (b *exportBackup) restore(exportPath string, published []string) {
 }
 
 // discard removes the backup once the new pair is durable. A backup that
-// cannot be removed is warned: it holds the previous export's plaintext.
-func (b *exportBackup) discard() {
+// cannot be removed is warned: it holds the previous export's plaintext. It
+// reports whether a backup was removed; the caller fsyncs the export directory.
+func (b *exportBackup) discard() bool {
 	if b.dir == "" {
-		return
+		return false
 	}
 	if err := os.RemoveAll(b.dir); err != nil {
 		slog.Warn("snapshot export: failed to remove the previous export's backup",
 			"path", b.dir,
 			"error", err,
 		)
+		return false
 	}
+	return true
 }
 
 // writeExportTemp copies r into a new temp file in dir, fsyncs and closes it,

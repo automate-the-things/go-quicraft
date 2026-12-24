@@ -521,8 +521,17 @@ the machine CI runs on, so a local failure and a CI failure mean the same thing.
 
 The sync uses `--delete`, so a file removed locally cannot linger remotely and
 turn a broken build green. `.git` is excluded: the target ships the working
-tree including uncommitted edits, and nothing on the remote can run a git
-operation against this repository's history.
+tree including uncommitted edits, so a target that reads git does not work on
+the remote. Among the common testing targets, these fail:
+`check-tool-versions` (and so `ci` and `ci-full`); `test`, `coverage` and
+`coverage-shard`, which run `test/releasability`; `bench-compare` and
+`bench-baseline`, which resolve revisions; `test-upgrade`; `integration-test-sbom`; and every target that names the
+integration image (the container `integration-test` targets, `docker-build`,
+`docker-build-it`, `docker-clean`, `docker-integration-down`, `it-image`,
+`trivy-image`), whose tag hashes the files `git ls-files` lists. `api-check`
+passes there without comparing anything, because it finds no release tag.
+The build output under `build/` stays behind, but `build/docker`, which the
+image targets build from, ships.
 
 `make remote-tools` installs govulncheck, gosec, golangci-lint (pinned to
 `GOLANGCI_VERSION`) and trivy on the remote host, and seeds `known_hosts` for
@@ -530,7 +539,8 @@ github.com and, when `FORGE_SSH_HOST` (with `FORGE_SSH_PORT`) names one, a
 private module forge. The three analysers are always reinstalled at their pinned
 versions: one of the wrong version gates on a different rule set from CI while
 looking like it passed. trivy is installed only when the host has none, so check
-its version there yourself.
+its version there yourself. The target fails when an install fails or when any
+of the tools is still missing from the remote `PATH` at the end.
 
 ## Benchmarking
 

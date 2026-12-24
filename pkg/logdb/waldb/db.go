@@ -1694,21 +1694,26 @@ func (s *walShard) recover() error {
 				// before the low segment is cut, and encoding that here means a
 				// future relaxation of the non-final rule cannot silently skip
 				// it. Repair, which shares this code, does pass a non-empty set.
-				if _, dErr := s.discardSegmentsAbove(segIDs[i+1:]); dErr != nil {
+				orphans := segIDs[i+1:]
+				if _, dErr := s.discardSegmentsAbove(orphans); dErr != nil {
 					return dErr
+				}
+				// With nothing to discard, discardSegmentsAbove returns without
+				// an fsync. An earlier repair may have unlinked higher segments
+				// and then failed to fsync the directory, so it is fsynced here
+				// before the cut.
+				if len(orphans) == 0 {
+					if sErr := syncDirFS(s.fs, s.dir); sErr != nil {
+						return &RecoveryError{SegmentID: segID, Err: sErr}
+					}
 				}
 				if tErr := s.truncateCorruptSegment(segID, cleanEnd); tErr != nil {
 					return &RecoveryError{SegmentID: segID, Err: tErr}
 				}
-				// The deletions are made durable by discardSegmentsAbove's own
-				// directory fsync and the truncation by the file fsync inside
-				// truncateCorruptSegment, so this is belt and braces rather than
-				// the only proof. It is kept because an unproven repair replays
-				// as corruption again on the next restart, and a second fsync of
-				// an already-clean directory costs one syscall once per boot.
-				if sErr := syncDirFS(s.fs, s.dir); sErr != nil {
-					return &RecoveryError{SegmentID: segID, Err: sErr}
-				}
+				// The cut changes no directory entry and is made durable by the
+				// file fsync inside truncateCorruptSegment, so the directory
+				// needs no fsync after it.
+				//
 				// The repaired segment's clean prefix is recovered and fully
 				// reflected in memory, like any clean segment's, and nothing is
 				// in flight during recovery: it is committed, and GC may
@@ -1949,13 +1954,12 @@ func (s *walShard) discardSegmentsAbove(orphans []uint64) ([]uint64, error) {
 		discarded = append(discarded, segID)
 	}
 	// The unlinks are not durable until the directory entry updates are, and
-	// this failure is FATAL rather than a warning. recover() happens to repeat
-	// the directory fsync fatally a few lines later, but Repair does not: it
-	// would return a RepairResult naming the segments it deleted while a crash
-	// could still resurrect their directory entries — segments holding CRC-valid
-	// records ABOVE the offset the operator authorized truncating at, which is
-	// the term/vote regression (a node voting twice in one term) that the
-	// directory fsync exists to prevent. Reporting it lets both callers stop.
+	// this failure is FATAL rather than a warning. Both callers cut the segment
+	// below next. Were they to go on, a crash could resurrect the directory
+	// entries above that cut — segments holding CRC-valid records recovery or
+	// the operator had discarded, which is the term/vote regression (a node
+	// voting twice in one term) that the directory fsync exists to prevent.
+	// Reporting it lets both callers stop.
 	if err := syncDirFS(s.fs, s.dir); err != nil {
 		slog.Error("waldb: could not make the discard of orphaned WAL segments "+
 			"durable; their deletion may not survive a crash",
@@ -5368,7 +5372,12 @@ func (db *DB) RemoveEntriesTo(shardID, replicaID, index uint64) error {
 	// then survive restart. Callers can lower the floor legitimately only by
 	// removing the node. Reading compactedTo under shard.mu alone is sufficient:
 	// every mutator of it holds shard.mu as well.
-	if cur, ok := shard.compactedTo[key]; ok && index <= cur {
+	//
+	// A node without a floor reads as floor 0, so index 0 writes nothing: a
+	// floor of 0 is no floor, and recording it would write a record and pin
+	// its segment for nothing; it would also create a node that ListNodeInfo
+	// then lists, as memdb does not.
+	if index <= shard.compactedTo[key] {
 		return nil
 	}
 
