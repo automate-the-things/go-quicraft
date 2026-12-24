@@ -311,6 +311,11 @@ log compaction floor. The membership inside that record carries the WAL's own
 `membershipSectionVersion`, separate from `proto.WireVersion`; see
 [the log-storage engineering doc](../log-storage/engineering.md#record-layouts).
 
+A start keeps the stored term at or above the recorded snapshot's term: when
+the hard state is missing or below it, `StartShard` stores the snapshot's term
+with the vote cleared, keeping commit and vote window, before the replica's
+Raft is built, logs it at WARN, and fails the start if that write fails.
+
 ## 6. Test strategy
 
 Run with `go test ./pkg/ ./pkg/internal/engine/` (both are part of `make test`).
