@@ -116,6 +116,74 @@ func TestRateLimiter_EmptyShardAdmitsOneLargeEntry(t *testing.T) {
 	}
 }
 
+// TestRateLimiter_EmptyShardReleaseLeavesNoDebounce pins that the
+// empty-shard release does not stamp the debounce: the one entry it admits
+// may fill the shard, and the next oversized entry right after it limits
+// the shard at once.
+func TestRateLimiter_EmptyShardReleaseLeavesNoDebounce(t *testing.T) {
+	var stored atomic.Uint64
+	rl := NewInMemRateLimiter(1)
+	rl.SetStoredSource(stored.Load)
+	// Past the first debounce window, so the tick is not 0.
+	for i := 0; i < int(ChangeTickThreshold)+1; i++ {
+		rl.Tick()
+	}
+	rl.Increase(1 << 20)
+	if !rl.RateLimited() {
+		t.Fatal("a shard holding 1 MiB over a 1-byte limit is not limited")
+	}
+	// The entry is applied and compacted: the empty shard is released.
+	rl.Decrease(1 << 20)
+	if rl.RateLimited() {
+		t.Fatal("a shard with zero counted bytes is still limited")
+	}
+	// The admitted entry arrives on the next tick: it limits at once.
+	rl.Tick()
+	rl.Increase(1 << 20)
+	if !rl.RateLimited() {
+		t.Fatal("the entry admitted after the empty-shard release did not limit the shard")
+	}
+	if !rl.IsLimited() {
+		t.Fatal("IsLimited after the oversized entry")
+	}
+}
+
+// TestRateLimiter_LimitNowSkipsDebounce pins that an explicit refusal limits
+// the replica at once, also directly after the debounced release, and that
+// the limited state then follows the counted sizes.
+func TestRateLimiter_LimitNowSkipsDebounce(t *testing.T) {
+	rl := NewInMemRateLimiter(100)
+	for i := 0; i < int(ChangeTickThreshold)+1; i++ {
+		rl.Tick()
+	}
+	rl.Set(200)
+	if !rl.RateLimited() {
+		t.Fatal("not limited over the limit")
+	}
+	for i := 0; i < int(ChangeTickThreshold)+1; i++ {
+		rl.Tick()
+	}
+	rl.Set(10)
+	if rl.RateLimited() {
+		t.Fatal("still limited below 70% after the debounce")
+	}
+	// The leader's refusal arrives on the next tick.
+	rl.Tick()
+	rl.SetFollowerState(1, ^uint64(0))
+	if rl.RateLimited() {
+		t.Fatal("an ordinary report limited inside the debounce window; the test assumes it does not")
+	}
+	rl.LimitNow()
+	if !rl.IsLimited() || !rl.RateLimited() {
+		t.Fatal("LimitNow did not limit at once")
+	}
+	off := NewInMemRateLimiter(0)
+	off.LimitNow()
+	if off.IsLimited() || off.RateLimited() {
+		t.Fatal("a disabled limiter was limited")
+	}
+}
+
 // TestRateLimiter_GlobalCountsStoredBytes pins that the host limiter
 // counts the stored source and saturates instead of wrapping.
 func TestRateLimiter_GlobalCountsStoredBytes(t *testing.T) {
