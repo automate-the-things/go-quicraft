@@ -127,6 +127,10 @@ func runExchange(t *testing.T, bound time.Duration, dial, accept exchangeSide) (
 	outer, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
 	defer cancel()
 	acceptDone := make(chan error, 1)
+	// acceptFailed takes only an error of ln.Accept. An accepting side that
+	// finishes at once must not be taken for one: its result can be ready
+	// together with accepted.
+	acceptFailed := make(chan error, 1)
 	// accepted closes once the listener hands the connection over. The
 	// dialing side waits for it before its exchange: quic-go surfaces a
 	// server connection only when the server's handshake completes, and a
@@ -136,7 +140,7 @@ func runExchange(t *testing.T, bound time.Duration, dial, accept exchangeSide) (
 	go func() {
 		conn, err := ln.Accept(outer)
 		if err != nil {
-			acceptDone <- err
+			acceptFailed <- err
 			return
 		}
 		close(accepted)
@@ -159,7 +163,7 @@ func runExchange(t *testing.T, bound time.Duration, dial, accept exchangeSide) (
 	defer func() { _ = conn.CloseWithError(0, "") }()
 	select {
 	case <-accepted:
-	case err := <-acceptDone:
+	case err := <-acceptFailed:
 		t.Fatalf("the listener never surfaced the connection: %v", err)
 	}
 	ctx, c := context.WithTimeout(outer, bound)

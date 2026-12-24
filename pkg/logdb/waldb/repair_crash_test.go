@@ -636,3 +636,87 @@ func TestRepair_RepeatAfterDirectorySyncFailureIsDurable(t *testing.T) {
 		c.finish(t, cfs)
 	})
 }
+
+// TestOpen_AfterRepairDirectorySyncFailureIsDurable verifies that opening a
+// store whose last segment has a torn tail fsyncs the shard directory before
+// it cuts that segment, so segments an earlier repair unlinked without a
+// durable directory fsync cannot come back above the cut.
+func TestOpen_AfterRepairDirectorySyncFailureIsDurable(t *testing.T) {
+	// tornAfterRepair runs the repair whose directory fsync fails once every
+	// segment above the cut is unlinked, then damages the named segment from
+	// its clean end through its last byte: a torn tail to recovery.
+	tornAfterRepair := func(t *testing.T) (*repairCrashCase, *crashFS, *repairCrashFS, error) {
+		t.Helper()
+		c := newRepairCrashCase(t)
+		cfs := loadIntoCrashFS(t, c.dir)
+		rfs := newRepairCrashFS(cfs)
+		injected := errors.New("simulated EIO on the directory fsync")
+		rfs.failSync[c.shardDir] = injected
+		if _, err := Repair(c.dir, c.target, c.opts(rfs)...); !errors.Is(err, injected) {
+			t.Fatalf("Repair = %v, want the injected failure", err)
+		}
+		if left := c.survivingOrphans(cfs); len(left) > 0 {
+			t.Fatalf("the Repair left segments %v, want all of them unlinked", left)
+		}
+		torn := append([]byte(nil), c.original...)
+		for i := c.target.TruncateAt; i < int64(len(torn)); i++ {
+			torn[i] = 0xA5
+		}
+		c.original = torn
+		seg := cfs.nodes[c.segPath]
+		seg.live = append([]byte(nil), torn...)
+		seg.durable = append([]byte(nil), torn...)
+		return c, cfs, rfs, injected
+	}
+	t.Run("the directory fsync succeeds", func(t *testing.T) {
+		c, cfs, rfs, _ := tornAfterRepair(t)
+		delete(rfs.failSync, c.shardDir)
+		// Cut the power at the first call after the cut segment's own fsync:
+		// the cut is durable, and no later directory fsync has run.
+		var synced, fired atomic.Bool
+		cfs.setHook(func(op crashOp, path string) {
+			switch {
+			case fired.Load():
+			case synced.Load():
+				fired.Store(true)
+				rfs.cut()
+			case op == crashOpSync && path == c.segPath:
+				synced.Store(true)
+			}
+		})
+		db, err := Open(c.dir, c.opts(rfs)...)
+		cfs.setHook(nil)
+		if err == nil {
+			_ = db.Close()
+			t.Fatal("Open reported success across a power cut")
+		}
+		if !fired.Load() {
+			t.Fatalf("the crash point was never reached (Open = %v)", err)
+		}
+		if !bytes.Equal(cfs.nodes[c.segPath].live, c.repaired) {
+			t.Fatal("the crash lost the synced cut of the named segment")
+		}
+		if left := c.survivingOrphans(cfs); len(left) > 0 {
+			t.Errorf("segments %v came back above the cut", left)
+		}
+		c.checkNoReadmission(t, cfs)
+		c.finish(t, cfs)
+	})
+	t.Run("the directory fsync fails", func(t *testing.T) {
+		c, cfs, rfs, injected := tornAfterRepair(t)
+		db, err := Open(c.dir, c.opts(rfs)...)
+		if err == nil {
+			_ = db.Close()
+		}
+		var recErr *RecoveryError
+		if !errors.Is(err, injected) || !errors.As(err, &recErr) {
+			t.Errorf("Open = %v, want a RecoveryError with the injected failure", err)
+		}
+		if !bytes.Equal(cfs.nodes[c.segPath].live, c.original) {
+			t.Error("the named segment was cut although the directory fsync failed")
+		}
+		rfs.cut()
+		c.checkNoReadmission(t, cfs)
+		c.finish(t, cfs)
+	})
+}

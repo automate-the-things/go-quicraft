@@ -53,9 +53,11 @@ func engine.NewSnapshotAAD(shardID, replicaID, index uint64, barrier contextAADB
 ```
 
 `SnapshotOption`'s zero value uses the shard's defaults. `ExportPath` must be
-absolute and is created if absent. `Exported` is derived from `ExportPath`
-(`IsExport`) and callers should not set it. An exported snapshot is also written
-to the standard snapshot directory, so log compaction still happens.
+absolute and is created if absent. `ExportPath` alone makes the request an export
+(`IsExport`), so callers need not set `Exported`. `Validate` refuses `Exported`
+without `ExportPath`: an export must name its destination. An exported snapshot
+is also written to the standard snapshot directory, so log compaction still
+happens.
 A request on a replica that has applied nothing writes no snapshot: without
 `ExportPath` it completes at index 0 with no error, and with `ExportPath` it
 fails with a `*SnapshotFailedError` whose cause is
