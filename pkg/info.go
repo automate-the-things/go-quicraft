@@ -190,7 +190,9 @@ type ShardInfo struct {
 	// unless a snapshot gate or the failure latch gives a more specific
 	// value, Health ShardNoLeader, as a paused one does, until the refused
 	// write is retried after the unseal. A barrier that gives no unseal
-	// notification is retried once a second. Paused stays false for it.
+	// notification is retried once a second; during each retry the replica
+	// is briefly not held and reports its own view until the write is
+	// refused again. Paused stays false for it.
 	//
 	// This is what answers "which replica is behind, and why". Before it
 	// existed the same information was reachable only by parsing the

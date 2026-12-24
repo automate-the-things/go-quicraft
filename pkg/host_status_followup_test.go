@@ -18,9 +18,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -99,27 +101,43 @@ func (c *transferCluster) awaitLeaderReplicas(x uint64) {
 	}
 }
 
-// assertLeadsNothing checks that hosts[x-1] reports no leader, no follower
-// progress and "not leader" from DiagRemotes.
-func (c *transferCluster) assertLeadsNothing(x uint64, what string) {
+// leadsNothing reads hosts[x-1] once and reports whether it shows no
+// leader, no follower progress, a health other than ShardHealthy and "not
+// leader" from DiagRemotes. why lists every check that failed.
+func (c *transferCluster) leadsNothing(x uint64, what string) (ok bool, why []string) {
 	c.t.Helper()
 	info, err := c.hosts[x-1].ShardInfo(transferShard)
 	if err != nil {
 		c.t.Fatalf("ShardInfo on the %s replica: %v", what, err)
 	}
 	if info.LeaderID != 0 || info.IsLeader {
-		c.t.Errorf("%s replica reports LeaderID %d, IsLeader %v; want 0, false",
-			what, info.LeaderID, info.IsLeader)
+		why = append(why, fmt.Sprintf("%s replica reports LeaderID %d, IsLeader %v; want 0, false",
+			what, info.LeaderID, info.IsLeader))
 	}
 	if len(info.Replicas) != 0 {
-		c.t.Errorf("%s replica reports Replicas %+v; want none", what, info.Replicas)
+		why = append(why, fmt.Sprintf("%s replica reports Replicas %+v; want none", what, info.Replicas))
+	}
+	if info.Health == ShardHealthy {
+		why = append(why, fmt.Sprintf("%s replica reports Health %v; want not healthy", what, info.Health))
 	}
 	diag, err := c.hosts[x-1].DiagRemotes(transferShard)
 	if err != nil {
 		c.t.Fatalf("DiagRemotes on the %s replica: %v", what, err)
 	}
 	if diag.Text != "not leader" {
-		c.t.Errorf("DiagRemotes on the %s replica = %q; want \"not leader\"", what, diag.Text)
+		why = append(why, fmt.Sprintf("DiagRemotes on the %s replica = %q; want \"not leader\"", what, diag.Text))
+	}
+	return len(why) == 0, why
+}
+
+// assertLeadsNothing fails the test unless one leadsNothing read of
+// hosts[x-1] passes.
+func (c *transferCluster) assertLeadsNothing(x uint64, what string) {
+	c.t.Helper()
+	if _, why := c.leadsNothing(x, what); len(why) > 0 {
+		for _, w := range why {
+			c.t.Error(w)
+		}
 	}
 }
 
@@ -143,6 +161,10 @@ func TestHostStatus_PausedLeaderLeadsNothing(t *testing.T) {
 		t.Fatalf("PauseShard: %v", err)
 	}
 	c.assertLeadsNothing(x, "paused")
+	// HealthCheck counts no paused shard as not-ready.
+	if hs := c.hosts[x-1].HealthCheck(); slices.Contains(hs.NotReadyShards, uint64(transferShard)) {
+		t.Errorf("HealthCheck lists paused shard %d as not-ready: %+v", transferShard, hs.NotReadyShards)
+	}
 }
 
 // sealingLogDB refuses every SaveState with the barrier's sealed refusal
@@ -207,10 +229,27 @@ func TestHostStatus_SealHeldLeaderLeadsNothing(t *testing.T) {
 	}) {
 		t.Fatalf("no other voter took over from held replica %d", x)
 	}
-	if !held.engine.GetNode(transferShard).IsSealHeld() {
-		t.Fatalf("replica %d is no longer held", x)
+	// A barrier without an unseal notification is retried once a second, and
+	// during each retry the replica is briefly not held and reports its own
+	// view. One sample must find it held before and after every read.
+	node := held.engine.GetNode(transferShard)
+	var why []string
+	if !waitUntil(transferWait, func() bool {
+		if !node.IsSealHeld() {
+			return false
+		}
+		var ok bool
+		ok, why = c.leadsNothing(x, "held")
+		return node.IsSealHeld() && ok
+	}) {
+		if len(why) == 0 {
+			t.Fatalf("replica %d was never held for a whole sample", x)
+		}
+		for _, w := range why {
+			t.Error(w)
+		}
+		t.FailNow()
 	}
-	c.assertLeadsNothing(x, "held")
 }
 
 // listFailingLogDB fails ListNodeInfo.

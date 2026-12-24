@@ -6,8 +6,9 @@
   healthy.
 - `NodeHostInfo` logs a failed log store listing at WARN; `LogInfo` is nil
   then, as documented (#1202).
-- `RequestLeaderTransfer` on a failed shard returns `ErrShardFailed` instead
-  of `ErrSystemBusy` (#1202).
+- `RequestLeaderTransfer` on a failed shard returns `ErrShardFailed`. Before,
+  a failed leader returned nil for a transfer that never ran, or
+  `ErrSystemBusy` once its message queue was full (#1202).
 - A snapshot export on a replica that has applied nothing fails with a
   `*SnapshotFailedError` whose cause is `ErrSnapshotIndexNotAdvanced`; a
   request without an export still completes at index 0 (#1202).
