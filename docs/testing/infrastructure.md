@@ -194,10 +194,16 @@ failure with `QUICRAFT_FAULT_SEED=<logged seed>`.
 `TestFaults_Partitions` runs once with ReadIndex reads and once with LeaseRead
 on. Its plan runs each kind of cut (isolated leader, minority split, one
 blocked link) once in a seeded order and draws only the fourth phase; every
-cut outlasts the election timeout, so it outlasts any lease. While the leader
-is cut off, the case writes a key through the majority and then reads it from
-the old leader: the read is called after that write returned, so a stale
-answer fails the checker, and a refused or timed-out read still counts.
+cut outlasts the election timeout, so it outlasts any lease. From the moment
+the leader is cut off, the case waits for a majority node to lead a later term,
+writes a key through the majority and then reads it from the old leader for as
+long as that one still reports that it leads, and once more after it steps
+down. Every read is called after the write returned, so a stale answer fails
+the checker, and a refused or timed-out read still counts. The case logs how
+many reads met the old leader while it still reported that it led: those are
+the reads a lease the old leader wrongly trusted would serve, and a lease check
+forced to pass fails the LeaseRead run on them. A read sent after the
+step-down proves only that the old leader stepped down.
 
 The tests in `partition_test.go`, `asymmetric_partition_test.go` and
 `quorum_loss_test.go` use `stopNode`, so they do not cover the

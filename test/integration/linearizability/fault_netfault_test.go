@@ -1449,8 +1449,10 @@ func (w *faultWorkload) staleReadProbe(phase, oldLeader int, oldTerm uint64, maj
 		switch {
 		case err != nil:
 		case read.output.Value != value:
+			// One stale read fails the case; the checker sees it too.
 			w.t.Errorf("phase %d: node[%d], cut off (leading=%v), served a stale read of %s: %q, after the majority acknowledged %q",
 				phase, oldLeader, leading, staleReadKey, read.output.Value, value)
+			return written, reads, whileLeader
 		default:
 			w.t.Logf("phase %d: node[%d], cut off (leading=%v), served %s=%q", phase, oldLeader, leading, staleReadKey, value)
 		}
