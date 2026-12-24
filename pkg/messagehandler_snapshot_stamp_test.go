@@ -124,7 +124,7 @@ func TestStartShard_RefusesARecordedSnapshotWithoutMetadata(t *testing.T) {
 	}
 	defer h.Close()
 
-	snapDir := t.TempDir()
+	snapDir := testReplicaSnapshotDir(t, h.cfg.NodeHostDir, 1, 1, 42)
 	if err := os.WriteFile(filepath.Join(snapDir, "snapshot.dat"), []byte{0, 0, 0, 0}, 0o600); err != nil {
 		t.Fatalf("write artifact: %v", err)
 	}
