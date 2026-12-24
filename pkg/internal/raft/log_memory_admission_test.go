@@ -289,7 +289,7 @@ func TestLeader_RefusalLeavesWhileCommitPending(t *testing.T) {
 
 	msgs := []proto.Message{ordered, refusal, report}
 	r.msgs = r.msgs[:0]
-	out := r.withholdOrderedMessages(msgs)
+	out := r.withholdOrderedMessages(msgs, true, false)
 	if len(out) != 1 || out[0].Hint != logMemoryFullHint {
 		t.Fatalf("withholdOrderedMessages released %+v, want only the refusal", out)
 	}

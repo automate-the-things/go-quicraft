@@ -506,6 +506,10 @@ type transportSender struct {
 	shardBarriers func(shardID uint64) Barrier
 	logger        *slog.Logger
 	snapshotWg    sync.WaitGroup // tracks in-flight snapshot sends
+	// streamsMu guards streams, the (shard, target) pairs with a snapshot
+	// transfer running. At most one runs per pair; see SendSnapshot.
+	streamsMu sync.Mutex
+	streams   map[snapshotStreamKey]struct{}
 	// fsys routes snapshot decrypt-for-send I/O; nil means the real
 	// filesystem. Test-only injection, mirroring Host.fsys.
 	fsys snapshotFS
@@ -734,6 +738,23 @@ func isSealedLogWrite(err error) bool {
 	return waldb.IsCleanRefusal(err, ErrBarrierSealed)
 }
 
+// importRecordMayBeDurable reports whether a failed SaveSnapshot of an import
+// may still have left its record on disk: the store is poisoned (its fdatasync
+// failed, so neither the record nor a rollback is known durable), or the
+// write was not rolled back cleanly. The import's directory must then stay,
+// since the record may replay at the next open and name it.
+func importRecordMayBeDurable(err error) bool {
+	if errors.Is(err, waldb.ErrDBPoisoned) {
+		return true
+	}
+	var batchErr *waldb.BatchWriteError
+	if errors.As(err, &batchErr) {
+		return true
+	}
+	var walErr *waldb.WALWriteError
+	return errors.As(err, &walErr)
+}
+
 // unsealNotifier is the optional Barrier capability the engine's sealed-write
 // hold waits on; seal.Barrier implements it.
 type unsealNotifier interface {
@@ -894,12 +915,40 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 	//
 	// The send is registered with the shard's pause first: a paused leader
 	// sends no snapshot, and a PauseShard that lands mid-send waits for it.
+	//
+	// Only one transfer runs per shard and target replica. The leader asks
+	// again when its transfer backstop (snapshotTransferTicks) expires and
+	// the follower rejects the probe that follows, which happens while a slow
+	// transfer is still streaming; a second stream to the same replica would
+	// race the first in the receiver and double the load that made it slow.
+	// The request is refused as rejected instead, so the leader waits out its
+	// retry countdown and asks again; once the running transfer has ended,
+	// that request starts a new one with the leader's current snapshot.
+	//
+	// SendSnapshot runs on the engine's step and commit workers, so a refusal
+	// must not wait on the shard's inbox there: reporting it retries with a
+	// sleep while the inbox is full. The report is made from a goroutine
+	// snapshotWg tracks, like the transfer itself, and the caller returns at
+	// once.
+	refuse := func() {
+		s.snapshotWg.Add(1)
+		go func() {
+			defer s.snapshotWg.Done()
+			s.safeNotifySnapshotRejected(msg.ShardID, msg.From, msg.To, msg.Hint)
+		}()
+	}
+	key := snapshotStreamKey{shardID: msg.ShardID, to: msg.To}
+	if !s.beginSnapshotStream(key) {
+		refuse()
+		return
+	}
 	var node *engine.Node
 	if s.engine != nil {
 		node = s.engine.GetNode(msg.ShardID)
 	}
 	if node != nil && !node.BeginSnapshotTransfer() {
-		s.safeNotifySnapshotRejected(msg.ShardID, msg.From, msg.To, msg.Hint)
+		s.endSnapshotStream(key)
+		refuse()
 		return
 	}
 	var src *verifiedSnapshotFile
@@ -910,6 +959,7 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 	s.snapshotWg.Add(1)
 	go func() {
 		defer s.snapshotWg.Done()
+		defer s.endSnapshotStream(key)
 		if node != nil {
 			defer node.EndSnapshotTransfer()
 		}
@@ -968,6 +1018,34 @@ func (s *transportSender) safeNotifySnapshotRejected(shardID, from, to, transfer
 		}
 	}()
 	s.notifySnapshotStatus(shardID, from, to, transferSeq, true)
+}
+
+// snapshotStreamKey names the target of a snapshot transfer.
+type snapshotStreamKey struct {
+	shardID uint64
+	to      uint64
+}
+
+// beginSnapshotStream claims key for a new transfer. It reports false when
+// a transfer to the same shard and replica is still running.
+func (s *transportSender) beginSnapshotStream(key snapshotStreamKey) bool {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	if _, running := s.streams[key]; running {
+		return false
+	}
+	if s.streams == nil {
+		s.streams = make(map[snapshotStreamKey]struct{})
+	}
+	s.streams[key] = struct{}{}
+	return true
+}
+
+// endSnapshotStream releases a key claimed by beginSnapshotStream.
+func (s *transportSender) endSnapshotStream(key snapshotStreamKey) {
+	s.streamsMu.Lock()
+	delete(s.streams, key)
+	s.streamsMu.Unlock()
 }
 
 // Wait blocks until all in-flight snapshot sends complete. Called by
@@ -6516,6 +6594,10 @@ func (h *Host) teardownShard(ns *nodeState, shardID uint64, pendingErr error) er
 // SyncPropose proposes cmd through Raft consensus and blocks until the
 // result is available or ctx is cancelled. Handles RequestState lifecycle
 // internally.
+//
+// The host keeps cmd without copying it: the caller must not change the
+// slice's contents after the call, even once it has returned, because the
+// entry may still be held in the in-memory log or in flight to peers.
 func (h *Host) SyncPropose(ctx context.Context, shardID uint64, cmd []byte) (sm.Result, error) {
 	rs, err := h.Propose(ctx, shardID, cmd)
 	if err != nil {
@@ -6788,6 +6870,10 @@ func nopHostRelease() {}
 
 // Propose submits an asynchronous proposal through Raft. Returns a
 // RequestState that the caller must poll via Result and release via Release.
+//
+// The host keeps cmd without copying it: the caller must not change the
+// slice's contents after the call returns, because the entry may still be
+// queued, held in the in-memory log or in flight to peers.
 func (h *Host) Propose(ctx context.Context, shardID uint64, cmd []byte) (*RequestState, error) {
 	// A context that is ALREADY done must not submit work. Without this the
 	// caller's outcome is decided by a select over two ready cases — the
@@ -8492,8 +8578,8 @@ func (h *Host) transferBeforePause(ctx context.Context, ns *nodeState, engNode *
 // election timeout (and any leader lease) before they campaign. A paused
 // shard is skipped: its engine is not stepping. A shard is handed over when
 // the host's view or its Raft says this replica leads (replicaLeads), since
-// the view can lag Raft. A shard with no other voter is skipped: no other
-// voter: no transfer target can appear. ctx ends the wait early: Close
+// the view can lag Raft. A shard with no other voter is skipped: no transfer
+// target can appear. ctx ends the wait early: Close
 // bounds it by ShutdownTimeout.
 func (h *Host) transferBeforeClose(ctx context.Context) {
 	if h.engine == nil {
@@ -10100,6 +10186,20 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 		Compression: header.Compression,
 	}
 	if saveErr := h.logdb.SaveSnapshot(shardID, replicaID, logdbSnap); saveErr != nil {
+		if importRecordMayBeDurable(saveErr) {
+			// The log store cannot say the record is absent: it may replay at
+			// the next open and name this directory, so the directory stays.
+			// A retry in this process is refused with
+			// *ImportSnapshotDirExistsError; after a restart it either
+			// completes the recorded import or is refused because the record
+			// did not survive.
+			published = false
+			h.logger.Warn("quicraft: import kept its snapshot directory: the log store "+
+				"failed while recording it and the record may be on disk; restart and "+
+				"repeat the import with the same artifact",
+				"shard", shardID, "replica", replicaID, "index", header.Index,
+				"dir", snapDir, "error", saveErr)
+		}
 		return saveErr
 	}
 	// Recorded: the directory is now the shard's snapshot and the rollback above
@@ -11889,6 +11989,9 @@ func (h *Host) rotateBarrierKey(ctx context.Context) {
 		// configured retention (clamped to the global safe floor, exactly
 		// as after a rotation) and retry once when that freed an epoch.
 		// Without retention, or with nothing purgeable, the refusal stands.
+		// The purge does not wait for a held purge lock: it is deferred, the
+		// refusal stands for this attempt, and the next rotation attempt,
+		// scheduled or by threshold, purges again before it retries.
 		if h.purgeRetainedEpochs(ctx, h.barrier.CurrentEpoch()) > 0 {
 			newEpoch, err = h.barrier.Rotate(ctx)
 		}
@@ -11922,12 +12025,43 @@ func (h *Host) rotateBarrierKey(ctx context.Context) {
 // window ending at epoch, clamped to the global safe-purge floor, and returns
 // how many epochs it dropped. It does nothing (returns 0) without retention
 // configured, when epoch is still inside the window, or when the floor is
-// unknown.
+// unknown. It returns 0 too when another purge holds the engine's purge lock:
+// the purge is then deferred to the next rotation.
 func (h *Host) purgeRetainedEpochs(ctx context.Context, epoch uint64) int {
 	if h.cfg.MaxRetainedEpochs == 0 || epoch <= h.cfg.MaxRetainedEpochs {
 		return 0
 	}
 	purgeThreshold := epoch - h.cfg.MaxRetainedEpochs
+
+	// Hold the engine's purge lock from the floor scan to the key purge, as
+	// the snapshot worker's purge does: RelocateReplica holds it while it
+	// moves a stopped replica, and a floor computed across the move can miss
+	// that replica's snapshot and retire the key it needs.
+	// The rotation does not wait for the lock (plan 1706, R3): another
+	// shard's purge whose barrier provider blocks may hold it, and a wait
+	// would stop scheduled and threshold rotations with it. A held lock
+	// defers the purge to the next rotation, whose window covers this one;
+	// skipping keeps every key, so nothing is purged below the floor. A free
+	// lock is taken: HoldSnapshotPurge takes a free lock whatever its context
+	// says, so an ended context makes it a try that never waits.
+	tryCtx, endTry := context.WithCancel(context.Background())
+	endTry()
+	release, holdErr := h.engine.HoldSnapshotPurge(tryCtx)
+	if holdErr != nil {
+		if ctx.Err() != nil {
+			h.logger.Debug("epoch purge after rotation abandoned: host is closing",
+				"purge_threshold", purgeThreshold,
+				"error", ctx.Err(),
+			)
+			return 0
+		}
+		h.logger.Info("epoch purge after rotation deferred: another epoch purge holds the purge lock; the next rotation purges",
+			"epoch", epoch,
+			"purge_threshold", purgeThreshold,
+		)
+		return 0
+	}
+	defer release()
 
 	// Clamp the retention-based threshold to the GLOBAL safe-purge
 	// floor: the minimum epoch still needed by ANY shard's retained
@@ -13061,21 +13195,16 @@ func (h *Host) RequestCompaction(shardID, replicaID uint64) error {
 // HasNodeInfo checks whether bootstrap information exists for the given
 // shard/replica pair in the LogDB. Returns false if the host is closed
 // or the node has never been bootstrapped on this host.
+//
+// It asks for the bootstrap record itself. A store lists a node it holds
+// anything for, so a replica with only a compaction floor, a snapshot or a
+// stored state is listed without ever having been bootstrapped here.
 func (h *Host) HasNodeInfo(shardID, replicaID uint64) bool {
-	if h.closed.Load() {
+	if h.closed.Load() || h.logdb == nil {
 		return false
 	}
-
-	nodes, err := h.logdb.ListNodeInfo()
-	if err != nil {
-		return false
-	}
-	for _, ni := range nodes {
-		if ni.ShardID == shardID && ni.ReplicaID == replicaID {
-			return true
-		}
-	}
-	return false
+	_, found, err := h.logdb.GetBootstrap(shardID, replicaID)
+	return err == nil && found
 }
 
 // LogReader returns a read-only view of the Raft log for the given
@@ -14136,8 +14265,14 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	if err != nil && !errors.Is(err, logdb.ErrNoSnapshot) {
 		return false, err
 	}
+	if err != nil {
+		// "No snapshot" is the answer, whatever metadata came with it: a
+		// stale index would make the entry-range recovery below delete
+		// entries no snapshot covers.
+		ss = logdb.Snapshot{}
+	}
 	var snapIndex uint64
-	if err == nil && ss.Index > 0 {
+	if ss.Index > 0 {
 		persisted = true
 		snapIndex = ss.Index
 		// Resolve the snapshot data file path and size so the raft
@@ -14198,26 +14333,14 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 		}
 	}
 
-	// Step 2: Restore hard state (term, vote, commit).
-	state, membership, err := h.logdb.ReadState(shardID, replicaID)
-	if err != nil && !errors.Is(err, logdb.ErrNoState) {
+	// Step 2: Restore hard state (term, vote, commit), at or above the
+	// recorded snapshot's term.
+	hasState, err := h.recoverHardState(lr, shardID, replicaID, ss)
+	if err != nil {
 		return false, err
 	}
-	if err == nil {
+	if hasState {
 		persisted = true
-		lr.SetState(proto.State{
-			Term:       state.Term,
-			Vote:       state.Vote,
-			Commit:     state.Commit,
-			VoteWindow: state.VoteWindow,
-		})
-		// If ReadState returned a membership (from the latest snapshot
-		// in waldb), apply it. This is the same membership that
-		// ApplySnapshot already set, but ReadState may return it even
-		// when there is no separate snapshot record.
-		if membership.ConfigChangeID > 0 || len(membership.Addresses) > 0 {
-			lr.SetMembership(logdbMembershipToProto(membership))
-		}
 	}
 
 	// Step 3: Restore the tracked entry range so LogReader knows which
@@ -14244,6 +14367,76 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	}
 
 	return persisted || held, nil
+}
+
+// recoverHardState restores the replica's hard state (term, vote, commit and
+// vote window) and the membership ReadState returns into lr, and reports
+// whether a hard state is stored. ss is the recorded snapshot, Index 0 when
+// there is none.
+//
+// The stored term is kept at or above ss.Term: when the hard state is missing
+// (term 0) or below it, recoverStartTermFloor stores the snapshot's term first.
+// A stored term at or above the snapshot's is not written, and a snapshot
+// recorded without a term (term 0) never triggers the write.
+func (h *Host) recoverHardState(lr *logdb.LogReader, shardID, replicaID uint64, ss logdb.Snapshot) (bool, error) {
+	state, membership, err := h.logdb.ReadState(shardID, replicaID)
+	if err != nil && !errors.Is(err, logdb.ErrNoState) {
+		return false, err
+	}
+	found := err == nil
+	if found {
+		lr.SetState(proto.State{
+			Term:       state.Term,
+			Vote:       state.Vote,
+			Commit:     state.Commit,
+			VoteWindow: state.VoteWindow,
+		})
+		// If ReadState returned a membership (from the latest snapshot
+		// in waldb), apply it. This is the same membership that
+		// ApplySnapshot already set, but ReadState may return it even
+		// when there is no separate snapshot record.
+		if membership.ConfigChangeID > 0 || len(membership.Addresses) > 0 {
+			lr.SetMembership(logdbMembershipToProto(membership))
+		}
+	}
+	if ss.Index > 0 && ss.Term > state.Term {
+		if floorErr := h.recoverStartTermFloor(lr, shardID, replicaID, state.Term, ss.Term); floorErr != nil {
+			return false, floorErr
+		}
+		found = true
+	}
+	return found, nil
+}
+
+// recoverStartTermFloor stores snapTerm, the recorded snapshot's term, in the
+// replica's hard state and gives lr the stored result. storedTerm is the term
+// the hard state held, 0 when there was none, and is below snapTerm.
+//
+// A replica's term is never below the term of anything in its log, and newRaft
+// takes the term from the hard state alone, so a replica whose snapshot was
+// recorded without its term reaching the hard state (an import on
+// 1.0.0-rc.2) would otherwise elect, and write entries, at terms below its
+// snapshot's. The write goes through importStoreSnapshotTerm: it raises the
+// term and clears the vote, keeping commit and vote window. A failed write
+// fails the start.
+func (h *Host) recoverStartTermFloor(lr *logdb.LogReader, shardID, replicaID, storedTerm, snapTerm uint64) error {
+	if err := h.importStoreSnapshotTerm(shardID, replicaID, snapTerm); err != nil {
+		return err
+	}
+	raised, _, err := h.logdb.ReadState(shardID, replicaID)
+	if err != nil {
+		return err
+	}
+	h.logger.Warn("stored term below the recorded snapshot's term; raising it",
+		"shard_id", shardID, "replica_id", replicaID,
+		"old_term", storedTerm, "new_term", raised.Term)
+	lr.SetState(proto.State{
+		Term:       raised.Term,
+		Vote:       raised.Vote,
+		Commit:     raised.Commit,
+		VoteWindow: raised.VoteWindow,
+	})
+	return nil
 }
 
 // logHeld reports whether the replica has a log hold. A LogDB that is no

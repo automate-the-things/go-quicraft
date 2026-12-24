@@ -151,9 +151,10 @@ func BenchmarkCommitLatency_EtcdRaft(b *testing.B) {
 	tn := setupEtcdRaftNode(b)
 	rec := perfresult.NewLatencyRecorder(b.N)
 
-	start := time.Now()
 	benchEtcdRaftCommitLatency(b, tn, defaultPayloadSize, rec)
-	dur := time.Since(start)
+	// The bench function resets the timer after its warm-up proposals, so
+	// b.Elapsed covers the measured loop only, as in the other harnesses.
+	dur := b.Elapsed()
 
 	suite.AddResult(perfresult.ScenarioCommitLatencyWAL, b.N, dur, rec)
 
@@ -172,9 +173,10 @@ func BenchmarkCommitLatency_EtcdRaft_Memory(b *testing.B) {
 	tn := setupEtcdRaftNodeMemory(b)
 	rec := perfresult.NewLatencyRecorder(b.N)
 
-	start := time.Now()
 	benchEtcdRaftCommitLatency(b, tn, defaultPayloadSize, rec)
-	dur := time.Since(start)
+	// The bench function resets the timer after its warm-up proposals, so
+	// b.Elapsed covers the measured loop only, as in the other harnesses.
+	dur := b.Elapsed()
 
 	suite.AddResult(perfresult.ScenarioCommitLatencyMemory, b.N, dur, rec)
 
@@ -291,9 +293,10 @@ func BenchmarkCommitLatency_3N_EtcdRaft(b *testing.B) {
 
 	rec := perfresult.NewLatencyRecorder(b.N)
 
-	start := time.Now()
 	benchEtcdRaftCommitLatencyCluster(b, cluster, defaultPayloadSize, rec)
-	dur := time.Since(start)
+	// The bench function resets the timer after its warm-up proposals, so
+	// b.Elapsed covers the measured loop only, as in the other harnesses.
+	dur := b.Elapsed()
 
 	suite.AddResult(perfresult.ScenarioCommitLatency3NWAL, rec.Count(), dur, rec)
 
@@ -371,9 +374,10 @@ func BenchmarkCommitLatency_5N_EtcdRaft(b *testing.B) {
 
 	rec := perfresult.NewLatencyRecorder(b.N)
 
-	start := time.Now()
 	benchEtcdRaftCommitLatencyCluster(b, cluster, defaultPayloadSize, rec)
-	dur := time.Since(start)
+	// The bench function resets the timer after its warm-up proposals, so
+	// b.Elapsed covers the measured loop only, as in the other harnesses.
+	dur := b.Elapsed()
 
 	suite.AddResult(perfresult.ScenarioCommitLatency5NWAL, rec.Count(), dur, rec)
 

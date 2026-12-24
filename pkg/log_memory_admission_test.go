@@ -54,7 +54,20 @@ func startLimitedShard(t *testing.T, h *Host, shardID, shardLimit uint64) {
 	startShardWithConfig(t, h, cfg)
 }
 
-// startShardWithConfig starts a single-replica shard from cfg and waits
+// startFullLogShard is startLimitedShard for a shard whose log must stay
+// full: SnapshotLogBytes is config.NoLimit, which turns off both the shard's
+// own byte trigger (otherwise half the shard limit) and the host limit's
+// trigger (maybeSnapshotForHost skips such a shard), so no snapshot compacts
+// the log the test fills.
+func startFullLogShard(t *testing.T, h *Host, shardID, shardLimit uint64) {
+	t.Helper()
+	cfg := testShardConfig(shardID, 1)
+	cfg.MaxInMemLogSize = shardLimit
+	cfg.SnapshotLogBytes = config.NoLimit
+	startShardWithConfig(t, h, cfg)
+}
+
+// startShardWithConfig starts the single-replica shard cfg names and waits
 // for its leader.
 func startShardWithConfig(t *testing.T, h *Host, cfg config.Config) {
 	t.Helper()
@@ -105,21 +118,20 @@ func TestPropose_RefusedWhenStoredLogIsFull(t *testing.T) {
 	t.Run("shard", func(t *testing.T) {
 		h := newLogMemoryHost(t, 0, nil)
 		const shardID = 71
-		// No byte trigger: a snapshot between the refusal and the check
-		// would drop the reported size below 70% of the limit.
-		cfg := testShardConfig(shardID, 1)
-		cfg.MaxInMemLogSize = 16 * 1024
-		cfg.SnapshotLogBytes = config.NoLimit
-		startShardWithConfig(t, h, cfg)
+		startFullLogShard(t, h, shardID, 16*1024)
 		err := proposeUntilRefused(t, h, shardID)
 		var busy *BusyError
 		if !errors.As(err, &busy) {
 			t.Fatalf("refusal = %v, want *BusyError", err)
 		}
 		// The limiter leaves the limited state only below 70% of the
-		// limit, so the size it reports may already be below the limit.
-		// SyncPropose waits for apply, so without the stored bytes the
-		// counted size would be near zero and nothing refused.
+		// limit, so the size it reports may already be below the limit;
+		// with snapshots off (startFullLogShard) the log only grows, so it
+		// is never below 70%. Without that, a byte-triggered snapshot can
+		// compact the log while the limiter still refuses for its ten
+		// closing ticks. SyncPropose waits for apply, so without the
+		// stored bytes the counted size would be near zero and nothing
+		// refused.
 		if busy.ShardID != shardID || busy.MaxSize != 16*1024 || busy.CurrentSize < busy.MaxSize*7/10 {
 			t.Fatalf("BusyError = %+v, want shard %d, max 16 KiB, current at least 70%% of it", busy, shardID)
 		}
@@ -127,7 +139,7 @@ func TestPropose_RefusedWhenStoredLogIsFull(t *testing.T) {
 	t.Run("host", func(t *testing.T) {
 		h := newLogMemoryHost(t, 16*1024, nil)
 		const shardID = 72
-		startLimitedShard(t, h, shardID, 0)
+		startFullLogShard(t, h, shardID, 0)
 		if err := proposeUntilRefused(t, h, shardID); !errors.Is(err, ErrSystemBusy) {
 			t.Fatalf("refusal = %v, want ErrSystemBusy", err)
 		}
@@ -137,11 +149,9 @@ func TestPropose_RefusedWhenStoredLogIsFull(t *testing.T) {
 func TestConfigChange_AdmittedWhenFull(t *testing.T) {
 	h := newLogMemoryHost(t, 1, nil)
 	const shardID = 73
-	// No byte trigger: a host-triggered snapshot would free the host and
-	// admit the proposal the test expects refused.
-	cfg := testShardConfig(shardID, 1)
-	cfg.SnapshotLogBytes = config.NoLimit
-	startShardWithConfig(t, h, cfg)
+	// The host trigger fires at half of the 1-byte limit, so with snapshots
+	// on, a compaction could empty the log and admit the proposal.
+	startFullLogShard(t, h, shardID, 0)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if _, err := h.SyncPropose(ctx, shardID, []byte("x")); !errors.Is(err, ErrSystemBusy) {

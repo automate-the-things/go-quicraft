@@ -148,13 +148,13 @@ func (v snapshotVariant) writeSnapshotArtifact(t *testing.T, dir string, barrier
 }
 
 // seedLocalSnapshot writes a snapshot.dat holding the given user payload into a
-// fresh directory and records the matching LogDB snapshot record, exactly as
+// fresh directory in the replica's snapshot tree under nodeHostDir and records the matching LogDB snapshot record, exactly as
 // saveSnapshot would for the variant (epoch recorded only when encrypted).
 // It returns the snapshot directory.
-func seedLocalSnapshot(t *testing.T, db *mockLogDB, v snapshotVariant, barrier Barrier,
+func seedLocalSnapshot(t *testing.T, nodeHostDir string, db *mockLogDB, v snapshotVariant, barrier Barrier,
 	shardID, replicaID, index, term uint64, payload []byte) string {
 	t.Helper()
-	dir := t.TempDir()
+	dir := testReplicaSnapshotDir(t, nodeHostDir, shardID, replicaID, index)
 	epoch := v.writeSnapshotArtifact(t, dir, barrier, shardID, replicaID, index, payload)
 	if err := db.SaveSnapshot(shardID, replicaID, logdb.Snapshot{
 		Index:       index,
@@ -269,9 +269,10 @@ func TestStartShard_LocalSnapshotRecovery_InMemorySM(t *testing.T) {
 			barrier := createTestBarrier(t)
 			db := newMockLogDB()
 			payload := []byte("in-memory state machine snapshot payload")
-			dir := seedLocalSnapshot(t, db, v, barrier, 1, 1, 40, 3, payload)
+			cfg := testHostConfig(t)
+			dir := seedLocalSnapshot(t, cfg.NodeHostDir, db, v, barrier, 1, 1, 40, 3, payload)
 
-			h, err := NewHost(testHostConfig(t), WithLogDB(db), WithBarrier(barrier), WithoutTransport())
+			h, err := NewHost(cfg, WithLogDB(db), WithBarrier(barrier), WithoutTransport())
 			if err != nil {
 				t.Fatalf("NewHost: %v", err)
 			}
@@ -328,11 +329,11 @@ func TestStartShard_LocalSnapshotRecovery_ScratchStaysInTheReplicaTree(t *testin
 	barrier := createTestBarrier(t)
 	db := newMockLogDB()
 	payload := []byte("in-memory state machine snapshot payload")
-	dir := seedLocalSnapshot(t, db, v, barrier, 1, 1, 40, 3, payload)
+	cfg := testHostConfig(t)
+	dir := seedLocalSnapshot(t, cfg.NodeHostDir, db, v, barrier, 1, 1, 40, 3, payload)
 
 	var mu sync.Mutex
 	var dirs []string
-	cfg := testHostConfig(t)
 	h, err := NewHost(cfg, WithLogDB(db), WithBarrier(barrier), WithoutTransport(),
 		withSnapshotFS(createTempSpyFS{mu: &mu, dirs: &dirs}))
 	if err != nil {
@@ -372,9 +373,10 @@ func TestStartShard_LocalSnapshotRecovery_OnDiskBootstrap(t *testing.T) {
 			barrier := createTestBarrier(t)
 			db := newMockLogDB()
 			payload := []byte("on-disk bootstrap snapshot payload")
-			dir := seedLocalSnapshot(t, db, v, barrier, 1, 1, 80, 3, payload)
+			cfg := testHostConfig(t)
+			dir := seedLocalSnapshot(t, cfg.NodeHostDir, db, v, barrier, 1, 1, 80, 3, payload)
 
-			h, err := NewHost(testHostConfig(t), WithLogDB(db), WithBarrier(barrier), WithoutTransport())
+			h, err := NewHost(cfg, WithLogDB(db), WithBarrier(barrier), WithoutTransport())
 			if err != nil {
 				t.Fatalf("NewHost: %v", err)
 			}
@@ -414,7 +416,8 @@ func TestStartShard_LocalSnapshotRecovery_OnDiskBehindSnapshot(t *testing.T) {
 			barrier := createTestBarrier(t)
 			db := newMockLogDB()
 			payload := []byte("on-disk state through index 80")
-			dir := seedLocalSnapshot(t, db, v, barrier, 1, 1, 80, 3, payload)
+			cfg := testHostConfig(t)
+			dir := seedLocalSnapshot(t, cfg.NodeHostDir, db, v, barrier, 1, 1, 80, 3, payload)
 			// Compacted through the snapshot: no entry at or below 80 is in the log.
 			if err := db.SaveState([]logdb.Update{{
 				ShardID:   1,
@@ -424,7 +427,7 @@ func TestStartShard_LocalSnapshotRecovery_OnDiskBehindSnapshot(t *testing.T) {
 				t.Fatalf("SaveState: %v", err)
 			}
 
-			h, err := NewHost(testHostConfig(t), WithLogDB(db), WithBarrier(barrier), WithoutTransport())
+			h, err := NewHost(cfg, WithLogDB(db), WithBarrier(barrier), WithoutTransport())
 			if err != nil {
 				t.Fatalf("NewHost: %v", err)
 			}
@@ -474,9 +477,10 @@ func TestStartShard_LocalSnapshotRecovery_PerShardBarrier(t *testing.T) {
 			shardBarrier := createTestBarrier(t)
 			db := newMockLogDB()
 			payload := []byte("per-shard barrier snapshot payload")
-			dir := seedLocalSnapshot(t, db, v, shardBarrier, 1, 1, 12, 2, payload)
+			cfg := testHostConfig(t)
+			dir := seedLocalSnapshot(t, cfg.NodeHostDir, db, v, shardBarrier, 1, 1, 12, 2, payload)
 
-			h, err := NewHost(testHostConfig(t),
+			h, err := NewHost(cfg,
 				WithLogDB(db),
 				WithBarrier(hostBarrier),
 				WithShardBarriers(func(shardID uint64) Barrier {
@@ -527,7 +531,8 @@ func TestStartShard_LocalSnapshotRecovery_FailsClosedWithoutBarrier(t *testing.T
 		for _, tc := range cases {
 			t.Run(v.name+"/"+tc.name, func(t *testing.T) {
 				db := newMockLogDB()
-				dir := seedLocalSnapshot(t, db, v, encryptBarrier, 1, 1, 40, 3, payload)
+				cfg := testHostConfig(t)
+				dir := seedLocalSnapshot(t, cfg.NodeHostDir, db, v, encryptBarrier, 1, 1, 40, 3, payload)
 
 				opts := []HostOption{WithLogDB(db), WithoutTransport()}
 				if tc.barrier != nil {
@@ -539,7 +544,7 @@ func TestStartShard_LocalSnapshotRecovery_FailsClosedWithoutBarrier(t *testing.T
 				} else {
 					opts = append(opts, WithoutEncryption())
 				}
-				h, err := NewHost(testHostConfig(t), opts...)
+				h, err := NewHost(cfg, opts...)
 				if err != nil {
 					t.Fatalf("NewHost: %v", err)
 				}
@@ -579,14 +584,15 @@ func TestStartShard_LocalSnapshotRecovery_LeavesCanonicalArtifact(t *testing.T) 
 			barrier := createTestBarrier(t)
 			db := newMockLogDB()
 			payload := bytes.Repeat([]byte("canonical-artifact-payload;"), 4096)
-			dir := seedLocalSnapshot(t, db, v, barrier, 1, 1, 40, 3, payload)
+			cfg := testHostConfig(t)
+			dir := seedLocalSnapshot(t, cfg.NodeHostDir, db, v, barrier, 1, 1, 40, 3, payload)
 			dataPath := filepath.Join(dir, "snapshot.dat")
 			before, err := os.ReadFile(dataPath)
 			if err != nil {
 				t.Fatalf("ReadFile: %v", err)
 			}
 
-			h, err := NewHost(testHostConfig(t), WithLogDB(db), WithBarrier(barrier), WithoutTransport())
+			h, err := NewHost(cfg, WithLogDB(db), WithBarrier(barrier), WithoutTransport())
 			if err != nil {
 				t.Fatalf("NewHost: %v", err)
 			}
@@ -633,7 +639,8 @@ func TestStartShard_LocalSnapshotRecovery_CorruptCiphertextFailsStart(t *testing
 			barrier := createTestBarrier(t)
 			db := newMockLogDB()
 			payload := []byte("corrupt ciphertext payload")
-			dir := seedLocalSnapshot(t, db, v, barrier, 1, 1, 40, 3, payload)
+			cfg := testHostConfig(t)
+			dir := seedLocalSnapshot(t, cfg.NodeHostDir, db, v, barrier, 1, 1, 40, 3, payload)
 
 			dataPath := filepath.Join(dir, "snapshot.dat")
 			raw, err := os.ReadFile(dataPath)
@@ -650,7 +657,7 @@ func TestStartShard_LocalSnapshotRecovery_CorruptCiphertextFailsStart(t *testing
 			// non-cryptographic hash agrees and the AEAD is what must refuse it.
 			stampTestSnapshotMeta(t, dir, 40, 3)
 
-			h, err := NewHost(testHostConfig(t), WithLogDB(db), WithBarrier(barrier), WithoutTransport())
+			h, err := NewHost(cfg, WithLogDB(db), WithBarrier(barrier), WithoutTransport())
 			if err != nil {
 				t.Fatalf("NewHost: %v", err)
 			}
@@ -709,7 +716,7 @@ func TestExportImportSnapshot_RoundTripRecoversPlaintext(t *testing.T) {
 				testCreateFunc, v.shardConfig(1, 1)); startErr != nil {
 				t.Fatalf("StartShard(src): %v", startErr)
 			}
-			seedLocalSnapshot(t, srcDB, v, srcBarrier, 1, 1, 1500, 4, payload)
+			seedLocalSnapshot(t, src.cfg.NodeHostDir, srcDB, v, srcBarrier, 1, 1, 1500, 4, payload)
 
 			var exported bytes.Buffer
 			if expErr := src.ExportSnapshot(context.Background(), 1, &exported); expErr != nil {
