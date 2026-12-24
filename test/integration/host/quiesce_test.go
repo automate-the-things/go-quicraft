@@ -208,12 +208,30 @@ func assertActiveCadence(t *testing.T, c *testCluster, ms []*quiesceMetrics, lea
 // longer than the window, so at most one per follower falls inside it.
 const quiesceCadenceWindow = 3 * quiesceElectionTimeout
 
+// quiesceEntryRounds is how many heartbeat rounds a leader sends on the tick it
+// enters quiesce (tickLeader in pkg/internal/raft): the normal round, due every
+// tick at the default HeartbeatRTT, and the entry round after Quiesce.
+const quiesceEntryRounds = 2
+
+// quiesceMaxHeartbeats is the most heartbeats a follower may receive in the
+// time elapsed since its Quiesce was seen: the entry tick's rounds, which can
+// arrive after Quiesce, and the liveness probes, one per
+// quiesceLivenessInterval. A span holds at most one probe more than the whole
+// intervals in it; the leader entered quiesce an unknown time before the span
+// began, so that one is allowed.
+func quiesceMaxHeartbeats(elapsed time.Duration) uint64 {
+	return quiesceEntryRounds + uint64(elapsed/quiesceLivenessInterval) + 1
+}
+
 // assertQuiesced waits until the shard has entered quiesce since snap and
 // then checks the heartbeat cadence is suppressed. Entry is observed as the
 // leader sending a Quiesce message to every live follower and every live
 // follower receiving one; suppression as every live follower receiving at
 // most one heartbeat over a full quiesceCadenceWindow, within
-// quiesceLivenessInterval of entry. With Quiesce off, or its configuration
+// quiesceLivenessInterval of entry. Until then no follower may receive more
+// than quiesceMaxHeartbeats from the moment its Quiesce is seen, so a leader
+// that goes on with its normal cadence for a while fails even if it falls
+// silent in time. With Quiesce off, or its configuration
 // not reaching the raft layer, no Quiesce message is ever sent and the first
 // wait fails.
 func assertQuiesced(t *testing.T, c *testCluster, ms []*quiesceMetrics, snap quiesceCounts, leaderIdx int, phase string) {
@@ -225,18 +243,24 @@ func assertQuiesced(t *testing.T, c *testCluster, ms []*quiesceMetrics, snap qui
 			followers++
 		}
 	}
+	type cadence struct {
+		start time.Time
+		count uint64
+	}
+	// entered holds each follower's heartbeat count when its Quiesce was
+	// first seen. It never restarts.
+	entered := make(map[int]cadence, followers)
 	waitForConditionDiag(t, quiesceIdle+quiesceCadenceWindow,
 		phase+": the leader broadcasts Quiesce and every live follower receives it",
 		func() bool {
-			if ms[leaderIdx].quiesceSent.Load()-snap.quiesceSent[leaderIdx] < uint64(followers) {
-				return false
-			}
 			for _, i := range live {
-				if i != leaderIdx && ms[i].quiesceReceived.Load() == snap.quiesceReceived[i] {
-					return false
+				if _, seen := entered[i]; seen || i == leaderIdx || ms[i].quiesceReceived.Load() == snap.quiesceReceived[i] {
+					continue
 				}
+				entered[i] = cadence{start: time.Now(), count: ms[i].heartbeatsReceived.Load()}
 			}
-			return true
+			return len(entered) == followers &&
+				ms[leaderIdx].quiesceSent.Load()-snap.quiesceSent[leaderIdx] >= uint64(followers)
 		},
 		func() string {
 			return fmt.Sprintf("now %+v, since %+v\n%s",
@@ -248,10 +272,7 @@ func assertQuiesced(t *testing.T, c *testCluster, ms []*quiesceMetrics, snap qui
 	// Quiesce can be counted before both, and nothing marks their arrival.
 	// Each follower's window therefore starts again whenever a second
 	// heartbeat lands in it. One is allowed: a liveness probe may fall in it.
-	type cadence struct {
-		start time.Time
-		count uint64
-	}
+	// The restarts forget what they discard; entered bounds the total.
 	windows := make(map[int]cadence, followers)
 	restart := func(i int) {
 		// The count is read first, so no heartbeat after start is missed.
@@ -268,6 +289,14 @@ func assertQuiesced(t *testing.T, c *testCluster, ms []*quiesceMetrics, snap qui
 			phase, quiesceCadenceWindow),
 		func() bool {
 			quiet := true
+			for i, e := range entered {
+				got := ms[i].heartbeatsReceived.Load() - e.count
+				elapsed := time.Since(e.start)
+				if limit := quiesceMaxHeartbeats(elapsed); got > limit {
+					t.Fatalf("%s: follower host[%d] received %d heartbeats in the %v after its Quiesce, want at most %d (%d entry rounds and the liveness probes)\n%s",
+						phase, i, got, elapsed, limit, quiesceEntryRounds, shardStateDump(c, quiesceShard))
+				}
+			}
 			for i, w := range windows {
 				age := time.Since(w.start)
 				if ms[i].heartbeatsReceived.Load()-w.count > 1 {
