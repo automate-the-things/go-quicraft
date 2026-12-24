@@ -265,6 +265,8 @@ forwarded proposal.
   handler surfaces as `*LeaderHandlerError`; a context that ends while no leader
   is settled yields `*LeaderUnavailableError` (`ErrNoLeader` or
   `ErrLeadershipChanged`).
+- A context without a deadline is bounded to five minutes over the whole call
+  (`defaultPendingRequestTimeout`, as for proposals and reads).
 
 Registration may precede `StartShard` and survives `StopShard`;
 `UnregisterLeaderHandler` lets requests already executing finish.

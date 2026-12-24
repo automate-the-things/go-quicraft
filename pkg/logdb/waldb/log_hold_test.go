@@ -307,9 +307,9 @@ func TestGoldenRecordLogHold(t *testing.T) {
 	write := func(db *DB) error {
 		return db.SaveLogHold(goldenKey.ShardID, goldenKey.ReplicaID, in)
 	}
-	golden.Check(t, "log_hold.golden", goldenWALRecord(t, payloadTypeLogHold, write))
+	golden.Check(t, "record-log-hold.bin", goldenWALRecord(t, payloadTypeLogHold, write))
 
-	got, ok := replayGolden(t, "log_hold.golden").holds[goldenKey]
+	got, ok := replayGolden(t, "record-log-hold.bin").holds[goldenKey]
 	if !ok || got != in {
 		t.Fatalf("replayed hold = %+v (present %v), want %+v", got, ok, in)
 	}

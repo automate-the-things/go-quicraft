@@ -3254,10 +3254,11 @@ func TestSaveStateLazyShardCheckpointOnFailure(t *testing.T) {
 	shard3Idx := uint16(3 % DefaultShardCount)
 	shard3 := db.shards[shard3Idx]
 	shard3.mu.Lock()
-	if shard3.activeSegment != nil {
+	hasActive := shard3.activeSegment != nil
+	shard3.mu.Unlock()
+	if hasActive {
 		t.Fatal("shard 3 should not have an active segment before first write")
 	}
-	shard3.mu.Unlock()
 
 	// Sabotage shard 4.
 	shard4Idx := uint16(4 % DefaultShardCount)

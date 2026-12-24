@@ -221,6 +221,61 @@ func TestNewProtectedShare_ReadOnlySourceIsLeftAsItWas(t *testing.T) {
 	}
 }
 
+// wrappingAllocator is an Allocator that delegates and wraps every New error,
+// as a caller's instrumented or budget-sharing allocator may.
+type wrappingAllocator struct {
+	enclave.Allocator
+}
+
+func (w wrappingAllocator) New(data []byte) (enclave.ByteAccess, error) {
+	held, err := w.Allocator.New(data)
+	if err != nil {
+		return nil, fmt.Errorf("delegating allocator: %w", err)
+	}
+	return held, nil
+}
+
+// TestNewProtectedShareWith_ReadOnlySourceSentinelIsExact pins "returned as
+// itself": an Allocator that wraps ErrSourceReadOnly still yields the bare
+// sentinel, so a caller comparing with == sees it, and the value is untouched.
+func TestNewProtectedShareWith_ReadOnlySourceSentinelIsExact(t *testing.T) {
+	values, err := SplitBytes([]byte("read-only source"), 2, 3)
+	if err != nil {
+		t.Fatalf("SplitBytes: %v", err)
+	}
+	want := append([]byte(nil), values[0]...)
+	inner, err := enclave.NewAllocator(4 * enclave.LockedSize(1))
+	if err != nil {
+		t.Fatalf("NewAllocator: %v", err)
+	}
+	a := wrappingAllocator{Allocator: inner}
+	frozen, err := enclave.NewMemoryCopy(values[0])
+	if err != nil {
+		t.Fatalf("NewMemoryCopy: %v", err)
+	}
+	defer frozen.Destroy()
+	var share *ProtectedShare
+	var cerr error
+	var intact bool
+	if err := frozen.WithBytes(func(view []byte) error {
+		share, cerr = NewProtectedShareWith(a, 1, 2, 3, view)
+		intact = bytes.Equal(view, want)
+		return nil
+	}); err != nil {
+		t.Fatalf("WithBytes: %v", err)
+	}
+	if share != nil {
+		share.Destroy()
+		t.Fatal("a read-only source was accepted")
+	}
+	if cerr != enclave.ErrSourceReadOnly { //nolint:errorlint // the contract is ==
+		t.Fatalf("err = %v, want enclave.ErrSourceReadOnly itself", cerr)
+	}
+	if !intact {
+		t.Fatal("the read-only source was changed")
+	}
+}
+
 func TestNewProtectedShare_Invalid(t *testing.T) {
 	valid := base64.StdEncoding.EncodeToString([]byte{shareFormatVersion, 0x01, 0xab})
 	tests := []struct {

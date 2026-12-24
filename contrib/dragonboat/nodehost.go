@@ -1857,14 +1857,24 @@ func (nh *NodeHost) QueryRaftLog(shardID, firstIndex, lastIndex, maxSize uint64)
 }
 
 // availableLogRange reports the log range currently retained for the
-// shard. A lookup failure yields the zero LogRange: the range is
-// advisory pagination detail, never the reason the query failed.
+// shard in the shim's half-open form [FirstIndex, LastIndex): LastIndex is
+// one past the newest retained entry, as on the completed-query path, so
+// the range can be passed straight back to QueryRaftLog and yields every
+// retained entry. The host's range has both bounds inclusive, so its last
+// index gets 1 added. A log that never held an entry (the host reports 0
+// and 0) is the zero LogRange; a log compacted up to m (the host reports
+// m+1 and m) is the empty range [m+1, m+1). A lookup failure yields the
+// zero LogRange: the range is advisory pagination detail, never the reason
+// the query failed.
 func (nh *NodeHost) availableLogRange(shardID uint64) LogRange {
 	r, err := nh.host.LogRange(shardID)
 	if err != nil {
 		return LogRange{}
 	}
-	return LogRange{FirstIndex: r.FirstIndex, LastIndex: r.LastIndex}
+	if r.FirstIndex == 0 && r.LastIndex == 0 {
+		return LogRange{}
+	}
+	return LogRange{FirstIndex: r.FirstIndex, LastIndex: r.LastIndex + 1}
 }
 
 // GetLogReader returns a read-only view of the Raft log for the shard.
