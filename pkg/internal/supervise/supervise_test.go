@@ -130,6 +130,10 @@ func TestSupervise_StoppedRunsInsteadOfRestart(t *testing.T) {
 func TestRunResilient_PublishesBeforeLogging(t *testing.T) {
 	for exitName, exit := range hostileExits {
 		t.Run(exitName, func(t *testing.T) {
+			// The diagnostic is submitted after the outcome is published:
+			// wait for it, so a later test does not receive it.
+			awaitIdle(t, math.MaxInt)
+			baseline := runtime.NumGoroutine()
 			installHostileLogger(t, exit)
 			done := make(chan struct{})
 			go func() {
@@ -143,6 +147,7 @@ func TestRunResilient_PublishesBeforeLogging(t *testing.T) {
 				})
 			}()
 			await(t, done, "RunResilient never returned: its diagnostic ran before the outcome was published")
+			awaitIdle(t, baseline)
 		})
 	}
 }
@@ -150,6 +155,10 @@ func TestRunResilient_PublishesBeforeLogging(t *testing.T) {
 // TestRunResilient_ResumesAfterGoexit: a run ended by runtime.Goexit is run
 // again until it returns normally.
 func TestRunResilient_ResumesAfterGoexit(t *testing.T) {
+	// The diagnostic is submitted after the outcome is published: wait for
+	// it, so a later test does not receive it.
+	awaitIdle(t, math.MaxInt)
+	baseline := runtime.NumGoroutine()
 	var runs atomic.Int32
 	RunResilient(func() {
 		if runs.Add(1) == 1 {
@@ -159,6 +168,7 @@ func TestRunResilient_ResumesAfterGoexit(t *testing.T) {
 	if got := runs.Load(); got != 2 {
 		t.Fatalf("fn ran %d times, want 2", got)
 	}
+	awaitIdle(t, baseline)
 }
 
 // TestRunEach_IsolatesEveryCall: a call that panics or calls runtime.Goexit
@@ -269,5 +279,9 @@ func TestRunEach_ReportsGoexit(t *testing.T) {
 	}
 	if !strings.Contains(records[0], ErrGoexit.Error()) {
 		t.Fatalf("record %q does not name ErrGoexit", records[0])
+	}
+	// docs/observability/engineering.md catalogues this message.
+	if msg := "user code ended a resilient run; resuming it"; !strings.HasPrefix(records[0], msg) {
+		t.Fatalf("record %q does not start with %q", records[0], msg)
 	}
 }

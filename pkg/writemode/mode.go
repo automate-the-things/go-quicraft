@@ -49,7 +49,8 @@ const (
 	// never signals CommittedC, and its error arrives on ResultC only. A
 	// signal on CommittedC is not a final outcome: the request can still fail
 	// afterwards, and that error arrives on ResultC. The caller therefore
-	// selects on ResultC as well.
+	// selects on ResultC as well. A request Propose refuses returns its error
+	// from Propose; there may then be no RequestState to wait on.
 	WALDurable
 
 	// Batched collects writes and proposes them as a single Raft entry.

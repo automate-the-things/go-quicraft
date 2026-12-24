@@ -379,7 +379,9 @@ func (rs *RequestState) ResultC() <-chan RequestResult {
 // on ResultC only. A signal on CommittedC is not a final outcome: the request
 // can still fail afterwards, and that error arrives on ResultC. A caller
 // waiting for the early notification must therefore select on ResultC as
-// well, or it waits forever on a failed request.
+// well, or it waits forever on a failed request. A request Propose refuses
+// returns its error from Propose; there may then be no RequestState to wait
+// on.
 func (rs *RequestState) CommittedC() <-chan RequestResult {
 	if rs.released.Load() {
 		return nil
