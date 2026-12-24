@@ -86,10 +86,8 @@ func relocateRestartRecord(t *testing.T, h *Host) logdb.Snapshot {
 }
 
 // relocateRestartMove relocates the stopped replica from dirA to its copy
-// dirB, starts it there, proposes three more values and takes a second
-// snapshot, whose record must name a path under dirB. afterMove runs between
-// the relocation and the start. It returns every value written so far.
-func relocateRestartMove(ctx context.Context, t *testing.T, h *Host, dirA, dirB string, want []string, afterMove func()) []string {
+// dirB and returns the snapshot record it had before.
+func relocateRestartMove(t *testing.T, h *Host, dirA, dirB string) logdb.Snapshot {
 	t.Helper()
 	before := relocateRestartRecord(t, h)
 	if !pathWithin(before.Filepath, dirA) {
@@ -99,7 +97,15 @@ func relocateRestartMove(ctx context.Context, t *testing.T, h *Host, dirA, dirB 
 	if err != nil || !res.Changed {
 		t.Fatalf("RelocateReplica = %+v, %v; want changed", res, err)
 	}
-	afterMove()
+	return before
+}
+
+// relocateRestartRun starts the relocated replica on dirB, where it must hold
+// want, proposes three more values and takes a second snapshot, whose record
+// must name a path under dirB at a higher index than before. It returns every
+// value written so far.
+func relocateRestartRun(ctx context.Context, t *testing.T, h *Host, dirB string, want []string, before logdb.Snapshot) []string {
+	t.Helper()
 	got, err := startRelocated(t, h, dirB)
 	if err != nil {
 		t.Fatalf("StartShard on B: %v", err)
@@ -137,9 +143,9 @@ func TestRelocateRestart_OldDirectoryUnchanged(t *testing.T) {
 			mustCloseHost(t, h)
 		}
 	}()
-	relocateRestartMove(ctx, t, h, dirA, dirB, want, func() {
-		relocateRestartSameListing(t, "by the relocation", dirA, listing)
-	})
+	before := relocateRestartMove(t, h, dirA, dirB)
+	relocateRestartSameListing(t, "by the relocation", dirA, listing)
+	relocateRestartRun(ctx, t, h, dirB, want, before)
 	relocateRestartSameListing(t, "after the second snapshot", dirA, listing)
 	// Closing the host ends any snapshot cleanup still running.
 	closed = true
@@ -147,9 +153,10 @@ func TestRelocateRestart_OldDirectoryUnchanged(t *testing.T) {
 	relocateRestartSameListing(t, "by the time the host closed", dirA, listing)
 }
 
-// TestRelocateRestart_RunsWithoutOldDirectory: a relocated replica that has
-// taken a snapshot in its new directory starts there again after the old
-// directory is deleted, with every value and without another relocation.
+// TestRelocateRestart_RunsWithoutOldDirectory: a relocated replica starts in
+// its new directory after a reopen of the host and, once it has taken a
+// snapshot there, again after the old directory is deleted, with every value
+// and without another relocation.
 func TestRelocateRestart_RunsWithoutOldDirectory(t *testing.T) {
 	for _, encrypted := range []bool{false, true} {
 		name := "plaintext"
@@ -172,10 +179,20 @@ func TestRelocateRestart_RunsWithoutOldDirectory(t *testing.T) {
 			unseal()
 			copyTree(t, dirA, dirB)
 
+			// The relocation and the first start are in different opens: a
+			// start records its own directory, so only a reopen before it
+			// depends on the stored relocation.
+			var before logdb.Snapshot
 			func() {
 				h := newRelocateHost(t, d)
 				defer mustCloseHost(t, h)
-				want = relocateRestartMove(ctx, t, h, dirA, dirB, want, func() {})
+				before = relocateRestartMove(t, h, dirA, dirB)
+			}()
+			unseal()
+			func() {
+				h := newRelocateHost(t, d)
+				defer mustCloseHost(t, h)
+				want = relocateRestartRun(ctx, t, h, dirB, want, before)
 				want = relocateRestartPropose(ctx, t, h, want, 2)
 			}()
 			unseal()
