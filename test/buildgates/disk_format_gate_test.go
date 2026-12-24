@@ -4,6 +4,7 @@
 package buildgates
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1838,19 +1839,16 @@ const wireOnlyFixtureDir = "pkg/internal/transport/testdata/golden/"
 // every listed fixture exists.
 func TestDiskFormatGate_ListMatchesPinnedLayouts(t *testing.T) {
 	doc := readFile(t, filepath.Join(repoRoot, "docs/compatibility/engineering.md"))
-	_, section, ok := strings.Cut(doc, "## Pinned layouts and their golden fixtures")
-	if !ok {
-		t.Fatal("engineering.md has no pinned layouts table")
-	}
-	if end := strings.Index(section, "\n#"); end >= 0 {
-		section = section[:end]
+	all, err := pinnedLayoutFixtures(doc)
+	if err != nil {
+		t.Fatalf("engineering.md: %v", err)
 	}
 	var want []string
-	for _, m := range regexp.MustCompile("(?m)^\\|.*\\| `([^`]+\\.bin)` \\|$").FindAllStringSubmatch(section, -1) {
-		if slices.Contains(wireOnlyFixtures, m[1]) || strings.HasPrefix(m[1], wireOnlyFixtureDir) {
+	for _, f := range all {
+		if slices.Contains(wireOnlyFixtures, f) || strings.HasPrefix(f, wireOnlyFixtureDir) {
 			continue
 		}
-		want = append(want, m[1])
+		want = append(want, f)
 	}
 	if len(want) == 0 {
 		t.Fatal("no disk fixtures parsed from engineering.md")
@@ -1872,6 +1870,80 @@ func TestDiskFormatGate_ListMatchesPinnedLayouts(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(repoRoot, f)); err != nil {
 			t.Errorf("listed fixture %s: %v", f, err)
 		}
+	}
+}
+
+// pinnedLayoutsHeading is the heading of the table in
+// docs/compatibility/engineering.md that lists every pinned layout.
+const pinnedLayoutsHeading = "## Pinned layouts and their golden fixtures"
+
+// pinnedFixtureCell is the Fixture cell a row of the pinned layouts table must
+// hold: one `.bin` path under a testdata/golden/ directory.
+var pinnedFixtureCell = regexp.MustCompile("^`([^`]*/testdata/golden/[^`/]+\\.bin)`$")
+
+// pinnedLayoutFixtures returns the Fixture cell, the last one, of every data
+// row of the pinned layouts table in doc, in table order. A data row whose
+// Fixture cell is not a `.bin` path under a testdata/golden/ directory is an
+// error, so no row escapes the release gates' lists in silence, as is a table
+// with no data row.
+func pinnedLayoutFixtures(doc string) ([]string, error) {
+	_, section, ok := strings.Cut(doc, pinnedLayoutsHeading)
+	if !ok {
+		return nil, fmt.Errorf("no %q table", pinnedLayoutsHeading)
+	}
+	if end := strings.Index(section, "\n#"); end >= 0 {
+		section = section[:end]
+	}
+	var fixtures []string
+	rows := 0
+	for _, line := range strings.Split(section, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "|") {
+			continue
+		}
+		rows++
+		// Row 1 is the header and row 2 the delimiter row.
+		if rows <= 2 {
+			continue
+		}
+		cells := strings.Split(strings.TrimSuffix(line, "|"), "|")
+		last := strings.TrimSpace(cells[len(cells)-1])
+		m := pinnedFixtureCell.FindStringSubmatch(last)
+		if m == nil || !strings.HasSuffix(line, "|") {
+			return nil, fmt.Errorf("row %q: the Fixture cell is not a `.bin` path under a testdata/golden/ directory", line)
+		}
+		fixtures = append(fixtures, m[1])
+	}
+	if len(fixtures) == 0 {
+		return nil, fmt.Errorf("the %q table has no data row", pinnedLayoutsHeading)
+	}
+	return fixtures, nil
+}
+
+// TestPinnedLayoutFixtures_RefusesUnpinnedRow pins that a row of the pinned
+// layouts table whose Fixture cell is not a golden `.bin` file fails the
+// parse instead of being skipped.
+func TestPinnedLayoutFixtures_RefusesUnpinnedRow(t *testing.T) {
+	head := pinnedLayoutsHeading + "\n\nText.\n\n| Layout | Encoder | Decoder | Fixture |\n|---|---|---|---|\n" +
+		"| a | `enc` | `dec` | `pkg/a/testdata/golden/a.bin` |\n"
+	got, err := pinnedLayoutFixtures(head + "\n## Next\n| x | y | z | `w.golden` |\n")
+	if err != nil || !slices.Equal(got, []string{"pkg/a/testdata/golden/a.bin"}) {
+		t.Fatalf("well-formed table: got %v, %v", got, err)
+	}
+	for name, row := range map[string]string{
+		"golden suffix":    "| b | `enc` | `dec` | `pkg/b/testdata/golden/b.golden` |",
+		"not under golden": "| b | `enc` | `dec` | `pkg/b/testdata/b.bin` |",
+		"no code span":     "| b | `enc` | `dec` | pkg/b/testdata/golden/b.bin |",
+		"empty cell":       "| b | `enc` | `dec` | |",
+		"two paths":        "| b | `enc` | `dec` | `pkg/b/testdata/golden/b.bin`, `pkg/b/testdata/golden/c.bin` |",
+		"unterminated row": "| b | `enc` | `dec` | `pkg/b/testdata/golden/b.bin`",
+	} {
+		if got, err := pinnedLayoutFixtures(head + row + "\n"); err == nil {
+			t.Errorf("%s: row %q parsed as %v, want an error", name, row, got)
+		}
+	}
+	if _, err := pinnedLayoutFixtures("# Doc\n"); err == nil {
+		t.Error("a document without the table parsed")
 	}
 }
 

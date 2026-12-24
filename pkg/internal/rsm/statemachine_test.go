@@ -2676,6 +2676,120 @@ func TestStateMachine_NALookupBufContext_CancelledWhileGuardHeldLeavesNoWaiter(t
 	rel()
 }
 
+// abortingLookupSM is an in-memory state machine whose byte lookup either
+// panics or calls runtime.Goexit; abortingIntoSM and abortingNASM choose which
+// byte lookup it offers.
+type abortingLookupSM struct {
+	*testKV
+	goexit bool
+}
+
+func (a *abortingLookupSM) abort() {
+	if a.goexit {
+		runtime.Goexit()
+	}
+	panic("lookup panicked")
+}
+
+// abortingIntoSM offers NALookupInto (which embeds NALookup; its NALookup is
+// never reached, since NALookupInto answers first).
+type abortingIntoSM struct{ abortingLookupSM }
+
+func (a *abortingIntoSM) BytesLookup(_ []byte) ([]byte, error) {
+	return nil, nil
+}
+
+func (a *abortingIntoSM) BytesLookupInto(_, _ []byte) ([]byte, error) {
+	a.abort()
+	return nil, nil
+}
+
+// abortingNASM offers NALookup only.
+type abortingNASM struct{ abortingLookupSM }
+
+func (a *abortingNASM) BytesLookup(_ []byte) ([]byte, error) {
+	a.abort()
+	return nil, nil
+}
+
+// TestStateMachine_NALookupBufContext_AbortedLookupReleasesGuard pins that a
+// state machine whose NALookupInto or NALookup panics, or calls
+// runtime.Goexit, leaves the read guard free: an apply on the in-memory tier
+// and Close both finish, and the panic still reaches the caller.
+func TestStateMachine_NALookupBufContext_AbortedLookupReleasesGuard(t *testing.T) {
+	const bound = 5 * time.Second
+	for _, tc := range []struct {
+		name   string
+		into   bool
+		goexit bool
+	}{
+		{"NALookupInto panic", true, false},
+		{"NALookupInto Goexit", true, true},
+		{"NALookup panic", false, false},
+		{"NALookup Goexit", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := abortingLookupSM{testKV: newTestKV(), goexit: tc.goexit}
+			var user interface{}
+			if tc.into {
+				user = &abortingIntoSM{base}
+			} else {
+				user = &abortingNASM{base}
+			}
+			rsm, err := NewStateMachine(1, 1, func(_, _ uint64) interface{} { return user },
+				t.TempDir(), testPolicy(0, 0, 0), nil, false)
+			if err != nil {
+				t.Fatalf("NewStateMachine: %v", err)
+			}
+
+			recovered := make(chan interface{}, 1)
+			go func() {
+				defer func() { recovered <- recover() }()
+				_, rel, _, _ := rsm.NALookupBufContext(context.Background(), []byte("k"))
+				rel()
+			}()
+			select {
+			case r := <-recovered:
+				if tc.goexit && r != nil {
+					t.Fatalf("Goexit lookup recovered %v, want nil", r)
+				}
+				if !tc.goexit && r == nil {
+					t.Fatal("lookup panic did not propagate to the caller")
+				}
+			case <-time.After(bound):
+				t.Fatalf("NALookupBufContext did not end within %v", bound)
+			}
+
+			applied := make(chan error, 1)
+			go func() {
+				results := make([]sm.Result, 1)
+				applied <- rsm.Apply([]proto.Entry{{
+					Index:    1,
+					ClientID: 42,
+					SeriesID: proto.SessionSeriesIDForRegister,
+					Type:     proto.EntryNormal,
+				}}, results)
+			}()
+			select {
+			case err := <-applied:
+				if err != nil {
+					t.Fatalf("Apply after aborted lookup: %v", err)
+				}
+			case <-time.After(bound):
+				t.Fatalf("Apply after aborted lookup did not finish within %v: read guard held", bound)
+			}
+
+			closed := make(chan error, 1)
+			go func() { closed <- rsm.Close() }()
+			select {
+			case <-closed:
+			case <-time.After(bound):
+				t.Fatalf("Close after aborted lookup did not finish within %v: read guard held", bound)
+			}
+		})
+	}
+}
+
 // TestStateMachine_NALookupBufContext_LiveContextFreeGuardReturnsResult pins
 // that NALookupBufContext with a live cancellable context and a free guard
 // returns the state machine's result, on both the NALookupInto path and the
