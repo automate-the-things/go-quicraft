@@ -907,9 +907,9 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 		if err := sr.handler.HandleSnapshot(chunks, peer); err != nil {
 			// The transfer completed but the handler returned an error: a
 			// refused chunk set, a refusal (paused or stopped shard, sender
-			// not a member, identity mismatch, superseded install), or a
-			// recovery that could not be queued after the snapshot was
-			// recorded. It is logged and counted as io_error, but
+			// not a member, identity mismatch, superseded install), a
+			// failure to store the snapshot, or a recovery that could not be
+			// queued after the snapshot was recorded. It is logged and counted as io_error, but
 			// OnSnapshotRejected is not fired: that event fires only for a
 			// transfer that did not complete. A nil return (a duplicate or declined snapshot)
 			// is not a failure and is not counted.
