@@ -167,6 +167,12 @@ func TestRunResilient_ResumesAfterGoexit(t *testing.T) {
 func TestRunEach_IsolatesEveryCall(t *testing.T) {
 	for exitName, exit := range hostileExits {
 		t.Run(exitName, func(t *testing.T) {
+			// Records earlier tests left queued go to their own handlers
+			// first; the subtest then waits for its own goroutines, the
+			// caller below and the diagnostics worker, to end.
+			awaitIdle(t, math.MaxInt)
+			baseline := runtime.NumGoroutine()
+			defer awaitIdle(t, baseline)
 			var order []int
 			done := make(chan struct{})
 			go func() {
@@ -235,6 +241,25 @@ func TestRunEach_ReportsGoexit(t *testing.T) {
 	await(t, done, "RunEach never returned")
 	if fmt.Sprint(order) != "[0 1 2]" {
 		t.Fatalf("calls ran as %v, want [0 1 2]", order)
+	}
+	// The record is written by the contained-diagnostics worker, after
+	// RunEach returns: poll for it, then let the worker drain so that a
+	// second record would be seen too.
+	deadline := time.After(5 * time.Second)
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		mu.Lock()
+		n := len(records)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("no record of the Goexit within five seconds")
+		case <-tick.C:
+		}
 	}
 	awaitIdle(t, baseline)
 	mu.Lock()
