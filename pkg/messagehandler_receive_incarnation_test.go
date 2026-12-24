@@ -231,7 +231,9 @@ func (b *blockingWriteFile) Write(p []byte) (int, error) {
 
 // TestReceiveIncarnation_StopDuringSlowWriteDoesNotWait: the lease covers the
 // creation of the stage, not the write of the snapshot into it, so a
-// StopShard during a slow write ends without waiting for the write.
+// StopShard during a slow write ends without waiting for the write. The write
+// took no lease before the stage's creation did either: this guards that
+// behaviour, and fails when the lease is held until the write is done.
 func TestReceiveIncarnation_StopDuringSlowWriteDoesNotWait(t *testing.T) {
 	eng, h, _ := newRoutingHandlerFixture(t)
 	const shardID, localReplicaID, fromReplicaID = uint64(43), uint64(1), uint64(2)

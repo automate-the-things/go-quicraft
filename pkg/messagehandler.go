@@ -1289,13 +1289,11 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 		}
 	}
 
-	// Serialize concurrent receives of the same snapshot. snapshotDir is
-	// deterministic per index and the LogDB dedup below only sees COMPLETED
-	// receives (LogDB is written last), so two concurrent deliveries of the
-	// same index would otherwise both O_TRUNC and interleave writes into the
-	// same snapshot.dat, and the loser's !committed cleanup would RemoveAll a
-	// directory the winner may already have recorded in LogDB. The duplicate
-	// takes the same early-return path as the dedup: drop it. The winner's
+	// Serialize concurrent receives of the same snapshot. The LogDB dedup
+	// below only sees COMPLETED receives (LogDB is written last), so a second
+	// delivery of the same index during the first would otherwise write the
+	// whole snapshot again into a stage of its own and then compete to publish
+	// it. The duplicate is dropped without writing anything. The winner's
 	// receive answers the leader; a leader that sends this snapshot again
 	// before it is acknowledged is answered from LogDB by the dedup branch.
 	// The key names the admitted node: receives on two incarnations stage
