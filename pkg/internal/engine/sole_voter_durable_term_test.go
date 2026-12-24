@@ -55,8 +55,11 @@ func replicatesOfTerm(msgs []proto.Message, term uint64) []proto.Message {
 // TestEngine_SoleVoterSendsNoReplicateBeforeTermIsDurable: a sole voter with
 // an observer wins its election inside one step. Nothing of the new term may
 // reach the observer before SaveState of that term returns, a proposal that
-// arrives meanwhile included; afterwards everything is sent, once and in log
-// order.
+// arrives meanwhile included; afterwards everything is sent, in log order
+// with no gap. A proposal made during the save reaches the observer only through a
+// Replicate made in a step that runs during the save (the observer's
+// HeartbeatResp resumes its unanswered probe), so the step worker's
+// free-order drain is what must hold it back.
 func TestEngine_SoleVoterSendsNoReplicateBeforeTermIsDurable(t *testing.T) {
 	const startTerm = 1
 	// The log DB must serve entries: once applied entries leave raft's
@@ -124,10 +127,28 @@ func TestEngine_SoleVoterSendsNoReplicateBeforeTermIsDurable(t *testing.T) {
 	// raft has appended the proposal.
 	node.raftMu.Lock()
 	node.raftMu.Unlock() //nolint:staticcheck // an empty critical section waits out the step
+	// The election's probe to the observer is unanswered, which stops further
+	// appends to it, so the proposal alone makes no Replicate. The observer's
+	// HeartbeatResp of the new term unblocks the probe: the step that handles
+	// it makes a Replicate of the unsaved term carrying the proposal, and the
+	// step worker's free-order drain must hold it back.
+	stepInbox := func(what string) {
+		if !e.DeliverMessage(1, proto.Message{Type: proto.HeartbeatResp, ShardID: 1, From: 2, To: 1, Term: term}) {
+			t.Fatalf("DeliverMessage refused the observer's %s", what)
+		}
+		e.NotifyWork(1)
+		waitFor(t, 10*time.Second, time.Millisecond, "the observer's "+what+" was never stepped", node.inboxQ.Empty)
+	}
+	stepInbox("HeartbeatResp")
+	// A second message is taken only after the step of the first has ended:
+	// the step worker steps one shard's inbox at a time.
+	stepInbox("second HeartbeatResp")
+	node.raftMu.Lock()
+	node.raftMu.Unlock() //nolint:staticcheck // an empty critical section waits out the step
 	// Ticks keep running meanwhile; a Replicate of the unsaved term would be
 	// on the wire by now if anything released it early.
 	if got := replicatesOfTerm(sender.sentMessages(), term); len(got) != 0 {
-		t.Fatalf("%d Replicate of term %d sent before its SaveState returned: %+v", len(got), term, got)
+		t.Fatalf("%d Replicate of term %d sent before its SaveState returned", len(got), term)
 	}
 
 	release()
@@ -161,12 +182,15 @@ func TestEngine_SoleVoterSendsNoReplicateBeforeTermIsDurable(t *testing.T) {
 	}
 	waitFor(t, 10*time.Second, time.Millisecond, "the proposal made during the save was never sent", hasPayload)
 
-	// Every entry of the term went to the observer once, in log order.
+	// Every entry of the term went to the observer in log order, with no gap.
+	// The probe may be repeated (the HeartbeatResp resumed it while the first
+	// was unanswered), so a message may start again at or below the next
+	// entry, but never past it.
 	var next uint64
 	for _, m := range replicatesOfTerm(sender.sentMessages(), term) {
-		for _, ent := range m.Entries {
-			if next != 0 && ent.Index != next {
-				t.Fatalf("entry %d sent after entry %d: want each entry once, in order", ent.Index, next-1)
+		for i, ent := range m.Entries {
+			if next != 0 && (ent.Index > next || (i > 0 && ent.Index != next)) {
+				t.Fatalf("entry %d sent after entry %d: want every entry, in log order", ent.Index, next-1)
 			}
 			next = ent.Index + 1
 		}
