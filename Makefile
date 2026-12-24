@@ -1400,7 +1400,10 @@ ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutat
 #
 # rsync --delete keeps the remote tree an exact mirror. .git is excluded: the
 # working tree, including uncommitted edits, is what ships. A target that reads
-# git (check-tool-versions, so ci and ci-full) fails there.
+# git (check-tool-versions, so ci and ci-full) fails there. The integration
+# image tag is hashed from git's file listing, so remote-<target> passes the
+# one computed here, with the APK_INDEX_SUM it covers. Of $(BUILD_DIR) only the
+# tracked docker/ is sent.
 # ============================================================================
 
 REMOTE_HOST    ?=
@@ -1417,8 +1420,13 @@ REMOTE_ENV_PATH := test -x $(REMOTE_GO_SDK)/bin/go || { \
 	export PATH=$(REMOTE_GO_SDK)/bin:$$HOME/go/bin:$$PATH
 REMOTE_SSH      = ssh -o BatchMode=yes -o ConnectTimeout=10 $(REMOTE_DEST)
 RSYNC_EXCLUDE  := --exclude .git --exclude .build-cache --exclude $(COVER_DIR) \
-                  --exclude $(BUILD_DIR) --exclude '*.test' --exclude '*.prof' \
+                  --include /$(BUILD_DIR)/ --include /$(BUILD_DIR)/docker/ \
+                  --exclude '/$(BUILD_DIR)/*' --exclude $(BUILD_DIR) --exclude '*.test' --exclude '*.prof' \
                   --exclude '*.out' --exclude test/performance/openraft/target
+
+# Internal: the make variables a remote target gets. Empty where the tag cannot
+# be computed, so a target that does not use it still runs.
+REMOTE_MAKE_VARS = $(addprefix IT_TAG=,$(IT_HASH)) $(addprefix APK_INDEX_SUM=,$(APK_INDEX_SUM))
 
 # Internal: refuse to run a remote target with no host named.
 REQUIRE_REMOTE_HOST = @if [ -z "$(REMOTE_HOST)" ]; then \
@@ -1438,7 +1446,7 @@ remote-sync:
 .PHONY: remote-%
 remote-%: remote-sync
 	@echo "==> running 'make $*' on $(REMOTE_HOST)"
-	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); cd $(REMOTE_WORKDIR) && make $*'
+	@$(REMOTE_SSH) '$(REMOTE_ENV_PATH); cd $(REMOTE_WORKDIR) && make $* $(REMOTE_MAKE_VARS)'
 
 # Install the scanners on the remote host (once, or after a toolchain bump).
 # Tools are installed unconditionally so a stale binary already on PATH is
@@ -1915,10 +1923,12 @@ REQUIRE_BUILDX = @docker buildx version >/dev/null 2>&1 || { \
 # that, under the hardened compose service beside it.
 DEVCONTAINER_DIR     := build/docker/devcontainer
 DEVCONTAINER_COMPOSE := $(DEVCONTAINER_DIR)/compose.yaml
+# The gotestsum module files, which the Dockerfile copies beside go.mod.
+GOTESTSUM_MODULE     := tools/gotestsum/go.mod tools/gotestsum/go.sum
 # The toolchain image tag, hashed from everything the image is built from, so a
 # changed pin, Dockerfile or module list is a new tag (`make toolchain-image`).
 # Recursive: only the targets that use it pay for the hash.
-TOOLCHAIN_TAG   = $(shell cat $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum | sha256sum | cut -c1-16)
+TOOLCHAIN_TAG   = $(shell cat $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum $(GOTESTSUM_MODULE) | sha256sum | cut -c1-16)
 TOOLCHAIN_IMAGE = go-quicraft-toolchain:$(TOOLCHAIN_TAG)
 # The integration image tag, hashed from everything the integration stage is
 # built from (handbook ci-standard.md §9): the GO_IMAGE build argument, the
@@ -1930,8 +1940,12 @@ TOOLCHAIN_IMAGE = go-quicraft-toolchain:$(TOOLCHAIN_TAG)
 # Alpine package index checksum CI reads with scripts/apk-index-sum.sh, joins
 # the hash, so a new Alpine package release is a new tag and a rebuild. Unset,
 # as on a workstation that has not read it, it hashes as empty.
-IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum pkg test
-IT_TAG    = $(shell { echo 'GO_IMAGE=$(GO_IMAGE)'; echo 'APK_INDEX_SUM=$(APK_INDEX_SUM)'; git ls-files -co --exclude-standard -- $(IT_INPUTS) | LC_ALL=C sort -u | xargs -r -d '\n' sha256sum 2>/dev/null; } | sha256sum | cut -c1-16)
+# IT_HASH is empty when git cannot list the inputs or lists none, as in a tree
+# without .git; IT_TAG then stops make, and only a target that uses it.
+IT_INPUTS = $(DEVCONTAINER_DIR)/Dockerfile $(TOOL_PINS) go.mod go.sum $(GOTESTSUM_MODULE) pkg test
+IT_HASH   = $(shell files="$$(git ls-files -co --exclude-standard -- $(IT_INPUTS))" && [ -n "$$files" ] && \
+	{ echo 'GO_IMAGE=$(GO_IMAGE)'; echo 'APK_INDEX_SUM=$(APK_INDEX_SUM)'; printf '%s\n' "$$files" | LC_ALL=C sort -u | xargs -r -d '\n' sha256sum 2>/dev/null; } | sha256sum | cut -c1-16)
+IT_TAG    = $(or $(IT_HASH),$(error the integration image tag needs git to list its inputs ($(IT_INPUTS)); in a tree without .git pass IT_TAG=<hash>))
 # The integration image and the compose project it runs under. CI names the
 # project per run so that concurrent runs on one daemon never meet, and
 # scripts/reap-stale-ci-stacks.sh removes what a killed run left, the image
