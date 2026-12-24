@@ -87,11 +87,13 @@ var ErrUnsupportedSnapshotCompression = errors.New(
 
 // RefuseShard returns err as the refusal of shardID's update: an error whose
 // RefusedShard method names shardID and whose Unwrap returns err, so errors.Is
-// and errors.As find what they find in err. The backends wrap in it every
-// batch refusal that concerns one shard and that no retry changes (entries at
-// or below the compaction floor, a retired replica, a snapshot out of bounds
-// or with an unsupported compression); the engine then fails that shard alone
-// and saves the rest of the batch. Its message is err's.
+// and errors.As find what they find in err. The backends wrap in it these
+// batch refusals, which no retry changes: entries at or below the compaction
+// floor, a retired replica, and a snapshot out of bounds or with an
+// unsupported compression. The engine then fails that shard alone and saves
+// the rest of the batch. Other refusals are not wrapped and fail the whole
+// batch, among them waldb's entry over the size limit (ErrCmdTooLarge) and
+// membership over its bound (checkMembershipSize). Its message is err's.
 func RefuseShard(shardID uint64, err error) error {
 	return &shardRefusal{shard: shardID, err: err}
 }
