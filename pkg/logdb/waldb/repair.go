@@ -218,6 +218,14 @@ func Repair(dir string, target RepairTarget, opts ...Option) (RepairResult, erro
 	if err := shard.discardSegmentsAbove(orphans); err != nil {
 		return RepairResult{SegmentsDeleted: shard.segmentsGone(orphans)}, err
 	}
+	// With nothing to discard, discardSegmentsAbove returns without an fsync.
+	// An earlier repair may have unlinked the segments and then failed to
+	// fsync the directory, so it is fsynced here before the cut.
+	if len(orphans) == 0 {
+		if err := syncDirFS(shard.fs, shard.dir); err != nil {
+			return RepairResult{}, err
+		}
+	}
 	if err := shard.truncateCorruptSegment(target.SegmentID, cleanEnd); err != nil {
 		return RepairResult{SegmentsDeleted: orphans}, &RecoveryError{SegmentID: target.SegmentID, Err: err}
 	}
