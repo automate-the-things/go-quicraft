@@ -16,6 +16,7 @@ package quicraft
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -67,5 +68,47 @@ func TestStartShard_WrappedStoreErrors(t *testing.T) {
 	defer cancel()
 	if _, err := h.SyncPropose(ctx, 1, []byte("one")); err != nil {
 		t.Fatalf("SyncPropose: %v", err)
+	}
+}
+
+// noSnapshotWithMetadataDB answers GetSnapshot with metadata AND a wrapped
+// ErrNoSnapshot, and EntryRange with a gap, counting RemoveEntriesTo calls.
+type noSnapshotWithMetadataDB struct {
+	*memdb.MemDB
+	removes int
+}
+
+func (d *noSnapshotWithMetadataDB) GetSnapshot(shardID, _ uint64) (logdb.Snapshot, error) {
+	return logdb.Snapshot{Index: 5, Term: 1},
+		fmt.Errorf("app store: shard %d: %w", shardID, logdb.ErrNoSnapshot)
+}
+
+func (d *noSnapshotWithMetadataDB) EntryRange(_, _ uint64) (uint64, uint64, error) {
+	return 0, 0, logdb.ErrLogGapDetected
+}
+
+func (d *noSnapshotWithMetadataDB) RemoveEntriesTo(shardID, replicaID, index uint64) error {
+	d.removes++
+	return d.MemDB.RemoveEntriesTo(shardID, replicaID, index)
+}
+
+// TestRecoverLogReader_NoSnapshotIgnoresReturnedMetadata: a store that says
+// "no snapshot" has none, whatever metadata it returned with the error. The
+// gap repair must not remove entries on the strength of that index; the gap
+// fails recovery as a gap with nothing to cover it.
+func TestRecoverLogReader_NoSnapshotIgnoresReturnedMetadata(t *testing.T) {
+	db := &noSnapshotWithMetadataDB{MemDB: memdb.New()}
+	h, err := NewHost(testHostConfig(t), WithLogDB(db), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer h.Close()
+
+	_, err = h.recoverLogReader(logdb.NewLogReader(1, 1, db), 1, 1)
+	if !errors.Is(err, logdb.ErrLogGapDetected) {
+		t.Fatalf("recoverLogReader = %v, want ErrLogGapDetected", err)
+	}
+	if db.removes != 0 {
+		t.Fatalf("recoverLogReader called RemoveEntriesTo %d times on a store with no snapshot, want 0", db.removes)
 	}
 }

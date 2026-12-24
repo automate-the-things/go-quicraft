@@ -16,8 +16,11 @@ package supervise
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"math"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -180,5 +183,66 @@ func TestRunEach_IsolatesEveryCall(t *testing.T) {
 				t.Fatalf("calls ran as %v, want [0 1 2 3]", order)
 			}
 		})
+	}
+}
+
+// recordingHandler is a slog handler that keeps every record it is given as
+// its message followed by its attributes' values.
+type recordingHandler struct {
+	mu      *sync.Mutex
+	records *[]string
+}
+
+func (h recordingHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h recordingHandler) Handle(_ context.Context, r slog.Record) error {
+	line := r.Message
+	r.Attrs(func(a slog.Attr) bool {
+		line += " " + a.Value.String()
+		return true
+	})
+	h.mu.Lock()
+	*h.records = append(*h.records, line)
+	h.mu.Unlock()
+	return nil
+}
+func (h recordingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h recordingHandler) WithGroup(string) slog.Handler      { return h }
+
+// TestRunEach_ReportsGoexit: a callback that calls runtime.Goexit ends only
+// itself, every other callback runs, and the run gives exactly one contained
+// diagnostic, which names ErrGoexit, as a panic gives one naming its value.
+func TestRunEach_ReportsGoexit(t *testing.T) {
+	// Records earlier tests left queued go to their own handlers first.
+	awaitIdle(t, math.MaxInt)
+	baseline := runtime.NumGoroutine()
+	var mu sync.Mutex
+	var records []string
+	prev := slog.Default()
+	slog.SetDefault(slog.New(recordingHandler{mu: &mu, records: &records}))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	var order []int
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RunEach(3, func(i int) {
+			order = append(order, i)
+			if i == 1 {
+				runtime.Goexit()
+			}
+		})
+	}()
+	await(t, done, "RunEach never returned")
+	if fmt.Sprint(order) != "[0 1 2]" {
+		t.Fatalf("calls ran as %v, want [0 1 2]", order)
+	}
+	awaitIdle(t, baseline)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(records) != 1 {
+		t.Fatalf("records %q, want exactly one naming ErrGoexit", records)
+	}
+	if !strings.Contains(records[0], ErrGoexit.Error()) {
+		t.Fatalf("record %q does not name ErrGoexit", records[0])
 	}
 }

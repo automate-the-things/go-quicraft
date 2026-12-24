@@ -7,4 +7,5 @@
   a node with `ErrCompacted`, both as waldb does. The `LogDB` comments and
   docs/log-storage/api.md state the rules a store follows (durability, overwrite,
   the compaction floor, `ListNodeInfo`, size refusals, the errors each method
-  returns), and shared tests run them against both stores.
+  returns), and shared tests run the overwrite, compaction floor, snapshot,
+  listing and retirement rules against both stores.

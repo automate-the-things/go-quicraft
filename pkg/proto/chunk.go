@@ -15,7 +15,7 @@
 package proto
 
 // SnapshotChunk is used for streaming snapshots between nodes via
-// transport. The wire format has 16 fixed uint64 fields plus HasFileInfo
+// transport. The wire format has 15 fixed uint64 fields plus HasFileInfo
 // (bool as uint64), followed by variable-length fields:
 //
 //	[ShardID:8][ReplicaID:8][From:8][Index:8][Term:8]
