@@ -2218,12 +2218,6 @@ func TestNetFaultTracker_RetiredQueueKeepsItsOwnIdentities(t *testing.T) {
 	}
 }
 
-// TestNetFaultTracker_IdentitiesFollowTheirMessagesAcrossFrames queues five
-// identified messages and has the queue's worker write them as one batch: two
-// fit a frame, the third is bigger than any frame and is dropped as
-// unsendable, the last two go in a second frame. Each received message must be
-// reported under its own send's identity, the dropped one's never, and every
-// held copy, the dropped one's included, released once.
 // takeQueued takes n messages from a send queue's channel in order, as its
 // worker would, and fails the test naming how many arrived when the n are not
 // all there within one overall bound.
@@ -2243,6 +2237,12 @@ func takeQueued(t *testing.T, ch <-chan proto.Message, n int) []proto.Message {
 	return batch
 }
 
+// TestNetFaultTracker_IdentitiesFollowTheirMessagesAcrossFrames queues five
+// identified messages and has the queue's worker write them as one batch: two
+// fit a frame, the third is bigger than any frame and is dropped as
+// unsendable, the last two go in a second frame. Each received message must be
+// reported under its own send's identity, the dropped one's never, and every
+// held copy, the dropped one's included, released once.
 func TestNetFaultTracker_IdentitiesFollowTheirMessagesAcrossFrames(t *testing.T) {
 	// The hooks are set before the transports start, so every goroutine of
 	// theirs sees them.
