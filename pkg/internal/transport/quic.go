@@ -662,12 +662,11 @@ func NewQUICTransport(
 		InitialStreamReceiveWindow: initialStreamReceiveWindow,
 		MaxStreamReceiveWindow:     maxStreamReceiveWindow,
 		MaxConnectionReceiveWindow: connectionReceiveWindow(cfg.MaxMessageReceiveMemory, cfg.MaxIncomingConnections),
-		// 0-RTT is replayable per RFC 9001 Section 8. Raft's internal
-		// idempotency (duplicate message detection, term checks, log
-		// index checks) causes replayed RPCs to be harmlessly discarded.
-		// Session deduplication further protects client proposals.
-		// Config.Validate() ensures MTLSConfig is set when Enable0RTT
-		// is true (returns ErrInsecure0RTT otherwise).
+		// Allow0RTT yields no early data: it needs a resumed TLS session,
+		// and none is resumed between members (buildMTLSTLS). The receive
+		// path refuses early data in any case, because it is replayable
+		// (RFC 9001 Section 8). Config.Validate() ensures MTLSConfig is
+		// set when Enable0RTT is true (returns ErrInsecure0RTT otherwise).
 		Allow0RTT: cfg.Enable0RTT,
 	}
 

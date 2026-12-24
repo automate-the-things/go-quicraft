@@ -1389,7 +1389,9 @@ func (t *QUICTransport) processSnapshotHeader(inboundConn *quic.Conn, r io.Reade
 	// a snapshot flight could replay it to re-inject stale state. The
 	// snapshot path persists to disk and feeds InstallSnapshot into raft,
 	// so unlike idempotent Raft RPCs it must not run on replayable early
-	// data. (0-RTT is default-off; this is defense-in-depth when enabled.)
+	// data. No client can send early data to this listener today, whatever
+	// Enable0RTT says: the listener issues no session ticket (buildMTLSTLS).
+	// The check stays as a second line of defence.
 	if inboundConn != nil && inboundConn.ConnectionState().Used0RTT {
 		t.snapshotRecv.rejectSnapshotStream(snapshotRejectPolicy, "received over 0-RTT (replayable early data)", &hdr, nil)
 		return
