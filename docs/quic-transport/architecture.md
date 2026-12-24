@@ -243,8 +243,10 @@ Without that, a revoked node, which still holds its own CA-issued certificate,
 could answer its own OCSP query "good" from a position on the path to the
 responder.
 
-The check is installed as `VerifyConnection`, not `VerifyPeerCertificate`, so
-resumed sessions are checked too. Live connections are re-checked on the 30 s
+The check is installed as `VerifyConnection` and no TLS session is resumed
+between members (no tickets, no client session cache), so every handshake is
+checked, a reconnect included; a reconnect costs one certificate flight and one
+handshake signature per side. Live connections are re-checked on the 30 s
 cleanup tick, so a certificate revoked after admission loses its session
 within one tick.
 

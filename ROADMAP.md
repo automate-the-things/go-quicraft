@@ -77,7 +77,7 @@ Also in progress, outside that milestone:
 
 ## Next
 
-- **member-connection-close** — a host closes one member's live connections without removing it; early data and session resumption are not available between members — [#1734](../../issues/1734) — planned
+- **member-connection-close** — a host closes one member's live connections without removing it; early data and session resumption are not available between members — [#1734](../../issues/1734) — done
 
 Work on a planned row starts only after its plan is on `main` and accepted.
 
