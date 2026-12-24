@@ -4,6 +4,10 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
 )
 
 // hasNodeInfoPair names a shard/replica pair and the HasNodeInfo result a
@@ -121,4 +125,54 @@ func TestHost_HasNodeInfo_BootstrapRestartAndRemoveData(t *testing.T) {
 		hasNodeInfoPair{1, 1, false},
 		hasNodeInfoPair{2, 1, true},
 	)
+}
+
+// TestHost_HasNodeInfo_NeedsABootstrapRecord asserts that HasNodeInfo answers
+// from the bootstrap record alone, on both stores: a replica the store holds
+// only a compaction floor, only a snapshot or only a hard state for was never
+// bootstrapped on this host, although the store lists it.
+func TestHost_HasNodeInfo_NeedsABootstrapRecord(t *testing.T) {
+	stores := map[string]func(t *testing.T) logdb.LogDB{
+		"memdb": func(*testing.T) logdb.LogDB { return memdb.New() },
+		"waldb": func(t *testing.T) logdb.LogDB {
+			db, err := waldb.Open(t.TempDir(), waldb.WithNoSync(true))
+			if err != nil {
+				t.Fatalf("waldb.Open: %v", err)
+			}
+			return db
+		},
+	}
+	for name, open := range stores {
+		t.Run(name, func(t *testing.T) {
+			db := open(t)
+			const floorOnly, snapshotOnly, stateOnly, bootstrapped = 1, 2, 3, 4
+			if err := db.RemoveEntriesTo(floorOnly, 1, 5); err != nil {
+				t.Fatalf("RemoveEntriesTo: %v", err)
+			}
+			if err := db.SaveSnapshot(snapshotOnly, 1, logdb.Snapshot{Index: 5, Term: 1}); err != nil {
+				t.Fatalf("SaveSnapshot: %v", err)
+			}
+			if err := db.SaveState([]logdb.Update{{
+				ShardID: stateOnly, ReplicaID: 1, State: logdb.State{Term: 1},
+			}}); err != nil {
+				t.Fatalf("SaveState: %v", err)
+			}
+			if err := db.SaveBootstrap(bootstrapped, 1, logdb.Bootstrap{
+				Addresses: map[uint64]string{1: "127.0.0.1:5000"},
+			}); err != nil {
+				t.Fatalf("SaveBootstrap: %v", err)
+			}
+			h, err := NewHost(testHostConfig(t), WithLogDB(db), WithoutTransport(), WithoutEncryption())
+			if err != nil {
+				t.Fatalf("NewHost: %v", err)
+			}
+			defer h.Close()
+			assertHasNodeInfo(t, h, "store written before NewHost",
+				hasNodeInfoPair{floorOnly, 1, false},
+				hasNodeInfoPair{snapshotOnly, 1, false},
+				hasNodeInfoPair{stateOnly, 1, false},
+				hasNodeInfoPair{bootstrapped, 1, true},
+			)
+		})
+	}
 }
