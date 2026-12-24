@@ -6601,8 +6601,12 @@ func (h *Host) teardownShard(ns *nodeState, shardID uint64, pendingErr error) er
 	if ns.rsm != nil {
 		if err := ns.rsm.Close(); err != nil {
 			smCloseErr = err
-			h.logger.Warn("state machine close failed during shard teardown",
-				"shard_id", shardID, "error", err)
+			// Contained: a panic here would skip the unregistration below.
+			logger := h.logger
+			supervise.LogContained(func() {
+				logger.Warn("state machine close failed during shard teardown",
+					"shard_id", shardID, "error", err)
+			})
 		}
 		// Do NOT nil ns.rsm: a concurrent reader (SyncRead/StaleRead/etc.)
 		// may still hold this nodeState and read the field. The node is
