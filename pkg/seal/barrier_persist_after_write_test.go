@@ -98,6 +98,9 @@ func TestPersistAfterWriteClaimRetryOnSameBarrier(t *testing.T) {
 	if got, want := b.LoadGeneration(), store.read(t).LoadGeneration; got != want {
 		t.Fatalf("LoadGeneration = %d, stored %d; the retry must claim the stored generation", got, want)
 	}
+	if got := b.LoadGeneration(); got != before+1 {
+		t.Fatalf("LoadGeneration = %d after the retry, want %d (the generation of the failed claim)", got, before+1)
+	}
 	if _, err := b.Encrypt(nil, []byte("after retry")); err != nil {
 		t.Fatalf("Encrypt after the retried Unseal: %v", err)
 	}

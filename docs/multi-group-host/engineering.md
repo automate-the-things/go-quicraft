@@ -1060,9 +1060,10 @@ fail with `ErrDropped`.
 
 ## Key invariants
 
-1. **One caller of the peer, one update in flight.** `Peer` is not thread-safe:
-   every call is made under the node's `raftMu`. `commitPending` limits a shard to
-   one update in flight. While it is true, `tick()` still advances Raft's clock,
+1. **One caller of the peer, one update in flight.** `Peer` is not thread-safe.
+   While `commitPending` is clear, the step worker that processes the shard calls
+   it without a lock; while it is set, and for `Tick` always, a call holds the
+   node's `raftMu`. `commitPending` also limits a shard to one update in flight. While it is true, `tick()` still advances Raft's clock,
    but `processReady()` does not call `GetUpdate`. It does not re-enqueue
    the shard, which would spin and starve the downstream workers.
 2. **Ordered shutdown.** Per-tier stop channels and WaitGroups drain each tier

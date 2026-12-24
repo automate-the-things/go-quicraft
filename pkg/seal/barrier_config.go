@@ -135,8 +135,9 @@ type BarrierConfig struct {
 	// Default: 2^32 (NIST SP 800-38D for random 96-bit nonces).
 	// Set to 0 for default; -1 to disable. See NonceTracking: with tracking on,
 	// the epoch must rotate well before this limit, or the default nonce
-	// tracker reaches its limit of entries and saturates, so detection stops
-	// for the rest of the epoch.
+	// tracker reaches its limit of entries and saturates: it then records no
+	// new nonce, so only a repeat of one it already holds is detected for the
+	// rest of the epoch.
 	InvocationLimit int64
 
 	// RotationThreshold is the percentage of InvocationLimit at which
