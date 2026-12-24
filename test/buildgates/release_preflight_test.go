@@ -170,29 +170,60 @@ func TestReleaseIgnoresAnInheritedUpgradeGate(t *testing.T) {
 }
 
 // TestReleasePreflightRemovesTheOldRecordFirst pins that release-preflight
-// removes the record of an earlier run before any check: a release refused
-// for a dirty tree leaves no record behind, so no later run reads it.
+// removes the record of an earlier run before any check, in release and
+// release-candidate: a release refused by release-entry-checks (a VERSION of
+// the wrong form, a missing allowed-signers file) or for a dirty tree leaves
+// no record behind, so no later run reads it.
 func TestReleasePreflightRemovesTheOldRecordFirst(t *testing.T) {
-	f := newReleaseFixture(t, true)
-	appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), "\n## [0.9.5] - 2026-01-02\n\n- fixture stable\n")
-	f.git("add", ".")
-	f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "changelog")
-	f.pushMain()
-	record := filepath.Join(f.dir, ".git/quicraft-release-validated")
-	writeFile(t, record, f.git("rev-parse", "refs/heads/main"), 0o644)
-	writeFile(t, filepath.Join(f.dir, "untracked.txt"), "dirty\n", 0o644)
+	for _, target := range []struct{ name, version, wrongForm, heading string }{
+		{"release", "v0.9.5", "v0.9.5-rc.2", "\n## [0.9.5] - 2026-01-02\n\n- fixture stable\n"},
+		{"release-candidate", "v0.9.5-rc.2", "v0.9.5", "\n## [0.9.5-rc.2] - 2026-01-02\n\n- fixture rc\n"},
+	} {
+		for _, tc := range []struct {
+			name           string
+			version        string
+			missingSigners bool
+			dirty          bool
+			want           string
+		}{
+			{name: "VERSION of the wrong form", version: target.wrongForm, want: "VERSION is not of the form"},
+			{name: "missing allowed-signers file", version: target.version, missingSigners: true, want: "is missing or unreadable"},
+			{name: "dirty tree", version: target.version, dirty: true, want: "working tree not clean"},
+		} {
+			t.Run(target.name+"/"+tc.name, func(t *testing.T) {
+				f := newReleaseFixture(t, true)
+				appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), target.heading)
+				f.git("add", ".")
+				f.git("-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "changelog")
+				f.pushMain()
+				record := filepath.Join(f.dir, ".git/quicraft-release-validated")
+				writeFile(t, record, f.git("rev-parse", "refs/heads/main"), 0o644)
+				signers := writeSigners(t)
+				if tc.missingSigners {
+					signers = filepath.Join(t.TempDir(), "absent")
+				}
+				if tc.dirty {
+					writeFile(t, filepath.Join(f.dir, "untracked.txt"), "dirty\n", 0o644)
+				}
+				before := f.version()
 
-	out, err := f.make("release", "VERSION=v0.9.5", "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+writeSigners(t))
-	if err == nil {
-		t.Fatalf("release SUCCEEDED on a dirty tree:\n%s", out)
+				out, err := f.make(target.name, "VERSION="+tc.version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
+				if err == nil {
+					t.Fatalf("%s SUCCEEDED (case %s):\n%s", target.name, tc.name, out)
+				}
+				if !strings.Contains(out, tc.want) {
+					t.Errorf("%s was not refused with %q:\n%s", target.name, tc.want, out)
+				}
+				if _, err := os.Stat(record); !os.IsNotExist(err) {
+					t.Errorf("the record of an earlier run outlived a refused %s (stat: %v):\n%s", target.name, err, out)
+				}
+				if got := f.version(); got != before {
+					t.Errorf("VERSION = %q after a refused release, want %q", got, before)
+				}
+				f.requireNothingPublished()
+			})
+		}
 	}
-	if !strings.Contains(out, "working tree not clean") {
-		t.Errorf("release was not refused for the dirty tree:\n%s", out)
-	}
-	if _, err := os.Stat(record); !os.IsNotExist(err) {
-		t.Errorf("the record of an earlier run outlived a refused release (stat: %v):\n%s", err, out)
-	}
-	f.requireNothingPublished()
 }
 
 // makeEnv runs make in the fixture with extra added to its environment.
