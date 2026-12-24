@@ -164,16 +164,17 @@ func TestStartTermFloor_FailedWriteFailsTheStart(t *testing.T) {
 	}
 }
 
-// termFloorPanicHandler reports the term-floor warning on seen and then
-// panics; every other record is dropped.
+// termFloorPanicHandler reports the record whose message is message on seen
+// and then panics; every other record is dropped.
 type termFloorPanicHandler struct {
-	seen chan struct{}
+	message string
+	seen    chan struct{}
 }
 
 func (h *termFloorPanicHandler) Enabled(context.Context, slog.Level) bool { return true }
 
 func (h *termFloorPanicHandler) Handle(_ context.Context, r slog.Record) error {
-	if r.Message != "stored term below the recorded snapshot's term; raising it" {
+	if r.Message != h.message {
 		return nil
 	}
 	select {
@@ -192,7 +193,10 @@ func (h *termFloorPanicHandler) WithGroup(string) slog.Handler { return h }
 // panics must neither unwind the start nor stop the reader getting the raised
 // term, and the warning is still emitted.
 func TestStartTermFloor_PanickingLoggerDoesNotFailTheStart(t *testing.T) {
-	handler := &termFloorPanicHandler{seen: make(chan struct{}, 1)}
+	handler := &termFloorPanicHandler{
+		message: "stored term below the recorded snapshot's term; raising it",
+		seen:    make(chan struct{}, 1),
+	}
 	db := memdb.New()
 	h, err := NewHost(testHostConfig(t), WithLogDB(db), WithoutTransport(), WithoutEncryption(),
 		WithLogger(slog.New(handler)))
@@ -225,6 +229,69 @@ func TestStartTermFloor_PanickingLoggerDoesNotFailTheStart(t *testing.T) {
 	case <-handler.seen:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the term-floor warning was not emitted within 10s")
+	}
+}
+
+// gapOnceLogDB is a memdb store whose first EntryRange reports a log gap, so
+// recovery takes the gap-repair path; later calls answer from the store.
+type gapOnceLogDB struct {
+	*memdb.MemDB
+	mu     sync.Mutex
+	gapped bool
+}
+
+func (d *gapOnceLogDB) EntryRange(shardID, replicaID uint64) (uint64, uint64, error) {
+	d.mu.Lock()
+	first := !d.gapped
+	d.gapped = true
+	d.mu.Unlock()
+	if first {
+		return 0, 0, logdb.ErrLogGapDetected
+	}
+	return d.MemDB.EntryRange(shardID, replicaID)
+}
+
+// TestRecoverEntryRange_PanickingLoggerDoesNotFailTheRepair: the two log
+// lines of the gap repair go to the embedder's logger. A handler that panics
+// on either must neither unwind the recovery nor fail it, and the line is
+// still emitted.
+func TestRecoverEntryRange_PanickingLoggerDoesNotFailTheRepair(t *testing.T) {
+	for _, tc := range []struct{ name, message string }{
+		{"prefix removal", "log entry index holed below a recorded snapshot; removing the subsumed prefix to repair recovery"},
+		{"repaired", "log entry index repaired"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := &termFloorPanicHandler{message: tc.message, seen: make(chan struct{}, 1)}
+			db := &gapOnceLogDB{MemDB: memdb.New()}
+			h, err := NewHost(testHostConfig(t), WithLogDB(db), WithoutTransport(), WithoutEncryption(),
+				WithLogger(slog.New(handler)))
+			if err != nil {
+				t.Fatalf("NewHost: %v", err)
+			}
+			defer h.Close()
+			if err := db.SaveSnapshot(startTermFloorShard, 1, logdb.Snapshot{
+				Index: startTermFloorSnapIndex, Term: startTermFloorSnapTerm,
+			}); err != nil {
+				t.Fatalf("SaveSnapshot: %v", err)
+			}
+
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				_, err = h.recoverLogReader(logdb.NewLogReader(startTermFloorShard, 1, db), startTermFloorShard, 1)
+			}()
+			if recovered != nil {
+				t.Fatalf("recoverLogReader let the logger's panic reach the caller: %v", recovered)
+			}
+			if err != nil {
+				t.Fatalf("recoverLogReader: %v", err)
+			}
+			select {
+			case <-handler.seen:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%q was not emitted within 10s", tc.message)
+			}
+		})
 	}
 }
 
