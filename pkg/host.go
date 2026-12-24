@@ -3028,7 +3028,8 @@ func (c *hostEngineCallback) OnSnapshotRequestCompleted(shardID, requestKey, ind
 //
 // A save that wrote no snapshot — nothing applied yet, or no progress since
 // the last one — completes without error at index 0 and fires nothing either:
-// no snapshot was created, and it was never a recovery.
+// no snapshot was created, and it was never a recovery. An export that wrote
+// nothing fails instead and so fires nothing as well.
 func fireSnapshotListeners(el *config.EventListener, shardID, replicaID, index uint64, op engine.SnapshotOperation, err error) {
 	if err != nil {
 		return
@@ -8656,6 +8657,7 @@ func (h *Host) ResumeShard(ctx context.Context, shardID uint64) error {
 // A request made when nothing has been applied since the last recorded
 // snapshot is a no-op: it is accepted, writes nothing, and resolves with
 // Value 0 and no error. An export request in that state fails instead,
+// with a *SnapshotFailedError whose cause is ErrSnapshotIndexNotAdvanced,
 // because the export it asked for cannot be produced. Each shard runs one
 // snapshot at a time: a request made while another is still in flight
 // returns ErrSnapshotInProgress without being queued, so of two concurrent
