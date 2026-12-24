@@ -357,8 +357,13 @@ never crosses the wire, stays zero), so a change to field order, width or
 offset moves it. It is recorded in `pkg/proto/testdata/wire_layout.golden`
 with a `derivation` line; regenerate it with
 `go test ./pkg/proto/ -run TestWireLayoutGolden -update`.
+The accepted message, entry and config-change types, as `MarshalTo` and
+`UnmarshalFrom` report them, are recorded apart in
+`pkg/proto/testdata/wire_types.golden` (regenerate with
+`go test ./pkg/proto/ -run TestWireTypesGolden -update`); the script fails a
+changed set unless `proto.WireVersion` is higher at HEAD.
 `scripts/check-wire-version.sh <tag>` fails when the golden differs between
-the tag and HEAD while its `version` line is unchanged. The one exception is
+the tag and HEAD while its `version` line is not higher. The one exception is
 written into the script: the pair of fingerprints between v1.0.0-rc.1's golden,
 which has no `derivation` line, and the first `encoded-fixtures` one passes when
 the pinned encoded fixtures in `pkg/proto/testdata/golden/` are unchanged since
@@ -461,7 +466,12 @@ the `quicraft_nextwire` build tag.
 window and restarts them one at a time onto the next build's, on their own
 directories, address and leaf. It asserts the shard stays on the previous
 version while any replica runs the old build, commits the switch once all
-three run the new one, and keeps committing afterwards:
+three run the new one, and keeps committing afterwards.
+`TestNextWire_DowngradeBeforeTheSwitch` takes replicas back to this build's
+window before the switch and requires the leader to forget what it recorded
+for them, the shard to stay on the previous version and every acknowledged
+write to survive; it proves the switch logic with one build holding two
+windows, not that a real older binary opens the directories:
 
 ```
 make ci-nextwire
