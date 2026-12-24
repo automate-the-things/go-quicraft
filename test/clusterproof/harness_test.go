@@ -557,8 +557,6 @@ func (h *harness) waitServing(r *replica) {
 	h.fatalf("replica %d did not serve a linearizable read within %v: %v", r.id+1, serveWait, err)
 }
 
-// writer proposes unique keys to random replicas, a dead one included, and
-// records each write durably before counting it as acknowledged.
 // allKillCycle is cycle c with every replica SIGKILLed at once: no quorum
 // survives, so every acknowledged write must come back from the replicas'
 // own disks. Each replica must have saved a snapshot and compacted its log
@@ -592,6 +590,8 @@ func (h *harness) allKillCycle(c int, down time.Duration) {
 		c, replicas, down.Round(time.Millisecond), pre, post, n)
 }
 
+// writer proposes unique keys to random replicas, a dead one included, and
+// records each write durably before counting it as acknowledged.
 func (h *harness) writer(w int) {
 	defer h.wg.Done()
 	rng := rand.New(rand.NewPCG(h.seed, uint64(1000+w)))
