@@ -1048,9 +1048,11 @@ or the shard holding the most when the host passes half of
   record. It reads the stored range first and does nothing, without opening
   the artifact, when no stored entry lies at or below the compaction point.
   Otherwise it verifies the artifact as recovery does, resolving an empty
-  `Filepath` to the snapshot directory at the record's index. Only a witness,
-  which keeps no artifact, skips the check. An artifact that is missing or
-  does not verify removes nothing.
+  `Filepath` to the snapshot directory at the record's index by the rule
+  recovery uses, under the snapshot-directory lock. An empty `Filepath` does
+  not mark a witness: only a replica configured as a witness, which keeps no
+  artifact, skips the check. An artifact that is missing or does not verify
+  removes nothing; the retry reports the error and its backoff starts.
 
 Nothing is removed that a verified snapshot does not cover, and never more
 than a lagging follower's retention allows.

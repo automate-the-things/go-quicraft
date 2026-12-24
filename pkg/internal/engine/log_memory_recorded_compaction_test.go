@@ -108,8 +108,8 @@ func TestRecordedCompaction_DamagedArtifactStillRefused(t *testing.T) {
 // TestRecordedCompaction_EmptyFilepathChecksResolvedArtifact checks that a
 // record with no Filepath is checked against the directory recovery would
 // use, the one named for its index: a missing or damaged artifact removes
-// nothing, an intact one compacts. Only a replica with no snapshotter (a
-// witness) has no artifact to check.
+// nothing, an intact one compacts. Only a witness replica has no artifact
+// to check.
 func TestRecordedCompaction_EmptyFilepathChecksResolvedArtifact(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
