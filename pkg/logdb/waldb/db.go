@@ -74,6 +74,28 @@ type metaSegments struct {
 	hasSnapshot  bool
 	hasBootstrap bool
 	hasCompact   bool
+
+	// relocate pins the segment of the node's last relocation record
+	// (payloadTypeRelocate), which changes the bootstrap and snapshot
+	// records before it on replay. It stays pinned until a later bootstrap
+	// record (when the node had a bootstrap record) and, when the
+	// relocation changed a snapshot path, a later snapshot record have
+	// been written: only then does replay no longer need it.
+	relocate                bool
+	relocateSeg             uint64
+	relocateAwaitsBootstrap bool
+	relocateAwaitsSnapshot  bool
+	// relocateMissingSnapshot is set when replay found the relocation
+	// record without the snapshot record at the index it names, and
+	// relocateMissingBootstrap when it found a record whose
+	// relocateFlagBootstrap says the node had a bootstrap record without
+	// one. Compaction takes either only once a later record of the same kind
+	// replaced it, so only that later record clears the mark; a record of the
+	// other kind does not. Open refuses a node that still has one at the end
+	// of replay and is not retired. A record written for a node that joined
+	// before joins were recorded has no bootstrap flag and needs none.
+	relocateMissingBootstrap bool
+	relocateMissingSnapshot  bool
 	// hasHold pins the segment of the node's latest log-hold record, an
 	// ended one included: while an ended record is the latest, an older
 	// hold record still on disk must not be the last one replay reads.
@@ -630,6 +652,21 @@ type walShard struct {
 	// covers.
 	committedSegmentHWM uint64
 
+	// replaced holds, per node, the segments that replaced a suffix of the
+	// node's log while older segments still hold the replaced entries (see
+	// suffixReplacement). Compact and reclaimSegmentsLocked keep each such
+	// segment until the older ones are durably gone. Built by the write path
+	// (applyTo) and by replay; nothing of it is on disk. replacedScratch is
+	// its reusable lookup buffer. Protected by mu.
+	replaced        map[nodeKey][]suffixReplacement
+	replacedScratch []uint64
+
+	// unlinkUnsynced records that a garbage-collection pass unlinked a
+	// segment and the directory sync that makes the unlink durable has not
+	// yet succeeded. Compact retries the sync while it is set, and no note in
+	// replaced is settled on an unlink that is not durable. Protected by mu.
+	unlinkUnsynced bool
+
 	// marshalBuf is a reusable buffer for encoding records.
 	marshalBuf []byte
 
@@ -994,6 +1031,21 @@ func (db *DB) openShards(dir string, o dbOptions) error {
 			return &DBOpenError{Dir: filepath.Join(dir, shardDirName(i)), Err: err}
 		}
 	}
+	// A relocation record replay could not apply names a directory the log
+	// cannot place. A retired node is dropped by purgeRetired; any other node
+	// would start from a directory nobody recorded, so the open fails.
+	for i, shard := range db.shards {
+		for _, key := range shard.unresolvedRelocations() {
+			if db.retired.contains(key) {
+				continue
+			}
+			for j := range db.shards {
+				db.shards[j].closeAfterFailedOpen()
+			}
+			return &DBOpenError{Dir: filepath.Join(dir, shardDirName(i)), Err: &RelocateError{
+				ShardID: key.ShardID, ReplicaID: key.ReplicaID, Err: ErrRelocateRecordUnresolved}}
+		}
+	}
 	return nil
 }
 
@@ -1056,6 +1108,7 @@ func (s *walShard) dropNodeLocked(key nodeKey) bool {
 	delete(s.holds, key)
 	delete(s.compactedTo, key)
 	delete(s.metaSegments, key)
+	delete(s.replaced, key)
 	return found
 }
 
@@ -2144,6 +2197,10 @@ const (
 	// section carries a four-field session policy tail followed by the
 	// committed WireVersion.
 	payloadTypeSnapshot byte = 0x0e
+	// payloadTypeRelocate records that a stopped node continues under
+	// another data directory: it replaces the bootstrap record's DataDir and
+	// the snapshot record's Filepath in one record (DB.RelocateNode).
+	payloadTypeRelocate byte = 0x10
 	// payloadTypeLogHold is a node's log hold (logHoldRecordSize): ShardID,
 	// ReplicaID, Index, Term and Cause. The last record for a node counts; an
 	// all-zero Index, Term and Cause means the hold ended.
@@ -2206,6 +2263,12 @@ func (s *walShard) replayRecord(rec []byte, segID uint64) (skipped int, reason s
 		}
 	case payloadTypeCompact:
 		if rerr := s.replayCompaction(data, segID); rerr != nil {
+			return 0, "", rerr
+		}
+	case payloadTypeRelocate:
+		// Fatal: skipping it would start the node from the directory it was
+		// moved away from.
+		if rerr := s.replayRelocate(data, segID); rerr != nil {
 			return 0, "", rerr
 		}
 	case payloadTypeLogHold:
@@ -2323,8 +2386,13 @@ func (s *walShard) replayEntries(data []byte, segID uint64) error {
 
 		key := nodeKey{ShardID: shardID, ReplicaID: replicaID}
 
-		// Update the entry index.
+		// Update the entry index. The record's first entry is where a
+		// replacing batch truncates, so the replaced segments are noted
+		// there, as on the write path.
 		idx := s.getOrCreateIndex(key)
+		if !batchStarted {
+			s.noteReplacedSuffix(key, idx, raftIndex, segID)
+		}
 		idx.Append(indexEntry{
 			Index:     raftIndex,
 			Term:      term,
@@ -3038,9 +3106,16 @@ func (s *walShard) ensureActiveSegment() error {
 	if err := s.fs.MkdirAll(s.dir, 0700); err != nil {
 		return &DBOpenError{Dir: s.dir, Err: err}
 	}
+	//
+	// A failed directory sync is fail-stop, like a failed segment fsync: the
+	// kernel may have dropped the dirty directory state, so a retry that
+	// succeeds proves nothing about the entry it should have persisted.
 	if !s.opts.noSync {
 		if err := syncDirFS(s.fs, filepath.Dir(s.dir)); err != nil {
-			return &DBOpenError{Dir: s.dir, Err: err}
+			if s.poison != nil {
+				s.poison(err)
+			}
+			return &DBOpenError{Dir: s.dir, Err: errors.Join(ErrDBPoisoned, err)}
 		}
 	}
 
@@ -3075,7 +3150,11 @@ func (s *walShard) ensureActiveSegment() error {
 					"error", closeErr,
 				)
 			}
-			return err
+			// Fail-stop, as for the WAL root above.
+			if s.poison != nil {
+				s.poison(err)
+			}
+			return errors.Join(ErrDBPoisoned, err)
 		}
 	}
 
@@ -3880,6 +3959,11 @@ func (p *pendingMemUpdates) applyTo(s *walShard) {
 	for i := range p.entries {
 		eu := &p.entries[i]
 		idx := s.getOrCreateIndex(eu.key)
+		if len(eu.indexes) > 0 {
+			// Before the append truncates them, note which segments hold
+			// the entries a replacing batch supersedes.
+			s.noteReplacedSuffix(eu.key, idx, eu.indexes[0].Index, eu.indexes[0].SegmentID)
+		}
 		idx.Append(eu.indexes...)
 
 		// Advance the commit high-water mark to the segment these entries
@@ -5047,6 +5131,10 @@ func (db *DB) Compact(shardID, _ uint64) error {
 	// have all been compacted away could otherwise be deleted while still
 	// holding the sole durable copy of a node's metadata.
 	shard.addMetaSegmentsToLive(liveSegments)
+	// Keep each segment that replaced a log suffix until the older segments
+	// holding the replaced entries are durably gone, so no pass unlinks both
+	// and no crash can leave the older ones alone.
+	shard.addReplacementsToLive(liveSegments)
 
 	// No segment is unlinked until the floors that cover its entries are
 	// durable outside the WAL: a torn marker block must not be able to lower
@@ -5055,6 +5143,7 @@ func (db *DB) Compact(shardID, _ uint64) error {
 		return err
 	}
 
+	comp.survivors = shard.replacementSurvivors()
 	deleted, err := comp.GarbageCollect(liveSegments, shard.activeSegmentID, shard.committedSegmentHWM)
 
 	// Fsync the parent directory so the segment-file deletions survive a
@@ -5070,9 +5159,12 @@ func (db *DB) Compact(shardID, _ uint64) error {
 	// fatal WALDecryptError with the DEK already gone — the node cannot start
 	// at all. Deferring the floor raise is always safe; raising it on an
 	// unproven deletion is not.
+	// An earlier pass whose sync failed left unlinks to make durable too.
 	dirSynced := true
-	if deleted > 0 {
-		if syncErr := syncDirFS(shard.fs, shard.dir); syncErr != nil {
+	if deleted > 0 || shard.unlinkUnsynced {
+		syncErr := syncDirFS(shard.fs, shard.dir)
+		shard.unlinkUnsynced = syncErr != nil
+		if syncErr != nil {
 			dirSynced = false
 			slog.Warn("waldb: directory sync failed after compaction; "+
 				"skipping epoch-floor recompute so an unproven deletion cannot purge a live DEK",
@@ -5095,6 +5187,7 @@ func (db *DB) Compact(shardID, _ uint64) error {
 	if err == nil && deleted > 0 && dirSynced && shard.barrier != nil {
 		shard.recomputeMinWriteEpochFromDisk()
 	}
+	shard.settleReplacementsLocked(durableSurvivors(comp.survivors, err == nil && dirSynced))
 
 	if db.metrics != nil {
 		db.metrics.ObserveCompactionLatency(time.Since(compactStart))
@@ -5255,6 +5348,8 @@ func (s *walShard) reclaimSegmentsLocked(op string, logAttrs ...any) {
 	// These record types are not tracked by an entry index, so they must be
 	// folded in explicitly before GC.
 	s.addMetaSegmentsToLive(liveSegments)
+	// Replacing segments outlive the segments they replaced, as in Compact.
+	s.addReplacementsToLive(liveSegments)
 	// The surviving nodes' floors are published first, exactly as in Compact:
 	// a reclaimed segment may hold their compacted entries too.
 	if err := s.publishCompactionFloorsLocked(); err != nil {
@@ -5264,6 +5359,7 @@ func (s *walShard) reclaimSegmentsLocked(op string, logAttrs ...any) {
 		return
 	}
 	comp := newCompactor(s.fs, s.dir, s.opts.blockSize)
+	comp.survivors = s.replacementSurvivors()
 	_, gcErr := comp.GarbageCollect(liveSegments, s.activeSegmentID, s.committedSegmentHWM)
 	if gcErr != nil {
 		slog.Warn("waldb: garbage collection failed after "+op,
@@ -5277,6 +5373,7 @@ func (s *walShard) reclaimSegmentsLocked(op string, logAttrs ...any) {
 	// and the next restart fails with WALDecryptError.
 	dirSynced := true
 	if err := syncDirFS(s.fs, s.dir); err != nil {
+		s.unlinkUnsynced = true
 		dirSynced = false
 		slog.Warn("waldb: directory sync failed after "+op+"; "+
 			"skipping epoch-floor recompute so an unproven deletion cannot purge a live DEK",
@@ -5297,6 +5394,10 @@ func (s *walShard) reclaimSegmentsLocked(op string, logAttrs ...any) {
 	if gcErr == nil && dirSynced && s.barrier != nil {
 		s.recomputeMinWriteEpochFromDisk()
 	}
+	if dirSynced {
+		s.unlinkUnsynced = false
+	}
+	s.settleReplacementsLocked(durableSurvivors(comp.survivors, gcErr == nil && dirSynced))
 }
 
 // NodeRemoved reports whether RemoveNodeData has removed the node, and so
@@ -5777,6 +5878,9 @@ func (s *walShard) setSnapshotSegment(key nodeKey, segID uint64) {
 	m := s.metaSegments[key]
 	m.snapshot = segID
 	m.hasSnapshot = true
+	m.relocateAwaitsSnapshot = false
+	m.relocateMissingSnapshot = false
+	m.releaseRelocatePin()
 	s.metaSegments[key] = m
 }
 
@@ -5790,7 +5894,46 @@ func (s *walShard) setBootstrapSegment(key nodeKey, segID uint64) {
 	m := s.metaSegments[key]
 	m.bootstrap = segID
 	m.hasBootstrap = true
+	m.relocateAwaitsBootstrap = false
+	m.relocateMissingBootstrap = false
+	m.releaseRelocatePin()
 	s.metaSegments[key] = m
+}
+
+// setRelocateSegment records segID as the segment holding the latest durable
+// relocation record for key. The pin stays until a later bootstrap record
+// and, when changedSnapshot, a later snapshot record replace what the
+// relocation changed: a later bootstrap record only when changedBootstrap
+// (the node had a bootstrap record), a later snapshot record only when
+// changedSnapshot. missingBootstrap and missingSnapshot mark records replay
+// found absent (relocateMissingBootstrap, relocateMissingSnapshot). Caller
+// must hold s.mu and s.dataMu for writing, except on the recover() path (see
+// walShard).
+func (s *walShard) setRelocateSegment(key nodeKey, segID uint64, changedBootstrap, changedSnapshot, missingBootstrap, missingSnapshot bool) {
+	if s.metaSegments == nil {
+		s.metaSegments = make(map[nodeKey]metaSegments)
+	}
+	m := s.metaSegments[key]
+	m.relocate = true
+	m.relocateSeg = segID
+	m.relocateAwaitsBootstrap = changedBootstrap
+	m.relocateAwaitsSnapshot = changedSnapshot
+	m.relocateMissingBootstrap = missingBootstrap
+	m.relocateMissingSnapshot = missingSnapshot
+	s.metaSegments[key] = m
+}
+
+// releaseRelocatePin drops the relocation pin once a later bootstrap record
+// and, if it is awaited, a later snapshot record have replaced what the
+// relocation record changed. A record of one kind never resolves the other:
+// a half replay marked missing stays marked, and pinned, until a record of
+// its own kind clears it (setBootstrapSegment, setSnapshotSegment).
+func (m *metaSegments) releaseRelocatePin() {
+	if m.relocate && !m.relocateAwaitsBootstrap && !m.relocateAwaitsSnapshot &&
+		!m.relocateMissingBootstrap && !m.relocateMissingSnapshot {
+		m.relocate = false
+		m.relocateSeg = 0
+	}
 }
 
 // setCompactSegment records segID as the segment holding the latest durable
@@ -5848,11 +5991,19 @@ func (s *walShard) clearMetaSegmentPins(segID uint64) {
 			m.compact = 0
 			m.hasCompact = false
 		}
+		if m.relocate && m.relocateSeg == segID {
+			m.relocate = false
+			m.relocateSeg = 0
+			m.relocateAwaitsBootstrap = false
+			m.relocateAwaitsSnapshot = false
+			m.relocateMissingBootstrap = false
+			m.relocateMissingSnapshot = false
+		}
 		if m.hasHold && m.hold == segID {
 			m.hold = 0
 			m.hasHold = false
 		}
-		if !m.hasState && !m.hasSnapshot && !m.hasBootstrap && !m.hasCompact && !m.hasHold {
+		if !m.hasState && !m.hasSnapshot && !m.hasBootstrap && !m.hasCompact && !m.relocate && !m.hasHold {
 			delete(s.metaSegments, key)
 		} else {
 			s.metaSegments[key] = m
@@ -5890,6 +6041,9 @@ func (s *walShard) addMetaSegmentsToLive(liveSegments map[uint64]bool) {
 		}
 		if m.hasCompact {
 			liveSegments[m.compact] = true
+		}
+		if m.relocate {
+			liveSegments[m.relocateSeg] = true
 		}
 		if m.hasHold {
 			liveSegments[m.hold] = true

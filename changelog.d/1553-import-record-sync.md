@@ -19,3 +19,5 @@
   `RemoveEntriesTo`, `SaveLogHold`) whose own fdatasync fails now returns an
   error that matches `ErrDBPoisoned` as well as the cause, as `SaveState`
   already did (#1553).
+  A custom `logdb.LogDB` must report such an error in the shape that
+  `SaveSnapshot`'s contract now states.

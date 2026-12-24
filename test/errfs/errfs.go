@@ -67,6 +67,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 
@@ -267,6 +269,11 @@ type ErrorFS struct {
 
 	// fires counts the injections that have fired since the last Reset.
 	fires atomic.Int64
+
+	// crash models a power loss over every file this ErrorFS has written
+	// (TrackCrash, Crash), independently of the per-handle loss journal
+	// LoseUnsyncedData drives.
+	crash crashState
 }
 
 // New creates an ErrorFS that wraps delegate and injects err at the injectAt-th
@@ -411,6 +418,11 @@ func (efs *ErrorFS) tracksLoss() bool {
 // operations cannot overrun it.
 func (efs *ErrorFS) tick(op string) *fault {
 	n := efs.counter.Add(1)
+	if efs.crash.crashed.Load() {
+		// After Crash the "machine" is down: every operation fails, so
+		// nothing a Close or a background flush tries reaches the files.
+		return &fault{err: &InjectedError{Operation: op, OpCount: n, Err: ErrCrashed}, mode: modeError}
+	}
 	spec := efs.spec.Load()
 	if !spec.eligible(op, n) {
 		return nil
@@ -438,11 +450,21 @@ func (efs *ErrorFS) OpenFile(name string, flag int, perm fs.FileMode) (waldb.Fil
 	if f := efs.tick(OpOpenFile); f != nil {
 		return nil, f.err
 	}
+	defer efs.gate()()
+	created := false
+	if flag&os.O_CREATE != 0 && efs.crash.on.Load() {
+		if _, sErr := efs.delegate.Stat(name); errors.Is(sErr, fs.ErrNotExist) {
+			created = true
+		}
+	}
 	file, err := efs.delegate.OpenFile(name, flag, perm)
 	if err != nil {
 		return nil, err
 	}
-	return efs.wrap(file), nil
+	if created {
+		efs.crashCreated(name)
+	}
+	return efs.wrap(name, file), nil
 }
 
 // Open implements waldb.FS. It delegates to the underlying filesystem after
@@ -455,7 +477,7 @@ func (efs *ErrorFS) Open(name string) (waldb.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return efs.wrap(file), nil
+	return efs.wrap(name, file), nil
 }
 
 // MkdirAll implements waldb.FS. It delegates to the underlying filesystem
@@ -488,18 +510,28 @@ func (efs *ErrorFS) Stat(name string) (fs.FileInfo, error) {
 // Remove implements waldb.FS. It delegates to the underlying filesystem after
 // counting the operation.
 func (efs *ErrorFS) Remove(name string) error {
+	defer efs.gate()()
 	if f := efs.tick(OpRemove); f != nil {
 		return f.err
 	}
-	return efs.delegate.Remove(name)
+	if err := efs.delegate.Remove(name); err != nil {
+		return err
+	}
+	efs.crashRemoved(name)
+	return nil
 }
 
 // Rename implements waldb.FS.
 func (efs *ErrorFS) Rename(oldpath, newpath string) error {
+	defer efs.gate()()
 	if f := efs.tick(OpRename); f != nil {
 		return f.err
 	}
-	return efs.delegate.Rename(oldpath, newpath)
+	if err := efs.delegate.Rename(oldpath, newpath); err != nil {
+		return err
+	}
+	efs.crashRenamed(oldpath, newpath)
+	return nil
 }
 
 // wrap returns a waldb.File carrying exactly the optional capabilities the
@@ -511,8 +543,8 @@ func (efs *ErrorFS) Rename(oldpath, newpath string) error {
 // path its real filesystem does not have, and a wrapper that answers none of
 // them silently degrades a directory fsync to fdatasync — the one thing
 // FileMetadataSyncer exists to prevent.
-func (efs *ErrorFS) wrap(file waldb.File) waldb.File {
-	ef := &ErrorFile{delegate: file, efs: efs}
+func (efs *ErrorFS) wrap(name string, file waldb.File) waldb.File {
+	ef := &ErrorFile{delegate: file, efs: efs, name: filepath.Clean(name)}
 	_, preAlloc := file.(waldb.FilePreAllocator)
 	_, metaSync := file.(waldb.FileMetadataSyncer)
 	switch {
@@ -548,6 +580,9 @@ type undoRecord struct {
 type ErrorFile struct {
 	delegate waldb.File
 	efs      *ErrorFS
+	// name is the path the file was opened by: the key of its unsynced
+	// writes in the crash model (crashState.files).
+	name string
 
 	// mu guards the undo journal, which is written by the write path and read
 	// by the sync path.
@@ -565,9 +600,11 @@ type ErrorFile struct {
 
 // Write implements waldb.File.
 func (ef *ErrorFile) Write(p []byte) (int, error) {
+	defer ef.efs.gate()()
 	f := ef.efs.tick(OpWrite)
 	if f == nil {
 		ef.recordUndoAtCursor(len(p))
+		ef.crashRecordAtCursor(len(p))
 		return ef.delegate.Write(p)
 	}
 	if f.mode != modeShortWrite {
@@ -575,6 +612,7 @@ func (ef *ErrorFile) Write(p []byte) (int, error) {
 	}
 	n := clampShort(f.shortN, len(p))
 	ef.recordUndoAtCursor(n)
+	ef.crashRecordAtCursor(n)
 	written, err := ef.delegate.Write(p[:n])
 	if err != nil {
 		return written, err
@@ -584,9 +622,11 @@ func (ef *ErrorFile) Write(p []byte) (int, error) {
 
 // WriteAt implements waldb.File.
 func (ef *ErrorFile) WriteAt(p []byte, off int64) (int, error) {
+	defer ef.efs.gate()()
 	f := ef.efs.tick(OpWriteAt)
 	if f == nil {
 		ef.recordUndo(off, len(p))
+		ef.crashRecord(off, len(p))
 		return ef.delegate.WriteAt(p, off)
 	}
 	if f.mode != modeShortWrite {
@@ -594,6 +634,7 @@ func (ef *ErrorFile) WriteAt(p []byte, off int64) (int, error) {
 	}
 	n := clampShort(f.shortN, len(p))
 	ef.recordUndo(off, n)
+	ef.crashRecord(off, n)
 	written, err := ef.delegate.WriteAt(p[:n], off)
 	if err != nil {
 		return written, err
@@ -628,9 +669,11 @@ func (ef *ErrorFile) Stat() (fs.FileInfo, error) {
 
 // Truncate implements waldb.File.
 func (ef *ErrorFile) Truncate(size int64) error {
+	defer ef.efs.gate()()
 	if f := ef.efs.tick(OpTruncate); f != nil {
 		return f.err
 	}
+	ef.crashRecordTruncate(size)
 	return ef.delegate.Truncate(size)
 }
 
@@ -663,12 +706,14 @@ func (ef *ErrorFile) Close() error {
 // sync runs one flush operation under the named op, applying the data-loss
 // mode when the fault fires. doSync performs the real flush.
 func (ef *ErrorFile) sync(op string, doSync func() error) error {
+	defer ef.efs.gate()()
 	f := ef.efs.tick(op)
 	if f == nil {
 		if err := doSync(); err != nil {
 			return err
 		}
 		ef.markDurable()
+		ef.efs.crashSynced(ef.name)
 		return nil
 	}
 	if f.mode != modeLoseUnsynced {
@@ -684,9 +729,11 @@ func (ef *ErrorFile) sync(op string, doSync func() error) error {
 // delegate has it. The count is taken BEFORE the delegate is consulted so the
 // operation number a sweep computes does not depend on the delegate's type.
 func (ef *ErrorFile) preAllocate(size int64) error {
+	defer ef.efs.gate()()
 	if f := ef.efs.tick(OpPreAllocate); f != nil {
 		return f.err
 	}
+	ef.crashRecord(size, 0)
 	return ef.delegate.(waldb.FilePreAllocator).PreAllocate(size)
 }
 

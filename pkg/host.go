@@ -506,6 +506,10 @@ type transportSender struct {
 	shardBarriers func(shardID uint64) Barrier
 	logger        *slog.Logger
 	snapshotWg    sync.WaitGroup // tracks in-flight snapshot sends
+	// streamsMu guards streams, the (shard, target) pairs with a snapshot
+	// transfer running. At most one runs per pair; see SendSnapshot.
+	streamsMu sync.Mutex
+	streams   map[snapshotStreamKey]struct{}
 	// fsys routes snapshot decrypt-for-send I/O; nil means the real
 	// filesystem. Test-only injection, mirroring Host.fsys.
 	fsys snapshotFS
@@ -747,7 +751,9 @@ func isSealedLogWrite(err error) bool {
 // failed fdatasync, a rollback that could not be proven durable) joins the
 // sentinel with its cause (see DB.gate). Only that bare sentinel, reached
 // through single-error wrapping alone, counts as a refusal that recorded
-// nothing; any joined or multi-cause chain keeps the directory.
+// nothing; any joined or multi-cause chain keeps the directory. A
+// caller-supplied LogDB owes its errors in the same shape: the contract of
+// logdb.LogDB's SaveSnapshot states it.
 func importRecordMayBeDurable(err error) bool {
 	if isBareStoreRefusal(err, waldb.ErrDBPoisoned) {
 		return false
@@ -965,12 +971,40 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 	//
 	// The send is registered with the shard's pause first: a paused leader
 	// sends no snapshot, and a PauseShard that lands mid-send waits for it.
+	//
+	// Only one transfer runs per shard and target replica. The leader asks
+	// again when its transfer backstop (snapshotTransferTicks) expires and
+	// the follower rejects the probe that follows, which happens while a slow
+	// transfer is still streaming; a second stream to the same replica would
+	// race the first in the receiver and double the load that made it slow.
+	// The request is refused as rejected instead, so the leader waits out its
+	// retry countdown and asks again; once the running transfer has ended,
+	// that request starts a new one with the leader's current snapshot.
+	//
+	// SendSnapshot runs on the engine's step and commit workers, so a refusal
+	// must not wait on the shard's inbox there: reporting it retries with a
+	// sleep while the inbox is full. The report is made from a goroutine
+	// snapshotWg tracks, like the transfer itself, and the caller returns at
+	// once.
+	refuse := func() {
+		s.snapshotWg.Add(1)
+		go func() {
+			defer s.snapshotWg.Done()
+			s.safeNotifySnapshotRejected(msg.ShardID, msg.From, msg.To, msg.Hint)
+		}()
+	}
+	key := snapshotStreamKey{shardID: msg.ShardID, to: msg.To}
+	if !s.beginSnapshotStream(key) {
+		refuse()
+		return
+	}
 	var node *engine.Node
 	if s.engine != nil {
 		node = s.engine.GetNode(msg.ShardID)
 	}
 	if node != nil && !node.BeginSnapshotTransfer() {
-		s.safeNotifySnapshotRejected(msg.ShardID, msg.From, msg.To, msg.Hint)
+		s.endSnapshotStream(key)
+		refuse()
 		return
 	}
 	var src *verifiedSnapshotFile
@@ -981,6 +1015,7 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 	s.snapshotWg.Add(1)
 	go func() {
 		defer s.snapshotWg.Done()
+		defer s.endSnapshotStream(key)
 		if node != nil {
 			defer node.EndSnapshotTransfer()
 		}
@@ -1039,6 +1074,34 @@ func (s *transportSender) safeNotifySnapshotRejected(shardID, from, to, transfer
 		}
 	}()
 	s.notifySnapshotStatus(shardID, from, to, transferSeq, true)
+}
+
+// snapshotStreamKey names the target of a snapshot transfer.
+type snapshotStreamKey struct {
+	shardID uint64
+	to      uint64
+}
+
+// beginSnapshotStream claims key for a new transfer. It reports false when
+// a transfer to the same shard and replica is still running.
+func (s *transportSender) beginSnapshotStream(key snapshotStreamKey) bool {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	if _, running := s.streams[key]; running {
+		return false
+	}
+	if s.streams == nil {
+		s.streams = make(map[snapshotStreamKey]struct{})
+	}
+	s.streams[key] = struct{}{}
+	return true
+}
+
+// endSnapshotStream releases a key claimed by beginSnapshotStream.
+func (s *transportSender) endSnapshotStream(key snapshotStreamKey) {
+	s.streamsMu.Lock()
+	delete(s.streams, key)
+	s.streamsMu.Unlock()
 }
 
 // Wait blocks until all in-flight snapshot sends complete. Called by
@@ -6597,6 +6660,10 @@ func (h *Host) teardownShard(ns *nodeState, shardID uint64, pendingErr error) er
 // SyncPropose proposes cmd through Raft consensus and blocks until the
 // result is available or ctx is cancelled. Handles RequestState lifecycle
 // internally.
+//
+// The host keeps cmd without copying it: the caller must not change the
+// slice's contents after the call, even once it has returned, because the
+// entry may still be held in the in-memory log or in flight to peers.
 func (h *Host) SyncPropose(ctx context.Context, shardID uint64, cmd []byte) (sm.Result, error) {
 	rs, err := h.Propose(ctx, shardID, cmd)
 	if err != nil {
@@ -6869,6 +6936,10 @@ func nopHostRelease() {}
 
 // Propose submits an asynchronous proposal through Raft. Returns a
 // RequestState that the caller must poll via Result and release via Release.
+//
+// The host keeps cmd without copying it: the caller must not change the
+// slice's contents after the call returns, because the entry may still be
+// queued, held in the in-memory log or in flight to peers.
 func (h *Host) Propose(ctx context.Context, shardID uint64, cmd []byte) (*RequestState, error) {
 	// A context that is ALREADY done must not submit work. Without this the
 	// caller's outcome is decided by a select over two ready cases — the
@@ -8573,8 +8644,8 @@ func (h *Host) transferBeforePause(ctx context.Context, ns *nodeState, engNode *
 // election timeout (and any leader lease) before they campaign. A paused
 // shard is skipped: its engine is not stepping. A shard is handed over when
 // the host's view or its Raft says this replica leads (replicaLeads), since
-// the view can lag Raft. A shard with no other voter is skipped: no other
-// voter: no transfer target can appear. ctx ends the wait early: Close
+// the view can lag Raft. A shard with no other voter is skipped: no transfer
+// target can appear. ctx ends the wait early: Close
 // bounds it by ShutdownTimeout.
 func (h *Host) transferBeforeClose(ctx context.Context) {
 	if h.engine == nil {
@@ -12000,6 +12071,9 @@ func (h *Host) rotateBarrierKey(ctx context.Context) {
 		// configured retention (clamped to the global safe floor, exactly
 		// as after a rotation) and retry once when that freed an epoch.
 		// Without retention, or with nothing purgeable, the refusal stands.
+		// The purge does not wait for a held purge lock: it is deferred, the
+		// refusal stands for this attempt, and the next rotation attempt,
+		// scheduled or by threshold, purges again before it retries.
 		if h.purgeRetainedEpochs(ctx, h.barrier.CurrentEpoch()) > 0 {
 			newEpoch, err = h.barrier.Rotate(ctx)
 		}
@@ -12033,12 +12107,43 @@ func (h *Host) rotateBarrierKey(ctx context.Context) {
 // window ending at epoch, clamped to the global safe-purge floor, and returns
 // how many epochs it dropped. It does nothing (returns 0) without retention
 // configured, when epoch is still inside the window, or when the floor is
-// unknown.
+// unknown. It returns 0 too when another purge holds the engine's purge lock:
+// the purge is then deferred to the next rotation.
 func (h *Host) purgeRetainedEpochs(ctx context.Context, epoch uint64) int {
 	if h.cfg.MaxRetainedEpochs == 0 || epoch <= h.cfg.MaxRetainedEpochs {
 		return 0
 	}
 	purgeThreshold := epoch - h.cfg.MaxRetainedEpochs
+
+	// Hold the engine's purge lock from the floor scan to the key purge, as
+	// the snapshot worker's purge does: RelocateReplica holds it while it
+	// moves a stopped replica, and a floor computed across the move can miss
+	// that replica's snapshot and retire the key it needs.
+	// The rotation does not wait for the lock (plan 1706, R3): another
+	// shard's purge whose barrier provider blocks may hold it, and a wait
+	// would stop scheduled and threshold rotations with it. A held lock
+	// defers the purge to the next rotation, whose window covers this one;
+	// skipping keeps every key, so nothing is purged below the floor. A free
+	// lock is taken: HoldSnapshotPurge takes a free lock whatever its context
+	// says, so an ended context makes it a try that never waits.
+	tryCtx, endTry := context.WithCancel(context.Background())
+	endTry()
+	release, holdErr := h.engine.HoldSnapshotPurge(tryCtx)
+	if holdErr != nil {
+		if ctx.Err() != nil {
+			h.logger.Debug("epoch purge after rotation abandoned: host is closing",
+				"purge_threshold", purgeThreshold,
+				"error", ctx.Err(),
+			)
+			return 0
+		}
+		h.logger.Info("epoch purge after rotation deferred: another epoch purge holds the purge lock; the next rotation purges",
+			"epoch", epoch,
+			"purge_threshold", purgeThreshold,
+		)
+		return 0
+	}
+	defer release()
 
 	// Clamp the retention-based threshold to the GLOBAL safe-purge
 	// floor: the minimum epoch still needed by ANY shard's retained

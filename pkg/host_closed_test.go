@@ -94,6 +94,7 @@ var hostClosedContract = map[string]closedKind{
 	"RegisterSession":                    closedErr,
 	"ReloadMTLS":                         closedErr,
 	"RemoveData":                         closedErr,
+	"RelocateReplica":                    closedErr,
 	"RequestAddNode":                     closedErr,
 	"RequestAddNodeWithIdentity":         closedErr,
 	"RequestAddObserver":                 closedErr,
