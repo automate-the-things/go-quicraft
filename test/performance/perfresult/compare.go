@@ -43,9 +43,9 @@ type ScenarioComparison struct {
 	Scenario string
 	// Results maps system name to its ScenarioResult (nil if not available).
 	Results map[string]*ScenarioResult
-	// ThroughputWinner is the system name with highest ops/sec.
+	// ThroughputWinner is the system name with highest ops/sec, empty on a tie.
 	ThroughputWinner string
-	// LatencyWinner is the system name with lowest P99 latency.
+	// LatencyWinner is the system name with lowest P99 latency, empty on a tie.
 	LatencyWinner string
 	// ThroughputSpeedups maps system name to speedup ratio vs the slowest.
 	ThroughputSpeedups map[string]float64
@@ -133,30 +133,30 @@ func (ct *ComparisonTable) orderedSystems() []string {
 	return result
 }
 
-// findWinner returns the system name that wins for the given metric comparator.
+// findWinner returns the system name that wins for the given metric comparator,
+// or "" when no system has a value or the best value is shared.
 func findWinner(results map[string]*ScenarioResult, mc metricComparator) string {
 	var winner string
 	var winnerVal float64
-	first := true
+	first, tied := true, false
 
 	for sys, r := range results {
 		val := mc.extract(r)
 		if val == 0 {
 			continue
 		}
-		if first {
-			winner = sys
-			winnerVal = val
-			first = false
-			continue
+		switch {
+		case first,
+			mc.higherWins && val > winnerVal,
+			!mc.higherWins && val < winnerVal:
+			winner, winnerVal = sys, val
+			first, tied = false, false
+		case val == winnerVal:
+			tied = true
 		}
-		if mc.higherWins && val > winnerVal {
-			winner = sys
-			winnerVal = val
-		} else if !mc.higherWins && val < winnerVal {
-			winner = sys
-			winnerVal = val
-		}
+	}
+	if tied {
+		return ""
 	}
 	return winner
 }
