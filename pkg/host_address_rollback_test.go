@@ -5,6 +5,7 @@ package quicraft
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -166,9 +167,11 @@ func TestRequestConfigChange_PreRegister_StopShardLeavesNoAddress(t *testing.T) 
 	case <-time.After(wait):
 		t.Fatalf("the promotion did not return within %v of StopShard", wait)
 	}
-	if res.err == nil {
-		res.rs.Release()
-		t.Fatal("the promotion on a stopped shard succeeded, want an error")
+	if !errors.Is(res.err, ErrShardNotFound) {
+		if res.err == nil {
+			res.rs.Release()
+		}
+		t.Fatalf("the promotion on a stopped shard = %v, want ErrShardNotFound", res.err)
 	}
 	if got, err := h.registry.Resolve(1, replica); err == nil {
 		t.Fatalf("Resolve(1, %d) = %q after the stopped shard's rollback, want no address", replica, got)
