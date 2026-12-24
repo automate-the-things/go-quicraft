@@ -1957,9 +1957,12 @@ type nodeState struct {
 	// mismatch" in that window.
 	peer *raft.Peer
 
-	// openStopper is closed to cancel an in-progress DiskStateMachine.Open()
-	// call during Host.Close() or StopShard(). For in-memory state machines
-	// it is closed immediately after the no-op Open returns.
+	// openStopper is the channel StartShard gave the state machine's Open and
+	// the start-up snapshot restore. Teardown (StopShard, Host.Close) closes
+	// it, which then reaches only a state machine that kept the channel: the
+	// nodeState is built after Open and the restore return, so StopShard
+	// cannot cancel them. A start still in either is stopped by Host.Close
+	// through the start's openStop (Host.stopStarts).
 	openStopper chan struct{}
 
 	// openStopOnce ensures openStopper is closed at most once.
@@ -3819,6 +3822,14 @@ type Host struct {
 	// and not yet published to the registry. See admitMemberAddresses.
 	peerAdmitMu    sync.Mutex
 	admittingPeers map[string]int
+
+	// startStopMu guards startStoppers: the open stoppers of the StartShard
+	// calls still in DiskStateMachine.Open or in the start-up snapshot
+	// restore, before their nodeState is built. Close stops them all (see
+	// stopStarts); a start registers under the same lock and refuses once
+	// h.closed is set, so no start registered after Close's pass is missed.
+	startStopMu   sync.Mutex
+	startStoppers map[*openStop]struct{}
 	// barrierFallbackWarned records the shards already warned about falling
 	// back from an unresolved per-shard barrier to the host-wide one, so the
 	// warning fires once per shard instead of once per snapshot operation.
@@ -5127,6 +5138,58 @@ func (h *Host) peerAddressCoveredLocked(addr string) error {
 	return h.transport.VerifyPeerAddressExclusivity(h.cfg.RaftAddress, []string{addr})
 }
 
+// openStop is the stopper a StartShard gives the state machine's Open and the
+// start-up snapshot restore. Host.Close stops it while the start is still in
+// either, before the start's nodeState exists; the channel is closed once.
+type openStop struct {
+	ch   chan struct{}
+	once sync.Once
+	// stopped is set under Host.startStopMu when Close stopped it.
+	stopped bool
+}
+
+func (o *openStop) stop() { o.once.Do(func() { close(o.ch) }) }
+
+// registerStartStopper returns a new stopper that Host.Close stops, or
+// ErrClosed once Close has begun. Registration and Close's pass share
+// startStopMu, so a start either registers before the pass (and is stopped by
+// it) or sees h.closed here.
+func (h *Host) registerStartStopper() (*openStop, error) {
+	o := &openStop{ch: make(chan struct{})}
+	h.startStopMu.Lock()
+	defer h.startStopMu.Unlock()
+	if h.closed.Load() {
+		return nil, ErrClosed
+	}
+	if h.startStoppers == nil {
+		h.startStoppers = make(map[*openStop]struct{})
+	}
+	h.startStoppers[o] = struct{}{}
+	return o, nil
+}
+
+// releaseStartStopper removes o from the stoppers Close stops and reports
+// whether Close had already stopped it. After it returns, Close no longer
+// touches o, so the caller owns the channel's close from then on. Releasing
+// twice is harmless.
+func (h *Host) releaseStartStopper(o *openStop) (stopped bool) {
+	h.startStopMu.Lock()
+	defer h.startStopMu.Unlock()
+	delete(h.startStoppers, o)
+	return o.stopped
+}
+
+// stopStarts stops every start still in Open or the start-up restore. It
+// does not wait for them: each returns through its own error path.
+func (h *Host) stopStarts() {
+	h.startStopMu.Lock()
+	defer h.startStopMu.Unlock()
+	for o := range h.startStoppers {
+		o.stopped = true
+		o.stop()
+	}
+}
+
 // StartShard starts a Raft shard on this host. members maps replicaID to
 // address for initial cluster members. join indicates whether this node
 // is joining an existing cluster. create is the state machine factory.
@@ -5869,28 +5932,17 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 		return &HostInitError{Field: "state_machine", Err: err}
 	}
 
-	// Create the openStopper channel that can cancel a long-running
-	// DiskStateMachine.Open() during Host.Close() or StopShard().
-	openStopper := make(chan struct{})
-
-	// Open the state machine. For on-disk SMs, this initializes persistent
-	// storage and returns the last applied index for crash recovery.
-	// For in-memory SMs, this is a no-op (returns 0).
-	lastApplied, err := stateMachine.Open(openStopper)
-	if err != nil {
-		return &HostInitError{Field: "state_machine_open", Err: err}
-	}
-
-	// Open acquires persistent resources (e.g. a Pebble file lock for an on-disk
-	// SM). Close them on EVERY failure path until the node is successfully
-	// published into the engine, so a failed StartShard does not leak the open
-	// store and brick subsequent retries on the same DataDir with "lock held by
-	// current process". Once published (smPublished=true, set after LoadNode),
-	// the node's lifecycle — including rsm.Close — is owned by StopShard/Close.
-	// The error path between nodeState publication and LoadNode (a failed
-	// SaveBootstrap) claims ns.stopped first: it rolls back and keeps this
-	// close only when it wins the claim, and sets smPublished when a
-	// concurrent StopShard/Close won it, so this never double-closes.
+	// The state machine exists from here: close it on EVERY failure path until
+	// the node is successfully published into the engine, including a failed
+	// Open. The factory and Open acquire persistent resources (e.g. a Pebble
+	// file lock for an on-disk SM), and leaking them bricks subsequent retries
+	// on the same DataDir with "lock held by current process". Once published
+	// (smPublished=true, set after LoadNode), the node's lifecycle — including
+	// rsm.Close — is owned by StopShard/Close. The error path between
+	// nodeState publication and LoadNode (a failed SaveBootstrap) claims
+	// ns.stopped first: it rolls back and keeps this close only when it wins
+	// the claim, and sets smPublished when a concurrent StopShard/Close won
+	// it, so this never double-closes.
 	smPublished := false
 	defer func() {
 		if !smPublished {
@@ -5900,6 +5952,26 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 			}
 		}
 	}()
+
+	// The stopper Open and the start-up restore below are given. Host.Close
+	// stops it while this start is still in either (stopStarts); StopShard
+	// cannot, as the shard is not loaded until both return. Close does not
+	// wait for this start: a stopped Open or restore returns an error and
+	// this start rolls back.
+	startStop, err := h.registerStartStopper()
+	if err != nil {
+		return err
+	}
+	defer h.releaseStartStopper(startStop)
+	openStopper := startStop.ch
+
+	// Open the state machine. For on-disk SMs, this initializes persistent
+	// storage and returns the last applied index for crash recovery.
+	// For in-memory SMs, this is a no-op (returns 0).
+	lastApplied, err := stateMachine.Open(openStopper)
+	if err != nil {
+		return &HostInitError{Field: "state_machine_open", Err: err}
+	}
 
 	// recoveredIndex is the highest log index whose effects are durably
 	// reflected in the state machine after Open()/recovery. It is used to
@@ -6080,9 +6152,8 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 				}
 				return &HostInitError{Field: "snapshot_compression", Err: readerErr}
 			}
-			stopper := make(chan struct{})
 			recoverErr := stateMachine.RecoverFromSnapshot(
-				context.Background(), recoverReader, stopper,
+				context.Background(), recoverReader, openStopper,
 			)
 			if closeErr := f.Close(); closeErr != nil {
 				return &HostInitError{Field: "snapshot_close", Err: closeErr}
@@ -6179,6 +6250,13 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 		openStopper:      openStopper,
 		pendingReads:     make(map[uint64]*pendingRead),
 		pendingSnapshots: make(map[uint64]*RequestState),
+	}
+	// Hand the stopper to the nodeState before anyone can see it: from here
+	// teardown closes it through openStopOnce, and Close's pass no longer
+	// does. A stopper Close already closed is marked closed in the Once so
+	// teardown does not close it a second time.
+	if h.releaseStartStopper(startStop) {
+		ns.openStopOnce.Do(func() {})
 	}
 	ns.health.Store(uint32(ShardHealthy))
 	// A starting shard knows no leader yet: its election window opens now.
@@ -6432,6 +6510,35 @@ func (h *Host) registerStartedShard(ns *nodeState, shardID uint64, members map[u
 	return true
 }
 
+// restoreRestartedAddress puts back the address of replicaID in shardID's
+// running incarnation after the rollback of a config change on the stopped
+// incarnation old removed it. It registers nothing when the shard is not
+// running, when the running node state is old itself, when that state is
+// stopped, or when its membership does not name replicaID. The address is
+// written with RegisterIfAbsent, so a mapping a later change wrote wins.
+func (h *Host) restoreRestartedAddress(old *nodeState, shardID, replicaID uint64) {
+	v, ok := h.nodes.Load(shardID)
+	if !ok {
+		return
+	}
+	cur, ok := v.(*nodeState)
+	if !ok || cur == old {
+		return
+	}
+	cur.lifecycleMu.Lock()
+	defer cur.lifecycleMu.Unlock()
+	if cur.stopped.Load() {
+		return
+	}
+	cur.nodesMu.RLock()
+	addr, named := cur.nodes[replicaID]
+	cur.nodesMu.RUnlock()
+	if !named || addr == "" {
+		return
+	}
+	h.registry.RegisterIfAbsent(shardID, replicaID, addr)
+}
+
 // testHookStartShardBeforeRegister, when non-nil, is called by StartShard
 // after its Close/StopShard TOCTOU check and immediately before it registers
 // the shard's metrics and member addresses. Tests only.
@@ -6616,8 +6723,9 @@ func (h *Host) stopNode(ns *nodeState, shardID uint64) error {
 func (h *Host) teardownShard(ns *nodeState, shardID uint64, pendingErr error) error {
 	ns.health.Store(uint32(ShardUnloaded))
 
-	// Signal cancellation to any in-progress DiskStateMachine.Open()
-	// or other operations blocking on the open stopper channel.
+	// Close the stopper the state machine's Open was given, for a state
+	// machine that kept it. Open itself has returned: the shard is loaded only
+	// after it (an Open still running is stopped by Host.Close, stopStarts).
 	ns.openStopOnce.Do(func() { close(ns.openStopper) })
 
 	// Unload the engine node FIRST. This stops the node's participation
@@ -11517,6 +11625,10 @@ func (h *Host) Close() error {
 			el.OnNodeHostShuttingDown()
 		}
 	}
+	// Stop the starts still in a state machine's Open or start-up restore,
+	// whose shards are not loaded yet, so the range below cannot reach them.
+	// Close does not wait for them; each sees h.closed and rolls back.
+	h.stopStarts()
 
 	// sync.Once.Do does not return until f has completed, for EVERY caller —
 	// that is what makes the join below correct for the losers of the CAS as
@@ -11631,7 +11743,8 @@ func (h *Host) Close() error {
 				return true // claimed by a concurrent StopShard; it owns teardown
 			}
 			ns.health.Store(uint32(ShardUnloaded))
-			// Signal cancellation to any in-progress DiskStateMachine.Open().
+			// Close the stopper the state machine's Open was given (an Open
+			// still running was stopped by stopStarts above).
 			ns.openStopOnce.Do(func() { close(ns.openStopper) })
 			h.failPendingRequests(ns, ErrClosed)
 			stoppedNodes = append(stoppedNodes, ns)
@@ -12942,6 +13055,16 @@ func WithBoundConfigChangeIndex() ConfigChangeOption {
 // window. Always nil in production.
 var testHookBeforeConfigChangeDeliver func(cc proto.ConfigChange)
 
+// testHookBeforePreRegisterRollback, when non-nil, runs in a config change's
+// failure hook after the entry was claimed and before the speculative address
+// registration is rolled back. Tests only.
+var testHookBeforePreRegisterRollback func(cc proto.ConfigChange)
+
+// testHookBeforePreRegister, when non-nil, runs in a config change after the
+// node and engine lookups and before the speculative address registration.
+// Tests only.
+var testHookBeforePreRegister func(cc proto.ConfigChange)
+
 // boundConfigChange reports whether opts carry WithBoundConfigChangeIndex.
 func boundConfigChange(opts []ConfigChangeOption) bool {
 	var o configChangeOptions
@@ -13786,6 +13909,9 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 	var priorAddr string
 	var hadPrior bool
 	if preRegistered {
+		if hook := testHookBeforePreRegister; hook != nil {
+			hook(cc)
+		}
 		if addr, resolveErr := h.registry.Resolve(shardID, cc.ReplicaID); resolveErr == nil && addr != "" {
 			priorAddr, hadPrior = addr, true
 		}
@@ -13806,8 +13932,48 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 	// apply could register the committed member between the Resolve and the
 	// Remove, and the unconditional Remove would then delete that committed member's
 	// mapping, silently black-holing the leader's Replicate traffic to it.
+	//
+	// Nor does it act once this change has APPLIED: the apply path records the
+	// member in ns.nodes under nodesMu before it publishes the address, so a
+	// rollback that runs after the apply (a claim that lost the race with the
+	// commit, as a deadline sweep can) finds the replica at this address there
+	// and leaves the registry alone. The check holds nodesMu across the
+	// compare-and-remove, so the apply cannot record the member between the
+	// two; registry operations call no user code.
+	//
+	// Once the shard is stopped no address of it is kept: a StopShard that
+	// ran to its end between the node lookup above and the pre-registration
+	// removed the shard's addresses before this call wrote its own, so the
+	// rollback removes it whatever ns.nodes still holds. The teardown sets
+	// ns.stopped before its removal loop, so a rollback that sees it clear
+	// runs before that loop, which then removes the address itself.
+	//
+	// The registry key is only (shardID, replicaID), not the incarnation: a
+	// StartShard that ran to its end after that StopShard registered the
+	// restarted shard's committed members, and the removal may have deleted
+	// one of them. So after the removal the rollback loads the shard's
+	// current node state and, if it is a later incarnation that is not
+	// stopped and whose membership names the replica, puts that address back
+	// with RegisterIfAbsent. It does so under that state's lifecycleMu and
+	// re-checks stopped there, as registerStartedShard does, so a teardown of
+	// the restarted shard either runs its removal loop after this, or is seen
+	// and nothing is registered. No caller of the failure hook holds a lock of
+	// any node state.
 	rollbackPreRegister := func() {
 		if !preRegistered {
+			return
+		}
+		if hook := testHookBeforePreRegisterRollback; hook != nil {
+			hook(cc)
+		}
+		if ns.stopped.Load() {
+			h.registry.CompareAndRemove(shardID, cc.ReplicaID, cc.Address)
+			h.restoreRestartedAddress(ns, shardID, cc.ReplicaID)
+			return
+		}
+		ns.nodesMu.RLock()
+		defer ns.nodesMu.RUnlock()
+		if addr, ok := ns.nodes[cc.ReplicaID]; ok && addr == cc.Address {
 			return
 		}
 		if hadPrior {
