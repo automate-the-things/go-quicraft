@@ -473,10 +473,17 @@ func TestNextWire_DowngradeBeforeTheSwitch(t *testing.T) {
 	c.leadOn(0)
 	write("upgraded-3")
 	// Replica 2 advertises the previous version, so an upgraded leader that
-	// saw every other advertisement must not propose the switch. A window in
-	// which leadership left replicas 1 and 3 proves nothing and is repeated.
+	// saw every other advertisement must not propose the switch. Only replica
+	// 1's records of the others are checked, so a window counts only when
+	// replica 1 led for all of it; any other window is repeated.
 	step := "replica 2 went back and replicas 1 and 3 run the next build"
-	c.upgradedWindows(step, 0, func(l int) bool { return l == 0 || l == 2 }, func(int) {
+	c.upgradedWindows(step, 0, func(l int) bool { return l == 0 }, func(w int) {
+		for replica, want := range map[uint64]uint64{2: proto.WireVersion, 3: next} {
+			if v, ok := c.peerWire(0, replica); !ok || v != want {
+				t.Fatalf("%s, window %d: replica 1 records replica %d at %d (recorded %v), want %d",
+					step, w+1, replica, v, ok, want)
+			}
+		}
 		c.requirePrevious(step)
 	})
 
