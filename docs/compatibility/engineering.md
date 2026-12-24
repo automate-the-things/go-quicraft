@@ -358,7 +358,9 @@ offset moves it. It is recorded in `pkg/proto/testdata/wire_layout.golden`
 with a `derivation` line; regenerate it with
 `go test ./pkg/proto/ -run TestWireLayoutGolden -update`.
 The accepted message, entry and config-change types, as `MarshalTo` and
-`UnmarshalFrom` report them, are recorded apart in
+`UnmarshalFrom` report them for every value from 0 to 1023 and each of those
+with one higher bit set (a value accepted only with two or more bits above
+bit 9 set is not seen), are recorded apart in
 `pkg/proto/testdata/wire_types.golden` (regenerate with
 `go test ./pkg/proto/ -run TestWireTypesGolden -update`), each accepted value
 with the name of its constant in `pkg/proto`, so two types that swap values

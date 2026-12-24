@@ -2,7 +2,8 @@
 
 - The release wire gate checks the accepted wire types (#1465).
   `pkg/proto/testdata/wire_types.golden` records the message, entry and
-  config-change types the encoder and decoder accept, each value with the name
+  config-change types the encoder and decoder accept, probed from 0 to 1023
+  and each of those with one higher bit set, each value with the name
   of its constant, and `scripts/check-wire-version.sh` fails a release whose
   set or names changed since the last release, a removed type and two types
   that swapped values included (against v1.0.0-rc.1 and rc.2, which predate the
