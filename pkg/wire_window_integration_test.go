@@ -16,6 +16,8 @@ package quicraft
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"strconv"
 	"strings"
@@ -63,16 +65,31 @@ type wwCluster struct {
 // shard on every one of them.
 func newWireWindowPair(t *testing.T, wires ...transport.WireWindow) *wwCluster {
 	t.Helper()
+	opts := make([][]HostOption, 0, len(wires))
+	for _, w := range wires {
+		o := []HostOption{WithoutEncryption()}
+		if w != (transport.WireWindow{}) {
+			o = append(o, withWireWindow(w))
+		}
+		opts = append(opts, o)
+	}
+	return newWireWindowHosts(t, opts...)
+}
+
+// newWireWindowHosts starts one host per option list, each on its own
+// directories, address and leaf, and starts the shard on every one of them.
+func newWireWindowHosts(t *testing.T, hostOpts ...[]HostOption) *wwCluster {
+	t.Helper()
 	ca := testpki.NewCA(t)
-	leaves := ca.Leaves(t, len(wires))
+	leaves := ca.Leaves(t, len(hostOpts))
 	c := &wwCluster{t: t}
 	t.Cleanup(func() {
 		for _, n := range c.nodes {
 			n.host.Close()
 		}
 	})
-	ids := make(map[uint64]string, len(wires))
-	for i, w := range wires {
+	ids := make(map[uint64]string, len(hostOpts))
+	for i, opts := range hostOpts {
 		cfg := config.HostConfig{
 			WALDir:          t.TempDir(),
 			NodeHostDir:     t.TempDir(),
@@ -82,10 +99,6 @@ func newWireWindowPair(t *testing.T, wires ...transport.WireWindow) *wwCluster {
 			DeploymentID:    1,
 			NoSyncWAL:       true,
 			TransportConfig: config.TransportConfig{MTLSConfig: leaves[i]},
-		}
-		opts := []HostOption{WithoutEncryption()}
-		if w != (transport.WireWindow{}) {
-			opts = append(opts, withWireWindow(w))
 		}
 		h, err := NewHost(cfg, opts...)
 		if err != nil {
@@ -145,6 +158,64 @@ func TestWireWindow_SameWindowElectsAndReplicates(t *testing.T) {
 		info, err := n.host.ShardInfo(wwShard)
 		if err != nil || info.LeaderID == 0 {
 			t.Fatalf("host %d knows no leader after replicating (info %+v, err %v)", i+1, info, err)
+		}
+	}
+}
+
+// TestWireWindow_MixedWindowsWithPeerVerifier starts three hosts with the
+// peer-verification hook, one on this build's window and two on the next
+// build's. Each sends its proof frame at its window's previous frame version,
+// which both windows read, so no host refuses another: a leader is elected and
+// a write is applied on all three. Were the proof sent at the current version,
+// the host on this build's window would refuse the other two, which still
+// commit between them, and that host would never apply the write.
+func TestWireWindow_MixedWindowsWithPeerVerifier(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifiers := make([]*clusterKeyVerifier, 3)
+	opts := make([][]HostOption, 3)
+	for i := range verifiers {
+		verifiers[i] = &clusterKeyVerifier{key: key}
+		opts[i] = []HostOption{WithoutEncryption(), WithPeerVerifier(verifiers[i])}
+		if i > 0 {
+			opts[i] = append(opts[i], WithNextWireWindow())
+		}
+	}
+	c := newWireWindowHosts(t, opts...)
+	if got := c.nodes[1].host.WireWindow(); got.Current != proto.WireVersion+1 {
+		t.Fatalf("host 2 WireWindow() = %+v, want the next build's", got)
+	}
+	c.propose("mixed-window-proof")
+
+	var want uint64
+	for _, n := range c.nodes {
+		if info, err := n.host.ShardInfo(wwShard); err == nil && info.LastApplied > want {
+			want = info.LastApplied
+		}
+	}
+	for i, n := range c.nodes {
+		var got uint64
+		if !waitUntil(10*time.Second, func() bool {
+			info, err := n.host.ShardInfo(wwShard)
+			if err != nil {
+				return false
+			}
+			got = info.LastApplied
+			return got >= want
+		}) {
+			t.Fatalf("host %d applied index %d, want at least %d", i+1, got, want)
+		}
+	}
+	for i, n := range c.nodes {
+		v := verifiers[i]
+		if v.proves.Load() == 0 || v.verifies.Load() == 0 {
+			t.Fatalf("host %d hook: %d proofs made, %d verified; want both > 0",
+				i+1, v.proves.Load(), v.verifies.Load())
+		}
+		if r := n.host.transport.PeerRefusals(); r != 0 {
+			t.Fatalf("host %d refused %d peers, want 0", i+1, r)
 		}
 	}
 }

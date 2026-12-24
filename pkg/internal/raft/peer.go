@@ -808,8 +808,8 @@ func (p *Peer) DrainMessages() []proto.Message {
 }
 
 // DrainFreeOrderMessages extracts only free-order messages (Replicate,
-// Ping, Heartbeat, Quiesce, RequestPreVote, RequestPreVoteResp and a
-// rejected ReadIndexResp) from the outbound buffer, leaving ordered
+// Ping, Heartbeat, Quiesce, RequestPreVote, RequestPreVoteResp, a
+// rejected ReadIndexResp and a leader's log-memory refusal) from the outbound buffer, leaving ordered
 // messages (VoteResp, HeartbeatResp, ReplicateResp, etc.) in place for
 // the next GetUpdate cycle. This is critical during commitPending: the
 // step worker must send heartbeats for leader liveness, but ordered
@@ -820,7 +820,7 @@ func (p *Peer) DrainMessages() []proto.Message {
 //
 // A HeartbeatResp is drained too when heartbeatRespFreeOrder holds: the
 // step that produced it changed nothing the reply depends on, so it need
-// not wait out an fsync it has no part in. See proto.IsFreeOrder.
+// not wait out an fsync it has no part in. See IsFreeOrder.
 //
 // A Replicate stays too while termDurable is false: a leader sends no entry of
 // a term that is not yet on stable storage.
@@ -841,7 +841,7 @@ func (p *Peer) termDurable() bool {
 }
 
 // FreeOrder reports whether m, a message of an Update this peer has just
-// handed out, may leave before that Update's SaveState: proto.IsFreeOrder,
+// handed out, may leave before that Update's SaveState: IsFreeOrder,
 // except that a Replicate is ordered while termDurable is false. Once the term
 // is durable a Replicate is free-order again, so pipelining is unchanged.
 //
@@ -2017,7 +2017,7 @@ func (p *Peer) GetPiggybackUpdate(lastApplied uint64) (proto.Update, error) {
 	// withheld, never dropped: len(r.msgs) > 0 keeps HasUpdate true, and the
 	// next GetUpdate cycle — which DOES carry EntriesToSave through SaveState —
 	// releases them after the fsync. This reuses the existing free-order split
-	// (proto.IsFreeOrder) rather than inventing a second rule; the
+	// (IsFreeOrder) rather than inventing a second rule; the
 	// step worker applies exactly the same predicate for the same reason while
 	// commitPending is set.
 	//
@@ -2121,6 +2121,7 @@ func (p *Peer) Commit(update proto.Update) error {
 	// Advance the processed marker before commitUpdate, which asserts
 	// that LastApplied <= processed. Everything from here on is
 	// infallible, so the update is guaranteed to reach the apply stage.
+	configChanged := false
 	if len(update.CommittedEntries) > 0 {
 		lastProcessed := update.CommittedEntries[len(update.CommittedEntries)-1].Index
 		p.r.log.appliedTo(lastProcessed)
@@ -2154,6 +2155,7 @@ func (p *Peer) Commit(update proto.Update) error {
 		// removal for every config change entry in the batch.
 		for i := range update.CommittedEntries {
 			if update.CommittedEntries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
+				configChanged = true
 				p.r.pendingConfigChange = false
 				// Per Raft Section 6: leader steps down once Cnew
 				// is committed if it is not part of new config.
@@ -2211,7 +2213,13 @@ func (p *Peer) Commit(update proto.Update) error {
 	// writes design (self-directed append-resp after the local append
 	// completes). The messages land in r.msgs and are drained by the
 	// commit worker's piggyback update or the next step-worker cycle.
-	if p.r.state == leader && uc.StableLogTo > 0 {
+	//
+	// Configuration edge: a committed config change can shrink the quorum
+	// (a removal) so that entries a majority of the NEW configuration
+	// already holds are committable now, even when this update saved
+	// nothing. Without re-evaluating here they would wait for the next
+	// proposal or acknowledgement.
+	if p.r.state == leader && (uc.StableLogTo > 0 || configChanged) {
 		if p.r.tryCommit() {
 			p.r.broadcastAppend()
 		}

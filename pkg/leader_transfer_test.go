@@ -37,6 +37,8 @@ const (
 	// transferWait bounds each wait on cluster state; every wait ends as
 	// soon as the state it waits for holds.
 	transferWait = 20 * time.Second
+	// raftAheadElectionRTT is the ElectionRTT of newRaftAheadOfViewCluster.
+	raftAheadElectionRTT = 100
 )
 
 // transferCluster is three in-process hosts, each running one replica of a
@@ -48,7 +50,7 @@ type transferCluster struct {
 
 func newTransferCluster(t *testing.T) *transferCluster {
 	t.Helper()
-	return newTransferClusterWith(t, nil)
+	return newTransferClusterWith(t, nil, 0)
 }
 
 // TestRequestLeaderTransfer_FailedShardReportsShardFailed: a transfer asked of
@@ -79,8 +81,10 @@ func TestRequestLeaderTransfer_FailedShardReportsShardFailed(t *testing.T) {
 }
 
 // newTransferClusterWith is newTransferCluster with hosts[i] given the event
-// listener listener(i); a nil listener func gives none.
-func newTransferClusterWith(t *testing.T, listener func(i int) *config.EventListener) *transferCluster {
+// listener listener(i); a nil listener func gives none. A non-zero
+// electionRTT replaces the shard's ElectionRTT.
+func newTransferClusterWith(t *testing.T, listener func(i int) *config.EventListener,
+	electionRTT uint64) *transferCluster {
 	t.Helper()
 	ca := testpki.NewCA(t)
 	leaves := ca.Leaves(t, 3)
@@ -118,6 +122,9 @@ func newTransferClusterWith(t *testing.T, listener func(i int) *config.EventList
 	for i, h := range c.hosts {
 		scfg := testShardConfig(transferShard, uint64(i+1))
 		scfg.MemberIdentities = ids
+		if electionRTT != 0 {
+			scfg.ElectionRTT = electionRTT
+		}
 		if err := h.StartShard(members, false, kv.NewMemoryCreateFunc(), scfg); err != nil {
 			t.Fatalf("StartShard[%d]: %v", i, err)
 		}
@@ -684,7 +691,10 @@ func (v *viewHold) free() { v.once.Do(func() { close(v.release) }) }
 func newRaftAheadOfViewCluster(t *testing.T) (*transferCluster, int) {
 	t.Helper()
 	holds := []*viewHold{newViewHold(), newViewHold(), newViewHold()}
-	c := newTransferClusterWith(t, func(i int) *config.EventListener { return holds[i].listener() })
+	// The hand-off under test is given one election timeout; at 100 RTTs,
+	// one second, a stall on a loaded machine does not run it out.
+	c := newTransferClusterWith(t, func(i int) *config.EventListener { return holds[i].listener() },
+		raftAheadElectionRTT)
 	// Registered after the cluster's own cleanup, so it runs first: Close
 	// must not wait on a held listener.
 	t.Cleanup(func() {

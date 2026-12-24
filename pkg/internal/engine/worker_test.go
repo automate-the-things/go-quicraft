@@ -179,6 +179,7 @@ func (t *testLogDB) NodeRemoved(_, _ uint64) (bool, error) { return false, nil }
 func (t *testLogDB) ListNodeInfo() ([]logdb.NodeInfo, error) { return nil, nil }
 
 func (t *testLogDB) SaveBootstrap(_ uint64, _ uint64, _ logdb.Bootstrap) error { return nil }
+func (t *testLogDB) RelocateNode(_ uint64, _ uint64, _ string, _ string) error { return nil }
 
 func (t *testLogDB) GetBootstrap(_ uint64, _ uint64) (logdb.Bootstrap, bool, error) {
 	return logdb.Bootstrap{}, false, nil

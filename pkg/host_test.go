@@ -277,6 +277,26 @@ func (m *mockLogDB) GetBootstrap(shardID, replicaID uint64) (logdb.Bootstrap, bo
 	return b, ok, nil
 }
 
+func (m *mockLogDB) RelocateNode(shardID, replicaID uint64, dataDir, snapshotPath string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := mockNodeKey{shardID, replicaID}
+	b, ok := m.bootstraps[key]
+	ss, hasSnap := m.snapshots[key]
+	if !ok && (!hasSnap || ss.Filepath == "") {
+		return logdb.ErrNoBootstrap
+	}
+	if ok {
+		b.DataDir = dataDir
+		m.bootstraps[key] = b
+	}
+	if hasSnap {
+		ss.Filepath = snapshotPath
+		m.snapshots[key] = ss
+	}
+	return nil
+}
+
 func (m *mockLogDB) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -624,6 +644,26 @@ func testHostConfig(t *testing.T) config.HostConfig {
 		AllowZeroDeploymentID: false,
 		ShutdownTimeout:       500 * time.Millisecond,
 	}
+}
+
+// testReplicaSnapshotPath names the directory a snapshot at index takes in
+// the replica's snapshot tree under nodeHostDir with no DataDir, the tree
+// every snapshot writer places one in. StartShard refuses a recorded snapshot
+// outside that tree, so a test that fabricates a record names this path.
+func testReplicaSnapshotPath(nodeHostDir string, shardID, replicaID, index uint64) string {
+	return filepath.Join(
+		engine.ReplicaSnapshotDir(shardSnapshotBaseDir(nodeHostDir, "", shardID), shardID, replicaID),
+		fmt.Sprintf("snapshot-%020d", index))
+}
+
+// testReplicaSnapshotDir creates testReplicaSnapshotPath's directory.
+func testReplicaSnapshotDir(t *testing.T, nodeHostDir string, shardID, replicaID, index uint64) string {
+	t.Helper()
+	dir := testReplicaSnapshotPath(nodeHostDir, shardID, replicaID, index)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("create snapshot directory: %v", err)
+	}
+	return dir
 }
 
 func testShardConfig(shardID, replicaID uint64) config.Config {
@@ -4486,10 +4526,16 @@ func TestOnReadyToRead_CompletesReadWhenApplied(t *testing.T) {
 	cb := &hostEngineCallback{h: h}
 	cb.OnReadyToRead(1, []proto.ReadyToRead{{Key: 100, Index: 5}})
 
-	// The RS should be completed with the read index as the Value.
-	result, err := rs.Result()
-	if err != nil {
-		t.Fatalf("expected successful result, got error: %v", err)
+	// The RS should be completed with the read index as the Value. The
+	// request has no deadline, so the wait is bounded here.
+	var result RequestResult
+	select {
+	case result = <-rs.ResultC():
+	case <-time.After(10 * time.Second):
+		t.Fatal("OnReadyToRead did not complete the read at an applied read index within 10s")
+	}
+	if result.Err != nil {
+		t.Fatalf("expected successful result, got error: %v", result.Err)
 	}
 	if result.Value != 5 {
 		t.Errorf("result.Value = %d, want 5", result.Value)
@@ -4559,11 +4605,13 @@ func TestOnReadyToRead_WaitsForApplyThenCompletes(t *testing.T) {
 	if !ok {
 		t.Fatal("pendingRead should still exist")
 	}
+	// Fatal: an unconfirmed read is never completed by OnApplied, so the
+	// wait below could only time out.
 	if !confirmed {
-		t.Error("pendingRead should be marked confirmed")
+		t.Fatal("pendingRead should be marked confirmed")
 	}
 	if readIndex != 10 {
-		t.Errorf("pendingRead.readIndex = %d, want 10", readIndex)
+		t.Fatalf("pendingRead.readIndex = %d, want 10", readIndex)
 	}
 
 	// Simulate OnApplied advancing lastApplied to 10 (entries up to index 10).
@@ -4571,10 +4619,16 @@ func TestOnReadyToRead_WaitsForApplyThenCompletes(t *testing.T) {
 	// newLastApplied >= readIndex.
 	cb.OnApplied(1, []proto.Entry{{Index: 10, Key: 999}}, []sm.Result{{Value: 10}})
 
-	// The RS should now be completed with the read index as Value.
-	result, err := rs.Result()
-	if err != nil {
-		t.Fatalf("expected successful result after OnApplied, got error: %v", err)
+	// The RS should now be completed with the read index as Value. The
+	// request has no deadline, so the wait is bounded here.
+	var result RequestResult
+	select {
+	case result = <-rs.ResultC():
+	case <-time.After(10 * time.Second):
+		t.Fatal("OnApplied did not complete the confirmed read within 10s of applying its read index")
+	}
+	if result.Err != nil {
+		t.Fatalf("expected successful result after OnApplied, got error: %v", result.Err)
 	}
 	if result.Value != 10 {
 		t.Errorf("result.Value = %d, want 10", result.Value)
@@ -6132,7 +6186,7 @@ func TestExportImportSnapshot_RecoveryRoundTrip(t *testing.T) {
 
 	// Build a source snapshot whose data file is a valid RSM payload:
 	// 4-byte LE session count (0) followed by empty SM data.
-	srcDir := t.TempDir()
+	srcDir := testReplicaSnapshotDir(t, cfg.NodeHostDir, 1, 1, 5)
 	if writeErr := os.WriteFile(filepath.Join(srcDir, "snapshot.dat"), []byte{0, 0, 0, 0}, 0o644); writeErr != nil {
 		t.Fatalf("WriteFile failed: %v", writeErr)
 	}
@@ -13754,7 +13808,7 @@ func TestStartShard_SnapshotRecovery(t *testing.T) {
 
 	// Create a temp snapshot directory with a data file containing valid
 	// session state (4 zero bytes = 0 sessions) followed by empty SM data.
-	snapDir := t.TempDir()
+	snapDir := testReplicaSnapshotDir(t, h.cfg.NodeHostDir, 1, 1, 5)
 	dataPath := filepath.Join(snapDir, "snapshot.dat")
 	// The RSM RecoverFromSnapshot reads sessions first (4-byte LE count),
 	// then delegates remaining bytes to the user SM. Zero sessions = valid.
@@ -17067,7 +17121,7 @@ func TestStartShard_MissingSnapshotFileIsFatal(t *testing.T) {
 
 	// Record a snapshot whose Filepath points to a directory with no
 	// snapshot.dat file.
-	missingDir := filepath.Join(t.TempDir(), "no-such-snapshot")
+	missingDir := testReplicaSnapshotPath(cfg.NodeHostDir, 1, 1, 42)
 	if mkErr := os.MkdirAll(missingDir, 0o750); mkErr != nil {
 		t.Fatalf("MkdirAll failed: %v", mkErr)
 	}
@@ -17164,7 +17218,7 @@ func TestStartShard_OnDiskSM_NoSnapshotRollback(t *testing.T) {
 	// A real snapshot record at an OLDER index than the SM's durable
 	// lastApplied. snapshot.dat exists so the only thing that would prevent
 	// recovery is the IsOnDisk guard, not a missing file.
-	snapDir := filepath.Join(t.TempDir(), "shard-1-snap")
+	snapDir := testReplicaSnapshotPath(cfg.NodeHostDir, 1, 1, 50)
 	if mkErr := os.MkdirAll(snapDir, 0o750); mkErr != nil {
 		t.Fatalf("MkdirAll failed: %v", mkErr)
 	}
@@ -17275,7 +17329,7 @@ func TestStartShard_OnDiskSM_SeedsAppliedMarker(t *testing.T) {
 	// Snapshot record points at a directory whose snapshot.dat is missing
 	// (compacted away). For an in-memory SM this would be fatal; for an
 	// on-disk SM that recovered via Open it must be ignored.
-	missingDir := filepath.Join(t.TempDir(), "compacted-away")
+	missingDir := testReplicaSnapshotPath(cfg.NodeHostDir, 1, 1, 25)
 	if mkErr := os.MkdirAll(missingDir, 0o750); mkErr != nil {
 		t.Fatalf("MkdirAll failed: %v", mkErr)
 	}
@@ -17400,7 +17454,7 @@ func TestStartShard_OnDiskSM_ImportBootstrap(t *testing.T) {
 	// snapshot.dat plus a LogDB snapshot record. ss.Index (the raft log index,
 	// 80) differs from ss.OnDiskIndex (the SM's internal counter, 73) to prove
 	// the markers are seeded from Index, not OnDiskIndex.
-	snapDir := filepath.Join(t.TempDir(), "shard-1-import")
+	snapDir := testReplicaSnapshotPath(cfg.NodeHostDir, 1, 1, 80)
 	if mkErr := os.MkdirAll(snapDir, 0o750); mkErr != nil {
 		t.Fatalf("MkdirAll failed: %v", mkErr)
 	}
@@ -17473,7 +17527,7 @@ func TestStartShard_OnDiskSM_ImportBootstrap_MissingDataFatal(t *testing.T) {
 	// Snapshot record points at a directory with NO snapshot.dat, while the
 	// on-disk SM is fresh (Open() == 0). This is the bootstrap path with an
 	// unrecoverable data file: it must be fatal.
-	missingDir := filepath.Join(t.TempDir(), "missing-import")
+	missingDir := testReplicaSnapshotPath(cfg.NodeHostDir, 1, 1, 40)
 	if mkErr := os.MkdirAll(missingDir, 0o750); mkErr != nil {
 		t.Fatalf("MkdirAll failed: %v", mkErr)
 	}
