@@ -927,8 +927,9 @@ func (r *raft) checkSelfRole(inConfig, listedWitness, listedObserver bool) {
 // replica as an observer. Either way a non-voter must not be leading or
 // running a campaign whose quorum counts its own vote, so it steps down.
 // The vote window already owed is kept while a promise already made still
-// runs: sizeVoteHoldDown only ever raises the record, and voteHeldDown lowers
-// it only once no promise is outstanding (lowerVoteWindowOwed).
+// runs: sizeVoteHoldDown only ever raises the record, and while a promise is
+// outstanding voteHeldDown lowers it no further than one election span
+// (lowerVoteWindowOwed).
 func (r *raft) setObserver(observer bool) {
 	if r.isObserver == observer {
 		return
@@ -5056,11 +5057,6 @@ func (r *raft) voteHeldDown() bool {
 	return true
 }
 
-// lowerVoteWindowOwed lowers the owed window to the current promise once no
-// promise is outstanding. Lowering the record is what lets a later restart
-// into a configuration that promises less stop paying for a promise nobody
-// holds any more. It reads the clock only while the record is above the
-// current promise.
 // lowerVoteWindowOwed lowers the owed window to the longest promise that may
 // still run: the current promise (voteWindow) and, while a promise this
 // incarnation made still runs (votePromised), one electionSpan, which is how
