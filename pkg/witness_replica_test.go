@@ -889,7 +889,6 @@ func TestLocalReads_RoleMismatchDuringLookupRefused(t *testing.T) {
 	}
 }
 
-
 // roleMoveSM answers every lookup with "v" and counts the lookups. onLookup,
 // when set, runs inside the lookup, before it answers.
 type roleMoveSM struct {
