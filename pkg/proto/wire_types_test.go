@@ -304,7 +304,7 @@ func TestWireTypeProbeSeesHighBits(t *testing.T) {
 		t.Fatal("wireTypeProbes has no entry probe")
 	}
 	for _, bit := range []uint{10, 32, 63} {
-		high := uint64(EntryNormal) | 1<<bit
+		high := EntryNormal | 1<<bit
 		accept := func(v uint64) error {
 			if v == EntryNormal || v == high {
 				return nil
@@ -318,7 +318,7 @@ func TestWireTypeProbeSeesHighBits(t *testing.T) {
 		}
 		got := p.accepted(t)
 		if len(got) != 2 || got[0] != EntryNormal || got[1] != high {
-			t.Errorf("bit %d: accepted = %v, want [%d %d]", bit, got, uint64(EntryNormal), high)
+			t.Errorf("bit %d: accepted = %v, want [%d %d]", bit, got, EntryNormal, high)
 		}
 	}
 }
