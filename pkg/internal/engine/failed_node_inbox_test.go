@@ -67,14 +67,20 @@ func TestNode_MarkFailedDropsConcurrentDeliveries(t *testing.T) {
 				}
 			}()
 		}
+		// halt stops the delivering goroutines; the cleanup runs it too, so a
+		// wait that times out does not leave them running.
+		halt := sync.OnceFunc(func() {
+			close(stop)
+			wg.Wait()
+		})
+		t.Cleanup(halt)
 		// markFailed must meet deliveries in flight, so wait until one has
 		// reached the inbox.
 		waitFor(t, 10*time.Second, time.Millisecond, "no delivery reached the inbox before markFailed", func() bool {
 			return node.inboxQ.Len() > 0
 		})
 		node.markFailed()
-		close(stop)
-		wg.Wait()
+		halt()
 		if n := node.inboxQ.Len(); n != 0 {
 			t.Fatalf("round %d: failed node's inbox holds %d messages, want none", round, n)
 		}
