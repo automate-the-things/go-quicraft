@@ -1860,7 +1860,6 @@ type nodeState struct {
 	// leadership loss / shard stop.
 	pendingReads map[uint64]*pendingRead
 
-
 	// pendingSnapshotsMu protects pendingSnapshots only.
 	pendingSnapshotsMu sync.Mutex
 

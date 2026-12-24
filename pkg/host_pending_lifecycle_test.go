@@ -388,7 +388,6 @@ func TestOnReadIndexBatched_BatchKeyAlreadyRemovedPromotesAlias(t *testing.T) {
 	}
 }
 
-
 // registerTestRead registers a pending read for key on ns, as the read path
 // does: one reference and one pending operation per read.
 func registerTestRead(h *Host, ns *nodeState, pool *sync.Pool, key uint64, deadline time.Time) *RequestState {
@@ -484,7 +483,6 @@ func TestOnReadIndexBatched_BatchKeyFailedByLeaderChangePromotesAlias(t *testing
 	cRS := registerTestRead(h, ns, pool, 411, time.Now().Add(time.Hour))
 	assertAliasWaitsForBatch(t, h, ns, 410, 411, cRS)
 }
-
 
 // TestOnReadIndexBatched_PromotedExpiredReadEndsAtSweep: a promoted read whose
 // deadline has passed ends at the next sweep while a later read attached to
