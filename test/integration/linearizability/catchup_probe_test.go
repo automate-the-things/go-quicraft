@@ -48,8 +48,12 @@ func TestRestartedReplicaResumesReplication(t *testing.T) {
 	const (
 		numNodes   = 5
 		numClients = 6
-		numKeys    = 16
-		shardID    = 1
+		// As in the soaks: every stop drains the stopped host's client
+		// operations and some end indeterminate, and spreading the same
+		// operations over more keys keeps each key's partition, and the
+		// checker's search over it, short.
+		numKeys = 64
+		shardID = 1
 		// The replica restarted in every cycle, unless it leads: then the next
 		// node in the ring takes its place for that cycle.
 		preferredVictim = 4
@@ -58,11 +62,14 @@ func TestRestartedReplicaResumesReplication(t *testing.T) {
 		// starts only once the leader is MORE than this past the stopped
 		// replica, so the catch-up has a real backlog to send.
 		maxLag = 50
-		// Entries the leader applies under load before the first restart and
-		// after each catch-up, so it is back at steady-state pipelining when
-		// the next cycle drops the peer mid-pipeline. A cycle that starts
-		// while the leader is still backed off from the previous one re-sends
-		// promptly, which is the case that never stalls.
+		// Before each stop the leader applies at least this many entries under
+		// load, the victim is within maxLag of it and the leader reports the
+		// victim in the replicate state, so the stop drops the peer
+		// mid-pipeline. A cycle that starts while the leader is still probing
+		// the peer after the previous one re-sends promptly, which is the case
+		// that never stalls. The entry count is a minimum settle time on top
+		// of the state check: a leader that has just entered replicate has
+		// not yet filled its window.
 		settleEntries = 4 * maxLag
 		settleBudget  = 30 * time.Second
 		// The victim stays down at least this long (the fault), and until the
@@ -196,7 +203,8 @@ func pollUntil(budget time.Duration, cond func() bool) bool {
 }
 
 // catchUpCycle runs one restart cycle and reports whether it counts, with the
-// reason. It counts only when one leader in one term held from before the
+// reason. A leader that loses its term ends the cycle at the next poll, with
+// the victim restarted if it was down. It counts only when one leader in one term held from before the
 // stop to the end of the catch-up, the leader was more than maxLag entries
 // past the stopped replica at the restart, and the replica then reached the
 // leader's applied index of the moment of restart. A replica that does not
@@ -212,39 +220,77 @@ func catchUpCycle(t *testing.T, c *testCluster, shardID uint64, p catchUpParams,
 		v, ok := viewOf(c, leaderIdx, shardID)
 		return v, ok && v.isLeader && v.term == leader.term
 	}
-
-	// Settle: the leader applies settleEntries under load before the stop.
-	settleFrom := leader.applied
-	if !pollUntil(p.settleBudget, func() bool {
-		v, ok := held()
-		return ok && v.applied >= settleFrom+p.settleEntries
-	}) {
-		return false, fmt.Sprintf("leader node[%d] term %d did not apply %d entries in %v",
-			leaderIdx, leader.term, p.settleEntries, p.settleBudget)
+	// lost reports a leader that answered and no longer leads leader.term: it
+	// cannot lead that term again, so held can never be true again and the
+	// cycle ends at once rather than at the end of its budget.
+	lost := func() bool {
+		v, ok := viewOf(c, leaderIdx, shardID)
+		return ok && (!v.isLeader || v.term != leader.term)
+	}
+	lostIn := func(stage string, since time.Time) (bool, string) {
+		return false, fmt.Sprintf("leader node[%d] lost term %d during the %s, %v in",
+			leaderIdx, leader.term, stage, time.Since(since).Round(time.Millisecond))
 	}
 
 	victim := p.preferredVictim
 	if victim == leaderIdx {
 		victim = (victim + 1) % len(c.stopped)
 	}
-	base, ok := viewOf(c, victim, shardID)
-	if !ok {
-		return false, fmt.Sprintf("node[%d] did not answer before the stop", victim)
+	victimReplica := uint64(victim + 1)
+
+	// Settle: the leader applies settleEntries under load, the victim is
+	// within maxLag of it and the leader reports it in the replicate state,
+	// so the stop drops the peer mid-pipeline and not while the leader is
+	// still probing it after the previous cycle.
+	settleFrom := leader.applied
+	settleStart := time.Now()
+	var lastState string
+	if !pollUntil(p.settleBudget, func() bool {
+		v, ok := held()
+		if !ok {
+			return lost()
+		}
+		if v.applied < settleFrom+p.settleEntries {
+			return false
+		}
+		vv, ok := viewOf(c, victim, shardID)
+		if !ok || vv.applied+p.maxLag < v.applied {
+			return false
+		}
+		lastState = peerState(c, leaderIdx, shardID, victimReplica)
+		return lastState == "replicate"
+	}) {
+		return false, fmt.Sprintf("leader node[%d] term %d did not apply %d entries with node[%d] within %d "+
+			"entries and replicating (state %q) in %v",
+			leaderIdx, leader.term, p.settleEntries, victim, p.maxLag, lastState, p.settleBudget)
 	}
+	if lost() {
+		return lostIn("settle", settleStart)
+	}
+
 	c.stopNode(victim)
 	downSince := time.Now()
+	// The backlog is counted from what the stopped replica applied, read once
+	// its host has closed: it goes on applying while the stop drains it.
+	base := stoppedApplied(c, victim, shardID)
 	// The victim stays down at least downtime (the fault) and until the
 	// leader is more than maxLag entries past it.
 	backlog := pollUntil(p.backlogBudget, func() bool {
 		v, ok := held()
-		return ok && time.Since(downSince) >= p.downtime && v.applied > base.applied+p.maxLag
+		if !ok {
+			return lost()
+		}
+		return time.Since(downSince) >= p.downtime && v.applied > base+p.maxLag
 	})
 	c.restartNode(victim, shardID)
+	if lost() {
+		return lostIn("downtime", downSince)
+	}
 	at, ok := held()
-	if !backlog || !ok || at.applied <= base.applied+p.maxLag {
+	if !backlog || !ok || at.applied <= base+p.maxLag {
 		return false, fmt.Sprintf("no backlog of more than %d entries under leader node[%d] "+
 			"term %d at the restart of node[%d] (leader at %d, replica stopped at %d)",
-			p.maxLag, leaderIdx, leader.term, victim, at.applied, base.applied)
+			p.maxLag, leaderIdx, leader.term, victim, at.applied, base)
 	}
 	target := at.applied
 
@@ -265,15 +311,13 @@ func catchUpCycle(t *testing.T, c *testCluster, shardID uint64, p catchUpParams,
 		if ok {
 			last = v
 		}
-		return ok && v.applied >= target
+		return (ok && v.applied >= target) || lost()
 	})
 	took := time.Since(start)
-	_, stillHeld := held()
-	if !stillHeld {
-		return false, fmt.Sprintf("leader node[%d] term %d did not hold through the catch-up of node[%d]",
-			leaderIdx, leader.term, victim)
+	if _, stillHeld := held(); !stillHeld {
+		return lostIn("catch-up of node["+fmt.Sprint(victim)+"]", start)
 	}
-	if !caughtUp {
+	if !caughtUp || last.applied < target {
 		t.Logf("node[%d] at %d, short of leader node[%d]'s index %d at its restart, after %v; final state:",
 			victim, last.applied, leaderIdx, target, p.catchUpBudget)
 		dumpClusterState(t, c, shardID)
@@ -282,7 +326,45 @@ func catchUpCycle(t *testing.T, c *testCluster, shardID uint64, p catchUpParams,
 			victim, last.applied, target, p.catchUpBudget, leaderIdx, leader.term, recorder.completed())
 	}
 	return true, fmt.Sprintf("node[%d] reached index %d (backlog %d) in %v under leader node[%d] term %d",
-		victim, target, target-base.applied, took.Round(time.Millisecond), leaderIdx, leader.term)
+		victim, target, target-base, took.Round(time.Millisecond), leaderIdx, leader.term)
+}
+
+// peerState returns the replication state ("probe", "replicate" or
+// "snapshot") node leaderIdx reports for replicaID, or "" while it reports
+// none: it is not the leader, or has not yet published its remotes.
+func peerState(c *testCluster, leaderIdx int, shardID, replicaID uint64) string {
+	c.hostsMu.RLock()
+	defer c.hostsMu.RUnlock()
+	if c.stopped[leaderIdx].Load() {
+		return ""
+	}
+	info, err := c.hosts[leaderIdx].ShardInfo(shardID)
+	if err != nil {
+		return ""
+	}
+	for _, r := range info.Replicas {
+		if r.ReplicaID == replicaID {
+			return r.State
+		}
+	}
+	return ""
+}
+
+// stoppedApplied returns the last index the stopped node idx's state machine
+// for shardID applied, read from its tracker. The host has closed, so the
+// value is final.
+func stoppedApplied(c *testCluster, idx int, shardID uint64) uint64 {
+	c.hostsMu.RLock()
+	tr := c.trackers[idx]
+	c.hostsMu.RUnlock()
+	if tr == nil {
+		return 0
+	}
+	kv := tr.Get(shardID, uint64(idx+1))
+	if kv == nil {
+		return 0
+	}
+	return kv.LastApplied()
 }
 
 // requireEveryClientCompleted fails the test unless each of the numClients
