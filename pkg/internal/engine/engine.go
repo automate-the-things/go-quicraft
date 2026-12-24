@@ -537,8 +537,8 @@ func releaseGlobalRateLimitLocked(node *Node) {
 
 // DeliverMessage routes a WIRE-RECEIVED Raft message to the target shard's
 // node inbox for processing by the step worker. Returns true if the
-// message was delivered, false if the shard is not loaded or the
-// inbox is full.
+// message was delivered, false if the shard is not loaded, its node has
+// failed, or the inbox is full.
 //
 // This is the transport's entry point and the message is stamped
 // OriginRemote (see Node.Deliver). Locally injected control messages must

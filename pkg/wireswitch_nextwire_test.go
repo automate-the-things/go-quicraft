@@ -30,6 +30,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/internal/transport"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm"
 	"github.com/jeremyhahn/go-quicraft/test/testpki"
 )
@@ -61,7 +62,61 @@ type nextWireNode struct {
 	walDir, nodeHostDir, addr string
 	leaf                      *config.MTLSConfig
 	syncWAL                   bool
-	host                      *Host
+	// barrier, when set, encrypts the host; a restart reuses it.
+	barrier *nextWireBarrier
+	host    *Host
+}
+
+// nextWireBarrier is one host's barrier and the strategy that unseals it
+// again after the host's Close sealed it, as a restarted process unseals its
+// persisted barrier.
+type nextWireBarrier struct {
+	barrier  *seal.Barrier
+	strategy seal.SealingStrategy
+}
+
+// newNextWireBarriers returns three initialised, unsealed barriers, one per
+// host.
+func newNextWireBarriers(t *testing.T) []*nextWireBarrier {
+	t.Helper()
+	t.Cleanup(seal.AllowWeakKDFParams())
+	out := make([]*nextWireBarrier, 3)
+	for i := range out {
+		cfg := seal.DefaultBarrierConfig(1)
+		cfg.StatePersister = func(*seal.SealedRootKey) error { return nil }
+		b := seal.MustNewBarrier(cfg)
+		strategy, err := newTestSealStrategy([]byte(fmt.Sprintf("next-wire-host-%d", i)))
+		if err != nil {
+			t.Fatalf("newTestSealStrategy[%d]: %v", i, err)
+		}
+		if err := b.Initialize(context.Background(), strategy, seal.Credentials{}); err != nil {
+			t.Fatalf("barrier[%d].Initialize: %v", i, err)
+		}
+		out[i] = &nextWireBarrier{barrier: b, strategy: strategy}
+	}
+	return out
+}
+
+// nextWireHostOptions returns the options that open n's host: its barrier,
+// unsealed again if a Close sealed it, or no encryption; with next, the next
+// build's wire window.
+func nextWireHostOptions(t *testing.T, n *nextWireNode, next bool) []HostOption {
+	t.Helper()
+	var opts []HostOption
+	if n.barrier != nil {
+		if n.barrier.barrier.IsSealed() {
+			if err := n.barrier.barrier.Unseal(context.Background(), n.barrier.strategy, seal.Credentials{}); err != nil {
+				t.Fatalf("unseal the barrier of %s: %v", n.addr, err)
+			}
+		}
+		opts = append(opts, WithBarrier(n.barrier.barrier))
+	} else {
+		opts = append(opts, WithoutEncryption())
+	}
+	if next {
+		opts = append(opts, withWireWindow(nextBuildWire()))
+	}
+	return opts
 }
 
 type nextWireCluster struct {
@@ -101,19 +156,27 @@ func nextWireHostConfig(n *nextWireNode) config.HostConfig {
 
 func newNextWireCluster(t *testing.T) *nextWireCluster {
 	t.Helper()
-	return newNextWireClusterWith(t, false, testCreateFunc)
+	return newNextWireClusterWith(t, false, testCreateFunc, nil)
 }
 
 // newNextWireClusterWith builds the three hosts with the WAL fsync setting
 // and state machine factory the scenario needs.
-func newNextWireClusterWith(t *testing.T, syncWAL bool, create func(shardID, replicaID uint64) interface{}) *nextWireCluster {
+// newNextWireClusterWith builds three hosts on this build. barriers, when not
+// nil, holds one barrier per host, reused when the host restarts; nil runs
+// without encryption.
+func newNextWireClusterWith(t *testing.T, syncWAL bool, create func(shardID, replicaID uint64) interface{},
+	barriers []*nextWireBarrier,
+) *nextWireCluster {
 	t.Helper()
 	ca := testpki.NewCA(t)
 	leaves := ca.Leaves(t, 3)
 	c := &nextWireCluster{t: t, ids: make(map[uint64]string, 3), create: create}
 	for i := range 3 {
 		n := &nextWireNode{walDir: t.TempDir(), nodeHostDir: t.TempDir(), addr: "127.0.0.1:0", leaf: leaves[i], syncWAL: syncWAL}
-		h, err := NewHost(nextWireHostConfig(n), WithoutEncryption())
+		if barriers != nil {
+			n.barrier = barriers[i]
+		}
+		h, err := NewHost(nextWireHostConfig(n), nextWireHostOptions(t, n, false)...)
 		if err != nil {
 			t.Fatalf("NewHost[%d]: %v", i, err)
 		}
@@ -151,6 +214,20 @@ func (c *nextWireCluster) startShard(i int) {
 // upgrade restarts node i on the next build's window.
 func (c *nextWireCluster) upgrade(i int) {
 	c.t.Helper()
+	c.restart(i, true)
+}
+
+// downgrade takes replica i back to this build, on the same directories.
+func (c *nextWireCluster) downgrade(i int) {
+	c.t.Helper()
+	c.restart(i, false)
+}
+
+// restart closes replica i's host and opens it again on the same directories
+// and barrier, with the next build's wire window when next is set and this
+// build's otherwise.
+func (c *nextWireCluster) restart(i int, next bool) {
+	c.t.Helper()
 	n := c.nodes[i]
 	c.mu.Lock()
 	old := n.host
@@ -160,9 +237,9 @@ func (c *nextWireCluster) upgrade(i int) {
 	if c.whileDown != nil {
 		c.whileDown(i)
 	}
-	h, err := NewHost(nextWireHostConfig(n), WithoutEncryption(), withWireWindow(nextBuildWire()))
+	h, err := NewHost(nextWireHostConfig(n), nextWireHostOptions(c.t, n, next)...)
 	if err != nil {
-		c.t.Fatalf("upgrade NewHost[%d]: %v", i, err)
+		c.t.Fatalf("restart NewHost[%d] (next %v): %v", i, next, err)
 	}
 	c.mu.Lock()
 	n.host = h
@@ -259,7 +336,7 @@ func TestNextWire_RollingUpgradeSwitchesOnlyOnceEveryReplicaRunsIt(t *testing.T)
 // restart: each write the cluster acknowledged must be applied on all three
 // replicas once the upgrade is done.
 func TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts(t *testing.T) {
-	c := newNextWireClusterWith(t, true, func(uint64, uint64) interface{} { return newNextWireKeySM() })
+	c := newNextWireClusterWith(t, true, func(uint64, uint64) interface{} { return newNextWireKeySM() }, nil)
 	for i := range c.nodes {
 		c.startShard(i)
 	}
@@ -288,7 +365,17 @@ func TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts(t *testing.T) {
 	}
 	// rollingUpgrade's checkpoint proposals were acknowledged too: every
 	// replica must hold them as well as the writer's keys.
-	acked = append(acked, "before", "mixed-0", "mixed-1", "after-0", "after-1", "after-2")
+	c.requireAcked(append(acked, rollingUpgradeCheckpoints...))
+}
+
+// rollingUpgradeCheckpoints are the proposals rollingUpgrade has
+// acknowledged when it returns.
+var rollingUpgradeCheckpoints = []string{"before", "mixed-0", "mixed-1", "after-0", "after-1", "after-2"}
+
+// requireAcked requires every key in acked on every replica, read through
+// each replica's own state machine (nextWireKeySM).
+func (c *nextWireCluster) requireAcked(acked []string) {
+	c.t.Helper()
 	for i, n := range c.nodes {
 		var missing []string
 		if !waitUntil(30*time.Second, func() bool {
@@ -301,10 +388,125 @@ func TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts(t *testing.T) {
 			missing = got.([]string)
 			return len(missing) == 0
 		}) {
-			t.Fatalf("replica %d lacks %d of %d acknowledged writes (first %v)",
+			c.t.Fatalf("replica %d lacks %d of %d acknowledged writes (first %v)",
 				i+1, len(missing), len(acked), missing[:min(len(missing), 5)])
 		}
 	}
+}
+
+// peerWire returns the wire version replica i's host has recorded for
+// replica, the latest the peer advertised, read under the node's mutex.
+func (c *nextWireCluster) peerWire(i int, replica uint64) (uint64, bool) {
+	ns, err := c.nodes[i].host.getNode(nextWireShard)
+	if err != nil {
+		return 0, false
+	}
+	ns.peerWireMu.Lock()
+	defer ns.peerWireMu.Unlock()
+	v, ok := ns.peerWire[replica]
+	return v, ok
+}
+
+// waitPeerWire waits until replica i's host has recorded replica at want.
+func (c *nextWireCluster) waitPeerWire(i int, replica, want uint64) {
+	c.t.Helper()
+	if !waitUntil(20*time.Second, func() bool {
+		v, ok := c.peerWire(i, replica)
+		return ok && v == want
+	}) {
+		v, ok := c.peerWire(i, replica)
+		c.t.Fatalf("replica %d never recorded replica %d at wire version %d (recorded %d, %v)",
+			i+1, replica, want, v, ok)
+	}
+}
+
+// requirePrevious requires every replica on this build's wire version.
+func (c *nextWireCluster) requirePrevious(step string) {
+	c.t.Helper()
+	for j, n := range c.nodes {
+		if v := n.host.engine.GetNode(nextWireShard).Peer().WireVersion(); v != proto.WireVersion {
+			c.t.Fatalf("%s: replica %d committed WireVersion %d, want %d", step, j+1, v, proto.WireVersion)
+		}
+	}
+}
+
+// TestNextWire_DowngradeBeforeTheSwitch takes replicas back to the previous
+// build while the shard has not switched: each restart on the old window must
+// undo what the leader recorded for that replica, so the switch waits for it,
+// and a shard whose replicas all went back keeps serving on the previous
+// version and still switches after a full rolling upgrade.
+//
+// Both "builds" are this one with two wire windows, in one process. The test
+// proves the switch logic; it does not prove that a real older binary opens
+// the directories this tree wrote.
+func TestNextWire_DowngradeBeforeTheSwitch(t *testing.T) {
+	c := newNextWireClusterWith(t, true, func(uint64, uint64) interface{} { return newNextWireKeySM() }, nil)
+	for i := range c.nodes {
+		c.startShard(i)
+	}
+	var acked []string
+	write := func(tag string) {
+		t.Helper()
+		c.propose(tag)
+		acked = append(acked, tag)
+	}
+	next := proto.WireVersion + 1
+
+	write("start")
+
+	c.upgrade(0)
+	c.upgrade(1)
+	c.leadOn(0)
+	write("upgraded-1-2")
+	// Something to undo: the leader has seen replica 2 run the next build.
+	c.waitPeerWire(0, 2, next)
+
+	c.downgrade(1)
+	c.waitPeerWire(0, 2, proto.WireVersion)
+	write("downgraded-2")
+	c.requirePrevious("after replica 2 went back")
+
+	c.upgrade(2)
+	c.waitPeerWire(0, 3, next)
+	c.leadOn(0)
+	write("upgraded-3")
+	// Kept: the absence of a switch in this window is the behaviour under
+	// test. Replica 2 advertises the previous version, so an upgraded leader
+	// that saw every other advertisement must not propose the switch.
+	time.Sleep(3 * wireSwitchRetryInterval)
+	if l := c.leader(); l != 0 && l != 2 {
+		t.Fatalf("leadership left the upgraded replicas during the window (leader %d)", l+1)
+	}
+	c.requirePrevious("replica 2 went back and replicas 1 and 3 run the next build")
+
+	c.downgrade(2)
+	write("downgraded-3")
+	c.downgrade(0)
+	c.leadOn(0)
+	write("downgraded-1")
+	c.requirePrevious("every replica went back")
+	c.requireAcked(acked)
+
+	c.rollingUpgrade()
+	c.requireAcked(append(acked, rollingUpgradeCheckpoints...))
+}
+
+// TestNextWire_RollingUpgradeEncrypted runs one rolling upgrade with every
+// host encrypted, each restart reusing its host's barrier, under writes; every
+// acknowledged key is then read on every replica.
+func TestNextWire_RollingUpgradeEncrypted(t *testing.T) {
+	c := newNextWireClusterWith(t, true, func(uint64, uint64) interface{} { return newNextWireKeySM() },
+		newNextWireBarriers(t))
+	for i := range c.nodes {
+		c.startShard(i)
+	}
+	w := c.startWriter()
+	c.rollingUpgrade()
+	acked := w.stop()
+	if len(acked) == 0 {
+		t.Fatal("the writer had no write acknowledged during the upgrade")
+	}
+	c.requireAcked(append(acked, rollingUpgradeCheckpoints...))
 }
 
 // rollingUpgrade upgrades the replicas one at a time, checks the shard stays
