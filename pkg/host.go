@@ -979,7 +979,8 @@ func (s *transportSender) SendSnapshot(msg proto.Message) {
 			if r, abnormal := supervise.ClassifyExit(recover(), normalReturn); abnormal {
 				// Notify the raft layer that the snapshot was rejected so
 				// the leader transitions the remote out of snapshot state.
-				// Without this, the follower is permanently stuck. It comes
+				// Without this, the follower stays paused until the
+				// snapshotTransferTicks countdown runs out. It comes
 				// before the diagnostic, which is contained: the logger is
 				// user code and must not be able to skip the notification.
 				s.safeNotifySnapshotRejected(msg.ShardID, msg.From, msg.To, msg.Hint)
