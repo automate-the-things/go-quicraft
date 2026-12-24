@@ -239,7 +239,9 @@ func TestIntegration_DB_SnapshotTransferToNewNode(t *testing.T) {
 	verifyAllData(t, cluster, trackers, 1, expected)
 	t.Logf("50 entries proposed and verified on 3 nodes; snapshots and compaction should have occurred")
 
-	// Request an explicit snapshot to guarantee compaction state.
+	// Make sure a snapshot covers everything applied so far. ErrRejected says
+	// that nothing is new since the last one: an automatic snapshot already
+	// covers the last entry.
 	leaderHost := cluster.hosts[leaderIdx]
 	const maxSnapRetries = 10
 	const snapRetryInterval = 500 * time.Millisecond
@@ -251,6 +253,11 @@ func TestIntegration_DB_SnapshotTransferToNewNode(t *testing.T) {
 		if snapErr == nil {
 			snapshotDone = true
 			t.Logf("explicit snapshot completed (attempt %d)", attempt+1)
+			break
+		}
+		if errors.Is(snapErr, dragonboat.ErrRejected) {
+			snapshotDone = true
+			t.Logf("an automatic snapshot already covers the current state (attempt %d)", attempt+1)
 			break
 		}
 		if errors.Is(snapErr, quicraft.ErrSnapshotInProgress) {
@@ -270,7 +277,9 @@ func TestIntegration_DB_SnapshotTransferToNewNode(t *testing.T) {
 	membership := cluster.membershipFromLeader(t, 1, membershipTimeout)
 
 	// Create the 4th node on a new NodeHost.
+	newListener := &snapshotEventListener{}
 	nhConfig := dbTestNodeHostConfig(t, kernelAddr, cluster.pki.leaf(t))
+	nhConfig.SystemEventListener = newListener
 	newHost, nhErr := dragonboat.NewNodeHostWithOptions(nhConfig,
 		quicraft.WithMemoryLogDB(), quicraft.WithoutEncryption(),
 	)
@@ -318,7 +327,16 @@ func TestIntegration_DB_SnapshotTransferToNewNode(t *testing.T) {
 			},
 		)
 	}
-	t.Logf("4th node caught up with all %d entries via snapshot transfer", len(expected))
+
+	// The data alone would also be there after a replay of the whole log.
+	// Only a restore from a snapshot fires SnapshotRecovered.
+	recoverCtx, recoverCancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer recoverCancel()
+	recovered := waitForSnapEvent(recoverCtx, t, newListener, snapEvRecovered, 1, 1)
+	if recovered.replicaID != newReplicaID {
+		t.Fatalf("SnapshotRecovered = %+v, want replica %d", recovered, newReplicaID)
+	}
+	t.Logf("4th node caught up with all %d entries via a snapshot at index %d", len(expected), recovered.index)
 
 	session := dbClient.NewNoOPSession(1, nil)
 
