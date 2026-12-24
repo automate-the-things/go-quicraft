@@ -32,8 +32,13 @@ import (
 // The targets in this file feed arbitrary bytes to the production decoders of
 // the files the host reads at start and at import: the host identity file and
 // the exported snapshot artifact's header and trailer. Each is seeded from the
-// committed golden fixture of the current format, the same bytes cut one
-// short, and one oversize or bad-checksum variant.
+// committed golden fixture of the current format and from the empty input. The
+// identity file adds the fixture cut one byte short, with one extra byte, and
+// with a bad checksum. The header adds the fixture cut one byte short of the
+// fixed header, a zero index, an unknown compression, a membership length one
+// over the cap and one at the cap with no body, a bad magic, and the next
+// version. The trailer adds its bytes cut one short, with one extra byte, and
+// with a bad magic.
 
 // diskAllocSlack covers the error values and the header struct a decode
 // allocates whatever its input.
