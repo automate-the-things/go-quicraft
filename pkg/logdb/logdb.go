@@ -185,7 +185,10 @@ type LogDB interface {
 	// *waldb.BatchWriteError or a *waldb.WALWriteError. ErrDBPoisoned alone,
 	// or under single-error wrapping, states that this call wrote nothing, as
 	// does every other error. A store that wraps another keeps its errors on
-	// the errors.Is/As chain in this shape.
+	// the errors.Is/As chain in this shape. The host takes ErrDBPoisoned alone
+	// as "nothing written" only from waldb itself: after ErrDBPoisoned in any
+	// shape from another store, one that wraps waldb included, an import keeps
+	// the snapshot's files.
 	SaveSnapshot(shardID uint64, replicaID uint64, snapshot Snapshot) error
 
 	// GetSnapshot returns the most recent snapshot metadata for the given node.

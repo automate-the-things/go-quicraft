@@ -940,6 +940,37 @@ func (w *faultWorkload) get(clientID, node int, host *quicraft.Host, key string)
 	// what it checks
 	result, err := host.SyncRead(ctx, w.shardID, encodeKVGet(key))
 	cancel()
+	return w.finishGet(rec, node, key, result, err)
+}
+
+// probeGet is get in the three public steps SyncRead is made of, because only
+// ReadIndex hands out the request key the replica's records name. It returns
+// that key, zero when ReadIndex itself failed.
+func (w *faultWorkload) probeGet(clientID, node int, host *quicraft.Host, key string) (uint64, error) {
+	rec := w.recorder.begin(clientID, kvInput{Op: "get", Key: key})
+	w.track(node, rec)
+	ctx, cancel := context.WithTimeout(w.ctx, faultReadTimeout)
+	defer cancel()
+	//quicraft:direct-read the chosen node on purpose: the read must be served
+	// by the replica the case targets, so a transparent re-resolve would erase
+	// what it checks
+	rs, err := host.ReadIndex(ctx, w.shardID)
+	if err != nil {
+		return 0, w.finishGet(rec, node, key, nil, err)
+	}
+	requestKey := rs.Key()
+	_, err = rs.Wait(ctx)
+	rs.Release()
+	var result any
+	if err == nil {
+		//quicraft:direct-read the Lookup half of SyncRead, on the host that confirmed the read index
+		result, err = host.StaleRead(ctx, w.shardID, encodeKVGet(key))
+	}
+	return requestKey, w.finishGet(rec, node, key, result, err)
+}
+
+// finishGet records the outcome of the read rec of key on node.
+func (w *faultWorkload) finishGet(rec *opRecord, node int, key string, result any, err error) error {
 	if err != nil {
 		w.recorder.indeterminate(rec, err)
 		return err
@@ -1386,13 +1417,16 @@ const staleReadKey = "key-0"
 // value the write replaced and fails the case. A refused or timed-out read is
 // the correct outcome and still counts as called.
 //
-// When the old leader has stepped down through CheckQuorum before the new
-// leader's write is acknowledged, the one read meets a follower, and the
-// probe proves only that step-down; whileLeader, the number of reads sent
-// while the old leader still reported that it led, says which case a run met.
 // It returns the recorder mark taken as the write returned and the reads:
-// whileLeader+1 of them, unless a stale read ended the probe early.
-func (w *faultWorkload) staleReadProbe(phase, oldLeader int, oldTerm uint64, majority []int) (written int64, reads []*opRecord, whileLeader int) {
+// whileLeader+1 of them, unless a stale read or a held lease ended the probe
+// early. whileLeader is the number of reads sent while the old leader still
+// reported that it led. That is no evidence that its lease was tested: it can
+// step down, or refuse the read for another reason, before the lease check.
+// refusals is the evidence: the number of reads for which decisions has the
+// old leader's Raft refusing the lease. A read it served from its lease is an
+// error whatever value it returned: a later term's write was acknowledged
+// before the read was called, so no lease of oldTerm may still be valid.
+func (w *faultWorkload) staleReadProbe(phase, oldLeader int, oldTerm uint64, majority []int, decisions *leaseDecisions) (written int64, reads []*opRecord, whileLeader, refusals int) {
 	w.t.Helper()
 	c := w.cluster
 	clientID := int(w.readers.Add(1))
@@ -1442,29 +1476,39 @@ func (w *faultWorkload) staleReadProbe(phase, oldLeader int, oldTerm uint64, maj
 		if leading {
 			whileLeader++
 		}
-		err := w.get(clientID, oldLeader, host, staleReadKey)
+		requestKey, err := w.probeGet(clientID, oldLeader, host, staleReadKey)
 		read := w.lastGet(oldLeader, clientID)
 		if read == nil {
 			w.t.Fatalf("the stale-read probe's read on node[%d] was not recorded", oldLeader)
 		}
 		reads = append(reads, read)
+		replica := uint64(oldLeader + 1)
+		decision := decisions.decision(replica, requestKey)
+		refusals += leaseRefusals(w.t, replica, requestKey, decision, leading)
+		if decision == leaseDecisionHeld {
+			w.t.Errorf("phase %d: replica %d, cut off, held a valid lease of term %d for read %d, called after a write in term %d was acknowledged",
+				phase, replica, oldTerm, requestKey, newTerm)
+		}
 		switch {
 		case err != nil:
 		case read.output.Value != value:
 			// One stale read fails the case; the checker sees it too.
 			w.t.Errorf("phase %d: node[%d], cut off (leading=%v), served a stale read of %s: %q, after the majority acknowledged %q",
 				phase, oldLeader, leading, staleReadKey, read.output.Value, value)
-			return written, reads, whileLeader
+			return written, reads, whileLeader, refusals
 		default:
 			w.t.Logf("phase %d: node[%d], cut off (leading=%v), served %s=%q", phase, oldLeader, leading, staleReadKey, value)
+		}
+		if decision == leaseDecisionHeld {
+			return written, reads, whileLeader, refusals
 		}
 		if !leading {
 			break
 		}
 	}
-	w.t.Logf("phase %d: node[%d] led term %d; node[%d] led term %d and wrote %s=%q; %d reads on the old leader, %d sent while it reported that it led",
-		phase, oldLeader, oldTerm, newLeader, newTerm, staleReadKey, value, len(reads), whileLeader)
-	return written, reads, whileLeader
+	w.t.Logf("phase %d: node[%d] led term %d; node[%d] led term %d and wrote %s=%q; %d reads on the old leader, %d sent while it reported that it led, %d refused by its lease check",
+		phase, oldLeader, oldTerm, newLeader, newTerm, staleReadKey, value, len(reads), whileLeader, refusals)
+	return written, reads, whileLeader, refusals
 }
 
 // lastGet returns the record of the latest get clientID sent to node, or nil.
@@ -1487,9 +1531,10 @@ func (w *faultWorkload) lastGet(node, clientID int) *opRecord {
 // case waits for a new leader, rewrites a key through the majority and reads
 // it from the old leader until that one steps down, and once more after (see
 // staleReadProbe). With LeaseRead on, the isolated-leader phase repeats, a
-// bounded number of times, until a probe read meets the old leader while it
-// still reports that it leads; a run in which none did is skipped, as it did
-// not test the lease.
+// bounded number of times, until the old leader's Raft has refused the lease
+// for a probe read; a run in which it never did is skipped, as it did not test
+// the lease. That the old leader still reported that it led when a read was
+// sent does not count: the read may never have reached the lease check.
 func TestFaults_Partitions(t *testing.T) {
 	t.Run("ReadIndex", func(t *testing.T) { runPartitions(t, false) })
 	t.Run("LeaseRead", func(t *testing.T) { runPartitions(t, true) })
@@ -1516,6 +1561,7 @@ func runPartitions(t *testing.T, leaseRead bool) {
 		t.Logf("phase %d plan: %+v", p, plan[p])
 	}
 
+	decisions := installLeaseDecisions(t)
 	cluster := newTestCluster(t, numNodes)
 	t.Cleanup(cluster.close)
 	cluster.startShardWithConfig(shardID, func(sid, rid uint64) config.Config {
@@ -1532,7 +1578,7 @@ func runPartitions(t *testing.T, leaseRead bool) {
 
 	// isolateLeader cuts the live leader off for at least ph.hold, runs the
 	// stale-read probe against it and rejoins it. It returns the number of
-	// probe reads sent while the old leader still reported that it led.
+	// probe reads for which the old leader's lease check found no valid lease.
 	isolateLeader := func(p, attempt int, ph partitionPhase) int {
 		leader := cluster.waitForClusterLeader(shardID, failoverTimeout)
 		rest := otherNodes(numNodes, []int{leader})
@@ -1547,7 +1593,7 @@ func runPartitions(t *testing.T, leaseRead bool) {
 		cutAt := time.Now()
 		requireInstalled(t)
 		end := w.phase(fmt.Sprintf("%d.%d: isolate leader replica %d", p, attempt, r), rest, []int{leader})
-		written, reads, whileLeader := w.staleReadProbe(p, leader, lv.term, rest)
+		written, reads, whileLeader, refusals := w.staleReadProbe(p, leader, lv.term, rest, decisions)
 		for _, read := range reads {
 			if read.callSeq <= written {
 				t.Fatalf("phase %d: a read on the old leader was called at %d, not after the write returned at %d",
@@ -1564,26 +1610,27 @@ func runPartitions(t *testing.T, leaseRead bool) {
 		}
 		end()
 		netfault.Rejoin(r)
-		return whileLeader
+		return refusals
 	}
 
-	// With LeaseRead on, a run tests the lease only if a probe read met the
-	// old leader while it still reported that it led; until one has, an
-	// isolated-leader phase is repeated, up to leaseAttempts runs of each.
+	// With LeaseRead on, a run tests the lease only if the old leader's Raft
+	// refused it for a probe read; until it has, an isolated-leader phase is
+	// repeated, up to leaseAttempts runs of each. With LeaseRead off the same
+	// record says only that the read went to the quorum round.
 	const leaseAttempts = 4
-	probes, probeReadsWhileLeader, leaseRepeats := 0, 0, 0
+	probes, refusals, leaseRepeats := 0, 0, 0
 	for p, ph := range plan {
 		sleepFor(time.Second)
 		switch ph.kind {
 		case 0:
 			for attempt := 0; ; attempt++ {
 				probes++
-				probeReadsWhileLeader += isolateLeader(p, attempt, ph)
-				if !leaseRead || probeReadsWhileLeader > 0 || attempt+1 >= leaseAttempts {
+				refusals += isolateLeader(p, attempt, ph)
+				if !repeatLeasePhase(leaseRead, refusals, attempt, leaseAttempts) {
 					break
 				}
 				leaseRepeats++
-				t.Logf("phase %d: no probe read has met a leading old leader yet; repeating the isolated-leader phase", p)
+				t.Logf("phase %d: no probe read has been refused by the old leader's lease check yet; repeating the isolated-leader phase", p)
 				cluster.waitForClusterLeader(shardID, failoverTimeout)
 				sleepFor(time.Second)
 			}
@@ -1626,13 +1673,17 @@ func runPartitions(t *testing.T, leaseRead bool) {
 	if probes == 0 {
 		t.Fatalf("no phase isolated the leader, so no read was sent to a cut-off leader")
 	}
-	t.Logf("%d isolated-leader probes sent %d reads while the old leader still reported that it led; the phase was repeated %d times (LeaseRead=%v)",
-		probes, probeReadsWhileLeader, leaseRepeats, leaseRead)
+	if leaseRead {
+		t.Logf("in %d isolated-leader probes the old leader's lease check refused %d reads; the phase was repeated %d times",
+			probes, refusals, leaseRepeats)
+	} else {
+		t.Logf("in %d isolated-leader probes the old leader sent %d reads to the quorum round (LeaseRead off)", probes, refusals)
+	}
 
 	w.stop(testDur, noLinkFaults, numNodes)
 	checkLinearizability(t, recorder, faultFloor(numClients, testDur/2))
-	if leaseRead && probeReadsWhileLeader == 0 {
-		t.Skipf("no probe read met the old leader while it still reported that it led, in %d isolated-leader probes (%d repeats): this run did not test the lease",
+	if leaseRead && refusals == 0 {
+		t.Skipf("no probe read was refused by the old leader's lease check, in %d isolated-leader probes (%d repeats): this run did not test the lease",
 			probes, leaseRepeats)
 	}
 }
