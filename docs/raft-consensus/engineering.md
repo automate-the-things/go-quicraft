@@ -2108,7 +2108,12 @@ the new incarnation are covered by the ordinary election-timer denial.
   over `[ElectionRTT, 2*ElectionRTT)` ticks, so the self-campaign gate rarely
   delays anything.
 - **Witnesses** vote and their acks count toward the lease, so the hold-down
-  applies to them. Observers do not vote and are unaffected. A single-voter
+  applies to them. An observer's ack backs no lease and records no window, but
+  an observer still answers `RequestVote` (a promotion it has not yet learned
+  makes its vote count), so on a `LeaseRead` shard its hold-down lasts one
+  election span once the tick interval is known, like a voter's, and then
+  ends; a restarted observer with a window recorded from before the restart
+  holds until that window ends. A single-voter
   shard holds no lease (its reads are served without one), but its own
   campaign still waits out the window, which again is about its election
   timeout.

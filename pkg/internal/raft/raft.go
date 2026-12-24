@@ -909,10 +909,11 @@ func (r *raft) checkSelfRole(inConfig, listedWitness, listedObserver bool) {
 // heartbeat acks now promise (voteWindow). sizeVoteHoldDown records that
 // window as owed in the hard state BEFORE any ack carries it — the hard state
 // is persisted ahead of every message the next update sends — so a restart
-// straight after the promotion still honours the promise. It also sizes a
-// LeaseRead replica's post-restart hold-down, which an observer (promising
-// nothing) left at zero, i.e. holding votes down indefinitely; without this
-// the promoted replica could never vote or campaign.
+// straight after the promotion still honours the promise. It also lengthens a
+// post-restart hold-down still running to the window now owed. An observer's
+// own hold-down on a LeaseRead shard lasts one election span once the tick
+// interval is known (it promises nothing, so nothing longer is owed), so the
+// observer votes after that span whether or not the promotion has reached it.
 //
 // DEMOTION (voter to observer) is not something a live voter can be asked for
 // — validateAddNonVoting refuses an add whose target is already a member — but
@@ -4874,13 +4875,26 @@ func (r *raft) armVoteHoldDown(owed uint64) {
 // and hard state is persisted before any ordered message — a HeartbeatResp
 // among them — leaves this replica (the engine's SaveState-then-send order),
 // so the promise is durable before the first ack that makes it.
+//
+// On a LeaseRead shard, once the tick interval is known, the hold-down also
+// lasts at least one election span whatever the role. An observer promises
+// nothing (voteWindow is 0, so nothing is recorded as owed for it), yet it
+// answers RequestVote, and without the floor its hold-down would have length
+// 0, which voteHeldDown reads as not yet known: a replica that was promoted
+// in a configuration it has not yet learned would withhold its vote forever.
+// While the tick interval is unknown electionSpan is 0 and the hold-down
+// keeps holding.
 func (r *raft) sizeVoteHoldDown() {
 	promise := r.voteWindow()
 	if promise > r.voteWindowOwed {
 		r.voteWindowOwed = promise
 	}
 	if r.voteHoldArmed && !r.voteHoldOver {
-		r.voteHoldDuration = time.Duration(min(r.voteWindowOwed, uint64(math.MaxInt64)))
+		hold := r.voteWindowOwed
+		if r.leaseRead && r.electionSpan > 0 {
+			hold = max(hold, uint64(r.electionSpan))
+		}
+		r.voteHoldDuration = time.Duration(min(hold, uint64(math.MaxInt64)))
 	}
 }
 
@@ -4953,8 +4967,9 @@ func (r *raft) transferReleasesPromise(msg proto.Message) bool {
 //
 // It is 0 — no promise — without LeaseRead, so a shard that does not use
 // lease reads never records a window, reads no clock per heartbeat and never
-// holds its votes down; on an observer, whose ack no lease quorum counts and
-// who has no vote to withhold; and until the tick interval is known.
+// holds its votes down; on an observer, whose ack no lease quorum counts (its own
+// post-restart hold-down still lasts one election span, see
+// sizeVoteHoldDown); and until the tick interval is known.
 func (r *raft) voteWindow() uint64 {
 	if !r.leaseRead || r.isObserver || r.electionSpan <= 0 {
 		return 0
