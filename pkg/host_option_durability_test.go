@@ -29,7 +29,7 @@ import (
 // what an acknowledged write guarantees, with the reason. Each one must have a
 // row in docs/durable-by-default/README.md.
 var hostOptionsWeakeningDurability = map[string]string{
-	"WithMemoryLogDB": "replaces the WAL with an in-memory store: nothing is written to disk",
+	"WithMemoryLogDB": "replaces the WAL with an in-memory store: the log is not written to disk",
 	"WithLogDB":       "replaces the WAL with a caller's store, whose own write guarantee applies and to which NoSyncWAL and its refusal do not",
 }
 

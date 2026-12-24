@@ -76,8 +76,8 @@ var (
 // small MaxSnapshotReceiveRate (combined with a large chunk) could otherwise
 // compute a multi-day sleep, holding the concurrency semaphore and memory
 // budget for the entire duration and stalling availability. The ceiling bounds
-// any single sleep to a few seconds; the configured rate is still honored on
-// average across chunks. TransportConfig.Validate also enforces a sane
+// any single sleep to a few seconds; the time cut off is not made up, so the
+// transfer then runs faster than the configured rate. TransportConfig.Validate also enforces a sane
 // minimum rate, so this ceiling is a defense-in-depth backstop.
 const maxRateLimitChunkSleep = 5 * time.Second
 
