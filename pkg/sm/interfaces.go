@@ -194,7 +194,8 @@ type DiskStateMachine interface {
 // so GetHash must synchronize with Update and hash the state either before or
 // after a batch, never part-way through one. A hash of a half-applied batch
 // reports a divergence between replicas that does not exist. kv.ConcurrentStore
-// does this by holding every bucket lock across both Update and GetHash.
+// does this by holding the lock of every affected bucket across Update, and
+// every bucket lock across GetHash.
 type Hasher interface {
 	// GetHash returns a hash of the state machine's current state.
 	GetHash() (uint64, error)

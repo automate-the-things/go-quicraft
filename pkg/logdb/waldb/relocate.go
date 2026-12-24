@@ -85,6 +85,8 @@ func (db *DB) RelocateNode(shardID, replicaID uint64, dataDir, snapshotPath stri
 
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	// Metrics are reported once the write is committed or rolled back.
+	defer shard.observePendingMetrics()
 	if err := db.writeGateLocked(); err != nil {
 		return err
 	}

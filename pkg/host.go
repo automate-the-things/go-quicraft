@@ -746,18 +746,22 @@ func isSealedLogWrite(err error) bool {
 // write was not rolled back cleanly. The import's directory must then stay,
 // since the record may replay at the next open and name it.
 //
-// One poisoned answer is not such a failure: the store's write gate refusing
-// the call because an earlier write had already poisoned it. waldb's gate runs
-// before SaveSnapshot writes anything and returns the bare ErrDBPoisoned
-// sentinel, while every failure after a byte of the record was written (a
-// failed fdatasync, a rollback that could not be proven durable) joins the
-// sentinel with its cause (see DB.gate). Only that bare sentinel, reached
-// through single-error wrapping alone, counts as a refusal that recorded
-// nothing; any joined or multi-cause chain keeps the directory. A
-// caller-supplied LogDB owes its errors in the same shape: the contract of
-// logdb.LogDB's SaveSnapshot states it.
-func importRecordMayBeDurable(err error) bool {
-	if isBareStoreRefusal(err, waldb.ErrDBPoisoned) {
+// One poisoned answer of the built-in store is not such a failure: its write
+// gate refusing the call because an earlier write had already poisoned it.
+// waldb's gate runs before SaveSnapshot writes anything and returns the bare
+// ErrDBPoisoned sentinel, while every failure after a byte of the record was
+// written (a failed fdatasync, a rollback that could not be proven durable)
+// joins the sentinel with its cause (see DB.gate). Only that bare sentinel,
+// reached through single-error wrapping alone, counts as a refusal that
+// recorded nothing; any joined or multi-cause chain keeps the directory.
+//
+// The host relies on that shape only when store is itself a *waldb.DB. From
+// any other store, one that wraps waldb included, ErrDBPoisoned in any shape
+// keeps the directory: a store that recorded the snapshot and then returned
+// the bare sentinel would otherwise lose the files its record names, while a
+// directory kept without a record only waits for an operator to remove it.
+func importRecordMayBeDurable(store logdb.LogDB, err error) bool {
+	if _, builtin := store.(*waldb.DB); builtin && isBareStoreRefusal(err, waldb.ErrDBPoisoned) {
 		return false
 	}
 	if errors.Is(err, waldb.ErrDBPoisoned) {
@@ -1943,12 +1947,17 @@ type nodeState struct {
 	nodesMu sync.RWMutex
 	// lifecycleMu orders StartShard's metrics/registry registration with
 	// teardownShard's removal of the same. It is held across embedder code
-	// (MetricsCollector.RegisterShard), so it must never be nodesMu: a
-	// collector that calls back into ShardInfo takes nodesMu.RLock.
+	// (MetricsCollector.RegisterShard and UnregisterShard), so it must never
+	// be nodesMu: a collector that calls back into ShardInfo takes
+	// nodesMu.RLock.
 	lifecycleMu sync.Mutex
-	requestPool *sync.Pool
-	stopped     atomic.Bool
-	rsm         *rsm.StateMachine // for local reads (Lookup)
+	// metricsRegistered records that the collector's RegisterShard was called
+	// for this incarnation and UnregisterShard was not yet. Guarded by
+	// lifecycleMu.
+	metricsRegistered bool
+	requestPool       *sync.Pool
+	stopped           atomic.Bool
+	rsm               *rsm.StateMachine // for local reads (Lookup)
 
 	// peer is the shard's raft peer, set before the nodeState is published
 	// and never changed. The role checks read it (see Host.roleMismatch):
@@ -3186,7 +3195,8 @@ func (c *hostEngineCallback) OnSnapshotRequestCompleted(shardID, requestKey, ind
 //
 // A save that wrote no snapshot — nothing applied yet, or no progress since
 // the last one — completes without error at index 0 and fires nothing either:
-// no snapshot was created, and it was never a recovery.
+// no snapshot was created, and it was never a recovery. An export that wrote
+// nothing fails instead and so fires nothing as well.
 func fireSnapshotListeners(el *config.EventListener, shardID, replicaID, index uint64, op engine.SnapshotOperation, err error) {
 	if err != nil {
 		return
@@ -3974,7 +3984,8 @@ type Host struct {
 	// the shard's import lock for that span too, so without this a second,
 	// concurrent start of the same shard found the lock taken and was told an
 	// import was in progress; claiming the start first lets it report the
-	// transient ErrShardNotReady, and leaves ErrImportInProgress to imports.
+	// transient ErrShardNotReady, and leaves ErrImportInProgress to the other
+	// holders of that lock: ImportSnapshot, RemoveData and RelocateReplica.
 	startingShards sync.Map
 
 	// closingShards holds the shards whose teardown has removed their
@@ -4319,8 +4330,9 @@ func identitiesOf(members, identities map[uint64]string) map[uint64]string {
 
 // IsShardJoining reports whether shardID is still in its join bootstrap
 // window: started locally with join=true and not yet given its first
-// snapshot. Once a snapshot is accepted the shard leaves this window
-// permanently for the life of the process. Callers (e.g. qrdb's placement
+// snapshot. While the shard runs, only an accepted snapshot clears the mark;
+// StopShard clears it too, and every StartShard with join=true sets it again,
+// also on a restart of an established replica. Callers (e.g. qrdb's placement
 // reconciler) use this to know when a dynamically added replica has caught
 // up enough to be treated as an established member on future restarts.
 func (h *Host) IsShardJoining(shardID uint64) bool {
@@ -4458,8 +4470,8 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 		return nil, err
 	}
 
-	// Shared disk full flag set by the WAL's disk monitor callback and
-	// read by Host.HealthCheck(). Allocated before the WAL is opened so
+	// Shared disk full flag, published by diskFullState from the WAL's
+	// monitor and the proposal gate, read by Host.HealthCheck(). Allocated before the WAL is opened so
 	// the callback closure captures the same atomic as the Host struct.
 	var diskFullFlag atomic.Bool
 	// diskGate refuses proposals below the WAL's own full threshold; built
@@ -4819,7 +4831,18 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	// reads, and snapshots with ErrTimeout. This prevents orphaned
 	// entries from accumulating when entries are lost due to leader
 	// crashes or network partitions.
-	go h.pendingSweepLoop()
+	//
+	// Supervised as the key rotation loop is: a runtime.Goexit in code the
+	// sweep calls (a Host logger's handler, say) ends the goroutine, which
+	// the loop's panic recovery cannot see, and it is restarted on a fresh
+	// one. sweepDone closes only on the final exit.
+	closeSweepDone := sync.OnceFunc(func() { close(h.sweepDone) })
+	supervise.Supervise(nil, h.sweepStopC,
+		func() {
+			h.pendingSweepLoop()
+			closeSweepDone()
+		},
+		closeSweepDone)
 
 	transportMode := "disabled"
 	if tr != nil {
@@ -5953,13 +5976,14 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// the node is successfully published into the engine, including a failed
 	// Open. The factory and Open acquire persistent resources (e.g. a Pebble
 	// file lock for an on-disk SM), and leaking them bricks subsequent retries
-	// on the same DataDir with "lock held by current process". Once published
-	// (smPublished=true, set after LoadNode), the node's lifecycle — including
-	// rsm.Close — is owned by StopShard/Close. The error path between
-	// nodeState publication and LoadNode (a failed SaveBootstrap) claims
-	// ns.stopped first: it rolls back and keeps this close only when it wins
-	// the claim, and sets smPublished when a concurrent StopShard/Close won
-	// it, so this never double-closes.
+	// on the same DataDir with "lock held by current process". Once handed
+	// over (smPublished=true, set after the bootstrap save and before the
+	// collector's RegisterShard), the node's lifecycle — including rsm.Close —
+	// is owned by whoever claims ns.stopped. The error path between nodeState
+	// publication and that point (a failed SaveBootstrap) claims ns.stopped
+	// first: it rolls back and keeps this close only when it wins the claim,
+	// and sets smPublished when a concurrent StopShard/Close won it, so this
+	// never double-closes.
 	smPublished := false
 	defer func() {
 		if !smPublished {
@@ -6414,10 +6438,30 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// all name the same entry and the contiguity guard in rsm.Apply holds from
 	// the first batch.
 	stateMachine.SetLastApplied(recoveredIndex)
-	h.engine.LoadNode(engNode)
-	// The node is now live in the engine; StopShard/Close own its rsm.Close from
-	// here, so the StartShard rollback close must not also run.
+
+	// From here the state machine is closed by whoever claims ns.stopped, so
+	// the StartShard rollback close must not also run. This comes before the
+	// registration below: RegisterShard is embedder code and may end this
+	// goroutine with runtime.Goexit, which runs the deferred rollback while
+	// the nodeState stays in h.nodes for a later StopShard or Close.
 	smPublished = true
+
+	// Register the shard's metrics before the engine holds the node: a step
+	// worker processes a loaded node on its next tick, without NotifyWork, so
+	// a registration after LoadNode could follow the shard's first sample. A
+	// StopShard or Close that already claimed teardown owns the shard, and
+	// the engine must not run it: no UnregisterShard would follow its samples.
+	// If the claim came while RegisterShard ran, StopShard's teardown
+	// unregisters the shard; Close does not, so this start does it.
+	if !h.registerShardMetrics(ns, cfg.ShardID) {
+		h.unregisterMetricsAfterClose(ns, cfg.ShardID)
+		h.logStartAborted(cfg.ShardID, cfg.ReplicaID)
+		return ErrClosed
+	}
+	if hook := testHookStartShardBeforeLoad; hook != nil {
+		hook(cfg.ShardID)
+	}
+	h.engine.LoadNode(engNode)
 
 	// Close-vs-Start TOCTOU guard. The entry check above can be passed
 	// microseconds before Host.Close sets closed and runs its h.nodes sweep,
@@ -6431,7 +6475,7 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// ReadIndex, RequestSnapshot and requestConfigChange rely on).
 	//
 	// ns.stopped covers the same window for a per-shard StopShard, which sets
-	// no host-wide flag. A StopShard that lands between the h.nodes publication
+	// no host-wide flag. A StopShard that lands between the metrics registration
 	// above and LoadNode finds the engine holding NOTHING for the shard, so its
 	// UnloadNode is a no-op: it closes the rsm and deletes the nodeState, and
 	// this call then hands the live engine a node backed by an ALREADY-CLOSED
@@ -6444,8 +6488,8 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// claimant's UnloadNode ran before LoadNode and could not have removed it.
 	//
 	// A StopShard that claims teardown after this check is handled by the
-	// metrics and registry registration below, which runs under ns.nodesMu
-	// and re-checks ns.stopped there.
+	// member address registration below, which runs under ns.lifecycleMu and
+	// re-checks ns.stopped there.
 	if h.closed.Load() || h.draining.Load() || ns.stopped.Load() {
 		if ns.stopped.CompareAndSwap(false, true) {
 			// ErrClosed is the caller's answer here — the shard never became
@@ -6461,12 +6505,9 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 			h.closingShards.CompareAndDelete(cfg.ShardID, ns)
 		} else {
 			h.engine.UnloadNode(cfg.ShardID)
+			h.unregisterMetricsAfterClose(ns, cfg.ShardID)
 		}
-		logger, shardID, replicaID := h.logger, cfg.ShardID, cfg.ReplicaID
-		supervise.LogContained(func() {
-			logger.Warn("shard start aborted: host is closing or the shard was stopped",
-				"shard_id", shardID, "replica_id", replicaID)
-		})
+		h.logStartAborted(cfg.ShardID, cfg.ReplicaID)
 		return ErrClosed
 	}
 
@@ -6474,24 +6515,21 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 		hook(cfg.ShardID)
 	}
 
-	// Register metrics and member addresses under ns.lifecycleMu, and only
-	// while the shard is not stopped. A StopShard that claims teardown AFTER
-	// the check above would otherwise run its registry Remove loop and
-	// UnregisterShard before this registration, leaving metric series and
-	// member addresses behind for a shard that no longer exists. Teardown
-	// takes ns.lifecycleMu only after its ns.stopped CAS, so either the CAS
-	// came first and the re-check below sees it, or teardown's removal runs
-	// after this unlock and removes what was registered here. The lock is
-	// not ns.nodesMu: RegisterShard is embedder code and may call ShardInfo,
-	// which takes ns.nodesMu. On the stopped path the claimant owns the
-	// shard: the check above saw stopped false, so its UnloadNode runs after
-	// LoadNode and there is nothing to undo.
+	// Register the member addresses under ns.lifecycleMu, and only while the
+	// shard is not stopped. A StopShard that claims teardown AFTER the check
+	// above would otherwise run its registry Remove loop before this
+	// registration, leaving member addresses behind for a shard that no
+	// longer exists. Teardown takes ns.lifecycleMu only after its ns.stopped
+	// CAS, so either the CAS came first and the re-check below sees it, or
+	// teardown's removal runs after this unlock and removes what was
+	// registered here. On the stopped path the claimant owns the shard: the
+	// check above saw stopped false, so its UnloadNode runs after LoadNode
+	// and the engine load needs no undo. The metrics registered above are
+	// unregistered by StopShard's teardown, but not by Close, so this start
+	// does it when the host closed.
 	if !h.registerStartedShard(ns, cfg.ShardID, effectiveNodes) {
-		logger, shardID, replicaID := h.logger, cfg.ShardID, cfg.ReplicaID
-		supervise.LogContained(func() {
-			logger.Warn("shard start aborted: host is closing or the shard was stopped",
-				"shard_id", shardID, "replica_id", replicaID)
-		})
+		h.unregisterMetricsAfterClose(ns, cfg.ShardID)
+		h.logStartAborted(cfg.ShardID, cfg.ReplicaID)
 		return ErrClosed
 	}
 
@@ -6524,22 +6562,77 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	return nil
 }
 
-// registerStartedShard registers the shard's metrics and member addresses
-// under ns.lifecycleMu, and only while ns is not stopped. It reports false,
-// registering nothing, when ns is stopped. The lock is released with defer:
-// RegisterShard is embedder code, and a runtime.Goexit there passes
-// safeMetricsCollector's recover, so an ordinary unlock would leave
-// lifecycleMu held and block teardownShard's barrier forever.
-func (h *Host) registerStartedShard(ns *nodeState, shardID uint64, members map[uint64]string) bool {
+// logStartAborted reports, on the Host's logger, a StartShard that lost to a
+// concurrent StopShard or Close.
+func (h *Host) logStartAborted(shardID, replicaID uint64) {
+	logger := h.logger
+	supervise.LogContained(func() {
+		logger.Warn("shard start aborted: host is closing or the shard was stopped",
+			"shard_id", shardID, "replica_id", replicaID)
+	})
+}
+
+// registerShardMetrics calls the collector's RegisterShard under
+// ns.lifecycleMu, and only while ns is not stopped. It reports false when ns is
+// stopped: before the call, and then nothing is registered, or while the
+// collector ran, and then ns.metricsRegistered tells the unregistering side
+// that there is a registration to undo. StartShard calls it before the engine
+// holds the node. The lock is released with defer: RegisterShard is
+// embedder code, and a runtime.Goexit there passes safeMetricsCollector's
+// recover, so an ordinary unlock would leave lifecycleMu held and block
+// teardownShard's barrier forever. The lock is not ns.nodesMu, because
+// RegisterShard may call ShardInfo, which takes that one.
+func (h *Host) registerShardMetrics(ns *nodeState, shardID uint64) bool {
 	ns.lifecycleMu.Lock()
 	defer ns.lifecycleMu.Unlock()
 	if ns.stopped.Load() {
 		return false
 	}
-	// Pre-bind metrics for this shard to avoid expensive label lookups
-	// in hot paths. This must be called before any metrics are recorded.
 	if h.metrics != nil {
+		// Set before the call: a collector that panics or exits part way may
+		// have created series, and teardown must still drop them.
+		ns.metricsRegistered = true
 		h.metrics.RegisterShard(shardID)
+	}
+	// Read again: a StopShard or Close can claim the shard while the
+	// collector runs, and the engine must not load a shard it claimed.
+	return !ns.stopped.Load()
+}
+
+// unregisterShardMetrics calls the collector's UnregisterShard once if
+// registerShardMetrics called RegisterShard for ns, and does nothing
+// otherwise. ns.lifecycleMu is held across the call, so a teardown that finds
+// the metrics unregistered also finds the call complete: it cannot let a
+// restart of the shard register before it.
+func (h *Host) unregisterShardMetrics(ns *nodeState, shardID uint64) {
+	ns.lifecycleMu.Lock()
+	defer ns.lifecycleMu.Unlock()
+	if !ns.metricsRegistered {
+		return
+	}
+	ns.metricsRegistered = false
+	h.metrics.UnregisterShard(shardID)
+}
+
+// unregisterMetricsAfterClose unregisters the metrics of a start that found
+// its shard claimed by Host.Close, whose sweep does not unregister. A shard
+// claimed by StopShard is left to teardownShard, which unregisters after it
+// has unloaded the node.
+func (h *Host) unregisterMetricsAfterClose(ns *nodeState, shardID uint64) {
+	if h.closed.Load() {
+		h.unregisterShardMetrics(ns, shardID)
+	}
+}
+
+// registerStartedShard registers the shard's member addresses under
+// ns.lifecycleMu, and only while ns is not stopped. It reports false,
+// registering nothing, when ns is stopped. The shard's metrics are registered
+// earlier, before the engine holds the node (registerShardMetrics).
+func (h *Host) registerStartedShard(ns *nodeState, shardID uint64, members map[uint64]string) bool {
+	ns.lifecycleMu.Lock()
+	defer ns.lifecycleMu.Unlock()
+	if ns.stopped.Load() {
+		return false
 	}
 	// Register all members in the registry for address resolution.
 	for replicaID, addr := range members {
@@ -6579,8 +6672,13 @@ func (h *Host) restoreRestartedAddress(old *nodeState, shardID, replicaID uint64
 
 // testHookStartShardBeforeRegister, when non-nil, is called by StartShard
 // after its Close/StopShard TOCTOU check and immediately before it registers
-// the shard's metrics and member addresses. Tests only.
+// the shard's member addresses. Its metrics are registered by then. Tests only.
 var testHookStartShardBeforeRegister func(shardID uint64)
+
+// testHookStartShardBeforeLoad, when non-nil, is called by StartShard after
+// the metrics registration, directly before it loads the shard into the
+// engine. Tests only; nil in production.
+var testHookStartShardBeforeLoad func(shardID uint64)
 
 // logRecoveryClamp reports, on the Host's logger, a recovered commit index the
 // raft log clamped down to what the recovered log actually holds (see
@@ -6834,10 +6932,9 @@ func (h *Host) teardownShard(ns *nodeState, shardID uint64, pendingErr error) er
 		// field here would be a data race (mirrors Host.Close).
 	}
 
-	// Unregister pre-bound metrics for this shard.
-	if h.metrics != nil {
-		h.metrics.UnregisterShard(shardID)
-	}
+	// Unregister pre-bound metrics for this shard, if its start got as far as
+	// registering them.
+	h.unregisterShardMetrics(ns, shardID)
 	return smCloseErr
 }
 
@@ -8640,8 +8737,8 @@ func (h *Host) ShardReadReady(shardID uint64) (leaderID, term uint64, ready bool
 	if err != nil {
 		return 0, 0, false, err
 	}
-	if ns.cfg.IsWitness || h.roleMismatch(ns) {
-		return 0, 0, false, ErrInvalidOperation
+	if err := h.refuseSessionOp(ns); err != nil {
+		return 0, 0, false, err
 	}
 	engNode := h.engine.GetNode(shardID)
 	if engNode == nil || engNode.Peer() == nil {
@@ -8682,6 +8779,12 @@ func (h *Host) RequestLeaderTransfer(ctx context.Context, shardID, targetReplica
 	// Refused while paused (see Host.PauseShard).
 	if ns.paused.Load() {
 		return ErrShardPaused
+	}
+
+	// A failed shard steps nothing, so a transfer is refused as every other
+	// request on it is, not reported as ErrSystemBusy by its closed inbox.
+	if engNode := h.engine.GetNode(shardID); engNode != nil && engNode.IsFailed() {
+		return ErrShardFailed
 	}
 
 	if !ns.isLeader.Load() {
@@ -9039,6 +9142,7 @@ func (h *Host) ResumeShard(ctx context.Context, shardID uint64) error {
 // A request made when nothing has been applied since the last recorded
 // snapshot is a no-op: it is accepted, writes nothing, and resolves with
 // Value 0 and no error. An export request in that state fails instead,
+// with a *SnapshotFailedError whose cause is ErrSnapshotIndexNotAdvanced,
 // because the export it asked for cannot be produced. Each shard runs one
 // snapshot at a time: a request made while another is still in flight
 // returns ErrSnapshotInProgress without being queued, so of two concurrent
@@ -9801,6 +9905,9 @@ type importOptions struct {
 	membership    map[uint64]string
 	membershipSet bool
 	identities    map[uint64]string
+	// logger is the host's logger, set by the import itself (never by an
+	// ImportOption). Nil falls back to slog.Default.
+	logger *slog.Logger
 }
 
 // WithImportMembership REPLACES the membership carried by the artifact with a
@@ -9914,6 +10021,7 @@ func (h *Host) importRecoveredMembership(
 	artifact proto.Membership,
 	iopts importOptions,
 ) (proto.Membership, error) {
+	iopts.logger = h.logger
 	ms, err := importMembershipFor(shardID, replicaID, artifact, iopts, h.transport != nil)
 	if err != nil {
 		return proto.Membership{}, err
@@ -10167,7 +10275,11 @@ func resolveImportMembership(
 	}
 	out.SetSessionPolicy(artifact.SessionPolicy())
 
-	slog.Warn("quicraft: importing a snapshot with REWRITTEN membership; "+
+	logger := iopts.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Warn("quicraft: importing a snapshot with REWRITTEN membership; "+
 		"committed entries held only by the excluded replicas are discarded",
 		"shard", shardID,
 		"replica", replicaID,
@@ -10552,7 +10664,7 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 		Compression: header.Compression,
 	}
 	if saveErr := h.logdb.SaveSnapshot(shardID, replicaID, logdbSnap); saveErr != nil {
-		if importRecordMayBeDurable(saveErr) {
+		if importRecordMayBeDurable(h.logdb, saveErr) {
 			// The log store cannot say the record is absent: it may replay at
 			// the next open and name this directory, so the directory stays.
 			// A retry in this process is refused with
@@ -10671,6 +10783,18 @@ func (h *Host) advanceImportLogFloor(shardID, replicaID, index uint64) error {
 	// the floor is already advanced (a re-import of the same artifact is then
 	// refused as out of date). Log it for the operator instead.
 	if compactErr := h.logdb.Compact(shardID, replicaID); compactErr != nil {
+		// A compaction that stopped the log store (a failed directory flush
+		// after its unlinks) still leaves the restore complete, but the whole
+		// store has stopped: every later write of every shard of this host is
+		// refused until the host restarts. Say so: the
+		// warning below would read as if nothing needed doing.
+		if errors.Is(compactErr, waldb.ErrDBPoisoned) {
+			h.logger.Error("imported snapshot recorded and log floor advanced, but "+
+				"the log store has stopped after WAL segment garbage collection; "+
+				"no shard of this host can write until the host is restarted",
+				"shard_id", shardID, "replica_id", replicaID, "error", compactErr)
+			return nil
+		}
 		h.logger.Warn("imported snapshot recorded and log floor advanced, but WAL "+
 			"segment garbage collection failed; the restore is complete and the "+
 			"obsolete segments will be reclaimed by a later compaction",
@@ -11183,12 +11307,12 @@ func (h *Host) finishImportLogFloor(shardID, replicaID, index uint64, snapDir st
 	// a retry re-run the floor advance, which is idempotent.
 	fsys := h.snapshotFsys()
 	if err := fsys.Remove(filepath.Join(snapDir, importFloorPendingFile)); err != nil && !os.IsNotExist(err) {
-		slog.Warn("quicraft: snapshot import complete but its floor-pending marker was not removed",
+		h.logger.Warn("quicraft: snapshot import complete but its floor-pending marker was not removed",
 			"shard", shardID, "replica", replicaID, "dir", snapDir, "error", err)
 		return nil
 	}
 	if err := syncDir(fsys, snapDir); err != nil {
-		slog.Warn("quicraft: snapshot import complete but its directory fsync after the "+
+		h.logger.Warn("quicraft: snapshot import complete but its directory fsync after the "+
 			"marker removal failed",
 			"shard", shardID, "replica", replicaID, "dir", snapDir, "error", err)
 	}
@@ -11542,7 +11666,12 @@ func (h *Host) NodeHostInfo(opt NodeHostInfoOption) *NodeHostInfo {
 
 	if !opt.SkipLogInfo && h.logdb != nil {
 		logInfo, err := h.logdb.ListNodeInfo()
-		if err == nil {
+		if err != nil {
+			// LogInfo stays nil, as it is for SkipLogInfo; the log line is
+			// what tells the two apart.
+			h.logger.Warn("NodeHostInfo: listing the log store's replicas failed",
+				"error", err)
+		} else {
 			info.LogInfo = logInfo
 		}
 	}
@@ -11639,6 +11768,15 @@ func (h *Host) DiagRemotes(shardID uint64) (RemotesDiag, error) {
 	engNode := h.engine.GetNode(shardID)
 	if engNode == nil {
 		return RemotesDiag{}, ErrShardNotReady
+	}
+	// A paused replica, or one held on a sealed log write, leads nothing (see
+	// buildShardInfo): its last published progress is stale, so it answers
+	// as a follower does.
+	if engNode.IsSealHeld() {
+		return RemotesDiag{Text: "not leader"}, nil
+	}
+	if ns, err := h.loadNode(shardID); err == nil && ns.paused.Load() {
+		return RemotesDiag{Text: "not leader"}, nil
 	}
 	return RemotesDiag{Text: engNode.DiagRemotes()}, nil
 }
@@ -12506,10 +12644,10 @@ func (h *Host) purgeRetainedEpochs(ctx context.Context, epoch uint64) int {
 // using context.Background() with async Propose would otherwise block
 // forever on an entry that will never be applied.
 //
-// The sweeper runs every pendingSweepInterval and exits when sweepStopC
-// is closed. It is started by NewHost and stopped by Close.
+// The sweeper runs every pendingSweepInterval and returns when sweepStopC
+// is closed. NewHost starts it under supervise.Supervise, which closes
+// sweepDone on the final exit; Close stops it.
 func (h *Host) pendingSweepLoop() {
-	defer close(h.sweepDone)
 	for {
 		panicked := h.pendingSweepLoopOnce(pendingSweepInterval)
 		if !panicked {
@@ -12778,7 +12916,11 @@ func (h *Host) ShardCount() int {
 //   - "degraded"  if any shard has ShardError health (HTTP 503)
 //   - "not-ready" if no shard has ShardError health but a started,
 //     unpaused shard has had no leader for longer than its election
-//     window; NotReadyShards lists them (HTTP 503)
+//     window; NotReadyShards lists them (HTTP 503). A shard held on a
+//     log write its own sealed barrier refused is reported without a
+//     leader, but that does not by itself make the host not-ready: the
+//     window follows the replica's own leader view, which the hold freezes
+//     while it lasts; a retry of the refused write can change that view
 //   - "ok"        if all shards are healthy (HTTP 200)
 func (h *Host) HealthCheck() *HealthStatus {
 	sealed := h.barrier != nil && h.barrier.IsSealed()
@@ -13429,6 +13571,12 @@ func (h *Host) SyncRequestSnapshot(ctx context.Context, shardID uint64, opt Snap
 // A RemoveData racing a StopShard of the same replica is refused with
 // ErrShardNotReady until StopShard's teardown has unloaded the node; the
 // caller retries.
+//
+// RemoveData does not wait for another operation that holds the shard. It
+// returns ErrImportInProgress while an ImportSnapshot, a RelocateReplica or
+// another RemoveData of the shard runs, and ErrShardNotReady while a
+// StartShard of it runs, whichever replica of the shard that operation is
+// for. Nothing is changed by the refused call; the caller retries.
 func (h *Host) RemoveData(shardID, replicaID uint64) error {
 	// Admit the call into removeDataWG under admitMu: Close sets h.closed and
 	// then takes admitMu.Lock, so every call admitted before that barrier is
@@ -13677,9 +13825,12 @@ func (h *Host) RequestCompaction(shardID, replicaID uint64) error {
 // shard/replica pair in the LogDB. Returns false if the host is closed
 // or the node has never been bootstrapped on this host.
 //
-// It asks for the bootstrap record itself. A store lists a node it holds
-// anything for, so a replica with only a compaction floor, a snapshot or a
-// stored state is listed without ever having been bootstrapped here.
+// It asks for the bootstrap record itself, not whether the store lists the
+// node: a store may list a node it holds only a compaction floor for, and
+// lists one it holds only a snapshot or a stored state for, without the node
+// ever having been bootstrapped here. A replica that joined and whose data
+// is older than its bootstrap record reads false until its first StartShard
+// on this host writes the record.
 func (h *Host) HasNodeInfo(shardID, replicaID uint64) bool {
 	if h.closed.Load() || h.logdb == nil {
 		return false
@@ -14183,8 +14334,19 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 	// other voters may already have elected one. Report that, not the frozen
 	// claim, which would show two replicas leading the shard.
 	paused := ns.paused.Load()
-	if paused {
+	// A replica held on a log write the sealed barrier refused is frozen the
+	// same way until the write is retried after the unseal: it steps, ticks
+	// and campaigns nothing, so its published leadership is as stale as a
+	// paused one's and is reported the same way.
+	frozen := paused || h.shardSealHeld(ns.shardID)
+	if frozen {
 		leaderID, isLeader = 0, false
+	}
+	// A frozen replica's last published follower progress describes a
+	// leadership it no longer exercises, so it reports none.
+	var replicas []ReplicaProgress
+	if !frozen {
+		replicas = h.replicaProgress(ns.shardID)
 	}
 	lastApplied := ns.lastApplied.Load()
 	var logMemory uint64
@@ -14209,7 +14371,7 @@ func (h *Host) buildShardInfo(ns *nodeState) *ShardInfo {
 		LastApplied:          lastApplied,
 		ConfigChangeIndex:    ns.configChangeIndex.Load(),
 		Paused:               paused,
-		Replicas:             h.replicaProgress(ns.shardID),
+		Replicas:             replicas,
 	}
 }
 
@@ -14260,6 +14422,13 @@ func (h *Host) replicaProgress(shardID uint64) []ReplicaProgress {
 		}
 	}
 	return out
+}
+
+// shardSealHeld reports whether shardID's engine node is held on a log write
+// the sealed barrier refused (see engine.Node.IsSealHeld).
+func (h *Host) shardSealHeld(shardID uint64) bool {
+	engNode := h.engine.GetNode(shardID)
+	return engNode != nil && engNode.IsSealHeld()
 }
 
 // shardLaggingThreshold is the number of committed-but-unapplied entries at
@@ -15442,9 +15611,10 @@ func newProposalDiskGate(cfg config.HostConfig, gateOpts []waldb.DiskMonitorOpti
 // and then reads the flag either monitor sets. It does not republish the
 // gate's refusal into the flag: a stale refusal stored after a concurrent
 // recovery would keep the flag set with no transition left to clear it. The
-// gate publishes its own transitions under its mutex, and HealthCheck reads
-// the gate's Full state, so DiskOK stays false while the gate refuses even
-// after the WAL's monitor (with its higher threshold) has recovered.
+// gate publishes its own transitions under its mutex. HealthCheck reads only
+// the flag, the state diskFullState reconciles from both monitors' newest
+// samples, so DiskOK can recover on a newer healthy WAL sample while the
+// gate's latch still refuses until the next proposal re-samples it.
 func (h *Host) proposalDiskFull() bool {
 	if h.diskGate != nil && h.diskGate.MaybeCheck() != nil {
 		return true
@@ -15628,7 +15798,10 @@ func (h *Host) snapshotRecordMayName(shardID, replicaID uint64, dir string) bool
 //
 // Compare across replicas at the SAME applied index — the returned index is
 // what makes that possible. Two replicas at different indexes are expected to
-// differ, so a comparison that ignores it is meaningless.
+// differ, so a comparison that ignores it is meaningless. The index is read
+// just before the hash and nothing stops an apply in between, so the hash can
+// cover a newer state than the index says, and healthy replicas can report
+// one index with different hashes. Compare with no proposals in flight.
 //
 // This is a diagnostic, not a hot path: it hashes the whole state machine.
 func (h *Host) StateMachineHash(shardID uint64) (hash uint64, appliedIndex uint64, ok bool, err error) {
@@ -15642,11 +15815,10 @@ func (h *Host) StateMachineHash(shardID uint64) (hash uint64, appliedIndex uint6
 	if ns.rsm == nil {
 		return 0, 0, false, ErrShardNotFound
 	}
-	// The index is read FIRST so it can never be newer than the state the hash
-	// covers: a concurrent apply between the two reads then makes the pair
-	// conservative (an older index for newer state), which a comparison
-	// rejects as "not at the same index" rather than accepting as a false
-	// divergence.
+	// The index is read just before the hash, and nothing stops an apply in
+	// between: the hash can then cover a newer state than the index says, so
+	// healthy replicas can report one index with different hashes. Callers
+	// compare with no proposals in flight.
 	appliedIndex = ns.rsm.LastApplied()
 	hash, ok, err = ns.rsm.GetHash()
 	if err != nil {

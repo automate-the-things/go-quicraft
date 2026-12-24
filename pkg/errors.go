@@ -346,11 +346,16 @@ var (
 	// in progress for the shard.
 	ErrSnapshotInProgress = errors.New("quicraft: snapshot already in progress")
 
-	// ErrImportInProgress is returned by StartShard when an ImportSnapshot
-	// for the same shard is in progress. An import records a snapshot and
-	// compacts the log beneath it, so a node started over the shard's durable
-	// state mid-import would run on a log removed underneath it. The identical
-	// StartShard succeeds once the import returns.
+	// ErrImportInProgress is returned by StartShard, RemoveData and
+	// RelocateReplica when an ImportSnapshot, RemoveData or RelocateReplica of
+	// the same shard is in progress. An import records a snapshot and compacts
+	// the log beneath it, so a node started over the shard's durable state
+	// mid-import would run on a log removed underneath it; a node started
+	// mid-removal would run on data that is being deleted. The refused call
+	// changed nothing and is retried once the running one returns. After an
+	// import the identical StartShard succeeds; after a RemoveData that retired
+	// the replica, StartShard of that replica ID returns ErrReplicaRetired;
+	// after a relocation, StartShard must name the new DataDir.
 	ErrImportInProgress = errors.New("quicraft: snapshot import in progress for shard")
 
 	// ErrRelocateStale is returned by Host.RelocateReplica when the new
@@ -813,10 +818,11 @@ var (
 // ErrShardFailed; Err is the more specific answer.
 type ApplyError = engine.ApplyError
 
-// SMPanicError reports a state machine that panicked while applying a batch.
-// Value is the recovered panic value and Stack the goroutine stack. The shard
-// is failed: it is config.ShardFailedInfo.Err and matches ErrShardFailed. The
-// batch's proposals receive ErrShardFailed itself.
+// SMPanicError reports a state machine that panicked while applying a batch
+// or during snapshot recovery. Value is the recovered panic value and Stack
+// the goroutine stack. The shard is failed: it is config.ShardFailedInfo.Err
+// and matches ErrShardFailed. The proposals of a batch whose apply panicked
+// receive it wrapped in *MaybeAppliedError, not ErrShardFailed itself.
 type SMPanicError = engine.SMPanicError
 
 // SnapshotSavePanicError reports a state machine whose SaveSnapshot panicked.
@@ -1127,6 +1133,12 @@ type SnapshotSizeMismatchError struct {
 // Error returns a human-readable description of the size mismatch.
 func (e *SnapshotSizeMismatchError) Error() string {
 	return fmt.Sprintf("quicraft: snapshot reassembled size %d does not match declared FileSize %d", e.Actual, e.Declared)
+}
+
+// Is reports whether target is ErrSnapshotSizeMismatch, so a caller matching
+// the sentinel finds a size mismatch however it was detected.
+func (e *SnapshotSizeMismatchError) Is(target error) bool {
+	return target == ErrSnapshotSizeMismatch
 }
 
 // SnapshotFailedError reports a snapshot operation the engine's snapshot pool
