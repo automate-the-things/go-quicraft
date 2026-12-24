@@ -111,11 +111,11 @@ The transport keeps the material in one atomically swapped value. The
 listener's `GetConfigForClient` and each dial read it at the start of a
 handshake, so every new handshake, inbound and outbound, uses the material in
 force at that moment. **An established connection keeps the session it was
-authenticated with until it closes and reconnects.** Each server
-configuration seals session tickets with its own keys, and each client
-configuration has its own session cache, so a session from before a reload
-never resumes after it. The reconnect is a full handshake against the new
-pool. Replacing a CA is the [CA rollover runbook](ca-rollover.md).
+authenticated with until it closes and reconnects.** No TLS session is
+resumed between members: servers issue no session tickets and clients keep no
+session cache, so a reconnect, after a reload or not, is a full handshake
+against the pool in force, at the cost of one certificate flight and one
+handshake signature per side. Replacing a CA is the [CA rollover runbook](ca-rollover.md).
 
 ### `RevocationConfig`
 
@@ -176,8 +176,9 @@ A refused handshake fails; a live connection whose leaf is refused is closed
 by the next 30-second check with `QUICErrRevoked`. A leaf whose issuer is not
 in the bundle at all is refused with `ErrNoIssuerCertificate` instead.
 
-The check is installed as `VerifyConnection`, so resumed sessions are checked
-too, and live connections are re-checked every 30 seconds.
+The check is installed as `VerifyConnection`, and no TLS session is resumed
+between members, so every handshake is checked, a reconnect included, and live
+connections are re-checked every 30 seconds.
 
 ### Peer verification
 
