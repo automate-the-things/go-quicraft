@@ -503,8 +503,8 @@ func requireRoleMismatchRefusesReads(t *testing.T, h *Host) {
 	}
 }
 
-// requireRoleMismatchRefusesLinearizableReads requires ReadIndex, SyncRead and
-// SyncReadBuf on h's role-mismatched replica of observerShard to refuse with
+// requireRoleMismatchRefusesLinearizableReads requires ReadIndex, SyncRead,
+// SyncReadBuf and ShardReadReady on h's role-mismatched replica of observerShard to refuse with
 // ErrInvalidOperation. ReadIndex may refuse at submission or complete its
 // RequestState with the refusal.
 func requireRoleMismatchRefusesLinearizableReads(t *testing.T, h *Host) {
@@ -552,7 +552,7 @@ func leaderOf(t *testing.T, c *observerCluster) *Host {
 
 // TestWitnessRoleMismatch_HostRefusesSessionCalls checks that a full replica
 // the membership lists as a witness refuses every session call at once, and
-// the leader neither registers a session nor applies an entry for them.
+// the leader's session count does not change.
 func TestWitnessRoleMismatch_HostRefusesSessionCalls(t *testing.T) {
 	c, n, _ := startRoleMismatchedReplica(t)
 	requireRoleMismatchRefusesReads(t, n.host)
@@ -564,8 +564,7 @@ func TestWitnessRoleMismatch_HostRefusesSessionCalls(t *testing.T) {
 
 // TestWitnessRoleMismatch_HostRefusesWrites checks that a full replica the
 // membership lists as a witness refuses Propose, SyncPropose and
-// ProposeWithSession with ErrInvalidOperation, and the leader applies
-// nothing for them.
+// ProposeWithSession with ErrInvalidOperation, and the key keeps its value.
 func TestWitnessRoleMismatch_HostRefusesWrites(t *testing.T) {
 	c, n, _ := startRoleMismatchedReplica(t)
 	requireRoleMismatchRefusesReads(t, n.host)

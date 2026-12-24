@@ -872,8 +872,8 @@ func TestCrashBetweenStateAndSnapshotOfOneUpdate(t *testing.T) {
 
 // TestRemoveEntriesToZeroOnUnknownNodeWritesNothing checks that a floor of 0
 // for a node the store holds nothing for writes no record and creates no
-// node, as in memdb: the log does not grow, and ListNodeInfo lists nothing,
-// before and after a restart. A floor above 0 for the same node does write,
+// node, as in memdb: the log does not grow, the shard records no floor for
+// the node, and ListNodeInfo lists nothing, before and after a restart. A floor above 0 for the same node does write,
 // so the size comparison can see a record.
 func TestRemoveEntriesToZeroOnUnknownNodeWritesNothing(t *testing.T) {
 	dir := t.TempDir()
@@ -894,6 +894,13 @@ func TestRemoveEntriesToZeroOnUnknownNodeWritesNothing(t *testing.T) {
 	}
 	if after := total(); after != before {
 		t.Fatalf("log size %d after a floor of 0 on an unknown node, want %d", after, before)
+	}
+	shard := db.getShard(1)
+	shard.mu.Lock()
+	_, floored := shard.compactedTo[nodeKey{ShardID: 1, ReplicaID: 1}]
+	shard.mu.Unlock()
+	if floored {
+		t.Fatal("compactedTo has a key for the node after a floor of 0, want none")
 	}
 	nodes, err := db.ListNodeInfo()
 	if err != nil {
