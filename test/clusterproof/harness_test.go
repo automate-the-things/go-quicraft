@@ -56,8 +56,11 @@ var (
 
 const (
 	replicas = 3
-	// serveWait bounds a replica's start (process, WAL replay, election)
-	// and a cycle's convergence on the acknowledged writes.
+	// serveWait bounds a replica's start (process, WAL replay, election),
+	// the whole recovery after all replicas were killed (every replica
+	// restored from a snapshot and a new write acknowledged), the wait for
+	// answered operations while one replica is down, and a cycle's
+	// convergence on the acknowledged writes.
 	serveWait = 60 * time.Second
 	// downMin and downJitter set how long a killed replica stays down.
 	downMin    = 300 * time.Millisecond
@@ -68,9 +71,10 @@ const (
 	// warmupAcks is how many writes the cluster must acknowledge before the
 	// first kill.
 	warmupAcks = 50
-	// snapWait bounds the wait, before a kill, for the victim to save a
-	// snapshot and compact its log, and after the restart for it to report
-	// the snapshot it recovered from.
+	// snapWait bounds the wait, before a kill, for a replica to save a
+	// snapshot and compact its log, and, after the restart of a single
+	// killed replica, for it to report the snapshot it recovered from;
+	// serveWait bounds that report when all replicas were killed.
 	snapWait = 2 * time.Minute
 )
 
@@ -325,20 +329,6 @@ func (h *harness) killAll() {
 	}
 }
 
-// waitAcks waits, within serveWait, until the cluster has acknowledged more
-// than before writes, and fails naming what if it does not.
-func (h *harness) waitAcks(before int64, what string) {
-	h.t.Helper()
-	deadline := time.Now().Add(serveWait)
-	for h.puts.Load() <= before {
-		if time.Now().After(deadline) {
-			h.fatalf("%s: no write was acknowledged within %v", what, serveWait)
-		}
-		h.checkClients()
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
 // downWindow is one outage's count of the client operations called and
 // answered while it is open. Every window is its own object, and its counts
 // are reachable only through it: an operation that ends after its window
@@ -584,15 +574,83 @@ func (h *harness) waitServing(r *replica) {
 	h.fatalf("replica %d did not serve a linearizable read within %v: %v", r.id+1, serveWait, err)
 }
 
+// recoverAll restarts every replica and waits until each one has recovered
+// from a snapshot and a write called after the first restart call was
+// acknowledged, both no later than limit after that call. It decides on the
+// times of the probe answers and of the acknowledgement, not on when it
+// polls. It returns the replicas' snapshot records and the time the recovery
+// took (on an error, the time spent), and on an error what was missing. The
+// writers must be running; check runs on every poll.
+func (h *harness) recoverAll(limit time.Duration, restart func(i int), probe func(i int) (snapStatus, error), check func()) ([replicas]snapStatus, time.Duration, error) {
+	var (
+		recs      [replicas]snapStatus
+		errs      [replicas]error
+		recovered [replicas]bool
+		last      time.Time // when the last replica's recovery was reported
+	)
+	start := time.Now()
+	deadline := start.Add(limit)
+	win := h.openDown()
+	defer h.closeDown()
+	for i := range recs {
+		restart(i)
+	}
+	for {
+		check()
+		for i := range recs {
+			if recovered[i] {
+				continue
+			}
+			recs[i], errs[i] = probe(i)
+			at := time.Now()
+			if errs[i] != nil || recs[i].Recovered == 0 || recs[i].SMRecoveries == 0 {
+				continue
+			}
+			if at.After(deadline) {
+				errs[i] = fmt.Errorf("answered only after %v", at.Sub(start))
+				continue
+			}
+			recovered[i], last = true, at
+		}
+		// The clock is read before the window: a write acknowledged in time
+		// is then in the counts of the poll that gives up.
+		now := time.Now()
+		_, _, wrote := win.counts()
+		acked := !wrote.IsZero() && !wrote.After(deadline)
+		if acked && recovered == [replicas]bool{true, true, true} {
+			if wrote.After(last) {
+				last = wrote
+			}
+			return recs, last.Sub(start), nil
+		}
+		if now.After(deadline) {
+			var missing []string
+			for i, ok := range recovered {
+				if !ok {
+					missing = append(missing, fmt.Sprintf("replica %d did not report a recovery from a snapshot within %v (last record %+v, last probe error: %v)",
+						i+1, limit, recs[i], errs[i]))
+				}
+			}
+			if !acked {
+				missing = append(missing, fmt.Sprintf("no write called after the restart was acknowledged within %v", limit))
+			}
+			return recs, now.Sub(start), errors.New(strings.Join(missing, "; "))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // allKillCycle is cycle c with every replica SIGKILLed at once: no quorum
 // survives, so every acknowledged write must come back from the replicas'
 // own disks. Each replica must have saved a snapshot and compacted its log
 // before the kill and recover from a snapshot after the restart; the cluster
-// stays down for down, then must serve, acknowledge new writes and hold
-// every acknowledged write on every replica.
+// stays down for down; then, within serveWait of the restart, every replica
+// must serve and report its recovery and the cluster must acknowledge a new
+// write. After that every acknowledged write, the new one included, must be
+// on every replica.
 func (h *harness) allKillCycle(c int, down time.Duration) {
 	h.t.Helper()
-	var pre, post [replicas]snapStatus
+	var pre [replicas]snapStatus
 	for i, r := range h.reps {
 		pre[i] = h.waitSnap(r, "a snapshot save and a log compaction before the kill", preKillReady)
 	}
@@ -600,21 +658,20 @@ func (h *harness) allKillCycle(c int, down time.Duration) {
 	// Every replica is down: the time it stays so is the seed's schedule,
 	// not a wait for a condition.
 	time.Sleep(down)
-	before := h.puts.Load()
-	for _, r := range h.reps {
-		h.start(r)
+	probe := func(i int) (snapStatus, error) {
+		if _, _, err := h.get(h.reps[i], "probe"); err != nil {
+			return snapStatus{}, err
+		}
+		return h.snap(h.reps[i])
 	}
-	for i, r := range h.reps {
-		h.waitServing(r)
-		post[i] = h.waitSnap(r, "a recovery from a snapshot after the restart",
-			func(s snapStatus) bool { return s.Recovered > 0 && s.SMRecoveries > 0 })
+	post, took, err := h.recoverAll(serveWait, func(i int) { h.start(h.reps[i]) }, probe, h.checkClients)
+	if err != nil {
+		h.fatalf("cycle %d: all replicas restarted: %v", c, err)
 	}
-	what := fmt.Sprintf("cycle %d", c)
-	n := h.converge(what, false)
-	h.waitAcks(before, what+": after all replicas restarted")
+	n := h.converge(fmt.Sprintf("cycle %d", c), false)
 	h.checkClients()
-	h.t.Logf("cycle %d: SIGKILLed all %d replicas at once for %v (snapshots at %v); recovered from snapshots %v; writes acknowledged after the restart; all %d acknowledged writes on every replica",
-		c, replicas, down.Round(time.Millisecond), pre, post, n)
+	h.t.Logf("cycle %d: SIGKILLed all %d replicas at once for %v (snapshots at %v); recovered from snapshots %v and acknowledged a new write %v after the restart; all %d acknowledged writes on every replica",
+		c, replicas, down.Round(time.Millisecond), pre, post, took.Round(time.Millisecond), n)
 }
 
 // writer proposes unique keys to random replicas, a dead one included, and
