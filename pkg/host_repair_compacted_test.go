@@ -310,11 +310,10 @@ func repairCompactedRemoveSnapshotsAbove(t *testing.T, root string, keep uint64)
 		if err != nil {
 			return err
 		}
-		var idx uint64
 		if !d.IsDir() {
 			return nil
 		}
-		if _, scanErr := fmt.Sscanf(d.Name(), "snapshot-%d", &idx); scanErr != nil || idx <= keep {
+		if idx, ok := repairCompactedSnapshotIndex(d.Name()); !ok || idx <= keep {
 			return nil
 		}
 		doomed = append(doomed, p)
@@ -331,6 +330,14 @@ func repairCompactedRemoveSnapshotsAbove(t *testing.T, root string, keep uint64)
 			t.Fatalf("remove %s: %v", p, err)
 		}
 	}
+}
+
+// repairCompactedSnapshotIndex parses the index from a snapshot directory
+// name, reporting false for any other name.
+func repairCompactedSnapshotIndex(name string) (uint64, bool) {
+	var idx uint64
+	_, err := fmt.Sscanf(name, "snapshot-%d", &idx)
+	return idx, err == nil
 }
 
 // repairCompactedOlderRecord writes, saves snapshot S1, writes, takes the
