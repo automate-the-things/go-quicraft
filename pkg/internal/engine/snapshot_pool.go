@@ -1023,7 +1023,8 @@ func (p *snapshotPool) handleSnapshot(req snapshotRequest) (uint64, LogCompactio
 
 func recordedArtifactExists(rec logdb.Snapshot) bool {
 	if rec.Filepath == "" {
-		// A metadata-only record (a witness snapshot) has no artifact to lose.
+		// The record names no directory, so there is none to look for here.
+		// A log compaction resolves the directory first (recordedSnapshotDir).
 		return true
 	}
 	if _, err := os.Stat(filepath.Join(rec.Filepath, snapshotDataFile)); err != nil {
