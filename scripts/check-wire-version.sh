@@ -29,7 +29,9 @@
 # reason, PreviousWireVersion at HEAD must be the tag's proto.WireVersion, the
 # value it replaced (an integer literal, or WireVersion itself, read as its
 # value): a bump that also raises PreviousWireVersion to the new value leaves
-# the two releases no common version, and fails.
+# the two releases no common version, and fails. A WireVersion that is an
+# integer literal at the tag and not at HEAD fails too, since no bump can be
+# shown.
 #
 # One exception: the one-time move of the fingerprint derivation to
 # encoded-fixtures. Fingerprints across that move are not comparable, so the
@@ -395,7 +397,7 @@ if [ $types_rc -ne 0 ]; then
 	echo "check-wire-version: the accepted message, entry or config-change types changed since $tag without a proto.WireVersion bump, or $types_golden is missing (scripts/check-wire-version.sh header)." >&2
 fi
 if [ $previous_rc -ne 0 ]; then
-	echo "check-wire-version: proto.WireVersion went up since $tag but $proto_previous_id is not the value it replaced (scripts/check-wire-version.sh header)." >&2
+	echo "check-wire-version: the version pair is wrong or cannot be read: when proto.WireVersion is higher than at $tag, $proto_previous_id must be the value it replaced (scripts/check-wire-version.sh header)." >&2
 fi
 if [ $fixture_rc -ne 0 ] || [ $types_rc -ne 0 ] || [ $previous_rc -ne 0 ]; then
 	exit 1
