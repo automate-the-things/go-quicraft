@@ -6575,8 +6575,9 @@ func (h *Host) SyncPropose(ctx context.Context, shardID uint64, cmd []byte) (sm.
 	return sm.Result{Value: result.Value, Data: result.Data}, nil
 }
 
-// syncReadLookupHook, when set, runs after SyncRead or SyncReadBuf has its
-// read index applied and before it takes the state machine's read guard.
+// syncReadLookupHook, when set, runs after SyncRead, SyncReadBuf or
+// SyncGetShardMembership has its read index applied and before it reads the
+// state machine or the membership.
 // Tests set it to hold an Update across the lookup stage; it is nil in
 // production, costing one atomic load per read.
 var syncReadLookupHook atomic.Pointer[func()]
@@ -8082,6 +8083,8 @@ func (h *Host) SyncGetShardMembership(ctx context.Context, shardID uint64) (*Mem
 	if err := awaitRead(ctx, rs); err != nil {
 		return nil, err
 	}
+
+	runSyncReadLookupHook()
 
 	// Step 3: Read membership from that node's Raft peer. GetMembership
 	// returns a deep copy (all maps are copied), so this is safe outside the
