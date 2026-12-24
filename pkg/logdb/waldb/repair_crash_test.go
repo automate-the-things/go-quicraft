@@ -438,6 +438,63 @@ func TestRepair_TruncationFailureReportsDeletedSegments(t *testing.T) {
 	c.finish(t, cfs)
 }
 
+// TestRepair_SyncFailureAfterTheCutIsReported fails the sync of the named
+// segment after it was cut: the repair reports that failure, and the same
+// repair run again finds the work done and the WAL holds exactly the prefix
+// below the cut.
+func TestRepair_SyncFailureAfterTheCutIsReported(t *testing.T) {
+	c := newRepairCrashCase(t)
+	cfs := loadIntoCrashFS(t, c.dir)
+	rfs := newRepairCrashFS(cfs)
+	syncErr := errors.New("simulated EIO syncing the cut segment")
+	rfs.failSync[c.segPath] = syncErr
+
+	res, err := Repair(c.dir, c.target, c.opts(rfs)...)
+	if !errors.Is(err, syncErr) {
+		t.Fatalf("Repair = %v, want the injected sync failure", err)
+	}
+	if !slices.Equal(res.SegmentsDeleted, c.orphans) {
+		t.Fatalf("failed Repair reported deleted segments %v, want %v", res.SegmentsDeleted, c.orphans)
+	}
+	delete(rfs.failSync, c.segPath)
+	c.finish(t, cfs)
+}
+
+// TestRepair_EmptiesASegmentItCannotRemove fails the removal of a segment
+// above the cut while emptying it works: the repair succeeds, the segment is
+// left empty, and none of its records come back on open.
+func TestRepair_EmptiesASegmentItCannotRemove(t *testing.T) {
+	c := newRepairCrashCase(t)
+	cfs := loadIntoCrashFS(t, c.dir)
+	rfs := newRepairCrashFS(cfs)
+	stuck := c.orphans[len(c.orphans)-1]
+	rfs.failRemove[c.orphanPath(stuck)] = errors.New("simulated EIO removing the segment")
+
+	res, err := Repair(c.dir, c.target, c.opts(rfs)...)
+	if err != nil {
+		t.Fatalf("Repair with a segment it can only empty: %v", err)
+	}
+	if !slices.Equal(res.SegmentsDeleted, c.orphans) {
+		t.Fatalf("Repair reported deleted segments %v, want %v", res.SegmentsDeleted, c.orphans)
+	}
+	node, ok := cfs.nodes[c.orphanPath(stuck)]
+	if !ok {
+		t.Fatalf("segment %d is gone although its removal failed: the test would prove nothing", stuck)
+	}
+	if len(node.live) != 0 {
+		t.Fatalf("segment %d holds %d bytes after the repair, want it emptied", stuck, len(node.live))
+	}
+	got := c.entries(t, rfs)
+	if len(got) != len(c.kept) {
+		t.Fatalf("after the repair the WAL holds %d entries, want the %d below the cut", len(got), len(c.kept))
+	}
+	for i := range got {
+		if got[i].Index != c.kept[i].Index || !bytes.Equal(got[i].Cmd, c.kept[i].Cmd) {
+			t.Fatalf("entry %d after the repair = index %d, want index %d", i, got[i].Index, c.kept[i].Index)
+		}
+	}
+}
+
 // TestRepair_DiscardFailureReportsSegmentsRemovedSoFar verifies a discard
 // that stops part way names exactly the segments it removed before it
 // stopped, and a directory fsync failure names all of them.
