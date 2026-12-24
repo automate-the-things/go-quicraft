@@ -3549,6 +3549,79 @@ func TestSaveSnapshot_WithExportPath_InvalidDir(t *testing.T) {
 	}
 }
 
+// lastAppliedOnceSnapshotter reports a non-zero applied index on its first
+// LastApplied call and zero after it, so a request passes the cheap early-out
+// and meets the applied-nothing check made once applies have drained.
+type lastAppliedOnceSnapshotter struct {
+	*snapshotTestSnapshotter
+	calls atomic.Int64
+}
+
+func (s *lastAppliedOnceSnapshotter) LastApplied() uint64 {
+	if s.calls.Add(1) == 1 {
+		return 100
+	}
+	return 0
+}
+
+// TestSaveSnapshot_NothingApplied_ExportRefused: a replica that has applied
+// nothing writes no snapshot. A plain save reports index 0 and no error, but
+// an export is refused with the *SnapshotError and ErrSnapshotIndexNotAdvanced
+// a non-advancing export returns, rather than a success that wrote nothing;
+// the export and snapshot directories stay empty. Both applied-nothing checks
+// are covered: the early-out and the one after applies have drained.
+func TestSaveSnapshot_NothingApplied_ExportRefused(t *testing.T) {
+	cases := []struct {
+		name        string
+		snapshotter func() Snapshotter
+	}{
+		{name: "before_drain", snapshotter: func() Snapshotter { return &snapshotTestSnapshotter{} }},
+		{name: "after_drain", snapshotter: func() Snapshotter {
+			return &lastAppliedOnceSnapshotter{snapshotTestSnapshotter: &snapshotTestSnapshotter{}}
+		}},
+	}
+	for _, tc := range cases {
+		for _, export := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/export=%v", tc.name, export), func(t *testing.T) {
+				snapDir := t.TempDir()
+				cfg := config.Config{ShardID: 10, ReplicaID: 1, CompactionOverhead: 50}
+				cfg.SetDefaults()
+				node := NewNode(nil, nil, nil, cfg, tc.snapshotter(), snapDir, nil)
+				pool := newSnapshotPool(1, newSnapshotTestLogDB(), nil, nil, nil, make(chan struct{}), nil)
+
+				exportParent := t.TempDir()
+				req := snapshotRequest{shardID: 10, replicaID: 1, node: node, save: true}
+				if export {
+					req.exportPath = filepath.Join(exportParent, "exported")
+					req.exported = true
+				}
+				index, err := pool.saveSnapshot(req)
+				if index != 0 {
+					t.Errorf("snapshot index = %d, want 0", index)
+				}
+				if export {
+					var se *SnapshotError
+					if !errors.As(err, &se) || !errors.Is(err, ErrSnapshotIndexNotAdvanced) ||
+						se.ShardID != 10 || se.ReplicaID != 1 {
+						t.Fatalf("export with nothing applied: err = %T %v, want *SnapshotError with ErrSnapshotIndexNotAdvanced", err, err)
+					}
+				} else if err != nil {
+					t.Fatalf("save with nothing applied: err = %v, want nil", err)
+				}
+				for _, dir := range []string{exportParent, snapDir} {
+					entries, readErr := os.ReadDir(dir)
+					if readErr != nil {
+						t.Fatalf("read %s: %v", dir, readErr)
+					}
+					if len(entries) != 0 {
+						t.Errorf("%s holds %d entries after a request with nothing applied, want none", dir, len(entries))
+					}
+				}
+			})
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // handleRequest panic recovery tests
 // ---------------------------------------------------------------------------
