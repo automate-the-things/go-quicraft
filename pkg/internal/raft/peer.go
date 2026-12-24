@@ -2121,6 +2121,7 @@ func (p *Peer) Commit(update proto.Update) error {
 	// Advance the processed marker before commitUpdate, which asserts
 	// that LastApplied <= processed. Everything from here on is
 	// infallible, so the update is guaranteed to reach the apply stage.
+	configChanged := false
 	if len(update.CommittedEntries) > 0 {
 		lastProcessed := update.CommittedEntries[len(update.CommittedEntries)-1].Index
 		p.r.log.appliedTo(lastProcessed)
@@ -2154,6 +2155,7 @@ func (p *Peer) Commit(update proto.Update) error {
 		// removal for every config change entry in the batch.
 		for i := range update.CommittedEntries {
 			if update.CommittedEntries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
+				configChanged = true
 				p.r.pendingConfigChange = false
 				// Per Raft Section 6: leader steps down once Cnew
 				// is committed if it is not part of new config.
@@ -2211,7 +2213,13 @@ func (p *Peer) Commit(update proto.Update) error {
 	// writes design (self-directed append-resp after the local append
 	// completes). The messages land in r.msgs and are drained by the
 	// commit worker's piggyback update or the next step-worker cycle.
-	if p.r.state == leader && uc.StableLogTo > 0 {
+	//
+	// Configuration edge: a committed config change can shrink the quorum
+	// (a removal) so that entries a majority of the NEW configuration
+	// already holds are committable now, even when this update saved
+	// nothing. Without re-evaluating here they would wait for the next
+	// proposal or acknowledgement.
+	if p.r.state == leader && (uc.StableLogTo > 0 || configChanged) {
 		if p.r.tryCommit() {
 			p.r.broadcastAppend()
 		}
