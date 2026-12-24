@@ -1633,10 +1633,11 @@ five places:
    read is forwarded or refused for want of a leader.
 
 A leader that wakes does not tell its followers: there is no wake message.
-A follower stays quiesced until its own activity, an inbound `Replicate`, its
-quiesced election timeout, or a message with a higher term that names no leader
-or a new one (a `RequestVote` it does not drop, for example) wakes it. A
-`RequestPreVote` does not, because it advances no term.
+A follower stays quiesced until its own activity, an inbound `Replicate`, a
+`TimeoutNow` it accepts from its leader (a leadership transfer), its quiesced
+election timeout, or a message with a higher term that names no leader or a new
+one (a `RequestVote` it does not drop, for example) wakes it. A `RequestPreVote`
+does not, because it advances no term.
 
 **Role changes**: `becomeFollower` exits quiesce, and resets the idle count,
 when the replica was not a follower or when the leader becomes unknown or
