@@ -67,11 +67,11 @@ type sessionRetryCluster struct {
 	// rather than by role makes the retry path run whoever leads.
 	refuseAttempts int
 	// retries counts the attempts proposeOnLeader moved to the current
-	// leader after one was refused, injected or genuine.
+	// leader after one was refused, by the test or by the host.
 	retries int
-	// refused counts the attempts proposeOnLeader refused itself
-	// (refuseAttempts), apart from the genuine refusals in retries.
-	refused int
+	// injected counts the refusals refuseAttempts made, apart from the
+	// genuine ErrNotLeader answers the host gave.
+	injected int
 }
 
 func newSessionRetryCluster(t *testing.T) *sessionRetryCluster {
@@ -253,7 +253,7 @@ func (c *sessionRetryCluster) proposeOnLeader(idx int, session *Session, cmd []b
 		var err error
 		if c.refuseAttempts > 0 {
 			c.refuseAttempts--
-			c.refused++
+			c.injected++
 			err = ErrNotLeader
 		} else {
 			r, err = tryProposeOnce(c.nodes[idx].host, session, cmd)
@@ -362,6 +362,10 @@ func TestSessionRetry_LeaderChangeAppliesOnce(t *testing.T) {
 		t.Fatalf("next series result = %d, want %d", r.Value, retryResultBase+2)
 	}
 	c.awaitApplied(next, 2)
+	// refuseAttempts stayed 0: every retry answered a genuine ErrNotLeader.
+	if c.injected != 0 {
+		t.Fatalf("the test injected %d refusals with refuseAttempts 0, want none", c.injected)
+	}
 }
 
 // A retry whose series is strictly below the session's replicated responded-to watermark,
@@ -402,6 +406,9 @@ func TestSessionRetry_BelowRespondedToIsSessionExpired(t *testing.T) {
 		t.Fatalf("series 4 result = %d, want %d", r2.Value, retryResultBase+4)
 	}
 	c.awaitApplied(next, 4)
+	if c.injected != 0 {
+		t.Fatalf("the test injected %d refusals with refuseAttempts 0, want none", c.injected)
+	}
 }
 
 // Leadership that moves between registration and the first proposal does not
@@ -421,15 +428,11 @@ func TestSessionRetry_SetupFollowsLeaderMovedBeforeFirstProposal(t *testing.T) {
 	if c.refuseAttempts != 0 {
 		t.Fatalf("the refused attempt was never made: %d refusals left", c.refuseAttempts)
 	}
-	// A genuine refusal (the old leader answering ErrNotLeader) is also a
-	// retry, so retries alone cannot show the injected refusal ran: it is
-	// counted apart, and exactly one is required.
-	if c.refused != 1 {
-		t.Fatalf("injected refusals = %d, want exactly 1 (retries %d)", c.refused, c.retries)
+	if c.injected != 1 {
+		t.Fatalf("the test injected %d refusals, want exactly 1", c.injected)
 	}
-	if c.retries < c.refused {
-		t.Fatalf("series one on old leader %d was not retried: %d retries for %d refusals",
-			old+1, c.retries, c.refused)
+	if c.retries == 0 {
+		t.Fatalf("series one on old leader %d was not retried: the retry never ran", old+1)
 	}
 	more, at := c.proposeSeries(at, session, "two")
 	results = append(results, more...)

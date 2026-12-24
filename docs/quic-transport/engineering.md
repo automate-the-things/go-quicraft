@@ -1138,10 +1138,13 @@ close that:
 
 Two drops come before the header is read and are neither reported nor
 counted here: a stream over the per-connection limit (`recv.go`) and a stream
-that finds the listener queue full. Every transfer whose header was read and
-that the receiver refuses or discards fires `OnSnapshotRejected` exactly once
-(delivered on the host's listener dispatcher, installed with
-`SetListenerDispatcher`) and increments `IncSnapshotsRejected` exactly once.
+whose connection closed or whose transport is stopping at the hand-off to the
+snapshot budget. Every transfer whose header was read and that the receiver
+refuses or discards fires `OnSnapshotRejected` exactly once (delivered on the
+host's listener dispatcher, installed with `SetListenerDispatcher`) and
+increments `IncSnapshotsRejected` exactly once. A full listener queue loses
+the event, which is logged, not the count. A failed header read is counted
+too.
 A refusal routes through `rejectStream` or `rejectSnapshot`, which do both. A
 stream read that fails while the transport is stopping (a stop cancels a
 blocked read) counts as `shutdown`, not `io_error`. A transfer that ends
@@ -1150,7 +1153,8 @@ when the transport is stopping, `malformed` when the header declared no
 chunks, and `io_error` otherwise (an early EOF or a failed read deadline). A
 complete transfer whose snapshot handler returns an error (a refused chunk
 set; a refusal for a paused or stopped shard, a sender that is not a member,
-an identity mismatch or a superseded install; or a recovery that could not be
+an identity mismatch or a superseded install; a failure to store the
+snapshot; or a recovery that could not be
 queued after the snapshot was recorded) is logged and counted as `io_error`,
 but does not fire `OnSnapshotRejected`: that event fires only for a transfer
 that did not complete. A handler that returns no error (a duplicate or a
