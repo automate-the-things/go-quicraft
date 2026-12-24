@@ -739,7 +739,19 @@ func isSealedLogWrite(err error) bool {
 // failed, so neither the record nor a rollback is known durable), or the
 // write was not rolled back cleanly. The import's directory must then stay,
 // since the record may replay at the next open and name it.
+//
+// One poisoned answer is not such a failure: the store's write gate refusing
+// the call because an earlier write had already poisoned it. waldb's gate runs
+// before SaveSnapshot writes anything and returns the bare ErrDBPoisoned
+// sentinel, while every failure after a byte of the record was written (a
+// failed fdatasync, a rollback that could not be proven durable) joins the
+// sentinel with its cause (see DB.gate). Only that bare sentinel, reached
+// through single-error wrapping alone, counts as a refusal that recorded
+// nothing; any joined or multi-cause chain keeps the directory.
 func importRecordMayBeDurable(err error) bool {
+	if isBareStoreRefusal(err, waldb.ErrDBPoisoned) {
+		return false
+	}
 	if errors.Is(err, waldb.ErrDBPoisoned) {
 		return true
 	}
@@ -749,6 +761,48 @@ func importRecordMayBeDurable(err error) bool {
 	}
 	var walErr *waldb.WALWriteError
 	return errors.As(err, &walErr)
+}
+
+// retainImportPins keeps an import's epoch pins until the host closes; see
+// Host.importPins. After Close released the held pins it releases at once.
+func (h *Host) retainImportPins(unpin func()) {
+	h.importPinsMu.Lock()
+	if h.importPinsReleased {
+		h.importPinsMu.Unlock()
+		unpin()
+		return
+	}
+	h.importPins = append(h.importPins, unpin)
+	h.importPinsMu.Unlock()
+}
+
+// releaseImportPins releases every pin retainImportPins holds, once.
+func (h *Host) releaseImportPins() {
+	h.importPinsMu.Lock()
+	pins := h.importPins
+	h.importPins = nil
+	h.importPinsReleased = true
+	h.importPinsMu.Unlock()
+	for _, unpin := range pins {
+		unpin()
+	}
+}
+
+// isBareStoreRefusal reports that err is sentinel itself, or sentinel reached
+// through a chain of single-error wrappers: no error on the way carries a
+// second cause. A joined error, or one whose Unwrap returns several errors, is
+// never bare.
+func isBareStoreRefusal(err, sentinel error) bool {
+	for err != nil {
+		if err == sentinel { //nolint:errorlint // identity is the point: a wrapped or joined sentinel is not bare
+			return true
+		}
+		if _, multi := err.(interface{ Unwrap() []error }); multi { //nolint:errorlint // the shape of this link, not the chain
+			return false
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
 }
 
 // unsealNotifier is the optional Barrier capability the engine's sealed-write
@@ -3785,6 +3839,16 @@ type Host struct {
 	// evaluated against a tree the other call is midway through changing. The
 	// lock makes the check-then-write sequence atomic per shard.
 	importLocks shardLocks
+
+	// importPins holds the epoch pins of imports that kept their published
+	// snapshot directory because the record naming it may be durable
+	// (importRecordMayBeDurable). The record may replay at the next open, so
+	// the DEKs of those epochs must survive a purge until then; Close releases
+	// them (releaseImportPins). importPinsReleased is set by that release, after
+	// which a late retain releases at once. Guarded by importPinsMu.
+	importPinsMu       sync.Mutex
+	importPins         []func()
+	importPinsReleased bool
 
 	// startingShards holds the shard IDs a StartShard is between its early
 	// duplicate check and its return (map[uint64]struct{}). StartShard holds
@@ -10005,8 +10069,19 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	fileSize, epoch, unpin, stageErr := h.stageImportedArtifact(
 		ctx, fsys, shardID, replicaID, header, rawHeader, term, stageDir, r)
 	// The epoch pin must live until the SaveSnapshot below records it, so it is
-	// released on THIS function's return rather than the helper's.
-	defer unpin()
+	// released on THIS function's return rather than the helper's. An import
+	// that keeps its directory because the record may be durable hands the pin
+	// to the host instead, which holds it until Close: the record may replay at
+	// the next open and name a snapshot encrypted under these epochs, so a key
+	// rotation and purge before the restart must not destroy their DEKs.
+	keepPins := false
+	defer func() {
+		if keepPins {
+			h.retainImportPins(unpin)
+			return
+		}
+		unpin()
+	}()
 	if stageErr != nil {
 		return stageErr
 	}
@@ -10125,6 +10200,7 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 			// completes the recorded import or is refused because the record
 			// did not survive.
 			published = false
+			keepPins = true
 			h.logger.Warn("quicraft: import kept its snapshot directory: the log store "+
 				"failed while recording it and the record may be on disk; restart and "+
 				"repeat the import with the same artifact",
@@ -11404,6 +11480,10 @@ func (h *Host) Close() error {
 		h.admitMu.Lock()
 		h.admitMu.Unlock() //nolint:staticcheck // empty critical section is the admission barrier
 		h.removeDataWG.Wait()
+
+		// The key rotation loop has stopped, so nothing purges after this: the
+		// pins of imports that kept their directory are released here.
+		h.releaseImportPins()
 
 		// Close LogDB, after detaching it from the metrics collector.
 		h.detachLogMemorySource()

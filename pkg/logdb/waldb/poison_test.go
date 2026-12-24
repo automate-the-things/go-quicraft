@@ -228,6 +228,54 @@ func TestStandaloneSyncFailureReportsPoisoned(t *testing.T) {
 // TestStandaloneCleanRollbackIsNotPoisoned pins the other side: a standalone
 // write that fails before its record reaches a file is rolled back and
 // reports the bare error, not ErrDBPoisoned, and the store stays writable.
+// TestPoisonedGateRefusalIsTheBareSentinel pins the distinction DB.gate
+// documents: the write whose fdatasync fails reports ErrDBPoisoned joined with
+// its cause, never the bare sentinel, and every later write the gate refuses,
+// before writing anything, reports exactly the bare sentinel. A caller tells a
+// refused write from one whose record may be on disk by this alone.
+func TestPoisonedGateRefusalIsTheBareSentinel(t *testing.T) {
+	db, err := Open(t.TempDir(), WithBlockSize(4096), WithMaxFileSize(64*1024))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+	if err := db.SaveEntries(1, 1, makeEntries(1, 3, 1)); err != nil {
+		t.Fatalf("initial SaveEntries: %v", err)
+	}
+	simulated := errors.New("simulated EIO on fdatasync")
+	shard := db.getShard(1)
+	shard.mu.Lock()
+	shard.activeSegment.f = &failingSyncFile{File: shard.activeSegment.f, syncErr: simulated}
+	shard.mu.Unlock()
+
+	err = db.SaveSnapshot(1, 1, logdb.Snapshot{Index: 5, Term: 1})
+	if !errors.Is(err, ErrDBPoisoned) || !errors.Is(err, simulated) {
+		t.Fatalf("SaveSnapshot with a failing fdatasync = %v, want ErrDBPoisoned and its cause", err)
+	}
+	if err == ErrDBPoisoned { //nolint:errorlint // the bare sentinel is what must not be returned
+		t.Fatal("a failed fdatasync reported the bare ErrDBPoisoned, the gate's refusal")
+	}
+
+	refused := []struct {
+		name  string
+		write func() error
+	}{
+		{"SaveSnapshot", func() error { return db.SaveSnapshot(1, 1, logdb.Snapshot{Index: 6, Term: 1}) }},
+		{"SaveSnapshot other shard", func() error { return db.SaveSnapshot(2, 1, logdb.Snapshot{Index: 1, Term: 1}) }},
+		{"SaveState", func() error {
+			return db.SaveState([]logdb.Update{{ShardID: 1, ReplicaID: 1, State: logdb.State{Term: 2}}})
+		}},
+		{"SaveNodeState", func() error { return db.SaveNodeState(1, 1, logdb.State{Term: 2}) }},
+		{"SaveEntries", func() error { return db.SaveEntries(1, 1, makeEntries(4, 1, 1)) }},
+		{"SaveBootstrap", func() error { return db.SaveBootstrap(1, 1, logdb.Bootstrap{}) }},
+	}
+	for _, r := range refused {
+		if err := r.write(); err != ErrDBPoisoned { //nolint:errorlint // identity is the guarantee under test
+			t.Fatalf("%s on a poisoned store = %v, want exactly the bare ErrDBPoisoned", r.name, err)
+		}
+	}
+}
+
 func TestStandaloneCleanRollbackIsNotPoisoned(t *testing.T) {
 	fsys := &failingCreateFS{FS: DefaultFS(), createErr: errors.New("simulated EIO on create")}
 	db, err := Open(t.TempDir(), WithBlockSize(4096), WithMaxFileSize(64*1024), WithFS(fsys))
