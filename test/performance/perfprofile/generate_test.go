@@ -590,6 +590,39 @@ func TestGenerateRefusesIncompleteResults(t *testing.T) {
 	}
 }
 
+// TestLoadResultsRefusesMisnamedSuite pins that a stored suite whose system
+// name is not its file's name is refused even when it has no rows: an empty
+// name has no required scenarios, so the completeness check alone passes it.
+func TestLoadResultsRefusesMisnamedSuite(t *testing.T) {
+	p := realBench02Profile(t)
+	path := filepath.Join(p.ResultsDir(), "dragonboat.json")
+	var suite perfresult.BenchmarkSuite
+	if err := json.Unmarshal([]byte(readFile(t, path)), &suite); err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	suite.System = ""
+	suite.Results = map[string]*perfresult.ScenarioResult{}
+	data, err := json.Marshal(&suite)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	_, err = p.LoadResults()
+	if err == nil {
+		t.Fatal("LoadResults accepted a suite with an empty system name and no rows")
+	}
+	var mismatch *perfresult.SystemMismatchError
+	if !errors.As(err, &mismatch) {
+		t.Fatalf("error = %T (%v); want a *perfresult.SystemMismatchError", err, err)
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Errorf("error does not name %s: %v", path, err)
+	}
+}
+
 // TestCommittedProfilesAreComplete pins that every committed profile still
 // reads: the completeness check must accept the data of record as it is.
 func TestCommittedProfilesAreComplete(t *testing.T) {
