@@ -870,7 +870,7 @@ func (nh *NodeHost) SyncPropose(ctx context.Context, session *dbClient.Session, 
 	if session.IsNoOPSession() {
 		result, err := nh.host.SyncPropose(ctx, session.ShardID, cmd)
 		if err != nil {
-			return dbSM.Result{}, translateError(err)
+			return dbSM.Result{}, translateSyncError(err)
 		}
 		return dbSM.Result{Value: result.Value, Data: result.Data}, nil
 	}
@@ -896,7 +896,7 @@ func (nh *NodeHost) SyncPropose(ctx context.Context, session *dbClient.Session, 
 	// rule for a session used before it was advanced.
 	rs, err := nh.host.ProposeWithSession(ctx, session.Inner(), cmd)
 	if err != nil {
-		return dbSM.Result{}, translateError(err)
+		return dbSM.Result{}, translateSyncError(err)
 	}
 	defer rs.Release()
 
@@ -905,7 +905,7 @@ func (nh *NodeHost) SyncPropose(ctx context.Context, session *dbClient.Session, 
 	// have been handed off, definite when its queue closed before hand-off.
 	result, err := waitRequest(ctx, rs)
 	if err != nil {
-		return dbSM.Result{}, translateError(err)
+		return dbSM.Result{}, translateSyncError(err)
 	}
 	return dbSM.Result{Value: result.Value, Data: result.Data}, nil
 }
@@ -924,7 +924,7 @@ func (nh *NodeHost) SyncRead(ctx context.Context, shardID uint64, query interfac
 	}
 	result, err := nh.host.SyncRead(ctx, shardID, query)
 	if err != nil {
-		return nil, translateError(err)
+		return nil, translateSyncError(err)
 	}
 	return result, nil
 }
@@ -958,9 +958,19 @@ func (nh *NodeHost) SyncGetSession(ctx context.Context, shardID uint64) (*dbClie
 	}
 	session, err := nh.host.NewSession(ctx, shardID)
 	if err != nil {
-		return nil, translateError(err)
+		return nil, syncGetSessionError(err)
 	}
 	return dbClient.WrapSession(session), nil
+}
+
+// syncGetSessionError maps a failed NewSession: a registration the
+// state machine refused is ErrRejected, as dragonboat reports a refused
+// SyncGetSession; anything else is a Sync call's error.
+func syncGetSessionError(err error) error {
+	if registrationRefused(err) {
+		return ErrRejected
+	}
+	return translateSyncError(err)
 }
 
 // SyncCloseSession closes a client session by proposing unregistration
@@ -976,7 +986,7 @@ func (nh *NodeHost) SyncCloseSession(ctx context.Context, cs *dbClient.Session) 
 
 	rs, err := nh.host.CloseSession(ctx, cs.ShardID, cs.Inner())
 	if err != nil {
-		return translateError(err)
+		return translateSyncError(err)
 	}
 	defer rs.Release()
 
@@ -985,7 +995,7 @@ func (nh *NodeHost) SyncCloseSession(ctx context.Context, cs *dbClient.Session) 
 	// before hand-off.
 	result, err := waitRequest(ctx, rs)
 	if err != nil {
-		return translateError(err)
+		return translateSyncError(err)
 	}
 	return validateCloseSessionResult(result.Value, cs.ClientID())
 }
@@ -1156,11 +1166,38 @@ func (nh *NodeHost) ProposeSession(session *dbClient.Session, timeout time.Durat
 // Rejected(), not as the generic RequestAborted.
 func registerSessionResult(err error) RequestResult {
 	r := translateResult(quicraft.RequestResult{Err: err})
-	var se *quicraft.SessionError
-	if errors.As(err, &se) && se.Op == "register" && errors.Is(se.Err, quicraft.ErrInvalidOperation) {
+	switch {
+	case registrationRefused(err):
 		r.code = RequestRejected
+	case errors.Is(err, quicraft.ErrAborted):
+		// The shard stopped with the registration in flight, also when the
+		// error says it may have been applied: dragonboat reports a request
+		// its shard's stop ended as RequestTerminated.
+		r.code = RequestTerminated
 	}
 	return r
+}
+
+// registrationRefused reports whether err is a session registration the
+// state machine refused.
+func registrationRefused(err error) bool {
+	var se *quicraft.SessionError
+	return errors.As(err, &se) && se.Op == "register" && errors.Is(se.Err, quicraft.ErrInvalidOperation)
+}
+
+// translateSyncError is translateError for a Sync call: a request its
+// shard's stop ended (quicraft.ErrAborted) returns ErrShardClosed, as
+// dragonboat's Sync calls do for a RequestTerminated result. A snapshot
+// request keeps translateError, since there ErrAborted also means retry.
+// An outcome that may have been applied keeps saying so.
+func translateSyncError(err error) error {
+	if !errors.Is(err, quicraft.ErrAborted) {
+		return translateError(err)
+	}
+	if quicraft.MaybeApplied(err) {
+		return &quicraft.MaybeAppliedError{Err: ErrShardClosed}
+	}
+	return ErrShardClosed
 }
 
 // ReadIndex requests a linearizable read index. The returned RequestState
@@ -1371,7 +1408,7 @@ func (nh *NodeHost) SyncGetShardMembership(ctx context.Context, shardID uint64) 
 	}
 	m, err := nh.host.SyncGetShardMembership(ctx, shardID)
 	if err != nil {
-		return nil, translateError(err)
+		return nil, translateSyncError(err)
 	}
 	return fromQuicraftMembership(m), nil
 }
@@ -1432,7 +1469,7 @@ func (nh *NodeHost) SyncRequestAddReplica(ctx context.Context, shardID, replicaI
 	if !dbConfig.IsValidAddress(target) {
 		return ErrInvalidAddress
 	}
-	return translateError(nh.host.SyncRequestAddNode(ctx, shardID, replicaID, target, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
+	return translateSyncError(nh.host.SyncRequestAddNode(ctx, shardID, replicaID, target, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
 }
 
 // SyncRequestAddReplicaWithIdentity is SyncRequestAddReplica carrying the node
@@ -1447,7 +1484,7 @@ func (nh *NodeHost) SyncRequestAddReplicaWithIdentity(ctx context.Context, shard
 	if !dbConfig.IsValidAddress(target) {
 		return ErrInvalidAddress
 	}
-	return translateError(nh.host.SyncRequestAddNodeWithIdentity(ctx, shardID, replicaID, target, identity, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
+	return translateSyncError(nh.host.SyncRequestAddNodeWithIdentity(ctx, shardID, replicaID, target, identity, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
 }
 
 // SyncRequestAddNonVotingWithIdentity is SyncRequestAddNonVoting carrying the
@@ -1459,7 +1496,7 @@ func (nh *NodeHost) SyncRequestAddNonVotingWithIdentity(ctx context.Context, sha
 	if !dbConfig.IsValidAddress(target) {
 		return ErrInvalidAddress
 	}
-	return translateError(nh.host.SyncRequestAddObserverWithIdentity(ctx, shardID, replicaID, target, identity, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
+	return translateSyncError(nh.host.SyncRequestAddObserverWithIdentity(ctx, shardID, replicaID, target, identity, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
 }
 
 // SyncRequestAddWitnessWithIdentity is SyncRequestAddWitness carrying the node
@@ -1471,7 +1508,7 @@ func (nh *NodeHost) SyncRequestAddWitnessWithIdentity(ctx context.Context, shard
 	if !dbConfig.IsValidAddress(target) {
 		return ErrInvalidAddress
 	}
-	return translateError(nh.host.SyncRequestAddWitnessWithIdentity(ctx, shardID, replicaID, target, identity, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
+	return translateSyncError(nh.host.SyncRequestAddWitnessWithIdentity(ctx, shardID, replicaID, target, identity, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
 }
 
 // NodeIdentity returns this NodeHost's stable node identity — the value
@@ -1511,7 +1548,7 @@ func (nh *NodeHost) SyncRequestAddNonVoting(ctx context.Context, shardID, replic
 	if !dbConfig.IsValidAddress(target) {
 		return ErrInvalidAddress
 	}
-	return translateError(nh.host.SyncRequestAddObserver(ctx, shardID, replicaID, target, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
+	return translateSyncError(nh.host.SyncRequestAddObserver(ctx, shardID, replicaID, target, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
 }
 
 // SyncRequestAddWitness adds a voting witness replica and blocks until
@@ -1523,7 +1560,7 @@ func (nh *NodeHost) SyncRequestAddWitness(ctx context.Context, shardID, replicaI
 	if !dbConfig.IsValidAddress(target) {
 		return ErrInvalidAddress
 	}
-	return translateError(nh.host.SyncRequestAddWitness(ctx, shardID, replicaID, target, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
+	return translateSyncError(nh.host.SyncRequestAddWitness(ctx, shardID, replicaID, target, nh.effectiveConfigChangeIndex(shardID, configChangeIndex), nh.configChangeOpts(shardID)...))
 }
 
 // SyncRequestDeleteReplica removes a replica from the shard and blocks
@@ -1532,7 +1569,7 @@ func (nh *NodeHost) SyncRequestDeleteReplica(ctx context.Context, shardID, repli
 	if err := checkContextDeadline(ctx); err != nil {
 		return err
 	}
-	return translateError(nh.host.SyncRequestRemoveNode(ctx, shardID, replicaID, nh.effectiveConfigChangeIndex(shardID, configChangeIndex)))
+	return translateSyncError(nh.host.SyncRequestRemoveNode(ctx, shardID, replicaID, nh.effectiveConfigChangeIndex(shardID, configChangeIndex)))
 }
 
 // RequestLeaderTransfer requests leadership transfer to the specified
