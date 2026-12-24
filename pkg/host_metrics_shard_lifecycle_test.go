@@ -227,13 +227,15 @@ func TestStartShard_CollectorCallsShardInfo_NoDeadlock(t *testing.T) {
 
 // pausingCollector records lifecycle calls like lifecycleCollector, and its
 // first RegisterShard for shardID signals entered and then blocks until
-// release is closed.
+// release is closed. leave, if not nil, is the last thing every RegisterShard
+// for shardID calls.
 type pausingCollector struct {
 	lifecycleCollector
 	shardID uint64
 	once    sync.Once
 	entered chan struct{}
 	release chan struct{}
+	leave   func()
 }
 
 func (c *pausingCollector) RegisterShard(shardID uint64) {
@@ -244,6 +246,9 @@ func (c *pausingCollector) RegisterShard(shardID uint64) {
 		})
 	}
 	c.lifecycleCollector.RegisterShard(shardID)
+	if shardID == c.shardID && c.leave != nil {
+		c.leave()
+	}
 }
 
 // countEngineLoads counts the times StartShard is about to load a shard into
@@ -575,6 +580,82 @@ func TestStartShard_CloseAfterMetricsRegistration_Unregisters(t *testing.T) {
 			}
 			if !tc.wantNode && h.engine.GetNode(shardID) != nil {
 				t.Fatalf("engine still holds shard %d after the aborted start", shardID)
+			}
+		})
+	}
+}
+
+// TestHostClose_DuringRegisterShard_UnregistersOnce checks that a Close on
+// another goroutine returns while the collector's RegisterShard is still
+// running, and that the start then unregisters the shard exactly once, also
+// when RegisterShard ends the start's goroutine instead of returning.
+func TestHostClose_DuringRegisterShard_UnregistersOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		leave func()
+	}{
+		{name: "RegisterShard returns"},
+		{name: "RegisterShard ends the goroutine", leave: runtime.Goexit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const shardID = 88
+			pc := &pausingCollector{
+				shardID: shardID,
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+				leave:   tc.leave,
+			}
+			h := newMetricsLifecycleHost(t, pc)
+			var releaseOnce sync.Once
+			releaseRegister := func() { releaseOnce.Do(func() { close(pc.release) }) }
+			t.Cleanup(releaseRegister)
+
+			// startDone is closed without a value when the goroutine ends
+			// inside StartShard.
+			startDone := make(chan error, 1)
+			go func() {
+				defer close(startDone)
+				startDone <- h.StartShard(map[uint64]string{1: "127.0.0.1:5000"}, false, testCreateFunc, testShardConfig(shardID, 1))
+			}()
+			select {
+			case <-pc.entered:
+			case err := <-startDone:
+				t.Fatalf("StartShard returned %v before RegisterShard(%d) was called", err, shardID)
+			case <-time.After(10 * time.Second):
+				t.Fatalf("RegisterShard(%d) not called within 10s", shardID)
+			}
+
+			closeDone := make(chan error, 1)
+			go func() { closeDone <- h.Close() }()
+			select {
+			case err := <-closeDone:
+				if err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("Close did not return within 30s while RegisterShard was running")
+			}
+			if calls := pc.snapshot(); len(calls) != 0 {
+				t.Fatalf("collector calls recorded before RegisterShard was released: %v", calls)
+			}
+
+			releaseRegister()
+			select {
+			case err, returned := <-startDone:
+				if returned != (tc.leave == nil) {
+					t.Fatalf("StartShard returned = %v (error %v), want %v", returned, err, tc.leave == nil)
+				}
+				if returned && !errors.Is(err, ErrClosed) {
+					t.Fatalf("StartShard = %v, want ErrClosed", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("StartShard did not end within 10s after RegisterShard was released")
+			}
+			calls := pc.snapshot()
+			regs := lifecycleIndices(calls, "RegisterShard", shardID)
+			unregs := lifecycleIndices(calls, "UnregisterShard", shardID)
+			if len(regs) != 1 || len(unregs) != 1 || regs[0] > unregs[0] {
+				t.Fatalf("want RegisterShard(%d) once and then UnregisterShard once: %v", shardID, calls)
 			}
 		})
 	}
