@@ -528,8 +528,9 @@ type raft struct {
 	// voteWindowOwed is the persisted VoteWindow of the hard state: the
 	// longest vote window this replica may have promised in a heartbeat ack
 	// and not yet outlived, in nanoseconds. It is raised to the current
-	// promise before any ack carries it, and lowered to it once the
-	// hold-down has outlived every earlier promise. See voteWindow.
+	// promise before any ack carries it, and once the hold-down has outlived
+	// every earlier incarnation's promise it is lowered to the longest
+	// promise that may still run (lowerVoteWindowOwed). See voteWindow.
 	voteWindowOwed uint64
 
 	// pendingConfigChange tracks whether a config change entry has been
@@ -1736,8 +1737,9 @@ func tickFollower(r *raft) {
 		// suppress the election and then run at quiesceElectionTimeout (30x
 		// the normal timeout). Nothing on the follower path resets the
 		// quiesce counter for heartbeats either (recordActivity is reached
-		// only for proposals, reads and an inbound Replicate), so it would advance exactly while the
-		// follower was leaderless — a liveness hazard.
+		// only for proposals, reads and an inbound Replicate), so it would
+		// advance exactly while the follower was leaderless — a liveness
+		// hazard.
 		//
 		// Quiesce is leader-driven by design: the leader enters it and calls
 		// broadcastQuiesce, and followers enter via handleQuiesceMessage,
@@ -4824,8 +4826,9 @@ func (r *raft) hasCommittedEntryAtCurrentTerm() bool {
 // It does not assume the replicas run the same ElectionRTT and tick
 // interval: each ack carries the window its sender promises, and one
 // shorter than this leader's lease span backs no lease (ackBacksLease). It
-// assumes that clock rates differ by less than the drift bound. It does not survive a clock that stops or jumps backward, which
-// Go's monotonic clock does not do.
+// assumes that clock rates differ by less than the drift bound. It does not
+// survive a clock that stops or jumps backward, which Go's monotonic clock
+// does not do.
 func (r *raft) hasValidLease() bool {
 	if !r.leaseRead || r.state != leader || r.remoteLastAck == nil || r.leaseDuration <= 0 {
 		return false
@@ -5027,14 +5030,16 @@ func (r *raft) ackBacksLease(msg proto.Message) bool {
 		time.Duration(msg.LogTerm) >= r.leaseSpan
 }
 
-// voteHeldDown reports whether a recently restarted replica must still withhold every vote, its own included, because a leader may count a pre-restart ack toward a lease; latched once elapsed.
+// voteHeldDown reports whether a recently restarted replica must still
+// withhold every vote, its own included, because a leader may count a
+// pre-restart ack toward a lease; latched once elapsed.
 //
 // Once the hold-down has elapsed, every promise an earlier incarnation made
-// has been outlived, and the owed window is lowered to what this incarnation
-// promises now (lowerVoteWindowOwed). It is not lowered while a promise this
-// incarnation made is still running: a voter demoted to observer during its
-// own hold-down promises nothing any more, yet the leader it acked still
-// counts that ack, and a restart must keep honouring it.
+// has been outlived, and the owed window is lowered to the longest promise
+// this incarnation may still have running (lowerVoteWindowOwed): never below
+// one election span while a promise runs, since a voter demoted to observer
+// during its own hold-down promises nothing any more, yet the leader it acked
+// still counts that ack, and a restart must keep honouring it.
 func (r *raft) voteHeldDown() bool {
 	if !r.voteHoldArmed {
 		return false
@@ -5056,8 +5061,25 @@ func (r *raft) voteHeldDown() bool {
 // into a configuration that promises less stop paying for a promise nobody
 // holds any more. It reads the clock only while the record is above the
 // current promise.
+// lowerVoteWindowOwed lowers the owed window to the longest promise that may
+// still run: the current promise (voteWindow) and, while a promise this
+// incarnation made still runs (votePromised), one electionSpan, which is how
+// long every promise of this incarnation lasts. So a follower whose live
+// leader renews its promise on every heartbeat still lowers a longer record
+// left by an earlier incarnation, and a voter demoted to observer keeps the
+// record of the promise it made until that promise has run out. Lowering the
+// record is what lets a later restart into a configuration that promises less
+// stop paying for a promise nobody holds any more. It reads the clock only
+// while the record is above the current promise.
 func (r *raft) lowerVoteWindowOwed() {
-	if w := r.voteWindow(); r.voteWindowOwed > w && !r.votePromised() {
+	w := r.voteWindow()
+	if r.voteWindowOwed <= w {
+		return
+	}
+	if span := uint64(r.electionSpan); r.electionSpan > 0 && span > w && r.votePromised() {
+		w = span
+	}
+	if r.voteWindowOwed > w {
 		r.voteWindowOwed = w
 	}
 }

@@ -544,6 +544,10 @@ func TestQuiescedLeader_StepsDownWithoutQuorum(t *testing.T) {
 	// A lease taken before the partition, on a frozen clock: only the
 	// step-down can end it.
 	grantLease(r)
+	// The acks that granted the lease are the last the remotes send: the
+	// partition starts here, so the first quiesced check finds no quorum and
+	// steps down while the lease still holds.
+	r.resetRemoteActivity()
 	if !r.hasValidLease() {
 		t.Fatal("fixture: no lease after a quorum of acks while quiesced")
 	}
@@ -551,12 +555,17 @@ func TestQuiescedLeader_StepsDownWithoutQuorum(t *testing.T) {
 	// The partition means no remote ever acks again. The leader must give
 	// up leadership within a bounded number of quiesce liveness intervals.
 	limit := r.quiesce.livenessInterval * 4
+	leasedBefore := false
 	for i := 0; i < limit && r.state == leader; i++ {
+		leasedBefore = r.hasValidLease()
 		r.tickFunc(r)
 	}
 
 	if r.state == leader {
 		t.Fatalf("quiesced leader never stepped down after %d ticks", limit)
+	}
+	if !leasedBefore {
+		t.Fatal("fixture: the lease had ended before the tick that stepped down")
 	}
 	if r.hasValidLease() {
 		t.Fatal("quiesced leader still holds a read lease")
