@@ -346,15 +346,16 @@ var (
 	// in progress for the shard.
 	ErrSnapshotInProgress = errors.New("quicraft: snapshot already in progress")
 
-	// ErrImportInProgress is returned by StartShard and RemoveData when an
-	// ImportSnapshot or another RemoveData for the same shard is in progress.
-	// An import records a snapshot and compacts the log beneath it, so a node
-	// started over the shard's durable state mid-import would run on a log
-	// removed underneath it; a node started mid-removal would run on data that
-	// is being deleted. The refused call changed nothing and is retried once
-	// the running one returns. After an import the identical StartShard
-	// succeeds; after a RemoveData that retired the replica, StartShard of
-	// that replica ID returns ErrReplicaRetired.
+	// ErrImportInProgress is returned by StartShard, RemoveData and
+	// RelocateReplica when an ImportSnapshot, RemoveData or RelocateReplica of
+	// the same shard is in progress. An import records a snapshot and compacts
+	// the log beneath it, so a node started over the shard's durable state
+	// mid-import would run on a log removed underneath it; a node started
+	// mid-removal would run on data that is being deleted. The refused call
+	// changed nothing and is retried once the running one returns. After an
+	// import the identical StartShard succeeds; after a RemoveData that retired
+	// the replica, StartShard of that replica ID returns ErrReplicaRetired;
+	// after a relocation, StartShard must name the new DataDir.
 	ErrImportInProgress = errors.New("quicraft: snapshot import in progress for shard")
 
 	// ErrRelocateStale is returned by Host.RelocateReplica when the new

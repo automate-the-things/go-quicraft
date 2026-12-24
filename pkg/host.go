@@ -3949,7 +3949,8 @@ type Host struct {
 	// the shard's import lock for that span too, so without this a second,
 	// concurrent start of the same shard found the lock taken and was told an
 	// import was in progress; claiming the start first lets it report the
-	// transient ErrShardNotReady, and leaves ErrImportInProgress to imports.
+	// transient ErrShardNotReady, and leaves ErrImportInProgress to the other
+	// holders of that lock: ImportSnapshot, RemoveData and RelocateReplica.
 	startingShards sync.Map
 
 	// closingShards holds the shards whose teardown has removed their
@@ -13206,10 +13207,10 @@ func (h *Host) SyncRequestSnapshot(ctx context.Context, shardID uint64, opt Snap
 // caller retries.
 //
 // RemoveData does not wait for another operation that holds the shard. It
-// returns ErrImportInProgress while an ImportSnapshot or another RemoveData
-// of the shard runs, and ErrShardNotReady while a StartShard of it runs,
-// whichever replica of the shard that operation is for. Nothing is changed
-// by the refused call; the caller retries.
+// returns ErrImportInProgress while an ImportSnapshot, a RelocateReplica or
+// another RemoveData of the shard runs, and ErrShardNotReady while a
+// StartShard of it runs, whichever replica of the shard that operation is
+// for. Nothing is changed by the refused call; the caller retries.
 func (h *Host) RemoveData(shardID, replicaID uint64) error {
 	// Admit the call into removeDataWG under admitMu: Close sets h.closed and
 	// then takes admitMu.Lock, so every call admitted before that barrier is
