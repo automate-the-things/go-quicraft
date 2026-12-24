@@ -434,9 +434,11 @@ func TestDefaultWriteAcknowledgedOnlyAfterQuorumFsync(t *testing.T) {
 // writemode.WALDurable mode promises (pkg/writemode/mode.go,
 // HostConfig.NotifyCommit): a write is acknowledged once the leader's WAL has
 // persisted it, and not before. On a three-replica shard the leader's fsync of
-// the held write is blocked while both followers are free; the write is not
-// acknowledged within holdWindow, and releasing the leader's fsync
-// acknowledges it.
+// the held write is blocked, and so is the fsync of the same entry on both
+// followers; the write is not acknowledged within holdWindow, and releasing
+// only the leader's fsync acknowledges it while no follower has saved the
+// entry, so the acknowledgement waits for the leader's persist and for
+// nothing else.
 func TestWALDurableWriteAcknowledgedAfterLeaderFsync(t *testing.T) {
 	mode := writemode.WALDurable
 	nodes := startCluster(t, mode)
@@ -452,7 +454,18 @@ func TestWALDurableWriteAcknowledgedAfterLeaderFsync(t *testing.T) {
 	}
 
 	held := []byte("wal-durable-held-proposal")
-	ln.fs.hold(held)
+	var followers []*node
+	for i, n := range nodes {
+		if i != leader {
+			followers = append(followers, n)
+		}
+	}
+	// The followers' fsync of the same entry is held too, so the
+	// acknowledgement cannot come from a follower's save (a quorum commit).
+	for _, n := range nodes {
+		n.fs.hold(held)
+		t.Cleanup(n.fs.unhold)
+	}
 
 	done := acknowledge(ctx, t, ln.host, mode, held)
 
@@ -481,18 +494,27 @@ func TestWALDurableWriteAcknowledgedAfterLeaderFsync(t *testing.T) {
 	case <-time.After(holdWindow):
 	}
 
-	// The leader's fsync returns: the write is durable on the leader.
+	// The leader's fsync returns: the write is durable on the leader. The
+	// followers stay held, so the write is not committed by a quorum.
 	ln.fs.unhold()
 
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Fatalf("write not acknowledged after the leader fsynced entry %d: %v", index, err)
+			t.Fatalf("write not acknowledged after the leader fsynced entry %d while both followers were held: %v", index, err)
 		}
 	case <-time.After(ackTimeout):
-		t.Fatalf("write not acknowledged after the leader fsynced entry %d", index)
+		t.Fatalf("write not acknowledged after the leader fsynced entry %d while both followers were held", index)
 	}
 	if !ln.fs.saved.Load() {
 		t.Fatalf("write acknowledged before the leader's fsync of entry %d completed", index)
+	}
+	for i, f := range followers {
+		if f.fs.saved.Load() {
+			t.Fatalf("follower %d saved entry %d while held: the acknowledgement may have waited for it", i, index)
+		}
+	}
+	for _, f := range followers {
+		f.fs.unhold()
 	}
 }
