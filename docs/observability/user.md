@@ -76,7 +76,7 @@ does.
 Do not enable per-message metrics in production:
 
 ```go
-c.EnablePerMessageMetrics = true // per shard, peer and message type. Debugging only.
+c.EnablePerMessageMetrics = true // set before NewHost; per shard, peer and message type. Debugging only.
 ```
 
 ## Write your own collector
@@ -134,7 +134,7 @@ you want every line in one place.
 | `quicraft_raft_proposals_dropped_total` | Back-pressure reaching clients. |
 | ERROR log "sealed root key was claimed by another loader" | Two processes on one data directory; this barrier may no longer encrypt. |
 | `HealthStatus.DiagnosticsDropped` rising | Your `slog` handler is blocking or far slower than the process logs, so library log lines are being discarded. Fix the handler; the engine itself is not stalled by it. |
-| ERROR log "worker panic recovered, restarting" | An engine worker ended by panic or `Goexit` and was restarted after 100 ms. The shard's `OnShardFailed` carries the typed cause. |
+| ERROR log "worker panic recovered, restarting" | An engine worker ended by panic or `Goexit` and was restarted after 100 ms. If committed work was lost with it, the shard halts and `OnShardFailed` reports it. Otherwise the shards keep running and only this line, with its stack, records the panic: alert on the line itself. |
 | ERROR log containing "notification dropped" | Your `EventListener` is not keeping up and a notification was lost. |
 
 Don't page on these:
@@ -164,9 +164,9 @@ cfg.EventListener = &config.EventListener{
 }
 ```
 
-Leader, campaign, shard-failure, snapshot save/recover and compaction
-notifications run on that dispatcher, one at a time and in order. A handler may
-call any `Host` API except `Close`, but must not wait for a later notification:
+Leader, campaign, shard-failure, snapshot save/recover/reject and
+compaction notifications run on that dispatcher, one at a time and in order. A
+handler may call any `Host` API except `Close`, but must not wait for a later notification:
 `ExecuteOnLeader` does while no leader is known, and the next `OnLeaderUpdated`
 cannot run until the handler returns. Move such work to another goroutine. Every other
 callback (connections, snapshot transfers, disk usage, membership changes, node

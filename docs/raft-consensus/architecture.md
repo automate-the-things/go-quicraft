@@ -188,9 +188,11 @@ shard `Handle` resolves the ReadIndex synchronously, so registering afterwards
 would let `OnReadyToRead` complete and delete the batch key before the aliases
 were attached, stranding every aliased caller until its context deadline.
 
-The leader's heartbeat carries its own monotonic `readIndexCtx`, and **ctx 0 is
-reserved for plain heartbeats**, so an ordinary heartbeat response can never
-satisfy a ReadIndex quorum.
+The leader's heartbeat carries its own monotonic `readIndexCtx`. **Context 0
+means that no ReadIndex is pending**: a regular heartbeat carries it only then,
+so its response never counts for a read. While reads are pending, each regular
+heartbeat carries the latest `readIndexCtx` and so repeats their confirmation
+round.
 
 `LeaseRead` (PhD §6.4) resolves inline while the lease holds, with no heartbeat
 at all. It requires `CheckQuorum` (`ErrLeaseReadRequiresCheckQuorum` otherwise:

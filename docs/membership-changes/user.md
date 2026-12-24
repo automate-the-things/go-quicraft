@@ -76,6 +76,14 @@ err := newHost.StartShard(nil, true, createFn, cfg)
 Add first, then start. A node started with `join = true` before the cluster
 knows about it has nobody to catch up from.
 
+**Growing a shard that has one voter**: the add commits at once and the quorum
+becomes 2, so the shard commits nothing, not even a removal, until the new voter
+runs with the identity you committed and is reachable. When the shard has one
+voter, or cannot spare one, add the node as an observer, wait for its `Match`,
+then promote it, as in
+[Replace a replica](#replace-a-replica-learner-first-then-promote). An observer
+that was added with a wrong value can still be removed.
+
 The identity is required whenever the host has a transport. `RequestAddNode`
 without one returns `ErrMemberIdentityRequired`, and a joiner started without
 an anchor is refused. A member is authorized by its committed identity and by
@@ -100,7 +108,7 @@ Choose by what you want:
 
 - An **observer** is a read replica or a warm standby. It costs a full copy of
   the log.
-- A **witness** is a tiebreaker. It stores no log, so it is cheap to run, and it
+- A **witness** is a tiebreaker. It stores no log data, so it is cheap to run, and it
   lets a two-node cluster elect. Proposing to a witness or reading from one
   returns `ErrInvalidOperation`.
 
@@ -306,15 +314,22 @@ and is permanent; `Membership.RemovedIdentities` lists every banned identity.
 Give the node a new keypair. Reusing its address under a new replica ID is
 fine.
 
-**`*CorruptConfigEntryError` or `*BootstrapEntryMissingError` at startup**: the
-log's own membership record at index 1 is unreadable or absent. The shard
-refuses to start, because a replica that cannot prove its configuration must
-not guess one.
+**`ErrCorruptConfigEntry` or `*BootstrapEntryMissingError` at startup**: a
+membership record in the replica's own log is unreadable, or the one at index 1
+is absent. The shard refuses to start, because a replica that cannot prove its
+configuration must not guess one. On a running shard an unreadable committed
+membership record fails the shard: `OnShardFailed` reports a
+`*CorruptConfigEntryError`, or a `*CommitError` that matches
+`ErrCorruptConfigEntry`.
 
-**An observer restarted at a new address and the leader cannot find it**: there
-is no self-advertisement. The leader learns addresses only from committed
-config changes, so a replica that moves needs an operator-issued change. Use a
-stable advertised `RaftAddress`.
+**An observer or a witness restarted at a new address and the leader cannot find
+it**: a member's new address is learned from its first message, if its
+connection presents the committed identity and its certificate covers the
+address. A voter sends one when it campaigns. A restarted observer or witness
+knows no leader and does not campaign, so it has nothing to send. Adding it
+again does not help (`ErrNodeAlreadyExists`): start it at its committed address,
+or replace it under a new replica ID and a new keypair. The committed address
+stays the old one in every case, so use a stable advertised `RaftAddress`.
 
 **Nothing evicts a node that is down.** That is deliberate: an automatic
 eviction during a partition is how a cluster loses quorum permanently.
