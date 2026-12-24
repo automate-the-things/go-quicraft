@@ -487,25 +487,41 @@ func TestHostClose_UnregistersEachShardOnce(t *testing.T) {
 	}
 }
 
-// panicUnregisterCollector records every lifecycle call and panics in
-// UnregisterShard for one shard.
-type panicUnregisterCollector struct {
+// abortUnregisterCollector records every lifecycle call and runs abort, which
+// does not return, in UnregisterShard for one shard.
+type abortUnregisterCollector struct {
 	lifecycleCollector
 	shardID uint64
+	abort   func()
 }
 
-func (c *panicUnregisterCollector) UnregisterShard(shardID uint64) {
+func (c *abortUnregisterCollector) UnregisterShard(shardID uint64) {
 	c.lifecycleCollector.UnregisterShard(shardID)
 	if shardID == c.shardID {
-		panic("collector UnregisterShard panics")
+		c.abort()
 	}
 }
 
-// TestHostClose_PanickingUnregisterStillUnregistersOthers: a collector whose
-// UnregisterShard panics for one shard during Close ends only that call; the
-// other shards are still unregistered and Close returns.
-func TestHostClose_PanickingUnregisterStillUnregistersOthers(t *testing.T) {
-	pc := &panicUnregisterCollector{shardID: 2}
+// TestHostClose_AbortedUnregisterStillUnregistersOthers: a collector whose
+// UnregisterShard panics or calls runtime.Goexit for one shard during Close
+// ends only that call; the other shards are still unregistered and Close
+// returns. The host's collector wrapper contains a panic by itself; Goexit is
+// the case only unregisterShardMetrics contains.
+func TestHostClose_AbortedUnregisterStillUnregistersOthers(t *testing.T) {
+	for name, abort := range map[string]func(){
+		"panic":  func() { panic("collector UnregisterShard panics") },
+		"Goexit": runtime.Goexit,
+	} {
+		t.Run(name, func(t *testing.T) { checkAbortedUnregister(t, abort) })
+	}
+}
+
+// checkAbortedUnregister closes a host of three shards whose collector ends
+// shard 2's UnregisterShard with abort, and checks that Close returns and
+// each shard was unregistered once.
+func checkAbortedUnregister(t *testing.T, abort func()) {
+	t.Helper()
+	pc := &abortUnregisterCollector{shardID: 2, abort: abort}
 	h, err := NewHost(testHostConfig(t), WithMemoryLogDB(), WithoutTransport(), WithoutEncryption(), WithMetrics(pc))
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
@@ -514,14 +530,20 @@ func TestHostClose_PanickingUnregisterStillUnregistersOthers(t *testing.T) {
 		startLifecycleShard(t, h, id)
 	}
 	closed := make(chan error, 1)
-	go func() { closed <- h.Close() }()
+	go func() {
+		defer close(closed)
+		closed <- h.Close()
+	}()
 	select {
-	case err := <-closed:
+	case err, returned := <-closed:
+		if !returned {
+			t.Fatal("the collector ended the goroutine that called Close")
+		}
 		if err != nil {
 			t.Fatalf("Close: %v", err)
 		}
 	case <-time.After(30 * time.Second):
-		t.Fatal("Close did not return after a collector panicked in UnregisterShard")
+		t.Fatal("Close did not return after a collector call was aborted in UnregisterShard")
 	}
 	calls := pc.snapshot()
 	for _, id := range []uint64{1, 2, 3} {
