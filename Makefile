@@ -785,6 +785,7 @@ ci-fuzz-mutation:
 		  FuzzSplitCombine) base=25000 ;; \
 		  FuzzRecordRoundTrip|FuzzRecordDecodeCrash|FuzzSegmentReplayCrash|\
 		  FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash|FuzzReadWALFormat) base=20000 ;; \
+		  FuzzReplayRecord|FuzzReplayMapBounds) base=400000 ;; \
 		esac; \
 		n=$$((base / $(FUZZ_MUT_DIVISOR))); \
 		if [ "$$n" -lt 1 ]; then n=1; fi; \
