@@ -53,7 +53,6 @@ func TestHostConfig_Validate_RequiredFieldsOnlyPasses(t *testing.T) {
 	}
 }
 
-
 // TestHostConfig_Validate_AcceptsBoundaryValues pins the accepted side of the
 // MaxSnapshotReceiveMemory floor and the NumWorkers cap: the rejection rows
 // alone would also pass if the bound were off by one in the strict direction.

@@ -2733,7 +2733,6 @@ func TestSnapshotPerPeerMemoryCapAppliesEndToEnd(t *testing.T) {
 	}
 }
 
-
 // TestSnapshotReceiveMemoryFloorCoversLargestChunk pins the config floor on
 // MaxSnapshotReceiveMemory to the receiver's own charge for the largest legal
 // chunk: a budget config.Validate accepts must never be one that refuses such
