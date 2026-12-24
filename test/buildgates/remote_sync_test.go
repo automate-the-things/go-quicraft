@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -39,10 +40,17 @@ done
 if [ "$FAKE_FAIL" = installer ]; then echo 'exit 1'; else echo 'exit 0'; fi >"$out"
 `
 
-// remoteHost is a fake remote host on this machine.
+// remoteFakeRsync records its arguments, one per line, and sends nothing.
+const remoteFakeRsync = `#!/bin/sh
+printf '%s\n' "$@" >"$FAKE_RSYNC_LOG"
+`
+
+// remoteHost is a fake remote host on this machine. localBin and remoteBin
+// lead the local PATH and are the remote one.
 type remoteHost struct {
-	home, log string
-	env       []string
+	home, log           string
+	localBin, remoteBin string
+	env                 []string
 }
 
 // newRemoteHost makes a host whose PATH holds the named tools of this machine
@@ -69,7 +77,7 @@ func newRemoteHost(t *testing.T, tools ...string) remoteHost {
 			t.Fatalf("link %s: %v", tool, err)
 		}
 	}
-	h := remoteHost{home: home, log: filepath.Join(home, "ssh.log")}
+	h := remoteHost{home: home, log: filepath.Join(home, "ssh.log"), localBin: localBin, remoteBin: remoteBin}
 	h.env = []string{
 		"PATH=" + localBin + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"FAKE_SSH_LOG=" + h.log, "FAKE_REMOTE_HOME=" + home, "FAKE_REMOTE_PATH=" + remoteBin,
@@ -114,6 +122,93 @@ func TestRemoteSync_SendsTheDevcontainer(t *testing.T) {
 	}
 	if !strings.HasSuffix(stdout, local) {
 		t.Errorf("the remote make does not print the local tag %s:\n%s", local, stdout)
+	}
+}
+
+// TestRemoteSync_HandsOverTheFilterAndTheTag checks the rsync arguments and the
+// remote make line without a real rsync, which the CI image does not hold.
+// Which files a filter lets through, only TestRemoteSync_SendsTheDevcontainer
+// proves, with the real one.
+func TestRemoteSync_HandsOverTheFilterAndTheTag(t *testing.T) {
+	const sum = "0123abcd"
+	for _, tc := range []struct {
+		name, target string
+		env, args    []string
+		noGit        bool
+		tag          string // the IT_TAG handed on; empty for the local hash
+	}{
+		{name: "computed tag", target: "it-image"},
+		{name: "tag on the command line", target: "it-image", args: []string{"IT_TAG=given"}, tag: "given"},
+		{name: "tag in the environment", target: "it-image", env: []string{"IT_TAG=given"}, tag: "given"},
+		{name: "empty tag in the environment", target: "it-image", env: []string{"IT_TAG="}},
+		{name: "given tag without .git", target: "it-image", args: []string{"IT_TAG=given"}, noGit: true, tag: "given"},
+		{name: "no tag without .git", target: "help", noGit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRemoteHost(t, "mkdir")
+			rsyncLog := filepath.Join(h.home, "rsync.log")
+			writeFile(t, filepath.Join(h.localBin, "rsync"), remoteFakeRsync, 0o755)
+			writeFile(t, filepath.Join(h.remoteBin, "make"), "#!/bin/sh\n", 0o755)
+			dir := newImageTagTree(t)
+			want := "make " + tc.target
+			switch {
+			case tc.tag != "":
+				want += " IT_TAG=" + tc.tag
+			case !tc.noGit:
+				local := imageTagRun(t, dir, "make", "-s", "--no-print-directory", "it-image", "APK_INDEX_SUM="+sum)
+				want += " IT_TAG=" + strings.TrimPrefix(local, "go-quicraft-ci-it:")
+			}
+			want += " APK_INDEX_SUM=" + sum
+			if tc.noGit {
+				if err := os.RemoveAll(filepath.Join(dir, ".git")); err != nil {
+					t.Fatalf("remove the fixture's repository: %v", err)
+				}
+			}
+
+			env := slices.Concat(h.env, []string{"FAKE_RSYNC_LOG=" + rsyncLog}, tc.env)
+			args := append([]string{"--no-print-directory", "remote-" + tc.target, "REMOTE_HOST=host.example",
+				"REMOTE_USER=", "REMOTE_WORKDIR=" + h.home + "/tree", "APK_INDEX_SUM=" + sum}, tc.args...)
+			if stdout, stderr, err := imageTagExec(t, dir, env, "make", args...); err != nil {
+				t.Fatalf("make remote-%s: %v\n%s%s", tc.target, err, stdout, stderr)
+			}
+
+			log := strings.TrimSpace(readFile(t, h.log))
+			got := strings.Join(strings.Fields(log[strings.LastIndex(log, "&&")+len("&&"):]), " ")
+			if got != want {
+				t.Errorf("the remote command is %q, want %q", got, want)
+			}
+			checkRemoteFilter(t, strings.Split(strings.TrimSpace(readFile(t, rsyncLog)), "\n"), "host.example:"+h.home+"/tree/")
+		})
+	}
+}
+
+// checkRemoteFilter checks the rsync arguments: the first rule that matches a
+// path wins, so build/docker must be included before build is excluded.
+func checkRemoteFilter(t *testing.T, args []string, dest string) {
+	t.Helper()
+	var rules, buildRules []string
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] != "--include" && args[i] != "--exclude" {
+			continue
+		}
+		rule := args[i] + " " + args[i+1]
+		rules = append(rules, rule)
+		if strings.HasPrefix(strings.TrimPrefix(args[i+1], "/"), "build") {
+			buildRules = append(buildRules, rule)
+		}
+	}
+	want := []string{"--exclude build/coverage", "--include /build/", "--include /build/docker/", "--exclude /build/*", "--exclude build"}
+	if !slices.Equal(buildRules, want) {
+		t.Errorf("the rsync rules for build are %q, want %q", buildRules, want)
+	}
+	if !slices.Contains(rules, "--exclude .git") {
+		t.Errorf("rsync does not exclude .git: %q", rules)
+	}
+	if !slices.Contains(args, "--delete") {
+		t.Errorf("rsync does not get --delete, so the remote tree is no mirror: %q", args)
+	}
+	if n := len(args); n < 2 || args[n-2] != "./" || args[n-1] != dest {
+		t.Errorf("rsync does not send ./ to %s: %q", dest, args)
 	}
 }
 
