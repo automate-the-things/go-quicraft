@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -365,5 +366,91 @@ func TestAutoSnapshot_DisabledNeverSnapshots(t *testing.T) {
 	if saves := s.saveIndices(); len(saves) != 1 {
 		t.Fatalf("after SyncRequestSnapshot the shard took %d snapshots %v, want 1",
 			len(saves), saves)
+	}
+}
+
+// startAutoSnapHostWithConfig is startAutoSnapHost with a caller-built shard
+// config.
+func startAutoSnapHostWithConfig(t *testing.T, s *autoSnapSM, cfg config.Config) *Host {
+	t.Helper()
+	h, err := newDirLockTestHost(t, t.TempDir(), t.TempDir(), 1)
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	create := func(_, _ uint64) interface{} { return s }
+	if err := h.StartShard(map[uint64]string{autoSnapReplicaID: "127.0.0.1:5000"}, false,
+		create, cfg); err != nil {
+		mustCloseHost(t, h)
+		t.Fatalf("StartShard: %v", err)
+	}
+	waitForLeader(t, h, autoSnapShardID)
+	return h
+}
+
+// autoSnapLogBytesLimit is the MaxInMemLogSize of the byte-trigger tests: its
+// default SnapshotLogBytes is half of it.
+const autoSnapLogBytesLimit = 64 * 1024
+
+// autoSnapLogBytesProposals commands of about 512 bytes pass the default
+// byte trigger and stay below the limit itself.
+const autoSnapLogBytesProposals = 80
+
+// proposeAutoSnapLarge proposes one command of about 512 bytes, so the log
+// passes the byte trigger after a few dozen entries.
+func proposeAutoSnapLarge(ctx context.Context, t *testing.T, h *Host, i int) {
+	t.Helper()
+	cmd := []byte(fmt.Sprintf("key-%04d %s", i, strings.Repeat("v", 512)))
+	if _, err := h.SyncPropose(ctx, autoSnapShardID, cmd); err != nil {
+		t.Fatalf("SyncPropose %d: %v", i, err)
+	}
+}
+
+// TestAutoSnapshot_DisabledStillSnapshotsByLogBytes pins what the
+// SnapshotsDisabled comment says: it turns only the entry-count trigger off.
+// With MaxInMemLogSize set, SnapshotLogBytes defaults to half of it and still
+// requests a snapshot.
+func TestAutoSnapshot_DisabledStillSnapshotsByLogBytes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	s := &autoSnapSM{}
+	cfg := autoSnapShardConfig(config.SnapshotsDisabled)
+	cfg.MaxInMemLogSize = autoSnapLogBytesLimit
+	h := startAutoSnapHostWithConfig(t, s, cfg)
+	defer mustCloseHost(t, h)
+
+	// The same proposals as the NoLimit test below, so that test's "none" is
+	// past the byte trigger.
+	for i := 0; i < autoSnapLogBytesProposals; i++ {
+		proposeAutoSnapLarge(ctx, t, h, i)
+	}
+	waitAutoSnap(ctx, t, "a snapshot requested by SnapshotLogBytes", func() bool {
+		return len(s.saveIndices()) > 0
+	})
+}
+
+// TestAutoSnapshot_DisabledAndLogBytesNoLimitNeverSnapshots pins the
+// manual-only setting: SnapshotsDisabled together with SnapshotLogBytes =
+// NoLimit takes no snapshot on its own, even past the byte trigger the
+// previous test reaches.
+func TestAutoSnapshot_DisabledAndLogBytesNoLimitNeverSnapshots(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	s := &autoSnapSM{}
+	cfg := autoSnapShardConfig(config.SnapshotsDisabled)
+	cfg.MaxInMemLogSize = autoSnapLogBytesLimit
+	cfg.SnapshotLogBytes = config.NoLimit
+	h := startAutoSnapHostWithConfig(t, s, cfg)
+	defer mustCloseHost(t, h)
+
+	// About 1.3 times the default byte trigger of half the limit, and below
+	// the limit itself, where the rate limiter would refuse proposals: no
+	// snapshot frees this log.
+	for i := 0; i < autoSnapLogBytesProposals; i++ {
+		proposeAutoSnapLarge(ctx, t, h, i)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if saves := s.saveIndices(); len(saves) != 0 {
+		t.Fatalf("SnapshotsDisabled with SnapshotLogBytes = NoLimit took %d snapshots %v "+
+			"on its own, want none", len(saves), saves)
 	}
 }
