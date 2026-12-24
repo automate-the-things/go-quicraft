@@ -1016,18 +1016,34 @@ func TestEarlyData_ReconnectingNodeSendsNone(t *testing.T) {
 		})
 	}
 	delivered(0, "no message reached the peer over the first connection")
+	pooled := func() *quic.Conn {
+		a.tr.connMu.Lock()
+		defer a.tr.connMu.Unlock()
+		return a.tr.conns[target]
+	}
+	first := pooled()
+	if first == nil {
+		t.Fatal("no pooled connection after the first dial")
+	}
 	if !a.tr.CloseTarget(target) {
 		t.Fatal("CloseTarget found no connection to close")
 	}
+	// A message still in flight on the first connection can arrive after
+	// CloseTarget, so a delivery alone does not show that the second dial
+	// has happened: wait for its connection before counting deliveries.
+	var second *quic.Conn
+	pollUntil(t, peerProofTestDeadline, 20*time.Millisecond,
+		"no second connection was pooled for the peer after CloseTarget", func() bool {
+			a.replicate(1, 2)
+			second = pooled()
+			return second != nil && second != first
+		})
 	before := b.h.batchCount.Load()
 	delivered(before, "no message reached the peer over the second connection")
-	a.tr.connMu.Lock()
-	conn := a.tr.conns[target]
-	a.tr.connMu.Unlock()
-	if conn == nil {
-		t.Fatal("no pooled connection after the second dial")
+	if got := pooled(); got != second {
+		t.Fatal("the second connection was replaced before the delivery over it")
 	}
-	cs := conn.ConnectionState()
+	cs := second.ConnectionState()
 	if cs.TLS.DidResume {
 		t.Fatal("the second dial resumed the TLS session")
 	}
