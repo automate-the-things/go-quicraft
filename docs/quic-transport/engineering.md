@@ -43,7 +43,7 @@ The transport is implemented in `pkg/internal/transport/` as a concrete
 `QUICTransport` type. There is no `Transport` interface: the engine holds
 `*QUICTransport` directly, because there is one implementation and the send path
 is hot. The underlying QUIC library is
-[quic-go](https://github.com/quic-go/quic-go) v0.66.0 (see `go.mod`).
+[quic-go](https://github.com/quic-go/quic-go) v0.67.0 (see `go.mod`).
 v0.60.0 is a hard floor, not merely the current requirement: below it, packet
 protection is built with the general `cipher.NewGCM` and a process panics under
 `GODEBUG=fips140=only`. See
@@ -261,10 +261,16 @@ is still pending, in the critical section that removes the entry; every other
 exit removes it. A dial whose connection the sweep took fails with a plain dial
 error (`errMemberClosed`), not a remembered refusal, so the next send dials at
 once. Inbound connections are already visible before their proof exchange:
-`publishInboundConn` runs before `verifyInboundPeer`. So every connection with
-the member that outlives the call had its proof judged by a `Verify` call that
-started after the call did; a caller that means to refuse the member changes what
-its hook answers first, then calls.
+`publishInboundConn` runs before `verifyInboundPeer`, and an inbound exchange the
+call ends is not counted or reported as a refusal: `refuseInboundPeer` skips the
+report when the connection was already closed locally with `QUICErrMemberClosed`.
+A connection not yet registered when the sweep runs (a dial before its identity
+pin passes, an inbound before `publishInboundConn`) is not closed. With a peer
+verifier configured, such a connection's `Verify` starts after the sweep, so a
+caller that means to refuse the member changes what its hook answers first, then
+calls. `CloseMember` returns the number of connections it closed that were still
+open when it collected them, so a second call right after the first returns 0
+even while a closed connection is still being torn down.
 
 ### Connection close codes
 
@@ -285,7 +291,7 @@ the code stays distinct per verdict because that is the protocol contract.
 | `0x8` | `QUICErrPeerRemoved` | A committed membership change removed this peer |
 | `0x9` | `QUICErrDialIdentity` | The peer did not present the identity bound to the destination: a fresh dial that failed the pin, or a pooled connection whose peer is no longer bound at the address (`replaceUnboundPeer`) |
 | `0xA` | `QUICErrPeerProof` | The peer-verification exchange refused the peer: no proof, a proof the hook refused, a late frame, or a connection that used 0-RTT (see [Peer verification](#peer-verification)) |
-| `0xB` | `QUICErrMemberClosed` | `CloseMember` closed this member's connections; it stays a member and its next connection runs the handshake and peer proof again |
+| `0xB` | `QUICErrMemberClosed` | `CloseMember` closed this member's connections; it stays a member and its next connection runs the handshake and peer proof again. The end that closes does not count a proof exchange it cut as a refusal; the remote end of a swept exchange can report a refusal of its own (a dial whose exchange ends that way) and then waits its 1 s `dialRefusalCooldown` before dialing again |
 
 Stream-level codes: `QUICStreamErrReceiverGone` (`0x1`) means this receiver has
 abandoned the stream, `QUICStreamErrShutdown` (`0x2`) cancels a snapshot write

@@ -1,0 +1,8 @@
+# Wire types: the Message.Type, Entry.Type and ConfigChange.Type values
+# MarshalTo and UnmarshalFrom accept, probed from 0 to 1023. Regenerate with
+#   go test ./pkg/proto/ -run TestWireTypesGolden -update
+# A changed set needs a WireVersion bump; scripts/check-wire-version.sh fails
+# the release otherwise.
+message 0-29
+entry 0-4,16-20
+config-change 0-5

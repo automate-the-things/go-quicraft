@@ -15,6 +15,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
@@ -296,6 +297,28 @@ func (e *Engine) SetPlaintextHostRoute() {
 	e.snapshots.plaintextHostRoute = true
 }
 
+// HoldSnapshotPurge waits for an epoch purge in progress to finish and keeps
+// new ones from starting until release is called. The snapshot worker's
+// purge and the host's retention purge after a key rotation both hold it from
+// the floor scan to the key purge. RelocateReplica holds it
+// while it moves a replica's recorded snapshot path: a scan that captured the
+// replica at its old directory ends while that directory still exists, and a
+// later scan reads the new path from the LogDB.
+//
+// The wait ends with ctx: when ctx is done while the lock is held elsewhere,
+// HoldSnapshotPurge returns ctx's error and holds nothing. A holder whose
+// barrier provider blocks until shutdown therefore cannot stall a caller
+// that Close cancels. A free lock is taken even under a done ctx, so a done
+// ctx makes the call a try that never waits. The snapshot worker's purge
+// after a save does not wait: it is skipped while the lock is held. release
+// is idempotent.
+func (e *Engine) HoldSnapshotPurge(ctx context.Context) (release func(), err error) {
+	if !e.snapshots.holdPurge(ctx.Done()) {
+		return nil, ctx.Err()
+	}
+	return sync.OnceFunc(e.snapshots.releasePurge), nil
+}
+
 // GlobalSafePurgeFloor returns the minimum barrier epoch still required by
 // any retained encrypted snapshot (across all shards) or any live WAL
 // record. DEKs for epochs strictly below this floor can be safely purged.
@@ -517,8 +540,8 @@ func releaseGlobalRateLimitLocked(node *Node) {
 
 // DeliverMessage routes a WIRE-RECEIVED Raft message to the target shard's
 // node inbox for processing by the step worker. Returns true if the
-// message was delivered, false if the shard is not loaded or the
-// inbox is full.
+// message was delivered, false if the shard is not loaded, its node has
+// failed, or the inbox is full.
 //
 // This is the transport's entry point and the message is stamped
 // OriginRemote (see Node.Deliver). Locally injected control messages must

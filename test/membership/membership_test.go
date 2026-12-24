@@ -386,6 +386,27 @@ func TestRetry_PendingConfigChangeIsRetried(t *testing.T) {
 	}
 }
 
+// TestRetry_SuccessNeedsNoRead: an attempt that returns nil ends the loop
+// without a read. A second voter added to a one-voter shard leaves no quorum for
+// a read until the caller starts that voter, after Drive returned.
+func TestRetry_SuccessNeedsNoRead(t *testing.T) {
+	calls, reads := 0, 0
+	read := func(context.Context) (*quicraft.Membership, error) {
+		reads++
+		return nil, quicraft.ErrNotLeader
+	}
+	err := membership.Drive("add", 300*time.Millisecond,
+		scriptedAttempt(&calls, nil),
+		read,
+		membership.AddNodeLanded(2, "127.0.0.1:59436"))
+	if err != nil {
+		t.Fatalf("a request that succeeded must be returned as nil, got: %v", err)
+	}
+	if calls != 1 || reads != 0 {
+		t.Errorf("attempts = %d, reads = %d, want 1 and 0", calls, reads)
+	}
+}
+
 // TestRetry_FailedReadIsNotEvidence: a membership read that errors neither
 // confirms nor refutes; the loop keeps going and lands on the next read.
 func TestRetry_FailedReadIsNotEvidence(t *testing.T) {
