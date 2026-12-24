@@ -393,6 +393,16 @@ func TestProposeEntry_QueueFullRollback_RacesSweeper(t *testing.T) {
 	// sweep and the rollback race for the same claim.
 	stop := make(chan struct{})
 	var sweeperWG sync.WaitGroup
+	// Deferred after h.Close, so it runs first: a failed check stops and
+	// joins the sweeper before the host closes under it.
+	var stopOnce sync.Once
+	stopSweeper := func() {
+		stopOnce.Do(func() {
+			close(stop)
+			sweeperWG.Wait()
+		})
+	}
+	defer stopSweeper()
 	sweeperWG.Add(1)
 	go func() {
 		defer sweeperWG.Done()
@@ -458,8 +468,7 @@ func TestProposeEntry_QueueFullRollback_RacesSweeper(t *testing.T) {
 			sweeperWins++
 		}
 	}
-	close(stop)
-	sweeperWG.Wait()
+	stopSweeper()
 
 	if rollbacks == 0 {
 		t.Fatal("no queue-full rollback was exercised")

@@ -20,6 +20,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sort"
@@ -399,7 +400,11 @@ func TestPeerProof_AcceptLoopNotBlocked(t *testing.T) {
 	t.Cleanup(func() { close(stuckHook.block) })
 
 	go func() { _, _ = stuck.tr.getConnection(a.addr(), "") }()
+	proveDeadline := time.Now().Add(10 * time.Second)
 	for stuckHook.proves.Load() == 0 {
+		if time.Now().After(proveDeadline) {
+			t.Fatal("the stuck peer never began its proof exchange")
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	start := time.Now()
@@ -579,6 +584,11 @@ func TestPeerProof_ZeroRTTRefused(t *testing.T) {
 			covered, traced := trace.covered(msgID, frameLen)
 			return covered && held.zeroRTTWritten.Load() >= traced
 		})
+	// A failed or short write lost a datagram quic-go traced as sent: the
+	// frame may then not have left as early data at all.
+	if err := held.writeFaults(); err != nil {
+		t.Fatalf("before the read gate opened: %v", err)
+	}
 	held.releaseReads()
 	select {
 	case <-early.HandshakeComplete():
@@ -601,7 +611,7 @@ func TestPeerProof_ZeroRTTRefused(t *testing.T) {
 	}
 	// The acceptor refuses as soon as its handshake completes, so the write
 	// may already meet its close; any other write error fails the test.
-	if err := writePeerProofFrame(proofStream, proof); err != nil {
+	if err := writePeerProofFrame(proofStream, DefaultWireWindow(), proof); err != nil {
 		var closed *quic.ApplicationError
 		if !errors.As(err, &closed) || !closed.Remote || closed.ErrorCode != QUICErrPeerProof {
 			t.Fatalf("write the proof frame: %v", err)
@@ -651,6 +661,15 @@ type heldReadsConn struct {
 	closeFn   func()
 	// zeroRTTWritten counts the 0-RTT packets in datagrams written in full.
 	zeroRTTWritten atomic.Int64
+	// badWrites counts the datagrams whose write failed or was short: a
+	// traced packet such a datagram carried never reached the wire, and a
+	// later retransmission could still bring zeroRTTWritten up to the
+	// traced count, so the count alone does not prove every traced packet
+	// left.
+	badWrites atomic.Int64
+	// failWrites, while positive, makes the next writes fail without
+	// reaching the socket, one per unit (a test of the recording itself).
+	failWrites atomic.Int32
 }
 
 func newHeldReadsConn(conn net.PacketConn) *heldReadsConn {
@@ -672,11 +691,29 @@ func (c *heldReadsConn) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 func (c *heldReadsConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	n, err := c.conn.WriteTo(b, addr)
-	if err == nil && n == len(b) {
-		c.zeroRTTWritten.Add(int64(zeroRTTPackets(b)))
+	if n := c.failWrites.Load(); n > 0 && c.failWrites.CompareAndSwap(n, n-1) {
+		c.badWrites.Add(1)
+		return 0, errInjectedWrite
 	}
+	n, err := c.conn.WriteTo(b, addr)
+	if err != nil || n != len(b) {
+		c.badWrites.Add(1)
+		return n, err
+	}
+	c.zeroRTTWritten.Add(int64(zeroRTTPackets(b)))
 	return n, err
+}
+
+// errInjectedWrite is the error of a write failWrites fails.
+var errInjectedWrite = errors.New("injected UDP write failure")
+
+// writeFaults returns an error naming the failed or short writes recorded so
+// far, or nil when every datagram was written in full.
+func (c *heldReadsConn) writeFaults() error {
+	if n := c.badWrites.Load(); n != 0 {
+		return fmt.Errorf("%d UDP writes failed or were short", n)
+	}
+	return nil
 }
 
 func (c *heldReadsConn) Close() error {
@@ -814,4 +851,140 @@ func quicVarint(b []byte, pos int) (uint64, int) {
 		v = v<<8 | uint64(b[pos+i])
 	}
 	return v, n
+}
+
+// TestEarlyData_MessageFrameRefusedAndCounted: a Raft message frame that a
+// resumed client sends as 0-RTT early data to a node with Enable0RTT and no
+// peer-verification hook is refused by handleStream's own 0-RTT check and
+// counted there, and never reaches the handler.
+func TestEarlyData_MessageFrameRefusedAndCounted(t *testing.T) {
+	mtls := testMTLSConfig(t)
+	receiver := newPeerNode(t, mtls, nil, func(c *Config) { c.Enable0RTT = true })
+	pair, err := buildMTLSTLS(mtls, nil)
+	if err != nil {
+		t.Fatalf("buildMTLSTLS: %v", err)
+	}
+	addr := receiver.addr()
+	qcfg := &quic.Config{MaxIdleTimeout: 10 * time.Second, HandshakeIdleTimeout: 5 * time.Second, Allow0RTT: true}
+	ctx, cancel := context.WithTimeout(context.Background(), peerProofTestDeadline)
+	defer cancel()
+
+	// Warm-up: a full handshake, held open until its session ticket is in
+	// the client cache.
+	warm, err := quic.DialAddrEarly(ctx, addr, pair.client, qcfg)
+	if err != nil {
+		t.Fatalf("warm-up dial: %v", err)
+	}
+	<-warm.HandshakeComplete()
+	pollUntil(t, 5*time.Second, 5*time.Millisecond, "no session ticket cached after the warm-up handshake",
+		func() bool {
+			_, ok := pair.client.ClientSessionCache.Get("127.0.0.1")
+			return ok
+		})
+	_ = warm.CloseWithError(0, "warm-up done")
+
+	early, err := quic.DialAddrEarly(ctx, addr, pair.client, qcfg)
+	if err != nil {
+		t.Fatalf("early dial: %v", err)
+	}
+	defer func() { _ = early.CloseWithError(0, "done") }()
+	stream, err := early.OpenStream()
+	if err != nil {
+		t.Fatalf("open the message stream: %v", err)
+	}
+	if err := WriteFrame(stream, buildBatchPayload(t, 42, ""), FlagNone); err != nil {
+		t.Fatalf("write the early message frame: %v", err)
+	}
+	select {
+	case <-early.HandshakeComplete():
+	case <-ctx.Done():
+		t.Fatal("the resumed handshake never completed")
+	}
+	if !early.ConnectionState().Used0RTT {
+		t.Fatal("resumption did not use 0-RTT; the refusal cannot be exercised")
+	}
+	pollUntil(t, 5*time.Second, 5*time.Millisecond, "the early message frame was not refused and counted",
+		func() bool { return receiver.tr.zeroRTTRefusals.Load() >= 1 })
+	if got := receiver.h.batchCount.Load(); got != 0 {
+		t.Fatalf("the handler received %d batches sent as early data", got)
+	}
+}
+
+// TestEarlyData_ResumingNodeSendsNone: a node with Enable0RTT that dials a
+// peer again resumes its TLS session but sends no early data: the resumed
+// connection did not use 0-RTT, and the peer's message path refused nothing.
+func TestEarlyData_ResumingNodeSendsNone(t *testing.T) {
+	mtls := testMTLSConfig(t)
+	zeroRTT := func(c *Config) { c.Enable0RTT = true }
+	a := newPeerNode(t, mtls, nil, zeroRTT)
+	b := newPeerNode(t, mtls, nil, zeroRTT)
+	target := b.addr()
+	a.reg.Register(1, 2, target)
+	delivered := func(after int64, what string) {
+		t.Helper()
+		pollUntil(t, peerProofTestDeadline, 20*time.Millisecond, what, func() bool {
+			a.replicate(1, 2)
+			return b.h.batchCount.Load() > after
+		})
+	}
+	delivered(0, "no message reached the peer over the first connection")
+	pollUntil(t, 5*time.Second, 5*time.Millisecond, "no session ticket cached after the first connection",
+		func() bool {
+			_, ok := a.tr.currentTLS().client.ClientSessionCache.Get("127.0.0.1")
+			return ok
+		})
+	if !a.tr.CloseTarget(target) {
+		t.Fatal("CloseTarget found no connection to close")
+	}
+	before := b.h.batchCount.Load()
+	delivered(before, "no message reached the peer over the resumed connection")
+	a.tr.connMu.Lock()
+	conn := a.tr.conns[target]
+	a.tr.connMu.Unlock()
+	if conn == nil {
+		t.Fatal("no pooled connection after the second dial")
+	}
+	cs := conn.ConnectionState()
+	if !cs.TLS.DidResume {
+		t.Fatal("the second dial did not resume the session; early data cannot be exercised")
+	}
+	if cs.Used0RTT {
+		t.Fatal("the resumed connection sent early data")
+	}
+	if got := b.tr.zeroRTTRefusals.Load(); got != 0 {
+		t.Fatalf("the peer refused %d message frames that arrived as early data", got)
+	}
+}
+
+// TestHeldReadsConn_RecordsFailedWrite: a failed write followed by a good one
+// is caught by writeFaults, and only the good write's 0-RTT packet counts.
+func TestHeldReadsConn_RecordsFailedWrite(t *testing.T) {
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	held := newHeldReadsConn(udp)
+	defer func() { _ = held.Close() }()
+	// One QUIC v1 0-RTT long-header packet: empty connection IDs, a
+	// one-byte Length and a one-byte payload.
+	datagram := []byte{0xc0 | 1<<4, 0, 0, 0, 1, 0, 0, 1, 0}
+	if n := zeroRTTPackets(datagram); n != 1 {
+		t.Fatalf("the test datagram holds %d 0-RTT packets, want 1", n)
+	}
+	if err := held.writeFaults(); err != nil {
+		t.Fatalf("before any write: %v", err)
+	}
+	held.failWrites.Store(1)
+	if _, err := held.WriteTo(datagram, udp.LocalAddr()); !errors.Is(err, errInjectedWrite) {
+		t.Fatalf("the injected write returned %v, want %v", err, errInjectedWrite)
+	}
+	if _, err := held.WriteTo(datagram, udp.LocalAddr()); err != nil {
+		t.Fatalf("the good write failed: %v", err)
+	}
+	if err := held.writeFaults(); err == nil {
+		t.Fatal("the failed write was not caught")
+	}
+	if got := held.zeroRTTWritten.Load(); got != 1 {
+		t.Fatalf("%d 0-RTT packets counted as written, want 1 (the good write's)", got)
+	}
 }

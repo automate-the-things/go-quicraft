@@ -1099,7 +1099,13 @@ func TestRollback_DeletesHigherSegmentsBeforeCuttingTheCheckpoint(t *testing.T) 
 	writeBatchBytes("active segment")
 
 	seg0Path := filepath.Join(shard.dir, segmentFilename(cp.segID))
-	seg0Size := statSize(t, seg0Path)
+	// shard.mu is held: no helper that can fail the test runs here.
+	seg0Info, err := defaultFS().Stat(seg0Path)
+	if err != nil {
+		shard.mu.Unlock()
+		t.Fatalf("Stat %s: %v", seg0Path, err)
+	}
+	seg0Size := seg0Info.Size()
 	if seg0Size <= cp.fileOffset+int64(cp.blockOffset) {
 		shard.mu.Unlock()
 		t.Fatalf("fixture: segment %d is %d bytes, not past the checkpoint end %d",

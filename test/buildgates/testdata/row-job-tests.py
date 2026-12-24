@@ -29,6 +29,8 @@ whose base commit holds the rows and whose head commit adds one more:
   R15 (LOCAL) a pull request authored by dependabot[bot] on a non-row
       branch, no label: green.
   R16 (LOCAL) an author login that only resembles dependabot[bot]: red.
+  F1  git, run in the test repository, reads every gitFixtureSettings value
+      of git_fixture_test.go (#1202): no background gc or maintenance.
 
 Run: python3 -I test/buildgates/testdata/row-job-tests.py [ci.yml]
 """
@@ -100,8 +102,30 @@ def git(repo, *args):
                         "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"})
 
 
+# GIT_FIXTURE_SETTINGS are gitFixtureSettings of git_fixture_test.go (#1202):
+# `git commit` can start a detached `git maintenance run --auto` or
+# `git gc --auto`, which goes on writing into .git/objects after the command
+# returns, while the temporary directory is being removed.
+GIT_FIXTURE_SETTINGS = [("gc.auto", "0"), ("gc.autoDetach", "false"),
+                        ("maintenance.auto", "false"), ("receive.autogc", "false")]
+
 ENV = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent",
-       "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+       "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+       "GIT_CONFIG_COUNT": str(len(GIT_FIXTURE_SETTINGS))}
+for _i, (_k, _v) in enumerate(GIT_FIXTURE_SETTINGS):
+    ENV[f"GIT_CONFIG_KEY_{_i}"], ENV[f"GIT_CONFIG_VALUE_{_i}"] = _k, _v
+
+
+def fixture_settings(r):
+    """F1: git, run in the repository under ENV, reads every setting of
+    gitFixtureSettings. They are listed again here, so the check does not
+    shrink with GIT_FIXTURE_SETTINGS."""
+    for key, want in [("gc.auto", "0"), ("gc.autoDetach", "false"),
+                      ("maintenance.auto", "false"), ("receive.autogc", "false")]:
+        got = subprocess.run(["git", "-C", r, "config", "--get", key], capture_output=True,
+                             text=True, env=ENV).stdout.strip()
+        check(got == want, f"F1 git reads {key} = {got!r}, want {want!r}: a background gc or "
+              "maintenance run can still write into .git/objects while the directory is removed")
 
 
 def repo(tmp):
@@ -167,6 +191,7 @@ def main():
     body = script(job)
     with tempfile.TemporaryDirectory() as tmp:
         r, base = repo(tmp)
+        fixture_settings(r)
         rc, out = run(body, r, "row/41-store", base)
         check(rc == 0 and "docs/SPEC.md" in out, f"R1 row #41 in a SPEC table: green (rc {rc})")
         rc, out = run(body, r, "row/88-barrier", base)
