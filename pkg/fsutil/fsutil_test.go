@@ -302,16 +302,16 @@ func (s *seamFS) syncDir(dir string) error {
 }
 
 // TestMkdirAllSyncedWith covers the composition every durable directory
-// creation needs: record the deepest pre-existing ancestor, create, then fsync
-// each created directory (deepest first) and finally the pre-existing parent
-// whose entry for the topmost new directory must become durable.
+// creation needs: record the deepest pre-existing ancestor, fsync its parent,
+// then create each missing level top-down, fsyncing the directory that holds
+// its entry before the next level is created, and finally fsync the leaf.
 func TestMkdirAllSyncedWith(t *testing.T) {
-	t.Run("new chain is synced leaf first up to the pre-existing parent", func(t *testing.T) {
+	t.Run("new chain is created top-down, each entry synced before the next level", func(t *testing.T) {
 		s := newSeamFS("/", "/data")
 		if err := MkdirAllSyncedWith(s, s.syncDir, filepath.FromSlash("/data/a/b"), 0o750); err != nil {
 			t.Fatalf("MkdirAllSyncedWith: %v", err)
 		}
-		want := []string{"mkdir /data/a/b", "sync /data/a/b", "sync /data/a", "sync /data"}
+		want := []string{"sync /", "mkdir /data/a", "sync /data", "mkdir /data/a/b", "sync /data/a", "sync /data/a/b"}
 		if !reflect.DeepEqual(s.log, want) {
 			t.Fatalf("calls %v, want %v", s.log, want)
 		}
@@ -320,12 +320,12 @@ func TestMkdirAllSyncedWith(t *testing.T) {
 		}
 	})
 
-	t.Run("existing directory syncs itself and its parent", func(t *testing.T) {
+	t.Run("existing directory syncs its parent and itself", func(t *testing.T) {
 		s := newSeamFS("/", "/data", "/data/a")
 		if err := MkdirAllSyncedWith(s, s.syncDir, filepath.FromSlash("/data/a"), 0o700); err != nil {
 			t.Fatalf("MkdirAllSyncedWith: %v", err)
 		}
-		want := []string{"mkdir /data/a", "sync /data/a", "sync /data"}
+		want := []string{"sync /data", "mkdir /data/a", "sync /data/a"}
 		if !reflect.DeepEqual(s.log, want) {
 			t.Fatalf("calls %v, want %v", s.log, want)
 		}
@@ -353,7 +353,7 @@ func TestMkdirAllSyncedWith(t *testing.T) {
 		if err := MkdirAllSyncedWith(s, syncDir, path, 0o700); err != nil {
 			t.Fatalf("repeated call: %v", err)
 		}
-		want := []string{"mkdir /data/a", "sync /data/a", "sync /data"}
+		want := []string{"sync /data", "mkdir /data/a", "sync /data/a"}
 		if !reflect.DeepEqual(s.log, want) {
 			t.Fatalf("repeated call made %v, want %v: the entry naming the directory was never synced", s.log, want)
 		}
@@ -384,6 +384,63 @@ func TestMkdirAllSyncedWith(t *testing.T) {
 			if err := MkdirAllSyncedWith(s, syncDir, filepath.FromSlash("/data/a"), 0o700); err != nil {
 				t.Fatalf("MkdirAllSyncedWith: %v, want %v on the parent tolerated", err, errno)
 			}
+		}
+	})
+
+	t.Run("existing directory returns a permission error from the parent's flush", func(t *testing.T) {
+		s := newSeamFS("/", "/data", "/data/a")
+		syncDir := func(dir string) error {
+			if dir == filepath.FromSlash("/data") {
+				return &fs.PathError{Op: "sync", Path: dir, Err: fs.ErrPermission}
+			}
+			return nil
+		}
+		if err := MkdirAllSyncedWith(s, syncDir, filepath.FromSlash("/data/a"), 0o700); !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("got %v, want the permission error of the parent's flush", err)
+		}
+	})
+
+	t.Run("repeat after a failed sync of a multi-level creation", func(t *testing.T) {
+		boom := errors.New("fsync failed")
+		s := newSeamFS("/", "/data")
+		failed := false
+		dataSynced := false
+		syncDir := func(dir string) error {
+			if err := s.syncDir(dir); err != nil {
+				return err
+			}
+			if dir == filepath.FromSlash("/data") {
+				if !failed {
+					failed = true
+					return boom
+				}
+				dataSynced = true
+			}
+			return nil
+		}
+		path := filepath.FromSlash("/data/a/b")
+		if err := MkdirAllSyncedWith(s, syncDir, path, 0o700); !errors.Is(err, boom) {
+			t.Fatalf("first call: got %v, want the sync error of /data", err)
+		}
+		if s.present[path] {
+			t.Fatalf("calls %v: /data/a/b was created before /data was synced", s.log)
+		}
+		if err := MkdirAllSyncedWith(s, syncDir, path, 0o700); err != nil {
+			t.Fatalf("repeated call: %v", err)
+		}
+		if !dataSynced {
+			t.Fatalf("calls %v: the repeat never synced /data, so the entry naming /data/a is not durable", s.log)
+		}
+	})
+
+	t.Run("repeat after a creation that stopped half way", func(t *testing.T) {
+		s := newSeamFS("/", "/data", "/data/a")
+		if err := MkdirAllSyncedWith(s, s.syncDir, filepath.FromSlash("/data/a/b"), 0o700); err != nil {
+			t.Fatalf("MkdirAllSyncedWith: %v", err)
+		}
+		want := []string{"sync /data", "mkdir /data/a/b", "sync /data/a", "sync /data/a/b"}
+		if !reflect.DeepEqual(s.log, want) {
+			t.Fatalf("calls %v, want %v: /data, which holds the entry for /data/a, must be synced", s.log, want)
 		}
 	})
 

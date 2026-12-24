@@ -4233,9 +4233,9 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 	// created by MkdirAll survives a crash only once every directory in the
 	// created chain is fsynced; without this a crash can lose the directory a
 	// durably-written WAL lives in, which is the identical defect the WAL
-	// layer closes one level down for its own subdirectories. A repeat after
-	// a failed creation of several levels finds the directory existing and
-	// syncs only that last directory and its parent, not the levels above.
+	// layer closes one level down for its own subdirectories. The levels are
+	// created top-down, each after the entry above it is durable, so a repeat
+	// after a failed or killed creation makes every level durable.
 	if err := fsutil.MkdirAllSynced(cfg.NodeHostDir, 0o750); err != nil {
 		return nil, &HostInitError{Field: "NodeHostDir", Err: err}
 	}
