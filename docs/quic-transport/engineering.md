@@ -261,10 +261,16 @@ is still pending, in the critical section that removes the entry; every other
 exit removes it. A dial whose connection the sweep took fails with a plain dial
 error (`errMemberClosed`), not a remembered refusal, so the next send dials at
 once. Inbound connections are already visible before their proof exchange:
-`publishInboundConn` runs before `verifyInboundPeer`. So every connection with
-the member that outlives the call had its proof judged by a `Verify` call that
-started after the call did; a caller that means to refuse the member changes what
-its hook answers first, then calls.
+`publishInboundConn` runs before `verifyInboundPeer`, and an inbound exchange the
+call ends is not counted or reported as a refusal: `refuseInboundPeer` skips the
+report when the connection was already closed locally with `QUICErrMemberClosed`.
+A connection not yet registered when the sweep runs (a dial before its identity
+pin passes, an inbound before `publishInboundConn`) is not closed. With a peer
+verifier configured, such a connection's `Verify` starts after the sweep, so a
+caller that means to refuse the member changes what its hook answers first, then
+calls. `CloseMember` returns the number of connections it closed that were still
+open when it collected them, so a second call right after the first returns 0
+even while a closed connection is still being torn down.
 
 ### Connection close codes
 
@@ -285,7 +291,7 @@ the code stays distinct per verdict because that is the protocol contract.
 | `0x8` | `QUICErrPeerRemoved` | A committed membership change removed this peer |
 | `0x9` | `QUICErrDialIdentity` | The peer did not present the identity bound to the destination: a fresh dial that failed the pin, or a pooled connection whose peer is no longer bound at the address (`replaceUnboundPeer`) |
 | `0xA` | `QUICErrPeerProof` | The peer-verification exchange refused the peer: no proof, a proof the hook refused, a late frame, or a connection that used 0-RTT (see [Peer verification](#peer-verification)) |
-| `0xB` | `QUICErrMemberClosed` | `CloseMember` closed this member's connections; it stays a member and its next connection runs the handshake and peer proof again |
+| `0xB` | `QUICErrMemberClosed` | `CloseMember` closed this member's connections; it stays a member and its next connection runs the handshake and peer proof again. The end that closes does not count a proof exchange it cut as a refusal; the remote end of a swept exchange can report a refusal of its own (a dial whose exchange ends that way) and then waits its 1 s `dialRefusalCooldown` before dialing again |
 
 Stream-level codes: `QUICStreamErrReceiverGone` (`0x1`) means this receiver has
 abandoned the stream, `QUICStreamErrShutdown` (`0x2`) cancels a snapshot write
@@ -1132,10 +1138,13 @@ close that:
 
 Two drops come before the header is read and are neither reported nor
 counted here: a stream over the per-connection limit (`recv.go`) and a stream
-that finds the listener queue full. Every transfer whose header was read and
-that the receiver refuses or discards fires `OnSnapshotRejected` exactly once
-(delivered on the host's listener dispatcher, installed with
-`SetListenerDispatcher`) and increments `IncSnapshotsRejected` exactly once.
+whose connection closed or whose transport is stopping at the hand-off to the
+snapshot budget. Every transfer whose header was read and that the receiver
+refuses or discards fires `OnSnapshotRejected` exactly once (delivered on the
+host's listener dispatcher, installed with `SetListenerDispatcher`) and
+increments `IncSnapshotsRejected` exactly once. A full listener queue loses
+the event, which is logged, not the count. A failed header read is counted
+too.
 A refusal routes through `rejectStream` or `rejectSnapshot`, which do both. A
 stream read that fails while the transport is stopping (a stop cancels a
 blocked read) counts as `shutdown`, not `io_error`. A transfer that ends
@@ -1144,7 +1153,8 @@ when the transport is stopping, `malformed` when the header declared no
 chunks, and `io_error` otherwise (an early EOF or a failed read deadline). A
 complete transfer whose snapshot handler returns an error (a refused chunk
 set; a refusal for a paused or stopped shard, a sender that is not a member,
-an identity mismatch or a superseded install; or a recovery that could not be
+an identity mismatch or a superseded install; a failure to store the
+snapshot; or a recovery that could not be
 queued after the snapshot was recorded) is logged and counted as `io_error`,
 but does not fire `OnSnapshotRejected`: that event fires only for a transfer
 that did not complete. A handler that returns no error (a duplicate or a
