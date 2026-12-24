@@ -37,11 +37,15 @@ type SnapshotOption struct {
     ExportPath                 string   // absolute; created if absent
     CompactionOverhead         uint64   // used only with OverrideCompactionOverhead
     OverrideCompactionOverhead bool
-    Exported                   bool     // derived from ExportPath; do not set
+    Exported                   bool     // implied by ExportPath; refused without one
 }
 func (o *SnapshotOption) IsExport() bool
 func (o *SnapshotOption) Validate() error
 ```
+
+An export must name its destination: `Exported` without `ExportPath` is refused
+at the request with `*SnapshotOptionError` for the field `ExportPath`, as is a
+relative `ExportPath`. Set `ExportPath` alone to export.
 
 An exported snapshot is also written to the standard snapshot directory, so log
 compaction still happens.

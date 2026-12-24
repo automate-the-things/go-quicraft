@@ -71,12 +71,13 @@ func TestCloseMember_DuringProofExchangeIsNotARefusal(t *testing.T) {
 	t.Run("dial_waiting_for_the_peers_proof", func(t *testing.T) {
 		ms := newMembers(t, 2)
 		a, b := ms[0], ms[1]
-		before := a.tr.PeerRefusals()
+		beforeA, beforeB := a.tr.PeerRefusals(), b.tr.PeerRefusals()
 		entered, release := b.hook.holdVerify(t)
 		errc := a.startMemberDial(b)
 		if id := recvBeforeCloseDeadline(t, "B to judge A's proof", entered); id != a.id {
 			t.Fatalf("held Verify judges %q, want A %q", id, a.id)
 		}
+		bFromA := b.awaitInbound(t, a)
 
 		if got := a.tr.CloseMember(b.id); got != 1 {
 			t.Fatalf("CloseMember closed %d connections, want 1", got)
@@ -85,11 +86,17 @@ func TestCloseMember_DuringProofExchangeIsNotARefusal(t *testing.T) {
 		if err := recvBeforeCloseDeadline(t, "A's closed dial to return", errc); !errors.Is(err, errMemberClosed) {
 			t.Errorf("the closed dial returned %v, want errMemberClosed", err)
 		}
-		a.wantNoRefusal(t, "A", before)
+		a.wantNoRefusal(t, "A", beforeA)
 		a.wantNoRememberedRefusal(t, "A", b)
+		// The close alone ends B's exchange too. B lets go of the inbound
+		// only after it would have reported a refusal.
+		wantClosedWith(t, "B's inbound from A", bFromA, true)
+		awaitMember(t, "B to let go of the closed inbound", func() bool { return len(b.inboundFrom(a)) == 0 })
+		b.wantNoRefusal(t, "B", beforeB)
 
 		release()
 		a.dial(t, b)
+		b.wantNoRefusal(t, "B after the next dial", beforeB)
 	})
 
 	t.Run("inbound_in_verify", func(t *testing.T) {
