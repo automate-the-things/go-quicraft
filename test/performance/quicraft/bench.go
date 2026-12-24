@@ -435,14 +435,14 @@ func BenchQuicRaftProposeCluster(b *testing.B, cluster *BenchCluster, rec *perfr
 		proposeCancel()
 		if err != nil {
 			errCount.Add(1)
+			rec.RecordError()
 			b.Logf("SyncPropose failed at iteration %d on leader node %d: %v", i, cluster.LeaderIdx, err)
 			continue
 		}
 		rec.Record(elapsed)
 	}
-	if n := errCount.Load(); n > 0 {
-		b.Logf("total propose errors: %d/%d", n, b.N)
-	}
+	errored := int(errCount.Load())
+	benchutil.RequireFloor(b, "proposals", b.N-errored, errored)
 }
 
 // BenchQuicRaftConcurrentProposeFixedCluster benchmarks concurrent proposals
@@ -480,6 +480,7 @@ func BenchQuicRaftConcurrentProposeFixedCluster(b *testing.B, cluster *BenchClus
 				proposeCancel()
 				if err != nil {
 					errCount.Add(1)
+					rec.RecordError()
 					continue
 				}
 				rec.Record(elapsed)
@@ -488,9 +489,8 @@ func BenchQuicRaftConcurrentProposeFixedCluster(b *testing.B, cluster *BenchClus
 	}
 
 	wg.Wait()
-	if n := errCount.Load(); n > 0 {
-		b.Logf("total concurrent propose errors: %d/%d ops (%d goroutines)", n, b.N, numGoroutines)
-	}
+	errored := int(errCount.Load())
+	benchutil.RequireFloor(b, "proposals", opsPerGoroutine*numGoroutines-errored, errored)
 }
 
 // BenchQuicRaftCommitLatencyCluster benchmarks per-proposal commit latency
@@ -532,14 +532,14 @@ func BenchQuicRaftCommitLatencyCluster(b *testing.B, cluster *BenchCluster, rec 
 		proposeCancel()
 		if err != nil {
 			errCount.Add(1)
+			rec.RecordError()
 			b.Logf("SyncPropose failed at iteration %d: %v", i, err)
 			continue
 		}
 		rec.Record(elapsed)
 	}
-	if n := errCount.Load(); n > 0 {
-		b.Logf("total commit latency errors: %d/%d", n, b.N)
-	}
+	errored := int(errCount.Load())
+	benchutil.RequireFloor(b, "proposals", b.N-errored, errored)
 }
 
 // BenchQuicRaftSyncReadCluster benchmarks linearizable read throughput
@@ -574,14 +574,14 @@ func BenchQuicRaftSyncReadCluster(b *testing.B, cluster *BenchCluster, rec *perf
 		readCancel()
 		if err != nil {
 			errCount.Add(1)
+			rec.RecordError()
 			b.Logf("SyncRead failed at iteration %d: %v", i, err)
 			continue
 		}
 		rec.Record(elapsed)
 	}
-	if n := errCount.Load(); n > 0 {
-		b.Logf("total sync read errors: %d/%d", n, b.N)
-	}
+	errored := int(errCount.Load())
+	benchutil.RequireFloor(b, "reads", b.N-errored, errored)
 }
 
 // BenchQuicRaftStaleReadCluster benchmarks stale (non-linearizable) read
@@ -612,14 +612,14 @@ func BenchQuicRaftStaleReadCluster(b *testing.B, cluster *BenchCluster, rec *per
 		elapsed := time.Since(start)
 		if err != nil {
 			errCount.Add(1)
+			rec.RecordError()
 			b.Logf("StaleRead failed at iteration %d: %v", i, err)
 			continue
 		}
 		rec.Record(elapsed)
 	}
-	if n := errCount.Load(); n > 0 {
-		b.Logf("total stale read errors: %d/%d", n, b.N)
-	}
+	errored := int(errCount.Load())
+	benchutil.RequireFloor(b, "reads", b.N-errored, errored)
 }
 
 // SetupQuicRaftHost creates a single-node QuicRaft host with one shard
@@ -796,6 +796,7 @@ func BenchQuicRaftConcurrentProposeFixed(b *testing.B, h *quicraft.Host, numGoro
 	b.ReportAllocs()
 
 	var wg sync.WaitGroup
+	var errCount atomic.Int64
 	wg.Add(numGoroutines)
 
 	for g := 0; g < numGoroutines; g++ {
@@ -810,6 +811,10 @@ func BenchQuicRaftConcurrentProposeFixed(b *testing.B, h *quicraft.Host, numGoro
 				_, err := h.SyncPropose(ctx, quicraftShardID, cmd)
 				elapsed := time.Since(start)
 				if err != nil {
+					// Counted, not dropped: the time it took is in the
+					// duration, and the floor judges how many failed.
+					errCount.Add(1)
+					rec.RecordError()
 					continue
 				}
 				rec.Record(elapsed)
@@ -818,6 +823,8 @@ func BenchQuicRaftConcurrentProposeFixed(b *testing.B, h *quicraft.Host, numGoro
 	}
 
 	wg.Wait()
+	errored := int(errCount.Load())
+	benchutil.RequireFloor(b, "proposals", opsPerGoroutine*numGoroutines-errored, errored)
 }
 
 // BenchQuicRaftSyncRead benchmarks linearizable read throughput.
