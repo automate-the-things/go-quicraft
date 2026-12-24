@@ -528,6 +528,31 @@ func TestGeneratedRowShowsFailedOperations(t *testing.T) {
 	}
 }
 
+// TestExclusiveTableShowsFailedOperations pins that a scenario only one
+// system measured shows its failure count too: one result with Errors=1
+// renders "1 failed" in the table of that system's own scenarios.
+func TestExclusiveTableShowsFailedOperations(t *testing.T) {
+	suite := perfresult.NewBenchmarkSuite(BaselineSystem, "test")
+	rec := perfresult.NewLatencyRecorder(2)
+	rec.Record(time.Millisecond)
+	rec.RecordError()
+	suite.AddResult(perfresult.ScenarioProposeSEQWAL, 1, 10*time.Millisecond, rec)
+	r := suite.Results[perfresult.ScenarioProposeSEQWAL]
+	if r.FailedOps() != 1 {
+		t.Fatalf("FailedOps = %d; want 1", r.FailedOps())
+	}
+	sc := &perfresult.ScenarioComparison{
+		Scenario: perfresult.ScenarioProposeSEQWAL,
+		Results:  map[string]*perfresult.ScenarioResult{BaselineSystem: r},
+	}
+	var sb strings.Builder
+	writeExclusive(&sb, "Measured for QuicRaft only", []*perfresult.ScenarioComparison{sc},
+		BaselineSystem, "why")
+	if got := sb.String(); !strings.Contains(got, ", 1 failed |") {
+		t.Fatalf("exclusive table does not show the failure:\n%s", got)
+	}
+}
+
 // TestGenerateRefusesIncompleteResults pins that generation refuses a stored
 // suite with a zero-operation row and a missing row, names both, and writes
 // nothing.

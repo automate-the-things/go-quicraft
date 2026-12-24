@@ -263,6 +263,26 @@ func (m *memLogDB) GetBootstrap(shardID, replicaID uint64) (Bootstrap, bool, err
 	return b, ok, nil
 }
 
+func (m *memLogDB) RelocateNode(shardID, replicaID uint64, dataDir, snapshotPath string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrClosed
+	}
+	key := nodeKey{shardID, replicaID}
+	b, ok := m.bootstrap[key]
+	if !ok {
+		return ErrNoBootstrap
+	}
+	b.DataDir = dataDir
+	m.bootstrap[key] = b
+	if ss, ok := m.snapshots[key]; ok {
+		ss.Filepath = snapshotPath
+		m.snapshots[key] = ss
+	}
+	return nil
+}
+
 func (m *memLogDB) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
