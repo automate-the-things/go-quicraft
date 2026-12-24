@@ -9246,7 +9246,7 @@ func TestRaft_ReadIndex_BlockedDuringTransfer(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Witness ack must not satisfy ReadIndex quorum
+// A witness ack counts toward the ReadIndex quorum: witnesses vote
 // ---------------------------------------------------------------------------
 
 func TestRaft_Witness_HeartbeatAckCountsForReadIndexQuorum(t *testing.T) {
@@ -9412,7 +9412,7 @@ func TestRaft_Witness_ReadIndexQuorum_WitnessAckSufficientSmallCluster(t *testin
 }
 
 // ---------------------------------------------------------------------------
-// Witness ack must not satisfy lease quorum
+// A witness ack counts toward the lease quorum: witnesses vote
 // ---------------------------------------------------------------------------
 
 func TestRaft_Witness_HeartbeatAckCountsForLeaseQuorum(t *testing.T) {

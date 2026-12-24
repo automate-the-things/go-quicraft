@@ -4821,9 +4821,10 @@ func (r *raft) hasCommittedEntryAtCurrentTerm() bool {
 // quorum round instead. A pause can only shorten the lease, never extend
 // it.
 //
-// It assumes every replica runs the same ElectionRTT and tick interval
-// (RTTMillisecond) and that clock rates differ by less than the drift
-// bound. It does not survive a clock that stops or jumps backward, which
+// It does not assume the replicas run the same ElectionRTT and tick
+// interval: each ack carries the window its sender promises, and one
+// shorter than this leader's lease span backs no lease (ackBacksLease). It
+// assumes that clock rates differ by less than the drift bound. It does not survive a clock that stops or jumps backward, which
 // Go's monotonic clock does not do.
 func (r *raft) hasValidLease() bool {
 	if !r.leaseRead || r.state != leader || r.remoteLastAck == nil || r.leaseDuration <= 0 {
