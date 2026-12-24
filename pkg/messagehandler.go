@@ -107,12 +107,17 @@ const (
 	defaultRecoveryRetryBackoff  = 50 * time.Millisecond
 )
 
-// snapshotRecvKey identifies one in-flight snapshot receive by target
-// replica and snapshot index.
+// snapshotRecvKey identifies one in-flight snapshot receive by the node it
+// was admitted on and the snapshot index. The node names the incarnation: a
+// receive still writing for a node StopShard has stopped must not make the
+// guard drop the same snapshot sent to the node StartShard loaded after it.
+// The entry is deleted on every exit of the receive, so no stopped node
+// stays referenced from the map.
 type snapshotRecvKey struct {
 	shardID   uint64
 	replicaID uint64
 	index     uint64
+	node      *engine.Node
 }
 
 // snapshotCtrlDeliverer is the minimal engine surface needed to deliver
@@ -1291,7 +1296,9 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 	// takes the same early-return path as the dedup: drop it. The winner's
 	// receive answers the leader; a leader that sends this snapshot again
 	// before it is acknowledged is answered from LogDB by the dedup branch.
-	recvKey := snapshotRecvKey{shardID: shardID, replicaID: replicaID, index: snapshotIndex}
+	// The key names the admitted node: receives on two incarnations stage
+	// into directories of their own, and only the live one may publish.
+	recvKey := snapshotRecvKey{shardID: shardID, replicaID: replicaID, index: snapshotIndex, node: node}
 	if _, inflight := h.inflightSnapshotRecv.LoadOrStore(recvKey, struct{}{}); inflight {
 		slog.Debug("concurrent receive of same snapshot in flight, dropping duplicate",
 			"shard", shardID,
@@ -1557,21 +1564,14 @@ func (h *hostMessageHandler) HandleSnapshot(chunks []proto.SnapshotChunk, peer t
 					"dir", ownedDir)
 				return
 			}
-		} else {
-			// The stage is removed under a lease of its own, taken without
-			// waiting, as it was created. A node stopped since then keeps it:
-			// the unload's RemoveData takes it with the replica's tree, and
-			// otherwise StartShard sweeps it as an orphaned stage.
-			if !node.TryAcquireWriteLease() {
-				slog.Info("snapshot staging directory kept: the shard stopped before the "+
-					"failed receive could remove it",
-					"shard", shardID,
-					"replica", replicaID,
-					"dir", ownedDir)
-				return
-			}
-			defer node.ReleaseWriteLease()
 		}
+		// An unpublished stage is removed whether or not the node still
+		// runs, and without its write lease. Nothing else can be named by
+		// it: MkdirTemp created it with O_EXCL under a name of its own, so
+		// no later incarnation's stage or save shares the path, and nothing
+		// records a stage. RemoveAll only removes: on a shard whose unload
+		// already removed the replica's tree it finds nothing and creates
+		// no parent again.
 		if err := fsys.RemoveAll(ownedDir); err != nil {
 			slog.Debug("snapshot directory cleanup failed",
 				"shard", shardID,
