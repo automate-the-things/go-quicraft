@@ -691,21 +691,53 @@ func newRaftAheadOfViewCluster(t *testing.T) (*transferCluster, int) {
 	if uint64(y) == leaderID {
 		y = 1 + y%3
 	}
+	z := 6 - x - y // the replica that is neither x nor y
 	hx := c.hosts[x-1]
+	// raftLeader is the replica whose own Raft leads at the highest term, or
+	// 0 when none does. It is resolved again in every round of the waits
+	// below: the first leader can lose its term at any time, and a request
+	// sent to a former leader is refused.
+	raftLeader := func() (uint64, uint64) {
+		var leader, term uint64
+		for i, h := range c.hosts {
+			n := h.engine.GetNode(transferShard)
+			if n == nil {
+				continue
+			}
+			if id, tm := n.LeaderAndTerm(); id == uint64(i+1) && tm > term {
+				leader, term = id, tm
+			}
+		}
+		return leader, term
+	}
 	// Hand leadership to y and hold x's listener on the event naming it.
 	holds[x-1].want.Store(uint64(y))
+	var yTerm uint64
+	var yLeadSince time.Time
 	if !waitUntil(transferWait, func() bool {
 		select {
 		case <-holds[x-1].held:
 			return true
 		default:
 		}
-		_ = c.hosts[leaderID-1].RequestLeaderTransfer(ctx, transferShard, uint64(y))
+		lead, term := raftLeader()
+		switch {
+		case lead == 0:
+		case lead != uint64(y):
+			_ = c.hosts[lead-1].RequestLeaderTransfer(ctx, transferShard, uint64(y))
+		case term != yTerm:
+			yTerm, yLeadSince = term, time.Now()
+		case time.Since(yLeadSince) > c.electionTimeout():
+			// y leads, but x's listener has not seen it within an election
+			// timeout: the event naming y came before the hold was armed.
+			// Move leadership away so that a new event names y.
+			_ = c.hosts[y-1].RequestLeaderTransfer(ctx, transferShard, uint64(z))
+		}
 		return false
 	}) {
 		t.Fatalf("replica %d never saw replica %d lead", x, y)
 	}
-	// Then from y to x: x's Raft leads, its view still names y.
+	// Then to x: x's Raft leads, its view still names y.
 	raftLeads := func() bool {
 		id, _ := hx.engine.GetNode(transferShard).LeaderAndTerm()
 		return id == uint64(x)
@@ -714,7 +746,9 @@ func newRaftAheadOfViewCluster(t *testing.T) (*transferCluster, int) {
 		if raftLeads() {
 			return true
 		}
-		_ = c.hosts[y-1].RequestLeaderTransfer(ctx, transferShard, uint64(x))
+		if lead, _ := raftLeader(); lead != 0 && lead != uint64(x) {
+			_ = c.hosts[lead-1].RequestLeaderTransfer(ctx, transferShard, uint64(x))
+		}
 		return false
 	}) {
 		t.Fatalf("replica %d's Raft never took the lead", x)
