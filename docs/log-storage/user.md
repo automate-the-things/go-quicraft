@@ -172,18 +172,32 @@ samples, and alert on `OnLogDBDiskWarning` (85%).
 ## Limit the memory the log uses
 
 Every live log entry is also held in memory, so the log's memory grows until a
-snapshot lets it be compacted. No byte limit is set by default.
+snapshot lets it be compacted. No setting caps that memory in bytes yet.
+
+The two byte limits below count only entries that are not applied yet. An
+applied entry leaves the count, but the log store keeps it in memory until
+compaction. Messages waiting to be sent to peers are not counted either. So the
+limits slow down writers when applying falls behind; they do not cap the memory
+of the host. Leave room for the retained log and for those messages.
+`HostConfig.MaxSendQueueSize` (off by default, not in v1.0.0-rc.2) limits the
+messages queued for each peer.
 
 | Setting | Default | Effect |
 |---|---|---|
-| `Config.MaxInMemLogSize` | 0, off | bytes one shard's log may hold in memory; above it proposals fail with `quicraft.ErrBusy` |
-| `HostConfig.MaxTotalInMemLogSize` | 0, off | the same limit over all shards of the host; above it proposals fail with `quicraft.ErrSystemBusy` |
-| `Config.SnapshotLogBytes` | half of a set `MaxInMemLogSize`, otherwise off | checked by `Validate` (it must be below a set `MaxInMemLogSize`, or `config.NoLimit`), but it triggers no snapshot yet |
-| `Config.SnapshotEntries` | 100,000 | applied entries between automatic snapshots; what bounds the log today |
+| `Config.MaxInMemLogSize` | 0, off | bytes of unapplied entries one shard may hold; above it proposals fail with `quicraft.ErrBusy` |
+| `HostConfig.MaxTotalInMemLogSize` | 0, off | the same limit over all shards of the host; above it proposals fail with `quicraft.ErrSystemBusy`. When the stored log of all shards reaches half of it, the shard holding the most is asked for a snapshot (not in v1.0.0-rc.2) |
+| `Config.SnapshotLogBytes` (not in v1.0.0-rc.2) | half of a set `MaxInMemLogSize`, otherwise off | bytes the log store holds for one shard, applied entries included, at which the shard asks for a snapshot. Must be below a set `MaxInMemLogSize`, or `config.NoLimit` to turn this trigger off |
+| `Config.SnapshotEntries` | 100,000 | applied entries between automatic snapshots |
 
 `config.NoLimit` states explicitly that a limit is off. A set limit has no
-minimum. Keep `SnapshotEntries` on when you set a byte limit: only compaction
-frees the memory again.
+minimum. Keep a snapshot trigger on (`SnapshotEntries` or `SnapshotLogBytes`)
+when you set a byte limit: only compaction frees the memory of applied entries.
+
+`Config.SnapshotLogBytes`, `HostConfig.MaxSendQueueSize` and `config.NoLimit`
+are on `main` only. The release
+that [First run](#first-run) installs, v1.0.0-rc.2, does not have them, and code
+that names them does not compile against it. There, leave a limit at 0 to turn it
+off.
 
 ## Encrypt it
 
@@ -265,6 +279,16 @@ error named (`ErrRepairOffsetMismatch`), and a shard index that does not exist
 node still has the directory open. Those refusals stop you truncating the wrong
 thing. Everything above the offset is lost, including the newest vote record in
 that shard.
+
+A repair can cut a replica's snapshot record while the log stays compacted past
+it. `StartShard` then fails with a `*quicraft.HostInitError` that wraps
+`logdb.ErrLogGapDetected`, and applies nothing. Restore that replica from a
+backup or from an exported snapshot whose index is at or above the index the
+log is compacted to; otherwise replace it with a new replica. An exported
+snapshot below that index is imported without an error, but the next start is
+refused again. The import refuses to overwrite a snapshot directory it did not
+create, so remove the directory a lost snapshot record named before importing
+a snapshot at the same index.
 
 ## Test against I/O failures
 

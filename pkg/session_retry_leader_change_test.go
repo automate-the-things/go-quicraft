@@ -60,14 +60,18 @@ type sessionRetryCluster struct {
 	nodes   []*retryNode
 	applied [3]atomic.Uint64
 	last    [3]atomic.Uint64
-	// refuseOnFollower makes proposeOnLeader refuse, as ErrNotLeader, an
-	// attempt on a replica that is not the leader, without submitting it.
-	// A follower that knows the leader forwards a proposal, so without
-	// this the retry path may never run.
-	refuseOnFollower bool
+	// refuseAttempts is the number of attempts proposeOnLeader still
+	// refuses, as ErrNotLeader, without submitting them to the host. A
+	// follower that knows the leader forwards a proposal, and leadership
+	// can return to the replica a test proposes on, so refusing by count
+	// rather than by role makes the retry path run whoever leads.
+	refuseAttempts int
 	// retries counts the attempts proposeOnLeader moved to the current
-	// leader after one was refused.
+	// leader after one was refused, by the test or by the host.
 	retries int
+	// injected counts the refusals refuseAttempts made, apart from the
+	// genuine ErrNotLeader answers the host gave.
+	injected int
 }
 
 func newSessionRetryCluster(t *testing.T) *sessionRetryCluster {
@@ -247,7 +251,9 @@ func (c *sessionRetryCluster) proposeOnLeader(idx int, session *Session, cmd []b
 	for attempt := 1; ; attempt++ {
 		var r RequestResult
 		var err error
-		if c.refuseOnFollower && !c.isLeader(idx) {
+		if c.refuseAttempts > 0 {
+			c.refuseAttempts--
+			c.injected++
 			err = ErrNotLeader
 		} else {
 			r, err = tryProposeOnce(c.nodes[idx].host, session, cmd)
@@ -265,12 +271,6 @@ func (c *sessionRetryCluster) proposeOnLeader(idx int, session *Session, cmd []b
 		c.retries++
 		idx = c.leader()
 	}
-}
-
-// isLeader reports whether replica idx sees itself as the shard's leader.
-func (c *sessionRetryCluster) isLeader(idx int) bool {
-	info, err := c.nodes[idx].host.ShardInfo(retryShard)
-	return err == nil && info.IsLeader
 }
 
 // proposeSeries proposes each cmd, in order, as the next series of session,
@@ -362,6 +362,10 @@ func TestSessionRetry_LeaderChangeAppliesOnce(t *testing.T) {
 		t.Fatalf("next series result = %d, want %d", r.Value, retryResultBase+2)
 	}
 	c.awaitApplied(next, 2)
+	// refuseAttempts stayed 0: every retry answered a genuine ErrNotLeader.
+	if c.injected != 0 {
+		t.Fatalf("the test injected %d refusals with refuseAttempts 0, want none", c.injected)
+	}
 }
 
 // A retry whose series is strictly below the session's replicated responded-to watermark,
@@ -402,6 +406,9 @@ func TestSessionRetry_BelowRespondedToIsSessionExpired(t *testing.T) {
 		t.Fatalf("series 4 result = %d, want %d", r2.Value, retryResultBase+4)
 	}
 	c.awaitApplied(next, 4)
+	if c.injected != 0 {
+		t.Fatalf("the test injected %d refusals with refuseAttempts 0, want none", c.injected)
+	}
 }
 
 // Leadership that moves between registration and the first proposal does not
@@ -412,14 +419,23 @@ func TestSessionRetry_SetupFollowsLeaderMovedBeforeFirstProposal(t *testing.T) {
 	session, old := newRetrySession(t, c)
 	c.transfer(old)
 
-	// The old leader would forward the proposal to the new one, and the
-	// retry would never run: refuse attempts on a follower so the first
-	// attempt on the old leader is refused and must be retried.
-	c.refuseOnFollower = true
-	results, at := c.proposeSeries(old, session, "one", "two")
-	if c.retries == 0 {
-		t.Fatalf("the first attempt on old leader %d was not refused: the retry never ran", old+1)
+	// The old leader would forward the proposal to the new one, and
+	// leadership can even return to it, so the retry might never run:
+	// refuse the first attempt of series one by count, so it is refused
+	// whoever leads and must be retried.
+	c.refuseAttempts = 1
+	results, at := c.proposeSeries(old, session, "one")
+	if c.refuseAttempts != 0 {
+		t.Fatalf("the refused attempt was never made: %d refusals left", c.refuseAttempts)
 	}
+	if c.injected != 1 {
+		t.Fatalf("the test injected %d refusals, want exactly 1", c.injected)
+	}
+	if c.retries == 0 {
+		t.Fatalf("series one on old leader %d was not retried: the retry never ran", old+1)
+	}
+	more, at := c.proposeSeries(at, session, "two")
+	results = append(results, more...)
 	for i, r := range results {
 		if want := uint64(retryResultBase + i + 1); r.Value != want {
 			t.Fatalf("series %d result = %d, want %d", i+1, r.Value, want)

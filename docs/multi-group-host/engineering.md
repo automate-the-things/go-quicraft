@@ -110,7 +110,9 @@ StartShard(members, join, create, cfg)
   |     or a close still finishing (ErrShardNotReady), an import in progress (ErrImportInProgress), a
   |     retired replica ID (*ReplicaRetiredError), a cfg.DataDir other than
   |     the one the replica's bootstrap record, pending RemoveData intent or
-  |     snapshot record names (matches ErrInvalidOperation)
+  |     snapshot record names (matches ErrInvalidOperation), a recorded
+  |     snapshot outside the tree cfg.DataDir or NodeHostDir selects
+  |     (*SnapshotOutsideDataDirError)
   |  6. recoverLogReader (see Crash recovery)
   |  7. Membership:
   |     - recovered from a snapshot: used as is
@@ -299,8 +301,9 @@ list can each elect under it while holding different logs, and a replica whose
 log runs past the snapshot keeps entries, and votes, the new configuration never
 agreed on. `ImportSnapshot` refuses both before it writes anything, with
 `*ImportMembershipUnsafeError` (matching `ErrImportMembershipUnsafe`), whose
-remedy is the procedure below: remove the replica's data and import under a new
-replica ID.
+remedy is the procedure below: import under a new replica ID, on a host holding
+no data for the shard. Keep every surviving replica's data until the restored
+data has been checked: its log may hold the last copy of a committed write.
 
 **Exactly one host restores.** The library sees one host at a time and cannot
 tell that a second host is restoring the same shard, so this rule is the
@@ -644,9 +647,18 @@ Procedure:
    missing the importing replica, an empty address, an identity that is not this
    host's) is refused with `ErrImportMembershipInvalid`. An artifact whose index
    does not advance the replica's recorded snapshot is refused with
-   `*ImportSnapshotOutOfDateError`. A replica with a pending `RemoveData` (one
-   that failed part-way) is refused with an error matching `ErrInvalidOperation`;
-   retry `RemoveData` to finish it first.
+   `*ImportSnapshotOutOfDateError`. A replica with no bootstrap record (one joined
+   before joins were recorded) and a pending `RemoveData` (one that failed
+   part-way) is refused with an error matching `ErrInvalidOperation`; retry
+   `RemoveData` to finish it first. With a bootstrap record the import goes into
+   the tree that record names, which a later `RemoveData` also removes.
+
+   Go on only after `ImportSnapshot` has returned nil: a replica started without
+   the import elects itself **empty**. If it returned an error or the host
+   crashed, repeat the import with the same artifact and options before any
+   start. If the repeat returns `*ImportSnapshotDirExistsError`, remove this new
+   replica's data with `SyncRemoveData` and begin step 4 again under another new
+   replica ID.
 
 5. **Check the artifact, start it and check the data.** Before anything is
    removed, read the index recorded in the header of the artifact this host
@@ -684,6 +696,13 @@ Procedure:
        return err
    }
    ```
+
+   Open each closed host again with `NewHost` before `SyncRemoveData`, which a
+   closed host refuses with `ErrClosed`. If step 2.1 used a network block, lift
+   it only after that host's old data is removed. Once the first add commits, the
+   shard needs both replicas for quorum, so start the joiner at once. If you are
+   interrupted before that start, start the same new replica ID; do not add
+   another one and do not remove data.
 
 `TestE2E_QuorumLossRunbook` (`test/integration/e2e`) walks these steps on a
 five-replica shard left with one survivor and with two. It reads `K` before the
@@ -740,7 +759,9 @@ Host.Close()
   |  3. Stop key rotation: close(keyRotStopC), <-keyRotDone
   |  4. Stop the pending-request sweeper: close(sweepStopC), <-sweepDone
   |  5. Close the leader-exec router: local callers get ErrStopped, handlers
-  |     serving remote callers see their context end, and Close waits for them
+  |     serving remote callers see their context end, and Close waits for them;
+  |     a remote caller whose handler ended so is answered as deposed and
+  |     retries on the next leader
   |  6. engine.Stop() (ordered, below), then wait for wire-version switches
   |     in progress
   |  7. transportSender.Wait(): join snapshot sends the step workers started

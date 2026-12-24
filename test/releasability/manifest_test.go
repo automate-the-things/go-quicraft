@@ -22,6 +22,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -55,8 +56,42 @@ func isPrivateWorkflowFile(name string) bool {
 func gitCommand(ctx context.Context, root string, args ...string) *exec.Cmd {
 	full := append([]string{"-c", "safe.directory=" + root, "-C", root}, args...)
 	cmd := exec.CommandContext(ctx, "git", full...)
-	cmd.Env = gitFixtureEnv(os.Environ())
+	var env []string
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if slices.Contains(gitRepositoryVars, name) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = gitFixtureEnv(env)
 	return cmd
+}
+
+// gitRepositoryVars name a repository, a work tree or a part of one: set by
+// the caller (a git hook, a make run inside a worktree), they would point the
+// fixture's git at the caller's repository instead of the temporary one.
+var gitRepositoryVars = []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+	"GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"}
+
+// TestManifestGitFixtureIgnoresCallerRepository runs the fixture's `git init` with GIT_DIR set to an empty
+// directory: gitCommand drops it, so the repository is made in the
+// fixture's directory and the caller's is not touched. It uses t.Setenv, so
+// it does not run in parallel.
+func TestManifestGitFixtureIgnoresCallerRepository(t *testing.T) {
+	callerDir := t.TempDir()
+	t.Setenv("GIT_DIR", callerDir)
+	dir := t.TempDir()
+	cmd := gitCommand(t.Context(), dir, "init", "-q")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		t.Errorf("git init made no .git in the fixture's directory: %v", err)
+	}
+	if entries, err := os.ReadDir(callerDir); err != nil || len(entries) != 0 {
+		t.Errorf("git init wrote into the caller's GIT_DIR %s (%d entries, err %v)", callerDir, len(entries), err)
+	}
 }
 
 // TestGitCommandRunsNoBackgroundMaintenance: gitCommand, which builds every
@@ -65,16 +100,26 @@ func TestGitCommandRunsNoBackgroundMaintenance(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not on PATH")
 	}
-	dir := t.TempDir()
-	// The settings are listed again here, so the check does not shrink with
-	// gitFixtureSettings.
-	for _, kv := range [...][2]string{{"gc.auto", "0"}, {"gc.autoDetach", "false"}, {"maintenance.auto", "false"}, {"receive.autogc", "false"}} {
-		out, err := gitCommand(t.Context(), dir, "config", "--get", kv[0]).Output()
-		if got := strings.TrimSpace(string(out)); err != nil || got != kv[1] {
-			t.Errorf("gitCommand: git reads %s = %q (%v), want %q: a background gc or maintenance run "+
-				"can still write into .git/objects while t.TempDir removes it", kv[0], got, err, kv[1])
+	check := func(t *testing.T) {
+		t.Helper()
+		dir := t.TempDir()
+		// The settings are listed again here, so the check does not shrink with
+		// gitFixtureSettings.
+		for _, kv := range [...][2]string{{"gc.auto", "0"}, {"gc.autoDetach", "false"}, {"maintenance.auto", "false"}, {"receive.autogc", "false"}} {
+			out, err := gitCommand(t.Context(), dir, "config", "--get", kv[0]).Output()
+			if got := strings.TrimSpace(string(out)); err != nil || got != kv[1] {
+				t.Errorf("gitCommand: git reads %s = %q (%v), want %q: a background gc or maintenance run "+
+					"can still write into .git/objects while t.TempDir removes it", kv[0], got, err, kv[1])
+			}
 		}
 	}
+	check(t)
+	// `git -c maintenance.auto=true` exports GIT_CONFIG_PARAMETERS to the
+	// test it runs; git reads it after the GIT_CONFIG_COUNT pairs.
+	t.Run("an inherited GIT_CONFIG_PARAMETERS is dropped", func(t *testing.T) {
+		t.Setenv("GIT_CONFIG_PARAMETERS", "'maintenance.auto'='true'")
+		check(t)
+	})
 }
 
 // gitFixtureSettings switch off every background gc and maintenance path of
@@ -91,7 +136,9 @@ var gitFixtureSettings = [...][2]string{
 
 // gitFixtureEnv returns env with gitFixtureSettings added as command-scope
 // configuration (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n),
-// after any pairs env already carries. Being environment, the settings also
+// after any pairs env already carries. An inherited GIT_CONFIG_PARAMETERS,
+// which a caller's `git -c` exports and which git reads after those pairs, is
+// dropped, so it cannot override them. Being environment, the settings also
 // reach every git a script under test runs. Every git command of a test
 // repository in this package runs with an environment built by it.
 func gitFixtureEnv(env []string) []string {
@@ -102,6 +149,9 @@ func gitFixtureEnv(env []string) []string {
 			if c, err := strconv.Atoi(v); err == nil {
 				n = c
 			}
+			continue
+		}
+		if strings.HasPrefix(kv, "GIT_CONFIG_PARAMETERS=") {
 			continue
 		}
 		out = append(out, kv)

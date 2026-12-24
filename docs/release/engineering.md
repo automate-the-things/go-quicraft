@@ -18,21 +18,25 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
   records it.
 - The check that nothing but `VERSION`, the changelog and `docs/` changed since
   the candidate (item 20). `make release` does not make it.
-- The process-crash suite, `test/durable` and the linearizability suite under
-  faults on the release tag. `release.yml` runs none of them.
+- The linearizability suite under faults (`make ci-fault-linearizability`) on
+  the release tag. `release.yml` does not run it; its process-crash gate runs
+  only `make test-clusterproof` and `test/durable`.
 - The seven green nights (item 6), the issue list (item 8), the benchmark
   comparison (item 16) and everything on go-qrdb's side (items 17 and 18): a
   person checks each one.
 - The signature of the tag inside `release.yml`. The Makefile recipe verifies
   the signatures before it pushes; the workflow checks the tag's form, its
-  `VERSION` file and its changelog section.
+  `VERSION` file and its changelog section. For a candidate or final tag it
+  also requires a successful `main` push run of `ci.yml` on the tagged commit
+  or, for a release commit pushed with its tag, on the commit it was cut from;
+  a hand-made alpha is not checked.
 
 ## A. Before the candidate is cut
 
 | # | What must be true | Proof | Exists |
 |---|---|---|---|
 | 1 | A replica never campaigns with an outdated membership | `make test-raft`; `TestClusterSim_FindsTwoLeadersWithoutTheConfigGate` | yes |
-| 2 | A replica that lost its log cannot cost acknowledged writes | `TestLostLog_*` in `make ci-netfault`; `TestRepair_*` in `make ci-errfs` | only `TestRepair_*` |
+| 2 | A replica that lost its log cannot cost acknowledged writes | `TestLostLog_*` in `make ci-netfault`; `TestRepair_*` in `make test` | only `TestRepair_*` |
 | 3 | Log memory is bounded by default, and a full shard recovers | `TestLogMemory_*` in `make test` and in `make ci-integration` | only the ones in `make test` |
 | 4 | The two-build upgrade test runs in CI, and so does a test for every build tag | `make ci-nextwire`, `make test-upgrade`, `TestEveryBuildTagIsRunByATarget` | yes |
 | 5 | The checker runs under live faults | `make ci-fault-linearizability` | yes |
@@ -41,7 +45,7 @@ repository today; the rows' plans are in [`docs/plans/`](../plans/).
 | 6 | The consensus nightly is green 7 nights in a row on `main` | `consensus-nightly.yml` | yes |
 | 7 | The scan nightly is green | `nightly.yml`; its failures are dependency updates and scans, and each is landed or refused | yes |
 | 8 | No open issue or pull request is major or serious | The issue list | by hand |
-| 9 | Every suite passes on one `main` commit | `make ci-full`, `make test-clusterproof`, and the `CI Gate` of that commit | yes |
+| 9 | Every suite passes on one `main` commit | `make ci-full`, `make test-clusterproof`, and the `CI Gate` of that commit; `release.yml` checks the CI run of that commit | yes |
 | 10 | The public API is final | `API_BASE=v1.0.0-rc.2 make api-check`, every listed change reviewed | yes |
 | 11 | All texts give one rule for formats and upgrades, and every row says what is true | `docs/SPEC.md`, the changelog and the runbooks are read once against the code | by hand |
 
@@ -59,8 +63,15 @@ the remote's `main`. `RELEASE_REMOTE` names the remote (default `dev`),
 `RELEASE_ALLOWED_SIGNERS` the allowed-signers file, and `CHANGELOG.md` must
 already hold a section for the version. The recipe:
 
+0. Checks the version's form, the branch, a clean tree and the local `main`
+   against the remote's `main` before any gate runs, and records that commit.
+   The record of an earlier run is removed first, before any check, so no
+   later run reads it. A failed check writes nothing, and so does a `git status` that fails or a
+   version that is more than one line of the target's form.
 1. Checks the wire version and the on-disk formats against the newest published
-   tag that is not an alpha.
+   tag that is not an alpha. Both scripts run in a temporary worktree of the
+   recorded commit, never the checkout, so an uncommitted or unlanded edit to
+   a gate script cannot run.
 2. Runs the upgrade test from the previous candidate to this commit
    (`test/upgrade/previous-candidate.sh` picks it and its tag signature is
    verified). Only the tested commit can be released.
@@ -71,13 +82,27 @@ already hold a section for the version. The recipe:
    and reads them back.
 
 `make release` does the same for a final version, without step 2; the workflow's
-`upgrade` job makes that check on the tag. `make release-alpha` runs neither
-step 1 nor step 2. Separately, `release-on-push.yml` publishes an alpha from
+`upgrade` job makes that check on the tag. Step 3 makes every check of step 0
+again, because time passes while the gates run. One commit is checked, gated
+and released: the upgrade test runs only on the recorded commit, and step 3
+writes nothing unless `main` is still that commit, so a `main` that moves while
+the gates run, locally or on the remote, stops the release before `VERSION` is
+written. A missing record stops it too. The record is one file in the
+checkout's git directory, so only one release may run in a checkout at a
+time: a second run removes and rewrites the first one's record. `make
+release-alpha` runs none of steps 0, 1 and 2 and reads no record, and neither
+it nor `make release` runs the upgrade test's check of step 3, even with
+`REL_UPGRADE_GATE` set in the environment. Separately, `release-on-push.yml` publishes an alpha from
 each push to `main` whose CI run passed. Its tags are made by the workflow and
 are not signed. Rerunning a CI run whose release is already published
 dispatches nothing and ends successfully.
 
 ### What `release.yml` does with the tag
+
+Before the gates, the `validate` job requires, for a candidate or final tag,
+a successful `main` push run of `ci.yml` on the tagged commit or, for a release
+commit pushed with its tag, on the commit it was cut from; a hand-made alpha is
+not checked.
 
 The gates are lint, security, trivy, integration, netfault, errfs, mixed wire
 versions, upgrade, process-crash, FIPS, 0-RTT, fuzz, the nested modules and

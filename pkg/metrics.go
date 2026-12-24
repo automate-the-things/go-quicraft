@@ -22,12 +22,16 @@ type RaftMetrics interface {
 	// from Propose to Result for the given shard.
 	ObserveProposalLatency(shardID uint64, d time.Duration)
 
-	// ObserveCommitLatency records the time from proposal submission
-	// to commit confirmation for the given shard.
+	// ObserveCommitLatency records, for the given shard, the time from the
+	// step worker's hand-off of an update to the end of the commit worker's
+	// save of its batch to the log store, retries included. How durable that
+	// save is depends on the log store. It is observed on every replica,
+	// leader or follower, and excludes proposal queueing and the quorum wait.
 	ObserveCommitLatency(shardID uint64, d time.Duration)
 
-	// ObserveApplyLatency records the time from commit to state machine
-	// apply for the given shard.
+	// ObserveApplyLatency records, for the given shard, the time spent in
+	// the state machine's apply calls for one batch of committed entries.
+	// It excludes the wait in the apply queue.
 	ObserveApplyLatency(shardID uint64, d time.Duration)
 
 	// ObserveReadIndexLatency records the end-to-end ReadIndex latency
@@ -44,8 +48,9 @@ type RaftMetrics interface {
 	// in a single Raft append for the given shard.
 	ObserveProposalBatchSize(shardID uint64, size int)
 
-	// ObserveCommitBatchSize records the number of entries committed
-	// in a single batch.
+	// ObserveCommitBatchSize records the number of shard updates in one
+	// commit-worker save: one per shard with work, not a number of log
+	// entries.
 	ObserveCommitBatchSize(size int)
 
 	// IncElection increments the election counter for the given shard.
@@ -98,7 +103,13 @@ type TransportMetrics interface {
 	IncSnapshotsReceived(shardID uint64, bytes int64, d time.Duration)
 
 	// IncSnapshotsRejected counts an inbound snapshot transfer discarded
-	// before it reached the state machine. reason comes from a closed set
+	// before it reached the state machine: one the transport refused or that
+	// ended early, and also a complete transfer whose snapshot handler
+	// returned an error (counted as "io_error"): a refused chunk set, a
+	// refusal (paused or stopped shard, sender not a member, identity
+	// mismatch, superseded install), a failure to store the snapshot, or a
+	// recovery that could not be queued after the snapshot was recorded. A duplicate or declined snapshot is
+	// not counted, and a read cut short by a stop counts as "shutdown". reason comes from a closed set
 	// defined by the transport: "shutdown", "concurrency_limit",
 	// "memory_budget", "liveness", "malformed", "io_error", "policy",
 	// "unauthorized", "not_accepting".

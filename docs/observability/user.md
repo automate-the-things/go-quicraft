@@ -157,7 +157,8 @@ shard.
 cfg.EventListener = &config.EventListener{
     OnShardFailed: func(info config.ShardFailedInfo) {
         // Runs on the listener dispatcher, which holds no engine lock,
-        // so calling any Host API here is safe, including StopShard.
+        // so calling any Host API but Close is safe here, StopShard
+        // included. Close waits for the dispatcher, so for this handler.
         _ = host.StopShard(info.ShardID)
     },
 }

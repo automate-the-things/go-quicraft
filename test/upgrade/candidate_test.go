@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,6 +17,10 @@ import (
 // semver order (never text order) at another commit, and fails when there
 // is none (#1512). A tag not made yet is placed by its <commit> argument.
 func TestPreviousCandidate(t *testing.T) {
+	// A setting the caller's environment passes to git must not reach the
+	// fixture's git or the selector: every case below runs with one set.
+	// t.Setenv: this test does not run in parallel.
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'core.abbrev'='1'")
 	script, err := filepath.Abs("previous-candidate.sh")
 	if err != nil {
 		t.Fatal(err)
@@ -56,11 +61,12 @@ func TestPreviousCandidate(t *testing.T) {
 		}
 	}
 	// runIn runs the selector with PREVIOUS_CANDIDATE_TAGS=ns (the default
-	// refs/tags when ns is empty) and returns its stdout and stderr.
+	// refs/tags when ns is empty), in the fixture's git environment, and
+	// returns its stdout and stderr.
 	runIn := func(ns string, args ...string) (string, string, error) {
 		cmd := exec.CommandContext(t.Context(), script, args...)
 		cmd.Dir = repo
-		cmd.Env = os.Environ()
+		cmd.Env = candidateGitEnv()
 		if ns != "" {
 			cmd.Env = append(cmd.Env, "PREVIOUS_CANDIDATE_TAGS="+ns)
 		}
@@ -202,17 +208,12 @@ func TestPreviousCandidate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			git("update-ref", tc.ns+"/v1.0.0-rc.3", "refs/tags/v1.0.0-rc.3")
 			git("update-ref", tc.ns+"/"+tc.tag, tc.obj)
-			cmd := exec.CommandContext(t.Context(), script, "v1.1.0-rc.1", "HEAD")
-			cmd.Dir = repo
-			cmd.Env = append(os.Environ(), "PREVIOUS_CANDIDATE_TAGS="+tc.ns)
-			var stderr strings.Builder
-			cmd.Stderr = &stderr
-			out, err := cmd.Output()
+			out, stderr, err := runIn(tc.ns, "v1.1.0-rc.1", "HEAD")
 			if err == nil {
-				t.Fatalf("previous-candidate.sh with %s -> %s passed with %q; want a refusal", tc.tag, tc.obj, strings.TrimSpace(string(out)))
+				t.Fatalf("previous-candidate.sh with %s -> %s passed with %q; want a refusal", tc.tag, tc.obj, out)
 			}
-			if !strings.Contains(stderr.String(), tc.tag) {
-				t.Errorf("previous-candidate.sh refused %s without naming it:\n%s", tc.tag, stderr.String())
+			if !strings.Contains(stderr, tc.tag) {
+				t.Errorf("previous-candidate.sh refused %s without naming it:\n%s", tc.tag, stderr)
 			}
 		})
 	}
@@ -226,11 +227,47 @@ func TestPreviousCandidate(t *testing.T) {
 // candidateGitEnv is the environment of TestPreviousCandidate's git commands:
 // no global or system configuration, a fixed identity and gitFixtureSettings.
 func candidateGitEnv() []string {
-	return gitFixtureEnv(append(os.Environ(),
+	var env []string
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if slices.Contains(gitRepositoryVars, name) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return gitFixtureEnv(append(env,
 		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
 		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid"))
 }
+
+// TestPreviousCandidateGitFixtureIgnoresCallerRepository runs the fixture's `git init` with GIT_DIR set to an empty
+// directory: candidateGitEnv drops it, so the repository is made in the
+// fixture's directory and the caller's is not touched. It uses t.Setenv, so
+// it does not run in parallel.
+func TestPreviousCandidateGitFixtureIgnoresCallerRepository(t *testing.T) {
+	callerDir := t.TempDir()
+	t.Setenv("GIT_DIR", callerDir)
+	dir := t.TempDir()
+	cmd := exec.CommandContext(t.Context(), "git", "init", "-q")
+	cmd.Dir = dir
+	cmd.Env = candidateGitEnv()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		t.Errorf("git init made no .git in the fixture's directory: %v", err)
+	}
+	if entries, err := os.ReadDir(callerDir); err != nil || len(entries) != 0 {
+		t.Errorf("git init wrote into the caller's GIT_DIR %s (%d entries, err %v)", callerDir, len(entries), err)
+	}
+}
+
+// gitRepositoryVars name a repository, a work tree or a part of one: set by
+// the caller (a git hook, a make run inside a worktree), they would point the
+// fixture's git at the caller's repository instead of the temporary one.
+var gitRepositoryVars = []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+	"GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"}
 
 // TestPreviousCandidateGitRunsNoBackgroundMaintenance: TestPreviousCandidate's
 // repository runs no background gc or maintenance (#1202).
@@ -239,6 +276,12 @@ func TestPreviousCandidateGitRunsNoBackgroundMaintenance(t *testing.T) {
 		t.Skip("git is not on PATH")
 	}
 	requireGitFixtureSettings(t, "candidateGitEnv", candidateGitEnv())
+	// `git -c maintenance.auto=true` exports GIT_CONFIG_PARAMETERS to the
+	// test it runs; git reads it after the GIT_CONFIG_COUNT pairs.
+	t.Run("an inherited GIT_CONFIG_PARAMETERS is dropped", func(t *testing.T) {
+		t.Setenv("GIT_CONFIG_PARAMETERS", "'maintenance.auto'='true'")
+		requireGitFixtureSettings(t, "candidateGitEnv", candidateGitEnv())
+	})
 }
 
 // gitFixtureSettings switch off every background gc and maintenance path of
@@ -255,7 +298,9 @@ var gitFixtureSettings = [...][2]string{
 
 // gitFixtureEnv returns env with gitFixtureSettings added as command-scope
 // configuration (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n),
-// after any pairs env already carries. Being environment, the settings also
+// after any pairs env already carries. An inherited GIT_CONFIG_PARAMETERS,
+// which a caller's `git -c` exports and which git reads after those pairs, is
+// dropped, so it cannot override them. Being environment, the settings also
 // reach every git a script under test runs. Every git command of a test
 // repository in this package runs with an environment built by it.
 func gitFixtureEnv(env []string) []string {
@@ -266,6 +311,9 @@ func gitFixtureEnv(env []string) []string {
 			if c, err := strconv.Atoi(v); err == nil {
 				n = c
 			}
+			continue
+		}
+		if strings.HasPrefix(kv, "GIT_CONFIG_PARAMETERS=") {
 			continue
 		}
 		out = append(out, kv)

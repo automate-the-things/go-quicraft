@@ -17,6 +17,7 @@ package quicraft
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,12 +34,38 @@ func shardLockRefs(l *shardLocks, shardID uint64) int {
 	return 0
 }
 
+// tryShardLockRefs is shardLockRefs for a test that may be failing: it never
+// waits for the mutex, and ok is false when the mutex is busy.
+func tryShardLockRefs(l *shardLocks, shardID uint64) (refs int, ok bool) {
+	if !l.mu.TryLock() {
+		return 0, false
+	}
+	defer l.mu.Unlock()
+	if rec, found := l.locks[shardID]; found {
+		return rec.refs, true
+	}
+	return 0, true
+}
+
+// describeShardLockRefs renders shardID's reference count for a failure
+// message without waiting for the mutex.
+func describeShardLockRefs(l *shardLocks, shardID uint64) string {
+	refs, ok := tryShardLockRefs(l, shardID)
+	if !ok {
+		return "reference count unavailable: the mutex is busy"
+	}
+	return fmt.Sprintf("reference count %d", refs)
+}
+
 // waitForShardLockRefs waits until shardID's lock has want holders and
 // waiters, so a test knows a goroutine is parked in acquire.
 func waitForShardLockRefs(t *testing.T, l *shardLocks, shardID uint64, want int) {
 	t.Helper()
-	if !waitUntil(5*time.Second, func() bool { return shardLockRefs(l, shardID) == want }) {
-		t.Fatalf("shard %d lock refs = %d, want %d", shardID, shardLockRefs(l, shardID), want)
+	if !waitUntil(5*time.Second, func() bool {
+		refs, ok := tryShardLockRefs(l, shardID)
+		return ok && refs == want
+	}) {
+		t.Fatalf("shard %d lock did not reach %d references within 5s: %s", shardID, want, describeShardLockRefs(l, shardID))
 	}
 }
 
@@ -48,12 +75,17 @@ func TestShardLocks_Excludes(t *testing.T) {
 	var l shardLocks
 	var inside, maxInside atomic.Int32
 	var wg sync.WaitGroup
+	// A lock that never frees fails acquire within this bound instead of
+	// hanging the package. release also receives from the lock channel, so
+	// the wait for the group below has its own, longer bound.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	for range 32 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for range 50 {
-				release, err := l.acquire(context.Background(), 7)
+				release, err := l.acquire(ctx, 7)
 				if err != nil {
 					t.Errorf("acquire: %v", err)
 					return
@@ -70,7 +102,16 @@ func TestShardLocks_Excludes(t *testing.T) {
 			}
 		}()
 	}
-	wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(40 * time.Second):
+		t.Fatalf("callers did not finish within 40s: %s", describeShardLockRefs(&l, 7))
+	}
 	if m := maxInside.Load(); m != 1 {
 		t.Fatalf("%d callers held the lock at once, want 1", m)
 	}
@@ -127,8 +168,13 @@ func TestShardLocks_CancelledWaiterReleasesItsReference(t *testing.T) {
 	}()
 	waitForShardLockRefs(t, &l, 9, 2)
 	cancel()
-	if err := <-errC; !errors.Is(err, ErrCanceled) {
-		t.Fatalf("cancelled acquire = %v, want ErrCanceled", err)
+	select {
+	case err := <-errC:
+		if !errors.Is(err, ErrCanceled) {
+			t.Fatalf("cancelled acquire = %v, want ErrCanceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a cancelled acquire did not return")
 	}
 	if refs := shardLockRefs(&l, 9); refs != 1 {
 		t.Fatalf("refs after the waiter gave up = %d, want 1 (the holder)", refs)
@@ -177,8 +223,13 @@ func TestShardLocks_NoLostWakeup(t *testing.T) {
 	waitForShardLockRefs(t, &l, 11, 3)
 
 	cancelQuitter()
-	if err := <-quitErrC; !errors.Is(err, ErrCanceled) {
-		t.Fatalf("quitter acquire = %v, want ErrCanceled", err)
+	select {
+	case err := <-quitErrC:
+		if !errors.Is(err, ErrCanceled) {
+			t.Fatalf("quitter acquire = %v, want ErrCanceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the cancelled quitter's acquire did not return")
 	}
 	select {
 	case <-acquiredC:

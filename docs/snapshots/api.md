@@ -70,7 +70,7 @@ func (h *Host) ExportSnapshot(ctx context.Context, shardID uint64, w io.Writer) 
 |---|---|
 | Request | the shard and a destination writer |
 | Response | none; the artifact is streamed to `w` |
-| Errors | `ErrSnapshotNotFound` (the shard has no snapshot yet, or its data file is missing; any other failure to open the file is returned as the wrapped I/O error), `ErrSnapshotCorrupt` (the stored file fails its recorded length or hash, or a frame fails to decrypt), `ErrSnapshotEncryptedBarrierUnavailable` (an encrypted snapshot and no barrier, or a sealed one), `ErrShardNotFound`, `ErrShardBarrierUnresolved`, `ErrClosed`, `ErrCanceled` / `ErrTimeout` |
+| Errors | `ErrSnapshotNotFound` (the shard has no snapshot yet, or its data file is missing; any other failure to open the file is returned as the wrapped I/O error), `ErrSnapshotCorrupt` (the stored file fails its recorded length or hash, or a frame fails to decrypt), `ErrSnapshotSizeMismatch` (before anything is written: the data file's size differs from the size the snapshot's LogDB record states), `ErrSnapshotEncryptedBarrierUnavailable` (an encrypted snapshot and no barrier, or a sealed one), `ErrShardNotFound`, `ErrShardBarrierUnresolved`, `ErrClosed`, `ErrCanceled` / `ErrTimeout` |
 | Permission | none |
 
 Needs a live `Host` that knows the shard. The artifact is a header, the
@@ -92,7 +92,7 @@ func WithImportMemberIdentities(identities map[uint64]string) ImportOption
 |---|---|
 | Request | the shard, a reader, and optionally the shard's data directory, a replacement membership, and node identities for the resulting membership |
 | Response | none |
-| Errors | `*SnapshotArtifactError` (also `ErrSnapshotCorrupt` on a length or hash mismatch), `*ImportSnapshotDirExistsError`, `*ImportSnapshotOutOfDateError`, `*ImportDataDirMismatchError`, `*ImportLayoutUnknownError`, `*ImportMembershipInvalidError`, `*ImportMembershipUnsafeError`, `*ImportWireVersionError` (matches `proto.ErrUnsupportedVersion`), `*ReplicaRetiredError`, `ErrSnapshotBarrierSealed`, `ErrShardBarrierUnresolved`. Before anything is read: `ErrInvalidOperation` (the shard is running on this host, this host holds data for more than one of its replicas, or a `RemoveData` of the replica is pending: retry `RemoveData` to finish it), `ErrShardNotFound` (this host has no record of a replica of the shard: start it once and stop it first), `ErrShardPaused`, `ErrDiskFull`, `ErrClosed`, `ErrCanceled` / `ErrTimeout` |
+| Errors | `*SnapshotArtifactError` (also `ErrSnapshotCorrupt` on a length or hash mismatch), `*ImportSnapshotDirExistsError`, `*ImportSnapshotOutOfDateError`, `*ImportDataDirMismatchError`, `*ImportLayoutUnknownError`, `*ImportMembershipInvalidError`, `*ImportMembershipUnsafeError`, `*ImportWireVersionError` (matches `proto.ErrUnsupportedVersion`), `*ReplicaRetiredError`, `ErrSnapshotBarrierSealed`, `ErrShardBarrierUnresolved`. Before anything is read: `ErrInvalidOperation` (the shard is running on this host, this host holds data for more than one of its replicas, or a `RemoveData` of a replica with no bootstrap record is pending: retry `RemoveData` to finish it; a replica with a bootstrap record imports into the tree that record names, which a later `RemoveData` also removes), `ErrShardNotFound` (this host has no record of a replica of the shard: start it once and stop it first), `ErrShardPaused`, `ErrDiskFull`, `ErrClosed`, `ErrCanceled` / `ErrTimeout` |
 | Permission | none in this library |
 
 **This rewrites the replica's membership.** It is an offline, deliberate
@@ -102,7 +102,9 @@ stops a silent overwrite, `*ImportSnapshotOutOfDateError` stops it moving a
 replica backwards, and `*ImportDataDirMismatchError` stops it targeting the
 wrong replica. The data is checked against the trailer as it is written, and a
 truncated, damaged or trailerless artifact is refused before anything is
-published or recorded.
+published or recorded. If an import recorded the snapshot but failed to advance
+the log floor, retry with the same artifact and options: the retry completes
+that import instead of returning `*ImportSnapshotOutOfDateError`.
 
 On a host with a transport, every member of the resulting configuration needs a
 node identity. `WithImportMemberIdentities` supplies or overrides them.
@@ -240,9 +242,9 @@ encryption is on. See [the state-machine API](../state-machines/api.md).
 - The encrypted frame layout carries no version discriminator and needs none:
   each frame's epoch and algorithm ID are in its own header, and the AAD magic
   identifies the binding scheme.
-- `proto.SnapshotChunk` is accepted only when `BinVer` equals
-  `proto.WireVersion`, and its embedded `Membership` carries its own section
-  version.
-- Format versions stay pinned until the first production release; see
-  [Compatibility](../compatibility/architecture.md).
+- `proto.SnapshotChunk` is accepted only when `BinVer` is in the host's wire
+  window (`Host.WireWindow()`: the current and previous wire versions). Its
+  embedded `Membership` carries its own section version.
+- The versioning rule for every wire and disk format is in
+  [Compatibility](../compatibility/architecture.md#format-versioning).
 - Nothing here is deprecated.

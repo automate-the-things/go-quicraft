@@ -51,7 +51,9 @@ const listenerQueueSize = 1024
 //
 // Moving the notification off the worker goroutine removes the class rather than
 // the instance: the dispatcher goroutine holds no engine lock, so a listener may
-// call any Host API, including the synchronous StopShard.
+// call any Host API, including the synchronous StopShard. The exception is
+// Host.Close: it waits for this goroutine, so a listener that calls it waits
+// for itself.
 //
 // # Ordering guarantee
 //

@@ -306,8 +306,8 @@ decisions most deployments need to make:
 |---|---|---|
 | `RTTMillisecond` | 200 | your network's round trip, but keep the election timeout (`ElectionRTT` × `RTTMillisecond`) at 100 ms or more on a small or loaded host |
 | `ElectionRTT` / `HeartbeatRTT` | 10 / 1 | election timeout and heartbeat in RTT multiples; `ElectionRTT` must be at least 5 and at least twice `HeartbeatRTT` |
-| `MaxTotalInMemLogSize` | 0 (off) | host-wide limit in bytes; set it, or one client can grow memory until the process dies |
-| `MaxInMemLogSize` | 0 (off) | per-shard backpressure, in bytes |
+| `MaxTotalInMemLogSize` | 0 (off) | host-wide limit in bytes on the log the host holds: unapplied entries plus the entries the log store keeps. Set it, or one client can grow memory until the process dies. Reaching it refuses proposals with `ErrSystemBusy`; membership changes still pass |
+| `MaxInMemLogSize` | 0 (off) | per-shard limit in bytes, counted the same way; reaching it refuses proposals with `*BusyError`. A limit below 32 MiB (two frames) is logged once at start. See [Log memory limits](#log-memory-limits) |
 | `MaxWALDiskSize` | 0 (off) | in bytes; set it, or the WAL can fill the volume. See [Manage disk](#manage-disk) |
 | `KeyRotationInterval` | 0 (off) | 24h is a reasonable production value with a barrier; the minimum is 1s. Set `MaxRetainedEpochs` with it: 0 keeps every old key |
 | `SnapshotEntries` | 100000 | entries between snapshots. Zero means the default; `config.SnapshotsDisabled` means manual only. Must exceed `CompactionOverhead` |
@@ -343,6 +343,26 @@ none to compare against, and each replica applies its own `Config`.
 
 `MaxResponsesPerSession` limits cached responses per session, not the number of
 sessions.
+
+### Log memory limits
+
+A limit counts what is held, not only what is unapplied, so a shard whose log
+store cannot compact is refused before memory grows. What is never refused:
+replication, votes, snapshots and membership changes, so an operator can still
+remove a dead replica from a full shard. The memory is freed by a snapshot,
+which a shard requests when its stored log passes `SnapshotLogBytes` (default
+half of `MaxInMemLogSize`); with that trigger off and snapshots disabled, a
+full shard stays full until `RequestSnapshot`. A shard that holds nothing
+always takes one entry, however large.
+
+A follower forwards a proposal to the leader, and the leader checks it against
+its own limits too. When the leader refuses it, the caller's `Propose` on the
+follower ends at its deadline (`ErrTimeout`, which also matches
+`context.DeadlineExceeded`), and the leader tells the
+follower: if the follower's shard has a `MaxInMemLogSize`, its next proposals
+are refused at once with `*BusyError` until two election timeouts pass without
+a refusal. A follower without a shard limit is not told; each of its forwarded
+proposals ends at its deadline.
 
 ### Tuning
 
@@ -573,7 +593,9 @@ reply, err := host.ExecuteOnLeader(ctx, shardID, []byte("renew client-7"))
 ```
 
 `ExampleHost_ExecuteOnLeader` in `pkg/example_multigroup_test.go` registers a
-handler and checks that `ExecuteOnLeader` returns its reply.
+handler and checks that `ExecuteOnLeader` returns its reply. A `ctx` without a
+deadline is bounded to five minutes; pass your own deadline for a longer or
+shorter wait.
 
 You can call it on any replica. A follower forwards the request over the QUIC
 transport, with the same mTLS and sender binding as a forwarded proposal. If
@@ -617,6 +639,44 @@ snapshot larger than `MaxSnapshotSize` (4 GiB) is discarded with an error.
 Never delete WAL files by hand. The WAL directory carries a format marker that is
 checked before any segment is read, and a WAL with segments but no marker is
 refused.
+
+### Move a replica's data
+
+A replica's records name the directory its snapshots live in, so a copied or
+moved directory is refused until the host is told about it. To move a replica's
+data to another disk, or a host's `NodeHostDir` to another place, follow the
+steps below. They move the snapshot directory only: the replica's log stays in
+the host's `WALDir`, which this procedure never moves. A host reopened on a new
+`NodeHostDir` is opened with the same `WALDir` as before, and the relocation is
+recorded in that log.
+
+1. Stop the replica (or close the host).
+2. Copy its directory to the new place: the shard's `Config.DataDir`, or the
+   `NodeHostDir` for a shard without one. Make an independent copy, not a
+   move or a link, in a place that neither contains the old directory nor
+   lies inside it, and keep the original.
+3. Call `host.RelocateReplica(shardID, replicaID, newDataDir)` with the
+   `DataDir` the replica will start with (`""` for a shard without one). It
+   checks the copied snapshot against the original, flushes it, and switches
+   the records in one write; it copies and deletes nothing.
+4. Start the replica with the new `Config.DataDir`. Delete the original only
+   once every replica whose records name it has been relocated, started and
+   caught up with its shard. A `NodeHostDir` holds the snapshots of every
+   shard without a `DataDir`, and `RelocateReplica` checks each copy against
+   its original, so a shared directory deleted after the first replica moves
+   leaves the others unable to relocate. If the `WALDir` lies inside the
+   original directory, keep it in place: it is still the host's log.
+
+The call returns `Changed: false` when the records already name that place, so
+it is safe to make before every start. If it returns an error matching
+`quicraft.ErrRelocateStale`, the copy lacks the snapshot the records name or
+holds other content: copy again from the original and retry. An error matching
+`quicraft.ErrInvalidOperation` that names the recorded snapshot means the
+original is gone; restore it before retrying. One saying the host's log holds
+no record of the replica means the host was opened on another `WALDir`: reopen
+it on the one that holds the replica's records. A start on a moved directory without the call is refused and
+reads nothing from either place. A process killed during the call leaves the
+replica starting from the old place or the new one, never from a mix.
 
 ## Back up and restore
 
@@ -689,10 +749,11 @@ snapshot, a destination directory that already exists, and an artifact with a
 damaged or missing trailer. It refuses a host that holds the shard's data for
 more than one replica (`ErrInvalidOperation`): remove the stale replica's data
 with `RemoveData` first. Artifacts exported by older builds have no trailer;
-export them again. A replica that holds an import made with an earlier build
-and not yet started is not started again: remove it from the membership and add
-it as a new replica with a new replica ID
-([Replace a replica whose storage is lost](#replace-a-replica-whose-storage-is-lost)).
+export them again. A replica that holds an import made with an earlier build,
+started or not, and whose stored term is below the term of the snapshot its
+log store records now, is started at that snapshot's term with its vote
+cleared, and the start logs one warning naming the old and new term. A replica
+that has since recorded a newer snapshot at a lower term is not raised.
 When the shard has lost its majority, follow the [quorum-loss
 runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum). An
 import also refuses a snapshot whose term is at or above `proto.MaxTerm - 2^20`,
@@ -737,7 +798,9 @@ trying again on another host, stop the first and remove its data for the shard
 - **New storage.** Add a new replica on the new host, wait for it to catch up,
   then remove the old one
   ([Remove a replica for good](#remove-a-replica-for-good)).
-  `Config.DataDir` cannot change for an existing replica.
+- **New directory, same host.** Follow
+  [Move a replica's data](#move-a-replicas-data). `StartShard` refuses a changed
+  `Config.DataDir` that `RelocateReplica` has not recorded.
 
 ## Shut down
 
@@ -784,7 +847,8 @@ limit, so a state machine that blocks in `Update` blocks shutdown.
 | a membership add returns `ErrMemberIdentityRequired` | use the `...WithIdentity` form |
 | an add returns `ErrRemovedMemberIdentity` | that key was removed from the shard; issue a new key |
 | an add returns `ErrDuplicateMemberAddress` or `ErrDuplicateMemberIdentity` | another active member already holds that address or key; remove it first, or use a different one |
-| `StartShard` fails with "was started with DataDir ..., refusing DataDir ..." | the replica's records place its data under another `Config.DataDir`; restart with the recorded one the error names |
+| `StartShard` fails with "was started with DataDir ..., refusing DataDir ..." | the replica's records place its data under another `Config.DataDir`; restart with the recorded one the error names, or, if you moved the data, call `RelocateReplica` first ([Move a replica's data](#move-a-replicas-data)) |
+| `StartShard` returns `*SnapshotOutsideDataDirError` | the replica's snapshot is recorded in another directory than its `DataDir` or `NodeHostDir` selects, usually after a move; call `RelocateReplica` ([Move a replica's data](#move-a-replicas-data)) |
 | `StartShard` returns `*ReplicaRetiredError` | `RemoveData` retired the ID; use a new replica ID |
 | `StartShard` returns `ErrImportInProgress` or `ErrShardNotReady` | an import, another start or a stop of the shard is running; retry |
 | `NewHost` fails opening the WAL with `ErrUnknownPayloadType` | usually an encrypted WAL opened without its barrier; otherwise data from an incompatible build: after an upgrade across a wipe boundary, wipe and restore the whole cluster ([Compatibility and upgrades](../compatibility/user.md#upgrade-path)); on a single node, replace the replica under a new replica ID ([Replace a replica whose storage is lost](#replace-a-replica-whose-storage-is-lost)) |

@@ -341,13 +341,17 @@ test-batch:
 test-crypto:
 	$(call run-tests,$(PKG_CRYPTO))
 
-# test-clusterproof: three replica processes, a random one SIGKILLed and
-# restarted per cycle under concurrent writes; every acknowledged write must
-# be on every replica (#1301). Flags via CLUSTERPROOF_ARGS, e.g.
+# test-clusterproof: three replica processes, one random replica SIGKILLed
+# and restarted per cycle and all three at once in every fourth cycle, under
+# concurrent writes and reads; every acknowledged write must be on every
+# replica (#1301). Flags via CLUSTERPROOF_ARGS, e.g.
 # CLUSTERPROOF_ARGS='-clusterproof.cycles=50 -clusterproof.seed=7'.
+# CLUSTERPROOF_TIMEOUT is go test's -timeout: 600s fits the default 10
+# cycles; the consensus nightly passes a longer one for its 50.
+CLUSTERPROOF_TIMEOUT ?= 600s
 .PHONY: test-clusterproof
 test-clusterproof:
-	$(GOTEST) -tags=integration -timeout=600s $(CLUSTERPROOF_DIR)/... $(if $(CLUSTERPROOF_ARGS),-args $(CLUSTERPROOF_ARGS))
+	$(GOTEST) -tags=integration -timeout=$(CLUSTERPROOF_TIMEOUT) $(CLUSTERPROOF_DIR)/... $(if $(CLUSTERPROOF_ARGS),-args $(CLUSTERPROOF_ARGS))
 
 # integration-test-clusterproof-harness: the SPEC row's feature target; the
 # harness runs its replicas as host processes, so it needs no container.
@@ -673,6 +677,24 @@ define fuzz-pkg
 	done
 endef
 
+# fuzz-list and fuzz-one: one package's fuzz targets, and one target alone,
+# for a caller that runs each target by itself, so that a target which stops
+# keeps the rest of its package from running no less (the consensus nightly).
+#   make -s fuzz-list FUZZ_PKG=./pkg/internal/raft
+#   make fuzz-one FUZZ_PKG=./pkg/internal/raft FUZZ_TARGET=FuzzX FUZZ_TIME=360s
+.PHONY: fuzz-list
+fuzz-list:
+	@set -u; $(FUZZ_SH); \
+	if [ -z "$(FUZZ_PKG)" ]; then echo "fuzz-list: FUZZ_PKG is required" >&2; exit 2; fi; \
+	fuzz_targets "$(FUZZ_PKG)"
+
+.PHONY: fuzz-one
+fuzz-one:
+	@set -u; $(FUZZ_SH); \
+	if [ -z "$(FUZZ_PKG)" ] || [ -z "$(FUZZ_TARGET)" ]; then echo "fuzz-one: FUZZ_PKG and FUZZ_TARGET are required" >&2; exit 2; fi; \
+	echo "==> $(FUZZ_PKG) $(FUZZ_TARGET)"; \
+	fuzz_run "$(FUZZ_PKG)" "$(FUZZ_TARGET)" -fuzztime=$(FUZZ_TIME)
+
 .PHONY: fuzz-proto
 fuzz-proto:
 	$(call fuzz-pkg,./pkg/proto)
@@ -721,8 +743,12 @@ fuzz-kv:
 fuzz-rsm:
 	$(call fuzz-pkg,./pkg/internal/rsm)
 
+.PHONY: fuzz-host
+fuzz-host:
+	$(call fuzz-pkg,./pkg)
+
 .PHONY: fuzz-all
-fuzz-all: fuzz-proto fuzz-transport fuzz-waldb fuzz-seal fuzz-session fuzz-raft \
+fuzz-all: fuzz-host fuzz-proto fuzz-transport fuzz-waldb fuzz-seal fuzz-session fuzz-raft \
           fuzz-batch fuzz-shamir fuzz-engine fuzz-revocation fuzz-kv fuzz-rsm
 
 # CI parity: identical to the `fuzz-seeds` job in .github/workflows/ci.yml.
@@ -735,18 +761,18 @@ ci-fuzz-seeds:
 # ============================================================================
 # Bounded mutation fuzzing — the release gate
 #
-# A short regression pass per target, not a search; the nightly fuzz.yml does
-# the searching. The budget is an execution count (-fuzztime=<N>x) because a
+# A short regression pass per target, not a search; fuzz.yml, dispatched by
+# hand, does the searching. The budget is an execution count (-fuzztime=<N>x) because a
 # duration budget can end in a spurious "context deadline exceeded" at shutdown.
 # -parallel=2 keeps concurrent gates on one runner from starving each other.
 # ============================================================================
 
-FUZZ_MUT_PKGS ?= ./pkg/proto ./pkg/internal/transport ./pkg/internal/session \
+FUZZ_MUT_PKGS ?= ./pkg ./pkg/proto ./pkg/internal/transport ./pkg/internal/session \
                  ./pkg/internal/raft ./pkg/logdb/waldb ./pkg/seal ./pkg/batch \
                  ./pkg/crypto/shamir ./pkg/internal/engine \
                  ./pkg/internal/transport/revocation ./pkg/sm/kv \
                  ./pkg/internal/rsm
-# Each budget is the nightly's depth divided by FUZZ_MUT_DIVISOR.
+# Each budget is fuzz.yml's depth divided by FUZZ_MUT_DIVISOR.
 FUZZ_MUT_DIVISOR ?= 6
 
 .PHONY: ci-fuzz-mutation
@@ -766,6 +792,7 @@ ci-fuzz-mutation:
 		  ./pkg/internal/transport/revocation) base=380000 ;; \
 		  ./pkg/sm/kv)              base=1500000 ;; \
 		  ./pkg/internal/rsm)       base=6000 ;; \
+		  ./pkg)                    base=160000 ;; \
 		  *) echo "FAIL: no execution budget is calibrated for $$1 -- add one before adding the package to FUZZ_MUT_PKGS" >&2; return 1 ;; \
 		esac; \
 		case "$$2" in \
@@ -773,7 +800,8 @@ ci-fuzz-mutation:
 		  FuzzFrameHeaderUnmarshalCrash) base=4500 ;; \
 		  FuzzSplitCombine) base=25000 ;; \
 		  FuzzRecordRoundTrip|FuzzRecordDecodeCrash|FuzzSegmentReplayCrash|\
-		  FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash) base=20000 ;; \
+		  FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash|FuzzReadWALFormat) base=20000 ;; \
+		  FuzzReplayRecord|FuzzReplayMapBounds) base=400000 ;; \
 		esac; \
 		n=$$((base / $(FUZZ_MUT_DIVISOR))); \
 		if [ "$$n" -lt 1 ]; then n=1; fi; \
@@ -823,7 +851,9 @@ ci-errfs:
 # so the tagged build lists its selection first and every required test must
 # be in it; then the run counts the passes (docs/testing/infrastructure.md).
 NEXTWIRE_TESTS := TestNextWire_RollingUpgradeSwitchesOnlyOnceEveryReplicaRunsIt \
-	TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts
+	TestNextWire_RollingUpgradeWithFsyncAndWritesDuringRestarts \
+	TestNextWire_DowngradeBeforeTheSwitch \
+	TestNextWire_RollingUpgradeEncrypted
 .PHONY: ci-nextwire
 ci-nextwire:
 	@listing=$$($(GO) test -race -tags=quicraft_nextwire -list='^TestNextWire_' ./pkg/) || { printf '%s\n' "$$listing"; exit 1; }; \
@@ -1376,7 +1406,7 @@ ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutat
 # a busy workstation the 30-second snapshot catch-up waits can flake. These
 # targets run any target on REMOTE_HOST instead. There is no default host.
 #
-#   make remote-ci-full REMOTE_HOST=build-host.example        # the full gate, off-box
+#   make remote-ci-integration REMOTE_HOST=build-host.example # one CI suite, off-box
 #   make remote-test REMOTE_HOST=build-host.example           # remote-<target> runs <target> there
 #   make remote-integration-test REMOTE_HOST=build-host.example REMOTE_USER=ci
 #
@@ -1385,7 +1415,8 @@ ci-full: ci ci-modules ci-cross ci-errfs ci-nextwire ci-fuzz-seeds ci-fuzz-mutat
 # `remote-sync` is an explicit rule, so it wins over the remote-% pattern.
 #
 # rsync --delete keeps the remote tree an exact mirror. .git is excluded: the
-# working tree, including uncommitted edits, is what ships.
+# working tree, including uncommitted edits, is what ships. A target that reads
+# git (check-tool-versions, so ci and ci-full) fails there.
 # ============================================================================
 
 REMOTE_HOST    ?=
@@ -1554,7 +1585,7 @@ lint: check-lint-toolchain
 	exit $$rc
 
 # The repository's own gates: actionlint over the workflows and the API check
-# against the last release tag. CI runs this in the Lint Gates job beside the
+# against the last release or candidate tag. CI runs this in the Lint Gates job beside the
 # image job's make lint (ci-template v1.27), so each gate runs once. Both are
 # attempted even after a failure, as in lint.
 .PHONY: lint-gates
@@ -1565,7 +1596,7 @@ lint-gates:
 	exit $$rc
 
 # Compares the exported API of every public package (root module and
-# contrib/dragonboat) with the last release tag, using apidiff pinned by the
+# contrib/dragonboat) with the last release or candidate tag, using apidiff pinned by the
 # root go.mod's tool directive. Before v1.0.0 incompatible changes are
 # printed and pass; from v1.0.0 one fails unless VERSION is a new major. See
 # scripts/api-check.sh and docs/compatibility/engineering.md.
@@ -2138,6 +2169,7 @@ help:
 	@echo ""
 	@echo "Fuzz Testing:"
 	@echo "  fuzz-all               Run all fuzz targets (FUZZ_TIME=60s)"
+	@echo "  fuzz-host              Fuzz the host identity file and snapshot artifact header and trailer"
 	@echo "  fuzz-proto             Fuzz proto codec round-trips"
 	@echo "  fuzz-transport         Fuzz transport frame decoding and the message-frame receive path"
 	@echo "  fuzz-waldb             Fuzz WAL record decoding"
@@ -2327,8 +2359,11 @@ export GOWORK=off
 # (empty) and turns pruning off, as release-wire-gate's fetches do, so a
 # configured remote.<name>.fetch mapping cannot move or delete a local ref.
 #
-# In release-candidate (REL_UPGRADE_GATE), the release commit is written only
-# on top of the main commit release-upgrade-gate recorded as tested.
+# In release and release-candidate (REL_ONE_COMMIT), the release commit is
+# written only on top of the main commit release-preflight recorded
+# (quicraft-release-validated); a missing or empty record refuses. In
+# release-candidate (REL_UPGRADE_GATE), it must also be the commit
+# release-upgrade-gate recorded as tested.
 #
 # The write, verify, push and read-back steps run as one shell, so the object
 # IDs resolved after the writes are the ones verified, pushed and compared.
@@ -2349,14 +2384,52 @@ export GOWORK=off
 # re-derives the pinned go.mod from main to compare it with the release commit.
 release-contrib-pin = awk -v v="$$REL_VERSION" '$$1 == "require" && $$2 == "github.com/jeremyhahn/go-quicraft" && NF == 3 { $$3 = v; n++ } { print } END { exit n == 1 ? 0 : 1 }'
 
-define release-body
+# release-entry-checks are the read-only checks of the inputs every release
+# target makes first: the version is stated and of the target's form, the
+# branch is main, RELEASE_GIT runs, the allowed-signers file is readable and
+# the release remote resolves. release-main-check fetches $$REL_REMOTE's main
+# into FETCH_HEAD and refuses unless the local main is that same commit,
+# leaving it in $$local_main; it is one shell line, so a recipe line can go on
+# after it.
+define release-entry-checks
 @test -n "$$REL_VERSION" || { echo "ERROR: state the version explicitly: make $$REL_TARGET VERSION=$$REL_FORM (release-versioning.md decides patch/minor/major -- the recipe refuses to guess)"; exit 1; }
-@printf '%s' "$$REL_VERSION" | grep -Eq "$$REL_PATTERN" || { echo "ERROR: VERSION is not of the form $$REL_FORM (no leading zeroes): $$REL_VERSION"; exit 1; }
+@test "$$(printf '%s\n' "$$REL_VERSION" | grep -c '')" = 1 && printf '%s' "$$REL_VERSION" | grep -Eq "$$REL_PATTERN" || { echo "ERROR: VERSION is not of the form $$REL_FORM (no leading zeroes, one line, nothing before or after it): $$REL_VERSION"; exit 1; }
 @test "$$(git rev-parse --abbrev-ref HEAD)" = main || { echo "ERROR: releases are cut from main; you are on $$(git rev-parse --abbrev-ref HEAD). 'push $$REL_REMOTE HEAD' would publish this branch."; exit 1; }
 @set -- $$REL_GIT; test $$# -gt 0 && command -v "$$1" >/dev/null 2>&1 || { echo 'ERROR: RELEASE_GIT does not name an executable command -- every git write in this recipe runs through it, and a bad command must fail before VERSION is written'; exit 1; }
 @test -f "$$REL_SIGNERS" && test -r "$$REL_SIGNERS" || { echo "ERROR: the allowed-signers file $$REL_SIGNERS is missing or unreadable. It is the trust anchor the release is verified against; set RELEASE_ALLOWED_SIGNERS to a git allowed-signers file listing your signing key. Nothing has been written."; exit 1; }
 @test -n "$$REL_REMOTE" || { echo 'ERROR: RELEASE_REMOTE is empty -- set it to the remote the release tag is pushed to'; exit 1; }
 @git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 || { echo "ERROR: no git remote named $$REL_REMOTE. Set RELEASE_REMOTE to the remote the release tag is pushed to; the duplicate-tag check below cannot answer against a remote that does not resolve"; exit 1; }
+endef
+
+release-main-check = git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --no-prune --no-prune-tags "$$REL_REMOTE" refs/heads/main || { echo "ERROR: could not fetch main from $$REL_REMOTE to compare it with the local main. Refusing to continue: an unreachable remote is not a matching main. Nothing has been written."; exit 1; }; \
+local_main="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" && remote_main="$$(git rev-parse --verify -q 'FETCH_HEAD^{commit}')" || { echo "ERROR: could not resolve the local main or the main fetched from $$REL_REMOTE. Nothing has been written."; exit 1; }; \
+test "$$local_main" = "$$remote_main" || { echo "ERROR: the local main $$local_main is not $$REL_REMOTE's main $$remote_main. A release is cut from the main the remote holds, which landed through a PR and passed its CI; publishing a local commit the remote does not hold would put it on main untested. Bring the local main to $$REL_REMOTE's main and run the release again. Nothing has been written."; exit 1; }
+
+# release-preflight runs first in release and release-candidate (#1465), before
+# any gate runs a script from the checkout: release-entry-checks, a clean
+# tree and release-main-check. It records the checked main commit in the git
+# directory (quicraft-release-validated), and release-wire-gate runs its
+# scripts only from a worktree of that recorded commit. A failed check leaves
+# no record, and the record of an earlier run is removed as the first step,
+# before release-entry-checks, so no later run reads it. A git status that
+# fails refuses: a state that cannot be read is not a clean tree. release-body still makes
+# every check itself afterwards, because time passes while the gates run, and
+# in release and release-candidate (REL_ONE_COMMIT) it writes nothing unless
+# main is still the recorded commit: every gate and the release parent use
+# one checked commit. release-alpha runs no gate and no preflight, and reads
+# no record.
+define release-preflight
+@validated_file="$$(git rev-parse --git-path quicraft-release-validated)" && rm -f "$$validated_file" || { echo "ERROR: could not clear the record of the checked main commit. Nothing has been written."; exit 1; }
+$(release-entry-checks)
+@st="$$(git status --porcelain)" || { echo 'ERROR: could not read the working tree state: git status failed. A state that cannot be read is not a clean tree, so the release gates do not run. Nothing has been written.'; exit 1; }; \
+test -z "$$st" || { echo 'ERROR: working tree not clean. The release gates run scripts of the commit being released, so they run only on a clean main that the release remote holds. Nothing has been written.'; exit 1; }
+@validated_file="$$(git rev-parse --git-path quicraft-release-validated)" || { echo "ERROR: could not locate the record of the checked main commit. Nothing has been written."; exit 1; }; \
+$(release-main-check); \
+printf '%s\n' "$$local_main" > "$$validated_file" || { echo "ERROR: could not record the checked main commit. Nothing has been written."; exit 1; }
+endef
+
+define release-body
+$(release-entry-checks)
 @! git rev-parse -q --verify "refs/tags/$$REL_VERSION" >/dev/null || { echo "ERROR: tag $$REL_VERSION already exists locally"; exit 1; }
 @rc=0; git ls-remote --exit-code --tags "$$REL_REMOTE" "refs/tags/$$REL_VERSION" >/dev/null 2>&1 || rc=$$?; \
 case "$$rc" in \
@@ -2364,7 +2437,8 @@ case "$$rc" in \
   2) : ;; \
   *) echo "ERROR: could not reach $$REL_REMOTE to check whether tag $$REL_VERSION exists. Refusing to continue: an unreachable remote is not an absent tag"; exit 1 ;; \
 esac
-@test -z "$$(git status --porcelain)" || { echo 'ERROR: working tree not clean'; exit 1; }
+@st="$$(git status --porcelain)" || { echo 'ERROR: could not read the working tree state: git status failed. A state that cannot be read is not a clean tree. Nothing has been written.'; exit 1; }; \
+test -z "$$st" || { echo 'ERROR: working tree not clean'; exit 1; }
 @ver="## [$${REL_VERSION#v}]"; awk -v ver="$$ver" 'index($$0, ver) == 1 { f = 1 } END { exit f ? 0 : 1 }' CHANGELOG.md || { echo "ERROR: CHANGELOG.md has no \"$$ver\" section heading. Matched LITERALLY and anchored at the line start, at least as strictly as .github/workflows/release.yml matches it -- an unanchored prose mention does not count, and neither does a near-miss heading"; exit 1; }
 @$(release-contrib-pin) contrib/dragonboat/go.mod >/dev/null || { echo "ERROR: contrib/dragonboat/go.mod does not hold exactly one 'require github.com/jeremyhahn/go-quicraft <version>' line. The release commit pins it to $$REL_VERSION so the contrib/dragonboat/$$REL_VERSION tag is importable; nothing has been written."; exit 1; }
 @! git rev-parse -q --verify "refs/tags/contrib/dragonboat/$$REL_VERSION" >/dev/null || { echo "ERROR: tag contrib/dragonboat/$$REL_VERSION already exists locally"; exit 1; }
@@ -2377,11 +2451,10 @@ esac
     *) echo "ERROR: could not reach $$REL_REMOTE to check whether tag $$t exists. Refusing to continue: an unreachable remote is not an absent tag"; exit 1 ;; \
   esac; \
 done
-@git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --no-prune --no-prune-tags "$$REL_REMOTE" refs/heads/main || { echo "ERROR: could not fetch main from $$REL_REMOTE to compare it with the local main. Refusing to continue: an unreachable remote is not a matching main. Nothing has been written."; exit 1; }; \
-local_main="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" && remote_main="$$(git rev-parse --verify -q 'FETCH_HEAD^{commit}')" || { echo "ERROR: could not resolve the local main or the main fetched from $$REL_REMOTE. Nothing has been written."; exit 1; }; \
-test "$$local_main" = "$$remote_main" || { echo "ERROR: the local main $$local_main is not $$REL_REMOTE's main $$remote_main. A release is cut from the main the remote holds, which landed through a PR and passed its CI; publishing a local commit the remote does not hold would put it on main untested. Bring the local main to $$REL_REMOTE's main and run the release again. Nothing has been written."; exit 1; }
+@$(release-main-check)
 @url="$$(git remote get-url "$$REL_REMOTE")" && base="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" || { echo "ERROR: could not resolve $$REL_REMOTE's URL or main before writing anything"; exit 1; }; \
 relgit() { printf '%s\n' "$$REL_GIT $$*"; $$REL_GIT "$$@"; }; \
+if [ -n "$$REL_ONE_COMMIT" ]; then validated="$$(cat "$$(git rev-parse --git-path quicraft-release-validated)" 2>/dev/null)"; test -n "$$validated" && test "$$base" = "$$validated" || { echo "ERROR: main $$base is not the commit release-preflight checked and the release gates ran on ($${validated:-none recorded}). Every gate and the release parent use one checked commit; run the release again from the start. Nothing has been written."; exit 1; }; fi; \
 if [ -n "$$REL_UPGRADE_GATE" ]; then tested="$$(cat "$$(git rev-parse --git-path quicraft-release-upgrade-tested)" 2>/dev/null)"; test -n "$$tested" && test "$$base" = "$$tested" || { echo "ERROR: main $$base is not the commit the upgrade gate tested ($${tested:-none recorded}). Refusing to publish a commit the upgrade test did not pass on. Nothing has been written."; exit 1; }; fi; \
 cmod=contrib/dragonboat/go.mod; \
 printf '%s\n' "$${REL_VERSION#v}" > VERSION || exit 1; \
@@ -2433,7 +2506,10 @@ endef
 # scripts/check-disk-format.sh (the persisted disk layouts, judged for the
 # version being released, $$REL_VERSION) against the newest non-alpha v* tag
 # the release remote $$REL_REMOTE advertises, before release and
-# release-candidate write anything. The disk gate is skipped only in a tree
+# release-candidate write anything. It runs after release-preflight, and only
+# on the clean main commit that release-preflight recorded: both scripts run
+# in a detached temporary git worktree of that commit, never the live
+# checkout, and a trap removes the worktree on every exit. The disk gate is skipped only in a tree
 # holding neither the script nor pkg/proto/testdata/golden/. The remote's v* tags are fetched into
 # refs/release-baseline/ and the baseline is chosen from that namespace only,
 # so a local-only tag (even one sorting higher) is never the baseline, and a
@@ -2450,16 +2526,21 @@ endef
 # baseline. When the release remote advertises no non-alpha v* tag the gate
 # fails closed if the tree holds pkg/proto/testdata/wire_layout.golden (it
 # has a wire layout to protect), and is skipped only when that golden is
-# absent. An empty or unresolved $$REL_REMOTE is left to
-# release-body, which refuses it.
+# absent. An empty or unresolved $$REL_REMOTE is refused by release-preflight
+# before the gate runs.
 release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1; then \
+	validated="$$(cat "$$(git rev-parse --git-path quicraft-release-validated)" 2>/dev/null)"; \
+	test -n "$$validated" && test "$$(git rev-parse --abbrev-ref HEAD)" = main && test "$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" = "$$validated" && test -z "$$(git status --porcelain)" || { echo "ERROR: the wire gate runs only the scripts of the main commit release-preflight checked against $$REL_REMOTE ($${validated:-none recorded}), on a clean main at that commit; main, the branch or the working tree is not that. Nothing has been written."; exit 1; }; \
 	git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --prune --no-prune-tags "$$REL_REMOTE" '+refs/tags/v*:refs/release-baseline/v*' || { echo "ERROR: could not fetch tags from $$REL_REMOTE to choose the wire version baseline. Refusing to continue: an unreachable remote is not an absent baseline. Nothing has been written."; exit 1; }; \
 	tag="$$(git for-each-ref --sort=-v:refname --format='%(refname:lstrip=2)' refs/release-baseline/ | grep -v -- '-alpha$$' | head -n 1)"; \
-	if [ -z "$$tag" ] && [ -e pkg/proto/testdata/wire_layout.golden ]; then echo "ERROR: $$REL_REMOTE advertises no non-alpha v* release tag to use as the wire version baseline, but this tree holds pkg/proto/testdata/wire_layout.golden, so it has a wire layout to protect. Refusing to continue: push the baseline release tag to $$REL_REMOTE first. Nothing has been written."; exit 1; \
+	work="$$(mktemp -d)" || { echo "ERROR: could not make the wire gate's temporary directory. Nothing has been written."; exit 1; }; \
+	trap 'git worktree remove --force "$$work/tree" >/dev/null 2>&1; rm -rf "$$work"' EXIT; \
+	git worktree add -q --detach "$$work/tree" "$$validated" || { echo "ERROR: could not make a worktree of the checked main commit $$validated. Nothing has been written."; exit 1; }; \
+	if [ -z "$$tag" ] && [ -e "$$work/tree/pkg/proto/testdata/wire_layout.golden" ]; then echo "ERROR: $$REL_REMOTE advertises no non-alpha v* release tag to use as the wire version baseline, but this tree holds pkg/proto/testdata/wire_layout.golden, so it has a wire layout to protect. Refusing to continue: push the baseline release tag to $$REL_REMOTE first. Nothing has been written."; exit 1; \
 	elif [ -z "$$tag" ]; then echo "check-wire-version: no non-alpha v* release tag yet; skipping the wire version gate"; \
 	else git -c fetch.pruneTags=false -c "remote.$$REL_REMOTE.pruneTags=false" fetch --quiet --no-tags --refmap= --no-prune --no-prune-tags "$$REL_REMOTE" "refs/tags/$$tag:refs/tags/$$tag" || { echo "ERROR: could not fetch the wire version baseline tag $$tag from $$REL_REMOTE into refs/tags/$$tag (a local tag of that name that differs from the remote's refuses). Nothing has been written."; exit 1; }; \
-	bash scripts/check-wire-version.sh "$$tag" || exit 1; \
-	if [ -e scripts/check-disk-format.sh ] || [ -d pkg/proto/testdata/golden ]; then bash scripts/check-disk-format.sh "$$tag" "$$REL_VERSION" || exit 1; \
+	( cd "$$work/tree" && bash scripts/check-wire-version.sh "$$tag" ) || exit 1; \
+	if [ -e "$$work/tree/scripts/check-disk-format.sh" ] || [ -d "$$work/tree/pkg/proto/testdata/golden" ]; then ( cd "$$work/tree" && bash scripts/check-disk-format.sh "$$tag" "$$REL_VERSION" ) || exit 1; \
 	else echo "check-disk-format: no disk layout fixtures in this tree; skipping the disk format gate"; fi; fi; \
 	fi
 
@@ -2486,8 +2567,10 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 # commit the verified tag object names reaches test-upgrade, as environment
 # data (UPGRADE_FROM), never as recipe text.
 #
-# The gate runs only on a clean main and builds the new side from a temporary
-# git worktree of main's commit, never the live checkout, so a branch change
+# The gate runs only on a clean main at the commit release-preflight recorded
+# (quicraft-release-validated), the commit the wire gate ran on, and refuses
+# when main is another one or no record exists. It builds the new side from a
+# temporary git worktree of that commit, never the live checkout, so a branch change
 # in between does not change what is built; a trap removes the worktree on
 # every exit, a failure included. The sub-make runs there under env -i with a
 # short list: PATH, a temporary HOME and TMPDIR, GOCACHE, GOMODCACHE and
@@ -2501,9 +2584,10 @@ release-wire-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMO
 release-upgrade-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_REMOTE" >/dev/null 2>&1 && printf '%s\n' "$$REL_VERSION" | grep -Eq -- "$$REL_PATTERN"; then \
 	tested_file="$$(git rev-parse --git-path quicraft-release-upgrade-tested)" && rm -f "$$tested_file" || { echo "ERROR: could not clear the upgrade gate's record of the tested commit. Nothing has been written."; exit 1; }; \
 	test "$$(git rev-parse --abbrev-ref HEAD)" = main && test -z "$$(git status --porcelain)" || { echo "ERROR: the upgrade test runs on a clean main, the commit the release publishes; you are on $$(git rev-parse --abbrev-ref HEAD) or the working tree is not clean. Nothing has been written."; exit 1; }; \
-	tested="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" || { echo "ERROR: could not resolve main before the upgrade test. Nothing has been written."; exit 1; }; \
+	validated="$$(cat "$$(git rev-parse --git-path quicraft-release-validated)" 2>/dev/null)"; tested="$$(git rev-parse --verify -q 'refs/heads/main^{commit}')"; \
+	test -n "$$validated" && test "$$tested" = "$$validated" || { echo "ERROR: the upgrade test runs only on the main commit release-preflight checked and the wire gate ran on ($${validated:-none recorded}); main is $${tested:-unresolved}. Refusing to continue. Nothing has been written."; exit 1; }; \
 	from="$$(PREVIOUS_CANDIDATE_TAGS=refs/release-baseline bash test/upgrade/previous-candidate.sh "$$REL_VERSION" HEAD)" || { echo "ERROR: could not choose the release to upgrade from: $$REL_REMOTE advertises no base line for $$REL_VERSION (a candidate or final from v1.0.0-rc.2 on, ordering below it, at a commit other than HEAD). Refusing to continue: the upgrade test never skips. Nothing has been written."; exit 1; }; \
-	if test -z "$$from"; then echo "release-upgrade-gate: $$REL_VERSION has no base line, so there is no upgrade to test; recording main ($$tested)"; printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; exit 0; fi; \
+	if test -z "$$from"; then test "$$(git rev-parse --verify -q 'refs/heads/main^{commit}')" = "$$tested" || { echo "ERROR: main changed while the upgrade gate chose its base line: it is no longer the commit release-preflight checked ($$tested). Refusing to continue. Nothing has been written."; exit 1; }; echo "release-upgrade-gate: $$REL_VERSION has no base line, so there is no upgrade to test; recording main ($$tested)"; printf '%s\n' "$$tested" > "$$tested_file" || { echo "ERROR: could not record the tested commit. Nothing has been written."; exit 1; }; exit 0; fi; \
 	test -f "$$REL_SIGNERS" && test -r "$$REL_SIGNERS" || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the allowed-signers file $$REL_SIGNERS is missing or unreadable. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	tagobj="$$(git rev-parse --verify -q "refs/release-baseline/$$from")" && test "$$(git cat-file -t "$$tagobj")" = tag || { echo "ERROR: could not authenticate the release to upgrade from, $$from: $$REL_REMOTE's tag is not an annotated tag object, so it carries no signature. Refusing to build or run it. Nothing has been written."; exit 1; }; \
 	git cat-file tag "$$tagobj" | awk -v n="tag $$from" 'NR == 2 { b = ($$0 == "type commit") } NR == 3 { c = ($$0 == n) } END { exit !(b && c) }' || { echo "ERROR: could not authenticate the release to upgrade from, $$from: the tag object $$tagobj is not a tag of a commit named $$from. Refusing to build or run it. Nothing has been written."; exit 1; }; \
@@ -2542,6 +2626,8 @@ release-alpha: export override REL_SIGNERS := $(value RELEASE_ALLOWED_SIGNERS)
 release-alpha: export override REL_TARGET  := release-alpha
 release-alpha: export override REL_FORM    := vX.Y.Z-alpha
 release-alpha: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha$$
+release-alpha: export override REL_ONE_COMMIT :=
+release-alpha: export override REL_UPGRADE_GATE :=
 release-alpha:
 	$(release-body)
 
@@ -2595,7 +2681,10 @@ release: export override REL_SIGNERS := $(value RELEASE_ALLOWED_SIGNERS)
 release: export override REL_TARGET  := release
 release: export override REL_FORM    := vX.Y.Z
 release: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$
+release: export override REL_ONE_COMMIT := 1
+release: export override REL_UPGRADE_GATE :=
 release:
+	$(release-preflight)
 	$(release-wire-gate)
 	$(release-evidence-gate)
 	$(release-body)
@@ -2612,7 +2701,9 @@ release-candidate: export override REL_TARGET  := release-candidate
 release-candidate: export override REL_FORM    := vX.Y.Z-rc.N
 release-candidate: export override REL_PATTERN := ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$$
 release-candidate: export override REL_UPGRADE_GATE := 1
+release-candidate: export override REL_ONE_COMMIT := 1
 release-candidate:
+	$(release-preflight)
 	$(release-wire-gate)
 	$(release-upgrade-gate)
 	$(release-body)

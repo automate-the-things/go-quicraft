@@ -180,14 +180,16 @@ chunk; the chunk framing is the `WALFORMAT` marker's job.
 | `0x0d` | `payloadTypeState` | current: `Term`, `Vote`, `Commit`, `VoteWindow` (48-byte record) |
 | `0x0e` | `payloadTypeSnapshot` | current: artifact `Compression` in the fixed region, four-field session policy tail followed by the committed `WireVersion` |
 | `0x0f` | `payloadTypeLogHold` | current: a replica's log hold, `Index`, `Term`, `Cause` (40-byte record; all-zero ends the hold) |
+| `0x10` | `payloadTypeRelocate` | current: a stopped node's new `DataDir` and snapshot path, keyed by `SnapshotIndex` |
 
 Retired bytes are left unallocated, not named, so `replayRecord`'s default case
-refuses them. The next layout change takes `0x10`.
+refuses them. The next layout change takes `0x11`.
 
 A build of v1.0.0-rc.2 or earlier does not know `0x0f` and refuses a log that
 holds one with `ErrUnknownPayloadType`: the replica's data directory then has to
 be replaced. No code path of the host writes a hold yet; only a caller of
-`logdb.LogHoldStore` does.
+`logdb.LogHoldStore` does. The same build refuses `0x10` the same way;
+`Host.RelocateReplica` writes one for each replica it relocates.
 
 Every fatal error names the remedy: restore from a snapshot, or [replace the node's replicas under new replica IDs](../multi-group-host/user.md#replace-a-replica-whose-storage-is-lost).
 After an upgrade across a boundary the
@@ -270,8 +272,8 @@ blob whose field is empty or names another strategy with `ErrStrategyMismatch`.
 It records its KDF version in `SealedRootKey.Metadata[0]`.
 That byte is required: `UnsealRootKey` refuses metadata shorter than it, and a
 version byte naming no known KDF, with `ErrKDFUnsupportedVersion` before any key
-derivation runs. There is no fallback to the strategy's configured KDF, so such
-a blob is wiped and resealed.
+derivation runs. There is no fallback to the strategy's configured KDF: restore
+the genuine blob.
 
 A `LogDB` backend persists `DataDir` in every bootstrap record, so
 `Host.ImportSnapshot` takes a record's `DataDir`, `""` included, as the
@@ -287,7 +289,10 @@ it, so a tag over any other field set, including version 1, is refused with
 
 A blob with no MAC at all is refused with the same error, and there is no
 switch to accept it: accepting an absent MAC would be a downgrade an attacker
-triggers by deleting the field. The remedy for either is to wipe and reseal.
+triggers by deleting the field. A wrong `DeploymentID` gives the same error, so
+[check the configuration and the blob](../seal-barrier/user.md#troubleshooting)
+first. Wipe and reseal only a blob in an old format, and only with a verified
+backup.
 Embedders that re-wrap the root key themselves (password change, rekey, key
 import, Shamir re-split) must stamp the MAC last, after the ciphertext:
 `(*Barrier).StampSealedStateMAC(ctx, sealed)` with the barrier unsealed, or
@@ -354,14 +359,44 @@ never crosses the wire, stays zero), so a change to field order, width or
 offset moves it. It is recorded in `pkg/proto/testdata/wire_layout.golden`
 with a `derivation` line; regenerate it with
 `go test ./pkg/proto/ -run TestWireLayoutGolden -update`.
+The accepted message, entry and config-change types, as `MarshalTo` and
+`UnmarshalFrom` report them for every value from 0 to 1023 and each of those
+with one higher bit set (a value accepted only with two or more bits above
+bit 9 set is not seen), are recorded apart in
+`pkg/proto/testdata/wire_types.golden` (regenerate with
+`go test ./pkg/proto/ -run TestWireTypesGolden -update`), each accepted value
+with the name of its constant in `pkg/proto`, so two types that swap values
+change the file; the script fails a changed set or a changed name unless
+`proto.WireVersion` is higher at HEAD. A tag without the file, such as
+v1.0.0-rc.1 or v1.0.0-rc.2, is compared with the types and names those two
+releases accept, which the script holds, so a swap since then fails too; a
+tag whose file has no names is compared by value only. When
+`proto.WireVersion` is higher at HEAD, `PreviousWireVersion` at HEAD must
+equal the baseline's `proto.WireVersion`, the value it replaced: a bump that
+also moves `PreviousWireVersion` to the new value leaves the two releases no
+common version, and fails. A `proto.WireVersion` that is an integer literal at
+the tag and not at HEAD fails as well, since no bump can be shown.
 `scripts/check-wire-version.sh <tag>` fails when the golden differs between
-the tag and HEAD while its `version` line is unchanged. The one exception is
+the tag and HEAD while its `version` line is not higher. The one exception is
 written into the script: the pair of fingerprints between v1.0.0-rc.1's golden,
 which has no `derivation` line, and the first `encoded-fixtures` one passes when
 the pinned encoded fixtures in `pkg/proto/testdata/golden/` are unchanged since
-the tag. The `release` and
-`release-candidate` targets run it against the newest non-alpha `v*` tag and
-skip it when there is none.
+the tag. Before those checks, so an unchanged or missing golden at the tag
+skips none of them, it also compares the transport's pinned frames, the rows of
+[Pinned layouts](#pinned-layouts-and-their-golden-fixtures) under
+`pkg/internal/transport/testdata/golden/`, with the tag: a frame absent at the
+tag is reported as new and passes, one removed at HEAD fails, and changed bytes
+of `frame.bin` or `snapshot-header.bin` pass only when `WireVersion` in
+`pkg/internal/transport/frame.go` (the frame header's version, not
+`proto.WireVersion`) is higher at HEAD. Changed bytes of
+`peer_proof_frame.bin` pass only when `PeerProofVersion` is higher, or when
+that `WireVersion` is higher and only the frame-version byte differs. A
+version that is not an integer literal on both sides fails a changed frame.
+The `release` and
+`release-candidate` targets run it against the newest non-alpha `v*` tag. When
+the release remote has none, they skip it only for a tree without
+`pkg/proto/testdata/wire_layout.golden`; a tree that holds that file has a wire
+layout to protect, and they refuse until the baseline tag is pushed.
 
 ### Member-version knowledge
 
@@ -417,7 +452,8 @@ unknown shard returns zero, which reads as previous. Only a shard committed
 at the build's current version sends the current pair. A batch mixing shards
 takes the lowest effective version among them, and a snapshot stream fixes
 its version when it starts, so a switch mid-transfer cannot split it. A message
-type new in the release is sent only on a switched shard.
+type new in the release is sent only on a switched shard, so a release that adds
+one bumps `proto.WireVersion` even when no layout changes.
 
 ### A v1.0 node meeting the next version
 
@@ -446,7 +482,12 @@ the `quicraft_nextwire` build tag.
 window and restarts them one at a time onto the next build's, on their own
 directories, address and leaf. It asserts the shard stays on the previous
 version while any replica runs the old build, commits the switch once all
-three run the new one, and keeps committing afterwards:
+three run the new one, and keeps committing afterwards.
+`TestNextWire_DowngradeBeforeTheSwitch` takes replicas back to this build's
+window before the switch and requires the leader to forget what it recorded
+for them, the shard to stay on the previous version and every acknowledged
+write to survive; it proves the switch logic with one build holding two
+windows, not that a real older binary opens the directories:
 
 ```
 make ci-nextwire
@@ -476,13 +517,14 @@ the owning package's `testdata/golden/`.
 | peer-proof frame | `transport.writePeerProofFrame` | `transport.readPeerProofFrame` | `pkg/internal/transport/testdata/golden/peer_proof_frame.bin` |
 | snapshot stream header | `(*SnapshotHeader).MarshalTo` | `(*SnapshotHeader).UnmarshalFrom` | `pkg/internal/transport/testdata/golden/snapshot-header.bin` |
 | `WALFORMAT` marker | `writeWALFormat` | `readWALFormat` | `pkg/logdb/waldb/testdata/golden/walformat.bin` |
-| WAL log hold record (`0x0f`) | `(*walShard).writeLogHold` | `(*walShard).replayLogHold` | `pkg/logdb/waldb/testdata/golden/log_hold.golden` |
+| WAL log hold record (`0x0f`) | `(*walShard).writeLogHold` | `(*walShard).replayLogHold` | `pkg/logdb/waldb/testdata/golden/record-log-hold.bin` |
 | WAL chunk framing | `encodeRecord` | `decodeRecord` | `pkg/logdb/waldb/testdata/golden/chunk.bin` |
 | WAL entries record (`0x0b`) | `(*walShard).writeEntries` | `(*walShard).replayEntries` | `pkg/logdb/waldb/testdata/golden/record-entries.bin` |
 | WAL state record (`0x0d`) | `(*walShard).writeState` | `(*walShard).replayState` | `pkg/logdb/waldb/testdata/golden/record-state.bin` |
 | WAL snapshot record (`0x0e`), with the `waldb` membership section | `(*walShard).writeSnapshot` | `(*walShard).replaySnapshot` | `pkg/logdb/waldb/testdata/golden/record-snapshot.bin` |
 | WAL bootstrap record (`0x04`) | `(*walShard).writeBootstrap` | `(*walShard).replayBootstrap` | `pkg/logdb/waldb/testdata/golden/record-bootstrap.bin` |
 | WAL compaction record (`0x05`) | `(*DB).RemoveEntriesTo` | `(*walShard).replayCompaction` | `pkg/logdb/waldb/testdata/golden/record-compact.bin` |
+| WAL relocation record (`0x10`) | `(*DB).RelocateNode` / `(*walShard).writeRelocate` | `(*walShard).replayRelocate` | `pkg/logdb/waldb/testdata/golden/record-relocate.bin` |
 | `RETIRED` registry | `marshalRetiredRegistry` | `parseRetiredRegistry` | `pkg/logdb/waldb/testdata/golden/retired.bin` |
 | `COMPACTED` floor file (`QRFLOORS`) | `marshalCompactionFloors` | `parseCompactionFloors` | `pkg/logdb/waldb/testdata/golden/floors.bin` |
 | `snapshot.meta` | `engine.MarshalSnapshotMeta` | `engine.ParseSnapshotMeta` | `pkg/internal/engine/testdata/golden/snapshot-meta.bin` |
@@ -532,9 +574,12 @@ as a new record type, adds a row here and a fixture in the same commit.
 
 `make api-check` (`scripts/api-check.sh`), which `make lint` runs, compares the
 exported API of every public package of the root module and
-`contrib/dragonboat` with the last release tag. A public package is any
+`contrib/dragonboat` with the last release or candidate tag. A public package is any
 non-`main` package outside an `internal/` or `test/` directory. The base is the
-newest `v*` tag reachable from `HEAD`, or `API_BASE`. It is read with
+nearest `v*` tag reachable from `HEAD` that is not an `-alpha`, or `API_BASE`.
+The `v1.0.N-alpha` tags are cut automatically from `main`, so an alpha already
+holds the change to report; one is the base only when no other tag is
+reachable. The base is read with
 `git archive`, and both sides are compared with `apidiff`, which the root
 `go.mod` pins with a `tool` directive and the script builds into a temporary
 directory. Nothing is installed on the host.
@@ -543,7 +588,15 @@ directory. Nothing is installed on the host.
 |---|---|
 | none reachable | nothing to compare; reported, passes |
 | major 0 | printed, passes |
-| major 1 or higher, a `v1.0.0-rc.N` tag included | fails, unless the major in `VERSION` is above the base's major |
+| major 1 or higher, a `v1.0.0-rc.N` tag included | fails, unless the major in `VERSION` is above the base's major, or the change is approved (below) |
+
+An approved change is one line of `scripts/api-approved.txt`:
+`<base tag> <package> <apidiff line>`, for a change the owner approved before
+the final release of a major (#1706 adds `LogDB.RelocateNode` against
+v1.0.0-rc.2). A line applies only against its own base tag and only while
+`VERSION` and that tag are pre-releases of the same `MAJOR.0.0`, so the final
+release honours none, and the next tag retires it. A line for the current base that apidiff no longer
+reports fails the gate, so the list cannot outlive its change.
 
 A removed public package is an incompatible change, and a new one is a
 compatible change. `test/buildgates/api_check_test.go` runs the gate on a

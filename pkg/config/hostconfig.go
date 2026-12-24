@@ -147,7 +147,9 @@ type MetricsConfig struct {
 // OnSnapshotRecovered, OnLogCompacted, OnLogDBCompacted and OnSnapshotRejected
 // (whether the snapshot pool or the snapshot receiver rejected) — run on a
 // dedicated dispatcher goroutine that holds no engine lock, so a listener may
-// call any Host API from them, including the synchronous StopShard. They are
+// call any Host API from them except Close, including the synchronous
+// StopShard. Close waits for the dispatcher, so a listener that calls it waits
+// for itself. They are
 // delivered FIFO by that one goroutine and are therefore ordered per shard.
 // The queue is bounded and never blocks the producer: a refused leader change
 // or readiness is re-published on the next tick, and any other refused
@@ -224,8 +226,10 @@ type EventListener struct {
 	// OnConnectionEstablished fires when an outbound connection to a peer
 	// is established.
 	OnConnectionEstablished func(info ConnectionInfo)
-	// OnConnectionFailed fires when a connection to a peer fails to
-	// establish or is lost.
+	// OnConnectionFailed fires for every failed dial to a peer. For an
+	// established connection it fires only when the periodic connection
+	// sweep finds it closed: a loss that a send notices first is followed by
+	// a re-dial without this event.
 	OnConnectionFailed func(info ConnectionInfo)
 	// OnPeerVerificationFailed fires when the peer-verification exchange
 	// (WithPeerVerifier) refuses a peer on one connection, inbound or
@@ -485,8 +489,10 @@ type HostConfig struct {
 	// MaxRetainedEpochs is the maximum number of old encryption key
 	// epochs to retain after rotation. Epochs older than
 	// currentEpoch - MaxRetainedEpochs are purged from memory.
-	// Zero means retain all epochs (no automatic purging).
-	// Default: 0 (no purging for backward compatibility).
+	// Zero means a rotation purges nothing: only a snapshot save of a shard
+	// that uses the WithBarrier barrier purges epochs, those it no longer
+	// needs. When every shard has a barrier of its own, none is purged.
+	// Default: 0.
 	MaxRetainedEpochs uint64
 
 	// LogConfig controls structured logging format and verbosity.
@@ -575,7 +581,7 @@ func (hc *HostConfig) Validate() error {
 		}
 	}
 	if hc.KeyRotationInterval > 0 && hc.MaxRetainedEpochs == 0 {
-		slog.Warn("KeyRotationInterval is set but MaxRetainedEpochs is 0: all epochs will be retained (unbounded growth)",
+		slog.Warn("KeyRotationInterval is set but MaxRetainedEpochs is 0: rotation purges nothing; only a snapshot save of a shard that uses this barrier purges unneeded epochs, which otherwise accumulate",
 			"key_rotation_interval", hc.KeyRotationInterval,
 		)
 	}

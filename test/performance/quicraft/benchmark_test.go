@@ -18,36 +18,17 @@ package quicraft_perf_test
 
 import (
 	"fmt"
-	"log"
 	"os"
 	"testing"
 
 	perf "github.com/jeremyhahn/go-quicraft/test/performance/quicraft"
 
-	"github.com/jeremyhahn/go-quicraft/test/performance/benchutil"
 	"github.com/jeremyhahn/go-quicraft/test/performance/perfresult"
 )
 
 // suite is the global benchmark suite populated by benchmarks and
 // serialized to stdout by TestMain after all benchmarks complete.
 var suite = newQuicRaftSuite()
-
-func newQuicRaftSuite() *perfresult.BenchmarkSuite {
-	// The version is the project's VERSION file -- stamped in by the
-	// Dockerfile, read from the repository for a bare run -- never a
-	// placeholder: a result recorded as "0.0.0" measured nothing anyone can
-	// name.
-	version, err := benchutil.ProjectVersion()
-	if err != nil {
-		log.Fatal(err)
-	}
-	s := perfresult.NewBenchmarkSuite("quicraft", version)
-	s.Config.TLS = true // mTLS is mandatory for all QUIC transport connections
-	return s
-}
-
-// concurrentGoroutines is the number of goroutines for concurrent benchmarks.
-const concurrentGoroutines = 8
 
 // ---------------------------------------------------------------------------
 // Propose Throughput (Sequential) -- WAL

@@ -219,6 +219,29 @@ and the option on a host without a transport (`WithoutTransport` or
 `ReloadMTLS` leaves live connections and their proofs alone; a connection made
 after it runs the exchange again.
 
+### Closing one member's connections
+
+`Host.CloseMemberConnections(identity string) (int, error)` closes every
+connection this host holds with the member presenting `identity`, in both
+directions and including those still in the proof exchange, with application
+code `0xB` (`QUICErrMemberClosed`), and returns how many open connections it
+closed. Connections with every other peer are not touched, and membership is
+not consulted or changed. The call is local to the host it runs on.
+`quicraft.NodeIdentityFromCertificate(leaf)` gives a leaf's identity, so a
+`Verify` names its peer with `NodeIdentityFromCertificate(chain[0])`.
+
+The order is: change what the hook answers for the member first, then call.
+A connection not yet registered when the call sweeps is not closed; its
+`Verify` starts after the sweep. The identity must be `"spki:"` and 64 hex
+digits (upper case is lowered), else `quicraft.ErrInvalidNodeIdentity`; a
+closed host returns `ErrClosed`; a host without a transport or without such a
+connection returns `(0, nil)`.
+
+The member that is cut off dials again at its next send. If the host now
+refuses it, it is refused like any other peer and tries once a second. A
+snapshot being sent to it is aborted and sent again. See
+[the Host API](../multi-group-host/api.md#close-one-members-connections).
+
 ## Errors and signals an embedder sees
 
 | Error or signal | Raised when |
@@ -230,7 +253,8 @@ after it runs the exchange again.
 | `*quicraft.SnapshotSendError` / `*quicraft.SnapshotReceiveError` | a snapshot transfer failed |
 | `IncUnauthorizedMessageDropped` / `IncUnauthorizedSnapshotDropped` (metrics) | an inbound message or snapshot came from a peer whose identity no configuration this replica holds binds to the claimed sender. The handler refuses it with `*quicraft.UnauthorizedMessageError`, which is logged, not returned to the embedder. |
 | `IncMessagesDropped` (metrics) | the transport dropped an outbound or inbound message; the reason labels are in [`engineering.md`](engineering.md#transport-metrics) |
-| `EventListener.OnConnectionFailed` | an outbound dial failed, including TLS refusals, a peer presenting the wrong identity and a peer the peer-verification exchange refused |
+| `EventListener.OnConnectionFailed` | an outbound dial failed, including TLS refusals, a peer presenting the wrong identity and a peer the peer-verification exchange refused; or the periodic connection sweep found an established outbound closed. A loss that a send notices first is followed by a re-dial without this event |
+| `quicraft.ErrInvalidNodeIdentity` | `Host.CloseMemberConnections` was given a string that is not `"spki:"` and 64 hex digits |
 | `quicraft.ErrNilPeerVerifier`, `quicraft.ErrPeerVerifierWithoutTransport` | `NewHost` was given `WithPeerVerifier(nil)`, or the option on a host without a transport |
 | `EventListener.OnPeerVerificationFailed` (`ConnectionInfo.Err` is a `*quicraft.PeerVerificationError`, matching `quicraft.ErrPeerVerification`) | the peer-verification exchange refused a peer, inbound or outbound; `Reason` names the step (`PeerVerificationNoProof`, `PeerVerificationHookRefused`, `PeerVerificationProveFailed`, `PeerVerificationProofTooLarge`, `PeerVerificationUnknownVersion`, `PeerVerificationTimedOut`, `PeerVerificationRefusedByPeer`, `PeerVerificationZeroRTT`, `PeerVerificationNoBinding`) and `Err` the cause, the hook's own error included. The connection is closed with application code `0xA`, and none of the peer's Raft messages is processed. |
 

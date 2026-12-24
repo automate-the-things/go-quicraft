@@ -80,7 +80,13 @@ const (
 	snapshotRejectMalformed snapshotRejectReason = "malformed"
 
 	// snapshotRejectIO covers stream read failures during the header or
-	// chunk stages.
+	// chunk stages (a read cut short by a stop counts as shutdown), a
+	// transfer that ended before every declared chunk arrived, and a
+	// complete transfer whose snapshot handler returned an error: a refused
+	// chunk set, a refusal (paused or stopped shard, sender not a member,
+	// identity mismatch, superseded install), a failure to store the
+	// snapshot, or a recovery that could not be queued after the snapshot was
+	// recorded.
 	snapshotRejectIO snapshotRejectReason = "io_error"
 
 	// snapshotRejectPolicy covers transfers refused by a security policy

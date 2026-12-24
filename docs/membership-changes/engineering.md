@@ -449,9 +449,12 @@ manufacture.
 This is required because a membership is not always built purely from committed
 entries. A restart takes its membership from the snapshot, or without one from
 the committed log (`reconstructShardMembership`). When neither yields one,
-because the persisted commit index does not cover the entry at index 1 or that
-entry cannot be read, `Host.StartShard` seeds `Membership.Addresses` from the
-caller's `members` map. That map is the operator's list of
+because the persisted commit index does not cover the entry at index 1 or the
+log does not hold that entry (`logdb.ErrCompacted`, `logdb.ErrUnavailable`),
+`Host.StartShard` seeds `Membership.Addresses` from the caller's `members` map.
+Any other failure makes `StartShard` return an error and never uses the seed: a
+storage read error, an entry that does not decode, or another entry type at
+index 1 (`*BootstrapEntryMissingError`). The `members` map is the operator's list of
 replica IDs and records no roles, so **every witness and observer in it is
 seeded as a full voter**, including the local replica (`join=false` requires
 self to be listed). The committed `AddWitness` / `AddNonVoting` entries that

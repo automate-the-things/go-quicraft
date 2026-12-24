@@ -157,6 +157,13 @@ type Peer struct {
 	// it would forward a ReadIndex to has reached it. See computeReadReady.
 	readReady atomic.Bool
 
+	// roleMismatch mirrors r.roleMismatch for the host's local read paths,
+	// which run outside the step worker: true while this replica's configured
+	// witness role disagrees with the replicated membership. Written by
+	// syncLeaderID and by syncRaftRemotesTo right after checkSelfRole (the
+	// apply path does not always reach syncLeaderID); read by RoleMismatch.
+	roleMismatch atomic.Bool
+
 	// readyTerm is the term computeReadReady last found ready, and
 	// readyProbeTerm/readyProbeCommit the (term, committed) it last found NOT
 	// ready. Readiness is monotonic within a term — the commit index never
@@ -522,6 +529,16 @@ func (p *Peer) PendingMemberIdentity(replicaID uint64) (string, bool) {
 // to the mutable membership (config changes, snapshot restore).
 func (p *Peer) publishMembership() {
 	snap := p.membership.snapshot()
+	// A membership that lists this replica with a witness role it was not
+	// configured with must not be readable before the refusal is: a host
+	// role check that reads the new membership first would otherwise still
+	// find the latch clear. Only setting is done here; checkSelfRole, run by
+	// syncRaftRemotes after this call, owns clearing it, and it latches the
+	// same value on the raft side.
+	if p.membership.isMember(p.replicaID) &&
+		p.membership.isWitness(p.replicaID) != p.r.isWitness {
+		p.roleMismatch.Store(true)
+	}
 	p.membershipSnap.Store(snap)
 }
 
@@ -664,7 +681,8 @@ func (p *Peer) log() *slog.Logger {
 func (p *Peer) Tick() {
 	// Ends a post-restart vote hold-down on time even on a replica that sees
 	// no vote traffic, so the owed window it lowers reaches the hard state
-	// (voteHeldDown). A no-op once the hold-down is over.
+	// (voteHeldDown), and once it is over lowers that window as a running
+	// promise runs out (lowerVoteWindowOwed).
 	p.r.voteHeldDown()
 	if p.foldRequested.Swap(false) {
 		p.retryConfigFold()
@@ -801,8 +819,8 @@ func (p *Peer) DrainMessages() []proto.Message {
 }
 
 // DrainFreeOrderMessages extracts only free-order messages (Replicate,
-// Ping, Heartbeat, Quiesce, RequestPreVote, RequestPreVoteResp and a
-// rejected ReadIndexResp) from the outbound buffer, leaving ordered
+// Ping, Heartbeat, Quiesce, RequestPreVote, RequestPreVoteResp, a
+// rejected ReadIndexResp and a leader's log-memory refusal) from the outbound buffer, leaving ordered
 // messages (VoteResp, HeartbeatResp, ReplicateResp, etc.) in place for
 // the next GetUpdate cycle. This is critical during commitPending: the
 // step worker must send heartbeats for leader liveness, but ordered
@@ -813,13 +831,35 @@ func (p *Peer) DrainMessages() []proto.Message {
 //
 // A HeartbeatResp is drained too when heartbeatRespFreeOrder holds: the
 // step that produced it changed nothing the reply depends on, so it need
-// not wait out an fsync it has no part in. See proto.IsFreeOrder.
+// not wait out an fsync it has no part in. See IsFreeOrder.
+//
+// A Replicate stays too while termDurable is false: a leader sends no entry of
+// a term that is not yet on stable storage.
 //
 // The caller must hold raftMu (or otherwise ensure exclusive access).
 func (p *Peer) DrainFreeOrderMessages() []proto.Message {
-	msgs := p.r.drainFreeOrderMessages(p.heartbeatRespFreeOrder())
+	msgs := p.r.drainReleasable(p.heartbeatRespFreeOrder(), p.termDurable())
 	p.markStep()
 	return msgs
+}
+
+// termDurable reports whether the current term and vote equal the hard state
+// last confirmed on stable storage. Every leader but a sole voter has saved
+// them before its RequestVote left; a sole voter wins inside the step that
+// raised its term, so its first Replicate messages exist before that save.
+func (p *Peer) termDurable() bool {
+	return p.r.term == p.durableState.Term && p.r.vote == p.durableState.Vote
+}
+
+// FreeOrder reports whether m, a message of an Update this peer has just
+// handed out, may leave before that Update's SaveState: IsFreeOrder,
+// except that a Replicate is ordered while termDurable is false. Once the term
+// is durable a Replicate is free-order again, so pipelining is unchanged.
+//
+// The caller must hold raftMu (or otherwise ensure exclusive access), and
+// must decide before the Update is committed.
+func (p *Peer) FreeOrder(m *proto.Message) bool {
+	return releasable(m, p.termDurable())
 }
 
 // heartbeatRespFreeOrder reports whether a HeartbeatResp may leave before the WAL write: hard state equals durableState, the log is unmoved, nothing is unpersisted.
@@ -1431,6 +1471,7 @@ func (p *Peer) syncRaftRemotesTo(m *membership) error {
 	p.r.checkSelfRole(m.isMember(p.replicaID),
 		m.isWitness(p.replicaID),
 		m.isObserver(p.replicaID))
+	p.roleMismatch.Store(p.r.roleMismatch)
 
 	// Drop vote records for replicas that just left. The election quorum is
 	// computed over the voting set this call just reshaped; a stale grant
@@ -1987,13 +2028,19 @@ func (p *Peer) GetPiggybackUpdate(lastApplied uint64) (proto.Update, error) {
 	// withheld, never dropped: len(r.msgs) > 0 keeps HasUpdate true, and the
 	// next GetUpdate cycle — which DOES carry EntriesToSave through SaveState —
 	// releases them after the fsync. This reuses the existing free-order split
-	// (proto.IsFreeOrder) rather than inventing a second rule; the
+	// (IsFreeOrder) rather than inventing a second rule; the
 	// step worker applies exactly the same predicate for the same reason while
 	// commitPending is set.
+	//
+	// A Replicate of a term that is not yet durable is withheld on the same
+	// terms whether or not entries are unsaved: the engine sends free-order
+	// messages before this Update's SaveState.
 	if len(p.r.msgs) > 0 {
 		msgs := p.r.drainMessages()
-		if len(p.r.log.entriesToSave()) > 0 {
-			msgs = p.r.withholdOrderedMessages(msgs)
+		holdOrdered := len(p.r.log.entriesToSave()) > 0
+		holdReplicate := !p.termDurable()
+		if holdOrdered || holdReplicate {
+			msgs = p.r.withholdOrderedMessages(msgs, holdOrdered, holdReplicate)
 		}
 		if len(msgs) > 0 {
 			update.Messages = msgs
@@ -2085,6 +2132,7 @@ func (p *Peer) Commit(update proto.Update) error {
 	// Advance the processed marker before commitUpdate, which asserts
 	// that LastApplied <= processed. Everything from here on is
 	// infallible, so the update is guaranteed to reach the apply stage.
+	configChanged := false
 	if len(update.CommittedEntries) > 0 {
 		lastProcessed := update.CommittedEntries[len(update.CommittedEntries)-1].Index
 		p.r.log.appliedTo(lastProcessed)
@@ -2118,6 +2166,7 @@ func (p *Peer) Commit(update proto.Update) error {
 		// removal for every config change entry in the batch.
 		for i := range update.CommittedEntries {
 			if update.CommittedEntries[i].Type&proto.EntryTypeMask == proto.EntryConfigChange {
+				configChanged = true
 				p.r.pendingConfigChange = false
 				// Per Raft Section 6: leader steps down once Cnew
 				// is committed if it is not part of new config.
@@ -2175,7 +2224,13 @@ func (p *Peer) Commit(update proto.Update) error {
 	// writes design (self-directed append-resp after the local append
 	// completes). The messages land in r.msgs and are drained by the
 	// commit worker's piggyback update or the next step-worker cycle.
-	if p.r.state == leader && uc.StableLogTo > 0 {
+	//
+	// Configuration edge: a committed config change can shrink the quorum
+	// (a removal) so that entries a majority of the NEW configuration
+	// already holds are committable now, even when this update saved
+	// nothing. Without re-evaluating here they would wait for the next
+	// proposal or acknowledgement.
+	if p.r.state == leader && (uc.StableLogTo > 0 || configChanged) {
 		if p.r.tryCommit() {
 			p.r.broadcastAppend()
 		}
@@ -2193,8 +2248,16 @@ func (p *Peer) LeaderID() uint64 {
 	return p.leaderID.Load()
 }
 
+// RoleMismatch reports whether this replica's configured witness role
+// disagrees with the replicated membership (started as a full replica but
+// listed as a witness, or the reverse). Such a replica serves no local read.
+// Safe for concurrent use: one atomic load.
+func (p *Peer) RoleMismatch() bool {
+	return p.roleMismatch.Load()
+}
+
 // IsLeader returns true if this peer believes it is the leader. Safe
-// for concurrent access.
+// for concurrent use.
 func (p *Peer) IsLeader() bool {
 	return p.leaderID.Load() == p.replicaID && p.replicaID != 0
 }
@@ -2726,6 +2789,16 @@ func (p *Peer) RateLimiter() *server.InMemRateLimiter {
 	return p.r.rl
 }
 
+// SetLogMemorySource sets the function that reports the bytes the log
+// store holds for this replica. The shard limiter counts them with its
+// unapplied entries. No-op when the shard has no limit. Call before the
+// peer runs; fn must be cheap and safe for concurrent use.
+func (p *Peer) SetLogMemorySource(fn func() uint64) {
+	if p.r.rl != nil {
+		p.r.rl.SetStoredSource(fn)
+	}
+}
+
 // AppliedToTerm returns the term of the last applied entry tracked by the
 // in-memory log. This is reliable even after compaction because it is
 // cached in inMemory.appliedToTerm and never requires a LogDB lookup.
@@ -2836,6 +2909,7 @@ func (p *Peer) syncLeaderID() {
 	p.term.Store(p.r.term)
 	p.readReady.Store(ready)
 	p.leaderSeq.Add(1)
+	p.roleMismatch.Store(p.r.roleMismatch)
 }
 
 // computeReadReady reports whether the leader of the current term, as this

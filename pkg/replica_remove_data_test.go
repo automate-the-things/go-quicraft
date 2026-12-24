@@ -712,10 +712,12 @@ func (f *failRemoveAllFS) RemoveAll(path string) error {
 	return f.osSnapshotFS.RemoveAll(path)
 }
 
-// A RemoveData whose snapshot removal fails must leave the replica
-// retryable: it reports the error, does not retire the replica, and keeps
-// the record that locates the snapshot tree, so a second RemoveData removes
-// the directory under the shard's DataDir.
+// A RemoveData whose snapshot removal fails must leave the removal
+// retryable: it reports the error with the replica already retired (the
+// retirement comes before any snapshot is touched) and its bootstrap record
+// dropped, and keeps the durable removal intent that still locates the
+// snapshot tree, so a second RemoveData removes the directory under the
+// shard's DataDir and clears the intent.
 func TestSyncRemoveData_RetriesAfterSnapshotRemovalFails(t *testing.T) {
 	fsys := &failRemoveAllFS{}
 	c := newRemoveDataCluster(t, withSnapshotFS(fsys))

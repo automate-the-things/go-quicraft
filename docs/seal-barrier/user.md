@@ -631,6 +631,21 @@ Wire one.
 **`ErrKnownEpochsExhausted` from `Rotate`**: the barrier tracks 4096 epochs. Call
 `PurgeEpochsBefore` with the oldest epoch your data still needs, then `Rotate`.
 
+**`ErrInvalidSealedEpoch` from `Rotate`**: the epoch is already the largest
+value it can hold, so there is no next one. Nothing was derived or persisted,
+and the current key keeps decrypting. `Rotate` reports this before
+`ErrKnownEpochsExhausted`, because a purge cannot help here. The key encrypts
+only while its invocation budget lasts. With the default invocation counter,
+that budget counts as spent after a restart, so writes are refused. With
+counting disabled (`InvocationLimit` of -1), nothing is enforced and writes
+continue. With your own `InvocationCounter`, the barrier trusts that counter's
+state, so writes continue until that counter reaches its limit. In every case,
+initialize a new barrier and re-encrypt the data under it. The new barrier
+starts at epoch 1, below the `MinEpoch` of the old one, so it needs its own
+protected epoch record for `MinEpoch` (see [Set `MinEpoch`](#set-minepoch)).
+Switch to that record at the same time as the migrated data and the new sealed
+blob.
+
 **`ErrBarrierSuperseded`**: another process loaded the same sealed blob. This
 barrier has stopped encrypting, permanently, and sealing and unsealing again
 will not clear it. Find the second process. Exactly one process must own a
@@ -644,8 +659,19 @@ older than the state the barrier already holds. Either you restored a backup, or
 someone rolled the file back. Do not lower `MinEpoch` to make it load.
 
 **`ErrSealedStateUnauthenticated`**: the blob has no `StateMAC`, or its MAC does
-not verify. A MAC that is present but wrong is tampering or corruption. A blob
-this build does not read has one remedy: wipe the data directory and reseal.
+not verify. Do not delete anything: the data is often recoverable. Check in this
+order:
+
+1. **The configuration.** A genuine blob gives this error when
+   `BarrierConfig.DeploymentID` is not the one it was sealed under. Correct it
+   and unseal again.
+2. **The blob.** If it was edited, corrupted, or re-wrapped without a new MAC,
+   restore the newest genuine copy of the sealed state.
+3. **The format.** Wipe and reseal only if the
+   [notes by release](../compatibility/user.md#upgrade-notes-by-release) say
+   this build does not read a blob from the build that wrote it. First take a
+   backup with that older build and verify it: without the old root key, the
+   data in the directory cannot be read again.
 
 **`ErrResetNotFirstBoot`**: you called `Reset` on a barrier that loaded a blob or
 rotated past epoch 1. `Reset` is only a first-boot rollback; there is no way to

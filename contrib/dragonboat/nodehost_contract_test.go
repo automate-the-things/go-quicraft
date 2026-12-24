@@ -1,0 +1,731 @@
+// Copyright 2026 Jeremy Hahn
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package dragonboat
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	dbClient "github.com/jeremyhahn/go-quicraft/contrib/dragonboat/client"
+	"github.com/jeremyhahn/go-quicraft/contrib/dragonboat/config"
+	sm "github.com/jeremyhahn/go-quicraft/contrib/dragonboat/statemachine"
+	quicraft "github.com/jeremyhahn/go-quicraft/pkg"
+	"github.com/jeremyhahn/go-quicraft/test/testpki"
+)
+
+const contractTimeout = 20 * time.Second
+
+// recordingSM records every command it applies, in order.
+type recordingSM struct {
+	mu   sync.Mutex
+	cmds [][]byte
+}
+
+func (r *recordingSM) Update(e sm.Entry) (sm.Result, error) {
+	r.mu.Lock()
+	r.cmds = append(r.cmds, bytes.Clone(e.Cmd))
+	r.mu.Unlock()
+	return sm.Result{Value: uint64(len(e.Cmd))}, nil
+}
+
+func (r *recordingSM) Lookup(any) (any, error) { return r.applied(), nil }
+
+func (r *recordingSM) SaveSnapshot(w io.Writer, _ sm.ISnapshotFileCollection, _ <-chan struct{}) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.cmds {
+		if _, err := fmt.Fprintf(w, "%d:", len(c)); err != nil {
+			return err
+		}
+		if _, err := w.Write(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *recordingSM) RecoverFromSnapshot(rd io.Reader, _ []sm.SnapshotFile, _ <-chan struct{}) error {
+	_, err := io.Copy(io.Discard, rd)
+	return err
+}
+
+func (r *recordingSM) Close() error { return nil }
+
+func (r *recordingSM) applied() [][]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([][]byte(nil), r.cmds...)
+}
+
+// contractCluster is a three-replica shard on three NodeHosts that talk
+// over mutual TLS on loopback.
+type contractCluster struct {
+	hosts map[uint64]*NodeHost
+	sms   map[uint64]*recordingSM
+}
+
+const contractShardID = 1
+
+// contractUDPAddr reserves a loopback UDP port and releases it, so a
+// NodeHost can bind an address its peers can dial.
+func contractUDPAddr(ctx context.Context, t *testing.T) string {
+	t.Helper()
+	var lc net.ListenConfig
+	pc, err := lc.ListenPacket(ctx, "udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve UDP port: %v", err)
+	}
+	addr := pc.LocalAddr().String()
+	if err := pc.Close(); err != nil {
+		t.Fatalf("release UDP port: %v", err)
+	}
+	return addr
+}
+
+// contractMTLSHost starts a NodeHost serving mutual TLS from files on addr.
+func contractMTLSHost(t *testing.T, files testpki.Files, addr string) *NodeHost {
+	t.Helper()
+	dir := t.TempDir()
+	nh, err := NewNodeHost(config.NodeHostConfig{
+		DeploymentID:   1,
+		WALDir:         filepath.Join(dir, "wal"),
+		NodeHostDir:    filepath.Join(dir, "data"),
+		RaftAddress:    addr,
+		ListenAddress:  addr,
+		RTTMillisecond: 20,
+		MutualTLS:      true,
+		CAFile:         files.CAFile,
+		CertFile:       files.CertFile,
+		KeyFile:        files.KeyFile,
+	})
+	if err != nil {
+		t.Fatalf("NewNodeHost: %v", err)
+	}
+	t.Cleanup(nh.Close)
+	return nh
+}
+
+// newContractCluster starts a three-replica shard whose leader keeps its
+// office however slow the machine is. Without CheckQuorum a leader cut off
+// from its followers does not step down, so a test may stop them and take
+// any time over its next step. With PreVote, and an election timeout of at
+// least a second, a follower that is short of CPU does not depose it.
+func newContractCluster(ctx context.Context, t *testing.T) *contractCluster {
+	t.Helper()
+	ca := testpki.NewCA(t)
+	c := &contractCluster{
+		hosts: make(map[uint64]*NodeHost),
+		sms:   make(map[uint64]*recordingSM),
+	}
+	members := make(map[uint64]Target)
+	identities := make(map[uint64]string)
+	for id := uint64(1); id <= 3; id++ {
+		nh := contractMTLSHost(t, ca.LeafFiles(t, t.TempDir()), contractUDPAddr(ctx, t))
+		c.hosts[id] = nh
+		c.sms[id] = &recordingSM{}
+		members[id] = nh.RaftAddress()
+		identities[id] = nh.NodeIdentity()
+	}
+	for id, nh := range c.hosts {
+		rec := c.sms[id]
+		if err := nh.StartReplica(members, false, func(uint64, uint64) sm.IStateMachine { return rec }, config.Config{
+			ShardID:          contractShardID,
+			ReplicaID:        id,
+			MemberIdentities: identities,
+			ElectionRTT:      50,
+			HeartbeatRTT:     1,
+			PreVote:          true,
+		}); err != nil {
+			t.Fatalf("StartReplica %d: %v", id, err)
+		}
+		// Runs before the hosts close. A leader still holding a proposal it
+		// cannot commit would make Close wait for its whole drain timeout.
+		t.Cleanup(func() {
+			if err := nh.StopShard(contractShardID); err != nil && !errors.Is(err, ErrShardNotFound) {
+				t.Errorf("StopShard on replica %d at the end of the test: %v", id, err)
+			}
+		})
+	}
+	return c
+}
+
+// leader waits for a leader that every replica agrees on.
+func (c *contractCluster) leader(ctx context.Context, t *testing.T) uint64 {
+	t.Helper()
+	for {
+		var agreed uint64
+		ok := true
+		for _, nh := range c.hosts {
+			id, _, valid, err := nh.GetLeaderID(contractShardID)
+			if err != nil || !valid || (agreed != 0 && id != agreed) {
+				ok = false
+				break
+			}
+			agreed = id
+		}
+		if ok && agreed != 0 {
+			return agreed
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("no leader agreed by every replica before the deadline")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// TestContract_ProposeCopiesCommand: Dragonboat lets the caller reuse the
+// command buffer as soon as Propose or SyncPropose returns. Overwriting it
+// at once must not change what any of the three replicas applies.
+func TestContract_ProposeCopiesCommand(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancel()
+	c := newContractCluster(ctx, t)
+	leaderID := c.leader(ctx, t)
+	nh := c.hosts[leaderID]
+	session := nh.GetNoOPSession(contractShardID)
+
+	const n = 64
+	want := make([][]byte, 0, 2*n)
+	buf := make([]byte, 256)
+	states := make([]*RequestState, 0, n)
+	for i := 0; i < n; i++ {
+		for j := range buf {
+			buf[j] = byte(i + 1)
+		}
+		want = append(want, bytes.Clone(buf))
+		rs, err := nh.Propose(session, buf, contractTimeout)
+		if err != nil {
+			t.Fatalf("Propose %d: %v", i, err)
+		}
+		for j := range buf {
+			buf[j] = 0xFF
+		}
+		states = append(states, rs)
+	}
+	for i, rs := range states {
+		select {
+		case r := <-rs.ResultC():
+			if !r.Completed() {
+				t.Fatalf("Propose %d: result %v", i, r)
+			}
+		case <-ctx.Done():
+			t.Fatalf("Propose %d: no result before the deadline", i)
+		}
+		rs.Release()
+	}
+	for i := 0; i < n; i++ {
+		for j := range buf {
+			buf[j] = byte(0x80 + i)
+		}
+		want = append(want, bytes.Clone(buf))
+		if _, err := nh.SyncPropose(ctx, session, buf); err != nil {
+			t.Fatalf("SyncPropose %d: %v", i, err)
+		}
+		for j := range buf {
+			buf[j] = 0xFF
+		}
+	}
+
+	for id, rec := range c.sms {
+		for {
+			got := rec.applied()
+			if len(got) >= len(want) {
+				for i := range want {
+					if !bytes.Equal(got[i], want[i]) {
+						t.Fatalf("replica %d applied command %d as %x..., want %x...", id, i, got[i][:4], want[i][:4])
+					}
+				}
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("replica %d applied %d of %d commands before the deadline", id, len(got), len(want))
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+}
+
+// queryLog runs QueryRaftLog and returns its resolved result.
+func queryLog(ctx context.Context, t *testing.T, nh *NodeHost, first, last uint64) RequestResult {
+	t.Helper()
+	rs, err := nh.QueryRaftLog(contractShardID, first, last, 1<<30)
+	if err != nil {
+		t.Fatalf("QueryRaftLog(%d, %d): %v", first, last, err)
+	}
+	defer rs.Release()
+	select {
+	case r := <-rs.ResultC():
+		return r
+	case <-ctx.Done():
+		t.Fatalf("QueryRaftLog(%d, %d): no result before the deadline", first, last)
+	}
+	return RequestResult{}
+}
+
+// TestContract_QueryRaftLogCommittedOnly: Dragonboat's QueryRaftLog returns
+// committed entries only. A range past the end of the log returns the
+// committed part, and a leader cut off from its quorum does not return the
+// entry it appended but could not commit.
+func TestContract_QueryRaftLogCommittedOnly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancel()
+	c := newContractCluster(ctx, t)
+	leaderID := c.leader(ctx, t)
+	nh := c.hosts[leaderID]
+	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("committed")); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
+	}
+	reader, err := nh.GetLogReader(contractShardID)
+	if err != nil {
+		t.Fatalf("GetLogReader: %v", err)
+	}
+	first, last := reader.GetRange()
+
+	r := queryLog(ctx, t, nh, first, last+100)
+	if !r.Completed() {
+		t.Fatalf("QueryRaftLog past the end: result %v, want Completed", r)
+	}
+	entries, _ := r.RaftLogs()
+	if len(entries) == 0 || entries[len(entries)-1].Index != last {
+		t.Fatalf("QueryRaftLog past the end returned %d entries, want up to index %d", len(entries), last)
+	}
+
+	for id, h := range c.hosts {
+		if id != leaderID {
+			if err := h.StopShard(contractShardID); err != nil {
+				t.Fatalf("StopShard on replica %d: %v", id, err)
+			}
+		}
+	}
+	rs, err := nh.Propose(nh.GetNoOPSession(contractShardID), []byte("pending"), contractTimeout)
+	if err != nil {
+		t.Fatalf("Propose on the cut-off leader: %v", err)
+	}
+	defer rs.Release()
+	var pending uint64
+	for pending == 0 {
+		if _, l := reader.GetRange(); l > last {
+			pending = l
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("the cut-off leader did not append the proposal before the deadline")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	r = queryLog(ctx, t, nh, first, pending+1)
+	if !r.Completed() {
+		t.Fatalf("QueryRaftLog on the cut-off leader: result %v, want Completed", r)
+	}
+	entries, _ = r.RaftLogs()
+	for _, e := range entries {
+		if e.Index > last {
+			t.Fatalf("QueryRaftLog returned entry %d, which was never committed (commit index %d)", e.Index, last)
+		}
+	}
+	if r = queryLog(ctx, t, nh, pending, pending+1); !r.RequestOutOfRange() {
+		t.Fatalf("QueryRaftLog of only the uncommitted entry: result %v, want RequestOutOfRange", r)
+	}
+}
+
+// newSingleContractHost starts a one-replica shard on a NodeHost with an
+// in-memory log and no transport, and waits for its leader.
+func newSingleContractHost(_ context.Context, t *testing.T, factory sm.CreateStateMachineFunc) *NodeHost {
+	t.Helper()
+	nh := newTestNodeHost(t)
+	startTestShardWith(t, nh, contractShardID, 1, factory)
+	return nh
+}
+
+func recordingFactory(uint64, uint64) sm.IStateMachine { return &recordingSM{} }
+
+// TestContract_ExportedEmptyPath: Dragonboat checks the export directory
+// whenever Exported is set, so an empty ExportPath is ErrDirNotExist.
+func TestContract_ExportedEmptyPath(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancel()
+	nh := newSingleContractHost(ctx, t, recordingFactory)
+	opt := SnapshotOption{Exported: true}
+	if _, err := nh.SyncRequestSnapshot(ctx, contractShardID, opt); !errors.Is(err, ErrDirNotExist) {
+		t.Fatalf("SyncRequestSnapshot(Exported, no path) = %v, want ErrDirNotExist", err)
+	}
+	if rs, err := nh.RequestSnapshot(contractShardID, opt, contractTimeout); !errors.Is(err, ErrDirNotExist) {
+		if rs != nil {
+			rs.Release()
+		}
+		t.Fatalf("RequestSnapshot(Exported, no path) = %v, want ErrDirNotExist", err)
+	}
+}
+
+// TestContract_RepeatSnapshotRejected: a snapshot request that finds
+// nothing new since the last snapshot takes none, which Dragonboat
+// reports as ErrRejected (Sync) and RequestRejected (async).
+func TestContract_RepeatSnapshotRejected(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancel()
+	nh := newSingleContractHost(ctx, t, recordingFactory)
+	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("x")); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
+	}
+	idx, err := nh.SyncRequestSnapshot(ctx, contractShardID, SnapshotOption{})
+	if err != nil || idx == 0 {
+		t.Fatalf("first SyncRequestSnapshot = %d, %v, want a snapshot", idx, err)
+	}
+	if idx, err := nh.SyncRequestSnapshot(ctx, contractShardID, SnapshotOption{}); !errors.Is(err, ErrRejected) {
+		t.Fatalf("repeat SyncRequestSnapshot = %d, %v, want ErrRejected", idx, err)
+	}
+	rs, err := nh.RequestSnapshot(contractShardID, SnapshotOption{}, contractTimeout)
+	if err != nil {
+		t.Fatalf("repeat RequestSnapshot: %v", err)
+	}
+	defer rs.Release()
+	select {
+	case r := <-rs.ResultC():
+		if !r.Rejected() {
+			t.Fatalf("repeat RequestSnapshot: result %v, want Rejected", r)
+		}
+	case <-ctx.Done():
+		t.Fatal("repeat RequestSnapshot: no result before the deadline")
+	}
+}
+
+// TestContract_RequestSnapshotAsync drives the asynchronous RequestSnapshot
+// on its own, without a SyncRequestSnapshot before it: a snapshot reports
+// Completed with its index, a repeat with nothing new reports Rejected, an
+// Exported request without a path fails at once, and a snapshot after a new
+// entry completes at a higher index.
+func TestContract_RequestSnapshotAsync(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancel()
+	nh := newSingleContractHost(ctx, t, recordingFactory)
+	request := func(what string) RequestResult {
+		t.Helper()
+		rs, err := nh.RequestSnapshot(contractShardID, SnapshotOption{}, contractTimeout)
+		if err != nil {
+			t.Fatalf("%s: RequestSnapshot: %v", what, err)
+		}
+		return awaitResult(t, what, rs)
+	}
+	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("x")); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
+	}
+	first := request("first snapshot")
+	if !first.Completed() || first.SnapshotIndex() == 0 {
+		t.Fatalf("first snapshot: result %v at index %d, want Completed at an index above 0", first, first.SnapshotIndex())
+	}
+	if r := request("repeat snapshot"); !r.Rejected() {
+		t.Fatalf("repeat snapshot: result %v, want Rejected", r)
+	}
+	if rs, err := nh.RequestSnapshot(contractShardID, SnapshotOption{Exported: true}, contractTimeout); !errors.Is(err, ErrDirNotExist) || rs != nil {
+		t.Fatalf("exported snapshot without a path: %v, %v, want a nil RequestState and ErrDirNotExist", rs, err)
+	}
+	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("y")); err != nil {
+		t.Fatalf("second SyncPropose: %v", err)
+	}
+	second := request("snapshot after a new entry")
+	if !second.Completed() || second.SnapshotIndex() <= first.SnapshotIndex() {
+		t.Fatalf("snapshot after a new entry: result %v at index %d, want Completed above %d", second, second.SnapshotIndex(), first.SnapshotIndex())
+	}
+}
+
+// TestContract_RequestSnapshotExportNothingNew checks the documented outcome
+// of an export that finds nothing new since the last snapshot: the
+// asynchronous form resolves as Aborted and the Sync form returns an
+// *AdapterError wrapping *quicraft.SnapshotFailedError.
+func TestContract_RequestSnapshotExportNothingNew(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancel()
+	nh := newSingleContractHost(ctx, t, recordingFactory)
+	export := SnapshotOption{Exported: true, ExportPath: t.TempDir()}
+	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("x")); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
+	}
+	if _, err := nh.SyncRequestSnapshot(ctx, contractShardID, SnapshotOption{}); err != nil {
+		t.Fatalf("SyncRequestSnapshot: %v", err)
+	}
+	rs, err := nh.RequestSnapshot(contractShardID, export, contractTimeout)
+	if err != nil {
+		t.Fatalf("export with nothing new: RequestSnapshot: %v", err)
+	}
+	if r := awaitResult(t, "export with nothing new", rs); !r.Aborted() {
+		t.Fatalf("export with nothing new: result %v, want Aborted", r)
+	}
+	_, err = nh.SyncRequestSnapshot(ctx, contractShardID, export)
+	var adapterErr *AdapterError
+	var failed *quicraft.SnapshotFailedError
+	if !errors.As(err, &adapterErr) || !errors.As(err, &failed) {
+		t.Fatalf("Sync export with nothing new = %v (%T), want an *AdapterError wrapping *quicraft.SnapshotFailedError", err, err)
+	}
+}
+
+// stopUnderRequests starts a shard whose apply worker is held inside
+// Update, runs issue to put requests in flight behind it, then stops the
+// shard with StopShard while they are pending. It returns once StopShard
+// has returned, the worker released.
+func stopUnderRequests(t *testing.T, issue func(nh *NodeHost, sessions []*dbClient.Session), collect func()) {
+	t.Helper()
+	nh := newTestNodeHost(t)
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	startTestShardWith(t, nh, contractShardID, 1, func(uint64, uint64) sm.IStateMachine {
+		return &blockingStateMachine{entered: entered, release: release}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancel()
+	sessions := make([]*dbClient.Session, 3)
+	for i := range sessions {
+		session, err := nh.SyncGetSession(ctx, contractShardID)
+		if err != nil {
+			t.Fatalf("SyncGetSession: %v", err)
+		}
+		sessions[i] = session
+	}
+	first, err := nh.Propose(nh.GetNoOPSession(contractShardID), []byte("block"), contractTimeout)
+	if err != nil {
+		t.Fatalf("Propose(block): %v", err)
+	}
+	defer first.Release()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("state machine never entered Update")
+	}
+	issue(nh, sessions)
+	// StopShard marks the shard stopping, waits for the held worker and
+	// fails what is still pending. Release the worker once the shard is
+	// stopping (the host hides a stopping shard from ShardInfo).
+	stopped := make(chan error, 1)
+	go func() { stopped <- nh.StopShard(contractShardID) }()
+	for {
+		if _, err := nh.host.ShardInfo(contractShardID); err != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("the shard was not stopping before the deadline")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	unblock()
+	collect()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatalf("StopShard: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("StopShard did not return before the deadline")
+	}
+}
+
+// awaitResult waits for rs's result, with a deadline and a message.
+func awaitResult(t *testing.T, what string, rs *RequestState) RequestResult {
+	t.Helper()
+	defer rs.Release()
+	select {
+	case r := <-rs.ResultC():
+		return r
+	case <-time.After(contractTimeout):
+		t.Fatalf("%s: no result before the deadline", what)
+	}
+	return RequestResult{}
+}
+
+// TestContract_StopShardEndsRequests: through the public calls, a config
+// change, a session close, a session registration, a proposal and
+// a snapshot in flight when StopShard stops their shard. Dragonboat
+// reports the first five as RequestTerminated, and its Sync calls return
+// ErrShardClosed; a snapshot request keeps RequestAborted, which there
+// also means retry.
+func TestContract_StopShardEndsRequests(t *testing.T) {
+	type pending struct {
+		what string
+		rs   *RequestState
+		want func(RequestResult) bool
+	}
+	var async []pending
+	type syncErr struct {
+		what string
+		errC chan error
+	}
+	var syncs []syncErr
+	runSync := func(what string, f func(ctx context.Context) error) {
+		errC := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+			defer cancel()
+			errC <- f(ctx)
+		}()
+		syncs = append(syncs, syncErr{what, errC})
+	}
+	terminated := func(r RequestResult) bool { return r.Terminated() }
+	stopUnderRequests(t, func(nh *NodeHost, sessions []*dbClient.Session) {
+		add := func(what string, rs *RequestState, err error, want func(RequestResult) bool) {
+			if err != nil {
+				t.Fatalf("%s: %v", what, err)
+			}
+			async = append(async, pending{what, rs, want})
+		}
+		rs, err := nh.RequestAddNonVoting(contractShardID, 2, "localhost:9998", 0, contractTimeout)
+		add("RequestAddNonVoting", rs, err, terminated)
+		sessions[0].PrepareForUnregister()
+		rs, err = nh.ProposeSession(sessions[0], contractTimeout)
+		add("ProposeSession(close)", rs, err, terminated)
+		register := dbClient.NewSession(contractShardID, nil)
+		register.PrepareForRegister()
+		rs, err = nh.ProposeSession(register, contractTimeout)
+		add("ProposeSession(register)", rs, err, terminated)
+		rs, err = nh.Propose(nh.GetNoOPSession(contractShardID), []byte("second"), contractTimeout)
+		add("Propose", rs, err, terminated)
+		rs, err = nh.RequestSnapshot(contractShardID, SnapshotOption{}, contractTimeout)
+		add("RequestSnapshot", rs, err, func(r RequestResult) bool { return r.Aborted() })
+		// waitRequest is the wait of a Sync call with a tracked session:
+		// each one signals there that its request is in flight.
+		inflight := make(chan struct{}, 2)
+		orig := waitRequest
+		waitRequest = func(ctx context.Context, rs *quicraft.RequestState) (quicraft.RequestResult, error) {
+			inflight <- struct{}{}
+			return rs.Wait(ctx)
+		}
+		t.Cleanup(func() { waitRequest = orig })
+		runSync("SyncPropose", func(ctx context.Context) error {
+			sessions[1].PrepareForPropose()
+			_, err := nh.SyncPropose(ctx, sessions[1], []byte("third"))
+			return err
+		})
+		runSync("SyncCloseSession", func(ctx context.Context) error {
+			return nh.SyncCloseSession(ctx, sessions[2])
+		})
+		for range 2 {
+			select {
+			case <-inflight:
+			case <-time.After(contractTimeout):
+				t.Fatal("the Sync requests were not in flight before the deadline")
+			}
+		}
+	}, func() {
+		for _, p := range async {
+			if r := awaitResult(t, p.what, p.rs); !p.want(r) {
+				t.Errorf("%s on a stopped shard: result code %v", p.what, r.code)
+			}
+		}
+		for _, sc := range syncs {
+			select {
+			case err := <-sc.errC:
+				if !errors.Is(err, ErrShardClosed) {
+					t.Errorf("%s on a stopped shard: %v, want ErrShardClosed", sc.what, err)
+				}
+			case <-time.After(contractTimeout):
+				t.Fatalf("%s: no return before the deadline", sc.what)
+			}
+		}
+	})
+}
+
+// TestContract_StopShardEndsRead: a read in flight on a leader cut off
+// from its quorum, which cannot confirm it, ends with StopShard as
+// RequestTerminated.
+func TestContract_StopShardEndsRead(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancel()
+	c := newContractCluster(ctx, t)
+	leaderID := c.leader(ctx, t)
+	nh := c.hosts[leaderID]
+	// A leader refuses reads until it has committed an entry of its term,
+	// which it cannot do once its followers are stopped.
+	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("committed")); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
+	}
+	for id, h := range c.hosts {
+		if id != leaderID {
+			if err := h.StopShard(contractShardID); err != nil {
+				t.Fatalf("StopShard on replica %d: %v", id, err)
+			}
+		}
+	}
+	rs, err := nh.ReadIndex(contractShardID, contractTimeout)
+	if err != nil {
+		t.Fatalf("ReadIndex on the cut-off leader: %v", err)
+	}
+	if err := nh.StopShard(contractShardID); err != nil {
+		t.Fatalf("StopShard on the leader: %v", err)
+	}
+	if r := awaitResult(t, "ReadIndex", rs); !r.Terminated() {
+		t.Fatalf("ReadIndex on a stopped shard: result code %v, want RequestTerminated", r.code)
+	}
+}
+
+// TestContract_SyncGetSessionRefusedIsRejected checks that a registration
+// the state machine refused reaches a SyncGetSession caller as
+// ErrRejected, as dragonboat reports it, and that a stopped shard under
+// the call is ErrShardClosed. The native host refuses a registration only
+// when the session table is full, which no dragonboat config reaches, so
+// the mapping is checked on the error NewSession returns.
+func TestContract_SyncGetSessionRefusedIsRejected(t *testing.T) {
+	refused := &quicraft.SessionError{ClientID: 7, Op: "register", Err: quicraft.ErrInvalidOperation}
+	if err := syncGetSessionError(refused); !errors.Is(err, ErrRejected) {
+		t.Fatalf("refused registration = %v, want ErrRejected", err)
+	}
+	if err := syncGetSessionError(quicraft.ErrAborted); !errors.Is(err, ErrShardClosed) {
+		t.Fatalf("aborted registration = %v, want ErrShardClosed", err)
+	}
+}
+
+// slowCloseSM is a state machine whose Close takes a second, so its
+// replica stays stopping for that long after StopShard returns.
+type slowCloseSM struct{ recordingSM }
+
+func (m *slowCloseSM) Close() error {
+	time.Sleep(time.Second)
+	return nil
+}
+
+// TestContract_SyncRemoveDataWaitsForStop checks SyncRemoveData against
+// dragonboat: a deadline is required, a running replica is refused with
+// ErrShardNotStopped, and a replica still stopping is waited for until
+// the removal succeeds.
+func TestContract_SyncRemoveDataWaitsForStop(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	nh := newSingleContractHost(ctx, t, func(uint64, uint64) sm.IStateMachine { return &slowCloseSM{} })
+
+	if err := nh.SyncRemoveData(context.Background(), contractShardID, 1); !errors.Is(err, ErrDeadlineNotSet) {
+		t.Fatalf("SyncRemoveData without a deadline = %v, want ErrDeadlineNotSet", err)
+	}
+	if err := nh.SyncRemoveData(ctx, contractShardID, 1); !errors.Is(err, ErrShardNotStopped) {
+		t.Fatalf("SyncRemoveData on a running replica = %v, want ErrShardNotStopped", err)
+	}
+	if err := nh.StopShard(contractShardID); err != nil {
+		t.Fatalf("StopShard: %v", err)
+	}
+	if err := nh.SyncRemoveData(ctx, contractShardID, 1); err != nil {
+		t.Fatalf("SyncRemoveData while the replica stops = %v, want nil", err)
+	}
+}

@@ -18,9 +18,15 @@ package server
 
 import "sync/atomic"
 
-// gcTick is the number of ticks after which a follower state entry
-// is considered stale and eligible for garbage collection.
-const gcTick uint64 = 3
+// DefaultReportInterval is the follower report interval, in ticks, an
+// InMemRateLimiter assumes until SetReportInterval names the real one.
+// A follower sends its size once per election timeout; a report is kept
+// for two intervals, so one lost report does not drop it.
+const DefaultReportInterval uint64 = 10
+
+// gcTick is the number of ticks a follower report is kept at the default
+// report interval: two intervals.
+const gcTick = 2 * DefaultReportInterval
 
 // ChangeTickThreshold is the minimum number of ticks between rate limit
 // state transitions, preventing thrashing when load oscillates around
@@ -33,6 +39,10 @@ const ChangeTickThreshold uint64 = 10
 type RateLimiter struct {
 	size    atomic.Uint64
 	maxSize uint64
+	// stored reports the bytes the log store holds for what this limiter
+	// covers. Nil when no source is set. Read on every limit check, so
+	// the source must be cheap and safe for concurrent use.
+	stored atomic.Pointer[func() uint64]
 }
 
 // NewRateLimiter creates a new RateLimiter with the given maximum size.
@@ -91,9 +101,42 @@ func (r *RateLimiter) Get() uint64 {
 	return r.size.Load()
 }
 
-// RateLimited returns true if the current size exceeds maxSize.
+// SetStoredSource sets the function that reports the bytes the log store
+// holds; nil removes it. The held bytes are the tracked size plus what it
+// reports.
+func (r *RateLimiter) SetStoredSource(fn func() uint64) {
+	if fn == nil {
+		r.stored.Store(nil)
+		return
+	}
+	r.stored.Store(&fn)
+}
+
+// Stored returns the bytes the stored source reports, or 0 without one.
+func (r *RateLimiter) Stored() uint64 {
+	if fn := r.stored.Load(); fn != nil {
+		return (*fn)()
+	}
+	return 0
+}
+
+// HeldBytes returns the tracked size plus the stored bytes, saturating at
+// the uint64 maximum instead of wrapping.
+func (r *RateLimiter) HeldBytes() uint64 {
+	return saturatingAdd(r.Get(), r.Stored())
+}
+
+// RateLimited returns true if the held bytes exceed maxSize.
 func (r *RateLimiter) RateLimited() bool {
-	return r.Enabled() && r.Get() > r.maxSize
+	return r.Enabled() && r.HeldBytes() > r.maxSize
+}
+
+// saturatingAdd returns a+b, or the uint64 maximum when the sum wraps.
+func saturatingAdd(a, b uint64) uint64 {
+	if s := a + b; s >= a {
+		return s
+	}
+	return ^uint64(0)
 }
 
 // MaxSize returns the configured maximum size.
@@ -122,13 +165,20 @@ type followerState struct {
 // Hysteresis prevents thrashing: the rate limiter becomes limited when
 // any tracked size exceeds 100% of maxSize, and becomes unlimited only
 // when all tracked sizes drop below 70% of maxSize. State transitions
-// are debounced by ChangeTickThreshold ticks.
+// are debounced by ChangeTickThreshold ticks. One exception: when every
+// counted size is zero the limiter is unlimited at once, so a shard that
+// holds nothing always admits one entry, however large, and a small limit
+// cannot wedge it.
+//
+// The local size counts the shard's unapplied in-memory entries; the
+// held bytes add what the log store reports through SetStoredSource.
 type InMemRateLimiter struct {
-	rl            RateLimiter
-	followerSizes map[uint64]followerState
-	tick          uint64
-	tickLimited   uint64
-	limited       bool
+	rl             RateLimiter
+	followerSizes  map[uint64]followerState
+	reportInterval uint64
+	tick           uint64
+	tickLimited    uint64
+	limited        bool
 	// cachedLimited is an atomic snapshot of the limited field, written
 	// by the single-writer raft goroutine in RateLimited() and read by
 	// concurrent client goroutines via IsLimited().
@@ -139,9 +189,32 @@ type InMemRateLimiter struct {
 // maximum in-memory log size. A maxSize of 0 disables rate limiting.
 func NewInMemRateLimiter(maxSize uint64) *InMemRateLimiter {
 	return &InMemRateLimiter{
-		rl:            RateLimiter{maxSize: maxSize},
-		followerSizes: make(map[uint64]followerState),
+		rl:             RateLimiter{maxSize: maxSize},
+		followerSizes:  make(map[uint64]followerState),
+		reportInterval: DefaultReportInterval,
 	}
+}
+
+// SetReportInterval sets the follower report interval in ticks. A
+// follower report is kept for two intervals; 0 selects
+// DefaultReportInterval. Called by the owning raft goroutine.
+func (r *InMemRateLimiter) SetReportInterval(ticks uint64) {
+	if ticks == 0 {
+		ticks = DefaultReportInterval
+	}
+	r.reportInterval = ticks
+}
+
+// SetStoredSource sets the function that reports the bytes the log store
+// holds for this shard; nil removes it. See RateLimiter.SetStoredSource.
+func (r *InMemRateLimiter) SetStoredSource(fn func() uint64) {
+	r.rl.SetStoredSource(fn)
+}
+
+// HeldBytes returns the local in-memory size plus the stored bytes,
+// saturating. Safe for concurrent access.
+func (r *InMemRateLimiter) HeldBytes() uint64 {
+	return r.rl.HeldBytes()
 }
 
 // Enabled returns true if rate limiting is active (maxSize > 0).
@@ -187,13 +260,10 @@ func (r *InMemRateLimiter) GetTick() uint64 {
 }
 
 // Reset clears all follower states and resets the rate limit state.
-// Called on leadership transitions. The local tracked in-memory log size
-// is also zeroed: the matching Decrease calls were made under the previous
-// term, so a stale local size must not carry over and trip the limiter (or
-// prevent it from decaying) after the node re-becomes leader.
+// Called on leadership transitions. The local size is kept: the entries
+// it counts are still in memory, and the new leader sets it from them.
 func (r *InMemRateLimiter) Reset() {
 	r.followerSizes = make(map[uint64]followerState)
-	r.rl.Set(0)
 	r.limited = false
 	r.tickLimited = 0
 	r.cachedLimited.Store(false)
@@ -208,6 +278,20 @@ func (r *InMemRateLimiter) SetFollowerState(replicaID, sz uint64) {
 	}
 }
 
+// LimitNow records an explicit refusal: the replica is limited at once,
+// whatever the debounce. Called when the leader refused a forwarded
+// proposal for log memory, with a report that names more bytes than any
+// limit. The limited state then follows the counted sizes as usual, so it
+// lasts while that report is kept.
+func (r *InMemRateLimiter) LimitNow() {
+	if !r.Enabled() {
+		return
+	}
+	r.limited = true
+	r.tickLimited = r.tick
+	r.cachedLimited.Store(true)
+}
+
 // RateLimited returns whether proposals should be rate-limited. Uses
 // hysteresis with tick-based debouncing to prevent thrashing.
 //
@@ -218,7 +302,20 @@ func (r *InMemRateLimiter) RateLimited() bool {
 	if !r.Enabled() {
 		return false
 	}
-	limited := r.limitedByInMemSize()
+	counted := r.countedBytes()
+	if counted == 0 {
+		// Nothing is held anywhere: admit at once, debounce aside. The
+		// release leaves no debounce behind it either: the one entry it
+		// admits may fill the shard, and the next check must be able to
+		// limit it at once.
+		if r.limited {
+			r.limited = false
+			r.tickLimited = 0
+		}
+		r.cachedLimited.Store(false)
+		return false
+	}
+	limited := r.limitedBy(counted)
 	if limited != r.limited {
 		if r.tickLimited == 0 || r.tick-r.tickLimited > ChangeTickThreshold {
 			r.limited = limited
@@ -237,15 +334,22 @@ func (r *InMemRateLimiter) IsLimited() bool {
 	return r.cachedLimited.Load()
 }
 
-// limitedByInMemSize performs the raw threshold check with asymmetric
-// thresholds (100% to become limited, 70% to become unlimited).
-func (r *InMemRateLimiter) limitedByInMemSize() bool {
-	maxSz := r.rl.Get()
+// countedBytes returns the largest counted size: the local held bytes or
+// any live follower report.
+func (r *InMemRateLimiter) countedBytes() uint64 {
+	maxSz := r.rl.HeldBytes()
 	for _, fs := range r.followerSizes {
 		if fs.inMemLogSize > maxSz {
 			maxSz = fs.inMemLogSize
 		}
 	}
+	return maxSz
+}
+
+// limitedBy performs the raw threshold check on the largest counted size
+// with asymmetric thresholds (100% to become limited, 70% to become
+// unlimited).
+func (r *InMemRateLimiter) limitedBy(maxSz uint64) bool {
 	if r.limited {
 		// To exit rate limiting: require all sizes below 70%.
 		return maxSz >= r.rl.maxSize*7/10
@@ -254,11 +358,11 @@ func (r *InMemRateLimiter) limitedByInMemSize() bool {
 	return maxSz > r.rl.maxSize
 }
 
-// gc removes stale follower states that haven't been updated within
-// gcTick ticks.
+// gc removes follower states not updated within two report intervals.
 func (r *InMemRateLimiter) gc() {
+	ttl := 2 * r.reportInterval
 	for id, fs := range r.followerSizes {
-		if r.tick-fs.tick > gcTick {
+		if r.tick-fs.tick > ttl {
 			delete(r.followerSizes, id)
 		}
 	}

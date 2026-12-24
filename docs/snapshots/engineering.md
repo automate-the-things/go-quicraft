@@ -56,6 +56,10 @@ func engine.NewSnapshotAAD(shardID, replicaID, index uint64, barrier contextAADB
 absolute and is created if absent. `Exported` is derived from `ExportPath`
 (`IsExport`) and callers should not set it. An exported snapshot is also written
 to the standard snapshot directory, so log compaction still happens.
+A request on a replica that has applied nothing writes no snapshot: without
+`ExportPath` it completes at index 0 with no error, and with `ExportPath` it
+fails with a `*SnapshotFailedError` whose cause is
+`ErrSnapshotIndexNotAdvanced`, because the export it asked for cannot be made.
 `CompactionOverhead` takes effect only with `OverrideCompactionOverhead`.
 
 ## 2. Invariants
@@ -193,7 +197,7 @@ workers, so a large save or recovery cannot stall step, commit or apply.
 | `*SnapshotDestinationError` | a re-encryption destination already holds `snapshot.dat` (`fs.ErrExist`), cannot be looked up, or the source or destination path is not in clean form (`fs.ErrInvalid`); refused before anything is written | yes |
 | `*SnapshotCommittedNotDurableError` | see below | partially; read this one |
 | `*ImportSnapshotDirExistsError` | the import destination directory already exists | yes |
-| `*ImportSnapshotOutOfDateError` | the imported snapshot is not newer than the one the replica holds | yes |
+| `*ImportSnapshotOutOfDateError` | the imported snapshot is not newer than the one the replica holds. Exception: when an earlier import recorded the snapshot but failed to advance the log floor, a retry with the same artifact and options completes that import | yes |
 | `*ImportDataDirMismatchError` | `WithImportDataDir` names a directory that is not this replica's | yes |
 | `*ImportLayoutUnknownError` | the on-disk layout cannot be determined | yes |
 | `*ImportMembershipInvalidError` | the membership or identities supplied are unusable | yes |
@@ -311,6 +315,11 @@ log compaction floor. The membership inside that record carries the WAL's own
 `membershipSectionVersion`, separate from `proto.WireVersion`; see
 [the log-storage engineering doc](../log-storage/engineering.md#record-layouts).
 
+A start keeps the stored term at or above the recorded snapshot's term: when
+the hard state is missing or below it, `StartShard` stores the snapshot's term
+with the vote cleared, keeping commit and vote window, before the replica's
+Raft is built, logs it at WARN, and fails the start if that write fails.
+
 ## 6. Test strategy
 
 Run with `go test ./pkg/ ./pkg/internal/engine/` (both are part of `make test`).
@@ -389,6 +398,20 @@ the pool cannot admit (its request queue is full) is not an attempt: it is
 retried after the same backoff, counts nothing and reports nothing, so each
 `OnSnapshotRejected` is one real attempt. The re-drive uses no goroutine or
 timer of its own, so a stopped or unloaded node simply stops being re-driven.
+
+The same re-drive keeps a received snapshot's recovery owed when it cannot be
+queued at once. A save in progress holds the node's snapshotting slot, an
+automatic one until its stream ends, and a receive retries for a bounded time
+(100 tries, 50 ms apart). When that ends with the slot still held, the receive
+arms the re-drive without counting an attempt, logs that the recovery waits for
+the running save, and succeeds: the snapshot is recorded and raft has adopted
+it, so the leader does not send it again. The step worker queues the recovery
+once the slot is free. A receive whose node has stopped, or holds no adopted
+snapshot, arms nothing and fails as before; the next start recovers from the
+record. A recovery that finishes for an older snapshot leaves the recovery of a
+newer one, adopted by raft while the older one was restored, owed: the
+re-drive is armed again whenever the node still holds entries above what was
+just restored.
 
 A recovery holds the node's write lease from before the recovering gate is
 raised until `RecoverFromSnapshot` returns, so `UnloadNode`, which waits out

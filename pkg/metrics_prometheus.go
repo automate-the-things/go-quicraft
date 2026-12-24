@@ -103,6 +103,16 @@ type PrometheusMetricsCollector struct {
 	// replaces per-shard histogram series with a single map key.
 	unregisteredShards sync.Map // map[uint64]struct{}
 
+	// teardownMu makes the tombstone check and the child series lookup of a
+	// fallback sample one step with respect to UnregisterShard (see
+	// fallbackSeries). The pre-bound path never takes it.
+	teardownMu sync.RWMutex
+
+	// afterFallbackCheck, when set, runs in fallbackSeries between the
+	// tombstone check and the lookup. It is nil outside tests, which use it
+	// to hold a sample at that point while a teardown overlaps it.
+	afterFallbackCheck func()
+
 	// perShard mirrors config.MetricsConfig.PerShardMetrics. It selects which
 	// of each aggregatable metric's two representations below is populated:
 	// when true the *Vec field is built and the host-level field is nil, and
@@ -279,7 +289,7 @@ func NewPrometheusMetricsCollectorWithConfig(cfg config.MetricsConfig) *Promethe
 			Namespace: "quicraft",
 			Subsystem: "raft",
 			Name:      "commit_batch_size",
-			Help:      "Number of entries committed in a single batch.",
+			Help:      "Number of shard updates in one commit-worker save, one per shard with work; not a number of log entries.",
 			Buckets:   batchSizeBuckets,
 		}),
 
@@ -442,9 +452,9 @@ func NewPrometheusMetricsCollectorWithConfig(cfg config.MetricsConfig) *Promethe
 		c.proposalLatencyVec = newShardHistogramVec("raft", "proposal_latency_seconds",
 			"End-to-end proposal latency from Propose to Result.", latencyBuckets)
 		c.commitLatencyVec = newShardHistogramVec("raft", "commit_latency_seconds",
-			"Latency from proposal submission to commit confirmation.", latencyBuckets)
+			"Time from the step worker's hand-off of a shard update to the end of the commit worker's save of its batch to the log store, retries included, on every replica; excludes proposal queueing and the quorum wait.", latencyBuckets)
 		c.applyLatencyVec = newShardHistogramVec("raft", "apply_latency_seconds",
-			"Latency from commit to state machine apply.", latencyBuckets)
+			"Time spent in the state machine's apply calls for one batch of committed entries; excludes the wait in the apply queue.", latencyBuckets)
 		c.readIndexLatencyVec = newShardHistogramVec("raft", "read_index_latency_seconds",
 			"End-to-end ReadIndex latency from submission to read confirmation.", latencyBuckets)
 		c.proposalBatchSizeVec = newShardHistogramVec("raft", "proposal_batch_size",
@@ -479,9 +489,9 @@ func NewPrometheusMetricsCollectorWithConfig(cfg config.MetricsConfig) *Promethe
 		c.proposalLatencyHost = newHostHistogram("raft", "proposal_latency_seconds",
 			"End-to-end proposal latency from Propose to Result.", latencyBuckets)
 		c.commitLatencyHost = newHostHistogram("raft", "commit_latency_seconds",
-			"Latency from proposal submission to commit confirmation.", latencyBuckets)
+			"Time from the step worker's hand-off of a shard update to the end of the commit worker's save of its batch to the log store, retries included, on every replica; excludes proposal queueing and the quorum wait.", latencyBuckets)
 		c.applyLatencyHost = newHostHistogram("raft", "apply_latency_seconds",
-			"Latency from commit to state machine apply.", latencyBuckets)
+			"Time spent in the state machine's apply calls for one batch of committed entries; excludes the wait in the apply queue.", latencyBuckets)
 		c.readIndexLatencyHost = newHostHistogram("raft", "read_index_latency_seconds",
 			"End-to-end ReadIndex latency from submission to read confirmation.", latencyBuckets)
 		c.proposalBatchSizeHost = newHostHistogram("raft", "proposal_batch_size",
@@ -612,7 +622,12 @@ func (c *PrometheusMetricsCollector) RegisterShard(shardID uint64) {
 // child series this method deletes, reinstating the leak permanently. The
 // tombstone makes those residual samples drop instead.
 func (c *PrometheusMetricsCollector) UnregisterShard(shardID uint64) {
+	// The write lock waits out every fallback lookup that passed the
+	// tombstone check, so the deletes below remove what those lookups created
+	// and every later lookup sees the tombstone (see fallbackSeries).
+	c.teardownMu.Lock()
 	c.unregisteredShards.Store(shardID, struct{}{})
+	c.teardownMu.Unlock()
 	c.shardMetrics.Delete(shardID)
 
 	sid := strconv.FormatUint(shardID, 10)
@@ -663,14 +678,31 @@ func (c *PrometheusMetricsCollector) getShard(shardID uint64) *shardMetrics {
 	return nil
 }
 
-// fallbackAllowed reports whether a sample for a shard with no pre-bound
-// metrics may create its child series through WithLabelValues. It is false
-// only for shards UnregisterShard has torn down; a shard that was simply
-// never registered still records, so an embedder that does not call
+// fallbackSeries runs lookup, which fetches the child series a sample from a
+// shard with no pre-bound metrics records on, and reports whether it ran. It
+// does not run for a shard UnregisterShard has torn down; a shard that was
+// simply never registered still records, so an embedder that does not call
 // RegisterShard is not silently unmetered.
-func (c *PrometheusMetricsCollector) fallbackAllowed(shardID uint64) bool {
-	_, tombstoned := c.unregisteredShards.Load(shardID)
-	return !tombstoned
+//
+// The tombstone check and the lookup are one step with respect to the
+// teardown: both run under teardownMu's read lock, and UnregisterShard sets
+// the tombstone under its write lock before it deletes the series. A lookup
+// therefore either finishes before the delete, which then removes what it
+// created, or sees the tombstone; it never re-creates a deleted series. The
+// caller records on the returned series after the lock is released; a sample
+// on a series the teardown has since deleted lands on a detached child and
+// creates nothing. lookup must only fetch series from the collector's vectors.
+func (c *PrometheusMetricsCollector) fallbackSeries(shardID uint64, lookup func()) bool {
+	c.teardownMu.RLock()
+	defer c.teardownMu.RUnlock()
+	if _, tombstoned := c.unregisteredShards.Load(shardID); tombstoned {
+		return false
+	}
+	if c.afterFallbackCheck != nil {
+		c.afterFallbackCheck()
+	}
+	lookup()
+	return true
 }
 
 // observerFor returns the observer a sample from an unregistered shard should
@@ -702,35 +734,43 @@ func (c *PrometheusMetricsCollector) ObserveProposalLatency(shardID uint64, d ti
 		sm.proposalLatency.Observe(d.Seconds())
 		return
 	}
-	if !c.fallbackAllowed(shardID) {
+	var o prometheus.Observer
+	if !c.fallbackSeries(shardID, func() { o = observerFor(c.proposalLatencyVec, c.proposalLatencyHost, shardID) }) {
 		return
 	}
-	// Fallback for unregistered shards (slow path).
-	observerFor(c.proposalLatencyVec, c.proposalLatencyHost, shardID).Observe(d.Seconds())
+	o.Observe(d.Seconds())
 }
 
-// ObserveCommitLatency records the commit latency for the given shard.
+// ObserveCommitLatency records, for the given shard, the time from the step
+// worker's hand-off of an update to the end of the commit worker's save of its
+// batch to the log store, retries included. How durable that save is depends
+// on the log store. It is observed on every replica and excludes proposal
+// queueing and the quorum wait.
 func (c *PrometheusMetricsCollector) ObserveCommitLatency(shardID uint64, d time.Duration) {
 	if sm := c.getShard(shardID); sm != nil {
 		sm.commitLatency.Observe(d.Seconds())
 		return
 	}
-	if !c.fallbackAllowed(shardID) {
+	var o prometheus.Observer
+	if !c.fallbackSeries(shardID, func() { o = observerFor(c.commitLatencyVec, c.commitLatencyHost, shardID) }) {
 		return
 	}
-	observerFor(c.commitLatencyVec, c.commitLatencyHost, shardID).Observe(d.Seconds())
+	o.Observe(d.Seconds())
 }
 
-// ObserveApplyLatency records the apply latency for the given shard.
+// ObserveApplyLatency records, for the given shard, the time spent in the
+// state machine's apply calls for one batch of committed entries, excluding
+// the wait in the apply queue.
 func (c *PrometheusMetricsCollector) ObserveApplyLatency(shardID uint64, d time.Duration) {
 	if sm := c.getShard(shardID); sm != nil {
 		sm.applyLatency.Observe(d.Seconds())
 		return
 	}
-	if !c.fallbackAllowed(shardID) {
+	var o prometheus.Observer
+	if !c.fallbackSeries(shardID, func() { o = observerFor(c.applyLatencyVec, c.applyLatencyHost, shardID) }) {
 		return
 	}
-	observerFor(c.applyLatencyVec, c.applyLatencyHost, shardID).Observe(d.Seconds())
+	o.Observe(d.Seconds())
 }
 
 // ObserveReadIndexLatency records the end-to-end ReadIndex latency for the
@@ -740,10 +780,11 @@ func (c *PrometheusMetricsCollector) ObserveReadIndexLatency(shardID uint64, d t
 		sm.readIndexLatency.Observe(d.Seconds())
 		return
 	}
-	if !c.fallbackAllowed(shardID) {
+	var o prometheus.Observer
+	if !c.fallbackSeries(shardID, func() { o = observerFor(c.readIndexLatencyVec, c.readIndexLatencyHost, shardID) }) {
 		return
 	}
-	observerFor(c.readIndexLatencyVec, c.readIndexLatencyHost, shardID).Observe(d.Seconds())
+	o.Observe(d.Seconds())
 }
 
 // IncProposalDropped increments the dropped proposal counter for the given
@@ -753,10 +794,11 @@ func (c *PrometheusMetricsCollector) IncProposalDropped(shardID uint64) {
 		sm.proposalDropped.Inc()
 		return
 	}
-	if !c.fallbackAllowed(shardID) {
+	var ctr prometheus.Counter
+	if !c.fallbackSeries(shardID, func() { ctr = c.proposalDroppedVec.WithLabelValues(strconv.FormatUint(shardID, 10)) }) {
 		return
 	}
-	c.proposalDroppedVec.WithLabelValues(strconv.FormatUint(shardID, 10)).Inc()
+	ctr.Inc()
 }
 
 // ObserveProposalBatchSize records the number of proposals batched in a
@@ -766,14 +808,15 @@ func (c *PrometheusMetricsCollector) ObserveProposalBatchSize(shardID uint64, si
 		sm.proposalBatchSize.Observe(float64(size))
 		return
 	}
-	if !c.fallbackAllowed(shardID) {
+	var o prometheus.Observer
+	if !c.fallbackSeries(shardID, func() { o = observerFor(c.proposalBatchSizeVec, c.proposalBatchSizeHost, shardID) }) {
 		return
 	}
-	observerFor(c.proposalBatchSizeVec, c.proposalBatchSizeHost, shardID).Observe(float64(size))
+	o.Observe(float64(size))
 }
 
-// ObserveCommitBatchSize records the number of entries committed in a single
-// batch.
+// ObserveCommitBatchSize records the number of shard updates in one
+// commit-worker save: one per shard with work, not a number of log entries.
 func (c *PrometheusMetricsCollector) ObserveCommitBatchSize(size int) {
 	c.commitBatchSize.Observe(float64(size))
 }
@@ -784,10 +827,11 @@ func (c *PrometheusMetricsCollector) IncElection(shardID uint64) {
 		sm.elections.Inc()
 		return
 	}
-	if !c.fallbackAllowed(shardID) {
+	var ctr prometheus.Counter
+	if !c.fallbackSeries(shardID, func() { ctr = c.electionsVec.WithLabelValues(strconv.FormatUint(shardID, 10)) }) {
 		return
 	}
-	c.electionsVec.WithLabelValues(strconv.FormatUint(shardID, 10)).Inc()
+	ctr.Inc()
 }
 
 // IncSnapshot increments the snapshot counter for the given shard.
@@ -796,10 +840,11 @@ func (c *PrometheusMetricsCollector) IncSnapshot(shardID uint64) {
 		sm.snapshots.Inc()
 		return
 	}
-	if !c.fallbackAllowed(shardID) {
+	var ctr prometheus.Counter
+	if !c.fallbackSeries(shardID, func() { ctr = counterFor(c.snapshotsVec, c.snapshotsHost, shardID) }) {
 		return
 	}
-	counterFor(c.snapshotsVec, c.snapshotsHost, shardID).Inc()
+	ctr.Inc()
 }
 
 // IncPiggybackCommit increments the piggyback commit counter for the given shard.
@@ -808,10 +853,11 @@ func (c *PrometheusMetricsCollector) IncPiggybackCommit(shardID uint64) {
 		sm.piggybackCommits.Inc()
 		return
 	}
-	if !c.fallbackAllowed(shardID) {
+	var ctr prometheus.Counter
+	if !c.fallbackSeries(shardID, func() { ctr = counterFor(c.piggybackCommitsVec, c.piggybackCommitsHost, shardID) }) {
 		return
 	}
-	counterFor(c.piggybackCommitsVec, c.piggybackCommitsHost, shardID).Inc()
+	ctr.Inc()
 }
 
 // ---------------------------------------------------------------------------
@@ -854,13 +900,20 @@ func (c *PrometheusMetricsCollector) ObserveSendLatency(d time.Duration) {
 func (c *PrometheusMetricsCollector) IncMessagesSent(shardID, to uint64, msgType uint64) {
 	c.messagesSentTotal.Inc()
 
-	if c.EnablePerMessageMetrics && c.fallbackAllowed(shardID) {
-		c.messagesSentVec.WithLabelValues(
+	if !c.EnablePerMessageMetrics {
+		return
+	}
+	var ctr prometheus.Counter
+	if !c.fallbackSeries(shardID, func() {
+		ctr = c.messagesSentVec.WithLabelValues(
 			strconv.FormatUint(shardID, 10),
 			strconv.FormatUint(to, 10),
 			strconv.FormatUint(msgType, 10),
-		).Inc()
+		)
+	}) {
+		return
 	}
+	ctr.Inc()
 }
 
 // IncMessagesReceived increments the counter for messages received.
@@ -870,13 +923,20 @@ func (c *PrometheusMetricsCollector) IncMessagesSent(shardID, to uint64, msgType
 func (c *PrometheusMetricsCollector) IncMessagesReceived(shardID, from uint64, msgType uint64) {
 	c.messagesReceivedTotal.Inc()
 
-	if c.EnablePerMessageMetrics && c.fallbackAllowed(shardID) {
-		c.messagesReceivedVec.WithLabelValues(
+	if !c.EnablePerMessageMetrics {
+		return
+	}
+	var ctr prometheus.Counter
+	if !c.fallbackSeries(shardID, func() {
+		ctr = c.messagesReceivedVec.WithLabelValues(
 			strconv.FormatUint(shardID, 10),
 			strconv.FormatUint(from, 10),
 			strconv.FormatUint(msgType, 10),
-		).Inc()
+		)
+	}) {
+		return
 	}
+	ctr.Inc()
 }
 
 // IncSnapshotsSent records a snapshot sent for the given shard, including the
@@ -887,11 +947,18 @@ func (c *PrometheusMetricsCollector) IncSnapshotsSent(shardID uint64, bytes int6
 		sm.snapshotsBytesSent.Observe(float64(bytes))
 		return
 	}
-	if !c.fallbackAllowed(shardID) {
+	var (
+		ctr prometheus.Counter
+		o   prometheus.Observer
+	)
+	if !c.fallbackSeries(shardID, func() {
+		ctr = counterFor(c.snapshotsSentVec, c.snapshotsSentHost, shardID)
+		o = observerFor(c.snapshotsBytesSentVec, c.snapshotsBytesSentHost, shardID)
+	}) {
 		return
 	}
-	counterFor(c.snapshotsSentVec, c.snapshotsSentHost, shardID).Inc()
-	observerFor(c.snapshotsBytesSentVec, c.snapshotsBytesSentHost, shardID).Observe(float64(bytes))
+	ctr.Inc()
+	o.Observe(float64(bytes))
 }
 
 // IncSnapshotsReceived records a snapshot received for the given shard,
@@ -902,11 +969,18 @@ func (c *PrometheusMetricsCollector) IncSnapshotsReceived(shardID uint64, bytes 
 		sm.snapshotsBytesRecv.Observe(float64(bytes))
 		return
 	}
-	if !c.fallbackAllowed(shardID) {
+	var (
+		ctr prometheus.Counter
+		o   prometheus.Observer
+	)
+	if !c.fallbackSeries(shardID, func() {
+		ctr = counterFor(c.snapshotsReceivedVec, c.snapshotsReceivedHost, shardID)
+		o = observerFor(c.snapshotsBytesRecvVec, c.snapshotsBytesRecvHost, shardID)
+	}) {
 		return
 	}
-	counterFor(c.snapshotsReceivedVec, c.snapshotsReceivedHost, shardID).Inc()
-	observerFor(c.snapshotsBytesRecvVec, c.snapshotsBytesRecvHost, shardID).Observe(float64(bytes))
+	ctr.Inc()
+	o.Observe(float64(bytes))
 }
 
 // IncSnapshotsRejected counts an inbound snapshot transfer discarded before it
@@ -915,20 +989,22 @@ func (c *PrometheusMetricsCollector) IncSnapshotsReceived(shardID uint64, bytes 
 // pre-bound; it still respects the shard tombstone so a sample racing
 // UnregisterShard cannot re-create a deleted series.
 func (c *PrometheusMetricsCollector) IncSnapshotsRejected(shardID uint64, reason string) {
-	if !c.fallbackAllowed(shardID) {
+	var ctr prometheus.Counter
+	if !c.fallbackSeries(shardID, func() { ctr = c.snapshotsRejectedVec.WithLabelValues(strconv.FormatUint(shardID, 10), reason) }) {
 		return
 	}
-	c.snapshotsRejectedVec.WithLabelValues(strconv.FormatUint(shardID, 10), reason).Inc()
+	ctr.Inc()
 }
 
 // IncMessagesDropped counts a Raft message the transport discarded instead of
 // delivering, bucketed by the transport's fixed reason set. The target replica
 // id is intentionally NOT a metric label (see the vector's registration).
 func (c *PrometheusMetricsCollector) IncMessagesDropped(shardID, _ uint64, reason string) {
-	if !c.fallbackAllowed(shardID) {
+	var ctr prometheus.Counter
+	if !c.fallbackSeries(shardID, func() { ctr = c.messagesDroppedVec.WithLabelValues(strconv.FormatUint(shardID, 10), reason) }) {
 		return
 	}
-	c.messagesDroppedVec.WithLabelValues(strconv.FormatUint(shardID, 10), reason).Inc()
+	ctr.Inc()
 }
 
 // IncUnauthorizedMessageDropped counts an inbound Raft message dropped for
@@ -939,20 +1015,22 @@ func (c *PrometheusMetricsCollector) IncMessagesDropped(shardID, _ uint64, reaso
 // for the opposite reason: it is a closed set the handler chooses, never a
 // value the sender supplies.
 func (c *PrometheusMetricsCollector) IncUnauthorizedMessageDropped(shardID, _ uint64, reason string) {
-	if !c.fallbackAllowed(shardID) {
+	var ctr prometheus.Counter
+	if !c.fallbackSeries(shardID, func() { ctr = c.unauthorizedMessagesVec.WithLabelValues(strconv.FormatUint(shardID, 10), reason) }) {
 		return
 	}
-	c.unauthorizedMessagesVec.WithLabelValues(strconv.FormatUint(shardID, 10), reason).Inc()
+	ctr.Inc()
 }
 
 // IncUnauthorizedSnapshotDropped counts an inbound snapshot dropped for
 // failing authorization or TLS identity binding. The from replica id is
 // intentionally NOT used as a metric label (see IncUnauthorizedMessageDropped).
 func (c *PrometheusMetricsCollector) IncUnauthorizedSnapshotDropped(shardID, _ uint64) {
-	if !c.fallbackAllowed(shardID) {
+	var ctr prometheus.Counter
+	if !c.fallbackSeries(shardID, func() { ctr = c.unauthorizedSnapshotsVec.WithLabelValues(strconv.FormatUint(shardID, 10)) }) {
 		return
 	}
-	c.unauthorizedSnapshotsVec.WithLabelValues(strconv.FormatUint(shardID, 10)).Inc()
+	ctr.Inc()
 }
 
 // ---------------------------------------------------------------------------

@@ -239,7 +239,7 @@ Uninitialized ──Initialize()──▶ Unsealed ──Seal()──▶ Sealed
 
 | Method | Precondition | Postcondition |
 |---|---|---|
-| `Initialize` | Uninitialized | root key + salt generated, epoch-1 DEK derived, `HKDFVersion`/`Algorithm`/`LoadGeneration=1`/`StateMAC` stamped. **Does not call `StatePersister`.** |
+| `Initialize` | Uninitialized | root key + salt generated, epoch-1 DEK derived, `HKDFVersion`/`Algorithm`/`LoadGeneration=1`/`StateMAC` stamped. **Does not call `StatePersister`.** A failed `Initialize` leaves the barrier uninitialized with no claimed load generation and no context binding, so it can be retried or a stored sealed key loaded. |
 | `SetSealedRootKey` | any | blob validated and adopted; Sealed if it was Uninitialized |
 | `Unseal` | Sealed | root key unwrapped, `StateMAC` verified **before deriving any DEK**, blob claimed (`LoadGeneration+1`), DEKs re-derived for every known epoch, invocation budget re-established |
 | `Seal` | Unsealed | every key reference dropped; delegated encryptor cleared; `binding` reset to `ContextBindingUnresolved` |
@@ -313,7 +313,9 @@ error as always nil today.
 
 Check order in `rotateLocked`: sealed → superseded → hardware → nil sealed data
 → no persister → known-epoch set at `MaxKnownEpochs`
-(`ErrKnownEpochsExhausted`).
+(`ErrKnownEpochsExhausted`) → epoch already `math.MaxUint64`, which has no
+successor (`ErrInvalidSealedEpoch`, wrapped). All of them come before the root
+key is opened, so a refused rotation derives and persists nothing.
 
 ### Persist-then-drop (`PurgeEpochsBefore`)
 
@@ -436,7 +438,9 @@ another. The suffix makes an algorithm change yield unrelated keys.
 `Initialize` always stamps `HKDFV2`. `SetSealedRootKey` rejects every other value
 with `ErrUnsupportedHKDFVersion`, 0 included: value 1 is never reallocated. The
 version applies to every epoch of a barrier; there is no per-epoch mixing. The
-remedy for a refused blob is to wipe and reseal.
+remedy for a refused blob is to restore the genuine sealed state, or to unseal
+it with the build that wrote it. Wipe and reseal only a format this build does
+not read, and only with a verified backup.
 
 ### Brute-force backoff
 
@@ -478,10 +482,10 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrBarrierNotInit` | never initialized |
 | `ErrBarrierAlreadyInit` | `Initialize` on an initialized barrier |
 | `ErrBarrierUnsealed` | `Unseal` or `Reset` while unsealed; `Initialize` returns `ErrBarrierAlreadyInit` instead |
-| `ErrDecryptionFailed` | **generic for** unknown epoch, authentication failure, wrong context and corruption |
+| `ErrDecryptionFailed` | **generic for** unknown epoch, authentication failure, wrong context, corruption and, when the barrier encrypts itself, a frame below the minimum length |
 | `ErrInvalidRootKeySize` | root key is not 32 bytes |
 | `ErrInvalidPassphrase` | empty passphrase to `SoftwareStrategy` |
-| `ErrCiphertextTooShort` | below the minimum frame length |
+| `ErrCiphertextTooShort` | with `StrategyNone`, a frame shorter than its 8-byte epoch prefix; from the passphrase strategy, a sealed root key ciphertext below 60 bytes (wrapped in `UnsealError`) |
 | `ErrUnsealBackoff` | brute-force backoff active |
 | `ErrPurgeCurrentEpoch` | `PurgeEpochsBefore` with `minEpoch` above the current epoch; a floor equal to it is accepted and still keeps the current epoch |
 | (no error) | an epoch with in-flight references is **skipped** by `PurgeEpochsBefore`, not refused; the caller deregisters and purges again later |
@@ -489,6 +493,7 @@ The primary defence is the KDF's cost, not the backoff.
 | `ErrResetNotFirstBoot` | `Reset` on a barrier that loaded a blob via `SetSealedRootKey` or whose epoch advanced past 1 |
 | `ErrNoStatePersister` | `Rotate`, or a purging `PurgeEpochsBefore`, with no persister |
 | `ErrKnownEpochsExhausted` | `Rotate` while the barrier already tracks `MaxKnownEpochs` epochs; call `PurgeEpochsBefore` first |
+| `ErrInvalidSealedEpoch` (wrapped) | `Rotate` at epoch `math.MaxUint64`: there is no next epoch, and the barrier keeps the one it has |
 | `ErrUnsupportedHKDFVersion` | blob names a DEK-derivation layout this build lacks |
 | `ErrInvocationLimitExceeded` | SP 800-38D budget reached for the epoch |
 | `ErrNonceReuse` | tracker has already recorded this nonce for the epoch |
@@ -621,8 +626,10 @@ names no known KDF, is refused with `ErrKDFUnsupportedVersion` (wrapped in
 `UnsealError`) before any key derivation runs; there is no fallback to the
 strategy's own KDF. A sealed root key whose `Strategy` field is empty is
 refused with `ErrStrategyMismatch`, exactly like one naming another strategy:
-every blob the strategy writes names it. The remedy for both is to wipe the
-data directory and reseal.
+every blob the strategy writes names it. For both, first check that the barrier
+uses the strategy that sealed the blob, then restore the genuine sealed state.
+Wipe and reseal only a format this build does not read, and only with a verified
+backup.
 
 ### FIPS: runtime mode vs. build tag
 

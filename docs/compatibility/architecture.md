@@ -57,7 +57,8 @@ no compatibility shim. Pin an exact version and upgrade deliberately.
   candidate supersedes the older ones.
 - A plain `vX.Y.Z` tag, from `v1.0.0`, is a production release.
 - Semantic version order is not release order: `v1.0.N-alpha` sorts above
-  `v1.0.0-rc.N`, so pin the exact version instead of `@latest`.
+  `v1.0.0-rc.N`. Until `v1.0.0` is tagged, `@latest` skips both and picks an
+  older 0.x release. Pin the exact version.
 - A published tag is never moved or deleted: module versions are immutable, and
   repointing a checksummed tag breaks downstream builds. A tag whose release
   pipeline did not complete (`v0.4.0-alpha`, `v0.5.0-alpha`, `v0.13.0-alpha`,
@@ -144,9 +145,15 @@ number it does not read.
   so a stale record falls through to the standard `ErrUnknownPayloadType`.
   There are no per-layout constants or per-layout error types: the remedy for
   every stale layout is the same.
-- A new message type extends the type range in place, as `LeaderExec` (28) and
-  `LeaderExecResp` (29) did. It changes no version number, so a shard sends it
-  only after its [wire switch](#open-questions-for-the-owner) (question 3).
+- A new message type extends the type range and changes no layout, but the
+  release that adds it still bumps `proto.WireVersion` and sets
+  `proto.PreviousWireVersion`. A shard sends the type only after its
+  [wire switch](#open-questions-for-the-owner) (question 3), and a switch exists
+  only between two distinct versions: without the bump, nothing tells a member
+  that cannot decode the type from one that can. `scripts/check-wire-version.sh`
+  refuses a release whose set of accepted message, entry or config-change types
+  changed since the last release without the bump. `LeaderExec`
+  (28) and `LeaderExecResp` (29) were added without one, before v1.0.0-rc.1.
 - A bump of a persisted version number means a decoder that reads the old
   layout and a supported window that widens rather than moves.
 

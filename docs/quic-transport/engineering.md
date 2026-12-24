@@ -43,7 +43,7 @@ The transport is implemented in `pkg/internal/transport/` as a concrete
 `QUICTransport` type. There is no `Transport` interface: the engine holds
 `*QUICTransport` directly, because there is one implementation and the send path
 is hot. The underlying QUIC library is
-[quic-go](https://github.com/quic-go/quic-go) v0.66.0 (see `go.mod`).
+[quic-go](https://github.com/quic-go/quic-go) v0.67.0 (see `go.mod`).
 v0.60.0 is a hard floor, not merely the current requirement: below it, packet
 protection is built with the general `cipher.NewGCM` and a process panics under
 `GODEBUG=fips140=only`. See
@@ -210,7 +210,8 @@ pre-opened streams diverging from the pool's bookkeeping.
 `connectionCleanupInterval` (30 s) and performs four sweeps:
 
 - `cleanStaleConnections` drops pooled outbounds whose `Context()` is done,
-  evicts their streams, and fires `OnConnectionFailed`, all outside `connMu`,
+  evicts the streams of each dead connection (`evictStreamsOwnedBy`, so a
+  stream already pooled on a replacement for the same address stays), and fires `OnConnectionFailed`, all outside `connMu`,
   because that lock is on every shard's send path and the listener callback is
   user code of unbounded duration. Every dead target's streams are evicted
   before any user code runs; then the diagnostics (contained) and the
@@ -240,6 +241,40 @@ covers the removed address. Matching there is by **certificate**, not by remote
 address: a connection's remote address carries the peer's ephemeral source port,
 which never equals the Raft address a membership change names.
 
+`CloseMember(identity)` closes the connections of a member that **stays** a
+member, matched by the node identity each connection presented (`connPeer` for
+pooled outbounds, `peerNodeIdentity` for the rest), so two members on one host or
+on loopback are told apart exactly. Under `connMu` it takes every matching entry
+out of `conns` (with `connPeer` and `connEpoch`), `draining` (taking over the close
+obligation, so `closeAfterDrain` does not close it again) and `pending`; outside
+the lock it collects the matching `inboundConns`, closes everything once with
+`QUICErrMemberClosed` and the redacted reason, and evicts the pooled streams of
+the closed outbounds. It differs from `CloseTarget` on purpose: it is not
+deferred by a snapshot in flight (only a transfer on a closed connection is cut),
+it does not skip a peer that shares this node's host name, and it keeps the
+member's send queue, peer incarnation and remembered dial refusals.
+
+`pending` (connection to presented identity, guarded by `connMu`) makes a dial
+visible to that sweep from the moment its handshake and identity pin pass,
+before `verifyPeerOutbound` starts. `dialAndPool` pools the connection only if it
+is still pending, in the critical section that removes the entry; every other
+exit removes it. A dial whose connection the sweep took fails with a plain dial
+error (`errMemberClosed`), not a remembered refusal, so the next send dials at
+once. Inbound connections are already visible before their proof exchange:
+`publishInboundConn` runs before `verifyInboundPeer`, and an inbound exchange the
+call ends is not counted or reported as a refusal: `refuseInboundPeer` skips the
+report when the connection was already closed locally with `QUICErrMemberClosed`.
+A connection not yet registered when the sweep runs (a dial before its identity
+pin passes, an inbound before `publishInboundConn`) is not closed. With a peer
+verifier configured, such a connection's `Verify` starts after the sweep, so a
+caller that means to refuse the member changes what its hook answers first, then
+calls. `CloseMember` returns the number of connections it closed that were still
+open when it collected them, so a second call right after the first returns 0
+even while a closed connection is still being torn down. Calls that overlap count
+each connection once between them: a map entry taken under `connMu` belongs to one
+call, and an inbound entry, which stays until its owner removes it, is claimed in
+its `inboundConnState` by the call that counts it.
+
 ### Connection close codes
 
 `CloseWithError` codes are what a peer sees when this node drops a connection.
@@ -259,6 +294,7 @@ the code stays distinct per verdict because that is the protocol contract.
 | `0x8` | `QUICErrPeerRemoved` | A committed membership change removed this peer |
 | `0x9` | `QUICErrDialIdentity` | The peer did not present the identity bound to the destination: a fresh dial that failed the pin, or a pooled connection whose peer is no longer bound at the address (`replaceUnboundPeer`) |
 | `0xA` | `QUICErrPeerProof` | The peer-verification exchange refused the peer: no proof, a proof the hook refused, a late frame, or a connection that used 0-RTT (see [Peer verification](#peer-verification)) |
+| `0xB` | `QUICErrMemberClosed` | `CloseMember` closed this member's connections; it stays a member and its next connection runs the handshake and peer proof again. The end that closes does not count a proof exchange it cut as a refusal; nor does a remote dialer whose exchange it ends: that is a lost connection (`errPeerProofConnLost`), a failed dial that is not remembered, so its next send dials at once. The dialer still records a refusal, and waits its 1 s `dialRefusalCooldown`, if its own hook refused or failed, or if its stream reported the close and the connection's context did not follow within `peerProofLostGrace` (100 ms). Only `0xA` is a refusal by the peer |
 
 Stream-level codes: `QUICStreamErrReceiverGone` (`0x1`) means this receiver has
 abandoned the stream, `QUICStreamErrShutdown` (`0x2`) cancels a snapshot write
@@ -297,7 +333,15 @@ unknown flag.
   arrive in time, or a connection that used 0-RTT is refused.
 - **Bounds.** Every `Prove` and `Verify` call runs under the exchange's
   context; a hook that does not return is left on its own goroutine and the
-  peer is refused (`PeerVerificationTimedOut`).
+  peer is refused (`PeerVerificationTimedOut`). One transport has at most 256
+  hook calls outstanding (`maxPeerHookCalls`): a call holds its slot until the
+  hook returns, so hooks that never return pin at most 256 goroutines, and a
+  call that gets no slot before the deadline is refused without reaching the
+  hook; a slot taken after the exchange has ended is given back and the hook is
+  not called. A hook that succeeds after the deadline refuses the peer too: the
+  exchange checks its context after each hook and before it passes, comparing
+  the deadline with the clock as well as reading `ctx.Err`, since a deadline
+  can pass before its timer cancels the context.
 - **Refusals.** The connection is closed with `QUICErrPeerProof` (`0xA`) and
   the redacted reason phrase. Locally the refusal is a `*PeerVerificationError`
   (`ErrPeerVerification`): the remote address, inbound or outbound, the reason
@@ -306,7 +350,24 @@ unknown flag.
   handed to `Config.OnPeerRefused(remote, err)` and delivered to
   `EventListener.OnPeerVerificationFailed`: an inbound refusal from the
   accept side, a refused dial with its connection report, before
-  `OnConnectionFailed`.
+  `OnConnectionFailed`. The collector and `OnPeerRefused` run isolated
+  (`deliverEvent`), so one that panics or calls `runtime.Goexit` skips
+  neither the connection events nor the refusal's cooldown.
+- **Lost connections.** When the connection itself ends during the exchange
+  (the peer closed it, the network was lost, or this host is stopping), the
+  connection is not admitted, but no peer is refused: nothing is counted in
+  `PeerRefusals`, logged as a protocol violation, handed to `OnPeerRefused` or
+  delivered to `OnPeerVerificationFailed`. The exchange fails with
+  `errPeerProofConnLost` (`peerProofConnLost`), decided by the cause of
+  `conn.Context()`, never by an error's text, and only for a step that was
+  waiting for the peer's proof or ran out of time; a proof that arrived and
+  failed, a malformed frame and this side's own hook failing stay refusals.
+  A close by the peer with `QUICErrPeerProof` is the peer refusing this host
+  and is reported as `PeerVerificationRefusedByPeer`. A refused dial of this
+  kind is an ordinary failed dial (`OnConnectionFailed`), not remembered for
+  the cooldown, and this side closes with `QUICErrShutdown`, so the peer does
+  not read it as a refusal either. A peer that stays connected and sends no
+  proof, and a timeout with the connection still open, are refusals.
 - **Mixed pairs.** A node with a hook and a node without refuse each other in
   both directions, so a running cluster cannot be converted by rolling restart
   without the two groups parting.
@@ -382,9 +443,19 @@ failure path would then tear down the healthy connection.
 | Owner is the cached conn and dead | Evict the connection and all its streams; redial |
 | Owner is some other conn, or none is cached | Evict just that stream; the slow path opens a fresh one on the current connection |
 
-**Failed write handling.** A `SetWriteDeadline` or `Write` failure evicts the
-whole connection and all its streams (`removeAndCloseConnection` +
-`evictStreamsForTarget`), so the next send dials fresh. The one exception is a
+**Failed write handling.** A `SetWriteDeadline` or `Write` failure tears down
+the connection the failed stream was on, and only that one
+(`dropFailedStreamConn`). The stream's owner is read from its shard; the shard
+lock is released before `connMu` is taken, and every close runs with neither
+held:
+
+| Failed stream | Action |
+| --- | --- |
+| Still pooled, owner known | Unpool the owner by compare-and-delete, close it, evict only its streams (`evictStreamsOwnedBy`); the next send dials fresh |
+| No longer pooled | Nothing: the path that dropped it already dealt with its connection, and a connection that replaced it for the same address is healthy and stays pooled with its streams |
+| Pooled, owner unknown (test-injected streams only) | Close the address's pooled connection and evict all its streams |
+
+The teardown runs before the drop metric and the diagnostic. The one exception is a
 stream reset carrying `QUICStreamErrFrameRejected`: the peer's decoder refused
 the frame, which proves the connection is alive, so only the batch is dropped
 and only that stream is replaced (`evictStream`). Treating it as a dead
@@ -795,8 +866,11 @@ in-process multi-node deployments.
 recovery boundary (`acceptLoopIteration`). A recovered panic is logged with a
 full stack trace and, before re-entering, the loop applies a
 `supervise.RestartDelay` (100 ms) backoff so a persistent panic trigger cannot
-spin the CPU or flood logs. A normal (non-panicking) iteration re-enters
-immediately, so accept latency is unaffected. This mirrors the backoff applied
+spin the CPU or flood logs. An `Accept` error while the transport is not
+stopped takes the same backoff: quic-go returns one only once the listener is
+closed, and then on every call, so a listener that failed for good costs one
+logged attempt per restart delay rather than a spin. A successful accept and a
+refused admission re-enter immediately, so accept latency is unaffected. This mirrors the backoff applied
 to `sendQueueWorker` and `connectionCleanup`.
 
 **Goexit and hostile log handlers:** the accept loop, the connection cleanup
@@ -1065,10 +1139,33 @@ close that:
 | `minSnapshotReceiveBytesPerSec` | 1024 | Average throughput required past the grace period; far below any real link, it only evicts a peer trickling bytes to hold a slot |
 | `maxConsecutiveZeroLengthFrames` | 8 | A legitimate sender emits none, so a run of them is a peer burning the declared `ChunkCount` |
 
-Every rejection routes through `rejectSnapshotStream`, which fires
-`OnSnapshotRejected` (delivered on the host's listener dispatcher, installed
-with `SetListenerDispatcher`) and increments `IncSnapshotsRejected` with a
-reason from a closed label set (`shutdown`, `concurrency_limit`, `memory_budget`, `liveness`,
+Two drops come before the snapshot header is read and neither increments
+`IncSnapshotsRejected` nor fires `OnSnapshotRejected`: a stream over the
+per-connection snapshot limit (`recv.go`), which is logged at a sampled rate,
+and a stream whose connection has ended or whose transport is stopping when it
+is handed to the snapshot budget. Every other transfer that does not complete, including one whose
+header could not be read (counted under shard 0), increments
+`IncSnapshotsRejected` exactly once and submits `OnSnapshotRejected` exactly
+once (delivered on the host's listener dispatcher, installed with
+`SetListenerDispatcher`). When the
+listener queue is full that notification is dropped, logged and counted in
+`ListenerNotificationsDropped`; the rejection counter still counts the
+transfer. A refusal routes through `rejectStream` or `rejectSnapshot`, which
+do both. A stream read that fails while the transport is stopping (a stop
+cancels a blocked read) counts as `shutdown`, not `io_error`. A frame header
+that was read in full but is invalid (bad magic, version, flags or length)
+counts as `malformed`, also while the transport is stopping. A transfer that ends
+before every declared chunk arrived does both too, with the reason `shutdown`
+when the transport is stopping, `malformed` when the header declared no
+chunks, and `io_error` otherwise (an early EOF or a failed read deadline). A
+complete transfer whose snapshot handler returns an error (a refused chunk
+set; a refusal for a paused or stopped shard, a sender that is not a member,
+an identity mismatch or a superseded install; a failure to store the
+snapshot; or a recovery that could not be
+queued after the snapshot was recorded) is logged and counted as `io_error`,
+but does not fire `OnSnapshotRejected`: that event fires only for a transfer
+that did not complete. A handler that returns no error (a duplicate or a
+declined snapshot) is not counted. The reason comes from a closed label set (`shutdown`, `concurrency_limit`, `memory_budget`, `liveness`,
 `malformed`, `io_error`, `policy`, `unauthorized`, `not_accepting`). The set is
 closed deliberately: the label
 feeds Prometheus, and a per-transfer string would create unbounded child series.
@@ -1191,7 +1288,10 @@ byte, `PeerProofVersion` (`0x01`), followed by the proof: 1 to
 the length before it reads the payload, refuses a proof version it does not
 know (`errPeerProofVersion`), a longer proof (`errPeerProofTooLarge`) and a
 frame with no proof or any other flags (`errPeerProofMissing`). The writer
-refuses an empty or oversized proof and writes nothing.
+refuses an empty or oversized proof and writes nothing, and stamps the
+window's previous frame version (`FramePrevious`), the one a build a version
+behind reads too, so the exchange passes between two adjacent builds during a
+wire version change.
 
 Each end proves over, and checks with, a 32-byte TLS 1.3 exporter value
 (RFC 8446 section 7.5) read with an empty context and one of two fixed,

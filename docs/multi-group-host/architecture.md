@@ -265,6 +265,8 @@ forwarded proposal.
   handler surfaces as `*LeaderHandlerError`; a context that ends while no leader
   is settled yields `*LeaderUnavailableError` (`ErrNoLeader` or
   `ErrLeadershipChanged`).
+- A context without a deadline is bounded to five minutes over the whole call
+  (`defaultPendingRequestTimeout`, as for proposals and reads).
 
 Registration may precede `StartShard` and survives `StopShard`;
 `UnregisterLeaderHandler` lets requests already executing finish.
@@ -370,9 +372,8 @@ loss or shard failure observed during teardown still reaches the listener.
 ### Listener dispatcher
 
 Engine notifications for user code (leader changes, read readiness, campaign
-launches, shard failure, log compaction, snapshot save, recovery, receipt and
-rejection) run
-on one dedicated goroutine rather than on the worker that produced them.
+launches, shard failure, log compaction, snapshot save, recovery and rejection)
+run on one dedicated goroutine rather than on the worker that produced them.
 
 The reason is deadlock, not throughput. The step worker fires callbacks while
 holding `stepWorker.nodesMu.RLock`, and `Host.StopShard` takes the same
@@ -381,11 +382,23 @@ reentrant, so a handler that stopped the shard from inside the callback would
 deadlock that shard and every other shard on the same worker. Stopping a failed
 shard is the obvious handler to write.
 
-The dispatcher holds no engine lock, so a listener may call any Host method,
-including the synchronous `StopShard`. Notifications are FIFO on a single
+The dispatcher holds no engine lock, so a listener may call any Host method
+except `Close` from a dispatched notification, including the synchronous
+`StopShard`. `Close` waits for the dispatcher to finish, so a listener that
+calls it waits for itself; close the host from another goroutine.
+
+`OnSnapshotReceived` and the snapshot-send events are not dispatched. The
+transport runs them synchronously with the transfer and waits for them to
+return, so they must not block or close the host. Every other `EventListener`
+callback (connection and disk events, `OnMembershipChanged`, `OnNodeReady`,
+`OnNodeUnloaded`, `OnNodeDeleted`, `OnProposalDropped`, `OnReadIndexDropped`,
+`OnNodeHostShuttingDown`) also runs synchronously, on the goroutine that
+produced the event, and must not block.
+
+Dispatched notifications are FIFO on a single
 consumer, which gives a total order and therefore a per-shard order. There is
-no ordering guarantee between dispatched notifications and the callbacks that
-stay synchronous (`OnApplied`, `OnCommitted`, `OnReadyToRead`,
+no ordering guarantee between dispatched notifications and the engine's internal
+callbacks that stay synchronous (`OnApplied`, `OnCommitted`, `OnReadyToRead`,
 `OnProposalFailed`, `OnReadIndexBatched`, `OnReadIndexFailed`). Those resolve
 pending client requests and have happens-before requirements against
 `Peer.Handle`, so they cannot queue behind user code.
