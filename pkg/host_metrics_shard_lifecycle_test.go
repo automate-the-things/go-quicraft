@@ -459,6 +459,34 @@ func TestHostMetricsShardLifecycle_RecordingCollector(t *testing.T) {
 	}
 }
 
+
+// TestHostClose_UnregistersEachShardOnce: Host.Close unregisters every shard
+// it stops from the metrics collector exactly once, and a shard stopped
+// before Close, already unregistered by its own teardown, is not
+// unregistered again.
+func TestHostClose_UnregistersEachShardOnce(t *testing.T) {
+	rc := &lifecycleCollector{}
+	h, err := NewHost(testHostConfig(t), WithMemoryLogDB(), WithoutTransport(), WithoutEncryption(), WithMetrics(rc))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	for _, id := range []uint64{1, 2, 3} {
+		startLifecycleShard(t, h, id)
+	}
+	if err := h.StopShard(3); err != nil {
+		t.Fatalf("StopShard(3): %v", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	calls := rc.snapshot()
+	for _, id := range []uint64{1, 2, 3} {
+		if n := len(lifecycleIndices(calls, "UnregisterShard", id)); n != 1 {
+			t.Errorf("UnregisterShard(%d) calls after Close = %d, want 1", id, n)
+		}
+	}
+}
+
 // TestHostMetricsShardLifecycle_PrometheusDropsSeries checks that a per-shard
 // Prometheus collector passed to a Host carries the shard's series while it
 // runs and drops them when the Host stops the shard.

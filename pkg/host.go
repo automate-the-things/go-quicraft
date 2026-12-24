@@ -4833,6 +4833,19 @@ func (h *Host) detachLogMemorySource() {
 	}
 }
 
+
+// unregisterShardMetrics calls the metrics collector's UnregisterShard once
+// for each node in stopped. The collector is embedder code running inside
+// Close's stopOnce, so the calls run isolated, as in detachLogMemorySource:
+// one that panics or calls runtime.Goexit ends only itself, and the shards
+// after it are still unregistered.
+func (h *Host) unregisterShardMetrics(stopped []*nodeState) {
+	if h.metrics == nil || len(stopped) == 0 {
+		return
+	}
+	supervise.RunEach(len(stopped), func(i int) { h.metrics.UnregisterShard(stopped[i].shardID) })
+}
+
 // copyIdentityMap returns a deep copy of a replicaID -> node identity map,
 // dropping empty values so a map with a blank entry is indistinguishable from
 // one that never named that replica. Returns nil for an empty input, which is
@@ -11404,6 +11417,13 @@ func (h *Host) Close() error {
 			h.closingShards.CompareAndDelete(ns.shardID, ns)
 		}
 
+		// Unregister the shards this Close stopped from the metrics
+		// collector, now that engine and transport have stopped and nothing
+		// records for them any more. A shard stopped before was unregistered
+		// by its own teardown and is not in stoppedNodes, so no shard is
+		// unregistered twice.
+		h.unregisterShardMetrics(stoppedNodes)
+
 		// Join every admitted RemoveData before the LogDB it retires replicas
 		// in is closed and NodeHostDir, where it deletes snapshots and clears
 		// its intent, is released. The admitMu barrier waits out a call
@@ -13575,6 +13595,12 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 		pp.onFailure()
 		if refusal := closedQueueRefusal(engNode); refusal != nil {
 			return nil, refusal
+		}
+		// A full proposal queue refused the change: counted as a dropped
+		// proposal, the condition IncProposalDropped counts. The error stays
+		// the one the config-change methods document.
+		if h.metrics != nil {
+			h.metrics.IncProposalDropped(shardID)
 		}
 		return nil, ErrSystemBusy
 	}
