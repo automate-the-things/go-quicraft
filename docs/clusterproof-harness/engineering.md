@@ -58,8 +58,9 @@ varies between runs).
    write counts as acknowledged only after the replica answered it
    committed and the writer appended it to the ack log and fsynced the log.
    The state machine answers each put with an FNV-1a hash of its key and
-   value, and the replica checks that hash against the put it proposed, so
-   a result delivered to another proposal is not an acknowledgement. The
+   value, and the replica checks that hash against the put it proposed: a
+   result delivered to another proposal is not answered at all but ends the
+   replica process, which fails the run. The
    state machine also requires every entry's index to be above the last one
    it applied or restored from a snapshot; an entry applied twice or out of
    order ends the replica process, which fails the run.
