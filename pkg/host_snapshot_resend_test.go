@@ -17,6 +17,7 @@ package quicraft
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -24,6 +25,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeremyhahn/go-quicraft/pkg/config"
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
 )
 
@@ -196,6 +199,62 @@ func TestSendSnapshotResend_RefusalWithFullInbox(t *testing.T) {
 	f.node.DrainInbox(nil)
 	if got := awaitSnapshotStatuses(t, f, 1); len(got) != 1 || !got[45] {
 		t.Fatalf("statuses after the re-request = %v, want only seq 45 rejected", got)
+	}
+}
+
+
+// TestSendSnapshotResend_PausedRefusalWithFullInbox: the refusal of a send
+// to a paused shard does not wait on the shard's inbox either. SendSnapshot
+// returns with the inbox full, and the rejection arrives once the inbox is
+// drained after it returned.
+func TestSendSnapshotResend_PausedRefusalWithFullInbox(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snapshot.dat")
+	if err := os.WriteFile(path, []byte("payload"), 0o600); err != nil {
+		t.Fatalf("write snapshot: %v", err)
+	}
+	b := newHeldBarrier()
+	b.release()
+	// The engine's workers are not started: a step worker discards a paused
+	// shard's inbox, so here only the test drains it.
+	hcfg := config.HostConfig{
+		WALDir:        t.TempDir(),
+		NodeHostDir:   t.TempDir(),
+		RaftAddress:   "127.0.0.1:5000",
+		ListenAddress: "127.0.0.1:5000",
+		DeploymentID:  1,
+	}
+	hcfg.SetDefaults()
+	eng := engine.NewEngine(hcfg, nil, &noopSender{}, nil, nil, nil)
+	node := newMinimalEngineNode(t, 1, 1)
+	eng.LoadNode(node)
+	t.Cleanup(func() { eng.UnloadNode(1) })
+	f := &snapshotSendFixture{
+		sender: &transportSender{
+			transport: newTestTransport(t, &recordingTransportMetrics{}),
+			engine:    eng,
+			barrier:   b,
+			logger:    slog.Default(),
+		},
+		node: node,
+	}
+	t.Cleanup(f.sender.Wait)
+	eng.BeginPause(node)
+
+	filler := proto.Message{Type: proto.Heartbeat, ShardID: 1, From: 2, To: 1}
+	for n := 0; f.node.Deliver(filler); n++ {
+		if n > 1<<20 {
+			t.Fatal("the inbox never filled")
+		}
+	}
+
+	f.sender.SendSnapshot(testInstallSnapshotMsg(t, path, 1, 44))
+	// The worker drains the inbox only now, after SendSnapshot returned.
+	f.node.DrainInbox(nil)
+	if got := awaitSnapshotStatuses(t, f, 1); len(got) != 1 || !got[44] {
+		t.Fatalf("statuses after the paused refusal = %v, want only seq 44 rejected", got)
+	}
+	if n := b.calls.Load(); n != 0 {
+		t.Fatalf("%d transfers ran on a paused shard, want 0", n)
 	}
 }
 
