@@ -22,7 +22,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,6 +32,7 @@ import (
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
 	"github.com/jeremyhahn/go-quicraft/pkg/proto"
+	"github.com/jeremyhahn/go-quicraft/pkg/seal"
 )
 
 const (
@@ -305,20 +305,19 @@ func TestImportSnapshot_RecordSyncFailureKeepsTheDirectoryForItsRecord(t *testin
 
 // TestImportSnapshot_RecordSyncFailureStartWithoutRepeatOpensTheSnapshot pins
 // that the kept directory is what the replayed record names: a StartShard
-// before the repeat does not fail to open the snapshot.
+// before the repeat opens the snapshot and restores the imported state.
 func TestImportSnapshot_RecordSyncFailureStartWithoutRepeatOpensTheSnapshot(t *testing.T) {
 	f := newRecordSyncFixture(t, false)
 	h := f.openHost(t)
 	sm := &recordingMemSM{want: recordSyncData}
 	create := func(_, _ uint64) interface{} { return sm }
-	err := h.StartShard(map[uint64]string{recordSyncReplica: "127.0.0.1:5000"}, false,
-		create, testShardConfig(recordSyncShard, recordSyncReplica))
-	if err == nil {
-		t.Cleanup(func() { _ = h.StopShard(recordSyncShard) })
+	if err := h.StartShard(map[uint64]string{recordSyncReplica: "127.0.0.1:5000"}, false,
+		create, testShardConfig(recordSyncShard, recordSyncReplica)); err != nil {
+		t.Fatalf("StartShard without the repeat = %v, want it to open the recorded snapshot", err)
 	}
-	if err != nil && strings.Contains(err.Error(), "snapshot_open") {
-		t.Fatalf("StartShard without the repeat = %v: the record names a directory the "+
-			"import removed", err)
+	t.Cleanup(func() { _ = h.StopShard(recordSyncShard) })
+	if !sm.recoverCalled.Load() {
+		t.Fatal("StartShard did not restore the imported snapshot")
 	}
 }
 
@@ -405,6 +404,12 @@ func TestImportSnapshot_CleanRecordFailuresStillRemoveTheDirectory(t *testing.T)
 		{"term write", func(r logdb.LogDB) *saveSnapshotErrDB {
 			return &saveSnapshotErrDB{LogDB: r, stateErr: errImportTransient}
 		}},
+		{"term write poisoned", func(r logdb.LogDB) *saveSnapshotErrDB {
+			return &saveSnapshotErrDB{LogDB: r, stateErr: errors.Join(waldb.ErrDBPoisoned, errRecordSyncEIO)}
+		}},
+		{"refused by the gate", func(r logdb.LogDB) *saveSnapshotErrDB {
+			return &saveSnapshotErrDB{LogDB: r, snapErr: waldb.ErrDBPoisoned}
+		}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -438,5 +443,205 @@ func TestImportSnapshot_CleanRecordFailuresStillRemoveTheDirectory(t *testing.T)
 			}
 			assertNoImportStagingDirs(t, filepath.Dir(snapDir))
 		})
+	}
+}
+
+// TestImportSnapshot_StoreAlreadyPoisonedRemovesTheDirectory pins that an
+// import on a real store that already refuses writes, with a stored term at or
+// above the artifact's so no term write runs, is refused by the store's write
+// gate before any byte of the record is written. The import removes the
+// directory it published, and after a restart the same import completes.
+func TestImportSnapshot_StoreAlreadyPoisonedRemovesTheDirectory(t *testing.T) {
+	cfg := testHostConfig(t)
+	fsys := &recordSyncFS{FS: waldb.DefaultFS()}
+	wal, err := waldb.Open(cfg.WALDir, waldb.WithFS(fsys))
+	if err != nil {
+		t.Fatalf("waldb.Open: %v", err)
+	}
+	h, err := NewHost(cfg, WithLogDB(wal), WithoutTransport(), WithoutEncryption())
+	if err != nil {
+		_ = wal.Close()
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := wal.SaveBootstrap(recordSyncShard, recordSyncReplica, logdb.Bootstrap{
+		Addresses: map[uint64]string{recordSyncReplica: "127.0.0.1:5000"},
+	}); err != nil {
+		t.Fatalf("SaveBootstrap: %v", err)
+	}
+	if err := wal.SaveState([]logdb.Update{{
+		ShardID: recordSyncShard, ReplicaID: recordSyncReplica,
+		State:   logdb.State{Term: 7, Commit: 1},
+		Entries: []logdb.Entry{{Index: 1, Term: 7}},
+	}}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	// Poison the store with a write of its own whose fdatasync fails.
+	fsys.armed.Store(true)
+	if err := wal.SaveState([]logdb.Update{{
+		ShardID: recordSyncShard, ReplicaID: recordSyncReplica,
+		Entries: []logdb.Entry{{Index: 2, Term: 7}},
+	}}); !errors.Is(err, waldb.ErrDBPoisoned) {
+		t.Fatalf("poisoning write = %v, want ErrDBPoisoned", err)
+	}
+	fsys.armed.Store(false)
+
+	artifact := buildSnapshotArtifact(t, recordSyncIndex, 5, 0, proto.Membership{},
+		snapshotEnvelope(recordSyncData))
+	snapDir := engine.SnapshotSaveDir(shardSnapshotBaseDir(cfg.NodeHostDir, "", recordSyncShard),
+		recordSyncShard, recordSyncReplica, recordSyncIndex)
+	if err := h.ImportSnapshot(context.Background(), recordSyncShard,
+		bytes.NewReader(artifact)); !errors.Is(err, waldb.ErrDBPoisoned) {
+		t.Fatalf("ImportSnapshot on a poisoned store = %v, want ErrDBPoisoned", err)
+	}
+	if _, err := os.Stat(snapDir); !os.IsNotExist(err) {
+		t.Fatalf("an import the store refused before writing left %s: stat = %v", snapDir, err)
+	}
+	assertNoImportStagingDirs(t, filepath.Dir(snapDir))
+	_ = h.Close()
+
+	f := &recordSyncFixture{cfg: cfg, artifact: artifact, snapDir: snapDir}
+	h2 := f.openHost(t)
+	if err := h2.ImportSnapshot(context.Background(), recordSyncShard,
+		bytes.NewReader(artifact)); err != nil {
+		t.Fatalf("the same import after a restart = %v, want it to complete", err)
+	}
+	if rec, err := h2.logdb.GetSnapshot(recordSyncShard, recordSyncReplica); err != nil ||
+		rec.Index != recordSyncIndex || rec.Filepath != snapDir {
+		t.Fatalf("snapshot record after the repeat = %+v, %v", rec, err)
+	}
+}
+
+// keptRecordLogDB records every snapshot in the shared mockLogDB but reports
+// the next SaveSnapshot as a failed fdatasync, as a store whose record
+// survived the failure does. Close leaves the mock open for the next host.
+type keptRecordLogDB struct {
+	*mockLogDB
+	failNext atomic.Bool
+}
+
+func (d *keptRecordLogDB) SaveSnapshot(shardID, replicaID uint64, ss logdb.Snapshot) error {
+	if err := d.mockLogDB.SaveSnapshot(shardID, replicaID, ss); err != nil {
+		return err
+	}
+	if d.failNext.CompareAndSwap(true, false) {
+		return errors.Join(waldb.ErrDBPoisoned, errRecordSyncEIO)
+	}
+	return nil
+}
+
+func (d *keptRecordLogDB) Close() error { return nil }
+
+// pinCountBarrier counts the in-flight epoch pins held on a barrier.
+type pinCountBarrier struct {
+	*seal.Barrier
+	pins atomic.Int64
+}
+
+func (b *pinCountBarrier) RegisterInFlightEpoch(epoch uint64) {
+	b.pins.Add(1)
+	b.Barrier.RegisterInFlightEpoch(epoch)
+}
+
+func (b *pinCountBarrier) EncryptWithEpochPinnedContext(dst, plaintext, contextAAD []byte) ([]byte, uint64, error) {
+	out, epoch, err := b.Barrier.EncryptWithEpochPinnedContext(dst, plaintext, contextAAD)
+	if err == nil {
+		b.pins.Add(1)
+	}
+	return out, epoch, err
+}
+
+func (b *pinCountBarrier) DeregisterInFlightEpoch(epoch uint64) {
+	b.Barrier.DeregisterInFlightEpoch(epoch)
+	b.pins.Add(-1)
+}
+
+// TestImportSnapshot_KeptDirectoryEpochsSurviveARotationUntilClose pins that
+// an import which kept its directory because the record may be durable keeps
+// the epochs of that snapshot pinned until the host closes. A key rotation and
+// purge of the shard's own barrier before the restart then leaves their DEKs,
+// and the restarted host opens the snapshot the record names. A second import
+// of the shard before the close takes no pin it does not release.
+func TestImportSnapshot_KeptDirectoryEpochsSurviveARotationUntilClose(t *testing.T) {
+	ctx := context.Background()
+	store := &liveSealedStore{}
+	shardB := &pinCountBarrier{Barrier: newLiveRotationBarrier(ctx, t, store, nil)}
+	db := newMockLogDB()
+	if err := db.SaveBootstrap(recordSyncShard, recordSyncReplica, logdb.Bootstrap{
+		Addresses: map[uint64]string{recordSyncReplica: "127.0.0.1:5000"},
+	}); err != nil {
+		t.Fatalf("SaveBootstrap: %v", err)
+	}
+	db.mu.Lock()
+	db.nodeInfos = []logdb.NodeInfo{{ShardID: recordSyncShard, ReplicaID: recordSyncReplica}}
+	db.mu.Unlock()
+	cfg := testHostConfig(t)
+	open := func(b Barrier, kdb *keptRecordLogDB) *Host {
+		t.Helper()
+		h, err := NewHost(cfg, WithLogDB(kdb), WithBarrier(createTestBarrier(t)),
+			WithShardBarriers(func(shardID uint64) Barrier {
+				if shardID == recordSyncShard {
+					return b
+				}
+				return nil
+			}), WithoutTransport())
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		return h
+	}
+
+	kdb := &keptRecordLogDB{mockLogDB: db}
+	h1 := open(shardB, kdb)
+	artifact := buildSnapshotArtifact(t, recordSyncIndex, 5, 0, proto.Membership{},
+		snapshotEnvelope(recordSyncData))
+	kdb.failNext.Store(true)
+	if err := h1.ImportSnapshot(ctx, recordSyncShard, bytes.NewReader(artifact)); !errors.Is(err, waldb.ErrDBPoisoned) {
+		t.Fatalf("ImportSnapshot = %v, want the failed record sync", err)
+	}
+	rec, err := db.GetSnapshot(recordSyncShard, recordSyncReplica)
+	if err != nil || rec.Epoch == 0 {
+		t.Fatalf("recorded snapshot = %+v, %v; want one encrypted under the shard barrier", rec, err)
+	}
+	held := shardB.pins.Load()
+	if held == 0 {
+		t.Fatal("the import that kept its directory holds no epoch pin")
+	}
+
+	// A second import of the same shard before the close must leave the pin
+	// count where it was. This store serves the record it kept, so the repeat
+	// completes the recorded import instead of being refused by the directory.
+	if err := h1.ImportSnapshot(ctx, recordSyncShard, bytes.NewReader(artifact)); err != nil {
+		t.Fatalf("second import = %v, want it to complete the recorded import", err)
+	}
+	if got := shardB.pins.Load(); got != held {
+		t.Fatalf("pins after the second import = %d, want %d", got, held)
+	}
+
+	newEpoch, err := shardB.Rotate(ctx)
+	if err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	if _, err := shardB.PurgeEpochsBefore(ctx, newEpoch); err != nil {
+		t.Fatalf("PurgeEpochsBefore: %v", err)
+	}
+	if err := h1.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := shardB.pins.Load(); got != 0 {
+		t.Fatalf("pins after Close = %d, want 0", got)
+	}
+
+	shardB2 := newLiveRotationBarrier(ctx, t, store, store.load())
+	h2 := open(shardB2, &keptRecordLogDB{mockLogDB: db})
+	defer h2.Close()
+	sm := &recordingMemSM{want: recordSyncData}
+	create := func(_, _ uint64) interface{} { return sm }
+	if err := h2.StartShard(map[uint64]string{recordSyncReplica: "127.0.0.1:5000"}, false,
+		create, testShardConfig(recordSyncShard, recordSyncReplica)); err != nil {
+		t.Fatalf("StartShard after a rotation and purge = %v, want the kept snapshot to open", err)
+	}
+	defer func() { _ = h2.StopShard(recordSyncShard) }()
+	if !sm.recoverCalled.Load() {
+		t.Fatal("StartShard did not restore the imported snapshot")
 	}
 }
