@@ -340,10 +340,15 @@ batch against the host's `proto.WireWindow` after `authorizeInbound`: a
 previous, drops every message of the batch before the inbox, the raft step,
 elections and the leader-exec router. The refusal is a
 `*WireVersionMismatchError` (`pkg/errors.go`; `ShardID`, `From`, `PeerBinVer`,
-`PeerMaxBinVer`, `Local`) that matches `proto.ErrUnsupportedVersion`. It is
-logged once per `(shard, sender)` per change of the peer's values, and
-cleared when the peer is back inside the window. A zero `BinVer` (an
-in-process batch) is not checked. Consumers read the window through
+`PeerMaxBinVer`, `HasPeerMaxBinVer`, `Local`) that matches
+`proto.ErrUnsupportedVersion`. It is logged once per `(shard, sender)` per
+change of the peer's values, and cleared when the peer is back inside the
+window. A zero `BinVer` (an in-process batch) is not checked. A frame or
+batch the transport refuses before it is parsed is recorded with the same
+type, with `Source` (and, for a frame, `Frame` and the frame versions) in
+place of the shard and sender. It is logged once per remote address per
+change of the peer's versions; the host remembers a bounded number of
+addresses, so a forgotten one can be logged again. Consumers read the window through
 `proto.DefaultWireWindow()` (compile time) or `Host.WireWindow()`.
 
 From v1.0.0-rc.1, every release that changes the layout of a type reachable
