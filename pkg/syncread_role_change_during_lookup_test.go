@@ -179,11 +179,12 @@ func (f *roleChangeFixture) requireRefusedDuringLookup(t *testing.T, h *Host, ca
 	r.requireRefused(t)
 }
 
-// newRedirectedReadHost returns a host that leads a shard with the ID of the
-// fixture's shard. A linearizable read on it gets its read index there and
-// then continues on replica 4, as it would had its own replica changed role
-// in between.
-func (f *roleChangeFixture) newRedirectedReadHost(t *testing.T) *Host {
+// newReplica4ReadHost returns a host that leads a shard with the ID of the
+// fixture's shard and whose reads are registered on a node state carrying
+// replica 4's peer and state machine: a linearizable read on it is confirmed
+// by the host's own shard and answered from replica 4, on the one node state
+// it was registered on.
+func (f *roleChangeFixture) newReplica4ReadHost(t *testing.T) *Host {
 	t.Helper()
 	x := newTestHost(t)
 	create := func(_, _ uint64) interface{} { return &mockStateMachine{} }
@@ -192,13 +193,30 @@ func (f *roleChangeFixture) newRedirectedReadHost(t *testing.T) *Host {
 		t.Fatalf("StartShard (read host): %v", err)
 	}
 	waitForLeader(t, x, observerShard)
+	// A read answered here means own has applied every index a later read is
+	// confirmed at.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := x.SyncRead(ctx, observerShard, []byte("k")); err != nil {
+		t.Fatalf("SyncRead (read host, own replica): %v", err)
+	}
 	own := testLoadNode(x, observerShard)
-	hook := func() { x.nodes.Store(observerShard, f.ns) }
-	syncReadLookupHook.Store(&hook)
-	t.Cleanup(func() {
-		syncReadLookupHook.Store(nil)
-		x.nodes.Store(observerShard, own)
-	})
+	view := &nodeState{
+		shardID:          observerShard,
+		replicaID:        own.replicaID,
+		cfg:              own.cfg,
+		nodes:            map[uint64]string{own.replicaID: "127.0.0.1:5000"},
+		requestPool:      own.requestPool,
+		pendingReads:     make(map[uint64]*pendingRead),
+		pendingSnapshots: make(map[uint64]*RequestState),
+		openStopper:      make(chan struct{}),
+		peer:             f.ns.peer,
+		rsm:              f.ns.rsm,
+	}
+	view.health.Store(uint32(ShardHealthy))
+	view.lastApplied.Store(own.lastApplied.Load())
+	x.nodes.Store(observerShard, view)
+	t.Cleanup(func() { x.nodes.Store(observerShard, own) })
 	return x
 }
 
@@ -220,7 +238,7 @@ func TestSyncRead_RoleChangeAroundLookupRefused(t *testing.T) {
 	for _, tc := range during {
 		t.Run("during lookup/"+tc.name, func(t *testing.T) {
 			f := newRoleChangeFixture(t, tc.pooled)
-			f.requireRefusedDuringLookup(t, f.newRedirectedReadHost(t), tc.call)
+			f.requireRefusedDuringLookup(t, f.newReplica4ReadHost(t), tc.call)
 		})
 	}
 
@@ -237,12 +255,26 @@ func TestSyncRead_RoleChangeAroundLookupRefused(t *testing.T) {
 			f := newRoleChangeFixture(t, tc.pooled)
 			// Open, so a missing check fails the test and does not hang it.
 			f.release()
-			f.changeRole(t)
-			x := f.newRedirectedReadHost(t)
-			f.start(t, x, tc.call).requireRefused(t)
-			if testLoadNode(x, observerShard) != f.ns {
-				t.Error("the read was refused before it had its read index")
+			x := f.newReplica4ReadHost(t)
+			// The first read to have its read index applied waits here,
+			// before its lookup, while the role changes.
+			reached, changed := make(chan struct{}), make(chan struct{})
+			proceed := sync.OnceFunc(func() { close(changed) })
+			hook := sync.OnceFunc(func() { close(reached); <-changed })
+			syncReadLookupHook.Store(&hook)
+			t.Cleanup(func() { syncReadLookupHook.Store(nil) })
+			r := f.start(t, x, tc.call)
+			t.Cleanup(proceed) // runs before start's cleanup waits for the read
+			select {
+			case <-reached:
+			case <-r.finished:
+				t.Fatalf("the read ended before it had its read index: %v", r.err)
+			case <-time.After(20 * time.Second):
+				t.Fatal("the read did not reach its lookup")
 			}
+			f.changeRole(t)
+			proceed()
+			r.requireRefused(t)
 			if n := f.entered.Load(); n != 0 {
 				t.Errorf("the read entered %d lookups after the role change, want 0", n)
 			}
