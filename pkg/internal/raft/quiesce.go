@@ -72,15 +72,23 @@ func (q *quiesceState) tryEnter() bool {
 	return false
 }
 
-// exit leaves quiesce mode and resets all counters.
+// exit leaves quiesce mode and resets all counters, the idle count
+// included, whether or not quiesce was active.
 func (q *quiesceState) exit() {
 	q.active = false
 	q.tick = 0
 	q.livenessTick = 0
 }
 
-// recordActivity resets the inactivity counter. Called when a proposal,
-// config change, read index request, or non-heartbeat message is received.
+// recordActivity resets the inactivity counter and leaves quiesce. Through
+// raft.recordActivity it runs for a proposal (a config change is one) the
+// leader appends, a read at the leader, a proposal or a read at a follower
+// (before it is refused for want of a leader), and a Replicate a follower
+// receives. Heartbeats, responses and the other protocol messages do not
+// count. A role change, or a leader that becomes unknown or another one,
+// ends quiesce through exit instead (raft.becomeFollower and the other role
+// transitions), as does an expired quiesced election timeout or a leader
+// transfer.
 func (q *quiesceState) recordActivity() {
 	q.tick = 0
 	if q.active {
