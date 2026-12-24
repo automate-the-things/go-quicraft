@@ -100,9 +100,15 @@ func parseCACertificates(caPEM []byte) ([]*x509.Certificate, error) {
 // Both server and client verify peers using the configured CA. When a
 // revocation checker is provided, a VerifyConnection callback is installed on
 // both server and client configs to reject revoked peer certificates. The
-// callback is deliberately VerifyConnection and not VerifyPeerCertificate:
-// the latter is skipped on resumed TLS sessions, which would let a revoked
-// peer keep reconnecting via session resumption.
+// callback is VerifyConnection, which runs on every handshake.
+//
+// No TLS session is ever resumed between members: the client keeps no
+// session cache and the server issues no session tickets, so every
+// connection, a reconnect included, is a full handshake that verifies the
+// peer's chain against the current pool and checks its leaf for revocation.
+// The cost is one certificate flight and one handshake signature per side
+// per reconnect; connections are pooled and long-lived, so it is paid on
+// reconnects only.
 func buildMTLSTLS(mtls *MTLSConfig, checker *revocation.Checker) (*tlsPair, error) {
 	// The node leaf comes from a pre-built Certificate when supplied (e.g. a
 	// hardware-signer-backed key that cannot be exported to PEM), otherwise
@@ -139,9 +145,9 @@ func buildMTLSTLS(mtls *MTLSConfig, checker *revocation.Checker) (*tlsPair, erro
 	}
 
 	// Build the VerifyConnection callback when revocation checking is enabled.
-	// VerifyConnection runs on ALL connections including resumed sessions,
-	// unlike VerifyPeerCertificate which is skipped on resumed sessions.
-	// This ensures revocation checks happen even for TLS session resumption.
+	// VerifyConnection runs after the chain is verified on every handshake.
+	// No session is resumed (see the function comment), so every connection
+	// is revocation-checked against the leaf it presented in that handshake.
 	var verifyConn func(tls.ConnectionState) error
 	if checker != nil {
 		// The pair's own issuer snapshot, parsed from the bundle its pool
@@ -165,9 +171,8 @@ func buildMTLSTLS(mtls *MTLSConfig, checker *revocation.Checker) (*tlsPair, erro
 			// CA's own lifecycle rather than per-node revocation. The CA trust
 			// pool already validated the chain before VerifyConnection runs.
 			//
-			// On fresh handshakes PeerCertificates contains the verified chain;
-			// on resumed sessions it still contains the peer's certificates from
-			// the original handshake, so leaf checking works on both paths.
+			// Every handshake is a full one, so PeerCertificates is the chain
+			// the peer presented and the trust pool verified in this handshake.
 			//
 			// Fail CLOSED on an empty peer-certificate set. With mTLS
 			// (RequireAndVerifyClientCert + RootCAs on both ends) this is
@@ -227,18 +232,12 @@ func buildMTLSTLS(mtls *MTLSConfig, checker *revocation.Checker) (*tlsPair, erro
 		CurvePreferences: curves,
 		VerifyConnection: verifyConn,
 	}
-	// Session tickets are sealed with THIS config's own automatically rotated
-	// ticket keys. Without the two hooks crypto/tls takes the keys from the
-	// listener's base config rather than the one GetConfigForClient returned,
-	// so a ticket issued before ReloadMTLS would still resume after it — with
-	// the old leaf, and with a client chain the new pool never verified. A
-	// ticket this config cannot decrypt yields a full handshake.
-	serverCfg.WrapSession = func(cs tls.ConnectionState, ss *tls.SessionState) ([]byte, error) {
-		return serverCfg.EncryptTicket(cs, ss)
-	}
-	serverCfg.UnwrapSession = func(identity []byte, cs tls.ConnectionState) (*tls.SessionState, error) {
-		return serverCfg.DecryptTicket(identity, cs)
-	}
+	// No session tickets: every inbound handshake is a full one, so a peer
+	// reconnecting after ReloadMTLS, a CA drop, a revocation or a
+	// CloseMember is verified against the current pool and the current
+	// VerifyConnection. GetConfigForClient returns this config and the
+	// listener clones it, so every path that serves a handshake carries it.
+	serverCfg.SessionTicketsDisabled = true
 
 	clientCfg := &tls.Config{
 		Certificates:     []tls.Certificate{cert},
@@ -247,10 +246,9 @@ func buildMTLSTLS(mtls *MTLSConfig, checker *revocation.Checker) (*tlsPair, erro
 		MinVersion:       tls.VersionTLS13,
 		CurvePreferences: curves,
 		VerifyConnection: verifyConn,
-		// Session cache enables TLS session ticket resumption, reducing
-		// reconnect handshakes from 2 RTTs to 1 RTT. The LRU cache size
-		// of 256 covers typical cluster sizes with headroom for churn.
-		ClientSessionCache: tls.NewLRUClientSessionCache(256),
+		// No ClientSessionCache: the client keeps no session, so it offers
+		// no ticket and every dial is a full handshake, also against a
+		// peer that still issues tickets.
 	}
 
 	return &tlsPair{server: serverCfg, client: clientCfg, leaf: leaf}, nil
