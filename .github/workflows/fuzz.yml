@@ -29,7 +29,7 @@ jobs:
       # A crash in one package must not cancel the search in the others.
       fail-fast: false
       matrix:
-        # The twelve packages carrying `quicraft_fuzz` targets, one job per
+        # Every package carrying `quicraft_fuzz` targets, one job per
         # package. `go test -fuzz` takes one target per invocation, so the step
         # enumerates them and picks up a new FuzzXxx without a workflow edit.
         package:
@@ -126,7 +126,8 @@ jobs:
               # 44k–176k execs/min: each of these opens or replays real WAL
               # state rather than decoding a buffer.
               FuzzRecordRoundTrip|FuzzRecordDecodeCrash|FuzzSegmentReplayCrash|\
-              FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash) echo 20000 ;;
+              FuzzUnmarshalAddrMapCrash|FuzzUnmarshalRemovedMapCrash|\
+              FuzzReadWALFormat) echo 20000 ;;
               *) echo "${EXECS}" ;;
             esac
           }
