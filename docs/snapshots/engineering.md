@@ -58,6 +58,10 @@ absolute and is created if absent. `ExportPath` alone makes the request an expor
 without `ExportPath`: an export must name its destination. An exported snapshot
 is also written to the standard snapshot directory, so log compaction still
 happens.
+A request on a replica that has applied nothing writes no snapshot: without
+`ExportPath` it completes at index 0 with no error, and with `ExportPath` it
+fails with a `*SnapshotFailedError` whose cause is
+`ErrSnapshotIndexNotAdvanced`, because the export it asked for cannot be made.
 `CompactionOverhead` takes effect only with `OverrideCompactionOverhead`.
 
 ## 2. Invariants
