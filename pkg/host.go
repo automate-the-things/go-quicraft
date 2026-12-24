@@ -745,7 +745,21 @@ func isSealedLogWrite(err error) bool {
 // failed, so neither the record nor a rollback is known durable), or the
 // write was not rolled back cleanly. The import's directory must then stay,
 // since the record may replay at the next open and name it.
+//
+// One poisoned answer is not such a failure: the store's write gate refusing
+// the call because an earlier write had already poisoned it. waldb's gate runs
+// before SaveSnapshot writes anything and returns the bare ErrDBPoisoned
+// sentinel, while every failure after a byte of the record was written (a
+// failed fdatasync, a rollback that could not be proven durable) joins the
+// sentinel with its cause (see DB.gate). Only that bare sentinel, reached
+// through single-error wrapping alone, counts as a refusal that recorded
+// nothing; any joined or multi-cause chain keeps the directory. A
+// caller-supplied LogDB owes its errors in the same shape: the contract of
+// logdb.LogDB's SaveSnapshot states it.
 func importRecordMayBeDurable(err error) bool {
+	if isBareStoreRefusal(err, waldb.ErrDBPoisoned) {
+		return false
+	}
 	if errors.Is(err, waldb.ErrDBPoisoned) {
 		return true
 	}
@@ -755,6 +769,48 @@ func importRecordMayBeDurable(err error) bool {
 	}
 	var walErr *waldb.WALWriteError
 	return errors.As(err, &walErr)
+}
+
+// retainImportPins keeps an import's epoch pins until the host closes; see
+// Host.importPins. After Close released the held pins it releases at once.
+func (h *Host) retainImportPins(unpin func()) {
+	h.importPinsMu.Lock()
+	if h.importPinsReleased {
+		h.importPinsMu.Unlock()
+		unpin()
+		return
+	}
+	h.importPins = append(h.importPins, unpin)
+	h.importPinsMu.Unlock()
+}
+
+// releaseImportPins releases every pin retainImportPins holds, once.
+func (h *Host) releaseImportPins() {
+	h.importPinsMu.Lock()
+	pins := h.importPins
+	h.importPins = nil
+	h.importPinsReleased = true
+	h.importPinsMu.Unlock()
+	for _, unpin := range pins {
+		unpin()
+	}
+}
+
+// isBareStoreRefusal reports that err is sentinel itself, or sentinel reached
+// through a chain of single-error wrappers: no error on the way carries a
+// second cause. A joined error, or one whose Unwrap returns several errors, is
+// never bare.
+func isBareStoreRefusal(err, sentinel error) bool {
+	for err != nil {
+		if err == sentinel { //nolint:errorlint // identity is the point: a wrapped or joined sentinel is not bare
+			return true
+		}
+		if _, multi := err.(interface{ Unwrap() []error }); multi { //nolint:errorlint // the shape of this link, not the chain
+			return false
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
 }
 
 // unsealNotifier is the optional Barrier capability the engine's sealed-write
@@ -1894,9 +1950,19 @@ type nodeState struct {
 	stopped     atomic.Bool
 	rsm         *rsm.StateMachine // for local reads (Lookup)
 
-	// openStopper is closed to cancel an in-progress DiskStateMachine.Open()
-	// call during Host.Close() or StopShard(). For in-memory state machines
-	// it is closed immediately after the no-op Open returns.
+	// peer is the shard's raft peer, set before the nodeState is published
+	// and never changed. The role checks read it (see Host.roleMismatch):
+	// the engine has no node for the shard until LoadNode, which comes after
+	// the publication, and a check through the engine answered "no
+	// mismatch" in that window.
+	peer *raft.Peer
+
+	// openStopper is the channel StartShard gave the state machine's Open and
+	// the start-up snapshot restore. Teardown (StopShard, Host.Close) closes
+	// it, which then reaches only a state machine that kept the channel: the
+	// nodeState is built after Open and the restore return, so StopShard
+	// cannot cancel them. A start still in either is stopped by Host.Close
+	// through the start's openStop (Host.stopStarts).
 	openStopper chan struct{}
 
 	// openStopOnce ensures openStopper is closed at most once.
@@ -2449,11 +2515,19 @@ func (c *hostEngineCallback) completeAppliedReads(ns *nodeState, shardID, newLas
 			}
 			applied = ns.lastApplied.Load()
 		}
+		// A replica the membership now lists as a witness answers no read,
+		// including one confirmed before the change: a direct ReadIndex
+		// caller looks up on its own after this completion.
+		mismatch := c.h.roleMismatch(ns)
 		for key, pr := range ns.pendingReads {
 			if pr.confirmed && applied >= pr.readIndex {
 				// Read before the release, after which rs may be recycled.
 				createdAt := pr.rs.createdAt
-				pr.rs.complete(RequestResult{Value: pr.readIndex})
+				if mismatch {
+					pr.rs.complete(RequestResult{Err: ErrInvalidOperation})
+				} else {
+					pr.rs.complete(RequestResult{Value: pr.readIndex})
+				}
 				delete(ns.pendingReads, key)
 				pr.rs.releaseRef()
 				c.h.completePendingOp()
@@ -2677,10 +2751,17 @@ func (c *hostEngineCallback) confirmReadyReads(ns *nodeState, readyToRead []prot
 	ns.pendingReadsMu.Lock()
 	defer ns.pendingReadsMu.Unlock()
 	observe := c.h.metrics != nil
+	// As in completeAppliedReads: a replica the membership now lists as a
+	// witness completes the read with a refusal, not an index to read at.
+	mismatch := c.h.roleMismatch(ns)
 	complete := func(key uint64, pr *pendingRead, index uint64) {
 		// Read before the release: the RequestState may be recycled after it.
 		createdAt := pr.rs.createdAt
-		pr.rs.complete(RequestResult{Value: index})
+		if mismatch {
+			pr.rs.complete(RequestResult{Err: ErrInvalidOperation})
+		} else {
+			pr.rs.complete(RequestResult{Value: index})
+		}
 		delete(ns.pendingReads, key)
 		pr.rs.releaseRef()
 		c.h.completePendingOp()
@@ -3559,6 +3640,13 @@ func (h *Host) translateProposalError(ns *nodeState, err error) error {
 	if errors.Is(err, raft.ErrReadIndexNotReady) {
 		return ErrReadIndexNotReady
 	}
+	if errors.Is(err, raft.ErrWitnessRoleMismatch) {
+		// The configured witness role disagrees with the replicated
+		// membership: the replica refuses the call, as the host's own role
+		// check does. The internal sentinel cannot be matched from outside
+		// the module, so it is mapped to the public one.
+		return ErrInvalidOperation
+	}
 	if errors.Is(err, raft.ErrDecompressionBomb) {
 		// A committed entry whose snappy header declares an expansion beyond
 		// MaxEntrySize. The apply worker fails the whole batch with it, so it
@@ -3734,6 +3822,14 @@ type Host struct {
 	// and not yet published to the registry. See admitMemberAddresses.
 	peerAdmitMu    sync.Mutex
 	admittingPeers map[string]int
+
+	// startStopMu guards startStoppers: the open stoppers of the StartShard
+	// calls still in DiskStateMachine.Open or in the start-up snapshot
+	// restore, before their nodeState is built. Close stops them all (see
+	// stopStarts); a start registers under the same lock and refuses once
+	// h.closed is set, so no start registered after Close's pass is missed.
+	startStopMu   sync.Mutex
+	startStoppers map[*openStop]struct{}
 	// barrierFallbackWarned records the shards already warned about falling
 	// back from an unresolved per-shard barrier to the host-wide one, so the
 	// warning fires once per shard instead of once per snapshot operation.
@@ -3848,6 +3944,16 @@ type Host struct {
 	// evaluated against a tree the other call is midway through changing. The
 	// lock makes the check-then-write sequence atomic per shard.
 	importLocks shardLocks
+
+	// importPins holds the epoch pins of imports that kept their published
+	// snapshot directory because the record naming it may be durable
+	// (importRecordMayBeDurable). The record may replay at the next open, so
+	// the DEKs of those epochs must survive a purge until then; Close releases
+	// them (releaseImportPins). importPinsReleased is set by that release, after
+	// which a late retain releases at once. Guarded by importPinsMu.
+	importPinsMu       sync.Mutex
+	importPins         []func()
+	importPinsReleased bool
 
 	// startingShards holds the shard IDs a StartShard is between its early
 	// duplicate check and its return (map[uint64]struct{}). StartShard holds
@@ -5032,6 +5138,58 @@ func (h *Host) peerAddressCoveredLocked(addr string) error {
 	return h.transport.VerifyPeerAddressExclusivity(h.cfg.RaftAddress, []string{addr})
 }
 
+// openStop is the stopper a StartShard gives the state machine's Open and the
+// start-up snapshot restore. Host.Close stops it while the start is still in
+// either, before the start's nodeState exists; the channel is closed once.
+type openStop struct {
+	ch   chan struct{}
+	once sync.Once
+	// stopped is set under Host.startStopMu when Close stopped it.
+	stopped bool
+}
+
+func (o *openStop) stop() { o.once.Do(func() { close(o.ch) }) }
+
+// registerStartStopper returns a new stopper that Host.Close stops, or
+// ErrClosed once Close has begun. Registration and Close's pass share
+// startStopMu, so a start either registers before the pass (and is stopped by
+// it) or sees h.closed here.
+func (h *Host) registerStartStopper() (*openStop, error) {
+	o := &openStop{ch: make(chan struct{})}
+	h.startStopMu.Lock()
+	defer h.startStopMu.Unlock()
+	if h.closed.Load() {
+		return nil, ErrClosed
+	}
+	if h.startStoppers == nil {
+		h.startStoppers = make(map[*openStop]struct{})
+	}
+	h.startStoppers[o] = struct{}{}
+	return o, nil
+}
+
+// releaseStartStopper removes o from the stoppers Close stops and reports
+// whether Close had already stopped it. After it returns, Close no longer
+// touches o, so the caller owns the channel's close from then on. Releasing
+// twice is harmless.
+func (h *Host) releaseStartStopper(o *openStop) (stopped bool) {
+	h.startStopMu.Lock()
+	defer h.startStopMu.Unlock()
+	delete(h.startStoppers, o)
+	return o.stopped
+}
+
+// stopStarts stops every start still in Open or the start-up restore. It
+// does not wait for them: each returns through its own error path.
+func (h *Host) stopStarts() {
+	h.startStopMu.Lock()
+	defer h.startStopMu.Unlock()
+	for o := range h.startStoppers {
+		o.stopped = true
+		o.stop()
+	}
+}
+
 // StartShard starts a Raft shard on this host. members maps replicaID to
 // address for initial cluster members. join indicates whether this node
 // is joining an existing cluster. create is the state machine factory.
@@ -5288,8 +5446,11 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 			return barrierErr
 		}
 		if shardBarrier != nil && shardBarrier.IsSealed() {
-			h.logger.Error("refusing to start shard: its at-rest barrier is sealed",
-				"shard_id", cfg.ShardID)
+			logger, shardID := h.logger, cfg.ShardID
+			supervise.LogContained(func() {
+				logger.Error("refusing to start shard: its at-rest barrier is sealed",
+					"shard_id", shardID)
+			})
 			return ErrBarrierSealed
 		}
 		if err := h.verifyShardLogDBBarrier(cfg.ShardID, shardBarrier); err != nil {
@@ -5774,9 +5935,41 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 		return &HostInitError{Field: "state_machine", Err: err}
 	}
 
-	// Create the openStopper channel that can cancel a long-running
-	// DiskStateMachine.Open() during Host.Close() or StopShard().
-	openStopper := make(chan struct{})
+	// The state machine exists from here: close it on EVERY failure path until
+	// the node is successfully published into the engine, including a failed
+	// Open. The factory and Open acquire persistent resources (e.g. a Pebble
+	// file lock for an on-disk SM), and leaking them bricks subsequent retries
+	// on the same DataDir with "lock held by current process". Once published
+	// (smPublished=true, set after LoadNode), the node's lifecycle — including
+	// rsm.Close — is owned by StopShard/Close. The error path between
+	// nodeState publication and LoadNode (a failed SaveBootstrap) claims
+	// ns.stopped first: it rolls back and keeps this close only when it wins
+	// the claim, and sets smPublished when a concurrent StopShard/Close won
+	// it, so this never double-closes.
+	smPublished := false
+	defer func() {
+		if !smPublished {
+			if cerr := stateMachine.Close(); cerr != nil {
+				logger, shardID := h.logger, cfg.ShardID
+				supervise.LogContained(func() {
+					logger.Warn("state machine close failed during StartShard rollback",
+						"shard_id", shardID, "error", cerr)
+				})
+			}
+		}
+	}()
+
+	// The stopper Open and the start-up restore below are given. Host.Close
+	// stops it while this start is still in either (stopStarts); StopShard
+	// cannot, as the shard is not loaded until both return. Close does not
+	// wait for this start: a stopped Open or restore returns an error and
+	// this start rolls back.
+	startStop, err := h.registerStartStopper()
+	if err != nil {
+		return err
+	}
+	defer h.releaseStartStopper(startStop)
+	openStopper := startStop.ch
 
 	// Open the state machine. For on-disk SMs, this initializes persistent
 	// storage and returns the last applied index for crash recovery.
@@ -5785,26 +5978,6 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	if err != nil {
 		return &HostInitError{Field: "state_machine_open", Err: err}
 	}
-
-	// Open acquires persistent resources (e.g. a Pebble file lock for an on-disk
-	// SM). Close them on EVERY failure path until the node is successfully
-	// published into the engine, so a failed StartShard does not leak the open
-	// store and brick subsequent retries on the same DataDir with "lock held by
-	// current process". Once published (smPublished=true, set after LoadNode),
-	// the node's lifecycle — including rsm.Close — is owned by StopShard/Close.
-	// The error path between nodeState publication and LoadNode (a failed
-	// SaveBootstrap) claims ns.stopped first: it rolls back and keeps this
-	// close only when it wins the claim, and sets smPublished when a
-	// concurrent StopShard/Close won it, so this never double-closes.
-	smPublished := false
-	defer func() {
-		if !smPublished {
-			if cerr := stateMachine.Close(); cerr != nil {
-				h.logger.Warn("state machine close failed during StartShard rollback",
-					"shard_id", cfg.ShardID, "error", cerr)
-			}
-		}
-	}()
 
 	// recoveredIndex is the highest log index whose effects are durably
 	// reflected in the state machine after Open()/recovery. It is used to
@@ -5978,16 +6151,18 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 			recoverReader, readerErr := engine.DecompressingSnapshotReader(f, ss.Compression)
 			if readerErr != nil {
 				if closeErr := f.Close(); closeErr != nil {
-					h.logger.Debug("snapshot file close failed after reader build error",
-						"shard_id", cfg.ShardID,
-						"replica_id", cfg.ReplicaID,
-						"error", closeErr)
+					logger, shardID, replicaID := h.logger, cfg.ShardID, cfg.ReplicaID
+					supervise.LogContained(func() {
+						logger.Debug("snapshot file close failed after reader build error",
+							"shard_id", shardID,
+							"replica_id", replicaID,
+							"error", closeErr)
+					})
 				}
 				return &HostInitError{Field: "snapshot_compression", Err: readerErr}
 			}
-			stopper := make(chan struct{})
 			recoverErr := stateMachine.RecoverFromSnapshot(
-				context.Background(), recoverReader, stopper,
+				context.Background(), recoverReader, openStopper,
 			)
 			if closeErr := f.Close(); closeErr != nil {
 				return &HostInitError{Field: "snapshot_close", Err: closeErr}
@@ -6080,9 +6255,17 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 		nodes:            routingNodes,
 		requestPool:      NewRequestStatePool(),
 		rsm:              stateMachine,
+		peer:             peer,
 		openStopper:      openStopper,
 		pendingReads:     make(map[uint64]*pendingRead),
 		pendingSnapshots: make(map[uint64]*RequestState),
+	}
+	// Hand the stopper to the nodeState before anyone can see it: from here
+	// teardown closes it through openStopOnce, and Close's pass no longer
+	// does. A stopper Close already closed is marked closed in the Once so
+	// teardown does not close it a second time.
+	if h.releaseStartStopper(startStop) {
+		ns.openStopOnce.Do(func() {})
 	}
 	ns.health.Store(uint32(ShardHealthy))
 	// A starting shard knows no leader yet: its election window opens now.
@@ -6255,15 +6438,21 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 			// usable — so the state machine's Close error is logged rather
 			// than returned in its place.
 			if cerr := h.teardownShard(ns, cfg.ShardID, ErrClosed); cerr != nil {
-				h.logger.Warn("state machine close failed while aborting shard start",
-					"shard_id", cfg.ShardID, "error", cerr)
+				logger, shardID := h.logger, cfg.ShardID
+				supervise.LogContained(func() {
+					logger.Warn("state machine close failed while aborting shard start",
+						"shard_id", shardID, "error", cerr)
+				})
 			}
 			h.closingShards.CompareAndDelete(cfg.ShardID, ns)
 		} else {
 			h.engine.UnloadNode(cfg.ShardID)
 		}
-		h.logger.Warn("shard start aborted: host is closing or the shard was stopped",
-			"shard_id", cfg.ShardID, "replica_id", cfg.ReplicaID)
+		logger, shardID, replicaID := h.logger, cfg.ShardID, cfg.ReplicaID
+		supervise.LogContained(func() {
+			logger.Warn("shard start aborted: host is closing or the shard was stopped",
+				"shard_id", shardID, "replica_id", replicaID)
+		})
 		return ErrClosed
 	}
 
@@ -6284,8 +6473,11 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 	// shard: the check above saw stopped false, so its UnloadNode runs after
 	// LoadNode and there is nothing to undo.
 	if !h.registerStartedShard(ns, cfg.ShardID, effectiveNodes) {
-		h.logger.Warn("shard start aborted: host is closing or the shard was stopped",
-			"shard_id", cfg.ShardID, "replica_id", cfg.ReplicaID)
+		logger, shardID, replicaID := h.logger, cfg.ShardID, cfg.ReplicaID
+		supervise.LogContained(func() {
+			logger.Warn("shard start aborted: host is closing or the shard was stopped",
+				"shard_id", shardID, "replica_id", replicaID)
+		})
 		return ErrClosed
 	}
 
@@ -6301,13 +6493,19 @@ func (h *Host) StartShard(members map[uint64]string, join bool, create sm.Create
 		})
 	}
 
-	h.logger.Info("shard started",
-		"shard_id", cfg.ShardID,
-		"replica_id", cfg.ReplicaID,
-		"sm_type", proto.StateMachineTypeName(ns.smType),
-		"members", len(members),
-		"join", join,
-	)
+	// The embedder's logger is user code: a handler that panics or blocks on
+	// this line must not unwind or hold a start whose shard already runs.
+	logger, shardID, replicaID := h.logger, cfg.ShardID, cfg.ReplicaID
+	smType, memberCount, joined := proto.StateMachineTypeName(ns.smType), len(members), join
+	supervise.LogContained(func() {
+		logger.Info("shard started",
+			"shard_id", shardID,
+			"replica_id", replicaID,
+			"sm_type", smType,
+			"members", memberCount,
+			"join", joined,
+		)
+	})
 
 	return nil
 }
@@ -6334,6 +6532,35 @@ func (h *Host) registerStartedShard(ns *nodeState, shardID uint64, members map[u
 		h.registry.Register(shardID, replicaID, addr)
 	}
 	return true
+}
+
+// restoreRestartedAddress puts back the address of replicaID in shardID's
+// running incarnation after the rollback of a config change on the stopped
+// incarnation old removed it. It registers nothing when the shard is not
+// running, when the running node state is old itself, when that state is
+// stopped, or when its membership does not name replicaID. The address is
+// written with RegisterIfAbsent, so a mapping a later change wrote wins.
+func (h *Host) restoreRestartedAddress(old *nodeState, shardID, replicaID uint64) {
+	v, ok := h.nodes.Load(shardID)
+	if !ok {
+		return
+	}
+	cur, ok := v.(*nodeState)
+	if !ok || cur == old {
+		return
+	}
+	cur.lifecycleMu.Lock()
+	defer cur.lifecycleMu.Unlock()
+	if cur.stopped.Load() {
+		return
+	}
+	cur.nodesMu.RLock()
+	addr, named := cur.nodes[replicaID]
+	cur.nodesMu.RUnlock()
+	if !named || addr == "" {
+		return
+	}
+	h.registry.RegisterIfAbsent(shardID, replicaID, addr)
 }
 
 // testHookStartShardBeforeRegister, when non-nil, is called by StartShard
@@ -6520,8 +6747,9 @@ func (h *Host) stopNode(ns *nodeState, shardID uint64) error {
 func (h *Host) teardownShard(ns *nodeState, shardID uint64, pendingErr error) error {
 	ns.health.Store(uint32(ShardUnloaded))
 
-	// Signal cancellation to any in-progress DiskStateMachine.Open()
-	// or other operations blocking on the open stopper channel.
+	// Close the stopper the state machine's Open was given, for a state
+	// machine that kept it. Open itself has returned: the shard is loaded only
+	// after it (an Open still running is stopped by Host.Close, stopStarts).
 	ns.openStopOnce.Do(func() { close(ns.openStopper) })
 
 	// Unload the engine node FIRST. This stops the node's participation
@@ -6578,8 +6806,12 @@ func (h *Host) teardownShard(ns *nodeState, shardID uint64, pendingErr error) er
 	if ns.rsm != nil {
 		if err := ns.rsm.Close(); err != nil {
 			smCloseErr = err
-			h.logger.Warn("state machine close failed during shard teardown",
-				"shard_id", shardID, "error", err)
+			// Contained: a panic here would skip the unregistration below.
+			logger := h.logger
+			supervise.LogContained(func() {
+				logger.Warn("state machine close failed during shard teardown",
+					"shard_id", shardID, "error", err)
+			})
 		}
 		// Do NOT nil ns.rsm: a concurrent reader (SyncRead/StaleRead/etc.)
 		// may still hold this nodeState and read the field. The node is
@@ -6724,7 +6956,17 @@ lookup:
 	if ns.rsm == nil {
 		return nil, ErrShardNotReady
 	}
+	// The read index was confirmed before the membership named this replica
+	// a witness, or the change landed while the read waited: the local state
+	// machine is no longer one this replica may answer from. Checked again
+	// after the lookup, which the change can also overtake.
+	if h.roleMismatch(ns) {
+		return nil, ErrInvalidOperation
+	}
 	result, lookupErr := ns.rsm.Lookup(ctx, query)
+	if h.roleMismatch(ns) {
+		return nil, ErrInvalidOperation
+	}
 	if lookupErr != nil {
 		return nil, mapLocalReadError(lookupErr)
 	}
@@ -6787,15 +7029,26 @@ lookup:
 	if ns.rsm == nil {
 		return nil, nopHostRelease, ErrShardNotReady
 	}
+	// As SyncRead: a role change before or during the lookup drops the read.
+	if h.roleMismatch(ns) {
+		return nil, nopHostRelease, ErrInvalidOperation
+	}
 	buf, rel, supported, lookupErr := ns.rsm.NALookupBufContext(ctx, key)
 	if lookupErr != nil {
 		return nil, nopHostRelease, mapLocalReadError(lookupErr)
 	}
 	if supported {
+		if h.roleMismatch(ns) {
+			rel()
+			return nil, nopHostRelease, ErrInvalidOperation
+		}
 		return buf, rel, nil
 	}
 	// Fall back to the generic Lookup path (result is []byte or interface{}).
 	v, lookupErr2 := ns.rsm.Lookup(ctx, key)
+	if h.roleMismatch(ns) {
+		return nil, nopHostRelease, ErrInvalidOperation
+	}
 	if lookupErr2 != nil {
 		return nil, nopHostRelease, mapLocalReadError(lookupErr2)
 	}
@@ -6847,7 +7100,7 @@ func (h *Host) StaleReadBuf(ctx context.Context, shardID uint64, key []byte) (re
 		return nil, nopHostRelease, ErrBarrierSealed
 	}
 	// Nor does a replica whose configured role disagrees with the membership.
-	if h.roleMismatch(shardID) {
+	if h.roleMismatch(ns) {
 		return nil, nopHostRelease, ErrInvalidOperation
 	}
 	buf, rel, supported, lookupErr := ns.rsm.NALookupBufContext(ctx, key)
@@ -6855,9 +7108,18 @@ func (h *Host) StaleReadBuf(ctx context.Context, shardID uint64, key []byte) (re
 		return nil, nopHostRelease, mapLocalReadError(lookupErr)
 	}
 	if supported {
+		// The membership can name this replica a witness while the lookup
+		// runs; an answer read across that change is dropped and released.
+		if h.roleMismatch(ns) {
+			rel()
+			return nil, nopHostRelease, ErrInvalidOperation
+		}
 		return buf, rel, nil
 	}
 	v, lookupErr2 := ns.rsm.Lookup(ctx, key)
+	if h.roleMismatch(ns) {
+		return nil, nopHostRelease, ErrInvalidOperation
+	}
 	if lookupErr2 != nil {
 		return nil, nopHostRelease, mapLocalReadError(lookupErr2)
 	}
@@ -6915,9 +7177,12 @@ func (h *Host) Propose(ctx context.Context, shardID uint64, cmd []byte) (*Reques
 	// current-term committed entry after an election (PhD 6.4 ReadIndex
 	// warmup) without inventing a throwaway payload.
 
-	// Witnesses vote but don't store log data; they cannot propose.
-	if ns.cfg.IsWitness {
-		return nil, ErrInvalidOperation
+	// Witnesses vote but don't store log data; they cannot propose. Nor can
+	// a replica the membership lists as a witness (see Host.roleMismatch):
+	// the leader would apply the entry while this replica, which never
+	// applies it, leaves the caller to time out.
+	if err := h.refuseSessionOp(ns); err != nil {
+		return nil, err
 	}
 
 	// Reject proposals when the WAL disk is full to prevent unbounded
@@ -7010,9 +7275,12 @@ func (h *Host) ProposeWithSession(ctx context.Context, session *Session, cmd []b
 		return nil, err
 	}
 
-	// Witnesses vote but don't store log data; they cannot propose.
-	if ns.cfg.IsWitness {
-		return nil, ErrInvalidOperation
+	// Witnesses vote but don't store log data; they cannot propose. Nor can
+	// a replica the membership lists as a witness (see Host.roleMismatch):
+	// the leader would apply the entry while this replica, which never
+	// applies it, leaves the caller to time out.
+	if err := h.refuseSessionOp(ns); err != nil {
+		return nil, err
 	}
 
 	// A session-managed proposal on an on-disk state machine is refused HERE,
@@ -7596,30 +7864,42 @@ func (h *Host) QueryLocalNode(ctx context.Context, shardID uint64, query interfa
 	}
 	// A replica whose configured role disagrees with the membership serves
 	// no read until the two agree (see Host.roleMismatch).
-	if h.roleMismatch(shardID) {
+	if h.roleMismatch(ns) {
 		return nil, ErrInvalidOperation
 	}
 
 	v, lookupErr := ns.rsm.Lookup(ctx, query)
+	// The membership can name this replica a witness while the lookup runs;
+	// an answer read across that change is dropped (see Host.roleMismatch).
+	if h.roleMismatch(ns) {
+		return nil, ErrInvalidOperation
+	}
 	return v, mapLocalReadError(lookupErr)
 }
 
-// roleMismatch reports whether the replica of shardID has a configured
-// witness role that disagrees with the replicated membership: it started as
-// a full replica but is listed as a witness, or the reverse. Such a replica
-// serves no local read until the two agree. A shard whose engine node or
-// peer is not there yet reports false and is handled as before. One sync.Map
-// load and one atomic load: no lock, no allocation.
-func (h *Host) roleMismatch(shardID uint64) bool {
-	if h.engine == nil {
-		return false
+// roleMismatch reports whether the replica of ns has a configured witness
+// role that disagrees with the replicated membership: it started as a full
+// replica but is listed as a witness, or the reverse. Such a replica serves no
+// local read, session call or write until the two agree. The role is read
+// from the peer the nodeState carries, which is there from the moment the
+// nodeState is published, so a start has no window in which the check
+// answers before the peer can; a nodeState without a peer reports false. One
+// atomic load: no lock, no allocation.
+func (h *Host) roleMismatch(ns *nodeState) bool {
+	return ns.peer != nil && ns.peer.RoleMismatch()
+}
+
+// refuseSessionOp returns ErrInvalidOperation when the replica of ns keeps no
+// state machine data: it is configured as a witness, or the membership lists
+// it with a witness role its configuration does not have (see roleMismatch).
+// A session call or a write on such a replica would be applied by the leader
+// while the caller, waiting on a replica that never applies it, only times
+// out; a read would be answered from data the replica has no right to serve.
+func (h *Host) refuseSessionOp(ns *nodeState) error {
+	if ns.cfg.IsWitness || h.roleMismatch(ns) {
+		return ErrInvalidOperation
 	}
-	engNode := h.engine.GetNode(shardID)
-	if engNode == nil {
-		return false
-	}
-	peer := engNode.Peer()
-	return peer != nil && peer.RoleMismatch()
+	return nil
 }
 
 // StaleRead reads this replica's state machine directly, without any
@@ -7709,8 +7989,7 @@ func (h *Host) FollowerRead(ctx context.Context, shardID uint64, query interface
 	}
 	// A replica whose configured role disagrees with the membership serves
 	// no read until the two agree (see Host.roleMismatch).
-	peer := engNode.Peer()
-	if peer != nil && peer.RoleMismatch() {
+	if h.roleMismatch(ns) {
 		return nil, ErrInvalidOperation
 	}
 
@@ -7718,8 +7997,7 @@ func (h *Host) FollowerRead(ctx context.Context, shardID uint64, query interface
 
 	// Fast path: SM has already applied up to the committed index.
 	if ns.lastApplied.Load() >= committed {
-		v, lookupErr := ns.rsm.Lookup(ctx, query)
-		return v, mapLocalReadError(lookupErr)
+		return h.followerReadLookup(ctx, ns, query)
 	}
 
 	// Slow path: poll until lastApplied catches up, the shard or host shuts
@@ -7741,12 +8019,11 @@ func (h *Host) FollowerRead(ctx context.Context, shardID uint64, query interface
 		case <-ticker.C:
 			// The role latch can also be set while this read waits; check it
 			// before each lookup.
-			if peer != nil && peer.RoleMismatch() {
+			if h.roleMismatch(ns) {
 				return nil, ErrInvalidOperation
 			}
 			if ns.lastApplied.Load() >= committed {
-				v, lookupErr := ns.rsm.Lookup(ctx, query)
-				return v, mapLocalReadError(lookupErr)
+				return h.followerReadLookup(ctx, ns, query)
 			}
 			if ns.stopped.Load() || h.closed.Load() {
 				return nil, ErrClosed
@@ -7764,6 +8041,17 @@ func (h *Host) FollowerRead(ctx context.Context, shardID uint64, query interface
 			return nil, mapContextError(ctx.Err())
 		}
 	}
+}
+
+// followerReadLookup runs FollowerRead's lookup and drops its answer when the
+// membership named this replica a witness while the lookup ran (see
+// Host.roleMismatch).
+func (h *Host) followerReadLookup(ctx context.Context, ns *nodeState, query interface{}) (interface{}, error) {
+	v, lookupErr := ns.rsm.Lookup(ctx, query)
+	if h.roleMismatch(ns) {
+		return nil, ErrInvalidOperation
+	}
+	return v, mapLocalReadError(lookupErr)
 }
 
 // ErrSessionsUnsupportedOnDisk is returned by every client-session entry point
@@ -7850,6 +8138,11 @@ func (h *Host) NewSessionWithOwner(
 	if err := rejectSessionsOnDisk(ns); err != nil {
 		return nil, err
 	}
+	// A witness, or a replica the membership lists as one, keeps no session
+	// table (see refuseSessionOp).
+	if err := h.refuseSessionOp(ns); err != nil {
+		return nil, err
+	}
 
 	clientID, err := newClientID(rand.Reader)
 	if err != nil {
@@ -7892,7 +8185,9 @@ func (h *Host) NewSessionWithOwner(
 // silent loop.
 const clientIDRerollLimit = 8
 
-// newClientID draws a session client ID from the system CSPRNG, rejecting zero.
+// newClientID draws a session client ID from the system CSPRNG, rejecting the
+// two reserved values: zero and sm.ResultSessionExpired, the value a
+// registration's apply answer would be mistaken for as an expired session.
 //
 // Zero is proto.NotSessionManagedClientID — the value that marks an entry as
 // carrying NO session. A session minted with it is structurally a no-op
@@ -7938,10 +8233,13 @@ var ErrEntropyDegenerate = errors.New(
 // with caller-specified client IDs (e.g., the dragonboat compatibility
 // layer).
 //
-// The session must have a non-zero client ID and must belong to the
-// specified shard. On success the session is prepared for normal proposals.
+// The session's client ID must be neither of the reserved values, zero and
+// sm.ResultSessionExpired, and the session must belong to the specified
+// shard. On success the session is prepared for normal proposals.
 //
-// It returns ErrSessionsUnsupportedOnDisk on a shard backed by an
+// It returns ErrInvalidOperation, with the session left as it was, on a
+// witness and on a replica the membership lists with a witness role its
+// configuration does not have. It returns ErrSessionsUnsupportedOnDisk on a shard backed by an
 // sm.DiskStateMachine, for the reason given on that error.
 func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session, error) {
 	if h.closed.Load() {
@@ -7971,6 +8269,11 @@ func (h *Host) RegisterSession(ctx context.Context, session *Session) (*Session,
 		return nil, err
 	}
 	if err := rejectSessionsOnDisk(ns); err != nil {
+		return nil, err
+	}
+	// Refused before PrepareForRegister, so the caller's session is left as
+	// it was (see refuseSessionOp).
+	if err := h.refuseSessionOp(ns); err != nil {
 		return nil, err
 	}
 
@@ -8029,6 +8332,11 @@ func (h *Host) CloseSession(ctx context.Context, shardID uint64, session *Sessio
 	if !session.ValidForSessionOp(shardID) {
 		return nil, ErrInvalidSession
 	}
+	// Refused before PrepareForUnregister, so the caller's session is left
+	// as it was (see refuseSessionOp).
+	if err := h.refuseSessionOp(ns); err != nil {
+		return nil, err
+	}
 
 	session.PrepareForUnregister()
 
@@ -8065,14 +8373,6 @@ func (h *Host) proposeSession(ctx context.Context, ns *nodeState, session *Sessi
 	// proposal, so a sealed barrier refuses it the same way.
 	if ns.barrierSealed() {
 		return nil, ErrBarrierSealed
-	}
-
-	// A witness keeps no session table. Without this refusal the entry is
-	// forwarded to the leader and applied there while the caller, waiting on
-	// a replica that never applies it, only times out. This covers NewSession,
-	// NewSessionWithOwner, RegisterSession and CloseSession.
-	if ns.cfg.IsWitness {
-		return nil, ErrInvalidOperation
 	}
 
 	// If there is no known leader, fail fast. When a leader is known,
@@ -8304,10 +8604,11 @@ func (h *Host) LeaderIDAndTerm(shardID uint64) (uint64, uint64, bool, error) {
 // leader can have lost the term already, which the next OnLeaderUpdated
 // reports and which a ReadIndex then answers with its own error.
 //
-// The refusals ReadIndex makes before reaching Raft are returned as the same
-// errors: ErrClosed, ErrDraining, an unknown shard, ErrInvalidOperation for a
-// witness (it cannot serve reads), ErrShardNotReady before the replica is
-// running, and ErrShardFailed once its failure latch has tripped.
+// The refusals ReadIndex makes are returned as the same errors: ErrClosed,
+// ErrDraining, an unknown shard, ErrInvalidOperation for a witness and for a
+// replica whose configured witness role disagrees with the membership (neither
+// can serve reads), ErrShardNotReady before the replica is running, and
+// ErrShardFailed once its failure latch has tripped.
 //
 // It does not look at a paused shard or a sealed barrier, so a ReadIndex can
 // still be refused with ErrShardPaused (see PauseShard) or ErrBarrierSealed
@@ -8323,7 +8624,7 @@ func (h *Host) ShardReadReady(shardID uint64) (leaderID, term uint64, ready bool
 	if err != nil {
 		return 0, 0, false, err
 	}
-	if ns.cfg.IsWitness {
+	if ns.cfg.IsWitness || h.roleMismatch(ns) {
 		return 0, 0, false, ErrInvalidOperation
 	}
 	engNode := h.engine.GetNode(shardID)
@@ -8343,7 +8644,8 @@ func (h *Host) ShardReadReady(shardID uint64) (leaderID, term uint64, ready bool
 // follower, it returns *InvalidMemberError. A removed replica, an observer
 // and a witness are each rejected with *InvalidMemberError, and a replica
 // this shard has never seen with *ReplicaNotFoundError. Naming the current
-// leader is an idempotent no-op success.
+// leader is an idempotent no-op success. On a leader whose shard has failed
+// it returns ErrShardFailed, whatever the target.
 //
 // This is otherwise fire-and-forget: once the target validates, the method
 // returns immediately and the transfer completes asynchronously via the raft
@@ -8373,6 +8675,11 @@ func (h *Host) RequestLeaderTransfer(ctx context.Context, shardID, targetReplica
 	engNode := h.engine.GetNode(shardID)
 	if engNode == nil || engNode.Peer() == nil {
 		return ErrShardNotReady
+	}
+	// A failed shard steps nothing again: its inbox is closed, so the
+	// delivery below would be refused and read as a retryable ErrSystemBusy.
+	if engNode.IsFailed() {
+		return ErrShardFailed
 	}
 
 	// Pre-validate the transfer target. The raft layer validates too, but
@@ -8430,6 +8737,10 @@ func (h *Host) RequestLeaderTransfer(ctx context.Context, shardID, targetReplica
 		Hint: targetReplicaID,
 	}
 	if !engNode.DeliverLocal(msg) {
+		// The shard may have failed since the check above.
+		if engNode.IsFailed() {
+			return ErrShardFailed
+		}
 		return ErrSystemBusy
 	}
 	h.engine.NotifyWork(shardID)
@@ -9103,7 +9414,10 @@ func (e *SnapshotArtifactError) Unwrap() error { return e.Err }
 //
 // The on-disk bytes are checked against the length and hash recorded in the
 // snapshot's snapshot.meta as they are read, the check recovery makes, and an
-// artifact that fails it returns ErrSnapshotCorrupt. The trailer is computed
+// artifact that fails it returns ErrSnapshotCorrupt. Before any byte is
+// written, the data file's size is checked against the FileSize the LogDB
+// record states, as recovery checks it, and a different size returns an
+// error matching ErrSnapshotSizeMismatch. The trailer is computed
 // over the payload as it is WRITTEN, so damage at rest that the export let
 // through would be sealed into a trailer that matches it; an export is the
 // last point at which damage at rest can be caught. A
@@ -9173,6 +9487,27 @@ func (h *Host) ExportSnapshot(ctx context.Context, shardID uint64, w io.Writer) 
 				"error", closeErr)
 		}
 	}()
+
+	// The FileSize the record claims is checked as recovery checks it: the
+	// meta hash lives beside the artifact, so a snapshot.dat replaced
+	// together with its snapshot.meta passes the hash, and only the size in
+	// LogDB tells it from the file that was recorded. A record without a
+	// size (zero) claims nothing and is not checked. The size is read from
+	// the handle already open, not the path, so the file measured is the
+	// file the export streams even if the path is replaced in between.
+	if logdbSnap.FileSize != 0 {
+		info, statErr := f.Stat()
+		if statErr != nil {
+			return fmt.Errorf("quicraft: stat snapshot %s: %w", dataPath, statErr)
+		}
+		if uint64(info.Size()) != logdbSnap.FileSize {
+			return &engine.SnapshotSizeMismatchError{
+				Path:     dataPath,
+				Recorded: logdbSnap.FileSize,
+				OnDisk:   uint64(info.Size()),
+			}
+		}
+	}
 
 	// Resolve the at-rest barrier for THIS shard. With WithShardBarriers the
 	// snapshot was encrypted under the per-shard key, so the host-wide
@@ -10078,8 +10413,19 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 	fileSize, epoch, unpin, stageErr := h.stageImportedArtifact(
 		ctx, fsys, shardID, replicaID, header, rawHeader, term, stageDir, r)
 	// The epoch pin must live until the SaveSnapshot below records it, so it is
-	// released on THIS function's return rather than the helper's.
-	defer unpin()
+	// released on THIS function's return rather than the helper's. An import
+	// that keeps its directory because the record may be durable hands the pin
+	// to the host instead, which holds it until Close: the record may replay at
+	// the next open and name a snapshot encrypted under these epochs, so a key
+	// rotation and purge before the restart must not destroy their DEKs.
+	keepPins := false
+	defer func() {
+		if keepPins {
+			h.retainImportPins(unpin)
+			return
+		}
+		unpin()
+	}()
 	if stageErr != nil {
 		return stageErr
 	}
@@ -10198,6 +10544,7 @@ func (h *Host) ImportSnapshot(ctx context.Context, shardID uint64, r io.Reader, 
 			// completes the recorded import or is refused because the record
 			// did not survive.
 			published = false
+			keepPins = true
 			h.logger.Warn("quicraft: import kept its snapshot directory: the log store "+
 				"failed while recording it and the record may be on disk; restart and "+
 				"repeat the import with the same artifact",
@@ -10378,15 +10725,23 @@ func (h *Host) importPreflight(ctx context.Context, shardID uint64) (uint64, err
 		return 0, err
 	}
 	// A pending removal intent names the tree RemoveData's retry deletes.
-	// An import records its snapshot in the tree resolveImportDataDir picks,
-	// which with no bootstrap record need not be that one, so importing now
-	// could record a snapshot the retry orphans: it retires the replica,
-	// drops the record and deletes only the intent's tree. The second call,
-	// under the import lock RemoveData also holds, is the binding check.
-	if p, pending, err := h.readRemoveDataIntent(shardID, replicaID); err != nil {
+	// An import records its snapshot in the tree resolveImportDataDir picks.
+	// With a bootstrap record that is the record's DataDir, which is also the
+	// tree the retry resolves first (it rewrites the intent from the record),
+	// and RelocateReplica refuses while the intent is pending, so the import
+	// proceeds: a removal whose retirement failed leaves the replica whole.
+	// With no bootstrap record the import's tree need not be the intent's, so
+	// importing could record a snapshot the retry orphans: it retires the
+	// replica, drops the record and deletes only the intent's tree. The second
+	// call, under the import lock RemoveData also holds, is the binding check.
+	if _, hasBootstrap, err := h.logdb.GetBootstrap(shardID, replicaID); err != nil {
 		return 0, err
-	} else if pending {
-		return 0, &removalPendingError{ShardID: shardID, ReplicaID: replicaID, Dir: p}
+	} else if !hasBootstrap {
+		if p, pending, err := h.readRemoveDataIntent(shardID, replicaID); err != nil {
+			return 0, err
+		} else if pending {
+			return 0, &removalPendingError{ShardID: shardID, ReplicaID: replicaID, Dir: p}
+		}
 	}
 
 	// A CONFIGURED but SEALED barrier means at-rest encryption is temporarily
@@ -11299,6 +11654,10 @@ func (h *Host) Close() error {
 			el.OnNodeHostShuttingDown()
 		}
 	}
+	// Stop the starts still in a state machine's Open or start-up restore,
+	// whose shards are not loaded yet, so the range below cannot reach them.
+	// Close does not wait for them; each sees h.closed and rolls back.
+	h.stopStarts()
 
 	// sync.Once.Do does not return until f has completed, for EVERY caller —
 	// that is what makes the join below correct for the losers of the CAS as
@@ -11413,7 +11772,8 @@ func (h *Host) Close() error {
 				return true // claimed by a concurrent StopShard; it owns teardown
 			}
 			ns.health.Store(uint32(ShardUnloaded))
-			// Signal cancellation to any in-progress DiskStateMachine.Open().
+			// Close the stopper the state machine's Open was given (an Open
+			// still running was stopped by stopStarts above).
 			ns.openStopOnce.Do(func() { close(ns.openStopper) })
 			h.failPendingRequests(ns, ErrClosed)
 			stoppedNodes = append(stoppedNodes, ns)
@@ -11477,6 +11837,10 @@ func (h *Host) Close() error {
 		h.admitMu.Lock()
 		h.admitMu.Unlock() //nolint:staticcheck // empty critical section is the admission barrier
 		h.removeDataWG.Wait()
+
+		// The host's own key rotation loop has stopped, so the pins of imports
+		// that kept their directory are released here.
+		h.releaseImportPins()
 
 		// Close LogDB, after detaching it from the metrics collector.
 		h.detachLogMemorySource()
@@ -12720,6 +13084,16 @@ func WithBoundConfigChangeIndex() ConfigChangeOption {
 // window. Always nil in production.
 var testHookBeforeConfigChangeDeliver func(cc proto.ConfigChange)
 
+// testHookBeforePreRegisterRollback, when non-nil, runs in a config change's
+// failure hook after the entry was claimed and before the speculative address
+// registration is rolled back. Tests only.
+var testHookBeforePreRegisterRollback func(cc proto.ConfigChange)
+
+// testHookBeforePreRegister, when non-nil, runs in a config change after the
+// node and engine lookups and before the speculative address registration.
+// Tests only.
+var testHookBeforePreRegister func(cc proto.ConfigChange)
+
 // boundConfigChange reports whether opts carry WithBoundConfigChangeIndex.
 func boundConfigChange(opts []ConfigChangeOption) bool {
 	var o configChangeOptions
@@ -13564,6 +13938,9 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 	var priorAddr string
 	var hadPrior bool
 	if preRegistered {
+		if hook := testHookBeforePreRegister; hook != nil {
+			hook(cc)
+		}
 		if addr, resolveErr := h.registry.Resolve(shardID, cc.ReplicaID); resolveErr == nil && addr != "" {
 			priorAddr, hadPrior = addr, true
 		}
@@ -13584,8 +13961,48 @@ func (h *Host) requestConfigChange(ctx context.Context, shardID uint64, cc proto
 	// apply could register the committed member between the Resolve and the
 	// Remove, and the unconditional Remove would then delete that committed member's
 	// mapping, silently black-holing the leader's Replicate traffic to it.
+	//
+	// Nor does it act once this change has APPLIED: the apply path records the
+	// member in ns.nodes under nodesMu before it publishes the address, so a
+	// rollback that runs after the apply (a claim that lost the race with the
+	// commit, as a deadline sweep can) finds the replica at this address there
+	// and leaves the registry alone. The check holds nodesMu across the
+	// compare-and-remove, so the apply cannot record the member between the
+	// two; registry operations call no user code.
+	//
+	// Once the shard is stopped no address of it is kept: a StopShard that
+	// ran to its end between the node lookup above and the pre-registration
+	// removed the shard's addresses before this call wrote its own, so the
+	// rollback removes it whatever ns.nodes still holds. The teardown sets
+	// ns.stopped before its removal loop, so a rollback that sees it clear
+	// runs before that loop, which then removes the address itself.
+	//
+	// The registry key is only (shardID, replicaID), not the incarnation: a
+	// StartShard that ran to its end after that StopShard registered the
+	// restarted shard's committed members, and the removal may have deleted
+	// one of them. So after the removal the rollback loads the shard's
+	// current node state and, if it is a later incarnation that is not
+	// stopped and whose membership names the replica, puts that address back
+	// with RegisterIfAbsent. It does so under that state's lifecycleMu and
+	// re-checks stopped there, as registerStartedShard does, so a teardown of
+	// the restarted shard either runs its removal loop after this, or is seen
+	// and nothing is registered. No caller of the failure hook holds a lock of
+	// any node state.
 	rollbackPreRegister := func() {
 		if !preRegistered {
+			return
+		}
+		if hook := testHookBeforePreRegisterRollback; hook != nil {
+			hook(cc)
+		}
+		if ns.stopped.Load() {
+			h.registry.CompareAndRemove(shardID, cc.ReplicaID, cc.Address)
+			h.restoreRestartedAddress(ns, shardID, cc.ReplicaID)
+			return
+		}
+		ns.nodesMu.RLock()
+		defer ns.nodesMu.RUnlock()
+		if addr, ok := ns.nodes[cc.ReplicaID]; ok && addr == cc.Address {
 			return
 		}
 		if hadPrior {
@@ -14241,9 +14658,12 @@ func (h *Host) recoverEntryRange(shardID, replicaID, snapIndex uint64) (uint64, 
 		if !errors.Is(err, logdb.ErrLogGapDetected) || snapIndex == 0 {
 			return 0, 0, err
 		}
-		h.logger.Warn("log entry index holed below a recorded snapshot; removing the "+
-			"subsumed prefix to repair recovery",
-			"shard_id", shardID, "replica_id", replicaID, "snapshot_index", snapIndex)
+		logger := h.logger
+		supervise.LogContained(func() {
+			logger.Warn("log entry index holed below a recorded snapshot; removing the "+
+				"subsumed prefix to repair recovery",
+				"shard_id", shardID, "replica_id", replicaID, "snapshot_index", snapIndex)
+		})
 		if rmErr := h.logdb.RemoveEntriesTo(shardID, replicaID, snapIndex); rmErr != nil {
 			// Report why the REPAIR failed, not the gap that prompted it.
 			// Returning the stale ErrLogGapDetected here would present a storage
@@ -14256,9 +14676,12 @@ func (h *Host) recoverEntryRange(shardID, replicaID, snapIndex uint64) (uint64, 
 		if err != nil {
 			return 0, 0, err
 		}
-		h.logger.Info("log entry index repaired",
-			"shard_id", shardID, "replica_id", replicaID,
-			"first_index", firstIndex, "entry_count", entryCount)
+		repairedFirst, repairedCount := firstIndex, entryCount
+		supervise.LogContained(func() {
+			logger.Info("log entry index repaired",
+				"shard_id", shardID, "replica_id", replicaID,
+				"first_index", repairedFirst, "entry_count", repairedCount)
+		})
 	}
 
 	// Refuse a compaction floor above the recorded snapshot.
@@ -14351,8 +14774,9 @@ func (h *Host) recoverLogReader(lr *logdb.LogReader, shardID, replicaID uint64) 
 	}
 	if err != nil {
 		// "No snapshot" is the answer, whatever metadata came with it: a
-		// stale index would make the entry-range recovery below delete
-		// entries no snapshot covers.
+		// stale index or term would make the steps below delete entries no
+		// snapshot covers, or raise the stored term to that of a snapshot
+		// that does not exist.
 		ss = logdb.Snapshot{}
 	}
 	var snapIndex uint64
@@ -14502,7 +14926,8 @@ func (h *Host) recoverHardState(lr *logdb.LogReader, shardID, replicaID uint64, 
 // 1.0.0-rc.2) would otherwise elect, and write entries, at terms below its
 // snapshot's. The write goes through importStoreSnapshotTerm: it raises the
 // term and clears the vote, keeping commit and vote window. A failed write
-// fails the start.
+// fails the start. The warning is contained: the logger is user code and must
+// not be able to fail or stall the start.
 func (h *Host) recoverStartTermFloor(lr *logdb.LogReader, shardID, replicaID, storedTerm, snapTerm uint64) error {
 	if err := h.importStoreSnapshotTerm(shardID, replicaID, snapTerm); err != nil {
 		return err
@@ -14511,14 +14936,18 @@ func (h *Host) recoverStartTermFloor(lr *logdb.LogReader, shardID, replicaID, st
 	if err != nil {
 		return err
 	}
-	h.logger.Warn("stored term below the recorded snapshot's term; raising it",
-		"shard_id", shardID, "replica_id", replicaID,
-		"old_term", storedTerm, "new_term", raised.Term)
 	lr.SetState(proto.State{
 		Term:       raised.Term,
 		Vote:       raised.Vote,
 		Commit:     raised.Commit,
 		VoteWindow: raised.VoteWindow,
+	})
+	logger := h.logger
+	newTerm := raised.Term
+	supervise.LogContained(func() {
+		logger.Warn("stored term below the recorded snapshot's term; raising it",
+			"shard_id", shardID, "replica_id", replicaID,
+			"old_term", storedTerm, "new_term", newTerm)
 	})
 	return nil
 }

@@ -64,9 +64,11 @@ var (
 
 	// ErrSnapshotOutOfDate is returned by SaveSnapshot when a snapshot is
 	// older than or equal to the currently recorded snapshot, or at index 0.
-	// LogReader returns it too, from CreateSnapshot and ApplySnapshot for a
-	// snapshot at or below its marker or recorded snapshot, and from
-	// RefreshSnapshotFileSize for an index that is not the recorded one.
+	// LogReader returns it too: from CreateSnapshot and ApplySnapshot for a
+	// snapshot at or below its marker or its recorded snapshot, except that a
+	// snapshot at index 0 is accepted while none is recorded; and from
+	// RefreshSnapshotFileSize for index 0 and for any index that is not the
+	// recorded one.
 	ErrSnapshotOutOfDate = errors.New("logdb: snapshot out of date")
 
 	// ErrLogGapDetected is returned when a hole in the stored log is

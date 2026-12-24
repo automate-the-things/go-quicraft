@@ -427,6 +427,17 @@ const (
 
 // gate checks the closed and poisoned flags and, when both are clear, tells
 // gateHook which gate the writer passed.
+//
+// Its poisoned refusal is the BARE ErrDBPoisoned sentinel, and it is the only
+// place in this package that returns the sentinel unjoined. Every write calls
+// a gate before it writes a byte, so a bare ErrDBPoisoned from any write means
+// the write was refused and nothing of it reached a segment. A failure after a
+// byte was written (a failed fdatasync in SaveState's sync phase or a
+// standalone write's rollbackStandalone, a rollback that could not be proven
+// durable in rollbackShard) joins the sentinel with its cause. Callers rely on
+// the difference (an import keeps its snapshot directory only for the joined
+// form), so keep both: never return a sync or rollback failure as the bare
+// sentinel, and never join a cause onto the gate's refusal.
 func (db *DB) gate(stage gateStage) error {
 	if db.closed.Load() {
 		return logdb.ErrClosed

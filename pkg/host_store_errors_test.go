@@ -95,7 +95,9 @@ func (d *noSnapshotWithMetadataDB) RemoveEntriesTo(shardID, replicaID, index uin
 // TestRecoverLogReader_NoSnapshotIgnoresReturnedMetadata: a store that says
 // "no snapshot" has none, whatever metadata it returned with the error. The
 // gap repair must not remove entries on the strength of that index; the gap
-// fails recovery as a gap with nothing to cover it.
+// fails recovery as a gap with nothing to cover it. The term floor must not
+// use the returned term either: no hard state is written and the reader keeps
+// term 0.
 func TestRecoverLogReader_NoSnapshotIgnoresReturnedMetadata(t *testing.T) {
 	db := &noSnapshotWithMetadataDB{MemDB: memdb.New()}
 	h, err := NewHost(testHostConfig(t), WithLogDB(db), WithoutTransport(), WithoutEncryption())
@@ -104,11 +106,18 @@ func TestRecoverLogReader_NoSnapshotIgnoresReturnedMetadata(t *testing.T) {
 	}
 	defer h.Close()
 
-	_, err = h.recoverLogReader(logdb.NewLogReader(1, 1, db), 1, 1)
+	lr := logdb.NewLogReader(1, 1, db)
+	_, err = h.recoverLogReader(lr, 1, 1)
 	if !errors.Is(err, logdb.ErrLogGapDetected) {
 		t.Fatalf("recoverLogReader = %v, want ErrLogGapDetected", err)
 	}
 	if db.removes != 0 {
 		t.Fatalf("recoverLogReader called RemoveEntriesTo %d times on a store with no snapshot, want 0", db.removes)
+	}
+	if st, _, err := db.ReadState(1, 1); !errors.Is(err, logdb.ErrNoState) {
+		t.Fatalf("ReadState after recovery = %+v, %v, want ErrNoState: the returned snapshot term must not be stored", st, err)
+	}
+	if st, _ := lr.NodeState(); st.Term != 0 {
+		t.Fatalf("reader term after recovery = %d, want 0: the returned snapshot term must not be used", st.Term)
 	}
 }

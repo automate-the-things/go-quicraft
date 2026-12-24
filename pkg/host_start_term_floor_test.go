@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"reflect"
 	"sync"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/jeremyhahn/go-quicraft/pkg/config"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb"
+	"github.com/jeremyhahn/go-quicraft/pkg/logdb/memdb"
 	"github.com/jeremyhahn/go-quicraft/pkg/logdb/waldb"
 	"github.com/jeremyhahn/go-quicraft/pkg/sm/kv"
 )
@@ -123,6 +125,35 @@ func TestStartTermFloor_KeepsAStoredTermAboveTheSnapshot(t *testing.T) {
 	}
 }
 
+// TestStartTermFloor_ComparesWithTheSnapshotRecordedNow pins which snapshot
+// the start compares the stored term with: the one the log store records now.
+// A replica that recorded a snapshot at index 40 term 9 and then one at index
+// 60 term 3 holds stored term 3, which is not below the term of the snapshot
+// it records now, so the start leaves it at 3.
+func TestStartTermFloor_ComparesWithTheSnapshotRecordedNow(t *testing.T) {
+	cfg := testHostConfig(t)
+	h, db, closeHost := openImportTermWALHost(t, cfg)
+	for _, ss := range []logdb.Snapshot{{Index: 40, Term: 9}, {Index: 60, Term: 3}} {
+		if err := db.SaveSnapshot(startTermFloorShard, 1, ss); err != nil {
+			t.Fatalf("SaveSnapshot %+v: %v", ss, err)
+		}
+	}
+	want := logdb.State{Term: 3, Commit: 60}
+	if err := db.SaveState([]logdb.Update{{ShardID: startTermFloorShard, ReplicaID: 1, State: want}}); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+	// Any write the start makes fails, so a raise would fail the recovery.
+	db.arm(1)
+	if _, err := h.recoverLogReader(logdb.NewLogReader(startTermFloorShard, 1, h.logdb), startTermFloorShard, 1); err != nil {
+		t.Fatalf("recoverLogReader wrote to a store whose term is not below its snapshot's: %v", err)
+	}
+	closeHost()
+	_, db2, _ := openImportTermWALHost(t, cfg)
+	if got := importTermReadState(t, db2, startTermFloorShard); !reflect.DeepEqual(got, want) {
+		t.Fatalf("stored state after a reopen = %+v, want %+v unchanged", got, want)
+	}
+}
+
 // TestStartTermFloor_FailedWriteFailsTheStart: when the term write fails, the
 // start returns the error.
 func TestStartTermFloor_FailedWriteFailsTheStart(t *testing.T) {
@@ -130,6 +161,180 @@ func TestStartTermFloor_FailedWriteFailsTheStart(t *testing.T) {
 	db.arm(1)
 	if _, err := h.recoverLogReader(logdb.NewLogReader(startTermFloorShard, 1, h.logdb), startTermFloorShard, 1); !errors.Is(err, errImportTermCrash) {
 		t.Fatalf("recoverLogReader with a failing state write = %v, want the write's error", err)
+	}
+}
+
+// termFloorPanicHandler reports the record whose message is message on seen
+// and then panics; every other record is dropped.
+type termFloorPanicHandler struct {
+	message string
+	seen    chan struct{}
+}
+
+func (h *termFloorPanicHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *termFloorPanicHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message != h.message {
+		return nil
+	}
+	select {
+	case h.seen <- struct{}{}:
+	default:
+	}
+	panic("term floor test: logger panics")
+}
+
+func (h *termFloorPanicHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+func (h *termFloorPanicHandler) WithGroup(string) slog.Handler { return h }
+
+// TestStartTermFloor_PanickingLoggerDoesNotFailTheStart: the term-floor
+// warning goes to the embedder's logger, which is user code. A handler that
+// panics must neither unwind the start nor stop the reader getting the raised
+// term, and the warning is still emitted.
+func TestStartTermFloor_PanickingLoggerDoesNotFailTheStart(t *testing.T) {
+	handler := &termFloorPanicHandler{
+		message: "stored term below the recorded snapshot's term; raising it",
+		seen:    make(chan struct{}, 1),
+	}
+	db := memdb.New()
+	h, err := NewHost(testHostConfig(t), WithLogDB(db), WithoutTransport(), WithoutEncryption(),
+		WithLogger(slog.New(handler)))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer h.Close()
+	if err := db.SaveSnapshot(startTermFloorShard, 1, logdb.Snapshot{
+		Index: startTermFloorSnapIndex, Term: startTermFloorSnapTerm,
+	}); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+
+	lr := logdb.NewLogReader(startTermFloorShard, 1, db)
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, err = h.recoverLogReader(lr, startTermFloorShard, 1)
+	}()
+	if recovered != nil {
+		t.Fatalf("recoverLogReader let the logger's panic reach the caller: %v", recovered)
+	}
+	if err != nil {
+		t.Fatalf("recoverLogReader: %v", err)
+	}
+	if st, _ := lr.NodeState(); st.Term != startTermFloorSnapTerm || st.Vote != 0 {
+		t.Fatalf("reader state = term %d vote %d, want term %d vote 0", st.Term, st.Vote, startTermFloorSnapTerm)
+	}
+	select {
+	case <-handler.seen:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the term-floor warning was not emitted within 10s")
+	}
+}
+
+// gapOnceLogDB is a memdb store whose first EntryRange reports a log gap, so
+// recovery takes the gap-repair path; later calls answer from the store.
+type gapOnceLogDB struct {
+	*memdb.MemDB
+	mu     sync.Mutex
+	gapped bool
+}
+
+func (d *gapOnceLogDB) EntryRange(shardID, replicaID uint64) (uint64, uint64, error) {
+	d.mu.Lock()
+	first := !d.gapped
+	d.gapped = true
+	d.mu.Unlock()
+	if first {
+		return 0, 0, logdb.ErrLogGapDetected
+	}
+	return d.MemDB.EntryRange(shardID, replicaID)
+}
+
+// TestRecoverEntryRange_PanickingLoggerDoesNotFailTheRepair: the two log
+// lines of the gap repair go to the embedder's logger. A handler that panics
+// on either must neither unwind the recovery nor fail it, and the line is
+// still emitted.
+func TestRecoverEntryRange_PanickingLoggerDoesNotFailTheRepair(t *testing.T) {
+	for _, tc := range []struct{ name, message string }{
+		{"prefix removal", "log entry index holed below a recorded snapshot; removing the subsumed prefix to repair recovery"},
+		{"repaired", "log entry index repaired"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := &termFloorPanicHandler{message: tc.message, seen: make(chan struct{}, 1)}
+			db := &gapOnceLogDB{MemDB: memdb.New()}
+			h, err := NewHost(testHostConfig(t), WithLogDB(db), WithoutTransport(), WithoutEncryption(),
+				WithLogger(slog.New(handler)))
+			if err != nil {
+				t.Fatalf("NewHost: %v", err)
+			}
+			defer h.Close()
+			if err := db.SaveSnapshot(startTermFloorShard, 1, logdb.Snapshot{
+				Index: startTermFloorSnapIndex, Term: startTermFloorSnapTerm,
+			}); err != nil {
+				t.Fatalf("SaveSnapshot: %v", err)
+			}
+
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				_, err = h.recoverLogReader(logdb.NewLogReader(startTermFloorShard, 1, db), startTermFloorShard, 1)
+			}()
+			if recovered != nil {
+				t.Fatalf("recoverLogReader let the logger's panic reach the caller: %v", recovered)
+			}
+			if err != nil {
+				t.Fatalf("recoverLogReader: %v", err)
+			}
+			select {
+			case <-handler.seen:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%q was not emitted within 10s", tc.message)
+			}
+		})
+	}
+}
+
+// TestStartTermFloor_PanickingLoggerOnShardStartedDoesNotFailTheStart: the
+// "shard started" line is logged after the shard is published. A handler
+// that panics on it must not unwind StartShard, which returns nil, and the
+// shard serves a proposal.
+func TestStartTermFloor_PanickingLoggerOnShardStartedDoesNotFailTheStart(t *testing.T) {
+	const shardID uint64 = 65
+	handler := &termFloorPanicHandler{message: "shard started", seen: make(chan struct{}, 1)}
+	h, err := NewHost(testHostConfig(t), WithLogDB(memdb.New()), WithoutTransport(), WithoutEncryption(),
+		WithLogger(slog.New(handler)))
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	defer h.Close()
+
+	members := map[uint64]string{1: "127.0.0.1:5000"}
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		err = h.StartShard(members, false, kv.NewMemoryCreateFunc(), testShardConfig(shardID, 1))
+	}()
+	if recovered != nil {
+		t.Fatalf("StartShard let the logger's panic reach the caller: %v", recovered)
+	}
+	if err != nil {
+		t.Fatalf("StartShard: %v", err)
+	}
+	select {
+	case <-handler.seen:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the shard started line was not emitted within 10s")
+	}
+	waitForLeader(t, h, shardID)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd, err := kv.EncodePut([]byte("after-start"), []byte("v"))
+	if err != nil {
+		t.Fatalf("EncodePut: %v", err)
+	}
+	if _, err := h.SyncPropose(ctx, shardID, cmd); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
 	}
 }
 
