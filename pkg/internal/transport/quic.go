@@ -2188,8 +2188,9 @@ drain:
 // it is called, in groups of at most maxHeartbeatsPerWrite, between two data
 // frames of the batch sq's worker is writing: a heartbeat then waits for at
 // most the data frame being written, not for the whole batch. A nil sq (a
-// batch no worker took, or a heartbeat batch) does nothing. The data frames keep their order, and each keeps its own netfault
-// identities: the heartbeats take theirs from sq in a flight of their own.
+// batch no worker took, or a heartbeat batch) does nothing. The data frames
+// keep their order, and each keeps its own netfault identities: the heartbeats
+// take theirs from sq in a flight of their own.
 func (t *QUICTransport) sendHeartbeatsBetweenFrames(target string, sq *sendQueue) {
 	if sq == nil {
 		return
