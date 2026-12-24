@@ -611,7 +611,6 @@ func TestCompact_ReplacedSuffixDirSyncFailsAfterUnlink(t *testing.T) {
 	}
 }
 
-
 // removeFailFS fails every Remove while armed, so a garbage collection keeps
 // the segments it should have reclaimed.
 type removeFailFS struct {
