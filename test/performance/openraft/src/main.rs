@@ -245,7 +245,9 @@ fn main() {
             tls: true,
             rtt_ms: 1,
             election_rtt: 10,
-            heartbeat_rtt: 1,
+            // The heartbeat the nodes run with (5 ms, one tick per 1 ms rtt),
+            // read from the config itself so the record cannot drift from it.
+            heartbeat_rtt: types::raft_config().heartbeat_interval,
             node_count: 1,
         },
         results,
