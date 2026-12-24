@@ -156,9 +156,10 @@ func makeTargetLines(makefile, name string) (prereqs, recipe []string, ok bool) 
 
 // gatesJob is the part of a release.yml job these tests read.
 type gatesJob struct {
-	Needs           yaml.Node `yaml:"needs"`
-	If              string    `yaml:"if"`
-	ContinueOnError any       `yaml:"continue-on-error"`
+	Needs           yaml.Node       `yaml:"needs"`
+	If              string          `yaml:"if"`
+	ContinueOnError any             `yaml:"continue-on-error"`
+	Defaults        releaseDefaults `yaml:"defaults"`
 	Strategy        struct {
 		Matrix struct {
 			Package []string `yaml:"package"`
@@ -168,7 +169,8 @@ type gatesJob struct {
 }
 
 type gatesWorkflow struct {
-	Jobs map[string]gatesJob `yaml:"jobs"`
+	Defaults releaseDefaults     `yaml:"defaults"`
+	Jobs     map[string]gatesJob `yaml:"jobs"`
 }
 
 func parseGatesWorkflow(body string) (gatesWorkflow, error) {
@@ -311,14 +313,98 @@ func TestReleaseGates_FuzzEveryPackage(t *testing.T) {
 
 // isClusterproofStep reports whether a step runs make test-clusterproof in the
 // toolchain image.
+// stepCommands returns the commands a run script executes unconditionally,
+// one per line: continuation lines are joined, comments and blank lines
+// dropped (as runLines does), the body of a heredoc is skipped, and a line
+// inside an if, case, loop, function or subshell is left out, as is the
+// line that opens or closes one. A suite step is found only by a line of
+// this list that is the suite's command itself, so a commented-out,
+// printed (echo), heredoc-quoted, short-circuited (false &&) or
+// conditional command does not count: none of them is a line that starts
+// with the command at the top level of the script.
+func stepCommands(run string) []string {
+	var joined []string
+	cur := ""
+	for _, l := range strings.Split(run, "\n") {
+		if strings.HasSuffix(l, "\\") {
+			cur += strings.TrimSuffix(l, "\\") + " "
+			continue
+		}
+		joined = append(joined, cur+l)
+		cur = ""
+	}
+	if cur != "" {
+		joined = append(joined, cur)
+	}
+	var cmds []string
+	depth, heredoc := 0, ""
+	for _, l := range runLines(strings.Join(joined, "\n")) {
+		if heredoc != "" {
+			if l == heredoc {
+				heredoc = ""
+			}
+			continue
+		}
+		if i := strings.Index(l, "<<"); i >= 0 {
+			if f := strings.Fields(strings.TrimLeft(l[i+2:], "-~")); len(f) > 0 {
+				heredoc = strings.Trim(f[0], `'"`)
+			}
+			continue
+		}
+		f := strings.Fields(l)
+		first, last := f[0], strings.TrimRight(f[len(f)-1], ";")
+		closers := []string{"fi", "esac", "done", "}", ")"}
+		switch {
+		case slices.Contains([]string{"if", "case", "for", "while", "until", "select", "function", "{", "(", "((", "[["}, first),
+			strings.HasSuffix(l, "{"), strings.HasSuffix(l, "("):
+			if len(f) == 1 || !slices.Contains(closers, last) {
+				depth++ // a block that closes on the same line leaves depth as it was
+			}
+			continue
+		case slices.Contains(closers, strings.TrimRight(first, ";")):
+			depth--
+			continue
+		}
+		if depth == 0 {
+			cmds = append(cmds, l)
+		}
+	}
+	return cmds
+}
+
+// effectiveShell is the shell a step runs under: its own shell, else its
+// job's defaults.run.shell, else the workflow's.
+func effectiveShell(st releaseStep, job gatesJob, wf gatesWorkflow) string {
+	if st.Shell != "" {
+		return st.Shell
+	}
+	if job.Defaults.Run.Shell != "" {
+		return job.Defaults.Run.Shell
+	}
+	return wf.Defaults.Run.Shell
+}
+
 func isClusterproofStep(st releaseStep) bool {
-	return strings.Contains(st.Run, "scripts/in-toolchain-image.sh") && strings.Contains(st.Run, "make test-clusterproof")
+	for _, c := range stepCommands(st.Run) {
+		f := strings.Fields(c)
+		if len(f) == 4 && f[0] == "scripts/in-toolchain-image.sh" && f[2] == "make" && f[3] == "test-clusterproof" {
+			return true
+		}
+	}
+	return false
 }
 
 // isDurableStep reports whether a step runs test/durable through make
 // integration-test.
 func isDurableStep(st releaseStep) bool {
-	return strings.Contains(st.Run, "make integration-test ") && strings.Contains(st.Run, "./test/durable/...")
+	for _, c := range stepCommands(st.Run) {
+		f := strings.Fields(c)
+		if len(f) >= 3 && f[0] == "make" && f[1] == "integration-test" &&
+			(slices.Contains(f[2:], "IT_PKGS='./test/durable/...'") || slices.Contains(f[2:], "IT_PKGS=./test/durable/...")) {
+			return true
+		}
+	}
+	return false
 }
 
 // mayContinue reports whether a continue-on-error value can let a failure
@@ -349,7 +435,7 @@ func swallowsFailure(run string) string {
 
 // unconditionalProblems names every way a suite step, or the job holding it,
 // could be skipped or pass on the suite's failure.
-func unconditionalProblems(what string, st releaseStep) []string {
+func unconditionalProblems(what string, st releaseStep, shell string) []string {
 	var problems []string
 	if st.If != "" {
 		problems = append(problems, what+" step runs only if: "+st.If)
@@ -357,8 +443,8 @@ func unconditionalProblems(what string, st releaseStep) []string {
 	if mayContinue(st.ContinueOnError) {
 		problems = append(problems, fmt.Sprintf("%s step has continue-on-error: %v", what, st.ContinueOnError))
 	}
-	if st.Shell != "" {
-		problems = append(problems, what+" step replaces the default shell, which stops at the first failure, with "+st.Shell)
+	if !bashShell(shell) {
+		problems = append(problems, what+" step runs under "+strconv.Quote(shell)+" (from its shell, its job's defaults or the workflow's), not bash, which stops at the first failure")
 	}
 	if how := swallowsFailure(st.Run); how != "" {
 		problems = append(problems, what+" step can pass on a failed suite: its run command "+how)
@@ -389,11 +475,11 @@ func processCrashWorkflowProblems(wf gatesWorkflow) []string {
 		for _, st := range job.Steps {
 			if isClusterproofStep(st) {
 				clusterproof = true
-				problems = append(problems, unconditionalProblems(processCrashJob+": the clusterproof", st)...)
+				problems = append(problems, unconditionalProblems(processCrashJob+": the clusterproof", st, effectiveShell(st, job, wf))...)
 			}
 			if isDurableStep(st) {
 				durable = true
-				problems = append(problems, unconditionalProblems(processCrashJob+": the test/durable", st)...)
+				problems = append(problems, unconditionalProblems(processCrashJob+": the test/durable", st, effectiveShell(st, job, wf))...)
 			}
 		}
 		if !clusterproof {
@@ -496,6 +582,116 @@ func TestReleaseGates_ProcessCrashSuites(t *testing.T) {
 			wf.Jobs[processCrashJob] = job
 			if len(processCrashWorkflowProblems(wf)) == 0 {
 				t.Errorf("%s on the %s step of %s went unnoticed", tc.name, suite.name, processCrashJob)
+			}
+		}
+	}
+}
+
+// The commands release.yml's process-crash job runs the two crash suites
+// with, as the job has them.
+const (
+	clusterproofRun = `scripts/in-toolchain-image.sh "$TOOLCHAIN_IMAGE" make test-clusterproof`
+	durableRun      = `make integration-test MODULE_ENV_FILE="$RUNNER_TEMP/gomodauth.env" IT_PKGS='./test/durable/...' IT_WALSYNC=0`
+)
+
+// TestReleaseGates_CrashSuiteCommands pins that a suite step is found only by
+// the suite's command run at the top level of the step's script: a command
+// that is commented out, printed, quoted in a heredoc, short-circuited or
+// run under an if does not make the step a suite step.
+func TestReleaseGates_CrashSuiteCommands(t *testing.T) {
+	wf, err := parseGatesWorkflow(string(readWorkflow(t, "release.yml")))
+	if err != nil {
+		t.Fatalf("parse release.yml: %v", err)
+	}
+	for _, want := range []string{clusterproofRun, durableRun} {
+		if !slices.ContainsFunc(wf.Jobs[processCrashJob].Steps, func(st releaseStep) bool { return strings.TrimSpace(st.Run) == want }) {
+			t.Errorf("release.yml's %s job has no step whose run is %q; update this test's copy", processCrashJob, want)
+		}
+	}
+	for _, suite := range []struct {
+		name string
+		cmd  string
+		is   func(releaseStep) bool
+	}{
+		{"clusterproof", clusterproofRun, isClusterproofStep},
+		{"test/durable", durableRun, isDurableStep},
+	} {
+		for _, tc := range []struct {
+			name string
+			run  string
+			want bool
+		}{
+			{"as release.yml has it", suite.cmd, true},
+			{"after set -euo pipefail", "set -euo pipefail\n" + suite.cmd + "\n", true},
+			{"continued over two lines", strings.Replace(suite.cmd, " make ", " \\\n  make ", 1), true},
+			{"after a one-line if", "if [ -n \"$CI\" ]; then echo ci; fi\n" + suite.cmd, true},
+			{"comment", "# " + suite.cmd, false},
+			{"echo", "echo " + suite.cmd, false},
+			{"heredoc", "cat <<'EOF'\n" + suite.cmd + "\nEOF", false},
+			{"heredoc with tabs", "cat <<-EOF > plan.txt\n\t" + suite.cmd + "\n\tEOF", false},
+			{"false &&", "false && " + suite.cmd, false},
+			{"if block", "if [ \"$RUN\" = yes ]; then\n  " + suite.cmd + "\nfi", false},
+			{"one-line if", "if [ \"$RUN\" = yes ]; then " + suite.cmd + "; fi", false},
+			{"function", "suite() {\n  " + suite.cmd + "\n}", false},
+		} {
+			if got := suite.is(releaseStep{Run: tc.run}); got != tc.want {
+				t.Errorf("%s step, %s: found = %v, want %v (run %q)", suite.name, tc.name, got, tc.want, tc.run)
+			}
+		}
+	}
+}
+
+// TestReleaseGates_CrashSuiteShell pins that a suite step is accepted only
+// when the shell it runs under, its own, else its job's defaults.run.shell,
+// else the workflow's, is bash, which stops at the first failure.
+func TestReleaseGates_CrashSuiteShell(t *testing.T) {
+	const sh = "sh {0}"
+	for _, tc := range []struct {
+		name  string
+		alter func(wf *gatesWorkflow, job *gatesJob, st *releaseStep)
+		ok    bool
+	}{
+		{"as release.yml has it", func(*gatesWorkflow, *gatesJob, *releaseStep) {}, true},
+		{"step shell bash", func(_ *gatesWorkflow, _ *gatesJob, st *releaseStep) { st.Shell = "bash" }, true},
+		{"steps bash over job sh", func(_ *gatesWorkflow, job *gatesJob, _ *releaseStep) {
+			job.Defaults.Run.Shell = sh
+			for i := range job.Steps {
+				job.Steps[i].Shell = "bash"
+			}
+		}, true},
+		{"job bash over workflow sh", func(wf *gatesWorkflow, job *gatesJob, _ *releaseStep) {
+			wf.Defaults.Run.Shell, job.Defaults.Run.Shell = sh, "bash"
+		}, true},
+		{"step shell sh", func(_ *gatesWorkflow, _ *gatesJob, st *releaseStep) { st.Shell = sh }, false},
+		{"step shell bash without -e", func(_ *gatesWorkflow, _ *gatesJob, st *releaseStep) { st.Shell = "bash {0}" }, false},
+		{"job defaults sh", func(_ *gatesWorkflow, job *gatesJob, _ *releaseStep) { job.Defaults.Run.Shell = sh }, false},
+		{"workflow defaults sh", func(wf *gatesWorkflow, _ *gatesJob, _ *releaseStep) { wf.Defaults.Run.Shell = sh }, false},
+		{"workflow defaults pwsh", func(wf *gatesWorkflow, _ *gatesJob, _ *releaseStep) { wf.Defaults.Run.Shell = "pwsh" }, false},
+	} {
+		for _, suite := range []struct {
+			name string
+			is   func(releaseStep) bool
+		}{
+			{"clusterproof", isClusterproofStep},
+			{"test/durable", isDurableStep},
+		} {
+			wf, err := parseGatesWorkflow(string(readWorkflow(t, "release.yml")))
+			if err != nil {
+				t.Fatalf("parse release.yml: %v", err)
+			}
+			job := wf.Jobs[processCrashJob]
+			i := slices.IndexFunc(job.Steps, suite.is)
+			if i < 0 {
+				t.Fatalf("release.yml has no %s step", suite.name)
+			}
+			tc.alter(&wf, &job, &job.Steps[i])
+			wf.Jobs[processCrashJob] = job
+			problems := processCrashWorkflowProblems(wf)
+			if tc.ok && len(problems) > 0 {
+				t.Errorf("%s on the %s step: unexpected problems %q", tc.name, suite.name, problems)
+			}
+			if !tc.ok && len(problems) == 0 {
+				t.Errorf("%s on the %s step went unnoticed", tc.name, suite.name)
 			}
 		}
 	}
