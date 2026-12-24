@@ -1623,7 +1623,6 @@ func TestReceiveChunks_StopDuringBlockedReadCountedAsShutdown(t *testing.T) {
 	}
 }
 
-
 // TestReceiveChunks_InvalidFrameHeaderCountedAsMalformed verifies that a
 // chunk frame header that was read in full but fails validation (here a bad
 // magic byte) is counted once as malformed, whether or not the transport is
