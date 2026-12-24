@@ -1511,7 +1511,7 @@ func (s *walShard) recover() error {
 				if _, dErr := s.discardSegmentsAbove(segIDs[i+1:]); dErr != nil {
 					return dErr
 				}
-				if tErr := s.truncateCorruptSegment(segID, cleanEnd); tErr != nil {
+				if _, tErr := s.truncateCorruptSegment(segID, cleanEnd); tErr != nil {
 					return &RecoveryError{SegmentID: segID, Err: tErr}
 				}
 				// The deletions are made durable by discardSegmentsAbove's own
@@ -1755,6 +1755,10 @@ func (s *walShard) discardSegmentsAbove(orphans []uint64) ([]uint64, error) {
 		slog.Warn("waldb: failed to delete orphaned segment after truncation recovery; truncating to zero length",
 			"dir", s.dir, "segment", segID, "error", err)
 		if tErr := s.truncateOrphanToZero(name); tErr != nil {
+			var emptied *orphanEmptiedError
+			if errors.As(tErr, &emptied) {
+				discarded = append(discarded, segID)
+			}
 			return discarded, &RecoveryError{SegmentID: segID, Err: tErr}
 		}
 		discarded = append(discarded, segID)
@@ -1785,31 +1789,33 @@ func (s *walShard) discardSegmentsAbove(orphans []uint64) ([]uint64, error) {
 // a fresh, higher-numbered segment. The truncated end therefore need not be
 // block-aligned — ReadAll strides the block grid from offset 0 and clamps its
 // final read to the file size.
-func (s *walShard) truncateCorruptSegment(segID uint64, cleanEnd int64) error {
+func (s *walShard) truncateCorruptSegment(segID uint64, cleanEnd int64) (cut bool, err error) {
 	name := filepath.Join(s.dir, segmentFilename(segID))
 	f, err := s.fs.OpenFile(name, os.O_RDWR, 0600)
 	if err != nil {
-		return err
+		return false, err
 	}
 	fi, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return err
+		return false, err
 	}
 	if fi.Size() <= cleanEnd {
-		return f.Close()
+		return false, f.Close()
 	}
 	if tErr := f.Truncate(cleanEnd); tErr != nil {
 		_ = f.Close()
-		return tErr
+		return false, tErr
 	}
+	// From here on the tail is cut in the live file even when the error below
+	// says it is not yet proven durable, so the caller reports it as cut.
 	if sErr := f.Sync(); sErr != nil {
 		_ = f.Close()
-		return sErr
+		return true, sErr
 	}
 	slog.Warn("waldb: truncated corrupt WAL segment to its recovered clean prefix",
 		"dir", s.dir, "segment", segID, "clean_end", cleanEnd, "previous_size", fi.Size())
-	return f.Close()
+	return true, f.Close()
 }
 
 // truncateOrphanToZero empties an orphaned segment file that could not be
@@ -1826,10 +1832,22 @@ func (s *walShard) truncateOrphanToZero(name string) error {
 	}
 	if sErr := f.Sync(); sErr != nil {
 		_ = f.Close()
-		return sErr
+		return &orphanEmptiedError{err: sErr}
 	}
-	return f.Close()
+	if cErr := f.Close(); cErr != nil {
+		return &orphanEmptiedError{err: cErr}
+	}
+	return nil
 }
+
+// orphanEmptiedError is a Sync or Close failure of truncateOrphanToZero after
+// the cut to zero succeeded: the orphan is empty in the live file, though not
+// proven durable, so discardSegmentsAbove still lists it beside the error.
+type orphanEmptiedError struct{ err error }
+
+func (e *orphanEmptiedError) Error() string { return e.err.Error() }
+
+func (e *orphanEmptiedError) Unwrap() error { return e.err }
 
 // replaySegment opens a segment file read-only, reads all records, and
 // replays them to rebuild in-memory state. It returns the clean-prefix end

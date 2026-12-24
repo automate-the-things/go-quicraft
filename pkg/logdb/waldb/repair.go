@@ -100,14 +100,18 @@ type RepairResult struct {
 	// RecordsKept is the number of records the surviving clean prefix holds.
 	RecordsKept int
 
-	// BytesDiscarded is how much of the named segment was cut away.
+	// BytesDiscarded is how much of the named segment was cut away. A Repair
+	// whose Sync or Close of the segment fails after the cut still reports it,
+	// beside the error.
 	BytesDiscarded int64
 
 	// SegmentsDeleted lists the higher-numbered segments removed or emptied in
 	// the same shard. They sit above a truncation point, so they are
 	// unreachable by the prefix-validity rule whatever they contain. A Repair
 	// that fails after it has started deleting still lists the segments
-	// already removed or emptied, beside the error.
+	// already removed or emptied, beside the error. After a *DirSyncError the
+	// listed removals are not proven durable and may not survive a crash; run
+	// the Repair again before the node is started.
 	SegmentsDeleted []uint64
 }
 
@@ -218,8 +222,23 @@ func Repair(dir string, target RepairTarget, opts ...Option) (RepairResult, erro
 	if discarded, err := shard.discardSegmentsAbove(orphans); err != nil {
 		return RepairResult{SegmentsDeleted: discarded}, err
 	}
-	if err := shard.truncateCorruptSegment(target.SegmentID, cleanEnd); err != nil {
-		return RepairResult{SegmentsDeleted: orphans}, &RecoveryError{SegmentID: target.SegmentID, Err: err}
+	// With no segment above, discardSegmentsAbove syncs nothing, but an
+	// earlier Repair may have removed the segments above and failed at the
+	// directory fsync: a re-run then finds none, and its cut must not become
+	// durable before those removals do.
+	if len(orphans) == 0 {
+		if err := syncDirFS(shard.fs, shard.dir); err != nil {
+			return RepairResult{}, err
+		}
+	}
+	// A failed Sync or Close after a successful truncation still reports the
+	// bytes cut, so the record of what this node lost stays complete.
+	if cut, err := shard.truncateCorruptSegment(target.SegmentID, cleanEnd); err != nil {
+		res := RepairResult{SegmentsDeleted: orphans}
+		if cut {
+			res.BytesDiscarded = size - cleanEnd
+		}
+		return res, &RecoveryError{SegmentID: target.SegmentID, Err: err}
 	}
 
 	slog.Warn("waldb: WAL repair complete; this node has lost its most recent "+
