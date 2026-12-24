@@ -197,7 +197,6 @@ func TestVoteHoldDown_UnpromotedReplicaLetsTheShardElect(t *testing.T) {
 	}
 }
 
-
 // TestVoteHoldDown_ObserverWithUnknownTickKeepsHolding: a LeaseRead observer
 // whose tick interval is not yet known has no election span to size its
 // hold-down by, and owes no recorded window, so it keeps refusing votes

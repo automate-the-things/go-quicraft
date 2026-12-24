@@ -226,7 +226,6 @@ func TestQuiesceWake_LeaderKeepsItsQuorumThroughQuiesceEntry(t *testing.T) {
 	}
 }
 
-
 // quiesceLeader ticks n until its leader, replica 1, has quiesced, and
 // returns it.
 func quiesceLeader(t *testing.T, n *quiesceNet) *raft {
