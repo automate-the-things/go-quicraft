@@ -1168,10 +1168,11 @@ listener, never ahead of it, and it never blocks. A `ReadIndex` issued on the
 replica while it reports ready is not refused with `ErrReadIndexNotReady` for
 that term; a later leader change can still make it fail in the ordinary ways.
 It refuses as `ReadIndex` does before reaching Raft: `ErrClosed`, `ErrDraining`,
-`ErrShardNotFound`, `ErrInvalidOperation` on a witness and on a replica whose
-configured witness role disagrees with the membership, `ErrShardNotReady`
+`ErrShardNotFound`, `ErrInvalidOperation` on a witness, `ErrShardNotReady`
 before the shard is in the engine, and `ErrShardFailed` once the failure latch
-has tripped.
+has tripped. It also returns `ErrInvalidOperation` on a replica whose configured
+witness role disagrees with the membership; there `ReadIndex` returns a request
+whose result carries that error.
 `NodeHostInfo` returns a snapshot of all loaded shards; pass
 `NodeHostInfoOption{SkipLogInfo: true}` to skip the per-shard log info, which is
 the expensive part.
@@ -2954,7 +2955,9 @@ event for that moment, so a consumer waits on it instead of retrying:
   also ends with `OnShardFailed` and when the replica is unloaded.
 - A refused delivery (the listener queue is full) is retried on the next tick
   behind its own `OnLeaderUpdated`, never dropped.
-- Witnesses store no log, cannot serve reads, and never receive it.
+- Witnesses store no log, cannot serve reads, and never receive it. Neither
+  does a replica while its configured witness role disagrees with the
+  membership.
 
 `Host.ShardReadReady` answers the same question synchronously.
 
