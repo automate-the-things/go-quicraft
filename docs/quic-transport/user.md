@@ -349,7 +349,7 @@ checking at all. That is a security tradeoff, not a FIPS one; see
 Four requirements. Three make it approved-only; the second is defence in
 depth, and you want it anyway:
 
-1. **`quic-go` v0.60.0 or later.** go-quicraft requires v0.66.0. Below v0.60.0
+1. **`quic-go` v0.60.0 or later.** go-quicraft requires v0.67.0. Below v0.60.0
    the process panics constructing the initial packet-protection AEAD, before
    any handshake.
 2. **`-tags fips`.** Not for the curve list: Go filters X25519 out of the
@@ -490,7 +490,7 @@ bandwidth you allow them. The rate applies to each transfer, so the total is
 the rate times `MaxConcurrentSnapshotReceives`: 1 GB/s by default.
 
 **The process panics inside the QUIC library under `GODEBUG=fips140=only`.**
-Your `quic-go` is older than v0.60.0. go-quicraft requires v0.66.0, so this
+Your `quic-go` is older than v0.60.0. go-quicraft requires v0.67.0, so this
 means a `replace` directive or a downgrade in the embedding module.
 
 **The process panics with `crypto/sha1: use of SHA-1 is not allowed` under

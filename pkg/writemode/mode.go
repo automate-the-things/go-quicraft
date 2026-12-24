@@ -43,7 +43,10 @@ const (
 
 	// WALDurable waits only for local WAL persistence.
 	// Faster (~1-2ms) but risks data loss if leader crashes before replication.
-	// Uses Host.Propose() + RequestState.CommittedC().
+	// Uses Host.Propose() + RequestState.CommittedC(), which is signalled
+	// only when HostConfig.NotifyCommit is set; with it unset CommittedC
+	// never receives. A request that fails never signals CommittedC, so the
+	// caller selects on ResultC as well.
 	WALDurable
 
 	// Batched collects writes and proposes them as a single Raft entry.

@@ -550,7 +550,8 @@ func (n *Node) DrainProposals(buf []proto.Entry) []proto.Entry {
 
 // Deliver sends a WIRE-RECEIVED Raft message to this node's inbox for
 // processing by the step worker. Returns true if the message was accepted,
-// false if the inbox queue is at capacity. Dropped messages are safe because
+// false if the inbox queue is at capacity or the node has failed (markFailed
+// closes the inbox: nothing would ever step the message). Dropped messages are safe because
 // Raft handles retransmission via heartbeat/replicate cycles.
 //
 // The message is stamped OriginRemote. Local and wire messages share one
@@ -838,6 +839,14 @@ func (n *Node) markFailed() bool {
 	// queued proposal's fate final (ProposalTaken) before the failure is
 	// reported and the host fails what is pending.
 	n.proposalQ.Close()
+	// Nothing drains a failed node's inbox or read queue again, so release
+	// what they hold, and close the inbox so a peer's later messages are
+	// refused (Deliver reports false) rather than queued for nobody. A read
+	// key released here is still answered: the host fails every request
+	// pending on the shard when failShard reports.
+	n.inboxQ.Swap(nil)
+	n.inboxQ.Close()
+	n.readIndexQ.Swap(nil)
 	n.abandonInstallVerdicts()
 	return true
 }
@@ -1046,8 +1055,9 @@ func (n *Node) SetCommittedIndex(idx uint64) {
 }
 
 // handleError reports an error for this shard. It invokes the event
-// listener if configured. This does not stop the shard; the circuit
-// breaker in the apply worker handles permanent failure escalation.
+// listener if configured. It does not stop the shard: failing one is the
+// permanent fail latch (markFailed), set once and never reset; there is no
+// circuit breaker that closes again.
 //
 // The listener is NOT run on the calling goroutine once the node is loaded into
 // an engine. handleError is reachable from the step worker (a GetUpdate error,

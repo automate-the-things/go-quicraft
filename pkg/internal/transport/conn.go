@@ -444,11 +444,35 @@ func (t *QUICTransport) dialAndPool(target, want string) (*quic.Conn, func(), er
 			err = &DialError{Target: target, Err: &DialIdentityError{Presented: presented}}
 		}
 	}
+	if err == nil {
+		// From here the connection is visible to CloseMember: it is pending
+		// until the pooling step below takes it out, in the critical section
+		// that pools it, or until an exit of this function does. The
+		// deferred delete covers every exit, a panic included.
+		presented := peerNodeIdentity(conn)
+		t.connMu.Lock()
+		t.pending[conn] = presented
+		t.connMu.Unlock()
+		defer func() {
+			t.connMu.Lock()
+			delete(t.pending, conn)
+			t.connMu.Unlock()
+		}()
+	}
 	if err == nil && t.peerVerifier != nil {
 		// The exchange runs before the connection enters the pool, so no
 		// stream is handed out and no frame is sent on a connection whose
 		// peer has not passed. The dial's own context bounds it.
 		if perr := verifyPeerOutbound(ctx, conn, t.peerVerifier, t.cfg.Wire); perr != nil {
+			if !t.takePending(conn) {
+				// CloseMember took the connection while its exchange ran, and
+				// closed it: the exchange failed because of that close, not
+				// because the peer was refused. The error is a plain dial
+				// error, never a remembered refusal, so the next send dials
+				// at once.
+				err = &DialError{Target: target, Err: errMemberClosed}
+				return nil, t.connectionEvent(target, nil, err), err
+			}
 			if lost := t.peerProofLost(perr); lost != nil {
 				// The connection went away, or this host is stopping:
 				// a failed dial, not a refused peer. The close carries no
@@ -478,6 +502,14 @@ func (t *QUICTransport) dialAndPool(target, want string) (*quic.Conn, func(), er
 	// Stop began — in which case Stop's drain will close it. This prevents a
 	// connection leaking past shutdown when a dial races Stop().
 	t.connMu.Lock()
+	if _, still := t.pending[conn]; !still {
+		// CloseMember took the connection out of pending and closed it
+		// before it could be pooled: it is not pooled, and not closed again.
+		t.connMu.Unlock()
+		err = &DialError{Target: target, Err: errMemberClosed}
+		return nil, t.connectionEvent(target, nil, err), err
+	}
+	delete(t.pending, conn)
 	if t.stopped.Load() {
 		t.connMu.Unlock()
 		_ = conn.CloseWithError(QUICErrShutdown, "transport stopped during dial")
@@ -1075,6 +1107,101 @@ func (t *QUICTransport) CloseTarget(address string) bool {
 
 	slog.Info("closed connection to removed peer", "target", address)
 	return true
+}
+
+// CloseMember closes every live connection between this transport and the
+// member that presents identity, in both directions, and returns how many it
+// closed: pooled outbounds, outbounds draining after a newer peer incarnation
+// was seen, dials whose peer proof exchange is still running, and inbound
+// connections, each matched by the node identity its certificate presented.
+// Each is closed once, with QUICErrMemberClosed and the redacted reason.
+//
+// The member stays a member, and unlike CloseTarget nothing else is
+// forgotten: its send queue, peer incarnation and remembered dial refusals
+// stay, and only the pooled streams of the closed connections are evicted.
+// The call is not deferred by a snapshot in flight (only a transfer on a
+// closed connection is cut) and closes a peer that shares this node's host
+// name, since the identity, not the address, picks the connections.
+//
+// A connection whose handshake completes after the sweep is not closed; its
+// proof exchange has not begun, so the peer-verification hook judges it with
+// its current answer. A caller that means to refuse the member changes what
+// the hook answers first, then calls.
+func (t *QUICTransport) CloseMember(identity string) int {
+	if identity == "" {
+		return 0
+	}
+	type pooledConn struct {
+		target string
+		conn   *quic.Conn
+	}
+	var (
+		pooled []pooledConn
+		others []*quic.Conn
+	)
+	t.connMu.Lock()
+	for target, conn := range t.conns {
+		if t.connPeer[conn] != identity {
+			continue
+		}
+		pooled = append(pooled, pooledConn{target: target, conn: conn})
+		delete(t.connPeer, conn)
+		delete(t.conns, target)
+		delete(t.connEpoch, target)
+	}
+	// Taking a draining entry takes over its close obligation:
+	// closeAfterDrain finds the entry gone and does not close it again.
+	for conn := range t.draining {
+		if peerNodeIdentity(conn) == identity {
+			others = append(others, conn)
+			delete(t.draining, conn)
+		}
+	}
+	// A pending dial whose entry is gone is never pooled: see dialAndPool.
+	for conn, presented := range t.pending {
+		if presented == identity {
+			others = append(others, conn)
+			delete(t.pending, conn)
+		}
+	}
+	t.connMu.Unlock()
+
+	// Inbound connections are published once their handshake completes and
+	// before their proof exchange starts, so one still being verified is
+	// matched here too.
+	t.inboundConns.Range(func(k, _ any) bool {
+		if conn, ok := k.(*quic.Conn); ok && peerNodeIdentity(conn) == identity {
+			others = append(others, conn)
+		}
+		return true
+	})
+
+	for _, p := range pooled {
+		_ = p.conn.CloseWithError(QUICErrMemberClosed, closeReasonRedacted)
+	}
+	for _, conn := range others {
+		_ = conn.CloseWithError(QUICErrMemberClosed, closeReasonRedacted)
+	}
+	for _, p := range pooled {
+		t.evictStreamsOwnedBy(p.target, p.conn)
+	}
+	closed := len(pooled) + len(others)
+	if closed > 0 {
+		supervise.LogContained(func() {
+			slog.Info("closed connections of member", "identity", identity, "connections", closed)
+		})
+	}
+	return closed
+}
+
+// takePending removes conn from the pending set and reports whether it was
+// still there; false means CloseMember took it and closed it.
+func (t *QUICTransport) takePending(conn *quic.Conn) bool {
+	t.connMu.Lock()
+	defer t.connMu.Unlock()
+	_, still := t.pending[conn]
+	delete(t.pending, conn)
+	return still
 }
 
 // forgetPeerIncarnation drops target's incarnation record outright.

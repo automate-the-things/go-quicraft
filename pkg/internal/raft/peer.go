@@ -529,6 +529,16 @@ func (p *Peer) PendingMemberIdentity(replicaID uint64) (string, bool) {
 // to the mutable membership (config changes, snapshot restore).
 func (p *Peer) publishMembership() {
 	snap := p.membership.snapshot()
+	// A membership that lists this replica with a witness role it was not
+	// configured with must not be readable before the refusal is: a host
+	// role check that reads the new membership first would otherwise still
+	// find the latch clear. Only setting is done here; checkSelfRole, run by
+	// syncRaftRemotes after this call, owns clearing it, and it latches the
+	// same value on the raft side.
+	if p.membership.isMember(p.replicaID) &&
+		p.membership.isWitness(p.replicaID) != p.r.isWitness {
+		p.roleMismatch.Store(true)
+	}
 	p.membershipSnap.Store(snap)
 }
 
@@ -822,11 +832,33 @@ func (p *Peer) DrainMessages() []proto.Message {
 // step that produced it changed nothing the reply depends on, so it need
 // not wait out an fsync it has no part in. See proto.IsFreeOrder.
 //
+// A Replicate stays too while termDurable is false: a leader sends no entry of
+// a term that is not yet on stable storage.
+//
 // The caller must hold raftMu (or otherwise ensure exclusive access).
 func (p *Peer) DrainFreeOrderMessages() []proto.Message {
-	msgs := p.r.drainFreeOrderMessages(p.heartbeatRespFreeOrder())
+	msgs := p.r.drainReleasable(p.heartbeatRespFreeOrder(), p.termDurable())
 	p.markStep()
 	return msgs
+}
+
+// termDurable reports whether the current term and vote equal the hard state
+// last confirmed on stable storage. Every leader but a sole voter has saved
+// them before its RequestVote left; a sole voter wins inside the step that
+// raised its term, so its first Replicate messages exist before that save.
+func (p *Peer) termDurable() bool {
+	return p.r.term == p.durableState.Term && p.r.vote == p.durableState.Vote
+}
+
+// FreeOrder reports whether m, a message of an Update this peer has just
+// handed out, may leave before that Update's SaveState: proto.IsFreeOrder,
+// except that a Replicate is ordered while termDurable is false. Once the term
+// is durable a Replicate is free-order again, so pipelining is unchanged.
+//
+// The caller must hold raftMu (or otherwise ensure exclusive access), and
+// must decide before the Update is committed.
+func (p *Peer) FreeOrder(m *proto.Message) bool {
+	return releasable(m, p.termDurable())
 }
 
 // heartbeatRespFreeOrder reports whether a HeartbeatResp may leave before the WAL write: hard state equals durableState, the log is unmoved, nothing is unpersisted.
@@ -1998,10 +2030,16 @@ func (p *Peer) GetPiggybackUpdate(lastApplied uint64) (proto.Update, error) {
 	// (proto.IsFreeOrder) rather than inventing a second rule; the
 	// step worker applies exactly the same predicate for the same reason while
 	// commitPending is set.
+	//
+	// A Replicate of a term that is not yet durable is withheld on the same
+	// terms whether or not entries are unsaved: the engine sends free-order
+	// messages before this Update's SaveState.
 	if len(p.r.msgs) > 0 {
 		msgs := p.r.drainMessages()
-		if len(p.r.log.entriesToSave()) > 0 {
-			msgs = p.r.withholdOrderedMessages(msgs)
+		holdOrdered := len(p.r.log.entriesToSave()) > 0
+		holdReplicate := !p.termDurable()
+		if holdOrdered || holdReplicate {
+			msgs = p.r.withholdOrderedMessages(msgs, holdOrdered, holdReplicate)
 		}
 		if len(msgs) > 0 {
 			update.Messages = msgs
