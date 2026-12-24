@@ -521,8 +521,9 @@ ci-fault-linearizability:
 # The long fault run of a release candidate (docs/plans/1466.md slice 5): the
 # consensus nightly's suites in rounds for EVIDENCE_SECONDS, from
 # EVIDENCE_SEED (default: the clock, printed in the result). It writes
-# $(EVIDENCE_OUT)/job-$(EVIDENCE_JOB).json. candidate-evidence.yml runs it as
-# 12 jobs of 5 hours on the candidate's tag.
+# $(EVIDENCE_OUT)/job-$(EVIDENCE_JOB).json. A candidate needs 12 jobs of
+# 5 hours on its tag, each with its own EVIDENCE_JOB and EVIDENCE_SEED;
+# scripts/candidate-evidence.py record joins them.
 EVIDENCE_SECONDS ?= 18000
 EVIDENCE_JOB ?= 1
 EVIDENCE_SEED ?= $(shell date +%s)000001
@@ -2609,7 +2610,7 @@ release-upgrade-gate = @if test -n "$$REL_REMOTE" && git remote get-url "$$REL_R
 
 # release-evidence-gate runs scripts/check-rc-evidence.sh in release, after
 # release-wire-gate and before release-body: a stable version needs a passing
-# candidate run (candidate-evidence.yml) recorded for its newest candidate's
+# candidate run (make candidate-evidence) recorded for its newest candidate's
 # commit, and no change since but VERSION, the changelog and docs/. The
 # candidate is chosen among the release remote's tags as release-wire-gate
 # fetched them into refs/release-baseline/, never a local-only tag. An empty

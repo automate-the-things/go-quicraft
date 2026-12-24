@@ -418,16 +418,20 @@ invariant within 4000 steps:
 the linearizability suite under live faults (`make ci-fault-linearizability`),
 fresh simulated cluster seeds, `make ci-netfault` and mutation fuzzing. The
 first round always runs whole. `EVIDENCE_SEED` is the base of every seed and
-`EVIDENCE_JOB` numbers the job, so parallel jobs need different values of both.
+`EVIDENCE_JOB` numbers the job, so parallel jobs need different values of both,
+with the bases at least a million apart.
 The logs and `job-<n>.json` go to `EVIDENCE_OUT`.
 
 A run is evidence for one commit, so it refuses a tree with uncommitted
 changes. It counts passes: a skipped suite, a fault case without a Porcupine
-verdict, or zero operations fails the job.
+verdict, or zero operations fails the job, and so does a suite that hangs. One
+fault case may skip a round that could not test its property, but it must pass
+in another round of the job.
 
 `scripts/candidate-evidence.py record` joins the job files into
 `docs/testing/rc-evidence/<tag>.md`. It writes a failing record when a job is
-missing, failed, ran another commit or shares a base seed.
+missing, doubled, unreadable, failed, ran another commit or shares a seed with
+another job, and when the jobs add up to less than 60 machine-hours.
 
 `make release` runs `scripts/check-rc-evidence.sh`. A stable version is refused
 unless the newest `-rc.N` tag of that version has a passing record of at least

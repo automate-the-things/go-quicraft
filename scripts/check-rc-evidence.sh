@@ -11,7 +11,8 @@
 # advertises (refs/release-baseline); the default namespace is refs/tags.
 #
 # Everything is read from HEAD, never from the working tree. The record,
-# docs/testing/rc-evidence/<tag>.md, is what candidate-evidence.yml wrote:
+# docs/testing/rc-evidence/<tag>.md, is what `make candidate-evidence` measured and
+# `scripts/candidate-evidence.py record` wrote:
 #   - it names the tag, and the commit the tag points at;
 #   - its result is "pass", and so is every job's;
 #   - its jobs add up to at least 60 machine-hours, no two share a base seed,
@@ -45,7 +46,7 @@ git merge-base --is-ancestor "$commit" HEAD || refuse "$tag ($commit) is not an 
 
 path="docs/testing/rc-evidence/$tag.md"
 record=$(git cat-file blob "HEAD:$path" 2>/dev/null) ||
-	refuse "the newest candidate $tag has no committed record $path: run candidate-evidence.yml on the tag"
+	refuse "the newest candidate $tag has no committed record $path: run make candidate-evidence on the tag, join its jobs with scripts/candidate-evidence.py record, and commit the result"
 
 problem=$(awk -v tag="$tag" -v commit="$commit" -v min="$MIN_SECONDS" '
 	function bad(m) { if (msg == "") msg = m }

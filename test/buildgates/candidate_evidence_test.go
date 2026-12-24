@@ -19,15 +19,27 @@ const (
 	evidenceMaintainer = "release@example.invalid"
 )
 
+// newEvidenceFixture is a release fixture that signs as evidenceMaintainer and
+// runs the real evidence gate. It also returns the public half of the key.
+func newEvidenceFixture(t *testing.T, withRemote bool) (f *releaseFixture, pub string) {
+	t.Helper()
+	key, pub := newSigningKey(t)
+	f = newReleaseFixture(t, withRemote)
+	f.signWith(evidenceMaintainer, key, true, true)
+	writeFile(t, filepath.Join(f.dir, evidenceGateScript), readFile(t, filepath.Join(repoRoot, evidenceGateScript)), 0o755)
+	f.git("commit", "-qam", "the real evidence gate")
+	return f, pub
+}
+
 // evidenceRecord writes the record of a passing run of tag at commit, as
-// candidate-evidence.py record writes it: 12 jobs of seconds each.
-func evidenceRecord(t *testing.T, tag, commit string, seconds int) string {
+// candidate-evidence.py record writes it: 12 jobs of 5 hours each.
+func evidenceRecord(t *testing.T, tag, commit string) string {
 	t.Helper()
 	dir := t.TempDir()
 	for job := 1; job <= 12; job++ {
 		raw, err := json.Marshal(map[string]any{
 			"job": job, "commit": commit, "base_seed": 2_000_000_000_000_000_001 + job*1_000_000,
-			"seconds": seconds, "result": "pass", "failures": []any{}, "fault_rounds": 9,
+			"seconds": 18000, "result": "pass", "failures": []any{}, "fault_rounds": 9,
 			"operations": 1000, "sim_seeds": 500, "netfault_rounds": 9, "fuzz_rounds": 8,
 		})
 		if err != nil {
@@ -95,14 +107,16 @@ func TestReleaseNeedsCandidateEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		version string
-		seconds int
 		record  func(string) string
 		after   func(f *releaseFixture)
 		refusal string // empty: the gate passes
 	}{
 		{name: "passing record"},
 		{name: "changelog, VERSION and docs may follow", after: func(f *releaseFixture) {
-			for _, name := range []string{"VERSION", "CHANGELOG.md", "docs/x.md"} {
+			for _, name := range []string{"VERSION", "CHANGELOG.md", "changelog.d/x.md", "docs/x.md"} {
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(f.dir, name)), 0o755); err != nil {
+					t.Fatal(err)
+				}
 				source(f, name)
 			}
 		}},
@@ -125,23 +139,24 @@ func TestReleaseNeedsCandidateEvidence(t *testing.T) {
 		{name: "another tag's record", record: edit("- Tag: "+tag, "- Tag: v1.0.0-rc.2"), refusal: "the record of another tag"},
 		{name: "another commit's record", record: edit("- Commit: ", "- Commit: 0"), refusal: "its commit is not the commit"},
 		{name: "no result line", record: edit("- Result: pass\n", ""), refusal: "exactly one Tag"},
-		{name: "too short", seconds: 17999, refusal: "machine-hours, not 60"},
+		{name: "too short", record: edit("| 18000 |", "| 17999 |"), refusal: "machine-hours, not 60"},
 		{name: "a job checked nothing", record: edit("| 18000 | 1000 |", "| 18000 | 0 |"), refusal: "no operations checked"},
 		{name: "a job names no seeds", record: edit("| 2000000000001000001..2000000000001000009 |", "| none |"), refusal: "does not name its seeds"},
 		{name: "a job repeated", record: edit("| 2 | pass | 18000 | 1000 | 2000000000002000001..", "| 2 | pass | 18000 | 1000 | 2000000000001000001.."), refusal: "repeats the seeds"},
 		{name: "a job without fuzzing", record: edit("| 9 | 8 |", "| 9 | 0 |"), refusal: "did not run every suite"},
+		{name: "two result lines", record: edit("- Result: pass\n", "- Result: pass\n- Result: pass\n"), refusal: "exactly one Tag"},
+		{name: "a malformed job row", record: edit("| 7 | pass |", "| 7 | pass "), refusal: "job 7 has a malformed row"},
+		{name: "no job rows", record: func(s string) string { return strings.Split(s, "\n| 1 |")[0] + "\n" }, refusal: "it lists no job"},
+		{name: "candidate on another branch", after: func(f *releaseFixture) {
+			f.git("checkout", "-q", "--orphan", "other")
+			f.git("commit", "-qm", "the same files, without the candidate")
+		}, refusal: "is not an ancestor of HEAD"},
 		{name: "empty record", record: func(string) string { return "" }, refusal: "exactly one Tag"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			key, _ := newSigningKey(t)
-			f := newReleaseFixture(t, false)
-			f.signWith(evidenceMaintainer, key, true, true)
+			f, _ := newEvidenceFixture(t, false)
 			commit := tagCandidate(f, tag)
-			seconds := tc.seconds
-			if seconds == 0 {
-				seconds = 18000
-			}
-			body := evidenceRecord(t, tag, commit, seconds)
+			body := evidenceRecord(t, tag, commit)
 			if tc.record != nil {
 				body = tc.record(body)
 			}
@@ -185,9 +200,7 @@ func TestReleaseRunsTheEvidenceGate(t *testing.T) {
 		{"a local-only candidate is not the newest", "v0.9.5-rc.2", "the newest candidate v0.9.5-rc.1 has no committed record"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			key, pub := newSigningKey(t)
-			f := newReleaseFixture(t, true)
-			f.signWith(evidenceMaintainer, key, true, true)
+			f, pub := newEvidenceFixture(t, true)
 			signers := writeSigners(t, evidenceMaintainer+" "+pub)
 			appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), "\n## [0.9.5] - 2026-01-02\n\n- fixture stable\n")
 			f.git("commit", "-qam", "changelog")
@@ -215,6 +228,41 @@ func TestReleaseRunsTheEvidenceGate(t *testing.T) {
 	}
 }
 
+// TestReleaseEvidenceGateAsksStableVersionsOnly pins that a stable version with
+// a passing record is published, and that a pre-release version needs none:
+// the gate refuses every version that is not stable, so running it for a
+// pre-release would stop these two.
+func TestReleaseEvidenceGateAsksStableVersionsOnly(t *testing.T) {
+	const stable, candidate = "v0.9.5", "v0.9.5-rc.1"
+	for _, tc := range []struct{ target, version string }{
+		{"release", stable},
+		{"release-candidate", candidate},
+		{"release-alpha", "v0.9.5-alpha"},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			f, pub := newEvidenceFixture(t, true)
+			signers := writeSigners(t, evidenceMaintainer+" "+pub)
+			appendFile(t, filepath.Join(f.dir, "CHANGELOG.md"), "\n## ["+strings.TrimPrefix(tc.version, "v")+"] - 2026-01-02\n\n- fixture\n")
+			f.git("commit", "-qam", "changelog")
+			f.pushWireBaseline("v0.9.4")
+			if tc.target == "release" {
+				commit := tagCandidate(f, candidate)
+				f.git("push", "-q", fixtureRemote, "refs/tags/"+candidate)
+				commitEvidence(t, f, candidate, evidenceRecord(t, candidate, commit))
+			}
+			f.pushMain()
+
+			out, err := f.make(tc.target, "VERSION="+tc.version, "RELEASE_REMOTE="+fixtureRemote, "RELEASE_ALLOWED_SIGNERS="+signers)
+			if err != nil {
+				t.Fatalf("%s refused %s: %v\n%s", tc.target, tc.version, err, out)
+			}
+			if !strings.Contains(f.remoteRefs(), "refs/tags/"+tc.version) {
+				t.Errorf("the remote has no tag %s:\n%s", tc.version, out)
+			}
+		})
+	}
+}
+
 // evidenceJob is what candidate-evidence.py run writes for one job.
 type evidenceJob struct {
 	Job           int    `json:"job"`
@@ -232,11 +280,41 @@ type evidenceJob struct {
 	} `json:"failures"`
 }
 
+// evidenceStubs is what the stand-ins for make and go do in one job.
+type evidenceStubs struct {
+	fault    string // printed by make ci-fault-linearizability
+	fixed    string // printed by the simulation binary for its fixed seeds
+	sim      string // printed by the simulation binary for a replayed seed
+	netfault string // printed by make ci-netfault, if GOFLAGS asks for -v
+	fuzz     string // printed by make fuzz-session
+	failing  string // the make target that exits 2 after its output
+	hanging  string // the make target that never ends
+	leave    string // a file the simulation leaves in its package directory
+}
+
+const (
+	stubSeed  = "    x_test.go:1: netfault seed 41 (replay with QUICRAFT_FAULT_SEED=41)\n"
+	stubOk    = "    y_test.go:1: porcupine result: Ok (checked 200 events in 1ms)\n"
+	stubFixed = "--- PASS: TestClusterSim_RandomSchedules (0.00s)\n--- PASS: TestClusterSim_KnownSeeds (0.00s)\n--- SKIP: TestClusterSim_Replay (0.00s)\n"
+	stubFuzz  = "==> ./pkg/x FuzzA\nfuzz: elapsed: 1s, execs: 10 (10/sec), new interesting: 0 (total: 1)\n"
+)
+
+// passingStubs is a job in which every suite passes: two fault cases of 200
+// events, and one test in each live-fault package.
+func passingStubs() evidenceStubs {
+	var netfault strings.Builder
+	for _, pkg := range evidenceNetfaultPackages {
+		fmt.Fprintf(&netfault, "--- PASS: TestX (0.00s)\nPASS\nok  \texample.invalid/%s\t1.0s\n", pkg)
+	}
+	return evidenceStubs{
+		fault: stubSeed + stubOk + stubSeed + stubOk, fixed: stubFixed, sim: "--- PASS: TestClusterSim_Replay (0.00s)\n",
+		netfault: netfault.String(), fuzz: stubFuzz,
+	}
+}
+
 // runEvidence runs one job for a second over a committed fixture tree, with
-// make and go replaced by stubs: make prints fault for the linearizability
-// suite and fails the target named by failing, and the simulation binary
-// prints sim for a replayed seed.
-func runEvidence(t *testing.T, fault, sim, failing string) (evidenceJob, error) {
+// make and go replaced by stubs.
+func runEvidence(t *testing.T, stubs evidenceStubs) (evidenceJob, error) {
 	t.Helper()
 	key, _ := newSigningKey(t)
 	f := newReleaseFixture(t, false)
@@ -245,12 +323,27 @@ func runEvidence(t *testing.T, fault, sim, failing string) (evidenceJob, error) 
 		t.Fatal(err)
 	}
 	bin, out := t.TempDir(), t.TempDir()
-	writeFile(t, filepath.Join(bin, "fault.txt"), fault, 0o644)
-	writeFile(t, filepath.Join(bin, "make"), "#!/bin/sh\n"+
-		"[ \"$1\" != '"+failing+"' ] || { echo stub failure; exit 2; }\n"+
-		"[ \"$1\" != ci-fault-linearizability ] || { [ \"$QUICRAFT_FAULT_SEED\" = 41 ] || sleep 1; cat '"+bin+"/fault.txt'; }\n", 0o755)
-	writeFile(t, filepath.Join(bin, "sim"), "#!/bin/sh\n"+
-		"case \"$*\" in *-sim.seed=*) echo '"+sim+"' ;; esac\n", 0o755)
+	for name, text := range map[string]string{
+		"fault": stubs.fault, "fixed": stubs.fixed, "replay": stubs.sim,
+		"netfault": stubs.netfault, "fuzz": stubFuzz, "fuzz-session": stubs.fuzz,
+	} {
+		writeFile(t, filepath.Join(bin, name+".txt"), text, 0o644)
+	}
+	leave := ":"
+	if stubs.leave != "" {
+		leave = "touch '" + stubs.leave + "'"
+	}
+	writeFile(t, filepath.Join(bin, "make"), "#!/bin/sh\ncd '"+bin+"' || exit 1\n"+
+		"[ \"$1\" != '"+stubs.hanging+"' ] || sleep 600\n"+
+		"case \"$1\" in\n"+
+		"ci-fault-linearizability) [ \"$QUICRAFT_FAULT_SEED\" = 41 ] || sleep 1; cat fault.txt ;;\n"+
+		"ci-netfault) case \" $GOFLAGS \" in *' -v '*) cat netfault.txt ;; esac ;;\n"+
+		"fuzz-session) cat fuzz-session.txt ;;\n"+
+		"*) cat fuzz.txt ;;\n"+
+		"esac\n"+
+		"[ \"$1\" != '"+stubs.failing+"' ] || { echo stub failure; exit 2; }\n", 0o755)
+	writeFile(t, filepath.Join(bin, "sim"), "#!/bin/sh\n"+leave+"\n"+
+		"case \"$*\" in *-sim.seed=*) cat '"+bin+"/replay.txt' ;; *) cat '"+bin+"/fixed.txt' ;; esac\n", 0o755)
 	// go test -c -o <binary> <package>
 	writeFile(t, filepath.Join(bin, "go"), "#!/bin/sh\ncp '"+bin+"/sim' \"$4\"\n", 0o755)
 
@@ -259,8 +352,11 @@ func runEvidence(t *testing.T, fault, sim, failing string) (evidenceJob, error) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), "python3", script, "run",
-		"--seconds", "1", "--sim-seconds", "0", "--base-seed", "41", "--job", "3", "--out", out)
+	args := []string{script, "run", "--seconds", "1", "--sim-seconds", "0", "--base-seed", "41", "--job", "3", "--out", out}
+	if stubs.hanging != "" {
+		args = append(args, "--suite-timeout", "3")
+	}
+	cmd := exec.CommandContext(t.Context(), "python3", args...)
 	cmd.Dir = f.dir
 	cmd.Env = append(isolatedEnv(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	log, err := cmd.CombinedOutput()
@@ -279,16 +375,11 @@ func runEvidence(t *testing.T, fault, sim, failing string) (evidenceJob, error) 
 }
 
 // TestCandidateEvidenceRun pins what makes a job pass and what fails it: a
-// verdict other than Ok, a case with no verdict, a simulation that checked
-// nothing and a failing suite each fail the job, with the command to replay.
+// verdict other than Ok, a case with no verdict, a suite that skipped, checked
+// nothing, failed or hung each fail the job, with the command to replay.
 func TestCandidateEvidenceRun(t *testing.T) {
-	const (
-		seed = "    x_test.go:1: netfault seed 41 (replay with QUICRAFT_FAULT_SEED=41)\n"
-		ok   = "    y_test.go:1: porcupine result: Ok (checked 200 events in 1ms)\n"
-		pass = "--- PASS: TestClusterSim_Replay (0.00s)"
-	)
 	t.Run("passes", func(t *testing.T) {
-		job, err := runEvidence(t, seed+ok+seed+ok, pass, "")
+		job, err := runEvidence(t, passingStubs())
 		if err != nil || job.Result != "pass" || job.Job != 3 {
 			t.Fatalf("clean job: err %v, %+v", err, job)
 		}
@@ -300,17 +391,38 @@ func TestCandidateEvidenceRun(t *testing.T) {
 			t.Errorf("a suite did not run: %+v", job)
 		}
 	})
-	for _, tc := range []struct{ name, fault, sim, failing, suite, replay string }{
-		{"unknown verdict", seed + strings.Replace(ok, "Ok", "Unknown", 1), pass, "", "linearizability", "QUICRAFT_FAULT_SEED=41 "},
-		{"case without a verdict", seed + ok + seed, pass, "", "linearizability", "QUICRAFT_FAULT_SEED=41 "},
-		{"no case ran", "ok\n", pass, "", "linearizability", "QUICRAFT_FAULT_SEED=41 "},
-		{"fault suite fails", seed + ok, pass, "ci-fault-linearizability", "linearizability", "QUICRAFT_FAULT_SEED=41 "},
-		{"simulation skipped", seed + ok, "--- SKIP: TestClusterSim_Replay (0.00s)", "", "simulated cluster", "-sim.seed=41"},
-		{"live-fault suite fails", seed + ok, pass, "ci-netfault", "live-fault", "make ci-netfault"},
-		{"fuzz target fails", seed + ok, pass, "fuzz-session", "fuzz-session", "make fuzz-session"},
+	const lin, seed41 = "linearizability", "QUICRAFT_FAULT_SEED=41 "
+	for _, tc := range []struct {
+		name          string
+		mutate        func(*evidenceStubs)
+		suite, replay string
+	}{
+		{"unknown verdict", func(s *evidenceStubs) { s.fault = stubSeed + strings.Replace(stubOk, "Ok", "Unknown", 1) }, lin, seed41},
+		{"case without a verdict", func(s *evidenceStubs) { s.fault += stubSeed }, lin, seed41},
+		{"no case ran", func(s *evidenceStubs) { s.fault = "ok\n" }, lin, seed41},
+		{"no operations", func(s *evidenceStubs) { s.fault = stubSeed + strings.Replace(stubOk, "200", "0", 1) }, "no operations", ""},
+		{"fault suite fails", func(s *evidenceStubs) { s.failing = "ci-fault-linearizability" }, lin, seed41},
+		{"fault suite hangs", func(s *evidenceStubs) { s.hanging = "ci-fault-linearizability" }, "(exit 124", seed41},
+		{"fault case always skipped", func(s *evidenceStubs) { s.fault += "--- SKIP: TestFaults_Partitions (9.00s)\n" }, "TestFaults_Partitions was skipped", ""},
+		{"fixed seeds skipped", func(s *evidenceStubs) { s.fixed = "testing: warning: no tests to run\nPASS\n" }, "fixed seeds", "^TestClusterSim_"},
+		{"a fixed simulation test skipped", func(s *evidenceStubs) { s.fixed += "--- SKIP: TestClusterSim_X (0.00s)\n" }, "fixed seeds", "^TestClusterSim_"},
+		{"simulation skipped", func(s *evidenceStubs) { s.sim = "--- SKIP: TestClusterSim_Replay (0.00s)\n" }, "simulated cluster", "-sim.seed=41"},
+		{"live-fault suite fails", func(s *evidenceStubs) { s.failing = "ci-netfault" }, "live-fault", "make ci-netfault"},
+		{"a live-fault package skipped", func(s *evidenceStubs) { s.netfault = strings.Replace(s.netfault, "--- PASS", "--- SKIP", 1) }, "no test passed in " + evidenceNetfaultPackages[0], "make ci-netfault"},
+		{"fuzz target fails", func(s *evidenceStubs) { s.failing = "fuzz-session" }, "fuzz-session (exit 2)", "make fuzz-session"},
+		{"fuzz target fuzzes nothing", func(s *evidenceStubs) { s.fuzz += "==> ./pkg/x FuzzB\nok\n" }, "fuzz-session fuzzed nothing", "make fuzz-session"},
+		{"fuzz always ends on its deadline", func(s *evidenceStubs) {
+			s.fuzz, s.failing = stubFuzz+"--- FAIL: FuzzA (1.00s)\n    context deadline exceeded\n", "fuzz-session"
+		}, "no fuzz rounds", ""},
+		{"fuzz seed fails on a deadline of its own", func(s *evidenceStubs) {
+			s.fuzz, s.failing = "failure while testing seed corpus entry: FuzzA/seed#0\n    context deadline exceeded\n", "fuzz-session"
+		}, "fuzz-session (exit 2)", "make fuzz-session"},
+		{"a source file appears during the run", func(s *evidenceStubs) { s.leave = "new_test.go" }, "checkout changed", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			job, err := runEvidence(t, tc.fault, tc.sim, tc.failing)
+			stubs := passingStubs()
+			tc.mutate(&stubs)
+			job, err := runEvidence(t, stubs)
 			if err == nil || job.Result != "fail" {
 				t.Fatalf("err %v, result %q, want a failed job", err, job.Result)
 			}
@@ -321,8 +433,45 @@ func TestCandidateEvidenceRun(t *testing.T) {
 	}
 }
 
+// evidenceNetfaultPackages are the packages a job requires a passing test of.
+var evidenceNetfaultPackages = []string{"test/integration/e2e", "test/integration/host", "pkg/internal/transport", "test/integration/linearizability"}
+
+// TestCandidateEvidenceSuitesExist pins that every make target, package and
+// test the job names is still there under that name: a renamed one would fail
+// each job only after hours.
+func TestCandidateEvidenceSuitesExist(t *testing.T) {
+	script := readFile(t, filepath.Join(repoRoot, evidenceRunScript))
+	makefile := readFile(t, filepath.Join(repoRoot, "Makefile"))
+	sim := readFile(t, filepath.Join(repoRoot, "pkg/internal/raft/cluster_sim_test.go"))
+	requireIn := func(where, text, want string) {
+		t.Helper()
+		if !strings.Contains(text, want) {
+			t.Errorf("%s does not contain %q", where, want)
+		}
+	}
+	for _, target := range []string{"ci-fault-linearizability", "ci-netfault", "fuzz-raft", "fuzz-session", "fuzz-engine"} {
+		requireIn(evidenceRunScript, script, `"`+target+`"`)
+		requireIn("Makefile", makefile, "\n"+target+":\n")
+	}
+	for _, name := range []string{"TestClusterSim_RandomSchedules", "TestClusterSim_KnownSeeds", "TestClusterSim_Replay"} {
+		requireIn(evidenceRunScript, script, `"`+name+`"`)
+		requireIn("cluster_sim_test.go", sim, "\nfunc "+name+"(")
+	}
+	requireIn("cluster_sim_test.go", sim, `"sim.seed"`)
+	for _, pkg := range evidenceNetfaultPackages {
+		requireIn(evidenceRunScript, script, `"`+pkg+`"`)
+		if files, err := filepath.Glob(filepath.Join(repoRoot, pkg, "*_test.go")); err != nil || len(files) == 0 {
+			t.Errorf("%s has no tests (%v)", pkg, err)
+		}
+	}
+	// The lines the job counts, as the suites print them.
+	requireIn("the fault cases", readFile(t, filepath.Join(repoRoot, "test/integration/linearizability/fault_netfault_test.go")), `"netfault seed %d (replay with %s=%d)`)
+	requireIn("the checker", readFile(t, filepath.Join(repoRoot, "test/integration/linearizability/linearizability_test.go")), `"porcupine result: %s (checked %d events in %v)"`)
+}
+
 // TestCandidateEvidenceRecordFails pins that the record of a run with a
-// missing job, a failed job, repeated seeds or another commit says fail.
+// missing, doubled, unreadable or failed job, repeated seeds, another commit,
+// too few hours or a suite that never ran says fail.
 func TestCandidateEvidenceRecordFails(t *testing.T) {
 	const commit = "0123456789012345678901234567890123456789"
 	for _, tc := range []struct {
@@ -338,6 +487,36 @@ func TestCandidateEvidenceRecordFails(t *testing.T) {
 			return true
 		}, "job 5: sim (`again 41`)"},
 		{"same seeds", func(_ int, m map[string]any) bool { m["base_seed"] = 1; return true }, "two jobs ran the same seeds"},
+		{"overlapping seeds", func(job int, m map[string]any) bool {
+			if job == 5 {
+				m["sim_seeds"] = 1_000_001
+			}
+			return true
+		}, "two jobs ran the same seeds"},
+		{"doubled job", func(job int, m map[string]any) bool {
+			if job == 5 {
+				m["job"] = 4
+			}
+			return true
+		}, "[1, 2, 3, 4, 4, 6, "},
+		{"too few hours", func(job int, m map[string]any) bool {
+			if job == 5 {
+				m["seconds"] = 17999
+			}
+			return true
+		}, "machine-hours, fewer than 60"},
+		{"no operations", func(job int, m map[string]any) bool {
+			if job == 5 {
+				m["operations"] = 0
+			}
+			return true
+		}, "job 5: no operations"},
+		{"unreadable job", func(job int, m map[string]any) bool {
+			if job == 5 {
+				delete(m, "seconds")
+			}
+			return true
+		}, "job-5.json is not a job's result: no valid seconds"},
 		{"another commit", func(job int, m map[string]any) bool {
 			if job == 5 {
 				m["commit"] = "beef"

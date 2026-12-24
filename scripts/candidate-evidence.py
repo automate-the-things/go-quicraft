@@ -30,14 +30,33 @@ import subprocess
 import sys
 import time
 
-# Seeds of two jobs never meet: each job owns this many from its base.
+# Bases this far apart never share a seed: a job uses no more from its base.
 SEED_SPAN = 1_000_000
 
 # Each fault case logs its seed when it starts and its verdict when it ends.
 CASE = re.compile(r"netfault seed \d+ \(replay with")
 VERDICT = re.compile(r"porcupine result: (\S+) \(checked (\d+) events")
 
+# The result lines of go test -v: one per test, then one per package.
+TEST = re.compile(r"^--- (PASS|SKIP): (\S+)", re.M)
+PACKAGE = re.compile(r"^ok\s+(\S+)\s", re.M)
+
+# The packages make ci-netfault runs; each must pass at least one test.
+NETFAULT_PACKAGES = ("test/integration/e2e", "test/integration/host",
+                     "pkg/internal/transport", "test/integration/linearizability")
+
+# The tests of the fixed simulation seeds. Only the replay entry point skips.
+FIXED_SEED_TESTS = {"TestClusterSim_RandomSchedules", "TestClusterSim_KnownSeeds"}
+REPLAY_TEST = "TestClusterSim_Replay"
+
 FUZZ_TARGETS = ("fuzz-raft", "fuzz-session", "fuzz-engine")
+# What Go prints when a fuzz target ends on its own deadline, not on a finding.
+FUZZ_DEADLINE = re.compile(r"^\s+context deadline exceeded$", re.M)
+FUZZ_FINDING = re.compile(r"Failing input written to|seed corpus entry")
+
+# What the jobs must add up to; scripts/check-rc-evidence.sh asks the same.
+MIN_SECONDS = 60 * 3600
+
 COUNTS = ("fault_rounds", "operations", "sim_seeds", "netfault_rounds", "fuzz_rounds")
 
 
@@ -69,11 +88,32 @@ def git(*args):
     return subprocess.run(("git",) + args, check=True, capture_output=True, text=True).stdout.strip()
 
 
+def changes():
+    """What the checkout holds beyond its commit: changed files and new sources."""
+    return git("status", "--porcelain", "--untracked-files=no") + \
+        git("ls-files", "--others", "--exclude-standard", "--", "*.go", "go.mod", "go.sum")
+
+
+def tests(text, result):
+    return {name for verdict, name in TEST.findall(text) if verdict == result}
+
+
+def packages_that_ran(text):
+    """The packages of a go test -v log that passed at least one test."""
+    ran, start = set(), 0
+    for end in PACKAGE.finditer(text):
+        if tests(text[start:end.start()], "PASS"):
+            ran.add(end.group(1))
+        start = end.end()
+    return ran
+
+
 class Job:
     def __init__(self, args):
         self.args = args
         self.start = time.monotonic()
         self.failures = []
+        self.passed, self.skipped = set(), set()
         self.counts = dict.fromkeys(COUNTS, 0)
         self.sim_binary = os.path.join(args.out, "raft.test")
 
@@ -95,11 +135,13 @@ class Job:
         seed = self.args.base_seed + rnd
         replay = f"QUICRAFT_FAULT_SEED={seed} make ci-fault-linearizability"
         log = self.log(f"fault-{seed}")
-        rc = execute(["make", "ci-fault-linearizability"], log, 2400,
+        rc = execute(["make", "ci-fault-linearizability"], log, self.args.suite_timeout,
                      env={"QUICRAFT_FAULT_SEED": str(seed)})
         text = read(log)
         verdicts = VERDICT.findall(text)
         cases = len(CASE.findall(text))
+        self.passed |= tests(text, "PASS")
+        self.skipped |= tests(text, "SKIP")
         self.counts["fault_rounds"] += 1
         # An operation is two events, its call and its return.
         self.counts["operations"] += sum(int(n) for _, n in verdicts) // 2
@@ -117,8 +159,9 @@ class Job:
             if rc != 0:
                 self.fail("build of the simulated cluster", log, "go test -c ./pkg/internal/raft/")
                 return
-            rc = self.simulation(log, 960, "-test.timeout=900s", "-test.run=^TestClusterSim_")
-            if rc != 0:
+            rc = self.simulation(log, 960, "-test.v", "-test.timeout=900s", "-test.run=^TestClusterSim_")
+            text = read(log)
+            if rc != 0 or not FIXED_SEED_TESTS <= tests(text, "PASS") or tests(text, "SKIP") - {REPLAY_TEST}:
                 self.fail(f"simulated cluster, fixed seeds (exit {rc})", log,
                           "go test ./pkg/internal/raft/ -run '^TestClusterSim_'")
         stop = time.monotonic() + self.args.sim_seconds
@@ -129,7 +172,7 @@ class Job:
                                  "-test.run=^TestClusterSim_Replay$", f"-sim.seed={seed}")
             self.counts["sim_seeds"] += 1
             # A skipped or missing test exits 0 and checks nothing.
-            if rc != 0 or "--- PASS: TestClusterSim_Replay" not in read(log):
+            if rc != 0 or REPLAY_TEST not in tests(read(log), "PASS"):
                 self.fail(f"simulated cluster (exit {rc})", log,
                           f"go test ./pkg/internal/raft/ -run '^TestClusterSim_Replay$' -sim.seed={seed}")
             if time.monotonic() >= stop or self.spent():
@@ -142,25 +185,37 @@ class Job:
     def netfault(self, _):
         log = self.log("netfault")
         self.counts["netfault_rounds"] += 1
-        rc = execute(["make", "ci-netfault"], log, 2400)
+        # Verbose, or go test says "ok" for a package that skipped every test.
+        flags = f"{os.environ.get('GOFLAGS', '')} -v".strip()
+        rc = execute(["make", "ci-netfault"], log, self.args.suite_timeout, env={"GOFLAGS": flags})
+        ran = packages_that_ran(read(log))
+        missing = [p for p in NETFAULT_PACKAGES if not any(name.endswith("/" + p) for name in ran)]
         if rc != 0:
             self.fail(f"live-fault suites (exit {rc})", log, "make ci-netfault")
+        elif missing:
+            self.fail(f"live-fault suites: no test passed in {', '.join(missing)}", log, "make ci-netfault")
 
     def fuzz(self, _):
         clean = True
         for target in FUZZ_TARGETS:
             log = self.log(target)
-            rc = execute(["make", target, f"FUZZ_TIME={self.args.fuzz_time}"], log, 2400)
-            if rc == 0:
+            rc = execute(["make", target, f"FUZZ_TIME={self.args.fuzz_time}"], log,
+                         self.args.suite_timeout)
+            text = read(log)
+            # One "==> <package> <target>" line per fuzz target, then its counts.
+            runs = text.split("==> ")[1:]
+            if rc == 0 and runs and all(re.search(r"^fuzz: elapsed: .*execs: [1-9]", r, re.M) for r in runs):
                 continue
             clean = False
-            text = read(log)
-            if rc != 124 and "context deadline exceeded" in text and "Failing input written to" not in text:
+            if rc not in (0, 124) and FUZZ_DEADLINE.search(text) and not FUZZ_FINDING.search(text):
                 # Go can end a fuzz target on its own deadline: no crasher, so
                 # no finding, but not a clean round either.
                 print(f"::warning::{target} ended on its deadline with no failing input", flush=True)
                 continue
-            self.fail(f"{target} (exit {rc})", log, f"make {target}, with the failing input the log names")
+            if rc == 0:
+                self.fail(f"{target} fuzzed nothing", log, f"make {target}")
+            else:
+                self.fail(f"{target} (exit {rc})", log, f"make {target}, with the failing input the log names")
         if clean:
             self.counts["fuzz_rounds"] += 1
 
@@ -181,42 +236,77 @@ def run(args):
     if args.seconds < 1 or args.job < 1 or args.base_seed < 1:
         sys.exit("candidate-evidence: --seconds, --job and --base-seed must be positive")
     commit = git("rev-parse", "HEAD")
-    if git("status", "--porcelain", "--untracked-files=no"):
+    if changes():
         sys.exit("candidate-evidence: the tree has changes, so the run would not be evidence for its commit")
     args.out = os.path.abspath(args.out)
     os.makedirs(args.out, exist_ok=True)
+    path = os.path.join(args.out, f"job-{args.job}.json")
+    # A run that is cut short must not leave an earlier run's result behind.
+    if os.path.exists(path):
+        os.remove(path)
     job = Job(args)
     job.run()
-    if git("rev-parse", "HEAD") != commit or git("status", "--porcelain", "--untracked-files=no"):
+    if git("rev-parse", "HEAD") != commit or changes():
         job.failures.append({"suite": "the checkout changed during the run", "replay": ""})
     # A suite that never ran clean once leaves a hole in the evidence.
     for name, n in job.counts.items():
         if n == 0:
             job.failures.append({"suite": f"no {name.replace('_', ' ')}", "replay": ""})
+    # A case may skip a round that could not test its property, never every one.
+    for name in sorted(job.skipped - job.passed):
+        job.failures.append({"suite": f"{name} was skipped in every round", "replay": ""})
     result = {
         "job": args.job, "commit": commit, "base_seed": args.base_seed,
         "seconds": int(job.elapsed()), "result": "fail" if job.failures else "pass",
         "failures": job.failures, **job.counts,
     }
-    with open(os.path.join(args.out, f"job-{args.job}.json"), "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2)
         f.write("\n")
     print(json.dumps(result, indent=2))
     return 1 if job.failures else 0
 
 
+def load(path):
+    """Reads a job file; raises ValueError when it is not one run() writes."""
+    with open(path, encoding="utf-8") as f:
+        job = json.load(f)
+    if not isinstance(job, dict):
+        raise ValueError("not an object")
+    for key in ("job", "base_seed", "seconds") + COUNTS:
+        if type(job.get(key)) is not int or job[key] < 0:
+            raise ValueError(f"no valid {key}")
+    for key in ("commit", "result"):
+        if not isinstance(job.get(key), str):
+            raise ValueError(f"no valid {key}")
+    failures = job.get("failures")
+    if not isinstance(failures, list) or not all(
+            isinstance(x, dict) and isinstance(x.get("suite"), str) and isinstance(x.get("replay"), str)
+            for x in failures):
+        raise ValueError("no valid failures")
+    return job
+
+
 def record(args):
     jobs, problems = [], []
     for name in sorted(os.listdir(args.jobs_dir)):
         if re.fullmatch(r"job-\d+\.json", name):
-            with open(os.path.join(args.jobs_dir, name), encoding="utf-8") as f:
-                jobs.append(json.load(f))
+            try:
+                jobs.append(load(os.path.join(args.jobs_dir, name)))
+            except (OSError, ValueError) as err:
+                problems.append(f"{name} is not a job's result: {err}")
     jobs.sort(key=lambda j: j["job"])
     if [j["job"] for j in jobs] != list(range(1, args.jobs + 1)):
         problems.append(f"the run has jobs {[j['job'] for j in jobs]}, not 1 to {args.jobs}")
-    if len({j["base_seed"] for j in jobs}) != len(jobs):
+    # Each job counts up from its base, one seed per fault round or simulation.
+    spans = sorted((j["base_seed"], j["base_seed"] + max(1, j["fault_rounds"], j["sim_seeds"])) for j in jobs)
+    if any(start < end for (_, end), (start, _) in zip(spans, spans[1:])):
         problems.append("two jobs ran the same seeds")
+    seconds = sum(j["seconds"] for j in jobs)
+    if seconds < MIN_SECONDS:
+        problems.append(f"the jobs ran {seconds / 3600:.2f} machine-hours, fewer than {MIN_SECONDS // 3600}")
     for j in jobs:
+        problems += [f"job {j['job']}: no {name.replace('_', ' ')}" for name in COUNTS if j[name] == 0]
         if j["commit"] != args.commit:
             problems.append(f"job {j['job']} ran commit {j['commit']}")
         if j["result"] != "pass":
@@ -227,7 +317,7 @@ def record(args):
         f"- Tag: {args.tag}",
         f"- Commit: {args.commit}",
         f"- Result: {'fail' if problems else 'pass'}",
-        f"- Machine-hours: {sum(j['seconds'] for j in jobs) / 3600:.1f}",
+        f"- Machine-hours: {seconds / 3600:.1f}",
         f"- Operations checked: {sum(j['operations'] for j in jobs)}",
         f"- Run: {args.run_url}", "",
         "A seed range is inclusive. A fault seed replays with "
@@ -258,6 +348,7 @@ def main():
     p.add_argument("--job", type=int, default=1)
     p.add_argument("--sim-seconds", type=int, default=600, help="fresh simulation seeds per round")
     p.add_argument("--fuzz-time", default="60s", help="per fuzz target and round")
+    p.add_argument("--suite-timeout", type=int, default=2400, help="seconds one make target may take before it fails")
     p.add_argument("--out", required=True)
     p.set_defaults(run=run)
     p = sub.add_parser("record")
