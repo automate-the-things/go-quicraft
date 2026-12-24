@@ -15288,10 +15288,18 @@ func TestOnReadIndexBatched_AppendMultipleAliases(t *testing.T) {
 func TestOnReadIndexBatched_MissingBatchKeyNoOp(t *testing.T) {
 	h := newTestHost(t)
 	addTestNodeState(h, 1, 1)
+	ns := testLoadNode(h, 1)
 
 	cb := &hostEngineCallback{h: h}
-	// Batch key doesn't exist in pending reads -- should not panic.
+	// Neither the batch key nor any alias is pending: nothing takes the
+	// batch key's place and nothing is added to the map.
 	cb.OnReadIndexBatched(1, 999, []uint64{1, 2})
+	ns.pendingReadsMu.Lock()
+	n := len(ns.pendingReads)
+	ns.pendingReadsMu.Unlock()
+	if n != 0 {
+		t.Errorf("pendingReads has %d entries, want 0", n)
+	}
 }
 
 // ---------------------------------------------------------------------------
