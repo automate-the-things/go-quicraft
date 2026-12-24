@@ -78,6 +78,7 @@ var allSentinelErrors = []struct {
 	{"ErrReplicaNotFound", ErrReplicaNotFound},
 	{"ErrStaleConfigChange", ErrStaleConfigChange},
 	{"ErrInvalidMember", ErrInvalidMember},
+	{"ErrInvalidNodeIdentity", ErrInvalidNodeIdentity},
 }
 
 func TestSentinelErrors_NonEmptyMessages(t *testing.T) {
