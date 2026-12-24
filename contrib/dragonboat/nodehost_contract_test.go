@@ -1,0 +1,298 @@
+// Copyright 2026 Jeremy Hahn
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package dragonboat_test
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"sync"
+	"testing"
+	"time"
+
+	dragonboat "github.com/jeremyhahn/go-quicraft/contrib/dragonboat"
+	"github.com/jeremyhahn/go-quicraft/contrib/dragonboat/config"
+	sm "github.com/jeremyhahn/go-quicraft/contrib/dragonboat/statemachine"
+	"github.com/jeremyhahn/go-quicraft/test/testpki"
+)
+
+const contractTimeout = 20 * time.Second
+
+// recordingSM records every command it applies, in order.
+type recordingSM struct {
+	mu   sync.Mutex
+	cmds [][]byte
+}
+
+func (r *recordingSM) Update(e sm.Entry) (sm.Result, error) {
+	r.mu.Lock()
+	r.cmds = append(r.cmds, bytes.Clone(e.Cmd))
+	r.mu.Unlock()
+	return sm.Result{Value: uint64(len(e.Cmd))}, nil
+}
+
+func (r *recordingSM) Lookup(any) (any, error) { return r.applied(), nil }
+
+func (r *recordingSM) SaveSnapshot(w io.Writer, _ sm.ISnapshotFileCollection, _ <-chan struct{}) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.cmds {
+		if _, err := fmt.Fprintf(w, "%d:", len(c)); err != nil {
+			return err
+		}
+		if _, err := w.Write(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *recordingSM) RecoverFromSnapshot(rd io.Reader, _ []sm.SnapshotFile, _ <-chan struct{}) error {
+	_, err := io.Copy(io.Discard, rd)
+	return err
+}
+
+func (r *recordingSM) Close() error { return nil }
+
+func (r *recordingSM) applied() [][]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([][]byte(nil), r.cmds...)
+}
+
+// contractCluster is a three-replica shard on three NodeHosts that talk
+// over mutual TLS on loopback.
+type contractCluster struct {
+	hosts map[uint64]*dragonboat.NodeHost
+	sms   map[uint64]*recordingSM
+}
+
+const contractShardID = 1
+
+func newContractCluster(ctx context.Context, t *testing.T) *contractCluster {
+	t.Helper()
+	ca := testpki.NewCA(t)
+	c := &contractCluster{
+		hosts: make(map[uint64]*dragonboat.NodeHost),
+		sms:   make(map[uint64]*recordingSM),
+	}
+	members := make(map[uint64]dragonboat.Target)
+	identities := make(map[uint64]string)
+	for id := uint64(1); id <= 3; id++ {
+		nh := newMTLSNodeHost(t, ca.LeafFiles(t, t.TempDir()), freeUDPAddr(ctx, t))
+		c.hosts[id] = nh
+		c.sms[id] = &recordingSM{}
+		members[id] = nh.RaftAddress()
+		identities[id] = nh.NodeIdentity()
+	}
+	for id, nh := range c.hosts {
+		rec := c.sms[id]
+		if err := nh.StartReplica(members, false, func(uint64, uint64) sm.IStateMachine { return rec }, config.Config{
+			ShardID:          contractShardID,
+			ReplicaID:        id,
+			MemberIdentities: identities,
+			ElectionRTT:      10,
+			HeartbeatRTT:     1,
+			CheckQuorum:      true,
+		}); err != nil {
+			t.Fatalf("StartReplica %d: %v", id, err)
+		}
+	}
+	return c
+}
+
+// leader waits for a leader that every replica agrees on.
+func (c *contractCluster) leader(ctx context.Context, t *testing.T) uint64 {
+	t.Helper()
+	for {
+		var agreed uint64
+		ok := true
+		for _, nh := range c.hosts {
+			id, _, valid, err := nh.GetLeaderID(contractShardID)
+			if err != nil || !valid || (agreed != 0 && id != agreed) {
+				ok = false
+				break
+			}
+			agreed = id
+		}
+		if ok && agreed != 0 {
+			return agreed
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("no leader agreed by every replica before the deadline")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// TestContract_ProposeCopiesCommand: Dragonboat lets the caller reuse the
+// command buffer as soon as Propose or SyncPropose returns. Overwriting it
+// at once must not change what any of the three replicas applies.
+func TestContract_ProposeCopiesCommand(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancel()
+	c := newContractCluster(ctx, t)
+	leaderID := c.leader(ctx, t)
+	nh := c.hosts[leaderID]
+	session := nh.GetNoOPSession(contractShardID)
+
+	const n = 64
+	want := make([][]byte, 0, 2*n)
+	buf := make([]byte, 256)
+	states := make([]*dragonboat.RequestState, 0, n)
+	for i := 0; i < n; i++ {
+		for j := range buf {
+			buf[j] = byte(i + 1)
+		}
+		want = append(want, bytes.Clone(buf))
+		rs, err := nh.Propose(session, buf, contractTimeout)
+		if err != nil {
+			t.Fatalf("Propose %d: %v", i, err)
+		}
+		for j := range buf {
+			buf[j] = 0xFF
+		}
+		states = append(states, rs)
+	}
+	for i, rs := range states {
+		select {
+		case r := <-rs.ResultC():
+			if !r.Completed() {
+				t.Fatalf("Propose %d: result %v", i, r)
+			}
+		case <-ctx.Done():
+			t.Fatalf("Propose %d: no result before the deadline", i)
+		}
+		rs.Release()
+	}
+	for i := 0; i < n; i++ {
+		for j := range buf {
+			buf[j] = byte(0x80 + i)
+		}
+		want = append(want, bytes.Clone(buf))
+		if _, err := nh.SyncPropose(ctx, session, buf); err != nil {
+			t.Fatalf("SyncPropose %d: %v", i, err)
+		}
+		for j := range buf {
+			buf[j] = 0xFF
+		}
+	}
+
+	for id, rec := range c.sms {
+		for {
+			got := rec.applied()
+			if len(got) >= len(want) {
+				for i := range want {
+					if !bytes.Equal(got[i], want[i]) {
+						t.Fatalf("replica %d applied command %d as %x..., want %x...", id, i, got[i][:4], want[i][:4])
+					}
+				}
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("replica %d applied %d of %d commands before the deadline", id, len(got), len(want))
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+}
+
+// queryLog runs QueryRaftLog and returns its resolved result.
+func queryLog(ctx context.Context, t *testing.T, nh *dragonboat.NodeHost, first, last uint64) dragonboat.RequestResult {
+	t.Helper()
+	rs, err := nh.QueryRaftLog(contractShardID, first, last, 1<<30)
+	if err != nil {
+		t.Fatalf("QueryRaftLog(%d, %d): %v", first, last, err)
+	}
+	defer rs.Release()
+	select {
+	case r := <-rs.ResultC():
+		return r
+	case <-ctx.Done():
+		t.Fatalf("QueryRaftLog(%d, %d): no result before the deadline", first, last)
+	}
+	return dragonboat.RequestResult{}
+}
+
+// TestContract_QueryRaftLogCommittedOnly: Dragonboat's QueryRaftLog returns
+// committed entries only. A range past the end of the log returns the
+// committed part, and a leader cut off from its quorum does not return the
+// entry it appended but could not commit.
+func TestContract_QueryRaftLogCommittedOnly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), contractTimeout)
+	defer cancel()
+	c := newContractCluster(ctx, t)
+	leaderID := c.leader(ctx, t)
+	nh := c.hosts[leaderID]
+	if _, err := nh.SyncPropose(ctx, nh.GetNoOPSession(contractShardID), []byte("committed")); err != nil {
+		t.Fatalf("SyncPropose: %v", err)
+	}
+	reader, err := nh.GetLogReader(contractShardID)
+	if err != nil {
+		t.Fatalf("GetLogReader: %v", err)
+	}
+	first, last := reader.GetRange()
+
+	r := queryLog(ctx, t, nh, first, last+100)
+	if !r.Completed() {
+		t.Fatalf("QueryRaftLog past the end: result %v, want Completed", r)
+	}
+	entries, _ := r.RaftLogs()
+	if len(entries) == 0 || entries[len(entries)-1].Index != last {
+		t.Fatalf("QueryRaftLog past the end returned %d entries, want up to index %d", len(entries), last)
+	}
+
+	for id, h := range c.hosts {
+		if id != leaderID {
+			if err := h.StopShard(contractShardID); err != nil {
+				t.Fatalf("StopShard on replica %d: %v", id, err)
+			}
+		}
+	}
+	rs, err := nh.Propose(nh.GetNoOPSession(contractShardID), []byte("pending"), contractTimeout)
+	if err != nil {
+		t.Fatalf("Propose on the cut-off leader: %v", err)
+	}
+	defer rs.Release()
+	var pending uint64
+	for pending == 0 {
+		if _, l := reader.GetRange(); l > last {
+			pending = l
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("the cut-off leader did not append the proposal before the deadline")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	r = queryLog(ctx, t, nh, first, pending+1)
+	if !r.Completed() {
+		t.Fatalf("QueryRaftLog on the cut-off leader: result %v, want Completed", r)
+	}
+	entries, _ = r.RaftLogs()
+	for _, e := range entries {
+		if e.Index > last {
+			t.Fatalf("QueryRaftLog returned entry %d, which was never committed (commit index %d)", e.Index, last)
+		}
+	}
+	if r = queryLog(ctx, t, nh, pending, pending+1); !r.RequestOutOfRange() {
+		t.Fatalf("QueryRaftLog of only the uncommitted entry: result %v, want RequestOutOfRange", r)
+	}
+}

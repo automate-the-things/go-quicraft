@@ -851,7 +851,11 @@ func (nh *NodeHost) StopReplica(shardID, replicaID uint64) error {
 // reported with quicraft.MaybeApplied true (a *quicraft.MaybeAppliedError
 // wrapping ErrTimeout or ErrCanceled) for both session kinds: the entry
 // may still commit and apply.
+//
+// cmd is copied before it is handed to the host, so the caller may reuse
+// the buffer as soon as the call returns, as Dragonboat allows.
 func (nh *NodeHost) SyncPropose(ctx context.Context, session *dbClient.Session, cmd []byte) (dbSM.Result, error) {
+	cmd = bytes.Clone(cmd)
 	if err := checkContextDeadline(ctx); err != nil {
 		return dbSM.Result{}, err
 	}
@@ -1032,7 +1036,11 @@ func validateCloseSessionResult(resultValue, clientID uint64) error {
 // The context is NOT canceled when this method returns because the async
 // operation may still be in flight. Instead, the cancel function is attached
 // to the returned RequestState and invoked when Release() is called.
+//
+// cmd is copied before it is handed to the host, so the caller may reuse
+// the buffer as soon as the call returns, as Dragonboat allows.
 func (nh *NodeHost) Propose(session *dbClient.Session, cmd []byte, timeout time.Duration) (*RequestState, error) {
+	cmd = bytes.Clone(cmd)
 	if err := nh.checkTimeout(timeout); err != nil {
 		return nil, err
 	}
