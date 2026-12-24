@@ -124,10 +124,14 @@ func TestNewHost_InboundSnapshotRejectionIsDispatched(t *testing.T) {
 	select {
 	case <-stopped:
 	case <-time.After(5 * time.Second):
-		unblock()
-		<-stopped
-		t.Fatal("B's transport could not stop while OnSnapshotRejected was blocked: " +
+		t.Error("B's transport could not stop while OnSnapshotRejected was blocked: " +
 			"the listener ran on the receive goroutine, so NewHost did not install " +
 			"the listener dispatcher on the transport")
+		unblock()
+		select {
+		case <-stopped:
+		case <-time.After(10 * time.Second):
+			t.Fatal("B's transport did not stop even after OnSnapshotRejected was released")
+		}
 	}
 }

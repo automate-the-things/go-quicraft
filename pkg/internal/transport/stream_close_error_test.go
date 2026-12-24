@@ -214,13 +214,6 @@ func pooledStream(tr *QUICTransport, target string, shardID uint64, isHeartbeat 
 	return shard.streams[streamKey{target: target, idx: idx}]
 }
 
-// pooledConn returns the sender's pooled connection to target, or nil.
-func pooledConn(tr *QUICTransport, target string) *quic.Conn {
-	tr.connMu.RLock()
-	defer tr.connMu.RUnlock()
-	return tr.conns[target]
-}
-
 // TestStreamCloseErrorNextSendRedials checks that once the peer has reset the
 // pooled stream with QUICStreamErrFrameRejected and then closed the
 // connection, the next send to that target dials a second connection and its
@@ -275,8 +268,8 @@ func TestStreamCloseErrorNextSendRedials(t *testing.T) {
 			if str == nil {
 				t.Fatal("the first send left no pooled stream")
 			}
-			conn := pooledConn(sender, target)
-			if conn == nil {
+			conn, ok := pooledConn(sender, target)
+			if !ok {
 				t.Fatal("the first send left no pooled connection")
 			}
 
