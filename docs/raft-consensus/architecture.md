@@ -203,7 +203,10 @@ unsound one. The promise is recorded in the replica's Raft hard state before
 any acknowledgement makes it, and a restarted replica withholds its vote, and
 does not campaign, for the longer of the recorded window and the one it now
 promises, whatever configuration it restarted into, so a full-shard restart
-elects about one election timeout later.
+elects about one election timeout later. On a `LeaseRead` shard a replica that
+promises no window, an observer, still holds one election span, and a
+recorded window stays recorded while a promise made since the restart still
+runs.
 
 ## Request keys are random draws, and applied entries are placed by index too
 
