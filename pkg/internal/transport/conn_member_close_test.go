@@ -738,7 +738,6 @@ func TestCloseMember_SweptDialIsNotARefusal(t *testing.T) {
 	}
 }
 
-
 // TestCloseMember_SweptDialReturnsWithoutTheHook verifies that a dial swept by
 // CloseMember while this side's own Verify hook is still running returns at
 // once with errMemberClosed, not when the hook or DialTimeout ends, and that
@@ -787,6 +786,71 @@ func TestCloseMember_SweptDialReturnsWithoutTheHook(t *testing.T) {
 	}
 	release()
 	a.dial(t, b)
+}
+
+// TestGetStream_ConnectionClosedByCloseMemberBeforeInsert verifies that a
+// stream getStream opened on a connection CloseMember unpooled before the
+// insert is not pooled on that connection: the send retries once on a fresh
+// pooled connection and succeeds.
+func TestGetStream_ConnectionClosedByCloseMemberBeforeInsert(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	a.dial(t, b)
+	var openedOn *quic.Conn
+	var once sync.Once
+	a.tr.beforeStreamInsert = func() {
+		once.Do(func() {
+			openedOn = a.pooledTo(b)
+			if got := a.tr.CloseMember(b.id); got != 1 {
+				t.Errorf("CloseMember closed %d connections, want 1", got)
+			}
+		})
+	}
+	defer func() { a.tr.beforeStreamInsert = nil }()
+
+	stream, err := a.tr.getStream(b.addr(), 1, false, "")
+	if err != nil {
+		t.Fatalf("getStream: %v", err)
+	}
+	if openedOn == nil {
+		t.Fatal("the stream insert seam never ran")
+	}
+	if n := ownedStreams(a.tr, openedOn); n != 0 {
+		t.Fatalf("%d streams pooled on the connection CloseMember closed", n)
+	}
+	current := a.pooledTo(b)
+	if current == nil || current == openedOn {
+		t.Fatalf("pooled connection after the retry: %v, want a fresh one", current)
+	}
+	idx := a.tr.streamIndexFor(1, false)
+	shard := &a.tr.streamShards[idx&(streamShardCount-1)]
+	shard.mu.Lock()
+	pooled, owner := shard.streams[streamKey{target: b.addr(), idx: idx}], shard.owners[streamKey{target: b.addr(), idx: idx}]
+	shard.mu.Unlock()
+	if pooled != stream || owner != current {
+		t.Fatalf("pooled stream is the returned one: %v, owned by the pooled connection: %v; want both", pooled == stream, owner == current)
+	}
+}
+
+// TestPreOpenHeartbeatStream_UnpooledConnectionIsNotInserted verifies that a
+// heartbeat pre-open whose connection left the pool, while still open, does
+// not pool its stream on that connection.
+func TestPreOpenHeartbeatStream_UnpooledConnectionIsNotInserted(t *testing.T) {
+	ms := newMembers(t, 2)
+	a, b := ms[0], ms[1]
+	conn := a.dial(t, b)
+	// The dial's own pre-open ends with the heartbeat stream pooled.
+	pollUntil(t, peerProofTestDeadline, time.Millisecond, "the dial's heartbeat pre-open never pooled its stream",
+		func() bool { return ownedStreams(a.tr, conn) == 1 })
+
+	a.tr.removeConnection(b.addr(), conn)
+	a.tr.evictStreamsOwnedBy(b.addr(), conn)
+	wantOpen(t, "the unpooled connection", conn)
+	a.tr.wg.Add(1)
+	a.tr.preOpenHeartbeatStream(b.addr(), conn)
+	if n := ownedStreams(a.tr, conn); n != 0 {
+		t.Fatalf("%d streams pooled on the unpooled connection", n)
+	}
 }
 
 // TestCloseMember_DuringAndAfterStop: the call returns, and does not panic,
