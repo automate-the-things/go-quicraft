@@ -1167,7 +1167,8 @@ listener, never ahead of it, and it never blocks. A `ReadIndex` issued on the
 replica while it reports ready is not refused with `ErrReadIndexNotReady` for
 that term; a later leader change can still make it fail in the ordinary ways.
 It refuses as `ReadIndex` does before reaching Raft: `ErrClosed`, `ErrDraining`,
-`ErrShardNotFound`, `ErrInvalidOperation` on a witness, `ErrShardNotReady`
+`ErrShardNotFound`, `ErrInvalidOperation` on a witness and on a replica whose
+configured witness role disagrees with the membership, `ErrShardNotReady`
 before the shard is in the engine, and `ErrShardFailed` once the failure latch
 has tripped.
 `NodeHostInfo` returns a snapshot of all loaded shards; pass
