@@ -367,8 +367,11 @@ func NewStateMachine(
 		// constructor); the caller never gets this StateMachine to close, so
 		// close what the factory made here. Open was never called on it.
 		if cerr := wrapper.Close(context.Background()); cerr != nil {
-			s.log().Warn("state machine close failed after a session policy mismatch",
-				"shard_id", shardID, "replica_id", replicaID, "error", cerr)
+			logger := s.log()
+			supervise.LogContained(func() {
+				logger.Warn("state machine close failed after a session policy mismatch",
+					"shard_id", shardID, "replica_id", replicaID, "error", cerr)
+			})
 		}
 		return nil, err
 	}

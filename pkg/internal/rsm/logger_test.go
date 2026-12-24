@@ -167,6 +167,105 @@ func TestLogPolicyDisagreement_AgreementIsSilent(t *testing.T) {
 	}
 }
 
+// faultyLogger reports the record whose message is message on seen and then
+// panics or, when release is not nil, blocks until release closes. Every other
+// record is dropped at once.
+type faultyLogger struct {
+	message string
+	seen    chan struct{}
+	release chan struct{}
+}
+
+func (h *faultyLogger) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *faultyLogger) Handle(_ context.Context, r slog.Record) error {
+	if r.Message != h.message {
+		return nil
+	}
+	select {
+	case h.seen <- struct{}{}:
+	default:
+	}
+	if h.release == nil {
+		panic("rsm test: logger panics")
+	}
+	<-h.release
+	return nil
+}
+
+func (h *faultyLogger) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+func (h *faultyLogger) WithGroup(string) slog.Handler { return h }
+
+// TestSessionPolicyRefusal_FailedCloseDoesNotWaitForTheLogger: a refused
+// construction closes the user state machine and logs a Close that fails. The
+// logger is user code: the refusal is returned whether the handler panics on
+// that line or does not return from it, and the line is still emitted.
+func TestSessionPolicyRefusal_FailedCloseDoesNotWaitForTheLogger(t *testing.T) {
+	local := proto.SessionPolicy{ExpiryEntries: 700, MaxTotalSessions: 11, MaxResponsesPerSession: 7}
+	replicated := proto.SessionPolicy{ExpiryEntries: 800, MaxTotalSessions: 11, MaxResponsesPerSession: 7}
+	createFn := sm.NewCreateFunc(func(shardID, replicaID uint64) sm.StateMachine {
+		return &testCloseErrorKV{testKV: *newTestKV()}
+	})
+	for _, tc := range []struct {
+		name   string
+		blocks bool
+	}{
+		{name: "the logger panics"},
+		{name: "the logger does not return", blocks: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := &faultyLogger{
+				message: "state machine close failed after a session policy mismatch",
+				seen:    make(chan struct{}, 1),
+			}
+			unblock := func() {}
+			if tc.blocks {
+				handler.release = make(chan struct{})
+				unblock = sync.OnceFunc(func() { close(handler.release) })
+			}
+			// The diagnostics queue is shared by the whole process: a handler
+			// left blocked would hold the diagnostics of every later test.
+			t.Cleanup(unblock)
+
+			type outcome struct {
+				err       error
+				recovered any
+			}
+			done := make(chan outcome, 1)
+			dir := t.TempDir()
+			go func() {
+				var o outcome
+				defer func() {
+					o.recovered = recover()
+					done <- o
+				}()
+				_, o.err = NewStateMachine(1, 2, createFn, dir, local,
+					func() proto.SessionPolicy { return replicated }, false,
+					WithLogger(slog.New(handler)))
+			}()
+			select {
+			case o := <-done:
+				if o.recovered != nil {
+					t.Fatalf("the logger's panic reached the caller: %v", o.recovered)
+				}
+				if !errors.Is(o.err, ErrSessionPolicyMismatch) {
+					t.Fatalf("NewStateMachine = %v, want ErrSessionPolicyMismatch", o.err)
+				}
+			case <-time.After(10 * time.Second):
+				unblock()
+				<-done
+				t.Fatal("NewStateMachine did not return within 10s while the logger was blocked")
+			}
+			select {
+			case <-handler.seen:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%q was not emitted within 10s", handler.message)
+			}
+		})
+	}
+}
+
 // TestApplyMessages_FollowWithLogger pins that the apply path's messages go
 // to the logger given through WithLogger and, without one, to the process
 // slog default: the session-expired warning and the committed-entry-gap
