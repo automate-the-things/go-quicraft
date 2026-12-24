@@ -199,7 +199,11 @@ persistence change independently. Every field must be persisted; see
 is dropped.
 
 `LogReader` (`NewLogReader(shardID, replicaID, logdb)`) is the read-side
-adapter the Raft peer uses.
+adapter the Raft peer uses. Its `IndexRange` returns the first and last
+available entry indices. The reader holds no entries when the first is above
+the last, as after a snapshot at N with nothing past it, where it returns
+(N+1, N), or when both are 0, for a reader with neither entries nor a
+snapshot.
 
 ```go
 const EntryOverheadBytes = 84
