@@ -21,6 +21,8 @@ import (
 	"sort"
 	"testing"
 	"time"
+
+	"github.com/jeremyhahn/go-quicraft/pkg/internal/engine"
 )
 
 // TestConcurrentPropose_LeaderChangeHitsEveryOutcomeClass forces each
@@ -258,10 +260,14 @@ func TestConcurrentPropose_ProposalToStoppedFormerLeader(t *testing.T) {
 		leader   *Host
 		leaderID uint64
 		proposer *Host
+		other    *Host
+		otherID  uint64
+		pns      *nodeState
+		pnode    *engine.Node
 	)
 	for attempt := 0; ; attempt++ {
 		if attempt == 5 {
-			t.Fatal("no proposal through a follower was acknowledged in 5 attempts")
+			t.Fatal("no proposal through a follower was acknowledged, with the proposer frozen naming its leader, in 5 attempts")
 		}
 		leader = c.waitLeader(t)
 		info, err := leader.ShardInfo(concurrentProposeShard)
@@ -294,42 +300,53 @@ func TestConcurrentPropose_ProposalToStoppedFormerLeader(t *testing.T) {
 		key := fmt.Sprintf("acked-%02d", attempt)
 		_, err = proposer.SyncPropose(ctx, concurrentProposeShard, []byte(key))
 		out.record(key, err)
-		if err == nil {
+		if err != nil {
+			if !MaybeApplied(err) && !errors.Is(err, ErrNotLeader) {
+				t.Fatalf("SyncPropose(%s) through a follower: %v", key, err)
+			}
+			t.Logf("SyncPropose(%s) through a follower raced a leader change: %v", key, err)
+			continue
+		}
+
+		// The election is held behind a gate until a probe handoff is recorded.
+		// The third replica is paused, so it neither campaigns nor votes and no
+		// survivor can win a quorum. The proposer's engine node is paused, so its
+		// raft clock is frozen as a follower of the leader while the probes
+		// queue; the host still admits them, and a resumed follower keeps the
+		// leader it knew (raft.Peer.RejoinAfterPause). Neither the leader's
+		// shutdown nor scheduling can then elect a replacement before a probe is
+		// forwarded to the stopped leader.
+		//
+		// The leader can still change between the acknowledgement and the
+		// pause; the attempt then resumes both replicas and resolves the
+		// leader again.
+		otherID = 6 - leaderID - follower
+		other = c.hosts[otherID-1]
+		if err := other.PauseShard(ctx, concurrentProposeShard); err != nil {
+			t.Fatalf("PauseShard(replica %d): %v", otherID, err)
+		}
+		pns, err = proposer.getNode(concurrentProposeShard)
+		if err != nil {
+			t.Fatalf("getNode: %v", err)
+		}
+		pnode = proposer.engine.GetNode(concurrentProposeShard)
+		if pnode == nil {
+			t.Fatal("the proposer has no engine node")
+		}
+		proposer.engine.BeginPause(pnode)
+		if err := proposer.engine.AwaitPause(ctx, pnode); err != nil {
+			t.Fatalf("AwaitPause: %v", err)
+		}
+		got := pns.leaderID.Load()
+		if got == leaderID {
 			break
 		}
-		if !MaybeApplied(err) && !errors.Is(err, ErrNotLeader) {
-			t.Fatalf("SyncPropose(%s) through a follower: %v", key, err)
+		t.Logf("the proposer named leader %d, not %d, when its clock froze; resuming and resolving the leader again",
+			got, leaderID)
+		proposer.engine.ResumeNode(pnode)
+		if err := other.ResumeShard(ctx, concurrentProposeShard); err != nil {
+			t.Fatalf("ResumeShard(replica %d): %v", otherID, err)
 		}
-		t.Logf("SyncPropose(%s) through a follower raced a leader change: %v", key, err)
-	}
-
-	// The election is held behind a gate until a probe handoff is recorded.
-	// The third replica is paused, so it neither campaigns nor votes and no
-	// survivor can win a quorum. The proposer's engine node is paused, so its
-	// raft clock is frozen as a follower of the leader while the probes
-	// queue; the host still admits them, and a resumed follower keeps the
-	// leader it knew (raft.Peer.RejoinAfterPause). Neither the leader's
-	// shutdown nor scheduling can then elect a replacement before a probe is
-	// forwarded to the stopped leader.
-	otherID := 6 - leaderID - (leaderID%3 + 1)
-	other := c.hosts[otherID-1]
-	if err := other.PauseShard(ctx, concurrentProposeShard); err != nil {
-		t.Fatalf("PauseShard(replica %d): %v", otherID, err)
-	}
-	pns, err := proposer.getNode(concurrentProposeShard)
-	if err != nil {
-		t.Fatalf("getNode: %v", err)
-	}
-	pnode := proposer.engine.GetNode(concurrentProposeShard)
-	if pnode == nil {
-		t.Fatal("the proposer has no engine node")
-	}
-	proposer.engine.BeginPause(pnode)
-	if err := proposer.engine.AwaitPause(ctx, pnode); err != nil {
-		t.Fatalf("AwaitPause: %v", err)
-	}
-	if got := pns.leaderID.Load(); got != leaderID {
-		t.Fatalf("the proposer named leader %d, not %d, when its clock froze", got, leaderID)
 	}
 	const orphans = 8
 	// The probes' context stays alive until a leader-change result arrives:
