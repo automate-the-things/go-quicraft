@@ -230,7 +230,9 @@ type EventListener struct {
 	// OnConnectionEstablished fires when an outbound connection to a peer
 	// is established.
 	OnConnectionEstablished func(info ConnectionInfo)
-	// OnConnectionFailed fires for every failed dial to a peer. For an
+	// OnConnectionFailed fires for every dial to a peer that fails after the
+	// address was resolved; an address that is malformed or does not resolve
+	// fires no event. For an
 	// established connection it fires only when the periodic connection
 	// sweep finds it closed: a loss that a send notices first is followed by
 	// a re-dial without this event.
@@ -390,7 +392,8 @@ type HostConfig struct {
 
 	// NumWorkers is the number of step/commit/apply workers. 0 means
 	// auto-detect via runtime.NumCPU(). Snapshot workers use
-	// NumWorkers/2 (minimum 2).
+	// NumWorkers/2 (minimum 2). Validate refuses a value above 4096, far
+	// above any real core count, because the engine starts that many workers.
 	NumWorkers uint64
 
 	// MaxApplyWorkers is the maximum number of state machine Update calls
@@ -444,7 +447,10 @@ type HostConfig struct {
 
 	// MaxTotalInMemLogSize is the maximum total in-memory log size across
 	// all shards. When exceeded, the global rate limiter rejects new
-	// proposals with ErrSystemBusy. Zero selects
+	// proposals with ErrSystemBusy. Passing half of it requests a snapshot
+	// of the shard holding the most log memory among those that do not set
+	// Config.SnapshotLogBytes = NoLimit, whatever their SnapshotEntries.
+	// Zero selects
 	// DefaultMaxTotalInMemLogSize, which is currently 0 (disabled). Assign
 	// NoLimit for no limit.
 	MaxTotalInMemLogSize uint64
@@ -534,6 +540,13 @@ func (hc *HostConfig) SetDefaults() {
 	hc.LogConfig.SetDefaults()
 }
 
+// maxNumWorkers is the largest NumWorkers Validate accepts. The engine starts
+// that many step, commit and apply workers, so an unbounded value (a typo or
+// an unchecked conversion) would start millions of goroutines and their
+// queues. 4096 is far above the core count of any real machine, so no
+// deployment that sizes workers to its cores reaches it.
+const maxNumWorkers = 4096
+
 // Validate checks all host configuration constraints. Returns a
 // *ValidationError describing the first violated rule, or nil
 // if the configuration is valid.
@@ -565,6 +578,9 @@ func (hc *HostConfig) Validate() error {
 	}
 	if hc.NumWorkers == 0 {
 		return newValidationError("NumWorkers", "must be > 0")
+	}
+	if hc.NumWorkers > maxNumWorkers {
+		return newValidationError("NumWorkers", "must be <= 4096")
 	}
 	if hc.MaxApplyWorkers < 1 {
 		return newValidationError("MaxApplyWorkers", "must be >= 1")
