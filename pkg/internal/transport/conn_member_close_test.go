@@ -917,7 +917,6 @@ func TestGetStream_ReadPooledJudgesLivenessAndIdentityTogether(t *testing.T) {
 	}
 }
 
-
 // TestGetStream_ReuseSiteOwnerReplacedIsNotJudgedByIdentity: at getStream's
 // reuse site, the entry at the key is owned by a connection that another
 // connection to the same peer replaced in the pool after the send looked it
