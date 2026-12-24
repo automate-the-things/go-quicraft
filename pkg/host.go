@@ -14089,14 +14089,16 @@ func (h *Host) recoverEntryRange(shardID, replicaID, snapIndex uint64) (uint64, 
 	// records its snapshot first and never compacts past it: a local snapshot
 	// (internal/engine snapshot pool: SaveSnapshot, then compactCoveredLog
 	// at snapshotIndex minus the overhead), a receive (messagehandler: the
-	// record, then RemoveEntriesTo(snapshotIndex)), an import (the record,
-	// then advanceImportLogFloor(index)), the self-heal above
+	// record, then RemoveEntriesTo(snapshotIndex)), the self-heal above
 	// (RemoveEntriesTo(ss.Index)) and a re-encryption (the record, then the
 	// source's floor). A crash between the two writes leaves the floor BELOW
-	// the record. A removed replica takes its floor with it and is refused
-	// before this point (refuseRetiredReplica). So a floor above the record
-	// means the record was lost after the floor was made durable — a WAL
-	// repair that cut the snapshot record while the separate floor file kept
+	// the record. An import (the record, then advanceImportLogFloor(index))
+	// does not compact past its own record either, but it does not lower a
+	// floor already above it: an import below the floor leaves the floor
+	// above the record, and this check refuses the next start again. A removed replica takes its floor with it and is refused
+	// before this point (refuseRetiredReplica). So, short of such an import, a
+	// floor above the record means the record was lost after the floor was
+	// made durable — a WAL repair that cut the snapshot record while the separate floor file kept
 	// the floor — and starting would run an empty state machine over a log
 	// with no beginning.
 	//
@@ -14111,7 +14113,11 @@ func (h *Host) recoverEntryRange(shardID, replicaID, snapIndex uint64) (uint64, 
 
 // refuseFloorAboveSnapshot fails with an error wrapping
 // logdb.ErrLogGapDetected when the replica's log is compacted past snapIndex,
-// its recorded snapshot index (0 when none is recorded). See recoverLogReader.
+// its recorded snapshot index (0 when none is recorded). The error tells the
+// operator that an exported snapshot restores the replica only at or above
+// the index the log is compacted to: an import below it is accepted but
+// leaves the floor above the record, so the next start is refused again.
+// See recoverLogReader.
 func (h *Host) refuseFloorAboveSnapshot(shardID, replicaID, snapIndex uint64) error {
 	if snapIndex == math.MaxUint64 {
 		return nil
@@ -14121,7 +14127,9 @@ func (h *Host) refuseFloorAboveSnapshot(shardID, replicaID, snapIndex uint64) er
 	case errors.Is(err, logdb.ErrCompacted):
 		return fmt.Errorf("shard %d replica %d: the log is compacted past "+
 			"index %d but no snapshot covers it (recorded snapshot index %d); "+
-			"restore the replica from a backup or an exported snapshot, or "+
+			"restore the replica from a backup or from an exported snapshot "+
+			"whose index is at or above the index the log is compacted to "+
+			"(a lower one is imported but this start is refused again), or "+
 			"replace it with a new replica: %w",
 			shardID, replicaID, snapIndex+1, snapIndex, logdb.ErrLogGapDetected)
 	case err != nil && !errors.Is(err, logdb.ErrUnavailable):
