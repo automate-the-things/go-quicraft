@@ -4273,8 +4273,8 @@ func NewHost(cfg config.HostConfig, opts ...HostOption) (*Host, error) {
 		return nil, err
 	}
 
-	// Shared disk full flag set by the WAL's disk monitor callback and
-	// read by Host.HealthCheck(). Allocated before the WAL is opened so
+	// Shared disk full flag, published by diskFullState from the WAL's
+	// monitor and the proposal gate, read by Host.HealthCheck(). Allocated before the WAL is opened so
 	// the callback closure captures the same atomic as the Host struct.
 	var diskFullFlag atomic.Bool
 	// diskGate refuses proposals below the WAL's own full threshold; built
@@ -14840,9 +14840,10 @@ func newProposalDiskGate(cfg config.HostConfig, gateOpts []waldb.DiskMonitorOpti
 // and then reads the flag either monitor sets. It does not republish the
 // gate's refusal into the flag: a stale refusal stored after a concurrent
 // recovery would keep the flag set with no transition left to clear it. The
-// gate publishes its own transitions under its mutex, and HealthCheck reads
-// the gate's Full state, so DiskOK stays false while the gate refuses even
-// after the WAL's monitor (with its higher threshold) has recovered.
+// gate publishes its own transitions under its mutex. HealthCheck reads only
+// the flag, the state diskFullState reconciles from both monitors' newest
+// samples, so DiskOK can recover on a newer healthy WAL sample while the
+// gate's latch still refuses until the next proposal re-samples it.
 func (h *Host) proposalDiskFull() bool {
 	if h.diskGate != nil && h.diskGate.MaybeCheck() != nil {
 		return true

@@ -282,17 +282,17 @@ func (w *applyWorker) run() {
 	}
 }
 
-// shutdownIfStopping closes every per-shard channel and waits for the
-// per-shard apply goroutines to exit, then acks unload requests that raced
-// shutdown. It is a no-op unless stopC is closed, so a panic-restart of the
-// dispatcher keeps the per-shard channels — and the committed items buffered
-// in them — intact. It is idempotent: shardChans is emptied as it goes.
 // applyShutdownWarnAfter is how long the shutdown wait may run before it is
 // reported. Long enough that an ordinary Close never pays for the diagnostic,
 // short enough that an operator watching a hung shutdown sees the cause
 // quickly.
 const applyShutdownWarnAfter = 2 * time.Second
 
+// shutdownIfStopping closes every per-shard channel and waits for the
+// per-shard apply goroutines to exit, then acks unload requests that raced
+// shutdown. It is a no-op unless stopC is closed, so a panic-restart of the
+// dispatcher keeps the per-shard channels — and the committed items buffered
+// in them — intact. It is idempotent: shardChans is emptied as it goes.
 func (w *applyWorker) shutdownIfStopping() {
 	select {
 	case <-w.stopC:
