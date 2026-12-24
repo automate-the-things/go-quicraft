@@ -6527,7 +6527,6 @@ func (h *Host) stopNode(ns *nodeState, shardID uint64) error {
 	return closeErr
 }
 
-
 // admitCloseWaiter admits a call Close must wait for into wg, as RemoveData
 // is admitted into removeDataWG: Close sets h.closed and then takes
 // admitMu.Lock, so every call counted here before that barrier is joined by
