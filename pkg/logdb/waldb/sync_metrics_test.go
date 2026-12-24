@@ -110,7 +110,7 @@ func runAbnormal(t *testing.T, what string, fn func()) {
 	select {
 	case <-done:
 	case <-time.After(30 * time.Second):
-		t.Fatalf("%s did not return within 30s after the collector ended abnormally", what)
+		t.Fatalf("%s did not return within 30s after a call it made ended abnormally", what)
 	}
 }
 
