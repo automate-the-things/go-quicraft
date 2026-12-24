@@ -8301,6 +8301,11 @@ func (h *Host) RequestLeaderTransfer(ctx context.Context, shardID, targetReplica
 	if engNode == nil || engNode.Peer() == nil {
 		return ErrShardNotReady
 	}
+	// A failed shard steps nothing again: its inbox is closed, so the
+	// delivery below would be refused and read as a retryable ErrSystemBusy.
+	if engNode.IsFailed() {
+		return ErrShardFailed
+	}
 
 	// Pre-validate the transfer target. The raft layer validates too, but
 	// its error surfaces asynchronously in the step worker where it can
@@ -8357,6 +8362,10 @@ func (h *Host) RequestLeaderTransfer(ctx context.Context, shardID, targetReplica
 		Hint: targetReplicaID,
 	}
 	if !engNode.DeliverLocal(msg) {
+		// The shard may have failed since the check above.
+		if engNode.IsFailed() {
+			return ErrShardFailed
+		}
 		return ErrSystemBusy
 	}
 	h.engine.NotifyWork(shardID)
