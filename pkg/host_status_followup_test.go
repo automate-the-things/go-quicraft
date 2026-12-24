@@ -296,28 +296,56 @@ func TestHostStatus_NodeHostInfoLogsFailedListing(t *testing.T) {
 	}
 }
 
-// TestHostStatus_LeaderTransferOnFailedShard: a leader whose shard's failure
+// failOneShard proposes poisonCmd to the current leader until some replica's
+// failure latch trips, and returns that replica. A proposal's error is no
+// proof of that: a leader that steps down fails it uncommitted. Committing
+// the command twice is harmless, as a replica halts on the first one.
+func (c *transferCluster) failOneShard() uint64 {
+	c.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
+	defer cancel()
+	var failed uint64
+	lastErr := errors.New("no replica led, so nothing was proposed")
+	if !waitUntil(transferWait, func() bool {
+		var leader, leaderTerm uint64
+		for i, h := range c.hosts {
+			x := uint64(i + 1)
+			if h.engine.GetNode(transferShard).IsFailed() {
+				failed = x
+				return true
+			}
+			// A deposed leader may still name itself, at a lower term.
+			if id, term := c.leader(i); id == x && term > leaderTerm {
+				leader, leaderTerm = x, term
+			}
+		}
+		if leader == 0 || ctx.Err() != nil {
+			return false
+		}
+		attempt, cancelAttempt := context.WithTimeout(ctx, transferProposeTTL)
+		defer cancelAttempt()
+		_, lastErr = c.hosts[leader-1].SyncPropose(attempt, transferShard, poisonCmd)
+		if lastErr == nil {
+			c.t.Fatalf("leader %d applied the poisoned command; want its shard failed", leader)
+		}
+		return false
+	}) {
+		c.t.Fatalf("no replica's failure latch tripped within %v; last proposal: %v", transferWait, lastErr)
+	}
+	return failed
+}
+
+// TestHostStatus_LeaderTransferOnFailedShard: a replica whose shard's failure
 // latch has tripped refuses a transfer with ErrShardFailed.
 func TestHostStatus_LeaderTransferOnFailedShard(t *testing.T) {
 	c := newStatusCluster(t, nil, func(_, _ uint64) interface{} { return &poisonApplySM{} })
-	x, _ := c.agreedLeader(transferWait)
-	h := c.hosts[x-1]
+	x := c.failOneShard()
 
-	trip, cancelTrip := context.WithTimeout(context.Background(), transferWait)
-	defer cancelTrip()
-	if _, err := h.SyncPropose(trip, transferShard, poisonCmd); err == nil {
-		t.Fatal("SyncPropose of the poisoned command returned nil; the latch never tripped")
-	}
-	if !waitUntil(transferWait, func() bool {
-		return h.engine.GetNode(transferShard).IsFailed()
-	}) {
-		t.Fatalf("leader %d's shard never failed", x)
-	}
-
+	// The latch is checked before leadership, so x need not lead any more.
 	target := x%3 + 1
 	ctx, cancel := context.WithTimeout(context.Background(), transferWait)
 	defer cancel()
-	if err := h.RequestLeaderTransfer(ctx, transferShard, target); !errors.Is(err, ErrShardFailed) {
+	if err := c.hosts[x-1].RequestLeaderTransfer(ctx, transferShard, target); !errors.Is(err, ErrShardFailed) {
 		t.Fatalf("RequestLeaderTransfer on a failed shard = %v (%T); want ErrShardFailed", err, err)
 	}
 }
