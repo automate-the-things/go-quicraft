@@ -10235,6 +10235,17 @@ func (h *Host) advanceImportLogFloor(shardID, replicaID, index uint64) error {
 	// the floor is already advanced (a re-import of the same artifact is then
 	// refused as out of date). Log it for the operator instead.
 	if compactErr := h.logdb.Compact(shardID, replicaID); compactErr != nil {
+		// A compaction that stopped the log store (a failed directory flush
+		// after its unlinks) still leaves the restore complete, but every
+		// later write is refused until the host restarts. Say so: the
+		// warning below would read as if nothing needed doing.
+		if errors.Is(compactErr, waldb.ErrDBPoisoned) {
+			h.logger.Error("imported snapshot recorded and log floor advanced, but "+
+				"the log store has stopped after WAL segment garbage collection; "+
+				"the host must be restarted before the shard can write again",
+				"shard_id", shardID, "replica_id", replicaID, "error", compactErr)
+			return nil
+		}
 		h.logger.Warn("imported snapshot recorded and log floor advanced, but WAL "+
 			"segment garbage collection failed; the restore is complete and the "+
 			"obsolete segments will be reclaimed by a later compaction",
