@@ -197,9 +197,12 @@ func TestReencrypt_AcceptsAnAbsentOrEmptyDestination(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		create bool
+		lock   bool
 	}{
 		{name: "absent", create: false},
 		{name: "empty", create: true},
+		// A lock file left by an earlier open does not make it non-empty.
+		{name: "only the lock file", create: true, lock: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srcDir := filepath.Join(t.TempDir(), "wal")
@@ -208,6 +211,11 @@ func TestReencrypt_AcceptsAnAbsentOrEmptyDestination(t *testing.T) {
 			if tc.create {
 				if err := os.MkdirAll(dstDir, 0o700); err != nil {
 					t.Fatalf("MkdirAll: %v", err)
+				}
+			}
+			if tc.lock {
+				if err := os.WriteFile(filepath.Join(dstDir, walLockFilename), nil, 0o600); err != nil {
+					t.Fatalf("WriteFile lock: %v", err)
 				}
 			}
 			n, err := Reencrypt(srcDir, nil, dstDir, nil, nil)
