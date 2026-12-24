@@ -1137,7 +1137,8 @@ func (t *QUICTransport) CloseTarget(address string) bool {
 // closed: pooled outbounds, outbounds draining after a newer peer incarnation
 // was seen, dials whose peer proof exchange is still running, and inbound
 // connections, each matched by the node identity its certificate presented.
-// Each is closed once, with QUICErrMemberClosed and the redacted reason.
+// Each is closed once, with QUICErrMemberClosed and the redacted reason, and
+// calls that overlap count it once between them.
 //
 // The member stays a member, and unlike CloseTarget nothing else is
 // forgotten: its send queue, peer incarnation and remembered dial refusals
@@ -1203,12 +1204,21 @@ func (t *QUICTransport) CloseMember(identity string) int {
 
 	// Inbound connections are published once their handshake completes and
 	// before their proof exchange starts, so one still being verified is
-	// matched here too.
-	t.inboundConns.Range(func(k, _ any) bool {
-		if conn, ok := k.(*quic.Conn); ok && peerNodeIdentity(conn) == identity {
-			countLive(conn)
-			others = append(others, conn)
+	// matched here too. The entry stays for its owner to remove, so a call
+	// that overlaps this one can find it as well: both close it, and the one
+	// that claims it counts it. The claim comes after the liveness check: a
+	// call that claimed first could find the connection closed by the call it
+	// beat, and neither would count it.
+	t.inboundConns.Range(func(k, v any) bool {
+		conn, ok := k.(*quic.Conn)
+		if !ok || peerNodeIdentity(conn) != identity {
+			return true
 		}
+		if state, ok := v.(*inboundConnState); ok && conn.Context().Err() == nil &&
+			state.memberCloseCounted.CompareAndSwap(false, true) {
+			live++
+		}
+		others = append(others, conn)
 		return true
 	})
 
@@ -1680,6 +1690,11 @@ func (t *QUICTransport) revokeCheckConnections() {
 type inboundConnState struct {
 	// lastActive is the Unix-nanosecond time of the last frame header read, written atomically per frame.
 	lastActive atomic.Int64
+	// memberCloseCounted is set by the CloseMember call that counts the
+	// connection. The entry outlives the close until its owner removes it, so
+	// overlapping calls can both find it open; only the one that sets this
+	// counts it.
+	memberCloseCounted atomic.Bool
 }
 
 // touch stamps the connection as having just carried a frame.
