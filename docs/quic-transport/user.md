@@ -154,8 +154,9 @@ binary, have them present before the process starts and keep them present.
 it admits peers whose status cannot be determined, so a revoked node can keep
 connecting by making the responder look unreachable.
 
-CRLs hot-reload on content change, so replacing the file is enough; no restart
-and no signal. Live connections are re-checked every 30 seconds, so a revoked
+CRL files are read and verified again at every `CheckInterval` (60s), so
+replacing the file is enough; no restart and no signal. The content hash only
+decides whether `CRL reloaded` is logged. Live connections are re-checked every 30 seconds, so a revoked
 peer loses its existing sessions too.
 
 ## Task: size the limits
@@ -224,7 +225,9 @@ The transport's internals are not exported. You see it through the
   membership; it is never routine.
 - **`IncMessagesDropped` with `identity_mismatch`** is the outbound side: the
   peer at a replica's address does not present that replica's identity.
-- **`OnConnectionFailed`** fires for every failed dial, TLS refusals included.
+- **`OnConnectionFailed`** fires for every dial that fails after the address
+  was resolved, TLS refusals included; a malformed or unresolvable address
+  fires no event.
 - **`OnPeerVerificationFailed`** (not in 1.0.0-rc.2) fires for every peer the
   peer-verification hook refused, in either direction; see the next task.
 
@@ -514,7 +517,11 @@ CPU-starved.
 `MaxSnapshotReceiveMemory` bound. Snapshot transfers use their own streams
 outside the stream pool, so they do not block replication, but they use the
 bandwidth you allow them. The rate applies to each transfer, so the total is
-the rate times `MaxConcurrentSnapshotReceives`: 1 GB/s by default.
+the rate times `MaxConcurrentSnapshotReceives`: 1 GB/s by default. A transfer
+is held in memory, and one sending host gets ceil(n/2) of the n receive slots
+and the same share of `MaxSnapshotReceiveMemory` (512 MiB by default); a larger
+snapshot is refused on every attempt. Set `MaxSnapshotReceiveMemory` to more
+than about twice your largest snapshot.
 
 **The process panics inside the QUIC library under `GODEBUG=fips140=only`.**
 Your `quic-go` is older than v0.60.0. go-quicraft requires v0.67.0, so this

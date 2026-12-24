@@ -1095,6 +1095,10 @@ The `snapshotReceiver` enforces host-wide limits:
   accepted chunk for the whole transfer. Charging the frame length alone
   under-counts residency by roughly 2.6x for minimum-size chunks and lets
   concurrent transfers hold multiples of the configured budget.
+  `TransportConfig.Validate` refuses a value above 0 but below
+  `proto.MaxSnapshotChunkDataLen` plus 64 KiB, the memory one largest chunk
+  needs; 0 selects the default. Both budget rejections name
+  `MaxSnapshotReceiveMemory`, and the per-peer one names the share.
 - **MaxSnapshotReceiveRate** (default 256 MB/s): the receive loop paces chunk
   reads by sleeping proportional to each chunk's size (`rateLimitChunkSleep`).
   This one is not host-wide: it paces each transfer separately, so the
@@ -1109,7 +1113,10 @@ quorum:
 - `maxPerPeerMemory`, derived from the global budget in the same proportion
   (`perPeerSnapshotMemory`), floored so one maximum-size legal chunk always
   fits and clamped to the global budget. Without it a peer entitled to two of
-  four slots could still charge the *whole* budget against either one.
+  four slots could still charge the *whole* budget against either one. At the
+  defaults the share is 512 MiB: a larger snapshot is refused on every
+  attempt, so size the budget at more than n/ceil(n/2) (about 2) times the
+  largest snapshot.
 
 Both are keyed on `snapshotFairnessKey`, derived from the peer's authenticated
 certificate rather than from anything the peer picks per connection. Keying a
