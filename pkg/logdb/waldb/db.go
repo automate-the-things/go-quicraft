@@ -1000,6 +1000,14 @@ func Open(dir string, opts ...Option) (*DB, error) {
 	}
 	db.retired = retired
 
+	return db.openAndRecover(dir, o, releaseLock)
+}
+
+// openAndRecover is the part of Open that opens and recovers the shards,
+// purges retired replicas and reports the samples the open queued. It owns
+// the directory lock from here: every path out of it either returns the
+// store or releases the lock.
+func (db *DB) openAndRecover(dir string, o dbOptions, releaseLock func()) (*DB, error) {
 	// An open that does not return, because a collector called below
 	// panicked or ended its goroutine, closes the shards it opened and
 	// releases the lock, so the directory can be opened again. Every
