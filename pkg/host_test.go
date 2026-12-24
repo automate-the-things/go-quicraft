@@ -4744,10 +4744,9 @@ func TestOnReadyToRead_BatchAliasesResolvedWhenApplied(t *testing.T) {
 // if OnReadyToRead fires for a batchKey that has no aliases (because
 // OnReadIndexBatched was never called or the batchKey was deleted),
 // only the batchKey is completed. A subsequent OnReadIndexBatched for the
-// already-removed batch key must then FAIL the alias reads: aliases
-// are reachable only through the batch entry, so leaving them pending
-// would block deadline-less callers forever. This defensive path backs up
-// the fixed ordering (OnReadIndexBatched before Handle(ReadIndex)).
+// already-removed batch key puts the first alias in the batch key's place:
+// the step worker submits the batch key to raft after that call, so the
+// submission's confirmation reaches every alias.
 func TestOnReadyToRead_BatchAliasOrphanedWithoutRegistration(t *testing.T) {
 	cfg := testHostConfig(t)
 	h, err := NewHost(cfg, WithMemoryLogDB(), WithoutTransport(), WithoutEncryption())
@@ -4795,27 +4794,36 @@ func TestOnReadyToRead_BatchAliasOrphanedWithoutRegistration(t *testing.T) {
 		t.Errorf("batchKey result.Value = %d, want 10", result.Value)
 	}
 
-	// Now call OnReadIndexBatched. The batchKey is already gone, so the
-	// aliases can never be confirmed — they must be failed and removed
-	// rather than left to orphan.
+	// Now call OnReadIndexBatched. The batchKey is already gone, but both
+	// step worker paths submit it to raft after this call, so its
+	// confirmation still comes: the first alias takes the batch key's place
+	// and the other attaches to it, instead of ending at once.
 	cb.OnReadIndexBatched(1, 400, []uint64{401, 402})
-
-	ns.pendingReadsMu.Lock()
-	_, has401 := ns.pendingReads[401]
-	_, has402 := ns.pendingReads[402]
-	ns.pendingReadsMu.Unlock()
-	if has401 || has402 {
-		t.Error("aliases attached to a removed batch key must be failed and removed, not orphaned")
-	}
 	for i, rs := range []*RequestState{rsAlias1, rsAlias2} {
 		select {
 		case aliasResult := <-rs.ResultC():
-			if !errors.Is(aliasResult.Err, ErrTimeout) {
-				t.Errorf("alias %d result.Err = %v, want ErrTimeout", i, aliasResult.Err)
+			t.Fatalf("alias %d ended before the batch was answered: %v", i, aliasResult.Err)
+		default:
+		}
+	}
+
+	// The submission's confirmation completes both aliases.
+	cb.OnReadyToRead(1, []proto.ReadyToRead{{Key: 400, Index: 20}})
+	for i, rs := range []*RequestState{rsAlias1, rsAlias2} {
+		select {
+		case aliasResult := <-rs.ResultC():
+			if aliasResult.Err != nil || aliasResult.Value != 20 {
+				t.Errorf("alias %d result = %+v, want read index 20", i, aliasResult)
 			}
 		default:
-			t.Errorf("alias %d was not completed", i)
+			t.Errorf("alias %d was not completed by the batch's confirmation", i)
 		}
+	}
+	ns.pendingReadsMu.Lock()
+	remaining := len(ns.pendingReads)
+	ns.pendingReadsMu.Unlock()
+	if remaining != 0 {
+		t.Errorf("pendingReads has %d entries, want 0", remaining)
 	}
 
 	rsBatch.Release()
