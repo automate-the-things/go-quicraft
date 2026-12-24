@@ -227,6 +227,17 @@ type QUICTransport struct {
 	// rather than leave them to the grace timer. Guarded by connMu.
 	draining map[*quic.Conn]string
 
+	// pending holds the outbound connections dialAndPool has dialed and
+	// pinned but not yet pooled: each is added once its handshake and the
+	// identity pin pass, before the peer proof exchange starts, so
+	// CloseMember sees a dial that is still being verified. The value is the
+	// node identity the connection presented. dialAndPool pools a connection
+	// only if its entry is still here, in the same critical section that
+	// removes it; an entry CloseMember took out is a connection it has
+	// closed, and the dial fails. Every other exit of dialAndPool removes the
+	// entry. Guarded by connMu.
+	pending map[*quic.Conn]string
+
 	dialGroup singleflight.Group
 
 	// dialReports orders the connection events of consecutive dials to one
@@ -677,6 +688,7 @@ func NewQUICTransport(
 		connPeer:        make(map[*quic.Conn]string),
 		connEpoch:       make(map[string]uint64),
 		draining:        make(map[*quic.Conn]string),
+		pending:         make(map[*quic.Conn]string),
 		bootEpoch:       newBootEpoch(),
 		peerEpoch:       make(map[string]*peerIncarnation),
 		sendQueues:      make(map[string]*sendQueue),
