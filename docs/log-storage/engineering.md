@@ -1126,9 +1126,9 @@ whose segment collection unlinked segments without a directory flush proving
 the unlinks: it keeps its new segment, whose number is the only record that
 the numbers below it were used. A crash can bring an unlinked segment back,
 and the next open must still write above it. An open that does not return,
-because a metrics collector panicked or ended its goroutine, closes its
-shards and releases the directory lock the same way; the samples the open
-queued reach the collector only after it has finished.
+because the metrics collector or a file system call panicked or ended its
+goroutine, closes its shards and releases the directory lock the same way; the
+samples the open queued reach the collector only after it has finished.
 
 ### Scanning a segment
 
