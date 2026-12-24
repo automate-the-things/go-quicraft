@@ -149,11 +149,7 @@ type MetricsConfig struct {
 // dedicated dispatcher goroutine that holds no engine lock, so a listener may
 // call any Host API from them except Close, including the synchronous
 // StopShard. Close waits for the dispatcher, so a listener that calls it waits
-// for itself. So does a listener that waits for a later notification, which
-// the same goroutine must deliver: Host.ExecuteOnLeader called from
-// OnLeaderUpdated with LeaderID 0 waits for the next OnLeaderUpdated, and
-// returns only when its context ends or the shard or host stops. Move work
-// that waits for a later notification to another goroutine. They are
+// for itself. They are
 // delivered FIFO by that one goroutine and are therefore ordered per shard.
 // The queue is bounded and never blocks the producer: a refused leader change
 // or readiness is re-published on the next tick, and any other refused
@@ -408,8 +404,7 @@ type HostConfig struct {
 	// ShutdownTimeout is the maximum time to wait for graceful shutdown.
 	// Default: 30s.
 	//
-	// It bounds Drain and, in Host.Close, the leadership hand-off and the
-	// drain together. Host.Close additionally waits, with NO timeout,
+	// It bounds Drain ONLY. Host.Close additionally waits, with NO timeout,
 	// for every in-flight SM.Apply to return: the apply worker's shutdown
 	// joins its per-shard goroutines, and one parked inside a user state
 	// machine's Apply never returns. A state machine that blocks in Apply
@@ -470,10 +465,9 @@ type HostConfig struct {
 	NotifyCommit bool
 
 	// HostID is the unique host identifier. When empty, it is loaded from
-	// NodeHostDir/host.id, or, when that file does not exist, generated as 16
-	// random bytes hex-encoded (32 characters) and written there. A file that
-	// is unreadable or malformed is refused with *HostInitError and never
-	// overwritten.
+	// NodeHostDir/host.id, or, when that file cannot be read (absent,
+	// unreadable or malformed), generated as 16 random bytes hex-encoded (32
+	// characters) and written there, replacing any existing file.
 	HostID string
 
 	// EventListener holds per-type event callbacks. Nil means no events
@@ -495,10 +489,9 @@ type HostConfig struct {
 	// MaxRetainedEpochs is the maximum number of old encryption key
 	// epochs to retain after rotation. Epochs older than
 	// currentEpoch - MaxRetainedEpochs are purged from memory.
-	// An epoch that retained data still needs is never purged.
-	// Zero means a rotation purges nothing. Whatever the value, saving a
-	// snapshot purges the epochs that no retained log record or snapshot
-	// needs.
+	// Zero means a rotation purges nothing: only a snapshot save of a shard
+	// that uses the WithBarrier barrier purges epochs, those it no longer
+	// needs. When every shard has a barrier of its own, none is purged.
 	// Default: 0.
 	MaxRetainedEpochs uint64
 
@@ -588,7 +581,7 @@ func (hc *HostConfig) Validate() error {
 		}
 	}
 	if hc.KeyRotationInterval > 0 && hc.MaxRetainedEpochs == 0 {
-		slog.Warn("KeyRotationInterval is set but MaxRetainedEpochs is 0: all epochs will be retained (unbounded growth)",
+		slog.Warn("KeyRotationInterval is set but MaxRetainedEpochs is 0: rotation purges nothing; only a snapshot save of a shard that uses this barrier purges unneeded epochs, which otherwise accumulate",
 			"key_rotation_interval", hc.KeyRotationInterval,
 		)
 	}

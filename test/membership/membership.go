@@ -350,9 +350,11 @@ func IsRetryable(err error) bool {
 // point of use, and both may report a transient error, which is treated as
 // "ask again".
 //
-// An attempt that returns nil is not taken at its word: Drive returns nil only
-// once a read within the same budget shows the change, as the Try functions
-// promise.
+// An attempt that returns nil is the end of the loop: the request reports
+// success only after its entry was applied. No read follows it, because the
+// change may have grown the quorum. After a second voter joins a one-voter
+// shard, no linearizable read succeeds until the caller starts that replica,
+// and the caller starts it only once Drive has returned.
 func Drive(
 	desc string,
 	budget time.Duration,
@@ -369,7 +371,7 @@ func Drive(
 		err := attempt(ctx)
 		cancel()
 		if err == nil {
-			return confirmSuccess(desc, budget, deadline, readMembership, confirm)
+			return nil
 		}
 
 		// Latch the bit for the whole loop, not just this attempt: the entry
@@ -422,46 +424,6 @@ func attemptBudget(deadline time.Time) time.Duration {
 		remaining = RetryInterval
 	}
 	return remaining
-}
-
-// confirmSuccess is what Drive does after an attempt reported success: it
-// reads the membership until a read shows the change, within the loop's
-// deadline. A read that shows the change absent fails at once, because a
-// change that committed is in every linearizable read after it; a read that
-// fails is asked again, and a budget that runs out before any read settles it
-// is an ExhaustedError carrying the last read's error.
-func confirmSuccess(
-	desc string,
-	budget time.Duration,
-	deadline time.Time,
-	readMembership func(context.Context) (*quicraft.Membership, error),
-	confirm Confirm,
-) error {
-	lastErr := quicraft.ErrTimeout
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), attemptBudget(deadline))
-		m, err := readMembership(ctx)
-		cancel()
-		if err == nil {
-			landed, conflict := confirm(m)
-			if conflict != nil {
-				return &FailedError{Desc: desc, Err: conflict}
-			}
-			if landed {
-				return nil
-			}
-			if m != nil {
-				return &FailedError{Desc: desc, Err: errors.New(
-					"the attempt reported success but a linearizable read of the membership does not show the change")}
-			}
-		} else {
-			lastErr = err
-		}
-		if !time.Now().Before(deadline) {
-			return &ExhaustedError{Desc: desc, Budget: budget, Last: lastErr}
-		}
-		waitBriefly(RetryInterval)
-	}
 }
 
 // observe takes one linearizable membership read and asks confirm about it.
@@ -521,9 +483,9 @@ func resolved(
 // as its node identity (the value the new node reports from Host.NodeIdentity;
 // required on a host with a transport, see config.Config.RequireMemberIdentities),
 // through whichever replica leads shardID at each attempt, and returns nil once
-// a linearizable read of the membership shows it there. It is AddNode's
-// error-returning form, for callers with resources to release before failing
-// the test.
+// a request succeeds or, after one whose outcome is unknown, a linearizable
+// read of the membership shows it there. It is AddNode's error-returning form,
+// for callers with resources to release before failing the test.
 func TryAddNode(resolve proposer.Resolver, shardID, replicaID uint64, addr, identity string, budget time.Duration) error {
 	attempt, read := resolved(resolve, shardID, func(ctx context.Context, h *quicraft.Host) error {
 		return h.SyncRequestAddNodeWithIdentity(ctx, shardID, replicaID, addr, identity, 0) //quicraft:direct-config-change the single attempt Drive is built from
@@ -534,8 +496,9 @@ func TryAddNode(resolve proposer.Resolver, shardID, replicaID uint64, addr, iden
 
 // TryAddObserver adds replicaID as a non-voting observer at addr, committing
 // identity as its node identity, through whichever replica leads shardID at
-// each attempt, and returns nil once a linearizable read of the membership
-// shows it there. It is AddObserver's error-returning form.
+// each attempt, and returns nil once a request succeeds or, after one whose
+// outcome is unknown, a linearizable read of the membership shows it there. It
+// is AddObserver's error-returning form.
 func TryAddObserver(resolve proposer.Resolver, shardID, replicaID uint64, addr, identity string, budget time.Duration) error {
 	attempt, read := resolved(resolve, shardID, func(ctx context.Context, h *quicraft.Host) error {
 		return h.SyncRequestAddObserverWithIdentity(ctx, shardID, replicaID, addr, identity, 0) //quicraft:direct-config-change the single attempt Drive is built from
@@ -547,8 +510,9 @@ func TryAddObserver(resolve proposer.Resolver, shardID, replicaID uint64, addr, 
 // TryPromoteNode promotes the observer replicaID at addr to a full voting
 // member — an AddNode for the same replica ID, address and identity — through
 // whichever replica leads shardID at each attempt, and returns nil once a
-// linearizable read of the membership shows it as a voter. It is
-// PromoteNode's error-returning form.
+// request succeeds or, after one whose outcome is unknown, a linearizable read
+// of the membership shows it as a voter. It is PromoteNode's error-returning
+// form.
 func TryPromoteNode(resolve proposer.Resolver, shardID, replicaID uint64, addr, identity string, budget time.Duration) error {
 	attempt, read := resolved(resolve, shardID, func(ctx context.Context, h *quicraft.Host) error {
 		return h.SyncRequestAddNodeWithIdentity(ctx, shardID, replicaID, addr, identity, 0) //quicraft:direct-config-change the single attempt Drive is built from
@@ -558,8 +522,9 @@ func TryPromoteNode(resolve proposer.Resolver, shardID, replicaID uint64, addr, 
 }
 
 // TryDeleteNode removes replicaID through whichever replica leads shardID at
-// each attempt, and returns nil once a linearizable read of the membership
-// shows it holding no role. It is DeleteNode's error-returning form.
+// each attempt, and returns nil once a request succeeds or, after one whose
+// outcome is unknown, a linearizable read of the membership shows it holding no
+// role. It is DeleteNode's error-returning form.
 func TryDeleteNode(resolve proposer.Resolver, shardID, replicaID uint64, budget time.Duration) error {
 	attempt, read := resolved(resolve, shardID, func(ctx context.Context, h *quicraft.Host) error {
 		return h.SyncRequestRemoveNode(ctx, shardID, replicaID, 0) //quicraft:direct-config-change the single attempt Drive is built from

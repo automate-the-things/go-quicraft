@@ -16,9 +16,8 @@
   without a refusal.
 - A shard's limiter now ticks on every replica and while quiesced, so a
   snapshot that frees a full shard's log ends its refusals.
-- A shard whose counted bytes are zero always passes its own limit with one
-  entry, however large; a host at its limit still refuses it with
-  `ErrSystemBusy`. A shard limit below two maximum frames (32 MiB) is logged
-  once at start.
+- A shard whose counted bytes are zero always admits one entry, however
+  large. A shard limit below two maximum frames (32 MiB) is logged once at
+  start.
 - A follower's size report is kept for two report intervals, and a new
   leader keeps the size of the entries it still holds.

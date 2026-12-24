@@ -145,8 +145,10 @@ const (
 // the leader's remote paused in snapshot state until the follower
 // acknowledges or the snapshotTransferTicks backstop runs out. An install a
 // receive injects goes through deliverWithRetry and DeliverLocalTo instead,
-// bound to the node the receive was admitted on. Callers run on snapshot/transport
-// goroutines, never on a step worker, so the bounded sleep is safe. Returns
+// bound to the node the receive was admitted on. Callers run on
+// goroutines of their own, never on an engine worker, so the bounded sleep is
+// safe: SendSnapshot starts them, and they report a transfer's outcome or a
+// refused request through notifySnapshotStatus. Returns
 // false when delivery still failed after all attempts (shard unloaded, or a
 // persistently saturated inbox).
 func deliverSnapshotControl(eng snapshotCtrlDeliverer, shardID uint64, msg proto.Message) bool {

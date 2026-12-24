@@ -195,8 +195,7 @@ not a `HostConfig` field. The mode is reported as
 `NewHost` builds its logger from `LogConfig` unless `WithLogger` supplies one.
 `NewLogger` writes to stderr through `slog.NewTextHandler` or
 `slog.NewJSONHandler`. `SetDefaultLogger` installs that logger as the `slog`
-default. The host's own messages and those of the state machine adapter
-(`pkg/internal/rsm`) go to the host logger; lower layers (engine,
+default. The host's own messages go to the host logger; lower layers (engine,
 transport, WAL, seal) log through `slog.Default()`.
 
 ### `config.EventListener` (`HostConfig.EventListener`)
@@ -283,18 +282,6 @@ otherwise the series is a host-level aggregate.
 | `quicraft_security_unauthorized_snapshots_dropped_total` | counter | `shard_id` |
 | `quicraft_metrics_per_shard_enabled` | gauge | none |
 
-Three histograms are easy to misread:
-
-- `quicraft_raft_commit_latency_seconds` runs from the step worker's hand-off
-  to the end of the durable local log save. Every replica observes it,
-  followers included. It does not cover proposal queueing or the wait for a
-  quorum; `quicraft_raft_proposal_latency_seconds` covers the whole proposal.
-- `quicraft_raft_apply_latency_seconds` is the time spent in the state
-  machine's apply calls. It does not cover the wait in the apply queue.
-- `quicraft_raft_commit_batch_size` is the number of shard updates in one
-  commit-worker save, one per shard with work. It is not a number of log
-  entries.
-
 The `_detailed_` counters are registered but stay at zero unless
 `PrometheusMetricsCollector.EnablePerMessageMetrics` is set to `true` after
 construction. They are a debugging surface: expensive, and not for a standing
@@ -357,7 +344,7 @@ carry the recovered value as `panic`, formatted with `fmt.Sprint`, except
 | `quicraft: panic recovered in MetricsCollector; metric discarded, consensus unaffected` | `safeMetricsCollector`, at the 1st, 2nd, 4th, 8th, ... panic | `op`, `recovered_panics`, `stack` |
 | `key rotation loop panic recovered, restarting`, `pending sweep loop panic recovered, restarting` | host | |
 | `shard halted: failure latch tripped, refusing reads and proposals until the shard is reloaded` | host | `shard_id`, `replica_id`, `error` |
-| `panic recovered in a resilient run; resuming it` | shutdown/cleanup paths | |
+| `user code ended a resilient run; resuming it` | shutdown/cleanup paths, on a panic or a `runtime.Goexit` | `panic` (the panic value, or `ErrGoexit`) |
 
 A shard failure additionally reaches `EventListener.OnShardFailed` with the
 typed cause in `ShardFailedInfo.Err` (`WorkerPanicError`, `SMPanicError` and

@@ -52,10 +52,9 @@ type nodeKey struct {
 }
 
 // metaSegments records the segment ID holding the latest durable State,
-// Snapshot, Bootstrap, Compaction-marker and log-hold record for a single node.
-// These record types are not tracked by any entry index, so the shard pins
-// their segments here to prevent segment garbage collection from deleting the
-// sole durable copy.
+// Snapshot, Bootstrap and Compaction-marker record for a single node. These record types are not tracked by any entry index, so the
+// shard pins their segments here to prevent segment garbage collection from
+// deleting the sole durable copy.
 //
 // Each record type carries an explicit presence flag rather than treating a
 // zero ID as "none": segment IDs are 0-based, so segment 0 is a valid pin and
@@ -261,6 +260,11 @@ type dbOptions struct {
 	diskMonOpts     []DiskMonitorOption
 	metrics         LogDBMetrics
 	fs              FS
+	// requireEmpty makes Open refuse, under the directory lock, a root that
+	// holds anything but the lock file. Re-encryption sets it for the
+	// destination only: its early check runs before the lock is taken, and a
+	// writer that fills the directory in between is caught here.
+	requireEmpty bool
 }
 
 // defaultDBOptions returns options with production defaults.
@@ -423,6 +427,17 @@ const (
 
 // gate checks the closed and poisoned flags and, when both are clear, tells
 // gateHook which gate the writer passed.
+//
+// Its poisoned refusal is the BARE ErrDBPoisoned sentinel, and it is the only
+// place in this package that returns the sentinel unjoined. Every write calls
+// a gate before it writes a byte, so a bare ErrDBPoisoned from any write means
+// the write was refused and nothing of it reached a segment. A failure after a
+// byte was written (a failed fdatasync in SaveState's sync phase or a
+// standalone write's rollbackStandalone, a rollback that could not be proven
+// durable in rollbackShard) joins the sentinel with its cause. Callers rely on
+// the difference (an import keeps its snapshot directory only for the joined
+// form), so keep both: never return a sync or rollback failure as the bare
+// sentinel, and never join a cause onto the gate's refusal.
 func (db *DB) gate(stage gateStage) error {
 	if db.closed.Load() {
 		return logdb.ErrClosed
@@ -614,15 +629,15 @@ type walShard struct {
 	pinnedEpochs map[uint64]struct{}
 
 	// metaSegments tracks, per node, the segment ID that holds the latest
-	// durable State, Snapshot, Bootstrap, Compaction-marker and log-hold
-	// record. Unlike entries, these record types are never tracked by any
-	// entry index, so without this pin a segment whose entries have all been
-	// compacted away could be garbage-collected even though it still holds the
-	// sole durable copy of a node's State/Snapshot/Bootstrap/Compact/Hold
-	// record. Compact and the node-removal reclaim (reclaimSegmentsLocked)
-	// fold these IDs into their live-segment set before running GC. The
-	// presence flags, not a zero ID, say whether a record has landed for that
-	// node. Last write wins. Protected by dataMu.
+	// durable State, Snapshot, Bootstrap and Compaction-marker record. Unlike
+	// entries, these record types are never tracked by any entry index, so
+	// without this pin a segment whose entries have all been compacted away
+	// could be garbage-collected even though it still holds the sole durable
+	// copy of a node's State/Snapshot/Bootstrap/Compact marker. Compact and
+	// the node-removal reclaim (reclaimSegmentsLocked) fold these
+	// IDs into their live-segment set before running GC. A zero ID means no
+	// such record has landed for that node. Last write wins. Protected by
+	// dataMu.
 	metaSegments map[nodeKey]metaSegments
 
 	// committedSegmentHWM is the highest segment ID whose records are all
@@ -762,12 +777,14 @@ func resolveBarrierContextBinding(dir string, barrier WALBarrier) error {
 // directory, and MkdirAll may create several levels: fsyncing only the root's
 // immediate parent leaves the intermediate dirents un-durable, so a crash after
 // an acked SaveState can take the whole tree with it (the node then boots with
-// no term and no vote). The deepest PRE-EXISTING ancestor is recorded first so
-// the sync walk covers exactly the created chain. Idempotent for an existing
-// WAL.
+// no term and no vote). The deepest PRE-EXISTING ancestor is recorded first and
+// its parent synced; each missing level is then created only after the entry
+// above it is durable, and the directory holding its entry is synced before
+// the next level. Idempotent for an existing WAL, and a repeat after a failed
+// or killed creation of several levels makes every level durable.
 //
-// Under noSync it does nothing: Open creates a missing root itself, without
-// syncing.
+// Under noSync the directory is left to be created lazily on first write, which
+// is why a fresh noSync database may have no root to stamp geometry into yet.
 func createWALRoot(o dbOptions, dir string) error {
 	if o.noSync {
 		return nil
@@ -806,8 +823,9 @@ func createWALRoot(o dbOptions, dir string) error {
 // never prove the format of, bricking the directory on the next Open with no record of
 // why. Failing here leaves the directory empty and names the cause.
 //
-// Open has already created the root. One that is still missing is created here
-// rather than skipping the stamp: skipping it means the directory carries no
+// Under noSync (tests only) createWALRoot leaves the root to be created lazily by
+// the first write, so the directory may not exist yet. The root is created here
+// rather than skipping the stamp: skipping it means a noSync directory carries no
 // format for its whole first life. Only the root is created; the shard
 // directories stay lazy.
 func establishWALFormat(o dbOptions, dir string) error {
@@ -920,6 +938,21 @@ func Open(dir string, opts ...Option) (*DB, error) {
 		if err := lock.Close(); err != nil {
 			slog.Debug("waldb: releasing the directory lock after a failed open failed",
 				"dir", dir, "error", err)
+		}
+	}
+
+	// A destination that must be empty is checked under the lock, before the
+	// format marker is read or written: what an earlier holder left is never
+	// replayed or added to.
+	if o.requireEmpty {
+		found, _, scanErr := scanWALRoot(o.fs, dir)
+		if scanErr != nil {
+			releaseLock()
+			return nil, &DBOpenError{Dir: dir, Err: scanErr}
+		}
+		if found != "" {
+			releaseLock()
+			return nil, &walRootNotEmptyError{dir: dir, found: found}
 		}
 	}
 
@@ -1215,10 +1248,9 @@ func (db *DB) validateBatchLocked(updates []logdb.Update) error {
 		}
 		shard := db.getShard(u.ShardID)
 		key := nodeKey{ShardID: u.ShardID, ReplicaID: u.ReplicaID}
-		floor, ok := shard.compactedTo[key]
-		if !ok {
-			continue
-		}
+		// A node with no recorded floor has floor 0: every log starts at
+		// index 1, so an entry at index 0 is refused as memdb refuses it.
+		floor := shard.compactedTo[key]
 		if first := u.Entries[0].Index; first <= floor {
 			return &logdb.EntriesBelowCompactionFloorError{
 				ShardID:     u.ShardID,
@@ -1442,9 +1474,8 @@ func (s *walShard) recover() error {
 		// new records would reuse the orphans' ID range, and any orphan that
 		// lingers on disk (a failed delete, or a deletion resurrected by a
 		// crash before the directory fsync) would be ordered AFTER freshly
-		// written segments on the next recovery — its stale state record would
-		// be merged as the last one and could replace the vote of the same
-		// term and the commit index.
+		// written segments on the next recovery — its stale HardState would
+		// win last-writer-wins replay and regress term/vote.
 		if segID >= s.nextSegmentID {
 			s.nextSegmentID = segID + 1
 		}
@@ -1543,7 +1574,7 @@ func (s *walShard) recover() error {
 				// before the low segment is cut, and encoding that here means a
 				// future relaxation of the non-final rule cannot silently skip
 				// it. Repair, which shares this code, does pass a non-empty set.
-				if dErr := s.discardSegmentsAbove(segIDs[i+1:]); dErr != nil {
+				if _, dErr := s.discardSegmentsAbove(segIDs[i+1:]); dErr != nil {
 					return dErr
 				}
 				if tErr := s.truncateCorruptSegment(segID, cleanEnd); tErr != nil {
@@ -1762,6 +1793,10 @@ func (s *walShard) reconcileCompactionFloors() error {
 // segment before replay, so even a lingering orphan can never be ordered
 // after freshly written segments.
 //
+// It returns the IDs, in the order given, of the orphans it removed, found
+// absent or emptied, also when it fails: Repair reports them as the segments
+// it destroyed before it stopped. recover() needs only the error.
+//
 // Clearing meta pins is purely tidiness. A pin set during replay of a
 // now-discarded higher segment would otherwise survive as a phantom: a
 // non-existent segment ID that addMetaSegmentsToLive folds into liveSegments,
@@ -1769,23 +1804,26 @@ func (s *walShard) reconcileCompactionFloors() error {
 // rollbackShard does NOT need this same cleanup: meta pins are set only at the
 // Phase-3 commit point, after a successful durable write, so a rolled-back
 // batch never reached the point of setting a pin in the first place.
-func (s *walShard) discardSegmentsAbove(orphans []uint64) error {
+func (s *walShard) discardSegmentsAbove(orphans []uint64) ([]uint64, error) {
 	if len(orphans) == 0 {
-		return nil
+		return nil, nil
 	}
+	discarded := make([]uint64, 0, len(orphans))
 	for _, segID := range orphans {
 		delete(s.knownSegments, segID)
 		s.clearMetaSegmentPins(segID)
 		name := filepath.Join(s.dir, segmentFilename(segID))
 		err := s.fs.Remove(name)
 		if err == nil || errors.Is(err, fs.ErrNotExist) {
+			discarded = append(discarded, segID)
 			continue
 		}
 		slog.Warn("waldb: failed to delete orphaned segment after truncation recovery; truncating to zero length",
 			"dir", s.dir, "segment", segID, "error", err)
 		if tErr := s.truncateOrphanToZero(name); tErr != nil {
-			return &RecoveryError{SegmentID: segID, Err: tErr}
+			return discarded, &RecoveryError{SegmentID: segID, Err: tErr}
 		}
+		discarded = append(discarded, segID)
 	}
 	// The unlinks are not durable until the directory entry updates are, and
 	// this failure is FATAL rather than a warning. recover() happens to repeat
@@ -1799,9 +1837,9 @@ func (s *walShard) discardSegmentsAbove(orphans []uint64) error {
 		slog.Error("waldb: could not make the discard of orphaned WAL segments "+
 			"durable; their deletion may not survive a crash",
 			"dir", s.dir, "orphans", orphans, "error", err)
-		return err
+		return discarded, err
 	}
-	return nil
+	return discarded, nil
 }
 
 // truncateCorruptSegment cuts a segment back to the clean prefix that recovery
@@ -2205,10 +2243,10 @@ var ErrUnsupportedSnapshotCompression = errors.New(
 	"waldb: snapshot record declares an unsupported compression algorithm")
 
 // ErrUnsupportedMembershipVersion is returned when a current-format
-// snapshot record carries a membership section whose version byte is outside
-// the read set (acceptsMembershipSectionVersion). Fatal: the section's fields
-// cannot be located without knowing its layout, and accepting an empty
-// membership instead would strip the node's configuration.
+// snapshot record carries a membership section whose version byte is not
+// membershipSectionVersion. Fatal: the section's fields cannot be located
+// without knowing its layout, and accepting an empty membership instead
+// would strip the node's configuration.
 var ErrUnsupportedMembershipVersion = errors.New(
 	"waldb: snapshot record membership section has unsupported version")
 
@@ -2303,7 +2341,7 @@ const maxCmdLen = 8 * 1024 * 1024 // 8 MB
 func (s *walShard) replayEntries(data []byte, segID uint64) error {
 	pos := 0
 	// Track the batch's node key and index span so a leader-overwrite (the
-	// first replayed index already present in the entry map) can prune the
+	// first replayed index at or below the index's last entry) can prune the
 	// now-orphaned higher indices after the batch is stored — mirroring the
 	// write path (applyTo). idx.Append already truncates the superseded index
 	// suffix, but the entry MAP would otherwise retain indices above the
@@ -2378,10 +2416,17 @@ func (s *walShard) replayEntries(data []byte, segID uint64) error {
 
 		// Update the entry index. The record's first entry is where a
 		// replacing batch truncates, so the replaced segments are noted
-		// there, as on the write path.
+		// there, as on the write path. A leader-overwrite is detected at the
+		// same point, against the index's last entry before the append: at
+		// or below it, the batch supersedes an earlier one at the same node,
+		// also when it starts below the first stored entry.
 		idx := s.getOrCreateIndex(key)
 		if !batchStarted {
 			s.noteReplacedSuffix(key, idx, raftIndex, segID)
+			prevLast, hadEntries := idx.Last()
+			batchKey = key
+			overwrite = hadEntries && raftIndex <= prevLast.Index
+			batchStarted = true
 		}
 		idx.Append(indexEntry{
 			Index:     raftIndex,
@@ -2396,13 +2441,6 @@ func (s *walShard) replayEntries(data []byte, segID uint64) error {
 		if nodeEntries == nil {
 			nodeEntries = make(map[uint64]logdb.Entry)
 			s.entries[key] = nodeEntries
-		}
-		// Detect a leader-overwrite once, on the first replayed index: if it is
-		// already present the batch supersedes an earlier one at the same node.
-		if !batchStarted {
-			batchKey = key
-			_, overwrite = nodeEntries[raftIndex]
-			batchStarted = true
 		}
 		lastRaftIndex = raftIndex
 		s.putEntry(key, nodeEntries, logdb.Entry{
@@ -2488,26 +2526,29 @@ func (s *walShard) replayState(data []byte, segID uint64) error {
 // [NumRemovedIdentities:4]{ [ReplicaID:8][IdentityLen:4][Identity:N] }...
 const snapshotRecordBaseSize = 8 + 8 + 8 + 8 + 8 + 8 + 8 + 2 + 4 // 62 bytes
 
-// membershipSectionV1 is layout revision 1 of the membership section of a
-// snapshot record.
+// membershipSectionV1 is the one layout revision this binary reads or writes
+// for the membership section of a snapshot record.
 //
-// A layout change takes a new number and never reuses this one, and the build
-// that makes it still reads the previous layout. See "Format versioning" in
-// docs/compatibility/architecture.md.
+// It is 1 because the project is PRE-RELEASE and every format in the repository
+// is pinned at 1 until the first production release: a layout change is made in
+// place, the consuming repos are rebuilt to match, and development clusters are
+// wiped and re-synced rather than migrated. See the compatibility contract in the proto package comment.
 const membershipSectionV1 byte = 1
 
 // membershipSectionVersion is the layout revision this binary WRITES for the
 // membership section of a snapshot record, stored as the section's first byte.
-// Replay reads this revision and previousMembershipSectionVersion. It mirrors
-// the proto.Membership version byte and moves in lockstep with payloadTypeSnapshot:
+// Replay READS it and previousMembershipSectionVersion, a closed set (see
+// acceptsMembershipSectionVersion). It mirrors the
+// proto.Membership version byte and moves in lockstep with payloadTypeSnapshot:
 // the payload type discriminates records, this byte discriminates the section
 // within a record.
 //
-// A format with no in-band discriminator cannot be superseded, and a section
-// without the byte would begin at ConfigChangeID, whose low byte is
-// indistinguishable from a version. Refusing any value outside the read set
-// turns a version skew into a clean recovery failure instead of fields read at
-// the wrong offsets.
+// The byte is retained through the pinned period rather than dropped, for the
+// reason the proto package comment gives: a format with no in-band
+// discriminator cannot be superseded at 1.0, and a section that skipped it
+// would begin at ConfigChangeID, whose low byte is indistinguishable from a
+// version. Refusing anything outside that set turns a commit skew into a
+// clean recovery failure instead of fields read at the wrong offsets.
 const membershipSectionVersion byte = membershipSectionV1
 
 // previousMembershipSectionVersion is the second member of the closed read
@@ -2767,10 +2808,10 @@ func (s *walShard) replaySnapshot(data []byte, segID uint64) error {
 			"segment_id", segID, "remaining", len(data)-pos, "minimum", minMembershipSize)
 		return ErrTruncatedSnapshotRecord
 	}
-	// Defense in depth behind the payload-type gate: a section version outside
-	// the read set means the record is corrupt or was written by a build whose
-	// layout this one does not know, and its fields must not be interpreted at
-	// this layout's offsets.
+	// Defense in depth behind the payload-type gate, on EXACT equality: a
+	// section version other than the one this binary writes means the record is
+	// corrupt or was produced by a binary built from a different pre-release
+	// commit, and its fields must not be interpreted at this layout's offsets.
 	sectionVersion := data[pos]
 	if !acceptsMembershipSectionVersion(sectionVersion) {
 		slog.Error("waldb: snapshot record membership section has unsupported version",
@@ -3951,6 +3992,11 @@ func (p *pendingMemUpdates) applyTo(s *walShard) {
 			// the entries a replacing batch supersedes.
 			s.noteReplacedSuffix(eu.key, idx, eu.indexes[0].Index, eu.indexes[0].SegmentID)
 		}
+		// The index's last entry BEFORE the append decides whether the batch
+		// overwrites: a first new index at or below it truncates the index,
+		// also when it lies below the first stored entry, which the entry map
+		// does not hold.
+		prevLast, hadEntries := idx.Last()
 		idx.Append(eu.indexes...)
 
 		// Advance the commit high-water mark to the segment these entries
@@ -3969,13 +4015,13 @@ func (p *pendingMemUpdates) applyTo(s *walShard) {
 		if len(eu.entries) == 0 {
 			continue
 		}
-		// Detect a leader-overwrite (the first new index already has an entry):
-		// the index slice is truncated to the new suffix, but the entry MAP
-		// would otherwise retain the now-orphaned higher indices until
-		// compaction. Prune them so the leak is bounded. The O(n) scan runs
-		// only on actual overwrites (leader churn), not on normal appends.
-		firstIdx := eu.entries[0].Index
-		_, overwrite := nodeEntries[firstIdx]
+		// Detect a leader-overwrite (the first new index at or below the
+		// index's last entry before the append): the index slice is truncated
+		// to the new suffix, but the entry MAP would otherwise retain the
+		// now-orphaned higher indices until compaction. Prune them so the
+		// leak is bounded. The O(n) scan runs only on actual overwrites
+		// (leader churn), not on normal appends.
+		overwrite := hadEntries && eu.entries[0].Index <= prevLast.Index
 		for j := range eu.entries {
 			s.putEntry(eu.key, nodeEntries, eu.entries[j])
 		}
@@ -5426,6 +5472,32 @@ func (db *DB) removedNodes() []logdb.NodeInfo {
 	return result
 }
 
+// floorOnlyNodes lists the nodes that hold a compaction floor but that
+// ListNodeInfo does not return, because they have no entries, state,
+// bootstrap, snapshot or log hold. Such a node still carries information: its
+// floor is what refuses a start on a log that was compacted. A retired node is
+// left out, its floor must not come back through a copy.
+func (db *DB) floorOnlyNodes(listed []logdb.NodeInfo) []logdb.NodeInfo {
+	known := make(map[nodeKey]bool, len(listed))
+	for _, ni := range listed {
+		known[nodeKey{ShardID: ni.ShardID, ReplicaID: ni.ReplicaID}] = true
+	}
+	var result []logdb.NodeInfo
+	for i := 0; i < DefaultShardCount; i++ {
+		shard := db.shards[i]
+		shard.dataMu.RLock()
+		for key, floor := range shard.compactedTo {
+			if floor == 0 || known[key] || db.retired.contains(key) {
+				continue
+			}
+			known[key] = true
+			result = append(result, logdb.NodeInfo{ShardID: key.ShardID, ReplicaID: key.ReplicaID})
+		}
+		shard.dataMu.RUnlock()
+	}
+	return result
+}
+
 // ListNodeInfo returns all NodeInfo entries in the LogDB.
 func (db *DB) ListNodeInfo() ([]logdb.NodeInfo, error) {
 	if db.closed.Load() {
@@ -5953,7 +6025,7 @@ func (s *walShard) setHoldSegment(key nodeKey, segID uint64) {
 	s.metaSegments[key] = m
 }
 
-// clearMetaSegmentPins removes any State/Snapshot/Bootstrap/Compact/Hold pin that
+// clearMetaSegmentPins removes any State/Snapshot/Bootstrap/Compact pin that
 // points at segID, resetting both the field and its presence flag.
 // Used when a segment is discarded (truncation-recovery cleanup) so no
 // phantom pin to a non-existent segment lingers in metaSegments. An entry
@@ -6009,13 +6081,12 @@ func (s *walShard) advanceCommittedHWM(segID uint64) {
 	}
 }
 
-// addMetaSegmentsToLive folds every tracked State/Snapshot/Bootstrap/Compact/Hold
+// addMetaSegmentsToLive folds every tracked State/Snapshot/Bootstrap/Compact
 // segment ID for all live nodes into liveSegments. These record types are
 // never tracked by an entry index, so they must be pinned explicitly before
 // garbage collection or the sole durable copy of a node's
-// State/Snapshot/Bootstrap/Compact/Hold record could be deleted. This only READS
-// metaSegments, and every mutator of it holds s.mu, so holding s.mu alone is
-// sufficient exclusion (see walShard).
+// State/Snapshot/Bootstrap/Compact record could be deleted. This only READS metaSegments, and every mutator of it holds s.mu,
+// so holding s.mu alone is sufficient exclusion (see walShard).
 func (s *walShard) addMetaSegmentsToLive(liveSegments map[uint64]bool) {
 	for _, m := range s.metaSegments {
 		if m.hasState {

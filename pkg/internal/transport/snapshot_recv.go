@@ -498,13 +498,6 @@ func (sr *snapshotReceiver) transferBudget(chunkCount uint64) time.Duration {
 	return budget
 }
 
-// cancelSnapshotReadOnStop arms a watcher that resets the read side of an
-// inbound snapshot stream when the transport begins shutting down. receiveChunks
-// only observes stopC at loop boundaries and during the rate-limit sleep; while
-// it is blocked in ReadFrameHeader or io.ReadFull nothing else cancels it, so
-// Stop()'s ShutdownAndWait would stall behind the 30s per-frame deadline. This
-// mirrors cancelSnapshotWriteOnStop on the send side. The returned release func
-// must be called when the transfer ends.
 // readFailureReason is the reason a failed stream read is counted under:
 // shutdown when stopC is closed, because a stop of the transport cancels a
 // blocked read (see cancelSnapshotReadOnStop), and io_error otherwise.
@@ -517,6 +510,13 @@ func readFailureReason(stopC <-chan struct{}) snapshotRejectReason {
 	}
 }
 
+// cancelSnapshotReadOnStop arms a watcher that resets the read side of an
+// inbound snapshot stream when the transport begins shutting down. receiveChunks
+// only observes stopC at loop boundaries and during the rate-limit sleep; while
+// it is blocked in ReadFrameHeader or io.ReadFull nothing else cancels it, so
+// Stop()'s ShutdownAndWait would stall behind the 30s per-frame deadline. This
+// mirrors cancelSnapshotWriteOnStop on the send side. The returned release func
+// must be called when the transfer ends.
 func cancelSnapshotReadOnStop(stream *quic.Stream, stopC <-chan struct{}) func() {
 	if stream == nil {
 		return func() {}
@@ -727,7 +727,14 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 				truncated = true
 				break
 			}
-			sr.rejectSnapshot(hdr, readFailureReason(stopC), "chunk frame read failed", totalBytes, err)
+			// The header was read in full when its validation fails (bad
+			// magic, version, flags or length): that is a malformed frame
+			// from the peer, also while the transport is stopping.
+			reason := readFailureReason(stopC)
+			if isProtocolViolation(err) {
+				reason = snapshotRejectMalformed
+			}
+			sr.rejectSnapshot(hdr, reason, "chunk frame read failed", totalBytes, err)
 			return
 		}
 		// Chunk frames are always written with FlagNone; a compressed one
@@ -901,9 +908,9 @@ func (sr *snapshotReceiver) receiveChunks(stream chunkReader, hdr *SnapshotHeade
 		if err := sr.handler.HandleSnapshot(chunks, peer); err != nil {
 			// The transfer completed but the handler returned an error: a
 			// refused chunk set, a refusal (paused or stopped shard, sender
-			// not a member, identity mismatch, superseded install), or a
-			// recovery that could not be queued after the snapshot was
-			// recorded. It is logged and counted as io_error, but
+			// not a member, identity mismatch, superseded install), a
+			// failure to store the snapshot, or a recovery that could not be
+			// queued after the snapshot was recorded. It is logged and counted as io_error, but
 			// OnSnapshotRejected is not fired: that event fires only for a
 			// transfer that did not complete. A nil return (a duplicate or declined snapshot)
 			// is not a failure and is not counted.
@@ -1034,9 +1041,8 @@ func (sr *snapshotReceiver) rejectStream(reason snapshotRejectReason, detail str
 
 // notifyRejected delivers OnSnapshotRejected on the host's listener
 // dispatcher, the same delivery every other source of that event uses, so a
-// listener may call any Host API from it, including StopShard, except
-// Host.Close, which waits for the dispatcher, and a call that waits for a
-// later notification. A slow listener does not hold this receive goroutine.
+// listener may call any Host API from it, including StopShard, and a slow one
+// does not hold this receive goroutine.
 //
 // The host always installs the dispatcher before the transport starts. Only a
 // receiver built standalone by this package's tests has none, and there the

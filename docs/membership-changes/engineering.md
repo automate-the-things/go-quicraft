@@ -327,18 +327,14 @@ but store only entry metadata (Index/Term, no command payload). The durability
 trade-off is in
 [`../raft-consensus/engineering.md`](../raft-consensus/engineering.md#6-commit-calculation).
 
-## Per-shard authorization
+## Per-shard authorization is a deny-list
 
-An inbound message passes two checks. The first is a deny-list of removed-node
-tombstones: `Peer.IsRemoved`, `Peer.IsRemovedIdentity` and
-`Peer.PendingRemoval` refuse a removed replica or its key. The second binds the
-sender to the replica it names: its authenticated identity must match the one
-in the committed configuration. When that configuration does not name the
-replica, a pending config change in this replica's own log is asked, then
-`Config.MemberIdentities`. A sender none of the three names is refused
-(`unknown_member`). A joining replica therefore learns from
-`Config.MemberIdentities` who may send to it, and a member that recovers at a
-new address is accepted because its identity did not change. The `joining` flag exists for the two decisions an incomplete configuration
+Per-shard authorization is a removed-node TOMBSTONE deny-list (the
+etcd/Consul model), never a member allow-list. `Peer.IsRemoved` and
+`Peer.IsRemovedIdentity` answer it. Joining is therefore not an auth bypass: a
+replica the configuration has simply not heard of yet is not refused, which is
+what a joining node and a member that recovered at a new address both depend
+on. The `joining` flag exists for the two decisions an incomplete configuration
 cannot safely support (campaigning and the candidate test in
 `handleVoteRequest`), not to bypass authorization.
 
@@ -613,14 +609,11 @@ whose membership was seeded from the `StartShard` members map.
 
 **Metrics.** `SecurityMetrics.IncUnauthorizedMessageDropped(shardID, from,
 reason)` counts every inbound message refused by the sender gate. The reason
-set is closed: `removed_replica` (usually a removed node that has not noticed;
-it also counts a sender that a committed but not yet applied config change
-removes),
+set is closed: `removed_replica` (usually a removed node that has not noticed),
 `removed_identity` (a removed keypair claiming another replica ID; alert on
 it), `misrouted`, `unknown_member` (the benign window before a config change
 reaches this replica), `identity_mismatch` (a forged sender or a stale identity
-after a key change; never routine) and `missing_identity`. A message for a
-shard that is not loaded here is dropped at DEBUG and not counted. There is no
+after a key change; never routine) and `missing_identity`. There is no
 dedicated membership collector; watch the voting-member count against the 64
 cap.
 

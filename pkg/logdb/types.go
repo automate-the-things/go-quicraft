@@ -226,7 +226,7 @@ type Bootstrap struct {
 
 // LogHold is a replica's durable log hold: the replica must not vote or
 // campaign until its durable log reaches Index. It is a record of its own,
-// apart from the hard state, written with LogHoldStore.SaveLogHold.
+// apart from the hard state, written with LogDB.SaveLogHold.
 type LogHold struct {
 	// Index is the log index the replica must reach. It is never 0 in a
 	// stored hold; math.MaxUint64 means the replica is held and the index is

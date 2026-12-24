@@ -179,8 +179,7 @@ The options:
   new replica IDs. Never import with this option on a second host: each
   would run as a separate shard under the same shard ID. A list that names more
   than the importing replica, or a replica whose log goes past the snapshot, is
-  refused with `*ImportMembershipUnsafeError`. 1.0.0-rc.2 has neither refusal and
-  accepts both, so check them yourself there. Without the option the artifact's
+  refused with `*ImportMembershipUnsafeError`. Without the option the artifact's
   own member list is kept, which is what a restore of every replica needs.
 
 The refusals are the safety net:
@@ -194,8 +193,8 @@ The refusals are the safety net:
 | `*ImportDataDirMismatchError` | `WithImportDataDir` names a directory that is not this replica's |
 | `*ImportLayoutUnknownError` | the replica's record does not say where its data lives; pass `WithImportDataDir` |
 | `*ImportMembershipInvalidError` | the membership or identities cannot be used |
-| `*ImportMembershipUnsafeError` | (not in 1.0.0-rc.2) `WithImportMembership` names more than the importing replica, or the replica's log goes past the snapshot |
-| `*ImportWireVersionError` | (not in 1.0.0-rc.2) the shard's committed wire version is outside the versions this host speaks |
+| `*ImportMembershipUnsafeError` | `WithImportMembership` names more than the importing replica, or the replica's log goes past the snapshot |
+| `*ImportWireVersionError` | the shard's committed wire version is outside the versions this host speaks |
 | `*ReplicaRetiredError` | this replica ID was retired by `RemoveData`; use a new one |
 | `*SnapshotArtifactError` | the artifact is malformed, truncated, damaged or has no trailer. Nothing was adopted. A damaged payload also matches `ErrSnapshotCorrupt`. |
 

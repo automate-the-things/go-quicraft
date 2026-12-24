@@ -16,10 +16,6 @@ go-quicraft does.
 - A process memory-lock limit (`RLIMIT_MEMLOCK`) large enough for the keys you
   hold. Containers often ship with a small default; if allocations report a
   locked-memory failure, raise the limit rather than reduce protection.
-  `ulimit -l` in the shell that starts the process shows the limit in KiB. Under
-  systemd set `LimitMEMLOCK=` in the unit's `[Service]` section; with Docker pass
-  `--ulimit memlock=BYTES:BYTES`. Restart the process afterwards: a running
-  process keeps its old limit.
 - Nothing else: no configuration file, environment variable or daemon.
 
 ## Choose a container
@@ -178,9 +174,8 @@ irreversible. A refused freeze leaves the enclave alive and writable, so destroy
 it rather than hand back material whose protection was not established.
 
 Do not freeze an enclave whose bytes go to `NewSealed` or `NewMemory` next:
-both wipe the slice they are given, and both refuse a read-only slice and leave
-it as it was: `NewSealed` with `ErrSealSourceReadOnly`, `NewMemory` with
-`ErrSourceReadOnly`.
+both wipe the slice they are given. `NewSealed` refuses a read-only slice with
+`ErrSealSourceReadOnly`, and `NewMemory` faults the process.
 
 ## Clean up a slice you could not avoid
 

@@ -22,7 +22,7 @@ the standard library.
 - Every `uint64` is 8 bytes little-endian; every `uint32` is 4 bytes
   little-endian; every `bool` is a `uint64` 0 or 1.
 - Fixed-header types have statically known field offsets: `Entry` 68 bytes,
-  `Message` 88, `MessageBatch` 32.
+  `Message` 88, `MessageBatch` 24.
 - Variable-length fields carry a 4-byte length prefix.
 - Maps are written with keys sorted ascending, so identical membership
   configurations produce identical bytes.

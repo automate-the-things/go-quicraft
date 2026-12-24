@@ -267,7 +267,7 @@ var (
 	ErrSystemBusy error = &BusyError{message: "quicraft: system busy, global rate limit exceeded"}
 
 	// ErrDecompressionBomb is returned when a decompressed payload
-	// exceeds proto.MaxEntrySize, preventing zip-bomb attacks. A
+	// exceeds the configured maximum size, preventing zip-bomb attacks. A
 	// committed entry that declares such an expansion fails its batch: the
 	// batch's proposals receive this sentinel and config.ShardFailedInfo.Err is
 	// a *ApplyError wrapping it. It is the raft package's own sentinel, so
@@ -346,11 +346,16 @@ var (
 	// in progress for the shard.
 	ErrSnapshotInProgress = errors.New("quicraft: snapshot already in progress")
 
-	// ErrImportInProgress is returned by StartShard when an ImportSnapshot
-	// for the same shard is in progress. An import records a snapshot and
-	// compacts the log beneath it, so a node started over the shard's durable
-	// state mid-import would run on a log removed underneath it. The identical
-	// StartShard succeeds once the import returns.
+	// ErrImportInProgress is returned by StartShard, RemoveData and
+	// RelocateReplica when an ImportSnapshot, RemoveData or RelocateReplica of
+	// the same shard is in progress. An import records a snapshot and compacts
+	// the log beneath it, so a node started over the shard's durable state
+	// mid-import would run on a log removed underneath it; a node started
+	// mid-removal would run on data that is being deleted. The refused call
+	// changed nothing and is retried once the running one returns. After an
+	// import the identical StartShard succeeds; after a RemoveData that retired
+	// the replica, StartShard of that replica ID returns ErrReplicaRetired;
+	// after a relocation, StartShard must name the new DataDir.
 	ErrImportInProgress = errors.New("quicraft: snapshot import in progress for shard")
 
 	// ErrRelocateStale is returned by Host.RelocateReplica when the new
@@ -383,7 +388,8 @@ var (
 
 	// ErrLeaderHandlerNotRegistered is returned by ExecuteOnLeader when the
 	// shard's leader has no LeaderHandler registered for the shard (see
-	// Host.RegisterLeaderHandler). The request was not executed.
+	// Host.RegisterLeaderHandler). This leader did not execute the request;
+	// an attempt under an earlier term may have.
 	ErrLeaderHandlerNotRegistered = errors.New("quicraft: no leader handler registered for shard")
 
 	// ErrDraining is returned when a new proposal or read-index request
@@ -412,7 +418,8 @@ var (
 	// FileSize the snapshot's LogDB record claims. The second is the cause
 	// inside a *HostInitError with Field "snapshot_integrity" from StartShard;
 	// a runtime recovery that meets it is rejected rather than failing the shard
-	// (see SnapshotError). It is the engine's own sentinel, so both match.
+	// (see SnapshotError). ExportSnapshot refuses such a file too, before it
+	// writes anything. It is the engine's own sentinel, so both match.
 	ErrSnapshotSizeMismatch = engine.ErrSnapshotSizeMismatch
 
 	// ErrSnapshotCorrupt is returned when an encrypted snapshot frame has a
@@ -470,6 +477,11 @@ var (
 	// when a member in the initial members map has a zero replica ID or an
 	// empty address.
 	ErrInvalidMember = errors.New("quicraft: invalid member")
+
+	// ErrInvalidNodeIdentity is returned by Host.CloseMemberConnections when
+	// the identity is not "spki:" followed by 64 hex digits, the form
+	// Host.NodeIdentity and NodeIdentityFromCertificate return.
+	ErrInvalidNodeIdentity = errors.New("quicraft: invalid node identity")
 
 	// ErrSnapshotTooLarge is the sentinel form of SnapshotTooLargeError,
 	// returned when an imported snapshot artifact exceeds the configured
@@ -1120,6 +1132,12 @@ type SnapshotSizeMismatchError struct {
 // Error returns a human-readable description of the size mismatch.
 func (e *SnapshotSizeMismatchError) Error() string {
 	return fmt.Sprintf("quicraft: snapshot reassembled size %d does not match declared FileSize %d", e.Actual, e.Declared)
+}
+
+// Is reports whether target is ErrSnapshotSizeMismatch, so a caller matching
+// the sentinel finds a size mismatch however it was detected.
+func (e *SnapshotSizeMismatchError) Is(target error) bool {
+	return target == ErrSnapshotSizeMismatch
 }
 
 // SnapshotFailedError reports a snapshot operation the engine's snapshot pool

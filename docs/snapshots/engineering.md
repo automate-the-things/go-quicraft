@@ -56,6 +56,10 @@ func engine.NewSnapshotAAD(shardID, replicaID, index uint64, barrier contextAADB
 absolute and is created if absent. `Exported` is derived from `ExportPath`
 (`IsExport`) and callers should not set it. An exported snapshot is also written
 to the standard snapshot directory, so log compaction still happens.
+A request on a replica that has applied nothing writes no snapshot: without
+`ExportPath` it completes at index 0 with no error, and with `ExportPath` it
+fails with a `*SnapshotFailedError` whose cause is
+`ErrSnapshotIndexNotAdvanced`, because the export it asked for cannot be made.
 `CompactionOverhead` takes effect only with `OverrideCompactionOverhead`.
 
 ## 2. Invariants
@@ -123,8 +127,8 @@ encrypted artifact with no usable barrier is
 `ErrSnapshotEncryptedBarrierUnavailable`.
 
 **A barrier that cannot bind context is not handed one.** `NewSnapshotAAD` asks
-`SupportsContextAAD()` first. The frames are then written without the positional
-binding, and one WARN per process says so. `seal.Barrier`'s `ContextBinding()` and `IsPlaintextMode()` tell apart
+`SupportsContextAAD()` first, and the write fails closed instead of dropping the
+binding. `seal.Barrier`'s `ContextBinding()` and `IsPlaintextMode()` tell apart
 the two reasons a barrier cannot bind: no-encryption mode, where there is
 nothing a position could bind to, and a delegated encryptor that protects the
 data but cannot authenticate where it belongs. Only the second is a security
@@ -184,8 +188,6 @@ workers, so a large save or recovery cannot stall step, commit or apply.
 | `ErrSnapshotBarrierSealed` | a non-nil barrier on either side is sealed | yes; never falls through to plaintext |
 | `ErrSnapshotEncryptedBarrierUnavailable` | an encrypted artifact and no barrier able to open it | yes |
 | `ErrSnapshotCorrupt` | a frame or the file fails verification against `snapshot.meta`, or the record cannot vouch for the file | yes |
-| `ErrSnapshotSizeMismatch` | the data file's size differs from the size LogDB recorded, or a transfer's size differs from the one it declared | yes |
-| `ErrAborted` | the shard's membership does not match the index being saved yet; a retry takes the snapshot | n/a |
 | `ErrSnapshotInProgress` | a snapshot is already running for this shard | n/a |
 | `*SnapshotFailedError` | the save failed | yes |
 | `*SnapshotTooLargeError` | the state machine's output exceeds `MaxSnapshotSize`, measured after compression and before sealing | yes |
@@ -230,7 +232,7 @@ Per shard, on `config.Config`:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns this trigger off. |
+| `SnapshotEntries` | 100000 | applied entries between automatic snapshots. Zero selects the default; `config.SnapshotsDisabled` turns automatic snapshots off. |
 | `CompactionOverhead` | 5000 | entries kept below the snapshot when the log is compacted, or fewer when their bytes pass the byte bound (below) |
 | `SnapshotLogBytes` | half `MaxInMemLogSize` | stored log bytes at which a snapshot is asked for, on apply and on every tick. 0 with no shard limit, or `config.NoLimit`, turns it off. |
 | `MaxSnapshotSize` | 4 GiB | measured on the state machine's output after compression and before sealing, not on the framed ciphertext |
@@ -263,8 +265,7 @@ byte bound, counted by their real bytes: the smallest of a quarter of
 the shard may keep once the host is down to a quarter of its limit. The
 entries are read only when the shard's stored bytes pass the bound, on the
 snapshot worker; the trigger reads counters only. Compaction never passes the
-index a durable snapshot covers. An explicit `OverrideCompactionOverhead` is
-used as given, without the byte bound.
+index a durable snapshot covers.
 
 With compression and encryption both on, the order is compress, then encrypt.
 The compression an artifact was written with is recorded with it and travels on
@@ -283,12 +284,11 @@ value, never the current configuration.
 
 The tree roots at `<Config.DataDir>/shard-<N>/` for a shard with a `DataDir`.
 
-`snapshot.meta` carries its own version and body length. A layout change bumps
-the version, and a version outside the supported set is refused. The parser
-still reads a shorter body of a supported version for what it carries (the DEK
-purge-floor scan learns an epoch from one), but recovery refuses any record
-without `DataLen`/`DataHash`. The byte layout is in the `snapshot.meta` section
-of [Compatibility](../compatibility/engineering.md#6-snapshotmeta).
+`snapshot.meta` is self-describing and grows only by appending body fields. The
+parser still reads older records for what they carry (the DEK purge-floor scan
+learns an epoch from one), but recovery refuses any record without
+`DataLen`/`DataHash`. The byte layout is in the `snapshot.meta` section of
+[Compatibility](../compatibility/engineering.md#6-snapshotmeta).
 
 **`ExportPath` exports** write the same pair. Each file is staged as a temp in
 the export directory, fsynced, closed and renamed into place, `snapshot.dat`
@@ -363,8 +363,7 @@ Watch three things:
 
 - **Time since the newest snapshot, per shard.** A shard that has stopped
   snapshotting will not compact its log, and its old DEKs can never be purged.
-  Track it from the `OnSnapshotCreated` event. `IncSnapshot` also counts a save
-  that had nothing new to capture and wrote no snapshot.
+  Track it from `IncSnapshot` or the `OnSnapshotCreated` event.
 - **Rejected transfers** by reason.
 - **Any `ErrSnapshotCorrupt`**, which means a damaged or truncated artifact, not
   a transient error.
@@ -373,8 +372,7 @@ Watch three things:
 `OnSnapshotSendStarted`, `OnSnapshotSent`, `OnSnapshotSendAborted`, `OnSnapshotReceived`,
 `OnSnapshotRecovered` and `OnSnapshotCompacted` with `config.SnapshotInfo`
 (shard, replica, index, sender). A save with nothing new to capture writes no
-snapshot and fires no event; with `ExportPath` set, such a request fails with
-`*SnapshotFailedError` instead. A recovery that fails or panics once the state
+snapshot and fires no event. A recovery that fails or panics once the state
 machine's `RecoverFromSnapshot` has been invoked fails the shard and fires
 `OnShardFailed` once. An error or panic in a step before that (reading the
 snapshot record, artifact verification, barrier resolution, decryption, or the
@@ -424,17 +422,16 @@ lease, and its recovery never touches the state machine.
 
 A save holds no lease while it streams, so `UnloadNode` does not wait for a
 snapshot save to finish. That is deliberate. A save only reads the state
-machine, and it can stream for a long time after its capture point, so it should
-not hold up a shard stop. It takes the node's write lease only briefly, for
-three steps: creating its `.save-*` stage, writing `snapshot.meta`, and the
-rename that publishes it. A node that has stopped refuses the lease and the save
-returns `ErrStopped`, so once `UnloadNode` returns no save can create a stage or
-publish a snapshot. The data file, and the temporary decrypted copy an
-`ExportPath` save makes, are written inside the existing stage without a lease,
-so a running save can still write there until it ends. The state machine adapter
-covers the save instead: the stream holds `streamGuard` until it ends, so
-`Close` waits for it, and a save that starts after `Close` returns `ErrClosed`
-(see [state-machines/engineering.md](../state-machines/engineering.md)).
+machine, and it can stream for a long time after its capture point, so it
+should not hold up a shard stop. It takes the node's write lease only briefly,
+for each step that writes into the replica's snapshot tree: creating its
+`.save-*` stage, writing `snapshot.meta`, and the rename that publishes it. A
+node that has stopped refuses the lease and the save returns `ErrStopped`, so
+once `UnloadNode` returns no save can create or publish anything in a tree a
+later `RemoveData` deletes. The state machine adapter covers the save instead: the stream
+holds `streamGuard` until it ends, so `Close` waits for it, and a save that
+starts after `Close` returns `ErrClosed` (see
+[state-machines/engineering.md](../state-machines/engineering.md)).
 
 The re-drive bound matters because a replica holding entries
 still votes and can win an election, and as leader it commits entries it

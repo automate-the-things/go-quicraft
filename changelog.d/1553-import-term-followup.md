@@ -6,9 +6,10 @@
   to campaign many times before it reaches the bound raft refuses. The retry
   of a recorded import is refused the same way.
 - docs: a replica that holds an import made with an earlier build, started or
-  not, is started at the snapshot's term with its vote cleared, and the start
-  logs one warning naming the old and new term (#1553). This replaces the "on
-  an empty directory" advice in the entry for the import term change.
+  not, and whose stored term is below the term of the snapshot its log store
+  records now, is started at that snapshot's term with its vote cleared, and
+  the start logs one warning naming the old and new term (#1553). A replica
+  that has since recorded a newer snapshot at a lower term is not raised.
 - docs: a wipe-and-restore upgrade keeps every verified backup on storage that
   no node of the cluster mounts (another machine, or a disk taken off the
   node), and compares its SHA-256 digest with the one taken at verification

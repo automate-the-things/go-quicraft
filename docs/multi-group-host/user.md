@@ -309,7 +309,7 @@ decisions most deployments need to make:
 | `MaxTotalInMemLogSize` | 0 (off) | host-wide limit in bytes on the log the host holds: unapplied entries plus the entries the log store keeps. Set it, or one client can grow memory until the process dies. Reaching it refuses proposals with `ErrSystemBusy`; membership changes still pass |
 | `MaxInMemLogSize` | 0 (off) | per-shard limit in bytes, counted the same way; reaching it refuses proposals with `*BusyError`. A limit below 32 MiB (two frames) is logged once at start. See [Log memory limits](#log-memory-limits) |
 | `MaxWALDiskSize` | 0 (off) | in bytes; set it, or the WAL can fill the volume. See [Manage disk](#manage-disk) |
-| `KeyRotationInterval` | 0 (off) | 24h is a reasonable production value with a barrier; the minimum is 1s. Set `MaxRetainedEpochs` with it: at 0 a rotation purges no old key, and only a saved snapshot does ([Purge old DEKs](../seal-barrier/user.md#purge-old-deks)) |
+| `KeyRotationInterval` | 0 (off) | 24h is a reasonable production value with a barrier; the minimum is 1s. Set `MaxRetainedEpochs` with it: 0 keeps every old key |
 | `SnapshotEntries` | 100000 | entries between snapshots. Zero means the default; `config.SnapshotsDisabled` means manual only. Must exceed `CompactionOverhead` |
 | `SessionExpiryEntries` | 100000 | idle-session expiry, in applied entries. `config.SessionExpiryDisabled` turns it off |
 | `MaxTotalSessions` / `MaxSessionsPerOwner` | 16384 / 128 | session caps. Fixed when the shard is created |
@@ -555,10 +555,7 @@ cfg.EventListener = &config.EventListener{
 
 Leader, read-readiness, campaign, shard-failure, compaction, snapshot-created
 and snapshot-rejected events arrive in order on one goroutine, and a handler may
-call back into the host, even `StopShard`, but not `Close`. Move a call that
-waits for a later event to another goroutine: `ExecuteOnLeader` waits for the
-next leader event while no leader is known, and that event cannot arrive until
-the handler returns. Every callback must return quickly. The full list is in
+call back into the host, even `StopShard`. Every callback must return quickly. The full list is in
 [api.md](api.md#event-listener).
 
 `OnShardFailed` fires once each time a shard's failure latch trips, and the
@@ -752,9 +749,11 @@ snapshot, a destination directory that already exists, and an artifact with a
 damaged or missing trailer. It refuses a host that holds the shard's data for
 more than one replica (`ErrInvalidOperation`): remove the stale replica's data
 with `RemoveData` first. Artifacts exported by older builds have no trailer;
-export them again. A replica that holds an import made with an earlier build, started or not,
-is started at the snapshot's term with its vote cleared, and the start logs
-one warning naming the old and new term.
+export them again. A replica that holds an import made with an earlier build,
+started or not, and whose stored term is below the term of the snapshot its
+log store records now, is started at that snapshot's term with its vote
+cleared, and the start logs one warning naming the old and new term. A replica
+that has since recorded a newer snapshot at a lower term is not raised.
 When the shard has lost its majority, follow the [quorum-loss
 runbook](engineering.md#runbook-recovering-a-shard-that-has-lost-quorum). An
 import also refuses a snapshot whose term is at or above `proto.MaxTerm - 2^20`,
@@ -766,9 +765,9 @@ It restores the shard on one replica, under a new replica ID as the only
 member, and adds the others back one at a time; it can lose acknowledged
 writes, so read it in full first. An import with a new member list naming more
 than the importing replica, or on a replica whose log goes past the snapshot,
-is refused with `ErrImportMembershipUnsafe`; 1.0.0-rc.2 does not refuse it.
-Exactly one host restores: before trying again on another host, stop
-the first and remove its data for the shard (`SyncRemoveData`).
+is refused with `ErrImportMembershipUnsafe`. Exactly one host restores: before
+trying again on another host, stop the first and remove its data for the shard
+(`SyncRemoveData`).
 
 ## Upgrade
 

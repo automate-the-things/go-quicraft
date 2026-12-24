@@ -5,7 +5,7 @@
   "config": {
     "payload_size": 128,
     "concurrent_goroutines": 8,
-    "tls": true,
+    "tls": false,
     "rtt_ms": 1,
     "election_rtt": 10,
     "heartbeat_rtt": 1,

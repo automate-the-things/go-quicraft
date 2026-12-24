@@ -68,6 +68,7 @@ var hostClosedContract = map[string]closedKind{
 	"Drain": closedErr,
 
 	// Everything else returns ErrClosed.
+	"CloseMemberConnections":             closedErr,
 	"CloseSession":                       closedErr,
 	"DiagPipelineState":                  closedErr,
 	"EmergencySeal":                      closedErr,

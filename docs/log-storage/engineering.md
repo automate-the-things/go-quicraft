@@ -61,9 +61,7 @@ both held to it by `pkg/logdb/conformance_test.go`.
   and `RemoveEntriesTo` refuse the node with `ErrReplicaRetired`. The host
   refuses to start or import a retired replica.
 - After `Close`, every method that returns an error returns `ErrClosed`; `Name`
-  and the `LogMemoryReporter` methods have none to return. Two exceptions: a
-  second `Close` returns nil, and `waldb` checks the hold passed to `SaveLogHold`
-  first, so an invalid one is `ErrInvalidLogHold`.
+  and the `LogMemoryReporter` methods have none to return.
 
 ### Storage-layer types
 
@@ -209,10 +207,10 @@ Each shard has two locks:
   commit past this batch's checkpoint, and the rollback would then truncate away
   that batch's acknowledged records.
 - **`dataMu`** (`RWMutex`) guards only the in-memory maps that reads use:
-  indexes, entries, states, bootstraps, snapshots, log holds, compaction floors,
-  segment pins, the committed-segment high-water mark and the epoch floor. Readers
+  indexes, entries, states, bootstraps, snapshots, compaction floors, segment
+  pins, the committed-segment high-water mark and the epoch floor. Readers
   (`IterateEntries`, `ReadState`, `EntryRange`, `GetSnapshot`, `GetBootstrap`,
-  `GetLogHold`, `CompactedTo`, `ListNodeInfo`, `MinLiveEpoch`) take `dataMu.RLock` and no
+  `CompactedTo`, `ListNodeInfo`, `MinLiveEpoch`) take `dataMu.RLock` and no
   `mu`, so they never wait on an fsync.
 
 Lock order is always `mu` then `dataMu`. `dataMu` is never held across I/O.
@@ -403,9 +401,9 @@ the right verdict.
 - A mark starts only where a full header fits, so the padding it can force reads
   as block padding. `CanFit` keeps `syncMarkReserve` free below `MaxFileSize`
   so a mark never lands past the limit.
-- `segment.Close` runs one more `fdatasync`, which puts the segment's last mark on
-  the medium. Rotation calls `Sync` and then `Close`, so a rotated segment is
-  covered too.
+- Rotation's closing `Sync` still fdatasyncs, which puts the last batch's mark on
+  the medium. `segment.Close` fdatasyncs once more for a segment closed without
+  rotating.
 - After a process crash, the last mark may still be only in the page cache.
   Recovery fdatasyncs the highest surviving segment before the next write can
   create a higher one, so a segment only becomes non-final with its mark on the
@@ -722,8 +720,14 @@ Directory fsyncs:
   may create several levels, and POSIX durability needs each new directory's
   parent synced, or a crash after an acknowledged write can take the tree with
   it and the node boots with no term and no vote. The walk is
-  `fsutil.MkdirAllSyncedWith`, run through the database's `FS`, and it reaches
-  the filesystem root when nothing above the WAL root existed.
+  `fsutil.MkdirAllSyncedWith`, run through the database's `FS`. It fsyncs the
+  parent of the deepest existing ancestor, then creates the missing levels
+  top-down, fsyncing the directory that holds each new entry before it creates
+  the next level, and fsyncs the WAL root last; it reaches the filesystem root
+  when nothing above the WAL root existed. A level is created only after the
+  entry above it is durable, so an `Open` repeated after one that failed or was
+  killed part way makes every level durable, unless the parent of the deepest
+  existing level cannot be opened for lack of permission, which is tolerated.
 - When a lazy shard creates its directory, the WAL root is fsynced.
 - After each new segment is created, the shard directory is fsynced. If that
   fails, the segment is closed and the write fails.
@@ -827,6 +831,9 @@ file of another length is refused when the shard starts.
    write.
 3. Per node: log hold, bootstrap, latest snapshot metadata, compaction floor, the live
    entry range in 64 MiB batches (`reencryptBatchBytes`), then hard state.
+   A node known only by its compaction floor, which `ListNodeInfo` does not
+   return, is copied too and counted like any node: its floor is what refuses a
+   start on the compacted log. A retired replica's floor is not copied.
 
 - **Hard state goes last.** Each step is fsynced and the destination recovers at
   a prefix, so a crash mid-migration can lose state while keeping entries, never
@@ -846,12 +853,11 @@ file of another length is refused when the shard starts.
   `Reencrypt` fails with `ErrSnapshotReencryptRequired` rather than copy
   metadata pointing at a file the destination cannot decrypt. A node with no
   snapshot (`logdb.ErrNoSnapshot`) is copied without one.
-- **`dstDir` must be absent or empty.** It is checked before anything is
-  created or changed there; a destination holding anything is refused
+- **`dstDir` must be absent or empty.** A lock file left by an earlier open
+  does not count. It is checked before anything is created or changed there;
+  a destination holding anything else is refused
   (`Op` `"dest-not-empty"`, wrapping `fs.ErrExist`). The caller verifies the result and swaps the
   directories; a partial run never changes the source's Raft-visible content.
-  A destination left by a failed or interrupted run opens like a complete one,
-  so delete it and start again with an empty directory.
 - **Closing the destination is part of the migration.** Its error is reported
   (`Op` `"close-dest"`), because `DB.Close` completes every active segment and a
   swallowed error would report success for an unfinished WAL. The source's close
@@ -874,10 +880,9 @@ of a standalone write.
 | `fdatasync` returned | durable; closes a generation, so later chunks prove it was acknowledged |
 | in-memory maps updated | redundant; rebuilt by replay |
 
-`WithNoSync(true)` skips every `fdatasync` and directory sync. `Open` still
-creates a missing WAL root, without syncing it. Nothing is ever acknowledged,
-every chunk carries generation 0, and recovery may truncate the
-highest-numbered segment anywhere. Tests only.
+`WithNoSync(true)` skips every `fdatasync` and directory sync and leaves the WAL
+root to be created by the first write. Nothing is ever acknowledged, every chunk
+carries generation 0, and recovery may truncate anywhere. Tests only.
 
 ### Invariants recovery depends on
 
@@ -1007,6 +1012,42 @@ the DEK go while the segment reappears, and the next restart would fail with
 but not yet counted in the floor holds its epoch in the barrier, so a purge in
 between cannot take its DEK.
 
+### Compaction by stored log bytes
+
+The engine compacts a shard whose stored log passes `Config.SnapshotLogBytes`,
+or the shard holding the most when the host passes half of
+`HostConfig.MaxTotalInMemLogSize`. These rules decide what it removes:
+
+- **Every set limit has a trigger.** `SnapshotLogBytes` defaults to half of a
+  set `MaxInMemLogSize`, and to 1 when that half is 0, so a one-byte limit
+  still compacts. A host limit with no shard limit gets its own byte budget,
+  so it does not wait for the entry-count overhead.
+- **The kept suffix is counted in bytes.** Entries are read from the newest
+  end in batches of at most 64 entries and at most the bytes still allowed.
+  The read stops as soon as the kept bytes reach the budget, because a read
+  of size 0 means no limit. One large entry therefore cannot pull the whole
+  log into memory, or keep it from being removed.
+- **A retry against the recorded snapshot.** When a byte-triggered save
+  cannot advance past the recorded snapshot, the engine compacts against that
+  record. It reads the stored range first and does nothing, without opening
+  the artifact, when no stored entry lies at or below the compaction point.
+  Otherwise it verifies the artifact as recovery does, resolving an empty
+  `Filepath` to the snapshot directory at the record's index. Only a witness,
+  which keeps no artifact, skips the check. An artifact that is missing or
+  does not verify removes nothing.
+
+Nothing is removed that a verified snapshot does not cover, and never more
+than a lagging follower's retention allows.
+
+**Admission after a refusal.** A leader whose log memory is full refuses a
+follower's forwarded proposals with a `RateLimit` message carrying the full
+hint. The step worker sends that refusal without waiting for the pending
+commit, because it promises no persisted state. A follower applies it at once,
+without the ten-tick debounce that ordinary reports use. A follower above its
+limit keeps reporting while the shard is quiesced, and the report does not end
+quiesce. After a shard releases its last entry it holds no debounce, so the
+next oversized entry is refused at once.
+
 ### RemoveNodeData and retirement
 
 `RemoveNodeData`, holding the shard's `mu`:
@@ -1052,8 +1093,8 @@ Open(dir)
 
 `recover()`:
 
-1. lists the shard directory and reads its `COMPACTED` floors.
-2. collects the `%06d.log` files, sorts them, and advances `nextSegmentID` past every
+1. reads the shard's `COMPACTED` floors.
+2. lists `%06d.log` files, sorts them, and advances `nextSegmentID` past every
    one observed, before replay. An orphan that could not be deleted can then
    never be ordered after a freshly written segment, where its stale records
    would win.
@@ -1072,8 +1113,7 @@ failed opens during diagnosis do not pile up files.
 `segment.ReadAll` reads block by block and decodes chunks in order:
 
 - an all-zero remainder of a block is padding;
-- fewer than 15 bytes left with a non-zero byte among them is damage, as a CRC
-  failure is: the writer pads only with zeros;
+- fewer than 15 bytes left moves to the next block;
 - `RecordFirst`/`RecordMiddle`/`RecordLast` are reassembled; `RecordFull` is
   emitted as is; `RecordSyncMark` emits nothing;
 - a CRC failure, an invalid type, or a zero run with data after it (a write
@@ -1102,8 +1142,7 @@ configured, then dispatched by payload type:
   until a later record of its kind (bootstrap or snapshot) replaces it;
 - compaction markers prune the index and entry map; a marker below the current
   floor changes nothing;
-- every record re-establishes its segment pin and epoch-floor contribution,
-  except a compaction marker at or below the current floor, which pins nothing.
+- every record re-establishes its segment pin and epoch-floor contribution.
 
 **No replay failure is skipped.** The one record passed over, with a `WARN`, is an
 empty one, which carries nothing. A record that passed its CRC and fails to
@@ -1164,9 +1203,8 @@ boot, where the discard would delete every segment written since.
 - Rot inside the final generation is truncated, not refused, when its sync mark
   did not persist. That needs rot and a crash inside the writeback window after
   the last `fdatasync`.
-- Under `noSync`, truncation is permitted anywhere in the highest-numbered
-  segment, since nothing was ever acknowledged. Damage in a lower segment is
-  still refused with `ErrNonFinalSegmentCorruption`.
+- Under `noSync`, truncation is always permitted, since nothing was ever
+  acknowledged.
 
 ### Recovery error reference
 

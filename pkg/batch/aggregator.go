@@ -45,8 +45,8 @@ const (
 
 	// DefaultProposeTimeout is the ceiling on one batch's SyncPropose. It is
 	// generous — a propose that has to wait out an election legitimately takes
-	// seconds — but finite: an unbounded propose stalls that shard's later
-	// batches and wedges Close (see proposeContext).
+	// seconds — but finite: the flush goroutine is single, so an unbounded
+	// propose stops every shard's flush and wedges Close (see proposeContext).
 	DefaultProposeTimeout = 30 * time.Second
 
 	// DefaultMaxBatchBytes is the maximum encoded size of one flushed batch.
@@ -335,8 +335,7 @@ func NewAggregator(proposer Proposer, opts ...Option) (*Aggregator, error) {
 // Returns:
 //   - ClosedError if the aggregator has been closed
 //   - QueueFullError if the queue is at capacity
-//   - FlushError wrapping context.Canceled or context.DeadlineExceeded if ctx
-//     is done (match with errors.Is)
+//   - context.Canceled or context.DeadlineExceeded if ctx is done
 //   - FlushError if the batch flush fails
 //
 // A returned FlushError wraps the proposer's error (use errors.Is/errors.As

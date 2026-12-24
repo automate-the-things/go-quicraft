@@ -21,7 +21,7 @@ snapshotting and recovery.
 | If your state… | Implement | You get |
 |---|---|---|
 | fits in memory and reads are not hot | `StateMachine` | the simplest correct option; `Update` and `Lookup` never overlap |
-| fits in memory and reads must run during writes | `ConcurrentStateMachine` | concurrent `Lookup`, and snapshots that pause `Update` only until `PrepareSnapshot` returns; you do the locking |
+| fits in memory and reads must run during writes | `ConcurrentStateMachine` | concurrent `Lookup`, and snapshots that do not pause `Update`; you do the locking |
 | lives in a disk store with its own durability | `DiskStateMachine` | no duplicated fsync, and replay handed back to you; no client sessions |
 
 Start with `StateMachine`. Moving up a tier later is a contained change.
@@ -158,8 +158,7 @@ func (c *Counter) GetHash() (uint64, error) { return c.n, nil }
 var _ sm.Hasher = (*Counter)(nil) // compile-time check
 ```
 
-Then compare replicas at the same applied index, while no proposals are in
-flight:
+Then compare replicas at the same applied index:
 
 ```go
 hash, appliedIndex, ok, err := host.StateMachineHash(shardID)
@@ -173,7 +172,7 @@ Keep the compile-time assertion. A wrong signature compiles, and the capability
 is silently never called; you just get `ok == false`. The same applies to
 `BytesLookup` and `BytesLookupInto`.
 
-## Read into a pooled buffer
+## Make reads allocation-free
 
 ```go
 func (s *Store) BytesLookup(key []byte) ([]byte, error)          // sm.NALookup
@@ -229,8 +228,8 @@ zero selects that default rather than disabling. To disable automatic snapshots,
 assign `config.SnapshotsDisabled`. Without snapshots, old snapshot directories
 are never reclaimed and the log is never compacted.
 
-**`Update` gets a huge batch.** One `Update` call is capped at 64 MiB of entries,
-and each `Cmd` at `proto.MaxEntrySize` (8 MiB). Keep per-entry work cheap or
+**`Update` gets a huge batch.** One apply batch is capped at 64 MiB of entries,
+and each `Cmd` at `Config.MaxEntrySize` (8 MiB). Keep per-entry work cheap or
 expect latency proportional to batch size.
 
 **`RecoverFromSnapshot` gets encrypted bytes.** It does not. Your state machine
@@ -241,8 +240,6 @@ the shard is marked failed. Every proposal in the batch that was applying fails
 with the `*SMPanicError` (`errors.As` reaches the panic value and stack), and every other
 proposal pending on the shard with `ErrShardFailed`; both report
 `MaybeApplied`, because the entries are committed and a reload replays them.
-In a batch split at 64 MiB, proposals in parts already applied keep their
-results.
 Other shards keep running. `OnShardFailed` fires once. Return errors instead of
 panicking. A panic in `SaveSnapshot` is different: the shard keeps running and
 the snapshot request fails.
